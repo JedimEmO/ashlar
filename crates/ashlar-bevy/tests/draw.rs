@@ -19,6 +19,9 @@
 //! - [`a_plain_and_a_textured_material_both_reach_the_frame`], which needs **no
 //!   cargo features**, because the baked-files path is what a game compiles and
 //!   it has to hold on its own;
+//! - five impostor cases, featureless too, one per camera a game draws with:
+//!   an atlas baked by `ashlar-impostor` and drawn by `ImpostorMaterial`,
+//!   whose own vertex, fragment and prepass stages meet the driver there;
 //! - three cases behind `shader`, one per branch of that commit's
 //!   `swap_fragment`: the generated WGSL meeting a real driver through the
 //!   forward path with a prepass, the same thing on a camera that *also* runs a
@@ -58,11 +61,15 @@ use ashlar::{
     Building, Element, Geometry, Instance, MaterialDefinition, MaterialLibrary, Part, Pose, Surface,
 };
 use ashlar_manifold::{ManifoldMesher, mesh_building};
+use bevy::render::{
+    RenderApp,
+    render_resource::{CachedPipelineState, PipelineCache, PipelineDescriptor},
+};
 use bevy::{
     app::{TaskPoolOptions, TaskPoolPlugin},
     camera::{ClearColorConfig, RenderTarget, ScalingMode},
     core_pipeline::{
-        prepass::{DeferredPrepass, DepthPrepass, NormalPrepass},
+        prepass::{DeferredPrepass, DepthPrepass, MotionVectorPrepass, NormalPrepass},
         tonemapping::{DebandDither, Tonemapping},
     },
     pbr::DefaultOpaqueRendererMethod,
@@ -75,14 +82,6 @@ use bevy::{
     },
     window::ExitCondition,
     winit::WinitPlugin,
-};
-// Only the compiled cases read the render world's pipeline cache, and a
-// featureless build that imported it would be importing something it never
-// names.
-#[cfg(feature = "shader")]
-use bevy::render::{
-    RenderApp,
-    render_resource::{CachedPipelineState, PipelineCache, PipelineDescriptor},
 };
 
 /// The asset root the cases read, as an absolute path.
@@ -425,6 +424,10 @@ fn is_magenta(mean: [f32; 3]) -> bool {
 /// deferred one must still be swapped — and a surface that is genuinely
 /// deferred must not.
 #[derive(Resource, Clone, Copy, Default)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "four camera components, each on or off independently of the others"
+)]
 struct Rig {
     /// A depth and normal prepass: the forward path's own, and the one that
     /// makes Bevy assemble the *generated prepass entry* rather than only the
@@ -439,6 +442,9 @@ struct Rig {
     /// a `DeferredPrepass` and nothing else still draws every `Auto` material
     /// the forward way.
     deferred: bool,
+    /// A motion-vector prepass, which is what temporal anti-aliasing reads and
+    /// what makes a prepass entry write the previous frame's position.
+    motion: bool,
 }
 
 impl Rig {
@@ -448,7 +454,6 @@ impl Rig {
     }
 
     /// Forward, with a depth and normal prepass in front of it.
-    #[cfg(feature = "shader")]
     fn prepass() -> Self {
         Self {
             normals: true,
@@ -458,23 +463,31 @@ impl Rig {
 
     /// Forward, on a camera that also runs a deferred prepass for somebody
     /// else's materials.
-    #[cfg(feature = "shader")]
     fn beside_deferred() -> Self {
         Self {
             normals: true,
             g_buffer: true,
-            deferred: false,
+            ..Self::default()
         }
     }
 
     /// Deferred, for real. No `NormalPrepass`: a deferred prepass carries the
     /// normal in its G-buffer and asking for both is asking twice.
-    #[cfg(feature = "shader")]
     fn deferred() -> Self {
         Self {
-            normals: false,
             g_buffer: true,
             deferred: true,
+            ..Self::default()
+        }
+    }
+
+    /// Depth, normals and motion vectors: what a camera under temporal
+    /// anti-aliasing runs.
+    fn motion() -> Self {
+        Self {
+            normals: true,
+            motion: true,
+            ..Self::default()
         }
     }
 }
@@ -624,9 +637,9 @@ impl Studio {
     /// The place to ask, rather than stderr: a shader Bevy will not assemble or
     /// a driver will not accept lands in `PipelineCache` as
     /// [`CachedPipelineState::Err`], and a test that grepped the log would pass
-    /// on a machine whose log went somewhere else. Only the compiled cases ask,
-    /// because they are the only ones that bring a shader of their own.
-    #[cfg(feature = "shader")]
+    /// on a machine whose log went somewhere else. The cases that ask are the
+    /// ones that bring a shader of their own: the compiled graphs and the
+    /// impostor.
     fn pipeline_errors(&self) -> Vec<String> {
         let cache = self
             .app
@@ -646,7 +659,6 @@ impl Studio {
 }
 
 /// What a cached pipeline calls itself, or a stand-in when it says nothing.
-#[cfg(feature = "shader")]
 fn label_of(descriptor: &PipelineDescriptor) -> String {
     let label = match descriptor {
         PipelineDescriptor::RenderPipelineDescriptor(render) => render.label.clone(),
@@ -725,7 +737,10 @@ fn aim(mut commands: Commands, rig: Res<Rig>, target: Res<Target>) {
     if rig.normals {
         camera.insert(NormalPrepass);
     }
-    if rig.normals || rig.g_buffer {
+    if rig.motion {
+        camera.insert(MotionVectorPrepass);
+    }
+    if rig.normals || rig.g_buffer || rig.motion {
         // A `DeferredPrepass` is meaningless without the depth prepass beside
         // it, and a `NormalPrepass` implies one anyway.
         camera.insert(DepthPrepass);
@@ -1105,6 +1120,171 @@ fn the_patches_are_disjoint_and_land_where_the_slabs_stand() {
             sky[3] <= face[1],
             "the background band overlaps the {what} slab: {sky:?} against {face:?}"
         );
+    }
+}
+
+// --------------------------------------------------------------------------
+// The impostor: a baked atlas, drawn by the featureless `impostor` module
+// --------------------------------------------------------------------------
+
+/// The plain slab again, as an impostor: baked into pictures by
+/// `ashlar-impostor` and drawn as one quad by `ImpostorMaterial`.
+///
+/// Featureless, like the first case, because the impostor module is game half.
+/// It brings a shader of its own, so every case asks the pipeline cache for
+/// failures, and it runs on every rig the compiled graphs run on and one more:
+/// the vertex stage, the main-pass fragment and the prepass entry each meet a
+/// real driver under the shader-defs of a plain camera, a depth and normal
+/// prepass, a motion-vector prepass, a camera with a G-buffer beside it, and a
+/// deferred camera. What each draw has to show is the slab's face where the
+/// slab stood, lit and red, the band above it still clear although the quad
+/// reaches into it, and nothing where the other slab would have been.
+mod impostors {
+    use ashlar::{TriangleMesh, glam::DVec3};
+    use ashlar_bevy::impostor::{
+        ImpostorMaterial, ImpostorPlugin, impostor_images, impostor_material, impostor_quad,
+    };
+    use ashlar_impostor::{ImpostorPiece, ImpostorRequest, PieceMaterial, bake};
+
+    use super::*;
+
+    /// The slab as a closed box about its own centre, a vertex per face
+    /// corner so each face has its own normal.
+    fn slab_mesh() -> TriangleMesh {
+        let half = DVec3::new(SLAB[0], SLAB[1], SLAB[2]) * 0.5;
+        let mut mesh = TriangleMesh::default();
+        for normal in [
+            DVec3::X,
+            DVec3::NEG_X,
+            DVec3::Y,
+            DVec3::NEG_Y,
+            DVec3::Z,
+            DVec3::NEG_Z,
+        ] {
+            let u = if normal.y.abs() > 0.5 {
+                DVec3::X
+            } else {
+                DVec3::Y.cross(normal)
+            };
+            let v = normal.cross(u);
+            let first = u32::try_from(mesh.positions.len()).unwrap();
+            for (a, b) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                mesh.positions.push((normal + u * a + v * b) * half);
+                mesh.normals.push(normal);
+                mesh.uvs.push([a, b]);
+            }
+            mesh.indices
+                .extend([first, first + 1, first + 2, first, first + 2, first + 3]);
+        }
+        mesh
+    }
+
+    /// Bake the slab and stand its impostor where the plain slab stood.
+    fn spawn_impostor(
+        mut commands: Commands,
+        mut meshes: ResMut<Assets<Mesh>>,
+        mut images: ResMut<Assets<Image>>,
+        mut materials: ResMut<Assets<ImpostorMaterial>>,
+    ) {
+        let mesh = slab_mesh();
+        let material = PieceMaterial::solid([PLAIN[0], PLAIN[1], PLAIN[2], 1.0]);
+        let atlas = bake(&ImpostorRequest {
+            pieces: &[ImpostorPiece {
+                mesh: &mesh,
+                material: &material,
+            }],
+            frames: 8,
+            frame_px: 64,
+            hemispherical: true,
+            threads: std::num::NonZeroUsize::new(4),
+        })
+        .unwrap();
+        let maps = atlas.mips();
+        let pictures = impostor_images(atlas.size(), &maps.albedo.mips, &maps.normal_depth.mips);
+        let material = materials.add(impostor_material(
+            &atlas.layout,
+            images.add(pictures.albedo),
+            images.add(pictures.normal_depth),
+        ));
+        let [width, _, _] = slab();
+        commands.spawn((
+            Mesh3d(meshes.add(impostor_quad(&atlas.layout))),
+            MeshMaterial3d(material),
+            Transform::from_xyz(LEFT + width / 2.0, 0.0, 0.0),
+        ));
+    }
+
+    fn draw_on(rig: Rig, what: &str) {
+        let mut studio = Studio::open(rig);
+        studio
+            .app
+            .add_plugins(ImpostorPlugin)
+            .add_systems(Startup, spawn_impostor);
+        let frame = studio.draw();
+        let errors = studio.pipeline_errors();
+        assert!(
+            errors.is_empty(),
+            "the impostor's pipelines failed on {what}:\n{}",
+            errors.join("\n")
+        );
+
+        let sky = frame.patch("background", SKY.0, SKY.1);
+        let (min, max) = patch_of(LEFT);
+        let face = frame.patch("impostor", min, max);
+        let (min, max) = patch_of(RIGHT);
+        let empty = frame.patch("empty", min, max);
+        println!("\nimpostor, {what}:\n  {sky}\n  {face}\n  {empty}");
+
+        assert!(
+            sky.clear > 0.99,
+            "the band above the impostor is not clear, so its cut-out did not cut: {sky}"
+        );
+        assert!(
+            empty.clear > 0.99,
+            "something drew where nothing stands: {empty}"
+        );
+        assert!(
+            face.clear < 0.01,
+            "the impostor did not reach the frame: {face}"
+        );
+        assert!(
+            face.peak() > MIN_LIT,
+            "the impostor drew something too dark to be lit: {face}"
+        );
+        assert!(
+            face.mean[0] > PLAIN_RATIO * face.mean[1] && face.mean[0] > PLAIN_RATIO * face.mean[2],
+            "the impostor is not the colour of what it was baked from: {face}"
+        );
+    }
+
+    #[test]
+    #[ignore = "needs a GPU: `just draw`"]
+    fn an_impostor_reaches_the_frame() {
+        draw_on(Rig::plain(), "no prepass");
+    }
+
+    #[test]
+    #[ignore = "needs a GPU: `just draw`"]
+    fn an_impostor_draws_behind_a_depth_and_normal_prepass() {
+        draw_on(Rig::prepass(), "a depth and normal prepass");
+    }
+
+    #[test]
+    #[ignore = "needs a GPU: `just draw`"]
+    fn an_impostor_draws_behind_a_motion_vector_prepass() {
+        draw_on(Rig::motion(), "a motion-vector prepass");
+    }
+
+    #[test]
+    #[ignore = "needs a GPU: `just draw`"]
+    fn an_impostor_draws_forward_beside_a_deferred_prepass() {
+        draw_on(Rig::beside_deferred(), "a camera with a G-buffer");
+    }
+
+    #[test]
+    #[ignore = "needs a GPU: `just draw`"]
+    fn an_impostor_draws_forward_on_a_deferred_camera() {
+        draw_on(Rig::deferred(), "a deferred camera");
     }
 }
 

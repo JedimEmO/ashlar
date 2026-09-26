@@ -9,6 +9,7 @@
 - [Materials](guide/materials.md)
 - [Shipping to a game](guide/integration.md)
 - [Props](guide/props.md)
+- [Impostors](guide/impostors.md)
 - [The preview](guide/preview.md)
 
 # The showcase

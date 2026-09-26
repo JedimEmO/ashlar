@@ -1,0 +1,40 @@
+[package]
+name = "ashlar-impostor"
+description = "Bakes a prop into a hemi-octahedral impostor atlas on the CPU. No Bevy or IO."
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/ashlar-impostor"
+readme = "README.md"
+keywords = ["impostor", "billboard", "lod", "procedural", "gamedev"]
+categories = ["game-development", "graphics"]
+
+# docs.rs shows the KTX2 writer's supercompression, which is behind `zstd`.
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+# Zstandard supercompression for the two KTX2 files, forwarded to
+# `ashlar-material`'s writer. Off by default for that crate's reason: the
+# encoder is a C library, and only the step that writes assets to disk wants it.
+zstd = ["ashlar-material/zstd"]
+
+[dependencies]
+# The layout both halves agree on, and the mesh type a prop is handed over in.
+ashlar.workspace = true
+# The encoded-map type, the sRGB curve and the KTX2 writer. A content-step
+# crate already links it; a game links neither it nor this crate.
+ashlar-material.workspace = true
+glam.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+# Reads back the files `ImpostorAtlas::ktx2` writes, with the parser Bevy uses.
+ktx2.workspace = true
+
+[lints]
+workspace = true

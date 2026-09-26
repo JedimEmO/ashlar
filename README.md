@@ -71,6 +71,7 @@ and spends no frame time baking.
 | [`ashlar-manifold`](crates/ashlar-manifold/README.md) | The mesher, over the native [Manifold](https://github.com/elalish/manifold) kernel | content |
 | [`ashlar-material`](crates/ashlar-material/README.md) | Material graphs, the default library, the bake and the KTX2 export | content |
 | [`ashlar-content`](crates/ashlar-content/README.md) | The content step as a library | content |
+| [`ashlar-impostor`](crates/ashlar-impostor/README.md) | Bakes a prop into a hemi-octahedral impostor atlas, drawn far away as one quad | content |
 
 ## Try it
 
@@ -101,7 +102,7 @@ ashlar-content = { git = "https://github.com/JedimEmO/ashlar" } # the content st
 
 | Where | What |
 | --- | --- |
-| `crates/` | The seven crates, each with a README and its own examples |
+| `crates/` | The eight crates, each with a README and its own examples |
 | `examples/showcase` | The kits: corporate, the dark city, the sci-fi frontier, a house with an interior |
 | `examples/integration-content`, `examples/integration-game` | The split a game copies: a content crate and a game crate |
 | `examples/web` | The browser demo |

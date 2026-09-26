@@ -128,6 +128,16 @@ A `Graph` or `Shader` definition still **loads** in a default build — a
 library may name graphs long after a game stopped baking them — and is refused
 where the material would be created, by an error naming the feature.
 
+## Impostors
+
+The `impostor` module is game half and needs no feature: `ImpostorMaterial`
+draws an atlas `ashlar-impostor` baked, as one camera-facing quad per instance
+lit by Bevy's own lighting. Load the two KTX2 files with `load_impostor_images`,
+make the material with `impostor_material` and the mesh with `impostor_quad`,
+and add `ImpostorPlugin`.
+[The impostors chapter](https://github.com/JedimEmO/ashlar/blob/main/docs/guide/impostors.md)
+walks both halves.
+
 ## Without the plugin
 
 A game that meshes at runtime — one that cuts damage into walls in play,
@@ -136,8 +146,9 @@ say — or that wants its own spawn logic, uses the functions under the plugin.
 a recipe authored in code, meshed, dressed in two exported KTX2 sets and
 spawned. Run `just materials` first, because the maps are not committed.
 `cargo run --example lawn -p ashlar-bevy --features strands` does the same for a
-baked strand set, drawn as grass. Both take `--screenshot <path>` and capture
-one frame. The spawn is this:
+baked strand set, drawn as grass, and `cargo run --release --example impostor
+-p ashlar-bevy` bakes a tree grown in code into an impostor and draws the two
+side by side. All three take `--screenshot <path>` and capture one frame. The spawn is this:
 
 ```rust
 use ashlar::{MaterialLibrary, MeshedBuilding};

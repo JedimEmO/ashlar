@@ -43,6 +43,25 @@ been released yet, so this section is the whole story so far.
   refused at `output.opacity` until the emitter writes a discarding prepass.
   `bake::Planes` gains an `opacity` field, so code that builds one by hand
   names it.
+- **Impostors** (2026-09-26, ADR 0007). `ashlar-impostor`, a new
+  content-step crate, bakes a prop's triangles and maps into a hemi-octahedral
+  atlas on the CPU: `frames` by `frames` orthographic pictures of the bounding
+  sphere, an sRGB albedo with coverage alpha from sixteen samples a texel and a
+  linear map of prop-frame normals and depth, colour padded past every
+  silhouette, a mip chain that holds each frame's cut-out coverage, and both
+  maps as KTX2 (`zstd` feature for supercompression). The same bytes on any
+  thread count. `ashlar::impostor` holds the `ImpostorLayout` both halves read
+  and the hemi-octahedral and octahedral mappings. `ashlar-bevy`'s new
+  featureless `impostor` module draws an atlas: `ImpostorMaterial`, a
+  `StandardMaterial` extension that turns one quad per instance to the camera,
+  blends the three nearest frames with a depth parallax step, cuts out at
+  0.5 and lights the blended normal with Bevy's own lighting;
+  `impostor_quad`, `impostor_images`, `load_impostor_images` and
+  `ImpostorPlugin`, the last four in the prelude. It works behind depth,
+  normal and motion-vector prepasses and beside a deferred one, casts no
+  shadow, and `just draw` holds it on five cameras. The `impostor` example
+  grows a tree in code and shows it beside its impostor, and
+  `docs/guide/impostors.md` is the chapter.
 - **A content cache** (2026-09-26). `Content::cache` keeps every bake and
   meshing under a directory, keyed by a BLAKE3 hash of what decides it: a
   material set by its definitions, the graph library, the resolution and the

@@ -1,6 +1,6 @@
 # Architecture
 
-ashlar is seven crates, and the first thing to know about them is which half each belongs to.
+ashlar is eight crates, and the first thing to know about them is which half each belongs to.
 The *content* half runs when content changes and writes files.
 The *game* half loads those files and draws them, and never links the content half.
 
@@ -15,6 +15,7 @@ The *game* half loads those files and draws them, and never links the content ha
 | `ashlar-manifold` | The mesher, over the native Manifold kernel | content |
 | `ashlar-material` | Material graphs, the default library, the bake and the KTX2 export | content |
 | `ashlar-content` | The content step as a library: bake a game's buildings and materials to files | content |
+| `ashlar-impostor` | Bakes a prop into a hemi-octahedral impostor atlas for drawing it far away | content |
 
 Each crate depends only on the ones listed before it here:
 
@@ -25,6 +26,7 @@ ashlar            ashlar-surface
 ashlar-manifold   ashlar
 ashlar-material   ashlar-surface, ashlar-strands
 ashlar-content    ashlar, ashlar-manifold, ashlar-material
+ashlar-impostor   ashlar, ashlar-material
 ashlar-bevy       ashlar; ashlar-strands under `strands`; ashlar-material only under the tool features
 ```
 
@@ -57,7 +59,7 @@ That is what the preview and the web demo use, and what a game should not.
 
 ## Where things live
 
-`crates/` holds the seven crates, each with its own README and its own examples.
+`crates/` holds the eight crates, each with its own README and its own examples.
 `examples/showcase` is the kits and their scenes, `examples/integration-content` and `examples/integration-game` are the split a game copies,
 and `examples/web` is the browser demo.
 `tools/ashlar-preview` is the authoring tool.
