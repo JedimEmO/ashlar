@@ -37,8 +37,10 @@ deny:
 # The configurations a game compiles, one at a time: the workspace build unifies
 # every feature, so without this nothing checks that the game path builds and
 # documents without the tool features. `ashlar-bevy` with no features is the
-# game path; `strands` is the one game feature; `ashlar-material` without
-# `zstd` is a crate that bakes in memory; `integration-game` is the template.
+# game path, impostor drawing included; `strands` is the one game feature;
+# `ashlar-material` without `zstd` is a crate that bakes in memory;
+# `integration-game` is the template; `ashlar-impostor` bakes in memory
+# without `zstd` and writes supercompressed files with it.
 [doc('Check and document each configuration a game compiles, one at a time.')]
 configs:
     cargo check -p ashlar-bevy --all-targets
@@ -46,10 +48,13 @@ configs:
     cargo check -p ashlar-material --all-targets
     cargo check -p ashlar-content --all-targets
     cargo check -p integration-game --all-targets
+    cargo check -p ashlar-impostor --all-targets
+    cargo check -p ashlar-impostor --features zstd --all-targets
     RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p ashlar-bevy
     RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p ashlar-bevy --features strands
     RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p ashlar-material
     RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p ashlar-content
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p ashlar-impostor
 
 # What CI runs.
 ci: fmt-check lint test configs doc deny

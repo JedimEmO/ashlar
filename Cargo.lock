@@ -312,6 +312,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "ashlar",
+ "ashlar-impostor",
  "ashlar-manifold",
  "ashlar-material",
  "ashlar-strands",
@@ -336,6 +337,17 @@ dependencies = [
  "ron",
  "serde",
  "tempfile",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "ashlar-impostor"
+version = "0.1.0"
+dependencies = [
+ "ashlar",
+ "ashlar-material",
+ "glam",
+ "ktx2",
  "thiserror 2.0.20",
 ]
 

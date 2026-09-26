@@ -90,6 +90,7 @@ mod collision;
 mod damage;
 mod geometry;
 mod ground;
+pub mod impostor;
 mod lod;
 mod mesh;
 mod meshed;

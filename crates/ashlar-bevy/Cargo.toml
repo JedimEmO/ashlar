@@ -115,6 +115,9 @@ ashlar-material = { workspace = true, features = ["zstd"] }
 # is the layering its README states, and an example is where the two meet.
 ashlar-manifold.workspace = true
 tempfile.workspace = true
+# The `impostor` example bakes the atlas it draws, which a game would have read
+# off disk; the baker is a content-step crate and stays a dev-dependency.
+ashlar-impostor.workspace = true
 
 # The join `AshlarPlugin` makes, done by hand: a meshed building and a material
 # library of baked files through `drawables`, no tool features, one window. Its
@@ -140,6 +143,12 @@ path = "examples/baked.rs"
 name = "lawn"
 path = "examples/lawn.rs"
 required-features = ["strands"]
+
+# A prop and its impostor side by side: the featureless `impostor` module
+# drawing an atlas `ashlar-impostor` baked in the example itself.
+[[example]]
+name = "impostor"
+path = "examples/impostor.rs"
 
 # Each integration test says which half of the crate it is testing, so that
 # `cargo test -p ashlar-bevy` with no features runs the tests that hold

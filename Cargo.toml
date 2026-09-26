@@ -86,6 +86,7 @@ ashlar-strands = { path = "crates/ashlar-strands", version = "0.1.0" }
 ashlar-surface = { path = "crates/ashlar-surface", version = "0.1.0" }
 ashlar-bevy = { path = "crates/ashlar-bevy", version = "0.1.0" }
 ashlar-content = { path = "crates/ashlar-content", version = "0.1.0" }
+ashlar-impostor = { path = "crates/ashlar-impostor", version = "0.1.0" }
 # No `version`, unlike the others. Both are `publish = false`, and a version on
 # a path dependency is written into a packaged manifest, where crates.io then
 # cannot resolve it. Path-only dependencies are stripped at packaging time
@@ -123,6 +124,12 @@ opt-level = 3
 # quarter of a million of each, and the preview and the tests do it per chunk
 # per level.
 [profile.dev.package.ashlar-strands]
+opt-level = 3
+
+# `ashlar-impostor` once more: an impostor is every triangle of a prop
+# rasterised a hundred and forty-four times at sixteen samples a texel, and the
+# tests and the example bake one each.
+[profile.dev.package.ashlar-impostor]
 opt-level = 3
 
 [workspace.lints.rust]

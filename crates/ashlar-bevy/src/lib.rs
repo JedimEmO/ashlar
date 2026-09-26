@@ -47,6 +47,10 @@
 //! baked strand set (`strands`, `cards`, `wind`), and pulls only
 //! `ashlar-strands`.
 //!
+//! Far away, a prop is an [`impostor`]: an atlas `ashlar-impostor` baked in the
+//! content step, drawn as one camera-facing quad per instance. That module is
+//! game half and needs no feature at all.
+//!
 //! The *graph* half is a tool half, behind four features that are all off by
 //! default. `runtime-bake` bakes a [`ashlar::Surface::Graph`] into `Image`
 //! assets when the material is created (the `runtime_bake` module); `gpu-bake`
@@ -165,6 +169,7 @@
 pub mod baked;
 #[cfg(feature = "strands")]
 pub mod cards;
+pub mod impostor;
 
 /// What a game names: the plugin, the component that asks for a building, and
 /// what a spawned building carries.
@@ -172,6 +177,9 @@ pub mod prelude {
     pub use crate::baked::{
         AshlarBuilding, AshlarBuildingSpawned, AshlarCollider, AshlarFailed, AshlarPiece,
         AshlarPlugin, AshlarSpaces, AshlarSpawned, BakedBuildingAsset, Bands, MaterialLibraryAsset,
+    };
+    pub use crate::impostor::{
+        ImpostorMaterial, ImpostorPlugin, impostor_material, impostor_quad, load_impostor_images,
     };
 }
 
