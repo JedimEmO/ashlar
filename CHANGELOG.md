@@ -12,6 +12,20 @@ been released yet, so this section is the whole story so far.
 
 ### Added
 
+- **Cut-out, two-sided and translucent materials** (2026-09-26, ADR 0007).
+  `MaterialDefinition` gains `alpha` (`Alpha::Opaque` or `Alpha::Mask {
+  cutoff }`), `double_sided` and `diffuse_transmission`, each validated by path
+  and skipped when default, so an older library reads and writes byte for byte
+  as it did. `PbrOutput::opacity` bakes into the base colour map's alpha, on
+  the CPU and the GPU bake alike, with a mip chain that keeps the share of
+  texels over one half (`mips::COVERAGE_CUTOFF`, `mips::coverage`) and averages
+  the colour weighted by opacity; `SurfaceOutput::Opacity` reads it from a
+  subgraph. `ashlar-bevy` maps the three fields to `AlphaMode::Mask`,
+  `double_sided` with `cull_mode: None` and `diffuse_transmission`, from files
+  and runtime bakes alike. A `Surface::Shader` over a graph with opacity is
+  refused at `output.opacity` until the emitter writes a discarding prepass.
+  `bake::Planes` gains an `opacity` field, so code that builds one by hand
+  names it.
 - **A content cache** (2026-09-26). `Content::cache` keeps every bake and
   meshing under a directory, keyed by a BLAKE3 hash of what decides it: a
   material set by its definitions, the graph library, the resolution and the

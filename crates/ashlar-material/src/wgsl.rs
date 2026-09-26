@@ -1241,7 +1241,7 @@ impl Widening {
 fn port_width(port: &str) -> Option<IrType> {
     match port {
         "base_color" | "emissive" | "normal" => Some(IrType::Vec3),
-        "roughness" | "metallic" | "occlusion" | "height" => Some(IrType::Float),
+        "roughness" | "metallic" | "occlusion" | "height" | "opacity" => Some(IrType::Float),
         _ => None,
     }
 }

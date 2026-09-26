@@ -986,7 +986,7 @@ impl Ir {
     }
 
     /// One output expression by port name: `base_color`, `roughness`,
-    /// `metallic`, `occlusion`, `height` or `emissive`.
+    /// `metallic`, `occlusion`, `height`, `emissive` or `opacity`.
     pub fn root(&self, port: &str) -> Option<ValueId> {
         self.roots.get(port).copied()
     }

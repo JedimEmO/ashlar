@@ -112,7 +112,7 @@ impl Check for GraphInput {
 ///
 /// A graph presents one PBR output, so instancing it means naming which of its
 /// channels this node wants; the others cost nothing, because lowering keeps
-/// only what the output reaches. Beside the six channels a graph may export
+/// only what the output reaches. Beside the seven channels a graph may export
 /// named float masks, and [`Self::Extra`] reads one of those, which is why this
 /// enum owns a string and is not [`Copy`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,6 +131,9 @@ pub enum SurfaceOutput {
     Height,
     /// Linear emission. Reading it from a graph that has none is an error.
     Emissive,
+    /// Opacity, the alpha a cut-out is tested against. Reading it from a graph
+    /// that has none is an error.
+    Opacity,
     /// One of the graph's auxiliary float masks, by the name it exported it
     /// under. Reading a name the graph does not export is an error.
     Extra(String),
@@ -145,15 +148,18 @@ impl SurfaceOutput {
     pub fn value_type(&self) -> ValueType {
         match self {
             Self::BaseColor | Self::Emissive => ValueType::Color,
-            Self::Roughness | Self::Metallic | Self::Occlusion | Self::Height | Self::Extra(_) => {
-                ValueType::Float
-            }
+            Self::Roughness
+            | Self::Metallic
+            | Self::Occlusion
+            | Self::Height
+            | Self::Opacity
+            | Self::Extra(_) => ValueType::Float,
         }
     }
 
     /// The [`PbrOutput`](crate::PbrOutput) port name this output reads.
     ///
-    /// An extra's name is its port name, which is why the six channels may not
+    /// An extra's name is its port name, which is why the seven channels may not
     /// be exported under one of those names: the two would be one port.
     pub fn port(&self) -> &str {
         match self {
@@ -163,6 +169,7 @@ impl SurfaceOutput {
             Self::Occlusion => "occlusion",
             Self::Height => "height",
             Self::Emissive => "emissive",
+            Self::Opacity => "opacity",
             Self::Extra(name) => name,
         }
     }

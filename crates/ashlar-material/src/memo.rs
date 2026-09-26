@@ -64,19 +64,20 @@ use crate::ir::{Ir, IrType, ValueId};
 /// nobody reads or a value evaluated twice, never a wrong texel: what a stage
 /// actually reads back is decided at run time by [`MemoTable::frontier`] over
 /// the roots the rasteriser itself passes.
-pub const OUTPUTS: [&str; 6] = [
+pub const OUTPUTS: [&str; 7] = [
     "base_color",
     "roughness",
     "metallic",
     "occlusion",
     "height",
     "emissive",
+    "opacity",
 ];
 
 /// One stage of a bake: what it evaluates, and on which grid.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stage {
-    /// The values it rasterises. One for a plane, up to six for the outputs.
+    /// The values it rasterises. One for a plane, up to seven for the outputs.
     pub roots: Vec<ValueId>,
     /// Texels per side. A stage whose resolution is not the bake's shares no
     /// texel with any other stage.

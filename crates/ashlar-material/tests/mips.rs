@@ -484,6 +484,7 @@ fn the_widening_is_the_formula_the_design_writes() {
         normal,
         height: None,
         emissive: None,
+        opacity: None,
     };
     let chain = level0.mips();
     assert_eq!(chain.len(), 2, "a 2x2 plane has one level below it");
@@ -541,6 +542,7 @@ fn a_level_is_never_smoother_than_the_texels_it_was_made_from() {
         normal,
         height: None,
         emissive: None,
+        opacity: None,
     };
     let chain = level0.mips();
     assert_eq!(chain.len(), 5);

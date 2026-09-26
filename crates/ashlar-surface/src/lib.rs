@@ -17,8 +17,8 @@
 mod material;
 
 pub use material::{
-    Bake, Binding, BoundSlots, MaterialDefinition, MaterialLibrary, ParamValue, StrandSettings,
-    Surface,
+    Alpha, Bake, Binding, BoundSlots, MaterialDefinition, MaterialLibrary, ParamValue,
+    StrandSettings, Surface,
 };
 
 /// A validation error with a path suitable for an editor or command-line diagnostic.

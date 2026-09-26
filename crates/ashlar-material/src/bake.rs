@@ -239,7 +239,9 @@ pub struct Encoded {
 pub struct TextureSet {
     /// Texels per repeat, in both axes, at level 0.
     pub resolution: u32,
-    /// Base colour, sRGB, alpha 255.
+    /// Base colour, sRGB, with the graph's opacity in alpha where it binds
+    /// one and 255 where it does not. The alpha is linear, as every alpha is:
+    /// a transfer function on a coverage would move the cutoff.
     pub base_color: Encoded,
     /// Tangent-space normal, linear, `+Y` along `+V`.
     pub normal: Encoded,
@@ -259,7 +261,7 @@ pub struct TextureSet {
 /// texel of a row equidistant from the seam.
 ///
 /// The four required planes are always present because [`PbrOutput`](crate::PbrOutput)
-/// always binds them; `height` and `emissive` follow the graph. Nothing here is
+/// always binds them; `height`, `emissive` and `opacity` follow the graph. Nothing here is
 /// clamped: these are the numbers the graph computed, and the clamping happens
 /// once, in [`Self::encode`].
 #[derive(Clone, Debug, PartialEq)]
@@ -294,6 +296,14 @@ pub struct Planes {
     pub height: Option<Vec<f32>>,
     /// Linear emissive radiance, which may exceed one.
     pub emissive: Option<Vec<[f32; 3]>>,
+    /// Opacity, the base colour map's alpha, when the graph binds one.
+    ///
+    /// At level 0 this is what the graph computed. Below it, in a chain
+    /// [`Planes::mips`] made, it is the box-filtered opacity rescaled so the
+    /// share of texels at or over [`COVERAGE_CUTOFF`](crate::mips::COVERAGE_CUTOFF)
+    /// matches level 0's, which is what keeps a cut-out from thinning away
+    /// with distance.
+    pub opacity: Option<Vec<f32>>,
 }
 
 /// What quantising to eight bits does with the part of a value that does not
@@ -694,6 +704,7 @@ struct Roots {
     occlusion: Option<ValueId>,
     height: Option<ValueId>,
     emissive: Option<ValueId>,
+    opacity: Option<ValueId>,
 }
 
 /// One thread's contiguous span of rows, as the slice of every plane it owns.
@@ -705,6 +716,7 @@ struct Rows<'a> {
     occlusion: &'a mut [f32],
     height: Option<&'a mut [f32]>,
     emissive: Option<&'a mut [[f32; 3]]>,
+    opacity: Option<&'a mut [f32]>,
 }
 
 fn rasterise_ir(
@@ -723,6 +735,7 @@ fn rasterise_ir(
         occlusion: ir.root("occlusion"),
         height: ir.root("height"),
         emissive: ir.root("emissive"),
+        opacity: ir.root("opacity"),
     };
     let mut base_color = vec![[0.0_f32; 3]; texels];
     let mut roughness = vec![0.0_f32; texels];
@@ -730,6 +743,7 @@ fn rasterise_ir(
     let mut occlusion = vec![0.0_f32; texels];
     let mut height = roots.height.map(|_| vec![0.0_f32; texels]);
     let mut emissive = roots.emissive.map(|_| vec![[0.0_f32; 3]; texels]);
+    let mut opacity = roots.opacity.map(|_| vec![0.0_f32; texels]);
 
     let mut jobs = Vec::new();
     {
@@ -739,6 +753,7 @@ fn rasterise_ir(
         let mut occlude_rest = occlusion.as_mut_slice();
         let mut height_rest = height.as_deref_mut();
         let mut emissive_rest = emissive.as_deref_mut();
+        let mut opacity_rest = opacity.as_deref_mut();
         for (first, rows) in spans(resolution, threads) {
             let count = texels_in(rows, resolution);
             jobs.push(Rows {
@@ -749,6 +764,7 @@ fn rasterise_ir(
                 occlusion: take(&mut occlude_rest, count),
                 height: height_rest.as_mut().map(|rest| take(rest, count)),
                 emissive: emissive_rest.as_mut().map(|rest| take(rest, count)),
+                opacity: opacity_rest.as_mut().map(|rest| take(rest, count)),
             });
         }
     }
@@ -763,6 +779,7 @@ fn rasterise_ir(
         roots.occlusion,
         roots.height,
         roots.emissive,
+        roots.opacity,
     ]
     .into_iter()
     .flatten()
@@ -785,6 +802,7 @@ fn rasterise_ir(
         normal,
         height,
         emissive,
+        opacity,
     })
 }
 
@@ -816,6 +834,7 @@ fn rasterise_rows(
         occlusion,
         mut height,
         mut emissive,
+        mut opacity,
     } = job;
     // Only what the outputs reach, and only down to what the planes left
     // behind: the sub-expressions the buffered filters rasterised are in this
@@ -832,6 +851,7 @@ fn rasterise_rows(
     );
     let (occlude_at, height_at, emissive_at) =
         (at(roots.occlusion), at(roots.height), at(roots.emissive));
+    let opacity_at = at(roots.opacity);
     let inputs = Inputs {
         buffers,
         ..Inputs::default()
@@ -873,6 +893,9 @@ fn rasterise_rows(
                 }
                 if let (Some(at), Some(plane)) = (emissive_at, emissive.as_deref_mut()) {
                     put(plane, index, file.value(at, slot));
+                }
+                if let (Some(at), Some(plane)) = (opacity_at, opacity.as_deref_mut()) {
+                    put(plane, index, file.value(at, slot)[0]);
                 }
             }
             x += span;
@@ -994,7 +1017,12 @@ impl Planes {
             resolution: self.resolution,
             base_color: Encoded {
                 format: PlaneFormat::Rgba8Srgb,
-                mips: vec![encode_srgb(&self.base_color, self.resolution, dither)],
+                mips: vec![encode_srgb(
+                    &self.base_color,
+                    self.opacity.as_deref(),
+                    self.resolution,
+                    dither,
+                )],
             },
             normal: Encoded {
                 format: PlaneFormat::Rgba8Unorm,
@@ -1026,6 +1054,7 @@ impl Planes {
             && self.normal.len() == texels
             && self.height.as_ref().is_none_or(|p| p.len() == texels)
             && self.emissive.as_ref().is_none_or(|p| p.len() == texels)
+            && self.opacity.as_ref().is_none_or(|p| p.len() == texels)
     }
 }
 
@@ -1101,14 +1130,25 @@ fn byte(value: f32, offset: f32) -> u8 {
     code(value, 255.0, offset) as u8
 }
 
-fn encode_srgb(plane: &[[f32; 3]], resolution: u32, dither: Dither) -> Vec<u8> {
+/// The base colour, with the opacity plane in alpha where there is one.
+///
+/// The alpha is rounded rather than dithered. A dither is there to turn a
+/// gradient into a gradient instead of bands, and the one thing an alpha under
+/// a cut-out is read for is which side of a line it falls: an ordered pattern
+/// across an edge that sits near the cutoff would be a comb along every leaf.
+fn encode_srgb(
+    plane: &[[f32; 3]],
+    opacity: Option<&[f32]>,
+    resolution: u32,
+    dither: Dither,
+) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(plane.len() * 4);
     for (index, texel) in plane.iter().enumerate() {
         let offset = offset(index, resolution, dither);
         for channel in texel {
             bytes.push(byte(linear_to_srgb(*channel), offset));
         }
-        bytes.push(255);
+        bytes.push(opacity.map_or(255, |alpha| byte(at(alpha, index), 0.5)));
     }
     bytes
 }
