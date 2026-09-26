@@ -87,6 +87,7 @@ pub use glam;
 
 mod baked;
 mod collision;
+mod container;
 mod damage;
 mod geometry;
 mod ground;
@@ -94,6 +95,7 @@ mod lod;
 mod mesh;
 mod meshed;
 mod normals;
+pub mod prop;
 mod recipe;
 
 pub use ashlar_surface::{
@@ -115,8 +117,8 @@ pub use ground::{
 };
 pub use mesh::{
     FaceOrigin, FaceSource, GeometryMesher, GroupMesh, MeshError, PlacedCut, PlacedGeometry,
-    PortalShape, TriangleMesh, UvMode, WELD_TOLERANCE, box_uvs, cylindrical_uvs, planar_uvs,
-    project_uvs,
+    PortalShape, TriangleMesh, UvMode, VertexData, WELD_TOLERANCE, box_uvs, cylindrical_uvs,
+    planar_uvs, project_uvs,
 };
 pub use meshed::{
     ElementCollider, ElementMesh, GroupBatch, InstanceCollider, MergedGroup, MeshKey,

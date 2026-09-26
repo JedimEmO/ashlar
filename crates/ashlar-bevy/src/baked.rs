@@ -276,7 +276,7 @@ fn parse_library(bytes: &[u8]) -> Result<MaterialLibrary> {
 }
 
 /// An `anyhow` error as the error an asset loader reports, chain and all.
-fn boxed(error: anyhow::Error) -> BevyError {
+pub(crate) fn boxed(error: anyhow::Error) -> BevyError {
     let boxed: Box<dyn std::error::Error + Send + Sync> = format!("{error:#}").into();
     BevyError::from(boxed)
 }
@@ -374,6 +374,7 @@ impl Plugin for AshlarPlugin {
             })
             .add_message::<AshlarBuildingSpawned>()
             .add_systems(Update, (reload_buildings, spawn_buildings).chain());
+        crate::prop::build(app);
     }
 }
 
@@ -388,12 +389,14 @@ pub struct AshlarBuilding {
     pub materials: Handle<MaterialLibraryAsset>,
 }
 
-/// On an [`AshlarBuilding`] entity once its children have been spawned.
+/// On an [`AshlarBuilding`] or [`AshlarProp`](crate::prop::AshlarProp)
+/// entity once its children have been spawned.
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct AshlarSpawned;
 
-/// On an [`AshlarBuilding`] entity whose assets failed to load or whose
-/// materials could not be drawn, with the reason. Removing it retries.
+/// On an [`AshlarBuilding`] or [`AshlarProp`](crate::prop::AshlarProp) entity
+/// whose assets failed to load or whose materials could not be drawn, with the
+/// reason. Removing it retries.
 #[derive(Component, Clone, Debug)]
 pub struct AshlarFailed(pub String);
 
@@ -465,6 +468,15 @@ pub struct AshlarCache {
         (AssetId<BakedBuildingAsset>, AssetId<MaterialLibraryAsset>),
         std::sync::Arc<Spawn>,
     >,
+    /// The same for props. A prop's meshes are its asset's own sub-assets, so
+    /// only its materials and bands are resolved here.
+    pub(crate) prop_templates: HashMap<
+        (
+            AssetId<crate::prop::PropAsset>,
+            AssetId<MaterialLibraryAsset>,
+        ),
+        std::sync::Arc<crate::prop::PropSpawn>,
+    >,
 }
 
 impl AshlarCache {
@@ -489,12 +501,23 @@ pub fn level_range(
     index: usize,
     crossfade: f32,
 ) -> Option<VisibilityRange> {
+    let untils: Vec<Option<f32>> = levels.iter().map(|level| level.until).collect();
+    band(&untils, index, crossfade)
+}
+
+/// The band of level `index` of a ladder whose levels end at `untils`: the
+/// one rule buildings and props are drawn by.
+pub(crate) fn band(
+    untils: &[Option<f32>],
+    index: usize,
+    crossfade: f32,
+) -> Option<VisibilityRange> {
     let margin = |distance: f32| distance * crossfade.max(0.0);
     let start = index
         .checked_sub(1)
-        .and_then(|previous| levels.get(previous)?.until)
+        .and_then(|previous| *untils.get(previous)?)
         .map_or(0.0..0.0, |distance| distance..distance + margin(distance));
-    let end = match levels.get(index)?.until {
+    let end = match *untils.get(index)? {
         Some(distance) => distance..distance + margin(distance),
         None if index == 0 => return None,
         None => f32::MAX..f32::MAX,
@@ -638,29 +661,39 @@ impl AshlarCache {
         Ok(handle)
     }
 
-    /// A binding's material, created once per library.
-    fn material(
+    /// A binding's material, created once per library. A prop's material key
+    /// is a binding with no parameters, so a building and a prop wearing one
+    /// key from one library share the material.
+    pub(crate) fn material(
         &mut self,
         library: AssetId<MaterialLibraryAsset>,
         binding: &ashlar::Binding,
         definition: &ashlar::MaterialDefinition,
-        cx: &mut crate::UploadContext<'_>,
+        server: &AssetServer,
+        materials: &mut Assets<StandardMaterial>,
     ) -> Handle<StandardMaterial> {
         let key = (library, binding.clone());
         if let Some(handle) = self.materials.get(&key) {
             return handle.clone();
         }
-        let handle = cx
-            .materials
-            .add(crate::create_material(definition, cx.server));
+        let handle = materials.add(crate::create_material(definition, server));
         self.materials.insert(key, handle.clone());
         handle
+    }
+
+    /// Forget every material of a library that changed or that nothing holds.
+    pub(crate) fn purge_libraries(&mut self, stale: &[AssetId<MaterialLibraryAsset>]) {
+        self.materials.retain(|(id, _), _| !stale.contains(id));
+        self.templates
+            .retain(|(_, library), _| !stale.contains(library));
+        self.prop_templates
+            .retain(|(_, library), _| !stale.contains(library));
     }
 }
 
 /// A hash of a mesh's contents and the pivot it is drawn about: two pieces
 /// with the same hash are the same upload.
-fn content_hash(mesh: &ashlar::TriangleMesh, pivot: Vec3) -> u64 {
+pub(crate) fn content_hash(mesh: &ashlar::TriangleMesh, pivot: Vec3) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     for value in mesh
@@ -673,8 +706,36 @@ fn content_hash(mesh: &ashlar::TriangleMesh, pivot: Vec3) -> u64 {
         value.to_bits().hash(&mut hasher);
     }
     mesh.indices.hash(&mut hasher);
+    for value in mesh.colors.iter().flatten().flatten() {
+        value.to_bits().hash(&mut hasher);
+    }
+    for (name, data) in &mesh.attributes {
+        name.hash(&mut hasher);
+        hash_vertex_data(data, &mut hasher);
+    }
     pivot.to_array().map(f32::to_bits).hash(&mut hasher);
     hasher.finish()
+}
+
+/// One named stream into `hasher`, variant and bits.
+fn hash_vertex_data(data: &ashlar::VertexData, hasher: &mut impl std::hash::Hasher) {
+    use ashlar::VertexData;
+    use std::hash::Hash;
+    let bits = |values: &mut dyn Iterator<Item = f32>, hasher: &mut dyn std::hash::Hasher| {
+        for value in values {
+            hasher.write_u32(value.to_bits());
+        }
+    };
+    std::mem::discriminant(data).hash(hasher);
+    match data {
+        VertexData::F32(values) => bits(&mut values.iter().copied(), hasher),
+        VertexData::F32x2(values) => bits(&mut values.iter().flatten().copied(), hasher),
+        VertexData::F32x3(values) => bits(&mut values.iter().flatten().copied(), hasher),
+        VertexData::F32x4(values) => bits(&mut values.iter().flatten().copied(), hasher),
+        VertexData::U32(values) => values.hash(hasher),
+        // A stream this crate cannot upload fails in `mesh` anyway.
+        other => format!("{other:?}").hash(hasher),
+    }
 }
 
 /// A transform's translation and rotation as bits, for comparing two exactly.
@@ -712,7 +773,7 @@ fn group_pivots(baked: &BakedBuilding) -> HashMap<String, Vec3> {
 }
 
 /// The band of a piece drawn at one level and, unchanged, at the next.
-fn extend_band(
+pub(crate) fn extend_band(
     earlier: Option<&VisibilityRange>,
     later: Option<&VisibilityRange>,
 ) -> Option<VisibilityRange> {
@@ -763,7 +824,13 @@ fn resolve(
             let mesh = cache
                 .mesh(building_id, piece.mesh, pivot, cx.meshes)
                 .with_context(|| format!("uploading {label}"))?;
-            let material = cache.material(library_id, piece.binding, &definition, cx);
+            let material = cache.material(
+                library_id,
+                piece.binding,
+                &definition,
+                cx.server,
+                cx.materials,
+            );
             let rotation = piece.pose.rotation.as_quat();
             let transform = Transform {
                 translation: piece.pose.translation.as_vec3() + rotation * pivot,
@@ -853,11 +920,9 @@ fn reload_buildings(
         .meshes
         .retain(|(id, _), _| !buildings.stale.contains(id));
     cache
-        .materials
-        .retain(|(id, _), _| !libraries.stale.contains(id));
-    cache.templates.retain(|(building, library), _| {
-        !buildings.stale.contains(building) && !libraries.stale.contains(library)
-    });
+        .templates
+        .retain(|(building, _), _| !buildings.stale.contains(building));
+    cache.purge_libraries(&libraries.stale);
     for (entity, request, children, failed) in &roots {
         let building = request.building.id();
         let materials = request.materials.id();
@@ -879,17 +944,17 @@ fn reload_buildings(
 }
 
 /// What one frame's asset events say about one asset type.
-struct AssetChanges<A: Asset> {
+pub(crate) struct AssetChanges<A: Asset> {
     /// Changed on disk: respawn what wears it.
-    modified: Vec<AssetId<A>>,
+    pub(crate) modified: Vec<AssetId<A>>,
     /// Finished loading: retry what failed on it.
-    loaded: Vec<AssetId<A>>,
+    pub(crate) loaded: Vec<AssetId<A>>,
     /// Changed or no longer held: its cache entries are stale.
-    stale: Vec<AssetId<A>>,
+    pub(crate) stale: Vec<AssetId<A>>,
 }
 
 impl<A: Asset> AssetChanges<A> {
-    fn read(events: &mut MessageReader<AssetEvent<A>>) -> Self {
+    pub(crate) fn read(events: &mut MessageReader<AssetEvent<A>>) -> Self {
         let mut changes = Self {
             modified: Vec::new(),
             loaded: Vec::new(),
@@ -909,7 +974,7 @@ impl<A: Asset> AssetChanges<A> {
         changes
     }
 
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.modified.is_empty() && self.loaded.is_empty() && self.stale.is_empty()
     }
 }

@@ -37,6 +37,7 @@ fn quad() -> TriangleMesh {
         uvs: vec![[0.0, 0.0], [2.0, 0.0], [2.0, 3.0], [0.0, 3.0]],
         indices: vec![0, 1, 2, 0, 2, 3],
         sources: vec![FaceSource::BODY, FaceSource::BODY],
+        ..TriangleMesh::default()
     }
 }
 

@@ -1,0 +1,402 @@
+//! Baked props as Bevy assets: trees, rocks and crates beside the buildings.
+//!
+//! A content step writes a game's props to `.ashprop` files
+//! (`ashlar::prop::Prop`, ADR 0007). [`AshlarPlugin`](crate::baked::AshlarPlugin)
+//! loads them as [`PropAsset`]s, whose meshes are uploaded once, in the loader,
+//! as labelled sub-assets: every copy of a prop draws the same meshes, and a
+//! piece a coarser level did not change is one mesh at both.
+//!
+//! [`AshlarProp`] on an entity asks for one prop dressed in one material
+//! library, the way [`AshlarBuilding`](crate::baked::AshlarBuilding) asks for a
+//! building. When both have loaded, the plugin spawns one child per piece per
+//! level, each with its level's [`VisibilityRange`] band (the same bands and
+//! crossfade a building gets, from [`AshlarPlugin::crossfade`] and
+//! [`AshlarPlugin::bands`]), and [`NotShadowCaster`] on a level that does not
+//! cast shadows. It then marks the entity [`AshlarSpawned`] and sends
+//! [`AshlarPropSpawned`]; a failure is [`AshlarFailed`], as for a building,
+//! and a changed file respawns what wears it.
+//!
+//! A level with an impostor draws no pieces here: it is the impostor runtime's
+//! to draw, and this spawner leaves it out, so the prop simply ends at the
+//! level before it until something draws the impostor.
+//!
+//! The component is for the handful of props a scene places by hand. A game
+//! drawing tens of thousands, a forest say, reads [`PropAsset::meshes`] and
+//! the material handles itself and manages its own entities. A prop's
+//! colliders are on the asset, [`PropAsset::prop`], in the prop's frame,
+//! which is its entity's frame.
+//!
+//! ```no_run
+//! use ashlar_bevy::prelude::{AshlarPlugin, AshlarProp};
+//! use bevy::prelude::*;
+//!
+//! fn setup(mut commands: Commands, server: Res<AssetServer>) {
+//!     commands.spawn((
+//!         AshlarProp {
+//!             prop: server.load("props/oak.ashprop"),
+//!             materials: server.load("materials/library.materials.ron"),
+//!         },
+//!         Transform::from_xyz(4.0, 0.0, -2.0),
+//!     ));
+//! }
+//!
+//! App::new()
+//!     .add_plugins((DefaultPlugins, AshlarPlugin::default()))
+//!     .add_systems(Startup, setup)
+//!     .run();
+//! ```
+//!
+//! [`AshlarPlugin::crossfade`]: crate::baked::AshlarPlugin::crossfade
+//! [`AshlarPlugin::bands`]: crate::baked::AshlarPlugin::bands
+use std::collections::HashMap;
+
+use anyhow::{Context, Result};
+use ashlar::prop::{Prop, PropLevel};
+use bevy::{
+    asset::{AssetLoader, LoadContext, LoadState, io::Reader},
+    camera::visibility::VisibilityRange,
+    light::NotShadowCaster,
+    prelude::*,
+    render::renderer::RenderDevice,
+};
+
+use crate::baked::{
+    AshlarCache, AshlarCrossfade, AshlarFailed, AshlarSpawned, AssetChanges, MaterialLibraryAsset,
+    abrupt, band, boxed, content_hash, extend_band,
+};
+
+/// The file extension a baked prop is loaded from.
+pub const PROP_EXTENSION: &str = "ashprop";
+
+/// A baked prop, as loaded from a `.ashprop` file, with its meshes uploaded.
+#[derive(Asset, TypePath, Debug)]
+pub struct PropAsset {
+    /// The prop as read: levels, colliders, bounds.
+    pub prop: Prop,
+    /// One mesh per piece per level, indexed as `prop.levels[l].pieces[p]`.
+    /// Each is a labelled sub-asset of the file ([`piece_label`]), so every
+    /// copy of the prop shares it; a piece identical to one an earlier level
+    /// drew is that earlier piece's mesh and has no label of its own. An
+    /// impostor level has none.
+    #[dependency]
+    pub meshes: Vec<Vec<Handle<Mesh>>>,
+}
+
+/// The label of piece `piece` of level `level` in a `.ashprop` file, as in
+/// `props/oak.ashprop#level0/piece1`.
+#[must_use]
+pub fn piece_label(level: usize, piece: usize) -> String {
+    format!("level{level}/piece{piece}")
+}
+
+/// Loads [`PropAsset`]s, uploading every piece once.
+#[derive(Default, TypePath)]
+pub struct PropLoader;
+
+impl AssetLoader for PropLoader {
+    type Asset = PropAsset;
+    type Settings = ();
+    type Error = BevyError;
+
+    async fn load(
+        &self,
+        reader: &mut dyn Reader,
+        (): &(),
+        load_context: &mut LoadContext<'_>,
+    ) -> Result<Self::Asset, Self::Error> {
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).await?;
+        let path = load_context.path().to_string();
+        let prop = Prop::read(&bytes)
+            .with_context(|| format!("reading prop {path}"))
+            .map_err(boxed)?;
+        let meshes = upload(&prop, load_context)
+            .with_context(|| format!("uploading prop {path}"))
+            .map_err(boxed)?;
+        Ok(PropAsset { prop, meshes })
+    }
+
+    fn extensions(&self) -> &[&str] {
+        &[PROP_EXTENSION]
+    }
+}
+
+/// Every piece's mesh as a labelled sub-asset, one upload per distinct mesh.
+fn upload(prop: &Prop, load_context: &mut LoadContext<'_>) -> Result<Vec<Vec<Handle<Mesh>>>> {
+    let mut uploaded: HashMap<u64, Handle<Mesh>> = HashMap::new();
+    let mut meshes = Vec::with_capacity(prop.levels.len());
+    for (level_index, level) in prop.levels.iter().enumerate() {
+        let mut level_meshes = Vec::with_capacity(level.pieces.len());
+        for (piece_index, piece) in level.pieces.iter().enumerate() {
+            let key = content_hash(&piece.mesh, Vec3::ZERO);
+            let handle = if let Some(handle) = uploaded.get(&key) {
+                handle.clone()
+            } else {
+                let label = piece_label(level_index, piece_index);
+                let mesh = crate::mesh(&piece.mesh).with_context(|| label.clone())?;
+                let handle = load_context.add_labeled_asset(label, mesh);
+                uploaded.insert(key, handle.clone());
+                handle
+            };
+            level_meshes.push(handle);
+        }
+        meshes.push(level_meshes);
+    }
+    Ok(meshes)
+}
+
+/// Ask for a baked prop dressed in a material library. The entity's own
+/// [`Transform`] places the prop; its pieces are spawned as children.
+#[derive(Component, Clone, Debug)]
+#[require(Transform, Visibility)]
+pub struct AshlarProp {
+    /// The `.ashprop` file.
+    pub prop: Handle<PropAsset>,
+    /// The `.materials.ron` library its pieces' material keys resolve in.
+    pub materials: Handle<MaterialLibraryAsset>,
+}
+
+/// One drawable piece of a spawned prop.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AshlarPropPiece {
+    /// The first level that draws it. A piece coarser levels left unchanged
+    /// draws on through them, and its [`VisibilityRange`] says to what distance.
+    pub level: usize,
+    /// Its index among that level's pieces.
+    pub piece: usize,
+}
+
+/// Sent once per [`AshlarProp`] entity when its children have been spawned.
+#[derive(Message, Clone, Copy, Debug)]
+pub struct AshlarPropSpawned {
+    /// The [`AshlarProp`] entity.
+    pub entity: Entity,
+}
+
+/// The [`VisibilityRange`] of level `index` of a prop, exactly as
+/// [`level_range`](crate::baked::level_range) answers for a building's:
+/// `None` for a prop with one level that draws at every distance.
+#[must_use]
+pub fn prop_level_range(
+    levels: &[PropLevel],
+    index: usize,
+    crossfade: f32,
+) -> Option<VisibilityRange> {
+    let untils: Vec<Option<f32>> = levels.iter().map(|level| level.until).collect();
+    band(&untils, index, crossfade)
+}
+
+/// One child of a spawned prop: its mesh, material, piece, band, and whether
+/// it casts shadows.
+type PieceSpawn = (
+    Handle<Mesh>,
+    Handle<StandardMaterial>,
+    AshlarPropPiece,
+    Option<VisibilityRange>,
+    bool,
+);
+
+/// Everything one prop spawns, resolved once per prop and library pair.
+pub(crate) struct PropSpawn {
+    pieces: Vec<PieceSpawn>,
+}
+
+/// Register the prop half of [`AshlarPlugin`](crate::baked::AshlarPlugin).
+pub(crate) fn build(app: &mut App) {
+    app.init_asset::<PropAsset>()
+        .register_asset_loader(PropLoader)
+        .add_message::<AshlarPropSpawned>()
+        .add_systems(Update, (reload_props, spawn_props).chain());
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a Bevy system's parameters are its dependencies"
+)]
+fn spawn_props(
+    mut commands: Commands,
+    roots: Query<(Entity, &AshlarProp), (Without<AshlarSpawned>, Without<AshlarFailed>)>,
+    props: Res<Assets<PropAsset>>,
+    libraries: Res<Assets<MaterialLibraryAsset>>,
+    server: Res<AssetServer>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut cache: ResMut<AshlarCache>,
+    lod: Res<AshlarCrossfade>,
+    device: Option<Res<RenderDevice>>,
+    mut spawned: MessageWriter<AshlarPropSpawned>,
+) {
+    // Decided per spawn, as for a building: a browser's device arrives late.
+    let cut = lod.bands.abrupt_on(device.as_deref());
+    for (entity, request) in &roots {
+        for (id, what) in [
+            (request.prop.id().untyped(), "prop"),
+            (request.materials.id().untyped(), "material library"),
+        ] {
+            if let Some(LoadState::Failed(error)) = server.get_load_state(id) {
+                let reason = format!("the {what} failed to load: {error}");
+                tracing::error!("{reason}");
+                commands.entity(entity).insert(AshlarFailed(reason));
+            }
+        }
+        let (Some(prop), Some(library)) =
+            (props.get(&request.prop), libraries.get(&request.materials))
+        else {
+            continue;
+        };
+        let key = (request.prop.id(), request.materials.id());
+        let resolved = match cache.prop_templates.get(&key) {
+            Some(template) => Ok(template.clone()),
+            None => resolve(
+                prop,
+                (request.materials.id(), library),
+                lod.crossfade,
+                &mut cache,
+                &server,
+                &mut materials,
+            )
+            .map(|spawn| {
+                let template = std::sync::Arc::new(spawn);
+                cache.prop_templates.insert(key, template.clone());
+                template
+            }),
+        };
+        match resolved {
+            Ok(spawn) => {
+                commands.entity(entity).with_children(|parent| {
+                    for (mesh, material, piece, range, casts) in &spawn.pieces {
+                        let mut child = parent.spawn((
+                            Mesh3d(mesh.clone()),
+                            MeshMaterial3d(material.clone()),
+                            Transform::IDENTITY,
+                            *piece,
+                        ));
+                        if let Some(range) = range {
+                            child.insert(if cut { abrupt(range) } else { range.clone() });
+                        }
+                        if !casts {
+                            child.insert(NotShadowCaster);
+                        }
+                    }
+                });
+                commands.entity(entity).insert(AshlarSpawned);
+                spawned.write(AshlarPropSpawned { entity });
+            }
+            Err(error) => {
+                let reason = format!("{error:#}");
+                tracing::error!("spawning a prop: {reason}");
+                commands.entity(entity).insert(AshlarFailed(reason));
+            }
+        }
+    }
+}
+
+/// Resolve every piece of one prop against one library: its material, created
+/// through the shared cache, and its band.
+fn resolve(
+    asset: &PropAsset,
+    (library_id, library): (AssetId<MaterialLibraryAsset>, &MaterialLibraryAsset),
+    crossfade: f32,
+    cache: &mut AshlarCache,
+    server: &AssetServer,
+    materials: &mut Assets<StandardMaterial>,
+) -> Result<PropSpawn> {
+    let levels = &asset.prop.levels;
+    let mut pieces: Vec<PieceSpawn> = Vec::new();
+    // The pieces of the level before, by what makes two the same drawing: one
+    // that did not change at this level extends that entity's band.
+    let mut previous: HashMap<(AssetId<Mesh>, AssetId<StandardMaterial>, bool), usize> =
+        HashMap::new();
+    for (level_index, level) in levels.iter().enumerate() {
+        // The impostor runtime draws an impostor level; see the module docs.
+        if level.impostor.is_some() {
+            previous.clear();
+            continue;
+        }
+        let range = prop_level_range(levels, level_index, crossfade);
+        let mut current = HashMap::new();
+        for (piece_index, piece) in level.pieces.iter().enumerate() {
+            let label = format!(
+                "prop {} {}",
+                asset.prop.id,
+                piece_label(level_index, piece_index)
+            );
+            let binding = ashlar::Binding::new(piece.material.clone());
+            let definition = library.0.materials.get(&piece.material).with_context(|| {
+                format!(
+                    "{label} wears {}, which the material library does not hold",
+                    piece.material
+                )
+            })?;
+            crate::files_only(definition, &binding, &label)?;
+            if piece.mesh.positions.is_empty() {
+                continue;
+            }
+            let mesh = asset
+                .meshes
+                .get(level_index)
+                .and_then(|level| level.get(piece_index))
+                .with_context(|| format!("{label} has no uploaded mesh"))?
+                .clone();
+            let material = cache.material(library_id, &binding, definition, server, materials);
+            let same = (mesh.id(), material.id(), level.cast_shadows);
+            if let Some(&at) = previous.get(&same) {
+                let spawn: &mut PieceSpawn = &mut pieces[at];
+                spawn.3 = extend_band(spawn.3.as_ref(), range.as_ref());
+                current.insert(same, at);
+                continue;
+            }
+            current.insert(same, pieces.len());
+            pieces.push((
+                mesh,
+                material,
+                AshlarPropPiece {
+                    level: level_index,
+                    piece: piece_index,
+                },
+                range.clone(),
+                level.cast_shadows,
+            ));
+        }
+        previous = current;
+    }
+    Ok(PropSpawn { pieces })
+}
+
+/// Keep spawned props in step with their files, as buildings are: a changed
+/// prop or library respawns what wears it, a file that finished loading clears
+/// an earlier failure, and an asset nothing holds leaves the cache.
+fn reload_props(
+    mut commands: Commands,
+    mut prop_events: MessageReader<AssetEvent<PropAsset>>,
+    mut library_events: MessageReader<AssetEvent<MaterialLibraryAsset>>,
+    roots: Query<(Entity, &AshlarProp, Option<&Children>, Has<AshlarFailed>)>,
+    pieces: Query<(), With<AshlarPropPiece>>,
+    mut cache: ResMut<AshlarCache>,
+) {
+    let props = AssetChanges::read(&mut prop_events);
+    let libraries = AssetChanges::read(&mut library_events);
+    if props.is_empty() && libraries.is_empty() {
+        return;
+    }
+    cache
+        .prop_templates
+        .retain(|(prop, _), _| !props.stale.contains(prop));
+    cache.purge_libraries(&libraries.stale);
+    for (entity, request, children, failed) in &roots {
+        let prop = request.prop.id();
+        let materials = request.materials.id();
+        if props.modified.contains(&prop) || libraries.modified.contains(&materials) {
+            for child in children.into_iter().flatten() {
+                if pieces.contains(*child) {
+                    commands.entity(*child).despawn();
+                }
+            }
+            commands
+                .entity(entity)
+                .remove::<(AshlarSpawned, AshlarFailed)>();
+        } else if failed && (props.loaded.contains(&prop) || libraries.loaded.contains(&materials))
+        {
+            commands.entity(entity).remove::<AshlarFailed>();
+        }
+    }
+}

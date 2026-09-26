@@ -13,7 +13,9 @@
 //! - `<directory>/library.materials.ron`: the material library naming those
 //!   files, which `ashlar_bevy::prelude::AshlarPlugin` loads as an asset;
 //! - `<path>.ashlar`: a building meshed at every level of detail, which the
-//!   same plugin loads and spawns.
+//!   same plugin loads and spawns;
+//! - `<path>.ashprop`: a prop a game generated, with its levels and colliders
+//!   ([`Content::write_prop`]), which the same plugin loads too.
 //!
 //! ```no_run
 //! use ashlar::LodPolicy;
@@ -49,7 +51,8 @@
 //! hash of everything that decides it, so a content step re-run after a small
 //! change redoes only that change. A material is cached with the definitions
 //! it shares a set with, and invalidated by any change to the graph library;
-//! a building by its recipe and ladder. A file whose bytes are already on disk
+//! a building by its recipe and ladder. A prop is not cached: writing one is
+//! serialising it, and a key would be those same bytes. A file whose bytes are already on disk
 //! is never rewritten, cache or not, so a warm run touches nothing a game's
 //! file watcher would reload.
 //!
@@ -69,6 +72,7 @@ use std::{
 use ashlar::{
     Bake, BakedBuilding, BakedError, Binding, Building, LodPolicy, MaterialLibrary, MeshError,
     Surface, ValidationError,
+    prop::{Prop, PropError},
 };
 use ashlar_manifold::ManifoldMesher;
 use ashlar_material::{
@@ -103,6 +107,9 @@ pub enum ContentError {
     /// A baked building would not serialize.
     #[error(transparent)]
     Baked(#[from] BakedError),
+    /// A prop does not validate or would not serialize.
+    #[error(transparent)]
+    Prop(#[from] PropError),
     /// A library would not serialize.
     #[error("serializing {what}: {message}")]
     Serialize {
@@ -190,6 +197,15 @@ pub struct BuildingWritten {
     pub elapsed: Duration,
     /// Whether the cache had it.
     pub cached: bool,
+}
+
+/// What [`Content::write_prop`] wrote.
+#[derive(Debug)]
+pub struct PropWritten {
+    /// Triangles per level, level zero first; an impostor level counts none.
+    pub triangles: Vec<usize>,
+    /// Bytes written.
+    pub bytes: usize,
 }
 
 impl Content {
@@ -419,6 +435,25 @@ impl Content {
             bytes: data.len(),
             elapsed,
             cached,
+        })
+    }
+
+    /// Write `prop` to `path`, relative to the root, as a `.ashprop` file.
+    ///
+    /// Nothing is meshed or baked here: a prop's meshes are what the game's
+    /// generator made. What this adds over [`Prop::write`] is the root, the
+    /// atomic write, and leaving a file with the same bytes alone.
+    ///
+    /// # Errors
+    ///
+    /// [`ContentError::Prop`] for a prop that does not validate, or a file that
+    /// does not write.
+    pub fn write_prop(&self, path: &str, prop: &Prop) -> Result<PropWritten, ContentError> {
+        let data = prop.write()?;
+        self.write_file(path, &data)?;
+        Ok(PropWritten {
+            triangles: prop.triangles(),
+            bytes: data.len(),
         })
     }
 
