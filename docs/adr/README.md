@@ -16,3 +16,4 @@ They are what to read when something looks surprising and you want to know why.
 | [0004](0004-strand-layers.md) | Grass, fur and moss are strands scattered from the material's own fields |
 | [0005](0005-merged-geometry-and-damage.md) | Merged buildings, interiors, face provenance, and damage as data |
 | [0006](0006-baked-buildings-and-lod.md) | Buildings bake to files with levels of detail, like materials do |
+| [0007](0007-props-cutouts-and-impostors.md) | Props, cut-out and translucent materials, vertex data and impostors |

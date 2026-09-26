@@ -25,6 +25,7 @@
   - [0004 Strand layers](adr/0004-strand-layers.md)
   - [0005 Merged geometry and damage](adr/0005-merged-geometry-and-damage.md)
   - [0006 Baked buildings and levels of detail](adr/0006-baked-buildings-and-lod.md)
+  - [0007 Props, cut-out materials and impostors](adr/0007-props-cutouts-and-impostors.md)
 
 ---
 
