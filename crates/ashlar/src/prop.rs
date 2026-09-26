@@ -36,6 +36,8 @@
 //! ```
 //!
 //! [`MaterialLibrary`]: crate::MaterialLibrary
+use std::collections::BTreeMap;
+
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
 
@@ -70,6 +72,10 @@ pub struct Prop {
     /// The axis-aligned box around the prop, minimum then maximum, in its own
     /// frame: what a game culls, streams and places by without reading a mesh.
     pub bounds: [DVec3; 2],
+    /// Named tables of numbers a game's shaders read beside the meshes, such
+    /// as a tree's wind pivots: one table per prop rather than a copy on every
+    /// vertex. ashlar stores and validates them and gives them no meaning.
+    pub tables: BTreeMap<String, Vec<f32>>,
 }
 
 /// One level of detail of a prop. The default draws nothing, to any
@@ -282,6 +288,7 @@ impl Prop {
             levels,
             colliders,
             bounds: [DVec3::ZERO; 2],
+            tables: BTreeMap::new(),
         };
         prop.bounds = prop.fitted_bounds();
         prop
@@ -338,6 +345,14 @@ impl Prop {
     /// The first thing that does not hold.
     pub fn check(&self) -> Result<(), ValidationError> {
         crate::name(&self.id, "id")?;
+        for (name, values) in &self.tables {
+            crate::name(name, "tables")?;
+            require(
+                values.iter().all(|value| value.is_finite()),
+                &format!("tables[{name}]"),
+                "table values must be finite",
+            )?;
+        }
         require(!self.levels.is_empty(), "levels", "a prop has no levels")?;
         let last = self.levels.len() - 1;
         for (index, level) in self.levels.iter().enumerate() {
@@ -434,6 +449,7 @@ impl Prop {
             bounds: self.bounds.map(|corner| corner.to_array()),
             colliders: self.colliders.clone(),
             levels,
+            tables: self.tables.clone(),
         };
         let manifest = container::manifest_text(&manifest)?;
         Ok(container::write(&IDENTIFIER, VERSION, &manifest, &table))
@@ -476,6 +492,7 @@ impl Prop {
             levels,
             colliders: manifest.colliders,
             bounds: manifest.bounds.map(DVec3::from_array),
+            tables: manifest.tables,
         };
         prop.check()?;
         Ok(prop)
@@ -490,6 +507,10 @@ struct Manifest {
     bounds: [[f64; 3]; 2],
     colliders: Vec<PropCollider>,
     levels: Vec<ManifestLevel>,
+    // Skipped when empty, so a prop without tables writes the manifest it
+    // always did.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    tables: BTreeMap<String, Vec<f32>>,
 }
 
 #[derive(Serialize, Deserialize)]

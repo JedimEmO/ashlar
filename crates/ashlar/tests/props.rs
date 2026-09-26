@@ -529,3 +529,17 @@ fn a_server_reads_colliders_off_the_file() {
         [DVec3::new(-0.25, 0.0, -0.25), DVec3::new(0.25, 2.0, 0.25)]
     );
 }
+
+#[test]
+fn tables_round_trip_and_are_checked() {
+    let mut prop = tree();
+    prop.tables.insert(
+        "pivots".to_owned(),
+        vec![0.0, 1.5, 0.0, -1.0, 0.0, 1.0, 0.0, 4.0],
+    );
+    let back = Prop::read(&prop.write().expect("writes")).expect("reads");
+    assert_eq!(back.tables, prop.tables);
+    prop.tables.insert("bad".to_owned(), vec![f32::NAN]);
+    let error = prop.check().expect_err("a NaN is refused");
+    assert!(error.to_string().contains("tables[bad]"), "{error}");
+}

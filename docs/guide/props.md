@@ -176,3 +176,10 @@ so a forest's own entities switch at the same distances.
 `AshlarProp` is for the rest.
 
 `cargo run --example prop -p ashlar-bevy` builds a small prop in code, writes it and loads it back.
+
+## Tables
+
+A prop can carry named tables of numbers in `Prop::tables`, for data a game's
+shader reads once per prop rather than once per vertex: a tree's wind pivots,
+say, indexed by a small per-vertex attribute. ashlar checks that the values are
+finite and stores them in the file's manifest; what they mean is the game's.

@@ -12,6 +12,10 @@ been released yet, so this section is the whole story so far.
 
 ### Added
 
+- **Prop tables** (2026-09-26). `Prop::tables` holds named `Vec<f32>` tables
+  a game's shaders read beside the meshes, such as a tree's wind pivots, once
+  per prop instead of on every vertex. Validated finite, carried in the
+  manifest, and left out of it when empty, so existing files are unchanged.
 - **Props and vertex data** (2026-09-26, ADR 0007). `TriangleMesh` carries
   optional `colors` and named `attributes` (`VertexData`: `F32` to `F32x4` and
   `U32`, one value per position), kept with their vertex by `weld`, `unweld`,
