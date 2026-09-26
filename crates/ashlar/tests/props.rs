@@ -113,7 +113,7 @@ fn tree() -> Prop {
                 pieces: Vec::new(),
                 impostor: Some(ImpostorRef {
                     albedo: "impostors/tree/albedo.ktx2".into(),
-                    normal: "impostors/tree/normal.ktx2".into(),
+                    normal_depth: "impostors/tree/normal_depth.ktx2".into(),
                     frames: 8,
                     frame_px: 128,
                     radius: 1.5,
@@ -398,12 +398,16 @@ fn a_prop_is_checked_by_path() {
     assert_eq!(path(short), "levels[0].pieces[0].mesh.uvs");
 
     let mut frames = tree();
-    frames.levels[2].impostor.as_mut().expect("impostor").frames = 0;
+    frames.levels[2].impostor.as_mut().expect("impostor").frames = 1;
     assert_eq!(path(frames), "levels[2].impostor.frames");
 
     let mut key = tree();
-    key.levels[2].impostor.as_mut().expect("impostor").normal = String::new();
-    assert_eq!(path(key), "levels[2].impostor.normal");
+    key.levels[2]
+        .impostor
+        .as_mut()
+        .expect("impostor")
+        .normal_depth = String::new();
+    assert_eq!(path(key), "levels[2].impostor.normal_depth");
 
     let mut flat = tree();
     flat.colliders[2] = PropCollider::ConvexHull(ConvexSolid {
@@ -491,7 +495,7 @@ fn bad_prop_files_are_refused_by_kind() {
     let missing = join(&manifest.replace("mesh: 0", "mesh: 99"), &rest);
     assert!(matches!(Prop::read(&missing), Err(PropError::Mesh(_))));
 
-    let invalid = join(&manifest.replace("frames: 8", "frames: 0"), &rest);
+    let invalid = join(&manifest.replace("frames: 8", "frames: 1"), &rest);
     assert!(
         matches!(Prop::read(&invalid), Err(PropError::Invalid(error)) if error.path == "levels[2].impostor.frames")
     );

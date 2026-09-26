@@ -88,7 +88,7 @@ fn tree() -> Prop {
                 pieces: Vec::new(),
                 impostor: Some(ImpostorRef {
                     albedo: "impostors/tree/albedo.ktx2".into(),
-                    normal: "impostors/tree/normal.ktx2".into(),
+                    normal_depth: "impostors/tree/normal_depth.ktx2".into(),
                     frames: 8,
                     frame_px: 64,
                     radius: 2.0,
