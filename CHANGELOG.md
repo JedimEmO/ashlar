@@ -12,6 +12,20 @@ been released yet, so this section is the whole story so far.
 
 ### Added
 
+- **A content cache** (2026-09-26). `Content::cache` keeps every bake and
+  meshing under a directory, keyed by a BLAKE3 hash of what decides it: a
+  material set by its definitions, the graph library, the resolution and the
+  encoding; a building by its recipe, its ladder and the mesher. A re-run
+  replays unchanged work and redoes only what changed, with the same bytes an
+  uncached run writes. `MaterialsWritten::cached` and `BuildingWritten::cached`
+  say what came from it. Independently, `Content::write_file` now leaves a file
+  alone when its bytes are already there, so a warm run rewrites nothing and a
+  watching game reloads nothing.
+- **Libraries in named asset sources** (2026-09-26). A `.materials.ron` loaded
+  from a named source such as `generated://` resolves its maps and strand sets
+  in that source, and the `MaterialLibraryAsset` it becomes holds its keys
+  qualified with it, so a game can mount its content step's output as a
+  source of its own. A library in the default source is unchanged.
 - **A manual and a site** (2026-09-26). The docs folder is an mdBook: an
   introduction, getting started, the preview, a tour of the kits, the
   architecture and a glossary beside the existing guides and the decisions.

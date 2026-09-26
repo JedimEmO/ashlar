@@ -214,3 +214,148 @@ fn review_pngs_land_beside_the_maps_and_the_library_still_names_the_ktx2() {
         .expect("the library is written");
     assert!(!text.contains(".png"), "the library names the KTX2 files");
 }
+
+/// Every file under `root`, by path relative to it, with its bytes.
+fn tree(root: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    fn walk(
+        root: &std::path::Path,
+        dir: &std::path::Path,
+        out: &mut std::collections::BTreeMap<String, Vec<u8>>,
+    ) {
+        for entry in std::fs::read_dir(dir).expect("a readable directory") {
+            let path = entry.expect("an entry").path();
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else {
+                let relative = path.strip_prefix(root).expect("under the root");
+                out.insert(
+                    relative.to_string_lossy().into_owned(),
+                    std::fs::read(&path).expect("a readable file"),
+                );
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+/// Paving at two tints: two sets, with a second key sharing the first set
+/// because it differs only in its repeat.
+fn pavings(tint: [f32; 3]) -> MaterialLibrary {
+    use ashlar::ParamValue;
+    let mut definitions = stdlib::materials();
+    definitions
+        .materials
+        .retain(|key, _| key == "library:paving-slabs");
+    let paving = definitions.materials["library:paving-slabs"].clone();
+    let mut tinted = paving.clone();
+    let Surface::Graph(bake) = &mut tinted.surface else {
+        panic!("a library definition names its graph");
+    };
+    bake.params
+        .insert("tint".to_owned(), ParamValue::Color(tint));
+    let mut wide = paving;
+    wide.tile_metres = [4.0, 4.0];
+    definitions
+        .materials
+        .insert("game:paving-tinted".to_owned(), tinted);
+    definitions
+        .materials
+        .insert("game:paving-wide".to_owned(), wide);
+    definitions
+}
+
+#[test]
+fn a_warm_cache_replays_every_file_and_bakes_nothing() {
+    let cache = tempfile::tempdir().expect("a temp dir");
+    let cold = tempfile::tempdir().expect("a temp dir");
+    let warm = tempfile::tempdir().expect("a temp dir");
+    let content = |root: &std::path::Path| {
+        Content::new(root)
+            .resolution(Some(256))
+            .cache(Some(cache.path()))
+    };
+    let uncached = tempfile::tempdir().expect("a temp dir");
+    let definitions = pavings([0.8, 0.7, 0.6]);
+
+    let first = content(cold.path())
+        .write_materials(&stdlib::graphs(), &definitions, "materials")
+        .expect("materials write");
+    assert_eq!(first.sets.len(), 2, "the wide paving shares a set");
+    assert!(first.cached.is_empty());
+    let baked = content(cold.path())
+        .write_building("buildings/shed.ashlar", &building(), &LodPolicy::ladder())
+        .expect("the building writes");
+    assert!(!baked.cached);
+
+    let second = content(warm.path())
+        .write_materials(&stdlib::graphs(), &definitions, "materials")
+        .expect("materials write");
+    assert!(second.sets.is_empty(), "nothing is baked twice");
+    assert_eq!(second.cached.len(), 2);
+    assert_eq!(second.library, first.library);
+    let replayed = content(warm.path())
+        .write_building("buildings/shed.ashlar", &building(), &LodPolicy::ladder())
+        .expect("the building writes");
+    assert!(replayed.cached);
+    assert_eq!(replayed.triangles, baked.triangles);
+    assert!(tree(cold.path()) == tree(warm.path()), "the same bytes");
+
+    // And the cache changes nothing about what is written.
+    Content::new(uncached.path())
+        .resolution(Some(256))
+        .write_materials(&stdlib::graphs(), &definitions, "materials")
+        .expect("materials write");
+    Content::new(uncached.path())
+        .write_building("buildings/shed.ashlar", &building(), &LodPolicy::ladder())
+        .expect("the building writes");
+    assert!(tree(cold.path()) == tree(uncached.path()), "the same bytes");
+}
+
+#[test]
+fn a_changed_parameter_bakes_only_its_own_set() {
+    let cache = tempfile::tempdir().expect("a temp dir");
+    let root = tempfile::tempdir().expect("a temp dir");
+    let content = Content::new(root.path())
+        .resolution(Some(256))
+        .cache(Some(cache.path()));
+    content
+        .write_materials(&stdlib::graphs(), &pavings([0.8, 0.7, 0.6]), "materials")
+        .expect("materials write");
+    let again = content
+        .write_materials(&stdlib::graphs(), &pavings([0.5, 0.5, 0.9]), "materials")
+        .expect("materials write");
+    assert_eq!(
+        again
+            .sets
+            .iter()
+            .map(|(key, _)| key.as_str())
+            .collect::<Vec<_>>(),
+        ["game:paving-tinted"]
+    );
+    assert_eq!(again.cached, ["game:paving-wide"]);
+}
+
+#[test]
+fn an_unchanged_file_is_not_rewritten() {
+    let root = tempfile::tempdir().expect("a temp dir");
+    let content = Content::new(root.path());
+    content.write_file("a.bin", b"same").expect("first write");
+    let path = root.path().join("a.bin");
+    let before = std::fs::metadata(&path)
+        .expect("written")
+        .modified()
+        .expect("a time");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    content.write_file("a.bin", b"same").expect("second write");
+    let after = std::fs::metadata(&path)
+        .expect("written")
+        .modified()
+        .expect("a time");
+    assert_eq!(before, after, "the same bytes are left alone");
+    content
+        .write_file("a.bin", b"different")
+        .expect("third write");
+    assert_eq!(std::fs::read(&path).expect("written"), b"different");
+}

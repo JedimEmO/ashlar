@@ -105,7 +105,7 @@ use std::collections::{BTreeMap, HashMap};
 use anyhow::{Context, Result};
 use ashlar::{BakedBuilding, MaterialLibrary};
 use bevy::{
-    asset::{AssetLoader, LoadContext, LoadState, io::Reader},
+    asset::{AssetLoader, AssetPath, LoadContext, LoadState, io::AssetSourceId, io::Reader},
     camera::visibility::VisibilityRange,
     prelude::*,
     render::renderer::RenderDevice,
@@ -123,6 +123,13 @@ pub const LIBRARY_EXTENSION: &str = "materials.ron";
 pub struct BakedBuildingAsset(pub BakedBuilding);
 
 /// A material library, as loaded from a `.materials.ron` file.
+///
+/// A library's keys are written relative to the root it was baked under, and a
+/// game may mount that root as a named asset source (`generated://`) rather than
+/// as its default one. The loader therefore resolves every map and strand set
+/// key in the source the library itself came from, and a library loaded from a
+/// named source holds its keys qualified with it (`generated://materials/..`),
+/// so whatever loads a map from the asset loads it from beside the library.
 #[derive(Asset, TypePath, Clone, Debug)]
 pub struct MaterialLibraryAsset(pub MaterialLibrary);
 
@@ -175,9 +182,10 @@ impl AssetLoader for MaterialLibraryLoader {
         load_context: &mut LoadContext<'_>,
     ) -> Result<Self::Asset, Self::Error> {
         let path = load_context.path().to_string();
+        let source = load_context.path().source().clone_owned();
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes).await?;
-        let library = parse_library(&bytes)
+        let mut library = parse_library(&bytes)
             .with_context(|| format!("reading material library {path}"))
             .map_err(boxed)?;
         if self.preflight {
@@ -186,7 +194,7 @@ impl AssetLoader for MaterialLibraryLoader {
                 .map_err(boxed)?;
             for (key, _) in textures {
                 let bytes = load_context
-                    .read_asset_bytes(key.clone())
+                    .read_asset_bytes(in_source(&key, &source))
                     .await
                     .with_context(|| format!("opening texture {key}"))
                     .with_context(|| format!("preflighting {path}"))
@@ -200,7 +208,7 @@ impl AssetLoader for MaterialLibraryLoader {
                 .map_err(boxed)?;
             for (material, key) in sets {
                 let bytes = load_context
-                    .read_asset_bytes(key.clone())
+                    .read_asset_bytes(in_source(&key, &source))
                     .await
                     .with_context(|| format!("opening strand set {key}"))
                     .with_context(|| format!("material {material}"))
@@ -210,11 +218,49 @@ impl AssetLoader for MaterialLibraryLoader {
                     .map_err(boxed)?;
             }
         }
+        qualify(&mut library, &source);
         Ok(MaterialLibraryAsset(library))
     }
 
     fn extensions(&self) -> &[&str] {
         &[LIBRARY_EXTENSION]
+    }
+}
+
+/// `key`, relative to the root of `source`, as a path in that source.
+fn in_source(key: &str, source: &AssetSourceId<'static>) -> AssetPath<'static> {
+    AssetPath::from(key.to_owned()).with_source(source.clone())
+}
+
+/// Qualify every key `library` names with `source`, unless it is the default
+/// source, where a bare key already resolves and a library stays byte for byte
+/// the one on disk.
+fn qualify(library: &mut MaterialLibrary, source: &AssetSourceId<'static>) {
+    if matches!(source, AssetSourceId::Default) {
+        return;
+    }
+    let qualify = |key: &mut Option<String>| {
+        if let Some(key) = key {
+            *key = in_source(key, source).to_string();
+        }
+    };
+    for definition in library.materials.values_mut() {
+        if let ashlar::Surface::Files {
+            base_color,
+            normal,
+            orm,
+            height,
+            emissive,
+            baked_from: _,
+        } = &mut definition.surface
+        {
+            for key in [base_color, normal, orm, height, emissive] {
+                qualify(key);
+            }
+        }
+        if let Some(strands) = &mut definition.strands {
+            qualify(&mut strands.baked_set);
+        }
     }
 }
 

@@ -330,6 +330,7 @@ dependencies = [
  "ashlar",
  "ashlar-manifold",
  "ashlar-material",
+ "blake3",
  "half",
  "image",
  "ron",

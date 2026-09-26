@@ -28,6 +28,8 @@ image.workspace = true
 half = "2"
 # Unique files beside each destination keep concurrent content writes atomic.
 tempfile.workspace = true
+# `Content::cache`: outputs keyed by a hash of their inputs.
+blake3.workspace = true
 
 [lints]
 workspace = true

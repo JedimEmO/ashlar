@@ -590,3 +590,81 @@ fn auto_bands_crossfade_natively_without_a_render_device() {
     assert!(Bands::Abrupt.abrupt_on(None));
     assert_eq!(AshlarPlugin::default().bands, Bands::Auto);
 }
+
+/// A library under a named asset source resolves its maps in that source,
+/// not in the default one: a game that mounts its generated content as
+/// `generated://` gets its maps from beside the library, and the asset it
+/// loads carries keys that say so.
+#[test]
+fn a_library_in_a_named_source_resolves_its_maps_there() {
+    use ashlar_bevy::baked::MaterialLibraryAsset;
+    use bevy::asset::{AssetApp, io::AssetSourceBuilder};
+
+    let generated = fixture();
+    let mut map = Vec::new();
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([200, 190, 170, 255]))
+        .write_to(&mut std::io::Cursor::new(&mut map), image::ImageFormat::Png)
+        .unwrap();
+    write(generated.path(), "materials/plaster/base.png", &map);
+    let mut library = library();
+    library.materials.insert(
+        "test:plaster".to_owned(),
+        MaterialDefinition {
+            surface: Surface::Files {
+                base_color: Some("materials/plaster/base.png".to_owned()),
+                normal: None,
+                orm: None,
+                height: None,
+                emissive: None,
+                baked_from: None,
+            },
+            ..MaterialDefinition::default()
+        },
+    );
+    write(
+        generated.path(),
+        "materials/named.materials.ron",
+        ron::to_string(&library).unwrap().as_bytes(),
+    );
+
+    // The default source is empty, so a bare key would find nothing.
+    let empty = TempDir::new().unwrap();
+    let mut app = App::new();
+    app.register_asset_source(
+        "generated",
+        AssetSourceBuilder::platform_default(&generated.path().to_string_lossy(), None),
+    );
+    app.add_plugins((
+        MinimalPlugins,
+        AssetPlugin {
+            file_path: empty.path().to_string_lossy().into_owned(),
+            ..default()
+        },
+        TransformPlugin,
+    ))
+    .init_asset::<Mesh>()
+    .init_asset::<Image>()
+    .init_asset::<StandardMaterial>()
+    .add_plugins(AshlarPlugin::default());
+
+    let root = spawn(
+        &mut app,
+        "generated://buildings/row.ashlar",
+        "generated://materials/named.materials.ron",
+    );
+    settle(&mut app, &[root]);
+    assert!(
+        !app.world().entity(root).contains::<AshlarFailed>(),
+        "{:?}",
+        app.world().entity(root).get::<AshlarFailed>()
+    );
+    let libraries = app.world().resource::<Assets<MaterialLibraryAsset>>();
+    let (_, loaded) = libraries.iter().next().unwrap();
+    let Surface::Files { base_color, .. } = &loaded.0.materials["test:plaster"].surface else {
+        panic!("the library keeps its file surface");
+    };
+    assert_eq!(
+        base_color.as_deref(),
+        Some("generated://materials/plaster/base.png")
+    );
+}

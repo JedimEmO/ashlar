@@ -43,6 +43,16 @@
 //! Every write goes through a temporary file and a rename, so a game reading
 //! the asset directory while the step runs never sees half a file.
 //!
+//! # Caching
+//!
+//! [`Content::cache`] keeps what each bake and each meshing wrote, keyed by a
+//! hash of everything that decides it, so a content step re-run after a small
+//! change redoes only that change. A material is cached with the definitions
+//! it shares a set with, and invalidated by any change to the graph library;
+//! a building by its recipe and ladder. A file whose bytes are already on disk
+//! is never rewritten, cache or not, so a warm run touches nothing a game's
+//! file watcher would reload.
+//!
 //! # Looking at the maps
 //!
 //! A KTX2 file is what a game should load and not what an image viewer opens.
@@ -57,7 +67,8 @@ use std::{
 };
 
 use ashlar::{
-    BakedError, Binding, Building, LodPolicy, MaterialLibrary, MeshError, ValidationError,
+    Bake, BakedBuilding, BakedError, Binding, Building, LodPolicy, MaterialLibrary, MeshError,
+    Surface, ValidationError,
 };
 use ashlar_manifold::ManifoldMesher;
 use ashlar_material::{
@@ -66,6 +77,8 @@ use ashlar_material::{
     export::{ExportError, ExportRequest, export, maps},
     ktx2::{Ktx2Error, Supercompression},
 };
+
+mod cache;
 
 /// The file name of the exported material library, inside the materials
 /// directory. The two-part extension is what `ashlar-bevy`'s loader matches.
@@ -139,6 +152,7 @@ pub struct Content {
     resolution: Option<u32>,
     supercompression: Supercompression,
     review_pngs: bool,
+    cache: Option<cache::Cache>,
 }
 
 /// What [`Content::write_materials`] wrote.
@@ -147,9 +161,11 @@ pub struct MaterialsWritten {
     /// The library it wrote, naming the files; every `Surface::Graph` of the
     /// input is a `Surface::Files` here, recording what it was baked from.
     pub library: MaterialLibrary,
-    /// One report per distinct bake: the first definition that asked for it,
-    /// and the bake's own report.
+    /// One report per distinct bake this call ran: the first definition that
+    /// asked for it, and the bake's own report.
     pub sets: Vec<(String, BakeReport)>,
+    /// The first definition of each set that came from the cache instead.
+    pub cached: Vec<String>,
     /// Bytes written, maps and strand sets and both libraries.
     pub bytes: usize,
 }
@@ -170,8 +186,10 @@ pub struct BuildingWritten {
     pub triangles: Vec<usize>,
     /// Bytes written.
     pub bytes: usize,
-    /// How long the meshing took.
+    /// How long the meshing took; zero when it came from the cache.
     pub elapsed: Duration,
+    /// Whether the cache had it.
+    pub cached: bool,
 }
 
 impl Content {
@@ -186,7 +204,18 @@ impl Content {
             resolution: None,
             supercompression: Supercompression::Zstd,
             review_pngs: false,
+            cache: None,
         }
+    }
+
+    /// Keep every bake and meshing under `directory`, keyed by its inputs, and
+    /// replay it instead of redoing it when the inputs recur. `None` turns the
+    /// cache off, which is the default. Entries are never wrong, only unused,
+    /// so deleting the directory is always safe.
+    #[must_use]
+    pub fn cache(mut self, directory: Option<impl Into<PathBuf>>) -> Self {
+        self.cache = directory.map(|directory| cache::Cache::new(directory.into()));
+        self
     }
 
     /// Bake with this many threads; `None` is one per core.
@@ -250,47 +279,92 @@ impl Content {
         directory: &str,
         backend: Backend<'_>,
     ) -> Result<MaterialsWritten, ContentError> {
-        let exported = export(&ExportRequest {
-            graphs,
-            definitions,
-            directory,
-            resolution: self.resolution,
-            threads: self.threads,
-            backend,
-        })?;
+        let graphs_text = ron_pretty(graphs, GRAPHS_FILE)?;
+        let (mut library, groups) = groups(definitions, self.resolution);
         let mut bytes = 0;
-        let mut sets = Vec::with_capacity(exported.sets.len());
-        for set in &exported.sets {
-            for (path, data) in set.files(self.supercompression)? {
-                bytes += data.len();
-                self.write_file(&path, &data)?;
-            }
-            if self.review_pngs {
-                for (name, map) in maps(&set.maps) {
-                    let path = format!("{}/{name}.png", set.directory);
-                    let data =
-                        png(map, set.maps.resolution).map_err(|message| ContentError::Png {
-                            path: self.root.join(&path),
-                            message,
-                        })?;
-                    bytes += data.len();
-                    self.write_file(&path, &data)?;
+        let mut sets = Vec::new();
+        let mut cached = Vec::new();
+        // One export per set, which is what one export of the whole library
+        // does inside: a set is named by its first definition and baked once,
+        // so the files are the same bytes either way.
+        for group in groups {
+            let key = self
+                .cache
+                .as_ref()
+                .map(|_| {
+                    let group_text = ron_pretty(&group, "a cache key")?;
+                    Ok::<_, ContentError>(cache::Key::of(
+                        "materials",
+                        &[
+                            graphs_text.as_bytes(),
+                            group_text.as_bytes(),
+                            directory.as_bytes(),
+                            format!("{:?}", self.resolution).as_bytes(),
+                            format!("{:?}", self.supercompression).as_bytes(),
+                            &[u8::from(self.review_pngs)],
+                        ],
+                    ))
+                })
+                .transpose()?;
+            let hit = key
+                .as_ref()
+                .zip(self.cache.as_ref())
+                .and_then(|(key, cache)| cache.materials(key));
+            let (exported, files) = if let Some((entry, data)) = hit {
+                cached.extend(group.materials.keys().next().cloned());
+                (entry.library, entry.files.into_iter().zip(data).collect())
+            } else {
+                let exported = export(&ExportRequest {
+                    graphs,
+                    definitions: &group,
+                    directory,
+                    resolution: self.resolution,
+                    threads: self.threads,
+                    backend,
+                })?;
+                let mut files = Vec::new();
+                for set in &exported.sets {
+                    files.extend(set.files(self.supercompression)?);
+                    if self.review_pngs {
+                        for (name, map) in maps(&set.maps) {
+                            let path = format!("{}/{name}.png", set.directory);
+                            let data = png(map, set.maps.resolution).map_err(|message| {
+                                ContentError::Png {
+                                    path: self.root.join(&path),
+                                    message,
+                                }
+                            })?;
+                            files.push((path, data));
+                        }
+                    }
+                    sets.push((set.key.clone(), set.report.clone()));
                 }
+                if let Some((key, cache)) = key.as_ref().zip(self.cache.as_ref()) {
+                    cache.store_materials(key, &exported.library, &files)?;
+                }
+                (exported.library, files)
+            };
+            for (path, data) in &files {
+                bytes += data.len();
+                self.write_file(path, data)?;
             }
-            sets.push((set.key.clone(), set.report.clone()));
+            library.materials.extend(exported.materials);
         }
         let directory = directory.trim_end_matches('/');
-        let library = ron_pretty(&exported.library, LIBRARY_FILE)?;
-        let graphs_text = ron_pretty(graphs, GRAPHS_FILE)?;
-        bytes += library.len() + graphs_text.len();
-        self.write_file(&format!("{directory}/{LIBRARY_FILE}"), library.as_bytes())?;
+        let library_text = ron_pretty(&library, LIBRARY_FILE)?;
+        bytes += library_text.len() + graphs_text.len();
+        self.write_file(
+            &format!("{directory}/{LIBRARY_FILE}"),
+            library_text.as_bytes(),
+        )?;
         self.write_file(
             &format!("{directory}/{GRAPHS_FILE}"),
             graphs_text.as_bytes(),
         )?;
         Ok(MaterialsWritten {
-            library: exported.library,
+            library,
             sets,
+            cached,
             bytes,
         })
     }
@@ -307,15 +381,44 @@ impl Content {
         building: &Building,
         ladder: &[LodPolicy],
     ) -> Result<BuildingWritten, ContentError> {
-        let started = Instant::now();
-        let baked = ashlar_manifold::bake(building, ladder, &ManifoldMesher::default())?;
-        let elapsed = started.elapsed();
-        let data = baked.write()?;
+        let mesher = ManifoldMesher::default();
+        let key = self
+            .cache
+            .as_ref()
+            .map(|_| {
+                Ok::<_, ContentError>(cache::Key::of(
+                    "building",
+                    &[
+                        ron_pretty(building.recipe(), "a cache key")?.as_bytes(),
+                        ron_pretty(&ladder, "a cache key")?.as_bytes(),
+                        format!("{mesher:?}").as_bytes(),
+                    ],
+                ))
+            })
+            .transpose()?;
+        let hit = key
+            .as_ref()
+            .zip(self.cache.as_ref())
+            .and_then(|(key, cache)| cache.building(key));
+        let (data, triangles, elapsed, cached) = if let Some(data) = hit {
+            let triangles = BakedBuilding::read(&data)?.triangles();
+            (data, triangles, Duration::ZERO, true)
+        } else {
+            let started = Instant::now();
+            let baked = ashlar_manifold::bake(building, ladder, &mesher)?;
+            let elapsed = started.elapsed();
+            let data = baked.write()?;
+            if let Some((key, cache)) = key.as_ref().zip(self.cache.as_ref()) {
+                cache.store_building(key, &data)?;
+            }
+            (data, baked.triangles(), elapsed, false)
+        };
         self.write_file(path, &data)?;
         Ok(BuildingWritten {
-            triangles: baked.triangles(),
+            triangles,
             bytes: data.len(),
             elapsed,
+            cached,
         })
     }
 
@@ -381,6 +484,11 @@ impl Content {
             return Err(ContentError::OutsideRoot(path.to_owned()));
         }
         let target = self.root.join(relative);
+        // The same bytes already there are left alone, so a warm run rewrites
+        // nothing and a watching game reloads nothing.
+        if std::fs::read(&target).is_ok_and(|existing| existing == data) {
+            return Ok(());
+        }
         let io = |source| ContentError::Io {
             path: target.clone(),
             source,
@@ -397,6 +505,48 @@ impl Content {
         partial.persist(&target).map_err(|error| io(error.error))?;
         Ok(())
     }
+}
+
+/// Split a library the way [`export`] groups it: the definitions it passes
+/// through, and one library per set, where a set is every definition that
+/// bakes the same graph at the same parameters and resolution and grows the
+/// same strand layers. Keys stay in order, so each set's first key, which
+/// names its directory, is the one a single export would have used.
+fn groups(
+    definitions: &MaterialLibrary,
+    resolution: Option<u32>,
+) -> (MaterialLibrary, Vec<MaterialLibrary>) {
+    let mut passed = MaterialLibrary::default();
+    let mut groups: Vec<(Bake, Option<Vec<String>>, MaterialLibrary)> = Vec::new();
+    for (key, definition) in &definitions.materials {
+        let Surface::Graph(bake) = &definition.surface else {
+            passed.materials.insert(key.clone(), definition.clone());
+            continue;
+        };
+        let bake = Bake {
+            resolution: resolution.unwrap_or(bake.resolution),
+            ..bake.clone()
+        };
+        let layers = definition
+            .strands
+            .as_ref()
+            .filter(|settings| settings.baked_set.is_none())
+            .map(|settings| settings.layers.clone());
+        let group = if let Some(index) = groups
+            .iter()
+            .position(|(other, other_layers, _)| *other == bake && *other_layers == layers)
+        {
+            &mut groups[index].2
+        } else {
+            groups.push((bake, layers, MaterialLibrary::default()));
+            &mut groups.last_mut().expect("just pushed").2
+        };
+        group.materials.insert(key.clone(), definition.clone());
+    }
+    (
+        passed,
+        groups.into_iter().map(|(_, _, group)| group).collect(),
+    )
 }
 
 /// Level 0 of one map as PNG bytes.
