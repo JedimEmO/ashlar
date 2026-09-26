@@ -65,7 +65,9 @@ names the same attribute without either side agreeing on a number.
 `ashlar::prop` holds a `Prop`: an id, levels of detail, colliders and a
 bounding box, and no recipe. A `PropLevel` has an `until` distance, whether
 it casts shadows, and its `PropPiece`s: a `TriangleMesh` and a material key.
-Its last level may instead be an impostor (below). A `PropCollider` is a
+Its last level may instead be an impostor (below): an `ImpostorRef`, the
+keys of the two atlas files and the `ImpostorLayout` they were baked with.
+A `PropCollider` is a
 capsule, a cylinder or a convex hull, in the prop's own frame. The file is the
 building file's container (identifier, version, a RON manifest, a binary mesh
 table) with its own identifier, written by `ashlar-content`'s
@@ -95,6 +97,13 @@ graph engine.
 blends them by their weights with a depth parallax offset, cuts out by alpha
 and hands the normal to Bevy's standard lighting, so an impostor is lit by the
 same sun as its prop.
+
+The two meet in the prop file. `ashlar-content`'s `Content::write_impostor`
+bakes a prop's nearest level in the materials its library gives it and
+answers the `ImpostorRef` its last level carries, and `AshlarProp` spawns that
+level as one more child: the quad, in the level's band, casting no shadow.
+`ImpostorRef` holds the layout whole rather than a copy of its fields, so the
+file and the renderer read one type.
 
 ## What this does not do
 

@@ -332,18 +332,33 @@ fn chained(mips: &[Vec<u8>], size: u32, format: TextureFormat) -> Image {
 
 /// Teaches an app to draw [`ImpostorMaterial`]: the material plugin and the
 /// shader.
+///
+/// [`AshlarPlugin`](crate::baked::AshlarPlugin) adds it, because a prop's last
+/// level may be an impostor; a game that draws impostors without that plugin
+/// adds this one. Adding it twice, in either order, is harmless: it is not a
+/// unique plugin, and the material plugin under it is added once.
 pub struct ImpostorPlugin;
 
 impl Plugin for ImpostorPlugin {
     fn build(&self, app: &mut App) {
-        app.add_plugins(MaterialPlugin::<ImpostorMaterial>::default());
+        if !app.is_plugin_added::<MaterialPlugin<ImpostorMaterial>>() {
+            app.add_plugins(MaterialPlugin::<ImpostorMaterial>::default());
+        }
+    }
+
+    fn is_unique(&self) -> bool {
+        false
     }
 
     /// The shader is inserted here rather than in [`Self::build`] for the
     /// strand wind's reason: `Assets<Shader>` is another plugin's, and
-    /// `finish` runs after every `build`.
+    /// `finish` runs after every `build`. An app with no shader assets has no
+    /// renderer either, a headless server or test, and draws nothing to need
+    /// one for.
     fn finish(&self, app: &mut App) {
-        let mut shaders = app.world_mut().resource_mut::<Assets<Shader>>();
+        let Some(mut shaders) = app.world_mut().get_resource_mut::<Assets<Shader>>() else {
+            return;
+        };
         shaders
             .insert(
                 shader_handle().id(),

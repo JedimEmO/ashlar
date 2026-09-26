@@ -61,6 +61,8 @@
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
 
+use crate::{ValidationError, require};
+
 /// How close to straight up or down a frame's direction may be before its
 /// basis stops being built on world up.
 ///
@@ -69,6 +71,12 @@ use serde::{Deserialize, Serialize};
 /// shader compares against the same number, so the baker and the renderer
 /// agree on every frame's orientation.
 pub const POLE: f64 = 0.999;
+
+/// The fewest frames along a side of a grid: a view between frames is blended
+/// from the three frames of the grid cell it falls in, and a grid of one frame
+/// has no cell. [`ImpostorLayout::check`] holds a layout to it, and
+/// `ashlar-impostor` re-exports it as the least a bake takes.
+pub const MIN_FRAMES: u32 = 2;
 
 /// Where an impostor's frames are and what they cover.
 ///
@@ -92,6 +100,37 @@ pub struct ImpostorLayout {
 }
 
 impl ImpostorLayout {
+    /// What a renderer needs of a layout, reported by path under `path`: at
+    /// least two frames across, since a view between frames is blended inside
+    /// a cell of the grid; a frame of at least one texel; a finite, positive
+    /// radius; a finite centre.
+    ///
+    /// # Errors
+    ///
+    /// The first of those that does not hold.
+    pub fn check(&self, path: &str) -> Result<(), ValidationError> {
+        require(
+            self.frames >= MIN_FRAMES,
+            &format!("{path}.frames"),
+            "an impostor blends between at least two frames across",
+        )?;
+        require(
+            self.frame_px > 0,
+            &format!("{path}.frame_px"),
+            "a frame of no texels",
+        )?;
+        require(
+            self.radius.is_finite() && self.radius > 0.0,
+            &format!("{path}.radius"),
+            "must be a positive number of metres",
+        )?;
+        require(
+            self.centre.iter().all(|v| v.is_finite()),
+            &format!("{path}.centre"),
+            "a non-finite centre",
+        )
+    }
+
     /// Texels across and down the whole atlas at level 0.
     pub const fn size(&self) -> u32 {
         self.frames * self.frame_px
@@ -140,10 +179,10 @@ impl ImpostorLayout {
     ///
     /// # Panics
     ///
-    /// On a layout of fewer than two frames across, which has no cell.
+    /// On a layout of fewer than [`MIN_FRAMES`] across, which has no cell.
     pub fn blend(&self, direction: DVec3) -> [([u32; 2], f64); 3] {
         assert!(
-            self.frames >= 2,
+            self.frames >= MIN_FRAMES,
             "an impostor blends between at least two frames across"
         );
         let frames = f64::from(self.frames);

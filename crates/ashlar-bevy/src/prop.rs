@@ -16,13 +16,18 @@
 //! [`AshlarPropSpawned`]; a failure is [`AshlarFailed`], as for a building,
 //! and a changed file respawns what wears it.
 //!
-//! A level with an impostor draws no pieces here: it is the impostor runtime's
-//! to draw, and this spawner leaves it out, so the prop simply ends at the
-//! level before it until something draws the impostor.
+//! A last level with an impostor is one more child: [`impostor_quad`] wearing
+//! an [`ImpostorMaterial`] over the two atlas files the level names, marked
+//! [`AshlarPropImpostor`], in the level's band and with [`NotShadowCaster`],
+//! since an impostor has no shadow pass to cast from. The quad and the
+//! material are made once per prop file and shared by every copy, whatever
+//! library its pieces wear: the atlas is the prop's own. `AshlarPlugin` adds
+//! [`ImpostorPlugin`](crate::impostor::ImpostorPlugin), which is what draws it.
 //!
 //! The component is for the handful of props a scene places by hand. A game
 //! drawing tens of thousands, a forest say, reads [`PropAsset::meshes`] and
-//! the material handles itself and manages its own entities. A prop's
+//! the material handles itself and manages its own entities, with
+//! [`prop_level_range`] for the same bands. A prop's
 //! colliders are on the asset, [`PropAsset::prop`], in the prop's frame,
 //! which is its entity's frame.
 //!
@@ -51,7 +56,7 @@
 use std::collections::HashMap;
 
 use anyhow::{Context, Result};
-use ashlar::prop::{Prop, PropLevel};
+use ashlar::prop::Prop;
 use bevy::{
     asset::{AssetLoader, LoadContext, LoadState, io::Reader},
     camera::visibility::VisibilityRange,
@@ -62,8 +67,9 @@ use bevy::{
 
 use crate::baked::{
     AshlarCache, AshlarCrossfade, AshlarFailed, AshlarSpawned, AssetChanges, MaterialLibraryAsset,
-    abrupt, band, boxed, content_hash, extend_band,
+    abrupt, band, boxed, content_hash, extend_band, in_source,
 };
+use crate::impostor::{ImpostorMaterial, impostor_material, impostor_quad, load_impostor_images};
 
 /// The file extension a baked prop is loaded from.
 pub const PROP_EXTENSION: &str = "ashprop";
@@ -107,9 +113,19 @@ impl AssetLoader for PropLoader {
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes).await?;
         let path = load_context.path().to_string();
-        let prop = Prop::read(&bytes)
+        let mut prop = Prop::read(&bytes)
             .with_context(|| format!("reading prop {path}"))
             .map_err(boxed)?;
+        // An impostor's atlas keys are paths in the source the prop came from,
+        // as a library's maps are in its own; qualified here, so a prop in a
+        // named source draws the atlas beside it.
+        let source = load_context.path().source().clone_owned();
+        if !matches!(source, bevy::asset::io::AssetSourceId::Default) {
+            for impostor in prop.levels.iter_mut().filter_map(|l| l.impostor.as_mut()) {
+                impostor.albedo = in_source(&impostor.albedo, &source).to_string();
+                impostor.normal_depth = in_source(&impostor.normal_depth, &source).to_string();
+            }
+        }
         let meshes = upload(&prop, load_context)
             .with_context(|| format!("uploading prop {path}"))
             .map_err(boxed)?;
@@ -166,6 +182,13 @@ pub struct AshlarPropPiece {
     pub piece: usize,
 }
 
+/// The child that draws a prop's impostor level.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AshlarPropImpostor {
+    /// The level it draws, which is the prop's last.
+    pub level: usize,
+}
+
 /// Sent once per [`AshlarProp`] entity when its children have been spawned.
 #[derive(Message, Clone, Copy, Debug)]
 pub struct AshlarPropSpawned {
@@ -173,17 +196,22 @@ pub struct AshlarPropSpawned {
     pub entity: Entity,
 }
 
-/// The [`VisibilityRange`] of level `index` of a prop, exactly as
-/// [`level_range`](crate::baked::level_range) answers for a building's:
-/// `None` for a prop with one level that draws at every distance.
+/// The [`VisibilityRange`] of level `level` of `prop`, by the one rule
+/// buildings and props are both drawn with: from where the level before
+/// ends to the level's own `until`, crossfading over `crossfade` of each
+/// distance ([`AshlarPlugin::crossfade`] is what the spawner passes).
+///
+/// `None` for a prop with one level that draws at every distance, and for a
+/// level the prop does not have. A game placing its own entities, a forest
+/// of thousands, gives each level's entity this and gets the bands
+/// [`AshlarProp`] would have spawned; on a device that cannot crossfade, pass
+/// the answer through [`abrupt`].
+///
+/// [`AshlarPlugin::crossfade`]: crate::baked::AshlarPlugin::crossfade
 #[must_use]
-pub fn prop_level_range(
-    levels: &[PropLevel],
-    index: usize,
-    crossfade: f32,
-) -> Option<VisibilityRange> {
-    let untils: Vec<Option<f32>> = levels.iter().map(|level| level.until).collect();
-    band(&untils, index, crossfade)
+pub fn prop_level_range(prop: &Prop, level: usize, crossfade: f32) -> Option<VisibilityRange> {
+    let untils: Vec<Option<f32>> = prop.levels.iter().map(|level| level.until).collect();
+    band(&untils, level, crossfade)
 }
 
 /// One child of a spawned prop: its mesh, material, piece, band, and whether
@@ -196,9 +224,18 @@ type PieceSpawn = (
     bool,
 );
 
+/// What a prop's impostor level draws: one quad and its material.
+#[derive(Clone)]
+pub(crate) struct ImpostorDrawing {
+    mesh: Handle<Mesh>,
+    material: Handle<ImpostorMaterial>,
+}
+
 /// Everything one prop spawns, resolved once per prop and library pair.
 pub(crate) struct PropSpawn {
     pieces: Vec<PieceSpawn>,
+    /// The impostor level's drawing, its index and its band.
+    impostor: Option<(ImpostorDrawing, usize, Option<VisibilityRange>)>,
 }
 
 /// Register the prop half of [`AshlarPlugin`](crate::baked::AshlarPlugin).
@@ -219,7 +256,7 @@ fn spawn_props(
     props: Res<Assets<PropAsset>>,
     libraries: Res<Assets<MaterialLibraryAsset>>,
     server: Res<AssetServer>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut assets: PropAssets,
     mut cache: ResMut<AshlarCache>,
     lod: Res<AshlarCrossfade>,
     device: Option<Res<RenderDevice>>,
@@ -247,12 +284,12 @@ fn spawn_props(
         let resolved = match cache.prop_templates.get(&key) {
             Some(template) => Ok(template.clone()),
             None => resolve(
-                prop,
+                (request.prop.id(), prop),
                 (request.materials.id(), library),
                 lod.crossfade,
                 &mut cache,
                 &server,
-                &mut materials,
+                &mut assets,
             )
             .map(|spawn| {
                 let template = std::sync::Arc::new(spawn);
@@ -277,6 +314,18 @@ fn spawn_props(
                             child.insert(NotShadowCaster);
                         }
                     }
+                    if let Some((drawing, level, range)) = &spawn.impostor {
+                        let mut child = parent.spawn((
+                            Mesh3d(drawing.mesh.clone()),
+                            MeshMaterial3d(drawing.material.clone()),
+                            Transform::IDENTITY,
+                            AshlarPropImpostor { level: *level },
+                            NotShadowCaster,
+                        ));
+                        if let Some(range) = range {
+                            child.insert(if cut { abrupt(range) } else { range.clone() });
+                        }
+                    }
                 });
                 commands.entity(entity).insert(AshlarSpawned);
                 spawned.write(AshlarPropSpawned { entity });
@@ -290,29 +339,58 @@ fn spawn_props(
     }
 }
 
+/// The asset stores a prop spawn creates in.
+#[derive(bevy::ecs::system::SystemParam)]
+struct PropAssets<'w> {
+    meshes: ResMut<'w, Assets<Mesh>>,
+    materials: ResMut<'w, Assets<StandardMaterial>>,
+    impostors: ResMut<'w, Assets<ImpostorMaterial>>,
+}
+
 /// Resolve every piece of one prop against one library: its material, created
-/// through the shared cache, and its band.
+/// through the shared cache, and its band; and the impostor level's drawing,
+/// created once per prop.
 fn resolve(
-    asset: &PropAsset,
+    (asset_id, asset): (AssetId<PropAsset>, &PropAsset),
     (library_id, library): (AssetId<MaterialLibraryAsset>, &MaterialLibraryAsset),
     crossfade: f32,
     cache: &mut AshlarCache,
     server: &AssetServer,
-    materials: &mut Assets<StandardMaterial>,
+    assets: &mut PropAssets,
 ) -> Result<PropSpawn> {
     let levels = &asset.prop.levels;
     let mut pieces: Vec<PieceSpawn> = Vec::new();
+    let mut impostor = None;
     // The pieces of the level before, by what makes two the same drawing: one
     // that did not change at this level extends that entity's band.
     let mut previous: HashMap<(AssetId<Mesh>, AssetId<StandardMaterial>, bool), usize> =
         HashMap::new();
     for (level_index, level) in levels.iter().enumerate() {
-        // The impostor runtime draws an impostor level; see the module docs.
-        if level.impostor.is_some() {
+        let range = prop_level_range(&asset.prop, level_index, crossfade);
+        if let Some(atlas) = &level.impostor {
+            let drawing = cache
+                .prop_impostors
+                .entry(asset_id)
+                .or_insert_with(|| {
+                    let (albedo, normal_depth) = load_impostor_images(
+                        server,
+                        atlas.albedo.clone(),
+                        atlas.normal_depth.clone(),
+                    );
+                    ImpostorDrawing {
+                        mesh: assets.meshes.add(impostor_quad(&atlas.layout)),
+                        material: assets.impostors.add(impostor_material(
+                            &atlas.layout,
+                            albedo,
+                            normal_depth,
+                        )),
+                    }
+                })
+                .clone();
+            impostor = Some((drawing, level_index, range));
             previous.clear();
             continue;
         }
-        let range = prop_level_range(levels, level_index, crossfade);
         let mut current = HashMap::new();
         for (piece_index, piece) in level.pieces.iter().enumerate() {
             let label = format!(
@@ -337,7 +415,13 @@ fn resolve(
                 .and_then(|level| level.get(piece_index))
                 .with_context(|| format!("{label} has no uploaded mesh"))?
                 .clone();
-            let material = cache.material(library_id, &binding, definition, server, materials);
+            let material = cache.material(
+                library_id,
+                &binding,
+                definition,
+                server,
+                &mut assets.materials,
+            );
             let same = (mesh.id(), material.id(), level.cast_shadows);
             if let Some(&at) = previous.get(&same) {
                 let spawn: &mut PieceSpawn = &mut pieces[at];
@@ -359,7 +443,7 @@ fn resolve(
         }
         previous = current;
     }
-    Ok(PropSpawn { pieces })
+    Ok(PropSpawn { pieces, impostor })
 }
 
 /// Keep spawned props in step with their files, as buildings are: a changed
@@ -370,7 +454,7 @@ fn reload_props(
     mut prop_events: MessageReader<AssetEvent<PropAsset>>,
     mut library_events: MessageReader<AssetEvent<MaterialLibraryAsset>>,
     roots: Query<(Entity, &AshlarProp, Option<&Children>, Has<AshlarFailed>)>,
-    pieces: Query<(), With<AshlarPropPiece>>,
+    pieces: Query<(), Or<(With<AshlarPropPiece>, With<AshlarPropImpostor>)>>,
     mut cache: ResMut<AshlarCache>,
 ) {
     let props = AssetChanges::read(&mut prop_events);
@@ -381,6 +465,9 @@ fn reload_props(
     cache
         .prop_templates
         .retain(|(prop, _), _| !props.stale.contains(prop));
+    cache
+        .prop_impostors
+        .retain(|prop, _| !props.stale.contains(prop));
     cache.purge_libraries(&libraries.stale);
     for (entity, request, children, failed) in &roots {
         let prop = request.prop.id();

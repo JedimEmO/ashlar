@@ -228,7 +228,7 @@ impl AssetLoader for MaterialLibraryLoader {
 }
 
 /// `key`, relative to the root of `source`, as a path in that source.
-fn in_source(key: &str, source: &AssetSourceId<'static>) -> AssetPath<'static> {
+pub(crate) fn in_source(key: &str, source: &AssetSourceId<'static>) -> AssetPath<'static> {
     AssetPath::from(key.to_owned()).with_source(source.clone())
 }
 
@@ -374,6 +374,10 @@ impl Plugin for AshlarPlugin {
             })
             .add_message::<AshlarBuildingSpawned>()
             .add_systems(Update, (reload_buildings, spawn_buildings).chain());
+        // A prop's last level may be an impostor, drawn through its own
+        // material; see `ImpostorPlugin` for why adding it here is safe when a
+        // game adds it too.
+        app.add_plugins(crate::impostor::ImpostorPlugin);
         crate::prop::build(app);
     }
 }
@@ -477,6 +481,11 @@ pub struct AshlarCache {
         ),
         std::sync::Arc<crate::prop::PropSpawn>,
     >,
+    /// The quad and the material a prop's impostor level draws, once per prop:
+    /// they depend on the prop's file alone and not on the library its pieces
+    /// wear, so every library shares them.
+    pub(crate) prop_impostors:
+        HashMap<AssetId<crate::prop::PropAsset>, crate::prop::ImpostorDrawing>,
 }
 
 impl AshlarCache {

@@ -405,6 +405,7 @@ fn draw(
         .corners
         .map(|index| DVec2::from_array(piece.mesh.uvs[index]));
     let tile = DVec2::from_array(material.tile_metres);
+    let offset = DVec2::from_array(material.uv_offset);
     for y in y0 as usize..=y1 as usize {
         let sy = y as f64 + 0.5;
         for x in x0 as usize..=x1 as usize {
@@ -421,7 +422,7 @@ fn draw(
                 continue;
             }
             if let Some(cutoff) = cutoff {
-                let uv = (uvs[0] * w0 + uvs[1] * w1 + uvs[2] * w2) / tile;
+                let uv = (uvs[0] * w0 + uvs[1] * w1 + uvs[2] * w2) / tile + offset;
                 if piece.base.sample(uv)[3] * material.color[3] < cutoff {
                     continue;
                 }
@@ -532,7 +533,8 @@ fn shade(
     let uv = (DVec2::from_array(mesh.uvs[i0]) * w0
         + DVec2::from_array(mesh.uvs[i1]) * w1
         + DVec2::from_array(mesh.uvs[i2]) * w2)
-        / DVec2::from_array(material.tile_metres);
+        / DVec2::from_array(material.tile_metres)
+        + DVec2::from_array(material.uv_offset);
     let base = piece.base.sample(uv);
     let rgb = [
         base[0] * material.color[0],

@@ -48,9 +48,10 @@ It also says whether it casts shadows, because a far level's shadow is smaller t
 A `PropPiece` names its material by key in a material library, the same library your buildings wear.
 It is a key and not a slot, since a prop has no instances whose palettes could rebind it.
 
-The last level may be an `ImpostorRef` instead of pieces: a baked atlas of views, drawn as one quad.
-`ashlar-impostor` bakes those, and the impostor runtime draws them;
-the spawner below leaves an impostor level alone.
+The last level may carry an `ImpostorRef` instead of pieces: a baked atlas of views of the prop, drawn as one quad.
+It names two KTX2 files, `albedo` and `normal_depth`, and carries the `ImpostorLayout` they were baked with.
+The next section's content step bakes one from the prop itself,
+and [Impostors](impostors.md) says what the pictures are and how they are drawn.
 
 Colliders are a `Capsule`, an upright `Cylinder` or a `ConvexHull`.
 That may look like a short list, but they are the shapes every physics engine has natively,
@@ -101,7 +102,38 @@ A mesh two levels share is stored once.
 
 A server reads colliders from the same file with nothing but `ashlar`: no Bevy and no kernel.
 
-Props are not cached by `Content::cache`.
+The nearest level can be baked into the impostor the last level draws:
+
+```rust
+use ashlar_content::ImpostorSettings;
+
+let written = content.write_impostor(
+    "props/oak",               // albedo.ktx2 and normal-depth.ktx2 go here
+    &tree,
+    &graphs,
+    &definitions,              // the library as authored, graphs and all
+    ImpostorSettings::default(), // 12 x 12 frames of 128 texels, upper hemisphere
+)?;
+tree.levels.last_mut().expect("a level").until = Some(150.0);
+tree.levels.push(PropLevel {
+    cast_shadows: false,
+    impostor: Some(written.impostor),
+    ..PropLevel::default()
+});
+content.write_prop("props/oak.ashprop", &tree)?;
+```
+
+Each piece's material is looked up in `definitions`.
+A `Surface::Graph` is baked in memory and its maps are what the rasteriser samples;
+a `Surface::Plain` is its colour.
+The colour multiplier, repeat, offset, cut-out and sides come from the definition,
+so the pictures are of what the game draws.
+Hand it the library as authored, not the one `write_materials` returned:
+a `Surface::Files` definition is refused, because the step writes those files and does not read them back,
+and a `Surface::Shader` is refused because a live shader has no one picture to take.
+The impostor is cached like a building, by the nearest level, the definitions and graphs it wears and the grid.
+
+Props themselves are not cached by `Content::cache`.
 That may seem like an oversight, but there is nothing to cache:
 writing a prop is serialising it, and the cache key would be those same bytes.
 `write_file` already leaves an unchanged file alone.
@@ -131,9 +163,16 @@ A piece a coarser level did not change is one entity whose band runs on through 
 The root gets `AshlarSpawned` and an `AshlarPropSpawned` message, or `AshlarFailed` with the reason,
 and a changed file respawns it.
 
+An impostor level is one more child: `impostor_quad` wearing an `ImpostorMaterial` over the level's two atlas files,
+marked `AshlarPropImpostor`, in the level's band and with `NotShadowCaster`.
+The quad and the material are made once per prop file and shared by every copy.
+`AshlarPlugin` adds the `ImpostorPlugin` that draws them; adding it yourself as well is harmless.
+
 A forest is a different matter.
 Tens of thousands of entities with a component each is the wrong shape,
 so a game drawing that many reads `PropAsset::meshes` and the materials itself and manages its own instances.
+`prop_level_range(&prop, level, crossfade)` is the band `AshlarProp` would have given each level,
+so a forest's own entities switch at the same distances.
 `AshlarProp` is for the rest.
 
 `cargo run --example prop -p ashlar-bevy` builds a small prop in code, writes it and loads it back.

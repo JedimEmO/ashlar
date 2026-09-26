@@ -1,8 +1,8 @@
 //! The game path for baked props, headless: a `.ashprop` file and a
 //! `.materials.ron` library loaded through the asset server, spawned by
 //! `AshlarPlugin` with every level in its band, meshes shared as labelled
-//! sub-assets, vertex data uploaded, and shadows off where a level says so.
-//! No render device and no feature.
+//! sub-assets, vertex data uploaded, shadows off where a level says so, and
+//! the last level drawn as an impostor quad. No render device and no feature.
 #![allow(
     clippy::float_cmp,
     reason = "bands the plugin computes from the same literals"
@@ -12,10 +12,15 @@ use std::{collections::BTreeMap, path::Path};
 use ashlar::{
     FaceSource, MaterialDefinition, MaterialLibrary, Surface, TriangleMesh, VertexData,
     WELD_TOLERANCE,
+    impostor::ImpostorLayout,
     prop::{ImpostorRef, Prop, PropCollider, PropLevel, PropPiece},
 };
 use ashlar_bevy::baked::{AshlarCache, AshlarFailed, AshlarPlugin, AshlarSpawned};
-use ashlar_bevy::prop::{AshlarProp, AshlarPropPiece, AshlarPropSpawned, PropAsset, piece_label};
+use ashlar_bevy::impostor::{IMPOSTOR_CUTOFF, ImpostorMaterial};
+use ashlar_bevy::prop::{
+    AshlarProp, AshlarPropImpostor, AshlarPropPiece, AshlarPropSpawned, PropAsset, piece_label,
+    prop_level_range,
+};
 use bevy::math::DVec3;
 use bevy::{
     asset::AssetPlugin,
@@ -61,7 +66,7 @@ fn piece(height: f64, material: &str) -> PropPiece {
 
 /// Four levels: bark and leaves to 20 m; the same bark alone to 50 m, which
 /// extends the bark's band rather than spawning a twin; a coarser quad without
-/// shadows to 100 m; and an impostor beyond, which this spawner leaves out.
+/// shadows to 100 m; and an impostor beyond, drawn as one quad.
 fn tree() -> Prop {
     Prop::new(
         "test:tree",
@@ -88,12 +93,8 @@ fn tree() -> Prop {
                 pieces: Vec::new(),
                 impostor: Some(ImpostorRef {
                     albedo: "impostors/tree/albedo.ktx2".into(),
-                    normal_depth: "impostors/tree/normal_depth.ktx2".into(),
-                    frames: 8,
-                    frame_px: 64,
-                    radius: 2.0,
-                    centre: [0.5, 1.5, 0.0],
-                    hemispherical: true,
+                    normal_depth: "impostors/tree/normal-depth.ktx2".into(),
+                    layout: layout(),
                 }),
             },
         ],
@@ -103,6 +104,16 @@ fn tree() -> Prop {
             radius: 0.25,
         }],
     )
+}
+
+fn layout() -> ImpostorLayout {
+    ImpostorLayout {
+        frames: 8,
+        frame_px: 64,
+        radius: 2.0,
+        centre: [0.5, 1.5, 0.0],
+        hemispherical: true,
+    }
 }
 
 fn plain(color: [f32; 3]) -> MaterialDefinition {
@@ -233,7 +244,7 @@ fn a_prop_spawns_every_level_in_its_band() {
     assert_eq!(
         pieces,
         vec![(0, 0), (0, 1), (2, 0)],
-        "the bark runs on through level one, and the impostor level spawns nothing"
+        "the bark runs on through level one, and the impostor level spawns no piece"
     );
 
     let range = |index: usize| children[index].1.clone().expect("every piece has a band");
@@ -250,6 +261,13 @@ fn a_prop_spawns_every_level_in_its_band() {
     let casts: Vec<bool> = children.iter().map(|(.., casts)| *casts).collect();
     assert_eq!(casts, vec![true, true, false], "level two casts no shadow");
 
+    // The bands are the public rule's.
+    let prop = tree();
+    assert_eq!(
+        range(1).end_margin,
+        prop_level_range(&prop, 0, 0.1).expect("a band").end_margin
+    );
+
     let world = app.world();
     assert_eq!(world.resource::<Messages<AshlarPropSpawned>>().len(), 1);
     assert_eq!(
@@ -257,6 +275,98 @@ fn a_prop_spawns_every_level_in_its_band() {
         2,
         "two keys, two materials"
     );
+}
+
+/// Every impostor child of `root`: its level, band, mesh, material and
+/// whether it casts shadows.
+fn impostors(
+    app: &mut App,
+    root: Entity,
+) -> Vec<(
+    AshlarPropImpostor,
+    Option<VisibilityRange>,
+    Handle<Mesh>,
+    Handle<ImpostorMaterial>,
+    bool,
+)> {
+    let world = app.world_mut();
+    let mut query = world.query::<(
+        &AshlarPropImpostor,
+        Option<&VisibilityRange>,
+        &Mesh3d,
+        &MeshMaterial3d<ImpostorMaterial>,
+        Has<NotShadowCaster>,
+        &ChildOf,
+    )>();
+    query
+        .iter(world)
+        .filter(|(.., parent)| parent.parent() == root)
+        .map(|(impostor, range, mesh, material, shadowless, _)| {
+            (
+                *impostor,
+                range.cloned(),
+                mesh.0.clone(),
+                material.0.clone(),
+                !shadowless,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn the_impostor_level_is_one_quad_past_the_last_band() {
+    let root = fixture();
+    let mut app = app(root.path());
+    let one = spawned(&mut app);
+    let two = spawned(&mut app);
+
+    let first = impostors(&mut app, one);
+    assert_eq!(first.len(), 1, "one quad for the impostor level");
+    let (impostor, range, mesh, material, casts) = first[0].clone();
+    assert_eq!(impostor.level, 3);
+    let range = range.expect("the impostor has a band");
+    assert_eq!(
+        range.start_margin,
+        100.0..110.0,
+        "where the coarse bark fades out"
+    );
+    assert_eq!(
+        range.end_margin,
+        f32::MAX..f32::MAX,
+        "and on to any distance"
+    );
+    assert!(!casts, "an impostor casts no shadow");
+
+    // The quad bounds the atlas's sphere, and the material carries the layout.
+    let meshes = app.world().resource::<Assets<Mesh>>();
+    let quad = meshes.get(&mesh).expect("the quad is an asset");
+    assert_eq!(quad.count_vertices(), 4);
+    let materials = app.world().resource::<Assets<ImpostorMaterial>>();
+    let drawn = materials.get(&material).expect("the material is an asset");
+    let layout = layout();
+    assert_eq!(drawn.extension.uniform.sphere.w, layout.radius);
+    assert_eq!(drawn.extension.uniform.grid.x, 8.0);
+    assert_eq!(drawn.base.alpha_mode, AlphaMode::Mask(IMPOSTOR_CUTOFF));
+    let server = app.world().resource::<AssetServer>();
+    assert_eq!(
+        server
+            .get_path(drawn.extension.albedo.id())
+            .map(|p| p.to_string()),
+        Some("impostors/tree/albedo.ktx2".to_owned())
+    );
+    assert_eq!(
+        server
+            .get_path(drawn.extension.normal_depth.id())
+            .map(|p| p.to_string()),
+        Some("impostors/tree/normal-depth.ktx2".to_owned())
+    );
+
+    // A second copy draws the same quad in the same material.
+    let second = impostors(&mut app, two);
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].2, mesh);
+    assert_eq!(second[0].3, material);
+    assert_eq!(app.world().resource::<Assets<ImpostorMaterial>>().len(), 1);
 }
 
 #[test]
@@ -278,8 +388,9 @@ fn every_copy_shares_the_meshes_and_materials() {
         materials,
         "the second copy creates no material"
     );
-    // Three distinct meshes: level one's bark is level zero's.
-    assert_eq!(app.world().resource::<Assets<Mesh>>().len(), 3);
+    // Three distinct meshes, level one's bark being level zero's, and the
+    // impostor's quad.
+    assert_eq!(app.world().resource::<Assets<Mesh>>().len(), 4);
 
     let server = app.world().resource::<AssetServer>().clone();
     let labelled: Handle<Mesh> = server.load(format!("props/tree.ashprop#{}", piece_label(0, 1)));

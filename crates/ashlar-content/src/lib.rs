@@ -15,7 +15,10 @@
 //! - `<path>.ashlar`: a building meshed at every level of detail, which the
 //!   same plugin loads and spawns;
 //! - `<path>.ashprop`: a prop a game generated, with its levels and colliders
-//!   ([`Content::write_prop`]), which the same plugin loads too.
+//!   ([`Content::write_prop`]), which the same plugin loads too;
+//! - `<directory>/albedo.ktx2` and `normal-depth.ktx2`: a prop's nearest level
+//!   baked into an impostor atlas ([`Content::write_impostor`]), which the
+//!   prop's last level names and the plugin draws past every other level.
 //!
 //! ```no_run
 //! use ashlar::LodPolicy;
@@ -51,8 +54,10 @@
 //! hash of everything that decides it, so a content step re-run after a small
 //! change redoes only that change. A material is cached with the definitions
 //! it shares a set with, and invalidated by any change to the graph library;
-//! a building by its recipe and ladder. A prop is not cached: writing one is
-//! serialising it, and a key would be those same bytes. A file whose bytes are already on disk
+//! a building by its recipe and ladder; an impostor by its prop's nearest
+//! level, the definitions and graphs that level wears, and the grid. A prop is
+//! not cached: writing one is serialising it, and a key would be those same
+//! bytes. A file whose bytes are already on disk
 //! is never rewritten, cache or not, so a warm run touches nothing a game's
 //! file watcher would reload.
 //!
@@ -70,14 +75,17 @@ use std::{
 };
 
 use ashlar::{
-    Bake, BakedBuilding, BakedError, Binding, Building, LodPolicy, MaterialLibrary, MeshError,
-    Surface, ValidationError,
-    prop::{Prop, PropError},
+    Bake, BakedBuilding, BakedError, Binding, Building, LodPolicy, MaterialDefinition,
+    MaterialLibrary, MeshError, Surface, ValidationError,
+    prop::{ImpostorRef, Prop, PropError, PropLevel},
 };
+use ashlar_impostor::{BackNormal, ImpostorError, ImpostorPiece, ImpostorRequest, PieceMaterial};
 use ashlar_manifold::ManifoldMesher;
 use ashlar_material::{
     MaterialGraphLibrary,
-    bake::{Backend, BakeReport, Encoded, PlaneFormat, bake_with_report, linear_to_srgb},
+    bake::{
+        Backend, BakeReport, BakeRequest, Encoded, PlaneFormat, bake_with_report, linear_to_srgb,
+    },
     export::{ExportError, ExportRequest, export, maps},
     ktx2::{Ktx2Error, Supercompression},
 };
@@ -110,6 +118,18 @@ pub enum ContentError {
     /// A prop does not validate or would not serialize.
     #[error(transparent)]
     Prop(#[from] PropError),
+    /// An impostor atlas would not bake.
+    #[error(transparent)]
+    Impostor(#[from] ImpostorError),
+    /// A prop's nearest level cannot be pictured: it is an impostor itself, or
+    /// a piece wears a material the content step cannot sample.
+    #[error("the impostor of {prop}: {reason}")]
+    ImpostorSource {
+        /// The prop's id.
+        prop: String,
+        /// Why, naming the material where one is at fault.
+        reason: String,
+    },
     /// A library would not serialize.
     #[error("serializing {what}: {message}")]
     Serialize {
@@ -194,6 +214,43 @@ pub struct BuildingWritten {
     /// Bytes written.
     pub bytes: usize,
     /// How long the meshing took; zero when it came from the cache.
+    pub elapsed: Duration,
+    /// Whether the cache had it.
+    pub cached: bool,
+}
+
+/// The grid [`Content::write_impostor`] bakes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImpostorSettings {
+    /// Frames across and down; see `ashlar_impostor::ImpostorRequest::frames`.
+    pub frames: u32,
+    /// Texels across one frame, a power of two.
+    pub frame_px: u32,
+    /// Frames over the upper hemisphere only, for a prop on the ground.
+    pub hemispherical: bool,
+}
+
+impl Default for ImpostorSettings {
+    /// Twelve frames across of 128 texels, over the upper hemisphere: a 1536
+    /// texel atlas, and a tree two hundred pixels tall at the switch.
+    fn default() -> Self {
+        Self {
+            frames: 12,
+            frame_px: 128,
+            hemispherical: true,
+        }
+    }
+}
+
+/// What [`Content::write_impostor`] wrote.
+#[derive(Debug)]
+pub struct ImpostorWritten {
+    /// The level's atlas: both maps' keys under the root and the layout.
+    /// Append a [`PropLevel`] carrying it as the prop's last.
+    pub impostor: ImpostorRef,
+    /// Bytes written, both maps.
+    pub bytes: usize,
+    /// How long the bake took, materials included; zero from the cache.
     pub elapsed: Duration,
     /// Whether the cache had it.
     pub cached: bool,
@@ -457,6 +514,260 @@ impl Content {
         })
     }
 
+    /// Bake `prop`'s nearest level into an impostor atlas and write its two
+    /// maps under `directory`, relative to the root.
+    ///
+    /// Each piece's material key is resolved in `definitions`, the library the
+    /// prop is drawn with *before* [`write_materials`](Self::write_materials)
+    /// rewrote it: a `Surface::Graph` is baked in memory, at
+    /// [`resolution`](Self::resolution) or its own, and its level 0 is what
+    /// the rasteriser samples; a `Surface::Plain` is its constant colour. The
+    /// definition's colour, repeat, offset, cut-out and sides are the piece's,
+    /// so the picture is of what the game draws. A back face of a two-sided
+    /// piece is lit as Bevy lights the real one: turned round where the
+    /// surface has a normal map, kept where it has none.
+    ///
+    /// What comes back names the files and carries the layout; the caller
+    /// appends it as the prop's last level and writes the prop, which this
+    /// leaves alone because the prop is the caller's:
+    ///
+    /// ```no_run
+    /// # use ashlar::prop::{Prop, PropLevel};
+    /// # use ashlar_content::{Content, ImpostorSettings};
+    /// # fn oak() -> Prop { unimplemented!() }
+    /// # let (graphs, definitions) = (ashlar_material::stdlib::graphs(), ashlar_material::stdlib::materials());
+    /// let content = Content::new("assets");
+    /// let mut prop = oak();
+    /// let written = content.write_impostor(
+    ///     "props/oak",
+    ///     &prop,
+    ///     &graphs,
+    ///     &definitions,
+    ///     ImpostorSettings::default(),
+    /// )?;
+    /// // The last real level now ends where the impostor starts.
+    /// prop.levels.last_mut().expect("a level").until = Some(60.0);
+    /// prop.levels.push(PropLevel {
+    ///     cast_shadows: false,
+    ///     impostor: Some(written.impostor),
+    ///     ..PropLevel::default()
+    /// });
+    /// content.write_prop("props/oak.ashprop", &prop)?;
+    /// # Ok::<(), ashlar_content::ContentError>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`ContentError::ImpostorSource`] for a nearest level that is an
+    /// impostor, or a piece whose material the library does not hold, names
+    /// files (whose bytes this step does not read back) or a live shader (which
+    /// has no one picture to take); [`ContentError::Impostor`] for a grid the
+    /// baker refuses; or a file that does not write.
+    pub fn write_impostor(
+        &self,
+        directory: &str,
+        prop: &Prop,
+        graphs: &MaterialGraphLibrary,
+        definitions: &MaterialLibrary,
+        settings: ImpostorSettings,
+    ) -> Result<ImpostorWritten, ContentError> {
+        let fail = |reason: String| ContentError::ImpostorSource {
+            prop: prop.id.clone(),
+            reason,
+        };
+        let nearest = prop
+            .levels
+            .first()
+            .filter(|level| level.impostor.is_none() && !level.pieces.is_empty())
+            .ok_or_else(|| fail("its nearest level has no pieces to picture".to_owned()))?;
+        // Only what the level wears, so a change to another material does not
+        // invalidate this atlas.
+        let worn: MaterialLibrary = MaterialLibrary {
+            materials: nearest
+                .pieces
+                .iter()
+                .map(|piece| {
+                    definitions
+                        .materials
+                        .get(&piece.material)
+                        .map(|definition| (piece.material.clone(), definition.clone()))
+                        .ok_or_else(|| {
+                            fail(format!(
+                                "a piece wears {}, which the material library does not hold",
+                                piece.material
+                            ))
+                        })
+                })
+                .collect::<Result<_, _>>()?,
+        };
+        let directory = directory.trim_end_matches('/');
+        let albedo_path = format!("{directory}/albedo.ktx2");
+        let normal_path = format!("{directory}/normal-depth.ktx2");
+        let key = self
+            .cache
+            .as_ref()
+            .map(|_| {
+                // The level's own bytes: the file format a prop is written in,
+                // with nothing but these pieces in it.
+                let level = Prop::new(
+                    "cache:nearest",
+                    vec![PropLevel {
+                        pieces: nearest.pieces.clone(),
+                        ..PropLevel::default()
+                    }],
+                    Vec::new(),
+                )
+                .write()?;
+                Ok::<_, ContentError>(cache::Key::of(
+                    "impostor",
+                    &[
+                        &level,
+                        ron_pretty(&worn, "a cache key")?.as_bytes(),
+                        ron_pretty(graphs, "a cache key")?.as_bytes(),
+                        directory.as_bytes(),
+                        format!("{settings:?}").as_bytes(),
+                        format!("{:?}", self.resolution).as_bytes(),
+                        format!("{:?}", self.supercompression).as_bytes(),
+                    ],
+                ))
+            })
+            .transpose()?;
+        let hit = key
+            .as_ref()
+            .zip(self.cache.as_ref())
+            .and_then(|(key, cache)| cache.impostor(key));
+        let (impostor, files, elapsed, cached) = if let Some((entry, data)) = hit {
+            let files: Vec<(String, Vec<u8>)> = entry.files.into_iter().zip(data).collect();
+            (entry.impostor, files, Duration::ZERO, true)
+        } else {
+            let started = Instant::now();
+            let (impostor, files) = self
+                .bake_impostor(nearest, &worn, graphs, settings, [albedo_path, normal_path])
+                .map_err(|error| match error {
+                    Picture::Material(reason) => fail(reason),
+                    Picture::Content(error) => error,
+                })?;
+            if let Some((key, cache)) = key.as_ref().zip(self.cache.as_ref()) {
+                cache.store_impostor(key, &impostor, &files)?;
+            }
+            (impostor, files, started.elapsed(), false)
+        };
+        let mut bytes = 0;
+        for (path, data) in &files {
+            bytes += data.len();
+            self.write_file(path, data)?;
+        }
+        Ok(ImpostorWritten {
+            impostor,
+            bytes,
+            elapsed,
+            cached,
+        })
+    }
+
+    /// The miss half of [`write_impostor`](Self::write_impostor): every
+    /// material the level wears made samplable, the atlas baked, and both maps
+    /// encoded under `paths`.
+    fn bake_impostor(
+        &self,
+        nearest: &PropLevel,
+        worn: &MaterialLibrary,
+        graphs: &MaterialGraphLibrary,
+        settings: ImpostorSettings,
+        paths: [String; 2],
+    ) -> Result<(ImpostorRef, Vec<(String, Vec<u8>)>), Picture> {
+        let [albedo_path, normal_path] = paths;
+        let mut materials = std::collections::BTreeMap::new();
+        for (key, definition) in &worn.materials {
+            let material = self
+                .piece_material(key, definition, graphs)
+                .map_err(Picture::Material)?;
+            materials.insert(key.clone(), material);
+        }
+        let pieces: Vec<ImpostorPiece<'_>> = nearest
+            .pieces
+            .iter()
+            .map(|piece| ImpostorPiece {
+                mesh: &piece.mesh,
+                material: &materials[&piece.material],
+            })
+            .collect();
+        let atlas = ashlar_impostor::bake(&ImpostorRequest {
+            pieces: &pieces,
+            frames: settings.frames,
+            frame_px: settings.frame_px,
+            hemispherical: settings.hemispherical,
+            threads: self.threads,
+        })?;
+        let maps = atlas.ktx2(self.supercompression)?;
+        let impostor = ImpostorRef {
+            albedo: albedo_path,
+            normal_depth: normal_path,
+            layout: atlas.layout,
+        };
+        let files = vec![
+            (impostor.albedo.clone(), maps.albedo),
+            (impostor.normal_depth.clone(), maps.normal_depth),
+        ];
+        Ok((impostor, files))
+    }
+
+    /// What the impostor rasteriser samples for one definition, or why it
+    /// cannot.
+    fn piece_material(
+        &self,
+        key: &str,
+        definition: &MaterialDefinition,
+        graphs: &MaterialGraphLibrary,
+    ) -> Result<PieceMaterial, String> {
+        let [r, g, b] = definition.base_color.map(srgb_to_linear);
+        let mut material = match &definition.surface {
+            Surface::Plain => PieceMaterial {
+                // `ashlar_bevy::mesh` gives every mesh tangents, and Bevy lights
+                // the back of a double-sided mesh with tangents and no normal
+                // map by its normal as it is.
+                back_normal: BackNormal::Keep,
+                ..PieceMaterial::solid([1.0; 4])
+            },
+            Surface::Graph(bake) => {
+                let graph = graphs.get(&bake.graph).ok_or_else(|| {
+                    format!(
+                        "{key} names graph {}, which the graph library does not hold",
+                        bake.graph
+                    )
+                })?;
+                let set = ashlar_material::bake::bake(&BakeRequest {
+                    graph,
+                    library: graphs,
+                    params: &bake.params,
+                    resolution: self.resolution.unwrap_or(bake.resolution),
+                    mips: false,
+                    threads: self.threads,
+                })
+                .map_err(|error| format!("baking {key}: {error}"))?;
+                // A baked set always has a normal map, and Bevy turns a
+                // back face's mapped normal round.
+                PieceMaterial::from_texture_set(&set, [0.0; 2])
+            }
+            Surface::Files { .. } => {
+                return Err(format!(
+                    "{key} names texture files, which the content step writes and does not read                      back; picture the prop with the library as authored, where {key} is still                      the graph those files were baked from"
+                ));
+            }
+            Surface::Shader { .. } => {
+                return Err(format!(
+                    "{key} is a live shader, which has no one picture to take; give the impostor                      a graph or plain definition of it"
+                ));
+            }
+        };
+        material.color = [r, g, b, 1.0];
+        material.tile_metres = definition.tile_metres.map(f64::from);
+        material.uv_offset = definition.uv_offset.map(f64::from);
+        material.alpha_cutoff = definition.alpha.cutoff();
+        material.double_sided = definition.double_sided;
+        Ok(material)
+    }
+
     /// The whole content step for a set of buildings: resolve their
     /// per-instance overrides ([`flatten_overrides`]), bake and write the
     /// materials under `directory`, and bake and write each building to its
@@ -539,6 +850,35 @@ impl Content {
         partial.write_all(data).map_err(io)?;
         partial.persist(&target).map_err(|error| io(error.error))?;
         Ok(())
+    }
+}
+
+/// Why [`Content::bake_impostor`] stopped: a material it cannot sample, which
+/// the caller names the prop in, or anything else the step can fail with.
+enum Picture {
+    Material(String),
+    Content(ContentError),
+}
+
+impl From<ImpostorError> for Picture {
+    fn from(error: ImpostorError) -> Self {
+        Self::Content(error.into())
+    }
+}
+
+impl From<Ktx2Error> for Picture {
+    fn from(error: Ktx2Error) -> Self {
+        Self::Content(error.into())
+    }
+}
+
+/// The sRGB transfer function's inverse: a definition's colour multiplier is
+/// sRGB, as Bevy reads it, and the rasteriser multiplies in linear light.
+fn srgb_to_linear(value: f32) -> f32 {
+    if value <= 0.040_45 {
+        value / 12.92
+    } else {
+        ((value + 0.055) / 1.055).powf(2.4)
     }
 }
 

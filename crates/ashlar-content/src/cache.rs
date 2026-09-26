@@ -9,7 +9,7 @@
 //! is never wrong, only unused.
 use std::path::{Path, PathBuf};
 
-use ashlar::MaterialLibrary;
+use ashlar::{MaterialLibrary, prop::ImpostorRef};
 use serde::{Deserialize, Serialize};
 
 use crate::ContentError;
@@ -49,6 +49,14 @@ impl Key {
 pub(crate) struct MaterialEntry {
     pub(crate) files: Vec<String>,
     pub(crate) library: MaterialLibrary,
+}
+
+/// What one impostor bake wrote: the two maps, by path under the root, and
+/// the reference naming them.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ImpostorEntry {
+    pub(crate) files: Vec<String>,
+    pub(crate) impostor: ImpostorRef,
 }
 
 /// The cache directory.
@@ -92,6 +100,47 @@ impl Cache {
         let manifest = MaterialEntry {
             files: files.iter().map(|(path, _)| path.clone()).collect(),
             library: library.clone(),
+        };
+        let text = ron::to_string(&manifest).map_err(|error| ContentError::Serialize {
+            what: "a cache entry".to_owned(),
+            message: error.to_string(),
+        })?;
+        self.publish(key, |staging| {
+            for (path, data) in files {
+                let target = staging.join("files").join(path);
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(target, data)?;
+            }
+            std::fs::write(staging.join("entry.ron"), text.as_bytes())
+        })
+    }
+
+    /// An impostor's two maps and the reference naming them, if this key was
+    /// seen.
+    pub(crate) fn impostor(&self, key: &Key) -> Option<(ImpostorEntry, Vec<Vec<u8>>)> {
+        let entry = self.entry(key);
+        let manifest: ImpostorEntry =
+            ron::from_str(&std::fs::read_to_string(entry.join("entry.ron")).ok()?).ok()?;
+        let data = manifest
+            .files
+            .iter()
+            .map(|path| std::fs::read(entry.join("files").join(path)).ok())
+            .collect::<Option<Vec<_>>>()?;
+        Some((manifest, data))
+    }
+
+    /// Record what an impostor bake wrote.
+    pub(crate) fn store_impostor(
+        &self,
+        key: &Key,
+        impostor: &ImpostorRef,
+        files: &[(String, Vec<u8>)],
+    ) -> Result<(), ContentError> {
+        let manifest = ImpostorEntry {
+            files: files.iter().map(|(path, _)| path.clone()).collect(),
+            impostor: impostor.clone(),
         };
         let text = ron::to_string(&manifest).map_err(|error| ContentError::Serialize {
             what: "a cache entry".to_owned(),

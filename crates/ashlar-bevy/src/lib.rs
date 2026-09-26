@@ -180,9 +180,12 @@ pub mod prelude {
         AshlarBuilding, AshlarBuildingSpawned, AshlarCollider, AshlarFailed, AshlarPiece,
         AshlarPlugin, AshlarSpaces, AshlarSpawned, BakedBuildingAsset, Bands, MaterialLibraryAsset,
     };
-    pub use crate::prop::{AshlarProp, AshlarPropPiece, AshlarPropSpawned, PropAsset};
     pub use crate::impostor::{
         ImpostorMaterial, ImpostorPlugin, impostor_material, impostor_quad, load_impostor_images,
+    };
+    pub use crate::prop::{
+        AshlarProp, AshlarPropImpostor, AshlarPropPiece, AshlarPropSpawned, PropAsset,
+        prop_level_range,
     };
 }
 

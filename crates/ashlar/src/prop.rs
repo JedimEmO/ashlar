@@ -40,6 +40,7 @@ use glam::DVec3;
 use serde::{Deserialize, Serialize};
 
 use crate::container::{self, ContainerError, MeshTable};
+use crate::impostor::ImpostorLayout;
 use crate::{ConvexSolid, TriangleMesh, ValidationError, require};
 
 /// The twelve bytes every prop file starts with, shaped as the building
@@ -51,10 +52,10 @@ pub const IDENTIFIER: [u8; 12] = [
 /// The format version this crate writes and the only one it reads.
 pub const VERSION: u32 = 1;
 
-/// The fewest views along a side of an impostor grid: the runtime blends the
-/// views around a direction inside one grid cell, and one view has no cell.
-/// `ashlar_impostor::MIN_FRAMES` is the same number.
-pub const MIN_IMPOSTOR_FRAMES: u32 = 2;
+/// The fewest views along a side of an impostor grid, under the name the prop
+/// file's validation was written with. It is [`crate::impostor::MIN_FRAMES`]
+/// itself, the one constant the layout check, the baker and this share.
+pub use crate::impostor::MIN_FRAMES as MIN_IMPOSTOR_FRAMES;
 
 /// A prop at every level of detail, with its colliders.
 #[derive(Clone, Debug, PartialEq)]
@@ -203,50 +204,31 @@ impl PropCollider {
 }
 
 /// The impostor atlas a level draws instead of pieces: a square grid of views
-/// of the prop baked by `ashlar-impostor`, drawn as one camera-facing quad.
+/// of the prop baked by `ashlar-impostor`, drawn as one camera-facing quad by
+/// `ashlar-bevy`'s `ImpostorMaterial`.
 ///
-/// The keys name files under the asset root, as a material library's maps do.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// The two keys name KTX2 files under the asset root, as a material library's
+/// maps do; `ashlar_content::Content::write_impostor` writes both and answers
+/// one of these. The layout is the one the atlas was baked with, carried whole
+/// rather than copied field by field, so the file and the renderer cannot
+/// disagree about a frame.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ImpostorRef {
-    /// The albedo and alpha atlas.
+    /// The albedo atlas: sRGB colour, coverage in alpha.
     pub albedo: String,
-    /// The normal and depth atlas, laid out as the albedo is: normal in RGB,
-    /// depth in alpha, which the runtime reads for parallax.
+    /// The normal and depth atlas, laid out as the albedo is: the prop-frame
+    /// normal in `RGB`, depth along each frame's direction in `A`.
     pub normal_depth: String,
-    /// Views along each side of the grid, at least [`MIN_IMPOSTOR_FRAMES`].
-    pub frames: u32,
-    /// Pixels along each side of one view.
-    pub frame_px: u32,
-    /// Radius in metres of the sphere every view frames.
-    pub radius: f32,
-    /// Centre of that sphere, in the prop's frame.
-    pub centre: [f32; 3],
-    /// Whether the views cover the upper hemisphere only (hemi-octahedral)
-    /// rather than the whole sphere.
-    pub hemispherical: bool,
+    /// Where the frames are and what they cover.
+    pub layout: ImpostorLayout,
 }
 
 impl ImpostorRef {
     fn check(&self, path: &str) -> Result<(), ValidationError> {
         crate::name(&self.albedo, &format!("{path}.albedo"))?;
         crate::name(&self.normal_depth, &format!("{path}.normal_depth"))?;
-        require(
-            self.frames >= MIN_IMPOSTOR_FRAMES,
-            &format!("{path}.frames"),
-            "fewer views than the runtime blends between",
-        )?;
-        require(self.frame_px > 0, &format!("{path}.frame_px"), "no pixels")?;
-        require(
-            self.radius.is_finite() && self.radius > 0.0,
-            &format!("{path}.radius"),
-            "must be a positive number of metres",
-        )?;
-        require(
-            self.centre.iter().all(|v| v.is_finite()),
-            &format!("{path}.centre"),
-            "a non-finite centre",
-        )
+        self.layout.check(&format!("{path}.layout"))
     }
 }
 

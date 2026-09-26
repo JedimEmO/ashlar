@@ -18,14 +18,24 @@ been released yet, so this section is the whole story so far.
   `project_uvs` and the new `append`, and checked by path with
   `TriangleMesh::check`. `ashlar::prop` holds a `Prop`: levels of detail of
   meshes wearing material keys, each with an `until` and whether it casts
-  shadows, an optional `ImpostorRef` on the last, `Capsule`, `Cylinder` and
+  shadows, an optional `ImpostorRef` on the last (the albedo and
+  normal-depth atlas keys and the `ImpostorLayout` they were baked with),
+  `Capsule`, `Cylinder` and
   `ConvexHull` colliders, and bounds. `Prop::write` and `Prop::read` are the
   `.ashprop` file, the building file's container with its own identifier,
   readable by plain `ashlar`; `Content::write_prop` writes one. `ashlar-bevy`
   uploads colours as the vertex colour and each attribute as
   `ashlar_bevy::attribute(name, format)`, loads `.ashprop` files as a
   `PropAsset` whose meshes are labelled sub-assets, and spawns an `AshlarProp`
-  with each level in its band and `NotShadowCaster` where a level casts none.
+  with each level in its band and `NotShadowCaster` where a level casts none,
+  and its impostor level as an `ImpostorMaterial` quad marked
+  `AshlarPropImpostor`, which casts no shadow. `prop_level_range(&prop,
+  level, crossfade)` is that band rule for a game's own entities, and
+  `Content::write_impostor` bakes a prop's nearest level, in the graph and
+  plain materials its library gives it, into the two atlas files and answers
+  the `ImpostorRef` (`ImpostorSettings` for the grid; cached like a
+  building). `AshlarPlugin` adds `ImpostorPlugin`, which may now be added
+  twice.
   A building file is byte for byte what it was, and refuses vertex data.
   [docs/guide/props.md](https://github.com/JedimEmO/ashlar/blob/main/docs/guide/props.md)
   walks it.

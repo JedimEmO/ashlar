@@ -329,15 +329,18 @@ name = "ashlar-content"
 version = "0.1.0"
 dependencies = [
  "ashlar",
+ "ashlar-impostor",
  "ashlar-manifold",
  "ashlar-material",
  "blake3",
  "half",
  "image",
+ "ktx2",
  "ron",
  "serde",
  "tempfile",
  "thiserror 2.0.20",
+ "zstd",
 ]
 
 [[package]]

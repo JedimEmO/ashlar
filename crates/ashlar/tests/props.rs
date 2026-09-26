@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 
 use ashlar::{
     ConvexSolid, FaceSource, TriangleMesh, UvMode, VertexData, WELD_TOLERANCE,
+    impostor::ImpostorLayout,
     prop::{self, ImpostorRef, Prop, PropCollider, PropError, PropLevel, PropPiece},
 };
 use glam::DVec3;
@@ -113,12 +114,14 @@ fn tree() -> Prop {
                 pieces: Vec::new(),
                 impostor: Some(ImpostorRef {
                     albedo: "impostors/tree/albedo.ktx2".into(),
-                    normal_depth: "impostors/tree/normal_depth.ktx2".into(),
-                    frames: 8,
-                    frame_px: 128,
-                    radius: 1.5,
-                    centre: [0.5, 1.0, 0.0],
-                    hemispherical: true,
+                    normal_depth: "impostors/tree/normal-depth.ktx2".into(),
+                    layout: ImpostorLayout {
+                        frames: 8,
+                        frame_px: 128,
+                        radius: 1.5,
+                        centre: [0.5, 1.0, 0.0],
+                        hemispherical: true,
+                    },
                 }),
             },
         ],
@@ -398,8 +401,13 @@ fn a_prop_is_checked_by_path() {
     assert_eq!(path(short), "levels[0].pieces[0].mesh.uvs");
 
     let mut frames = tree();
-    frames.levels[2].impostor.as_mut().expect("impostor").frames = 1;
-    assert_eq!(path(frames), "levels[2].impostor.frames");
+    frames.levels[2]
+        .impostor
+        .as_mut()
+        .expect("impostor")
+        .layout
+        .frames = 1;
+    assert_eq!(path(frames), "levels[2].impostor.layout.frames");
 
     let mut key = tree();
     key.levels[2]
@@ -497,7 +505,7 @@ fn bad_prop_files_are_refused_by_kind() {
 
     let invalid = join(&manifest.replace("frames: 8", "frames: 1"), &rest);
     assert!(
-        matches!(Prop::read(&invalid), Err(PropError::Invalid(error)) if error.path == "levels[2].impostor.frames")
+        matches!(Prop::read(&invalid), Err(PropError::Invalid(error)) if error.path == "levels[2].impostor.layout.frames")
     );
 
     // The first record's flags word: counts are three u32 words in, after the

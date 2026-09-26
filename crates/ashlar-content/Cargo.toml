@@ -18,6 +18,9 @@ ashlar.workspace = true
 ashlar-manifold.workspace = true
 # The content step writes supercompressed KTX2, so it is where the encoder is.
 ashlar-material = { workspace = true, features = ["zstd"] }
+# `Content::write_impostor`: a prop's nearest level baked into an atlas.
+# `zstd` for the same reason as the material crate's: this step writes files.
+ashlar-impostor = { workspace = true, features = ["zstd"] }
 ron.workspace = true
 serde.workspace = true
 thiserror.workspace = true
@@ -30,6 +33,12 @@ half = "2"
 tempfile.workspace = true
 # `Content::cache`: outputs keyed by a hash of their inputs.
 blake3.workspace = true
+
+[dev-dependencies]
+# The impostor test reads the atlas back: the container's levels, then level
+# 0's alpha, which is stored zstd-compressed.
+ktx2.workspace = true
+zstd.workspace = true
 
 [lints]
 workspace = true

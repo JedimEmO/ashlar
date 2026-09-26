@@ -110,8 +110,9 @@ pub const PADDING: u32 = 4;
 pub const CUTOFF: f32 = 0.5;
 
 /// The fewest frames across a grid may have: the fewest that leaves a cell to
-/// blend in.
-pub const MIN_FRAMES: u32 = 2;
+/// blend in. The layout's own constant, so a bake and a prop file's check
+/// cannot disagree about it.
+pub use ashlar::impostor::MIN_FRAMES;
 
 /// The most frames across. Sixty-four is four thousand pictures, well past
 /// the point where a neighbouring frame is a different picture at all.
@@ -170,6 +171,9 @@ pub struct PieceMaterial {
     pub normal: Option<Rgba8>,
     /// Metres of mesh UV one repeat of the maps covers, along `u` and `v`.
     pub tile_metres: [f64; 2],
+    /// Added to the texture coordinate after the repeat, in repeats: a
+    /// definition's `uv_offset`, which Bevy applies the same way.
+    pub uv_offset: [f64; 2],
     /// Linear RGBA multiplied into every base colour sample, alpha included.
     pub color: [f32; 4],
     /// Samples whose alpha is under this are cut out, or nothing is when
@@ -208,6 +212,7 @@ impl PieceMaterial {
             base_color: Rgba8::solid([255; 4]),
             normal: None,
             tile_metres: [1.0, 1.0],
+            uv_offset: [0.0, 0.0],
             color,
             alpha_cutoff: None,
             double_sided: false,
@@ -231,6 +236,7 @@ impl PieceMaterial {
             base_color: level(set.base_color.mips.first()),
             normal: Some(level(set.normal.mips.first())),
             tile_metres,
+            uv_offset: [0.0, 0.0],
             color: [1.0; 4],
             alpha_cutoff: None,
             double_sided: false,

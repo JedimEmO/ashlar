@@ -35,8 +35,10 @@ so a cut-out tree keeps its density with distance rather than thinning away.
 
 ## The content step
 
-The step that writes a game's assets bakes each prop's nearest level
-and writes the two maps and the layout beside them.
+A prop's impostor is one call, `Content::write_impostor`,
+which bakes the prop's nearest level in the materials it wears and writes both maps;
+[Props](props.md#the-file) shows it, and `AshlarProp` then draws the impostor as the prop's last level.
+The rest of this section is the baker underneath, for a step that pictures something that is not a `Prop`.
 
 ```rust
 use ashlar::TriangleMesh;
@@ -103,6 +105,10 @@ The bytes are the same whatever the thread count.
 
 ## The game
 
+A prop whose last level is an impostor needs nothing here: `AshlarProp` spawns the quad.
+What follows is the same by hand, for an impostor that is not a prop's level,
+or a forest whose instances the game manages itself.
+
 ```rust
 use ashlar_bevy::prelude::*;
 use ashlar_bevy::ashlar::impostor::ImpostorLayout;
@@ -135,7 +141,7 @@ fn spawn_oak(
 struct OakLayout(ImpostorLayout);
 ```
 
-Add `ImpostorPlugin` beside `DefaultPlugins`.
+Add `ImpostorPlugin` beside `DefaultPlugins`, or `AshlarPlugin`, which adds it.
 One material and one quad serve every instance of a prop,
 and each instance's `Transform` places, turns and scales it:
 the frames are read in the instance's own frame, so a tree turned a quarter round
@@ -145,7 +151,8 @@ shows the side of it that now faces the camera.
 because the vertex stage builds the billboard from the corners' UVs.
 They are there so Bevy's frustum culling and `VisibilityRange` see the prop's real extent.
 A `VisibilityRange` on the real prop that ends where the impostor's begins,
-with the same margins, is the level-of-detail switch, and Bevy dithers between the two.
+with the same margins, is the level-of-detail switch, and Bevy dithers between the two;
+`prop_level_range` answers those bands for a `Prop`'s levels.
 
 The base `StandardMaterial` inside `ImpostorMaterial` is the lighting:
 its colour tints the atlas, and its roughness, reflectance, diffuse transmission
