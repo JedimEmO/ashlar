@@ -51,6 +51,11 @@ pub const IDENTIFIER: [u8; 12] = [
 /// The format version this crate writes and the only one it reads.
 pub const VERSION: u32 = 1;
 
+/// The fewest views along a side of an impostor grid: the runtime blends the
+/// views around a direction inside one grid cell, and one view has no cell.
+/// `ashlar_impostor::MIN_FRAMES` is the same number.
+pub const MIN_IMPOSTOR_FRAMES: u32 = 2;
+
 /// A prop at every level of detail, with its colliders.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Prop {
@@ -206,9 +211,10 @@ impl PropCollider {
 pub struct ImpostorRef {
     /// The albedo and alpha atlas.
     pub albedo: String,
-    /// The normal and depth atlas, laid out as the albedo is.
-    pub normal: String,
-    /// Views along each side of the grid.
+    /// The normal and depth atlas, laid out as the albedo is: normal in RGB,
+    /// depth in alpha, which the runtime reads for parallax.
+    pub normal_depth: String,
+    /// Views along each side of the grid, at least [`MIN_IMPOSTOR_FRAMES`].
     pub frames: u32,
     /// Pixels along each side of one view.
     pub frame_px: u32,
@@ -224,8 +230,12 @@ pub struct ImpostorRef {
 impl ImpostorRef {
     fn check(&self, path: &str) -> Result<(), ValidationError> {
         crate::name(&self.albedo, &format!("{path}.albedo"))?;
-        crate::name(&self.normal, &format!("{path}.normal"))?;
-        require(self.frames > 0, &format!("{path}.frames"), "no views")?;
+        crate::name(&self.normal_depth, &format!("{path}.normal_depth"))?;
+        require(
+            self.frames >= MIN_IMPOSTOR_FRAMES,
+            &format!("{path}.frames"),
+            "fewer views than the runtime blends between",
+        )?;
         require(self.frame_px > 0, &format!("{path}.frame_px"), "no pixels")?;
         require(
             self.radius.is_finite() && self.radius > 0.0,
