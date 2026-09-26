@@ -8,6 +8,7 @@
 - [Building recipes](guide/recipes.md)
 - [Materials](guide/materials.md)
 - [Shipping to a game](guide/integration.md)
+- [Props](guide/props.md)
 - [The preview](guide/preview.md)
 
 # The showcase

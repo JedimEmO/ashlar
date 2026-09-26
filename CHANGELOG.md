@@ -12,6 +12,23 @@ been released yet, so this section is the whole story so far.
 
 ### Added
 
+- **Props and vertex data** (2026-09-26, ADR 0007). `TriangleMesh` carries
+  optional `colors` and named `attributes` (`VertexData`: `F32` to `F32x4` and
+  `U32`, one value per position), kept with their vertex by `weld`, `unweld`,
+  `project_uvs` and the new `append`, and checked by path with
+  `TriangleMesh::check`. `ashlar::prop` holds a `Prop`: levels of detail of
+  meshes wearing material keys, each with an `until` and whether it casts
+  shadows, an optional `ImpostorRef` on the last, `Capsule`, `Cylinder` and
+  `ConvexHull` colliders, and bounds. `Prop::write` and `Prop::read` are the
+  `.ashprop` file, the building file's container with its own identifier,
+  readable by plain `ashlar`; `Content::write_prop` writes one. `ashlar-bevy`
+  uploads colours as the vertex colour and each attribute as
+  `ashlar_bevy::attribute(name, format)`, loads `.ashprop` files as a
+  `PropAsset` whose meshes are labelled sub-assets, and spawns an `AshlarProp`
+  with each level in its band and `NotShadowCaster` where a level casts none.
+  A building file is byte for byte what it was, and refuses vertex data.
+  [docs/guide/props.md](https://github.com/JedimEmO/ashlar/blob/main/docs/guide/props.md)
+  walks it.
 - **A content cache** (2026-09-26). `Content::cache` keeps every bake and
   meshing under a directory, keyed by a BLAKE3 hash of what decides it: a
   material set by its definitions, the graph library, the resolution and the

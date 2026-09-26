@@ -62,7 +62,7 @@ What the plugin does, and what a game reads back:
 
 | | |
 | --- | --- |
-| Loading | `.ashlar` is a `BakedBuildingAsset`; `.materials.ron` is a `MaterialLibraryAsset`, preflighted as it loads: every map and strand set it names is opened through the asset reader, so a missing or miscoloured file is a load error naming the key. |
+| Loading | `.ashlar` is a `BakedBuildingAsset`; `.ashprop` is a `PropAsset` whose meshes are labelled sub-assets, spawned by `AshlarProp`; `.materials.ron` is a `MaterialLibraryAsset`, preflighted as it loads: every map and strand set it names is opened through the asset reader, so a missing or miscoloured file is a load error naming the key. |
 | Spawning | When both have loaded, every level's pieces become children of the `AshlarBuilding` entity with `Mesh3d`, `MeshMaterial3d`, a `Transform` and an `AshlarPiece` (level, label, storey, side). The entity gets `AshlarSpawned` and a `AshlarBuildingSpawned` message is sent; a failure puts `AshlarFailed(reason)` on it instead and panics nothing. |
 | Levels of detail | Each piece carries Bevy's `VisibilityRange`: level *n* draws from level *n − 1*'s `until` to its own, crossfading over `AshlarPlugin::crossfade` (a tenth) of the boundary distance. A last level with `until: None` draws to any distance. On WebGL2, where Bevy 0.19.1 cannot crossfade a range, `Bands::Auto` cuts each level at the middle of its margin instead. |
 | Sharing | Meshes are cached per building asset and contents, materials per library asset and `Binding` (`AshlarCache`), so every instance of a part, at every level that draws it unchanged and in every building spawned from one file, is one mesh and one material. |

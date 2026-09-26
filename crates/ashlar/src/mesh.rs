@@ -1,7 +1,9 @@
+use std::collections::BTreeMap;
+
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
 
-use crate::{Axis, Geometry, Pose};
+use crate::{Axis, Geometry, Pose, ValidationError, require};
 
 /// Default welding distance. Kernel output is exact to far better than a
 /// micrometre, and no building detail is authored below it.
@@ -67,8 +69,110 @@ impl FaceSource {
     }
 }
 
+/// One named stream of per-vertex values, one value per position.
+///
+/// `f32` rather than the `f64` the rest of a mesh is in, because this is data
+/// a shader reads and nothing in the domain computes with: a wind pivot, an
+/// ambient occlusion term, a branch level. It crosses to the GPU as it is.
+///
+/// Non-exhaustive: a new width must not break a consumer that matches on it.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum VertexData {
+    /// One float per vertex.
+    F32(Vec<f32>),
+    /// Two floats per vertex.
+    F32x2(Vec<[f32; 2]>),
+    /// Three floats per vertex.
+    F32x3(Vec<[f32; 3]>),
+    /// Four floats per vertex.
+    F32x4(Vec<[f32; 4]>),
+    /// One unsigned integer per vertex.
+    U32(Vec<u32>),
+}
+
+impl VertexData {
+    /// Number of values, which a consistent mesh keeps equal to its positions.
+    pub fn len(&self) -> usize {
+        match self {
+            Self::F32(values) => values.len(),
+            Self::F32x2(values) => values.len(),
+            Self::F32x3(values) => values.len(),
+            Self::F32x4(values) => values.len(),
+            Self::U32(values) => values.len(),
+        }
+    }
+
+    /// Whether there are no values.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Whether `other` is the same variant, so the two can be appended.
+    fn same_kind(&self, other: &Self) -> bool {
+        std::mem::discriminant(self) == std::mem::discriminant(other)
+    }
+
+    /// Whether every float is a number. Integers always are.
+    fn is_finite(&self) -> bool {
+        match self {
+            Self::F32(values) => values.iter().all(|v| v.is_finite()),
+            Self::F32x2(values) => values.iter().flatten().all(|v| v.is_finite()),
+            Self::F32x3(values) => values.iter().flatten().all(|v| v.is_finite()),
+            Self::F32x4(values) => values.iter().flatten().all(|v| v.is_finite()),
+            Self::U32(_) => true,
+        }
+    }
+
+    /// The values at `order`, in that order: what welding and unwelding make
+    /// of a stream when they renumber the vertices.
+    fn gather(&self, order: &[usize]) -> Self {
+        fn pick<T: Copy>(values: &[T], order: &[usize]) -> Vec<T> {
+            order.iter().map(|&i| values[i]).collect()
+        }
+        match self {
+            Self::F32(values) => Self::F32(pick(values, order)),
+            Self::F32x2(values) => Self::F32x2(pick(values, order)),
+            Self::F32x3(values) => Self::F32x3(pick(values, order)),
+            Self::F32x4(values) => Self::F32x4(pick(values, order)),
+            Self::U32(values) => Self::U32(pick(values, order)),
+        }
+    }
+
+    /// Append `other`'s values, which [`same_kind`](Self::same_kind) has
+    /// already said are the same variant.
+    fn extend(&mut self, other: &Self) {
+        match (self, other) {
+            (Self::F32(a), Self::F32(b)) => a.extend_from_slice(b),
+            (Self::F32x2(a), Self::F32x2(b)) => a.extend_from_slice(b),
+            (Self::F32x3(a), Self::F32x3(b)) => a.extend_from_slice(b),
+            (Self::F32x4(a), Self::F32x4(b)) => a.extend_from_slice(b),
+            (Self::U32(a), Self::U32(b)) => a.extend_from_slice(b),
+            _ => {}
+        }
+    }
+
+    /// The bits of value `index`, for a weld key: two vertices that differ
+    /// here must not be merged, however close.
+    fn bits(&self, index: usize, out: &mut Vec<u32>) {
+        match self {
+            Self::F32(values) => out.push(values[index].to_bits()),
+            Self::F32x2(values) => out.extend(values[index].map(f32::to_bits)),
+            Self::F32x3(values) => out.extend(values[index].map(f32::to_bits)),
+            Self::F32x4(values) => out.extend(values[index].map(f32::to_bits)),
+            Self::U32(values) => out.push(values[index]),
+        }
+    }
+}
+
 /// Renderer-independent indexed triangles. Vertices are split at shading seams,
 /// UV seams and the boundary of a cut, and shared everywhere else.
+///
+/// A mesh may also carry per-vertex [`colors`](Self::colors) and named
+/// [`attributes`](Self::attributes): what a game's own generator hands over
+/// with a prop, for a shader to read. A building never has them, because the
+/// kernel has no rule for what a vertex a boolean makes would carry, so every
+/// mesher output leaves both empty and a building file refuses them (ADR 0007).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TriangleMesh {
     /// Part-local vertex positions in metres.
@@ -87,6 +191,14 @@ pub struct TriangleMesh {
     /// faces — gets one unambiguous flag per vertex out of
     /// [`weld`](Self::weld), which treats the edge of a cut as a seam.
     pub sources: Vec<FaceSource>,
+    /// Linear RGBA, one per position, or `None` for a mesh without colours.
+    /// `ashlar-bevy` uploads them as the vertex colour, which Bevy's standard
+    /// material multiplies into its base colour.
+    pub colors: Option<Vec<[f32; 4]>>,
+    /// Named per-vertex streams, one value per position each. The name is what
+    /// a renderer keys the attribute by, so a game's shader and its generator
+    /// agree on a word rather than on a number.
+    pub attributes: BTreeMap<String, VertexData>,
 }
 
 // Quantization is a bucket index, and the tolerance keeps the value in range.
@@ -111,7 +223,11 @@ fn quantize(value: f64, tolerance: f64) -> i64 {
 /// The key holds the flag and not the whole source: a renderer reads the flag
 /// per vertex, and nothing reads an operand per vertex, so splitting on the
 /// operand would cost vertices and buy nothing.
-type WeldKey = ([i64; 3], [i64; 3], [i64; 2], bool);
+///
+/// The last entry is the vertex's colour and attributes as exact bits, empty
+/// for a mesh without them: a pivot or a colour is not a length to round, and
+/// two vertices whose data differs at all are two vertices.
+type WeldKey = ([i64; 3], [i64; 3], [i64; 2], bool, Vec<u32>);
 
 impl TriangleMesh {
     /// Number of triangles, which is also the length of `sources`.
@@ -147,21 +263,182 @@ impl TriangleMesh {
     }
 
     /// Whether the buffers agree with each other: three indices per triangle,
-    /// one source per triangle, one normal and UV per position, and no index
-    /// past the end.
+    /// one source per triangle, one normal, UV, colour (if any) and value of
+    /// each attribute per position, and no index past the end.
     pub fn is_consistent(&self) -> bool {
+        let vertices = self.positions.len();
         self.indices.len().is_multiple_of(3)
             && self.sources.len() == self.triangle_count()
-            && self.normals.len() == self.positions.len()
-            && self.uvs.len() == self.positions.len()
+            && self.normals.len() == vertices
+            && self.uvs.len() == vertices
             && self
-                .indices
+                .colors
+                .as_ref()
+                .is_none_or(|colors| colors.len() == vertices)
+            && self.attributes.values().all(|data| data.len() == vertices)
+            && self.indices.iter().all(|i| (*i as usize) < vertices)
+    }
+
+    /// Whether the mesh carries colours or any named attribute.
+    pub fn has_vertex_data(&self) -> bool {
+        self.colors.is_some() || !self.attributes.is_empty()
+    }
+
+    /// Check everything [`is_consistent`](Self::is_consistent) does, plus that
+    /// every number is finite and every attribute is named, reporting the
+    /// first failure at `path` the way a recipe reports its own.
+    ///
+    /// # Errors
+    ///
+    /// The first stream whose length disagrees with the positions, the first
+    /// non-finite value, a blank attribute name, or an index past the end.
+    pub fn check(&self, path: &str) -> Result<(), ValidationError> {
+        let vertices = self.positions.len();
+        let same = |len: usize, field: &str| {
+            require(
+                len == vertices,
+                &format!("{path}.{field}"),
+                &format!("{len} values for {vertices} positions"),
+            )
+        };
+        same(self.normals.len(), "normals")?;
+        same(self.uvs.len(), "uvs")?;
+        require(
+            self.indices.len().is_multiple_of(3),
+            &format!("{path}.indices"),
+            "indices are not whole triangles",
+        )?;
+        require(
+            self.indices.iter().all(|i| (*i as usize) < vertices),
+            &format!("{path}.indices"),
+            "an index past the last position",
+        )?;
+        require(
+            self.sources.len() == self.triangle_count(),
+            &format!("{path}.sources"),
+            "one face source per triangle",
+        )?;
+        require(
+            self.positions
                 .iter()
-                .all(|i| (*i as usize) < self.positions.len())
+                .chain(&self.normals)
+                .all(|v| v.is_finite())
+                && self.uvs.iter().flatten().all(|v| v.is_finite()),
+            path,
+            "a non-finite position, normal or UV",
+        )?;
+        if let Some(colors) = &self.colors {
+            same(colors.len(), "colors")?;
+            require(
+                colors.iter().flatten().all(|v| v.is_finite()),
+                &format!("{path}.colors"),
+                "a non-finite colour",
+            )?;
+        }
+        for (name, data) in &self.attributes {
+            let at = format!("{path}.attributes[{name}]");
+            crate::name(name, &at)?;
+            require(
+                data.len() == vertices,
+                &at,
+                &format!("{} values for {vertices} positions", data.len()),
+            )?;
+            require(data.is_finite(), &at, "a non-finite value")?;
+        }
+        Ok(())
+    }
+
+    /// Append `other`'s triangles, renumbered past this mesh's vertices.
+    ///
+    /// Vertex data must line up: both meshes have colours or neither does, and
+    /// both carry the same attribute names at the same widths. An empty mesh
+    /// takes `other`'s layout, so a mesh is built up from nothing by appending
+    /// pieces to [`TriangleMesh::default`]. A mismatch is refused rather than
+    /// padded, because no value is neutral for every attribute a shader reads.
+    ///
+    /// # Errors
+    ///
+    /// The colours or the first attribute that do not line up, naming it;
+    /// nothing is appended.
+    pub fn append(&mut self, other: &Self) -> Result<(), ValidationError> {
+        if self.positions.is_empty() && self.indices.is_empty() {
+            let base = Self {
+                colors: other.colors.as_ref().map(|_| Vec::new()),
+                attributes: other
+                    .attributes
+                    .iter()
+                    .map(|(name, data)| (name.clone(), data.gather(&[])))
+                    .collect(),
+                ..Self::default()
+            };
+            *self = base;
+        }
+        require(
+            self.colors.is_some() == other.colors.is_some(),
+            "colors",
+            "one mesh has vertex colours and the other does not",
+        )?;
+        for (name, data) in &self.attributes {
+            require(
+                other
+                    .attributes
+                    .get(name)
+                    .is_some_and(|theirs| theirs.same_kind(data)),
+                &format!("attributes[{name}]"),
+                "the other mesh has no attribute of this name and width",
+            )?;
+        }
+        if let Some(name) = other
+            .attributes
+            .keys()
+            .find(|name| !self.attributes.contains_key(*name))
+        {
+            return Err(ValidationError {
+                path: format!("attributes[{name}]"),
+                reason: "this mesh has no attribute of this name".into(),
+            });
+        }
+        let base = u32::try_from(self.positions.len()).expect("vertex count within a 32-bit index");
+        self.positions.extend_from_slice(&other.positions);
+        self.normals.extend_from_slice(&other.normals);
+        self.uvs.extend_from_slice(&other.uvs);
+        self.indices.extend(other.indices.iter().map(|i| {
+            i.checked_add(base)
+                .expect("vertex count within a 32-bit index")
+        }));
+        self.sources.extend_from_slice(&other.sources);
+        if let (Some(ours), Some(theirs)) = (&mut self.colors, &other.colors) {
+            ours.extend_from_slice(theirs);
+        }
+        for (name, data) in &mut self.attributes {
+            if let Some(theirs) = other.attributes.get(name) {
+                data.extend(theirs);
+            }
+        }
+        Ok(())
+    }
+
+    /// Renumber every vertex stream to `order`: the new vertex `i` is the old
+    /// vertex `order[i]`. Positions, normals, UVs, colours and attributes move
+    /// together, which is what keeps vertex data consistent through welding.
+    fn gather_vertices(&mut self, order: &[usize]) {
+        self.positions = order.iter().map(|&i| self.positions[i]).collect();
+        self.normals = order.iter().map(|&i| self.normals[i]).collect();
+        self.uvs = order.iter().map(|&i| self.uvs[i]).collect();
+        if let Some(colors) = &mut self.colors {
+            *colors = order.iter().map(|&i| colors[i]).collect();
+        }
+        for data in self.attributes.values_mut() {
+            *data = data.gather(order);
+        }
     }
 
     /// Append one triangle's own three vertices, sharing nothing. Call
     /// [`weld`](Self::weld) afterwards to share what is identical.
+    ///
+    /// Vertex data is not extended: a mesh with colours or attributes pushes
+    /// its three values onto each itself, or [`is_consistent`](Self::is_consistent)
+    /// says it did not. [`append`](Self::append) is the call that carries them.
     pub fn push_triangle(
         &mut self,
         positions: [DVec3; 3],
@@ -182,23 +459,14 @@ impl TriangleMesh {
     }
 
     /// Give every triangle its own three vertices again. Projections and other
-    /// per-face work need a vertex that belongs to one triangle only.
+    /// per-face work need a vertex that belongs to one triangle only. Colours
+    /// and attributes are copied to every corner that shared them.
     pub fn unweld(&mut self) {
-        let mut positions = Vec::with_capacity(self.indices.len());
-        let mut normals = Vec::with_capacity(self.indices.len());
-        let mut uvs = Vec::with_capacity(self.indices.len());
-        for &index in &self.indices {
-            let index = index as usize;
-            positions.push(self.positions[index]);
-            normals.push(self.normals[index]);
-            uvs.push(self.uvs[index]);
-        }
-        self.indices = (0..positions.len())
+        let order: Vec<usize> = self.indices.iter().map(|&i| i as usize).collect();
+        self.gather_vertices(&order);
+        self.indices = (0..order.len())
             .map(|i| u32::try_from(i).expect("vertex count within a 32-bit index"))
             .collect();
-        self.positions = positions;
-        self.normals = normals;
-        self.uvs = uvs;
     }
 
     /// Share vertices that agree on position, normal, UV and cut provenance
@@ -221,6 +489,10 @@ impl TriangleMesh {
     /// and the face it was cut into is a seam, exactly as a crease is. That is
     /// what lets a renderer carry the per-triangle flag as per-vertex data
     /// without having to decide what a vertex on both sides of it means.
+    ///
+    /// Colours and attributes are part of it too, compared exactly: two
+    /// corners with different wind pivots stay two vertices however close
+    /// they stand, and one vertex keeps the data it had.
     ///
     /// ```
     /// use ashlar::{FaceSource, TriangleMesh, WELD_TOLERANCE, glam::DVec3};
@@ -251,9 +523,9 @@ impl TriangleMesh {
         // Normals are unit vectors, so their bucket is an angle, not a length.
         let angular = 1e-4;
         let mut seen: std::collections::HashMap<WeldKey, u32> = std::collections::HashMap::new();
-        let mut positions = Vec::new();
-        let mut normals = Vec::new();
-        let mut uvs = Vec::new();
+        // The old vertex each new one was first seen as; every stream is
+        // gathered through it at the end.
+        let mut order: Vec<usize> = Vec::new();
         let mut indices = Vec::with_capacity(self.indices.len());
         let mut sources = Vec::with_capacity(self.sources.len());
         for (face, triangle) in self.indices.as_chunks::<3>().0.iter().enumerate() {
@@ -265,6 +537,13 @@ impl TriangleMesh {
             let mut welded = [0u32; 3];
             for (corner, &old) in triangle.iter().enumerate() {
                 let old = old as usize;
+                let mut data = Vec::new();
+                if let Some(colors) = &self.colors {
+                    data.extend(colors[old].map(f32::to_bits));
+                }
+                for values in self.attributes.values() {
+                    values.bits(old, &mut data);
+                }
                 let key = (
                     self.positions[old]
                         .to_array()
@@ -272,12 +551,11 @@ impl TriangleMesh {
                     self.normals[old].to_array().map(|v| quantize(v, angular)),
                     self.uvs[old].map(|v| quantize(v, tolerance)),
                     cut,
+                    data,
                 );
                 welded[corner] = *seen.entry(key).or_insert_with(|| {
-                    positions.push(self.positions[old]);
-                    normals.push(self.normals[old]);
-                    uvs.push(self.uvs[old]);
-                    u32::try_from(positions.len() - 1).expect("vertex count within a 32-bit index")
+                    order.push(old);
+                    u32::try_from(order.len() - 1).expect("vertex count within a 32-bit index")
                 });
             }
             if welded[0] == welded[1] || welded[1] == welded[2] || welded[0] == welded[2] {
@@ -290,9 +568,7 @@ impl TriangleMesh {
         }
         self.indices = indices;
         self.sources = sources;
-        self.positions = positions;
-        self.normals = normals;
-        self.uvs = uvs;
+        self.gather_vertices(&order);
     }
 }
 
@@ -394,6 +670,11 @@ impl GroupMesh {
 }
 
 /// Solid evaluation boundary. Implementations validate editable geometry before use.
+///
+/// What a mesher answers carries no vertex colours or attributes: a boolean
+/// makes vertices no input had, and there is no rule for what data they would
+/// carry. Buildings never have them for that reason; a prop's meshes come from
+/// a game's own generator, not from here.
 pub trait GeometryMesher: Send + Sync {
     /// Evaluate an expression in its parent's frame. Empty solids return empty meshes.
     fn mesh(&self, geometry: &Geometry) -> Result<TriangleMesh, MeshError>;

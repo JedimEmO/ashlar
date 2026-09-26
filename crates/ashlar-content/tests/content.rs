@@ -359,3 +359,57 @@ fn an_unchanged_file_is_not_rewritten() {
         .expect("third write");
     assert_eq!(std::fs::read(&path).expect("written"), b"different");
 }
+
+#[test]
+fn a_prop_lands_where_the_game_path_reads_it() {
+    use ashlar::{
+        FaceSource, TriangleMesh, VertexData,
+        glam::DVec3,
+        prop::{Prop, PropCollider, PropLevel, PropPiece},
+    };
+    use ashlar_content::ContentError;
+
+    let mut mesh = TriangleMesh::default();
+    let points = [DVec3::ZERO, DVec3::X, DVec3::Y];
+    mesh.push_triangle(
+        points,
+        [DVec3::Z; 3],
+        points.map(|p| [p.x, p.y]),
+        FaceSource::BODY,
+    );
+    mesh.attributes
+        .insert("ao".into(), VertexData::F32(vec![1.0, 0.5, 0.0]));
+    let prop = Prop::new(
+        "game:marker",
+        vec![PropLevel {
+            pieces: vec![PropPiece {
+                mesh,
+                material: "library:plaster".into(),
+            }],
+            ..PropLevel::default()
+        }],
+        vec![PropCollider::Capsule {
+            a: DVec3::ZERO,
+            b: DVec3::Y,
+            radius: 0.2,
+        }],
+    );
+
+    let root = tempfile::tempdir().expect("a temp dir");
+    let content = Content::new(root.path());
+    let written = content
+        .write_prop("props/marker.ashprop", &prop)
+        .expect("the prop writes");
+    assert_eq!(written.triangles, vec![1]);
+    let bytes = std::fs::read(root.path().join("props/marker.ashprop")).expect("written");
+    assert_eq!(bytes.len(), written.bytes);
+    assert_eq!(Prop::read(&bytes).expect("reads back"), prop);
+
+    let mut invalid = prop;
+    invalid.levels.clear();
+    assert!(matches!(
+        content.write_prop("props/invalid.ashprop", &invalid),
+        Err(ContentError::Prop(_))
+    ));
+    assert!(!root.path().join("props/invalid.ashprop").exists());
+}

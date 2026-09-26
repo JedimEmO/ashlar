@@ -132,6 +132,13 @@ path = "examples/building.rs"
 name = "baked"
 path = "examples/baked.rs"
 
+# A prop a game made in code: vertex colours, a named attribute and a hull
+# collider, written to a `.ashprop` in a temporary asset directory and loaded
+# back by `AshlarPlugin`. Featureless, and it needs nothing on disk first.
+[[example]]
+name = "prop"
+path = "examples/prop.rs"
+
 # The same contract one step along: geometry a game could not ship before the
 # baked strand set existed. One feature, one file, no graph engine, and
 # `required-features` is what says so — a featureless `cargo check

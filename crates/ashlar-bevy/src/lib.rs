@@ -166,13 +166,16 @@ pub mod baked;
 #[cfg(feature = "strands")]
 pub mod cards;
 
-/// What a game names: the plugin, the component that asks for a building, and
-/// what a spawned building carries.
+pub mod prop;
+
+/// What a game names: the plugin, the components that ask for a building or a
+/// prop, and what a spawned one carries.
 pub mod prelude {
     pub use crate::baked::{
         AshlarBuilding, AshlarBuildingSpawned, AshlarCollider, AshlarFailed, AshlarPiece,
         AshlarPlugin, AshlarSpaces, AshlarSpawned, BakedBuildingAsset, Bands, MaterialLibraryAsset,
     };
+    pub use crate::prop::{AshlarProp, AshlarPropPiece, AshlarPropSpawned, PropAsset};
 }
 
 /// The recipe crate, re-exported so a game names `ashlar_bevy::ashlar::…` and
@@ -1522,7 +1525,84 @@ pub(crate) struct Maps {
 /// zero elsewhere, and never anything between — see [`mesh`].
 pub const ATTRIBUTE_ASHLAR_CUT: bevy::mesh::MeshVertexAttribute = Mesh::ATTRIBUTE_UV_1;
 
+/// The mesh attribute a named [`ashlar::VertexData`] stream is uploaded as.
+///
+/// The id is a hash of the name (FNV-1a over `ashlar:` and the name's bytes,
+/// with the top bit set so it stays clear of Bevy's own small ids), so a
+/// game's shader specialisation and [`mesh`] name the same attribute by
+/// calling this with the same word, and neither side keeps a table of numbers.
+/// `format` must be the one [`mesh`] uploads the stream as: `Float32`,
+/// `Float32x2`, `Float32x3`, `Float32x4` or `Uint32` for `F32` through `U32`.
+///
+/// Bevy wants the name as a `&'static str`, and a mesh's names are data read
+/// from a file. Each distinct name is therefore copied once into a process-wide
+/// set and never freed; a game has a handful of attribute names, not an
+/// unbounded stream of them.
+///
+/// ```
+/// use bevy::mesh::VertexFormat;
+///
+/// let pivot = ashlar_bevy::attribute("pivot", VertexFormat::Float32x3);
+/// assert_eq!(pivot.name, "pivot");
+/// assert_eq!(pivot.id, ashlar_bevy::attribute("pivot", VertexFormat::Float32x3).id);
+/// assert_ne!(pivot.id, ashlar_bevy::attribute("sway", VertexFormat::Float32x3).id);
+/// ```
+pub fn attribute(name: &str, format: bevy::mesh::VertexFormat) -> bevy::mesh::MeshVertexAttribute {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in b"ashlar:".iter().chain(name.as_bytes()) {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    bevy::mesh::MeshVertexAttribute::new(interned(name), hash | 1 << 63, format)
+}
+
+/// `name` as a `&'static str`, leaked once per distinct name; see
+/// [`attribute`] for why that is bounded.
+fn interned(name: &str) -> &'static str {
+    use std::{
+        collections::BTreeSet,
+        sync::{Mutex, OnceLock, PoisonError},
+    };
+    static NAMES: OnceLock<Mutex<BTreeSet<&'static str>>> = OnceLock::new();
+    let mut names = NAMES
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(known) = names.get(name) {
+        return known;
+    }
+    let leaked: &'static str = Box::leak(name.to_owned().into_boxed_str());
+    names.insert(leaked);
+    leaked
+}
+
+/// A named stream as the attribute and values [`mesh`] inserts.
+fn attribute_values(
+    name: &str,
+    data: &ashlar::VertexData,
+) -> Result<(
+    bevy::mesh::MeshVertexAttribute,
+    bevy::mesh::VertexAttributeValues,
+)> {
+    use ashlar::VertexData;
+    use bevy::mesh::{VertexAttributeValues as Values, VertexFormat as Format};
+    let (format, values) = match data {
+        VertexData::F32(values) => (Format::Float32, Values::Float32(values.clone())),
+        VertexData::F32x2(values) => (Format::Float32x2, Values::Float32x2(values.clone())),
+        VertexData::F32x3(values) => (Format::Float32x3, Values::Float32x3(values.clone())),
+        VertexData::F32x4(values) => (Format::Float32x4, Values::Float32x4(values.clone())),
+        VertexData::U32(values) => (Format::Uint32, Values::Uint32(values.clone())),
+        other => anyhow::bail!("vertex attribute {name}: no upload for {other:?}"),
+    };
+    Ok((attribute(name, format), values))
+}
+
 /// Upload local-space triangle data, preserving metre UVs and generating PBR tangents.
+///
+/// Vertex colours go up as [`Mesh::ATTRIBUTE_COLOR`], which Bevy's standard
+/// material multiplies into its base colour, and each named attribute as
+/// [`attribute`] of its name and width. A mesh without them uploads exactly
+/// what it did before either existed.
 ///
 /// A mesh with any cut face also carries [`ATTRIBUTE_ASHLAR_CUT`], so a
 /// compiled material can read `ashlar_material::nodes::CutFlag` and treat the
@@ -1574,6 +1654,13 @@ pub fn mesh(source: &ashlar::TriangleMesh) -> Result<Mesh> {
     .with_inserted_indices(bevy::mesh::Indices::U32(source.indices.clone()));
     if let Some(cut) = cut_attribute(source) {
         mesh.insert_attribute(ATTRIBUTE_ASHLAR_CUT, cut);
+    }
+    if let Some(colors) = &source.colors {
+        mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors.clone());
+    }
+    for (name, data) in &source.attributes {
+        let (attribute, values) = attribute_values(name, data)?;
+        mesh.insert_attribute(attribute, values);
     }
     mesh.generate_tangents()?;
     Ok(mesh)

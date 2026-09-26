@@ -38,16 +38,18 @@
 //! holding those meshes as little-endian arrays. Structure stays readable
 //! and diffable; bulk stays compact. Positions, normals and UVs narrow to
 //! `f32` on disk, exactly as they do on their way to a GPU, and widen again on
-//! read; indices and face provenance are stored as written.
+//! read; indices and face provenance are stored as written. A prop file
+//! ([`crate::prop`]) is the same container with a manifest of its own.
 use std::collections::BTreeMap;
 
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
 
+use crate::container::{self, ContainerError, MeshTable};
 use crate::{
     Binding, Building, BuildingRecipe, ConvexSolid, DamageLog, ElementCollider, ElementMesh,
-    FaceOrigin, FaceSource, GroupBatch, MergedGroup, MeshedBuilding, Operand, PortalShape, Side,
-    TriangleCollider, TriangleMesh, ValidationError,
+    GroupBatch, MergedGroup, MeshedBuilding, Operand, PortalShape, Side, TriangleCollider,
+    TriangleMesh, ValidationError,
 };
 
 /// The twelve bytes every baked building starts with, shaped as KTX2's and the
@@ -203,11 +205,10 @@ impl BakedBuilding {
             if !mesh.is_consistent() {
                 return Err(BakedError::Mesh("a mesh's arrays disagree".into()));
             }
-            if mesh.sources.iter().any(|source| {
-                matches!(source.origin, FaceOrigin::Cutter(k) | FaceOrigin::Damage(k) if k & ORIGIN_KIND != 0)
-            }) {
+            if container::origin_overflows(mesh) {
                 return Err(BakedError::Mesh("a face origin index past 2^30".into()));
             }
+            no_vertex_data(mesh)?;
         }
         Ok(())
     }
@@ -307,16 +308,8 @@ impl BakedBuilding {
                 })
                 .collect(),
         };
-        let manifest = manifest_text(&manifest)?;
-        let mut bytes = Vec::with_capacity(32 + manifest.len() + table.bytes.len());
-        bytes.extend_from_slice(&IDENTIFIER);
-        bytes.extend_from_slice(&VERSION.to_le_bytes());
-        bytes.extend_from_slice(&(manifest.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(manifest.as_bytes());
-        bytes.extend_from_slice(&u64::from(table.count).to_le_bytes());
-        bytes.extend_from_slice(&(table.bytes.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(&table.bytes);
-        Ok(bytes)
+        let manifest = container::manifest_text(&manifest)?;
+        Ok(container::write(&IDENTIFIER, VERSION, &manifest, &table))
     }
 
     /// Read a file [`write`](Self::write) produced, revalidating the recipe.
@@ -327,24 +320,10 @@ impl BakedBuilding {
     /// version, a length past the end, a manifest that does not parse, a mesh
     /// index or array that does not fit, a recipe that does not validate.
     pub fn read(bytes: &[u8]) -> Result<Self, BakedError> {
-        let mut cursor = Cursor { bytes, at: 0 };
-        if cursor.take(IDENTIFIER.len(), "identifier")? != IDENTIFIER {
-            return Err(BakedError::Identifier);
-        }
-        let version = cursor.u32("version")?;
-        if version != VERSION {
-            return Err(BakedError::Version(version));
-        }
-        let manifest_len = cursor.len("manifest length")?;
-        let manifest = cursor.take(manifest_len, "manifest")?;
-        let manifest = std::str::from_utf8(manifest)
+        let sections = container::open(bytes, &IDENTIFIER, VERSION)?;
+        let manifest: Manifest = ron::from_str(sections.manifest)
             .map_err(|error| BakedError::Manifest(error.to_string()))?;
-        let manifest: Manifest =
-            ron::from_str(manifest).map_err(|error| BakedError::Manifest(error.to_string()))?;
-        let count = cursor.len("mesh count")?;
-        let table_len = cursor.len("mesh table length")?;
-        let table = cursor.take(table_len, "mesh table")?;
-        let meshes = read_table(table, count)?;
+        let meshes = container::read_table(sections.table, sections.count)?;
         let mesh = |index: u32| -> Result<TriangleMesh, BakedError> {
             meshes
                 .get(index as usize)
@@ -369,14 +348,30 @@ impl BakedBuilding {
     }
 }
 
-/// The manifest as text. Indented, so it reads and diffs as a recipe does;
-/// arrays stay on one line, and the bulk is in the table anyway.
-fn manifest_text(manifest: &Manifest) -> Result<String, BakedError> {
-    let pretty = ron::ser::PrettyConfig::default()
-        .indentor(" ")
-        .compact_arrays(true);
-    ron::ser::to_string_pretty(manifest, pretty)
-        .map_err(|error| BakedError::Manifest(error.to_string()))
+impl From<ContainerError> for BakedError {
+    fn from(error: ContainerError) -> Self {
+        match error {
+            ContainerError::Identifier => Self::Identifier,
+            ContainerError::Version(version) => Self::Version(version),
+            ContainerError::Truncated(what) => Self::Truncated(what),
+            ContainerError::Manifest(message) => Self::Manifest(message),
+            ContainerError::Mesh(message) => Self::Mesh(message),
+        }
+    }
+}
+
+/// A building's meshes carry no vertex colours or attributes: the kernel has
+/// no rule for what a vertex a boolean makes would carry, so no mesher sets
+/// them (ADR 0007). Refusing them here keeps every building file one that a
+/// reader from before vertex data reads, because the table only sets the bits
+/// that mark them when a mesh has some.
+fn no_vertex_data(mesh: &TriangleMesh) -> Result<(), BakedError> {
+    if mesh.has_vertex_data() {
+        return Err(BakedError::Mesh(
+            "a building mesh carries vertex colours or attributes, which only a prop holds".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Everything a level names must be something the recipe declares: a part
@@ -443,19 +438,10 @@ fn check_against_recipe(
 
 type MeshOf<'a> = dyn Fn(u32) -> Result<TriangleMesh, BakedError> + 'a;
 
-/// A mesh a renderer can draw: normals and UVs for every position, whole
-/// triangles, one face source each, every UV finite. The table can hold a
-/// collider's bare positions and indices, and an element or batch that points
-/// at one would reach a tangent generator with no normals to read.
+/// A drawn building mesh: see [`container::drawable`], and no vertex data.
 fn drawable(mesh: TriangleMesh) -> Result<TriangleMesh, BakedError> {
-    if !mesh.is_consistent() {
-        return Err(BakedError::Mesh(
-            "a drawn mesh's normals, UVs, indices or face sources disagree".into(),
-        ));
-    }
-    if mesh.uvs.iter().flatten().any(|uv| !uv.is_finite()) {
-        return Err(BakedError::Mesh("a non-finite value in uvs".into()));
-    }
+    let mesh = container::drawable(mesh)?;
+    no_vertex_data(&mesh)?;
     Ok(mesh)
 }
 
@@ -620,229 +606,4 @@ struct ManifestPortal {
     id: String,
     corners: [[f64; 3]; 4],
     normal: [f64; 3],
-}
-
-// ------------------------------------------------------------------ mesh table
-
-/// One mesh record: four `u32` counts — vertices, indices, faces, and whether
-/// normals and UVs are present — then positions, normals and UVs as `f32`,
-/// indices as `u32`, and one face source per triangle as an operand `u32`
-/// and an origin `u32` whose top two bits are the kind.
-#[derive(Default)]
-struct MeshTable {
-    bytes: Vec<u8>,
-    count: u32,
-    /// Every record written so far, by a hash of its bytes, with where it
-    /// starts and ends: a part a coarser level did not change is the same mesh
-    /// at every level, and the file stores it once.
-    seen: std::collections::HashMap<u64, Vec<(u32, usize, usize)>>,
-}
-
-const ORIGIN_BODY: u32 = 0;
-const ORIGIN_CUTTER: u32 = 1 << 30;
-const ORIGIN_DAMAGE: u32 = 2 << 30;
-const ORIGIN_KIND: u32 = 3 << 30;
-
-impl MeshTable {
-    fn push(&mut self, mesh: &TriangleMesh) -> u32 {
-        self.record(
-            &mesh.positions,
-            Some((&mesh.normals, &mesh.uvs)),
-            &mesh.indices,
-            &mesh.sources,
-        )
-    }
-
-    fn push_collider(&mut self, positions: &[DVec3], indices: &[u32]) -> u32 {
-        self.record(positions, None, indices, &[])
-    }
-
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "a mesh's counts are u32 by the index type, and positions narrow to f32 by design"
-    )]
-    fn record(
-        &mut self,
-        positions: &[DVec3],
-        shading: Option<(&Vec<DVec3>, &Vec<[f64; 2]>)>,
-        indices: &[u32],
-        sources: &[FaceSource],
-    ) -> u32 {
-        let start = self.bytes.len();
-        let out = &mut self.bytes;
-        for count in [
-            positions.len() as u32,
-            indices.len() as u32,
-            sources.len() as u32,
-            u32::from(shading.is_some()),
-        ] {
-            out.extend_from_slice(&count.to_le_bytes());
-        }
-        let floats = |out: &mut Vec<u8>, values: &mut dyn Iterator<Item = f64>| {
-            for value in values {
-                out.extend_from_slice(&(value as f32).to_le_bytes());
-            }
-        };
-        floats(out, &mut positions.iter().flat_map(DVec3::to_array));
-        if let Some((normals, uvs)) = shading {
-            floats(out, &mut normals.iter().flat_map(DVec3::to_array));
-            floats(out, &mut uvs.iter().flatten().copied());
-        }
-        for index in indices {
-            out.extend_from_slice(&index.to_le_bytes());
-        }
-        for source in sources {
-            out.extend_from_slice(&source.operand.to_le_bytes());
-            let origin = match source.origin {
-                FaceOrigin::Cutter(k) => ORIGIN_CUTTER | k,
-                FaceOrigin::Damage(k) => ORIGIN_DAMAGE | k,
-                FaceOrigin::Body => ORIGIN_BODY,
-            };
-            out.extend_from_slice(&origin.to_le_bytes());
-        }
-        let end = self.bytes.len();
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for byte in &self.bytes[start..end] {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        let earlier = self.seen.get(&hash).and_then(|records| {
-            records
-                .iter()
-                .find(|(_, from, to)| self.bytes[*from..*to] == self.bytes[start..end])
-        });
-        if let Some((index, _, _)) = earlier {
-            let index = *index;
-            self.bytes.truncate(start);
-            return index;
-        }
-        self.seen
-            .entry(hash)
-            .or_default()
-            .push((self.count, start, end));
-        self.count += 1;
-        self.count - 1
-    }
-}
-
-fn read_table(bytes: &[u8], count: usize) -> Result<Vec<TriangleMesh>, BakedError> {
-    let mut cursor = Cursor { bytes, at: 0 };
-    // A record is at least its sixteen bytes of counts.
-    let mut meshes = Vec::with_capacity(count.min(bytes.len() / 16));
-    for _ in 0..count {
-        let vertices = cursor.u32("mesh vertex count")? as usize;
-        let indices = cursor.u32("mesh index count")? as usize;
-        let faces = cursor.u32("mesh face count")? as usize;
-        let shaded = cursor.u32("mesh shading flag")? != 0;
-        // Every array's bytes are checked against what is left before anything
-        // is reserved for it, so a corrupt count is a refusal and never an
-        // allocation the size of the count.
-        let per_vertex = if shaded { 32 } else { 12 };
-        let needed = vertices
-            .checked_mul(per_vertex)
-            .and_then(|bytes| bytes.checked_add(indices.checked_mul(4)?))
-            .and_then(|bytes| bytes.checked_add(faces.checked_mul(8)?))
-            .ok_or(BakedError::Truncated("mesh arrays"))?;
-        if needed > cursor.remaining() {
-            return Err(BakedError::Truncated("mesh arrays"));
-        }
-        let positions = cursor.vec3s(vertices, "positions")?;
-        let (normals, uvs) = if shaded {
-            let normals = cursor.vec3s(vertices, "normals")?;
-            let mut uvs = Vec::with_capacity(vertices);
-            for _ in 0..vertices {
-                uvs.push([f64::from(cursor.f32("uvs")?), f64::from(cursor.f32("uvs")?)]);
-            }
-            (normals, uvs)
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        let mut index_list = Vec::with_capacity(indices);
-        for _ in 0..indices {
-            let index = cursor.u32("indices")?;
-            if index as usize >= vertices {
-                return Err(BakedError::Mesh(format!(
-                    "index {index} past {vertices} vertices"
-                )));
-            }
-            index_list.push(index);
-        }
-        let mut sources = Vec::with_capacity(faces);
-        for _ in 0..faces {
-            let operand = cursor.u32("face sources")?;
-            let origin = cursor.u32("face sources")?;
-            let index = origin & !ORIGIN_KIND;
-            let origin = match origin & ORIGIN_KIND {
-                ORIGIN_CUTTER => FaceOrigin::Cutter(index),
-                ORIGIN_DAMAGE => FaceOrigin::Damage(index),
-                _ => FaceOrigin::Body,
-            };
-            sources.push(FaceSource { operand, origin });
-        }
-        if shaded && faces * 3 != indices {
-            return Err(BakedError::Mesh(format!(
-                "{faces} face sources for {indices} indices"
-            )));
-        }
-        meshes.push(TriangleMesh {
-            positions,
-            normals,
-            uvs,
-            indices: index_list,
-            sources,
-        });
-    }
-    Ok(meshes)
-}
-
-struct Cursor<'a> {
-    bytes: &'a [u8],
-    at: usize,
-}
-
-impl<'a> Cursor<'a> {
-    fn remaining(&self) -> usize {
-        self.bytes.len() - self.at
-    }
-
-    fn take(&mut self, len: usize, what: &'static str) -> Result<&'a [u8], BakedError> {
-        let end = self
-            .at
-            .checked_add(len)
-            .filter(|end| *end <= self.bytes.len())
-            .ok_or(BakedError::Truncated(what))?;
-        let slice = &self.bytes[self.at..end];
-        self.at = end;
-        Ok(slice)
-    }
-
-    fn u32(&mut self, what: &'static str) -> Result<u32, BakedError> {
-        let bytes = self.take(4, what)?;
-        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-    }
-
-    fn f32(&mut self, what: &'static str) -> Result<f32, BakedError> {
-        Ok(f32::from_bits(self.u32(what)?))
-    }
-
-    fn len(&mut self, what: &'static str) -> Result<usize, BakedError> {
-        let bytes = self.take(8, what)?;
-        let mut word = [0; 8];
-        word.copy_from_slice(bytes);
-        usize::try_from(u64::from_le_bytes(word)).map_err(|_| BakedError::Truncated(what))
-    }
-
-    fn vec3s(&mut self, count: usize, what: &'static str) -> Result<Vec<DVec3>, BakedError> {
-        let mut out = Vec::with_capacity(count.min(self.bytes.len() / 12 + 1));
-        for _ in 0..count {
-            let x = self.f32(what)?;
-            let y = self.f32(what)?;
-            let z = self.f32(what)?;
-            if !(x.is_finite() && y.is_finite() && z.is_finite()) {
-                return Err(BakedError::Mesh(format!("a non-finite value in {what}")));
-            }
-            out.push(DVec3::new(f64::from(x), f64::from(y), f64::from(z)));
-        }
-        Ok(out)
-    }
 }
