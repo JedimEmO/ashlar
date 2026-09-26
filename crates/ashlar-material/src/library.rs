@@ -533,7 +533,7 @@ fn inner_error(error: GraphError, instance: &InstanceKey, path: &str) -> GraphEr
 
 /// What a graph does not bind, named the way the author can act on.
 ///
-/// An extra is the case worth spending words on: the six channels are a closed
+/// An extra is the case worth spending words on: the seven channels are a closed
 /// set an author can read off the type, and an export is a name somebody chose
 /// inside a graph they may not have opened, so the message says what that graph
 /// does export.
@@ -541,6 +541,7 @@ fn missing(output: &SurfaceOutput, instanced: &Material) -> String {
     match output {
         SurfaceOutput::Height => "height".to_owned(),
         SurfaceOutput::Emissive => "emissive".to_owned(),
+        SurfaceOutput::Opacity => "opacity".to_owned(),
         SurfaceOutput::Extra(name) => {
             format!("extra output {name:?}; {}", exports(instanced))
         }

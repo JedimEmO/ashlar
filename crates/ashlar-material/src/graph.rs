@@ -383,6 +383,17 @@ pub struct PbrOutput {
     pub normal_strength: f32,
     /// Linear emitted RGB, allowed to exceed one.
     pub emissive: Option<Input>,
+    /// How much of the surface is there, in `0..=1`: the base colour map's
+    /// alpha, which a definition's `alpha: Mask` cuts the surface out by.
+    ///
+    /// Optional, and absent means the alpha every map had before cut-outs
+    /// existed: full. Skipped when absent, so a graph written before it reads
+    /// and writes unchanged. A bake writes it and keeps its coverage down the
+    /// mip chain; a compiled shader refuses it by path, because a cut-out has
+    /// to discard in the prepass and the shadow pass as well as the main one,
+    /// and a baked leaf is what a leaf needs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opacity: Option<Input>,
     /// Named float masks this graph exports beside its PBR channels.
     ///
     /// A bake writes no map for one and a shader binds nothing for one: they
@@ -409,6 +420,7 @@ impl Default for PbrOutput {
             height: None,
             normal_strength: 0.0,
             emissive: None,
+            opacity: None,
             extra: BTreeMap::new(),
         }
     }
@@ -462,24 +474,31 @@ impl PbrOutput {
         self
     }
 
+    /// Bind opacity, the alpha a cut-out is tested against.
+    pub fn opacity(mut self, input: impl Into<Input>) -> Self {
+        self.opacity = Some(input.into());
+        self
+    }
+
     /// Export a named float mask beside the PBR channels.
     ///
     /// The name is what a [`Subgraph`](crate::nodes::Subgraph) reads through
     /// [`SurfaceOutput::Extra`](crate::nodes::SurfaceOutput::Extra), and it may
-    /// not be one of the six PBR port names, which mean something here already.
+    /// not be one of the seven PBR port names, which mean something here already.
     pub fn extra(mut self, name: impl Into<String>, input: impl Into<Input>) -> Self {
         self.extra.insert(name.into(), input.into());
         self
     }
 
     /// The names the PBR channels take, which an extra may not take.
-    const PORTS: [&'static str; 6] = [
+    const PORTS: [&'static str; 7] = [
         "base_color",
         "roughness",
         "metallic",
         "occlusion",
         "height",
         "emissive",
+        "opacity",
     ];
 
     /// What can be said about the output before anything is inferred.
@@ -523,6 +542,9 @@ impl PbrOutput {
         if let Some(emissive) = &self.emissive {
             ports.push((Cow::Borrowed("emissive"), Accepts::Color, emissive));
         }
+        if let Some(opacity) = &self.opacity {
+            ports.push((Cow::Borrowed("opacity"), Accepts::Float, opacity));
+        }
         // An extra is a port like any other here, which is what holds it to the
         // same type, the same tiling rule and the same multiple. What it is not
         // is a channel a bake writes, and that difference is made at lowering.
@@ -544,6 +566,9 @@ impl PbrOutput {
         }
         if let Some(emissive) = &mut self.emissive {
             ports.push((Cow::Borrowed("emissive"), emissive));
+        }
+        if let Some(opacity) = &mut self.opacity {
+            ports.push((Cow::Borrowed("opacity"), opacity));
         }
         for (name, input) in &mut self.extra {
             ports.push((Cow::Owned(name.clone()), input));
@@ -1545,7 +1570,8 @@ impl Material {
     /// The inferred port of one [`PbrOutput`] input, by port name.
     ///
     /// The PBR names are `base_color`, `roughness`, `metallic`, `occlusion`,
-    /// `height` and `emissive`; the last two are absent when unbound. A graph
+    /// `height`, `emissive` and `opacity`; the last three are absent when
+    /// unbound. A graph
     /// that exports extra masks answers for those under their own names too,
     /// which is how a [`Subgraph`](crate::nodes::Subgraph) reading one learns
     /// what it carries and how it tiles.

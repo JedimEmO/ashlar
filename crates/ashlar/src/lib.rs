@@ -99,8 +99,8 @@ pub mod prop;
 mod recipe;
 
 pub use ashlar_surface::{
-    Bake, Binding, BoundSlots, MaterialDefinition, MaterialLibrary, ParamValue, StrandSettings,
-    Surface, ValidationError,
+    Alpha, Bake, Binding, BoundSlots, MaterialDefinition, MaterialLibrary, ParamValue,
+    StrandSettings, Surface, ValidationError,
 };
 pub use baked::{BakedBuilding, BakedError, BakedLevel};
 pub use collision::{Collision, ConvexSolid};

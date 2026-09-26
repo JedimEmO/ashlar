@@ -566,13 +566,19 @@ In the preview, shift-click on a merged scene blasts it, and `--blast x,y,z` doe
 `MaterialDefinition`. It is separate from the recipe and contains no building
 style enum. Every definition carries the constants:
 
-- Opaque sRGB base color multiplier.
+- sRGB base color multiplier.
 - Roughness and metallic multipliers in 0..=1.
 - Linear HDR emissive color; emission is visible but does not illuminate neighbours.
 - Physical texture repeat size in metres and UV offset in repeats.
 - An optional `tile_scale`, saying that the repeat above is deliberately a
   multiple of the graph's own authored size rather than a `tile_metres` typo —
   see "Whole repeats across a stacked or arrayed module" below.
+- For a surface with holes in it, such as a leaf card: `alpha: Mask(cutoff:
+  0.5)` cuts it out where the base colour's alpha is under the cutoff,
+  `double_sided: true` draws and lights both faces, and `diffuse_transmission`
+  in `0..=1` lets light through from behind. All three default to a solid,
+  one-sided wall and are left out of the file when they do; the material guide
+  has the details under "Cut-outs".
 
 Where the varying detail comes from is one `surface` field, a `Surface` enum:
 

@@ -1480,7 +1480,32 @@ pub(crate) fn standard(definition: &ashlar::MaterialDefinition, maps: Maps) -> S
             0.0,
             Vec2::from_array(definition.uv_offset),
         ),
+        alpha_mode: alpha_mode(definition.alpha),
+        // Bevy keeps the two apart: `double_sided` flips the normal of a back
+        // face for lighting and `cull_mode` decides whether one is drawn at
+        // all. A definition asks for a sheet seen from both sides, which is
+        // both, and a one-sided definition keeps Bevy's own back-face cull.
+        double_sided: definition.double_sided,
+        cull_mode: if definition.double_sided {
+            None
+        } else {
+            StandardMaterial::default().cull_mode
+        },
+        diffuse_transmission: definition.diffuse_transmission,
         ..default()
+    }
+}
+
+/// The alpha mode a definition's [`ashlar::Alpha`] draws with.
+///
+/// A mask and never a blend, which is ADR 0007's line: a cut-out still writes
+/// depth, casts its shadow and draws in the prepass. `Alpha` is
+/// non-exhaustive, so a variant this crate has not learned yet draws solid
+/// rather than failing to build.
+fn alpha_mode(alpha: ashlar::Alpha) -> AlphaMode {
+    match alpha.cutoff() {
+        Some(cutoff) => AlphaMode::Mask(cutoff),
+        None => AlphaMode::Opaque,
     }
 }
 

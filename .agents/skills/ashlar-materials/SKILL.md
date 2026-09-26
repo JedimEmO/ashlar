@@ -12,9 +12,10 @@ the UV coordinate; runtime graphs can additionally read world inputs and live
 parameters. Generators lay a lattice that wraps at an integer period,
 pointwise filters combine fields, resamplers read a field somewhere else, and
 buffered filters read a neighbourhood. Wire them into one `PbrOutput`:
-`base_color`, `roughness`, `metallic`, `occlusion`, an optional `height` and an
-optional `emissive`. Build the graph to get a `Material`, which is the only thing
-a backend consumes.
+`base_color`, `roughness`, `metallic`, `occlusion`, an optional `height`, an
+optional `emissive` and an optional `opacity` (the base colour's alpha, for a
+cut-out; see `references/delivery.md`). Build the graph to get a `Material`,
+which is the only thing a backend consumes.
 
 Hold four facts in mind while wiring:
 

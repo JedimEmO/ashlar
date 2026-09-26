@@ -13,7 +13,7 @@
 use std::{num::NonZeroUsize, path::Path};
 
 use ashlar::{
-    Binding, Building, Element, Geometry, Instance, MaterialDefinition, MaterialLibrary,
+    Alpha, Binding, Building, Element, Geometry, Instance, MaterialDefinition, MaterialLibrary,
     ParamValue, Part, Surface,
 };
 use ashlar_bevy::runtime_bake::{BakeCache, BakeContext, BakeKey, Baker, GraphImages};
@@ -22,7 +22,7 @@ use ashlar_material::{
     bake::{BakeRequest, Encoded, PlaneFormat, TextureSet, bake},
     ktx2,
     mips::levels,
-    nodes::{Math, Noise},
+    nodes::{Math, Noise, Shape, ShapeKind},
 };
 use bevy::{
     MinimalPlugins,
@@ -383,6 +383,85 @@ fn a_material_maps_its_tile_size_and_offset_into_the_uv_transform() {
     assert_eq!(material.base_color, Color::srgb(0.25, 0.5, 0.75));
     assert!(material.base_color_texture.is_none(), "no key, no handle");
     app.update();
+}
+
+#[test]
+fn a_cutout_definition_is_a_masked_two_sided_translucent_material() {
+    let root = TempDir::new().expect("temp dir");
+    let mut app = headless(root.path());
+    let leaf = MaterialDefinition {
+        alpha: Alpha::Mask { cutoff: 0.4 },
+        double_sided: true,
+        diffuse_transmission: 0.35,
+        ..MaterialDefinition::default()
+    };
+    let material = ashlar_bevy::create_material(&leaf, app.world().resource::<AssetServer>());
+    assert_eq!(material.alpha_mode, AlphaMode::Mask(0.4));
+    assert!(material.double_sided);
+    assert_eq!(material.cull_mode, None, "both faces are drawn");
+    assert_eq!(material.diffuse_transmission, 0.35);
+
+    // And a wall is still what it was: solid, one-sided, culled at the back.
+    let wall = ashlar_bevy::create_material(
+        &MaterialDefinition::default(),
+        app.world().resource::<AssetServer>(),
+    );
+    let bevy_default = StandardMaterial::default();
+    assert_eq!(wall.alpha_mode, AlphaMode::Opaque);
+    assert!(!wall.double_sided);
+    assert_eq!(wall.cull_mode, bevy_default.cull_mode);
+    assert_eq!(wall.diffuse_transmission, 0.0);
+    app.update();
+}
+
+#[test]
+fn a_baked_leaf_carries_its_cut_into_the_image_and_the_material() {
+    let root = TempDir::new().expect("temp dir");
+    let mut app = headless(root.path());
+    let mut library = MaterialGraphLibrary::default();
+    library.insert(
+        MaterialGraph::builder("test:leaf")
+            .node(
+                "blade",
+                Shape::new(ShapeKind::Capsule)
+                    .size(0.12)
+                    .length(0.5)
+                    .edge(0.0),
+            )
+            .output(
+                PbrOutput::new()
+                    .base_color(ashlar_material::Input::color([0.1, 0.4, 0.05]))
+                    .opacity("blade"),
+            )
+            .into_graph(),
+    );
+    let leaf = MaterialDefinition {
+        alpha: Alpha::Mask { cutoff: 0.5 },
+        double_sided: true,
+        diffuse_transmission: 0.3,
+        surface: Surface::Graph(ashlar::Bake {
+            graph: "test:leaf".into(),
+            params: std::collections::BTreeMap::new(),
+            resolution: 256,
+        }),
+        ..MaterialDefinition::default()
+    };
+    let mut cache = BakeCache::default();
+    let material = create_graph_material(&mut app, &leaf, &library, &mut cache);
+    assert_eq!(material.alpha_mode, AlphaMode::Mask(0.5));
+    assert!(material.double_sided);
+    assert_eq!(material.cull_mode, None);
+    assert_eq!(material.diffuse_transmission, 0.3);
+
+    // The alpha the mask tests is in the base colour image the bake made: the
+    // middle of the repeat is leaf and a corner is not.
+    let handle = material.base_color_texture.expect("a baked base colour");
+    let images = app.world().resource::<Assets<Image>>();
+    let image = images.get(&handle).expect("the bake is an asset already");
+    let bytes = image.data.as_ref().expect("an image made from bytes");
+    let alpha = |x: usize, y: usize| bytes[(y * 256 + x) * 4 + 3];
+    assert_eq!(alpha(128, 128), 255);
+    assert_eq!(alpha(0, 0), 0);
 }
 
 #[test]

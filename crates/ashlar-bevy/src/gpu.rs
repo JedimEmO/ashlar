@@ -84,6 +84,15 @@
 //! `the_gpu_bake_is_the_cpu_bake_within_the_conformance_budget` in
 //! `tests/conformance.rs` is what says the two agree.
 //!
+//! A cut-out adds a third place, downstream of both. The opacity plane comes
+//! back from the device like any other output, and its chain is the CPU's own
+//! coverage pass, which ranks a level's texels and puts the cutoff on one of
+//! them. That is a step function of the numbers, so a soft edge the two
+//! backends evaluate an ulp apart can land a band of tied texels on either
+//! side of the line at some level below the first. The level-0 alpha agrees
+//! within the budget; a coarse level of a soft-edged mask may not, and the CPU
+//! bake is still the one that ships.
+//!
 //! # Refusals
 //!
 //! A graph the GPU path cannot take is an error rather than a wrong picture,
@@ -433,6 +442,10 @@ impl GpuBaker {
             normal,
             height,
             emissive: colour("emissive"),
+            // A scalar port like the three above it, dispatched with the rest
+            // of the outputs; its coverage-preserving chain is the CPU pass
+            // `encode_mips` runs over it, as every other chain is.
+            opacity: lane("opacity"),
         })
     }
 

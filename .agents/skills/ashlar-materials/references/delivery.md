@@ -65,6 +65,16 @@ roughness and metallic into R, G, B; `height` is preflighted but not uploaded
 map alone glows not at all. Prefer KTX2 for baked maps: a PNG carries level 0
 only, Bevy builds no chain for it, and PNG cannot hold the 16-bit height plane.
 
+A cut-out (ADR 0007) is three more optional definition fields, each skipped
+when default: `alpha: Mask(cutoff: 0.5)` (cutoff strictly inside `0..1`,
+checked at `materials[key].alpha.cutoff`), `double_sided: true` (both faces
+drawn and lit, culling off) and `diffuse_transmission: 0.3` (`0..=1`, checked
+at `materials[key].diffuse_transmission`). The alpha is the base colour map's:
+a graph writes it from `PbrOutput::opacity`, whose chain keeps its coverage at
+a half, and a painted file carries its own. Blending is not offered, and a
+`Shader` surface over a graph with opacity is refused at `output.opacity`, so a
+leaf is delivered as `Graph` or `Files`.
+
 `Bake` fields (`ashlar::Bake`):
 
 | Field | Meaning | Check |

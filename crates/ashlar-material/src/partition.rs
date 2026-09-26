@@ -618,6 +618,17 @@ pub fn partition(
              what runs it",
         ));
     };
+    // A compiled cut-out is not a fragment line: it has to discard in the
+    // prepass and the shadow pass as well as in the main pass, which is a
+    // second and third entry point this emitter does not write. Refused here
+    // rather than dropped, because a shader that quietly ignored the port
+    // would draw a leaf card as a solid square.
+    require(
+        material.graph().output.opacity.is_none(),
+        "output.opacity",
+        "a compiled shader does not cut out yet; bake a graph with an opacity \
+         (Surface::Graph, or Files from the content step) and draw it with `alpha: Mask`",
+    )?;
     require(
         crate::bake::in_range(resolution),
         "resolution",

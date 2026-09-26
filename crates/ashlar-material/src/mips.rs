@@ -59,6 +59,25 @@
 //! Everything else — base colour, metallic, occlusion, height, emissive — is
 //! box filtered plainly, because a plain average is what each of them means.
 //!
+//! # Opacity keeps its coverage
+//!
+//! A graph that binds [`opacity`](crate::PbrOutput::opacity) is a cut-out, and
+//! a box filter is exactly wrong for one. Halving the alpha of every edge texel
+//! moves it under the cutoff, so each level draws a little less than the one
+//! above it and a leaf card thins away at exactly the distance it was drawn
+//! for. So the chain carries the plain box-filtered opacity as its state, and
+//! each level ships that mean scaled by the one factor that makes the share of
+//! its texels at or over [`COVERAGE_CUTOFF`] the share level 0 had. The factor
+//! is found by selection rather than by search: sort the level's means, take
+//! the one that has to land on the line, and divide the line by it.
+//!
+//! The colour of such a level is averaged *weighted by opacity*, so a texel
+//! nothing covers does not pull the colour of the ones beside it towards its
+//! own. Where a whole footprint is transparent the plain average stands in,
+//! because a weight of nothing has no answer and the texel is cut out anyway.
+//! A graph without opacity takes none of this and is filtered exactly as it
+//! was before cut-outs existed.
+//!
 //! A *compiled* material reaches the same place by another road. It binds its
 //! normal and its roughness as separate images, so nothing here can pair them:
 //! [`bound_mips`](crate::bake::bound_mips) writes the coherence into the alpha
@@ -147,6 +166,18 @@ use crate::bake::{Dither, Planes, TextureSet};
 /// forty metres.
 pub const TOKSVIG_K: f32 = 2.0;
 
+/// The alpha a cut-out's coverage is held at down the chain.
+///
+/// A half, and not the cutoff of the definition that will draw the map,
+/// because a bake is a graph and a resolution and never sees a definition: the
+/// same texture set can be worn by two definitions cutting at two lines. A
+/// half is where a box filter's own errors are symmetric, and a definition
+/// cutting anywhere near it keeps nearly the coverage this preserves; one
+/// cutting far from it keeps the *shape* of the chain and loses a little of
+/// the exactness. It is the number the cards in `ashlar-bevy` hold their own
+/// chain at, for the same reason.
+pub const COVERAGE_CUTOFF: f32 = 0.5;
+
 /// How many levels a chain over this resolution has, level 0 included.
 ///
 /// A chain halves to 1x1, so this is a function of the resolution alone: 256
@@ -205,6 +236,42 @@ fn append(set: &mut TextureSet, level: TextureSet) {
     }
 }
 
+/// The share of a plane's texels at or over [`COVERAGE_CUTOFF`], which is what
+/// a cut-out draws of it.
+///
+/// Public because it is the number a test holds a chain to, and the number a
+/// tool reports when it wants to say how much of a card is leaf.
+#[must_use]
+pub fn coverage(opacity: &[f32]) -> f32 {
+    if opacity.is_empty() {
+        return 0.0;
+    }
+    let covered = opacity
+        .iter()
+        .filter(|alpha| clamped(**alpha) >= COVERAGE_CUTOFF)
+        .count();
+    share(covered, opacity.len())
+}
+
+/// An opacity inside `0..=1`, with a `NaN` read as nothing there at all.
+fn clamped(alpha: f32) -> f32 {
+    if alpha.is_nan() {
+        0.0
+    } else {
+        alpha.clamp(0.0, 1.0)
+    }
+}
+
+/// `part / whole` over texel counts.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a texel count is bounded by MAX_RESOLUTION squared, sixteen million, which an \
+              f32 counts closely enough for a share"
+)]
+fn share(part: usize, whole: usize) -> f32 {
+    part as f32 / whole.max(1) as f32
+}
+
 /// The mean of the level-0 normals and the un-widened roughness over one
 /// level's footprint: what the next level down is filtered from.
 ///
@@ -216,6 +283,9 @@ fn append(set: &mut TextureSet, level: TextureSet) {
 struct Means {
     roughness: Vec<f32>,
     normal: Vec<[f32; 3]>,
+    /// The plain box filter of level 0's opacity, before any level scaled it:
+    /// what the next level's mean and its colour weights are built from.
+    opacity: Option<Vec<f32>>,
 }
 
 /// The same two planes, borrowed, so that level 0 can be the head of the walk
@@ -224,6 +294,7 @@ struct Means {
 struct MeansRef<'a> {
     roughness: &'a [f32],
     normal: &'a [[f32; 3]],
+    opacity: Option<&'a [f32]>,
 }
 
 /// Filter every level below `level0`, largest first, handing each to `each` as
@@ -235,6 +306,14 @@ struct MeansRef<'a> {
 fn walk(level0: &Planes, mut each: impl FnMut(&Planes)) {
     let mut resolution = level0.resolution;
     let mut source: Option<(Planes, Means)> = None;
+    // Level 0's opacity inside `0..=1`, because that is what its alpha
+    // encodes to and so what a renderer tests; a mean of values the encoder
+    // would clamp would carry weight the picture does not have.
+    let opacity0: Option<Vec<f32>> = level0
+        .opacity
+        .as_deref()
+        .map(|plane| plane.iter().copied().map(clamped).collect());
+    let target = opacity0.as_deref().map(coverage);
     while resolution > 1 {
         let (level, means) = match &source {
             Some((planes, means)) => below(
@@ -242,14 +321,18 @@ fn walk(level0: &Planes, mut each: impl FnMut(&Planes)) {
                 MeansRef {
                     roughness: &means.roughness,
                     normal: &means.normal,
+                    opacity: means.opacity.as_deref(),
                 },
+                target,
             ),
             None => below(
                 level0,
                 MeansRef {
                     roughness: &level0.roughness,
                     normal: &level0.normal,
+                    opacity: opacity0.as_deref(),
                 },
+                target,
             ),
         };
         resolution = level.resolution;
@@ -259,24 +342,147 @@ fn walk(level0: &Planes, mut each: impl FnMut(&Planes)) {
 }
 
 /// One level from the one above it, and the state the level after that needs.
-fn below(source: &Planes, means: MeansRef<'_>) -> (Planes, Means) {
+///
+/// `target` is level 0's coverage, where the graph binds an opacity.
+fn below(source: &Planes, means: MeansRef<'_>, target: Option<f32>) -> (Planes, Means) {
     let resolution = source.resolution;
+    let base_color = match means.opacity {
+        Some(weights) => weighted(&source.base_color, weights, resolution),
+        None => halve(&source.base_color, resolution),
+    };
     let means = Means {
         roughness: halve(means.roughness, resolution),
         normal: halve(means.normal, resolution),
+        opacity: means.opacity.map(|plane| halve(plane, resolution)),
     };
+    let opacity = means
+        .opacity
+        .as_deref()
+        .map(|mean| preserved(mean, target.unwrap_or_default()));
     let level = Planes {
         resolution: (resolution / 2).max(1),
         normal_strength: source.normal_strength,
-        base_color: halve(&source.base_color, resolution),
+        base_color,
         roughness: widened(&means.roughness, &means.normal),
         metallic: halve(&source.metallic, resolution),
         occlusion: halve(&source.occlusion, resolution),
         normal: means.normal.iter().copied().map(unit).collect(),
         height: source.height.as_deref().map(|p| halve(p, resolution)),
         emissive: source.emissive.as_deref().map(|p| halve(p, resolution)),
+        opacity,
     };
     (level, means)
+}
+
+/// The 2x2 filter of a colour plane, each texel weighted by its opacity.
+///
+/// `weights` are the *unscaled* means of the level above, so a weighted mean
+/// of weighted means is the opacity-weighted mean over the whole level-0
+/// footprint, however far down the chain this is. A footprint with no weight
+/// in it takes the plain mean instead.
+fn weighted(colour: &[[f32; 3]], weights: &[f32], resolution: u32) -> Vec<[f32; 3]> {
+    let width = resolution.max(1) as usize;
+    let half = (resolution / 2).max(1) as usize;
+    let mut out = Vec::with_capacity(half * half);
+    for y in 0..half {
+        for x in 0..half {
+            let (top, bottom) = (2 * y * width, (2 * y + 1) * width);
+            let corners = [
+                top + 2 * x,
+                top + 2 * x + 1,
+                bottom + 2 * x,
+                bottom + 2 * x + 1,
+            ];
+            let mut sum = [0.0_f32; 3];
+            let mut plain = [0.0_f32; 3];
+            let mut weight = 0.0_f32;
+            for corner in corners {
+                let texel = at(colour, corner);
+                let alpha = at(weights, corner);
+                sum = sum.add(texel.scale(alpha));
+                plain = plain.add(texel);
+                weight += alpha;
+            }
+            out.push(if weight > 0.0 {
+                sum.scale(weight.recip())
+            } else {
+                plain.scale(0.25)
+            });
+        }
+    }
+    out
+}
+
+/// One level's opacity: its plain mean, scaled so that its coverage is the
+/// coverage level 0 had, and never past one.
+fn preserved(mean: &[f32], target: f32) -> Vec<f32> {
+    let scale = coverage_scale(mean, target);
+    mean.iter().map(|alpha| (alpha * scale).min(1.0)).collect()
+}
+
+/// The factor that brings a level's coverage to `target`.
+///
+/// The count of texels that should be covered is `target` of the level,
+/// rounded, and the texel ranked last among them is the one that has to land
+/// on [`COVERAGE_CUTOFF`]: every texel above it in the ranking lands over the
+/// line and every one below it under. Texels tied with it land on the line
+/// together, so where the tie overshoots the count by more than stopping short
+/// of it would undershoot, the line goes on the next mean above instead, as
+/// long as there is one. A level whose rounded count is zero has nothing to
+/// reach the line, so its largest mean is put under it; a level that has to
+/// cover texels whose mean is nothing cannot, and is left as it is.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "the count is a share of the texels, clamped to 0..=len before the cast, and a \
+              texel count is bounded by MAX_RESOLUTION squared"
+)]
+fn coverage_scale(mean: &[f32], target: f32) -> f32 {
+    if mean.is_empty() {
+        return 1.0;
+    }
+    let len = mean.len();
+    let wanted = ((target.clamp(0.0, 1.0) * len as f32).round() as usize).min(len);
+    // Largest first, with anything that is not a number ranked as nothing.
+    let mut ranked: Vec<f32> = mean.iter().copied().map(clamped).collect();
+    ranked.sort_unstable_by(|a, b| b.total_cmp(a));
+    let top = ranked.first().copied().unwrap_or_default();
+    // Put the largest mean under the line: whatever covered nothing at level
+    // 0 covers nothing here either.
+    let nothing = || {
+        if top < COVERAGE_CUTOFF {
+            1.0
+        } else {
+            COVERAGE_CUTOFF / (2.0 * top)
+        }
+    };
+    let Some(last) = wanted.checked_sub(1).and_then(|index| ranked.get(index)) else {
+        return nothing();
+    };
+    let last = *last;
+    let over = ranked.partition_point(|alpha| *alpha > last);
+    let tied = ranked.partition_point(|alpha| *alpha >= last);
+    // Stopping short is only allowed while it still draws something. A level
+    // asked to cover a few texels whose means all tie would otherwise cover
+    // none of them, and a leaf that thins to nothing is the one failure this
+    // chain exists to prevent, so there the overshooting tie is taken.
+    let line = match over.checked_sub(1).and_then(|index| ranked.get(index)) {
+        Some(above) if tied - wanted > wanted - over => *above,
+        _ => last,
+    };
+    // Under the smallest normal float the quotient below is infinite, and an
+    // infinite scale turns a texel of nothing into a `NaN` that clamps to one.
+    if line < f32::MIN_POSITIVE {
+        return 1.0;
+    }
+    let mut scale = COVERAGE_CUTOFF / line;
+    // The quotient is rounded, and a product that rounds back a hair under the
+    // line would uncover the texels this was chosen for.
+    while line * scale < COVERAGE_CUTOFF {
+        scale = scale.next_up();
+    }
+    scale
 }
 
 /// The roughness a level ships: what it inherited, widened by the normal

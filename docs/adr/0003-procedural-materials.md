@@ -188,3 +188,29 @@ Three things follow from it.
 What we give up is a checked-in picture of every material. Renders and flat
 comparison sheets are regenerated when a fidelity pass wants them, and the
 commands are in [docs/material-references](https://github.com/JedimEmO/ashlar/blob/main/docs/material-references/README.md).
+
+## Amended 2026-09-26: cut-outs and transmission are in, blending is still out
+
+The list of what the first version leaves out named "transparency and
+transmission". [ADR 0007](0007-props-cutouts-and-impostors.md) narrows it,
+because a leaf card is a material a game cannot do without and every part of it
+fits the pipeline above.
+
+- **`MaterialDefinition` gains `alpha`, `double_sided` and
+  `diffuse_transmission`.** `alpha` is `Opaque` or `Mask { cutoff }`; the other
+  two are a switch and a share in `0..=1`. All three default to what a
+  definition meant before them and are skipped when default, so every library
+  written earlier reads and writes byte for byte as it did.
+- **`PbrOutput` gains an optional `opacity`**, a float field held to the
+  tiling rule like every other output. A bake writes it into the base colour
+  map's alpha, and the mip chain keeps its coverage: each level's box-filtered
+  opacity is scaled so the share of texels at or over one half matches level
+  0's, and its colour is averaged weighted by opacity. The line is a half
+  rather than the definition's own cutoff because a bake never sees a
+  definition.
+- **A compiled shader refuses `opacity` by path.** A cut-out has to discard in
+  the prepass and the shadow pass as well as the main pass, which the emitter
+  does not write yet; a leaf is baked.
+
+Sorted alpha blending stays out, for the reason ADR 0007 gives: it is a
+renderer's problem, and a cut-out keeps depth writes, shadows and the prepass.

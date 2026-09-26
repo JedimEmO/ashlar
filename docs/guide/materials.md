@@ -371,7 +371,8 @@ rather than as pixels, and before them a bound normal map differed from the
 `bake` takes a graph, a resolution and the parameter values to fold in, and
 answers a `TextureSet`: sRGB base colour, a tangent-space normal, occlusion,
 roughness and metallic packed into one linear map, and the height and emissive
-maps a graph binds or does not. The normal is derived from the height plane by
+maps a graph binds or does not, with the graph's opacity, where it binds one,
+in the base colour's alpha. The normal is derived from the height plane by
 a wrapped central difference, so a parallax shader reads the same field the
 relief was lit from. The one way the two can part company is a height that
 leaves `0..=1`: the plane and the normal keep the value, the 16-bit map
@@ -401,6 +402,69 @@ shorter that mean got — Toksvig's `r' = sqrt(r^2 + (1 - |n_avg|) * k)`, over a
 constant the crate documents and defends. Renormalise without that and a bumpy
 surface turns to glass at distance. Height stays 16-bit and emissive stays
 half-float at every level.
+
+## Cut-outs: opacity, masks and leaves
+
+A leaf card, a chain-link fence or a torn awning is a surface with holes in
+it, and [ADR 0007](https://github.com/JedimEmO/ashlar/blob/main/docs/adr/0007-props-cutouts-and-impostors.md)
+is how a material says so. The graph and the definition each carry half.
+
+The graph binds `PbrOutput::opacity`, a float in `0..=1` held to the same
+tiling rule as every other output. A bake writes it into the base colour map's
+alpha, rounded rather than dithered, because the one thing that alpha is read
+for is which side of a line it falls. A graph that binds no opacity writes an
+alpha of 255 everywhere, exactly as before. A `Subgraph` reads another graph's
+opacity with `SurfaceOutput::Opacity`.
+
+```rust
+MaterialGraph::builder("game:leaf")
+    .node("blade", Shape::new(ShapeKind::Capsule).size(0.12).length(0.5).edge(0.01))
+    .node("veins", Noise::value().period(16))
+    .output(PbrOutput::new().base_color("veins").opacity("blade"))
+```
+
+The mip chain is where a cut-out usually goes wrong. A box filter halves the
+alpha of every edge texel, so a thin leaf drops under the cutoff a level or two
+down and the card thins away at exactly the distance it was drawn for. So a
+graph with opacity gets a different chain for its base colour: each level
+carries the plain box-filtered opacity as its state and ships it scaled by the
+one factor that makes the share of texels at or over `mips::COVERAGE_CUTOFF`
+(one half) match level 0's, and the colour is averaged weighted by opacity so a
+transparent texel's colour does not fringe the leaf. A level can only cover
+whole texels, and a shape square to the grid ties whole rows of them, so where
+the nearest count would leave a level empty the tie that overshoots is taken
+instead. `mips::coverage` is the share, for a test or a report. The reference
+line is a half rather than the definition's own cutoff because a bake is a
+graph and a resolution and never sees a definition; a cutoff near a half keeps
+nearly exactly the coverage the chain preserves.
+
+The definition says how the result is drawn:
+
+```ron
+"game:leaf": (
+    tile_metres: (0.3, 0.3),
+    alpha: Mask(cutoff: 0.5),
+    double_sided: true,
+    diffuse_transmission: 0.3,
+    surface: Graph((graph: "game:leaf", params: {}, resolution: 512)),
+),
+```
+
+`alpha` is `Opaque` or `Mask(cutoff: ...)` with the cutoff strictly inside
+`0..1`; `double_sided` draws and lights both faces with culling off; and
+`diffuse_transmission` is the share of diffuse light that passes through, in
+`0..=1`, which is what makes a leaf glow with the sun behind it. `ashlar-bevy`
+maps them to `AlphaMode::Mask`, `double_sided` with `cull_mode: None`, and
+`StandardMaterial::diffuse_transmission`. All three are skipped when default,
+so a library that sets none of them is the file it was.
+
+Two things are refused rather than approximated. Blending is not an `alpha`
+mode at all: sorted transparency is a renderer's problem, and a mask keeps
+depth writes, shadows and the prepass. And a `Surface::Shader` over a graph
+with opacity is refused at `output.opacity`, because a compiled cut-out has to
+discard in the prepass and the shadow pass as well as the main one and the
+emitter does not write those yet; a leaf is baked, into a `Graph` surface or
+into files.
 
 ## What a bake ships as
 

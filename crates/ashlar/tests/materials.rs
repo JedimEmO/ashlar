@@ -7,8 +7,8 @@
 use std::collections::BTreeMap;
 
 use ashlar::{
-    Bake, Binding, Building, Element, Geometry, Instance, MaterialDefinition, MaterialLibrary,
-    ParamValue, Part, Surface,
+    Alpha, Bake, Binding, Building, Element, Geometry, Instance, MaterialDefinition,
+    MaterialLibrary, ParamValue, Part, Surface,
 };
 
 /// A `Files` surface naming only the keys a case cares about.
@@ -587,5 +587,170 @@ fn a_strand_setting_is_refused_by_path_where_it_could_not_be_grown() {
     ] {
         let error = grow(baked(), strands).expect_err("{path} is refused");
         assert_eq!(error.path, format!("materials[turf].strands.{path}"));
+    }
+}
+
+/// A library as the pretty printer wrote it before cut-outs existed: every
+/// surface, a tile scale and a strand setting, and none of the three fields
+/// ADR 0007 added.
+const LIBRARY_BEFORE_CUTOUTS: &str = r#"(
+    materials: {
+        "game:signal": (
+            base_color: (0.55, 0.25, 0.05),
+            roughness: 0.55,
+            metallic: 0.0,
+            emissive: (0.8, 0.3, 0.05),
+            tile_metres: (1.0, 1.0),
+            tile_scale: Some(0.5),
+            uv_offset: (0.0, 0.0),
+            surface: Plain,
+        ),
+        "library:formed-concrete": (
+            base_color: (1.0, 1.0, 1.0),
+            roughness: 0.8,
+            metallic: 0.0,
+            emissive: (0.0, 0.0, 0.0),
+            tile_metres: (2.0, 2.0),
+            uv_offset: (0.0, 0.0),
+            surface: Files(
+                base_color: Some("materials/concrete/base.ktx2"),
+                normal: Some("materials/concrete/normal.ktx2"),
+                orm: Some("materials/concrete/orm.ktx2"),
+                height: Some("materials/concrete/height.ktx2"),
+                emissive: None,
+                baked_from: Some((
+                    graph: "study:concrete",
+                    params: {},
+                    resolution: 512,
+                )),
+            ),
+        ),
+        "library:grass": (
+            base_color: (1.0, 1.0, 1.0),
+            roughness: 0.8,
+            metallic: 0.0,
+            emissive: (0.0, 0.0, 0.0),
+            tile_metres: (2.0, 2.0),
+            uv_offset: (0.0, 0.0),
+            surface: Graph((
+                graph: "library:grass",
+                params: {
+                    "lushness": Float(0.75),
+                },
+                resolution: 1024,
+            )),
+            strands: Some((
+                layers: [
+                    "blades",
+                ],
+                lod_metres: [
+                    4.0,
+                    12.0,
+                ],
+                density: 1.0,
+                cast_shadows: true,
+                card_metres: Some(40.0),
+            )),
+        ),
+        "showcase:concrete-wet": (
+            base_color: (1.0, 1.0, 1.0),
+            roughness: 0.8,
+            metallic: 0.0,
+            emissive: (0.0, 0.0, 0.0),
+            tile_metres: (1.0, 1.0),
+            uv_offset: (0.25, 0.5),
+            surface: Shader(
+                graph: "showcase:concrete-wet",
+                params: {
+                    "wetness": Float(0.85),
+                },
+            ),
+        ),
+    },
+)"#;
+
+#[test]
+fn a_library_written_before_cutouts_reads_and_writes_byte_for_byte() {
+    let library: MaterialLibrary =
+        ron::from_str(LIBRARY_BEFORE_CUTOUTS).expect("an older library reads");
+    for (key, definition) in &library.materials {
+        assert_eq!(definition.alpha, Alpha::Opaque, "{key}");
+        assert!(!definition.double_sided, "{key}");
+        assert_eq!(definition.diffuse_transmission, 0.0, "{key}");
+    }
+    let written = ron::ser::to_string_pretty(&library, ron::ser::PrettyConfig::default())
+        .expect("and writes");
+    assert_eq!(written, LIBRARY_BEFORE_CUTOUTS);
+}
+
+#[test]
+fn a_cutout_round_trips_and_names_only_what_it_sets() {
+    let leaf = MaterialDefinition {
+        alpha: Alpha::Mask { cutoff: 0.4 },
+        double_sided: true,
+        diffuse_transmission: 0.35,
+        ..MaterialDefinition::default()
+    };
+    leaf.check("materials[leaf]").expect("a leaf validates");
+    let text = ron::to_string(&leaf).expect("a leaf serialises");
+    assert!(text.contains("alpha:Mask(cutoff:0.4)"), "{text}");
+    assert!(text.contains("double_sided:true"), "{text}");
+    assert!(text.contains("diffuse_transmission:0.35"), "{text}");
+    assert_eq!(
+        ron::from_str::<MaterialDefinition>(&text).expect("and reads back"),
+        leaf
+    );
+
+    // One field at a time: a curtain is double sided and solid, and a
+    // definition that sets one field writes that field alone.
+    let curtain = MaterialDefinition {
+        double_sided: true,
+        ..MaterialDefinition::default()
+    };
+    let text = ron::to_string(&curtain).expect("a curtain serialises");
+    assert!(
+        !text.contains("alpha") && !text.contains("transmission"),
+        "{text}"
+    );
+
+    // Hand-written, in the form the guide shows.
+    let written: MaterialDefinition =
+        ron::from_str("(alpha: Mask(cutoff: 0.5), double_sided: true, diffuse_transmission: 0.3)")
+            .expect("the documented form reads");
+    assert_eq!(written.alpha.cutoff(), Some(0.5));
+}
+
+#[test]
+fn a_cutout_is_refused_by_path_where_its_numbers_are_wrong() {
+    let check = |definition: MaterialDefinition| {
+        definition
+            .check("materials[leaf]")
+            .expect_err("an out-of-range cut-out is refused")
+    };
+    for cutoff in [0.0, 1.0, -0.5, 1.5, f32::NAN] {
+        let error = check(MaterialDefinition {
+            alpha: Alpha::Mask { cutoff },
+            ..MaterialDefinition::default()
+        });
+        assert_eq!(error.path, "materials[leaf].alpha.cutoff", "{cutoff}");
+    }
+    for transmission in [-0.1, 1.1, f32::INFINITY, f32::NAN] {
+        let error = check(MaterialDefinition {
+            diffuse_transmission: transmission,
+            ..MaterialDefinition::default()
+        });
+        assert_eq!(
+            error.path, "materials[leaf].diffuse_transmission",
+            "{transmission}"
+        );
+    }
+    // Both ends of the transmission are legal: none, and all of it.
+    for transmission in [0.0, 1.0] {
+        MaterialDefinition {
+            diffuse_transmission: transmission,
+            ..MaterialDefinition::default()
+        }
+        .check("materials[leaf]")
+        .expect("an end of the range validates");
     }
 }

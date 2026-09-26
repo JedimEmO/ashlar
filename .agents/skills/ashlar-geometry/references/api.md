@@ -157,7 +157,7 @@ is the editable, Serde-facing form; `SCHEMA_VERSION` is 1.
 | `.is_plain(&self) -> bool` | No overrides. |
 | `ParamValue` | `Float(f32)`, `Color([f32; 3])` linear RGB, `Int(i32)`, `Bool(bool)`; `is_finite()`. |
 | `MaterialLibrary { materials: BTreeMap<String, MaterialDefinition> }` | Key to definition; `check_for(&self, building: &Building)` validates every binding a building draws. |
-| `MaterialDefinition` | `base_color`, `roughness`, `metallic`, `emissive`, `tile_metres: [f32; 2]`, `tile_scale: Option<f32>` (declares a deliberate scale of the graph's own repeat), `uv_offset`, `surface: Surface`, `strands: Option<StrandSettings>`; `check(&self, path)`. |
+| `MaterialDefinition` | `base_color`, `roughness`, `metallic`, `emissive`, `tile_metres: [f32; 2]`, `tile_scale: Option<f32>` (declares a deliberate scale of the graph's own repeat), `uv_offset`, `surface: Surface`, `strands: Option<StrandSettings>`, `alpha: Alpha` (`Opaque` or `Mask { cutoff }`), `double_sided: bool`, `diffuse_transmission: f32` (the last three skipped when default); `check(&self, path)`. |
 | `Surface` | `Plain`, `Files { base_color, normal, orm, height, emissive, baked_from }`, `Graph(Bake)`, `Shader { graph, params }`. Only the last two accept parameter overrides. |
 | `Bake { graph, params, resolution }` | Resolution a power of two in `256 ..= 4096`. |
 

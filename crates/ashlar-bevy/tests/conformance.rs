@@ -1939,9 +1939,40 @@ fn shipped() -> MaterialGraphLibrary {
     ashlar_material::stdlib::graphs()
 }
 
-/// The default library, where the graphs with real relief live.
+/// The default library, where the graphs with real relief live, and a leaf.
+///
+/// Nothing the library ships cuts out, so the leaf is what holds a GPU bake's
+/// opacity, and the coverage-preserving chain built over it, to the CPU's: its
+/// alpha is compared byte for byte with the rest of the base colour.
+///
+/// Its edge is hard on purpose. The coverage pass ranks a level's texels and
+/// puts the line on one of them, which is a step function of the numbers: a
+/// soft edge that the two backends evaluate an ulp apart can tip a whole band
+/// of tied texels over the line on one and not the other, and that is a real
+/// and permitted difference between them rather than a fault in either. A hard
+/// edge averages to exact quarters on both, so what this compares is the
+/// pipeline and not the rounding.
 fn study() -> MaterialGraphLibrary {
-    shipped()
+    let mut library = shipped();
+    library.insert(
+        MaterialGraph::builder("study:leaf")
+            .node("grain", Noise::value().period(16))
+            .node(
+                "blade",
+                Shape::new(ShapeKind::Capsule)
+                    .size(0.12)
+                    .length(0.5)
+                    .edge(0.0),
+            )
+            .output(
+                PbrOutput::new()
+                    .base_color("grain")
+                    .roughness("grain")
+                    .opacity("blade"),
+            )
+            .into_graph(),
+    );
+    library
 }
 
 // --------------------------------------------------------------------------

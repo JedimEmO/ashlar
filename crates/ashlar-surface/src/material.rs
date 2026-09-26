@@ -721,8 +721,74 @@ fn check_graph(
     Ok(())
 }
 
-/// Opaque PBR surface definition. Paths are content keys resolved by an IO adapter.
+/// How a surface treats the alpha of its base colour.
+///
+/// Two answers and no third: a surface is drawn solid, or cut out where its
+/// alpha falls under a line. Blending is deliberately not one of them (ADR
+/// 0007): sorted transparency is a renderer's problem rather than a
+/// material's, and a cut-out keeps depth writes, shadows and the prepass
+/// working, which every foliage path worth shipping needs. Non-exhaustive so
+/// that answer can change without breaking a caller's match.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub enum Alpha {
+    /// Drawn solid whatever the base colour's alpha says, which is what every
+    /// library written before cut-outs existed means.
+    #[default]
+    Opaque,
+    /// Discarded where the base colour's alpha is under `cutoff`, and solid
+    /// everywhere else.
+    Mask {
+        /// The alpha a fragment has to reach to be drawn, strictly inside
+        /// `0..1`: at zero nothing is cut and at one everything short of full
+        /// alpha is, and neither is a cut-out anybody meant.
+        cutoff: f32,
+    },
+}
+
+impl Alpha {
+    /// Whether this is [`Alpha::Opaque`], which is what a definition leaves out
+    /// of its serialised form.
+    pub fn is_opaque(&self) -> bool {
+        matches!(self, Self::Opaque)
+    }
+
+    /// The cutoff of a [`Alpha::Mask`], or `None` for a surface drawn solid.
+    pub fn cutoff(&self) -> Option<f32> {
+        match self {
+            Self::Opaque => None,
+            Self::Mask { cutoff } => Some(*cutoff),
+        }
+    }
+}
+
+/// Whether a float is the default zero by its bits, so that a definition
+/// written before a field existed serialises without it and `-0.0`, which is
+/// a value somebody wrote, still round-trips as itself.
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if hands the field by reference"
+)]
+fn is_zero(value: &f32) -> bool {
+    value.to_bits() == 0
+}
+
+/// Whether a switch is off, for the same reason as [`is_zero`].
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if hands the field by reference"
+)]
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// PBR surface definition. Paths are content keys resolved by an IO adapter.
 /// Linear data maps use OpenGL normals and packed R=occlusion/G=roughness/B=metallic.
+///
+/// Opaque and one-sided unless [`Self::alpha`], [`Self::double_sided`] and
+/// [`Self::diffuse_transmission`] say otherwise, which is what a leaf card or
+/// a curtain needs and a wall never does.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MaterialDefinition {
@@ -761,6 +827,28 @@ pub struct MaterialDefinition {
     /// strands existed byte for byte the library it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strands: Option<StrandSettings>,
+    /// Whether the base colour's alpha cuts the surface out.
+    ///
+    /// The alpha is the base colour map's, which a graph writes from
+    /// `PbrOutput::opacity` and a painted file carries itself. Skipped when
+    /// opaque, which keeps every library written before cut-outs byte for byte
+    /// the library it was.
+    #[serde(default, skip_serializing_if = "Alpha::is_opaque")]
+    pub alpha: Alpha,
+    /// Whether both faces are drawn and lit, with back-face culling off.
+    ///
+    /// A leaf card or a hanging cloth is one sheet seen from either side; a
+    /// wall is a closed solid whose back faces are inside it, and culling them
+    /// is half its fill. Skipped when off.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub double_sided: bool,
+    /// The share of diffuse light that passes through the surface, in `0..=1`.
+    ///
+    /// What makes a leaf glow when the sun is behind it. Zero is an ordinary
+    /// opaque surface and costs nothing; anything above it asks the renderer
+    /// for its transmitted-light path. Skipped when zero.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub diffuse_transmission: f32,
 }
 
 impl Default for MaterialDefinition {
@@ -775,6 +863,9 @@ impl Default for MaterialDefinition {
             uv_offset: [0.0; 2],
             surface: Surface::Plain,
             strands: None,
+            alpha: Alpha::Opaque,
+            double_sided: false,
+            diffuse_transmission: 0.0,
         }
     }
 }
@@ -811,6 +902,20 @@ impl MaterialDefinition {
             self.tile_scale.is_none_or(|v| v.is_finite() && v > 0.0),
             path,
             "declared tile scale must be finite and positive",
+        )?;
+        if let Alpha::Mask { cutoff } = self.alpha {
+            require(
+                cutoff.is_finite() && cutoff > 0.0 && cutoff < 1.0,
+                &format!("{path}.alpha.cutoff"),
+                "an alpha cutoff must be finite and strictly between 0 and 1; at 0 nothing is \
+                 cut and at 1 everything short of full alpha is",
+            )?;
+        }
+        require(
+            self.diffuse_transmission.is_finite()
+                && (0.0..=1.0).contains(&self.diffuse_transmission),
+            &format!("{path}.diffuse_transmission"),
+            "diffuse transmission is a share of the diffuse light and must be finite in 0..=1",
         )?;
         self.surface.check(&format!("{path}.surface"))?;
         let Some(strands) = &self.strands else {
