@@ -806,7 +806,7 @@ pub fn stone_cladding() -> MaterialGraph {
 /// tooled face, a chamfer a couple of centimetres wide falling to a joint a
 /// centimetre deep, grime in the joints and rain streaks running down each
 /// face from the block above. The margin is a band of the same layout's edge
-/// distance, not another grid.
+/// distance, not another grid. `color` is the stone's.
 #[must_use]
 pub fn ashlar_blocks() -> MaterialGraph {
     laid_limestone(true)
@@ -840,6 +840,7 @@ fn laid_limestone(ashlar: bool) -> MaterialGraph {
     };
     let g = MaterialGraph::builder(key)
         .param(Param::float("variation", 0.0).range(0.0, 1.0))
+        .param(Param::color("color", color))
         .layer(
             "layout",
             Subgraph::new("layouts:slab-lattice")
@@ -974,11 +975,18 @@ fn laid_limestone(ashlar: bool) -> MaterialGraph {
                     "stone.base_color",
                     Invert::new(m(Add, m(Mul, "runs", 0.35), "edge_dirt")),
                 ),
-                if ashlar {
-                    remap("unit", 0.78, 1.16)
-                } else {
-                    remap("unit", 0.95, 1.04)
-                },
+                m(
+                    Mul,
+                    if ashlar {
+                        remap("unit", 0.78, 1.16)
+                    } else {
+                        remap("unit", 0.95, 1.04)
+                    },
+                    // The stone's colour against the default it was graded
+                    // at: a quarry of one's own without regrading the
+                    // chamfers, the grime and the streaks.
+                    m(Mul, p("color"), color.map(|c| 1.0 / c)),
+                ),
             ),
         )
         .node(
