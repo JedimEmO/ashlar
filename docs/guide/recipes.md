@@ -431,6 +431,15 @@ so slivers of one material show in the other.
 We offset the trim by a centimetre, or give both the same slot.
 Faces on one plane facing opposite ways are two solids touching, and those are fine.
 
+`MeshedBuilding::coplanar_overlaps` finds the defect in a whole building, after every instance pose,
+so two parts placed into each other are caught as surely as two elements of one part.
+It reports each pair of elements that puts same-facing faces on one plane with area in common,
+largest first, with the element paths, the bindings, the area and a point to look at.
+`same_binding()` marks an overlap in one material, which fights only where UVs or normals differ,
+and `covered` marks one pressed against a face turned the other way, such as the underside of a plinth on a pavement,
+which nobody sees.
+It needs no kernel, so a content step can run it over every level of a `BakedBuilding`.
+
 UVs are projected in the building frame.
 `Planar` and `Box` elements are box-mapped there, which is continuous across every former joint
 and does not move when a later cut re-triangulates a wall.

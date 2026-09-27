@@ -12,6 +12,19 @@ been released yet, so this section is the whole story so far.
 
 ### Added
 
+- **Coplanar-face lint** (2026-09-27). `MeshedBuilding::coplanar_overlaps`
+  finds where a building will z-fight: faces of two different elements, after
+  every instance pose, that lie on one plane (normals within half a degree,
+  planes within a millimetre at the shared area), face the same way and share
+  area. Each `CoplanarOverlap` names the two elements by path
+  (`instances[a].elements[panel]`, or `groups[g]` for a face a hit exposed),
+  the binding each wears there, the area, and a point and normal to look at,
+  largest first; `same_binding()` marks the one-material case and `covered`
+  one pressed against a face turned the other way. Faces touching back to
+  back, as a kit stacks, are never reported. Bucketed by facing and position,
+  so a million triangles take about two seconds in a release build;
+  `coplanar_overlaps_within` takes a `CoplanarTolerance`. Kernel-free: a
+  baked level answers through `BakedBuilding::level`.
 - **Prop tables** (2026-09-26). `Prop::tables` holds named `Vec<f32>` tables
   a game's shaders read beside the meshes, such as a tree's wind pivots, once
   per prop instead of on every vertex. Validated finite, carried in the

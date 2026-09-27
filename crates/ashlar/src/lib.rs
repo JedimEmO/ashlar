@@ -88,6 +88,7 @@ pub use glam;
 mod baked;
 mod collision;
 mod container;
+mod coplanar;
 mod damage;
 mod geometry;
 mod ground;
@@ -105,6 +106,7 @@ pub use ashlar_surface::{
 };
 pub use baked::{BakedBuilding, BakedError, BakedLevel};
 pub use collision::{Collision, ConvexSolid};
+pub use coplanar::{CoplanarOverlap, CoplanarTolerance};
 pub use lod::{LodPolicy, MIN_SEGMENTS};
 /// The baked building file's identifier and version.
 pub mod baked_file {

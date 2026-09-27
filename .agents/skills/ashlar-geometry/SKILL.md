@@ -195,7 +195,10 @@ placement belongs to the game that embeds the building.
   the same slot. Faces on one plane facing opposite ways are fine: that is two
   solids touching, which is how a kit stacks. The lint is
   `no_part_shares_a_plane_between_two_materials` in
-  `examples/showcase/tests/coincident.rs`.
+  `examples/showcase/tests/coincident.rs`, per part; across a whole placed
+  building it is `MeshedBuilding::coplanar_overlaps`, which also catches two
+  instances placed into each other and marks one-material (`same_binding()`)
+  and hidden (`covered`) overlaps.
 - A cutter may name its own slot with `Geometry::cut_material`, valid only on
   a cutter. A face resolves cutter slot, then the element's cut slot, then its
   main slot, and every slot needs a binding. Cutters are numbered depth first
