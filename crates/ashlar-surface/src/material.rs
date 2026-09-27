@@ -763,6 +763,94 @@ impl Alpha {
     }
 }
 
+/// Reading a surface's maps so that their repeat does not show.
+///
+/// A baked set repeats every [`MaterialDefinition::tile_metres`], and down a
+/// long wall the same stain comes round every two metres. With this set, a
+/// renderer reads the maps through a random lattice, each cell of it offset
+/// into the texture by a hash of its own, and multiplies the albedo by a slow
+/// variation in world space so a whole facade is not one flat tone.
+/// `ashlar-bevy` draws such a definition as its `AntiTilingMaterial`; the
+/// crate that draws it owns the details.
+///
+/// Advisory, like the rest of a definition's rendering fields: the maps and
+/// the bake are unchanged, so a renderer that knows nothing of it draws the
+/// plain repeat. It is an [`Option`] on the definition and skipped when absent,
+/// which keeps every library written before it byte for byte the library it
+/// was.
+///
+/// The lattice suits a surface without structure at the scale of a repeat:
+/// plaster, concrete, render, stone, earth. A surface whose pattern has to line
+/// up across the repeat, such as brick courses, tiles, planks or panel seams,
+/// breaks where two cells meet, and wants [`AntiTiling::macro_only`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AntiTiling {
+    /// Read the maps through the random lattice. Off, the maps are read
+    /// plainly and only the macro variation applies.
+    pub stochastic: bool,
+    /// Also turn each cell's read by a random quarter turn, which hides the
+    /// repeat better still but turns the surface's features with it. Off by
+    /// default, because streaks that run down a wall do not run across it. A
+    /// renderer ignores it where the repeat is not square, because a turned
+    /// read of an oblong repeat is a stretched one.
+    pub rotate: bool,
+    /// Lattice cells along one repeat, in `1..=16`. Two by default: small
+    /// enough that no feature comes round in the same company, large enough
+    /// that the blend zones between cells do not read as a quilt.
+    pub cells_per_repeat: f32,
+    /// The wavelength of the macro variation in metres, positive. The noise
+    /// has a second octave at a third of it.
+    pub macro_metres: f32,
+    /// How far the macro variation moves the albedo, in `0..=1`: a strength of
+    /// a tenth darkens and lightens by up to a tenth. Zero turns it off. The
+    /// roughness moves the other way by half as much, so the darker patches
+    /// read as grime rather than as paint.
+    pub macro_strength: f32,
+}
+
+impl Default for AntiTiling {
+    fn default() -> Self {
+        Self {
+            stochastic: true,
+            rotate: false,
+            cells_per_repeat: 2.0,
+            macro_metres: 24.0,
+            macro_strength: 0.12,
+        }
+    }
+}
+
+impl AntiTiling {
+    /// The macro variation alone, for a surface whose pattern has to line up
+    /// across its repeat: brick, tile, planks, panels.
+    pub fn macro_only() -> Self {
+        Self {
+            stochastic: false,
+            ..Self::default()
+        }
+    }
+
+    /// Check the ranges each field documents.
+    pub fn check(&self, path: &str) -> Result<(), ValidationError> {
+        require(
+            self.cells_per_repeat.is_finite() && (1.0..=16.0).contains(&self.cells_per_repeat),
+            &format!("{path}.cells_per_repeat"),
+            "lattice cells per repeat must be finite in 1..=16",
+        )?;
+        require(
+            self.macro_metres.is_finite() && self.macro_metres > 0.0,
+            &format!("{path}.macro_metres"),
+            "the macro variation's wavelength must be finite and positive",
+        )?;
+        require(
+            self.macro_strength.is_finite() && (0.0..=1.0).contains(&self.macro_strength),
+            &format!("{path}.macro_strength"),
+            "the macro variation's strength must be finite in 0..=1",
+        )
+    }
+}
+
 /// Whether a float is the default zero by its bits, so that a definition
 /// written before a field existed serialises without it and `-0.0`, which is
 /// a value somebody wrote, still round-trips as itself.
@@ -849,6 +937,11 @@ pub struct MaterialDefinition {
     /// for its transmitted-light path. Skipped when zero.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub diffuse_transmission: f32,
+    /// Whether a renderer reads the maps so their repeat does not show; see
+    /// [`AntiTiling`]. Skipped when absent, which keeps every library written
+    /// before it byte for byte the library it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anti_tiling: Option<AntiTiling>,
 }
 
 impl Default for MaterialDefinition {
@@ -866,6 +959,7 @@ impl Default for MaterialDefinition {
             alpha: Alpha::Opaque,
             double_sided: false,
             diffuse_transmission: 0.0,
+            anti_tiling: None,
         }
     }
 }
@@ -918,6 +1012,9 @@ impl MaterialDefinition {
             "diffuse transmission is a share of the diffuse light and must be finite in 0..=1",
         )?;
         self.surface.check(&format!("{path}.surface"))?;
+        if let Some(anti_tiling) = &self.anti_tiling {
+            anti_tiling.check(&format!("{path}.anti_tiling"))?;
+        }
         let Some(strands) = &self.strands else {
             return Ok(());
         };

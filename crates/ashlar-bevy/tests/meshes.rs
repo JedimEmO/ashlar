@@ -16,7 +16,7 @@ use ashlar::{
 use bevy::{
     MinimalPlugins,
     app::App,
-    asset::{AssetApp, AssetPlugin, AssetServer, Assets, Handle},
+    asset::{AssetApp, AssetPlugin, AssetServer, Assets},
     ecs::change_detection::Mut,
     math::{DVec3, Vec3},
     mesh::{Indices, Mesh, VertexAttributeValues},
@@ -405,7 +405,7 @@ fn draw_batches<'a>(
     server: &AssetServer,
     batches: &'a [GroupBatch],
     library: &'a MaterialLibrary,
-    cache: &mut BTreeMap<Binding, Handle<StandardMaterial>>,
+    cache: &mut BTreeMap<Binding, ashlar_bevy::MaterialHandle>,
 ) -> Vec<ashlar_bevy::BatchDrawable<'a>> {
     app.world_mut()
         .resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
@@ -414,6 +414,7 @@ fn draw_batches<'a>(
                     server,
                     meshes: &mut meshes,
                     materials: &mut materials,
+                    anti_tiled: None,
                 };
                 ashlar_bevy::batch_drawables(batches, library, cache, &mut cx)
                     .expect("the fixture batches name definitions the fixture library holds")
@@ -481,4 +482,95 @@ fn batch_drawables_reuses_a_material_and_uploads_every_batch() {
         2,
         "a second call with the same cache created a material"
     );
+}
+
+/// A definition that asks for anti-tiling goes into the anti-tiled store when
+/// the caller has one, keeps its constants on the base, and falls back to a
+/// plain `StandardMaterial` when the caller has none.
+#[test]
+fn an_anti_tiled_definition_takes_the_anti_tiled_store_and_falls_back_without_it() {
+    use ashlar_bevy::{MaterialHandle, anti_tiling::AntiTilingMaterial};
+
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+        .init_asset::<Mesh>()
+        .init_asset::<StandardMaterial>()
+        .init_asset::<bevy::image::Image>()
+        .init_asset::<AntiTilingMaterial>();
+    let server = app.world().resource::<AssetServer>().clone();
+    let mut library = batch_library();
+    for definition in library.materials.values_mut() {
+        definition.anti_tiling = Some(ashlar::AntiTiling::default());
+    }
+    library
+        .materials
+        .get_mut("test:plain")
+        .expect("the fixture has a plain definition")
+        .anti_tiling = None;
+    let batches = vec![batch("test:plain"), batch("test:brick")];
+
+    let drawn: Vec<MaterialHandle> =
+        app.world_mut()
+            .resource_scope(|world, mut anti_tiled: Mut<Assets<AntiTilingMaterial>>| {
+                world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
+                    world.resource_scope(|_, mut materials: Mut<Assets<StandardMaterial>>| {
+                        let mut cx = ashlar_bevy::UploadContext {
+                            server: &server,
+                            meshes: &mut meshes,
+                            materials: &mut materials,
+                            anti_tiled: Some(&mut anti_tiled),
+                        };
+                        ashlar_bevy::batch_drawables(
+                            &batches,
+                            &library,
+                            &mut BTreeMap::new(),
+                            &mut cx,
+                        )
+                        .unwrap()
+                        .into_iter()
+                        .map(|drawable| drawable.material)
+                        .collect()
+                    })
+                })
+            });
+    assert!(drawn[0].standard().is_some(), "no anti-tiling asked for");
+    let anti = drawn[1].anti_tiled().expect("anti-tiling asked for");
+    let material = app
+        .world()
+        .resource::<Assets<AntiTilingMaterial>>()
+        .get(anti)
+        .expect("in the anti-tiled store");
+    // The constants stay on the base, and the base is forward.
+    assert_eq!(material.base.metallic, 1.0);
+    assert_eq!(
+        material.base.opaque_render_method,
+        bevy::material::OpaqueRendererMethod::Forward
+    );
+    assert_eq!(
+        app.world()
+            .resource::<Assets<StandardMaterial>>()
+            .iter()
+            .count(),
+        1,
+        "only the plain definition is a StandardMaterial"
+    );
+
+    // With no anti-tiled store, the same definition draws as a plain material.
+    let fallback = app
+        .world_mut()
+        .resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
+            world.resource_scope(|_, mut materials: Mut<Assets<StandardMaterial>>| {
+                let mut cx = ashlar_bevy::UploadContext {
+                    server: &server,
+                    meshes: &mut meshes,
+                    materials: &mut materials,
+                    anti_tiled: None,
+                };
+                ashlar_bevy::batch_drawables(&batches[1..], &library, &mut BTreeMap::new(), &mut cx)
+                    .unwrap()[0]
+                    .material
+                    .clone()
+            })
+        });
+    assert!(fallback.standard().is_some());
 }

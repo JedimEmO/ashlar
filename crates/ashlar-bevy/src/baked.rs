@@ -105,7 +105,10 @@ use std::collections::{BTreeMap, HashMap};
 use anyhow::{Context, Result};
 use ashlar::{BakedBuilding, MaterialLibrary};
 use bevy::{
-    asset::{AssetLoader, AssetPath, LoadContext, LoadState, io::AssetSourceId, io::Reader},
+    asset::{
+        AssetLoader, AssetPath, LoadContext, LoadState, UntypedAssetId, io::AssetSourceId,
+        io::Reader,
+    },
     camera::visibility::VisibilityRange,
     prelude::*,
     render::renderer::RenderDevice,
@@ -285,7 +288,9 @@ pub(crate) fn boxed(error: anyhow::Error) -> BevyError {
 /// [`AshlarBuilding`] once both of its assets have loaded.
 ///
 /// Needs an app with [`AssetPlugin`], and `Assets<Mesh>`, `Assets<Image>` and
-/// `Assets<StandardMaterial>` initialised — which `DefaultPlugins` is.
+/// `Assets<StandardMaterial>` initialised, which `DefaultPlugins` is. It adds
+/// [`AntiTilingPlugin`](crate::anti_tiling::AntiTilingPlugin) itself, because a
+/// library's definitions may ask for anti-tiling.
 #[derive(Clone, Debug)]
 pub struct AshlarPlugin {
     /// Preflight every map and strand set a material library names while the
@@ -378,6 +383,9 @@ impl Plugin for AshlarPlugin {
         // material; see `ImpostorPlugin` for why adding it here is safe when a
         // game adds it too.
         app.add_plugins(crate::impostor::ImpostorPlugin);
+        // A definition may ask for anti-tiling, which draws through a material
+        // type of its own; added the same way, for the same reason.
+        app.add_plugins(crate::anti_tiling::AntiTilingPlugin);
         crate::prop::build(app);
     }
 }
@@ -465,7 +473,7 @@ pub struct AshlarCache {
     /// Meshes by building and by content, so a part a coarser level did not
     /// change is one upload however many levels draw it.
     meshes: HashMap<(AssetId<BakedBuildingAsset>, u64), Handle<Mesh>>,
-    materials: BTreeMap<(AssetId<MaterialLibraryAsset>, ashlar::Binding), Handle<StandardMaterial>>,
+    materials: BTreeMap<(AssetId<MaterialLibraryAsset>, ashlar::Binding), crate::MaterialHandle>,
     /// Everything a building resolves to, once per building and library pair,
     /// so the thousandth instance of a building clones handles and nothing else.
     templates: HashMap<
@@ -544,7 +552,7 @@ pub(crate) fn band(
 /// failure leaves the entity untouched.
 type PieceSpawn = (
     Handle<Mesh>,
-    Handle<StandardMaterial>,
+    crate::MaterialHandle,
     Transform,
     AshlarPiece,
     Option<VisibilityRange>,
@@ -569,6 +577,7 @@ fn spawn_buildings(
     server: Res<AssetServer>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut anti_tiled: ResMut<Assets<crate::anti_tiling::AntiTilingMaterial>>,
     mut cache: ResMut<AshlarCache>,
     lod: Res<AshlarCrossfade>,
     device: Option<Res<RenderDevice>>,
@@ -598,6 +607,7 @@ fn spawn_buildings(
             server: &server,
             meshes: &mut meshes,
             materials: &mut materials,
+            anti_tiled: Some(&mut anti_tiled),
         };
         let template_key = (request.building.id(), request.materials.id());
         let resolved = match cache.templates.get(&template_key) {
@@ -620,12 +630,8 @@ fn spawn_buildings(
                 let spawn = Spawn::clone(&spawn);
                 commands.entity(entity).with_children(|parent| {
                     for (mesh, material, transform, piece, range) in spawn.pieces {
-                        let mut child = parent.spawn((
-                            Mesh3d(mesh),
-                            MeshMaterial3d(material),
-                            transform,
-                            piece,
-                        ));
+                        let mut child = parent.spawn((Mesh3d(mesh), transform, piece));
+                        material.insert(&mut child);
                         if let Some(range) = range {
                             child.insert(if cut { abrupt(&range) } else { range });
                         }
@@ -672,7 +678,8 @@ impl AshlarCache {
 
     /// A binding's material, created once per library. A prop's material key
     /// is a binding with no parameters, so a building and a prop wearing one
-    /// key from one library share the material.
+    /// key from one library share the material. Which store it goes in is the
+    /// definition's to say; see [`crate::add_material`].
     pub(crate) fn material(
         &mut self,
         library: AssetId<MaterialLibraryAsset>,
@@ -680,12 +687,18 @@ impl AshlarCache {
         definition: &ashlar::MaterialDefinition,
         server: &AssetServer,
         materials: &mut Assets<StandardMaterial>,
-    ) -> Handle<StandardMaterial> {
+        anti_tiled: Option<&mut Assets<crate::anti_tiling::AntiTilingMaterial>>,
+    ) -> crate::MaterialHandle {
         let key = (library, binding.clone());
         if let Some(handle) = self.materials.get(&key) {
             return handle.clone();
         }
-        let handle = materials.add(crate::create_material(definition, server));
+        let handle = crate::add_material(
+            definition,
+            crate::create_material(definition, server),
+            materials,
+            anti_tiled,
+        );
         self.materials.insert(key, handle.clone());
         handle
     }
@@ -811,7 +824,7 @@ fn resolve(
     // The pieces of the level before, by what makes two pieces the same
     // drawing: one that did not change at this level extends that entity's
     // band rather than spawning a twin.
-    let mut previous: HashMap<(AssetId<Mesh>, AssetId<StandardMaterial>, [u32; 7], String), usize> =
+    let mut previous: HashMap<(AssetId<Mesh>, UntypedAssetId, [u32; 7], String), usize> =
         HashMap::new();
     for index in 0..baked.levels.len() {
         let range = level_range(&baked.levels, index, crossfade);
@@ -839,6 +852,7 @@ fn resolve(
                 &definition,
                 cx.server,
                 cx.materials,
+                cx.anti_tiled.as_deref_mut(),
             );
             let rotation = piece.pose.rotation.as_quat();
             let transform = Transform {

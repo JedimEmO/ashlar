@@ -398,9 +398,9 @@ fn clear() -> Color {
 /// Whether a mean colour is Bevy's "something is missing" magenta.
 ///
 /// Red and blue up with green far below both. A surface that came out this way
-/// did not draw what it was asked to, whatever else it did. Only the compiled
-/// cases ask: a baked-files material has no shader of its own to lose.
-#[cfg(feature = "shader")]
+/// did not draw what it was asked to, whatever else it did. The compiled cases
+/// ask, and the anti-tiled ones: a plain baked-files material has no shader of
+/// its own to lose.
 fn is_magenta(mean: [f32; 3]) -> bool {
     mean[0] > 0.15 && mean[2] > 0.15 && mean[1] < 0.2 * mean[0].min(mean[2])
 }
@@ -445,6 +445,9 @@ struct Rig {
     /// A motion-vector prepass, which is what temporal anti-aliasing reads and
     /// what makes a prepass entry write the previous frame's position.
     motion: bool,
+    /// A depth prepass and nothing else, which is the one prepass whose
+    /// fragment stage a masked surface runs without a colour target.
+    depth: bool,
 }
 
 impl Rig {
@@ -477,6 +480,14 @@ impl Rig {
         Self {
             g_buffer: true,
             deferred: true,
+            ..Self::default()
+        }
+    }
+
+    /// A depth prepass alone.
+    fn depth() -> Self {
+        Self {
+            depth: true,
             ..Self::default()
         }
     }
@@ -680,26 +691,44 @@ fn label_of(descriptor: &PipelineDescriptor) -> String {
 fn ready(world: &World) -> bool {
     let server = world.resource::<AssetServer>();
     let mut all = true;
-    for (_, material) in world.resource::<Assets<StandardMaterial>>().iter() {
-        for handle in [
-            &material.base_color_texture,
-            &material.normal_map_texture,
-            &material.metallic_roughness_texture,
-            &material.occlusion_texture,
-            &material.emissive_texture,
-        ]
+    let standard = world
+        .resource::<Assets<StandardMaterial>>()
+        .iter()
+        .map(|(_, material)| material);
+    // An anti-tiled material keeps its three maps on its extension and the
+    // rest on its base, so both halves are waited on.
+    let anti_tiled = world
+        .get_resource::<Assets<ashlar_bevy::anti_tiling::AntiTilingMaterial>>()
         .into_iter()
-        .flatten()
-        {
-            let Some(state) = server.get_load_state(handle.id()) else {
-                continue;
-            };
-            assert!(
-                !matches!(state, bevy::asset::LoadState::Failed(_)),
-                "a texture this scene binds failed to load: {state:?}"
-            );
-            all &= server.is_loaded_with_dependencies(handle.id());
-        }
+        .flat_map(|materials| materials.iter().map(|(_, material)| material));
+    let handles = standard
+        .flat_map(|material| {
+            [
+                &material.base_color_texture,
+                &material.normal_map_texture,
+                &material.metallic_roughness_texture,
+                &material.occlusion_texture,
+                &material.emissive_texture,
+            ]
+        })
+        .chain(anti_tiled.flat_map(|material| {
+            [
+                &material.extension.base_color,
+                &material.extension.normal,
+                &material.extension.orm,
+                &material.base.occlusion_texture,
+                &material.base.emissive_texture,
+            ]
+        }));
+    for handle in handles.flatten() {
+        let Some(state) = server.get_load_state(handle.id()) else {
+            continue;
+        };
+        assert!(
+            !matches!(state, bevy::asset::LoadState::Failed(_)),
+            "a texture this scene binds failed to load: {state:?}"
+        );
+        all &= server.is_loaded_with_dependencies(handle.id());
     }
     all
 }
@@ -740,7 +769,7 @@ fn aim(mut commands: Commands, rig: Res<Rig>, target: Res<Target>) {
     if rig.motion {
         camera.insert(MotionVectorPrepass);
     }
-    if rig.normals || rig.g_buffer || rig.motion {
+    if rig.normals || rig.g_buffer || rig.motion || rig.depth {
         // A `DeferredPrepass` is meaningless without the depth prepass beside
         // it, and a `NormalPrepass` implies one anyway.
         camera.insert(DepthPrepass);
@@ -921,18 +950,17 @@ fn spawn(
     server: Res<AssetServer>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut anti_tiled: Option<ResMut<Assets<ashlar_bevy::anti_tiling::AntiTilingMaterial>>>,
 ) -> Result {
     let mut cx = ashlar_bevy::UploadContext {
         server: &server,
         meshes: &mut meshes,
         materials: &mut materials,
+        anti_tiled: anti_tiled.as_deref_mut(),
     };
     for drawable in ashlar_bevy::drawables(&shell.meshed, &shell.library, &mut cx)? {
-        commands.spawn((
-            Mesh3d(drawable.mesh),
-            MeshMaterial3d(drawable.material),
-            drawable.transform,
-        ));
+        let mut piece = commands.spawn((Mesh3d(drawable.mesh), drawable.transform));
+        drawable.material.insert(&mut piece);
     }
     Ok(())
 }
@@ -982,7 +1010,19 @@ fn a_merged_building_reaches_the_frame_the_same_way() {
 /// The body both featureless cases run: one studio, one building, and one set
 /// of assertions, differing only in whether the building is merged.
 fn two_slabs(merged: bool) {
+    let what = if merged {
+        "one merged group"
+    } else {
+        "baked files, no features"
+    };
     let mut studio = Studio::open(Rig::plain());
+    drawn_slabs(what, &mut studio, merged, library());
+}
+
+/// Draw the two slabs in `studio`, dressed in `library`, and hold the frame to
+/// the three questions [`a_plain_and_a_textured_material_both_reach_the_frame`]
+/// asks.
+fn drawn_slabs(what: &str, studio: &mut Studio, merged: bool, library: MaterialLibrary) {
     studio
         .app
         .insert_resource(Shell {
@@ -991,7 +1031,7 @@ fn two_slabs(merged: bool) {
                 &ManifoldMesher::default(),
             )
             .expect("the studio meshes"),
-            library: library(),
+            library,
         })
         .add_systems(Startup, spawn);
     let frame = studio.draw();
@@ -1001,12 +1041,17 @@ fn two_slabs(merged: bool) {
     let plain = frame.patch("plain slab", min, max);
     let (min, max) = patch_of(RIGHT);
     let figured = frame.patch("textured slab", min, max);
-    let what = if merged {
-        "one merged group"
-    } else {
-        "baked files, no features"
-    };
     println!("\n{what}:\n  {sky}\n  {plain}\n  {figured}");
+    let errors = studio.pipeline_errors();
+    assert!(
+        errors.is_empty(),
+        "{what}: pipelines failed:\n{}",
+        errors.join("\n")
+    );
+    assert!(
+        !is_magenta(figured.mean),
+        "{what}: the textured slab is the missing-shader magenta: {figured}"
+    );
 
     assert!(
         sky.clear > 0.99,
@@ -1039,6 +1084,78 @@ fn two_slabs(merged: bool) {
         "the plain slab varies, so `figure` is measuring something other than the \
          surface and the assertion above proves nothing: {plain}"
     );
+}
+
+// --------------------------------------------------------------------------
+// Anti-tiling: the featureless crate's own shader, on every camera
+// --------------------------------------------------------------------------
+
+/// The brick slab drawn with anti-tiling on `rig`, masked or not, through the
+/// same assertions as the plain baked files.
+///
+/// What this holds up is `anti_tiling.wgsl` meeting a driver in each pipeline
+/// it has an entry for: the colour pass on every camera, the prepass fragment
+/// that writes a normal and a motion vector, and, masked, the cut-out in the
+/// prepass with and without a colour target. A deferred camera draws the
+/// material forward, which is the one path it takes there. The brick's alpha
+/// is one everywhere, so a masked slab must still be solid: a hole would be
+/// the prepass and the colour pass reading different texels.
+fn anti_tiled_slabs(what: &str, rig: Rig, masked: bool) {
+    let mut library = library();
+    let brick = library
+        .materials
+        .get_mut("test:brick")
+        .expect("the studio library has its brick");
+    brick.anti_tiling = Some(ashlar::AntiTiling {
+        rotate: true,
+        ..ashlar::AntiTiling::default()
+    });
+    if masked {
+        brick.alpha = ashlar::Alpha::Mask { cutoff: 0.5 };
+    }
+    let mut studio = Studio::open(rig);
+    studio
+        .app
+        .add_plugins(ashlar_bevy::anti_tiling::AntiTilingPlugin);
+    drawn_slabs(what, &mut studio, false, library);
+    let world = studio.app.world();
+    assert_eq!(
+        world
+            .resource::<Assets<ashlar_bevy::anti_tiling::AntiTilingMaterial>>()
+            .len(),
+        1,
+        "{what}: the brick is drawn as the anti-tiled material"
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU: `just draw`"]
+fn an_anti_tiled_material_reaches_the_frame() {
+    anti_tiled_slabs("anti-tiled", Rig::plain(), false);
+}
+
+#[test]
+#[ignore = "needs a GPU: `just draw`"]
+fn an_anti_tiled_mask_reaches_the_frame_through_a_depth_prepass() {
+    anti_tiled_slabs("anti-tiled, masked, depth prepass", Rig::depth(), true);
+}
+
+#[test]
+#[ignore = "needs a GPU: `just draw`"]
+fn an_anti_tiled_mask_reaches_the_frame_through_a_normal_prepass() {
+    anti_tiled_slabs("anti-tiled, masked, normal prepass", Rig::prepass(), true);
+}
+
+#[test]
+#[ignore = "needs a GPU: `just draw`"]
+fn an_anti_tiled_material_reaches_the_frame_under_motion_vectors() {
+    anti_tiled_slabs("anti-tiled, motion vectors", Rig::motion(), false);
+}
+
+#[test]
+#[ignore = "needs a GPU: `just draw`"]
+fn an_anti_tiled_material_draws_forward_on_a_deferred_camera() {
+    anti_tiled_slabs("anti-tiled, deferred camera", Rig::deferred(), false);
 }
 
 /// How far the plain material's red lane must stand above the other two.

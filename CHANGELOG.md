@@ -12,6 +12,25 @@ been released yet, so this section is the whole story so far.
 
 ### Added
 
+- **Anti-tiling** (2026-09-27). `MaterialDefinition::anti_tiling:
+  Option<AntiTiling>` (`stochastic`, `rotate`, `cells_per_repeat`,
+  `macro_metres`, `macro_strength`, each defaulted, checked by path, and the
+  field skipped when absent so an older library is byte for byte the file it
+  was; `AntiTiling::macro_only()` for patterned surfaces). `ashlar-bevy`
+  draws such a definition as `anti_tiling::AntiTilingMaterial`, an
+  `ExtendedMaterial<StandardMaterial, AntiTilingExtension>` whose fragment
+  reads the base colour, normal and ORM maps through a random triangular
+  lattice with variance-preserving blending, and multiplies the albedo (and,
+  the other way, the roughness) by a two-octave world-space value noise; its
+  prepass entry reads the same, so masks, normal prepasses and shadows agree,
+  and the material is always forward. `anti_tile` converts any
+  `StandardMaterial`; `AntiTilingPlugin` registers it and `AshlarPlugin` adds
+  it. A piece's material is now a `MaterialHandle` (`Standard` or
+  `AntiTiled`, with `insert`, `id`, `standard` and `anti_tiled`):
+  `Drawable::material` and `BatchDrawable::material` changed type,
+  `batch_drawables` caches `MaterialHandle`s, `UploadContext` gains
+  `anti_tiled` (`None` draws anti-tiled definitions plain), and
+  `add_material` is the routing. The `anti_tiling` example compares the two.
 - **Coplanar-face lint** (2026-09-27). `MeshedBuilding::coplanar_overlaps`
   finds where a building will z-fight: faces of two different elements, after
   every instance pose, that lie on one plane (normals within half a degree,

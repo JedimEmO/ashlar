@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 
 use ashlar::{
-    Alpha, Bake, Binding, Building, Element, Geometry, Instance, MaterialDefinition,
+    Alpha, AntiTiling, Bake, Binding, Building, Element, Geometry, Instance, MaterialDefinition,
     MaterialLibrary, ParamValue, Part, Surface,
 };
 
@@ -752,5 +752,88 @@ fn a_cutout_is_refused_by_path_where_its_numbers_are_wrong() {
         }
         .check("materials[leaf]")
         .expect("an end of the range validates");
+    }
+}
+
+#[test]
+fn anti_tiling_round_trips_and_an_older_library_never_names_it() {
+    let library: MaterialLibrary =
+        ron::from_str(LIBRARY_BEFORE_CUTOUTS).expect("an older library reads");
+    assert!(
+        library
+            .materials
+            .values()
+            .all(|definition| definition.anti_tiling.is_none())
+    );
+
+    let wall = MaterialDefinition {
+        anti_tiling: Some(AntiTiling::default()),
+        ..MaterialDefinition::default()
+    };
+    wall.check("materials[wall]")
+        .expect("the defaults validate");
+    let text = ron::to_string(&wall).expect("serialises");
+    assert!(text.contains("anti_tiling:Some((stochastic:true"), "{text}");
+    assert_eq!(
+        ron::from_str::<MaterialDefinition>(&text).expect("and reads back"),
+        wall
+    );
+    let plain = ron::to_string(&MaterialDefinition::default()).expect("serialises");
+    assert!(!plain.contains("anti_tiling"), "{plain}");
+
+    // Hand-written, naming only what differs from the defaults.
+    let written: MaterialDefinition =
+        ron::from_str("(anti_tiling: Some((stochastic: false, macro_strength: 0.2)))")
+            .expect("a partial setting reads");
+    assert_eq!(
+        written.anti_tiling,
+        Some(AntiTiling {
+            macro_strength: 0.2,
+            ..AntiTiling::macro_only()
+        })
+    );
+    // And a misspelled field is named rather than dropped.
+    let error = ron::from_str::<MaterialDefinition>("(anti_tiling: Some((rotation: true)))")
+        .expect_err("an unknown field is refused");
+    assert!(error.to_string().contains("rotation"), "{error}");
+}
+
+#[test]
+fn anti_tiling_is_refused_by_path_where_its_numbers_are_wrong() {
+    let refused = |anti_tiling: AntiTiling| {
+        MaterialDefinition {
+            anti_tiling: Some(anti_tiling),
+            ..MaterialDefinition::default()
+        }
+        .check("materials[wall]")
+        .expect_err("an out-of-range setting is refused")
+        .path
+    };
+    for cells in [0.5, 17.0, f32::NAN] {
+        assert_eq!(
+            refused(AntiTiling {
+                cells_per_repeat: cells,
+                ..AntiTiling::default()
+            }),
+            "materials[wall].anti_tiling.cells_per_repeat"
+        );
+    }
+    for metres in [0.0, -3.0, f32::INFINITY] {
+        assert_eq!(
+            refused(AntiTiling {
+                macro_metres: metres,
+                ..AntiTiling::default()
+            }),
+            "materials[wall].anti_tiling.macro_metres"
+        );
+    }
+    for strength in [-0.1, 1.5, f32::NAN] {
+        assert_eq!(
+            refused(AntiTiling {
+                macro_strength: strength,
+                ..AntiTiling::default()
+            }),
+            "materials[wall].anti_tiling.macro_strength"
+        );
     }
 }

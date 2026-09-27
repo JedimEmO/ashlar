@@ -58,7 +58,7 @@ use std::collections::HashMap;
 use anyhow::{Context, Result};
 use ashlar::prop::Prop;
 use bevy::{
-    asset::{AssetLoader, LoadContext, LoadState, io::Reader},
+    asset::{AssetLoader, LoadContext, LoadState, UntypedAssetId, io::Reader},
     camera::visibility::VisibilityRange,
     light::NotShadowCaster,
     prelude::*,
@@ -218,7 +218,7 @@ pub fn prop_level_range(prop: &Prop, level: usize, crossfade: f32) -> Option<Vis
 /// it casts shadows.
 type PieceSpawn = (
     Handle<Mesh>,
-    Handle<StandardMaterial>,
+    crate::MaterialHandle,
     AshlarPropPiece,
     Option<VisibilityRange>,
     bool,
@@ -301,12 +301,9 @@ fn spawn_props(
             Ok(spawn) => {
                 commands.entity(entity).with_children(|parent| {
                     for (mesh, material, piece, range, casts) in &spawn.pieces {
-                        let mut child = parent.spawn((
-                            Mesh3d(mesh.clone()),
-                            MeshMaterial3d(material.clone()),
-                            Transform::IDENTITY,
-                            *piece,
-                        ));
+                        let mut child =
+                            parent.spawn((Mesh3d(mesh.clone()), Transform::IDENTITY, *piece));
+                        material.insert(&mut child);
                         if let Some(range) = range {
                             child.insert(if cut { abrupt(range) } else { range.clone() });
                         }
@@ -344,6 +341,7 @@ fn spawn_props(
 struct PropAssets<'w> {
     meshes: ResMut<'w, Assets<Mesh>>,
     materials: ResMut<'w, Assets<StandardMaterial>>,
+    anti_tiled: ResMut<'w, Assets<crate::anti_tiling::AntiTilingMaterial>>,
     impostors: ResMut<'w, Assets<ImpostorMaterial>>,
 }
 
@@ -363,8 +361,7 @@ fn resolve(
     let mut impostor = None;
     // The pieces of the level before, by what makes two the same drawing: one
     // that did not change at this level extends that entity's band.
-    let mut previous: HashMap<(AssetId<Mesh>, AssetId<StandardMaterial>, bool), usize> =
-        HashMap::new();
+    let mut previous: HashMap<(AssetId<Mesh>, UntypedAssetId, bool), usize> = HashMap::new();
     for (level_index, level) in levels.iter().enumerate() {
         let range = prop_level_range(&asset.prop, level_index, crossfade);
         if let Some(atlas) = &level.impostor {
@@ -421,6 +418,7 @@ fn resolve(
                 definition,
                 server,
                 &mut assets.materials,
+                Some(&mut assets.anti_tiled),
             );
             let same = (mesh.id(), material.id(), level.cast_shadows);
             if let Some(&at) = previous.get(&same) {

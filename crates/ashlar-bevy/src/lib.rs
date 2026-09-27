@@ -114,6 +114,12 @@
 //! `StandardMaterial` that draws them. `read_library_with_graphs` preflights the layer
 //! names against the graph, as it preflights everything else a definition names.
 //!
+//! A definition that sets [`ashlar::MaterialDefinition::anti_tiling`] is drawn
+//! as an [`anti_tiling::AntiTilingMaterial`] rather than a `StandardMaterial`:
+//! the same maps read through a random lattice so their repeat does not show.
+//! That is why a piece's material is a [`MaterialHandle`] of either kind; the
+//! [`anti_tiling`] module says what it does and where it lives.
+//!
 //! A texture file is a PNG or a KTX2, and the difference matters: a KTX2 map
 //! carries its own mip chain, which is what a baked material needs to survive
 //! being looked at from far away, and a PNG cannot. Both are preflighted and
@@ -137,24 +143,23 @@
 //!     server: Res<AssetServer>,
 //!     mut meshes: ResMut<Assets<Mesh>>,
 //!     mut materials: ResMut<Assets<StandardMaterial>>,
+//!     mut anti_tiled: ResMut<Assets<ashlar_bevy::anti_tiling::AntiTilingMaterial>>,
 //! ) -> Result {
 //!     let mut cx = ashlar_bevy::UploadContext {
 //!         server: &server,
 //!         meshes: &mut meshes,
 //!         materials: &mut materials,
+//!         anti_tiled: Some(&mut anti_tiled),
 //!     };
 //!     for drawable in ashlar_bevy::drawables(&shell.meshed, &shell.library, &mut cx)? {
-//!         commands.spawn((
-//!             Mesh3d(drawable.mesh),
-//!             MeshMaterial3d(drawable.material),
-//!             drawable.transform,
-//!         ));
+//!         let mut piece = commands.spawn((Mesh3d(drawable.mesh), drawable.transform));
+//!         drawable.material.insert(&mut piece);
 //!     }
 //!     Ok(())
 //! }
 //!
 //! App::new()
-//!     .add_plugins(DefaultPlugins)
+//!     .add_plugins((DefaultPlugins, ashlar_bevy::anti_tiling::AntiTilingPlugin))
 //!     .add_systems(Startup, spawn)
 //!     .run();
 //! ```
@@ -166,6 +171,7 @@
 // old name a hard error (checked on nightly 2026-06-27).
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+pub mod anti_tiling;
 pub mod baked;
 #[cfg(feature = "strands")]
 pub mod cards;
@@ -176,6 +182,8 @@ pub mod prop;
 /// What a game names: the plugin, the components that ask for a building or a
 /// prop, and what a spawned one carries.
 pub mod prelude {
+    pub use crate::MaterialHandle;
+    pub use crate::anti_tiling::{AntiTilingMaterial, AntiTilingPlugin};
     pub use crate::baked::{
         AshlarBuilding, AshlarBuildingSpawned, AshlarCollider, AshlarFailed, AshlarPiece,
         AshlarPlugin, AshlarSpaces, AshlarSpawned, BakedBuildingAsset, Bands, MaterialLibraryAsset,
@@ -555,6 +563,11 @@ pub struct UploadContext<'a> {
     pub meshes: &'a mut Assets<Mesh>,
     /// Where the materials go: one entry per distinct [`ashlar::Binding`].
     pub materials: &'a mut Assets<StandardMaterial>,
+    /// Where a definition that asks for anti-tiling puts its material, which
+    /// is not a `StandardMaterial`; see [`anti_tiling`]. `None` draws such a
+    /// definition as a plain `StandardMaterial` instead, repeat and all, for a
+    /// caller whose app has no [`anti_tiling::AntiTilingPlugin`].
+    pub anti_tiled: Option<&'a mut Assets<anti_tiling::AntiTilingMaterial>>,
 }
 
 /// One drawable piece of a building with its assets resolved: what a caller
@@ -574,7 +587,7 @@ pub struct Drawable<'a> {
     /// and belongs to no reusable part.
     pub mesh: Handle<Mesh>,
     /// The material, shared with every other piece wearing the same binding.
-    pub material: Handle<StandardMaterial>,
+    pub material: MaterialHandle,
     /// Where the piece stands, as its pose in building-local metres: an
     /// instance's pose over part-local triangles, and the identity over a group
     /// batch already meshed in building space.
@@ -649,14 +662,19 @@ fn material_for(
     library: &MaterialLibrary,
     binding: &ashlar::Binding,
     label: &str,
-    created: &mut BTreeMap<ashlar::Binding, Handle<StandardMaterial>>,
+    created: &mut BTreeMap<ashlar::Binding, MaterialHandle>,
     cx: &mut UploadContext<'_>,
-) -> Result<Handle<StandardMaterial>> {
+) -> Result<MaterialHandle> {
     if let Some(material) = created.get(binding) {
         return Ok(material.clone());
     }
     let definition = checked(library, binding, label)?;
-    let material = cx.materials.add(create_material(&definition, cx.server));
+    let material = add_material(
+        &definition,
+        create_material(&definition, cx.server),
+        cx.materials,
+        cx.anti_tiled.as_deref_mut(),
+    );
     created.insert(binding.clone(), material.clone());
     Ok(material)
 }
@@ -698,7 +716,7 @@ pub fn drawables<'a>(
     cx: &mut UploadContext<'_>,
 ) -> Result<Vec<Drawable<'a>>> {
     let mut uploaded: BTreeMap<ashlar::MeshKey, Handle<Mesh>> = BTreeMap::new();
-    let mut created: BTreeMap<ashlar::Binding, Handle<StandardMaterial>> = BTreeMap::new();
+    let mut created: BTreeMap<ashlar::Binding, MaterialHandle> = BTreeMap::new();
     let mut drawn = Vec::new();
     for surface in dressed_pieces(meshed, library) {
         let DressedPiece { piece, definition } = surface?;
@@ -753,7 +771,7 @@ pub struct BatchDrawable<'a> {
     pub mesh: Handle<Mesh>,
     /// The material for the batch's binding, shared with every other batch
     /// wearing that binding through the caller's cache.
-    pub material: Handle<StandardMaterial>,
+    pub material: MaterialHandle,
 }
 
 /// Upload the batches a hit produced, resolving each binding's material.
@@ -783,7 +801,7 @@ pub struct BatchDrawable<'a> {
 pub fn batch_drawables<'a>(
     batches: &'a [ashlar::GroupBatch],
     library: &'a MaterialLibrary,
-    materials: &mut BTreeMap<ashlar::Binding, Handle<StandardMaterial>>,
+    materials: &mut BTreeMap<ashlar::Binding, MaterialHandle>,
     cx: &mut UploadContext<'_>,
 ) -> Result<Vec<BatchDrawable<'a>>> {
     let mut drawn = Vec::new();
@@ -1504,6 +1522,94 @@ pub(crate) fn standard(definition: &ashlar::MaterialDefinition, maps: Maps) -> S
         },
         diffuse_transmission: definition.diffuse_transmission,
         ..default()
+    }
+}
+
+/// The material a piece wears: a plain [`StandardMaterial`], or one drawn with
+/// anti-tiling.
+///
+/// Two asset types rather than one, because an anti-tiled material is an
+/// [`ExtendedMaterial`](bevy::pbr::ExtendedMaterial) and Bevy keeps each
+/// material type in its own `Assets` and draws it through its own
+/// [`MeshMaterial3d`]. [`insert`](Self::insert) puts the right component on an
+/// entity; a system that edits piece materials (their emissive at night, say)
+/// looks in both stores, and finds the standard half of an anti-tiled one in
+/// its `base`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum MaterialHandle {
+    /// A definition without anti-tiling, as every definition drew before it.
+    Standard(Handle<StandardMaterial>),
+    /// A definition that sets `anti_tiling`.
+    AntiTiled(Handle<anti_tiling::AntiTilingMaterial>),
+}
+
+impl MaterialHandle {
+    /// The asset's id, of whichever type: what two pieces compare to know they
+    /// wear one material.
+    pub fn id(&self) -> bevy::asset::UntypedAssetId {
+        match self {
+            Self::Standard(handle) => handle.id().untyped(),
+            Self::AntiTiled(handle) => handle.id().untyped(),
+        }
+    }
+
+    /// Put the [`MeshMaterial3d`] that draws this on `entity`.
+    pub fn insert(&self, entity: &mut EntityCommands<'_>) {
+        match self {
+            Self::Standard(handle) => entity.insert(MeshMaterial3d(handle.clone())),
+            Self::AntiTiled(handle) => entity.insert(MeshMaterial3d(handle.clone())),
+        };
+    }
+
+    /// The standard material, where this is one.
+    pub fn standard(&self) -> Option<&Handle<StandardMaterial>> {
+        match self {
+            Self::Standard(handle) => Some(handle),
+            Self::AntiTiled(_) => None,
+        }
+    }
+
+    /// The anti-tiled material, where this is one.
+    pub fn anti_tiled(&self) -> Option<&Handle<anti_tiling::AntiTilingMaterial>> {
+        match self {
+            Self::Standard(_) => None,
+            Self::AntiTiled(handle) => Some(handle),
+        }
+    }
+}
+
+impl From<Handle<StandardMaterial>> for MaterialHandle {
+    fn from(handle: Handle<StandardMaterial>) -> Self {
+        Self::Standard(handle)
+    }
+}
+
+impl From<Handle<anti_tiling::AntiTilingMaterial>> for MaterialHandle {
+    fn from(handle: Handle<anti_tiling::AntiTilingMaterial>) -> Self {
+        Self::AntiTiled(handle)
+    }
+}
+
+/// Add `material`, made from `definition`, to the store it belongs in.
+///
+/// The one place a definition's [`anti_tiling`](ashlar::MaterialDefinition::anti_tiling)
+/// decides the material's type: a definition without it is added to
+/// `standard` unchanged, and one with it goes through
+/// [`anti_tiling::anti_tile`] into `anti_tiled`. With no `anti_tiled` store it
+/// is added to `standard` as it is, so a caller without the plugin still draws
+/// the surface, repeat and all. Taking the `StandardMaterial` rather than
+/// making it is what lets [`create_material`] and the runtime bake share it.
+pub fn add_material(
+    definition: &ashlar::MaterialDefinition,
+    material: StandardMaterial,
+    standard: &mut Assets<StandardMaterial>,
+    anti_tiled: Option<&mut Assets<anti_tiling::AntiTilingMaterial>>,
+) -> MaterialHandle {
+    match (&definition.anti_tiling, anti_tiled) {
+        (Some(settings), Some(store)) => {
+            MaterialHandle::AntiTiled(store.add(anti_tiling::anti_tile(material, settings)))
+        }
+        _ => MaterialHandle::Standard(standard.add(material)),
     }
 }
 

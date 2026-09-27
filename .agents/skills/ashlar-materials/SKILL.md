@@ -163,6 +163,15 @@ Each of these is stated in full, with the check that enforces it, in
   undeclared scale and any change of the repeat's *shape* are warned about.
   Write the number once and read it from both sides: `stdlib::materials()`
   takes each definition's `tile_metres` from the graph's own declaration.
+- **A repeat that shows down a long wall is a draw-time fix, not a graph
+  fix**: set `anti_tiling: Some(AntiTiling::default())` on the definition and
+  `ashlar-bevy` reads the maps through a random lattice with a world-space
+  macro variation over them. Only for a surface with no structure at the
+  repeat's scale (plaster, render, stone, rubble, earth); brick, tile, planks,
+  panels and form lines get `AntiTiling::macro_only()`, because the lattice
+  cuts a pattern where two cells meet. `cargo run --release -p ashlar-bevy
+  --example anti_tiling -- --material <key> --screenshot <path>` shows a graph
+  both ways.
 - **`Blend` opacity is a mix weight; `Mix` at zero is `a` bit for bit.**
   Dissolve is the exception. See the pointwise table.
 - **`Levels` clamps to its input range before the gamma.** Use `Math` where

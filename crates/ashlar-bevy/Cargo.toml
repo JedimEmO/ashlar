@@ -151,6 +151,13 @@ name = "lawn"
 path = "examples/lawn.rs"
 required-features = ["strands"]
 
+# One long wall with anti-tiling and one without, facing each other across a
+# street. It bakes its own maps through the content step on the way in, so it
+# needs nothing on disk; `-- --screenshot <path>` renders offscreen, no window.
+[[example]]
+name = "anti_tiling"
+path = "examples/anti_tiling.rs"
+
 # A prop and its impostor side by side: the featureless `impostor` module
 # drawing an atlas `ashlar-impostor` baked in the example itself.
 [[example]]

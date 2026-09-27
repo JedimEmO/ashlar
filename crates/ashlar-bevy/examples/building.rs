@@ -168,19 +168,23 @@ fn spawn(
     server: Res<AssetServer>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut anti_tiled: ResMut<Assets<ashlar_bevy::anti_tiling::AntiTilingMaterial>>,
 ) -> Result {
     let mut cx = ashlar_bevy::UploadContext {
         server: &server,
         meshes: &mut meshes,
         materials: &mut materials,
+        anti_tiled: Some(&mut anti_tiled),
     };
     for drawable in ashlar_bevy::drawables(&shell.meshed, &shell.library, &mut cx)? {
-        commands.spawn((
+        let mut piece = commands.spawn((
             Name::new(drawable.piece.label()),
             Mesh3d(drawable.mesh),
-            MeshMaterial3d(drawable.material),
             drawable.transform,
         ));
+        // A plain `StandardMaterial`, or an anti-tiled one where a definition
+        // asks for it: see `ashlar_bevy::anti_tiling`.
+        drawable.material.insert(&mut piece);
     }
     commands.spawn((
         DirectionalLight {
@@ -243,10 +247,13 @@ fn main() -> anyhow::Result<()> {
         .and(arguments.next())
         .map(PathBuf::from);
     App::new()
-        .add_plugins(DefaultPlugins.set(AssetPlugin {
-            file_path: ASSETS.to_owned(),
-            ..default()
-        }))
+        .add_plugins((
+            DefaultPlugins.set(AssetPlugin {
+                file_path: ASSETS.to_owned(),
+                ..default()
+            }),
+            ashlar_bevy::anti_tiling::AntiTilingPlugin,
+        ))
         .insert_resource(Capture(screenshot))
         .insert_resource(Shell {
             meshed: mesh_building(&building, &ManifoldMesher::default())?,

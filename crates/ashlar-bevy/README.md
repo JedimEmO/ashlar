@@ -138,6 +138,20 @@ and add `ImpostorPlugin`.
 [The impostors chapter](https://github.com/JedimEmO/ashlar/blob/main/docs/guide/impostors.md)
 walks both halves.
 
+## Anti-tiling
+
+A material definition that sets `anti_tiling` is drawn as an
+`AntiTilingMaterial` rather than a `StandardMaterial`: the same maps read
+through a random lattice so their repeat does not show, under a slow
+world-space variation. `AshlarPlugin` adds `AntiTilingPlugin` and routes such
+definitions itself; a caller of `drawables` passes an
+`Assets<AntiTilingMaterial>` in its `UploadContext` and puts a piece's
+`MaterialHandle` on its entity with `MaterialHandle::insert`. A definition
+without it is a plain `StandardMaterial` exactly as before. An anti-tiled
+material is in `Assets<AntiTilingMaterial>`, not `Assets<StandardMaterial>`;
+its standard half is its `base`. `cargo run --release --example anti_tiling -p
+ashlar-bevy` compares the two.
+
 ## Without the plugin
 
 A game that meshes at runtime — one that cuts damage into walls in play,
@@ -167,18 +181,18 @@ fn spawn(
     server: Res<AssetServer>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut anti_tiled: ResMut<Assets<ashlar_bevy::anti_tiling::AntiTilingMaterial>>,
 ) -> Result {
     let mut cx = ashlar_bevy::UploadContext {
         server: &server,
         meshes: &mut meshes,
         materials: &mut materials,
+        anti_tiled: Some(&mut anti_tiled),
     };
     for drawable in ashlar_bevy::drawables(&shell.meshed, &shell.library, &mut cx)? {
-        commands.spawn((
-            Mesh3d(drawable.mesh),
-            MeshMaterial3d(drawable.material),
-            drawable.transform,
-        ));
+        let mut piece = commands.spawn((Mesh3d(drawable.mesh), drawable.transform));
+        // A `StandardMaterial`, or an anti-tiled one where a definition asks.
+        drawable.material.insert(&mut piece);
     }
     Ok(())
 }

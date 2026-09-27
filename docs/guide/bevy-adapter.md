@@ -23,6 +23,15 @@ by the key is the bug this function exists to stop a caller writing. A batch
 with no triangles is dropped from the list, and its binding is still resolved,
 so an emptied element that names a missing definition is still an error.
 
+A drawable's material is a `MaterialHandle`: a `StandardMaterial`, or, for a
+definition that sets `anti_tiling`, an `AntiTilingMaterial` from the
+`anti_tiling` module, which reads the same maps through a random lattice so
+their repeat does not show. `add_material` is the one place that decides, and
+`MaterialHandle::insert` puts the matching `MeshMaterial3d` on an entity. The
+anti-tiled store is `UploadContext::anti_tiled`; a caller that passes `None`
+draws those definitions as plain `StandardMaterial`s, and one that passes a
+store adds `AntiTilingPlugin` to its app (`AshlarPlugin` does both itself).
+
 `read_library` is the startup check: it parses a material library, validates it against
 the building that uses it, refuses a texture key that leaves the asset root or
 that is used as both sRGB colour and linear data, and opens every map it names.

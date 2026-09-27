@@ -101,7 +101,7 @@ pub mod prop;
 mod recipe;
 
 pub use ashlar_surface::{
-    Alpha, Bake, Binding, BoundSlots, MaterialDefinition, MaterialLibrary, ParamValue,
+    Alpha, AntiTiling, Bake, Binding, BoundSlots, MaterialDefinition, MaterialLibrary, ParamValue,
     StrandSettings, Surface, ValidationError,
 };
 pub use baked::{BakedBuilding, BakedError, BakedLevel};

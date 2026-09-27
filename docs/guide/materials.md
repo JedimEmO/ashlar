@@ -466,6 +466,56 @@ discard in the prepass and the shadow pass as well as the main one and the
 emitter does not write those yet; a leaf is baked, into a `Graph` surface or
 into files.
 
+## Anti-tiling: a repeat that does not show
+
+A baked set repeats every `tile_metres`, and a wall sixty metres long wears
+thirty copies of a two-metre repeat side by side. Every mark the graph drew is
+thirty marks in a row, and from a little way off the row is the thing the eye
+finds. A definition that sets `anti_tiling` asks the renderer to read its maps
+so the repeat does not show:
+
+```ron
+"game:render": (
+    tile_metres: (2.0, 2.0),
+    anti_tiling: Some((
+        stochastic: true,
+        rotate: false,
+        cells_per_repeat: 2.0,
+        macro_metres: 24.0,
+        macro_strength: 0.12,
+    )),
+    surface: Files(...),
+),
+```
+
+Every field has the default shown and may be left out, and a definition without
+`anti_tiling` is the file it was. `ashlar-bevy` draws such a definition as an
+`AntiTilingMaterial`: Bevy's `StandardMaterial` with the base colour, normal
+and ORM maps read through a random triangular lattice, `cells_per_repeat` cells
+along a repeat, each lattice vertex reading the maps at an offset of its own
+(and, with `rotate`, a random quarter turn), blended across each triangle and
+renormalised about the map's mean colour so the blend keeps its contrast. Over
+that, two octaves of world-space value noise at `macro_metres` and a third of
+it move the albedo by up to `macro_strength` and the roughness the other way by
+half as much, so a whole facade is not one flat tone.
+
+![Rubble over sixty metres: the plain repeat below, the same maps anti-tiled above](../images/anti-tiling.jpg)
+
+The lattice suits a surface with no structure at the scale of its repeat:
+plaster, render, concrete without form lines, stone, earth, rubble. A pattern
+that has to line up across the repeat, such as brick courses, tiles, planks,
+panel seams or a formwork grid, is cut wherever two cells meet, and wants
+`AntiTiling::macro_only()`, which keeps the macro variation and reads the maps
+plainly. `rotate` is off by default because weathering runs down a wall and not
+across it, and a renderer ignores it where the repeat is not square.
+
+What it costs is nine texture reads a fragment where a standard material makes
+three, plus one of the base colour's last mip; the prepass reads the same, so a
+mask cuts out the same texels in the depth, normal and shadow passes. The
+material is always forward. `cargo run --release -p ashlar-bevy --example
+anti_tiling` draws the comparison above, and `-- --screenshot <path>` renders
+it offscreen.
+
 ## What a bake ships as
 
 A texture set goes to disk as KTX2, one file per map, with every level inside

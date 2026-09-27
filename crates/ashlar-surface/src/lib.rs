@@ -17,7 +17,7 @@
 mod material;
 
 pub use material::{
-    Alpha, Bake, Binding, BoundSlots, MaterialDefinition, MaterialLibrary, ParamValue,
+    Alpha, AntiTiling, Bake, Binding, BoundSlots, MaterialDefinition, MaterialLibrary, ParamValue,
     StrandSettings, Surface,
 };
 
