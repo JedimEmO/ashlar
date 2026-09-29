@@ -255,6 +255,17 @@ in a `VisibilityRange` band. `docs/guide/integration.md` is the whole path, and
   so it can drop. A vent fused into a wall panel stays as long as the panel.
 - A dropped opening is carried by the texture from that distance, so a facade
   material should read as windows at a distance.
+- A far level can instead be baked concatenated: `LodPolicy::cell =
+  Some(LodCell::Side(metres))` (or `LodCell::Whole`) joins every placed piece
+  of that level into one batch per cell and binding, so a building costs a few
+  entities there however many elements it has. It gives up instancing: every
+  copy of a part in that level is its own triangles in memory. The default
+  ladder sets no cell; the game picks the level and the size. A cell has no
+  storey. Keep the side small against the distance the level starts at (about
+  35 m for 250 m): the pieces before it stay drawn until their cell is sure to
+  be, so a large cell draws its near pieces twice for longer. A skyline clears
+  `part_colliders` and `part_portals` before writing, or the plugin still
+  spawns every collider. ADR 0006, amendment of 2026-09-28.
 - A per-instance `Binding` with parameters becomes a material of its own at
   export (`flatten_overrides`). Distinct values are distinct bakes, so a few
   colours shared across many instances cost less than one per instance.

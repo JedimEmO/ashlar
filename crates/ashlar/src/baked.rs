@@ -72,7 +72,9 @@ pub struct BakedLevel {
     pub until: Option<f32>,
     /// Element meshes per part id, in part space, as [`MeshedBuilding::parts`].
     pub parts: BTreeMap<String, Vec<ElementMesh>>,
-    /// Merged groups in building space, as [`MeshedBuilding::groups`].
+    /// Merged groups in building space, as [`MeshedBuilding::groups`]. For a
+    /// level baked concatenated ([`LodPolicy::cell`](crate::LodPolicy::cell)),
+    /// its cells, and `parts` is empty.
     pub groups: Vec<MergedGroup>,
 }
 

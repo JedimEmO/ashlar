@@ -40,6 +40,7 @@ A test in `ashlar-bevy` holds that, because a feature added in the wrong place w
 A building starts as a `Building`, built in Rust and validated by `build()`.
 `ashlar_manifold::bake` meshes it at every level of a `LodPolicy` ladder,
 simplifying the *recipe* for each coarser level rather than decimating triangles,
+joins a level into a few batches per cell where its policy asks (a concatenated level),
 and writes a `BakedBuilding` into an `.ashlar` file.
 
 A material starts as a `MaterialGraph`, a graph of tiled fields with a PBR output.

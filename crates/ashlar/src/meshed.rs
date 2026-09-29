@@ -114,6 +114,11 @@ pub struct TriangleCollider {
 }
 
 /// One merge group, unioned and meshed once in building space.
+///
+/// Also what a concatenated level of detail is made of: one cell of it, whose
+/// triangles were copied rather than unioned (see
+/// [`MeshedBuilding::concatenated`]). Both are building-space triangles sharing
+/// a binding and a side, drawn about the centre of their bounds.
 #[derive(Clone, Debug)]
 pub struct MergedGroup {
     /// The group's id; the building's own id for the default group.

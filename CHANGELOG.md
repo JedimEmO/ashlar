@@ -12,6 +12,38 @@ been released yet, so this section is the whole story so far.
 
 ### Added
 
+- **Concatenated levels of detail** (2026-09-28). `LodPolicy::cell:
+  Option<LodCell>` (`#[serde(default)]`, so every older ladder reads and
+  draws placed pieces as before) bakes a level concatenated: every placed
+  piece of it, standalone elements and merge-group batches alike, copied into
+  building space and joined per square cell of the building's XZ plane and per
+  binding and side. `LodCell::Side(metres)` is a grid from the building's
+  origin; `LodCell::Whole` is one cell for the whole building, a skyline.
+  `MeshedBuilding::concatenated(cell)` does the joining with no kernel and
+  answers one `MergedGroup` per occupied cell (id `cell:{side}m:{i},{j}` or
+  `cell:whole`, lengthened past any declared group id or the building's own;
+  no storey, no collider; bounds of its vertices; `operands` naming every
+  placed element that went in, and every face's `FaceSource::operand`
+  renumbered into them with its origin kept, so cut faces stay cut). A piece
+  is never split: it goes to the cell its placed bounds' centre is in. Output
+  is ordered by cell, then binding and side, then walk order, so a bake is the
+  same bytes every run. `ashlar_manifold::bake` stores such a level with no
+  parts and the cells as its groups, meshing it exactly as before and joining
+  once every level is meshed, so the part reuse between levels still works
+  after a concatenated one. The file format and its version are unchanged,
+  so an `ashlar-bevy` from before this change loads such a file without an
+  error but draws every cell about the building's origin and bands it by the
+  distance to that origin; ship the two together. The file still carries
+  level zero's collision proxies and portals, and `ashlar-bevy` spawns a
+  collider entity per proxy per instance, so a skyline clears
+  `part_colliders` and `part_portals` before it is written. `LodCell::check` and `LodPolicy::check` refuse a side that is zero,
+  negative, NaN or infinite; `bake` runs the check over the whole ladder
+  before meshing, at `levels[n].cell`. `LodPolicy::simplifies` asks whether a
+  policy changes the recipe, whatever it does with the level. The cost is
+  instancing: in a concatenated level every placed copy is its own triangles,
+  so unique triangles equal drawn triangles there. `LodPolicy::ladder()` sets
+  no cell. See ADR 0006, amendment of 2026-09-28.
+
 - **Anti-tiling** (2026-09-27). `MaterialDefinition::anti_tiling:
   Option<AntiTiling>` (`stochastic`, `rotate`, `cells_per_repeat`,
   `macro_metres`, `macro_strength`, each defaulted, checked by path, and the
@@ -1447,6 +1479,30 @@ been released yet, so this section is the whole story so far.
   [ADR 0003](https://github.com/JedimEmO/ashlar/blob/main/docs/adr/0003-procedural-materials.md).
 
 ### Changed since the extraction
+
+- **Groups are drawn about the bounds of their first level** (2026-09-28).
+  `ashlar-bevy` drew every group about the centre of its level-zero bounds, so
+  a group that first appeared at a later level, which a concatenated level's
+  cells always do, was drawn about the building's origin and switched level by
+  its distance to that origin. A group is now drawn about the centre of its
+  bounds at the first level it appears in with any, and every later level
+  that names it shares that pivot. A piece whose band ends where the next
+  level draws the same elements from another origin (placed pieces handing
+  over to a concatenated level's cells, cells of one size to another) has
+  its band's end pushed out by the distance to the farthest such origin, so
+  no piece is left undrawn across the handoff; the pieces nearest the camera
+  are drawn twice for that stretch instead. Between placed levels and merge
+  groups the origins coincide and nothing moves. `LodPolicy` has a new public field, so a
+  struct literal that names every field without `..` needs `cell: None`, and
+  `LodPolicy::is_identity` is false for a policy with a cell, because its
+  level is drawn differently even when the recipe is untouched.
+
+- **A reload takes disabled pieces with it** (2026-09-29). `ashlar-bevy`
+  despawned a changed building's pieces through a query that did not see
+  entities marked `Disabled`, so a game that takes pieces out of play that
+  way (a city past its draw distance) kept the old pieces under the root
+  beside the fresh set, and drew the building twice when it brought them
+  back. The query allows disabled entities now.
 
 - **Names a consumer reads without a glossary** (2026-09-25). "Baked" now only
   ever means the content step's files, and the rest was renamed to match:

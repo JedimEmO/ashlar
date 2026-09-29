@@ -141,7 +141,8 @@ So a hundred copies of one building upload its meshes once,
 and Bevy batches every instance of a piece into one draw.
 A piece a coarser level did not change is one entity whose band runs on through that level,
 rather than two copies crossfading into each other.
-A merged group is drawn about the centre of its bounds,
+A merged group, and each cell of a concatenated level, is drawn about the centre of its bounds
+at the first level it appears in,
 so it switches level by its own distance from the camera and not by the building origin's.
 
 The library loader opens every map and strand set it names while it loads.
@@ -187,6 +188,7 @@ and every level is still a closed, correctly shaded and mapped solid.
 | `min_feature` | Elements, union members and openings thinner than this are left out |
 | `segment_scale` | Cylinders and revolves keep this share of their segments, never fewer than eight |
 | `drop_interior` | Interior elements go: liners, floors seen from inside, furniture |
+| `cell` | `None` by default. `Some(LodCell::Side(metres))` or `Some(LodCell::Whole)` bakes the level concatenated, joined into a few batches per cell (see below) |
 
 Thin is judged by the middle of a solid's three extents: how wide it looks from where it looks widest.
 That may seem strange for a sill three metres long, but twenty centimetres deep is what it is from across a street.
@@ -209,6 +211,71 @@ Measured on the showcase (triangles drawn, every instance counted):
 | Corporate block | 41,132 | 33,696 | 14,116 |
 
 Level zero is where the cost is, and it is only ever drawn within sixty metres of the camera.
+
+### Concatenated levels
+
+Simplifying a level cuts its triangles and leaves its pieces almost alone,
+because the walls, slabs and frames a kit is made of are exactly what survives.
+A city's far level can be thousands of entities per building,
+and past a few thousand in band it is the entities, not the triangles, that cost the frame.
+
+A policy with a `cell` bakes its level *concatenated*.
+The level is simplified and meshed as usual,
+then every placed piece is copied into building space and joined,
+per square cell of the building's plan and per material binding,
+into one batch.
+The level then costs entities by the area it covers, not by what stands in it:
+
+```rust
+use ashlar::{LodCell, LodPolicy};
+
+let mut ladder = LodPolicy::ladder();
+// The far level as one batch per binding for every 80 m of the building.
+ladder[2].cell = Some(LodCell::Side(80.0));
+// Or the whole building as one cell, a skyline:
+// ladder[2].cell = Some(LodCell::Whole);
+```
+
+In RON, `cell: Some(Side(80.0))` or `cell: Some(Whole)`;
+a ladder written without the field is read as `None` and draws placed pieces as it always did.
+A side that is zero, negative, NaN or infinite is refused by `bake` before it meshes anything.
+
+A piece is never split: it belongs to the cell its centre falls in.
+Each cell is drawn about the centre of its bounds, so its band is measured to the cell,
+and two levels concatenated at the same cell size draw each cell about the same point.
+A cell has no storey, so a storey cut does not reach into a concatenated level.
+
+**The handoff overlaps.** A placed piece's band is measured to its instance and its cell's to the cell's centre,
+so on their own the two would leave a piece on the far side of its cell drawn by neither for a few metres.
+`AshlarPlugin` therefore keeps each piece drawn until its cell is sure to be:
+the piece's band runs on by its distance to the cell's centre.
+Across that extra stretch both draw, the same surface twice, never nothing.
+Keep the cell small against the distance its level starts at:
+a half-diagonal under a tenth of that distance (a side of about 35 m for a level from 250 m)
+overlaps no more than the crossfade already does.
+A skyline, one cell for a whole building, is best drawn on its own rather than handed over to from the pieces.
+
+**A skyline still carries its colliders.** `bake` puts level zero's collision proxies and portals in every file,
+and `AshlarPlugin` spawns an `AshlarCollider` entity per proxy per instance whatever the levels are.
+For a file meant to be a few entities, clear them before writing it:
+
+```rust
+let whole = LodPolicy { cell: Some(LodCell::Whole), ..LodPolicy::default() };
+let mut skyline = ashlar_manifold::bake(&city, &[whole], &mesher)?;
+skyline.part_colliders.clear();
+skyline.part_portals.clear();
+let bytes = skyline.write()?;
+```
+
+**What it costs is instancing.** A placed piece shares its part's mesh with every other copy of the part;
+a concatenated batch is unique geometry.
+So in a concatenated level every triangle drawn is a triangle stored:
+in the file, in the upload, and in GPU memory, at about 48 bytes a vertex.
+A far level of a few hundred thousand triangles across a city is tens of megabytes where the placed level shared most of it.
+That is the right trade for a far level, where the triangles are few and the entities are what costs,
+and the wrong one for a near level of a repeated kit.
+`LodPolicy::ladder()` sets no cell: where to spend the memory is yours to decide.
+ADR 0006's amendment of 2026-09-28 has the design.
 
 `AshlarPlugin::crossfade` is the fraction of a boundary's distance two levels blend over,
 a tenth by default.

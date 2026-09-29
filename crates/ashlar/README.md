@@ -85,6 +85,10 @@ The levels come from the recipe itself rather than from decimating triangles.
 `LodPolicy` says what to leave out at a distance:
 elements and cutters under a size, segments round a cylinder, the interior side.
 `LodPolicy::ladder()` is a three-level default we tune per game.
+A policy with a `cell` bakes its level concatenated instead of as placed pieces:
+`MeshedBuilding::concatenated` joins the level into one batch per cell of the plan
+and per material binding, with no kernel, so a far level costs a renderer a few
+entities per cell and gives up instancing to do it.
 `ashlar_manifold::bake` is what evaluates the ladder;
 [ADR 0006](https://github.com/JedimEmO/ashlar/blob/main/docs/adr/0006-baked-buildings-and-lod.md) has the design and the numbers.
 

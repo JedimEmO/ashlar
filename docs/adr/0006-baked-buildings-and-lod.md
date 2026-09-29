@@ -111,7 +111,9 @@ each level's pieces with their band.
 
 Two details keep the bands honest. The distance is Bevy's, camera to the
 piece's origin, and a merged group's mesh is in building space, so it is drawn
-about the centre of its level-zero bounds at every level; otherwise a group a
+about the centre of its bounds at the first level it appears in (level zero
+for a declared group; see the amendment of 2026-09-28 for the cells of a
+concatenated level); otherwise a group a
 block long would switch level by the camera's distance to the building origin.
 We did not use `VisibilityRange::use_aabb` for this, because Bevy documents it
 as breaking the crossfade unless every level has the same bounds. And a piece
@@ -158,3 +160,149 @@ Measured the same way as the table above:
 | corporate block | 41,132 | 33,696 | 14,116 |
 
 The corporate kit now coarsens too: its fins, mullions, sills and rails go.
+
+## Amendment, 2026-09-28: concatenated levels
+
+A level simplifies triangles and leaves the number of pieces almost alone. The
+game this library grew in draws a city of 32 baked buildings, and their
+coarsest levels, from 250 m to any distance, are still 7,272 placed pieces
+between them (the game's own count over its baked files, 2026-09-28, against
+15,072 at level zero): the kits' walls, slabs and frames survive
+`min_feature` by design, and each is an entity. The game measured a frame's
+CPU cost there scaling with the entities in band, about half a millisecond
+per thousand on the render thread. The far level was cheap in triangles and
+expensive in everything else.
+
+### Decision
+
+`LodPolicy` gains `cell: Option<LodCell>`, defaulted to `None`, so every
+ladder written before it reads unchanged and draws placed pieces as it did. A
+level whose policy has a cell is baked *concatenated*: `bake` meshes it
+exactly as before, then `MeshedBuilding::concatenated` copies every piece of
+the level (standalone elements and merge-group batches alike) into building
+space by its pose and joins the triangles per square cell of the building's
+XZ plane and per binding and side. The level is stored with no parts and one
+`MergedGroup` per occupied cell. `LodCell::Side(metres)` is a grid from the
+building's origin; `LodCell::Whole` is one cell for the building, which makes
+a whole city a few tens of entities: a skyline file.
+
+It is not a merge group (ADR 0005). A merge group is a boolean union through
+the kernel, declared in the recipe, and exists so damage has a unit to
+re-mesh. Concatenation copies vertices, needs no kernel, and belongs to a level
+of detail. It reuses the merge group's output types because they already say
+what a concatenated batch is: building-space triangles sharing a binding and a
+side, drawn about the centre of their bounds. So the file format and its
+version are unchanged, and a reader from before this amendment reads a
+concatenated level as a level of groups without an error. It does not draw it
+well: an `ashlar-bevy` from before this amendment took group pivots from level
+zero alone, where no cell appears, so it draws every cell about the building's
+origin and switches it by the camera's distance to that origin, and it has
+none of the handoff below. A game that bakes a concatenated level ships the
+`ashlar-bevy` that came with it.
+
+The details that make it safe to use:
+
+- **A piece is never split.** It belongs to the cell its placed bounds'
+  centre falls in, `floor(x / side)` and `floor(z / side)`, so a wall across a
+  cell line stays whole in one cell. A cell's bounds may therefore overhang
+  its square.
+- **Nothing is lost.** Positions are placed, normals turned, UVs and winding
+  kept, and no weld runs, so every output triangle is one input triangle. Each
+  face's `FaceSource::operand` is renumbered into the new group's `operands`,
+  which name the instance and element it came from, and its origin is carried,
+  so a cut face is still cut. `ashlar-bevy` marks cut faces per face from
+  `sources` for element pieces and group batches alike (the per-piece
+  `is_cut` is identity, not shading), so a concatenated level shades its cut
+  faces as the placed pieces did.
+- **Stable ids.** A cell's id is `cell:{side}m:{i},{j}` or `cell:whole`,
+  lengthened if it would equal a declared merge group's id or the building's.
+  Two levels concatenated at one side length share ids; different side lengths
+  do not.
+- **Deterministic bytes.** Groups are ordered by cell, batches by binding and
+  side, and pieces appended in the order `MeshedBuilding::pieces` yields them.
+- **Reuse survives.** `bake` keeps every level as placed pieces while it
+  meshes, and joins at the end, so a level after a concatenated one still
+  reuses the parts it did not change. A policy with a cell is not
+  `is_identity()` (its level is drawn differently), but it may still not
+  `simplifies()`, and level zero takes the authored meshes whenever it does not.
+- **A bad cell is refused.** `LodPolicy::check`, which `bake` runs over the
+  ladder before meshing anything, refuses a side that is zero, negative, NaN
+  or infinite, at `levels[n].cell`. The whole building has one spelling.
+- **Bands measure to the cell.** `ashlar-bevy` now draws a group about the
+  centre of its bounds at the *first* level it appears in, not only level zero.
+  Before, a group that first appeared at a later level was drawn about the
+  building's origin, and its band was measured to that origin. Two levels
+  joined at one cell size share each cell's pivot, so their crossfade is
+  between two views of one thing in one place, and a batch the coarser level
+  left unchanged is one entity whose band runs on.
+- **No hole at a handoff.** Bevy measures each band to its own entity's
+  origin: a placed piece's to its instance, a cell's to its centre. Handing
+  one to the other at 250 m with nothing more, a piece on the far side of its
+  cell leaves its band before the cell enters its own, and for those metres
+  nothing draws it; one on the near side is drawn by both. So `ashlar-bevy`
+  pushes the end of every band that hands over at a boundary out by the
+  distance from that piece's origin to the farthest origin of the pieces that
+  draw the same placed elements at the next level (found through the cells'
+  and groups' `operands`). By the triangle inequality the camera is then
+  never past the one band and short of the other, and across a crossfade the
+  next level's dither is always at least as far in as this one's is out. The
+  same rule covers a cell handing over to cells of another size, a piece whose
+  simplified centre crosses a cell line, and a concatenated level followed by
+  a placed one. Where the two origins are one point, as an instance or a
+  merge group's pivot is at every level, the push is zero and nothing changed.
+  A test in `ashlar-bevy` sweeps cameras past a row of walls under four
+  ladders and asserts, with Bevy's own cull and dither rule, that every wall
+  is wholly drawn from everywhere.
+
+A cell's group has no storey, because a cell spans storeys: a game that hides
+storeys by `AshlarPiece::storey` cannot do so in a concatenated level. It has
+no collider, because collision is level zero's at every level. That does not
+make collision free: `bake` carries level zero's collision proxies and portals
+into every file, a skyline too, and `ashlar-bevy` spawns one `AshlarCollider`
+entity per proxy per instance and puts every room and portal in
+`AshlarSpaces`, whatever the levels are. A skyline meant to be a few tens of
+entities is baked from a recipe without them, or has
+`BakedBuilding::part_colliders` and `part_portals` cleared before it is
+written; the rooms are the recipe's and cost no entities.
+
+### What it costs
+
+**Instancing, in that level.** A placed piece shares its part's mesh with
+every other placement of the part; a concatenated batch is unique geometry.
+So in a concatenated level *unique triangles equal drawn triangles*: the level
+stores, uploads and keeps in GPU memory one copy of every triangle it draws.
+A building that places one window a thousand times stores the window once in
+a placed level and a thousand times in a concatenated one.
+`BakedBuilding::triangles()`, which counts unique triangles, counts every
+placed copy in such a level.
+
+Put in bytes: `ashlar-bevy` uploads a position, a normal, a UV and a tangent
+per vertex, 48 bytes, plus 4 per index (and 8 more per vertex for a mesh with
+cut faces); the file stores 32 bytes per vertex and 20 per triangle,
+indices and face source. A far
+level of a few hundred thousand triangles is tens of megabytes of vertex
+memory for a city, where the placed level shared most of it.
+
+**The handoff is by cell, and it overlaps.** A cell switches level as a
+whole, at its own centre's distance, and the handoff above keeps a placed
+piece drawn until its cell is sure to be: its band runs on by its distance
+to the cell's centre. Across that extra band both are drawn, the same
+surface twice under the same material, which costs draws and shows nothing
+where the level left the piece unchanged, and shows the finer piece where it
+did not. A piece at the corner of a 160 m cell stands over a hundred metres
+from its cell's centre, so it is drawn twice for over a hundred metres of
+approach. Pick a side that is small against the distance the level starts
+at: with the default crossfade of a tenth, a cell whose half-diagonal is
+under a tenth of that distance (about 35 m of side at 250 m) overlaps by no
+more than the crossfade margin already does.
+
+**The choice is per level.** It is the right trade for a far level, where the
+triangles are few and the pieces are what costs, and the wrong one for a near
+level of a repeated kit, where instancing is what makes the triangles
+affordable. The game's census of that city's far level (2026-09-28, its own
+tool over its baked files, not measured here) found 45 distinct bindings, and
+851 batches at 80 m cells or 350 at 160 m, against 7,272 placed pieces. It
+counted cells in the settlement's frame, shared between buildings; `bake`
+concatenates each building in its own frame from its own origin, so a city
+baked building by building has at least that many.
+`LodPolicy::ladder()` sets no cell; a game chooses where it wants one.

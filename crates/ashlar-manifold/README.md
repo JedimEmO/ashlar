@@ -84,6 +84,9 @@ fn ship(building: &Building) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
 Level zero is exactly what `mesh_building` makes, colliders and portals included.
 Each later level meshes the recipe as the policy simplifies it,
 and a part that did not change is not meshed again.
+A level whose policy has a `cell` is then joined into one batch per cell and
+binding (`MeshedBuilding::concatenated`) and stored as groups with no parts;
+the levels after it still reuse what did not change.
 
 `MeshedBuilding`, `ElementMesh`, `ElementCollider` and the `Piece` the walk
 yields are `ashlar`'s types, not this crate's: none of them names a kernel type,

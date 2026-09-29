@@ -11,6 +11,25 @@
 //! every level is a closed, correctly shaded and correctly mapped solid, and a
 //! level's texture lines up with the next one's. See ADR 0006.
 //!
+//! # Concatenated levels
+//!
+//! A coarse level simplifies triangles and leaves the number of pieces almost
+//! alone: a city of kits is thousands of placed elements at any distance, and a
+//! renderer pays per piece. A policy with a [`cell`](LodPolicy::cell) bakes its
+//! level *concatenated*: every placed piece of that level is copied into
+//! building space and joined, per square cell of the building's ground plane
+//! and per material binding, into one batch (see
+//! [`MeshedBuilding::concatenated`](crate::MeshedBuilding::concatenated)). The
+//! level then costs pieces by the area it covers, not by what stands in it, and
+//! [`LodCell::Whole`] makes the whole building one cell: a skyline.
+//!
+//! The price is instancing. A concatenated batch is unique geometry, so in that
+//! level every copy of a part is its own triangles in memory: the level's unique
+//! triangles equal its drawn triangles. A level of a building that places one
+//! window a thousand times stores a thousand windows. That is the trade to make
+//! for a far level, where the triangles are few and the pieces are what costs,
+//! and the wrong one for a near level of a repeated kit.
+//!
 //! ```
 //! use ashlar::{Element, Geometry, LodPolicy, Part, Pose};
 //! let wall = Part::builder("example:wall")
@@ -32,7 +51,62 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Building, Element, Geometry, Part, Shape, Side, ValidationError};
+use crate::{Building, Element, Geometry, Part, Shape, Side, ValidationError, require};
+
+/// How a concatenated level divides the building into batches: see
+/// [`LodPolicy::cell`].
+///
+/// An enum rather than a side length that admits infinity, because "the whole
+/// building" is a decision and not a very large number, and because RON, JSON
+/// and a hand-edited ladder all agree on how to write a variant name.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum LodCell {
+    /// Square cells of this side, in metres, on the building's XZ plane, from
+    /// the building's origin. Cell `(i, j)` holds every piece whose placed
+    /// bounds' centre has `floor(x / side) == i` and `floor(z / side) == j`.
+    Side(f64),
+    /// One cell for the whole building, however large: the building is one
+    /// batch per binding and side.
+    Whole,
+}
+
+impl LodCell {
+    /// Refuse a side that is not a positive, finite number of metres.
+    ///
+    /// Infinity is refused along with zero, negative sides and NaN, so that the
+    /// whole building has one spelling, [`LodCell::Whole`], and one cell id.
+    ///
+    /// # Errors
+    ///
+    /// A [`ValidationError`] at `path` naming the side.
+    pub fn check(&self, path: &str) -> Result<(), ValidationError> {
+        match *self {
+            Self::Side(side) => require(
+                side.is_finite() && side > 0.0,
+                path,
+                &format!(
+                    "a concatenation cell side must be a positive number of metres, not {side}; \
+                     for one cell over the whole building use LodCell::Whole"
+                ),
+            ),
+            Self::Whole => Ok(()),
+        }
+    }
+
+    /// The cell a point on the building's plan falls in. The whole building is
+    /// cell `(0, 0)`.
+    #[must_use]
+    pub fn of(&self, x: f64, z: f64) -> (i64, i64) {
+        match *self {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "a cell index of a building far smaller than 2^63 cells; `as` saturates"
+            )]
+            Self::Side(side) => ((x / side).floor() as i64, (z / side).floor() as i64),
+            Self::Whole => (0, 0),
+        }
+    }
+}
 
 /// How one level of detail simplifies a building, and where it takes over.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -64,6 +138,28 @@ pub struct LodPolicy {
     /// is seen from the distance a coarse level draws at.
     #[serde(default)]
     pub drop_interior: bool,
+    /// Bake this level concatenated: every placed piece copied into building
+    /// space and joined into one batch per cell, binding and side, so the
+    /// level draws as a handful of pieces however many elements stand in it.
+    /// `None`, the default, draws the level as placed pieces that share their
+    /// part's meshes. See
+    /// [`MeshedBuilding::concatenated`](crate::MeshedBuilding::concatenated)
+    /// for how pieces are joined.
+    ///
+    /// The price is instancing: a joined batch is unique geometry, so in that
+    /// level every placed copy of a part is its own triangles in the file and
+    /// in GPU memory, and the level's unique triangles equal its drawn ones.
+    /// The right trade for a far level, where the triangles are few and the
+    /// pieces are what costs; the wrong one for a near level of a repeated kit.
+    /// A cell's batches carry no storey. The file still carries level zero's
+    /// collision proxies and portals, which a renderer may spawn whatever the
+    /// levels are; a skyline clears them on the baked building before writing
+    /// it. See ADR 0006, amendment of 2026-09-28.
+    ///
+    /// Concatenation happens after simplification, so a policy may do both:
+    /// a coarse level with a cell is simplified first and then joined.
+    #[serde(default)]
+    pub cell: Option<LodCell>,
 }
 
 /// The fewest segments a simplified cylinder or revolve keeps round a turn.
@@ -84,6 +180,7 @@ impl Default for LodPolicy {
             min_feature: 0.0,
             segment_scale: 1.0,
             drop_interior: false,
+            cell: None,
         }
     }
 }
@@ -98,10 +195,39 @@ impl LodPolicy {
         }
     }
 
-    /// Whether this policy changes nothing.
+    /// Whether this policy changes nothing: it simplifies nothing and draws
+    /// the level as placed pieces. A policy with a [`cell`](Self::cell) is not
+    /// the identity even when it simplifies nothing, because its level is drawn
+    /// differently; [`simplifies`](Self::simplifies) asks about the recipe
+    /// alone.
     #[must_use]
     pub fn is_identity(&self) -> bool {
-        self.min_feature <= 0.0 && self.segment_scale >= 1.0 && !self.drop_interior
+        !self.simplifies() && self.cell.is_none()
+    }
+
+    /// Whether this policy leaves anything of the recipe out or coarsens it,
+    /// whatever it does with what is left.
+    ///
+    /// Written as "not plainly the identity" so that a NaN in either number
+    /// counts as simplifying: [`Building::simplified`] runs a NaN scale down to
+    /// the fewest segments, and a level zero that trusted this answer to skip
+    /// simplifying would disagree with every later level of the same policy.
+    #[must_use]
+    pub fn simplifies(&self) -> bool {
+        !(self.min_feature <= 0.0 && self.segment_scale >= 1.0 && !self.drop_interior)
+    }
+
+    /// Refuse what a content step must not bake: a concatenation cell whose
+    /// side is not a positive, finite number of metres (see [`LodCell::check`]).
+    ///
+    /// # Errors
+    ///
+    /// A [`ValidationError`] at `{path}.cell`.
+    pub fn check(&self, path: &str) -> Result<(), ValidationError> {
+        match &self.cell {
+            Some(cell) => cell.check(&format!("{path}.cell")),
+            None => Ok(()),
+        }
     }
 
     /// A default ladder of three levels, for buildings at the scale of the
@@ -128,12 +254,14 @@ impl LodPolicy {
                 min_feature: 0.35,
                 segment_scale: 0.5,
                 drop_interior: true,
+                cell: None,
             },
             Self {
                 until: None,
                 min_feature: 1.5,
                 segment_scale: 0.25,
                 drop_interior: true,
+                cell: None,
             },
         ]
     }

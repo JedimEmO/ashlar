@@ -450,6 +450,44 @@ fn a_changed_building_is_spawned_again() {
 }
 
 #[test]
+fn a_changed_building_takes_its_disabled_pieces_with_it() {
+    use bevy::ecs::entity_disabling::Disabled;
+    let root = fixture();
+    let mut app = app(root.path());
+    let one = spawn(
+        &mut app,
+        "buildings/row.ashlar",
+        "materials/library.materials.ron",
+    );
+    settle(&mut app, &[one]);
+    // A game takes every piece out of play, as one does for a building past
+    // its draw distance.
+    let world = app.world_mut();
+    let mut pieces = world.query_filtered::<Entity, With<AshlarPiece>>();
+    let out: Vec<Entity> = pieces.iter(world).collect();
+    assert!(!out.is_empty());
+    for piece in &out {
+        world.entity_mut(*piece).insert(Disabled);
+    }
+    let id = world.get::<AshlarBuilding>(one).unwrap().building.id();
+    {
+        let mut buildings = world.resource_mut::<Assets<ashlar_bevy::baked::BakedBuildingAsset>>();
+        let mut asset = buildings.get_mut(id).unwrap();
+        asset.0.levels.truncate(1);
+        asset.0.levels[0].until = None;
+    }
+    app.update();
+    settle(&mut app, &[one]);
+    let world = app.world_mut();
+    for piece in out {
+        assert!(
+            world.get_entity(piece).is_err(),
+            "a disabled piece of the old building is still in the world"
+        );
+    }
+}
+
+#[test]
 fn a_merged_group_is_drawn_about_the_centre_of_its_bounds() {
     // A level switches on the distance to the piece's origin. A merged group's
     // mesh is in building space, so drawn from the building origin a long row
@@ -512,6 +550,331 @@ fn a_merged_group_is_drawn_about_the_centre_of_its_bounds() {
         );
     }
     assert!(groups > 0, "the row drew as a merged group");
+}
+
+/// A row of eight bays, 32 m long. Level 0 as placed pieces to 50 m; level 1
+/// joined into 8 m cells to 200 m; level 2 without the lamps, joined at the
+/// same size, beyond.
+fn joined_row() -> BakedBuilding {
+    use ashlar::{LodCell, LodPolicy};
+    let mut recipe = building().into_recipe();
+    for index in 2..8 {
+        recipe.instances.push(
+            Instance::new(format!("i{index}"), "test:bay").placed(Pose::at([
+                4.0 * f64::from(index),
+                0.0,
+                0.0,
+            ])),
+        );
+    }
+    let row = recipe.build().unwrap();
+    let cells = Some(LodCell::Side(8.0));
+    let ladder = [
+        LodPolicy::full(Some(50.0)),
+        LodPolicy {
+            until: Some(200.0),
+            cell: cells,
+            ..LodPolicy::default()
+        },
+        LodPolicy {
+            until: None,
+            min_feature: 0.5,
+            cell: cells,
+            ..LodPolicy::default()
+        },
+    ];
+    ashlar_manifold::bake(&row, &ladder, &ManifoldMesher::default()).unwrap()
+}
+
+#[test]
+fn a_concatenated_level_spawns_one_entity_per_batch_at_its_cell() {
+    let baked = joined_row();
+    assert!(baked.levels[1].parts.is_empty() && baked.levels[2].parts.is_empty());
+    let batches = |level: usize| -> usize {
+        baked.levels[level]
+            .groups
+            .iter()
+            .map(|group| group.batches.len())
+            .sum()
+    };
+    // Each cell's pivot: the centre of its bounds at level 1, where it first
+    // appears. Level 2 names the same cells and is drawn about the same points,
+    // though without the lamps its bounds are not the same.
+    let pivots: BTreeMap<String, Vec3> = baked.levels[1]
+        .groups
+        .iter()
+        .map(|group| {
+            let [low, high] = group.bounds.unwrap();
+            (group.id.clone(), ((low + high) * 0.5).as_vec3())
+        })
+        .collect();
+    assert!(pivots.len() >= 4, "{pivots:?}");
+    assert!(
+        baked.levels[2]
+            .groups
+            .iter()
+            .all(|group| pivots.contains_key(&group.id))
+    );
+
+    let root = fixture();
+    write(
+        root.path(),
+        "buildings/joined.ashlar",
+        &baked.write().unwrap(),
+    );
+    let mut app = app(root.path());
+    let one = spawn(
+        &mut app,
+        "buildings/joined.ashlar",
+        "materials/library.materials.ron",
+    );
+    settle(&mut app, &[one]);
+    assert!(!app.world().entity(one).contains::<AshlarFailed>());
+    let world = app.world_mut();
+    let mut pieces = world.query::<(&AshlarPiece, &Transform, &VisibilityRange)>();
+    let (mut first, mut through) = (0, 0);
+    for (piece, transform, range) in pieces.iter(world) {
+        if piece.level == 0 {
+            // A placed piece hands over to the cell that holds it, whose band
+            // is measured to the cell's centre, so its own band runs on by its
+            // distance to that centre: never past one band and short of the
+            // other.
+            let (instance, element) = piece.label.split_once('/').unwrap();
+            let cell = baked.levels[1]
+                .groups
+                .iter()
+                .find(|group| {
+                    group
+                        .operands
+                        .iter()
+                        .any(|o| o.instance == instance && o.element == element)
+                })
+                .unwrap();
+            let reach = transform.translation.distance(pivots[&cell.id]);
+            assert!(reach > 0.0, "{}", piece.label);
+            assert_eq!(
+                range.end_margin,
+                50.0 + reach..55.0 + reach,
+                "{}",
+                piece.label
+            );
+            continue;
+        }
+        assert_eq!(piece.level, 1, "level 2 changed nothing but the lamps");
+        let (group, _) = piece.label.rsplit_once('/').unwrap();
+        let pivot = pivots[group];
+        assert!(
+            transform.translation.distance(pivot) < 1e-4,
+            "{} is drawn from {} rather than {pivot}",
+            piece.label,
+            transform.translation
+        );
+        assert_eq!(range.start_margin, 50.0..55.0, "{}", piece.label);
+        first += 1;
+        if range.end_margin.start == f32::MAX {
+            through += 1;
+        } else {
+            assert_eq!(range.end_margin, 200.0..220.0, "{}", piece.label);
+        }
+    }
+    assert_eq!(
+        first,
+        batches(1),
+        "one entity per batch of the joined level"
+    );
+    assert_eq!(
+        through,
+        batches(2),
+        "a batch the next joined level left unchanged is the same entity"
+    );
+    assert!(through < first, "the lamps stop at 200 m");
+}
+
+/// A row of `bays` walls 4 m wide, side by side along x, and nothing else:
+/// every level draws every wall, so a gap in a handoff between levels shows.
+fn wall_row(bays: u32, ladder: &[ashlar::LodPolicy]) -> BakedBuilding {
+    let panel = Part::builder("test:panel")
+        .element(Element::new(
+            "wall",
+            Geometry::cuboid([4.0, 3.0, 0.3]),
+            "wall",
+        ))
+        .build()
+        .unwrap();
+    let mut row = Building::builder("test:walls")
+        .part(panel)
+        .material("wall", "test:plaster");
+    for index in 0..bays {
+        row = row.instance(
+            Instance::new(format!("i{index}"), "test:panel").placed(Pose::at([
+                4.0 * f64::from(index),
+                0.0,
+                0.0,
+            ])),
+        );
+    }
+    ashlar_manifold::bake(&row.build().unwrap(), ladder, &ManifoldMesher::default()).unwrap()
+}
+
+/// The pixels of a 4x4 tile that a piece with `range` draws from `distance`,
+/// one bit per pixel, as Bevy 0.19.1 decides: culled outside the range on the
+/// CPU (`VisibilityRange::is_visible_at_all`), and inside a margin dithered by
+/// the level `get_visibility_range_dither_level` computes and
+/// `visibility_range_dither` discards by. The tile's thresholds are 0 to 15
+/// once each, so a bit per threshold is a bit per pixel.
+fn drawn(range: &VisibilityRange, distance: f32) -> u16 {
+    if !range.is_visible_at_all(distance) {
+        return 0;
+    }
+    if range.is_abrupt() {
+        return u16::MAX;
+    }
+    let (offset, margin) = if distance >= range.end_margin.start {
+        (0, &range.end_margin)
+    } else {
+        (-16, &range.start_margin)
+    };
+    let step = if margin.end > margin.start {
+        #[expect(clippy::cast_possible_truncation, reason = "clamped to 0..=16")]
+        let step = ((distance - margin.start) / (margin.end - margin.start) * 16.0)
+            .round()
+            .clamp(0.0, 16.0) as i32;
+        step
+    } else if distance >= margin.end {
+        16
+    } else {
+        0
+    };
+    let level = offset + step;
+    (0..16_i32)
+        .filter(|threshold| match level {
+            0 => true,
+            level if level <= -16 || level >= 16 => false,
+            level if level > 0 => level + threshold < 16,
+            level => 1 + level + threshold > 0,
+        })
+        .fold(0, |mask, threshold| mask | 1 << threshold)
+}
+
+/// Every place along three sight lines where some wall of `baked`, spawned
+/// by the plugin, is not wholly drawn: no level's piece covers every pixel of
+/// it. `cut` applies the abrupt bands a WebGL2 device gets.
+fn holes(app: &mut App, baked: &BakedBuilding, bays: u32, cut: bool) -> Vec<String> {
+    let world = app.world_mut();
+    let mut query = world.query::<(&AshlarPiece, &Transform, &VisibilityRange)>();
+    let spawned: Vec<(AshlarPiece, Vec3, VisibilityRange)> = query
+        .iter(world)
+        .map(|(piece, transform, range)| {
+            let range = if cut {
+                ashlar_bevy::baked::abrupt(range)
+            } else {
+                range.clone()
+            };
+            (piece.clone(), transform.translation, range)
+        })
+        .collect();
+    // What each spawned piece draws: its own element, or every operand of
+    // the group or cell it is a batch of.
+    let draws = |piece: &AshlarPiece, wall: &str| -> bool {
+        if piece.label == format!("{wall}/wall") {
+            return true;
+        }
+        let Some((group, _)) = piece.label.rsplit_once('/') else {
+            return false;
+        };
+        baked.levels[piece.level]
+            .groups
+            .iter()
+            .filter(|found| found.id == group)
+            .flat_map(|found| &found.operands)
+            .any(|operand| operand.instance == wall && operand.element == "wall")
+    };
+    let mut holes = Vec::new();
+    for step in 1..1600_u16 {
+        let far = f32::from(step) * 0.5;
+        for camera in [
+            Vec3::new(-far, 1.5, 0.15),
+            Vec3::new(40.0, 1.5, far),
+            Vec3::new(-far, far * 0.3, -far),
+        ] {
+            for bay in 0..bays {
+                let wall = format!("i{bay}");
+                let covered = spawned
+                    .iter()
+                    .filter(|(piece, _, _)| draws(piece, &wall))
+                    .fold(0, |mask, (_, at, range)| {
+                        mask | drawn(range, camera.distance(*at))
+                    });
+                if covered != u16::MAX {
+                    holes.push(format!("{wall} from {camera}: {covered:016b}"));
+                }
+            }
+        }
+    }
+    holes
+}
+
+#[test]
+fn no_wall_goes_undrawn_across_a_handoff_to_or_from_a_concatenated_level() {
+    use ashlar::{LodCell, LodPolicy};
+    let bays = 20;
+    let far_cells = {
+        let mut ladder = LodPolicy::ladder();
+        ladder[2].cell = Some(LodCell::Side(80.0));
+        ladder
+    };
+    let joined = |until, cell| LodPolicy {
+        until,
+        cell: Some(cell),
+        ..LodPolicy::default()
+    };
+    let ladders = [
+        ("placed pieces to 80 m cells", far_cells),
+        (
+            "16 m cells to the whole building",
+            vec![
+                LodPolicy::full(Some(60.0)),
+                joined(Some(250.0), LodCell::Side(16.0)),
+                joined(None, LodCell::Whole),
+            ],
+        ),
+        (
+            "the whole building to placed pieces",
+            vec![
+                LodPolicy::full(Some(60.0)),
+                joined(Some(250.0), LodCell::Whole),
+                LodPolicy::ladder()[2],
+            ],
+        ),
+        ("placed pieces throughout", LodPolicy::ladder()),
+    ];
+    for (name, ladder) in ladders {
+        let baked = wall_row(bays, &ladder);
+        let root = fixture();
+        write(
+            root.path(),
+            "buildings/walls.ashlar",
+            &baked.write().unwrap(),
+        );
+        let mut app = app(root.path());
+        let one = spawn(
+            &mut app,
+            "buildings/walls.ashlar",
+            "materials/library.materials.ron",
+        );
+        settle(&mut app, &[one]);
+        assert!(!app.world().entity(one).contains::<AshlarFailed>());
+        for cut in [false, true] {
+            let holes = holes(&mut app, &baked, bays, cut);
+            assert!(
+                holes.is_empty(),
+                "{name}, {}: {} holes, first {:?}",
+                if cut { "abrupt" } else { "crossfading" },
+                holes.len(),
+                &holes[..holes.len().min(4)]
+            );
+        }
+    }
 }
 
 #[test]

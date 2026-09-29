@@ -175,6 +175,98 @@ fn the_default_ladder_widens_and_ends_open() {
         (policy.segment_scale - 1.0).abs() < f64::EPSILON,
         "a missing scale is one"
     );
+    assert!(
+        ladder.iter().all(|policy| policy.cell.is_none()),
+        "the default ladder draws placed pieces at every level"
+    );
+}
+
+#[test]
+fn a_cell_round_trips_through_ron_and_an_old_ladder_still_reads() {
+    use ashlar::LodCell;
+    for cell in [Some(LodCell::Side(80.0)), Some(LodCell::Whole), None] {
+        let policy = LodPolicy {
+            until: Some(400.0),
+            cell,
+            ..LodPolicy::ladder()[2]
+        };
+        let text = ron::to_string(&policy).unwrap();
+        let back: LodPolicy = ron::from_str(&text).unwrap();
+        assert_eq!(back, policy, "{text}");
+    }
+    let written: Vec<LodPolicy> = ron::from_str(
+        "[(until: Some(250.0), min_feature: 1.5, cell: Some(Side(160.0))), (cell: Some(Whole))]",
+    )
+    .unwrap();
+    assert_eq!(written[0].cell, Some(LodCell::Side(160.0)));
+    assert_eq!(written[1].cell, Some(LodCell::Whole));
+
+    // A ladder written before the field existed reads, and draws placed pieces.
+    let old: Vec<LodPolicy> = ron::from_str(
+        "[(until: Some(60.0)), \
+          (until: Some(250.0), min_feature: 0.35, segment_scale: 0.5, drop_interior: true), \
+          (until: None, min_feature: 1.5, segment_scale: 0.25, drop_interior: true)]",
+    )
+    .unwrap();
+    assert_eq!(old, LodPolicy::ladder());
+    assert!(ron::from_str::<LodPolicy>("(cells: Some(Whole))").is_err());
+}
+
+#[test]
+fn a_cell_that_is_not_a_positive_length_is_refused_with_its_path() {
+    use ashlar::LodCell;
+    for side in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        let policy = LodPolicy {
+            cell: Some(LodCell::Side(side)),
+            ..LodPolicy::default()
+        };
+        let error = policy.check("levels[2]").unwrap_err();
+        assert_eq!(error.path, "levels[2].cell");
+        assert!(
+            error.reason.contains("positive number of metres"),
+            "{error}"
+        );
+    }
+    // NaN as RON spells it parses, and is refused by the check, not the parser.
+    let nan: LodPolicy = ron::from_str("(cell: Some(Side(NaN)))").unwrap();
+    assert!(nan.check("levels[0]").is_err());
+    for fine in [None, Some(LodCell::Side(0.25)), Some(LodCell::Whole)] {
+        let policy = LodPolicy {
+            cell: fine,
+            ..LodPolicy::default()
+        };
+        assert!(policy.check("levels[0]").is_ok());
+    }
+}
+
+#[test]
+fn a_cell_is_not_the_identity_and_simplifies_nothing() {
+    use ashlar::LodCell;
+    let joined = LodPolicy {
+        cell: Some(LodCell::Whole),
+        ..LodPolicy::default()
+    };
+    assert!(!joined.is_identity(), "the level is drawn differently");
+    assert!(!joined.simplifies(), "but the recipe is the recipe");
+    assert!(LodPolicy::default().is_identity());
+    assert!(far(0.3).simplifies());
+    // A NaN simplifies, as it always did, because `simplified` treats a NaN
+    // scale as the fewest segments and level zero must agree with it.
+    for odd in [
+        LodPolicy {
+            segment_scale: f64::NAN,
+            ..LodPolicy::default()
+        },
+        LodPolicy {
+            min_feature: f64::NAN,
+            ..LodPolicy::default()
+        },
+    ] {
+        assert!(odd.simplifies(), "{odd:?}");
+        assert!(!odd.is_identity(), "{odd:?}");
+    }
+    // A cell leaves the recipe alone.
+    assert_eq!(house().simplified(&joined).unwrap(), house());
 }
 
 #[test]

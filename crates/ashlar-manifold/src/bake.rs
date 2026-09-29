@@ -4,13 +4,15 @@
 //! [`BakedBuilding::write`]; the game then reads the file with no kernel
 //! linked. Level zero is the building as a [`mesh_building`] call makes it,
 //! with its collision proxies and portals; every later level is the building
-//! simplified by that level's [`LodPolicy`] and meshed the same way. See
-//! ADR 0006.
+//! simplified by that level's [`LodPolicy`] and meshed the same way. A level
+//! whose policy has a [`cell`](LodPolicy::cell) is then concatenated: its
+//! pieces are copied into building space and joined per cell and binding, and
+//! it is stored as groups with no parts. See ADR 0006.
 use std::collections::BTreeMap;
 
 use ashlar::{
-    BakedBuilding, BakedLevel, Building, Collision, ElementMesh, GeometryMesher, LodPolicy,
-    MeshError, Part, Shape,
+    BakedBuilding, BakedLevel, Building, Collision, DamageLog, ElementMesh, GeometryMesher,
+    LodPolicy, MeshError, MeshedBuilding, Part, Shape,
 };
 
 use crate::{batches, error, mesh_building, mesh_element, mesh_groups};
@@ -23,10 +25,19 @@ use crate::{batches, error, mesh_building, mesh_element, mesh_groups};
 /// again: its meshes are that level's. Merge groups are meshed again only when
 /// one of their members changed.
 ///
+/// A level whose policy has a [`cell`](LodPolicy::cell) is meshed exactly as
+/// it would be without one, and then joined by
+/// [`MeshedBuilding::concatenated`]: its `parts` are empty and its `groups`
+/// are the cells, merge groups' batches and standalone elements alike. The
+/// reuse above compares against the level before as it was meshed, not as it
+/// was joined, so a concatenated level in the middle of a ladder costs the
+/// levels after it nothing.
+///
 /// # Errors
 ///
-/// The first element or group the mesher refuses, by path; or a
-/// simplification that no longer validates, which would be a bug.
+/// A policy [`LodPolicy::check`] refuses, at `levels[n].cell`; the first
+/// element or group the mesher refuses, by path; or a simplification that no
+/// longer validates, which would be a bug.
 pub fn bake(
     building: &Building,
     ladder: &[LodPolicy],
@@ -35,13 +46,22 @@ pub fn bake(
     let full = [LodPolicy::default()];
     let ladder = if ladder.is_empty() { &full[..] } else { ladder };
     let weld = ashlar::WELD_TOLERANCE;
+    for (index, policy) in ladder.iter().enumerate() {
+        policy
+            .check(&format!("levels[{index}]"))
+            .map_err(|e| error(&e.path, e.reason))?;
+    }
     let authored = mesh_building(building, mesher)?;
+    // Every level as placed pieces, concatenated or not: what the next level
+    // compares against and reuses. Joining happens once all are meshed.
     let mut levels: Vec<BakedLevel> = Vec::with_capacity(ladder.len());
     // The previous level's simplified parts, stripped of what does not change
     // a surface, which is how a later level knows a part is unchanged.
     let mut previous: BTreeMap<String, Part> = BTreeMap::new();
     for (index, policy) in ladder.iter().enumerate() {
-        if index == 0 && policy.is_identity() {
+        // A cell changes how the level is stored, not what is meshed, so level
+        // zero takes the authored meshes whenever it simplifies nothing.
+        if index == 0 && !policy.simplifies() {
             previous = used_parts(building);
             levels.push(BakedLevel {
                 until: policy.until,
@@ -102,12 +122,53 @@ pub fn bake(
         });
         previous = current;
     }
+    let levels = levels
+        .into_iter()
+        .zip(ladder)
+        .enumerate()
+        .map(|(index, (level, policy))| concatenate(building, level, policy, index))
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(BakedBuilding::new(
         building.clone(),
         levels,
         authored.part_colliders,
         authored.part_portals,
     ))
+}
+
+/// `level` as its policy stores it: unchanged without a cell, joined into
+/// cells with one.
+///
+/// The level is read through the authored building, as
+/// [`BakedBuilding::level`] reads every level: a simplified building keeps its
+/// instances' resolved poses and the slots its parts still use, so the walk
+/// over the authored one yields the same pieces with the same bindings, and a
+/// part the level dropped has no meshes to yield.
+fn concatenate(
+    building: &Building,
+    level: BakedLevel,
+    policy: &LodPolicy,
+    index: usize,
+) -> Result<BakedLevel, MeshError> {
+    let Some(cell) = policy.cell else {
+        return Ok(level);
+    };
+    let meshed = MeshedBuilding {
+        building: building.clone(),
+        parts: level.parts,
+        part_colliders: BTreeMap::new(),
+        part_portals: BTreeMap::new(),
+        groups: level.groups,
+        damage: DamageLog::default(),
+    };
+    let groups = meshed
+        .concatenated(cell)
+        .map_err(|e| error(&format!("levels[{index}].{}", e.path), e.reason))?;
+    Ok(BakedLevel {
+        until: level.until,
+        parts: BTreeMap::new(),
+        groups,
+    })
 }
 
 /// Every part an instance places, with collision proxies and portal markers

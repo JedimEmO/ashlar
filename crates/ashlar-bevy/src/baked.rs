@@ -57,10 +57,31 @@
 //! The distance is Bevy's: from the camera to the piece's origin. An element
 //! piece's origin is its instance's placement, which is the same point at
 //! every level, so the crossfade is between two views of one thing standing in
-//! one place. A merged group's mesh is in building space, so it is drawn about
-//! the centre of its level-zero bounds, the same point at every level: a large
-//! merged building switches level group by group, by each group's own
-//! distance, and not by how far the camera is from the building's origin.
+//! one place. A group's mesh is in building space, so it is drawn about the
+//! centre of its bounds at the first level it appears in, the same point at
+//! every level after: a large merged building switches level group by group,
+//! by each group's own distance, and not by how far the camera is from the
+//! building's origin.
+//!
+//! A concatenated level (`ashlar::LodPolicy::cell`) is stored as groups, one
+//! per cell, and drawn the same way: one entity per batch, about the centre of
+//! its cell's bounds, with the level's band measured to that centre. It is
+//! the level that costs the fewest entities, and the one whose meshes are not
+//! shared with anything: every copy of a part in it is its own triangles, so
+//! its unique triangles are its drawn triangles. Two levels concatenated at
+//! the same cell size share each cell's id and so its pivot, and a batch the
+//! coarser of them left unchanged is one entity across both.
+//!
+//! Handing placed pieces over to cells is not two views of one thing in one
+//! place: each piece's band is measured to its instance and the cell's to the
+//! cell's centre, so a piece on the far side of its cell would leave its band
+//! before the cell entered its own. A piece whose band ends at a boundary is
+//! therefore drawn on by its distance to the farthest origin of whatever draws
+//! the same elements at the next level, so the camera is never outside both
+//! bands. Across that extra stretch both are drawn, the same surface twice,
+//! which is the price of never drawing nothing; a small cell keeps it short.
+//! Where the two origins are one point, as between placed levels, nothing
+//! moves.
 //!
 //! A piece a coarser level left unchanged is one entity whose band runs on
 //! through that level. Two identical pieces crossfading into each other would
@@ -100,7 +121,7 @@
 //! What a building resolves to is kept too, so its thousandth copy clones
 //! handles and reads nothing. [`AshlarCache`] is that cache; a change to either
 //! asset, or an asset nothing holds any more, purges its entries.
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Context, Result};
 use ashlar::{BakedBuilding, MaterialLibrary};
@@ -422,7 +443,8 @@ pub struct AshlarPiece {
     /// What it is a piece of, as [`ashlar::Piece::label`] names it.
     pub label: String,
     /// The storey of the group it belongs to, if it has one: what a game hides
-    /// to show the storey below.
+    /// to show the storey below. `None` for a cell of a concatenated level,
+    /// which spans storeys, so hiding by storey leaves that level drawn.
     pub storey: Option<i32>,
     /// Which side of the envelope its faces are seen from.
     pub side: ashlar::Side,
@@ -775,23 +797,28 @@ fn transform_bits(transform: &Transform) -> [u32; 7] {
     bits
 }
 
-/// Where each merged group of level zero is drawn from: the centre of its
-/// bounds. A level switches on its distance from the camera to the piece's
-/// origin, and a merged group's mesh is in building space, so drawn from the
-/// building's own origin a large group would switch level by its distance to
-/// one end.
+/// Where each group is drawn from: the centre of its bounds at the first level
+/// it appears in with any. A level switches on its distance from the camera to
+/// the piece's origin, and a group's mesh is in building space, so drawn from
+/// the building's own origin a large group would switch level by its distance
+/// to one end, and a concatenated cell at the far side of a city block by the
+/// distance to the block's corner.
+///
+/// The first level, and not each level's own bounds, because a group that
+/// several levels draw is one thing in one place: a merge group re-meshed at a
+/// coarser level, or a cell two levels concatenate at the same size, crossfades
+/// between two views of itself about one point, and a batch the coarser level
+/// left unchanged stays one entity.
 fn group_pivots(baked: &BakedBuilding) -> HashMap<String, Vec3> {
-    let Some(level) = baked.levels.first() else {
-        return HashMap::new();
-    };
-    level
-        .groups
-        .iter()
-        .filter_map(|group| {
-            let [low, high] = group.bounds?;
-            Some((group.id.clone(), ((low + high) * 0.5).as_vec3()))
-        })
-        .collect()
+    let mut pivots = HashMap::new();
+    for group in baked.levels.iter().flat_map(|level| &level.groups) {
+        if let Some([low, high]) = group.bounds {
+            pivots
+                .entry(group.id.clone())
+                .or_insert_with(|| ((low + high) * 0.5).as_vec3());
+        }
+    }
+    pivots
 }
 
 /// The band of a piece drawn at one level and, unchanged, at the next.
@@ -807,8 +834,148 @@ pub(crate) fn extend_band(
     })
 }
 
+/// What a spawned piece draws: one placed element, or a batch of a group or
+/// of a concatenated level's cell, which draws every operand of it.
+enum Draws {
+    Element(String, String),
+    Group(String),
+    Unknown,
+}
+
+impl Draws {
+    fn of(origin: &ashlar::PieceOrigin<'_>) -> Self {
+        match *origin {
+            ashlar::PieceOrigin::Element {
+                instance, element, ..
+            } => Self::Element(instance.to_owned(), element.to_owned()),
+            ashlar::PieceOrigin::Group { group, .. } => Self::Group(group.to_owned()),
+            // An origin this crate does not know hands nothing over.
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// The pieces of one level by what makes two pieces the same drawing, to
+/// their index in the building's pieces.
+type Drawn = HashMap<(AssetId<Mesh>, UntypedAssetId, [u32; 7], String), usize>;
+
+/// Each group's operands at one level, by group id.
+fn operands_by_group(baked: &BakedBuilding, level: usize) -> HashMap<&str, &[ashlar::Operand]> {
+    baked
+        .levels
+        .get(level)
+        .into_iter()
+        .flat_map(|level| &level.groups)
+        .map(|group| (group.id.as_str(), group.operands.as_slice()))
+        .collect()
+}
+
+/// Where each placed element is drawn from at one level: the origin of every
+/// piece that draws some of it, which is the point Bevy measures that piece's
+/// band to.
+#[derive(Default)]
+struct Origins {
+    of: HashMap<(String, String), Vec<Vec3>>,
+    /// Groups whose operands are already entered: a group's batches share
+    /// one pivot, and a cell names thousands of operands.
+    groups: HashSet<String>,
+}
+
+impl Origins {
+    fn enter(&mut self, what: &Draws, operands: &HashMap<&str, &[ashlar::Operand]>, at: Vec3) {
+        let mut add = |instance: &str, element: &str| {
+            let origins = self
+                .of
+                .entry((instance.to_owned(), element.to_owned()))
+                .or_default();
+            if !origins.contains(&at) {
+                origins.push(at);
+            }
+        };
+        match what {
+            Draws::Element(instance, element) => add(instance, element),
+            Draws::Group(group) => {
+                if self.groups.insert(group.clone()) {
+                    for member in operands.get(group.as_str()).copied().unwrap_or_default() {
+                        add(&member.instance, &member.element);
+                    }
+                }
+            }
+            Draws::Unknown => {}
+        }
+    }
+
+    /// How far the farthest piece that draws `(instance, element)` at this
+    /// level stands from `from`; zero where nothing draws it.
+    fn reach(&self, from: Vec3, instance: &str, element: &str) -> f32 {
+        self.of
+            .get(&(instance.to_owned(), element.to_owned()))
+            .into_iter()
+            .flatten()
+            .fold(0.0, |far, at| far.max(from.distance(*at)))
+    }
+}
+
+/// Push out the end of the band of every piece of the level before that this
+/// level does not carry on, by its distance to the farthest origin that draws
+/// the same elements here, as `origins` lists them; `operands` are the groups
+/// of the level before. See [`resolve`].
+fn hand_over(
+    pieces: &mut [PieceSpawn],
+    draws: &[Draws],
+    (previous, current): (&Drawn, &Drawn),
+    operands: &HashMap<&str, &[ashlar::Operand]>,
+    origins: &Origins,
+) {
+    let carried: HashSet<usize> = current.values().copied().collect();
+    let mut ended: Vec<usize> = previous
+        .values()
+        .copied()
+        .filter(|at| !carried.contains(at))
+        .collect();
+    ended.sort_unstable();
+    ended.dedup();
+    let mut reach_of_group: HashMap<&str, f32> = HashMap::new();
+    for at in ended {
+        let from = pieces[at].2.translation;
+        let reach = match &draws[at] {
+            Draws::Element(instance, element) => origins.reach(from, instance, element),
+            // Every batch of a group is drawn about one pivot, so its reach is
+            // the group's, worked out once.
+            Draws::Group(group) => match operands.get_key_value(group.as_str()) {
+                Some((&key, members)) => *reach_of_group.entry(key).or_insert_with(|| {
+                    members.iter().fold(0.0, |far, member| {
+                        far.max(origins.reach(from, &member.instance, &member.element))
+                    })
+                }),
+                None => 0.0,
+            },
+            Draws::Unknown => 0.0,
+        };
+        if reach > 0.0
+            && let Some(band) = &mut pieces[at].4
+        {
+            band.end_margin = band.end_margin.start + reach..band.end_margin.end + reach;
+        }
+    }
+}
+
 /// Resolve every piece, collider and space of one building, uploading meshes
 /// and creating materials through the cache.
+///
+/// A piece whose band ends at a boundary hands over to the pieces of the next
+/// level that draw the same placed elements, and Bevy measures each band to
+/// its own entity's origin. Where those are one point, as an element's
+/// instance or a merge group's pivot is at every level, the two bands meet.
+/// Where they are not, as when placed pieces give way to a concatenated
+/// level's cells, a piece at the far side of its cell would be out of its band
+/// before the cell was in its own, and a hole would open. So the ending
+/// piece's band is pushed out by its distance to the farthest origin it hands
+/// over to: by the triangle inequality the camera is then never past the one
+/// band and short of the other, and across a crossfade the next level's
+/// dither is always at least as far in as this one's is out. The price is a
+/// band in which both are drawn, the same surface twice for the pieces
+/// nearest the camera, never nothing.
 fn resolve(
     (building_id, baked): (AssetId<BakedBuildingAsset>, &BakedBuilding),
     (library_id, library): (AssetId<MaterialLibraryAsset>, &MaterialLibrary),
@@ -821,15 +988,20 @@ fn resolve(
         .context("the material library does not dress this building")?;
     let pivots = group_pivots(baked);
     let mut pieces: Vec<PieceSpawn> = Vec::new();
+    // What each of `pieces` draws, so a boundary can find where it is drawn
+    // next.
+    let mut draws: Vec<Draws> = Vec::new();
     // The pieces of the level before, by what makes two pieces the same
     // drawing: one that did not change at this level extends that entity's
     // band rather than spawning a twin.
-    let mut previous: HashMap<(AssetId<Mesh>, UntypedAssetId, [u32; 7], String), usize> =
-        HashMap::new();
+    let mut previous = Drawn::new();
+    let mut previous_operands = operands_by_group(baked, 0);
     for index in 0..baked.levels.len() {
         let range = level_range(&baked.levels, index, crossfade);
         let meshed = baked.level(index).context("a level in range")?;
-        let mut current = HashMap::new();
+        let mut current = Drawn::new();
+        let operands = operands_by_group(baked, index);
+        let mut origins = Origins::default();
         for surface in crate::dressed_pieces(&meshed, library) {
             let crate::DressedPiece { piece, definition } = surface?;
             let label = piece.label();
@@ -860,6 +1032,8 @@ fn resolve(
                 rotation,
                 ..default()
             };
+            let what = Draws::of(&piece.origin);
+            origins.enter(&what, &operands, transform.translation);
             let same = (
                 mesh.id(),
                 material.id(),
@@ -873,6 +1047,7 @@ fn resolve(
                 continue;
             }
             current.insert(same, pieces.len());
+            draws.push(what);
             pieces.push((
                 mesh,
                 material,
@@ -886,8 +1061,29 @@ fn resolve(
                 range.clone(),
             ));
         }
+        // Every piece of the level before that this level does not carry on
+        // hands what it drew over to pieces measured from their own origins.
+        hand_over(
+            &mut pieces,
+            &draws,
+            (&previous, &current),
+            &previous_operands,
+            &origins,
+        );
         previous = current;
+        previous_operands = operands;
     }
+    let (colliders, spaces) = colliders_and_spaces(baked)?;
+    Ok(Spawn {
+        pieces,
+        colliders,
+        spaces,
+    })
+}
+
+/// Level zero's collision proxies and portals, and the recipe's rooms: the
+/// same at every level, because physics and portals run at every distance.
+fn colliders_and_spaces(baked: &BakedBuilding) -> Result<(Vec<AshlarCollider>, AshlarSpaces)> {
     let level_zero = baked.level(0).context("a baked building has level zero")?;
     let colliders = level_zero
         .colliders()
@@ -907,11 +1103,7 @@ fn resolve(
         rooms: baked.building().recipe().rooms.clone(),
         portals: level_zero.portals(),
     };
-    Ok(Spawn {
-        pieces,
-        colliders,
-        spaces,
-    })
+    Ok((colliders, spaces))
 }
 
 /// Keep spawned buildings in step with their files.
@@ -931,7 +1123,17 @@ fn reload_buildings(
         Option<&Children>,
         Has<AshlarFailed>,
     )>,
-    colliders: Query<(), Or<(With<AshlarPiece>, With<AshlarCollider>)>>,
+    // Disabled children too: a game that takes pieces out of play with
+    // `Disabled` (a city past its draw distance) would otherwise keep them
+    // under the root beside the fresh set, and draw the building twice when
+    // it brought them back.
+    colliders: Query<
+        (),
+        (
+            Or<(With<AshlarPiece>, With<AshlarCollider>)>,
+            Allow<bevy::ecs::entity_disabling::Disabled>,
+        ),
+    >,
     mut cache: ResMut<AshlarCache>,
 ) {
     let buildings = AssetChanges::read(&mut building_events);
