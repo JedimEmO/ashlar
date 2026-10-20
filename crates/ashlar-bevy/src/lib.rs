@@ -1411,6 +1411,9 @@ pub fn create_material(
                 .load_builder()
                 .with_settings(move |settings: &mut ImageLoaderSettings| {
                     settings.is_srgb = srgb;
+                    // Nothing reads a material map's texels on the CPU, and a
+                    // main-world copy never shrinks in wasm memory.
+                    settings.asset_usage = bevy::asset::RenderAssetUsages::RENDER_WORLD;
                     settings.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
                         address_mode_u: ImageAddressMode::Repeat,
                         address_mode_v: ImageAddressMode::Repeat,

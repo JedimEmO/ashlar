@@ -291,6 +291,9 @@ pub fn load_impostor_images(
             .load_builder()
             .with_settings(move |settings: &mut ImageLoaderSettings| {
                 settings.is_srgb = srgb;
+                // Only the GPU samples an atlas; a main-world copy would sit
+                // in memory for good (wasm linear memory never shrinks).
+                settings.asset_usage = RenderAssetUsages::RENDER_WORLD;
                 settings.sampler = ImageSampler::Descriptor(sampler());
             })
             .load(path)
