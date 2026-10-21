@@ -84,7 +84,7 @@ tracing = { version = "0.1.44", default-features = false }
 # own chain); its encoder crate takes a 4x4-aligned surface and answers blocks,
 # which is the half this writer is missing. Licence `(MIT OR Apache-2.0) AND
 # MIT`, both on the allow list; no C++ build and no `ispc` on PATH.
-ctt-intel-texture-compressor = { version = "0.6.0" }
+ctt-intel-texture-compressor = { version = "0.6.0", default-features = false, features = ["prebuilt"] }
 
 # Internal crates. `path` is what the workspace builds against; `version` is
 # what a published crate records, and it keeps `cargo deny` from reading these
