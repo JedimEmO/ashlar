@@ -399,7 +399,15 @@ impl Plugin for AshlarPlugin {
                 bands: self.bands,
             })
             .add_message::<AshlarBuildingSpawned>()
-            .add_systems(Update, (reload_buildings, spawn_buildings).chain());
+            .add_systems(
+                Update,
+                (
+                    reload_buildings,
+                    spawn_buildings,
+                    crate::levels::hold_levels,
+                )
+                    .chain(),
+            );
         // A prop's last level may be an impostor, drawn through its own
         // material; see `ImpostorPlugin` for why adding it here is safe when a
         // game adds it too.
@@ -1157,9 +1165,12 @@ fn reload_buildings(
                     commands.entity(*child).despawn();
                 }
             }
-            commands
-                .entity(entity)
-                .remove::<(AshlarSpawned, AshlarSpaces, AshlarFailed)>();
+            commands.entity(entity).remove::<(
+                AshlarSpawned,
+                AshlarSpaces,
+                AshlarFailed,
+                crate::levels::LevelHolds,
+            )>();
         } else if failed
             && (buildings.loaded.contains(&building) || libraries.loaded.contains(&materials))
         {

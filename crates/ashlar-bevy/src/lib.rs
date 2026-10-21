@@ -176,6 +176,7 @@ pub mod baked;
 #[cfg(feature = "strands")]
 pub mod cards;
 pub mod impostor;
+pub mod levels;
 
 pub mod prop;
 
@@ -191,6 +192,7 @@ pub mod prelude {
     pub use crate::impostor::{
         ImpostorMaterial, ImpostorPlugin, impostor_material, impostor_quad, load_impostor_images,
     };
+    pub use crate::levels::AshlarLevelHold;
     pub use crate::prop::{
         AshlarProp, AshlarPropImpostor, AshlarPropPiece, AshlarPropSpawned, PropAsset,
         prop_level_range,

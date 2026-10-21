@@ -1031,3 +1031,83 @@ fn a_library_in_a_named_source_resolves_its_maps_there() {
         Some("generated://materials/plaster/base.png")
     );
 }
+
+/// How many pieces are in play, and how many of them are lamps, which only
+/// the finest level draws (the coarse level carries the walls on unchanged).
+fn in_play(app: &mut App) -> (usize, usize) {
+    let world = app.world_mut();
+    let mut pieces = world.query::<&AshlarPiece>();
+    let all = pieces.iter(world).count();
+    let lamps = pieces
+        .iter(world)
+        .filter(|p| p.label.contains("lamp"))
+        .count();
+    (all, lamps)
+}
+
+#[test]
+fn a_held_building_keeps_only_the_levels_a_camera_can_reach() {
+    use ashlar_bevy::levels::AshlarLevelHold;
+    use bevy::camera::Camera3d;
+    let root = fixture();
+    let mut app = app(root.path());
+    let one = spawn(
+        &mut app,
+        "buildings/row.ashlar",
+        "materials/library.materials.ron",
+    );
+    app.world_mut()
+        .entity_mut(one)
+        .insert(AshlarLevelHold::default());
+    let camera = app
+        .world_mut()
+        .spawn((Camera3d::default(), Transform::from_xyz(0.0, 1.0, -10.0)))
+        .id();
+    settle(&mut app, &[one]);
+    app.update();
+    app.update();
+    let (near_all, near_lamps) = in_play(&mut app);
+    assert!(near_lamps > 0, "ten metres off, the fine level is in play");
+    // Far away the fine level goes and the coarse one comes back.
+    app.world_mut()
+        .entity_mut(camera)
+        .insert(Transform::from_xyz(0.0, 1.0, -200.0));
+    app.update();
+    app.update();
+    let (far_all, far_lamps) = in_play(&mut app);
+    assert_eq!(
+        far_lamps, 0,
+        "two hundred metres off, the fine level is out"
+    );
+    assert!(far_all > 0, "the walls the coarse level carries stay");
+    assert!(far_all < near_all);
+    // Between them both are in play, for the crossfade.
+    app.world_mut()
+        .entity_mut(camera)
+        .insert(Transform::from_xyz(0.0, 1.0, -50.0));
+    app.update();
+    app.update();
+    assert_eq!(
+        in_play(&mut app),
+        (near_all, near_lamps),
+        "inside the fade, both"
+    );
+    // A building without the component is untouched.
+    let two = spawn(
+        &mut app,
+        "buildings/row.ashlar",
+        "materials/library.materials.ron",
+    );
+    settle(&mut app, &[two]);
+    app.update();
+    let world = app.world_mut();
+    let mut all = world.query_filtered::<&ChildOf, (
+        With<AshlarPiece>,
+        Allow<bevy::ecs::entity_disabling::Disabled>,
+    )>();
+    let total = all.iter(world).filter(|p| p.parent() == two).count();
+    let mut live = world.query_filtered::<&ChildOf, With<AshlarPiece>>();
+    let live = live.iter(world).filter(|p| p.parent() == two).count();
+    assert!(total > 0);
+    assert_eq!(live, total, "an unheld building keeps every piece");
+}
