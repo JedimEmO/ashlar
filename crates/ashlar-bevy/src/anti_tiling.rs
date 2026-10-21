@@ -85,8 +85,8 @@ pub const WGSL: &str = include_str!("anti_tiling.wgsl");
 /// as grime rather than as a second pattern.
 const ROUGHNESS_SHARE: f32 = 0.5;
 
-/// The uniform block the shader reads, as three `vec4` rows.
-#[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType)]
+/// The uniform block the shader reads, as four `vec4` rows.
+#[derive(Clone, Copy, Debug, PartialEq, ShaderType)]
 pub struct AntiTilingUniform {
     /// One where reads go through the lattice, one where they may turn, the
     /// lattice cells a repeat, and one where the normal map's green is in the
@@ -98,6 +98,22 @@ pub struct AntiTilingUniform {
     /// One for each of the base colour, normal and ORM maps that is bound, and
     /// one where the occlusion is the ORM map's red.
     pub maps: Vec4,
+    /// A colour for the shade in `xyz`: a linear multiplier on the indirect
+    /// diffuse, one (the default) leaving it alone. A game that tints its
+    /// shade writes it from the material's owner each time the tint moves;
+    /// the shader multiplies the occlusion by it, one multiply, no read.
+    pub shade: Vec4,
+}
+
+impl Default for AntiTilingUniform {
+    fn default() -> Self {
+        Self {
+            lattice: Vec4::ZERO,
+            variation: Vec4::ZERO,
+            maps: Vec4::ZERO,
+            shade: Vec4::ONE,
+        }
+    }
 }
 
 /// The anti-tiling half of an [`AntiTilingMaterial`]: the three maps the
@@ -179,6 +195,7 @@ pub fn anti_tile(
             flag(orm.is_some()),
             flag(packed),
         ),
+        shade: Vec4::ONE,
     };
     material.opaque_render_method = bevy::material::OpaqueRendererMethod::Forward;
     AntiTilingMaterial {

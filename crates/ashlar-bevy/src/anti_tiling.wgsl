@@ -59,6 +59,8 @@ struct AshlarAntiTiling {
     // x: base colour map bound, y: normal map bound, z: ORM map bound, w:
     // occlusion read from the ORM map's red.
     maps: vec4<f32>,
+    // xyz: the shade's colour, a multiplier on the indirect diffuse (one: none).
+    shade: vec4<f32>,
 };
 
 @group(#{MATERIAL_BIND_GROUP}) @binding(100) var<uniform> ashlar_anti_tiling: AshlarAntiTiling;
@@ -367,6 +369,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     }
 #endif
 #endif
+    // The game's shade colour, outside the UV guard so a mesh without UVs takes it too.
+    pbr_input.diffuse_occlusion *= ashlar_anti_tiling.shade.xyz;
     let variation = ashlar_variation(in.world_position.xyz);
     pbr_input.material.base_color = vec4<f32>(
         pbr_input.material.base_color.rgb * variation.x,
