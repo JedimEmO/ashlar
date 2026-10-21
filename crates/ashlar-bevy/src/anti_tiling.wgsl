@@ -27,6 +27,7 @@
 // with the colour pass.
 
 #import bevy_pbr::mesh_view_bindings::view
+#import bevy_pbr::mesh_functions::{get_world_from_local, get_tag}
 #ifdef PREPASS_PIPELINE
 #import bevy_pbr::{
     prepass_io::{VertexOutput, FragmentOutput},
@@ -61,6 +62,13 @@ struct AshlarAntiTiling {
     maps: vec4<f32>,
     // xyz: the shade's colour, a multiplier on the indirect diffuse (one: none).
     shade: vec4<f32>,
+    // The height gradient. x: metres of grime at the foot, y: how much
+    // darker the foot is (0 to 1), z: metres above the grime over which the
+    // wall lifts toward the cornice, w: how much lighter the cornice is.
+    // Zero in y and w draws none.
+    gradient: vec4<f32>,
+    // xyz: the grime's colour lean, a multiplier at the foot.
+    warm: vec4<f32>,
 };
 
 @group(#{MATERIAL_BIND_GROUP}) @binding(100) var<uniform> ashlar_anti_tiling: AshlarAntiTiling;
@@ -272,6 +280,29 @@ fn ashlar_variation(world: vec3<f32>) -> vec2<f32> {
     return vec2<f32>(1.0 + variation.y * n, 1.0 - variation.z * n);
 }
 
+// The albedo multiplier of the height gradient at a fragment: the world
+// height above its building's base. The base is the world height the piece
+// was tagged with (`tag_bases`: the bits of an f32 in the mesh tag), or the
+// piece's own origin where it carries none.
+fn ashlar_gradient(world_y: f32, origin_y: f32, tag: u32) -> vec3<f32> {
+    let g = ashlar_anti_tiling.gradient;
+    if g.y <= 0.0 && g.w <= 0.0 {
+        return vec3<f32>(1.0);
+    }
+    // A piece that wears none (a merged far-field mesh) is tagged all ones.
+    if tag == 0xffffffffu {
+        return vec3<f32>(1.0);
+    }
+    let base = select(origin_y, bitcast<f32>(tag), tag != 0u);
+    let h = world_y - base;
+    let grime_m = max(g.x, 1e-3);
+    // One at the ground, nought at the top of the grime.
+    let grime = 1.0 - smoothstep(0.0, grime_m, h);
+    let cornice = smoothstep(grime_m, grime_m + max(g.z, 1e-3), h);
+    let foot = (1.0 - g.y * grime) * mix(vec3<f32>(1.0), ashlar_anti_tiling.warm.xyz, grime);
+    return foot * (1.0 + g.w * cornice);
+}
+
 #ifdef PREPASS_PIPELINE
 
 // The cut-out of a mask, with the same reads the colour pass makes; opaque
@@ -372,8 +403,17 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // The game's shade colour, outside the UV guard so a mesh without UVs takes it too.
     pbr_input.diffuse_occlusion *= ashlar_anti_tiling.shade.xyz;
     let variation = ashlar_variation(in.world_position.xyz);
+#ifdef VERTEX_OUTPUT_INSTANCE_INDEX
+    let painted = ashlar_gradient(
+        in.world_position.y,
+        get_world_from_local(in.instance_index)[3].y,
+        get_tag(in.instance_index),
+    );
+#else
+    let painted = vec3<f32>(1.0);
+#endif
     pbr_input.material.base_color = vec4<f32>(
-        pbr_input.material.base_color.rgb * variation.x,
+        pbr_input.material.base_color.rgb * variation.x * painted,
         pbr_input.material.base_color.a,
     );
     pbr_input.material.perceptual_roughness = clamp(

@@ -29,8 +29,20 @@
 //! anchored to the render world: a game that moves its origin moves the
 //! pattern with it.
 //!
-//! Both are the terrain's in the game this was written for, ported onto a
-//! standard material.
+//! **Height gradient.** Opt-in, off by default. A wall is darker, and a little
+//! warmer, in the first metre or two above the ground (splash, dirt, damp) and
+//! lighter toward its cornice, the cheapest cue that a facade was painted by
+//! hand. The height is measured from the *building's* base, not the piece's
+//! origin, because a piece sits at its element's placement, a storey up or at
+//! the centre of a merged group: `tag_bases` writes the base's world height
+//! into each piece's [`MeshTag`] (the bits of an `f32`, `0` meaning untagged,
+//! which the shader reads as the piece's own origin). It is a few ALU in the
+//! fragment and no read; the dials are
+//! [`AntiTilingUniform::gradient`] and [`AntiTilingUniform::warm`], set by the
+//! game from its look data.
+//!
+//! The macro variation and the repeat-breaking are the terrain's in the game
+//! this was written for, ported onto a standard material.
 //!
 //! # What it costs, and what it keeps
 //!
@@ -62,6 +74,8 @@
 
 use bevy::{
     asset::uuid::Uuid,
+    camera::primitives::Aabb,
+    mesh::{Mesh3d, MeshTag},
     pbr::{ExtendedMaterial, MaterialExtension},
     prelude::*,
     render::render_resource::{AsBindGroup, ShaderType},
@@ -103,6 +117,17 @@ pub struct AntiTilingUniform {
     /// shade writes it from the material's owner each time the tint moves;
     /// the shader multiplies the occlusion by it, one multiply, no read.
     pub shade: Vec4,
+    /// The vertical gradient, painted from a building's base (see
+    /// [`BUILDING_BASE`](crate::anti_tiling) and the module documentation):
+    /// `x` the metres of ground grime at the foot, `y` how much darker the
+    /// foot is than the wall (0 to 1), `z` the metres above the grime over
+    /// which the wall lifts toward the cornice, `w` how much lighter the
+    /// cornice is (0 to 1). Zero in `y` and `w` (the default) draws no gradient.
+    pub gradient: Vec4,
+    /// The colour lean of the grime in `xyz`, a multiplier on the albedo at
+    /// the foot (a warm brown is above one in red, under one in blue); one
+    /// leans nothing. `w` is unused.
+    pub warm: Vec4,
 }
 
 impl Default for AntiTilingUniform {
@@ -112,6 +137,8 @@ impl Default for AntiTilingUniform {
             variation: Vec4::ZERO,
             maps: Vec4::ZERO,
             shade: Vec4::ONE,
+            gradient: Vec4::new(1.5, 0.0, 6.0, 0.0),
+            warm: Vec4::ONE,
         }
     }
 }
@@ -196,6 +223,8 @@ pub fn anti_tile(
             flag(packed),
         ),
         shade: Vec4::ONE,
+        gradient: AntiTilingUniform::default().gradient,
+        warm: Vec4::ONE,
     };
     material.opaque_render_method = bevy::material::OpaqueRendererMethod::Forward;
     AntiTilingMaterial {
@@ -208,6 +237,122 @@ pub fn anti_tile(
         },
     }
 }
+
+/// The tag of a piece that wears no gradient: the shader reads it as one
+/// everywhere. See [`NoHeightGradient`].
+pub const NO_GRADIENT_TAG: u32 = u32::MAX;
+
+/// On a building or prop root whose pieces are not measured from its own
+/// height, so `tag_bases` leaves them without a gradient: a merged far-field
+/// mesh in world heights (a city's skyline) has no single base, and a gradient
+/// measured from the root's would be wrong all over it.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct NoHeightGradient;
+
+/// The `MeshTag` that says a piece's building stands at world height `y`: the
+/// float's bits, with `-0.0` for exactly zero so a tag is never `0`, which
+/// the shader reads as untagged.
+#[must_use]
+pub fn base_tag(y: f32) -> u32 {
+    if y == 0.0 {
+        (-0.0f32).to_bits()
+    } else {
+        y.to_bits()
+    }
+}
+
+/// Marks a root whose base has been measured from every piece's bounds, so
+/// [`tag_bases`] only looks at it again when it moves.
+#[derive(Component)]
+struct BaseMeasured;
+
+/// The lowest world height of a box under a transform: the centre's height
+/// less the most the box's half extents can reach down through the
+/// transform's rows.
+fn lowest_y(global: &GlobalTransform, aabb: &Aabb) -> f32 {
+    let affine = global.affine();
+    let m = affine.matrix3;
+    let centre = affine.transform_point3a(aabb.center).y;
+    let reach = m.x_axis.y.abs() * aabb.half_extents.x
+        + m.y_axis.y.abs() * aabb.half_extents.y
+        + m.z_axis.y.abs() * aabb.half_extents.z;
+    centre - reach
+}
+
+/// Tags the pieces of each spawned building and prop with the world height of
+/// its base, for the shader's gradient, and only those that draw an
+/// [`AntiTilingMaterial`]: a prop that moves every frame and has no use for the
+/// gradient (a held weapon) is left alone.
+///
+/// The base is the lowest point of any piece's bounds, not the root's own
+/// height: a baked building's frame is not always its ground (a terraced
+/// block's pieces can stand tens of metres over its root), and a piece's own
+/// origin is its element's placement, a storey up or the middle of a merged
+/// group. A root is measured once its pieces all carry bounds (a cooked file
+/// records them, an old one has them computed a frame later), and again when
+/// it moves.
+#[allow(clippy::needless_pass_by_value, reason = "Bevy system parameters")]
+fn tag_bases(
+    mut commands: Commands,
+    roots: Query<
+        (
+            Entity,
+            Ref<GlobalTransform>,
+            Ref<Children>,
+            Has<NoHeightGradient>,
+            Has<BaseMeasured>,
+        ),
+        (
+            Or<(
+                With<crate::baked::AshlarBuilding>,
+                With<crate::prop::AshlarProp>,
+            )>,
+            With<crate::baked::AshlarSpawned>,
+        ),
+    >,
+    meshes: Query<(&GlobalTransform, Option<&Aabb>), With<Mesh3d>>,
+    pieces: Query<Option<&MeshTag>, With<MeshMaterial3d<AntiTilingMaterial>>>,
+) {
+    for (root, global, children, flat, measured) in &roots {
+        if measured && !global.is_changed() && !children.is_changed() {
+            continue;
+        }
+        let mut all_bounded = true;
+        let mut lowest: Option<f32> = None;
+        for child in children.iter() {
+            if let Ok((at, aabb)) = meshes.get(child) {
+                let y = if let Some(aabb) = aabb {
+                    lowest_y(at, aabb)
+                } else {
+                    all_bounded = false;
+                    at.translation().y
+                };
+                lowest = Some(lowest.map_or(y, |low| low.min(y)));
+            }
+        }
+        let base = lowest.unwrap_or_else(|| global.translation().y);
+        let tag = if flat {
+            NO_GRADIENT_TAG
+        } else {
+            base_tag(base)
+        };
+        for child in children.iter() {
+            if let Ok(have) = pieces.get(child)
+                && have.is_none_or(|t| t.0 != tag)
+            {
+                commands.entity(child).insert(MeshTag(tag));
+            }
+        }
+        if all_bounded && !measured {
+            commands.entity(root).insert(BaseMeasured);
+        }
+    }
+}
+
+/// Marks that the base-tagging system is installed, so adding the plugin
+/// twice does not run it twice.
+#[derive(Resource)]
+struct BaseTagging;
 
 /// Teaches an app to draw [`AntiTilingMaterial`]: the material plugin and the
 /// shader.
@@ -222,6 +367,12 @@ impl Plugin for AntiTilingPlugin {
     fn build(&self, app: &mut App) {
         if !app.is_plugin_added::<MaterialPlugin<AntiTilingMaterial>>() {
             app.add_plugins(MaterialPlugin::<AntiTilingMaterial>::default());
+        }
+        if !app.world().contains_resource::<BaseTagging>() {
+            app.insert_resource(BaseTagging).add_systems(
+                PostUpdate,
+                tag_bases.after(bevy::transform::TransformSystems::Propagate),
+            );
         }
     }
 
