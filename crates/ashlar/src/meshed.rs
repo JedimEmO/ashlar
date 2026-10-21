@@ -61,7 +61,7 @@ pub struct Portal {
 }
 
 /// One placed collision proxy, in building space.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct InstanceCollider {
     /// Placement the proxy belongs to.
     pub instance: String,

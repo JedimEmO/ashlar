@@ -87,6 +87,7 @@ pub use glam;
 
 mod baked;
 mod collision;
+pub mod collision_file;
 mod concat;
 mod container;
 mod coplanar;

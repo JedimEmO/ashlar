@@ -14,6 +14,9 @@
 //!   files, which `ashlar_bevy::prelude::AshlarPlugin` loads as an asset;
 //! - `<path>.ashlar`: a building meshed at every level of detail, which the
 //!   same plugin loads and spawns;
+//! - `<path>.collision`: that building's level-zero collision proxies alone
+//!   (`ashlar::collision_file`), for a server or a physics step that must not
+//!   parse a render file;
 //! - `<path>.ashprop`: a prop a game generated, with its levels and colliders
 //!   ([`Content::write_prop`]), which the same plugin loads too;
 //! - `<directory>/albedo.ktx2` and `normal-depth.ktx2`: a prop's nearest level
@@ -77,6 +80,7 @@ use std::{
 use ashlar::{
     Bake, BakedBuilding, BakedError, Binding, Building, LodPolicy, MaterialDefinition,
     MaterialLibrary, MeshError, Surface, ValidationError,
+    collision_file::{self, CollisionFile, CollisionFileError},
     prop::{ImpostorRef, Prop, PropError, PropLevel},
 };
 use ashlar_impostor::{BackNormal, ImpostorError, ImpostorPiece, ImpostorRequest, PieceMaterial};
@@ -115,6 +119,9 @@ pub enum ContentError {
     /// A baked building would not serialize.
     #[error(transparent)]
     Baked(#[from] BakedError),
+    /// A baked building has no level to take its collision from.
+    #[error(transparent)]
+    Collision(#[from] CollisionFileError),
     /// A prop does not validate or would not serialize.
     #[error(transparent)]
     Prop(#[from] PropError),
@@ -473,9 +480,10 @@ impl Content {
             .as_ref()
             .zip(self.cache.as_ref())
             .and_then(|(key, cache)| cache.building(key));
-        let (data, triangles, elapsed, cached) = if let Some(data) = hit {
-            let triangles = BakedBuilding::read(&data)?.triangles();
-            (data, triangles, Duration::ZERO, true)
+        let (data, triangles, collision, elapsed, cached) = if let Some(data) = hit {
+            let baked = BakedBuilding::read(&data)?;
+            let collision = CollisionFile::from_baked(&baked)?;
+            (data, baked.triangles(), collision, Duration::ZERO, true)
         } else {
             let started = Instant::now();
             let baked = ashlar_manifold::bake(building, ladder, &mesher)?;
@@ -484,9 +492,13 @@ impl Content {
             if let Some((key, cache)) = key.as_ref().zip(self.cache.as_ref()) {
                 cache.store_building(key, &data)?;
             }
-            (data, baked.triangles(), elapsed, false)
+            let collision = CollisionFile::from_baked(&baked)?;
+            (data, baked.triangles(), collision, elapsed, false)
         };
         self.write_file(path, &data)?;
+        // Beside the building, so physics reads its proxies without parsing a
+        // render file (the cache holds the building alone: this is cheap).
+        self.write_file(&collision_file::path_for(path), &collision.write())?;
         Ok(BuildingWritten {
             triangles,
             bytes: data.len(),
