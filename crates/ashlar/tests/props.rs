@@ -543,3 +543,29 @@ fn tables_round_trip_and_are_checked() {
     let error = prop.check().expect_err("a NaN is refused");
     assert!(error.to_string().contains("tables[bad]"), "{error}");
 }
+
+#[test]
+fn a_prop_of_body_faces_stores_no_face_sources_and_reads_them_back() {
+    let prop = |source: FaceSource| {
+        let mut mesh = quad(0.0);
+        mesh.sources = vec![source; mesh.triangle_count()];
+        Prop::new(
+            "test:flat",
+            vec![PropLevel {
+                pieces: vec![PropPiece {
+                    mesh,
+                    material: "test:bark".into(),
+                }],
+                ..PropLevel::default()
+            }],
+            Vec::new(),
+        )
+    };
+    let body = prop(FaceSource::BODY);
+    let cut = prop(FaceSource::cutter(1));
+    let (body_bytes, cut_bytes) = (body.write().expect("writes"), cut.write().expect("writes"));
+    // Two triangles at eight bytes each.
+    assert_eq!(cut_bytes.len() - body_bytes.len(), 16);
+    assert_eq!(Prop::read(&body_bytes).expect("reads"), body);
+    assert_eq!(Prop::read(&cut_bytes).expect("reads"), cut);
+}

@@ -124,13 +124,14 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Context, Result};
-use ashlar::{BakedBuilding, MaterialLibrary};
+use ashlar::{BakedBuilding, CookedBuilding, MaterialLibrary};
 use bevy::{
     asset::{
         AssetLoader, AssetPath, LoadContext, LoadState, UntypedAssetId, io::AssetSourceId,
         io::Reader,
     },
-    camera::visibility::VisibilityRange,
+    camera::{primitives::Aabb, visibility::VisibilityRange},
+    mesh::Indices,
     prelude::*,
     render::renderer::RenderDevice,
 };
@@ -143,8 +144,78 @@ pub const BUILDING_EXTENSION: &str = "ashlar";
 pub const LIBRARY_EXTENSION: &str = "materials.ron";
 
 /// A baked building, as loaded from a `.ashlar` file.
+///
+/// Two kinds of file load as this. A version 1 file is the full
+/// [`BakedBuilding`], recipe and meshes in full precision, which the plugin
+/// narrows, tangent-generates and uploads when the building first spawns; a
+/// version 2 file is a [`CookedBuilding`], whose meshes the loader has already
+/// turned into render-world-only [`Mesh`] sub-assets (`building.ashlar#mesh3`)
+/// on the IO pool, so nothing but the handles and a small table of structure is
+/// kept and the first spawn is a walk over handles. [`full`](Self::full) and
+/// [`cooked`](Self::cooked) say which one a value is.
 #[derive(Asset, TypePath, Debug)]
-pub struct BakedBuildingAsset(pub BakedBuilding);
+pub struct BakedBuildingAsset {
+    source: BuildingSource,
+    /// One handle per cooked mesh, in the file's order; empty for a full file.
+    #[dependency]
+    meshes: Vec<Handle<Mesh>>,
+    /// The box around each cooked mesh, which the spawned pieces carry because
+    /// a mesh held by the render world alone has no CPU copy to measure.
+    bounds: Vec<Aabb>,
+}
+
+#[derive(Debug)]
+enum BuildingSource {
+    Full(BakedBuilding),
+    Cooked(CookedBuilding),
+}
+
+impl From<BakedBuilding> for BakedBuildingAsset {
+    fn from(building: BakedBuilding) -> Self {
+        Self {
+            source: BuildingSource::Full(building),
+            meshes: Vec::new(),
+            bounds: Vec::new(),
+        }
+    }
+}
+
+impl BakedBuildingAsset {
+    /// The building, if this was a version 1 file.
+    #[must_use]
+    pub fn full(&self) -> Option<&BakedBuilding> {
+        match &self.source {
+            BuildingSource::Full(building) => Some(building),
+            BuildingSource::Cooked(_) => None,
+        }
+    }
+
+    /// The building, mutable, if this was a version 1 file. A change to it is
+    /// a modification the plugin respawns what wears it for.
+    pub fn full_mut(&mut self) -> Option<&mut BakedBuilding> {
+        match &mut self.source {
+            BuildingSource::Full(building) => Some(building),
+            BuildingSource::Cooked(_) => None,
+        }
+    }
+
+    /// The structure of the building, if this was a version 2 file. Its
+    /// `meshes` are empty: they are [`mesh_handles`](Self::mesh_handles).
+    #[must_use]
+    pub fn cooked(&self) -> Option<&CookedBuilding> {
+        match &self.source {
+            BuildingSource::Full(_) => None,
+            BuildingSource::Cooked(building) => Some(building),
+        }
+    }
+
+    /// The uploaded meshes of a version 2 file, in the order its pieces index
+    /// them.
+    #[must_use]
+    pub fn mesh_handles(&self) -> &[Handle<Mesh>] {
+        &self.meshes
+    }
+}
 
 /// A material library, as loaded from a `.materials.ron` file.
 ///
@@ -157,8 +228,12 @@ pub struct BakedBuildingAsset(pub BakedBuilding);
 #[derive(Asset, TypePath, Clone, Debug)]
 pub struct MaterialLibraryAsset(pub MaterialLibrary);
 
-/// Loads [`BakedBuildingAsset`]s. The reader revalidates the recipe inside, so a
-/// file written by one version of the rules and read by another says so.
+/// Loads [`BakedBuildingAsset`]s, either version of the file.
+///
+/// A version 1 file is read whole, and the reader revalidates the recipe
+/// inside, so a file written by one version of the rules and read by another
+/// says so. A version 2 file is decoded here, on the IO pool: every mesh
+/// becomes a labelled sub-asset that only the render world keeps.
 #[derive(Default, TypePath)]
 pub struct BakedBuildingLoader;
 
@@ -175,15 +250,61 @@ impl AssetLoader for BakedBuildingLoader {
     ) -> Result<Self::Asset, Self::Error> {
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes).await?;
+        if CookedBuilding::is_cooked(&bytes) {
+            let mut cooked = CookedBuilding::read(&bytes)
+                .with_context(|| format!("reading cooked building {}", load_context.path()))
+                .map_err(boxed)?;
+            let decoded = std::mem::take(&mut cooked.meshes);
+            let mut meshes = Vec::with_capacity(decoded.len());
+            let mut bounds = Vec::with_capacity(decoded.len());
+            for (index, mesh) in decoded.into_iter().enumerate() {
+                let [low, high] = mesh.bounds();
+                bounds.push(Aabb::from_min_max(Vec3::from(low), Vec3::from(high)));
+                meshes.push(load_context.add_labeled_asset(mesh_label(index), cooked_mesh(mesh)));
+            }
+            return Ok(BakedBuildingAsset {
+                source: BuildingSource::Cooked(cooked),
+                meshes,
+                bounds,
+            });
+        }
         let building = BakedBuilding::read(&bytes)
             .with_context(|| format!("reading baked building {}", load_context.path()))
             .map_err(boxed)?;
-        Ok(BakedBuildingAsset(building))
+        Ok(BakedBuildingAsset::from(building))
     }
 
     fn extensions(&self) -> &[&str] {
         &[BUILDING_EXTENSION]
     }
+}
+
+/// The label of mesh `index` of a cooked file, as in `terrace.ashlar#mesh3`.
+#[must_use]
+pub fn mesh_label(index: usize) -> String {
+    format!("mesh{index}")
+}
+
+/// A cooked mesh as a Bevy [`Mesh`] that lives in the render world alone: the
+/// arrays move in without a copy, and once the renderer has uploaded them
+/// nothing on the CPU holds them. Tangents and the cut flag are the file's.
+fn cooked_mesh(mesh: ashlar::CookedMesh) -> Mesh {
+    let mut built = Mesh::new(
+        bevy::mesh::PrimitiveTopology::TriangleList,
+        bevy::asset::RenderAssetUsages::RENDER_WORLD,
+    )
+    .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, mesh.positions)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, mesh.normals)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, mesh.uvs)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_TANGENT, mesh.tangents)
+    .with_inserted_indices(match mesh.indices {
+        ashlar::CookedIndices::U16(indices) => Indices::U16(indices),
+        ashlar::CookedIndices::U32(indices) => Indices::U32(indices),
+    });
+    if let Some(cut) = mesh.cut {
+        built.insert_attribute(crate::ATTRIBUTE_ASHLAR_CUT, cut);
+    }
+    built
 }
 
 /// Loads [`MaterialLibraryAsset`]s, and preflights every map and strand set the
@@ -613,6 +734,8 @@ type PieceSpawn = (
     Transform,
     AshlarPiece,
     Option<VisibilityRange>,
+    // The mesh's box, for a mesh the render world alone holds.
+    Option<Aabb>,
 );
 
 #[derive(Clone)]
@@ -670,7 +793,7 @@ fn spawn_buildings(
         let resolved = match cache.templates.get(&template_key) {
             Some(template) => Ok(template.clone()),
             None => resolve(
-                (request.building.id(), &building.0),
+                (request.building.id(), building),
                 (request.materials.id(), &library.0),
                 lod.crossfade,
                 &mut cache,
@@ -686,9 +809,12 @@ fn spawn_buildings(
             Ok(spawn) => {
                 let spawn = Spawn::clone(&spawn);
                 commands.entity(entity).with_children(|parent| {
-                    for (mesh, material, transform, piece, range) in spawn.pieces {
+                    for (mesh, material, transform, piece, range, aabb) in spawn.pieces {
                         let mut child = parent.spawn((Mesh3d(mesh), transform, piece));
                         material.insert(&mut child);
+                        if let Some(aabb) = aabb {
+                            child.insert(aabb);
+                        }
                         if let Some(range) = range {
                             child.insert(if cut { abrupt(&range) } else { range });
                         }
@@ -995,6 +1121,164 @@ fn hand_over(
     }
 }
 
+/// One drawable piece of a level, whichever kind of file it came from.
+struct PieceInput<'a> {
+    origin: ashlar::PieceOrigin<'a>,
+    storey: Option<i32>,
+    side: ashlar::Side,
+    pose: ashlar::Pose,
+    binding: &'a ashlar::Binding,
+    mesh: MeshInput<'a>,
+}
+
+/// Where a piece's triangles are: in full precision, to be narrowed and
+/// uploaded here, or already a mesh asset.
+#[derive(Clone, Copy)]
+enum MeshInput<'a> {
+    Source(&'a ashlar::TriangleMesh),
+    Cooked(usize),
+}
+
+/// One level, holding what its pieces borrow.
+enum LevelInput<'a> {
+    Full(Box<ashlar::MeshedBuilding>),
+    Cooked(&'a CookedBuilding, usize),
+}
+
+impl LevelInput<'_> {
+    fn pieces(&self) -> Vec<PieceInput<'_>> {
+        match self {
+            Self::Full(meshed) => meshed
+                .pieces()
+                .map(|piece| PieceInput {
+                    origin: piece.origin,
+                    storey: piece.storey,
+                    side: piece.side,
+                    pose: piece.pose,
+                    binding: piece.binding,
+                    mesh: MeshInput::Source(piece.mesh),
+                })
+                .collect(),
+            Self::Cooked(building, level) => building
+                .pieces(*level)
+                .map(|piece| PieceInput {
+                    origin: piece.origin,
+                    storey: piece.storey,
+                    side: piece.side,
+                    pose: piece.pose,
+                    binding: piece.binding,
+                    mesh: MeshInput::Cooked(piece.mesh as usize),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// What [`resolve`] needs of a building, the same for both kinds of file.
+trait BuildingView {
+    fn check_library(&self, library: &MaterialLibrary) -> Result<(), ashlar::ValidationError>;
+    fn untils(&self) -> Vec<Option<f32>>;
+    fn pivots(&self) -> HashMap<String, Vec3>;
+    fn operands(&self, level: usize) -> HashMap<&str, &[ashlar::Operand]>;
+    fn level(&self, index: usize) -> Result<LevelInput<'_>>;
+    fn colliders_and_spaces(&self) -> Result<(Vec<AshlarCollider>, AshlarSpaces)>;
+}
+
+impl BuildingView for BakedBuilding {
+    fn check_library(&self, library: &MaterialLibrary) -> Result<(), ashlar::ValidationError> {
+        library.check_for(self.building())
+    }
+
+    fn untils(&self) -> Vec<Option<f32>> {
+        self.levels.iter().map(|level| level.until).collect()
+    }
+
+    fn pivots(&self) -> HashMap<String, Vec3> {
+        group_pivots(self)
+    }
+
+    fn operands(&self, level: usize) -> HashMap<&str, &[ashlar::Operand]> {
+        operands_by_group(self, level)
+    }
+
+    fn level(&self, index: usize) -> Result<LevelInput<'_>> {
+        Ok(LevelInput::Full(Box::new(
+            BakedBuilding::level(self, index).context("a level in range")?,
+        )))
+    }
+
+    fn colliders_and_spaces(&self) -> Result<(Vec<AshlarCollider>, AshlarSpaces)> {
+        colliders_and_spaces(self)
+    }
+}
+
+impl BuildingView for CookedBuilding {
+    fn check_library(&self, library: &MaterialLibrary) -> Result<(), ashlar::ValidationError> {
+        library.check_for(self)
+    }
+
+    fn untils(&self) -> Vec<Option<f32>> {
+        self.levels.iter().map(|level| level.until).collect()
+    }
+
+    fn pivots(&self) -> HashMap<String, Vec3> {
+        self.group_pivots()
+            .into_iter()
+            .map(|(id, pivot)| (id.to_owned(), Vec3::from(pivot)))
+            .collect()
+    }
+
+    fn operands(&self, level: usize) -> HashMap<&str, &[ashlar::Operand]> {
+        self.levels
+            .get(level)
+            .into_iter()
+            .flat_map(|level| &level.groups)
+            .map(|group| (group.id.as_str(), group.operands.as_slice()))
+            .collect()
+    }
+
+    fn level(&self, index: usize) -> Result<LevelInput<'_>> {
+        anyhow::ensure!(index < self.levels.len(), "a level in range");
+        Ok(LevelInput::Cooked(self, index))
+    }
+
+    fn colliders_and_spaces(&self) -> Result<(Vec<AshlarCollider>, AshlarSpaces)> {
+        let colliders = self
+            .colliders()
+            .into_iter()
+            .map(|collider| AshlarCollider {
+                instance: collider.instance,
+                element: collider.element,
+                vertices: collider
+                    .solid
+                    .vertices
+                    .iter()
+                    .map(|v| v.as_vec3())
+                    .collect(),
+            })
+            .collect();
+        let portals = self
+            .portals
+            .iter()
+            .map(|portal| ashlar::Portal {
+                id: portal.id.clone(),
+                instance: portal.instance.clone(),
+                element: portal.element.clone(),
+                corners: portal.corners.map(ashlar::glam::DVec3::from_array),
+                normal: ashlar::glam::DVec3::from_array(portal.normal),
+                storey: portal.storey,
+            })
+            .collect();
+        Ok((
+            colliders,
+            AshlarSpaces {
+                rooms: self.rooms.clone(),
+                portals,
+            },
+        ))
+    }
+}
+
 /// Resolve every piece, collider and space of one building, uploading meshes
 /// and creating materials through the cache.
 ///
@@ -1012,16 +1296,51 @@ fn hand_over(
 /// band in which both are drawn, the same surface twice for the pieces
 /// nearest the camera, never nothing.
 fn resolve(
-    (building_id, baked): (AssetId<BakedBuildingAsset>, &BakedBuilding),
+    (building_id, asset): (AssetId<BakedBuildingAsset>, &BakedBuildingAsset),
     (library_id, library): (AssetId<MaterialLibraryAsset>, &MaterialLibrary),
     crossfade: f32,
     cache: &mut AshlarCache,
     cx: &mut crate::UploadContext<'_>,
 ) -> Result<Spawn> {
-    library
-        .check_for(baked.building())
+    match &asset.source {
+        BuildingSource::Full(baked) => assemble(
+            baked,
+            asset,
+            building_id,
+            (library_id, library),
+            crossfade,
+            cache,
+            cx,
+        ),
+        BuildingSource::Cooked(cooked) => assemble(
+            cooked,
+            asset,
+            building_id,
+            (library_id, library),
+            crossfade,
+            cache,
+            cx,
+        ),
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one walk over the levels of a building, whose steps share the running state"
+)]
+fn assemble(
+    view: &impl BuildingView,
+    asset: &BakedBuildingAsset,
+    building_id: AssetId<BakedBuildingAsset>,
+    (library_id, library): (AssetId<MaterialLibraryAsset>, &MaterialLibrary),
+    crossfade: f32,
+    cache: &mut AshlarCache,
+    cx: &mut crate::UploadContext<'_>,
+) -> Result<Spawn> {
+    view.check_library(library)
         .context("the material library does not dress this building")?;
-    let pivots = group_pivots(baked);
+    let pivots = view.pivots();
+    let untils = view.untils();
     let mut pieces: Vec<PieceSpawn> = Vec::new();
     // What each of `pieces` draws, so a boundary can find where it is drawn
     // next.
@@ -1030,18 +1349,21 @@ fn resolve(
     // drawing: one that did not change at this level extends that entity's
     // band rather than spawning a twin.
     let mut previous = Drawn::new();
-    let mut previous_operands = operands_by_group(baked, 0);
-    for index in 0..baked.levels.len() {
-        let range = level_range(&baked.levels, index, crossfade);
-        let meshed = baked.level(index).context("a level in range")?;
+    let mut previous_operands = view.operands(0);
+    for index in 0..untils.len() {
+        let range = band(&untils, index, crossfade);
+        let level = view.level(index)?;
         let mut current = Drawn::new();
-        let operands = operands_by_group(baked, index);
+        let operands = view.operands(index);
         let mut origins = Origins::default();
-        for surface in crate::dressed_pieces(&meshed, library) {
-            let crate::DressedPiece { piece, definition } = surface?;
-            let label = piece.label();
+        for piece in level.pieces() {
+            let definition = crate::definition(library, piece.binding)
+                .with_context(|| format!("material {}", piece.binding))?;
+            let label = piece_label(&piece.origin, piece.binding);
             crate::files_only(&definition, piece.binding, &label)?;
-            if piece.mesh.positions.is_empty() {
+            if let MeshInput::Source(mesh) = piece.mesh
+                && mesh.positions.is_empty()
+            {
                 continue;
             }
             let pivot = match piece.origin {
@@ -1050,9 +1372,23 @@ fn resolve(
                 }
                 _ => Vec3::ZERO,
             };
-            let mesh = cache
-                .mesh(building_id, piece.mesh, pivot, cx.meshes)
-                .with_context(|| format!("uploading {label}"))?;
+            let (mesh, aabb) = match piece.mesh {
+                MeshInput::Source(mesh) => (
+                    cache
+                        .mesh(building_id, mesh, pivot, cx.meshes)
+                        .with_context(|| format!("uploading {label}"))?,
+                    None,
+                ),
+                // Already about its pivot, in the file.
+                MeshInput::Cooked(at) => (
+                    asset
+                        .meshes
+                        .get(at)
+                        .with_context(|| format!("{label} names mesh {at}"))?
+                        .clone(),
+                    asset.bounds.get(at).copied(),
+                ),
+            };
             let material = cache.material(
                 library_id,
                 piece.binding,
@@ -1094,6 +1430,7 @@ fn resolve(
                     side: piece.side,
                 },
                 range.clone(),
+                aabb,
             ));
         }
         // Every piece of the level before that this level does not carry on
@@ -1108,12 +1445,24 @@ fn resolve(
         previous = current;
         previous_operands = operands;
     }
-    let (colliders, spaces) = colliders_and_spaces(baked)?;
+    let (colliders, spaces) = view.colliders_and_spaces()?;
     Ok(Spawn {
         pieces,
         colliders,
         spaces,
     })
+}
+
+/// A piece's readable name, as [`ashlar::Piece::label`] spells it.
+fn piece_label(origin: &ashlar::PieceOrigin<'_>, binding: &ashlar::Binding) -> String {
+    match *origin {
+        ashlar::PieceOrigin::Element {
+            instance, element, ..
+        } => format!("{instance}/{element}"),
+        ashlar::PieceOrigin::Group { group, .. } => format!("{group}/{}", binding.material),
+        // An origin this crate does not know is named by what it is.
+        _ => format!("piece/{}", binding.material),
+    }
 }
 
 /// Level zero's collision proxies and portals, and the recipe's rooms: the

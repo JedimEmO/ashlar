@@ -26,6 +26,10 @@ ashlar-material = { workspace = true, features = ["zstd"] }
 # `Content::write_impostor`: a prop's nearest level baked into an atlas.
 # `zstd` for the same reason as the material crate's: this step writes files.
 ashlar-impostor = { workspace = true, features = ["zstd"] }
+# The cooked building file's tangents: the algorithm and the sign convention
+# Bevy's `Mesh::generate_tangents` applies, here and not in `ashlar` because
+# the crate is named for Bevy and `ashlar` links none (a server reads it).
+bevy_mikktspace.workspace = true
 ron.workspace = true
 serde.workspace = true
 thiserror.workspace = true

@@ -85,6 +85,18 @@ tracing = { version = "0.1.44", default-features = false }
 # which is the half this writer is missing. Licence `(MIT OR Apache-2.0) AND
 # MIT`, both on the allow list; no C++ build and no `ispc` on PATH.
 ctt-intel-texture-compressor = { version = "0.6.0", default-features = false, features = ["prebuilt"] }
+# The entropy coder of the cooked building file (version 2): the vertex and index
+# codecs and the cache and fetch reordering that makes them pay. Bevy 0.19.1
+# pins 0.6.2 for its meshlet path, so a game that turns that on shares the copy.
+# No Rust-side features: the optional one only regenerates the bindings.
+meshopt = { version = "0.6.2", default-features = false }
+# Tangents for the cooked file, generated once in the content step with the
+# same algorithm and sign convention `Mesh::generate_tangents` applies, so a
+# baked tangent is the one the renderer used to compute. Only `ashlar-content`
+# takes it: the crate is named for Bevy, and `ashlar` and everything a server
+# links must not carry one. The version is Bevy 0.19.1's own. Licence
+# `Zlib AND (MIT OR Apache-2.0)`, both on the allow list.
+bevy_mikktspace = "1.0.0"
 
 # Internal crates. `path` is what the workspace builds against; `version` is
 # what a published crate records, and it keeps `cargo deny` from reading these

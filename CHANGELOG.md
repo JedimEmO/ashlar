@@ -12,6 +12,34 @@ been released yet, so this section is the whole story so far.
 
 ### Added
 
+- **The cooked building file, version 2** (2026-10-21). `BakedBuilding::write_cooked`
+  writes what a game draws and nothing a kernel needs: the structure of every
+  level (instances with their pose and storey, a table of the palettes their
+  slots wear, merge groups with their bounds and operands), the rooms, the
+  portals placed, the collision hulls in part space, and a table of meshes
+  that are quantised (positions and UVs as `u16` across the mesh's own
+  bounds, normal and tangent as octahedral `i16` pairs, the cut flag as a
+  bit), carry tangents baked in the content step, are reordered for the vertex cache and fetch, and are coded with
+  `meshopt` 0.6.2 (`u16` indices under 65 536 vertices). There is no recipe and
+  no face provenance. The tangent generator is the caller's (`TangentFn`, passed to
+  `write_cooked`), because mikktspace's Rust implementation is a crate named for
+  Bevy and `ashlar` links none; `ashlar_content::mikktspace_tangents` is the one
+  Bevy's `Mesh::generate_tangents` uses, and a test holds the two equal.
+  `CookedBuilding::read` decodes it with no kernel; it
+  walks `pieces(level)` exactly as `MeshedBuilding::pieces` does and answers
+  `BoundSlots`, so `MaterialLibrary::check_for` takes either. Version 1 is
+  unchanged and still reads (`BakedBuilding::read`), `Content::cooked_buildings`
+  chooses which the content step writes (the cache keeps version 1 either
+  way), and `ashlar-bevy`'s loader branches on the version: a cooked file's
+  meshes become labelled sub-assets (`file.ashlar#mesh3`) made on the IO pool
+  with `RenderAssetUsages::RENDER_WORLD`, and each spawned piece carries the
+  `Aabb` of its mesh because no CPU copy is left to measure. `BakedBuildingAsset`
+  is one type for both (`full`, `cooked`, `mesh_handles`).
+- **A prop's face sources are stored only when something reads them.** A table
+  record whose faces are all plain body faces sets a new flag bit and omits the
+  eight bytes a triangle; it reads back identically. Files without it read as
+  before, and building tables never set it.
+
 - **Concatenated levels of detail** (2026-09-28). `LodPolicy::cell:
   Option<LodCell>` (`#[serde(default)]`, so every older ladder reads and
   draws placed pieces as before) bakes a level concatenated: every placed

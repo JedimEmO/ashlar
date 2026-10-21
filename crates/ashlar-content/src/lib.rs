@@ -188,6 +188,7 @@ pub struct Content {
     encoding: TextureEncoding,
     raw_namespaces: Vec<String>,
     review_pngs: bool,
+    cooked_buildings: bool,
     cache: Option<cache::Cache>,
 }
 
@@ -288,6 +289,7 @@ impl Content {
             encoding: TextureEncoding::Raw,
             raw_namespaces: Vec::new(),
             review_pngs: false,
+            cooked_buildings: false,
             cache: None,
         }
     }
@@ -299,6 +301,17 @@ impl Content {
     #[must_use]
     pub fn cache(mut self, directory: Option<impl Into<PathBuf>>) -> Self {
         self.cache = directory.map(|directory| cache::Cache::new(directory.into()));
+        self
+    }
+
+    /// Write each building as the cooked file a game draws (version 2:
+    /// quantised, tangents baked, no recipe, no face provenance) instead of
+    /// the full file. The cache keeps the full file either way, so cooking
+    /// again costs the cook and not a meshing. Off by default: the full file
+    /// is what a tool that edits or inspects a building reads.
+    #[must_use]
+    pub fn cooked_buildings(mut self, cooked: bool) -> Self {
+        self.cooked_buildings = cooked;
         self
     }
 
@@ -521,7 +534,13 @@ impl Content {
         let (data, triangles, collision, elapsed, cached) = if let Some(data) = hit {
             let baked = BakedBuilding::read(&data)?;
             let collision = CollisionFile::from_baked(&baked)?;
-            (data, baked.triangles(), collision, Duration::ZERO, true)
+            let triangles = baked.triangles();
+            let data = if self.cooked_buildings {
+                baked.write_cooked(&mikktspace_tangents)?
+            } else {
+                data
+            };
+            (data, triangles, collision, Duration::ZERO, true)
         } else {
             let started = Instant::now();
             let baked = ashlar_manifold::bake(building, ladder, &mesher)?;
@@ -531,6 +550,11 @@ impl Content {
                 cache.store_building(key, &data)?;
             }
             let collision = CollisionFile::from_baked(&baked)?;
+            let data = if self.cooked_buildings {
+                baked.write_cooked(&mikktspace_tangents)?
+            } else {
+                data
+            };
             (data, baked.triangles(), collision, elapsed, false)
         };
         self.write_file(path, &data)?;
@@ -1110,4 +1134,70 @@ fn override_key(binding: &Binding) -> String {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     format!("{}--{hash:016x}", binding.material)
+}
+
+/// The tangents Bevy's `Mesh::generate_tangents` makes, which is what a
+/// renderer computed for every building mesh at spawn before the cooked file:
+/// mikktspace over the indexed mesh, a tangent written per corner so the last
+/// corner of a vertex wins, and the handedness flipped because mikktspace
+/// assumes a left-handed frame. Pass it to
+/// [`BakedBuilding::write_cooked`](ashlar::BakedBuilding::write_cooked).
+///
+/// # Errors
+///
+/// The text of mikktspace's refusal, for a mesh it cannot make tangents for.
+pub fn mikktspace_tangents(input: &ashlar::TangentInput<'_>) -> Result<Vec<[f32; 4]>, String> {
+    struct Geometry<'a> {
+        input: &'a ashlar::TangentInput<'a>,
+        out: Vec<[f32; 4]>,
+    }
+
+    impl Geometry<'_> {
+        fn index(&self, face: usize, vert: usize) -> usize {
+            self.input.indices[face * 3 + vert] as usize
+        }
+    }
+
+    impl bevy_mikktspace::Geometry for Geometry<'_> {
+        fn num_faces(&self) -> usize {
+            self.input.indices.len() / 3
+        }
+
+        fn num_vertices_of_face(&self, _: usize) -> usize {
+            3
+        }
+
+        fn position(&self, face: usize, vert: usize) -> [f32; 3] {
+            self.input.positions[self.index(face, vert)]
+        }
+
+        fn normal(&self, face: usize, vert: usize) -> [f32; 3] {
+            self.input.normals[self.index(face, vert)]
+        }
+
+        fn tex_coord(&self, face: usize, vert: usize) -> [f32; 2] {
+            self.input.uvs[self.index(face, vert)]
+        }
+
+        fn set_tangent(
+            &mut self,
+            tangent_space: Option<bevy_mikktspace::TangentSpace>,
+            face: usize,
+            vert: usize,
+        ) {
+            let at = self.index(face, vert);
+            self.out[at] = tangent_space.unwrap_or_default().tangent_encoded();
+        }
+    }
+
+    let mut geometry = Geometry {
+        input,
+        out: vec![[0.0; 4]; input.positions.len()],
+    };
+    bevy_mikktspace::generate_tangents(&mut geometry).map_err(|error| format!("{error:?}"))?;
+    Ok(geometry
+        .out
+        .into_iter()
+        .map(|t| [t[0], t[1], t[2], -t[3]])
+        .collect())
 }

@@ -18,6 +18,8 @@ categories = ["game-development", "graphics"]
 # so a caller of this crate names `ashlar::MaterialLibrary` as it always did.
 ashlar-surface.workspace = true
 glam.workspace = true
+# The cooked building file's entropy coding; see the workspace table.
+meshopt.workspace = true
 # The baked building file's manifest: the recipe and each level's structure,
 # readable and diffable, beside a binary table of meshes.
 ron.workspace = true

@@ -74,7 +74,7 @@ pub struct InstanceCollider {
 /// One placed element of a merge group: what a
 /// [`FaceSource::operand`](crate::FaceSource::operand) of the group's meshes
 /// indexes.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Operand {
     /// The instance placing the element.
     pub instance: String,

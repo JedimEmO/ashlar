@@ -113,7 +113,7 @@ fn frame(
         else {
             continue;
         };
-        let Some(level) = baked.0.level(0) else {
+        let Some(level) = baked.full().and_then(|full| full.level(0)) else {
             continue;
         };
         let (mut low, mut high) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));

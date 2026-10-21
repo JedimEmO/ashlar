@@ -59,7 +59,9 @@ pub const IDENTIFIER: [u8; 12] = [
     0xAB, b'A', b'S', b'H', b'B', b'L', b'D', b'G', 0x0D, 0x0A, 0x1A, 0x0A,
 ];
 
-/// The format version this crate writes and the only one it reads.
+/// The version of the full file, which [`BakedBuilding::write`] writes and
+/// [`BakedBuilding::read`] reads. The cooked file is
+/// [`COOKED_VERSION`](crate::COOKED_VERSION).
 pub const VERSION: u32 = 1;
 
 /// One level of detail: the building's drawable geometry, simplified or not.
@@ -97,8 +99,10 @@ pub enum BakedError {
     /// The bytes do not start with [`IDENTIFIER`].
     #[error("not a baked ashlar building")]
     Identifier,
-    /// A version this crate does not read.
-    #[error("baked building version {0}; this crate reads version {VERSION}")]
+    /// A version this reader does not read: [`BakedBuilding`] reads the full
+    /// file, version 1, and a cooked file, version 2, is a
+    /// [`CookedBuilding`](crate::CookedBuilding).
+    #[error("baked building version {0}; this reader reads version {VERSION}")]
     Version(u32),
     /// A length or offset points past the end of the file.
     #[error("baked building is truncated at {0}")]

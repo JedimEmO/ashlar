@@ -90,6 +90,8 @@ mod collision;
 pub mod collision_file;
 mod concat;
 mod container;
+mod cooked;
+mod cooked_mesh;
 mod coplanar;
 mod damage;
 mod geometry;
@@ -108,11 +110,20 @@ pub use ashlar_surface::{
 };
 pub use baked::{BakedBuilding, BakedError, BakedLevel};
 pub use collision::{Collision, ConvexSolid};
+pub use cooked::{
+    COOKED_VERSION, CookedBatch, CookedBuilding, CookedCollider, CookedElement, CookedGroup,
+    CookedHull, CookedInstance, CookedLevel, CookedPiece, CookedPortal,
+};
+pub use cooked_mesh::{
+    CookedIndices, CookedMesh, CookedMeshError, TangentFn, TangentInput, decode_mesh, encode_mesh,
+    oct_decode,
+};
 pub use coplanar::{CoplanarOverlap, CoplanarTolerance};
 pub use lod::{LodCell, LodPolicy, MIN_SEGMENTS};
 /// The baked building file's identifier and version.
 pub mod baked_file {
     pub use crate::baked::{IDENTIFIER, VERSION};
+    pub use crate::cooked::COOKED_VERSION;
 }
 pub use damage::{Damage, DamageLog};
 pub use geometry::{Axis, Geometry, MAX_ARRAY_COUNT, MAX_HULL_POINTS, MirrorPlane, Pose, Shape};

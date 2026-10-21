@@ -118,6 +118,9 @@ tempfile.workspace = true
 # The `impostor` example bakes the atlas it draws, which a game would have read
 # off disk; the baker is a content-step crate and stays a dev-dependency.
 ashlar-impostor.workspace = true
+# The cooked-building test bakes through the content step and checks its tangents
+# against Bevy's own generator.
+ashlar-content.workspace = true
 
 # The join `AshlarPlugin` makes, done by hand: a meshed building and a material
 # library of baked files through `drawables`, no tool features, one window. Its

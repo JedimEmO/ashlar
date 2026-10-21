@@ -1,6 +1,7 @@
 //! The content step writes what the game path reads.
 use ashlar::{
-    BakedBuilding, Building, Element, Geometry, Instance, LodPolicy, MaterialLibrary, Part, Surface,
+    BakedBuilding, Building, CookedBuilding, Element, Geometry, Instance, LodPolicy,
+    MaterialLibrary, Part, Surface,
 };
 use ashlar_content::{Content, LIBRARY_FILE};
 use ashlar_material::stdlib;
@@ -412,4 +413,28 @@ fn a_prop_lands_where_the_game_path_reads_it() {
         Err(ContentError::Prop(_))
     ));
     assert!(!root.path().join("props/invalid.ashprop").exists());
+}
+
+#[test]
+fn a_content_step_can_write_the_cooked_building() {
+    let root = tempfile::tempdir().expect("a temp dir");
+    let full = Content::new(root.path());
+    let cooked = Content::new(root.path()).cooked_buildings(true);
+    let full_written = full
+        .write_building("buildings/full.ashlar", &building(), &LodPolicy::ladder())
+        .expect("the full building writes");
+    let cooked_written = cooked
+        .write_building("buildings/cooked.ashlar", &building(), &LodPolicy::ladder())
+        .expect("the cooked building writes");
+    let bytes = std::fs::read(root.path().join("buildings/cooked.ashlar")).expect("written");
+    assert!(CookedBuilding::is_cooked(&bytes));
+    let read = CookedBuilding::read(&bytes).expect("reads back");
+    assert_eq!(read.levels.len(), cooked_written.triangles.len());
+    assert_eq!(cooked_written.triangles, full_written.triangles);
+    assert!(cooked_written.bytes < full_written.bytes);
+    // The collision file is the same either way.
+    assert_eq!(
+        std::fs::read(root.path().join("buildings/cooked.collision")).expect("written"),
+        std::fs::read(root.path().join("buildings/full.collision")).expect("written"),
+    );
 }

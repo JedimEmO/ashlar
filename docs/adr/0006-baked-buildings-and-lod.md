@@ -306,3 +306,31 @@ counted cells in the settlement's frame, shared between buildings; `bake`
 concatenates each building in its own frame from its own origin, so a city
 baked building by building has at least that many.
 `LodPolicy::ladder()` sets no cell; a game chooses where it wants one.
+
+## The cooked file (version 2)
+
+The full file is what a content step caches and a tool inspects: the recipe,
+every triangle's provenance, meshes in full precision. A game that draws a
+building pays for all of it, and pays on the thread that spawns it, so a
+second file is cut from the first at bake time. It holds the structure the
+renderer and the runtime ask about (placements, the palettes their slots wear,
+levels, groups with bounds and operands, rooms, portals, collision hulls) and
+a table of meshes made ready for a GPU: quantised against their own bounds,
+tangents generated once (by a generator the caller passes: mikktspace's Rust
+crate is named for Bevy and `ashlar` links none), reordered for the vertex
+cache and entropy-coded.
+There is no recipe in it, so a game that reads it links no kernel and cannot
+edit a building back; the content cache keeps version 1 for that.
+
+Three choices are worth saying why. UVs are quantised with the positions and
+not stored as half floats, because they are metres and run to hundreds on a
+wall, where a half float's step is centimetres and a texture would swim.
+Normal and tangent are octahedral `i16`, which holds the axes exactly, so a
+flat face is one repeated value and the coder takes it for almost nothing.
+And a mesh no coarser level changed is one record at every level, which the
+full file already did and the cooked one keeps.
+
+Both versions read. The loader chooses by the version word, a cooked file's
+meshes are made in the loader (an asset loader runs on the IO pool) and live
+in the render world alone, and since a mesh with no CPU copy cannot be measured
+the spawned piece carries the box the file recorded.

@@ -62,6 +62,35 @@ pub(crate) fn open<'a>(
     })
 }
 
+/// The version a file declares, once its identifier checks out. How a reader
+/// that handles several tells which one it was given.
+pub(crate) fn version_of(bytes: &[u8], identifier: &[u8; 12]) -> Result<u32, ContainerError> {
+    let mut cursor = Cursor { bytes, at: 0 };
+    if cursor.take(identifier.len(), "identifier")? != identifier {
+        return Err(ContainerError::Identifier);
+    }
+    cursor.u32("version")
+}
+
+/// The whole file around a table already built as bytes.
+pub(crate) fn write_raw(
+    identifier: &[u8; 12],
+    version: u32,
+    manifest: &str,
+    count: u64,
+    table: &[u8],
+) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(32 + manifest.len() + table.len());
+    bytes.extend_from_slice(identifier);
+    bytes.extend_from_slice(&version.to_le_bytes());
+    bytes.extend_from_slice(&(manifest.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(manifest.as_bytes());
+    bytes.extend_from_slice(&count.to_le_bytes());
+    bytes.extend_from_slice(&(table.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(table);
+    bytes
+}
+
 /// The whole file: identifier, version, manifest and table.
 pub(crate) fn write(
     identifier: &[u8; 12],
@@ -130,7 +159,9 @@ pub(crate) fn drawable(mesh: TriangleMesh) -> Result<TriangleMesh, ContainerErro
 ///   vertex;
 /// - bit 2, [`ATTRIBUTED`]: after those, a `u32` count of named attributes, and
 ///   each as a `u32` name length, the UTF-8 name, a `u32` kind
-///   ([`VertexData`]'s variant, in declaration order) and its values.
+///   ([`VertexData`]'s variant, in declaration order) and its values;
+/// - bit 3, [`BODY_ONLY`]: the face sources are absent and every face reads
+///   back as `FaceSource::BODY`. Only a prop's table sets it.
 ///
 /// A mesh with no vertex data sets neither new bit and writes the bytes it
 /// always did.
@@ -147,6 +178,10 @@ pub(crate) struct MeshTable {
 const SHADED: u32 = 1;
 const COLOURED: u32 = 1 << 1;
 const ATTRIBUTED: u32 = 1 << 2;
+/// Bit 3, [`BODY_ONLY`]: every face is a plain body face of operand 0 and the
+/// face sources are not stored. A prop's faces all are, and the sources were
+/// eight bytes a triangle that nothing reads.
+const BODY_ONLY: u32 = 1 << 3;
 
 const ORIGIN_BODY: u32 = 0;
 const ORIGIN_CUTTER: u32 = 1 << 30;
@@ -173,11 +208,25 @@ impl MeshTable {
             &mesh.indices,
             &mesh.sources,
             Some(mesh),
+            false,
+        )
+    }
+
+    /// A prop's mesh: the same record, but with no face sources when every
+    /// face is a plain body face, which is what a generator's faces are.
+    pub(crate) fn push_prop(&mut self, mesh: &TriangleMesh) -> u32 {
+        self.record(
+            &mesh.positions,
+            Some((&mesh.normals, &mesh.uvs)),
+            &mesh.indices,
+            &mesh.sources,
+            Some(mesh),
+            true,
         )
     }
 
     pub(crate) fn push_collider(&mut self, positions: &[DVec3], indices: &[u32]) -> u32 {
-        self.record(positions, None, indices, &[], None)
+        self.record(positions, None, indices, &[], None, false)
     }
 
     #[expect(
@@ -191,6 +240,7 @@ impl MeshTable {
         indices: &[u32],
         sources: &[FaceSource],
         vertex_data: Option<&TriangleMesh>,
+        omit_body_sources: bool,
     ) -> u32 {
         let colors = vertex_data.and_then(|mesh| mesh.colors.as_ref());
         let attributes = vertex_data
@@ -205,6 +255,13 @@ impl MeshTable {
         }
         if attributes.is_some() {
             flags |= ATTRIBUTED;
+        }
+        let body_only = omit_body_sources
+            && shading.is_some()
+            && !sources.is_empty()
+            && sources.iter().all(|source| *source == FaceSource::BODY);
+        if body_only {
+            flags |= BODY_ONLY;
         }
         let start = self.bytes.len();
         let out = &mut self.bytes;
@@ -229,7 +286,7 @@ impl MeshTable {
         for index in indices {
             out.extend_from_slice(&index.to_le_bytes());
         }
-        for source in sources {
+        for source in sources.iter().filter(|_| !body_only) {
             out.extend_from_slice(&source.operand.to_le_bytes());
             let origin = match source.origin {
                 FaceOrigin::Cutter(k) => ORIGIN_CUTTER | k,
@@ -344,13 +401,19 @@ pub(crate) fn read_table(bytes: &[u8], count: usize) -> Result<Vec<TriangleMesh>
         let indices = cursor.u32("mesh index count")? as usize;
         let faces = cursor.u32("mesh face count")? as usize;
         let flags = cursor.u32("mesh flags")?;
-        if flags & !(SHADED | COLOURED | ATTRIBUTED) != 0 {
+        if flags & !(SHADED | COLOURED | ATTRIBUTED | BODY_ONLY) != 0 {
             return Err(ContainerError::Mesh(format!(
                 "unknown mesh flags {flags:#x}"
             )));
         }
         let shaded = flags & SHADED != 0;
         let coloured = flags & COLOURED != 0;
+        let body_only = flags & BODY_ONLY != 0;
+        if body_only && (!shaded || faces * 3 != indices) {
+            return Err(ContainerError::Mesh(
+                "a mesh with no face sources is not whole triangles".into(),
+            ));
+        }
         // Every array's bytes are checked against what is left before anything
         // is reserved for it, so a corrupt count is a refusal and never an
         // allocation the size of the count.
@@ -358,7 +421,9 @@ pub(crate) fn read_table(bytes: &[u8], count: usize) -> Result<Vec<TriangleMesh>
         let needed = vertices
             .checked_mul(per_vertex)
             .and_then(|bytes| bytes.checked_add(indices.checked_mul(4)?))
-            .and_then(|bytes| bytes.checked_add(faces.checked_mul(8)?))
+            .and_then(|bytes| {
+                bytes.checked_add(if body_only { 0 } else { faces.checked_mul(8)? })
+            })
             .ok_or(ContainerError::Truncated("mesh arrays"))?;
         if needed > cursor.remaining() {
             return Err(ContainerError::Truncated("mesh arrays"));
@@ -385,7 +450,10 @@ pub(crate) fn read_table(bytes: &[u8], count: usize) -> Result<Vec<TriangleMesh>
             index_list.push(index);
         }
         let mut sources = Vec::with_capacity(faces);
-        for _ in 0..faces {
+        if body_only {
+            sources.resize(faces, FaceSource::BODY);
+        }
+        for _ in 0..if body_only { 0 } else { faces } {
             let operand = cursor.u32("face sources")?;
             let origin = cursor.u32("face sources")?;
             let index = origin & !ORIGIN_KIND;

@@ -80,7 +80,7 @@ impl AssetLoader for GzBuildingLoader {
         flate2::read::GzDecoder::new(gzipped.as_slice()).read_to_end(&mut bytes)?;
         let building = ashlar::BakedBuilding::read(&bytes)
             .map_err(|error| format!("reading {}: {error}", load_context.path()))?;
-        Ok(BakedBuildingAsset(building))
+        Ok(BakedBuildingAsset::from(building))
     }
 
     fn extensions(&self) -> &[&str] {
@@ -317,7 +317,7 @@ fn spawned(
     for message in messages.read() {
         let Some((baked, library)) = roots.get(message.entity).ok().and_then(|root| {
             Some((
-                &buildings.get(&root.building)?.0,
+                buildings.get(&root.building)?.full()?,
                 &libraries.get(&root.materials)?.0,
             ))
         }) else {

@@ -434,7 +434,7 @@ impl Prop {
                 }
                 pieces.push(ManifestPiece {
                     material: piece.material.clone(),
-                    mesh: table.push(&piece.mesh),
+                    mesh: table.push_prop(&piece.mesh),
                 });
             }
             levels.push(ManifestLevel {

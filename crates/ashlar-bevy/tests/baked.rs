@@ -425,8 +425,9 @@ fn a_changed_building_is_spawned_again() {
             .world_mut()
             .resource_mut::<Assets<ashlar_bevy::baked::BakedBuildingAsset>>();
         let mut asset = buildings.get_mut(id).unwrap();
-        asset.0.levels.truncate(1);
-        asset.0.levels[0].until = None;
+        let full = asset.full_mut().expect("a full building");
+        full.levels.truncate(1);
+        full.levels[0].until = None;
     }
     app.update();
     settle(&mut app, &[one]);
@@ -473,8 +474,9 @@ fn a_changed_building_takes_its_disabled_pieces_with_it() {
     {
         let mut buildings = world.resource_mut::<Assets<ashlar_bevy::baked::BakedBuildingAsset>>();
         let mut asset = buildings.get_mut(id).unwrap();
-        asset.0.levels.truncate(1);
-        asset.0.levels[0].until = None;
+        let full = asset.full_mut().expect("a full building");
+        full.levels.truncate(1);
+        full.levels[0].until = None;
     }
     app.update();
     settle(&mut app, &[one]);
