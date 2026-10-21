@@ -13,6 +13,11 @@ readme = "README.md"
 keywords = ["procedural", "gamedev", "building", "material", "asset-pipeline"]
 categories = ["game-development"]
 
+[features]
+# Block-compressed output (BC7, BC5, BC6H) for `Content::block_compressed`.
+# Off by default for the encoder's sake, like `zstd` in the crates below.
+bc = ["ashlar-material/bc", "ashlar-impostor/bc"]
+
 [dependencies]
 ashlar.workspace = true
 ashlar-manifold.workspace = true

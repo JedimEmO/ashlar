@@ -75,6 +75,16 @@ zstd = { version = "0.13.3", default-features = false }
 # The version is the one Bevy 0.19.1 already pins, so `cargo deny`'s duplicate
 # rule stays green.
 tracing = { version = "0.1.44", default-features = false }
+# Block compression for the KTX2 writer's BC7, BC5 and BC6H, behind
+# `ashlar-material`'s `bc` feature: the Intel ISPC kernels with prebuilt object
+# code, which is the encoder the `ctt` crate (0.6.0, the texture conversion
+# library) vendors and calls. `ctt` itself is a whole pipeline that owns the
+# container, the mip chain and the colour conversion, and ashlar already has
+# all three (renormalised normals and widened roughness are the point of its
+# own chain); its encoder crate takes a 4x4-aligned surface and answers blocks,
+# which is the half this writer is missing. Licence `(MIT OR Apache-2.0) AND
+# MIT`, both on the allow list; no C++ build and no `ispc` on PATH.
+ctt-intel-texture-compressor = { version = "0.6.0" }
 
 # Internal crates. `path` is what the workspace builds against; `version` is
 # what a published crate records, and it keeps `cargo deny` from reading these

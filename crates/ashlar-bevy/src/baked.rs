@@ -385,6 +385,28 @@ pub fn abrupt(range: &VisibilityRange) -> VisibilityRange {
     )
 }
 
+/// Say once, when the renderer is up, whether the adapter can sample the
+/// block-compressed maps a content step writes.
+///
+/// A device without BC is outside what the baked set supports and no fallback
+/// set is shipped, so the failure to name is the first one a person would
+/// otherwise meet: every map failing to load with the loader's own message,
+/// one line a texture. One clear line up front says why.
+fn report_texture_compression(
+    support: Res<bevy::image::CompressedImageFormatSupport>,
+    adapter: Option<Res<bevy::render::renderer::RenderAdapterInfo>>,
+) {
+    let name = adapter.map_or_else(|| "unknown adapter".to_owned(), |info| info.name.clone());
+    if support.0.contains(bevy::image::CompressedImageFormats::BC) {
+        tracing::info!("texture compression: BC7, BC5 and BC6H available on {name}");
+    } else {
+        tracing::error!(
+            "texture compression: {name} reports no BC support (TEXTURE_COMPRESSION_BC); \
+             baked materials and impostors are block-compressed and will fail to load on it"
+        );
+    }
+}
+
 impl Plugin for AshlarPlugin {
     fn build(&self, app: &mut App) {
         app.init_asset::<BakedBuildingAsset>()
@@ -407,6 +429,11 @@ impl Plugin for AshlarPlugin {
                     crate::levels::hold_levels,
                 )
                     .chain(),
+            )
+            .add_systems(
+                Update,
+                report_texture_compression
+                    .run_if(resource_added::<bevy::image::CompressedImageFormatSupport>),
             );
         // A prop's last level may be an impostor, drawn through its own
         // material; see `ImpostorPlugin` for why adding it here is safe when a

@@ -22,6 +22,8 @@ all-features = true
 # `ashlar-material`'s writer. Off by default for that crate's reason: the
 # encoder is a C library, and only the step that writes assets to disk wants it.
 zstd = ["ashlar-material/zstd"]
+# BC7 atlases, forwarded to `ashlar-material`'s block encoder.
+bc = ["ashlar-material/bc"]
 
 [dependencies]
 # The layout both halves agree on, and the mesh type a prop is handed over in.

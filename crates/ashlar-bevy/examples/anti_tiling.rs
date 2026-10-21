@@ -82,6 +82,7 @@ fn library(key: &str) -> anyhow::Result<MaterialLibrary> {
         resolution: Some(1024),
         threads: std::num::NonZeroUsize::new(8),
         backend: &bake_with_report,
+        encoding: ashlar_material::export::TextureEncoding::default(),
     })?;
     for set in exported.sets {
         for (path, bytes) in set.files(Supercompression::Zstd)? {

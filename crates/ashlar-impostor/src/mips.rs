@@ -22,7 +22,10 @@
 //! next level would average neighbouring frames into each other.
 
 use ashlar_material::bake::{Encoded, PlaneFormat, linear_to_srgb};
-use ashlar_material::ktx2::{self, Ktx2Error, Supercompression};
+use ashlar_material::{
+    export::TextureEncoding,
+    ktx2::{self, BlockFormat, Ktx2Error, Supercompression},
+};
 
 use crate::raster::{byte, srgb_to_linear};
 use crate::{CUTOFF, ImpostorAtlas};
@@ -122,11 +125,32 @@ impl ImpostorAtlas {
     /// `supercompression`; `Supercompression::Zstd` needs this crate's `zstd`
     /// feature.
     pub fn ktx2(&self, supercompression: Supercompression) -> Result<ImpostorFiles, Ktx2Error> {
+        self.ktx2_encoded(supercompression, TextureEncoding::Raw)
+    }
+
+    /// The same, with the maps stored as `encoding` says.
+    ///
+    /// `BlockCompressed` writes both as BC7: the albedo in sRGB with its
+    /// coverage alpha, and the normal and depth map linear with the depth in
+    /// alpha. Not BC5 for the normal, because the depth rides in the fourth
+    /// channel and BC7 keeps all four at eight bits. Needs this crate's `bc`
+    /// feature, and answers [`Ktx2Error::NoEncoder`] without it.
+    pub fn ktx2_encoded(
+        &self,
+        supercompression: Supercompression,
+        encoding: TextureEncoding,
+    ) -> Result<ImpostorFiles, Ktx2Error> {
         let maps = self.mips();
         let size = self.size();
+        let write = |map: &Encoded, block: BlockFormat| match encoding {
+            TextureEncoding::BlockCompressed => {
+                ktx2::write_block(map, size, block, supercompression)
+            }
+            _ => ktx2::write_with(map, size, supercompression),
+        };
         Ok(ImpostorFiles {
-            albedo: ktx2::write_with(&maps.albedo, size, supercompression)?,
-            normal_depth: ktx2::write_with(&maps.normal_depth, size, supercompression)?,
+            albedo: write(&maps.albedo, BlockFormat::Bc7Srgb)?,
+            normal_depth: write(&maps.normal_depth, BlockFormat::Bc7Unorm)?,
         })
     }
 }

@@ -17,6 +17,7 @@ fn request<'a>(
         resolution: Some(256),
         threads: std::num::NonZeroUsize::new(2),
         backend: &bake_with_report,
+        encoding: ashlar_material::export::TextureEncoding::default(),
     }
 }
 

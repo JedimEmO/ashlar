@@ -47,8 +47,9 @@
 //! The material is always **forward**: its maps are not where Bevy's deferred
 //! prepass would look for them, so a deferred camera draws it in its forward
 //! pass beside the deferred geometry. The normal map is read as three
-//! channels, which is what the content step writes; a two-channel map (BC5 or
-//! RG) is not rebuilt from its red and green as Bevy's own read would.
+//! channels; one whose blue reads exactly zero is a two-channel map (BC5, which
+//! is what the content step writes for a block-compressed bake), and its z is
+//! rebuilt from the red and green as Bevy's own read does.
 //!
 //! # Where it lives in a game
 //!

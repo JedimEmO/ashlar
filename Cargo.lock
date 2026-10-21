@@ -370,6 +370,7 @@ version = "0.1.0"
 dependencies = [
  "ashlar-strands",
  "ashlar-surface",
+ "ctt-intel-texture-compressor",
  "glam",
  "ktx2",
  "naga",
@@ -2567,6 +2568,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "ctt-intel-texture-compressor"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7fde7d8720e4046e78f6f00fc4cc40f2203bbf2c5095c787129baacb1c014036"
+dependencies = [
+ "cc",
+ "ctt-intel-texture-compressor-prebuilt",
+ "ispc-build-utils",
+]
+
+[[package]]
+name = "ctt-intel-texture-compressor-prebuilt"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cc71ae3da55d5b0fa24389fcf4bde84efcef4158192742437553ff17db61b575"
+dependencies = [
+ "ispc-build-utils",
+]
+
+[[package]]
 name = "cursor-icon"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3616,6 +3637,15 @@ name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
+
+[[package]]
+name = "ispc-build-utils"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e7febad5267887f09e45eff88910e9a9793936d9a8c2e0a8501b4e733998aaf3"
+dependencies = [
+ "find-msvc-tools",
+]
 
 [[package]]
 name = "itertools"

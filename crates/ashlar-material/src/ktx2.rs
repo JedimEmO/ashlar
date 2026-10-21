@@ -79,6 +79,10 @@
 use crate::bake::{Encoded, PlaneFormat};
 use crate::mips::levels;
 
+mod block;
+pub use block::BlockFormat;
+pub use block::write_block;
+
 /// The twelve bytes every KTX2 file starts with: `«KTX 20»\r\n\x1A\n`.
 pub const IDENTIFIER: [u8; 12] = [
     0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A,
@@ -155,6 +159,18 @@ pub enum Ktx2Error {
         /// What the encoder said.
         reason: String,
     },
+    /// A block-compressed write over a map that is not in the raw format the
+    /// block format compresses.
+    #[error("block compression: the format wants a {expected:?} map and this is {found:?}")]
+    Source {
+        /// The raw format the block format compresses.
+        expected: PlaneFormat,
+        /// The format the map was in.
+        found: PlaneFormat,
+    },
+    /// Block compression was asked for by a build without the `bc` feature.
+    #[error("block compression: ashlar-material was built without its `bc` feature")]
+    NoEncoder,
     /// Not one plain 2D image: an array, a cube map or a volume.
     #[error(
         "not a plain 2D KTX2 texture: {faces} faces, {layers} layers, depth {depth}, \
@@ -235,9 +251,9 @@ impl Supercompression {
     /// the stored bytes are not texels, so there is nothing for a GPU upload to
     /// be aligned for, and padding between levels would be bytes committed for
     /// nothing.
-    const fn alignment(self, format: PlaneFormat) -> usize {
+    const fn alignment(self, unsupercompressed: usize) -> usize {
         match self {
-            Self::None => alignment(format),
+            Self::None => unsupercompressed,
             #[cfg(feature = "zstd")]
             Self::Zstd => 1,
         }
@@ -356,14 +372,6 @@ pub fn write(encoded: &Encoded, resolution: u32) -> Result<Vec<u8>, Ktx2Error> {
 /// 1024 squared that is around a second per map at `ZSTD_LEVEL`, which is
 /// several times what baking the map cost; it is a content step, and the
 /// numbers are on `ZSTD_LEVEL`.
-// Offsets and lengths inside a file this function has already laid out and
-// bounded: the descriptor and the key/value block are under a kilobyte, the
-// level count is under a hundred, and a level offset is an index into a `Vec`
-// that exists. Each is written in the width the container declares for it.
-#[allow(
-    clippy::cast_possible_truncation,
-    reason = "container field widths; every value is bounded by the file just laid out"
-)]
 pub fn write_with(
     encoded: &Encoded,
     resolution: u32,
@@ -394,9 +402,6 @@ pub fn write_with(
         }
     }
 
-    // What goes in the file, which is the encoder's bytes or those bytes
-    // compressed. Done before the layout because a compressed level's length is
-    // not a function of anything the caller said: it has to be measured.
     let stored = encoded
         .mips
         .iter()
@@ -407,8 +412,53 @@ pub fn write_with(
                 .map_err(|reason| Ktx2Error::Compress { level, reason })
         })
         .collect::<Result<Vec<_>, _>>()?;
+    Ok(assemble(
+        &Container {
+            vk_format: vk_format(encoded.format),
+            type_size: type_size(encoded.format),
+            descriptor: descriptor(encoded.format),
+            alignment: alignment(encoded.format),
+        },
+        resolution,
+        supercompression,
+        &stored,
+        &encoded.mips,
+    ))
+}
 
-    let descriptor = descriptor(encoded.format);
+/// Everything about a format that the container needs and the levels do not
+/// carry: the same four facts whether the texels are raw or in blocks.
+struct Container {
+    vk_format: u32,
+    type_size: u32,
+    descriptor: Vec<u8>,
+    /// The offset multiple of an unsupercompressed level.
+    alignment: usize,
+}
+
+/// Lay a file out: header, level index, descriptor, key/value block, levels.
+///
+/// `stored` is what goes in the file and `plain` what it is worth
+/// uncompressed, level by level; the two are the same bytes without
+/// supercompression. Shared by the raw writer and the block-compressed one so
+/// the two cannot disagree about the container.
+// Offsets and lengths inside a file this function has already laid out and
+// bounded: the descriptor and the key/value block are under a kilobyte, the
+// level count is under a hundred, and a level offset is an index into a `Vec`
+// that exists. Each is written in the width the container declares for it.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "container field widths; every value is bounded by the file just laid out"
+)]
+fn assemble(
+    container: &Container,
+    resolution: u32,
+    supercompression: Supercompression,
+    stored: &[Vec<u8>],
+    plain: &[Vec<u8>],
+) -> Vec<u8> {
+    let count = stored.len();
+    let descriptor = &container.descriptor;
     let metadata = key_value();
     let index_bytes = count * LEVEL_ENTRY_BYTES;
     let descriptor_at = HEADER_BYTES + index_bytes;
@@ -418,7 +468,7 @@ pub fn write_with(
     // the required level alignment. Walking the chain backwards from the end of
     // the key/value block is what assigns those offsets, and the padding
     // between two levels is whatever that alignment left.
-    let alignment = supercompression.alignment(encoded.format);
+    let alignment = supercompression.alignment(container.alignment);
     let mut cursor = metadata_at + metadata.len();
     let mut offsets = vec![0_usize; count];
     for level in (0..count).rev() {
@@ -430,8 +480,8 @@ pub fn write_with(
     let mut file = vec![0_u8; cursor];
     file[..IDENTIFIER.len()].copy_from_slice(&IDENTIFIER);
     let mut header = Writer::new(&mut file[IDENTIFIER.len()..HEADER_BYTES]);
-    header.u32(vk_format(encoded.format));
-    header.u32(type_size(encoded.format));
+    header.u32(container.vk_format);
+    header.u32(container.type_size);
     header.u32(resolution);
     header.u32(resolution);
     // Depth, layers: zero for a plain 2D image. Faces: one, and not zero.
@@ -458,15 +508,15 @@ pub fn write_with(
         // supercompression the two are one number, and the spec asks for both
         // all the same.
         index.u64(bytes.len() as u64);
-        index.u64(encoded.mips[level].len() as u64);
+        index.u64(plain[level].len() as u64);
     }
 
-    file[descriptor_at..metadata_at].copy_from_slice(&descriptor);
+    file[descriptor_at..metadata_at].copy_from_slice(descriptor);
     file[metadata_at..metadata_at + metadata.len()].copy_from_slice(&metadata);
     for (level, bytes) in stored.iter().enumerate() {
         file[offsets[level]..offsets[level] + bytes.len()].copy_from_slice(bytes);
     }
-    Ok(file)
+    file
 }
 
 /// Read a KTX2 file's header and level index, checking both against the file's
@@ -560,15 +610,20 @@ pub fn inspect(bytes: &[u8]) -> Result<Ktx2Info, Ktx2Error> {
                 found: bytes.len(),
             });
         }
-        if let Some(format) = format {
-            // The size a level of these dimensions comes to, which is the
-            // stored length of a plain file and the *uncompressed* length of a
-            // supercompressed one — the one number that means the same thing
-            // under either scheme, and the one worth checking without a
-            // decoder. A BasisLZ file records zero there and never reaches
-            // here, its `vkFormat` being undefined.
-            let expected = texels(level_size(width, level), level_size(height, level))
-                * format.bytes_per_texel();
+        // The size a level of these dimensions comes to, which is the stored
+        // length of a plain file and the *uncompressed* length of a
+        // supercompressed one: the one number that means the same thing under
+        // either scheme, and the one worth checking without a decoder. A
+        // BasisLZ file records zero there and never reaches here, its
+        // `vkFormat` being undefined. Blocks are whole, so a 1x1 level of a
+        // block format still takes sixteen bytes.
+        let (w, h) = (level_size(width, level), level_size(height, level));
+        let expected = match (BlockFormat::from_vk_format(vk_format), format) {
+            (Some(block), _) => Some(block.level_bytes(w, h)),
+            (None, Some(format)) => Some(texels(w, h) * format.bytes_per_texel()),
+            (None, None) => None,
+        };
+        if let Some(expected) = expected {
             let found = if plain { length } else { uncompressed };
             if found != expected {
                 return Err(Ktx2Error::Level {

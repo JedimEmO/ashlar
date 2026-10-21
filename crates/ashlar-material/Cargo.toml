@@ -24,6 +24,9 @@ all-features = true
 # step that writes assets to disk, `ashlar-content`, turns it on. Nothing on the reading side needs it: a loader decompresses, and
 # `inspect` reads a supercompressed file's claims either way.
 zstd = ["dep:zstd"]
+# Block-compressed KTX2 output (BC7, BC5, BC6H). Off by default for the same
+# reason: the encoder is native code, and only the content step needs it.
+bc = ["dep:ctt-intel-texture-compressor"]
 
 [dependencies]
 # The half of the strand story a game links: the set, the file it goes on disk
@@ -42,6 +45,8 @@ thiserror.workspace = true
 # The `zstd` feature's encoder, and nothing else in the crate touches it. See
 # the workspace table for why the C library rather than a Rust one.
 zstd = { workspace = true, optional = true }
+# The `bc` feature's encoder.
+ctt-intel-texture-compressor = { workspace = true, optional = true }
 
 # A clock for the bake's report in a browser, where `std::time::Instant::now`
 # panics. The version Bevy 0.19.1 already pins, so a web build gets no second

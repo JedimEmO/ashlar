@@ -171,7 +171,15 @@ fn ashlar_read_once(uv: vec2<f32>, ddx: vec2<f32>, ddy: vec2<f32>) -> AshlarRead
         read.base_color = textureSampleGrad(ashlar_base_color_texture, ashlar_base_color_sampler, uv, ddx, ddy);
     }
     if maps.y > 0.5 {
-        var n = textureSampleGrad(ashlar_normal_texture, ashlar_normal_sampler, uv, ddx, ddy).rgb * 2.0 - 1.0;
+        let stored = textureSampleGrad(ashlar_normal_texture, ashlar_normal_sampler, uv, ddx, ddy).rgb;
+        var n = stored * 2.0 - 1.0;
+        // A two-channel map (BC5) reads blue as exactly zero, which a
+        // three-channel one never stores: that would be z of minus one, a
+        // normal pointing into the surface. Rebuild z from x and y as Bevy's
+        // own read does for the maps it flags two-component.
+        if stored.b == 0.0 {
+            n.z = sqrt(max(1.0 - dot(n.xy, n.xy), 0.0));
+        }
         if ashlar_anti_tiling.lattice.w > 0.5 {
             n.y = -n.y;
         }

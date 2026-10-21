@@ -114,6 +114,7 @@ fn assets() -> &'static str {
             resolution: Some(512),
             threads: std::num::NonZeroUsize::new(4),
             backend: &bake_with_report,
+            encoding: ashlar_material::export::TextureEncoding::default(),
         })
         .unwrap();
         for set in exported.sets {

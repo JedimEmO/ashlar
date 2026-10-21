@@ -90,7 +90,7 @@ use ashlar_material::{
     bake::{
         Backend, BakeReport, BakeRequest, Encoded, PlaneFormat, bake_with_report, linear_to_srgb,
     },
-    export::{ExportError, ExportRequest, export, maps},
+    export::{ExportError, ExportRequest, TextureEncoding, export, maps},
     ktx2::{Ktx2Error, Supercompression},
 };
 
@@ -185,6 +185,8 @@ pub struct Content {
     threads: Option<NonZeroUsize>,
     resolution: Option<u32>,
     supercompression: Supercompression,
+    encoding: TextureEncoding,
+    raw_namespaces: Vec<String>,
     review_pngs: bool,
     cache: Option<cache::Cache>,
 }
@@ -283,6 +285,8 @@ impl Content {
             threads: NonZeroUsize::new(8),
             resolution: None,
             supercompression: Supercompression::Zstd,
+            encoding: TextureEncoding::Raw,
+            raw_namespaces: Vec::new(),
             review_pngs: false,
             cache: None,
         }
@@ -310,6 +314,30 @@ impl Content {
     #[must_use]
     pub fn resolution(mut self, resolution: Option<u32>) -> Self {
         self.resolution = resolution;
+        self
+    }
+
+    /// Write the maps as the renderer samples them: BC7 colour and packed
+    /// data, BC5 normals, BC6H emissive, and no height map. Impostor atlases
+    /// are BC7. The `bc` feature must be on, or the first write fails with
+    /// [`Ktx2Error`]'s `NoEncoder`.
+    #[must_use]
+    pub fn block_compressed(mut self, block_compressed: bool) -> Self {
+        self.encoding = if block_compressed {
+            TextureEncoding::BlockCompressed
+        } else {
+            TextureEncoding::Raw
+        };
+        self
+    }
+
+    /// Keep the materials of these key namespaces (`terrain` for
+    /// `terrain:grass`) in the bake's raw formats, height map included, even
+    /// under [`block_compressed`](Self::block_compressed): a game that reads a
+    /// layer's texels on the CPU needs them as bytes, not blocks.
+    #[must_use]
+    pub fn raw_namespaces(mut self, namespaces: &[&str]) -> Self {
+        self.raw_namespaces = namespaces.iter().map(|&name| name.to_owned()).collect();
         self
     }
 
@@ -381,6 +409,8 @@ impl Content {
                             directory.as_bytes(),
                             format!("{:?}", self.resolution).as_bytes(),
                             format!("{:?}", self.supercompression).as_bytes(),
+                            format!("{:?}", self.encoding).as_bytes(),
+                            format!("{:?}", self.raw_namespaces).as_bytes(),
                             &[u8::from(self.review_pngs)],
                         ],
                     ))
@@ -390,6 +420,13 @@ impl Content {
                 .as_ref()
                 .zip(self.cache.as_ref())
                 .and_then(|(key, cache)| cache.materials(key));
+            let encoding = group
+                .materials
+                .keys()
+                .next()
+                .and_then(|key| key.split_once(':'))
+                .filter(|(namespace, _)| self.raw_namespaces.iter().any(|raw| raw == namespace))
+                .map_or(self.encoding, |_| TextureEncoding::Raw);
             let (exported, files) = if let Some((entry, data)) = hit {
                 cached.extend(group.materials.keys().next().cloned());
                 (entry.library, entry.files.into_iter().zip(data).collect())
@@ -401,6 +438,7 @@ impl Content {
                     resolution: self.resolution,
                     threads: self.threads,
                     backend,
+                    encoding,
                 })?;
                 let mut files = Vec::new();
                 for set in &exported.sets {
@@ -640,6 +678,7 @@ impl Content {
                         format!("{settings:?}").as_bytes(),
                         format!("{:?}", self.resolution).as_bytes(),
                         format!("{:?}", self.supercompression).as_bytes(),
+                        format!("{:?}", self.encoding).as_bytes(),
                     ],
                 ))
             })
@@ -711,7 +750,7 @@ impl Content {
             hemispherical: settings.hemispherical,
             threads: self.threads,
         })?;
-        let maps = atlas.ktx2(self.supercompression)?;
+        let maps = atlas.ktx2_encoded(self.supercompression, self.encoding)?;
         let impostor = ImpostorRef {
             albedo: albedo_path,
             normal_depth: normal_path,
