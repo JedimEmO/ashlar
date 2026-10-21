@@ -12,14 +12,6 @@ been released yet, so this section is the whole story so far.
 
 ### Added
 
-- **Bindless anti-tiling** (2026-10-21). `AntiTilingExtension` is `#[bindless]`
-  where the adapter has binding arrays, so every anti-tiled material of a slab
-  shares one bind group and Bevy batches draws across them (the city's batch
-  sets fell from 178 to 64 with the trees). Without binding arrays (the
-  browser) Bevy binds each plainly and the same shader reads plain bindings.
-  Its bindings moved from 100-106 to 50-56 (table 100, data 101 when bindless);
-  a game that wrote its own shader over them must follow.
-
 - **Concatenated levels of detail** (2026-09-28). `LodPolicy::cell:
   Option<LodCell>` (`#[serde(default)]`, so every older ladder reads and
   draws placed pieces as before) bakes a level concatenated: every placed

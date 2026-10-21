@@ -101,38 +101,23 @@ pub struct AntiTilingUniform {
 
 /// The anti-tiling half of an [`AntiTilingMaterial`]: the three maps the
 /// fragment reads through the lattice, and how.
-///
-/// Bindless where the adapter has binding arrays, so every anti-tiled
-/// material of a slab shares one bind group and Bevy batches across them;
-/// without them (the browser) Bevy falls back to one bind group each and the
-/// same shader reads plain bindings. The numbers sit clear of
-/// `StandardMaterial`'s: its bindings run to 30 and its index table is bound
-/// at 0 and its data array at 10, so these start at 50 and the table is at
-/// 100 with the data array at 101.
 #[derive(Asset, AsBindGroup, Clone, Debug, TypePath)]
-#[data(50, AntiTilingUniform, binding_array(101))]
-#[bindless(index_table(range(50..57), binding(100)))]
 pub struct AntiTilingExtension {
     /// The settings; see [`AntiTilingUniform`].
+    #[uniform(100)]
     pub uniform: AntiTilingUniform,
     /// The sRGB base colour map, with its own sampler.
-    #[texture(51)]
-    #[sampler(52)]
+    #[texture(101)]
+    #[sampler(102)]
     pub base_color: Option<Handle<Image>>,
     /// The linear tangent-space normal map.
-    #[texture(53)]
-    #[sampler(54)]
+    #[texture(103)]
+    #[sampler(104)]
     pub normal: Option<Handle<Image>>,
     /// The linear occlusion, roughness and metallic map.
-    #[texture(55)]
-    #[sampler(56)]
+    #[texture(105)]
+    #[sampler(106)]
     pub orm: Option<Handle<Image>>,
-}
-
-impl From<&AntiTilingExtension> for AntiTilingUniform {
-    fn from(extension: &AntiTilingExtension) -> Self {
-        extension.uniform
-    }
 }
 
 /// A standard material whose maps are read without showing their repeat. See
@@ -328,15 +313,12 @@ mod tests {
     fn the_shader_has_both_passes_and_the_bindings_the_extension_declares() {
         assert!(WGSL.contains("#ifdef PREPASS_PIPELINE"));
         assert_eq!(WGSL.matches("@fragment").count(), 3);
-        // The plain bindings the extension declares, then the bindless table
-        // and its data array.
-        for binding in (50..=56).chain(100..=101) {
+        for binding in 100..=106 {
             assert!(
                 WGSL.contains(&format!("@binding({binding})")),
                 "binding {binding}"
             );
         }
-        assert!(WGSL.contains("#ifdef BINDLESS"));
     }
 
     #[test]
