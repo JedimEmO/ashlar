@@ -103,7 +103,7 @@ impl BlockFormat {
 }
 
 #[cfg(feature = "bc")]
-pub use writer::write_block;
+pub use writer::{write_block, write_block_array};
 
 /// Write one encoded map as a block-compressed KTX2 file.
 ///
@@ -117,6 +117,24 @@ pub use writer::write_block;
 #[cfg(not(feature = "bc"))]
 pub fn write_block(
     _encoded: &crate::bake::Encoded,
+    _resolution: u32,
+    _format: BlockFormat,
+    _supercompression: super::Supercompression,
+) -> Result<Vec<u8>, super::Ktx2Error> {
+    Err(super::Ktx2Error::NoEncoder)
+}
+
+/// Write several equally sized maps as one block-compressed 2D array.
+///
+/// This build has no encoder: the `bc` feature is off, so the answer is
+/// always [`Ktx2Error::NoEncoder`](super::Ktx2Error::NoEncoder).
+///
+/// # Errors
+///
+/// Always, here.
+#[cfg(not(feature = "bc"))]
+pub fn write_block_array(
+    _layers: &[crate::bake::Encoded],
     _resolution: u32,
     _format: BlockFormat,
     _supercompression: super::Supercompression,
@@ -264,14 +282,128 @@ mod writer {
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(assemble(
-            &Container {
-                vk_format: format.vk_format(),
-                type_size: 1,
-                descriptor: descriptor(format),
-                // The least common multiple of the block size and four.
-                alignment: BLOCK_BYTES,
-            },
+            &container(format),
             resolution,
+            0,
+            supercompression,
+            &stored,
+            &blocks,
+        ))
+    }
+
+    /// The container facts of a block format.
+    fn container(format: BlockFormat) -> Container {
+        Container {
+            vk_format: format.vk_format(),
+            type_size: 1,
+            descriptor: descriptor(format),
+            // The least common multiple of the block size and four.
+            alignment: BLOCK_BYTES,
+        }
+    }
+
+    /// Write equally sized maps as one block-compressed 2D array, layer `n`
+    /// of the file being `layers[n]`.
+    ///
+    /// Each map carries its own mip chain, which is kept: a level of the file
+    /// holds that level of every layer in order, which is the container's
+    /// layout for an array and what Bevy's loader uploads as a `2d_array`.
+    /// Whether alpha is encoded is decided once over every layer, so the
+    /// layers of an array are all compressed the same way.
+    ///
+    /// # Errors
+    ///
+    /// As [`write_block`], and [`Ktx2Error::Layers`] for no layers or layers
+    /// that carry different numbers of levels.
+    pub fn write_block_array(
+        layers: &[Encoded],
+        resolution: u32,
+        format: BlockFormat,
+        supercompression: Supercompression,
+    ) -> Result<Vec<u8>, Ktx2Error> {
+        let Some(first) = layers.first() else {
+            return Err(Ktx2Error::Layers("an array needs a layer".to_owned()));
+        };
+        if resolution == 0 {
+            return Err(Ktx2Error::Resolution(resolution));
+        }
+        let most = levels(resolution);
+        let count = first.mips.len();
+        if count == 0 || count > most {
+            return Err(Ktx2Error::Levels {
+                levels: count,
+                most,
+                resolution,
+            });
+        }
+        let texel = first.format.bytes_per_texel();
+        for (index, layer) in layers.iter().enumerate() {
+            if layer.format != format.source() {
+                return Err(Ktx2Error::Source {
+                    expected: format.source(),
+                    found: layer.format,
+                });
+            }
+            if layer.mips.len() != count {
+                return Err(Ktx2Error::Layers(format!(
+                    "layer {index} has {} levels and layer 0 has {count}",
+                    layer.mips.len()
+                )));
+            }
+            for (level, bytes) in layer.mips.iter().enumerate() {
+                let size = level_size(resolution, level) as usize;
+                let expected = size * size * texel;
+                if bytes.len() != expected {
+                    return Err(Ktx2Error::Level {
+                        level,
+                        expected,
+                        found: bytes.len(),
+                    });
+                }
+            }
+        }
+        let alpha = format != BlockFormat::Bc6hUfloat
+            && format != BlockFormat::Bc5Unorm
+            && layers.iter().any(|layer| {
+                layer.mips[0]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|texel| texel[3] != 255)
+            });
+        let blocks: Vec<Vec<u8>> = (0..count)
+            .map(|level| {
+                layers
+                    .iter()
+                    .flat_map(|layer| {
+                        encode_level(
+                            &layer.mips[level],
+                            level_size(resolution, level),
+                            format,
+                            alpha,
+                        )
+                    })
+                    .collect()
+            })
+            .collect();
+        let stored = blocks
+            .iter()
+            .enumerate()
+            .map(|(level, bytes)| {
+                supercompression
+                    .store(bytes)
+                    .map_err(|reason| Ktx2Error::Compress { level, reason })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "an array of a few dozen layers"
+        )]
+        let layer_count = layers.len() as u32;
+        Ok(assemble(
+            &container(format),
+            resolution,
+            layer_count,
             supercompression,
             &stored,
             &blocks,

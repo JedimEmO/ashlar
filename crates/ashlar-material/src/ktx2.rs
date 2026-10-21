@@ -81,7 +81,7 @@ use crate::mips::levels;
 
 mod block;
 pub use block::BlockFormat;
-pub use block::write_block;
+pub use block::{write_block, write_block_array};
 
 /// The twelve bytes every KTX2 file starts with: `«KTX 20»\r\n\x1A\n`.
 pub const IDENTIFIER: [u8; 12] = [
@@ -171,6 +171,19 @@ pub enum Ktx2Error {
     /// Block compression was asked for by a build without the `bc` feature.
     #[error("block compression: ashlar-material was built without its `bc` feature")]
     NoEncoder,
+    /// A level's zstd frame did not decompress, or a supercompression scheme
+    /// this crate does not read.
+    #[error("reading level {level}: {reason}")]
+    Decompress {
+        /// Which level, level 0 being the largest.
+        level: usize,
+        /// What the decoder said.
+        reason: String,
+    },
+    /// An array write with no layers, or layers that disagree about their
+    /// levels.
+    #[error("array layers: {0}")]
+    Layers(String),
     /// Not one plain 2D image: an array, a cube map or a volume.
     #[error(
         "not a plain 2D KTX2 texture: {faces} faces, {layers} layers, depth {depth}, \
@@ -420,6 +433,7 @@ pub fn write_with(
             alignment: alignment(encoded.format),
         },
         resolution,
+        0,
         supercompression,
         &stored,
         &encoded.mips,
@@ -453,6 +467,7 @@ struct Container {
 fn assemble(
     container: &Container,
     resolution: u32,
+    layers: u32,
     supercompression: Supercompression,
     stored: &[Vec<u8>],
     plain: &[Vec<u8>],
@@ -484,9 +499,10 @@ fn assemble(
     header.u32(container.type_size);
     header.u32(resolution);
     header.u32(resolution);
-    // Depth, layers: zero for a plain 2D image. Faces: one, and not zero.
+    // Depth: zero for an image. Layers: zero for a plain 2D image and the
+    // array's size for an array. Faces: one, and not zero.
     header.u32(0);
-    header.u32(0);
+    header.u32(layers);
     header.u32(1);
     header.u32(count as u32);
     header.u32(supercompression.scheme());
@@ -641,6 +657,55 @@ pub fn inspect(bytes: &[u8]) -> Result<Ktx2Info, Ktx2Error> {
         levels: count,
         supercompression,
     })
+}
+
+/// A KTX2 file's header claims and its levels as raw bytes, largest first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ktx2Levels {
+    /// What [`inspect`] says of the file.
+    pub info: Ktx2Info,
+    /// Each level's texel or block bytes after any supercompression is undone,
+    /// level 0 first. A level is one tightly packed image.
+    pub levels: Vec<Vec<u8>>,
+}
+
+/// Read a plain 2D KTX2 file's levels, decompressing zstd ones.
+///
+/// For a content step that composes new maps from baked ones (the terrain's
+/// arrays are folded from the layer maps it has just written), so the
+/// bytes it reads are the bytes the renderer would have been given.
+///
+/// # Errors
+///
+/// Whatever [`inspect`] refuses, [`Ktx2Error::Decompress`] for a level that
+/// will not decode or a scheme other than none and zstd, and, without the
+/// `zstd` feature, for any supercompressed file.
+pub fn read_levels(bytes: &[u8]) -> Result<Ktx2Levels, Ktx2Error> {
+    let info = inspect(bytes)?;
+    let mut index =
+        Reader::new(&bytes[HEADER_BYTES..HEADER_BYTES + info.levels * LEVEL_ENTRY_BYTES]);
+    let mut levels = Vec::with_capacity(info.levels);
+    for level in 0..info.levels {
+        let at = offset(index.u64());
+        let length = offset(index.u64());
+        let _uncompressed = index.u64();
+        let stored = &bytes[at..at + length];
+        levels.push(match info.supercompression {
+            0 => stored.to_vec(),
+            #[cfg(feature = "zstd")]
+            ZSTD_SCHEME => zstd::decode_all(stored).map_err(|error| Ktx2Error::Decompress {
+                level,
+                reason: error.to_string(),
+            })?,
+            scheme => {
+                return Err(Ktx2Error::Decompress {
+                    level,
+                    reason: format!("supercompression scheme {scheme} is not read here"),
+                });
+            }
+        });
+    }
+    Ok(Ktx2Levels { info, levels })
 }
 
 /// A `u64` offset or length a file declared, as the `usize` a slice is indexed

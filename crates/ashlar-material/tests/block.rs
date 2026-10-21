@@ -92,3 +92,57 @@ fn supercompressed_blocks_inspect_cleanly() {
     assert_eq!(info.supercompression, 2);
     assert_eq!(info.vk_format, BlockFormat::Bc7Unorm.vk_format());
 }
+
+#[test]
+fn an_array_holds_every_layer_in_every_level() {
+    let layers = [gradient(32, true), gradient(32, true), gradient(32, true)];
+    let file = ktx2::write_block_array(&layers, 32, BlockFormat::Bc7Srgb, Supercompression::None)
+        .expect("a BC7 array");
+    let reader = ::ktx2::Reader::new(file.as_slice()).expect("parsed");
+    let header = reader.header();
+    assert_eq!((header.layer_count, header.face_count), (3, 1));
+    assert_eq!(header.level_count, 6);
+    assert_eq!(header.format, Some(::ktx2::Format::BC7_SRGB_BLOCK));
+    for (level, found) in reader.levels().enumerate() {
+        let side = (32_usize >> level).max(1);
+        assert_eq!(
+            found.data.len(),
+            3 * side.div_ceil(4) * side.div_ceil(4) * 16
+        );
+    }
+    // Layer 1 of level 0 is the block run a one-layer file of the same map
+    // holds.
+    let single = ktx2::write_block(&layers[1], 32, BlockFormat::Bc7Srgb, Supercompression::None)
+        .expect("a BC7 file");
+    let single = ::ktx2::Reader::new(single.as_slice()).expect("parsed");
+    let whole = single.levels().next().expect("level 0").data;
+    let array = reader.levels().next().expect("level 0").data;
+    assert_eq!(&array[whole.len()..2 * whole.len()], whole);
+}
+
+#[test]
+fn an_array_needs_layers_that_agree() {
+    let none: [Encoded; 0] = [];
+    assert!(matches!(
+        ktx2::write_block_array(&none, 8, BlockFormat::Bc7Srgb, Supercompression::None),
+        Err(ktx2::Ktx2Error::Layers(_))
+    ));
+    let mut short = gradient(8, true);
+    short.mips.pop();
+    let layers = [gradient(8, true), short];
+    assert!(matches!(
+        ktx2::write_block_array(&layers, 8, BlockFormat::Bc7Srgb, Supercompression::None),
+        Err(ktx2::Ktx2Error::Layers(_))
+    ));
+}
+
+#[test]
+#[cfg(feature = "zstd")]
+fn read_levels_undoes_zstd() {
+    let encoded = gradient(16, false);
+    let plain = ktx2::write(&encoded, 16).expect("a file");
+    let packed = ktx2::write_with(&encoded, 16, Supercompression::Zstd).expect("a file");
+    let read = ktx2::read_levels(&packed).expect("read");
+    assert_eq!(read.levels, encoded.mips);
+    assert_eq!(read.levels, ktx2::read_levels(&plain).expect("read").levels);
+}
