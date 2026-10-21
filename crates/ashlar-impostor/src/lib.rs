@@ -74,6 +74,7 @@
 //!     frame_px: 32,
 //!     hemispherical: true,
 //!     threads: None,
+//!     grade: None,
 //! })?;
 //! assert_eq!(atlas.size(), 128);
 //! assert_eq!(atlas.albedo.len(), 128 * 128 * 4);
@@ -272,6 +273,38 @@ pub struct ImpostorRequest<'a> {
     pub hemispherical: bool,
     /// How many threads to bake frames on, or one per core when `None`.
     pub threads: Option<NonZeroUsize>,
+    /// A shade the game's own generator put in a vertex attribute, baked
+    /// into the albedo so a far picture agrees with the near mesh that wears
+    /// the same term at run time.
+    pub grade: Option<VertexGrade<'a>>,
+}
+
+/// An albedo factor read from a mesh's four-float vertex attribute.
+///
+/// The attribute's third lane is a curvature in `-1..1` and its fourth a
+/// depth in `0..1` (zero on the outer surface, one deep inside), the layout of
+/// a plant's `shade` attribute. The factor per colour lane is
+/// `(core * depth + (1 - depth)) * (1 + lift * curvature)`: a dark core inside
+/// and lighter clumps outside. A piece without the attribute, or with it in
+/// another width, is left as it is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VertexGrade<'a> {
+    /// The attribute's name on the meshes.
+    pub attribute: &'a str,
+    /// The albedo multiplier at depth one, per colour lane.
+    pub core: [f32; 3],
+    /// The share of curvature added to the multiplier, outside and in.
+    pub lift: f32,
+}
+
+impl VertexGrade<'_> {
+    /// The multiplier at a depth and a curvature, as the shader repeats it.
+    #[must_use]
+    pub fn factor(&self, depth: f32, curvature: f32) -> [f32; 3] {
+        let depth = depth.clamp(0.0, 1.0);
+        let clump = (1.0 + self.lift * curvature.clamp(-1.0, 1.0)).max(0.0);
+        self.core.map(|core| (core * depth + (1.0 - depth)) * clump)
+    }
 }
 
 /// A baked impostor: the layout and its two maps at level 0.
@@ -350,7 +383,12 @@ pub fn bake(request: &ImpostorRequest<'_>) -> Result<ImpostorAtlas, ImpostorErro
         centre: centre.as_vec3().to_array(),
         hemispherical: request.hemispherical,
     };
-    let scene = raster::Scene::new(request.pieces, centre, f64::from(layout.radius));
+    let scene = raster::Scene::new(
+        request.pieces,
+        centre,
+        f64::from(layout.radius),
+        request.grade,
+    );
     Ok(raster::bake(&scene, layout, request.threads))
 }
 

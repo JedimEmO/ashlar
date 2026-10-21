@@ -383,6 +383,7 @@ fn impostor_of(
         frame_px: 256,
         hemispherical: true,
         threads: None,
+        grade: None,
     })?;
     if let Some(directory) = dump {
         // Level 0 of both maps as PNGs, for looking at.

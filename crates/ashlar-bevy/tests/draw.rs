@@ -1315,6 +1315,7 @@ mod impostors {
             frame_px: 64,
             hemispherical: true,
             threads: std::num::NonZeroUsize::new(4),
+            grade: None,
         })
         .unwrap();
         let maps = atlas.mips();

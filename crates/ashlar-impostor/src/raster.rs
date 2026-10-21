@@ -18,12 +18,15 @@
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use ashlar::TriangleMesh;
 use ashlar::impostor::{ImpostorLayout, frame_basis};
+use ashlar::{TriangleMesh, VertexData};
 use ashlar_material::bake::linear_to_srgb;
 use glam::{DVec2, DVec3};
 
-use crate::{BackNormal, ImpostorAtlas, ImpostorPiece, PADDING, PieceMaterial, Rgba8, SUPERSAMPLE};
+use crate::{
+    BackNormal, ImpostorAtlas, ImpostorPiece, PADDING, PieceMaterial, Rgba8, SUPERSAMPLE,
+    VertexGrade,
+};
 
 /// Texel rows per strip. Thirty-two rows of a 256-texel frame at sixteen
 /// samples a texel is half a million samples, a few megabytes a thread.
@@ -118,10 +121,16 @@ struct Piece<'a> {
 pub(crate) struct Scene<'a> {
     pieces: Vec<Piece<'a>>,
     radius: f64,
+    grade: Option<VertexGrade<'a>>,
 }
 
 impl<'a> Scene<'a> {
-    pub(crate) fn new(pieces: &[ImpostorPiece<'a>], centre: DVec3, radius: f64) -> Self {
+    pub(crate) fn new(
+        pieces: &[ImpostorPiece<'a>],
+        centre: DVec3,
+        radius: f64,
+        grade: Option<VertexGrade<'a>>,
+    ) -> Self {
         let decode: [f32; 256] = std::array::from_fn(|code| {
             #[allow(clippy::cast_possible_truncation, reason = "code is a byte")]
             srgb_to_linear(f32::from(code as u8) / 255.0)
@@ -152,7 +161,11 @@ impl<'a> Scene<'a> {
                 prepared
             })
             .collect();
-        Self { pieces, radius }
+        Self {
+            pieces,
+            radius,
+            grade,
+        }
     }
 
     /// The piece a global triangle id is in, and its index within it.
@@ -477,6 +490,13 @@ fn resolve(
                     let (piece, index) = scene.locate(id - 1);
                     let (rgb, n) =
                         shade(piece, &piece.triangles[index], target.bary[at], direction);
+                    let rgb = grade_of(
+                        scene.grade.as_ref(),
+                        piece,
+                        &piece.triangles[index],
+                        target.bary[at],
+                        rgb,
+                    );
                     for (sum, lane) in colour.iter_mut().zip(rgb) {
                         *sum += lane;
                     }
@@ -512,6 +532,29 @@ fn resolve(
             }
         }
     }
+}
+
+/// `rgb` times the vertex grade at a sample, when the request has one and the
+/// piece carries its attribute.
+fn grade_of(
+    grade: Option<&VertexGrade<'_>>,
+    piece: &Piece<'_>,
+    triangle: &Triangle,
+    bary: [f32; 2],
+    rgb: [f32; 3],
+) -> [f32; 3] {
+    let Some(grade) = grade else {
+        return rgb;
+    };
+    let Some(VertexData::F32x4(values)) = piece.mesh.attributes.get(grade.attribute) else {
+        return rgb;
+    };
+    let [i0, i1, i2] = triangle.corners;
+    let (w1, w2) = (bary[0], bary[1]);
+    let w0 = 1.0 - w1 - w2;
+    let lane = |at: usize| values[i0][at] * w0 + values[i1][at] * w1 + values[i2][at] * w2;
+    let factor = grade.factor(lane(3), lane(2));
+    [rgb[0] * factor[0], rgb[1] * factor[1], rgb[2] * factor[2]]
 }
 
 /// The linear colour and the prop-frame shading normal of one visible sample.

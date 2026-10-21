@@ -132,6 +132,7 @@ fn settings() -> ImpostorSettings {
         frames: 6,
         frame_px: 32,
         hemispherical: true,
+        grade: None,
     }
 }
 

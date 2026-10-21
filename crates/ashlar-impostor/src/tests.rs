@@ -1,7 +1,7 @@
 use std::num::NonZeroUsize;
 
-use ashlar::TriangleMesh;
 use ashlar::glam::DVec3;
+use ashlar::{TriangleMesh, VertexData};
 use ashlar_material::bake::PlaneFormat;
 use ashlar_material::ktx2::{self, Supercompression};
 
@@ -63,6 +63,7 @@ fn request<'a>(pieces: &'a [ImpostorPiece<'a>], frames: u32, frame_px: u32) -> I
         frame_px,
         hemispherical: true,
         threads: NonZeroUsize::new(2),
+        grade: None,
     }
 }
 
@@ -121,16 +122,19 @@ fn a_bake_is_the_same_bytes_whatever_the_threads() {
     ];
     let one = bake(&ImpostorRequest {
         threads: NonZeroUsize::new(1),
+        grade: None,
         ..request(&pieces, 5, 32)
     })
     .expect("a bake");
     let many = bake(&ImpostorRequest {
         threads: NonZeroUsize::new(7),
+        grade: None,
         ..request(&pieces, 5, 32)
     })
     .expect("a bake");
     let again = bake(&ImpostorRequest {
         threads: NonZeroUsize::new(7),
+        grade: None,
         ..request(&pieces, 5, 32)
     })
     .expect("a bake");
@@ -502,6 +506,7 @@ fn bake_time_for_fifteen_thousand_triangles() {
     let start = std::time::Instant::now();
     let atlas = bake(&ImpostorRequest {
         threads: None,
+        grade: None,
         ..request(&pieces, 12, 256)
     })
     .expect("a bake");
@@ -516,6 +521,7 @@ fn bake_time_for_fifteen_thousand_triangles() {
     let one = std::time::Instant::now();
     let _ = bake(&ImpostorRequest {
         threads: NonZeroUsize::new(1),
+        grade: None,
         ..request(&pieces, 12, 256)
     })
     .expect("a bake");
@@ -577,4 +583,41 @@ fn tree() -> (TriangleMesh, TriangleMesh) {
             .extend([first, first + 1, first + 2, first, first + 2, first + 3]);
     }
     (trunk, leaves)
+}
+
+#[test]
+fn a_vertex_grade_darkens_the_deep_side_and_leaves_a_plain_mesh_alone() {
+    let plain = floor(1.0, false);
+    let mut graded = floor(1.0, false);
+    // Depth one on every vertex, curvature zero.
+    graded.attributes.insert(
+        "shade".to_owned(),
+        VertexData::F32x4(vec![[1.0, 0.5, 0.0, 1.0]; 4]),
+    );
+    let material = PieceMaterial::solid([0.5, 0.5, 0.5, 1.0]);
+    let bake_with = |mesh: &TriangleMesh, grade| {
+        let pieces = [ImpostorPiece {
+            mesh,
+            material: &material,
+        }];
+        let mut asked = request(&pieces, 2, 16);
+        asked.grade = grade;
+        bake(&asked).expect("a bake")
+    };
+    let grade = Some(VertexGrade {
+        attribute: "shade",
+        core: [0.5, 0.5, 0.5],
+        lift: 0.0,
+    });
+    let still = bake_with(&graded, None);
+    let dark = bake_with(&graded, grade);
+    let unmarked = bake_with(&plain, grade);
+    let at = |atlas: &ImpostorAtlas| texel(atlas, &atlas.albedo, [0, 1], 8, 8);
+    assert!(
+        at(&dark)[0] < at(&still)[0],
+        "{:?} {:?}",
+        at(&dark),
+        at(&still)
+    );
+    assert_eq!(unmarked.albedo, bake_with(&plain, None).albedo);
 }

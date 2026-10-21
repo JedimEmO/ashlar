@@ -83,6 +83,7 @@ use ashlar::{
     collision_file::{self, CollisionFile, CollisionFileError},
     prop::{ImpostorRef, Prop, PropError, PropLevel},
 };
+pub use ashlar_impostor::VertexGrade;
 use ashlar_impostor::{BackNormal, ImpostorError, ImpostorPiece, ImpostorRequest, PieceMaterial};
 use ashlar_manifold::ManifoldMesher;
 use ashlar_material::{
@@ -230,7 +231,7 @@ pub struct BuildingWritten {
 }
 
 /// The grid [`Content::write_impostor`] bakes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ImpostorSettings {
     /// Frames across and down; see `ashlar_impostor::ImpostorRequest::frames`.
     pub frames: u32,
@@ -238,6 +239,10 @@ pub struct ImpostorSettings {
     pub frame_px: u32,
     /// Frames over the upper hemisphere only, for a prop on the ground.
     pub hemispherical: bool,
+    /// A vertex-attribute shade baked into the albedo; see
+    /// [`ashlar_impostor::VertexGrade`]. Part of the cache key, so changing
+    /// it rebakes.
+    pub grade: Option<ashlar_impostor::VertexGrade<'static>>,
 }
 
 impl Default for ImpostorSettings {
@@ -248,6 +253,7 @@ impl Default for ImpostorSettings {
             frames: 12,
             frame_px: 128,
             hemispherical: true,
+            grade: None,
         }
     }
 }
@@ -773,6 +779,7 @@ impl Content {
             frame_px: settings.frame_px,
             hemispherical: settings.hemispherical,
             threads: self.threads,
+            grade: settings.grade,
         })?;
         let maps = atlas.ktx2_encoded(self.supercompression, self.encoding)?;
         let impostor = ImpostorRef {
