@@ -97,6 +97,11 @@ use ashlar_material::{
 
 mod cache;
 
+/// Bumped when the impostor rasteriser changes what it writes for the same
+/// inputs (the grade skipping opaque pieces was revision 2), because the
+/// impostor cache key hashes inputs and not code.
+const IMPOSTOR_RASTER_REVISION: u32 = 2;
+
 /// The file name of the exported material library, inside the materials
 /// directory. The two-part extension is what `ashlar-bevy`'s loader matches.
 pub const LIBRARY_FILE: &str = "library.materials.ron";
@@ -706,6 +711,7 @@ impl Content {
                         ron_pretty(graphs, "a cache key")?.as_bytes(),
                         directory.as_bytes(),
                         format!("{settings:?}").as_bytes(),
+                        &IMPOSTOR_RASTER_REVISION.to_le_bytes(),
                         format!("{:?}", self.resolution).as_bytes(),
                         format!("{:?}", self.supercompression).as_bytes(),
                         format!("{:?}", self.encoding).as_bytes(),

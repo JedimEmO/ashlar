@@ -594,16 +594,16 @@ fn a_vertex_grade_darkens_the_deep_side_and_leaves_a_plain_mesh_alone() {
         "shade".to_owned(),
         VertexData::F32x4(vec![[1.0, 0.5, 0.0, 1.0]; 4]),
     );
-    let material = PieceMaterial::solid([0.5, 0.5, 0.5, 1.0]);
-    let bake_with = |mesh: &TriangleMesh, grade| {
-        let pieces = [ImpostorPiece {
-            mesh,
-            material: &material,
-        }];
+    let mut material = PieceMaterial::solid([0.5, 0.5, 0.5, 1.0]);
+    material.alpha_cutoff = Some(0.1);
+    let opaque = PieceMaterial::solid([0.5, 0.5, 0.5, 1.0]);
+    let bake_as = |mesh: &TriangleMesh, material: &PieceMaterial, grade| {
+        let pieces = [ImpostorPiece { mesh, material }];
         let mut asked = request(&pieces, 2, 16);
         asked.grade = grade;
         bake(&asked).expect("a bake")
     };
+    let bake_with = |mesh: &TriangleMesh, grade| bake_as(mesh, &material, grade);
     let grade = Some(VertexGrade {
         attribute: "shade",
         core: [0.5, 0.5, 0.5],
@@ -620,4 +620,9 @@ fn a_vertex_grade_darkens_the_deep_side_and_leaves_a_plain_mesh_alone() {
         at(&still)
     );
     assert_eq!(unmarked.albedo, bake_with(&plain, None).albedo);
+    // An opaque piece (bark, rock) is left alone even with the attribute.
+    assert_eq!(
+        bake_as(&graded, &opaque, grade).albedo,
+        bake_as(&graded, &opaque, None).albedo
+    );
 }

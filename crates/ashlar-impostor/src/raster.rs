@@ -534,8 +534,8 @@ fn resolve(
     }
 }
 
-/// `rgb` times the vertex grade at a sample, when the request has one and the
-/// piece carries its attribute.
+/// `rgb` times the vertex grade at a sample, when the request has one, the
+/// piece carries its attribute and the piece is a cut-out.
 fn grade_of(
     grade: Option<&VertexGrade<'_>>,
     piece: &Piece<'_>,
@@ -546,6 +546,12 @@ fn grade_of(
     let Some(grade) = grade else {
         return rgb;
     };
+    // Only a cut-out piece (leaves) wears the crown's grouping: bark and rock
+    // are opaque and the near shader leaves them as they are, so the far
+    // picture must too.
+    if piece.material.alpha_cutoff.is_none() {
+        return rgb;
+    }
     let Some(VertexData::F32x4(values)) = piece.mesh.attributes.get(grade.attribute) else {
         return rgb;
     };

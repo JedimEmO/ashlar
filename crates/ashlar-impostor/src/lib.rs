@@ -285,8 +285,9 @@ pub struct ImpostorRequest<'a> {
 /// depth in `0..1` (zero on the outer surface, one deep inside), the layout of
 /// a plant's `shade` attribute. The factor per colour lane is
 /// `(core * depth + (1 - depth)) * (1 + lift * curvature)`: a dark core inside
-/// and lighter clumps outside. A piece without the attribute, or with it in
-/// another width, is left as it is.
+/// and lighter clumps outside. A piece without the attribute, with it in
+/// another width, or with no alpha cutoff (bark and rock draw opaque and are
+/// not graded) is left as it is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VertexGrade<'a> {
     /// The attribute's name on the meshes.
