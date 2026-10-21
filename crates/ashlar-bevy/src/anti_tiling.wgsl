@@ -27,12 +27,16 @@
 // with the colour pass.
 
 #import bevy_pbr::mesh_view_bindings::view
+#import bevy_pbr::mesh_bindings::mesh
+#import bevy_pbr::{pbr_bindings, pbr_types}
+#import bevy_render::bindless::{bindless_samplers_filtering, bindless_textures_2d}
+#ifdef BINDLESS
+#import bevy_pbr::pbr_bindings::{material_array, material_indices}
+#endif
 #ifdef PREPASS_PIPELINE
 #import bevy_pbr::{
     prepass_io::{VertexOutput, FragmentOutput},
-    pbr_bindings,
     pbr_functions,
-    pbr_types,
 }
 #ifdef MOTION_VECTOR_PREPASS
 #import bevy_pbr::pbr_prepass_functions::calculate_motion_vector
@@ -42,7 +46,6 @@
     forward_io::{VertexOutput, FragmentOutput},
     pbr_fragment::pbr_input_from_standard_material,
     pbr_functions::{alpha_discard, apply_pbr_lighting, calculate_tbn_mikktspace, main_pass_post_lighting_processing},
-    pbr_types,
 }
 #endif
 #ifdef VISIBILITY_RANGE_DITHER
@@ -61,13 +64,116 @@ struct AshlarAntiTiling {
     maps: vec4<f32>,
 };
 
-@group(#{MATERIAL_BIND_GROUP}) @binding(100) var<uniform> ashlar_anti_tiling: AshlarAntiTiling;
-@group(#{MATERIAL_BIND_GROUP}) @binding(101) var ashlar_base_color_texture: texture_2d<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(102) var ashlar_base_color_sampler: sampler;
-@group(#{MATERIAL_BIND_GROUP}) @binding(103) var ashlar_normal_texture: texture_2d<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(104) var ashlar_normal_sampler: sampler;
-@group(#{MATERIAL_BIND_GROUP}) @binding(105) var ashlar_orm_texture: texture_2d<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(106) var ashlar_orm_sampler: sampler;
+#ifdef BINDLESS
+
+// Where this extension's resources sit in the bindless arrays, one row a
+// material slot (the `index_table(range(50..57))` of the Rust side).
+struct AshlarAntiTilingIndices {
+    data: u32,
+    base_color_texture: u32,
+    base_color_sampler: u32,
+    normal_texture: u32,
+    normal_sampler: u32,
+    orm_texture: u32,
+    orm_sampler: u32,
+}
+
+@group(#{MATERIAL_BIND_GROUP}) @binding(100) var<storage> ashlar_indices: array<AshlarAntiTilingIndices>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(101) var<storage> ashlar_data: array<AshlarAntiTiling>;
+
+// The slot of the draw being shaded, set first thing in each fragment entry
+// point so the helpers below need not carry it.
+var<private> ashlar_slot: u32;
+
+fn ashlar_begin(instance_index: u32) {
+    ashlar_slot = mesh[instance_index].material_and_lightmap_bind_group_slot & 0xffffu;
+}
+
+fn ashlar_settings() -> AshlarAntiTiling {
+    return ashlar_data[ashlar_indices[ashlar_slot].data];
+}
+
+fn ashlar_sample_base(uv: vec2<f32>, ddx: vec2<f32>, ddy: vec2<f32>) -> vec4<f32> {
+    return textureSampleGrad(
+        bindless_textures_2d[ashlar_indices[ashlar_slot].base_color_texture],
+        bindless_samplers_filtering[ashlar_indices[ashlar_slot].base_color_sampler],
+        uv, ddx, ddy);
+}
+
+fn ashlar_sample_normal(uv: vec2<f32>, ddx: vec2<f32>, ddy: vec2<f32>) -> vec4<f32> {
+    return textureSampleGrad(
+        bindless_textures_2d[ashlar_indices[ashlar_slot].normal_texture],
+        bindless_samplers_filtering[ashlar_indices[ashlar_slot].normal_sampler],
+        uv, ddx, ddy);
+}
+
+fn ashlar_sample_orm(uv: vec2<f32>, ddx: vec2<f32>, ddy: vec2<f32>) -> vec4<f32> {
+    return textureSampleGrad(
+        bindless_textures_2d[ashlar_indices[ashlar_slot].orm_texture],
+        bindless_samplers_filtering[ashlar_indices[ashlar_slot].orm_sampler],
+        uv, ddx, ddy);
+}
+
+fn ashlar_base_levels() -> u32 {
+    return textureNumLevels(bindless_textures_2d[ashlar_indices[ashlar_slot].base_color_texture]);
+}
+
+fn ashlar_base_mean(level: f32) -> vec3<f32> {
+    return textureSampleLevel(
+        bindless_textures_2d[ashlar_indices[ashlar_slot].base_color_texture],
+        bindless_samplers_filtering[ashlar_indices[ashlar_slot].base_color_sampler],
+        vec2<f32>(0.5),
+        level,
+    ).rgb;
+}
+
+// The standard material of the draw, from its slab's array.
+fn ashlar_standard() -> pbr_types::StandardMaterial {
+    return material_array[material_indices[ashlar_slot].material];
+}
+
+#else   // BINDLESS
+
+@group(#{MATERIAL_BIND_GROUP}) @binding(50) var<uniform> ashlar_anti_tiling: AshlarAntiTiling;
+@group(#{MATERIAL_BIND_GROUP}) @binding(51) var ashlar_base_color_texture: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(52) var ashlar_base_color_sampler: sampler;
+@group(#{MATERIAL_BIND_GROUP}) @binding(53) var ashlar_normal_texture: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(54) var ashlar_normal_sampler: sampler;
+@group(#{MATERIAL_BIND_GROUP}) @binding(55) var ashlar_orm_texture: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(56) var ashlar_orm_sampler: sampler;
+
+fn ashlar_begin(instance_index: u32) {
+}
+
+fn ashlar_settings() -> AshlarAntiTiling {
+    return ashlar_anti_tiling;
+}
+
+fn ashlar_sample_base(uv: vec2<f32>, ddx: vec2<f32>, ddy: vec2<f32>) -> vec4<f32> {
+    return textureSampleGrad(ashlar_base_color_texture, ashlar_base_color_sampler, uv, ddx, ddy);
+}
+
+fn ashlar_sample_normal(uv: vec2<f32>, ddx: vec2<f32>, ddy: vec2<f32>) -> vec4<f32> {
+    return textureSampleGrad(ashlar_normal_texture, ashlar_normal_sampler, uv, ddx, ddy);
+}
+
+fn ashlar_sample_orm(uv: vec2<f32>, ddx: vec2<f32>, ddy: vec2<f32>) -> vec4<f32> {
+    return textureSampleGrad(ashlar_orm_texture, ashlar_orm_sampler, uv, ddx, ddy);
+}
+
+fn ashlar_base_levels() -> u32 {
+    return textureNumLevels(ashlar_base_color_texture);
+}
+
+fn ashlar_base_mean(level: f32) -> vec3<f32> {
+    return textureSampleLevel(ashlar_base_color_texture, ashlar_base_color_sampler, vec2<f32>(0.5), level).rgb;
+}
+
+fn ashlar_standard() -> pbr_types::StandardMaterial {
+    return pbr_bindings::material;
+}
+
+#endif  // BINDLESS
 
 // An integer hash of a lattice point in [0, 1); stable however far from the
 // origin, where a sine-based hash breaks down.
@@ -104,7 +210,7 @@ fn ashlar_value_noise(p: vec3<f32>) -> f32 {
 // The slow variation, centred on one half: two octaves, the second a third
 // the wavelength of the first.
 fn ashlar_macro(world: vec3<f32>) -> f32 {
-    let wavelength = max(ashlar_anti_tiling.variation.x, 1e-3);
+    let wavelength = max(ashlar_settings().variation.x, 1e-3);
     return ashlar_value_noise(world / wavelength) * 0.65
         + ashlar_value_noise(world / (wavelength / 3.0) + vec3<f32>(17.0, 31.0, 7.0)) * 0.35;
 }
@@ -166,19 +272,20 @@ fn ashlar_read_once(uv: vec2<f32>, ddx: vec2<f32>, ddy: vec2<f32>) -> AshlarRead
     read.base_color = vec4<f32>(1.0);
     read.normal = vec3<f32>(0.0, 0.0, 1.0);
     read.orm = vec3<f32>(1.0);
-    let maps = ashlar_anti_tiling.maps;
+    let settings = ashlar_settings();
+    let maps = settings.maps;
     if maps.x > 0.5 {
-        read.base_color = textureSampleGrad(ashlar_base_color_texture, ashlar_base_color_sampler, uv, ddx, ddy);
+        read.base_color = ashlar_sample_base(uv, ddx, ddy);
     }
     if maps.y > 0.5 {
-        var n = textureSampleGrad(ashlar_normal_texture, ashlar_normal_sampler, uv, ddx, ddy).rgb * 2.0 - 1.0;
-        if ashlar_anti_tiling.lattice.w > 0.5 {
+        var n = ashlar_sample_normal(uv, ddx, ddy).rgb * 2.0 - 1.0;
+        if settings.lattice.w > 0.5 {
             n.y = -n.y;
         }
         read.normal = n;
     }
     if maps.z > 0.5 {
-        read.orm = textureSampleGrad(ashlar_orm_texture, ashlar_orm_sampler, uv, ddx, ddy).rgb;
+        read.orm = ashlar_sample_orm(uv, ddx, ddy).rgb;
         if maps.w < 0.5 {
             read.orm.x = 1.0;
         }
@@ -196,11 +303,12 @@ fn ashlar_read(uv: vec2<f32>, uv_dx: vec2<f32>, uv_dy: vec2<f32>) -> AshlarRead 
     let bias = exp2(view.mip_bias);
     let ddx = uv_dx * bias;
     let ddy = uv_dy * bias;
-    if ashlar_anti_tiling.lattice.x < 0.5 {
+    let settings = ashlar_settings();
+    if settings.lattice.x < 0.5 {
         return ashlar_read_once(uv, ddx, ddy);
     }
-    let cells = ashlar_lattice(uv * ashlar_anti_tiling.lattice.z);
-    let turns = ashlar_anti_tiling.lattice.y > 0.5;
+    let cells = ashlar_lattice(uv * settings.lattice.z);
+    let turns = settings.lattice.y > 0.5;
     var reads: array<AshlarRead, 3>;
     var weight: vec3<f32>;
     for (var k = 0; k < 3; k++) {
@@ -232,15 +340,10 @@ fn ashlar_read(uv: vec2<f32>, uv_dx: vec2<f32>, uv_dy: vec2<f32>) -> AshlarRead 
     // to one, so the plain average loses contrast by the norm of the weight
     // vector. A map with no mip chain has no mean to hand, and keeps the
     // plain average.
-    if ashlar_anti_tiling.maps.x > 0.5 {
-        let levels = textureNumLevels(ashlar_base_color_texture);
+    if settings.maps.x > 0.5 {
+        let levels = ashlar_base_levels();
         if levels > 1u {
-            let mean = textureSampleLevel(
-                ashlar_base_color_texture,
-                ashlar_base_color_sampler,
-                vec2<f32>(0.5),
-                f32(levels - 1u),
-            ).rgb;
+            let mean = ashlar_base_mean(f32(levels - 1u));
             let contrast = 1.0 / max(length(weight), 1e-3);
             blended.base_color = vec4<f32>(
                 max(mean + (blended.base_color.rgb - mean) * contrast, vec3<f32>(0.0)),
@@ -253,7 +356,7 @@ fn ashlar_read(uv: vec2<f32>, uv_dx: vec2<f32>, uv_dy: vec2<f32>) -> AshlarRead 
 
 // The albedo and roughness factors of the slow variation at a world point.
 fn ashlar_variation(world: vec3<f32>) -> vec2<f32> {
-    let variation = ashlar_anti_tiling.variation;
+    let variation = ashlar_settings().variation;
     if variation.y <= 0.0 && variation.z <= 0.0 {
         return vec2<f32>(1.0);
     }
@@ -269,7 +372,7 @@ fn ashlar_variation(world: vec3<f32>) -> vec2<f32> {
 // unless it writes a normal or motion.
 fn ashlar_discard(alpha: f32) {
 #ifdef MAY_DISCARD
-    let material = pbr_bindings::material;
+    let material = ashlar_standard();
     let mode = material.flags & pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_RESERVED_BITS;
     if mode == pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_MASK && alpha < material.alpha_cutoff {
         discard;
@@ -280,10 +383,11 @@ fn ashlar_discard(alpha: f32) {
 #ifdef PREPASS_FRAGMENT
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
+    ashlar_begin(in.instance_index);
 #ifdef VISIBILITY_RANGE_DITHER
     visibility_range_dither(in.position, in.visibility_range_dither);
 #endif
-    let material = pbr_bindings::material;
+    let material = ashlar_standard();
 #ifdef VERTEX_UVS_A
     let uv = (material.uv_transform * vec3<f32>(in.uv, 1.0)).xy;
     let read = ashlar_read(uv, dpdx(uv), dpdy(uv));
@@ -303,7 +407,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     var normal = pbr_functions::prepare_world_normal(in.world_normal, double_sided, is_front);
     if (material.flags & pbr_types::STANDARD_MATERIAL_FLAGS_UNLIT_BIT) == 0u {
 #ifdef VERTEX_TANGENTS
-        if ashlar_anti_tiling.maps.y > 0.5 {
+        if ashlar_settings().maps.y > 0.5 {
             var nt = read.normal;
             if double_sided && !is_front {
                 nt = -nt;
@@ -324,8 +428,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
 #else
 @fragment
 fn fragment(in: VertexOutput) {
+    ashlar_begin(in.instance_index);
 #ifdef VERTEX_UVS_A
-    let material = pbr_bindings::material;
+    let material = ashlar_standard();
     let uv = (material.uv_transform * vec3<f32>(in.uv, 1.0)).xy;
     ashlar_discard(material.base_color.a * ashlar_read(uv, dpdx(uv), dpdy(uv)).base_color.a);
 #endif
@@ -336,6 +441,7 @@ fn fragment(in: VertexOutput) {
 
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
+    ashlar_begin(in.instance_index);
 #ifdef VISIBILITY_RANGE_DITHER
     visibility_range_dither(in.position, in.visibility_range_dither);
 #endif
@@ -348,7 +454,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     pbr_input.material.perceptual_roughness *= read.orm.y;
     pbr_input.material.metallic *= read.orm.z;
 #ifdef VERTEX_TANGENTS
-    if ashlar_anti_tiling.maps.y > 0.5 {
+    if ashlar_settings().maps.y > 0.5 {
         let double_sided = (pbr_input.material.flags & pbr_types::STANDARD_MATERIAL_FLAGS_DOUBLE_SIDED_BIT) != 0u;
         var nt = read.normal;
         if double_sided && !is_front {
