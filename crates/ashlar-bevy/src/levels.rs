@@ -24,7 +24,7 @@ use bevy::{
     prelude::*,
 };
 
-use crate::baked::{AshlarPiece, AshlarSpawned};
+use crate::baked::{AshlarImpostor, AshlarPiece, AshlarSpawned};
 
 /// Put on an [`AshlarBuilding`](crate::baked::AshlarBuilding) root to hold
 /// only the levels its cameras can reach.
@@ -111,7 +111,8 @@ type Pieces<'w, 's> = Query<
     'w,
     's,
     (
-        &'static AshlarPiece,
+        Option<&'static AshlarPiece>,
+        Option<&'static AshlarImpostor>,
         &'static Transform,
         Option<&'static Visibility>,
         Option<&'static VisibilityRange>,
@@ -119,26 +120,27 @@ type Pieces<'w, 's> = Query<
     Allow<Disabled>,
 >;
 
-/// Files a root's pieces by level and band end. A piece with no range draws
-/// at every distance and is never held.
+/// Files a root's pieces and impostors by level and band end. A child with no
+/// range draws at every distance and is never held.
 fn file(children: &Children, pieces: &Pieces) -> Vec<Held> {
     let mut by_key: BTreeMap<(usize, i32), Held> = BTreeMap::new();
     for &child in children {
-        let Ok((piece, transform, _, Some(range))) = pieces.get(child) else {
+        let Ok((piece, impostor, transform, _, Some(range))) = pieces.get(child) else {
+            continue;
+        };
+        let Some(level) = piece.map(|p| p.level).or_else(|| impostor.map(|i| i.level)) else {
             continue;
         };
         let at = transform.translation;
         let (near, far) = (range.start_margin.start, range.end_margin.end);
-        let held = by_key
-            .entry((piece.level, bucket(far)))
-            .or_insert_with(|| Held {
-                low: at,
-                high: at,
-                near,
-                far,
-                members: Vec::new(),
-                enabled: true,
-            });
+        let held = by_key.entry((level, bucket(far))).or_insert_with(|| Held {
+            low: at,
+            high: at,
+            near,
+            far,
+            members: Vec::new(),
+            enabled: true,
+        });
         held.low = held.low.min(at);
         held.high = held.high.max(at);
         held.near = held.near.min(near);
@@ -173,7 +175,7 @@ fn settle(
             if wanted {
                 // While disabled no propagation reached the piece, so what it
                 // had is stale; inserting both marks them changed.
-                if let Ok((_, transform, visibility, _)) = pieces.get(member) {
+                if let Ok((_, _, transform, visibility, _)) = pieces.get(member) {
                     let mut piece = commands.entity(member);
                     piece.try_remove::<Disabled>().try_insert(*transform);
                     if let Some(visibility) = visibility {

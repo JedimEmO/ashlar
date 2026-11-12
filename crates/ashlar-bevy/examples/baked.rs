@@ -28,8 +28,13 @@ use std::path::PathBuf;
 
 use ashlar_bevy::prelude::{
     AshlarBuilding, AshlarBuildingSpawned, AshlarPlugin, BakedBuildingAsset,
+    DAY_ENVIRONMENT_INTENSITY, NIGHT_ENVIRONMENT_INTENSITY, sky_environment_light,
 };
 use bevy::{
+    anti_alias::fxaa::Fxaa,
+    core_pipeline::tonemapping::Tonemapping,
+    light::CascadeShadowConfigBuilder,
+    pbr::ScreenSpaceAmbientOcclusion,
     prelude::*,
     render::view::screenshot::{Screenshot, ScreenshotCaptured, save_to_disk},
 };
@@ -57,7 +62,12 @@ struct Options {
 /// same number.
 const MOON: f32 = 1000.0;
 
-fn setup(mut commands: Commands, server: Res<AssetServer>, options: Res<Options>) {
+fn setup(
+    mut commands: Commands,
+    server: Res<AssetServer>,
+    mut images: ResMut<Assets<Image>>,
+    options: Res<Options>,
+) {
     commands.spawn((
         Name::new(options.building.clone()),
         AshlarBuilding {
@@ -76,11 +86,28 @@ fn setup(mut commands: Commands, server: Res<AssetServer>, options: Res<Options>
             shadow_maps_enabled: true,
             ..default()
         },
+        CascadeShadowConfigBuilder {
+            num_cascades: 4,
+            maximum_distance: 250.0,
+            first_cascade_far_bound: 25.0,
+            ..default()
+        }
+        .build(),
         Transform::from_xyz(40.0, 80.0, 50.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
+    let env_intensity = if options.night {
+        NIGHT_ENVIRONMENT_INTENSITY
+    } else {
+        DAY_ENVIRONMENT_INTENSITY
+    };
     let camera = commands
         .spawn((
             Camera3d::default(),
+            Tonemapping::AcesFitted,
+            Msaa::Off,
+            Fxaa::default(),
+            ScreenSpaceAmbientOcclusion::default(),
+            sky_environment_light(&mut images, options.night, env_intensity),
             Transform::from_xyz(30.0, 20.0, 30.0).looking_at(Vec3::ZERO, Vec3::Y),
         ))
         .id();
@@ -92,13 +119,18 @@ fn setup(mut commands: Commands, server: Res<AssetServer>, options: Res<Options>
             .insert(bevy::post_process::bloom::Bloom::NATURAL);
         commands.insert_resource(ClearColor(Color::srgb(0.012, 0.016, 0.03)));
         commands.insert_resource(GlobalAmbientLight {
-            brightness: 30.0,
+            brightness: 10.0,
+            ..default()
+        });
+    } else {
+        commands.insert_resource(GlobalAmbientLight {
+            brightness: 70.0,
             ..default()
         });
     }
 }
 
-/// Stand the camera off the building's level-zero bounds once it has spawned.
+/// Stand the camera off the building's cooked bounds once it has spawned.
 fn frame(
     mut spawned: MessageReader<AshlarBuildingSpawned>,
     roots: Query<&AshlarBuilding>,
@@ -113,17 +145,8 @@ fn frame(
         else {
             continue;
         };
-        let Some(level) = baked.full().and_then(|full| full.level(0)) else {
-            continue;
-        };
-        let (mut low, mut high) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
-        for piece in level.pieces() {
-            for point in &piece.mesh.positions {
-                let point = piece.pose.transform_point(*point).as_vec3();
-                low = low.min(point);
-                high = high.max(point);
-            }
-        }
+        let [min, max] = baked.cooked().bounds;
+        let (low, high) = (min.as_vec3(), max.as_vec3());
         if low.x > high.x {
             continue;
         }

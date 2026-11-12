@@ -15,8 +15,8 @@ use glam::DVec3;
 
 use crate::geometry::boxed;
 use crate::{
-    Binding, FaceSource, GroupBatch, LodCell, MergedGroup, MeshedBuilding, Operand, PieceOrigin,
-    Pose, Side, TriangleMesh, ValidationError,
+    Binding, GroupBatch, LodCell, MergedGroup, MeshedBuilding, Operand, PieceOrigin, Pose, Side,
+    TriangleMesh, ValidationError, ZoneId,
 };
 
 /// One occupied cell while it is being filled.
@@ -70,7 +70,7 @@ impl MeshedBuilding {
     /// ordered by cell, batches by binding and side, so one input always gives
     /// the same bytes.
     ///
-    /// Every face's [`FaceSource::operand`] indexes the new group's
+    /// Every face's [`FaceSource::operand`](crate::FaceSource::operand) indexes the new group's
     /// `operands`, which name the instance and element the face came from,
     /// and its origin is carried, so a cut face still reads as cut. A face that
     /// belonged to no operand, one a hit exposed, still does. The group has no
@@ -107,9 +107,7 @@ impl MeshedBuilding {
                 } => {
                     let operand = filling.operand(instance, element);
                     for source in &mut placed.sources {
-                        if source.operand != FaceSource::NO_OPERAND {
-                            source.operand = operand;
-                        }
+                        source.operand = operand;
                     }
                 }
                 PieceOrigin::Group { group, .. } => {
@@ -119,9 +117,6 @@ impl MeshedBuilding {
                     // handful of members, and a member no face names stays out.
                     let mut renumbered: Vec<Option<u32>> = vec![None; members.len()];
                     for source in &mut placed.sources {
-                        if source.operand == FaceSource::NO_OPERAND {
-                            continue;
-                        }
                         let old = source.operand as usize;
                         let Some(member) = members.get(old) else {
                             return Err(ValidationError {
@@ -166,6 +161,7 @@ impl MeshedBuilding {
                     .map(|((binding, side), mesh)| GroupBatch {
                         binding,
                         side,
+                        zone: ZoneId::Exterior,
                         mesh,
                     })
                     .collect();
@@ -180,7 +176,6 @@ impl MeshedBuilding {
                     operands: filling.operands,
                     batches,
                     bounds,
-                    collider: None,
                 }
             })
             .collect())

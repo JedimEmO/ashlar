@@ -317,8 +317,10 @@ dependencies = [
  "ashlar-impostor",
  "ashlar-manifold",
  "ashlar-material",
+ "ashlar-organic",
  "ashlar-strands",
  "ashlar-surface",
+ "ashlar-world",
  "bevy",
  "image",
  "ron",
@@ -334,6 +336,7 @@ dependencies = [
  "ashlar-impostor",
  "ashlar-manifold",
  "ashlar-material",
+ "ashlar-world",
  "bevy_mikktspace",
  "blake3",
  "half",
@@ -386,6 +389,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ashlar-organic"
+version = "0.1.0"
+dependencies = [
+ "ashlar",
+ "glam",
+ "serde",
+]
+
+[[package]]
 name = "ashlar-preview"
 version = "0.1.0"
 dependencies = [
@@ -411,6 +423,9 @@ dependencies = [
  "ashlar-content",
  "ashlar-manifold",
  "ashlar-material",
+ "ashlar-organic",
+ "ashlar-terrain",
+ "ashlar-world",
  "glam",
  "ron",
 ]
@@ -420,8 +435,10 @@ name = "ashlar-strands"
 version = "0.1.0"
 dependencies = [
  "glam",
+ "ruzstd",
  "serde",
  "thiserror 2.0.20",
+ "zstd",
 ]
 
 [[package]]
@@ -430,6 +447,15 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "thiserror 2.0.20",
+]
+
+[[package]]
+name = "ashlar-terrain"
+version = "0.1.0"
+dependencies = [
+ "ashlar",
+ "glam",
+ "serde",
 ]
 
 [[package]]
@@ -449,6 +475,19 @@ dependencies = [
  "ron",
  "tracing",
  "web-sys",
+]
+
+[[package]]
+name = "ashlar-world"
+version = "0.1.0"
+dependencies = [
+ "ashlar",
+ "ashlar-organic",
+ "ashlar-terrain",
+ "glam",
+ "ron",
+ "serde",
+ "thiserror 2.0.20",
 ]
 
 [[package]]

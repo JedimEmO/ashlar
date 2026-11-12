@@ -3,19 +3,13 @@
 //! port itself: these types name nothing a kernel owns, so the crate that holds
 //! the kernel is not the crate that has to define them, and a consumer reading
 //! meshed results never compiles one.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use glam::DVec3;
 
-use crate::geometry::boxed;
 use crate::{
-    Binding, Building, ConvexSolid, Damage, DamageLog, PortalShape, Pose, Side, TriangleMesh,
+    Binding, Building, ConvexSolid, FaceOrigin, PortalShape, Pose, Side, TriangleMesh, ZoneId,
 };
-
-/// Closed-interval overlap of two axis-aligned boxes on all three axes.
-fn overlaps(a: [DVec3; 2], b: [DVec3; 2]) -> bool {
-    (a[0].cmple(b[1]) & b[0].cmple(a[1])).all()
-}
 
 /// An element mesh retains its slot so all instances can share its geometry.
 #[derive(Clone, Debug)]
@@ -30,6 +24,8 @@ pub struct ElementMesh {
     pub is_cut: bool,
     /// The declared side of the element this batch came from.
     pub side: Side,
+    /// Spatial visibility zone this batch belongs to.
+    pub zone: ZoneId,
     /// Part-local surface geometry.
     pub mesh: TriangleMesh,
 }
@@ -82,7 +78,7 @@ pub struct Operand {
     pub element: String,
 }
 
-/// The faces of one merge group that share a binding and a side.
+/// The faces of one merge group that share a binding, a side and a zone.
 #[derive(Clone, Debug)]
 pub struct GroupBatch {
     /// The binding in force on every face here, resolved per face from the
@@ -92,25 +88,13 @@ pub struct GroupBatch {
     /// Every face here came from an element declared on this side; a group is
     /// split by binding AND side, so a wall and its liner wearing one plaster
     /// are still two batches a game can hide separately.
-    ///
-    /// A face exposed by damage belongs to no element, and such faces are
-    /// classed [`Side::Interior`]: what a hole exposes is the inside of
-    /// something.
     pub side: Side,
+    /// Spatial visibility zone every face in this batch belongs to.
+    pub zone: ZoneId,
     /// Building-space triangles. Each face keeps its
     /// [`FaceSource`](crate::FaceSource), whose operand indexes
     /// [`MergedGroup::operands`].
     pub mesh: TriangleMesh,
-}
-
-/// A triangle-mesh collider, for a group a convex proxy can no longer
-/// describe: a convex proxy cannot have a hole in it.
-#[derive(Clone, Debug, PartialEq)]
-pub struct TriangleCollider {
-    /// Building-space vertices, shared between triangles.
-    pub positions: Vec<DVec3>,
-    /// Three indices per outward-wound triangle.
-    pub indices: Vec<u32>,
 }
 
 /// One merge group, unioned and meshed once in building space.
@@ -132,12 +116,6 @@ pub struct MergedGroup {
     /// Axis-aligned bounds of the surface in building space, or `None` for a
     /// group whose union is empty.
     pub bounds: Option<[DVec3; 2]>,
-    /// `None` while the group is undamaged and its elements' convex proxies
-    /// still stand for it; `Some` once a hit has changed it, built from the
-    /// same evaluated solid the batches came from. It keeps that mesh's own
-    /// welded vertices, so a cut seam may duplicate a vertex; collision does
-    /// not care.
-    pub collider: Option<TriangleCollider>,
 }
 
 /// Shared part meshes alongside validated assembly placement and socket metadata.
@@ -157,8 +135,43 @@ pub struct MeshedBuilding {
     /// an unmerged building, and for a merged one every group with at least one
     /// member is present.
     pub groups: Vec<MergedGroup>,
-    /// The log this meshed building reflects; empty for an undamaged one.
-    pub damage: DamageLog,
+}
+
+/// Exact recipe provenance of one meshed triangle, suitable for interactive
+/// viewport selection, material inspection, and cutter/element gizmos.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PickedElement<'a> {
+    /// Placed instance ID in [`Building`].
+    pub instance: &'a str,
+    /// Reusable [`Part`](crate::Part) ID referenced by `instance`.
+    pub part: &'a str,
+    /// [`Element`](crate::Element) ID within `part`.
+    pub element: &'a str,
+    /// Semantic material slot worn by the picked triangle.
+    pub slot: &'a str,
+    /// Whether the triangle belongs to the element's body or cutter `k`
+    /// (`element.geometry.cutters()[k]`).
+    pub face_origin: FaceOrigin,
+}
+
+/// Building-space ray-cast hit against a [`MeshedBuilding`], resolving both
+/// instanced [`PieceOrigin::Element`] pieces and boolean-unioned
+/// [`PieceOrigin::Group`] batches back to their authored recipe element and
+/// cutter.
+#[derive(Clone, Copy, Debug)]
+pub struct PickHit<'a> {
+    /// Authored recipe provenance of the hit triangle.
+    pub picked: PickedElement<'a>,
+    /// Drawable piece (`Element` or `Group`) containing the hit triangle.
+    pub piece_origin: PieceOrigin<'a>,
+    /// Triangle index (`0..mesh.triangle_count()`) within the hit piece.
+    pub face: usize,
+    /// Distance along `ray_dir.normalize()` from `ray_origin` in metres.
+    pub distance: f64,
+    /// Exact hit point in building space.
+    pub point: DVec3,
+    /// Outward geometric unit normal of the hit triangle in building space.
+    pub normal: DVec3,
 }
 
 /// What a piece is a piece of.
@@ -213,6 +226,12 @@ pub enum MeshKey<'a> {
         /// The slot this batch was resolved to, which is what tells two cut
         /// batches of one element apart.
         slot: &'a str,
+        /// Side of the envelope (`Exterior` vs `Interior`) when `FaceSlots`
+        /// splits one element across sides.
+        side: Side,
+        /// Optional room zone when `FaceSlots` splits a partition wall across
+        /// two rooms wearing the same slot.
+        room: Option<&'a str>,
     },
     /// Geometry of one merge batch, unique to the building it was unioned in.
     Group {
@@ -245,6 +264,8 @@ pub struct Piece<'a> {
     /// Which side of the envelope the piece's faces are seen from, from the
     /// batch or the element mesh it came from.
     pub side: Side,
+    /// Spatial visibility zone this piece belongs to.
+    pub zone: &'a ZoneId,
     /// Where the piece stands. An element piece takes its instance's pose over
     /// part-local triangles; a group is meshed in building space, so its
     /// placement is the identity.
@@ -270,6 +291,8 @@ impl<'a> Piece<'a> {
                 part,
                 element,
                 slot,
+                side: self.side,
+                room: self.zone.room(),
             },
             PieceOrigin::Group { group, batch } => MeshKey::Group { group, batch },
         }
@@ -305,55 +328,19 @@ impl MeshedBuilding {
     /// Every declared proxy, placed once per instance of its part. A part is
     /// evaluated once however many times it is placed, so this is a transform
     /// per proxy and no further kernel work.
-    ///
-    /// A proxy whose `(instance, element)` is an operand of a group with a
-    /// triangle collider is left out: that group has been hit, its convex proxy
-    /// cannot describe the hole, and [`mesh_colliders`](Self::mesh_colliders)
-    /// answers for it instead.
     pub fn colliders(&self) -> Vec<InstanceCollider> {
-        let replaced: BTreeSet<(&str, &str)> = self
-            .groups
-            .iter()
-            .filter(|group| group.collider.is_some())
-            .flat_map(|group| {
-                group
-                    .operands
-                    .iter()
-                    .map(|operand| (operand.instance.as_str(), operand.element.as_str()))
-            })
-            .collect();
         let mut result = Vec::new();
         for instance in &self.building.recipe().instances {
             let Some(colliders) = self.part_colliders.get(&instance.part) else {
                 continue;
             };
-            result.extend(
-                colliders
-                    .iter()
-                    .filter(|collider| {
-                        !replaced.contains(&(instance.id.as_str(), collider.id.as_str()))
-                    })
-                    .map(|collider| InstanceCollider {
-                        instance: instance.id.clone(),
-                        element: collider.id.clone(),
-                        solid: collider.solid.placed(instance.pose),
-                    }),
-            );
+            result.extend(colliders.iter().map(|collider| InstanceCollider {
+                instance: instance.id.clone(),
+                element: collider.id.clone(),
+                solid: collider.solid.placed(instance.pose),
+            }));
         }
         result
-    }
-
-    /// Group id and collider, for the groups that have a triangle collider.
-    ///
-    /// A group appears here once a hit has changed it; an undamaged group
-    /// answers through [`colliders`](Self::colliders) instead.
-    pub fn mesh_colliders(&self) -> impl Iterator<Item = (&str, &TriangleCollider)> {
-        self.groups.iter().filter_map(|group| {
-            group
-                .collider
-                .as_ref()
-                .map(|collider| (group.id.as_str(), collider))
-        })
     }
 
     /// Every declared portal, placed once per instance of its part. A part is
@@ -384,79 +371,6 @@ impl MeshedBuilding {
             }));
         }
         result
-    }
-
-    /// The merge groups a hit can change: those whose bounds overlap the
-    /// damage solid's. A bounds test and no kernel, so a server that trusts its
-    /// clients can still say which chunks a hit invalidates. Conservative: a
-    /// group named here may turn out untouched once the solid is actually
-    /// subtracted.
-    pub fn groups_touched(&self, damage: &Damage) -> Vec<&str> {
-        let Some(bounds) = damage.bounds() else {
-            return Vec::new();
-        };
-        self.groups
-            .iter()
-            .filter(|group| group.bounds.is_some_and(|group| overlaps(group, bounds)))
-            .map(|group| group.id.as_str())
-            .collect()
-    }
-
-    /// The standalone pieces inside a hit's bounds, as (instance, element).
-    /// Damage cuts merged groups only; whether glass shatters or a door falls
-    /// off is the game's, and this is what it needs to decide.
-    pub fn standalone_touched(&self, damage: &Damage) -> Vec<(&str, &str)> {
-        let Some(bounds) = damage.bounds() else {
-            return Vec::new();
-        };
-        let mut touched: Vec<(&str, &str)> = Vec::new();
-        for piece in self.pieces() {
-            let PieceOrigin::Element {
-                instance, element, ..
-            } = piece.origin
-            else {
-                continue;
-            };
-            let Some(piece_bounds) = boxed(
-                piece
-                    .mesh
-                    .positions
-                    .iter()
-                    .map(|position| piece.pose.transform_point(*position)),
-            ) else {
-                continue;
-            };
-            if overlaps(piece_bounds, bounds) && !touched.contains(&(instance, element)) {
-                touched.push((instance, element));
-            }
-        }
-        touched
-    }
-
-    /// Put a re-meshed group in place of the one with the same id, and record
-    /// the hit that caused it. Returns false, changing nothing, when no group
-    /// has that id.
-    ///
-    /// The log is not touched here: a hit that changes three groups is one
-    /// record, and [`record`](Self::record) is what adds it, once.
-    pub fn replace_group(&mut self, group: MergedGroup) -> bool {
-        let Some(existing) = self
-            .groups
-            .iter_mut()
-            .find(|existing| existing.id == group.id)
-        else {
-            return false;
-        };
-        *existing = group;
-        true
-    }
-
-    /// Append one hit to this building's damage log, in the order it happened.
-    ///
-    /// Separate from [`replace_group`](Self::replace_group) so a hit that
-    /// changes several groups joins the log once.
-    pub fn record(&mut self, damage: Damage) {
-        self.damage.push(damage);
     }
 
     /// Every drawable piece: every group's batches first, in group order and
@@ -490,6 +404,7 @@ impl MeshedBuilding {
                     },
                     storey: group.storey,
                     side: batch_mesh.side,
+                    zone: &batch_mesh.zone,
                     pose: Pose::default(),
                     mesh: &batch_mesh.mesh,
                     binding: &batch_mesh.binding,
@@ -518,6 +433,7 @@ impl MeshedBuilding {
                         },
                         storey: self.building.storey_of(&instance.id),
                         side: element.side,
+                        zone: &element.zone,
                         pose: instance.pose,
                         mesh: &element.mesh,
                         binding: self
@@ -528,4 +444,321 @@ impl MeshedBuilding {
             });
         groups.chain(elements)
     }
+
+    /// Remove coplanar opposing abutment faces across merged or concatenated
+    /// groups, returning the number of hidden triangles removed.
+    pub fn cull_abutments(&mut self) -> usize {
+        crate::retriangulate::cull_coplanar_abutments(&mut self.groups, 5e-4)
+    }
+
+    /// Resolve the authored `(instance, part, element, slot, FaceOrigin)` for
+    /// triangle `face` of `origin`, working identically across instanced parts
+    /// and boolean-merged groups.
+    #[must_use]
+    pub fn resolve_face(&self, origin: PieceOrigin<'_>, face: usize) -> Option<PickedElement<'_>> {
+        match origin {
+            PieceOrigin::Element {
+                instance,
+                part,
+                element,
+                slot,
+                is_cut,
+            } => {
+                let inst = self.building.instance(instance)?;
+                let part_def = self.building.part(part)?;
+                let elem_def = part_def.elements.iter().find(|e| e.id == element)?;
+                let meshes = self.parts.get(part)?;
+                let em = meshes
+                    .iter()
+                    .find(|m| {
+                        m.id == element
+                            && m.material_slot == slot
+                            && m.is_cut == is_cut
+                            && face < m.mesh.sources.len()
+                    })
+                    .or_else(|| {
+                        meshes.iter().find(|m| {
+                            m.id == element
+                                && m.material_slot == slot
+                                && face < m.mesh.sources.len()
+                        })
+                    })?;
+                let src = *em.mesh.sources.get(face)?;
+                let [i0, i1, i2] = em.mesh.corners().nth(face)?;
+                let p0 = em.mesh.positions[i0];
+                let p1 = em.mesh.positions[i1];
+                let p2 = em.mesh.positions[i2];
+                let local_n = (p1 - p0).cross(p2 - p0).try_normalize().unwrap_or(DVec3::Y);
+                let (resolved_slot, _) = elem_def.resolve_face(src.origin, local_n);
+                Some(PickedElement {
+                    instance: &inst.id,
+                    part: &inst.part,
+                    element: &elem_def.id,
+                    slot: resolved_slot,
+                    face_origin: src.origin,
+                })
+            }
+            PieceOrigin::Group { group, batch } => {
+                let grp = self.groups.iter().find(|g| g.id == group)?;
+                let grp_batch = grp.batches.get(batch)?;
+                let src = *grp_batch.mesh.sources.get(face)?;
+                let op = grp.operands.get(src.operand as usize)?;
+                let inst = self.building.instance(&op.instance)?;
+                let part_def = self.building.part(&inst.part)?;
+                let elem_def = part_def.elements.iter().find(|e| e.id == op.element)?;
+                let [i0, i1, i2] = grp_batch.mesh.corners().nth(face)?;
+                let p0 = grp_batch.mesh.positions[i0];
+                let p1 = grp_batch.mesh.positions[i1];
+                let p2 = grp_batch.mesh.positions[i2];
+                let world_n = (p1 - p0).cross(p2 - p0).try_normalize().unwrap_or(DVec3::Y);
+                let local_n = inst.pose.rotation.inverse() * world_n;
+                let (resolved_slot, _) = elem_def.resolve_face(src.origin, local_n);
+                Some(PickedElement {
+                    instance: &inst.id,
+                    part: &inst.part,
+                    element: &elem_def.id,
+                    slot: resolved_slot,
+                    face_origin: src.origin,
+                })
+            }
+        }
+    }
+
+    /// Cast a building-space ray (`ray_origin`, `ray_dir`) against every piece
+    /// of this [`MeshedBuilding`] using exact `f64` Möller–Trumbore intersection,
+    /// returning the closest hit along with its authored recipe provenance.
+    #[must_use]
+    pub fn pick_ray(&self, ray_origin: DVec3, ray_dir: DVec3) -> Option<PickHit<'_>> {
+        if !ray_origin.is_finite() || !ray_dir.is_finite() {
+            return None;
+        }
+        let dir = ray_dir.try_normalize()?;
+        let mut best: Option<(Piece<'_>, usize, f64, DVec3)> = None;
+
+        for piece in self.pieces() {
+            if piece.mesh.indices.is_empty() {
+                continue;
+            }
+            let inv = piece.pose.inverse();
+            let local_orig = inv.transform_point(ray_origin);
+            let local_dir = inv.rotation * dir;
+
+            for (face, [i0, i1, i2]) in piece.mesh.corners().enumerate() {
+                let p0 = piece.mesh.positions[i0];
+                let p1 = piece.mesh.positions[i1];
+                let p2 = piece.mesh.positions[i2];
+                let Some(t) = ray_triangle_hit(local_orig, local_dir, [p0, p1, p2]) else {
+                    continue;
+                };
+                if best.as_ref().is_none_or(|(_, _, best_t, _)| t < *best_t) {
+                    let Some(local_n) = (p1 - p0).cross(p2 - p0).try_normalize() else {
+                        continue;
+                    };
+                    let world_n = (piece.pose.rotation * local_n).normalize_or_zero();
+                    best = Some((piece, face, t, world_n));
+                }
+            }
+        }
+
+        let (piece, face, distance, normal) = best?;
+        let picked = self.resolve_face_in_piece(&piece, face)?;
+        Some(PickHit {
+            picked,
+            piece_origin: piece.origin,
+            face,
+            distance,
+            point: ray_origin + dir * distance,
+            normal,
+        })
+    }
+
+    fn resolve_face_in_piece<'a>(
+        &'a self,
+        piece: &Piece<'a>,
+        face: usize,
+    ) -> Option<PickedElement<'a>> {
+        match piece.origin {
+            PieceOrigin::Element {
+                instance,
+                part,
+                element,
+                ..
+            } => {
+                let inst = self.building.instance(instance)?;
+                let part_def = self.building.part(part)?;
+                let elem_def = part_def.elements.iter().find(|e| e.id == element)?;
+                let src = *piece.mesh.sources.get(face)?;
+                let [i0, i1, i2] = piece.mesh.corners().nth(face)?;
+                let p0 = piece.mesh.positions[i0];
+                let p1 = piece.mesh.positions[i1];
+                let p2 = piece.mesh.positions[i2];
+                let local_n = (p1 - p0).cross(p2 - p0).try_normalize().unwrap_or(DVec3::Y);
+                let (resolved_slot, _) = elem_def.resolve_face(src.origin, local_n);
+                Some(PickedElement {
+                    instance: &inst.id,
+                    part: &inst.part,
+                    element: &elem_def.id,
+                    slot: resolved_slot,
+                    face_origin: src.origin,
+                })
+            }
+            group_origin @ PieceOrigin::Group { .. } => self.resolve_face(group_origin, face),
+        }
+    }
+
+    /// Assemble a [`MeshedBuilding`] directly from placed `(Prop, Pose, scale)`
+    /// tuples (using each prop's `LOD0` pieces) without invoking a solid CSG kernel.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::ValidationError`] if `id`, any prop's slots/materials,
+    /// or any placement pose fails validation, or if `placed` is empty.
+    pub fn from_props(
+        id: impl Into<String>,
+        placed: &[(crate::prop::Prop, Pose, f64)],
+    ) -> Result<Self, crate::ValidationError> {
+        crate::require(
+            !placed.is_empty(),
+            "placed",
+            "at least one prop placement is required",
+        )?;
+        let mut recipe = crate::BuildingRecipe {
+            version: crate::SCHEMA_VERSION,
+            id: id.into(),
+            grid: None,
+            parts: Vec::new(),
+            instances: Vec::new(),
+            merged: false,
+            groups: Vec::new(),
+            rooms: Vec::new(),
+            mounts: Vec::new(),
+            materials: BTreeMap::new(),
+        };
+        let mut parts = BTreeMap::new();
+        append_props_into(&mut recipe, &mut parts, placed)?;
+        Ok(Self {
+            building: recipe.build()?,
+            parts,
+            part_colliders: BTreeMap::new(),
+            part_portals: BTreeMap::new(),
+            groups: Vec::new(),
+        })
+    }
+
+    /// Append placed `(Prop, Pose, scale)` assets (`LOD0` pieces) into an
+    /// existing [`MeshedBuilding`], allowing procedural terrain, rocks and trees
+    /// to compose directly around architectural buildings.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::ValidationError`] if any prop identifier, material key,
+    /// or placement pose fails validation.
+    pub fn with_props(
+        mut self,
+        placed: &[(crate::prop::Prop, Pose, f64)],
+    ) -> Result<Self, crate::ValidationError> {
+        if placed.is_empty() {
+            return Ok(self);
+        }
+        let mut recipe = self.building.recipe().clone();
+        append_props_into(&mut recipe, &mut self.parts, placed)?;
+        self.building = recipe.build()?;
+        Ok(self)
+    }
+}
+
+fn append_props_into(
+    recipe: &mut crate::BuildingRecipe,
+    parts: &mut BTreeMap<String, Vec<ElementMesh>>,
+    placed: &[(crate::prop::Prop, Pose, f64)],
+) -> Result<(), crate::ValidationError> {
+    let base_idx = recipe.instances.len();
+    for (idx, (prop, pose, raw_scale)) in placed.iter().enumerate() {
+        let Some(level0) = prop.levels.first() else {
+            continue;
+        };
+        if level0.pieces.is_empty() {
+            continue;
+        }
+        let scale = if raw_scale.is_finite() && *raw_scale > 0.01 {
+            *raw_scale
+        } else {
+            1.0
+        };
+        let unscaled = (scale - 1.0).abs() < 1e-3;
+        let part_id = if unscaled {
+            format!("prop:{}", prop.id)
+        } else {
+            format!("prop:{}-{}", prop.id, base_idx + idx)
+        };
+
+        if !parts.contains_key(&part_id) {
+            let mut part_builder = crate::Part::builder(&part_id);
+            let mut elem_meshes = Vec::with_capacity(level0.pieces.len());
+            for (p_idx, piece) in level0.pieces.iter().enumerate() {
+                let elem_id = format!("piece-{p_idx}");
+                let slot = format!("prop_slot:{part_id}:{p_idx}");
+                part_builder = part_builder.element(crate::Element::new(
+                    &elem_id,
+                    crate::Geometry::cuboid([0.1, 0.1, 0.1]),
+                    &slot,
+                ));
+                recipe
+                    .materials
+                    .insert(slot.clone(), crate::Binding::new(&piece.material));
+
+                let mut mesh = piece.mesh.clone();
+                if !unscaled {
+                    for p in &mut mesh.positions {
+                        *p *= scale;
+                    }
+                    for uv in &mut mesh.uvs {
+                        uv[0] *= scale;
+                        uv[1] *= scale;
+                    }
+                }
+                elem_meshes.push(ElementMesh {
+                    id: elem_id,
+                    material_slot: slot,
+                    is_cut: false,
+                    side: Side::Exterior,
+                    zone: ZoneId::Exterior,
+                    mesh,
+                });
+            }
+            recipe.parts.push(part_builder.build()?);
+            parts.insert(part_id.clone(), elem_meshes);
+        }
+
+        let inst =
+            crate::Instance::new(format!("prop-inst-{}", base_idx + idx), part_id).placed(*pose);
+        recipe.instances.push(inst);
+    }
+    Ok(())
+}
+
+/// Exact `f64` Möller–Trumbore ray-triangle intersection returning distance
+/// `t >= 0.0` along unit `dir`.
+fn ray_triangle_hit(origin: DVec3, dir: DVec3, [p0, p1, p2]: [DVec3; 3]) -> Option<f64> {
+    const EPS: f64 = 1e-12;
+    let edge1 = p1 - p0;
+    let edge2 = p2 - p0;
+    let pvec = dir.cross(edge2);
+    let det = edge1.dot(pvec);
+    if det.abs() <= EPS {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    let tvec = origin - p0;
+    let bary_u = inv_det * tvec.dot(pvec);
+    if !(-1e-9..=1.0 + 1e-9).contains(&bary_u) {
+        return None;
+    }
+    let qvec = tvec.cross(edge1);
+    let bary_v = inv_det * dir.dot(qvec);
+    if bary_v < -1e-9 || bary_u + bary_v > 1.0 + 1e-9 {
+        return None;
+    }
+    let dist = inv_det * edge2.dot(qvec);
+    (dist >= 0.0 && dist.is_finite()).then_some(dist)
 }

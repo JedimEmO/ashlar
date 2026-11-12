@@ -508,66 +508,36 @@ A portal cutter cannot sit under an `Array` or a `Mirror`, because its frame wou
 `PageUp` and `PageDown` move the highest storey shown and `I` hides the exterior,
 which is a top-down game's whole culling policy in a dozen lines.
 
-### Damage is data
+### Sweeps, lofts, intersections and spatial deformers
 
-```rust
-let mut log = DamageLog::default();
-log.push(Damage::blast([6.0, 1.5, 0.15], 1.2, "rubble"));
-let meshed = mesh_building_with_damage(&building, &log, &ManifoldMesher::default())?;
-```
+Beyond straight extrusions and revolves, `ashlar` authors curved joinery, Gothic
+vaults, clinker hulls, amphorae and forged blades directly as deterministic Rust
+expressions:
 
-A `Damage` is a solid, a pose and the slot its exposed faces wear.
-A `DamageLog` is an ordered list of them, and it is both the save format and the wire format:
-a server sends "this solid, here", and every client derives the same hole.
-The slot is resolved against the building's own palette, because a hole belongs to no instance.
-
-`Damage::blast` builds its solid with `Geometry::ball`, which is a convex hull of points we generate ourselves.
-This may seem like a roundabout way to make a sphere.
-The reason is that the point set is then identical on every machine,
-and a hull needs none of the kernel entry points that crash on some toolchains (see the native build note above).
-
-`mesh_building_with_damage` is what a load, a late-joining client and a replaying server call, and it is `GroupSolids::build`.
-`GroupSolids::apply` keeps one kernel solid per group, so a hit subtracts from what is already unioned, and it is the path for play.
-The two are one code path, because `build` replays each record through `apply`, so they cannot drift.
-They live in `ashlar-manifold` because keeping a solid means naming a kernel type.
-
-A replay and a played hit agree on volume, area, bounds and the area each source contributes.
-They do *not* promise the same triangulation, so nothing may key on triangle order or count.
-
-A hit on the tower's largest storey group is about 9 ms in a release build, debris included.
-That belongs on a task and not in a frame, and `GroupSolids` is `Send` so that it can be.
-Apply hits one at a time and in order; the log is the order things happened in.
-
-`GroupSolids::apply` answers a `GroupHit` per group the solid actually changed:
-
-- `group` is the re-meshed `MergedGroup`. Feed it to `MeshedBuilding::replace_group`, and `record` the damage once.
-- `debris` is one `Debris` per connected piece of what was removed, with its volume and centre.
-  Its faces kept their sources, so the outside of a chunk of brick wall is still brick and the fracture wears the damage slot.
-  Breaking it up further is out of scope.
-- Exposed faces are classed `Interior`, because what a hole exposes is the inside of something.
-
-A hit may also be `collapsing`: `Damage::collapsing` makes it drop what it cut free.
-After the solid is subtracted, a connected piece is supported when it reaches the ground or touches something supported, of its own group or another, and what is not supported falls.
-Support crosses groups, so cutting the storey under another drops that one too.
-A piece that was already loose in the undamaged building is left alone unless a hit changed it, though a rail or a sign stood off its wall may well be one a game wants to fall with its storey.
-A single column still holds a storey up, so this is geometry and not structural analysis.
-The flag is on the record rather than in the mesher, and a replay and a played hit are one code path, because the log is the wire format and every client has to derive the same building.
-
-Collision follows. A convex proxy cannot have a hole in it,
-so a group that has been hit gets `MergedGroup::collider`, a `TriangleCollider` built from the same solid.
-`MeshedBuilding::colliders()` then leaves that group's proxies out, and `mesh_colliders()` yields the replacements.
-
-Damage cuts merged groups only.
-`MeshedBuilding::standalone_touched` names the standalone pieces inside a hit,
-and whether glass shatters or a door falls off is the game's decision.
-`MeshedBuilding::groups_touched` is a bounds test with no kernel in it,
-so a server that trusts its clients can still say which chunks a hit invalidates.
-
-Who computes the shape is a deployment choice.
-A server that must know it links `ashlar-manifold` and pays for a C++ toolchain;
-`cargo run -p ashlar-manifold --example damage_server` is that server, and it links no Bevy.
-`ashlar-bevy` never links the kernel: `batch_drawables` draws the batches a hit produced, wherever it was computed.
-In the preview, shift-click on a merged scene blasts it, and `--blast x,y,z` does the same for a capture.
+- **`Profile2D`** builds closed 2D cross-sections (`rect`, `rounded_rect`,
+  `circle`, `regular_polygon`, `i_beam`, `channel`, `gothic_rib`, `molding`)
+  plus cubic/quadratic Bézier contours and symmetric offsets.
+- **`Spine3D`** builds 3D paths (`Polyline`, `Arc`, `PointedArch`, `Catenary`,
+  `Helix`, `CubicBezier`) sampled into Twist-Minimising (Bishop / parallel
+  transport) frames with arc-length `s` for continuous `UvMode::Sweep` mapping.
+- **`Geometry::sweep_profile`** sweeps a `Profile2D` along a `Spine3D`, with
+  optional `CapBevel` end-chamfers/fillets and `Geometry::chain_along` link
+  placement.
+- **`Geometry::loft`** Skins an ordered sequence of `LoftStation` cross-sections
+  along +Y or along a 3D spine, resampling rings to a common vertex count for
+  watertight boat hulls, tapered horns and forged blades.
+- **`Geometry::intersect`** (`Shape::Intersection`) computes exact boolean solid
+  intersections — e.g. intersecting two perpendicular pointed-arch barrel
+  tunnel solids to form a crisp Gothic groin vault.
+- **`Geometry::tapered`, `twisted`, `bent`, `warped`** (`Shape::Deform`) apply
+  analytic spatial deformations to any evaluated solid while keeping triangle
+  meshes watertight via automatic chordal edge subdivision
+  (`subdivide_long_edges`).
+- **Interactive viewport provenance**: `MeshedBuilding::pick_ray` and
+  `resolve_face` trace a building-space ray back to the exact `(instance,
+  part, element, cutter_index, material_slot, is_cut)` provenance of the hit
+  triangle, while `ashlar_manifold::CachedMesher` caches evaluated parts by
+  `Part::content_hash()` for sub-frame interactive re-meshing.
 
 ## PBR materials and exposed cuts
 

@@ -6,16 +6,16 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::ir::{Lower, Lowering, NodeInputs, ValueId};
+use crate::ir::{IrType, Lower, Lowering, NodeInputs, ValueId};
 use crate::nodes::frame::{
     TURN, about_centre, add, axes, cell_hash, clamp, complement, cos, count, div, floor, fract, k,
-    k2, max, mirror_fold, mul, polar, quadrant_fold, select, signed_hash, sin, step, sub, turn,
-    turn_by, vec2,
+    k2, max, mirror_fold, mix, mul, polar, quadrant_fold, select, signed_hash, sin, smoothstep,
+    step, sub, turn, turn_by, vec2,
 };
 use crate::{
-    GraphError, Input, finite,
+    GraphError, Input, ValueType, finite,
     nodes::{
-        Check, Output, Resolved,
+        Check, Output, Resolved, bond_period,
         generator::{check_count, check_unit},
         ports,
     },
@@ -1757,5 +1757,514 @@ impl Splat<'_> {
         let taken = mul(cx, hash, shrink);
         let kept = complement(cx, taken);
         mul(cx, kept, full)
+    }
+}
+
+/// Which field a [`Splatter`] node outputs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum SplatterOutput {
+    /// The input pattern of the winning (or height-blended) instance.
+    #[default]
+    Pattern,
+    /// The resolved `[0, 1]` height field of the overlapping instances.
+    Height,
+    /// The hashed scalar cell ID (`(0, 1]`, or `0` on empty background) of the
+    /// topmost instance, ready for [`CellUv`](super::CellUv),
+    /// [`CellTilt`](super::CellTilt) and [`CellEdge`](super::CellEdge).
+    CellId,
+    /// The `[0, 1]` local UV coordinate inside the winning instance's frame.
+    LocalUv,
+}
+
+/// Height-blended grid tile sampler (Substance-style `TileSampler`).
+///
+/// Places instances of `input` across a `count[0] × count[1]` wrapping grid
+/// with optional row stagger (`row_offset`), position jitter, scale variation,
+/// continuous or quantized rotation, per-cell height offsets and Z-priority
+/// height overlap. Instances whose `height` evaluates to `<= 0` at a texel are
+/// transparent there, so circular scales, slates, rivets or leaves overlap
+/// cleanly without rectangular bounding-box clipping.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[must_use]
+pub struct Splatter {
+    /// Pattern stamped into each active instance.
+    pub input: Input,
+    /// Instance height profile (`<= 0` is transparent outside the shape).
+    pub height: Input,
+    /// Probability gate read at each cell's wrapped centre (`0..=1`).
+    pub mask: Input,
+    /// Grid cell counts across UV `[0, 1)` in `u` and `v`.
+    pub count: [u32; 2],
+    /// Instance footprint relative to one grid cell, in `[0.05, 2.0]` per axis.
+    /// Values above `1.0` overlap neighbouring cells (shingles, scales, cobbles).
+    pub scale: [f32; 2],
+    /// Row-to-row horizontal stagger in cell widths (`0..=1`), checked with
+    /// [`Bricks`](super::Bricks)'s exact bond rule so the `v` seam closes.
+    pub row_offset: f32,
+    /// Random per-cell centre jitter in `0..=1` of half a cell.
+    pub position_variation: f32,
+    /// Random per-cell size reduction in `0..=1`.
+    pub scale_variation: f32,
+    /// Base instance rotation in degrees.
+    pub rotation: f32,
+    /// Random per-cell spin in `0..=1` of a half turn either way (or across
+    /// [`Self::rotation_steps`] discrete steps when `rotation_steps > 0`).
+    pub rotation_variation: f32,
+    /// Discrete angular steps per full turn (`0` = continuous, `1..=64` =
+    /// stepped, e.g. `4` for quarter-turn tiles).
+    pub rotation_steps: u32,
+    /// Random per-cell Z-priority height variation in `0..=1`.
+    pub height_variation: f32,
+    /// Soft height-blend transition depth in `0..=1` (`0` = crisp Z-winner).
+    pub blend_depth: f32,
+    /// Which output channel to emit.
+    pub output: SplatterOutput,
+    /// Random seed.
+    pub seed: u32,
+}
+
+impl Default for Splatter {
+    fn default() -> Self {
+        Self {
+            input: Input::default(),
+            height: Input::float(1.0),
+            mask: Input::float(1.0),
+            count: [4, 4],
+            scale: [1.0, 1.0],
+            row_offset: 0.0,
+            position_variation: 0.0,
+            scale_variation: 0.0,
+            rotation: 0.0,
+            rotation_variation: 0.0,
+            rotation_steps: 0,
+            height_variation: 0.0,
+            blend_depth: 0.0,
+            output: SplatterOutput::default(),
+            seed: 0,
+        }
+    }
+}
+
+impl Splatter {
+    /// Scatter `input` across a wrapping grid.
+    pub fn new(input: impl Into<Input>) -> Self {
+        Self {
+            input: input.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Set the instance height field (`<= 0` is outside the shape).
+    pub fn height(mut self, height: impl Into<Input>) -> Self {
+        self.height = height.into();
+        self
+    }
+
+    /// Gate instances by a probability mask read at each cell's centre.
+    pub fn mask(mut self, mask: impl Into<Input>) -> Self {
+        self.mask = mask.into();
+        self
+    }
+
+    /// Set equal cell counts in `u` and `v`.
+    pub fn count(mut self, count: u32) -> Self {
+        self.count = [count, count];
+        self
+    }
+
+    /// Set cell counts `[u, v]`.
+    pub fn counts(mut self, u: u32, v: u32) -> Self {
+        self.count = [u, v];
+        self
+    }
+
+    /// Set uniform instance scale relative to a cell (`[0.05, 2.0]`).
+    pub fn scale(mut self, scale: f32) -> Self {
+        self.scale = [scale, scale];
+        self
+    }
+
+    /// Set anisotropic instance scale `[su, sv]` (`[0.05, 2.0]`).
+    pub fn scales(mut self, u: f32, v: f32) -> Self {
+        self.scale = [u, v];
+        self
+    }
+
+    /// Stagger successive rows by `offset` cell widths (`0.5` for running bond).
+    pub fn row_offset(mut self, offset: f32) -> Self {
+        self.row_offset = offset;
+        self
+    }
+
+    /// Randomly jitter instance centres (`0..=1`).
+    pub fn position_variation(mut self, variation: f32) -> Self {
+        self.position_variation = variation;
+        self
+    }
+
+    /// Randomly shrink instances (`0..=1`).
+    pub fn scale_variation(mut self, variation: f32) -> Self {
+        self.scale_variation = variation;
+        self
+    }
+
+    /// Rotate every instance by `degrees`.
+    pub fn rotation(mut self, degrees: f32) -> Self {
+        self.rotation = degrees;
+        self
+    }
+
+    /// Randomly spin instances (`0..=1`).
+    pub fn rotation_variation(mut self, variation: f32) -> Self {
+        self.rotation_variation = variation;
+        self
+    }
+
+    /// Quantize rotation into `steps` discrete angles per turn (`0` = continuous).
+    pub fn rotation_steps(mut self, steps: u32) -> Self {
+        self.rotation_steps = steps;
+        self
+    }
+
+    /// Randomly vary each instance's height priority (`0..=1`).
+    pub fn height_variation(mut self, variation: f32) -> Self {
+        self.height_variation = variation;
+        self
+    }
+
+    /// Soften height overlap transitions (`0..=1`).
+    pub fn blend_depth(mut self, depth: f32) -> Self {
+        self.blend_depth = depth;
+        self
+    }
+
+    /// Select which field to emit (`Pattern`, `Height`, `CellId`, `LocalUv`).
+    pub fn output(mut self, output: SplatterOutput) -> Self {
+        self.output = output;
+        self
+    }
+
+    /// Set the random seed.
+    pub fn seed(mut self, seed: u32) -> Self {
+        self.seed = seed;
+        self
+    }
+
+    /// Whether any instance may rotate away from the grid axes.
+    pub(crate) fn rotates(&self) -> bool {
+        self.rotation != 0.0 || self.rotation_variation > 0.0
+    }
+}
+
+ports!(
+    Splatter,
+    |node| match node.output {
+        SplatterOutput::Pattern => Output::SameAs("input"),
+        SplatterOutput::Height | SplatterOutput::CellId => Output::Fixed(ValueType::Float),
+        SplatterOutput::LocalUv => Output::Fixed(ValueType::Vec2),
+    },
+    "input": Any => input,
+    "height": Float => height,
+    "mask": Float => mask,
+);
+
+impl Check for Splatter {
+    fn check(&self, path: &str) -> Result<(), GraphError> {
+        check_count(self.count[0], "count", path)?;
+        check_count(self.count[1], "count", path)?;
+        for (axis, s) in [("scale[0]", self.scale[0]), ("scale[1]", self.scale[1])] {
+            require(
+                s.is_finite() && (0.05..=2.0).contains(&s),
+                &format!("{path}.{axis}"),
+                "scale must be finite and in [0.05, 2.0]",
+            )?;
+        }
+        check_unit(self.row_offset, "row_offset", path)?;
+        require(
+            bond_period(self.row_offset, self.count[1]).is_some(),
+            &format!("{path}.row_offset"),
+            "row_offset must close over count[1] at the v seam (e.g. 0.5 over an even row count)",
+        )?;
+        finite(self.rotation, &format!("{path}.rotation"), "rotation")?;
+        require(
+            self.rotation_steps <= 64,
+            &format!("{path}.rotation_steps"),
+            "rotation_steps must be at most 64",
+        )?;
+        for (field, value) in [
+            ("position_variation", self.position_variation),
+            ("scale_variation", self.scale_variation),
+            ("rotation_variation", self.rotation_variation),
+            ("height_variation", self.height_variation),
+            ("blend_depth", self.blend_depth),
+        ] {
+            check_unit(value, field, path)?;
+        }
+        Ok(())
+    }
+}
+
+const SPLAT_POS_X_SALT: u32 = 0x517C_C1B7;
+const SPLAT_POS_Y_SALT: u32 = 0x2722_0A95;
+const SPLAT_SIZE_SALT: u32 = 0x9E37_79B9;
+const SPLAT_SPIN_SALT: u32 = 0x85EB_CA6B;
+const SPLAT_HEIGHT_SALT: u32 = 0xC2B2_AE35;
+const SPLAT_GATE_SALT: u32 = 0x1656_67B1;
+const SPLAT_ID_SALT: u32 = 0x27D4_EB2F;
+const SPLAT_TIE_SALT: u32 = 0x94D0_49BB;
+
+fn zero_of(cx: &mut Lowering, ty: IrType) -> ValueId {
+    match ty {
+        IrType::Float => k(cx, 0.0),
+        IrType::Vec2 => k2(cx, 0.0, 0.0),
+        IrType::Vec3 => {
+            let z = k(cx, 0.0);
+            cx.convert(z, IrType::Vec3)
+        }
+    }
+}
+
+impl Lower for Splatter {
+    #[allow(
+        clippy::too_many_lines,
+        reason = "lowers height-blended Splatter neighbourhood search into WGSL IR"
+    )]
+    fn lower(&self, cx: &mut Lowering, inputs: &NodeInputs) -> ValueId {
+        let source = inputs.value("input");
+        let height_in = inputs.value("height");
+        let mask = (!keeps_everything(&self.mask)).then(|| inputs.value("mask"));
+
+        let count_x = count(self.count[0]);
+        let count_y = count(self.count[1]);
+        let repeats = k2(cx, count_x, count_y);
+        let uv = cx.uv();
+        let (uv_u, uv_v) = axes(cx, uv);
+
+        let inv_count_y = k(cx, 1.0 / count_y);
+        let k_count_y = k(cx, count_y);
+        let k_count_x = k(cx, count_x);
+        let inv_count_x = k(cx, 1.0 / count_x);
+        let zero = k(cx, 0.0);
+        let one = k(cx, 1.0);
+        let eps = k(cx, 1e-5);
+        let min_h = k(cx, 0.001);
+        let k_tie = k(cx, 1e-4);
+        let k_id_scale = k(cx, 0.999);
+        let half2 = k2(cx, 0.5, 0.5);
+        let base_scale = k2(cx, self.scale[0], self.scale[1]);
+        let k_row_offset = k(cx, self.row_offset);
+        let k_pos_amp = k(cx, 0.5 * self.position_variation);
+        let k_scale_var = k(cx, self.scale_variation);
+        let k_base_rot = k(cx, self.rotation.to_radians());
+        let k_rot_cont = k(cx, self.rotation_variation * TURN * 0.5);
+        let k_h_keep = k(cx, 1.0 - 0.5 * self.height_variation);
+        let k_h_var = k(cx, 0.5 * self.height_variation);
+        let k_blend_depth = k(cx, self.blend_depth);
+
+        let wrapped_along = fract(cx, uv_v);
+        let coord_y = mul(cx, wrapped_along, k_count_y);
+        let base_y = floor(cx, coord_y);
+        let inside_y = sub(cx, coord_y, base_y);
+        let wrapped_across = fract(cx, uv_u);
+
+        let max_scale = self.scale[0].max(self.scale[1]);
+        let max_half = if self.rotates() {
+            0.5 * std::f32::consts::SQRT_2 * max_scale
+        } else {
+            0.5 * max_scale
+        };
+        let reach = if self.row_offset == 0.0 && self.position_variation == 0.0 && max_half <= 0.5 {
+            0
+        } else if 0.5 * self.position_variation + max_half <= 1.0 {
+            1
+        } else {
+            2
+        };
+
+        let out_ty = match self.output {
+            SplatterOutput::Pattern => cx.type_of(source),
+            SplatterOutput::Height | SplatterOutput::CellId => IrType::Float,
+            SplatterOutput::LocalUv => IrType::Vec2,
+        };
+        let mut best_pri = zero;
+        let mut best_val = zero_of(cx, out_ty);
+        let can_soft_blend = self.blend_depth > 0.0
+            && matches!(
+                self.output,
+                SplatterOutput::Pattern | SplatterOutput::Height
+            );
+
+        for down in -reach..=reach {
+            let down_f = k(cx, neighbour(down));
+            let cy = add(cx, base_y, down_f);
+            let local_y = sub(cx, inside_y, down_f);
+
+            let (row_base_x, row_inside_x, stagger) = if self.row_offset > 0.0 {
+                let cy_scaled = mul(cx, cy, inv_count_y);
+                let cy_norm = fract(cx, cy_scaled);
+                let cy_back = mul(cx, cy_norm, k_count_y);
+                let cy_wrap = floor(cx, cy_back);
+                let stag_raw = mul(cx, cy_wrap, k_row_offset);
+                let stag = fract(cx, stag_raw);
+                let shift_u = mul(cx, stag, inv_count_x);
+                let u_diff = sub(cx, uv_u, shift_u);
+                let shifted_u = fract(cx, u_diff);
+                let rcx = mul(cx, shifted_u, k_count_x);
+                let rbx = floor(cx, rcx);
+                let rix = sub(cx, rcx, rbx);
+                (rbx, rix, stag)
+            } else {
+                let rcx = mul(cx, wrapped_across, k_count_x);
+                let rbx = floor(cx, rcx);
+                let rix = sub(cx, rcx, rbx);
+                (rbx, rix, zero)
+            };
+
+            for across in -reach..=reach {
+                let across_f = k(cx, neighbour(across));
+                let cx_cell = add(cx, row_base_x, across_f);
+                let local_x = sub(cx, row_inside_x, across_f);
+                let cell = vec2(cx, cx_cell, cy);
+                let local = vec2(cx, local_x, local_y);
+
+                let centre_local = if self.position_variation > 0.0 {
+                    let jx =
+                        signed_hash(cx, cell, repeats, self.seed.wrapping_add(SPLAT_POS_X_SALT));
+                    let jy =
+                        signed_hash(cx, cell, repeats, self.seed.wrapping_add(SPLAT_POS_Y_SALT));
+                    let dx = mul(cx, jx, k_pos_amp);
+                    let dy = mul(cx, jy, k_pos_amp);
+                    let jitter_v = vec2(cx, dx, dy);
+                    add(cx, half2, jitter_v)
+                } else {
+                    half2
+                };
+
+                let mut about = sub(cx, local, centre_local);
+                if self.rotates() {
+                    let mut angle = k_base_rot;
+                    if self.rotation_variation > 0.0 {
+                        let wobble = if self.rotation_steps > 0 {
+                            let h = cell_hash(
+                                cx,
+                                cell,
+                                repeats,
+                                self.seed.wrapping_add(SPLAT_SPIN_SALT),
+                            );
+                            let steps_f = count(self.rotation_steps);
+                            let k_steps = k(cx, steps_f);
+                            let h_steps = mul(cx, h, k_steps);
+                            let idx = floor(cx, h_steps);
+                            let step_rad = k(cx, (TURN / steps_f) * self.rotation_variation);
+                            mul(cx, idx, step_rad)
+                        } else {
+                            let h = signed_hash(
+                                cx,
+                                cell,
+                                repeats,
+                                self.seed.wrapping_add(SPLAT_SPIN_SALT),
+                            );
+                            mul(cx, h, k_rot_cont)
+                        };
+                        angle = add(cx, angle, wobble);
+                    }
+                    about = turn_by(cx, about, angle);
+                }
+
+                let size_factor = if self.scale_variation > 0.0 {
+                    let sh = cell_hash(cx, cell, repeats, self.seed.wrapping_add(SPLAT_SIZE_SALT));
+                    let shrunk = mul(cx, sh, k_scale_var);
+                    complement(cx, shrunk)
+                } else {
+                    one
+                };
+                let size_vec = mul(cx, base_scale, size_factor);
+                let scaled_about = div(cx, about, size_vec);
+                let read = add(cx, scaled_about, half2);
+
+                let (rx, ry) = axes(cx, read);
+                let wx0 = step(cx, zero, rx);
+                let wx1 = step(cx, rx, one);
+                let wx = mul(cx, wx0, wx1);
+                let wy0 = step(cx, zero, ry);
+                let wy1 = step(cx, ry, one);
+                let wy = mul(cx, wy0, wy1);
+                let window = mul(cx, wx, wy);
+
+                let keep = if let Some(mask_val) = mask {
+                    let world_cx = add(cx, cx_cell, stagger);
+                    let world_cell = vec2(cx, world_cx, cy);
+                    let cell_mid = add(cx, world_cell, half2);
+                    let cell_uv = div(cx, cell_mid, repeats);
+                    let mask_uv = fract(cx, cell_uv);
+                    let m = cx.substitute(mask_val, mask_uv);
+                    let gate =
+                        cell_hash(cx, cell, repeats, self.seed.wrapping_add(SPLAT_GATE_SALT));
+                    step(cx, gate, m)
+                } else {
+                    one
+                };
+
+                let inst_h = cx.substitute(height_in, read);
+                let positive_h = step(cx, eps, inst_h);
+                let keep_h = mul(cx, keep, positive_h);
+                let active = mul(cx, window, keep_h);
+
+                let h_varied = if self.height_variation > 0.0 {
+                    let zh =
+                        cell_hash(cx, cell, repeats, self.seed.wrapping_add(SPLAT_HEIGHT_SALT));
+                    let scaled_h = mul(cx, inst_h, k_h_keep);
+                    let z_add = mul(cx, zh, k_h_var);
+                    let lifted = add(cx, scaled_h, z_add);
+                    clamp(cx, lifted, min_h, one)
+                } else {
+                    clamp(cx, inst_h, min_h, one)
+                };
+
+                let tie = cell_hash(cx, cell, repeats, self.seed.wrapping_add(SPLAT_TIE_SALT));
+                let tie_scaled = mul(cx, tie, k_tie);
+                let pri_raw = add(cx, h_varied, tie_scaled);
+                let cand_pri = mul(cx, active, pri_raw);
+
+                let cand_val = match self.output {
+                    SplatterOutput::Pattern => {
+                        let pat = cx.substitute(source, read);
+                        mul(cx, pat, active)
+                    }
+                    SplatterOutput::Height => mul(cx, h_varied, active),
+                    SplatterOutput::CellId => {
+                        let raw_id =
+                            cell_hash(cx, cell, repeats, self.seed.wrapping_add(SPLAT_ID_SALT));
+                        let id_scaled = mul(cx, raw_id, k_id_scale);
+                        let safe_id = add(cx, min_h, id_scaled);
+                        mul(cx, safe_id, active)
+                    }
+                    SplatterOutput::LocalUv => {
+                        let clamped_uv = clamp(cx, read, zero, one);
+                        mul(cx, clamped_uv, active)
+                    }
+                };
+
+                if can_soft_blend {
+                    let lo = sub(cx, best_pri, k_blend_depth);
+                    let hi = add(cx, best_pri, k_blend_depth);
+                    let soft = smoothstep(cx, lo, hi, cand_pri);
+                    let has_prev = step(cx, eps, best_pri);
+                    let soft_active = mul(cx, soft, active);
+                    let t_blend = select(cx, has_prev, soft_active, active);
+                    best_val = mix(cx, best_val, cand_val, t_blend);
+                    best_pri = max(cx, best_pri, cand_pri);
+                } else {
+                    let higher = step(cx, best_pri, cand_pri);
+                    let wins = mul(cx, active, higher);
+                    best_val = select(cx, wins, cand_val, best_val);
+                    best_pri = select(cx, wins, cand_pri, best_pri);
+                }
+            }
+        }
+
+        best_val
     }
 }

@@ -26,8 +26,6 @@ ashlar.workspace = true
 glam.workspace = true
 manifold-csg.workspace = true
 
-# `damage_server` reads a `DamageLog` from RON so that a log can be handed to a
-# server the way the wire format intends. Test- and example-only.
 [dev-dependencies]
 ron.workspace = true
 

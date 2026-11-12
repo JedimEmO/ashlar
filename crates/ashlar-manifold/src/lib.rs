@@ -61,11 +61,9 @@
 //! # Meshing a group
 //!
 //! A group is several placed solids unioned into one surface in the group's
-//! frame, with each damage cut subtracted after them.
-//! [`mesh_group`](ashlar::GeometryMesher::mesh_group) is stateless: the same
-//! placements and cuts give the same solid, so a load, a late-joining client
-//! and a server replaying a damage list all derive it. Every face names the
-//! operand it came from.
+//! frame. [`mesh_group`](ashlar::GeometryMesher::mesh_group) is stateless: the
+//! same placements give the same solid, and every face names the operand it
+//! came from.
 //!
 //! ```
 //! use ashlar::{Geometry, GeometryMesher, PlacedGeometry, Pose};
@@ -81,7 +79,7 @@
 //!     pose: Pose::at([1.0, 0.0, 0.0]),
 //! };
 //!
-//! let group = ManifoldMesher::default().mesh_group(&[first, second], &[])?;
+//! let group = ManifoldMesher::default().mesh_group(&[first, second])?;
 //!
 //! let operands: std::collections::BTreeSet<u32> =
 //!     group.mesh.sources.iter().map(|source| source.operand).collect();
@@ -99,21 +97,22 @@
 //! docs.rs builds this crate as it stands.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use ashlar::{
-    Binding, Building, Collision, ConvexSolid, DamageLog, Element, ElementCollider, ElementMesh,
+    Binding, Building, CapBevel, Collision, ConvexSolid, Element, ElementCollider, ElementMesh,
     FaceOrigin, FaceSource, Geometry, GeometryMesher, GroupBatch, GroupMembers, GroupMesh,
-    MergedGroup, MeshError, MeshedBuilding, Operand, PlacedCut, PlacedGeometry, PortalShape, Pose,
-    Shape, Side, TriangleCollider, TriangleMesh, UvMode,
+    IntrinsicUvField, MergedGroup, MeshError, MeshedBuilding, Operand, PlacedGeometry, PortalShape,
+    Pose, Shape, Side, TriangleMesh, UvMode, UvTransform,
 };
 use glam::{DMat3, DVec3};
-use manifold_csg::{CrossSection, FillRule, Manifold, MeshGL64, MeshGL64Options};
+use manifold_csg::{CrossSection, FillRule, Manifold, OpType};
 
 mod bake;
-mod solids;
+mod cache;
 
 pub use bake::bake;
-pub use solids::{Debris, DebrisKind, GroupHit, GroupSolids};
+pub use cache::{CacheStats, CachedMesher};
 
 /// Tessellation policy, independent of architectural style.
 #[derive(Clone, Copy, Debug)]
@@ -286,10 +285,21 @@ fn portal_shape(
 #[derive(Default)]
 struct Origins {
     by_id: BTreeMap<u32, FaceOrigin>,
+    uv_fields: BTreeMap<u32, Arc<IntrinsicUvField>>,
     next_cutter: u32,
     /// Portals contributed so far, in the frame of the geometry currently being
     /// evaluated. An ancestor applies its own pose to each in turn.
     portals: Vec<PortalShape>,
+}
+
+impl Origins {
+    fn register_uv_field(&mut self, solid: &Manifold, field: Option<IntrinsicUvField>) {
+        if let Some(f) = field
+            && let Ok(id) = u32::try_from(solid.original_id())
+        {
+            self.uv_fields.insert(id, Arc::new(f));
+        }
+    }
 }
 
 /// Whether the geometry being evaluated is the operand's own solid or lies
@@ -377,6 +387,10 @@ impl ManifoldMesher {
         Ok(Manifold::revolve(&section, count, sweep).rotate(-90.0, 0.0, 0.0))
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "evaluates all solid shapes, sweeps, holes and boolean ops"
+    )]
     fn evaluate(
         &self,
         geometry: &Geometry,
@@ -392,20 +406,126 @@ impl ManifoldMesher {
                 radius,
                 height,
                 segments,
-            } => self.cylinder(*radius, *height, *segments, path)?,
-            Shape::Extrusion { profile, depth } => {
+                bevel,
+            } => {
+                if let Some(b) = bevel {
+                    let meridian = b.cylinder_meridian(*radius, *height);
+                    let rev = self
+                        .revolve(&meridian, *segments, 360.0, path)?
+                        .as_original();
+                    origins.register_uv_field(&rev, IntrinsicUvField::from_revolve(&meridian));
+                    rev
+                } else {
+                    self.cylinder(*radius, *height, *segments, path)?
+                }
+            }
+            Shape::Extrusion {
+                profile,
+                holes,
+                shape_2d,
+                depth,
+                bevel,
+            } => {
+                let (outer, resolved_holes) = ashlar::resolve_extrusion(
+                    profile,
+                    holes,
+                    shape_2d.as_ref(),
+                    *depth,
+                    bevel.as_ref(),
+                    path,
+                )
+                .map_err(|e| error(&e.path, e.reason))?;
                 // Map X/Z to the kernel's X/Y plane, then rotate Z extrusion to +Y.
                 // Negating the second profile coordinate preserves authored Z.
-                let ring = profile.iter().map(|[x, z]| [*x, -*z]).collect();
-                CrossSection::from_polygons_with_fill_rule(&[ring], FillRule::EvenOdd)
+                let mut rings = Vec::with_capacity(1 + resolved_holes.len());
+                rings.push(outer.iter().map(|[x, z]| [*x, -*z]).collect());
+                for hole in &resolved_holes {
+                    rings.push(hole.iter().map(|[x, z]| [*x, -*z]).collect());
+                }
+                // Exact -90 deg rotation around +X (`(x, -z, y_ext) -> (x, y_ext, z)`)
+                // without `cos(-pi/2) = 6.123e-17` trigonometric drift.
+                let mut ext = CrossSection::from_polygons_with_fill_rule(&rings, FillRule::EvenOdd)
                     .extrude(*depth)
-                    .rotate(-90.0, 0.0, 0.0)
+                    .transform(&[
+                        1.0, 0.0, 0.0, // col 0
+                        0.0, 0.0, -1.0, // col 1
+                        0.0, 1.0, 0.0, // col 2
+                        0.0, 0.0, 0.0, // trans
+                    ]);
+                if let Some(b) = bevel {
+                    let cutter = extrusion_cap_bevel_cutter(
+                        &outer,
+                        &resolved_holes,
+                        *depth,
+                        *b,
+                        self.sharp_angle,
+                    )
+                    .map_err(|reason| error(path, reason))?;
+                    ext = ext.difference(&cutter).as_original();
+                    self.check_solid(&ext, path)?;
+                }
+                ext
+            }
+            Shape::Sweep {
+                profile,
+                shape_2d,
+                path: spine,
+                spine_3d,
+                closed,
+                scale_end,
+                twist_degrees,
+            } => {
+                let (resolved_profile, resolved_spine) = ashlar::resolve_sweep(
+                    profile,
+                    shape_2d.as_ref(),
+                    spine,
+                    spine_3d.as_ref(),
+                    *closed,
+                    *scale_end,
+                    *twist_degrees,
+                    path,
+                )
+                .map_err(|e| error(&e.path, e.reason))?;
+                let result = sweep_to_manifold(
+                    &resolved_profile,
+                    &resolved_spine,
+                    *closed,
+                    *scale_end,
+                    *twist_degrees,
+                    self.sharp_angle,
+                )
+                .map_err(|reason| error(path, reason))?
+                .as_original();
+                self.check_solid(&result, path)?;
+                origins.register_uv_field(
+                    &result,
+                    IntrinsicUvField::from_sweep(&resolved_profile, &resolved_spine, *closed),
+                );
+                result
+            }
+            Shape::Loft { stations, closed } => {
+                let result = loft_to_manifold(stations, *closed, self.sharp_angle)
+                    .map_err(|reason| error(path, reason))?
+                    .as_original();
+                self.check_solid(&result, path)?;
+                origins.register_uv_field(&result, IntrinsicUvField::from_loft(stations, *closed));
+                result
             }
             Shape::Revolve {
                 profile,
+                shape_2d,
                 segments,
                 sweep,
-            } => self.revolve(profile, *segments, *sweep, path)?,
+            } => {
+                let resolved =
+                    ashlar::resolve_revolve(profile, shape_2d.as_ref(), *segments, *sweep, path)
+                        .map_err(|e| error(&e.path, e.reason))?;
+                let rev = self
+                    .revolve(&resolved, *segments, *sweep, path)?
+                    .as_original();
+                origins.register_uv_field(&rev, IntrinsicUvField::from_revolve(&resolved));
+                rev
+            }
             Shape::Hull { points } => Manifold::hull_pts(points),
             Shape::Difference { solid, cutters } => {
                 self.evaluate_difference(path, solid, cutters, origins, role)?
@@ -421,6 +541,20 @@ impl ManifoldMesher {
                     )?);
                 }
                 let result = Manifold::batch_union(&operands);
+                self.check_solid(&result, path)?;
+                result
+            }
+            Shape::Intersection { solids } => {
+                let mut operands = Vec::with_capacity(solids.len());
+                for (index, solid) in solids.iter().enumerate() {
+                    operands.push(self.evaluate(
+                        solid,
+                        &format!("{path}.solids[{index}]"),
+                        origins,
+                        role,
+                    )?);
+                }
+                let result = Manifold::batch_boolean(&operands, OpType::Intersect);
                 self.check_solid(&result, path)?;
                 result
             }
@@ -478,6 +612,26 @@ impl ManifoldMesher {
                 self.check_solid(&result, path)?;
                 result
             }
+            Shape::Deform {
+                solid,
+                deformer,
+                max_edge,
+            } => {
+                let source = self.evaluate(solid, &format!("{path}.solid"), origins, role)?;
+                if origins.portals.len() != first {
+                    return Err(error(
+                        path,
+                        "a portal cannot sit under an array, mirror or deform",
+                    ));
+                }
+                let refined = source.refine_to_length(*max_edge);
+                self.check_solid(&refined, path)?;
+                let def = *deformer;
+                let warped =
+                    refined.warp(|x, y, z| def.apply_point(DVec3::new(x, y, z)).to_array());
+                self.check_solid(&warped, path)?;
+                warped
+            }
             // `Shape` is non-exhaustive so the domain can grow a node before
             // every backend implements it; refusing by path beats a panic.
             other => return Err(error(path, format!("unsupported shape {other:?}"))),
@@ -513,8 +667,16 @@ impl ManifoldMesher {
     fn union_operands(
         &self,
         solids: &[PlacedGeometry<'_>],
-    ) -> Result<(Manifold, BTreeMap<u32, FaceSource>), MeshError> {
+    ) -> Result<
+        (
+            Manifold,
+            BTreeMap<u32, FaceSource>,
+            BTreeMap<u32, Arc<IntrinsicUvField>>,
+        ),
+        MeshError,
+    > {
         let mut sources: BTreeMap<u32, FaceSource> = BTreeMap::new();
+        let mut uv_fields: BTreeMap<u32, Arc<IntrinsicUvField>> = BTreeMap::new();
         let mut operands = Vec::with_capacity(solids.len());
         for (i, placed) in solids.iter().enumerate() {
             let operand_index = u32::try_from(i).map_err(|e| error(&format!("solids[{i}]"), e))?;
@@ -527,6 +689,9 @@ impl ManifoldMesher {
                     Role::Body,
                 )?
                 .transform(&matrix(placed.pose));
+            for (uid, field) in origins.uv_fields {
+                uv_fields.insert(uid, field);
+            }
             for id in operand.to_meshgl64().run_original_id() {
                 let source = FaceSource {
                     operand: operand_index,
@@ -551,35 +716,7 @@ impl ManifoldMesher {
             _ => Manifold::batch_union(&operands),
         };
         self.check_solid(&result, "group")?;
-        Ok((result, sources))
-    }
-
-    /// Evaluate one cut and record every face it contributes as
-    /// `Damage(index)`, answering the solid and its slice of the ID table.
-    ///
-    /// This is the subtraction half of
-    /// [`mesh_group`](GeometryMesher::mesh_group): a face the cut exposes is a
-    /// damage face, and `mesh_group` numbers them by position among the cuts it
-    /// was handed.
-    fn evaluate_cut(
-        &self,
-        placed: &PlacedCut<'_>,
-        index: u32,
-        path: &str,
-    ) -> Result<(Manifold, BTreeMap<u32, FaceSource>), MeshError> {
-        let mut origins = Origins::default();
-        let cut = self
-            .evaluate(placed.geometry, path, &mut origins, Role::Body)?
-            .transform(&matrix(placed.pose));
-        let source = FaceSource {
-            operand: FaceSource::NO_OPERAND,
-            origin: FaceOrigin::Damage(index),
-        };
-        let mut sources = BTreeMap::new();
-        for id in cut.to_meshgl64().run_original_id() {
-            sources.insert(id, source);
-        }
-        Ok((cut, sources))
+        Ok((result, sources, uv_fields))
     }
 
     fn check_solid(&self, solid: &Manifold, path: &str) -> Result<(), MeshError> {
@@ -591,160 +728,6 @@ impl ManifoldMesher {
     }
 }
 
-/// The loose pieces a solid already holds, as `(volume, bounds)`.
-///
-/// A piece is loose when the lowest Y of its bounds is more than 1e-3 m above
-/// the group's base. This is the one-group rule [`mesh_group`] applies, where
-/// reaching the base and being supported are the same thing; a whole building
-/// asks the cross-group question in `solids`.
-///
-/// [`mesh_group`]: GeometryMesher::mesh_group
-fn loose_pieces(solid: &Manifold, base: f64) -> Vec<(f64, [[f64; 3]; 2])> {
-    let mut loose = Vec::new();
-    for piece in solid.decompose() {
-        if piece.is_empty() {
-            continue;
-        }
-        if let Some(bounds) = piece.bounding_box()
-            && (bounds.min()[1] - base).abs() > 1e-3
-        {
-            loose.push((piece.volume(), [bounds.min(), bounds.max()]));
-        }
-    }
-    loose
-}
-
-/// Whether two `(volume, bounds)` signatures are the same piece: volumes agree
-/// within 1e-9 m^3 and every one of the six bounds agrees within 1e-9 m.
-fn same_piece(left: (f64, [[f64; 3]; 2]), right: (f64, [[f64; 3]; 2])) -> bool {
-    (left.0 - right.0).abs() <= 1e-9
-        && left
-            .1
-            .iter()
-            .zip(right.1)
-            .all(|(a, b)| a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 1e-9))
-}
-
-/// Rebuild a solid with one run per original ID that still has triangles.
-///
-/// A decomposed piece carries the whole solid's run table, so recomposing the
-/// kept pieces after a collapse copies that table once per piece: on the
-/// storey-merged tower one kept solid went from 83 runs to 367708 across eight
-/// collapsing hits while holding near 8,500 triangles, and every later boolean,
-/// `decompose` and extraction walked all of them. One run per ID the solid
-/// actually shows keeps the table bounded by the faces that are there.
-fn compact_runs(solid: &Manifold) -> Result<Manifold, MeshError> {
-    let mesh = solid.to_meshgl64();
-    let stride = mesh.num_prop();
-    let vertices = mesh.vert_properties();
-    let indices = mesh.tri_verts();
-    if indices.is_empty() {
-        return Ok(solid.clone());
-    }
-    let mut run_index = mesh.run_index();
-    let run_ids = mesh.run_original_id();
-    // A mesh without the sentinel would drop its last run, so close the list.
-    if run_index.len() == run_ids.len() {
-        run_index.push(u64::try_from(indices.len()).map_err(|e| error("group", e))?);
-    }
-    // One entry per ID, in ID order, so the rebuilt table is deterministic.
-    let mut by_id: BTreeMap<u32, Vec<u64>> = BTreeMap::new();
-    for (range, id) in run_index.windows(2).zip(&run_ids) {
-        let start = usize::try_from(range[0]).map_err(|e| error("group", e))?;
-        let end = usize::try_from(range[1]).map_err(|e| error("group", e))?;
-        let triangles = indices
-            .get(start..end)
-            .ok_or_else(|| error("group", "kernel run runs past its triangle list"))?;
-        by_id.entry(*id).or_default().extend_from_slice(triangles);
-    }
-    if by_id.is_empty() {
-        return Ok(solid.clone());
-    }
-    let mut tris = Vec::with_capacity(indices.len());
-    let mut new_index = Vec::with_capacity(by_id.len() + 1);
-    let mut new_ids = Vec::with_capacity(by_id.len());
-    for (id, triangles) in &by_id {
-        new_index.push(u64::try_from(tris.len()).map_err(|e| error("group", e))?);
-        new_ids.push(*id);
-        tris.extend_from_slice(triangles);
-    }
-    new_index.push(u64::try_from(tris.len()).map_err(|e| error("group", e))?);
-    let mut options = MeshGL64Options::new().runs(&new_index, &new_ids);
-    // Merge vectors exist only when the source carried extra properties, and
-    // passing them through keeps a welded mesh welded.
-    let merge_from = mesh.merge_from_vert();
-    let merge_to = mesh.merge_to_vert();
-    if !merge_from.is_empty() {
-        options = options.merge_vertices(&merge_from, &merge_to);
-    }
-    let rebuilt = MeshGL64::new_with_options(&vertices, stride, &tris, options)
-        .map_err(|e| error("group", e))?;
-    Manifold::from_meshgl64(&rebuilt).map_err(|e| error("group", e))
-}
-
-/// Returns what is kept and the pieces that fell for a collapsing difference,
-/// within one group. This is the port's one-group rule; a whole building asks
-/// the cross-group version in `solids`, because a piece can be held up by a
-/// piece of another group.
-///
-/// A piece is kept when the lowest Y of its bounds is within 1e-3 m of the
-/// group's base, or when `already_loose` names it and the cut left it
-/// untouched. `already_loose` is the loose pieces' `(volume, bounds)` list from
-/// before the cut, and it is consulted only once a loose piece survives, so a
-/// caller can pass its cache and skip decomposing the solid before the cut when
-/// nothing is hanging: a piece the cut created, or a loose piece the cut bit
-/// into, falls, but a loose piece the cut never touched stays where its author
-/// put it. `compose` puts the kept pieces back together without a boolean, so
-/// their original IDs, and the face sources that name them, survive. When
-/// nothing falls the solid is handed back as it was, because a recomposition
-/// only costs something when it changes the answer; a recomposition is
-/// compacted, and a failure there is returned rather than quietly falling back
-/// to the multiplied table.
-fn drop_unattached(
-    solid: &Manifold,
-    base: f64,
-    already_loose: &[(f64, [[f64; 3]; 2])],
-) -> Result<(Manifold, Vec<Manifold>), MeshError> {
-    let mut kept = Vec::new();
-    let mut fallen = Vec::new();
-    for piece in solid.decompose() {
-        if piece.is_empty() {
-            continue;
-        }
-        match piece.bounding_box() {
-            Some(bounds) if (bounds.min()[1] - base).abs() <= 1e-3 => kept.push(piece),
-            Some(bounds) => {
-                let signature = (piece.volume(), [bounds.min(), bounds.max()]);
-                if already_loose
-                    .iter()
-                    .any(|known| same_piece(*known, signature))
-                {
-                    kept.push(piece);
-                } else {
-                    fallen.push(piece);
-                }
-            }
-            None => fallen.push(piece),
-        }
-    }
-    if fallen.is_empty() {
-        return Ok((solid.clone(), fallen));
-    }
-    let kept = match kept.len() {
-        0 => Manifold::empty(),
-        1 => kept.remove(0),
-        _ => Manifold::compose(&kept),
-    };
-    // Every decomposed piece carried the whole run table, so this is where the
-    // multiplication is undone. An empty solid has no runs to rebuild.
-    let kept = if kept.is_empty() {
-        kept
-    } else {
-        compact_runs(&kept)?
-    };
-    Ok((kept, fallen))
-}
-
 impl GeometryMesher for ManifoldMesher {
     fn mesh(&self, geometry: &Geometry) -> Result<TriangleMesh, MeshError> {
         geometry.check().map_err(|e| error(&e.path, e.reason))?;
@@ -753,6 +736,52 @@ impl GeometryMesher for ManifoldMesher {
                 "mesher.sharp_angle",
                 "must be between 0 and 180 degrees",
             ));
+        }
+        if let Shape::Sweep {
+            profile,
+            shape_2d,
+            path: spine,
+            spine_3d,
+            closed,
+            scale_end,
+            twist_degrees,
+        } = &geometry.shape
+        {
+            let (resolved_profile, resolved_spine) = ashlar::resolve_sweep(
+                profile,
+                shape_2d.as_ref(),
+                spine,
+                spine_3d.as_ref(),
+                *closed,
+                *scale_end,
+                *twist_degrees,
+                "geometry",
+            )
+            .map_err(|e| error(&e.path, e.reason))?;
+            let mut mesh = ashlar::sweep::tessellate_sweep(
+                &resolved_profile,
+                &resolved_spine,
+                *closed,
+                *scale_end,
+                *twist_degrees,
+                self.sharp_angle,
+            )
+            .map_err(|reason| error("geometry", reason))?;
+            if mesh.triangle_count() > self.max_triangles {
+                return Err(error("geometry", "solid exceeds triangle budget"));
+            }
+            apply_pose_and_weld(&mut mesh, geometry.pose, self.weld_tolerance);
+            return Ok(mesh);
+        }
+        if let Shape::Loft { stations, closed } = &geometry.shape {
+            let (_, _, mut mesh) =
+                ashlar::loft::tessellate_loft(stations, *closed, self.sharp_angle)
+                    .map_err(|reason| error("geometry", reason))?;
+            if mesh.triangle_count() > self.max_triangles {
+                return Err(error("geometry", "solid exceeds triangle budget"));
+            }
+            apply_pose_and_weld(&mut mesh, geometry.pose, self.weld_tolerance);
+            return Ok(mesh);
         }
         let mut origins = Origins::default();
         let solid = self.evaluate(geometry, "geometry", &mut origins, Role::Body)?;
@@ -768,6 +797,7 @@ impl GeometryMesher for ManifoldMesher {
                     origin: origins.by_id.get(&id).copied().unwrap_or_default(),
                 })
             },
+            &origins.uv_fields,
             true,
             self,
         )
@@ -780,11 +810,7 @@ impl GeometryMesher for ManifoldMesher {
         Ok(origins.portals)
     }
 
-    fn mesh_group(
-        &self,
-        solids: &[PlacedGeometry<'_>],
-        cuts: &[PlacedCut<'_>],
-    ) -> Result<GroupMesh, MeshError> {
+    fn mesh_group(&self, solids: &[PlacedGeometry<'_>]) -> Result<GroupMesh, MeshError> {
         if !self.sharp_angle.is_finite() || !(0.0..=180.0).contains(&self.sharp_angle) {
             return Err(error(
                 "mesher.sharp_angle",
@@ -798,46 +824,171 @@ impl GeometryMesher for ManifoldMesher {
                 .map_err(|e| error(&format!("solids[{i}].{}", e.path), e.reason))?;
             check_pose(placed.pose, &format!("solids[{i}].pose"))?;
         }
-        for (j, placed) in cuts.iter().enumerate() {
-            placed
-                .geometry
-                .check()
-                .map_err(|e| error(&format!("cuts[{j}].{}", e.path), e.reason))?;
-            check_pose(placed.pose, &format!("cuts[{j}].pose"))?;
-        }
 
         if solids.is_empty() {
             return Ok(GroupMesh::default());
         }
-        let (mut result, mut sources) = self.union_operands(solids)?;
-        let base = result.bounding_box().map(|bounds| bounds.min()[1]);
-        for (j, placed) in cuts.iter().enumerate() {
-            let damage_index = u32::try_from(j).map_err(|e| error(&format!("cuts[{j}]"), e))?;
-            let (cut, cut_sources) =
-                self.evaluate_cut(placed, damage_index, &format!("cuts[{j}]"))?;
-            // Keep the union before the cut when it may collapse, so the loose
-            // pieces the group already had can be told from the ones the cut
-            // creates. The clone shares the kernel's data until either side
-            // changes.
-            let before = (placed.collapse && base.is_some()).then(|| result.clone());
-            sources.extend(cut_sources);
-            result = result.difference(&cut);
-            self.check_solid(&result, "group")?;
-            if let (Some(base), Some(before)) = (base, before) {
-                // Cheap first: only decompose the union before the cut when the
-                // cut left something hanging. Most hits free nothing.
-                if !loose_pieces(&result, base).is_empty() {
-                    let already_loose = loose_pieces(&before, base);
-                    let (kept, _fallen) = drop_unattached(&result, base, &already_loose)?;
-                    result = kept;
-                    self.check_solid(&result, "group")?;
-                }
-            }
-        }
-
-        let output = extract_group(&result, &sources, self)?;
+        let (result, sources, uv_fields) = self.union_operands(solids)?;
+        let output = extract_group(&result, &sources, &uv_fields, self)?;
         Ok(GroupMesh::new(output))
     }
+}
+
+fn apply_pose_and_weld(mesh: &mut TriangleMesh, pose: Pose, weld_tolerance: f64) {
+    if pose != Pose::default() {
+        for pos in &mut mesh.positions {
+            *pos = pose.transform_point(*pos);
+        }
+        for normal in &mut mesh.normals {
+            *normal = pose.rotation * *normal;
+        }
+    }
+    mesh.weld(weld_tolerance);
+}
+
+fn manifold_from_triangle_mesh(mesh: &TriangleMesh) -> Option<Manifold> {
+    if mesh.indices.is_empty() {
+        return None;
+    }
+    let mut seen: std::collections::HashMap<[i64; 3], u64> =
+        std::collections::HashMap::with_capacity(mesh.positions.len());
+    let mut vert_props: Vec<f64> = Vec::with_capacity(mesh.positions.len() * 3);
+    let mut tri_indices: Vec<u64> = Vec::with_capacity(mesh.indices.len());
+    let quant = |v: f64| -> i64 {
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            (v * 1e8).round() as i64
+        }
+    };
+    for [i0, i1, i2] in mesh.corners() {
+        let mut tri = [0_u64; 3];
+        for (k, src_idx) in [i0, i1, i2].into_iter().enumerate() {
+            let p = mesh.positions[src_idx];
+            if !p.is_finite() {
+                return None;
+            }
+            let key = [quant(p.x), quant(p.y), quant(p.z)];
+            let next_id = (vert_props.len() / 3) as u64;
+            let mapped = *seen.entry(key).or_insert_with(|| {
+                vert_props.extend_from_slice(&[p.x, p.y, p.z]);
+                next_id
+            });
+            tri[k] = mapped;
+        }
+        if tri[0] == tri[1] || tri[1] == tri[2] || tri[2] == tri[0] {
+            continue;
+        }
+        tri_indices.extend_from_slice(&tri);
+    }
+    if tri_indices.len() < 12 {
+        return None;
+    }
+    let m = Manifold::from_mesh_f64(&vert_props, 3, &tri_indices).ok()?;
+    (m.status().is_ok() && !m.is_empty()).then_some(m)
+}
+
+fn sweep_to_manifold(
+    profile: &[[f64; 2]],
+    spine: &[[f64; 3]],
+    closed: bool,
+    scale_end: f64,
+    twist_degrees: f64,
+    sharp_angle: f64,
+) -> Result<Manifold, String> {
+    if let Ok(mesh) = ashlar::sweep::tessellate_sweep(
+        profile,
+        spine,
+        closed,
+        scale_end,
+        twist_degrees,
+        sharp_angle,
+    ) && let Some(fast) = manifold_from_triangle_mesh(&mesh)
+    {
+        return Ok(fast);
+    }
+    let prisms =
+        ashlar::sweep::sweep_prism_hulls(profile, spine, closed, scale_end, twist_degrees)?;
+    let hulls: Vec<Manifold> = prisms.iter().map(|pts| Manifold::hull_pts(pts)).collect();
+    Ok(match hulls.len() {
+        0 => Manifold::empty(),
+        1 => hulls.into_iter().next().expect("single hull"),
+        _ => Manifold::batch_union(&hulls),
+    })
+}
+
+fn loft_to_manifold(
+    stations: &[ashlar::LoftStation],
+    closed: bool,
+    sharp_angle: f64,
+) -> Result<Manifold, String> {
+    if let Ok((_, _, mesh)) = ashlar::loft::tessellate_loft(stations, closed, sharp_angle)
+        && let Some(fast) = manifold_from_triangle_mesh(&mesh)
+    {
+        return Ok(fast);
+    }
+    let prisms = ashlar::loft::loft_prism_hulls(stations, closed)?;
+    let hulls: Vec<Manifold> = prisms.iter().map(|pts| Manifold::hull_pts(pts)).collect();
+    Ok(match hulls.len() {
+        0 => Manifold::empty(),
+        1 => hulls.into_iter().next().expect("single hull"),
+        _ => Manifold::batch_union(&hulls),
+    })
+}
+
+fn signed_xz_area(ring: &[[f64; 2]]) -> f64 {
+    let mut twice = 0.0;
+    for i in 0..ring.len() {
+        let [ax, az] = ring[i];
+        let [bx, bz] = ring[(i + 1) % ring.len()];
+        twice += ax * bz - bx * az;
+    }
+    twice * 0.5
+}
+
+fn extrusion_cap_bevel_cutter(
+    outer: &[[f64; 2]],
+    holes: &[Vec<[f64; 2]>],
+    depth: f64,
+    bevel: CapBevel,
+    sharp_angle: f64,
+) -> Result<Manifold, String> {
+    let mut oriented_rings: Vec<Vec<[f64; 2]>> = Vec::with_capacity(1 + holes.len());
+    let mut outer_ccw = outer.to_vec();
+    if signed_xz_area(&outer_ccw) < 0.0 {
+        outer_ccw.reverse();
+    }
+    oriented_rings.push(outer_ccw);
+    for hole in holes {
+        let mut hole_cw = hole.clone();
+        if signed_xz_area(&hole_cw) > 0.0 {
+            hole_cw.reverse();
+        }
+        oriented_rings.push(hole_cw);
+    }
+
+    let mut cutters = Vec::new();
+    for (is_top, y) in [(true, depth), (false, 0.0)] {
+        if (is_top && !bevel.top) || (!is_top && !bevel.bottom) {
+            continue;
+        }
+        let cutter_prof = bevel.extrusion_cutter_profile(is_top);
+        for ring in &oriented_rings {
+            let spine: Vec<[f64; 3]> = ring.iter().map(|&[x, z]| [x, y, z]).collect();
+            cutters.push(sweep_to_manifold(
+                &cutter_prof,
+                &spine,
+                true,
+                1.0,
+                0.0,
+                sharp_angle,
+            )?);
+        }
+    }
+    Ok(match cutters.len() {
+        0 => Manifold::empty(),
+        1 => cutters.remove(0),
+        _ => Manifold::batch_union(&cutters),
+    })
 }
 
 /// Turn a group's solid and the ID table built while evaluating it into a mesh.
@@ -846,6 +997,7 @@ impl GeometryMesher for ManifoldMesher {
 fn extract_group(
     solid: &Manifold,
     sources: &BTreeMap<u32, FaceSource>,
+    uv_fields: &BTreeMap<u32, Arc<IntrinsicUvField>>,
     mesher: &ManifoldMesher,
 ) -> Result<TriangleMesh, MeshError> {
     extract_solid(
@@ -857,31 +1009,21 @@ fn extract_group(
                 .copied()
                 .ok_or_else(|| error("group", "surface run names no operand"))
         },
+        uv_fields,
         false,
         mesher,
     )
 }
 
-/// Turn an evaluated solid into a mesh. Positions and run metadata come from
-/// the kernel; corner normals and UVs are derived here, so the kernel's
-/// superlinear `calculate_normals` is never called.
-///
-/// `path` names every error this raises, so a lone geometry reports `geometry`
-/// and a group reports `group`. `source_of` resolves the face source of a
-/// kernel original ID, which lets each caller answer an ID it does not know its
-/// own way. `refuse_degenerate` is the one behavioural difference between the
-/// two callers: `mesh` refuses a non-finite or degenerate kernel triangle,
-/// while `extract_group` drops it. A boolean near a coincident plane leaves
-/// slivers whose edges are far below the weld tolerance, and `shade_normals`
-/// refuses the whole mesh over one of them, so dropping leaves the surface
-/// unchanged and one sliver cannot cost a storey. A lone element has no such
-/// scale to save, so a bad triangle there is a real error. Positions are
-/// compacted so a dropped triangle's stray non-finite vertex cannot fail the
-/// whole mesh from outside the indices.
+#[allow(
+    clippy::too_many_lines,
+    reason = "extracts kernel runs, inverse UV-field transforms, retriangulation and shading"
+)]
 fn extract_solid(
     solid: &Manifold,
     path: &str,
     source_of: impl Fn(u32) -> Result<FaceSource, MeshError>,
+    uv_fields: &BTreeMap<u32, Arc<IntrinsicUvField>>,
     refuse_degenerate: bool,
     mesher: &ManifoldMesher,
 ) -> Result<TriangleMesh, MeshError> {
@@ -891,6 +1033,7 @@ fn extract_solid(
     let kernel_indices = output.tri_verts();
     let run_indices = output.run_index();
     let run_ids = output.run_original_id();
+    let run_transforms = output.run_transform();
     if kernel_indices.is_empty() {
         return Ok(TriangleMesh::default());
     }
@@ -905,49 +1048,113 @@ fn extract_solid(
     for &index in &kernel_indices {
         indices.push(u32::try_from(index).map_err(|e| error(path, e))?);
     }
-    let mut faces = vec![FaceSource::default(); indices.len() / 3];
-    for (range, id) in run_indices.windows(2).zip(&run_ids) {
+    let mut uv_runs: Vec<(Arc<IntrinsicUvField>, DMat3, DVec3)> = Vec::new();
+    let mut faces = vec![(FaceSource::default(), None); indices.len() / 3];
+    for (run_idx, (range, id)) in run_indices.windows(2).zip(&run_ids).enumerate() {
         let start = usize::try_from(range[0] / 3).map_err(|e| error(path, e))?;
         let end = usize::try_from(range[1] / 3).map_err(|e| error(path, e))?;
         let source = source_of(*id)?;
+        let uv_tag = if let Some(field) = uv_fields.get(id) {
+            let (inv_lin, inv_trans) = if run_transforms.len() >= (run_idx + 1) * 12 {
+                let t = &run_transforms[run_idx * 12..(run_idx + 1) * 12];
+                let lin =
+                    DMat3::from_cols_array(&[t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8]]);
+                let trans = DVec3::new(t[9], t[10], t[11]);
+                if lin.determinant().abs() > 1e-12 {
+                    let inv = lin.inverse();
+                    (inv, -(inv * trans))
+                } else {
+                    (DMat3::IDENTITY, DVec3::ZERO)
+                }
+            } else {
+                (DMat3::IDENTITY, DVec3::ZERO)
+            };
+            let idx = uv_runs.len();
+            uv_runs.push((Arc::clone(field), inv_lin, inv_trans));
+            Some(idx)
+        } else {
+            None
+        };
         faces
             .get_mut(start..end)
             .ok_or_else(|| error(path, "invalid surface run"))?
-            .fill(source);
+            .fill((source, uv_tag));
     }
     let mut kept_positions: Vec<DVec3> = Vec::new();
     let mut remap = vec![u32::MAX; positions.len()];
+    let mut bucket_to_kept: std::collections::HashMap<[i64; 3], u32> =
+        std::collections::HashMap::new();
+    let snap_tol = (mesher.weld_tolerance.is_finite() && mesher.weld_tolerance > 0.0)
+        .then_some(mesher.weld_tolerance);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "clamped within i64 range matching TriangleMesh::weld quantization"
+    )]
+    let bucket_of = |p: DVec3, tol: f64| -> [i64; 3] {
+        p.to_array()
+            .map(|v| (v / tol).round().clamp(-1e18, 1e18) as i64)
+    };
     let mut kept_indices = Vec::with_capacity(indices.len());
     let mut kept_faces = Vec::with_capacity(faces.len());
     for (face, triangle) in indices.as_chunks::<3>().0.iter().enumerate() {
-        let mut points = [DVec3::ZERO; 3];
+        let mut raw_points = [DVec3::ZERO; 3];
         let mut finite = true;
         for (corner, &index) in triangle.iter().enumerate() {
             let point = *positions
                 .get(index as usize)
                 .ok_or_else(|| error(path, "invalid kernel vertex index"))?;
             finite &= point.is_finite();
-            points[corner] = point;
+            raw_points[corner] = point;
         }
-        if !finite
-            || (points[1] - points[0])
-                .cross(points[2] - points[0])
-                .try_normalize()
-                .is_none()
+        if !finite {
+            return Err(error(path, "non-finite or degenerate output triangle"));
+        }
+        if (raw_points[1] - raw_points[0])
+            .cross(raw_points[2] - raw_points[0])
+            .try_normalize()
+            .is_none()
         {
             if refuse_degenerate {
                 return Err(error(path, "non-finite or degenerate output triangle"));
             }
             continue;
         }
-        for &index in triangle {
+        let mut mapped = [0u32; 3];
+        for (corner, &index) in triangle.iter().enumerate() {
             let slot = &mut remap[index as usize];
             if *slot == u32::MAX {
-                *slot = u32::try_from(kept_positions.len()).map_err(|e| error(path, e))?;
-                kept_positions.push(positions[index as usize]);
+                let point = positions[index as usize];
+                *slot = if let Some(tol) = snap_tol {
+                    let b = bucket_of(point, tol);
+                    if let Some(&existing) = bucket_to_kept.get(&b) {
+                        existing
+                    } else {
+                        let next =
+                            u32::try_from(kept_positions.len()).map_err(|e| error(path, e))?;
+                        kept_positions.push(point);
+                        bucket_to_kept.insert(b, next);
+                        next
+                    }
+                } else {
+                    let next = u32::try_from(kept_positions.len()).map_err(|e| error(path, e))?;
+                    kept_positions.push(point);
+                    next
+                };
             }
-            kept_indices.push(*slot);
+            mapped[corner] = *slot;
         }
+        if mapped[0] == mapped[1] || mapped[1] == mapped[2] || mapped[0] == mapped[2] {
+            continue;
+        }
+        let snapped = mapped.map(|idx| kept_positions[idx as usize]);
+        if (snapped[1] - snapped[0])
+            .cross(snapped[2] - snapped[0])
+            .try_normalize()
+            .is_none()
+        {
+            continue;
+        }
+        kept_indices.extend_from_slice(&mapped);
         kept_faces.push(
             *faces
                 .get(face)
@@ -957,6 +1164,8 @@ fn extract_solid(
     if kept_indices.is_empty() {
         return Err(error(path, "non-finite or degenerate output triangle"));
     }
+    let (kept_positions, kept_indices, kept_faces) =
+        ashlar::retriangulate_coplanar(&kept_positions, &kept_indices, &kept_faces);
     let normals = ashlar::shade_normals(&kept_positions, &kept_indices, mesher.sharp_angle)
         .ok_or_else(|| error(path, "non-finite or degenerate output triangle"))?;
     let mut mesh = TriangleMesh::default();
@@ -967,17 +1176,26 @@ fn extract_solid(
                 .get(index as usize)
                 .ok_or_else(|| error(path, "invalid kernel vertex index"))?;
         }
-        let uvs =
-            ashlar::planar_uvs(points).ok_or_else(|| error(path, "invalid surface UV frame"))?;
+        let (face_source, uv_tag) = *kept_faces
+            .get(face)
+            .ok_or_else(|| error(path, "invalid surface run"))?;
+        let uvs = if let Some(run_idx) = uv_tag {
+            let (field, inv_lin, inv_trans) = &uv_runs[run_idx];
+            let local_pts = points.map(|p| *inv_lin * p + *inv_trans);
+            field
+                .project_local_triangle(local_pts)
+                .or_else(|| ashlar::planar_uvs(points))
+                .ok_or_else(|| error(path, "invalid surface UV frame"))?
+        } else {
+            ashlar::planar_uvs(points).ok_or_else(|| error(path, "invalid surface UV frame"))?
+        };
         mesh.push_triangle(
             points,
             *normals
                 .get(face)
                 .ok_or_else(|| error(path, "invalid surface run"))?,
             uvs,
-            *kept_faces
-                .get(face)
-                .ok_or_else(|| error(path, "invalid surface run"))?,
+            face_source,
         );
     }
     mesh.weld(mesher.weld_tolerance);
@@ -1025,9 +1243,6 @@ fn collider(
 }
 
 /// Evaluate used definitions once, retaining element-level error locations.
-///
-/// This is the no-damage path, so it keeps taking a port: with no cuts to
-/// subtract, meshing each group alone is the whole of it.
 pub fn mesh_building(
     building: &Building,
     mesher: &dyn GeometryMesher,
@@ -1047,25 +1262,7 @@ pub fn mesh_building(
         part_colliders,
         part_portals,
         groups,
-        damage: DamageLog::default(),
     })
-}
-
-/// Mesh a building and apply a damage log to it, from nothing.
-///
-/// The log is checked against the building first: every record must name a
-/// bound slot, be valid geometry, sit at a finite pose, and the building must
-/// be merged. The answer is what [`GroupSolids::build`] answers, because
-/// support crosses groups: a collapsing hit can drop a piece of a group it
-/// never touched, and only the whole building knows what holds what up. The
-/// mesher is concrete for that reason, since a port meshes one group at a
-/// time. An empty log is exactly [`mesh_building`].
-pub fn mesh_building_with_damage(
-    building: &Building,
-    log: &DamageLog,
-    mesher: &ManifoldMesher,
-) -> Result<MeshedBuilding, MeshError> {
-    GroupSolids::build(building, log, *mesher).map(|(_, meshed)| meshed)
 }
 
 /// What the per-part half of meshing a building answers: element batches,
@@ -1162,15 +1359,28 @@ fn mesh_element(
             e.reason,
         )
     })?;
-    if element.uv != ashlar::UvMode::default() {
+    let mut touched_uvs = false;
+    if !mesh.positions.is_empty() && element.uv != UvMode::Intrinsic {
         if !mesh.project_uvs(element.uv) {
             return Err(error(
                 &format!("parts[{part}].elements[{}]", element.id),
                 "surface cannot be projected under this UV mode",
             ));
         }
-        // Projecting splits every vertex, and a new UV seam is not always
-        // where the old one was.
+        touched_uvs = true;
+    } else if element.uv == UvMode::Intrinsic && !mesh.project_uvs(UvMode::Intrinsic) {
+        return Err(error(
+            &format!("parts[{part}].elements[{}]", element.id),
+            "surface cannot be projected under this UV mode",
+        ));
+    }
+    if !element.uv_transform.is_identity() {
+        mesh.transform_uvs(element.uv_transform);
+        touched_uvs = true;
+    }
+    if touched_uvs {
+        // Projecting splits every vertex, and a new UV seam or transform is not
+        // always where the old one was.
         mesh.weld(weld_tolerance);
     }
     if !mesh.is_consistent() {
@@ -1185,15 +1395,11 @@ fn mesh_element(
 /// Union each merge group once in building space and split its surface into
 /// batches that share a binding. One entry per group, in the order
 /// [`Building::merge_groups`] gives.
-///
-/// No cut is subtracted and no collapse applies: this is the no-damage path.
-/// [`GroupSolids::build`] is the damaged one, in `solids`.
 fn mesh_groups(
     building: &Building,
     mesher: &dyn GeometryMesher,
     weld_tolerance: f64,
 ) -> Result<Vec<MergedGroup>, MeshError> {
-    let log = DamageLog::default();
     let mut groups = Vec::new();
     for group in building.merge_groups() {
         let path = format!("groups[{}]", group.id);
@@ -1206,15 +1412,13 @@ fn mesh_groups(
             })
             .collect();
         let mesh = mesher
-            .mesh_group(&solids, &[])
+            .mesh_group(&solids)
             .map_err(|e| error(&format!("{path}.{}", e.path), e.reason))?
             .mesh;
         groups.push(assemble_group(
             building,
-            &log,
             &group,
             &mesh,
-            false,
             weld_tolerance,
             &path,
         )?);
@@ -1222,31 +1426,16 @@ fn mesh_groups(
     Ok(groups)
 }
 
-/// Everything one group's evaluated surface becomes, whichever path evaluated
-/// it: batches split by binding and side, building-space bounds, and a triangle
-/// collider when a cut has been subtracted from the solid.
-///
-/// A convex proxy cannot have a hole in it, so a group a record touched answers
-/// collision with its own triangles. The collider is taken from the whole
-/// evaluated surface, before it is split into batches.
+/// Everything one group's evaluated surface becomes: batches split by binding
+/// and side, and building-space bounds.
 fn assemble_group(
     building: &Building,
-    log: &DamageLog,
     group: &GroupMembers<'_>,
     mesh: &TriangleMesh,
-    cut: bool,
     weld_tolerance: f64,
     path: &str,
 ) -> Result<MergedGroup, MeshError> {
-    let collider = if cut {
-        Some(TriangleCollider {
-            positions: mesh.positions.clone(),
-            indices: mesh.indices.clone(),
-        })
-    } else {
-        None
-    };
-    let batches = group_batches(building, log, group, mesh, weld_tolerance, path)?;
+    let batches = group_batches(building, group, mesh, weld_tolerance, path)?;
     Ok(MergedGroup {
         id: group.id.to_owned(),
         storey: group.storey,
@@ -1260,30 +1449,23 @@ fn assemble_group(
             .collect(),
         batches,
         bounds: bounds_of(&mesh.positions),
-        collider,
     })
 }
 
-/// The binding and side each source of a group's surface resolves to.
-enum Resolved<'a> {
-    /// A face of a placed element, resolved through its instance.
-    Element {
-        uv: UvMode,
-        pose: Pose,
-        binding: &'a Binding,
-        side: Side,
-    },
-    /// A face a damage record exposed; it belongs to no element, so it wears
-    /// the record's own slot from the building palette and reads as interior.
-    Damage { binding: &'a Binding },
+/// The binding, side and zone each source of a group's surface resolves to.
+struct Resolved<'a> {
+    uv: UvMode,
+    uv_transform: UvTransform,
+    pose: Pose,
+    binding: &'a Binding,
+    side: Side,
+    zone: ashlar::ZoneId,
 }
 
 /// Resolve each distinct source once. An operand names the placed element and
-/// the slot rule is the element's own; a damage index names the record and the
-/// binding is the one its slot resolves to in the building's palette.
+/// the slot rule is the element's own.
 fn resolve_sources<'a>(
     building: &'a Building,
-    log: &DamageLog,
     group: &GroupMembers<'_>,
     mesh: &TriangleMesh,
     path: &str,
@@ -1293,117 +1475,100 @@ fn resolve_sources<'a>(
         if resolved.contains_key(source) {
             continue;
         }
-        let entry = if let FaceOrigin::Damage(global) = source.origin {
-            let damage = log.0.get(global as usize).ok_or_else(|| {
-                error(
-                    path,
-                    format!("mesher named damage {global} the log does not have"),
-                )
-            })?;
-            let binding = building
-                .recipe()
-                .materials
-                .get(&damage.slot)
-                .ok_or_else(|| {
-                    error(
-                        path,
-                        format!("no binding for damage slot {:?}", damage.slot),
-                    )
-                })?;
-            Resolved::Damage { binding }
-        } else {
-            let (instance, element) = group
-                .members
-                .get(source.operand as usize)
-                .ok_or_else(|| error(path, "mesher named an operand the group does not have"))?;
-            let slot = element.slot_for(source.origin);
+        let (instance, element) = group
+            .members
+            .get(source.operand as usize)
+            .ok_or_else(|| error(path, "mesher named an operand the group does not have"))?;
+        let slot = element.slot_for(source.origin);
+        let binding = building.binding(&instance.id, slot).ok_or_else(|| {
+            error(
+                path,
+                format!("no binding for slot {slot:?} on instance {:?}", instance.id),
+            )
+        })?;
+        resolved.insert(
+            *source,
+            Resolved {
+                uv: element.uv,
+                uv_transform: element.uv_transform,
+                pose: instance.pose,
+                binding,
+                side: element.side,
+                zone: element.zone.clone(),
+            },
+        );
+    }
+    Ok(resolved)
+}
+
+/// Split a group's evaluated surface into drawable batches, one per binding,
+/// side and zone, resolving each face from where it came from (including
+/// directional [`ashlar::FaceSlots`] in the operand's part-local frame).
+fn group_batches(
+    building: &Building,
+    group: &GroupMembers<'_>,
+    mesh: &TriangleMesh,
+    weld_tolerance: f64,
+    path: &str,
+) -> Result<Vec<GroupBatch>, MeshError> {
+    let resolved = resolve_sources(building, group, mesh, path)?;
+    let mut batches: BTreeMap<(&Binding, Side, ashlar::ZoneId), TriangleMesh> = BTreeMap::new();
+    for (face, corners) in mesh.corners().enumerate() {
+        let source = mesh.sources[face];
+        let points = corners.map(|index| mesh.positions[index]);
+        let source_uvs = corners.map(|index| mesh.uvs[index]);
+        // A face with no area has no surface frame, and one sliver must not
+        // cost the group. A sound face that cannot be projected is a real
+        // error: the projection itself is wrong.
+        let face_normal = (points[1] - points[0])
+            .cross(points[2] - points[0])
+            .try_normalize();
+        let entry = resolved
+            .get(&source)
+            .ok_or_else(|| error(path, "mesher named an operand the group does not have"))?;
+        let Some(mut uvs) = group_uvs(entry.uv, entry.pose, points, source_uvs) else {
+            if face_normal.is_none() {
+                continue;
+            }
+            return Err(error(path, "surface cannot be projected in building space"));
+        };
+        if !entry.uv_transform.is_identity() {
+            uvs = uvs.map(|uv| entry.uv_transform.apply(uv));
+        }
+        let (binding, side, zone) = if let Some(n) = face_normal
+            && let Some((instance, element)) = group.members.get(source.operand as usize)
+            && element.face_slots.is_some()
+        {
+            let local_n = instance.pose.rotation.inverse() * n;
+            let (slot, side, zone) = element.resolve_face_zone(source.origin, local_n);
             let binding = building.binding(&instance.id, slot).ok_or_else(|| {
                 error(
                     path,
                     format!("no binding for slot {slot:?} on instance {:?}", instance.id),
                 )
             })?;
-            Resolved::Element {
-                uv: element.uv,
-                pose: instance.pose,
-                binding,
-                side: element.side,
-            }
+            (binding, side, zone)
+        } else {
+            (entry.binding, entry.side, entry.zone.clone())
         };
-        resolved.insert(*source, entry);
-    }
-    Ok(resolved)
-}
-
-/// Split a group's evaluated surface into drawable batches, one per binding
-/// and side, resolving each face from where it came from.
-///
-/// Box mapping is what Planar and Box elements get here: its coordinates come
-/// from the building frame alone, so they are continuous across every former
-/// joint and do not move when a later cut re-triangulates a wall. A damage
-/// face is box-mapped in building space for the same reason.
-fn group_batches(
-    building: &Building,
-    log: &DamageLog,
-    group: &GroupMembers<'_>,
-    mesh: &TriangleMesh,
-    weld_tolerance: f64,
-    path: &str,
-) -> Result<Vec<GroupBatch>, MeshError> {
-    let resolved = resolve_sources(building, log, group, mesh, path)?;
-    let mut batches: BTreeMap<(&Binding, Side), TriangleMesh> = BTreeMap::new();
-    for (face, corners) in mesh.corners().enumerate() {
-        let source = mesh.sources[face];
-        let points = corners.map(|index| mesh.positions[index]);
-        // A face with no area has no surface frame, and one sliver must not
-        // cost the group. A sound face that cannot be projected is a real
-        // error: the projection itself is wrong.
-        let degenerate = (points[1] - points[0])
-            .cross(points[2] - points[0])
-            .try_normalize()
-            .is_none();
-        let (binding, side, uvs) = match resolved
-            .get(&source)
-            .ok_or_else(|| error(path, "mesher named an operand the group does not have"))?
-        {
-            Resolved::Element {
-                uv,
-                pose,
-                binding,
-                side,
-            } => {
-                let Some(uvs) = group_uvs(*uv, *pose, points) else {
-                    if degenerate {
-                        continue;
-                    }
-                    return Err(error(path, "surface cannot be projected in building space"));
-                };
-                (*binding, *side, uvs)
-            }
-            Resolved::Damage { binding } => {
-                let Some(uvs) = ashlar::box_uvs(points) else {
-                    if degenerate {
-                        continue;
-                    }
-                    return Err(error(path, "surface cannot be projected in building space"));
-                };
-                (*binding, Side::Interior, uvs)
-            }
-        };
-        batches.entry((binding, side)).or_default().push_triangle(
-            points,
-            corners.map(|index| mesh.normals[index]),
-            uvs,
-            source,
-        );
+        batches
+            .entry((binding, side, zone))
+            .or_default()
+            .push_triangle(
+                points,
+                corners.map(|index| mesh.normals[index]),
+                uvs,
+                source,
+            );
     }
     Ok(batches
         .into_iter()
-        .map(|((binding, side), mut batch)| {
+        .map(|((binding, side, zone), mut batch)| {
             batch.weld(weld_tolerance);
             GroupBatch {
                 binding: binding.clone(),
                 side,
+                zone,
                 mesh: batch,
             }
         })
@@ -1422,88 +1587,121 @@ fn bounds_of(positions: &[DVec3]) -> Option<[DVec3; 2]> {
 }
 
 /// Project one building-space face under the element's own UV mode. `Planar`
-/// and `Box` both become the building-frame box mapping, and a cylinder wraps
-/// about its own axis, reached through the inverse of the pose that placed it.
-fn group_uvs(uv: UvMode, pose: Pose, points: [DVec3; 3]) -> Option<[[f64; 2]; 3]> {
+/// and `Box` both become the building-frame box mapping, `Triplanar` uses
+/// un-mirrored world-axis mapping, `Intrinsic` / `TrimBand` preserve the
+/// kernel-tracked intrinsic coordinates `source_uvs`, and a cylinder wraps
+/// about its own axis reached through the inverse of the pose that placed it.
+fn group_uvs(
+    uv: UvMode,
+    pose: Pose,
+    points: [DVec3; 3],
+    source_uvs: [[f64; 2]; 3],
+) -> Option<[[f64; 2]; 3]> {
     match uv {
+        UvMode::Intrinsic => source_uvs
+            .iter()
+            .flatten()
+            .all(|v| v.is_finite())
+            .then_some(source_uvs),
         UvMode::Cylindrical { axis } => {
             let local = points.map(|point| pose.inverse().transform_point(point));
             ashlar::cylindrical_uvs(local, axis)
         }
-        // `Planar`, `Box` and, because `UvMode` is non-exhaustive, any unknown
-        // projection all fall back to the box mapping rather than refusing the
-        // whole building.
+        UvMode::Triplanar => ashlar::triplanar_uvs(points),
+        UvMode::TrimBand {
+            v_min,
+            v_max,
+            u_scale,
+        } => {
+            if !(v_min.is_finite()
+                && v_max.is_finite()
+                && v_max > v_min
+                && u_scale.is_finite()
+                && u_scale > 0.0
+                && source_uvs.iter().flatten().all(|v| v.is_finite()))
+            {
+                return None;
+            }
+            let mapped = source_uvs.map(|[s, t]| {
+                let t_norm = if (0.0..=1.0).contains(&t) {
+                    t
+                } else {
+                    t.rem_euclid(1.0)
+                };
+                [s * u_scale, v_min + t_norm * (v_max - v_min)]
+            });
+            mapped
+                .iter()
+                .flatten()
+                .all(|v| v.is_finite())
+                .then_some(mapped)
+        }
+        // `Planar`, `Box`, and any future `UvMode` fall back to the box mapping
+        // rather than refusing the whole building.
         _ => ashlar::box_uvs(points),
     }
 }
 
 /// Split one element's evaluated surface into drawable batches, one per
-/// resolved slot. With nothing to tell faces apart it stays a single batch,
-/// cut faces and all.
+/// resolved `(slot, side)` pair. With nothing to tell faces apart it stays a
+/// single batch, cut faces and all.
 fn batches(element: &Element, mesh: TriangleMesh, weld_tolerance: f64) -> Vec<ElementMesh> {
     let cutters = element.geometry.cutters();
-    // Nothing can separate this element's faces into slots, so it stays one
-    // batch even when a cutter marked some of its faces.
-    if element.cut_material_slot.is_none() && cutters.iter().all(|cutter| cutter.cut_slot.is_none())
+    // Nothing can separate this element's faces into slots, sides or zones, so
+    // it stays one batch even when a cutter marked some of its faces.
+    if element.face_slots.is_none()
+        && element.cut_material_slot.is_none()
+        && cutters.iter().all(|cutter| cutter.cut_slot.is_none())
     {
         return vec![ElementMesh {
             id: element.id.clone(),
             material_slot: element.material_slot.clone(),
             is_cut: false,
             side: element.side,
+            zone: element.zone.clone(),
             mesh,
         }];
     }
-    // slot_for walks the geometry to allocate, so each distinct origin is
-    // resolved once rather than once per face.
-    let mut resolved: BTreeMap<FaceOrigin, &str> = BTreeMap::new();
-    for source in &mesh.sources {
-        resolved
-            .entry(source.origin)
-            .or_insert_with(|| element.slot_for(source.origin));
-    }
-    // Batches come out in slot declaration order: the element's main slot, then
-    // its cut slot, then each cutter root's own slot.
-    let mut candidates = vec![element.material_slot.as_str()];
-    candidates.extend(element.cut_material_slot.as_deref());
-    candidates.extend(
-        cutters
+    let mut ordered_keys: Vec<(String, Side, ashlar::ZoneId)> = Vec::new();
+    let mut buckets: Vec<TriangleMesh> = Vec::new();
+    for (face, corners) in mesh.corners().enumerate() {
+        let pts = corners.map(|i| mesh.positions[i]);
+        let normal = (pts[1] - pts[0]).cross(pts[2] - pts[0]).normalize_or_zero();
+        let (slot, side, zone) = element.resolve_face_zone(mesh.sources[face].origin, normal);
+        let idx = if let Some(idx) = ordered_keys
             .iter()
-            .filter_map(|cutter| cutter.cut_slot.as_deref()),
-    );
-    let mut slots: Vec<&str> = Vec::new();
-    for slot in candidates {
-        if !slots.contains(&slot) {
-            slots.push(slot);
-        }
+            .position(|(s, sd, z)| s == slot && *sd == side && *z == zone)
+        {
+            idx
+        } else {
+            ordered_keys.push((slot.to_owned(), side, zone));
+            buckets.push(TriangleMesh::default());
+            ordered_keys.len() - 1
+        };
+        buckets[idx].push_triangle(
+            pts,
+            corners.map(|i| mesh.normals[i]),
+            corners.map(|i| mesh.uvs[i]),
+            mesh.sources[face],
+        );
     }
-    let mut batches = Vec::new();
-    for slot in slots {
-        let mut batch = TriangleMesh::default();
-        for (face, corners) in mesh.corners().enumerate() {
-            if resolved.get(&mesh.sources[face].origin).copied() != Some(slot) {
-                continue;
-            }
-            batch.push_triangle(
-                corners.map(|i| mesh.positions[i]),
-                corners.map(|i| mesh.normals[i]),
-                corners.map(|i| mesh.uvs[i]),
-                mesh.sources[face],
-            );
-        }
+
+    let mut result = Vec::with_capacity(buckets.len());
+    for ((slot, side, zone), mut batch) in ordered_keys.into_iter().zip(buckets) {
         if batch.positions.is_empty() {
             continue;
         }
         batch.weld(weld_tolerance);
-        batches.push(ElementMesh {
+        result.push(ElementMesh {
             id: element.id.clone(),
-            material_slot: slot.to_owned(),
+            material_slot: slot,
             is_cut: batch.sources.iter().all(|source| source.is_cut()),
-            side: element.side,
+            side,
+            zone,
             mesh: batch,
         });
     }
-    batches
+    result
 }
 
 // The convex hull of 24 inset corner points gives twelve planar edge chamfers
@@ -1528,74 +1726,4 @@ fn chamfered_box(size: [f64; 3], bevel: f64) -> Manifold {
         }
     }
     Manifold::hull_pts(&points)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Three disjoint unit cubes and a shell: four connected pieces with
-    /// several kernel original IDs and no boolean joining them.
-    fn grouped_solid() -> Manifold {
-        let cube = Manifold::cube(1.0, 1.0, 1.0, false);
-        let shell = Manifold::cube(2.0, 2.0, 2.0, false)
-            .difference(&Manifold::cube(1.0, 1.0, 1.0, false).translate(0.5, 0.5, 0.5));
-        Manifold::batch_union(&[
-            cube.clone(),
-            cube.translate(3.0, 0.0, 0.0),
-            cube.translate(6.0, 0.0, 0.0),
-            shell,
-        ])
-    }
-
-    /// The number of triangles each kernel original ID shows, in ID order.
-    fn id_triangle_counts(solid: &Manifold) -> BTreeMap<u32, usize> {
-        let mesh = solid.to_meshgl64();
-        let runs = mesh.run_index();
-        let ids = mesh.run_original_id();
-        let mut counts = BTreeMap::new();
-        for (range, id) in runs.windows(2).zip(&ids) {
-            let triangles = usize::try_from((range[1] - range[0]) / 3).expect("triangle count");
-            *counts.entry(*id).or_default() += triangles;
-        }
-        counts
-    }
-
-    #[test]
-    fn compacting_keeps_the_solid_and_its_ids() {
-        let solid = grouped_solid();
-        let volume = solid.volume();
-        let triangles = solid.num_tri();
-        let ids = id_triangle_counts(&solid);
-        let compacted = compact_runs(&solid).expect("compaction");
-        assert!((compacted.volume() - volume).abs() < 1e-12);
-        assert_eq!(compacted.num_tri(), triangles);
-        assert_eq!(id_triangle_counts(&compacted), ids);
-    }
-
-    #[test]
-    fn decompose_and_compose_no_longer_multiply_runs() {
-        let solid = grouped_solid();
-        let distinct = id_triangle_counts(&solid).len();
-        let mut compacted = solid.clone();
-        for _ in 0..10 {
-            let pieces = compacted.decompose();
-            compacted = compact_runs(&Manifold::compose(&pieces)).expect("compaction");
-            assert_eq!(compacted.to_meshgl64().num_run(), distinct);
-        }
-        // Document the bug the compaction exists for: without it each compose
-        // copies the whole run table once per piece.
-        let first = Manifold::compose(&solid.decompose())
-            .to_meshgl64()
-            .num_run();
-        let mut plain = solid;
-        for _ in 0..10 {
-            plain = Manifold::compose(&plain.decompose());
-        }
-        let grown = plain.to_meshgl64().num_run();
-        assert!(
-            grown >= first * 100,
-            "the uncompacted run table grew from {first} to {grown}"
-        );
-    }
 }

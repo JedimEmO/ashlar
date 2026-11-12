@@ -119,6 +119,71 @@ pub struct Options {
 #[cfg(not(target_arch = "wasm32"))]
 const NATIVE_ASSETS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/web/assets");
 
+fn add_host_plugins(app: &mut App, file_path: String, headless: bool) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if headless {
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_secs_f64(1.0 / 60.0),
+        ))
+        .add_plugins(
+            DefaultPlugins
+                .set(bevy::render::RenderPlugin {
+                    synchronous_pipeline_compilation: true,
+                    ..default()
+                })
+                .set(AssetPlugin {
+                    file_path,
+                    meta_check: AssetMetaCheck::Never,
+                    ..default()
+                })
+                .set(WindowPlugin {
+                    primary_window: None,
+                    exit_condition: bevy::window::ExitCondition::DontExit,
+                    ..default()
+                })
+                .disable::<bevy::winit::WinitPlugin>()
+                .disable::<bevy::render::pipelined_rendering::PipelinedRenderingPlugin>(),
+        )
+        .add_plugins(bevy::app::ScheduleRunnerPlugin::run_loop(
+            std::time::Duration::from_millis(1),
+        ));
+        let render_target =
+            app.world_mut()
+                .resource_mut::<Assets<Image>>()
+                .add(Image::new_target_texture(
+                    1280,
+                    800,
+                    bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb,
+                    None,
+                ));
+        app.insert_resource(capture::ScreenshotTarget(render_target));
+        return;
+    }
+    let _ = headless;
+    app.add_plugins(
+        DefaultPlugins
+            .set(AssetPlugin {
+                file_path,
+                // A `.meta` file is a request per asset and a 404 per request
+                // over HTTP; the content step writes none.
+                meta_check: AssetMetaCheck::Never,
+                ..default()
+            })
+            .set(WindowPlugin {
+                primary_window: Some(Window {
+                    title: "ashlar — explorable demo".into(),
+                    canvas: Some("#ashlar".into()),
+                    fit_canvas_to_parent: true,
+                    prevent_default_event_handling: true,
+                    resolution: (1280, 800).into(),
+                    ..default()
+                }),
+                ..default()
+            }),
+    )
+    .add_plugins(bevy_egui::EguiPlugin::default());
+}
+
 /// Build the app.
 pub fn app(options: Options) -> App {
     let scene = options
@@ -143,33 +208,18 @@ pub fn app(options: Options) -> App {
     let file_path = "assets".to_owned();
 
     let mut app = App::new();
-    app.add_plugins(
-        DefaultPlugins
-            .set(AssetPlugin {
-                file_path,
-                // A `.meta` file is a request per asset and a 404 per request
-                // over HTTP; the content step writes none.
-                meta_check: AssetMetaCheck::Never,
-                ..default()
-            })
-            .set(WindowPlugin {
-                primary_window: Some(Window {
-                    title: "ashlar — explorable demo".into(),
-                    canvas: Some("#ashlar".into()),
-                    fit_canvas_to_parent: true,
-                    prevent_default_event_handling: true,
-                    resolution: (1280, 800).into(),
-                    ..default()
-                }),
-                ..default()
-            }),
-    )
-    .add_plugins(bevy_egui::EguiPlugin::default())
+    #[cfg(not(target_arch = "wasm32"))]
+    let headless = options.screenshot.is_some();
+    #[cfg(target_arch = "wasm32")]
+    let headless = false;
+
+    add_host_plugins(&mut app, file_path, headless);
+
     // Preflight reads every map a library names before the library loads,
     // which over HTTP is every scene's maps before the first one draws. The
     // content step that wrote them is the check this demo trusts; a scene
     // then downloads only the maps it wears.
-    .add_plugins(ashlar_bevy::prelude::AshlarPlugin {
+    app.add_plugins(ashlar_bevy::prelude::AshlarPlugin {
         preflight: false,
         ..default()
     })
@@ -186,8 +236,10 @@ pub fn app(options: Options) -> App {
         scenes::plugin,
         streaming::plugin,
         gallery::plugin(options.material.clone(), options.params.clone()),
-        ui::plugin,
     ));
+    if !headless {
+        app.add_plugins(ui::plugin);
+    }
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(path) = options.screenshot {
         app.add_plugins(capture::plugin(path));

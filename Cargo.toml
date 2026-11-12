@@ -65,6 +65,9 @@ blake3 = { version = "1.8.7", default-features = false, features = ["std"] }
 # the one Bevy 0.19.1's own `zstd_c` feature pins, so a game that turns that on
 # gets no second copy and `cargo deny`'s duplicate rule stays green.
 zstd = { version = "0.13.3", default-features = false }
+# Pure-Rust Zstandard decoder for `.strands` v2 files on desktop and WebAssembly,
+# pinned to the exact version Bevy 0.19.1 already carries in its tree.
+ruzstd = "0.8.3"
 # The diagnostic line a library is allowed to print. A crate a game links must
 # not write to its stderr behind the game's back, and this workspace does not
 # enable Bevy's `bevy_log` feature — so the macros `bevy::prelude` would have
@@ -109,6 +112,9 @@ ashlar-surface = { path = "crates/ashlar-surface", version = "0.1.0" }
 ashlar-bevy = { path = "crates/ashlar-bevy", version = "0.1.0" }
 ashlar-content = { path = "crates/ashlar-content", version = "0.1.0" }
 ashlar-impostor = { path = "crates/ashlar-impostor", version = "0.1.0" }
+ashlar-organic = { path = "crates/ashlar-organic", version = "0.1.0" }
+ashlar-terrain = { path = "crates/ashlar-terrain", version = "0.1.0" }
+ashlar-world = { path = "crates/ashlar-world", version = "0.1.0" }
 # No `version`, unlike the others. Both are `publish = false`, and a version on
 # a path dependency is written into a packaged manifest, where crates.io then
 # cannot resolve it. Path-only dependencies are stripped at packaging time

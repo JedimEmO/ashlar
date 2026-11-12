@@ -489,3 +489,47 @@ fn an_office_window_is_lit_towards_its_ceiling_and_blinds_only_dim_it() {
     assert!(dimmed.iter().zip(&glow).all(|(s, o)| s <= o));
     assert!(dimmed.iter().zip(&glow).any(|(s, o)| s < &(o - 0.1)));
 }
+
+#[test]
+fn hero_materials_bake_physically_plausible_channels_and_respond_to_params() {
+    let oak_glossy = bake(&stdlib::varnished_oak(), &[("gloss", 1.0)]);
+    let oak_matte = bake(&stdlib::varnished_oak(), &[("gloss", 0.0)]);
+    assert!(
+        oak_glossy.roughness.iter().sum::<f32>() < oak_matte.roughness.iter().sum::<f32>(),
+        "higher varnish gloss must lower roughness"
+    );
+
+    let iron_polished = bake(&stdlib::forged_iron(), &[("polish", 1.0)]);
+    let iron_raw = bake(&stdlib::forged_iron(), &[("polish", 0.0)]);
+    assert!(
+        iron_polished.metallic.iter().sum::<f32>() > iron_raw.metallic.iter().sum::<f32>(),
+        "polished hammer ridges must increase metallic response"
+    );
+
+    let steel = bake(&stdlib::brushed_steel(), &[]);
+    assert!(steel.metallic.iter().all(|&m| (m - 1.0).abs() < 1e-5));
+
+    let scales = bake(&stdlib::roof_scales(), &[]);
+    assert!(
+        scales
+            .height
+            .unwrap()
+            .iter()
+            .all(|&h| (0.0..=1.0).contains(&h))
+    );
+
+    let banner = bake(&stdlib::woven_banner(), &[("brocade", 0.5)]);
+    assert!(banner.metallic.iter().any(|&m| m > 0.5));
+    assert!(banner.metallic.iter().any(|&m| m < 0.1));
+
+    let ceramic = bake(&stdlib::glazed_ceramic(), &[("crazing", 1.0)]);
+    assert!(ceramic.roughness.iter().any(|&r| r < 0.15));
+    assert!(ceramic.roughness.iter().any(|&r| r > 0.40));
+
+    let glass = bake(&stdlib::stained_glass(), &[("glow", 0.8)]);
+    let em = glass.emissive.expect("stained glass binds emissive");
+    assert!(em.iter().any(|px| px[0] + px[1] + px[2] > 0.2));
+    // Lead cames have zero emissive and high metallic.
+    assert!(glass.metallic.iter().any(|&m| m > 0.7));
+    assert!(glass.metallic.iter().any(|&m| m < 0.05));
+}

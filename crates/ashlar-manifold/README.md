@@ -99,12 +99,9 @@ surfaces do not. Normals are derived here from the sharp angle, 45 degrees by
 default, and an edge at that angle is a crease. Kernel failures carry the part,
 element and expression path that caused them.
 
-## Examples
-
-`cargo run -p ashlar-manifold --example damage_server` is a damage server that
-links no Bevy: it builds a small merged wall, replays
-`examples/damage_log.ron` against one kept solid per group, prints what each hit
-changed, and checks the result against the stateless mesher.
+For interactive authoring loops, `CachedMesher` wraps `ManifoldMesher` in a
+thread-safe `Part::content_hash()` cache so editing one part or moving an
+instance re-evaluates only what changed.
 
 ## Documentation
 

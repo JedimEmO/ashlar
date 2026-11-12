@@ -43,9 +43,9 @@ mod structure;
 mod transform;
 
 pub use buffered::{
-    Blur, BlurKind, Buffer, Curvature, CurvatureKind, CurvatureOutput, Dilate, Distance,
-    EdgeDetect, Erode, MAX_SLOPE_STEPS, OcclusionFromHeight, SlopeMode, StrandRelief,
-    StrandReliefOutput,
+    Blur, BlurKind, Buffer, CellEdge, CellEdgeProfile, CellTilt, CellUv, Curvature, CurvatureKind,
+    CurvatureOutput, Dilate, Distance, EdgeDetect, Erode, MAX_SLOPE_STEPS, OcclusionFromHeight,
+    SlopeMode, StrandRelief, StrandReliefOutput,
 };
 pub use filter::{
     Adjust, Blend, BlendMode, Channel, Clamp, Colorize, Combine, Combine2, Curve, Decompose,
@@ -55,9 +55,10 @@ pub use filter::{
 /// The bond arithmetic [`Bricks`] is checked by and inferred from.
 pub(crate) use generator::bond_period;
 pub use generator::{
-    BrickOutput, Bricks, Noise, NoiseKind, Pattern, PatternKind, PatternMix, Scratches, Shape,
-    ShapeKind, ShapeOutput, TilePattern, Tiles, Uv, Voronoi, VoronoiMetric, VoronoiOutput, Weave,
-    WeaveOutput, WeavePattern,
+    AnisotropicStreak, BrickOutput, Bricks, HammeredMetal, HammeredOutput, Noise, NoiseKind,
+    Pattern, PatternKind, PatternMix, Scratches, Shape, ShapeKind, ShapeOutput, StreakDirection,
+    TilePattern, Tiles, Uv, Voronoi, VoronoiMetric, VoronoiOutput, Weave, WeaveOutput,
+    WeavePattern, WoodGrain, WoodOutput,
 };
 pub use runtime::{
     CutFlag, TRIPLANAR_SHARPNESS, Time, Triplanar, WorldAxis, WorldField, WorldMask, WorldNormal,
@@ -68,7 +69,7 @@ pub(crate) use structure::UNBOUND_PERIOD;
 pub use structure::{Comment, GraphInput, Subgraph, SurfaceOutput};
 pub use transform::{
     CircleMap, CircleSplatter, DirectionalWarp, GradientWarp, IntensityWarp, Kaleidoscope, Mirror,
-    MirrorAxis, Tile, Transform, Warp,
+    MirrorAxis, Splatter, SplatterOutput, Tile, Transform, Warp,
 };
 
 /// What one input port accepts, after the two implicit conversions.
@@ -323,10 +324,19 @@ vocabulary! {
     /// Woven cloth: two sets of threads crossing over and under one another,
     /// plain, twill or satin, as a mask, a relief or a per-thread id.
     Weave,
+    /// Timber growth rings, cathedral arches, knots and axial vessel fibres.
+    WoodGrain,
+    /// Directional brushed-metal, silk or lathe-spun streak generator.
+    AnisotropicStreak,
+    /// Hand-forged hammered metal dimples with smooth-minimum ridges.
+    HammeredMetal,
     /// Scale, quarter-turn rotation and translation of the sampling frame.
     Transform,
     /// Scatters a source across the repeat, with per-instance variation.
     Tile,
+    /// Height-blended grid tile sampler with row stagger, jitter, rotation and
+    /// Z-priority overlap.
+    Splatter,
     /// Domain distortion: the source read through an offset field.
     Warp,
     /// Domain distortion along an angle field, by a fixed distance.
@@ -396,6 +406,12 @@ vocabulary! {
     Erode,
     /// Grows the bright parts of a mask.
     Dilate,
+    /// Flood-filled local `[0, 1]` UV coordinates per cell island.
+    CellUv,
+    /// Flood-filled random linear height tilt per cell island.
+    CellTilt,
+    /// Wrapped inward bevel distance from every cell boundary or background.
+    CellEdge,
     /// An explicit cache point, for isolating cost or pinning a resolution.
     Buffer,
     /// One of this graph's own strand layers, splatted from above into a plane.

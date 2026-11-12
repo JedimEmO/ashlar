@@ -175,27 +175,42 @@ pub mod anti_tiling;
 pub mod baked;
 #[cfg(feature = "strands")]
 pub mod cards;
+pub mod environment;
 pub mod impostor;
 pub mod levels;
+pub mod portals;
+pub mod world;
 
-pub mod prop;
-
-/// What a game names: the plugin, the components that ask for a building or a
-/// prop, and what a spawned one carries.
+/// What a game names: the plugin, the components that ask for a cooked
+/// building or prop, and what a spawned one carries.
 pub mod prelude {
-    pub use crate::MaterialHandle;
-    pub use crate::anti_tiling::{AntiTilingMaterial, AntiTilingPlugin};
+    pub use crate::anti_tiling::{
+        AntiTilingMaterial, AntiTilingPlugin, AshlarInstanceOverrides, AshlarSurfaceMaterial,
+        AshlarWetness, AshlarWind,
+    };
     pub use crate::baked::{
-        AshlarBuilding, AshlarBuildingSpawned, AshlarCollider, AshlarFailed, AshlarPiece,
-        AshlarPlugin, AshlarSpaces, AshlarSpawned, BakedBuildingAsset, Bands, MaterialLibraryAsset,
+        AshlarBuilding, AshlarBuildingSpawned, AshlarCollider, AshlarColliders, AshlarFailed,
+        AshlarGltfMount, AshlarImpostor, AshlarPiece, AshlarPlugin, AshlarRootCollider,
+        AshlarSpaces, AshlarSpawned, BakedBuildingAsset, Bands, MaterialLibraryAsset, level_range,
+    };
+    pub use crate::environment::{
+        AshlarAtmosphere, AshlarSkyDome, AshlarSkyMaterial, AtmosphereCamera, AtmosphereFillLight,
+        AtmosphereKeyLight, AtmospherePlugin, DAY_ENVIRONMENT_INTENSITY,
+        NIGHT_ENVIRONMENT_INTENSITY, atmosphere_distance_fog, sky_dome_bundle,
+        sky_environment_cubemap, sky_environment_cubemap_from, sky_environment_light,
+        sky_environment_light_from,
     };
     pub use crate::impostor::{
         ImpostorMaterial, ImpostorPlugin, impostor_material, impostor_quad, load_impostor_images,
     };
     pub use crate::levels::AshlarLevelHold;
-    pub use crate::prop::{
-        AshlarProp, AshlarPropImpostor, AshlarPropPiece, AshlarPropSpawned, PropAsset,
-        prop_level_range,
+    pub use crate::portals::{NoPortalCulling, PortalCullingPlugin};
+    pub use crate::world::{
+        AshlarLoadedChunks, AshlarWorld, AshlarWorldChunk, WORLD_EXTENSION, WorldManifestAsset,
+        WorldStreamOrigin, WorldStreamingPlugin,
+    };
+    pub use crate::{
+        ATTRIBUTE_ASHLAR_FRAME, ATTRIBUTE_ASHLAR_SPLAT, ATTRIBUTE_ASHLAR_SURFACE, MaterialHandle,
     };
 }
 
@@ -616,11 +631,10 @@ const GRAPH_HELP: &str = "this is the baked-files path and takes no bake cache: 
 
 /// Refuse a definition whose surface this path does not draw.
 ///
-/// The check [`drawables`] and [`batch_drawables`] both make and must not
-/// disagree on: `Plain` and `Files` are the baked-files path, and a `Graph`
-/// or `Shader` surface names a material graph this call has no cache or image
-/// store to bake. `label` names the piece the binding was found on, so the
-/// error says where rather than only what.
+/// `Plain` and `Files` are the baked-files path, and a `Graph` or `Shader`
+/// surface names a material graph this call has no cache or image store to
+/// bake. `label` names the piece the binding was found on, so the error says
+/// where rather than only what.
 pub(crate) fn files_only(
     definition: &ashlar::MaterialDefinition,
     binding: &ashlar::Binding,
@@ -634,13 +648,36 @@ pub(crate) fn files_only(
     }
 }
 
+/// Refuse a [`ashlar::TerrainSplat`] whose referenced layer definitions cannot
+/// be drawn on the baked-files path.
+pub(crate) fn files_only_splat(
+    library: &MaterialLibrary,
+    definition: &ashlar::MaterialDefinition,
+    binding: &ashlar::Binding,
+    label: &str,
+) -> Result<()> {
+    let Some(splat) = &definition.terrain_splat else {
+        return Ok(());
+    };
+    for layer_key in &splat.layers {
+        let layer_def = library
+            .materials
+            .get(layer_key)
+            .with_context(|| format!("material {binding} splat layer {layer_key:?} missing"))?;
+        match layer_def.surface {
+            ashlar::Surface::Plain | ashlar::Surface::Files { .. } => {}
+            ashlar::Surface::Graph(_) | ashlar::Surface::Shader { .. } => {
+                anyhow::bail!(
+                    "splat layer {layer_key} of material {binding} on {label} names a material graph: {GRAPH_HELP}"
+                )
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Resolve the definition a binding names and refuse a surface this path cannot
 /// draw.
-///
-/// The resolve-and-refuse half of the material step [`drawables`] and
-/// [`batch_drawables`] share: [`definition`] for the definition a binding names
-/// with its own parameter values, then [`files_only`] for the surface. What
-/// comes back is what [`create_material`] takes.
 fn checked<'a>(
     library: &'a MaterialLibrary,
     binding: &ashlar::Binding,
@@ -648,18 +685,12 @@ fn checked<'a>(
 ) -> Result<Cow<'a, ashlar::MaterialDefinition>> {
     let definition = definition(library, binding)?;
     files_only(&definition, binding, label)?;
+    files_only_splat(library, &definition, binding, label)?;
     Ok(definition)
 }
 
 /// The material a binding wears on the baked-files path, created on a miss of
 /// the caller's cache.
-///
-/// The whole step [`drawables`] and [`batch_drawables`] share: resolve the
-/// definition a binding names, refuse a surface that names a material graph,
-/// and create the [`StandardMaterial`] once per distinct binding. `created` is
-/// the cache from binding to handle, so a wall drawn once and hit ten times
-/// creates one material rather than eleven; keeping it across a hit is the
-/// caller's, because a hit is a second call rather than a second building.
 fn material_for(
     library: &MaterialLibrary,
     binding: &ashlar::Binding,
@@ -671,12 +702,26 @@ fn material_for(
         return Ok(material.clone());
     }
     let definition = checked(library, binding, label)?;
-    let material = add_material(
-        &definition,
-        create_material(&definition, cx.server),
-        cx.materials,
+    let height = load_height_map(&definition, cx.server);
+    let base = create_material(&definition, cx.server);
+    let material = match (
+        definition.uses_surface_extension(),
         cx.anti_tiled.as_deref_mut(),
-    );
+    ) {
+        (true, Some(store)) => {
+            let mut surf = anti_tiling::ashlar_surface_with_height(base, &definition, height);
+            if definition.terrain_splat.is_some() {
+                anti_tiling::configure_terrain_splat_files(
+                    &mut surf,
+                    &definition,
+                    library,
+                    cx.server,
+                )?;
+            }
+            MaterialHandle::AntiTiled(store.add(surf))
+        }
+        _ => MaterialHandle::Standard(cx.materials.add(base)),
+    };
     created.insert(binding.clone(), material.clone());
     Ok(material)
 }
@@ -725,6 +770,7 @@ pub fn drawables<'a>(
         // Before the empty check, so that a batch with nothing to draw still
         // reports a surface this path cannot take.
         files_only(&definition, piece.binding, &piece.label())?;
+        files_only_splat(library, &definition, piece.binding, &piece.label())?;
         // After the definition and not before it, so that a fully subtracted
         // element still reports a binding nothing answers.
         if piece.mesh.positions.is_empty() {
@@ -749,77 +795,6 @@ pub fn drawables<'a>(
                 rotation: piece.pose.rotation.as_quat(),
                 ..default()
             },
-        });
-    }
-    Ok(drawn)
-}
-
-/// One batch of a re-meshed group, or of a piece of debris, with its assets
-/// resolved: what a caller spawns after a hit.
-///
-/// The post-hit twin of [`Drawable`], and smaller by the one field a group
-/// batch does not have: a batch is meshed in building space and belongs to no
-/// reusable part, so where it stands is the building's own transform and not a
-/// placement this can carry.
-#[derive(Clone, Debug)]
-pub struct BatchDrawable<'a> {
-    /// The batch this came from: the binding and side every face wears, and the
-    /// building-space triangles, kept so a caller can name the entity or find
-    /// the batch again.
-    pub batch: &'a ashlar::GroupBatch,
-    /// The uploaded geometry, fresh for this batch. Unique: a group batch is
-    /// meshed in building space and shared with nothing, so there is no key for
-    /// two of them to collide on and no upload a hit could reuse.
-    pub mesh: Handle<Mesh>,
-    /// The material for the batch's binding, shared with every other batch
-    /// wearing that binding through the caller's cache.
-    pub material: MaterialHandle,
-}
-
-/// Upload the batches a hit produced, resolving each binding's material.
-///
-/// The half of a hit this crate owns, and this crate computes no hit: a game
-/// computes one wherever it chose to — a task linking `ashlar-manifold`, or a
-/// server — and hands the re-meshed group's batches, or a debris piece's, here.
-/// What comes back is what to spawn in place of the entities the group stood
-/// as.
-///
-/// Geometry is uploaded fresh, because a hit changed it: a group batch is
-/// meshed in building space and belongs to no reusable part, so there is
-/// nothing to share a cache with and a cached handle to pre-hit triangles would
-/// draw the wrong surface. Materials are *not* fresh. `materials` is the
-/// caller's cache from binding to handle, read first and filled on a miss, so a
-/// wall hit ten times creates one material rather than ten; remembering the
-/// cache between hits is what makes that true, and a hit is one cache kept
-/// beside the building it damaged.
-///
-/// The batches are in building space, so this returns no transform: where the
-/// building stands is the only placement a batch has. An empty batch is
-/// skipped, because there is nothing to upload and nothing to draw.
-///
-/// Fallible for the same two reasons [`drawables`] is, which a preflighted
-/// library cannot produce: a binding naming no definition, and a definition
-/// naming a material *graph*, which this path does not bake.
-pub fn batch_drawables<'a>(
-    batches: &'a [ashlar::GroupBatch],
-    library: &'a MaterialLibrary,
-    materials: &mut BTreeMap<ashlar::Binding, MaterialHandle>,
-    cx: &mut UploadContext<'_>,
-) -> Result<Vec<BatchDrawable<'a>>> {
-    let mut drawn = Vec::new();
-    for batch in batches {
-        if batch.mesh.positions.is_empty() {
-            continue;
-        }
-        let material = material_for(library, &batch.binding, "a group batch", materials, cx)?;
-        let mesh = cx.meshes.add(
-            mesh(&batch.mesh)
-                .with_context(|| format!("uploading a batch wearing {}", batch.binding))?,
-        );
-        drawn.push(BatchDrawable {
-            batch,
-            mesh,
-            material,
         });
     }
     Ok(drawn)
@@ -1245,7 +1220,7 @@ pub(crate) fn open_strand_set(
         0xAB, b'A', b'S', b'H', b'S', b'T', b'R', b'D', 0x0D, 0x0A, 0x1A, 0x0A,
     ];
     /// The format version this workspace writes. See above.
-    const VERSION: u32 = 1;
+    const VERSION: u32 = 2;
 
     ensure!(
         bytes.len() >= 16,
@@ -1476,6 +1451,43 @@ pub fn create_material(
     standard(definition, maps)
 }
 
+/// Load a linear repeating height map for close-up parallax occlusion mapping
+/// when `definition.parallax_depth > 0.0` and its [`ashlar::Surface::Files`]
+/// names a `height` texture.
+#[must_use]
+pub fn load_height_map(
+    definition: &ashlar::MaterialDefinition,
+    server: &AssetServer,
+) -> Option<Handle<Image>> {
+    if definition.parallax_depth <= 0.0 {
+        return None;
+    }
+    let ashlar::Surface::Files {
+        height: Some(key), ..
+    } = &definition.surface
+    else {
+        return None;
+    };
+    Some(
+        server
+            .load_builder()
+            .with_settings(|settings: &mut ImageLoaderSettings| {
+                settings.is_srgb = false;
+                settings.asset_usage = bevy::asset::RenderAssetUsages::RENDER_WORLD;
+                settings.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+                    address_mode_u: ImageAddressMode::Repeat,
+                    address_mode_v: ImageAddressMode::Repeat,
+                    min_filter: ImageFilterMode::Linear,
+                    mag_filter: ImageFilterMode::Linear,
+                    mipmap_filter: ImageFilterMode::Linear,
+                    anisotropy_clamp: ANISOTROPY,
+                    ..default()
+                });
+            })
+            .load(key.clone()),
+    )
+}
+
 /// The definition's constants, its UV transform and whatever maps a surface
 /// produced, as one material.
 ///
@@ -1610,10 +1622,22 @@ pub fn add_material(
     standard: &mut Assets<StandardMaterial>,
     anti_tiled: Option<&mut Assets<anti_tiling::AntiTilingMaterial>>,
 ) -> MaterialHandle {
-    match (&definition.anti_tiling, anti_tiled) {
-        (Some(settings), Some(store)) => {
-            MaterialHandle::AntiTiled(store.add(anti_tiling::anti_tile(material, settings)))
-        }
+    add_material_with_height(definition, material, None, standard, anti_tiled)
+}
+
+/// Add `material` and an optional height map for close-up parallax occlusion
+/// mapping to the store `definition` belongs in.
+pub fn add_material_with_height(
+    definition: &ashlar::MaterialDefinition,
+    material: StandardMaterial,
+    height: Option<Handle<Image>>,
+    standard: &mut Assets<StandardMaterial>,
+    anti_tiled: Option<&mut Assets<anti_tiling::AntiTilingMaterial>>,
+) -> MaterialHandle {
+    match (definition.uses_surface_extension(), anti_tiled) {
+        (true, Some(store)) => MaterialHandle::AntiTiled(store.add(
+            anti_tiling::ashlar_surface_with_height(material, definition, height),
+        )),
         _ => MaterialHandle::Standard(standard.add(material)),
     }
 }
@@ -1672,6 +1696,56 @@ pub(crate) struct Maps {
 /// zero elsewhere, and never anything between — see [`mesh`].
 pub const ATTRIBUTE_ASHLAR_CUT: bevy::mesh::MeshVertexAttribute = Mesh::ATTRIBUTE_UV_1;
 
+/// Packed octahedral shading frame (`Snorm16x4`, 8 bytes/vertex): `xy` encodes
+/// the unit local normal and `zw` encodes the unit `MikkTSpace` tangent direction
+/// (with tangent handedness carried in [`ATTRIBUTE_ASHLAR_SURFACE`]'s bit 1).
+///
+/// Every cooked `.ashlar` v2 mesh binds `(POSITION, UV_0, ATTRIBUTE_ASHLAR_FRAME,
+/// ATTRIBUTE_ASHLAR_SURFACE)` — an exact, invariant 32 bytes/vertex — so 100%
+/// of cooked architecture, prop, rock, tree and terrain meshes share a single
+/// Bevy `MeshAllocator` slab for `multi_draw_indexed_indirect`.
+pub const ATTRIBUTE_ASHLAR_FRAME: bevy::mesh::MeshVertexAttribute =
+    bevy::mesh::MeshVertexAttribute::new(
+        "Ashlar_Frame",
+        988_540_921,
+        bevy::mesh::VertexFormat::Snorm16x4,
+    );
+
+/// Packed per-vertex surface signals (`Unorm8x4`, 4 bytes/vertex):
+/// `[local_ao, sky_visibility, signed_curvature, flags]` where `flags` packs
+/// `is_cut | (tangent_w_neg << 1) | (wind_weight_6bit << 2)`.
+pub const ATTRIBUTE_ASHLAR_SURFACE: bevy::mesh::MeshVertexAttribute =
+    bevy::mesh::MeshVertexAttribute::new(
+        "Ashlar_Surface",
+        988_540_922,
+        bevy::mesh::VertexFormat::Unorm8x4,
+    );
+
+/// Optional packed 4-layer terrain splat weights (`Unorm8x4`, 4 bytes/vertex):
+/// `[turf, rock, scree, road]` summing to `255` (`1.0`).
+///
+/// Inserted only on terrain top-surface meshes that carry `"ashlar:splat"`, so
+/// non-splat cooked architecture, prop, rock and tree meshes retain their exact
+/// 32-byte GPU vertex layout.
+pub const ATTRIBUTE_ASHLAR_SPLAT: bevy::mesh::MeshVertexAttribute =
+    bevy::mesh::MeshVertexAttribute::new(
+        "Ashlar_Splat",
+        988_540_923,
+        bevy::mesh::VertexFormat::Unorm8x4,
+    );
+
+/// Decode `"ashlar:splat"` (`VertexData::U32`) into little-endian `Unorm8x4` bytes.
+pub(crate) fn splat_unorm8x4(
+    attributes: &std::collections::BTreeMap<String, ashlar::VertexData>,
+) -> Option<Vec<[u8; 4]>> {
+    match attributes.get("ashlar:splat") {
+        Some(ashlar::VertexData::U32(words)) => {
+            Some(words.iter().copied().map(u32::to_le_bytes).collect())
+        }
+        _ => None,
+    }
+}
+
 /// The mesh attribute a named [`ashlar::VertexData`] stream is uploaded as.
 ///
 /// The id is a hash of the name (FNV-1a over `ashlar:` and the name's bytes,
@@ -1724,7 +1798,7 @@ fn interned(name: &str) -> &'static str {
 }
 
 /// A named stream as the attribute and values [`mesh`] inserts.
-fn attribute_values(
+pub(crate) fn attribute_values(
     name: &str,
     data: &ashlar::VertexData,
 ) -> Result<(
@@ -1804,6 +1878,12 @@ pub fn mesh(source: &ashlar::TriangleMesh) -> Result<Mesh> {
     }
     if let Some(colors) = &source.colors {
         mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors.clone());
+    } else if let Some(splat) = splat_unorm8x4(&source.attributes) {
+        let weights: Vec<[f32; 4]> = splat
+            .into_iter()
+            .map(|b| b.map(|c| f32::from(c) / 255.0))
+            .collect();
+        mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, weights);
     }
     for (name, data) in &source.attributes {
         let (attribute, values) = attribute_values(name, data)?;
@@ -1811,6 +1891,62 @@ pub fn mesh(source: &ashlar::TriangleMesh) -> Result<Mesh> {
     }
     mesh.generate_tangents()?;
     Ok(mesh)
+}
+
+/// Upload a [`ashlar::TriangleMesh`] in Ashlar v2's compact 32-byte GPU vertex
+/// layout (`POSITION`, `UV_0`, [`ATTRIBUTE_ASHLAR_FRAME`], [`ATTRIBUTE_ASHLAR_SURFACE`])
+/// with CPU asset retention (`RenderAssetUsages::default()`) and Dual-AO /
+/// curvature baked against `bvh`, so live tools such as `ashlar-preview` draw
+/// [`anti_tiling::AshlarSurfaceMaterial`] identically to cooked `.ashlar` v2.
+///
+/// # Errors
+///
+/// Returns an error if `MikkTSpace` tangent generation or compact encoding fails.
+pub fn mesh_compact(
+    source: &ashlar::TriangleMesh,
+    placements: &[ashlar::Pose],
+    bvh: &ashlar::occlusion::OccluderBvh,
+) -> Result<Mesh> {
+    let base = mesh(source)?;
+    let Some(bevy::mesh::VertexAttributeValues::Float32x4(tangents)) =
+        base.attribute(Mesh::ATTRIBUTE_TANGENT)
+    else {
+        anyhow::bail!("missing generated MikkTSpace tangents");
+    };
+    let precomputed = (!source.attributes.contains_key("ashlar:ao_sky"))
+        .then(|| ashlar::occlusion::bake_mesh_surface_data(source, placements, bvh, &[], None));
+    let encoded = ashlar::encode_mesh_with_surface(
+        source,
+        [0.0; 3],
+        &|_| Ok(tangents.clone()),
+        precomputed.as_deref(),
+    )?;
+    let decoded = ashlar::decode_mesh(&encoded)?;
+    let mut built = Mesh::new(
+        bevy::mesh::PrimitiveTopology::TriangleList,
+        bevy::asset::RenderAssetUsages::default(),
+    )
+    .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, decoded.positions)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, decoded.uvs)
+    .with_inserted_attribute(
+        ATTRIBUTE_ASHLAR_FRAME,
+        bevy::mesh::VertexAttributeValues::Snorm16x4(decoded.oct_frames),
+    )
+    .with_inserted_attribute(
+        ATTRIBUTE_ASHLAR_SURFACE,
+        bevy::mesh::VertexAttributeValues::Unorm8x4(decoded.surface_data),
+    )
+    .with_inserted_indices(match decoded.indices {
+        ashlar::CookedIndices::U16(indices) => bevy::mesh::Indices::U16(indices),
+        ashlar::CookedIndices::U32(indices) => bevy::mesh::Indices::U32(indices),
+    });
+    if let Some(splat) = splat_unorm8x4(&decoded.attributes) {
+        built.insert_attribute(
+            ATTRIBUTE_ASHLAR_SPLAT,
+            bevy::mesh::VertexAttributeValues::Unorm8x4(splat),
+        );
+    }
+    Ok(built)
 }
 
 /// One cut flag per vertex, or `None` where the surface has no cut face at all.

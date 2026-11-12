@@ -1,15 +1,15 @@
-//! A prop a game made in code, written to a file and loaded back as a game
-//! would: no cargo features, no kernel.
+//! A prop a game made in code, cooked to a `.ashlar` file and loaded back as a
+//! game would: no cargo features, no kernel.
 //!
 //! A game's generator makes the meshes; here that is a pyramid whose corners
 //! carry a vertex colour, a named `height` attribute a shader could read, and
 //! a convex hull collider. A content step would write it with
-//! `ashlar_content::Content::write_prop`; this example calls `Prop::write`
-//! itself and puts the file and a one-material library in a temporary asset
-//! directory, so it runs with nothing baked beforehand. [`AshlarPlugin`] then
-//! loads the `.ashprop` and spawns a row of copies with [`AshlarProp`], every
-//! copy drawing the same uploaded mesh. The coarse level, a flat base, draws
-//! past 12 metres without a shadow.
+//! `ashlar_content::Content::write_prop`; this example calls
+//! `Prop::write_cooked` itself and puts the file and a one-material library in
+//! a temporary asset directory, so it runs with nothing baked beforehand.
+//! [`AshlarPlugin`] then loads the `.ashlar` and spawns a row of copies with
+//! [`AshlarBuilding`], every copy drawing the same uploaded mesh. The coarse
+//! level, a flat base, draws past 12 metres without a shadow.
 //!
 //! ```text
 //! cargo run --example prop -p ashlar-bevy
@@ -18,14 +18,32 @@ use std::collections::BTreeMap;
 
 use ashlar_bevy::{
     ashlar::{
-        ConvexSolid, FaceSource, MaterialDefinition, MaterialLibrary, Surface, TriangleMesh,
-        VertexData, WELD_TOLERANCE,
+        ConvexSolid, FaceSource, MaterialDefinition, MaterialLibrary, Surface, TangentInput,
+        TriangleMesh, VertexData, WELD_TOLERANCE,
         glam::DVec3,
         prop::{Prop, PropCollider, PropLevel, PropPiece},
     },
-    prelude::{AshlarPlugin, AshlarProp},
+    prelude::{AshlarBuilding, AshlarPlugin},
 };
 use bevy::prelude::*;
+
+/// Generate tangents using Bevy's own generator when cooking in-process without
+/// `ashlar-content`.
+fn bevy_tangents(input: &TangentInput<'_>) -> std::result::Result<Vec<[f32; 4]>, String> {
+    let mut mesh = Mesh::new(
+        bevy::mesh::PrimitiveTopology::TriangleList,
+        bevy::asset::RenderAssetUsages::default(),
+    )
+    .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, input.positions.to_vec())
+    .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, input.normals.to_vec())
+    .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, input.uvs.to_vec())
+    .with_inserted_indices(bevy::mesh::Indices::U32(input.indices.to_vec()));
+    mesh.generate_tangents().map_err(|e| e.to_string())?;
+    match mesh.attribute(Mesh::ATTRIBUTE_TANGENT) {
+        Some(bevy::mesh::VertexAttributeValues::Float32x4(tangents)) => Ok(tangents.clone()),
+        other => Err(format!("no tangents: {other:?}")),
+    }
+}
 
 /// A pyramid over a square base, with a colour from dark at the base to light
 /// at the apex and the same ramp as a named attribute.
@@ -50,8 +68,6 @@ fn pyramid(half: f64, height: f64) -> TriangleMesh {
         let uvs = ashlar_bevy::ashlar::planar_uvs(points).expect("a sound face");
         mesh.push_triangle(points, [normal; 3], uvs, FaceSource::BODY);
     }
-    // The colour and the attribute are per vertex, so they are filled in once
-    // the corners exist and before welding, which keeps them with their vertex.
     #[expect(clippy::cast_possible_truncation, reason = "a ratio in 0..=1")]
     let ramp: Vec<f32> = mesh
         .positions
@@ -102,8 +118,8 @@ fn prop() -> Prop {
 fn setup(mut commands: Commands, server: Res<AssetServer>) {
     for index in 0..8_u8 {
         commands.spawn((
-            AshlarProp {
-                prop: server.load("props/pyramid.ashprop"),
+            AshlarBuilding {
+                building: server.load("props/pyramid.ashlar"),
                 materials: server.load("materials/library.materials.ron"),
             },
             Transform::from_xyz(0.0, 0.0, -4.0 * f32::from(index)),
@@ -130,7 +146,10 @@ fn main() -> Result {
         std::fs::create_dir_all(path.parent().unwrap_or(assets.path()))?;
         std::fs::write(path, bytes)
     };
-    write("props/pyramid.ashprop", &prop().write()?)?;
+    write(
+        "props/pyramid.ashlar",
+        &prop().write_cooked(&bevy_tangents)?,
+    )?;
     let library = MaterialLibrary {
         materials: BTreeMap::from([(
             "example:stone".to_owned(),

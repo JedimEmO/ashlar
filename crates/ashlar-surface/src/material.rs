@@ -851,6 +851,463 @@ impl AntiTiling {
     }
 }
 
+/// Geometry-aware Substance-style procedural weathering and variation layered on
+/// top of a surface's base PBR maps in the shader.
+///
+/// Reads the per-vertex signals baked into cooked `.ashlar` v2 meshes
+/// (`local_ao`, `sky_visibility`, `signed_curvature`) together with world-space
+/// breakup noise, the world-space normal (`N.y`), and the instance's base
+/// height (`base_y`) and origin hash so a single shared material asset acquires
+/// crisp edge wear, crevice grime, outdoor moss/dust, ground-contact damp, and
+/// building-to-building colour variation at runtime with zero unique textures.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SmartProfile {
+    /// Convex edge and bevel abrasion in `0..=1`, modulated by 3D breakup noise.
+    pub edge_wear: f32,
+    /// Concave crevice and short-range ambient-occlusion grime in `0..=1`.
+    pub cavity_grime: f32,
+    /// Outdoor upward-facing moss, lichen or dust accumulation in `0..=1`,
+    /// gated by `N.y > 0` and `sky_visibility` so indoor surfaces stay clean.
+    pub moss: f32,
+    /// Capillary damp and splash darkening in `0..=1` over a noise-warped band
+    /// above the building's base height.
+    pub rising_damp: f32,
+    /// Subtle per-building albedo hue/value shift in `0..=1` hashed from the
+    /// instance's world-space origin and seed.
+    pub tint_variation: f32,
+    /// Close-up sub-centimetre surface grain normal perturbation in `0..=1`,
+    /// attenuated smoothly with camera distance to avoid distant specular aliasing.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub micro_detail: f32,
+}
+
+impl SmartProfile {
+    /// Check that every weathering dial is finite in `0..=1`.
+    pub fn check(&self, path: &str) -> Result<(), ValidationError> {
+        for (field, value) in [
+            ("edge_wear", self.edge_wear),
+            ("cavity_grime", self.cavity_grime),
+            ("moss", self.moss),
+            ("rising_damp", self.rising_damp),
+            ("tint_variation", self.tint_variation),
+            ("micro_detail", self.micro_detail),
+        ] {
+            require(
+                value.is_finite() && (0.0..=1.0).contains(&value),
+                &format!("{path}.{field}"),
+                &format!("{field} must be finite in 0..=1"),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Animated physical water optics, wave relief and shoreline foam rendered by
+/// Ashlar's extended surface shader (`AshlarSurfaceMaterial`).
+///
+/// Evaluates multi-directional trochoidal ripples along [`Self::flow_direction`],
+/// Beer-Lambert optical absorption from shallow [`MaterialDefinition::base_color`]
+/// into [`Self::deep_color`] over [`Self::clarity`] metres, animated shallow
+/// riverbed caustics, scrolling shoreline and obstacle foam, and physical
+/// Schlick Fresnel sky reflections.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WaterProfile {
+    /// Deep-water linear RGB volume scatter colour, each component in `0..=1`.
+    pub deep_color: [f32; 3],
+    /// Beer-Lambert optical extinction depth in metres (`> 0`).
+    pub clarity: f32,
+    /// Normal-perturbation wave steepness in `0..=1`.
+    pub wave_amplitude: f32,
+    /// Wave phase and foam scroll speed multiplier in `0..=8`.
+    pub wave_speed: f32,
+    /// World-space XZ flow vector (`[flow_x, flow_z]`), non-zero.
+    pub flow_direction: [f32; 2],
+    /// Shoreline, rapid and obstacle foam intensity in `0..=1`.
+    pub foam_strength: f32,
+}
+
+impl Default for WaterProfile {
+    fn default() -> Self {
+        Self {
+            deep_color: [0.012, 0.052, 0.068],
+            clarity: 2.2,
+            wave_amplitude: 0.38,
+            wave_speed: 1.1,
+            flow_direction: [0.8, 0.6],
+            foam_strength: 0.68,
+        }
+    }
+}
+
+impl WaterProfile {
+    /// Check optical absorption, wave parameters and flow vector.
+    pub fn check(&self, path: &str) -> Result<(), ValidationError> {
+        require(
+            self.deep_color
+                .iter()
+                .all(|v| v.is_finite() && (0.0..=1.0).contains(v)),
+            &format!("{path}.deep_color"),
+            "deep_color channels must be finite in 0..=1",
+        )?;
+        require(
+            self.clarity.is_finite() && self.clarity > 0.0,
+            &format!("{path}.clarity"),
+            "clarity extinction depth must be finite and positive",
+        )?;
+        require(
+            self.wave_amplitude.is_finite() && (0.0..=1.0).contains(&self.wave_amplitude),
+            &format!("{path}.wave_amplitude"),
+            "wave_amplitude must be finite in 0..=1",
+        )?;
+        require(
+            self.wave_speed.is_finite() && (0.0..=8.0).contains(&self.wave_speed),
+            &format!("{path}.wave_speed"),
+            "wave_speed must be finite in 0..=8",
+        )?;
+        require(
+            self.flow_direction.iter().all(|v| v.is_finite())
+                && self.flow_direction[0].hypot(self.flow_direction[1]) > 1e-4,
+            &format!("{path}.flow_direction"),
+            "flow_direction must be finite and non-zero",
+        )?;
+        require(
+            self.foam_strength.is_finite() && (0.0..=1.0).contains(&self.foam_strength),
+            &format!("{path}.foam_strength"),
+            "foam_strength must be finite in 0..=1",
+        )
+    }
+}
+
+/// Parallax 3D ray-box interior mapping for closed or distant facade windows.
+///
+/// Traces a view ray behind each window fragment into a virtual grid of
+/// `[width, height, depth]` metre rooms aligned to the building's origin and
+/// base height, rendering recessed ceiling luminaires, warm/cool Kelvin room
+/// variation, partial venetian blinds, mid-room silhouettes, corner ambient
+/// occlusion, and Schlick Fresnel exterior glass reflections in two triangles.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct InteriorMapping {
+    /// Virtual room cell `[width, height, depth]` in metres, each positive.
+    pub room_size: [f32; 3],
+    /// Linear RGB radiance emitted by lit virtual ceiling fixtures (`>= 0`).
+    pub emission: [f32; 3],
+    /// Fraction of virtual rooms whose lights are switched on, in `0..=1`.
+    pub night_lit_fraction: f32,
+    /// Normal-incidence Schlick Fresnel exterior glass reflectance, in `0..=1`.
+    pub glass_reflectance: f32,
+}
+
+impl Default for InteriorMapping {
+    fn default() -> Self {
+        Self {
+            room_size: [3.6, 3.2, 4.2],
+            emission: [2.8, 2.2, 1.5],
+            night_lit_fraction: 0.45,
+            glass_reflectance: 0.08,
+        }
+    }
+}
+
+impl InteriorMapping {
+    /// Check room dimensions, emission and fractions.
+    pub fn check(&self, path: &str) -> Result<(), ValidationError> {
+        require(
+            self.room_size.iter().all(|v| v.is_finite() && *v > 0.0),
+            &format!("{path}.room_size"),
+            "virtual room dimensions must be finite and positive",
+        )?;
+        require(
+            self.emission.iter().all(|v| v.is_finite() && *v >= 0.0),
+            &format!("{path}.emission"),
+            "interior emission must be finite and nonnegative",
+        )?;
+        require(
+            self.night_lit_fraction.is_finite() && (0.0..=1.0).contains(&self.night_lit_fraction),
+            &format!("{path}.night_lit_fraction"),
+            "night_lit_fraction must be finite in 0..=1",
+        )?;
+        require(
+            self.glass_reflectance.is_finite() && (0.0..=1.0).contains(&self.glass_reflectance),
+            &format!("{path}.glass_reflectance"),
+            "glass_reflectance must be finite in 0..=1",
+        )
+    }
+}
+
+/// Four-layer height-modulated terrain splat palette (`[turf, rock, scree, road]`).
+///
+/// When present on a [`MaterialDefinition`], continuous welded terrain meshes
+/// carrying the per-vertex `"ashlar:splat"` weight stream blend all four
+/// referenced [`MaterialLibrary`] entries per pixel using height-modulated
+/// weights (`height + weight`) rather than discrete per-triangle material
+/// buckets, eliminating sawtooth road, riverbank and cliff seams.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TerrainSplat {
+    /// Material keys in the enclosing [`MaterialLibrary`] for the four splat
+    /// channels: `[0]` primary ground (turf/snow/sand), `[1]` steep cliff/rock,
+    /// `[2]` talus/scree/riverbed, and `[3]` path/cobblestone road.
+    pub layers: [String; 4],
+    /// Sharpness of the height-modulated blend in `0..=1` (`0` = linear cross-fade,
+    /// `1` = crisp cobblestone-and-crevice emergence).
+    pub height_sharpness: f32,
+    /// Project layer `[1]` (`rock`) with steep-slope triplanar coordinates where
+    /// the surface normal tilts away from `+Y`, eliminating vertical UV stretching
+    /// on continuous welded cliff faces.
+    pub triplanar_rock: bool,
+}
+
+impl Default for TerrainSplat {
+    fn default() -> Self {
+        Self {
+            layers: std::array::from_fn(|_| String::new()),
+            height_sharpness: 0.78,
+            triplanar_rock: true,
+        }
+    }
+}
+
+impl TerrainSplat {
+    /// Check layer material keys and height-modulation sharpness.
+    pub fn check(&self, path: &str) -> Result<(), ValidationError> {
+        for (index, layer) in self.layers.iter().enumerate() {
+            name(layer, &format!("{path}.layers[{index}]"))?;
+        }
+        require(
+            self.height_sharpness.is_finite() && (0.0..=1.0).contains(&self.height_sharpness),
+            &format!("{path}.height_sharpness"),
+            "height_sharpness must be finite in 0..=1",
+        )
+    }
+}
+
+/// View-dependent backlit subsurface scattering and convex-terminator wrap
+/// scatter profile (`AshlarSurfaceMaterial`).
+///
+/// Combines a view-aligned forward Mie phase lobe (`dot(V, -(L + N * distortion))^power`)
+/// for thin backlit foliage, fronds, reeds, snow crests and translucent cloth
+/// with chromatic wrap-diffuse softening across shadow terminators, gated by
+/// baked `sky_visibility` so enclosed interiors stay free of outdoor sun leaks.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SubsurfaceProfile {
+    /// Linear RGB subsurface transmission & scatter spectrum, each channel in `0..=2`.
+    pub color: [f32; 3],
+    /// Overall subsurface scatter intensity in `0..=1`.
+    pub strength: f32,
+    /// Surface-normal distortion applied to the transmitted light vector in `0..=1`.
+    pub distortion: f32,
+    /// Forward Mie phase exponent in `1..=16` (`2` = broad isotropic glow, `6` = tight solar rim).
+    pub power: f32,
+}
+
+impl Default for SubsurfaceProfile {
+    fn default() -> Self {
+        Self {
+            color: [0.88, 1.08, 0.36],
+            strength: 0.45,
+            distortion: 0.38,
+            power: 4.0,
+        }
+    }
+}
+
+impl SubsurfaceProfile {
+    /// Check colour spectrum, scatter strength, normal distortion and phase exponent.
+    pub fn check(&self, path: &str) -> Result<(), ValidationError> {
+        require(
+            self.color
+                .iter()
+                .all(|v| v.is_finite() && (0.0..=2.0).contains(v)),
+            &format!("{path}.color"),
+            "subsurface color channels must be finite in 0..=2",
+        )?;
+        require(
+            self.strength.is_finite() && (0.0..=1.0).contains(&self.strength),
+            &format!("{path}.strength"),
+            "subsurface strength must be finite in 0..=1",
+        )?;
+        require(
+            self.distortion.is_finite() && (0.0..=1.0).contains(&self.distortion),
+            &format!("{path}.distortion"),
+            "subsurface distortion must be finite in 0..=1",
+        )?;
+        require(
+            self.power.is_finite() && (1.0..=16.0).contains(&self.power),
+            &format!("{path}.power"),
+            "subsurface power must be finite in 1..=16",
+        )
+    }
+}
+
+/// Secondary dielectric clearcoat lacquer or ceramic glaze lobe (`IOR = 1.5`,
+/// `F0 = 0.04`) evaluated over the smooth macro surface normal (`AshlarSurfaceMaterial`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClearcoatProfile {
+    /// Clearcoat layer strength in `0..=1` (`0` = disabled, `1` = full lacquer/glaze coat).
+    pub strength: f32,
+    /// Perceptual roughness of the outer clearcoat/glaze layer in `0.03..=1`.
+    pub roughness: f32,
+}
+
+impl Default for ClearcoatProfile {
+    fn default() -> Self {
+        Self {
+            strength: 0.85,
+            roughness: 0.08,
+        }
+    }
+}
+
+impl ClearcoatProfile {
+    /// Check clearcoat strength and outer roughness bounds.
+    pub fn check(&self, path: &str) -> Result<(), ValidationError> {
+        require(
+            self.strength.is_finite() && (0.0..=1.0).contains(&self.strength),
+            &format!("{path}.strength"),
+            "clearcoat strength must be finite in 0..=1",
+        )?;
+        require(
+            self.roughness.is_finite() && (0.03..=1.0).contains(&self.roughness),
+            &format!("{path}.roughness"),
+            "clearcoat roughness must be finite in 0.03..=1",
+        )
+    }
+}
+
+/// Tangent-aligned anisotropic GGX specular profile for brushed steel, lathe-turned
+/// metals, fullered blades and combed satin (`AshlarSurfaceMaterial`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AnisotropyProfile {
+    /// Anisotropic highlight stretch in `-1..=1` (`> 0` stretches along the rotated
+    /// tangent, `< 0` along the rotated bitangent).
+    pub strength: f32,
+    /// Tangent-plane brush angle in radians (`-TAU..=TAU`, `0` = `+U` tangent).
+    pub rotation: f32,
+}
+
+impl Default for AnisotropyProfile {
+    fn default() -> Self {
+        Self {
+            strength: 0.75,
+            rotation: 0.0,
+        }
+    }
+}
+
+impl AnisotropyProfile {
+    /// Check anisotropy strength and tangent rotation angle.
+    pub fn check(&self, path: &str) -> Result<(), ValidationError> {
+        let limit = std::f32::consts::TAU;
+        require(
+            self.strength.is_finite() && (-1.0..=1.0).contains(&self.strength),
+            &format!("{path}.strength"),
+            "anisotropy strength must be finite in -1..=1",
+        )?;
+        require(
+            self.rotation.is_finite() && (-limit..=limit).contains(&self.rotation),
+            &format!("{path}.rotation"),
+            "anisotropy rotation must be finite in -TAU..=TAU",
+        )
+    }
+}
+
+/// Retroreflective grazing microfibre cloth sheen lobe (Charlie distribution) for
+/// woven banners, velvet, brocade, wool and felt (`AshlarSurfaceMaterial`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SheenProfile {
+    /// Linear RGB grazing microfibre sheen tint, each channel in `0..=2`.
+    pub color: [f32; 3],
+    /// Microfibre sheen roughness in `0.05..=1` (`0.2` = tight satin rim, `0.6` = soft wool/velvet).
+    pub roughness: f32,
+}
+
+impl Default for SheenProfile {
+    fn default() -> Self {
+        Self {
+            color: [0.65, 0.58, 0.48],
+            roughness: 0.45,
+        }
+    }
+}
+
+impl SheenProfile {
+    /// Check sheen tint spectrum and microfibre roughness.
+    pub fn check(&self, path: &str) -> Result<(), ValidationError> {
+        require(
+            self.color
+                .iter()
+                .all(|v| v.is_finite() && (0.0..=2.0).contains(v)),
+            &format!("{path}.color"),
+            "sheen color channels must be finite in 0..=2",
+        )?;
+        require(
+            self.roughness.is_finite() && (0.05..=1.0).contains(&self.roughness),
+            &format!("{path}.roughness"),
+            "sheen roughness must be finite in 0.05..=1",
+        )
+    }
+}
+
+/// Thin-walled coloured stained-glass transmission and backlit jewel-radiance
+/// profile (`AshlarSurfaceMaterial`), automatically masked out on metallic lead
+/// cames so metalwork stays solid while dielectric panes transmit coloured light.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StainedGlassProfile {
+    /// Optical transmission fraction on dielectric glass panes in `0..=1`.
+    pub transmission: f32,
+    /// Relative Beer-Lambert optical glass thickness in `0.05..=4`.
+    pub thickness: f32,
+    /// Refractive index in `1..=2.5` (`1.52` = crown cathedral glass).
+    pub ior: f32,
+    /// Backlit directional and sky jewel-radiance multiplier in `0..=4`.
+    pub glow: f32,
+}
+
+impl Default for StainedGlassProfile {
+    fn default() -> Self {
+        Self {
+            transmission: 0.82,
+            thickness: 0.65,
+            ior: 1.52,
+            glow: 1.35,
+        }
+    }
+}
+
+impl StainedGlassProfile {
+    /// Check stained-glass transmission, Beer-Lambert thickness, IOR and glow bounds.
+    pub fn check(&self, path: &str) -> Result<(), ValidationError> {
+        require(
+            self.transmission.is_finite() && (0.0..=1.0).contains(&self.transmission),
+            &format!("{path}.transmission"),
+            "stained_glass transmission must be finite in 0..=1",
+        )?;
+        require(
+            self.thickness.is_finite() && (0.05..=4.0).contains(&self.thickness),
+            &format!("{path}.thickness"),
+            "stained_glass thickness must be finite in 0.05..=4",
+        )?;
+        require(
+            self.ior.is_finite() && (1.0..=2.5).contains(&self.ior),
+            &format!("{path}.ior"),
+            "stained_glass ior must be finite in 1..=2.5",
+        )?;
+        require(
+            self.glow.is_finite() && (0.0..=4.0).contains(&self.glow),
+            &format!("{path}.glow"),
+            "stained_glass glow must be finite in 0..=4",
+        )
+    }
+}
+
 /// Whether a float is the default zero by its bits, so that a definition
 /// written before a field existed serialises without it and `-0.0`, which is
 /// a value somebody wrote, still round-trips as itself.
@@ -937,11 +1394,62 @@ pub struct MaterialDefinition {
     /// for its transmitted-light path. Skipped when zero.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub diffuse_transmission: f32,
+    /// Physical relief depth in metres (`0..=0.08`, `0` = disabled) for close-up
+    /// raymarched Parallax Occlusion Mapping when [`Self::surface`] provides a
+    /// height map.
+    ///
+    /// Attenuated smoothly with camera distance so street-level and first-person
+    /// views gain genuine recessed mortar joints, cobblestones and roof-tile laps
+    /// at zero geometry cost while mid- and far-field views pay nothing. Skipped
+    /// when zero.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub parallax_depth: f32,
     /// Whether a renderer reads the maps so their repeat does not show; see
     /// [`AntiTiling`]. Skipped when absent, which keeps every library written
     /// before it byte for byte the library it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anti_tiling: Option<AntiTiling>,
+    /// Optional geometry-aware procedural weathering and per-building tint
+    /// variation; see [`SmartProfile`]. Skipped when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smart: Option<SmartProfile>,
+    /// Optional 3D parallax virtual rooms behind facade glass; see
+    /// [`InteriorMapping`]. Skipped when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interior_mapping: Option<InteriorMapping>,
+    /// Optional animated physical water surface profile; see [`WaterProfile`].
+    /// Skipped when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub water: Option<WaterProfile>,
+    /// Optional 4-layer height-modulated terrain splat palette (`[turf, rock, scree, road]`);
+    /// see [`TerrainSplat`]. Skipped when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terrain_splat: Option<TerrainSplat>,
+    /// Optional view-dependent backlit subsurface scattering and terminator
+    /// wrap-scatter profile; see [`SubsurfaceProfile`]. Skipped when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subsurface: Option<SubsurfaceProfile>,
+    /// Optional explicit strength in `0..=2` for horizon specular/normal
+    /// self-occlusion on deeply sculpted surfaces (`None` uses the renderer's
+    /// physical default whenever a normal map, POM or splat is active).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub horizon_occlusion: Option<f32>,
+    /// Optional secondary dielectric clearcoat lacquer or ceramic glaze lobe;
+    /// see [`ClearcoatProfile`]. Skipped when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clearcoat: Option<ClearcoatProfile>,
+    /// Optional tangent-aligned anisotropic GGX specular profile; see
+    /// [`AnisotropyProfile`]. Skipped when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anisotropy: Option<AnisotropyProfile>,
+    /// Optional retroreflective grazing microfibre cloth sheen lobe; see
+    /// [`SheenProfile`]. Skipped when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheen: Option<SheenProfile>,
+    /// Optional thin-walled coloured stained-glass transmission and jewel-glow
+    /// profile; see [`StainedGlassProfile`]. Skipped when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stained_glass: Option<StainedGlassProfile>,
 }
 
 impl Default for MaterialDefinition {
@@ -959,7 +1467,18 @@ impl Default for MaterialDefinition {
             alpha: Alpha::Opaque,
             double_sided: false,
             diffuse_transmission: 0.0,
+            parallax_depth: 0.0,
             anti_tiling: None,
+            smart: None,
+            interior_mapping: None,
+            water: None,
+            terrain_splat: None,
+            subsurface: None,
+            horizon_occlusion: None,
+            clearcoat: None,
+            anisotropy: None,
+            sheen: None,
+            stained_glass: None,
         }
     }
 }
@@ -1011,10 +1530,13 @@ impl MaterialDefinition {
             &format!("{path}.diffuse_transmission"),
             "diffuse transmission is a share of the diffuse light and must be finite in 0..=1",
         )?;
+        require(
+            self.parallax_depth.is_finite() && (0.0..=0.08).contains(&self.parallax_depth),
+            &format!("{path}.parallax_depth"),
+            "parallax_depth must be finite in 0..=0.08 metres",
+        )?;
         self.surface.check(&format!("{path}.surface"))?;
-        if let Some(anti_tiling) = &self.anti_tiling {
-            anti_tiling.check(&format!("{path}.anti_tiling"))?;
-        }
+        self.check_profiles(path)?;
         let Some(strands) = &self.strands else {
             return Ok(());
         };
@@ -1037,6 +1559,68 @@ impl MaterialDefinition {
             ),
         )?;
         strands.check(&format!("{path}.strands"))
+    }
+
+    fn check_profiles(&self, path: &str) -> Result<(), ValidationError> {
+        if let Some(anti_tiling) = &self.anti_tiling {
+            anti_tiling.check(&format!("{path}.anti_tiling"))?;
+        }
+        if let Some(smart) = &self.smart {
+            smart.check(&format!("{path}.smart"))?;
+        }
+        if let Some(interior) = &self.interior_mapping {
+            interior.check(&format!("{path}.interior_mapping"))?;
+        }
+        if let Some(water) = &self.water {
+            water.check(&format!("{path}.water"))?;
+        }
+        if let Some(splat) = &self.terrain_splat {
+            splat.check(&format!("{path}.terrain_splat"))?;
+        }
+        if let Some(subsurface) = &self.subsurface {
+            subsurface.check(&format!("{path}.subsurface"))?;
+        }
+        if let Some(horizon) = self.horizon_occlusion {
+            require(
+                horizon.is_finite() && (0.0..=2.0).contains(&horizon),
+                &format!("{path}.horizon_occlusion"),
+                "horizon_occlusion must be finite in 0..=2",
+            )?;
+        }
+        if let Some(clearcoat) = &self.clearcoat {
+            clearcoat.check(&format!("{path}.clearcoat"))?;
+        }
+        if let Some(anisotropy) = &self.anisotropy {
+            anisotropy.check(&format!("{path}.anisotropy"))?;
+        }
+        if let Some(sheen) = &self.sheen {
+            sheen.check(&format!("{path}.sheen"))?;
+        }
+        if let Some(stained_glass) = &self.stained_glass {
+            stained_glass.check(&format!("{path}.stained_glass"))?;
+        }
+        Ok(())
+    }
+
+    /// Whether this definition asks for Ashlar's extended surface shader
+    /// ([`AntiTiling`], [`SmartProfile`], [`InteriorMapping`], [`WaterProfile`],
+    /// [`TerrainSplat`], [`SubsurfaceProfile`], [`ClearcoatProfile`],
+    /// [`AnisotropyProfile`], [`SheenProfile`], [`StainedGlassProfile`],
+    /// [`Self::horizon_occlusion`] or [`Self::parallax_depth`]).
+    #[must_use]
+    pub fn uses_surface_extension(&self) -> bool {
+        self.anti_tiling.is_some()
+            || self.smart.is_some()
+            || self.interior_mapping.is_some()
+            || self.water.is_some()
+            || self.terrain_splat.is_some()
+            || self.subsurface.is_some()
+            || self.clearcoat.is_some()
+            || self.anisotropy.is_some()
+            || self.sheen.is_some()
+            || self.stained_glass.is_some()
+            || self.horizon_occlusion.is_some()
+            || self.parallax_depth > 0.0
     }
 
     /// Resource keys for preflight loading; no filesystem assumptions in the domain.
@@ -1109,6 +1693,22 @@ impl MaterialLibrary {
         for (id, material) in &self.materials {
             name(id, "materials")?;
             material.check(&format!("materials[{id}]"))?;
+            if let Some(splat) = &material.terrain_splat {
+                for (index, layer) in splat.layers.iter().enumerate() {
+                    let layer_path = format!("materials[{id}].terrain_splat.layers[{index}]");
+                    let Some(target) = self.materials.get(layer) else {
+                        return Err(ValidationError {
+                            path: layer_path,
+                            reason: format!("missing splat layer material definition {layer:?}"),
+                        });
+                    };
+                    require(
+                        target.terrain_splat.is_none(),
+                        &layer_path,
+                        "a terrain_splat layer must not itself declare terrain_splat",
+                    )?;
+                }
+            }
         }
         for (path, binding) in building.bound_slots() {
             let Some(definition) = self.materials.get(&binding.material) else {
@@ -1129,5 +1729,218 @@ impl MaterialLibrary {
             )?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smart_profile_interior_mapping_and_water_validate_ranges() {
+        let mut def = MaterialDefinition {
+            smart: Some(SmartProfile {
+                edge_wear: 0.35,
+                cavity_grime: 0.45,
+                moss: 0.25,
+                rising_damp: 0.3,
+                tint_variation: 0.12,
+                micro_detail: 0.32,
+            }),
+            interior_mapping: Some(InteriorMapping::default()),
+            water: Some(WaterProfile::default()),
+            ..MaterialDefinition::default()
+        };
+        assert!(def.uses_surface_extension());
+        assert!(def.check("materials[glass]").is_ok());
+
+        def.smart = Some(SmartProfile {
+            micro_detail: 1.4,
+            ..SmartProfile::default()
+        });
+        assert!(def.check("materials[glass]").is_err());
+
+        def.smart = None;
+        def.interior_mapping = Some(InteriorMapping {
+            room_size: [3.6, 0.0, 4.0],
+            ..InteriorMapping::default()
+        });
+        assert!(def.check("materials[glass]").is_err());
+
+        def.interior_mapping = None;
+        def.water = Some(WaterProfile {
+            clarity: 0.0,
+            ..WaterProfile::default()
+        });
+        assert!(def.check("materials[water]").is_err());
+
+        def.water = Some(WaterProfile {
+            flow_direction: [0.0, 0.0],
+            ..WaterProfile::default()
+        });
+        assert!(def.check("materials[water]").is_err());
+
+        def.water = None;
+        def.parallax_depth = 0.024;
+        assert!(def.uses_surface_extension());
+        assert!(def.check("materials[cobble]").is_ok());
+        def.parallax_depth = 0.12;
+        assert!(def.check("materials[cobble]").is_err());
+
+        def.parallax_depth = 0.0;
+        def.terrain_splat = Some(TerrainSplat {
+            layers: [
+                "terrain:turf".into(),
+                "terrain:rock".into(),
+                "terrain:scree".into(),
+                "terrain:road".into(),
+            ],
+            height_sharpness: 0.78,
+            triplanar_rock: true,
+        });
+        assert!(def.uses_surface_extension());
+        assert!(def.check("materials[terrain]").is_ok());
+    }
+
+    #[test]
+    fn terrain_splat_validates_layer_references_and_rejects_recursion() {
+        struct NoSlots;
+        impl BoundSlots for NoSlots {
+            fn bound_slots(&self) -> impl Iterator<Item = (String, &Binding)> {
+                std::iter::empty()
+            }
+        }
+        let def = MaterialDefinition {
+            terrain_splat: Some(TerrainSplat {
+                layers: [
+                    "terrain:turf".into(),
+                    "terrain:rock".into(),
+                    "terrain:scree".into(),
+                    "terrain:road".into(),
+                ],
+                height_sharpness: 0.78,
+                triplanar_rock: true,
+            }),
+            ..MaterialDefinition::default()
+        };
+        let mut lib = MaterialLibrary::default();
+        lib.materials.insert("terrain:splat".into(), def.clone());
+        // Fails until all four referenced layer definitions exist in the library.
+        assert!(lib.check_for(&NoSlots).is_err());
+        for layer in [
+            "terrain:turf",
+            "terrain:rock",
+            "terrain:scree",
+            "terrain:road",
+        ] {
+            lib.materials
+                .insert(layer.into(), MaterialDefinition::default());
+        }
+        assert!(lib.check_for(&NoSlots).is_ok());
+        // Reject recursive splat-in-splat cycles.
+        lib.materials
+            .get_mut("terrain:road")
+            .expect("road")
+            .terrain_splat = def.terrain_splat;
+        assert!(lib.check_for(&NoSlots).is_err());
+    }
+
+    #[test]
+    fn subsurface_and_horizon_occlusion_validate_bounds_and_activate_extension() {
+        let mut def = MaterialDefinition {
+            subsurface: Some(SubsurfaceProfile {
+                color: [1.15, 0.92, 0.34],
+                strength: 0.48,
+                distortion: 0.36,
+                power: 4.5,
+            }),
+            horizon_occlusion: Some(1.25),
+            ..MaterialDefinition::default()
+        };
+        assert!(def.uses_surface_extension());
+        assert!(def.check("materials[leaf]").is_ok());
+
+        def.subsurface = Some(SubsurfaceProfile {
+            power: 0.5,
+            ..SubsurfaceProfile::default()
+        });
+        assert!(def.check("materials[leaf]").is_err());
+
+        def.subsurface = Some(SubsurfaceProfile {
+            color: [2.5, 1.0, 1.0],
+            ..SubsurfaceProfile::default()
+        });
+        assert!(def.check("materials[leaf]").is_err());
+
+        def.subsurface = None;
+        def.horizon_occlusion = Some(2.4);
+        assert!(def.check("materials[leaf]").is_err());
+    }
+
+    #[test]
+    fn multi_lobe_profiles_validate_bounds_and_activate_extension() {
+        let base = MaterialDefinition::default();
+        assert!(!base.uses_surface_extension());
+
+        for def in [
+            MaterialDefinition {
+                clearcoat: Some(ClearcoatProfile::default()),
+                ..MaterialDefinition::default()
+            },
+            MaterialDefinition {
+                anisotropy: Some(AnisotropyProfile {
+                    strength: -0.7,
+                    rotation: 0.45,
+                }),
+                ..MaterialDefinition::default()
+            },
+            MaterialDefinition {
+                sheen: Some(SheenProfile::default()),
+                ..MaterialDefinition::default()
+            },
+            MaterialDefinition {
+                stained_glass: Some(StainedGlassProfile::default()),
+                ..MaterialDefinition::default()
+            },
+        ] {
+            assert!(def.uses_surface_extension());
+            assert!(def.check("materials[hero]").is_ok());
+        }
+
+        let bad_cc = MaterialDefinition {
+            clearcoat: Some(ClearcoatProfile {
+                strength: 0.8,
+                roughness: 0.01,
+            }),
+            ..MaterialDefinition::default()
+        };
+        assert!(bad_cc.check("materials[cc]").is_err());
+
+        let bad_aniso = MaterialDefinition {
+            anisotropy: Some(AnisotropyProfile {
+                strength: 1.4,
+                rotation: 0.0,
+            }),
+            ..MaterialDefinition::default()
+        };
+        assert!(bad_aniso.check("materials[aniso]").is_err());
+
+        let bad_sheen = MaterialDefinition {
+            sheen: Some(SheenProfile {
+                color: [2.5, 0.5, 0.5],
+                roughness: 0.4,
+            }),
+            ..MaterialDefinition::default()
+        };
+        assert!(bad_sheen.check("materials[sheen]").is_err());
+
+        let bad_glass = MaterialDefinition {
+            stained_glass: Some(StainedGlassProfile {
+                ior: 0.8,
+                ..StainedGlassProfile::default()
+            }),
+            ..MaterialDefinition::default()
+        };
+        assert!(bad_glass.check("materials[glass]").is_err());
     }
 }

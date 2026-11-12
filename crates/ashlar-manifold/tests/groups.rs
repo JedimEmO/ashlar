@@ -1,16 +1,12 @@
-//! Group meshing: unions of placed solids, damage cuts and per-operand provenance.
+//! Group meshing: unions of placed solids and per-operand provenance.
 
 use ashlar::{
-    FaceOrigin, FaceSource, Geometry, GeometryMesher, GroupMesh, MeshError, PlacedCut,
-    PlacedGeometry, Pose, TriangleMesh,
+    FaceOrigin, Geometry, GeometryMesher, GroupMesh, MeshError, PlacedGeometry, Pose, TriangleMesh,
 };
 use ashlar_manifold::ManifoldMesher;
 use glam::DVec3;
 
-fn mesh_group(
-    solids: &[(&Geometry, Pose)],
-    cuts: &[(&Geometry, Pose)],
-) -> Result<GroupMesh, MeshError> {
+fn mesh_group(solids: &[(&Geometry, Pose)]) -> Result<GroupMesh, MeshError> {
     let solids: Vec<PlacedGeometry<'_>> = solids
         .iter()
         .map(|(geometry, pose)| PlacedGeometry {
@@ -18,15 +14,7 @@ fn mesh_group(
             pose: *pose,
         })
         .collect();
-    let cuts: Vec<PlacedCut<'_>> = cuts
-        .iter()
-        .map(|(geometry, pose)| PlacedCut {
-            geometry,
-            pose: *pose,
-            collapse: false,
-        })
-        .collect();
-    ManifoldMesher::default().mesh_group(&solids, &cuts)
+    ManifoldMesher::default().mesh_group(&solids)
 }
 
 fn volume(mesh: &TriangleMesh) -> f64 {
@@ -50,11 +38,8 @@ fn centroid(triangle: [DVec3; 3]) -> DVec3 {
 #[test]
 fn cubes_face_to_face_union_without_an_internal_wall() {
     let cube = Geometry::cuboid([1.0; 3]);
-    let group = mesh_group(
-        &[(&cube, Pose::default()), (&cube, Pose::at([1.0, 0.0, 0.0]))],
-        &[],
-    )
-    .expect("a union of two cubes");
+    let group = mesh_group(&[(&cube, Pose::default()), (&cube, Pose::at([1.0, 0.0, 0.0]))])
+        .expect("a union of two cubes");
     assert!(
         (volume(&group.mesh) - 2.0).abs() < 1e-9,
         "{}",
@@ -76,11 +61,8 @@ fn cubes_face_to_face_union_without_an_internal_wall() {
 #[test]
 fn every_face_names_the_operand_it_came_from() {
     let cube = Geometry::cuboid([1.0; 3]);
-    let group = mesh_group(
-        &[(&cube, Pose::default()), (&cube, Pose::at([1.0, 0.0, 0.0]))],
-        &[],
-    )
-    .expect("a union of two cubes");
+    let group = mesh_group(&[(&cube, Pose::default()), (&cube, Pose::at([1.0, 0.0, 0.0]))])
+        .expect("a union of two cubes");
     let mut seen = [false; 2];
     for (face, triangle) in group.mesh.triangles().enumerate() {
         let x = centroid(triangle).x;
@@ -100,11 +82,8 @@ fn every_face_names_the_operand_it_came_from() {
 fn a_shared_parts_cutters_are_reported_per_operand() {
     let part = Geometry::cuboid([4.0, 3.0, 0.3])
         .subtract(Geometry::cuboid([1.0, 2.0, 0.5]).placed(Pose::at([1.5, 0.0, -0.1])));
-    let group = mesh_group(
-        &[(&part, Pose::default()), (&part, Pose::at([4.0, 0.0, 0.0]))],
-        &[],
-    )
-    .expect("a union of two shared parts");
+    let group = mesh_group(&[(&part, Pose::default()), (&part, Pose::at([4.0, 0.0, 0.0]))])
+        .expect("a union of two shared parts");
     for operand in 0..2u32 {
         let mut total = 0.0;
         for (face, triangle) in group.mesh.triangles().enumerate() {
@@ -128,13 +107,10 @@ fn a_shared_parts_cutters_are_reported_per_operand() {
 #[test]
 fn a_gap_is_two_components_and_not_an_error() {
     let cube = Geometry::cuboid([1.0; 3]);
-    let group = mesh_group(
-        &[
-            (&cube, Pose::default()),
-            (&cube, Pose::at([1.0 + 1e-6, 0.0, 0.0])),
-        ],
-        &[],
-    )
+    let group = mesh_group(&[
+        (&cube, Pose::default()),
+        (&cube, Pose::at([1.0 + 1e-6, 0.0, 0.0])),
+    ])
     .expect("a gap is not an error");
     assert!(
         (volume(&group.mesh) - 2.0).abs() < 1e-6,
@@ -144,76 +120,10 @@ fn a_gap_is_two_components_and_not_an_error() {
 }
 
 #[test]
-fn a_cut_exposes_damage_faces_that_belong_to_no_operand() {
-    let cube = Geometry::cuboid([1.0; 3]);
-    let cut = Geometry::cuboid([0.5, 0.5, 0.5]);
-    let group = mesh_group(
-        &[(&cube, Pose::default()), (&cube, Pose::at([1.0, 0.0, 0.0]))],
-        &[(&cut, Pose::at([0.75, 0.25, -0.25]))],
-    )
-    .expect("a cut union");
-    assert!(
-        (volume(&group.mesh) - (2.0 - 0.0625)).abs() < 1e-9,
-        "{}",
-        volume(&group.mesh)
-    );
-    let mut damage = 0;
-    for (face, _) in group.mesh.triangles().enumerate() {
-        let source = group.mesh.sources[face];
-        if source.origin == FaceOrigin::Damage(0) {
-            damage += 1;
-            assert_eq!(source.operand, FaceSource::NO_OPERAND);
-        } else {
-            assert!(source.operand == 0 || source.operand == 1, "{source:?}");
-        }
-    }
-    assert!(damage > 0, "the cut exposes faces");
-}
-
-#[test]
-fn cuts_apply_in_order_and_are_numbered_by_position() {
-    let cube = Geometry::cuboid([1.0; 3]);
-    let first = Geometry::cuboid([0.2, 0.2, 0.4]);
-    let second = Geometry::cuboid([0.2, 0.2, 0.4]);
-    let group = mesh_group(
-        &[(&cube, Pose::default()), (&cube, Pose::at([1.0, 0.0, 0.0]))],
-        &[
-            (&first, Pose::at([0.2, 0.2, -0.1])),
-            (&second, Pose::at([1.5, 0.5, -0.1])),
-        ],
-    )
-    .expect("two disjoint cuts");
-    let bounds = [
-        (DVec3::new(0.2, 0.2, -0.1), DVec3::new(0.4, 0.4, 0.3)),
-        (DVec3::new(1.5, 0.5, -0.1), DVec3::new(1.7, 0.7, 0.3)),
-    ];
-    let mut seen = [false; 2];
-    for (face, triangle) in group.mesh.triangles().enumerate() {
-        let FaceOrigin::Damage(index) = group.mesh.sources[face].origin else {
-            continue;
-        };
-        let index = index as usize;
-        seen[index] = true;
-        let (min, max) = bounds[index];
-        for point in triangle {
-            assert!(
-                point.cmpge(min - DVec3::splat(1e-6)).all()
-                    && point.cmple(max + DVec3::splat(1e-6)).all(),
-                "damage {index} face at {point} escapes {min}..{max}"
-            );
-        }
-    }
-    assert_eq!(seen, [true, true]);
-}
-
-#[test]
 fn normals_are_unit_and_faceted_on_a_box() {
     let cube = Geometry::cuboid([1.0; 3]);
-    let group = mesh_group(
-        &[(&cube, Pose::default()), (&cube, Pose::at([1.0, 0.0, 0.0]))],
-        &[],
-    )
-    .expect("a union of two cubes");
+    let group = mesh_group(&[(&cube, Pose::default()), (&cube, Pose::at([1.0, 0.0, 0.0]))])
+        .expect("a union of two cubes");
     for normal in &group.mesh.normals {
         assert!((normal.length() - 1.0).abs() < 1e-9, "{normal}");
         assert!(
@@ -235,7 +145,7 @@ fn normals_are_unit_and_faceted_on_a_box() {
 #[test]
 fn a_cylinder_in_a_group_is_smooth_around_and_creased_at_the_caps() {
     let cylinder = Geometry::cylinder(1.0, 2.0, 32);
-    let group = mesh_group(&[(&cylinder, Pose::default())], &[]).expect("one cylinder");
+    let group = mesh_group(&[(&cylinder, Pose::default())]).expect("one cylinder");
     for (position, normal) in group.mesh.positions.iter().zip(&group.mesh.normals) {
         if (normal - DVec3::Y).length() < 1e-6 || (normal + DVec3::Y).length() < 1e-6 {
             continue;
@@ -249,7 +159,7 @@ fn a_cylinder_in_a_group_is_smooth_around_and_creased_at_the_caps() {
 
 #[test]
 fn an_empty_group_is_an_empty_mesh() {
-    let group = mesh_group(&[], &[]).expect("an empty group");
+    let group = mesh_group(&[]).expect("an empty group");
     assert_eq!(group.mesh.triangle_count(), 0);
 }
 
@@ -257,7 +167,7 @@ fn an_empty_group_is_an_empty_mesh() {
 fn an_invalid_member_is_refused_by_path() {
     let good = Geometry::cuboid([1.0; 3]);
     let bad = Geometry::cuboid([1.0, 0.0, 1.0]);
-    let error = mesh_group(&[(&good, Pose::default()), (&bad, Pose::default())], &[])
+    let error = mesh_group(&[(&good, Pose::default()), (&bad, Pose::default())])
         .expect_err("a zero extent is refused");
     assert!(error.path.starts_with("solids[1]"), "{}", error.path);
 }
@@ -265,11 +175,8 @@ fn an_invalid_member_is_refused_by_path() {
 #[test]
 fn the_result_is_consistent_and_welded() {
     let cube = Geometry::cuboid([1.0; 3]);
-    let group = mesh_group(
-        &[(&cube, Pose::default()), (&cube, Pose::at([1.0, 0.0, 0.0]))],
-        &[],
-    )
-    .expect("a union of two cubes");
+    let group = mesh_group(&[(&cube, Pose::default()), (&cube, Pose::at([1.0, 0.0, 0.0]))])
+        .expect("a union of two cubes");
     assert!(group.mesh.is_consistent());
     assert!(group.mesh.positions.len() < group.mesh.triangle_count() * 3);
 }

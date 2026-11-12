@@ -13,8 +13,15 @@ readme = "README.md"
 keywords = ["procedural", "grass", "geometry", "gamedev", "graphics"]
 categories = ["game-development", "graphics"]
 
+[features]
+# Zstandard compression for the `.strands` v2 writer. Off by default so runtime
+# and WebAssembly builds never compile the C encoder; `ruzstd` handles decoding
+# in pure Rust unconditionally.
+zstd = ["dep:zstd"]
+
 [dependencies]
 glam.workspace = true
+ruzstd.workspace = true
 thiserror.workspace = true
 # `StrandProfile` is a field of a `StrandLayer`, which is part of a material
 # graph and so part of a RON file. The type belongs here, beside the geometry
@@ -22,6 +29,7 @@ thiserror.workspace = true
 # putting it on the right side of the split. It costs a game nothing: `ashlar`,
 # which every game already links, pulls the same crate for its own libraries.
 serde.workspace = true
+zstd = { workspace = true, optional = true }
 
 [lints]
 workspace = true

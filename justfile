@@ -43,6 +43,12 @@ deny:
 # without `zstd` and writes supercompressed files with it.
 [doc('Check and document each configuration a game compiles, one at a time.')]
 configs:
+    cargo check -p ashlar --all-targets
+    cargo check -p ashlar-surface --all-targets
+    cargo check -p ashlar-strands --all-targets
+    cargo check -p ashlar-organic --all-targets
+    cargo check -p ashlar-terrain --all-targets
+    cargo check -p ashlar-world --all-targets
     cargo check -p ashlar-bevy --all-targets
     cargo check -p ashlar-bevy --features strands --all-targets
     cargo check -p ashlar-material --all-targets
@@ -50,6 +56,12 @@ configs:
     cargo check -p integration-game --all-targets
     cargo check -p ashlar-impostor --all-targets
     cargo check -p ashlar-impostor --features zstd --all-targets
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p ashlar
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p ashlar-surface
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p ashlar-strands
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p ashlar-organic
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p ashlar-terrain
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p ashlar-world
     RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p ashlar-bevy
     RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p ashlar-bevy --features strands
     RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p ashlar-material

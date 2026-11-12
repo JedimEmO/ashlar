@@ -1,0 +1,26 @@
+[package]
+name = "ashlar-world"
+description = "Declarative multi-chunk world authoring, cross-chunk terrain stitching, biome scatter and streaming manifests. No Bevy or IO."
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/ashlar-world"
+readme = "README.md"
+keywords = ["procedural", "world", "terrain", "streaming", "gamedev"]
+categories = ["game-development", "graphics"]
+
+[dependencies]
+ashlar.workspace = true
+ashlar-organic.workspace = true
+ashlar-terrain.workspace = true
+glam.workspace = true
+ron.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

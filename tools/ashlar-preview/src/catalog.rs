@@ -5,11 +5,14 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use ashlar::{Building, MaterialLibrary};
+use ashlar::{Building, GeometryMesher, MaterialLibrary, MeshedBuilding};
 use ashlar_bevy as materials;
 use ashlar_material::MaterialGraphLibrary;
 
-type Builder = Box<dyn Fn() -> Result<Building> + Send + Sync>;
+enum SceneGeometry {
+    Recipe(Box<dyn Fn() -> Result<Building> + Send + Sync>),
+    Meshed(Box<dyn Fn() -> Result<MeshedBuilding> + Send + Sync>),
+}
 
 /// Where a scene's material or graph library comes from.
 #[derive(Clone)]
@@ -30,7 +33,7 @@ pub struct Scene {
     display: String,
     library: Option<Source<MaterialLibrary>>,
     graphs: Option<Source<MaterialGraphLibrary>>,
-    build: Builder,
+    geometry: SceneGeometry,
 }
 
 impl Scene {
@@ -48,7 +51,24 @@ impl Scene {
             name,
             library: None,
             graphs: None,
-            build: Box::new(build),
+            geometry: SceneGeometry::Recipe(Box::new(build)),
+        }
+    }
+
+    /// A scene whose triangle meshes are produced directly (such as procedural
+    /// [`ashlar::prop::Prop`] rocks, trees and terrain chunks, or mixed
+    /// architecture + terrain dioramas).
+    pub fn meshed<F>(name: impl Into<String>, build: F) -> Self
+    where
+        F: Fn() -> Result<MeshedBuilding> + Send + Sync + 'static,
+    {
+        let name = name.into();
+        Self {
+            display: name.clone(),
+            name,
+            library: None,
+            graphs: None,
+            geometry: SceneGeometry::Meshed(Box::new(build)),
         }
     }
 
@@ -174,8 +194,31 @@ impl Scene {
     }
 
     /// Produce the building.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error from the scene's builder.
     pub fn build(&self) -> Result<Building> {
-        (self.build)()
+        match &self.geometry {
+            SceneGeometry::Recipe(build) => build(),
+            SceneGeometry::Meshed(build) => Ok(build()?.building),
+        }
+    }
+
+    /// Produce the scene's [`MeshedBuilding`], meshing solid recipes with
+    /// `mesher` or returning pre-meshed prop/terrain assemblies directly.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any recipe, prop or CSG meshing error.
+    pub fn build_meshed(&self, mesher: &impl GeometryMesher) -> Result<MeshedBuilding> {
+        match &self.geometry {
+            SceneGeometry::Recipe(build) => {
+                let building = build()?;
+                Ok(ashlar_manifold::mesh_building(&building, mesher)?)
+            }
+            SceneGeometry::Meshed(build) => build(),
+        }
     }
 }
 

@@ -8,9 +8,9 @@
 use std::collections::BTreeMap;
 
 use ashlar::{
-    BakedBuilding, BakedLevel, Binding, Building, DamageLog, Element, ElementMesh, FaceOrigin,
-    FaceSource, Geometry, GroupBatch, Instance, LodCell, MergeGroup, MergedGroup, MeshedBuilding,
-    Operand, Part, PieceOrigin, Pose, Side, TriangleMesh,
+    BakedBuilding, BakedLevel, Binding, Building, Element, ElementMesh, FaceOrigin, FaceSource,
+    Geometry, GroupBatch, Instance, LodCell, MergeGroup, MergedGroup, MeshedBuilding, Operand,
+    Part, PieceOrigin, Pose, Side, TriangleMesh,
 };
 use glam::{DQuat, DVec3};
 
@@ -55,6 +55,7 @@ fn tile_meshes() -> Vec<ElementMesh> {
         material_slot: slot.into(),
         is_cut,
         side,
+        zone: ashlar::ZoneId::Exterior,
         mesh,
     };
     vec![
@@ -96,7 +97,6 @@ fn meshed(building: Building) -> MeshedBuilding {
         part_colliders: BTreeMap::new(),
         part_portals: BTreeMap::new(),
         groups: Vec::new(),
-        damage: DamageLog::default(),
     }
 }
 
@@ -137,7 +137,6 @@ fn every_triangle_is_the_placed_input_triangle_and_none_is_lost() {
     let group = &groups[0];
     assert_eq!(group.id, "cell:whole");
     assert_eq!(group.storey, None);
-    assert!(group.collider.is_none());
 
     let input: usize = meshed.pieces().map(|p| p.mesh.triangle_count()).sum();
     let output: usize = group.batches.iter().map(|b| b.mesh.triangle_count()).sum();
@@ -235,7 +234,7 @@ fn pieces_land_in_the_cell_of_their_centre_negative_coordinates_included() {
 #[test]
 fn operands_and_faces_name_the_instance_and_element_they_came_from() {
     let mut meshed = meshed(street());
-    // A merge group over two placed elements, with a face a hit exposed.
+    // A merge group over two placed elements.
     let mut batch = soup(
         &[
             FaceSource {
@@ -243,10 +242,6 @@ fn operands_and_faces_name_the_instance_and_element_they_came_from() {
                 origin: FaceOrigin::Cutter(4),
             },
             FaceSource::BODY,
-            FaceSource {
-                operand: FaceSource::NO_OPERAND,
-                origin: FaceOrigin::Damage(0),
-            },
         ],
         0.3,
     );
@@ -267,10 +262,10 @@ fn operands_and_faces_name_the_instance_and_element_they_came_from() {
         batches: vec![GroupBatch {
             binding: Binding::new("t:plaster"),
             side: Side::Exterior,
+            zone: ashlar::ZoneId::Exterior,
             mesh: batch,
         }],
         bounds: None,
-        collider: None,
     });
     let groups = meshed.concatenated(LodCell::Whole).unwrap();
     let group = &groups[0];
@@ -310,25 +305,19 @@ fn operands_and_faces_name_the_instance_and_element_they_came_from() {
         for (face, source) in piece.mesh.sources.iter().enumerate() {
             let landed = batch.mesh.sources[*start + face];
             assert_eq!(landed.origin, source.origin, "the origin is carried");
-            let named = match piece.origin {
+            let (instance, element) = match piece.origin {
                 PieceOrigin::Element {
                     instance, element, ..
-                } => Some((instance.to_owned(), element.to_owned())),
+                } => (instance.to_owned(), element.to_owned()),
                 PieceOrigin::Group { group: id, .. } => {
                     let members = &meshed.groups.iter().find(|g| g.id == id).unwrap().operands;
-                    members
-                        .get(source.operand as usize)
-                        .map(|o| (o.instance.clone(), o.element.clone()))
+                    let o = &members[source.operand as usize];
+                    (o.instance.clone(), o.element.clone())
                 }
                 _ => unreachable!(),
             };
-            match named {
-                Some((instance, element)) => {
-                    let operand = &group.operands[landed.operand as usize];
-                    assert_eq!((&operand.instance, &operand.element), (&instance, &element));
-                }
-                None => assert_eq!(landed.operand, FaceSource::NO_OPERAND),
-            }
+            let operand = &group.operands[landed.operand as usize];
+            assert_eq!((&operand.instance, &operand.element), (&instance, &element));
             assert_eq!(landed.is_cut(), source.is_cut(), "a cut face stays cut");
         }
         *start += piece.mesh.triangle_count();
@@ -373,6 +362,7 @@ fn empty_pieces_are_skipped_and_an_empty_level_joins_to_nothing() {
         material_slot: "trim".into(),
         is_cut: false,
         side: Side::Interior,
+        zone: ashlar::ZoneId::Exterior,
         mesh: TriangleMesh::default(),
     });
     let groups = meshed.concatenated(LodCell::Whole).unwrap();

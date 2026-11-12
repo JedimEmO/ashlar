@@ -11,6 +11,7 @@ use std::{collections::BTreeMap, num::NonZeroUsize};
 
 use ashlar::{MaterialDefinition, ParamValue, Surface};
 use ashlar_bevy::{
+    anti_tiling::{AntiTilingMaterial, ashlar_surface, ashlar_surface_for},
     prelude::MaterialLibraryAsset,
     runtime_bake::{BakeCache, BakeContext, BakeKey, Baker, GraphTextures, create_graph_material},
 };
@@ -101,7 +102,7 @@ pub(crate) struct Gallery {
     /// What the specimens are wearing.
     pub state: BakeState,
     /// The one material every specimen wears.
-    material: Handle<StandardMaterial>,
+    material: Handle<AntiTilingMaterial>,
 }
 
 impl Gallery {
@@ -172,9 +173,10 @@ fn in_metres(mut mesh: Mesh, metres: Vec2) -> Mesh {
 fn stage(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
+    mut surface_materials: ResMut<Assets<AntiTilingMaterial>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
-    let material = materials.add(StandardMaterial::default());
+    let material = surface_materials.add(ashlar_surface(StandardMaterial::default(), None));
     let facing = Quat::from_rotation_y(STAGE_YAW);
     let toward = facing * Vec3::Z;
     let root = commands
@@ -214,7 +216,7 @@ fn stage(
 
 /// The handle every specimen wears.
 #[derive(Resource)]
-struct StageMaterial(Handle<StandardMaterial>);
+struct StageMaterial(Handle<AntiTilingMaterial>);
 
 /// Fill the key list once the gallery library has loaded.
 fn list(mut gallery: ResMut<Gallery>, libraries: Res<Assets<MaterialLibraryAsset>>) {
@@ -256,7 +258,7 @@ fn select(
     libraries: Res<Assets<MaterialLibraryAsset>>,
     graphs: Res<Graphs>,
     server: Res<AssetServer>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut materials: ResMut<Assets<AntiTilingMaterial>>,
     mut cache: ResMut<BakeCache>,
 ) {
     if gallery.material != stage_material.0 {
@@ -274,7 +276,8 @@ fn select(
         return;
     };
     if let Some(mut material) = materials.get_mut(&gallery.material) {
-        *material = ashlar_bevy::create_material(definition, &server);
+        let base = ashlar_bevy::create_material(definition, &server);
+        *material = ashlar_surface_for(base, definition);
     }
     // A bake of the last material is not this one's; let its images go.
     cache.clear();
@@ -336,7 +339,7 @@ fn rebake(
     server: Res<AssetServer>,
     mut cache: ResMut<BakeCache>,
     mut images: ResMut<Assets<Image>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut materials: ResMut<Assets<AntiTilingMaterial>>,
 ) {
     if gallery.state == BakeState::Baking {
         let Some(library) = libraries.get(&gallery.library) else {
@@ -369,7 +372,7 @@ fn rebake(
                 match created {
                     Ok(material) => {
                         if let Some(mut slot) = materials.get_mut(&gallery.material) {
-                            *slot = material;
+                            *slot = ashlar_surface_for(material, &dressed);
                         }
                         let millis = started.elapsed().as_secs_f32() * 1000.0;
                         tracing::info!(

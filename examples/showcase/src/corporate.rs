@@ -339,7 +339,7 @@ fn kit(id: &str) -> Result<BuildingBuilder, ValidationError> {
         ("reveal", "library:dark-recess"),
         ("metal", "library:painted-metal"),
         ("dark", "library:dark-recess"),
-        ("glass", "library:glass"),
+        ("glass", "showcase:corporate-glass"),
         ("light", "library:emissive-strip"),
         ("signal", "showcase:signal"),
         ("ink", "library:signage-ink"),

@@ -110,7 +110,7 @@ A cuboid's origin is its minimum corner, so the second bay starts where the firs
 
 ## Giving it a material
 
-`library:brick` is one of the forty surfaces in `ashlar_material::stdlib`.
+`library:brick` is one of the fifty-three surfaces in `ashlar_material::stdlib`.
 `stdlib::materials()` answers a `MaterialLibrary` with a definition for each,
 and `stdlib::graphs()` answers the graphs they are baked from.
 A definition names its graph through `Surface::Graph`, which a tool bakes into images when it registers the material.

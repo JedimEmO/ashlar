@@ -1,7 +1,7 @@
-//! The cooked building (version 2) through the game path: the same building
-//! written both ways spawns the same pieces, bands, proxies and spaces, and a
-//! cooked mesh is the full mesh quantised, with the tangents the renderer used
-//! to compute at spawn.
+//! The cooked building (version 2) through the game path: a cooked mesh is the
+//! source mesh quantised, carries its render-world `Aabb` and the tangents the
+//! renderer used to compute at spawn, and refuses a library missing any bound
+//! material.
 #![allow(
     clippy::unwrap_used,
     clippy::float_cmp,
@@ -11,11 +11,16 @@ use std::{collections::BTreeMap, path::Path};
 
 use ashlar::{
     BakedBuilding, BakedLevel, Building, Collision, Element, Geometry, Instance,
-    MaterialDefinition, MaterialLibrary, Part, Pose, Room, Surface,
+    MaterialDefinition, MaterialLibrary, Part, Pose, Room, Surface, TerrainSplat, TriangleMesh,
+    VertexData,
+    prop::{Prop, PropLevel, PropPiece},
 };
-use ashlar_bevy::baked::{
-    AshlarBuilding, AshlarCollider, AshlarFailed, AshlarPiece, AshlarPlugin, AshlarSpaces,
-    AshlarSpawned, BakedBuildingAsset,
+use ashlar_bevy::{
+    ATTRIBUTE_ASHLAR_FRAME, ATTRIBUTE_ASHLAR_SPLAT, ATTRIBUTE_ASHLAR_SURFACE,
+    baked::{
+        AshlarBuilding, AshlarColliders, AshlarFailed, AshlarPiece, AshlarPlugin, AshlarSpaces,
+        AshlarSpawned, BakedBuildingAsset,
+    },
 };
 use ashlar_manifold::{ManifoldMesher, mesh_building};
 use bevy::{
@@ -187,14 +192,9 @@ fn bevy_tangents(input: &ashlar::TangentInput<'_>) -> Result<Vec<[f32; 4]>, Stri
     }
 }
 
-fn fixture(cooked: bool) -> TempDir {
+fn fixture() -> TempDir {
     let root = TempDir::new().unwrap();
-    let baked = baked();
-    let bytes = if cooked {
-        baked.write_cooked(&bevy_tangents).unwrap()
-    } else {
-        baked.write().unwrap()
-    };
+    let bytes = baked().write_cooked(&bevy_tangents).unwrap();
     write(root.path(), "buildings/row.ashlar", &bytes);
     write(
         root.path(),
@@ -204,118 +204,79 @@ fn fixture(cooked: bool) -> TempDir {
     root
 }
 
-/// What a spawned building is, without its meshes: each piece's label, level,
-/// transform, band and material, then its proxies and spaces.
-type Seen = (
-    Vec<(String, usize, [f32; 3], [f32; 4], Option<(f32, f32)>)>,
-    Vec<(String, String, Vec<[f32; 3]>)>,
-    usize,
-    usize,
-    Vec<String>,
-);
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "compares every vertex stream and bound of a cooked building against the source"
+)]
+fn a_cooked_piece_carries_its_box_and_its_mesh_is_the_source_one_quantised() {
+    let source = baked();
+    let level_zero = source.level(0).unwrap();
+    let mut references: Vec<(String, usize, Mesh)> = level_zero
+        .pieces()
+        .filter(|piece| !piece.mesh.positions.is_empty())
+        .map(|piece| {
+            let uploaded = ashlar_bevy::mesh(piece.mesh).unwrap();
+            let count = uploaded.indices().unwrap().len();
+            (piece.label(), count, uploaded)
+        })
+        .collect();
+    references.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
 
-fn spawned(cooked: bool) -> (App, Entity, Seen) {
-    let root = fixture(cooked);
-    let mut app = app(root.path());
+    let root = fixture();
+    let mut cooked_app = app(root.path());
     let one = spawn(
-        &mut app,
+        &mut cooked_app,
         "buildings/row.ashlar",
         "materials/library.materials.ron",
     );
-    settle(&mut app, &[one]);
-    assert!(
-        !app.world().entity(one).contains::<AshlarFailed>(),
-        "{:?}",
-        app.world().entity(one).get::<AshlarFailed>()
-    );
-    let world = app.world_mut();
-    let mut pieces: Vec<_> = world
-        .query::<(
-            &AshlarPiece,
-            &Transform,
-            &VisibilityRange,
-            &MeshMaterial3d<StandardMaterial>,
-        )>()
+    settle(&mut cooked_app, &[one]);
+    assert!(!cooked_app.world().entity(one).contains::<AshlarFailed>());
+
+    let world = cooked_app.world_mut();
+    let mut cooked: Vec<(String, usize, Handle<Mesh>, Option<Aabb>)> = world
+        .query::<(&AshlarPiece, &Mesh3d, Option<&Aabb>, &VisibilityRange)>()
         .iter(world)
-        .map(|(piece, transform, range, _)| {
-            (
-                piece.label.clone(),
-                piece.level,
-                transform.translation.to_array(),
-                transform.rotation.to_array(),
-                Some((range.start_margin.end, range.end_margin.start)),
-            )
-        })
+        .map(|(p, m, a, _)| (p.label.clone(), p.level, m.0.clone(), a.copied()))
         .collect();
-    pieces.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    let mut proxies: Vec<_> = world
-        .query::<&AshlarCollider>()
-        .iter(world)
-        .map(|c| {
-            (
-                c.instance.clone(),
-                c.element.clone(),
-                c.vertices.iter().map(Vec3::to_array).collect(),
-            )
-        })
-        .collect();
-    proxies.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    assert_eq!(cooked.len(), references.len());
+
+    let colliders = world.get::<AshlarColliders>(one).unwrap();
+    assert_eq!(colliders.parts.len(), 2);
     let spaces = world.get::<AshlarSpaces>(one).unwrap();
-    let rooms = spaces.rooms.len();
-    let portals = spaces.portals.len();
-    let ids = spaces.rooms.iter().map(|r| r.id.clone()).collect();
-    let seen = (pieces, proxies, rooms, portals, ids);
-    // Keep the temp directory alive until the app is done by leaking it into
-    // the app's lifetime: the files are read already, so drop it here.
-    drop(root);
-    (app, one, seen)
-}
+    assert_eq!(spaces.rooms.len(), 1);
+    assert_eq!(spaces.portals.len(), 2);
 
-#[test]
-fn a_cooked_building_spawns_what_the_full_one_does() {
-    let (_, _, full) = spawned(false);
-    let (_, _, cooked) = spawned(true);
-    assert_eq!(full.0.len(), cooked.0.len(), "the same number of pieces");
-    assert_eq!(full.0, cooked.0, "the same labels, levels, poses and bands");
-    assert_eq!(full.1, cooked.1, "the same collision proxies");
-    assert_eq!((full.2, full.3, full.4), (cooked.2, cooked.3, cooked.4));
-    assert!(
-        !cooked.1.is_empty() && cooked.3 > 0,
-        "there is something to compare"
-    );
-}
+    let asset_handle = &world.get::<AshlarBuilding>(one).unwrap().building;
+    let asset = world
+        .resource::<Assets<BakedBuildingAsset>>()
+        .get(asset_handle)
+        .unwrap();
+    assert!(!asset.mesh_handles().is_empty());
+    assert_eq!(asset.mesh_handles().len(), asset.mesh_bounds().len());
 
-#[test]
-fn a_cooked_piece_carries_its_box_and_its_mesh_is_the_full_one_quantised() {
-    let (mut full_app, _, _) = spawned(false);
-    let (mut cooked_app, _, _) = spawned(true);
-    let collect = |app: &mut App| {
-        let world = app.world_mut();
-        let mut out: Vec<(String, usize, Handle<Mesh>, Option<Aabb>)> = world
-            .query::<(&AshlarPiece, &Mesh3d, Option<&Aabb>)>()
-            .iter(world)
-            .map(|(p, m, a)| (p.label.clone(), p.level, m.0.clone(), a.copied()))
-            .collect();
-        out.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
-        out
+    let oct_decode = |e: [i16; 2]| -> [f32; 3] {
+        let mut x = (f32::from(e[0]) / 32767.0).clamp(-1.0, 1.0);
+        let mut y = (f32::from(e[1]) / 32767.0).clamp(-1.0, 1.0);
+        let z = 1.0 - x.abs() - y.abs();
+        if z < 0.0 {
+            let (ox, oy) = (x, y);
+            x = (1.0 - oy.abs()) * if ox >= 0.0 { 1.0 } else { -1.0 };
+            y = (1.0 - ox.abs()) * if oy >= 0.0 { 1.0 } else { -1.0 };
+        }
+        Vec3::new(x, y, z).normalize_or_zero().to_array()
     };
-    let full = collect(&mut full_app);
-    let cooked = collect(&mut cooked_app);
-    assert_eq!(full.len(), cooked.len());
-    for ((label, _, full_mesh, full_box), (_, _, cooked_mesh, cooked_box)) in
-        full.iter().zip(&cooked)
+
+    let meshes = world.resource::<Assets<Mesh>>();
+    cooked.sort_by(|a, b| {
+        let len_a = meshes.get(&a.2).unwrap().indices().unwrap().len();
+        let len_b = meshes.get(&b.2).unwrap().indices().unwrap().len();
+        (&a.0, len_a).cmp(&(&b.0, len_b))
+    });
+    for ((label, _, full_mesh), (_, _, cooked_handle, cooked_box)) in references.iter().zip(&cooked)
     {
-        let full_mesh = full_app
-            .world()
-            .resource::<Assets<Mesh>>()
-            .get(full_mesh)
-            .unwrap();
-        let cooked_mesh = cooked_app
-            .world()
-            .resource::<Assets<Mesh>>()
-            .get(cooked_mesh)
-            .unwrap();
-        assert!(full_box.is_none(), "the full path leaves the box to Bevy");
+        let cooked_mesh = meshes.get(cooked_handle).unwrap();
+        assert_eq!(cooked_mesh.get_vertex_size(), 32, "{label}: 32B stride");
         let cooked_box = cooked_box.expect("a cooked piece carries its box");
         let positions = |m: &Mesh| {
             m.attribute(Mesh::ATTRIBUTE_POSITION)
@@ -339,24 +300,37 @@ fn a_cooked_piece_carries_its_box_and_its_mesh_is_the_full_one_quantised() {
             bevy::mesh::VertexAttributeValues::Float32x4(v) => v.clone(),
             other => panic!("{other:?}"),
         };
+        let frames = match cooked_mesh.attribute(ATTRIBUTE_ASHLAR_FRAME).unwrap() {
+            bevy::mesh::VertexAttributeValues::Snorm16x4(v) => v.clone(),
+            other => panic!("{other:?}"),
+        };
+        let surfaces = match cooked_mesh.attribute(ATTRIBUTE_ASHLAR_SURFACE).unwrap() {
+            bevy::mesh::VertexAttributeValues::Unorm8x4(v) => v.clone(),
+            other => panic!("{other:?}"),
+        };
         let (fp, fn_, fu, ft) = (
             positions(full_mesh),
             normals(full_mesh),
             uvs(full_mesh),
             tangents(full_mesh),
         );
-        let (cp, cn, cu, ct) = (
-            positions(cooked_mesh),
-            normals(cooked_mesh),
-            uvs(cooked_mesh),
-            tangents(cooked_mesh),
-        );
+        let cp = positions(cooked_mesh);
+        let cu = uvs(cooked_mesh);
+        let cn: Vec<[f32; 3]> = frames.iter().map(|f| oct_decode([f[0], f[1]])).collect();
+        let ct: Vec<[f32; 4]> = frames
+            .iter()
+            .zip(&surfaces)
+            .map(|(f, s)| {
+                let t = oct_decode([f[2], f[3]]);
+                let sign = if (s[3] & 2) != 0 { -1.0 } else { 1.0 };
+                [t[0], t[1], t[2], sign]
+            })
+            .collect();
         assert_eq!(
             full_mesh.indices().unwrap().len(),
             cooked_mesh.indices().unwrap().len(),
             "{label}: the same triangles"
         );
-        // The box is the cooked positions'.
         for p in &cp {
             let p = Vec3::from(*p);
             assert!(
@@ -364,7 +338,6 @@ fn a_cooked_piece_carries_its_box_and_its_mesh_is_the_full_one_quantised() {
                     && p.cmple(Vec3::from(cooked_box.max())).all()
             );
         }
-        // Every cooked vertex is a full vertex, quantised, with its tangent.
         let extent = (Vec3::from_array(cp.iter().fold([f32::MIN; 3], |a, p| {
             [a[0].max(p[0]), a[1].max(p[1]), a[2].max(p[2])]
         })) - Vec3::from_array(cp.iter().fold([f32::MAX; 3], |a, p| {
@@ -392,9 +365,8 @@ fn a_cooked_piece_carries_its_box_and_its_mesh_is_the_full_one_quantised() {
 }
 
 #[test]
-fn a_cooked_building_is_dressed_and_checked_like_a_full_one() {
-    // A library that lacks a material the building wears is refused by name.
-    let root = fixture(true);
+fn a_cooked_building_refuses_a_library_missing_any_bound_material() {
+    let root = fixture();
     let mut poor = library();
     poor.materials.remove("test:steel");
     write(
@@ -418,26 +390,26 @@ fn a_cooked_building_is_dressed_and_checked_like_a_full_one() {
 }
 
 #[test]
-fn both_kinds_load_as_one_asset_type() {
-    let (full_app, full_root, _) = spawned(false);
-    let (cooked_app, cooked_root, _) = spawned(true);
-    let kind = |app: &App, root: Entity| {
-        let handle = &app.world().get::<AshlarBuilding>(root).unwrap().building;
-        let asset = app
-            .world()
-            .resource::<Assets<BakedBuildingAsset>>()
-            .get(handle)
-            .unwrap();
-        (
-            asset.full().is_some(),
-            asset.cooked().is_some(),
-            asset.mesh_handles().len(),
-        )
-    };
-    assert_eq!(kind(&full_app, full_root), (true, false, 0));
-    let (is_full, is_cooked, meshes) = kind(&cooked_app, cooked_root);
-    assert!(!is_full && is_cooked && meshes > 0);
-    let _ = AshlarSpawned;
+fn version_one_baked_building_bytes_are_rejected_at_runtime() {
+    let root = TempDir::new().unwrap();
+    write(
+        root.path(),
+        "buildings/legacy.ashlar",
+        &baked().write().unwrap(),
+    );
+    write(
+        root.path(),
+        "materials/library.materials.ron",
+        ron::to_string(&library()).unwrap().as_bytes(),
+    );
+    let mut app = app(root.path());
+    let legacy = spawn(
+        &mut app,
+        "buildings/legacy.ashlar",
+        "materials/library.materials.ron",
+    );
+    settle(&mut app, &[legacy]);
+    assert!(app.world().entity(legacy).contains::<AshlarFailed>());
 }
 
 /// The content step's generator is Bevy's: the same bytes of tangent for every
@@ -484,4 +456,382 @@ fn the_content_steps_tangents_are_bevys() {
         count += 1;
     }
     assert!(count > 2, "there are meshes to compare");
+}
+
+fn splatted_meadow_prop() -> Prop {
+    use ashlar::glam::DVec3;
+
+    let mut top = TriangleMesh {
+        positions: vec![
+            DVec3::new(0.0, 0.0, 0.0),
+            DVec3::new(2.0, 0.0, 0.0),
+            DVec3::new(4.0, 0.0, 0.0),
+            DVec3::new(0.0, 0.0, 2.0),
+            DVec3::new(2.0, 0.0, 2.0),
+            DVec3::new(4.0, 0.0, 2.0),
+        ],
+        normals: vec![DVec3::Y; 6],
+        uvs: vec![
+            [0.0, 0.0],
+            [2.0, 0.0],
+            [4.0, 0.0],
+            [0.0, 2.0],
+            [2.0, 2.0],
+            [4.0, 2.0],
+        ],
+        indices: vec![0, 3, 4, 0, 4, 1, 1, 4, 5, 1, 5, 2],
+        sources: vec![ashlar::FaceSource::BODY; 4],
+        ..TriangleMesh::default()
+    };
+    let expected_splats = [
+        [255_u8, 0, 0, 0],
+        [128, 0, 0, 127],
+        [0, 0, 0, 255],
+        [200, 30, 25, 0],
+        [90, 20, 15, 130],
+        [0, 15, 10, 230],
+    ];
+    top.attributes.insert(
+        "ashlar:splat".to_owned(),
+        VertexData::U32(
+            expected_splats
+                .iter()
+                .copied()
+                .map(u32::from_le_bytes)
+                .collect(),
+        ),
+    );
+    top.attributes
+        .insert("ashlar:ao_sky".to_owned(), VertexData::F32(vec![0.9; 6]));
+    top.attributes
+        .insert("ashlar:curvature".to_owned(), VertexData::F32(vec![0.5; 6]));
+
+    let skirt = TriangleMesh {
+        positions: vec![
+            DVec3::new(0.0, -1.0, 0.0),
+            DVec3::new(4.0, -1.0, 0.0),
+            DVec3::new(4.0, 0.0, 0.0),
+            DVec3::new(0.0, 0.0, 0.0),
+        ],
+        normals: vec![DVec3::NEG_Z; 4],
+        uvs: vec![[0.0, -1.0], [4.0, -1.0], [4.0, 0.0], [0.0, 0.0]],
+        indices: vec![0, 1, 2, 0, 2, 3],
+        sources: vec![ashlar::FaceSource::BODY; 2],
+        ..TriangleMesh::default()
+    };
+
+    Prop::new(
+        "test:meadow",
+        vec![PropLevel {
+            pieces: vec![
+                PropPiece {
+                    mesh: top,
+                    material: "test:valley-terrain".into(),
+                },
+                PropPiece {
+                    mesh: skirt,
+                    material: "test:steel".into(),
+                },
+            ],
+            ..PropLevel::default()
+        }],
+        Vec::new(),
+    )
+}
+
+fn splatted_library() -> MaterialLibrary {
+    let mut lib = library();
+    lib.materials
+        .insert("test:grass".to_owned(), plain([0.18, 0.42, 0.14]));
+    lib.materials
+        .insert("test:cobble".to_owned(), plain([0.42, 0.40, 0.36]));
+    lib.materials.insert(
+        "test:valley-terrain".to_owned(),
+        MaterialDefinition {
+            base_color: [1.0, 1.0, 1.0],
+            surface: Surface::Plain,
+            terrain_splat: Some(TerrainSplat {
+                layers: [
+                    "test:grass".to_owned(),
+                    "test:steel".to_owned(),
+                    "test:plaster".to_owned(),
+                    "test:cobble".to_owned(),
+                ],
+                height_sharpness: 0.8,
+                triplanar_rock: true,
+            }),
+            ..MaterialDefinition::default()
+        },
+    );
+    lib
+}
+
+#[test]
+fn a_cooked_splatted_terrain_prop_carries_its_weights_and_leaves_building_stride_at_32_bytes() {
+    let prop = splatted_meadow_prop();
+
+    let root = TempDir::new().unwrap();
+    write(
+        root.path(),
+        "buildings/row.ashlar",
+        &baked().write_cooked(&bevy_tangents).unwrap(),
+    );
+    write(
+        root.path(),
+        "props/meadow.ashlar",
+        &prop.write_cooked(&bevy_tangents).unwrap(),
+    );
+    write(
+        root.path(),
+        "materials/library.materials.ron",
+        ron::to_string(&splatted_library()).unwrap().as_bytes(),
+    );
+
+    let mut cooked_app = app(root.path());
+    let row = spawn(
+        &mut cooked_app,
+        "buildings/row.ashlar",
+        "materials/library.materials.ron",
+    );
+    let meadow = spawn(
+        &mut cooked_app,
+        "props/meadow.ashlar",
+        "materials/library.materials.ron",
+    );
+    settle(&mut cooked_app, &[row, meadow]);
+    // Run one extra update so `assemble_pending_splat_arrays` finalises the array stack.
+    cooked_app.update();
+
+    assert!(!cooked_app.world().entity(row).contains::<AshlarFailed>());
+    assert!(!cooked_app.world().entity(meadow).contains::<AshlarFailed>());
+
+    let world = cooked_app.world_mut();
+    let pieces: Vec<(String, Handle<Mesh>)> = world
+        .query::<(&AshlarPiece, &Mesh3d)>()
+        .iter(world)
+        .map(|(p, m)| (p.label.clone(), m.0.clone()))
+        .collect();
+    let meshes = world.resource::<Assets<Mesh>>();
+    let mut saw_splat_piece = false;
+    let mut non_splat_pieces = 0_usize;
+    for (label, handle) in &pieces {
+        let mesh = meshes.get(handle).unwrap();
+        if mesh.count_vertices() == 6 {
+            saw_splat_piece = true;
+            assert_eq!(mesh.get_vertex_size(), 36, "{label}: 36B splat stride");
+            let splats = match mesh.attribute(ATTRIBUTE_ASHLAR_SPLAT).unwrap() {
+                bevy::mesh::VertexAttributeValues::Unorm8x4(v) => v,
+                other => panic!("unexpected splat format: {other:?}"),
+            };
+            assert_eq!(splats.len(), 6);
+            for w in splats {
+                let sum = u16::from(w[0]) + u16::from(w[1]) + u16::from(w[2]) + u16::from(w[3]);
+                assert_eq!(sum, 255, "splat weights stay normalised: {w:?}");
+            }
+        } else {
+            non_splat_pieces += 1;
+            assert_eq!(
+                mesh.get_vertex_size(),
+                32,
+                "{label}: non-splat piece stays 32B"
+            );
+            assert!(mesh.attribute(ATTRIBUTE_ASHLAR_SPLAT).is_none());
+        }
+    }
+    assert!(saw_splat_piece, "cooked terrain top piece was spawned");
+    assert!(non_splat_pieces >= 3, "skirt + building pieces stayed 32B");
+
+    let anti_tiled = world.resource::<Assets<ashlar_bevy::anti_tiling::AntiTilingMaterial>>();
+    let splat_mats: Vec<_> = anti_tiled
+        .iter()
+        .filter(|(_, m)| m.extension.splat_base_color.is_some())
+        .collect();
+    assert_eq!(splat_mats.len(), 1);
+    for (_, mat) in anti_tiled.iter() {
+        assert!(mat.extension.pending_splat.is_none());
+    }
+    let (_, splat_mat) = splat_mats[0];
+    assert!(splat_mat.extension.splat_normal.is_some());
+    assert!(splat_mat.extension.splat_orm.is_some());
+    assert!(splat_mat.extension.splat_height.is_some());
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "cooks a two-chunk world end-to-end and steps WorldStreamOrigin across load, hysteresis, and unload bands"
+)]
+fn a_cooked_multi_chunk_world_streams_chunks_in_and_out_with_hysteresis() {
+    use ashlar_bevy::world::{
+        AshlarLoadedChunks, AshlarWorld, AshlarWorldChunk, WorldManifestAsset, WorldStreamOrigin,
+    };
+    use ashlar_organic::RockSpec;
+    use ashlar_world::{
+        BiomeScatterRule, StructurePad, WorldBiome, WorldPropArchetype, WorldSpec, WorldStructure,
+        WorldTerrainConfig, generate_world,
+    };
+
+    let root = TempDir::new().unwrap();
+    let content = ashlar_content::Content::new(root.path());
+
+    // Build a 2x2 stitched world (`chunk_size = 60 m`, centres at (0,0), (60,0), (0,60), (60,60))
+    // with load = 40 m and unload = 55 m so moving WorldStreamOrigin exercises streaming + hysteresis.
+    let mut rock_spec = RockSpec::boulder("test:boulder", 5);
+    rock_spec.material = "test:steel".into();
+
+    let world_spec = WorldSpec::new("test:kingdom", 1234, 60.0, WorldBiome::Alpine)
+        .with_rect_chunks(0..=1, 0..=1)
+        .with_stream_distances(40.0, 55.0)
+        .with_terrain_config(WorldTerrainConfig {
+            grid_resolution: [17, 17],
+            splat_material: Some("test:plaster".into()),
+            ..WorldTerrainConfig::default()
+        })
+        .with_structure(
+            WorldStructure::new("keep-0-0", "row", [4.0, -4.0], 0.0)
+                .with_pad(StructurePad::auto([5.0, 3.0], 3.0)),
+        )
+        .with_archetype(WorldPropArchetype::rock("boulder", rock_spec))
+        .with_scatter(BiomeScatterRule::new(
+            "boulders",
+            vec!["boulder".into()],
+            16.0,
+            4,
+        ));
+
+    let mut generated = generate_world(&world_spec).unwrap();
+    // Bind outer cliff skirts to a material in `library()` so featureless runtime needs no graphs.
+    for terrain_prop in generated.terrain_chunks.values_mut() {
+        for lvl in &mut terrain_prop.levels {
+            for piece in &mut lvl.pieces {
+                if piece.material != "test:plaster" {
+                    piece.material = "test:steel".into();
+                }
+            }
+        }
+    }
+
+    let mut structures = BTreeMap::new();
+    structures.insert("row".to_owned(), building());
+    let written = content
+        .write_world("worlds/kingdom", &generated, &structures, &[])
+        .unwrap();
+    assert_eq!(written.chunks_written, 4);
+    assert_eq!(written.props_written, 1);
+    assert_eq!(written.structures_written, 1);
+
+    write(
+        root.path(),
+        "materials/library.materials.ron",
+        ron::to_string(&library()).unwrap().as_bytes(),
+    );
+
+    let mut world_app = app(root.path());
+    let server = world_app.world().resource::<AssetServer>();
+    let manifest_handle: Handle<WorldManifestAsset> = server.load(&written.manifest_path);
+    let materials_handle = server.load("materials/library.materials.ron");
+
+    let origin = world_app
+        .world_mut()
+        .spawn((WorldStreamOrigin, Transform::from_xyz(0.0, 5.0, 0.0)))
+        .id();
+    let world_entity = world_app
+        .world_mut()
+        .spawn((
+            AshlarWorld::new(manifest_handle.clone(), materials_handle),
+            Transform::IDENTITY,
+        ))
+        .id();
+
+    // Wait for WorldManifestAsset + streamed [0, 0] children to settle.
+    for _ in 0..300 {
+        world_app.update();
+        let w = world_app.world();
+        let manifest_ready = w
+            .resource::<Assets<WorldManifestAsset>>()
+            .get(&manifest_handle)
+            .is_some();
+        let all_buildings_spawned = {
+            let mut q = world_app
+                .world_mut()
+                .query_filtered::<Entity, (With<AshlarBuilding>, Without<AshlarSpawned>)>();
+            let pending = q.iter(world_app.world()).count();
+            let mut q_spawned = world_app
+                .world_mut()
+                .query_filtered::<Entity, With<AshlarSpawned>>();
+            let ready = q_spawned.iter(world_app.world()).count();
+            manifest_ready && ready >= 2 && pending == 0
+        };
+        if all_buildings_spawned {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+
+    // 1. At (0, 0), ONLY chunk [0, 0] is within 40 m (`[1,0]` & `[0,1]` are 60 m away).
+    {
+        let loaded = world_app
+            .world()
+            .get::<AshlarLoadedChunks>(world_entity)
+            .unwrap();
+        assert_eq!(loaded.active.len(), 1);
+        assert!(loaded.active.contains_key(&[0, 0]));
+        let mut failed_q = world_app.world_mut().query::<&AshlarFailed>();
+        assert_eq!(failed_q.iter(world_app.world()).count(), 0);
+    }
+
+    // 2. Move origin to (30, 0): 30 m from both [0, 0] and [1, 0] (< 40 m load radius) -> both active!
+    world_app
+        .world_mut()
+        .entity_mut(origin)
+        .insert(Transform::from_xyz(30.0, 5.0, 0.0));
+    world_app.update();
+    world_app.update();
+    {
+        let loaded = world_app
+            .world()
+            .get::<AshlarLoadedChunks>(world_entity)
+            .unwrap();
+        assert_eq!(loaded.active.len(), 2);
+        assert!(loaded.active.contains_key(&[0, 0]));
+        assert!(loaded.active.contains_key(&[1, 0]));
+    }
+
+    // 3. Move origin to (48, 0): 48 m from [0, 0] (above load=40 m, below unload=55 m) -> hysteresis retains [0, 0]!
+    world_app
+        .world_mut()
+        .entity_mut(origin)
+        .insert(Transform::from_xyz(48.0, 5.0, 0.0));
+    world_app.update();
+    world_app.update();
+    {
+        let loaded = world_app
+            .world()
+            .get::<AshlarLoadedChunks>(world_entity)
+            .unwrap();
+        assert_eq!(
+            loaded.active.len(),
+            2,
+            "hysteresis must retain [0, 0] inside [40, 55] m band"
+        );
+    }
+
+    // 4. Move origin to (65, 0): 65 m > 55 m from [0, 0], 5 m from [1, 0] -> [0, 0] unloads cleanly!
+    world_app
+        .world_mut()
+        .entity_mut(origin)
+        .insert(Transform::from_xyz(65.0, 5.0, 0.0));
+    world_app.update();
+    world_app.update();
+    {
+        let loaded = world_app
+            .world()
+            .get::<AshlarLoadedChunks>(world_entity)
+            .unwrap();
+        assert_eq!(loaded.active.len(), 1);
+        assert!(loaded.active.contains_key(&[1, 0]));
+        let mut chunk_q = world_app.world_mut().query::<&AshlarWorldChunk>();
+        let coords: Vec<[i32; 2]> = chunk_q.iter(world_app.world()).map(|c| c.coords).collect();
+        assert_eq!(coords, vec![[1, 0]]);
+    }
 }

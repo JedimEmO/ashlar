@@ -122,9 +122,9 @@ pub(crate) fn manifest_text(manifest: &impl Serialize) -> Result<String, Contain
 /// A face origin whose index would collide with the two bits that store its
 /// kind: the one thing a consistent mesh can hold that the table cannot.
 pub(crate) fn origin_overflows(mesh: &TriangleMesh) -> bool {
-    mesh.sources.iter().any(|source| {
-        matches!(source.origin, FaceOrigin::Cutter(k) | FaceOrigin::Damage(k) if k & ORIGIN_KIND != 0)
-    })
+    mesh.sources
+        .iter()
+        .any(|source| matches!(source.origin, FaceOrigin::Cutter(k) if k & ORIGIN_KIND != 0))
 }
 
 /// A mesh a renderer can draw: normals and UVs for every position, whole
@@ -185,7 +185,6 @@ const BODY_ONLY: u32 = 1 << 3;
 
 const ORIGIN_BODY: u32 = 0;
 const ORIGIN_CUTTER: u32 = 1 << 30;
-const ORIGIN_DAMAGE: u32 = 2 << 30;
 const ORIGIN_KIND: u32 = 3 << 30;
 
 /// The kind word of each [`VertexData`] variant, and how many `f32` or `u32`
@@ -223,10 +222,6 @@ impl MeshTable {
             Some(mesh),
             true,
         )
-    }
-
-    pub(crate) fn push_collider(&mut self, positions: &[DVec3], indices: &[u32]) -> u32 {
-        self.record(positions, None, indices, &[], None, false)
     }
 
     #[expect(
@@ -290,7 +285,6 @@ impl MeshTable {
             out.extend_from_slice(&source.operand.to_le_bytes());
             let origin = match source.origin {
                 FaceOrigin::Cutter(k) => ORIGIN_CUTTER | k,
-                FaceOrigin::Damage(k) => ORIGIN_DAMAGE | k,
                 FaceOrigin::Body => ORIGIN_BODY,
             };
             out.extend_from_slice(&origin.to_le_bytes());
@@ -459,7 +453,6 @@ pub(crate) fn read_table(bytes: &[u8], count: usize) -> Result<Vec<TriangleMesh>
             let index = origin & !ORIGIN_KIND;
             let origin = match origin & ORIGIN_KIND {
                 ORIGIN_CUTTER => FaceOrigin::Cutter(index),
-                ORIGIN_DAMAGE => FaceOrigin::Damage(index),
                 _ => FaceOrigin::Body,
             };
             sources.push(FaceSource { operand, origin });

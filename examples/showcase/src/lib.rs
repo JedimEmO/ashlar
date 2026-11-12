@@ -2,12 +2,20 @@
 use glam::DQuat;
 pub mod city;
 pub mod corporate;
+pub mod cottage;
 mod example;
+pub mod furnishings;
+pub mod hamlet;
+pub mod hero_gallery;
 pub mod interior;
+pub mod keep;
 pub mod library;
 pub mod materials;
+pub mod organic;
 pub mod scifi;
 pub mod sheet;
+pub mod villa;
+pub mod world;
 use ashlar::{
     Building, BuildingBuilder, Collision, Element, Geometry, Instance, Part, PartBuilder, Pose,
     Socket, ValidationError,
@@ -38,6 +46,14 @@ pub enum Scene {
     CorporateBlockMerged,
     /// Two-storey house with an authored, classified interior.
     Interior,
+    /// Two-storey walkable villa authored with `Floorplan`, `Stair`, `Railing` and `Roof`.
+    Villa,
+    /// Two-storey walkable half-timbered cottage with exposed oak framing and furnished rooms.
+    TimberCottage,
+    /// Walkable two-storey fortified medieval stone keep with barbican, battlements and beacon turret.
+    StoneKeep,
+    /// Twin-arch medieval stone bridge with triangular cutwater starlings and humpback cobblestone deck.
+    StoneBridge,
     /// Every piece of the frontier sci-fi kit, in two rows.
     ScifiKit,
     /// A walled desert homestead of adobe domes and vaporators.
@@ -59,12 +75,15 @@ pub enum Scene {
     Metropolis,
     /// A seeded dark metropolis of eight by eight blocks.
     MetropolisLarge,
+    /// Multi-lobe hero asset gallery: gothic groin vault, stained glass, lofted boat hull,
+    /// glazed amphorae, carved oak furniture, forged weapons & catenary chains.
+    HeroGallery,
 }
 
 impl Scene {
     /// Every scene: the name the preview and the content step use, the scene,
     /// and a heading for the gallery.
-    pub const ALL: [(&'static str, Self, &'static str); 21] = [
+    pub const ALL: [(&'static str, Self, &'static str); 26] = [
         ("basic", Self::Basic, "Primitive fixture"),
         ("facade", Self::Facade, "Facade bay"),
         ("entrance", Self::Entrance, "Service entrance"),
@@ -88,6 +107,22 @@ impl Scene {
             "Corporate block, merged by storey",
         ),
         ("interior", Self::Interior, "House with an interior"),
+        ("villa", Self::Villa, "Two-storey walkable villa"),
+        (
+            "timber-cottage",
+            Self::TimberCottage,
+            "Half-timbered cottage with furnished rooms",
+        ),
+        (
+            "stone-keep",
+            Self::StoneKeep,
+            "Fortified medieval stone keep with furnished rooms",
+        ),
+        (
+            "stone-bridge",
+            Self::StoneBridge,
+            "Twin-arch medieval stone bridge with cutwaters",
+        ),
         ("scifi-kit", Self::ScifiKit, "Sci-fi kit"),
         ("scifi-outpost", Self::ScifiOutpost, "Sci-fi desert outpost"),
         ("scifi-colony", Self::ScifiColony, "Sci-fi corporate colony"),
@@ -101,6 +136,11 @@ impl Scene {
             "metropolis-large",
             Self::MetropolisLarge,
             "Metropolis, eight by eight blocks",
+        ),
+        (
+            "hero-gallery",
+            Self::HeroGallery,
+            "Hero asset & multi-lobe surface gallery",
         ),
     ];
 
@@ -488,6 +528,11 @@ pub fn building(scene: Scene) -> Result<Building, ValidationError> {
         Scene::CorporateBlock => return corporate::block(),
         Scene::CorporateBlockMerged => return corporate::merged_by_storey(corporate::block()?),
         Scene::Interior => return interior::building(),
+        Scene::Villa => return villa::building(),
+        Scene::TimberCottage => return cottage::building(),
+        Scene::StoneKeep => return keep::building(),
+        Scene::StoneBridge => return hamlet::stone_arch_bridge(),
+        Scene::HeroGallery => return hero_gallery::building(),
         Scene::ScifiKit => return scifi::kit_scene(),
         Scene::ScifiOutpost => return scifi::outpost(),
         Scene::ScifiColony => return scifi::colony(),

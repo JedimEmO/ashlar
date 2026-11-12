@@ -17,8 +17,9 @@
 mod material;
 
 pub use material::{
-    Alpha, AntiTiling, Bake, Binding, BoundSlots, MaterialDefinition, MaterialLibrary, ParamValue,
-    StrandSettings, Surface,
+    Alpha, AnisotropyProfile, AntiTiling, Bake, Binding, BoundSlots, ClearcoatProfile,
+    InteriorMapping, MaterialDefinition, MaterialLibrary, ParamValue, SheenProfile, SmartProfile,
+    StainedGlassProfile, StrandSettings, SubsurfaceProfile, Surface, TerrainSplat, WaterProfile,
 };
 
 /// A validation error with a path suitable for an editor or command-line diagnostic.

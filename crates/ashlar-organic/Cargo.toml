@@ -1,0 +1,22 @@
+[package]
+name = "ashlar-organic"
+description = "Deterministic procedural rocks, cliffs, trees and shrubs producing ashlar Props with LODs and colliders. No Bevy or IO."
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/ashlar-organic"
+readme = "README.md"
+keywords = ["procedural", "foliage", "rocks", "geometry", "gamedev"]
+categories = ["game-development", "graphics"]
+
+[dependencies]
+ashlar.workspace = true
+glam.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true

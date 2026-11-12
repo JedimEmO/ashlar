@@ -164,9 +164,10 @@ pub struct LodPolicy {
 
 /// The fewest segments a simplified cylinder or revolve keeps round a turn.
 ///
-/// Eight: a column at eight sides still reads as round in silhouette from the
-/// distances a coarse level draws at, where six reads as a hexagon.
-pub const MIN_SEGMENTS: u32 = 8;
+/// Twelve: twelve facets turn 30 degrees per edge, staying strictly below the
+/// default 45-degree shading crease so round columns, pipes and domes remain
+/// smoothly shaded at every coarse level of detail.
+pub const MIN_SEGMENTS: u32 = 12;
 
 fn one() -> f64 {
     1.0
@@ -303,23 +304,86 @@ impl Geometry {
     /// [`Part::simplified`] — because a small solid on its own is what its
     /// caller decides to keep or drop.
     #[must_use]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "simplifies every solid shape variant"
+    )]
     pub fn simplified(&self, policy: &LodPolicy) -> Option<Self> {
         let shape = match &self.shape {
             Shape::Cylinder {
                 radius,
                 height,
                 segments,
+                bevel,
             } => Shape::Cylinder {
                 radius: *radius,
                 height: *height,
                 segments: policy.segments(*segments),
+                bevel: bevel
+                    .filter(|b| {
+                        !(policy.min_feature > 0.0
+                            && b.inset.max(b.height) * 2.0 < policy.min_feature)
+                    })
+                    .map(|b| b.scaled_segments(policy.segment_scale)),
+            },
+            Shape::Extrusion {
+                profile,
+                holes,
+                shape_2d,
+                depth,
+                bevel,
+            } => Shape::Extrusion {
+                profile: profile.clone(),
+                holes: holes.clone(),
+                shape_2d: shape_2d
+                    .as_ref()
+                    .map(|s| s.scaled_segments(policy.segment_scale)),
+                depth: *depth,
+                bevel: bevel
+                    .filter(|b| {
+                        !(policy.min_feature > 0.0
+                            && b.inset.max(b.height) * 2.0 < policy.min_feature)
+                    })
+                    .map(|b| b.scaled_segments(policy.segment_scale)),
+            },
+            Shape::Sweep {
+                profile,
+                shape_2d,
+                path,
+                spine_3d,
+                closed,
+                scale_end,
+                twist_degrees,
+            } => Shape::Sweep {
+                profile: profile.clone(),
+                shape_2d: shape_2d
+                    .as_ref()
+                    .map(|s| s.scaled_segments(policy.segment_scale)),
+                path: path.clone(),
+                spine_3d: spine_3d
+                    .as_ref()
+                    .map(|s| s.scaled_segments(policy.segment_scale)),
+                closed: *closed,
+                scale_end: *scale_end,
+                twist_degrees: *twist_degrees,
+            },
+            Shape::Loft { stations, closed } => Shape::Loft {
+                stations: stations
+                    .iter()
+                    .map(|st| st.scaled_segments(policy.segment_scale))
+                    .collect(),
+                closed: *closed,
             },
             Shape::Revolve {
                 profile,
+                shape_2d,
                 segments,
                 sweep,
             } => Shape::Revolve {
                 profile: profile.clone(),
+                shape_2d: shape_2d
+                    .as_ref()
+                    .map(|s| s.scaled_segments(policy.segment_scale)),
                 segments: policy.segments(*segments),
                 sweep: *sweep,
             },
@@ -350,6 +414,16 @@ impl Geometry {
                     _ => Shape::Union { solids },
                 }
             }
+            Shape::Intersection { solids } => {
+                // Every operand of an intersection bounds the result; dropping
+                // one would enlarge the volume, so every operand simplifies in
+                // place and if any operand disappears the intersection is empty.
+                let mut out = Vec::with_capacity(solids.len());
+                for s in solids {
+                    out.push(s.simplified(policy)?);
+                }
+                Shape::Intersection { solids: out }
+            }
             Shape::Array { solid, count, step } => {
                 if policy.thin(solid) {
                     return None;
@@ -364,6 +438,25 @@ impl Geometry {
                 solid: Box::new(solid.simplified(policy)?),
                 plane: *plane,
             },
+            Shape::Deform {
+                solid,
+                deformer,
+                max_edge,
+            } => {
+                let child = solid.simplified(policy)?;
+                if let crate::Deformer::SculptWobble { amplitude, .. } = *deformer
+                    && policy.min_feature > 0.0
+                    && amplitude * 4.0 < policy.min_feature
+                {
+                    return Some(child.replacing(self));
+                }
+                let scale = policy.segment_scale.clamp(0.1, 1.0);
+                Shape::Deform {
+                    solid: Box::new(child),
+                    deformer: *deformer,
+                    max_edge: *max_edge / scale,
+                }
+            }
             other => other.clone(),
         };
         Some(Self {
@@ -397,6 +490,10 @@ impl Part {
     /// policy's feature size, or when nothing of its geometry survives.
     /// Sockets are kept. `None` when no element survives.
     #[must_use]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "simplifies every solid shape variant"
+    )]
     pub fn simplified(&self, policy: &LodPolicy) -> Option<Self> {
         let elements: Vec<Element> = self
             .elements
@@ -471,6 +568,15 @@ impl Building {
         recipe
             .instances
             .retain(|instance| kept.contains(&instance.part));
+        let kept_instances: BTreeSet<String> =
+            recipe.instances.iter().map(|i| i.id.clone()).collect();
+        recipe.mounts.retain(|mount| {
+            mount
+                .socket
+                .as_deref()
+                .and_then(|anchor| anchor.split_once(':'))
+                .is_none_or(|(inst, _)| kept_instances.contains(inst))
+        });
         for instance in &mut recipe.instances {
             instance.attach = None;
             let used = slots(&instance.part);

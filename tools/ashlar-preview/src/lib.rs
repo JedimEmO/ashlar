@@ -19,13 +19,13 @@
 //! The gallery (`--references <dir>`) writes one PNG per scene and angle plus an
 //! `index.html` and a `manifest.tsv`. It is for looking at, not for asserting on:
 //! there is no pixel baseline comparison.
-mod blast;
 mod catalog;
 mod options;
 mod panel;
 mod references;
 mod reload;
 mod viewer;
+mod walk;
 
 pub use catalog::{Catalog, Scene};
 pub use options::Options;
@@ -48,7 +48,26 @@ pub(crate) struct Graphs(pub(crate) MaterialGraphLibrary);
 
 /// Run the preview: the reference gallery if `--references` was given, the
 /// interactive viewer or a one-shot export otherwise.
-pub fn run(catalog: &Catalog, options: Options) -> anyhow::Result<()> {
+pub fn run(catalog: &Catalog, mut options: Options) -> anyhow::Result<()> {
+    if options.references.is_none()
+        && let Some(dir) = std::env::var_os("ASHLAR_PREVIEW_REFERENCES")
+        && !dir.is_empty()
+    {
+        options.references = Some(std::path::PathBuf::from(dir));
+    }
+    if options.screenshot.is_none()
+        && options.references.is_none()
+        && let Some(file) = std::env::var_os("ASHLAR_PREVIEW_SCREENSHOT")
+        && !file.is_empty()
+    {
+        options.screenshot = Some(std::path::PathBuf::from(file));
+    }
+    if let Some(file) = &options.screenshot
+        && let Some(parent) = file.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
     if options.references.is_some() {
         return references::run(catalog, &options);
     }

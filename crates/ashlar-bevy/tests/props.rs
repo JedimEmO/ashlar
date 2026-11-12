@@ -1,8 +1,9 @@
-//! The game path for baked props, headless: a `.ashprop` file and a
-//! `.materials.ron` library loaded through the asset server, spawned by
-//! `AshlarPlugin` with every level in its band, meshes shared as labelled
-//! sub-assets, vertex data uploaded, shadows off where a level says so, and
-//! the last level drawn as an impostor quad. No render device and no feature.
+//! The unified game path for cooked props, headless: a cooked `.ashlar` file
+//! written by `Prop::write_cooked` and a `.materials.ron` library loaded
+//! through the asset server, spawned by `AshlarPlugin` via `AshlarBuilding`
+//! with every level in its band, meshes shared as labelled sub-assets, vertex
+//! colours and named attributes uploaded, shadows off where a level says so,
+//! root colliders attached, and the last level drawn as an impostor quad.
 #![allow(
     clippy::float_cmp,
     reason = "bands the plugin computes from the same literals"
@@ -10,24 +11,24 @@
 use std::{collections::BTreeMap, path::Path};
 
 use ashlar::{
-    FaceSource, MaterialDefinition, MaterialLibrary, Surface, TriangleMesh, VertexData,
-    WELD_TOLERANCE,
+    CookedBuilding, FaceSource, MaterialDefinition, MaterialLibrary, Surface, TriangleMesh,
+    VertexData, WELD_TOLERANCE,
     impostor::ImpostorLayout,
     prop::{ImpostorRef, Prop, PropCollider, PropLevel, PropPiece},
 };
-use ashlar_bevy::baked::{AshlarCache, AshlarFailed, AshlarPlugin, AshlarSpawned};
 use ashlar_bevy::impostor::{IMPOSTOR_CUTOFF, ImpostorMaterial};
-use ashlar_bevy::prop::{
-    AshlarProp, AshlarPropImpostor, AshlarPropPiece, AshlarPropSpawned, PropAsset, piece_label,
-    prop_level_range,
+use ashlar_bevy::{
+    ATTRIBUTE_ASHLAR_FRAME, ATTRIBUTE_ASHLAR_SURFACE,
+    baked::{
+        AshlarBuilding, AshlarBuildingSpawned, AshlarCache, AshlarColliders, AshlarFailed,
+        AshlarImpostor, AshlarPiece, AshlarPlugin, AshlarSpawned, BakedBuildingAsset, level_range,
+        mesh_label,
+    },
 };
 use bevy::math::DVec3;
 use bevy::{
-    asset::AssetPlugin,
-    camera::visibility::VisibilityRange,
-    light::NotShadowCaster,
-    mesh::{VertexAttributeValues, VertexFormat},
-    prelude::*,
+    asset::AssetPlugin, camera::visibility::VisibilityRange, light::NotShadowCaster,
+    mesh::VertexAttributeValues, prelude::*,
 };
 use tempfile::TempDir;
 
@@ -54,6 +55,12 @@ fn quad(height: f64) -> TriangleMesh {
     mesh.colors = Some(vec![[0.25, 0.5, 0.75, 1.0]; n]);
     mesh.attributes
         .insert("pivot".into(), VertexData::F32x3(vec![[0.0, 0.0, 0.0]; n]));
+    mesh.attributes
+        .insert("ashlar:wind_weight".into(), VertexData::F32(vec![1.0; n]));
+    mesh.attributes.insert(
+        "ashlar:ao_sky".into(),
+        VertexData::F32x2(vec![[0.5, 0.25]; n]),
+    );
     mesh
 }
 
@@ -139,12 +146,17 @@ fn write(root: &Path, key: &str, bytes: &[u8]) {
     std::fs::write(path, bytes).expect("a file");
 }
 
+fn cooked_tree_bytes(prop: &Prop) -> Vec<u8> {
+    prop.write_cooked(&ashlar_content::mikktspace_tangents)
+        .expect("cooks")
+}
+
 fn fixture() -> TempDir {
     let root = TempDir::new().expect("a temp dir");
     write(
         root.path(),
-        "props/tree.ashprop",
-        &tree().write().expect("writes"),
+        "props/tree.ashlar",
+        &cooked_tree_bytes(&tree()),
     );
     write(
         root.path(),
@@ -174,8 +186,8 @@ fn app(root: &Path) -> App {
 fn spawn(app: &mut App, prop: &str, library: &str) -> Entity {
     let server = app.world().resource::<AssetServer>().clone();
     app.world_mut()
-        .spawn(AshlarProp {
-            prop: server.load(prop.to_owned()),
+        .spawn(AshlarBuilding {
+            building: server.load(prop.to_owned()),
             materials: server.load(library.to_owned()),
         })
         .id()
@@ -196,7 +208,7 @@ fn settle(app: &mut App, roots: &[Entity]) {
 }
 
 fn spawned(app: &mut App) -> Entity {
-    let one = spawn(app, "props/tree.ashprop", "materials/library.materials.ron");
+    let one = spawn(app, "props/tree.ashlar", "materials/library.materials.ron");
     settle(app, &[one]);
     assert!(
         !app.world().entity(one).contains::<AshlarFailed>(),
@@ -206,14 +218,15 @@ fn spawned(app: &mut App) -> Entity {
     one
 }
 
-/// Every child of `root`: its piece, band, mesh and whether it casts shadows.
+/// Every piece child of `root`: its piece, band, mesh and whether it casts
+/// shadows.
 fn children(
     app: &mut App,
     root: Entity,
-) -> Vec<(AshlarPropPiece, Option<VisibilityRange>, Handle<Mesh>, bool)> {
+) -> Vec<(AshlarPiece, Option<VisibilityRange>, Handle<Mesh>, bool)> {
     let world = app.world_mut();
     let mut query = world.query::<(
-        &AshlarPropPiece,
+        &AshlarPiece,
         Option<&VisibilityRange>,
         &Mesh3d,
         Has<NotShadowCaster>,
@@ -223,15 +236,15 @@ fn children(
         .iter(world)
         .filter(|(.., parent)| parent.parent() == root)
         .map(|(piece, range, mesh, shadowless, _)| {
-            (*piece, range.cloned(), mesh.0.clone(), !shadowless)
+            (piece.clone(), range.cloned(), mesh.0.clone(), !shadowless)
         })
         .collect();
-    children.sort_by_key(|(piece, ..)| (piece.level, piece.piece));
+    children.sort_by(|a, b| (a.0.level, &a.0.label).cmp(&(b.0.level, &b.0.label)));
     children
 }
 
 #[test]
-fn a_prop_spawns_every_level_in_its_band() {
+fn a_cooked_prop_spawns_every_level_in_its_band() {
     let root = fixture();
     let mut app = app(root.path());
     let one = spawned(&mut app);
@@ -239,12 +252,16 @@ fn a_prop_spawns_every_level_in_its_band() {
     let children = children(&mut app, one);
     let pieces: Vec<_> = children
         .iter()
-        .map(|(piece, ..)| (piece.level, piece.piece))
+        .map(|(piece, ..)| (piece.level, piece.label.as_str()))
         .collect();
     assert_eq!(
         pieces,
-        vec![(0, 0), (0, 1), (2, 0)],
-        "the bark runs on through level one, and the impostor level spawns no piece"
+        vec![
+            (0, "piece0/test:bark"),
+            (0, "piece1/test:leaf"),
+            (2, "piece0/test:bark"),
+        ],
+        "the bark runs on through level one, and the impostor level spawns no mesh piece"
     );
 
     let range = |index: usize| children[index].1.clone().expect("every piece has a band");
@@ -261,15 +278,31 @@ fn a_prop_spawns_every_level_in_its_band() {
     let casts: Vec<bool> = children.iter().map(|(.., casts)| *casts).collect();
     assert_eq!(casts, vec![true, true, false], "level two casts no shadow");
 
-    // The bands are the public rule's.
-    let prop = tree();
+    let cooked = CookedBuilding::read(&cooked_tree_bytes(&tree())).expect("reads");
     assert_eq!(
         range(1).end_margin,
-        prop_level_range(&prop, 0, 0.1).expect("a band").end_margin
+        level_range(&cooked.levels, 0, 0.1)
+            .expect("a band")
+            .end_margin
     );
 
     let world = app.world();
-    assert_eq!(world.resource::<Messages<AshlarPropSpawned>>().len(), 1);
+    let colliders = world
+        .entity(one)
+        .get::<AshlarColliders>()
+        .expect("colliders");
+    assert_eq!(colliders.root.len(), 1);
+    assert!(matches!(
+        colliders.root[0],
+        PropCollider::Cylinder {
+            height: 2.0,
+            radius: 0.25,
+            ..
+        }
+    ));
+
+    let world = app.world();
+    assert_eq!(world.resource::<Messages<AshlarBuildingSpawned>>().len(), 1);
     assert_eq!(
         world.resource::<AshlarCache>().materials(),
         2,
@@ -283,7 +316,7 @@ fn impostors(
     app: &mut App,
     root: Entity,
 ) -> Vec<(
-    AshlarPropImpostor,
+    AshlarImpostor,
     Option<VisibilityRange>,
     Handle<Mesh>,
     Handle<ImpostorMaterial>,
@@ -291,7 +324,7 @@ fn impostors(
 )> {
     let world = app.world_mut();
     let mut query = world.query::<(
-        &AshlarPropImpostor,
+        &AshlarImpostor,
         Option<&VisibilityRange>,
         &Mesh3d,
         &MeshMaterial3d<ImpostorMaterial>,
@@ -337,7 +370,6 @@ fn the_impostor_level_is_one_quad_past_the_last_band() {
     );
     assert!(!casts, "an impostor casts no shadow");
 
-    // The quad bounds the atlas's sphere, and the material carries the layout.
     let meshes = app.world().resource::<Assets<Mesh>>();
     let quad = meshes.get(&mesh).expect("the quad is an asset");
     assert_eq!(quad.count_vertices(), 4);
@@ -388,12 +420,12 @@ fn every_copy_shares_the_meshes_and_materials() {
         materials,
         "the second copy creates no material"
     );
-    // Three distinct meshes, level one's bark being level zero's, and the
-    // impostor's quad.
+    // Three distinct cooked sub-meshes (level one's bark reuses level zero's)
+    // plus the impostor's quad.
     assert_eq!(app.world().resource::<Assets<Mesh>>().len(), 4);
 
     let server = app.world().resource::<AssetServer>().clone();
-    let labelled: Handle<Mesh> = server.load(format!("props/tree.ashprop#{}", piece_label(0, 1)));
+    let labelled: Handle<Mesh> = server.load(format!("props/tree.ashlar#{}", mesh_label(1)));
     assert_eq!(
         labelled.id(),
         first[1].2.id(),
@@ -402,42 +434,56 @@ fn every_copy_shares_the_meshes_and_materials() {
 
     let asset_id = app
         .world()
-        .get::<AshlarProp>(one)
-        .expect("a prop")
-        .prop
+        .get::<AshlarBuilding>(one)
+        .expect("a building")
+        .building
         .id();
-    let props = app.world().resource::<Assets<PropAsset>>();
-    let asset = props.get(asset_id).expect("loaded");
+    let assets = app.world().resource::<Assets<BakedBuildingAsset>>();
+    let asset = assets.get(asset_id).expect("loaded");
+    assert_eq!(asset.mesh_handles().len(), 3);
     assert_eq!(
-        asset.meshes[1][0], asset.meshes[0][0],
-        "an unchanged piece is one mesh"
+        asset.cooked().levels[1].groups[0].batches[0].mesh,
+        asset.cooked().levels[0].groups[0].batches[0].mesh,
+        "an unchanged piece is one mesh record"
     );
-    assert!(
-        asset.meshes[3].is_empty(),
-        "an impostor level uploads nothing"
-    );
-    assert_eq!(asset.prop.colliders.len(), 1);
+    assert_eq!(asset.cooked().root_colliders.len(), 1);
 }
 
 #[test]
-fn colours_and_named_attributes_reach_the_mesh() {
+fn cooked_prop_uploads_compact_32b_surface_channels_and_preserves_container_streams() {
+    let cooked = CookedBuilding::read(&cooked_tree_bytes(&tree())).expect("reads");
+    assert!(
+        cooked.meshes[0]
+            .colors
+            .as_ref()
+            .expect("container colours")
+            .iter()
+            .all(|c| (c[0] - 0.25).abs() < 0.01 && (c[1] - 0.5).abs() < 0.01)
+    );
+    assert!(cooked.meshes[0].attributes.contains_key("pivot"));
+
     let root = fixture();
     let mut app = app(root.path());
     let one = spawned(&mut app);
     let handle = children(&mut app, one)[0].2.clone();
     let meshes = app.world().resource::<Assets<Mesh>>();
     let mesh = meshes.get(&handle).expect("uploaded");
-    let Some(VertexAttributeValues::Float32x4(colours)) = mesh.attribute(Mesh::ATTRIBUTE_COLOR)
+    assert_eq!(
+        mesh.get_vertex_size(),
+        32,
+        "cooked props share the exact same 32-byte GPU vertex layout as buildings"
+    );
+    assert!(mesh.attribute(ATTRIBUTE_ASHLAR_FRAME).is_some());
+    let Some(VertexAttributeValues::Unorm8x4(surfaces)) = mesh.attribute(ATTRIBUTE_ASHLAR_SURFACE)
     else {
-        panic!("colours are the vertex colour");
+        panic!("cooked prop carries packed surface word");
     };
-    assert!(colours.iter().all(|c| *c == [0.25, 0.5, 0.75, 1.0]));
-    let pivot = ashlar_bevy::attribute("pivot", VertexFormat::Float32x3);
-    let Some(VertexAttributeValues::Float32x3(pivots)) = mesh.attribute(pivot) else {
-        panic!("the pivot is uploaded under its name");
-    };
-    assert_eq!(pivots.len(), mesh.count_vertices());
-    assert!(mesh.attribute(Mesh::ATTRIBUTE_TANGENT).is_some());
+    assert_eq!(surfaces.len(), mesh.count_vertices());
+    for s in surfaces {
+        assert!((i16::from(s[0]) - 128).abs() <= 1, "local_ao ~ 0.5: {s:?}");
+        assert!((i16::from(s[1]) - 64).abs() <= 1, "sky_vis ~ 0.25: {s:?}");
+        assert_eq!(s[3] >> 2, 63, "6-bit wind_weight = 1.0 packed into flags");
+    }
 }
 
 #[test]
@@ -447,19 +493,19 @@ fn a_missing_material_or_a_bad_file_fails_the_prop() {
     unknown.levels[0].pieces[1].material = "test:nowhere".into();
     write(
         root.path(),
-        "props/unknown.ashprop",
-        &unknown.write().expect("writes"),
+        "props/unknown.ashlar",
+        &cooked_tree_bytes(&unknown),
     );
-    write(root.path(), "props/bad.ashprop", b"not a prop");
+    write(root.path(), "props/bad.ashlar", b"not a cooked prop");
     let mut app = app(root.path());
     let unknown = spawn(
         &mut app,
-        "props/unknown.ashprop",
+        "props/unknown.ashlar",
         "materials/library.materials.ron",
     );
     let bad = spawn(
         &mut app,
-        "props/bad.ashprop",
+        "props/bad.ashlar",
         "materials/library.materials.ron",
     );
     settle(&mut app, &[unknown, bad]);
@@ -474,7 +520,7 @@ fn a_missing_material_or_a_bad_file_fails_the_prop() {
         .entity(bad)
         .get::<AshlarFailed>()
         .expect("failed");
-    assert!(failed.0.contains("prop"), "{}", failed.0);
+    assert!(failed.0.contains("building"), "{}", failed.0);
     assert!(app.world().entity(bad).get::<Children>().is_none());
 }
 
@@ -486,16 +532,16 @@ fn a_changed_prop_is_spawned_again() {
     assert_eq!(children(&mut app, one).len(), 3);
     let id = app
         .world()
-        .get::<AshlarProp>(one)
-        .expect("a prop")
-        .prop
+        .get::<AshlarBuilding>(one)
+        .expect("a building")
+        .building
         .id();
     {
-        let mut props = app.world_mut().resource_mut::<Assets<PropAsset>>();
-        let mut asset = props.get_mut(id).expect("loaded");
-        asset.prop.levels.truncate(1);
-        asset.prop.levels[0].until = None;
-        asset.meshes.truncate(1);
+        let mut assets = app.world_mut().resource_mut::<Assets<BakedBuildingAsset>>();
+        let mut asset = assets.get_mut(id).expect("loaded");
+        let cooked = asset.cooked_mut();
+        cooked.levels.truncate(1);
+        cooked.levels[0].until = None;
     }
     app.update();
     settle(&mut app, &[one]);
@@ -504,5 +550,9 @@ fn a_changed_prop_is_spawned_again() {
     assert!(
         children.iter().all(|(_, range, ..)| range.is_none()),
         "a single level draws at every distance"
+    );
+    assert!(
+        impostors(&mut app, one).is_empty(),
+        "the truncated prop despawned its old impostor child"
     );
 }

@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::geometry::Scope;
 use crate::{
-    Binding, BoundSlots, Collision, FaceOrigin, Geometry, Pose, UvMode, ValidationError, name,
-    require,
+    Binding, BoundSlots, Collision, FaceOrigin, Geometry, Pose, UvMode, UvTransform,
+    ValidationError, name, require,
 };
 
 /// Which side of the building's envelope an element's faces are seen from.
@@ -29,6 +29,274 @@ pub enum Side {
     Interior,
 }
 
+/// Spatial visibility zone an architectural piece or face belongs to.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum ZoneId {
+    /// Exterior shell or outdoor piece visible from outside.
+    #[default]
+    Exterior,
+    /// Interior piece inside a named room volume, culled by portal visibility
+    /// unless the room is reached through open portals.
+    Room(String),
+}
+
+impl ZoneId {
+    /// Whether this zone is [`Self::Exterior`].
+    #[must_use]
+    pub const fn is_exterior(&self) -> bool {
+        matches!(self, Self::Exterior)
+    }
+
+    /// Room identifier if [`Self::Room`], or `None` for [`Self::Exterior`].
+    #[must_use]
+    pub fn room(&self) -> Option<&str> {
+        match self {
+            Self::Exterior => None,
+            Self::Room(id) => Some(id.as_str()),
+        }
+    }
+}
+
+/// Cardinal orientation of a body face in part-local space, used by
+/// [`FaceSlots`] to assign per-direction material slots and interior flags
+/// without authoring 2 cm liner geometry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum CardinalFace {
+    /// Upward-facing (`+Y`).
+    Top,
+    /// Downward-facing (`-Y`).
+    Bottom,
+    /// Forward-facing (`+Z`).
+    Front,
+    /// Backward-facing (`-Z`).
+    Back,
+    /// Right-facing (`+X`).
+    Right,
+    /// Left-facing (`-X`).
+    Left,
+}
+
+impl CardinalFace {
+    /// Classify a unit face normal into its dominant local cardinal face.
+    #[must_use]
+    pub fn of(normal: DVec3) -> Self {
+        match normal.abs().max_position() {
+            0 if normal.x >= 0.0 => Self::Right,
+            0 => Self::Left,
+            1 if normal.y >= 0.0 => Self::Top,
+            1 => Self::Bottom,
+            _ if normal.z >= 0.0 => Self::Front,
+            _ => Self::Back,
+        }
+    }
+}
+
+/// Optional material-slot overrides and interior side flags per local face
+/// direction on one [`Element`].
+///
+/// Allows a single structural wall or floor slab to wear exterior brick on
+/// `front`, interior plaster on `back` (marked [`Side::Interior`] via
+/// `interior_faces`), parquet on `top`, and ceiling paint on `bottom`, with
+/// zero coplanar liner meshes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FaceSlots {
+    /// Slot for `+Y` faces (such as floor surfaces, roof decks, window sills).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top: Option<String>,
+    /// Slot for `-Y` faces (such as ceiling soffits and undersides).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bottom: Option<String>,
+    /// Slot for `+Z` faces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub front: Option<String>,
+    /// Slot for `-Z` faces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub back: Option<String>,
+    /// Slot for `+X` faces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right: Option<String>,
+    /// Slot for `-X` faces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left: Option<String>,
+    /// Cardinal directions whose faces belong to [`Side::Interior`] so coarse
+    /// exterior LODs (`drop_interior: true`) can strip them cleanly.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub interior_faces: BTreeSet<CardinalFace>,
+    /// Optional per-face [`ZoneId`] assignment (for shared partition or shell
+    /// walls whose opposite faces bound different rooms).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub face_zones: BTreeMap<CardinalFace, ZoneId>,
+}
+
+impl FaceSlots {
+    /// Start an empty per-face slot map.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Override `+Y` faces.
+    #[must_use]
+    pub fn top(mut self, slot: impl Into<String>) -> Self {
+        self.top = Some(slot.into());
+        self
+    }
+
+    /// Override `-Y` faces.
+    #[must_use]
+    pub fn bottom(mut self, slot: impl Into<String>) -> Self {
+        self.bottom = Some(slot.into());
+        self
+    }
+
+    /// Override `+Z` faces.
+    #[must_use]
+    pub fn front(mut self, slot: impl Into<String>) -> Self {
+        self.front = Some(slot.into());
+        self
+    }
+
+    /// Override `-Z` faces.
+    #[must_use]
+    pub fn back(mut self, slot: impl Into<String>) -> Self {
+        self.back = Some(slot.into());
+        self
+    }
+
+    /// Override `+X` faces.
+    #[must_use]
+    pub fn right(mut self, slot: impl Into<String>) -> Self {
+        self.right = Some(slot.into());
+        self
+    }
+
+    /// Override `-X` faces.
+    #[must_use]
+    pub fn left(mut self, slot: impl Into<String>) -> Self {
+        self.left = Some(slot.into());
+        self
+    }
+
+    /// Mark `face` as [`Side::Interior`].
+    #[must_use]
+    pub fn mark_interior(mut self, face: CardinalFace) -> Self {
+        self.interior_faces.insert(face);
+        self
+    }
+
+    /// Assign `face` to a specific [`ZoneId`] (automatically marking [`Side::Interior`]
+    /// when `zone` is [`ZoneId::Room`]).
+    #[must_use]
+    pub fn face_zone(mut self, face: CardinalFace, zone: ZoneId) -> Self {
+        if matches!(zone, ZoneId::Room(_)) {
+            self.interior_faces.insert(face);
+        }
+        self.face_zones.insert(face, zone);
+        self
+    }
+
+    /// Look up the optional slot override for `face`.
+    #[must_use]
+    pub fn slot(&self, face: CardinalFace) -> Option<&str> {
+        match face {
+            CardinalFace::Top => self.top.as_deref(),
+            CardinalFace::Bottom => self.bottom.as_deref(),
+            CardinalFace::Front => self.front.as_deref(),
+            CardinalFace::Back => self.back.as_deref(),
+            CardinalFace::Right => self.right.as_deref(),
+            CardinalFace::Left => self.left.as_deref(),
+        }
+    }
+
+    /// Iterate over every declared slot name in deterministic order.
+    pub fn declared_slots(&self) -> impl Iterator<Item = &str> {
+        [
+            self.top.as_deref(),
+            self.bottom.as_deref(),
+            self.front.as_deref(),
+            self.back.as_deref(),
+            self.right.as_deref(),
+            self.left.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
+/// External glTF scene or mesh asset mounted onto a [`Part`] or [`Building`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GltfMount {
+    /// Unique identifier within the enclosing part or building.
+    pub id: String,
+    /// Asset path (for example `"models/lamp.glb#Scene0"`).
+    pub asset: String,
+    /// Local placement (or local offset relative to `socket` when set).
+    #[serde(default)]
+    pub pose: Pose,
+    /// Optional socket name on the enclosing part (or `"instance:socket"` on a
+    /// building).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket: Option<String>,
+    /// Uniform positive scale factor (`1.0` by default).
+    #[serde(
+        default = "unit_mount_scale",
+        skip_serializing_if = "is_unit_mount_scale"
+    )]
+    pub scale: f64,
+}
+
+impl GltfMount {
+    /// Mount `asset` at the local origin with unit scale.
+    pub fn new(id: impl Into<String>, asset: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            asset: asset.into(),
+            pose: Pose::default(),
+            socket: None,
+            scale: 1.0,
+        }
+    }
+
+    /// Set local placement (or offset relative to [`on_socket`](Self::on_socket)).
+    #[must_use]
+    pub fn placed(mut self, pose: Pose) -> Self {
+        self.pose = pose;
+        self
+    }
+
+    /// Anchor this mount to a named socket.
+    #[must_use]
+    pub fn on_socket(mut self, socket: impl Into<String>) -> Self {
+        self.socket = Some(socket.into());
+        self
+    }
+
+    /// Apply uniform positive scale.
+    #[must_use]
+    pub fn scaled(mut self, scale: f64) -> Self {
+        self.scale = scale;
+        self
+    }
+}
+
+/// Resolved building-space glTF scene mount ready to spawn in an engine.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlacedGltfMount {
+    /// Qualified mount identifier (`"instance/mount"` for part mounts, or
+    /// `"mount"` for building-level mounts).
+    pub id: String,
+    /// External glTF asset path.
+    pub asset: String,
+    /// Resolved placement in building space.
+    pub pose: Pose,
+    /// Uniform positive scale factor.
+    pub scale: f64,
+}
+
 /// A separately addressable solid within a part.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -42,15 +310,26 @@ pub struct Element {
     /// Optional slot for faces created by subtraction, otherwise the main slot.
     #[serde(default)]
     pub cut_material_slot: Option<String>,
+    /// Optional directional material slots and interior flags on body faces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face_slots: Option<FaceSlots>,
     /// Texture projection for this element's surface.
     #[serde(default)]
     pub uv: UvMode,
+    /// Optional 2D UV scale, rotation, and phase offset applied after `uv`
+    /// projection so wood grain, brushed metal, or masonry courses can be
+    /// oriented per element without duplicating material definitions.
+    #[serde(default, skip_serializing_if = "UvTransform::is_identity")]
+    pub uv_transform: UvTransform,
     /// What this element contributes to static collision.
     #[serde(default)]
     pub collision: Collision,
     /// Which side of the envelope this element's faces are seen from.
     #[serde(default, skip_serializing_if = "is_exterior")]
     pub side: Side,
+    /// Spatial visibility zone this element belongs to.
+    #[serde(default, skip_serializing_if = "ZoneId::is_exterior")]
+    pub zone: ZoneId,
     /// Keeps this element its own mesh whatever group its instance is in; for
     /// glass, lights, doors and anything else that moves or is swapped.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -70,12 +349,29 @@ impl Element {
             geometry,
             material_slot: slot.into(),
             cut_material_slot: None,
+            face_slots: None,
             uv: UvMode::default(),
+            uv_transform: UvTransform::default(),
             collision: Collision::default(),
             side: Side::default(),
+            zone: ZoneId::default(),
             standalone: false,
             far: false,
         }
+    }
+
+    /// Create a thin standalone surface panel / decal `[width, height]` offset
+    /// `1.5 mm` along `+Z` to sit cleanly on a host wall without boolean cuts
+    /// or coplanar z-fighting.
+    pub fn decal(id: impl Into<String>, size: [f64; 2], slot: impl Into<String>) -> Self {
+        Self::new(id, Geometry::panel(size, 0.002), slot).standalone()
+    }
+
+    /// Assign directional material slots and/or interior face flags by normal.
+    #[must_use]
+    pub fn face_slots(mut self, slots: FaceSlots) -> Self {
+        self.face_slots = Some(slots);
+        self
     }
 
     /// Declare this element's faces seen from inside the envelope.
@@ -83,6 +379,23 @@ impl Element {
     pub fn interior(mut self) -> Self {
         self.side = Side::Interior;
         self
+    }
+
+    /// Assign this element to a spatial [`ZoneId`] (automatically marking
+    /// [`Side::Interior`] when `zone` is [`ZoneId::Room`]).
+    #[must_use]
+    pub fn zone(mut self, zone: ZoneId) -> Self {
+        if matches!(zone, ZoneId::Room(_)) {
+            self.side = Side::Interior;
+        }
+        self.zone = zone;
+        self
+    }
+
+    /// Shorthand for `.zone(ZoneId::Room(room.into()))`.
+    #[must_use]
+    pub fn in_room(self, room: impl Into<String>) -> Self {
+        self.zone(ZoneId::Room(room.into()))
     }
 
     /// Keep this element its own mesh whatever group its instance is in.
@@ -127,6 +440,35 @@ impl Element {
         self
     }
 
+    /// Set the complete 2D [`UvTransform`] (`scale`, `offset`, `rotation_degrees`).
+    #[must_use]
+    pub fn uv_transform(mut self, transform: UvTransform) -> Self {
+        self.uv_transform = transform;
+        self
+    }
+
+    /// Multiply projected UVs by `[u_scale, v_scale]`.
+    #[must_use]
+    pub fn uv_scale(mut self, scale: [f64; 2]) -> Self {
+        self.uv_transform.scale = scale;
+        self
+    }
+
+    /// Shift projected UVs by `[u_offset, v_offset]`.
+    #[must_use]
+    pub fn uv_offset(mut self, offset: [f64; 2]) -> Self {
+        self.uv_transform.offset = offset;
+        self
+    }
+
+    /// Rotate projected UVs counter-clockwise by `degrees` (e.g. `90.0` to turn
+    /// wood grain along a horizontal beam or lintel).
+    #[must_use]
+    pub fn uv_rotated(mut self, degrees: f64) -> Self {
+        self.uv_transform.rotation_degrees = degrees;
+        self
+    }
+
     /// Give exposed cut faces their own material binding.
     #[must_use]
     pub fn cut_material(mut self, slot: impl Into<String>) -> Self {
@@ -137,6 +479,7 @@ impl Element {
     pub(crate) fn slots(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.material_slot.as_str())
             .chain(self.cut_material_slot.as_deref())
+            .chain(self.face_slots.iter().flat_map(FaceSlots::declared_slots))
             .chain(
                 self.geometry
                     .cutters()
@@ -145,17 +488,63 @@ impl Element {
             )
     }
 
+    /// Resolve both the material slot and [`Side`] worn by one triangle of this
+    /// element given its provenance and part-local unit face normal.
+    #[must_use]
+    pub fn resolve_face(&self, origin: FaceOrigin, local_normal: DVec3) -> (&str, Side) {
+        let (slot, side, _) = self.resolve_face_zone(origin, local_normal);
+        (slot, side)
+    }
+
+    /// Resolve the material slot, [`Side`] and [`ZoneId`] worn by one triangle
+    /// of this element given its provenance and part-local unit face normal.
+    #[must_use]
+    pub fn resolve_face_zone(
+        &self,
+        origin: FaceOrigin,
+        local_normal: DVec3,
+    ) -> (&str, Side, ZoneId) {
+        match origin {
+            FaceOrigin::Body => {
+                if let Some(face_slots) = &self.face_slots {
+                    let cardinal = CardinalFace::of(local_normal);
+                    let slot = face_slots
+                        .slot(cardinal)
+                        .unwrap_or(self.material_slot.as_str());
+                    let side = if face_slots.interior_faces.contains(&cardinal) {
+                        Side::Interior
+                    } else {
+                        self.side
+                    };
+                    let zone = face_slots
+                        .face_zones
+                        .get(&cardinal)
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            if matches!(side, Side::Interior) {
+                                self.zone.clone()
+                            } else {
+                                ZoneId::Exterior
+                            }
+                        });
+                    (slot, side, zone)
+                } else {
+                    (self.material_slot.as_str(), self.side, self.zone.clone())
+                }
+            }
+            FaceOrigin::Cutter(_) => (self.slot_for(origin), self.side, self.zone.clone()),
+        }
+    }
+
     /// The slot a face of this element wears, given where the face came from.
     ///
     /// A body face wears the element's main slot. A cutter face wears the
     /// cutter's own slot when it names one, then the element's cut slot, then
     /// the main slot; an index past the end of the element's cutters takes the
-    /// same fallback. A damage face wears the main slot: damage names its own
-    /// slot on the damage record and is resolved there, so this arm is only the
-    /// answer for a caller that has nothing better.
+    /// same fallback.
     pub fn slot_for(&self, origin: FaceOrigin) -> &str {
         match origin {
-            FaceOrigin::Body | FaceOrigin::Damage(_) => self.material_slot.as_str(),
+            FaceOrigin::Body => self.material_slot.as_str(),
             FaceOrigin::Cutter(index) => self
                 .geometry
                 .cutters()
@@ -198,6 +587,9 @@ pub struct Part {
     pub elements: Vec<Element>,
     /// Attachment frames owned by this definition.
     pub sockets: Vec<Socket>,
+    /// External glTF scene or mesh mounts owned by this definition.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mounts: Vec<GltfMount>,
 }
 
 impl Part {
@@ -207,6 +599,7 @@ impl Part {
             id: id.into(),
             elements: Vec::new(),
             sockets: Vec::new(),
+            mounts: Vec::new(),
         })
     }
 
@@ -225,16 +618,61 @@ impl Part {
             if let Some(slot) = &element.cut_material_slot {
                 name(slot, &format!("{path}.cut_material_slot"))?;
             }
+            if let Some(room) = element.zone.room() {
+                name(room, &format!("{path}.zone"))?;
+            }
+            if let Some(face_slots) = &element.face_slots {
+                for slot in face_slots.declared_slots() {
+                    name(slot, &format!("{path}.face_slots"))?;
+                }
+                for zone in face_slots.face_zones.values() {
+                    if let Some(room) = zone.room() {
+                        name(room, &format!("{path}.face_slots.face_zones"))?;
+                    }
+                }
+            }
+            if let UvMode::TrimBand {
+                v_min,
+                v_max,
+                u_scale,
+            } = element.uv
+            {
+                require(
+                    v_min.is_finite()
+                        && v_max.is_finite()
+                        && v_max > v_min
+                        && u_scale.is_finite()
+                        && u_scale > 0.0,
+                    &format!("{path}.uv"),
+                    "TrimBand requires finite v_max > v_min and positive u_scale",
+                )?;
+            }
+            element
+                .uv_transform
+                .validate(&format!("{path}.uv_transform"))?;
             let mut portals = BTreeSet::new();
             element
                 .geometry
                 .validate(&format!("{path}.geometry"), &mut Scope::new(&mut portals))?;
         }
-        let mut ids = BTreeSet::new();
+        let mut socket_ids = BTreeSet::new();
         for socket in &self.sockets {
             let path = format!("{path}.sockets[{}]", socket.id);
-            unique(&mut ids, &socket.id, &path)?;
+            unique(&mut socket_ids, &socket.id, &path)?;
             socket.pose.validate(&path)?;
+        }
+        let mut mount_ids = BTreeSet::new();
+        for mount in &self.mounts {
+            let mpath = format!("{path}.mounts[{}]", mount.id);
+            unique(&mut mount_ids, &mount.id, &mpath)?;
+            validate_mount(mount, &mpath)?;
+            if let Some(sock) = &mount.socket {
+                require(
+                    socket_ids.contains(sock.as_str()),
+                    &format!("{mpath}.socket"),
+                    &format!("part has no socket {sock:?}"),
+                )?;
+            }
         }
         Ok(())
     }
@@ -255,6 +693,12 @@ impl PartBuilder {
     /// Add an attachment frame.
     pub fn socket(mut self, socket: Socket) -> Self {
         self.0.sockets.push(socket);
+        self
+    }
+
+    /// Mount an external glTF scene or asset onto this part.
+    pub fn mount(mut self, mount: GltfMount) -> Self {
+        self.0.mounts.push(mount);
         self
     }
 
@@ -596,6 +1040,10 @@ pub struct BuildingRecipe {
     /// Declared interior volumes. Data a game queries; never meshed or carved.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rooms: Vec<Room>,
+    /// External glTF scene or mesh mounts placed in building space (or on
+    /// `"instance:socket"` anchors).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mounts: Vec<GltfMount>,
     /// Default slot bindings, allowing a palette to be swapped independently.
     ///
     /// The same [`Binding`] an instance overrides with, so a palette may pin a
@@ -605,6 +1053,10 @@ pub struct BuildingRecipe {
 
 impl BuildingRecipe {
     /// Validate raw data, including references, before handing it to a backend.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "validates parts, sockets, placements, groups and mounts"
+    )]
     pub fn build(self) -> Result<Building, ValidationError> {
         require(
             self.version == SCHEMA_VERSION,
@@ -705,6 +1157,36 @@ impl BuildingRecipe {
                 .pose
                 .validate(&format!("instances[{}].pose", instance.id))?;
         }
+        let mut mount_ids = BTreeSet::new();
+        for mount in &recipe.mounts {
+            let mpath = format!("mounts[{}]", mount.id);
+            unique(&mut mount_ids, &mount.id, &mpath)?;
+            validate_mount(mount, &mpath)?;
+            if let Some(anchor) = &mount.socket {
+                let Some((inst_id, sock_id)) = anchor.split_once(':') else {
+                    return Err(ValidationError {
+                        path: format!("{mpath}.socket"),
+                        reason: "building mount socket must have form \"instance:socket\"".into(),
+                    });
+                };
+                let Some(&inst_idx) = index.instances.get(inst_id) else {
+                    return Err(ValidationError {
+                        path: format!("{mpath}.socket"),
+                        reason: format!("unknown instance {inst_id:?}"),
+                    });
+                };
+                let part_idx = index.parts[recipe.instances[inst_idx].part.as_str()];
+                let has_socket = recipe.parts[part_idx]
+                    .sockets
+                    .iter()
+                    .any(|socket| socket.id == sock_id);
+                require(
+                    has_socket,
+                    &format!("{mpath}.socket"),
+                    &format!("part has no socket {sock_id:?}"),
+                )?;
+            }
+        }
         Ok(Building { recipe, index })
     }
 }
@@ -763,6 +1245,7 @@ impl Building {
             merged: false,
             groups: Vec::new(),
             rooms: Vec::new(),
+            mounts: Vec::new(),
             materials: BTreeMap::new(),
         })
     }
@@ -805,6 +1288,59 @@ impl Building {
     /// The rooms declared on this building, in authored order.
     pub fn rooms(&self) -> &[Room] {
         &self.recipe.rooms
+    }
+
+    /// Resolve every external glTF mount declared on placed parts and on the
+    /// building itself into building-space [`PlacedGltfMount`] records.
+    #[must_use]
+    pub fn gltf_mounts(&self) -> Vec<PlacedGltfMount> {
+        let mut placed = Vec::new();
+        for instance in &self.recipe.instances {
+            let part = self.part(&instance.part).expect("validated part");
+            for mount in &part.mounts {
+                let local_pose = match &mount.socket {
+                    Some(sock_id) => {
+                        let sock = part
+                            .sockets
+                            .iter()
+                            .find(|socket| socket.id == *sock_id)
+                            .expect("validated part socket");
+                        sock.pose.compose(mount.pose)
+                    }
+                    None => mount.pose,
+                };
+                placed.push(PlacedGltfMount {
+                    id: format!("{}/{}", instance.id, mount.id),
+                    asset: mount.asset.clone(),
+                    pose: instance.pose.compose(local_pose),
+                    scale: mount.scale,
+                });
+            }
+        }
+        for mount in &self.recipe.mounts {
+            let pose = match &mount.socket {
+                Some(anchor) => {
+                    let (inst_id, sock_id) =
+                        anchor.split_once(':').expect("validated mount anchor");
+                    let instance = self.instance(inst_id).expect("validated instance");
+                    let part = self.part(&instance.part).expect("validated part");
+                    let sock = part
+                        .sockets
+                        .iter()
+                        .find(|socket| socket.id == sock_id)
+                        .expect("validated socket");
+                    instance.pose.compose(sock.pose).compose(mount.pose)
+                }
+                None => mount.pose,
+            };
+            placed.push(PlacedGltfMount {
+                id: mount.id.clone(),
+                asset: mount.asset.clone(),
+                pose,
+                scale: mount.scale,
+            });
+        }
+        placed
     }
 
     /// The first declared room containing a building-space point.
@@ -979,6 +1515,13 @@ impl BuildingBuilder {
         self
     }
 
+    /// Mount an external glTF scene or mesh in building space (or on an
+    /// `"instance:socket"` anchor).
+    pub fn mount(mut self, mount: GltfMount) -> Self {
+        self.0.mounts.push(mount);
+        self
+    }
+
     /// Bind or replace a default material slot using an opaque content key.
     pub fn material(mut self, slot: impl Into<String>, material: impl Into<String>) -> Self {
         self.0
@@ -1129,4 +1672,31 @@ fn bindings(materials: &BTreeMap<String, Binding>, path: &str) -> Result<(), Val
         }
     }
     Ok(())
+}
+
+fn validate_mount(mount: &GltfMount, path: &str) -> Result<(), ValidationError> {
+    require(
+        !mount.asset.trim().is_empty(),
+        &format!("{path}.asset"),
+        "glTF mount asset path must not be empty",
+    )?;
+    mount.pose.validate(&format!("{path}.pose"))?;
+    require(
+        mount.scale.is_finite() && mount.scale > 0.0,
+        &format!("{path}.scale"),
+        "glTF mount scale must be finite and positive",
+    )
+}
+
+const fn unit_mount_scale() -> f64 {
+    1.0
+}
+
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    clippy::float_cmp,
+    reason = "serde dictates the signature and default scale is exact 1.0"
+)]
+fn is_unit_mount_scale(scale: &f64) -> bool {
+    *scale == 1.0
 }

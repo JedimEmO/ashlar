@@ -2968,6 +2968,749 @@ fn whole(value: i32) -> f32 {
     value as f32
 }
 
+/// Which channel [`WoodGrain`] emits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum WoodOutput {
+    /// Composite wood height/value combining growth rings, axial fibres,
+    /// earlywood vessel pores and knots, in `0..=1`.
+    #[default]
+    Grain,
+    /// Clean growth-ring earlywood/latewood bands (`0..=1`), deflected around
+    /// knots.
+    Rings,
+    /// Ring-porous vessel/catheter streaks (`0..=1`) for roughness and height
+    /// pitting.
+    Pores,
+    /// Soft `[0, 1]` mask isolating knot cores and their immediate whorls.
+    KnotMask,
+}
+
+/// Procedural timber growth rings, cathedral arches, knots and axial vessel
+/// fibres on a wrapping integer lattice.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[must_use]
+pub struct WoodGrain {
+    /// Base repeats across UV `[0, 1)` in `u` (across grain) and `v` (along
+    /// grain).
+    pub period: [u32; 2],
+    /// Growth rings per across-grain half-fold (`1..=64`).
+    pub rings: u32,
+    /// Latewood transition sharpness in `0..=1`.
+    pub ring_sharpness: f32,
+    /// Cathedral-arch and Perlin ring wobble in `0..=1`.
+    pub distortion: f32,
+    /// Fine axial fibre streak weight in `0..=1`.
+    pub fibre_strength: f32,
+    /// Knot cells per repeat along `v` (`0..=16`; `0` = knot-free clear timber).
+    pub knot_count: u32,
+    /// Knot radius in cell units (`0.02..=0.45`).
+    pub knot_radius: f32,
+    /// Which field to emit.
+    pub output: WoodOutput,
+    /// Random seed.
+    pub seed: u32,
+}
+
+impl Default for WoodGrain {
+    fn default() -> Self {
+        Self {
+            period: [2, 2],
+            rings: 8,
+            ring_sharpness: 0.45,
+            distortion: 0.35,
+            fibre_strength: 0.3,
+            knot_count: 1,
+            knot_radius: 0.18,
+            output: WoodOutput::default(),
+            seed: 0,
+        }
+    }
+}
+
+impl WoodGrain {
+    /// Create a timber grain generator.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set equal base period on both axes.
+    pub fn period(mut self, period: u32) -> Self {
+        self.period = [period, period];
+        self
+    }
+
+    /// Set `[u, v]` base periods.
+    pub fn periods(mut self, u: u32, v: u32) -> Self {
+        self.period = [u, v];
+        self
+    }
+
+    /// Set growth ring count (`1..=64`).
+    pub fn rings(mut self, rings: u32) -> Self {
+        self.rings = rings;
+        self
+    }
+
+    /// Set latewood band sharpness (`0..=1`).
+    pub fn ring_sharpness(mut self, sharpness: f32) -> Self {
+        self.ring_sharpness = sharpness;
+        self
+    }
+
+    /// Set ring distortion (`0..=1`).
+    pub fn distortion(mut self, distortion: f32) -> Self {
+        self.distortion = distortion;
+        self
+    }
+
+    /// Set fine axial fibre strength (`0..=1`).
+    pub fn fibre_strength(mut self, strength: f32) -> Self {
+        self.fibre_strength = strength;
+        self
+    }
+
+    /// Set knots per repeat along `v` (`0..=16`).
+    pub fn knot_count(mut self, count: u32) -> Self {
+        self.knot_count = count;
+        self
+    }
+
+    /// Set knot radius (`0.02..=0.45`).
+    pub fn knot_radius(mut self, radius: f32) -> Self {
+        self.knot_radius = radius;
+        self
+    }
+
+    /// Choose which wood field to emit.
+    pub fn output(mut self, output: WoodOutput) -> Self {
+        self.output = output;
+        self
+    }
+
+    /// Set the random seed.
+    pub fn seed(mut self, seed: u32) -> Self {
+        self.seed = seed;
+        self
+    }
+
+    /// Finest internal noise/ring cell count per axis.
+    pub(crate) fn finest_lattice(&self) -> [u32; 2] {
+        let across_factor = self.rings.saturating_mul(2).max(16);
+        let along_factor = self.knot_count.max(2);
+        [
+            self.period[0].saturating_mul(across_factor),
+            self.period[1].saturating_mul(along_factor),
+        ]
+    }
+}
+
+ports!(WoodGrain, Output::Fixed(ValueType::Float));
+
+impl Check for WoodGrain {
+    fn check(&self, path: &str) -> Result<(), GraphError> {
+        check_period(self.period, path)?;
+        require(
+            (1..=64).contains(&self.rings),
+            &format!("{path}.rings"),
+            "rings must be in 1..=64",
+        )?;
+        check_unit(self.ring_sharpness, "ring_sharpness", path)?;
+        check_unit(self.distortion, "distortion", path)?;
+        check_unit(self.fibre_strength, "fibre_strength", path)?;
+        require(
+            self.knot_count <= 16,
+            &format!("{path}.knot_count"),
+            "knot_count must be in 0..=16",
+        )?;
+        require(
+            self.knot_radius.is_finite() && (0.02..=0.45).contains(&self.knot_radius),
+            &format!("{path}.knot_radius"),
+            "knot_radius must be in 0.02..=0.45",
+        )?;
+        let finest = self.finest_lattice();
+        require(
+            finest[0] <= MAX_PERIOD && finest[1] <= MAX_PERIOD,
+            &format!("{path}.period"),
+            &format!(
+                "finest wood grain lattice {}x{} exceeds {MAX_PERIOD}",
+                finest[0], finest[1]
+            ),
+        )
+    }
+}
+
+impl Lower for WoodGrain {
+    #[allow(
+        clippy::too_many_lines,
+        reason = "lowers WoodGrain growth rings, knots, rays and pores into WGSL IR"
+    )]
+    fn lower(&self, cx: &mut Lowering, _inputs: &NodeInputs) -> ValueId {
+        let raw_uv = cx.uv();
+        let uv = fract(cx, raw_uv);
+        let (u, v) = axes(cx, uv);
+        let zero = k(cx, 0.0);
+        let one = k(cx, 1.0);
+        let half = k(cx, 0.5);
+
+        let period_across = k(cx, count(self.period[0]));
+        let u_scaled = mul(cx, u, period_across);
+        let u_folded = mirror_fold(cx, u_scaled);
+        let period_along = k(cx, count(self.period[1]));
+        let v_mul = mul(cx, v, period_along);
+        let v_scaled = fract(cx, v_mul);
+        let k_turn = k(cx, TURN);
+        let v_rad = mul(cx, v_scaled, k_turn);
+        let arch = sin(cx, v_rad);
+
+        let w1 = perlin_octave(cx, uv, self.period, self.seed);
+        let w2 = perlin_octave(
+            cx,
+            uv,
+            [self.period[0] * 2, self.period[1] * 2],
+            self.seed.wrapping_add(1),
+        );
+        let n1 = sub(cx, w1, half);
+        let n2 = sub(cx, w2, half);
+        let k_18 = k(cx, 1.8);
+        let k_07 = k(cx, 0.7);
+        let arch_gain = k(cx, 0.32);
+        let n1_s = mul(cx, n1, k_18);
+        let n2_s = mul(cx, n2, k_07);
+        let n_sum = add(cx, n1_s, n2_s);
+        let arch_s = mul(cx, arch, arch_gain);
+        let wobble = add(cx, n_sum, arch_s);
+
+        let k_rings = k(cx, count(self.rings));
+        let k_dist = k(cx, self.distortion);
+        let base_rings = mul(cx, u_folded, k_rings);
+        let wob_dist = mul(cx, wobble, k_dist);
+        let mut phase = add(cx, base_rings, wob_dist);
+
+        let mut knot_mask = zero;
+        if self.knot_count > 0 {
+            let k_period = [self.period[0], self.period[1] * self.knot_count];
+            let k_repeats = k2(cx, count(k_period[0]), count(k_period[1]));
+            let k_coord = mul(cx, uv, k_repeats);
+            let k_base = floor(cx, k_coord);
+            let k_inside = sub(cx, k_coord, k_base);
+
+            let mut best_d = k(cx, FURTHEST);
+            let k_knot_rad = k(cx, self.knot_radius);
+            let mut best_rad = k_knot_rad;
+            let k_ellip = k(cx, 0.45);
+            for down in -1..=1 {
+                for across in -1..=1 {
+                    let off = k2(cx, whole(across), whole(down));
+                    let cell = add(cx, k_base, off);
+                    let jx = cell_hash(cx, cell, k_repeats, self.seed.wrapping_add(0x517C_C1B7));
+                    let jy = cell_hash(cx, cell, k_repeats, self.seed.wrapping_add(0x2722_0A95));
+                    let jr = cell_hash(cx, cell, k_repeats, self.seed.wrapping_add(0x85EB_CA6B));
+                    let px = affine(cx, jx, 0.5, 0.25);
+                    let py = affine(cx, jy, 0.5, 0.25);
+                    let p_in = vec2(cx, px, py);
+                    let pos = add(cx, off, p_in);
+                    let delta = sub(cx, k_inside, pos);
+                    let (dx, dy) = axes(cx, delta);
+                    let dy_s = mul(cx, dy, k_ellip);
+                    let ellip = vec2(cx, dx, dy_s);
+                    let d = length(cx, ellip);
+                    let r_var = affine(cx, jr, 0.35, 0.65);
+                    let rad = mul(cx, k_knot_rad, r_var);
+                    let closer = step(cx, d, best_d);
+                    best_rad = select(cx, closer, rad, best_rad);
+                    best_d = min(cx, best_d, d);
+                }
+            }
+            let norm_d = div(cx, best_d, best_rad);
+            let k_22 = k(cx, 2.2);
+            let inf_sm = smoothstep(cx, zero, k_22, norm_d);
+            let influence = complement(cx, inf_sm);
+            let k_055 = k(cx, 0.55);
+            let k_115 = k(cx, 1.15);
+            let km_sm = smoothstep(cx, k_055, k_115, norm_d);
+            knot_mask = complement(cx, km_sm);
+            let k_32 = k(cx, 3.2);
+            let deflect = mul(cx, influence, k_32);
+            let clamped_nd = clamp(cx, norm_d, zero, one);
+            let inv_nd = complement(cx, clamped_nd);
+            let core_rings = mul(cx, knot_mask, inv_nd);
+            let k_25 = k(cx, 2.5);
+            let core_push = mul(cx, core_rings, k_25);
+            let total_push = add(cx, deflect, core_push);
+            phase = add(cx, phase, total_push);
+        }
+
+        if self.output == WoodOutput::KnotMask {
+            return knot_mask;
+        }
+
+        let r_frac = fract(cx, phase);
+        let k_078 = k(cx, 0.78);
+        let rise = smoothstep(cx, zero, k_078, r_frac);
+        let fall_sm = smoothstep(cx, k_078, one, r_frac);
+        let fall = complement(cx, fall_sm);
+        let soft_ring = mul(cx, rise, fall);
+        let k_012 = k(cx, 0.12);
+        let sharp_edge = k(cx, 0.48 - 0.30 * self.ring_sharpness);
+        let crisp_ring = smoothstep(cx, k_012, sharp_edge, soft_ring);
+        let k_sharp = k(cx, self.ring_sharpness);
+        let rings_val = mix(cx, soft_ring, crisp_ring, k_sharp);
+
+        if self.output == WoodOutput::Rings {
+            return clamp(cx, rings_val, zero, one);
+        }
+
+        let f1 = perlin_octave(
+            cx,
+            uv,
+            [self.period[0] * 8, self.period[1]],
+            self.seed.wrapping_add(11),
+        );
+        let f2 = perlin_octave(
+            cx,
+            uv,
+            [self.period[0] * 16, self.period[1] * 2],
+            self.seed.wrapping_add(17),
+        );
+        let fibres = mix(cx, f1, f2, half);
+        let k_062 = k(cx, 0.62);
+        let k_088 = k(cx, 0.88);
+        let vessel_raw = smoothstep(cx, k_062, k_088, f2);
+        let earlywood = complement(cx, rings_val);
+        let ew_weight = affine(cx, earlywood, 0.75, 0.25);
+        let pores = mul(cx, vessel_raw, ew_weight);
+
+        if self.output == WoodOutput::Pores {
+            return clamp(cx, pores, zero, one);
+        }
+
+        let k_fib = k(cx, 0.45 * self.fibre_strength);
+        let base_grain = mix(cx, rings_val, fibres, k_fib);
+        let k_022 = k(cx, 0.22);
+        let pore_dip = mul(cx, pores, k_022);
+        let pitted = sub(cx, base_grain, pore_dip);
+        let k_028 = k(cx, 0.28);
+        let knot_dip = mul(cx, knot_mask, k_028);
+        let knotted = sub(cx, pitted, knot_dip);
+        clamp(cx, knotted, zero, one)
+    }
+}
+
+/// Brush direction for [`AnisotropicStreak`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum StreakDirection {
+    /// Fine brush scratches running along `u` (compressed across `v`).
+    AlongU,
+    /// Fine brush scratches running along `v` (compressed across `u`).
+    #[default]
+    AlongV,
+    /// Concentric lathe-spun / shield-boss circular brush rings centred at
+    /// `(0.5, 0.5)`.
+    Spun,
+}
+
+/// Multi-octave directional micro-scratch / brushed-metal / combed-silk streak
+/// generator.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[must_use]
+pub struct AnisotropicStreak {
+    /// Base lattice period `[u, v]` (used by `AlongU` and `AlongV`).
+    pub period: [u32; 2],
+    /// Cross-streak compression ratio (`2..=64`).
+    pub stretch: u32,
+    /// Number of harmonic streak octaves (`1..=5`).
+    pub octaves: u32,
+    /// Scratch groove crispness in `0..=1`.
+    pub sharpness: f32,
+    /// Linear (`AlongU`, `AlongV`) or concentric (`Spun`) streak orientation.
+    pub direction: StreakDirection,
+    /// Random seed.
+    pub seed: u32,
+}
+
+impl Default for AnisotropicStreak {
+    fn default() -> Self {
+        Self {
+            period: [2, 2],
+            stretch: 16,
+            octaves: 3,
+            sharpness: 0.35,
+            direction: StreakDirection::default(),
+            seed: 0,
+        }
+    }
+}
+
+impl AnisotropicStreak {
+    /// Create a directional streak generator.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set equal base periods on both axes.
+    pub fn period(mut self, period: u32) -> Self {
+        self.period = [period, period];
+        self
+    }
+
+    /// Set `[u, v]` base periods.
+    pub fn periods(mut self, u: u32, v: u32) -> Self {
+        self.period = [u, v];
+        self
+    }
+
+    /// Set cross-streak frequency multiplier (`2..=64`).
+    pub fn stretch(mut self, stretch: u32) -> Self {
+        self.stretch = stretch;
+        self
+    }
+
+    /// Set harmonic octave count (`1..=5`).
+    pub fn octaves(mut self, octaves: u32) -> Self {
+        self.octaves = octaves;
+        self
+    }
+
+    /// Set groove sharpness (`0..=1`).
+    pub fn sharpness(mut self, sharpness: f32) -> Self {
+        self.sharpness = sharpness;
+        self
+    }
+
+    /// Set streak direction (`AlongU`, `AlongV`, `Spun`).
+    pub fn direction(mut self, direction: StreakDirection) -> Self {
+        self.direction = direction;
+        self
+    }
+
+    /// Set random seed.
+    pub fn seed(mut self, seed: u32) -> Self {
+        self.seed = seed;
+        self
+    }
+
+    /// Base repeat lattice for `AlongU` / `AlongV`.
+    pub(crate) fn base_period(&self) -> [u32; 2] {
+        match self.direction {
+            StreakDirection::AlongU => {
+                [self.period[0], self.period[1].saturating_mul(self.stretch)]
+            }
+            StreakDirection::AlongV => {
+                [self.period[0].saturating_mul(self.stretch), self.period[1]]
+            }
+            StreakDirection::Spun => [1, 1],
+        }
+    }
+
+    /// Finest octave cell count per axis.
+    pub(crate) fn finest_lattice(&self) -> [u32; 2] {
+        let factor = 2_u32.saturating_pow(self.octaves.saturating_sub(1));
+        match self.direction {
+            StreakDirection::AlongU | StreakDirection::AlongV => {
+                let base = self.base_period();
+                [
+                    base[0].saturating_mul(factor),
+                    base[1].saturating_mul(factor),
+                ]
+            }
+            StreakDirection::Spun => {
+                let radial = self.stretch.saturating_mul(2).saturating_mul(factor);
+                [radial, radial]
+            }
+        }
+    }
+}
+
+ports!(AnisotropicStreak, Output::Fixed(ValueType::Float));
+
+impl Check for AnisotropicStreak {
+    fn check(&self, path: &str) -> Result<(), GraphError> {
+        check_period(self.period, path)?;
+        require(
+            (2..=64).contains(&self.stretch),
+            &format!("{path}.stretch"),
+            "stretch must be in 2..=64",
+        )?;
+        require(
+            (1..=5).contains(&self.octaves),
+            &format!("{path}.octaves"),
+            "octaves must be in 1..=5",
+        )?;
+        check_unit(self.sharpness, "sharpness", path)?;
+        let finest = self.finest_lattice();
+        require(
+            finest[0] <= MAX_PERIOD && finest[1] <= MAX_PERIOD,
+            &format!("{path}.stretch"),
+            &format!(
+                "finest streak lattice {}x{} exceeds {MAX_PERIOD}",
+                finest[0], finest[1]
+            ),
+        )
+    }
+}
+
+impl Lower for AnisotropicStreak {
+    fn lower(&self, cx: &mut Lowering, _inputs: &NodeInputs) -> ValueId {
+        let raw_uv = cx.uv();
+        let uv = fract(cx, raw_uv);
+        let zero = k(cx, 0.0);
+        let one = k(cx, 1.0);
+        let half = k(cx, 0.5);
+        let two = k(cx, 2.0);
+
+        let raw = match self.direction {
+            StreakDirection::AlongU | StreakDirection::AlongV => {
+                let base = self.base_period();
+                let mut sum = zero;
+                let mut amp = 1.0_f32;
+                let mut total_amp = 0.0_f32;
+                for oct in 0..self.octaves {
+                    let f = 2_u32.saturating_pow(oct);
+                    let p = [base[0] * f, base[1] * f];
+                    let sample = perlin_octave(cx, uv, p, self.seed.wrapping_add(oct));
+                    let k_amp = k(cx, amp);
+                    let weighted = mul(cx, sample, k_amp);
+                    sum = add(cx, sum, weighted);
+                    total_amp += amp;
+                    amp *= 0.5;
+                }
+                let k_tot = k(cx, total_amp.max(1e-6));
+                div(cx, sum, k_tot)
+            }
+            StreakDirection::Spun => {
+                let centred = about_centre(cx, uv);
+                let (around, radius) = polar(cx, centred);
+                let r_two = mul(cx, radius, two);
+                let r_norm = clamp(cx, r_two, zero, one);
+                let polar_uv = vec2(cx, around, r_norm);
+                let mut sum = zero;
+                let mut amp = 1.0_f32;
+                let mut total_amp = 0.0_f32;
+                for oct in 0..self.octaves {
+                    let f = 2_u32.saturating_pow(oct);
+                    let p = [self.period[0] * f, self.stretch * f];
+                    let sample = perlin_octave(cx, polar_uv, p, self.seed.wrapping_add(oct));
+                    let k_amp = k(cx, amp);
+                    let weighted = mul(cx, sample, k_amp);
+                    sum = add(cx, sum, weighted);
+                    total_amp += amp;
+                    amp *= 0.5;
+                }
+                let k_tot = k(cx, total_amp.max(1e-6));
+                let spun = div(cx, sum, k_tot);
+                let k_005 = k(cx, 0.05);
+                let inner_fade = smoothstep(cx, zero, k_005, radius);
+                let k_038 = k(cx, 0.38);
+                let k_048 = k(cx, 0.48);
+                let outer_sm = smoothstep(cx, k_038, k_048, radius);
+                let outer_fade = complement(cx, outer_sm);
+                let envelope = mul(cx, inner_fade, outer_fade);
+                mix(cx, half, spun, envelope)
+            }
+        };
+
+        if self.sharpness <= 0.0 {
+            return clamp(cx, raw, zero, one);
+        }
+        let diff_half = sub(cx, raw, half);
+        let abs_diff = abs(cx, diff_half);
+        let abs_two = mul(cx, abs_diff, two);
+        let folded = complement(cx, abs_two);
+        let k_sharp = k(cx, self.sharpness);
+        let mixed = mix(cx, raw, folded, k_sharp);
+        clamp(cx, mixed, zero, one)
+    }
+}
+
+/// Which channel [`HammeredMetal`] emits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum HammeredOutput {
+    /// Concave hammer-blow facets meeting at smooth-minimum forged ridges
+    /// (`0..=1`).
+    #[default]
+    Height,
+    /// Mask (`0..=1`) isolating the raised ridges between hammer strikes for
+    /// bright polished wear.
+    RidgeMask,
+    /// Per-strike scalar cell ID (`(0, 1]`) for [`CellTilt`](super::CellTilt)
+    /// specular facet breakup.
+    CellId,
+}
+
+/// Hand-forged hammered metal dimples: shallow quadratic Voronoi strike bowls
+/// blended across smooth-minimum ridges.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[must_use]
+pub struct HammeredMetal {
+    /// Strike grid repeats `[u, v]` across UV `[0, 1)`.
+    pub period: [u32; 2],
+    /// Strike centre randomness in `0..=1`.
+    pub jitter: f32,
+    /// Ridge fillet smoothness between adjacent hammer blows in `0..=1`.
+    pub bevel_smoothness: f32,
+    /// Strike-to-strike depth variation in `0..=1`.
+    pub depth_variation: f32,
+    /// Which channel to emit.
+    pub output: HammeredOutput,
+    /// Random seed.
+    pub seed: u32,
+}
+
+impl Default for HammeredMetal {
+    fn default() -> Self {
+        Self {
+            period: [8, 8],
+            jitter: 0.85,
+            bevel_smoothness: 0.25,
+            depth_variation: 0.4,
+            output: HammeredOutput::default(),
+            seed: 0,
+        }
+    }
+}
+
+impl HammeredMetal {
+    /// Create a forged hammer-strike generator.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set equal strike counts on both axes.
+    pub fn period(mut self, period: u32) -> Self {
+        self.period = [period, period];
+        self
+    }
+
+    /// Set `[u, v]` strike counts.
+    pub fn periods(mut self, u: u32, v: u32) -> Self {
+        self.period = [u, v];
+        self
+    }
+
+    /// Set strike centre jitter (`0..=1`).
+    pub fn jitter(mut self, jitter: f32) -> Self {
+        self.jitter = jitter;
+        self
+    }
+
+    /// Set ridge bevel smoothness (`0..=1`).
+    pub fn bevel_smoothness(mut self, smoothness: f32) -> Self {
+        self.bevel_smoothness = smoothness;
+        self
+    }
+
+    /// Set per-strike depth variation (`0..=1`).
+    pub fn depth_variation(mut self, variation: f32) -> Self {
+        self.depth_variation = variation;
+        self
+    }
+
+    /// Select output (`Height`, `RidgeMask`, `CellId`).
+    pub fn output(mut self, output: HammeredOutput) -> Self {
+        self.output = output;
+        self
+    }
+
+    /// Set random seed.
+    pub fn seed(mut self, seed: u32) -> Self {
+        self.seed = seed;
+        self
+    }
+}
+
+ports!(HammeredMetal, Output::Fixed(ValueType::Float));
+
+impl Check for HammeredMetal {
+    fn check(&self, path: &str) -> Result<(), GraphError> {
+        check_period(self.period, path)?;
+        check_unit(self.jitter, "jitter", path)?;
+        check_unit(self.bevel_smoothness, "bevel_smoothness", path)?;
+        check_unit(self.depth_variation, "depth_variation", path)
+    }
+}
+
+impl Lower for HammeredMetal {
+    fn lower(&self, cx: &mut Lowering, _inputs: &NodeInputs) -> ValueId {
+        let raw_uv = cx.uv();
+        let uv = fract(cx, raw_uv);
+        let repeats = k2(cx, count(self.period[0]), count(self.period[1]));
+        let coord = mul(cx, uv, repeats);
+        let base = floor(cx, coord);
+        let inside = sub(cx, coord, base);
+        let zero = k(cx, 0.0);
+        let one = k(cx, 1.0);
+        let half2 = k2(cx, 0.5, 0.5);
+        let k_jit = k(cx, 0.45 * self.jitter);
+        let k_dep = k(cx, 0.35 * self.depth_variation);
+
+        let mut best_surf = k(cx, FURTHEST);
+        let mut second_surf = k(cx, FURTHEST);
+        let mut best_cell = base;
+
+        for down in -1..=1 {
+            for across in -1..=1 {
+                let off = k2(cx, whole(across), whole(down));
+                let cell = add(cx, base, off);
+                let jx = signed_hash(cx, cell, repeats, self.seed);
+                let jy = signed_hash(cx, cell, repeats, self.seed.wrapping_add(SALT));
+                let jd = cell_hash(cx, cell, repeats, self.seed.wrapping_add(0xC2B2_AE35));
+                let j_raw = vec2(cx, jx, jy);
+                let jitter_vec = mul(cx, j_raw, k_jit);
+                let c_local = add(cx, half2, jitter_vec);
+                let centre = add(cx, off, c_local);
+                let diff = sub(cx, inside, centre);
+                let d2 = dot(cx, diff, diff);
+                let depth_off = mul(cx, jd, k_dep);
+                let surf = add(cx, d2, depth_off);
+
+                let closer = step(cx, surf, best_surf);
+                let loser = max(cx, surf, best_surf);
+                second_surf = min(cx, second_surf, loser);
+                best_cell = select(cx, closer, cell, best_cell);
+                best_surf = min(cx, best_surf, surf);
+            }
+        }
+
+        match self.output {
+            HammeredOutput::Height => {
+                let shaped = if self.bevel_smoothness > 0.0 {
+                    let w = 0.02 + 0.38 * self.bevel_smoothness;
+                    let gap = sub(cx, second_surf, best_surf);
+                    let k_inv_w = k(cx, 1.0 / w);
+                    let gap_norm = mul(cx, gap, k_inv_w);
+                    let h_raw = complement(cx, gap_norm);
+                    let h = clamp(cx, h_raw, zero, one);
+                    let h2 = mul(cx, h, h);
+                    let k_qw = k(cx, 0.25 * w);
+                    let fillet = mul(cx, k_qw, h2);
+                    sub(cx, best_surf, fillet)
+                } else {
+                    best_surf
+                };
+                let k_12 = k(cx, 1.2);
+                let scaled = mul(cx, shaped, k_12);
+                clamp(cx, scaled, zero, one)
+            }
+            HammeredOutput::RidgeMask => {
+                let gap = sub(cx, second_surf, best_surf);
+                let ridge_w = k(cx, 0.06 + 0.24 * self.bevel_smoothness);
+                let sm = smoothstep(cx, zero, ridge_w, gap);
+                complement(cx, sm)
+            }
+            HammeredOutput::CellId => {
+                let raw = cell_hash(cx, best_cell, repeats, self.seed.wrapping_add(CELL_SALT));
+                affine(cx, raw, 0.999, 0.001)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{TilePattern, Tiles, bond_period};

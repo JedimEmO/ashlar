@@ -27,7 +27,7 @@ and it is what keeps a C++ toolchain out of your game's build.
 
 The content itself is Rust in both halves.
 Buildings are recipes written with `ashlar`, and materials are graphs from
-`ashlar-material`, starting from its default library of forty surfaces.
+`ashlar-material`, starting from its default library of fifty-three surfaces.
 Nothing baked is ever the source; the files are regenerated whenever the Rust changes.
 
 ## Dependencies

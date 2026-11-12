@@ -29,12 +29,14 @@ use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 
 use ashlar_material::{
-    Channel, MaterialGraph, MaterialGraphBuilder, MaterialGraphLibrary, MathOp, PbrOutput,
+    BrickOutput, CellEdgeProfile, Channel, MaterialGraph, MaterialGraphBuilder,
+    MaterialGraphLibrary, MathOp, PbrOutput,
     bake::{BakeRequest, Planes, rasterise, rasterise_with},
     ir::{Target, lower},
     nodes::{
-        Blur, Buffer, Curvature, CurvatureKind, Decompose, Dilate, Distance, EdgeDetect, Erode,
-        Invert, Math, Noise, OcclusionFromHeight, Uv,
+        Blur, Bricks, Buffer, CellEdge, CellTilt, CellUv, Curvature, CurvatureKind, Decompose,
+        Dilate, Distance, EdgeDetect, Erode, Invert, Math, Noise, OcclusionFromHeight, Uv, Voronoi,
+        VoronoiOutput,
     },
     planes::{BakeCache, PlaneKey, plane_closure, plane_keys, rasterise_buffers, rasterise_wanted},
 };
@@ -1026,5 +1028,65 @@ fn slope_min_max_preserve_order_and_have_distinct_cache_keys() {
     assert_eq!(
         ron::from_str::<Blur>(&encoded).unwrap().slope_mode,
         SlopeMode::Min
+    );
+}
+
+#[test]
+fn cell_uv_tilt_and_edge_wrap_seamlessly_across_straddling_bricks() {
+    // Running-bond bricks have every odd row straddling the u = 0 / u = 1 seam!
+    // Unwrapped toroidal flood-fill must give a straddling brick one continuous
+    // [0..1] local UV ramp rather than resetting at u = 0.
+    let bricks = Bricks::new().rows(2).columns(2).offset(0.5).mortar(0.08);
+    let graph = wired()
+        .node("id_raw", bricks.output(BrickOutput::Id))
+        .node("mask", bricks.output(BrickOutput::Mask))
+        .node("id", Math::new(MathOp::Mul, "id_raw", "mask"))
+        .node("cuv", CellUv::new("id").variation(0.0))
+        .node("lu", Decompose::new("cuv", Channel::R))
+        .node("tilt", CellTilt::new("id").amount(0.8).seed(7))
+        .node(
+            "edge",
+            CellEdge::new("id")
+                .width(0.06)
+                .profile(CellEdgeProfile::Smooth),
+        )
+        .output(
+            PbrOutput::new()
+                .roughness("lu")
+                .metallic("tilt")
+                .occlusion("edge"),
+        )
+        .into_graph();
+    let p = planes(&graph, N);
+
+    // Row 1 (y = 3 * N / 4) straddles u = 0: just left of seam (x = N - 2) is
+    // near the middle of the straddling brick (~0.49), and just right of seam
+    // (x = 1) continues smoothly (~0.51) instead of jumping back to 0.
+    let y_odd = 3 * N / 4;
+    let left_lu = at(&p.roughness, N - 2, y_odd);
+    let right_lu = at(&p.roughness, 1, y_odd);
+    assert!(
+        right_lu > left_lu && (right_lu - left_lu) < 0.08,
+        "straddling brick CellUv jumped across seam: left={left_lu}, right={right_lu}"
+    );
+    let left_edge = at(&p.occlusion, N - 1, y_odd);
+    let right_edge = at(&p.occlusion, 0, y_odd);
+    assert!(
+        left_edge > 0.85 && right_edge > 0.85,
+        "straddling brick interior falsely treated seam as cell edge: {left_edge}, {right_edge}"
+    );
+
+    // Touching Voronoi cells (no background mortar) still detect boundaries in CellEdge!
+    let vor_graph = wired()
+        .node("cid", Voronoi::new().period(4).output(VoronoiOutput::Cell))
+        .node("cedge", CellEdge::new("cid").width(0.05))
+        .output(PbrOutput::new().roughness("cedge"))
+        .into_graph();
+    let vp = planes(&vor_graph, N).roughness;
+    let min_v = vp.iter().copied().fold(1.0_f32, f32::min);
+    let max_v = vp.iter().copied().fold(0.0_f32, f32::max);
+    assert!(
+        min_v < 0.05 && max_v > 0.95,
+        "Voronoi CellEdge range {min_v}..{max_v}"
     );
 }

@@ -1030,3 +1030,262 @@ impl Lower for Buffer {
         buffered(cx, inputs.value("input"), Filter::None, self.resolution)
     }
 }
+
+/// Flood-filled local `[0, 1]` UV coordinates per connected island of a scalar
+/// cell-ID field (`Bricks`, `Tiles`, `Voronoi`, `Weave`, `Splatter`).
+///
+/// Texels at or below zero are background (`[0, 0]`). Islands straddling the UV
+/// seam are unwrapped across the torus so a brick or stone crossing `u = 0` or
+/// `v = 0` receives one continuous `[0, 1]` local frame rather than splitting in
+/// two. Pair with [`Warp`](crate::nodes::Warp) (or feed as a coordinate offset)
+/// so continuous wood grain, veins or brush strokes jump randomly from plank to
+/// plank instead of running unbroken across joints.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[must_use]
+pub struct CellUv {
+    /// Scalar cell-ID field (`<= 0` is background).
+    pub id: Input,
+    /// Per-cell random UV offset amount in `0..=1`.
+    pub variation: f32,
+    /// Seed for the per-cell UV offset.
+    pub seed: u32,
+}
+
+impl Default for CellUv {
+    fn default() -> Self {
+        Self {
+            id: Input::default(),
+            variation: 0.0,
+            seed: 0,
+        }
+    }
+}
+
+impl CellUv {
+    /// Derive local `[0, 1]` UVs from a cell-ID field.
+    pub fn new(id: impl Into<Input>) -> Self {
+        Self {
+            id: id.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Set how far each cell randomly shifts its local `[0, 1]` UV origin.
+    pub fn variation(mut self, variation: f32) -> Self {
+        self.variation = variation;
+        self
+    }
+
+    /// Set the random seed.
+    pub fn seed(mut self, seed: u32) -> Self {
+        self.seed = seed;
+        self
+    }
+}
+
+ports!(
+    CellUv,
+    Output::Fixed(ValueType::Vec2),
+    "id": Float => id,
+);
+
+impl Check for CellUv {
+    fn check(&self, path: &str) -> Result<(), GraphError> {
+        check_unit(self.variation, "variation", path)
+    }
+}
+
+impl Lower for CellUv {
+    fn lower(&self, cx: &mut Lowering, inputs: &NodeInputs) -> ValueId {
+        buffered(
+            cx,
+            inputs.value("id"),
+            Filter::CellUv {
+                variation: self.variation,
+                seed: self.seed,
+            },
+            None,
+        )
+    }
+}
+
+/// Flood-filled random linear height tilt per connected cell island, centred on
+/// `0.5`.
+///
+/// Gives individual cobbles, roof slates, armour scales or stained-glass panes
+/// slight out-of-plane angle variation so specular highlights break up across a
+/// wall or roof instead of reflecting as one mirror-flat sheet.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[must_use]
+pub struct CellTilt {
+    /// Scalar cell-ID field (`<= 0` is background, which stays at `0.5`).
+    pub id: Input,
+    /// Tilt amplitude in `0..=1` around `0.5`.
+    pub amount: f32,
+    /// Seed for each island's tilt direction and slope.
+    pub seed: u32,
+}
+
+impl Default for CellTilt {
+    fn default() -> Self {
+        Self {
+            id: Input::default(),
+            amount: 0.5,
+            seed: 0,
+        }
+    }
+}
+
+impl CellTilt {
+    /// Derive per-cell linear height ramps from a cell-ID field.
+    pub fn new(id: impl Into<Input>) -> Self {
+        Self {
+            id: id.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Set the tilt amplitude in `0..=1`.
+    pub fn amount(mut self, amount: f32) -> Self {
+        self.amount = amount;
+        self
+    }
+
+    /// Set the random seed.
+    pub fn seed(mut self, seed: u32) -> Self {
+        self.seed = seed;
+        self
+    }
+}
+
+ports!(
+    CellTilt,
+    Output::Fixed(ValueType::Float),
+    "id": Float => id,
+);
+
+impl Check for CellTilt {
+    fn check(&self, path: &str) -> Result<(), GraphError> {
+        check_unit(self.amount, "amount", path)
+    }
+}
+
+impl Lower for CellTilt {
+    fn lower(&self, cx: &mut Lowering, inputs: &NodeInputs) -> ValueId {
+        let raw = buffered(
+            cx,
+            inputs.value("id"),
+            Filter::CellTilt { seed: self.seed },
+            None,
+        );
+        let half = cx.constant(0.5);
+        let amount = cx.constant(self.amount);
+        let centred = cx.emit(Op::Sub, [raw, half]);
+        let scaled = cx.emit(Op::Mul, [centred, amount]);
+        cx.emit(Op::Add, [half, scaled])
+    }
+}
+
+/// Shaping curve for [`CellEdge`]'s inward edge bevel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum CellEdgeProfile {
+    /// Straight chamfer from `0` at the cell rim to `1` at [`CellEdge::width`].
+    Linear,
+    /// S-curve (`smoothstep`) bevel with soft foot and soft plateau.
+    #[default]
+    Smooth,
+    /// Rounded pillowed profile (`t * (2 - t)`), steep at the rim and domed
+    /// into the plateau.
+    Round,
+}
+
+/// Wrapped inward distance bevel from every cell boundary or empty background
+/// (`<= 0`) of a scalar cell-ID field.
+///
+/// Unlike [`Distance`], which only sees a binary mask and merges touching tiles
+/// into one blob, `CellEdge` detects boundaries between adjacent distinct cell
+/// IDs too — turning any `Voronoi(Cell)`, `Bricks(Id)` or `Splatter(CellId)`
+/// map into beveled stones, leaded stained-glass cames or pillowed ceramic
+/// tiles.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[must_use]
+pub struct CellEdge {
+    /// Scalar cell-ID field.
+    pub id: Input,
+    /// Inward bevel width in UV units (`(0, 1]`).
+    pub width: f32,
+    /// Cross-sectional bevel profile.
+    pub profile: CellEdgeProfile,
+}
+
+impl Default for CellEdge {
+    fn default() -> Self {
+        Self {
+            id: Input::default(),
+            width: 0.03,
+            profile: CellEdgeProfile::default(),
+        }
+    }
+}
+
+impl CellEdge {
+    /// Bevel inward from every cell boundary of `id`.
+    pub fn new(id: impl Into<Input>) -> Self {
+        Self {
+            id: id.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Set the inward bevel width in UV units (`(0, 1]`).
+    pub fn width(mut self, width: f32) -> Self {
+        self.width = width;
+        self
+    }
+
+    /// Choose the bevel profile curve.
+    pub fn profile(mut self, profile: CellEdgeProfile) -> Self {
+        self.profile = profile;
+        self
+    }
+}
+
+ports!(
+    CellEdge,
+    Output::Fixed(ValueType::Float),
+    "id": Float => id,
+);
+
+impl Check for CellEdge {
+    fn check(&self, path: &str) -> Result<(), GraphError> {
+        require(
+            self.width > 0.0 && self.width <= 1.0 && self.width.is_finite(),
+            &format!("{path}.width"),
+            "width must be in (0, 1]",
+        )
+    }
+}
+
+impl Lower for CellEdge {
+    fn lower(&self, cx: &mut Lowering, inputs: &NodeInputs) -> ValueId {
+        let distance = buffered(cx, inputs.value("id"), Filter::CellDistance, None);
+        let width = cx.constant(self.width);
+        let zero = cx.constant(0.0);
+        let one = cx.constant(1.0);
+        let raw = cx.emit(Op::Div, [distance, width]);
+        let t = cx.emit(Op::Clamp, [raw, zero, one]);
+        match self.profile {
+            CellEdgeProfile::Linear => t,
+            CellEdgeProfile::Smooth => cx.emit(Op::Smoothstep, [zero, one, t]),
+            CellEdgeProfile::Round => {
+                let two = cx.constant(2.0);
+                let two_minus_t = cx.emit(Op::Sub, [two, t]);
+                cx.emit(Op::Mul, [t, two_minus_t])
+            }
+        }
+    }
+}

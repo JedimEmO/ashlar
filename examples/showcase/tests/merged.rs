@@ -1,12 +1,9 @@
 //! The corporate tower and block unioned by storey: the grouping the research
 //! spike measured, the materials it keeps, and what the merge costs.
 use std::collections::BTreeSet;
-use std::time::Instant;
 
-use ashlar::{Damage, DamageLog};
-use ashlar_manifold::{GroupSolids, ManifoldMesher, mesh_building};
+use ashlar_manifold::{ManifoldMesher, mesh_building};
 use ashlar_showcase::corporate;
-use glam::DVec3;
 
 /// The tower every test here merges: four upper storeys over the podium.
 fn tower() -> ashlar::Building {
@@ -219,128 +216,4 @@ fn merge_timing() {
         println!("  {:<28} {:>8} {:>10}", "merged total", "", merged_total);
         println!("  {name}: {merged_total} merged triangles vs {placed} unmerged placed");
     }
-}
-
-/// What a hit on a kept storey group costs, and what it leaves.
-///
-/// The tower is unioned by storey; the group with the most triangles is the
-/// largest chunk a hit can re-mesh, so it is the worst case this path has to
-/// answer. The blast is placed on the group's own vertex nearest the middle of
-/// its lowest-Z face, so the bite is real rather than a tangent miss.
-#[test]
-#[ignore = "timing; run with --ignored --nocapture"]
-fn hit_timing() {
-    let mesher = ManifoldMesher::default();
-    let merged = corporate::merged_by_storey(tower()).expect("merged tower");
-    assert!(
-        merged.recipe().materials.contains_key("stone"),
-        "the tower's palette binds the blast's slot"
-    );
-
-    // One build only to choose the target and the bite points; the fresh builds
-    // below answer the same geometry and are what the timing runs on.
-    let (_, first) = GroupSolids::build(&merged, &DamageLog::default(), mesher).expect("solids");
-    let (target_id, centre, warm_centre) = {
-        let (_, group) = first
-            .groups
-            .iter()
-            .enumerate()
-            .max_by_key(|(_, group)| {
-                group
-                    .batches
-                    .iter()
-                    .map(|batch| batch.mesh.triangle_count())
-                    .sum::<usize>()
-            })
-            .expect("a group");
-        let bounds = group.bounds.expect("the group has bounds");
-        let nearest_to = |target: DVec3| {
-            group
-                .batches
-                .iter()
-                .flat_map(|batch| &batch.mesh.positions)
-                .copied()
-                .min_by(|a, b| {
-                    a.distance_squared(target)
-                        .total_cmp(&b.distance_squared(target))
-                })
-                .expect("the group has vertices")
-        };
-        let centre = nearest_to(DVec3::new(
-            f64::midpoint(bounds[0].x, bounds[1].x),
-            f64::midpoint(bounds[0].y, bounds[1].y),
-            bounds[0].z,
-        ));
-        // A second bite on the opposite face, clear of the first, to be the
-        // untimed hit that settles the contacts the timed hit then finds.
-        let warm_centre = nearest_to(DVec3::new(
-            f64::midpoint(bounds[0].x, bounds[1].x),
-            f64::midpoint(bounds[0].y, bounds[1].y),
-            bounds[1].z,
-        ));
-        (group.id.clone(), centre, warm_centre)
-    };
-    let damage = Damage::blast(centre.to_array(), 1.5, "stone").collapsing();
-    let warmup = Damage::blast(warm_centre.to_array(), 1.5, "stone").collapsing();
-
-    let mut cold_best = f64::INFINITY;
-    let mut warm_best = f64::INFINITY;
-    let mut debris_pieces = 0;
-    let mut debris_volume = 0.0;
-    let mut triangles_before = 0;
-    let mut triangles_after = 0;
-    for _ in 0..5 {
-        // The old-style cold number: the hit is the first thing a fresh build
-        // does, so every contact is asked cold.
-        let (mut solids, answer) =
-            GroupSolids::build(&merged, &DamageLog::default(), mesher).expect("solids");
-        let group = answer
-            .groups
-            .iter()
-            .find(|group| group.id == target_id)
-            .expect("the target group");
-        triangles_before = group
-            .batches
-            .iter()
-            .map(|batch| batch.mesh.triangle_count())
-            .sum();
-
-        let started = Instant::now();
-        let hits = solids.apply(&damage).expect("a hit");
-        cold_best = cold_best.min(started.elapsed().as_secs_f64() * 1000.0);
-
-        debris_pieces = 0;
-        debris_volume = 0.0;
-        triangles_after = triangles_before;
-        for hit in &hits {
-            if hit.group.id != target_id {
-                continue;
-            }
-            triangles_after = hit
-                .group
-                .batches
-                .iter()
-                .map(|batch| batch.mesh.triangle_count())
-                .sum();
-            for debris in &hit.debris {
-                debris_pieces += 1;
-                debris_volume += debris.volume;
-            }
-        }
-
-        // The warm number: one untimed collapsing hit elsewhere on the same
-        // group settles the contacts between the groups the timed hit does not
-        // change, so the timed hit finds those answers cached.
-        let (mut solids, _) =
-            GroupSolids::build(&merged, &DamageLog::default(), mesher).expect("solids");
-        solids.apply(&warmup).expect("a warm-up hit");
-        let started = Instant::now();
-        solids.apply(&damage).expect("a hit");
-        warm_best = warm_best.min(started.elapsed().as_secs_f64() * 1000.0);
-    }
-    println!(
-        "hit_timing: cold {cold_best:.1} ms, warm {warm_best:.1} ms, \
-         debris {debris_pieces} pieces {debris_volume:.6} m^3"
-    );
-    println!("  group {target_id}: {triangles_before} triangles before, {triangles_after} after");
 }

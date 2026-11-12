@@ -7,7 +7,8 @@ with levels of detail, collision proxies and rooms.
 
 **[Live demo](https://jedimemo.github.io/ashlar/demo/)** ·
 **[Manual](https://jedimemo.github.io/ashlar/book/)** ·
-**[API docs](https://jedimemo.github.io/ashlar/api/ashlar/)**
+**[API docs](https://jedimemo.github.io/ashlar/api/ashlar/)** ·
+**[Roadmap](ROADMAP.md)**
 
 | | |
 | --- | --- |
@@ -48,29 +49,32 @@ let wall = Building::builder("example:wall")
     .build()?;
 ```
 
-The element names a slot, the building binds it to `library:brick` from the default library of forty surfaces,
+The element names a slot, the building binds it to `library:brick` from the default library of fifty-three surfaces,
 and the cutter runs through the wall, so each bay has a door-sized opening.
 [Getting started](docs/guide/getting-started.md) takes it from here to the screen.
 
 ## Two halves
 
 The *content step* is a small binary in your game's repository that runs when content changes.
-It meshes every building at every level of detail and bakes every material to KTX2,
+It meshes every building at every level of detail, generates rocks, trees and terrain chunks, and bakes every material to KTX2,
 and it is the only place the geometry kernel and the graph engine are linked.
 
-The *game* adds `AshlarPlugin`, spawns an `AshlarBuilding`, and gets meshes, distance bands, collision proxies and rooms.
+The *game* adds `AshlarPlugin`, spawns an `AshlarBuilding` (or streams a `WorldManifest` with `AshlarWorldPlugin`), and gets meshes, distance bands, collision proxies and rooms.
 It links neither the kernel nor the graph engine, so a shipped game has no C++ toolchain in its build
 and spends no frame time baking.
 
 | Crate | What it is | Half |
 | --- | --- | --- |
-| [`ashlar`](crates/ashlar/README.md) | The domain: parts, instances, slots, sockets, rooms, terrain fitting, levels of detail, the `.ashlar` file | both |
-| [`ashlar-surface`](crates/ashlar-surface/README.md) | The material vocabulary both halves share | both |
+| [`ashlar`](crates/ashlar/README.md) | The domain: parts, curves, sweeps, lofts, deformers, instances, slots, sockets, rooms, terrain fitting, levels of detail, `WorldManifest`, and the `.ashlar` file | both |
+| [`ashlar-surface`](crates/ashlar-surface/README.md) | The material vocabulary both halves share, including multi-lobe PBR, terrain splat, water and weathering profiles | both |
 | [`ashlar-strands`](crates/ashlar-strands/README.md) | Grass, fur and moss from a baked strand set | game |
-| [`ashlar-bevy`](crates/ashlar-bevy/README.md) | The Bevy adapter: `AshlarPlugin` for games, tool features for authoring | game |
-| [`ashlar-manifold`](crates/ashlar-manifold/README.md) | The mesher, over the native [Manifold](https://github.com/elalish/manifold) kernel | content |
-| [`ashlar-material`](crates/ashlar-material/README.md) | Material graphs, the default library, the bake and the KTX2 export | content |
-| [`ashlar-content`](crates/ashlar-content/README.md) | The content step as a library | content |
+| [`ashlar-bevy`](crates/ashlar-bevy/README.md) | The Bevy adapter: `AshlarPlugin`, unified 32-byte PBR surface shader, atmosphere, weather and world streaming for games; tool features for authoring | game |
+| [`ashlar-manifold`](crates/ashlar-manifold/README.md) | The mesher and `CachedMesher`, over the native [Manifold](https://github.com/elalish/manifold) kernel | content |
+| [`ashlar-material`](crates/ashlar-material/README.md) | Material graphs, the default library of 53 surfaces, the bake and the KTX2 export | content |
+| [`ashlar-organic`](crates/ashlar-organic/README.md) | Deterministic rocks, cliffs, boulders, broadleaf trees, conifers and shrubs | content |
+| [`ashlar-terrain`](crates/ashlar-terrain/README.md) | Heightfield terrain chunks with building-pad grading, rivers, roads, cliff skirts and splat weights | content |
+| [`ashlar-world`](crates/ashlar-world/README.md) | Multi-chunk world authoring, cross-chunk stitching, biome scatter and `WorldManifest` generation | content |
+| [`ashlar-content`](crates/ashlar-content/README.md) | The content step as a library: buildings, props, materials, impostors and multi-chunk worlds | content |
 | [`ashlar-impostor`](crates/ashlar-impostor/README.md) | Bakes a prop into a hemi-octahedral impostor atlas, drawn far away as one quad | content |
 
 ## Try it
@@ -80,7 +84,9 @@ Anything that meshes also needs `cmake`, a C++ compiler and Git, because the fir
 and on Linux, Bevy's usual `libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev pkg-config`.
 
 ```sh
-just preview --scene corporate-block                                   # the authoring tool
+just preview --scene hero-gallery                                      # Gothic vault, stained glass, clinker boat, forged arms
+just preview --scene river-kingdom                                     # 2x2 streamed world: keep, cottage, twin bridges, river
+just preview --scene corporate-block                                   # the corporate kit
 just preview --scene metropolis --night --focus 30,2,10 --zoom 0.03    # a street, by night
 just preview --scene sheet-brick                                       # one material, twelve ways
 cargo run --release -p integration-content                             # the template: bake a village
@@ -102,12 +108,13 @@ ashlar-content = { git = "https://github.com/JedimEmO/ashlar" } # the content st
 
 | Where | What |
 | --- | --- |
-| `crates/` | The eight crates, each with a README and its own examples |
-| `examples/showcase` | The kits: corporate, the dark city, the sci-fi frontier, a house with an interior |
+| `crates/` | The eleven crates, each with a README and its own examples |
+| `examples/showcase` | The kits and worlds: hero gallery, medieval keep, timber cottage, river kingdom, corporate, dark city, sci-fi frontier |
 | `examples/integration-content`, `examples/integration-game` | The split a game copies: a content crate and a game crate |
 | `examples/web` | The browser demo |
 | `tools/ashlar-preview` | The authoring tool |
 | `docs/` | The manual: guides, the [decisions](docs/adr/README.md) behind the design, and material references |
+| `ROADMAP.md` | Architectural baseline and staged roadmap for upcoming sprints |
 | `.agents/skills` | Two compact references, for geometry and for materials, written for AI agents and readable by people |
 
 `just --list` shows every command, and `just ci` runs what continuous integration runs.

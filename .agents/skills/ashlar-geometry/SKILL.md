@@ -26,9 +26,13 @@ error path.
   `mirrored` when one closed surface is wanted.
 - A `Geometry` is a tree. The primitives are `cuboid`, `chamfered_cuboid`,
   `cylinder`, `extrude`, `revolve` (a `[radius, height]` profile turned about
-  Y, for domes, pods and tanks) and `hull`; `subtract`, `union`, `arrayed` and `mirrored` wrap
-  an existing tree in a new node. Every node carries its own `Pose`, applied
-  after the node evaluates, expressed in the parent node's frame.
+  Y, for domes, pods and tanks), `sweep_profile` (a `Profile2D` swept along a
+  `Spine3D`, with optional `CapBevel`), `loft` (`LoftStation` cross-sections
+  skinned along +Y or a `Spine3D`) and `hull`; `subtract`, `union`,
+  `intersect`, `arrayed`, `mirrored` and spatial deformers (`tapered`,
+  `twisted`, `bent`, `warped`) wrap an existing tree in a new node. Every node
+  carries its own `Pose`, applied after the node evaluates, expressed in the
+  parent node's frame.
 - An instance is placed at a pose or attached by sockets. A `Socket` is a
   named frame on a part. `Instance::attach` derives the pose at build time and
   writes it into the instance, so nothing downstream knows an attachment
@@ -105,7 +109,7 @@ placement belongs to the game that embeds the building.
    references, bindings, poses and attachments.
 6. Add a catalog scene. Add a variant to `Scene` in
    `examples/showcase/src/lib.rs`, route it in `building()`, and add a row to
-   the `SCENES` table in `tools/ashlar-preview/src/main.rs`. The
+   the `SCENES` table in `tools/ashlar-preview/src/catalog.rs`. The
    `materials` and `graphs` lookups default a new variant to the showcase's
    Rust library (`examples/showcase/src/library.rs` over
    `ashlar_material::stdlib`), so only a scene with its own palette needs a new
@@ -157,8 +161,9 @@ placement belongs to the game that embeds the building.
   part axes with one origin, so a wall of modules tiles continuously, but an
   angled face is foreshortened and a face seen from the far side is mirrored.
   `Cylindrical { axis }` puts arc length along U with one seam and falls back
-  to the plane mapping for caps. A non-default mode is applied after
-  evaluation: the mesh is unwelded, projected and welded again.
+  to the plane mapping for caps; `Sweep` maps cross-section perimeter around U
+  and spine arc length along V. `Element::uv_transform(UvTransform)` scales,
+  rotates or offsets an element's UVs in metre space.
 - Welding shares vertices where position, normal, UV and cut flag agree within
   `WELD_TOLERANCE`; creases, UV seams and the edge of a cut stay split. It is
   an optimization and never a repair, so a hole in a mesh is a geometry
@@ -217,10 +222,21 @@ placement belongs to the game that embeds the building.
   unique within one geometry. Mark the wall's cutter, not the liner's.
   `Room::new(id, size)` declares a box volume with a pose, a group and the
   portal ids opening onto it; it is data and is never meshed.
-- Damage is data and applies to merged buildings only. A `Damage` is a solid,
-  a pose and a slot bound in the building's own palette; `Damage::blast`
-  makes a ball from points we generate, never a kernel sphere. Standalone
-  elements are reported by `standalone_touched` and never cut.
+- Interactive picking and incremental re-meshing are built into the domain and
+  mesher. `MeshedBuilding::pick_ray(origin, direction)` and `resolve_face`
+  trace a building-space ray to the exact `(instance, part, element,
+  cutter_index, material_slot, is_cut)` provenance of the hit triangle, and
+  `ashlar_manifold::CachedMesher` caches evaluated parts by
+  `Part::content_hash()` so editing one part or moving an instance re-evaluates
+  only what changed.
+- Natural props, terrain chunks and multi-chunk worlds sit beside `ashlar`:
+  `ashlar-organic` generates deterministic rocks, cliffs, trees and shrubs as
+  `ashlar::prop::Prop`s; `ashlar-terrain` builds heightfield chunks with
+  building-pad grading, rivers, roads, cliff skirts and 4-layer splat weights;
+  and `ashlar-world` stitches multi-chunk `WorldSpec`s into a `WorldManifest`
+  cooked by `ashlar-content::Content::write_world` and streamed by
+  `ashlar_bevy::world::AshlarWorldPlugin`. `examples/showcase/src/hero_gallery.rs`
+  and `examples/showcase/src/world.rs` are the worked examples.
 - Attachment order in the file does not matter; cycles do. `build()` resolves
   attachments in dependency order, so a target may be declared later. `placed`
   after `attach` clears the attachment; `attach` after `placed` wins at build

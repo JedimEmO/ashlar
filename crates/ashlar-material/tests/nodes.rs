@@ -27,14 +27,16 @@ use ashlar_material::{
     ir::{Ir, Target, ir_hash, lower},
     luminance,
     nodes::{
-        Adjust, Blend, Blur, BlurKind, Bricks, Buffer, CircleMap, CircleSplatter, Clamp, Colorize,
-        Combine, Combine2, Curvature, CurvatureKind, CurvatureOutput, Curve, CutFlag, Decompose,
-        Dilate, Direction, DirectionalWarp, Distance, EdgeDetect, Erode, GradientWarp, GraphInput,
-        HeightToMask, IntensityWarp, Invert, Kaleidoscope, Levels, Math, Mirror, Mix, Noise,
-        NormalFromHeight, OcclusionFromHeight, Pattern, PatternKind, PatternMix, Scratches,
-        SdfCombine, SdfMask, Shape, ShapeOutput, Subgraph, Switch, Tile, TilePattern, Tiles, Time,
-        Transform, Triplanar, Uv, Voronoi, VoronoiMetric, VoronoiOutput, Warp, Weave, WeaveOutput,
-        WeavePattern, WorldMask, WorldNormal, WorldPos,
+        Adjust, AnisotropicStreak, Blend, Blur, BlurKind, Bricks, Buffer, CellEdge,
+        CellEdgeProfile, CellTilt, CellUv, CircleMap, CircleSplatter, Clamp, Colorize, Combine,
+        Combine2, Curvature, CurvatureKind, CurvatureOutput, Curve, CutFlag, Decompose, Dilate,
+        Direction, DirectionalWarp, Distance, EdgeDetect, Erode, GradientWarp, GraphInput,
+        HammeredMetal, HammeredOutput, HeightToMask, IntensityWarp, Invert, Kaleidoscope, Levels,
+        Math, Mirror, Mix, Noise, NormalFromHeight, OcclusionFromHeight, Pattern, PatternKind,
+        PatternMix, Scratches, SdfCombine, SdfMask, Shape, ShapeOutput, Splatter, SplatterOutput,
+        StreakDirection, Subgraph, Switch, Tile, TilePattern, Tiles, Time, Transform, Triplanar,
+        Uv, Voronoi, VoronoiMetric, VoronoiOutput, Warp, Weave, WeaveOutput, WeavePattern,
+        WoodGrain, WoodOutput, WorldMask, WorldNormal, WorldPos,
     },
     planes::{BakeCache, rasterise_buffers},
 };
@@ -3557,11 +3559,12 @@ fn bond() -> impl Strategy<Value = f32> {
 /// least to say about so far.
 fn subject(periods: &'static [u32]) -> BoxedStrategy<(&'static str, Node)> {
     prop_oneof![
-        12 => first_set(periods),
+        14 => first_set(periods),
         4 => second_set(periods),
         3 => pattern_set(periods),
         13 => third_set(periods),
-        6 => fourth_set(periods),
+        5 => fourth_set(periods),
+        5 => fifth_set(periods),
     ]
     .boxed()
 }
@@ -4068,6 +4071,110 @@ fn fourth_set(periods: &'static [u32]) -> BoxedStrategy<(&'static str, Node)> {
     .boxed()
 }
 
+/// Hero asset generators and height-blended splatter.
+fn fifth_set(periods: &'static [u32]) -> BoxedStrategy<(&'static str, Node)> {
+    let count = || prop::sample::select(periods);
+    prop_oneof![
+        (
+            1_u32..=4,
+            1_u32..=4,
+            2_u32..=12,
+            0_u32..=3,
+            prop::sample::select(vec![
+                WoodOutput::Grain,
+                WoodOutput::Rings,
+                WoodOutput::Pores,
+                WoodOutput::KnotMask,
+            ]),
+        )
+            .prop_map(|(u, v, rings, knots, out)| (
+                "WoodGrain",
+                Node::from(
+                    WoodGrain::new()
+                        .periods(u, v)
+                        .rings(rings)
+                        .knot_count(knots)
+                        .output(out),
+                ),
+            )),
+        (
+            1_u32..=4,
+            1_u32..=4,
+            2_u32..=16,
+            1_u32..=3,
+            prop::sample::select(vec![
+                StreakDirection::AlongU,
+                StreakDirection::AlongV,
+                StreakDirection::Spun,
+            ]),
+        )
+            .prop_map(|(u, v, stretch, octaves, dir)| (
+                "AnisotropicStreak",
+                Node::from(
+                    AnisotropicStreak::new()
+                        .periods(u, v)
+                        .stretch(stretch)
+                        .octaves(octaves)
+                        .direction(dir),
+                ),
+            )),
+        (
+            count(),
+            count(),
+            0.0_f32..1.0,
+            0.0_f32..1.0,
+            prop::sample::select(vec![
+                HammeredOutput::Height,
+                HammeredOutput::RidgeMask,
+                HammeredOutput::CellId,
+            ]),
+        )
+            .prop_map(|(u, v, jitter, bevel, out)| (
+                "HammeredMetal",
+                Node::from(
+                    HammeredMetal::new()
+                        .periods(u, v)
+                        .jitter(jitter)
+                        .bevel_smoothness(bevel)
+                        .output(out),
+                ),
+            )),
+        (
+            1_u32..=4,
+            1_u32..=4,
+            0.6_f32..1.5,
+            prop::sample::select(vec![0.0_f32, 0.5]),
+            0.0_f32..0.5,
+            0.0_f32..0.5,
+            prop::sample::select(vec![
+                SplatterOutput::Pattern,
+                SplatterOutput::Height,
+                SplatterOutput::CellId,
+                SplatterOutput::LocalUv,
+            ]),
+        )
+            .prop_map(|(u, half_v, scale, row_offset, pos_var, rot_var, out)| {
+                let splat = Splatter::new("a")
+                    .height("b")
+                    .mask("c")
+                    .counts(u, half_v * 2)
+                    .scale(scale)
+                    .row_offset(row_offset)
+                    .position_variation(pos_var)
+                    .rotation_variation(rot_var)
+                    .height_variation(0.25)
+                    .output(out);
+                let node = if out == SplatterOutput::LocalUv {
+                    Node::from(Decompose::new(splat, Channel::R))
+                } else {
+                    Node::from(splat)
+                };
+                ("Splatter", node)
+            }),
+    ]
+    .boxed()
+}
+
 /// One output of a wall or a tiling, drawn.
 fn brick_output() -> impl Strategy<Value = BrickOutput> {
     prop::sample::select(vec![
@@ -4185,6 +4292,27 @@ fn buffered_subject(periods: &'static [u32]) -> BoxedStrategy<(&'static str, Nod
             "EdgeDetect",
             Node::from(EdgeDetect::new("b").radius(radius))
         )),
+        (
+            0.0_f32..1.0,
+            prop::sample::select(vec![Channel::R, Channel::G]),
+        )
+            .prop_map(|(var, ch)| (
+                "CellUv",
+                Node::from(Decompose::new(CellUv::new("a").variation(var), ch)),
+            )),
+        (0.0_f32..1.0).prop_map(|amt| ("CellTilt", Node::from(CellTilt::new("a").amount(amt)))),
+        (
+            0.01_f32..0.2,
+            prop::sample::select(vec![
+                CellEdgeProfile::Linear,
+                CellEdgeProfile::Smooth,
+                CellEdgeProfile::Round,
+            ]),
+        )
+            .prop_map(|(w, prof)| (
+                "CellEdge",
+                Node::from(CellEdge::new("a").width(w).profile(prof)),
+            )),
     ]
     .boxed()
 }
@@ -4379,6 +4507,13 @@ fn the_subject_strategy_reaches_every_node_in_the_set() {
         "SdfCombine",
         "SdfMask",
         "Weave",
+        "WoodGrain",
+        "AnisotropicStreak",
+        "HammeredMetal",
+        "Splatter",
+        "CellUv",
+        "CellTilt",
+        "CellEdge",
     ] {
         assert!(
             seen.get(label).copied().unwrap_or_default() >= 8,
@@ -4719,6 +4854,81 @@ fn gradient_and_intensity_warps_round_trip_and_wrap_both_seams() {
                 .output(PbrOutput::new().roughness("warp"))
                 .build()
                 .is_err()
+        );
+    }
+}
+
+#[test]
+fn splatter_overlaps_by_height_priority_and_emits_distinct_cell_ids() {
+    // Lower row lip has larger height than upper tail so overlapping scales
+    // resolve deterministically without rectangular bounding-box clipping.
+    let ir_h = wired(|b| {
+        b.node("disc", Shape::new(ShapeKind::Circle).size(0.45).edge(0.03))
+            .node(
+                "shape_h",
+                Math::new(MathOp::Mul, "disc", Math::new(MathOp::Add, 0.2, "v")),
+            )
+            .node(
+                "n",
+                Splatter::new("shape_h")
+                    .height("shape_h")
+                    .counts(4, 4)
+                    .scales(1.3, 1.3)
+                    .row_offset(0.5)
+                    .output(SplatterOutput::Height),
+            )
+            .output(PbrOutput::new().roughness("n"))
+    });
+    let ir_id = wired(|b| {
+        b.node("disc", Shape::new(ShapeKind::Circle).size(0.45).edge(0.03))
+            .node(
+                "shape_h",
+                Math::new(MathOp::Mul, "disc", Math::new(MathOp::Add, 0.2, "v")),
+            )
+            .node(
+                "n",
+                Splatter::new("shape_h")
+                    .height("shape_h")
+                    .counts(4, 4)
+                    .scales(1.3, 1.3)
+                    .row_offset(0.5)
+                    .output(SplatterOutput::CellId),
+            )
+            .output(PbrOutput::new().roughness("n"))
+    });
+
+    let c0 = float_at(&ir_id, [0.125, 0.125]);
+    let c1 = float_at(&ir_id, [0.375, 0.125]);
+    assert!(c0 > 0.0 && c1 > 0.0 && (c0 - c1).abs() > 1e-4);
+    assert!(float_at(&ir_h, [0.125, 0.125]) > 0.2);
+}
+
+#[test]
+fn wood_streak_and_hammered_generators_produce_bounded_non_constant_fields() {
+    for node in [
+        Node::from(WoodGrain::new().periods(2, 2).rings(8).knot_count(2)),
+        Node::from(
+            AnisotropicStreak::new()
+                .periods(2, 2)
+                .stretch(16)
+                .direction(StreakDirection::AlongV),
+        ),
+        Node::from(HammeredMetal::new().period(8).bevel_smoothness(0.3)),
+    ] {
+        let ir = wired(|b| b.node("n", node).output(PbrOutput::new().roughness("n")));
+        let mut lo = 1.0_f32;
+        let mut hi = 0.0_f32;
+        for iy in 0_u16..16 {
+            for ix in 0_u16..16 {
+                let v = float_at(&ir, [f32::from(ix) / 16.0, f32::from(iy) / 16.0]);
+                assert!((0.0..=1.0).contains(&v), "out of 0..=1: {v}");
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+        }
+        assert!(
+            hi - lo > 0.08,
+            "generator collapsed to flat range {lo}..{hi}"
         );
     }
 }

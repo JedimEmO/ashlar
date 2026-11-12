@@ -1,13 +1,11 @@
-//! The building file stays the bytes it was: a building written today is byte
-//! for byte the file the code before per-vertex data wrote, and that file still
-//! reads. The fixture is built by hand, with no kernel, so every byte of it is
-//! decided by this file and the container.
+//! The full building file round-trips deterministically: a building written and
+//! read back writes identical bytes. Built by hand, with no kernel.
 use std::collections::BTreeMap;
 
 use ashlar::{
     BakedBuilding, BakedError, BakedLevel, Binding, Building, ConvexSolid, Element,
     ElementCollider, ElementMesh, FaceSource, Geometry, GroupBatch, Instance, MergedGroup, Operand,
-    Part, PortalShape, Side, TriangleCollider, TriangleMesh, VertexData,
+    Part, PortalShape, Side, TriangleMesh, VertexData,
 };
 use glam::DVec3;
 
@@ -49,14 +47,14 @@ fn building() -> Building {
         .expect("a building")
 }
 
-/// Two levels, a shared mesh, a group with a triangle collider, a convex
-/// proxy and a portal: every record kind the table and manifest hold.
+/// Two levels, a shared mesh, a merge group, a convex proxy and a portal.
 fn baked() -> BakedBuilding {
     let element = |height| ElementMesh {
         id: "body".into(),
         material_slot: "wall".into(),
         is_cut: false,
         side: Side::Exterior,
+        zone: ashlar::ZoneId::Exterior,
         mesh: quad(height),
     };
     let group = MergedGroup {
@@ -69,13 +67,10 @@ fn baked() -> BakedBuilding {
         batches: vec![GroupBatch {
             binding: Binding::new("fixture:plaster"),
             side: Side::Exterior,
+            zone: ashlar::ZoneId::Exterior,
             mesh: quad(0.5),
         }],
         bounds: Some([DVec3::ZERO, DVec3::new(2.0, 3.5, 0.0)]),
-        collider: Some(TriangleCollider {
-            positions: vec![DVec3::ZERO, DVec3::X, DVec3::Y],
-            indices: vec![0, 1, 2],
-        }),
     };
     BakedBuilding::new(
         building(),
@@ -83,7 +78,7 @@ fn baked() -> BakedBuilding {
             BakedLevel {
                 until: Some(60.0),
                 parts: BTreeMap::from([("fixture:bay".to_owned(), vec![element(0.0)])]),
-                groups: vec![group.clone()],
+                groups: vec![group],
             },
             BakedLevel {
                 until: None,
@@ -117,25 +112,17 @@ fn baked() -> BakedBuilding {
     )
 }
 
-/// Written by the code before per-vertex data existed, from [`baked`].
-const FIXTURE: &[u8] = include_bytes!("fixtures/building-v1.ashlar");
-
 #[test]
-fn a_building_writes_the_bytes_it_wrote_before_vertex_data() {
+fn a_building_roundtrips_deterministically() {
     let bytes = baked().write().expect("writes");
     assert_eq!(ashlar::baked_file::VERSION, 1);
     assert_eq!(&bytes[..12], &ashlar::baked_file::IDENTIFIER);
-    assert!(bytes == FIXTURE, "the building file changed");
-}
-
-#[test]
-fn a_building_written_before_vertex_data_still_reads() {
-    let back = BakedBuilding::read(FIXTURE).expect("reads");
+    let back = BakedBuilding::read(&bytes).expect("reads");
     assert_eq!(back.levels.len(), 2);
     let mesh = &back.levels[0].parts["fixture:bay"][0].mesh;
     assert!(mesh.is_consistent());
     assert!(!mesh.has_vertex_data());
-    assert_eq!(back.write().expect("writes again"), FIXTURE);
+    assert_eq!(back.write().expect("writes again"), bytes);
 }
 
 #[test]

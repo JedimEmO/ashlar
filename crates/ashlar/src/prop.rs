@@ -38,12 +38,12 @@
 //! [`MaterialLibrary`]: crate::MaterialLibrary
 use std::collections::BTreeMap;
 
-use glam::DVec3;
+use glam::{DQuat, DVec3};
 use serde::{Deserialize, Serialize};
 
 use crate::container::{self, ContainerError, MeshTable};
 use crate::impostor::ImpostorLayout;
-use crate::{ConvexSolid, TriangleMesh, ValidationError, require};
+use crate::{ConvexSolid, PlacedGltfMount, TriangleMesh, ValidationError, require};
 
 /// The twelve bytes every prop file starts with, shaped as the building
 /// file's are: a high byte, a readable name, and a line-ending trap.
@@ -76,6 +76,9 @@ pub struct Prop {
     /// as a tree's wind pivots: one table per prop rather than a copy on every
     /// vertex. ashlar stores and validates them and gives them no meaning.
     pub tables: BTreeMap<String, Vec<f32>>,
+    /// External glTF scene or mesh mounts placed in the prop's frame (such as
+    /// scattered terrain detail assets).
+    pub mounts: Vec<PlacedGltfMount>,
 }
 
 /// One level of detail of a prop. The default draws nothing, to any
@@ -128,6 +131,22 @@ pub struct PropPiece {
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub enum PropCollider {
+    /// An oriented 3D box with center, positive half-extents and rotation.
+    Box {
+        /// Centre of the box in prop space.
+        center: DVec3,
+        /// Positive half-extents along local X, Y and Z.
+        half_extents: DVec3,
+        /// Orientation in prop space.
+        rotation: DQuat,
+    },
+    /// A sphere with center and positive radius.
+    Sphere {
+        /// Centre of the sphere in prop space.
+        center: DVec3,
+        /// Positive radius in metres.
+        radius: f64,
+    },
     /// A capsule between two points.
     Capsule {
         /// One end of the segment.
@@ -149,12 +168,56 @@ pub enum PropCollider {
     },
     /// The convex hull of at least four points.
     ConvexHull(ConvexSolid),
+    /// Static triangle mesh collider for complex cliffs or terrain skirts.
+    TriMesh {
+        /// Vertex positions in prop space.
+        positions: Vec<DVec3>,
+        /// Triangle corner indices into `positions`.
+        indices: Vec<[u32; 3]>,
+    },
+    /// Regular grid heightfield collider (`cols * rows` height samples in
+    /// metres relative to `origin.y`).
+    HeightField {
+        /// Minimum XZ corner and base Y elevation in prop space.
+        origin: DVec3,
+        /// Grid cell spacing `[dx, dz]` in metres.
+        cell_size: [f64; 2],
+        /// Number of sample columns along +X (`>= 2`).
+        cols: u32,
+        /// Number of sample rows along +Z (`>= 2`).
+        rows: u32,
+        /// Row-major (`z * cols + x`) height offsets in metres.
+        heights: Vec<f32>,
+    },
 }
 
 impl PropCollider {
     /// The axis-aligned box around the shape, minimum then maximum.
     pub fn bounds(&self) -> [DVec3; 2] {
         match self {
+            Self::Box {
+                center,
+                half_extents,
+                rotation,
+            } => {
+                let mut min = DVec3::splat(f64::INFINITY);
+                let mut max = DVec3::splat(f64::NEG_INFINITY);
+                for sx in [-1.0, 1.0] {
+                    for sy in [-1.0, 1.0] {
+                        for sz in [-1.0, 1.0] {
+                            let corner =
+                                *center + *rotation * (*half_extents * DVec3::new(sx, sy, sz));
+                            min = min.min(corner);
+                            max = max.max(corner);
+                        }
+                    }
+                }
+                [min, max]
+            }
+            Self::Sphere { center, radius } => [
+                *center - DVec3::splat(*radius),
+                *center + DVec3::splat(*radius),
+            ],
             Self::Capsule { a, b, radius } => [
                 a.min(*b) - DVec3::splat(*radius),
                 a.max(*b) + DVec3::splat(*radius),
@@ -168,10 +231,47 @@ impl PropCollider {
                 *base + DVec3::new(*radius, *height, *radius),
             ],
             Self::ConvexHull(solid) => solid.bounds().unwrap_or([DVec3::ZERO; 2]),
+            Self::TriMesh { positions, .. } => {
+                let mut min = DVec3::splat(f64::INFINITY);
+                let mut max = DVec3::splat(f64::NEG_INFINITY);
+                for &p in positions {
+                    min = min.min(p);
+                    max = max.max(p);
+                }
+                if min.cmple(max).all() {
+                    [min, max]
+                } else {
+                    [DVec3::ZERO; 2]
+                }
+            }
+            Self::HeightField {
+                origin,
+                cell_size,
+                cols,
+                rows,
+                heights,
+            } => {
+                let mut min_h = 0.0_f64;
+                let mut max_h = 0.0_f64;
+                if let Some(&first) = heights.first() {
+                    min_h = f64::from(first);
+                    max_h = f64::from(first);
+                    for &h in heights.iter().skip(1) {
+                        min_h = min_h.min(f64::from(h));
+                        max_h = max_h.max(f64::from(h));
+                    }
+                }
+                let span_x = f64::from(cols.saturating_sub(1)) * cell_size[0];
+                let span_z = f64::from(rows.saturating_sub(1)) * cell_size[1];
+                [
+                    DVec3::new(origin.x, origin.y + min_h, origin.z),
+                    DVec3::new(origin.x + span_x, origin.y + max_h, origin.z + span_z),
+                ]
+            }
         }
     }
 
-    fn check(&self, path: &str) -> Result<(), ValidationError> {
+    pub(crate) fn check(&self, path: &str) -> Result<(), ValidationError> {
         let positive = |value: f64, field: &str| {
             require(
                 value.is_finite() && value > 0.0,
@@ -180,6 +280,25 @@ impl PropCollider {
             )
         };
         match self {
+            Self::Box {
+                center,
+                half_extents,
+                rotation,
+            } => {
+                require(center.is_finite(), path, "a non-finite box center")?;
+                require(
+                    rotation.is_finite() && rotation.is_normalized(),
+                    path,
+                    "box rotation must be finite and unit-length",
+                )?;
+                positive(half_extents.x, "half_extents.x")?;
+                positive(half_extents.y, "half_extents.y")?;
+                positive(half_extents.z, "half_extents.z")
+            }
+            Self::Sphere { center, radius } => {
+                require(center.is_finite(), path, "a non-finite sphere center")?;
+                positive(*radius, "radius")
+            }
             Self::Capsule { a, b, radius } => {
                 require(a.is_finite() && b.is_finite(), path, "a non-finite end")?;
                 positive(*radius, "radius")
@@ -203,6 +322,52 @@ impl PropCollider {
                     solid.vertices.iter().all(|v| v.is_finite()),
                     path,
                     "a non-finite hull point",
+                )
+            }
+            Self::TriMesh { positions, indices } => {
+                require(
+                    !indices.is_empty(),
+                    path,
+                    "a trimesh collider has no triangles",
+                )?;
+                require(
+                    positions.iter().all(|v| v.is_finite()),
+                    path,
+                    "a non-finite trimesh vertex",
+                )?;
+                let len = positions.len();
+                require(
+                    indices
+                        .iter()
+                        .all(|tri| tri.iter().all(|&idx| (idx as usize) < len)),
+                    path,
+                    "trimesh index out of bounds",
+                )
+            }
+            Self::HeightField {
+                origin,
+                cell_size,
+                cols,
+                rows,
+                heights,
+            } => {
+                require(origin.is_finite(), path, "a non-finite heightfield origin")?;
+                positive(cell_size[0], "cell_size[0]")?;
+                positive(cell_size[1], "cell_size[1]")?;
+                require(
+                    *cols >= 2 && *rows >= 2,
+                    path,
+                    "heightfield requires >= 2x2 samples",
+                )?;
+                require(
+                    heights.len() == (*cols as usize).saturating_mul(*rows as usize),
+                    path,
+                    "heightfield sample count does not match cols * rows",
+                )?;
+                require(
+                    heights.iter().all(|h| h.is_finite()),
+                    path,
+                    "a non-finite heightfield sample",
                 )
             }
         }
@@ -231,7 +396,7 @@ pub struct ImpostorRef {
 }
 
 impl ImpostorRef {
-    fn check(&self, path: &str) -> Result<(), ValidationError> {
+    pub(crate) fn check(&self, path: &str) -> Result<(), ValidationError> {
         crate::name(&self.albedo, &format!("{path}.albedo"))?;
         crate::name(&self.normal_depth, &format!("{path}.normal_depth"))?;
         self.layout.check(&format!("{path}.layout"))
@@ -289,9 +454,17 @@ impl Prop {
             colliders,
             bounds: [DVec3::ZERO; 2],
             tables: BTreeMap::new(),
+            mounts: Vec::new(),
         };
         prop.bounds = prop.fitted_bounds();
         prop
+    }
+
+    /// Attach external glTF mounts placed in the prop's frame.
+    #[must_use]
+    pub fn with_mounts(mut self, mounts: Vec<PlacedGltfMount>) -> Self {
+        self.mounts = mounts;
+        self
     }
 
     /// The box around every level's positions and every collider.
@@ -450,6 +623,7 @@ impl Prop {
             colliders: self.colliders.clone(),
             levels,
             tables: self.tables.clone(),
+            mounts: self.mounts.clone(),
         };
         let manifest = container::manifest_text(&manifest)?;
         Ok(container::write(&IDENTIFIER, VERSION, &manifest, &table))
@@ -493,6 +667,7 @@ impl Prop {
             colliders: manifest.colliders,
             bounds: manifest.bounds.map(DVec3::from_array),
             tables: manifest.tables,
+            mounts: manifest.mounts,
         };
         prop.check()?;
         Ok(prop)
@@ -511,6 +686,8 @@ struct Manifest {
     // always did.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     tables: BTreeMap<String, Vec<f32>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    mounts: Vec<PlacedGltfMount>,
 }
 
 #[derive(Serialize, Deserialize)]

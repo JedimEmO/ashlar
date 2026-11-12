@@ -172,6 +172,30 @@ Each of these is stated in full, with the check that enforces it, in
   cuts a pattern where two cells meet. `cargo run --release -p ashlar-bevy
   --example anti_tiling -- --material <key> --screenshot <path>` shows a graph
   both ways.
+- **Declarative multi-lobe PBR & environment profiles live on
+  `MaterialDefinition` (`ashlar-surface`)**: `ashlar-bevy`'s unified
+  `AshlarSurfaceMaterial` (`AntiTilingMaterial`) evaluates secondary lobes and
+  environmental shading without extra material pipelines:
+  - `clearcoat: Some(ClearcoatProfile { strength, roughness })` — IOR 1.5 GGX
+    lacquer/varnish/glaze coat (`library:varnished-oak`,
+    `library:glazed-ceramic`).
+  - `anisotropy: Some(AnisotropyProfile { strength, rotation })` — tangent-frame
+    stretched GGX metal highlights (`library:brushed-steel`).
+  - `sheen: Some(SheenProfile { color, roughness })` — Charlie retroreflective
+    cloth grazing lobe (`library:woven-banner`).
+  - `stained_glass: Some(StainedGlassProfile { transmission, thickness, ior, glow })`
+    — thin-walled Beer-Lambert jewel pane transmission (`library:stained-glass`).
+  - `subsurface: Some(SubsurfaceProfile { .. })`, `smart: Some(SmartProfile { .. })`,
+    `interior_mapping: Some(InteriorMapping { .. })`, `water: Some(WaterProfile { .. })`,
+    and `terrain_splat: Some(TerrainSplat { .. })`.
+- **Hero & organic generator nodes (`references/nodes.md`)**: in addition to
+  `Noise`, `Cells`, `Brick`, `Tile`, `Fibers` and `Weave`, use `Splatter` (2D
+  jittered overlapping scales/leaves/shingles with height-priority depth test),
+  `CellUv` / `CellTilt` / `CellEdge` (per-Voronoi-cell local UV, bevelled normal
+  tilt, and Euclidean border distance for stained glass, cobbles and crazed
+  glazes), `WoodGrain` (3D log-space growth rings + medullary rays + knots),
+  `AnisotropicStreak` (wrapped directional metal brush grooves), and
+  `HammeredMetal` (forged peen-hammer dimples and bright ridges).
 - **`Blend` opacity is a mix weight; `Mix` at zero is `a` bit for bit.**
   Dissolve is the exception. See the pointwise table.
 - **`Levels` clamps to its input range before the gamma.** Use `Math` where

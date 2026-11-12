@@ -937,3 +937,159 @@ fn a_cutter_slot_equal_to_the_main_slot_is_one_batch() {
     assert!(batches[0].mesh.cut_faces().any(|cut| cut));
     assert!(batches[0].mesh.cut_faces().any(|cut| !cut));
 }
+
+#[test]
+fn extrusion_with_holes_carves_watertight_interior_courtyards() {
+    let outer = [[0.0, 0.0], [8.0, 0.0], [8.0, 6.0], [0.0, 6.0]];
+    let hole = [[2.0, 1.5], [6.0, 1.5], [6.0, 4.5], [2.0, 4.5]];
+    let courtyard = Geometry::extrude_with_holes(outer, [hole], 0.5);
+    let output = mesh(&courtyard);
+    // Volume = (8*6 - 4*3) * 0.5 = (48 - 12) * 0.5 = 18.0 m^3.
+    let mut signed_volume = 0.0;
+    for [a, b, c] in output.triangles() {
+        signed_volume += a.dot(b.cross(c)) / 6.0;
+    }
+    close(signed_volume, 18.0);
+}
+
+#[test]
+fn sweep_tessellation_and_csg_booleans_are_watertight_and_mitered() {
+    let cornice_profile = [
+        [0.0, 0.0],
+        [0.18, 0.0],
+        [0.18, 0.08],
+        [0.08, 0.16],
+        [0.0, 0.16],
+    ];
+    let loop_path = [
+        [0.0, 3.0, 0.0],
+        [4.0, 3.0, 0.0],
+        [4.0, 3.0, 4.0],
+        [0.0, 3.0, 4.0],
+    ];
+    let cornice = mesh(&Geometry::sweep_closed(cornice_profile, loop_path));
+    assert!(cornice.triangle_count() >= 40);
+
+    // Open 3D mitered handrail + tapered sweep both pass `check_surface` via `mesh(...)`.
+    let rail_profile = [[-0.04, -0.03], [0.04, -0.03], [0.04, 0.03], [-0.04, 0.03]];
+    let rail_path = [[0.0, 0.9, 0.0], [0.0, 2.4, 3.0], [1.5, 2.4, 3.0]];
+    let rail = mesh(&Geometry::sweep(rail_profile, rail_path));
+    assert!(rail.triangle_count() > 12);
+
+    let branch = mesh(&Geometry::sweep_tapered(
+        rail_profile,
+        [[0.0, 0.0, 0.0], [0.2, 1.5, 0.1], [0.6, 2.8, 0.4]],
+        0.35,
+        30.0,
+    ));
+    assert!(branch.triangle_count() > 12);
+
+    // Subtracting a sweep from a cuboid uses `sweep_prism_hulls` inside Manifold CSG.
+    let fluted = mesh(&Geometry::cuboid([2.0, 3.0, 0.4]).subtract(Geometry::sweep(
+        [[-0.1, -0.1], [0.1, -0.1], [0.1, 0.1], [-0.1, 0.1]],
+        [[1.0, -0.1, 0.0], [1.0, 3.1, 0.0]],
+    )));
+    assert!(fluted.cut_faces().any(|cut| cut));
+}
+
+#[test]
+fn coplanar_retriangulation_eliminates_sliver_diagonals_on_pierced_walls() {
+    let mut wall = Geometry::cuboid([10.0, 3.5, 0.3]);
+    for x in [1.2, 4.2, 7.2] {
+        wall = wall.subtract(Geometry::cuboid([1.6, 1.5, 0.6]).placed(Pose::at([x, 1.0, -0.15])));
+    }
+    let output = mesh(&wall);
+    for [a, b, c] in output.triangles() {
+        let ab = (b - a).length();
+        let bc = (c - b).length();
+        let ca = (a - c).length();
+        let longest = ab.max(bc).max(ca);
+        let tri_area = 0.5 * (b - a).cross(c - a).length();
+        let altitude = 2.0 * tri_area / longest;
+        assert!(
+            altitude > 0.05,
+            "sliver triangle survived retriangulation: altitude={altitude}, longest={longest}"
+        );
+    }
+}
+
+#[test]
+fn face_slots_and_triplanar_uvs_dress_walls_without_liners() {
+    use ashlar::{CardinalFace, FaceSlots, LodPolicy, MergeGroup, Side, UvMode};
+    use ashlar_manifold::bake;
+
+    let wall_part = Part::builder("wall")
+        .element(
+            Element::new("shell", Geometry::cuboid([4.0, 3.0, 0.3]), "brick")
+                .face_slots(
+                    FaceSlots::new()
+                        .front("brick")
+                        .back("plaster")
+                        .mark_interior(CardinalFace::Back),
+                )
+                .uv(UvMode::Triplanar),
+        )
+        .element(
+            Element::new(
+                "cornice",
+                Geometry::sweep(
+                    [[0.0, 0.0], [0.12, 0.0], [0.12, 0.1], [0.0, 0.1]],
+                    [[0.0, 3.0, 0.3], [4.0, 3.0, 0.3]],
+                ),
+                "trim",
+            )
+            .uv(UvMode::TrimBand {
+                v_min: 0.25,
+                v_max: 0.5,
+                u_scale: 0.5,
+            })
+            .standalone(),
+        )
+        .build()
+        .expect("valid wall part");
+
+    let building = Building::builder("house")
+        .part(wall_part)
+        .group(MergeGroup::new("ground").storey(0))
+        .instance(Instance::new("south", "wall").group("ground"))
+        .material("brick", "mat:brick")
+        .material("plaster", "mat:plaster")
+        .material("trim", "mat:trim")
+        .merged()
+        .build()
+        .expect("valid building");
+
+    let ladder = vec![
+        LodPolicy::full(Some(50.0)),
+        LodPolicy {
+            until: None,
+            min_feature: 0.0,
+            segment_scale: 1.0,
+            drop_interior: true,
+            cell: None,
+        },
+    ];
+    let baked = bake(&building, &ladder, &ManifoldMesher::default()).expect("bakes");
+    // Level 0 has both Exterior brick and Interior plaster batches in the merged group.
+    assert!(
+        baked.levels[0].groups[0]
+            .batches
+            .iter()
+            .any(|b| b.side == Side::Interior && b.binding.material == "mat:plaster")
+    );
+    // Level 1 has `drop_interior: true`, stripping the interior plaster face batch!
+    assert!(
+        baked.levels[1].groups[0]
+            .batches
+            .iter()
+            .all(|b| b.side == Side::Exterior)
+    );
+    // TrimBand maps all cornice V coordinates strictly inside `[0.25, 0.5]`.
+    let cornice = &baked.levels[0].parts["wall"][0];
+    for &[_, v] in &cornice.mesh.uvs {
+        assert!(
+            (0.25 - 1e-6..=0.5 + 1e-6).contains(&v),
+            "TrimBand V {v} escaped [0.25, 0.5]"
+        );
+    }
+}

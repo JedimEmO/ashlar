@@ -31,7 +31,8 @@ Natively, over the files `just site` staged in `target/web/assets`:
 
 ```sh
 just web --help                                  # options and scene names
-just web                                         # the metropolis, by night
+just web                                         # the hero asset gallery, by day
+just web --scene metropolis                      # the metropolis, by night
 just web --scene interior --day --storey 0       # the house, ground floor only
 just web --material brick --param wear=0.8       # the brick stage, re-baked
 just web --scene city-alley --screenshot out.png # one frame, then exit
@@ -42,7 +43,7 @@ The browser build reads the same options from the page's query string:
 
 | Option | What it does |
 | --- | --- |
-| `scene` | `metropolis`, `city-block`, `city-alley`, `city-landmark`, `corporate-block`, `interior`, `scifi-colony`, `scifi-outpost` |
+| `scene` | `hero-gallery`, `metropolis`, `stone-keep`, `timber-cottage`, `stone-bridge`, `city-block`, `city-alley`, `city-landmark`, `corporate-block`, `interior`, `scifi-colony`, `scifi-outpost` |
 | `night`, `day` | the lighting; each scene has its own default |
 | `material` | open on the material stage with this library material |
 | `param` | `name=value`, as if a slider had moved; colours are `r,g,b` linear |

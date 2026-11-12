@@ -6,7 +6,7 @@ and the crate checks that the result tiles,
 bakes it into a texture set, or compiles it into a shader.
 There is no Bevy in here, no file IO and no node editor.
 
-It also ships a default library of around forty finished surfaces,
+It also ships a default library of fifty-three finished surfaces,
 from formed concrete and brick to corrugated steel, curtain walls and grass,
 so a game can start from real materials and replace them one at a time.
 

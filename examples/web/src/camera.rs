@@ -146,23 +146,39 @@ pub(crate) const NARROW: f32 = 700.0;
 #[derive(Component)]
 pub(crate) struct MainCamera;
 
-fn spawn(mut commands: Commands, quality: Res<Quality>) {
-    commands.spawn((
+fn spawn(
+    mut commands: Commands,
+    quality: Res<Quality>,
+    #[cfg(not(target_arch = "wasm32"))] target: Option<Res<crate::capture::ScreenshotTarget>>,
+) {
+    let mut camera = commands.spawn((
         MainCamera,
         Camera3d::default(),
+        bevy::core_pipeline::tonemapping::Tonemapping::AcesFitted,
         // Bloom and the night rig want HDR; by day it costs nothing visible.
         bevy::camera::Hdr,
-        // At two or three device pixels to the CSS pixel a phone's edges are
-        // fine already, and four samples of every one of them are what its
-        // GPU can least afford.
-        if *quality == Quality::Handheld {
-            Msaa::Off
-        } else {
-            Msaa::Sample4
-        },
         Rig::default(),
         Transform::default(),
     ));
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(target) = target {
+        camera.insert(bevy::camera::RenderTarget::Image(target.0.clone().into()));
+    }
+    if !crate::lighting::WEBGL2 && *quality == Quality::Full {
+        camera.insert((
+            bevy::core_pipeline::prepass::DepthPrepass,
+            Msaa::Off,
+            bevy::anti_alias::fxaa::Fxaa::default(),
+            bevy::pbr::ScreenSpaceAmbientOcclusion::default(),
+        ));
+    } else if *quality == Quality::Handheld {
+        camera.insert(Msaa::Off);
+        if !crate::lighting::WEBGL2 {
+            camera.insert(bevy::core_pipeline::prepass::DepthPrepass);
+        }
+    } else {
+        camera.insert(Msaa::Sample4);
+    }
 }
 
 /// Keep the walking eye where the orbit left it when walking starts, so the
@@ -193,9 +209,9 @@ fn gesture(
     motion: AccumulatedMouseMotion,
     scroll: &AccumulatedMouseScroll,
     touches: &Touches,
-    egui: &EguiWantsInput,
+    egui: Option<&EguiWantsInput>,
 ) -> Option<Gesture> {
-    if egui.wants_any_pointer_input() {
+    if egui.is_some_and(EguiWantsInput::wants_any_pointer_input) {
         return None;
     }
     let mut gesture = Gesture {
@@ -241,14 +257,14 @@ fn orbit(
     motion: Res<AccumulatedMouseMotion>,
     scroll: Res<AccumulatedMouseScroll>,
     touches: Res<Touches>,
-    egui: Res<EguiWantsInput>,
+    egui: Option<Res<EguiWantsInput>>,
     time: Res<Time>,
     mut rigs: Query<&mut Rig>,
 ) {
     if view.walk {
         return;
     }
-    let gesture = gesture(&buttons, *motion, &scroll, &touches, &egui);
+    let gesture = gesture(&buttons, *motion, &scroll, &touches, egui.as_deref());
     for mut rig in &mut rigs {
         if let Some(gesture) = &gesture {
             rig.yaw -= gesture.turn.x * TURN;
@@ -263,7 +279,10 @@ fn orbit(
             let pan = (-right * gesture.pan.x + up * gesture.pan.y) * scale;
             rig.focus += pan;
         }
-        if !egui.wants_keyboard_input() {
+        if !egui
+            .as_deref()
+            .is_some_and(EguiWantsInput::wants_keyboard_input)
+        {
             let step = rig.distance * 0.8 * time.delta_secs();
             let forward = -Vec3::new(rig.yaw.sin(), 0.0, rig.yaw.cos());
             let right = Vec3::new(rig.yaw.cos(), 0.0, -rig.yaw.sin());
@@ -298,14 +317,14 @@ fn walk(
     motion: Res<AccumulatedMouseMotion>,
     scroll: Res<AccumulatedMouseScroll>,
     touches: Res<Touches>,
-    egui: Res<EguiWantsInput>,
+    egui: Option<Res<EguiWantsInput>>,
     time: Res<Time>,
     mut rigs: Query<&mut Rig>,
 ) {
     if !view.walk {
         return;
     }
-    let gesture = gesture(&buttons, *motion, &scroll, &touches, &egui);
+    let gesture = gesture(&buttons, *motion, &scroll, &touches, egui.as_deref());
     for mut rig in &mut rigs {
         let forward = -rig.direction();
         let flat = forward.with_y(0.0).normalize_or_zero();
@@ -319,7 +338,10 @@ fn walk(
             step += forward * gesture.zoom * 1.5;
             step += (-right * gesture.pan.x + Vec3::Y * gesture.pan.y) * 0.02;
         }
-        if !egui.wants_keyboard_input() {
+        if !egui
+            .as_deref()
+            .is_some_and(EguiWantsInput::wants_keyboard_input)
+        {
             let speed = if keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight) {
                 RUN
             } else {
@@ -364,10 +386,14 @@ fn place(
     windows: Query<&Window, With<PrimaryWindow>>,
     mut rigs: Query<(&Rig, &mut Transform)>,
 ) {
-    let (width, height) = windows
-        .single()
-        .map_or((1.0, 1.0), |window| (window.width(), window.height()));
-    let shift = if width < NARROW { 0.0 } else { PANEL_SHIFT };
+    let (width, height, has_window) = windows.single().map_or((1280.0, 800.0, false), |window| {
+        (window.width(), window.height(), true)
+    });
+    let shift = if !has_window || width < NARROW {
+        0.0
+    } else {
+        PANEL_SHIFT
+    };
     let stand = (height / width.max(1.0)).max(1.0).sqrt();
     for (rig, mut transform) in &mut rigs {
         *transform = if view.walk {

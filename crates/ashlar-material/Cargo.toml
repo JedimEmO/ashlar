@@ -23,7 +23,7 @@ all-features = true
 # texture set or writes an uncompressed container should not compile one. The
 # step that writes assets to disk, `ashlar-content`, turns it on. Nothing on the reading side needs it: a loader decompresses, and
 # `inspect` reads a supercompressed file's claims either way.
-zstd = ["dep:zstd"]
+zstd = ["dep:zstd", "ashlar-strands/zstd"]
 # Block-compressed KTX2 output (BC7, BC5, BC6H). Off by default for the same
 # reason: the encoder is native code, and only the content step needs it.
 bc = ["dep:ctt-intel-texture-compressor"]

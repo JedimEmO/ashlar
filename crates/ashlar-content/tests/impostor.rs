@@ -179,11 +179,12 @@ fn a_prop_gets_an_impostor_level_the_game_path_reads() {
         ..PropLevel::default()
     });
     content
-        .write_prop("props/sapling.ashprop", &prop)
+        .write_prop("props/sapling.ashlar", &prop)
         .expect("the prop writes");
-    let back =
-        Prop::read(&std::fs::read(root.path().join("props/sapling.ashprop")).expect("written"))
-            .expect("reads back");
+    let back = ashlar::CookedBuilding::read(
+        &std::fs::read(root.path().join("props/sapling.ashlar")).expect("written"),
+    )
+    .expect("reads back");
     assert_eq!(back.levels[1].impostor.as_ref(), Some(&impostor));
 
     let albedo = std::fs::read(root.path().join(&impostor.albedo)).expect("the albedo is written");

@@ -1,0 +1,1764 @@
+//! Declarative multi-chunk world authoring, cross-chunk terrain stitching,
+//! biome prop scatter and streaming world manifests.
+//!
+//! `ashlar-world` sits above [`ashlar`], [`ashlar_terrain`], and [`ashlar_organic`]
+//! with **zero** Bevy and **zero** native solid-kernel dependencies:
+//! - Author a [`WorldSpec`] declaring a grid (or arbitrary set) of chunk coordinates,
+//!   continuous world-space [`RiverSpline`]s and [`PathSpline`]s, [`WorldStructure`]s
+//!   with automatic cross-chunk [`BuildingPad`] grading, [`WorldPropArchetype`]s, and
+//!   seeded [`BiomeScatterRule`]s.
+//! - Call [`generate_world`] to synthesize stitched per-chunk [`Prop`] terrains
+//!   (with interior borders automatically suppressing cliff skirts and sharing exact
+//!   world-space heights, normals, UVs, AO, and 4-layer splat weights), deduplicated
+//!   organic/geological [`Prop`] catalogs, and a serializable [`WorldManifest`].
+//! - Cook the result to disk via `ashlar-content::Content::write_world` for
+//!   distance-streamed playback in `ashlar-bevy`, or compose it directly in memory via
+//!   [`GeneratedWorld::compose_scene`].
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::RangeInclusive;
+
+use ashlar::glam::{DQuat, DVec2, DVec3};
+use ashlar::prop::Prop;
+use ashlar::{Building, BuildingRecipe, Pose, Room, ValidationError};
+use ashlar_organic::{
+    DeadwoodSpec, RockSpec, TreeSpec, generate_deadwood, generate_rock, generate_tree,
+};
+use ashlar_terrain::{BuildingPad, PathSpline, RiverSpline, TerrainSpec, generate_terrain};
+use serde::{Deserialize, Serialize};
+
+pub use ashlar::world::{
+    ChunkManifest, MIN_STREAM_HYSTERESIS, PlacedWorldAsset, WORLD_MANIFEST_EXTENSION,
+    WORLD_MANIFEST_VERSION, WorldManifest,
+};
+
+/// Errors returned during multi-chunk world authoring, generation, or manifest serialization.
+#[derive(Debug, thiserror::Error)]
+pub enum WorldError {
+    /// Underlying recipe, prop, terrain, or manifest validation failed.
+    #[error(transparent)]
+    Validation(#[from] ValidationError),
+    /// The world specification declared no chunk coordinates.
+    #[error("world {0:?} must declare at least one chunk coordinate")]
+    EmptyChunks(String),
+    /// A scatter rule or hero placement referenced an unregistered prop archetype key.
+    #[error("unknown world prop archetype key {0:?}")]
+    UnknownArchetype(String),
+    /// Scene composition referenced a structure asset key missing from the supplied building map.
+    #[error("missing Building for world structure asset_key {0:?}")]
+    MissingStructureBuilding(String),
+    /// RON serialization or deserialization failed.
+    #[error("world manifest RON error: {0}")]
+    Ron(String),
+}
+
+/// High-level geological and material biome presets mapping onto [`TerrainSpec`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WorldBiome {
+    /// Lush meandering river valley with turf, rock, riverbed gravel, and road splatting.
+    RiverValley,
+    /// High-relief alpine crags and turf meadows.
+    Alpine,
+    /// Leaf-strewn autumn woodland hollows and mossy granite erratics.
+    AutumnWoodland,
+    /// Cross-bedded red-sandstone desert canyon with terraced mesas.
+    Canyon,
+    /// High-altitude snowpack ridge with volcanic basalt crags.
+    SnowyTimberline,
+    /// Sun-warmed terraced Mediterranean limestone hillside.
+    Mediterranean,
+}
+
+impl WorldBiome {
+    fn base_spec(self, id: String, seed: u64) -> TerrainSpec {
+        match self {
+            Self::RiverValley => TerrainSpec::river_valley(id, seed),
+            Self::Alpine => TerrainSpec::alpine(id, seed),
+            Self::AutumnWoodland => TerrainSpec::autumn_woodland(id, seed),
+            Self::Canyon => TerrainSpec::canyon(id, seed),
+            Self::SnowyTimberline => TerrainSpec::snowy_timberline(id, seed),
+            Self::Mediterranean => TerrainSpec::mediterranean(id, seed),
+        }
+    }
+}
+
+/// Optional terrain tuning applied uniformly across every chunk in a [`WorldSpec`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WorldTerrainConfig {
+    /// LOD0 vertex grid resolution `[cols, rows]` per chunk (`>= 5`, odd preferred).
+    pub grid_resolution: [u32; 2],
+    /// Optional override for peak-to-trough geological relief in metres.
+    pub height_amplitude: Option<f64>,
+    /// Optional override for sharp ridged mountain fold weight (`0.0..=1.0`).
+    pub ridge_strength: Option<f64>,
+    /// Optional override for stepped geological terrace weight (`0.0..=1.0`).
+    pub terrace_strength: Option<f64>,
+    /// Optional override for outer-perimeter cliff skirt depth in metres.
+    pub skirt_depth: Option<f64>,
+    /// Optional override for `[lod0_to_lod1, lod1_to_lod2]` switch distances in metres.
+    pub lod_distances: Option<[f32; 2]>,
+    /// Optional override for the 4-layer [`ashlar::TerrainSplat`] material key.
+    pub splat_material: Option<String>,
+}
+
+impl Default for WorldTerrainConfig {
+    fn default() -> Self {
+        Self {
+            grid_resolution: [65, 65],
+            height_amplitude: None,
+            ridge_strength: None,
+            terrace_strength: None,
+            skirt_depth: None,
+            lod_distances: None,
+            splat_material: None,
+        }
+    }
+}
+
+/// Automatic foundation pad specification attached to a [`WorldStructure`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StructurePad {
+    /// Flat foundation half-extents `[half_x, half_z]` in metres.
+    pub half_extents_xz: [f64; 2],
+    /// Explicit world elevation in metres, or `None` to sample the natural terrain height.
+    pub elevation: Option<f64>,
+    /// Smooth C2 Hermite grading apron width in metres around `half_extents_xz`.
+    pub blend_margin: f64,
+    /// Optional world XZ offset `[dx, dz]` from [`WorldStructure::world_xz`].
+    pub center_offset_xz: [f64; 2],
+}
+
+impl StructurePad {
+    /// Create a foundation pad with automatic terrain-sampled elevation (`elevation: None`).
+    #[must_use]
+    pub const fn auto(half_extents_xz: [f64; 2], blend_margin: f64) -> Self {
+        Self {
+            half_extents_xz,
+            elevation: None,
+            blend_margin,
+            center_offset_xz: [0.0, 0.0],
+        }
+    }
+
+    /// Create a foundation pad pinned to an explicit `elevation` in world metres.
+    #[must_use]
+    pub const fn at_elevation(
+        half_extents_xz: [f64; 2],
+        elevation: f64,
+        blend_margin: f64,
+    ) -> Self {
+        Self {
+            half_extents_xz,
+            elevation: Some(elevation),
+            blend_margin,
+            center_offset_xz: [0.0, 0.0],
+        }
+    }
+}
+
+/// One architectural building placed in continuous world coordinates.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WorldStructure {
+    /// Unique structure placement id within the world (for example `"north-keep"`).
+    pub id: String,
+    /// Logical building key resolved when cooking or composing (for example `"stone-keep"`).
+    pub asset_key: String,
+    /// World XZ anchor `[wx, wz]` in metres.
+    pub world_xz: [f64; 2],
+    /// Optional explicit world-space `Y` elevation (used by bridges or piers spanning water
+    /// without grading a central terrain pad in the channel).
+    #[serde(default)]
+    pub fixed_elevation: Option<f64>,
+    /// Vertical offset added to `fixed_elevation` or the resolved pad/terrain height at `world_xz`.
+    pub elevation_offset: f64,
+    /// Rotation around `+Y` in radians.
+    pub yaw: f64,
+    /// Local recipe offset (for example `[-4.0, 0.0, -3.0]` when a recipe is authored from its corner).
+    pub local_origin_offset: [f64; 3],
+    /// Oriented half-extents `[hx, hz]` around `(world_xz, yaw)` kept clear of biome scatter.
+    #[serde(default)]
+    pub scatter_exclusion_xz: [f64; 2],
+    /// Optional primary foundation pad graded into all overlapping chunks.
+    pub pad: Option<StructurePad>,
+    /// Additional world-space [`BuildingPad`]s (such as opposite-bank bridge abutments).
+    pub extra_pads: Vec<BuildingPad>,
+}
+
+impl WorldStructure {
+    /// Place `asset_key` at `world_xz` with `yaw` radians around `+Y`.
+    #[must_use]
+    pub fn new(
+        id: impl Into<String>,
+        asset_key: impl Into<String>,
+        world_xz: [f64; 2],
+        yaw: f64,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            asset_key: asset_key.into(),
+            world_xz,
+            fixed_elevation: None,
+            elevation_offset: 0.0,
+            yaw,
+            local_origin_offset: [0.0, 0.0, 0.0],
+            scatter_exclusion_xz: [0.0, 0.0],
+            pad: None,
+            extra_pads: Vec::new(),
+        }
+    }
+
+    /// Offset a corner-authored recipe so its footprint centres on `world_xz`.
+    #[must_use]
+    pub const fn with_local_offset(mut self, offset: [f64; 3]) -> Self {
+        self.local_origin_offset = offset;
+        self
+    }
+
+    /// Pin this structure at an explicit world-space `Y` elevation in metres without
+    /// requiring a central terrain [`StructurePad`] (ideal for bridges spanning water).
+    #[must_use]
+    pub const fn with_elevation(mut self, elevation: f64) -> Self {
+        self.fixed_elevation = Some(elevation);
+        self
+    }
+
+    /// Shift vertical placement by `offset` metres relative to the resolved pad/terrain height.
+    #[must_use]
+    pub const fn with_elevation_offset(mut self, offset: f64) -> Self {
+        self.elevation_offset = offset;
+        self
+    }
+
+    /// Keep biome scatter props clear of an oriented `[half_x, half_z]` box around `(world_xz, yaw)`.
+    #[must_use]
+    pub const fn with_scatter_exclusion(mut self, half_extents_xz: [f64; 2]) -> Self {
+        self.scatter_exclusion_xz = half_extents_xz;
+        self
+    }
+
+    /// Attach a primary [`StructurePad`] graded seamlessly across chunk borders.
+    #[must_use]
+    pub const fn with_pad(mut self, pad: StructurePad) -> Self {
+        self.pad = Some(pad);
+        self
+    }
+
+    /// Attach an auxiliary world-space [`BuildingPad`] (for example a bridge abutment).
+    #[must_use]
+    pub fn with_extra_pad(mut self, pad: BuildingPad) -> Self {
+        self.extra_pads.push(pad);
+        self
+    }
+}
+
+/// Generator source for a reusable [`WorldPropArchetype`].
+#[derive(Clone, Debug)]
+pub enum WorldPropSource {
+    /// Botanical tree, shrub, fern, or reed clump generated via [`ashlar_organic::generate_tree`].
+    Tree(TreeSpec),
+    /// Geological boulder, cliff, basalt column, or hoodoo via [`ashlar_organic::generate_rock`].
+    Rock(RockSpec),
+    /// Fallen trunk or weathered stump via [`ashlar_organic::generate_deadwood`].
+    Deadwood(DeadwoodSpec),
+    /// Pre-built custom [`Prop`].
+    Custom(Prop),
+}
+
+impl WorldPropSource {
+    fn build(&self) -> Result<Prop, ValidationError> {
+        match self {
+            Self::Tree(spec) => generate_tree(spec),
+            Self::Rock(spec) => generate_rock(spec),
+            Self::Deadwood(spec) => generate_deadwood(spec),
+            Self::Custom(prop) => {
+                prop.check()?;
+                Ok(prop.clone())
+            }
+        }
+    }
+}
+
+/// Reusable, deduplicated organic or geological prop archetype registered in a [`WorldSpec`].
+#[derive(Clone, Debug)]
+pub struct WorldPropArchetype {
+    /// Unique catalog key (for example `"oak-a"`, `"birch-gold"`, `"river-reeds"`).
+    pub key: String,
+    /// Procedural or custom prop source.
+    pub source: WorldPropSource,
+    /// Basal footprint radius in metres sampled when seating on sloped terrain.
+    pub footprint_radius: f64,
+    /// Additional vertical embed depth in metres below the lowest footprint rim.
+    pub sink: f64,
+    /// Fraction (`0.0..=1.0`) of surface normal tilt applied (`0.05` trees, `0.35` rocks).
+    pub slope_align: f64,
+    /// When `true`, seats at the nearest river's water elevation (for littoral reeds).
+    pub seat_at_water_surface: bool,
+}
+
+impl WorldPropArchetype {
+    /// Register a tree/shrub/reed archetype with sensible trunk/clump seating defaults.
+    #[must_use]
+    pub fn tree(key: impl Into<String>, spec: TreeSpec) -> Self {
+        Self {
+            key: key.into(),
+            source: WorldPropSource::Tree(spec),
+            footprint_radius: 0.42,
+            sink: 0.06,
+            slope_align: 0.05,
+            seat_at_water_surface: false,
+        }
+    }
+
+    /// Register a littoral reed/aquatic archetype seated relative to river water level.
+    #[must_use]
+    pub fn littoral_reeds(key: impl Into<String>, spec: TreeSpec, water_submerge: f64) -> Self {
+        Self {
+            key: key.into(),
+            source: WorldPropSource::Tree(spec),
+            footprint_radius: 0.25,
+            sink: water_submerge,
+            slope_align: 0.02,
+            seat_at_water_surface: true,
+        }
+    }
+
+    /// Register a boulder/outcrop archetype with footprint rim seating and slope alignment.
+    #[must_use]
+    pub fn rock(key: impl Into<String>, spec: RockSpec) -> Self {
+        let r = spec.dimensions[0].min(spec.dimensions[2]) * 0.36;
+        let sink = spec.dimensions[1] * 0.14;
+        Self {
+            key: key.into(),
+            source: WorldPropSource::Rock(spec),
+            footprint_radius: r,
+            sink,
+            slope_align: 0.32,
+            seat_at_water_surface: false,
+        }
+    }
+
+    /// Register a fallen log or stump archetype.
+    #[must_use]
+    pub fn deadwood(key: impl Into<String>, spec: DeadwoodSpec) -> Self {
+        Self {
+            key: key.into(),
+            source: WorldPropSource::Deadwood(spec),
+            footprint_radius: 0.38,
+            sink: 0.08,
+            slope_align: 0.24,
+            seat_at_water_surface: false,
+        }
+    }
+
+    /// Override `(footprint_radius, sink, slope_align)`.
+    #[must_use]
+    pub const fn with_seating(
+        mut self,
+        footprint_radius: f64,
+        sink: f64,
+        slope_align: f64,
+    ) -> Self {
+        self.footprint_radius = footprint_radius;
+        self.sink = sink;
+        self.slope_align = slope_align;
+        self
+    }
+}
+
+/// Explicit hero prop placement in continuous world XZ coordinates.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WorldHeroProp {
+    /// Unique placement id.
+    pub id: String,
+    /// Key of a registered [`WorldPropArchetype`].
+    pub archetype_key: String,
+    /// World XZ coordinates `[wx, wz]` in metres.
+    pub world_xz: [f64; 2],
+    /// Rotation around `+Y` in radians.
+    pub yaw: f64,
+    /// Uniform scale factor.
+    pub scale: f64,
+}
+
+impl WorldHeroProp {
+    /// Construct a hero prop placement.
+    #[must_use]
+    pub fn new(
+        id: impl Into<String>,
+        archetype_key: impl Into<String>,
+        world_xz: [f64; 2],
+        yaw: f64,
+        scale: f64,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            archetype_key: archetype_key.into(),
+            world_xz,
+            yaw,
+            scale,
+        }
+    }
+}
+
+/// Declarative seeded biome scatter rule evaluated seamlessly across chunks.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BiomeScatterRule {
+    /// Placement id prefix (for example `"woodland-oak"`).
+    pub id_prefix: String,
+    /// Candidate [`WorldPropArchetype`] keys chosen deterministically per cell.
+    pub archetypes: Vec<String>,
+    /// Jittered lattice spacing in metres (`>= 0.75`).
+    pub spacing: f64,
+    /// Cell occupancy probability in `0.0..=1.0` (`~0.68` leaves natural meadow clearings).
+    pub occupancy: f64,
+    /// Allowed `[min_y, max_y]` world terrain elevation range in metres.
+    pub elevation_range: [f64; 2],
+    /// Maximum surface slope in degrees (`0..89`).
+    pub max_slope_degrees: f64,
+    /// Extra buffer in metres kept clear around [`BuildingPad`] flat interiors.
+    pub pad_clearance: f64,
+    /// Extra buffer in metres kept clear outside [`PathSpline`] road edges.
+    pub road_clearance: f64,
+    /// Buffer in metres kept clear outside [`RiverSpline`] water edges when `shoreline_band` is `None`.
+    pub river_clearance: f64,
+    /// Optional littoral band `[min_edge_offset, max_edge_offset]` in metres measured from the
+    /// river water edge (`< 0` inside shallow margin, `> 0` up the bank). When `Some`, placements
+    /// occur *only* within this shoreline band!
+    pub shoreline_band: Option<[f64; 2]>,
+    /// Uniform `[min_scale, max_scale]` variation.
+    pub scale_range: [f64; 2],
+    /// Cap on instances emitted per chunk by this rule.
+    pub max_per_chunk: usize,
+}
+
+impl BiomeScatterRule {
+    /// Create a scatter rule over `archetypes` with sensible woodland clearance defaults.
+    #[must_use]
+    pub fn new(
+        id_prefix: impl Into<String>,
+        archetypes: Vec<String>,
+        spacing: f64,
+        max_per_chunk: usize,
+    ) -> Self {
+        Self {
+            id_prefix: id_prefix.into(),
+            archetypes,
+            spacing,
+            occupancy: 0.68,
+            elevation_range: [-500.0, 500.0],
+            max_slope_degrees: 30.0,
+            pad_clearance: 1.6,
+            road_clearance: 1.4,
+            river_clearance: 1.2,
+            shoreline_band: None,
+            scale_range: [0.85, 1.18],
+            max_per_chunk,
+        }
+    }
+
+    /// Restrict placements to a littoral shoreline band `[min_edge_offset, max_edge_offset]` around rivers.
+    #[must_use]
+    pub const fn with_shoreline_band(mut self, min_offset: f64, max_offset: f64) -> Self {
+        self.shoreline_band = Some([min_offset, max_offset]);
+        self
+    }
+
+    /// Configure uniform `[min_scale, max_scale]` range.
+    #[must_use]
+    pub const fn with_scale_range(mut self, min_scale: f64, max_scale: f64) -> Self {
+        self.scale_range = [min_scale, max_scale];
+        self
+    }
+
+    /// Configure allowed `[min_y, max_y]` elevation band and `max_slope_degrees`.
+    #[must_use]
+    pub const fn with_terrain_filter(
+        mut self,
+        min_y: f64,
+        max_y: f64,
+        max_slope_degrees: f64,
+    ) -> Self {
+        self.elevation_range = [min_y, max_y];
+        self.max_slope_degrees = max_slope_degrees;
+        self
+    }
+
+    /// Configure cell `occupancy` (`0.0..=1.0`).
+    #[must_use]
+    pub const fn with_occupancy(mut self, occupancy: f64) -> Self {
+        self.occupancy = occupancy;
+        self
+    }
+}
+
+/// Complete declarative specification for a multi-chunk Ashlar world.
+#[derive(Clone, Debug)]
+pub struct WorldSpec {
+    /// World identifier (for example `"showcase:river-kingdom"`).
+    pub id: String,
+    /// Master deterministic world seed.
+    pub seed: u64,
+    /// Square chunk side length in metres (`> 4.0`).
+    pub chunk_size: f64,
+    /// Active integer chunk coordinates `[cx, cz]`.
+    pub chunks: BTreeSet<[i32; 2]>,
+    /// Geological & material biome preset.
+    pub biome: WorldBiome,
+    /// Optional uniform terrain overrides.
+    pub terrain: WorldTerrainConfig,
+    /// Continuous world-space river splines carved across all intersected chunks.
+    pub rivers: Vec<RiverSpline>,
+    /// Continuous world-space path/road splines graded & splatted across chunks.
+    pub roads: Vec<PathSpline>,
+    /// Standalone world-space grading pads.
+    pub extra_pads: Vec<BuildingPad>,
+    /// Architectural structures placed in world space.
+    pub structures: Vec<WorldStructure>,
+    /// Reusable organic & geological prop archetypes.
+    pub archetypes: Vec<WorldPropArchetype>,
+    /// Explicit hero props seated onto the stitched world.
+    pub hero_props: Vec<WorldHeroProp>,
+    /// Seeded biome scatter rules evaluated per chunk.
+    pub scatter_rules: Vec<BiomeScatterRule>,
+    /// Default runtime horizontal streaming load radius in metres.
+    pub stream_load_distance: f32,
+    /// Default runtime horizontal streaming unload radius in metres (`>= load * 1.12`).
+    pub stream_unload_distance: f32,
+}
+
+impl WorldSpec {
+    /// Start a new world specification with sensible streaming defaults derived from `chunk_size`.
+    #[must_use]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "finite metre distances fit easily in f32"
+    )]
+    pub fn new(id: impl Into<String>, seed: u64, chunk_size: f64, biome: WorldBiome) -> Self {
+        let load = (chunk_size * 2.25).max(80.0) as f32;
+        let unload = load * 1.22;
+        Self {
+            id: id.into(),
+            seed,
+            chunk_size,
+            chunks: BTreeSet::new(),
+            biome,
+            terrain: WorldTerrainConfig::default(),
+            rivers: Vec::new(),
+            roads: Vec::new(),
+            extra_pads: Vec::new(),
+            structures: Vec::new(),
+            archetypes: Vec::new(),
+            hero_props: Vec::new(),
+            scatter_rules: Vec::new(),
+            stream_load_distance: load,
+            stream_unload_distance: unload,
+        }
+    }
+
+    /// Populate all integer chunk coordinates in `x_range × z_range`.
+    #[must_use]
+    pub fn with_rect_chunks(
+        mut self,
+        x_range: RangeInclusive<i32>,
+        z_range: RangeInclusive<i32>,
+    ) -> Self {
+        for cz in z_range {
+            for cx in x_range.clone() {
+                self.chunks.insert([cx, cz]);
+            }
+        }
+        self
+    }
+
+    /// Insert a single chunk coordinate `[cx, cz]`.
+    #[must_use]
+    pub fn with_chunk(mut self, coords: [i32; 2]) -> Self {
+        self.chunks.insert(coords);
+        self
+    }
+
+    /// Configure terrain resolution and relief overrides.
+    #[must_use]
+    pub fn with_terrain_config(mut self, terrain: WorldTerrainConfig) -> Self {
+        self.terrain = terrain;
+        self
+    }
+
+    /// Configure runtime streaming `(load_distance, unload_distance)` radii in metres.
+    #[must_use]
+    pub const fn with_stream_distances(mut self, load: f32, unload: f32) -> Self {
+        self.stream_load_distance = load;
+        self.stream_unload_distance = unload;
+        self
+    }
+
+    /// Add a continuous world-space [`RiverSpline`].
+    #[must_use]
+    pub fn with_river(mut self, river: RiverSpline) -> Self {
+        self.rivers.push(river);
+        self
+    }
+
+    /// Add a continuous world-space [`PathSpline`].
+    #[must_use]
+    pub fn with_road(mut self, road: PathSpline) -> Self {
+        self.roads.push(road);
+        self
+    }
+
+    /// Add a standalone world-space [`BuildingPad`].
+    #[must_use]
+    pub fn with_pad(mut self, pad: BuildingPad) -> Self {
+        self.extra_pads.push(pad);
+        self
+    }
+
+    /// Place an architectural [`WorldStructure`].
+    #[must_use]
+    pub fn with_structure(mut self, structure: WorldStructure) -> Self {
+        self.structures.push(structure);
+        self
+    }
+
+    /// Register a reusable [`WorldPropArchetype`].
+    #[must_use]
+    pub fn with_archetype(mut self, archetype: WorldPropArchetype) -> Self {
+        self.archetypes.push(archetype);
+        self
+    }
+
+    /// Place a hero prop at an explicit world coordinate.
+    #[must_use]
+    pub fn with_hero_prop(mut self, hero: WorldHeroProp) -> Self {
+        self.hero_props.push(hero);
+        self
+    }
+
+    /// Add a seeded [`BiomeScatterRule`].
+    #[must_use]
+    pub fn with_scatter(mut self, rule: BiomeScatterRule) -> Self {
+        self.scatter_rules.push(rule);
+        self
+    }
+}
+
+/// Generated multi-chunk world ready for offline cooking (`ashlar-content`) or direct composition.
+#[derive(Clone, Debug)]
+pub struct GeneratedWorld {
+    /// Serializable world manifest referencing logical keys (rewritten to `.ashlar` paths on cook).
+    pub manifest: WorldManifest,
+    /// Stitched terrain [`Prop`] per chunk `[cx, cz]`.
+    pub terrain_chunks: BTreeMap<[i32; 2], Prop>,
+    /// Deduplicated catalog of generated organic/geological [`Prop`]s keyed by archetype key.
+    pub prop_catalog: BTreeMap<String, Prop>,
+    /// Resolved [`TerrainSpec`] per chunk for exact height/normal queries.
+    pub chunk_specs: BTreeMap<[i32; 2], TerrainSpec>,
+}
+
+impl GeneratedWorld {
+    /// Serialize [`Self::manifest`] as pretty-printed RON.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorldError::Ron`] if serialization fails.
+    pub fn manifest_ron(&self) -> Result<String, WorldError> {
+        ron::ser::to_string_pretty(&self.manifest, ron::ser::PrettyConfig::default())
+            .map_err(|e| WorldError::Ron(e.to_string()))
+    }
+
+    /// Sample exact stitched world terrain height at continuous world `(wx, wz)` metres.
+    #[must_use]
+    pub fn sample_height(&self, wx: f64, wz: f64) -> f64 {
+        let coords = owning_chunk(&self.manifest_coords(), self.manifest.chunk_size, wx, wz);
+        if let Some(spec) = self.chunk_specs.get(&coords) {
+            let lx = wx - f64::from(coords[0]) * self.manifest.chunk_size;
+            let lz = wz - f64::from(coords[1]) * self.manifest.chunk_size;
+            spec.sample_height(lx, lz)
+        } else {
+            0.0
+        }
+    }
+
+    fn manifest_coords(&self) -> BTreeSet<[i32; 2]> {
+        self.manifest.chunks.iter().map(|c| c.coords).collect()
+    }
+
+    /// Compose all placed structures into a single [`Building`] and gather all terrain chunks
+    /// and placed props into `Vec<(Prop, Pose, f64)>` for [`ashlar::MeshedBuilding::with_props`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorldError::MissingStructureBuilding`] if a placed structure's `asset_key` is
+    /// absent from `buildings`, or [`WorldError::Validation`] if the composed recipe fails validation.
+    pub fn compose_scene(
+        &self,
+        buildings: &BTreeMap<String, Building>,
+    ) -> Result<(Building, Vec<(Prop, Pose, f64)>), WorldError> {
+        let mut entries: Vec<(String, Building, Pose)> = Vec::new();
+        for chunk in &self.manifest.chunks {
+            for s in &chunk.structures {
+                let bldg = buildings
+                    .get(&s.asset)
+                    .ok_or_else(|| WorldError::MissingStructureBuilding(s.asset.clone()))?;
+                entries.push((s.id.clone(), bldg.clone(), s.pose()));
+            }
+        }
+
+        let composed_building = compose_world_buildings(&self.manifest.id, entries)?;
+
+        let mut props_out: Vec<(Prop, Pose, f64)> = Vec::new();
+        for chunk in &self.manifest.chunks {
+            if let Some(terrain_prop) = self.terrain_chunks.get(&chunk.coords) {
+                props_out.push((
+                    terrain_prop.clone(),
+                    Pose::at(chunk.terrain_translation),
+                    1.0,
+                ));
+            }
+            for p in &chunk.props {
+                let prop = self
+                    .prop_catalog
+                    .get(&p.asset)
+                    .ok_or_else(|| WorldError::UnknownArchetype(p.asset.clone()))?;
+                props_out.push((prop.clone(), p.pose(), p.scale));
+            }
+        }
+
+        Ok((composed_building, props_out))
+    }
+}
+
+/// Parse and validate a [`WorldManifest`] from RON text.
+///
+/// # Errors
+///
+/// Returns [`WorldError::Ron`] on syntax error or [`WorldError::Validation`] if validation fails.
+pub fn parse_manifest_ron(text: &str) -> Result<WorldManifest, WorldError> {
+    let manifest: WorldManifest =
+        ron::from_str(text).map_err(|e| WorldError::Ron(e.to_string()))?;
+    manifest.validate()?;
+    Ok(manifest)
+}
+
+/// Generate a stitched multi-chunk [`GeneratedWorld`] from `spec`.
+///
+/// # Errors
+///
+/// Returns [`WorldError`] if `spec.chunks` is empty, an archetype key is unknown, or any
+/// terrain/organic prop or manifest fails validation.
+#[allow(
+    clippy::too_many_lines,
+    reason = "orchestrates pad resolution, cross-chunk terrain synthesis, shoreline/biome scatter, and manifest assembly"
+)]
+pub fn generate_world(spec: &WorldSpec) -> Result<GeneratedWorld, WorldError> {
+    if spec.chunks.is_empty() {
+        return Err(WorldError::EmptyChunks(spec.id.clone()));
+    }
+    if !spec.chunk_size.is_finite() || spec.chunk_size <= 4.0 {
+        return Err(ValidationError {
+            path: "world.chunk_size".into(),
+            reason: "must be finite and > 4.0 m".into(),
+        }
+        .into());
+    }
+
+    // 1. Build deduplicated archetype catalog first so invalid specs fail early.
+    let mut archetype_defs: BTreeMap<String, &WorldPropArchetype> = BTreeMap::new();
+    let mut prop_catalog: BTreeMap<String, Prop> = BTreeMap::new();
+    for arch in &spec.archetypes {
+        if archetype_defs.insert(arch.key.clone(), arch).is_some() {
+            return Err(ValidationError {
+                path: format!("world.archetypes({})", arch.key),
+                reason: "duplicate world prop archetype key".into(),
+            }
+            .into());
+        }
+        prop_catalog.insert(arch.key.clone(), arch.source.build()?);
+    }
+    for hero in &spec.hero_props {
+        if !archetype_defs.contains_key(&hero.archetype_key) {
+            return Err(WorldError::UnknownArchetype(hero.archetype_key.clone()));
+        }
+    }
+    for rule in &spec.scatter_rules {
+        if rule.archetypes.is_empty() {
+            return Err(ValidationError {
+                path: format!("world.scatter_rules({})", rule.id_prefix),
+                reason: "must list at least one archetype".into(),
+            }
+            .into());
+        }
+        for key in &rule.archetypes {
+            if !archetype_defs.contains_key(key) {
+                return Err(WorldError::UnknownArchetype(key.clone()));
+            }
+        }
+    }
+
+    // 2. Construct an unpadded probe TerrainSpec at [0, 0] (with identical chunk_size & seed!)
+    // so StructurePad::auto samples exact natural world height before pad grading.
+    let probe_spec = configure_chunk_spec(spec, [0, 0], [false; 4], &[]);
+
+    // 3. Resolve all world-space BuildingPads across structures + standalone extra_pads.
+    let mut world_pads: Vec<BuildingPad> = spec.extra_pads.clone();
+    let mut resolved_structure_elevs: Vec<f64> = Vec::with_capacity(spec.structures.len());
+    for st in &spec.structures {
+        let base_elev = if let Some(pad) = &st.pad {
+            let cx = st.world_xz[0] + pad.center_offset_xz[0];
+            let cz = st.world_xz[1] + pad.center_offset_xz[1];
+            let elev = pad
+                .elevation
+                .unwrap_or_else(|| probe_spec.sample_height(cx, cz));
+            world_pads.push(BuildingPad::new(
+                [cx, cz],
+                pad.half_extents_xz,
+                elev,
+                pad.blend_margin,
+            ));
+            elev
+        } else {
+            probe_spec.sample_height(st.world_xz[0], st.world_xz[1])
+        };
+        for extra in &st.extra_pads {
+            world_pads.push(*extra);
+        }
+        resolved_structure_elevs.push(base_elev);
+    }
+
+    // 4. Generate stitched per-chunk TerrainSpecs and terrain Props, sharing a single
+    // horizontal skirt floor datum across the entire world so outer-perimeter cliff skirts
+    // meet flush without vertical steps at chunk boundaries.
+    // Skirt edge convention in `ashlar-terrain`: `[-Z (south), +Z (north), -X (west), +X (east)]`.
+    let mut chunk_specs: BTreeMap<[i32; 2], TerrainSpec> = BTreeMap::new();
+    let mut world_min_h = f64::INFINITY;
+    let mut max_skirt_depth = 3.0_f64;
+    let half = spec.chunk_size * 0.5;
+    for &[cx, cz] in &spec.chunks {
+        let skirt_edges = [
+            !spec.chunks.contains(&[cx, cz - 1]),
+            !spec.chunks.contains(&[cx, cz + 1]),
+            !spec.chunks.contains(&[cx - 1, cz]),
+            !spec.chunks.contains(&[cx + 1, cz]),
+        ];
+        let c_spec = configure_chunk_spec(spec, [cx, cz], skirt_edges, &world_pads);
+        max_skirt_depth = max_skirt_depth.max(c_spec.skirt_depth);
+        let probe_steps = 16_u32;
+        for iz in 0..=probe_steps {
+            let lz = -half + (f64::from(iz) / f64::from(probe_steps)) * spec.chunk_size;
+            for ix in 0..=probe_steps {
+                let lx = -half + (f64::from(ix) / f64::from(probe_steps)) * spec.chunk_size;
+                world_min_h = world_min_h.min(c_spec.sample_height(lx, lz));
+            }
+        }
+        chunk_specs.insert([cx, cz], c_spec);
+    }
+    let shared_skirt_floor_y = if world_min_h.is_finite() {
+        world_min_h - max_skirt_depth
+    } else {
+        -max_skirt_depth
+    };
+
+    let mut terrain_chunks: BTreeMap<[i32; 2], Prop> = BTreeMap::new();
+    for (&coords, c_spec) in &mut chunk_specs {
+        c_spec.skirt_floor_y = Some(shared_skirt_floor_y);
+        let prop = generate_terrain(c_spec)?;
+        terrain_chunks.insert(coords, prop);
+    }
+
+    // Pre-resample rivers and roads in world XZ for fast, exact scatter clearance & shoreline seating.
+    let prepared_rivers: Vec<PreparedCorridor> = spec
+        .rivers
+        .iter()
+        .filter(|r| r.points.len() >= 2)
+        .map(PreparedCorridor::from_river)
+        .collect();
+    let prepared_roads: Vec<PreparedCorridor> = spec
+        .roads
+        .iter()
+        .filter(|p| p.points.len() >= 2)
+        .map(PreparedCorridor::from_road)
+        .collect();
+
+    // 5. Partition structures and hero props into their owning chunk manifests.
+    let mut structures_by_chunk: BTreeMap<[i32; 2], Vec<PlacedWorldAsset>> = BTreeMap::new();
+    let mut props_by_chunk: BTreeMap<[i32; 2], Vec<PlacedWorldAsset>> = BTreeMap::new();
+
+    for (st, &base_elev) in spec.structures.iter().zip(&resolved_structure_elevs) {
+        let coords = owning_chunk(
+            &spec.chunks,
+            spec.chunk_size,
+            st.world_xz[0],
+            st.world_xz[1],
+        );
+        let anchor_y = if let Some(fixed_y) = st.fixed_elevation {
+            fixed_y + st.elevation_offset
+        } else if st.pad.is_some() {
+            base_elev + st.elevation_offset
+        } else if let Some(c_spec) = chunk_specs.get(&coords) {
+            let lx = st.world_xz[0] - f64::from(coords[0]) * spec.chunk_size;
+            let lz = st.world_xz[1] - f64::from(coords[1]) * spec.chunk_size;
+            c_spec.sample_height(lx, lz) + st.elevation_offset
+        } else {
+            base_elev + st.elevation_offset
+        };
+
+        let anchor_pose = Pose::at([st.world_xz[0], anchor_y, st.world_xz[1]])
+            .rotated(DQuat::from_rotation_y(st.yaw));
+        let world_origin = anchor_pose.transform_point(DVec3::from_array(st.local_origin_offset));
+        let final_pose = Pose {
+            translation: world_origin,
+            rotation: anchor_pose.rotation,
+        };
+        structures_by_chunk
+            .entry(coords)
+            .or_default()
+            .push(PlacedWorldAsset::from_pose(
+                &st.id,
+                &st.asset_key,
+                final_pose,
+                1.0,
+            ));
+    }
+
+    for hero in &spec.hero_props {
+        let coords = owning_chunk(
+            &spec.chunks,
+            spec.chunk_size,
+            hero.world_xz[0],
+            hero.world_xz[1],
+        );
+        let arch = archetype_defs[&hero.archetype_key];
+        let pose = seat_world_prop(
+            &chunk_specs[&coords],
+            coords,
+            spec.chunk_size,
+            hero.world_xz,
+            hero.yaw,
+            hero.scale,
+            arch,
+            &prepared_rivers,
+        );
+        props_by_chunk
+            .entry(coords)
+            .or_default()
+            .push(PlacedWorldAsset::from_pose(
+                &hero.id,
+                &hero.archetype_key,
+                pose,
+                hero.scale,
+            ));
+    }
+
+    // 6. Evaluate seeded BiomeScatterRules per chunk.
+    for (&coords, c_spec) in &chunk_specs {
+        let out_props = props_by_chunk.entry(coords).or_default();
+        for (rule_idx, rule) in spec.scatter_rules.iter().enumerate() {
+            let scattered = sample_chunk_biome_scatter(
+                spec,
+                c_spec,
+                coords,
+                rule,
+                rule_idx as u64,
+                &archetype_defs,
+                &world_pads,
+                &prepared_roads,
+                &prepared_rivers,
+            );
+            out_props.extend(scattered);
+        }
+    }
+
+    // 7. Assemble and validate WorldManifest.
+    let (eff_load, eff_unload) = {
+        let load = spec.stream_load_distance.max(1.0);
+        let unload = spec
+            .stream_unload_distance
+            .max(load * MIN_STREAM_HYSTERESIS);
+        (load, unload)
+    };
+
+    let mut chunks_manifest = Vec::with_capacity(spec.chunks.len());
+    for &[cx, cz] in &spec.chunks {
+        let center_xz = [
+            f64::from(cx) * spec.chunk_size,
+            f64::from(cz) * spec.chunk_size,
+        ];
+        chunks_manifest.push(ChunkManifest {
+            coords: [cx, cz],
+            center_xz,
+            terrain_asset: format!("terrain_{cx}_{cz}"),
+            terrain_translation: [center_xz[0], 0.0, center_xz[1]],
+            structures: structures_by_chunk.remove(&[cx, cz]).unwrap_or_default(),
+            props: props_by_chunk.remove(&[cx, cz]).unwrap_or_default(),
+        });
+    }
+
+    let manifest = WorldManifest {
+        version: WORLD_MANIFEST_VERSION,
+        id: spec.id.clone(),
+        chunk_size: spec.chunk_size,
+        stream_load_distance: eff_load,
+        stream_unload_distance: eff_unload,
+        chunks: chunks_manifest,
+    };
+    manifest.validate()?;
+
+    Ok(GeneratedWorld {
+        manifest,
+        terrain_chunks,
+        prop_catalog,
+        chunk_specs,
+    })
+}
+
+fn configure_chunk_spec(
+    world: &WorldSpec,
+    coords: [i32; 2],
+    skirt_edges: [bool; 4],
+    pads: &[BuildingPad],
+) -> TerrainSpec {
+    let chunk_id = format!("{}:chunk:{}:{}", world.id, coords[0], coords[1]);
+    let mut spec = world
+        .biome
+        .base_spec(chunk_id, world.seed)
+        .with_chunk_coords(coords)
+        .with_skirt_edges(skirt_edges);
+    spec.size_xz = [world.chunk_size, world.chunk_size];
+    spec.grid_resolution = world.terrain.grid_resolution;
+    if let Some(v) = world.terrain.height_amplitude {
+        spec.height_amplitude = v;
+    }
+    if let Some(v) = world.terrain.ridge_strength {
+        spec.ridge_strength = v;
+    }
+    if let Some(v) = world.terrain.terrace_strength {
+        spec.terrace_strength = v;
+    }
+    if let Some(v) = world.terrain.skirt_depth {
+        spec.skirt_depth = v;
+    }
+    if let Some(v) = world.terrain.lod_distances {
+        spec.lod_distances = v;
+    }
+    if let Some(mat) = &world.terrain.splat_material {
+        spec.splat_material = Some(mat.clone());
+    }
+    spec.pads = pads.to_vec();
+    spec.paths.clone_from(&world.roads);
+    spec.rivers.clone_from(&world.rivers);
+    spec
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "finite chunk grid indices fit in i32"
+)]
+fn owning_chunk(chunks: &BTreeSet<[i32; 2]>, chunk_size: f64, wx: f64, wz: f64) -> [i32; 2] {
+    let cx = ((wx + 0.5 * chunk_size) / chunk_size).floor() as i32;
+    let cz = ((wz + 0.5 * chunk_size) / chunk_size).floor() as i32;
+    if chunks.contains(&[cx, cz]) {
+        return [cx, cz];
+    }
+    chunks
+        .iter()
+        .copied()
+        .min_by(|&a, &b| {
+            let da = (f64::from(a[0]) * chunk_size - wx).powi(2)
+                + (f64::from(a[1]) * chunk_size - wz).powi(2);
+            let db = (f64::from(b[0]) * chunk_size - wx).powi(2)
+                + (f64::from(b[1]) * chunk_size - wz).powi(2);
+            da.total_cmp(&db)
+        })
+        .unwrap_or([0, 0])
+}
+
+struct PreparedCorridor {
+    pts: Vec<DVec2>,
+    cum_len: Vec<f64>,
+    total_len: f64,
+    half_width: f64,
+    water_elev: [f64; 2],
+}
+
+impl PreparedCorridor {
+    fn from_river(river: &RiverSpline) -> Self {
+        let pts = resample_catmull(&river.points, 8);
+        let mut cum_len = vec![0.0_f64; pts.len()];
+        for i in 1..pts.len() {
+            cum_len[i] = cum_len[i - 1] + pts[i - 1].distance(pts[i]);
+        }
+        let total_len = cum_len.last().copied().unwrap_or(1.0).max(1e-9);
+        Self {
+            pts,
+            cum_len,
+            total_len,
+            half_width: river.width.max(0.4) * 0.5,
+            water_elev: river.water_elevation,
+        }
+    }
+
+    fn from_road(road: &PathSpline) -> Self {
+        let pts = resample_catmull(&road.points, 8);
+        let mut cum_len = vec![0.0_f64; pts.len()];
+        for i in 1..pts.len() {
+            cum_len[i] = cum_len[i - 1] + pts[i - 1].distance(pts[i]);
+        }
+        let total_len = cum_len.last().copied().unwrap_or(1.0).max(1e-9);
+        Self {
+            pts,
+            cum_len,
+            total_len,
+            half_width: road.width.max(0.2) * 0.5,
+            water_elev: [0.0, 0.0],
+        }
+    }
+
+    /// Returns `(distance_to_centerline, interpolated_water_elevation)`.
+    fn closest(&self, wx: f64, wz: f64) -> (f64, f64) {
+        let q = DVec2::new(wx, wz);
+        let mut best_d2 = f64::INFINITY;
+        let mut best_along = 0.0;
+        for i in 0..self.pts.len().saturating_sub(1) {
+            let a = self.pts[i];
+            let b = self.pts[i + 1];
+            let ab = b - a;
+            let len2 = ab.length_squared();
+            let t = if len2 > 1e-12 {
+                ((q - a).dot(ab) / len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let proj = a + ab * t;
+            let d2 = q.distance_squared(proj);
+            if d2 < best_d2 {
+                best_d2 = d2;
+                let seg_len = len2.sqrt();
+                best_along = ((self.cum_len[i] + seg_len * t) / self.total_len).clamp(0.0, 1.0);
+            }
+        }
+        let water_y = self.water_elev[0] + (self.water_elev[1] - self.water_elev[0]) * best_along;
+        (best_d2.sqrt(), water_y)
+    }
+}
+
+#[expect(clippy::cast_precision_loss, reason = "small subdivision index")]
+fn resample_catmull(points: &[[f64; 2]], subdivisions: usize) -> Vec<DVec2> {
+    if points.len() < 2 {
+        return points.iter().map(|&p| DVec2::from_array(p)).collect();
+    }
+    let n = points.len();
+    let subs = subdivisions.max(1);
+    let mut out = Vec::with_capacity((n - 1) * subs + 1);
+    for seg in 0..(n - 1) {
+        let p0 = DVec2::from_array(points[seg.saturating_sub(1)]);
+        let p1 = DVec2::from_array(points[seg]);
+        let p2 = DVec2::from_array(points[seg + 1]);
+        let p3 = DVec2::from_array(points[(seg + 2).min(n - 1)]);
+        for s in 0..subs {
+            let t = (s as f64) / (subs as f64);
+            let t2 = t * t;
+            let t3 = t2 * t;
+            let pos = 0.5
+                * ((2.0 * p1)
+                    + (-p0 + p2) * t
+                    + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+                    + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3);
+            out.push(pos);
+        }
+    }
+    if let Some(&last) = points.last() {
+        out.push(DVec2::from_array(last));
+    }
+    out
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal terrain/water seating helper"
+)]
+fn seat_world_prop(
+    chunk_spec: &TerrainSpec,
+    coords: [i32; 2],
+    chunk_size: f64,
+    world_xz: [f64; 2],
+    yaw: f64,
+    scale: f64,
+    arch: &WorldPropArchetype,
+    rivers: &[PreparedCorridor],
+) -> Pose {
+    let offset_x = f64::from(coords[0]) * chunk_size;
+    let offset_z = f64::from(coords[1]) * chunk_size;
+    let lx = world_xz[0] - offset_x;
+    let lz = world_xz[1] - offset_z;
+
+    let mut local_pose = chunk_spec.embed_pose(
+        lx,
+        lz,
+        yaw,
+        arch.footprint_radius * scale,
+        arch.sink * scale,
+        arch.slope_align,
+    );
+    if arch.seat_at_water_surface
+        && let Some((_, water_y)) = rivers
+            .iter()
+            .map(|r| r.closest(world_xz[0], world_xz[1]))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+    {
+        let ground_y = chunk_spec.sample_height(lx, lz);
+        local_pose.translation.y = ground_y.max(water_y - arch.sink * scale);
+    }
+
+    local_pose.translation.x += offset_x;
+    local_pose.translation.z += offset_z;
+    local_pose
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "deterministic lattice indices and corridor/shoreline filters over finite chunk dimensions"
+)]
+fn sample_chunk_biome_scatter(
+    world: &WorldSpec,
+    chunk_spec: &TerrainSpec,
+    coords: [i32; 2],
+    rule: &BiomeScatterRule,
+    rule_idx: u64,
+    archetypes: &BTreeMap<String, &WorldPropArchetype>,
+    pads: &[BuildingPad],
+    roads: &[PreparedCorridor],
+    rivers: &[PreparedCorridor],
+) -> Vec<PlacedWorldAsset> {
+    let spacing = rule.spacing.max(0.75);
+    let half = world.chunk_size * 0.5 - spacing * 0.35;
+    if half <= 0.0 || rule.max_per_chunk == 0 {
+        return Vec::new();
+    }
+    let cols = ((half * 2.0) / spacing).floor().max(1.0) as usize;
+    let rows = ((half * 2.0) / spacing).floor().max(1.0) as usize;
+    let min_normal_y = rule.max_slope_degrees.clamp(0.0, 89.0).to_radians().cos();
+    let offset_x = f64::from(coords[0]) * world.chunk_size;
+    let offset_z = f64::from(coords[1]) * world.chunk_size;
+
+    let chunk_salt = ((i64::from(coords[0]) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        ^ ((i64::from(coords[1]) as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+    let base_seed = world
+        .seed
+        .wrapping_add(rule_idx.wrapping_mul(0x94D0_49BB_1331_11EB))
+        ^ chunk_salt;
+
+    let mut out = Vec::new();
+    for rz in 0..rows {
+        for cx in 0..cols {
+            if out.len() >= rule.max_per_chunk {
+                return out;
+            }
+            let cell_seed = base_seed
+                .wrapping_add((rz as u64).wrapping_mul(7919))
+                .wrapping_add((cx as u64).wrapping_mul(104_729));
+            if scatter_hash(cx as i64, rz as i64, cell_seed) > rule.occupancy.clamp(0.0, 1.0) {
+                continue;
+            }
+
+            let jx =
+                (scatter_hash(cx as i64 + 17, rz as i64 + 31, cell_seed) - 0.5) * spacing * 0.78;
+            let jz =
+                (scatter_hash(cx as i64 + 53, rz as i64 + 89, cell_seed) - 0.5) * spacing * 0.78;
+            let lx = -half + (cx as f64 + 0.5) * ((half * 2.0) / cols as f64) + jx;
+            let lz = -half + (rz as f64 + 0.5) * ((half * 2.0) / rows as f64) + jz;
+            let wx = lx + offset_x;
+            let wz = lz + offset_z;
+
+            // Pad clearance check in world space.
+            if pads.iter().any(|pad| {
+                let dx = (wx - pad.center_xz[0]).abs()
+                    - (pad.half_extents_xz[0] + rule.pad_clearance.max(0.0));
+                let dz = (wz - pad.center_xz[1]).abs()
+                    - (pad.half_extents_xz[1] + rule.pad_clearance.max(0.0));
+                dx < 0.0 && dz < 0.0
+            }) {
+                continue;
+            }
+
+            // Oriented structure footprint clearance (e.g. bridges spanning rivers).
+            if world.structures.iter().any(|st| {
+                let [hx, hz] = st.scatter_exclusion_xz;
+                if hx <= 0.0 || hz <= 0.0 {
+                    return false;
+                }
+                let dx = wx - st.world_xz[0];
+                let dz = wz - st.world_xz[1];
+                let (sin_y, cos_y) = st.yaw.sin_cos();
+                let local_x = (dx * cos_y - dz * sin_y).abs();
+                let local_z = (dx * sin_y + dz * cos_y).abs();
+                let pad_c = rule.pad_clearance.max(0.0);
+                local_x < hx + pad_c && local_z < hz + pad_c
+            }) {
+                continue;
+            }
+
+            // Road clearance check in world space.
+            if roads.iter().any(|r| {
+                let (dist, _) = r.closest(wx, wz);
+                dist < r.half_width + rule.road_clearance.max(0.0)
+            }) {
+                continue;
+            }
+
+            // River channel or littoral shoreline band check.
+            if let Some([band_min, band_max]) = rule.shoreline_band {
+                if rivers.is_empty() {
+                    continue;
+                }
+                let in_band = rivers.iter().any(|r| {
+                    let (dist, _) = r.closest(wx, wz);
+                    let edge_offset = dist - r.half_width;
+                    edge_offset >= band_min && edge_offset <= band_max
+                });
+                if !in_band {
+                    continue;
+                }
+            } else if rivers.iter().any(|r| {
+                let (dist, _) = r.closest(wx, wz);
+                dist < r.half_width + rule.river_clearance.max(0.0)
+            }) {
+                continue;
+            }
+
+            let y = chunk_spec.sample_height(lx, lz);
+            if y < rule.elevation_range[0] || y > rule.elevation_range[1] {
+                continue;
+            }
+            let n = chunk_spec.sample_normal(lx, lz);
+            if n.y < min_normal_y {
+                continue;
+            }
+
+            let arch_pick = (scatter_hash(cx as i64 + 409, rz as i64 + 521, cell_seed)
+                * (rule.archetypes.len() as f64))
+                .floor() as usize;
+            let arch_key = &rule.archetypes[arch_pick.min(rule.archetypes.len() - 1)];
+            let arch = archetypes[arch_key];
+
+            let yaw =
+                scatter_hash(cx as i64 + 101, rz as i64 + 211, cell_seed) * std::f64::consts::TAU;
+            let t_scale = scatter_hash(cx as i64 + 307, rz as i64 + 401, cell_seed);
+            let scale = (rule.scale_range[0]
+                + (rule.scale_range[1] - rule.scale_range[0]) * t_scale)
+                .max(0.05);
+
+            let pose = seat_world_prop(
+                chunk_spec,
+                coords,
+                world.chunk_size,
+                [wx, wz],
+                yaw,
+                scale,
+                arch,
+                rivers,
+            );
+            let inst_id = format!(
+                "{}_{}_{}_{}",
+                rule.id_prefix,
+                coords[0],
+                coords[1],
+                out.len()
+            );
+            out.push(PlacedWorldAsset::from_pose(inst_id, arch_key, pose, scale));
+        }
+    }
+    out
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "53-bit uniform mantissa normalization"
+)]
+fn scatter_hash(ix: i64, iz: i64, seed: u64) -> f64 {
+    let mut h = seed;
+    h ^= (ix.cast_unsigned()).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h = h.rotate_left(27).wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^= (iz.cast_unsigned()).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^= h >> 31;
+    ((h >> 11) as f64) * (1.0 / ((1_u64 << 53) as f64))
+}
+
+fn compose_world_buildings(
+    world_id: &str,
+    entries: Vec<(String, Building, Pose)>,
+) -> Result<Building, ValidationError> {
+    if entries.is_empty() {
+        // An uninhabited world still answers a valid empty anchor Building so callers
+        // can pass `(building, props)` uniformly to `MeshedBuilding::with_props`.
+        let anchor = ashlar::Part::builder("world:anchor")
+            .element(ashlar::Element::new(
+                "marker",
+                ashlar::Geometry::cuboid([0.05, 0.05, 0.05]).placed(Pose::at([0.0, -50.0, 0.0])),
+                "stone",
+            ))
+            .build()?;
+        return Building::builder(world_id)
+            .part(anchor)
+            .material("stone", "library:limestone")
+            .instance(ashlar::Instance::new("anchor", "world:anchor"))
+            .build();
+    }
+
+    let mut recipe = BuildingRecipe {
+        version: ashlar::SCHEMA_VERSION,
+        id: world_id.to_owned(),
+        grid: None,
+        parts: Vec::new(),
+        instances: Vec::new(),
+        merged: false,
+        groups: Vec::new(),
+        rooms: Vec::new(),
+        mounts: Vec::new(),
+        materials: BTreeMap::new(),
+    };
+    let mut seen_parts = BTreeSet::new();
+    let mut seen_groups = BTreeSet::new();
+
+    for (prefix, bldg, world_pose) in entries {
+        for (slot, binding) in &bldg.recipe().materials {
+            recipe
+                .materials
+                .entry(slot.clone())
+                .or_insert_with(|| binding.clone());
+        }
+
+        let per_inst_bindings: Vec<Vec<(String, ashlar::Binding)>> = bldg
+            .recipe()
+            .instances
+            .iter()
+            .map(|inst| {
+                let mut slots: BTreeSet<&str> =
+                    bldg.recipe().materials.keys().map(String::as_str).collect();
+                slots.extend(inst.materials.keys().map(String::as_str));
+                slots
+                    .into_iter()
+                    .filter_map(|slot| {
+                        bldg.binding(&inst.id, slot)
+                            .map(|b| (slot.to_owned(), b.clone()))
+                    })
+                    .collect()
+            })
+            .collect();
+
+        let sub = bldg.into_recipe();
+        for part in sub.parts {
+            if seen_parts.insert(part.id.clone()) {
+                recipe.parts.push(part);
+            }
+        }
+        for mut group in sub.groups {
+            group.id = format!("{prefix}/{}", group.id);
+            if seen_groups.insert(group.id.clone()) {
+                recipe.groups.push(group);
+            }
+        }
+        for room in sub.rooms {
+            let mut moved = Room::new(format!("{prefix}/{}", room.id), room.size).placed(Pose {
+                translation: world_pose.transform_point(room.pose.translation),
+                rotation: world_pose.rotation * room.pose.rotation,
+            });
+            moved.group = room.group.map(|g| format!("{prefix}/{g}"));
+            moved.portals = room.portals;
+            recipe.rooms.push(moved);
+        }
+        for mount in sub.mounts {
+            let mut moved = mount;
+            moved.id = format!("{prefix}/{}", moved.id);
+            moved.socket = moved.socket.map(|s| format!("{prefix}/{s}"));
+            moved.pose = Pose {
+                translation: world_pose.transform_point(moved.pose.translation),
+                rotation: world_pose.rotation * moved.pose.rotation,
+            };
+            recipe.mounts.push(moved);
+        }
+        for (mut inst, bindings) in sub.instances.into_iter().zip(per_inst_bindings) {
+            inst.id = format!("{prefix}/{}", inst.id);
+            inst.group = inst.group.map(|g| format!("{prefix}/{g}"));
+            inst.attach = None;
+            inst.pose = Pose {
+                translation: world_pose.transform_point(inst.pose.translation),
+                rotation: world_pose.rotation * inst.pose.rotation,
+            };
+            for (slot, binding) in bindings {
+                inst = inst.binding(slot, binding);
+            }
+            recipe.instances.push(inst);
+        }
+    }
+
+    recipe.build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ashlar::VertexData;
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "verifies EW and SN positions, normals, UVs, splats, AO/sky, and cross-chunk pad grading in one 2x2 fixture"
+    )]
+    fn two_by_two_world_stitches_heights_normals_uvs_and_splats_with_zero_seam() {
+        let grid_res_u32 = 49_u32;
+        let grid_res = grid_res_u32 as usize;
+        let chunk_size = 48.0_f64;
+        let spec = WorldSpec::new("test:two-by-two", 4242, chunk_size, WorldBiome::RiverValley)
+            .with_rect_chunks(0..=1, 0..=1)
+            .with_terrain_config(WorldTerrainConfig {
+                grid_resolution: [grid_res_u32, grid_res_u32],
+                ..WorldTerrainConfig::default()
+            })
+            .with_river(RiverSpline::new(
+                vec![[-20.0, -20.0], [18.0, 12.0], [58.0, 56.0]],
+                6.5,
+                1.4,
+                3.8,
+                [1.8, 1.1],
+                "showcase:riverbed",
+                "showcase:river-water",
+            ))
+            .with_road(PathSpline::new(
+                vec![[-12.0, 24.0], [24.0, 24.0], [60.0, 20.0]],
+                3.2,
+                2.4,
+                "library:soi-cobblestone",
+            ))
+            // Structure pad straddling the exact X = +24.0 boundary between [0, 0] and [1, 0]!
+            .with_structure(
+                WorldStructure::new("border-hall", "hall", [24.0, 4.0], 0.0)
+                    .with_pad(StructurePad::at_elevation([5.0, 4.5], 3.75, 5.0)),
+            );
+
+        let world = generate_world(&spec).expect("generate 2x2 world");
+        assert_eq!(world.terrain_chunks.len(), 4);
+
+        // Verify east-west seams: ([0, z] east edge cx = grid_res - 1) vs ([1, z] west edge cx = 0)
+        for cz in [0_i32, 1_i32] {
+            let left = &world.terrain_chunks[&[0, cz]].levels[0].pieces[0].mesh;
+            let right = &world.terrain_chunks[&[1, cz]].levels[0].pieces[0].mesh;
+            let Some(VertexData::U32(splat_l)) = left.attributes.get("ashlar:splat") else {
+                panic!("missing splat on left chunk");
+            };
+            let Some(VertexData::U32(splat_r)) = right.attributes.get("ashlar:splat") else {
+                panic!("missing splat on right chunk");
+            };
+            let Some(VertexData::F32x2(ao_l)) = left.attributes.get("ashlar:ao_sky") else {
+                panic!("missing ao_sky on left chunk");
+            };
+            let Some(VertexData::F32x2(ao_r)) = right.attributes.get("ashlar:ao_sky") else {
+                panic!("missing ao_sky on right chunk");
+            };
+
+            for rz in 0..grid_res {
+                let il = rz * grid_res + (grid_res - 1);
+                let ir = rz * grid_res;
+                let wl = left.positions[il] + DVec3::new(0.0, 0.0, f64::from(cz) * chunk_size);
+                let wr =
+                    right.positions[ir] + DVec3::new(chunk_size, 0.0, f64::from(cz) * chunk_size);
+                assert!(
+                    wl.abs_diff_eq(wr, 1e-9),
+                    "EW position seam at cz={cz}, rz={rz}: {wl:?} vs {wr:?}"
+                );
+                assert!(
+                    left.normals[il].abs_diff_eq(right.normals[ir], 1e-6),
+                    "EW normal seam at cz={cz}, rz={rz}"
+                );
+                assert!(
+                    (left.uvs[il][0] - right.uvs[ir][0]).abs() < 1e-9
+                        && (left.uvs[il][1] - right.uvs[ir][1]).abs() < 1e-9,
+                    "EW UV seam at cz={cz}, rz={rz}: {:?} vs {:?}",
+                    left.uvs[il],
+                    right.uvs[ir]
+                );
+                assert_eq!(
+                    splat_l[il], splat_r[ir],
+                    "EW splat mismatch at cz={cz}, rz={rz}"
+                );
+                assert!(
+                    (ao_l[il][0] - ao_r[ir][0]).abs() < 1e-5
+                        && (ao_l[il][1] - ao_r[ir][1]).abs() < 1e-5,
+                    "EW AO/sky seam at cz={cz}, rz={rz}"
+                );
+            }
+        }
+
+        // Verify south-north seams: ([x, 0] north edge rz = grid_res - 1) vs ([x, 1] south edge rz = 0)
+        for cx in [0_i32, 1_i32] {
+            let south = &world.terrain_chunks[&[cx, 0]].levels[0].pieces[0].mesh;
+            let north = &world.terrain_chunks[&[cx, 1]].levels[0].pieces[0].mesh;
+            let Some(VertexData::U32(splat_s)) = south.attributes.get("ashlar:splat") else {
+                panic!("missing splat on south chunk");
+            };
+            let Some(VertexData::U32(splat_n)) = north.attributes.get("ashlar:splat") else {
+                panic!("missing splat on north chunk");
+            };
+
+            for ix in 0..grid_res {
+                let is = (grid_res - 1) * grid_res + ix;
+                let in_ = ix;
+                let ws = south.positions[is] + DVec3::new(f64::from(cx) * chunk_size, 0.0, 0.0);
+                let wn =
+                    north.positions[in_] + DVec3::new(f64::from(cx) * chunk_size, 0.0, chunk_size);
+                assert!(
+                    ws.abs_diff_eq(wn, 1e-9),
+                    "SN position seam at cx={cx}, ix={ix}: {ws:?} vs {wn:?}"
+                );
+                assert!(
+                    south.normals[is].abs_diff_eq(north.normals[in_], 1e-6),
+                    "SN normal seam at cx={cx}, ix={ix}"
+                );
+                assert!(
+                    (south.uvs[is][0] - north.uvs[in_][0]).abs() < 1e-9
+                        && (south.uvs[is][1] - north.uvs[in_][1]).abs() < 1e-9,
+                    "SN UV seam at cx={cx}, ix={ix}"
+                );
+                assert_eq!(
+                    splat_s[is], splat_n[in_],
+                    "SN splat mismatch at cx={cx}, ix={ix}"
+                );
+            }
+        }
+
+        // Verify the straddling pad graded both [0, 0] and [1, 0] to exact 3.75 m at (24.0, 4.0).
+        assert!((world.sample_height(23.5, 4.0) - 3.75).abs() < 1e-6);
+        assert!((world.sample_height(24.5, 4.0) - 3.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn interior_chunk_borders_suppress_skirts_and_center_of_three_by_three_has_none() {
+        let grid_res_u32 = 17_u32;
+        let grid_res = grid_res_u32 as usize;
+        let spec = WorldSpec::new("test:skirts", 99, 32.0, WorldBiome::Alpine)
+            .with_rect_chunks(-1..=1, -1..=1)
+            .with_terrain_config(WorldTerrainConfig {
+                grid_resolution: [grid_res_u32, grid_res_u32],
+                ..WorldTerrainConfig::default()
+            });
+        let world = generate_world(&spec).expect("generate 3x3 world");
+
+        // Centre chunk [0, 0] has all 4 neighbours -> zero skirt pieces (only top surface piece)!
+        let center_pieces = &world.terrain_chunks[&[0, 0]].levels[0].pieces;
+        assert_eq!(
+            center_pieces.len(),
+            1,
+            "expected centre chunk [0, 0] to omit cliff skirts completely"
+        );
+
+        // Corner chunk [-1, -1] has 2 outer edges -> top surface + 1 skirt piece with 2 * (grid_res - 1) * 2 tris.
+        let corner_pieces = &world.terrain_chunks[&[-1, -1]].levels[0].pieces;
+        assert_eq!(corner_pieces.len(), 2);
+        let corner_skirt_tris = corner_pieces[1].mesh.indices.len() / 3;
+        assert_eq!(corner_skirt_tris, 2 * (grid_res - 1) * 2);
+
+        // Edge chunk [0, -1] has 1 outer edge (-Z) -> 1 * (grid_res - 1) * 2 tris.
+        let edge_pieces = &world.terrain_chunks[&[0, -1]].levels[0].pieces;
+        assert_eq!(edge_pieces.len(), 2);
+        let edge_skirt_tris = edge_pieces[1].mesh.indices.len() / 3;
+        assert_eq!(edge_skirt_tris, (grid_res - 1) * 2);
+    }
+
+    #[test]
+    fn biome_scatter_respects_pads_roads_rivers_and_shoreline_bands_and_manifest_round_trips() {
+        let river = RiverSpline::new(
+            vec![[0.0, -30.0], [0.0, 0.0], [0.0, 30.0]],
+            6.0,
+            1.4,
+            3.5,
+            [1.6, 1.4],
+            "showcase:riverbed",
+            "showcase:river-water",
+        );
+        let road = PathSpline::new(
+            vec![[-24.0, 8.0], [24.0, 8.0]],
+            3.0,
+            2.0,
+            "library:soi-cobblestone",
+        );
+        let pad = BuildingPad::new([12.0, -8.0], [4.0, 4.0], 3.2, 3.0);
+
+        let spec = WorldSpec::new("test:scatter-ron", 777, 48.0, WorldBiome::RiverValley)
+            .with_chunk([0, 0])
+            .with_river(river)
+            .with_road(road)
+            .with_pad(pad)
+            .with_archetype(WorldPropArchetype::tree(
+                "oak",
+                TreeSpec::broadleaf("test:oak", 11),
+            ))
+            .with_archetype(WorldPropArchetype::littoral_reeds(
+                "reeds",
+                TreeSpec::reeds("test:reeds", 22),
+                0.15,
+            ))
+            .with_scatter(BiomeScatterRule::new(
+                "forest-oak",
+                vec!["oak".into()],
+                4.5,
+                40,
+            ))
+            .with_scatter(
+                BiomeScatterRule::new("bank-reeds", vec!["reeds".into()], 2.8, 30)
+                    .with_shoreline_band(-0.6, 1.8),
+            );
+
+        let world = generate_world(&spec).expect("generate scatter world");
+        let chunk = &world.manifest.chunks[0];
+        assert!(!chunk.props.is_empty());
+
+        let mut saw_oak = false;
+        let mut saw_reeds = false;
+        for p in &chunk.props {
+            let [wx, _, wz] = p.translation;
+            if p.asset == "oak" {
+                saw_oak = true;
+                // River half-width = 3.0 + river_clearance 1.2 => |wx| >= 4.2
+                assert!(
+                    wx.abs() >= 4.15,
+                    "oak spawned inside river channel at wx={wx:.2}"
+                );
+                // Road at wz = 8.0, half-width = 1.5 + road_clearance 1.4 => |wz - 8.0| >= 2.9
+                assert!(
+                    (wz - 8.0).abs() >= 2.85,
+                    "oak spawned on road corridor at wz={wz:.2}"
+                );
+                // Pad at (12, -8) half_extents (4, 4) + pad_clearance 1.6
+                let in_pad =
+                    (wx - pad.center_xz[0]).abs() < 5.55 && (wz - pad.center_xz[1]).abs() < 5.55;
+                assert!(
+                    !in_pad,
+                    "oak spawned inside building pad at ({wx:.2}, {wz:.2})"
+                );
+            } else if p.asset == "reeds" {
+                saw_reeds = true;
+                let edge_offset = wx.abs() - 3.0;
+                assert!(
+                    (-0.65..=1.85).contains(&edge_offset),
+                    "reed spawned outside shoreline band: edge_offset={edge_offset:.2}"
+                );
+            }
+        }
+        assert!(
+            saw_oak && saw_reeds,
+            "expected both woodland oaks and shoreline reeds"
+        );
+
+        let ron_text = world.manifest_ron().expect("serialize world manifest RON");
+        let parsed = parse_manifest_ron(&ron_text).expect("parse world manifest RON");
+        assert_eq!(parsed, world.manifest);
+    }
+}

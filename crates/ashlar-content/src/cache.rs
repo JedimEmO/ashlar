@@ -17,7 +17,14 @@ use crate::ContentError;
 /// Bumped whenever the same inputs would write different bytes: a change to
 /// how a set is grouped, named or encoded that the crate version would not
 /// catch during development.
-pub(crate) const FORMAT: u32 = 1;
+pub(crate) const FORMAT: u32 = 3;
+
+/// What one building bake/cook wrote: its triangle counts alongside its
+/// `.ashlar` and `.collision` payloads.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct BuildingEntry {
+    pub(crate) triangles: Vec<usize>,
+}
 
 /// A cache key: the hex of a BLAKE3 hash.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -158,15 +165,37 @@ impl Cache {
         })
     }
 
-    /// A building's baked bytes, if this key was seen.
-    pub(crate) fn building(&self, key: &Key) -> Option<Vec<u8>> {
-        std::fs::read(self.entry(key).join("building.ashlar")).ok()
+    /// A building's written `.ashlar` bytes, `.collision` bytes and triangle
+    /// counts, if this key was seen.
+    pub(crate) fn building(&self, key: &Key) -> Option<(Vec<u8>, Vec<u8>, Vec<usize>)> {
+        let entry = self.entry(key);
+        let manifest: BuildingEntry =
+            ron::from_str(&std::fs::read_to_string(entry.join("entry.ron")).ok()?).ok()?;
+        let data = std::fs::read(entry.join("building.ashlar")).ok()?;
+        let collision = std::fs::read(entry.join("building.collision")).ok()?;
+        Some((data, collision, manifest.triangles))
     }
 
-    /// Record a building's baked bytes.
-    pub(crate) fn store_building(&self, key: &Key, data: &[u8]) -> Result<(), ContentError> {
+    /// Record a building's written `.ashlar` bytes, `.collision` bytes and
+    /// triangle counts.
+    pub(crate) fn store_building(
+        &self,
+        key: &Key,
+        data: &[u8],
+        collision: &[u8],
+        triangles: &[usize],
+    ) -> Result<(), ContentError> {
+        let manifest = BuildingEntry {
+            triangles: triangles.to_vec(),
+        };
+        let text = ron::to_string(&manifest).map_err(|error| ContentError::Serialize {
+            what: "a cache entry".to_owned(),
+            message: error.to_string(),
+        })?;
         self.publish(key, |staging| {
-            std::fs::write(staging.join("building.ashlar"), data)
+            std::fs::write(staging.join("building.ashlar"), data)?;
+            std::fs::write(staging.join("building.collision"), collision)?;
+            std::fs::write(staging.join("entry.ron"), text.as_bytes())
         })
     }
 

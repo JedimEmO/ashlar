@@ -6,11 +6,19 @@
 //! `Surface::Graph` in it is baked when the material is registered; the
 //! content step (`ashlar_content::Content`, run by the `content` example) turns
 //! the same library into files.
-use ashlar::{MaterialDefinition, MaterialLibrary, ParamValue, Surface};
+use ashlar::{
+    AnisotropyProfile, Bake, ClearcoatProfile, InteriorMapping, MaterialDefinition,
+    MaterialLibrary, ParamValue, SheenProfile, SmartProfile, StainedGlassProfile,
+    SubsurfaceProfile, Surface, TerrainSplat, WaterProfile,
+};
 use std::collections::BTreeMap;
 
 /// The default surfaces, the four compiled demonstrations, the smooth interior
 /// plaster, the corporate kit's customizations and the dark city's.
+#[expect(
+    clippy::too_many_lines,
+    reason = "registers the complete showcase material catalog in one table"
+)]
 pub fn materials() -> MaterialLibrary {
     let mut library = ashlar_material::stdlib::materials();
     for (key, base, graph) in [
@@ -61,8 +69,913 @@ pub fn materials() -> MaterialLibrary {
     // strands, which a crown seen from the street has no use for.
     let mut hedge = library.materials["library:grass"].clone();
     hedge.strands = None;
-    library.materials.insert("showcase:hedge".into(), hedge);
+    library
+        .materials
+        .insert("showcase:hedge".into(), hedge.clone());
+
+    // Organic & terrain showcase surfaces: furrowed tree bark, alpha-cutout
+    // broadleaf/conifer bough cards, alpine turf, and cleaved weathered bedrock.
+    library
+        .materials
+        .extend(ashlar_material::foliage::materials().materials);
+
+    let mut turf = hedge.clone();
+    turf.anti_tiling = Some(ashlar::AntiTiling::default());
+    turf.subsurface = Some(SubsurfaceProfile {
+        color: [0.82, 1.18, 0.30],
+        strength: 0.24,
+        distortion: 0.42,
+        power: 4.5,
+    });
+    turf.smart = Some(SmartProfile {
+        edge_wear: 0.20,
+        cavity_grime: 0.30,
+        moss: 0.34,
+        rising_damp: 0.0,
+        tint_variation: 0.08,
+        micro_detail: 0.18,
+    });
+    library
+        .materials
+        .insert("showcase:alpine-turf".into(), turf.clone());
+
+    let mut autumn_turf = turf.clone();
+    if let Surface::Graph(bake) = &mut autumn_turf.surface {
+        bake.params
+            .insert("lushness".into(), ParamValue::Float(0.28));
+        bake.params
+            .insert("dryness".into(), ParamValue::Float(0.72));
+        bake.params
+            .insert("tip_brightness".into(), ParamValue::Float(0.80));
+    }
+    autumn_turf.base_color = [1.0, 0.88, 0.62];
+    autumn_turf.subsurface = Some(SubsurfaceProfile {
+        color: [1.18, 0.92, 0.28],
+        strength: 0.24,
+        distortion: 0.42,
+        power: 4.4,
+    });
+    autumn_turf.smart = Some(SmartProfile {
+        edge_wear: 0.24,
+        cavity_grime: 0.36,
+        moss: 0.42,
+        rising_damp: 0.0,
+        tint_variation: 0.16,
+        micro_detail: 0.18,
+    });
+    library
+        .materials
+        .insert("showcase:autumn-turf".into(), autumn_turf);
+
+    let mut med_turf = turf;
+    if let Surface::Graph(bake) = &mut med_turf.surface {
+        bake.params
+            .insert("lushness".into(), ParamValue::Float(0.36));
+        bake.params
+            .insert("dryness".into(), ParamValue::Float(0.64));
+        bake.params
+            .insert("tip_brightness".into(), ParamValue::Float(0.74));
+    }
+    med_turf.base_color = [1.0, 0.94, 0.76];
+    med_turf.smart = Some(SmartProfile {
+        edge_wear: 0.28,
+        cavity_grime: 0.28,
+        moss: 0.12,
+        rising_damp: 0.0,
+        tint_variation: 0.14,
+        micro_detail: 0.18,
+    });
+    library
+        .materials
+        .insert("showcase:mediterranean-turf".into(), med_turf);
+
+    let foliage = library.materials["foliage:broadleaf-sprig"].clone();
+    library.materials.insert("showcase:foliage".into(), foliage);
+
+    let pine_foliage = library.materials["foliage:pine-bough"].clone();
+    library
+        .materials
+        .insert("showcase:pine-foliage".into(), pine_foliage);
+
+    let mut bark = library.materials["library:tree-bark"].clone();
+    bark.anti_tiling = Some(ashlar::AntiTiling::default());
+    bark.smart = Some(SmartProfile {
+        edge_wear: 0.18,
+        cavity_grime: 0.48,
+        moss: 0.32,
+        rising_damp: 0.28,
+        tint_variation: 0.12,
+        micro_detail: 0.38,
+    });
+    library
+        .materials
+        .insert("library:tree-bark".into(), bark.clone());
+    library.materials.insert("showcase:bark".into(), bark);
+
+    let mut birch_bark = library.materials["library:birch-bark"].clone();
+    birch_bark.anti_tiling = Some(ashlar::AntiTiling::default());
+    birch_bark.subsurface = Some(SubsurfaceProfile {
+        color: [1.08, 0.92, 0.72],
+        strength: 0.22,
+        distortion: 0.46,
+        power: 4.5,
+    });
+    birch_bark.smart = Some(SmartProfile {
+        edge_wear: 0.12,
+        cavity_grime: 0.34,
+        moss: 0.22,
+        rising_damp: 0.32,
+        tint_variation: 0.08,
+        micro_detail: 0.28,
+    });
+    library
+        .materials
+        .insert("library:birch-bark".into(), birch_bark);
+
+    let mut cliff_rock = library.materials["library:bedrock"].clone();
+    cliff_rock.anti_tiling = Some(ashlar::AntiTiling::default());
+    cliff_rock.smart = Some(SmartProfile {
+        edge_wear: 0.44,
+        cavity_grime: 0.56,
+        moss: 0.48,
+        rising_damp: 0.24,
+        tint_variation: 0.14,
+        micro_detail: 0.44,
+    });
+    library
+        .materials
+        .insert("library:bedrock".into(), cliff_rock.clone());
+    library
+        .materials
+        .insert("showcase:cliff-rock".into(), cliff_rock.clone());
+
+    let mut mossy_rock = cliff_rock;
+    mossy_rock.smart = Some(SmartProfile {
+        edge_wear: 0.36,
+        cavity_grime: 0.58,
+        moss: 0.78,
+        rising_damp: 0.30,
+        tint_variation: 0.14,
+        micro_detail: 0.42,
+    });
+    library
+        .materials
+        .insert("showcase:mossy-rock".into(), mossy_rock);
+
+    for (geo_key, profile) in [
+        (
+            "library:red-sandstone",
+            SmartProfile {
+                edge_wear: 0.42,
+                cavity_grime: 0.48,
+                moss: 0.0,
+                rising_damp: 0.14,
+                tint_variation: 0.12,
+                micro_detail: 0.42,
+            },
+        ),
+        (
+            "library:basalt",
+            SmartProfile {
+                edge_wear: 0.46,
+                cavity_grime: 0.54,
+                moss: 0.18,
+                rising_damp: 0.22,
+                tint_variation: 0.10,
+                micro_detail: 0.45,
+            },
+        ),
+        (
+            "library:snow",
+            SmartProfile {
+                edge_wear: 0.10,
+                cavity_grime: 0.14,
+                moss: 0.0,
+                rising_damp: 0.0,
+                tint_variation: 0.05,
+                micro_detail: 0.14,
+            },
+        ),
+        (
+            "library:desert-sand",
+            SmartProfile {
+                edge_wear: 0.16,
+                cavity_grime: 0.22,
+                moss: 0.0,
+                rising_damp: 0.0,
+                tint_variation: 0.08,
+                micro_detail: 0.22,
+            },
+        ),
+    ] {
+        if let Some(def) = library.materials.get_mut(geo_key) {
+            def.anti_tiling = Some(ashlar::AntiTiling::default());
+            def.smart = Some(profile);
+            if geo_key == "library:desert-sand" {
+                def.base_color = [0.76, 0.50, 0.34];
+            } else if geo_key == "library:snow" {
+                def.subsurface = Some(SubsurfaceProfile {
+                    color: [0.52, 0.88, 1.32],
+                    strength: 0.62,
+                    distortion: 0.48,
+                    power: 3.2,
+                });
+            } else if geo_key == "library:red-sandstone" {
+                def.subsurface = Some(SubsurfaceProfile {
+                    color: [1.18, 0.52, 0.28],
+                    strength: 0.24,
+                    distortion: 0.52,
+                    power: 4.8,
+                });
+            }
+        }
+    }
+
+    // Timber-framed cottage & rustic interior furnishing materials.
+    let mut dark_oak = library.materials["library:wood-floor"].clone();
+    if let Surface::Graph(bake) = &mut dark_oak.surface {
+        bake.params
+            .insert("varnish".into(), ParamValue::Float(0.10));
+        bake.params.insert("wear".into(), ParamValue::Float(0.68));
+    }
+    dark_oak.base_color = [0.42, 0.32, 0.24];
+    dark_oak.smart = Some(SmartProfile {
+        edge_wear: 0.30,
+        cavity_grime: 0.42,
+        moss: 0.06,
+        rising_damp: 0.22,
+        tint_variation: 0.10,
+        micro_detail: 0.34,
+    });
+    library
+        .materials
+        .insert("showcase:dark-oak".into(), dark_oak);
+
+    let mut lime_wash = library.materials["library:plaster"].clone();
+    lime_wash.base_color = [1.0, 0.96, 0.88];
+    lime_wash.smart = Some(SmartProfile {
+        edge_wear: 0.22,
+        cavity_grime: 0.34,
+        moss: 0.08,
+        rising_damp: 0.28,
+        tint_variation: 0.08,
+        micro_detail: 0.24,
+    });
+    library
+        .materials
+        .insert("showcase:lime-wash".into(), lime_wash);
+
+    let mut linen = library.materials["showcase:interior-plaster"].clone();
+    linen.base_color = [0.96, 0.92, 0.84];
+    linen.subsurface = Some(SubsurfaceProfile {
+        color: [1.06, 0.98, 0.84],
+        strength: 0.32,
+        distortion: 0.42,
+        power: 3.8,
+    });
+    library.materials.insert("showcase:linen".into(), linen);
+
+    library.materials.insert(
+        "showcase:book-red".into(),
+        MaterialDefinition {
+            base_color: [0.22, 0.048, 0.038],
+            roughness: 0.68,
+            ..MaterialDefinition::default()
+        },
+    );
+    library.materials.insert(
+        "showcase:book-blue".into(),
+        MaterialDefinition {
+            base_color: [0.042, 0.088, 0.18],
+            roughness: 0.68,
+            ..MaterialDefinition::default()
+        },
+    );
+    library.materials.insert(
+        "showcase:embers".into(),
+        MaterialDefinition {
+            base_color: [0.45, 0.12, 0.02],
+            roughness: 0.85,
+            emissive: [5.8, 1.8, 0.22],
+            ..MaterialDefinition::default()
+        },
+    );
+    let mut cottage_glass = library.materials["library:glass"].clone();
+    cottage_glass.interior_mapping = Some(InteriorMapping {
+        room_size: [3.6, 2.7, 3.8],
+        emission: [5.4, 3.6, 1.8],
+        night_lit_fraction: 0.92,
+        glass_reflectance: 0.12,
+    });
+    library
+        .materials
+        .insert("showcase:cottage-glass".into(), cottage_glass);
+    let mut keep_glass = library.materials["library:glass"].clone();
+    keep_glass.interior_mapping = Some(InteriorMapping {
+        room_size: [4.2, 3.6, 4.4],
+        emission: [6.0, 3.8, 1.6],
+        night_lit_fraction: 0.95,
+        glass_reflectance: 0.14,
+    });
+    library
+        .materials
+        .insert("showcase:keep-glass".into(), keep_glass);
+    library.materials.insert(
+        "showcase:river-water".into(),
+        MaterialDefinition {
+            base_color: [0.22, 0.48, 0.46],
+            roughness: 0.065,
+            metallic: 0.0,
+            tile_metres: [3.0, 3.0],
+            water: Some(WaterProfile {
+                deep_color: [0.008, 0.038, 0.052],
+                clarity: 1.85,
+                wave_amplitude: 0.42,
+                wave_speed: 1.15,
+                flow_direction: [0.85, 0.52],
+                foam_strength: 0.72,
+            }),
+            ..MaterialDefinition::default()
+        },
+    );
+    let mut wet_riverbed = library.materials["library:rubble"].clone();
+    wet_riverbed.base_color = [0.46, 0.50, 0.40];
+    wet_riverbed.anti_tiling = Some(ashlar::AntiTiling::default());
+    wet_riverbed.smart = Some(SmartProfile {
+        edge_wear: 0.26,
+        cavity_grime: 0.52,
+        moss: 0.45,
+        rising_damp: 0.35,
+        tint_variation: 0.12,
+        micro_detail: 0.34,
+    });
+    library
+        .materials
+        .insert("showcase:riverbed".into(), wet_riverbed);
     library.materials.extend(dark_city_materials().materials);
+    library.materials.insert(
+        "showcase:trim-stone".into(),
+        MaterialDefinition {
+            tile_metres: [2.0, 2.0],
+            roughness: 1.0,
+            metallic: 1.0,
+            surface: Surface::Graph(Bake {
+                graph: "trim:architectural".into(),
+                params: BTreeMap::new(),
+                resolution: 512,
+            }),
+            smart: Some(SmartProfile {
+                edge_wear: 0.36,
+                cavity_grime: 0.42,
+                moss: 0.16,
+                rising_damp: 0.25,
+                tint_variation: 0.08,
+                micro_detail: 0.36,
+            }),
+            ..MaterialDefinition::default()
+        },
+    );
+    for (key, profile) in [
+        (
+            "library:ashlar-blocks",
+            SmartProfile {
+                edge_wear: 0.34,
+                cavity_grime: 0.38,
+                moss: 0.20,
+                rising_damp: 0.30,
+                tint_variation: 0.12,
+                micro_detail: 0.38,
+            },
+        ),
+        (
+            "library:soi-cobblestone",
+            SmartProfile {
+                edge_wear: 0.28,
+                cavity_grime: 0.44,
+                moss: 0.24,
+                rising_damp: 0.26,
+                tint_variation: 0.12,
+                micro_detail: 0.34,
+            },
+        ),
+        (
+            "library:brick",
+            SmartProfile {
+                edge_wear: 0.24,
+                cavity_grime: 0.36,
+                moss: 0.14,
+                rising_damp: 0.28,
+                tint_variation: 0.12,
+                micro_detail: 0.30,
+            },
+        ),
+        (
+            "library:rubble",
+            SmartProfile {
+                edge_wear: 0.36,
+                cavity_grime: 0.48,
+                moss: 0.30,
+                rising_damp: 0.28,
+                tint_variation: 0.14,
+                micro_detail: 0.40,
+            },
+        ),
+        (
+            "library:paving-slabs",
+            SmartProfile {
+                edge_wear: 0.22,
+                cavity_grime: 0.32,
+                moss: 0.14,
+                rising_damp: 0.20,
+                tint_variation: 0.10,
+                micro_detail: 0.28,
+            },
+        ),
+        (
+            "library:rusted-steel",
+            SmartProfile {
+                edge_wear: 0.42,
+                cavity_grime: 0.34,
+                moss: 0.0,
+                rising_damp: 0.18,
+                tint_variation: 0.08,
+                micro_detail: 0.22,
+            },
+        ),
+        (
+            "library:corrugated-steel",
+            SmartProfile {
+                edge_wear: 0.34,
+                cavity_grime: 0.30,
+                moss: 0.0,
+                rising_damp: 0.16,
+                tint_variation: 0.08,
+                micro_detail: 0.16,
+            },
+        ),
+        (
+            "library:stone-cladding",
+            SmartProfile {
+                edge_wear: 0.26,
+                cavity_grime: 0.32,
+                moss: 0.10,
+                rising_damp: 0.24,
+                tint_variation: 0.10,
+                micro_detail: 0.32,
+            },
+        ),
+        (
+            "library:clay-roof-tiles",
+            SmartProfile {
+                edge_wear: 0.24,
+                cavity_grime: 0.40,
+                moss: 0.28,
+                rising_damp: 0.0,
+                tint_variation: 0.14,
+                micro_detail: 0.24,
+            },
+        ),
+        (
+            "library:plaster",
+            SmartProfile {
+                edge_wear: 0.20,
+                cavity_grime: 0.30,
+                moss: 0.05,
+                rising_damp: 0.26,
+                tint_variation: 0.10,
+                micro_detail: 0.22,
+            },
+        ),
+        (
+            "library:formed-concrete",
+            SmartProfile {
+                edge_wear: 0.30,
+                cavity_grime: 0.36,
+                moss: 0.14,
+                rising_damp: 0.32,
+                tint_variation: 0.08,
+                micro_detail: 0.26,
+            },
+        ),
+        (
+            "showcase:dark-metal",
+            SmartProfile {
+                edge_wear: 0.38,
+                cavity_grime: 0.28,
+                moss: 0.0,
+                rising_damp: 0.0,
+                tint_variation: 0.05,
+                micro_detail: 0.18,
+            },
+        ),
+    ] {
+        if let Some(def) = library.materials.get_mut(key) {
+            def.smart = Some(profile);
+        }
+    }
+    for (key, profile) in [
+        ("library:soi-cobblestone", 0.024_f32),
+        ("library:soi-cobblestone-moss-light", 0.024),
+        ("showcase:riverbed", 0.024),
+        ("library:rubble", 0.026),
+        ("library:clay-roof-tiles", 0.024),
+        ("library:bedrock", 0.022),
+        ("showcase:cliff-rock", 0.022),
+        ("showcase:mossy-rock", 0.022),
+        ("library:red-sandstone", 0.020),
+        ("library:basalt", 0.022),
+        ("library:ashlar-blocks", 0.018),
+        ("library:tree-bark", 0.018),
+        ("showcase:bark", 0.018),
+        ("library:birch-bark", 0.012),
+        ("library:brick", 0.014),
+        ("library:stone-cladding", 0.014),
+        ("showcase:corporate-stone", 0.014),
+        ("library:paving-slabs", 0.012),
+    ] {
+        if let Some(def) = library.materials.get_mut(key) {
+            def.parallax_depth = profile;
+        }
+    }
+
+    let mut canyon_talus = library.materials["library:rubble"].clone();
+    canyon_talus.base_color = [0.78, 0.48, 0.32];
+    canyon_talus.parallax_depth = 0.026;
+    canyon_talus.horizon_occlusion = Some(1.38);
+    canyon_talus.subsurface = Some(SubsurfaceProfile {
+        color: [1.18, 0.52, 0.28],
+        strength: 0.22,
+        distortion: 0.52,
+        power: 4.8,
+    });
+    canyon_talus.anti_tiling = Some(ashlar::AntiTiling::default());
+    canyon_talus.smart = Some(SmartProfile {
+        edge_wear: 0.38,
+        cavity_grime: 0.44,
+        moss: 0.0,
+        rising_damp: 0.0,
+        tint_variation: 0.12,
+        micro_detail: 0.38,
+    });
+    library
+        .materials
+        .insert("showcase:canyon-talus".into(), canyon_talus);
+
+    // Stronger sub-horizon specular/normal occlusion on deeply cleaved rock, cobble,
+    // rubble, ashlar masonry and furrowed bark so sky cubemap reflections never leak
+    // inside shadowed fissures or mortar joints.
+    for (key, horizon) in [
+        ("library:bedrock", 1.42),
+        ("showcase:cliff-rock", 1.42),
+        ("showcase:mossy-rock", 1.40),
+        ("library:basalt", 1.45),
+        ("library:red-sandstone", 1.38),
+        ("library:rubble", 1.40),
+        ("library:soi-cobblestone", 1.36),
+        ("library:soi-cobblestone-moss-light", 1.36),
+        ("library:soi-cobblestone-moss-heavy", 1.36),
+        ("library:ashlar-blocks", 1.32),
+        ("library:tree-bark", 1.34),
+        ("showcase:bark", 1.34),
+        ("library:birch-bark", 1.18),
+    ] {
+        if let Some(def) = library.materials.get_mut(key) {
+            def.horizon_occlusion = Some(horizon);
+        }
+    }
+
+    // 4-layer height-modulated terrain splat definitions (`[turf, rock, scree, road]`).
+    for (splat_key, layers, sharpness, moss) in [
+        (
+            "showcase:valley-terrain",
+            [
+                "showcase:alpine-turf",
+                "showcase:cliff-rock",
+                "showcase:riverbed",
+                "library:soi-cobblestone",
+            ],
+            0.80_f32,
+            0.16_f32,
+        ),
+        (
+            "showcase:alpine-terrain",
+            [
+                "showcase:alpine-turf",
+                "showcase:cliff-rock",
+                "library:rubble",
+                "library:soi-cobblestone",
+            ],
+            0.78,
+            0.14,
+        ),
+        (
+            "showcase:autumn-terrain",
+            [
+                "showcase:autumn-turf",
+                "showcase:mossy-rock",
+                "library:moss-carpet",
+                "library:soi-cobblestone-moss-light",
+            ],
+            0.78,
+            0.22,
+        ),
+        (
+            "showcase:canyon-terrain",
+            [
+                "library:desert-sand",
+                "library:red-sandstone",
+                "showcase:canyon-talus",
+                "showcase:canyon-talus",
+            ],
+            0.78,
+            0.0,
+        ),
+        (
+            "showcase:timberline-terrain",
+            [
+                "library:snow",
+                "library:basalt",
+                "library:basalt",
+                "library:basalt",
+            ],
+            0.80,
+            0.0,
+        ),
+        (
+            "showcase:mediterranean-terrain",
+            [
+                "showcase:mediterranean-turf",
+                "showcase:cliff-rock",
+                "library:rubble",
+                "library:soi-cobblestone",
+            ],
+            0.78,
+            0.06,
+        ),
+    ] {
+        library.materials.insert(
+            splat_key.into(),
+            MaterialDefinition {
+                anti_tiling: Some(ashlar::AntiTiling::default()),
+                smart: Some(SmartProfile {
+                    edge_wear: 0.14,
+                    cavity_grime: 0.28,
+                    moss,
+                    rising_damp: 0.0,
+                    tint_variation: 0.0,
+                    micro_detail: 0.22,
+                }),
+                terrain_splat: Some(TerrainSplat {
+                    layers: layers.map(String::from),
+                    height_sharpness: sharpness,
+                    triplanar_rock: true,
+                }),
+                ..MaterialDefinition::default()
+            },
+        );
+    }
+
+    // Hero gallery multi-lobe & craft surfaces (Core Tracks 2 & 3).
+    let rescale = |def: &mut MaterialDefinition, metres: f32| {
+        def.tile_scale = Some(metres / def.tile_metres[0]);
+        def.tile_metres = [metres, metres];
+    };
+
+    let mut gothic_ashlar = library.materials["library:ashlar-blocks"].clone();
+    rescale(&mut gothic_ashlar, 1.85);
+    gothic_ashlar.base_color = [0.96, 0.92, 0.84];
+    gothic_ashlar.parallax_depth = 0.016;
+    gothic_ashlar.horizon_occlusion = Some(1.30);
+    gothic_ashlar.anti_tiling = Some(ashlar::AntiTiling::default());
+    gothic_ashlar.smart = Some(SmartProfile {
+        edge_wear: 0.42,
+        cavity_grime: 0.44,
+        moss: 0.14,
+        rising_damp: 0.30,
+        tint_variation: 0.08,
+        micro_detail: 0.28,
+    });
+    library
+        .materials
+        .insert("showcase:gothic-ashlar".into(), gothic_ashlar);
+
+    let mut gallery_paving = library.materials["library:paving-slabs"].clone();
+    rescale(&mut gallery_paving, 2.20);
+    gallery_paving.parallax_depth = 0.012;
+    gallery_paving.horizon_occlusion = Some(1.22);
+    gallery_paving.anti_tiling = Some(ashlar::AntiTiling::default());
+    gallery_paving.smart = Some(SmartProfile {
+        edge_wear: 0.28,
+        cavity_grime: 0.36,
+        moss: 0.12,
+        rising_damp: 0.0,
+        tint_variation: 0.08,
+        micro_detail: 0.22,
+    });
+    library
+        .materials
+        .insert("showcase:gallery-paving".into(), gallery_paving);
+
+    let mut varnished_oak = library.materials["library:varnished-oak"].clone();
+    let oak_base_tile = varnished_oak.tile_metres[0];
+    rescale(&mut varnished_oak, 1.35);
+    varnished_oak.anti_tiling = Some(ashlar::AntiTiling::default());
+    varnished_oak.clearcoat = Some(ClearcoatProfile {
+        strength: 0.88,
+        roughness: 0.06,
+    });
+    varnished_oak.smart = Some(SmartProfile {
+        edge_wear: 0.22,
+        cavity_grime: 0.26,
+        moss: 0.0,
+        rising_damp: 0.0,
+        tint_variation: 0.06,
+        micro_detail: 0.14,
+    });
+    library
+        .materials
+        .insert("showcase:varnished-oak".into(), varnished_oak.clone());
+
+    let mut hull_oak = varnished_oak;
+    if let Surface::Graph(bake) = &mut hull_oak.surface {
+        bake.params
+            .insert("color".into(), ParamValue::Color([0.34, 0.17, 0.07]));
+        bake.params.insert("gloss".into(), ParamValue::Float(0.88));
+    }
+    hull_oak.tile_metres = [1.20, 1.20];
+    hull_oak.tile_scale = Some(1.20 / oak_base_tile);
+    hull_oak.clearcoat = Some(ClearcoatProfile {
+        strength: 0.92,
+        roughness: 0.05,
+    });
+    library
+        .materials
+        .insert("showcase:hull-oak".into(), hull_oak);
+
+    for (key, color, crazing, coat_rough) in [
+        ("showcase:glaze-cobalt", [0.07, 0.24, 0.56], 0.62, 0.042),
+        ("showcase:glaze-celadon", [0.14, 0.38, 0.30], 0.56, 0.046),
+        ("showcase:glaze-ochre", [0.56, 0.24, 0.07], 0.68, 0.050),
+    ] {
+        let mut glaze = library.materials["library:glazed-ceramic"].clone();
+        if let Surface::Graph(bake) = &mut glaze.surface {
+            bake.params.insert("color".into(), ParamValue::Color(color));
+            bake.params
+                .insert("crazing".into(), ParamValue::Float(crazing));
+        }
+        rescale(&mut glaze, 0.75);
+        glaze.anti_tiling = Some(ashlar::AntiTiling::default());
+        glaze.clearcoat = Some(ClearcoatProfile {
+            strength: 0.96,
+            roughness: coat_rough,
+        });
+        glaze.smart = Some(SmartProfile {
+            edge_wear: 0.16,
+            cavity_grime: 0.24,
+            moss: 0.0,
+            rising_damp: 0.0,
+            tint_variation: 0.04,
+            micro_detail: 0.08,
+        });
+        library.materials.insert(key.into(), glaze);
+    }
+
+    let mut brushed_steel = library.materials["library:brushed-steel"].clone();
+    rescale(&mut brushed_steel, 0.85);
+    brushed_steel.anti_tiling = Some(ashlar::AntiTiling {
+        rotate: false,
+        ..ashlar::AntiTiling::default()
+    });
+    brushed_steel.anisotropy = Some(AnisotropyProfile {
+        strength: 0.82,
+        rotation: 0.0,
+    });
+    brushed_steel.smart = Some(SmartProfile {
+        edge_wear: 0.36,
+        cavity_grime: 0.22,
+        moss: 0.0,
+        rising_damp: 0.0,
+        tint_variation: 0.03,
+        micro_detail: 0.10,
+    });
+    library
+        .materials
+        .insert("showcase:brushed-steel".into(), brushed_steel.clone());
+
+    let mut gilded_bronze = brushed_steel;
+    if let Surface::Graph(bake) = &mut gilded_bronze.surface {
+        bake.params
+            .insert("color".into(), ParamValue::Color([0.84, 0.58, 0.20]));
+        bake.params
+            .insert("roughness".into(), ParamValue::Float(0.22));
+    }
+    gilded_bronze.anisotropy = Some(AnisotropyProfile {
+        strength: 0.68,
+        rotation: std::f32::consts::FRAC_PI_2,
+    });
+    library
+        .materials
+        .insert("showcase:gilded-bronze".into(), gilded_bronze);
+
+    let mut forged_iron = library.materials["library:forged-iron"].clone();
+    rescale(&mut forged_iron, 0.85);
+    forged_iron.parallax_depth = 0.008;
+    forged_iron.anti_tiling = Some(ashlar::AntiTiling::default());
+    forged_iron.smart = Some(SmartProfile {
+        edge_wear: 0.52,
+        cavity_grime: 0.42,
+        moss: 0.0,
+        rising_damp: 0.0,
+        tint_variation: 0.05,
+        micro_detail: 0.18,
+    });
+    library
+        .materials
+        .insert("showcase:forged-iron".into(), forged_iron);
+
+    let mut roof_scales = library.materials["library:roof-scales"].clone();
+    if let Surface::Graph(bake) = &mut roof_scales.surface {
+        bake.params
+            .insert("color".into(), ParamValue::Color([0.11, 0.16, 0.20]));
+        bake.params
+            .insert("roughness".into(), ParamValue::Float(0.42));
+    }
+    rescale(&mut roof_scales, 0.85);
+    roof_scales.parallax_depth = 0.018;
+    roof_scales.horizon_occlusion = Some(1.28);
+    roof_scales.anti_tiling = Some(ashlar::AntiTiling {
+        rotate: false,
+        ..ashlar::AntiTiling::default()
+    });
+    roof_scales.smart = Some(SmartProfile {
+        edge_wear: 0.34,
+        cavity_grime: 0.40,
+        moss: 0.16,
+        rising_damp: 0.0,
+        tint_variation: 0.08,
+        micro_detail: 0.22,
+    });
+    library
+        .materials
+        .insert("showcase:roof-scales".into(), roof_scales);
+
+    for (key, cloth_rgb, sheen_rgb) in [
+        (
+            "showcase:woven-banner-crimson",
+            [0.50, 0.06, 0.09],
+            [0.48, 0.22, 0.16],
+        ),
+        (
+            "showcase:woven-banner-azure",
+            [0.07, 0.16, 0.48],
+            [0.24, 0.34, 0.54],
+        ),
+    ] {
+        let mut banner = library.materials["library:woven-banner"].clone();
+        if let Surface::Graph(bake) = &mut banner.surface {
+            bake.params
+                .insert("color".into(), ParamValue::Color(cloth_rgb));
+            bake.params
+                .insert("brocade".into(), ParamValue::Float(0.32));
+        }
+        rescale(&mut banner, 0.95);
+        banner.double_sided = true;
+        banner.anti_tiling = Some(ashlar::AntiTiling {
+            rotate: false,
+            ..ashlar::AntiTiling::default()
+        });
+        banner.sheen = Some(SheenProfile {
+            color: sheen_rgb,
+            roughness: 0.46,
+        });
+        banner.smart = Some(SmartProfile {
+            edge_wear: 0.18,
+            cavity_grime: 0.24,
+            moss: 0.0,
+            rising_damp: 0.0,
+            tint_variation: 0.04,
+            micro_detail: 0.16,
+        });
+        library.materials.insert(key.into(), banner);
+    }
+
+    let mut stained_glass = library.materials["library:stained-glass"].clone();
+    if let Surface::Graph(bake) = &mut stained_glass.surface {
+        bake.params.insert("glow".into(), ParamValue::Float(0.26));
+    }
+    rescale(&mut stained_glass, 1.05);
+    stained_glass.double_sided = true;
+    stained_glass.anti_tiling = Some(ashlar::AntiTiling::default());
+    stained_glass.stained_glass = Some(StainedGlassProfile {
+        transmission: 0.86,
+        thickness: 0.78,
+        ior: 1.52,
+        glow: 0.38,
+    });
+    library
+        .materials
+        .insert("showcase:stained-glass".into(), stained_glass);
+
     library
 }
 
@@ -78,10 +991,33 @@ pub fn corporate_materials() -> MaterialLibrary {
         let mut definition = defaults.materials[base].clone();
         definition.tile_scale = Some(1.9 / definition.tile_metres[0]);
         definition.tile_metres = [1.9; 2];
+        definition.smart = Some(SmartProfile {
+            edge_wear: 0.22,
+            cavity_grime: 0.28,
+            moss: 0.0,
+            rising_damp: 0.22,
+            tint_variation: 0.08,
+            micro_detail: 0.26,
+        });
         materials.insert(key.into(), definition);
     }
+    let mut glass = defaults.materials["library:glass"].clone();
+    glass.interior_mapping = Some(InteriorMapping {
+        room_size: [4.0, 3.8, 4.5],
+        emission: [4.2, 3.6, 2.7],
+        night_lit_fraction: 0.42,
+        glass_reflectance: 0.14,
+    });
+    materials.insert("showcase:corporate-glass".into(), glass);
+
     let mut occupied = defaults.materials["library:glass"].clone();
-    occupied.emissive = [0.06, 0.1, 0.12];
+    occupied.emissive = [0.0; 3];
+    occupied.interior_mapping = Some(InteriorMapping {
+        room_size: [4.0, 3.8, 4.5],
+        emission: [6.4, 5.0, 3.4],
+        night_lit_fraction: 0.94,
+        glass_reflectance: 0.10,
+    });
     materials.insert("showcase:occupied-glass".into(), occupied);
     materials.insert(
         "showcase:signal".into(),

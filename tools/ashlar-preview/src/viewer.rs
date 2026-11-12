@@ -19,13 +19,29 @@ use ashlar_material::partition::CostReport;
 use materials::shader::{ProceduralMaterial, ProceduralMaterialPlugin};
 
 use crate::{
-    Catalog, Options, blast,
+    Catalog, Options,
     panel::{self, Panel, PointerGrab, PressOrigin},
     reload::{self, GraphSource, Rebake, Redress, Reloaded},
 };
 
 #[derive(Component)]
 pub(crate) struct PreviewObject;
+
+/// Offscreen image target used when `--screenshot` runs headlessly.
+#[derive(Resource, Clone)]
+pub(crate) struct ScreenshotTarget(pub(crate) Handle<Image>);
+
+/// Intensity (in lux) for the procedural sky [`bevy::light::GeneratedEnvironmentMapLight`].
+#[derive(Resource, Clone, Copy, Debug)]
+pub(crate) struct EnvironmentIntensity(pub(crate) f32);
+
+/// Explicit CLI overrides (`--key`, `--ambient`) preserved when [`AshlarAtmosphere`]
+/// drives the preview's outdoor lighting rig.
+#[derive(Resource, Clone, Copy, Debug, Default)]
+pub(crate) struct AtmosphereOverrides {
+    pub(crate) fixed_key: Option<f32>,
+    pub(crate) fixed_ambient: Option<f32>,
+}
 
 /// The storey a spawned piece belongs to, if its group declares one.
 ///
@@ -37,29 +53,6 @@ pub(crate) struct PieceStorey(pub(crate) Option<i32>);
 /// Which side of the envelope a spawned piece is seen from.
 #[derive(Component)]
 pub(crate) struct PieceSide(pub(crate) ashlar::Side);
-
-/// The merge group a spawned group piece belongs to.
-///
-/// A blast answers with one re-meshed group, and the pieces it replaces are
-/// found by this rather than by walking the `Preview`: despawning the group's
-/// entities is one query, and it disposes of exactly the batches that group had
-/// before, not the standalone elements beside it.
-#[derive(Component)]
-pub(crate) struct PieceGroup(pub(crate) String);
-
-/// The standalone element a spawned piece came from.
-///
-/// Damage cuts merged groups only, so a blast can never remove an element piece
-/// through the group path; the preview keeps the element's identity on the
-/// entity so it can make the game's decision and despawn the piece the ball
-/// engulfs. A piece with this component is never in [`PieceGroup`].
-#[derive(Component)]
-pub(crate) struct PieceElement {
-    /// Placement the element belongs to.
-    pub(crate) instance: String,
-    /// Element within that placement's part.
-    pub(crate) element: String,
-}
 
 /// The policy a top-down game would write in a few lines: hide the storeys
 /// above a cut, and hide the outside to see the inside.
@@ -114,6 +107,10 @@ pub(crate) struct Palette {
     pub alternate: bool,
     pub handles: BTreeMap<ashlar::Binding, Handle<StandardMaterial>>,
     pub originals: BTreeMap<ashlar::Binding, StandardMaterial>,
+    pub original_anti_tiled: BTreeMap<ashlar::Binding, materials::anti_tiling::AntiTilingMaterial>,
+    pub anti_tiled: BTreeMap<ashlar::Binding, Handle<materials::anti_tiling::AntiTilingMaterial>>,
+    /// Linear height map handles bound onto [`AntiTilingMaterial`] for close-up POM.
+    pub heights: BTreeMap<ashlar::Binding, Handle<Image>>,
     /// The compiled surfaces, which are a different asset type entirely.
     ///
     /// A `Surface::Shader` is a `StandardMaterial` with a generated fragment
@@ -127,6 +124,8 @@ pub(crate) struct Palette {
     /// the light strip pulsing, which is the honest picture of what is
     /// compiled and what is not.
     pub shaders: BTreeMap<ashlar::Binding, Handle<ProceduralMaterial>>,
+    /// Transparent physical water bindings that must not cast opaque shadows onto submerged beds.
+    pub shadowless: std::collections::BTreeSet<ashlar::Binding>,
 }
 
 /// Where the model is put, and where the camera looks once it is there.
@@ -278,7 +277,14 @@ pub(crate) fn run(catalog: &Catalog, options: Options) -> Result<()> {
             // A focus stands the camera in a street, a small fraction of a
             // city's diagonal from what it looks at.
             && options.zoom > if options.focus.is_some() { 0.002 } else { 0.05 }
-            && options.zoom < 20.0,
+            && options.zoom < 20.0
+            && options.wind.is_none_or(|w| w.is_finite() && (0.0..=1.0).contains(&w))
+            && options.wetness.is_none_or(|w| w.is_finite() && (0.0..=1.0).contains(&w))
+            && options.rain.is_none_or(|r| r.is_finite() && (0.0..=1.0).contains(&r))
+            && options
+                .elevation
+                .is_none_or(|e| e.is_finite() && (-85.0..=85.0).contains(&e))
+            && options.mist.is_none_or(|m| m.is_finite() && (0.0..=1.0).contains(&m)),
         "invalid camera settings"
     );
     let scene = match &options.scene {
@@ -295,34 +301,50 @@ pub(crate) fn run(catalog: &Catalog, options: Options) -> Result<()> {
         std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))?;
         return Ok(());
     }
-    let building = if let Some(path) = &options.recipe {
+    let (building, pre_meshed) = if let Some(path) = &options.recipe {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        ron::from_str::<BuildingRecipe>(&text)
+        let b = ron::from_str::<BuildingRecipe>(&text)
             .context("parsing building recipe")?
-            .build()?
+            .build()?;
+        (b, None)
     } else {
-        scene
-            .context("no scene to preview; pass --recipe or register a scene")?
-            .build()?
+        let sc = scene.context("no scene to preview; pass --recipe or register a scene")?;
+        let m = sc.build_meshed(&ManifoldMesher::default())?;
+        let b = m.building.clone();
+        (b, Some(m))
     };
+    let mut initial_atmosphere = if options.night {
+        materials::environment::AshlarAtmosphere::night()
+    } else if let Some(elev) = options.elevation
+        && (0.0..=18.0).contains(&elev)
+    {
+        materials::environment::AshlarAtmosphere::golden_hour_sunset().with_elevation_deg(elev)
+    } else {
+        materials::environment::AshlarAtmosphere::day()
+    };
+    if let Some(elev) = options.elevation {
+        initial_atmosphere = initial_atmosphere.with_elevation_deg(elev);
+    }
+    if let Some(mist) = options.mist {
+        initial_atmosphere = initial_atmosphere.with_mist(mist);
+    }
+    let effective_night = options.night || initial_atmosphere.is_night();
     let (mut definitions, graphs, graph_source) = preflight(&options, scene, &building)?;
-    if !options.night {
+    if !effective_night {
         by_day(&mut definitions);
     }
     let source = GraphSource::new(graph_source, options.graphs_out.clone());
     let asset_root = options.asset_root.to_string_lossy().into_owned();
     let (yaw, pitch, clay) = (options.yaw, options.pitch, options.clay);
-    let meshed = mesh_building(&building, &ManifoldMesher::default())?;
-    // Click-to-blast keeps a second, unioned copy of the scene, which re-unions
-    // it once at startup. That is accepted here: the preview already pays one
-    // mesh for the whole scene, and a hit that subtracts from what is already
-    // unioned is the point of the fast path.
-    let blast = blast::prepare(&building, &options)?;
+    let meshed = match pre_meshed {
+        Some(m) => m,
+        None => mesh_building(&building, &ManifoldMesher::default())?,
+    };
     let (center, distance) = framing(&meshed, VIEWER_FRAMING)?;
     let distance = distance * options.zoom;
-    // A focus is building space, as a blast centre is; the renderer's origin
-    // is the model's footprint centre, so it moves by that.
+    // A focus is building space; the renderer's origin is the model's
+    // footprint centre, so it moves by that.
     #[allow(
         clippy::cast_possible_truncation,
         reason = "a renderer coordinate, which is where f64 becomes f32"
@@ -338,41 +360,181 @@ pub(crate) fn run(catalog: &Catalog, options: Options) -> Result<()> {
         meshed.parts.len(),
         building.recipe().instances.len()
     );
-    println!(
-        "Drag left: orbit | drag right: pan | wheel: zoom | F: wireframe | P: materials/clay | \
-         M: parameter panel | S: save graphs | Home: reset | Esc: exit"
-    );
-    if let Some(path) = source.path.as_deref() {
-        println!("Watching {} for changes", path.display());
+    let headless_screenshot = options.screenshot.is_some();
+    let wind_override = options.wind;
+    let wetness_override = options.wetness;
+    let rain_override = options.rain;
+    if !headless_screenshot {
+        println!(
+            "Drag left: orbit | drag right: pan | wheel: zoom | G: walk (WASD/Space) | T: time-of-day | R: rain/wetness | \
+             F: wireframe | P: materials/clay | M: parameter panel | S: save graphs | Home: reset | Esc: exit"
+        );
+        if let Some(path) = source.path.as_deref() {
+            println!("Watching {} for changes", path.display());
+        }
     }
     let cull = Cull {
         max_storey: options.max_storey,
         hide_exterior: options.hide_exterior,
     };
     let wireframe = options.wireframe;
-    let serial_pipelines = options.serial_pipelines;
-    let rig = Rig::new(options.night, options.key, options.ambient);
+    let serial_pipelines = options.serial_pipelines || headless_screenshot;
+    let atmo_overrides = AtmosphereOverrides {
+        fixed_key: options.key,
+        fixed_ambient: options.ambient,
+    };
+    let rig = Rig::new(effective_night, options.key, options.ambient);
+    let (bounds_min, _) = bounds(&meshed)?;
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "renderer boundary narrows recentered ground height to f32"
+    )]
+    let ground_y = (bounds_min - center.origin).as_vec3().y - 0.02;
+    let walk_world =
+        crate::walk::WalkWorld::from_meshed(&meshed, &center, definitions.0.as_ref(), ground_y);
+    let walk_state = if options.walk {
+        let preferred_eye = if options.focus.is_some() {
+            target
+        } else {
+            let spawn_z = (walk_world.bounds_min.z - 1.6).max(-16.0);
+            Vec3::new(0.0, 2.2, spawn_z)
+        };
+        let (walk_yaw, walk_pitch) = if options.focus.is_some() {
+            (yaw, pitch)
+        } else {
+            let look_tf =
+                Transform::from_translation(preferred_eye).looking_at(center.target(), Vec3::Y);
+            let (wy, wp, _) = look_tf.rotation.to_euler(EulerRot::YXZ);
+            (wy, wp)
+        };
+        walk_world.spawn_at(preferred_eye, walk_yaw, walk_pitch)
+    } else {
+        crate::walk::WalkState::default()
+    };
     let mut app = App::new();
     app.insert_resource(options)
         .insert_resource(cull)
         .insert_resource(definitions)
         .insert_resource(graphs)
         // The two caches the tool half and the game half keep, side by side.
-        .init_resource::<materials::runtime_bake::BakeCache>().init_resource::<materials::cards::CardCache>()
+        .init_resource::<materials::runtime_bake::BakeCache>()
+        .init_resource::<materials::cards::CardCache>()
         .insert_resource(source)
+        .insert_resource(walk_world)
+        .insert_resource(walk_state)
         .insert_resource(Preview(meshed))
         .insert_resource(center)
-        .insert_resource(Orbit { yaw, pitch, distance, initial_distance: distance, initial_yaw: yaw, initial_pitch: pitch, target, initial_target: target })
-        .insert_resource(Palette { alternate: clay, ..default() })
+        .insert_resource(Orbit {
+            yaw,
+            pitch,
+            distance,
+            initial_distance: distance,
+            initial_yaw: yaw,
+            initial_pitch: pitch,
+            target,
+            initial_target: target,
+        })
+        .insert_resource(Palette {
+            alternate: clay,
+            ..default()
+        })
         .insert_resource(rig.key)
         .insert_resource(Night(rig.night))
+        .insert_resource(initial_atmosphere)
+        .insert_resource(atmo_overrides)
         .insert_resource(ClearColor(rig.sky))
-        .insert_resource(GlobalAmbientLight { brightness: rig.ambient, ..default() })
-        .add_plugins(DefaultPlugins.set(bevy::render::RenderPlugin { synchronous_pipeline_compilation: serial_pipelines, ..default() }).set(AssetPlugin { file_path: asset_root, ..default() }).set(WindowPlugin {
-            primary_window: Some(Window { title: "Building recipes | drag: orbit / pan | wheel: zoom | F: wireframe | P: materials/clay | M: panel | Home: reset".into(),
-                resolution: (1280, 900).into(), present_mode: bevy::window::PresentMode::AutoVsync, ..default() }), ..default()
-        }).set(bevy::app::TaskPoolPlugin { task_pool_options: bevy::app::TaskPoolOptions::with_num_threads(4) }))
-        .add_plugins(WireframePlugin::default())
+        .insert_resource(GlobalAmbientLight {
+            brightness: rig.ambient * 0.2,
+            ..default()
+        })
+        .insert_resource(EnvironmentIntensity(rig.ambient * 5.0));
+    if let Some(strength) = wind_override {
+        app.insert_resource(materials::wind::StrandWind {
+            strength,
+            ..materials::wind::StrandWind::default()
+        });
+    }
+    let initial_wetness = if wetness_override.is_some() || rain_override.is_some() {
+        let rain_val = rain_override.unwrap_or(0.0);
+        let wet_val = wetness_override.unwrap_or_else(|| (rain_val * 0.95).clamp(0.0, 1.0));
+        materials::anti_tiling::AshlarWetness {
+            wetness: wet_val,
+            rain_intensity: rain_val,
+            puddle_coverage: (wet_val * 0.92).clamp(0.0, 1.0),
+            ripple_speed: 1.0,
+        }
+    } else {
+        materials::anti_tiling::AshlarWetness::dry()
+    };
+    app.insert_resource(initial_wetness);
+    if headless_screenshot {
+        if wind_override.is_none() {
+            app.insert_resource(materials::wind::StrandWind::still());
+        }
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_secs_f64(1.0 / 60.0),
+        ))
+        .add_plugins(
+            DefaultPlugins
+                .set(bevy::render::RenderPlugin {
+                    synchronous_pipeline_compilation: true,
+                    ..default()
+                })
+                .set(AssetPlugin {
+                    file_path: asset_root,
+                    ..default()
+                })
+                .set(WindowPlugin {
+                    primary_window: None,
+                    exit_condition: bevy::window::ExitCondition::DontExit,
+                    ..default()
+                })
+                .set(bevy::app::TaskPoolPlugin {
+                    task_pool_options: bevy::app::TaskPoolOptions::with_num_threads(4),
+                })
+                .disable::<bevy::winit::WinitPlugin>()
+                .disable::<bevy::gilrs::GilrsPlugin>()
+                .disable::<bevy::render::pipelined_rendering::PipelinedRenderingPlugin>(),
+        )
+        .add_plugins(bevy::app::ScheduleRunnerPlugin::run_loop(
+            std::time::Duration::from_millis(1),
+        ));
+        let render_target =
+            app.world_mut()
+                .resource_mut::<Assets<Image>>()
+                .add(Image::new_target_texture(
+                    1280,
+                    900,
+                    bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb,
+                    None,
+                ));
+        app.insert_resource(ScreenshotTarget(render_target));
+    } else {
+        app.add_plugins(
+            DefaultPlugins
+                .set(bevy::render::RenderPlugin {
+                    synchronous_pipeline_compilation: serial_pipelines,
+                    ..default()
+                })
+                .set(AssetPlugin {
+                    file_path: asset_root,
+                    ..default()
+                })
+                .set(WindowPlugin {
+                    primary_window: Some(Window {
+                        title: "Building recipes | drag: orbit / pan | wheel: zoom | G: walk (WASD) | F: wireframe | P: materials/clay | M: panel | Home: reset".into(),
+                        resolution: (1280, 900).into(),
+                        present_mode: bevy::window::PresentMode::AutoVsync,
+                        ..default()
+                    }),
+                    ..default()
+                })
+                .set(bevy::app::TaskPoolPlugin {
+                    task_pool_options: bevy::app::TaskPoolOptions::with_num_threads(4),
+                }),
+        );
+    }
+    app.add_plugins(WireframePlugin::default())
         // Clicking a wall is how the panel is pointed at a graph, and mesh
         // picking is not in `DefaultPlugins`: it ray casts on the CPU, which a
         // game usually wants to opt into. A preview is a few thousand triangles
@@ -381,6 +543,8 @@ pub(crate) fn run(catalog: &Catalog, options: Options) -> Result<()> {
         // A `Surface::Shader` draws through a second material type, and the
         // plugin is what registers its asset, its pipeline and its prepass.
         .add_plugins((
+            materials::anti_tiling::AntiTilingPlugin,
+            materials::environment::AtmospherePlugin,
             ProceduralMaterialPlugin,
             materials::gpu::GpuBakePlugin,
             // A strand layer draws through an `ExtendedMaterial`, which is
@@ -388,25 +552,29 @@ pub(crate) fn run(catalog: &Catalog, options: Options) -> Result<()> {
             // registers it, its two vertex stages and the wind resource.
             materials::wind::StrandPlugin,
         ))
-        .insert_resource(WireframeConfig { global: wireframe, ..default() })
+        .insert_resource(WireframeConfig {
+            global: wireframe,
+            ..default()
+        })
         .add_systems(
             Startup,
-            (
-                setup_materials,
-                blast::prepare_material,
-                setup,
-                setup_night_lights,
-                setup_strands,
-            )
-                .chain(),
+            (setup_materials, setup, setup_night_lights, setup_strands).chain(),
         )
         // `apply_cull` reads what `appearance` wrote this frame, so it runs
         // after it rather than a frame late.
-        .add_systems(Update, (controls, appearance, apply_cull.after(appearance), capture));
-    if let Some(blast) = blast {
-        app.insert_resource(blast);
+        .add_systems(
+            Update,
+            (
+                controls,
+                appearance,
+                atmosphere_shortcuts,
+                apply_cull.after(appearance),
+                capture,
+            ),
+        );
+    if !headless_screenshot {
+        authoring(&mut app);
     }
-    authoring(&mut app);
     let result = app.run();
     ensure!(
         matches!(result, AppExit::Success),
@@ -426,18 +594,11 @@ fn authoring(app: &mut App) -> &mut App {
         .init_resource::<Reloaded>()
         .init_resource::<Panel>()
         .init_resource::<PressOrigin>()
-        .init_resource::<blast::BlastPress>()
         .add_observer(panel::pressed)
         .add_observer(panel::picked)
         .add_observer(panel::dragged)
         .add_observer(panel::toggled)
         .add_observer(panel::activated)
-        // Blasting is an authoring tool, not a capture one: a hit takes tens of
-        // milliseconds, so it belongs where a person is watching, beside the
-        // panel. `BlastState` exists only for a merged scene, so everything
-        // here is inert on any other.
-        .add_observer(blast::pressed)
-        .add_observer(blast::clicked)
         .add_systems(
             Update,
             (
@@ -447,7 +608,6 @@ fn authoring(app: &mut App) -> &mut App {
                 (panel::follow_reload, panel::rebuild).chain(),
                 panel::thumbs,
                 panel::readouts,
-                (blast::resize, blast::drive_blasts, blast::fall),
             ),
         )
 }
@@ -550,6 +710,10 @@ pub(crate) struct Baking<'w> {
 pub(crate) struct Growing<'w> {
     meshes: ResMut<'w, Assets<Mesh>>,
     strands: ResMut<'w, Assets<materials::wind::StrandWindMaterial>>,
+    instanced: Option<ResMut<'w, Assets<materials::wind::StrandInstancedMaterial>>>,
+    buffers: Option<ResMut<'w, Assets<bevy::render::storage::ShaderBuffer>>>,
+    wind: Option<Res<'w, materials::wind::StrandWind>>,
+    device: Option<Res<'w, bevy::render::renderer::RenderDevice>>,
     cards: ResMut<'w, Assets<StandardMaterial>>,
 }
 
@@ -618,6 +782,12 @@ impl Baking<'_> {
     pub(crate) fn clear_cache(&mut self) {
         self.cache.clear();
         self.atlases.clear();
+    }
+
+    /// Borrow the runtime [`BakeCache`](materials::runtime_bake::BakeCache) for
+    /// height-map resolution after `create_graph_material` has populated it.
+    pub(crate) fn cache(&self) -> &materials::runtime_bake::BakeCache {
+        &self.cache
     }
 
     /// The borrow bundle `create_graph_material` takes.
@@ -689,6 +859,10 @@ impl Baking<'_> {
 /// go wrong with a graph was already refused by `preflight`, so a failure here
 /// is a bug rather than bad content, and it says so rather than rendering a
 /// diagnostic colour that looks like a material choice.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a Bevy system's parameters are the resources it reads and writes"
+)]
 pub(crate) fn setup_materials(
     preview: Res<Preview>,
     definitions: Res<crate::Definitions>,
@@ -697,6 +871,7 @@ pub(crate) fn setup_materials(
     mut compiling: Compiling,
     mut palette: ResMut<Palette>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut anti_tiled: Option<ResMut<Assets<materials::anti_tiling::AntiTilingMaterial>>>,
 ) -> BevyResult {
     for piece in preview.0.pieces() {
         palette_entry(
@@ -707,6 +882,7 @@ pub(crate) fn setup_materials(
             &mut compiling,
             &mut palette,
             &mut materials,
+            anti_tiled.as_deref_mut(),
         )?;
     }
     Ok(())
@@ -715,9 +891,7 @@ pub(crate) fn setup_materials(
 /// Create the palette entry for one binding, if it has none yet.
 ///
 /// The one place a binding becomes a material. [`setup_materials`] calls it for
-/// every binding the scene draws; the blast path calls it for the damage slot,
-/// because the slot's binding is in the building palette whether or not any
-/// piece on the scene ever wore it, and a blast's exposed faces do.
+/// every binding the scene draws.
 ///
 /// The binding's own parameter values are written into the definition here and
 /// nowhere else: what a bake, a partition and the two caches below see is a
@@ -731,6 +905,10 @@ pub(crate) fn setup_materials(
 /// by `preflight`, so a failure here is a bug rather than bad content, and it
 /// says so rather than rendering a diagnostic colour that looks like a material
 /// choice.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "borrows the asset stores and caches a binding may populate"
+)]
 pub(crate) fn palette_entry(
     binding: &ashlar::Binding,
     definitions: &crate::Definitions,
@@ -739,9 +917,13 @@ pub(crate) fn palette_entry(
     compiling: &mut Compiling,
     palette: &mut Palette,
     materials: &mut Assets<StandardMaterial>,
+    anti_tiled: Option<&mut Assets<materials::anti_tiling::AntiTilingMaterial>>,
 ) -> BevyResult {
     let key = binding.material.as_str();
-    if palette.handles.contains_key(binding) || palette.shaders.contains_key(binding) {
+    if palette.handles.contains_key(binding)
+        || palette.anti_tiled.contains_key(binding)
+        || palette.shaders.contains_key(binding)
+    {
         return Ok(());
     }
     let definition = definitions
@@ -752,7 +934,7 @@ pub(crate) fn palette_entry(
         .with_context(|| format!("material {key}"))?;
     // A compiled surface is a different asset type, so it forks here rather
     // than inside `create_graph_material`. Everything else — constants, files, a
-    // runtime bake — is a `StandardMaterial` and is not told apart at all.
+    // runtime bake — is a `StandardMaterial` or `AntiTilingMaterial`.
     if let Some(definition) = definition.as_deref()
         && matches!(definition.surface, ashlar::Surface::Shader { .. })
     {
@@ -762,12 +944,6 @@ pub(crate) fn palette_entry(
             &mut baking.shader_context(compiling),
         )
         .with_context(|| format!("material {key}"))?;
-        // What the graph costs per fragment, printed where a graph is being
-        // authored: the design's "the cost is seen when the graph is written
-        // and not when it ships". The elapsed time beside it is the *other*
-        // cost and the one an author feels — a compiled surface bakes its
-        // static half on this thread, in front of the first frame, exactly as a
-        // `Surface::Graph` does.
         if let Some(report) = compiling.report(material.extension.graph) {
             println!(
                 "{key} compiled in {:.0} ms: {report}",
@@ -787,6 +963,54 @@ pub(crate) fn palette_entry(
         )
         .with_context(|| format!("material {key}"))?,
     };
+    if let Some(definition) = definition.as_deref()
+        && (definition.water.is_some() || definition.stained_glass.is_some())
+    {
+        palette.shadowless.insert(binding.clone());
+    }
+    if let Some(definition) = definition.as_deref()
+        && definition.uses_surface_extension()
+        && let Some(store) = anti_tiled
+    {
+        let height =
+            materials::runtime_bake::resolve_height_map(definition, server, baking.cache());
+        if let Some(h) = &height {
+            palette.heights.insert(binding.clone(), h.clone());
+        }
+        let mut surf = materials::anti_tiling::ashlar_surface_with_height(
+            original.clone(),
+            definition,
+            height,
+        );
+        if definition.terrain_splat.is_some()
+            && let Some(library) = definitions.0.as_ref()
+        {
+            materials::runtime_bake::configure_terrain_splat(
+                &mut surf,
+                definition,
+                library,
+                server,
+                &mut baking.context(),
+            )
+            .with_context(|| format!("terrain splat {key}"))?;
+        }
+        let built = if palette.alternate {
+            materials::anti_tiling::anti_tile(
+                material(key, true),
+                &ashlar::AntiTiling {
+                    stochastic: false,
+                    macro_strength: 0.0,
+                    ..Default::default()
+                },
+            )
+        } else {
+            surf.clone()
+        };
+        palette.original_anti_tiled.insert(binding.clone(), surf);
+        palette.originals.insert(binding.clone(), original);
+        palette.anti_tiled.insert(binding.clone(), store.add(built));
+        return Ok(());
+    }
     let visible = if palette.alternate {
         material(key, true)
     } else {
@@ -859,6 +1083,9 @@ pub(crate) fn by_day(definitions: &mut crate::Definitions) {
     if let Some(library) = definitions.0.as_mut() {
         for definition in library.materials.values_mut() {
             definition.emissive = definition.emissive.map(|channel| channel * DAY_EMISSIVE);
+            if let Some(interior) = definition.interior_mapping.as_mut() {
+                interior.emission = interior.emission.map(|channel| channel * DAY_EMISSIVE);
+            }
         }
     }
 }
@@ -894,14 +1121,12 @@ impl Rig {
     }
 }
 
-/// The asset a binding draws through, which are two different component types.
-///
-/// A `Surface::Shader` is a [`ProceduralMaterial`]; everything else is a
-/// `StandardMaterial`. Which one a piece wears is carried rather than inferred
-/// because the two are different asset types with different components.
+/// The asset a binding draws through, across the three material types.
 pub(crate) enum PieceMaterial {
     /// A plain material: constants, files, and a runtime bake.
     Standard(Handle<StandardMaterial>),
+    /// A stochastic anti-tiled material.
+    AntiTiled(Handle<materials::anti_tiling::AntiTilingMaterial>),
     /// A compiled surface, drawn through its own pipeline.
     Shader(Handle<ProceduralMaterial>),
 }
@@ -915,6 +1140,9 @@ pub(crate) fn palette_material(
     if let Some(handle) = palette.shaders.get(binding) {
         return Some(PieceMaterial::Shader(handle.clone()));
     }
+    if let Some(handle) = palette.anti_tiled.get(binding) {
+        return Some(PieceMaterial::AntiTiled(handle.clone()));
+    }
     palette
         .handles
         .get(binding)
@@ -922,15 +1150,6 @@ pub(crate) fn palette_material(
 }
 
 /// Spawn one drawable piece of a meshed building.
-///
-/// [`setup`] calls it for every piece once, in front of the first frame; a
-/// blast calls it for the batches of the group it re-meshed, and the two must
-/// agree on the components, the material lookup and the renderer-space
-/// transform. Factoring it here is what keeps them from drifting.
-///
-/// Returns `None` for a binding the palette has no material for, which is a bug
-/// rather than a state to render: the caller skips it, and [`palette_entry`]
-/// exists so a blast cannot reach that case.
 pub(crate) fn spawn_piece(
     commands: &mut Commands,
     center: &Center,
@@ -958,21 +1177,18 @@ pub(crate) fn spawn_piece(
         PieceSide(piece.side),
         Visibility::Inherited,
     ));
-    if let ashlar::PieceOrigin::Group { group, .. } = piece.origin {
-        entity.insert(PieceGroup(group.to_owned()));
-    }
-    if let ashlar::PieceOrigin::Element {
-        instance, element, ..
-    } = piece.origin
-    {
-        entity.insert(PieceElement {
-            instance: instance.to_owned(),
-            element: element.to_owned(),
-        });
+    if palette.shadowless.contains(piece.binding) {
+        entity.insert(bevy::light::NotShadowCaster);
     }
     match material {
         PieceMaterial::Standard(handle) => {
             entity.insert(MeshMaterial3d(handle));
+        }
+        PieceMaterial::AntiTiled(handle) => {
+            entity.insert((
+                MeshMaterial3d(handle),
+                bevy::mesh::MeshTag(materials::anti_tiling::base_tag(0.0)),
+            ));
         }
         PieceMaterial::Shader(handle) => {
             entity.insert(MeshMaterial3d(handle));
@@ -981,23 +1197,59 @@ pub(crate) fn spawn_piece(
     Some(entity.id())
 }
 
+/// Whether `meshed` already includes a terrain heightfield or cliff skirt, in
+/// which case spawning a flat artificial `Plane3d` horizon card around the
+/// model would create an unnatural grey shelf around the terrain skirt.
+fn scene_has_terrain(meshed: &MeshedBuilding, definitions: Option<&crate::Definitions>) -> bool {
+    let lib = definitions.and_then(|d| d.0.as_ref());
+    meshed.pieces().any(|piece| {
+        piece.mesh.attributes.contains_key("ashlar:splat")
+            || piece.binding.material.starts_with("terrain:")
+            || piece.binding.material.contains("cliff-skirt")
+            || lib
+                .and_then(|l| l.materials.get(&piece.binding.material))
+                .is_some_and(|def| def.terrain_splat.is_some())
+    })
+}
+
 // Conversion to f32 happens only at the renderer boundary after local recentering.
 #[allow(clippy::cast_possible_truncation)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "a system's parameters are the resources it reads"
+    clippy::too_many_lines,
+    reason = "a system's parameters are the resources it reads, and setup spawns pieces, lights and camera together"
 )]
 pub(crate) fn setup(
     mut commands: Commands,
     preview: Res<Preview>,
     center: Res<Center>,
     key_light: Res<KeyLight>,
+    env_intensity: Option<Res<EnvironmentIntensity>>,
     night: Option<Res<Night>>,
+    atmosphere: Option<Res<materials::environment::AshlarAtmosphere>>,
+    atmo_overrides: Option<Res<AtmosphereOverrides>>,
+    wetness: Option<Res<materials::anti_tiling::AshlarWetness>>,
+    definitions: Option<Res<crate::Definitions>>,
+    screenshot_target: Option<Res<ScreenshotTarget>>,
     mut meshes: ResMut<Assets<Mesh>>,
+    mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut sky_materials: Option<ResMut<Assets<materials::environment::AshlarSkyMaterial>>>,
     palette: Res<Palette>,
 ) {
-    let mut handles = BTreeMap::new();
+    let has_extended = !palette.anti_tiled.is_empty();
+    let occluder_bvh =
+        has_extended.then(|| ashlar::occlusion::OccluderBvh::from_meshed(&preview.0));
+    let mut part_placements: BTreeMap<ashlar::MeshKey, Vec<ashlar::Pose>> = BTreeMap::new();
+    if has_extended {
+        for piece in preview.0.pieces() {
+            part_placements
+                .entry(piece.mesh_key())
+                .or_default()
+                .push(piece.pose);
+        }
+    }
+    let mut handles: BTreeMap<(ashlar::MeshKey, bool), Handle<Mesh>> = BTreeMap::new();
     for piece in preview.0.pieces() {
         // A group batch belongs to no part, so its geometry is uploaded the
         // first time its key is seen here rather than by an up-front walk over
@@ -1006,18 +1258,78 @@ pub(crate) fn setup(
         if piece.mesh.positions.is_empty() {
             continue;
         }
+        let compact = matches!(
+            palette_material(&palette, piece.binding),
+            Some(PieceMaterial::AntiTiled(_))
+        );
+        let mkey = piece.mesh_key();
         let mesh = handles
-            .entry(piece.mesh_key())
+            .entry((mkey, compact))
             .or_insert_with(|| {
-                meshes.add(materials::mesh(piece.mesh).expect("validated mesh tangents"))
+                if compact && let Some(bvh) = occluder_bvh.as_ref() {
+                    let poses = part_placements.get(&mkey).map_or(&[][..], Vec::as_slice);
+                    meshes.add(
+                        materials::mesh_compact(piece.mesh, poses, bvh)
+                            .expect("validated compact mesh"),
+                    )
+                } else {
+                    meshes.add(materials::mesh(piece.mesh).expect("validated mesh tangents"))
+                }
             })
             .clone();
         spawn_piece(&mut commands, &center, &palette, &piece, mesh);
     }
     let night = night.is_some_and(|night| night.0);
+    let ibl_lux = env_intensity.map_or(
+        if night {
+            materials::environment::NIGHT_ENVIRONMENT_INTENSITY
+        } else {
+            materials::environment::DAY_ENVIRONMENT_INTENSITY
+        },
+        |value| value.0,
+    );
+    let wet = wetness.map(|w| *w);
+    let fixed_ibl = atmo_overrides
+        .as_ref()
+        .and_then(|o| o.fixed_ambient.map(|a| a * 5.0));
+    let fixed_key = atmo_overrides.as_ref().and_then(|o| o.fixed_key);
+    let env_light = if let Some(atmo) = atmosphere.as_deref() {
+        materials::environment::sky_environment_light_from(&mut images, atmo, wet, fixed_ibl)
+    } else {
+        materials::environment::sky_environment_light(&mut images, night, ibl_lux)
+    };
     let camera = commands
-        .spawn((PreviewObject, Camera3d::default(), Transform::default()))
+        .spawn((
+            PreviewObject,
+            Camera3d::default(),
+            bevy::core_pipeline::prepass::DepthPrepass,
+            bevy::core_pipeline::tonemapping::Tonemapping::AcesFitted,
+            Msaa::Off,
+            bevy::anti_alias::fxaa::Fxaa::default(),
+            bevy::pbr::ScreenSpaceAmbientOcclusion::default(),
+            env_light,
+            Transform::default(),
+        ))
         .id();
+    if let (Some(atmo), Some(sky_mats)) = (atmosphere.as_deref(), sky_materials.as_deref_mut()) {
+        commands.spawn((
+            PreviewObject,
+            bevy::pbr::wireframe::NoWireframe,
+            materials::environment::sky_dome_bundle(&mut meshes, sky_mats, atmo),
+        ));
+        commands.entity(camera).insert((
+            materials::environment::AtmosphereCamera {
+                fixed_ibl_intensity: fixed_ibl,
+                sync_fog: true,
+            },
+            materials::environment::atmosphere_distance_fog(atmo, wet),
+        ));
+    }
+    if let Some(target) = screenshot_target {
+        commands
+            .entity(camera)
+            .insert(bevy::camera::RenderTarget::Image(target.0.clone().into()));
+    }
     if night {
         // Bloom is what makes a neon tube a glow rather than a flat bright
         // stripe. It needs an HDR target, which it requires for itself.
@@ -1026,25 +1338,30 @@ pub(crate) fn setup(
             .insert(bevy::post_process::bloom::Bloom::NATURAL);
     }
     let (min, max) = bounds(&preview.0).expect("bounds checked before startup");
-    let extent = (max - min).as_vec3().length() * 3.0;
-    commands.spawn((
-        PreviewObject,
-        Mesh3d(meshes.add(Plane3d::default().mesh().size(extent, extent))),
-        MeshMaterial3d(materials.add(StandardMaterial {
-            // By night the ground the model stands on is asphalt-dark, or a
-            // moonlit plane outshines the street on it.
-            base_color: if night {
-                Color::srgb(0.035, 0.037, 0.042)
-            } else {
-                Color::srgb(0.16, 0.18, 0.21)
-            },
-            perceptual_roughness: 1.0,
-            ..default()
-        })),
-        Transform::from_translation(Vec3::Y * ((min - center.origin).as_vec3().y - 0.02)),
-        bevy::pbr::wireframe::NoWireframe,
-    ));
-    commands.spawn((
+    let diagonal = (max - min).as_vec3().length().max(1.0);
+    let suppress_ground_plane =
+        atmosphere.is_some() && scene_has_terrain(&preview.0, definitions.as_deref());
+    if !suppress_ground_plane {
+        let extent = diagonal * 3.0;
+        commands.spawn((
+            PreviewObject,
+            Mesh3d(meshes.add(Plane3d::default().mesh().size(extent, extent))),
+            MeshMaterial3d(materials.add(StandardMaterial {
+                // By night the ground the model stands on is asphalt-dark, or a
+                // moonlit plane outshines the street on it.
+                base_color: if night {
+                    Color::srgb(0.035, 0.037, 0.042)
+                } else {
+                    Color::srgb(0.16, 0.18, 0.21)
+                },
+                perceptual_roughness: 1.0,
+                ..default()
+            })),
+            Transform::from_translation(Vec3::Y * ((min - center.origin).as_vec3().y - 0.02)),
+            bevy::pbr::wireframe::NoWireframe,
+        ));
+    }
+    let mut key_entity = commands.spawn((
         PreviewObject,
         DirectionalLight {
             illuminance: key_light.0,
@@ -1057,14 +1374,27 @@ pub(crate) fn setup(
             shadow_maps_enabled: true,
             ..default()
         },
+        bevy::light::CascadeShadowConfigBuilder {
+            num_cascades: 4,
+            maximum_distance: (diagonal * 3.0).clamp(25.0, 600.0),
+            first_cascade_far_bound: (diagonal * 0.35).clamp(4.0, 120.0),
+            ..default()
+        }
+        .build(),
         Transform::from_xyz(-10.0, 18.0, -14.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
-    commands.spawn((
+    if atmosphere.is_some() {
+        key_entity.insert(materials::environment::AtmosphereKeyLight {
+            fixed_illuminance: fixed_key,
+        });
+    }
+    let fill_ratio = if night { NIGHT_FILL } else { 2500.0 / 14000.0 };
+    let mut fill_entity = commands.spawn((
         PreviewObject,
         DirectionalLight {
             // The fill follows the key rather than standing still, so lowering
             // one does not quietly change the ratio between them.
-            illuminance: key_light.0 * if night { NIGHT_FILL } else { 2500.0 / 14000.0 },
+            illuminance: key_light.0 * fill_ratio,
             color: if night {
                 Color::srgb(0.4, 0.45, 0.75)
             } else {
@@ -1074,6 +1404,39 @@ pub(crate) fn setup(
         },
         Transform::from_xyz(10.0, 8.0, 8.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
+    if atmosphere.is_some() {
+        fill_entity.insert(materials::environment::AtmosphereFillLight {
+            fixed_illuminance: fixed_key.map(|k| k * fill_ratio),
+        });
+    }
+
+    // Stand a warm ceiling fixture in every declared interior room so interior
+    // walkthroughs and cutaway views have physically grounded indoor lighting.
+    for room in &preview.0.building.recipe().rooms {
+        let local_center = ashlar::glam::DVec3::new(
+            room.size[0] * 0.5,
+            (room.size[1] - 0.35).max(room.size[1] * 0.75),
+            room.size[2] * 0.5,
+        );
+        let world_pos = room.pose.transform_point(local_center) - center.origin;
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "renderer boundary conversion from f64 building space to f32"
+        )]
+        let range = ((room.size[0].hypot(room.size[2]).hypot(room.size[1])) * 1.45) as f32;
+        commands.spawn((
+            PreviewObject,
+            PointLight {
+                color: Color::srgb(1.0, 0.89, 0.74),
+                intensity: if night { 45_000.0 } else { 32_000.0 },
+                range: range.max(4.5),
+                radius: 0.12,
+                shadow_maps_enabled: false,
+                ..default()
+            },
+            Transform::from_translation(world_pos.as_vec3()),
+        ));
+    }
 }
 
 /// How bright a lamp's emissive has to be, in its brightest channel, before
@@ -1221,19 +1584,24 @@ struct GrownChunk {
     /// mesh is written relative to and what a level of detail is measured
     /// from. `materials::strands::StrandChunk::origin` says why.
     origin: Vec3,
+    /// Explicit local-space AABB for GPU-instanced chunks (whose mesh has no
+    /// `ATTRIBUTE_POSITION`).
+    aabb: Option<bevy::camera::primitives::Aabb>,
     /// Where this level is drawn, or `None` for a layer that declared no
     /// distances and is therefore always drawn.
     range: Option<bevy::camera::visibility::VisibilityRange>,
 }
 
-/// Which of the two materials a chunk draws through.
+/// Which of the material types a chunk draws through.
 ///
-/// A strand level is a `StandardMaterial` with the wind vertex stage over it;
-/// a card level is a plain one, because it binds a normal map and the wind
-/// stages declare no tangent to read one in. They are different asset types, so
-/// which one a chunk is has to be carried rather than inferred.
+/// A strand level is a `StandardMaterial` with the instanced storage-buffer
+/// pull or classic wind vertex stage over it; a card level is a plain one,
+/// because it binds a normal map and the wind stages declare no tangent to read
+/// one in.
 enum ChunkMaterial {
-    /// A level of real strands, swaying.
+    /// GPU storage-buffer-instanced strands (Desktop & WebGPU).
+    InstancedStrands(Handle<materials::wind::StrandInstancedMaterial>),
+    /// CPU-expanded strands (WebGL2 & headless fallback).
     Strands(Handle<materials::wind::StrandWindMaterial>),
     /// The card level, standing still.
     Cards(Handle<StandardMaterial>),
@@ -1325,12 +1693,18 @@ pub(crate) fn setup_strands(
             // The material last, because which asset type a chunk draws through
             // is what the card level differs in.
             match &chunk.material {
+                ChunkMaterial::InstancedStrands(handle) => {
+                    entity.insert(MeshMaterial3d(handle.clone()));
+                }
                 ChunkMaterial::Strands(handle) => {
                     entity.insert(MeshMaterial3d(handle.clone()));
                 }
                 ChunkMaterial::Cards(handle) => {
                     entity.insert(MeshMaterial3d(handle.clone()));
                 }
+            }
+            if let Some(aabb) = chunk.aabb {
+                entity.insert(aabb);
             }
             if !chunk.shadows {
                 entity.insert(bevy::light::NotShadowCaster);
@@ -1355,6 +1729,10 @@ pub(crate) fn setup_strands(
 /// in which repeat of the surface they cover and in nothing a material can see,
 /// so sharing one handle is what keeps a lawn a handful of draw calls per
 /// specimen instead of one batch per repeat.
+#[expect(
+    clippy::too_many_lines,
+    reason = "supports both Desktop/WebGPU instanced storage-buffer strands and WebGL2/headless mesh fallback"
+)]
 fn grow(
     definition: &ashlar::MaterialDefinition,
     surface: &ashlar::TriangleMesh,
@@ -1366,6 +1744,92 @@ fn grow(
         return Ok(Vec::new());
     };
     let started = std::time::Instant::now();
+    let use_instanced = materials::strands::StrandDelivery::Auto
+        .use_instanced(growing.device.as_deref())
+        && growing.instanced.is_some()
+        && growing.buffers.is_some();
+
+    if use_instanced
+        && let (Some(instanced_assets), Some(buffers)) = (
+            growing.instanced.as_deref_mut(),
+            growing.buffers.as_deref_mut(),
+        )
+    {
+        let wind = growing.wind.as_deref().copied().unwrap_or_default();
+        let grown = materials::strands::create_strands_instanced(
+            definition, surface, sets, wind, buffers, context,
+        )?;
+        let mut chunks = Vec::new();
+        for layer in grown {
+            println!(
+                "{:?} grew {} instanced strands in {} levels of {} chunks, {} triangles, {} cards{}, in {:.0} ms",
+                layer.layer,
+                layer.strands,
+                layer.levels.len(),
+                layer.levels.first().map_or(0, |level| level.chunks.len()),
+                layer.triangles,
+                layer.cards.as_ref().map_or(0, |cards| cards
+                    .chunks
+                    .iter()
+                    .map(|chunk| chunk.strands)
+                    .sum()),
+                layer.cards.as_ref().map_or(String::new(), |cards| format!(
+                    " on {}² at {:.0} mm",
+                    cards.settings.cells,
+                    cards.settings.metres * 1000.0
+                )),
+                started.elapsed().as_secs_f64() * 1000.0
+            );
+            for level in layer.levels {
+                let material = instanced_assets.add(level.material);
+                for chunk in level.chunks {
+                    if chunk.strands == 0 {
+                        continue;
+                    }
+                    chunks.push(GrownChunk {
+                        name: format!(
+                            "{}[{},{}]@{}",
+                            layer.layer, chunk.repeat[0], chunk.repeat[1], level.level.level
+                        ),
+                        mesh: growing.meshes.add(chunk.mesh),
+                        material: ChunkMaterial::InstancedStrands(material.clone()),
+                        shadows: settings.cast_shadows,
+                        origin: Vec3::from_array(chunk.origin),
+                        aabb: Some(chunk.aabb),
+                        range: level.level.range.clone(),
+                    });
+                }
+            }
+            let Some(level) = layer.cards else {
+                continue;
+            };
+            let material = growing.cards.add(materials::cards::material(
+                definition,
+                &level.atlas,
+                layer.roughness,
+                level.cutoff,
+            ));
+            for chunk in level.chunks {
+                if chunk.strands == 0 {
+                    continue;
+                }
+                chunks.push(GrownChunk {
+                    name: format!(
+                        "{}[{},{}]@cards",
+                        layer.layer, chunk.repeat[0], chunk.repeat[1]
+                    ),
+                    mesh: growing.meshes.add(chunk.mesh),
+                    material: ChunkMaterial::Cards(material.clone()),
+                    shadows: settings.cast_shadows,
+                    origin: Vec3::from_array(chunk.origin),
+                    aabb: None,
+                    range: Some(level.range.clone()),
+                });
+            }
+        }
+        return Ok(chunks);
+    }
+
     let grown = materials::strands::create_strands(definition, surface, sets, context)?;
     let mut chunks = Vec::new();
     for layer in grown {
@@ -1405,6 +1869,9 @@ fn grow(
             ));
         for level in layer.levels {
             for chunk in level.chunks {
+                if chunk.strands == 0 {
+                    continue;
+                }
                 chunks.push(GrownChunk {
                     name: format!(
                         "{}[{},{}]@{}",
@@ -1414,6 +1881,7 @@ fn grow(
                     material: ChunkMaterial::Strands(material.clone()),
                     shadows: settings.cast_shadows,
                     origin: Vec3::from_array(chunk.origin),
+                    aabb: None,
                     range: level.level.range.clone(),
                 });
             }
@@ -1431,6 +1899,9 @@ fn grow(
             level.cutoff,
         ));
         for chunk in level.chunks {
+            if chunk.strands == 0 {
+                continue;
+            }
             chunks.push(GrownChunk {
                 name: format!(
                     "{}[{},{}]@cards",
@@ -1440,6 +1911,7 @@ fn grow(
                 material: ChunkMaterial::Cards(material.clone()),
                 shadows: settings.cast_shadows,
                 origin: Vec3::from_array(chunk.origin),
+                aabb: None,
                 range: Some(level.range.clone()),
             });
         }
@@ -1480,11 +1952,18 @@ pub(crate) fn material(key: &str, alternate: bool) -> StandardMaterial {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "camera controls coordinate orbit, grounded walk mode, and panel pointer grab"
+)]
 fn controls(
     keys: Res<ButtonInput<KeyCode>>,
     buttons: Res<ButtonInput<MouseButton>>,
     motion: Res<AccumulatedMouseMotion>,
     scroll: Res<AccumulatedMouseScroll>,
+    time: Option<Res<Time>>,
+    walk_world: Option<Res<crate::walk::WalkWorld>>,
+    mut walk: Option<ResMut<crate::walk::WalkState>>,
     mut orbit: ResMut<Orbit>,
     mut camera: Query<&mut Transform, With<Camera3d>>,
     grab: PointerGrab,
@@ -1492,6 +1971,54 @@ fn controls(
     // The panel's sliders are dragged with the same button that orbits, so
     // while the pointer belongs to the panel the camera holds still.
     let interactive = grab.interactive();
+    if interactive
+        && keys.just_pressed(KeyCode::KeyG)
+        && let Some(walk_state) = walk.as_deref_mut()
+    {
+        if walk_state.enabled {
+            walk_state.enabled = false;
+            if let Some(tf) = camera.iter().next() {
+                let eye = tf.translation;
+                let fwd = tf.forward().as_vec3();
+                orbit.distance = 4.5;
+                orbit.target = eye + fwd * orbit.distance;
+                let back = -fwd;
+                orbit.pitch = back.y.clamp(-0.98, 0.98).asin();
+                orbit.yaw = (-back.x).atan2(-back.z);
+            }
+        } else {
+            let (cam_pos, cam_yaw, cam_pitch) = camera.iter().next().map_or_else(
+                || (orbit.target, orbit.yaw, -orbit.pitch),
+                |tf| {
+                    let (wy, wp, _) = tf.rotation.to_euler(EulerRot::YXZ);
+                    (tf.translation, wy, wp)
+                },
+            );
+            if let Some(world) = walk_world.as_deref() {
+                *walk_state = world.spawn_at(cam_pos, cam_yaw, cam_pitch);
+            } else {
+                walk_state.enabled = true;
+                walk_state.foot = cam_pos - Vec3::Y * crate::walk::EYE_HEIGHT;
+                walk_state.yaw = cam_yaw;
+                walk_state.pitch = cam_pitch;
+            }
+        }
+    }
+    if let Some(walk_state) = walk
+        && walk_state.enabled
+    {
+        crate::walk::update_walk(
+            keys,
+            buttons,
+            motion,
+            time,
+            walk_world,
+            walk_state,
+            camera,
+            interactive,
+        );
+        return;
+    }
     if interactive && keys.just_pressed(KeyCode::Home) {
         orbit.yaw = orbit.initial_yaw;
         orbit.pitch = orbit.initial_pitch;
@@ -1518,6 +2045,58 @@ fn controls(
     }
 }
 
+fn cycle_weather_preset(wet: &mut materials::anti_tiling::AshlarWetness) {
+    *wet = if wet.wetness < 0.1 {
+        materials::anti_tiling::AshlarWetness::post_rain()
+    } else if wet.rain_intensity < 0.1 {
+        materials::anti_tiling::AshlarWetness::rainstorm()
+    } else {
+        materials::anti_tiling::AshlarWetness::dry()
+    };
+}
+
+fn cycle_atmosphere_preset(atmo: &mut materials::environment::AshlarAtmosphere) {
+    *atmo = if atmo.is_night() {
+        materials::environment::AshlarAtmosphere::golden_hour_morning()
+    } else if atmo.sun_elevation > 0.45 {
+        materials::environment::AshlarAtmosphere::golden_hour_sunset()
+    } else if atmo.sun_azimuth < 0.0 {
+        materials::environment::AshlarAtmosphere::night()
+    } else {
+        materials::environment::AshlarAtmosphere::day()
+    };
+}
+
+fn atmosphere_shortcuts(
+    mut commands: Commands,
+    keys: Res<ButtonInput<KeyCode>>,
+    options: Option<Res<Options>>,
+    grab: PointerGrab,
+    mut atmosphere: Option<ResMut<materials::environment::AshlarAtmosphere>>,
+    cameras: Query<(Entity, Has<bevy::post_process::bloom::Bloom>), With<Camera3d>>,
+) {
+    if options.is_some_and(|o| o.screenshot.is_some()) || !grab.interactive() {
+        return;
+    }
+    if keys.just_pressed(KeyCode::KeyT)
+        && let Some(atmo) = atmosphere.as_deref_mut()
+    {
+        cycle_atmosphere_preset(atmo);
+        let want_bloom = atmo.is_night();
+        for (entity, has_bloom) in &cameras {
+            if want_bloom && !has_bloom {
+                commands
+                    .entity(entity)
+                    .insert(bevy::post_process::bloom::Bloom::NATURAL);
+            } else if !want_bloom && has_bloom {
+                commands
+                    .entity(entity)
+                    .remove::<bevy::post_process::bloom::Bloom>();
+            }
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "one place for the viewer's display keys, each its own resource"
@@ -1527,6 +2106,9 @@ fn appearance(
     mut wire: ResMut<WireframeConfig>,
     mut palette: ResMut<Palette>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut anti_tiled: Option<ResMut<Assets<materials::anti_tiling::AntiTilingMaterial>>>,
+    mut wetness: Option<ResMut<materials::anti_tiling::AshlarWetness>>,
+    definitions: Option<Res<crate::Definitions>>,
     mut exit: MessageWriter<AppExit>,
     options: Option<Res<Options>>,
     grab: PointerGrab,
@@ -1543,6 +2125,12 @@ fn appearance(
     if keys.just_pressed(KeyCode::KeyF) {
         wire.global = !wire.global;
     }
+    if interactive
+        && keys.just_pressed(KeyCode::KeyR)
+        && let Some(wet) = wetness.as_deref_mut()
+    {
+        cycle_weather_preset(wet);
+    }
     if keys.just_pressed(KeyCode::KeyP) {
         palette.alternate = !palette.alternate;
         for (binding, handle) in &palette.handles {
@@ -1556,6 +2144,54 @@ fn appearance(
                         .cloned()
                         .unwrap_or_else(|| material(&binding.material, false))
                 };
+            }
+        }
+        if let Some(store) = anti_tiled.as_deref_mut() {
+            let bindings = palette
+                .anti_tiled
+                .iter()
+                .map(|(b, h)| (b.clone(), h.clone()))
+                .collect::<Vec<_>>();
+            for (binding, handle) in bindings {
+                if let Some(mut value) = store.get_mut(&handle) {
+                    if palette.alternate {
+                        palette
+                            .original_anti_tiled
+                            .insert(binding.clone(), value.clone());
+                        *value = materials::anti_tiling::anti_tile(
+                            material(&binding.material, true),
+                            &ashlar::AntiTiling {
+                                stochastic: false,
+                                macro_strength: 0.0,
+                                ..Default::default()
+                            },
+                        );
+                    } else if let Some(saved) = palette.original_anti_tiled.get(&binding).cloned() {
+                        *value = saved;
+                    } else {
+                        let original = palette
+                            .originals
+                            .get(&binding)
+                            .cloned()
+                            .unwrap_or_else(|| material(&binding.material, false));
+                        let definition = definitions
+                            .as_ref()
+                            .and_then(|defs| defs.0.as_ref())
+                            .and_then(|lib| materials::definition(lib, &binding).ok());
+                        *value = if let Some(definition) = definition.as_deref() {
+                            materials::anti_tiling::ashlar_surface_with_height(
+                                original,
+                                definition,
+                                palette.heights.get(&binding).cloned(),
+                            )
+                        } else {
+                            materials::anti_tiling::anti_tile(
+                                original,
+                                &ashlar::AntiTiling::default(),
+                            )
+                        };
+                    }
+                }
             }
         }
     }
@@ -1609,14 +2245,40 @@ fn apply_cull(cull: Res<Cull>, mut pieces: Query<(&PieceStorey, &PieceSide, &mut
     }
 }
 
-fn capture(
-    mut commands: Commands,
-    options: Res<Options>,
-    mut frames: Local<u32>,
-    mut exit: MessageWriter<AppExit>,
-    palette: Res<Palette>,
-    server: Res<AssetServer>,
-) {
+fn palette_ready_for_capture(
+    palette: &Palette,
+    anti_tiled: Option<&Assets<materials::anti_tiling::AntiTilingMaterial>>,
+    server: &AssetServer,
+) -> Result<bool, String> {
+    if let Some(store) = anti_tiled {
+        for handle in palette.anti_tiled.values() {
+            let Some(material) = store.get(handle) else {
+                continue;
+            };
+            if material.extension.pending_splat.is_some() {
+                return Ok(false);
+            }
+            for splat_handle in [
+                &material.extension.splat_base_color,
+                &material.extension.splat_normal,
+                &material.extension.splat_orm,
+                &material.extension.splat_height,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let Some(state) = server.get_load_state(splat_handle.id()) else {
+                    continue;
+                };
+                if let bevy::asset::LoadState::Failed(error) = state {
+                    return Err(format!("Splat texture failed: {error}"));
+                }
+                if !server.is_loaded_with_dependencies(splat_handle.id()) {
+                    return Ok(false);
+                }
+            }
+        }
+    }
     for material in palette.originals.values() {
         for handle in [
             &material.base_color_texture,
@@ -1634,31 +2296,96 @@ fn capture(
                 continue;
             };
             if let bevy::asset::LoadState::Failed(error) = state {
-                eprintln!("Texture failed: {error}");
-                exit.write(AppExit::error());
-                return;
+                return Err(format!("Texture failed: {error}"));
             }
             if !server.is_loaded_with_dependencies(handle.id()) {
-                return;
+                return Ok(false);
             }
         }
     }
+    for handle in palette.heights.values() {
+        let Some(state) = server.get_load_state(handle.id()) else {
+            continue;
+        };
+        if let bevy::asset::LoadState::Failed(error) = state {
+            return Err(format!("Height texture failed: {error}"));
+        }
+        if !server.is_loaded_with_dependencies(handle.id()) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a Bevy system's parameters are the resources it reads and writes"
+)]
+fn capture(
+    mut commands: Commands,
+    options: Res<Options>,
+    screenshot_target: Option<Res<ScreenshotTarget>>,
+    mut frames: Local<u32>,
+    mut exit: MessageWriter<AppExit>,
+    palette: Res<Palette>,
+    anti_tiled: Option<Res<Assets<materials::anti_tiling::AntiTilingMaterial>>>,
+    server: Res<AssetServer>,
+) {
+    match palette_ready_for_capture(&palette, anti_tiled.as_deref(), &server) {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(msg) => {
+            eprintln!("{msg}");
+            exit.write(AppExit::error());
+            return;
+        }
+    }
     *frames += 1;
-    let Some(limit) = options.frames.or(options.screenshot.as_ref().map(|_| 180)) else {
+    let default_warmup = if screenshot_target.is_some() { 24 } else { 180 };
+    let Some(limit) = options
+        .frames
+        .or(options.screenshot.as_ref().map(|_| default_warmup))
+    else {
         return;
     };
     if *frames != limit {
         return;
     }
     if let Some(path) = &options.screenshot {
-        commands
-            .spawn(Screenshot::primary_window())
-            .observe(save_to_disk(path.clone()))
-            .observe(
-                |_: On<ScreenshotCaptured>, mut exit: MessageWriter<AppExit>| {
-                    exit.write(AppExit::Success);
+        if let Some(target) = screenshot_target {
+            let path = path.clone();
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            commands.spawn(Screenshot::image(target.0.clone())).observe(
+                move |event: On<ScreenshotCaptured>, mut exit: MessageWriter<AppExit>| {
+                    let result = event
+                        .image
+                        .clone()
+                        .try_into_dynamic()
+                        .map_err(anyhow::Error::from)
+                        .and_then(|img| img.to_rgb8().save(&path).map_err(anyhow::Error::from));
+                    if let Err(error) = result {
+                        eprintln!("Saving {} failed: {error}", path.display());
+                        exit.write(AppExit::error());
+                    } else {
+                        println!("saved {}", path.display());
+                        exit.write(AppExit::Success);
+                    }
                 },
             );
+        } else {
+            commands
+                .spawn(Screenshot::primary_window())
+                .observe(save_to_disk(path.clone()))
+                .observe(
+                    |_: On<ScreenshotCaptured>, mut exit: MessageWriter<AppExit>| {
+                        exit.write(AppExit::Success);
+                    },
+                );
+        }
     } else {
         exit.write(AppExit::Success);
     }

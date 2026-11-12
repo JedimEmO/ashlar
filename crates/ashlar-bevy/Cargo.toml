@@ -86,7 +86,7 @@ ashlar-strands = { workspace = true, optional = true }
 # `ruzstd`, pure Rust and decode-only, so a game linking this crate gets no C
 # build; the encoder is the other side of the file and lives behind
 # `ashlar-material`'s own `zstd` feature, which this crate does not turn on.
-bevy = { workspace = true, features = ["std", "bevy_asset", "bevy_mesh", "bevy_render", "bevy_pbr", "bevy_image", "ktx2", "zstd_rust"] }
+bevy = { workspace = true, features = ["std", "bevy_asset", "bevy_mesh", "bevy_render", "bevy_pbr", "bevy_image", "bevy_scene", "bevy_world_serialization", "ktx2", "zstd_rust"] }
 anyhow.workspace = true
 ron.workspace = true
 image.workspace = true
@@ -121,6 +121,8 @@ ashlar-impostor.workspace = true
 # The cooked-building test bakes through the content step and checks its tangents
 # against Bevy's own generator.
 ashlar-content.workspace = true
+ashlar-organic.workspace = true
+ashlar-world.workspace = true
 
 # The join `AshlarPlugin` makes, done by hand: a meshed building and a material
 # library of baked files through `drawables`, no tool features, one window. Its

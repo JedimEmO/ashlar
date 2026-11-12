@@ -1,6 +1,6 @@
 # Architecture
 
-ashlar is eight crates, and the first thing to know about them is which half each belongs to.
+ashlar is eleven crates, and the first thing to know about them is which half each belongs to.
 The *content* half runs when content changes and writes files.
 The *game* half loads those files and draws them, and never links the content half.
 
@@ -8,13 +8,16 @@ The *game* half loads those files and draws them, and never links the content ha
 
 | Crate | What it is | Half |
 | --- | --- | --- |
-| `ashlar` | The domain: parts, elements, instances, sockets, slots, rooms, terrain fitting, levels of detail, and the `.ashlar` baked building file | both |
-| `ashlar-surface` | The material vocabulary both halves share: `MaterialDefinition`, `Surface`, `Binding` | both |
+| `ashlar` | The domain: parts, curves, sweeps, lofts, deformers, instances, sockets, slots, rooms, terrain fitting, levels of detail, `WorldManifest`, and the `.ashlar` file | both |
+| `ashlar-surface` | The material vocabulary both halves share: `MaterialDefinition`, `Surface`, `Binding`, multi-lobe PBR, terrain splat, water and weathering profiles | both |
 | `ashlar-strands` | Strand sets: placing, meshing and reading baked grass, fur and moss | game |
-| `ashlar-bevy` | The Bevy adapter: `AshlarPlugin` for the game, tool features for authoring | game |
-| `ashlar-manifold` | The mesher, over the native Manifold kernel | content |
-| `ashlar-material` | Material graphs, the default library, the bake and the KTX2 export | content |
-| `ashlar-content` | The content step as a library: bake a game's buildings and materials to files | content |
+| `ashlar-bevy` | The Bevy adapter: `AshlarPlugin`, unified 32-byte PBR surface shader, atmosphere, weather and world streaming for the game; tool features for authoring | game |
+| `ashlar-manifold` | The mesher and `CachedMesher`, over the native Manifold kernel | content |
+| `ashlar-material` | Material graphs, the default library of 53 surfaces, the bake and the KTX2 export | content |
+| `ashlar-organic` | Deterministic rocks, cliffs, boulders, broadleaf trees, conifers and shrubs | content |
+| `ashlar-terrain` | Heightfield terrain chunks with pad grading, rivers, roads, cliff skirts and splat weights | content |
+| `ashlar-world` | Multi-chunk world authoring, cross-chunk stitching, biome scatter and `WorldManifest` generation | content |
+| `ashlar-content` | The content step as a library: bake a game's buildings, props, materials and multi-chunk worlds to files | content |
 | `ashlar-impostor` | Bakes a prop into a hemi-octahedral impostor atlas for drawing it far away | content |
 
 Each crate depends only on the ones listed before it here:
@@ -23,10 +26,13 @@ Each crate depends only on the ones listed before it here:
 ashlar-surface    nothing of ours
 ashlar-strands    nothing of ours
 ashlar            ashlar-surface
+ashlar-organic    ashlar
+ashlar-terrain    ashlar
+ashlar-world      ashlar, ashlar-organic, ashlar-terrain
 ashlar-manifold   ashlar
 ashlar-material   ashlar-surface, ashlar-strands
-ashlar-content    ashlar, ashlar-manifold, ashlar-material
 ashlar-impostor   ashlar, ashlar-material
+ashlar-content    ashlar, ashlar-manifold, ashlar-material, ashlar-impostor, ashlar-world
 ashlar-bevy       ashlar; ashlar-strands under `strands`; ashlar-material only under the tool features
 ```
 
@@ -60,7 +66,7 @@ That is what the preview and the web demo use, and what a game should not.
 
 ## Where things live
 
-`crates/` holds the eight crates, each with its own README and its own examples.
+`crates/` holds the eleven crates, each with its own README and its own examples.
 `examples/showcase` is the kits and their scenes, `examples/integration-content` and `examples/integration-game` are the split a game copies,
 and `examples/web` is the browser demo.
 `tools/ashlar-preview` is the authoring tool.

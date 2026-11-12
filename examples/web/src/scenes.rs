@@ -15,9 +15,12 @@
 use std::collections::HashMap;
 use std::io::Read;
 
-use ashlar_bevy::prelude::{
-    AshlarBuilding, AshlarBuildingSpawned, AshlarFailed, AshlarPiece, BakedBuildingAsset,
-    MaterialLibraryAsset,
+use ashlar_bevy::{
+    anti_tiling::{AntiTilingMaterial, ashlar_surface},
+    prelude::{
+        AshlarBuilding, AshlarBuildingSpawned, AshlarFailed, AshlarPiece, BakedBuildingAsset,
+        MaterialLibraryAsset,
+    },
 };
 use bevy::{
     asset::{AssetLoader, LoadContext, io::Reader},
@@ -78,9 +81,7 @@ impl AssetLoader for GzBuildingLoader {
         reader.read_to_end(&mut gzipped).await?;
         let mut bytes = Vec::new();
         flate2::read::GzDecoder::new(gzipped.as_slice()).read_to_end(&mut bytes)?;
-        let building = ashlar::BakedBuilding::read(&bytes)
-            .map_err(|error| format!("reading {}: {error}", load_context.path()))?;
-        Ok(BakedBuildingAsset::from(building))
+        BakedBuildingAsset::from_cooked_bytes(&bytes, load_context)
     }
 
     fn extensions(&self) -> &[&str] {
@@ -145,17 +146,17 @@ struct Ground;
 /// put it back.
 #[derive(Component)]
 struct Kept {
-    material: Handle<StandardMaterial>,
+    material: Handle<AntiTilingMaterial>,
 }
 
 /// One flat material per level of detail, for the tinted view.
 #[derive(Resource)]
-struct Tints(Vec<Handle<StandardMaterial>>);
+struct Tints(Vec<Handle<AntiTilingMaterial>>);
 
 /// Each scene material's emission as the library gave it, so day can turn it
 /// down and night put it back.
 #[derive(Resource, Default)]
-struct Emission(HashMap<AssetId<StandardMaterial>, LinearRgba>);
+struct Emission(HashMap<AssetId<AntiTilingMaterial>, LinearRgba>);
 
 /// The level tints: green is the building as authored, and each coarser level
 /// warmer.
@@ -171,18 +172,21 @@ pub(crate) const TINTS: [Color; 6] = [
 fn setup(
     mut commands: Commands,
     server: Res<AssetServer>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut materials: ResMut<Assets<AntiTilingMaterial>>,
 ) {
     commands.insert_resource(Library(server.load(catalog::SCENE_LIBRARY)));
     commands.insert_resource(Tints(
         TINTS
             .iter()
             .map(|color| {
-                materials.add(StandardMaterial {
-                    base_color: *color,
-                    perceptual_roughness: 0.8,
-                    ..default()
-                })
+                materials.add(ashlar_surface(
+                    StandardMaterial {
+                        base_color: *color,
+                        perceptual_roughness: 0.8,
+                        ..default()
+                    },
+                    None,
+                ))
             })
             .collect(),
     ));
@@ -295,6 +299,38 @@ fn lamp(
     })
 }
 
+/// Compute the building-space axis-aligned `(near, far)` bounds of a cooked
+/// piece from its mesh `Aabb`, placement pose and group pivot.
+fn piece_world_bounds(
+    piece: &ashlar::CookedPiece<'_>,
+    aabb: &bevy::camera::primitives::Aabb,
+    pivots: &std::collections::HashMap<&str, [f32; 3]>,
+) -> Option<(ashlar::glam::DVec3, ashlar::glam::DVec3)> {
+    let min = Vec3::from(aabb.min());
+    let max = Vec3::from(aabb.max());
+    if min.x > max.x {
+        return None;
+    }
+    if let ashlar::PieceOrigin::Group { group, .. } = piece.origin {
+        let pivot = Vec3::from(pivots.get(group).copied().unwrap_or([0.0; 3]));
+        return Some(((min + pivot).as_dvec3(), (max + pivot).as_dvec3()));
+    }
+    let mut near = ashlar::glam::DVec3::splat(f64::MAX);
+    let mut far = ashlar::glam::DVec3::splat(f64::MIN);
+    for x in [f64::from(min.x), f64::from(max.x)] {
+        for y in [f64::from(min.y), f64::from(max.y)] {
+            for z in [f64::from(min.z), f64::from(max.z)] {
+                let corner = piece
+                    .pose
+                    .transform_point(ashlar::glam::DVec3::new(x, y, z));
+                near = near.min(corner);
+                far = far.max(corner);
+            }
+        }
+    }
+    Some((near, far))
+}
+
 /// Frame the camera on a building that just spawned, stand it on a ground,
 /// and put a lamp in every small strong emitter it has.
 #[expect(
@@ -315,37 +351,35 @@ fn spawned(
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
     for message in messages.read() {
-        let Some((baked, library)) = roots.get(message.entity).ok().and_then(|root| {
+        let Some((asset, library)) = roots.get(message.entity).ok().and_then(|root| {
             Some((
-                buildings.get(&root.building)?.full()?,
+                buildings.get(&root.building)?,
                 &libraries.get(&root.materials)?.0,
             ))
         }) else {
             continue;
         };
-        let Some(level) = baked.level(0) else {
-            continue;
-        };
+        let cooked = asset.cooked();
+        let mesh_bounds = asset.mesh_bounds();
+        let pivots = cooked.group_pivots();
         let (mut low, mut high) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        if cooked.bounds[0].x <= cooked.bounds[1].x {
+            low = cooked.bounds[0].as_vec3();
+            high = cooked.bounds[1].as_vec3();
+        }
         let mut storeys: Option<(i32, i32)> = None;
         let mut lamps = 0;
-        for piece in level.pieces() {
+        for piece in cooked.pieces(0) {
             if let Some(storey) = piece.storey {
                 storeys =
                     Some(storeys.map_or((storey, storey), |(a, b)| (a.min(storey), b.max(storey))));
             }
-            let (mut near, mut far) = (
-                ashlar::glam::DVec3::splat(f64::MAX),
-                ashlar::glam::DVec3::splat(f64::MIN),
-            );
-            for point in &piece.mesh.positions {
-                let point = piece.pose.transform_point(*point);
-                near = near.min(point);
-                far = far.max(point);
-            }
-            if piece.mesh.positions.is_empty() {
+            let Some(aabb) = mesh_bounds.get(piece.mesh as usize) else {
                 continue;
-            }
+            };
+            let Some((near, far)) = piece_world_bounds(&piece, aabb, &pivots) else {
+                continue;
+            };
             low = low.min(near.as_vec3());
             high = high.max(far.as_vec3());
             let Some(definition) = library.materials.get(&piece.binding.material) else {
@@ -389,10 +423,10 @@ fn spawned(
         status.load = Load::Ready;
         status.info = Some(Info {
             storeys,
-            levels: baked
+            levels: cooked
                 .triangles()
                 .into_iter()
-                .zip(baked.levels.iter().map(|level| level.until))
+                .zip(cooked.levels.iter().map(|level| level.until))
                 .collect(),
             lamps,
         });
@@ -408,13 +442,15 @@ fn failed(roots: Query<&AshlarFailed, With<SceneRoot>>, mut status: ResMut<Statu
     }
 }
 
-/// Keep the material the plugin gave each new piece. In a browser, a piece
-/// seen from inside casts no shadow: the building's own walls already shade
-/// its rooms from the sun, and the shadow pass is a third of the frame.
+/// Keep the material the plugin gave each new piece. The plugin inserts the
+/// material right after spawning the `AshlarPiece`, so this watches the
+/// material rather than the piece. In a browser, a piece seen from inside
+/// casts no shadow: the building's own walls already shade its rooms from the
+/// sun, and the shadow pass is a third of the frame.
 fn record(
-    add: On<Add, AshlarPiece>,
+    add: On<Add, MeshMaterial3d<AntiTilingMaterial>>,
     mut commands: Commands,
-    pieces: Query<(&MeshMaterial3d<StandardMaterial>, &AshlarPiece)>,
+    pieces: Query<(&MeshMaterial3d<AntiTilingMaterial>, &AshlarPiece), Without<Kept>>,
 ) {
     if let Ok((material, piece)) = pieces.get(add.entity) {
         let mut entity = commands.entity(add.entity);
@@ -499,7 +535,7 @@ fn apply_view(
             Option<&KeptRange>,
             &GlobalTransform,
             &mut Visibility,
-            &mut MeshMaterial3d<StandardMaterial>,
+            &mut MeshMaterial3d<AntiTilingMaterial>,
         ),
         Allow<Disabled>,
     >,
@@ -555,6 +591,10 @@ fn apply_view(
 /// By day, turn the scene's emission down to what reads against the sun; by
 /// night, put it back. Darken the ground by night too, or a moonlit plane
 /// outshines the street standing on it.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a Bevy system's parameters are its inputs"
+)]
 fn apply_emission(
     view: Res<View>,
     added: Query<(), Added<Kept>>,
@@ -562,7 +602,8 @@ fn apply_emission(
     grounds: Query<&MeshMaterial3d<StandardMaterial>, With<Ground>>,
     added_ground: Query<(), Added<Ground>>,
     mut original: ResMut<Emission>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut piece_materials: ResMut<Assets<AntiTilingMaterial>>,
+    mut ground_materials: ResMut<Assets<StandardMaterial>>,
 ) {
     if !view.is_changed() && added.is_empty() && added_ground.is_empty() {
         return;
@@ -570,19 +611,19 @@ fn apply_emission(
     let scale = if view.night { 1.0 } else { DAY_EMISSIVE };
     for kept in &pieces {
         let id = kept.material.id();
-        let Some(material) = materials.get(id) else {
+        let Some(material) = piece_materials.get(id) else {
             continue;
         };
-        let emissive = *original.0.entry(id).or_insert(material.emissive);
+        let emissive = *original.0.entry(id).or_insert(material.base.emissive);
         let wanted = emissive * scale;
-        if material.emissive != wanted
-            && let Some(mut material) = materials.get_mut(id)
+        if material.base.emissive != wanted
+            && let Some(mut material) = piece_materials.get_mut(id)
         {
-            material.emissive = wanted;
+            material.base.emissive = wanted;
         }
     }
     for ground in &grounds {
-        if let Some(mut material) = materials.get_mut(&ground.0) {
+        if let Some(mut material) = ground_materials.get_mut(&ground.0) {
             material.base_color = if view.night {
                 Color::srgb(0.035, 0.037, 0.042)
             } else {

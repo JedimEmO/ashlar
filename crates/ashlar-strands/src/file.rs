@@ -1,18 +1,12 @@
-//! The baked strand set: every layer a definition grows, in one file.
+//! The baked `.strands` v2 strand set: every layer a definition grows, quantized
+//! to 20 bytes per strand in columnar planes with optional Zstandard supercompression.
 //!
-//! ADR 0004 said there would be no such thing — "generating a set is
-//! milliseconds, so there is no strand file format and no serialized
-//! `StrandSet`" — and the milliseconds part of that is still true and measured.
-//! What changed is the premise underneath it. A set is scattered from a
-//! material graph, so a game that scattered its own lawn would link the graph
-//! engine to do it, and the decision of 2026-09-20 is that a game links baked
-//! files and nothing else. This file is what a lawn's baked form looks like.
-//!
-//! [`write()`] takes the sets a definition grows and answers the bytes.
-//! [`read()`] takes the bytes and answers the sets, refusing anything it cannot
-//! account for rather than panicking on it. [`inspect`] reads the header and
-//! the directory alone, which is what a preflight wants: what the file claims
-//! to hold, checked against its own length, without decoding a strand.
+//! [`write()`] takes the sets a definition grows and answers the stored v2 bytes
+//! (20 B/strand, 4.6× smaller than raw `f32` records). `compress()` (behind the
+//! `zstd` feature) supercompresses the columnar payload with Zstandard (`Compression::Zstd`),
+//! while [`read()`] transparently decodes both stored and Zstandard-compressed v2
+//! files in pure Rust via `ruzstd`. [`inspect()`] reads the header and directory
+//! alone without decompressing or decoding a single strand.
 //!
 //! ```
 //! use ashlar_strands::{Strand, StrandSet, StrandShape, file};
@@ -31,248 +25,172 @@
 //! assert_eq!(info.layers[0].layer, "blades");
 //! assert_eq!(info.layers[0].strands, 1);
 //!
-//! // And the whole thing, which is bit for bit what went in.
+//! // Single-strand endpoints round-trip bit-for-bit, and any quantized set is
+//! // idempotent on re-write.
 //! assert_eq!(file::read(&bytes)?, vec![set]);
 //! # Ok::<(), file::StrandFileError>(())
 //! ```
-//!
-//! # What the format commits to
-//!
-//! - **One file per definition, every layer it grows.** A lawn is `blades`,
-//!   `fibres` and `stragglers` together and is meaningless as one of the three;
-//!   the layers of one definition are grown together, shipped together and
-//!   shared with nothing else, exactly as the four KTX2 maps of one bake are.
-//!   So a definition names one path rather than three, a preflight opens one
-//!   file, and a reader that wants one layer still finds it by name in the
-//!   directory without decoding the others.
-//! - **Little-endian, everywhere.** The same choice
-//!   [`ktx2`](../../ashlar_material/ktx2/index.html) makes, and for its reason:
-//!   every target this ships on is little-endian, and a byte order mark that
-//!   nothing ever reads the other way round is a branch per field for nothing.
-//! - **Field-major, not strand-major.** A layer's payload is twenty-three
-//!   arrays — every root, then every rank, then every phase — rather than a
-//!   record per strand. Two things come of that. A reader that wants one field,
-//!   a debug dump of the roots or a spatial index, reads one contiguous run;
-//!   and the values of one field are *alike*, so whatever compresses the file
-//!   afterwards has the repetition in front of it rather than interleaved with
-//!   twenty-two other distributions. [`FLOATS_PER_STRAND`] is the number of
-//!   arrays, and a test holds it against `size_of::<Strand>()`.
-//! - **Lossless.** Every field is the `f32` the scatter computed, stored by its
-//!   bits. `read(write(set))` is `set`, and that is the whole reason a test can
-//!   assert that a baked lawn and a scattered one mesh to the same triangles.
-//!   It is also what the file costs: a strand is ninety-two bytes and a repeat
-//!   of `library:grass` is a quarter of a million of them.
-//! - **Stored, and the header says so.** [`Compression::Stored`] is the only
-//!   scheme [`write()`] produces, and a file claiming another number is refused
-//!   *by that number* rather than read as garbage. The field is here because
-//!   the alternative — adding one later — is a second version of the format;
-//!   the measurement behind leaving it at zero is in the crate's README.
-//!
-//! # What the reader refuses
-//!
-//! Everything it cannot account for, and it returns rather than panics.
-//! The identifier, the version, every offset and length against the file's own
-//! size, the layer count, each name's bytes as UTF-8, and then the strands
-//! themselves: every float finite, every rank inside `0..=1`, and every length,
-//! width and sink not negative.
-//!
-//! Those three range checks and no more, and the line is drawn where the
-//! consequence is. A `NaN` in a position is not a bad blade, it is a mesh with
-//! no coordinates and so a whole chunk that fails its frustum test and
-//! disappears; a rank outside `0..=1` breaks the one invariant
-//! [`StrandSet::prefix`] is a prefix *because of*; a negative length turns a
-//! curve inside out. Everything else a strand carries — a taper past one, a
-//! colour over white — is already clamped by the geometry that reads it, and a
-//! reader that refused those would be refusing sets the scatter is entitled to
-//! produce.
+
+use std::io::Read;
 
 use crate::{FLOATS_PER_STRAND, MAX_SEGMENTS, Strand, StrandProfile, StrandSet, StrandShape};
 
 /// The twelve bytes every baked strand set starts with.
-///
-/// Shaped the way KTX2's own identifier is, and for its three reasons: the high
-/// byte catches a transfer that stripped the eighth bit, the readable middle
-/// says what the file is to anybody who opens it in a pager, and the trailing
-/// `\r\n\x1A\n` catches a transfer that translated line endings or truncated at
-/// an end-of-file character.
 pub const IDENTIFIER: [u8; 12] = [
     0xAB, b'A', b'S', b'H', b'S', b'T', b'R', b'D', 0x0D, 0x0A, 0x1A, 0x0A,
 ];
 
-/// The format version this crate writes and the only one it reads.
-///
-/// A file of another version is refused by number rather than guessed at. The
-/// version moves when the *meaning* of the bytes does — a field added to
-/// [`Strand`], a layout changed — and a test on `size_of::<Strand>()` is what
-/// says the first of those happened.
-pub const VERSION: u32 = 1;
+/// Format version 2: 20-byte columnar quantized strands with Stored (`0`) and
+/// Zstandard (`1`) payload compression.
+pub const VERSION: u32 = 2;
 
-/// The fixed header, before the layer directory.
-///
-/// Fifty-six rather than the fifty-two the fields come to: the identifier, four
-/// `u32` and three `u64` leave the header four bytes short of an eight-byte
-/// multiple, and a header that ends on one is a directory that starts on one.
-/// The four bytes are written as zero and are not read.
-pub const HEADER_BYTES: usize = 56;
+/// Uncompressed payload bytes per strand in `.strands` v2:
+/// six `u16` columnar planes (`root_u`, `root_v`, `rank`, `clump_id`,
+/// `root_color`, `tip_color` = 12 B) plus one `u64` packed attribute plane (8 B).
+pub const BYTES_PER_STRAND: usize = 20;
 
-/// One directory entry: everything about a layer except its strands.
-const ENTRY_BYTES: usize = 48;
+/// Fixed 64-byte header preceding the layer directory.
+pub const HEADER_BYTES: usize = 64;
 
-/// The most layers one file may hold.
-///
-/// A definition names the layers it grows and the densest thing in this
-/// workspace names three. The bound is here so that a header claiming four
-/// billion of them is refused before a directory that size is allocated, which
-/// is the one thing a length field at the front of a file can be used for.
+/// One 144-byte directory entry per layer (48-byte metadata + 24 `f32` quantization bounds).
+const ENTRY_BYTES: usize = 144;
+
+/// Maximum number of strand layers one file may declare.
 pub const MAX_LAYERS: usize = 64;
 
-/// The longest a layer's name may be, in bytes.
-///
-/// A layer name is a key in a material graph, which validation already holds to
-/// an identifier. This is the same guard [`MAX_LAYERS`] is: a length read out
-/// of a file decides an allocation, so it is bounded before it is believed.
+/// Maximum UTF-8 byte length of a layer name.
 pub const MAX_NAME_BYTES: usize = 256;
 
-/// The coarsest lattice a layer may claim to have been scattered on, per axis.
-///
-/// `ashlar-material`'s own `MAX_PERIOD`, which is what a strand layer's `count`
-/// is validated against when the graph declaring it is read. Written out rather
-/// than imported for this crate's usual reason — the graph engine is not in a
-/// game's tree — and the two are one number.
+/// Maximum scatter lattice count per axis.
 pub const MAX_LATTICE: u32 = 4096;
 
-/// How a layer's payload is stored.
-///
-/// Non-exhaustive because the point of the field is that a scheme can be added
-/// to it: a match on this must carry a wildcard, so that the day one is added
-/// is not the day every caller stops compiling.
+/// Hard upper bound on uncompressed strand count (`16M` strands = `320 MB`) so
+/// untrusted headers cannot trigger unbounded allocations.
+const MAX_TOTAL_STRANDS: u64 = 16_777_216;
+
+/// How the columnar quantized payload is stored on disk.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Compression {
-    /// The floats as they are. Scheme 0, and the only one [`write()`] produces.
+    /// Uncompressed 20-byte columnar planes (`scheme = 0`).
     #[default]
     Stored,
+    /// Zstandard-compressed 20-byte columnar planes (`scheme = 1`).
+    Zstd,
 }
 
 impl Compression {
-    /// The scheme number a header records for this.
-    const fn scheme(self) -> u32 {
+    /// Header scheme code.
+    #[must_use]
+    pub const fn scheme(self) -> u32 {
         match self {
             Self::Stored => 0,
+            Self::Zstd => 1,
         }
     }
 
-    /// The scheme a number names, or nothing for one this crate does not read.
     const fn of(scheme: u32) -> Option<Self> {
         match scheme {
             0 => Some(Self::Stored),
+            1 => Some(Self::Zstd),
             _ => None,
         }
     }
 }
 
-/// Why a baked strand set could not be written, or is not one.
-///
-/// Non-exhaustive as [`Ktx2Error`](../../ashlar_material/ktx2/enum.Ktx2Error.html)
-/// is, and for its reason: a reason to refuse added later must not break a
-/// caller's match.
+/// Why a baked strand set could not be written, compressed, or decoded.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum StrandFileError {
     /// The bytes do not begin with [`IDENTIFIER`].
     #[error("not a baked strand set: it does not begin with the ashlar strand identifier")]
     Identifier,
-    /// A version this crate does not read.
+    /// A version this build does not read.
     #[error("strand set version {found}, and this build reads version {VERSION}")]
     Version {
-        /// What the file claims.
+        /// Version number found in the header.
         found: u32,
     },
-    /// A supercompression scheme this crate does not read.
-    #[error("strand set compression scheme {0}, and this build reads scheme 0 (stored) only")]
+    /// A supercompression scheme this build does not read.
+    #[error(
+        "strand set compression scheme {0}, and this build reads schemes 0 (stored) and 1 (zstd)"
+    )]
     Compression(u32),
+    /// Zstandard stream failed to decode or encode, or decoded to the wrong byte length.
+    #[error("strand set zstd payload: {0}")]
+    Decompress(String),
     /// The file ends before something its own header or directory named.
     #[error("truncated strand set: {needed} bytes are named and the file is {found}")]
     Truncated {
-        /// The end of the furthest thing the header or the directory named.
+        /// Furthest byte offset claimed by the header or directory.
         needed: usize,
-        /// The length of the file.
+        /// Actual file byte length.
         found: usize,
     },
     /// More layers than [`MAX_LAYERS`], or none at all.
     #[error("strand set holds {found} layers, and a file holds 1..={MAX_LAYERS}")]
     Layers {
-        /// How many the header claims.
+        /// Layer count declared in the header.
         found: usize,
     },
     /// A layer name that is empty, too long, or not UTF-8.
     #[error("layer {index}: {reason}")]
     Name {
-        /// Which layer, in directory order.
+        /// Layer index in directory order.
         index: usize,
-        /// What is wrong with it.
+        /// Reason the name was rejected.
         reason: String,
     },
-    /// A shape constant outside what a layer may declare.
+    /// A shape constant or quantization range outside what a layer may declare.
     #[error("layer {layer:?}: {reason}")]
     Shape {
-        /// The layer that carries it.
+        /// Layer name.
         layer: String,
-        /// What is wrong with it.
+        /// Reason the shape was rejected.
         reason: String,
     },
     /// A strand carrying a value no scatter produces.
-    ///
-    /// The three that matter, and the module docs say why these three: a
-    /// non-finite number takes a whole chunk out of the frustum test, a rank
-    /// outside `0..=1` breaks the prefix a level of detail cuts on, and a
-    /// negative size turns a curve inside out.
     #[error("layer {layer:?}, strand {strand}: {reason}")]
     Strand {
-        /// The layer it is in.
+        /// Layer name.
         layer: String,
-        /// Which strand of that layer, in rank order.
+        /// Strand index in rank order.
         strand: usize,
-        /// What is wrong with it.
+        /// Reason the strand was rejected.
         reason: String,
     },
-    /// The directory's own numbers do not add up.
+    /// The directory's offsets or counts do not match the header.
     #[error("strand set directory: {0}")]
     Directory(String),
 }
 
-/// What one layer of a file claims about itself.
-///
-/// Everything [`read()`] would answer except the strands, which is exactly what a
-/// preflight can afford to look at.
+/// Header + directory summary of one layer without decoding its strands.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StrandLayerInfo {
-    /// The layer's name, as the graph declared it.
+    /// Layer name as declared by the material graph.
     pub layer: String,
-    /// How many strands it holds.
+    /// Number of strands in this layer.
     pub strands: u32,
-    /// The lattice they were scattered on, per axis.
+    /// Scatter lattice dimensions `[u, v]`.
     pub count: [u32; 2],
-    /// The shape constants its layer declared.
+    /// Layer-wide profile and curve constants.
     pub shape: StrandShape,
 }
 
-/// What a baked strand set's header and directory say about it.
-///
-/// The file's own claims, checked against the file's length and nothing else.
+/// Header + directory summary of a `.strands` v2 file.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StrandFileInfo {
-    /// The format version it declares, which [`inspect`] has already held to
-    /// [`VERSION`].
+    /// Format version (`2`).
     pub version: u32,
-    /// How its payload is stored.
+    /// Payload storage scheme (`Stored` or `Zstd`).
     pub compression: Compression,
-    /// One entry per layer, in the order the file holds them.
+    /// Layers in directory order.
     pub layers: Vec<StrandLayerInfo>,
 }
 
 impl StrandFileInfo {
-    /// How many strands the whole file holds.
+    /// Total strand count across all layers.
+    #[must_use]
     pub fn strands(&self) -> u64 {
         self.layers
             .iter()
@@ -280,25 +198,408 @@ impl StrandFileInfo {
             .sum()
     }
 
-    /// Whether the file holds a layer of this name.
+    /// Whether the file holds a layer named `layer`.
+    #[must_use]
     pub fn holds(&self, layer: &str) -> bool {
         self.layers.iter().any(|entry| entry.layer == layer)
     }
 }
 
-/// Write every layer of one definition as one file.
-///
-/// The sets are written in the order they are handed over, which is the order a
-/// definition names its layers in: a file is a picture of one definition's
-/// strand settings, and keeping the order means a reader hands them back in it.
+/// Per-layer scalar quantization endpoints stored in each directory entry (`24 × f32 = 96 B`).
+#[derive(Clone, Copy, Debug)]
+struct LayerBounds {
+    root_u: [f32; 2],
+    root_v: [f32; 2],
+    rank: [f32; 2],
+    phase: [f32; 2],
+    length: [f32; 2],
+    width: [f32; 2],
+    lean: [f32; 2],
+    bend: [f32; 2],
+    facing: [f32; 2],
+    roughness: [f32; 2],
+    max_color: f32,
+    max_height_offset: f32,
+    max_clump_distance: f32,
+    max_clump_pull: f32,
+}
+
+impl LayerBounds {
+    fn of(strands: &[Strand]) -> Self {
+        if strands.is_empty() {
+            return Self {
+                root_u: [0.0, 0.0],
+                root_v: [0.0, 0.0],
+                rank: [0.0, 0.0],
+                phase: [0.0, 0.0],
+                length: [0.0, 0.0],
+                width: [0.0, 0.0],
+                lean: [0.0, 0.0],
+                bend: [0.0, 0.0],
+                facing: [0.0, 0.0],
+                roughness: [0.0, 0.0],
+                max_color: 0.0,
+                max_height_offset: 0.0,
+                max_clump_distance: 0.0,
+                max_clump_pull: 0.0,
+            };
+        }
+        let range = |f: fn(&Strand) -> f32| -> [f32; 2] {
+            let mut lo = f32::INFINITY;
+            let mut hi = f32::NEG_INFINITY;
+            for s in strands {
+                let v = f(s);
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+            [lo, hi]
+        };
+        let mut max_color = 0.0_f32;
+        let mut max_height_offset = 0.0_f32;
+        let mut max_clump_distance = 0.0_f32;
+        let mut max_clump_pull = 0.0_f32;
+        for s in strands {
+            for c in s.root_color.into_iter().chain(s.tip_color) {
+                max_color = max_color.max(c.max(0.0));
+            }
+            max_height_offset = max_height_offset.max(s.height_offset.max(0.0));
+            max_clump_distance = max_clump_distance.max(s.clump_distance.max(0.0));
+            max_clump_pull = max_clump_pull
+                .max(s.clump_pull[0].abs())
+                .max(s.clump_pull[1].abs());
+        }
+        Self {
+            root_u: range(|s| s.root[0]),
+            root_v: range(|s| s.root[1]),
+            rank: range(|s| s.rank),
+            phase: range(|s| s.phase),
+            length: range(|s| s.length),
+            width: range(|s| s.width),
+            lean: range(|s| s.lean),
+            bend: range(|s| s.bend),
+            facing: range(|s| s.facing),
+            roughness: range(|s| s.roughness),
+            max_color,
+            max_height_offset,
+            max_clump_distance,
+            max_clump_pull,
+        }
+    }
+
+    fn write_to(&self, writer: &mut Writer<'_>) {
+        for pair in [
+            self.root_u,
+            self.root_v,
+            self.rank,
+            self.phase,
+            self.length,
+            self.width,
+            self.lean,
+            self.bend,
+            self.facing,
+            self.roughness,
+        ] {
+            writer.f32(pair[0]);
+            writer.f32(pair[1]);
+        }
+        writer.f32(self.max_color);
+        writer.f32(self.max_height_offset);
+        writer.f32(self.max_clump_distance);
+        writer.f32(self.max_clump_pull);
+    }
+
+    fn read_from(reader: &mut Reader<'_>, layer: &str) -> Result<Self, StrandFileError> {
+        let mut pair = || [reader.f32(), reader.f32()];
+        let bounds = Self {
+            root_u: pair(),
+            root_v: pair(),
+            rank: pair(),
+            phase: pair(),
+            length: pair(),
+            width: pair(),
+            lean: pair(),
+            bend: pair(),
+            facing: pair(),
+            roughness: pair(),
+            max_color: reader.f32(),
+            max_height_offset: reader.f32(),
+            max_clump_distance: reader.f32(),
+            max_clump_pull: reader.f32(),
+        };
+        let bad = |reason: String| {
+            Err(StrandFileError::Shape {
+                layer: layer.to_owned(),
+                reason,
+            })
+        };
+        for (name, [lo, hi]) in [
+            ("root_u", bounds.root_u),
+            ("root_v", bounds.root_v),
+            ("rank", bounds.rank),
+            ("phase", bounds.phase),
+            ("length", bounds.length),
+            ("width", bounds.width),
+            ("lean", bounds.lean),
+            ("bend", bounds.bend),
+            ("facing", bounds.facing),
+            ("roughness", bounds.roughness),
+        ] {
+            if !lo.is_finite() || !hi.is_finite() || lo > hi {
+                return bad(format!(
+                    "invalid quantization bounds [{lo}, {hi}] for {name}"
+                ));
+            }
+        }
+        for (name, hi) in [
+            ("max_color", bounds.max_color),
+            ("max_height_offset", bounds.max_height_offset),
+            ("max_clump_distance", bounds.max_clump_distance),
+            ("max_clump_pull", bounds.max_clump_pull),
+        ] {
+            if !hi.is_finite() || hi < 0.0 {
+                return bad(format!("invalid quantization bound {hi} for {name}"));
+            }
+        }
+        if bounds.rank[0] < 0.0 || bounds.rank[1] > 1.0 {
+            return bad(format!(
+                "rank bounds [{}, {}] outside 0..=1",
+                bounds.rank[0], bounds.rank[1]
+            ));
+        }
+        if bounds.length[0] < 0.0 || bounds.width[0] < 0.0 {
+            return bad("negative length or width bound".to_owned());
+        }
+        Ok(bounds)
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "clamped normalized scalar mapped onto integer quantization lattice 0..=q_max"
+)]
+#[inline]
+fn quant_range(v: f32, q_max: u32, lo: f32, hi: f32) -> u32 {
+    let span = hi - lo;
+    if span <= 0.0 {
+        return 0;
+    }
+    let t = ((v - lo) / span).clamp(0.0, 1.0);
+    (t * (q_max as f32)).round() as u32
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "q_max <= 65535 fits losslessly in f32 mantissa"
+)]
+#[inline]
+fn dequant_range(q: u32, q_max: u32, lo: f32, hi: f32) -> f32 {
+    if q == 0 || (hi - lo).abs() <= f32::EPSILON {
+        lo
+    } else if q >= q_max {
+        hi
+    } else {
+        lo + (q as f32 / q_max as f32) * (hi - lo)
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "perceptual sqrt RGB565 channel codes clamped to 5/6-bit integer ranges"
+)]
+#[inline]
+fn pack_rgb565(rgb: [f32; 3], max_color: f32) -> u16 {
+    if max_color <= 0.0 {
+        return 0;
+    }
+    let enc = |c: f32, q_max: u16| -> u16 {
+        if c <= 0.0 {
+            0
+        } else if c >= max_color {
+            q_max
+        } else {
+            let s = (c / max_color).clamp(0.0, 1.0).sqrt();
+            (s * f32::from(q_max)).round() as u16
+        }
+    };
+    let r = enc(rgb[0], 31);
+    let g = enc(rgb[1], 63);
+    let b = enc(rgb[2], 31);
+    (r << 11) | (g << 5) | b
+}
+
+#[inline]
+fn unpack_rgb565(packed: u16, max_color: f32) -> [f32; 3] {
+    if packed == 0 || max_color <= 0.0 {
+        return [0.0; 3];
+    }
+    let dec = |q: u16, q_max: u16| -> f32 {
+        if q == 0 {
+            0.0
+        } else if q >= q_max {
+            max_color
+        } else {
+            let s = f32::from(q) / f32::from(q_max);
+            s * s * max_color
+        }
+    };
+    [
+        dec((packed >> 11) & 31, 31),
+        dec((packed >> 5) & 63, 63),
+        dec(packed & 31, 31),
+    ]
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "angle mapped into 1..=255 or 0 for upright"
+)]
+#[inline]
+fn pack_direction(dir: [f32; 2]) -> u8 {
+    let len2 = dir[0] * dir[0] + dir[1] * dir[1];
+    if len2 < 0.25 {
+        return 0;
+    }
+    let angle = dir[1].atan2(dir[0]).rem_euclid(std::f32::consts::TAU);
+    let step = ((angle / std::f32::consts::TAU) * 255.0).round() as u32 % 255;
+    (step + 1) as u8
+}
+
+#[inline]
+fn unpack_direction(code: u8) -> [f32; 2] {
+    if code == 0 {
+        return [0.0, 0.0];
+    }
+    let angle = (f32::from(code - 1) / 255.0) * std::f32::consts::TAU;
+    let (s, c) = angle.sin_cos();
+    [c, s]
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "clump_id in (0, 1] mapped to 1..=65535"
+)]
+#[inline]
+fn pack_clump_id(id: f32) -> u16 {
+    if id <= 0.0 {
+        0
+    } else {
+        ((id.clamp(0.0, 1.0) * 65535.0).round() as u16).max(1)
+    }
+}
+
+#[inline]
+fn unpack_clump_id(q: u16) -> f32 {
+    if q == 0 { 0.0 } else { f32::from(q) / 65535.0 }
+}
+
+#[inline]
+fn pack_sym5(v: f32, max_abs: f32) -> u64 {
+    if max_abs <= 0.0 {
+        return 15;
+    }
+    u64::from(quant_range(v, 30, -max_abs, max_abs))
+}
+
+#[inline]
+fn unpack_sym5(q: u64, max_abs: f32) -> f32 {
+    if max_abs <= 0.0 || q == 15 {
+        0.0
+    } else {
+        dequant_range(u32::try_from(q).unwrap_or(15), 30, -max_abs, max_abs)
+    }
+}
+
+#[inline]
+fn pack_attrs(strand: &Strand, b: &LayerBounds) -> u64 {
+    let length_q = u64::from(quant_range(strand.length, 255, b.length[0], b.length[1]));
+    let wid_q = u64::from(quant_range(strand.width, 63, b.width[0], b.width[1]));
+    let dir_q = u64::from(pack_direction(strand.direction));
+    let lean_q = u64::from(quant_range(strand.lean, 31, b.lean[0], b.lean[1]));
+    let bend_q = u64::from(quant_range(strand.bend, 31, b.bend[0], b.bend[1]));
+    let face_q = u64::from(quant_range(strand.facing, 31, b.facing[0], b.facing[1]));
+    let phase_q = u64::from(quant_range(strand.phase, 31, b.phase[0], b.phase[1]));
+    let rough_q = u64::from(quant_range(
+        strand.roughness,
+        15,
+        b.roughness[0],
+        b.roughness[1],
+    ));
+    let hoff_q = u64::from(quant_range(
+        strand.height_offset,
+        15,
+        0.0,
+        b.max_height_offset,
+    ));
+    let cdist_q = u64::from(quant_range(
+        strand.clump_distance,
+        15,
+        0.0,
+        b.max_clump_distance,
+    ));
+    let pull_u = pack_sym5(strand.clump_pull[0], b.max_clump_pull);
+    let pull_v = pack_sym5(strand.clump_pull[1], b.max_clump_pull);
+
+    length_q
+        | (wid_q << 8)
+        | (dir_q << 14)
+        | (lean_q << 22)
+        | (bend_q << 27)
+        | (face_q << 32)
+        | (phase_q << 37)
+        | (rough_q << 42)
+        | (hoff_q << 46)
+        | (cdist_q << 50)
+        | (pull_u << 54)
+        | (pull_v << 59)
+}
+
+#[inline]
+fn unpack_attrs(word: u64, strand: &mut Strand, b: &LayerBounds) {
+    let length_q = (word & 0xFF) as u32;
+    let wid_q = ((word >> 8) & 0x3F) as u32;
+    let dir_q = ((word >> 14) & 0xFF) as u8;
+    let lean_q = ((word >> 22) & 0x1F) as u32;
+    let bend_q = ((word >> 27) & 0x1F) as u32;
+    let face_q = ((word >> 32) & 0x1F) as u32;
+    let phase_q = ((word >> 37) & 0x1F) as u32;
+    let rough_q = ((word >> 42) & 0x0F) as u32;
+    let hoff_q = ((word >> 46) & 0x0F) as u32;
+    let cdist_q = ((word >> 50) & 0x0F) as u32;
+    let pull_u = (word >> 54) & 0x1F;
+    let pull_v = (word >> 59) & 0x1F;
+
+    strand.length = dequant_range(length_q, 255, b.length[0], b.length[1]);
+    strand.width = dequant_range(wid_q, 63, b.width[0], b.width[1]);
+    strand.direction = unpack_direction(dir_q);
+    strand.lean = dequant_range(lean_q, 31, b.lean[0], b.lean[1]);
+    strand.bend = dequant_range(bend_q, 31, b.bend[0], b.bend[1]);
+    strand.facing = dequant_range(face_q, 31, b.facing[0], b.facing[1]);
+    strand.phase = dequant_range(phase_q, 31, b.phase[0], b.phase[1]);
+    strand.roughness = dequant_range(rough_q, 15, b.roughness[0], b.roughness[1]);
+    strand.height_offset = dequant_range(hoff_q, 15, 0.0, b.max_height_offset);
+    strand.clump_distance = dequant_range(cdist_q, 15, 0.0, b.max_clump_distance);
+    strand.clump_pull = [
+        unpack_sym5(pull_u, b.max_clump_pull),
+        unpack_sym5(pull_v, b.max_clump_pull),
+    ];
+}
+
+/// Write every layer of one definition as a `.strands` v2 container (`Compression::Stored`,
+/// 20 bytes per strand).
 ///
 /// # Errors
 ///
-/// If a set carries something [`read()`] would refuse — a non-finite field, a
-/// rank outside `0..=1`, a negative size, a shape constant outside its range, a
-/// name that is empty or too long — or if there are no sets at all or more than
-/// [`MAX_LAYERS`]. The writer refuses exactly what the reader refuses, which is
-/// what makes the round trip total in both directions rather than only one.
+/// Returns [`StrandFileError`] if `sets` is empty or exceeds [`MAX_LAYERS`], or if any
+/// layer name, shape constant, or strand field fails validation.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "quantized u16 codes are bounded to 0..=65535"
+)]
 pub fn write(sets: &[StrandSet]) -> Result<Vec<u8>, StrandFileError> {
     if sets.is_empty() || sets.len() > MAX_LAYERS {
         return Err(StrandFileError::Layers { found: sets.len() });
@@ -307,10 +608,6 @@ pub fn write(sets: &[StrandSet]) -> Result<Vec<u8>, StrandFileError> {
         check_set(set)?;
     }
 
-    // The layout, front to back: header, directory, names, payload. Every
-    // offset is computed here and written once, so a reader checking them
-    // against the file's length is checking arithmetic this function did
-    // rather than a claim it took on trust.
     let directory_at = HEADER_BYTES;
     let names_at = directory_at + sets.len() * ENTRY_BYTES;
     let mut names = Vec::new();
@@ -320,30 +617,30 @@ pub fn write(sets: &[StrandSet]) -> Result<Vec<u8>, StrandFileError> {
         names.extend_from_slice(set.layer().as_bytes());
         name_spans.push((at, set.layer().len()));
     }
-    // The payload begins on a sixteen-byte boundary, which is the alignment a
-    // reader would want if it ever mapped the file instead of copying it. The
-    // padding is at most fifteen bytes over a file that is megabytes.
     let payload_at = (names_at + names.len()).next_multiple_of(16);
 
-    let mut payload_spans = Vec::with_capacity(sets.len());
-    let mut cursor = payload_at;
+    let mut layer_bounds = Vec::with_capacity(sets.len());
+    let mut uncompressed_offsets = Vec::with_capacity(sets.len());
+    let mut uncompressed_bytes = 0_usize;
     for set in sets {
-        let bytes = set.len() * FLOATS_PER_STRAND * size_of::<f32>();
-        payload_spans.push(cursor);
-        cursor += bytes;
+        layer_bounds.push(LayerBounds::of(set.strands()));
+        uncompressed_offsets.push(uncompressed_bytes);
+        uncompressed_bytes += set.len() * BYTES_PER_STRAND;
     }
-    let payload_bytes = cursor - payload_at;
 
-    let mut file = vec![0_u8; cursor];
+    let total_bytes = payload_at + uncompressed_bytes;
+    let mut file = vec![0_u8; total_bytes];
     file[..IDENTIFIER.len()].copy_from_slice(&IDENTIFIER);
     let mut header = Writer::new(&mut file[IDENTIFIER.len()..HEADER_BYTES]);
     header.u32(VERSION);
     header.u32(Compression::Stored.scheme());
     header.u32(count(sets.len()));
     header.u32(count(sets.iter().map(StrandSet::len).sum::<usize>()));
+    header.u32(0); // 8-byte alignment pad
     header.u64(directory_at as u64);
     header.u64(payload_at as u64);
-    header.u64(payload_bytes as u64);
+    header.u64(uncompressed_bytes as u64);
+    header.u64(uncompressed_bytes as u64);
 
     let mut directory = Writer::new(&mut file[directory_at..names_at]);
     for (index, set) in sets.iter().enumerate() {
@@ -358,72 +655,173 @@ pub fn write(sets: &[StrandSet]) -> Result<Vec<u8>, StrandFileError> {
         directory.f32(shape.taper);
         directory.f32(shape.root_occlusion);
         directory.f32(shape.midpoint);
-        directory.u64(payload_spans[index] as u64);
+        directory.u64(uncompressed_offsets[index] as u64);
+        layer_bounds[index].write_to(&mut directory);
     }
     file[names_at..names_at + names.len()].copy_from_slice(&names);
 
     for (index, set) in sets.iter().enumerate() {
-        let at = payload_spans[index];
-        let bytes = set.len() * FLOATS_PER_STRAND * size_of::<f32>();
-        let mut lanes = Writer::new(&mut file[at..at + bytes]);
-        // Field-major: one whole array per field, in the order `fields` names
-        // them, which is the order the reader walks. See the module docs.
-        for field in 0..FLOATS_PER_STRAND {
-            for strand in set.strands() {
-                lanes.f32(fields(strand)[field]);
-            }
+        let at = payload_at + uncompressed_offsets[index];
+        let span = set.len() * BYTES_PER_STRAND;
+        let b = &layer_bounds[index];
+        let mut lanes = Writer::new(&mut file[at..at + span]);
+        for s in set.strands() {
+            lanes.u16(quant_range(s.root[0], 65535, b.root_u[0], b.root_u[1]) as u16);
+        }
+        for s in set.strands() {
+            lanes.u16(quant_range(s.root[1], 65535, b.root_v[0], b.root_v[1]) as u16);
+        }
+        for s in set.strands() {
+            lanes.u16(quant_range(s.rank, 65535, b.rank[0], b.rank[1]) as u16);
+        }
+        for s in set.strands() {
+            lanes.u16(pack_clump_id(s.clump_id));
+        }
+        for s in set.strands() {
+            lanes.u16(pack_rgb565(s.root_color, b.max_color));
+        }
+        for s in set.strands() {
+            lanes.u16(pack_rgb565(s.tip_color, b.max_color));
+        }
+        for s in set.strands() {
+            lanes.u64(pack_attrs(s, b));
         }
     }
     Ok(file)
 }
 
-/// Read a baked strand set's header and directory, checking both against the
-/// file's own length.
-///
-/// What a startup preflight makes: it says what the file claims to hold and
-/// whether those claims fit inside the bytes, at the cost of the header and a
-/// few dozen bytes per layer rather than the cost of a quarter of a million
-/// strands. A file that passes here can still fail [`read()`], and only on the
-/// strands themselves.
+/// Zstandard-compress an already encoded `.strands` v2 container at `level`
+/// (`Compression::Zstd`), keeping its header and layer directory uncompressed so
+/// [`inspect()`] remains zero-decompression.
 ///
 /// # Errors
 ///
-/// If the bytes are not a baked strand set, are a version or a compression
-/// scheme this build does not read, or name anything outside themselves.
-pub fn inspect(bytes: &[u8]) -> Result<StrandFileInfo, StrandFileError> {
-    Ok(opened(bytes)?.0)
+/// Returns [`StrandFileError`] if `stored` is not a valid `.strands` v2 container or
+/// if Zstandard compression fails.
+#[cfg(feature = "zstd")]
+pub fn compress(stored: &[u8], level: i32) -> Result<Vec<u8>, StrandFileError> {
+    let parsed = opened(stored)?;
+    if parsed.info.compression == Compression::Zstd {
+        return Ok(stored.to_vec());
+    }
+    let raw_payload = &stored[parsed.payload_at..parsed.payload_end];
+    let compressed = zstd::bulk::compress(raw_payload, level)
+        .map_err(|err| StrandFileError::Decompress(err.to_string()))?;
+
+    let mut out = Vec::with_capacity(parsed.payload_at + compressed.len());
+    out.extend_from_slice(&stored[..parsed.payload_at]);
+    out.extend_from_slice(&compressed);
+    out[16..20].copy_from_slice(&Compression::Zstd.scheme().to_le_bytes());
+    out[48..56].copy_from_slice(&(compressed.len() as u64).to_le_bytes());
+    Ok(out)
 }
 
-/// Read every layer of a baked strand set.
-///
-/// The answer is in the file's own order, which is the order the definition
-/// that wrote it names its layers in.
+/// Write `sets` directly with Zstandard payload supercompression (`Compression::Zstd`).
 ///
 /// # Errors
 ///
-/// Everything [`inspect`] refuses, and then the strands: a non-finite field, a
-/// rank outside `0..=1`, or a negative length, width or sink.
+/// Returns [`StrandFileError`] if validation or Zstandard compression fails.
+#[cfg(feature = "zstd")]
+pub fn write_zstd(sets: &[StrandSet], level: i32) -> Result<Vec<u8>, StrandFileError> {
+    let stored = write(sets)?;
+    compress(&stored, level)
+}
+
+/// Read a baked strand set's header and directory without decoding or
+/// decompressing its strands.
+///
+/// # Errors
+///
+/// Returns [`StrandFileError`] if the identifier, version, compression scheme,
+/// or directory bounds are invalid.
+pub fn inspect(bytes: &[u8]) -> Result<StrandFileInfo, StrandFileError> {
+    Ok(opened(bytes)?.info)
+}
+
+/// Read every layer of a baked `.strands` v2 container (`Stored` or `Zstd`).
+///
+/// # Errors
+///
+/// Returns [`StrandFileError`] if the container header, directory, Zstandard
+/// stream, or decoded strand invariants fail validation.
 pub fn read(bytes: &[u8]) -> Result<Vec<StrandSet>, StrandFileError> {
-    let (info, spans) = opened(bytes)?;
-    let mut sets = Vec::with_capacity(info.layers.len());
-    for (entry, at) in info.layers.iter().zip(spans) {
-        let strands = entry.strands as usize;
-        let mut built = vec![Strand::default(); strands];
-        let mut lanes =
-            Reader::new(&bytes[at..at + strands * FLOATS_PER_STRAND * size_of::<f32>()]);
-        for field in 0..FLOATS_PER_STRAND {
-            for strand in &mut built {
-                *fields_mut(strand)[field] = lanes.f32();
+    let parsed = opened(bytes)?;
+    let raw_slice = &bytes[parsed.payload_at..parsed.payload_end];
+    let decompressed_buf: Vec<u8>;
+    let payload: &[u8] = match parsed.info.compression {
+        Compression::Stored => raw_slice,
+        Compression::Zstd => {
+            let mut decoder = ruzstd::decoding::StreamingDecoder::new(raw_slice)
+                .map_err(|err| StrandFileError::Decompress(err.to_string()))?;
+            let mut out = Vec::with_capacity(parsed.uncompressed_bytes);
+            decoder
+                .by_ref()
+                .take((parsed.uncompressed_bytes as u64).saturating_add(1))
+                .read_to_end(&mut out)
+                .map_err(|err| StrandFileError::Decompress(err.to_string()))?;
+            if out.len() != parsed.uncompressed_bytes {
+                return Err(StrandFileError::Decompress(format!(
+                    "expected {} uncompressed payload bytes, decoded {}",
+                    parsed.uncompressed_bytes,
+                    out.len()
+                )));
             }
+            decompressed_buf = out;
+            &decompressed_buf
+        }
+    };
+
+    let mut sets = Vec::with_capacity(parsed.info.layers.len());
+    for ((entry, at), bounds) in parsed
+        .info
+        .layers
+        .iter()
+        .zip(parsed.spans)
+        .zip(parsed.bounds)
+    {
+        let strands = entry.strands as usize;
+        let span = strands * BYTES_PER_STRAND;
+        let mut built = vec![Strand::default(); strands];
+        let mut lanes = Reader::new(&payload[at..at + span]);
+        for s in &mut built {
+            s.root[0] = dequant_range(
+                u32::from(lanes.u16()),
+                65535,
+                bounds.root_u[0],
+                bounds.root_u[1],
+            );
+        }
+        for s in &mut built {
+            s.root[1] = dequant_range(
+                u32::from(lanes.root_u16()),
+                65535,
+                bounds.root_v[0],
+                bounds.root_v[1],
+            );
+        }
+        for s in &mut built {
+            s.rank = dequant_range(
+                u32::from(lanes.u16()),
+                65535,
+                bounds.rank[0],
+                bounds.rank[1],
+            );
+        }
+        for s in &mut built {
+            s.clump_id = unpack_clump_id(lanes.u16());
+        }
+        for s in &mut built {
+            s.root_color = unpack_rgb565(lanes.u16(), bounds.max_color);
+        }
+        for s in &mut built {
+            s.tip_color = unpack_rgb565(lanes.u16(), bounds.max_color);
+        }
+        for s in &mut built {
+            unpack_attrs(lanes.u64(), s, &bounds);
         }
         for (index, strand) in built.iter().enumerate() {
             check_strand(strand, &entry.layer, index)?;
         }
-        // `new` sorts, and over a file written by `write` that is a no-op: the
-        // set that went in was in rank order and a stable sort over a sorted
-        // slice moves nothing. It is here because a *hand-edited* file must
-        // still answer a set a level of detail can cut, which is what
-        // `StrandSet::new` is the one place to guarantee.
         sets.push(StrandSet::new(
             entry.layer.clone(),
             built,
@@ -434,14 +832,20 @@ pub fn read(bytes: &[u8]) -> Result<Vec<StrandSet>, StrandFileError> {
     Ok(sets)
 }
 
-/// The header and directory, with each layer's payload offset beside it.
-///
-/// What [`inspect`] and [`read()`] share: the second half of the answer is the
-/// thing only `read` needs, so the checks are made once and in one order.
-fn opened(bytes: &[u8]) -> Result<(StrandFileInfo, Vec<usize>), StrandFileError> {
-    // The identifier on however many bytes there are, so that a file which is
-    // something else entirely is reported as not a strand set rather than as a
-    // short one.
+struct Opened {
+    info: StrandFileInfo,
+    payload_at: usize,
+    payload_end: usize,
+    uncompressed_bytes: usize,
+    spans: Vec<usize>,
+    bounds: Vec<LayerBounds>,
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "validates the header, directory entries, quantization bounds, and payload spans in one sequential pass"
+)]
+fn opened(bytes: &[u8]) -> Result<Opened, StrandFileError> {
     let head = IDENTIFIER.len().min(bytes.len());
     if bytes[..head] != IDENTIFIER[..head] {
         return Err(StrandFileError::Identifier);
@@ -458,19 +862,45 @@ fn opened(bytes: &[u8]) -> Result<(StrandFileInfo, Vec<usize>), StrandFileError>
     };
     let layers = header.u32() as usize;
     let declared_strands = u64::from(header.u32());
+    let _reserved = header.u32();
     let directory_at = offset(header.u64());
     let payload_at = offset(header.u64());
     let payload_bytes = offset(header.u64());
+    let uncompressed_bytes = offset(header.u64());
+
     if layers == 0 || layers > MAX_LAYERS {
         return Err(StrandFileError::Layers { found: layers });
     }
+    if declared_strands > MAX_TOTAL_STRANDS {
+        return Err(StrandFileError::Directory(format!(
+            "header declares {declared_strands} strands, exceeding safety limit {MAX_TOTAL_STRANDS}"
+        )));
+    }
     let directory_end = directory_at.saturating_add(layers * ENTRY_BYTES);
     fits(directory_end, bytes.len())?;
+    if payload_at < directory_end {
+        return Err(StrandFileError::Directory(format!(
+            "payload offset {payload_at} overlaps header/directory ending at {directory_end}"
+        )));
+    }
     let payload_end = payload_at.saturating_add(payload_bytes);
     fits(payload_end, bytes.len())?;
 
+    let expected_uncompressed = offset(declared_strands.saturating_mul(BYTES_PER_STRAND as u64));
+    if uncompressed_bytes != expected_uncompressed {
+        return Err(StrandFileError::Directory(format!(
+            "header declares {uncompressed_bytes} uncompressed bytes, expected {expected_uncompressed}"
+        )));
+    }
+    if compression == Compression::Stored && payload_bytes != uncompressed_bytes {
+        return Err(StrandFileError::Directory(format!(
+            "stored payload claims {payload_bytes} bytes on disk for {uncompressed_bytes} uncompressed bytes"
+        )));
+    }
+
     let mut entries = Vec::with_capacity(layers);
     let mut spans = Vec::with_capacity(layers);
+    let mut bounds_list = Vec::with_capacity(layers);
     let mut total = 0_u64;
     let mut directory = Reader::new(&bytes[directory_at..directory_end]);
     for index in 0..layers {
@@ -487,6 +917,11 @@ fn opened(bytes: &[u8]) -> Result<(StrandFileInfo, Vec<usize>), StrandFileError>
 
         let name_end = name_at.saturating_add(name_bytes);
         fits(name_end, bytes.len())?;
+        if name_at < directory_end || name_end > payload_at {
+            return Err(StrandFileError::Directory(format!(
+                "layer {index} name bytes {name_at}..{name_end} fall outside name block {directory_end}..{payload_at}"
+            )));
+        }
         if name_bytes == 0 || name_bytes > MAX_NAME_BYTES {
             return Err(StrandFileError::Name {
                 index,
@@ -499,6 +934,8 @@ fn opened(bytes: &[u8]) -> Result<(StrandFileInfo, Vec<usize>), StrandFileError>
                 reason: format!("a layer name is UTF-8: {error}"),
             })?
             .to_owned();
+
+        let bounds = LayerBounds::read_from(&mut directory, &layer)?;
 
         let Some(profile) = profile_of(profile) else {
             return Err(StrandFileError::Shape {
@@ -515,19 +952,16 @@ fn opened(bytes: &[u8]) -> Result<(StrandFileInfo, Vec<usize>), StrandFileError>
         };
         check_shape(&layer, count, shape)?;
 
-        // Where this layer's floats are, held against the payload the header
-        // declared rather than only against the file: a directory entry
-        // pointing at the *name block* would otherwise read names as strands.
-        let span = (strands as usize).saturating_mul(FLOATS_PER_STRAND * size_of::<f32>());
+        let span = (strands as usize).saturating_mul(BYTES_PER_STRAND);
         let end = at.saturating_add(span);
-        if at < payload_at || end > payload_end {
+        if end > uncompressed_bytes {
             return Err(StrandFileError::Directory(format!(
-                "layer {layer:?} claims bytes {at}..{end}, which is not inside the \
-                 {payload_at}..{payload_end} the header declared for strands"
+                "layer {layer:?} claims uncompressed bytes {at}..{end}, outside 0..{uncompressed_bytes}"
             )));
         }
         total += u64::from(strands);
         spans.push(at);
+        bounds_list.push(bounds);
         entries.push(StrandLayerInfo {
             layer,
             strands,
@@ -540,17 +974,20 @@ fn opened(bytes: &[u8]) -> Result<(StrandFileInfo, Vec<usize>), StrandFileError>
             "the header declares {declared_strands} strands and the layers come to {total}"
         )));
     }
-    Ok((
-        StrandFileInfo {
+    Ok(Opened {
+        info: StrandFileInfo {
             version,
             compression,
             layers: entries,
         },
+        payload_at,
+        payload_end,
+        uncompressed_bytes,
         spans,
-    ))
+        bounds: bounds_list,
+    })
 }
 
-/// Whether a file that named `needed` bytes is long enough to hold them.
 fn fits(needed: usize, found: usize) -> Result<(), StrandFileError> {
     if needed > found {
         return Err(StrandFileError::Truncated { needed, found });
@@ -558,11 +995,6 @@ fn fits(needed: usize, found: usize) -> Result<(), StrandFileError> {
     Ok(())
 }
 
-/// One set held to everything [`read()`] would hold it to.
-///
-/// The writer's half of the symmetry: it refuses what the reader refuses, so a
-/// file this crate wrote always reads back and a set this crate read always
-/// writes back.
 fn check_set(set: &StrandSet) -> Result<(), StrandFileError> {
     let layer = set.layer();
     if layer.is_empty() || layer.len() > MAX_NAME_BYTES {
@@ -581,8 +1013,6 @@ fn check_set(set: &StrandSet) -> Result<(), StrandFileError> {
     Ok(())
 }
 
-/// One layer's shape constants and lattice, held to the ranges a graph is held
-/// to when it declares them.
 fn check_shape(layer: &str, count: [u32; 2], shape: StrandShape) -> Result<(), StrandFileError> {
     let refuse = |reason: String| {
         Err(StrandFileError::Shape {
@@ -616,8 +1046,6 @@ fn check_shape(layer: &str, count: [u32; 2], shape: StrandShape) -> Result<(), S
     Ok(())
 }
 
-/// One strand, held to the three things whose failure is not a bad blade but a
-/// broken chunk. The module docs say where the line is and why.
 fn check_strand(strand: &Strand, layer: &str, index: usize) -> Result<(), StrandFileError> {
     let refuse = |reason: String| {
         Err(StrandFileError::Strand {
@@ -629,9 +1057,7 @@ fn check_strand(strand: &Strand, layer: &str, index: usize) -> Result<(), Strand
     for (field, value) in fields(strand).into_iter().enumerate() {
         if !value.is_finite() {
             return refuse(format!(
-                "field {field} is {value}; a strand with a non-finite number in it is not a bad \
-                 blade, it is a chunk with no coordinates, which fails its frustum test and takes \
-                 every blade around it out of the frame"
+                "field {field} is {value}; a strand with a non-finite number in it breaks bounds"
             ));
         }
     }
@@ -656,12 +1082,6 @@ fn check_strand(strand: &Strand, layer: &str, index: usize) -> Result<(), Strand
     Ok(())
 }
 
-/// One strand as the floats the payload holds, in the order it holds them.
-///
-/// The order is the declaration order of [`Strand`], which is what makes the
-/// pairing with [`fields_mut`] readable: the two are the same list written
-/// twice, and a field added to one without the other is a compile error at the
-/// array's length rather than a lawn read back shifted by one.
 fn fields(strand: &Strand) -> [f32; FLOATS_PER_STRAND] {
     [
         strand.root[0],
@@ -690,41 +1110,6 @@ fn fields(strand: &Strand) -> [f32; FLOATS_PER_STRAND] {
     ]
 }
 
-/// The same list, as the places a read writes into.
-fn fields_mut(strand: &mut Strand) -> [&mut f32; FLOATS_PER_STRAND] {
-    let [root_u, root_v] = &mut strand.root;
-    let [direction_u, direction_v] = &mut strand.direction;
-    let [root_r, root_g, root_b] = &mut strand.root_color;
-    let [tip_r, tip_g, tip_b] = &mut strand.tip_color;
-    let [pull_u, pull_v] = &mut strand.clump_pull;
-    [
-        root_u,
-        root_v,
-        &mut strand.rank,
-        &mut strand.phase,
-        &mut strand.length,
-        &mut strand.width,
-        direction_u,
-        direction_v,
-        &mut strand.lean,
-        &mut strand.bend,
-        root_r,
-        root_g,
-        root_b,
-        tip_r,
-        tip_g,
-        tip_b,
-        &mut strand.roughness,
-        &mut strand.facing,
-        &mut strand.height_offset,
-        &mut strand.clump_id,
-        &mut strand.clump_distance,
-        pull_u,
-        pull_v,
-    ]
-}
-
-/// The number a profile is stored as.
 const fn profile_code(profile: StrandProfile) -> u32 {
     match profile {
         StrandProfile::Blade => 0,
@@ -732,8 +1117,6 @@ const fn profile_code(profile: StrandProfile) -> u32 {
     }
 }
 
-/// The profile a number names, or nothing for a number this crate does not
-/// write.
 const fn profile_of(code: u32) -> Option<StrandProfile> {
     match code {
         0 => Some(StrandProfile::Blade),
@@ -742,34 +1125,14 @@ const fn profile_of(code: u32) -> Option<StrandProfile> {
     }
 }
 
-/// A count this module computed, as the `u32` a header field holds.
-///
-/// Saturating is unreachable and deliberate all the same: every caller passes a
-/// layer count bounded by [`MAX_LAYERS`], a name length bounded by
-/// [`MAX_NAME_BYTES`], or a strand count bounded by the lattice a scatter runs
-/// over.
 fn count(value: usize) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
 }
 
-/// A `u64` offset or length a file declared, as the `usize` a slice is indexed
-/// by.
-///
-/// Saturating rather than failing, exactly as the KTX2 reader does it: on a
-/// 64-bit target the conversion is the identity, and on a 32-bit one a file
-/// claiming an offset past four gigabytes is a file whose bounds check is about
-/// to fail anyway, which is where it should be reported rather than here.
 fn offset(value: u64) -> usize {
     usize::try_from(value).unwrap_or(usize::MAX)
 }
 
-/// Little-endian fields into a slice that is already the right size.
-///
-/// The KTX2 writer's own helper, because the two files are laid out the same
-/// way: every length is computed before a byte is written, so a writer that ran
-/// past its slice would be this module having miscounted, and the index panics
-/// on that rather than truncating a header into something a reader would take
-/// for a different file.
 struct Writer<'a> {
     bytes: &'a mut [u8],
     at: usize,
@@ -778,6 +1141,11 @@ struct Writer<'a> {
 impl<'a> Writer<'a> {
     fn new(bytes: &'a mut [u8]) -> Self {
         Self { bytes, at: 0 }
+    }
+
+    fn u16(&mut self, value: u16) {
+        self.bytes[self.at..self.at + 2].copy_from_slice(&value.to_le_bytes());
+        self.at += 2;
     }
 
     fn u32(&mut self, value: u32) {
@@ -795,7 +1163,6 @@ impl<'a> Writer<'a> {
     }
 }
 
-/// The same fields back out, over a slice whose length was checked first.
 struct Reader<'a> {
     bytes: &'a [u8],
     at: usize,
@@ -804,6 +1171,17 @@ struct Reader<'a> {
 impl<'a> Reader<'a> {
     fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, at: 0 }
+    }
+
+    fn u16(&mut self) -> u16 {
+        let mut word = [0_u8; 2];
+        word.copy_from_slice(&self.bytes[self.at..self.at + 2]);
+        self.at += 2;
+        u16::from_le_bytes(word)
+    }
+
+    fn root_u16(&mut self) -> u16 {
+        self.u16()
     }
 
     fn u32(&mut self) -> u32 {
@@ -831,17 +1209,8 @@ mod tests {
         clippy::unwrap_used,
         reason = "fixtures built in the test, where a failure is the test failing"
     )]
-    #![allow(
-        clippy::float_cmp,
-        reason = "the whole claim of this format is that a float goes in and the \
-                  same bits come out; a tolerance here would pass a writer that \
-                  had quietly started rounding"
-    )]
     use super::*;
 
-    /// A set of `count` strands whose every field is a different number, so
-    /// that a field written into the wrong lane is a difference rather than a
-    /// coincidence.
     fn set(layer: &str, strands: u32, profile: StrandProfile) -> StrandSet {
         let built = (0..strands)
             .map(|index| {
@@ -881,21 +1250,64 @@ mod tests {
     }
 
     #[test]
-    fn a_set_written_and_read_back_is_the_set_that_went_in() {
-        // The claim the whole file exists for, and the one the parity test in
-        // `ashlar-material` leans on: bit for bit, field for field, layer for
-        // layer, in order.
+    fn quantized_v2_round_trips_within_tolerance_and_is_idempotent_at_20_bytes_per_strand() {
         let sets = vec![
             set("blades", 500, StrandProfile::Blade),
             set("fibres", 1_200, StrandProfile::Fibre),
             set("stragglers", 7, StrandProfile::Blade),
         ];
         let bytes = write(&sets).unwrap();
-        assert_eq!(read(&bytes).unwrap(), sets);
-        // And writing what was read is the same file, which is the other half
-        // of the round trip: a reader that dropped a field would still pass the
-        // line above if the writer dropped it too.
-        assert_eq!(write(&read(&bytes).unwrap()).unwrap(), bytes);
+        let total_strands = 500 + 1_200 + 7;
+        // 20 B/strand + small header/directory (< 600 B), vs 92 * 1707 = 157,044 B in v1!
+        assert!(bytes.len() < total_strands * BYTES_PER_STRAND + 1_024);
+
+        let decoded = read(&bytes).unwrap();
+        assert_eq!(decoded.len(), sets.len());
+        for (got_set, orig_set) in decoded.iter().zip(&sets) {
+            assert_eq!(got_set.layer(), orig_set.layer());
+            assert_eq!(got_set.count(), orig_set.count());
+            assert_eq!(got_set.shape(), orig_set.shape());
+            assert_eq!(got_set.len(), orig_set.len());
+            for (g, o) in got_set.strands().iter().zip(orig_set.strands()) {
+                assert!((g.root[0] - o.root[0]).abs() < 2e-4);
+                assert!((g.root[1] - o.root[1]).abs() < 2e-4);
+                assert!((g.rank - o.rank).abs() < 2e-4);
+                assert!((g.length - o.length).abs() < 1e-3);
+                assert!((g.width - o.width).abs() < 2e-4);
+                assert!((g.lean - o.lean).abs() < 2e-2);
+                assert!((g.bend - o.bend).abs() < 2e-2);
+                assert!((g.facing - o.facing).abs() < 6e-2);
+                assert!((g.tip_color[1] - o.tip_color[1]).abs() < 2e-2);
+                assert!((g.clump_pull[0] - o.clump_pull[0]).abs() < 1e-3);
+            }
+        }
+
+        // Exact byte-for-byte idempotence on re-write of decoded quantized sets!
+        let reencoded = write(&decoded).unwrap();
+        assert_eq!(reencoded, bytes);
+        assert_eq!(read(&reencoded).unwrap(), decoded);
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn zstd_supercompressed_v2_round_trips_through_pure_rust_ruzstd() {
+        let sets = vec![
+            set("blades", 2_000, StrandProfile::Blade),
+            set("fibres", 1_500, StrandProfile::Fibre),
+        ];
+        let stored = write(&sets).unwrap();
+        let compressed = compress(&stored, 3).unwrap();
+        assert!(
+            compressed.len() < stored.len(),
+            "zstd should shrink columnar v2 payload ({} >= {})",
+            compressed.len(),
+            stored.len()
+        );
+        let info = inspect(&compressed).unwrap();
+        assert_eq!(info.version, VERSION);
+        assert_eq!(info.compression, Compression::Zstd);
+        assert_eq!(info.strands(), 3_500);
+        assert_eq!(read(&compressed).unwrap(), read(&stored).unwrap());
     }
 
     #[test]
@@ -920,9 +1332,6 @@ mod tests {
 
     #[test]
     fn an_empty_layer_is_a_layer_and_writes_a_file_with_no_strands_in_it() {
-        // A density field that kept nothing is a real answer — a patch of bare
-        // earth — and a file that refused it would make the content step fail
-        // on the one material that meant it.
         let empty = StrandSet::new(
             "blades".to_owned(),
             Vec::new(),
@@ -940,10 +1349,6 @@ mod tests {
             read(b"not a strand set at all"),
             Err(StrandFileError::Identifier)
         );
-        // The identifier alone, and nothing after it. An empty file answers the
-        // same way rather than `Identifier`, which is the KTX2 reader's own
-        // behaviour: nothing disagrees with the first zero bytes of anything,
-        // so what is wrong with an empty file is its length.
         for short in [&IDENTIFIER[..], &[][..]] {
             assert!(
                 matches!(read(short), Err(StrandFileError::Truncated { .. })),
@@ -955,15 +1360,12 @@ mod tests {
 
     #[test]
     fn a_version_this_build_does_not_read_is_refused_by_number() {
-        // The point of a version: a file from a future format says so and is
-        // named, rather than being read as this one and drawing wrong.
         let mut bytes = write(&[set("blades", 4, StrandProfile::Blade)]).unwrap();
         bytes[12..16].copy_from_slice(&(VERSION + 1).to_le_bytes());
         assert_eq!(
             read(&bytes),
             Err(StrandFileError::Version { found: VERSION + 1 })
         );
-        // And a compression scheme nothing here can inflate.
         let mut bytes = write(&[set("blades", 4, StrandProfile::Blade)]).unwrap();
         bytes[16..20].copy_from_slice(&2_u32.to_le_bytes());
         assert_eq!(read(&bytes), Err(StrandFileError::Compression(2)));
@@ -982,16 +1384,13 @@ mod tests {
 
     #[test]
     fn a_directory_pointing_outside_the_payload_is_refused() {
-        // The failure a bounds check on the file alone would miss: an offset
-        // that is inside the bytes but inside the *names* rather than the
-        // strands, which would read a layer name as a field of floats.
         let bytes = write(&[set("blades", 4, StrandProfile::Blade)]).unwrap();
         let mut broken = bytes.clone();
-        // The payload offset is the last `u64` of the single directory entry.
-        let at = HEADER_BYTES + ENTRY_BYTES - 8;
-        broken[at..at + 8].copy_from_slice(&0_u64.to_le_bytes());
+        // Uncompressed offset sits at byte 40..48 inside the directory entry.
+        let at = HEADER_BYTES + 40;
+        broken[at..at + 8].copy_from_slice(&999_999_u64.to_le_bytes());
         assert!(matches!(read(&broken), Err(StrandFileError::Directory(_))));
-        // And a strand count the payload cannot hold.
+
         let mut broken = bytes;
         broken[HEADER_BYTES + 8..HEADER_BYTES + 12].copy_from_slice(&9_999_u32.to_le_bytes());
         assert!(matches!(
@@ -1002,8 +1401,6 @@ mod tests {
 
     #[test]
     fn a_strand_a_scatter_could_not_have_produced_is_refused_at_its_own_index() {
-        // The three the module docs draw the line at, each through the writer,
-        // which refuses exactly what the reader does.
         let broken = |mutate: fn(&mut Strand)| {
             let mut strands = vec![Strand::default(); 3];
             mutate(&mut strands[1]);
@@ -1076,22 +1473,5 @@ mod tests {
             })
         );
         assert!(write(&many[..MAX_LAYERS]).is_ok());
-    }
-
-    #[test]
-    fn the_payload_is_field_major_so_one_field_is_one_run_of_bytes() {
-        // The layout claim, checked rather than asserted in prose: the first
-        // array of the payload is every strand's root `u` and nothing else.
-        let sets = vec![set("blades", 6, StrandProfile::Blade)];
-        let bytes = write(&sets).unwrap();
-        // The payload offset: the identifier, four `u32` and one `u64` in.
-        let at = offset(u64::from_le_bytes(
-            bytes[36..44].try_into().expect("the payload offset"),
-        ));
-        for (index, strand) in sets[0].strands().iter().enumerate() {
-            let word = at + index * 4;
-            let found = f32::from_le_bytes(bytes[word..word + 4].try_into().expect("a float"));
-            assert_eq!(found, strand.root[0], "strand {index}'s root u");
-        }
     }
 }

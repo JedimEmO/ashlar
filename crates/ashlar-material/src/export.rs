@@ -142,7 +142,16 @@ impl ExportedSet {
             files.push((format!("{}/{name}.ktx2", self.directory), bytes));
         }
         if let Some(bytes) = &self.strands {
-            files.push((format!("{}/set.strands", self.directory), bytes.clone()));
+            let strand_bytes = match supercompression {
+                Supercompression::None => bytes.clone(),
+                #[cfg(feature = "zstd")]
+                Supercompression::Zstd => strands::file::compress(bytes, ktx2::ZSTD_LEVEL)
+                    .map_err(|source| ExportError::StrandFile {
+                        key: self.key.clone(),
+                        source,
+                    })?,
+            };
+            files.push((format!("{}/set.strands", self.directory), strand_bytes));
         }
         Ok(files)
     }

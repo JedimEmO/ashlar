@@ -72,13 +72,21 @@
 //! `Assets<StandardMaterial>` and edits `base`. [`MaterialHandle`](crate::MaterialHandle)
 //! is the handle the building and prop paths hand back for either.
 
+use anyhow::{Context, Result};
 use bevy::{
-    asset::uuid::Uuid,
+    asset::{RenderAssetUsages, uuid::Uuid},
     camera::primitives::Aabb,
+    image::{
+        ImageAddressMode, ImageFilterMode, ImageLoaderSettings, ImageSampler,
+        ImageSamplerDescriptor,
+    },
     mesh::{Mesh3d, MeshTag},
     pbr::{ExtendedMaterial, MaterialExtension},
     prelude::*,
-    render::render_resource::{AsBindGroup, ShaderType},
+    render::render_resource::{
+        AsBindGroup, Extent3d, ShaderType, TextureDataOrder, TextureDimension, TextureFormat,
+        TextureViewDescriptor, TextureViewDimension,
+    },
     shader::{Shader, ShaderRef},
 };
 
@@ -106,8 +114,9 @@ pub struct AntiTilingUniform {
     /// lattice cells a repeat, and one where the normal map's green is in the
     /// bake's convention and is flipped to OpenGL's.
     pub lattice: Vec4,
-    /// The macro variation's wavelength in metres, its albedo strength and its
-    /// roughness strength; the fourth is unused.
+    /// The macro variation's wavelength in metres, its albedo strength, its
+    /// roughness strength, and the close-up parallax occlusion relief depth in
+    /// metres (`0.0` when no height map is bound).
     pub variation: Vec4,
     /// One for each of the base colour, normal and ORM maps that is bound, and
     /// one where the occlusion is the ORM map's red.
@@ -128,6 +137,58 @@ pub struct AntiTilingUniform {
     /// the foot (a warm brown is above one in red, under one in blue); one
     /// leans nothing. `w` is unused.
     pub warm: Vec4,
+    /// Vertex wind flow for organic foliage and swayable props (`xy` unit wind
+    /// direction, `z` amplitude in metres, `w` sway frequency in Hz). Vertices
+    /// whose 6-bit baked wind weight is zero are untouched.
+    pub wind: Vec4,
+    /// Geometry-aware [`SmartProfile`](ashlar::SmartProfile) dials:
+    /// `[edge_wear, cavity_grime, moss, rising_damp]`.
+    pub smart: Vec4,
+    /// Extra [`SmartProfile`](ashlar::SmartProfile), foliage and water dials:
+    /// `[tint_variation, micro_detail, foliage_translucency, water_wave_speed]`.
+    pub smart_extra: Vec4,
+    /// Virtual room cell for [`InteriorMapping`](ashlar::InteriorMapping):
+    /// `[width, height, depth, night_lit_fraction]`. `depth <= 0` disables it.
+    pub interior_room: Vec4,
+    /// Emitted luminaire RGB and glass reflectance for
+    /// [`InteriorMapping`](ashlar::InteriorMapping):
+    /// `[emissive_r, emissive_g, emissive_b, glass_reflectance]`.
+    pub interior_emission: Vec4,
+    /// Physical water Beer-Lambert optics for [`WaterProfile`](ashlar::WaterProfile):
+    /// `[deep_r, deep_g, deep_b, clarity_metres]`. `clarity <= 0` disables it.
+    pub water_optics: Vec4,
+    /// Physical water flow, wave steepness and foam strength:
+    /// `[flow_x, flow_z, wave_amplitude, foam_strength]`.
+    pub water_waves: Vec4,
+    /// Four-layer height-modulated terrain splat control:
+    /// `[enabled, height_sharpness, triplanar_rock, lattice_cells]`.
+    pub splat_control: Vec4,
+    /// Per-layer linear RGB base-colour tint (`xyz`) and perceptual roughness (`w`).
+    pub splat_tint: [Vec4; 4],
+    /// Per-layer UV scale and offset: `[1 / tile_u, 1 / tile_v, offset_u, offset_v]`.
+    pub splat_uv: [Vec4; 4],
+    /// Per-layer packed flags (`x`: `has_base | (has_normal << 1) | (has_orm << 2) |
+    /// (has_height << 3) | (flip_normal_y << 4) | (square_turns << 5)`), metallic (`y`),
+    /// close-up parallax depth in metres (`z`), and micro-detail grain strength (`w`).
+    pub splat_props: [Vec4; 4],
+    /// View-dependent subsurface scattering tint (`xyz`) and normal distortion (`w`).
+    pub subsurface: Vec4,
+    /// Micro-surface shader polish:
+    /// `[sss_power, horizon_occlusion, puddle_response, sss_strength]`.
+    pub surface_polish: Vec4,
+    /// Per-layer subsurface scattering strengths for 4-layer [`TerrainSplat`](ashlar::TerrainSplat).
+    pub splat_sss: Vec4,
+    /// Dynamic weather wetness, rainfall, standing puddles and ripple speed:
+    /// `[wetness, rain_intensity, puddle_coverage, ripple_speed]`.
+    pub weather_wetness: Vec4,
+    /// Secondary clearcoat lacquer/glaze and tangent-aligned anisotropy dials:
+    /// `[clearcoat_strength, clearcoat_roughness, anisotropy_strength, anisotropy_rotation]`.
+    pub lobe_coat_aniso: Vec4,
+    /// Retroreflective microfibre cloth sheen tint (`xyz`) and roughness (`w`).
+    pub lobe_sheen: Vec4,
+    /// Thin-walled stained-glass optical transmission:
+    /// `[transmission, thickness, ior, glow]`.
+    pub lobe_glass: Vec4,
 }
 
 impl Default for AntiTilingUniform {
@@ -139,8 +200,70 @@ impl Default for AntiTilingUniform {
             shade: Vec4::ONE,
             gradient: Vec4::new(1.5, 0.0, 6.0, 0.0),
             warm: Vec4::ONE,
+            wind: Vec4::new(0.943_858_3, 0.330_350_4, 0.0, 0.85),
+            smart: Vec4::ZERO,
+            smart_extra: Vec4::ZERO,
+            interior_room: Vec4::ZERO,
+            interior_emission: Vec4::ZERO,
+            water_optics: Vec4::ZERO,
+            water_waves: Vec4::ZERO,
+            splat_control: Vec4::ZERO,
+            splat_tint: [Vec4::ONE; 4],
+            splat_uv: [Vec4::new(1.0, 1.0, 0.0, 0.0); 4],
+            splat_props: [Vec4::ZERO; 4],
+            subsurface: Vec4::ZERO,
+            surface_polish: Vec4::new(4.0, 0.0, 1.0, 0.0),
+            splat_sss: Vec4::ZERO,
+            weather_wetness: Vec4::new(0.0, 0.0, 0.0, 1.0),
+            lobe_coat_aniso: Vec4::new(0.0, 0.08, 0.0, 0.0),
+            lobe_sheen: Vec4::new(0.0, 0.0, 0.0, 0.45),
+            lobe_glass: Vec4::new(0.0, 0.65, 1.52, 0.0),
         }
     }
+}
+
+/// Async load state of one texture slot inside a [`PendingSplatLayer`].
+#[derive(Clone, Debug)]
+pub enum PendingSplatSlot {
+    /// Slot names no file (`Surface::Plain` or omitted map).
+    Absent,
+    /// Waiting on `AssetServer` to finish loading `Handle<Image>`.
+    Loading(Handle<Image>),
+    /// Captured main-world `Image` copy ready for 4-layer `D2Array` stacking.
+    Ready(Box<Image>),
+}
+
+/// Source texture slots for one terrain splat layer on the `Surface::Files` path.
+#[derive(Clone, Debug)]
+pub struct PendingSplatLayer {
+    /// sRGB base-colour slot.
+    pub base_color: PendingSplatSlot,
+    /// Linear tangent-space normal slot.
+    pub normal: PendingSplatSlot,
+    /// Linear packed ORM slot.
+    pub orm: PendingSplatSlot,
+    /// Linear 16-bit height slot.
+    pub height: PendingSplatSlot,
+}
+
+/// Four terrain splat layers awaiting assembly into `2d_array` GPU textures.
+#[derive(Clone, Debug)]
+pub struct PendingSplatLayers {
+    /// Layers in `[turf, rock, scree, road]` order.
+    pub layers: [PendingSplatLayer; 4],
+}
+
+/// Borrowed per-layer [`Image`] slices for synchronous 4-layer `2d_array` assembly.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SplatLayerImages<'a> {
+    /// Optional sRGB base-colour map.
+    pub base_color: Option<&'a Image>,
+    /// Optional linear normal map.
+    pub normal: Option<&'a Image>,
+    /// Optional linear packed ORM map.
+    pub orm: Option<&'a Image>,
+    /// Optional linear height map.
+    pub height: Option<&'a Image>,
 }
 
 /// The anti-tiling half of an [`AntiTilingMaterial`]: the three maps the
@@ -162,11 +285,57 @@ pub struct AntiTilingExtension {
     #[texture(105)]
     #[sampler(106)]
     pub orm: Option<Handle<Image>>,
+    /// The linear 16-bit height map (`0` = recessed joint, `1` = proud face)
+    /// read by close-up parallax occlusion mapping when
+    /// [`MaterialDefinition::parallax_depth`](ashlar::MaterialDefinition::parallax_depth)
+    /// is positive.
+    #[texture(107)]
+    #[sampler(108)]
+    pub height: Option<Handle<Image>>,
+    /// Four-layer sRGB base-colour `2d_array` for [`TerrainSplat`](ashlar::TerrainSplat),
+    /// sharing `@binding(110)` across all four splat texture arrays to stay
+    /// comfortably inside WebGPU's 16-texture bind-group baseline.
+    #[texture(109, dimension = "2d_array")]
+    #[sampler(110)]
+    pub splat_base_color: Option<Handle<Image>>,
+    /// Four-layer linear normal `2d_array` for [`TerrainSplat`](ashlar::TerrainSplat).
+    #[texture(111, dimension = "2d_array")]
+    pub splat_normal: Option<Handle<Image>>,
+    /// Four-layer linear packed ORM `2d_array` for [`TerrainSplat`](ashlar::TerrainSplat).
+    #[texture(112, dimension = "2d_array")]
+    pub splat_orm: Option<Handle<Image>>,
+    /// Four-layer linear height `2d_array` for [`TerrainSplat`](ashlar::TerrainSplat).
+    #[texture(113, dimension = "2d_array")]
+    pub splat_height: Option<Handle<Image>>,
+    /// Source file handles awaiting `D2Array` stacking on the `Surface::Files` path.
+    pub pending_splat: Option<PendingSplatLayers>,
 }
 
 /// A standard material whose maps are read without showing their repeat. See
 /// the [module documentation](self).
 pub type AntiTilingMaterial = ExtendedMaterial<StandardMaterial, AntiTilingExtension>;
+
+/// Unified surface material used by all cooked `.ashlar` v2 pieces so 100% of
+/// architecture, interior, prop, organic and terrain meshes share one 32-byte
+/// vertex layout and one PBR pipeline.
+pub type AshlarSurfaceMaterial = AntiTilingMaterial;
+
+fn shader_def_present(defs: &[bevy::shader::ShaderDefVal], wanted: &str) -> bool {
+    defs.iter().any(|def| {
+        let name = match def {
+            bevy::shader::ShaderDefVal::Bool(name, _)
+            | bevy::shader::ShaderDefVal::Int(name, _)
+            | bevy::shader::ShaderDefVal::UInt(name, _) => name,
+        };
+        name == wanted
+    })
+}
+
+fn push_shader_def(defs: &mut Vec<bevy::shader::ShaderDefVal>, name: &str) {
+    if !shader_def_present(defs, name) {
+        defs.push(name.into());
+    }
+}
 
 impl MaterialExtension for AntiTilingExtension {
     fn fragment_shader() -> ShaderRef {
@@ -176,6 +345,287 @@ impl MaterialExtension for AntiTilingExtension {
     fn prepass_fragment_shader() -> ShaderRef {
         shader_handle().into()
     }
+
+    fn specialize(
+        _pipeline: &bevy::pbr::MaterialExtensionPipeline,
+        descriptor: &mut bevy::render::render_resource::RenderPipelineDescriptor,
+        layout: &bevy::mesh::MeshVertexBufferLayoutRef,
+        _key: bevy::pbr::MaterialExtensionKey<Self>,
+    ) -> Result<(), bevy::render::render_resource::SpecializedMeshPipelineError> {
+        if !layout.0.contains(crate::ATTRIBUTE_ASHLAR_FRAME) {
+            if layout.0.contains(crate::ATTRIBUTE_ASHLAR_SPLAT)
+                || layout.0.contains(Mesh::ATTRIBUTE_COLOR)
+            {
+                push_shader_def(&mut descriptor.vertex.shader_defs, "ASHLAR_TERRAIN_SPLAT");
+                if let Some(fragment) = descriptor.fragment.as_mut() {
+                    push_shader_def(&mut fragment.shader_defs, "ASHLAR_TERRAIN_SPLAT");
+                }
+            }
+            return Ok(());
+        }
+        let has_splat = layout.0.contains(crate::ATTRIBUTE_ASHLAR_SPLAT);
+        descriptor.vertex.shader = shader_handle();
+        descriptor.vertex.buffers = if has_splat {
+            vec![layout.0.get_layout(&[
+                Mesh::ATTRIBUTE_POSITION.at_shader_location(0),
+                Mesh::ATTRIBUTE_UV_0.at_shader_location(1),
+                crate::ATTRIBUTE_ASHLAR_FRAME.at_shader_location(8),
+                crate::ATTRIBUTE_ASHLAR_SURFACE.at_shader_location(9),
+                crate::ATTRIBUTE_ASHLAR_SPLAT.at_shader_location(10),
+            ])?]
+        } else {
+            vec![layout.0.get_layout(&[
+                Mesh::ATTRIBUTE_POSITION.at_shader_location(0),
+                Mesh::ATTRIBUTE_UV_0.at_shader_location(1),
+                crate::ATTRIBUTE_ASHLAR_FRAME.at_shader_location(8),
+                crate::ATTRIBUTE_ASHLAR_SURFACE.at_shader_location(9),
+            ])?]
+        };
+
+        let prepass = shader_def_present(&descriptor.vertex.shader_defs, "PREPASS_PIPELINE");
+        push_shader_def(&mut descriptor.vertex.shader_defs, "ASHLAR_COMPACT_VERTEX");
+        if let Some(fragment) = descriptor.fragment.as_mut() {
+            push_shader_def(&mut fragment.shader_defs, "ASHLAR_COMPACT_VERTEX");
+        }
+        if has_splat {
+            push_shader_def(&mut descriptor.vertex.shader_defs, "ASHLAR_TERRAIN_SPLAT");
+            if let Some(fragment) = descriptor.fragment.as_mut() {
+                push_shader_def(&mut fragment.shader_defs, "ASHLAR_TERRAIN_SPLAT");
+            }
+        }
+        if prepass {
+            if shader_def_present(
+                &descriptor.vertex.shader_defs,
+                "NORMAL_PREPASS_OR_DEFERRED_PREPASS",
+            ) {
+                push_shader_def(&mut descriptor.vertex.shader_defs, "VERTEX_NORMALS");
+                if let Some(fragment) = descriptor.fragment.as_mut() {
+                    push_shader_def(&mut fragment.shader_defs, "VERTEX_NORMALS");
+                }
+            }
+        } else {
+            for def in [
+                "VERTEX_POSITIONS",
+                "VERTEX_NORMALS",
+                "VERTEX_TANGENTS",
+                "VERTEX_UVS_A",
+                "VERTEX_COLORS",
+                "VERTEX_OUTPUT_INSTANCE_INDEX",
+            ] {
+                push_shader_def(&mut descriptor.vertex.shader_defs, def);
+                if let Some(fragment) = descriptor.fragment.as_mut() {
+                    push_shader_def(&mut fragment.shader_defs, def);
+                }
+            }
+            if has_splat {
+                push_shader_def(&mut descriptor.vertex.shader_defs, "VERTEX_UVS_B");
+                if let Some(fragment) = descriptor.fragment.as_mut() {
+                    push_shader_def(&mut fragment.shader_defs, "VERTEX_UVS_B");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Wrap `material` as a unified [`AshlarSurfaceMaterial`], applying stochastic
+/// lattice + macro variation when `settings` is `Some` and a single-sample
+/// passthrough when `settings` is `None`.
+#[must_use]
+pub fn ashlar_surface(
+    mut material: StandardMaterial,
+    settings: Option<&ashlar::AntiTiling>,
+) -> AntiTilingMaterial {
+    if let Some(settings) = settings {
+        return anti_tile(material, settings);
+    }
+    let base_color = material.base_color_texture.take();
+    let normal = material.normal_map_texture.take();
+    let orm = material.metallic_roughness_texture.take();
+    let packed = orm.is_some() && material.occlusion_texture == orm;
+    if packed {
+        material.occlusion_texture = None;
+    }
+    let flag = |on: bool| if on { 1.0 } else { 0.0 };
+    let uniform = AntiTilingUniform {
+        lattice: Vec4::new(0.0, 0.0, 1.0, flag(material.flip_normal_map_y)),
+        variation: Vec4::ZERO,
+        maps: Vec4::new(
+            flag(base_color.is_some()),
+            flag(normal.is_some()),
+            flag(orm.is_some()),
+            flag(packed),
+        ),
+        ..AntiTilingUniform::default()
+    };
+    material.opaque_render_method = bevy::material::OpaqueRendererMethod::Forward;
+    AntiTilingMaterial {
+        base: material,
+        extension: AntiTilingExtension {
+            uniform,
+            base_color,
+            normal,
+            orm,
+            height: None,
+            splat_base_color: None,
+            splat_normal: None,
+            splat_orm: None,
+            splat_height: None,
+            pending_splat: None,
+        },
+    }
+}
+
+fn effective_subsurface(
+    definition: &ashlar::MaterialDefinition,
+) -> Option<ashlar::SubsurfaceProfile> {
+    if let Some(sss) = definition.subsurface {
+        return (sss.strength > 0.0).then_some(sss);
+    }
+    if definition.diffuse_transmission > 0.0 {
+        return Some(ashlar::SubsurfaceProfile {
+            color: [0.88, 1.14, 0.34],
+            strength: definition.diffuse_transmission,
+            distortion: 0.38,
+            power: 4.2,
+        });
+    }
+    None
+}
+
+/// Wrap `material` as a unified [`AshlarSurfaceMaterial`] configured from the
+/// full [`MaterialDefinition`](ashlar::MaterialDefinition) (`anti_tiling`,
+/// `smart` weathering + micro-detail profile, foliage translucency, subsurface
+/// scattering, horizon occlusion, 3D `interior_mapping`, and physical `water`).
+#[must_use]
+pub fn ashlar_surface_for(
+    material: StandardMaterial,
+    definition: &ashlar::MaterialDefinition,
+) -> AntiTilingMaterial {
+    ashlar_surface_with_height(material, definition, None)
+}
+
+/// Wrap `material` as a unified [`AshlarSurfaceMaterial`] configured from the
+/// full [`MaterialDefinition`](ashlar::MaterialDefinition) and an optional
+/// linear height map for close-up parallax occlusion mapping.
+#[must_use]
+#[allow(
+    clippy::too_many_lines,
+    reason = "populates unified surface uniform across every declarative material profile"
+)]
+pub fn ashlar_surface_with_height(
+    material: StandardMaterial,
+    definition: &ashlar::MaterialDefinition,
+    height: Option<Handle<Image>>,
+) -> AntiTilingMaterial {
+    let mut built = ashlar_surface(material, definition.anti_tiling.as_ref());
+    if definition.parallax_depth > 0.0
+        && let Some(height) = height
+    {
+        built.extension.uniform.variation.w = definition.parallax_depth;
+        built.extension.height = Some(height);
+    }
+    if definition.diffuse_transmission > 0.0 {
+        built.base.thickness = 0.08;
+        built.extension.uniform.smart_extra.z = definition.diffuse_transmission;
+    }
+    if let Some(sss) = effective_subsurface(definition) {
+        built.extension.uniform.subsurface =
+            Vec4::new(sss.color[0], sss.color[1], sss.color[2], sss.distortion);
+        built.extension.uniform.surface_polish.x = sss.power;
+        built.extension.uniform.surface_polish.w = sss.strength;
+    }
+    if let Some(smart) = &definition.smart {
+        built.extension.uniform.smart = Vec4::new(
+            smart.edge_wear,
+            smart.cavity_grime,
+            smart.moss,
+            smart.rising_damp,
+        );
+        built.extension.uniform.smart_extra.x = smart.tint_variation;
+        built.extension.uniform.smart_extra.y = smart.micro_detail;
+    }
+    if let Some(interior) = &definition.interior_mapping {
+        built.extension.uniform.interior_room = Vec4::new(
+            interior.room_size[0],
+            interior.room_size[1],
+            interior.room_size[2],
+            interior.night_lit_fraction,
+        );
+        built.extension.uniform.interior_emission = Vec4::new(
+            interior.emission[0],
+            interior.emission[1],
+            interior.emission[2],
+            interior.glass_reflectance,
+        );
+    }
+    if let Some(water) = &definition.water {
+        built.base.alpha_mode = AlphaMode::Blend;
+        built.base.metallic = 0.0;
+        built.base.reflectance = 0.38;
+        built.base.perceptual_roughness = definition.roughness.clamp(0.045, 0.28);
+        let raw_flow = Vec2::from_array(water.flow_direction);
+        let flow = raw_flow.try_normalize().unwrap_or(Vec2::new(0.8, 0.6));
+        built.extension.uniform.water_optics = Vec4::new(
+            water.deep_color[0],
+            water.deep_color[1],
+            water.deep_color[2],
+            water.clarity,
+        );
+        built.extension.uniform.water_waves =
+            Vec4::new(flow.x, flow.y, water.wave_amplitude, water.foam_strength);
+        built.extension.uniform.smart_extra.w = water.wave_speed;
+    }
+    if let Some(clearcoat) = &definition.clearcoat {
+        built.extension.uniform.lobe_coat_aniso.x = clearcoat.strength;
+        built.extension.uniform.lobe_coat_aniso.y = clearcoat.roughness;
+    }
+    if let Some(anisotropy) = &definition.anisotropy {
+        built.extension.uniform.lobe_coat_aniso.z = anisotropy.strength;
+        built.extension.uniform.lobe_coat_aniso.w = anisotropy.rotation;
+    }
+    if let Some(sheen) = &definition.sheen {
+        built.extension.uniform.lobe_sheen = Vec4::new(
+            sheen.color[0],
+            sheen.color[1],
+            sheen.color[2],
+            sheen.roughness,
+        );
+    }
+    if let Some(stained_glass) = &definition.stained_glass {
+        if stained_glass.transmission > 0.0 {
+            built.base.alpha_mode = AlphaMode::Blend;
+        }
+        built.extension.uniform.lobe_glass = Vec4::new(
+            stained_glass.transmission,
+            stained_glass.thickness,
+            stained_glass.ior,
+            stained_glass.glow,
+        );
+    }
+    let has_relief = built.extension.normal.is_some()
+        || built.extension.height.is_some()
+        || definition.terrain_splat.is_some()
+        || definition
+            .smart
+            .as_ref()
+            .is_some_and(|s| s.micro_detail > 0.0);
+    let default_horizon =
+        if definition.water.is_some() || definition.stained_glass.is_some() || !has_relief {
+            0.0
+        } else {
+            1.05
+        };
+    built.extension.uniform.surface_polish.y =
+        definition.horizon_occlusion.unwrap_or(default_horizon);
+    let allow_puddles = definition.water.is_none()
+        && definition.stained_glass.is_none()
+        && definition.sheen.is_none()
+        && definition.interior_mapping.is_none()
+        && !definition.double_sided
+        && matches!(definition.alpha, ashlar::Alpha::Opaque);
+    built.extension.uniform.surface_polish.z = if allow_puddles { 1.0 } else { 0.0 };
+    built
 }
 
 /// `material` drawn with `settings`: its base colour, normal and ORM maps
@@ -225,6 +675,8 @@ pub fn anti_tile(
         shade: Vec4::ONE,
         gradient: AntiTilingUniform::default().gradient,
         warm: Vec4::ONE,
+        wind: AntiTilingUniform::default().wind,
+        ..AntiTilingUniform::default()
     };
     material.opaque_render_method = bevy::material::OpaqueRendererMethod::Forward;
     AntiTilingMaterial {
@@ -234,7 +686,643 @@ pub fn anti_tile(
             base_color,
             normal,
             orm,
+            height: None,
+            splat_base_color: None,
+            splat_normal: None,
+            splat_orm: None,
+            splat_height: None,
+            pending_splat: None,
         },
+    }
+}
+
+/// Populate the uniform rows of `material` for a 4-layer [`ashlar::TerrainSplat`].
+///
+/// `presence[k]` reports `[has_base_color, has_normal, has_orm, has_height]` for
+/// layer `k`.
+pub fn apply_splat_uniforms(
+    material: &mut AntiTilingMaterial,
+    definition: &ashlar::MaterialDefinition,
+    layers: [&ashlar::MaterialDefinition; 4],
+    presence: [[bool; 4]; 4],
+) {
+    let Some(splat) = &definition.terrain_splat else {
+        return;
+    };
+    let lattice_cells = definition.anti_tiling.as_ref().map_or(2.0, |at| {
+        if at.stochastic {
+            at.cells_per_repeat
+        } else {
+            0.0
+        }
+    });
+    if definition.anti_tiling.is_none() {
+        material.extension.uniform.variation.x = 24.0;
+        material.extension.uniform.variation.y = 0.11;
+        material.extension.uniform.variation.z = 0.055;
+    }
+    material.extension.uniform.splat_control = Vec4::new(
+        1.0,
+        splat.height_sharpness.clamp(0.0, 1.0),
+        if splat.triplanar_rock { 1.0 } else { 0.0 },
+        lattice_cells,
+    );
+    for (k, layer) in layers.into_iter().enumerate() {
+        let lin = Color::srgb_from_array(layer.base_color).to_linear();
+        material.extension.uniform.splat_tint[k] =
+            Vec4::new(lin.red, lin.green, lin.blue, layer.roughness);
+        material.extension.uniform.splat_uv[k] = Vec4::new(
+            1.0 / layer.tile_metres[0],
+            1.0 / layer.tile_metres[1],
+            layer.uv_offset[0],
+            layer.uv_offset[1],
+        );
+        let [has_base, has_normal, has_orm, has_height] = presence[k];
+        let flip_y = matches!(
+            &layer.surface,
+            ashlar::Surface::Graph(_)
+                | ashlar::Surface::Files {
+                    baked_from: Some(_),
+                    ..
+                }
+        );
+        let square = (layer.tile_metres[0] - layer.tile_metres[1]).abs()
+            <= 1e-5 * layer.tile_metres[0].abs();
+        let rotate = layer
+            .anti_tiling
+            .as_ref()
+            .is_some_and(|at| at.stochastic && at.rotate && square);
+        let bits = u32::from(has_base)
+            | (u32::from(has_normal) << 1)
+            | (u32::from(has_orm) << 2)
+            | (u32::from(has_height) << 3)
+            | (u32::from(flip_y) << 4)
+            | (u32::from(rotate) << 5);
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "6-bit integer flag 0..=63 is exact in f32"
+        )]
+        let bits_f32 = bits as f32;
+        let pom_depth = if has_height {
+            layer.parallax_depth.max(0.0)
+        } else {
+            0.0
+        };
+        let micro = layer.smart.as_ref().map_or(0.0, |s| s.micro_detail);
+        material.extension.uniform.splat_props[k] =
+            Vec4::new(bits_f32, layer.metallic, pom_depth, micro);
+    }
+
+    let mut splat_sss = [0.0_f32; 4];
+    let mut best_sss: Option<ashlar::SubsurfaceProfile> = None;
+    for (k, layer) in layers.into_iter().enumerate() {
+        if let Some(sss) = effective_subsurface(layer) {
+            splat_sss[k] = sss.strength;
+            if best_sss.is_none_or(|prev| sss.strength > prev.strength) {
+                best_sss = Some(sss);
+            }
+        }
+    }
+    if let Some(explicit) = effective_subsurface(definition) {
+        material.extension.uniform.subsurface = Vec4::new(
+            explicit.color[0],
+            explicit.color[1],
+            explicit.color[2],
+            explicit.distortion,
+        );
+        material.extension.uniform.surface_polish.x = explicit.power;
+        material.extension.uniform.surface_polish.w = explicit.strength;
+        material.extension.uniform.splat_sss = Vec4::splat(explicit.strength);
+    } else if let Some(sss) = best_sss {
+        material.extension.uniform.subsurface =
+            Vec4::new(sss.color[0], sss.color[1], sss.color[2], sss.distortion);
+        material.extension.uniform.surface_polish.x = sss.power;
+        material.extension.uniform.surface_polish.w = sss.strength;
+        material.extension.uniform.splat_sss = Vec4::from_array(splat_sss);
+    }
+    if definition.horizon_occlusion.is_none() {
+        let max_layer_h = layers
+            .into_iter()
+            .filter_map(|l| l.horizon_occlusion)
+            .fold(1.10_f32, f32::max);
+        material.extension.uniform.surface_polish.y = max_layer_h;
+    }
+}
+
+fn uncompressed_texel_bytes(format: TextureFormat) -> Option<usize> {
+    match format {
+        TextureFormat::R8Unorm => Some(1),
+        TextureFormat::R16Unorm => Some(2),
+        TextureFormat::Rgba8Unorm | TextureFormat::Rgba8UnormSrgb => Some(4),
+        TextureFormat::Rgba16Float => Some(8),
+        _ => None,
+    }
+}
+
+fn mip_byte_len(format: TextureFormat, width: u32, height: u32) -> Option<usize> {
+    if let Some(bpp) = uncompressed_texel_bytes(format) {
+        return Some(width as usize * height as usize * bpp);
+    }
+    let block_bytes = match format {
+        TextureFormat::Bc4RUnorm => 8,
+        TextureFormat::Bc5RgUnorm
+        | TextureFormat::Bc6hRgbUfloat
+        | TextureFormat::Bc7RgbaUnorm
+        | TextureFormat::Bc7RgbaUnormSrgb => 16,
+        _ => return None,
+    };
+    let bx = (width as usize).div_ceil(4).max(1);
+    let by = (height as usize).div_ceil(4).max(1);
+    Some(bx * by * block_bytes)
+}
+
+fn finish_splat_array(
+    width: u32,
+    height: u32,
+    mip_level_count: u32,
+    format: TextureFormat,
+    data: Vec<u8>,
+) -> Image {
+    let mut image = Image::new_uninit(
+        Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 4,
+        },
+        TextureDimension::D2,
+        format,
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    image.texture_descriptor.mip_level_count = mip_level_count;
+    image.data_order = TextureDataOrder::LayerMajor;
+    image.data = Some(data);
+    image.texture_view_descriptor = Some(TextureViewDescriptor {
+        dimension: Some(TextureViewDimension::D2Array),
+        ..default()
+    });
+    image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: ImageAddressMode::Repeat,
+        address_mode_v: ImageAddressMode::Repeat,
+        min_filter: ImageFilterMode::Linear,
+        mag_filter: ImageFilterMode::Linear,
+        mipmap_filter: ImageFilterMode::Linear,
+        anisotropy_clamp: crate::ANISOTROPY,
+        ..default()
+    });
+    image
+}
+
+/// Stack four optional 2D [`Image`]s into one 4-layer `D2Array` [`Image`] with
+/// repeating anisotropic trilinear sampling.
+///
+/// Layers whose map is `None` inherit a padding slice matching the active
+/// layers' format and mip chain (never sampled on the GPU because `splat_props`
+/// marks that layer's map absent), or a `4 × 4` neutral fallback when all four
+/// layers are `None`.
+#[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "handles exact-match KTX2 mips, power-of-two mip-tail alignment, uncompressed resampling, and fallback padding in one place"
+)]
+pub fn stack_splat_array_image(
+    layers: [Option<&Image>; 4],
+    fallback_format: TextureFormat,
+    fallback_pixel: &[u8],
+) -> Image {
+    let first_some =
+        layers.iter().flatten().copied().find(|img| {
+            img.texture_descriptor.size.depth_or_array_layers == 1 && img.data.is_some()
+        });
+    let Some(first) = first_some else {
+        let mut data = Vec::with_capacity(4 * 16 * fallback_pixel.len());
+        for _ in 0..(4 * 16) {
+            data.extend_from_slice(fallback_pixel);
+        }
+        return finish_splat_array(4, 4, 1, fallback_format, data);
+    };
+
+    let fw = first.width();
+    let fh = first.height();
+    let ffmt = first.texture_descriptor.format;
+    let fmips = first.texture_descriptor.mip_level_count;
+    let first_bytes = first.data.as_deref().unwrap_or(&[]);
+
+    // Fast path 1: all present layers share identical dimensions, format and mip chain.
+    let all_match = layers.iter().flatten().all(|img| {
+        img.width() == fw
+            && img.height() == fh
+            && img.texture_descriptor.format == ffmt
+            && img.texture_descriptor.mip_level_count == fmips
+            && img.texture_descriptor.size.depth_or_array_layers == 1
+            && img
+                .data
+                .as_ref()
+                .is_some_and(|d| d.len() == first_bytes.len())
+    });
+    if all_match && !first_bytes.is_empty() {
+        let mut data = Vec::with_capacity(first_bytes.len() * 4);
+        for slot in layers {
+            let bytes = slot
+                .and_then(|img| img.data.as_deref())
+                .unwrap_or(first_bytes);
+            data.extend_from_slice(bytes);
+        }
+        return finish_splat_array(fw, fh, fmips, ffmt, data);
+    }
+
+    // Fast path 2: power-of-two mip-chain tail alignment when layers share format
+    // (e.g. one 1024x1024 layer and three 512x512 layers).
+    let same_format = layers
+        .iter()
+        .flatten()
+        .all(|img| img.texture_descriptor.format == ffmt && img.data.is_some());
+    if same_format {
+        let target_w = layers
+            .iter()
+            .flatten()
+            .map(|img| img.width())
+            .min()
+            .unwrap_or(fw);
+        let target_h = layers
+            .iter()
+            .flatten()
+            .map(|img| img.height())
+            .min()
+            .unwrap_or(fh);
+        let target_mips = layers
+            .iter()
+            .flatten()
+            .map(|img| img.texture_descriptor.mip_level_count)
+            .min()
+            .unwrap_or(fmips);
+        let mut tails: [Option<&[u8]>; 4] = [None; 4];
+        let mut tail_ok = true;
+        for (idx, slot) in layers.into_iter().enumerate() {
+            let Some(img) = slot else {
+                continue;
+            };
+            let skip = img
+                .texture_descriptor
+                .mip_level_count
+                .saturating_sub(target_mips);
+            if skip >= 16
+                || (img.width() >> skip).max(1) != target_w
+                || (img.height() >> skip).max(1) != target_h
+            {
+                tail_ok = false;
+                break;
+            }
+            let mut offset = 0usize;
+            for lvl in 0..skip {
+                if let Some(len) = mip_byte_len(
+                    ffmt,
+                    (img.width() >> lvl).max(1),
+                    (img.height() >> lvl).max(1),
+                ) {
+                    offset += len;
+                } else {
+                    tail_ok = false;
+                    break;
+                }
+            }
+            let mut wanted = 0usize;
+            for lvl in 0..target_mips {
+                if let Some(len) =
+                    mip_byte_len(ffmt, (target_w >> lvl).max(1), (target_h >> lvl).max(1))
+                {
+                    wanted += len;
+                } else {
+                    tail_ok = false;
+                    break;
+                }
+            }
+            if let Some(bytes) = img
+                .data
+                .as_deref()
+                .and_then(|b| b.get(offset..offset + wanted))
+            {
+                tails[idx] = Some(bytes);
+            } else {
+                tail_ok = false;
+                break;
+            }
+        }
+        if tail_ok && let Some(ref_tail) = tails.into_iter().flatten().next() {
+            let mut data = Vec::with_capacity(ref_tail.len() * 4);
+            for tail in tails {
+                data.extend_from_slice(tail.unwrap_or(ref_tail));
+            }
+            return finish_splat_array(target_w, target_h, target_mips, ffmt, data);
+        }
+    }
+
+    // Fallback path 3: uncompressed single-mip nearest-neighbour resample to `first`'s mip 0.
+    if let Some(bpp) = uncompressed_texel_bytes(ffmt) {
+        let slice_bytes = fw as usize * fh as usize * bpp;
+        let mut data = Vec::with_capacity(slice_bytes * 4);
+        let pad_pixel = if fallback_pixel.len() == bpp {
+            fallback_pixel
+        } else {
+            first_bytes.get(..bpp).unwrap_or(&[])
+        };
+        for slot in layers {
+            if let Some(img) = slot
+                && img.texture_descriptor.format == ffmt
+                && let Some(src) = img.data.as_deref()
+                && src.len() >= img.width() as usize * img.height() as usize * bpp
+            {
+                let sw = img.width() as usize;
+                let sh = img.height() as usize;
+                if sw == fw as usize && sh == fh as usize {
+                    data.extend_from_slice(&src[..slice_bytes]);
+                } else {
+                    for y in 0..fh as usize {
+                        let sy = (y * sh / fh as usize).min(sh.saturating_sub(1));
+                        for x in 0..fw as usize {
+                            let sx = (x * sw / fw as usize).min(sw.saturating_sub(1));
+                            let at = (sy * sw + sx) * bpp;
+                            data.extend_from_slice(&src[at..at + bpp]);
+                        }
+                    }
+                }
+            } else {
+                for _ in 0..(fw as usize * fh as usize) {
+                    data.extend_from_slice(pad_pixel);
+                }
+            }
+        }
+        return finish_splat_array(fw, fh, 1, ffmt, data);
+    }
+
+    let mut data = Vec::with_capacity(4 * 16 * fallback_pixel.len());
+    for _ in 0..(4 * 16) {
+        data.extend_from_slice(fallback_pixel);
+    }
+    finish_splat_array(4, 4, 1, fallback_format, data)
+}
+
+/// Assemble and upload all four `D2Array` textures (`base_color`, `normal`, `orm`,
+/// `height`) onto `material` from synchronous [`SplatLayerImages`], populating
+/// [`AntiTilingUniform`]'s splat rows at the same time.
+pub fn assign_splat_layer_images(
+    material: &mut AntiTilingMaterial,
+    definition: &ashlar::MaterialDefinition,
+    layers: [&ashlar::MaterialDefinition; 4],
+    layer_images: [SplatLayerImages<'_>; 4],
+    images: &mut Assets<Image>,
+) {
+    let presence = layer_images.map(|li| {
+        [
+            li.base_color.is_some(),
+            li.normal.is_some(),
+            li.orm.is_some(),
+            li.height.is_some(),
+        ]
+    });
+    apply_splat_uniforms(material, definition, layers, presence);
+    let base_arr = stack_splat_array_image(
+        layer_images.map(|li| li.base_color),
+        TextureFormat::Rgba8UnormSrgb,
+        &[255, 255, 255, 255],
+    );
+    let norm_arr = stack_splat_array_image(
+        layer_images.map(|li| li.normal),
+        TextureFormat::Rgba8Unorm,
+        &[128, 128, 255, 255],
+    );
+    let orm_arr = stack_splat_array_image(
+        layer_images.map(|li| li.orm),
+        TextureFormat::Rgba8Unorm,
+        &[255, 255, 255, 255],
+    );
+    let height_arr = stack_splat_array_image(
+        layer_images.map(|li| li.height),
+        TextureFormat::R16Unorm,
+        &32768_u16.to_le_bytes(),
+    );
+    material.extension.splat_base_color = Some(images.add(base_arr));
+    material.extension.splat_normal = Some(images.add(norm_arr));
+    material.extension.splat_orm = Some(images.add(orm_arr));
+    material.extension.splat_height = Some(images.add(height_arr));
+    material.extension.pending_splat = None;
+}
+
+pub(crate) fn load_splat_file_slot(
+    key: Option<&str>,
+    srgb: bool,
+    server: &AssetServer,
+) -> PendingSplatSlot {
+    let Some(path) = key else {
+        return PendingSplatSlot::Absent;
+    };
+    let handle = server
+        .load_builder()
+        .with_settings(move |settings: &mut ImageLoaderSettings| {
+            settings.is_srgb = srgb;
+            settings.asset_usage = RenderAssetUsages::default();
+            settings.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+                address_mode_u: ImageAddressMode::Repeat,
+                address_mode_v: ImageAddressMode::Repeat,
+                min_filter: ImageFilterMode::Linear,
+                mag_filter: ImageFilterMode::Linear,
+                mipmap_filter: ImageFilterMode::Linear,
+                anisotropy_clamp: crate::ANISOTROPY,
+                ..default()
+            });
+        })
+        .load(path.to_owned());
+    PendingSplatSlot::Loading(handle)
+}
+
+/// Configure `material` for a [`ashlar::TerrainSplat`] definition on the
+/// featureless `Surface::Files` / `Surface::Plain` path, queuing source layer
+/// textures in [`AntiTilingExtension::pending_splat`] for assembly by
+/// [`AntiTilingPlugin`] once loaded.
+///
+/// # Errors
+///
+/// Returns an error if any referenced splat layer is missing from `library`.
+pub fn configure_terrain_splat_files(
+    material: &mut AntiTilingMaterial,
+    definition: &ashlar::MaterialDefinition,
+    library: &ashlar::MaterialLibrary,
+    server: &AssetServer,
+) -> Result<()> {
+    let Some(splat) = &definition.terrain_splat else {
+        return Ok(());
+    };
+    let mut layer_defs: [Option<&ashlar::MaterialDefinition>; 4] = [None; 4];
+    let mut presence = [[false; 4]; 4];
+    let mut pending_vec = Vec::with_capacity(4);
+
+    for (k, key) in splat.layers.iter().enumerate() {
+        let layer_def = library
+            .materials
+            .get(key)
+            .with_context(|| format!("terrain_splat layer {key:?} not in MaterialLibrary"))?;
+        layer_defs[k] = Some(layer_def);
+        let pending = match &layer_def.surface {
+            ashlar::Surface::Files {
+                base_color,
+                normal,
+                orm,
+                height,
+                ..
+            } => {
+                presence[k] = [
+                    base_color.is_some(),
+                    normal.is_some(),
+                    orm.is_some(),
+                    height.is_some(),
+                ];
+                PendingSplatLayer {
+                    base_color: load_splat_file_slot(base_color.as_deref(), true, server),
+                    normal: load_splat_file_slot(normal.as_deref(), false, server),
+                    orm: load_splat_file_slot(orm.as_deref(), false, server),
+                    height: load_splat_file_slot(height.as_deref(), false, server),
+                }
+            }
+            _ => PendingSplatLayer {
+                base_color: PendingSplatSlot::Absent,
+                normal: PendingSplatSlot::Absent,
+                orm: PendingSplatSlot::Absent,
+                height: PendingSplatSlot::Absent,
+            },
+        };
+        pending_vec.push(pending);
+    }
+
+    let resolved_defs = [
+        layer_defs[0].expect("checked 0"),
+        layer_defs[1].expect("checked 1"),
+        layer_defs[2].expect("checked 2"),
+        layer_defs[3].expect("checked 3"),
+    ];
+    apply_splat_uniforms(material, definition, resolved_defs, presence);
+    let [l0, l1, l2, l3]: [PendingSplatLayer; 4] =
+        pending_vec.try_into().expect("four layers pushed");
+    material.extension.pending_splat = Some(PendingSplatLayers {
+        layers: [l0, l1, l2, l3],
+    });
+    Ok(())
+}
+
+impl PendingSplatSlot {
+    fn poll(&mut self, images: &Assets<Image>, server: Option<&AssetServer>) -> Option<bool> {
+        match self {
+            Self::Absent | Self::Ready(_) => Some(true),
+            Self::Loading(handle) => {
+                if let Some(img) = images.get(&*handle)
+                    && img.data.is_some()
+                {
+                    *self = Self::Ready(Box::new(img.clone()));
+                    return Some(true);
+                }
+                if let Some(server) = server
+                    && matches!(
+                        server.get_load_state(handle.id()),
+                        Some(bevy::asset::LoadState::Failed(_))
+                    )
+                {
+                    *self = Self::Absent;
+                    return None;
+                }
+                Some(false)
+            }
+        }
+    }
+
+    fn image(&self) -> Option<&Image> {
+        match self {
+            Self::Ready(img) => Some(img),
+            Self::Absent | Self::Loading(_) => None,
+        }
+    }
+}
+
+#[allow(clippy::needless_pass_by_value, reason = "Bevy system parameters")]
+fn assemble_pending_splat_arrays(
+    server: Option<Res<AssetServer>>,
+    mut images: ResMut<Assets<Image>>,
+    mut materials: ResMut<Assets<AntiTilingMaterial>>,
+) {
+    let mut ready_ids = Vec::new();
+    for (id, material) in materials.iter() {
+        if material.extension.pending_splat.is_some() {
+            ready_ids.push(id);
+        }
+    }
+    if ready_ids.is_empty() {
+        return;
+    }
+    let srv = server.as_deref();
+    for id in ready_ids {
+        let (all_done, stacked) = {
+            let Some(mut material) = materials.get_mut(id) else {
+                continue;
+            };
+            let Some(pending) = material.extension.pending_splat.as_mut() else {
+                continue;
+            };
+            let mut ready = true;
+            for layer in &mut pending.layers {
+                for slot in [
+                    &mut layer.base_color,
+                    &mut layer.normal,
+                    &mut layer.orm,
+                    &mut layer.height,
+                ] {
+                    match slot.poll(&images, srv) {
+                        Some(true) | None => {}
+                        Some(false) => ready = false,
+                    }
+                }
+            }
+            if ready {
+                let refs = pending.layers.each_ref().map(|l| SplatLayerImages {
+                    base_color: l.base_color.image(),
+                    normal: l.normal.image(),
+                    orm: l.orm.image(),
+                    height: l.height.image(),
+                });
+                let base_arr = stack_splat_array_image(
+                    refs.map(|r| r.base_color),
+                    TextureFormat::Rgba8UnormSrgb,
+                    &[255, 255, 255, 255],
+                );
+                let norm_arr = stack_splat_array_image(
+                    refs.map(|r| r.normal),
+                    TextureFormat::Rgba8Unorm,
+                    &[128, 128, 255, 255],
+                );
+                let orm_arr = stack_splat_array_image(
+                    refs.map(|r| r.orm),
+                    TextureFormat::Rgba8Unorm,
+                    &[255, 255, 255, 255],
+                );
+                let height_arr = stack_splat_array_image(
+                    refs.map(|r| r.height),
+                    TextureFormat::R16Unorm,
+                    &32768_u16.to_le_bytes(),
+                );
+                (true, Some((base_arr, norm_arr, orm_arr, height_arr)))
+            } else {
+                (false, None)
+            }
+        };
+        if all_done && let Some((base_arr, norm_arr, orm_arr, height_arr)) = stacked {
+            let base_handle = images.add(base_arr);
+            let normal_handle = images.add(norm_arr);
+            let orm_handle = images.add(orm_arr);
+            let height_handle = images.add(height_arr);
+            if let Some(mut material) = materials.get_mut(id) {
+                material.extension.splat_base_color = Some(base_handle);
+                material.extension.splat_normal = Some(normal_handle);
+                material.extension.splat_orm = Some(orm_handle);
+                material.extension.splat_height = Some(height_handle);
+                material.extension.pending_splat = None;
+            }
+        }
     }
 }
 
@@ -249,16 +1337,86 @@ pub const NO_GRADIENT_TAG: u32 = u32::MAX;
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct NoHeightGradient;
 
-/// The `MeshTag` that says a piece's building stands at world height `y`: the
-/// float's bits, with `-0.0` for exactly zero so a tag is never `0`, which
-/// the shader reads as untagged.
+/// Per-instance visual variation overrides placed on an
+/// [`AshlarBuilding`](crate::baked::AshlarBuilding) root entity, packed into
+/// each child piece's [`MeshTag`] so thousands of building instances can vary
+/// tint, wetness, wear and random seed with zero material or mesh duplication.
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+pub struct AshlarInstanceOverrides {
+    /// Multiplicative linear RGB albedo tint (`[1.0, 1.0, 1.0]` = neutral).
+    pub tint: [f32; 3],
+    /// Additional edge-wear and cavity-grime delta in `[-0.4, 1.0]` (`0.0` = authored).
+    pub wear: f32,
+    /// Surface wetness in `[0.0, 1.0]` (darkens porous albedo and lowers roughness).
+    pub wetness: f32,
+    /// Deterministic instance seed (`0..=7` packed into `MeshTag`, combined in
+    /// the shader with the building's world-space origin hash).
+    pub seed: u8,
+}
+
+impl Default for AshlarInstanceOverrides {
+    fn default() -> Self {
+        Self {
+            tint: [1.0, 1.0, 1.0],
+            wear: 0.0,
+            wetness: 0.0,
+            seed: 0,
+        }
+    }
+}
+
+/// Pack a piece's building base height (`0.125 m` steps across `[-127.875, 383.75] m`)
+/// and optional [`AshlarInstanceOverrides`] into a 32-bit [`MeshTag`].
+#[must_use]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "clamped bitfields in 0..=4095 / 0..=15 / 0..=7"
+)]
+pub fn pack_instance_tag(
+    base_y: Option<f32>,
+    has_gradient: bool,
+    overrides: Option<&AshlarInstanceOverrides>,
+) -> u32 {
+    if !has_gradient && overrides.is_none() {
+        return NO_GRADIENT_TAG;
+    }
+    let y_code: u32 = if !has_gradient {
+        0x0fff
+    } else if let Some(y) = base_y {
+        ((y * 8.0).round() + 1024.0).clamp(1.0, 4094.0) as u32
+    } else {
+        0
+    };
+    let Some(ov) = overrides else {
+        return y_code;
+    };
+    let tint_neutral = (ov.tint[0] - 1.0).abs() < 1e-3
+        && (ov.tint[1] - 1.0).abs() < 1e-3
+        && (ov.tint[2] - 1.0).abs() < 1e-3;
+    let tint_bits: u32 = if tint_neutral {
+        0
+    } else {
+        let q = |c: f32| (((c - 0.65) * 10.0).round().clamp(0.0, 6.0) as u32) + 1;
+        q(ov.tint[0]) | (q(ov.tint[1]) << 3) | (q(ov.tint[2]) << 6)
+    };
+    let wet_bits = (ov.wetness.clamp(0.0, 1.0) * 15.0).round() as u32;
+    let wear_bits = if ov.wear.abs() < 1e-3 {
+        0
+    } else {
+        ((ov.wear.clamp(-0.4, 1.0) + 0.5) * 10.0)
+            .round()
+            .clamp(1.0, 15.0) as u32
+    };
+    let seed_bits = u32::from(ov.seed & 7);
+    y_code | (tint_bits << 12) | (wet_bits << 21) | (wear_bits << 25) | (seed_bits << 29)
+}
+
+/// The `MeshTag` that says a piece's building stands at world height `y` with
+/// neutral instance overrides (`0` remains reserved as untagged).
 #[must_use]
 pub fn base_tag(y: f32) -> u32 {
-    if y == 0.0 {
-        (-0.0f32).to_bits()
-    } else {
-        y.to_bits()
-    }
+    pack_instance_tag(Some(y), true, None)
 }
 
 /// Marks a root whose base has been measured from every piece's bounds, so
@@ -299,22 +1457,21 @@ fn tag_bases(
             Entity,
             Ref<GlobalTransform>,
             Ref<Children>,
+            Option<Ref<AshlarInstanceOverrides>>,
             Has<NoHeightGradient>,
             Has<BaseMeasured>,
         ),
         (
-            Or<(
-                With<crate::baked::AshlarBuilding>,
-                With<crate::prop::AshlarProp>,
-            )>,
+            With<crate::baked::AshlarBuilding>,
             With<crate::baked::AshlarSpawned>,
         ),
     >,
     meshes: Query<(&GlobalTransform, Option<&Aabb>), With<Mesh3d>>,
     pieces: Query<Option<&MeshTag>, With<MeshMaterial3d<AntiTilingMaterial>>>,
 ) {
-    for (root, global, children, flat, measured) in &roots {
-        if measured && !global.is_changed() && !children.is_changed() {
+    for (root, global, children, overrides, flat, measured) in &roots {
+        let ov_changed = overrides.as_ref().is_some_and(DetectChanges::is_changed);
+        if measured && !global.is_changed() && !children.is_changed() && !ov_changed {
             continue;
         }
         let mut all_bounded = true;
@@ -331,11 +1488,7 @@ fn tag_bases(
             }
         }
         let base = lowest.unwrap_or_else(|| global.translation().y);
-        let tag = if flat {
-            NO_GRADIENT_TAG
-        } else {
-            base_tag(base)
-        };
+        let tag = pack_instance_tag(Some(base), !flat, overrides.as_deref());
         for child in children.iter() {
             if let Ok(have) = pieces.get(child)
                 && have.is_none_or(|t| t.0 != tag)
@@ -345,6 +1498,214 @@ fn tag_bases(
         }
         if all_bounded && !measured {
             commands.entity(root).insert(BaseMeasured);
+        }
+    }
+}
+
+/// Canopy, shrub, fern and reed wind weather for [`AntiTilingMaterial`] meshes
+/// carrying 6-bit baked `wind_weight` attributes.
+///
+/// When present, [`AshlarWind`] drives [`AntiTilingUniform::wind`] directly.
+/// When absent and the `strands` feature is enabled,
+/// `StrandWind` automatically drives canopy and reed
+/// sway in lockstep (`strength * 14.0`, zero when `StrandWind::still()` is active).
+#[derive(Resource, Clone, Copy, Debug, PartialEq)]
+pub struct AshlarWind {
+    /// World XZ wind direction (normalised when uploaded; zero vector disables wind).
+    pub direction: Vec2,
+    /// Peak tip sway amplitude in metres for a full-weight (`1.0`) canopy or reed tip.
+    pub strength: f32,
+    /// Primary branch and stem sway frequency in Hz.
+    pub sway_hertz: f32,
+}
+
+impl Default for AshlarWind {
+    fn default() -> Self {
+        Self {
+            direction: Vec2::new(1.0, 0.35),
+            strength: 0.168,
+            sway_hertz: 0.85,
+        }
+    }
+}
+
+impl AshlarWind {
+    /// Zero-displacement wind for deterministic reference captures.
+    #[must_use]
+    pub fn still() -> Self {
+        Self {
+            strength: 0.0,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn uniform_vec4(self) -> Vec4 {
+        let dir = self.direction.try_normalize().unwrap_or(Vec2::ZERO);
+        let strength = if dir == Vec2::ZERO {
+            0.0
+        } else {
+            self.strength.max(0.0)
+        };
+        let fallback = Vec2::new(0.943_858_3, 0.330_350_4);
+        let encoded_dir = if dir == Vec2::ZERO { fallback } else { dir };
+        Vec4::new(
+            encoded_dir.x,
+            encoded_dir.y,
+            strength,
+            self.sway_hertz.max(0.05),
+        )
+    }
+}
+
+#[allow(clippy::needless_pass_by_value, reason = "Bevy system parameters")]
+fn drive_surface_wind(
+    ashlar_wind: Option<Res<AshlarWind>>,
+    #[cfg(feature = "strands")] strand_wind: Option<Res<crate::wind::StrandWind>>,
+    mut events: MessageReader<AssetEvent<AntiTilingMaterial>>,
+    mut materials: ResMut<Assets<AntiTilingMaterial>>,
+) {
+    let (target, changed) = if let Some(wind) = ashlar_wind {
+        (wind.uniform_vec4(), wind.is_changed())
+    } else {
+        #[cfg(feature = "strands")]
+        {
+            if let Some(strand) = strand_wind {
+                let mapped = AshlarWind {
+                    direction: strand.direction,
+                    strength: strand.strength.max(0.0) * 14.0,
+                    sway_hertz: (strand.gust_hertz * 0.425).clamp(0.2, 2.5),
+                };
+                (mapped.uniform_vec4(), strand.is_changed())
+            } else {
+                (AntiTilingUniform::default().wind, false)
+            }
+        }
+        #[cfg(not(feature = "strands"))]
+        {
+            (AntiTilingUniform::default().wind, false)
+        }
+    };
+
+    if changed {
+        events.clear();
+        for (_, material) in materials.iter_mut() {
+            if material.extension.uniform.wind != target {
+                material.extension.uniform.wind = target;
+            }
+        }
+        return;
+    }
+
+    for event in events.read() {
+        if let AssetEvent::Added { id } = event
+            && let Some(mut material) = materials.get_mut(*id)
+            && material.extension.uniform.wind != target
+        {
+            material.extension.uniform.wind = target;
+        }
+    }
+}
+
+/// Dynamic scene-wide wetness, standing cavity/relief puddles, and concentric
+/// raindrop ripples for [`AntiTilingMaterial`] surfaces and
+/// [`WaterProfile`](ashlar::WaterProfile) bodies.
+///
+/// Defaults to [`AshlarWetness::dry`] so scenes remain completely dry unless
+/// weather is configured. Baked `sky_visibility` automatically shelters indoor
+/// rooms, porches, eaves and under-bridge vaults from outdoor rain and puddles.
+#[derive(Resource, Clone, Copy, Debug, PartialEq)]
+pub struct AshlarWetness {
+    /// Overall porous surface dampness in `[0.0, 1.0]` (darkens rough dielectrics
+    /// and adds a thin specular water film on exposed outdoor surfaces).
+    pub wetness: f32,
+    /// Active rainfall intensity in `[0.0, 1.0]` (drives expanding concentric
+    /// raindrop ripples on puddles and rivers plus subtle vertical runoff streaks).
+    pub rain_intensity: f32,
+    /// Standing water puddle coverage on upward-facing outdoor surfaces in `[0.0, 1.0]`,
+    /// filling mortar joints and low terrain splat relief before submerging proud stones.
+    pub puddle_coverage: f32,
+    /// Playback speed multiplier for raindrop ripples and wall runoff (`1.0` = real time).
+    pub ripple_speed: f32,
+}
+
+impl Default for AshlarWetness {
+    fn default() -> Self {
+        Self::dry()
+    }
+}
+
+impl AshlarWetness {
+    /// Completely dry clear-weather default.
+    #[must_use]
+    pub const fn dry() -> Self {
+        Self {
+            wetness: 0.0,
+            rain_intensity: 0.0,
+            puddle_coverage: 0.0,
+            ripple_speed: 1.0,
+        }
+    }
+
+    /// Post-shower damp stone and mirror-still courtyard puddles with no active rainfall.
+    #[must_use]
+    pub const fn post_rain() -> Self {
+        Self {
+            wetness: 0.80,
+            rain_intensity: 0.0,
+            puddle_coverage: 0.68,
+            ripple_speed: 1.0,
+        }
+    }
+
+    /// Active rainstorm with soaked masonry, deep puddles and concentric raindrop ripples.
+    #[must_use]
+    pub const fn rainstorm() -> Self {
+        Self {
+            wetness: 0.92,
+            rain_intensity: 0.88,
+            puddle_coverage: 0.80,
+            ripple_speed: 1.0,
+        }
+    }
+
+    pub(crate) fn uniform_vec4(self) -> Vec4 {
+        Vec4::new(
+            self.wetness.clamp(0.0, 1.0),
+            self.rain_intensity.clamp(0.0, 1.0),
+            self.puddle_coverage.clamp(0.0, 1.0),
+            self.ripple_speed.max(0.0),
+        )
+    }
+}
+
+#[allow(clippy::needless_pass_by_value, reason = "Bevy system parameters")]
+fn drive_surface_wetness(
+    ashlar_wetness: Option<Res<AshlarWetness>>,
+    mut events: MessageReader<AssetEvent<AntiTilingMaterial>>,
+    mut materials: ResMut<Assets<AntiTilingMaterial>>,
+) {
+    let (target, changed) = if let Some(wetness) = ashlar_wetness {
+        (wetness.uniform_vec4(), wetness.is_changed())
+    } else {
+        (AntiTilingUniform::default().weather_wetness, false)
+    };
+
+    if changed {
+        events.clear();
+        for (_, material) in materials.iter_mut() {
+            if material.extension.uniform.weather_wetness != target {
+                material.extension.uniform.weather_wetness = target;
+            }
+        }
+        return;
+    }
+
+    for event in events.read() {
+        if let AssetEvent::Added { id } = event
+            && let Some(mut material) = materials.get_mut(*id)
+            && material.extension.uniform.weather_wetness != target
+        {
+            material.extension.uniform.weather_wetness = target;
         }
     }
 }
@@ -369,10 +1730,19 @@ impl Plugin for AntiTilingPlugin {
             app.add_plugins(MaterialPlugin::<AntiTilingMaterial>::default());
         }
         if !app.world().contains_resource::<BaseTagging>() {
-            app.insert_resource(BaseTagging).add_systems(
-                PostUpdate,
-                tag_bases.after(bevy::transform::TransformSystems::Propagate),
-            );
+            app.insert_resource(BaseTagging)
+                .add_systems(
+                    Update,
+                    (
+                        assemble_pending_splat_arrays,
+                        drive_surface_wind,
+                        drive_surface_wetness,
+                    ),
+                )
+                .add_systems(
+                    PostUpdate,
+                    tag_bases.after(bevy::transform::TransformSystems::Propagate),
+                );
         }
     }
 
@@ -482,7 +1852,7 @@ mod tests {
     fn the_shader_has_both_passes_and_the_bindings_the_extension_declares() {
         assert!(WGSL.contains("#ifdef PREPASS_PIPELINE"));
         assert_eq!(WGSL.matches("@fragment").count(), 3);
-        for binding in 100..=106 {
+        for binding in 100..=113 {
             assert!(
                 WGSL.contains(&format!("@binding({binding})")),
                 "binding {binding}"
@@ -516,5 +1886,251 @@ mod tests {
                 .resource::<Assets<AntiTilingMaterial>>()
                 .contains(&material)
         );
+    }
+
+    #[test]
+    fn water_micro_detail_and_translucency_populate_extension_uniforms() {
+        let water_def = ashlar::MaterialDefinition {
+            roughness: 0.06,
+            water: Some(ashlar::WaterProfile {
+                deep_color: [0.01, 0.04, 0.06],
+                clarity: 1.9,
+                wave_amplitude: 0.45,
+                wave_speed: 1.25,
+                flow_direction: [3.0, 4.0],
+                foam_strength: 0.75,
+            }),
+            ..ashlar::MaterialDefinition::default()
+        };
+        let built_water = ashlar_surface_for(StandardMaterial::default(), &water_def);
+        assert_eq!(built_water.base.alpha_mode, AlphaMode::Blend);
+        assert_eq!(built_water.base.metallic, 0.0);
+        assert_eq!(
+            built_water.extension.uniform.water_optics,
+            Vec4::new(0.01, 0.04, 0.06, 1.9)
+        );
+        assert!(
+            (built_water.extension.uniform.water_waves.x - 0.6).abs() < 1e-5
+                && (built_water.extension.uniform.water_waves.y - 0.8).abs() < 1e-5
+        );
+        assert_eq!(built_water.extension.uniform.water_waves.z, 0.45);
+        assert_eq!(built_water.extension.uniform.water_waves.w, 0.75);
+        assert_eq!(built_water.extension.uniform.smart_extra.w, 1.25);
+
+        let leaf_def = ashlar::MaterialDefinition {
+            diffuse_transmission: 0.42,
+            smart: Some(ashlar::SmartProfile {
+                tint_variation: 0.15,
+                micro_detail: 0.36,
+                ..ashlar::SmartProfile::default()
+            }),
+            ..ashlar::MaterialDefinition::default()
+        };
+        let built_leaf = ashlar_surface_for(StandardMaterial::default(), &leaf_def);
+        assert_eq!(built_leaf.base.thickness, 0.08);
+        assert_eq!(
+            built_leaf.extension.uniform.smart_extra,
+            Vec4::new(0.15, 0.36, 0.42, 0.0)
+        );
+    }
+
+    #[test]
+    fn parallax_height_binds_only_when_depth_and_map_are_present() {
+        let height_handle = Handle::<Image>::Uuid(Uuid::from_u128(77), std::marker::PhantomData);
+        let pom_def = ashlar::MaterialDefinition {
+            parallax_depth: 0.024,
+            anti_tiling: Some(ashlar::AntiTiling::default()),
+            ..ashlar::MaterialDefinition::default()
+        };
+        let with_map = ashlar_surface_with_height(textured(), &pom_def, Some(height_handle));
+        assert!(with_map.extension.height.is_some());
+        assert_eq!(with_map.extension.uniform.variation.w, 0.024);
+
+        let without_map = ashlar_surface_with_height(textured(), &pom_def, None);
+        assert!(without_map.extension.height.is_none());
+        assert_eq!(without_map.extension.uniform.variation.w, 0.0);
+    }
+
+    #[test]
+    fn ashlar_wind_drives_existing_and_newly_added_materials() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Shader>()
+            .init_asset::<Image>()
+            .init_asset::<Mesh>()
+            .init_asset::<StandardMaterial>()
+            .insert_resource(AshlarWind {
+                direction: Vec2::new(0.0, 1.0),
+                strength: 0.32,
+                sway_hertz: 1.1,
+            })
+            .add_plugins(AntiTilingPlugin);
+        app.finish();
+        app.cleanup();
+
+        let mat = app
+            .world_mut()
+            .resource_mut::<Assets<AntiTilingMaterial>>()
+            .add(anti_tile(textured(), &ashlar::AntiTiling::default()));
+        app.update();
+
+        let got = app
+            .world()
+            .resource::<Assets<AntiTilingMaterial>>()
+            .get(&mat)
+            .expect("material present")
+            .extension
+            .uniform
+            .wind;
+        assert_eq!(got, Vec4::new(0.0, 1.0, 0.32, 1.1));
+
+        *app.world_mut().resource_mut::<AshlarWind>() = AshlarWind::still();
+        app.update();
+        let still = app
+            .world()
+            .resource::<Assets<AntiTilingMaterial>>()
+            .get(&mat)
+            .expect("material present")
+            .extension
+            .uniform
+            .wind;
+        assert_eq!(still.z, 0.0);
+    }
+
+    #[test]
+    fn stack_splat_array_image_stacks_matching_and_plain_layers_into_d2_array() {
+        let make_layer = |byte: u8| {
+            Image::new(
+                Extent3d {
+                    width: 8,
+                    height: 8,
+                    depth_or_array_layers: 1,
+                },
+                TextureDimension::D2,
+                vec![byte; 8 * 8 * 4],
+                TextureFormat::Rgba8UnormSrgb,
+                RenderAssetUsages::default(),
+            )
+        };
+        let l0 = make_layer(40);
+        let l2 = make_layer(160);
+        let l3 = make_layer(220);
+        let stacked = stack_splat_array_image(
+            [Some(&l0), None, Some(&l2), Some(&l3)],
+            TextureFormat::Rgba8UnormSrgb,
+            &[255, 255, 255, 255],
+        );
+        assert_eq!(stacked.texture_descriptor.size.width, 8);
+        assert_eq!(stacked.texture_descriptor.size.height, 8);
+        assert_eq!(stacked.texture_descriptor.size.depth_or_array_layers, 4);
+        assert_eq!(
+            stacked
+                .texture_view_descriptor
+                .as_ref()
+                .and_then(|d| d.dimension),
+            Some(TextureViewDimension::D2Array)
+        );
+        let bytes = stacked.data.as_deref().expect("stacked bytes");
+        assert_eq!(bytes.len(), 4 * 8 * 8 * 4);
+        assert_eq!(bytes[0], 40);
+        assert_eq!(bytes[2 * 8 * 8 * 4], 160);
+        assert_eq!(bytes[3 * 8 * 8 * 4], 220);
+    }
+
+    #[test]
+    fn subsurface_horizon_occlusion_and_wetness_populate_and_drive_uniforms() {
+        let snow_def = ashlar::MaterialDefinition {
+            subsurface: Some(ashlar::SubsurfaceProfile {
+                color: [0.55, 0.85, 1.25],
+                strength: 0.58,
+                distortion: 0.42,
+                power: 3.6,
+            }),
+            horizon_occlusion: Some(1.35),
+            ..ashlar::MaterialDefinition::default()
+        };
+        let built = ashlar_surface_for(textured(), &snow_def);
+        assert_eq!(
+            built.extension.uniform.subsurface,
+            Vec4::new(0.55, 0.85, 1.25, 0.42)
+        );
+        assert_eq!(
+            built.extension.uniform.surface_polish,
+            Vec4::new(3.6, 1.35, 1.0, 0.58)
+        );
+
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Shader>()
+            .init_asset::<Image>()
+            .init_asset::<Mesh>()
+            .init_asset::<StandardMaterial>()
+            .insert_resource(AshlarWetness::rainstorm())
+            .add_plugins(AntiTilingPlugin);
+        app.finish();
+        app.cleanup();
+
+        let mat_handle = app
+            .world_mut()
+            .resource_mut::<Assets<AntiTilingMaterial>>()
+            .add(built);
+        app.update();
+
+        let wet = app
+            .world()
+            .resource::<Assets<AntiTilingMaterial>>()
+            .get(&mat_handle)
+            .expect("material present")
+            .extension
+            .uniform
+            .weather_wetness;
+        assert_eq!(wet, Vec4::new(0.92, 0.88, 0.80, 1.0));
+    }
+
+    #[test]
+    fn multi_lobe_and_stained_glass_profiles_populate_uniforms_and_blend_mode() {
+        let hero_def = ashlar::MaterialDefinition {
+            clearcoat: Some(ashlar::ClearcoatProfile {
+                strength: 0.88,
+                roughness: 0.06,
+            }),
+            anisotropy: Some(ashlar::AnisotropyProfile {
+                strength: 0.78,
+                rotation: 1.57,
+            }),
+            sheen: Some(ashlar::SheenProfile {
+                color: [0.42, 0.30, 0.14],
+                roughness: 0.48,
+            }),
+            ..ashlar::MaterialDefinition::default()
+        };
+        let built = ashlar_surface_for(textured(), &hero_def);
+        assert_eq!(
+            built.extension.uniform.lobe_coat_aniso,
+            Vec4::new(0.88, 0.06, 0.78, 1.57)
+        );
+        assert_eq!(
+            built.extension.uniform.lobe_sheen,
+            Vec4::new(0.42, 0.30, 0.14, 0.48)
+        );
+        assert_eq!(built.extension.uniform.surface_polish.z, 0.0);
+
+        let glass_def = ashlar::MaterialDefinition {
+            stained_glass: Some(ashlar::StainedGlassProfile {
+                transmission: 0.86,
+                thickness: 0.72,
+                ior: 1.52,
+                glow: 0.50,
+            }),
+            ..ashlar::MaterialDefinition::default()
+        };
+        let glass = ashlar_surface_for(textured(), &glass_def);
+        assert_eq!(
+            glass.extension.uniform.lobe_glass,
+            Vec4::new(0.86, 0.72, 1.52, 0.50)
+        );
+        assert_eq!(glass.base.alpha_mode, AlphaMode::Blend);
+        assert_eq!(glass.extension.uniform.surface_polish.y, 0.0);
+        assert_eq!(glass.extension.uniform.surface_polish.z, 0.0);
     }
 }

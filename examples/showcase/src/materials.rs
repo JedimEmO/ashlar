@@ -20,12 +20,19 @@ use ashlar_material::{
 pub fn graphs() -> MaterialGraphLibrary {
     let mut library = ashlar_material::stdlib::graphs();
     for graph in [
+        ashlar_material::foliage::broadleaf_sprig(),
+        ashlar_material::foliage::pine_bough(),
+        ashlar_material::foliage::fern_frond(),
+        ashlar_material::foliage::reed_blades(),
         concrete_wet(),
         concrete_cut_aware(),
         brick_weathered(),
         strip(),
     ] {
         library.insert(graph);
+    }
+    if let Ok(trim) = ashlar_material::trim_sheet::architectural_trim_sheet() {
+        library.insert(trim.graph);
     }
     library
 }

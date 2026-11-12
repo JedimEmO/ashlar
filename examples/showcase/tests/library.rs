@@ -17,6 +17,8 @@ fn every_building_slot_and_parameter_resolves_in_the_shared_library() {
         Scene::CorporateBlock,
         Scene::CorporateBlockMerged,
         Scene::Interior,
+        Scene::Villa,
+        Scene::TimberCottage,
         Scene::ScifiKit,
         Scene::ScifiOutpost,
         Scene::ScifiColony,
@@ -25,6 +27,7 @@ fn every_building_slot_and_parameter_resolves_in_the_shared_library() {
         Scene::Metropolis,
         Scene::CityTower,
         Scene::CityLandmark,
+        Scene::HeroGallery,
     ] {
         let building = building(scene).expect("building");
         definitions.check_for(&building).expect("all slots resolve");

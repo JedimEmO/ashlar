@@ -26,13 +26,15 @@
 //! half float's step is centimetres and a texture would swim across the face.
 //! A `u16` across the mesh's range is a step of its extent over 65 535 for the
 //! positions and the UVs alike.
-use crate::TriangleMesh;
+use std::collections::BTreeMap;
+
+use crate::{TriangleMesh, VertexData};
 
 /// Why a mesh could not be cooked or read back.
 #[derive(Debug, thiserror::Error)]
 pub enum CookedMeshError {
-    /// The source mesh cannot be cooked: arrays that disagree, nothing to
-    /// draw, or vertex data that only a prop holds.
+    /// The source mesh cannot be cooked: arrays that disagree or nothing to
+    /// draw.
     #[error("cannot cook the mesh: {0}")]
     Source(String),
     /// The tangent generator refused the mesh.
@@ -86,16 +88,26 @@ impl CookedIndices {
 pub struct CookedMesh {
     /// Positions in metres, in the frame the cook put them in.
     pub positions: Vec<[f32; 3]>,
-    /// Unit normals.
+    /// Unit normals (decoded from [`Self::oct_frames`] for CPU callers).
     pub normals: Vec<[f32; 3]>,
     /// Unit tangents with the handedness in `w`, as Bevy's `ATTRIBUTE_TANGENT`
-    /// holds them.
+    /// holds them (decoded from [`Self::oct_frames`] and `surface_data[i][3]`).
     pub tangents: Vec<[f32; 4]>,
+    /// Packed octahedral normal (`[0..2]`) + octahedral tangent (`[2..4]`)
+    /// `Snorm16x4` frame uploaded directly to the 32-byte GPU vertex layout.
+    pub oct_frames: Vec<[i16; 4]>,
+    /// Packed `[local_ao, sky_visibility, signed_curvature, flags]` `Unorm8x4`
+    /// surface word uploaded directly to the 32-byte GPU vertex layout.
+    pub surface_data: Vec<[u8; 4]>,
     /// Texture coordinates in metres.
     pub uvs: Vec<[f32; 2]>,
     /// The cut flag as `[flag, 0]` per vertex, or `None` for a mesh with no
     /// cut face at all, which costs a renderer no vertex bytes.
     pub cut: Option<Vec<[f32; 2]>>,
+    /// Linear RGBA per vertex, if the source mesh carried colours.
+    pub colors: Option<Vec<[f32; 4]>>,
+    /// Named per-vertex streams, reordered with the vertices.
+    pub attributes: BTreeMap<String, VertexData>,
     /// Triangle list indices.
     pub indices: CookedIndices,
 }
@@ -116,12 +128,14 @@ impl CookedMesh {
     }
 }
 
-const VERTEX_BYTES: usize = 20;
-const HEADER_BYTES: usize = 12 + 24 + 16 + 4;
+const VERTEX_BYTES: usize = 24;
+const HEADER_BYTES: usize = 12 + 24 + 16 + 8;
 const FLAG_CUT: u8 = 1;
 const FLAG_TANGENT_FLIPPED: u8 = 2;
 const RECORD_WIDE_INDICES: u32 = 1;
 const RECORD_HAS_CUT: u32 = 2;
+const RECORD_HAS_COLORS: u32 = 4;
+const RECORD_HAS_ATTRIBUTES: u32 = 8;
 
 type Packed = [u8; VERTEX_BYTES];
 
@@ -260,28 +274,40 @@ fn codec(error: &impl std::fmt::Display) -> CookedMeshError {
 ///
 /// # Errors
 ///
-/// A mesh whose arrays disagree, one with vertex colours or attributes (only a
-/// prop holds those), one with nothing to draw, or one the tangent generator
-/// or the coder refuses.
+/// A mesh whose arrays disagree, one with nothing to draw, or one the tangent
+/// generator or the coder refuses.
 ///
 /// `tangents` is [`TangentFn`]: the cook does not choose the algorithm.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::too_many_lines,
-    reason = "the renderer is the f64 to f32 boundary, counts are checked against u32, and the cook is one pipeline"
-)]
 pub fn encode_mesh(
     mesh: &TriangleMesh,
     pivot: [f32; 3],
     tangents: TangentFn<'_>,
 ) -> Result<Vec<u8>, CookedMeshError> {
-    if !mesh.is_consistent() {
-        return Err(CookedMeshError::Source("its arrays disagree".into()));
-    }
-    if mesh.has_vertex_data() {
-        return Err(CookedMeshError::Source(
-            "a building mesh carries no colours or attributes".into(),
-        ));
+    encode_mesh_with_surface(mesh, pivot, tangents, None)
+}
+
+/// Cook `mesh` about `pivot`, optionally supplying pre-baked per-vertex
+/// `[local_ao, sky_visibility, signed_curvature, flags]` from the building or
+/// prop [`crate::occlusion::OccluderBvh`].
+///
+/// # Errors
+///
+/// Returns [`CookedMeshError`] if `mesh` is inconsistent, empty, rejected by
+/// `tangents`, or fails `meshopt` encoding.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::too_many_lines,
+    reason = "the renderer is the f64 to f32 boundary, counts are checked against u32, and the cook is one pipeline"
+)]
+pub fn encode_mesh_with_surface(
+    mesh: &TriangleMesh,
+    pivot: [f32; 3],
+    tangents: TangentFn<'_>,
+    precomputed_surface: Option<&[[u8; 4]]>,
+) -> Result<Vec<u8>, CookedMeshError> {
+    if let Err(error) = mesh.check("mesh") {
+        return Err(CookedMeshError::Source(error.to_string()));
     }
     if mesh.positions.is_empty() || mesh.indices.is_empty() {
         return Err(CookedMeshError::Source("it draws nothing".into()));
@@ -323,10 +349,33 @@ pub fn encode_mesh(
         ));
     }
     let cut = cut_flags(mesh);
+    let fallback_curvature = if precomputed_surface.is_none() {
+        crate::occlusion::compute_signed_curvature(mesh)
+    } else {
+        Vec::new()
+    };
+    let wind_attr = match mesh.attributes.get("ashlar:wind_weight") {
+        Some(VertexData::F32(w)) => Some(w.as_slice()),
+        _ => None,
+    };
+    let ao_sky_attr = match mesh.attributes.get("ashlar:ao_sky") {
+        Some(VertexData::F32x2(v)) => Some(v.as_slice()),
+        _ => None,
+    };
+    let curv_attr = match mesh.attributes.get("ashlar:curvature") {
+        Some(VertexData::F32(v)) => Some(v.as_slice()),
+        _ => None,
+    };
 
-    // Reorder for the vertex cache and the fetch: the coder wants the locality
-    // and the GPU gets it too. The unreferenced vertices drop out here.
+    // Reorder for vertex cache, overdraw and vertex fetch.
     let mut indices = meshopt::optimize_vertex_cache(&mesh.indices, count);
+    if let Ok(adapter) = meshopt::VertexDataAdapter::new(
+        meshopt::typed_to_bytes(&narrowed.positions),
+        std::mem::size_of::<[f32; 3]>(),
+        0,
+    ) {
+        meshopt::optimize_overdraw_in_place(&mut indices, &adapter, 1.05);
+    }
     let ids: Vec<u32> = (0..count as u32).collect();
     let order = meshopt::optimize_vertex_fetch(&mut indices, &ids);
 
@@ -342,27 +391,45 @@ pub fn encode_mesh(
             let p = narrowed.positions[id];
             let uv = narrowed.uvs[id];
             let t = tangents[id];
-            let mut flags = 0;
+            let mut surf = if let Some(s) = precomputed_surface.and_then(|s| s.get(id)).copied() {
+                s
+            } else {
+                [255, 255, fallback_curvature[id], 0]
+            };
+            if let Some(&[ao_f, sky_f]) = ao_sky_attr.and_then(|a| a.get(id)) {
+                surf[0] = (ao_f.clamp(0.0, 1.0) * 255.0).round() as u8;
+                surf[1] = (sky_f.clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+            if let Some(&curv_f) = curv_attr.and_then(|c| c.get(id)) {
+                surf[2] = ((curv_f.clamp(-1.0, 1.0) * 0.5 + 0.5) * 255.0).round() as u8;
+            }
+            let mut flags = surf[3] & !0x03;
+            if let Some(&w) = wind_attr.and_then(|w| w.get(id)) {
+                let w6 = (w.clamp(0.0, 1.0) * 63.0).round() as u8;
+                flags = w6 << 2;
+            }
             if cut.as_ref().is_some_and(|cut| cut[id]) {
                 flags |= FLAG_CUT;
             }
             if t[3] < 0.0 {
                 flags |= FLAG_TANGENT_FLIPPED;
             }
+            surf[3] = flags;
+
             let mut out = [0_u8; VERTEX_BYTES];
             for axis in 0..3 {
                 let q = quantise(p[axis], pos_min[axis], pos_extent[axis]);
                 out[axis * 2..axis * 2 + 2].copy_from_slice(&q.to_le_bytes());
             }
-            out[6] = flags;
+            out[6..10].copy_from_slice(&surf);
             for axis in 0..2 {
                 let q = quantise(uv[axis], uv_min[axis], uv_extent[axis]);
-                out[8 + axis * 2..10 + axis * 2].copy_from_slice(&q.to_le_bytes());
+                out[12 + axis * 2..14 + axis * 2].copy_from_slice(&q.to_le_bytes());
             }
             let n = oct_encode(narrowed.normals[id]);
             let tn = oct_encode([t[0], t[1], t[2]]);
             for (slot, value) in n.into_iter().chain(tn).enumerate() {
-                out[12 + slot * 2..14 + slot * 2].copy_from_slice(&value.to_le_bytes());
+                out[16 + slot * 2..18 + slot * 2].copy_from_slice(&value.to_le_bytes());
             }
             out
         })
@@ -379,6 +446,13 @@ pub fn encode_mesh(
     if cut.is_some() {
         flags |= RECORD_HAS_CUT;
     }
+    if mesh.colors.is_some() {
+        flags |= RECORD_HAS_COLORS;
+    }
+    if !mesh.attributes.is_empty() {
+        flags |= RECORD_HAS_ATTRIBUTES;
+    }
+    let order_usize: Vec<usize> = order.iter().map(|&id| id as usize).collect();
     let mut out = Vec::with_capacity(HEADER_BYTES + vertex_bytes.len() + index_bytes.len());
     out.extend_from_slice(&(vertices.len() as u32).to_le_bytes());
     out.extend_from_slice(&(indices.len() as u32).to_le_bytes());
@@ -392,9 +466,61 @@ pub fn encode_mesh(
         out.extend_from_slice(&value.to_le_bytes());
     }
     out.extend_from_slice(&(vertex_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(index_bytes.len() as u32).to_le_bytes());
     out.extend_from_slice(&vertex_bytes);
     out.extend_from_slice(&index_bytes);
+    if let Some(colors) = &mesh.colors {
+        for &id in &order_usize {
+            for channel in colors[id] {
+                out.extend_from_slice(&channel.to_le_bytes());
+            }
+        }
+    }
+    if !mesh.attributes.is_empty() {
+        out.extend_from_slice(&(mesh.attributes.len() as u32).to_le_bytes());
+        for (name, data) in &mesh.attributes {
+            let gathered = data.gather(&order_usize);
+            out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            write_attribute(&gathered, &mut out);
+        }
+    }
     Ok(out)
+}
+
+fn write_attribute(data: &VertexData, out: &mut Vec<u8>) {
+    match data {
+        VertexData::F32(values) => {
+            out.extend_from_slice(&0_u32.to_le_bytes());
+            for v in values {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        VertexData::F32x2(values) => {
+            out.extend_from_slice(&1_u32.to_le_bytes());
+            for v in values.iter().flatten() {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        VertexData::F32x3(values) => {
+            out.extend_from_slice(&2_u32.to_le_bytes());
+            for v in values.iter().flatten() {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        VertexData::F32x4(values) => {
+            out.extend_from_slice(&3_u32.to_le_bytes());
+            for v in values.iter().flatten() {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        VertexData::U32(values) => {
+            out.extend_from_slice(&4_u32.to_le_bytes());
+            for v in values {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
 }
 
 struct Reader<'a> {
@@ -435,6 +561,10 @@ impl<'a> Reader<'a> {
 ///
 /// A record that is truncated, whose coded streams do not decode, whose bounds
 /// are not numbers, or that has an index past its vertices.
+#[allow(
+    clippy::too_many_lines,
+    reason = "decodes the complete v2 mesh record header, meshopt streams, octahedral frames and optional attributes in one pass"
+)]
 pub fn decode_mesh(record: &[u8]) -> Result<CookedMesh, CookedMeshError> {
     let mut reader = Reader {
         bytes: record,
@@ -443,7 +573,8 @@ pub fn decode_mesh(record: &[u8]) -> Result<CookedMesh, CookedMeshError> {
     let vertex_count = reader.u32()? as usize;
     let index_count = reader.u32()? as usize;
     let flags = reader.u32()?;
-    if flags & !(RECORD_WIDE_INDICES | RECORD_HAS_CUT) != 0 {
+    let known = RECORD_WIDE_INDICES | RECORD_HAS_CUT | RECORD_HAS_COLORS | RECORD_HAS_ATTRIBUTES;
+    if flags & !known != 0 {
         return Err(CookedMeshError::Record(format!("unknown flags {flags:#x}")));
     }
     if !index_count.is_multiple_of(3) || vertex_count == 0 || index_count == 0 {
@@ -467,8 +598,9 @@ pub fn decode_mesh(record: &[u8]) -> Result<CookedMesh, CookedMeshError> {
         *value = reader.f32()?;
     }
     let vertex_len = reader.u32()? as usize;
+    let index_len = reader.u32()? as usize;
     let vertex_bytes = reader.take(vertex_len)?;
-    let index_bytes = &record[reader.at..];
+    let index_bytes = reader.take(index_len)?;
     let vertices: Vec<Packed> =
         meshopt::decode_vertex_buffer(vertex_bytes, vertex_count).map_err(|e| codec(&e))?;
     let indices = if flags & RECORD_WIDE_INDICES == 0 {
@@ -487,12 +619,24 @@ pub fn decode_mesh(record: &[u8]) -> Result<CookedMesh, CookedMeshError> {
     if !in_range {
         return Err(CookedMeshError::Record("an index past the vertices".into()));
     }
+    let colors = (flags & RECORD_HAS_COLORS != 0)
+        .then(|| read_colors(vertex_count, &mut reader))
+        .transpose()?;
+    let attributes = if flags & RECORD_HAS_ATTRIBUTES != 0 {
+        read_attributes(vertex_count, &mut reader)?
+    } else {
+        BTreeMap::new()
+    };
     let mut mesh = CookedMesh {
         positions: Vec::with_capacity(vertex_count),
         normals: Vec::with_capacity(vertex_count),
         tangents: Vec::with_capacity(vertex_count),
+        oct_frames: Vec::with_capacity(vertex_count),
+        surface_data: Vec::with_capacity(vertex_count),
         uvs: Vec::with_capacity(vertex_count),
         cut: (flags & RECORD_HAS_CUT != 0).then(|| Vec::with_capacity(vertex_count)),
+        colors,
+        attributes,
         indices,
     };
     let u16_at = |v: &Packed, at: usize| u16::from_le_bytes([v[at], v[at + 1]]);
@@ -500,20 +644,186 @@ pub fn decode_mesh(record: &[u8]) -> Result<CookedMesh, CookedMeshError> {
     for v in &vertices {
         mesh.positions
             .push([0, 1, 2].map(|a| dequantise(u16_at(v, a * 2), pos_min[a], pos_extent[a])));
+        let surf = [v[6], v[7], v[8], v[9]];
+        mesh.surface_data.push(surf);
         mesh.uvs
-            .push([0, 1].map(|a| dequantise(u16_at(v, 8 + a * 2), uv_min[a], uv_extent[a])));
-        mesh.normals
-            .push(oct_decode([i16_at(v, 12), i16_at(v, 14)]));
-        let t = oct_decode([i16_at(v, 16), i16_at(v, 18)]);
-        let w = if v[6] & FLAG_TANGENT_FLIPPED != 0 {
+            .push([0, 1].map(|a| dequantise(u16_at(v, 12 + a * 2), uv_min[a], uv_extent[a])));
+        let oct_n = [i16_at(v, 16), i16_at(v, 18)];
+        let oct_t = [i16_at(v, 20), i16_at(v, 22)];
+        mesh.oct_frames
+            .push([oct_n[0], oct_n[1], oct_t[0], oct_t[1]]);
+        mesh.normals.push(oct_decode(oct_n));
+        let t = oct_decode(oct_t);
+        let w = if surf[3] & FLAG_TANGENT_FLIPPED != 0 {
             -1.0
         } else {
             1.0
         };
         mesh.tangents.push([t[0], t[1], t[2], w]);
         if let Some(cut) = &mut mesh.cut {
-            cut.push([if v[6] & FLAG_CUT != 0 { 1.0 } else { 0.0 }, 0.0]);
+            cut.push([if surf[3] & FLAG_CUT != 0 { 1.0 } else { 0.0 }, 0.0]);
         }
     }
+    if reader.at != record.len() {
+        return Err(CookedMeshError::Record("trailing bytes".into()));
+    }
     Ok(mesh)
+}
+
+fn read_colors(
+    vertex_count: usize,
+    reader: &mut Reader<'_>,
+) -> Result<Vec<[f32; 4]>, CookedMeshError> {
+    let mut out = Vec::with_capacity(vertex_count);
+    for _ in 0..vertex_count {
+        out.push([reader.f32()?, reader.f32()?, reader.f32()?, reader.f32()?]);
+    }
+    Ok(out)
+}
+
+fn read_attributes(
+    vertex_count: usize,
+    reader: &mut Reader<'_>,
+) -> Result<BTreeMap<String, VertexData>, CookedMeshError> {
+    let mut attributes = BTreeMap::new();
+    let count = reader.u32()?;
+    for _ in 0..count {
+        let name_len = reader.u32()? as usize;
+        let name = std::str::from_utf8(reader.take(name_len)?)
+            .map_err(|e| CookedMeshError::Record(e.to_string()))?
+            .to_owned();
+        let kind = reader.u32()?;
+        let data = read_attribute(kind, vertex_count, reader)?;
+        if attributes.insert(name, data).is_some() {
+            return Err(CookedMeshError::Record("duplicate vertex attribute".into()));
+        }
+    }
+    Ok(attributes)
+}
+
+fn read_attribute(
+    kind: u32,
+    count: usize,
+    reader: &mut Reader<'_>,
+) -> Result<VertexData, CookedMeshError> {
+    let width = match kind {
+        0 | 4 => 1,
+        1 => 2,
+        2 => 3,
+        3 => 4,
+        _ => {
+            return Err(CookedMeshError::Record(format!(
+                "unknown attribute kind {kind}"
+            )));
+        }
+    };
+    if kind == 4 {
+        let mut values = Vec::with_capacity(count);
+        for _ in 0..count {
+            values.push(reader.u32()?);
+        }
+        return Ok(VertexData::U32(values));
+    }
+    let mut floats = Vec::with_capacity(count * width);
+    for _ in 0..count * width {
+        floats.push(reader.f32()?);
+    }
+    Ok(match width {
+        1 => VertexData::F32(floats),
+        2 => VertexData::F32x2(floats.as_chunks::<2>().0.to_vec()),
+        3 => VertexData::F32x3(floats.as_chunks::<3>().0.to_vec()),
+        _ => VertexData::F32x4(floats.as_chunks::<4>().0.to_vec()),
+    })
+}
+
+/// Decimate `mesh` toward `target_ratio` (`0.05..=1.0`) of its triangle count
+/// using `meshopt`'s quadric error simplifier, bounded by `max_error` (fraction
+/// of mesh extent), and compact unused vertices cleanly.
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "meshopt simplification operates on f32 positions and u32 index counts"
+)]
+pub fn simplify_mesh(mesh: &TriangleMesh, target_ratio: f32, max_error: f32) -> TriangleMesh {
+    let ratio = target_ratio.clamp(0.02, 1.0);
+    if mesh.indices.len() < 12 || ratio >= 0.999 {
+        return mesh.clone();
+    }
+    let positions_f32: Vec<[f32; 3]> = mesh
+        .positions
+        .iter()
+        .map(|p| p.as_vec3().to_array())
+        .collect();
+    let Ok(adapter) = meshopt::VertexDataAdapter::new(
+        meshopt::typed_to_bytes(&positions_f32),
+        std::mem::size_of::<[f32; 3]>(),
+        0,
+    ) else {
+        return mesh.clone();
+    };
+    let target_tris = ((mesh.indices.len() / 3) as f32 * ratio).round().max(2.0) as usize;
+    let target_indices = target_tris * 3;
+    let simplified = meshopt::simplify(
+        &mesh.indices,
+        &adapter,
+        target_indices,
+        max_error.max(1e-4),
+        meshopt::SimplifyOptions::LockBorder,
+        None,
+    );
+    if simplified.len() < 3 {
+        return mesh.clone();
+    }
+
+    // Remap and compact vertices + per-face sources (assigning each simplified
+    // triangle the face source of its first corner's original face, or default).
+    let mut vert_first_source = vec![crate::FaceSource::default(); mesh.positions.len()];
+    for (f_idx, tri) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
+        let src = mesh.sources.get(f_idx).copied().unwrap_or_default();
+        for &vi in tri {
+            vert_first_source[vi as usize] = src;
+        }
+    }
+
+    let mut remap = vec![u32::MAX; mesh.positions.len()];
+    let mut new_indices = Vec::with_capacity(simplified.len());
+    let mut order = Vec::new();
+    let mut new_sources = Vec::with_capacity(simplified.len() / 3);
+
+    for tri in simplified.as_chunks::<3>().0 {
+        if tri[0] == tri[1] || tri[1] == tri[2] || tri[2] == tri[0] {
+            continue;
+        }
+        new_sources.push(vert_first_source[tri[0] as usize]);
+        for &old_v in tri {
+            let slot = &mut remap[old_v as usize];
+            if *slot == u32::MAX {
+                *slot = order.len() as u32;
+                order.push(old_v as usize);
+            }
+            new_indices.push(*slot);
+        }
+    }
+    if new_indices.is_empty() {
+        return mesh.clone();
+    }
+
+    TriangleMesh {
+        positions: order.iter().map(|&i| mesh.positions[i]).collect(),
+        normals: order.iter().map(|&i| mesh.normals[i]).collect(),
+        uvs: order.iter().map(|&i| mesh.uvs[i]).collect(),
+        indices: new_indices,
+        sources: new_sources,
+        colors: mesh
+            .colors
+            .as_ref()
+            .map(|c| order.iter().map(|&i| c[i]).collect()),
+        attributes: mesh
+            .attributes
+            .iter()
+            .map(|(k, v)| (k.clone(), v.gather(&order)))
+            .collect(),
+    }
 }

@@ -224,6 +224,10 @@ pub(crate) fn bound_input(name: &str, period: Period) -> Inferred {
 /// - A buffered filter is wrapped, so it keeps its input's period. A
 ///   [`Blur`](crate::nodes::Blur) takes the multiple of the inputs its own kind
 ///   reads, which for everything but a slope blur is the field alone.
+#[allow(
+    clippy::too_many_lines,
+    reason = "computes tiling periods across every material graph node variant"
+)]
 pub(crate) fn node_period(node: &Node, inputs: &[Resolved]) -> Inferred {
     let of = |name: &str| {
         inputs
@@ -320,34 +324,47 @@ pub(crate) fn node_period(node: &Node, inputs: &[Resolved]) -> Inferred {
             let [u, v] = weave.repeats();
             Inferred::tiled(Period::Tiled { u, v })
         }
+        Node::WoodGrain(wood) => Inferred::tiled(Period::Tiled {
+            u: wood.period[0],
+            v: wood.period[1],
+        }),
+        Node::AnisotropicStreak(streak) => match streak.direction {
+            crate::nodes::StreakDirection::AlongU | crate::nodes::StreakDirection::AlongV => {
+                let [u, v] = streak.base_period();
+                Inferred::tiled(Period::Tiled { u, v })
+            }
+            crate::nodes::StreakDirection::Spun => Inferred::tiled(Period::UNIT),
+        },
+        Node::HammeredMetal(hammered) => Inferred::tiled(Period::Tiled {
+            u: hammered.period[0],
+            v: hammered.period[1],
+        }),
         Node::Pattern(pattern) => Inferred::tiled(Period::Tiled {
             u: pattern.x,
             v: pattern.y,
         }),
         Node::Transform(transform) => transformed(of("input"), transform),
         Node::Mirror(_) => mirrored(of("input")),
-        // A scatter wraps its instances by construction, so what it *drew*
-        // cannot stop it tiling however freely the source ran. Its mask can:
-        // that one is read at the centre of each cell, across the whole repeat,
-        // and the cell a texel at `u = 1` lands in is a whole UV unit along
-        // from the one at `u = 0` — the same value of any field that tiles, and
-        // anybody's guess of one that does not.
-        //
-        // A circle splatter takes the same rule rather than a second one. Its
-        // own arithmetic would in fact close over a free mask — the coordinate
-        // is wrapped before the ring is measured, so every instance centre
-        // lands inside the unit and is read at the same point in every repeat —
-        // but a mask is what an author reaches for to say *where* a scatter
-        // happens, a field the crate has refused to make a promise about is not
-        // a place, and one rule for the two scatters is worth more than the
-        // graphs this refuses. A ring that wants one reads it through something
-        // that tiles, exactly as the output does.
         Node::Tile(_) | Node::CircleSplatter(_) => {
             if of("mask") == Period::Free {
                 Inferred::free(
                     "a scatter reads its mask once per instance, across the whole repeat, so a \
                      mask that does not tile leaves the instances at the seam disagreeing with \
                      the ones a unit along",
+                )
+            } else {
+                Inferred::tiled(Period::UNIT)
+            }
+        }
+        Node::Splatter(splatter) => {
+            if bond_period(splatter.row_offset, splatter.count[1]).is_none() {
+                Inferred::free(
+                    "a row_offset that does not close over count[1] never meets itself at the v seam",
+                )
+            } else if of("mask") == Period::Free {
+                Inferred::free(
+                    "a splatter reads its mask once per cell across the whole repeat, so a free \
+                     mask breaks the seam",
                 )
             } else {
                 Inferred::tiled(Period::UNIT)
@@ -493,6 +510,9 @@ pub(crate) fn node_lattice(node: &Node, inputs: &[Resolved]) -> [u32; 2] {
         // threads of a plain weave are two threads to rasterise whether or not
         // the second crosses the way the first did.
         Node::Weave(weave) => [weave.x, weave.y],
+        Node::WoodGrain(wood) => wood.finest_lattice(),
+        Node::AnisotropicStreak(streak) => streak.finest_lattice(),
+        Node::HammeredMetal(hammered) => hammered.period,
         Node::Pattern(pattern) => [pattern.x, pattern.y],
         Node::Transform(transform) => {
             let source = of("input");
@@ -516,6 +536,35 @@ pub(crate) fn node_lattice(node: &Node, inputs: &[Resolved]) -> [u32; 2] {
                 source[0].saturating_mul(tile.count[0]).max(mask[0]),
                 source[1].saturating_mul(tile.count[1]).max(mask[1]),
             ]
+        }
+        Node::Splatter(splatter) => {
+            let source = match splatter.output {
+                crate::nodes::SplatterOutput::Pattern => {
+                    let pat = of("input");
+                    let h = of("height");
+                    [pat[0].max(h[0]), pat[1].max(h[1])]
+                }
+                crate::nodes::SplatterOutput::Height
+                | crate::nodes::SplatterOutput::CellId
+                | crate::nodes::SplatterOutput::LocalUv => of("height"),
+            };
+            let mask = of("mask");
+            let per_u = squeezed(
+                source[0].saturating_mul(splatter.count[0]),
+                splatter.scale[0],
+            )
+            .max(splatter.count[0]);
+            let per_v = squeezed(
+                source[1].saturating_mul(splatter.count[1]),
+                splatter.scale[1],
+            )
+            .max(splatter.count[1]);
+            if splatter.rotates() {
+                let finest = per_u.max(per_v);
+                [finest.max(mask[0]), finest.max(mask[1])]
+            } else {
+                [per_u.max(mask[0]), per_v.max(mask[1])]
+            }
         }
         Node::Kaleidoscope(kaleidoscope) if kaleidoscope.count == 4 => {
             let source = of("input");

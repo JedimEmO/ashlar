@@ -555,6 +555,23 @@ pub enum Filter {
         /// Which field of the layer this plane holds.
         output: crate::nodes::StrandReliefOutput,
     },
+    /// Per-cell local `[0, 1]` UV coordinates flood-filled across connected
+    /// islands of a scalar cell-ID plane, with optional hashed UV offset.
+    CellUv {
+        /// Amount of per-cell random UV offset in `0..=1`.
+        variation: f32,
+        /// Hash seed for the per-cell UV offset.
+        seed: u32,
+    },
+    /// Per-cell random linear height tilt centred on `0.5`, flood-filled
+    /// across connected islands of a scalar cell-ID plane.
+    CellTilt {
+        /// Hash seed for each island's random tilt direction and slope.
+        seed: u32,
+    },
+    /// Wrapped distance in UV units from each cell texel to the nearest cell
+    /// boundary or background (`<= 0`) texel.
+    CellDistance,
 }
 
 impl Filter {
@@ -599,6 +616,9 @@ impl Filter {
             // decided by lives in [`StrandPlan::key`], which every key that
             // carries a filter code writes beside it.
             Self::Strands { output } => (13, [output.code(), 0]),
+            Self::CellUv { variation, seed } => (14, [variation.to_bits(), seed]),
+            Self::CellTilt { seed } => (15, [seed, 0]),
+            Self::CellDistance => (16, [0, 0]),
         }
     }
 
@@ -654,7 +674,10 @@ impl Filter {
             Self::Occlusion { .. }
             | Self::Distance { .. }
             | Self::Curvature { .. }
-            | Self::Edge { .. } => IrType::Float,
+            | Self::Edge { .. }
+            | Self::CellTilt { .. }
+            | Self::CellDistance => IrType::Float,
+            Self::CellUv { .. } => IrType::Vec2,
             Self::Normal { .. } => IrType::Vec3,
             // Whatever the output holds, and never what was rasterised: a
             // strand plane reads no input plane at all.

@@ -22,10 +22,6 @@ pub enum FaceOrigin {
     /// A cutter subtracted from the operand; the index is the cutter's position
     /// in the operand's geometry, depth first.
     Cutter(u32),
-    /// A damage solid subtracted after the fact; the index is its position in
-    /// the damage list. The faces it exposes belong to no operand and carry
-    /// [`FaceSource::NO_OPERAND`].
-    Damage(u32),
 }
 
 /// Where one triangle came from.
@@ -36,9 +32,7 @@ pub enum FaceOrigin {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FaceSource {
     /// Index of the geometry this face came from, among those handed to the
-    /// mesher in one call. Always 0 out of [`GeometryMesher::mesh`]. A face
-    /// exposed by damage belongs to no operand and carries
-    /// [`FaceSource::NO_OPERAND`].
+    /// mesher in one call. Always 0 out of [`GeometryMesher::mesh`].
     pub operand: u32,
     /// Which surface of that operand.
     pub origin: FaceOrigin,
@@ -51,10 +45,6 @@ impl FaceSource {
         origin: FaceOrigin::Body,
     };
 
-    /// The operand of a face that belongs to no operand: one exposed by
-    /// damage, which lies on the damage solid's surface and not on any member's.
-    pub const NO_OPERAND: u32 = u32::MAX;
-
     /// Cutter `index` of operand 0.
     pub const fn cutter(index: u32) -> Self {
         Self {
@@ -63,7 +53,7 @@ impl FaceSource {
         }
     }
 
-    /// Whether the face was exposed by a subtraction: a cutter or damage.
+    /// Whether the face was exposed by a subtraction.
     pub const fn is_cut(self) -> bool {
         !matches!(self.origin, FaceOrigin::Body)
     }
@@ -124,9 +114,9 @@ impl VertexData {
         }
     }
 
-    /// The values at `order`, in that order: what welding and unwelding make
-    /// of a stream when they renumber the vertices.
-    fn gather(&self, order: &[usize]) -> Self {
+    /// The values at `order`, in that order: what welding, unwelding and
+    /// mesh cooking make of a stream when they renumber the vertices.
+    pub(crate) fn gather(&self, order: &[usize]) -> Self {
         fn pick<T: Copy>(values: &[T], order: &[usize]) -> Vec<T> {
             order.iter().map(|&i| values[i]).collect()
         }
@@ -600,6 +590,149 @@ pub enum UvMode {
         /// Axis of revolution in part space.
         axis: Axis,
     },
+    /// Right-handed world-axis mapping without back-face horizontal mirroring:
+    /// `+Z -> (+X, +Y)`, `-Z -> (-X, +Y)`, `+X -> (-Z, +Y)`, `-X -> (+Z, +Y)`,
+    /// `+Y -> (+X, -Z)`, `-Y -> (+X, +Z)`. Directional brick courses, wood
+    /// grain, and signage stay right-handed on every face.
+    Triplanar,
+    /// Preserve generator-authored intrinsic UVs (such as `[arc_length,
+    /// profile_perimeter]` on [`Shape::Sweep`](crate::Shape::Sweep) or organic
+    /// generators) instead of overwriting them with a world projection.
+    Intrinsic,
+    /// Map intrinsic `[s, t]` (or planar fallback) coordinates into a
+    /// horizontal trim-sheet band `[s * u_scale, v_min + t * (v_max - v_min)]`.
+    TrimBand {
+        /// Lower V boundary of the trim band in `[0, 1]`.
+        v_min: f64,
+        /// Upper V boundary of the trim band in `[0, 1]` (`v_max > v_min`).
+        v_max: f64,
+        /// Horizontal scale factor multiplying arc length `s` into U repeats.
+        u_scale: f64,
+    },
+}
+
+fn default_uv_scale() -> [f64; 2] {
+    [1.0, 1.0]
+}
+
+fn is_unit_uv_scale(scale: &[f64; 2]) -> bool {
+    (scale[0] - 1.0).abs() < f64::EPSILON && (scale[1] - 1.0).abs() < f64::EPSILON
+}
+
+fn is_zero_uv_offset(offset: &[f64; 2]) -> bool {
+    offset[0].abs() < f64::EPSILON && offset[1].abs() < f64::EPSILON
+}
+
+#[cfg_attr(
+    target_pointer_width = "64",
+    expect(clippy::trivially_copy_pass_by_ref, reason = "serde's skip predicate")
+)]
+fn is_zero_uv_rot(rot: &f64) -> bool {
+    rot.abs() < f64::EPSILON
+}
+
+/// Per-element 2D texture transform (`scale`, `rotation_degrees`, `offset`)
+/// applied after [`UvMode`] projection so wood grain, masonry courses, brushed
+/// metal streaks, and banner motifs can be oriented and phased per element
+/// without duplicating material definitions.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UvTransform {
+    /// Non-zero `[u_scale, v_scale]` multiplier (`[1.0, 1.0]` by default).
+    #[serde(default = "default_uv_scale", skip_serializing_if = "is_unit_uv_scale")]
+    pub scale: [f64; 2],
+    /// `[u_offset, v_offset]` translation applied after scale & rotation.
+    #[serde(default, skip_serializing_if = "is_zero_uv_offset")]
+    pub offset: [f64; 2],
+    /// Counter-clockwise UV rotation in degrees (`0.0` by default).
+    #[serde(default, skip_serializing_if = "is_zero_uv_rot")]
+    pub rotation_degrees: f64,
+}
+
+impl Default for UvTransform {
+    fn default() -> Self {
+        Self {
+            scale: [1.0, 1.0],
+            offset: [0.0, 0.0],
+            rotation_degrees: 0.0,
+        }
+    }
+}
+
+impl UvTransform {
+    /// Identity UV transform.
+    pub const IDENTITY: Self = Self {
+        scale: [1.0, 1.0],
+        offset: [0.0, 0.0],
+        rotation_degrees: 0.0,
+    };
+
+    /// Whether this transform leaves every UV unchanged.
+    #[must_use]
+    pub fn is_identity(&self) -> bool {
+        is_unit_uv_scale(&self.scale)
+            && is_zero_uv_offset(&self.offset)
+            && is_zero_uv_rot(&self.rotation_degrees)
+    }
+
+    /// Set `[u_scale, v_scale]`.
+    #[must_use]
+    pub fn scaled(mut self, scale: [f64; 2]) -> Self {
+        self.scale = scale;
+        self
+    }
+
+    /// Set `[u_offset, v_offset]`.
+    #[must_use]
+    pub fn shifted(mut self, offset: [f64; 2]) -> Self {
+        self.offset = offset;
+        self
+    }
+
+    /// Set counter-clockwise UV rotation in degrees.
+    #[must_use]
+    pub fn rotated(mut self, rotation_degrees: f64) -> Self {
+        self.rotation_degrees = rotation_degrees;
+        self
+    }
+
+    /// Apply scale -> rotation -> offset to `[u, v]`.
+    #[must_use]
+    pub fn apply(&self, [u, v]: [f64; 2]) -> [f64; 2] {
+        let su = u * self.scale[0];
+        let sv = v * self.scale[1];
+        let (ru, rv) = if self.rotation_degrees.abs() > 1e-12 {
+            let (s, c) = self.rotation_degrees.to_radians().sin_cos();
+            (su * c - sv * s, su * s + sv * c)
+        } else {
+            (su, sv)
+        };
+        [ru + self.offset[0], rv + self.offset[1]]
+    }
+
+    /// Validate that scale is finite and non-zero, and offset/rotation are finite.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ValidationError`] naming `path` if any component is non-finite
+    /// or `scale` has a zero axis.
+    pub fn validate(&self, path: &str) -> Result<(), ValidationError> {
+        require(
+            self.scale.iter().all(|v| v.is_finite() && v.abs() > 1e-9),
+            &format!("{path}.scale"),
+            "uv_transform scale must be finite and non-zero",
+        )?;
+        require(
+            self.offset.iter().all(|v| v.is_finite()),
+            &format!("{path}.offset"),
+            "uv_transform offset must be finite",
+        )?;
+        require(
+            self.rotation_degrees.is_finite(),
+            &format!("{path}.rotation_degrees"),
+            "uv_transform rotation_degrees must be finite",
+        )
+    }
 }
 
 /// A backend failure associated with a geometry expression or part element.
@@ -639,19 +772,6 @@ pub struct PlacedGeometry<'a> {
     pub pose: Pose,
 }
 
-/// One subtraction from a group, and whether what it cuts free goes too.
-#[derive(Clone, Copy, Debug)]
-pub struct PlacedCut<'a> {
-    /// The solid, in its own frame.
-    pub geometry: &'a Geometry,
-    /// Applied after the geometry's own pose.
-    pub pose: Pose,
-    /// See [`Damage::collapse`](crate::Damage::collapse): a true cut drops the
-    /// connected pieces it leaves unattached, unless the group already had them
-    /// loose and the cut never touched them.
-    pub collapse: bool,
-}
-
 /// What a backend answers for a group. Non-exhaustive so that what a group
 /// publishes beside its surface can grow without breaking a backend.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -679,45 +799,18 @@ pub trait GeometryMesher: Send + Sync {
     /// Evaluate an expression in its parent's frame. Empty solids return empty meshes.
     fn mesh(&self, geometry: &Geometry) -> Result<TriangleMesh, MeshError>;
 
-    /// Union placed solids into one surface, then subtract each cut in order.
+    /// Union placed solids into one surface.
     ///
-    /// Every face names its source: `operand` is the index into `solids`,
+    /// Every face names its source: `operand` is the index into `solids`, and
     /// `origin` is that operand's body or cutter exactly as [`mesh`](Self::mesh)
-    /// would report it, and a face exposed by `cuts[j]` has origin
-    /// [`FaceOrigin::Damage`] and operand [`FaceSource::NO_OPERAND`].
+    /// would report it.
     ///
-    /// The group's base is the lowest Y of the union's bounds before any cut.
-    /// A piece is loose when the lowest Y of its bounds is more than 1e-3 m
-    /// above the base. Before a cut whose `collapse` is true, the loose pieces
-    /// the group already has are noted. After the cut, what is left is split
-    /// into connected pieces, and a loose piece falls unless it is one of
-    /// those, untouched by the cut: a piece the cut created falls, a loose
-    /// piece the cut bit into falls, and a loose piece the cut never touched
-    /// stays where its author put it. Cuts apply in order, so a later cut sees
-    /// what an earlier collapse left. A piece resting on the base is kept even
-    /// if it touches nothing else: a wall stub standing on the floor line
-    /// stands.
-    ///
-    /// This is the rule for one group, where reaching the base and being
-    /// supported are the same thing. A whole building is not this backend's:
-    /// support crosses groups, because a storey is held up by the one under it,
-    /// so `GroupSolids` in `ashlar-manifold` owns the building-wide rule and is
-    /// what a replay of a damage log goes through.
-    ///
-    /// The answer is stateless: the same arguments give the same solid, which
-    /// is what a loading game, a late-joining client and a server replaying a
-    /// damage list rely on. The triangulation is *not* part of that promise.
-    /// Solids that touch exactly face to face union with no internal wall;
-    /// solids that miss by any distance stay separate components and that is
-    /// not an error.
+    /// Solids that touch face-to-face union with no internal wall; solids that
+    /// miss by any distance stay separate components and that is not an error.
     ///
     /// The default refuses, so a backend that cannot union placed geometry
     /// keeps it and says so.
-    fn mesh_group(
-        &self,
-        _solids: &[PlacedGeometry<'_>],
-        _cuts: &[PlacedCut<'_>],
-    ) -> Result<GroupMesh, MeshError> {
+    fn mesh_group(&self, _solids: &[PlacedGeometry<'_>]) -> Result<GroupMesh, MeshError> {
         Err(MeshError {
             path: "group".into(),
             reason: "this backend cannot union placed geometry".into(),
@@ -787,6 +880,21 @@ pub fn box_uvs(points: [DVec3; 3]) -> Option<[[f64; 2]; 3]> {
     Some(axis_plane_uvs(points, dominant_axis(points)?))
 }
 
+/// Right-handed world-axis projection without back-face mirroring; see
+/// [`UvMode::Triplanar`].
+pub fn triplanar_uvs(points: [DVec3; 3]) -> Option<[[f64; 2]; 3]> {
+    let normal = face_normal(points)?;
+    let axis = normal.abs().max_position();
+    Some(match axis {
+        0 if normal.x >= 0.0 => points.map(|p| [-p.z, p.y]),
+        0 => points.map(|p| [p.z, p.y]),
+        1 if normal.y >= 0.0 => points.map(|p| [p.x, -p.z]),
+        1 => points.map(|p| [p.x, p.z]),
+        _ if normal.z >= 0.0 => points.map(|p| [p.x, p.y]),
+        _ => points.map(|p| [-p.x, p.y]),
+    })
+}
+
 /// Wrap a face around an axis; see [`UvMode::Cylindrical`]. Returns `None` for
 /// non-finite or degenerate triangles.
 pub fn cylindrical_uvs(points: [DVec3; 3], axis: Axis) -> Option<[[f64; 2]; 3]> {
@@ -797,14 +905,43 @@ pub fn cylindrical_uvs(points: [DVec3; 3], axis: Axis) -> Option<[[f64; 2]; 3]> 
     let (u, v) = axis.tangents();
     let angle = |p: DVec3| p[v.index()].atan2(p[u.index()]);
     let radius = |p: DVec3| DVec3::new(p[u.index()], p[v.index()], 0.0).length();
-    // One seam: every corner is unwrapped into the half turn either side of the
-    // first, so a triangle spanning the wrap does not stretch across the solid.
-    let first = angle(points[0]);
-    let mean = points.iter().map(|p| radius(*p)).sum::<f64>() / 3.0;
-    let uvs = points.map(|p| {
-        let mut turn = angle(p) - first;
-        turn -= std::f64::consts::TAU * (turn / std::f64::consts::TAU).round();
-        [(first + turn) * mean, p[axis.index()]]
+    let radii = points.map(radius);
+    let max_idx = if radii[1] > radii[0] && radii[1] >= radii[2] {
+        1
+    } else if radii[2] > radii[0] && radii[2] > radii[1] {
+        2
+    } else {
+        0
+    };
+    // Reference angle comes from the corner farthest off the axis so an apex
+    // vertex at `radius == 0` (whose `atan2(0, 0)` is zero regardless of which
+    // side of the cone it sits on) never tears a seam across the triangle.
+    let first = angle(points[max_idx]);
+    let mean = radii.iter().sum::<f64>() / 3.0;
+    let mut unwrapped = [0.0_f64; 3];
+    let mut off_axis_sum = 0.0_f64;
+    let mut off_axis_count = 0_u32;
+    for i in 0..3 {
+        if radii[i] > 1e-9 {
+            let mut turn = angle(points[i]) - first;
+            turn -= std::f64::consts::TAU * (turn / std::f64::consts::TAU).round();
+            unwrapped[i] = first + turn;
+            off_axis_sum += unwrapped[i];
+            off_axis_count += 1;
+        }
+    }
+    let apex_angle = if off_axis_count > 0 {
+        off_axis_sum / f64::from(off_axis_count)
+    } else {
+        first
+    };
+    let uvs = std::array::from_fn(|i| {
+        let ang = if radii[i] > 1e-9 {
+            unwrapped[i]
+        } else {
+            apex_angle
+        };
+        [ang * mean, points[i][axis.index()]]
     });
     uvs.iter()
         .flatten()
@@ -829,34 +966,101 @@ fn dominant_axis(points: [DVec3; 3]) -> Option<Axis> {
     })
 }
 
+fn map_trim_uv([s, t]: [f64; 2], v_min: f64, v_max: f64, u_scale: f64) -> Option<[f64; 2]> {
+    if !(s.is_finite()
+        && t.is_finite()
+        && v_min.is_finite()
+        && v_max.is_finite()
+        && v_max > v_min
+        && u_scale.is_finite()
+        && u_scale > 0.0)
+    {
+        return None;
+    }
+    let t_norm = if (0.0..=1.0).contains(&t) {
+        t
+    } else {
+        t.rem_euclid(1.0)
+    };
+    let mapped = [s * u_scale, v_min + t_norm * (v_max - v_min)];
+    (mapped[0].is_finite() && mapped[1].is_finite()).then_some(mapped)
+}
+
 /// Project one triangle under the given mode.
 pub fn project_uvs(points: [DVec3; 3], mode: UvMode) -> Option<[[f64; 2]; 3]> {
     match mode {
-        UvMode::Planar => planar_uvs(points),
+        UvMode::Planar | UvMode::Intrinsic => planar_uvs(points),
         UvMode::Box => box_uvs(points),
+        UvMode::Triplanar => triplanar_uvs(points),
         UvMode::Cylindrical { axis } => cylindrical_uvs(points, axis),
+        UvMode::TrimBand {
+            v_min,
+            v_max,
+            u_scale,
+        } => {
+            let base = planar_uvs(points)?;
+            Some([
+                map_trim_uv(base[0], v_min, v_max, u_scale)?,
+                map_trim_uv(base[1], v_min, v_max, u_scale)?,
+                map_trim_uv(base[2], v_min, v_max, u_scale)?,
+            ])
+        }
     }
 }
 
 impl TriangleMesh {
-    /// Replace every UV using `mode`, after the solid has been evaluated.
-    /// Returns false, leaving the mesh untouched, if a triangle is degenerate.
     /// Replace every UV using `mode`, after the solid has been evaluated. A
     /// projection is per face, so the mesh is unwelded first and is left that
     /// way: weld it again once the UVs are final.
     /// Returns false, leaving the mesh in an unspecified but consistent state,
     /// if a triangle is degenerate.
     pub fn project_uvs(&mut self, mode: UvMode) -> bool {
-        self.unweld();
-        let mut uvs = Vec::with_capacity(self.positions.len());
-        for triangle in self.positions.as_chunks::<3>().0 {
-            let Some(projected) = project_uvs(*triangle, mode) else {
-                return false;
-            };
-            uvs.extend_from_slice(&projected);
+        match mode {
+            UvMode::Intrinsic => {
+                self.uvs.len() == self.positions.len()
+                    && self.uvs.iter().flatten().all(|v| v.is_finite())
+            }
+            UvMode::TrimBand {
+                v_min,
+                v_max,
+                u_scale,
+            } => {
+                if self.uvs.len() != self.positions.len() {
+                    return false;
+                }
+                let mut mapped = Vec::with_capacity(self.uvs.len());
+                for &uv in &self.uvs {
+                    let Some(next) = map_trim_uv(uv, v_min, v_max, u_scale) else {
+                        return false;
+                    };
+                    mapped.push(next);
+                }
+                self.uvs = mapped;
+                true
+            }
+            _ => {
+                self.unweld();
+                let mut uvs = Vec::with_capacity(self.positions.len());
+                for triangle in self.positions.as_chunks::<3>().0 {
+                    let Some(projected) = project_uvs(*triangle, mode) else {
+                        return false;
+                    };
+                    uvs.extend_from_slice(&projected);
+                }
+                self.uvs = uvs;
+                true
+            }
         }
-        self.uvs = uvs;
-        true
+    }
+
+    /// Apply a [`UvTransform`] in-place to every vertex UV when non-identity.
+    pub fn transform_uvs(&mut self, transform: UvTransform) {
+        if transform.is_identity() {
+            return;
+        }
+        for uv in &mut self.uvs {
+            *uv = transform.apply(*uv);
+        }
     }
 }
 
@@ -945,11 +1149,6 @@ mod tests {
         assert!(cutter.is_cut());
         assert_eq!(cutter.operand, 0);
         assert_eq!(cutter.origin, FaceOrigin::Cutter(3));
-        let damage = FaceSource {
-            operand: 0,
-            origin: FaceOrigin::Damage(0),
-        };
-        assert!(damage.is_cut());
         // Out of range: nothing was pushed, so nothing was cut.
         assert!(!TriangleMesh::default().is_cut(0));
     }

@@ -1,10 +1,7 @@
 //! Hulls, balls and kernel-free bounds, meshed through the manifold backend.
 
-use ashlar::{
-    Axis, Building, Collision, Damage, Element, Geometry, GeometryMesher, Instance, MergeGroup,
-    MirrorPlane, Part, Pose, TriangleMesh, UvMode,
-};
-use ashlar_manifold::{ManifoldMesher, mesh_building};
+use ashlar::{Axis, Geometry, GeometryMesher, MirrorPlane, Pose, TriangleMesh};
+use ashlar_manifold::ManifoldMesher;
 use glam::{DQuat, DVec3};
 
 fn mesh_bounds(mesh: &TriangleMesh) -> [DVec3; 2] {
@@ -21,58 +18,6 @@ fn volume(mesh: &TriangleMesh) -> f64 {
     mesh.triangles()
         .map(|triangle| triangle[0].dot(triangle[1].cross(triangle[2])) / 6.0)
         .sum()
-}
-
-/// The part every wall test places: a wall with one opening, and a pane that
-/// stays its own mesh.
-fn bay() -> Part {
-    Part::builder("bay")
-        .element(
-            Element::new(
-                "shell",
-                Geometry::cuboid([4.0, 3.0, 0.3])
-                    .subtract(Geometry::cuboid([1.0, 2.0, 0.5]).placed(Pose::at([1.5, 0.0, -0.1]))),
-                "surface",
-            )
-            .cut_material("reveal")
-            .uv(UvMode::Box)
-            .collision(Collision::Bounds),
-        )
-        .element(
-            Element::new(
-                "glass",
-                Geometry::cuboid([1.0, 2.0, 0.02]).placed(Pose::at([1.5, 0.0, 0.14])),
-                "glass",
-            )
-            .standalone(),
-        )
-        .build()
-        .expect("valid bay")
-}
-
-/// Three bays in a row: `a` and `b` in `"low"`, `c` in `"high"`.
-fn grouped_wall() -> Building {
-    Building::builder("wall")
-        .part(bay())
-        .material("surface", "paint")
-        .material("reveal", "steel")
-        .material("glass", "glass")
-        .merged()
-        .group(MergeGroup::new("low"))
-        .group(MergeGroup::new("high"))
-        .instance(Instance::new("a", "bay").group("low"))
-        .instance(
-            Instance::new("b", "bay")
-                .placed(Pose::at([4.0, 0.0, 0.0]))
-                .group("low"),
-        )
-        .instance(
-            Instance::new("c", "bay")
-                .placed(Pose::at([8.0, 0.0, 0.0]))
-                .group("high"),
-        )
-        .build()
-        .expect("valid wall")
 }
 
 /// At least eight varied expressions, so the bounds check is not one shape's
@@ -146,27 +91,4 @@ fn bounds_contain_the_mesh_for_every_shape() {
             "mesh {mesh:?} outside bounds {bounds:?} for {geometry:?}"
         );
     }
-}
-
-#[test]
-fn groups_touched_names_only_the_overlapping_group() {
-    let building = grouped_wall();
-    let meshed = mesh_building(&building, &ManifoldMesher::default()).expect("meshes");
-
-    let in_c = Damage::blast([10.0, 1.5, 0.15], 1.0, "rubble");
-    assert_eq!(meshed.groups_touched(&in_c), ["high"]);
-
-    let joint = Damage::blast([8.0, 1.5, 0.15], 1.0, "rubble");
-    assert_eq!(meshed.groups_touched(&joint), ["low", "high"]);
-
-    let far = Damage::blast([100.0, 0.0, 0.0], 1.0, "rubble");
-    assert!(meshed.groups_touched(&far).is_empty());
-}
-
-#[test]
-fn standalone_touched_names_the_glass_in_the_blast() {
-    let building = grouped_wall();
-    let meshed = mesh_building(&building, &ManifoldMesher::default()).expect("meshes");
-    let blast = Damage::blast([2.0, 1.0, 0.15], 0.6, "rubble");
-    assert_eq!(meshed.standalone_touched(&blast), [("a", "glass")]);
 }

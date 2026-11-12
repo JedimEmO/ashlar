@@ -110,6 +110,7 @@ fn element(id: &str, slot: &str, mesh: TriangleMesh) -> ElementMesh {
         material_slot: slot.into(),
         is_cut: false,
         side: Side::Exterior,
+        zone: ashlar::ZoneId::Exterior,
         mesh,
     }
 }
@@ -148,10 +149,10 @@ fn baked() -> BakedBuilding {
         batches: vec![GroupBatch {
             binding: Binding::new("fixture:plaster"),
             side: Side::Exterior,
+            zone: ashlar::ZoneId::Exterior,
             mesh: grid(3, 4.0, DVec3::new(100.0, 50.0, 7.0), 0),
         }],
         bounds: Some([DVec3::new(100.0, 50.0, 7.0), DVec3::new(104.0, 54.0, 7.0)]),
-        collider: None,
     }];
     baked
 }
@@ -359,16 +360,6 @@ fn a_truncated_cooked_file_is_refused_everywhere() {
 }
 
 #[test]
-fn a_damaged_building_has_no_cooked_form() {
-    let mut full = baked();
-    full.levels[0].groups[0].collider = Some(ashlar::TriangleCollider {
-        positions: vec![DVec3::ZERO, DVec3::X, DVec3::Y],
-        indices: vec![0, 1, 2],
-    });
-    assert!(full.write_cooked(&tangents).is_err());
-}
-
-#[test]
 fn the_octahedral_normal_is_within_a_hundredth_of_a_degree() {
     let mut state = 0x9E37_79B9_u32;
     let mut next = || {
@@ -397,10 +388,54 @@ fn the_octahedral_normal_is_within_a_hundredth_of_a_degree() {
 }
 
 #[test]
-fn a_mesh_with_vertex_data_is_not_a_building_mesh() {
+fn cooked_meshes_and_props_carry_vertex_colors_attributes_and_colliders() {
+    use ashlar::VertexData;
+    use ashlar::prop::{Prop, PropCollider, PropLevel, PropPiece};
+
     let mut mesh = grid(1, 1.0, DVec3::ZERO, 0);
-    mesh.colors = Some(vec![[1.0; 4]; mesh.positions.len()]);
-    assert!(encode_mesh(&mesh, [0.0; 3], &tangents).is_err());
+    let n = mesh.positions.len();
+    mesh.colors = Some((0..n).map(|i| [i as f32 * 0.1, 0.5, 0.25, 1.0]).collect());
+    mesh.attributes.insert(
+        "wind_pivot".into(),
+        VertexData::F32x3((0..n).map(|i| [0.0, i as f32, 1.0]).collect()),
+    );
+    let count = u32::try_from(n).unwrap();
+    mesh.attributes
+        .insert("branch_id".into(), VertexData::U32((0..count).collect()));
+
+    let prop = Prop::new(
+        "fixture:oak",
+        vec![PropLevel {
+            until: None,
+            cast_shadows: false,
+            pieces: vec![PropPiece {
+                mesh: mesh.clone(),
+                material: "fixture:bark".into(),
+            }],
+            impostor: None,
+        }],
+        vec![PropCollider::Cylinder {
+            base: DVec3::ZERO,
+            height: 2.0,
+            radius: 0.4,
+        }],
+    );
+
+    let bytes = prop.write_cooked(&tangents).expect("prop cooks");
+    assert!(CookedBuilding::is_cooked(&bytes));
+    let cooked = CookedBuilding::read(&bytes).expect("cooked prop reads");
+    assert_eq!(cooked.id, "fixture:oak");
+    assert!(!cooked.levels[0].cast_shadows);
+    assert_eq!(cooked.triangles(), vec![2]);
+    assert_eq!(cooked.root_colliders, prop.colliders);
+    assert_eq!(cooked.bound_slots().count(), 1);
+    let decoded = &cooked.meshes[0];
+    assert!(decoded.colors.is_some());
+    assert_eq!(
+        decoded.colors.as_ref().unwrap().len(),
+        decoded.positions.len()
+    );
+    assert_eq!(decoded.attributes.len(), 2);
 }
 
 #[test]
@@ -419,4 +454,67 @@ fn a_cooked_piece_names_what_it_is_a_piece_of() {
             .iter()
             .all(|o| matches!(o, PieceOrigin::Element { .. }))
     );
+}
+
+#[test]
+fn gltf_mounts_resolve_part_and_building_sockets_into_cooked_files() {
+    use ashlar::{GltfMount, Socket};
+
+    let bay = Part::builder("fixture:mounted_bay")
+        .element(Element::new(
+            "body",
+            Geometry::cuboid([2.0, 3.0, 0.2]),
+            "wall",
+        ))
+        .socket(Socket::new(" sconce ".trim(), Pose::at([1.0, 2.0, 0.2])))
+        .mount(
+            GltfMount::new("lamp", "models/wall_lamp.glb#Scene0")
+                .on_socket("sconce")
+                .scaled(1.25),
+        )
+        .build()
+        .expect("valid part with mount");
+
+    let bldg = Building::builder("fixture:mounted")
+        .part(bay)
+        .instance(Instance::new("east", "fixture:mounted_bay").placed(Pose::at([4.0, 0.0, 0.0])))
+        .mount(
+            GltfMount::new("statue", "models/statue.glb#Scene0")
+                .on_socket("east:sconce")
+                .placed(Pose::at([0.0, 0.0, 1.5])),
+        )
+        .material("wall", "fixture:plaster")
+        .build()
+        .expect("valid building with mounts");
+
+    let resolved = bldg.gltf_mounts();
+    assert_eq!(resolved.len(), 2);
+    assert_eq!(resolved[0].id, "east/lamp");
+    assert!(
+        resolved[0]
+            .pose
+            .translation
+            .abs_diff_eq(DVec3::new(5.0, 2.0, 0.2), 1e-9)
+    );
+    assert_eq!(resolved[0].scale, 1.25);
+    assert_eq!(resolved[1].id, "statue");
+    assert!(
+        resolved[1]
+            .pose
+            .translation
+            .abs_diff_eq(DVec3::new(5.0, 2.0, 1.7), 1e-9)
+    );
+
+    let level = BakedLevel {
+        until: None,
+        parts: BTreeMap::from([(
+            "fixture:mounted_bay".to_owned(),
+            vec![element("body", "wall", grid(1, 2.0, DVec3::ZERO, 0))],
+        )]),
+        groups: Vec::new(),
+    };
+    let baked = BakedBuilding::new(bldg, vec![level], BTreeMap::new(), BTreeMap::new());
+    let bytes = baked.write_cooked(&tangents).expect("cooks");
+    let cooked = CookedBuilding::read(&bytes).expect("reads");
+    assert_eq!(cooked.mounts, resolved);
 }

@@ -36,7 +36,7 @@ step "app: the demo compiled to WebAssembly by trunk, into $stage/dist"
 if [ -n "${NO_COLOR:-}" ]; then
     export NO_COLOR=true
 fi
-(cd examples/web && CARGO_BUILD_JOBS="$jobs" BINARYEN_CORES="$jobs" trunk build --release)
+(cd examples/web && CFLAGS="" CXXFLAGS="" CARGO_BUILD_JOBS="$jobs" BINARYEN_CORES="$jobs" trunk build --release)
 
 rm -rf "$site"
 mkdir -p "$site"
@@ -69,6 +69,7 @@ step "API docs"
 # `--no-deps` keeps Bevy's own documentation out of a site about ashlar.
 cargo doc -j "$jobs" --no-deps \
     -p ashlar -p ashlar-surface -p ashlar-manifold -p ashlar-material \
+    -p ashlar-organic -p ashlar-terrain -p ashlar-world -p ashlar-impostor \
     -p ashlar-content -p ashlar-strands -p ashlar-bevy \
     --features ashlar-bevy/gpu-bake,ashlar-bevy/shader,ashlar-bevy/strand-scatter,ashlar-material/zstd
 mkdir -p "$site/api"

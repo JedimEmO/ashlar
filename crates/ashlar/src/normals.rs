@@ -70,15 +70,16 @@ pub fn shade_normals(
 
     let triangle_count = indices.len() / 3;
     let mut face_normals = Vec::with_capacity(triangle_count);
+    let mut face_areas = Vec::with_capacity(triangle_count);
     let mut corner_angles = Vec::with_capacity(triangle_count);
     for triangle in indices.as_chunks::<3>().0 {
         let mut points = [DVec3::ZERO; 3];
         for (corner, index) in triangle.iter().enumerate() {
             points[corner] = *positions.get(*index as usize)?;
         }
-        let normal = (points[1] - points[0])
-            .cross(points[2] - points[0])
-            .try_normalize()?;
+        let cross = (points[1] - points[0]).cross(points[2] - points[0]);
+        let normal = cross.try_normalize()?;
+        let area = cross.length() * 0.5;
         let angle_at = |corner: usize| {
             let (left, right) = match corner {
                 0 => (points[1] - points[0], points[2] - points[0]),
@@ -88,7 +89,42 @@ pub fn shade_normals(
             left.angle_between(right)
         };
         face_normals.push(normal);
+        face_areas.push(area);
         corner_angles.push([angle_at(0), angle_at(1), angle_at(2)]);
+    }
+
+    // Group coplanar edge-sharing triangles into flat polygons so smoothing
+    // weights each corner by `coplanar_polygon_area * corner_angle`: completely
+    // independent of how a flat face is triangulated, yet strongly dominated by
+    // broad walls/slabs when they smooth into narrow fillets.
+    let mut poly_parent: Vec<usize> = (0..triangle_count).collect();
+    let mut edge_owner: HashMap<(u32, u32), (usize, bool)> =
+        HashMap::with_capacity(triangle_count * 2);
+    for (tri_idx, tri) in indices.as_chunks::<3>().0.iter().enumerate() {
+        for e in 0..3 {
+            let u = tri[e];
+            let v = tri[(e + 1) % 3];
+            let key = (u.min(v), u.max(v));
+            match edge_owner.get_mut(&key) {
+                None => {
+                    edge_owner.insert(key, (tri_idx, true));
+                }
+                Some((other, unique)) => {
+                    if *unique {
+                        let angle = face_normals[*other].angle_between(face_normals[tri_idx]);
+                        if angle.to_degrees() < 1e-4 {
+                            union(&mut poly_parent, *other, tri_idx);
+                        }
+                        *unique = false;
+                    }
+                }
+            }
+        }
+    }
+    let mut polygon_areas = vec![0.0_f64; triangle_count];
+    for (tri_idx, &area) in face_areas.iter().enumerate() {
+        let root = find(&mut poly_parent, tri_idx);
+        polygon_areas[root] += area;
     }
 
     let mut incidents: Vec<Vec<Incident>> = vec![Vec::new(); positions.len()];
@@ -118,7 +154,9 @@ pub fn shade_normals(
         let mut sums: HashMap<usize, DVec3> = HashMap::new();
         for (local, incident) in list.iter().enumerate() {
             let root = find(&mut parent, local);
-            *sums.entry(root).or_default() += face_normals[incident.triangle] * incident.angle;
+            let poly_root = find(&mut poly_parent, incident.triangle);
+            let weight = polygon_areas[poly_root] * incident.angle;
+            *sums.entry(root).or_default() += face_normals[incident.triangle] * weight;
         }
         for (local, incident) in list.iter().enumerate() {
             let root = find(&mut parent, local);

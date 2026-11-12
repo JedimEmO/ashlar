@@ -6,9 +6,23 @@
 //! it is; the one thing this adds is a budget. WebGL2 clusters at most 204
 //! lights and a metropolis has hundreds of lamps, so every lamp is spawned
 //! and only the ones nearest the camera are lit.
-use bevy::{light::CascadeShadowConfigBuilder, post_process::bloom::Bloom, prelude::*};
+use ashlar_bevy::prelude::{
+    DAY_ENVIRONMENT_INTENSITY, NIGHT_ENVIRONMENT_INTENSITY, sky_environment_cubemap,
+};
+use bevy::{
+    light::{CascadeShadowConfigBuilder, GeneratedEnvironmentMapLight},
+    post_process::bloom::Bloom,
+    prelude::*,
+};
 
 use crate::{Mode, Quality, View, camera::MainCamera};
+
+/// Prebuilt day and night HDR sky cubemaps for desktop/WebGPU IBL.
+#[derive(Resource)]
+struct SkyCubemaps {
+    day: Handle<Image>,
+    night: Handle<Image>,
+}
 
 /// Registers the rig.
 pub(crate) fn plugin(app: &mut App) {
@@ -71,7 +85,13 @@ struct Fill;
 #[derive(Component)]
 pub(crate) struct Lamp;
 
-fn spawn(mut commands: Commands) {
+fn spawn(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
+    if !WEBGL2 {
+        commands.insert_resource(SkyCubemaps {
+            day: images.add(sky_environment_cubemap(false)),
+            night: images.add(sky_environment_cubemap(true)),
+        });
+    }
     commands.spawn((
         Key,
         DirectionalLight {
@@ -125,6 +145,7 @@ fn rig(
     camera: Query<Entity, With<MainCamera>>,
     mut clear: ResMut<ClearColor>,
     mut ambient: ResMut<GlobalAmbientLight>,
+    cubemaps: Option<Res<SkyCubemaps>>,
 ) {
     if !(mode.is_changed() || view.is_changed() || extent.is_changed()) {
         return;
@@ -176,8 +197,26 @@ fn rig(
         };
     }
     clear.0 = sky;
-    ambient.brightness = glow * if WEBGL2 { NO_FILL_AMBIENT } else { 1.0 };
+    ambient.brightness = if WEBGL2 {
+        glow * NO_FILL_AMBIENT
+    } else {
+        glow * 0.2
+    };
     for camera in &camera {
+        if let Some(cubemaps) = &cubemaps {
+            let (environment_map, intensity) = if night {
+                (cubemaps.night.clone(), NIGHT_ENVIRONMENT_INTENSITY)
+            } else {
+                (cubemaps.day.clone(), DAY_ENVIRONMENT_INTENSITY)
+            };
+            commands
+                .entity(camera)
+                .insert(GeneratedEnvironmentMapLight {
+                    environment_map,
+                    intensity,
+                    ..default()
+                });
+        }
         if night {
             // Bloom is what turns a neon tube into a glow.
             commands.entity(camera).insert(Bloom::NATURAL);

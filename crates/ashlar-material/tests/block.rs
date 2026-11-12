@@ -9,20 +9,26 @@ use ashlar_material::{
 /// A smooth gradient with a little structure, so a block has something to fit.
 fn gradient(size: usize, srgb: bool) -> Encoded {
     let mut mips = Vec::new();
-    let mut side = size;
+    let mut dim = size;
     loop {
-        let mut level = Vec::with_capacity(side * side * 4);
-        for y in 0..side {
-            for x in 0..side {
-                let (u, v) = (x * 255 / side.max(1), y * 255 / side.max(1));
-                level.extend_from_slice(&[u as u8, v as u8, ((u + v) / 2) as u8, 255]);
+        let mut level = Vec::with_capacity(dim * dim * 4);
+        for y in 0..dim {
+            for x in 0..dim {
+                let (u, v) = (x * 255 / dim.max(1), y * 255 / dim.max(1));
+                let mid = usize::midpoint(u, v);
+                level.extend_from_slice(&[
+                    u8::try_from(u).unwrap_or(255),
+                    u8::try_from(v).unwrap_or(255),
+                    u8::try_from(mid).unwrap_or(255),
+                    255,
+                ]);
             }
         }
         mips.push(level);
-        if side == 1 {
+        if dim == 1 {
             break;
         }
-        side /= 2;
+        dim /= 2;
     }
     Encoded {
         format: if srgb {
@@ -58,8 +64,8 @@ fn bc7_levels_are_whole_blocks_down_to_one_texel() {
 fn bc5_keeps_a_flat_normal_flat() {
     let mut encoded = gradient(16, false);
     for level in &mut encoded.mips {
-        for texel in level.chunks_exact_mut(4) {
-            texel.copy_from_slice(&[128, 128, 255, 255]);
+        for texel in level.as_chunks_mut::<4>().0 {
+            *texel = [128, 128, 255, 255];
         }
     }
     let file = ktx2::write_block(&encoded, 16, BlockFormat::Bc5Unorm, Supercompression::None)

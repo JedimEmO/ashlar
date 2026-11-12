@@ -1018,3 +1018,243 @@ pub fn create_graph_material(
         ),
     }
 }
+
+/// Resolve the linear height map handle for close-up parallax occlusion mapping
+/// when `definition.parallax_depth > 0.0`, looking up [`GraphImages::height`]
+/// in `cache` for a [`ashlar::Surface::Graph`] or loading the file via
+/// [`load_height_map`](crate::load_height_map) for a [`ashlar::Surface::Files`].
+#[must_use]
+pub fn resolve_height_map(
+    definition: &ashlar::MaterialDefinition,
+    server: &AssetServer,
+    cache: &BakeCache,
+) -> Option<Handle<Image>> {
+    if definition.parallax_depth <= 0.0 {
+        return None;
+    }
+    match &definition.surface {
+        ashlar::Surface::Graph(bake) => cache
+            .get(&BakeKey::new(bake))
+            .and_then(|images| images.height.clone()),
+        ashlar::Surface::Files { .. } => crate::load_height_map(definition, server),
+        ashlar::Surface::Plain | ashlar::Surface::Shader { .. } => None,
+    }
+}
+
+fn fresh_bake_textures(bake: &ashlar::Bake, cx: &BakeContext<'_>) -> Result<GraphTextures> {
+    #[cfg(feature = "gpu-bake")]
+    {
+        match cx.baker.gpu() {
+            Some(gpu) => crate::gpu::bake_images_gpu(bake, cx.graphs, gpu, cx.threads),
+            None => bake_images(bake, cx.graphs, cx.threads),
+        }
+    }
+    #[cfg(not(feature = "gpu-bake"))]
+    {
+        bake_images(bake, cx.graphs, cx.threads)
+    }
+}
+
+/// Populate `material`'s 4-layer `2d_array` splat textures and uniforms for any
+/// [`ashlar::TerrainSplat`] definition, baking `Surface::Graph` layers through
+/// `cx` synchronously and deferring `Surface::Files` layers through
+/// [`PendingSplatLayers`](crate::anti_tiling::PendingSplatLayers).
+///
+/// # Errors
+///
+/// Returns an error if a referenced layer is missing, names a `Surface::Shader`,
+/// or fails to bake.
+#[expect(
+    clippy::too_many_lines,
+    reason = "resolves synchronous Graph/Plain layers and mixed async File layers into 2d_array splat stacks"
+)]
+pub fn configure_terrain_splat(
+    material: &mut crate::anti_tiling::AntiTilingMaterial,
+    definition: &ashlar::MaterialDefinition,
+    library: &ashlar::MaterialLibrary,
+    server: &AssetServer,
+    cx: &mut BakeContext<'_>,
+) -> Result<()> {
+    use crate::anti_tiling::{
+        PendingSplatLayer, PendingSplatLayers, PendingSplatSlot, SplatLayerImages,
+        apply_splat_uniforms, assign_splat_layer_images, load_splat_file_slot,
+    };
+
+    let Some(splat) = &definition.terrain_splat else {
+        return Ok(());
+    };
+
+    let mut layer_defs: [Option<&ashlar::MaterialDefinition>; 4] = [None; 4];
+    let mut cached_handles: [Option<GraphImages>; 4] = [None, None, None, None];
+    let mut rebaked_owned: [Option<GraphTextures>; 4] = [None, None, None, None];
+    let mut any_files = false;
+
+    for (k, key) in splat.layers.iter().enumerate() {
+        let layer_def = library
+            .materials
+            .get(key)
+            .with_context(|| format!("terrain_splat layer {key:?} not in MaterialLibrary"))?;
+        layer_defs[k] = Some(layer_def);
+        match &layer_def.surface {
+            ashlar::Surface::Plain => {}
+            ashlar::Surface::Files { .. } => {
+                any_files = true;
+            }
+            ashlar::Surface::Graph(bake) => {
+                let handles = graph_images(bake, cx)
+                    .with_context(|| format!("baking terrain_splat layer {key}"))?;
+                let has_cpu_data = cx
+                    .images
+                    .get(&handles.base_color)
+                    .is_some_and(|i| i.data.is_some())
+                    && cx
+                        .images
+                        .get(&handles.normal)
+                        .is_some_and(|i| i.data.is_some())
+                    && cx
+                        .images
+                        .get(&handles.orm)
+                        .is_some_and(|i| i.data.is_some())
+                    && handles
+                        .height
+                        .as_ref()
+                        .is_none_or(|h| cx.images.get(h).is_some_and(|i| i.data.is_some()));
+                if has_cpu_data {
+                    cached_handles[k] = Some(handles);
+                } else {
+                    rebaked_owned[k] = Some(
+                        fresh_bake_textures(bake, cx)
+                            .with_context(|| format!("rebaking terrain_splat layer {key}"))?,
+                    );
+                }
+            }
+            ashlar::Surface::Shader { graph, .. } => bail!(
+                "terrain_splat layer {key} names a Shader surface over graph {graph:?}; \
+                 splat layers must be Plain, Files, or Graph"
+            ),
+        }
+    }
+
+    let resolved_defs = [
+        layer_defs[0].expect("checked 0"),
+        layer_defs[1].expect("checked 1"),
+        layer_defs[2].expect("checked 2"),
+        layer_defs[3].expect("checked 3"),
+    ];
+
+    if !any_files {
+        // Borrow all CPU images first before mutably inserting the stacked arrays.
+        let mut cloned_layers: [Option<GraphTextures>; 4] = rebaked_owned;
+        for k in 0..4 {
+            if let Some(handles) = &cached_handles[k] {
+                let base_color = cx
+                    .images
+                    .get(&handles.base_color)
+                    .expect("checked cpu data")
+                    .clone();
+                let normal = cx
+                    .images
+                    .get(&handles.normal)
+                    .expect("checked cpu data")
+                    .clone();
+                let orm = cx
+                    .images
+                    .get(&handles.orm)
+                    .expect("checked cpu data")
+                    .clone();
+                let height = handles
+                    .height
+                    .as_ref()
+                    .and_then(|h| cx.images.get(h))
+                    .cloned();
+                cloned_layers[k] = Some(GraphTextures {
+                    base_color,
+                    normal,
+                    orm,
+                    height,
+                    emissive: None,
+                });
+            }
+        }
+        let borrowed = cloned_layers.each_ref().map(|opt| match opt {
+            Some(tex) => SplatLayerImages {
+                base_color: Some(&tex.base_color),
+                normal: Some(&tex.normal),
+                orm: Some(&tex.orm),
+                height: tex.height.as_ref(),
+            },
+            None => SplatLayerImages::default(),
+        });
+        assign_splat_layer_images(material, definition, resolved_defs, borrowed, cx.images);
+        return Ok(());
+    }
+
+    // Mixed or file-backed layers: wrap ready Graph layers alongside loading File handles.
+    let mut presence = [[false; 4]; 4];
+    let mut pending_vec = Vec::with_capacity(4);
+    for (k, layer_def) in resolved_defs.into_iter().enumerate() {
+        let pending = match &layer_def.surface {
+            ashlar::Surface::Files {
+                base_color,
+                normal,
+                orm,
+                height,
+                ..
+            } => {
+                presence[k] = [
+                    base_color.is_some(),
+                    normal.is_some(),
+                    orm.is_some(),
+                    height.is_some(),
+                ];
+                PendingSplatLayer {
+                    base_color: load_splat_file_slot(base_color.as_deref(), true, server),
+                    normal: load_splat_file_slot(normal.as_deref(), false, server),
+                    orm: load_splat_file_slot(orm.as_deref(), false, server),
+                    height: load_splat_file_slot(height.as_deref(), false, server),
+                }
+            }
+            ashlar::Surface::Graph(_) => {
+                let tex = if let Some(owned) = rebaked_owned[k].take() {
+                    owned
+                } else {
+                    let handles = cached_handles[k].as_ref().expect("graph cached");
+                    GraphTextures {
+                        base_color: cx.images.get(&handles.base_color).expect("cpu").clone(),
+                        normal: cx.images.get(&handles.normal).expect("cpu").clone(),
+                        orm: cx.images.get(&handles.orm).expect("cpu").clone(),
+                        height: handles
+                            .height
+                            .as_ref()
+                            .and_then(|h| cx.images.get(h))
+                            .cloned(),
+                        emissive: None,
+                    }
+                };
+                presence[k] = [true, true, true, tex.height.is_some()];
+                PendingSplatLayer {
+                    base_color: PendingSplatSlot::Ready(Box::new(tex.base_color)),
+                    normal: PendingSplatSlot::Ready(Box::new(tex.normal)),
+                    orm: PendingSplatSlot::Ready(Box::new(tex.orm)),
+                    height: tex.height.map_or(PendingSplatSlot::Absent, |h| {
+                        PendingSplatSlot::Ready(Box::new(h))
+                    }),
+                }
+            }
+            _ => PendingSplatLayer {
+                base_color: PendingSplatSlot::Absent,
+                normal: PendingSplatSlot::Absent,
+                orm: PendingSplatSlot::Absent,
+                height: PendingSplatSlot::Absent,
+            },
+        };
+        pending_vec.push(pending);
+    }
+    apply_splat_uniforms(material, definition, resolved_defs, presence);
+    let [l0, l1, l2, l3]: [PendingSplatLayer; 4] =
+        pending_vec.try_into().expect("four layers pushed");
+    material.extension.pending_splat = Some(PendingSplatLayers {
+        layers: [l0, l1, l2, l3],
+    });
+    Ok(())
+}

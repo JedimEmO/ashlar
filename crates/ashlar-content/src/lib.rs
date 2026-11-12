@@ -12,13 +12,11 @@
 //!   material's maps, with their mip chains, and its strand set;
 //! - `<directory>/library.materials.ron`: the material library naming those
 //!   files, which `ashlar_bevy::prelude::AshlarPlugin` loads as an asset;
-//! - `<path>.ashlar`: a building meshed at every level of detail, which the
-//!   same plugin loads and spawns;
+//! - `<path>.ashlar`: a cooked building or prop at every level of detail,
+//!   which the same plugin loads and spawns;
 //! - `<path>.collision`: that building's level-zero collision proxies alone
 //!   (`ashlar::collision_file`), for a server or a physics step that must not
 //!   parse a render file;
-//! - `<path>.ashprop`: a prop a game generated, with its levels and colliders
-//!   ([`Content::write_prop`]), which the same plugin loads too;
 //! - `<directory>/albedo.ktx2` and `normal-depth.ktx2`: a prop's nearest level
 //!   baked into an impostor atlas ([`Content::write_impostor`]), which the
 //!   prop's last level names and the plugin draws past every other level.
@@ -78,8 +76,8 @@ use std::{
 };
 
 use ashlar::{
-    Bake, BakedBuilding, BakedError, Binding, Building, LodPolicy, MaterialDefinition,
-    MaterialLibrary, MeshError, Surface, ValidationError,
+    Bake, BakedError, Binding, Building, LodPolicy, MaterialDefinition, MaterialLibrary, MeshError,
+    Surface, ValidationError,
     collision_file::{self, CollisionFile, CollisionFileError},
     prop::{ImpostorRef, Prop, PropError, PropLevel},
 };
@@ -110,6 +108,10 @@ pub const LIBRARY_FILE: &str = "library.materials.ron";
 /// materials directory: what a tool re-bakes from, and what a reviewer reads.
 pub const GRAPHS_FILE: &str = "graphs.ron";
 
+/// The file name of the exported multi-chunk world manifest inside a world
+/// directory; its `.world.ron` two-part extension matches `ashlar-bevy`'s loader.
+pub const WORLD_FILE: &str = "manifest.world.ron";
+
 /// Why the content step failed.
 #[derive(Debug, thiserror::Error)]
 pub enum ContentError {
@@ -131,6 +133,9 @@ pub enum ContentError {
     /// A prop does not validate or would not serialize.
     #[error(transparent)]
     Prop(#[from] PropError),
+    /// A multi-chunk world failed validation or was missing a structure recipe.
+    #[error(transparent)]
+    World(#[from] ashlar_world::WorldError),
     /// An impostor atlas would not bake.
     #[error(transparent)]
     Impostor(#[from] ImpostorError),
@@ -286,6 +291,23 @@ pub struct PropWritten {
     pub bytes: usize,
 }
 
+/// What [`Content::write_world`] wrote.
+#[derive(Debug)]
+pub struct WorldWritten {
+    /// Root-relative path of the written `manifest.world.ron`.
+    pub manifest_path: String,
+    /// Rewritten [`ashlar::world::WorldManifest`] pointing at cooked `.ashlar` paths.
+    pub manifest: ashlar::world::WorldManifest,
+    /// Number of terrain chunk `.ashlar` files written.
+    pub chunks_written: usize,
+    /// Number of deduplicated prop `.ashlar` files written.
+    pub props_written: usize,
+    /// Number of deduplicated architectural structure `.ashlar` files written.
+    pub structures_written: usize,
+    /// Total cooked + manifest bytes written across the world directory.
+    pub bytes: usize,
+}
+
 impl Content {
     /// The content step writing under `root`, the directory a game's asset
     /// server reads. Eight bake threads, each definition's own resolution, and
@@ -300,7 +322,7 @@ impl Content {
             encoding: TextureEncoding::Raw,
             raw_namespaces: Vec::new(),
             review_pngs: false,
-            cooked_buildings: false,
+            cooked_buildings: true,
             cache: None,
         }
     }
@@ -315,11 +337,10 @@ impl Content {
         self
     }
 
-    /// Write each building as the cooked file a game draws (version 2:
-    /// quantised, tangents baked, no recipe, no face provenance) instead of
-    /// the full file. The cache keeps the full file either way, so cooking
-    /// again costs the cook and not a meshing. Off by default: the full file
-    /// is what a tool that edits or inspects a building reads.
+    /// Whether to write each building as the cooked version 2 file a game
+    /// draws (`true`, the default) or the full version 1 intermediate file
+    /// (`false`). The cache keeps the full file either way, so cooking again
+    /// costs the cook and not a meshing.
     #[must_use]
     pub fn cooked_buildings(mut self, cooked: bool) -> Self {
         self.cooked_buildings = cooked;
@@ -534,6 +555,7 @@ impl Content {
                         ron_pretty(building.recipe(), "a cache key")?.as_bytes(),
                         ron_pretty(&ladder, "a cache key")?.as_bytes(),
                         format!("{mesher:?}").as_bytes(),
+                        &[u8::from(self.cooked_buildings)],
                     ],
                 ))
             })
@@ -542,36 +564,30 @@ impl Content {
             .as_ref()
             .zip(self.cache.as_ref())
             .and_then(|(key, cache)| cache.building(key));
-        let (data, triangles, collision, elapsed, cached) = if let Some(data) = hit {
-            let baked = BakedBuilding::read(&data)?;
-            let collision = CollisionFile::from_baked(&baked)?;
-            let triangles = baked.triangles();
-            let data = if self.cooked_buildings {
-                baked.write_cooked(&mikktspace_tangents)?
+        let (data, collision_bytes, triangles, elapsed, cached) =
+            if let Some((data, collision_bytes, triangles)) = hit {
+                (data, collision_bytes, triangles, Duration::ZERO, true)
             } else {
-                data
+                let started = Instant::now();
+                let mut baked = ashlar_manifold::bake(building, ladder, &mesher)?;
+                let data = if self.cooked_buildings {
+                    baked.cull_abutments();
+                    baked.write_cooked(&mikktspace_tangents)?
+                } else {
+                    baked.write()?
+                };
+                let collision_bytes = CollisionFile::from_baked(&baked)?.write();
+                let triangles = baked.triangles();
+                let elapsed = started.elapsed();
+                if let Some((key, cache)) = key.as_ref().zip(self.cache.as_ref()) {
+                    cache.store_building(key, &data, &collision_bytes, &triangles)?;
+                }
+                (data, collision_bytes, triangles, elapsed, false)
             };
-            (data, triangles, collision, Duration::ZERO, true)
-        } else {
-            let started = Instant::now();
-            let baked = ashlar_manifold::bake(building, ladder, &mesher)?;
-            let elapsed = started.elapsed();
-            let data = baked.write()?;
-            if let Some((key, cache)) = key.as_ref().zip(self.cache.as_ref()) {
-                cache.store_building(key, &data)?;
-            }
-            let collision = CollisionFile::from_baked(&baked)?;
-            let data = if self.cooked_buildings {
-                baked.write_cooked(&mikktspace_tangents)?
-            } else {
-                data
-            };
-            (data, baked.triangles(), collision, elapsed, false)
-        };
         self.write_file(path, &data)?;
         // Beside the building, so physics reads its proxies without parsing a
-        // render file (the cache holds the building alone: this is cheap).
-        self.write_file(&collision_file::path_for(path), &collision.write())?;
+        // render file.
+        self.write_file(&collision_file::path_for(path), &collision_bytes)?;
         Ok(BuildingWritten {
             triangles,
             bytes: data.len(),
@@ -580,22 +596,174 @@ impl Content {
         })
     }
 
-    /// Write `prop` to `path`, relative to the root, as a `.ashprop` file.
-    ///
-    /// Nothing is meshed or baked here: a prop's meshes are what the game's
-    /// generator made. What this adds over [`Prop::write`] is the root, the
-    /// atomic write, and leaving a file with the same bytes alone.
+    /// Write an already-meshed [`ashlar::MeshedBuilding`] (such as a diorama
+    /// combining solid CSG buildings with [`ashlar::MeshedBuilding::with_props`]
+    /// terrain and botanical props) to `path`, relative to the root, along with
+    /// its sibling `.collision` file.
     ///
     /// # Errors
     ///
-    /// [`ContentError::Prop`] for a prop that does not validate, or a file that
-    /// does not write.
+    /// [`ContentError::Baked`] or [`ContentError::Collision`] if serialization
+    /// fails, or [`ContentError::Io`] / [`ContentError::OutsideRoot`] if writing fails.
+    pub fn write_meshed_building(
+        &self,
+        path: &str,
+        meshed: &ashlar::MeshedBuilding,
+    ) -> Result<BuildingWritten, ContentError> {
+        let started = Instant::now();
+        let mut baked = ashlar::BakedBuilding::from_meshed(meshed.clone());
+        let data = if self.cooked_buildings {
+            baked.cull_abutments();
+            baked.write_cooked(&mikktspace_tangents)?
+        } else {
+            baked.write()?
+        };
+        let collision_bytes = CollisionFile::from_baked(&baked)?.write();
+        let triangles = baked.triangles();
+        let elapsed = started.elapsed();
+        self.write_file(path, &data)?;
+        self.write_file(&collision_file::path_for(path), &collision_bytes)?;
+        Ok(BuildingWritten {
+            triangles,
+            bytes: data.len(),
+            elapsed,
+            cached: false,
+        })
+    }
+
+    /// Cook `prop` and write it to `path`, relative to the root, as a cooked
+    /// version 2 `.ashlar` file.
+    ///
+    /// # Errors
+    ///
+    /// [`ContentError::Baked`] for a prop that does not validate or cook, or a
+    /// file that does not write.
     pub fn write_prop(&self, path: &str, prop: &Prop) -> Result<PropWritten, ContentError> {
-        let data = prop.write()?;
+        let data = prop.write_cooked(&mikktspace_tangents)?;
         self.write_file(path, &data)?;
         Ok(PropWritten {
             triangles: prop.triangles(),
             bytes: data.len(),
+        })
+    }
+
+    /// Cook an entire stitched [`ashlar_world::GeneratedWorld`] under `directory`
+    /// (relative to the asset root):
+    /// - per-chunk terrain props to `<directory>/chunks/terrain_<cx>_<cz>.ashlar`;
+    /// - deduplicated organic/geological props to `<directory>/props/<slug>.ashlar`;
+    /// - deduplicated architectural buildings in `structures` to `<directory>/structures/<slug>.ashlar`
+    ///   (with sibling `.collision` proxies);
+    /// - rewritten [`WORLD_FILE`] (`manifest.world.ron`) referencing those cooked paths.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any missing structure error, meshing/cooking failure, or IO failure.
+    pub fn write_world(
+        &self,
+        directory: &str,
+        world: &ashlar_world::GeneratedWorld,
+        structures: &std::collections::BTreeMap<String, Building>,
+        ladder: &[LodPolicy],
+    ) -> Result<WorldWritten, ContentError> {
+        let dir = directory.trim_end_matches('/');
+        if dir.is_empty() {
+            return Err(ContentError::OutsideRoot(directory.to_owned()));
+        }
+
+        let slug = |raw: &str| -> String {
+            raw.chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect()
+        };
+        let coord_tag = |v: i32| -> String {
+            if v < 0 {
+                format!("m{}", i64::from(v).abs())
+            } else {
+                v.to_string()
+            }
+        };
+
+        let mut bytes = 0_usize;
+
+        // 1. Cook deduplicated prop catalog once.
+        let mut prop_paths = std::collections::BTreeMap::new();
+        for (key, prop) in &world.prop_catalog {
+            let rel_path = format!("{dir}/props/{}.ashlar", slug(key));
+            let written = self.write_prop(&rel_path, prop)?;
+            bytes += written.bytes;
+            prop_paths.insert(key.clone(), rel_path);
+        }
+
+        // 2. Cook each referenced architectural structure once.
+        let mut structure_keys = std::collections::BTreeSet::new();
+        for chunk in &world.manifest.chunks {
+            for s in &chunk.structures {
+                structure_keys.insert(s.asset.clone());
+            }
+        }
+        let mut structure_paths = std::collections::BTreeMap::new();
+        for key in &structure_keys {
+            let bldg = structures.get(key).ok_or_else(|| {
+                ContentError::World(ashlar_world::WorldError::MissingStructureBuilding(
+                    key.clone(),
+                ))
+            })?;
+            let rel_path = format!("{dir}/structures/{}.ashlar", slug(key));
+            let written = self.write_building(&rel_path, bldg, ladder)?;
+            bytes += written.bytes;
+            structure_paths.insert(key.clone(), rel_path);
+        }
+
+        // 3. Cook per-chunk terrain props and rewrite manifest asset paths.
+        let mut manifest = world.manifest.clone();
+        for chunk in &mut manifest.chunks {
+            let terrain_prop = world.terrain_chunks.get(&chunk.coords).ok_or_else(|| {
+                ContentError::Binding(ValidationError {
+                    path: format!("world.chunks[{}, {}]", chunk.coords[0], chunk.coords[1]),
+                    reason: "missing generated terrain chunk prop".into(),
+                })
+            })?;
+            let terrain_rel = format!(
+                "{dir}/chunks/terrain_{}_{}.ashlar",
+                coord_tag(chunk.coords[0]),
+                coord_tag(chunk.coords[1]),
+            );
+            let written = self.write_prop(&terrain_rel, terrain_prop)?;
+            bytes += written.bytes;
+            chunk.terrain_asset = terrain_rel;
+
+            for s in &mut chunk.structures {
+                if let Some(cooked_path) = structure_paths.get(&s.asset) {
+                    s.asset.clone_from(cooked_path);
+                }
+            }
+            for p in &mut chunk.props {
+                let cooked_path = prop_paths.get(&p.asset).ok_or_else(|| {
+                    ContentError::World(ashlar_world::WorldError::UnknownArchetype(p.asset.clone()))
+                })?;
+                p.asset.clone_from(cooked_path);
+            }
+        }
+
+        manifest.validate()?;
+        let manifest_path = format!("{dir}/{WORLD_FILE}");
+        let manifest_text = ron_pretty(&manifest, WORLD_FILE)?;
+        bytes += manifest_text.len();
+        self.write_file(&manifest_path, manifest_text.as_bytes())?;
+
+        Ok(WorldWritten {
+            manifest_path,
+            chunks_written: manifest.chunks.len(),
+            props_written: prop_paths.len(),
+            structures_written: structure_paths.len(),
+            manifest,
+            bytes,
         })
     }
 
@@ -637,7 +805,7 @@ impl Content {
     ///     impostor: Some(written.impostor),
     ///     ..PropLevel::default()
     /// });
-    /// content.write_prop("props/oak.ashprop", &prop)?;
+    /// content.write_prop("props/oak.ashlar", &prop)?;
     /// # Ok::<(), ashlar_content::ContentError>(())
     /// ```
     ///
@@ -1213,4 +1381,86 @@ pub fn mikktspace_tangents(input: &ashlar::TangentInput<'_>) -> Result<Vec<[f32;
         .into_iter()
         .map(|t| [t[0], t[1], t[2], -t[3]])
         .collect())
+}
+
+#[cfg(test)]
+mod meshed_cook_tests {
+    use super::*;
+    use ashlar::glam::DVec3;
+    use ashlar::prop::{Prop, PropLevel, PropPiece};
+    use ashlar::{
+        Building, Collision, CookedBuilding, Element, FaceSource, Geometry, Instance, Part, Pose,
+        TriangleMesh,
+    };
+
+    #[test]
+    fn write_meshed_building_cooks_composed_building_and_props_to_v2_and_collision() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let part = Part::builder("test:shrine")
+            .element(
+                Element::new("body", Geometry::cuboid([2.0, 2.5, 2.0]), "stone")
+                    .collision(Collision::Bounds),
+            )
+            .build()
+            .expect("part");
+        let building = Building::builder("test:composed-shrine")
+            .part(part)
+            .material("stone", "library:ashlar-blocks")
+            .instance(Instance::new("shrine", "test:shrine"))
+            .build()
+            .expect("building");
+
+        let meshed =
+            ashlar_manifold::mesh_building(&building, &ManifoldMesher::default()).expect("meshed");
+
+        let prop_mesh = TriangleMesh {
+            positions: vec![
+                DVec3::new(0.0, 0.0, 0.0),
+                DVec3::new(0.0, 0.0, 1.0),
+                DVec3::new(1.0, 0.0, 0.0),
+            ],
+            normals: vec![DVec3::Y; 3],
+            uvs: vec![[0.0, 0.0], [0.0, 1.0], [1.0, 0.0]],
+            indices: vec![0, 1, 2],
+            sources: vec![FaceSource::BODY],
+            ..TriangleMesh::default()
+        };
+        let prop = Prop {
+            id: "test:flagstone".into(),
+            levels: vec![PropLevel {
+                until: None,
+                cast_shadows: true,
+                pieces: vec![PropPiece {
+                    material: "library:soi-cobblestone".into(),
+                    mesh: prop_mesh,
+                }],
+                impostor: None,
+            }],
+            colliders: Vec::new(),
+            bounds: [DVec3::ZERO, DVec3::new(1.0, 0.1, 1.0)],
+            tables: std::collections::BTreeMap::new(),
+            mounts: Vec::new(),
+        };
+        let composed = meshed
+            .with_props(&[(prop, Pose::at([4.0, 0.0, 0.0]), 1.0)])
+            .expect("composed");
+
+        let content = Content::new(dir.path());
+        let written = content
+            .write_meshed_building("scenes/shrine.ashlar", &composed)
+            .expect("write_meshed_building");
+        assert!(written.bytes > 0);
+        assert_eq!(written.triangles.len(), 1);
+        assert!(written.triangles[0] >= 13);
+
+        let cooked_bytes =
+            std::fs::read(dir.path().join("scenes/shrine.ashlar")).expect("read cooked");
+        let cooked = CookedBuilding::read(&cooked_bytes).expect("parse cooked v2");
+        assert_eq!(cooked.levels.len(), 1);
+
+        let coll_bytes =
+            std::fs::read(dir.path().join("scenes/shrine.collision")).expect("read collision");
+        let coll = CollisionFile::read(&coll_bytes).expect("parse collision");
+        assert_eq!(coll.colliders.len(), 1);
+    }
 }

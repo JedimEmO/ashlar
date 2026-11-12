@@ -61,13 +61,16 @@ use bevy::{
     mesh::{MeshVertexBufferLayoutRef, VertexAttributeDescriptor},
     pbr::{ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline},
     prelude::*,
-    render::render_resource::{
-        AsBindGroup, RenderPipelineDescriptor, ShaderType, SpecializedMeshPipelineError,
+    render::{
+        render_resource::{
+            AsBindGroup, RenderPipelineDescriptor, ShaderType, SpecializedMeshPipelineError,
+        },
+        storage::ShaderBuffer,
     },
     shader::Shader,
 };
 
-use crate::strands::ATTRIBUTE_STRAND_WIND;
+use crate::strands::{ATTRIBUTE_STRAND_PACKED, ATTRIBUTE_STRAND_WIND};
 
 /// Where the wind attribute is bound in the generated vertex stages.
 ///
@@ -86,14 +89,17 @@ const WIND_LOCATION: u32 = 8;
 /// or with another crate's.
 const WIND_NAMESPACE: u128 = 0x0000_57a5_11d0_4e3b_9c61_0f28;
 
-/// Which of the two vertex stages a shader is.
+/// Which of the vertex stages a shader is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindStage {
-    /// The main pass, against `bevy_pbr::forward_io`.
+    /// The main pass for CPU-expanded strand meshes, against `bevy_pbr::forward_io`.
     Vertex,
-    /// The prepass, the deferred prepass and the shadow pass, against
-    /// `bevy_pbr::prepass_io`.
+    /// The prepass, deferred prepass and shadow pass for CPU-expanded strand meshes.
     Prepass,
+    /// The main pass for GPU storage-buffer-instanced blades (`ATTRIBUTE_STRAND_PACKED`).
+    InstancedVertex,
+    /// The prepass, deferred prepass and shadow pass for GPU storage-buffer-instanced blades.
+    InstancedPrepass,
 }
 
 impl WindStage {
@@ -102,6 +108,8 @@ impl WindStage {
         let stage = match self {
             Self::Vertex => 0_u128,
             Self::Prepass => 1,
+            Self::InstancedVertex => 2,
+            Self::InstancedPrepass => 3,
         };
         AssetId::Uuid {
             uuid: Uuid::from_u128((WIND_NAMESPACE << 8) | stage),
@@ -179,7 +187,7 @@ impl StrandWind {
     }
 
     /// This wind as the two rows the shader reads.
-    fn uniform(self) -> WindUniform {
+    pub(crate) fn uniform(self) -> WindUniform {
         let direction = self.direction.normalize_or_zero();
         WindUniform {
             flow: Vec4::new(
@@ -301,32 +309,152 @@ impl MaterialExtension for StrandWindExtension {
     }
 }
 
-/// The plugin that registers the two shaders and drives the uniform.
-///
-/// Add it beside `MaterialPlugin::<StrandWindMaterial>::default()`, or take
-/// [`StrandPlugin`], which adds both.
+/// Uniform block read by [`StrandInstancedExtension`] (`4 × Vec4 = 64 bytes`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType)]
+pub struct StrandInstancedUniform {
+    /// Weather `flow`: `direction.x, direction.y, strength, gust_hertz`.
+    pub wind_flow: Vec4,
+    /// Weather `gust`: `1 / gust_metres, 0, 0, 0`.
+    pub wind_gust: Vec4,
+    /// Layer shape: `profile (0 = blade, 1 = fibre), segments, taper, root_occlusion`.
+    pub shape: Vec4,
+    /// Layer & LOD scales: `midpoint, width_scale, length_scale, color_scale`.
+    pub scales: Vec4,
+}
+
+/// GPU storage-buffer-driven strand material extension for Desktop and WebGPU.
+#[derive(Asset, AsBindGroup, Clone, Debug, TypePath)]
+pub struct StrandInstancedExtension {
+    /// Weather, shape constants and LOD width/length scales.
+    #[uniform(100)]
+    pub params: StrandInstancedUniform,
+    /// Rank-sorted `GpuStrandRoot` records shared across the layer.
+    #[storage(101, read_only)]
+    pub roots: Handle<ShaderBuffer>,
+}
+
+/// A GPU-instanced strand layer's material (`StandardMaterial` + storage-buffer blade pull).
+pub type StrandInstancedMaterial = ExtendedMaterial<StandardMaterial, StrandInstancedExtension>;
+
+fn push_unique_def(defs: &mut Vec<bevy::shader::ShaderDefVal>, name: &str) {
+    let exists = defs.iter().any(|def| {
+        let existing = match def {
+            bevy::shader::ShaderDefVal::Bool(n, _)
+            | bevy::shader::ShaderDefVal::Int(n, _)
+            | bevy::shader::ShaderDefVal::UInt(n, _) => n,
+        };
+        existing == name
+    });
+    if !exists {
+        defs.push(name.into());
+    }
+}
+
+impl MaterialExtension for StrandInstancedExtension {
+    fn vertex_shader() -> bevy::shader::ShaderRef {
+        WindStage::InstancedVertex.handle().into()
+    }
+
+    fn prepass_vertex_shader() -> bevy::shader::ShaderRef {
+        WindStage::InstancedPrepass.handle().into()
+    }
+
+    fn prepass_fragment_shader() -> bevy::shader::ShaderRef {
+        WindStage::InstancedPrepass.handle().into()
+    }
+
+    fn deferred_vertex_shader() -> bevy::shader::ShaderRef {
+        WindStage::InstancedPrepass.handle().into()
+    }
+
+    fn specialize(
+        _pipeline: &MaterialExtensionPipeline,
+        descriptor: &mut RenderPipelineDescriptor,
+        layout: &MeshVertexBufferLayoutRef,
+        _key: MaterialExtensionKey<Self>,
+    ) -> Result<(), SpecializedMeshPipelineError> {
+        descriptor.vertex.buffers = vec![
+            layout
+                .0
+                .get_layout(&[ATTRIBUTE_STRAND_PACKED.at_shader_location(0)])?,
+        ];
+
+        let prepass = descriptor.vertex.shader_defs.iter().any(|def| {
+            let name = match def {
+                bevy::shader::ShaderDefVal::Bool(name, _)
+                | bevy::shader::ShaderDefVal::Int(name, _)
+                | bevy::shader::ShaderDefVal::UInt(name, _) => name,
+            };
+            name == PREPASS_DEF
+        });
+        let normal_prepass = descriptor.vertex.shader_defs.iter().any(|def| {
+            let name = match def {
+                bevy::shader::ShaderDefVal::Bool(name, _)
+                | bevy::shader::ShaderDefVal::Int(name, _)
+                | bevy::shader::ShaderDefVal::UInt(name, _) => name,
+            };
+            name == "NORMAL_PREPASS_OR_DEFERRED_PREPASS"
+        });
+
+        if prepass {
+            for def in ["VERTEX_UVS_A", "VERTEX_COLORS"] {
+                push_unique_def(&mut descriptor.vertex.shader_defs, def);
+                if let Some(frag) = descriptor.fragment.as_mut() {
+                    push_unique_def(&mut frag.shader_defs, def);
+                }
+            }
+            if normal_prepass {
+                push_unique_def(&mut descriptor.vertex.shader_defs, "VERTEX_NORMALS");
+                if let Some(frag) = descriptor.fragment.as_mut() {
+                    push_unique_def(&mut frag.shader_defs, "VERTEX_NORMALS");
+                }
+            }
+        } else {
+            for def in [
+                "VERTEX_POSITIONS",
+                "VERTEX_NORMALS",
+                "VERTEX_UVS_A",
+                "VERTEX_COLORS",
+                "VERTEX_OUTPUT_INSTANCE_INDEX",
+            ] {
+                push_unique_def(&mut descriptor.vertex.shader_defs, def);
+                if let Some(frag) = descriptor.fragment.as_mut() {
+                    push_unique_def(&mut frag.shader_defs, def);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The plugin that registers the strand shaders and drives the weather uniforms.
 pub struct StrandWindPlugin;
 
 impl Plugin for StrandWindPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<StrandWind>()
-            .add_plugins(MaterialPlugin::<StrandWindMaterial>::default())
+            .init_asset::<ShaderBuffer>()
+            .add_plugins((
+                MaterialPlugin::<StrandWindMaterial>::default(),
+                MaterialPlugin::<StrandInstancedMaterial>::default(),
+            ))
             .add_systems(Update, drive_wind);
     }
 
-    /// The shaders are inserted here rather than in [`Self::build`] because
-    /// `Assets<Shader>` is another plugin's resource and the order plugins are
-    /// added in is the caller's. `finish` runs after every `build`.
     fn finish(&self, app: &mut App) {
         let mut shaders = app.world_mut().resource_mut::<Assets<Shader>>();
-        for stage in [WindStage::Vertex, WindStage::Prepass] {
+        for stage in [
+            WindStage::Vertex,
+            WindStage::Prepass,
+            WindStage::InstancedVertex,
+            WindStage::InstancedPrepass,
+        ] {
             let label = match stage {
                 WindStage::Vertex => "vertex",
                 WindStage::Prepass => "prepass",
+                WindStage::InstancedVertex => "instanced-vertex",
+                WindStage::InstancedPrepass => "instanced-prepass",
             };
-            // An insert under a known id cannot fail for a reason a caller can
-            // fix, and a plugin has nowhere to report one, so a failure here is
-            // a panic naming the stage.
             shaders
                 .insert(
                     stage.id(),
@@ -340,11 +468,6 @@ impl Plugin for StrandWindPlugin {
 }
 
 /// Everything a scene needs to draw strand layers that move.
-///
-/// The material plugin, the two shaders and the resource. A caller that wants
-/// the geometry and not the movement adds this and sets
-/// [`StrandWind::still`]; the pipeline is the same either way, which is what
-/// makes a still capture and a moving frame the same picture.
 pub struct StrandPlugin;
 
 impl Plugin for StrandPlugin {
@@ -353,37 +476,39 @@ impl Plugin for StrandPlugin {
     }
 }
 
-/// Copy the weather into every strand material that is not already carrying it.
-///
-/// Every material rather than one: the uniform is per material and the wind is
-/// per world, so this is the join. It writes only on a change, which is what
-/// keeps a still scene from re-uploading a uniform block per material per
-/// frame.
-pub fn drive_wind(wind: Res<StrandWind>, mut materials: ResMut<Assets<StrandWindMaterial>>) {
+/// Copy the weather into every classic and GPU-instanced strand material when [`StrandWind`] changes.
+pub fn drive_wind(
+    wind: Res<StrandWind>,
+    mut materials: ResMut<Assets<StrandWindMaterial>>,
+    mut instanced: ResMut<Assets<StrandInstancedMaterial>>,
+) {
     let uniform = wind.uniform();
-    // `Assets::iter_mut` marks every asset modified, so the guard is here
-    // rather than inside the loop.
     if !wind.is_changed() {
         return;
     }
     for (_, material) in materials.iter_mut() {
         material.extension.wind = uniform;
     }
+    for (_, material) in instanced.iter_mut() {
+        material.extension.params.wind_flow = uniform.flow;
+        material.extension.params.wind_gust = uniform.gust;
+    }
 }
 
 /// The generated text of one stage.
-///
-/// Written as a Rust string rather than a `.wgsl` file on disk, which is what
-/// this workspace does everywhere: `shader::register`
-/// puts a compiled graph's fragment under a `Handle::Uuid` the same way. The
-/// two stages share one `BEND` text so that the main pass and the prepass cannot
-/// drift apart; what differs is only the vertex layout they are written
-/// against.
 #[must_use]
 pub fn wgsl(stage: WindStage) -> String {
     match stage {
         WindStage::Vertex => format!("{VERTEX_IMPORTS}{UNIFORM}{BEND}{VERTEX_ENTRY}"),
         WindStage::Prepass => format!("{PREPASS_IMPORTS}{UNIFORM}{BEND}{PREPASS_ENTRY}"),
+        WindStage::InstancedVertex => {
+            format!("{VERTEX_IMPORTS}{INSTANCED_BINDINGS}{INSTANCED_EVAL}{INSTANCED_VERTEX_ENTRY}")
+        }
+        WindStage::InstancedPrepass => {
+            format!(
+                "{INSTANCED_PREPASS_IMPORTS}{INSTANCED_BINDINGS}{INSTANCED_EVAL}{INSTANCED_PREPASS_ENTRY}"
+            )
+        }
     }
 }
 
@@ -411,6 +536,32 @@ const PREPASS_IMPORTS: &str = "\
     view_transformations::position_world_to_clip,
     prepass_io::VertexOutput,
 }
+#import bevy_render::globals::Globals
+
+@group(0) @binding(1) var<uniform> ashlar_globals: Globals;
+
+";
+
+const INSTANCED_PREPASS_IMPORTS: &str = "\
+#import bevy_pbr::{
+    mesh_functions,
+    view_transformations::position_world_to_clip,
+    prepass_io::VertexOutput,
+}
+#ifdef PREPASS_FRAGMENT
+#import bevy_pbr::{
+    prepass_io::FragmentOutput,
+    pbr_bindings,
+    pbr_functions,
+    pbr_types,
+}
+#ifdef MOTION_VECTOR_PREPASS
+#import bevy_pbr::pbr_prepass_functions::calculate_motion_vector
+#endif
+#ifdef VISIBILITY_RANGE_DITHER
+#import bevy_pbr::pbr_functions::visibility_range_dither
+#endif
+#endif
 #import bevy_render::globals::Globals
 
 @group(0) @binding(1) var<uniform> ashlar_globals: Globals;
@@ -621,6 +772,282 @@ fn vertex(vertex: AshlarStrandVertex) -> VertexOutput {
 }
 ";
 
+const INSTANCED_BINDINGS: &str = "\
+struct AshlarInstancedParams {
+    wind_flow: vec4<f32>,
+    wind_gust: vec4<f32>,
+    shape: vec4<f32>,
+    scales: vec4<f32>,
+};
+struct AshlarStrandRoot {
+    pos_len: vec4<u32>,
+    dirs_colors: vec4<u32>,
+};
+@group(#{MATERIAL_BIND_GROUP}) @binding(100) var<uniform> ashlar_instanced: AshlarInstancedParams;
+@group(#{MATERIAL_BIND_GROUP}) @binding(101) var<storage, read> ashlar_strand_roots: array<AshlarStrandRoot>;
+
+";
+
+const INSTANCED_EVAL: &str = "\
+struct AshlarExpandedVertex {
+    local_pos: vec3<f32>,
+    local_normal: vec3<f32>,
+    uv: vec2<f32>,
+    color: vec4<f32>,
+    wind: vec3<f32>,
+};
+
+fn ashlar_oct_decode(e: vec2<f32>) -> vec3<f32> {
+    var v = vec3<f32>(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+    if (v.z < 0.0) {
+        let sx = select(-1.0, 1.0, v.x >= 0.0);
+        let sy = select(-1.0, 1.0, v.y >= 0.0);
+        v = vec3<f32>((1.0 - abs(v.y)) * sx, (1.0 - abs(v.x)) * sy, v.z);
+    }
+    return normalize(v);
+}
+
+fn ashlar_eval_strand(packed: u32) -> AshlarExpandedVertex {
+    let strand_idx = packed >> 7u;
+    let ring_idx = (packed >> 2u) & 31u;
+    let side_idx = packed & 3u;
+
+    let rec = ashlar_strand_roots[strand_idx];
+    let root_xy = unpack2x16float(rec.pos_len.x);
+    let root_z_len = unpack2x16float(rec.pos_len.y);
+    let wid_face = unpack2x16float(rec.pos_len.z);
+    let from_root = ashlar_oct_decode(unpack2x16snorm(rec.pos_len.w));
+    let to_tip = ashlar_oct_decode(unpack2x16snorm(rec.dirs_colors.x));
+    let raw_across = ashlar_oct_decode(unpack2x16snorm(rec.dirs_colors.y));
+    let root_rgba = unpack4x8unorm(rec.dirs_colors.z);
+    let tip_rgba = unpack4x8unorm(rec.dirs_colors.w);
+
+    let root = vec3<f32>(root_xy.x, root_xy.y, root_z_len.x);
+    let length = root_z_len.y * ashlar_instanced.scales.z;
+    let width = wid_face.x * ashlar_instanced.scales.y;
+    let facing = wid_face.y;
+
+    let is_fibre = ashlar_instanced.shape.x > 0.5;
+    let segments = max(ashlar_instanced.shape.y, 1.0);
+    let taper = clamp(ashlar_instanced.shape.z, 0.0, 1.0);
+    let occlusion = clamp(ashlar_instanced.shape.w, 0.0, 1.0);
+    let midpoint = clamp(ashlar_instanced.scales.x, 0.0, 1.0);
+    let color_scale = ashlar_instanced.scales.w;
+
+    let v = clamp(f32(ring_idx) / segments, 0.0, 1.0);
+    let inv_v = 1.0 - v;
+    let half_len = length * 0.5;
+    let p1 = root + from_root * half_len;
+    let p2 = p1 + to_tip * half_len;
+    let centre = root * (inv_v * inv_v) + p1 * (2.0 * inv_v * v) + p2 * (v * v);
+    let along_raw = from_root * inv_v + to_tip * v;
+    let along = select(from_root, normalize(along_raw), dot(along_raw, along_raw) > 1e-8);
+
+    let face_raw = cross(along, raw_across);
+    let base_face = select(raw_across, normalize(face_raw), dot(face_raw, face_raw) > 1e-8);
+    let turn = sin(facing);
+    let straight = cos(facing);
+    let across = raw_across * straight + base_face * turn;
+    let face = base_face * straight - raw_across * turn;
+
+    let width_frac = max(1.0 - taper * abs(v - midpoint), 0.0);
+    let half_w = width * 0.5 * width_frac;
+
+    var local_pos = centre;
+    var local_normal = face;
+    var u_coord = 0.0;
+    if (is_fibre) {
+        let angle = (f32(side_idx) / 3.0) * 6.2831855;
+        let radial_raw = across * cos(angle) + face * sin(angle);
+        let radial = select(across, normalize(radial_raw), dot(radial_raw, radial_raw) > 1e-8);
+        local_pos = centre + radial * half_w;
+        local_normal = radial;
+        u_coord = f32(side_idx) / 3.0;
+    } else {
+        let side = select(-1.0, 1.0, side_idx > 0u);
+        local_pos = centre + across * (side * half_w);
+        let norm_raw = face * 0.9553365 + across * (side * 0.2955202);
+        local_normal = select(face, normalize(norm_raw), dot(norm_raw, norm_raw) > 1e-8);
+        u_coord = side * 0.5 + 0.5;
+    }
+
+    let root_col = root_rgba.xyz * root_rgba.xyz * color_scale;
+    let tip_col = tip_rgba.xyz * tip_rgba.xyz * color_scale;
+    let lit = 1.0 - occlusion * (1.0 - v);
+    let col = mix(root_col, tip_col, v) * lit;
+
+    var out: AshlarExpandedVertex;
+    out.local_pos = local_pos;
+    out.local_normal = local_normal;
+    out.uv = vec2<f32>(u_coord, v);
+    out.color = vec4<f32>(col, 1.0);
+    out.wind = vec3<f32>(root_rgba.w, v, tip_rgba.w);
+    return out;
+}
+
+fn ashlar_instanced_bend(world: vec3<f32>, wind: vec3<f32>, seconds: f32) -> vec3<f32> {
+    let direction = ashlar_instanced.wind_flow.xy;
+    let strength = ashlar_instanced.wind_flow.z;
+    if (strength <= 0.0) {
+        return world;
+    }
+    let phase = wind.x;
+    let along = wind.y;
+    let stiffness = wind.z;
+    let hertz = ashlar_instanced.wind_flow.w;
+    let waves = ashlar_instanced.wind_gust.x;
+    let tau = 6.2831855;
+    let travel = sin(tau * (0.25 * hertz * seconds - dot(world.xz, direction) * waves));
+    let sway = sin(tau * (hertz * seconds + phase));
+    let lever = along * along * stiffness;
+    let amount = strength * lever * sway * (0.65 + 0.35 * travel);
+    return vec3<f32>(
+        world.x + direction.x * amount,
+        world.y,
+        world.z + direction.y * amount,
+    );
+}
+
+";
+
+const INSTANCED_VERTEX_ENTRY: &str = "\
+struct AshlarInstancedVertex {
+    @builtin(instance_index) instance_index: u32,
+    @location(0) packed: u32,
+};
+
+@vertex
+fn vertex(vertex: AshlarInstancedVertex) -> VertexOutput {
+    var out: VertexOutput;
+    let expanded = ashlar_eval_strand(vertex.packed);
+    let mesh_world_from_local = mesh_functions::get_world_from_local(vertex.instance_index);
+
+#ifdef VERTEX_NORMALS
+    out.world_normal = mesh_functions::mesh_normal_local_to_world(
+        expanded.local_normal,
+        vertex.instance_index,
+    );
+#endif
+
+#ifdef VERTEX_POSITIONS
+    var world = mesh_functions::mesh_position_local_to_world(
+        mesh_world_from_local,
+        vec4<f32>(expanded.local_pos, 1.0),
+    );
+    world = vec4<f32>(ashlar_instanced_bend(world.xyz, expanded.wind, globals.time), world.w);
+    out.world_position = world;
+    out.position = position_world_to_clip(world.xyz);
+#endif
+
+#ifdef VERTEX_UVS_A
+    out.uv = expanded.uv;
+#endif
+
+#ifdef VERTEX_COLORS
+    out.color = expanded.color;
+#endif
+
+#ifdef VERTEX_OUTPUT_INSTANCE_INDEX
+    out.instance_index = vertex.instance_index;
+#endif
+
+#ifdef VISIBILITY_RANGE_DITHER
+    out.visibility_range_dither = mesh_functions::get_visibility_range_dither_level(
+        vertex.instance_index, mesh_world_from_local[3]);
+#endif
+
+    return out;
+}
+";
+
+const INSTANCED_PREPASS_ENTRY: &str = "\
+struct AshlarInstancedVertex {
+    @builtin(instance_index) instance_index: u32,
+    @location(0) packed: u32,
+};
+
+@vertex
+fn vertex(vertex: AshlarInstancedVertex) -> VertexOutput {
+    var out: VertexOutput;
+    let expanded = ashlar_eval_strand(vertex.packed);
+    let mesh_world_from_local = mesh_functions::get_world_from_local(vertex.instance_index);
+
+    var world = mesh_functions::mesh_position_local_to_world(
+        mesh_world_from_local,
+        vec4<f32>(expanded.local_pos, 1.0),
+    );
+    world = vec4<f32>(ashlar_instanced_bend(world.xyz, expanded.wind, ashlar_globals.time), world.w);
+    out.world_position = world;
+    out.position = position_world_to_clip(world.xyz);
+
+#ifdef UNCLIPPED_DEPTH_ORTHO_EMULATION
+    out.unclipped_depth = out.position.z;
+    out.position.z = min(out.position.z, 1.0);
+#endif
+
+#ifdef VERTEX_UVS_A
+    out.uv = expanded.uv;
+#endif
+
+#ifdef NORMAL_PREPASS_OR_DEFERRED_PREPASS
+#ifdef VERTEX_NORMALS
+    out.world_normal = mesh_functions::mesh_normal_local_to_world(
+        expanded.local_normal,
+        vertex.instance_index,
+    );
+#endif
+#endif
+
+#ifdef VERTEX_COLORS
+    out.color = expanded.color;
+#endif
+
+#ifdef MOTION_VECTOR_PREPASS
+    out.previous_world_position = world;
+#endif
+
+#ifdef VERTEX_OUTPUT_INSTANCE_INDEX
+    out.instance_index = vertex.instance_index;
+#endif
+
+#ifdef VISIBILITY_RANGE_DITHER
+    out.visibility_range_dither = mesh_functions::get_visibility_range_dither_level(
+        vertex.instance_index, mesh_world_from_local[3]);
+#endif
+
+    return out;
+}
+
+#ifdef PREPASS_FRAGMENT
+@fragment
+fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
+#ifdef VISIBILITY_RANGE_DITHER
+    visibility_range_dither(in.position, in.visibility_range_dither);
+#endif
+    var out: FragmentOutput;
+#ifdef UNCLIPPED_DEPTH_ORTHO_EMULATION
+    out.frag_depth = in.unclipped_depth;
+#endif
+#ifdef NORMAL_PREPASS
+    let material = pbr_bindings::material;
+    let double_sided = (material.flags & pbr_types::STANDARD_MATERIAL_FLAGS_DOUBLE_SIDED_BIT) != 0u;
+    var normal = pbr_functions::prepare_world_normal(in.world_normal, double_sided, is_front);
+    if (material.flags & pbr_types::STANDARD_MATERIAL_FLAGS_UNLIT_BIT) != 0u {
+        normal = in.world_normal;
+    }
+    out.normal = vec4<f32>(normal * 0.5 + vec3<f32>(0.5), 1.0);
+#endif
+#ifdef MOTION_VECTOR_PREPASS
+    out.motion_vector = calculate_motion_vector(in.world_position, in.previous_world_position);
+#endif
+    return out;
+}
+#else
+@fragment
+fn fragment(in: VertexOutput) {}
+#endif
+";
+
 #[cfg(test)]
 mod tests {
     #![allow(
@@ -685,5 +1112,28 @@ mod tests {
         assert_eq!(WIND_LOCATION, 8);
         // And the two ids are two ids.
         assert_ne!(WindStage::Vertex.id(), WindStage::Prepass.id());
+    }
+
+    #[test]
+    fn instanced_stages_share_storage_pull_and_have_distinct_ids() {
+        let vertex = wgsl(WindStage::InstancedVertex);
+        let prepass = wgsl(WindStage::InstancedPrepass);
+        assert!(vertex.contains(INSTANCED_EVAL) && prepass.contains(INSTANCED_EVAL));
+        assert!(vertex.contains("ashlar_strand_roots") && prepass.contains("ashlar_strand_roots"));
+        assert!(vertex.contains("@location(0) packed: u32"));
+        assert!(prepass.contains("@location(0) packed: u32"));
+        assert!(vertex.contains("globals.time") && !vertex.contains("ashlar_globals"));
+        assert!(prepass.contains("ashlar_globals.time"));
+        let ids = [
+            WindStage::Vertex.id(),
+            WindStage::Prepass.id(),
+            WindStage::InstancedVertex.id(),
+            WindStage::InstancedPrepass.id(),
+        ];
+        for i in 0..ids.len() {
+            for j in (i + 1)..ids.len() {
+                assert_ne!(ids[i], ids[j]);
+            }
+        }
     }
 }

@@ -6,8 +6,8 @@
 use std::collections::BTreeMap;
 
 use ashlar::{
-    Binding, Building, DamageLog, Element, ElementMesh, FaceSource, Geometry, Instance,
-    MeshedBuilding, ParamValue, Part, Piece, PieceOrigin, Pose, Side, TriangleMesh,
+    Binding, Building, Element, ElementMesh, FaceSource, Geometry, Instance, MeshedBuilding,
+    ParamValue, Part, Piece, PieceOrigin, Pose, Side, TriangleMesh,
 };
 use glam::DVec3;
 
@@ -80,6 +80,7 @@ fn meshed() -> MeshedBuilding {
         material_slot: slot.into(),
         is_cut,
         side: Side::Exterior,
+        zone: ashlar::ZoneId::Exterior,
         mesh,
     };
     MeshedBuilding {
@@ -95,7 +96,6 @@ fn meshed() -> MeshedBuilding {
         part_colliders: BTreeMap::new(),
         part_portals: BTreeMap::new(),
         groups: Vec::new(),
-        damage: DamageLog::default(),
     }
 }
 

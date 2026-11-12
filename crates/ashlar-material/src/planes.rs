@@ -947,6 +947,9 @@ pub fn filter(
         Filter::Curvature { radius, kind } => curvature(&plane, radius, kind, threads),
         Filter::Edge { radius } => edge(&plane, radius, threads),
         Filter::Normal { strength } => normal_from_height(&plane, strength, threads),
+        Filter::CellUv { variation, seed } => cell_uv(&plane, variation, seed),
+        Filter::CellTilt { seed } => cell_tilt(&plane, seed),
+        Filter::CellDistance => cell_distance(&plane, threads),
     }
 }
 
@@ -1753,6 +1756,343 @@ fn half_diagonal(size: i64) -> f32 {
 )]
 fn to_uv(texels: f32, size: i64) -> f32 {
     texels / size.max(1) as f32
+}
+
+/// Values at or below this in a cell-ID plane count as empty background rather
+/// than a cell island.
+const CELL_BG: f32 = 1e-6;
+
+/// How close two neighbouring texels' IDs may be and still join one island.
+const CELL_EPS: f32 = 1e-4;
+
+/// One connected island discovered by [`flood_islands`].
+struct CellIsland {
+    start: usize,
+    end: usize,
+    min_ux: i32,
+    max_ux: i32,
+    min_uy: i32,
+    max_uy: i32,
+    mean_id: f32,
+}
+
+/// Flood-fill 4-connected toroidal islands of matching scalar IDs.
+///
+/// Tracking unwrapped integer steps `(ux, uy)` from each island's first visited
+/// texel makes `ux - min_ux` and `uy - min_uy` invariant to which texel seeded
+/// the breadth-first walk — including islands that straddle the `u = 0` or
+/// `v = 0` seam.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "accumulating mean cell ID over at most 4096^2 texels"
+)]
+fn flood_islands(plane: &Plane) -> (Vec<CellIsland>, Vec<usize>, Vec<[i32; 2]>) {
+    let resolution = plane.resolution().max(1);
+    let stride = resolution as usize;
+    let size = i64::from(resolution);
+    let wrap = Wrap::of(size);
+    let total = texels(resolution);
+    let source = plane.lanes();
+    let components = plane.components().max(1);
+    let id_at = |idx: usize| {
+        let v = source.get(idx * components).copied().unwrap_or(0.0);
+        if v.is_finite() { v } else { 0.0 }
+    };
+
+    let mut visited = vec![false; total];
+    let mut unwrapped = vec![[0_i32; 2]; total];
+    let mut members = Vec::with_capacity(total);
+    let mut islands = Vec::new();
+    let mut queue = Vec::new();
+
+    for seed_idx in 0..total {
+        if visited.get(seed_idx).copied().unwrap_or(true) {
+            continue;
+        }
+        let seed_id = id_at(seed_idx);
+        if let Some(slot) = visited.get_mut(seed_idx) {
+            *slot = true;
+        }
+        if seed_id <= CELL_BG {
+            continue;
+        }
+
+        let start = members.len();
+        queue.clear();
+        queue.push(seed_idx);
+        if let Some(slot) = unwrapped.get_mut(seed_idx) {
+            *slot = [0, 0];
+        }
+        let mut head = 0_usize;
+        let mut x_lo = 0_i32;
+        let mut x_hi = 0_i32;
+        let mut y_lo = 0_i32;
+        let mut y_hi = 0_i32;
+        let mut id_sum = 0.0_f64;
+
+        while let Some(&curr) = queue.get(head) {
+            head += 1;
+            members.push(curr);
+            let curr_id = id_at(curr);
+            id_sum += f64::from(curr_id);
+            let [ux, uy] = unwrapped.get(curr).copied().unwrap_or([0, 0]);
+            x_lo = x_lo.min(ux);
+            x_hi = x_hi.max(ux);
+            y_lo = y_lo.min(uy);
+            y_hi = y_hi.max(uy);
+
+            let cx = i64::try_from(curr % stride).unwrap_or(0);
+            let cy = i64::try_from(curr / stride).unwrap_or(0);
+            for (dx, dy) in [(-1_i32, 0_i32), (1, 0), (0, -1), (0, 1)] {
+                let nx = wrap.signed(cx + i64::from(dx));
+                let ny = wrap.signed(cy + i64::from(dy));
+                let n_idx = usize::try_from(ny * size + nx).unwrap_or(0);
+                if visited.get(n_idx).copied().unwrap_or(true) {
+                    continue;
+                }
+                let n_id = id_at(n_idx);
+                if n_id > CELL_BG && (n_id - curr_id).abs() <= CELL_EPS {
+                    if let Some(slot) = visited.get_mut(n_idx) {
+                        *slot = true;
+                    }
+                    if let Some(slot) = unwrapped.get_mut(n_idx) {
+                        *slot = [ux.saturating_add(dx), uy.saturating_add(dy)];
+                    }
+                    queue.push(n_idx);
+                }
+            }
+        }
+
+        let end = members.len();
+        let count = (end - start).max(1);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "mean cell ID is clamped inside 0..=1"
+        )]
+        let mean_id = (id_sum / count as f64) as f32;
+        islands.push(CellIsland {
+            start,
+            end,
+            min_ux: x_lo,
+            max_ux: x_hi,
+            min_uy: y_lo,
+            max_uy: y_hi,
+            mean_id,
+        });
+    }
+
+    (islands, members, unwrapped)
+}
+
+/// Deterministic `[0, 1)` hash of an island's seam-invariant intrinsic shape
+/// and ID, so an island shifted across a UV seam keeps the exact same random
+/// numbers.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "quantized ID in 0..=1_000_000 and 24-bit mantissa normalisation"
+)]
+fn island_hash(island: &CellIsland, seed: u32, salt: u32) -> f32 {
+    let q_id = (island.mean_id.clamp(0.0, 1.0) * 1_000_000.0).round() as u32;
+    let span_x = island.max_ux.saturating_sub(island.min_ux).unsigned_abs();
+    let span_y = island.max_uy.saturating_sub(island.min_uy).unsigned_abs();
+    let area = u32::try_from(island.end.saturating_sub(island.start)).unwrap_or(u32::MAX);
+    let mut h = seed.wrapping_add(salt);
+    for word in [q_id, span_x, span_y, area] {
+        h ^= word.wrapping_mul(0x9E37_79B9);
+        h = h.rotate_left(13).wrapping_mul(0x85EB_CA6B);
+        h ^= h >> 16;
+    }
+    h = h.wrapping_mul(0xC2B2_AE35);
+    h ^= h >> 16;
+    (h >> 8) as f32 / 16_777_216.0
+}
+
+/// Local `[0, 1]` bounding-box UVs per connected cell island, with optional
+/// hashed per-island UV translation.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "texel spans on planes up to 4096 fit comfortably in f32"
+)]
+fn cell_uv(plane: &Plane, variation: f32, seed: u32) -> Plane {
+    let resolution = plane.resolution().max(1);
+    let stride = resolution as usize;
+    let size_i32 = i32::try_from(resolution).unwrap_or(i32::MAX);
+    let mut lanes = vec![0.0_f32; texels(resolution) * 2];
+    let (islands, members, unwrapped) = flood_islands(plane);
+
+    for island in &islands {
+        let span_x = island
+            .max_ux
+            .saturating_sub(island.min_ux)
+            .saturating_add(1);
+        let span_y = island
+            .max_uy
+            .saturating_sub(island.min_uy)
+            .saturating_add(1);
+        let du = if variation > 0.0 {
+            variation * island_hash(island, seed, 0x9E37_79B9)
+        } else {
+            0.0
+        };
+        let dv = if variation > 0.0 {
+            variation * island_hash(island, seed, 0x85EB_CA6B)
+        } else {
+            0.0
+        };
+        for &idx in members.get(island.start..island.end).unwrap_or(&[]) {
+            let [ux, uy] = unwrapped.get(idx).copied().unwrap_or([0, 0]);
+            let x = idx % stride;
+            let y = idx / stride;
+            let lu = if span_x >= size_i32 {
+                centre(x, resolution)
+            } else {
+                ((ux.saturating_sub(island.min_ux)) as f32 + 0.5) / span_x.max(1) as f32
+            };
+            let lv = if span_y >= size_i32 {
+                centre(y, resolution)
+            } else {
+                ((uy.saturating_sub(island.min_uy)) as f32 + 0.5) / span_y.max(1) as f32
+            };
+            put(&mut lanes, idx * 2, (lu + du).rem_euclid(1.0));
+            put(&mut lanes, idx * 2 + 1, (lv + dv).rem_euclid(1.0));
+        }
+    }
+
+    Plane::new(resolution, IrType::Vec2, lanes)
+}
+
+/// Per-island linear height tilt centred on `0.5`, in `0..=1`.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "texel spans on planes up to 4096 fit comfortably in f32"
+)]
+fn cell_tilt(plane: &Plane, seed: u32) -> Plane {
+    let resolution = plane.resolution().max(1);
+    let size_i32 = i32::try_from(resolution).unwrap_or(i32::MAX);
+    let mut lanes = vec![0.5_f32; texels(resolution)];
+    let (islands, members, unwrapped) = flood_islands(plane);
+
+    for island in &islands {
+        let span_x = island
+            .max_ux
+            .saturating_sub(island.min_ux)
+            .saturating_add(1);
+        let span_y = island
+            .max_uy
+            .saturating_sub(island.min_uy)
+            .saturating_add(1);
+        let angle = std::f32::consts::TAU * island_hash(island, seed, 0xC2B2_AE35);
+        let mag = 0.25 + 0.75 * island_hash(island, seed, 0x27D4_EB2F);
+        let (sin_a, cos_a) = angle.sin_cos();
+
+        for &idx in members.get(island.start..island.end).unwrap_or(&[]) {
+            let [ux, uy] = unwrapped.get(idx).copied().unwrap_or([0, 0]);
+            let rel_u = if span_x >= size_i32 {
+                0.0
+            } else {
+                ((ux.saturating_sub(island.min_ux)) as f32 + 0.5) / span_x.max(1) as f32 - 0.5
+            };
+            let rel_v = if span_y >= size_i32 {
+                0.0
+            } else {
+                ((uy.saturating_sub(island.min_uy)) as f32 + 0.5) / span_y.max(1) as f32 - 0.5
+            };
+            let ramp = (rel_u * cos_a + rel_v * sin_a) * std::f32::consts::SQRT_2 * mag;
+            put(&mut lanes, idx, (0.5 + 0.5 * ramp).clamp(0.0, 1.0));
+        }
+    }
+
+    Plane::new(resolution, IrType::Float, lanes)
+}
+
+/// Wrapped jump-flood distance in UV units from every cell texel to the nearest
+/// background texel or boundary with a neighbouring cell of a different ID.
+fn cell_distance(plane: &Plane, threads: Option<NonZeroUsize>) -> Plane {
+    let resolution = plane.resolution();
+    let size = i64::from(resolution.max(1));
+    let stride = resolution as usize;
+    let wrap = Wrap::of(size);
+    let source = plane.lanes();
+    let components = plane.components().max(1);
+    let id_at = |x: i64, y: i64| {
+        let wx = wrap.signed(x);
+        let wy = wrap.signed(y);
+        let idx = usize::try_from(wy * size + wx).unwrap_or(0);
+        let v = source.get(idx * components).copied().unwrap_or(0.0);
+        if v.is_finite() { v } else { 0.0 }
+    };
+
+    let mut seeds: Vec<[i32; 2]> = (0..texels(resolution))
+        .map(|index| {
+            let (ux, uy) = (index % stride.max(1), index / stride.max(1));
+            let x = i64::try_from(ux).unwrap_or(0);
+            let y = i64::try_from(uy).unwrap_or(0);
+            let id = id_at(x, y);
+            let is_seed = if id <= CELL_BG {
+                true
+            } else {
+                [(-1_i64, 0_i64), (1, 0), (0, -1), (0, 1)]
+                    .into_iter()
+                    .any(|(dx, dy)| {
+                        let nid = id_at(x + dx, y + dy);
+                        nid > CELL_BG && (nid - id).abs() > CELL_EPS
+                    })
+            };
+            if is_seed {
+                [
+                    i32::try_from(ux).unwrap_or_default(),
+                    i32::try_from(uy).unwrap_or_default(),
+                ]
+            } else {
+                UNCLAIMED
+            }
+        })
+        .collect();
+
+    let mut next = seeds.clone();
+    let mut spacing = resolution.max(1).next_power_of_two() / 2;
+    loop {
+        flood(
+            &seeds,
+            &mut next,
+            resolution,
+            i64::from(spacing.max(1)),
+            threads,
+        );
+        std::mem::swap(&mut seeds, &mut next);
+        if spacing <= 1 {
+            break;
+        }
+        spacing /= 2;
+    }
+    flood(&seeds, &mut next, resolution, 1, threads);
+    std::mem::swap(&mut seeds, &mut next);
+
+    let mut lanes = vec![0.0_f32; texels(resolution)];
+    let furthest = half_diagonal(size);
+    rows_across_threads(&mut lanes, resolution, stride, threads, |first, chunk| {
+        for (row, line) in chunk.chunks_mut(stride.max(1)).enumerate() {
+            let y = i64::try_from(first as usize + row).unwrap_or_default();
+            for x in 0..resolution as usize {
+                let index = usize::try_from(y).unwrap_or_default() * stride + x;
+                let seed = seeds.get(index).copied().unwrap_or(UNCLAIMED);
+                let x = i64::try_from(x).unwrap_or_default();
+                let dist = if seed == UNCLAIMED {
+                    furthest
+                } else {
+                    wrapped_distance(seed, x, y, wrap)
+                };
+                put(
+                    line,
+                    usize::try_from(x).unwrap_or_default(),
+                    to_uv(dist, size),
+                );
+            }
+        }
+    });
+    Plane::new(resolution, IrType::Float, lanes)
 }
 
 /// Run `body` over contiguous spans of rows of `out`, one thread each.

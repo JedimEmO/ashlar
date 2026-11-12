@@ -85,9 +85,11 @@
 mod ceramics;
 mod city;
 mod ground;
+mod hero;
 mod layouts;
 mod metals;
 mod moss;
+mod organic;
 mod patterns;
 mod reference_brick;
 mod reference_carpet;
@@ -108,11 +110,16 @@ pub use city::{
     window_band,
 };
 pub use ground::{asphalt, bitumen_aggregate, rubble};
+pub use hero::{
+    brushed_steel, forged_iron, glazed_ceramic, roof_scales, stained_glass, varnished_oak,
+    woven_banner,
+};
 pub use layouts::slab_lattice;
 pub use metals::{
     corrugated_steel, corrugation, paint_film, painted_metal, rusted_steel, steel, steel_substance,
 };
 pub use moss::moss;
+pub use organic::{basalt, bedrock, birch_bark, red_sandstone, snow, tree_bark};
 pub use patterns::{angular_gradient, cracks, radial_gradient, wood};
 pub use reference_brick::brick;
 pub use reference_carpet::{SHOOTS_PER_CELL as CARPET_SHOOTS_PER_CELL, moss_carpet};
@@ -218,6 +225,19 @@ pub fn graphs() -> MaterialGraphLibrary {
         brick_moss(true),
         cobblestone_moss(false),
         cobblestone_moss(true),
+        bedrock(),
+        tree_bark(),
+        birch_bark(),
+        red_sandstone(),
+        basalt(),
+        snow(),
+        varnished_oak(),
+        forged_iron(),
+        brushed_steel(),
+        roof_scales(),
+        woven_banner(),
+        glazed_ceramic(),
+        stained_glass(),
     ] {
         library.insert(graph);
     }
@@ -234,6 +254,7 @@ fn emissive(key: &str) -> [f32; 3] {
         "library:holo-sign" => [22.0; 3],
         "library:office-window" => [1.0, 0.8, 0.55],
         "library:shopfront" => [1.0; 3],
+        "library:stained-glass" => [1.6, 1.5, 1.4],
         _ => [0.0; 3],
     }
 }
@@ -287,6 +308,40 @@ pub fn materials() -> ashlar_surface::MaterialLibrary {
                                 .collect(),
                             resolution: 512,
                         }),
+                        clearcoat: match key.as_str() {
+                            "library:varnished-oak" => Some(ashlar_surface::ClearcoatProfile {
+                                strength: 0.78,
+                                roughness: 0.10,
+                            }),
+                            "library:glazed-ceramic" => Some(ashlar_surface::ClearcoatProfile {
+                                strength: 0.94,
+                                roughness: 0.055,
+                            }),
+                            _ => None,
+                        },
+                        anisotropy: match key.as_str() {
+                            "library:brushed-steel" => Some(ashlar_surface::AnisotropyProfile {
+                                strength: 0.82,
+                                rotation: 0.0,
+                            }),
+                            _ => None,
+                        },
+                        sheen: match key.as_str() {
+                            "library:woven-banner" => Some(ashlar_surface::SheenProfile {
+                                color: [0.82, 0.66, 0.36],
+                                roughness: 0.42,
+                            }),
+                            _ => None,
+                        },
+                        stained_glass: match key.as_str() {
+                            "library:stained-glass" => Some(ashlar_surface::StainedGlassProfile {
+                                transmission: 0.84,
+                                thickness: 0.68,
+                                ior: 1.52,
+                                glow: 1.45,
+                            }),
+                            _ => None,
+                        },
                         ..MaterialDefinition::default()
                     },
                 )

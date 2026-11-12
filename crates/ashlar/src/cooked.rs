@@ -29,10 +29,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::baked::BakedError;
 use crate::container;
-use crate::cooked_mesh::{CookedMesh, CookedMeshError, TangentFn, decode_mesh, encode_mesh};
+use crate::cooked_mesh::{
+    CookedMesh, CookedMeshError, TangentFn, decode_mesh, encode_mesh_with_surface,
+};
+use crate::prop::{ImpostorRef, Prop, PropCollider};
 use crate::{
-    Binding, BoundSlots, ConvexSolid, Operand, PieceOrigin, Pose, Room, Side, TriangleMesh,
-    baked::BakedBuilding,
+    Binding, BoundSlots, ConvexSolid, Operand, PieceOrigin, PlacedGltfMount, Pose, Room, Side,
+    TriangleMesh, VertexData, baked::BakedBuilding,
 };
 
 /// The version of the cooked building file. Version 1 is the full file
@@ -65,17 +68,23 @@ pub struct CookedElement {
     pub is_cut: bool,
     /// The declared side of the element.
     pub side: Side,
+    /// Spatial visibility zone this element batch belongs to.
+    #[serde(default, skip_serializing_if = "crate::ZoneId::is_exterior")]
+    pub zone: crate::ZoneId,
     /// Index into [`CookedBuilding::meshes`].
     pub mesh: u32,
 }
 
-/// The faces of one merge group that share a binding and a side.
+/// The faces of one merge group that share a binding, a side and a zone.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CookedBatch {
     /// Index into [`CookedBuilding::bindings`].
     pub binding: u32,
     /// The side its faces are seen from.
     pub side: Side,
+    /// Spatial visibility zone this batch belongs to.
+    #[serde(default, skip_serializing_if = "crate::ZoneId::is_exterior")]
+    pub zone: crate::ZoneId,
     /// Index into [`CookedBuilding::meshes`]. The mesh is already moved to
     /// the group's pivot ([`CookedBuilding::group_pivots`]).
     pub mesh: u32,
@@ -96,16 +105,32 @@ pub struct CookedGroup {
     pub bounds: Option<[DVec3; 2]>,
 }
 
+const fn default_true() -> bool {
+    true
+}
+
 /// One level of detail.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CookedLevel {
     /// Distance at which this level hands over to the next; `None` on the last.
     pub until: Option<f32>,
+    /// Whether this level casts shadows. Defaults to `true`.
+    #[serde(default = "default_true")]
+    pub cast_shadows: bool,
     /// Element meshes per part id, as [`crate::BakedLevel::parts`], with the
     /// empty ones left out.
     pub parts: BTreeMap<String, Vec<CookedElement>>,
     /// Merged groups, with the empty batches left out.
     pub groups: Vec<CookedGroup>,
+    /// The impostor this level draws instead of meshes; only the last level
+    /// may have one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impostor: Option<ImpostorRef>,
+    /// Unique triangles in this level, preserved in the manifest so
+    /// [`CookedBuilding::triangles`] remains available after a loader moves
+    /// [`CookedBuilding::meshes`] onto the GPU.
+    #[serde(default)]
+    pub triangles: usize,
 }
 
 /// One placed opening, in building space.
@@ -135,14 +160,18 @@ pub struct CookedHull {
     pub hull: u32,
 }
 
-/// A building as a game draws it, made by [`BakedBuilding::write_cooked`].
+/// A building or prop as a game draws it, made by
+/// [`BakedBuilding::write_cooked`] or [`Prop::write_cooked`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CookedBuilding {
-    /// The building's id.
+    /// The asset's id.
     pub id: String,
+    /// Axis-aligned bounds of the asset in its own frame, minimum then maximum.
+    #[serde(default)]
+    pub bounds: [DVec3; 2],
     /// Every placement, in the order the recipe placed them.
     pub instances: Vec<CookedInstance>,
-    /// Every distinct binding a slot wears.
+    /// Every distinct binding a slot or batch wears.
     pub bindings: Vec<Binding>,
     /// Slot to index into [`bindings`](Self::bindings), for each distinct
     /// palette, over every slot the placed part declares.
@@ -155,6 +184,17 @@ pub struct CookedBuilding {
     pub portals: Vec<CookedPortal>,
     /// Collision proxies per part id, from level zero.
     pub part_hulls: BTreeMap<String, Vec<CookedHull>>,
+    /// Root-frame collision shapes (used by cooked props, rocks, trees and
+    /// terrain chunks).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub root_colliders: Vec<PropCollider>,
+    /// External glTF scene or mesh mounts placed in asset space.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mounts: Vec<PlacedGltfMount>,
+    /// Named numeric tables a game's shaders read beside the meshes (such as
+    /// wind pivots).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tables: BTreeMap<String, Vec<f32>>,
     /// The meshes, decoded. Not part of the manifest: [`read`](Self::read)
     /// fills it from the table and a renderer takes it.
     #[serde(skip)]
@@ -174,6 +214,8 @@ pub struct CookedPiece<'a> {
     pub storey: Option<i32>,
     /// Which side of the envelope its faces are seen from.
     pub side: Side,
+    /// Spatial visibility zone this piece belongs to.
+    pub zone: &'a crate::ZoneId,
     /// Where the piece stands.
     pub pose: Pose,
     /// Index into [`CookedBuilding::meshes`].
@@ -235,6 +277,7 @@ impl CookedBuilding {
                         },
                         storey: group.storey,
                         side: b.side,
+                        zone: &b.zone,
                         pose: Pose::default(),
                         mesh: b.mesh,
                         binding: &self.bindings[b.binding as usize],
@@ -257,6 +300,7 @@ impl CookedBuilding {
                         },
                         storey: instance.storey,
                         side: element.side,
+                        zone: &element.zone,
                         pose: instance.pose,
                         mesh: element.mesh,
                         binding: self.binding_of(instance, &element.material_slot)?,
@@ -295,6 +339,9 @@ impl CookedBuilding {
     /// Unique triangles per level, every mesh once.
     #[must_use]
     pub fn triangles(&self) -> Vec<usize> {
+        if self.meshes.is_empty() {
+            return self.levels.iter().map(|level| level.triangles).collect();
+        }
         self.levels
             .iter()
             .map(|level| {
@@ -326,8 +373,8 @@ impl CookedBuilding {
         )
     }
 
-    /// Read a file [`BakedBuilding::write_cooked`] produced, decoding every
-    /// mesh.
+    /// Read a file [`BakedBuilding::write_cooked`] or [`Prop::write_cooked`]
+    /// produced, decoding every mesh.
     ///
     /// # Errors
     ///
@@ -356,8 +403,39 @@ impl CookedBuilding {
         Ok(building)
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "validates all cooked container tables"
+    )]
     fn check(&self) -> Result<(), BakedError> {
         let bad = |what: String| Err(BakedError::Mesh(what));
+        let [min, max] = self.bounds;
+        if !(min.is_finite() && max.is_finite() && min.cmple(max).all()) {
+            return bad("cooked bounds are non-finite or inverted".into());
+        }
+        for (name, values) in &self.tables {
+            crate::name(name, "tables")?;
+            if !values.iter().all(|v| v.is_finite()) {
+                return bad(format!("table {name} holds a non-finite value"));
+            }
+        }
+        for (index, collider) in self.root_colliders.iter().enumerate() {
+            collider.check(&format!("root_colliders[{index}]"))?;
+        }
+        for (index, mount) in self.mounts.iter().enumerate() {
+            let mpath = format!("mounts[{index}]");
+            crate::require(
+                !mount.id.trim().is_empty() && !mount.asset.trim().is_empty(),
+                &mpath,
+                "cooked glTF mount id and asset must not be empty",
+            )?;
+            mount.pose.validate(&format!("{mpath}.pose"))?;
+            crate::require(
+                mount.scale.is_finite() && mount.scale > 0.0,
+                &format!("{mpath}.scale"),
+                "cooked glTF mount scale must be finite and positive",
+            )?;
+        }
         if self.levels.is_empty() {
             return bad("a cooked building has no levels".into());
         }
@@ -387,6 +465,15 @@ impl CookedBuilding {
                 return bad(format!(
                     "level {index} draws to any distance but is not the last"
                 ));
+            }
+            if let Some(impostor) = &level.impostor {
+                if index + 1 < self.levels.len() {
+                    return bad("only the last level may be an impostor".into());
+                }
+                if !level.parts.is_empty() || !level.groups.is_empty() {
+                    return bad("an impostor level draws the impostor instead of meshes".into());
+                }
+                impostor.check(&format!("levels[{index}].impostor"))?;
             }
             for element in level.parts.values().flatten() {
                 if element.mesh as usize >= self.meshes.len() {
@@ -431,7 +518,7 @@ impl CookedBuilding {
 
 impl BoundSlots for CookedBuilding {
     fn bound_slots(&self) -> impl Iterator<Item = (String, &Binding)> {
-        self.instances.iter().flat_map(move |instance| {
+        let instanced = self.instances.iter().flat_map(move |instance| {
             self.palettes
                 .get(instance.palette as usize)
                 .into_iter()
@@ -442,7 +529,32 @@ impl BoundSlots for CookedBuilding {
                         self.bindings.get(*at as usize)?,
                     ))
                 })
-        })
+        });
+        let uninstanced = self
+            .instances
+            .is_empty()
+            .then_some(&self.levels)
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .flat_map(move |(level_idx, level)| {
+                level.groups.iter().flat_map(move |group| {
+                    group
+                        .batches
+                        .iter()
+                        .enumerate()
+                        .filter_map(move |(batch_idx, batch)| {
+                            Some((
+                                format!(
+                                    "levels[{level_idx}].groups[{}].batches[{batch_idx}]",
+                                    group.id
+                                ),
+                                self.bindings.get(batch.binding as usize)?,
+                            ))
+                        })
+                })
+            });
+        instanced.chain(uninstanced)
     }
 }
 
@@ -542,31 +654,40 @@ impl Table {
     }
 
     /// The mesh record of `mesh` drawn about `pivot`, cooked once per distinct
-    /// mesh and pivot. `None` for a mesh that draws nothing.
+    /// mesh and pivot with Dual-AO baked against `bvh`. `None` for a mesh that
+    /// draws nothing.
     fn mesh(
         &mut self,
         mesh: &TriangleMesh,
         pivot: [f32; 3],
+        placements: &[Pose],
+        bvh: &crate::occlusion::OccluderBvh,
         tangents: TangentFn<'_>,
     ) -> Result<Option<u32>, BakedError> {
         if mesh.positions.is_empty() || mesh.indices.is_empty() {
             return Ok(None);
         }
-        let key = source_key(mesh, pivot);
+        let key = source_key(mesh, pivot, placements);
         if let Some(index) = self.encoded.get(&key) {
             return Ok(Some(*index));
         }
-        let record = encode_mesh(mesh, pivot, tangents).map_err(mesh_error)?;
+        let surface = crate::occlusion::bake_mesh_surface_data(mesh, placements, bvh, &[], None);
+        let record =
+            encode_mesh_with_surface(mesh, pivot, tangents, Some(&surface)).map_err(mesh_error)?;
         let index = self.push_record(RECORD_MESH, &record)?;
         self.encoded.insert(key, index);
         Ok(Some(index))
     }
 }
 
-/// A hash of what [`encode_mesh`] reads, to tell two source meshes apart before
-/// paying for the tangents.
-fn source_key(mesh: &TriangleMesh, pivot: [f32; 3]) -> u64 {
+/// A hash of what [`encode_mesh_with_surface`] reads, to tell two source meshes
+/// apart before paying for tangents and Dual-AO raytracing.
+fn source_key(mesh: &TriangleMesh, pivot: [f32; 3], placements: &[Pose]) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for p in placements {
+        p.translation.to_array().map(f64::to_bits).hash(&mut hasher);
+        p.rotation.to_array().map(f64::to_bits).hash(&mut hasher);
+    }
     for v in mesh.positions.iter().chain(&mesh.normals) {
         v.to_array().map(f64::to_bits).hash(&mut hasher);
     }
@@ -576,6 +697,40 @@ fn source_key(mesh: &TriangleMesh, pivot: [f32; 3]) -> u64 {
     mesh.indices.hash(&mut hasher);
     for cut in mesh.cut_faces() {
         cut.hash(&mut hasher);
+    }
+    mesh.colors.is_some().hash(&mut hasher);
+    if let Some(colors) = &mesh.colors {
+        for color in colors {
+            color.map(f32::to_bits).hash(&mut hasher);
+        }
+    }
+    mesh.attributes.len().hash(&mut hasher);
+    for (name, data) in &mesh.attributes {
+        name.hash(&mut hasher);
+        std::mem::discriminant(data).hash(&mut hasher);
+        match data {
+            VertexData::F32(values) => {
+                for v in values {
+                    v.to_bits().hash(&mut hasher);
+                }
+            }
+            VertexData::F32x2(values) => {
+                for v in values {
+                    v.map(f32::to_bits).hash(&mut hasher);
+                }
+            }
+            VertexData::F32x3(values) => {
+                for v in values {
+                    v.map(f32::to_bits).hash(&mut hasher);
+                }
+            }
+            VertexData::F32x4(values) => {
+                for v in values {
+                    v.map(f32::to_bits).hash(&mut hasher);
+                }
+            }
+            VertexData::U32(values) => values.hash(&mut hasher),
+        }
     }
     pivot.map(f32::to_bits).hash(&mut hasher);
     hasher.finish()
@@ -603,15 +758,56 @@ impl BindingTable {
     }
 }
 
+fn fitted_building_bounds(baked: &BakedBuilding) -> [DVec3; 2] {
+    let mut min = DVec3::splat(f64::INFINITY);
+    let mut max = DVec3::splat(f64::NEG_INFINITY);
+    for level in &baked.levels {
+        for group in &level.groups {
+            if let Some([g_min, g_max]) = group.bounds {
+                min = min.min(g_min);
+                max = max.max(g_max);
+            }
+            for batch in &group.batches {
+                for &p in &batch.mesh.positions {
+                    min = min.min(p);
+                    max = max.max(p);
+                }
+            }
+        }
+        for instance in &baked.building().recipe().instances {
+            if let Some(elements) = level.parts.get(&instance.part) {
+                for element in elements {
+                    for &p in &element.mesh.positions {
+                        let placed = instance.pose.transform_point(p);
+                        min = min.min(placed);
+                        max = max.max(placed);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(level_zero) = baked.level(0) {
+        for collider in level_zero.colliders() {
+            for p in collider.solid.vertices {
+                min = min.min(p);
+                max = max.max(p);
+            }
+        }
+    }
+    if min.cmple(max).all() {
+        [min, max]
+    } else {
+        [DVec3::ZERO; 2]
+    }
+}
+
 impl BakedBuilding {
     /// Write the building as a version 2 file: the cooked form a game draws.
     /// See [`CookedBuilding`] for what it holds and what it leaves out.
     ///
     /// # Errors
     ///
-    /// A mesh that does not cook, a building that has been damaged (a group
-    /// with a triangle collider is a record of a hit and has no cooked form),
-    /// or a manifest that will not serialize.
+    /// A mesh that does not cook or a manifest that will not serialize.
     pub fn write_cooked(&self, tangents: TangentFn<'_>) -> Result<Vec<u8>, BakedError> {
         let (building, table) = self.cook(tangents)?;
         let manifest = container::manifest_text(&building)?;
@@ -681,18 +877,72 @@ impl BakedBuilding {
             }
         }
 
+        // Build the level-0 world-space occluder BVH (skipping glass/glazing
+        // slots so daylight and sky visibility enter through windows) and record
+        // placements per part ID for multi-instance Dual-AO averaging.
+        let mut part_placements: HashMap<&str, Vec<Pose>> = HashMap::new();
+        for inst in &building.recipe().instances {
+            part_placements
+                .entry(inst.part.as_str())
+                .or_default()
+                .push(inst.pose);
+        }
+        let occluder_bvh = {
+            let mut occluders = Vec::new();
+            if let Some(l0) = self.levels.first() {
+                for group in &l0.groups {
+                    for batch in &group.batches {
+                        if !crate::occlusion::is_transparent_slot(&batch.binding.material) {
+                            crate::occlusion::append_world_triangles(
+                                &batch.mesh,
+                                Pose::default(),
+                                &mut occluders,
+                            );
+                        }
+                    }
+                }
+                for inst in &building.recipe().instances {
+                    if let Some(elems) = l0.parts.get(&inst.part) {
+                        for elem in elems {
+                            let mat = building
+                                .material(&inst.id, &elem.material_slot)
+                                .unwrap_or(&elem.material_slot);
+                            if !crate::occlusion::is_transparent_slot(&elem.material_slot)
+                                && !crate::occlusion::is_transparent_slot(mat)
+                            {
+                                crate::occlusion::append_world_triangles(
+                                    &elem.mesh,
+                                    inst.pose,
+                                    &mut occluders,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            crate::occlusion::OccluderBvh::build(&occluders)
+        };
+
         let mut levels = Vec::with_capacity(self.levels.len());
         for level in &self.levels {
+            let mut triangles = 0usize;
             let mut parts = BTreeMap::new();
             for (id, elements) in &level.parts {
+                let placements = part_placements
+                    .get(id.as_str())
+                    .map_or(&[][..], Vec::as_slice);
                 let mut cooked = Vec::with_capacity(elements.len());
                 for element in elements {
-                    if let Some(mesh) = table.mesh(&element.mesh, [0.0; 3], tangents)? {
+                    if let Some(mesh) =
+                        table.mesh(&element.mesh, [0.0; 3], placements, &occluder_bvh, tangents)?
+                    {
+                        triangles += element.mesh.triangle_count();
                         cooked.push(CookedElement {
                             id: element.id.clone(),
                             material_slot: element.material_slot.clone(),
                             is_cut: element.is_cut,
                             side: element.side,
+                            zone: element.zone.clone(),
                             mesh,
                         });
                     }
@@ -700,19 +950,19 @@ impl BakedBuilding {
                 parts.insert(id.clone(), cooked);
             }
             let mut groups = Vec::with_capacity(level.groups.len());
+            let world_pose = [Pose::default()];
             for group in &level.groups {
-                if group.collider.is_some() {
-                    return Err(BakedError::Mesh(
-                        "a damaged group has no cooked form".into(),
-                    ));
-                }
                 let pivot = pivots.get(group.id.as_str()).copied().unwrap_or([0.0; 3]);
                 let mut batches = Vec::with_capacity(group.batches.len());
                 for batch in &group.batches {
-                    if let Some(mesh) = table.mesh(&batch.mesh, pivot, tangents)? {
+                    if let Some(mesh) =
+                        table.mesh(&batch.mesh, pivot, &world_pose, &occluder_bvh, tangents)?
+                    {
+                        triangles += batch.mesh.triangle_count();
                         batches.push(CookedBatch {
                             binding: bindings.index(&batch.binding),
                             side: batch.side,
+                            zone: batch.zone.clone(),
                             mesh,
                         });
                     }
@@ -727,8 +977,11 @@ impl BakedBuilding {
             }
             levels.push(CookedLevel {
                 until: level.until,
+                cast_shadows: true,
                 parts,
                 groups,
+                impostor: None,
+                triangles,
             });
         }
 
@@ -767,6 +1020,7 @@ impl BakedBuilding {
 
         let cooked = CookedBuilding {
             id: building.recipe().id.clone(),
+            bounds: fitted_building_bounds(self),
             instances,
             bindings: bindings.bindings,
             palettes,
@@ -774,10 +1028,106 @@ impl BakedBuilding {
             rooms: building.rooms().to_vec(),
             portals,
             part_hulls,
+            root_colliders: Vec::new(),
+            mounts: building.gltf_mounts(),
+            tables: BTreeMap::new(),
             meshes: Vec::new(),
             hulls: Vec::new(),
         };
         Ok((cooked, table))
+    }
+}
+
+impl Prop {
+    /// Write the prop as a cooked version 2 `.ashlar` file: quantised,
+    /// `meshopt`-encoded meshes with tangents, colours, named vertex attributes,
+    /// shadow flags, optional impostor level and root colliders, drawn by the
+    /// same runtime path as a cooked building.
+    ///
+    /// # Errors
+    ///
+    /// A prop that fails [`Prop::check`], a mesh that does not cook, or a
+    /// manifest that will not serialize.
+    pub fn write_cooked(&self, tangents: TangentFn<'_>) -> Result<Vec<u8>, BakedError> {
+        self.check()?;
+        let mut table = Table::default();
+        let mut bindings = BindingTable::default();
+        let prop_bvh = {
+            let mut occluders = Vec::new();
+            if let Some(l0) = self.levels.first() {
+                for piece in &l0.pieces {
+                    if !crate::occlusion::is_transparent_slot(&piece.material)
+                        && !piece.mesh.attributes.contains_key("ashlar:ao_sky")
+                    {
+                        crate::occlusion::append_world_triangles(
+                            &piece.mesh,
+                            Pose::default(),
+                            &mut occluders,
+                        );
+                    }
+                }
+            }
+            crate::occlusion::OccluderBvh::build(&occluders)
+        };
+        let world_pose = [Pose::default()];
+        let mut levels = Vec::with_capacity(self.levels.len());
+        for level in &self.levels {
+            let mut triangles = 0usize;
+            let mut groups = Vec::with_capacity(level.pieces.len());
+            for (piece_idx, piece) in level.pieces.iter().enumerate() {
+                let mut batches = Vec::new();
+                if let Some(mesh) =
+                    table.mesh(&piece.mesh, [0.0; 3], &world_pose, &prop_bvh, tangents)?
+                {
+                    triangles += piece.mesh.triangle_count();
+                    batches.push(CookedBatch {
+                        binding: bindings.index(&Binding::new(&piece.material)),
+                        side: Side::Exterior,
+                        zone: crate::ZoneId::Exterior,
+                        mesh,
+                    });
+                }
+                groups.push(CookedGroup {
+                    id: format!("piece{piece_idx}"),
+                    storey: None,
+                    operands: Vec::new(),
+                    batches,
+                    bounds: None,
+                });
+            }
+            levels.push(CookedLevel {
+                until: level.until,
+                cast_shadows: level.cast_shadows,
+                parts: BTreeMap::new(),
+                groups,
+                impostor: level.impostor.clone(),
+                triangles,
+            });
+        }
+        let cooked = CookedBuilding {
+            id: self.id.clone(),
+            bounds: self.bounds,
+            instances: Vec::new(),
+            bindings: bindings.bindings,
+            palettes: Vec::new(),
+            levels,
+            rooms: Vec::new(),
+            portals: Vec::new(),
+            part_hulls: BTreeMap::new(),
+            root_colliders: self.colliders.clone(),
+            mounts: self.mounts.clone(),
+            tables: self.tables.clone(),
+            meshes: Vec::new(),
+            hulls: Vec::new(),
+        };
+        let manifest = container::manifest_text(&cooked)?;
+        Ok(container::write_raw(
+            &crate::baked_file::IDENTIFIER,
+            COOKED_VERSION,
+            &manifest,
+            u64::from(table.count),
+            &table.bytes,
+        ))
     }
 }
 

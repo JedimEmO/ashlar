@@ -237,6 +237,11 @@ pub(crate) fn watch(
 /// reload is a new library rather than a value somebody was dragging. When a
 /// slider is what asked, the panel set both flags and [`redress`] runs after
 /// this in the same frame.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "a Bevy system's parameters are the resources it reads and writes, and atomic two-phase commit keeps graph, shader and splat materials consistent"
+)]
 pub(crate) fn rebake(
     mut wanted: ResMut<Rebake>,
     definitions: Res<crate::Definitions>,
@@ -245,6 +250,7 @@ pub(crate) fn rebake(
     mut compiling: Compiling,
     mut palette: ResMut<Palette>,
     mut assets: ResMut<Assets<StandardMaterial>>,
+    mut anti_tiled: Option<ResMut<Assets<materials::anti_tiling::AntiTilingMaterial>>>,
 ) {
     if !std::mem::take(&mut wanted.0) {
         return;
@@ -306,6 +312,42 @@ pub(crate) fn rebake(
             && let Some(mut slot) = assets.get_mut(handle)
         {
             *slot = material.clone();
+        }
+        if let Some(handle) = palette.anti_tiled.get(&key).cloned()
+            && let Some(store) = anti_tiled.as_deref_mut()
+            && let Ok(definition) = materials::definition(library, &key)
+            && definition.uses_surface_extension()
+        {
+            let height =
+                materials::runtime_bake::resolve_height_map(&definition, &server, baking.cache());
+            if let Some(h) = &height {
+                palette.heights.insert(key.clone(), h.clone());
+            } else {
+                palette.heights.remove(&key);
+            }
+            let mut surf = materials::anti_tiling::ashlar_surface_with_height(
+                material.clone(),
+                &definition,
+                height,
+            );
+            if definition.terrain_splat.is_some()
+                && let Err(error) = materials::runtime_bake::configure_terrain_splat(
+                    &mut surf,
+                    &definition,
+                    library,
+                    &server,
+                    &mut baking.context(),
+                )
+            {
+                eprintln!("Re-bake terrain splat {key} failed: {error:#}");
+            } else {
+                if !palette.alternate
+                    && let Some(mut slot) = store.get_mut(&handle)
+                {
+                    *slot = surf.clone();
+                }
+                palette.original_anti_tiled.insert(key.clone(), surf);
+            }
         }
         palette.originals.insert(key, material);
     }

@@ -210,7 +210,7 @@ mod writer {
     /// Write one encoded map as a block-compressed KTX2 file.
     ///
     /// `encoded` must be in [`BlockFormat::source`] and carry the level sizes
-    /// [`write_with`](super::write_with) would require; the answer has the same
+    /// [`write_with`](crate::ktx2::write_with) would require; the answer has the same
     /// levels, each in blocks, under `supercompression`.
     ///
     /// # Errors

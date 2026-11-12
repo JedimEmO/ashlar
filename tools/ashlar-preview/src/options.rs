@@ -116,8 +116,8 @@ pub struct Options {
     /// Orbit about `<X,Y,Z>` in building-space metres instead of the middle of
     /// the model, so a view can stand in a street rather than always look at
     /// half a tower's height. The distance still comes from `--zoom`.
-    #[arg(long, value_parser = parse_blast, allow_hyphen_values = true, conflicts_with = "references")]
-    pub focus: Option<BlastCentre>,
+    #[arg(long, value_parser = parse_focus, allow_hyphen_values = true, conflicts_with = "references")]
+    pub focus: Option<FocusPoint>,
     /// Camera distance multiplier; smaller values give a closer view.
     #[arg(long, default_value = "1.0")]
     pub zoom: f32,
@@ -145,68 +145,63 @@ pub struct Options {
     /// toggles it while the preview runs.
     #[arg(long)]
     pub hide_exterior: bool,
-    /// The building palette slot a blast's exposed faces wear.
-    ///
-    /// Shift-clicking a merged scene's surface subtracts a ball of
-    /// `--blast-radius` there, and the faces the ball exposes are bound through
-    /// this slot exactly as a cutter's reveal is. A slot the palette does not
-    /// bind turns blasting off with a warning rather than failing.
-    #[arg(long, default_value = "stone")]
-    pub blast_slot: String,
-    /// The radius in metres of a shift-click blast.
-    #[arg(long, default_value = "1.2")]
-    pub blast_radius: f64,
-    /// Do not drop what a blast leaves unattached; a blast removes only what it
-    /// overlaps.
-    ///
-    /// Blasting is collapsing by default: after a hit, every connected piece
-    /// of the group that does not reach the group's base falls with it, because
-    /// a wall stub with a hole on every side has nothing holding it. The flag
-    /// lives on the recorded hit, not in the preview, so this only changes what
-    /// the preview queues.
-    #[arg(long)]
-    pub no_collapse: bool,
-    /// Queue a blast at `<X,Y,Z>` when a merged scene starts, in building-space
-    /// metres.
-    ///
-    /// Repeatable, so one capture can show several holes, and they are applied
-    /// in the order given. Each centre uses `--blast-radius` and `--blast-slot`
-    /// exactly as a shift-click does. A scene that is not merged has no blast
-    /// state, so the option is inert there. It exists because a headless
-    /// screenshot cannot shift-click, and a capture of damage has to come from
-    /// somewhere.
-    #[arg(long, value_parser = parse_blast, allow_hyphen_values = true)]
-    pub blast: Vec<BlastCentre>,
+    /// Start in grounded collision-aware first-person walk mode (`G` toggles
+    /// while the preview runs; `WASD` moves, `Shift` sprints, `Space` jumps).
+    #[arg(long, conflicts_with = "references")]
+    pub walk: bool,
+    /// Override grass strand and canopy/reed wind strength in metres (`0.0` =
+    /// still, `0.012` = gentle breeze, `0.035` = fresh wind). Headless
+    /// `--screenshot` defaults to `0.0` when omitted.
+    #[arg(long, conflicts_with = "references")]
+    pub wind: Option<f32>,
+    /// Scene-wide surface wetness and standing puddle level in `[0.0, 1.0]`
+    /// (`0.0` = dry default, `0.85` = soaked stone & courtyard puddles). `R`
+    /// cycles weather presets interactively.
+    #[arg(long, conflicts_with = "references")]
+    pub wetness: Option<f32>,
+    /// Active rainfall intensity in `[0.0, 1.0]` driving concentric raindrop
+    /// ripples across puddles and rivers plus vertical wall runoff streaks.
+    #[arg(long, conflicts_with = "references")]
+    pub rain: Option<f32>,
+    /// Solar elevation above the horizon in degrees (`-85.0..=85.0`; e.g.
+    /// `8.0` = golden-hour sunset, `46.3` = hero midday, `-35.0` = moonlight).
+    /// `T` cycles time-of-day presets interactively.
+    #[arg(long, allow_hyphen_values = true, conflicts_with = "references")]
+    pub elevation: Option<f32>,
+    /// Atmospheric valley mist intensity in `[0.0, 1.0]` (`0.0` = crystal clear,
+    /// `0.35` = warm river-valley mist, `0.75` = dense morning fog).
+    #[arg(long, conflicts_with = "references")]
+    pub mist: Option<f32>,
 }
 
-/// A blast centre from the command line, in building space.
+/// A camera focus point from the command line, in building space.
 ///
 /// Three metres, comma separated, in the same coordinates the recipe is
 /// authored in. A negative coordinate is ordinary, which is why the option
 /// taking one allows hyphen values.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct BlastCentre(
-    /// The centre, in building-space metres.
+pub struct FocusPoint(
+    /// The focus point, in building-space metres.
     pub [f64; 3],
 );
 
-/// Parse one `X,Y,Z` blast centre, or name the value that was not three finite
+/// Parse one `X,Y,Z` focus point, or name the value that was not three finite
 /// floats.
-fn parse_blast(value: &str) -> Result<BlastCentre, String> {
+fn parse_focus(value: &str) -> Result<FocusPoint, String> {
     let invalid = || format!("{value:?} is not three finite floats X,Y,Z");
     let parts = value.split(',').map(str::trim).collect::<Vec<_>>();
     if parts.len() != 3 {
         return Err(invalid());
     }
-    let mut centre = [0.0; 3];
-    for (coordinate, part) in centre.iter_mut().zip(parts) {
+    let mut point = [0.0; 3];
+    for (coordinate, part) in point.iter_mut().zip(parts) {
         let number = part.parse::<f64>().map_err(|_| invalid())?;
         if !number.is_finite() {
             return Err(invalid());
         }
         *coordinate = number;
     }
-    Ok(BlastCentre(centre))
+    Ok(FocusPoint(point))
 }
 
 impl Options {
@@ -248,19 +243,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_blast_centre_parses_three_finite_floats() {
-        assert_eq!(parse_blast("1,2,3"), Ok(BlastCentre([1.0, 2.0, 3.0])));
+    fn a_focus_point_parses_three_finite_floats() {
+        assert_eq!(parse_focus("1,2,3"), Ok(FocusPoint([1.0, 2.0, 3.0])));
         assert_eq!(
-            parse_blast("-1.5, 2 ,0.25"),
-            Ok(BlastCentre([-1.5, 2.0, 0.25])),
+            parse_focus("-1.5, 2 ,0.25"),
+            Ok(FocusPoint([-1.5, 2.0, 0.25])),
             "spaces around a coordinate are tolerated"
         );
     }
 
     #[test]
-    fn a_blast_centre_names_the_value_it_rejects() {
+    fn a_focus_point_names_the_value_it_rejects() {
         for value in ["1,2", "1,2,x", "1,2,nan"] {
-            let error = parse_blast(value).expect_err("must not parse");
+            let error = parse_focus(value).expect_err("must not parse");
             assert!(error.contains(value), "{error} does not name {value:?}");
         }
     }

@@ -130,7 +130,7 @@ It is also the scene the content step bakes to measure levels of detail:
 
 ## The materials
 
-Every surface in the showcase comes from `ashlar-material`'s default library of forty surfaces,
+Every surface in the showcase comes from `ashlar-material`'s default library of fifty-three surfaces,
 bound through `examples/showcase/src/library.rs`,
 which adds the kits' own definitions on top: the corporate stone, the dark city's windows, neon and wet roads.
 A definition there is almost always a library graph with different parameters, not a new graph.

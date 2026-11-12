@@ -10,9 +10,15 @@
 use std::path::PathBuf;
 
 use ashlar_bevy::prelude::{
-    AshlarBuilding, AshlarBuildingSpawned, AshlarCollider, AshlarFailed, AshlarPlugin, AshlarSpaces,
+    AshlarAtmosphere, AshlarBuilding, AshlarBuildingSpawned, AshlarCollider, AshlarFailed,
+    AshlarPlugin, AshlarSkyMaterial, AshlarSpaces, AtmosphereCamera, AtmosphereKeyLight,
+    atmosphere_distance_fog, sky_dome_bundle, sky_environment_light_from,
 };
 use bevy::{
+    anti_alias::fxaa::Fxaa,
+    core_pipeline::tonemapping::Tonemapping,
+    light::CascadeShadowConfigBuilder,
+    pbr::ScreenSpaceAmbientOcclusion,
     prelude::*,
     render::view::screenshot::{Screenshot, ScreenshotCaptured, save_to_disk},
 };
@@ -23,7 +29,21 @@ const ASSETS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets");
 #[derive(Resource)]
 struct Capture(Option<PathBuf>);
 
-fn setup(mut commands: Commands, server: Res<AssetServer>) {
+fn setup(
+    mut commands: Commands,
+    server: Res<AssetServer>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut sky_materials: ResMut<Assets<AshlarSkyMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+) {
+    let atmosphere = AshlarAtmosphere::day();
+    commands.insert_resource(atmosphere);
+    commands.spawn(sky_dome_bundle(
+        &mut meshes,
+        &mut sky_materials,
+        &atmosphere,
+    ));
+
     // The whole integration: a building, the library it wears, and a place.
     commands.spawn((
         AshlarBuilding {
@@ -32,16 +52,35 @@ fn setup(mut commands: Commands, server: Res<AssetServer>) {
         },
         Transform::default(),
     ));
+    commands.insert_resource(GlobalAmbientLight {
+        brightness: 70.0,
+        ..default()
+    });
     commands.spawn((
+        AtmosphereKeyLight::default(),
         DirectionalLight {
-            illuminance: 10_000.0,
+            illuminance: 14_000.0,
             shadow_maps_enabled: true,
             ..default()
         },
-        Transform::from_xyz(20.0, 30.0, 10.0).looking_at(Vec3::ZERO, Vec3::Y),
+        CascadeShadowConfigBuilder {
+            num_cascades: 3,
+            maximum_distance: 80.0,
+            first_cascade_far_bound: 14.0,
+            ..default()
+        }
+        .build(),
+        Transform::from_xyz(-10.0, 18.0, -14.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
     commands.spawn((
         Camera3d::default(),
+        Tonemapping::AcesFitted,
+        Msaa::Off,
+        Fxaa::default(),
+        ScreenSpaceAmbientOcclusion::default(),
+        AtmosphereCamera::default(),
+        atmosphere_distance_fog(&atmosphere, None),
+        sky_environment_light_from(&mut images, &atmosphere, None, None),
         Transform::from_xyz(18.0, 12.0, 20.0).looking_at(Vec3::new(-2.0, 0.0, -2.0), Vec3::Y),
     ));
 }

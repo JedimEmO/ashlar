@@ -727,7 +727,9 @@ rather than reads, and it is a whole default material library.
 The finished surfaces are keyed `library:<name>`: concrete, paving, stone
 cladding, ashlar, plaster, the reference brick and cobblestone and their moss,
 four steels, timber, roof and wall tile, asphalt, rubble, grass, the city's
-facades, road and night surfaces, and a small utility set, forty in all.
+facades, road and night surfaces, natural terrain stones, barks and snow, hero
+joinery, forged iron, brushed steel, glazed ceramic, stained glass and woven
+cloth, and a small utility set, fifty-three in all.
 The ground surfaces — `asphalt`, `road` and `paving-slabs` — take a `wet`
 parameter, rain through `weathering:moisture`, whose default of zero leaves
 the dry bake exactly as it was; `stained-concrete` is a storey of dark cast

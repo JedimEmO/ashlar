@@ -9,11 +9,12 @@ use ashlar_material::{
     interp::{Inputs, Interpreter},
     ir::{Target, lower},
     nodes::{
-        Blend, Blur, Bricks, Buffer, CircleMap, CircleSplatter, Dilate, Distance, Erode,
-        GraphInput, Kaleidoscope, Levels, Math, Mirror, MirrorAxis, Noise, NormalFromHeight,
-        OcclusionFromHeight, Pattern, PatternKind, Scratches, SdfCombine, SdfMask, Shape,
-        ShapeKind, ShapeOutput, Subgraph, Tile, TilePattern, Tiles, Transform, Uv, Voronoi, Warp,
-        Weave, WeaveOutput, WeavePattern,
+        AnisotropicStreak, Blend, Blur, Bricks, Buffer, CellEdge, CellTilt, CellUv, CircleMap,
+        CircleSplatter, Dilate, Distance, Erode, GraphInput, HammeredMetal, Kaleidoscope, Levels,
+        Math, Mirror, MirrorAxis, Noise, NormalFromHeight, OcclusionFromHeight, Pattern,
+        PatternKind, Scratches, SdfCombine, SdfMask, Shape, ShapeKind, ShapeOutput, Splatter,
+        StreakDirection, Subgraph, Tile, TilePattern, Tiles, Transform, Uv, Voronoi, Warp, Weave,
+        WeaveOutput, WeavePattern, WoodGrain,
     },
 };
 
@@ -799,6 +800,9 @@ fn a_buffered_filter_is_wrapped_and_keeps_the_period_it_was_given() {
         Distance::new("noise").into(),
         Erode::new("noise").into(),
         Dilate::new("noise").into(),
+        CellUv::new("noise").into(),
+        CellTilt::new("noise").into(),
+        CellEdge::new("noise").into(),
         Buffer::new("noise").into(),
         // Not buffered, but it reads its neighbours through the same wrap and
         // keeps what it was given, so the rule is the same one.
@@ -992,4 +996,58 @@ fn a_free_field_bound_into_a_compound_is_refused_at_the_node_that_bound_it() {
     assert!(error.reason.contains("graphs[test:pass@"), "{error}");
     assert!(error.reason.contains("nodes[field]"), "{error}");
     assert!(error.reason.contains("must tile"), "{error}");
+}
+
+#[test]
+fn hero_generators_and_splatter_report_periods_and_lattices() {
+    assert_eq!(
+        alone(WoodGrain::new().periods(2, 4).rings(6).knot_count(2)),
+        Period::Tiled { u: 2, v: 4 }
+    );
+    assert_eq!(
+        alone(
+            AnisotropicStreak::new()
+                .periods(2, 4)
+                .stretch(8)
+                .direction(StreakDirection::AlongV)
+        ),
+        Period::Tiled { u: 16, v: 4 }
+    );
+    assert_eq!(
+        alone(
+            AnisotropicStreak::new()
+                .periods(2, 4)
+                .stretch(8)
+                .direction(StreakDirection::Spun)
+        ),
+        Period::UNIT
+    );
+    assert_eq!(
+        alone(HammeredMetal::new().periods(8, 16)),
+        Period::Tiled { u: 8, v: 16 }
+    );
+
+    let free_mask = ("free", Transform::new("anchor").rotate(23.0).into());
+    assert_eq!(
+        period(
+            vec![
+                free_mask,
+                ("splat", Splatter::new("anchor").mask("free").into()),
+            ],
+            "splat",
+        ),
+        Period::Free,
+    );
+    assert_eq!(
+        alone(Splatter::new(0.5).counts(4, 4).row_offset(0.5)),
+        Period::UNIT
+    );
+
+    let m = MaterialGraph::builder("test:splat_lat")
+        .node("src", Noise::value().period(4))
+        .node("s", Splatter::new("src").counts(8, 8).scale(0.5))
+        .output(PbrOutput::new().roughness("s"))
+        .build()
+        .expect("valid");
+    assert_eq!(m.finest_lattice(), [64, 64]);
 }

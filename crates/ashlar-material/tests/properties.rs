@@ -20,12 +20,14 @@ use ashlar_material::{
     Value,
     ir::{Target, lower},
     nodes::{
-        Adjust, Blend, Blur, Bricks, Buffer, CircleMap, CircleSplatter, Clamp, Colorize, Combine,
-        Comment, Curvature, Curve, Decompose, Dilate, DirectionalWarp, Distance, EdgeDetect, Erode,
-        GraphInput, HeightToMask, Invert, Kaleidoscope, Levels, Math, Mirror, Mix, Noise,
-        NormalFromHeight, OcclusionFromHeight, Pattern, PatternKind, Scratches, SdfCombine,
-        SdfMask, Shape, Subgraph, Switch, Tile, TilePattern, Tiles, Transform, Triplanar, Uv,
-        Voronoi, Warp, Weave, WeaveOutput, WeavePattern, WorldAxis, WorldField, WorldMask,
+        Adjust, AnisotropicStreak, Blend, Blur, Bricks, Buffer, CellEdge, CellTilt, CellUv,
+        CircleMap, CircleSplatter, Clamp, Colorize, Combine, Comment, Curvature, Curve, Decompose,
+        Dilate, DirectionalWarp, Distance, EdgeDetect, Erode, GraphInput, HammeredMetal,
+        HeightToMask, Invert, Kaleidoscope, Levels, Math, Mirror, Mix, Noise, NormalFromHeight,
+        OcclusionFromHeight, Pattern, PatternKind, Scratches, SdfCombine, SdfMask, Shape, Splatter,
+        StreakDirection, Subgraph, Switch, Tile, TilePattern, Tiles, Transform, Triplanar, Uv,
+        Voronoi, Warp, Weave, WeaveOutput, WeavePattern, WoodGrain, WorldAxis, WorldField,
+        WorldMask,
     },
 };
 use proptest::{prelude::*, strategy::Union};
@@ -257,6 +259,10 @@ fn weave() -> BoxedStrategy<Node> {
 }
 
 /// A node with no wired inputs, for the inline case and for the generators.
+#[allow(
+    clippy::too_many_lines,
+    reason = "samples every leaf generator variant in the proptest node grammar"
+)]
 fn leaf() -> impl Strategy<Value = Node> + Clone {
     prop_oneof![
         3 => Just(Node::from(Uv::new())),
@@ -287,6 +293,30 @@ fn leaf() -> impl Strategy<Value = Node> + Clone {
             .prop_map(|(x, y)| Pattern::new(PatternKind::Checker).x(x).y(y).into()),
         3 => shape(),
         3 => weave(),
+        2 => (period(), 0u32..20, scalar()).prop_map(|(p, knots, sharp)| WoodGrain::new()
+            .period(p)
+            .knot_count(knots)
+            .ring_sharpness(sharp)
+            .into()),
+        2 => (
+            period(),
+            0u32..80,
+            prop::sample::select(vec![
+                StreakDirection::AlongU,
+                StreakDirection::AlongV,
+                StreakDirection::Spun,
+            ]),
+        )
+            .prop_map(|(p, stretch, dir)| AnisotropicStreak::new()
+                .period(p)
+                .stretch(stretch)
+                .direction(dir)
+                .into()),
+        2 => (period(), scalar(), scalar()).prop_map(|(p, jit, bev)| HammeredMetal::new()
+            .period(p)
+            .jitter(jit)
+            .bevel_smoothness(bev)
+            .into()),
         3 => (1u32..64, scalar()).prop_map(|(count, width)| Scratches::new()
             .count(count)
             .width(width)
@@ -388,6 +418,16 @@ fn resampled(earlier: &'static [&'static str]) -> BoxedStrategy<Node> {
         .into()),
         1 => (input(earlier), input(earlier), 1u32..8)
             .prop_map(|(input, mask, count)| Tile::new(input).mask(mask).count(count).into()),
+        1 => (input(earlier), input(earlier), input(earlier), 0u32..8, scalar(), bond())
+            .prop_map(|(inp, h, mask, cnt, sc, off)| {
+                Splatter::new(inp)
+                    .height(h)
+                    .mask(mask)
+                    .count(cnt)
+                    .scale(sc)
+                    .row_offset(off)
+                    .into()
+            }),
         1 => (input(earlier), input(earlier), scalar())
             .prop_map(|(s, o, amount)| Warp::new(s, o).amount(amount).into()),
         1 => input(earlier).prop_map(|input| Mirror::new(input).axis(MirrorAxis::V).into()),
@@ -490,6 +530,9 @@ fn buffered(earlier: &'static [&'static str]) -> BoxedStrategy<Node> {
             .prop_map(|(input, range)| Distance::new(input).range(range).into()),
         input(earlier).prop_map(|input| Erode::new(input).into()),
         input(earlier).prop_map(|input| Dilate::new(input).into()),
+        (input(earlier), scalar()).prop_map(|(id, var)| CellUv::new(id).variation(var).into()),
+        (input(earlier), scalar()).prop_map(|(id, amt)| CellTilt::new(id).amount(amt).into()),
+        (input(earlier), scalar()).prop_map(|(id, w)| CellEdge::new(id).width(w).into()),
         (
             input(earlier),
             prop_oneof![6 => prop::sample::select(vec![64u32, 256, 1024]), 1 => Just(300)],

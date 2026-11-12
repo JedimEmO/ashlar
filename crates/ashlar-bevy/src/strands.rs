@@ -54,12 +54,15 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
-use ashlar_strands::{PlacedStrand, StrandSet, StrandShape, SurfaceTriangles, file, mesh, place};
+use ashlar_strands::{
+    PlacedStrand, StrandProfile, StrandSet, StrandShape, SurfaceTriangles, file, mesh, place,
+};
 use bevy::{
     asset::RenderAssetUsages,
-    camera::visibility::VisibilityRange,
+    camera::{primitives::Aabb, visibility::VisibilityRange},
     mesh::{MeshVertexAttribute, VertexFormat},
     prelude::*,
+    render::{render_resource::ShaderType, renderer::RenderDevice, storage::ShaderBuffer},
 };
 
 #[cfg(feature = "strand-scatter")]
@@ -97,6 +100,155 @@ pub const STRAND_FIELDS: u32 = ashlar_material::strands::FIELD_RESOLUTION;
 /// attributes use so that the two cannot collide.
 pub const ATTRIBUTE_STRAND_WIND: MeshVertexAttribute =
     MeshVertexAttribute::new("StrandWind", 0x0057_494e_4400, VertexFormat::Float32x3);
+
+/// Compact 4-byte vertex attribute (`(strand_idx << 7) | (ring_idx << 2) | side_idx`)
+/// read by [`crate::wind::StrandInstancedMaterial`] to pull and expand Bézier
+/// blades from a shared [`ShaderBuffer`] in the vertex shader.
+pub const ATTRIBUTE_STRAND_PACKED: MeshVertexAttribute =
+    MeshVertexAttribute::new("StrandPacked", 0x0053_5450_4b00, VertexFormat::Uint32);
+
+/// How strand geometry is delivered to the GPU.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StrandDelivery {
+    /// Use GPU storage-buffer blade expansion on Desktop and WebGPU, falling
+    /// back to CPU-expanded meshes on WebGL2 or headless worlds.
+    #[default]
+    Auto,
+    /// Force GPU storage-buffer blade expansion (`StrandInstancedMaterial`).
+    Instanced,
+    /// Force CPU-expanded triangle meshes (`StrandWindMaterial`).
+    MeshFallback,
+}
+
+impl StrandDelivery {
+    /// Whether this policy selects GPU storage-buffer blade expansion on `device`.
+    #[must_use]
+    pub fn use_instanced(self, device: Option<&RenderDevice>) -> bool {
+        match self {
+            Self::Instanced => true,
+            Self::MeshFallback => false,
+            Self::Auto => device.is_some_and(|dev| {
+                let limits = dev.limits();
+                !bevy::render::storage_buffers_are_unsupported(&limits)
+                    && limits.max_storage_buffers_per_shader_stage >= 8
+            }),
+        }
+    }
+}
+
+/// Packed 32-byte per-strand record uploaded to a [`ShaderBuffer`] for
+/// GPU-driven strand expansion.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ShaderType)]
+pub struct GpuStrandRoot {
+    /// `(f16x2(root.x, root.y), f16x2(root.z, length), f16x2(width, facing), snorm16x2(oct(from_root)))`.
+    pub pos_len: UVec4,
+    /// `(snorm16x2(oct(to_tip)), snorm16x2(oct(across)), unorm8x4(sqrt_root_rgb, phase), unorm8x4(sqrt_tip_rgb, stiffness))`.
+    pub dirs_colors: UVec4,
+}
+
+impl GpuStrandRoot {
+    /// Pack one placed strand relative to `origin`, scaling linear RGB by
+    /// `inv_color_scale` before gamma-2 (`sqrt`) compression.
+    #[must_use]
+    pub fn pack(placed: &PlacedStrand, origin: [f32; 3], inv_color_scale: f32) -> Self {
+        let strand = &placed.strand;
+        let up = Vec3::from_array(placed.normal);
+        let tangent = Vec3::from_array(placed.tangent);
+        let bitangent = Vec3::from_array(placed.bitangent);
+        let root = Vec3::from_array(placed.position)
+            - Vec3::from_array(origin)
+            - up * strand.height_offset.max(0.0);
+        let gather = tangent * strand.clump_pull[0] + bitangent * strand.clump_pull[1];
+        let forward = tangent * strand.direction[0] + bitangent * strand.direction[1];
+        let (from_root, to_tip, across) = if forward.length_squared() < 0.5 {
+            (
+                up.normalize_or(Vec3::Y),
+                (up + gather / strand.length.max(f32::MIN_POSITIVE)).normalize_or(up),
+                tangent.normalize_or(Vec3::X),
+            )
+        } else {
+            let lean = strand.lean * std::f32::consts::FRAC_PI_2;
+            let droop = lean + strand.bend * std::f32::consts::FRAC_PI_2;
+            let axis = |angle: f32| {
+                let (sine, cosine) = angle.sin_cos();
+                up * cosine + forward * sine
+            };
+            let droop_dir = axis(droop);
+            (
+                axis(lean).normalize_or(up),
+                (droop_dir + gather / strand.length.max(f32::MIN_POSITIVE)).normalize_or(droop_dir),
+                up.cross(forward).normalize_or(tangent),
+            )
+        };
+        let encode_color = |rgb: [f32; 3], w: f32| {
+            [
+                (rgb[0].max(0.0) * inv_color_scale).clamp(0.0, 1.0).sqrt(),
+                (rgb[1].max(0.0) * inv_color_scale).clamp(0.0, 1.0).sqrt(),
+                (rgb[2].max(0.0) * inv_color_scale).clamp(0.0, 1.0).sqrt(),
+                w.clamp(0.0, 1.0),
+            ]
+        };
+        let phase = strand.phase.rem_euclid(1.0);
+        let stiffness = 1.0 - strand.lean.clamp(0.0, 1.0);
+        Self {
+            pos_len: UVec4::new(
+                pack_f16x2(root.x, root.y),
+                pack_f16x2(root.z, strand.length.max(0.0)),
+                pack_f16x2(strand.width.max(0.0), strand.facing),
+                pack_oct_snorm16x2(from_root),
+            ),
+            dirs_colors: UVec4::new(
+                pack_oct_snorm16x2(to_tip),
+                pack_oct_snorm16x2(across),
+                pack_unorm8x4(encode_color(strand.root_color, phase)),
+                pack_unorm8x4(encode_color(strand.tip_color, stiffness)),
+            ),
+        }
+    }
+}
+
+/// One UV-repeat chunk of a GPU-instanced strand level.
+#[derive(Debug)]
+pub struct StrandInstancedChunk {
+    /// Which repeat of the material this chunk covers.
+    pub repeat: [i32; 2],
+    /// Local-space origin of the chunk across all LOD levels.
+    pub origin: [f32; 3],
+    /// How many strands this level draws in this chunk.
+    pub strands: usize,
+    /// Compact 4-byte-per-vertex `ATTRIBUTE_STRAND_PACKED` mesh.
+    pub mesh: Mesh,
+    /// Explicit local-space bounding box for frustum and shadow culling.
+    pub aabb: Aabb,
+}
+
+/// One LOD level of a GPU-instanced strand layer.
+pub struct StrandInstancedLevel {
+    /// Level parameters and visibility distance band.
+    pub level: StrandLevel,
+    /// Material binding the shared storage buffer and this level's segments/scales.
+    pub material: crate::wind::StrandInstancedMaterial,
+    /// Chunks in deterministic repeat order.
+    pub chunks: Vec<StrandInstancedChunk>,
+}
+
+/// One GPU-instanced strand layer grown on a meshed surface.
+pub struct StrandInstancedLayer {
+    /// Name of the strand layer in the graph/set.
+    pub layer: String,
+    /// Handle to the rank-sorted `GpuStrandRoot` storage buffer shared by every LOD level.
+    pub roots: Handle<ShaderBuffer>,
+    /// LOD levels, nearest first.
+    pub levels: Vec<StrandInstancedLevel>,
+    /// Optional cutout card level beyond the last geometry band.
+    pub cards: Option<StrandCardMesh>,
+    /// Full-detail strand count across all chunks.
+    pub strands: usize,
+    /// Total triangle count across all levels and cards.
+    pub triangles: usize,
+    /// Mean perceptual roughness of the planted strands.
+    pub roughness: f32,
+}
 
 /// What makes two scatters the same scatter: the graph, the layer, the
 /// resolution its fields are read at, and every parameter value.
@@ -800,6 +952,46 @@ pub fn create_strands(
     Ok(grown)
 }
 
+/// Grow every strand layer on `surface` for GPU storage-buffer blade expansion.
+///
+/// Each layer uploads a single rank-sorted [`ShaderBuffer`] of 32-byte
+/// [`GpuStrandRoot`] records shared across all chunks and LOD levels, while
+/// each chunk carries a 4-byte-per-vertex [`ATTRIBUTE_STRAND_PACKED`] mesh (15×
+/// smaller than the 60-byte CPU-expanded vertex layout) and an explicit [`Aabb`].
+///
+/// # Errors
+///
+/// Returns an error if `sets` is missing any layer named by `definition`.
+pub fn create_strands_instanced(
+    definition: &ashlar::MaterialDefinition,
+    surface: &ashlar::TriangleMesh,
+    sets: &StrandSets,
+    wind: crate::wind::StrandWind,
+    buffers: &mut Assets<ShaderBuffer>,
+    cx: &mut StrandContext<'_>,
+) -> Result<Vec<StrandInstancedLayer>> {
+    let Some(settings) = &definition.strands else {
+        return Ok(Vec::new());
+    };
+    let triangles = StrandSurface::of(surface, definition);
+    let mut grown = Vec::new();
+    for layer in &settings.layers {
+        let set = sets.get(layer).with_context(|| {
+            format!(
+                "the baked set from {:?} holds no strand layer {layer:?}; it holds {}",
+                sets.origin(),
+                sets.declared()
+            )
+        })?;
+        let placed = place(set, &triangles.triangles(), settings.density);
+        let cards = card_atlas(definition, sets.origin(), layer, set, settings, cx);
+        grown.push(chunked_instanced(
+            definition, layer, set, &placed, settings, wind, buffers, cards,
+        ));
+    }
+    Ok(grown)
+}
+
 /// What building the card level of one layer takes.
 struct CardBuild {
     /// Where the cards are drawn.
@@ -1028,6 +1220,7 @@ pub fn strand_material(
         base_color: Color::WHITE,
         perceptual_roughness: roughness.clamp(0.0, 1.0),
         metallic: 0.0,
+        reflectance: 0.22,
         // A blade is thinner than a shadow texel from any distance a shadow map
         // covers, so a layer drawn with culling on flickers as the camera moves
         // past the plane of it. Off is not an optimisation being skipped; it is
@@ -1069,6 +1262,326 @@ pub fn strand_wind_material(
         base: strand_material(definition, roughness),
         extension: crate::wind::StrandWindExtension::default(),
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "packs one shared rank-sorted storage buffer plus compact index/id meshes and cards for a layer"
+)]
+fn chunked_instanced(
+    definition: &ashlar::MaterialDefinition,
+    layer: &str,
+    set: &StrandSet,
+    placed: &[PlacedStrand],
+    settings: &ashlar::StrandSettings,
+    wind: crate::wind::StrandWind,
+    buffers: &mut Assets<ShaderBuffer>,
+    cards: Option<CardBuild>,
+) -> StrandInstancedLayer {
+    let mut repeats: BTreeMap<[i32; 2], Vec<PlacedStrand>> = BTreeMap::new();
+    let mut roughness_sum = 0.0_f64;
+    let mut max_color = 1.0_f32;
+    for strand in placed {
+        repeats.entry(strand.repeat).or_default().push(*strand);
+        roughness_sum += f64::from(strand.strand.roughness);
+        for ch in strand
+            .strand
+            .root_color
+            .into_iter()
+            .chain(strand.strand.tip_color)
+        {
+            if ch.is_finite() {
+                max_color = max_color.max(ch);
+            }
+        }
+    }
+    let color_scale = max_color.max(1.0);
+    let inv_color_scale = color_scale.recip();
+
+    let mut origins: BTreeMap<[i32; 2], [f32; 3]> = BTreeMap::new();
+    let mut chunk_bases: BTreeMap<[i32; 2], u32> = BTreeMap::new();
+    let mut layer_roots: Vec<GpuStrandRoot> = Vec::with_capacity(placed.len().max(1));
+
+    for (repeat, strands) in &mut repeats {
+        strands.sort_by(|a, b| a.strand.rank.total_cmp(&b.strand.rank));
+        let origin = centroid(strands);
+        origins.insert(*repeat, origin);
+        let base = u32::try_from(layer_roots.len()).unwrap_or(0);
+        chunk_bases.insert(*repeat, base);
+        for p in strands.iter() {
+            layer_roots.push(GpuStrandRoot::pack(p, origin, inv_color_scale));
+        }
+    }
+    if layer_roots.is_empty() {
+        layer_roots.push(GpuStrandRoot::default());
+    }
+    let roots = buffers.add(ShaderBuffer::from(layer_roots));
+    let roughness = mean(roughness_sum, placed.len());
+    let weather = wind.uniform();
+    let base_shape = set.shape();
+    let is_fibre = match base_shape.profile {
+        StrandProfile::Blade => 0.0,
+        StrandProfile::Fibre => 1.0,
+    };
+
+    let mut triangles = 0;
+    let mut levels = Vec::new();
+    for level in strand_levels(settings, base_shape) {
+        let shape = level.shape(base_shape);
+        let segments = shape.segments();
+        let mut chunks = Vec::with_capacity(repeats.len());
+        for (repeat, strands) in &repeats {
+            let origin = origins.get(repeat).copied().unwrap_or_default();
+            let base_strand = chunk_bases.get(repeat).copied().unwrap_or(0);
+            let kept = strands.partition_point(|p| p.strand.rank < level.keep);
+            let (mesh, chunk_tris) = instanced_chunk_mesh(base_strand, kept, shape);
+            let aabb = instanced_chunk_aabb(
+                &strands[..kept],
+                origin,
+                level.width_scale,
+                level.length_scale,
+                wind.strength.max(0.0),
+            );
+            triangles += chunk_tris;
+            chunks.push(StrandInstancedChunk {
+                repeat: *repeat,
+                origin,
+                strands: kept,
+                mesh,
+                aabb,
+            });
+        }
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "segments is clamped to MAX_SEGMENTS (16), which f32 represents exact"
+        )]
+        let seg_f32 = segments as f32;
+        let material = bevy::pbr::ExtendedMaterial {
+            base: strand_material(definition, roughness),
+            extension: crate::wind::StrandInstancedExtension {
+                params: crate::wind::StrandInstancedUniform {
+                    wind_flow: weather.flow,
+                    wind_gust: weather.gust,
+                    shape: Vec4::new(
+                        is_fibre,
+                        seg_f32,
+                        base_shape.taper.clamp(0.0, 1.0),
+                        base_shape.root_occlusion.clamp(0.0, 1.0),
+                    ),
+                    scales: Vec4::new(
+                        base_shape.midpoint.clamp(0.0, 1.0),
+                        level.width_scale,
+                        level.length_scale,
+                        color_scale,
+                    ),
+                },
+                roots: roots.clone(),
+            },
+        };
+        levels.push(StrandInstancedLevel {
+            level,
+            material,
+            chunks,
+        });
+    }
+
+    let cards = cards.map(|build| {
+        let mut chunks = Vec::with_capacity(repeats.len());
+        for (repeat, strands) in &repeats {
+            let origin = origins.get(repeat).copied().unwrap_or_default();
+            let built = crate::cards::mesh(strands, &build.settings, build.cell_metres, origin);
+            triangles += built.triangles;
+            chunks.push(StrandChunk {
+                repeat: *repeat,
+                origin,
+                strands: built.cards,
+                mesh: built.mesh,
+            });
+        }
+        StrandCardMesh {
+            range: build.range,
+            chunks,
+            atlas: build.atlas,
+            cutoff: crate::cards::CARD_CUTOFF,
+            settings: build.settings,
+        }
+    });
+
+    StrandInstancedLayer {
+        layer: layer.to_owned(),
+        roots,
+        levels,
+        cards,
+        strands: placed.len(),
+        triangles,
+        roughness,
+    }
+}
+
+fn instanced_chunk_mesh(base_strand: u32, kept: usize, shape: StrandShape) -> (Mesh, usize) {
+    let segments = shape.segments();
+    let (ring_count, faces): (u32, u32) = match shape.profile {
+        StrandProfile::Blade => (2, 1),
+        StrandProfile::Fibre => (3, 3),
+    };
+    let vert_count = kept * shape.vertices_per_strand();
+    let tri_count = kept * shape.triangles_per_strand();
+    let mut packed: Vec<u32> = Vec::with_capacity(vert_count);
+    let mut indices: Vec<u32> = Vec::with_capacity(tri_count * 3);
+
+    for i in 0..kept {
+        let global_strand = base_strand.saturating_add(u32::try_from(i).unwrap_or(0));
+        let base_vert = u32::try_from(packed.len()).unwrap_or(u32::MAX);
+        for ring_idx in 0..=segments {
+            for side_idx in 0..ring_count {
+                packed.push((global_strand << 7) | (ring_idx << 2) | side_idx);
+            }
+        }
+        for seg in 0..segments {
+            let near = base_vert + seg * ring_count;
+            let far = near + ring_count;
+            for face in 0..faces {
+                let next = (face + 1) % ring_count;
+                if ring_count == 2 {
+                    indices.extend_from_slice(&[
+                        near + face,
+                        far + face,
+                        near + next,
+                        near + next,
+                        far + face,
+                        far + next,
+                    ]);
+                } else {
+                    indices.extend_from_slice(&[
+                        near + face,
+                        near + next,
+                        far + face,
+                        near + next,
+                        far + next,
+                        far + face,
+                    ]);
+                }
+            }
+        }
+    }
+
+    let mesh = Mesh::new(
+        bevy::mesh::PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    )
+    .with_inserted_attribute(ATTRIBUTE_STRAND_PACKED, packed)
+    .with_inserted_indices(bevy::mesh::Indices::U32(indices));
+    (mesh, tri_count)
+}
+
+fn instanced_chunk_aabb(
+    strands: &[PlacedStrand],
+    origin: [f32; 3],
+    width_scale: f32,
+    length_scale: f32,
+    wind_strength: f32,
+) -> Aabb {
+    if strands.is_empty() {
+        return Aabb::from_min_max(Vec3::ZERO, Vec3::ZERO);
+    }
+    let centre = Vec3::from_array(origin);
+    let mut low = Vec3::splat(f32::INFINITY);
+    let mut high = Vec3::splat(f32::NEG_INFINITY);
+    for placed in strands {
+        let up = Vec3::from_array(placed.normal);
+        let root =
+            Vec3::from_array(placed.position) - centre - up * placed.strand.height_offset.max(0.0);
+        let reach = placed.strand.length.max(0.0) * length_scale
+            + placed.strand.width.max(0.0) * width_scale
+            + wind_strength;
+        low = low.min(root - Vec3::splat(reach));
+        high = high.max(root + Vec3::splat(reach));
+    }
+    Aabb::from_min_max(low, high)
+}
+
+#[expect(
+    clippy::cast_possible_wrap,
+    reason = "8-bit IEEE-754 f32 biased exponent fits strictly in 0..=255"
+)]
+fn f32_to_f16(value: f32) -> u16 {
+    if !value.is_finite() {
+        return if value.is_nan() {
+            0x7e00
+        } else if value.is_sign_negative() {
+            0xfc00
+        } else {
+            0x7c00
+        };
+    }
+    let clamped = value.clamp(-65_504.0, 65_504.0);
+    let bits = clamped.to_bits();
+    let sign = u16::try_from((bits >> 16) & 0x8000).unwrap_or(0);
+    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let mant = bits & 0x007f_ffff;
+    if exp <= 0 {
+        if exp < -10 {
+            return sign;
+        }
+        let sub = (mant | 0x0080_0000) >> u32::try_from(14 - exp).unwrap_or(24);
+        let round = ((mant | 0x0080_0000) >> u32::try_from(13 - exp).unwrap_or(24)) & 1;
+        return sign | (u16::try_from(sub + round).unwrap_or(0) & 0x03ff);
+    }
+    if exp >= 31 {
+        return sign | 0x7bff;
+    }
+    let half_exp = u16::try_from(exp).unwrap_or(0) << 10;
+    let half_mant = u16::try_from(mant >> 13).unwrap_or(0);
+    let round = u16::try_from((mant >> 12) & 1).unwrap_or(0);
+    let combined = half_exp.wrapping_add(half_mant).wrapping_add(round);
+    sign | combined.min(0x7bff)
+}
+
+fn pack_f16x2(x: f32, y: f32) -> u32 {
+    u32::from(f32_to_f16(x)) | (u32::from(f32_to_f16(y)) << 16)
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "clamped to -32767.0..=32767.0 before rounding to i16"
+)]
+fn snorm16(v: f32) -> i16 {
+    (v.clamp(-1.0, 1.0) * 32_767.0).round() as i16
+}
+
+fn pack_oct_snorm16x2(dir: Vec3) -> u32 {
+    let n = dir.normalize_or(Vec3::Y);
+    let l1 = (n.x.abs() + n.y.abs() + n.z.abs()).max(f32::MIN_POSITIVE);
+    let mut ox = n.x / l1;
+    let mut oy = n.y / l1;
+    if n.z < 0.0 {
+        let sx = if ox >= 0.0 { 1.0 } else { -1.0 };
+        let sy = if oy >= 0.0 { 1.0 } else { -1.0 };
+        let nx = (1.0 - oy.abs()) * sx;
+        let ny = (1.0 - ox.abs()) * sy;
+        ox = nx;
+        oy = ny;
+    }
+    let ux = snorm16(ox).cast_unsigned();
+    let uy = snorm16(oy).cast_unsigned();
+    u32::from(ux) | (u32::from(uy) << 16)
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "clamped to 0.0..=255.0 before rounding to u8"
+)]
+fn unorm8(v: f32) -> u8 {
+    (v.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+fn pack_unorm8x4(rgba: [f32; 4]) -> u32 {
+    u32::from(unorm8(rgba[0]))
+        | (u32::from(unorm8(rgba[1])) << 8)
+        | (u32::from(unorm8(rgba[2])) << 16)
+        | (u32::from(unorm8(rgba[3])) << 24)
 }
 
 #[cfg(test)]
@@ -1260,6 +1773,172 @@ mod tests {
         assert_eq!(
             converted.triangles().uvs,
             [[0.25, 0.0], [2.25, 0.0], [2.25, 2.0]]
+        );
+    }
+
+    fn f16_to_f32(bits: u16) -> f32 {
+        let sign = u32::from(bits & 0x8000) << 16;
+        let exp = u32::from((bits >> 10) & 0x1f);
+        let mant = u32::from(bits & 0x03ff);
+        if exp == 0 {
+            if mant == 0 {
+                return f32::from_bits(sign);
+            }
+            let val = (f32::from(bits & 0x03ff) / 1024.0) * 2.0_f32.powi(-14);
+            return if sign != 0 { -val } else { val };
+        }
+        let f_exp = (exp + 127 - 15) << 23;
+        f32::from_bits(sign | f_exp | (mant << 13))
+    }
+
+    fn oct_decode_snorm16x2(packed: u32) -> Vec3 {
+        let lx = (packed & 0xffff) as u16;
+        let ly = (packed >> 16) as u16;
+        let ex = (f32::from(lx.cast_signed()) / 32_767.0).clamp(-1.0, 1.0);
+        let ey = (f32::from(ly.cast_signed()) / 32_767.0).clamp(-1.0, 1.0);
+        let mut v = Vec3::new(ex, ey, 1.0 - ex.abs() - ey.abs());
+        if v.z < 0.0 {
+            let sx = if v.x >= 0.0 { 1.0 } else { -1.0 };
+            let sy = if v.y >= 0.0 { 1.0 } else { -1.0 };
+            v = Vec3::new((1.0 - v.y.abs()) * sx, (1.0 - v.x.abs()) * sy, v.z);
+        }
+        v.normalize()
+    }
+
+    #[test]
+    fn gpu_strand_root_packs_bezier_frame_and_colors_accurately() {
+        let placed = PlacedStrand {
+            strand: ashlar_strands::Strand {
+                root: [0.3, 0.7],
+                rank: 0.12,
+                phase: 0.65,
+                length: 0.14,
+                width: 0.006,
+                direction: [0.6, 0.8],
+                lean: 0.25,
+                bend: 0.35,
+                facing: -0.4,
+                root_color: [0.04, 0.12, 0.02],
+                tip_color: [0.22, 0.48, 0.09],
+                roughness: 0.75,
+                height_offset: 0.005,
+                clump_id: 0.5,
+                clump_pull: [0.01, -0.005],
+                ..Default::default()
+            },
+            position: [1.25, 0.505, -0.75],
+            normal: [0.0, 1.0, 0.0],
+            tangent: [1.0, 0.0, 0.0],
+            bitangent: [0.0, 0.0, 1.0],
+            repeat: [0, 0],
+        };
+        let packed = GpuStrandRoot::pack(&placed, [1.0, 0.5, -1.0], 1.0);
+        let rx = f16_to_f32((packed.pos_len.x & 0xffff) as u16);
+        let ry = f16_to_f32((packed.pos_len.x >> 16) as u16);
+        let rz = f16_to_f32((packed.pos_len.y & 0xffff) as u16);
+        let len = f16_to_f32((packed.pos_len.y >> 16) as u16);
+        let wid = f16_to_f32((packed.pos_len.z & 0xffff) as u16);
+        let facing = f16_to_f32((packed.pos_len.z >> 16) as u16);
+        assert!((rx - 0.25).abs() < 1e-3);
+        assert!(ry.abs() < 1e-3, "0.505 - 0.5 - 0.005 height_offset = 0.0");
+        assert!((rz - 0.25).abs() < 1e-3);
+        assert!((len - 0.14).abs() < 1e-3);
+        assert!((wid - 0.006).abs() < 1e-4);
+        assert!((facing - (-0.4)).abs() < 1e-3);
+
+        let from_root = oct_decode_snorm16x2(packed.pos_len.w);
+        let to_tip = oct_decode_snorm16x2(packed.dirs_colors.x);
+        let across = oct_decode_snorm16x2(packed.dirs_colors.y);
+        assert!((from_root.length() - 1.0).abs() < 1e-4);
+        assert!((to_tip.length() - 1.0).abs() < 1e-4);
+        assert!((across.length() - 1.0).abs() < 1e-4);
+        assert!(from_root.dot(across).abs() < 1e-3);
+    }
+
+    #[test]
+    fn instanced_strands_share_one_rank_sorted_buffer_across_levels() {
+        assert!(!StrandDelivery::Auto.use_instanced(None));
+        assert!(StrandDelivery::Instanced.use_instanced(None));
+        assert!(!StrandDelivery::MeshFallback.use_instanced(None));
+
+        let mut surface = ashlar::TriangleMesh::default();
+        surface.push_triangle(
+            [
+                ashlar::glam::DVec3::ZERO,
+                ashlar::glam::DVec3::new(1.0, 0.0, 0.0),
+                ashlar::glam::DVec3::new(1.0, 0.0, 1.0),
+            ],
+            [ashlar::glam::DVec3::Y; 3],
+            [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]],
+            ashlar::FaceSource::BODY,
+        );
+        let strands: Vec<ashlar_strands::Strand> = (0..16_u16)
+            .map(|i| {
+                let t = f32::from(i) / 16.0;
+                ashlar_strands::Strand {
+                    root: [0.6, 0.3],
+                    rank: 1.0 - (t + 0.03),
+                    phase: t,
+                    length: 0.1,
+                    width: 0.005,
+                    direction: [1.0, 0.0],
+                    lean: 0.2,
+                    bend: 0.1,
+                    root_color: [0.05, 0.15, 0.03],
+                    tip_color: [0.2, 0.45, 0.08],
+                    roughness: 0.8,
+                    ..Default::default()
+                }
+            })
+            .collect();
+        let set = StrandSet::new("blades".to_owned(), strands, [4, 4], StrandShape::default());
+        let sets = StrandSets::of("test:grass".to_owned(), vec![set]);
+        let definition = ashlar::MaterialDefinition {
+            tile_metres: [1.0, 1.0],
+            strands: Some(settings(&[3.0, 8.0], 1.0)),
+            ..Default::default()
+        };
+        let mut images = Assets::<Image>::default();
+        let mut cards = crate::cards::CardCache::default();
+        let mut buffers = Assets::<ShaderBuffer>::default();
+        let mut cx = StrandContext::new(&mut images, &mut cards);
+
+        let cpu = create_strands(&definition, &surface, &sets, &mut cx).expect("cpu strands");
+        let gpu = create_strands_instanced(
+            &definition,
+            &surface,
+            &sets,
+            crate::wind::StrandWind::still(),
+            &mut buffers,
+            &mut cx,
+        )
+        .expect("instanced strands");
+
+        assert_eq!(gpu.len(), 1);
+        assert_eq!(gpu[0].strands, cpu[0].strands);
+        assert_eq!(gpu[0].triangles, cpu[0].triangles);
+        assert_eq!(gpu[0].levels.len(), 2);
+        assert_eq!(
+            gpu[0].levels[0].material.extension.roots, gpu[0].levels[1].material.extension.roots,
+            "every LOD level shares the single rank-sorted storage buffer"
+        );
+        assert_eq!(
+            gpu[0].levels[0].chunks[0].strands,
+            cpu[0].levels[0].chunks[0].strands
+        );
+        assert_eq!(
+            gpu[0].levels[1].chunks[0].strands,
+            cpu[0].levels[1].chunks[0].strands
+        );
+        assert!(
+            gpu[0].levels[0].chunks[0]
+                .mesh
+                .contains_attribute(ATTRIBUTE_STRAND_PACKED)
+        );
+        assert!(
+            !gpu[0].levels[0].chunks[0]
+                .mesh
+                .contains_attribute(Mesh::ATTRIBUTE_POSITION)
         );
     }
 }

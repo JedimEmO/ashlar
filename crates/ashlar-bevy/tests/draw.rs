@@ -690,12 +690,33 @@ fn label_of(descriptor: &PipelineDescriptor) -> String {
 /// the reference gallery follows, and it is why the compiled cases settle on
 /// [`SETTLE`] frames alone.
 fn ready(world: &World) -> bool {
+    for entity in world.iter_entities() {
+        if entity.contains::<ashlar_bevy::baked::AshlarBuilding>()
+            && !entity.contains::<ashlar_bevy::baked::AshlarSpawned>()
+        {
+            assert!(
+                !entity.contains::<ashlar_bevy::baked::AshlarFailed>(),
+                "an AshlarBuilding failed to spawn: {:?}",
+                entity.get::<ashlar_bevy::baked::AshlarFailed>()
+            );
+            return false;
+        }
+    }
     let server = world.resource::<AssetServer>();
     let mut all = true;
     let standard = world
         .resource::<Assets<StandardMaterial>>()
         .iter()
         .map(|(_, material)| material);
+    if let Some(materials) =
+        world.get_resource::<Assets<ashlar_bevy::anti_tiling::AntiTilingMaterial>>()
+    {
+        for (_, material) in materials.iter() {
+            if material.extension.pending_splat.is_some() {
+                return false;
+            }
+        }
+    }
     // An anti-tiled material keeps its three maps on its extension and the
     // rest on its base, so both halves are waited on.
     let anti_tiled = world
@@ -717,6 +738,11 @@ fn ready(world: &World) -> bool {
                 &material.extension.base_color,
                 &material.extension.normal,
                 &material.extension.orm,
+                &material.extension.height,
+                &material.extension.splat_base_color,
+                &material.extension.splat_normal,
+                &material.extension.splat_orm,
+                &material.extension.splat_height,
                 &material.base.occlusion_texture,
                 &material.base.emissive_texture,
             ]
@@ -1157,6 +1183,853 @@ fn an_anti_tiled_material_reaches_the_frame_under_motion_vectors() {
 #[ignore = "needs a GPU: `just draw`"]
 fn an_anti_tiled_material_draws_forward_on_a_deferred_camera() {
     anti_tiled_slabs("anti-tiled, deferred camera", Rig::deferred(), false);
+}
+
+#[test]
+#[ignore = "needs a GPU: `just draw`"]
+fn multi_lobe_clearcoat_anisotropy_and_sheen_reach_the_frame_through_prepasses() {
+    for (label, rig) in [
+        ("multi-lobe, plain", Rig::plain()),
+        ("multi-lobe, depth prepass", Rig::depth()),
+        ("multi-lobe, normal prepass", Rig::prepass()),
+    ] {
+        let mut lib = library();
+        let brick = lib.materials.get_mut("test:brick").unwrap();
+        brick.clearcoat = Some(ashlar::ClearcoatProfile {
+            strength: 0.85,
+            roughness: 0.08,
+        });
+        brick.anisotropy = Some(ashlar::AnisotropyProfile {
+            strength: 0.72,
+            rotation: 0.45,
+        });
+        brick.sheen = Some(ashlar::SheenProfile {
+            color: [0.32, 0.24, 0.12],
+            roughness: 0.48,
+        });
+        let mut studio = Studio::open(rig);
+        studio
+            .app
+            .add_plugins(ashlar_bevy::anti_tiling::AntiTilingPlugin);
+        drawn_slabs(label, &mut studio, false, lib);
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU: `just draw`"]
+fn stained_glass_transmission_reaches_the_frame_without_pipeline_errors() {
+    for (label, rig) in [
+        ("stained-glass, plain", Rig::plain()),
+        ("stained-glass, normal prepass", Rig::prepass()),
+    ] {
+        let mut lib = library();
+        let glass = lib.materials.get_mut("test:brick").unwrap();
+        glass.base_color = [0.92, 0.16, 0.12];
+        glass.roughness = 0.08;
+        glass.stained_glass = Some(ashlar::StainedGlassProfile {
+            transmission: 0.84,
+            thickness: 0.65,
+            ior: 1.52,
+            glow: 0.45,
+        });
+        let mut studio = Studio::open(rig);
+        studio
+            .app
+            .add_plugins(ashlar_bevy::anti_tiling::AntiTilingPlugin);
+        drawn_slabs(label, &mut studio, false, lib);
+    }
+}
+
+fn cooked_v2_slabs(what: &str, rig: Rig) {
+    let root = std::path::Path::new(assets());
+    let building_rel = "buildings/cooked_studio.ashlar";
+    let library_rel = "materials/cooked_studio.materials.ron";
+    let building_path = root.join(building_rel);
+    let library_path = root.join(library_rel);
+    if !building_path.exists() {
+        std::fs::create_dir_all(building_path.parent().unwrap()).unwrap();
+        let meshed = mesh_building(
+            &building(false).expect("the studio is a valid building"),
+            &ManifoldMesher::default(),
+        )
+        .expect("the studio meshes");
+        let baked = ashlar::BakedBuilding::new(
+            meshed.building,
+            vec![ashlar::BakedLevel {
+                until: None,
+                parts: meshed.parts,
+                groups: meshed.groups,
+            }],
+            meshed.part_colliders,
+            meshed.part_portals,
+        );
+        let bytes = baked
+            .write_cooked(&ashlar_content::mikktspace_tangents)
+            .expect("cooks studio");
+        std::fs::write(&building_path, bytes).unwrap();
+    }
+    let mut lib = library();
+    lib.materials.get_mut("test:brick").unwrap().anti_tiling = Some(ashlar::AntiTiling {
+        rotate: true,
+        ..ashlar::AntiTiling::default()
+    });
+    std::fs::create_dir_all(library_path.parent().unwrap()).unwrap();
+    std::fs::write(&library_path, ron::to_string(&lib).unwrap()).unwrap();
+
+    let mut studio = Studio::open(rig);
+    studio
+        .app
+        .add_plugins(ashlar_bevy::baked::AshlarPlugin::default())
+        .add_systems(
+            Startup,
+            |mut commands: Commands, server: Res<AssetServer>| {
+                commands.spawn((
+                    ashlar_bevy::baked::AshlarBuilding {
+                        building: server.load("buildings/cooked_studio.ashlar"),
+                        materials: server.load("materials/cooked_studio.materials.ron"),
+                    },
+                    ashlar_bevy::anti_tiling::AshlarInstanceOverrides {
+                        tint: [1.0, 1.0, 1.0],
+                        wear: 0.15,
+                        wetness: 0.1,
+                        seed: 2,
+                    },
+                ));
+            },
+        );
+    let frame = studio.draw();
+
+    let sky = frame.patch("background", SKY.0, SKY.1);
+    let (min, max) = patch_of(LEFT);
+    let plain = frame.patch("cooked plain slab", min, max);
+    let (min, max) = patch_of(RIGHT);
+    let figured = frame.patch("cooked textured slab", min, max);
+    println!("\n{what}:\n  {sky}\n  {plain}\n  {figured}");
+    let errors = studio.pipeline_errors();
+    assert!(
+        errors.is_empty(),
+        "{what}: pipelines failed:\n{}",
+        errors.join("\n")
+    );
+    assert!(!is_magenta(figured.mean), "{what}: magenta: {figured}");
+    assert!(sky.clear > 0.99, "{what}: sky dirty: {sky}");
+    for patch in [&plain, &figured] {
+        assert!(patch.clear < 0.01, "{what}: {} clear: {patch}", patch.what);
+        assert!(
+            patch.peak() > MIN_LIT,
+            "{what}: {} dark: {patch}",
+            patch.what
+        );
+    }
+    assert!(
+        plain.mean[0] > PLAIN_RATIO * plain.mean[1] && plain.mean[0] > PLAIN_RATIO * plain.mean[2],
+        "{what}: plain slab wrong colour: {plain}"
+    );
+    assert!(
+        figured.figure > MIN_FIGURE,
+        "{what}: cooked textured slab flat: {figured}"
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU: `just draw`"]
+fn a_cooked_v2_building_reaches_the_frame_across_forward_prepass_and_deferred_rigs() {
+    cooked_v2_slabs("cooked v2 32B, plain camera", Rig::plain());
+    cooked_v2_slabs("cooked v2 32B, depth prepass", Rig::depth());
+    cooked_v2_slabs("cooked v2 32B, normal prepass", Rig::prepass());
+    cooked_v2_slabs("cooked v2 32B, motion vectors", Rig::motion());
+    cooked_v2_slabs("cooked v2 32B, deferred camera", Rig::deferred());
+}
+
+fn write_phase_a_studio_assets(root: &std::path::Path) -> std::path::PathBuf {
+    let building_path = root.join("buildings/cooked_studio.ashlar");
+    let library_path = root.join("materials/phase_a_studio.materials.ron");
+    if !building_path.exists() {
+        std::fs::create_dir_all(building_path.parent().unwrap()).unwrap();
+        let meshed = mesh_building(
+            &building(false).expect("the studio is a valid building"),
+            &ManifoldMesher::default(),
+        )
+        .expect("the studio meshes");
+        let baked = ashlar::BakedBuilding::new(
+            meshed.building,
+            vec![ashlar::BakedLevel {
+                until: None,
+                parts: meshed.parts,
+                groups: meshed.groups,
+            }],
+            meshed.part_colliders,
+            meshed.part_portals,
+        );
+        let bytes = baked
+            .write_cooked(&ashlar_content::mikktspace_tangents)
+            .expect("cooks studio");
+        std::fs::write(&building_path, bytes).unwrap();
+    }
+    let mut lib = library();
+    let brick = lib.materials.get_mut("test:brick").unwrap();
+    brick.parallax_depth = 0.024;
+    brick.anti_tiling = Some(ashlar::AntiTiling {
+        rotate: true,
+        ..ashlar::AntiTiling::default()
+    });
+    let water = lib.materials.get_mut("test:plain").unwrap();
+    water.base_color = [0.22, 0.48, 0.46];
+    water.roughness = 0.065;
+    water.water = Some(ashlar::WaterProfile {
+        deep_color: [0.01, 0.05, 0.08],
+        clarity: 1.5,
+        wave_amplitude: 0.35,
+        wave_speed: 1.1,
+        flow_direction: [0.8, 0.6],
+        foam_strength: 0.7,
+    });
+    std::fs::create_dir_all(library_path.parent().unwrap()).unwrap();
+    std::fs::write(&library_path, ron::to_string(&lib).unwrap()).unwrap();
+    library_path
+}
+
+#[test]
+#[ignore = "needs a GPU: `just draw`"]
+fn pom_height_depth_prepass_water_and_surface_wind_reach_the_frame() {
+    let library_path = write_phase_a_studio_assets(std::path::Path::new(assets()));
+    for (what, rig) in [
+        ("phase-a POM + depth water, depth prepass", Rig::depth()),
+        ("phase-a POM + depth water, normal prepass", Rig::prepass()),
+        ("phase-a POM + fallback water, plain camera", Rig::plain()),
+    ] {
+        let mut studio = Studio::open(rig);
+        studio
+            .app
+            .insert_resource(ashlar_bevy::anti_tiling::AshlarWind {
+                direction: Vec2::new(1.0, 0.35),
+                strength: 0.24,
+                sway_hertz: 0.9,
+            })
+            .add_plugins(ashlar_bevy::baked::AshlarPlugin::default())
+            .add_systems(
+                Startup,
+                |mut commands: Commands,
+                 server: Res<AssetServer>,
+                 mut meshes: ResMut<Assets<Mesh>>,
+                 mut materials: ResMut<Assets<StandardMaterial>>| {
+                    // Spawn an angled opaque bed behind the left water slab so
+                    // `DepthPrepass` sees real background geometry at varying depth.
+                    let [w, h, _] = slab();
+                    commands.spawn((
+                        Mesh3d(meshes.add(Cuboid::new(w, h, 0.2))),
+                        MeshMaterial3d(materials.add(StandardMaterial {
+                            base_color: Color::linear_rgb(0.45, 0.36, 0.22),
+                            perceptual_roughness: 0.9,
+                            ..default()
+                        })),
+                        Transform::from_xyz(LEFT + w * 0.5, 0.0, -0.65)
+                            .with_rotation(Quat::from_rotation_y(0.35)),
+                    ));
+                    commands.spawn(ashlar_bevy::baked::AshlarBuilding {
+                        building: server.load("buildings/cooked_studio.ashlar"),
+                        materials: server.load("materials/phase_a_studio.materials.ron"),
+                    });
+                },
+            );
+        let frame = studio.draw();
+        let errors = studio.pipeline_errors();
+        assert!(
+            errors.is_empty(),
+            "{what}: pipelines failed:\n{}",
+            errors.join("\n")
+        );
+        let (min_l, max_l) = patch_of(LEFT);
+        let water_patch = frame.patch("depth-prepass water", min_l, max_l);
+        let (min_r, max_r) = patch_of(RIGHT);
+        let pom_patch = frame.patch("POM brick", min_r, max_r);
+        println!("\n{what}:\n  {water_patch}\n  {pom_patch}");
+        assert!(
+            !is_magenta(water_patch.mean) && !is_magenta(pom_patch.mean),
+            "{what}: magenta pixel output: {water_patch} / {pom_patch}"
+        );
+        assert!(
+            water_patch.clear < 0.01 && pom_patch.clear < 0.01,
+            "{what}: clear leaked through: {water_patch} / {pom_patch}"
+        );
+        assert!(
+            water_patch.peak() > MIN_LIT && pom_patch.peak() > MIN_LIT,
+            "{what}: unlit output: {water_patch} / {pom_patch}"
+        );
+        assert!(
+            pom_patch.figure > MIN_FIGURE,
+            "{what}: POM brick went flat: {pom_patch}"
+        );
+    }
+    let _ = std::fs::remove_file(&library_path);
+}
+
+fn build_phase_b_splat_prop() -> ashlar::prop::Prop {
+    use ashlar::glam::DVec3;
+
+    let cols = 25_usize;
+    let rows = 9_usize;
+    let mut positions = Vec::with_capacity(cols * rows);
+    let mut normals = Vec::with_capacity(cols * rows);
+    let mut uvs = Vec::with_capacity(cols * rows);
+    let mut splats = Vec::with_capacity(cols * rows);
+    for r in 0..rows {
+        #[expect(clippy::cast_precision_loss, reason = "small grid index")]
+        let fy = r as f64 / (rows - 1) as f64;
+        let y = -0.85 + fy * 1.70;
+        for c in 0..cols {
+            #[expect(clippy::cast_precision_loss, reason = "small grid index")]
+            let fx = c as f64 / (cols - 1) as f64;
+            let x = -1.85 + fx * 3.70;
+            positions.push(DVec3::new(x, y, 0.0));
+            normals.push(DVec3::Z);
+            uvs.push([x + 1.85, y + 0.85]);
+            // Continuous ramp across `x in [-0.75, 0.75]` from pure grass (`layer 0`)
+            // to pure brick (`layer 3`) on a single welded mesh.
+            let t = ((x + 0.75) / 1.50).clamp(0.0, 1.0);
+            let u = t * t * (3.0 - 2.0 * t);
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "clamped into 0..=255"
+            )]
+            let road = (u * 255.0).round() as u8;
+            let turf = 255_u8.saturating_sub(road);
+            splats.push(u32::from_le_bytes([turf, 0, 0, road]));
+        }
+    }
+    let mut indices = Vec::with_capacity((cols - 1) * (rows - 1) * 6);
+    for r in 0..(rows - 1) {
+        for c in 0..(cols - 1) {
+            #[expect(clippy::cast_possible_truncation, reason = "small grid")]
+            let i00 = (r * cols + c) as u32;
+            let i10 = i00 + 1;
+            let i01 = i00 + u32::try_from(cols).unwrap();
+            let i11 = i01 + 1;
+            indices.extend_from_slice(&[i00, i10, i11, i00, i11, i01]);
+        }
+    }
+    let tri_count = indices.len() / 3;
+    let mut mesh = ashlar::TriangleMesh {
+        positions,
+        normals,
+        uvs,
+        indices,
+        sources: vec![ashlar::FaceSource::BODY; tri_count],
+        ..ashlar::TriangleMesh::default()
+    };
+    mesh.attributes
+        .insert("ashlar:splat".to_owned(), ashlar::VertexData::U32(splats));
+    mesh.attributes.insert(
+        "ashlar:ao_sky".to_owned(),
+        ashlar::VertexData::F32(vec![1.0; cols * rows]),
+    );
+    mesh.attributes.insert(
+        "ashlar:curvature".to_owned(),
+        ashlar::VertexData::F32(vec![0.5; cols * rows]),
+    );
+    ashlar::prop::Prop::new(
+        "test:splat-slab",
+        vec![ashlar::prop::PropLevel {
+            pieces: vec![ashlar::prop::PropPiece {
+                mesh,
+                material: "test:splat-terrain".into(),
+            }],
+            ..ashlar::prop::PropLevel::default()
+        }],
+        Vec::new(),
+    )
+}
+
+fn write_phase_b_splat_studio_assets(
+    root: &std::path::Path,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let prop_path = root.join("buildings/cooked_splat_terrain.ashlar");
+    let library_path = root.join("materials/phase_b_splat.materials.ron");
+    std::fs::create_dir_all(prop_path.parent().unwrap()).unwrap();
+    let bytes = build_phase_b_splat_prop()
+        .write_cooked(&ashlar_content::mikktspace_tangents)
+        .expect("cooks splat terrain");
+    std::fs::write(&prop_path, bytes).unwrap();
+
+    let grass_map = |name: &str| Some(format!("materials/library/grass/{name}"));
+    let brick_map = |name: &str| Some(format!("materials/library/brick/{name}"));
+    let materials = [
+        (
+            "test:grass".to_owned(),
+            MaterialDefinition {
+                base_color: [1.0, 1.0, 1.0],
+                roughness: 1.0,
+                metallic: 1.0,
+                tile_metres: [TILE, TILE],
+                surface: Surface::Files {
+                    base_color: grass_map("base.ktx2"),
+                    normal: grass_map("normal.ktx2"),
+                    orm: grass_map("orm.ktx2"),
+                    height: grass_map("height.ktx2"),
+                    emissive: None,
+                    baked_from: None,
+                },
+                ..MaterialDefinition::default()
+            },
+        ),
+        (
+            "test:rock".to_owned(),
+            MaterialDefinition {
+                base_color: [0.46, 0.45, 0.43],
+                roughness: 0.85,
+                surface: Surface::Plain,
+                ..MaterialDefinition::default()
+            },
+        ),
+        (
+            "test:scree".to_owned(),
+            MaterialDefinition {
+                base_color: [0.38, 0.33, 0.27],
+                roughness: 0.90,
+                surface: Surface::Plain,
+                ..MaterialDefinition::default()
+            },
+        ),
+        (
+            "test:brick".to_owned(),
+            MaterialDefinition {
+                base_color: [1.0, 1.0, 1.0],
+                roughness: 1.0,
+                metallic: 1.0,
+                tile_metres: [TILE, TILE],
+                parallax_depth: 0.018,
+                surface: Surface::Files {
+                    base_color: brick_map("base.ktx2"),
+                    normal: brick_map("normal.ktx2"),
+                    orm: brick_map("orm.ktx2"),
+                    height: brick_map("height.ktx2"),
+                    emissive: None,
+                    baked_from: None,
+                },
+                ..MaterialDefinition::default()
+            },
+        ),
+        (
+            "test:splat-terrain".to_owned(),
+            MaterialDefinition {
+                base_color: [1.0, 1.0, 1.0],
+                roughness: 1.0,
+                tile_metres: [TILE, TILE],
+                anti_tiling: Some(ashlar::AntiTiling {
+                    stochastic: true,
+                    rotate: true,
+                    macro_strength: 0.08,
+                    ..ashlar::AntiTiling::default()
+                }),
+                terrain_splat: Some(ashlar::TerrainSplat {
+                    layers: [
+                        "test:grass".to_owned(),
+                        "test:rock".to_owned(),
+                        "test:scree".to_owned(),
+                        "test:brick".to_owned(),
+                    ],
+                    height_sharpness: 0.85,
+                    triplanar_rock: true,
+                }),
+                ..MaterialDefinition::default()
+            },
+        ),
+    ]
+    .into_iter()
+    .collect();
+    std::fs::create_dir_all(library_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &library_path,
+        ron::to_string(&MaterialLibrary { materials }).unwrap(),
+    )
+    .unwrap();
+    (prop_path, library_path)
+}
+
+#[test]
+#[ignore = "needs a GPU: `just draw`"]
+fn a_cooked_splatted_terrain_blends_grass_and_brick_by_height_without_geometry_splits() {
+    let (prop_path, library_path) =
+        write_phase_b_splat_studio_assets(std::path::Path::new(assets()));
+    for (what, rig) in [
+        ("phase-b 4-layer splat terrain, plain camera", Rig::plain()),
+        (
+            "phase-b 4-layer splat terrain, normal prepass",
+            Rig::prepass(),
+        ),
+    ] {
+        let mut studio = Studio::open(rig);
+        studio
+            .app
+            .add_plugins(ashlar_bevy::baked::AshlarPlugin::default())
+            .add_systems(
+                Startup,
+                |mut commands: Commands, server: Res<AssetServer>| {
+                    commands.spawn(ashlar_bevy::baked::AshlarBuilding {
+                        building: server.load("buildings/cooked_splat_terrain.ashlar"),
+                        materials: server.load("materials/phase_b_splat.materials.ron"),
+                    });
+                },
+            );
+        let frame = studio.draw();
+        let errors = studio.pipeline_errors();
+        assert!(
+            errors.is_empty(),
+            "{what}: pipelines failed:\n{}",
+            errors.join("\n")
+        );
+
+        let sky = frame.patch("background", SKY.0, SKY.1);
+        let grass_patch = frame.patch("splat pure grass", [-1.65, -0.65], [-0.90, 0.65]);
+        let mid_patch = frame.patch("splat height blend", [-0.30, -0.65], [0.30, 0.65]);
+        let brick_patch = frame.patch("splat pure brick", [0.90, -0.65], [1.65, 0.65]);
+        println!("\n{what}:\n  {sky}\n  {grass_patch}\n  {mid_patch}\n  {brick_patch}");
+
+        assert!(sky.clear > 0.99, "{what}: sky dirty: {sky}");
+        for patch in [&grass_patch, &mid_patch, &brick_patch] {
+            assert!(!is_magenta(patch.mean), "{what}: magenta: {patch}");
+            assert!(patch.clear < 0.01, "{what}: clear leaked: {patch}");
+            assert!(patch.peak() > MIN_LIT, "{what}: unlit: {patch}");
+        }
+        assert!(
+            grass_patch.mean[1] > grass_patch.mean[0]
+                && grass_patch.mean[1] > 2.5 * grass_patch.mean[2],
+            "{what}: turf side is not olive-green grass: {grass_patch}"
+        );
+        assert!(
+            brick_patch.mean[0] > 1.2 * brick_patch.mean[1],
+            "{what}: road side is not red-warm brick: {brick_patch}"
+        );
+        let grass_rg = grass_patch.mean[0] / grass_patch.mean[1].max(1e-5);
+        let mid_rg = mid_patch.mean[0] / mid_patch.mean[1].max(1e-5);
+        let brick_rg = brick_patch.mean[0] / brick_patch.mean[1].max(1e-5);
+        assert!(
+            mid_rg > grass_rg * 1.15 && mid_rg < brick_rg * 0.96,
+            "{what}: transition zone did not blend between grass ({grass_rg:.3}) and brick ({brick_rg:.3}): {mid_rg:.3} ({mid_patch})"
+        );
+        assert!(
+            mid_patch.figure > MIN_FIGURE && mid_patch.figure > grass_patch.figure,
+            "{what}: height-modulated transition collapsed to flat blur instead of stone/grass relief: {mid_patch} vs {grass_patch}"
+        );
+    }
+    let _ = std::fs::remove_file(&prop_path);
+    let _ = std::fs::remove_file(&library_path);
+}
+
+fn build_paired_shelter_prop(
+    id: &str,
+    material: &str,
+    horizontal_ground: bool,
+) -> ashlar::prop::Prop {
+    use ashlar::glam::DVec3;
+
+    let make_quad = |x0: f64, x1: f64, sky: f32| {
+        let (positions, normals) = if horizontal_ground {
+            (
+                vec![
+                    DVec3::new(x0, 0.0, 0.80),
+                    DVec3::new(x1, 0.0, 0.80),
+                    DVec3::new(x1, 0.0, -0.80),
+                    DVec3::new(x0, 0.0, -0.80),
+                ],
+                vec![DVec3::Y; 4],
+            )
+        } else {
+            (
+                vec![
+                    DVec3::new(x0, -0.80, 0.0),
+                    DVec3::new(x1, -0.80, 0.0),
+                    DVec3::new(x1, 0.80, 0.0),
+                    DVec3::new(x0, 0.80, 0.0),
+                ],
+                vec![DVec3::Z; 4],
+            )
+        };
+        let mut mesh = ashlar::TriangleMesh {
+            positions,
+            normals,
+            uvs: vec![[0.0, 0.0], [1.6, 0.0], [1.6, 1.6], [0.0, 1.6]],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            sources: vec![ashlar::FaceSource::BODY; 2],
+            ..ashlar::TriangleMesh::default()
+        };
+        mesh.attributes.insert(
+            "ashlar:ao_sky".to_owned(),
+            ashlar::VertexData::F32x2(vec![[1.0, sky]; 4]),
+        );
+        mesh.attributes.insert(
+            "ashlar:curvature".to_owned(),
+            ashlar::VertexData::F32(vec![0.5; 4]),
+        );
+        ashlar::prop::PropPiece {
+            mesh,
+            material: material.to_owned(),
+        }
+    };
+
+    ashlar::prop::Prop::new(
+        id,
+        vec![ashlar::prop::PropLevel {
+            pieces: vec![make_quad(-1.75, -0.15, 1.0), make_quad(0.15, 1.75, 0.0)],
+            ..ashlar::prop::PropLevel::default()
+        }],
+        Vec::new(),
+    )
+}
+
+fn write_phase_c_studio_assets(
+    root: &std::path::Path,
+) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+    let sss_prop = root.join("buildings/cooked_phase_c_sss.ashlar");
+    let wet_prop = root.join("buildings/cooked_phase_c_wet.ashlar");
+    let lib_path = root.join("materials/phase_c_polish.materials.ron");
+    std::fs::create_dir_all(sss_prop.parent().unwrap()).unwrap();
+    std::fs::write(
+        &sss_prop,
+        build_paired_shelter_prop("test:sss-pair", "test:sss-emerald", false)
+            .write_cooked(&ashlar_content::mikktspace_tangents)
+            .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        &wet_prop,
+        build_paired_shelter_prop("test:wet-pair", "test:wet-brick", true)
+            .write_cooked(&ashlar_content::mikktspace_tangents)
+            .unwrap(),
+    )
+    .unwrap();
+
+    let brick_map = |name: &str| Some(format!("materials/library/brick/{name}"));
+    let materials = [
+        (
+            "test:sss-emerald".to_owned(),
+            MaterialDefinition {
+                base_color: [0.42, 0.42, 0.42],
+                roughness: 0.72,
+                subsurface: Some(ashlar::SubsurfaceProfile {
+                    color: [0.22, 1.45, 0.18],
+                    strength: 0.95,
+                    distortion: 0.30,
+                    power: 3.2,
+                }),
+                surface: Surface::Plain,
+                ..MaterialDefinition::default()
+            },
+        ),
+        (
+            "test:wet-brick".to_owned(),
+            MaterialDefinition {
+                base_color: [1.0, 1.0, 1.0],
+                roughness: 1.0,
+                metallic: 1.0,
+                tile_metres: [TILE, TILE],
+                parallax_depth: 0.018,
+                horizon_occlusion: Some(1.38),
+                anti_tiling: Some(ashlar::AntiTiling::default()),
+                surface: Surface::Files {
+                    base_color: brick_map("base.ktx2"),
+                    normal: brick_map("normal.ktx2"),
+                    orm: brick_map("orm.ktx2"),
+                    height: brick_map("height.ktx2"),
+                    emissive: None,
+                    baked_from: None,
+                },
+                ..MaterialDefinition::default()
+            },
+        ),
+    ]
+    .into_iter()
+    .collect();
+    std::fs::create_dir_all(lib_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &lib_path,
+        ron::to_string(&MaterialLibrary { materials }).unwrap(),
+    )
+    .unwrap();
+    (sss_prop, wet_prop, lib_path)
+}
+
+#[test]
+#[ignore = "needs a GPU: `just draw`"]
+fn subsurface_backlighting_and_weather_wetness_respect_sky_shelter_on_gpu() {
+    let (sss_prop, wet_prop, lib_path) =
+        write_phase_c_studio_assets(std::path::Path::new(assets()));
+
+    // 1. Backlit directional light (`L = -Z`, behind `+Z`-facing slabs): outdoor
+    //    `sky_vis = 1` slab glows emerald via forward Mie SSS while indoor `sky_vis = 0` stays dark.
+    let mut sss_studio = Studio::open(Rig::plain());
+    sss_studio
+        .app
+        .add_plugins(ashlar_bevy::baked::AshlarPlugin::default())
+        .add_systems(
+            PostStartup,
+            |mut commands: Commands,
+             server: Res<AssetServer>,
+             mut lights: Query<&mut Transform, With<DirectionalLight>>| {
+                for mut tf in &mut lights {
+                    *tf = Transform::from_xyz(0.0, 0.0, -8.0).looking_at(Vec3::ZERO, Vec3::Y);
+                }
+                commands.spawn(ashlar_bevy::baked::AshlarBuilding {
+                    building: server.load("buildings/cooked_phase_c_sss.ashlar"),
+                    materials: server.load("materials/phase_c_polish.materials.ron"),
+                });
+            },
+        );
+    let sss_frame = sss_studio.draw();
+    assert!(sss_studio.pipeline_errors().is_empty());
+    let outdoor_sss = sss_frame.patch("outdoor backlit sss", [-1.55, -0.60], [-0.35, 0.60]);
+    let indoor_sss = sss_frame.patch("indoor sheltered sss", [0.35, -0.60], [1.55, 0.60]);
+    println!("\nphase-c backlit sss:\n  {outdoor_sss}\n  {indoor_sss}");
+    assert!(
+        outdoor_sss.mean[1] > 2.2 * outdoor_sss.mean[0]
+            && outdoor_sss.mean[1] > 4.0 * indoor_sss.mean[1],
+        "backlit outdoor slab did not glow emerald over sheltered control: {outdoor_sss} vs {indoor_sss}"
+    );
+
+    // 2. Top-down courtyard brick (`+Y` normal): `AshlarWetness::rainstorm()` darkens porous
+    //    exposed stone & forms puddles on `sky_vis = 1` while `sky_vis = 0` porch stays dry.
+    let draw_courtyard = |wet: ashlar_bevy::anti_tiling::AshlarWetness| -> (Patch, Patch) {
+        let mut studio = Studio::open(Rig::prepass());
+        studio
+            .app
+            .insert_resource(wet)
+            .add_plugins(ashlar_bevy::baked::AshlarPlugin::default())
+            .add_systems(
+                PostStartup,
+                |mut commands: Commands,
+                 server: Res<AssetServer>,
+                 mut cams: Query<&mut Transform, With<Camera3d>>,
+                 mut lights: Query<&mut Transform, (With<DirectionalLight>, Without<Camera3d>)>| {
+                    for mut cam_tf in &mut cams {
+                        *cam_tf =
+                            Transform::from_xyz(0.0, 8.0, 0.001).looking_at(Vec3::ZERO, -Vec3::Z);
+                    }
+                    for mut l_tf in &mut lights {
+                        *l_tf = Transform::from_xyz(-3.0, 6.0, 4.0).looking_at(Vec3::ZERO, Vec3::Y);
+                    }
+                    commands.spawn(ashlar_bevy::baked::AshlarBuilding {
+                        building: server.load("buildings/cooked_phase_c_wet.ashlar"),
+                        materials: server.load("materials/phase_c_polish.materials.ron"),
+                    });
+                },
+            );
+        let frame = studio.draw();
+        assert!(studio.pipeline_errors().is_empty());
+        (
+            frame.patch("exposed brick", [-1.55, -0.60], [-0.35, 0.60]),
+            frame.patch("sheltered brick", [0.35, -0.60], [1.55, 0.60]),
+        )
+    };
+    let (dry_exp, dry_shelt) = draw_courtyard(ashlar_bevy::anti_tiling::AshlarWetness::dry());
+    let (wet_exp, wet_shelt) = draw_courtyard(ashlar_bevy::anti_tiling::AshlarWetness::rainstorm());
+    println!("\nphase-c wetness:\n  dry: {dry_exp} | {dry_shelt}\n  wet: {wet_exp} | {wet_shelt}");
+    assert!(
+        dry_exp.mean[0] > wet_exp.mean[0] * 1.18,
+        "rainstorm did not darken exposed porous brick: dry={dry_exp} vs wet={wet_exp}"
+    );
+    assert!(
+        (dry_shelt.mean[0] - wet_shelt.mean[0]).abs() < 0.005,
+        "rainstorm leaked onto sky_vis=0 sheltered porch brick: dry={dry_shelt} vs wet={wet_shelt}"
+    );
+
+    let _ = std::fs::remove_file(&sss_prop);
+    let _ = std::fs::remove_file(&wet_prop);
+    let _ = std::fs::remove_file(&lib_path);
+}
+
+#[test]
+#[ignore = "needs a GPU: `just draw`"]
+fn atmosphere_sky_dome_shifts_between_midday_sunset_and_night_on_gpu() {
+    use ashlar_bevy::environment::{
+        AshlarAtmosphere, AshlarSkyMaterial, AtmospherePlugin, sky_dome_bundle,
+    };
+
+    let render_sky = |atmo: AshlarAtmosphere| -> (Patch, Patch) {
+        let mut studio = Studio::open(Rig::prepass());
+        studio
+            .app
+            .insert_resource(atmo)
+            .add_plugins(AtmospherePlugin)
+            .add_systems(
+                PostStartup,
+                move |mut commands: Commands,
+                      mut meshes: ResMut<Assets<Mesh>>,
+                      mut std_mats: ResMut<Assets<StandardMaterial>>,
+                      mut sky_mats: ResMut<Assets<AshlarSkyMaterial>>,
+                      mut cams: Query<(&mut Transform, &mut Projection), With<Camera3d>>| {
+                    for (mut tf, mut proj) in &mut cams {
+                        *proj = Projection::Perspective(PerspectiveProjection {
+                            fov: 1.0,
+                            near: 0.1,
+                            ..default()
+                        });
+                        // Face sunset solar azimuth (-2.42 rad => (-0.75, -0.66) in XZ) slightly upward.
+                        *tf = Transform::from_xyz(0.0, 1.5, 0.0)
+                            .looking_to(Vec3::new(-0.75, 0.24, -0.66), Vec3::Y);
+                    }
+                    commands.spawn(sky_dome_bundle(&mut meshes, &mut sky_mats, &atmo));
+                    // Opaque emerald marker block in the lower half to prove reversed-Z
+                    // clip.z = 0.0 sky dome never overwrites finite scene geometry.
+                    commands.spawn((
+                        Mesh3d(meshes.add(Cuboid::new(6.0, 2.2, 0.5))),
+                        MeshMaterial3d(std_mats.add(StandardMaterial {
+                            base_color: Color::linear_rgb(0.05, 0.85, 0.10),
+                            unlit: true,
+                            ..default()
+                        })),
+                        Transform::from_xyz(-3.0, 0.35, -2.64)
+                            .looking_to(Vec3::new(0.75, 0.0, 0.66), Vec3::Y),
+                    ));
+                },
+            );
+        let frame = studio.draw();
+        let errors = studio.pipeline_errors();
+        assert!(
+            errors.is_empty(),
+            "sky dome pipelines failed:\n{}",
+            errors.join("\n")
+        );
+        (
+            frame.patch("upper sky", [-1.2, 0.35], [1.2, 1.55]),
+            frame.patch("foreground block", [-0.6, -1.75], [0.6, -1.05]),
+        )
+    };
+
+    let (day_sky, day_fg) = render_sky(AshlarAtmosphere::day());
+    let (sunset_sky, sunset_fg) = render_sky(AshlarAtmosphere::golden_hour_sunset());
+    let (night_sky, night_fg) = render_sky(AshlarAtmosphere::night());
+    println!(
+        "\nphase-d sky dome:\n  day: {day_sky} | fg={day_fg}\n  sunset: {sunset_sky} | fg={sunset_fg}\n  night: {night_sky} | fg={night_fg}"
+    );
+
+    for (label, sky, fg) in [
+        ("day", &day_sky, &day_fg),
+        ("sunset", &sunset_sky, &sunset_fg),
+        ("night", &night_sky, &night_fg),
+    ] {
+        assert!(!is_magenta(sky.mean), "{label} sky magenta: {sky}");
+        assert!(
+            sky.clear < 0.01,
+            "{label} sky left clear colour untouched: {sky}"
+        );
+        assert!(
+            fg.mean[1] > 0.70 && fg.mean[1] > fg.mean[0] * 5.0,
+            "{label}: sky dome overwrote finite foreground block: {fg}"
+        );
+    }
+    assert!(
+        day_sky.mean[2] > day_sky.mean[0] * 1.45,
+        "midday sky must be Rayleigh blue: {day_sky}"
+    );
+    assert!(
+        sunset_sky.mean[0] > sunset_sky.mean[2] * 1.35 && sunset_sky.mean[0] > day_sky.mean[0],
+        "golden-hour sunset sky must shift warm coral-amber over midday: sunset={sunset_sky} vs day={day_sky}"
+    );
+    assert!(
+        night_sky.peak() < day_sky.peak() * 0.25 && night_sky.mean[2] > night_sky.mean[0],
+        "night sky must drop to dark nocturnal indigo: night={night_sky} vs day={day_sky}"
+    );
 }
 
 /// How far the plain material's red lane must stand above the other two.

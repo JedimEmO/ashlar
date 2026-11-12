@@ -14,7 +14,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use ashlar::MeshedBuilding;
 use ashlar_bevy as materials;
-use ashlar_manifold::{ManifoldMesher, mesh_building};
+use ashlar_manifold::ManifoldMesher;
 use bevy::{
     app::ScheduleRunnerPlugin,
     camera::RenderTarget,
@@ -111,9 +111,10 @@ pub(crate) fn run(catalog: &Catalog, options: &Options) -> Result<()> {
     let mut app = App::new();
     app.insert_resource(ClearColor(rig.sky))
         .insert_resource(GlobalAmbientLight {
-            brightness: rig.ambient,
+            brightness: rig.ambient * 0.2,
             ..default()
         })
+        .insert_resource(crate::viewer::EnvironmentIntensity(rig.ambient * 5.0))
         .insert_resource(rig.key)
         .insert_resource(crate::viewer::Night(rig.night))
         // The gallery is a set of images that have to be the same images next
@@ -154,6 +155,7 @@ pub(crate) fn run(catalog: &Catalog, options: &Options) -> Result<()> {
         // gallery renders whatever a scene binds, and a scene may bind a
         // compiled surface.
         .add_plugins((
+            materials::anti_tiling::AntiTilingPlugin,
             materials::shader::ProceduralMaterialPlugin,
             materials::gpu::GpuBakePlugin,
             materials::wind::StrandPlugin,
@@ -213,14 +215,14 @@ fn prepare(catalog: &Catalog, options: &Options) -> Result<VecDeque<Prepared>> {
             !queue.iter().any(|p: &Prepared| p.name == name),
             "duplicate scene: {name}"
         );
-        let building = scene.build()?;
+        let mesh = scene.build_meshed(&ManifoldMesher::default())?;
+        let building = &mesh.building;
         let (graphs, _) = scene.load_graphs(&options.asset_root)?;
         let mut definitions =
-            crate::Definitions(scene.load_materials(&options.asset_root, &building, &graphs)?);
+            crate::Definitions(scene.load_materials(&options.asset_root, building, &graphs)?);
         if !options.night {
             crate::viewer::by_day(&mut definitions);
         }
-        let mesh = mesh_building(&building, &ManifoldMesher::default())?;
         bounds(&mesh)?;
         queue.push_back(Prepared {
             name,
@@ -267,7 +269,16 @@ fn next_scene(world: &mut World) -> Result<bool> {
             registry.clear(&mut world.resource_mut::<Assets<bevy::shader::Shader>>());
         },
     );
-    world.resource_mut::<Palette>().shaders.clear();
+    {
+        let mut palette = world.resource_mut::<Palette>();
+        palette.handles.clear();
+        palette.originals.clear();
+        palette.original_anti_tiled.clear();
+        palette.anti_tiled.clear();
+        palette.heights.clear();
+        palette.shaders.clear();
+        palette.shadowless.clear();
+    }
     world
         .run_system_once::<_, (), _>(setup_materials)
         .map_err(|e| anyhow::anyhow!("preparing reference materials: {e:?}"))?;
@@ -311,7 +322,7 @@ fn aim(world: &mut World) {
         world.entity_mut(camera).insert((
             transform,
             RenderTarget::Image(target.clone().into()),
-            Msaa::Sample4,
+            Msaa::Off,
             bevy::render::view::NoIndirectDrawing,
         ));
     }
@@ -324,19 +335,38 @@ fn tick(world: &mut World) {
     }
 }
 
-fn step(world: &mut World) -> Result<()> {
-    ensure!(
-        world.resource::<Batch>().started.elapsed() < Duration::from_secs(120),
-        "reference batch timed out"
-    );
-    if world.resource::<Batch>().advance && !next_scene(world)? {
-        world.write_message(AppExit::Success);
-        return Ok(());
-    }
-    if world.resource::<Batch>().pending {
-        return Ok(());
-    }
+fn palette_textures_ready(world: &World) -> Result<bool> {
     let server = world.resource::<AssetServer>();
+    if let Some(store) = world.get_resource::<Assets<materials::anti_tiling::AntiTilingMaterial>>()
+    {
+        for handle in world.resource::<Palette>().anti_tiled.values() {
+            let Some(material) = store.get(handle) else {
+                continue;
+            };
+            if material.extension.pending_splat.is_some() {
+                return Ok(false);
+            }
+            for splat_handle in [
+                &material.extension.splat_base_color,
+                &material.extension.splat_normal,
+                &material.extension.splat_orm,
+                &material.extension.splat_height,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let Some(state) = server.get_load_state(splat_handle.id()) else {
+                    continue;
+                };
+                if let bevy::asset::LoadState::Failed(error) = state {
+                    anyhow::bail!("splat texture failed: {error}");
+                }
+                if !server.is_loaded_with_dependencies(splat_handle.id()) {
+                    return Ok(false);
+                }
+            }
+        }
+    }
     for material in world.resource::<Palette>().originals.values() {
         for handle in [
             &material.base_color_texture,
@@ -357,9 +387,35 @@ fn step(world: &mut World) -> Result<()> {
                 anyhow::bail!("texture failed: {error}");
             }
             if !server.is_loaded_with_dependencies(handle.id()) {
-                return Ok(());
+                return Ok(false);
             }
         }
+    }
+    for handle in world.resource::<Palette>().heights.values() {
+        let Some(state) = server.get_load_state(handle.id()) else {
+            continue;
+        };
+        if let bevy::asset::LoadState::Failed(error) = state {
+            anyhow::bail!("height texture failed: {error}");
+        }
+        if !server.is_loaded_with_dependencies(handle.id()) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn step(world: &mut World) -> Result<()> {
+    ensure!(
+        world.resource::<Batch>().started.elapsed() < Duration::from_secs(120),
+        "reference batch timed out"
+    );
+    if world.resource::<Batch>().advance && !next_scene(world)? {
+        world.write_message(AppExit::Success);
+        return Ok(());
+    }
+    if world.resource::<Batch>().pending || !palette_textures_ready(world)? {
+        return Ok(());
     }
     let mut batch = world.resource_mut::<Batch>();
     batch.ready_frames += 1;

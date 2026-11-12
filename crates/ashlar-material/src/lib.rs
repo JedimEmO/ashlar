@@ -358,6 +358,7 @@ pub use glam;
 
 pub mod bake;
 pub mod export;
+pub mod foliage;
 mod graph;
 pub mod interp;
 pub mod ir;
@@ -372,6 +373,7 @@ pub mod planes;
 pub mod stdlib;
 pub mod strands;
 mod strip;
+pub mod trim_sheet;
 pub mod wgsl;
 
 pub use graph::{
@@ -381,8 +383,9 @@ pub use graph::{
 };
 pub use library::MaterialGraphLibrary;
 pub use nodes::{
-    BlendMode, BrickOutput, Channel, MathOp, MirrorAxis, Node, NoiseKind, SdfOp, ShapeKind,
-    ShapeOutput, SurfaceOutput, WeaveOutput, WeavePattern,
+    BlendMode, BrickOutput, CellEdgeProfile, Channel, HammeredOutput, MathOp, MirrorAxis, Node,
+    NoiseKind, SdfOp, ShapeKind, ShapeOutput, SplatterOutput, StreakDirection, SurfaceOutput,
+    WeaveOutput, WeavePattern, WoodOutput,
 };
 pub use period::{MAX_PERIOD, Period};
 

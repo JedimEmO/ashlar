@@ -12,6 +12,50 @@ been released yet, so this section is the whole story so far.
 
 ### Added
 
+- **Curved solid primitives, spatial deformers, multi-lobe PBR & hero assets**
+  (2026-11-12).
+  - *Geometry & provenance (`ashlar`, `ashlar-manifold`)*: `Profile2D` (analytic
+    shapes, Bézier contours, symmetric offsets), `Spine3D` (`Polyline`, `Arc`,
+    `PointedArch`, `Catenary`, `Helix`, `CubicBezier` with Bishop twist-free
+    frames), `Shape::Sweep` with `CapBevel` end chamfers/fillets and
+    `UvMode::Sweep`, `Shape::Loft` (`LoftStation` cross-section skinning),
+    `Shape::Intersection` (exact boolean solid intersection), `Shape::Deform`
+    (`Taper`, `Twist`, `Bend`, `NoiseDisplace` with automatic chordal edge
+    subdivision), `Geometry::chain_along`, `UvTransform`,
+    `MeshedBuilding::pick_ray` & `resolve_face` triangle-to-recipe provenance,
+    and thread-safe `CachedMesher` keyed by `Part::content_hash()`.
+  - *Material graph nodes & hero library (`ashlar-material`)*: `Splatter`
+    (depth-tested overlapping shingles/scales/leaves), `CellUv`, `CellTilt`,
+    `CellEdge`, `WoodGrain`, `AnisotropicStreak`, `HammeredMetal`, horizontal
+    `trim_sheet` and botanical `foliage` atlas builders, and 13 new `stdlib`
+    surfaces (`basalt`, `red-sandstone`, `bedrock`, `snow`, `tree-bark`,
+    `birch-bark`, `varnished-oak`, `brushed-steel`, `forged-iron`,
+    `glazed-ceramic`, `stained-glass`, `woven-banner`, `roof-scales`; 53
+    `library:*` surfaces total).
+  - *Multi-lobe PBR, atmosphere, weather & world streaming (`ashlar-surface`,
+    `ashlar-organic`, `ashlar-terrain`, `ashlar-world`, `ashlar-content`,
+    `ashlar-bevy`)*: unified 32-byte GPU vertex layout (`ATTRIBUTE_ASHLAR_FRAME`
+    + `ATTRIBUTE_ASHLAR_SURFACE`), `ClearcoatProfile`, `AnisotropyProfile`,
+    `SheenProfile`, `StainedGlassProfile`, `SubsurfaceProfile`, `SmartProfile`,
+    `InteriorMapping`, `WaterProfile`, 4-layer height-blended triplanar
+    `TerrainSplat`, Dual-AO (`local_ao` + `sky_visibility`), dynamic rain,
+    wetness and rippled puddles (`WeatherState`), physical Hosek-Wilkie sky and
+    aerial perspective (`AshlarEnvironmentPlugin`), portal room culling
+    (`AshlarPortalCullingPlugin`), deterministic rocks/cliffs/trees
+    (`ashlar-organic`), pad-graded heightfield terrain chunks with rivers and
+    roads (`ashlar-terrain`), seamless multi-chunk world stitching and streaming
+    (`ashlar-world`, `Content::write_world`, `AshlarWorldPlugin`), and new
+    showcase scenes (`hero-gallery`, `stone-keep`, `timber-cottage`,
+    `stone-bridge`, `river-kingdom`).
+
+### Removed
+
+- **Legacy v1 runtime CSG `Damage` / `GroupSolids`** (`ashlar::Damage`,
+  `ashlar_manifold::solids`), superseded by cooked v2 assets and the upcoming
+  articulated/Voronoi offline fracture pipeline (see `ROADMAP.md`).
+
+### Earlier Unreleased Additions
+
 - **The cooked building file, version 2** (2026-10-21). `BakedBuilding::write_cooked`
   writes what a game draws and nothing a kernel needs: the structure of every
   level (instances with their pose and storey, a table of the palettes their

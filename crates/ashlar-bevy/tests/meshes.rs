@@ -9,9 +9,9 @@
 use std::collections::BTreeMap;
 
 use ashlar::{
-    Binding, Diagonal, FaceSource, GroundRect, GroundSolid, GroundingPolicy, GroundingSpec,
-    GroupBatch, MaterialDefinition, MaterialLibrary, Pose, Side, Socket, Surface, TerrainPatch,
-    TriangleMesh, WELD_TOLERANCE, fit_ground,
+    Binding, Building, Diagonal, FaceSource, GroundRect, GroundSolid, GroundingPolicy,
+    GroundingSpec, GroupBatch, MaterialDefinition, MaterialLibrary, MergedGroup, MeshedBuilding,
+    Pose, Side, Socket, Surface, TerrainPatch, TriangleMesh, WELD_TOLERANCE, fit_ground,
 };
 use bevy::{
     MinimalPlugins,
@@ -362,6 +362,7 @@ fn batch(binding: &str) -> GroupBatch {
     GroupBatch {
         binding: Binding::new(binding),
         side: Side::Exterior,
+        zone: ashlar::ZoneId::Exterior,
         mesh: quad(),
     }
 }
@@ -398,66 +399,73 @@ fn batch_library() -> MaterialLibrary {
     MaterialLibrary { materials }
 }
 
-/// One `batch_drawables` call against an app that has the two asset stores and
-/// a server and no render device.
-fn draw_batches<'a>(
-    app: &mut App,
-    server: &AssetServer,
-    batches: &'a [GroupBatch],
-    library: &'a MaterialLibrary,
-    cache: &mut BTreeMap<Binding, ashlar_bevy::MaterialHandle>,
-) -> Vec<ashlar_bevy::BatchDrawable<'a>> {
-    app.world_mut()
-        .resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
-            world.resource_scope(|_, mut materials: Mut<Assets<StandardMaterial>>| {
-                let mut cx = ashlar_bevy::UploadContext {
-                    server,
-                    meshes: &mut meshes,
-                    materials: &mut materials,
-                    anti_tiled: None,
-                };
-                ashlar_bevy::batch_drawables(batches, library, cache, &mut cx)
-                    .expect("the fixture batches name definitions the fixture library holds")
-            })
-        })
+fn meshed_batches(batches: Vec<GroupBatch>) -> MeshedBuilding {
+    let part = ashlar::Part::builder("test:dummy")
+        .element(ashlar::Element::new(
+            "e",
+            ashlar::Geometry::cuboid([1.0, 1.0, 1.0]),
+            "s",
+        ))
+        .build()
+        .unwrap();
+    let building = Building::builder("test:batches")
+        .part(part)
+        .material("s", "test:plain")
+        .instance(ashlar::Instance::new("i", "test:dummy"))
+        .build()
+        .unwrap();
+    MeshedBuilding {
+        building,
+        parts: BTreeMap::new(),
+        groups: vec![MergedGroup {
+            id: "group".to_owned(),
+            storey: None,
+            operands: Vec::new(),
+            batches,
+            bounds: None,
+        }],
+        part_colliders: BTreeMap::new(),
+        part_portals: BTreeMap::new(),
+    }
 }
 
-/// `batch_drawables` uploads every batch, and shares a material between two
-/// batches wearing one binding.
-///
-/// The claim a game pays for after a hit: a wall hit repeatedly does not create
-/// a material per hit. This needs no renderer — `AssetPlugin` is the whole of
-/// what an `AssetServer` needs and `Assets<Mesh>` and `Assets<StandardMaterial>`
-/// are plain data until something extracts them — so three batches, three
-/// uploads, two materials and a cache of two are checkable here.
+/// `drawables` uploads every batch, and shares a material between two batches
+/// wearing one binding.
 #[test]
-fn batch_drawables_reuses_a_material_and_uploads_every_batch() {
+fn drawables_reuses_a_material_and_uploads_every_batch() {
     let mut app = App::new();
     app.add_plugins((MinimalPlugins, AssetPlugin::default()))
         .init_asset::<Mesh>()
         .init_asset::<StandardMaterial>();
     let server = app.world().resource::<AssetServer>().clone();
 
-    let batches = vec![
+    let meshed = meshed_batches(vec![
         batch("test:plain"),
         batch("test:brick"),
         batch("test:brick"),
-    ];
+    ]);
     let library = batch_library();
-    let mut cache = BTreeMap::new();
 
-    let first = draw_batches(&mut app, &server, &batches, &library, &mut cache);
+    let first = app
+        .world_mut()
+        .resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
+            world.resource_scope(|_, mut materials: Mut<Assets<StandardMaterial>>| {
+                let mut cx = ashlar_bevy::UploadContext {
+                    server: &server,
+                    meshes: &mut meshes,
+                    materials: &mut materials,
+                    anti_tiled: None,
+                };
+                ashlar_bevy::drawables(&meshed, &library, &mut cx)
+                    .expect("the fixture batches name definitions the fixture library holds")
+            })
+        });
     assert_eq!(first.len(), 3, "none of these three batches is empty");
-    // One binding, one material: the two brick batches share the handle the
-    // first of them created, and the plain batch has one of its own.
     assert_ne!(first[0].material, first[1].material);
     assert_eq!(first[1].material, first[2].material);
-    // A group batch is shared with nothing, so three batches mean three
-    // uploads, even where two of them wear the same binding.
     assert_ne!(first[0].mesh, first[1].mesh);
     assert_ne!(first[1].mesh, first[2].mesh);
     assert_ne!(first[0].mesh, first[2].mesh);
-    assert_eq!(cache.len(), 2, "one cache entry per distinct binding");
     assert_eq!(
         app.world()
             .resource::<Assets<StandardMaterial>>()
@@ -465,22 +473,6 @@ fn batch_drawables_reuses_a_material_and_uploads_every_batch() {
             .count(),
         2,
         "the app holds one material per binding, not one per batch"
-    );
-
-    // The second hit: the same batches against the same cache. Nothing new is
-    // created, which is what makes re-hitting a wall cheap.
-    let second = draw_batches(&mut app, &server, &batches, &library, &mut cache);
-    assert_eq!(second.len(), first.len());
-    assert_eq!(second[0].material, first[0].material);
-    assert_eq!(second[1].material, first[1].material);
-    assert_eq!(cache.len(), 2);
-    assert_eq!(
-        app.world()
-            .resource::<Assets<StandardMaterial>>()
-            .iter()
-            .count(),
-        2,
-        "a second call with the same cache created a material"
     );
 }
 
@@ -507,7 +499,7 @@ fn an_anti_tiled_definition_takes_the_anti_tiled_store_and_falls_back_without_it
         .get_mut("test:plain")
         .expect("the fixture has a plain definition")
         .anti_tiling = None;
-    let batches = vec![batch("test:plain"), batch("test:brick")];
+    let meshed = meshed_batches(vec![batch("test:plain"), batch("test:brick")]);
 
     let drawn: Vec<MaterialHandle> =
         app.world_mut()
@@ -520,16 +512,11 @@ fn an_anti_tiled_definition_takes_the_anti_tiled_store_and_falls_back_without_it
                             materials: &mut materials,
                             anti_tiled: Some(&mut anti_tiled),
                         };
-                        ashlar_bevy::batch_drawables(
-                            &batches,
-                            &library,
-                            &mut BTreeMap::new(),
-                            &mut cx,
-                        )
-                        .unwrap()
-                        .into_iter()
-                        .map(|drawable| drawable.material)
-                        .collect()
+                        ashlar_bevy::drawables(&meshed, &library, &mut cx)
+                            .unwrap()
+                            .into_iter()
+                            .map(|drawable| drawable.material)
+                            .collect()
                     })
                 })
             });
@@ -556,6 +543,7 @@ fn an_anti_tiled_definition_takes_the_anti_tiled_store_and_falls_back_without_it
     );
 
     // With no anti-tiled store, the same definition draws as a plain material.
+    let single = meshed_batches(vec![batch("test:brick")]);
     let fallback = app
         .world_mut()
         .resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
@@ -566,8 +554,7 @@ fn an_anti_tiled_definition_takes_the_anti_tiled_store_and_falls_back_without_it
                     materials: &mut materials,
                     anti_tiled: None,
                 };
-                ashlar_bevy::batch_drawables(&batches[1..], &library, &mut BTreeMap::new(), &mut cx)
-                    .unwrap()[0]
+                ashlar_bevy::drawables(&single, &library, &mut cx).unwrap()[0]
                     .material
                     .clone()
             })

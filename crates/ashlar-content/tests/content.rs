@@ -64,7 +64,8 @@ fn materials_and_a_building_land_where_the_game_path_reads_them() {
         .expect("the building writes");
     assert_eq!(baked.triangles.len(), LodPolicy::ladder().len());
     let bytes = std::fs::read(root.path().join("buildings/shed.ashlar")).expect("written");
-    let read = BakedBuilding::read(&bytes).expect("reads back");
+    assert!(CookedBuilding::is_cooked(&bytes));
+    let read = CookedBuilding::read(&bytes).expect("reads back");
     assert_eq!(read.levels.len(), baked.triangles.len());
     // No temporary file is left behind.
     assert!(!root.path().join("buildings/shed.ashlar.partial").exists());
@@ -399,30 +400,36 @@ fn a_prop_lands_where_the_game_path_reads_it() {
     let root = tempfile::tempdir().expect("a temp dir");
     let content = Content::new(root.path());
     let written = content
-        .write_prop("props/marker.ashprop", &prop)
+        .write_prop("props/marker.ashlar", &prop)
         .expect("the prop writes");
     assert_eq!(written.triangles, vec![1]);
-    let bytes = std::fs::read(root.path().join("props/marker.ashprop")).expect("written");
+    let bytes = std::fs::read(root.path().join("props/marker.ashlar")).expect("written");
     assert_eq!(bytes.len(), written.bytes);
-    assert_eq!(Prop::read(&bytes).expect("reads back"), prop);
+    let cooked = CookedBuilding::read(&bytes).expect("reads back");
+    assert_eq!(cooked.id, "game:marker");
+    assert_eq!(cooked.triangles(), vec![1]);
+    assert_eq!(cooked.root_colliders, prop.colliders);
+    assert!(cooked.meshes[0].attributes.contains_key("ao"));
 
     let mut invalid = prop;
     invalid.levels.clear();
     assert!(matches!(
-        content.write_prop("props/invalid.ashprop", &invalid),
-        Err(ContentError::Prop(_))
+        content.write_prop("props/invalid.ashlar", &invalid),
+        Err(ContentError::Baked(_))
     ));
-    assert!(!root.path().join("props/invalid.ashprop").exists());
+    assert!(!root.path().join("props/invalid.ashlar").exists());
 }
 
 #[test]
 fn a_content_step_can_write_the_cooked_building() {
     let root = tempfile::tempdir().expect("a temp dir");
-    let full = Content::new(root.path());
-    let cooked = Content::new(root.path()).cooked_buildings(true);
+    let full = Content::new(root.path()).cooked_buildings(false);
+    let cooked = Content::new(root.path());
     let full_written = full
         .write_building("buildings/full.ashlar", &building(), &LodPolicy::ladder())
         .expect("the full building writes");
+    let full_bytes = std::fs::read(root.path().join("buildings/full.ashlar")).expect("written");
+    assert!(BakedBuilding::read(&full_bytes).is_ok());
     let cooked_written = cooked
         .write_building("buildings/cooked.ashlar", &building(), &LodPolicy::ladder())
         .expect("the cooked building writes");

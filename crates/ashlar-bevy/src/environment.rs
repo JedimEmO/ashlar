@@ -1,0 +1,1050 @@
+//! Procedural atmosphere, real-time WGSL sky dome, valley mist, and dynamic HDR
+//! sky cubemap lighting.
+//!
+//! Outdoor architecture, water and weathered stone read their form from the sky
+//! dome above them: Rayleigh blue zenith light cools upward-facing slate, warm
+//! optical air-mass reddening at low solar elevations turns limestone and river
+//! mist golden, and storm clouds diffuse harsh shadows while darkening water
+//! reflections.
+//!
+//! This module unifies all four outdoor lighting channels around one declarative
+//! [`AshlarAtmosphere`] resource and [`AtmospherePlugin`]:
+//! - **Real-time WGSL Sky Dome** ([`AshlarSkyDome`] + [`AshlarSkyMaterial`]):
+//!   rendered directly onto the reversed-Z far plane (`clip.z = 0.0`,
+//!   `depth_write_enabled = false`, no prepass or shadow-pass pollution) with
+//!   Rayleigh + Henyey-Greenstein Mie scattering, limb-darkened solar/lunar
+//!   discs, a Planck-tinted nocturnal starfield, and wind-drifted clouds that
+//!   thicken automatically with [`AshlarWetness`].
+//! - **Key & Sky-Fill Directional Lights** ([`AtmosphereKeyLight`],
+//!   [`AtmosphereFillLight`]): synchronized solar/lunar direction, Kasten-Young
+//!   optical air-mass colour shift, and storm-cloud direct attenuation.
+//! - **Dynamic HDR IBL Cubemap** ([`sky_environment_cubemap_from`]): 64×64×6
+//!   `Rgba16Float` cubemap regenerated only when quantized atmospheric state
+//!   changes, keeping water, puddle and metallic GGX reflections matched to the
+//!   live sky dome.
+//! - **Horizon-Matched Valley Mist** ([`AtmosphereCamera`] + [`DistanceFog`]):
+//!   exponential-squared aerial perspective (`FogFalloff::ExponentialSquared`)
+//!   preserving foreground micro-detail while melting distant terrain chunks
+//!   seamlessly into the directional solar/lunar horizon glow.
+
+use bevy::{
+    asset::{Assets, RenderAssetUsages, uuid::Uuid},
+    camera::visibility::NoFrustumCulling,
+    light::{DirectionalLight, GeneratedEnvironmentMapLight, NotShadowCaster, NotShadowReceiver},
+    mesh::{Mesh, Mesh3d, MeshVertexBufferLayoutRef},
+    pbr::{
+        DistanceFog, FogFalloff, Material, MaterialPipeline, MaterialPipelineKey, MaterialPlugin,
+        MeshMaterial3d,
+    },
+    prelude::*,
+    render::render_resource::{
+        AsBindGroup, CompareFunction, Extent3d, RenderPipelineDescriptor, ShaderType,
+        SpecializedMeshPipelineError, TextureDimension, TextureFormat, TextureViewDescriptor,
+        TextureViewDimension,
+    },
+    shader::{Shader, ShaderRef},
+};
+
+use crate::anti_tiling::{AshlarWetness, AshlarWind};
+
+/// Edge resolution of each cubemap face, in texels.
+const CUBEMAP_SIDE: u32 = 64;
+
+/// Default daytime environment intensity, in lux, before sky luminance.
+pub const DAY_ENVIRONMENT_INTENSITY: f32 = 1_750.0;
+
+/// Default nighttime environment intensity, in lux, before sky luminance.
+pub const NIGHT_ENVIRONMENT_INTENSITY: f32 = 150.0;
+
+/// Default hero sun azimuth (radians in XZ), aligned with `(-10, 18, -14)`.
+pub const DEFAULT_SUN_AZIMUTH: f32 = -2.191_045_8;
+
+/// Default hero sun elevation (radians above horizon, `~46.3°`), aligned with `(-10, 18, -14)`.
+pub const DEFAULT_SUN_ELEVATION: f32 = 0.808_005_3;
+
+/// Fixed UUID under which `sky.wgsl` is registered.
+const SKY_SHADER_UUID: Uuid = Uuid::from_u128(0x7d4c_91e2_38a5_4b16_8f20_5c9e_1a74_63b8);
+
+/// Weak handle to the embedded `sky.wgsl` shader.
+#[must_use]
+pub fn sky_shader_handle() -> Handle<Shader> {
+    Handle::Uuid(SKY_SHADER_UUID, std::marker::PhantomData)
+}
+
+/// Embedded WGSL source for [`AshlarSkyMaterial`].
+pub const SKY_WGSL: &str = include_str!("sky.wgsl");
+
+/// Scene-wide atmosphere, solar/lunar position, cloud cover and valley mist.
+#[derive(Resource, Clone, Copy, Debug, PartialEq)]
+pub struct AshlarAtmosphere {
+    /// Solar azimuth angle in the horizontal XZ plane, in radians.
+    pub sun_azimuth: f32,
+    /// Solar elevation angle above the horizon, in radians (`< -0.035` enters night).
+    pub sun_elevation: f32,
+    /// Baseline cloud deck coverage in `[0.0, 1.0]` (automatically thickened by [`AshlarWetness`]).
+    pub cloud_coverage: f32,
+    /// Horizon Rayleigh/Mie turbidity and golden-hour glow width in `[0.0, 1.0]`.
+    pub haze: f32,
+    /// Exponential-squared valley mist density (`1 / metres`, typically `0.0..=0.015`).
+    pub mist_density: f32,
+    /// Nocturnal starfield brightness multiplier (`0.0` disables stars).
+    pub star_intensity: f32,
+}
+
+impl Default for AshlarAtmosphere {
+    fn default() -> Self {
+        Self::day()
+    }
+}
+
+impl AshlarAtmosphere {
+    /// Clear hero midday sun (`~46.3°` elevation along `(-10, 18, -14)`), crisp
+    /// Rayleigh cobalt sky, fair-weather cumulus wisps, and light aerial perspective.
+    #[must_use]
+    pub const fn day() -> Self {
+        Self {
+            sun_azimuth: DEFAULT_SUN_AZIMUTH,
+            sun_elevation: DEFAULT_SUN_ELEVATION,
+            cloud_coverage: 0.22,
+            haze: 0.24,
+            mist_density: 0.0018,
+            star_intensity: 1.0,
+        }
+    }
+
+    /// Low-angle (`~8.0°`) sunset golden hour: warm optical air-mass reddening,
+    /// coral-gold horizon glow, backlit clouds, and warm valley mist.
+    #[must_use]
+    pub const fn golden_hour_sunset() -> Self {
+        Self {
+            sun_azimuth: -2.42,
+            sun_elevation: 0.140,
+            cloud_coverage: 0.30,
+            haze: 0.56,
+            mist_density: 0.0038,
+            star_intensity: 1.0,
+        }
+    }
+
+    /// Crisp rose-amber morning golden hour (`~10.5°` sun from the east-southeast)
+    /// with cool river-valley mist.
+    #[must_use]
+    pub const fn golden_hour_morning() -> Self {
+        Self {
+            sun_azimuth: 0.72,
+            sun_elevation: 0.183,
+            cloud_coverage: 0.24,
+            haze: 0.46,
+            mist_density: 0.0044,
+            star_intensity: 1.0,
+        }
+    }
+
+    /// Moody overcast storm sky with diffused directional sunlight and misty air.
+    #[must_use]
+    pub const fn overcast_storm() -> Self {
+        Self {
+            sun_azimuth: DEFAULT_SUN_AZIMUTH,
+            sun_elevation: 0.58,
+            cloud_coverage: 0.88,
+            haze: 0.65,
+            mist_density: 0.0046,
+            star_intensity: 0.0,
+        }
+    }
+
+    /// Deep nocturnal indigo sky, crisp silver moon, twinkling Planck-tinted
+    /// starfield, and cool moonlight fill.
+    #[must_use]
+    pub const fn night() -> Self {
+        Self {
+            // Sun well below horizon; moon rises along the hero (-10, 18, -14) key vector.
+            sun_azimuth: DEFAULT_SUN_AZIMUTH,
+            sun_elevation: -0.808_005_3,
+            cloud_coverage: 0.14,
+            haze: 0.20,
+            mist_density: 0.0020,
+            star_intensity: 1.0,
+        }
+    }
+
+    /// Override solar elevation in degrees (`-85.0..=85.0`).
+    #[must_use]
+    pub fn with_elevation_deg(mut self, degrees: f32) -> Self {
+        self.sun_elevation = degrees.clamp(-85.0, 85.0).to_radians();
+        self
+    }
+
+    /// Override solar azimuth in degrees.
+    #[must_use]
+    pub fn with_azimuth_deg(mut self, degrees: f32) -> Self {
+        self.sun_azimuth = degrees.to_radians();
+        self
+    }
+
+    /// Override valley mist intensity using a normalized `[0.0, 1.0]` artistic dial.
+    #[must_use]
+    pub fn with_mist(mut self, mist: f32) -> Self {
+        let t = mist.clamp(0.0, 1.0);
+        self.mist_density = t * t * 0.012 + t * 0.0025;
+        self
+    }
+
+    /// Whether the sun has dropped below civil twilight into moonlight (`sun_elevation < -2°`).
+    #[must_use]
+    pub fn is_night(&self) -> bool {
+        self.sun_elevation < -0.035
+    }
+
+    /// Unit world-space vector pointing *toward* the sun.
+    #[must_use]
+    pub fn sun_direction(&self) -> Vec3 {
+        let (sin_e, cos_e) = self.sun_elevation.sin_cos();
+        let (sin_a, cos_a) = self.sun_azimuth.sin_cos();
+        Vec3::new(cos_e * cos_a, sin_e, cos_e * sin_a).normalize_or_zero()
+    }
+
+    /// Unit world-space vector pointing *toward* the active key body (sun by day, moon by night).
+    #[must_use]
+    pub fn active_body_direction(&self) -> Vec3 {
+        if self.is_night() {
+            let elev = self.sun_elevation.abs().clamp(0.28, 1.25);
+            let (sin_e, cos_e) = elev.sin_cos();
+            let (sin_a, cos_a) = self.sun_azimuth.sin_cos();
+            Vec3::new(cos_e * cos_a, sin_e, cos_e * sin_a).normalize_or_zero()
+        } else {
+            let dir = self.sun_direction();
+            Vec3::new(dir.x, dir.y.max(0.02), dir.z).normalize_or_zero()
+        }
+    }
+
+    /// Effective cloud deck coverage `[0.0, 1.0]` combining baseline clouds with [`AshlarWetness`].
+    #[must_use]
+    pub fn effective_overcast(&self, wetness: Option<AshlarWetness>) -> f32 {
+        let weather_clouds = wetness.map_or(0.0, |w| {
+            (w.wetness * 0.68 + w.rain_intensity * 0.28).clamp(0.0, 0.95)
+        });
+        self.cloud_coverage.max(weather_clouds).clamp(0.0, 1.0)
+    }
+
+    /// Effective exponential-squared fog density (`1 / metres`), thickened slightly during rain.
+    #[must_use]
+    pub fn effective_mist_density(&self, wetness: Option<AshlarWetness>) -> f32 {
+        let rain_boost = wetness.map_or(0.0, |w| w.rain_intensity * 0.0022 + w.wetness * 0.0008);
+        (self.mist_density.max(0.0) + rain_boost).clamp(0.0, 0.025)
+    }
+}
+
+/// Precomputed linear HDR sky palette derived from [`AshlarAtmosphere`], shared
+/// between CPU cubemap generation, [`DistanceFog`] matching, and [`AshlarSkyUniform`].
+#[derive(Clone, Copy, Debug)]
+struct SkyPalette {
+    sun_dir: Vec3,
+    body_dir: Vec3,
+    zenith: Vec3,
+    horizon: Vec3,
+    solar_glow: Vec3,
+    body_tint: Vec3,
+    overcast: f32,
+    haze: f32,
+    golden_t: f32,
+    night_t: f32,
+    key_lux: f32,
+    key_srgb: [f32; 3],
+    fill_lux: f32,
+    fill_srgb: [f32; 3],
+    ibl_lux: f32,
+}
+
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+impl SkyPalette {
+    fn evaluate(atmo: &AshlarAtmosphere, wetness: Option<AshlarWetness>) -> Self {
+        let sun_dir = atmo.sun_direction();
+        let body_dir = atmo.active_body_direction();
+        let overcast = atmo.effective_overcast(wetness);
+        let haze = atmo.haze.clamp(0.0, 1.0);
+        let sin_h = sun_dir.y;
+
+        let day_t = smoothstep(-0.09, 0.06, sin_h);
+        let night_t = 1.0 - day_t;
+        let golden_t = smoothstep(0.44, 0.07, sin_h) * smoothstep(-0.08, 0.01, sin_h);
+
+        // Kasten-Young inspired optical air-mass selective Rayleigh transmittance.
+        let clamped_sin = sin_h.max(0.025);
+        let air_mass = (1.0 / (clamped_sin + 0.15 * (clamped_sin * 57.3 + 3.885).powf(-1.253)))
+            .clamp(1.0, 12.5);
+        let excess_mass = (air_mass - 1.35).max(0.0);
+        let sun_transmittance = Vec3::new(
+            (-excess_mass * 0.032).exp(),
+            (-excess_mass * 0.115).exp(),
+            (-excess_mass * 0.285).exp(),
+        );
+
+        let clear_day_zenith =
+            Vec3::new(0.095, 0.255, 0.70).lerp(Vec3::new(0.052, 0.125, 0.36), golden_t * 0.82);
+        let storm_day_zenith = Vec3::new(0.155, 0.180, 0.218)
+            * Vec3::ONE.lerp(Vec3::new(0.95, 0.76, 0.68), golden_t * 0.55);
+        let day_zenith = clear_day_zenith.lerp(storm_day_zenith, overcast);
+        let night_zenith =
+            Vec3::new(0.009, 0.015, 0.038).lerp(Vec3::new(0.018, 0.024, 0.042), overcast);
+        let zenith = night_zenith.lerp(day_zenith, day_t);
+
+        let clear_day_horizon =
+            Vec3::new(0.46, 0.61, 0.82).lerp(Vec3::new(0.32, 0.24, 0.35), golden_t * 0.85);
+        let storm_day_horizon = Vec3::new(0.23, 0.26, 0.30)
+            * Vec3::ONE.lerp(Vec3::new(1.05, 0.78, 0.64), golden_t * 0.60);
+        let day_horizon = clear_day_horizon.lerp(storm_day_horizon, overcast);
+        let night_horizon =
+            Vec3::new(0.026, 0.038, 0.072).lerp(Vec3::new(0.022, 0.028, 0.046), overcast);
+        let horizon = night_horizon.lerp(day_horizon, day_t);
+
+        let clear_solar_glow =
+            Vec3::new(0.62, 0.72, 0.88).lerp(Vec3::new(1.24, 0.54, 0.20), golden_t);
+        let day_solar_glow = clear_solar_glow.lerp(storm_day_horizon * 1.18, overcast * 0.82);
+        let night_solar_glow = Vec3::new(0.042, 0.058, 0.105).lerp(night_horizon, overcast * 0.75);
+        let solar_glow = night_solar_glow.lerp(day_solar_glow, day_t);
+
+        let sun_body_tint = sun_transmittance * Vec3::new(1.12, 1.05, 0.96);
+        let moon_body_tint = Vec3::new(0.55, 0.68, 0.98);
+        let body_tint = moon_body_tint.lerp(sun_body_tint, day_t);
+
+        // Synchronized directional key & diffuse sky fill lights.
+        let sun_elev_gain = smoothstep(-0.02, 0.38, sin_h);
+        let cloud_key_atten = 1.0 - overcast * 0.66;
+        let day_key_lux = (3_200.0 + 10_800.0 * sun_elev_gain) * cloud_key_atten;
+        let key_lux = 600.0 * night_t + day_key_lux * day_t;
+
+        let day_key_srgb = [
+            1.0,
+            (0.68 + 0.32 * sun_transmittance.y).clamp(0.55, 1.0),
+            (0.42 + 0.58 * sun_transmittance.z).clamp(0.32, 1.0),
+        ];
+        let moon_key_srgb = [0.62, 0.72, 1.0];
+        let key_srgb = [
+            moon_key_srgb[0] * night_t + day_key_srgb[0] * day_t,
+            moon_key_srgb[1] * night_t + day_key_srgb[1] * day_t,
+            moon_key_srgb[2] * night_t + day_key_srgb[2] * day_t,
+        ];
+
+        let day_fill_lux = 2_500.0 * (0.55 + 0.45 * sun_elev_gain) * (1.0 + overcast * 0.32);
+        let fill_lux = (600.0 * 0.12) * night_t + day_fill_lux * day_t;
+        let day_fill_srgb = if golden_t > 0.01 {
+            [
+                0.65 + 0.14 * golden_t,
+                0.78 - 0.12 * golden_t,
+                1.0 - 0.10 * golden_t,
+            ]
+        } else {
+            [0.65, 0.78, 1.0]
+        };
+        let night_fill_srgb = [0.40, 0.45, 0.75];
+        let fill_srgb = [
+            night_fill_srgb[0] * night_t + day_fill_srgb[0] * day_t,
+            night_fill_srgb[1] * night_t + day_fill_srgb[1] * day_t,
+            night_fill_srgb[2] * night_t + day_fill_srgb[2] * day_t,
+        ];
+
+        let day_ibl =
+            DAY_ENVIRONMENT_INTENSITY * (0.58 + 0.42 * sun_elev_gain) * (1.0 - overcast * 0.22);
+        let ibl_lux = NIGHT_ENVIRONMENT_INTENSITY * night_t + day_ibl * day_t;
+
+        Self {
+            sun_dir,
+            body_dir,
+            zenith,
+            horizon,
+            solar_glow,
+            body_tint,
+            overcast,
+            haze,
+            golden_t,
+            night_t,
+            key_lux,
+            key_srgb,
+            fill_lux,
+            fill_srgb,
+            ibl_lux,
+        }
+    }
+
+    /// Evaluate linear HDR sky/ground cubemap radiance along unit direction `dir`
+    /// so GGX water, puddle and metallic reflections match `sky.wgsl`.
+    fn cubemap_radiance(&self, dir: Vec3) -> [f32; 3] {
+        let dir_xz = Vec2::new(dir.x, dir.z);
+        let sun_xz = Vec2::new(self.sun_dir.x, self.sun_dir.z);
+        let sun_azim = if dir_xz.length_squared() > 1e-8 && sun_xz.length_squared() > 1e-8 {
+            (dir_xz.normalize().dot(sun_xz.normalize()) * 0.5 + 0.5).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let azim_lobe = sun_azim.powf(2.8 - 1.2 * self.haze);
+        let horizon_rgb = self.horizon.lerp(self.solar_glow, azim_lobe);
+
+        if dir.y >= 0.0 {
+            let horizon_exp = 3.5 - 1.5 * (self.haze + self.overcast * 0.35).clamp(0.0, 1.0);
+            let horizon_band = (1.0 - dir.y.clamp(0.0, 1.0)).powf(horizon_exp);
+            // Cubemap brightness is scaled by ~1.9 so `DAY_ENVIRONMENT_INTENSITY` (1750 lux)
+            // matches the existing PBR irradiance energy calibration across all scenes.
+            let mut sky = self.zenith.lerp(horizon_rgb, horizon_band) * 1.85;
+            let cos_body = dir.dot(self.body_dir).max(0.0);
+            let clear = 1.0 - self.overcast * 0.88;
+            let aureole =
+                self.body_tint * cos_body.powi(12) * (0.42 + 0.35 * self.golden_t) * clear;
+            let disc_power = if self.night_t > 0.65 { 0.85 } else { 4.8 };
+            let disc = self.body_tint * cos_body.powi(96) * disc_power * clear;
+            sky += aureole + disc;
+            sky.to_array()
+        } else {
+            let nadir_t = (-dir.y).clamp(0.0, 1.0).sqrt();
+            let bounce_top = horizon_rgb * 0.95;
+            let earth_bounce = if self.night_t > 0.5 {
+                Vec3::new(0.025, 0.030, 0.045)
+            } else {
+                Vec3::new(0.19, 0.18, 0.165)
+                    * Vec3::ONE.lerp(Vec3::new(1.05, 0.82, 0.62), self.golden_t * 0.65)
+                    * (1.0 - self.overcast * 0.38)
+            };
+            bounce_top.lerp(earth_bounce, nadir_t).to_array()
+        }
+    }
+}
+
+/// GPU uniform block bound onto [`AshlarSkyMaterial`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType)]
+pub struct AshlarSkyUniform {
+    /// `xyz` = unit sun direction, `w` = solar elevation in radians.
+    pub sun_dir: Vec4,
+    /// `xyz` = active directional light body (sun or moon), `w` = effective overcast `[0..1]`.
+    pub body_dir: Vec4,
+    /// `xyz` = linear HDR zenith colour, `w` = haze `[0..1]`.
+    pub zenith: Vec4,
+    /// `xyz` = linear HDR anti-solar horizon colour, `w` = golden-hour weight `[0..1]`.
+    pub horizon: Vec4,
+    /// `xyz` = linear HDR solar-azimuth horizon glow, `w` = night weight `[0..1]`.
+    pub solar_glow: Vec4,
+    /// `xyz` = solar/lunar disc & Mie tint, `w` = star intensity.
+    pub body_tint: Vec4,
+    /// `xy` = wind-scrolled cloud UV offset, `z` = elapsed time (s), `w` = baseline cloud coverage.
+    pub clouds: Vec4,
+}
+
+impl AshlarSkyUniform {
+    fn from_atmosphere(
+        atmo: &AshlarAtmosphere,
+        palette: &SkyPalette,
+        cloud_offset: Vec2,
+        time_s: f32,
+    ) -> Self {
+        Self {
+            sun_dir: palette.sun_dir.extend(atmo.sun_elevation),
+            body_dir: palette.body_dir.extend(palette.overcast),
+            zenith: palette.zenith.extend(palette.haze),
+            horizon: palette.horizon.extend(palette.golden_t),
+            solar_glow: palette.solar_glow.extend(palette.night_t),
+            body_tint: palette.body_tint.extend(atmo.star_intensity.max(0.0)),
+            clouds: Vec4::new(
+                cloud_offset.x,
+                cloud_offset.y,
+                time_s,
+                atmo.cloud_coverage.clamp(0.0, 1.0),
+            ),
+        }
+    }
+}
+
+/// Unlit reversed-Z far-plane procedural sky material backed by `sky.wgsl`.
+#[derive(Asset, AsBindGroup, Clone, Debug, Default, TypePath)]
+pub struct AshlarSkyMaterial {
+    /// Atmospheric scattering, solar/lunar disc, starfield, and cloud state.
+    #[uniform(0)]
+    pub uniform: AshlarSkyUniform,
+}
+
+impl AshlarSkyMaterial {
+    /// Build a sky material initialized directly from `atmosphere` (so Frame 0
+    /// draws the exact sky even before `Update` runs).
+    #[must_use]
+    pub fn from_atmosphere(atmosphere: &AshlarAtmosphere) -> Self {
+        let palette = SkyPalette::evaluate(atmosphere, None);
+        Self {
+            uniform: AshlarSkyUniform::from_atmosphere(atmosphere, &palette, Vec2::ZERO, 0.0),
+        }
+    }
+}
+
+impl Material for AshlarSkyMaterial {
+    fn vertex_shader() -> ShaderRef {
+        sky_shader_handle().into()
+    }
+
+    fn fragment_shader() -> ShaderRef {
+        sky_shader_handle().into()
+    }
+
+    fn alpha_mode(&self) -> AlphaMode {
+        AlphaMode::Opaque
+    }
+
+    fn enable_prepass() -> bool {
+        // Never write into the depth or normal prepass so `WaterProfile`
+        // `prepass_depth` and `ScreenSpaceAmbientOcclusion` see infinite sky.
+        false
+    }
+
+    fn enable_shadows() -> bool {
+        false
+    }
+
+    fn specialize(
+        _pipeline: &MaterialPipeline,
+        descriptor: &mut RenderPipelineDescriptor,
+        _layout: &MeshVertexBufferLayoutRef,
+        _key: MaterialPipelineKey<Self>,
+    ) -> Result<(), SpecializedMeshPipelineError> {
+        descriptor.primitive.cull_mode = None;
+        if let Some(depth_stencil) = descriptor.depth_stencil.as_mut() {
+            depth_stencil.depth_write_enabled = Some(false);
+            depth_stencil.depth_compare = Some(CompareFunction::GreaterEqual);
+        }
+        Ok(())
+    }
+}
+
+/// Marker component placed on the procedural sky dome entity.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct AshlarSkyDome;
+
+/// Spawn-ready bundle for an [`AshlarSkyDome`] rendered at the infinite horizon.
+#[must_use]
+pub fn sky_dome_bundle(
+    meshes: &mut Assets<Mesh>,
+    sky_materials: &mut Assets<AshlarSkyMaterial>,
+    atmosphere: &AshlarAtmosphere,
+) -> impl Bundle {
+    let sphere = meshes.add(Sphere::new(500.0).mesh().uv(48, 24));
+    let mat = sky_materials.add(AshlarSkyMaterial::from_atmosphere(atmosphere));
+    (
+        Name::new("ashlar:sky_dome"),
+        AshlarSkyDome,
+        Mesh3d(sphere),
+        MeshMaterial3d(mat),
+        Transform::default(),
+        NoFrustumCulling,
+        NotShadowCaster,
+        NotShadowReceiver,
+    )
+}
+
+/// Marker on the primary sun/moon [`DirectionalLight`] driven by [`AtmospherePlugin`].
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct AtmosphereKeyLight {
+    /// Optional explicit lux override (e.g. CLI `--key`); `None` uses physical solar/lunar curve.
+    pub fixed_illuminance: Option<f32>,
+}
+
+/// Marker on the opposing sky-bounce [`DirectionalLight`] driven by [`AtmospherePlugin`].
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct AtmosphereFillLight {
+    /// Optional explicit lux override; `None` tracks diffuse sky irradiance & storm cover.
+    pub fixed_illuminance: Option<f32>,
+}
+
+/// Marker on a `Camera3d` whose [`DistanceFog`] and [`GeneratedEnvironmentMapLight`]
+/// follow [`AshlarAtmosphere`].
+#[derive(Component, Clone, Copy, Debug)]
+pub struct AtmosphereCamera {
+    /// Optional explicit IBL intensity override in lux (e.g. CLI `--ambient`); `None` uses atmosphere curve.
+    pub fixed_ibl_intensity: Option<f32>,
+    /// Update [`DistanceFog`] on this camera to match the horizon haze and mist density.
+    pub sync_fog: bool,
+}
+
+impl Default for AtmosphereCamera {
+    fn default() -> Self {
+        Self {
+            fixed_ibl_intensity: None,
+            sync_fog: true,
+        }
+    }
+}
+
+/// Build a horizon-matched [`DistanceFog`] component directly from `atmosphere`.
+#[must_use]
+pub fn atmosphere_distance_fog(
+    atmosphere: &AshlarAtmosphere,
+    wetness: Option<AshlarWetness>,
+) -> DistanceFog {
+    let palette = SkyPalette::evaluate(atmosphere, wetness);
+    let density = atmosphere.effective_mist_density(wetness);
+    let base_fog = palette.horizon.lerp(palette.solar_glow, 0.25);
+    let inscatter = (palette.solar_glow - base_fog).max(Vec3::ZERO)
+        * (1.0 - palette.overcast * 0.75)
+        * (1.0 - palette.night_t * 0.65);
+    DistanceFog {
+        color: Color::linear_rgb(base_fog.x, base_fog.y, base_fog.z),
+        directional_light_color: Color::linear_rgb(inscatter.x, inscatter.y, inscatter.z),
+        directional_light_exponent: 12.0,
+        falloff: FogFalloff::ExponentialSquared { density },
+    }
+}
+
+/// Internal quantized state so the 64×64×6 HDR cubemap is only regenerated when
+/// solar angles or overcast actually move, plus continuous cloud wind phase.
+#[derive(Resource, Default)]
+struct AtmosphereSyncState {
+    last_cubemap_key: Option<(i32, i32, i32, i32)>,
+    cloud_offset: Vec2,
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "bounded atmosphere parameters quantized into integer cache keys"
+)]
+fn cubemap_cache_key(atmo: &AshlarAtmosphere, overcast: f32) -> (i32, i32, i32, i32) {
+    (
+        (atmo.sun_azimuth * 60.0).round() as i32,
+        (atmo.sun_elevation * 90.0).round() as i32,
+        (overcast * 50.0).round() as i32,
+        (atmo.haze * 50.0).round() as i32,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "synchronizes sky dome material, directional lights, camera fog, and quantized IBL cubemap"
+)]
+fn sync_atmosphere(
+    atmosphere: Option<Res<AshlarAtmosphere>>,
+    wetness: Option<Res<AshlarWetness>>,
+    wind: Option<Res<AshlarWind>>,
+    time: Option<Res<Time>>,
+    mut state: ResMut<AtmosphereSyncState>,
+    sky_domes: Query<&MeshMaterial3d<AshlarSkyMaterial>, With<AshlarSkyDome>>,
+    mut sky_materials: Option<ResMut<Assets<AshlarSkyMaterial>>>,
+    mut images: Option<ResMut<Assets<Image>>>,
+    mut key_lights: Query<
+        (&AtmosphereKeyLight, &mut DirectionalLight, &mut Transform),
+        Without<AtmosphereFillLight>,
+    >,
+    mut fill_lights: Query<
+        (&AtmosphereFillLight, &mut DirectionalLight, &mut Transform),
+        Without<AtmosphereKeyLight>,
+    >,
+    mut cameras: Query<(
+        &AtmosphereCamera,
+        Option<&mut DistanceFog>,
+        Option<&mut GeneratedEnvironmentMapLight>,
+    )>,
+) {
+    let Some(atmo) = atmosphere else {
+        return;
+    };
+    let wet = wetness.map(|w| *w);
+    let palette = SkyPalette::evaluate(&atmo, wet);
+
+    let (dt, elapsed) = time.map_or((0.0, 0.0), |t| (t.delta_secs(), t.elapsed_secs()));
+    if dt > 0.0 {
+        let (wind_dir, wind_speed) = wind.map_or((Vec2::new(0.85, 0.52), 0.0), |w| {
+            let d = w.direction.normalize_or_zero();
+            let dir = if d.length_squared() > 1e-4 {
+                d
+            } else {
+                Vec2::new(0.85, 0.52)
+            };
+            (dir, w.strength.max(0.0))
+        });
+        // Calm scenes with zero wind stay deterministic for screenshots; active wind drifts clouds.
+        if wind_speed > 1e-5 {
+            let drift_rate = 0.008 + wind_speed * 0.45;
+            state.cloud_offset += wind_dir * (dt * drift_rate);
+        }
+    }
+
+    if let Some(mats) = sky_materials.as_deref_mut() {
+        let uniform =
+            AshlarSkyUniform::from_atmosphere(&atmo, &palette, state.cloud_offset, elapsed);
+        for mat_handle in &sky_domes {
+            if let Some(mut mat) = mats.get_mut(&mat_handle.0)
+                && mat.uniform != uniform
+            {
+                mat.uniform = uniform;
+            }
+        }
+    }
+
+    let body_pos = palette.body_dir * 24.0;
+    for (cfg, mut light, mut tf) in &mut key_lights {
+        light.illuminance = cfg.fixed_illuminance.unwrap_or(palette.key_lux);
+        light.color = Color::srgb(
+            palette.key_srgb[0],
+            palette.key_srgb[1],
+            palette.key_srgb[2],
+        );
+        if body_pos.length_squared() > 1e-4 {
+            *tf = Transform::from_translation(body_pos).looking_at(Vec3::ZERO, Vec3::Y);
+        }
+    }
+
+    let fill_dir = Vec3::new(-palette.body_dir.x, 0.42, -palette.body_dir.z).normalize_or_zero();
+    for (cfg, mut light, mut tf) in &mut fill_lights {
+        light.illuminance = cfg.fixed_illuminance.unwrap_or(palette.fill_lux);
+        light.color = Color::srgb(
+            palette.fill_srgb[0],
+            palette.fill_srgb[1],
+            palette.fill_srgb[2],
+        );
+        if fill_dir.length_squared() > 1e-4 {
+            *tf = Transform::from_translation(fill_dir * 16.0).looking_at(Vec3::ZERO, Vec3::Y);
+        }
+    }
+
+    let cache_key = cubemap_cache_key(&atmo, palette.overcast);
+    let cubemap_dirty = state.last_cubemap_key != Some(cache_key);
+    let mut new_cubemap: Option<Handle<Image>> = None;
+    if cubemap_dirty
+        && cameras.iter().any(|(_, _, env)| env.is_some())
+        && let Some(imgs) = images.as_deref_mut()
+    {
+        new_cubemap = Some(imgs.add(cubemap_from_palette(&palette)));
+        state.last_cubemap_key = Some(cache_key);
+    }
+
+    let target_fog = atmosphere_distance_fog(&atmo, wet);
+    for (cam_cfg, fog_opt, env_opt) in &mut cameras {
+        if cam_cfg.sync_fog
+            && let Some(mut fog) = fog_opt
+        {
+            *fog = target_fog.clone();
+        }
+        if let Some(mut env) = env_opt {
+            env.intensity = cam_cfg.fixed_ibl_intensity.unwrap_or(palette.ibl_lux);
+            if let Some(ref handle) = new_cubemap {
+                env.environment_map = handle.clone();
+            }
+        }
+    }
+}
+
+/// Plugin registering [`AshlarSkyMaterial`], `sky.wgsl`, and real-time synchronization
+/// from [`AshlarAtmosphere`] + [`AshlarWetness`] + [`AshlarWind`] to sky domes,
+/// directional lights, [`DistanceFog`], and HDR [`GeneratedEnvironmentMapLight`] cubemaps.
+#[derive(Default)]
+pub struct AtmospherePlugin;
+
+impl Plugin for AtmospherePlugin {
+    fn build(&self, app: &mut App) {
+        if !app.is_plugin_added::<MaterialPlugin<AshlarSkyMaterial>>() {
+            app.add_plugins(MaterialPlugin::<AshlarSkyMaterial>::default());
+        }
+        app.init_resource::<AtmosphereSyncState>()
+            .add_systems(Update, sync_atmosphere);
+    }
+
+    fn is_unique(&self) -> bool {
+        false
+    }
+
+    fn finish(&self, app: &mut App) {
+        let Some(mut shaders) = app.world_mut().get_resource_mut::<Assets<Shader>>() else {
+            return;
+        };
+        shaders
+            .insert(
+                sky_shader_handle().id(),
+                Shader::from_wgsl(SKY_WGSL, "ashlar/sky.wgsl"),
+            )
+            .unwrap_or_else(|error| panic!("registering ashlar sky shader: {error}"));
+    }
+}
+
+/// Convert a finite non-negative `f32` radiance sample into IEEE-754 binary16
+/// bits, clamping to `[0.0, 65504.0]`.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "bounded IEEE-754 binary32 to binary16 bit packing"
+)]
+fn f32_to_f16_bits(value: f32) -> u16 {
+    if !value.is_finite() || value <= 0.0 {
+        return 0;
+    }
+    let clamped = value.min(65_504.0);
+    let bits = clamped.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff).cast_signed() - 127 + 15;
+    let mantissa = bits & 0x007f_ffff;
+    if exp <= 0 {
+        if exp < -10 {
+            return sign;
+        }
+        let shifted = (mantissa | 0x0080_0000) >> (1 - exp + 13);
+        return sign | (shifted as u16);
+    }
+    if exp >= 31 {
+        return sign | 0x7bff;
+    }
+    let rounded = mantissa + 0x0000_1000;
+    if (rounded & 0x0080_0000) != 0 {
+        let next_exp = exp + 1;
+        if next_exp >= 31 {
+            return sign | 0x7bff;
+        }
+        return sign | ((next_exp as u16) << 10);
+    }
+    sign | ((exp as u16) << 10) | ((rounded >> 13) as u16)
+}
+
+/// Outward world-space direction for cubemap `face` (`+X, -X, +Y, -Y, +Z, -Z`)
+/// at normalized face coordinates `(u, v)` in `[-1, 1]`.
+fn cube_direction(face: u32, u: f32, v: f32) -> Vec3 {
+    let raw = match face {
+        0 => Vec3::new(1.0, -v, -u),
+        1 => Vec3::new(-1.0, -v, u),
+        2 => Vec3::new(u, 1.0, v),
+        3 => Vec3::new(u, -1.0, -v),
+        4 => Vec3::new(u, -v, 1.0),
+        _ => Vec3::new(-u, -v, -1.0),
+    };
+    raw.normalize_or_zero()
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "64-texel cubemap coordinates fit exactly in f32"
+)]
+fn cubemap_from_palette(palette: &SkyPalette) -> Image {
+    let texels = (CUBEMAP_SIDE * CUBEMAP_SIDE * 6) as usize;
+    let mut data = Vec::with_capacity(texels * 8);
+    let inv_side = 1.0 / (CUBEMAP_SIDE as f32);
+    for face in 0..6 {
+        for row in 0..CUBEMAP_SIDE {
+            let v_coord = ((row as f32) + 0.5) * inv_side * 2.0 - 1.0;
+            for col in 0..CUBEMAP_SIDE {
+                let u_coord = ((col as f32) + 0.5) * inv_side * 2.0 - 1.0;
+                let dir = cube_direction(face, u_coord, v_coord);
+                let [red, green, blue] = palette.cubemap_radiance(dir);
+                for channel in [red, green, blue, 1.0] {
+                    data.extend_from_slice(&f32_to_f16_bits(channel).to_le_bytes());
+                }
+            }
+        }
+    }
+    let mut image = Image::new(
+        Extent3d {
+            width: CUBEMAP_SIDE,
+            height: CUBEMAP_SIDE,
+            depth_or_array_layers: 6,
+        },
+        TextureDimension::D2,
+        data,
+        TextureFormat::Rgba16Float,
+        RenderAssetUsages::default(),
+    );
+    image.texture_view_descriptor = Some(TextureViewDescriptor {
+        dimension: Some(TextureViewDimension::Cube),
+        ..Default::default()
+    });
+    image
+}
+
+/// Build a six-face HDR (`Rgba16Float`) cubemap [`Image`] directly from an
+/// [`AshlarAtmosphere`] configuration (optionally modulated by [`AshlarWetness`]).
+#[must_use]
+pub fn sky_environment_cubemap_from(
+    atmosphere: &AshlarAtmosphere,
+    wetness: Option<AshlarWetness>,
+) -> Image {
+    let palette = SkyPalette::evaluate(atmosphere, wetness);
+    cubemap_from_palette(&palette)
+}
+
+/// Build a six-face HDR (`Rgba16Float`) cubemap [`Image`] of an outdoor sky,
+/// horizon haze and ground bounce for daytime (`night == false`) or moonlight
+/// (`night == true`).
+#[must_use]
+pub fn sky_environment_cubemap(night: bool) -> Image {
+    let atmo = if night {
+        AshlarAtmosphere::night()
+    } else {
+        AshlarAtmosphere::day()
+    };
+    sky_environment_cubemap_from(&atmo, None)
+}
+
+/// Upload [`sky_environment_cubemap_from`] into `images` and return a camera-ready
+/// [`GeneratedEnvironmentMapLight`].
+#[must_use]
+pub fn sky_environment_light_from(
+    images: &mut Assets<Image>,
+    atmosphere: &AshlarAtmosphere,
+    wetness: Option<AshlarWetness>,
+    intensity_override: Option<f32>,
+) -> GeneratedEnvironmentMapLight {
+    let palette = SkyPalette::evaluate(atmosphere, wetness);
+    GeneratedEnvironmentMapLight {
+        environment_map: images.add(cubemap_from_palette(&palette)),
+        intensity: intensity_override.unwrap_or(palette.ibl_lux),
+        ..Default::default()
+    }
+}
+
+/// Upload [`sky_environment_cubemap`] into `images` and return a camera-ready
+/// [`GeneratedEnvironmentMapLight`] at `intensity` lux.
+#[must_use]
+pub fn sky_environment_light(
+    images: &mut Assets<Image>,
+    night: bool,
+    intensity: f32,
+) -> GeneratedEnvironmentMapLight {
+    GeneratedEnvironmentMapLight {
+        environment_map: images.add(sky_environment_cubemap(night)),
+        intensity,
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cubemap_has_six_hdr_faces_and_cube_view_dimension() {
+        for night in [false, true] {
+            let image = sky_environment_cubemap(night);
+            assert_eq!(image.texture_descriptor.size.width, CUBEMAP_SIDE);
+            assert_eq!(image.texture_descriptor.size.height, CUBEMAP_SIDE);
+            assert_eq!(image.texture_descriptor.size.depth_or_array_layers, 6);
+            assert_eq!(image.texture_descriptor.format, TextureFormat::Rgba16Float);
+            assert_eq!(
+                image
+                    .texture_view_descriptor
+                    .and_then(|desc| desc.dimension),
+                Some(TextureViewDimension::Cube)
+            );
+            let bytes = image.data.as_ref().expect("cubemap bytes");
+            assert_eq!(bytes.len(), (CUBEMAP_SIDE * CUBEMAP_SIDE * 6 * 8) as usize);
+        }
+    }
+
+    #[test]
+    fn day_sun_direction_matches_hero_rig_and_sunset_reddens_horizon() {
+        let day = AshlarAtmosphere::day();
+        let expected = Vec3::new(-10.0, 18.0, -14.0).normalize();
+        assert!(
+            day.sun_direction().distance(expected) < 1e-4,
+            "day sun {:?} != hero {:?}",
+            day.sun_direction(),
+            expected
+        );
+
+        let day_pal = SkyPalette::evaluate(&day, None);
+        let sunset_pal = SkyPalette::evaluate(&AshlarAtmosphere::golden_hour_sunset(), None);
+        let night_pal = SkyPalette::evaluate(&AshlarAtmosphere::night(), None);
+
+        assert!(
+            day_pal.zenith.z > day_pal.zenith.x * 2.0,
+            "midday zenith must be Rayleigh blue: {:?}",
+            day_pal.zenith
+        );
+        assert!(
+            sunset_pal.solar_glow.x > sunset_pal.solar_glow.z * 2.0,
+            "sunset solar horizon must shift warm golden-amber: {:?}",
+            sunset_pal.solar_glow
+        );
+        assert!(
+            night_pal.key_lux < day_pal.key_lux * 0.1,
+            "night key lux ({}) must be much dimmer than day ({})",
+            night_pal.key_lux,
+            day_pal.key_lux
+        );
+
+        let storm_overcast = day.effective_overcast(Some(AshlarWetness::rainstorm()));
+        assert!(
+            storm_overcast > 0.80,
+            "rainstorm wetness must thicken effective overcast: {storm_overcast}"
+        );
+    }
+
+    #[test]
+    fn atmosphere_plugin_builds_headless_and_drives_lights_and_sky_uniform() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Shader>()
+            .init_asset::<Image>()
+            .init_asset::<Mesh>()
+            .init_asset::<StandardMaterial>()
+            .insert_resource(AshlarAtmosphere::golden_hour_sunset())
+            .add_plugins(AtmospherePlugin);
+        app.finish();
+        app.cleanup();
+
+        assert!(
+            app.world()
+                .resource::<Assets<Shader>>()
+                .contains(sky_shader_handle().id()),
+            "sky.wgsl must be registered under its UUID"
+        );
+
+        let (dome, key_entity, cam_entity) = {
+            let world = app.world_mut();
+            let atmo = *world.resource::<AshlarAtmosphere>();
+            let sphere = world
+                .resource_mut::<Assets<Mesh>>()
+                .add(Sphere::new(100.0).mesh().uv(16, 8));
+            let mat = world
+                .resource_mut::<Assets<AshlarSkyMaterial>>()
+                .add(AshlarSkyMaterial::from_atmosphere(&atmo));
+            let dome = world
+                .spawn((AshlarSkyDome, Mesh3d(sphere), MeshMaterial3d(mat.clone())))
+                .id();
+            let key_entity = world
+                .spawn((
+                    AtmosphereKeyLight::default(),
+                    DirectionalLight::default(),
+                    Transform::default(),
+                ))
+                .id();
+            let cam_entity = world
+                .spawn((
+                    AtmosphereCamera::default(),
+                    DistanceFog::default(),
+                    Transform::default(),
+                ))
+                .id();
+            (dome, key_entity, cam_entity)
+        };
+
+        app.update();
+
+        let light = app
+            .world()
+            .get::<DirectionalLight>(key_entity)
+            .expect("key directional light");
+        assert!(light.illuminance > 3_000.0 && light.illuminance < 11_000.0);
+
+        // Switch live to night and verify light + sky uniform follow.
+        *app.world_mut().resource_mut::<AshlarAtmosphere>() = AshlarAtmosphere::night();
+        app.update();
+
+        let night_light = app
+            .world()
+            .get::<DirectionalLight>(key_entity)
+            .expect("night directional light");
+        assert!((night_light.illuminance - 600.0).abs() < 1.0);
+        let mat_handle = app
+            .world()
+            .get::<MeshMaterial3d<AshlarSkyMaterial>>(dome)
+            .expect("sky dome material handle");
+        let sky_mat = app
+            .world()
+            .resource::<Assets<AshlarSkyMaterial>>()
+            .get(&mat_handle.0)
+            .expect("sky dome material asset");
+        assert!(sky_mat.uniform.solar_glow.w > 0.95);
+        assert!(app.world().get::<DistanceFog>(cam_entity).is_some());
+    }
+}

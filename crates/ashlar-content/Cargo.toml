@@ -21,6 +21,7 @@ bc = ["ashlar-material/bc", "ashlar-impostor/bc"]
 [dependencies]
 ashlar.workspace = true
 ashlar-manifold.workspace = true
+ashlar-world.workspace = true
 # The content step writes supercompressed KTX2, so it is where the encoder is.
 ashlar-material = { workspace = true, features = ["zstd"] }
 # `Content::write_impostor`: a prop's nearest level baked into an atlas.

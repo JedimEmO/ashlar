@@ -4,6 +4,10 @@ use std::f64::consts::{PI, TAU};
 use glam::{DQuat, DVec3};
 use serde::{Deserialize, Serialize};
 
+use crate::deform::Deformer;
+use crate::loft::{LoftStation, validate_loft};
+use crate::profile::Profile2D;
+use crate::spine::Spine3D;
 use crate::{ValidationError, name, require};
 
 /// The eight corners of an axis-aligned box, in no particular order.
@@ -104,6 +108,24 @@ impl Pose {
             "rotation must be a finite unit quaternion",
         )
     }
+
+    /// Deterministic 64-bit content hash for geometry caching and incremental
+    /// editor invalidation.
+    #[must_use]
+    pub fn content_hash(&self) -> u64 {
+        fnv1a_serialize(self)
+    }
+}
+
+fn fnv1a_serialize<T: Serialize>(value: &T) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    if let Ok(text) = ron::to_string(value) {
+        for &b in text.as_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h
 }
 
 /// One coordinate axis of a local frame. Right-handed and Y-up, as everywhere else.
@@ -198,6 +220,87 @@ pub struct Geometry {
     pub portal: Option<String>,
 }
 
+/// Planar chamfer or quarter-ellipse fillet along the bottom (`Y = 0`) and/or
+/// top (`Y = height` / `depth`) cap edges of a cylinder or extrusion.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[must_use]
+pub struct CapBevel {
+    /// Radial / inward horizontal inset in metres (`> 0.0`).
+    pub inset: f64,
+    /// Vertical height along the extrusion/cylinder axis in metres (`> 0.0`).
+    pub height: f64,
+    /// Subdivision count (`1` = planar chamfer; `>= 2` = quarter-ellipse fillet).
+    pub segments: u32,
+    /// Bevel the bottom (`Y = 0`) cap edge.
+    pub bottom: bool,
+    /// Bevel the top (`Y = height` / `depth`) cap edge.
+    pub top: bool,
+}
+
+impl CapBevel {
+    /// Symmetric `45°` planar chamfer on both bottom and top caps.
+    pub const fn chamfer(size: f64) -> Self {
+        Self {
+            inset: size,
+            height: size,
+            segments: 1,
+            bottom: true,
+            top: true,
+        }
+    }
+
+    /// Symmetric circular fillet of `radius` with `segments` subdivisions on both caps.
+    pub const fn fillet(radius: f64, segments: u32) -> Self {
+        Self {
+            inset: radius,
+            height: radius,
+            segments,
+            bottom: true,
+            top: true,
+        }
+    }
+
+    /// Asymmetric bevel `(inset, height)` with `segments` steps on both caps.
+    pub const fn custom(inset: f64, height: f64, segments: u32) -> Self {
+        Self {
+            inset,
+            height,
+            segments,
+            bottom: true,
+            top: true,
+        }
+    }
+
+    /// Bevel only the top cap (`Y = height` / `depth`), leaving `Y = 0` flush.
+    pub const fn top_only(mut self) -> Self {
+        self.bottom = false;
+        self.top = true;
+        self
+    }
+
+    /// Bevel only the bottom cap (`Y = 0`), leaving the top cap flush.
+    pub const fn bottom_only(mut self) -> Self {
+        self.bottom = true;
+        self.top = false;
+        self
+    }
+
+    /// Scale fillet subdivisions for a coarser LOD while keeping chamfers at `1`.
+    pub(crate) fn scaled_segments(mut self, segment_scale: f64) -> Self {
+        if self.segments > 1 && segment_scale < 1.0 {
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "bounded positive segment count scaled by <= 1.0"
+            )]
+            let s = (f64::from(self.segments) * segment_scale.max(0.0)).round() as u32;
+            self.segments = s.max(1).min(self.segments);
+        }
+        self
+    }
+}
+
 /// Initial solid vocabulary; independent of building function and visual style.
 ///
 /// Non-exhaustive: a backend matches on it and must reject the operations it
@@ -218,7 +321,7 @@ pub enum Shape {
         /// Inset along each face, strictly less than half the smallest extent.
         bevel: f64,
     },
-    /// Cylinder centred on the Y axis, from Y=0 to Y=height.
+    /// Cylinder centred on the Y axis, from Y=0 to Y=height, with optional cap bevels.
     Cylinder {
         /// Positive radius in metres.
         radius: f64,
@@ -226,20 +329,74 @@ pub enum Shape {
         height: f64,
         /// Circumference subdivision count, at least three.
         segments: u32,
+        /// Optional planar chamfer or rounded fillet on the bottom/top caps.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bevel: Option<CapBevel>,
     },
-    /// Simple polygon in X/Z, extruded from Y=0 to Y=depth.
+    /// Simple polygon (or semantic [`Profile2D`]) in X/Z, extruded from Y=0 to
+    /// Y=depth, with optional interior hole contours and cap bevels.
     Extrusion {
-        /// Unclosed boundary in either winding; no holes or self-intersections.
+        /// Unclosed outer boundary in either winding; empty when `shape_2d` is used.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         profile: Vec<[f64; 2]>,
+        /// Optional unclosed interior hole contours in X/Z, strictly inside
+        /// `profile` and disjoint from one another.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        holes: Vec<Vec<[f64; 2]>>,
+        /// Optional semantic 2D profile AST (arcs, Béziers, fillets, offsets, shells).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shape_2d: Option<Profile2D>,
         /// Positive extrusion distance in metres.
         depth: f64,
+        /// Optional planar chamfer or rounded fillet around bottom/top edges.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bevel: Option<CapBevel>,
+    },
+    /// A 2D `[x, y]` cross-section swept along a 3D polyline or [`Spine3D`]
+    /// with parallel-transported local frames, 3D mitered corners, optional
+    /// end-to-end taper and twist, and watertight end caps (or a closed ring).
+    Sweep {
+        /// Unclosed simple polygon `[x, y]`; empty when `shape_2d` is used.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        profile: Vec<[f64; 2]>,
+        /// Optional semantic 2D cross-section AST.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shape_2d: Option<Profile2D>,
+        /// Polyline spine in local 3D space; empty when `spine_3d` is used.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        path: Vec<[f64; 3]>,
+        /// Optional semantic 3D curve spine (catenary, Bézier, arc, helix).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spine_3d: Option<Spine3D>,
+        /// Whether the spine closes back onto `path[0]` with a mitered joint.
+        #[serde(default, skip_serializing_if = "is_false_flag")]
+        closed: bool,
+        /// Uniform cross-section scale at the end of an open path (`1.0` by default).
+        #[serde(default = "unit_scale", skip_serializing_if = "is_unit_scale")]
+        scale_end: f64,
+        /// Total axial twist from start to end in degrees (`0.0` by default).
+        #[serde(default, skip_serializing_if = "is_zero_angle")]
+        twist_degrees: f64,
+    },
+    /// Multi-station loft transitioning smoothly across two or more posed 2D
+    /// [`LoftStation`] cross-sections (for hulls, forged blades, horns, vessels,
+    /// flared buttresses, and sculpted ribs).
+    Loft {
+        /// Ordered 3D cross-section stations (`>= 2`, or `>= 3` when `closed`).
+        stations: Vec<LoftStation>,
+        /// Whether the last station closes back onto `stations[0]`.
+        #[serde(default, skip_serializing_if = "is_false_flag")]
+        closed: bool,
     },
     /// A profile in the half-plane `x >= 0` of X/Y, turned a full circle about
     /// the Y axis: a dome, a silo, a flared plinth, a ring collar.
     Revolve {
-        /// Unclosed simple polygon of `[radius, height]` pairs, radius never
-        /// negative. Points on the axis close the solid there.
+        /// Unclosed simple polygon of `[radius, height]` pairs; empty when `shape_2d` is used.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         profile: Vec<[f64; 2]>,
+        /// Optional semantic 2D meridian profile in `x >= 0`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shape_2d: Option<Profile2D>,
         /// Subdivision count of a full turn, at least three. A partial sweep
         /// uses its share of them.
         segments: u32,
@@ -269,6 +426,26 @@ pub enum Shape {
     Union {
         /// Two or more independently positioned solids.
         solids: Vec<Geometry>,
+    },
+    /// Boolean intersection (`A ∩ B`) retaining only volume shared by every
+    /// operand in `solids` (for groin/rib vaults, pointed arches, faceted gems,
+    /// mitered corners, and panel clipping). Every surviving face keeps the
+    /// provenance of the operand that contributed it.
+    Intersection {
+        /// Two or more independently positioned solids.
+        solids: Vec<Geometry>,
+    },
+    /// Spatial deformation (`Taper`, `Twist`, `Bend`, `SculptWobble`) applied to
+    /// an evaluated solid, optionally refining edges longer than `max_edge`
+    /// metres first so flat faces curve smoothly.
+    Deform {
+        /// Solid to deform, including its local placement.
+        solid: Box<Geometry>,
+        /// Orientation-preserving spatial warp.
+        deformer: Deformer,
+        /// Optional maximum triangle edge length in metres before warping (`0.0` = no pre-refinement).
+        #[serde(default, skip_serializing_if = "is_zero_angle")]
+        max_edge: f64,
     },
     /// Repeat one solid `count` times, fused. Copy zero is the solid itself and
     /// copy `n` has `step` applied `n` times, so a translation gives a row and a
@@ -365,7 +542,29 @@ impl Geometry {
             radius,
             height,
             segments,
+            bevel: None,
         })
+    }
+
+    /// Describe a cylinder with chamfered or rounded cap bevels.
+    pub fn beveled_cylinder(radius: f64, height: f64, segments: u32, bevel: CapBevel) -> Self {
+        Self::new(Shape::Cylinder {
+            radius,
+            height,
+            segments,
+            bevel: Some(bevel),
+        })
+    }
+
+    /// Attach or replace a [`CapBevel`] on a `Cylinder` or `Extrusion` solid.
+    pub fn with_cap_bevel(mut self, bevel: CapBevel) -> Self {
+        match &mut self.shape {
+            Shape::Cylinder { bevel: slot, .. } | Shape::Extrusion { bevel: slot, .. } => {
+                *slot = Some(bevel);
+            }
+            _ => {}
+        }
+        self
     }
 
     /// Describe an extrusion, preserving authored profile winding.
@@ -385,8 +584,269 @@ impl Geometry {
     pub fn extrude(profile: impl IntoIterator<Item = [f64; 2]>, depth: f64) -> Self {
         Self::new(Shape::Extrusion {
             profile: profile.into_iter().collect(),
+            holes: Vec::new(),
+            shape_2d: None,
             depth,
+            bevel: None,
         })
+    }
+
+    /// Describe an extrusion with one or more interior hole contours in X/Z.
+    ///
+    /// Every hole must be a valid simple polygon strictly inside `profile` and
+    /// disjoint from every other hole.
+    pub fn extrude_with_holes<P, H, HI>(profile: P, holes: H, depth: f64) -> Self
+    where
+        P: IntoIterator<Item = [f64; 2]>,
+        H: IntoIterator<Item = HI>,
+        HI: IntoIterator<Item = [f64; 2]>,
+    {
+        Self::new(Shape::Extrusion {
+            profile: profile.into_iter().collect(),
+            holes: holes
+                .into_iter()
+                .map(|ring| ring.into_iter().collect())
+                .collect(),
+            shape_2d: None,
+            depth,
+            bevel: None,
+        })
+    }
+
+    /// Extrude a semantic [`Profile2D`] (arcs, Béziers, fillets, Gothic arches,
+    /// hollow shells, holes) along `+Y` by `depth` metres while preserving the
+    /// structured 2D AST for LOD scaling and editor inspection.
+    pub fn extrude_profile(profile_2d: Profile2D, depth: f64) -> Self {
+        Self::new(Shape::Extrusion {
+            profile: Vec::new(),
+            holes: Vec::new(),
+            shape_2d: Some(profile_2d),
+            depth,
+            bevel: None,
+        })
+    }
+
+    /// Describe an open sweep of a 2D `[x, y]` cross-section along a 3D
+    /// polyline spine with mitered corners and watertight end caps.
+    pub fn sweep(
+        profile: impl IntoIterator<Item = [f64; 2]>,
+        path: impl IntoIterator<Item = [f64; 3]>,
+    ) -> Self {
+        Self::new(Shape::Sweep {
+            profile: profile.into_iter().collect(),
+            shape_2d: None,
+            path: path.into_iter().collect(),
+            spine_3d: None,
+            closed: false,
+            scale_end: 1.0,
+            twist_degrees: 0.0,
+        })
+    }
+
+    /// Describe a closed-loop sweep of a 2D `[x, y]` cross-section around a
+    /// closed 3D polyline ring (such as a window casing, cornice loop, or
+    /// picture frame) with mitered corners all the way round.
+    pub fn sweep_closed(
+        profile: impl IntoIterator<Item = [f64; 2]>,
+        path: impl IntoIterator<Item = [f64; 3]>,
+    ) -> Self {
+        Self::new(Shape::Sweep {
+            profile: profile.into_iter().collect(),
+            shape_2d: None,
+            path: path.into_iter().collect(),
+            spine_3d: None,
+            closed: true,
+            scale_end: 1.0,
+            twist_degrees: 0.0,
+        })
+    }
+
+    /// Describe an open sweep with uniform end-scale taper and total axial twist
+    /// in degrees (for tapered columns, spires, cables, trunks and branches).
+    pub fn sweep_tapered(
+        profile: impl IntoIterator<Item = [f64; 2]>,
+        path: impl IntoIterator<Item = [f64; 3]>,
+        scale_end: f64,
+        twist_degrees: f64,
+    ) -> Self {
+        Self::new(Shape::Sweep {
+            profile: profile.into_iter().collect(),
+            shape_2d: None,
+            path: path.into_iter().collect(),
+            spine_3d: None,
+            closed: false,
+            scale_end,
+            twist_degrees,
+        })
+    }
+
+    /// Sweep a semantic [`Profile2D`] along a semantic [`Spine3D`] (catenary,
+    /// Bézier, 3-point arc, helix, or polyline), preserving both ASTs.
+    pub fn sweep_curve(profile_2d: Profile2D, spine_3d: Spine3D) -> Self {
+        Self::new(Shape::Sweep {
+            profile: Vec::new(),
+            shape_2d: Some(profile_2d),
+            path: Vec::new(),
+            spine_3d: Some(spine_3d),
+            closed: false,
+            scale_end: 1.0,
+            twist_degrees: 0.0,
+        })
+    }
+
+    /// Closed-ring sweep of a semantic [`Profile2D`] around `spine_3d`.
+    pub fn sweep_curve_closed(profile_2d: Profile2D, spine_3d: Spine3D) -> Self {
+        Self::new(Shape::Sweep {
+            profile: Vec::new(),
+            shape_2d: Some(profile_2d),
+            path: Vec::new(),
+            spine_3d: Some(spine_3d),
+            closed: true,
+            scale_end: 1.0,
+            twist_degrees: 0.0,
+        })
+    }
+
+    /// Multi-station open loft transitioning across `stations` (`>= 2`).
+    pub fn loft(stations: impl IntoIterator<Item = LoftStation>) -> Self {
+        Self::new(Shape::Loft {
+            stations: stations.into_iter().collect(),
+            closed: false,
+        })
+    }
+
+    /// Multi-station closed-loop loft transitioning across `stations` (`>= 3`).
+    pub fn loft_closed(stations: impl IntoIterator<Item = LoftStation>) -> Self {
+        Self::new(Shape::Loft {
+            stations: stations.into_iter().collect(),
+            closed: true,
+        })
+    }
+
+    /// Build interlocking stadium-torus chain links threaded along `spine`
+    /// with alternating `90°` roll around the local curve tangent.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ValidationError`] if `spine` is invalid or link dimensions
+    /// are degenerate (`link_length <= 3.5 * wire_radius` or `link_width <= 2.4 * wire_radius`).
+    pub fn chain_along(
+        spine: &Spine3D,
+        link_length: f64,
+        link_width: f64,
+        wire_radius: f64,
+        wire_segments: u32,
+    ) -> Result<Self, ValidationError> {
+        let pts = spine.evaluate("chain.spine")?;
+        require(
+            wire_radius.is_finite()
+                && wire_radius > 0.0
+                && link_width.is_finite()
+                && link_width > 2.4 * wire_radius
+                && link_length.is_finite()
+                && link_length >= link_width
+                && link_length > 3.5 * wire_radius,
+            "chain",
+            "chain requires wire_radius > 0, link_width > 2.4 * wire_radius, and link_length >= max(link_width, 3.5 * wire_radius)",
+        )?;
+        require(
+            (4..=64).contains(&wire_segments),
+            "chain.wire_segments",
+            "chain wire_segments must be between 4 and 64",
+        )?;
+
+        let mut cum = Vec::with_capacity(pts.len());
+        cum.push(0.0_f64);
+        let mut total = 0.0_f64;
+        for pair in pts.windows(2) {
+            total += DVec3::from_array(pair[0]).distance(DVec3::from_array(pair[1]));
+            cum.push(total);
+        }
+
+        // Stadium centreline loop in local `(X, Y)` of one link:
+        let half_straight = 0.5 * (link_length - link_width);
+        let mid_r = 0.5 * link_width - wire_radius;
+        let arc_steps = 6_u32;
+        let mut ring_path = Vec::with_capacity(arc_steps as usize * 2 + 2);
+        for s in 0..=arc_steps {
+            let ang = -PI * 0.5 + PI * (f64::from(s) / f64::from(arc_steps));
+            ring_path.push([half_straight + mid_r * ang.cos(), mid_r * ang.sin(), 0.0]);
+        }
+        for s in 0..=arc_steps {
+            let ang = PI * 0.5 + PI * (f64::from(s) / f64::from(arc_steps));
+            ring_path.push([-half_straight + mid_r * ang.cos(), mid_r * ang.sin(), 0.0]);
+        }
+        // Deduplicate if `half_straight == 0` (`link_length == link_width`, circular ring):
+        let mut clean_ring: Vec<[f64; 3]> = Vec::with_capacity(ring_path.len());
+        for p in ring_path {
+            if clean_ring
+                .last()
+                .is_none_or(|prev| DVec3::from_array(*prev).distance(DVec3::from_array(p)) > 1e-6)
+            {
+                clean_ring.push(p);
+            }
+        }
+        if clean_ring.len() > 2
+            && DVec3::from_array(clean_ring[0])
+                .distance(DVec3::from_array(*clean_ring.last().expect("non-empty")))
+                <= 1e-6
+        {
+            clean_ring.pop();
+        }
+        let wire_profile = Profile2D::circle(wire_radius, wire_segments);
+        let template_link = Self::sweep_curve_closed(wire_profile, Spine3D::polyline(clean_ring));
+
+        let pitch = (link_length - 2.6 * wire_radius).max(wire_radius * 1.5);
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "positive finite chain length / pitch"
+        )]
+        let count = ((total / pitch).floor() as usize).max(1);
+        let mut links = Vec::with_capacity(count);
+        let mut seg = 0_usize;
+
+        for idx in 0..count {
+            #[expect(clippy::cast_precision_loss, reason = "bounded chain link count")]
+            let s_pos = if count == 1 {
+                total * 0.5
+            } else {
+                (idx as f64 + 0.5) * (total / count as f64)
+            };
+            while seg + 2 < cum.len() && cum[seg + 1] < s_pos {
+                seg += 1;
+            }
+            let a = DVec3::from_array(pts[seg]);
+            let b = DVec3::from_array(pts[seg + 1]);
+            let denom = (cum[seg + 1] - cum[seg]).max(1e-12);
+            let frac = ((s_pos - cum[seg]) / denom).clamp(0.0, 1.0);
+            let center = a.lerp(b, frac);
+            let tangent = (b - a).try_normalize().unwrap_or(DVec3::Y);
+            let base_rot = DQuat::from_rotation_arc(DVec3::X, tangent);
+            let roll = if idx % 2 == 0 {
+                DQuat::IDENTITY
+            } else {
+                DQuat::from_axis_angle(tangent, PI * 0.5)
+            };
+            links.push(
+                template_link
+                    .clone()
+                    .placed(Pose::at(center.to_array()).rotated((roll * base_rot).normalize())),
+            );
+        }
+
+        Ok(if links.len() == 1 {
+            links.remove(0)
+        } else {
+            Self::union_all(links)
+        })
+    }
+
+    /// Describe a thin rectangular surface panel or decal `[width, height]`
+    /// standing `0.0015 m` (`1.5 mm`) proud of `Z = 0` along `+Z`, eliminating
+    /// coplanar z-fighting against the host wall without requiring boolean cuts.
+    pub fn panel(size: [f64; 2], thickness: f64) -> Self {
+        Self::cuboid([size[0], size[1], thickness]).placed(Pose::at([0.0, 0.0, 0.0015]))
     }
 
     /// Describe a solid of revolution: a `[radius, height]` profile turned a
@@ -415,6 +875,16 @@ impl Geometry {
         Self::revolve_arc(profile, segments, 360.0)
     }
 
+    /// Revolve a semantic [`Profile2D`] (`x >= 0`) a full turn about the `+Y` axis.
+    pub fn revolve_profile(profile_2d: Profile2D, segments: u32) -> Self {
+        Self::new(Shape::Revolve {
+            profile: Vec::new(),
+            shape_2d: Some(profile_2d),
+            segments,
+            sweep: 360.0,
+        })
+    }
+
     /// Describe a part of a solid of revolution: the profile turned `sweep`
     /// degrees from the +X axis towards -Z.
     ///
@@ -439,6 +909,7 @@ impl Geometry {
     ) -> Self {
         Self::new(Shape::Revolve {
             profile: profile.into_iter().collect(),
+            shape_2d: None,
             segments,
             sweep,
         })
@@ -540,6 +1011,10 @@ impl Geometry {
 
     /// The box around this expression in its own local frame: children already
     /// placed, this expression's own pose not yet applied.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "computes conservative bounds across every solid shape variant"
+    )]
     fn shape_bounds(&self) -> Option<[DVec3; 2]> {
         match &self.shape {
             Shape::Cuboid { size } | Shape::ChamferedCuboid { size, .. } => {
@@ -549,18 +1024,85 @@ impl Geometry {
                 DVec3::new(-radius, 0.0, -radius),
                 DVec3::new(*radius, *height, *radius),
             ]),
-            Shape::Extrusion { profile, depth } => boxed(
-                profile
+            Shape::Extrusion {
+                profile,
+                shape_2d,
+                depth,
+                ..
+            } => {
+                let resolved_outer;
+                let pts: &[[f64; 2]] = if let Some(s2d) = shape_2d {
+                    resolved_outer = s2d.evaluate("extrusion").ok()?.outer;
+                    &resolved_outer
+                } else {
+                    profile
+                };
+                boxed(
+                    pts.iter()
+                        .flat_map(|[x, z]| [DVec3::new(*x, 0.0, *z), DVec3::new(*x, *depth, *z)]),
+                )
+            }
+            Shape::Sweep {
+                profile,
+                shape_2d,
+                path,
+                spine_3d,
+                closed,
+                scale_end,
+                ..
+            } => {
+                let resolved_prof;
+                let prof: &[[f64; 2]] = if let Some(s2d) = shape_2d {
+                    resolved_prof = s2d.evaluate("sweep").ok()?.outer;
+                    &resolved_prof
+                } else {
+                    profile
+                };
+                let resolved_spine;
+                let pts: &[[f64; 3]] = if let Some(sp) = spine_3d {
+                    resolved_spine = sp.evaluate("sweep").ok()?;
+                    &resolved_spine
+                } else {
+                    path
+                };
+                let max_scale = if *closed {
+                    1.0
+                } else {
+                    1.0_f64.max(*scale_end)
+                };
+                // Mitered corners reach at most MAX_MITER_SCALE times the radial section extent.
+                let radial = prof
                     .iter()
-                    .flat_map(|[x, z]| [DVec3::new(*x, 0.0, *z), DVec3::new(*x, *depth, *z)]),
-            ),
-            Shape::Revolve { profile, .. } => {
-                let radius = profile.iter().map(|[r, _]| *r).fold(0.0, f64::max);
-                let low = profile
-                    .iter()
-                    .map(|[_, y]| *y)
-                    .fold(f64::INFINITY, f64::min);
-                let high = profile
+                    .map(|[x, y]| x.hypot(*y))
+                    .fold(0.0_f64, f64::max)
+                    * max_scale
+                    * 2.5;
+                let [low, high] = boxed(pts.iter().copied().map(DVec3::from_array))?;
+                Some([low - DVec3::splat(radial), high + DVec3::splat(radial)])
+            }
+            Shape::Loft { stations, .. } => {
+                let mut pts_3d = Vec::new();
+                for st in stations {
+                    let ring = st.profile.evaluate("loft").ok()?.outer;
+                    for [x, y] in ring {
+                        pts_3d.push(st.pose.transform_point(DVec3::new(x, y, 0.0)));
+                    }
+                }
+                boxed(pts_3d.into_iter())
+            }
+            Shape::Revolve {
+                profile, shape_2d, ..
+            } => {
+                let resolved_prof;
+                let pts: &[[f64; 2]] = if let Some(s2d) = shape_2d {
+                    resolved_prof = s2d.evaluate("revolve").ok()?.outer;
+                    &resolved_prof
+                } else {
+                    profile
+                };
+                let radius = pts.iter().map(|[r, _]| *r).fold(0.0, f64::max);
+                let low = pts.iter().map(|[_, y]| *y).fold(f64::INFINITY, f64::min);
+                let high = pts
                     .iter()
                     .map(|[_, y]| *y)
                     .fold(f64::NEG_INFINITY, f64::max);
@@ -575,6 +1117,24 @@ impl Geometry {
             Shape::Difference { solid, .. } => solid.bounds(),
             Shape::Union { solids } => {
                 boxed(solids.iter().filter_map(Geometry::bounds).flat_map(corners))
+            }
+            Shape::Intersection { solids } => {
+                let mut iter = solids.iter().map(Geometry::bounds);
+                let [mut lo, mut hi] = iter.next()??;
+                for item in iter {
+                    let [other_lo, other_hi] = item?;
+                    lo = lo.max(other_lo);
+                    hi = hi.min(other_hi);
+                }
+                // Disjoint operand boxes produce an empty intersection solid; clamp
+                // `hi >= lo` so `bounds()` still reports a valid empty box.
+                Some([lo, hi.max(lo)])
+            }
+            Shape::Deform {
+                solid, deformer, ..
+            } => {
+                let child = solid.bounds()?;
+                Some(deformer.transform_bounds(child))
             }
             Shape::Array { solid, count, step } => {
                 let child = solid.bounds()?;
@@ -747,6 +1307,108 @@ impl Geometry {
         })
     }
 
+    /// Intersect this solid with another (`A ∩ B`): essential for Gothic groin
+    /// vaults, faceted gems, and cross-cut carving silhouettes.
+    pub fn intersect(self, other: Self) -> Self {
+        Self::new(Shape::Intersection {
+            solids: vec![self, other],
+        })
+    }
+
+    /// Intersect an entire group of solids (`A₁ ∩ A₂ ∩ ...`) in one kernel
+    /// operation. Validation rejects fewer than two solids.
+    pub fn intersect_all(solids: impl IntoIterator<Item = Self>) -> Self {
+        Self::new(Shape::Intersection {
+            solids: solids.into_iter().collect(),
+        })
+    }
+
+    /// Apply a smooth spatial [`Deformer`] after refining long mesh edges to at
+    /// most `max_edge` metres so curved silhouettes stay smooth and watertight.
+    pub fn deform(self, deformer: Deformer, max_edge: f64) -> Self {
+        Self::new(Shape::Deform {
+            solid: Box::new(self),
+            deformer,
+            max_edge,
+        })
+    }
+
+    /// Linearly taper cross-sections along `axis` from `scale_start` to
+    /// `scale_end` across `range = [min, max]`.
+    pub fn tapered(
+        self,
+        axis: Axis,
+        range: [f64; 2],
+        scale_start: [f64; 2],
+        scale_end: [f64; 2],
+        max_edge: f64,
+    ) -> Self {
+        self.deform(
+            Deformer::Taper {
+                axis,
+                range,
+                scale_start,
+                scale_end,
+            },
+            max_edge,
+        )
+    }
+
+    /// Twist cross-sections around `axis` across `range = [min, max]` by
+    /// `angle_degrees`.
+    pub fn twisted(self, axis: Axis, range: [f64; 2], angle_degrees: f64, max_edge: f64) -> Self {
+        self.deform(
+            Deformer::Twist {
+                axis,
+                range,
+                angle_degrees,
+            },
+            max_edge,
+        )
+    }
+
+    /// Bend this solid along `axis` across `range = [min, max]` toward
+    /// `bend_dir` by `angle_degrees`.
+    pub fn bent(
+        self,
+        axis: Axis,
+        bend_dir: Axis,
+        range: [f64; 2],
+        angle_degrees: f64,
+        max_edge: f64,
+    ) -> Self {
+        self.deform(
+            Deformer::Bend {
+                axis,
+                bend_dir,
+                range,
+                angle_degrees,
+            },
+            max_edge,
+        )
+    }
+
+    /// Apply deterministic C2-smooth 3D value-noise displacement (`amplitude *
+    /// frequency <= 0.22`) for hand-hewn timber, forged iron, and weathered
+    /// stone silhouettes.
+    pub fn sculpt_wobble(self, amplitude: f64, frequency: f64, seed: u32, max_edge: f64) -> Self {
+        self.deform(
+            Deformer::SculptWobble {
+                amplitude,
+                frequency,
+                seed,
+            },
+            max_edge,
+        )
+    }
+
+    /// Deterministic 64-bit content hash for geometry caching and incremental
+    /// editor invalidation.
+    #[must_use]
+    pub fn content_hash(&self) -> u64 {
+        fnv1a_serialize(self)
+    }
+
     /// Every cutter root of this geometry, in index order, so `cutters()[k]` is
     /// cutter `k`.
     ///
@@ -758,11 +1420,13 @@ impl Geometry {
     ///   each entry of `cutters` in list order. Each entry is one root, and the
     ///   search does not descend into it, so a difference nested inside a
     ///   cutter belongs to that cutter rather than becoming a root of its own.
-    /// - `Union { solids }`: each solid in list order.
-    /// - `Array { solid, .. }` and `Mirror { solid, .. }`: inside `solid`. An
-    ///   array's copies all share the numbers of the one authored solid.
+    /// - `Union { solids }` and `Intersection { solids }`: each solid in list
+    ///   order.
+    /// - `Array { solid, .. }`, `Mirror { solid, .. }` and `Deform { solid, .. }`:
+    ///   inside `solid`. An array's copies all share the numbers of the one
+    ///   authored solid.
     /// - The primitives (`Cuboid`, `ChamferedCuboid`, `Cylinder`, `Extrusion`,
-    ///   `Hull`) hold nothing.
+    ///   `Sweep`, `Loft`, `Revolve`, `Hull`) hold nothing.
     ///
     /// This function *is* the definition of that numbering, so a backend that
     /// meshes cutters and a resolver that looks one up by a
@@ -780,23 +1444,31 @@ impl Geometry {
                 solid.collect_cutters(roots);
                 roots.extend(cutters.iter());
             }
-            Shape::Union { solids } => {
+            Shape::Union { solids } | Shape::Intersection { solids } => {
                 for solid in solids {
                     solid.collect_cutters(roots);
                 }
             }
-            Shape::Array { solid, .. } | Shape::Mirror { solid, .. } => {
+            Shape::Array { solid, .. }
+            | Shape::Mirror { solid, .. }
+            | Shape::Deform { solid, .. } => {
                 solid.collect_cutters(roots);
             }
             Shape::Cuboid { .. }
             | Shape::ChamferedCuboid { .. }
             | Shape::Cylinder { .. }
             | Shape::Extrusion { .. }
+            | Shape::Sweep { .. }
+            | Shape::Loft { .. }
             | Shape::Revolve { .. }
             | Shape::Hull { .. } => {}
         }
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "validates every solid shape variant and its cutter context"
+    )]
     pub(crate) fn validate(
         &self,
         path: &str,
@@ -838,20 +1510,47 @@ impl Geometry {
                 radius,
                 height,
                 segments,
-            } => validate_cylinder(*radius, *height, *segments, path),
-            Shape::Extrusion { profile, depth } => {
-                require(
-                    depth.is_finite() && *depth > 0.0,
-                    path,
-                    "extrusion depth must be finite and positive",
-                )?;
-                validate_profile(profile, path)
-            }
+                bevel,
+            } => validate_cylinder(*radius, *height, *segments, bevel.as_ref(), path),
+            Shape::Extrusion {
+                profile,
+                holes,
+                shape_2d,
+                depth,
+                bevel,
+            } => validate_extrusion_full(
+                profile,
+                holes,
+                shape_2d.as_ref(),
+                *depth,
+                bevel.as_ref(),
+                path,
+            ),
+            Shape::Sweep {
+                profile,
+                shape_2d,
+                path: spine,
+                spine_3d,
+                closed,
+                scale_end,
+                twist_degrees,
+            } => validate_sweep_full(
+                profile,
+                shape_2d.as_ref(),
+                spine,
+                spine_3d.as_ref(),
+                *closed,
+                *scale_end,
+                *twist_degrees,
+                path,
+            ),
+            Shape::Loft { stations, closed } => validate_loft(stations, *closed, path),
             Shape::Revolve {
                 profile,
+                shape_2d,
                 segments,
                 sweep,
-            } => validate_revolve(profile, *segments, *sweep, path),
+            } => validate_revolve_full(profile, shape_2d.as_ref(), *segments, *sweep, path),
             Shape::Hull { points } => validate_hull_shape(points, path),
             Shape::Difference { solid, cutters } => {
                 require(!cutters.is_empty(), path, "difference requires a cutter")?;
@@ -868,6 +1567,10 @@ impl Geometry {
             }
             Shape::Union { solids } => {
                 require(solids.len() >= 2, path, "union requires two solids")?;
+                validate_list(solids, &format!("{path}.solids"), scope, context.descend())
+            }
+            Shape::Intersection { solids } => {
+                require(solids.len() >= 2, path, "intersection requires two solids")?;
                 validate_list(solids, &format!("{path}.solids"), scope, context.descend())
             }
             Shape::Array { solid, count, step } => {
@@ -889,6 +1592,22 @@ impl Geometry {
                     &format!("{path}.plane"),
                     "mirror plane offset must be finite",
                 )?;
+                solid.validate(
+                    &format!("{path}.solid"),
+                    &mut scope.child(context.descend(), true),
+                )
+            }
+            Shape::Deform {
+                solid,
+                deformer,
+                max_edge,
+            } => {
+                require(
+                    max_edge.is_finite() && *max_edge >= 0.005,
+                    &format!("{path}.max_edge"),
+                    "deform max_edge must be finite and at least 0.005 m",
+                )?;
+                deformer.validate(&format!("{path}.deformer"))?;
                 solid.validate(
                     &format!("{path}.solid"),
                     &mut scope.child(context.descend(), true),
@@ -1076,11 +1795,265 @@ fn validate_profile(points: &[[f64; 2]], path: &str) -> Result<(), ValidationErr
     )
 }
 
-/// A hull needs at least four finite points and four of them off one plane.
+impl CapBevel {
+    /// Build the `[r, y]` meridian contour for a beveled cylinder of `radius`
+    /// and `height`.
+    #[must_use]
+    pub fn cylinder_meridian(&self, radius: f64, height: f64) -> Vec<[f64; 2]> {
+        let mut pts = Vec::with_capacity(6 + (self.segments as usize) * 2);
+        pts.push([0.0, 0.0]);
+        if self.bottom {
+            pts.push([radius - self.inset, 0.0]);
+            for step in 1..self.segments {
+                let frac = f64::from(step) / f64::from(self.segments);
+                let theta = -std::f64::consts::FRAC_PI_2 * (1.0 - frac);
+                pts.push([
+                    (radius - self.inset) + self.inset * theta.cos(),
+                    self.height + self.height * theta.sin(),
+                ]);
+            }
+            pts.push([radius, self.height]);
+        } else {
+            pts.push([radius, 0.0]);
+        }
+        if self.top {
+            pts.push([radius, height - self.height]);
+            for step in 1..self.segments {
+                let frac = f64::from(step) / f64::from(self.segments);
+                let theta = std::f64::consts::FRAC_PI_2 * frac;
+                pts.push([
+                    (radius - self.inset) + self.inset * theta.cos(),
+                    (height - self.height) + self.height * theta.sin(),
+                ]);
+            }
+            pts.push([radius - self.inset, height]);
+        } else {
+            pts.push([radius, height]);
+        }
+        pts.push([0.0, height]);
+        pts
+    }
+
+    /// Build the 2D sweep cutter cross-section `(px, py)` for subtracting a top
+    /// (`is_top = true`, spine at `Y = depth`) or bottom (`is_top = false`,
+    /// spine at `Y = 0`) cap bevel along a horizontal `[x, z]` contour whose
+    /// `+px` points inward into the solid.
+    #[must_use]
+    pub fn extrusion_cutter_profile(&self, is_top: bool) -> Vec<[f64; 2]> {
+        let eps = (self.inset.min(self.height) * 0.25).clamp(1e-4, 0.02);
+        let mut pts = Vec::with_capacity(6 + self.segments as usize);
+        if is_top {
+            pts.push([-eps, eps]);
+            pts.push([-eps, -self.height]);
+            pts.push([0.0, -self.height]);
+            for step in 1..self.segments {
+                let ang =
+                    std::f64::consts::FRAC_PI_2 * (f64::from(step) / f64::from(self.segments));
+                pts.push([
+                    self.inset * (1.0 - ang.cos()),
+                    -self.height * (1.0 - ang.sin()),
+                ]);
+            }
+            pts.push([self.inset, 0.0]);
+            pts.push([self.inset, eps]);
+        } else {
+            pts.push([-eps, -eps]);
+            pts.push([self.inset, -eps]);
+            pts.push([self.inset, 0.0]);
+            for step in (1..self.segments).rev() {
+                let ang =
+                    std::f64::consts::FRAC_PI_2 * (f64::from(step) / f64::from(self.segments));
+                pts.push([
+                    self.inset * (1.0 - ang.cos()),
+                    self.height * (1.0 - ang.sin()),
+                ]);
+            }
+            pts.push([0.0, self.height]);
+            pts.push([-eps, self.height]);
+        }
+        pts
+    }
+}
+
+/// Evaluate an extrusion's outer contour and hole rings whether authored as raw
+/// coordinate slices or via a semantic [`Profile2D`].
+///
+/// # Errors
+///
+/// Returns a [`ValidationError`] if the profile, holes, depth, or optional cap
+/// bevel fail validation.
+pub fn resolve_extrusion(
+    profile: &[[f64; 2]],
+    holes: &[Vec<[f64; 2]>],
+    shape_2d: Option<&Profile2D>,
+    depth: f64,
+    bevel: Option<&CapBevel>,
+    path: &str,
+) -> Result<(Vec<[f64; 2]>, Vec<Vec<[f64; 2]>>), ValidationError> {
+    require(
+        depth.is_finite() && depth > 0.0,
+        path,
+        "extrusion depth must be finite and positive",
+    )?;
+    let (outer, resolved_holes) = if let Some(spec) = shape_2d {
+        require(
+            profile.is_empty() && holes.is_empty(),
+            path,
+            "extrusion specifies shape_2d alongside raw profile/holes; use one or the other",
+        )?;
+        let eval = spec.evaluate(&format!("{path}.shape_2d"))?;
+        (eval.outer, eval.holes)
+    } else {
+        validate_extrusion(profile, holes, depth, path)?;
+        (profile.to_vec(), holes.to_vec())
+    };
+    if let Some(b) = bevel {
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut min_z = f64::INFINITY;
+        let mut max_z = f64::NEG_INFINITY;
+        for &[x, z] in &outer {
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_z = min_z.min(z);
+            max_z = max_z.max(z);
+        }
+        let max_inset = ((max_x - min_x).min(max_z - min_z)) * 0.5;
+        validate_cap_bevel(b, max_inset, depth, &format!("{path}.bevel"))?;
+    }
+    Ok((outer, resolved_holes))
+}
+
+/// Evaluate a sweep's 2D profile and 3D spine whether authored as raw slices or
+/// via semantic [`Profile2D`] / [`Spine3D`].
+///
+/// # Errors
+///
+/// Returns a [`ValidationError`] if the profile, spine, taper, or twist fail
+/// validation.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "resolves full Shape::Sweep parameter set"
+)]
+pub fn resolve_sweep(
+    profile: &[[f64; 2]],
+    shape_2d: Option<&Profile2D>,
+    spine: &[[f64; 3]],
+    spine_3d: Option<&Spine3D>,
+    closed: bool,
+    scale_end: f64,
+    twist_degrees: f64,
+    path: &str,
+) -> Result<(Vec<[f64; 2]>, Vec<[f64; 3]>), ValidationError> {
+    let resolved_profile = if let Some(spec) = shape_2d {
+        require(
+            profile.is_empty(),
+            &format!("{path}.profile"),
+            "sweep specifies both profile and shape_2d; use one or the other",
+        )?;
+        let eval = spec.evaluate(&format!("{path}.shape_2d"))?;
+        require(
+            eval.holes.is_empty(),
+            &format!("{path}.shape_2d"),
+            "sweep profile must be a single outer contour without holes",
+        )?;
+        eval.outer
+    } else {
+        profile.to_vec()
+    };
+    let resolved_spine = if let Some(spec) = spine_3d {
+        require(
+            spine.is_empty(),
+            &format!("{path}.path"),
+            "sweep specifies both path and spine_3d; use one or the other",
+        )?;
+        spec.evaluate(&format!("{path}.spine_3d"))?
+    } else {
+        spine.to_vec()
+    };
+    validate_sweep(
+        &resolved_profile,
+        &resolved_spine,
+        closed,
+        scale_end,
+        twist_degrees,
+        path,
+    )?;
+    Ok((resolved_profile, resolved_spine))
+}
+
+/// Evaluate a revolve's `[r, y]` meridian profile whether authored as a raw
+/// slice or via a semantic [`Profile2D`].
+///
+/// # Errors
+///
+/// Returns a [`ValidationError`] if `r < 0`, segments/sweep are out of range,
+/// or the profile contains holes/self-intersections.
+pub fn resolve_revolve(
+    profile: &[[f64; 2]],
+    shape_2d: Option<&Profile2D>,
+    segments: u32,
+    sweep: f64,
+    path: &str,
+) -> Result<Vec<[f64; 2]>, ValidationError> {
+    let resolved = if let Some(spec) = shape_2d {
+        require(
+            profile.is_empty(),
+            path,
+            "revolve specifies both profile and shape_2d; use one or the other",
+        )?;
+        let eval = spec.evaluate(&format!("{path}.shape_2d"))?;
+        require(
+            eval.holes.is_empty(),
+            &format!("{path}.shape_2d"),
+            "revolve profile must be a single meridian contour without holes",
+        )?;
+        eval.outer
+    } else {
+        profile.to_vec()
+    };
+    validate_revolve(&resolved, segments, sweep, path)?;
+    Ok(resolved)
+}
+
+fn validate_cap_bevel(
+    bevel: &CapBevel,
+    max_inset: f64,
+    total_height: f64,
+    path: &str,
+) -> Result<(), ValidationError> {
+    require(
+        bevel.top || bevel.bottom,
+        path,
+        "cap bevel must enable at least top or bottom",
+    )?;
+    require(
+        bevel.inset.is_finite() && bevel.inset > 0.0 && bevel.inset < max_inset,
+        &format!("{path}.inset"),
+        "cap bevel inset must be finite, positive and strictly smaller than half the profile width",
+    )?;
+    let max_h = if bevel.top && bevel.bottom {
+        total_height * 0.5
+    } else {
+        total_height
+    };
+    require(
+        bevel.height.is_finite() && bevel.height > 0.0 && bevel.height < max_h,
+        &format!("{path}.height"),
+        "cap bevel height must be finite, positive and leave positive wall height",
+    )?;
+    require(
+        (1..=64).contains(&bevel.segments),
+        &format!("{path}.segments"),
+        "cap bevel segments must be in 1..=64",
+    )
+}
+
 fn validate_cylinder(
     radius: f64,
     height: f64,
     segments: u32,
+    bevel: Option<&CapBevel>,
     path: &str,
 ) -> Result<(), ValidationError> {
     require(
@@ -1092,11 +2065,88 @@ fn validate_cylinder(
         segments >= 3,
         path,
         "cylinder requires at least three segments",
+    )?;
+    if let Some(b) = bevel {
+        validate_cap_bevel(b, radius, height, &format!("{path}.bevel"))?;
+    }
+    Ok(())
+}
+
+fn validate_extrusion_full(
+    profile: &[[f64; 2]],
+    holes: &[Vec<[f64; 2]>],
+    shape_2d: Option<&Profile2D>,
+    depth: f64,
+    bevel: Option<&CapBevel>,
+    path: &str,
+) -> Result<(), ValidationError> {
+    resolve_extrusion(profile, holes, shape_2d, depth, bevel, path).map(|_| ())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_sweep_full(
+    profile: &[[f64; 2]],
+    shape_2d: Option<&Profile2D>,
+    spine: &[[f64; 3]],
+    spine_3d: Option<&Spine3D>,
+    closed: bool,
+    scale_end: f64,
+    twist_degrees: f64,
+    path: &str,
+) -> Result<(), ValidationError> {
+    resolve_sweep(
+        profile,
+        shape_2d,
+        spine,
+        spine_3d,
+        closed,
+        scale_end,
+        twist_degrees,
+        path,
     )
+    .map(|_| ())
+}
+
+fn validate_revolve_full(
+    profile: &[[f64; 2]],
+    shape_2d: Option<&Profile2D>,
+    segments: u32,
+    sweep: f64,
+    path: &str,
+) -> Result<(), ValidationError> {
+    resolve_revolve(profile, shape_2d, segments, sweep, path).map(|_| ())
 }
 
 fn full_turn() -> f64 {
     360.0
+}
+
+fn unit_scale() -> f64 {
+    1.0
+}
+
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde dictates the signature"
+)]
+fn is_false_flag(flag: &bool) -> bool {
+    !*flag
+}
+
+#[cfg_attr(
+    target_pointer_width = "64",
+    expect(clippy::trivially_copy_pass_by_ref, reason = "serde's skip predicate")
+)]
+fn is_unit_scale(scale: &f64) -> bool {
+    (*scale - 1.0).abs() < f64::EPSILON
+}
+
+#[cfg_attr(
+    target_pointer_width = "64",
+    expect(clippy::trivially_copy_pass_by_ref, reason = "serde's skip predicate")
+)]
+fn is_zero_angle(angle: &f64) -> bool {
+    angle.abs() < f64::EPSILON
 }
 
 // A `&f64` is only "trivially copyable" by clippy's measure on a 64-bit target.
@@ -1106,6 +2156,127 @@ fn full_turn() -> f64 {
 )]
 fn is_full_turn(sweep: &f64) -> bool {
     (*sweep - 360.0).abs() < f64::EPSILON
+}
+
+fn rings_intersect(ring_a: &[[f64; 2]], ring_b: &[[f64; 2]]) -> bool {
+    for i in 0..ring_a.len() {
+        let a0 = ring_a[i];
+        let a1 = ring_a[(i + 1) % ring_a.len()];
+        for j in 0..ring_b.len() {
+            let b0 = ring_b[j];
+            let b1 = ring_b[(j + 1) % ring_b.len()];
+            if intersects(a0, a1, b0, b1) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn point_inside_ring(point: [f64; 2], ring: &[[f64; 2]]) -> bool {
+    let pts: Vec<glam::DVec2> = ring.iter().copied().map(glam::DVec2::from_array).collect();
+    crate::retriangulate::point_in_polygon_2d(glam::DVec2::from_array(point), &pts)
+}
+
+fn validate_extrusion(
+    profile: &[[f64; 2]],
+    holes: &[Vec<[f64; 2]>],
+    depth: f64,
+    path: &str,
+) -> Result<(), ValidationError> {
+    require(
+        depth.is_finite() && depth > 0.0,
+        path,
+        "extrusion depth must be finite and positive",
+    )?;
+    validate_profile(profile, path)?;
+    for (h_idx, hole) in holes.iter().enumerate() {
+        let hole_path = format!("{path}.holes[{h_idx}]");
+        validate_profile(hole, &hole_path)?;
+        require(
+            !rings_intersect(profile, hole),
+            &hole_path,
+            "extrusion hole intersects outer boundary",
+        )?;
+        require(
+            point_inside_ring(hole[0], profile),
+            &hole_path,
+            "extrusion hole must lie strictly inside the outer profile",
+        )?;
+        for (other_idx, other) in holes.iter().enumerate().take(h_idx) {
+            require(
+                !rings_intersect(other, hole)
+                    && !point_inside_ring(hole[0], other)
+                    && !point_inside_ring(other[0], hole),
+                &hole_path,
+                &format!("extrusion hole overlaps or nests with holes[{other_idx}]"),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_sweep(
+    profile: &[[f64; 2]],
+    spine: &[[f64; 3]],
+    closed: bool,
+    scale_end: f64,
+    twist_degrees: f64,
+    path: &str,
+) -> Result<(), ValidationError> {
+    validate_profile(profile, &format!("{path}.profile"))?;
+    let min_pts = if closed { 3 } else { 2 };
+    require(
+        spine.len() >= min_pts && spine.len() <= MAX_HULL_POINTS,
+        &format!("{path}.path"),
+        "sweep path requires between 2 (3 if closed) and MAX_HULL_POINTS vertices",
+    )?;
+    require(
+        spine.iter().flatten().all(|v| v.is_finite()),
+        &format!("{path}.path"),
+        "sweep path coordinates must be finite",
+    )?;
+    require(
+        scale_end.is_finite() && scale_end > 0.0,
+        &format!("{path}.scale_end"),
+        "sweep scale_end must be finite and positive",
+    )?;
+    require(
+        twist_degrees.is_finite(),
+        &format!("{path}.twist_degrees"),
+        "sweep twist_degrees must be finite",
+    )?;
+    let seg_count = if closed { spine.len() } else { spine.len() - 1 };
+    let mut prev_dir: Option<DVec3> = None;
+    for i in 0..seg_count {
+        let a = DVec3::from_array(spine[i]);
+        let b = DVec3::from_array(spine[(i + 1) % spine.len()]);
+        let delta = b - a;
+        let len = delta.length();
+        require(
+            len > 1e-9,
+            &format!("{path}.path"),
+            "sweep path contains a zero-length segment",
+        )?;
+        let dir = delta / len;
+        if let Some(prev) = prev_dir {
+            require(
+                prev.dot(dir) > -0.999_999,
+                &format!("{path}.path"),
+                "sweep path reverses 180 degrees at a vertex",
+            )?;
+        }
+        prev_dir = Some(dir);
+    }
+    if closed && let Some(last) = prev_dir {
+        let first = (DVec3::from_array(spine[1]) - DVec3::from_array(spine[0])).normalize();
+        require(
+            last.dot(first) > -0.999_999,
+            &format!("{path}.path"),
+            "closed sweep path reverses 180 degrees at closure",
+        )?;
+    }
+    Ok(())
 }
 
 /// A revolve's profile is an extrusion's, confined to the half-plane it turns.

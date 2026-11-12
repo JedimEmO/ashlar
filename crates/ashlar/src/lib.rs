@@ -85,6 +85,7 @@
 
 pub use glam;
 
+pub mod arch;
 mod baked;
 mod collision;
 pub mod collision_file;
@@ -93,20 +94,31 @@ mod container;
 mod cooked;
 mod cooked_mesh;
 mod coplanar;
-mod damage;
+pub mod deform;
+pub mod floorplan;
 mod geometry;
 mod ground;
 pub mod impostor;
 mod lod;
+pub mod loft;
 mod mesh;
 mod meshed;
 mod normals;
+pub mod occlusion;
+pub mod profile;
 pub mod prop;
 mod recipe;
+mod retriangulate;
+pub mod spine;
+pub mod sweep;
+pub mod world;
 
+pub use arch::{Railing, Roof, RoofStyle, Stair, StairShape};
 pub use ashlar_surface::{
-    Alpha, AntiTiling, Bake, Binding, BoundSlots, MaterialDefinition, MaterialLibrary, ParamValue,
-    StrandSettings, Surface, ValidationError,
+    Alpha, AnisotropyProfile, AntiTiling, Bake, Binding, BoundSlots, ClearcoatProfile,
+    InteriorMapping, MaterialDefinition, MaterialLibrary, ParamValue, SheenProfile, SmartProfile,
+    StainedGlassProfile, StrandSettings, SubsurfaceProfile, Surface, TerrainSplat, ValidationError,
+    WaterProfile,
 };
 pub use baked::{BakedBuilding, BakedError, BakedLevel};
 pub use collision::{Collision, ConvexSolid};
@@ -116,34 +128,46 @@ pub use cooked::{
 };
 pub use cooked_mesh::{
     CookedIndices, CookedMesh, CookedMeshError, TangentFn, TangentInput, decode_mesh, encode_mesh,
-    oct_decode,
+    encode_mesh_with_surface, oct_decode, simplify_mesh,
 };
 pub use coplanar::{CoplanarOverlap, CoplanarTolerance};
+pub use deform::Deformer;
+pub use floorplan::{Cutout, DoorSpec, Floorplan, RoomSpec, StoreyPlan, WindowSpec};
 pub use lod::{LodCell, LodPolicy, MIN_SEGMENTS};
+pub use loft::{IntrinsicUvField, LoftStation};
 /// The baked building file's identifier and version.
 pub mod baked_file {
     pub use crate::baked::{IDENTIFIER, VERSION};
     pub use crate::cooked::COOKED_VERSION;
 }
-pub use damage::{Damage, DamageLog};
-pub use geometry::{Axis, Geometry, MAX_ARRAY_COUNT, MAX_HULL_POINTS, MirrorPlane, Pose, Shape};
+pub use geometry::{
+    Axis, CapBevel, Geometry, MAX_ARRAY_COUNT, MAX_HULL_POINTS, MirrorPlane, Pose, Shape,
+    resolve_extrusion, resolve_revolve, resolve_sweep,
+};
 pub use ground::{
     Diagonal, GroundError, GroundRect, GroundSolid, Grounding, GroundingPolicy, GroundingSpec,
     TerrainPatch, fit_ground,
 };
 pub use mesh::{
-    FaceOrigin, FaceSource, GeometryMesher, GroupMesh, MeshError, PlacedCut, PlacedGeometry,
-    PortalShape, TriangleMesh, UvMode, VertexData, WELD_TOLERANCE, box_uvs, cylindrical_uvs,
-    planar_uvs, project_uvs,
+    FaceOrigin, FaceSource, GeometryMesher, GroupMesh, MeshError, PlacedGeometry, PortalShape,
+    TriangleMesh, UvMode, UvTransform, VertexData, WELD_TOLERANCE, box_uvs, cylindrical_uvs,
+    planar_uvs, project_uvs, triplanar_uvs,
 };
 pub use meshed::{
     ElementCollider, ElementMesh, GroupBatch, InstanceCollider, MergedGroup, MeshKey,
-    MeshedBuilding, Operand, Piece, PieceOrigin, Portal, TriangleCollider,
+    MeshedBuilding, Operand, PickHit, PickedElement, Piece, PieceOrigin, Portal,
 };
 pub use normals::{SHARP_ANGLE_TIE, shade_normals};
-pub use recipe::{
-    Building, BuildingBuilder, BuildingRecipe, Element, GroupMembers, Instance, MergeGroup, Part,
-    PartBuilder, Room, SCHEMA_VERSION, Side, Socket,
+pub use profile::{
+    ArchStyle, Corner2D, CornerStyle, EvaluatedProfile2D, JoinStyle2D, Profile2D, ProfileShape,
+    Segment2D,
 };
+pub use recipe::{
+    Building, BuildingBuilder, BuildingRecipe, CardinalFace, Element, FaceSlots, GltfMount,
+    GroupMembers, Instance, MergeGroup, Part, PartBuilder, PlacedGltfMount, Room, SCHEMA_VERSION,
+    Side, Socket, ZoneId,
+};
+pub use retriangulate::{cull_coplanar_abutments, earcut_polygon_2d, retriangulate_coplanar};
+pub use spine::Spine3D;
 
 pub(crate) use ashlar_surface::{name, require};

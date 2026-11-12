@@ -200,11 +200,10 @@ impl ashlar::GeometryMesher for Counting {
     fn mesh_group(
         &self,
         solids: &[ashlar::PlacedGeometry<'_>],
-        cuts: &[ashlar::PlacedCut<'_>],
     ) -> Result<ashlar::GroupMesh, ashlar::MeshError> {
         self.groups
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.inner.mesh_group(solids, cuts)
+        self.inner.mesh_group(solids)
     }
 
     fn portals(

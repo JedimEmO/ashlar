@@ -13,9 +13,13 @@ use ashlar::{
     BakedBuilding, BakedLevel, Building, Collision, Element, Geometry, Instance,
     MaterialDefinition, MaterialLibrary, Part, Pose, Room, Surface,
 };
-use ashlar_bevy::baked::{
-    AshlarBuilding, AshlarBuildingSpawned, AshlarCache, AshlarCollider, AshlarFailed, AshlarPiece,
-    AshlarPlugin, AshlarSpaces, AshlarSpawned, Bands,
+use ashlar_bevy::{
+    ATTRIBUTE_ASHLAR_FRAME, ATTRIBUTE_ASHLAR_SURFACE,
+    anti_tiling::{AntiTilingMaterial, AshlarInstanceOverrides},
+    baked::{
+        AshlarBuilding, AshlarBuildingSpawned, AshlarCache, AshlarColliders, AshlarFailed,
+        AshlarPiece, AshlarPlugin, AshlarSpaces, AshlarSpawned, Bands,
+    },
 };
 use ashlar_manifold::{ManifoldMesher, mesh_building};
 use bevy::{asset::AssetPlugin, camera::visibility::VisibilityRange, prelude::*};
@@ -172,7 +176,9 @@ fn fixture() -> TempDir {
     write(
         root.path(),
         "buildings/row.ashlar",
-        &baked().write().unwrap(),
+        &baked()
+            .write_cooked(&ashlar_content::mikktspace_tangents)
+            .unwrap(),
     );
     write(
         root.path(),
@@ -241,11 +247,12 @@ fn a_baked_building_spawns_every_level_in_its_band() {
     );
 
     // Two instances of one part at one level are one mesh, and one binding is
-    // one material.
-    let mut meshes = world.query::<(&AshlarPiece, &Mesh3d, &MeshMaterial3d<StandardMaterial>)>();
+    // one unified `AshlarSurfaceMaterial` (`AntiTilingMaterial`), with every
+    // cooked mesh carrying the invariant 32-byte GPU vertex layout.
+    let mut meshes = world.query::<(&AshlarPiece, &Mesh3d, &MeshMaterial3d<AntiTilingMaterial>)>();
     // A label is `instance/element`, and an element with a cut slot is two
     // batches told apart by their materials.
-    let mut by_label: BTreeMap<(usize, String, AssetId<StandardMaterial>), Handle<Mesh>> =
+    let mut by_label: BTreeMap<(usize, String, AssetId<AntiTilingMaterial>), Handle<Mesh>> =
         BTreeMap::new();
     let mut instances = std::collections::BTreeSet::new();
     for (piece, mesh, material) in meshes.iter(world) {
@@ -262,14 +269,25 @@ fn a_baked_building_spawns_every_level_in_its_band() {
         }
     }
     assert_eq!(instances.len(), 2, "both instances drew");
+    let mesh_store = world.resource::<Assets<Mesh>>();
+    for (_, uploaded) in mesh_store.iter() {
+        assert_eq!(
+            uploaded.get_vertex_size(),
+            32,
+            "every cooked v2 mesh uses the invariant 32-byte GPU vertex layout"
+        );
+        assert!(uploaded.attribute(ATTRIBUTE_ASHLAR_FRAME).is_some());
+        assert!(uploaded.attribute(ATTRIBUTE_ASHLAR_SURFACE).is_some());
+        assert!(uploaded.attribute(Mesh::ATTRIBUTE_NORMAL).is_none());
+        assert!(uploaded.attribute(Mesh::ATTRIBUTE_TANGENT).is_none());
+    }
     let cache = world.resource::<AshlarCache>();
     assert_eq!(cache.materials(), 3, "three bindings, three materials");
 
-    // Proxies and spaces.
-    let mut colliders = world.query::<&AshlarCollider>();
-    let colliders: Vec<_> = colliders.iter(world).collect();
-    assert_eq!(colliders.len(), 2, "one wall proxy per instance");
-    assert!(colliders.iter().all(|c| c.vertices.len() == 8));
+    // Consolidated root colliders and spaces.
+    let colliders = world.entity(one).get::<AshlarColliders>().unwrap();
+    assert_eq!(colliders.parts.len(), 2, "one wall proxy per instance");
+    assert!(colliders.parts.iter().all(|c| c.vertices.len() == 8));
     let spaces = world.entity(one).get::<AshlarSpaces>().unwrap();
     assert_eq!(spaces.rooms.len(), 1);
     assert_eq!(spaces.portals.len(), 2, "one doorway per instance");
@@ -288,9 +306,10 @@ fn a_second_building_from_the_same_files_shares_every_upload() {
         "materials/library.materials.ron",
     );
     settle(&mut app, &[one]);
-    let (meshes, materials) = {
+    let meshes = app.world().resource::<Assets<Mesh>>().len();
+    let (templates, materials) = {
         let cache = app.world().resource::<AshlarCache>();
-        (cache.meshes(), cache.materials())
+        (cache.templates(), cache.materials())
     };
     let two = spawn(
         &mut app,
@@ -299,7 +318,7 @@ fn a_second_building_from_the_same_files_shares_every_upload() {
     );
     settle(&mut app, &[two]);
     let cache = app.world().resource::<AshlarCache>();
-    assert_eq!(cache.meshes(), meshes);
+    assert_eq!(cache.templates(), templates);
     assert_eq!(cache.materials(), materials);
     assert_eq!(app.world().resource::<Assets<Mesh>>().len(), meshes);
 }
@@ -326,6 +345,10 @@ fn a_malformed_file_fails_the_building_and_panics_nothing() {
 
 #[test]
 fn a_missing_map_fails_the_library_by_its_key() {
+    assert!(
+        !AshlarPlugin::default().preflight,
+        "shipping default avoids reading KTX2 maps twice at startup"
+    );
     let root = fixture();
     let mut library = library();
     library.materials.insert(
@@ -347,7 +370,22 @@ fn a_missing_map_fails_the_library_by_its_key() {
         "materials/missing.materials.ron",
         ron::to_string(&library).unwrap().as_bytes(),
     );
-    let mut app = app(root.path());
+    let mut app = App::new();
+    app.add_plugins((
+        MinimalPlugins,
+        AssetPlugin {
+            file_path: root.path().to_string_lossy().into_owned(),
+            ..default()
+        },
+        TransformPlugin,
+    ))
+    .init_asset::<Mesh>()
+    .init_asset::<Image>()
+    .init_asset::<StandardMaterial>()
+    .add_plugins(AshlarPlugin {
+        preflight: true,
+        ..AshlarPlugin::default()
+    });
     let root_entity = spawn(
         &mut app,
         "buildings/row.ashlar",
@@ -425,9 +463,9 @@ fn a_changed_building_is_spawned_again() {
             .world_mut()
             .resource_mut::<Assets<ashlar_bevy::baked::BakedBuildingAsset>>();
         let mut asset = buildings.get_mut(id).unwrap();
-        let full = asset.full_mut().expect("a full building");
-        full.levels.truncate(1);
-        full.levels[0].until = None;
+        let cooked = asset.cooked_mut();
+        cooked.levels.truncate(1);
+        cooked.levels[0].until = None;
     }
     app.update();
     settle(&mut app, &[one]);
@@ -474,9 +512,9 @@ fn a_changed_building_takes_its_disabled_pieces_with_it() {
     {
         let mut buildings = world.resource_mut::<Assets<ashlar_bevy::baked::BakedBuildingAsset>>();
         let mut asset = buildings.get_mut(id).unwrap();
-        let full = asset.full_mut().expect("a full building");
-        full.levels.truncate(1);
-        full.levels[0].until = None;
+        let cooked = asset.cooked_mut();
+        cooked.levels.truncate(1);
+        cooked.levels[0].until = None;
     }
     app.update();
     settle(&mut app, &[one]);
@@ -519,7 +557,9 @@ fn a_merged_group_is_drawn_about_the_centre_of_its_bounds() {
     write(
         root.path(),
         "buildings/long.ashlar",
-        &baked.write().unwrap(),
+        &baked
+            .write_cooked(&ashlar_content::mikktspace_tangents)
+            .unwrap(),
     );
     let mut app = app(root.path());
     let one = spawn(
@@ -622,7 +662,9 @@ fn a_concatenated_level_spawns_one_entity_per_batch_at_its_cell() {
     write(
         root.path(),
         "buildings/joined.ashlar",
-        &baked.write().unwrap(),
+        &baked
+            .write_cooked(&ashlar_content::mikktspace_tangents)
+            .unwrap(),
     );
     let mut app = app(root.path());
     let one = spawn(
@@ -856,7 +898,9 @@ fn no_wall_goes_undrawn_across_a_handoff_to_or_from_a_concatenated_level() {
         write(
             root.path(),
             "buildings/walls.ashlar",
-            &baked.write().unwrap(),
+            &baked
+                .write_cooked(&ashlar_content::mikktspace_tangents)
+                .unwrap(),
         );
         let mut app = app(root.path());
         let one = spawn(
@@ -889,13 +933,14 @@ fn a_building_nothing_holds_leaves_the_cache() {
         "materials/library.materials.ron",
     );
     settle(&mut app, &[one]);
-    assert!(app.world().resource::<AshlarCache>().meshes() > 0);
+    assert!(app.world().resource::<AshlarCache>().templates() > 0);
+    assert!(!app.world().resource::<Assets<Mesh>>().is_empty());
     app.world_mut().entity_mut(one).despawn();
     for _ in 0..10 {
         app.update();
     }
     let cache = app.world().resource::<AshlarCache>();
-    assert_eq!(cache.meshes(), 0);
+    assert_eq!(cache.templates(), 0);
     assert_eq!(cache.materials(), 0);
     assert_eq!(app.world().resource::<Assets<Mesh>>().len(), 0);
 }
@@ -1112,4 +1157,79 @@ fn a_held_building_keeps_only_the_levels_a_camera_can_reach() {
     let live = live.iter(world).filter(|p| p.parent() == two).count();
     assert!(total > 0);
     assert_eq!(live, total, "an unheld building keeps every piece");
+}
+
+#[test]
+fn instance_overrides_pack_into_piece_mesh_tags_without_duplicating_materials() {
+    use ashlar_bevy::anti_tiling::pack_instance_tag;
+    use bevy::mesh::MeshTag;
+
+    let root = fixture();
+    let mut app = app(root.path());
+    let one = spawn(
+        &mut app,
+        "buildings/row.ashlar",
+        "materials/library.materials.ron",
+    );
+    let overrides = AshlarInstanceOverrides {
+        tint: [1.15, 0.95, 0.85],
+        wear: 0.3,
+        wetness: 0.6,
+        seed: 5,
+    };
+    app.world_mut().entity_mut(one).insert(overrides);
+    let two = spawn(
+        &mut app,
+        "buildings/row.ashlar",
+        "materials/library.materials.ron",
+    );
+    settle(&mut app, &[one, two]);
+    app.update();
+    app.update();
+
+    let materials_count = app.world().resource::<AshlarCache>().materials();
+    assert_eq!(
+        materials_count, 3,
+        "instance overrides never duplicate shared materials"
+    );
+
+    let expected_override_tag = pack_instance_tag(Some(0.0), true, Some(&overrides));
+    let expected_default_tag = pack_instance_tag(Some(0.0), true, None);
+    assert_ne!(expected_override_tag, expected_default_tag);
+
+    let world = app.world_mut();
+    let mut tags = world.query::<(&ChildOf, &MeshTag)>();
+    let mut one_tags = 0;
+    let mut two_tags = 0;
+    for (parent, tag) in tags.iter(world) {
+        if parent.parent() == one {
+            assert_eq!(tag.0, expected_override_tag);
+            one_tags += 1;
+        } else if parent.parent() == two {
+            assert_eq!(tag.0, expected_default_tag);
+            two_tags += 1;
+        }
+    }
+    assert!(one_tags > 0 && two_tags > 0);
+
+    // Mutating `AshlarInstanceOverrides` updates child `MeshTag`s on the next frame.
+    let updated = AshlarInstanceOverrides {
+        tint: [0.85, 1.05, 1.15],
+        wear: 0.7,
+        wetness: 0.2,
+        seed: 3,
+    };
+    *world
+        .entity_mut(one)
+        .get_mut::<AshlarInstanceOverrides>()
+        .unwrap() = updated;
+    app.update();
+    let expected_updated_tag = pack_instance_tag(Some(0.0), true, Some(&updated));
+    let world = app.world_mut();
+    let mut tags = world.query::<(&ChildOf, &MeshTag)>();
+    for (parent, tag) in tags.iter(world) {
+        if parent.parent() == one {
+            assert_eq!(tag.0, expected_updated_tag);
+        }
+    }
 }

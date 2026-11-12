@@ -47,9 +47,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::container::{self, ContainerError, MeshTable};
 use crate::{
-    Binding, Building, BuildingRecipe, ConvexSolid, DamageLog, ElementCollider, ElementMesh,
-    GroupBatch, MergedGroup, MeshedBuilding, Operand, PortalShape, Side, TriangleCollider,
-    TriangleMesh, ValidationError,
+    Binding, Building, BuildingRecipe, ConvexSolid, ElementCollider, ElementMesh, GroupBatch,
+    MergedGroup, MeshedBuilding, Operand, PortalShape, Side, TriangleMesh, ValidationError,
 };
 
 /// The twelve bytes every baked building starts with, shaped as KTX2's and the
@@ -140,6 +139,23 @@ impl BakedBuilding {
         }
     }
 
+    /// Wrap an already-meshed building (such as a diorama composed via
+    /// [`MeshedBuilding::with_props`]) as a single-level [`BakedBuilding`]
+    /// ready for [`Self::write`] or [`Self::write_cooked`].
+    #[must_use]
+    pub fn from_meshed(meshed: MeshedBuilding) -> Self {
+        Self::new(
+            meshed.building,
+            vec![BakedLevel {
+                until: None,
+                parts: meshed.parts,
+                groups: meshed.groups,
+            }],
+            meshed.part_colliders,
+            meshed.part_portals,
+        )
+    }
+
     /// The validated recipe this was baked from.
     #[must_use]
     pub fn building(&self) -> &Building {
@@ -159,7 +175,6 @@ impl BakedBuilding {
             part_colliders: self.part_colliders.clone(),
             part_portals: self.part_portals.clone(),
             groups: level.groups.clone(),
-            damage: DamageLog::default(),
         })
     }
 
@@ -183,6 +198,15 @@ impl BakedBuilding {
                         .sum::<usize>()
             })
             .collect()
+    }
+
+    /// Remove coplanar opposing abutment faces across groups in every level,
+    /// returning the total number of hidden triangles removed.
+    pub fn cull_abutments(&mut self) -> usize {
+        self.levels
+            .iter_mut()
+            .map(|level| crate::retriangulate::cull_coplanar_abutments(&mut level.groups, 5e-4))
+            .sum()
     }
 
     /// What `read` would refuse is refused before a byte is written: a mesh
@@ -247,6 +271,7 @@ impl BakedBuilding {
                                     material_slot: element.material_slot.clone(),
                                     is_cut: element.is_cut,
                                     side: element.side,
+                                    zone: element.zone.clone(),
                                     mesh: table.push(&element.mesh),
                                 })
                                 .collect();
@@ -270,13 +295,11 @@ impl BakedBuilding {
                                 .map(|batch| ManifestBatch {
                                     binding: batch.binding.clone(),
                                     side: batch.side,
+                                    zone: batch.zone.clone(),
                                     mesh: table.push(&batch.mesh),
                                 })
                                 .collect(),
                             bounds: group.bounds.map(|[a, b]| [a.to_array(), b.to_array()]),
-                            collider: group.collider.as_ref().map(|collider| {
-                                table.push_collider(&collider.positions, &collider.indices)
-                            }),
                         })
                         .collect(),
                 })
@@ -462,6 +485,7 @@ fn decode_level(level: ManifestLevel, mesh: &MeshOf<'_>) -> Result<BakedLevel, B
                     material_slot: element.material_slot,
                     is_cut: element.is_cut,
                     side: element.side,
+                    zone: element.zone,
                     mesh: drawable(mesh(element.mesh)?)?,
                 })
             })
@@ -477,26 +501,11 @@ fn decode_level(level: ManifestLevel, mesh: &MeshOf<'_>) -> Result<BakedLevel, B
                 Ok(GroupBatch {
                     binding: batch.binding,
                     side: batch.side,
+                    zone: batch.zone,
                     mesh: drawable(mesh(batch.mesh)?)?,
                 })
             })
             .collect::<Result<Vec<_>, BakedError>>()?;
-        let collider = group
-            .collider
-            .map(|index| {
-                mesh(index).and_then(|mesh| {
-                    if mesh.indices.len() % 3 != 0 {
-                        return Err(BakedError::Mesh(
-                            "a collider's indices are not whole triangles".into(),
-                        ));
-                    }
-                    Ok(TriangleCollider {
-                        positions: mesh.positions,
-                        indices: mesh.indices,
-                    })
-                })
-            })
-            .transpose()?;
         groups.push(MergedGroup {
             id: group.id,
             storey: group.storey,
@@ -509,7 +518,6 @@ fn decode_level(level: ManifestLevel, mesh: &MeshOf<'_>) -> Result<BakedLevel, B
             bounds: group
                 .bounds
                 .map(|[a, b]| [DVec3::from_array(a), DVec3::from_array(b)]),
-            collider,
         });
     }
     Ok(BakedLevel {
@@ -586,6 +594,8 @@ struct ManifestElement {
     material_slot: String,
     is_cut: bool,
     side: Side,
+    #[serde(default, skip_serializing_if = "crate::ZoneId::is_exterior")]
+    zone: crate::ZoneId,
     mesh: u32,
 }
 
@@ -596,13 +606,14 @@ struct ManifestGroup {
     operands: Vec<(String, String)>,
     batches: Vec<ManifestBatch>,
     bounds: Option<[[f64; 3]; 2]>,
-    collider: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct ManifestBatch {
     binding: Binding,
     side: Side,
+    #[serde(default, skip_serializing_if = "crate::ZoneId::is_exterior")]
+    zone: crate::ZoneId,
     mesh: u32,
 }
 

@@ -11,8 +11,8 @@
 use std::collections::BTreeMap;
 
 use ashlar::{
-    BakedBuilding, BakedLevel, Building, Collision, DamageLog, ElementMesh, GeometryMesher,
-    LodPolicy, MeshError, MeshedBuilding, Part, Shape,
+    BakedBuilding, BakedLevel, Building, Collision, ElementMesh, GeometryMesher, LodPolicy,
+    MeshError, MeshedBuilding, Part, Shape, Side,
 };
 
 use crate::{batches, error, mesh_building, mesh_element, mesh_groups};
@@ -38,6 +38,10 @@ use crate::{batches, error, mesh_building, mesh_element, mesh_groups};
 /// A policy [`LodPolicy::check`] refuses, at `levels[n].cell`; the first
 /// element or group the mesher refuses, by path; or a simplification that no
 /// longer validates, which would be a bug.
+#[allow(
+    clippy::too_many_lines,
+    reason = "evaluates each LOD level and strips dropped interiors"
+)]
 pub fn bake(
     building: &Building,
     ladder: &[LodPolicy],
@@ -55,14 +59,18 @@ pub fn bake(
     // Every level as placed pieces, concatenated or not: what the next level
     // compares against and reuses. Joining happens once all are meshed.
     let mut levels: Vec<BakedLevel> = Vec::with_capacity(ladder.len());
-    // The previous level's simplified parts, stripped of what does not change
-    // a surface, which is how a later level knows a part is unchanged.
-    let mut previous: BTreeMap<String, Part> = BTreeMap::new();
+    // The previous level's simplified parts and interior policy, stripped of
+    // what does not change a surface, which is how a later level knows a part
+    // is unchanged.
+    let mut previous: BTreeMap<String, (Part, bool)> = BTreeMap::new();
     for (index, policy) in ladder.iter().enumerate() {
         // A cell changes how the level is stored, not what is meshed, so level
         // zero takes the authored meshes whenever it simplifies nothing.
         if index == 0 && !policy.simplifies() {
-            previous = used_parts(building);
+            previous = used_parts(building)
+                .into_iter()
+                .map(|(id, part)| (id, (part, false)))
+                .collect();
             levels.push(BakedLevel {
                 until: policy.until,
                 parts: authored.parts.clone(),
@@ -91,7 +99,11 @@ pub fn bake(
         for (id, part) in &current {
             let reused = levels
                 .last()
-                .filter(|_| previous.get(id) == Some(part))
+                .filter(|_| {
+                    previous.get(id).is_some_and(|(prev_part, prev_drop)| {
+                        prev_part == part && *prev_drop == policy.drop_interior
+                    })
+                })
                 .and_then(|level| level.parts.get(id));
             if let Some(meshes) = reused {
                 parts.insert(id.clone(), meshes.clone());
@@ -105,22 +117,34 @@ pub fn bake(
                 }
                 let mesh = mesh_element(id, element, mesher, weld)
                     .map_err(|e| error(&format!("levels[{index}].{}", e.path), e.reason))?;
-                elements.extend(batches(element, mesh, weld));
+                elements.extend(
+                    batches(element, mesh, weld)
+                        .into_iter()
+                        .filter(|batch| !(policy.drop_interior && batch.side == Side::Interior)),
+                );
             }
             parts.insert(id.clone(), elements);
         }
-        let groups = match levels.last() {
+        let mut groups = match levels.last() {
             Some(level) if merging && !changed => level.groups.clone(),
             _ if merging => mesh_groups(&simplified, mesher, weld)
                 .map_err(|e| error(&format!("levels[{index}].{}", e.path), e.reason))?,
             _ => Vec::new(),
         };
+        if policy.drop_interior {
+            for group in &mut groups {
+                group.batches.retain(|batch| batch.side != Side::Interior);
+            }
+        }
         levels.push(BakedLevel {
             until: policy.until,
             parts,
             groups,
         });
-        previous = current;
+        previous = current
+            .into_iter()
+            .map(|(id, part)| (id, (part, policy.drop_interior)))
+            .collect();
     }
     let levels = levels
         .into_iter()
@@ -159,7 +183,6 @@ fn concatenate(
         part_colliders: BTreeMap::new(),
         part_portals: BTreeMap::new(),
         groups: level.groups,
-        damage: DamageLog::default(),
     };
     let groups = meshed
         .concatenated(cell)
@@ -199,12 +222,14 @@ fn unmark(shape: &mut Shape) {
                 unmark(&mut cutter.shape);
             }
         }
-        Shape::Union { solids } => {
+        Shape::Union { solids } | Shape::Intersection { solids } => {
             for solid in solids {
                 unmark(&mut solid.shape);
             }
         }
-        Shape::Array { solid, .. } | Shape::Mirror { solid, .. } => unmark(&mut solid.shape),
+        Shape::Array { solid, .. } | Shape::Mirror { solid, .. } | Shape::Deform { solid, .. } => {
+            unmark(&mut solid.shape);
+        }
         _ => {}
     }
 }

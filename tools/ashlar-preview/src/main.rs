@@ -6,6 +6,10 @@ use anyhow::Result;
 use ashlar_preview::{Catalog, Options, Scene, run};
 use ashlar_showcase as showcase;
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "registers the complete preview scene catalog in one table"
+)]
 fn catalog() -> Catalog {
     let mut catalog = Catalog::new();
     for (name, scene, display) in showcase::Scene::ALL {
@@ -77,6 +81,91 @@ fn catalog() -> Catalog {
             .graphs(showcase::materials::graphs),
         );
     }
+    catalog = catalog
+        .scene(
+            Scene::meshed("outcrop", || Ok(showcase::organic::outcrop()?))
+                .display_name("Geological cliff & boulder outcrop")
+                .materials(showcase::library::materials)
+                .graphs(showcase::materials::graphs),
+        )
+        .scene(
+            Scene::meshed("grove", || Ok(showcase::organic::grove()?))
+                .display_name("Broadleaf & conifer grove")
+                .materials(showcase::library::materials)
+                .graphs(showcase::materials::graphs),
+        )
+        .scene(
+            Scene::meshed("alpine", || {
+                let villa = showcase::villa::building()?;
+                let meshed = ashlar_manifold::mesh_building(
+                    &villa,
+                    &ashlar_manifold::ManifoldMesher::default(),
+                )?;
+                let props = showcase::organic::alpine_props()?;
+                Ok(meshed.with_props(&props)?)
+            })
+            .display_name("Alpine villa, terrain & forest")
+            .materials(showcase::library::materials)
+            .graphs(showcase::materials::graphs),
+        )
+        .scene(
+            Scene::meshed("autumn-grove", || Ok(showcase::organic::autumn_grove()?))
+                .display_name("Autumn silver birch & oak woodland")
+                .materials(showcase::library::materials)
+                .graphs(showcase::materials::graphs),
+        )
+        .scene(
+            Scene::meshed("canyon", || Ok(showcase::organic::canyon()?))
+                .display_name("Arid red-sandstone canyon & hoodoos")
+                .materials(showcase::library::materials)
+                .graphs(showcase::materials::graphs),
+        )
+        .scene(
+            Scene::meshed("timberline", || {
+                let cottage = showcase::cottage::building()?;
+                let meshed = ashlar_manifold::mesh_building(
+                    &cottage,
+                    &ashlar_manifold::ManifoldMesher::default(),
+                )?;
+                let props = showcase::organic::timberline_props()?;
+                Ok(meshed.with_props(&props)?)
+            })
+            .display_name("Snowy timberline cottage & basalt crags")
+            .materials(showcase::library::materials)
+            .graphs(showcase::materials::graphs),
+        )
+        .scene(
+            Scene::meshed("mediterranean", || Ok(showcase::organic::mediterranean()?))
+                .display_name("Mediterranean olive & cypress hillside")
+                .materials(showcase::library::materials)
+                .graphs(showcase::materials::graphs),
+        )
+        .scene(
+            Scene::meshed("river-hamlet", || {
+                let (bldg, props) = showcase::hamlet::river_hamlet_parts()?;
+                let meshed = ashlar_manifold::mesh_building(
+                    &bldg,
+                    &ashlar_manifold::ManifoldMesher::default(),
+                )?;
+                Ok(meshed.with_props(&props)?)
+            })
+            .display_name("River valley hamlet: stone keep, arch bridge & cottage")
+            .materials(showcase::library::materials)
+            .graphs(showcase::materials::graphs),
+        )
+        .scene(
+            Scene::meshed("river-kingdom", || {
+                let (bldg, props) = showcase::world::river_kingdom_parts()?;
+                let meshed = ashlar_manifold::mesh_building(
+                    &bldg,
+                    &ashlar_manifold::ManifoldMesher::default(),
+                )?;
+                Ok(meshed.with_props(&props)?)
+            })
+            .display_name("Stitched 2x2 multi-chunk river kingdom (104m x 104m)")
+            .materials(showcase::library::materials)
+            .graphs(showcase::materials::graphs),
+        );
     catalog.default_scene("outpost")
 }
 

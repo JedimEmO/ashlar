@@ -21,12 +21,13 @@ use ashlar_material::{
     SurfaceOutput, WeaveOutput, WeavePattern,
     ir::{Filter, IrType, Op, Target},
     nodes::{
-        Adjust, Blend, Blur, Bricks, Buffer, CircleMap, CircleSplatter, Clamp, Colorize, Combine,
-        Combine2, Curvature, Curve, CutFlag, Decompose, Dilate, Direction, DirectionalWarp,
-        Distance, EdgeDetect, Erode, GradientWarp, GraphInput, HeightToMask, IntensityWarp, Invert,
-        Kaleidoscope, Levels, Math, Mirror, Mix, Noise, NormalFromHeight, OcclusionFromHeight,
-        Pattern, PatternKind, Scratches, SdfCombine, SdfMask, Shape, Subgraph, Switch, Tile, Tiles,
-        Time, Transform, Triplanar, Uv, Voronoi, Warp, Weave, WorldMask, WorldNormal, WorldPos,
+        Adjust, AnisotropicStreak, Blend, Blur, Bricks, Buffer, CellEdge, CellTilt, CellUv,
+        CircleMap, CircleSplatter, Clamp, Colorize, Combine, Combine2, Curvature, Curve, CutFlag,
+        Decompose, Dilate, Direction, DirectionalWarp, Distance, EdgeDetect, Erode, GradientWarp,
+        GraphInput, HammeredMetal, HeightToMask, IntensityWarp, Invert, Kaleidoscope, Levels, Math,
+        Mirror, Mix, Noise, NormalFromHeight, OcclusionFromHeight, Pattern, PatternKind, Scratches,
+        SdfCombine, SdfMask, Shape, Splatter, Subgraph, Switch, Tile, Tiles, Time, Transform,
+        Triplanar, Uv, Voronoi, Warp, Weave, WoodGrain, WorldMask, WorldNormal, WorldPos,
     },
     partition::{Partition, partition},
     stdlib,
@@ -812,6 +813,77 @@ fn node_graphs() -> Vec<(&'static str, Partition)> {
                     .output(PbrOutput::new().roughness("n"))
             }),
         ),
+        (
+            "WoodGrain",
+            shifted(|b| {
+                b.node(
+                    "under",
+                    WoodGrain::new().periods(2, 2).rings(6).knot_count(1),
+                )
+                .node("n", Warp::new("under", Input::param("shift")))
+                .output(PbrOutput::new().roughness("n"))
+            }),
+        ),
+        (
+            "AnisotropicStreak",
+            shifted(|b| {
+                b.node("under", AnisotropicStreak::new().periods(2, 2).stretch(8))
+                    .node("n", Warp::new("under", Input::param("shift")))
+                    .output(PbrOutput::new().roughness("n"))
+            }),
+        ),
+        (
+            "HammeredMetal",
+            shifted(|b| {
+                b.node("under", HammeredMetal::new().period(8))
+                    .node("n", Warp::new("under", Input::param("shift")))
+                    .output(PbrOutput::new().roughness("n"))
+            }),
+        ),
+        (
+            "Splatter",
+            shifted(|b| {
+                b.node("src", noise())
+                    .node(
+                        "under",
+                        Splatter::new("src")
+                            .counts(4, 4)
+                            .row_offset(0.5)
+                            .scale(1.1)
+                            .rotation_variation(0.25),
+                    )
+                    .node("n", Warp::new("under", Input::param("shift")))
+                    .output(PbrOutput::new().roughness("n"))
+            }),
+        ),
+        (
+            "CellUv",
+            shifted(|b| {
+                b.node("id", Bricks::new().output(BrickOutput::Id))
+                    .node("cuv", CellUv::new("id").variation(0.5))
+                    .node("under", Decompose::new("cuv", Channel::R))
+                    .node("n", Warp::new("under", Input::param("shift")))
+                    .output(PbrOutput::new().roughness("n"))
+            }),
+        ),
+        (
+            "CellTilt",
+            shifted(|b| {
+                b.node("id", Bricks::new().output(BrickOutput::Id))
+                    .node("under", CellTilt::new("id").amount(0.4))
+                    .node("n", Warp::new("under", Input::param("shift")))
+                    .output(PbrOutput::new().roughness("n"))
+            }),
+        ),
+        (
+            "CellEdge",
+            shifted(|b| {
+                b.node("id", Bricks::new().output(BrickOutput::Id))
+                    .node("under", CellEdge::new("id").width(0.03))
+                    .node("n", Warp::new("under", Input::param("shift")))
+                    .output(PbrOutput::new().roughness("n"))
+            }),
+        ),
     ];
     graphs.push(("Subgraph", subgraph()));
     graphs.push(("GraphInput", bound_input()));
@@ -938,6 +1010,9 @@ fn every_node_that_can_be_runtime_is_runtime() {
         "Dilate",
         "Curvature",
         "EdgeDetect",
+        "CellUv",
+        "CellTilt",
+        "CellEdge",
         "a directional Blur",
         "a slope Blur",
         "a slope Direction",
@@ -1615,7 +1690,7 @@ fn every_stage_of_a_compute_bake_emits_a_module_naga_takes() {
     // per buffered plane. A drop here is coverage quietly going away, and a
     // rise is a graph that grew a plane; either way, read the diff and move
     // the number deliberately.
-    assert_eq!(stages, 164, "the shipped library's stages");
+    assert_eq!(stages, 199, "the shipped library's stages");
 }
 
 #[test]
