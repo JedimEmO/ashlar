@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use glam::{DVec2, DVec3};
 
-use crate::{FaceSource, MergedGroup, TriangleMesh};
+use crate::{FaceSource, MergedGroup, TriangleMesh, VertexData};
 
 /// Minimum signed area for a 2D contour or triangle to count as non-degenerate.
 const AREA_EPSILON: f64 = 1e-12;
@@ -201,97 +201,240 @@ fn earcut_indexed_2d(
         local_to_id[local] = id;
     }
 
-    let mut triangles = Vec::with_capacity(ring.len().saturating_sub(2));
-    let mut guard = ring.len() * ring.len() + 16;
-    while ring.len() > 3 {
-        if guard == 0 {
-            return None;
-        }
-        guard -= 1;
-
-        // Drop consecutive duplicate vertices produced when a bridge collapses.
-        let mut cleaned = false;
-        for i in 0..ring.len() {
-            if ring[i] == ring[(i + 1) % ring.len()] {
-                ring.remove(i);
-                cleaned = true;
-                break;
-            }
-        }
-        if cleaned {
-            continue;
-        }
-        if ring.len() <= 3 {
-            break;
-        }
-
-        let n = ring.len();
-        let mut best_ear: Option<(usize, f64)> = None;
-        for i in 0..n {
-            let prev = ring[(i + n - 1) % n];
-            let curr = ring[i];
-            let next = ring[(i + 1) % n];
-            if prev == curr || curr == next || prev == next {
-                continue;
-            }
-            let a = all_pts[prev];
-            let b = all_pts[curr];
-            let c = all_pts[next];
-            let area2 = cross_2d(a, b, c);
-            if area2 <= AREA_EPSILON {
-                continue;
-            }
-            let mut contains_other = false;
-            for &other in &ring {
-                if other == prev || other == curr || other == next {
-                    continue;
-                }
-                let p = all_pts[other];
-                if (p - a).length_squared() < 1e-20
-                    || (p - b).length_squared() < 1e-20
-                    || (p - c).length_squared() < 1e-20
-                {
-                    continue;
-                }
-                if point_in_triangle_2d(p, a, b, c) {
-                    contains_other = true;
-                    break;
-                }
-            }
-            if contains_other {
-                continue;
-            }
-            let score = min_triangle_angle_2d(a, b, c);
-            if best_ear.is_none_or(|(_, best)| score > best) {
-                best_ear = Some((i, score));
-            }
-        }
-
-        if let Some((ear_idx, _)) = best_ear {
-            let prev = ring[(ear_idx + n - 1) % n];
-            let curr = ring[ear_idx];
-            let next = ring[(ear_idx + 1) % n];
-            triangles.push([prev, curr, next]);
-            ring.remove(ear_idx);
-        } else {
-            return None;
-        }
-    }
-
-    if ring.len() == 3 && ring[0] != ring[1] && ring[1] != ring[2] && ring[0] != ring[2] {
-        let a = all_pts[ring[0]];
-        let b = all_pts[ring[1]];
-        let c = all_pts[ring[2]];
-        if cross_2d(a, b, c) > AREA_EPSILON {
-            triangles.push([ring[0], ring[1], ring[2]]);
-        }
-    }
-
+    let mut triangles = EarRing::new(&ring, &all_pts).clip()?;
     if triangles.is_empty() {
         return None;
     }
     lawson_flip_2d(&all_pts, &mut triangles);
     Some((local_to_id, triangles, all_pts))
+}
+
+/// A bridged ring being clipped one ear at a time, fattest ear first.
+///
+/// Choosing the fattest ear means every candidate's status must be known
+/// before each clip. Re-testing every candidate against every vertex made a
+/// ring of `n` vertices cost `O(n^3)`, which a 2048-segment circle cap turned
+/// into most of a minute. The status is cached instead and only what a clip
+/// can change is re-tested:
+///
+/// - Only a reflex (or straight) vertex can lie inside the triangle of a
+///   convex one without some reflex vertex lying there too, so containment
+///   is tested against the reflex vertices alone.
+/// - Clipping an ear changes the triangles of its two neighbours only, and
+///   only makes their interior angles smaller, so a reflex vertex can turn
+///   convex but never the reverse.
+/// - A vertex that was not an ear stays one that is not until the reflex
+///   vertex blocking it turns convex or is removed, so each records its
+///   blocker and is re-tested when that happens.
+///
+/// A convex ring therefore costs `O(n^2)`: `n` clips, each a linear scan for
+/// the fattest cached ear. Re-tests triggered by a blocker turning convex add
+/// `O(r)` each for `r` reflex vertices, which stays small for the outlines
+/// this crate meshes. Vertices are visited in ring order and ties keep the
+/// first, so the result is the one the uncached clipper gave.
+struct EarRing<'a> {
+    ids: &'a [usize],
+    pts: &'a [DVec2],
+    prev: Vec<usize>,
+    next: Vec<usize>,
+    alive: Vec<bool>,
+    remaining: usize,
+    convex: Vec<bool>,
+    /// Minimum angle of the ear at each slot, `None` when it is not an ear.
+    score: Vec<Option<f64>>,
+    /// The reflex slot found inside a slot's triangle when it was last tested.
+    blocker: Vec<Option<usize>>,
+    /// Slots that recorded each slot as their blocker; may hold stale entries.
+    blocked_by: Vec<Vec<usize>>,
+    /// Every slot that has been reflex; filtered by `alive` and `convex` on use.
+    reflex: Vec<usize>,
+    listed: Vec<bool>,
+}
+
+impl<'a> EarRing<'a> {
+    fn new(ids: &'a [usize], pts: &'a [DVec2]) -> Self {
+        let n = ids.len();
+        Self {
+            ids,
+            pts,
+            prev: (0..n).map(|i| (i + n - 1) % n).collect(),
+            next: (0..n).map(|i| (i + 1) % n).collect(),
+            alive: vec![true; n],
+            remaining: n,
+            convex: vec![false; n],
+            score: vec![None; n],
+            blocker: vec![None; n],
+            blocked_by: vec![Vec::new(); n],
+            reflex: Vec::new(),
+            listed: vec![false; n],
+        }
+    }
+
+    fn pos(&self, slot: usize) -> DVec2 {
+        self.pts[self.ids[slot]]
+    }
+
+    fn alive_slots(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.ids.len()).filter(|&s| self.alive[s])
+    }
+
+    /// Clip the ring to triangles of payload ids, or `None` when no ear can
+    /// be found or the ring does not close.
+    fn clip(mut self) -> Option<Vec<[usize; 3]>> {
+        // Drop consecutive duplicates a collapsed bridge leaves behind.
+        while self.remaining > 3 {
+            let Some(dup) = self
+                .alive_slots()
+                .find(|&s| self.ids[s] == self.ids[self.next[s]])
+            else {
+                break;
+            };
+            self.unlink(dup);
+        }
+        self.reevaluate_all();
+
+        let mut triangles = Vec::with_capacity(self.remaining.saturating_sub(2));
+        let mut rescanned = false;
+        while self.remaining > 3 {
+            let mut best: Option<(usize, f64)> = None;
+            for slot in self.alive_slots() {
+                if let Some(score) = self.score[slot]
+                    && best.is_none_or(|(_, b)| score > b)
+                {
+                    best = Some((slot, score));
+                }
+            }
+            let Some((ear, _)) = best else {
+                // The cache is exact by the argument on the type; a full
+                // re-test before giving up costs nothing on success.
+                if rescanned {
+                    return None;
+                }
+                rescanned = true;
+                self.reevaluate_all();
+                continue;
+            };
+            rescanned = false;
+            triangles.push([
+                self.ids[self.prev[ear]],
+                self.ids[ear],
+                self.ids[self.next[ear]],
+            ]);
+            let (mut left, right) = self.unlink(ear);
+            while self.remaining > 3 && self.ids[left] == self.ids[right] {
+                left = self.unlink(left).0;
+            }
+            let lost_convexity = self.refresh(left) | self.refresh(right);
+            if lost_convexity {
+                self.reevaluate_all();
+            }
+        }
+
+        let last: Vec<usize> = self.alive_slots().map(|s| self.ids[s]).collect();
+        if let [a, b, c] = last[..]
+            && a != b
+            && b != c
+            && a != c
+            && cross_2d(self.pts[a], self.pts[b], self.pts[c]) > AREA_EPSILON
+        {
+            triangles.push([a, b, c]);
+        }
+        Some(triangles)
+    }
+
+    /// Remove `slot` from the ring, re-testing whatever it blocked, and
+    /// return its former neighbours.
+    fn unlink(&mut self, slot: usize) -> (usize, usize) {
+        let (p, n) = (self.prev[slot], self.next[slot]);
+        self.next[p] = n;
+        self.prev[n] = p;
+        self.alive[slot] = false;
+        self.remaining -= 1;
+        self.release(slot);
+        (p, n)
+    }
+
+    /// Recompute convexity and ear status of `slot` after a neighbour
+    /// changed. Returns whether a convex vertex became reflex, which the
+    /// cache does not track incrementally.
+    fn refresh(&mut self, slot: usize) -> bool {
+        let was_convex = self.convex[slot];
+        self.update_convexity(slot);
+        self.evaluate(slot);
+        if !was_convex && self.convex[slot] {
+            self.release(slot);
+        }
+        was_convex && !self.convex[slot]
+    }
+
+    /// Re-test the slots `slot` was blocking, now that it no longer blocks.
+    fn release(&mut self, slot: usize) {
+        for blocked in std::mem::take(&mut self.blocked_by[slot]) {
+            if self.alive[blocked] && self.blocker[blocked] == Some(slot) {
+                self.evaluate(blocked);
+            }
+        }
+    }
+
+    fn reevaluate_all(&mut self) {
+        let slots: Vec<usize> = self.alive_slots().collect();
+        for &slot in &slots {
+            self.update_convexity(slot);
+        }
+        for blocked in &mut self.blocked_by {
+            blocked.clear();
+        }
+        for slot in slots {
+            self.evaluate(slot);
+        }
+    }
+
+    fn update_convexity(&mut self, slot: usize) {
+        let (p, n) = (self.prev[slot], self.next[slot]);
+        let distinct = self.ids[p] != self.ids[slot]
+            && self.ids[slot] != self.ids[n]
+            && self.ids[p] != self.ids[n];
+        self.convex[slot] =
+            distinct && cross_2d(self.pos(p), self.pos(slot), self.pos(n)) > AREA_EPSILON;
+        if !self.convex[slot] && !self.listed[slot] {
+            self.listed[slot] = true;
+            self.reflex.push(slot);
+        }
+    }
+
+    fn evaluate(&mut self, slot: usize) {
+        self.score[slot] = None;
+        self.blocker[slot] = None;
+        if !self.convex[slot] {
+            return;
+        }
+        let (p, n) = (self.prev[slot], self.next[slot]);
+        let (id_a, id_b, id_c) = (self.ids[p], self.ids[slot], self.ids[n]);
+        let (a, b, c) = (self.pos(p), self.pos(slot), self.pos(n));
+        let blocker = self.reflex.iter().copied().find(|&other| {
+            if !self.alive[other] || self.convex[other] {
+                return false;
+            }
+            let id = self.ids[other];
+            if id == id_a || id == id_b || id == id_c {
+                return false;
+            }
+            let q = self.pts[id];
+            if (q - a).length_squared() < 1e-20
+                || (q - b).length_squared() < 1e-20
+                || (q - c).length_squared() < 1e-20
+            {
+                return false;
+            }
+            point_in_triangle_2d(q, a, b, c)
+        });
+        if let Some(other) = blocker {
+            self.blocker[slot] = Some(other);
+            self.blocked_by[other].push(slot);
+        } else {
+            self.score[slot] = Some(min_triangle_angle_2d(a, b, c));
+        }
+    }
 }
 
 /// David Eberly's horizontal ray-visibility bridge from a hole's rightmost
@@ -371,14 +514,19 @@ fn find_hole_bridge(m: DVec2, outer: &[DVec2]) -> Option<usize> {
 
 /// Flip interior diagonals of a 2D triangulation whenever doing so strictly
 /// increases the minimum interior angle of the two adjacent triangles.
+///
+/// A flip locks both of its triangles for the rest of the pass and the
+/// passes are capped, so a triangulation that has not converged when the cap
+/// is reached depends on the order the edges were tried in. The edges are
+/// walked in sorted order, so that order, and the cooked mesh, is the same
+/// on every run.
 fn lawson_flip_2d(pts: &[DVec2], triangles: &mut [[usize; 3]]) {
     if triangles.len() < 2 {
         return;
     }
     let max_passes = triangles.len().min(16);
     for _ in 0..max_passes {
-        let mut edge_map: HashMap<(usize, usize), (usize, usize)> =
-            HashMap::with_capacity(triangles.len() * 3);
+        let mut edge_map: BTreeMap<(usize, usize), (usize, usize)> = BTreeMap::new();
         for (t_idx, tri) in triangles.iter().enumerate() {
             for e in 0..3 {
                 edge_map.insert((tri[e], tri[(e + 1) % 3]), (t_idx, (e + 2) % 3));
@@ -777,29 +925,96 @@ fn clip_half_plane_2d(subject: &[DVec2], edge_a: DVec2, edge_b: DVec2) -> Vec<DV
     out
 }
 
-/// Overlap area of two 2D counter-clockwise triangles.
-fn triangle_overlap_area_2d(tri_a: [DVec2; 3], tri_b: [DVec2; 3]) -> f64 {
-    let mut poly = tri_a.to_vec();
-    if signed_area_2d(&poly) < 0.0 {
-        poly.reverse();
-    }
-    let mut clip = tri_b;
-    if signed_area_2d(&clip) < 0.0 {
-        clip.swap(1, 2);
-    }
+/// Most convex pieces the uncovered part of one triangle is tracked in before
+/// [`cull_coplanar_abutments`] gives up and keeps the triangle.
+const MAX_UNCOVERED_PIECES: usize = 256;
+
+/// The parts of convex counter-clockwise `subject` outside counter-clockwise
+/// triangle `cutter`, as disjoint convex polygons: for each cutter edge in
+/// turn, what lies outside it is kept and the rest is carried on.
+fn subtract_triangle_2d(subject: &[DVec2], cutter: [DVec2; 3], out: &mut Vec<Vec<DVec2>>) {
+    let mut rest = subject.to_vec();
     for e in 0..3 {
-        poly = clip_half_plane_2d(&poly, clip[e], clip[(e + 1) % 3]);
-        if poly.len() < 3 {
-            return 0.0;
+        let (a, b) = (cutter[e], cutter[(e + 1) % 3]);
+        let outside = clip_half_plane_2d(&rest, b, a);
+        if outside.len() >= 3 && signed_area_2d(&outside) > AREA_EPSILON {
+            out.push(outside);
+        }
+        rest = clip_half_plane_2d(&rest, a, b);
+        if rest.len() < 3 || signed_area_2d(&rest) <= AREA_EPSILON {
+            return;
         }
     }
-    signed_area_2d(&poly).max(0.0)
+}
+
+/// Keep the faces of `mesh` whose flag in `drop` is false, with every vertex
+/// stream of the vertices they still use.
+fn without_faces(mesh: &TriangleMesh, drop: &[bool]) -> TriangleMesh {
+    let mut remap = vec![u32::MAX; mesh.positions.len()];
+    let mut kept_vertices: Vec<usize> = Vec::new();
+    let mut indices = Vec::with_capacity(mesh.indices.len());
+    let mut sources = Vec::with_capacity(mesh.sources.len());
+    for (face, corners) in mesh.corners().enumerate() {
+        if drop.get(face).copied().unwrap_or(false) {
+            continue;
+        }
+        for corner in corners {
+            if remap[corner] == u32::MAX {
+                remap[corner] = u32::try_from(kept_vertices.len()).expect("vertex count fits u32");
+                kept_vertices.push(corner);
+            }
+            indices.push(remap[corner]);
+        }
+        sources.push(mesh.sources.get(face).copied().unwrap_or(FaceSource::BODY));
+    }
+    let pick = |values: &[_]| kept_vertices.iter().map(|&i| values[i]).collect::<Vec<_>>();
+    let attributes = mesh
+        .attributes
+        .iter()
+        .map(|(name, data)| {
+            let data = match data {
+                VertexData::F32(v) => {
+                    VertexData::F32(kept_vertices.iter().map(|&i| v[i]).collect())
+                }
+                VertexData::F32x2(v) => {
+                    VertexData::F32x2(kept_vertices.iter().map(|&i| v[i]).collect())
+                }
+                VertexData::F32x3(v) => {
+                    VertexData::F32x3(kept_vertices.iter().map(|&i| v[i]).collect())
+                }
+                VertexData::F32x4(v) => {
+                    VertexData::F32x4(kept_vertices.iter().map(|&i| v[i]).collect())
+                }
+                VertexData::U32(v) => {
+                    VertexData::U32(kept_vertices.iter().map(|&i| v[i]).collect())
+                }
+            };
+            (name.clone(), data)
+        })
+        .collect();
+    TriangleMesh {
+        positions: pick(&mesh.positions),
+        normals: pick(&mesh.normals),
+        uvs: kept_vertices.iter().map(|&i| mesh.uvs[i]).collect(),
+        indices,
+        sources,
+        colors: mesh
+            .colors
+            .as_ref()
+            .map(|colors| kept_vertices.iter().map(|&i| colors[i]).collect()),
+        attributes,
+    }
 }
 
 /// Cull hidden internal coplanar abutment triangles (`n_a ≈ -n_b` within
 /// `distance_tolerance` metres, 100% covered by opposite-facing triangles of
 /// another group or batch) across `groups`. Returns the number of culled
 /// triangles.
+///
+/// Cover is the union of the opposing triangles, not the sum of their
+/// overlaps: two batches that overlap each other over one half of a face
+/// leave the other half exposed. A batch that loses faces keeps its vertex
+/// colours and attributes, and its winding and welding are untouched.
 pub fn cull_coplanar_abutments(groups: &mut [MergedGroup], distance_tolerance: f64) -> usize {
     struct Entry {
         group_idx: usize,
@@ -869,7 +1084,7 @@ pub fn cull_coplanar_abutments(groups: &mut [MergedGroup], distance_tolerance: f
         }
     }
 
-    let mut drop_flags: HashMap<(usize, usize), Vec<bool>> = HashMap::new();
+    let mut drop_flags: BTreeMap<(usize, usize), Vec<bool>> = BTreeMap::new();
     let mut culled = 0usize;
     let mut seen_candidates: Vec<usize> = Vec::new();
 
@@ -896,9 +1111,13 @@ pub fn cull_coplanar_abutments(groups: &mut [MergedGroup], distance_tolerance: f
         let (tu, tv) = tangent_basis(a.normal);
         let origin = a.points[0];
         let proj = |p: DVec3| DVec2::new((p - origin).dot(tu), (p - origin).dot(tv));
-        let tri_a_2d = a.points.map(proj);
-
-        let mut covered_area = 0.0;
+        let mut tri_a_2d = a.points.map(proj).to_vec();
+        if signed_area_2d(&tri_a_2d) < 0.0 {
+            tri_a_2d.reverse();
+        }
+        let exposed_limit = a.area * 0.001;
+        let mut uncovered = vec![tri_a_2d];
+        let mut covered = false;
         for &idx_b in &seen_candidates {
             if idx_b == idx_a {
                 continue;
@@ -926,13 +1145,26 @@ pub fn cull_coplanar_abutments(groups: &mut [MergedGroup], distance_tolerance: f
             {
                 continue;
             }
-            covered_area += triangle_overlap_area_2d(tri_a_2d, b.points.map(proj));
-            if covered_area >= a.area * 0.999 {
+            let mut cutter = b.points.map(proj);
+            if signed_area_2d(&cutter) < 0.0 {
+                cutter.swap(1, 2);
+            }
+            let mut remaining = Vec::with_capacity(uncovered.len());
+            for piece in &uncovered {
+                subtract_triangle_2d(piece, cutter, &mut remaining);
+            }
+            uncovered = remaining;
+            let exposed: f64 = uncovered.iter().map(|piece| signed_area_2d(piece)).sum();
+            if exposed <= exposed_limit {
+                covered = true;
+                break;
+            }
+            if uncovered.len() > MAX_UNCOVERED_PIECES {
                 break;
             }
         }
 
-        if covered_area >= a.area * 0.999 {
+        if covered {
             let flags = drop_flags
                 .entry((a.group_idx, a.batch_idx))
                 .or_insert_with(|| {
@@ -949,21 +1181,8 @@ pub fn cull_coplanar_abutments(groups: &mut [MergedGroup], distance_tolerance: f
     }
 
     for ((g_idx, b_idx), flags) in drop_flags {
-        let old = &groups[g_idx].batches[b_idx].mesh;
-        let mut rebuilt = TriangleMesh::default();
-        for (face, corners) in old.corners().enumerate() {
-            if flags.get(face).copied().unwrap_or(false) {
-                continue;
-            }
-            rebuilt.push_triangle(
-                corners.map(|i| old.positions[i]),
-                corners.map(|i| old.normals[i]),
-                corners.map(|i| old.uvs[i]),
-                old.sources.get(face).copied().unwrap_or(FaceSource::BODY),
-            );
-        }
-        rebuilt.weld(crate::WELD_TOLERANCE);
-        groups[g_idx].batches[b_idx].mesh = rebuilt;
+        let mesh = &mut groups[g_idx].batches[b_idx].mesh;
+        *mesh = without_faces(mesh, &flags);
     }
 
     culled
@@ -1018,5 +1237,187 @@ mod tests {
         assert_eq!(out_pos.len(), 4, "interior Steiner vertex was removed");
         assert_eq!(out_idx.len(), 6, "4 triangles reduced to 2 clean triangles");
         assert_eq!(out_src.len(), 2);
+    }
+
+    /// A long, thin convex outline fanned from one vertex: far more sliver
+    /// flips than the pass cap allows, so the result depends on the order the
+    /// flips are tried in.
+    fn sliver_fan() -> (Vec<DVec2>, Vec<[usize; 3]>) {
+        let n = 160;
+        let pts: Vec<DVec2> = (0..n)
+            .map(|i| {
+                let angle = std::f64::consts::TAU * f64::from(i) / f64::from(n);
+                let wobble = 1.0 + 0.03 * (f64::from(i) * 1.7).sin();
+                DVec2::new(12.0 * angle.cos() * wobble, 0.8 * angle.sin() * wobble)
+            })
+            .collect();
+        let tris = (1..pts.len() - 1).map(|i| [0, i, i + 1]).collect();
+        (pts, tris)
+    }
+
+    #[test]
+    fn lawson_flips_give_the_same_triangulation_every_time() {
+        let (pts, tris) = sliver_fan();
+        let mut first = tris.clone();
+        lawson_flip_2d(&pts, &mut first);
+        assert_ne!(first, tris, "the fan has slivers to flip");
+        for _ in 0..24 {
+            let mut again = tris.clone();
+            lawson_flip_2d(&pts, &mut again);
+            assert_eq!(again, first, "flip order must not depend on hashing");
+        }
+    }
+
+    fn triangulated_area(pts: &[DVec2], tris: &[[usize; 3]]) -> f64 {
+        tris.iter()
+            .map(|&[a, b, c]| {
+                let area = cross_2d(pts[a], pts[b], pts[c]) * 0.5;
+                assert!(area > 0.0, "every triangle is counter-clockwise");
+                area
+            })
+            .sum()
+    }
+
+    #[test]
+    fn earcut_handles_the_largest_circle_a_profile_allows() {
+        // `Profile2D::circle` accepts 2048 segments; a cap of that circle must
+        // triangulate in well under a second rather than the minutes a cubic
+        // clipper takes.
+        let n = 2048;
+        let ring: Vec<DVec2> = (0..n)
+            .map(|i| {
+                let angle = std::f64::consts::TAU * f64::from(i) / f64::from(n);
+                DVec2::new(angle.cos(), angle.sin())
+            })
+            .collect();
+        let (pts, tris) = earcut_polygon_2d(&ring, &[]).expect("circle triangulates");
+        assert_eq!(tris.len(), ring.len() - 2);
+        let expected = signed_area_2d(&ring);
+        let area = triangulated_area(&pts, &tris);
+        assert!(
+            (area - expected).abs() < 1e-9 * expected,
+            "{area} != {expected}"
+        );
+    }
+
+    #[test]
+    fn earcut_triangulates_a_many_pointed_star_with_holes() {
+        // Half the outline is reflex, so ear tests must still see every
+        // vertex that can block an ear.
+        let points = 96;
+        let outer: Vec<DVec2> = (0..points * 2)
+            .map(|i| {
+                let angle = std::f64::consts::PI * f64::from(i) / f64::from(points);
+                let radius = if i % 2 == 0 { 10.0 } else { 7.0 };
+                DVec2::new(radius * angle.cos(), radius * angle.sin())
+            })
+            .collect();
+        let square = |cx: f64, cy: f64| {
+            vec![
+                DVec2::new(cx - 0.5, cy - 0.5),
+                DVec2::new(cx + 0.5, cy - 0.5),
+                DVec2::new(cx + 0.5, cy + 0.5),
+                DVec2::new(cx - 0.5, cy + 0.5),
+            ]
+        };
+        let holes = vec![square(-2.0, 0.0), square(2.0, 1.0)];
+        let (pts, tris) = earcut_polygon_2d(&outer, &holes).expect("star triangulates");
+        let hole_vertices: usize = holes.iter().map(Vec::len).sum();
+        assert_eq!(
+            tris.len(),
+            outer.len() + hole_vertices + 2 * holes.len() - 2
+        );
+        let expected = signed_area_2d(&outer) - 2.0;
+        let area = triangulated_area(&pts, &tris);
+        assert!(
+            (area - expected).abs() < 1e-9 * expected,
+            "{area} != {expected}"
+        );
+    }
+
+    fn face_mesh(triangles: &[[DVec3; 3]], with_vertex_data: bool) -> TriangleMesh {
+        let mut mesh = TriangleMesh::default();
+        for tri in triangles {
+            let normal = (tri[1] - tri[0]).cross(tri[2] - tri[0]).normalize();
+            mesh.push_triangle(*tri, [normal; 3], [[0.0, 0.0]; 3], FaceSource::BODY);
+        }
+        if with_vertex_data {
+            let count = mesh.positions.len();
+            mesh.colors = Some((0..count).map(|i| [i as f32, 0.5, 0.25, 1.0]).collect());
+            mesh.attributes.insert(
+                "weight".into(),
+                crate::VertexData::F32((0..count).map(|i| i as f32).collect()),
+            );
+        }
+        mesh
+    }
+
+    fn group(id: &str, mesh: TriangleMesh) -> MergedGroup {
+        MergedGroup {
+            id: id.into(),
+            storey: None,
+            operands: Vec::new(),
+            batches: vec![crate::GroupBatch {
+                binding: crate::Binding::new("m"),
+                side: crate::Side::Exterior,
+                zone: crate::ZoneId::Exterior,
+                mesh,
+            }],
+            bounds: None,
+        }
+    }
+
+    fn p(x: f64, y: f64) -> DVec3 {
+        DVec3::new(x, y, 0.0)
+    }
+
+    #[test]
+    fn a_face_half_covered_twice_is_not_culled() {
+        // Two other groups put the same downward triangle over the left half
+        // of an upward one. Their overlaps add up to the whole face, but half
+        // of it is still in the open.
+        let up = [p(0.0, 0.0), p(1.0, 0.0), p(0.0, 1.0)];
+        let half_down = [p(0.0, 0.0), p(0.0, 1.0), p(0.5, 0.0)];
+        let mut groups = vec![
+            group("a", face_mesh(&[up], false)),
+            group("b", face_mesh(&[half_down], false)),
+            group("c", face_mesh(&[half_down], false)),
+        ];
+        cull_coplanar_abutments(&mut groups, 5e-4);
+        assert_eq!(groups[0].batches[0].mesh.triangle_count(), 1);
+    }
+
+    #[test]
+    fn a_face_tiled_by_two_opposing_faces_is_culled_and_keeps_vertex_data() {
+        let up = [p(0.0, 0.0), p(1.0, 0.0), p(0.0, 1.0)];
+        let elsewhere = [
+            DVec3::new(5.0, 0.0, 3.0),
+            DVec3::new(6.0, 0.0, 3.0),
+            DVec3::new(5.0, 1.0, 3.0),
+        ];
+        let left_down = [p(0.0, 0.0), p(0.0, 1.0), p(0.5, 0.0)];
+        let right_down = [p(0.5, 0.0), p(0.0, 1.0), p(1.0, 0.0)];
+        let mut groups = vec![
+            group("a", face_mesh(&[up, elsewhere], true)),
+            group("b", face_mesh(&[left_down, right_down], false)),
+        ];
+        let culled = cull_coplanar_abutments(&mut groups, 5e-4);
+        // The upward face, and both downward halves, which it covers.
+        assert_eq!(culled, 3);
+        let kept = &groups[0].batches[0].mesh;
+        assert_eq!(kept.triangle_count(), 1);
+        assert!(
+            kept.is_consistent(),
+            "colours and attributes follow the kept vertices"
+        );
+        let colors = kept.colors.as_ref().expect("colours survive the cull");
+        assert_eq!(colors.len(), kept.positions.len());
+        let crate::VertexData::F32(weights) = &kept.attributes["weight"] else {
+            panic!("attribute kind is kept");
+        };
+        // The kept triangle was the second pushed, so its vertices were 3..6.
+        assert_eq!(weights, &vec![3.0, 4.0, 5.0]);
+        assert!((colors[0][0] - 3.0).abs() < f32::EPSILON);
+        assert_eq!(groups[1].batches[0].mesh.triangle_count(), 0);
     }
 }

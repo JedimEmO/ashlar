@@ -114,22 +114,119 @@ fn villa_meshes_cleanly_with_room_zones_portals_and_walkable_openings() {
     }
 }
 
-#[test]
-fn all_stair_shapes_and_roof_styles_mesh_watertight() {
-    let mesher = ManifoldMesher::default();
+/// Convex hull of points in 2D, counter-clockwise (Andrew's monotone chain).
+fn hull_2d(mut points: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
+    points.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+    points.dedup();
+    let cross = |o: [f64; 2], a: [f64; 2], b: [f64; 2]| {
+        (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+    };
+    let mut hull: Vec<[f64; 2]> = Vec::new();
+    for pass in 0..2 {
+        let start = hull.len();
+        let iter: Box<dyn Iterator<Item = &[f64; 2]>> = if pass == 0 {
+            Box::new(points.iter())
+        } else {
+            Box::new(points.iter().rev())
+        };
+        for &p in iter {
+            while hull.len() >= start + 2
+                && cross(hull[hull.len() - 2], hull[hull.len() - 1], p) <= 0.0
+            {
+                hull.pop();
+            }
+            hull.push(p);
+        }
+        hull.pop();
+    }
+    hull
+}
 
-    let stairs = [
-        Stair::straight("test:straight", 3.0, 1.0)
-            .build()
-            .expect("straight"),
-        Stair::l_landing("test:l", 3.2, 1.0, 9)
-            .build()
-            .expect("l_landing"),
-        Stair::u_switchback("test:u", 3.4, 1.0, 0.16)
-            .build()
-            .expect("u_switchback"),
-    ];
-    let roofs = [
+fn inside_hull_2d(hull: &[[f64; 2]], p: [f64; 2]) -> bool {
+    (0..hull.len()).all(|i| {
+        let a = hull[i];
+        let b = hull[(i + 1) % hull.len()];
+        (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]) >= -1e-9
+    })
+}
+
+#[test]
+fn a_capsule_stands_on_the_stair_treads_not_a_riser_below_them() {
+    // A straight flight rises along +Z and is the same section at every x
+    // between its stringers, so the colliders can be read in the (z, y) plane.
+    let (rise, going) = (3.0, 0.26);
+    let stair = Stair::straight("test:stair", rise, 1.0)
+        .build()
+        .expect("stair");
+    let building = ashlar::Building::builder("test:stair-only")
+        .material("floor", "test:oak")
+        .material("trim", "test:trim")
+        .material("metal", "test:metal")
+        .part(stair)
+        .instance(ashlar::Instance::new("stair", "test:stair"))
+        .build()
+        .expect("stair building");
+    let meshed = mesh_building(&building, &ManifoldMesher::default()).expect("stair meshes");
+    let sections: Vec<Vec<[f64; 2]>> = meshed
+        .colliders()
+        .iter()
+        .map(|c| hull_2d(c.solid.vertices.iter().map(|v| [v.z, v.y]).collect()))
+        .collect();
+    let solid_at = |p: [f64; 2]| sections.iter().any(|hull| inside_hull_2d(hull, p));
+
+    // The walkable surface is the line through the nosings: never below a
+    // tread top, where a capsule would sink into the step, and never above
+    // the line, where it would float over the flight.
+    // 3 m at the default 178 mm target riser rounds to 17 risers.
+    let steps = 17_u32;
+    assert!(((rise / 0.178).round() - f64::from(steps)).abs() < 1e-9);
+    let riser = rise / f64::from(steps);
+    let nosing = 0.022;
+    let nosing_line = |z: f64| riser + (z + nosing) * riser / going;
+    for i in 0..steps {
+        let z = (f64::from(i) + 0.5) * going;
+        let tread_top = f64::from(i + 1) * riser;
+        assert!(
+            solid_at([z, tread_top - 0.02]),
+            "tread {i}: no collision 2 cm under its top at y = {tread_top}"
+        );
+        let ceiling = nosing_line(z).min(rise);
+        assert!(
+            !solid_at([z, ceiling + 0.02]),
+            "tread {i}: collision stands above the line through the nosings"
+        );
+    }
+}
+
+/// Every edge of a closed mesh is used once in each direction, once its
+/// vertices are matched by position (normals and UVs split them at creases).
+fn assert_closed(name: &str, meshes: &[&ashlar::TriangleMesh]) {
+    use std::collections::BTreeMap;
+    let mut edges: BTreeMap<([i64; 3], [i64; 3]), i32> = BTreeMap::new();
+    for mesh in meshes {
+        let key = |i: usize| {
+            let p = mesh.positions[i] * 1e6;
+            [p.x.round() as i64, p.y.round() as i64, p.z.round() as i64]
+        };
+        for [a, b, c] in mesh.corners() {
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                let (ku, kv) = (key(u), key(v));
+                if ku == kv {
+                    continue;
+                }
+                *edges.entry((ku, kv)).or_insert(0) += 1;
+                *edges.entry((kv, ku)).or_insert(0) -= 1;
+            }
+        }
+    }
+    let open = edges.values().filter(|&&n| n != 0).count();
+    assert_eq!(open, 0, "{name}: {open} directed edges are not matched");
+}
+
+/// One roof of each style, plus the styles whose walls change with the
+/// overhang built without one.
+fn arch_gallery_roofs() -> [ashlar::Part; 7] {
+    [
         Roof::new(
             "test:gable-x",
             RoofStyle::Gable {
@@ -156,6 +253,23 @@ fn all_stair_shapes_and_roof_styles_mesh_watertight() {
         Roof::new("test:shed", RoofStyle::Shed, [7.0, 5.0], 1.6)
             .build()
             .expect("shed"),
+        // With no overhang the walls stop at the deck's underside instead of
+        // rising into it.
+        Roof::new(
+            "test:gable-flush",
+            RoofStyle::Gable {
+                ridge_along_x: true,
+            },
+            [8.0, 6.0],
+            2.0,
+        )
+        .overhang(0.0)
+        .build()
+        .expect("gable with no overhang"),
+        Roof::new("test:shed-flush", RoofStyle::Shed, [7.0, 5.0], 1.6)
+            .overhang(0.0)
+            .build()
+            .expect("shed with no overhang"),
         Roof::new(
             "test:mansard",
             RoofStyle::Mansard {
@@ -167,7 +281,25 @@ fn all_stair_shapes_and_roof_styles_mesh_watertight() {
         )
         .build()
         .expect("mansard"),
+    ]
+}
+
+#[test]
+fn all_stair_shapes_and_roof_styles_mesh_watertight() {
+    let mesher = ManifoldMesher::default();
+
+    let stairs = [
+        Stair::straight("test:straight", 3.0, 1.0)
+            .build()
+            .expect("straight"),
+        Stair::l_landing("test:l", 3.2, 1.0, 9)
+            .build()
+            .expect("l_landing"),
+        Stair::u_switchback("test:u", 3.4, 1.0, 0.16)
+            .build()
+            .expect("u_switchback"),
     ];
+    let roofs = arch_gallery_roofs();
 
     let mut b = ashlar::Building::builder("test:arch-gallery")
         .material("floor", "test:oak")
@@ -191,6 +323,23 @@ fn all_stair_shapes_and_roof_styles_mesh_watertight() {
     let meshed = mesh_building(&built, &mesher).expect("arch gallery meshes");
     assert!(meshed.pieces().count() >= 20);
     assert!(meshed.colliders().len() >= 8);
+    // An element split over several slots is several pieces of one solid.
+    let mut solids: std::collections::BTreeMap<String, Vec<&ashlar::TriangleMesh>> =
+        std::collections::BTreeMap::new();
+    for piece in meshed.pieces() {
+        if let ashlar::PieceOrigin::Element {
+            instance, element, ..
+        } = piece.origin
+        {
+            solids
+                .entry(format!("{instance}:{element}"))
+                .or_default()
+                .push(piece.mesh);
+        }
+    }
+    for (name, meshes) in &solids {
+        assert_closed(name, meshes);
+    }
 }
 
 #[test]
@@ -324,6 +473,14 @@ fn timber_cottage_meshes_with_walkable_doors_furnishings_and_lod_culling() {
             );
         }
     }
+}
+
+#[test]
+fn stone_keep_floorplan_passes_validation() {
+    // The third scene compiled by `Floorplan`; its rooms, cutout and openings
+    // must satisfy the same checks as the villa's and the cottage's.
+    let keep = building(Scene::StoneKeep).expect("stone keep builds");
+    assert!(!keep.rooms().is_empty());
 }
 
 #[test]

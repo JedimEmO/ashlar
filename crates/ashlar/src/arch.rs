@@ -5,9 +5,11 @@
 //! [`crate::floorplan::Floorplan::into_builder`]):
 //!
 //! - [`Stair`] builds [`StairShape::Straight`], [`StairShape::LLanding`] and
-//!   [`StairShape::USwitchback`] flights with bullnose treads, risers, sloped
-//!   stringers, swept handrails, balusters and smooth [`Collision::Hull`]
-//!   carriage ramps so first-person capsules walk up and down without snagging.
+//!   [`StairShape::USwitchback`] flights with chamfered treads, risers, sloped
+//!   stringers, swept handrails and balusters. Each flight's treads carry one
+//!   [`Collision::Hull`], whose top is the line through the nosings, so a
+//!   first-person capsule steps onto the first tread and then slides up the
+//!   flight without snagging on every riser.
 //! - [`Railing`] builds a swept balustrade along any 3D polyline spine (for
 //!   stairwell galleries, balconies and porches) with optional safety collision.
 //! - [`Roof`] builds [`RoofStyle::Gable`], [`RoofStyle::Hip`],
@@ -25,6 +27,17 @@
 use glam::{DMat3, DQuat, DVec3};
 
 use crate::{Collision, Element, Geometry, Part, Pose, UvMode, ValidationError, ZoneId, require};
+
+/// Most risers one [`Stair`] may have. Far above any storey; it exists so an
+/// absurd rise is refused instead of building millions of treads.
+const MAX_STEPS: u32 = 1000;
+
+/// Risers in the first flight of a switchback. The first flight takes the odd
+/// one, so the returning flight ends at or in front of the origin and the
+/// stair stays inside [`Stair::footprint`].
+fn switchback_first_flight(total_steps: u32) -> u32 {
+    total_steps.div_ceil(2)
+}
 
 /// Geometry layout of a [`Stair`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -143,9 +156,12 @@ impl Stair {
 
     /// Total horizontal footprint `[size_x, size_z]` occupied by this stair in
     /// its own local frame, useful when sizing a [`crate::floorplan::Cutout`].
+    ///
+    /// Treads overhang the first riser by their nosing and the bottom newel
+    /// posts by a few centimetres more, so allow for that when cutting a well.
     #[must_use]
     pub fn footprint(&self) -> [f64; 2] {
-        let total_steps = ((self.total_rise / self.target_riser).round() as u32).max(2);
+        let total_steps = self.total_steps();
         match self.shape {
             StairShape::Straight => [self.width, f64::from(total_steps) * self.tread_going],
             StairShape::LLanding { first_flight_steps } => {
@@ -157,7 +173,7 @@ impl Stair {
                 ]
             }
             StairShape::USwitchback { well_gap } => {
-                let n1 = total_steps.div_ceil(2);
+                let n1 = switchback_first_flight(total_steps);
                 [
                     self.width * 2.0 + well_gap,
                     f64::from(n1) * self.tread_going + self.width,
@@ -166,26 +182,54 @@ impl Stair {
         }
     }
 
+    /// Number of risers: the total rise over the target riser, rounded, and
+    /// at least two. Only meaningful once [`Self::build`] has checked the
+    /// inputs are finite.
+    fn total_steps(&self) -> u32 {
+        ((self.total_rise / self.target_riser).round() as u32).max(2)
+    }
+
     /// Build the validated [`Part`].
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError`] if dimensions are non-positive or invalid.
-    #[allow(
-        clippy::many_single_char_names,
-        clippy::too_many_lines,
-        reason = "compact geometric coordinates (w, d, h, oh, t) across four roof styles"
-    )]
+    /// Returns [`ValidationError`], addressed `parts[<id>].<field>`, if a
+    /// dimension is not finite or too small to walk, if the flight would need
+    /// more than 1000 risers, or if an L landing's first flight does
+    /// not leave steps for the second.
     pub fn build(self) -> Result<Part, ValidationError> {
+        let path = |field: &str| format!("parts[{}].{field}", self.id);
         require(
-            self.total_rise > 0.3
-                && self.width > 0.4
-                && self.tread_going > 0.15
-                && self.target_riser > 0.08,
-            "stair",
-            "stair dimensions must be positive and walkable",
+            self.total_rise.is_finite() && self.total_rise > 0.3,
+            &path("total_rise"),
+            "stair total_rise must be finite and over 0.3 m",
         )?;
-        let total_steps = ((self.total_rise / self.target_riser).round() as u32).max(2);
+        require(
+            self.width.is_finite() && self.width > 0.4,
+            &path("width"),
+            "stair width must be finite and over 0.4 m",
+        )?;
+        require(
+            self.tread_going.is_finite() && self.tread_going > 0.15,
+            &path("tread_going"),
+            "stair tread going must be finite and over 0.15 m",
+        )?;
+        require(
+            self.target_riser.is_finite() && self.target_riser > 0.08,
+            &path("target_riser"),
+            "stair target riser must be finite and over 0.08 m",
+        )?;
+        require(
+            self.rail_height.is_finite() && self.rail_height > 0.0,
+            &path("rail_height"),
+            "stair rail height must be finite and positive",
+        )?;
+        require(
+            self.total_rise / self.target_riser <= f64::from(MAX_STEPS),
+            &path("total_rise"),
+            &format!("stair would need more than {MAX_STEPS} risers"),
+        )?;
+        let total_steps = self.total_steps();
         let riser = self.total_rise / f64::from(total_steps);
 
         let mut elements = Vec::new();
@@ -196,11 +240,11 @@ impl Stair {
             StairShape::LLanding { first_flight_steps } => {
                 require(
                     first_flight_steps >= 1 && first_flight_steps < total_steps,
-                    "stair.first_flight_steps",
+                    &path("first_flight_steps"),
                     "first_flight_steps must split total_steps across both flights",
                 )?;
-                // Reserve one riser step for the landing platform if `total_steps >= 3`,
-                // or place landing flush with top of flight 1 and rise remaining steps on flight 2.
+                // The landing is flush with the top of flight 1; flight 2
+                // climbs the remaining risers from it.
                 let n1 = first_flight_steps;
                 let n2 = total_steps - n1;
                 self.emit_flight(&mut elements, "f1", n1, riser, Pose::default());
@@ -222,17 +266,16 @@ impl Stair {
             }
             StairShape::USwitchback { well_gap } => {
                 require(
-                    well_gap >= 0.04,
-                    "stair.well_gap",
-                    "USwitchback well_gap must be at least 0.04 m",
+                    well_gap.is_finite() && well_gap >= 0.04,
+                    &path("shape.well_gap"),
+                    "USwitchback well_gap must be finite and at least 0.04 m",
                 )?;
-                let n1 = total_steps / 2;
+                let n1 = switchback_first_flight(total_steps);
                 let n2 = total_steps - n1;
-                self.emit_flight(&mut elements, "f1", n1.max(1), riser, Pose::default());
+                self.emit_flight(&mut elements, "f1", n1, riser, Pose::default());
 
-                let n1_eff = n1.max(1);
-                let land_y = f64::from(n1_eff) * riser;
-                let land_z = f64::from(n1_eff) * self.tread_going;
+                let land_y = f64::from(n1) * riser;
+                let land_z = f64::from(n1) * self.tread_going;
                 let total_w = self.width * 2.0 + well_gap;
                 self.emit_landing(
                     &mut elements,
@@ -244,7 +287,7 @@ impl Stair {
                 // Second flight returns along `-Z` on the `+X` side (`[width + well_gap .. 2*width + well_gap]`).
                 let rot = DQuat::from_mat3(&DMat3::from_cols(-DVec3::X, DVec3::Y, -DVec3::Z));
                 let pose2 = Pose::at([total_w, land_y, land_z]).rotated(rot);
-                self.emit_flight(&mut elements, "f2", n2.max(1), riser, pose2);
+                self.emit_flight(&mut elements, "f2", n2, riser, pose2);
             }
         }
 
@@ -277,6 +320,7 @@ impl Stair {
             )
             .zone(self.zone.clone())
             .uv(UvMode::Box)
+            .collision(Collision::Bounds)
             .standalone(),
         );
         out.push(
@@ -332,11 +376,15 @@ impl Stair {
             );
         }
 
+        // The hull of the treads is the walkable proxy: its top is the line
+        // through the nosings, which every tread top touches, so a capsule
+        // rides the flight at tread height without catching on a riser.
         let treads_geom = union_all(treads);
         out.push(
             Element::new(format!("{tag}_treads"), treads_geom, &self.tread_slot)
                 .zone(self.zone.clone())
                 .uv(UvMode::Box)
+                .collision(Collision::Hull)
                 .standalone(),
         );
 
@@ -348,8 +396,10 @@ impl Stair {
                 .standalone(),
         );
 
-        // Smooth walkable carriage ramp hull flush with the step nosings so
-        // physics capsules glide smoothly without per-step snagging!
+        // The solid carriage under the flight. Its top runs from the foot of
+        // the first riser to the top nosing, a full riser below the nosing
+        // line, so it is drawn but has no collision: a capsule standing on it
+        // would sink into the treads.
         let ramp_pts_local = [
             [0.03, 0.0, -nosing],
             [self.width - 0.03, 0.0, -nosing],
@@ -367,7 +417,6 @@ impl Stair {
             Element::new(format!("{tag}_ramp"), ramp_geom, &self.carriage_slot)
                 .zone(self.zone.clone())
                 .uv(UvMode::Box)
-                .collision(Collision::Hull)
                 .standalone(),
         );
 
@@ -516,18 +565,19 @@ impl Railing {
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError`] if fewer than 2 path points are supplied or
-    /// `height` is non-positive.
-    #[allow(
-        clippy::many_single_char_names,
-        clippy::too_many_lines,
-        reason = "compact geometric coordinates (w, d, h, oh, t) across four roof styles"
-    )]
+    /// Returns [`ValidationError`], addressed `parts[<id>].<field>`, if fewer
+    /// than 2 path points are supplied, a point is not finite, or `height` is
+    /// not finite and over 0.2 m.
     pub fn build(self) -> Result<Part, ValidationError> {
         require(
-            self.path.len() >= 2 && self.height > 0.2 && self.baluster_spacing > 0.04,
-            "railing",
-            "railing requires >= 2 points and positive height",
+            self.path.len() >= 2 && self.path.iter().flatten().all(|v| v.is_finite()),
+            &format!("parts[{}].path", self.id),
+            "railing requires at least 2 finite path points",
+        )?;
+        require(
+            self.height.is_finite() && self.height > 0.2,
+            &format!("parts[{}].height", self.id),
+            "railing height must be finite and over 0.2 m",
         )?;
         let top_path: Vec<[f64; 3]> = self
             .path
@@ -640,11 +690,16 @@ pub enum RoofStyle {
     Hip,
     /// Single-pitch modern skillion/shed roof rising from `-Z` toward `+Z`.
     Shed,
-    /// Dual-pitch French mansard roof with a steep lower curb and shallow upper deck.
+    /// Dual-pitch French mansard roof with a steep lower curb and shallow
+    /// upper deck. The upper deck is hipped, with its ridge along the longer
+    /// side.
     Mansard {
-        /// Horizontal inset of the break line from the eaves, in metres.
+        /// Horizontal inset of the break line from the wall line, in metres:
+        /// positive, and at least 5 cm short of half the shorter side so the
+        /// upper deck keeps an area.
         curb_inset: f64,
-        /// Fraction of `ridge_height` reached at the mansard break (`0.55..0.85`).
+        /// Fraction of `ridge_height` reached at the mansard break, strictly
+        /// between 0 and 1; `0.55..0.85` reads as a mansard.
         curb_height_ratio: f64,
     },
 }
@@ -711,12 +766,21 @@ impl Roof {
 
     /// Build the validated [`Part`].
     ///
+    /// Gable and shed walls rise to the underside of the deck, so no wedge of
+    /// attic is left open under the eaves. Where the deck overhangs the wall
+    /// lines they go on half way into it, which hides the seam. With no
+    /// overhang the deck's rake and eave faces lie on the wall lines, so a
+    /// sunk wall would put a face over the same band facing the same way in
+    /// another material; there the wall stops at the underside and the two
+    /// solids touch back to back.
+    ///
     /// # Errors
     ///
-    /// Returns [`ValidationError`] if dimensions are non-positive or invalid.
+    /// Returns [`ValidationError`], addressed `parts[<id>].<field>`, if a
+    /// dimension is not finite or too small, or if a mansard's break cannot
+    /// be built (see [`RoofStyle::Mansard`]). Nothing is clamped.
     #[allow(
         clippy::many_single_char_names,
-        clippy::too_many_lines,
         reason = "compact geometric coordinates (w, d, h, oh, t) across four roof styles"
     )]
     pub fn build(self) -> Result<Part, ValidationError> {
@@ -724,11 +788,39 @@ impl Roof {
         let h = self.ridge_height;
         let oh = self.overhang;
         let t = self.deck_thickness;
+        let path = |field: &str| format!("parts[{}].{field}", self.id);
         require(
-            w > 0.5 && d > 0.5 && h > 0.2 && oh >= 0.0 && t > 0.04,
-            "roof",
-            "roof dimensions must be positive",
+            w.is_finite() && d.is_finite() && w > 0.5 && d > 0.5,
+            &path("size_xz"),
+            "roof footprint must be finite and over 0.5 m on each side",
         )?;
+        require(
+            h.is_finite() && h > 0.2,
+            &path("ridge_height"),
+            "roof ridge height must be finite and over 0.2 m",
+        )?;
+        require(
+            oh.is_finite() && oh >= 0.0,
+            &path("overhang"),
+            "roof overhang must be finite and not negative",
+        )?;
+        if let RoofStyle::Mansard {
+            curb_inset,
+            curb_height_ratio,
+        } = self.style
+        {
+            require(
+                curb_inset.is_finite() && curb_inset > 0.0 && curb_inset < w.min(d) * 0.5 - 0.05,
+                &path("style.curb_inset"),
+                "mansard curb inset must be positive and at least 5 cm short of half the \
+                 shorter side",
+            )?;
+            require(
+                curb_height_ratio.is_finite() && curb_height_ratio > 0.0 && curb_height_ratio < 1.0,
+                &path("style.curb_height_ratio"),
+                "mansard curb height ratio must lie strictly between 0 and 1",
+            )?;
+        }
 
         let mut p = Part::builder(self.id);
         let fascia_ring = [
@@ -738,6 +830,7 @@ impl Roof {
             [-oh, 0.0, d + oh],
         ];
         let fascia_top = (t - 0.018).max(0.04);
+        let sink = if oh > 1e-3 { t * 0.5 } else { 0.0 };
         let fascia_sec = [
             [-0.034, -0.02],
             [-0.002, -0.02],
@@ -749,6 +842,7 @@ impl Roof {
             RoofStyle::Gable { ridge_along_x } => {
                 if ridge_along_x {
                     let mid_z = d * 0.5;
+                    let eave_top = h * oh / (mid_z + oh) + sink;
                     // Front slope (-Z eave to mid_z ridge) & back slope (+Z eave to mid_z ridge).
                     let front_slope = Geometry::hull([
                         [-oh, 0.0, -oh],
@@ -785,8 +879,12 @@ impl Roof {
                                     [w, 0.0, 0.0],
                                     [0.0, 0.0, d],
                                     [w, 0.0, d],
-                                    [0.0, h, mid_z],
-                                    [w, h, mid_z],
+                                    [0.0, eave_top, 0.0],
+                                    [w, eave_top, 0.0],
+                                    [0.0, eave_top, d],
+                                    [w, eave_top, d],
+                                    [0.0, h + sink, mid_z],
+                                    [w, h + sink, mid_z],
                                 ]),
                                 &self.wall_slot,
                             )
@@ -807,6 +905,7 @@ impl Roof {
                         );
                 } else {
                     let mid_x = w * 0.5;
+                    let eave_top = h * oh / (mid_x + oh) + sink;
                     let left_slope = Geometry::hull([
                         [-oh, 0.0, -oh],
                         [-oh, 0.0, d + oh],
@@ -842,8 +941,12 @@ impl Roof {
                                     [w, 0.0, 0.0],
                                     [0.0, 0.0, d],
                                     [w, 0.0, d],
-                                    [mid_x, h, 0.0],
-                                    [mid_x, h, d],
+                                    [0.0, eave_top, 0.0],
+                                    [0.0, eave_top, d],
+                                    [w, eave_top, 0.0],
+                                    [w, eave_top, d],
+                                    [mid_x, h + sink, 0.0],
+                                    [mid_x, h + sink, d],
                                 ]),
                                 &self.wall_slot,
                             )
@@ -894,6 +997,11 @@ impl Roof {
                     pts.push([w * 0.5, h + t, inset]);
                     pts.push([w * 0.5, h + t, d - inset]);
                 }
+                // Face slots go by the dominant axis of a face's normal. While
+                // the slopes are no steeper than 45 degrees they read as top
+                // faces, and the only side faces are the vertical eave edges,
+                // which take the trim. A steeper roof's slopes are side faces
+                // themselves and must keep the roof slot.
                 let mut face_slots = crate::FaceSlots::new().bottom(&self.trim_slot);
                 if h <= w.min(d) * 0.5 + oh {
                     face_slots = face_slots
@@ -930,13 +1038,17 @@ impl Roof {
                     [-oh, h + t, d + oh],
                     [w + oh, h + t, d + oh],
                 ]);
+                let underside = |z: f64| h * (z + oh) / (d + 2.0 * oh);
+                let (low, high) = (underside(0.0) + sink, underside(d) + sink);
                 let wedge = Geometry::hull([
                     [0.0, 0.0, 0.0],
                     [w, 0.0, 0.0],
                     [0.0, 0.0, d],
                     [w, 0.0, d],
-                    [0.0, h * (d / (d + 2.0 * oh)), d],
-                    [w, h * (d / (d + 2.0 * oh)), d],
+                    [0.0, low, 0.0],
+                    [w, low, 0.0],
+                    [0.0, high, d],
+                    [w, high, d],
                 ]);
                 p = p
                     .element(
@@ -956,8 +1068,25 @@ impl Roof {
                 curb_inset,
                 curb_height_ratio,
             } => {
-                let inset = curb_inset.clamp(0.25, w.min(d) * 0.42);
-                let h_curb = h * curb_height_ratio.clamp(0.45, 0.88);
+                let inset = curb_inset;
+                let h_curb = h * curb_height_ratio;
+                // The upper deck is hipped at equal slopes, so its ridge runs
+                // along the longer side and shrinks to an apex on a square.
+                let (upper_w, upper_d) = (w - 2.0 * inset, d - 2.0 * inset);
+                let half = upper_w.min(upper_d) * 0.5;
+                let ridge = if upper_w > upper_d {
+                    vec![
+                        [inset + half, h + t, d * 0.5],
+                        [w - inset - half, h + t, d * 0.5],
+                    ]
+                } else if upper_d > upper_w {
+                    vec![
+                        [w * 0.5, h + t, inset + half],
+                        [w * 0.5, h + t, d - inset - half],
+                    ]
+                } else {
+                    vec![[w * 0.5, h + t, d * 0.5]]
+                };
                 let lower = Geometry::hull([
                     [-oh, 0.0, -oh],
                     [w + oh, 0.0, -oh],
@@ -968,14 +1097,16 @@ impl Roof {
                     [w - inset, h_curb, d - inset],
                     [inset, h_curb, d - inset],
                 ]);
-                let upper = Geometry::hull([
-                    [inset, h_curb, inset],
-                    [w - inset, h_curb, inset],
-                    [w - inset, h_curb, d - inset],
-                    [inset, h_curb, d - inset],
-                    [w * 0.35, h + t, d * 0.5],
-                    [w * 0.65, h + t, d * 0.5],
-                ]);
+                let upper = Geometry::hull(
+                    [
+                        [inset, h_curb, inset],
+                        [w - inset, h_curb, inset],
+                        [w - inset, h_curb, d - inset],
+                        [inset, h_curb, d - inset],
+                    ]
+                    .into_iter()
+                    .chain(ridge),
+                );
                 let break_ring = [
                     [inset - 0.04, h_curb, inset - 0.04],
                     [w - inset + 0.04, h_curb, inset - 0.04],
