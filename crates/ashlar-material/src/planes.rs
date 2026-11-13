@@ -1884,33 +1884,46 @@ fn flood_islands(plane: &Plane) -> (Vec<CellIsland>, Vec<usize>, Vec<[i32; 2]>) 
     (islands, members, unwrapped)
 }
 
-/// Deterministic `[0, 1)` hash of an island's seam-invariant intrinsic shape
-/// and ID, so an island shifted across a UV seam keeps the exact same random
-/// numbers.
+/// A deterministic number in `0..=1` for an island, from its ID and the seed,
+/// so the same cell draws the same random numbers wherever it lands and at
+/// whatever resolution it is rasterised.
+///
+/// The ID and the seed only. The island's size in texels is not a property of
+/// the cell: it doubles with the resolution, and it differs by a texel between
+/// two rasterisers that put a boundary on different sides of a texel centre,
+/// and either would re-roll the whole cell.
+///
+/// The number is a continuous function of the ID, not a hash of its bits. Two
+/// backends compute the same ID a unit in the last place apart (the GPU fuses
+/// the multiply and add an ID is made with, the interpreter rounds twice), and
+/// any rounding of the ID to a grid puts some cell's two versions either side
+/// of a grid line and re-rolls it. That is what tilted a few of
+/// `library:forged-iron`'s strikes differently on the GPU. So the ID is turned
+/// into a phase of a few hundred turns, at a slope and offset drawn from the
+/// seed and `salt`, and folded into a triangle wave: a unit in the last place
+/// moves the number by under a ten-thousandth, IDs a cell apart land on
+/// unrelated phases, and an ID spread over `0..1` gives numbers spread evenly
+/// over `0..=1`.
 #[expect(
     clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_precision_loss,
-    reason = "quantized ID in 0..=1_000_000 and 24-bit mantissa normalisation"
+    reason = "a number in 0..=1 handed back as the f32 the callers use"
 )]
 fn island_hash(island: &CellIsland, seed: u32, salt: u32) -> f32 {
-    let q_id = (island.mean_id.clamp(0.0, 1.0) * 1_000_000.0).round() as u32;
-    let span_x = island.max_ux.saturating_sub(island.min_ux).unsigned_abs();
-    let span_y = island.max_uy.saturating_sub(island.min_uy).unsigned_abs();
-    let area = u32::try_from(island.end.saturating_sub(island.start)).unwrap_or(u32::MAX);
-    let mut h = seed.wrapping_add(salt);
-    for word in [q_id, span_x, span_y, area] {
-        h ^= word.wrapping_mul(0x9E37_79B9);
+    let draw = |stream: u32| {
+        let mut h = seed.wrapping_add(salt) ^ stream.wrapping_mul(0x9E37_79B9);
         h = h.rotate_left(13).wrapping_mul(0x85EB_CA6B);
         h ^= h >> 16;
-    }
-    h = h.wrapping_mul(0xC2B2_AE35);
-    h ^= h >> 16;
-    (h >> 8) as f32 / 16_777_216.0
+        h = h.wrapping_mul(0xC2B2_AE35);
+        h ^= h >> 16;
+        f64::from(h >> 8) / 16_777_216.0
+    };
+    let turns = 256.0 + 256.0 * draw(1);
+    let phase = (f64::from(island.mean_id.clamp(0.0, 1.0)) * turns + draw(2)).fract();
+    (1.0 - (2.0 * phase - 1.0).abs()) as f32
 }
 
 /// Local `[0, 1]` bounding-box UVs per connected cell island, with optional
-/// hashed per-island UV translation.
+/// hashed per-island UV translation, left unwrapped.
 #[expect(
     clippy::cast_precision_loss,
     reason = "texel spans on planes up to 4096 fit comfortably in f32"
@@ -1955,8 +1968,12 @@ fn cell_uv(plane: &Plane, variation: f32, seed: u32) -> Plane {
             } else {
                 ((uy.saturating_sub(island.min_uy)) as f32 + 0.5) / span_y.max(1) as f32
             };
-            put(&mut lanes, idx * 2, (lu + du).rem_euclid(1.0));
-            put(&mut lanes, idx * 2 + 1, (lv + dv).rem_euclid(1.0));
+            // Not wrapped back into `0..1`: the frame is a coordinate a `Warp`
+            // or a generator reads through, and both wrap it themselves. A
+            // wrap here would be a step of a whole repeat inside the cell,
+            // which a warp turns into a tear across the plank.
+            put(&mut lanes, idx * 2, lu + du);
+            put(&mut lanes, idx * 2 + 1, lv + dv);
         }
     }
 
@@ -2448,5 +2465,165 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Four planks side by side, each a quarter of the plane wide and a
+    /// different ID, the last one straddling the `u` seam, over `resolution`.
+    ///
+    /// The same layout at every resolution, which is what lets a test compare
+    /// what the cell filters did to one plank at two of them.
+    fn planks(resolution: u32) -> Plane {
+        planks_of(resolution, [0.21, 0.48, 0.67, 0.93])
+    }
+
+    /// Four planks across the plane, as [`planks`], with the IDs given.
+    fn planks_of(resolution: u32, ids: [f32; 4]) -> Plane {
+        let quarter = resolution / 4;
+        let shift = quarter / 2;
+        let lanes = (0..texels(resolution))
+            .map(|index| {
+                let x = u32::try_from(index).unwrap_or(0) % resolution;
+                let plank = ((x + shift) % resolution) / quarter;
+                ids.get(plank as usize).copied().unwrap_or(0.0)
+            })
+            .collect();
+        Plane::new(resolution, IrType::Float, lanes)
+    }
+
+    /// One lane of a plane at a texel.
+    fn lane(plane: &Plane, x: u32, y: u32, lane: usize) -> f32 {
+        let index = (y * plane.resolution() + x) as usize;
+        plane.lanes()[index * plane.components() + lane]
+    }
+
+    /// A plank's local frame is one ramp from one side to the other, offset as
+    /// a whole. Wrapping the offset frame back into `0..1` puts a step of a
+    /// whole repeat inside the plank, and a `Warp` reading through it tears
+    /// the grain there.
+    #[test]
+    fn a_cell_frame_is_one_unbroken_ramp_across_its_cell() {
+        let resolution = 64;
+        let quarter = resolution / 4;
+        for seed in [1, 71, 300] {
+            let frame = cell_uv(&planks(resolution), 1.0, seed);
+            for y in [0, 17, 63] {
+                for x in 0..resolution {
+                    let next = (x + 1) % resolution;
+                    // Only neighbours inside one plank: the planks start at
+                    // `quarter / 2` and every quarter after it.
+                    if (next + quarter / 2) % quarter == 0 {
+                        continue;
+                    }
+                    #[expect(clippy::cast_precision_loss, reason = "a quarter of a 64-texel plane")]
+                    let texel = 1.0 / quarter as f32;
+                    let step = lane(&frame, next, y, 0) - lane(&frame, x, y, 0);
+                    assert!(
+                        (step - texel).abs() < 1e-5,
+                        "seed {seed}: the frame steps {step} from texel {x} to {next} on row \
+                         {y}, inside one plank"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The randomness a cell gets is a property of the cell, not of how many
+    /// texels it was rasterised into: the same material at 64 and at 256
+    /// offsets and tilts each plank the same way.
+    #[test]
+    fn a_cell_draws_the_same_numbers_at_every_resolution() {
+        let seed = 71;
+        let offsets = |resolution: u32| -> Vec<[f32; 2]> {
+            let quarter = resolution / 4;
+            let frame = cell_uv(&planks(resolution), 1.0, seed);
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "a quarter of a plane at most 256 texels wide"
+            )]
+            let half_texel = 0.5 / quarter as f32;
+            // The first texel of each plank sits half a texel into its frame,
+            // and the full height of the plane is the cell in `v`.
+            (0..4)
+                .map(|plank| {
+                    let x = quarter / 2 + plank * quarter;
+                    [
+                        lane(&frame, x, 0, 0) - half_texel,
+                        lane(&frame, x, 0, 1) - centre(0, resolution),
+                    ]
+                })
+                .collect()
+        };
+        let tilts = |resolution: u32| -> Vec<f32> {
+            let quarter = resolution / 4;
+            let tilt = cell_tilt(&planks(resolution), seed);
+            // The ramp's slope across the plank in the plank's own units, which
+            // is the tilt's direction and size and nothing of where the texel
+            // centres fall: one texel step is `1 / quarter` of the plank and
+            // the ramp is halved and scaled by the square root of two.
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "a quarter of a plane at most 256 texels wide"
+            )]
+            let per_plank = quarter as f32 * std::f32::consts::SQRT_2;
+            (0..4)
+                .map(|plank| {
+                    let x = quarter / 2 + plank * quarter + quarter / 4;
+                    let y = resolution / 2;
+                    (lane(&tilt, x + 1, y, 0) - lane(&tilt, x, y, 0)) * per_plank
+                })
+                .collect()
+        };
+        let (coarse, fine) = (offsets(64), offsets(256));
+        for (plank, (a, b)) in coarse.iter().zip(&fine).enumerate() {
+            assert!(
+                (a[0] - b[0]).abs() < 1e-4 && (a[1] - b[1]).abs() < 1e-4,
+                "plank {plank} is offset {a:?} at 64 texels and {b:?} at 256"
+            );
+        }
+        let (coarse, fine) = (tilts(64), tilts(256));
+        for (plank, (a, b)) in coarse.iter().zip(&fine).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-3,
+                "plank {plank} slopes {a} at 64 texels and {b} at 256"
+            );
+        }
+    }
+
+    /// Two backends that compute the same cell ID can round it a unit in the
+    /// last place apart: the GPU contracts the ID's multiply and add into one
+    /// fused step where the interpreter rounds twice. The cell is still the
+    /// same cell, so it has to draw the same numbers, near enough that the
+    /// GPU bake stays inside the conformance budget.
+    ///
+    /// The four IDs are the ones `library:forged-iron`'s strikes came to on
+    /// the interpreter, against the GPU's one unit above, at 512 texels; each
+    /// lands either side of a rounding boundary of a quantised hash.
+    #[test]
+    fn a_cell_draws_the_same_numbers_from_an_id_a_unit_in_the_last_place_off() {
+        let resolution = 64;
+        let quarter = resolution / 4;
+        let cpu = [0x3E93_A311_u32, 0x3EC1_86EB, 0x3F24_7439, 0x3F66_FA9B].map(f32::from_bits);
+        let gpu = cpu.map(|id| f32::from_bits(id.to_bits() + 1));
+        for seed in [59, 71, 300] {
+            let tilts = [cpu, gpu].map(|ids| cell_tilt(&planks_of(resolution, ids), seed));
+            let frames = [cpu, gpu].map(|ids| cell_uv(&planks_of(resolution, ids), 1.0, seed));
+            for plank in 0..4 {
+                let x = quarter / 2 + plank * quarter + quarter / 4;
+                let y = resolution / 2 + 3;
+                let [a, b] = tilts.each_ref().map(|tilt| lane(tilt, x, y, 0));
+                assert!(
+                    (a - b).abs() < 1e-3,
+                    "seed {seed}, plank {plank}: tilted to {a} from one ID and {b} from the next"
+                );
+                for axis in 0..2 {
+                    let [a, b] = frames.each_ref().map(|frame| lane(frame, x, y, axis));
+                    assert!(
+                        (a - b).abs() < 1e-3,
+                        "seed {seed}, plank {plank}: offset {a} from one ID and {b} from the \
+                         next, on axis {axis}"
+                    );
+                }
+            }
+        }
     }
 }

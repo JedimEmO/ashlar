@@ -2102,7 +2102,15 @@ impl Lower for Splatter {
             let local_y = sub(cx, inside_y, down_f);
 
             let (row_base_x, row_inside_x, stagger) = if self.row_offset > 0.0 {
-                let cy_scaled = mul(cx, cy, inv_count_y);
+                // The row's index wrapped into `0..count`, the same row the
+                // lattice hash wraps it to. Taken half a row in, because the
+                // fraction of a whole row index lands a unit in the last place
+                // either side of the row boundary in `f32`: `fract(-1 / 3) * 3`
+                // is a hair under two and floors to one, staggering the row
+                // above the seam as the wrong row.
+                let half_row = k(cx, 0.5);
+                let cy_mid = add(cx, cy, half_row);
+                let cy_scaled = mul(cx, cy_mid, inv_count_y);
                 let cy_norm = fract(cx, cy_scaled);
                 let cy_back = mul(cx, cy_norm, k_count_y);
                 let cy_wrap = floor(cx, cy_back);

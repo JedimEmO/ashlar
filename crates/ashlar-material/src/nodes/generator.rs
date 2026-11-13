@@ -3196,9 +3196,12 @@ impl Lower for WoodGrain {
             let k_base = floor(cx, k_coord);
             let k_inside = sub(cx, k_coord, k_base);
 
-            let mut best_d = k(cx, FURTHEST);
+            // The nearest knot in each knot's own radius, which is the knot
+            // that bends the rings here. Choosing by raw distance and then
+            // dividing by the chosen knot's radius steps the bend wherever two
+            // knots of different sizes are equally far away.
+            let mut norm_d = k(cx, FURTHEST);
             let k_knot_rad = k(cx, self.knot_radius);
-            let mut best_rad = k_knot_rad;
             let k_ellip = k(cx, 0.45);
             for down in -1..=1 {
                 for across in -1..=1 {
@@ -3218,12 +3221,10 @@ impl Lower for WoodGrain {
                     let d = length(cx, ellip);
                     let r_var = affine(cx, jr, 0.35, 0.65);
                     let rad = mul(cx, k_knot_rad, r_var);
-                    let closer = step(cx, d, best_d);
-                    best_rad = select(cx, closer, rad, best_rad);
-                    best_d = min(cx, best_d, d);
+                    let in_radii = div(cx, d, rad);
+                    norm_d = min(cx, norm_d, in_radii);
                 }
             }
-            let norm_d = div(cx, best_d, best_rad);
             let k_22 = k(cx, 2.2);
             let inf_sm = smoothstep(cx, zero, k_22, norm_d);
             let influence = complement(cx, inf_sm);

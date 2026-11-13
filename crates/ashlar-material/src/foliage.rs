@@ -1569,7 +1569,7 @@ mod tests {
                 (min_cov..=max_cov).contains(&cov),
                 "{key} coverage {cov:.3} outside {min_cov}..={max_cov}"
             );
-            // Perimeter texels must be completely transparent so zero card edges ever show!
+            // The perimeter texels are fully transparent, so no card edge ever shows.
             for i in 0..256_usize {
                 assert!(
                     opacity[i] <= f32::EPSILON,

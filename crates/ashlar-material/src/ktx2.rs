@@ -81,7 +81,9 @@ use crate::mips::levels;
 
 mod block;
 pub use block::BlockFormat;
-pub use block::{write_block, write_block_array};
+pub use block::{
+    write_block, write_block_array, write_block_array_with_threads, write_block_with_threads,
+};
 
 /// The twelve bytes every KTX2 file starts with: `«KTX 20»\r\n\x1A\n`.
 pub const IDENTIFIER: [u8; 12] = [

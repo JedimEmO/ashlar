@@ -117,6 +117,10 @@ pub struct ExportedSet {
     pub report: BakeReport,
     /// How [`files`](Self::files) writes the maps.
     pub encoding: TextureEncoding,
+    /// Threads [`files`](Self::files) divides a block-compressed level across:
+    /// the export's own [`ExportRequest::threads`], so that writing the files
+    /// keeps to the budget the bake was given.
+    pub threads: Option<NonZeroUsize>,
 }
 
 impl ExportedSet {
@@ -134,9 +138,13 @@ impl ExportedSet {
         let mut files = Vec::new();
         for (name, map) in maps(&self.maps) {
             let bytes = match (self.encoding, block_format(name)) {
-                (TextureEncoding::BlockCompressed, Some(format)) => {
-                    ktx2::write_block(map, self.maps.resolution, format, supercompression)?
-                }
+                (TextureEncoding::BlockCompressed, Some(format)) => ktx2::write_block_with_threads(
+                    map,
+                    self.maps.resolution,
+                    format,
+                    supercompression,
+                    self.threads,
+                )?,
                 _ => ktx2::write_with(map, self.maps.resolution, supercompression)?,
             };
             files.push((format!("{}/{name}.ktx2", self.directory), bytes));
@@ -376,5 +384,6 @@ fn bake_set(
         strands,
         report,
         encoding: request.encoding,
+        threads: request.threads,
     })
 }

@@ -1040,6 +1040,15 @@ impl Lower for Buffer {
 /// two. Pair with [`Warp`](crate::nodes::Warp) (or feed as a coordinate offset)
 /// so continuous wood grain, veins or brush strokes jump randomly from plank to
 /// plank instead of running unbroken across joints.
+///
+/// With a `variation` above zero each cell's frame is moved as a whole by a
+/// random offset in `0..variation` on each axis, so a lane runs from about
+/// that offset to one more than it. The frame is deliberately not wrapped
+/// back into `0..1`: a wrap would be a jump of a whole repeat in the middle of
+/// the cell, and a [`Warp`](crate::nodes::Warp) reading through it would tear
+/// there. Everything that reads a coordinate wraps it itself. The offset is
+/// drawn from the cell's ID and the seed alone, so a cell is moved the same
+/// way at every resolution.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 #[must_use]

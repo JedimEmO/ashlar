@@ -39,6 +39,8 @@ mod filter;
 pub(crate) mod frame;
 mod generator;
 pub(crate) mod runtime;
+#[cfg(test)]
+mod seam_tests;
 mod structure;
 mod transform;
 

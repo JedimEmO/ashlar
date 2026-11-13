@@ -103,7 +103,9 @@ impl BlockFormat {
 }
 
 #[cfg(feature = "bc")]
-pub use writer::{write_block, write_block_array};
+pub use writer::{
+    write_block, write_block_array, write_block_array_with_threads, write_block_with_threads,
+};
 
 /// Write one encoded map as a block-compressed KTX2 file.
 ///
@@ -120,6 +122,26 @@ pub fn write_block(
     _resolution: u32,
     _format: BlockFormat,
     _supercompression: super::Supercompression,
+) -> Result<Vec<u8>, super::Ktx2Error> {
+    Err(super::Ktx2Error::NoEncoder)
+}
+
+/// Write one encoded map as a block-compressed KTX2 file, across at most
+/// `threads` threads.
+///
+/// This build has no encoder: the `bc` feature is off, so the answer is
+/// always [`Ktx2Error::NoEncoder`](super::Ktx2Error::NoEncoder).
+///
+/// # Errors
+///
+/// Always, here.
+#[cfg(not(feature = "bc"))]
+pub fn write_block_with_threads(
+    _encoded: &crate::bake::Encoded,
+    _resolution: u32,
+    _format: BlockFormat,
+    _supercompression: super::Supercompression,
+    _threads: Option<std::num::NonZeroUsize>,
 ) -> Result<Vec<u8>, super::Ktx2Error> {
     Err(super::Ktx2Error::NoEncoder)
 }
@@ -142,12 +164,35 @@ pub fn write_block_array(
     Err(super::Ktx2Error::NoEncoder)
 }
 
+/// Write several equally sized maps as one block-compressed 2D array, across
+/// at most `threads` threads.
+///
+/// This build has no encoder: the `bc` feature is off, so the answer is
+/// always [`Ktx2Error::NoEncoder`](super::Ktx2Error::NoEncoder).
+///
+/// # Errors
+///
+/// Always, here.
+#[cfg(not(feature = "bc"))]
+pub fn write_block_array_with_threads(
+    _layers: &[crate::bake::Encoded],
+    _resolution: u32,
+    _format: BlockFormat,
+    _supercompression: super::Supercompression,
+    _threads: Option<std::num::NonZeroUsize>,
+) -> Result<Vec<u8>, super::Ktx2Error> {
+    Err(super::Ktx2Error::NoEncoder)
+}
+
 #[cfg(feature = "bc")]
 mod writer {
+    use std::num::NonZeroUsize;
+
     use super::{BLOCK_BYTES, BlockFormat};
     use crate::bake::Encoded;
     use crate::ktx2::{Container, Ktx2Error, Supercompression, assemble, level_size};
     use crate::mips::levels;
+    use crate::planes::{run_jobs, spans, take};
     use ctt_intel_texture_compressor::{RgSurface, RgbaF16Surface, RgbaSurface, bc5, bc6h, bc7};
 
     /// Whether the descriptor records the sRGB transfer function.
@@ -213,6 +258,10 @@ mod writer {
     /// [`write_with`](crate::ktx2::write_with) would require; the answer has the same
     /// levels, each in blocks, under `supercompression`.
     ///
+    /// The encoder divides each level's block rows across one thread per core,
+    /// bounded as a bake's rows are; [`write_block_with_threads`] names the
+    /// count.
+    ///
     /// # Errors
     ///
     /// [`Ktx2Error::Resolution`], [`Ktx2Error::Levels`] and [`Ktx2Error::Level`]
@@ -224,6 +273,28 @@ mod writer {
         resolution: u32,
         format: BlockFormat,
         supercompression: Supercompression,
+    ) -> Result<Vec<u8>, Ktx2Error> {
+        write_block_with_threads(encoded, resolution, format, supercompression, None)
+    }
+
+    /// [`write_block`], dividing each level's block rows across at most
+    /// `threads` threads.
+    ///
+    /// `None` is what it is for a [`BakeRequest`](crate::bake::BakeRequest):
+    /// one thread per core, never so many that a thread gets fewer than
+    /// [`MIN_ROWS_PER_THREAD`](crate::bake::MIN_ROWS_PER_THREAD) rows, here of
+    /// blocks. A count is honoured as given. The bytes are the same either
+    /// way, because a block's encoding depends on its sixteen texels alone.
+    ///
+    /// # Errors
+    ///
+    /// As [`write_block`].
+    pub fn write_block_with_threads(
+        encoded: &Encoded,
+        resolution: u32,
+        format: BlockFormat,
+        supercompression: Supercompression,
+        threads: Option<NonZeroUsize>,
     ) -> Result<Vec<u8>, Ktx2Error> {
         if resolution == 0 {
             return Err(Ktx2Error::Resolution(resolution));
@@ -270,7 +341,9 @@ mod writer {
             .mips
             .iter()
             .enumerate()
-            .map(|(level, bytes)| encode_level(bytes, level_size(resolution, level), format, alpha))
+            .map(|(level, bytes)| {
+                encode_level(bytes, level_size(resolution, level), format, alpha, threads)
+            })
             .collect();
         let stored = blocks
             .iter()
@@ -320,6 +393,22 @@ mod writer {
         resolution: u32,
         format: BlockFormat,
         supercompression: Supercompression,
+    ) -> Result<Vec<u8>, Ktx2Error> {
+        write_block_array_with_threads(layers, resolution, format, supercompression, None)
+    }
+
+    /// [`write_block_array`], dividing each level's block rows across at most
+    /// `threads` threads, as [`write_block_with_threads`] does.
+    ///
+    /// # Errors
+    ///
+    /// As [`write_block_array`].
+    pub fn write_block_array_with_threads(
+        layers: &[Encoded],
+        resolution: u32,
+        format: BlockFormat,
+        supercompression: Supercompression,
+        threads: Option<NonZeroUsize>,
     ) -> Result<Vec<u8>, Ktx2Error> {
         let Some(first) = layers.first() else {
             return Err(Ktx2Error::Layers("an array needs a layer".to_owned()));
@@ -381,6 +470,7 @@ mod writer {
                             level_size(resolution, level),
                             format,
                             alpha,
+                            threads,
                         )
                     })
                     .collect()
@@ -415,7 +505,13 @@ mod writer {
         clippy::cast_possible_truncation,
         reason = "a level is at most the resolution of a bake, far under u32"
     )]
-    fn encode_level(bytes: &[u8], size: u32, format: BlockFormat, alpha: bool) -> Vec<u8> {
+    fn encode_level(
+        bytes: &[u8],
+        size: u32,
+        format: BlockFormat,
+        alpha: bool,
+        threads: Option<NonZeroUsize>,
+    ) -> Vec<u8> {
         let padded_size = size.next_multiple_of(4);
         let (channels, source) = match format {
             BlockFormat::Bc6hUfloat => (8, bytes),
@@ -434,30 +530,28 @@ mod writer {
         };
         let padded = pad(&pixels, size, padded_size, channels);
         let stride = padded_size as usize * channels;
-        let rows = padded_size as usize;
         let mut out = vec![0_u8; format.level_bytes(padded_size, padded_size)];
-        // Bands of whole block rows, one thread each: a block's encoding depends on
-        // its sixteen texels alone, so the answer is the bytes a single call would
-        // give, whatever the split.
-        let threads = if rows >= 256 {
-            std::thread::available_parallelism()
-                .map_or(1, usize::from)
-                .min(8)
-        } else {
-            1
-        };
-        let band_rows = (rows / 4).div_ceil(threads) * 4;
-        let band_bytes = format.level_bytes(padded_size, band_rows as u32);
-        std::thread::scope(|scope| {
-            for (band, chunk) in out.chunks_mut(band_bytes).enumerate() {
-                let first = band * band_rows;
-                let height = (chunk.len() / format.level_bytes(padded_size, 4)) * 4;
-                let data = &padded[first * stride..];
-                scope.spawn(move || {
-                    encode_band(chunk, data, padded_size, height as u32, format, alpha);
-                });
-            }
-        });
+        // Spans of whole block rows, one thread each, divided as a bake divides
+        // its rows: a block's encoding depends on its sixteen texels alone, so
+        // the answer is the bytes a single call would give, whatever the split.
+        let block_row_bytes = format.level_bytes(padded_size, 4);
+        let mut rest = out.as_mut_slice();
+        let jobs: Vec<(u32, u32, &mut [u8])> = spans(padded_size / 4, threads)
+            .into_iter()
+            .map(|(first, count)| {
+                let chunk = take(&mut rest, count as usize * block_row_bytes);
+                (first * 4, count * 4, chunk)
+            })
+            .collect();
+        let encoded: Result<(), std::convert::Infallible> =
+            run_jobs(jobs, |(first, height, chunk)| {
+                let data = &padded[first as usize * stride..];
+                encode_band(chunk, data, padded_size, height, format, alpha);
+                Ok(())
+            });
+        if let Err(never) = encoded {
+            match never {}
+        }
         out
     }
 
@@ -508,5 +602,66 @@ mod writer {
             }
         }
         out
+    }
+}
+
+#[cfg(all(test, feature = "bc"))]
+mod tests {
+    use std::num::NonZeroUsize;
+
+    use super::{BlockFormat, write_block_array_with_threads, write_block_with_threads};
+    use crate::{
+        bake::{Encoded, PlaneFormat},
+        ktx2::Supercompression,
+    };
+
+    /// One level of pseudo-random texels, so every block is its own fit and a
+    /// band written twice or into the wrong rows cannot hide.
+    fn noise(size: usize, seed: u32) -> Encoded {
+        let mut state = seed | 1;
+        let level = (0..size * size * 4)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                state.to_le_bytes()[3]
+            })
+            .collect();
+        Encoded {
+            format: PlaneFormat::Rgba8Unorm,
+            mips: vec![level],
+        }
+    }
+
+    /// The encoder takes the thread budget it is handed, and the bytes do not
+    /// depend on it: one thread, an awkward three and the default all write
+    /// the same file.
+    #[test]
+    fn a_block_file_is_the_same_bytes_under_any_thread_budget() {
+        let map = noise(256, 9);
+        let write = |threads: Option<usize>| {
+            write_block_with_threads(
+                &map,
+                256,
+                BlockFormat::Bc7Unorm,
+                Supercompression::None,
+                threads.and_then(NonZeroUsize::new),
+            )
+            .expect("a BC7 file")
+        };
+        let one = write(Some(1));
+        assert_eq!(write(Some(3)), one);
+        assert_eq!(write(None), one);
+
+        let layers = [noise(128, 3), noise(128, 4)];
+        let array = |threads: Option<usize>| {
+            write_block_array_with_threads(
+                &layers,
+                128,
+                BlockFormat::Bc7Unorm,
+                Supercompression::None,
+                threads.and_then(NonZeroUsize::new),
+            )
+            .expect("a BC7 array")
+        };
+        assert_eq!(array(Some(2)), array(Some(1)));
     }
 }

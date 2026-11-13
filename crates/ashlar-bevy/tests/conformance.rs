@@ -53,9 +53,11 @@ use ashlar_material::{
     interp::{Inputs, Interpreter, Plane, hash2, hash3},
     ir::{Filter, Op, Target},
     nodes::{
-        Blur, Bricks, CircleMap, CircleSplatter, Clamp, Combine, CutFlag, Decompose,
-        DirectionalWarp, HeightToMask, Math, Mix, Noise, SdfCombine, SdfMask, Shape, Switch, Time,
-        Triplanar, Warp, Weave, WorldMask, WorldNormal, WorldPos,
+        AnisotropicStreak, Blur, Bricks, CellEdge, CellEdgeProfile, CellTilt, CellUv, CircleMap,
+        CircleSplatter, Clamp, Combine, CutFlag, Decompose, DirectionalWarp, HammeredMetal,
+        HammeredOutput, HeightToMask, Math, Mix, Noise, SdfCombine, SdfMask, Shape, Splatter,
+        SplatterOutput, StreakDirection, Switch, Time, Triplanar, Voronoi, VoronoiOutput, Warp,
+        Weave, WoodGrain, WoodOutput, WorldMask, WorldNormal, WorldPos,
     },
     partition::{BoundTexture, Partition, partition},
     planes::{BakeCache, rasterise_buffers},
@@ -1704,6 +1706,253 @@ fn node_cases() -> Vec<Case> {
                 .output(PbrOutput::new().roughness("n"))
             },
         ),
+        // A staggered splatter with every variation and a field mask, read as
+        // its height and as its cell ids: the row stagger's wrap, eight
+        // hashes, a sine and cosine per instance and the height priority, on
+        // two ports so each is held to its own budget.
+        case(
+            "Splatter, staggered and masked, with every variation",
+            &[("shift", 0.25)],
+            &[],
+            |b| {
+                b.node("disc", Shape::new(ShapeKind::Circle).size(0.33).edge(0.1))
+                    .node("gate", Noise::value().period(4).seed(5))
+                    .node(
+                        "height",
+                        Splatter::new("disc")
+                            .height("disc")
+                            .mask("gate")
+                            .counts(4, 6)
+                            .scales(1.35, 1.55)
+                            .row_offset(0.5)
+                            .position_variation(0.3)
+                            .scale_variation(0.25)
+                            .rotation(7.0)
+                            .rotation_variation(0.4)
+                            .height_variation(0.5)
+                            .output(SplatterOutput::Height)
+                            .seed(13),
+                    )
+                    .node(
+                        "ids",
+                        Splatter::new("disc")
+                            .height("disc")
+                            .mask("gate")
+                            .counts(4, 6)
+                            .scales(1.35, 1.55)
+                            .row_offset(0.5)
+                            .position_variation(0.3)
+                            .scale_variation(0.25)
+                            .rotation(7.0)
+                            .rotation_variation(0.4)
+                            .height_variation(0.5)
+                            .output(SplatterOutput::CellId)
+                            .seed(13),
+                    )
+                    .node("r", Warp::new("height", Input::param("shift")))
+                    .node("m", Warp::new("ids", Input::param("shift")))
+                    .output(PbrOutput::new().roughness("r").metallic("m"))
+            },
+        ),
+        // The soft blend between overlapping stamps over a quantised turn,
+        // which is the other arm of both the winner rule and the rotation.
+        case(
+            "Splatter, soft-blended, in quarter turns",
+            &[("shift", 0.25)],
+            &[],
+            |b| {
+                b.node("disc", Shape::new(ShapeKind::Circle).size(0.36).edge(0.08))
+                    .node("tint", Noise::value().period(8).seed(7))
+                    .node(
+                        "under",
+                        Splatter::new("tint")
+                            .height("disc")
+                            .counts(5, 5)
+                            .scale(1.3)
+                            .rotation_variation(1.0)
+                            .rotation_steps(4)
+                            .blend_depth(0.2)
+                            .output(SplatterOutput::Pattern)
+                            .seed(17),
+                    )
+                    .node("n", Warp::new("under", Input::param("shift")))
+                    .output(PbrOutput::new().roughness("n"))
+            },
+        ),
+        // Wood with knots on two ports: the grain carries the mirror fold,
+        // both Perlin octaves of the wobble, the knot search and every
+        // smoothstep of the ring; the rings alone isolate the knot bend.
+        case(
+            "WoodGrain, knotted, as grain and as rings",
+            &[("shift", 0.25)],
+            &[],
+            |b| {
+                let wood = WoodGrain::new()
+                    .periods(2, 2)
+                    .rings(8)
+                    .ring_sharpness(0.52)
+                    .distortion(0.38)
+                    .fibre_strength(0.35)
+                    .knot_count(2)
+                    .knot_radius(0.3)
+                    .seed(41);
+                b.node("grain", wood.output(WoodOutput::Grain))
+                    .node("rings", wood.output(WoodOutput::Rings))
+                    .node("r", Warp::new("grain", Input::param("shift")))
+                    .node("m", Warp::new("rings", Input::param("shift")))
+                    .output(PbrOutput::new().roughness("r").metallic("m"))
+            },
+        ),
+        // A streak along u, sharpened, beside a spun one, which is the arm
+        // with the polar frame, the envelope and its two fades.
+        case(
+            "AnisotropicStreak, along u and spun",
+            &[("shift", 0.25)],
+            &[],
+            |b| {
+                b.node(
+                    "along",
+                    AnisotropicStreak::new()
+                        .periods(2, 3)
+                        .stretch(12)
+                        .sharpness(0.6)
+                        .direction(StreakDirection::AlongU)
+                        .seed(3),
+                )
+                .node(
+                    "spun",
+                    AnisotropicStreak::new()
+                        .period(4)
+                        .stretch(16)
+                        .octaves(3)
+                        .direction(StreakDirection::Spun)
+                        .seed(8),
+                )
+                .node("r", Warp::new("along", Input::param("shift")))
+                .node("m", Warp::new("spun", Input::param("shift")))
+                .output(PbrOutput::new().roughness("r").metallic("m"))
+            },
+        ),
+        // Hammered metal on all three outputs: the strike search with its
+        // depth term, the ridge fillet, and the strike ids through the hash.
+        case(
+            "HammeredMetal as height, ridges and strike ids",
+            &[("shift", 0.25)],
+            &[],
+            |b| {
+                let hammered = HammeredMetal::new()
+                    .periods(6, 5)
+                    .jitter(0.8)
+                    .bevel_smoothness(0.4)
+                    .depth_variation(0.5)
+                    .seed(2);
+                b.node("height", hammered.output(HammeredOutput::Height))
+                    .node("ridges", hammered.output(HammeredOutput::RidgeMask))
+                    .node("ids", hammered.output(HammeredOutput::CellId))
+                    .node("r", Warp::new("height", Input::param("shift")))
+                    .node("m", Warp::new("ridges", Input::param("shift")))
+                    .node("o", Warp::new("ids", Input::param("shift")))
+                    .output(PbrOutput::new().roughness("r").metallic("m").occlusion("o"))
+            },
+        ),
+    ]
+}
+
+/// One partition per cell filter: the filter's plane is rasterised on the CPU
+/// and bound, and what the node does after it runs in the fragment.
+///
+/// The three cell nodes are buffered: a flood fill or a jump flood is a
+/// function of a whole plane, and shader delivery bakes it on the CPU and
+/// binds it, as it does every filter. So these rows cannot be probes in
+/// [`node_cases`]' sense, and the fragment-only guard over that list would
+/// fail them by design. What they hold the GPU to is the rest: the bound
+/// plane read at a coordinate a live parameter moved, through the hardware's
+/// bilinear filter, and the node's own arithmetic on what it read (the tilt's
+/// recentring, the edge's division, clamp and profile).
+///
+/// Every warp here moves the read by a whole number of texels (a quarter of a
+/// quarter of the square is sixteen of them), so each read lands on a texel
+/// centre. A cell plane jumps by a whole cell's value from one texel to the
+/// next, the frame by up to one and two thirds, and between two texels the
+/// hardware weights them with eight fractional bits where the interpreter
+/// uses all of an `f32`'s. A weight eight bits wide is up to a 256th of the
+/// jump off, which is the sampler's allowance and, on the frame, fifty times
+/// [`RAW_TOLERANCE`]. On a centre the weight is exactly zero on both sides and
+/// what is left to compare is the addressing and the node.
+fn cell_filter_cases() -> Vec<Case> {
+    /// A masked brick ID, the shape the varnished oak feeds its cell nodes.
+    fn planks() -> Math {
+        let bricks = Bricks::new()
+            .rows(4)
+            .columns(2)
+            .offset(0.5)
+            .mortar(0.012)
+            .seed(23);
+        Math::new(
+            MathOp::Mul,
+            bricks.output(BrickOutput::Id),
+            bricks.output(BrickOutput::Mask),
+        )
+    }
+    vec![
+        // The local frame, offset per plank, as two lanes on two ports.
+        case("CellUv over planks", &[("shift", 0.25)], &[], |b| {
+            b.node("ids", planks())
+                .node("frame", CellUv::new("ids").variation(0.65).seed(71))
+                .node(
+                    "moved",
+                    Warp::new("frame", Input::param("shift")).amount(0.25),
+                )
+                .node("r", Decompose::new("moved", Channel::R))
+                .node("m", Decompose::new("moved", Channel::G))
+                .output(PbrOutput::new().roughness("r").metallic("m"))
+        }),
+        // A tilt per Voronoi cell, scaled around its middle.
+        case(
+            "CellTilt over Voronoi cells",
+            &[("shift", 0.25)],
+            &[],
+            |b| {
+                b.node(
+                    "ids",
+                    Voronoi::new().period(6).seed(4).output(VoronoiOutput::Cell),
+                )
+                .node("tilt", CellTilt::new("ids").amount(0.6).seed(73))
+                .node("n", Warp::new("tilt", Input::param("shift")).amount(0.25))
+                .output(PbrOutput::new().roughness("n"))
+            },
+        ),
+        // The bevel in its three profiles, one port each.
+        case(
+            "CellEdge over planks, in every profile",
+            &[("shift", 0.25)],
+            &[],
+            |b| {
+                b.node("ids", planks())
+                    .node(
+                        "smooth",
+                        CellEdge::new("ids")
+                            .width(0.04)
+                            .profile(CellEdgeProfile::Smooth),
+                    )
+                    .node(
+                        "round",
+                        CellEdge::new("ids")
+                            .width(0.06)
+                            .profile(CellEdgeProfile::Round),
+                    )
+                    .node(
+                        "linear",
+                        CellEdge::new("ids")
+                            .width(0.03)
+                            .profile(CellEdgeProfile::Linear),
+                    )
+                    .node("r", Warp::new("smooth", Input::param("shift")).amount(0.25))
+                    .node("m", Warp::new("round", Input::param("shift")).amount(0.25))
+                    .node("o", Warp::new("linear", Input::param("shift")).amount(0.25))
+                    .output(PbrOutput::new().roughness("r").metallic("m").occlusion("o"))
+            },
+        ),
     ]
 }
 
@@ -1783,6 +2032,58 @@ fn every_new_node_agrees_with_the_interpreter() {
     let gpu = Gpu::open();
     let cases = node_cases();
     check(&gpu, &cases, "every node the second expansion added");
+}
+
+/// Not `#[ignore]`d: the guard for [`cell_filter_cases`], as the one above is
+/// for [`node_cases`], and the opposite claim.
+///
+/// A cell row is a comparison of the bound filter plane read at a moved
+/// coordinate and of the node's arithmetic after it. One that bound nothing
+/// would have lost its filter; one with no instruction past its samples would
+/// compare the hardware's bilinear filter and nothing of the node.
+#[test]
+fn every_cell_filter_case_reads_its_plane_and_computes_past_it() {
+    for case in cell_filter_cases() {
+        let ir = case.split.runtime();
+        let sampled = ir
+            .insts()
+            .iter()
+            .filter(|inst| matches!(inst.op, Op::Sample(_)))
+            .count();
+        let computed = ir
+            .insts()
+            .iter()
+            .filter(|inst| {
+                !matches!(
+                    inst.op,
+                    Op::Sample(_) | Op::Const(_) | Op::Uv | Op::Param(_)
+                )
+            })
+            .count();
+        assert!(
+            sampled > 0 && !case.split.textures().is_empty(),
+            "{}: the partition bound no plane, so the cell filter is not under test",
+            case.name
+        );
+        assert!(
+            computed > 0,
+            "{}: nothing runs in the fragment past the sampled plane",
+            case.name
+        );
+    }
+}
+
+/// The three buffered cell nodes, each read through a live warp.
+#[test]
+#[ignore = "needs a GPU; run it with `just conformance`"]
+fn every_cell_filter_agrees_with_the_interpreter() {
+    let gpu = Gpu::open();
+    let cases = cell_filter_cases();
+    check(
+        &gpu,
+        &cases,
+        "every cell filter, read back and finished in the fragment",
+    );
 }
 
 /// Deliberately *not* `#[ignore]`d, alone in this file.
