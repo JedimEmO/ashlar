@@ -319,7 +319,8 @@ impl Facade {
 /// A chamfered corner's light line, in the corner face's frame (along it,
 /// out of it): in the channel's back and three centimetres proud of the face,
 /// so it still shows where a distant level has filled the channel.
-const CORNER_LINE: [[f64; 2]; 4] = [[-0.08, -0.12], [0.08, -0.12], [0.08, 0.03], [-0.08, 0.03]];
+pub(super) const CORNER_LINE: [[f64; 2]; 4] =
+    [[-0.08, -0.12], [0.08, -0.12], [0.08, 0.03], [-0.08, 0.03]];
 /// The channel cut down a chamfered corner's middle for its light line.
 const CORNER_CHANNEL: [[f64; 2]; 4] = [
     [-0.15, -0.12],
@@ -432,7 +433,7 @@ impl Plan {
     /// So far in that the chamfer would turn inside out, the hole is this
     /// footprint inset with its own chamfer instead: the ring is then wider
     /// across its corners than along its runs.
-    fn ring(&self, inner: f64, outer: f64, base: f64, height: f64) -> Geometry {
+    pub(super) fn ring(&self, inner: f64, outer: f64, base: f64, height: f64) -> Geometry {
         let hole = if outer < 0.9 * self.chamfer / (2.0 - SQRT_2) {
             self.outline(outer)
         } else {
@@ -474,7 +475,7 @@ impl Plan {
 
     /// A prism on each chamfered corner's face: `shape` is a quad in the
     /// face's own frame, along it and out of it, centred on the face's middle.
-    fn on_corners(&self, shape: [[f64; 2]; 4], base: f64, height: f64) -> [Geometry; 4] {
+    pub(super) fn on_corners(&self, shape: [[f64; 2]; 4], base: f64, height: f64) -> [Geometry; 4] {
         // The front-left corner's face runs from (0, c) to (c, 0); its middle
         // is (c/2, c/2), along it is (1, -1) and out of it (-1, -1).
         let m = self.chamfer / 2.0;
@@ -517,7 +518,7 @@ impl Plan {
     /// Where the front run's frame lands on run `side`: X along the run, Y up,
     /// -Z out of the wall. Every run's bays are symmetric about its middle, so
     /// a distance along the front run names the same bay on any side.
-    fn side(&self, side: usize) -> Pose {
+    pub(super) fn side(&self, side: usize) -> Pose {
         let (w, d) = (self.width, self.depth);
         match side {
             0 => Pose::default(),
@@ -637,6 +638,70 @@ pub(super) fn portals(lobby: bool) -> Vec<String> {
     }
 }
 
+/// How a storey of `plan`, `height` tall, is glazed: its tier's facade, a
+/// lobby's tall windows over a plinth, or a sky floor's ribbon under a
+/// transfer beam.
+fn storey_look(plan: &Plan, height: f64, lobby: bool) -> Facade {
+    if !lobby && height > STOREY {
+        Facade {
+            sill: 0.8,
+            head: height - 1.4,
+            group: 0,
+            lights: 1,
+            band: [0.65, 0.5],
+            wall: plan.thickness(),
+            glass: plan.facade().glass,
+            ..Facade::of(Style::Cage, 0)
+        }
+    } else if lobby {
+        plan.facade().lobby(height)
+    } else {
+        plan.facade()
+    }
+}
+
+/// One pane of a storey, in the frame of the straight run it is set in (see
+/// [`Plan::side`]): X along the run, Y up from the storey's base, out of the
+/// wall along -Z.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct PaneRect {
+    /// Which run: front, right, back, left.
+    pub side: usize,
+    /// Which of [`PANES`] it wears.
+    pub class: usize,
+    /// From and to along the run.
+    pub x: [f64; 2],
+    /// Its sill and head.
+    pub y: [f64; 2],
+}
+
+/// Every pane [`rect_storey`] sets in a storey of `plan`, `height` tall, in
+/// the order it sets them: run by run, opening by opening, bay by bay.
+pub(super) fn pane_rects(plan: &Plan, height: f64, lobby: bool) -> Vec<PaneRect> {
+    let look = storey_look(plan, height, lobby);
+    let mut panes = Vec::new();
+    for side in 0..4 {
+        if lobby && side == 0 {
+            continue;
+        }
+        let (pitch, centres) = plan.bays(side);
+        for (x0, x1, bays) in look.openings(pitch, &centres) {
+            for bay in bays {
+                panes.push(PaneRect {
+                    side,
+                    class: (side * 2 + bay) % 3,
+                    x: [
+                        (centres[bay] - pitch / 2.0).max(x0),
+                        (centres[bay] + pitch / 2.0).min(x1),
+                    ],
+                    y: [look.sill, look.head],
+                });
+            }
+        }
+    }
+    panes
+}
+
 /// One storey of a tower: its style's facade for its tier, liners, slab,
 /// finishes and core.
 ///
@@ -655,22 +720,7 @@ pub(super) fn rect_storey(
 ) -> Result<Part, ValidationError> {
     let (w, d) = (plan.width, plan.depth);
     let sky = !lobby && height > STOREY;
-    let look = if sky {
-        Facade {
-            sill: 0.8,
-            head: height - 1.4,
-            group: 0,
-            lights: 1,
-            band: [0.65, 0.5],
-            wall: plan.thickness(),
-            glass: plan.facade().glass,
-            ..Facade::of(Style::Cage, 0)
-        }
-    } else if lobby {
-        plan.facade().lobby(height)
-    } else {
-        plan.facade()
-    };
+    let look = storey_look(plan, height, lobby);
     let t = look.wall;
     let floor_top = SLAB + LINER;
     let (bottom, top) = (look.sill, look.head);
@@ -1193,6 +1243,58 @@ fn lobby_furniture(part: super::PartBuilder, plan: &Plan) -> super::PartBuilder 
         )
 }
 
+/// Where a lobby's shopfront puts things along its front run and up it.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Shopfront {
+    /// The door's two jambs along the run.
+    pub left: f64,
+    pub right: f64,
+    /// The door's clear height.
+    pub door: f64,
+    /// The portal's jambs, how far it stands out of the face and how deep it
+    /// is.
+    pub jamb: f64,
+    pub proud: f64,
+    pub deep: f64,
+    /// How far behind the face the glass stands.
+    pub glass: f64,
+    /// The transom at the door's head, the fascia over it and the beam
+    /// across the top.
+    pub transom: f64,
+    pub fascia: f64,
+    pub beam: f64,
+    /// The shop glass either side of the portal, from and to along the run.
+    pub spans: [(f64, f64); 2],
+    /// How far the canopy reaches out from the portal's face.
+    pub reach: f64,
+}
+
+impl Shopfront {
+    /// The shopfront of a lobby of `plan`, `height` tall.
+    pub(super) fn of(plan: &Plan, height: f64) -> Self {
+        let w = plan.width;
+        let s = plan.run_start(0.0);
+        let [door_w, door] = DOOR;
+        let (left, right) = (w / 2.0 - door_w / 2.0, w / 2.0 + door_w / 2.0);
+        let jamb = 0.5;
+        let transom = door + 0.3;
+        Self {
+            left,
+            right,
+            door,
+            jamb,
+            proud: 0.3,
+            deep: 0.75,
+            glass: 0.35,
+            transom,
+            fascia: transom + 0.8,
+            beam: height - 0.6,
+            spans: [(s, left - jamb), (right + jamb, w - s)],
+            reach: 3.0,
+        }
+    }
+}
+
 /// A lobby's front, its podium and its furniture.
 ///
 /// Either side of the entrance a shopfront is recessed between concrete piers:
@@ -1209,20 +1311,23 @@ fn lobby_furniture(part: super::PartBuilder, plan: &Plan) -> super::PartBuilder 
 fn lobby_front(part: super::PartBuilder, plan: &Plan, height: f64) -> super::PartBuilder {
     let (w, d) = (plan.width, plan.depth);
     let s = plan.run_start(0.0);
-    let [door_w, door_h] = DOOR;
-    let left = w / 2.0 - door_w / 2.0;
-    let right = w / 2.0 + door_w / 2.0;
+    let Shopfront {
+        left,
+        right,
+        door: door_h,
+        jamb,
+        proud,
+        deep,
+        glass,
+        transom,
+        fascia,
+        beam,
+        spans,
+        reach,
+    } = Shopfront::of(plan, height);
+    let door_w = right - left;
     let t = plan.thickness();
     let floor_top = SLAB + LINER;
-    // The portal's jambs, how far it stands out of the face and how deep it
-    // is; the glass line behind the piers; the transom at the door's head, the
-    // fascia over it and the beam across the top.
-    let (jamb, proud, deep) = (0.5, 0.3, 0.75);
-    let glass = 0.35;
-    let transom = door_h + 0.3;
-    let fascia = transom + 0.8;
-    let beam = height - 0.6;
-    let spans = [(s, left - jamb), (right + jamb, w - s)];
     let surround = Geometry::cuboid([door_w + 2.0 * jamb, beam, deep])
         .placed(Pose::at([left - jamb, 0.0, -proud]))
         .subtract(
@@ -1293,7 +1398,7 @@ fn lobby_front(part: super::PartBuilder, plan: &Plan, height: f64) -> super::Par
         );
     }
     // Tie rods from the canopy's front up to the portal's face.
-    let (rise, reach): (f64, f64) = (1.5, 3.0);
+    let rise: f64 = 1.5;
     let rod = |x: f64| {
         at(
             Geometry::cuboid([0.05, 0.05, rise.hypot(reach) + 0.1])
@@ -1522,7 +1627,7 @@ pub(super) fn rect_ceiling(id: &str, plan: &Plan) -> Result<Part, ValidationErro
 /// Thickness of a roof slab.
 const ROOF: f64 = 0.4;
 /// Height of a parapet above the roof slab.
-const PARAPET: f64 = 1.1;
+pub(super) const PARAPET: f64 = 1.1;
 
 /// A flat roof over a storey of `plan`, which is also the terrace the next
 /// tier stands on: the slab over the whole footprint with a cornice round it

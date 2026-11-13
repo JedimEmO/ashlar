@@ -18,13 +18,17 @@ use ashlar::{
 use ashlar_bevy::{
     ATTRIBUTE_ASHLAR_FRAME, ATTRIBUTE_ASHLAR_SPLAT, ATTRIBUTE_ASHLAR_SURFACE,
     baked::{
-        AshlarBuilding, AshlarColliders, AshlarFailed, AshlarPiece, AshlarPlugin, AshlarSpaces,
-        AshlarSpawned, BakedBuildingAsset,
+        AshlarBuilding, AshlarColliders, AshlarFailed, AshlarPiece, AshlarPlugin,
+        AshlarShadowCaster, AshlarSpaces, AshlarSpawned, BakedBuildingAsset,
     },
 };
 use ashlar_manifold::{ManifoldMesher, mesh_building};
 use bevy::{
-    asset::AssetPlugin, camera::primitives::Aabb, camera::visibility::VisibilityRange, prelude::*,
+    asset::AssetPlugin,
+    camera::primitives::Aabb,
+    camera::visibility::{RenderLayers, VisibilityRange},
+    light::NotShadowCaster,
+    prelude::*,
 };
 use tempfile::TempDir;
 
@@ -134,6 +138,10 @@ fn write(root: &Path, key: &str, bytes: &[u8]) {
 }
 
 fn app(root: &Path) -> App {
+    app_with(root, AshlarPlugin::default())
+}
+
+fn app_with(root: &Path, plugin: AshlarPlugin) -> App {
     let mut app = App::new();
     app.add_plugins((
         MinimalPlugins,
@@ -146,7 +154,7 @@ fn app(root: &Path) -> App {
     .init_asset::<Mesh>()
     .init_asset::<Image>()
     .init_asset::<StandardMaterial>()
-    .add_plugins(AshlarPlugin::default());
+    .add_plugins(plugin);
     app
 }
 
@@ -933,8 +941,8 @@ fn a_collated_piece_hands_over_to_the_cells_that_hold_its_members() {
         assert!(reach > 0.0, "{} is in no cell", piece.label);
         assert_eq!(
             range.end_margin,
-            50.0 + reach..55.0 + reach,
-            "{} runs on by its distance to the farthest cell holding it",
+            55.0 + reach..60.0 + reach,
+            "{} runs on by its distance to the farthest cell holding it and a margin",
             piece.label
         );
         handed += 1;
@@ -942,5 +950,346 @@ fn a_collated_piece_hands_over_to_the_cells_that_hold_its_members() {
     assert!(
         handed >= 16,
         "every placement's wall and reveal handed over"
+    );
+}
+
+/// Four storeys a stand-in shell replaces from level 1, the shell placed at
+/// the stack's middle, and an annex beside them whose body a stand-in element
+/// of its own replaces at the same level. With `cell`, level 1 is
+/// concatenated into cells of that side.
+fn stand_in_tower(cell: Option<f64>) -> BakedBuilding {
+    use ashlar::{LodCell, LodPolicy, StandIn};
+    let storey = Part::builder("test:storey")
+        .element(Element::new(
+            "walls",
+            Geometry::cuboid([8.0, 3.0, 8.0]),
+            "wall",
+        ))
+        .element(
+            Element::new(
+                "lamp",
+                Geometry::cuboid([0.3, 0.1, 0.1]).placed(Pose::at([3.0, 2.4, -0.1])),
+                "light",
+            )
+            .standalone(),
+        )
+        .build()
+        .unwrap();
+    let shell = Part::builder("test:shell")
+        .element(
+            Element::new(
+                "shell",
+                Geometry::cuboid([7.8, 11.8, 7.8]).placed(Pose::at([-3.9, -5.9, -3.9])),
+                "wall",
+            )
+            .far(),
+        )
+        .build()
+        .unwrap();
+    let annex = Part::builder("test:annex")
+        .element(Element::new("body", Geometry::cuboid([6.0, 3.0, 6.0]), "wall").far())
+        .element(
+            Element::new("block", Geometry::cuboid([5.9, 2.9, 5.9]), "wall")
+                .stand_in(StandIn::from_size(1.0).replacing(["body"]))
+                .far(),
+        )
+        .build()
+        .unwrap();
+    let mut builder = Building::builder("test:stand-in")
+        .part(storey)
+        .part(shell)
+        .part(annex)
+        .material("wall", "test:plaster")
+        .material("light", "test:light")
+        .instance(Instance::new("annex", "test:annex").placed(Pose::at([20.0, 0.0, 0.0])));
+    let floors: Vec<String> = (0..4).map(|floor| format!("floor-{floor}")).collect();
+    for (floor, id) in (0_u8..).zip(&floors) {
+        builder = builder.instance(Instance::new(id, "test:storey").placed(Pose::at([
+            0.0,
+            3.0 * f64::from(floor),
+            0.0,
+        ])));
+    }
+    let building = builder
+        .instance(
+            Instance::new("shell", "test:shell")
+                .placed(Pose::at([4.0, 6.0, 4.0]))
+                .stand_in(StandIn::from_size(1.0).replacing(floors).casting_shadow()),
+        )
+        .build()
+        .unwrap();
+    let ladder = [
+        LodPolicy::full(Some(50.0)),
+        LodPolicy {
+            until: None,
+            min_feature: 2.0,
+            cell: cell.map(LodCell::Side),
+            ..LodPolicy::default()
+        },
+    ];
+    ashlar_manifold::bake(&building, &ladder, &ManifoldMesher::default()).unwrap()
+}
+
+/// Whether a band draws its piece whole, with nothing dithered away, at `d`.
+fn whole(range: &VisibilityRange, d: f32) -> bool {
+    d >= range.start_margin.end && d < range.end_margin.start
+}
+
+/// Spawn `baked` and return every piece's label, level, origin and band.
+fn spawned_bands(baked: &BakedBuilding) -> Vec<(String, usize, Vec3, VisibilityRange)> {
+    let bytes = baked.write_cooked(&bevy_tangents).unwrap();
+    let root = TempDir::new().unwrap();
+    write(root.path(), "buildings/tower.ashlar", &bytes);
+    write(
+        root.path(),
+        "materials/library.materials.ron",
+        ron::to_string(&library()).unwrap().as_bytes(),
+    );
+    let mut app = app(root.path());
+    let one = spawn(
+        &mut app,
+        "buildings/tower.ashlar",
+        "materials/library.materials.ron",
+    );
+    settle(&mut app, &[one]);
+    assert!(!app.world().entity(one).contains::<AshlarFailed>());
+    let world = app.world_mut();
+    let mut query = world.query::<(&AshlarPiece, &Transform, &VisibilityRange)>();
+    query
+        .iter(world)
+        .map(|(piece, transform, range)| {
+            (
+                piece.label.clone(),
+                piece.level,
+                transform.translation,
+                range.clone(),
+            )
+        })
+        .collect()
+}
+
+/// Sweep eyes through the hand-over and assert that wherever a piece of
+/// `replaced` is fading or gone, the piece `by` that takes over is whole.
+/// Returns how many such points were checked.
+fn no_hole(
+    replaced: &[(Vec3, VisibilityRange)],
+    by: (Vec3, &VisibilityRange),
+    what: &str,
+) -> usize {
+    let mut checked = 0;
+    for step in 0..400_u16 {
+        let d = f32::from(step) * 0.25 + 30.0;
+        for (yaw, height) in [(0.0_f32, 1.5_f32), (1.3, 30.0), (2.6, -20.0), (4.0, 12.0)] {
+            let eye = Vec3::new(yaw.cos() * d, height, yaw.sin() * d);
+            let taken = whole(by.1, eye.distance(by.0));
+            for (at, range) in replaced {
+                if !whole(range, eye.distance(*at)) {
+                    assert!(
+                        taken,
+                        "a hole at {eye}: {what} at {at} is fading or gone and what takes over is not whole"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+    }
+    checked
+}
+
+#[test]
+fn a_stand_in_takes_over_its_placements_with_no_hole_and_no_pop() {
+    let pieces = spawned_bands(&stand_in_tower(None));
+    let find = |label: &str| {
+        pieces
+            .iter()
+            .find(|(l, ..)| l == label)
+            .unwrap_or_else(|| panic!("no piece {label}"))
+    };
+    let (_, _, shell_at, shell) = find("shell/shell");
+    assert_eq!(
+        shell.start_margin,
+        50.0..55.0,
+        "the shell starts where level 1 does"
+    );
+    assert_eq!(shell.end_margin.start, f32::MAX);
+
+    // Each storey's walls are drawn on by their distance to the shell, so a
+    // camera that has left a storey's band is always inside the shell's.
+    let walls: Vec<_> = (0..4)
+        .map(|floor| find(&format!("floor-{floor}/walls")))
+        .collect();
+    for (label, _, at, range) in &walls {
+        let reach = at.distance(*shell_at);
+        assert!(reach > 4.0, "{label} stands away from the shell");
+        assert_eq!(range.start_margin, 0.0..0.0);
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
+        assert!(
+            near(range.end_margin.start, 55.0 + reach) && near(range.end_margin.end, 60.0 + reach),
+            "{label} runs on by its distance to the shell and a margin: {:?}",
+            range.end_margin
+        );
+    }
+    let bands: Vec<_> = walls
+        .iter()
+        .map(|(_, _, at, range)| (*at, range.clone()))
+        .collect();
+    let checked = no_hole(&bands, (*shell_at, shell), "a storey");
+    assert!(checked > 100, "the sweep crossed the hand-over: {checked}");
+
+    // An element stand-in stands where its placement does and crossfades
+    // with what it replaces over the same margin, so neither pops.
+    let (_, _, body_at, body) = find("annex/body");
+    let (_, _, block_at, block) = find("annex/block");
+    assert_eq!(body_at, block_at);
+    assert_eq!(body.end_margin, 50.0..55.0);
+    assert_eq!(block.start_margin, body.end_margin);
+    // Every piece of a replaced placement is handed over, the lamp level 1
+    // would have dropped anyway included: the file says what a stand-in
+    // replaces, not why each piece ends.
+    let (_, _, lamp_at, lamp) = find("floor-3/lamp");
+    let reach = lamp_at.distance(*shell_at);
+    assert!(
+        (lamp.end_margin.start - 55.0 - reach).abs() < 1e-3,
+        "{:?}",
+        lamp.end_margin
+    );
+}
+
+/// Concatenated into a cell, the shell and the annex's block are drawn about
+/// the cell's pivot, so the storeys and the annex's body are drawn on by
+/// their distance to it.
+#[test]
+fn a_stand_in_in_a_cell_takes_over_with_no_hole() {
+    let pieces = spawned_bands(&stand_in_tower(Some(64.0)));
+    let cells: Vec<_> = pieces.iter().filter(|(_, level, ..)| *level == 1).collect();
+    let labels: Vec<&String> = cells.iter().map(|(label, ..)| label).collect();
+    assert_eq!(cells.len(), 1, "one cell, one material: {labels:?}");
+    let (label, _, cell_at, cell) = cells[0];
+    assert!(label.starts_with("cell:"), "{label}");
+    let mut checked = 0;
+    for name in [
+        "floor-0/walls",
+        "floor-1/walls",
+        "floor-2/walls",
+        "floor-3/walls",
+        "annex/body",
+    ] {
+        let (_, _, at, range) = pieces
+            .iter()
+            .find(|(l, ..)| l == name)
+            .unwrap_or_else(|| panic!("no piece {name}"));
+        let reach = at.distance(*cell_at);
+        assert!(reach > 1.0, "{name} stands away from the cell's pivot");
+        assert!(
+            (range.end_margin.start - 55.0 - reach).abs() < 1e-3,
+            "{name} runs on by its distance to the cell and a margin: {:?}",
+            range.end_margin
+        );
+        checked += no_hole(&[(*at, range.clone())], (*cell_at, cell), name);
+    }
+    assert!(checked > 100, "the sweep crossed the hand-over: {checked}");
+}
+
+/// Each spawned piece's label, whether it casts, whether it is a stand-in's
+/// shadow copy, its render layers and whether it has a band.
+fn casting(
+    baked: &BakedBuilding,
+    layer: Option<usize>,
+) -> Vec<(String, bool, bool, Option<RenderLayers>, bool)> {
+    let bytes = baked.write_cooked(&bevy_tangents).unwrap();
+    let root = TempDir::new().unwrap();
+    write(root.path(), "buildings/tower.ashlar", &bytes);
+    write(
+        root.path(),
+        "materials/library.materials.ron",
+        ron::to_string(&library()).unwrap().as_bytes(),
+    );
+    let mut app = app_with(
+        root.path(),
+        AshlarPlugin {
+            stand_in_shadows: layer,
+            ..AshlarPlugin::default()
+        },
+    );
+    let one = spawn(
+        &mut app,
+        "buildings/tower.ashlar",
+        "materials/library.materials.ron",
+    );
+    settle(&mut app, &[one]);
+    assert!(!app.world().entity(one).contains::<AshlarFailed>());
+    let world = app.world_mut();
+    let mut query = world.query::<(
+        &AshlarPiece,
+        Has<NotShadowCaster>,
+        Has<AshlarShadowCaster>,
+        Option<&RenderLayers>,
+        Has<VisibilityRange>,
+    )>();
+    query
+        .iter(world)
+        .map(|(piece, quiet, copy, layers, band)| {
+            (piece.label.clone(), !quiet, copy, layers.cloned(), band)
+        })
+        .collect()
+}
+
+/// With the option set, the stand-in shell is spawned once more on the
+/// shadow layer with no band, and the storeys it replaces cast nothing; the
+/// annex, which no casting stand-in replaces, casts as drawn. Without it,
+/// or where the shell is drawn only inside a cell batch and has no piece of
+/// its own to copy, everything casts as drawn.
+#[test]
+fn a_casting_stand_in_casts_for_what_it_replaces_on_its_own_layer() {
+    let pieces = casting(&stand_in_tower(None), Some(5));
+    let copies: Vec<_> = pieces.iter().filter(|p| p.2).collect();
+    assert_eq!(
+        copies.len(),
+        1,
+        "one copy of the shell's one piece: {copies:?}"
+    );
+    let (label, casts, _, layers, band) = copies[0];
+    assert_eq!(label, "shell/shell");
+    assert!(*casts && !*band, "the copy casts at every distance");
+    assert_eq!(layers.as_ref(), Some(&RenderLayers::layer(5)));
+    for (label, casts, copy, layers, _) in &pieces {
+        if *copy {
+            continue;
+        }
+        assert!(layers.is_none(), "{label} stays on the scene's layer");
+        let storey = label.starts_with("floor-");
+        let lamp = label.ends_with("/lamp");
+        if storey && !lamp {
+            assert!(
+                !casts,
+                "{label} is replaced by a casting stand-in and casts nothing"
+            );
+        }
+        if label.starts_with("annex/") || label == "shell/shell" {
+            assert!(casts, "{label} casts as drawn");
+        }
+    }
+
+    let plain = casting(&stand_in_tower(None), None);
+    assert!(plain.iter().all(|p| !p.2), "no copies without the option");
+    assert!(
+        plain
+            .iter()
+            .filter(|p| p.0.ends_with("/walls"))
+            .all(|p| p.1),
+        "without the option the storeys cast"
+    );
+
+    let celled = casting(&stand_in_tower(Some(64.0)), Some(5));
+    assert!(
+        celled.iter().all(|p| !p.2),
+        "a shell inside a cell has no piece to copy"
+    );
+    assert!(
+        celled
+            .iter()
+            .filter(|p| p.0.ends_with("/walls"))
+            .all(|p| p.1),
+        "so the storeys cast as drawn"
     );
 }

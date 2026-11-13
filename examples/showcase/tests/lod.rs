@@ -6,9 +6,9 @@
     clippy::cast_precision_loss,
     reason = "test fixtures; a file size printed in megabytes"
 )]
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use ashlar::{BakedBuilding, LodPolicy, Side, TriangleMesh};
+use ashlar::{BakedBuilding, Building, LodPolicy, Shape, Side, TriangleMesh};
 use ashlar_manifold::{ManifoldMesher, bake};
 use ashlar_showcase::{Scene, building};
 
@@ -57,6 +57,64 @@ const SCENES: [Scene; 8] = [
     Scene::Outpost,
 ];
 
+/// The parts only a stand-in placement places, and the elements, by part and
+/// id, that are stand-ins of their own part.
+fn stand_ins(building: &Building) -> (BTreeSet<String>, BTreeSet<(String, String)>) {
+    let recipe = building.recipe();
+    let placed_plainly: BTreeSet<&str> = recipe
+        .instances
+        .iter()
+        .filter(|instance| instance.stand_in.is_none())
+        .map(|instance| instance.part.as_str())
+        .collect();
+    let parts = recipe
+        .instances
+        .iter()
+        .filter(|instance| instance.stand_in.is_some())
+        .map(|instance| instance.part.as_str())
+        .filter(|part| !placed_plainly.contains(part))
+        .map(str::to_owned)
+        .collect();
+    let elements = recipe
+        .parts
+        .iter()
+        .flat_map(|part| {
+            part.elements
+                .iter()
+                .filter(|element| element.stand_in.is_some())
+                .map(|element| (part.id.clone(), element.id.clone()))
+        })
+        .collect();
+    (parts, elements)
+}
+
+/// Unique triangles at each level, leaving out the parts only a stand-in
+/// places. A stand-in is unique to its building by design, a tower's shell
+/// and its lit panes, so it adds unique triangles where it replaces shared
+/// storeys; what a level draws still falls (see [`drawn`]).
+fn shared_triangles(baked: &BakedBuilding, skip: &BTreeSet<String>) -> Vec<usize> {
+    baked
+        .levels
+        .iter()
+        .map(|level| {
+            let parts: usize = level
+                .parts
+                .iter()
+                .filter(|(part, _)| !skip.contains(*part))
+                .flat_map(|(_, elements)| elements)
+                .map(|element| element.mesh.triangle_count())
+                .sum();
+            let groups: usize = level
+                .groups
+                .iter()
+                .flat_map(|group| &group.batches)
+                .map(|batch| batch.mesh.triangle_count())
+                .sum();
+            parts + groups
+        })
+        .collect()
+}
+
 #[test]
 fn every_level_is_coarser_than_the_one_before() {
     for scene in SCENES {
@@ -65,14 +123,24 @@ fn every_level_is_coarser_than_the_one_before() {
         let elapsed = started.elapsed();
         let triangles = baked.triangles();
         let bytes = baked.write().unwrap().len();
+        let (only_stand_ins, _) = stand_ins(baked.building());
+        let shared = shared_triangles(&baked, &only_stand_ins);
+        let drawn = drawn(&baked);
         println!(
-            "{scene:?}: triangles {triangles:?}, bake {elapsed:.2?}, file {:.1} MB",
+            "{scene:?}: triangles {triangles:?}, without stand-ins {shared:?}, drawn {drawn:?}, bake {elapsed:.2?}, file {:.1} MB",
             bytes as f64 / 1e6
         );
         assert_eq!(triangles.len(), 3);
+        // What a level draws falls level by level.
         assert!(
-            triangles.windows(2).all(|pair| pair[1] <= pair[0]),
-            "{scene:?}: {triangles:?}"
+            drawn.windows(2).all(|pair| pair[1] <= pair[0]),
+            "{scene:?}: drawn {drawn:?}"
+        );
+        assert!(drawn[2] < drawn[0], "{scene:?}: drawn {drawn:?}");
+        // So does every unique mesh but a stand-in's.
+        assert!(
+            shared.windows(2).all(|pair| pair[1] <= pair[0]),
+            "{scene:?}: {shared:?} unique triangles without stand-ins, {triangles:?} with"
         );
         assert!(triangles[2] < triangles[0], "{scene:?}: {triangles:?}");
         let bands: Vec<f32> = baked
@@ -134,6 +202,7 @@ fn every_simplified_part_meshes_to_closed_solids() {
     let mesher = ManifoldMesher::default();
     for scene in [Scene::ScifiColony, Scene::CityBlock, Scene::CorporateBlock] {
         let building = building(scene).unwrap();
+        let (only_stand_ins, stand_in_elements) = stand_ins(&building);
         for policy in &LodPolicy::ladder()[1..] {
             let simplified = building
                 .simplified(policy)
@@ -141,6 +210,19 @@ fn every_simplified_part_meshes_to_closed_solids() {
                 .expect("a scene survives");
             for part in &simplified.recipe().parts {
                 for element in &part.elements {
+                    // Facets are a surface on purpose, and only a stand-in
+                    // wears them: its panes on a closed shell.
+                    if matches!(element.geometry.shape, Shape::Facets { .. }) {
+                        assert!(
+                            only_stand_ins.contains(&part.id)
+                                || stand_in_elements
+                                    .contains(&(part.id.clone(), element.id.clone())),
+                            "{scene:?}: {}/{} is facets and no stand-in",
+                            part.id,
+                            element.id
+                        );
+                        continue;
+                    }
                     let mesh = mesher.mesh(&element.geometry).unwrap_or_else(|error| {
                         panic!("{scene:?}: {}/{}: {error}", part.id, element.id)
                     });

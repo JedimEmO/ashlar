@@ -73,8 +73,22 @@
 //! cell's centre, so a piece on the far side of its cell would leave its band
 //! before the cell entered its own. A piece whose band ends at a boundary is
 //! therefore drawn on by its distance to the farthest origin of whatever draws
-//! the same elements at the next level, so the camera is never outside both
-//! bands.
+//! the same elements at the next level, and by one more margin, so it starts
+//! to fade only once what takes over has faded in: two pieces at two points
+//! cannot dither into each other, and the camera never sees either half
+//! drawn.
+//!
+//! A stand-in placement (`ashlar::StandIn`) is handed over to the same way. A
+//! tower's shell stands at one point and the storeys it replaces at others, a
+//! hundred metres apart up a tall tower, so each storey's pieces are drawn on
+//! past the boundary by their distance to the farthest piece of the shell
+//! and one margin (`CookedInstance::replaces` says which placements a
+//! stand-in replaces). Across that stretch both are
+//! drawn, so a stand-in should sit inside what it replaces, as a shell inside
+//! a facade does. A stand-in element replaces elements of its own placement,
+//! which stand at its own origin, and crossfades with them exactly. Inside a
+//! group or a cell either stand-in is drawn about the batch's pivot, and the
+//! pieces it replaces are drawn on by their distance to that pivot instead.
 //!
 //! A piece a coarser level left unchanged is one entity whose band runs on
 //! through that level. Two identical pieces crossfading into each other would
@@ -458,6 +472,9 @@ pub struct AshlarPlugin {
     /// How one level gives way to the next: crossfading where the device can
     /// draw it, cut where it cannot. See [`Bands`].
     pub bands: Bands,
+    /// The render layer stand-ins cast their shadows on, or `None` to cast
+    /// what is drawn. See [`AshlarShadowCaster`].
+    pub stand_in_shadows: Option<usize>,
 }
 
 impl Default for AshlarPlugin {
@@ -466,6 +483,7 @@ impl Default for AshlarPlugin {
             preflight: false,
             crossfade: 0.1,
             bands: Bands::Auto,
+            stand_in_shadows: None,
         }
     }
 }
@@ -548,6 +566,9 @@ impl Plugin for AshlarPlugin {
             .insert_resource(AshlarCrossfade {
                 crossfade: self.crossfade,
                 bands: self.bands,
+            })
+            .insert_resource(AshlarShadows {
+                stand_in_layer: self.stand_in_shadows,
             })
             .add_message::<AshlarBuildingSpawned>()
             .add_systems(
@@ -696,6 +717,38 @@ pub struct AshlarCrossfade {
     pub bands: Bands,
 }
 
+/// Where stand-ins cast for what they replace; set from
+/// [`AshlarPlugin::stand_in_shadows`].
+#[derive(Resource, Clone, Copy, Debug, Default)]
+pub struct AshlarShadows {
+    /// The render layer of the shadow-only copies, or `None` to cast what is
+    /// drawn.
+    pub stand_in_layer: Option<usize>,
+}
+
+/// A shadow-only copy of a stand-in's piece: drawn into the shadow maps of a
+/// light that renders its layer, at every distance, and by no camera.
+///
+/// The sun's shadow maps draw every caster within reach of the camera, so a
+/// city's towers cast storey by storey far past where their storeys are
+/// drawn, and a street view casts tens of thousands of pieces. A stand-in
+/// whose recipe says it casts for what it replaces
+/// (`ashlar::StandIn::casting_shadow`) is a closed shell that casts nearly the
+/// same shadow in a few pieces. With [`AshlarPlugin::stand_in_shadows`] set,
+/// each such stand-in's pieces at the first level that draws it are spawned
+/// once more, with this marker, no band and only that render layer, and no
+/// piece of a placement it replaces casts at any level.
+///
+/// The copies cast only for a light that renders their layer, so the app's
+/// sun takes the layer as well as its own:
+/// `RenderLayers::from_layers(&[0, layer])` on the `DirectionalLight`. No
+/// camera may render it, or the copies are seen. What changes in the
+/// picture is what the shell leaves out: fins, cornices and reveals no
+/// longer shade their own facade, and a recessed window or a room behind one
+/// is inside the shell and in its shadow.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct AshlarShadowCaster;
+
 /// The materials, impostors and resolved spawn templates shared across spawned
 /// [`AshlarBuilding`] entities.
 #[derive(Resource, Default)]
@@ -783,6 +836,15 @@ type PieceSpawn = (
     bool,
 );
 
+/// One shadow-only copy of a stand-in's piece: see [`AshlarShadowCaster`].
+type ShadowSpawn = (
+    Handle<Mesh>,
+    crate::MaterialHandle,
+    Transform,
+    AshlarPiece,
+    Option<Aabb>,
+);
+
 /// Everything one impostor level spawns.
 type ImpostorSpawn = (
     Handle<Mesh>,
@@ -794,6 +856,7 @@ type ImpostorSpawn = (
 #[derive(Clone)]
 struct Spawn {
     pieces: Vec<PieceSpawn>,
+    shadow_casters: Vec<ShadowSpawn>,
     impostors: Vec<ImpostorSpawn>,
     colliders: AshlarColliders,
     mounts: Vec<(
@@ -820,6 +883,7 @@ pub(crate) fn spawn_buildings(
     mut impostor_materials: ResMut<Assets<ImpostorMaterial>>,
     mut cache: ResMut<AshlarCache>,
     lod: Res<AshlarCrossfade>,
+    shadows: Res<AshlarShadows>,
     device: Option<Res<RenderDevice>>,
     mut spawned: MessageWriter<AshlarBuildingSpawned>,
 ) {
@@ -855,7 +919,7 @@ pub(crate) fn spawn_buildings(
             None => resolve(
                 (request.building.id(), building),
                 (request.materials.id(), &library.0),
-                lod.crossfade,
+                (lod.crossfade, shadows.stand_in_layer.is_some()),
                 &mut cache,
                 &mut cx,
                 &mut impostor_materials,
@@ -884,6 +948,9 @@ pub(crate) fn spawn_buildings(
                         if let Some(range) = range {
                             child.insert(if cut { abrupt(&range) } else { range });
                         }
+                    }
+                    if let Some(layer) = shadows.stand_in_layer {
+                        spawn_shadow_casters(parent, spawn.shadow_casters, layer);
                     }
                     for (mesh, material, impostor, range) in spawn.impostors {
                         let mut child = parent.spawn((
@@ -915,6 +982,28 @@ pub(crate) fn spawn_buildings(
                 tracing::error!("spawning a cooked building: {reason}");
                 commands.entity(entity).insert(AshlarFailed(reason));
             }
+        }
+    }
+}
+
+/// Spawn each stand-in's shadow-only copies on `layer`: see
+/// [`AshlarShadowCaster`].
+fn spawn_shadow_casters(
+    parent: &mut bevy::ecs::hierarchy::ChildSpawnerCommands<'_>,
+    casters: Vec<ShadowSpawn>,
+    layer: usize,
+) {
+    for (mesh, material, transform, piece, aabb) in casters {
+        let mut child = parent.spawn((
+            Mesh3d(mesh),
+            transform,
+            piece,
+            AshlarShadowCaster,
+            bevy::camera::visibility::RenderLayers::layer(layer),
+        ));
+        material.insert(&mut child);
+        if let Some(aabb) = aabb {
+            child.insert(aabb);
         }
     }
 }
@@ -1062,20 +1151,43 @@ type Drawn = HashMap<(AssetId<Mesh>, UntypedAssetId, [u32; 7], String, bool), us
 #[derive(Default)]
 struct Origins {
     of: HashMap<(String, String), Vec<Vec3>>,
+    /// Placements drawn whole by a stand-in at this level, to the origins of
+    /// the stand-in's pieces.
+    whole: HashMap<String, Vec<Vec3>>,
+    /// The elements of each placement this level draws.
+    elements: HashMap<String, HashSet<String>>,
     /// Groups whose operands are already entered: a group's batches share
     /// one pivot, and a cell names thousands of operands.
     groups: HashSet<String>,
 }
 
 impl Origins {
-    fn enter(&mut self, what: &Draws, operands: &HashMap<&str, &[ashlar::Operand]>, at: Vec3) {
+    fn enter(
+        &mut self,
+        what: &Draws,
+        operands: &HashMap<&str, &[ashlar::Operand]>,
+        stand_ins: &HashMap<&str, Vec<&str>>,
+        at: Vec3,
+    ) {
+        let (of, whole, elements) = (&mut self.of, &mut self.whole, &mut self.elements);
         let mut add = |instance: &str, element: &str| {
-            let origins = self
-                .of
+            elements
+                .entry(instance.to_owned())
+                .or_default()
+                .insert(element.to_owned());
+            let origins = of
                 .entry((instance.to_owned(), element.to_owned()))
                 .or_default();
             if !origins.contains(&at) {
                 origins.push(at);
+            }
+            // A stand-in's piece, alone or inside a group or cell batch,
+            // draws every placement it replaces whole.
+            for replaced in stand_ins.get(instance).into_iter().flatten() {
+                let origins = whole.entry((*replaced).to_owned()).or_default();
+                if !origins.contains(&at) {
+                    origins.push(at);
+                }
             }
         };
         match what {
@@ -1096,13 +1208,31 @@ impl Origins {
     }
 
     /// How far the farthest piece that draws `(instance, element)` at this
-    /// level stands from `from`; zero where nothing draws it.
+    /// level stands from `from`, its own or a stand-in's for the whole
+    /// placement; zero where nothing draws it.
     fn reach(&self, from: Vec3, instance: &str, element: &str) -> f32 {
         self.of
             .get(&(instance.to_owned(), element.to_owned()))
             .into_iter()
             .flatten()
+            .chain(self.whole.get(instance).into_iter().flatten())
             .fold(0.0, |far, at| far.max(from.distance(*at)))
+    }
+
+    /// How far the farthest piece that draws an element of `instance` this
+    /// level draws and `before` did not stands from `from`: the element
+    /// stand-ins that start here. Inside a group or a cell they stand at its
+    /// pivot rather than at the placement's origin.
+    fn reach_started(&self, before: &Self, from: Vec3, instance: &str) -> f32 {
+        let earlier = before.elements.get(instance);
+        self.elements
+            .get(instance)
+            .into_iter()
+            .flatten()
+            .filter(|element| earlier.is_none_or(|earlier| !earlier.contains(*element)))
+            .fold(0.0, |far, element| {
+                far.max(self.reach(from, instance, element))
+            })
     }
 }
 
@@ -1115,7 +1245,7 @@ fn hand_over(
     draws: &[Draws],
     (previous, current): (&Drawn, &Drawn),
     operands: &HashMap<&str, &[ashlar::Operand]>,
-    origins: &Origins,
+    (before, origins): (&Origins, &Origins),
 ) {
     let carried: HashSet<usize> = current.values().copied().collect();
     let mut ended: Vec<usize> = previous
@@ -1129,9 +1259,18 @@ fn hand_over(
     for at in ended {
         let from = pieces[at].2.translation;
         let reach = match &draws[at] {
-            Draws::Element(instance, elements) => elements.iter().fold(0.0_f32, |far, element| {
-                far.max(origins.reach(from, instance, element))
-            }),
+            Draws::Element(instance, elements) => {
+                let own = elements.iter().fold(0.0_f32, |far, element| {
+                    far.max(origins.reach(from, instance, element))
+                });
+                // An element this level no longer draws may have a stand-in
+                // of its own placement that starts here.
+                if own > 0.0 {
+                    own
+                } else {
+                    origins.reach_started(before, from, instance)
+                }
+            }
             // Every batch of a group is drawn about one pivot, so its reach is
             // the group's, worked out once.
             Draws::Group(group) => match operands.get_key_value(group.as_str()) {
@@ -1144,10 +1283,15 @@ fn hand_over(
             },
             Draws::Unknown => 0.0,
         };
+        // Two pieces at different points cannot dither into each other the
+        // way one level's piece and the next's at one point do, so this one
+        // starts fading only once whatever takes over is whole: one margin,
+        // the next level's fade-in, past its reach.
         if reach > 0.0
             && let Some(band) = &mut pieces[at].4
         {
-            band.end_margin = band.end_margin.start + reach..band.end_margin.end + reach;
+            let push = reach + (band.end_margin.end - band.end_margin.start);
+            band.end_margin = band.end_margin.start + push..band.end_margin.end + push;
         }
     }
 }
@@ -1161,7 +1305,7 @@ fn hand_over(
 fn resolve(
     (building_id, asset): (AssetId<BakedBuildingAsset>, &BakedBuildingAsset),
     (library_id, library): (AssetId<MaterialLibraryAsset>, &MaterialLibrary),
-    crossfade: f32,
+    (crossfade, stand_in_shadows): (f32, bool),
     cache: &mut AshlarCache,
     cx: &mut crate::UploadContext<'_>,
     impostor_materials: &mut Assets<ImpostorMaterial>,
@@ -1176,11 +1320,52 @@ fn resolve(
         .map(|(id, pivot)| (id, Vec3::from(pivot)))
         .collect();
     let untils: Vec<Option<f32>> = cooked.levels.iter().map(|level| level.until).collect();
+    let stand_ins: HashMap<&str, Vec<&str>> = cooked
+        .instances
+        .iter()
+        .filter(|instance| !instance.replaces.is_empty())
+        .map(|instance| {
+            let replaced = instance
+                .replaces
+                .iter()
+                .filter_map(|&at| cooked.instances.get(at as usize))
+                .map(|replaced| replaced.id.as_str())
+                .collect();
+            (instance.id.as_str(), replaced)
+        })
+        .collect();
+    // Stand-ins that cast for what they replace, and the placements that
+    // then cast nothing; a casting stand-in another one replaces is quiet
+    // too, and the outer one casts for both.
+    let quiet: HashSet<&str> = if stand_in_shadows {
+        cooked
+            .instances
+            .iter()
+            .filter(|instance| instance.shadow)
+            .flat_map(|instance| stand_ins[instance.id.as_str()].iter().copied())
+            .collect()
+    } else {
+        HashSet::new()
+    };
+    let casters: HashSet<&str> = cooked
+        .instances
+        .iter()
+        .filter(|instance| {
+            stand_in_shadows && instance.shadow && !quiet.contains(instance.id.as_str())
+        })
+        .map(|instance| instance.id.as_str())
+        .collect();
+    // The level each caster was first drawn at, once its pieces are seen.
+    let mut cast_from: HashMap<&str, usize> = HashMap::new();
+    let mut shadow_casters: Vec<ShadowSpawn> = Vec::new();
+    // Pieces that would cast and are quiet for a caster, by placement.
+    let mut quieted: Vec<(usize, &str)> = Vec::new();
     let mut pieces: Vec<PieceSpawn> = Vec::new();
     let mut impostors: Vec<ImpostorSpawn> = Vec::new();
     let mut draws: Vec<Draws> = Vec::new();
     let mut previous = Drawn::new();
     let mut previous_operands = operands_by_group(cooked, 0);
+    let mut previous_origins = Origins::default();
     for (index, level) in cooked.levels.iter().enumerate() {
         let range = band(&untils, index, crossfade);
         let cast_shadows = level.cast_shadows;
@@ -1209,8 +1394,13 @@ fn resolve(
             let label = piece_label(&piece.origin, piece.binding);
             crate::files_only(&definition, piece.binding, &label)?;
             crate::files_only_splat(library, &definition, piece.binding, &label)?;
-            let piece_shadows =
+            let casts =
                 cast_shadows && definition.water.is_none() && definition.stained_glass.is_none();
+            let placement = match piece.origin {
+                ashlar::PieceOrigin::Element { instance, .. } => Some(instance),
+                _ => None,
+            };
+            let piece_shadows = casts && placement.is_none_or(|at| !quiet.contains(at));
             let pivot = match piece.origin {
                 ashlar::PieceOrigin::Group { group, .. } => {
                     pivots.get(group).copied().unwrap_or(Vec3::ZERO)
@@ -1239,8 +1429,26 @@ fn resolve(
                 rotation,
                 ..default()
             };
+            if casts
+                && let Some(at) = placement.filter(|at| casters.contains(at))
+                && *cast_from.entry(at).or_insert(index) == index
+            {
+                shadow_casters.push((
+                    mesh.clone(),
+                    material.clone(),
+                    transform,
+                    AshlarPiece {
+                        level: index,
+                        label: label.clone(),
+                        storey: piece.storey,
+                        side: piece.side,
+                        zone: piece.zone.clone(),
+                    },
+                    aabb,
+                ));
+            }
             let what = Draws::of(&piece.origin);
-            origins.enter(&what, &operands, transform.translation);
+            origins.enter(&what, &operands, &stand_ins, transform.translation);
             let same = (
                 mesh.id(),
                 material.id(),
@@ -1253,6 +1461,9 @@ fn resolve(
                 pieces[existing].4 = extend_band(pieces[existing].4.as_ref(), range.as_ref());
                 current.insert(same, existing);
                 continue;
+            }
+            if casts && placement.is_some_and(|at| quiet.contains(at)) {
+                quieted.push((pieces.len(), placement.unwrap_or_default()));
             }
             current.insert(same, pieces.len());
             draws.push(what);
@@ -1277,10 +1488,11 @@ fn resolve(
             &draws,
             (&previous, &current),
             &previous_operands,
-            &origins,
+            (&previous_origins, &origins),
         );
         previous = current;
         previous_operands = operands;
+        previous_origins = origins;
     }
     let part_colliders = cooked
         .colliders()
@@ -1340,8 +1552,30 @@ fn resolve(
         rooms: cooked.rooms.clone(),
         portals,
     };
+    // A caster drawn only inside a group or a cell batch has no piece of its
+    // own to copy, so what it replaces casts as drawn after all.
+    let mut silent: Vec<&str> = casters
+        .iter()
+        .filter(|caster| !cast_from.contains_key(*caster))
+        .flat_map(|caster| stand_ins[caster].iter().copied())
+        .collect();
+    // And so does what a quiet stand-in among those replaces.
+    let mut next = 0;
+    while let Some(&placement) = silent.get(next) {
+        if let Some(replaced) = stand_ins.get(placement) {
+            silent.extend(replaced.iter().copied().filter(|at| quiet.contains(at)));
+        }
+        next += 1;
+    }
+    let silent: HashSet<&str> = silent.into_iter().collect();
+    for (at, placement) in quieted {
+        if silent.contains(placement) {
+            pieces[at].6 = true;
+        }
+    }
     Ok(Spawn {
         pieces,
+        shadow_casters,
         impostors,
         colliders,
         mounts,

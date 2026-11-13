@@ -1,11 +1,11 @@
 //! Towers, alleys and blocks, and a dark city from a seed.
-use ashlar::{MergeGroup, Room};
+use ashlar::{MergeGroup, Room, StandIn};
 
 use super::{
     BLOCK, Binding, Building, BuildingBuilder, FRAC_PI_2, Instance, KERB, LINER, LOBBY, LOT, PI,
     PITCH, ParamValue, Pose, ROAD, SIDEWALK, SLAB, STOREY, ValidationError,
     alley::GUTTER,
-    palette, spot,
+    palette, spot, standin,
     storey::{
         Crown, LANDMARK_CROWN, LANDMARK_LOBBY, PANES, Plan, ROOF_THICKNESS, SKY_HEIGHT, SPIRE,
         Style, TENEMENT, part_id, portals,
@@ -327,6 +327,10 @@ pub(crate) fn tower(
     let mut previous: Option<String> = None;
     let mut storey = 0_u32;
     let stack = levels(kind, style, storeys);
+    // What the far stand-in draws, level by level, and the placements it
+    // replaces: every level, its ceiling and its roof vents.
+    let mut far: Vec<standin::Level> = Vec::with_capacity(stack.len());
+    let mut replaced: Vec<String> = Vec::new();
     let mut top: &Plan = stack[0].plan;
     let next_plans: Vec<_> = stack.iter().skip(1).map(|level| level.plan).collect();
     for (index, level) in stack.into_iter().enumerate() {
@@ -340,16 +344,18 @@ pub(crate) fn tower(
         }
         .group(&group);
         let floor = i64::from(storey);
+        let mut panes = [standin::PANE_DARK; 3];
         if level.storey {
             instance = instance.material("floor", "showcase:dark-paving");
             if !level.lobby {
                 instance = instance.material("glass", "library:glass");
             }
             let dark = !level.lobby && hash(seed, floor, 0, 9) < DARK_STOREYS;
-            for (salt, slot) in (10..).zip(PANES) {
+            for ((salt, slot), pane) in (10..).zip(PANES).zip(&mut panes) {
                 let roll = hash(seed, floor, 0, salt);
                 if !dark {
-                    instance = instance.material(slot, weighted(&WINDOWS, roll));
+                    *pane = weighted(&WINDOWS, roll);
+                    instance = instance.material(slot, *pane);
                 }
             }
             if dark || hash(seed, floor, 0, 20) < 0.4 {
@@ -385,6 +391,7 @@ pub(crate) fn tower(
                 } else {
                     1.0
                 };
+                replaced.push(format!("{prefix}/vent-{index}"));
                 builder = builder.instance(
                     Instance::new(format!("{prefix}/vent-{index}"), "city:roof-vent")
                         .placed(base.compose(Pose::at([
@@ -397,10 +404,27 @@ pub(crate) fn tower(
             }
         }
         builder = builder.instance(instance);
+        replaced.push(id.clone());
+        far.push(standin::Level {
+            plan: level.plan,
+            y,
+            height: level.height,
+            kind: if !level.storey {
+                standin::Kind::Roof
+            } else if level.lobby {
+                standin::Kind::Lobby
+            } else if level.height > STOREY {
+                standin::Kind::Sky
+            } else {
+                standin::Kind::Storey
+            },
+            panes,
+        });
         // The ceiling hangs at the top of the storey, in the next storey's
         // group with the slab above it, so cutting that storey away shows
         // this one's room.
         if let Some(ceiling) = level.ceiling {
+            replaced.push(format!("{id}/ceiling"));
             builder = builder.instance(
                 Instance::new(format!("{id}/ceiling"), ceiling)
                     .placed(local.compose(Pose::at([0.0, level.height - LINER, 0.0])))
@@ -414,6 +438,24 @@ pub(crate) fn tower(
         top = level.plan;
         previous = Some(id);
     }
+    // The far stand-in, at the middle of the stack, for everything but the
+    // crown and the topper.
+    let far_id = format!("city:stand-in-{}", prefix.replace('/', "-"));
+    let (far_part, middle) =
+        standin::part(&far_id, &far, lines).expect("a stand-in built from a validated stack");
+    builder = builder.part(far_part);
+    let mut far_instance = standin::instance(
+        &format!("{prefix}/stand-in"),
+        &far_id,
+        base,
+        middle,
+        replaced,
+    )
+    .material("crown", crown);
+    if kind == Kind::Tenement {
+        far_instance = far_instance.material("clad", "showcase:alley-wall");
+    }
+    builder = builder.instance(far_instance);
     // The crown stands on the last roof, and the topper on the crown's deck.
     let mut edge = 0.0;
     if let (Some(finish), Some(below)) = (finish, &previous) {
@@ -608,6 +650,8 @@ struct City {
     builder: BuildingBuilder,
     seed: u64,
     blocks: [u32; 2],
+    /// The fire-escape stacks already added, by how many escapes they hold.
+    stacks: std::collections::BTreeSet<u32>,
 }
 
 impl City {
@@ -620,7 +664,46 @@ impl City {
             builder,
             seed,
             blocks,
+            stacks: std::collections::BTreeSet::new(),
         })
+    }
+
+    /// A run of fire escapes, one a storey from storey 1 up, each at the pose
+    /// `pose` gives its storey, with ids from `id`, and in the coarsest level
+    /// one stack standing in for the run. Every escape of the city is in a
+    /// run, since a part a stand-in replaces is replaced wherever it stands.
+    fn escapes(
+        &mut self,
+        storeys: std::ops::Range<u32>,
+        id: impl Fn(u32) -> String,
+        pose: impl Fn(u32) -> Pose,
+    ) {
+        let flights = storeys.end.saturating_sub(storeys.start);
+        if flights == 0 {
+            return;
+        }
+        let mut replaced = Vec::new();
+        for k in storeys.clone() {
+            replaced.push(id(k));
+            self.add(
+                Instance::new(id(k), "city:fire-escape")
+                    .placed(pose(k))
+                    .group(storey_group(k)),
+            );
+        }
+        if self.stacks.insert(flights) {
+            let stack = super::alley::escape_stack(flights).expect("a stack of a kit part");
+            let builder = std::mem::replace(&mut self.builder, Building::builder(""));
+            self.builder = builder.part(stack);
+        }
+        self.add(
+            Instance::new(
+                format!("{}-stack", id(storeys.start)),
+                super::alley::escape_stack_id(flights),
+            )
+            .placed(pose(storeys.start))
+            .stand_in(StandIn::from_size(standin::FROM).replacing(replaced)),
+        );
     }
 
     fn add(&mut self, instance: Instance) {
@@ -938,14 +1021,11 @@ impl City {
                 // A fire escape down one bay.
                 let escape = (roll(1) * centres.len() as f64) as usize % centres.len();
                 if roll(2) < 0.75 {
-                    for k in 1..reach {
-                        let pose = wall.at(lot, centres[escape], floor_height(k) + SLAB, 0.0);
-                        self.add(
-                            Instance::new(format!("{id}/escape-{k}"), "city:fire-escape")
-                                .placed(pose)
-                                .group(storey_group(k)),
-                        );
-                    }
+                    self.escapes(
+                        1..reach,
+                        |k| format!("{id}/escape-{k}"),
+                        |k| wall.at(lot, centres[escape], floor_height(k) + SLAB, 0.0),
+                    );
                 }
                 // Air-conditioners under the windows of the other bays; a
                 // cage's glass runs to the floor, so none on a cage.
@@ -1164,17 +1244,17 @@ impl City {
                     // Fire escapes down the street front, every third bay.
                     for bay in [1.0, 4.0, 7.0] {
                         let along = -TENEMENT.width / 2.0 + 0.6 + (bay + 0.5) * (36.8 / 9.0);
-                        for k in 1..storeys[index] {
-                            self.add(
-                                Instance::new(format!("{id}/escape-{bay}-{k}"), "city:fire-escape")
-                                    .placed(base.compose(Pose::at([
-                                        along,
-                                        floor_height(k) - KERB + SLAB,
-                                        -depth / 2.0,
-                                    ])))
-                                    .group(storey_group(k)),
-                            );
-                        }
+                        self.escapes(
+                            1..storeys[index],
+                            |k| format!("{id}/escape-{bay}-{k}"),
+                            |k| {
+                                base.compose(Pose::at([
+                                    along,
+                                    floor_height(k) - KERB + SLAB,
+                                    -depth / 2.0,
+                                ]))
+                            },
+                        );
                     }
                 }
                 // The yard between them: bins and a gutter.

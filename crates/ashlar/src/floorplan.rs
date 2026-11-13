@@ -24,10 +24,17 @@
 //!   never opens a gap between two windows or along a floor line. A glazed
 //!   window closes at the level its pane and frame go at, which are judged by
 //!   the opening's own size (see [`Element::lod_size`](crate::Element::lod_size)).
-//!   A door or an unglazed window has no fill, so it follows the thin rule
-//!   alone: it stays open while it is wider than a level's feature size, and
-//!   from level 1 on, where the interior is dropped, nothing stands behind it.
-//!   A recipe that fills one brings the fill and gives it the opening's size.
+//!   A door or an unglazed window in an exterior wall has no fill of its own,
+//!   so the plan gives it one: a shut leaf in the middle of the wall, in the
+//!   trim for a door and in the reveal for a window, that
+//!   [stands in](crate::StandIn) from the first level past level zero, where
+//!   the default ladder drops the interior, until the opening closes at its
+//!   own size. Level zero walks through the doorway, and no level shows a hole
+//!   onto a room it no longer draws. The leaf starts by feature size, not by
+//!   whether a level drops the interior, so it matches the default ladder,
+//!   whose first level past zero is the one that drops it. A ladder of your
+//!   own keeps the two together by giving every level that drops the
+//!   interior a feature size above zero, and none that keeps it.
 //! - **Stairwell cutouts**: [`Cutout`] holes pierce structural slabs and
 //!   ceilings using `Geometry::extrude_with_holes` while decomposing slab
 //!   collision into walkable strips around the opening. A cutout must lie in
@@ -52,7 +59,7 @@ use glam::{DMat3, DQuat, DVec2, DVec3};
 use crate::retriangulate::signed_area_2d;
 use crate::{
     Building, BuildingBuilder, CardinalFace, Collision, Element, FaceSlots, Geometry, Instance,
-    MergeGroup, Part, Pose, Room, UvMode, ValidationError, ZoneId, require,
+    MergeGroup, Part, Pose, Room, StandIn, UvMode, ValidationError, ZoneId, require,
 };
 
 /// Margin around a portal cutter inside its reveal collar so `portal_shape`
@@ -62,6 +69,9 @@ const COLLAR_PAD: f64 = 0.04;
 
 /// Distance past both faces of a wall that a boolean cutter extends.
 const CUT_MARGIN: f64 = 0.05;
+
+/// Thickness of the leaf that shuts an exterior opening at a coarse level.
+const SHUT: f64 = 0.04;
 
 /// Marks a wall piece [`far`](Element::far) when it belongs to an exterior
 /// wall. A partition is seen only from inside, and a coarse level drops the
@@ -1012,6 +1022,33 @@ impl Floorplan {
                     .uv(UvMode::Box)
                     .with_far(is_exterior),
             );
+
+            // An exterior opening nothing fills is a hole onto the interior,
+            // and a coarser level drops the interior. A shut leaf mid-wall
+            // stands in from the first level past level zero until the
+            // opening itself closes: in the trim for a door, in the reveal
+            // for a bare window.
+            let filled = matches!(op.kind, OpeningKind::Window { glazing: true });
+            if is_exterior && !filled {
+                let slot = match op.kind {
+                    OpeningKind::Door { .. } => &self.trim_slot,
+                    OpeningKind::Window { .. } => &self.reveal_slot,
+                };
+                p = p.element(
+                    Element::new(
+                        format!("shut_{idx}"),
+                        Geometry::cuboid([op.width, op.height, SHUT]).placed(Pose::at([
+                            op.centre - op.width * 0.5,
+                            op.bottom,
+                            z0 + (thickness - SHUT) * 0.5,
+                        ])),
+                        slot,
+                    )
+                    .uv(UvMode::Box)
+                    .stand_in(StandIn::from_size(0.0))
+                    .lod_size(opening_size),
+                );
+            }
 
             // Swept architectural millwork for doors and windows.
             match op.kind {

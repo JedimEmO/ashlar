@@ -681,8 +681,8 @@ fn a_concatenated_level_spawns_one_entity_per_batch_at_its_cell() {
         if piece.level == 0 {
             // A placed piece hands over to the cell that holds it, whose band
             // is measured to the cell's centre, so its own band runs on by its
-            // distance to that centre: never past one band and short of the
-            // other.
+            // distance to that centre and by one margin, fading only once the
+            // cell has faded in.
             let (instance, element) = piece.label.split_once('/').unwrap();
             let cell = baked.levels[1]
                 .groups
@@ -696,11 +696,13 @@ fn a_concatenated_level_spawns_one_entity_per_batch_at_its_cell() {
                 .unwrap();
             let reach = transform.translation.distance(pivots[&cell.id]);
             assert!(reach > 0.0, "{}", piece.label);
-            assert_eq!(
-                range.end_margin,
-                50.0 + reach..55.0 + reach,
-                "{}",
-                piece.label
+            let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
+            assert!(
+                near(range.end_margin.start, 55.0 + reach)
+                    && near(range.end_margin.end, 60.0 + reach),
+                "{}: {:?}",
+                piece.label,
+                range.end_margin
             );
             continue;
         }

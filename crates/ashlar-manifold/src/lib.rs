@@ -528,6 +528,12 @@ impl ManifoldMesher {
                 rev
             }
             Shape::Hull { points } => Manifold::hull_pts(points),
+            Shape::Facets { .. } => {
+                return Err(error(
+                    path,
+                    "facets are a surface with no inside and cannot be cut, joined or deformed",
+                ));
+            }
             Shape::Difference { solid, cutters } => {
                 self.evaluate_difference(path, solid, cutters, origins, role)?
             }
@@ -825,6 +831,16 @@ impl GeometryMesher for ManifoldMesher {
                 .map_err(|reason| error("geometry", reason))?;
             return self.direct_surface(mesh, geometry.pose, "loft");
         }
+        if let Shape::Facets { quads } = &geometry.shape {
+            // Open by design, so the kernel never sees them and the closed
+            // check the other direct surfaces take does not apply.
+            if quads.len() * 2 > self.max_triangles {
+                return Err(error("geometry", "solid exceeds triangle budget"));
+            }
+            let mut mesh = facets(quads);
+            apply_pose_and_weld(&mut mesh, geometry.pose, self.weld_tolerance);
+            return Ok(mesh);
+        }
         let mut origins = Origins::default();
         let solid = self.evaluate(geometry, "geometry", &mut origins, Role::Body)?;
         // Positions and run metadata only. The kernel's own normals decided an
@@ -874,6 +890,32 @@ impl GeometryMesher for ManifoldMesher {
         let output = extract_group(&result, &sources, &uv_fields, self)?;
         Ok(GroupMesh::new(output))
     }
+}
+
+/// Two triangles a quad, each quad's corners its own vertices with its own
+/// normal: a facet is flat and shares no edge it should be smoothed across.
+fn facets(quads: &[[[f64; 3]; 4]]) -> TriangleMesh {
+    let mut mesh = TriangleMesh::default();
+    for quad in quads {
+        let corners = quad.map(DVec3::from_array);
+        let normal = (corners[2] - corners[0])
+            .cross(corners[3] - corners[1])
+            .normalize_or_zero();
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the facet limit keeps four corners a quad well inside u32"
+        )]
+        let first = mesh.positions.len() as u32;
+        for corner in corners {
+            mesh.positions.push(corner);
+            mesh.normals.push(normal);
+            mesh.uvs.push([0.0, 0.0]);
+        }
+        mesh.indices
+            .extend([first, first + 1, first + 2, first, first + 2, first + 3]);
+        mesh.sources.extend([FaceSource::BODY; 2]);
+    }
+    mesh
 }
 
 fn apply_pose_and_weld(mesh: &mut TriangleMesh, pose: Pose, weld_tolerance: f64) {
@@ -1273,6 +1315,11 @@ fn collider(
 }
 
 /// Evaluate used definitions once, retaining element-level error locations.
+///
+/// The result is the building as level zero draws it, so a
+/// [stand-in](ashlar::StandIn) is left out, whether it is an element or every
+/// element of a part a stand-in instance places; [`bake`] meshes it at the
+/// levels it is drawn at.
 pub fn mesh_building(
     building: &Building,
     mesher: &dyn GeometryMesher,
@@ -1319,16 +1366,18 @@ fn mesh_parts(
     let mut part_colliders: BTreeMap<String, Vec<ElementCollider>> = BTreeMap::new();
     let mut part_portals: BTreeMap<String, Vec<(String, PortalShape)>> = BTreeMap::new();
     for part in &building.recipe().parts {
+        // Level zero never draws a stand-in, and every placement of a part a
+        // stand-in places is one.
         if !building
             .recipe()
             .instances
             .iter()
-            .any(|i| i.part == part.id)
+            .any(|i| i.part == part.id && i.stand_in.is_none())
         {
             continue;
         }
         let mut elements = Vec::new();
-        for element in &part.elements {
+        for element in part.elements.iter().filter(|e| e.stand_in.is_none()) {
             let mesh = mesh_element(&part.id, element, mesher, weld_tolerance)?;
             if element.collision != Collision::None
                 && let Some(solid) = collider(

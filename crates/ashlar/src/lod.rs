@@ -8,7 +8,9 @@
 //! side dropped entirely. An element that glows declares itself
 //! [`far`](Element::far) and stays, and an element whose own size is the
 //! wrong measure declares the size it is judged by with
-//! [`lod_size`](Element::lod_size). A [`LodPolicy`] says which and from what distance, and the mesher
+//! [`lod_size`](Element::lod_size). Those say where an element's levels end;
+//! a [`StandIn`] says where they start, and what it replaces from there. A
+//! [`LodPolicy`] says which and from what distance, and the mesher
 //! evaluates the simplified parts exactly as it evaluates the authored ones, so
 //! every level is a closed, correctly shaded and correctly mapped solid, and a
 //! level's texture lines up with the next one's. See ADR 0006.
@@ -131,7 +133,8 @@ pub struct LodPolicy {
     /// draws, the material's texture carries it. An element marked
     /// [`far`](Element::far) is never dropped, nor are its union members, and
     /// an element with an [`lod_size`](Element::lod_size) is judged by that
-    /// size instead of its own.
+    /// size instead of its own. A [`StandIn`] is drawn only where this is
+    /// larger than its `from`, and what it replaces only where it is not.
     #[serde(default)]
     pub min_feature: f64,
     /// Multiplies the segment count of every cylinder and revolve, in
@@ -165,6 +168,111 @@ pub struct LodPolicy {
     /// a coarse level with a cell is simplified first and then joined.
     #[serde(default)]
     pub cell: Option<LodCell>,
+}
+
+/// Where an element or an instance starts to exist on the ladder, and what it
+/// replaces from there: a stand-in.
+///
+/// Every level-of-detail rule is written in one unit, the
+/// [`min_feature`](LodPolicy::min_feature) of a level, so an element's levels
+/// are a range of feature sizes. Its own size, or
+/// [`lod_size`](Element::lod_size), or [`far`](Element::far) for no end, says
+/// where the range ends. A stand-in says where it begins: the element exists
+/// only at a level whose feature size is larger than [`from`](Self::from), so
+/// never at a level that simplifies nothing, such as the authored building.
+/// Whatever it [`replaces`](Self::replaces) exists only at
+/// a level whose feature size is at most `from`. The two ranges meet at one
+/// number, so at no level are both drawn and at every level one of them is.
+///
+/// On an [`Element`] the ids are elements of the same part; on an
+/// [`Instance`](crate::Instance) they are instances of the same building,
+/// which is how one closed shell stands in for every storey of a tower.
+///
+/// ```
+/// use ashlar::{Element, Geometry, LodPolicy, Part, StandIn};
+/// let bay = Part::builder("example:bay")
+///     .element(Element::new("wall", Geometry::cuboid([4.0, 3.0, 0.3]), "wall"))
+///     .element(Element::new("sill", Geometry::cuboid([1.2, 0.1, 0.2]), "stone"))
+///     .element(
+///         Element::new("block", Geometry::cuboid([4.0, 3.0, 0.3]), "wall")
+///             .stand_in(StandIn::from_size(1.0).replacing(["wall", "sill"]))
+///             .far(),
+///     )
+///     .build()?;
+/// let ids = |level: usize| -> Vec<String> {
+///     let part = bay.simplified(&LodPolicy::ladder()[level]).unwrap();
+///     part.elements.into_iter().map(|e| e.id).collect()
+/// };
+/// assert_eq!(ids(1), ["wall"], "the sill is thin at level 1, and the block is not yet drawn");
+/// assert_eq!(ids(2), ["block"]);
+/// # Ok::<(), ashlar::ValidationError>(())
+/// ```
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StandIn {
+    /// Metres of feature size. A level whose
+    /// [`min_feature`](LodPolicy::min_feature) is larger draws the stand-in
+    /// and not what it replaces; a level whose feature size is at most this
+    /// draws what it replaces and not the stand-in. Finite and zero or more.
+    pub from: f64,
+    /// The ids it replaces: elements of its own part for an element, instances
+    /// of its own building for an instance. Empty for an element that only
+    /// starts later, such as a panel that closes a door once the room behind
+    /// it is no longer drawn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replaces: Vec<String>,
+    /// Whether this stand-in's shadow is the shadow of what it replaces, so a
+    /// renderer may cast it at every distance in their place: see
+    /// [`casting_shadow`](Self::casting_shadow). Instance stand-ins only.
+    #[serde(default, skip_serializing_if = "crate::recipe::is_false")]
+    pub shadow: bool,
+}
+
+impl StandIn {
+    /// A stand-in drawn at every level whose feature size is larger than
+    /// `metres`, replacing nothing yet.
+    #[must_use]
+    pub fn from_size(metres: f64) -> Self {
+        Self {
+            from: metres,
+            replaces: Vec::new(),
+            shadow: false,
+        }
+    }
+
+    /// Say that this stand-in casts the shadow of the placements it replaces.
+    ///
+    /// The sun's shadow maps draw every caster in reach of the camera, so a
+    /// city's storeys cast in full detail far past where they are drawn in
+    /// it, and a street view casts tens of thousands of pieces. A closed
+    /// shell standing for a tower's storeys casts nearly the shadow they do,
+    /// in a few pieces. A renderer may then draw the stand-in alone into the
+    /// shadow maps at every distance and let what it replaces cast nothing;
+    /// `ashlar-bevy` does when the app asks it to. Leave it off for a
+    /// stand-in whose shadow is not the shadow of what it replaces, such as a
+    /// simplified fire escape whose landings a player stands under.
+    ///
+    /// Only an [`Instance`](crate::Instance) stand-in that replaces something
+    /// can cast for it; validation refuses it on an element.
+    #[must_use]
+    pub fn casting_shadow(mut self) -> Self {
+        self.shadow = true;
+        self
+    }
+
+    /// Replace these ids from this stand-in's first level on.
+    #[must_use]
+    pub fn replacing(mut self, ids: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.replaces.extend(ids.into_iter().map(Into::into));
+        self
+    }
+
+    /// Whether a level of `policy` draws the stand-in. A NaN feature size
+    /// draws what it replaces, as the thin rule keeps an element under one.
+    #[must_use]
+    pub fn starts_at(&self, policy: &LodPolicy) -> bool {
+        policy.min_feature > self.from
+    }
 }
 
 /// The fewest segments a simplified cylinder or revolve keeps round a turn.
@@ -576,9 +684,24 @@ impl Part {
         reason = "simplifies every solid shape variant"
     )]
     pub fn simplified(&self, policy: &LodPolicy) -> Option<Self> {
+        // What a stand-in drawn at this level replaces is not drawn here.
+        let replaced: BTreeSet<&str> = self
+            .elements
+            .iter()
+            .filter_map(|element| element.stand_in.as_ref())
+            .filter(|stand_in| stand_in.starts_at(policy))
+            .flat_map(|stand_in| stand_in.replaces.iter().map(String::as_str))
+            .collect();
         let elements: Vec<Element> = self
             .elements
             .iter()
+            .filter(|element| {
+                element
+                    .stand_in
+                    .as_ref()
+                    .is_none_or(|stand_in| stand_in.starts_at(policy))
+                    && !replaced.contains(element.id.as_str())
+            })
             .filter(|element| !(policy.drop_interior && element.side == Side::Interior))
             .filter(|element| match element.lod_size {
                 // Kept unless plainly smaller, so a NaN feature size keeps it
@@ -587,16 +710,20 @@ impl Part {
                 None => element.far || !policy.thin(&element.geometry),
             })
             .filter_map(|element| {
-                // A far or sized element keeps every member and every hole
-                // but an opening its fill no longer fills; only its segments
-                // coarsen.
-                let geometry = if element.far || element.lod_size.is_some() {
-                    element.geometry.kept_whole(policy)?
-                } else {
-                    element.geometry.simplified(policy)?
-                };
+                // A far, sized or stand-in element keeps every member and
+                // every hole but an opening its fill no longer fills; only its
+                // segments coarsen.
+                let geometry =
+                    if element.far || element.lod_size.is_some() || element.stand_in.is_some() {
+                        element.geometry.kept_whole(policy)?
+                    } else {
+                        element.geometry.simplified(policy)?
+                    };
+                // The level is plain: its stand-ins are elements like any
+                // other, and what they replaced is gone.
                 Some(Element {
                     geometry,
+                    stand_in: None,
                     ..element.clone()
                 })
             })
@@ -629,6 +756,25 @@ impl Building {
     /// simplification rather than something content can cause.
     pub fn simplified(&self, policy: &LodPolicy) -> Result<Option<Self>, ValidationError> {
         let mut recipe = self.recipe().clone();
+        // Instance stand-ins first: one drawn here takes the place of what it
+        // replaces, one not yet drawn is left out, and the level is plain.
+        let replaced: BTreeSet<String> = recipe
+            .instances
+            .iter()
+            .filter_map(|instance| instance.stand_in.as_ref())
+            .filter(|stand_in| stand_in.starts_at(policy))
+            .flat_map(|stand_in| stand_in.replaces.iter().cloned())
+            .collect();
+        recipe.instances.retain(|instance| {
+            instance
+                .stand_in
+                .as_ref()
+                .is_none_or(|stand_in| stand_in.starts_at(policy))
+                && !replaced.contains(&instance.id)
+        });
+        for instance in &mut recipe.instances {
+            instance.stand_in = None;
+        }
         let used: BTreeSet<&str> = recipe.instances.iter().map(|i| i.part.as_str()).collect();
         let parts: Vec<Part> = recipe
             .parts

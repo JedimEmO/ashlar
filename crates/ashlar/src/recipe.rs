@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::geometry::Scope;
 use crate::{
-    Binding, BoundSlots, Collision, FaceOrigin, Geometry, Pose, UvMode, UvTransform,
+    Binding, BoundSlots, Collision, FaceOrigin, Geometry, Pose, StandIn, UvMode, UvTransform,
     ValidationError, name, require,
 };
 
@@ -345,6 +345,36 @@ pub struct Element {
     /// its bounds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lod_size: Option<f64>,
+    /// The level this element starts at and the elements of its part it
+    /// replaces from there: see [`Element::stand_in`]. `None` for an element
+    /// drawn from level zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stand_in: Option<StandIn>,
+    /// What the ambient occlusion and sky visibility the rays bake on its
+    /// surface are multiplied by: see [`Element::occlusion`]. `None` keeps
+    /// what the rays find.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occlusion: Option<Occlusion>,
+}
+
+/// Factors on the ambient light the rays bake on an element's surface: see
+/// [`Element::occlusion`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Occlusion {
+    /// Multiplies the short-range ambient occlusion, where 1 is open.
+    pub ambient: f32,
+    /// Multiplies the sky visibility, where 1 is the whole sky.
+    pub sky: f32,
+}
+
+impl Occlusion {
+    /// Multiply ambient occlusion by `ambient` and sky visibility by `sky`,
+    /// each in `0..=1`.
+    #[must_use]
+    pub fn new(ambient: f32, sky: f32) -> Self {
+        Self { ambient, sky }
+    }
 }
 
 impl Element {
@@ -364,6 +394,8 @@ impl Element {
             standalone: false,
             far: false,
             lod_size: None,
+            stand_in: None,
+            occlusion: None,
         }
     }
 
@@ -458,6 +490,79 @@ impl Element {
     #[must_use]
     pub fn lod_size(mut self, metres: f64) -> Self {
         self.lod_size = Some(metres);
+        self
+    }
+
+    /// Draw this element only at levels coarser than its stand-in's
+    /// [`from`](StandIn::from), in place of the elements of this part it
+    /// [replaces](StandIn::replacing): see [`StandIn`].
+    ///
+    /// The other half of an element's range. [`lod_size`](Self::lod_size),
+    /// [`far`](Self::far) or its own size say the last level it is drawn at;
+    /// a stand-in says the first. It is kept whole while it is drawn, as a
+    /// far element is, and what it replaces is drawn up to the level it
+    /// starts at and no further, so at no level are both drawn.
+    ///
+    /// Validation holds a stand-in to what that promise needs. Its first
+    /// level is a finite number of metres, zero or more. It replaces elements
+    /// of its own part, other than itself, and no element is replaced twice; a
+    /// stand-in it replaces starts at a finer level than it does. One that
+    /// replaces anything is [`far`](Self::far) and not
+    /// [interior](Self::interior), so that past its first level no size rule
+    /// and no level that drops the interior leaves the place empty; a replaced
+    /// stand-in ends where its replacement starts. One with a [`lod_size`](Self::lod_size) replaces nothing and
+    /// ends past where it starts. It carries no collision proxy and no portal,
+    /// because both are level zero's, which never draws a stand-in.
+    ///
+    /// ```
+    /// use ashlar::{Element, Geometry, LodPolicy, Part, StandIn};
+    /// // A panel that shuts a doorway at the levels that no longer draw the
+    /// // room behind it, until the doorway itself closes at its own size.
+    /// let door = Part::builder("example:door")
+    ///     .element(Element::new("wall", Geometry::cuboid([4.0, 3.0, 0.3]), "wall").far())
+    ///     .element(
+    ///         Element::new("shut", Geometry::cuboid([1.0, 2.1, 0.05]), "door")
+    ///             .stand_in(StandIn::from_size(0.0))
+    ///             .lod_size(1.0),
+    ///     )
+    ///     .build()?;
+    /// let drawn = |level: usize| door.simplified(&LodPolicy::ladder()[level]).unwrap().elements.len();
+    /// assert_eq!([0, 1, 2].map(drawn), [1, 2, 1]);
+    /// # Ok::<(), ashlar::ValidationError>(())
+    /// ```
+    #[must_use]
+    pub fn stand_in(mut self, stand_in: StandIn) -> Self {
+        self.stand_in = Some(stand_in);
+        self
+    }
+
+    /// Darken the ambient occlusion and sky visibility a cooked file bakes on
+    /// this element's surface by fixed factors.
+    ///
+    /// The rays shade a surface by what stands round it, which is right for
+    /// everything a building is. A far [stand-in](StandIn) is the exception:
+    /// its panes are flat [facets](crate::Geometry::facets) on a plain shell
+    /// that stand for windows set deep in reveals, so the rays find them open
+    /// to the sky. The panes nearer levels draw are dark in their reveals,
+    /// and the stand-in's would be lighter where it takes over. Scaling what
+    /// the rays find by what the reveal took away keeps the two alike, and
+    /// still lets a neighbouring tower shade the stand-in as it shades the
+    /// storeys. Both factors are in `0..=1`. In a
+    /// [merged](crate::BuildingBuilder::merged) building the element is
+    /// [standalone](Self::standalone), since a group's union keeps no
+    /// element's surface apart. The cooked writer applies it; a renderer
+    /// that bakes occlusion on its own, such as a live preview, does not.
+    ///
+    /// ```
+    /// use ashlar::{Element, Geometry, Occlusion};
+    /// let pane = [[1.0, 0.7, -0.01], [0.0, 0.7, -0.01], [0.0, 2.4, -0.01], [1.0, 2.4, -0.01]];
+    /// let panes = Element::new("panes", Geometry::facets([pane]), "glass")
+    ///     .occlusion(Occlusion::new(0.5, 0.12));
+    /// assert_eq!(panes.occlusion, Some(Occlusion::new(0.5, 0.12)));
+    /// ```
+    #[must_use]
+    pub fn occlusion(mut self, occlusion: Occlusion) -> Self {
+        self.occlusion = Some(occlusion);
         self
     }
 
@@ -724,7 +829,12 @@ impl Part {
             if self.collated {
                 collated_names(element, &path)?;
             }
+            if let Some(stand_in) = &element.stand_in {
+                stand_in_alone(element, stand_in, portals.is_empty(), &path)?;
+            }
+            surface(element, &path)?;
         }
+        stand_ins(&self.elements, path)?;
         let mut socket_ids = BTreeSet::new();
         for socket in &self.sockets {
             let path = format!("{path}.sockets[{}]", socket.id);
@@ -882,6 +992,10 @@ pub struct Instance {
     /// The declared group this placement belongs to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    /// The level this placement starts at and the placements it replaces from
+    /// there: see [`Instance::stand_in`]. `None` for one drawn from level zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stand_in: Option<StandIn>,
 }
 
 impl Instance {
@@ -894,12 +1008,62 @@ impl Instance {
             attach: None,
             materials: BTreeMap::new(),
             group: None,
+            stand_in: None,
         }
     }
 
     /// Place this instance in a declared merge group.
     pub fn group(mut self, id: impl Into<String>) -> Self {
         self.group = Some(id.into());
+        self
+    }
+
+    /// Draw this placement only at levels coarser than its stand-in's
+    /// [`from`](StandIn::from), in place of the placements it
+    /// [replaces](StandIn::replacing): see [`StandIn`]. One closed shell
+    /// placed once can stand in for every storey of a tower.
+    ///
+    /// [`Element::stand_in`] says what the promise asks of a stand-in, and the
+    /// same holds here, with instances for elements: a stand-in that replaces
+    /// anything places a part with an element that is [`far`](Element::far),
+    /// not interior, and drawn from the instance's first level on (no
+    /// element stand-in of its own that starts later), and no element of its
+    /// part carries a collision proxy or a portal. One more
+    /// rule comes from how levels are stored, per part and not per placement:
+    /// every placement of a part starts and ends at one level. A part placed
+    /// both by a replaced instance and by a kept one would draw the replaced
+    /// one at the level that replaced it, so the recipe is refused.
+    ///
+    /// A renderer hands a replaced placement over to its stand-in across the
+    /// level boundary even when the two stand far apart; see `ashlar-bevy`.
+    ///
+    /// ```
+    /// use ashlar::{Building, Element, Geometry, Instance, LodPolicy, Part, Pose, StandIn};
+    /// let storey = Part::builder("example:storey")
+    ///     .element(Element::new("walls", Geometry::cuboid([8.0, 3.0, 8.0]), "wall"))
+    ///     .build()?;
+    /// let shell = Part::builder("example:shell")
+    ///     .element(Element::new("shell", Geometry::cuboid([8.0, 9.0, 8.0]), "wall").far())
+    ///     .build()?;
+    /// let mut tower = Building::builder("example:tower").part(storey).part(shell).material("wall", "plaster");
+    /// for floor in 0..3 {
+    ///     tower = tower.instance(
+    ///         Instance::new(format!("floor-{floor}"), "example:storey")
+    ///             .placed(Pose::at([0.0, 3.0 * f64::from(floor), 0.0])),
+    ///     );
+    /// }
+    /// let tower = tower
+    ///     .instance(
+    ///         Instance::new("shell", "example:shell")
+    ///             .stand_in(StandIn::from_size(1.0).replacing(["floor-0", "floor-1", "floor-2"])),
+    ///     )
+    ///     .build()?;
+    /// let placed = |level: usize| tower.simplified(&LodPolicy::ladder()[level]).unwrap().unwrap().recipe().instances.len();
+    /// assert_eq!([0, 1, 2].map(placed), [3, 3, 1]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn stand_in(mut self, stand_in: StandIn) -> Self {
+        self.stand_in = Some(stand_in);
         self
     }
 
@@ -1265,6 +1429,10 @@ impl BuildingRecipe {
                 )?;
             }
         }
+        instance_stand_ins(&self, &index)?;
+        if self.merged {
+            merged_standalone(&self.parts)?;
+        }
         let mut recipe = self;
         attachments(&mut recipe, &index)?;
         for instance in &recipe.instances {
@@ -1514,17 +1682,21 @@ impl Building {
     }
 
     /// The placed, non-standalone elements of one group, in instance order and
-    /// then element order.
+    /// then element order. A stand-in is no member: the group is meshed as
+    /// level zero draws it, and a coarser level is a building of its own whose
+    /// stand-ins are plain elements.
     fn group_members(&self, id: &str) -> Vec<(&Instance, &Element)> {
         self.recipe
             .instances
             .iter()
-            .filter(|instance| self.group_of(&instance.id) == Some(id))
+            .filter(|instance| {
+                instance.stand_in.is_none() && self.group_of(&instance.id) == Some(id)
+            })
             .flat_map(|instance| {
                 let part = self.part(&instance.part).expect("validated part");
                 part.elements
                     .iter()
-                    .filter(|element| !element.standalone)
+                    .filter(|element| !element.standalone && element.stand_in.is_none())
                     .map(move |element| (instance, element))
             })
             .collect()
@@ -1723,6 +1895,284 @@ fn attachments(recipe: &mut BuildingRecipe, index: &Index) -> Result<(), Validat
     Ok(())
 }
 
+/// An element's occlusion factors are in `0..=1`, and facets, which have no
+/// inside, declare no collision proxy.
+fn surface(element: &Element, path: &str) -> Result<(), ValidationError> {
+    if let Some(occlusion) = element.occlusion {
+        require(
+            [occlusion.ambient, occlusion.sky]
+                .iter()
+                .all(|value| (0.0..=1.0).contains(value)),
+            &format!("{path}.occlusion"),
+            &format!(
+                "the occlusion factors are each between 0 and 1, not {} and {}",
+                occlusion.ambient, occlusion.sky
+            ),
+        )?;
+    }
+    if matches!(element.geometry.shape, crate::Shape::Facets { .. }) {
+        require(
+            element.collision == Collision::None,
+            &format!("{path}.collision"),
+            "facets are a surface with no inside and declare no collision proxy",
+        )?;
+    }
+    Ok(())
+}
+
+/// What one stand-in element must be on its own: a finite first level, no
+/// collision proxy or portal, and with a size, nothing replaced and a range
+/// that is not empty.
+fn stand_in_alone(
+    element: &Element,
+    stand_in: &StandIn,
+    no_portals: bool,
+    path: &str,
+) -> Result<(), ValidationError> {
+    let path = format!("{path}.stand_in");
+    stand_in_from(stand_in, &path)?;
+    require(
+        !stand_in.shadow,
+        &format!("{path}.shadow"),
+        "an element stand-in stands where what it replaces stands, and casts no shadow for it; only an instance stand-in does",
+    )?;
+    require(
+        element.collision == Collision::None,
+        &path,
+        "a stand-in has no collision proxy: proxies are level zero's, which never draws a stand-in",
+    )?;
+    require(
+        no_portals,
+        &path,
+        "a stand-in marks no portal: portals are level zero's, which never draws a stand-in",
+    )?;
+    if let Some(size) = element.lod_size {
+        require(
+            stand_in.replaces.is_empty(),
+            &path,
+            "a stand-in that replaces elements is drawn at every level past its first; it takes no level-of-detail size",
+        )?;
+        require(
+            size > stand_in.from,
+            &path,
+            &format!(
+                "a stand-in from {} m with a level-of-detail size of {size} m is drawn at no level",
+                stand_in.from
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+/// A stand-in's first level is a finite number of metres, zero or more.
+fn stand_in_from(stand_in: &StandIn, path: &str) -> Result<(), ValidationError> {
+    require(
+        stand_in.from.is_finite() && stand_in.from >= 0.0,
+        &format!("{path}.from"),
+        &format!(
+            "a stand-in starts at a finite feature size in metres, zero or more, not {}",
+            stand_in.from
+        ),
+    )
+}
+
+/// What the stand-ins among `items` promise between them, for elements of a
+/// part or instances of a building: each replaces other items that exist, no
+/// item is replaced twice, a replaced stand-in starts at a finer level than its
+/// replacement, and one that replaces anything lasts, by `lasts`, to every
+/// level past its first. A stand-in that is itself replaced must last too: it
+/// ends where its replacement starts, and only lasting closes the levels
+/// between.
+///
+/// Returns each replaced item's id with the stand-in that replaces it.
+fn replacements<T>(
+    items: &[T],
+    id: impl Fn(&T) -> &str,
+    stand_in: impl Fn(&T) -> Option<&StandIn>,
+    lasts: impl Fn(&T) -> bool,
+    path: impl Fn(&T) -> String,
+) -> Result<BTreeMap<&str, &T>, ValidationError> {
+    let by_id: BTreeMap<&str, &T> = items.iter().map(|item| (id(item), item)).collect();
+    let mut replaced: BTreeMap<&str, &T> = BTreeMap::new();
+    for item in items {
+        let Some(stand_in) = stand_in(item) else {
+            continue;
+        };
+        let at = format!("{}.stand_in.replaces", path(item));
+        for target in &stand_in.replaces {
+            require(
+                target != id(item),
+                &at,
+                "a stand-in does not replace itself",
+            )?;
+            let Some(&found) = by_id.get(target.as_str()) else {
+                return Err(ValidationError {
+                    path: at,
+                    reason: format!("replaces {target:?}, which is not there"),
+                });
+            };
+            if let Some(earlier) = replaced.insert(id(found), item) {
+                return Err(ValidationError {
+                    path: at,
+                    reason: format!(
+                        "{target:?} is replaced by {:?} already; nothing is replaced twice",
+                        id(earlier)
+                    ),
+                });
+            }
+        }
+    }
+    for (target, by) in &replaced {
+        let (Some(inner), Some(outer)) = (stand_in(by_id[target]), stand_in(by)) else {
+            continue;
+        };
+        require(
+            inner.from < outer.from,
+            &format!("{}.stand_in.from", path(by)),
+            &format!(
+                "replaces the stand-in {target:?}, which starts at {} m, so it starts at a larger size than that, not {} m",
+                inner.from, outer.from
+            ),
+        )?;
+    }
+    for item in items {
+        if let Some(stand_in) = stand_in(item)
+            && !stand_in.replaces.is_empty()
+        {
+            require(
+                lasts(item),
+                &format!("{}.stand_in", path(item)),
+                "a stand-in that replaces anything is drawn at every level past its first: mark it far and leave it exterior, as every level that drops the interior still draws it",
+            )?;
+        }
+    }
+    Ok(replaced)
+}
+
+/// The instance stand-ins of a building, checked together.
+///
+/// Besides what [`replacements`] checks, every part of a stand-in instance is
+/// fit to be one, and every placement of a part starts and ends at the same
+/// level. A baked level keeps meshes per part, not per placement, so a part
+/// placed both by an instance that a level replaces and by one it keeps would
+/// draw the replaced one there too.
+fn instance_stand_ins(recipe: &BuildingRecipe, index: &Index) -> Result<(), ValidationError> {
+    let part_of = |instance: &Instance| &recipe.parts[index.parts[instance.part.as_str()]];
+    let replaced = replacements(
+        &recipe.instances,
+        |instance| instance.id.as_str(),
+        |instance| instance.stand_in.as_ref(),
+        |instance| {
+            // Its part draws something at every level past the instance's
+            // first: an element that is far, exterior, and not itself a
+            // stand-in that starts later still.
+            let from = instance
+                .stand_in
+                .as_ref()
+                .map_or(0.0, |stand_in| stand_in.from);
+            part_of(instance).elements.iter().any(|element| {
+                lasts(element)
+                    && element
+                        .stand_in
+                        .as_ref()
+                        .is_none_or(|stand_in| stand_in.from <= from)
+            })
+        },
+        |instance| format!("instances[{}]", instance.id),
+    )?;
+    let mut ranges: BTreeMap<&str, (&str, Option<u64>, Option<u64>)> = BTreeMap::new();
+    for instance in &recipe.instances {
+        let path = format!("instances[{}]", instance.id);
+        if let Some(stand_in) = &instance.stand_in {
+            stand_in_from(stand_in, &format!("{path}.stand_in"))?;
+            require(
+                !stand_in.shadow || !stand_in.replaces.is_empty(),
+                &format!("{path}.stand_in.shadow"),
+                "a stand-in that replaces nothing casts no shadow for anything",
+            )?;
+            for element in &part_of(instance).elements {
+                require(
+                    element.collision == Collision::None
+                        && element
+                            .geometry
+                            .cutters()
+                            .iter()
+                            .all(|cutter| cutter.portal.is_none()),
+                    &format!("{path}.stand_in"),
+                    &format!(
+                        "element {:?} of a stand-in's part has a collision proxy or a portal; both are level zero's, which never draws a stand-in",
+                        element.id
+                    ),
+                )?;
+            }
+        }
+        let start = instance
+            .stand_in
+            .as_ref()
+            .map(|stand_in| stand_in.from.to_bits());
+        let end = replaced
+            .get(instance.id.as_str())
+            .and_then(|by| by.stand_in.as_ref())
+            .map(|stand_in| stand_in.from.to_bits());
+        let range =
+            ranges
+                .entry(instance.part.as_str())
+                .or_insert((instance.id.as_str(), start, end));
+        require(
+            (range.1, range.2) == (start, end),
+            &format!("{path}.part"),
+            &format!(
+                "{:?} places part {:?} too and starts or ends at another level; every placement of a part a stand-in replaces, or a stand-in places, starts and ends at one level",
+                range.0, instance.part
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+/// In a merged building every element but a standalone one is unioned into its
+/// group. Facets have no inside to union, and an occlusion factor needs the
+/// element's own surface, so either must be standalone there.
+fn merged_standalone(parts: &[Part]) -> Result<(), ValidationError> {
+    for part in parts {
+        for element in &part.elements {
+            if element.standalone {
+                continue;
+            }
+            let path = format!("parts[{}].elements[{}]", part.id, element.id);
+            require(
+                !matches!(element.geometry.shape, crate::Shape::Facets { .. }),
+                &path,
+                "facets in a merged building are drawn as they are, not unioned into a group: mark the element standalone",
+            )?;
+            require(
+                element.occlusion.is_none(),
+                &format!("{path}.occlusion"),
+                "an occlusion factor in a merged building needs the element's own surface, not its group's union: mark the element standalone",
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether `element` is drawn at every level from where it starts: far, so no
+/// size rule drops it, and exterior, so dropping the interior does not.
+fn lasts(element: &Element) -> bool {
+    element.far && element.side != Side::Interior
+}
+
+/// The element stand-ins of one part, checked together.
+fn stand_ins(elements: &[Element], path: &str) -> Result<(), ValidationError> {
+    replacements(
+        elements,
+        |element| element.id.as_str(),
+        |element| element.stand_in.as_ref(),
+        lasts,
+        |element| format!("{path}.elements[{}]", element.id),
+    )
+    .map(|_| ())
+}
+
 /// The names an element of a [collated](PartBuilder::collated) part may not
 /// take, since the cooked file's collated ids are built from them.
 fn collated_names(element: &Element, path: &str) -> Result<(), ValidationError> {
@@ -1752,7 +2202,7 @@ fn unique<'a>(ids: &mut BTreeSet<&'a str>, id: &'a str, path: &str) -> Result<()
     clippy::trivially_copy_pass_by_ref,
     reason = "serde dictates the signature"
 )]
-fn is_false(value: &bool) -> bool {
+pub(crate) fn is_false(value: &bool) -> bool {
     !*value
 }
 

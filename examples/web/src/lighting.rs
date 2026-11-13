@@ -10,6 +10,7 @@ use ashlar_bevy::prelude::{
     DAY_ENVIRONMENT_INTENSITY, NIGHT_ENVIRONMENT_INTENSITY, sky_environment_cubemap,
 };
 use bevy::{
+    camera::visibility::RenderLayers,
     light::{CascadeShadowConfigBuilder, GeneratedEnvironmentMapLight},
     post_process::bloom::Bloom,
     prelude::*,
@@ -100,6 +101,8 @@ fn spawn(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
             ..default()
         },
         Transform::from_xyz(-10.0, 18.0, -14.0).looking_at(Vec3::ZERO, Vec3::Y),
+        // The scene's own layer and the one the stand-ins cast on.
+        RenderLayers::from_layers(&[0, STAND_IN_SHADOWS]),
     ));
     // WebGL2 draws one directional light, and a second is dropped with a
     // warning every frame; there the ambient carries the fill's share.
@@ -115,6 +118,11 @@ fn spawn(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
         ));
     }
 }
+
+/// The render layer the sun alone renders, where every tower's stand-in casts
+/// its shadow in place of its storeys'. See `ashlar_bevy`'s
+/// `AshlarShadowCaster`.
+pub(crate) const STAND_IN_SHADOWS: usize = 7;
 
 /// Whether the renderer is WebGL2, which the browser build always is.
 pub(crate) const WEBGL2: bool = cfg!(target_arch = "wasm32");

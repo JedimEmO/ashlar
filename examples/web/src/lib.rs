@@ -257,6 +257,7 @@ pub fn app(options: Options) -> App {
     // then downloads only the maps it wears.
     app.add_plugins(ashlar_bevy::prelude::AshlarPlugin {
         preflight: false,
+        stand_in_shadows: Some(lighting::STAND_IN_SHADOWS),
         ..default()
     })
     .insert_resource(view)

@@ -208,6 +208,43 @@ fn pipes(id: &str, height: f64) -> Result<Part, ValidationError> {
     part.build()
 }
 
+/// A run of `flights` fire escapes one above the other, a storey apart, as
+/// the coarsest level draws them: the stairs' stringers and nothing else,
+/// which is all the size rule leaves of each escape there. Placed once where
+/// the lowest escape stands, as a stand-in for the run, it is one piece
+/// where the run was one a storey.
+///
+/// # Errors
+///
+/// If the part does not validate, which would be a bug here.
+pub(super) fn escape_stack(flights: u32) -> Result<Part, ValidationError> {
+    let escape = fire_escape()?;
+    let stringers = escape
+        .elements
+        .iter()
+        .find(|element| element.id == "stair-stringers")
+        .map(|element| element.geometry.clone())
+        .ok_or_else(|| ValidationError {
+            path: "parts[city:fire-escape]".into(),
+            reason: "a fire escape has stair stringers".into(),
+        })?;
+    Part::builder(escape_stack_id(flights))
+        .element(
+            Element::new(
+                "stringers",
+                stringers.arrayed(flights, Pose::at([0.0, super::STOREY, 0.0])),
+                "rust",
+            )
+            .far(),
+        )
+        .build()
+}
+
+/// The part [`escape_stack`] makes for `flights` escapes.
+pub(super) fn escape_stack_id(flights: u32) -> String {
+    format!("city:fire-escape-stack-{flights}")
+}
+
 /// One storey of a fire escape: a landing a bay wide at the floor, a railing
 /// round it, and a steep stair up the facade to the landing above.
 #[expect(

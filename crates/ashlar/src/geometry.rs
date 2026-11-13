@@ -412,6 +412,12 @@ pub enum Shape {
         /// At least four points that are not all in one plane.
         points: Vec<[f64; 3]>,
     },
+    /// One-sided flat quads, drawn as they are: a surface, not a solid. See
+    /// [`Geometry::facets`].
+    Facets {
+        /// Each quad's four corners, anticlockwise seen from its front.
+        quads: Vec<[[f64; 3]; 4]>,
+    },
     /// Subtract cutters in this expression's local frame. Cut faces use the
     /// enclosing element's cut slot when present, otherwise its main slot.
     Difference {
@@ -645,6 +651,49 @@ impl Geometry {
             scale_end: 1.0,
             twist_degrees: 0.0,
         })
+    }
+
+    /// Sweep `section`, a closed outline given in part space on a plane
+    /// square to `run`, from where it lies along `run`.
+    ///
+    /// [`Geometry::sweep`] takes its profile in the sweep's own frame. This
+    /// lays the outline into that frame first, so a member drawn as a section
+    /// at its foot and a run to its head comes out where it was drawn, its
+    /// arrises where the outline put them. The spine runs from the outline's
+    /// centroid, so the intrinsic U of [`UvMode::Intrinsic`](crate::UvMode)
+    /// is metres along `run` from the section's plane, and V starts at the
+    /// outline's first point. An outline that does not lie square to `run`
+    /// is projected onto the plane that does.
+    ///
+    /// ```
+    /// use ashlar::Geometry;
+    ///
+    /// // A 0.2 x 0.1 m rail at the foot of a post, run 2 m along +X.
+    /// let rail = Geometry::sweep_section(
+    ///     [[0.0, 1.0, 0.0], [0.0, 1.0, 0.2], [0.0, 1.1, 0.2], [0.0, 1.1, 0.0]],
+    ///     [2.0, 0.0, 0.0],
+    /// );
+    /// let [lo, hi] = rail.bounds().expect("a valid sweep");
+    /// assert!(lo.abs_diff_eq([0.0, 1.0, 0.0].into(), 1e-9));
+    /// assert!(hi.abs_diff_eq([2.0, 1.1, 0.2].into(), 1e-9));
+    /// ```
+    pub fn sweep_section(section: impl IntoIterator<Item = [f64; 3]>, run: [f64; 3]) -> Self {
+        let section: Vec<DVec3> = section.into_iter().map(DVec3::from_array).collect();
+        #[expect(clippy::cast_precision_loss, reason = "an outline's point count")]
+        let centre = section.iter().copied().sum::<DVec3>() / section.len().max(1) as f64;
+        let run = DVec3::from_array(run);
+        // A zero run keeps a frame so the sweep's own validation refuses it.
+        let axis = run.try_normalize().unwrap_or(DVec3::Y);
+        let x = crate::sweep::initial_normal(axis);
+        let y = x.cross(axis).normalize();
+        let profile = section.iter().map(|p| {
+            let d = *p - centre;
+            [d.dot(x), d.dot(y)]
+        });
+        Self::sweep(
+            profile.collect::<Vec<_>>(),
+            [centre.to_array(), (centre + run).to_array()],
+        )
     }
 
     /// Describe a closed-loop sweep of a 2D `[x, y]` cross-section around a
@@ -947,6 +996,38 @@ impl Geometry {
         })
     }
 
+    /// Describe flat, one-sided quads that are drawn exactly as given: two
+    /// triangles each, facing the side from which their corners run
+    /// anticlockwise.
+    ///
+    /// Every other shape is a closed solid, and a solid's smallest piece is a
+    /// box of twelve triangles. A far [stand-in](crate::StandIn) wants the
+    /// opposite: a closed shell for the mass, and on its faces thousands of
+    /// panes that are only ever seen from the front, two triangles each.
+    /// Facets are those panes. They have no inside, so they are an element's
+    /// whole geometry or nothing: never cut, joined, intersected, repeated,
+    /// mirrored or deformed, never a cutter and never a collision proxy. In a
+    /// [merged](crate::BuildingBuilder::merged) building their element is
+    /// [standalone](crate::Element::standalone), since a group is a union.
+    ///
+    /// Each quad is planar and convex, with corners a real distance apart.
+    ///
+    /// ```
+    /// use ashlar::Geometry;
+    /// // A pane one centimetre in front of a wall that faces -Z.
+    /// let pane = [[1.0, 0.7, -0.01], [0.0, 0.7, -0.01], [0.0, 3.4, -0.01], [1.0, 3.4, -0.01]];
+    /// Geometry::facets([pane]).check()?;
+    /// let bent = [[1.0, 0.7, -0.01], [0.0, 0.7, -0.01], [0.0, 3.4, -0.5], [1.0, 3.4, -0.01]];
+    /// assert!(Geometry::facets([bent]).check().is_err());
+    /// assert!(Geometry::cuboid([1.0; 3]).subtract(Geometry::facets([pane])).check().is_err());
+    /// # Ok::<(), ashlar::ValidationError>(())
+    /// ```
+    pub fn facets(quads: impl IntoIterator<Item = [[f64; 3]; 4]>) -> Self {
+        Self::new(Shape::Facets {
+            quads: quads.into_iter().collect(),
+        })
+    }
+
     /// Describe a ball centred on the origin, as the hull of a point set.
     ///
     /// Unlike [`cuboid`](Self::cuboid), whose origin is its minimum corner, the
@@ -1134,6 +1215,7 @@ impl Geometry {
                 })
             }
             Shape::Hull { points } => boxed(points.iter().map(|point| DVec3::from_array(*point))),
+            Shape::Facets { quads } => boxed(quads.iter().flatten().map(|c| DVec3::from_array(*c))),
             Shape::Difference { solid, .. } => solid.bounds(),
             Shape::Union { solids } => {
                 boxed(solids.iter().filter_map(Geometry::bounds).flat_map(corners))
@@ -1482,7 +1564,8 @@ impl Geometry {
             | Shape::Sweep { .. }
             | Shape::Loft { .. }
             | Shape::Revolve { .. }
-            | Shape::Hull { .. } => {}
+            | Shape::Hull { .. }
+            | Shape::Facets { .. } => {}
         }
     }
 
@@ -1573,6 +1656,14 @@ impl Geometry {
                 sweep,
             } => validate_revolve_full(profile, shape_2d.as_ref(), *segments, *sweep, path),
             Shape::Hull { points } => validate_hull_shape(points, path),
+            Shape::Facets { quads } => {
+                require(
+                    scope.depth == 0 && context == CutContext::Solid,
+                    path,
+                    "facets are a surface with no inside: an element's whole geometry, never part of a boolean, a repeat or a deformation",
+                )?;
+                validate_facets(quads, path)
+            }
             Shape::Difference { solid, cutters } => {
                 require(!cutters.is_empty(), path, "difference requires a cutter")?;
                 solid.validate(
@@ -2367,6 +2458,57 @@ fn validate_revolve(
         "revolve profile radius must not be negative",
     )?;
     validate_profile(profile, path)
+}
+
+/// The most quads one facets solid holds.
+const MAX_FACETS: usize = 1 << 20;
+
+/// Every quad of a facets solid planar, convex and of real extent.
+fn validate_facets(quads: &[[[f64; 3]; 4]], path: &str) -> Result<(), ValidationError> {
+    require(
+        (1..=MAX_FACETS).contains(&quads.len()),
+        path,
+        "facets hold between one quad and the facet limit",
+    )?;
+    for (index, quad) in quads.iter().enumerate() {
+        let at = format!("{path}.quads[{index}]");
+        require(
+            quad.iter().flatten().all(|n| n.is_finite()),
+            &at,
+            "facet corners must be finite",
+        )?;
+        let corners = quad.map(DVec3::from_array);
+        let normal = (corners[2] - corners[0]).cross(corners[3] - corners[1]);
+        let span = (0..4)
+            .map(|i| corners[i].distance(corners[(i + 1) % 4]))
+            .fold(f64::INFINITY, f64::min);
+        require(
+            span > 1e-6 && normal.length() > 1e-12,
+            &at,
+            "a facet's corners are a real distance apart",
+        )?;
+        let normal = normal.normalize();
+        let size = corners[0]
+            .distance(corners[2])
+            .max(corners[1].distance(corners[3]));
+        require(
+            corners
+                .iter()
+                .all(|c| (*c - corners[0]).dot(normal).abs() <= 1e-6 * size.max(1.0)),
+            &at,
+            "a facet is flat: its four corners lie in one plane",
+        )?;
+        require(
+            (0..4).all(|i| {
+                let edge = corners[(i + 1) % 4] - corners[i];
+                let next = corners[(i + 2) % 4] - corners[(i + 1) % 4];
+                edge.cross(next).dot(normal) > 0.0
+            }),
+            &at,
+            "a facet is convex, its corners in order round it",
+        )?;
+    }
+    Ok(())
 }
 
 fn validate_hull_shape(points: &[[f64; 3]], path: &str) -> Result<(), ValidationError> {

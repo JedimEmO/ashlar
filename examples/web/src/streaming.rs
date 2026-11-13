@@ -34,8 +34,31 @@ pub(crate) fn plugin(app: &mut App) {
 
 /// The side of a cell of the ground plan, in metres. Small enough that a cell
 /// on the far side of a band's boundary is not held in play by its near
-/// corner, large enough that the metropolis is a few hundred groups.
+/// corner, large enough that a group holds many pieces.
 const CELL: f32 = 40.0;
+
+/// How finely a group tells its pieces' band ends apart, in metres.
+///
+/// A piece handed over to a stand-in or a cell standing elsewhere is drawn on
+/// by its own distance to it, so nearly every such piece ends at a band end of
+/// its own. Grouped by exact end, the metropolis would be a group per piece.
+/// A group is in play to its farthest member's end, so this is also how far
+/// past its own end a piece may stay in play.
+const END_STEP: f32 = 32.0;
+
+/// The step of [`END_STEP`] a band end falls in; the last level, which draws
+/// to any distance, in a step of its own.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "band ends in steps of tens of metres"
+)]
+fn end_step(end: f32) -> i32 {
+    if end < f32::MAX / 2.0 {
+        (end / END_STEP).floor() as i32
+    } else {
+        i32::MAX
+    }
+}
 
 /// How far an interior reaches, in metres, while the buildings are closed: a
 /// room is seen through a window or a door from nearer than this, and from
@@ -77,8 +100,8 @@ struct Cells {
     /// The scene the groups belong to, as [`Status::scene`] names it.
     scene: Option<usize>,
     groups: Vec<Group>,
-    /// Groups by cell, band bits and side.
-    index: HashMap<(i32, i32, u32, u32, bool), usize>,
+    /// Groups by cell, start bits, end step and side.
+    index: HashMap<(i32, i32, u32, i32, bool), usize>,
     /// Pieces already grouped.
     seen: HashSet<Entity>,
 }
@@ -112,7 +135,7 @@ fn collect(
             (at.x / CELL).floor() as i32,
             (at.z / CELL).floor() as i32,
             near.to_bits(),
-            far.to_bits(),
+            end_step(far),
             interior,
         );
         let cells = &mut *cells;
@@ -133,6 +156,7 @@ fn collect(
         group.low = group.low.min(at);
         group.high = group.high.max(at);
         group.level = group.level.min(piece.level);
+        group.far = group.far.max(far);
         group.members.push(entity);
     }
 }

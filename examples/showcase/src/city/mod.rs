@@ -52,6 +52,7 @@ use glam::DQuat;
 
 mod alley;
 mod metropolis;
+mod standin;
 mod storey;
 mod street;
 
@@ -90,7 +91,7 @@ const ROUND: u32 = 48;
 const SMALL: u32 = 20;
 
 /// Slot to material key for every piece of the city kit.
-pub const PALETTE: [(&str, &str); 32] = [
+pub const PALETTE: [(&str, &str); 36] = [
     // Structure.
     ("clad", "showcase:stained-concrete"),
     ("concrete", "showcase:dark-concrete"),
@@ -111,6 +112,12 @@ pub const PALETTE: [(&str, &str); 32] = [
     ("pane-a", "showcase:window-dark"),
     ("pane-b", "showcase:window-dark"),
     ("pane-c", "showcase:window-dark"),
+    // A far stand-in's panes, one slot per glazing so it draws one piece per
+    // glazing however many storeys wear it.
+    ("window-dark", "showcase:window-dark"),
+    ("window-dim", "showcase:window-dim"),
+    ("window-warm", "showcase:window-warm"),
+    ("window-cold", "showcase:window-cold"),
     // A lobby's shopfronts, lit.
     ("shop", "showcase:shopfront"),
     // Ground.

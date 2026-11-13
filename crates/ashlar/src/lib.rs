@@ -133,7 +133,7 @@ pub use cooked_mesh::{
 pub use coplanar::{CoplanarOverlap, CoplanarTolerance};
 pub use deform::Deformer;
 pub use floorplan::{Cutout, DoorSpec, Floorplan, RoomSpec, StoreyPlan, WindowSpec};
-pub use lod::{LodCell, LodPolicy, MIN_SEGMENTS};
+pub use lod::{LodCell, LodPolicy, MIN_SEGMENTS, StandIn};
 pub use loft::{IntrinsicUvField, LoftStation};
 /// The baked building file's identifier and version.
 pub mod baked_file {
@@ -164,8 +164,8 @@ pub use profile::{
 };
 pub use recipe::{
     Building, BuildingBuilder, BuildingRecipe, CardinalFace, Element, FaceSlots, GltfMount,
-    GroupMembers, Instance, MergeGroup, Part, PartBuilder, PlacedGltfMount, Room, SCHEMA_VERSION,
-    Side, Socket, ZoneId,
+    GroupMembers, Instance, MergeGroup, Occlusion, Part, PartBuilder, PlacedGltfMount, Room,
+    SCHEMA_VERSION, Side, Socket, ZoneId,
 };
 pub use retriangulate::{cull_coplanar_abutments, earcut_polygon_2d, retriangulate_coplanar};
 pub use spine::Spine3D;

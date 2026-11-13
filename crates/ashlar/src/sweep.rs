@@ -34,7 +34,7 @@ struct Station {
     arc_length: f64,
 }
 
-fn initial_normal(tangent: DVec3) -> DVec3 {
+pub(crate) fn initial_normal(tangent: DVec3) -> DVec3 {
     // Anchor local +Y of the profile toward world +Y whenever the spine is not
     // vertical, so horizontal runs (cornices, skirtings, window sills, rails)
     // keep their profile upright without roll.
@@ -475,6 +475,36 @@ mod tests {
             edges.values().all(|&e| e == (2, 0)),
             "sweep must be 100% watertight and outward wound"
         );
+    }
+
+    /// `Geometry::sweep_section` lays its outline into the frame a straight
+    /// spine's profile is swept in. Were that frame to turn, a member's
+    /// section would turn with it and leave the box it was drawn in.
+    #[test]
+    fn a_swept_section_fills_the_box_it_was_drawn_in() {
+        let centre = DVec3::new(1.0, 2.0, 3.0);
+        for (a, b, run) in [
+            (DVec3::X, DVec3::Z, DVec3::Y * 2.0),
+            (DVec3::Z, DVec3::Y, DVec3::X * 3.0),
+            (DVec3::X, DVec3::Y, DVec3::NEG_Z * 1.5),
+            (DVec3::Y, DVec3::X, DVec3::Z * 0.5),
+        ] {
+            let [ha, hb] = [0.1, 0.05];
+            let section = [[-ha, -hb], [ha, -hb], [ha, hb], [-ha, hb]]
+                .map(|[s, t]| (centre + a * s + b * t).to_array());
+            let solid = crate::Geometry::sweep_section(section, run.to_array());
+            solid.check().unwrap();
+            let [lo, hi] = solid.bounds().unwrap();
+            let half = a.abs() * ha + b.abs() * hb;
+            let want = [
+                centre.min(centre + run) - half,
+                centre.max(centre + run) + half,
+            ];
+            assert!(
+                lo.abs_diff_eq(want[0], 1e-9) && hi.abs_diff_eq(want[1], 1e-9),
+                "a section across {a} and {b} swept along {run} fills {lo} to {hi}, not {want:?}"
+            );
+        }
     }
 
     #[test]

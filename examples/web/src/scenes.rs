@@ -24,8 +24,8 @@ use std::io::Read;
 use ashlar_bevy::{
     anti_tiling::{AntiTilingMaterial, ashlar_surface},
     prelude::{
-        AshlarBuilding, AshlarBuildingSpawned, AshlarFailed, AshlarPiece, BakedBuildingAsset,
-        MaterialLibraryAsset, NoPortalCulling,
+        AshlarBuilding, AshlarBuildingSpawned, AshlarFailed, AshlarPiece, AshlarShadowCaster,
+        BakedBuildingAsset, MaterialLibraryAsset, NoPortalCulling,
     },
 };
 use bevy::{
@@ -575,6 +575,7 @@ fn apply_view(
             &GlobalTransform,
             &mut Visibility,
             &mut MeshMaterial3d<AntiTilingMaterial>,
+            Has<AshlarShadowCaster>,
         ),
         Allow<Disabled>,
     >,
@@ -593,14 +594,16 @@ fn apply_view(
         .info
         .as_ref()
         .map_or(&[][..], |info| info.levels.as_slice());
-    for (entity, piece, kept, range, at, mut visibility, mut material) in &mut pieces {
+    for (entity, piece, kept, range, at, mut visibility, mut material, caster) in &mut pieces {
         let mut shown = view
             .max_storey
             .is_none_or(|cut| piece.storey.is_none_or(|storey| storey <= cut))
             && !(view.hide_exterior && piece.side == ashlar::Side::Exterior);
         match view.lod {
             LodView::Force(level) => {
-                shown &= covers(piece, range, levels, level);
+                // A stand-in's shadow copy casts for its storeys at every
+                // level, as it does in bands.
+                shown &= caster || covers(piece, range, levels, level);
                 commands.entity(entity).remove::<VisibilityRange>();
             }
             LodView::Bands | LodView::Tint => {

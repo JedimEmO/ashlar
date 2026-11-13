@@ -97,7 +97,35 @@ it closes at a level whose feature size is larger than the opening,
 which is where its pane or leaf goes.
 `Floorplan` exterior walls and slab aprons are built that way,
 so a facade stays closed at every level.
-A door or an unglazed window has no fill, and follows the size rule alone.
+
+Those rules end an element; a `StandIn` starts one.
+`Element::stand_in` and `Instance::stand_in` draw an element or a placement
+only at levels whose feature size is past the stand-in's `from`,
+in place of the elements or placements it replaces,
+which in turn are drawn only up to that size.
+Both ranges meet at one number, so no level draws the two together
+and every level draws one of them.
+A tower's forty storeys are three hundred pieces at a far level;
+one shell placed once, standing in for all of them, is a handful.
+A level that simplifies nothing never draws a stand-in,
+and collision proxies and portals come from that full building,
+so a stand-in carries neither.
+Levels are stored per part, so every placement of a part a stand-in replaces is replaced at the same size,
+and validation refuses a recipe where it is not.
+`Geometry::facets` is the stand-in's companion:
+flat one-sided quads, two triangles each, for the panes on a far shell's faces,
+never cut, joined or used as a proxy.
+A facet sits in the open where the pane it stands for sat in a reveal,
+so the occlusion rays find it lit by the whole sky;
+`Element::occlusion` scales what they find by fixed factors,
+and the cooked file bakes the stand-in about as dark as the storeys.
+`StandIn::casting_shadow` says a stand-in's shadow is the shadow of what it replaces,
+which lets a renderer cast the shell alone at every distance;
+`ashlar-bevy` does when its plugin is given a shadow layer.
+A `Floorplan` door or unglazed window in an exterior wall gets a shut leaf
+that stands in from level 1, where the interior goes, until the opening closes at its own size.
+The leaf starts by feature size, so a ladder of your own gives a feature size above zero
+to exactly the levels that drop the interior.
 A mesh a level of a baked file draws for the first time is shaded by that level's own occluders,
 so what a nearer level drew casts no ambient occlusion on a far-only mesh.
 A mesh a nearer level already drew, at the same pivot and placements,

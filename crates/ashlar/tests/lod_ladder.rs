@@ -265,26 +265,101 @@ fn only_exterior_wall_pieces_are_far() {
     assert!(partitions > 0, "the fixture has a partition");
 }
 
-#[test]
-fn a_door_and_a_bare_window_close_by_their_own_size_and_nothing_fills_them() {
-    // Neither has a fill of its own, so the opening follows the thin rule
-    // alone: a 1.0 m door is open through level 1 and closed at level 2, a
-    // 1.6 m bare window open at every level.
-    let house = two_storey_house();
-    let mut seen: BTreeMap<String, Vec<bool>> = BTreeMap::new();
-    for policy in LodPolicy::ladder() {
-        let simple = house.simplified(&policy).unwrap().unwrap();
-        let open = openings(&simple);
-        for id in ["door", "bare", "glazed", "upper"] {
-            seen.entry(id.into())
-                .or_default()
-                .push(open.get(id).copied().unwrap_or(false));
+/// Each exterior opening's cutter and the leaf that shuts it, by portal id:
+/// the cutter's placed bounds, and the leaf's when the level draws one.
+fn shut_openings(building: &Building) -> BTreeMap<String, ([DVec3; 2], Option<[DVec3; 2]>)> {
+    let mut found = BTreeMap::new();
+    for part in wall_parts(building) {
+        for element in &part.elements {
+            let Some(index) = element.id.strip_prefix("collar_") else {
+                continue;
+            };
+            for cutter in element.geometry.cutters() {
+                let Some(portal) = &cutter.portal else {
+                    continue;
+                };
+                let shut = part
+                    .elements
+                    .iter()
+                    .find(|e| e.id == format!("shut_{index}"))
+                    .map(|e| e.geometry.bounds().unwrap());
+                // A portal or a cut slot validates only in place.
+                let mut bare = (*cutter).clone();
+                bare.portal = None;
+                bare.cut_slot = None;
+                found.insert(portal.clone(), (bare.bounds().unwrap(), shut));
+            }
         }
     }
-    assert_eq!(seen["door"], [true, true, false]);
-    assert_eq!(seen["bare"], [true, true, true]);
-    assert_eq!(seen["glazed"], [true, true, false]);
-    assert_eq!(seen["upper"], [true, true, false]);
+    found
+}
+
+#[test]
+fn a_door_and_a_bare_window_are_shut_from_level_one_until_they_close() {
+    // Neither has a fill of its own. The opening follows the thin rule, a
+    // 1.0 m door closing at level 2 and a 1.6 m bare window never, and from
+    // level 1, where the interior is no longer drawn, a leaf shuts it for as
+    // long as it stays open.
+    let house = two_storey_house();
+    let mut open: BTreeMap<String, Vec<bool>> = BTreeMap::new();
+    let mut shut: BTreeMap<String, Vec<bool>> = BTreeMap::new();
+    for policy in LodPolicy::ladder() {
+        let simple = house.simplified(&policy).unwrap().unwrap();
+        let openings = openings(&simple);
+        let leaves = shut_openings(&simple);
+        for id in ["door", "bare", "glazed", "upper"] {
+            open.entry(id.into())
+                .or_default()
+                .push(openings.get(id).copied().unwrap_or(false));
+            shut.entry(id.into())
+                .or_default()
+                .push(leaves.get(id).is_some_and(|(_, leaf)| leaf.is_some()));
+        }
+        for (id, (cutter, leaf)) in leaves {
+            let Some([low, high]) = leaf else { continue };
+            // The leaf spans the opening's width and height, inside the wall.
+            let [cut_low, cut_high] = cutter;
+            assert!(
+                (low.x - cut_low.x).abs() < 1e-9 && (high.x - cut_high.x).abs() < 1e-9,
+                "{id}"
+            );
+            assert!(
+                low.y >= cut_low.y - 1e-9 && high.y <= cut_high.y + 1e-9,
+                "{id}"
+            );
+            assert!(high.y - low.y > 1.5, "{id} is shut over its height");
+            assert!(
+                low.z > cut_low.z && high.z < cut_high.z,
+                "{id} stands inside the wall"
+            );
+        }
+    }
+    assert_eq!(open["door"], [true, true, false]);
+    assert_eq!(open["bare"], [true, true, true]);
+    assert_eq!(open["glazed"], [true, true, false]);
+    assert_eq!(open["upper"], [true, true, false]);
+    assert_eq!(
+        shut["door"],
+        [false, true, false],
+        "shut exactly while open with no room behind"
+    );
+    assert_eq!(shut["bare"], [false, true, true]);
+    assert_eq!(
+        shut["glazed"],
+        [false, false, false],
+        "a pane fills a glazed window"
+    );
+    assert_eq!(shut["upper"], [false, false, false]);
+    // Level zero walks through: no leaf is meshed there, and none collides.
+    assert!(
+        house
+            .recipe()
+            .parts
+            .iter()
+            .flat_map(|part| &part.elements)
+            .filter(|e| e.id.starts_with("shut_"))
+            .all(|e| e.stand_in.is_some() && e.collision == ashlar::Collision::None)
+    );
 }
 
 #[test]
