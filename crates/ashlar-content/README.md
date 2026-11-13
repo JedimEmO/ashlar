@@ -55,6 +55,29 @@ so a game reading the directory while the step runs never sees half a file.
 for looking at a material flat or comparing it with a reference;
 the library still names the KTX2 files.
 
+## Time and size
+
+A content step is rerun whenever anything changes, and most of what it writes did not.
+`cache(Some(dir))` keeps every bake and cook keyed by its inputs,
+so a rerun replays files and redoes only what changed.
+The key holds inputs and not code.
+A cache that outlives a change to the crates that cook needs clearing by hand,
+so give each build of your content step a directory of its own.
+
+`jobs(n)` runs that many material sets or buildings at once, two by default,
+and never more than the `threads` budget.
+Material sets share that budget between them; each building cooks on one thread.
+A cook of a large scene holds hundreds of megabytes, which is why the default is small.
+The files are the same bytes whatever the count.
+
+`write_materials_as` bakes each set once and writes it in several copies,
+such as a raw one and a block-compressed one (the `bc` feature) for GPUs that sample BC
+at a quarter of the memory.
+Within a copy, two sets whose maps in one slot come out the same bytes share one file;
+an override that changes only a colour bakes its parent's normal map again,
+and the library names the parent's.
+`collision_files(false)` leaves out the `.collision` files, for a client with no physics.
+
 ## Cost
 
 This crate links `ashlar-manifold`, so it needs `cmake`, a C++ compiler and Git,

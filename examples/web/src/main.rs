@@ -1,7 +1,7 @@
 //! The demo's entry point: options from the command line natively, and from
 //! the page's query string in a browser, so `?scene=city-alley&night=1` opens
 //! the demo on one view.
-use ashlar_web::{LodView, Options, Quality};
+use ashlar_web::{LodView, Maps, Options, Quality};
 
 /// Fold one `key`/`value` pair into the options. Both sources speak the same
 /// keys, so a native flag and a query parameter are one vocabulary.
@@ -50,6 +50,14 @@ fn set(options: &mut Options, key: &str, value: &str) -> Result<(), String> {
                 "full" => Quality::Full,
                 "handheld" => Quality::Handheld,
                 _ => return Err(format!("quality wants full or handheld, not {value:?}")),
+            }
+        }
+        "maps" => {
+            options.maps = match value {
+                "auto" => Maps::Auto,
+                "raw" => Maps::Raw,
+                "bc" => Maps::BlockCompressed,
+                _ => return Err(format!("maps wants auto, raw or bc, not {value:?}")),
             }
         }
         "assets" => options.assets = Some(value.to_owned()),
@@ -140,6 +148,7 @@ Usage: ashlar-web [OPTIONS]
   --lod bands|tint|N   Show distance bands, tint levels, or force a level
   --walk              Start at street level
   --quality NAME      Draw as for a desktop (full) or a phone (handheld)
+  --maps auto|raw|bc   Load the raw or block-compressed maps (auto: by adapter)
   --assets PATH       Asset root (default: target/web/assets)
   --screenshot PATH   Capture a loaded frame and exit
   -h, --help          Show this help
@@ -173,7 +182,7 @@ mod tests {
         let mut options = Options::default();
         query_options(
             &mut options,
-            "?scene=city%2Dalley&param=color%3D0.2%2C0.3%2C0.4&param=wear%3D0.8&night&assets=%2Ftmp&screenshot=out.png&quality=handheld",
+            "?scene=city%2Dalley&param=color%3D0.2%2C0.3%2C0.4&param=wear%3D0.8&night&assets=%2Ftmp&screenshot=out.png&quality=handheld&maps=raw",
         );
         assert_eq!(options.scene.as_deref(), Some("city-alley"));
         assert_eq!(
@@ -185,6 +194,7 @@ mod tests {
         );
         assert_eq!(options.night, Some(true));
         assert_eq!(options.quality, Quality::Handheld);
+        assert_eq!(options.maps, Maps::Raw);
         assert!(options.assets.is_none());
         assert!(options.screenshot.is_none());
     }

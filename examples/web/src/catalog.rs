@@ -17,6 +17,51 @@ pub const GALLERY_MATERIALS: &str = "gallery";
 /// The file-backed library the gallery shows, relative to the asset root.
 pub const GALLERY_LIBRARY: &str = "gallery/library.materials.ron";
 
+/// The block-compressed copy of [`SCENE_MATERIALS`]: BC7, BC5 and BC6H, a
+/// quarter of the GPU memory, for an adapter that samples BC.
+pub const SCENE_MATERIALS_BC: &str = "materials-bc";
+
+/// The library naming [`SCENE_MATERIALS_BC`].
+pub const SCENE_LIBRARY_BC: &str = "materials-bc/library.materials.ron";
+
+/// The block-compressed copy of [`GALLERY_MATERIALS`].
+pub const GALLERY_MATERIALS_BC: &str = "gallery-bc";
+
+/// The library naming [`GALLERY_MATERIALS_BC`].
+pub const GALLERY_LIBRARY_BC: &str = "gallery-bc/library.materials.ron";
+
+/// The scene library to load: the block-compressed copy on an adapter that
+/// samples BC, the raw one on any other.
+#[must_use]
+pub const fn scene_library(block_compressed: bool) -> &'static str {
+    if block_compressed {
+        SCENE_LIBRARY_BC
+    } else {
+        SCENE_LIBRARY
+    }
+}
+
+/// The gallery library to load, chosen as [`scene_library`] chooses.
+#[must_use]
+pub const fn gallery_library(block_compressed: bool) -> &'static str {
+    if block_compressed {
+        GALLERY_LIBRARY_BC
+    } else {
+        GALLERY_LIBRARY
+    }
+}
+
+/// The raw library to load in place of `library` when `library` is a
+/// block-compressed copy that is not there; `None` for a raw library.
+#[must_use]
+pub fn raw_library(library: &str) -> Option<&'static str> {
+    match library {
+        SCENE_LIBRARY_BC => Some(SCENE_LIBRARY),
+        GALLERY_LIBRARY_BC => Some(GALLERY_LIBRARY),
+        _ => None,
+    }
+}
+
 /// The least resolution a scene material is baked at for the web, in texels
 /// per repeat. A graph whose finest lattice is finer is baked at its lattice,
 /// which a bake has to resolve; see [`resolution`]. A quarter of the texels of
@@ -264,6 +309,19 @@ mod tests {
             .filter(|key| describe(key).is_empty())
             .collect();
         assert!(missing.is_empty(), "no description for {missing:?}");
+    }
+
+    #[test]
+    fn each_block_compressed_library_falls_back_to_its_raw_copy() {
+        for block_compressed in [false, true] {
+            for (library, raw) in [
+                (scene_library(block_compressed), SCENE_LIBRARY),
+                (gallery_library(block_compressed), GALLERY_LIBRARY),
+            ] {
+                let fallback = raw_library(library);
+                assert_eq!(fallback, block_compressed.then_some(raw), "{library}");
+            }
+        }
     }
 
     #[test]

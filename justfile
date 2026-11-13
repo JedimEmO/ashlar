@@ -7,13 +7,17 @@ default: check
 check:
     cargo check --workspace --all-targets
 
-# Run the whole test suite.
+# Run the whole test suite, and the content step's block-compressed copies,
+# which no workspace member turns on.
 test:
     cargo test --workspace
+    cargo test -p ashlar-content --features bc
 
-# Clippy with the workspace lint set, warnings fatal.
+# Clippy with the workspace lint set, warnings fatal, and the web demo's
+# content step, which only its `content` feature builds.
 lint:
     cargo clippy --workspace --all-targets -- -D warnings
+    cargo clippy -p ashlar-web --features content --all-targets -- -D warnings
 
 [doc('Format the workspace.')]
 fmt:
@@ -40,7 +44,9 @@ deny:
 # game path, impostor drawing included; `strands` is the one game feature;
 # `ashlar-material` without `zstd` is a crate that bakes in memory;
 # `integration-game` is the template; `ashlar-impostor` bakes in memory
-# without `zstd` and writes supercompressed files with it.
+# without `zstd` and writes supercompressed files with it. Two tool
+# configurations ride along because nothing else builds them: `ashlar-content`
+# with `bc`, and the web demo's content step.
 [doc('Check and document each configuration a game compiles, one at a time.')]
 configs:
     cargo check -p ashlar --all-targets
@@ -53,6 +59,8 @@ configs:
     cargo check -p ashlar-bevy --features strands --all-targets
     cargo check -p ashlar-material --all-targets
     cargo check -p ashlar-content --all-targets
+    cargo check -p ashlar-content --features bc --all-targets
+    cargo check -p ashlar-web --features content --all-targets
     cargo check -p integration-game --all-targets
     cargo check -p ashlar-impostor --all-targets
     cargo check -p ashlar-impostor --features zstd --all-targets
@@ -97,11 +105,18 @@ conformance *args:
 # them separately keeps tool features from masking a broken game build.
 # Cases run serially for the adapter-initialization reason above. The framing
 # test needs no GPU and runs in normal CI.
+#
+# Then the WebGL2 checks: every pipeline the plugin builds, written as GLSL ES
+# 3.00 the way a browser's WebGL2 gets it, plain and with the strand wind
+# shaders, and the level counts the uniform carries in place of
+# `textureNumLevels`.
 [doc('GPU: render fixed studios offscreen and assert on the pixels.')]
 draw *args:
     cargo test -p ashlar-bevy --test draw -- --ignored --nocapture --test-threads 1 {{args}}
     cargo test -p ashlar-bevy --features shader --test draw -- --ignored --nocapture --test-threads 1 {{args}}
     cargo test -p ashlar-bevy --features strands --test draw -- --ignored --nocapture --test-threads 1 {{args}}
+    cargo test -p ashlar-bevy --test web_limits -- --ignored --nocapture --test-threads 1 {{args}}
+    cargo test -p ashlar-bevy --features strands --test web_limits -- --ignored --nocapture --test-threads 1 {{args}}
 
 # The content step: bake every showcase scene to assets/buildings/<scene>.ashlar
 # at every level of detail, and export the material library beside them under
@@ -148,6 +163,15 @@ site:
 [doc('Serve target/site locally; the demo is at /demo/.')]
 site-serve port="8080":
     python3 -m http.server --directory target/site {{port}}
+
+# The web demo's content step alone, into target/web/assets where `just web`
+# reads it: every scene, its maps raw and block-compressed, and the gallery.
+# The cache under target/web/content-cache belongs to one build of the step,
+# so a rerun with no code change takes seconds and any code change starts
+# over, since a cache key holds inputs and not code. `just web-content --threads 2`.
+[doc("The web demo's content step into target/web/assets, cached.")]
+web-content *args:
+    cargo run -j 4 --release -p ashlar-web --features content --example content -- target/web/assets {{args}}
 
 # The web demo natively, in a window, over the files `just site` staged.
 # `just web --scene city-alley --night`.

@@ -65,6 +65,40 @@ pub enum Quality {
     Handheld,
 }
 
+/// Which copy of the scene and gallery maps the demo loads. `maps` in the
+/// query string, or `--maps` natively, picks one, so the two can be measured
+/// against each other on one machine.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Maps {
+    /// The block-compressed copy where the adapter samples BC, and the raw
+    /// copy on any other adapter or where the block-compressed one is not
+    /// deployed.
+    #[default]
+    Auto,
+    /// The raw copy: RGBA8 and half-float, as baked.
+    Raw,
+    /// The block-compressed copy, BC7, BC5 and BC6H, which an adapter without
+    /// BC cannot draw.
+    BlockCompressed,
+}
+
+impl Maps {
+    /// Whether to load the block-compressed copy on an adapter with this
+    /// support.
+    #[must_use]
+    pub fn block_compressed(
+        self,
+        support: Option<&bevy::image::CompressedImageFormatSupport>,
+    ) -> bool {
+        match self {
+            Self::Auto => support
+                .is_some_and(|support| support.0.contains(bevy::image::CompressedImageFormats::BC)),
+            Self::Raw => false,
+            Self::BlockCompressed => true,
+        }
+    }
+}
+
 /// What a visitor has chosen. The UI writes it; the systems that act on it
 /// run when it changes.
 #[derive(Resource, Clone, Debug)]
@@ -106,6 +140,8 @@ pub struct Options {
     pub walk: bool,
     /// How much to draw.
     pub quality: Quality,
+    /// Which copy of the maps to load.
+    pub maps: Maps,
     /// Where the asset root is. Natively this defaults to the staging
     /// directory `just site` writes; in a browser it is `assets` beside the
     /// page and cannot be changed.
@@ -225,6 +261,7 @@ pub fn app(options: Options) -> App {
     })
     .insert_resource(view)
     .insert_resource(options.quality)
+    .insert_resource(options.maps)
     .insert_resource(if options.material.is_some() {
         Mode::Materials
     } else {
@@ -237,6 +274,9 @@ pub fn app(options: Options) -> App {
         streaming::plugin,
         gallery::plugin(options.material.clone(), options.params.clone()),
     ));
+    if options.quality == Quality::Handheld {
+        app.insert_resource(ashlar_bevy::prelude::SurfaceQuality::HANDHELD);
+    }
     if !headless {
         app.add_plugins(ui::plugin);
     }

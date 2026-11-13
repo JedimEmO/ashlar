@@ -55,6 +55,7 @@ pub(crate) fn plugin(app: &mut App) {
         .add_systems(
             Update,
             (
+                fall_back_to_raw_maps,
                 switch,
                 spawned,
                 failed,
@@ -180,8 +181,14 @@ fn setup(
     mut commands: Commands,
     server: Res<AssetServer>,
     mut materials: ResMut<Assets<AntiTilingMaterial>>,
+    support: Option<Res<bevy::image::CompressedImageFormatSupport>>,
+    maps: Option<Res<crate::Maps>>,
 ) {
-    commands.insert_resource(Library(server.load(catalog::SCENE_LIBRARY)));
+    let maps = maps.map_or(crate::Maps::Auto, |maps| *maps);
+    let block_compressed = maps.block_compressed(support.as_deref());
+    commands.insert_resource(Library(
+        server.load(catalog::scene_library(block_compressed)),
+    ));
     commands.insert_resource(Tints(
         TINTS
             .iter()
@@ -197,6 +204,37 @@ fn setup(
             })
             .collect(),
     ));
+}
+
+/// Load the raw scene library when the block-compressed copy chosen by the
+/// adapter is not there, as on a root staged before the copy existed or by a
+/// `--raw-only` content step, and retry the scene on it. A copy asked for by
+/// name is not replaced, so a measurement of it never measures the other.
+fn fall_back_to_raw_maps(
+    mut commands: Commands,
+    server: Res<AssetServer>,
+    maps: Option<Res<crate::Maps>>,
+    mut library: ResMut<Library>,
+    mut roots: Query<(Entity, &mut AshlarBuilding), With<SceneRoot>>,
+) {
+    if maps.is_some_and(|maps| *maps != crate::Maps::Auto)
+        || !server.load_state(&library.0).is_failed()
+    {
+        return;
+    }
+    let Some(raw) = library
+        .0
+        .path()
+        .and_then(|path| catalog::raw_library(&path.path().to_string_lossy()))
+    else {
+        return;
+    };
+    warn!("the block-compressed scene maps did not load; loading {raw}");
+    library.0 = server.load(raw);
+    for (entity, mut building) in &mut roots {
+        building.materials = library.0.clone();
+        commands.entity(entity).remove::<AshlarFailed>();
+    }
 }
 
 /// Load the scene the view asks for, once the scene half is on screen: a
@@ -369,11 +407,10 @@ fn spawned(
         let cooked = asset.cooked();
         let mesh_bounds = asset.mesh_bounds();
         let pivots = cooked.group_pivots();
-        let (mut low, mut high) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
-        if cooked.bounds[0].x <= cooked.bounds[1].x {
-            low = cooked.bounds[0].as_vec3();
-            high = cooked.bounds[1].as_vec3();
-        }
+        // A cooked file's bounds are fitted to every vertex it draws, and a
+        // file that loaded has them. A piece's placed box only bounds it, and a
+        // large rotated piece's box reaches well past it.
+        let (low, high) = (cooked.bounds[0].as_vec3(), cooked.bounds[1].as_vec3());
         let mut storeys: Option<(i32, i32)> = None;
         let mut lamps = 0;
         for piece in cooked.pieces(0) {
@@ -387,8 +424,6 @@ fn spawned(
             let Some((near, far)) = piece_world_bounds(&piece, aabb, &pivots) else {
                 continue;
             };
-            low = low.min(near.as_vec3());
-            high = high.max(far.as_vec3());
             let Some(definition) = library.materials.get(&piece.binding.material) else {
                 continue;
             };
@@ -396,9 +431,6 @@ fn spawned(
                 lamps += 1;
                 commands.entity(message.entity).add_child(lamp);
             }
-        }
-        if low.x > high.x {
-            continue;
         }
         let scene = catalog::SCENES[view.scene];
         for mut rig in &mut rigs {

@@ -69,9 +69,14 @@
 //! it, for reviewing a material flat or comparing it with a reference. The
 //! library names the KTX2 files either way, so the PNGs are for people.
 use std::{
+    collections::{BTreeMap, HashMap, hash_map::Entry},
     io::Write,
     num::NonZeroUsize,
     path::{Path, PathBuf},
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -84,12 +89,13 @@ use ashlar::{
 pub use ashlar_impostor::VertexGrade;
 use ashlar_impostor::{BackNormal, ImpostorError, ImpostorPiece, ImpostorRequest, PieceMaterial};
 use ashlar_manifold::ManifoldMesher;
+pub use ashlar_material::export::TextureEncoding;
 use ashlar_material::{
     MaterialGraphLibrary,
     bake::{
         Backend, BakeReport, BakeRequest, Encoded, PlaneFormat, bake_with_report, linear_to_srgb,
     },
-    export::{ExportError, ExportRequest, TextureEncoding, export, maps},
+    export::{ExportError, ExportRequest, export, maps},
     ktx2::{Ktx2Error, Supercompression},
 };
 
@@ -99,6 +105,11 @@ mod cache;
 /// inputs (the grade skipping opaque pieces was revision 2), because the
 /// impostor cache key hashes inputs and not code.
 const IMPOSTOR_RASTER_REVISION: u32 = 2;
+
+/// The stack each cooking thread gets. A cook recurses through the recipe's
+/// geometry tree and the kernel's own calls, and a spawned thread's default
+/// stack is a quarter of the main thread's.
+const COOK_STACK_BYTES: usize = 16 << 20;
 
 /// The file name of the exported material library, inside the materials
 /// directory. The two-part extension is what `ashlar-bevy`'s loader matches.
@@ -171,6 +182,10 @@ pub enum ContentError {
     /// A path to write is absolute or climbs out of the root.
     #[error("{0:?} is not a path under the asset root")]
     OutsideRoot(String),
+    /// Two outputs of [`Content::write_materials_as`] name one directory; the
+    /// directory.
+    #[error("two material outputs are written to {0:?}")]
+    SharedOutput(String),
     /// A review PNG would not encode.
     #[error("encoding {}: {message}", path.display())]
     Png {
@@ -200,21 +215,40 @@ pub struct Content {
     raw_namespaces: Vec<String>,
     review_pngs: bool,
     cooked_buildings: bool,
+    collision_files: bool,
+    jobs: NonZeroUsize,
     cache: Option<cache::Cache>,
+}
+
+/// One copy of the materials [`Content::write_materials_as`] writes: where,
+/// and in which encoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MaterialOutput<'a> {
+    /// The directory under the root, as
+    /// [`write_materials`](Content::write_materials) takes it. Every output
+    /// needs its own.
+    pub directory: &'a str,
+    /// How this copy's maps are stored: as baked, or block-compressed (BC7,
+    /// BC5, BC6H, no height map). Namespaces kept raw by
+    /// [`Content::raw_namespaces`] are raw in every copy.
+    pub encoding: TextureEncoding,
 }
 
 /// What [`Content::write_materials`] wrote.
 #[derive(Debug)]
 pub struct MaterialsWritten {
     /// The library it wrote, naming the files; every `Surface::Graph` of the
-    /// input is a `Surface::Files` here, recording what it was baked from.
+    /// input is a `Surface::Files` here, recording what it was baked from. A
+    /// map whose bytes another set's map in the same slot already has is
+    /// not written: the definition names that map instead.
     pub library: MaterialLibrary,
     /// One report per distinct bake this call ran: the first definition that
     /// asked for it, and the bake's own report.
     pub sets: Vec<(String, BakeReport)>,
     /// The first definition of each set that came from the cache instead.
     pub cached: Vec<String>,
-    /// Bytes written, maps and strand sets and both libraries.
+    /// Bytes written, maps and strand sets and both libraries, less the maps
+    /// one set shares with another.
     pub bytes: usize,
 }
 
@@ -310,8 +344,8 @@ pub struct WorldWritten {
 
 impl Content {
     /// The content step writing under `root`, the directory a game's asset
-    /// server reads. Eight bake threads, each definition's own resolution, and
-    /// zstd-supercompressed maps.
+    /// server reads. Eight bake threads shared by two jobs at a time, each
+    /// definition's own resolution, and zstd-supercompressed maps.
     #[must_use]
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
@@ -323,8 +357,34 @@ impl Content {
             raw_namespaces: Vec::new(),
             review_pngs: false,
             cooked_buildings: true,
+            collision_files: true,
+            jobs: NonZeroUsize::MIN.saturating_add(1),
             cache: None,
         }
+    }
+
+    /// Run up to this many units of work at once: material sets baking on
+    /// the CPU in [`write_materials`](Self::write_materials) and
+    /// [`write_materials_as`](Self::write_materials_as), which then share the
+    /// [`threads`](Self::threads) budget between them, and buildings cooking
+    /// in [`write_buildings`](Self::write_buildings) and [`ship`](Self::ship),
+    /// one thread each. Two by default: a cook of a large scene holds hundreds
+    /// of megabytes, and the budget is the caller's to raise. Never more than
+    /// [`threads`](Self::threads) where that is set. The files are the same
+    /// bytes whatever the count.
+    #[must_use]
+    pub fn jobs(mut self, jobs: NonZeroUsize) -> Self {
+        self.jobs = jobs;
+        self
+    }
+
+    /// Whether every building is written with its `.collision` file beside it
+    /// (`true`, the default). A client that never reads collision, such as a
+    /// viewer in a browser, turns it off; the cache keeps the file either way.
+    #[must_use]
+    pub fn collision_files(mut self, collision_files: bool) -> Self {
+        self.collision_files = collision_files;
+        self
     }
 
     /// Keep every bake and meshing under `directory`, keyed by its inputs, and
@@ -347,7 +407,9 @@ impl Content {
         self
     }
 
-    /// Bake with this many threads; `None` is one per core.
+    /// Bake and cook with this many threads in all, shared by the
+    /// [`jobs`](Self::jobs) running at once, which it also caps; `None` is one
+    /// per core.
     #[must_use]
     pub fn threads(mut self, threads: Option<NonZeroUsize>) -> Self {
         self.threads = threads;
@@ -404,7 +466,9 @@ impl Content {
     /// Bake every `Surface::Graph` definition into maps and strand sets under
     /// `directory`, and write the file-backed library and the graph library
     /// beside them. Definitions that are not baked are written through as
-    /// they are.
+    /// they are. Two sets whose maps in one slot come out the same bytes, as
+    /// an override that changes only a colour does for its normal map, share
+    /// one file.
     ///
     /// # Errors
     ///
@@ -416,7 +480,9 @@ impl Content {
         definitions: &MaterialLibrary,
         directory: &str,
     ) -> Result<MaterialsWritten, ContentError> {
-        self.write_materials_on(graphs, definitions, directory, &bake_with_report)
+        let mut written =
+            self.write_outputs(graphs, definitions, &[(directory, self.encoding)], None)?;
+        Ok(written.remove(0))
     }
 
     /// [`write_materials`](Self::write_materials) on another backend, such as a GPU baker
@@ -432,90 +498,212 @@ impl Content {
         directory: &str,
         backend: Backend<'_>,
     ) -> Result<MaterialsWritten, ContentError> {
+        let mut written = self.write_outputs(
+            graphs,
+            definitions,
+            &[(directory, self.encoding)],
+            Some(backend),
+        )?;
+        Ok(written.remove(0))
+    }
+
+    /// Bake every `Surface::Graph` definition once and write it in each of
+    /// `outputs`, each with its own library and graph library, as
+    /// [`write_materials`](Self::write_materials) writes one. A game that
+    /// ships a block-compressed copy for desktop GPUs beside a raw one for
+    /// adapters without BC pays for one bake.
+    ///
+    /// Each copy is the bytes the same `Content` would write with
+    /// [`block_compressed`](Self::block_compressed) set to that copy's
+    /// encoding; what this setting itself says is ignored here. No outputs
+    /// write nothing and answer an empty list.
+    ///
+    /// Only materials come in copies. An impostor atlas is written once, in
+    /// the encoding [`block_compressed`](Self::block_compressed) sets, so a
+    /// game that ships a raw copy for adapters without BC writes its atlases
+    /// raw as well, or writes them twice from two `Content`s.
+    ///
+    /// # Errors
+    ///
+    /// As [`write_materials`](Self::write_materials), and
+    /// [`ContentError::SharedOutput`] for two outputs in one directory.
+    pub fn write_materials_as(
+        &self,
+        graphs: &MaterialGraphLibrary,
+        definitions: &MaterialLibrary,
+        outputs: &[MaterialOutput<'_>],
+    ) -> Result<Vec<MaterialsWritten>, ContentError> {
+        let outputs: Vec<(&str, TextureEncoding)> = outputs
+            .iter()
+            .map(|output| (output.directory, output.encoding))
+            .collect();
+        for (index, (directory, _)) in outputs.iter().enumerate() {
+            let trimmed = directory.trim_end_matches('/');
+            if outputs[..index]
+                .iter()
+                .any(|(other, _)| other.trim_end_matches('/') == trimmed)
+            {
+                return Err(ContentError::SharedOutput(trimmed.to_owned()));
+            }
+        }
+        if outputs.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.write_outputs(graphs, definitions, &outputs, None)
+    }
+
+    /// Bake each set once and write it to every `(directory, encoding)` of
+    /// `outputs`, which is not empty. On the CPU (`backend` is `None`) up to
+    /// [`jobs`](Self::jobs) sets bake at once, sharing the thread budget; a
+    /// backend a tool supplies bakes one set at a time.
+    fn write_outputs(
+        &self,
+        graphs: &MaterialGraphLibrary,
+        definitions: &MaterialLibrary,
+        outputs: &[(&str, TextureEncoding)],
+        backend: Option<Backend<'_>>,
+    ) -> Result<Vec<MaterialsWritten>, ContentError> {
         let graphs_text = ron_pretty(graphs, GRAPHS_FILE)?;
-        let (mut library, groups) = groups(definitions, self.resolution);
-        let mut bytes = 0;
-        let mut sets = Vec::new();
-        let mut cached = Vec::new();
+        let (passed, groups) = groups(definitions, self.resolution);
+        let mut written: Vec<MaterialsWritten> = outputs
+            .iter()
+            .map(|_| MaterialsWritten {
+                library: passed.clone(),
+                sets: Vec::new(),
+                cached: Vec::new(),
+                bytes: 0,
+            })
+            .collect();
         // One export per set, which is what one export of the whole library
         // does inside: a set is named by its first definition and baked once,
         // so the files are the same bytes either way.
+        let mut plans = Vec::with_capacity(groups.len());
         for group in groups {
-            let key = self
+            let keys = self
                 .cache
                 .as_ref()
-                .map(|_| {
-                    let group_text = ron_pretty(&group, "a cache key")?;
-                    Ok::<_, ContentError>(cache::Key::of(
-                        "materials",
-                        &[
-                            graphs_text.as_bytes(),
-                            group_text.as_bytes(),
-                            directory.as_bytes(),
-                            format!("{:?}", self.resolution).as_bytes(),
-                            format!("{:?}", self.supercompression).as_bytes(),
-                            format!("{:?}", self.encoding).as_bytes(),
-                            format!("{:?}", self.raw_namespaces).as_bytes(),
-                            &[u8::from(self.review_pngs)],
-                        ],
-                    ))
-                })
+                .map(|_| self.material_keys(&graphs_text, &group, outputs))
                 .transpose()?;
-            let hit = key
+            let hits = keys
                 .as_ref()
                 .zip(self.cache.as_ref())
-                .and_then(|(key, cache)| cache.materials(key));
-            let encoding = group
-                .materials
-                .keys()
-                .next()
-                .and_then(|key| key.split_once(':'))
-                .filter(|(namespace, _)| self.raw_namespaces.iter().any(|raw| raw == namespace))
-                .map_or(self.encoding, |_| TextureEncoding::Raw);
-            let (exported, files) = if let Some((entry, data)) = hit {
-                cached.extend(group.materials.keys().next().cloned());
-                (entry.library, entry.files.into_iter().zip(data).collect())
-            } else {
-                let exported = export(&ExportRequest {
-                    graphs,
-                    definitions: &group,
-                    directory,
-                    resolution: self.resolution,
-                    threads: self.threads,
-                    backend,
-                    encoding,
-                })?;
-                let mut files = Vec::new();
-                for set in &exported.sets {
-                    files.extend(set.files(self.supercompression)?);
-                    if self.review_pngs {
-                        for (name, map) in maps(&set.maps) {
-                            let path = format!("{}/{name}.png", set.directory);
-                            let data = png(map, set.maps.resolution).map_err(|message| {
-                                ContentError::Png {
-                                    path: self.root.join(&path),
-                                    message,
-                                }
-                            })?;
-                            files.push((path, data));
-                        }
-                    }
-                    sets.push((set.key.clone(), set.report.clone()));
-                }
-                if let Some((key, cache)) = key.as_ref().zip(self.cache.as_ref()) {
-                    cache.store_materials(key, &exported.library, &files)?;
-                }
-                (exported.library, files)
-            };
-            for (path, data) in &files {
-                bytes += data.len();
-                self.write_file(path, data)?;
-            }
-            library.materials.extend(exported.materials);
+                .and_then(|(keys, cache)| {
+                    keys.iter()
+                        .map(|key| cache.materials(key))
+                        .collect::<Option<Vec<_>>>()
+                });
+            plans.push((group, keys, hits));
         }
+        let misses: Vec<usize> = (0..plans.len())
+            .filter(|&index| plans[index].2.is_none())
+            .collect();
+        // A bake writes its files as soon as it has them and answers only what
+        // the library pass below needs, so no copy's bytes outlive their set.
+        let bake = |index: usize, backend: Backend<'_>, threads: Option<NonZeroUsize>| {
+            let (group, keys, _) = &plans[misses[index]];
+            let copies = self.bake_group(graphs, group, outputs, backend, threads)?;
+            if let Some((keys, cache)) = keys.as_ref().zip(self.cache.as_ref()) {
+                for (key, (library, files, _)) in keys.iter().zip(&copies) {
+                    cache.store_materials(key, library, files)?;
+                }
+            }
+            let mut answered = Vec::with_capacity(copies.len());
+            for (library, files, sets) in copies {
+                let mut summaries = Vec::with_capacity(files.len());
+                for (path, data) in files {
+                    self.write_file(&path, &data)?;
+                    summaries.push((path, FileSummary::of(&data)));
+                }
+                answered.push((library, summaries, sets));
+            }
+            Ok(answered)
+        };
+        let mut baked = if let Some(backend) = backend {
+            (0..misses.len())
+                .map(|index| bake(index, backend, self.threads))
+                .collect::<Result<Vec<_>, ContentError>>()?
+        } else {
+            // The budget split between the bakes running at once, which
+            // changes how rows are divided and never what a bake writes. No
+            // more bakes run at once than the budget has threads.
+            let budget = self
+                .threads
+                .or_else(|| std::thread::available_parallelism().ok())
+                .map_or(1, NonZeroUsize::get);
+            let jobs = self.jobs.get().min(budget).min(misses.len()).max(1);
+            let threads = if jobs > 1 {
+                Some(NonZeroUsize::new(budget / jobs).unwrap_or(NonZeroUsize::MIN))
+            } else {
+                self.threads
+            };
+            self.in_parallel(jobs, misses.len(), |index| {
+                bake(index, &bake_with_report, threads)
+            })?
+        }
+        .into_iter();
+        // Every file each copy wrote in this call, by path.
+        let mut summaries: Vec<BTreeMap<String, FileSummary>> =
+            outputs.iter().map(|_| BTreeMap::new()).collect();
+        for (group, _, hits) in plans {
+            let first = group.materials.keys().next().cloned();
+            if let Some(hits) = hits {
+                for ((hit, copy), summaries) in
+                    hits.into_iter().zip(&mut written).zip(&mut summaries)
+                {
+                    self.replay(copy, summaries, hit, first.clone())?;
+                }
+            } else {
+                let copies = baked.next().expect("one bake per miss");
+                for (((library, files, sets), copy), summaries) in
+                    copies.into_iter().zip(&mut written).zip(&mut summaries)
+                {
+                    for (path, summary) in files {
+                        copy.bytes += summary.length;
+                        summaries.insert(path, summary);
+                    }
+                    copy.library.materials.extend(library.materials);
+                    copy.sets.extend(sets);
+                }
+            }
+        }
+        for ((copy, (directory, _)), summaries) in written.iter_mut().zip(outputs).zip(&summaries) {
+            self.finish_copy(copy, directory, summaries, &graphs_text)?;
+        }
+        Ok(written)
+    }
+
+    /// Write one copy of a set the cache had, and add its definitions to
+    /// `copy`, recording each file in `summaries`.
+    fn replay(
+        &self,
+        copy: &mut MaterialsWritten,
+        summaries: &mut BTreeMap<String, FileSummary>,
+        (entry, data): (cache::MaterialEntry, Vec<Vec<u8>>),
+        first: Option<String>,
+    ) -> Result<(), ContentError> {
+        for (path, data) in entry.files.iter().zip(&data) {
+            copy.bytes += data.len();
+            self.write_file(path, data)?;
+            summaries.insert(path.clone(), FileSummary::of(data));
+        }
+        copy.library.materials.extend(entry.library.materials);
+        copy.cached.extend(first);
+        Ok(())
+    }
+
+    /// The last of one copy: share its identical maps, then write its
+    /// library and graph library under `directory`.
+    fn finish_copy(
+        &self,
+        copy: &mut MaterialsWritten,
+        directory: &str,
+        summaries: &BTreeMap<String, FileSummary>,
+        graphs_text: &str,
+    ) -> Result<(), ContentError> {
+        copy.bytes -= self.share_identical_maps(&mut copy.library, summaries)?;
         let directory = directory.trim_end_matches('/');
-        let library_text = ron_pretty(&library, LIBRARY_FILE)?;
-        bytes += library_text.len() + graphs_text.len();
+        let library_text = ron_pretty(&copy.library, LIBRARY_FILE)?;
+        copy.bytes += library_text.len() + graphs_text.len();
         self.write_file(
             &format!("{directory}/{LIBRARY_FILE}"),
             library_text.as_bytes(),
@@ -523,13 +711,207 @@ impl Content {
         self.write_file(
             &format!("{directory}/{GRAPHS_FILE}"),
             graphs_text.as_bytes(),
-        )?;
-        Ok(MaterialsWritten {
-            library,
-            sets,
-            cached,
-            bytes,
-        })
+        )
+    }
+
+    /// Point every map of `library` whose bytes an earlier map in the same
+    /// slot already has at that earlier map, and remove its file: an override
+    /// that changes only a colour bakes the normal and packed maps of its
+    /// parent again, and one path is one download and one texture.
+    ///
+    /// `written` is every file this call wrote, by path; a map it did not
+    /// write is left alone. Definitions are visited in the library's order and
+    /// slots in a fixed one, so the map that stays is the same on every run.
+    /// Answers the bytes removed.
+    fn share_identical_maps(
+        &self,
+        library: &mut MaterialLibrary,
+        written: &BTreeMap<String, FileSummary>,
+    ) -> Result<usize, ContentError> {
+        let mut kept: HashMap<(usize, blake3::Hash), String> = HashMap::new();
+        let mut dropped: BTreeMap<String, usize> = BTreeMap::new();
+        for definition in library.materials.values_mut() {
+            let Surface::Files {
+                base_color,
+                normal,
+                orm,
+                height,
+                emissive,
+                ..
+            } = &mut definition.surface
+            else {
+                continue;
+            };
+            // A slot is part of the key because the runtime loads each slot
+            // with its own settings, sRGB for colour and linear for the rest.
+            for (slot, path) in [base_color, normal, orm, height, emissive]
+                .into_iter()
+                .enumerate()
+            {
+                let Some(path) = path.as_mut() else {
+                    continue;
+                };
+                let Some(summary) = written.get(path.as_str()) else {
+                    continue;
+                };
+                match kept.entry((slot, summary.hash)) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(path.clone());
+                    }
+                    Entry::Occupied(entry) => {
+                        if entry.get() != path {
+                            let duplicate = std::mem::replace(path, entry.get().clone());
+                            dropped.insert(duplicate, summary.length);
+                        }
+                    }
+                }
+            }
+        }
+        for path in dropped.keys() {
+            let target = self.root.join(path);
+            match std::fs::remove_file(&target) {
+                Ok(()) => {}
+                Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
+                Err(source) => {
+                    return Err(ContentError::Io {
+                        path: target,
+                        source,
+                    });
+                }
+            }
+        }
+        Ok(dropped.values().sum())
+    }
+
+    /// The cache key of each copy of `group`: the graphs, the group's
+    /// definitions, the copy's directory and encoding, and every setting that
+    /// changes what a bake writes. The encoding is the one the copy asked
+    /// for, before a raw namespace overrides it.
+    fn material_keys(
+        &self,
+        graphs_text: &str,
+        group: &MaterialLibrary,
+        outputs: &[(&str, TextureEncoding)],
+    ) -> Result<Vec<cache::Key>, ContentError> {
+        let group_text = ron_pretty(group, "a cache key")?;
+        Ok(outputs
+            .iter()
+            .map(|&(directory, encoding)| {
+                cache::Key::of(
+                    "materials",
+                    &[
+                        graphs_text.as_bytes(),
+                        group_text.as_bytes(),
+                        directory.as_bytes(),
+                        format!("{:?}", self.resolution).as_bytes(),
+                        format!("{:?}", self.supercompression).as_bytes(),
+                        format!("{encoding:?}").as_bytes(),
+                        format!("{:?}", self.raw_namespaces).as_bytes(),
+                        &[u8::from(self.review_pngs)],
+                    ],
+                )
+            })
+            .collect())
+    }
+
+    /// The miss half of [`write_outputs`](Self::write_outputs): bake `group`
+    /// once, raw, on `threads`, and encode each copy from the same maps under
+    /// its own directory. A block-compressed copy drops the height map, as an
+    /// export asked for one directly would, and a group in a raw namespace is
+    /// raw in every copy. Answers each copy's library, files and bake reports.
+    #[expect(
+        clippy::type_complexity,
+        reason = "a private triple, named where it is taken apart"
+    )]
+    fn bake_group(
+        &self,
+        graphs: &MaterialGraphLibrary,
+        group: &MaterialLibrary,
+        outputs: &[(&str, TextureEncoding)],
+        backend: Backend<'_>,
+        threads: Option<NonZeroUsize>,
+    ) -> Result<
+        Vec<(
+            MaterialLibrary,
+            Vec<(String, Vec<u8>)>,
+            Vec<(String, BakeReport)>,
+        )>,
+        ContentError,
+    > {
+        let raw_group = group
+            .materials
+            .keys()
+            .next()
+            .and_then(|key| key.split_once(':'))
+            .is_some_and(|(namespace, _)| self.raw_namespaces.iter().any(|raw| raw == namespace));
+        let first = outputs[0].0.trim_end_matches('/');
+        let mut exported = export(&ExportRequest {
+            graphs,
+            definitions: group,
+            directory: first,
+            resolution: self.resolution,
+            threads,
+            backend,
+            encoding: TextureEncoding::Raw,
+        })?;
+        let mut copies = Vec::with_capacity(outputs.len());
+        for &(directory, encoding) in outputs {
+            let encoding = if raw_group {
+                TextureEncoding::Raw
+            } else {
+                encoding
+            };
+            let directory = directory.trim_end_matches('/');
+            let compressed = encoding == TextureEncoding::BlockCompressed;
+            let mut files = Vec::new();
+            let mut sets = Vec::new();
+            for set in &mut exported.sets {
+                let copy_directory = rebased(&set.directory, first, directory);
+                let raw_directory = std::mem::replace(&mut set.directory, copy_directory);
+                let height = if compressed {
+                    set.maps.height.take()
+                } else {
+                    None
+                };
+                set.encoding = encoding;
+                let set_files = set.files(self.supercompression);
+                let pngs = if self.review_pngs {
+                    maps(&set.maps)
+                        .into_iter()
+                        .map(|(name, map)| {
+                            let path = format!("{}/{name}.png", set.directory);
+                            png(map, set.maps.resolution)
+                                .map(|data| (path.clone(), data))
+                                .map_err(|message| ContentError::Png {
+                                    path: self.root.join(&path),
+                                    message,
+                                })
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                } else {
+                    Ok(Vec::new())
+                };
+                set.encoding = TextureEncoding::Raw;
+                if height.is_some() {
+                    set.maps.height = height;
+                }
+                set.directory = raw_directory;
+                files.extend(set_files?);
+                files.extend(pngs?);
+                sets.push((set.key.clone(), set.report.clone()));
+            }
+            let mut library = exported.library.clone();
+            for (key, definition) in &mut library.materials {
+                let named_set = group
+                    .materials
+                    .get(key)
+                    .and_then(|input| input.strands.as_ref())
+                    .is_some_and(|strands| strands.baked_set.is_some());
+                rebase_definition(definition, first, directory, compressed, named_set);
+            }
+            copies.push((library, files, sets));
+        }
+        Ok(copies)
     }
 
     /// Mesh `building` at every level of `ladder` and write it to `path`,
@@ -569,25 +951,15 @@ impl Content {
                 (data, collision_bytes, triangles, Duration::ZERO, true)
             } else {
                 let started = Instant::now();
-                let mut baked = ashlar_manifold::bake(building, ladder, &mesher)?;
-                let data = if self.cooked_buildings {
-                    baked.cull_abutments();
-                    baked.write_cooked(&mikktspace_tangents)?
-                } else {
-                    baked.write()?
-                };
-                let collision_bytes = CollisionFile::from_baked(&baked)?.write();
-                let triangles = baked.triangles();
+                let baked = ashlar_manifold::bake(building, ladder, &mesher)?;
+                let (data, collision_bytes, triangles) = self.serialise(baked)?;
                 let elapsed = started.elapsed();
                 if let Some((key, cache)) = key.as_ref().zip(self.cache.as_ref()) {
                     cache.store_building(key, &data, &collision_bytes, &triangles)?;
                 }
                 (data, collision_bytes, triangles, elapsed, false)
             };
-        self.write_file(path, &data)?;
-        // Beside the building, so physics reads its proxies without parsing a
-        // render file.
-        self.write_file(&collision_file::path_for(path), &collision_bytes)?;
+        self.write_building_files(path, &data, &collision_bytes)?;
         Ok(BuildingWritten {
             triangles,
             bytes: data.len(),
@@ -596,10 +968,217 @@ impl Content {
         })
     }
 
+    /// [`write_building`](Self::write_building) for every `(path, building)`
+    /// of `buildings`, up to [`jobs`](Self::jobs) at once,
+    /// answered in the order given. A cook depends on nothing but its own
+    /// recipe, so the files are the bytes a serial run writes.
+    ///
+    /// # Errors
+    ///
+    /// [`ContentError::Building`] for the first building in `buildings` that
+    /// failed, naming its path. Once one fails, no further cook starts.
+    pub fn write_buildings(
+        &self,
+        buildings: &[(String, Building)],
+        ladder: &[LodPolicy],
+    ) -> Result<Vec<(String, BuildingWritten)>, ContentError> {
+        // A cook runs on one thread, so the budget caps how many run at once.
+        let jobs = self
+            .jobs
+            .get()
+            .min(self.threads.map_or(usize::MAX, NonZeroUsize::get));
+        let written = self.in_parallel(jobs, buildings.len(), |index| {
+            let (path, building) = &buildings[index];
+            self.write_building(path, building, ladder)
+                .map_err(|error| ContentError::Building {
+                    path: path.clone(),
+                    source: Box::new(error),
+                })
+        })?;
+        Ok(buildings
+            .iter()
+            .map(|(path, _)| path.clone())
+            .zip(written)
+            .collect())
+    }
+
+    /// Bake `building` over `ladder`, add `props` to every level at the prop
+    /// level drawn where that level starts (see
+    /// [`BakedBuilding::with_props`](ashlar::BakedBuilding::with_props)), and
+    /// write it to `path` as [`write_building`](Self::write_building) does.
+    ///
+    /// This is the diorama's writer when it has levels: a scene of buildings
+    /// and trees seen from far away draws far trees, where
+    /// [`write_meshed_building`](Self::write_meshed_building) writes one level
+    /// with every prop at the level its caller chose. Cached by the recipe,
+    /// the ladder and each placed prop's own bytes, pose and scale.
+    ///
+    /// # Errors
+    ///
+    /// The first element that does not mesh, a prop that does not validate
+    /// ([`ContentError::Binding`]), or a file that does not write.
+    pub fn write_building_with_props(
+        &self,
+        path: &str,
+        building: &Building,
+        ladder: &[LodPolicy],
+        props: &[(Prop, ashlar::Pose, f64)],
+    ) -> Result<BuildingWritten, ContentError> {
+        let mesher = ManifoldMesher::default();
+        let key = self
+            .cache
+            .as_ref()
+            .map(|_| {
+                let mut placed = Vec::new();
+                for (prop, pose, scale) in props {
+                    let bytes = prop.write()?;
+                    placed.extend((bytes.len() as u64).to_le_bytes());
+                    placed.extend(bytes);
+                    placed.extend(ron_pretty(pose, "a cache key")?.into_bytes());
+                    placed.extend(scale.to_le_bytes());
+                }
+                Ok::<_, ContentError>(cache::Key::of(
+                    "building-with-props",
+                    &[
+                        ron_pretty(building.recipe(), "a cache key")?.as_bytes(),
+                        ron_pretty(&ladder, "a cache key")?.as_bytes(),
+                        format!("{mesher:?}").as_bytes(),
+                        &[u8::from(self.cooked_buildings)],
+                        &placed,
+                    ],
+                ))
+            })
+            .transpose()?;
+        let hit = key
+            .as_ref()
+            .zip(self.cache.as_ref())
+            .and_then(|(key, cache)| cache.building(key));
+        let (data, collision_bytes, triangles, elapsed, cached) =
+            if let Some((data, collision_bytes, triangles)) = hit {
+                (data, collision_bytes, triangles, Duration::ZERO, true)
+            } else {
+                let started = Instant::now();
+                let baked = ashlar_manifold::bake(building, ladder, &mesher)?.with_props(props)?;
+                let (data, collision_bytes, triangles) = self.serialise(baked)?;
+                let elapsed = started.elapsed();
+                if let Some((key, cache)) = key.as_ref().zip(self.cache.as_ref()) {
+                    cache.store_building(key, &data, &collision_bytes, &triangles)?;
+                }
+                (data, collision_bytes, triangles, elapsed, false)
+            };
+        self.write_building_files(path, &data, &collision_bytes)?;
+        Ok(BuildingWritten {
+            triangles,
+            bytes: data.len(),
+            elapsed,
+            cached,
+        })
+    }
+
+    /// A baked building's file, cooked or not as this step writes them, its
+    /// collision file and its triangles per level.
+    fn serialise(
+        &self,
+        mut baked: ashlar::BakedBuilding,
+    ) -> Result<(Vec<u8>, Vec<u8>, Vec<usize>), ContentError> {
+        let data = if self.cooked_buildings {
+            baked.cull_abutments();
+            baked.write_cooked(&mikktspace_tangents)?
+        } else {
+            baked.write()?
+        };
+        let collision_bytes = CollisionFile::from_baked(&baked)?.write();
+        Ok((data, collision_bytes, baked.triangles()))
+    }
+
+    /// Write a building's file to `path` and, unless
+    /// [`collision_files`](Self::collision_files) is off, its collision file
+    /// beside it, so physics reads its proxies without parsing a render file.
+    fn write_building_files(
+        &self,
+        path: &str,
+        data: &[u8],
+        collision: &[u8],
+    ) -> Result<(), ContentError> {
+        self.write_file(path, data)?;
+        if self.collision_files {
+            self.write_file(&collision_file::path_for(path), collision)?;
+        }
+        Ok(())
+    }
+
+    /// `work` for every index below `count`, on up to `workers` threads that
+    /// each take the next index as they finish one, answered in index order.
+    /// The first error by index wins, and no index starts once one has
+    /// failed.
+    fn in_parallel<T: Send>(
+        &self,
+        workers: usize,
+        count: usize,
+        work: impl Fn(usize) -> Result<T, ContentError> + Sync,
+    ) -> Result<Vec<T>, ContentError> {
+        let workers = workers.min(count);
+        if workers <= 1 {
+            return (0..count).map(work).collect();
+        }
+        let next = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+        let slots: Vec<Mutex<Option<Result<T, ContentError>>>> =
+            (0..count).map(|_| Mutex::new(None)).collect();
+        std::thread::scope(|scope| {
+            for worker in 0..workers {
+                let run = || {
+                    while !failed.load(Ordering::Relaxed) {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        if index >= count {
+                            break;
+                        }
+                        let result = work(index);
+                        if result.is_err() {
+                            failed.store(true, Ordering::Relaxed);
+                        }
+                        *slots[index].lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
+                    }
+                };
+                let spawned = std::thread::Builder::new()
+                    .name(format!("ashlar-cook-{worker}"))
+                    .stack_size(COOK_STACK_BYTES)
+                    .spawn_scoped(scope, run);
+                if let Err(source) = spawned {
+                    // The workers already running stop after their current
+                    // index instead of finishing work that is then dropped.
+                    failed.store(true, Ordering::Relaxed);
+                    return Err(ContentError::Io {
+                        path: self.root.clone(),
+                        source,
+                    });
+                }
+            }
+            Ok::<_, ContentError>(())
+        })?;
+        let mut answers = Vec::with_capacity(count);
+        for slot in slots {
+            match slot.into_inner().unwrap_or_else(PoisonError::into_inner) {
+                Some(Ok(answer)) => answers.push(answer),
+                Some(Err(error)) => return Err(error),
+                // Not started because an earlier-started index failed; that
+                // error is further on.
+                None => {}
+            }
+        }
+        Ok(answers)
+    }
+
     /// Write an already-meshed [`ashlar::MeshedBuilding`] (such as a diorama
     /// combining solid CSG buildings with [`ashlar::MeshedBuilding::with_props`]
     /// terrain and botanical props) to `path`, relative to the root, along with
     /// its sibling `.collision` file.
+    ///
+    /// The file has one level, which draws at every distance, with each prop
+    /// at whatever level the caller placed it. A scene meant to be seen from
+    /// far away is written through
+    /// [`write_building_with_props`](Self::write_building_with_props), which
+    /// bakes a ladder and gives each level the props of its own distance.
     ///
     /// # Errors
     ///
@@ -611,18 +1190,10 @@ impl Content {
         meshed: &ashlar::MeshedBuilding,
     ) -> Result<BuildingWritten, ContentError> {
         let started = Instant::now();
-        let mut baked = ashlar::BakedBuilding::from_meshed(meshed.clone());
-        let data = if self.cooked_buildings {
-            baked.cull_abutments();
-            baked.write_cooked(&mikktspace_tangents)?
-        } else {
-            baked.write()?
-        };
-        let collision_bytes = CollisionFile::from_baked(&baked)?.write();
-        let triangles = baked.triangles();
+        let baked = ashlar::BakedBuilding::from_meshed(meshed.clone());
+        let (data, collision_bytes, triangles) = self.serialise(baked)?;
         let elapsed = started.elapsed();
-        self.write_file(path, &data)?;
-        self.write_file(&collision_file::path_for(path), &collision_bytes)?;
+        self.write_building_files(path, &data, &collision_bytes)?;
         Ok(BuildingWritten {
             triangles,
             bytes: data.len(),
@@ -1027,7 +1598,7 @@ impl Content {
     /// The whole content step for a set of buildings: resolve their
     /// per-instance overrides ([`flatten_overrides`]), bake and write the
     /// materials under `directory`, and bake and write each building to its
-    /// path.
+    /// path, [`jobs`](Self::jobs) at a time.
     ///
     /// # Errors
     ///
@@ -1056,13 +1627,12 @@ impl Content {
             flattened.append(&mut one);
         }
         let materials = self.write_materials(graphs, &library, directory)?;
-        let mut written = Vec::with_capacity(buildings.len());
-        for ((path, _), building) in buildings.iter().zip(&flattened) {
-            let building = self
-                .write_building(path, building, ladder)
-                .map_err(|error| in_building(path, error))?;
-            written.push((path.clone(), building));
-        }
+        let flattened: Vec<(String, Building)> = buildings
+            .iter()
+            .map(|(path, _)| path.clone())
+            .zip(flattened)
+            .collect();
+        let written = self.write_buildings(&flattened, ladder)?;
         Ok(Shipped {
             materials,
             buildings: written,
@@ -1109,6 +1679,23 @@ impl Content {
     }
 }
 
+/// What [`Content::write_outputs`] keeps of a file it wrote: its length and a
+/// hash of its bytes, which is what finding two identical maps takes.
+#[derive(Clone, Copy)]
+struct FileSummary {
+    length: usize,
+    hash: blake3::Hash,
+}
+
+impl FileSummary {
+    fn of(data: &[u8]) -> Self {
+        Self {
+            length: data.len(),
+            hash: blake3::hash(data),
+        }
+    }
+}
+
 /// Why [`Content::bake_impostor`] stopped: a material it cannot sample, which
 /// the caller names the prop in, or anything else the step can fail with.
 enum Picture {
@@ -1135,6 +1722,59 @@ fn srgb_to_linear(value: f32) -> f32 {
         value / 12.92
     } else {
         ((value + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// `path` under `to` where it was under `from`; a path not under `from` is
+/// left as it is.
+fn rebased(path: &str, from: &str, to: &str) -> String {
+    if from == to {
+        return path.to_owned();
+    }
+    path.strip_prefix(from)
+        .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+        .map_or_else(|| path.to_owned(), |rest| format!("{to}{rest}"))
+}
+
+/// A definition [`export`] wrote under `from`, naming its files under `to`
+/// instead, and naming no height map when the copy is block-compressed. A
+/// strand set the input already named (`named_set`) is the caller's file,
+/// which no copy writes, so its path stays as it was.
+fn rebase_definition(
+    definition: &mut MaterialDefinition,
+    from: &str,
+    to: &str,
+    compressed: bool,
+    named_set: bool,
+) {
+    if let Surface::Files {
+        base_color,
+        normal,
+        orm,
+        height,
+        emissive,
+        ..
+    } = &mut definition.surface
+    {
+        if compressed {
+            *height = None;
+        }
+        for path in [base_color, normal, orm, height, emissive]
+            .into_iter()
+            .flatten()
+        {
+            *path = rebased(path, from, to);
+        }
+    }
+    if named_set {
+        return;
+    }
+    if let Some(set) = definition
+        .strands
+        .as_mut()
+        .and_then(|settings| settings.baked_set.as_mut())
+    {
+        *set = rebased(set, from, to);
     }
 }
 

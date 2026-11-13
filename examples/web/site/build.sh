@@ -23,9 +23,11 @@ site="$root/target/site"
 step() { printf '\n== %s\n' "$*"; }
 
 step "content: the demo's scenes and materials, into $stage/assets"
+# A deploy bakes and cooks everything again rather than replaying a cache,
+# on as many threads as cargo builds on. `just web-content` is the cached run.
 cargo build -j "$jobs" --release -p ashlar-web --features content --example content
 rm -rf "$stage/assets"
-"$root/target/release/examples/content" "$stage/assets"
+"$root/target/release/examples/content" "$stage/assets" --threads "$jobs" --no-cache
 
 step "app: the demo compiled to WebAssembly by trunk, into $stage/dist"
 # The cargo profile is `web-release`, which index.html names and

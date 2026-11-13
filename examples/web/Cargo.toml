@@ -13,7 +13,8 @@ publish = false
 # app itself compiles without it, and `trunk` builds the app alone.
 [features]
 default = []
-content = ["dep:ashlar-showcase", "dep:ashlar-content", "dep:anyhow", "dep:ron"]
+# `ashlar-content/bc` writes the block-compressed copy of the maps.
+content = ["dep:ashlar-showcase", "dep:ashlar-content", "ashlar-content/bc", "dep:anyhow", "dep:ron"]
 
 [dependencies]
 # The game path, plus `runtime-bake` for the one thing a game does not do: the

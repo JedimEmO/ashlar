@@ -53,9 +53,14 @@ pub(crate) fn plugin(
             .init_resource::<BakeCache>()
             .add_systems(
                 Startup,
-                move |mut commands: Commands, server: Res<AssetServer>| {
+                move |mut commands: Commands,
+                      server: Res<AssetServer>,
+                      support: Option<Res<bevy::image::CompressedImageFormatSupport>>,
+                      maps: Option<Res<crate::Maps>>| {
+                    let maps = maps.map_or(crate::Maps::Auto, |maps| *maps);
+                    let block_compressed = maps.block_compressed(support.as_deref());
                     commands.insert_resource(Gallery {
-                        library: server.load(catalog::GALLERY_LIBRARY),
+                        library: server.load(catalog::gallery_library(block_compressed)),
                         keys: Vec::new(),
                         selected: selected.clone(),
                         shown: None,
@@ -69,7 +74,15 @@ pub(crate) fn plugin(
             .add_systems(Startup, stage)
             .add_systems(
                 Update,
-                (list, select, rebake, show_mode, frame_mode).chain(),
+                (
+                    fall_back_to_raw_maps,
+                    list,
+                    select,
+                    rebake,
+                    show_mode,
+                    frame_mode,
+                )
+                    .chain(),
             );
     }
 }
@@ -217,6 +230,29 @@ fn stage(
 /// The handle every specimen wears.
 #[derive(Resource)]
 struct StageMaterial(Handle<AntiTilingMaterial>);
+
+/// Load the raw gallery library when the block-compressed copy chosen by the
+/// adapter is not there; see the scene half's fallback.
+fn fall_back_to_raw_maps(
+    server: Res<AssetServer>,
+    maps: Option<Res<crate::Maps>>,
+    mut gallery: ResMut<Gallery>,
+) {
+    if maps.is_some_and(|maps| *maps != crate::Maps::Auto)
+        || !server.load_state(&gallery.library).is_failed()
+    {
+        return;
+    }
+    let Some(raw) = gallery
+        .library
+        .path()
+        .and_then(|path| catalog::raw_library(&path.path().to_string_lossy()))
+    else {
+        return;
+    };
+    warn!("the block-compressed gallery maps did not load; loading {raw}");
+    gallery.library = server.load(raw);
+}
 
 /// Fill the key list once the gallery library has loaded.
 fn list(mut gallery: ResMut<Gallery>, libraries: Res<Assets<MaterialLibraryAsset>>) {
