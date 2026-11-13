@@ -19,6 +19,12 @@ the same way (see the crate docs in `src/lib.rs`).
 - `src/viewer.rs` — the window: camera rig, lighting (`--night`), wireframe,
   storey cut, screenshots.
 - `src/references.rs` — the headless gallery and its `manifest.tsv`.
+- `src/studio.rs` — the gallery's daylight studio: a 14 000 lux sun, a sky
+  cubemap of 3 200 lux that also lights the shadows and is drawn as the
+  backdrop, a 0.15-albedo grey ground that goes into the horizon haze
+  before its edge, sun shadows that reach the far side of the model however
+  far off the camera is, EV100 10.6 and Khronos PBR Neutral on an HDR
+  camera. `--night` keeps the night rig.
 - `src/panel.rs` and `src/reload.rs` — the parameter panel, and reloading a
   graph library RON file when it changes on disk.
 - `src/walk.rs` — the first-person walk mode (`--walk`, or `G`), colliding

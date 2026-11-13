@@ -51,10 +51,16 @@ pub struct Options {
     /// close capture of a pile reads as a pale floor whatever the pile does.
     /// The studio the material swatches are rendered under uses 150, and a
     /// capture meant to be compared with one of those should say so.
+    ///
+    /// By day the gallery's sky is the fill, at 3 200 lux for the rig's 350,
+    /// and this scales it in that ratio. The swatch studio's camera is not the
+    /// gallery's (ACES at EV100 9.7 against Khronos PBR Neutral at 10.6), so
+    /// the same numbers give the same light ratio, not the same picture.
     #[arg(long, requires = "references")]
     pub reference_ambient: Option<f32>,
     /// Light the gallery's key at this many lux instead of the building rig's
-    /// 14 000. The fill follows in the same ratio.
+    /// 14 000. By night the fill follows in the same ratio; by day the sky
+    /// fill is `--reference-ambient`'s.
     ///
     /// The other half of the same argument `--reference-ambient` makes. A
     /// building is lit to read across a facade; a material at arm's length is

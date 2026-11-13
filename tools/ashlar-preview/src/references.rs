@@ -121,6 +121,8 @@ struct Batch {
     /// When the scene being captured finished its setup: what [`SCENE_BUDGET`]
     /// runs from.
     scene_started: Instant,
+    /// The daylight studio each scene is dressed in, or `None` by night.
+    studio: Option<crate::studio::Studio>,
 }
 
 pub(crate) fn run(catalog: &Catalog, options: &Options) -> Result<()> {
@@ -136,10 +138,17 @@ pub(crate) fn run(catalog: &Catalog, options: &Options) -> Result<()> {
         options.reference_key,
         options.reference_ambient,
     );
+    let studio = crate::studio::Studio::for_rig(&rig);
     let mut app = App::new();
     app.insert_resource(ClearColor(rig.sky))
         .insert_resource(GlobalAmbientLight {
-            brightness: rig.ambient * 0.2,
+            // By day the studio's sky is the ambient, and a constant on top
+            // of it would light the inside of every reveal it occludes.
+            brightness: if studio.is_some() {
+                0.0
+            } else {
+                rig.ambient * 0.2
+            },
             ..default()
         })
         .insert_resource(crate::viewer::EnvironmentIntensity(rig.ambient * 5.0))
@@ -212,6 +221,7 @@ pub(crate) fn run(catalog: &Catalog, options: &Options) -> Result<()> {
         pending: false,
         advance: true,
         scene_started: Instant::now(),
+        studio,
     });
     ensure!(
         matches!(app.run(), AppExit::Success),
@@ -317,6 +327,11 @@ fn next_scene(world: &mut World) -> Result<bool> {
     world
         .run_system_once(crate::viewer::setup_night_lights)
         .map_err(|e| anyhow::anyhow!("lighting reference lamps: {e:?}"))?;
+    let batch = world.resource::<Batch>();
+    if let Some(studio) = batch.studio {
+        let distance = batch.distance;
+        crate::studio::dress(world, studio, distance);
+    }
     // The strands last, as the interactive viewer runs them: they are spawned
     // off the same elements `setup` just spawned, and a capture of a lawn with
     // no blades in it is the picture this phase exists to replace.
@@ -510,7 +525,7 @@ fn write_gallery(
     override_distance: Option<f32>,
 ) -> Result<()> {
     let mut html = String::from(
-        "<!doctype html><meta charset='utf-8'><title>Building references</title><style>body{background:#151a21;color:#ddd;font:16px system-ui;margin:32px}section{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}img{width:100%}figure{margin:0}h2{margin-top:40px}a{color:inherit}</style><h1>Building references</h1><p>Fixed studio, 800×600, MSAA 4×. Front / rear / elevated. For visual inspection; there is no pixel baseline. Click any image for full resolution.</p>",
+        "<!doctype html><meta charset='utf-8'><title>Building references</title><style>body{background:#151a21;color:#ddd;font:16px system-ui;margin:32px}section{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}img{width:100%}figure{margin:0}h2{margin-top:40px}a{color:inherit}</style><h1>Building references</h1><p>Fixed studio, 800×600, FXAA. By day: a sun, the sky that lights the model drawn as its backdrop, and a mid-grey ground, through an HDR camera (the preview's studio.rs). Front / rear / elevated. For visual inspection; there is no pixel baseline. Click any image for full resolution.</p>",
     );
     let mut manifest = String::from(
         "scene\tview\twidth\theight\tyaw\tpitch\tdistance\tinstances\tunique_triangles\n",

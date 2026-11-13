@@ -24,6 +24,7 @@ mod options;
 mod panel;
 mod references;
 mod reload;
+mod studio;
 mod viewer;
 mod walk;
 

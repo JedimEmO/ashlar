@@ -27,6 +27,19 @@ use crate::{
 #[derive(Component)]
 pub(crate) struct PreviewObject;
 
+/// What a light or a plane [`setup`] spawns is for, so the gallery's studio
+/// can find its sun, its fill and its ground again and dress them by day
+/// without [`setup`] knowing there is a studio. See `crate::studio`.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RigRole {
+    /// The key: the sun by day, the moon by night. The one that casts shadows.
+    Key,
+    /// The shadowless directional fill opposite the key.
+    Fill,
+    /// The plane the model stands on.
+    Ground,
+}
+
 /// Offscreen image target used when `--screenshot` runs headlessly.
 #[derive(Resource, Clone)]
 pub(crate) struct ScreenshotTarget(pub(crate) Handle<Image>);
@@ -1066,6 +1079,9 @@ pub(crate) const NIGHT_AMBIENT: f32 = 30.0;
 /// The sky by night: blue-black, not black, so a roofline reads against it.
 pub(crate) const NIGHT_SKY: Color = Color::srgb(0.012, 0.016, 0.03);
 
+/// The ambient by day, in the units `--ambient` and `--reference-ambient` take.
+pub(crate) const DAY_AMBIENT: f32 = 350.0;
+
 /// The sky by day.
 pub(crate) const DAY_SKY: Color = Color::srgb(0.075, 0.09, 0.115);
 
@@ -1110,7 +1126,7 @@ impl Rig {
         let (default_key, default_ambient, sky) = if night {
             (NIGHT_KEY, NIGHT_AMBIENT, NIGHT_SKY)
         } else {
-            (KeyLight::default().0, 350.0, DAY_SKY)
+            (KeyLight::default().0, DAY_AMBIENT, DAY_SKY)
         };
         Self {
             key: KeyLight(key.unwrap_or(default_key)),
@@ -1302,6 +1318,8 @@ pub(crate) fn setup(
         .spawn((
             PreviewObject,
             Camera3d::default(),
+            // A stained pane reads the frame behind it; without HDR Bevy divides by zero there.
+            bevy::camera::Hdr,
             bevy::core_pipeline::prepass::DepthPrepass,
             bevy::core_pipeline::tonemapping::Tonemapping::AcesFitted,
             Msaa::Off,
@@ -1345,6 +1363,7 @@ pub(crate) fn setup(
         let extent = diagonal * 3.0;
         commands.spawn((
             PreviewObject,
+            RigRole::Ground,
             Mesh3d(meshes.add(Plane3d::default().mesh().size(extent, extent))),
             MeshMaterial3d(materials.add(StandardMaterial {
                 // By night the ground the model stands on is asphalt-dark, or a
@@ -1363,6 +1382,7 @@ pub(crate) fn setup(
     }
     let mut key_entity = commands.spawn((
         PreviewObject,
+        RigRole::Key,
         DirectionalLight {
             illuminance: key_light.0,
             // Moonlight is sunlight, but the eye reads it cold.
@@ -1391,6 +1411,7 @@ pub(crate) fn setup(
     let fill_ratio = if night { NIGHT_FILL } else { 2500.0 / 14000.0 };
     let mut fill_entity = commands.spawn((
         PreviewObject,
+        RigRole::Fill,
         DirectionalLight {
             // The fill follows the key rather than standing still, so lowering
             // one does not quietly change the ratio between them.
