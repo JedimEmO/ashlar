@@ -5,13 +5,17 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use ashlar::{Building, GeometryMesher, MaterialLibrary, MeshedBuilding};
+use ashlar::{Building, GeometryMesher, MaterialLibrary, MeshedBuilding, glam::DVec3};
 use ashlar_bevy as materials;
 use ashlar_material::MaterialGraphLibrary;
+
+/// The function a scene seen from a set of eyes is built by.
+type SeenFrom = dyn Fn(&[DVec3]) -> Result<MeshedBuilding> + Send + Sync;
 
 enum SceneGeometry {
     Recipe(Box<dyn Fn() -> Result<Building> + Send + Sync>),
     Meshed(Box<dyn Fn() -> Result<MeshedBuilding> + Send + Sync>),
+    SeenFrom(Box<SeenFrom>),
 }
 
 /// Where a scene's material or graph library comes from.
@@ -70,6 +74,52 @@ impl Scene {
             graphs: None,
             geometry: SceneGeometry::Meshed(Box::new(build)),
         }
+    }
+
+    /// A scene whose meshes depend on where the camera stands, such as
+    /// props that draw a coarser level the farther they are from the eye.
+    ///
+    /// `build` is given the eyes the scene will be seen from, in the scene's
+    /// own coordinates, and should give each prop the level its nearest eye
+    /// calls for: the finest any of those views needs, so no view draws a
+    /// prop coarser than its own distance asks. No eyes asks for the nearest
+    /// levels. The gallery builds the scene once without eyes to frame it,
+    /// then once from the eyes of all its views; the viewer builds it from its
+    /// camera only for `--screenshot`, where the camera does not move, and at
+    /// the nearest levels otherwise.
+    ///
+    /// ```
+    /// use ashlar::glam::DVec3;
+    /// use ashlar_preview::Scene;
+    /// # fn props() -> Vec<(ashlar::prop::Prop, ashlar::Pose, f64)> { unimplemented!() }
+    /// let scene = Scene::seen_from("grove", |eyes: &[DVec3]| {
+    ///     let placed = props();
+    ///     let meshed = ashlar::MeshedBuilding::from_props("grove", &placed[..1])?;
+    ///     Ok(match eyes.first() {
+    ///         Some(&eye) => meshed.with_props_seen_from(&placed[1..], eye)?,
+    ///         None => meshed.with_props(&placed[1..])?,
+    ///     })
+    /// });
+    /// assert!(scene.depends_on_eye());
+    /// ```
+    pub fn seen_from<F>(name: impl Into<String>, build: F) -> Self
+    where
+        F: Fn(&[DVec3]) -> Result<MeshedBuilding> + Send + Sync + 'static,
+    {
+        let name = name.into();
+        Self {
+            display: name.clone(),
+            name,
+            library: None,
+            graphs: None,
+            geometry: SceneGeometry::SeenFrom(Box::new(build)),
+        }
+    }
+
+    /// Whether the scene's meshes depend on the eye (a [`Scene::seen_from`]
+    /// scene), so a camera that moves needs it built again.
+    pub fn depends_on_eye(&self) -> bool {
+        matches!(self.geometry, SceneGeometry::SeenFrom(_))
     }
 
     /// Override the human-readable heading shown in the gallery.
@@ -202,6 +252,7 @@ impl Scene {
         match &self.geometry {
             SceneGeometry::Recipe(build) => build(),
             SceneGeometry::Meshed(build) => Ok(build()?.building),
+            SceneGeometry::SeenFrom(build) => Ok(build(&[])?.building),
         }
     }
 
@@ -212,12 +263,29 @@ impl Scene {
     ///
     /// Propagates any recipe, prop or CSG meshing error.
     pub fn build_meshed(&self, mesher: &impl GeometryMesher) -> Result<MeshedBuilding> {
+        self.build_meshed_seen_from(mesher, &[])
+    }
+
+    /// Produce the scene's [`MeshedBuilding`] as seen from `eyes`, in the
+    /// scene's own coordinates, each prop at the level its nearest eye calls
+    /// for. Only a [`Scene::seen_from`] scene uses the eyes; every other scene
+    /// is the same from anywhere, and no eyes is [`Scene::build_meshed`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates any recipe, prop or CSG meshing error.
+    pub fn build_meshed_seen_from(
+        &self,
+        mesher: &impl GeometryMesher,
+        eyes: &[DVec3],
+    ) -> Result<MeshedBuilding> {
         match &self.geometry {
             SceneGeometry::Recipe(build) => {
                 let building = build()?;
                 Ok(ashlar_manifold::mesh_building(&building, mesher)?)
             }
             SceneGeometry::Meshed(build) => build(),
+            SceneGeometry::SeenFrom(build) => build(eyes),
         }
     }
 }
@@ -312,5 +380,47 @@ impl Catalog {
         self.default_scene
             .as_deref()
             .or_else(|| self.scenes.first().map(Scene::name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use ashlar_manifold::ManifoldMesher;
+
+    use super::*;
+
+    #[test]
+    fn a_seen_from_scene_is_built_from_the_eyes_it_is_given_and_from_none() {
+        let asked: Arc<Mutex<Vec<Vec<DVec3>>>> = Arc::default();
+        let record = Arc::clone(&asked);
+        let scene = Scene::seen_from("seen", move |eyes: &[DVec3]| {
+            record.lock().expect("lock").push(eyes.to_vec());
+            Ok(ashlar_manifold::mesh_building(
+                &crate::tests::cube("test:seen")?,
+                &ManifoldMesher::default(),
+            )?)
+        });
+        assert!(scene.depends_on_eye());
+        let eyes = [DVec3::new(0.0, 2.0, -15.0), DVec3::new(9.0, 2.0, 12.0)];
+        scene
+            .build_meshed_seen_from(&ManifoldMesher::default(), &eyes)
+            .expect("seen from two eyes");
+        scene
+            .build_meshed(&ManifoldMesher::default())
+            .expect("seen from none");
+        scene.build().expect("the building alone");
+        assert_eq!(
+            *asked.lock().expect("lock"),
+            [eyes.to_vec(), Vec::new(), Vec::new()]
+        );
+
+        let plain = Scene::new("plain", || crate::tests::cube("test:plain"));
+        assert!(!plain.depends_on_eye());
+        let seen = plain
+            .build_meshed_seen_from(&ManifoldMesher::default(), &eyes)
+            .expect("a recipe scene ignores the eyes");
+        assert_eq!(seen.parts.len(), 1);
     }
 }

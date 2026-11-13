@@ -350,7 +350,7 @@ pub(crate) fn run(catalog: &Catalog, options: Options) -> Result<()> {
     let source = GraphSource::new(graph_source, options.graphs_out.clone());
     let asset_root = options.asset_root.to_string_lossy().into_owned();
     let (yaw, pitch, clay) = (options.yaw, options.pitch, options.clay);
-    let meshed = match pre_meshed {
+    let mut meshed = match pre_meshed {
         Some(m) => m,
         None => mesh_building(&building, &ManifoldMesher::default())?,
     };
@@ -366,12 +366,26 @@ pub(crate) fn run(catalog: &Catalog, options: Options) -> Result<()> {
         || center.target(),
         |focus| (bevy::math::DVec3::from_array(focus.0) - center.origin).as_vec3(),
     );
+    // A screenshot's camera does not move, so a scene whose props take their
+    // level from the eye is built again from it, framed as it was without
+    // one. A window keeps the nearest levels: its camera can orbit, zoom or
+    // walk up to any prop, and nothing rebuilds the scene when it does.
+    if let Some(scene) = scene
+        && scene.depends_on_eye()
+        && options.recipe.is_none()
+        && options.screenshot.is_some()
+        && !options.walk
+    {
+        let rotation = Quat::from_rotation_y(yaw) * Quat::from_rotation_x(pitch);
+        let eye = (target + rotation * Vec3::NEG_Z * distance).as_dvec3() + center.origin;
+        meshed = scene.build_meshed_seen_from(&ManifoldMesher::default(), &[eye])?;
+    }
     let triangles = unique_triangles(&meshed);
     println!(
         "{}: {} shared parts, {} instances, {triangles} unique triangles",
-        building.recipe().id,
+        meshed.building.recipe().id,
         meshed.parts.len(),
-        building.recipe().instances.len()
+        meshed.building.recipe().instances.len()
     );
     let headless_screenshot = options.screenshot.is_some();
     let wind_override = options.wind;
@@ -667,7 +681,7 @@ pub(crate) fn bounds(preview: &MeshedBuilding) -> Result<(bevy::math::DVec3, bev
 /// The unique triangles a meshed building draws: the shared element meshes plus
 /// the merged group batches, which a walk over `parts` alone would miss. A
 /// batch is welded, so only `triangle_count` knows its faces.
-fn unique_triangles(meshed: &MeshedBuilding) -> usize {
+pub(crate) fn unique_triangles(meshed: &MeshedBuilding) -> usize {
     meshed
         .parts
         .values()

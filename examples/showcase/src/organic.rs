@@ -16,10 +16,13 @@ fn offset_pose(mut pose: Pose, offset: [f64; 3]) -> Pose {
 /// Geological outcrop study: a stratified cliff escarpment flanked by Voronoi-faceted
 /// granite boulders, angular talus blocks and mountain shrubs rooted into a rocky shelf.
 ///
+/// The cliff, boulders, talus and shrubs, placed as `(Prop, Pose, scale)`: what [`outcrop`] composes,
+/// for a caller that picks each prop's level itself.
+///
 /// # Errors
 ///
 /// Propagates any [`ValidationError`] from terrain, rock, shrub or assembly validation.
-pub fn outcrop() -> Result<MeshedBuilding, ValidationError> {
+pub fn outcrop_props() -> Result<Vec<(Prop, Pose, f64)>, ValidationError> {
     let mut plinth_spec = TerrainSpec::alpine("showcase:outcrop-plinth", 19);
     plinth_spec.size_xz = [18.0, 18.0];
     plinth_spec.grid_resolution = [41, 41];
@@ -94,16 +97,28 @@ pub fn outcrop() -> Result<MeshedBuilding, ValidationError> {
             0.85,
         ),
     ];
-    MeshedBuilding::from_props("showcase:outcrop", &placed)
+    Ok(placed)
+}
+
+/// [`outcrop_props`] composed into one scene, every prop at its nearest level.
+///
+/// # Errors
+///
+/// As [`outcrop_props`].
+pub fn outcrop() -> Result<MeshedBuilding, ValidationError> {
+    MeshedBuilding::from_props("showcase:outcrop", &outcrop_props()?)
 }
 
 /// Botanical grove study: broadleaf oaks, alpine pines, multi-stem shrubs and
 /// mossy field boulders on a gentle meadow knoll.
 ///
+/// The knoll, trees, shrubs and boulders, placed as `(Prop, Pose, scale)`: what [`grove`] composes,
+/// for a caller that picks each prop's level itself.
+///
 /// # Errors
 ///
 /// Propagates any [`ValidationError`] from terrain, tree, rock or assembly validation.
-pub fn grove() -> Result<MeshedBuilding, ValidationError> {
+pub fn grove_props() -> Result<Vec<(Prop, Pose, f64)>, ValidationError> {
     let mut knoll_spec = TerrainSpec::alpine("showcase:grove-knoll", 31);
     knoll_spec.size_xz = [26.0, 26.0];
     knoll_spec.grid_resolution = [49, 49];
@@ -135,7 +150,16 @@ pub fn grove() -> Result<MeshedBuilding, ValidationError> {
         (boulder.clone(), rock_at(0.6, 0.8, 0.7), 0.95),
         (boulder, rock_at(-3.4, -3.8, -0.9), 0.76),
     ];
-    MeshedBuilding::from_props("showcase:grove", &placed)
+    Ok(placed)
+}
+
+/// [`grove_props`] composed into one scene, every prop at its nearest level.
+///
+/// # Errors
+///
+/// As [`grove_props`].
+pub fn grove() -> Result<MeshedBuilding, ValidationError> {
+    MeshedBuilding::from_props("showcase:grove", &grove_props()?)
 }
 
 /// Environment props `(Prop, Pose, scale)` for the `alpine` estate scene: a
@@ -229,10 +253,13 @@ pub fn alpine_props() -> Result<Vec<(Prop, Pose, f64)>, ValidationError> {
 /// fiery russet oak, fern rosettes, mossy fallen logs, fluted tree stumps and
 /// mossy glacial erratics in a sunlit glade.
 ///
+/// The glade, trees, ferns, deadwood and erratics, placed as `(Prop, Pose, scale)`: what [`autumn_grove`] composes,
+/// for a caller that picks each prop's level itself.
+///
 /// # Errors
 ///
 /// Propagates any [`ValidationError`] from terrain, tree, deadwood or rock validation.
-pub fn autumn_grove() -> Result<MeshedBuilding, ValidationError> {
+pub fn autumn_grove_props() -> Result<Vec<(Prop, Pose, f64)>, ValidationError> {
     let mut terrain_spec = TerrainSpec::autumn_woodland("showcase:autumn-terrain", 43);
     terrain_spec.size_xz = [28.0, 28.0];
     terrain_spec.height_amplitude = 3.0;
@@ -289,17 +316,29 @@ pub fn autumn_grove() -> Result<MeshedBuilding, ValidationError> {
         (fern.clone(), fern_at(2.2, 0.6, -1.5), 0.96),
         (fern, fern_at(-0.4, 1.8, 2.6), 1.02),
     ];
-    MeshedBuilding::from_props("showcase:autumn-grove", &placed)
+    Ok(placed)
+}
+
+/// [`autumn_grove_props`] composed into one scene, every prop at its nearest level.
+///
+/// # Errors
+///
+/// As [`autumn_grove_props`].
+pub fn autumn_grove() -> Result<MeshedBuilding, ValidationError> {
+    MeshedBuilding::from_props("showcase:autumn-grove", &autumn_grove_props()?)
 }
 
 /// Arid cross-bedded red-sandstone canyon study: wind-carved hoodoo spires with
 /// overhanging caprocks, terraced Navajo sandstone cliffs, wind-rippled desert
 /// sand and canyon scrub.
 ///
+/// The canyon floor, cliffs, hoodoos, boulders and scrub, placed as `(Prop, Pose, scale)`: what [`canyon`] composes,
+/// for a caller that picks each prop's level itself.
+///
 /// # Errors
 ///
 /// Propagates any [`ValidationError`] from terrain, rock or shrub validation.
-pub fn canyon() -> Result<MeshedBuilding, ValidationError> {
+pub fn canyon_props() -> Result<Vec<(Prop, Pose, f64)>, ValidationError> {
     let mut spec = TerrainSpec::canyon("showcase:canyon-terrain", 67);
     spec.size_xz = [38.0, 38.0];
     spec.height_amplitude = 5.8;
@@ -356,7 +395,16 @@ pub fn canyon() -> Result<MeshedBuilding, ValidationError> {
         (scrub.clone(), scrub_at(2.8, -5.4, 1.7), 0.74),
         (scrub, scrub_at(-7.2, 3.4, -0.9), 0.90),
     ];
-    MeshedBuilding::from_props("showcase:canyon", &placed)
+    Ok(placed)
+}
+
+/// [`canyon_props`] composed into one scene, every prop at its nearest level.
+///
+/// # Errors
+///
+/// As [`canyon_props`].
+pub fn canyon() -> Result<MeshedBuilding, ValidationError> {
+    MeshedBuilding::from_props("showcase:canyon", &canyon_props()?)
 }
 
 /// Environment props `(Prop, Pose, scale)` for the `timberline` scene: a snowy
@@ -446,10 +494,13 @@ pub fn timberline_props() -> Result<Vec<(Prop, Pose, f64)>, ValidationError> {
 /// twisted trunks and silvery crowns beside tall flame-shaped Tuscan cypresses
 /// on a sun-warmed terraced limestone hillside.
 ///
+/// The hillside, olives, cypresses, stones and shrubs, placed as `(Prop, Pose, scale)`: what [`mediterranean`] composes,
+/// for a caller that picks each prop's level itself.
+///
 /// # Errors
 ///
 /// Propagates any [`ValidationError`] from terrain, tree or boulder validation.
-pub fn mediterranean() -> Result<MeshedBuilding, ValidationError> {
+pub fn mediterranean_props() -> Result<Vec<(Prop, Pose, f64)>, ValidationError> {
     let mut spec = TerrainSpec::mediterranean("showcase:med-terrain", 89);
     spec.size_xz = [30.0, 30.0];
     spec.height_amplitude = 3.8;
@@ -486,5 +537,14 @@ pub fn mediterranean() -> Result<MeshedBuilding, ValidationError> {
         (shrub.clone(), shrub_at(2.8, -3.8, 1.6), 0.82),
         (shrub, shrub_at(5.4, -4.6, -0.7), 0.92),
     ];
-    MeshedBuilding::from_props("showcase:mediterranean", &placed)
+    Ok(placed)
+}
+
+/// [`mediterranean_props`] composed into one scene, every prop at its nearest level.
+///
+/// # Errors
+///
+/// As [`mediterranean_props`].
+pub fn mediterranean() -> Result<MeshedBuilding, ValidationError> {
+    MeshedBuilding::from_props("showcase:mediterranean", &mediterranean_props()?)
 }

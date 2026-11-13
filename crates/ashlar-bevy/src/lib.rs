@@ -186,7 +186,7 @@ pub mod world;
 pub mod prelude {
     pub use crate::anti_tiling::{
         AntiTilingMaterial, AntiTilingPlugin, AshlarInstanceOverrides, AshlarSurfaceMaterial,
-        AshlarWetness, AshlarWind,
+        AshlarWetness, AshlarWind, SurfaceQuality,
     };
     pub use crate::baked::{
         AshlarBuilding, AshlarBuildingSpawned, AshlarCollider, AshlarColliders, AshlarFailed,
@@ -206,8 +206,9 @@ pub mod prelude {
     pub use crate::levels::AshlarLevelHold;
     pub use crate::portals::{NoPortalCulling, PortalCullingPlugin};
     pub use crate::world::{
-        AshlarLoadedChunks, AshlarWorld, AshlarWorldChunk, WORLD_EXTENSION, WorldManifestAsset,
-        WorldStreamOrigin, WorldStreamingBudget, WorldStreamingPlugin,
+        AshlarLoadedChunks, AshlarWorld, AshlarWorldAssets, AshlarWorldChunk, WORLD_EXTENSION,
+        WorldAssetRetention, WorldManifestAsset, WorldStreamOrigin, WorldStreamingBudget,
+        WorldStreamingPlugin,
     };
     pub use crate::{
         ATTRIBUTE_ASHLAR_FRAME, ATTRIBUTE_ASHLAR_SPLAT, ATTRIBUTE_ASHLAR_SURFACE, MaterialHandle,

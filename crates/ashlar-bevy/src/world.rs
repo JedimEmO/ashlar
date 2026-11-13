@@ -10,6 +10,14 @@
 //! measured to the nearest point of a chunk's square, and chunks come in a few
 //! per frame, nearest first, as [`WorldStreamingBudget`] allows.
 //!
+//! A world also keeps structure and prop files loaded beyond the chunks that
+//! place them, as its [`WorldAssetRetention`] says ([`AshlarWorldAssets`]). By
+//! default every prop stays loaded for the world's life and a structure from
+//! when a chunk placing it comes within one and a half times the unload
+//! distance, so a chunk that streams in reads no structure or prop file, and
+//! one that streams out and back in does not rebuild their meshes and spawn
+//! templates. Terrain is one file per chunk and loads and unloads with it.
+//!
 //! Works with `--no-default-features`: no terrain or organic generator code is
 //! linked into a shipped game.
 
@@ -22,7 +30,7 @@ use bevy::{
     prelude::*,
 };
 
-use crate::baked::{AshlarBuilding, MaterialLibraryAsset, boxed, in_source};
+use crate::baked::{AshlarBuilding, BakedBuildingAsset, MaterialLibraryAsset, boxed, in_source};
 
 /// Two-part file extension matched by [`WorldManifestLoader`] (`"world.ron"`).
 pub const WORLD_EXTENSION: &str = WORLD_MANIFEST_EXTENSION;
@@ -99,7 +107,7 @@ pub struct WorldStreamOrigin;
 
 /// Root component spawning and streaming a multi-chunk [`WorldManifestAsset`].
 #[derive(Component, Clone, Debug)]
-#[require(Transform, Visibility, AshlarLoadedChunks)]
+#[require(Transform, Visibility, AshlarLoadedChunks, AshlarWorldAssets)]
 pub struct AshlarWorld {
     /// Handle to a `*.world.ron` [`WorldManifestAsset`].
     pub manifest: Handle<WorldManifestAsset>,
@@ -112,6 +120,9 @@ pub struct AshlarWorld {
     /// Optional override for the unload distance in metres, measured the same way
     /// (`>= load * 1.12`).
     pub unload_distance_override: Option<f32>,
+    /// Which structure and prop files the world keeps loaded beyond the chunks
+    /// that place them.
+    pub retention: WorldAssetRetention,
 }
 
 impl AshlarWorld {
@@ -126,15 +137,240 @@ impl AshlarWorld {
             materials,
             load_distance_override: None,
             unload_distance_override: None,
+            retention: WorldAssetRetention::Props,
         }
     }
+
+    /// The same world, keeping `retention`'s files loaded.
+    #[must_use]
+    pub const fn with_retention(mut self, retention: WorldAssetRetention) -> Self {
+        self.retention = retention;
+        self
+    }
 }
+
+/// Which structure and prop files an [`AshlarWorld`] keeps loaded beyond the
+/// chunks that place them.
+///
+/// A file only the chunks place is freed with the last chunk that placed it,
+/// its meshes and spawn template with it, and the next chunk to place it reads,
+/// decodes and uploads it again on the frames it arrives. A file the world
+/// holds was read before any chunk needed it and stays. Props repeat across a
+/// world and are few; structures are mostly one per place and can be many,
+/// which is why the default holds them only near the origin.
+///
+/// Held files start loading a few per frame, nearest first
+/// ([`WorldStreamingBudget::held_loads_per_frame`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WorldAssetRetention {
+    /// Hold nothing: each file loads with the first chunk that places it and is
+    /// freed with the last.
+    Nothing,
+    /// Hold every prop file for the world's life, and a structure file from
+    /// when a chunk placing it comes within [`RETAIN_FACTOR`] times the unload
+    /// distance until no chunk placing it is within [`RELEASE_FACTOR`] times
+    /// it.
+    #[default]
+    Props,
+    /// Hold every structure and prop file the manifest places for the world's
+    /// life.
+    Everything,
+}
+
+/// Multiple of the unload distance within which a chunk's structures are held
+/// under [`WorldAssetRetention::Props`].
+pub const RETAIN_FACTOR: f32 = 1.5;
+
+/// Multiple of the unload distance past which a held structure no chunk nearer
+/// places is let go under [`WorldAssetRetention::Props`]. Larger than
+/// [`RETAIN_FACTOR`], so an origin on the line does not load and free a file
+/// frame after frame.
+pub const RELEASE_FACTOR: f32 = 2.0;
 
 /// Runtime tracking map of currently active `[cx, cz] -> chunk Entity` children on an [`AshlarWorld`].
 #[derive(Component, Debug, Default)]
 pub struct AshlarLoadedChunks {
     /// Map from integer chunk coordinates `[cx, cz]` to the spawned [`AshlarWorldChunk`] child entity.
     pub active: HashMap<[i32; 2], Entity>,
+}
+
+/// The structure and prop files an [`AshlarWorld`] holds as its
+/// [`WorldAssetRetention`] says, one strong handle per distinct file.
+///
+/// Streaming a chunk out drops its entities, and with them the last handle to
+/// any file no other loaded chunk places; Bevy then frees the cooked asset,
+/// its meshes and its spawn template, and streaming the chunk back in reads,
+/// decodes and uploads them again on the frames it arrives. A held file
+/// survives that, and is loaded before any chunk needs it. Materials and their
+/// maps are kept by `AshlarCache` either way. Terrain is never held.
+#[derive(Component, Debug, Default)]
+pub struct AshlarWorldAssets {
+    /// The manifest `catalog` was read from; `None` makes the next frame read
+    /// it again, as a reloaded manifest needs.
+    manifest: Option<AssetId<WorldManifestAsset>>,
+    catalog: Catalog,
+}
+
+impl AshlarWorldAssets {
+    /// The handles held now, structures first, each in manifest order.
+    pub fn held(&self) -> impl Iterator<Item = &Handle<BakedBuildingAsset>> {
+        self.catalog
+            .structures
+            .iter()
+            .chain(&self.catalog.props)
+            .filter_map(|file| file.held.as_ref())
+    }
+
+    /// How many files are held now.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.held().count()
+    }
+
+    /// Whether no file is held.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.held().next().is_none()
+    }
+}
+
+/// The distinct structure and prop files of one manifest, and which chunks
+/// place each.
+#[derive(Debug, Default)]
+struct Catalog {
+    structures: Vec<HeldFile>,
+    props: Vec<HeldFile>,
+    /// Per chunk, in manifest order: indices into `structures`, then `props`.
+    placed: Vec<(Vec<usize>, Vec<usize>)>,
+}
+
+#[derive(Debug)]
+struct HeldFile {
+    path: String,
+    held: Option<Handle<BakedBuildingAsset>>,
+}
+
+impl Catalog {
+    /// Index `manifest`'s files, keeping any handle `previous` holds to a file
+    /// the new manifest still places.
+    fn of(manifest: &WorldManifest, previous: Catalog) -> Self {
+        let mut kept: HashMap<String, Handle<BakedBuildingAsset>> = previous
+            .structures
+            .into_iter()
+            .chain(previous.props)
+            .filter_map(|file| Some((file.path, file.held?)))
+            .collect();
+        let mut index = |files: &mut Vec<HeldFile>,
+                         seen: &mut HashMap<String, usize>,
+                         placed: &[PlacedWorldAsset]| {
+            placed
+                .iter()
+                .map(|p| {
+                    *seen.entry(p.asset.clone()).or_insert_with(|| {
+                        files.push(HeldFile {
+                            path: p.asset.clone(),
+                            held: kept.remove(&p.asset),
+                        });
+                        files.len() - 1
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        let (mut structures, mut props) = (Vec::new(), Vec::new());
+        let (mut seen_structures, mut seen_props) = (HashMap::new(), HashMap::new());
+        let placed = manifest
+            .chunks
+            .iter()
+            .map(|chunk| {
+                let s = index(&mut structures, &mut seen_structures, &chunk.structures);
+                let p = index(&mut props, &mut seen_props, &chunk.props);
+                (s, p)
+            })
+            .collect();
+        Self {
+            structures,
+            props,
+            placed,
+        }
+    }
+
+    /// Let go of what `retention` no longer holds at these chunk distances,
+    /// then start loading up to `budget` files it does, nearest chunk first.
+    fn retain(
+        &mut self,
+        retention: WorldAssetRetention,
+        distances: &[f32],
+        unload_distance: f32,
+        server: &AssetServer,
+        budget: &mut usize,
+    ) {
+        let retain = unload_distance * RETAIN_FACTOR;
+        let release = unload_distance * RELEASE_FACTOR;
+        let holds_props = retention != WorldAssetRetention::Nothing;
+        let structure_held_at = |distance: f32, within: f32| match retention {
+            WorldAssetRetention::Nothing => false,
+            WorldAssetRetention::Props => distance <= within,
+            WorldAssetRetention::Everything => true,
+        };
+
+        let mut keep = vec![false; self.structures.len()];
+        for ((structures, _), &distance) in self.placed.iter().zip(distances) {
+            if structure_held_at(distance, release) {
+                for &s in structures {
+                    keep[s] = true;
+                }
+            }
+        }
+        for (file, keep) in self.structures.iter_mut().zip(keep) {
+            if !keep {
+                file.held = None;
+            }
+        }
+        if !holds_props {
+            for file in &mut self.props {
+                file.held = None;
+            }
+        }
+        if *budget == 0 {
+            return;
+        }
+
+        // (distance, is a prop, index) of every file to hold that is not held yet.
+        let mut wanted: Vec<(f32, bool, usize)> = Vec::new();
+        for ((structures, props), &distance) in self.placed.iter().zip(distances) {
+            if structure_held_at(distance, retain) {
+                wanted.extend(
+                    structures
+                        .iter()
+                        .filter(|&&s| self.structures[s].held.is_none())
+                        .map(|&s| (distance, false, s)),
+                );
+            }
+            if holds_props {
+                wanted.extend(
+                    props
+                        .iter()
+                        .filter(|&&p| self.props[p].held.is_none())
+                        .map(|&p| (distance, true, p)),
+                );
+            }
+        }
+        wanted.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (_, is_prop, index) in wanted {
+            if *budget == 0 {
+                break;
+            }
+            let file = if is_prop {
+                &mut self.props[index]
+            } else {
+                &mut self.structures[index]
+            };
+            if file.held.is_none() {
+                file.held = Some(server.load(file.path.clone()));
+                *budget -= 1;
+            }
+        }
+    }
 }
 
 /// Child entity representing one currently streamed chunk of an [`AshlarWorld`].
@@ -157,12 +393,17 @@ pub struct WorldStreamingBudget {
     /// Chunks spawned per frame at most. Below one it is taken as one, so a world
     /// never stalls.
     pub chunks_per_frame: usize,
+    /// Held structure and prop files ([`WorldAssetRetention`]) started loading
+    /// per frame at most, across every world. Zero holds no new file. A chunk
+    /// that streams in still loads what it places, held or not.
+    pub held_loads_per_frame: usize,
 }
 
 impl Default for WorldStreamingBudget {
     fn default() -> Self {
         Self {
             chunks_per_frame: 1,
+            held_loads_per_frame: 4,
         }
     }
 }
@@ -197,25 +438,31 @@ impl Plugin for WorldStreamingPlugin {
 fn reload_modified_worlds(
     mut commands: Commands,
     mut events: MessageReader<AssetEvent<WorldManifestAsset>>,
-    mut worlds: Query<(&AshlarWorld, &mut AshlarLoadedChunks)>,
+    mut worlds: Query<(
+        &AshlarWorld,
+        &mut AshlarLoadedChunks,
+        &mut AshlarWorldAssets,
+    )>,
 ) {
     for event in events.read() {
         let (AssetEvent::Modified { id } | AssetEvent::Removed { id }) = event else {
             continue;
         };
-        for (world, mut loaded) in &mut worlds {
+        for (world, mut loaded, mut assets) in &mut worlds {
             if world.manifest.id() == *id {
                 for (_, chunk_entity) in loaded.active.drain() {
                     commands.entity(chunk_entity).despawn();
                 }
+                assets.manifest = None;
             }
         }
     }
 }
 
-/// Unloads every chunk past its world's unload distance, then spawns the nearest
-/// chunks within load distance that are not yet in, up to the
-/// [`WorldStreamingBudget`] for the frame.
+/// Unloads every chunk past its world's unload distance, updates the files each
+/// world holds ([`WorldAssetRetention`]), then spawns the nearest chunks within
+/// load distance that are not yet in, up to the [`WorldStreamingBudget`] for
+/// the frame.
 ///
 /// Distance is to the nearest point of the chunk's square, not to its centre: a
 /// chunk wider than the load distance is in range for as long as the origin
@@ -240,6 +487,7 @@ fn stream_world_chunks(
         &Transform,
         Option<&GlobalTransform>,
         &mut AshlarLoadedChunks,
+        &mut AshlarWorldAssets,
     )>,
 ) {
     let origin_pos = origins
@@ -251,17 +499,27 @@ fn stream_world_chunks(
 
     // (distance, world, chunk index in its manifest) for every chunk waiting to load.
     let mut waiting: Vec<(f32, Entity, usize)> = Vec::new();
-    for (world_entity, world, world_tf, world_gtf, mut loaded) in &mut worlds {
-        let Some(WorldManifestAsset(manifest)) = manifests.get(&world.manifest) else {
+    let mut held_loads = budget.held_loads_per_frame;
+    let mut distances = Vec::new();
+    for (world_entity, world, world_tf, world_gtf, mut loaded, mut assets) in &mut worlds {
+        let id = world.manifest.id();
+        let Some(WorldManifestAsset(manifest)) = manifests.get(id) else {
             continue;
         };
+        if assets.manifest != Some(id) {
+            let previous = std::mem::take(&mut assets.catalog);
+            assets.catalog = Catalog::of(manifest, previous);
+            assets.manifest = Some(id);
+        }
         let (load_dist, unload_dist) = manifest
             .effective_distances(world.load_distance_override, world.unload_distance_override);
         let root_matrix =
             world_gtf.map_or_else(|| world_tf.to_matrix(), GlobalTransform::to_matrix);
 
+        distances.clear();
         for (index, chunk) in manifest.chunks.iter().enumerate() {
             let dist = distance_to_chunk(origin_xz, root_matrix, chunk, manifest.chunk_size);
+            distances.push(dist);
             if let Some(&chunk_entity) = loaded.active.get(&chunk.coords) {
                 if dist > unload_dist {
                     commands.entity(chunk_entity).despawn();
@@ -271,11 +529,18 @@ fn stream_world_chunks(
                 waiting.push((dist, world_entity, index));
             }
         }
+        assets.catalog.retain(
+            world.retention,
+            &distances,
+            unload_dist,
+            &server,
+            &mut held_loads,
+        );
     }
 
     waiting.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
     for &(_, world_entity, index) in waiting.iter().take(budget.chunks_per_frame.max(1)) {
-        let Ok((_, world, _, _, mut loaded)) = worlds.get_mut(world_entity) else {
+        let Ok((_, world, _, _, mut loaded, _)) = worlds.get_mut(world_entity) else {
             continue;
         };
         let Some(chunk) = manifests
@@ -439,8 +704,6 @@ mod tests {
     use super::*;
     use ashlar::world::{ChunkManifest, WORLD_MANIFEST_VERSION};
 
-    use crate::baked::BakedBuildingAsset;
-
     fn manifest(chunk_size: f64, coords: &[[i32; 2]], load: f32, unload: f32) -> WorldManifest {
         let chunks = coords
             .iter()
@@ -495,6 +758,213 @@ mod tests {
             .unwrap_or_default();
         coords.sort_unstable();
         coords
+    }
+
+    fn placed(id: &str, asset: &str) -> PlacedWorldAsset {
+        PlacedWorldAsset {
+            id: id.into(),
+            asset: asset.into(),
+            translation: [0.0; 3],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: 1.0,
+        }
+    }
+
+    fn held_paths(app: &App, world: Entity) -> Vec<String> {
+        let mut paths: Vec<String> = app
+            .world()
+            .get::<AshlarWorldAssets>(world)
+            .expect("the world requires its assets")
+            .held()
+            .filter_map(|handle| handle.path().map(ToString::to_string))
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    fn walk_to(app: &mut App, x: f32) {
+        app.world_mut()
+            .query_filtered::<&mut Transform, With<WorldStreamOrigin>>()
+            .single_mut(app.world_mut())
+            .expect("one origin")
+            .translation
+            .x = x;
+        app.update();
+    }
+
+    /// 60 m chunks, 20 m load and 25 m unload, so structures are held within
+    /// 37.5 m and let go past 50 m. `[0, 0]` places a keep and two oaks, `[1, 0]`
+    /// an oak and a pine, `[3, 0]` (150 m off) a tower.
+    fn placing_world() -> WorldManifest {
+        let mut world = manifest(60.0, &[[0, 0], [1, 0], [3, 0]], 20.0, 25.0);
+        world.chunks[0].props = vec![
+            placed("oak-a", "props/oak.ashlar"),
+            placed("oak-b", "props/oak.ashlar"),
+        ];
+        world.chunks[0].structures = vec![placed("keep", "structures/keep.ashlar")];
+        world.chunks[1].props = vec![
+            placed("oak-c", "props/oak.ashlar"),
+            placed("pine", "props/pine.ashlar"),
+        ];
+        world.chunks[2].structures = vec![placed("tower", "structures/tower.ashlar")];
+        world
+    }
+
+    #[test]
+    fn a_world_holds_its_props_for_life_and_a_structure_while_it_is_near() {
+        let (mut app, root) = app(placing_world(), Vec3::ZERO);
+        app.update();
+        app.update();
+        assert_eq!(active(&app, root), vec![[0, 0]]);
+        assert_eq!(
+            held_paths(&app, root),
+            [
+                "props/oak.ashlar",
+                "props/pine.ashlar",
+                "structures/keep.ashlar"
+            ],
+            "the pine is held before its chunk streams in, the far tower is not, \
+             and terrain never is"
+        );
+
+        // At x = 120 the keep's chunk is 90 m off and the tower's 30 m.
+        walk_to(&mut app, 120.0);
+        assert_eq!(
+            held_paths(&app, root),
+            [
+                "props/oak.ashlar",
+                "props/pine.ashlar",
+                "structures/tower.ashlar"
+            ]
+        );
+
+        // The tower's chunk 40 m off: past holding (37.5 m), short of letting go (50 m).
+        walk_to(&mut app, 110.0);
+        assert!(held_paths(&app, root).contains(&"structures/tower.ashlar".to_owned()));
+
+        // Walking off the world unloads every chunk and every structure; the props stay.
+        walk_to(&mut app, 500.0);
+        assert!(active(&app, root).is_empty());
+        assert_eq!(
+            held_paths(&app, root),
+            ["props/oak.ashlar", "props/pine.ashlar"]
+        );
+    }
+
+    #[test]
+    fn retention_says_what_a_world_holds() {
+        let held = |retention: WorldAssetRetention| {
+            let (mut app, root) = app(placing_world(), Vec3::ZERO);
+            app.world_mut()
+                .get_mut::<AshlarWorld>(root)
+                .expect("the world")
+                .retention = retention;
+            app.update();
+            app.update();
+            assert_eq!(active(&app, root), vec![[0, 0]], "{retention:?} streams");
+            let paths = held_paths(&app, root);
+            let assets = app.world().get::<AshlarWorldAssets>(root).expect("assets");
+            assert_eq!(assets.len(), paths.len());
+            assert_eq!(assets.is_empty(), paths.is_empty());
+            paths
+        };
+        assert!(held(WorldAssetRetention::Nothing).is_empty());
+        assert_eq!(
+            held(WorldAssetRetention::Everything),
+            [
+                "props/oak.ashlar",
+                "props/pine.ashlar",
+                "structures/keep.ashlar",
+                "structures/tower.ashlar"
+            ]
+        );
+        assert_eq!(
+            AshlarWorld::new(Handle::default(), Handle::default()).retention,
+            WorldAssetRetention::Props
+        );
+    }
+
+    #[test]
+    fn held_files_start_loading_within_the_frame_budget_nearest_first() {
+        let (mut app, root) = app(placing_world(), Vec3::ZERO);
+        app.world_mut()
+            .get_mut::<AshlarWorld>(root)
+            .expect("the world")
+            .retention = WorldAssetRetention::Everything;
+        app.world_mut()
+            .resource_mut::<WorldStreamingBudget>()
+            .held_loads_per_frame = 1;
+        let mut order = Vec::new();
+        for _ in 0..5 {
+            let before = held_paths(&app, root);
+            app.update();
+            let after = held_paths(&app, root);
+            assert!(after.len() <= before.len() + 1, "{before:?} -> {after:?}");
+            order.extend(after.into_iter().filter(|path| !before.contains(path)));
+        }
+        assert_eq!(order.len(), 4);
+        assert_eq!(
+            order.last().map(String::as_str),
+            Some("structures/tower.ashlar"),
+            "the far chunk's file comes last: {order:?}"
+        );
+    }
+
+    #[test]
+    fn a_reloaded_manifest_is_held_again_and_keeps_what_it_still_places() {
+        let (mut app, root) = app(placing_world(), Vec3::ZERO);
+        app.update();
+        app.update();
+        let pine = |app: &App| {
+            app.world()
+                .get::<AshlarWorldAssets>(root)
+                .expect("assets")
+                .held()
+                .find(|handle| {
+                    handle
+                        .path()
+                        .is_some_and(|path| path.to_string().contains("pine"))
+                })
+                .map(Handle::id)
+        };
+        let pine_before = pine(&app).expect("the pine is held");
+
+        let mut changed = placing_world();
+        changed.chunks[1].props = vec![placed("birch", "props/birch.ashlar")];
+        changed.chunks[0]
+            .props
+            .push(placed("pine-b", "props/pine.ashlar"));
+        let id = app
+            .world()
+            .get::<AshlarWorld>(root)
+            .expect("the world")
+            .manifest
+            .id();
+        app.world_mut()
+            .resource_mut::<Assets<WorldManifestAsset>>()
+            .insert(id, WorldManifestAsset(changed))
+            .expect("the manifest's slot");
+        app.update();
+        app.update();
+        assert_eq!(
+            held_paths(&app, root),
+            [
+                "props/birch.ashlar",
+                "props/oak.ashlar",
+                "props/pine.ashlar",
+                "structures/keep.ashlar"
+            ]
+        );
+        assert_eq!(
+            pine(&app),
+            Some(pine_before),
+            "a file the new manifest still places is not loaded again"
+        );
+        assert_eq!(
+            active(&app, root),
+            vec![[0, 0]],
+            "and the chunks stream again"
+        );
     }
 
     #[test]

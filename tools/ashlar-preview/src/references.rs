@@ -12,7 +12,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use ashlar::MeshedBuilding;
+use ashlar::{MeshedBuilding, glam::DVec3};
 use ashlar_bevy as materials;
 use ashlar_manifold::ManifoldMesher;
 use bevy::{
@@ -99,7 +99,12 @@ fn views(options: &Options) -> Result<Vec<(String, f32, f32)>> {
 struct Prepared {
     name: String,
     display: String,
+    /// What every view draws: a scene that depends on the eye is built from
+    /// the eyes of all the views.
     mesh: MeshedBuilding,
+    /// Where the views look and stand, from the scene as built without an eye.
+    center: Center,
+    distance: f32,
     definitions: crate::Definitions,
     graphs: crate::Graphs,
 }
@@ -111,8 +116,6 @@ struct Batch {
     target: Handle<Image>,
     current: String,
     distance: f32,
-    /// What `--reference-distance` asked for, or `None` to frame the model.
-    override_distance: Option<f32>,
     views: Vec<(String, f32, f32)>,
     view: usize,
     ready_frames: u32,
@@ -129,9 +132,9 @@ pub(crate) fn run(catalog: &Catalog, options: &Options) -> Result<()> {
     let started = Instant::now();
     let output = options.references.as_ref().expect("reference mode");
     std::fs::create_dir_all(output).context("creating reference directory")?;
-    let queue = prepare(catalog, options)?;
     let views = views(options)?;
-    write_gallery(output, &queue, &views, options.reference_distance)?;
+    let queue = prepare(catalog, options, &views)?;
+    write_gallery(output, &queue, &views)?;
     let count = queue.len() * views.len();
     let rig = crate::viewer::Rig::new(
         options.night,
@@ -214,7 +217,6 @@ pub(crate) fn run(catalog: &Catalog, options: &Options) -> Result<()> {
         target,
         current: String::new(),
         distance: 0.0,
-        override_distance: options.reference_distance,
         views,
         view: 0,
         ready_frames: 0,
@@ -235,7 +237,11 @@ pub(crate) fn run(catalog: &Catalog, options: &Options) -> Result<()> {
     Ok(())
 }
 
-fn prepare(catalog: &Catalog, options: &Options) -> Result<VecDeque<Prepared>> {
+fn prepare(
+    catalog: &Catalog,
+    options: &Options,
+    views: &[(String, f32, f32)],
+) -> Result<VecDeque<Prepared>> {
     let scenes = if options.reference_scenes.is_empty() {
         catalog.scenes().iter().collect::<Vec<_>>()
     } else {
@@ -253,7 +259,32 @@ fn prepare(catalog: &Catalog, options: &Options) -> Result<VecDeque<Prepared>> {
             !queue.iter().any(|p: &Prepared| p.name == name),
             "duplicate scene: {name}"
         );
-        let mesh = scene.build_meshed(&ManifoldMesher::default())?;
+        let framed = scene.build_meshed(&ManifoldMesher::default())?;
+        bounds(&framed)?;
+        let (center, framed_distance) = framing(&framed, GALLERY_FRAMING)?;
+        let distance = options.reference_distance.unwrap_or(framed_distance);
+        // One build serves every view: each prop at the level the nearest of
+        // the views' eyes calls for, so no view draws a prop coarser than its
+        // own distance asks, and the scene is set up once rather than once
+        // per view.
+        let mesh = if scene.depends_on_eye() {
+            let eyes: Vec<DVec3> = views
+                .iter()
+                .map(|(_, yaw, pitch)| view_eye(&center, distance, *yaw, *pitch))
+                .collect();
+            let mesh = scene.build_meshed_seen_from(&ManifoldMesher::default(), &eyes)?;
+            bounds(&mesh)?;
+            println!(
+                "{name}: built from {} eyes {distance:.1} m from the framed point, \
+                 {} unique triangles (nearest levels: {})",
+                eyes.len(),
+                crate::viewer::unique_triangles(&mesh),
+                crate::viewer::unique_triangles(&framed)
+            );
+            mesh
+        } else {
+            framed
+        };
         let building = &mesh.building;
         let (graphs, _) = scene.load_graphs(&options.asset_root)?;
         let mut definitions =
@@ -261,11 +292,12 @@ fn prepare(catalog: &Catalog, options: &Options) -> Result<VecDeque<Prepared>> {
         if !options.night {
             crate::viewer::by_day(&mut definitions);
         }
-        bounds(&mesh)?;
         queue.push_back(Prepared {
             name,
             display: scene.display().to_owned(),
             mesh,
+            center,
+            distance,
             definitions,
             graphs: crate::Graphs(graphs),
         });
@@ -278,22 +310,13 @@ fn next_scene(world: &mut World) -> Result<bool> {
         return Ok(false);
     };
     let setup_started = Instant::now();
-    let entities = world
-        .query_filtered::<Entity, With<PreviewObject>>()
-        .iter(world)
-        .collect::<Vec<_>>();
-    for entity in entities {
-        world.despawn(entity);
-    }
-    let (center, distance) = framing(&prepared.mesh, GALLERY_FRAMING)?;
     let mut batch = world.resource_mut::<Batch>();
     batch.current = prepared.name;
-    batch.distance = batch.override_distance.unwrap_or(distance);
+    batch.distance = prepared.distance;
     batch.view = 0;
     batch.ready_frames = 0;
     batch.advance = false;
-    world.insert_resource(center);
-    world.insert_resource(Preview(prepared.mesh));
+    world.insert_resource(prepared.center);
     world.insert_resource(prepared.definitions);
     world.insert_resource(prepared.graphs);
     // Each scene brings its own graph library, so a key baked or compiled for
@@ -318,6 +341,34 @@ fn next_scene(world: &mut World) -> Result<bool> {
         palette.shaders.clear();
         palette.shadowless.clear();
     }
+    spawn_scene(world, prepared.mesh)?;
+    // The budget starts here and not before the setup above. The setup bakes
+    // the scene's materials in this one call, which takes minutes for a city
+    // in a debug build, and a watchdog checked between frames could not stop
+    // it if it hung: counting it would only fail a slow scene that finished.
+    // What the budget is for is the waiting that follows, for a texture or a
+    // capture that never arrives.
+    let mut batch = world.resource_mut::<Batch>();
+    println!(
+        "{}: set up in {:.1}s",
+        batch.current,
+        setup_started.elapsed().as_secs_f64()
+    );
+    batch.scene_started = Instant::now();
+    Ok(true)
+}
+
+/// Replace whatever the gallery drew with `mesh`, dressed, lit and aimed at
+/// for the first view.
+fn spawn_scene(world: &mut World, mesh: MeshedBuilding) -> Result<()> {
+    let entities = world
+        .query_filtered::<Entity, With<PreviewObject>>()
+        .iter(world)
+        .collect::<Vec<_>>();
+    for entity in entities {
+        world.despawn(entity);
+    }
+    world.insert_resource(Preview(mesh));
     world
         .run_system_once::<_, (), _>(setup_materials)
         .map_err(|e| anyhow::anyhow!("preparing reference materials: {e:?}"))?;
@@ -339,38 +390,42 @@ fn next_scene(world: &mut World) -> Result<bool> {
         .run_system_once::<_, (), _>(setup_strands)
         .map_err(|e| anyhow::anyhow!("growing reference strands: {e:?}"))?;
     aim(world);
-    // The budget starts here and not before the setup above. The setup bakes
-    // the scene's materials in this one call, which takes minutes for a city
-    // in a debug build, and a watchdog checked between frames could not stop
-    // it if it hung: counting it would only fail a slow scene that finished.
-    // What the budget is for is the waiting that follows, for a texture or a
-    // capture that never arrives.
-    let mut batch = world.resource_mut::<Batch>();
-    println!(
-        "{}: set up in {:.1}s",
-        batch.current,
-        setup_started.elapsed().as_secs_f64()
-    );
-    batch.scene_started = Instant::now();
-    Ok(true)
+    Ok(())
 }
 
-fn aim(world: &mut World) {
+/// The camera's transform for a view `distance` from what `center` frames,
+/// turned by `yaw` and `pitch`, in renderer coordinates.
+fn camera_transform(center: &Center, distance: f32, yaw: f32, pitch: f32) -> Transform {
     // The model stands on the origin rather than straddling it, so what the
-    // camera frames is half its height up. See `viewer::Center`. Named for the
-    // framing rather than for the camera, because `Batch::target` below is the
-    // image being rendered into.
-    let framed = world.resource::<Center>().target();
+    // camera frames is half its height up. See `viewer::Center`.
+    let framed = center.target();
+    let rotation = Quat::from_rotation_y(yaw) * Quat::from_rotation_x(pitch);
+    Transform::from_translation(framed + rotation * Vec3::NEG_Z * distance)
+        .looking_at(framed, Vec3::Y)
+}
+
+/// Where that view's camera stands, in the scene's own coordinates.
+fn view_eye(center: &Center, distance: f32, yaw: f32, pitch: f32) -> DVec3 {
+    camera_transform(center, distance, yaw, pitch)
+        .translation
+        .as_dvec3()
+        + center.origin
+}
+
+/// The camera's transform for the current view, in renderer coordinates.
+fn view_transform(world: &World) -> Transform {
     let batch = world.resource::<Batch>();
     let (_, yaw, pitch) = batch
         .views
         .get(batch.view)
         .cloned()
         .unwrap_or_else(|| ("front".to_owned(), -0.5, 0.25));
-    let rotation = Quat::from_rotation_y(yaw) * Quat::from_rotation_x(pitch);
-    let transform = Transform::from_translation(framed + rotation * Vec3::NEG_Z * batch.distance)
-        .looking_at(framed, Vec3::Y);
-    let target = batch.target.clone();
+    camera_transform(world.resource::<Center>(), batch.distance, yaw, pitch)
+}
+
+fn aim(world: &mut World) {
+    let transform = view_transform(world);
+    let target = world.resource::<Batch>().target.clone();
     let cameras = world
         .query_filtered::<Entity, With<Camera3d>>()
         .iter(world)
@@ -522,7 +577,6 @@ fn write_gallery(
     output: &std::path::Path,
     scenes: &VecDeque<Prepared>,
     views: &[(String, f32, f32)],
-    override_distance: Option<f32>,
 ) -> Result<()> {
     let mut html = String::from(
         "<!doctype html><meta charset='utf-8'><title>Building references</title><style>body{background:#151a21;color:#ddd;font:16px system-ui;margin:32px}section{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}img{width:100%}figure{margin:0}h2{margin-top:40px}a{color:inherit}</style><h1>Building references</h1><p>Fixed studio, 800×600, FXAA. By day: a sun, the sky that lights the model drawn as its backdrop, and a mid-grey ground, through an HDR camera (the preview's studio.rs). Front / rear / elevated. For visual inspection; there is no pixel baseline. Click any image for full resolution.</p>",
@@ -532,17 +586,9 @@ fn write_gallery(
     );
     for scene in scenes {
         write!(html, "<h2>{}</h2><section>", scene.display)?;
-        let distance = match override_distance {
-            Some(metres) => metres,
-            None => framing(&scene.mesh, GALLERY_FRAMING)?.1,
-        };
-        let triangles: usize = scene
-            .mesh
-            .parts
-            .values()
-            .flatten()
-            .map(|p| p.mesh.positions.len() / 3)
-            .sum();
+        let distance = scene.distance;
+        // What the views draw: every view of a scene draws the same build.
+        let triangles = crate::viewer::unique_triangles(&scene.mesh);
         for (view, yaw, pitch) in views {
             let file = format!("{}-{view}.png", scene.name);
             write!(
@@ -574,10 +620,14 @@ mod tests {
         Options::try_parse_for(&crate::tests::catalog(), arguments).expect("options")
     }
 
+    fn prepared(catalog: &Catalog, options: &Options) -> Result<VecDeque<Prepared>> {
+        prepare(catalog, options, &views(options)?)
+    }
+
     #[test]
     fn preparing_the_queue_meshes_every_requested_scene_in_the_order_asked_for() {
         let catalog = crate::tests::catalog();
-        let queue = prepare(
+        let queue = prepared(
             &catalog,
             &options(&[
                 "preview",
@@ -599,7 +649,7 @@ mod tests {
         }
 
         // Without a selection the gallery renders the whole catalog.
-        let all = prepare(&catalog, &options(&["preview", "--references", "out"]))
+        let all = prepared(&catalog, &options(&["preview", "--references", "out"]))
             .expect("the whole catalog meshes");
         assert_eq!(all.len(), catalog.scenes().len());
     }
@@ -610,7 +660,7 @@ mod tests {
         // its own Options, so the queue has to say it as well.
         let mut options = options(&["preview", "--references", "out"]);
         options.reference_scenes = vec!["three".into()];
-        let Err(error) = prepare(&crate::tests::catalog(), &options) else {
+        let Err(error) = prepared(&crate::tests::catalog(), &options) else {
             panic!("an unknown scene must not silently render nothing");
         };
         let error = error.to_string();
@@ -621,7 +671,7 @@ mod tests {
     #[test]
     fn the_gallery_writes_an_index_and_one_manifest_row_per_view() {
         let output = tempfile::TempDir::new().expect("temp dir");
-        let queue = prepare(
+        let queue = prepared(
             &crate::tests::catalog(),
             &options(&[
                 "preview",
@@ -632,13 +682,8 @@ mod tests {
             ]),
         )
         .expect("scene meshes");
-        write_gallery(
-            output.path(),
-            &queue,
-            &views(&options(&[])).expect("views"),
-            None,
-        )
-        .expect("gallery");
+        write_gallery(output.path(), &queue, &views(&options(&[])).expect("views"))
+            .expect("gallery");
 
         let html = std::fs::read_to_string(output.path().join("index.html")).expect("index");
         for (view, ..) in VIEWS {
@@ -660,6 +705,69 @@ mod tests {
             front[6].parse::<f32>().expect("distance") > 1.0,
             "the camera stands off the building"
         );
+    }
+
+    #[test]
+    fn a_scene_seen_from_the_eye_is_built_once_from_every_view_and_counted_as_drawn() {
+        use std::sync::{Arc, Mutex};
+        let asked: Arc<Mutex<Vec<Vec<DVec3>>>> = Arc::default();
+        let record = Arc::clone(&asked);
+        let catalog =
+            Catalog::new().scene(crate::Scene::seen_from("seen", move |eyes: &[DVec3]| {
+                record.lock().expect("lock").push(eyes.to_vec());
+                // Seen from an eye the scene is a different building, so the
+                // manifest shows which of the two the views draw.
+                let id = if eyes.is_empty() {
+                    "test:framed"
+                } else {
+                    "test:seen"
+                };
+                let mut building = crate::tests::cube(id)?;
+                if !eyes.is_empty() {
+                    let recipe = building.recipe().clone();
+                    building = ashlar::Building::builder(id)
+                        .part(recipe.parts[0].clone())
+                        .material("shell", "test:grey")
+                        .instance(ashlar::Instance::new("a", "test:block"))
+                        .instance(
+                            ashlar::Instance::new("b", "test:block")
+                                .placed(ashlar::Pose::at([3.0, 0.0, 0.0])),
+                        )
+                        .build()?;
+                }
+                Ok(ashlar_manifold::mesh_building(
+                    &building,
+                    &ManifoldMesher::default(),
+                )?)
+            }));
+        let options = options(&["preview", "--references", "out"]);
+        let queue = prepared(&catalog, &options).expect("the scene builds");
+        let asked = asked.lock().expect("lock").clone();
+        assert_eq!(asked.len(), 2, "once to frame it and once for every view");
+        assert!(asked[0].is_empty());
+        assert_eq!(asked[1].len(), VIEWS.len());
+        let prepared = &queue[0];
+        let framed = prepared.center.target().as_dvec3() + prepared.center.origin;
+        for eye in &asked[1] {
+            let metres = (*eye - framed).length();
+            assert!(
+                (metres - f64::from(prepared.distance)).abs() < 1e-3,
+                "each eye stands at the view's distance: {metres}"
+            );
+        }
+        assert_eq!(prepared.mesh.building.recipe().instances.len(), 2);
+
+        let output = tempfile::TempDir::new().expect("temp dir");
+        write_gallery(output.path(), &queue, &views(&options).expect("views")).expect("gallery");
+        let manifest = std::fs::read_to_string(output.path().join("manifest.tsv")).expect("tsv");
+        for row in manifest.lines().skip(1) {
+            let row: Vec<&str> = row.split('\t').collect();
+            assert_eq!(row[7], "2", "the instances the views draw");
+            assert_eq!(
+                row[8],
+                crate::viewer::unique_triangles(&prepared.mesh).to_string()
+            );
+        }
     }
 
     #[test]

@@ -80,7 +80,7 @@ mod tests {
     use super::*;
     use ashlar::{Building, Element, Geometry, Instance, Part};
 
-    fn cube(id: &str) -> anyhow::Result<Building> {
+    pub(crate) fn cube(id: &str) -> anyhow::Result<Building> {
         let part = Part::builder("test:block")
             .element(Element::new(
                 "body",

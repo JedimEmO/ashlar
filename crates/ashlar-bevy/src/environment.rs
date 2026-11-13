@@ -615,6 +615,20 @@ fn cubemap_cache_key(atmo: &AshlarAtmosphere, overcast: f32) -> (i32, i32, i32, 
     )
 }
 
+/// The clock the sky's stars twinkle by: `elapsed` where `sky.wgsl` draws stars,
+/// and zero where it draws none, which is the only place it reads the clock.
+///
+/// The thresholds are the shader's: stars only past a night of 0.01 and a star
+/// intensity of 0.001, and none under a full overcast. A sky uniform that
+/// changes is a material rewritten and prepared again on the GPU, and a clock
+/// that ticks where no star shows would do that every frame for no visible
+/// change.
+fn stars_clock(night_t: f32, star_intensity: f32, overcast: f32, elapsed: f32) -> f32 {
+    let drawn =
+        night_t.clamp(0.0, 1.0) > 0.01 && star_intensity > 0.001 && overcast.clamp(0.0, 1.0) < 1.0;
+    if drawn { elapsed } else { 0.0 }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "synchronizes sky dome material, directional lights, camera fog, and quantized IBL cubemap"
@@ -667,8 +681,17 @@ fn sync_atmosphere(
     }
 
     if let Some(mats) = sky_materials.as_deref_mut() {
-        let uniform =
-            AshlarSkyUniform::from_atmosphere(&atmo, &palette, state.cloud_offset, elapsed);
+        let uniform = AshlarSkyUniform::from_atmosphere(
+            &atmo,
+            &palette,
+            state.cloud_offset,
+            stars_clock(
+                palette.night_t,
+                atmo.star_intensity.max(0.0),
+                palette.overcast,
+                elapsed,
+            ),
+        );
         for mat_handle in &sky_domes {
             if let Some(mut mat) = mats.get_mut(&mat_handle.0)
                 && mat.uniform != uniform
@@ -1069,5 +1092,73 @@ mod tests {
             .expect("sky dome material asset");
         assert!(sky_mat.uniform.solar_glow.w > 0.95);
         assert!(app.world().get::<DistanceFog>(cam_entity).is_some());
+    }
+
+    #[test]
+    fn a_still_day_sky_is_not_rewritten_from_frame_to_frame_and_a_night_sky_twinkles() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Shader>()
+            .init_asset::<Image>()
+            .init_asset::<Mesh>()
+            .init_asset::<StandardMaterial>()
+            .insert_resource(AshlarAtmosphere::day())
+            .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+                std::time::Duration::from_millis(16),
+            ))
+            .add_plugins(AtmospherePlugin);
+        app.finish();
+        app.cleanup();
+        let material = {
+            let world = app.world_mut();
+            let atmo = *world.resource::<AshlarAtmosphere>();
+            let material = world
+                .resource_mut::<Assets<AshlarSkyMaterial>>()
+                .add(AshlarSkyMaterial::from_atmosphere(&atmo));
+            world.spawn((AshlarSkyDome, MeshMaterial3d(material.clone())));
+            material
+        };
+        let rewrites = |app: &mut App| {
+            app.update();
+            let mut events = app
+                .world_mut()
+                .resource_mut::<Messages<AssetEvent<AshlarSkyMaterial>>>();
+            let modified = events
+                .drain()
+                .filter(|event| event.is_modified(material.id()))
+                .count();
+            let clock = app
+                .world()
+                .resource::<Assets<AshlarSkyMaterial>>()
+                .get(&material)
+                .expect("the dome's material")
+                .uniform
+                .clouds
+                .z;
+            (modified, clock)
+        };
+        rewrites(&mut app);
+        rewrites(&mut app);
+        for _ in 0..3 {
+            assert_eq!(rewrites(&mut app), (0, 0.0), "no star shows by day");
+        }
+
+        *app.world_mut().resource_mut::<AshlarAtmosphere>() = AshlarAtmosphere::night();
+        let (_, before) = rewrites(&mut app);
+        let (modified, after) = rewrites(&mut app);
+        assert!(
+            after > before && before > 0.0,
+            "the stars twinkle by the clock"
+        );
+        assert_eq!(modified, 1, "so the night sky changes every frame");
+    }
+
+    #[test]
+    fn the_star_clock_stops_where_the_shader_draws_no_star() {
+        let ticks = |night_t, stars, overcast| stars_clock(night_t, stars, overcast, 7.0) > 0.0;
+        assert!(!ticks(0.005, 1.0, 0.0), "dusk, below the shader's 0.01");
+        assert!(!ticks(0.5, 0.0005, 0.0), "stars too faint to draw");
+        assert!(!ticks(0.5, 1.0, 1.0), "a full overcast");
+        assert!(ticks(0.02, 1.0, 0.9), "a few stars through cloud");
     }
 }
