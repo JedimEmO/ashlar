@@ -198,7 +198,15 @@ Rules, and where each is enforced:
   uncompressed and 4 to 5 MiB with zstd; the 16-bit height is 40% of the
   compressed bytes and barely compresses. The GPU bakes the large graphs
   faster, and a graph it cannot split (`ashlar_bevy::gpu::dispatchable`, e.g.
-  the grass) goes to the CPU.
+  the grass) goes to the CPU. A GPU bake reads float and colour parameters
+  from the kernels' uniform block (`bake::device_plan`), and `GpuBaker` keeps
+  every pipeline it compiled (at most `gpu::KEPT_KERNELS`), so a repeated bake
+  or one with a slider moved compiles nothing: brick at 512 went from 4.5 s to
+  0.1 s repeated, on an RTX 4090. `GpuBaker::forget_pipelines` lets go of them.
+  `ashlar-content`'s `write_materials_as` writes one bake as a raw and a
+  block-compressed copy (`TextureEncoding`, BC needs the `bc` feature), and a
+  map identical to an earlier one in the same slot is written once. There is
+  no phone copy: no ETC2 or ASTC is written.
 - **Runtime bake.** Every distinct parameter set is its own texture set in
   memory; identical `Bake`s share one. A handful of distinct sets at 512
   bakes in a few seconds at startup (the corporate block's five took about

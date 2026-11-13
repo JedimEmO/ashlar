@@ -12,6 +12,74 @@ been released yet, so this section is the whole story so far.
 
 ### Changed
 
+- **Levels of detail that keep walls closed, collated parts, and a
+  performance pass over the shader, the city, the content step and streamed
+  worlds** (2026-11-13). Breaking changes first, each with what replaces it.
+  - `WorldStreamingBudget` has a field `held_loads_per_frame`; a struct
+    literal without `..default()` stops compiling.
+  - `Part` has a field `collated` and `CookedElement` a field `members`;
+    struct literals need them. `PieceOrigin::Element` carries
+    `members: &[String]`, empty for a piece drawn under its own element id;
+    a pattern with `..` is unchanged.
+  - `ashlar_material::ir::Target` has a variant `DeviceBake { live }` and
+    `bake::Plan` a field `params`; an exhaustive match or a struct literal
+    needs them.
+  - `AntiTilingUniform::flags.y` and `.z` are written when the bind group is
+    made, with the last mip level of the bound base colour and height maps;
+    a value a game put there is overwritten. The shader no longer calls
+    `textureNumLevels`, which WebGL2's GLSL cannot express.
+  - `ashlar-content`'s cache format is 8, so every cached bake and cook is
+    missed once.
+- Behaviour that changes output for the same input:
+  - `Floorplan`'s exterior wall pieces (shell, piers, lintels, sill walls,
+    collars, the end pier) and its slab aprons are `far`, so its exterior
+    walls stay closed at every level. Partitions are not far. In a far or
+    sized element an opening closes at the level that drops its fill: a
+    Floorplan window's frame and pane are judged at the opening's size, so
+    pane, frame and hole go together. A door, and a window with no pane,
+    close by their own size, and from level 1 a door can stand open onto a
+    dropped interior.
+  - A sweep is bounded by the box of its section rings, not by its path grown
+    by 2.5 times the profile, so a thin swept trim drops where its section
+    says: a 10 cm moulding at level 1.
+  - Occlusion is baked per level. A mesh a nearer level already cooked keeps
+    that level's record; a mesh new at a level is baked against what that
+    level draws, so a far level carries no shadow of what it dropped.
+  - `BakedBuilding::with_props` gives each level the prop level drawn where
+    that building level starts. `MeshedBuilding::from_props` and `with_props`
+    are `from_props_at` and `with_props_at` at 0 m, as before.
+  - A scaled prop's part (`prop:<id>-<n>`) and its instance
+    (`prop-inst-<n>`) are numbered by the recipe's instance count when the
+    instance is pushed, so a placement that draws nothing no longer makes a
+    later call reuse an id.
+  - The terrain marches parallax on its heaviest splat layer only, its depth
+    faded by `smoothstep(0, 0.25, heaviest - next)`; every weighted layer is
+    still read. Under `WEBGL2`, water reads no prepass depth.
+  - A GPU bake (`gpu::bake_with_report`, `bake_images_gpu`) plans with
+    `bake::device_plan`: float and colour parameters are read from the
+    kernels' uniform block, so a moved parameter compiles no kernel. The CPU
+    bake, and what the content step writes, are unchanged.
+  - `Content` cooks `jobs` buildings at a time (two by default) and bakes
+    `jobs` CPU material sets at a time, sharing the `threads` budget, which
+    also caps `jobs`. The files are the same bytes whatever the count.
+  - Splat layers are assembled after `AshlarPlugin` spawns buildings. A layer
+    whose image is in the main world without its pixels is loaded once more,
+    and one still waiting after five seconds logs a warning.
+  - An adapter without BC support logs a warning that block-compressed maps
+    will not load on it, where it logged an error.
+  - An `AshlarWorld` holds every prop file for its life, and a structure file
+    while a chunk placing it is near (`WorldAssetRetention::Props`), so a
+    chunk that streams in again uploads nothing. Measured on the river
+    kingdom's fly-through, the worst frame of a first arrival went from
+    34-42 ms to 26 ms and of re-streaming to 27-30 ms (9 ms with
+    `Everything`), RTX 4090.
+  - The web demo loads its block-compressed maps where the adapter samples BC
+    and falls back to the raw copy when they fail to load, draws with
+    `SurfaceQuality::HANDHELD` at the handheld quality, and frames a scene on
+    the cooked file's bounds. Its content step writes no `.collision` files.
+  - The showcase's city, corporate and sci-fi kits are collated; the sci-fi
+    lights, neon and warning strips are `standalone`. The metropolis cooks to
+    31,816 pieces at level 0 where it had 70,593.
 - **Shading lobes, the GPU bake, masonry scale, and the showcase's buildings
   and trees** (2026-11-13). Breaking changes first, each with what replaces it.
   - The surface shader's own clearcoat, anisotropic highlight and
@@ -200,6 +268,60 @@ been released yet, so this section is the whole story so far.
 
 ### Added
 
+- **Levels of detail, collated parts, and what the performance pass
+  measured with** (2026-11-13).
+  - *Levels of detail (`ashlar`)*: `Element::lod_size(metres)` judges an
+    element as that size, so `lod_size(1.0)` keeps it whole through level 1 of
+    the default ladder and drops it at level 2; it must be finite, at least
+    zero, and not set together with `far`. `Prop::level_at(distance)`;
+    `MeshedBuilding::from_props_at`, `with_props_at` and
+    `with_props_seen_from(placed, eye)`, which gives each prop the level its
+    own distance from the eye calls for.
+  - *Collated parts (`ashlar`)*: `Part::collated` and
+    `PartBuilder::collated()` cook each placement of a part as one piece per
+    material slot, cut, side and zone (`collated:<slot>[:cut][:interior][:<n>][:room=<id>]`),
+    with each member's occlusion baked as it would be alone.
+    A `standalone` element stays its own piece. A collated part refuses
+    element ids starting `collated:` and slots holding `:`.
+    `CookedElement::members` names what a collated piece draws, and
+    `AshlarPlugin` hands a collated piece over to the cells that hold its
+    members.
+  - *Surface quality (`ashlar-bevy`)*: `SurfaceQuality { stochastic,
+    parallax }`, a resource with `FULL` and `HANDHELD`, compiles the lattice
+    and parallax out of every surface and terrain pipeline in the app; it is
+    in the prelude.
+  - *GPU bake*: `bake::device_plan`, `Target::DeviceBake` and `Plan::params`
+    in `ashlar-material`. `GpuBaker` keeps the pipelines it compiles, keyed
+    by kernel text, shared by its clones, at most `gpu::KEPT_KERNELS` (256)
+    and dropping the one used longest ago; `GpuBaker::compiles`,
+    `kept_pipelines` and `forget_pipelines`. A repeated bake of brick at 512
+    went from 4.5 s to 0.1 s, and a bake with one parameter moved compiles
+    nothing (cobblestone 8.6-14.7 s to 1.1-1.3 s), RTX 4090.
+  - *Content step (`ashlar-content`)*: `Content::jobs`,
+    `Content::write_buildings`, `Content::write_building_with_props`,
+    `Content::collision_files`, `Content::write_materials_as` with
+    `MaterialOutput` (one bake written as several copies, each with its own
+    `TextureEncoding` and library), `ContentError::SharedOutput`, and the
+    `TextureEncoding` re-export. Within one call, a map whose bytes equal an
+    earlier map in the same slot is written once and both libraries name
+    that file.
+  - *Worlds (`ashlar-bevy`)*: `WorldAssetRetention` (`Nothing`, `Props`,
+    `Everything`), `AshlarWorld::retention` and `with_retention`,
+    `AshlarWorldAssets`, `RETAIN_FACTOR` and `RELEASE_FACTOR`, and
+    `WorldStreamingBudget::held_loads_per_frame` (four).
+  - *Web demo*: the `maps=auto|raw|bc` query key (`--maps` natively); the
+    content step writes `materials-bc/` and `gallery-bc/` beside the raw
+    copies and `formats.ron` naming them, takes `--threads`, `--cache`,
+    `--no-cache` and `--raw-only`, and caches under one directory per build
+    of the step. `just web-content` runs it alone.
+  - *Tests and tools*: `every_ashlar_pipeline_compiles_to_webgl2_glsl` in
+    `crates/ashlar-bevy/tests/web_limits.rs` writes every pipeline the plugin
+    builds as WebGL2's GLSL ES 3.00 through naga, and `just draw` runs it.
+    `tools/web-probe` gains `world-frames`, which cooks and times the world
+    scenes, the villa and `metropolis-large` natively, `--maps` on
+    `scene-frames`, and a `bake-cost` that plans as a GPU bake does. The
+    preview's `Scene::seen_from` builds a scene's props at the level each of
+    its eyes calls for.
 - **A sine both bakes share, pinned GPU kernels, masonry jitter and the
   shading constants** (2026-11-13).
   `ashlar_material::trig` (`sin`, `cos`, `wgsl_f32`); `wgsl::Arithmetic`,

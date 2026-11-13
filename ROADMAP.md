@@ -54,7 +54,11 @@ and asserts that the sum with Bevy's view textures stays within 16 for four came
 no environment map (13), an environment map with HDR (15),
 an environment map tonemapped in the shader (16),
 and an environment map with HDR and a depth prepass (16).
-Its GPU half, `#[ignore]`d, creates the real pipeline layouts on a device held to WebGL2 limits.
+Its GPU half, `#[ignore]`d, creates the real pipeline layouts on a device held to WebGL2 limits,
+and `every_ashlar_pipeline_compiles_to_webgl2_glsl` writes every pipeline the plugin builds,
+through five cameras, with the shader defs only a `wasm32` WebGL2 build sets,
+as GLSL ES 3.00 through naga's GLSL writer, the translation a browser's WebGL2 runs.
+`just draw` runs both, plain and with `strands`.
 Two of those cameras are at the limit to the texture.
 One more view texture, such as screen-space ambient occlusion beside a depth prepass,
 is refused on a device that offers only the baseline.
@@ -113,6 +117,18 @@ On top of the boxes, cylinders, extrusions, revolves and hulls:
   for axis-aligned rectangular rooms.
 - Coplanar retriangulation (deterministic flip order) and `cull_coplanar_abutments`.
 
+Levels of detail drop what is thin for the level, keep what is `far`,
+and keep an element authored with `Element::lod_size(metres)` whole until a level's feature size passes that size.
+A `Floorplan`'s exterior wall pieces and slab aprons are far, so its walls stay closed at every level,
+and an opening in a far or sized element closes at the level that drops its fill.
+Occlusion is baked per level: a mesh a nearer level cooked keeps that record,
+and a mesh new at a level is baked against what that level draws.
+Props follow the level: `BakedBuilding::with_props` gives each level the prop level drawn where it starts,
+and `MeshedBuilding::with_props_seen_from` gives each prop the level of its own distance from an eye.
+A `collated` part cooks each placement as one piece per material slot, cut, side and zone,
+with each member's occlusion baked as it would be alone.
+`crates/ashlar/tests/lod_ladder.rs` and `crates/ashlar/tests/collated.rs` hold these rules.
+
 **Materials (`ashlar-surface`, `ashlar-material`).**
 The graph engine, the bake, the KTX2 export and the default `library:*` surfaces,
 including the reference reproductions (`brick`, `soi-cobblestone`, `grass`, `moss-carpet`),
@@ -132,6 +148,9 @@ so the per-cell hashes the library draws with land the same way on both.
 `the_gpu_bake_is_the_cpu_bake_within_the_conformance_budget` holds every shipped graph to that on a GPU,
 and `the_sine_and_cosine_are_bit_exact` holds the sine;
 both run under `just conformance` and were last run on one GPU, an RTX 4090.
+A GPU bake plans with `bake::device_plan`, which reads float and colour parameters from the kernels' uniform block,
+and `GpuBaker` keeps the pipelines it compiled, so a repeated bake, or one with a parameter moved, compiles nothing.
+`a_bake_with_a_parameter_moved_compiles_nothing_and_draws_the_cpu_bake` holds both halves of that on four library graphs.
 
 The masonry graphs are laid at real size, and `unit_materials_are_laid_at_real_size`
 in `examples/showcase/tests/materials.rs` holds each one's unit to its range.
@@ -155,6 +174,20 @@ It also adds:
   The unit tests in `crates/ashlar-bevy/src/world.rs` and the headless test in
   `crates/ashlar-bevy/tests/cooked.rs` hold this rule.
 - `AshlarLevelHold`, opt-in on a root, which takes levels no camera can reach out of play.
+
+`SurfaceQuality` compiles the stochastic lattice and parallax out of every surface and terrain pipeline in the app.
+`the_handheld_quality_draws_a_surface_without_its_lattice_and_parallax` in `crates/ashlar-bevy/tests/draw.rs`
+holds that `HANDHELD` draws what a material asking for neither draws.
+A streamed world keeps its prop files loaded for its life, and a structure's while a chunk placing it is near
+(`WorldAssetRetention`, `AshlarWorldAssets`), starting at most `WorldStreamingBudget::held_loads_per_frame` held loads a frame.
+
+**The content step (`ashlar-content`).**
+`Content` cooks buildings `jobs` at a time and bakes CPU material sets `jobs` at a time,
+sharing a `threads` budget that also caps `jobs`, and writes the same bytes whatever the count;
+`tests/pipeline.rs` compares one job with three, and `tests/thread_budget.rs` counts the process's threads.
+A cache keeps every bake and cook, keyed by its inputs and a format number.
+`write_materials_as` writes one bake in several copies, raw and block-compressed (BC7, BC5, BC6H with the `bc` feature),
+each with its own library, and a map whose bytes equal an earlier one in the same slot is written once.
 
 ### Draft
 
@@ -204,8 +237,8 @@ whose levels of detail keep a full-resolution border so neighbours at any two le
 and `WorldSpec` worlds cooked by `Content::write_world` and streamed by `AshlarWorld`.
 The streaming rule is held by the unit tests in `crates/ashlar-bevy/src/world.rs`
 and by one headless test in `crates/ashlar-bevy/tests/cooked.rs`.
-No example, tool or demo streams a world:
-the preview's `river-kingdom` scene composes the whole world into one mesh.
+The preview's `river-kingdom` scene composes the whole world into one mesh.
+`world-frames` in `tools/web-probe` streams it as an `AshlarWorld`, to measure it; no example does.
 
 **Showcase and web demo.**
 `examples/showcase` builds the scenes, including `hero-gallery`, `stone-keep`, `timber-cottage`,
@@ -215,6 +248,9 @@ and their tests (`examples/showcase/tests/keep.rs`, `cottage.rs`, `villa.rs`,
 and the unit tests in `src/hamlet.rs`) hold closed solids, walkable gates and doors,
 what each level of detail keeps, and a triangle budget.
 `examples/web` offers twelve of them in the browser, with live material re-baking on one thread.
+It loads the block-compressed maps where the adapter samples BC and falls back to the raw copy when they fail to load;
+`maps=raw` or `maps=bc` in the query string loads one copy and never the other.
+Its handheld quality draws with `SurfaceQuality::HANDHELD`.
 No terrain, organic or world scene is in the web demo or the integration template.
 
 ### Known gaps
@@ -247,17 +283,22 @@ Geometry:
 
 Levels of detail:
 
-- An element is dropped by its own size or kept by `far()` at every level;
-  there is no way to keep it through level 1 and drop it at level 2.
-  Small dressing such as a bridge's voussoirs draws out to 250 m.
-- A `Floorplan` wall builds a bay round each opening,
-  and at level 2 a bay round an opening narrower than 1.5 m drops,
-  leaving a full-height hole through the wall.
-- A sweep's bounds carry a 2.5 times mitre margin,
-  so a thin swept trim survives levels its section would leave.
-- Occlusion is baked once against level 0's geometry and used at every level.
-- `MeshedBuilding::from_props` and `with_props` place each prop's nearest level whatever the distance,
-  so a composed scene such as the preview's `river-kingdom` draws every tree at full detail.
+- An element can be kept longer than its size (`far`, `lod_size`) but not added late:
+  nothing exists only from level N, so a far level cannot swap a wall's pieces for one box.
+  A `Floorplan` wall still costs about four boxes per opening at level 2,
+  and a 40-storey tower about 300 pieces, seven a storey.
+- A `Floorplan` door, and a window with no pane, close by their own size with nothing filling them,
+  so from level 1 a door stands open onto the interior that level dropped.
+  The villa's front door is one, its leaf being an interior element.
+- A mesh two levels share keeps the nearer level's occlusion,
+  so a far tower carries the contact shadow of what its near level drew.
+- Collating parts cut the visible pieces of the metropolis's opening view 2.1 times (22,119 to 10,696), not five.
+  No per-storey, per-material grain reaches five, because a storey wears a dozen materials;
+  `LodPolicy::cell` reaches it at level 2 for 3.5 times the cooked bytes.
+- The keep, cottage, villa and hamlet are not collated.
+- The showcase's swept trim (the villa's hoods and sills, the cottage's gutters) drops at level 1 by the thin rule;
+  `lod_size` would keep it longer, and the showcase has not chosen.
+- `Content::write_building_with_props` bakes a scene with its props per level, and nothing in the repository calls it yet.
 
 Shading:
 
@@ -278,15 +319,26 @@ Shading:
 - A change to `AshlarWetness` or `AshlarWind` rewrites every surface material asset,
   which re-prepares each one's bind group.
 - The surface shader is one file of about 2,600 lines, with most features as runtime branches.
-  Whether a browser's GLSL compiler accepts it, and how long it takes, is unmeasured.
+  naga writes every pipeline the plugin builds as WebGL2 GLSL, which a test holds,
+  but no browser has been run on it since, so whether a driver compiles it, and how long that takes, is unmeasured.
+- `SurfaceQuality` is one setting for the whole app, not per camera,
+  and changing it recompiles every surface pipeline.
 - Terrain is authored as `AntiTilingMaterial` and drawn through a `TerrainSplatMaterial` twin.
 - Height maps are `R16Unorm`, which WebGL2 has only as an extension.
-  Baked maps are BC or uncompressed, with no ASTC or ETC2 for phones.
+- There is no texture set for phones. Maps ship raw or as BC, and a phone has no BC,
+  so it loads the raw copy at four bytes a texel.
+  The one encoder in the dependency tree, `ctt-intel-texture-compressor`, has ETC1 but no ETC2 alpha, no EAC and no ASTC.
+  ETC1 measured close to BC1 on base colour (37.7 dB mean over ten sets) and poorly on packed ORM (28.8 dB mean, 21 dB worst),
+  whose independent channels it smears; normals want EAC RG11, which nothing here encodes.
+  ASTC would cover all three and needs a C++ encoder (`astcenc`), which has not been measured.
 - Moving and wind-blown geometry writes no motion vectors,
   and a mirrored instance gets an inverted bitangent on the compact vertex path.
 - A GPU bake's pinned arithmetic roughly doubles the driver's compile time;
   `GpuBaker::with_arithmetic(Arithmetic::Plain)` trades it back for per-cell differences from the CPU bake.
   The pins hold against one driver by measurement and against others by reasoning.
+- At a moved `warping`, the cobblestone's GPU bake and CPU bake disagree on height by 6.4e-3
+  against a conformance budget of 1.2e-4, a texel tie at a moved cell boundary.
+  Its defaults agree; the disagreement was not chased.
 - A shader-delivered material draws with the GPU's own `sin` and unpinned arithmetic,
   so a graph that hashes cells with a sine can draw a cell differently live than in its bake.
 - `library:brick` repeats every 1.4 m with no anti-tiling, which would cut its courses,
@@ -300,14 +352,31 @@ Worlds and runtime:
 - Portal culling stops at five portals deep, so the far end of a long enfilade can be culled while in view,
   and it treats any thin slab between stacked rooms as open floor.
 - Nothing is drawn past a world's unload distance: no merged far chunks, no impostors for world props.
-- A chunk's terrain, structures and props appear as their own assets arrive, with no gating.
-- Splat layer arrays are stacked on the main thread,
-  and a layer map already loaded by a building may never become ready (inferred, not run).
+- A chunk's terrain is one file per chunk and is never held, so ground can arrive a frame or two after what stands on it.
+  Under the default retention a structure taken again past its release distance uploads in one 21-30 ms frame,
+  and an asset's first spawn creates its materials and maps in the frame it spawns
+  (17 ms of `prepare_assets` in one frame of the river kingdom).
+- Splat layer arrays are stacked on the main thread.
+  A layer whose image is in the main world without its pixels is loaded once more,
+  and one that waits five seconds logs a warning; no test drives that path.
 - River water level steps on the inside of a bend, roads step on tight bends,
   and the water ribbon is resampled differently at each level of detail.
 - `GeneratedWorld::compose_scene` merges parts of different structures that share an id.
 - Scatter stops short of chunk borders, and cooked neighbours can differ by under one quantisation step in height.
 - Where storage buffers are missing (WebGL2), a level's band has no hysteresis.
+
+Performance and measurement:
+
+- Shadows by day cost what they did. The pass did not cut casters,
+  so level 0 in the near cascades is what a day frame pays for natively.
+  Taking every caster first drawn at level 1 or 2 out of the shadow saved about half a millisecond at street level
+  and nothing from above, and lit distant streets that should be in shadow, so no shadow proxy was built.
+- `metropolis-large` is 13-14 ms a frame natively, most of it per-entity visibility work.
+- No browser number was taken after this pass: WebGPU, the WebGL2 frame with the GLSL fix,
+  the handheld quality and real phones are all unmeasured, and the phone gains are inferred.
+- A cold content step for the web demo is dominated by material bakes,
+  and running several cooks and bakes at once raises its peak memory by 29-42 % over a serial run.
+- Override variants bake a set per distinct colour; a masked tint that would let eight hull colours share two sets is designed, not built.
 
 Showcase:
 

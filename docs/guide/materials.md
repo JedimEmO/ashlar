@@ -624,6 +624,15 @@ per map; the bytes do not depend on the order.
 In this repository the showcase's writer is `examples/showcase/src/export.rs`,
 and `just materials` runs it into `assets/materials/`, which git ignores.
 
+`ashlar-content` is the writer a game uses.
+Its `Content::write_materials_as` bakes each set once and writes it in several copies,
+raw and block-compressed (`TextureEncoding`), each with its own library,
+and writes a map whose bytes equal an earlier map in the same slot only once;
+[the integration guide](integration.md#copies-for-different-devices) has the details.
+A GPU bake reads float and colour parameters from its kernels' uniform block (`bake::device_plan`),
+so a slider moved in a preview compiles nothing;
+the CPU bake folds them into the expression (`bake::plan`), and the two agree within the conformance budget.
+
 ## What a bake costs
 
 Baking is CPU work per material, and the cost is per texel, not per frame.

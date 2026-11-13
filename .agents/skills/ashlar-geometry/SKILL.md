@@ -203,8 +203,15 @@ placement belongs to the game that embeds the building.
   an element or union member by the middle of its three extents, so a long
   sill, mullion, rail or strip light goes at a distance however long it is.
   Union fine trim into one element per kind so it goes together, and mark
-  anything that glows and must read from afar — a crown of lights, a neon
-  line, a lamp — `Element::far()`. See ADR 0006 and its amendment.
+  anything that glows and must read from afar (a crown of lights, a neon
+  line, a lamp) `Element::far()`. To keep thin dressing longer than its size
+  but not forever, give it `Element::lod_size(metres)`: it is judged as that
+  size, so `lod_size(1.0)` lasts through level 1 of the default ladder and
+  goes at level 2. A size and `far` do not go together. An opening in a far
+  or sized element closes at the level that drops its fill, which is how
+  `Floorplan` keeps its exterior walls closed at every level; a door, or a
+  window with no pane, closes by its own size and can stand open onto a
+  dropped interior from level 1. See ADR 0006 and its amendments.
 - Two elements must not put same-facing faces on one plane in two materials.
   Drawn as parts they fight for depth there, and merged the kernel gives each
   coplanar triangle to one operand and the choice is not ours, so slivers of
@@ -301,6 +308,19 @@ in a `VisibilityRange` band. `docs/guide/integration.md` is the whole path, and
   be, so a large cell draws its near pieces twice for longer. A skyline clears
   `part_colliders` and `part_portals` before writing, or the plugin still
   spawns every collider. ADR 0006, amendment of 2026-09-28.
+- Occlusion is baked per level. A mesh a nearer level already cooked keeps
+  that record, shadows of what a coarser level dropped included; a mesh new
+  at a level is baked against what that level draws.
+- A kit placed hundreds of times should be `collated`
+  (`PartBuilder::collated()`): each placement cooks as one piece per material
+  slot, cut, side and zone instead of one per element, and still shares its
+  meshes. Mark glazing, lamps and anything a game swaps `standalone` so it
+  stays its own piece. A collated part refuses element ids starting
+  `collated:` and slots containing `:`. It changes the cooked file only.
+- Props follow the level: `BakedBuilding::with_props` gives each level the
+  prop level drawn where it starts, `MeshedBuilding::with_props_at(placed,
+  distance)` takes one distance and `with_props_seen_from(placed, eye)` each
+  prop's own. `from_props` and `with_props` are the nearest level.
 - A per-instance `Binding` with parameters becomes a material of its own at
   export (`flatten_overrides`). Distinct values are distinct bakes, so a few
   colours shared across many instances cost less than one per instance.

@@ -82,6 +82,13 @@ It is how every capture in this repository's history was made.
 `just references` renders a windowless gallery of every scene, three views each, into `target/references`.
 `--reference-scenes` narrows it, and `--reference-distance` and `--reference-view` set up close captures of a surface.
 
+Scenes of props, such as the grove and the river scenes, are built with each prop at its level of detail.
+A gallery builds such a scene once, from the eyes of all three views, and each prop takes the level its nearest eye calls for,
+so no view draws a prop coarser than its own distance asks.
+`--screenshot` builds it from its one eye. A window opens on the nearest levels,
+because the camera moves; the scene is not rebuilt when it crosses a level's band.
+In your own catalog, `Scene::seen_from` takes a closure from the eyes to the meshed scene.
+
 By day the gallery does not use the window's rig.
 It lights each scene in a studio of its own, `tools/ashlar-preview/src/studio.rs`:
 the same 14 000 lux sun, a sky of 3 200 lux that fills the shadows and is drawn as the backdrop,

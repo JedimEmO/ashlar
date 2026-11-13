@@ -233,6 +233,24 @@ their per-cell differences back. The bytes agree
 with the CPU bake to within one eight-bit code, which `just conformance`
 checks map by map and level by level.
 
+Compiling is most of what a GPU bake costs, so the baker keeps what it
+compiled. `GpuBaker` holds every compute pipeline and bind group layout under
+the kernel's text (its length and two hashes of it), shared by its clones,
+at most `gpu::KEPT_KERNELS` of them, dropping the one used longest ago.
+That only pays if a moved slider leaves the text alone, so a GPU bake plans
+with `ashlar_material::bake::device_plan` rather than `bake::plan`: every float
+and colour parameter stays an `Op::Param`, its value goes in `Plan::params`,
+and `GpuBaker::rasterise` writes the values into the uniform block every kernel
+already binds. Integers and switches are still folded, because they change the
+expression's shape. Measured on an RTX 4090 at 512, a brick bake takes 4.5 s
+cold and 0.1 s repeated, and a cobblestone bake with one parameter moved takes
+1.1 to 1.3 s with no kernel compiled, where folding the parameter cost 8.6 to
+14.7 s.
+`GpuBaker::compiles` counts real compiles, `kept_pipelines` what is held, and
+`forget_pipelines` lets go of all of it, which a game that bakes once at load
+wants afterwards. The CPU bake still plans with `bake::plan`, so nothing the
+content step writes moves.
+
 A plane goes to the next dispatch as sixteen bytes a texel, and it is packed and
 written **once per bake**: the dispatch for each plane and the one for the
 material's outputs share a single cache of uploaded textures, so the outputs
@@ -322,6 +340,15 @@ over that same partition, texel for texel at 256 squared:
   either side of a rounding boundary. It prints what each bake cost, which is
   the other reason it exists — a runtime bake is paid for in front of a frame.
 
+Two more cases hold the pipeline cache:
+`a_second_bake_of_a_graph_compiles_nothing_and_draws_the_same_bytes` bakes
+every dispatchable library graph twice on one baker, and
+`a_bake_with_a_parameter_moved_compiles_nothing_and_draws_the_cpu_bake` moves
+float and colour parameters one at a time and holds one moved bake per graph
+to the CPU bake at that value. The cobblestone's `warping` is not among them:
+moved, its GPU and CPU heights differ by 6.4e-3 against a budget of 1.2e-4, a
+texel tie at a cell boundary that the defaults do not hit, and it is open.
+
 The bound textures of the first three cases are uploaded as `Rgba32Float`
 holding the CPU planes' own numbers rather than as the eight-bit images a
 shipped material binds, so what is under test is the runtime half alone; the
@@ -346,3 +373,22 @@ fractional bits of subtexel precision where a CPU plane carries all of them.
 A run that lands near a budget has found something; the fix belongs in the
 emitter, not in the budget. Each case prints its own worst difference, which is
 the number to read rather than the pass.
+
+`tests/web_limits.rs` is the other GPU file, and it holds the browser.
+Its first half counts the textures each surface variant declares against
+WebGL2's sixteen, with no device. Its GPU half opens Bevy's renderer on
+wgpu's `downlevel_webgl2_defaults`, draws every surface a web build can draw
+through five cameras (the web demo's desktop and handheld tiers, one that
+tonemaps in the shader, one with a depth prepass and one with `DistanceFog`),
+and takes every pipeline with an `ashlar/` shader out of Bevy's pipeline
+cache. It composes both stages again with the shader defs only a `wasm32`
+WebGL2 build sets, validates each module with the capabilities wgpu's GL
+backend grants, and writes it with naga's GLSL ES 3.00 writer, which is what a
+browser's WebGL2 is handed. With `--features strands` it adds the strand wind
+material. It asserts it saw the terrain, the compact vertex, the prepass,
+MSAA, the handheld quality, the impostor and the sky, so an empty scene cannot
+pass. This is why the shader takes its maps' last mip level from the uniform
+(`flags.y` and `.z`, written when the bind group is made) rather than calling
+`textureNumLevels`, and why water reads no prepass depth under `WEBGL2`. It
+needs naga's `glsl-out`, a dev-dependency, and `just draw` runs it.
+

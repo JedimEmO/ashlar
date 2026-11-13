@@ -340,3 +340,61 @@ Both versions read. The loader chooses by the version word, a cooked file's
 meshes are made in the loader (an asset loader runs on the IO pool) and live
 in the render world alone, and since a mesh with no CPU copy cannot be measured
 the spawned piece carries the box the file recorded.
+
+## Amendment, 2026-11-13: closed walls, sized elements, occlusion per level, collated parts
+
+### The problem
+
+The thin rule judged every element on its own, and four things went wrong with it.
+`Floorplan` slices a wall with openings into piers, lintels, sill walls and collars,
+and at level 2 (1.5 m) each was thin, so the villa was a roof on posts
+and a 21.8 m² wall kept 2.7 m² of itself.
+An element could be kept at every level (`far`) or judged by its own size, and nothing between:
+a bridge's voussoirs drew to 250 m because there was no way to say "through level 1".
+Every level was shaded by an occluder tree built from level 0,
+so a floor that stood beside a tower at level 0 kept the tower's shadow at level 1, where the tower was gone.
+And the metropolis was 70,593 pieces at level 0, about a dozen per placed storey,
+which is what the frame paid for long before the triangles.
+
+### Decision
+
+An element can be judged at a stated size: `Element::lod_size(metres)`.
+A level whose `min_feature` is at most that size keeps it whole, every member and hole, as it keeps a far element;
+a coarser level leaves it out. The size is finite and at least zero, and not set with `far`.
+
+An opening in a far or sized element, a cutter that carries a portal, closes at the level that drops its fill.
+`Floorplan`'s exterior wall pieces and slab aprons are far,
+and a window's frame and pane are judged at the opening's own size,
+so pane, frame and hole go together. Partitions are not far.
+
+Occlusion is baked per level. Levels cook nearest first;
+a mesh a nearer level already cooked, at the same pivot and placements, keeps that record,
+and a mesh new at a level is baked against that level's own occluders, gathered only when such a mesh turns up.
+
+A part can be *collated* (`PartBuilder::collated`): each placement cooks as one piece per material slot, cut, side and zone,
+id `collated:<slot>[:cut][:interior][:<n>][:room=<id>]`, with each member's occlusion baked as it would be alone.
+`CookedElement::members` names what a collated piece draws,
+so `ashlar-bevy` can hand it over to the cells of a concatenated level that hold those members.
+A `standalone` element stays its own piece. The meshed building, colliders, portals and shadows are unchanged.
+
+### Alternatives
+
+- *One box per wall at a coarse level.* The smallest far mesh, but level 0 is meshed from the authored recipe,
+  so it needs a far-only stand-in that level 0 leaves out, an API in `ashlar` and `ashlar-manifold`. Not built.
+- *A tolerance between occluder sets.* A mesh baked against a later set took the earlier record when the bakes agreed within eight steps of 255.
+  It recovered little, because most rebaked meshes differ by more where a neighbour really shaded them.
+- *Merge groups per storey and material.* A unique mesh per storey: about 4.2 million unique triangles at level 0 of the metropolis against 110 thousand.
+- *`LodPolicy::cell` at level 2.* 429 pieces where collating leaves 9,997, for 16.9 MB of cooked file against 4.7 MB.
+
+### What it costs
+
+Closed walls add 132 to 304 triangles at level 2 on the showcase's houses, about four boxes per opening.
+A door, and a window with no pane, have no fill and close by their own size,
+so from level 1 a door can stand open onto the interior that level dropped.
+A mesh two levels share keeps the nearer level's shading, the contact shadow of what the far level dropped included;
+by day, metropolis towers at levels 1 and 2 changed 5 to 6 % of pixels against baking every mesh of each level anew.
+Per-level occlusion with this sharing cooks the metropolis in about the time and bytes of level-0 occlusion
+(82 s and 4.77 MB, one run).
+Collating cut the opening view's visible pieces 2.1 times, not the five that was the target,
+and no per-storey, per-material grain reaches five: a storey wears a dozen materials.
+A 40-storey tower is still about 300 pieces at level 2.

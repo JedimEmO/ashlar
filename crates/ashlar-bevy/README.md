@@ -152,6 +152,13 @@ material is in `Assets<AntiTilingMaterial>`, not `Assets<StandardMaterial>`;
 its standard half is its `base`. `cargo run --release --example anti_tiling -p
 ashlar-bevy` compares the two.
 
+The lattice reads each map three times and once more for its mean, and parallax
+marches the height map up to a dozen times. A phone does not have that fill
+rate. Insert `SurfaceQuality::HANDHELD` (it is in the prelude) before the plugin
+is built, and both are compiled out of every surface and terrain pipeline in the
+app, so a wall is three reads. The setting is per app, not per camera, and
+changing it later recompiles every surface pipeline once.
+
 ## Without the plugin
 
 A game that meshes at runtime, or that wants its own spawn logic,
@@ -222,9 +229,12 @@ upload is the game path, `tests/materials.rs` needs `runtime-bake`,
 `tests/shaders.rs` needs `shader`, and `tests/conformance.rs` needs `gpu-bake`
 and `shader`. `just ci` runs the workspace, where the preview turns all four on.
 
-Everything here runs headless on `MinimalPlugins`, except `tests/conformance.rs`,
-which compares the GPU bake with the CPU bake on a real device and runs under
-`just conformance`.
+Everything here runs headless on `MinimalPlugins`, except the tests that need a
+device, which are `#[ignore]`d. `tests/conformance.rs` compares the GPU bake
+with the CPU bake and runs under `just conformance`. `tests/draw.rs` draws fixed
+studios and asserts on pixels, and `tests/web_limits.rs` writes every pipeline
+the plugin builds as WebGL2's GLSL ES 3.00 through naga, as a browser would get
+it; `just draw` runs both.
 
 ## Documentation
 

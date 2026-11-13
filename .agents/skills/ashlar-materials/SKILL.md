@@ -173,7 +173,10 @@ Each of these is stated in full, with the check that enforces it, in
   panels and form lines get `AntiTiling::macro_only()`, because the lattice
   cuts a pattern where two cells meet. `cargo run --release -p ashlar-bevy
   --example anti_tiling -- --material <key> --screenshot <path>` shows a graph
-  both ways.
+  both ways. A game that inserts `SurfaceQuality::HANDHELD` compiles the
+  lattice and parallax out of every surface for the whole app, so on a phone
+  the repeat shows again and the relief is the normal map's alone; judge a
+  material's repeat with that in mind if it ships to phones.
 - **Extra shading profiles live on `MaterialDefinition` (`ashlar-surface`)**
   and are drawn by `ashlar-bevy`'s `AshlarSurfaceMaterial`
   (`AntiTilingMaterial`) with no extra pipeline. Clearcoat, anisotropy and

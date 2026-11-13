@@ -120,8 +120,21 @@ one per structure and one per scattered prop, each spawned as any cooked file is
 At most `WorldStreamingBudget::chunks_per_frame` chunks start in one frame, nearest first, one by default,
 because starting every chunk that came into range at once is a hitch.
 
-What a streamed chunk does *not* do is wait for itself.
-Terrain, buildings and props appear as their own files finish loading, so a tree can stand in the air for a frame or two.
+A world also keeps files loaded beyond the chunks that place them, as `AshlarWorld::retention` says.
+Without that, the last chunk to place a file frees it, its meshes and its spawn template with it,
+and the next chunk to place it reads, decodes and uploads it again on the frames it arrives.
+The default, `WorldAssetRetention::Props`, holds every prop for the world's life,
+because props repeat and are few,
+and holds a structure from when a chunk placing it comes within 1.5 times the unload distance
+until none is within twice it, because structures are mostly one per place and can be many.
+`Everything` holds every structure as well, and `Nothing` holds nothing.
+Held files start loading a few per frame, nearest first (`WorldStreamingBudget::held_loads_per_frame`, four by default),
+and `AshlarWorldAssets` on the world says which are held.
+
+So a chunk that streams in reads no structure or prop file, as long as its files were held in time.
+It still reads its terrain, which is one file per chunk and never held,
+so ground can arrive a frame or two after what stands on it.
+A material's maps load the first time something wearing it spawns, and stay loaded after.
 Nothing is drawn past the unload distance either: there are no merged far chunks and no impostors for world props yet.
 
 ## Portal culling

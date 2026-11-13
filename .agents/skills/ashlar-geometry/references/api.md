@@ -86,8 +86,9 @@ with `unit()`, `index()` and `tangents()` helpers.
 | `.cut_material(self, slot: impl Into<String>) -> Element` | Bind faces created by cutters to a second slot; the mesher splits the element into outer and cut batches. |
 | `.uv(self, mode: UvMode) -> Element` | Choose the texture projection. |
 | `.collision(self, collision: Collision) -> Element` | Declare a static proxy derived by the mesher. |
-| `.standalone(self) -> Element` | Keep this element its own mesh in a merged building. |
-| `.far(self) -> Element` | Keep this element at every level of detail however thin it is: lights, neon, signs. |
+| `.standalone(self) -> Element` | Keep this element its own mesh in a merged building, and its own piece in a collated part. |
+| `.far(self) -> Element` | Keep this element at every level of detail however thin it is: lights, neon, signs. An opening in it still closes where its fill goes. |
+| `.lod_size(self, metres: f64) -> Element` | Judge this element as `metres` at every level: kept whole where `min_feature <= metres`, dropped beyond. Finite, at least zero, not with `far`. |
 | `.interior(self) -> Element` | Declare `Side::Interior`; a group is split by binding and side. |
 | `.slot_for(&self, origin: FaceOrigin) -> &str` | The slot a face wears: cutter slot, cut slot, main slot. |
 
@@ -159,6 +160,7 @@ is the editable, Serde-facing form; `SCHEMA_VERSION` is 1.
 | `BuildingBuilder::material(self, slot, material)` | Default binding for a slot. |
 | `BuildingBuilder::binding(self, slot, binding: Binding)` | Default binding with parameter values. |
 | `BuildingBuilder::merged(self)` | Union elements by group instead of drawing parts; gives up instancing. |
+| `PartBuilder::collated(self)` | Cook each placement as one piece per slot, cut, side and zone (`collated:<slot>...`); keeps instancing. Refuses element ids starting `collated:` and slots holding `:`. |
 | `BuildingBuilder::group(self, group: MergeGroup)` | Declare a group; `MergeGroup::new(id).storey(n)`. |
 | `BuildingBuilder::room(self, room: Room)` | Declare a box volume; `Room::new(id, size).placed(pose).group(id).portal(id)`. |
 | `BuildingBuilder::build(self) -> Result<Building, ValidationError>` | Validate the whole assembly and resolve attachments. |

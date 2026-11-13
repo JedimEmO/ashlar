@@ -427,6 +427,7 @@ use it for glass, lights, doors and anything else that moves or is swapped.
 `Element::far()` is the level-of-detail twin of that:
 a coarser level drops what is thinner than its feature size, and a far element stays anyway,
 which is what a neon line or a crown of lights wants.
+"Levels of detail" below has the rest of that rule.
 
 What comes back is `MeshedBuilding::groups`: a `MergedGroup` per group, split into a `GroupBatch` per binding and side.
 The material follows the face and not the mesh it happens to be in.
@@ -477,7 +478,7 @@ It still meshes every unmerged building.
 ### Pieces
 
 `MeshedBuilding::pieces()` yields group batches first and element pieces after them.
-A `Piece` carries a `PieceOrigin`, which is `Element { instance, part, element, slot, is_cut }` or `Group { group, batch }`,
+A `Piece` carries a `PieceOrigin`, which is `Element { instance, part, element, slot, is_cut, members }` or `Group { group, batch }`,
 beside its `storey`, `side`, `pose`, `mesh` and `binding`.
 A group piece's pose is the identity, because a group is already in building space.
 
@@ -517,6 +518,71 @@ A portal cutter cannot sit under an `Array` or a `Mirror`, because its frame wou
 `just preview --scene interior` is a small house built this way.
 `PageUp` and `PageDown` move the highest storey shown and `I` hides the exterior,
 which is a top-down game's whole culling policy in a dozen lines.
+
+### Levels of detail
+
+A coarser level is the recipe simplified by a `LodPolicy`, which drops what is thinner than the level's `min_feature`.
+Thin is the middle of a solid's three extents, so a long sill twenty centimetres deep is thin from across a street.
+Three element settings change what a level keeps:
+
+```rust
+Element::new("neon", neon_line(), "neon").far()                 // every level
+Element::new("quoins", quoin_line(), "stone").lod_size(1.0)     // through level 1 of the ladder
+Element::new("canopy", canopy(), "canvas").lod_size(0.0)        // level 0 only
+```
+
+Observe that `lod_size` names a size, not a level.
+A level whose feature size is at most that size keeps the element whole, every member and every hole, as it keeps a far one;
+a coarser level leaves it out.
+With `LodPolicy::ladder()`, whose levels drop under 35 cm and under 1.5 m, `lod_size(1.0)` lasts through level 1.
+The size is finite and zero or more, and an element takes either `far` or a size, never both.
+
+A wall kept for the distance must not stand open where its window has gone,
+so an opening in a far or sized element, a cutter that carries a portal, closes at the level that drops its fill.
+`Floorplan` relies on this: its exterior wall pieces and slab aprons are far,
+and a window's frame and pane are judged at the opening's own size, so pane, frame and hole go at one level.
+Partitions are not far, so a coarse level judges them by their own size.
+A door, and a window with no pane, close by their own size with nothing in them,
+so from level 1 a door can stand open onto the interior that level dropped.
+Fill such a door with an element marked `lod_size` if the view reaches it.
+
+Occlusion is baked per level.
+Levels cook nearest first, and a mesh a nearer level already cooked keeps that level's record;
+a mesh new at a level is baked against what that level draws, so a far level carries no shadow of a tower it dropped.
+The cost is that a mesh two levels share keeps the nearer level's shading, the near level's contact shadow included.
+
+Props follow the level too.
+`MeshedBuilding::with_props_at(placed, distance)` appends each prop at the level `Prop::level_at` gives for that distance,
+`with_props_seen_from(placed, eye)` at the level of each prop's own distance from `eye`,
+and `BakedBuilding::with_props` gives every building level the prop level drawn where that level starts.
+`from_props` and `with_props` are the same calls at 0 m.
+
+### Collated parts
+
+A city storey placed a thousand times is a dozen elements each time, and each is a piece the renderer pays for.
+`PartBuilder::collated()` cooks each placement of the part as one piece per material slot, cut, side and zone:
+
+```rust
+let storey = Part::builder("kit:storey")
+    .element(Element::new("slab", slab(), "concrete"))
+    .element(Element::new("wall", wall(), "concrete"))
+    .element(Element::new("pane", pane(), "glass").standalone())
+    .collated()
+    .build()?;
+```
+
+The slab and the wall become one piece, `collated:concrete`, while the pane stays its own piece under its own id,
+because glazing and lamps are what a game swaps.
+A collated piece's id is `collated:<slot>[:cut][:interior][:<n>][:room=<id>]`,
+and `CookedElement::members` names the elements it draws.
+Each member's occlusion is baked as it would be alone, and every placement still shares its part's meshes,
+so the file grows only where two elements used to share one mesh record
+or a coarser level drops one member of a slot.
+Validation refuses an element id starting `collated:` and a slot holding `:` in a collated part, since either would make two ids equal.
+
+Collating applies to the cooked file alone; the meshed building, colliders, portals and shadows are unchanged.
+It is not `LodPolicy::cell`, which copies a level into building space and gives up instancing.
+The showcase's metropolis, collated, cooks to 31,816 pieces at level 0 against 70,593 uncollated.
 
 ### Sweeps, lofts, intersections and deformers
 

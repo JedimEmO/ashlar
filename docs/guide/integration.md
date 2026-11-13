@@ -89,6 +89,8 @@ bakes every material the library names into KTX2 maps,
 and meshes each building at every level of detail.
 `Content::write_materials` and `Content::write_building` do the two halves separately,
 when a game wants to bake materials once and buildings many times.
+`Content::write_building_with_props` bakes a building with props on every level,
+each at the prop level drawn where that building level starts.
 
 What lands in the asset directory:
 
@@ -105,6 +107,41 @@ so a game that is running while the step runs never reads half a file.
 
 `Content::resolution` bakes every material at one size instead of each definition's own.
 A lower one is the right call while iterating, and the definition's own for a release.
+
+### Threads, jobs and the cache
+
+A content step for a city spends minutes in two places: cooking the largest building and baking materials.
+`Content::jobs` says how many units of work run at once, two by default:
+`write_buildings` (and `ship`) cooks that many buildings side by side on a thread each,
+and `write_materials` bakes that many CPU material sets at once, sharing the budget `Content::threads` sets.
+`threads` also caps `jobs`, so a step given four threads never runs more.
+The files are the same bytes whatever the count, which `tests/pipeline.rs` holds.
+Several cooks at once cost memory: the web demo's step peaks 29-42 % higher than one cook at a time.
+
+`Content::cache` keeps every bake and cook in a directory, keyed by its inputs and a format number,
+so a rerun with nothing changed writes the same files in about a second.
+The key holds inputs, not code: a cache kept across a change to the cook or the bake must be cleared,
+or kept one directory per build of the step, which is what the web demo's step does.
+
+### Copies for different devices
+
+A desktop GPU samples block-compressed maps at a quarter of the memory of raw ones, and a phone does not sample them at all.
+`Content::write_materials_as` bakes each set once and writes it in as many copies as you name,
+each a `MaterialOutput` with its own directory and `TextureEncoding`, and each with its own library.
+A block-compressed copy (`TextureEncoding::BlockCompressed`: BC7 colour and packed maps, BC5 normals,
+BC6H emissive and no height map) needs the `bc` feature.
+Within one call, a map whose bytes equal an earlier one in the same slot is written once, and both libraries name that file.
+Two outputs in one directory are refused with `ContentError::SharedOutput`.
+
+The game picks a library by what the adapter can sample:
+Bevy's `CompressedImageFormatSupport` resource holds `CompressedImageFormats::BC` where BC is available.
+`AshlarPlugin` logs a warning on an adapter without it,
+because a block-compressed map will not load there and the game has to load a raw copy.
+The web demo writes `materials/` and `materials-bc/`, loads the second where it can,
+and loads the first when the second fails to load; `maps=raw` and `maps=bc` force one.
+There is no copy for phones yet: neither ETC2 nor ASTC is written.
+
+`Content::collision_files(false)` leaves the `.collision` file out of every building written, for a client that never collides.
 
 ## The game
 
@@ -197,7 +234,13 @@ That may seem strange for a sill three metres long, but twenty centimetres deep 
 A dropped opening is not a hole in the wall at a distance;
 the facade texture carries the window from there.
 Something thin that still reads from afar because it glows, a neon line or a crown of light,
-is authored `Element::far()` and stays at every level.
+is authored `Element::far()` and stays at every level,
+and something that should last longer than its size, such as a line of quoins,
+takes `Element::lod_size(metres)` and is judged as that size.
+A `Floorplan`'s exterior walls are far, and an opening in them closes at the level that drops its window,
+so a wall is never a hole at a distance.
+Occlusion is baked per level, and props follow the level of the building they are added to;
+[the recipes guide](recipes.md#levels-of-detail) has both rules.
 
 `LodPolicy::ladder()` is the default: as authored to 60 metres,
 then no interiors, nothing thinner than 35 cm and half the segments to 250 metres,
@@ -212,7 +255,11 @@ Measured on the showcase (triangles drawn, every instance counted):
 | Sci-fi colony | 119,182 | 48,130 | 19,292 |
 | Corporate block | 41,132 | 33,696 | 14,116 |
 
-Level zero is where the cost is, and it is only ever drawn within sixty metres of the camera.
+Level zero is where the triangles are, and it is only ever drawn within sixty metres of the camera.
+Past a few thousand pieces in view, it is the pieces that cost the frame.
+A part authored `collated` cooks each placement as one piece per material slot and side,
+which cooks the metropolis to 31,816 pieces at level 0 against 70,593, and every placement still shares its meshes;
+[the recipes guide](recipes.md#collated-parts) shows it.
 
 ### Concatenated levels
 

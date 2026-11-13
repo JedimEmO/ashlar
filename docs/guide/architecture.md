@@ -101,10 +101,13 @@ Baked always means the content step's output, a file a game ships:
 a *baked texture set* is a material's KTX2 maps, a *baked building* an `.ashlar` file,
 and a *baked strand set* a `set.strands` file.
 
-**Merged, standalone, far.**
+**Merged, collated, standalone, far.**
 A *merged* building unions its elements by *merge group*, usually a storey, into one solid.
-A *standalone* element stays its own mesh anyway: glass, lights, doors.
+A *collated* part keeps its elements apart as solids but cooks each placement as one piece per material slot,
+so a kit keeps its instancing and loses most of its pieces.
+A *standalone* element stays its own mesh and its own piece anyway: glass, lights, doors.
 A *far* element stays at every level of detail, however thin: a neon line, a crown of lights.
+An element with a *level-of-detail size* (`Element::lod_size`) is judged as that size, so it lasts as long as the size says.
 
 **Room, portal.**
 A *room* is a declared box volume with a storey, and a *portal* an opening a door or window cutter publishes.
