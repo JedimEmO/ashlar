@@ -4,6 +4,15 @@ Status: accepted, 2026-09-20, and implemented as decided. The timings this
 decision rests on were measured first, and are at the end; what building it
 changed is marked where it changed.
 
+Status note, 2026-11-13: the damage half of this record is removed from the
+code. `Damage`, `DamageLog`, `GroupSolids`, `mesh_building_with_damage`,
+`FaceOrigin::Damage`, the damage server example and the preview's blast tool
+are gone, and a face's origin is `Body` or `Cutter(k)`. Merged buildings, face
+provenance, cutter slots, sides, rooms and portals stand as decided. Damage
+would come back as offline fracture baked by the content step (see
+`ROADMAP.md`), not as a runtime kernel. The record below is kept as it was
+written.
+
 ## Context
 
 A building is drawn as the parts it was authored from. `mesh_building` meshes

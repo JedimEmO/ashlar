@@ -31,7 +31,8 @@ The *game* links none of that.
 It adds `AshlarPlugin`, spawns an `AshlarBuilding` with a building file and a material library,
 and gets meshes, levels of detail, collision proxies and rooms back.
 This may seem like a lot of ceremony for a game that could bake at startup, but the split is the point:
-a shipped game has no C++ toolchain in its build and spends no frame time baking.
+a shipped game never builds the solid kernel and spends no frame time baking.
+It does still need a C++ compiler, because `ashlar` uses `meshopt`, which compiles a small C++ library.
 
 ## Where to go from here
 

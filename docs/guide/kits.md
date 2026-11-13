@@ -33,7 +33,7 @@ Every bay is one part placed many times, so a forty-storey tower is a few dozen 
 
 `corporate-merged` and `corporate-block-merged` are the same buildings merged by storey.
 A merged building unions each storey into one solid, which removes the seams between parts
-and makes the storey the unit a hit re-meshes; shift-click one in the preview to blast a hole in it.
+and gives each storey one mesh in place of its parts.
 
 ## The house
 

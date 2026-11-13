@@ -21,8 +21,8 @@ the same way (see the crate docs in `src/lib.rs`).
 - `src/references.rs` — the headless gallery and its `manifest.tsv`.
 - `src/panel.rs` and `src/reload.rs` — the parameter panel, and reloading a
   graph library RON file when it changes on disk.
-- `src/blast.rs` — shift-click to blast a merged scene, and `--blast` to do
-  it from the command line.
+- `src/walk.rs` — the first-person walk mode (`--walk`, or `G`), colliding
+  with the drawn triangles, for rooms, stairs and terrain at eye height.
 
 ## Examples and scripts
 

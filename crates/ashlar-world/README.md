@@ -1,38 +1,55 @@
 # ashlar-world
 
-Declarative multi-chunk world authoring, cross-chunk terrain and foundation
-stitching, biome prop scatter, and serializable streaming manifests
-(`ashlar::WorldManifest`) for [`ashlar`](https://github.com/JedimEmO/ashlar).
+Worlds of several terrain chunks for the [`ashlar`](https://github.com/JedimEmO/ashlar) content step:
+a `WorldSpec` names the chunks, the rivers and roads that cross them, the buildings that stand on them
+and the props scattered over them, and `generate_world` turns it into stitched terrain chunks,
+a catalogue of props and a `WorldManifest` a game streams.
+It links no Bevy, does no file IO and links no solid kernel.
 
-No Bevy, no IO, and no native solid kernel (`ashlar-manifold`).
+```rust
+use ashlar_world::{WorldBiome, WorldSpec, generate_world};
 
-## Responsibilities
+let spec = WorldSpec::new("demo:valley", 7, 52.0, WorldBiome::RiverValley)
+    .with_rect_chunks(0..=1, 0..=1);
+let world = generate_world(&spec)?;
+assert_eq!(world.terrain_chunks.len(), 4);
+# Ok::<(), ashlar_world::WorldError>(())
+```
 
-- **`WorldSpec`**: Defines chunk grid coordinates (`ChunkCoord`), chunk
-  dimensions, biome terrain templates, continuous cross-chunk `RiverSpline`s and
-  `PathSpline`s, placed architectural `WorldStructure`s with automatic
-  cross-border `BuildingPad` grading and bridge deck-to-road approach ramps, and
-  seeded `BiomeScatterRule`s.
-- **Zero-seam multi-chunk stitching**: Generates per-chunk
-  `ashlar_terrain::TerrainSpec`s sharing world-space pads, roads and rivers so
-  shared boundary vertices agree in height, surface normal and 4-layer splat
-  weights, while suppressing interior skirts (`skirt_edges` enabled only on
-  outer world perimeter edges).
-- **Deduplicated asset catalog & `WorldManifest`**: Emits a RON-serializable
-  `WorldManifest` partitioning terrain chunks, structures and scattered props by
-  chunk coordinate for offline cooking (`ashlar-content::Content::write_world`)
-  and hysteresis camera-distance streaming (`ashlar-bevy::world::AshlarWorldPlugin`).
+What a spec holds:
+
+- Chunks as `[x, z]` coordinates on a square grid of `chunk_size` metres,
+  and a `WorldBiome` that picks the terrain preset.
+- `RiverSpline`s and `PathSpline`s in world coordinates, carved into every chunk they cross.
+- `WorldStructure`s: a building key, a position and a `StructurePad` graded into the terrain.
+- `WorldPropArchetype`s (trees, rocks, deadwood and reeds from `ashlar-organic`),
+  placed by hand as `WorldHeroProp`s or scattered by `BiomeScatterRule`s.
+- The distances a game streams chunks at, measured to the nearest point of a chunk's square.
+
+Neighbouring chunks are generated from the same world-space height, pads, roads and rivers,
+so at their shared border they agree in height, normal and splat weights,
+and only the outer border of the world gets skirts.
+Terrain levels of detail keep the border at full resolution, so the border still agrees between two chunks at different levels.
+After cooking, positions are quantised per mesh, so two neighbours can differ by under one quantisation step.
+The same seed and spec give the same manifest and bytes on one machine.
+
+`ashlar_content::Content::write_world` cooks the result for a game,
+and `ashlar-bevy`'s `AshlarWorld` streams it.
+`GeneratedWorld::compose_scene` joins everything into one building and a prop list instead,
+which is how the preview shows a world; it merges parts of different structures that share an id.
 
 ## Layering
 
 ```text
-ashlar                 the domain and WorldManifest wire types.
-  <- ashlar-organic    pure-Rust rocks, cliffs and trees.
-  <- ashlar-terrain    pure-Rust terrain chunks, rivers and roads.
+ashlar                 the domain and the WorldManifest wire types.
+  <- ashlar-organic    rocks, cliffs, trees and deadwood.
+  <- ashlar-terrain    terrain chunks, rivers and roads.
   <- ashlar-world      <- you are here. Multi-chunk world assembly.
-  <- ashlar-content    cooks every referenced chunk, building and prop to disk.
-  <- ashlar-bevy       streams chunks from WorldManifest with zero content dependencies.
+  <- ashlar-content    cooks every chunk, building and prop, and the manifest.
+  <- ashlar-bevy       streams chunks from the manifest, with no content crate linked.
 ```
+
+The [worlds guide](https://github.com/JedimEmO/ashlar/blob/main/docs/guide/worlds.md) walks through the whole path.
 
 ## Licence
 

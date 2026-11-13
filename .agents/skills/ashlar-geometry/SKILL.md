@@ -26,13 +26,22 @@ error path.
   `mirrored` when one closed surface is wanted.
 - A `Geometry` is a tree. The primitives are `cuboid`, `chamfered_cuboid`,
   `cylinder`, `extrude`, `revolve` (a `[radius, height]` profile turned about
-  Y, for domes, pods and tanks), `sweep_profile` (a `Profile2D` swept along a
-  `Spine3D`, with optional `CapBevel`), `loft` (`LoftStation` cross-sections
-  skinned along +Y or a `Spine3D`) and `hull`; `subtract`, `union`,
-  `intersect`, `arrayed`, `mirrored` and spatial deformers (`tapered`,
-  `twisted`, `bent`, `warped`) wrap an existing tree in a new node. Every node
-  carries its own `Pose`, applied after the node evaluates, expressed in the
-  parent node's frame.
+  Y, for domes, pods and tanks), `extrude_profile` and `revolve_profile` (the
+  same over a `Profile2D`), `sweep_curve` (a `Profile2D` swept along a
+  `Spine3D`; `sweep`, `sweep_closed` and `sweep_tapered` take plain points),
+  `loft` (`LoftStation` cross-sections, each on its own pose) and `hull`;
+  `subtract`, `union`, `intersect`, `arrayed`, `mirrored` and the deformers
+  (`tapered`, `twisted`, `bent`, `sculpt_wobble`, or `deform` with any
+  `Deformer`) wrap an existing tree in a new node. `CapBevel` chamfers or
+  fillets the caps of a `cylinder` or an extrusion (`with_cap_bevel`), not of a
+  sweep. Every node carries its own `Pose`, applied after the node evaluates,
+  expressed in the parent node's frame.
+- Sweeps and lofts are validated for local folds and tangles, turns over about
+  133 degrees, and closed sweeps that taper or twist by less than whole turns;
+  two distant parts of one sweep are not compared. A pointed arch needs a rise
+  of at least half its width. A deformer's `max_edge` is a uniform edge split
+  by the kernel before the warp (`0.0` for none), and the kernel's refine is
+  the one call a badly built kernel crashes on.
 - An instance is placed at a pose or attached by sockets. A `Socket` is a
   named frame on a part. `Instance::attach` derives the pose at build time and
   writes it into the instance, so nothing downstream knows an attachment
@@ -161,9 +170,12 @@ placement belongs to the game that embeds the building.
   part axes with one origin, so a wall of modules tiles continuously, but an
   angled face is foreshortened and a face seen from the far side is mirrored.
   `Cylindrical { axis }` puts arc length along U with one seam and falls back
-  to the plane mapping for caps; `Sweep` maps cross-section perimeter around U
-  and spine arc length along V. `Element::uv_transform(UvTransform)` scales,
-  rotates or offsets an element's UVs in metre space.
+  to the plane mapping for caps. `Triplanar` is `Box` without the mirroring.
+  `Intrinsic` keeps a sweep's or loft's own UVs: arc length in metres along U
+  and the profile perimeter normalised to 0..1 along V, the same alone, cut or
+  merged. `TrimBand { v_min, v_max, u_scale }` maps those into one band of a
+  trim sheet, a triangle at a time. `Element::uv_transform(UvTransform)`
+  scales, rotates or offsets an element's UVs in metre space.
 - Welding shares vertices where position, normal, UV and cut flag agree within
   `WELD_TOLERANCE`; creases, UV seams and the edge of a cut stay split. It is
   an optimization and never a repair, so a hole in a mesh is a geometry
@@ -222,21 +234,28 @@ placement belongs to the game that embeds the building.
   unique within one geometry. Mark the wall's cutter, not the liner's.
   `Room::new(id, size)` declares a box volume with a pose, a group and the
   portal ids opening onto it; it is data and is never meshed.
-- Interactive picking and incremental re-meshing are built into the domain and
-  mesher. `MeshedBuilding::pick_ray(origin, direction)` and `resolve_face`
-  trace a building-space ray to the exact `(instance, part, element,
-  cutter_index, material_slot, is_cut)` provenance of the hit triangle, and
-  `ashlar_manifold::CachedMesher` caches evaluated parts by
-  `Part::content_hash()` so editing one part or moving an instance re-evaluates
-  only what changed.
+- `Floorplan` (with `StoreyPlan`, `RoomSpec`, `DoorSpec`, `WindowSpec` and
+  `Cutout`) compiles storeys of rooms into a whole `Building` with walls,
+  openings, portals, slabs and millwork, through `build` or `into_builder`.
+  Rooms must be axis-aligned rectangles that do not overlap; errors are at
+  `storeys[s].rooms[r]` and its neighbours. `Stair`, `Railing` and `Roof`
+  build one `Part` each, with errors at `parts[<id>].<field>`.
+- `MeshedBuilding::pick_ray(origin, direction)` answers a `PickHit` for the
+  triangle a building-space ray hits: a `PickedElement` (instance, part,
+  element, slot and `FaceOrigin`), the piece, the face, the point and the
+  normal. It tests every triangle. `ashlar_manifold::CachedMesher` wraps a
+  mesher in a cache keyed by `Geometry::content_hash`, with no size bound.
 - Natural props, terrain chunks and multi-chunk worlds sit beside `ashlar`:
   `ashlar-organic` generates deterministic rocks, cliffs, trees and shrubs as
-  `ashlar::prop::Prop`s; `ashlar-terrain` builds heightfield chunks with
-  building-pad grading, rivers, roads, cliff skirts and 4-layer splat weights;
-  and `ashlar-world` stitches multi-chunk `WorldSpec`s into a `WorldManifest`
-  cooked by `ashlar-content::Content::write_world` and streamed by
-  `ashlar_bevy::world::AshlarWorldPlugin`. `examples/showcase/src/hero_gallery.rs`
-  and `examples/showcase/src/world.rs` are the worked examples.
+  `ashlar::prop::Prop`s; `ashlar-terrain` builds height-field chunks with
+  building-pad grading, rivers, roads, skirts and four splat weights (its
+  `grid_resolution` is `4k + 1` per axis); and `ashlar-world` turns a
+  `WorldSpec` into stitched chunks and a `WorldManifest`, cooked by
+  `ashlar_content::Content::write_world` and streamed by an
+  `ashlar_bevy::world::AshlarWorld`, which `AshlarPlugin`'s
+  `WorldStreamingPlugin` drives. `examples/showcase/src/hero_gallery.rs` and
+  `examples/showcase/src/world.rs` are the worked examples, and
+  `docs/guide/worlds.md` is the guide.
 - Attachment order in the file does not matter; cycles do. `build()` resolves
   attachments in dependency order, so a target may be declared later. `placed`
   after `attach` clears the attachment; `attach` after `placed` wins at build
@@ -306,8 +325,9 @@ bound a run, and `--serial-pipelines` when a driver crashes compiling shaders.
 A custom `--recipe` without `--materials` renders in diagnostic colours.
 Restart the preview after editing a recipe or a material library; only a
 graph library read with `--graphs` reloads while it runs. The built-in scenes
-bring their materials with them as Rust, so they need no export. The first mesher build compiles Manifold
-and needs Git, CMake and a C++ compiler.
+bring their materials with them as Rust, so they need no export. Every build
+needs a C++ compiler, for `meshopt`; the first mesher build compiles Manifold
+and also needs Git and CMake.
 
 ## References
 

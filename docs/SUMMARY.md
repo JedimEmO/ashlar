@@ -10,6 +10,7 @@
 - [Shipping to a game](guide/integration.md)
 - [Props](guide/props.md)
 - [Impostors](guide/impostors.md)
+- [Terrain, worlds and culling](guide/worlds.md)
 - [The preview](guide/preview.md)
 
 # The showcase

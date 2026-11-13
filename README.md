@@ -59,9 +59,9 @@ The *content step* is a small binary in your game's repository that runs when co
 It meshes every building at every level of detail, generates rocks, trees and terrain chunks, and bakes every material to KTX2,
 and it is the only place the geometry kernel and the graph engine are linked.
 
-The *game* adds `AshlarPlugin`, spawns an `AshlarBuilding` (or streams a `WorldManifest` with `AshlarWorldPlugin`), and gets meshes, distance bands, collision proxies and rooms.
-It links neither the kernel nor the graph engine, so a shipped game has no C++ toolchain in its build
-and spends no frame time baking.
+The *game* adds `AshlarPlugin`, spawns an `AshlarBuilding` (or an `AshlarWorld` over a cooked `WorldManifest`), and gets meshes, distance bands, collision proxies and rooms.
+It links neither the kernel nor the graph engine, so it spends no frame time baking and never builds the kernel.
+It still needs a C++ compiler, because `ashlar` uses `meshopt`, which compiles a small C++ library.
 
 | Crate | What it is | Half |
 | --- | --- | --- |
@@ -80,12 +80,13 @@ and spends no frame time baking.
 ## Try it
 
 You need Rust 1.96 or newer and [`just`](https://github.com/casey/just).
-Anything that meshes also needs `cmake`, a C++ compiler and Git, because the first build compiles the Manifold kernel,
+Every build needs a C++ compiler, for `meshopt`.
+Anything that meshes also needs `cmake` and Git, because the first build compiles the Manifold kernel,
 and on Linux, Bevy's usual `libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev pkg-config`.
 
 ```sh
 just preview --scene hero-gallery                                      # Gothic vault, stained glass, clinker boat, forged arms
-just preview --scene river-kingdom                                     # 2x2 streamed world: keep, cottage, twin bridges, river
+just preview --scene river-kingdom                                     # a 2x2-chunk world composed into one mesh: keep, cottage, bridges, river
 just preview --scene corporate-block                                   # the corporate kit
 just preview --scene metropolis --night --focus 30,2,10 --zoom 0.03    # a street, by night
 just preview --scene sheet-brick                                       # one material, twelve ways
@@ -114,7 +115,7 @@ ashlar-content = { git = "https://github.com/JedimEmO/ashlar" } # the content st
 | `examples/web` | The browser demo |
 | `tools/ashlar-preview` | The authoring tool |
 | `docs/` | The manual: guides, the [decisions](docs/adr/README.md) behind the design, and material references |
-| `ROADMAP.md` | Architectural baseline and staged roadmap for upcoming sprints |
+| `ROADMAP.md` | The invariants, what is built and what is draft, the known gaps, and the stages planned next |
 | `.agents/skills` | Two compact references, for geometry and for materials, written for AI agents and readable by people |
 
 `just --list` shows every command, and `just ci` runs what continuous integration runs.

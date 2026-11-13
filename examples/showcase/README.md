@@ -33,4 +33,4 @@ Everything they write is ignored by git; the Rust graphs are the source.
 and binds every slot to a definition the library holds; no part puts two
 materials on one plane; collision proxies cover what they should; rooms and
 portals are consistent; merged storeys keep the unmerged building's coverage
-and colliders; blasts apply; and the levels of detail bake.
+and colliders; and the levels of detail bake.

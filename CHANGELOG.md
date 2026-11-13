@@ -10,49 +10,184 @@ the project uses [semantic versioning](https://semver.org/spec/v2.0.0.html).
 First extraction of the building system out of the game it grew in. Nothing has
 been released yet, so this section is the whole story so far.
 
-### Added
+### Changed
 
-- **Curved solid primitives, spatial deformers, multi-lobe PBR & hero assets**
-  (2026-11-12).
-  - *Geometry & provenance (`ashlar`, `ashlar-manifold`)*: `Profile2D` (analytic
-    shapes, Bézier contours, symmetric offsets), `Spine3D` (`Polyline`, `Arc`,
-    `PointedArch`, `Catenary`, `Helix`, `CubicBezier` with Bishop twist-free
-    frames), `Shape::Sweep` with `CapBevel` end chamfers/fillets and
-    `UvMode::Sweep`, `Shape::Loft` (`LoftStation` cross-section skinning),
-    `Shape::Intersection` (exact boolean solid intersection), `Shape::Deform`
-    (`Taper`, `Twist`, `Bend`, `NoiseDisplace` with automatic chordal edge
-    subdivision), `Geometry::chain_along`, `UvTransform`,
-    `MeshedBuilding::pick_ray` & `resolve_face` triangle-to-recipe provenance,
-    and thread-safe `CachedMesher` keyed by `Part::content_hash()`.
-  - *Material graph nodes & hero library (`ashlar-material`)*: `Splatter`
-    (depth-tested overlapping shingles/scales/leaves), `CellUv`, `CellTilt`,
-    `CellEdge`, `WoodGrain`, `AnisotropicStreak`, `HammeredMetal`, horizontal
-    `trim_sheet` and botanical `foliage` atlas builders, and 13 new `stdlib`
-    surfaces (`basalt`, `red-sandstone`, `bedrock`, `snow`, `tree-bark`,
-    `birch-bark`, `varnished-oak`, `brushed-steel`, `forged-iron`,
-    `glazed-ceramic`, `stained-glass`, `woven-banner`, `roof-scales`; 53
-    `library:*` surfaces total).
-  - *Multi-lobe PBR, atmosphere, weather & world streaming (`ashlar-surface`,
-    `ashlar-organic`, `ashlar-terrain`, `ashlar-world`, `ashlar-content`,
-    `ashlar-bevy`)*: unified 32-byte GPU vertex layout (`ATTRIBUTE_ASHLAR_FRAME`
-    + `ATTRIBUTE_ASHLAR_SURFACE`), `ClearcoatProfile`, `AnisotropyProfile`,
-    `SheenProfile`, `StainedGlassProfile`, `SubsurfaceProfile`, `SmartProfile`,
-    `InteriorMapping`, `WaterProfile`, 4-layer height-blended triplanar
-    `TerrainSplat`, Dual-AO (`local_ao` + `sky_visibility`), dynamic rain,
-    wetness and rippled puddles (`WeatherState`), physical Hosek-Wilkie sky and
-    aerial perspective (`AshlarEnvironmentPlugin`), portal room culling
-    (`AshlarPortalCullingPlugin`), deterministic rocks/cliffs/trees
-    (`ashlar-organic`), pad-graded heightfield terrain chunks with rivers and
-    roads (`ashlar-terrain`), seamless multi-chunk world stitching and streaming
-    (`ashlar-world`, `Content::write_world`, `AshlarWorldPlugin`), and new
-    showcase scenes (`hero-gallery`, `stone-keep`, `timber-cottage`,
-    `stone-bridge`, `river-kingdom`).
+- **Review of the curved-solid, material and world work** (2026-11-13).
+  Breaking changes first, each with what replaces it.
+  - `IntrinsicUvField::Spine` is a tuple variant over the opaque
+    `ashlar::loft::SpineUvField`, which meshes itself with
+    `SpineUvField::tessellate(sharp_angle)`.
+  - `IntrinsicUvField::from_sweep(profile, path, closed, scale_end,
+    twist_degrees)` takes the taper and twist and answers `Result<Self,
+    String>`; `IntrinsicUvField::from_loft` answers `Result<Self, String>`.
+    Both were `Option`.
+  - `ashlar_bevy::baked::AshlarColliders::parts` and `::root` are
+    `Arc<[AshlarCollider]>` and `Arc<[PropCollider]>`, shared by every root
+    spawned from one asset. Indexing, iterating and `len` are unchanged.
+  - `PortalCullingPlugin` hides room pieces through `InheritedVisibility`,
+    between `VisibilitySystems::VisibilityPropagate` and
+    `VisibilitySystems::CheckVisibility`, and never writes `Visibility`.
+    A game that read a piece's `Visibility` to see what the culler hid reads
+    `InheritedVisibility` or `ViewVisibility`. `visible_rooms_for_view` keeps
+    its signature and uses portal normals, rectangle containment and
+    thick-wall matching, so its answers differ for long rooms, thick walls and
+    a smaller second door.
+  - A terrain piece wears `MeshMaterial3d<TerrainSplatMaterial>` and a
+    `TerrainSplatSource` in place of `MeshMaterial3d<AntiTilingMaterial>`, from
+    the frame it spawns. Code that finds pieces by the surface material no
+    longer sees terrain.
+  - `AntiTilingUniform` has a field `flags`; a struct literal without
+    `..default()` stops compiling.
+  - Stream distances (`WorldManifest::stream_load_distance`,
+    `stream_unload_distance`, the `WorldSpec` fields and the `AshlarWorld`
+    overrides) are measured to the nearest point of a chunk's square, not its
+    centre, so the same numbers load more chunks.
+  - `generate_terrain` refuses a `grid_resolution` that is not `4k + 1` per
+    axis, at `grid_resolution`.
+  - Validation refuses what used to mesh into a wrong solid:
+    `ArchStyle::Pointed` with `rise` under half the width; sweep turns over
+    about 133 degrees; sweeps and lofts that fold or tangle (at
+    `<path>.path` and `<path>.stations[i]`); a closed sweep with
+    `scale_end` other than 1 or a twist that is not whole turns; a loft whose
+    merged ring passes 1024 vertices; a `CapBevel` on an outline corner that
+    turns more than about 133 degrees (at `<path>.bevel`); `chain_along` with
+    `link_width <= 4 * wire_radius`; `RoofStyle::Mansard` `curb_inset` and
+    `curb_height_ratio` out of range, which were clamped.
+  - `Floorplan` refuses rooms that are not axis-aligned rectangles,
+    overlapping rooms, a slab that cuts into the storey below, exterior walls
+    thinner than half a partition, openings that are too narrow or leave a
+    lintel under 5 cm, and cutouts that are not inside one room or that cross
+    a wall below. Paths are `storeys[s].rooms[r]`, `storeys[s].elevation`,
+    `floorplan.thicknesses`, `storeys[s].doors[d]`, `.windows[w]` and
+    `storeys[s].cutouts[c]`.
+  - `Stair`, `Railing` and `Roof` errors are at `parts[<id>].<field>`, not
+    `stair`, `railing` and `roof`. Every dimension must be finite, and more
+    than 1000 risers is refused.
+  - The Manifold mesher reports a sweep, loft or cap-bevel cutter the kernel
+    will not import as an error, where it built a union of prism hulls
+    instead. A top-level `Shape::Sweep` or `Shape::Loft` is imported and
+    checked as a closed solid too.
+  - `Shape::Deform` takes `max_edge: 0.0` as no refinement, and the mesher
+    refuses a refinement whose lower-bound triangle count is over its budget,
+    at `<path>.max_edge`.
+- Behaviour that changes output for the same input:
+  - Sweep and loft UVs are one parameterisation whether meshed alone, cut or
+    merged. Cap UVs are station arc length plus metres across the section in
+    U, and the normalised section height in V. Revolve U is each vertex's own
+    angle times radius.
+  - `UvMode::TrimBand` maps per triangle, so a triangle across the seam keeps
+    its strip; `TriangleMesh::project_uvs` with it unwelds the mesh.
+  - Lofts between stations of different vertex counts keep every station's
+    corners instead of resampling every ring uniformly.
+  - Sweep and loft triangles are not merged by `retriangulate_coplanar`
+    during extraction: slightly more triangles, and no sliver cleanup on them.
+  - Stair treads carry `Collision::Hull`, the ramp none, and the landing deck
+    `Collision::Bounds`; a `StairShape::USwitchback` with an odd riser count
+    puts the extra one in the first flight. Gable and shed walls reach the deck underside; a
+    mansard's upper ridge runs along the longer side; cornices follow the
+    partition faces and stay in rooms a ceiling well does not reach.
+  - `cull_coplanar_abutments` culls only faces covered by the union of the
+    faces against them, and keeps colours and attributes.
+  - `CellUv` is not wrapped into 0 to 1; it runs to `1 + variation`.
+    `CellUv` and `CellTilt` draw per-cell numbers from the cell ID and seed
+    only, the same at every resolution and on the CPU and the GPU.
+    `WoodGrain` picks the knot that bends a ring by distance in that knot's
+    own radius, and `Splatter`'s row stagger wraps correctly.
+  - `TrimBandRegion::uv_bounds_inset` insets 2.5 texels and no longer claims
+    to be mip-safe; `uv_bounds_inset_to_level` insets for a given mip level.
+  - A double-sided, masked or interior-mapped surface that is not a leaf keeps
+    its roughness and reflectance; only `diffuse_transmission` marks a leaf
+    (`SURFACE_FLAG_THIN_LEAF`). The extra lobes' sky term is the scene's
+    ambient light and environment map, not a constant. Parallax cavity and the
+    terrain seam darken indirect light only, and baked AO combines with Bevy's
+    by `min`. Quarter-turned stochastic reads turn their normals the right way.
+    The sky dome scales with the camera's exposure, identical at Bevy's
+    default.
+  - Terrain levels 1 and 2 keep a full-resolution border, so neighbouring
+    chunks at different levels share every border vertex; coarse levels carry
+    more triangles. Capped scatter rules thin evenly over the chunk. A river
+    over ground lower than its water meets the ground without a cliff.
+    Tree and deadwood bark wraps a whole number of times per limb.
+  - Chunks stream in at most `WorldStreamingBudget::chunks_per_frame` (default
+    1) a frame, nearest first.
 
 ### Removed
 
 - **Legacy v1 runtime CSG `Damage` / `GroupSolids`** (`ashlar::Damage`,
-  `ashlar_manifold::solids`), superseded by cooked v2 assets and the upcoming
-  articulated/Voronoi offline fracture pipeline (see `ROADMAP.md`).
+  `ashlar_manifold::solids`), with `FaceOrigin::Damage`,
+  `mesh_building_with_damage`, the `damage_server` example and the preview's
+  blast tool. Damage would come back as offline fracture; see `ROADMAP.md`.
+- **The `.ashprop` runtime** (`ashlar_bevy::prop`): `PropAsset`, `AshlarProp`,
+  `AshlarPropPiece`, `AshlarPropImpostor`, `AshlarPropSpawned` and
+  `prop_level_range`. `Content::write_prop` writes a cooked `.ashlar`
+  (`Prop::write_cooked`), and `AshlarBuilding` spawns it like a building.
+- `ashlar::sweep::sweep_prism_hulls` and `ashlar::loft::loft_prism_hulls`, the
+  stand-in solids the mesher no longer builds.
+
+### Added
+
+- **Curved solids, deformers, hero materials, natural props, terrain and
+  worlds** (2026-11-12; reviewed 2026-11-13). `ROADMAP.md` says which of these
+  are tested and which are drafts.
+  - *Geometry (`ashlar`, `ashlar-manifold`)*: `Profile2D` cross-sections
+    (rectangles, rounded rectangles, circles, ellipses, regular polygons,
+    stars, fluted circles, arches, and corner and path contours) with
+    `offset_by` and `hollow`; `Spine3D` (`Polyline`, `Arc3Pt`, `Catenary`,
+    `QuadBezier`, `CubicBezier`, `Helix`); sweeps along them
+    (`Geometry::sweep`, `sweep_closed`, `sweep_tapered`, `sweep_curve`,
+    `sweep_curve_closed`) framed by discrete parallel transport; lofts over
+    `LoftStation`s (`Geometry::loft`, `loft_closed`); `Shape::Intersection`
+    (`Geometry::intersect`) on Manifold's floating-point boolean;
+    `Shape::Deform` with `Deformer::Taper`, `Twist`, `Bend` and
+    `SculptWobble` (`tapered`, `twisted`, `bent`, `sculpt_wobble`), refined by
+    the kernel's uniform edge split; `CapBevel` on cylinders and extrusions;
+    `Geometry::chain_along`; `UvTransform`; the `UvMode::Intrinsic` and
+    `UvMode::TrimBand` modes and `map_trim_band`; `Floorplan`, `Stair`,
+    `Railing` and `Roof` builders; `MeshedBuilding::pick_ray` and
+    `resolve_face`; and `CachedMesher`, keyed by `Geometry::content_hash`.
+    `ashlar::sweep::cap_bevel_cutter` and `CapBevelCutter` build a cap
+    bevel's cutter, as a surface or as exact convex pieces on corners tighter
+    than the inset.
+  - *Material graph nodes and library (`ashlar-material`)*: `Splatter`,
+    `CellUv`, `CellTilt`, `CellEdge`, `WoodGrain`, `AnisotropicStreak` and
+    `HammeredMetal`; the `trim_sheet` and `foliage` atlas builders; thirteen
+    `library:*` surfaces (`basalt`, `red-sandstone`, `bedrock`, `snow`,
+    `tree-bark`, `birch-bark`, `varnished-oak`, `brushed-steel`,
+    `forged-iron`, `glazed-ceramic`, `stained-glass`, `woven-banner`,
+    `roof-scales`); `ktx2::write_block_with_threads`,
+    `ktx2::write_block_array_with_threads` and `ExportedSet::threads`, so a
+    caller bounds the encoder's threads.
+  - *Surface shading and atmosphere (`ashlar-surface`, `ashlar-bevy`)*: the
+    32-byte cooked vertex (`ATTRIBUTE_ASHLAR_FRAME`,
+    `ATTRIBUTE_ASHLAR_SURFACE`; terrain adds `ATTRIBUTE_ASHLAR_SPLAT`);
+    `ClearcoatProfile`, `AnisotropyProfile` and `SheenProfile`, extra lobes
+    added after Bevy's lighting for directional lights; `StainedGlassProfile`,
+    an alpha-blended pane with an additive glow; `SubsurfaceProfile`, wrap
+    lighting with a back-lit term; `SmartProfile`, `InteriorMapping` and
+    `WaterProfile`, an alpha-blended tint; `TerrainSplat`, four height-blended
+    layers with triplanar projection on the rock layer, drawn as
+    `TerrainSplatMaterial`; baked dual ambient occlusion; rain, wetness and
+    puddles (`AshlarWetness`) and wind (`AshlarWind`); and a sky dome
+    (`AtmospherePlugin`, `AshlarAtmosphere`) that is a palette gradient with
+    two scattering lobes, a sun disc and clouds, with Bevy's `DistanceFog` for
+    aerial perspective.
+  - *Runtime (`ashlar-bevy`)*: `PortalCullingPlugin` with `NoPortalCulling`
+    and `ScreenRect::contains`; `WorldStreamingPlugin`, `AshlarWorld` and
+    `WorldStreamingBudget`; `AshlarLevelHold`. `AshlarPlugin` adds all three
+    plugins.
+  - *Natural props, terrain and worlds*: `ashlar-organic` (seeded rocks,
+    cliffs, trees, shrubs and deadwood as `Prop`s), `ashlar-terrain` (terrain
+    chunks graded around building pads, with carved rivers and roads, splat
+    weights and height-field colliders; `spline_centreline`,
+    `closest_on_centreline`, `CentrelineHit` and `thin_to_cap`), and
+    `ashlar-world` (`WorldSpec`, `generate_world`, `WorldManifest`), cooked by
+    `Content::write_world`.
+  - *Showcase*: `hero-gallery`, `stone-keep`, `timber-cottage`,
+    `stone-bridge` and `river-kingdom`. The preview composes `river-kingdom`
+    into one mesh; it does not stream.
+  - `crates/ashlar-bevy/tests/boundary.rs` holds with `cargo tree` that the
+    game path links neither `ashlar-manifold` nor `ashlar-material`, and
+    `crates/ashlar-bevy/tests/web_limits.rs` holds the web texture budget.
 
 ### Earlier Unreleased Additions
 

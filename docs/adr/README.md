@@ -14,6 +14,6 @@ They are what to read when something looks surprising and you want to know why.
 | [0002](0002-attachment-and-derived-collision.md) | Parts attach by sockets, and collision is derived from the same geometry |
 | [0003](0003-procedural-materials.md) | A material is a graph that bakes to textures or compiles to a shader |
 | [0004](0004-strand-layers.md) | Grass, fur and moss are strands scattered from the material's own fields |
-| [0005](0005-merged-geometry-and-damage.md) | Merged buildings, interiors, face provenance, and damage as data |
+| [0005](0005-merged-geometry-and-damage.md) | Merged buildings, interiors and face provenance; its damage half was removed in 2026-11 |
 | [0006](0006-baked-buildings-and-lod.md) | Buildings bake to files with levels of detail, like materials do |
-| [0007](0007-props-cutouts-and-impostors.md) | Props, cut-out and translucent materials, vertex data and impostors |
+| [0007](0007-props-cutouts-and-impostors.md) | Props, cut-out and translucent materials, vertex data and impostors; props now ship as cooked `.ashlar` files |

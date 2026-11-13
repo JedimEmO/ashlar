@@ -253,7 +253,7 @@ slot, carrying the instance's pose, the part's triangles and the `Binding` that
 instance's palette resolves for that slot. A cutter's own slot comes first, then
 the element's cut slot, then its main slot, and the instance's own override
 where it has one. A merged building yields its group batches first; see "Merged
-buildings, interiors and damage" below. Key uploaded geometry by
+buildings and interiors" below. Key uploaded geometry by
 `Piece::mesh_key()`, and key what is derived from the geometry *and* the
 material by `Piece::shared_key()`, which is that key and the binding: two
 placements of one part share an uploaded mesh and a scattered strand layer, and
@@ -278,7 +278,7 @@ retaining the requested bounds.
 It uses planar bevels, and is not a general modifier for arbitrary boolean edges.
 Bevels must be positive and smaller than half every box dimension.
 
-UVs are metres in part space, in one of three modes per element. `Planar`, the
+UVs are metres in part space, in one of three projections per element. `Planar`, the
 default, uses an orthonormal face frame: the dominant axis chooses its
 orientation, angled faces are not foreshortened, and every face starts its
 repeat at its own origin. `Box` reads the world axes with one origin per axis, so
@@ -287,6 +287,9 @@ across a wall of modules; a face at an angle to its dominant axis is
 foreshortened, as in any triplanar mapping. `Cylindrical { axis }` puts arc
 length along U and height along V, so a cylinder tiles at metre scale with a
 single seam, and faces perpendicular to the axis fall back to the plane mapping.
+`Triplanar` is `Box` without the mirroring on back faces, and `Intrinsic` and
+`TrimBand` keep or remap a sweep's or loft's own UVs, as described under
+"Sweeps, lofts, intersections and deformers" below.
 The mode is applied after evaluation. Foundation and ramp meshes use the planar
 projection. Physical
 texture scale comes from the material's `tile_metres`, so repeated and rotated
@@ -328,12 +331,13 @@ see `corporate_materials` in `examples/showcase/src/library.rs`. The structural 
 building-space or merged mapping that does not care where an instance's local
 UV started — is
 [ADR 0005](../adr/0005-merged-geometry-and-damage.md), described under
-"Merged buildings, interiors and damage" below.
+"Merged buildings and interiors" below.
 
 ### Native build prerequisite
 
-The recipe domain remains Rust-only. The mesher requires Git, CMake and a C++
-compiler, except when building documentation: `manifold-csg-sys` returns from
+The recipe domain is Rust apart from `meshopt`, which compiles a small C++
+library and so needs a C++ compiler. The mesher also requires Git and CMake,
+except when building documentation: `manifold-csg-sys` returns from
 its build script under `DOCS_RS`, and rustdoc links nothing, so docs.rs needs
 neither. The pinned adapter version currently builds Manifold v3.5.3 and fetches
 its source and Clipper2 on the first build; `cargo fetch` alone does not cache
@@ -345,8 +349,10 @@ Cargo jobs and CPU affinity for a clean native build; upstream CMake invokes
 
 One toolchain is known to build a kernel that crashes.
 An activated Anaconda environment exports `CC` and `CXX`, its GCC emits the kernel's static initialisers into a legacy `.ctors` section,
-and `rust-lld` never runs them, so `Manifold::sphere`, `refine` and the smoothing calls die on SIGFPE.
-Nothing `ashlar` evaluates reaches those calls, which is why a blast solid is a hull of our own points.
+and `rust-lld` never runs them, so `Manifold::sphere`, `refine` and the smoothing calls die on SIGFPE (exit code 136).
+Most of what `ashlar` evaluates avoids those calls; `Geometry::ball`, for instance, is a hull of our own points and not a kernel sphere.
+`Shape::Deform` does not avoid them: a deformer with a `max_edge` above zero refines the solid with the kernel's `refine_to_length` before it warps it,
+so a recipe with a deformed solid crashes the content step on such a kernel.
 Build the kernel with the system compiler in that environment:
 `export CC=/usr/bin/gcc CXX=/usr/bin/g++` on Linux, using the appropriate paths on other platforms.
 The workspace leaves compiler selection to the caller, including on Windows, NixOS and when cross-compiling.
@@ -355,10 +361,15 @@ Alternatively, link with `-C link-arg=-fuse-ld=bfd`.
 To confirm it on a binary that crashes, `readelf -p .comment` names the C++ compiler that built the kernel,
 and the kernel's four `_GLOBAL__sub_I_*` initialisers sit in a `.ctors` section while `.init_array` holds only Rust's;
 GNU ld folds `.ctors` in and `rust-lld` does not. CMake caches its compiler, so rebuilding with another needs `cargo clean -p manifold-csg-sys`.
+
+A compiler cache can undo that clean.
+A cache that stores build-script output, as `kache` did on the machine this guide was written on,
+restores the bad kernel on the next build after `cargo clean`, and the crash comes back with no compiler involved.
+Clear the cache's entries for `manifold-csg-sys`, or build once with the cache off, after changing compilers.
 Inside this workspace `RUSTFLAGS` replaces the target features `.cargo/config.toml` sets,
 so there the `bfd` workaround is `RUSTFLAGS="-C link-arg=-fuse-ld=bfd -C target-feature=+sse4.1,+fma"`.
 
-## Merged buildings, interiors and damage
+## Merged buildings and interiors
 
 By default a building is drawn as the parts it was authored from.
 Every element is meshed alone, a part's meshes are shared between its instances, and nothing is unioned.
@@ -373,7 +384,7 @@ every face knows which solid it came from.
 ### Every face names its source
 
 `TriangleMesh::sources` holds one `FaceSource` per triangle, an `operand` and a `FaceOrigin`.
-The origin is `Body`, `Cutter(k)` or `Damage(j)`, and `TriangleMesh::is_cut(face)` is the old cut flag asked as a question.
+The origin is `Body` or `Cutter(k)`, and `TriangleMesh::is_cut(face)` is the old cut flag asked as a question.
 
 The operand is an index, not an instance name, and this may look like the wrong way round.
 The reason is that a mesher is handed geometry and nothing else, so it cannot know what an instance is.
@@ -455,10 +466,9 @@ Measured in a release build, the corporate tower merges by storey in about 140 m
 So `merged` is off unless a recipe says otherwise, a repeated kit may well stay unmerged,
 and a far level of detail can be the old shared parts.
 
-**The group is also the unit of damage.**
-A hit re-meshes the groups it touches and no others, so group size is the cost of a hit.
-A storey or a bay is the natural size, and a group boundary is a seam again,
-so put it where a seam is honest: at a floor line, not across a wall.
+**A group boundary is a seam again.**
+A storey or a bay is the natural size for a group,
+so put the boundary where a seam is honest: at a floor line, not across a wall.
 `corporate::merged_by_storey` in the showcase is the worked example, and `just preview --scene corporate-merged` shows it.
 
 A `GeometryMesher` that cannot union keeps the default `mesh_group`, which answers an error by path.
@@ -495,7 +505,7 @@ The library does not cull. It classifies, and the policy is the game's:
   `Building::room_at(point)` and `Room::contains` need no kernel, so a server can ask which room a player is in with `ashlar` alone.
 
 Side is declared and not detected, and this is deliberate.
-A detected answer would change when a blast opens a room to the sky; a declared one does not.
+A detected answer would change whenever a later cut opened a room to the sky; a declared one does not.
 The price is that it is per element, so a floor slab declared exterior is exterior on its top face as well.
 Give it a thin liner over the face that is inside, which is what the walls already do.
 
@@ -508,36 +518,88 @@ A portal cutter cannot sit under an `Array` or a `Mirror`, because its frame wou
 `PageUp` and `PageDown` move the highest storey shown and `I` hides the exterior,
 which is a top-down game's whole culling policy in a dozen lines.
 
-### Sweeps, lofts, intersections and spatial deformers
+### Sweeps, lofts, intersections and deformers
 
-Beyond straight extrusions and revolves, `ashlar` authors curved joinery, Gothic
-vaults, clinker hulls, amphorae and forged blades directly as deterministic Rust
-expressions:
+Mouldings, handrails, vault ribs, hulls and chains are not boxes,
+and building them from boxes shows at every joint.
+So a `Geometry` can also be a cross-section swept along a path,
+a series of cross-sections skinned into one solid, or a solid bent into shape:
 
-- **`Profile2D`** builds closed 2D cross-sections (`rect`, `rounded_rect`,
-  `circle`, `regular_polygon`, `i_beam`, `channel`, `gothic_rib`, `molding`)
-  plus cubic/quadratic Bézier contours and symmetric offsets.
-- **`Spine3D`** builds 3D paths (`Polyline`, `Arc`, `PointedArch`, `Catenary`,
-  `Helix`, `CubicBezier`) sampled into Twist-Minimising (Bishop / parallel
-  transport) frames with arc-length `s` for continuous `UvMode::Sweep` mapping.
-- **`Geometry::sweep_profile`** sweeps a `Profile2D` along a `Spine3D`, with
-  optional `CapBevel` end-chamfers/fillets and `Geometry::chain_along` link
-  placement.
-- **`Geometry::loft`** Skins an ordered sequence of `LoftStation` cross-sections
-  along +Y or along a 3D spine, resampling rings to a common vertex count for
-  watertight boat hulls, tapered horns and forged blades.
-- **`Geometry::intersect`** (`Shape::Intersection`) computes exact boolean solid
-  intersections — e.g. intersecting two perpendicular pointed-arch barrel
-  tunnel solids to form a crisp Gothic groin vault.
-- **`Geometry::tapered`, `twisted`, `bent`, `warped`** (`Shape::Deform`) apply
-  analytic spatial deformations to any evaluated solid while keeping triangle
-  meshes watertight via automatic chordal edge subdivision
-  (`subdivide_long_edges`).
-- **Interactive viewport provenance**: `MeshedBuilding::pick_ray` and
-  `resolve_face` trace a building-space ray back to the exact `(instance,
-  part, element, cutter_index, material_slot, is_cut)` provenance of the hit
-  triangle, while `ashlar_manifold::CachedMesher` caches evaluated parts by
-  `Part::content_hash()` for sub-frame interactive re-meshing.
+```rust
+use ashlar::{Geometry, Profile2D, Spine3D};
+
+let rail = Geometry::sweep_curve(
+    Profile2D::rounded_rect([0.06, 0.04], 0.01, 3),
+    Spine3D::Arc3Pt {
+        start: [0.0, 0.9, 0.0],
+        mid: [1.0, 1.1, 0.6],
+        end: [2.0, 0.9, 0.0],
+        segments: 16,
+    },
+);
+```
+
+The cross-section is a `Profile2D`.
+Its constructors are `rect`, `centered_rect`, `rounded_rect`, `circle`, `ellipse`, `regular_polygon`,
+`star`, `fluted_circle` and `arch` (in the `ArchStyle`s `Round`, `Pointed` and `Ogee`),
+and `polygon`, `corners` and `path` for an outline of our own,
+with per-corner chamfers and fillets (`Corner2D`) and line, arc and Bézier segments (`Segment2D`).
+`offset_by` grows or shrinks an outline, `hollow` makes it a wall, and `with_hole` cuts one in.
+An offset that would turn the outline inside out is refused rather than flipped back.
+
+The path is a `Spine3D`: `Polyline`, `Arc3Pt`, `Catenary`, `QuadBezier`, `CubicBezier` or `Helix`.
+`Geometry::sweep` and `sweep_closed` take plain points for both,
+`sweep_tapered` adds an end scale and a twist,
+and `sweep_curve` and `sweep_curve_closed` take a `Profile2D` and a `Spine3D`.
+The section is carried along the path by discrete parallel transport, so it does not roll on a bend,
+and a closed loop that does not lie in a plane is corrected so its two ends meet.
+
+`Geometry::loft` and `loft_closed` skin a list of `LoftStation`s,
+each a profile on a pose (`LoftStation::at_y` and `at_z` for the common cases).
+Stations with different vertex counts keep every station's corners, so a square plinth stays square under a round shaft.
+
+Validation refuses what would mesh into a wrong solid, by path:
+a pointed arch lower than half its width, a sweep turning more than about 133 degrees at one point,
+a sweep or loft that folds through a neighbouring station's plane or tangles halfway between two,
+a closed sweep that tapers or twists by less than whole turns,
+and a loft whose merged ring passes 1024 vertices.
+These checks are local.
+Two distant parts of one sweep, such as overlapping turns of a tight helix, are not compared, so they can still pass through each other.
+
+`Geometry::chain_along` threads links along a spine and needs `link_width` over four wire radii,
+or the wire would bend tighter than itself.
+`CapBevel` chamfers or fillets the cap edges of a cylinder or an extrusion (`Geometry::with_cap_bevel`),
+and refuses an outline corner that turns more than about 133 degrees.
+It is not available on sweeps.
+
+`Geometry::intersect` (`Shape::Intersection`) keeps what two solids share, which is how a groin vault is two barrels.
+It is the kernel's boolean, in floating point: the result is always a closed manifold, but it is not exact arithmetic.
+
+`tapered`, `twisted`, `bent` and `sculpt_wobble` wrap a solid in a `Shape::Deform`, as `deform` does with any `Deformer`.
+The kernel first splits every edge longer than `max_edge` (uniformly, with no regard for curvature), then warps each vertex,
+so the result stays closed.
+A `max_edge` of `0.0` warps the solid's own vertices.
+A refinement that would certainly pass the mesher's triangle budget is refused at `<path>.max_edge` before it runs.
+`Bend` folds a solid that reaches past its radius, and `SculptWobble` keeps `amplitude * frequency` at or under 0.22,
+which keeps it from folding in practice but is not a proof.
+
+A sweep or loft keeps its own UVs with `UvMode::Intrinsic`:
+arc length in metres along U, and the profile's perimeter normalised to 0 to 1 along V,
+so a trim band can take V whole and texel density across the profile depends on its perimeter.
+Open end caps get metres across the section in U and its normalised height in V.
+The UVs are the same whether the sweep is meshed alone, cut or merged,
+except on the triangles the kernel lays round a cutter's face.
+A revolve's U is each vertex's angle times its own radius.
+`UvMode::TrimBand` maps those UVs into one horizontal band of a trim sheet,
+a triangle at a time, so a triangle across the perimeter seam keeps its strip;
+`TriangleMesh::project_uvs` with it unwelds the mesh.
+A deformer keeps the UVs of the solid before it was warped.
+
+`MeshedBuilding::pick_ray` traces a building-space ray to the triangle it hits and answers a `PickHit`:
+the recipe instance, part, element and slot behind it, or the merged group and batch, and its `FaceOrigin`.
+It tests every triangle, so it is for picking, not for per-frame queries on a large building.
+`ashlar_manifold::CachedMesher` keeps every geometry it has meshed, keyed by `Geometry::content_hash`,
+so meshing an unchanged geometry again is a lookup.
 
 ## PBR materials and exposed cuts
 
@@ -830,10 +892,15 @@ in one process. Open `target/references/index.html`. Use
 `--reference-scenes corporate` for a subset. The gallery is for visual
 inspection: there is no pixel baseline comparison, because coincident-edge draw
 ordering and driver revisions move pixels for reasons that have nothing to do
-with the geometry. The studio is fixed: 800×600 at MSAA 4×, front, rear and
+with the geometry. The studio is fixed: 800×600 with MSAA off, front, rear and
 elevated views framed at 1.4 times the model's bounds diagonal, twelve warm-up
 frames after textures load and after each camera move, serial shader
-compilation and direct drawing, and a 120-second timeout that fails the run.
+compilation and direct drawing. Each scene has 120 seconds, counted from the
+end of its setup, to load its textures, compile, warm up and take its three
+pictures, and a scene over that fails the run with its name. Setup, which
+bakes the scene's materials, is not counted, and each scene prints how long it
+took. Every scene is meshed before the first picture, so one scene that does
+not validate fails the run before anything renders.
 Direct drawing is there because indirect draws were seen to reorder coincident
 edges between runs.
 

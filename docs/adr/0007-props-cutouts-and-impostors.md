@@ -2,6 +2,15 @@
 
 Status: accepted, 2026-09-26.
 
+Status note, 2026-11-13: the `.ashprop` runtime is superseded. `ashlar-bevy`'s
+`PropAsset`, `AshlarProp`, `AshlarPropPiece`, `AshlarPropImpostor`,
+`AshlarPropSpawned` and `prop_level_range` are removed.
+`Content::write_prop` writes a prop as a cooked `.ashlar` (`Prop::write_cooked`),
+which `AshlarBuilding` loads and spawns like a building, impostor level
+included; `level_range` is the band rule for a game's own entities.
+`Prop`, its colliders, vertex data, cut-out materials and impostors stand as
+decided. The record below is kept as it was written.
+
 ## Context
 
 ashlar bakes buildings: recipes of parts meshed by a kernel into levels of

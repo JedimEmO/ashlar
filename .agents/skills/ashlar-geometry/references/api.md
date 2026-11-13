@@ -27,17 +27,38 @@ placement applied after evaluation. `Shape` is `#[non_exhaustive]`.
 | `.portal(self, id: impl Into<String>) -> Geometry` | On a cutter only, and not under an array or mirror: publish the opening as a portal rectangle. |
 | `.cutters(&self) -> Vec<&Geometry>` | Cutter roots in depth-first order; index `k` is `FaceOrigin::Cutter(k)`. |
 | `Geometry::hull(points) -> Geometry` | Convex hull of 4 to `MAX_HULL_POINTS` points that are not coplanar. |
-| `Geometry::ball(radius: f64, rings: u32) -> Geometry` | A hull of generated points, centred on the origin; the blast solid. |
+| `Geometry::ball(radius: f64, rings: u32) -> Geometry` | A hull of generated points, centred on the origin; never a kernel sphere. |
+| `Geometry::extrude_profile(profile: Profile2D, depth: f64)`, `revolve_profile(profile, segments)` | Extrusion and revolve over a `Profile2D`. |
+| `Geometry::revolve_arc(profile, segments, sweep: f64)` | A revolve of plain points through `sweep` degrees, not a full turn. |
+| `Geometry::sweep(profile, path)`, `sweep_closed(profile, path)`, `sweep_tapered(profile, path, scale_end, twist_degrees)` | Sweep plain `[x, y]` points along plain `[x, y, z]` points. Refused: turns over about 133 degrees, local folds and tangles, and a closed sweep that tapers or twists by less than whole turns. |
+| `Geometry::sweep_curve(profile: Profile2D, spine: Spine3D)`, `sweep_curve_closed(..)` | The same over a `Profile2D` and a `Spine3D`. |
+| `Geometry::loft(stations)`, `loft_closed(stations)` | Skin `LoftStation { pose, profile }`s (`LoftStation::at_y`, `at_z`); stations of different counts keep every corner. Refused: folds, tangles, a merged ring over 1024 vertices. |
+| `Geometry::chain_along(&spine, link_length, link_width, wire_radius, wire_segments) -> Result<Geometry, ValidationError>` | Links along a spine; `link_width > 4 * wire_radius`. |
+| `.intersect(self, other: Geometry) -> Geometry` | `Shape::Intersection`: what both solids share, by the kernel's floating-point boolean. |
+| `.tapered(axis, range, scale_start, scale_end, max_edge)`, `.twisted(axis, range, angle_degrees, max_edge)`, `.bent(axis, bend_dir, range, angle_degrees, max_edge)`, `.sculpt_wobble(amplitude, frequency, seed, max_edge)`, `.deform(deformer, max_edge)` | `Shape::Deform`: the kernel splits edges longer than `max_edge` (`0.0` for none), then warps. `sculpt_wobble` needs `amplitude * frequency <= 0.22`. |
+| `.with_cap_bevel(self, bevel: CapBevel) -> Geometry` | Chamfer (`CapBevel::chamfer(size)`) or fillet the caps of a cylinder or extrusion; anything else is unchanged. |
 | `.bounds(&self) -> Option<[DVec3; 2]>` | Conservative box without evaluating; tight for an unrotated primitive. |
 
 `Shape` variants, for reading or constructing raw data: `Cuboid { size }`,
-`ChamferedCuboid { size, bevel }`, `Cylinder { radius, height, segments }`,
-`Extrusion { profile: Vec<[f64; 2]>, depth }`,
-`Revolve { profile: Vec<[f64; 2]>, segments }`, `Hull { points }`,
+`ChamferedCuboid { size, bevel }`, `Cylinder { radius, height, segments, bevel }`,
+`Extrusion { profile, holes, shape_2d, depth, bevel }`,
+`Sweep { profile, shape_2d, path, spine_3d, closed, scale_end, twist_degrees }`,
+`Loft { stations, closed }`,
+`Revolve { profile, shape_2d, segments, sweep }`, `Hull { points }`,
 `Difference { solid: Box<Geometry>, cutters: Vec<Geometry> }`,
-`Union { solids: Vec<Geometry> }`,
+`Union { solids: Vec<Geometry> }`, `Intersection { solids: Vec<Geometry> }`,
+`Deform { solid: Box<Geometry>, deformer: Deformer, max_edge }`,
 `Array { solid: Box<Geometry>, count: u32, step: Pose }`,
 `Mirror { solid: Box<Geometry>, plane: MirrorPlane }`.
+
+`Profile2D` constructors: `rect`, `centered_rect`, `rounded_rect`, `circle`,
+`ellipse`, `regular_polygon`, `star`, `fluted_circle`,
+`arch(width, wall_height, rise, ArchStyle::{Round, Pointed, Ogee}, segments)`
+(a pointed arch needs `rise >= width / 2`), `polygon`, `corners` (`Corner2D`)
+and `path` (`Segment2D`); then `offset_by`, `hollow`, `with_hole`,
+`with_fillet_all`, `with_chamfer_all`, `translated`, `with_join`.
+`Spine3D` variants: `Polyline { points }`, `Arc3Pt`, `Catenary`, `QuadBezier`,
+`CubicBezier`, `Helix`.
 
 `MirrorPlane::new(axis: Axis, offset: f64)` names a plane perpendicular to
 `axis` crossing it at `offset` metres. `Axis` is `X`, `Y` (default) or `Z`,
@@ -72,7 +93,12 @@ with `unit()`, `index()` and `tangents()` helpers.
 
 `UvMode` is `#[non_exhaustive]`: `Planar` (default, per-face frame and origin),
 `Box` (part axes, shared origin, foreshortens angled faces),
-`Cylindrical { axis: Axis }` (arc length along U, height along V, one seam).
+`Cylindrical { axis: Axis }` (arc length along U, height along V, one seam),
+`Triplanar` (`Box` without the back-face mirroring),
+`Intrinsic` (a sweep's or loft's own UVs: arc length in metres along U, the
+profile perimeter normalised to 0..1 along V) and
+`TrimBand { v_min, v_max, u_scale }` (those mapped into one trim-sheet band,
+a triangle at a time).
 
 ## Parts
 
@@ -182,14 +208,13 @@ Types a content test reads, from `ashlar` and `ashlar_manifold`.
 | `MeshedBuilding { building, parts: BTreeMap<String, Vec<ElementMesh>>, part_colliders: BTreeMap<String, Vec<ElementCollider>> }` | Shared part meshes; `colliders()` places proxies per instance. |
 | `ElementMesh { id, material_slot, is_cut, mesh: TriangleMesh }` | One batch; two per element when a cut slot is set and both batches are non-empty. |
 | `TriangleMesh { positions, normals, uvs, indices, sources, colors, attributes }` | Indexed, outward-wound, f64. `colors: Option<Vec<[f32; 4]>>` and `attributes: BTreeMap<String, VertexData>` are per-vertex data for props; a mesher never sets them and a building file refuses them. `triangle_count()`, `triangles()`, `corners()`, `is_consistent()`, `check(path)`, `has_vertex_data()`, `is_cut(face)`, `cut_faces()`, `weld(tolerance)`, `unweld()`, `append(&other)`, `project_uvs(mode) -> bool`. |
-| `FaceSource { operand: u32, origin: FaceOrigin }` | Where a face came from; `FaceOrigin` is `Body`, `Cutter(k)` or `Damage(j)`. `operand` indexes what was handed to the mesher, and is `FaceSource::NO_OPERAND` on a damage face. |
+| `FaceSource { operand: u32, origin: FaceOrigin }` | Where a face came from; `FaceOrigin` is `Body` or `Cutter(k)`. `operand` indexes what was handed to the mesher. |
 | `MeshedBuilding::groups: Vec<MergedGroup>` | Merged buildings only. `MergedGroup { id, storey, operands, batches: Vec<GroupBatch>, bounds, collider }`, `GroupBatch { binding, side, mesh }` in building space. `parts` then holds standalone elements only. |
 | `MeshedBuilding::pieces()` | `Piece { origin: PieceOrigin, storey, side, pose, mesh, binding }`, group batches first. `mesh_key()`, `shared_key()`, `label()`. |
 | `MeshedBuilding::portals() -> Vec<Portal>` | One per marked cutter per placement, building space, with storey. |
 | `Building::room_at(point)`, `Room::contains(point)` | Kernel-free room lookup. |
-| `ashlar_manifold::mesh_building_with_damage(&building, &log, &mesher)` | Stateless replay of a `DamageLog`. |
-| `ashlar_manifold::GroupSolids::build(&building, &log, mesher)`, `.apply(&damage) -> Vec<GroupHit>` | Kept solids for play; `GroupHit { group, debris }`. |
-| `MeshedBuilding::mesh_colliders()`, `groups_touched`, `standalone_touched`, `replace_group`, `record` | Collision and routing after a hit. |
+| `MeshedBuilding::pick_ray(origin, direction) -> Option<PickHit>` | The triangle a building-space ray hits: `PickHit { picked: PickedElement { instance, part, element, slot, face_origin }, piece_origin, face, distance, point, normal }`. Tests every triangle. |
+| `ashlar_manifold::CachedMesher::new(mesher)` | A `GeometryMesher` that caches by `Geometry::content_hash` and full equality; no size bound. |
 | `WELD_TOLERANCE` | `1e-6` metres. |
 | `MeshError { path, reason }` | Backend failure by authored location. |
 

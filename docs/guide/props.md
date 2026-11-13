@@ -5,7 +5,8 @@ Trees, rocks, crates and debris are not recipes of solids,
 and we would not want them to be: a tree is grown by code that knows about branches, not about booleans.
 So ashlar does not generate props.
 Your generator makes the meshes, and ashlar gives them the pipeline a building already has:
-a baked file with levels of detail and colliders, a loader, and a spawner with distance bands.
+a cooked `.ashlar` file with levels of detail and colliders, the same loader, and the same spawner with distance bands.
+`ashlar-organic` and `ashlar-terrain` are generators of this kind; [Worlds](worlds.md) covers them.
 ADR 0007 has the reasoning; this page is how you use it.
 
 ## A prop, in code
@@ -53,10 +54,9 @@ It names two KTX2 files, `albedo` and `normal_depth`, and carries the `ImpostorL
 The next section's content step bakes one from the prop itself,
 and [Impostors](impostors.md) says what the pictures are and how they are drawn.
 
-Colliders are a `Capsule`, an upright `Cylinder` or a `ConvexHull`.
-That may look like a short list, but they are the shapes every physics engine has natively,
-and a trunk, a post and a rock are made of them.
-Anything else is a hull.
+Colliders are a `Box`, a `Sphere`, a `Capsule`, an upright `Cylinder` or a `ConvexHull`,
+the shapes every physics engine has natively, and a trunk, a post and a rock are made of them.
+Two more are for ground that no hull fits: a `TriMesh` for a cliff, and a `HeightField` for a terrain chunk.
 
 `Prop::new` fits `bounds` around every level and every collider.
 `Prop::check` says what is wrong by path, `levels[1].pieces[0].mesh.colors` for example,
@@ -79,9 +79,16 @@ The kernel makes new vertices at every boolean, and there is no honest rule for 
 A building file refuses a mesh with colours or attributes,
 which also keeps every building file readable by an `ashlar` from before vertex data existed.
 
-In Bevy, `ashlar_bevy::mesh` uploads colours as `Mesh::ATTRIBUTE_COLOR`,
-which the standard material multiplies into its base colour.
-A named stream becomes `ashlar_bevy::attribute(name, format)`, whose id is a hash of the name.
+A cooked file packs three named streams into its 32-byte vertex, where the surface shader reads them:
+`ashlar:ao_sky` (two floats, short-range occlusion and sky visibility),
+`ashlar:curvature` and `ashlar:wind_weight`.
+A fourth, `ashlar:splat`, is a terrain's four layer weights and adds four bytes to the vertex.
+The file stores the rest of a mesh's colours and attributes, and a game can read them from `BakedBuildingAsset::cooked()`,
+but the loader does not upload them.
+
+Uploading a `TriangleMesh` yourself with `ashlar_bevy::mesh`, as a tool does, is the other way round.
+It puts colours up as `Mesh::ATTRIBUTE_COLOR`, which the standard material multiplies into its base colour,
+and each named stream as `ashlar_bevy::attribute(name, format)`, whose id is a hash of the name.
 Your shader specialisation calls the same function with the same word,
 so neither side keeps a table of attribute numbers.
 
@@ -90,17 +97,17 @@ so neither side keeps a table of attribute numbers.
 The content step writes a prop the way it writes a building:
 
 ```rust
-let written = content.write_prop("props/oak.ashprop", &tree)?;
+let written = content.write_prop("props/oak.ashlar", &tree)?;
 println!("{:?} triangles by level", written.triangles);
 ```
 
-A `.ashprop` is the building file's container with its own twelve-byte identifier:
-a version, an indented RON manifest with the levels, colliders and bounds,
-and the binary mesh table, with positions narrowed to `f32` as a building's are.
-A mesh two levels share is stored once.
-`Prop::read` refuses what it cannot account for by kind, as `BakedBuilding::read` does.
+That is `Prop::write_cooked`: the cooked building file, version 2, with the prop's levels as its levels,
+its colliders as the file's root colliders, and its meshes quantised and coded with `meshopt` as a building's are.
+A game loads it exactly as it loads a building.
+A server reads its colliders with `CookedBuilding::read` and nothing but `ashlar`: no Bevy and no kernel.
 
-A server reads colliders from the same file with nothing but `ashlar`: no Bevy and no kernel.
+`Prop::write` and `Prop::read` are a second, uncooked file, with the meshes at full precision and a readable RON manifest.
+It is for tools and tests that want a prop back as it was; the game path does not read it.
 
 The nearest level can be baked into the impostor the last level draws:
 
@@ -120,7 +127,7 @@ tree.levels.push(PropLevel {
     impostor: Some(written.impostor),
     ..PropLevel::default()
 });
-content.write_prop("props/oak.ashprop", &tree)?;
+content.write_prop("props/oak.ashlar", &tree)?;
 ```
 
 Each piece's material is looked up in `definitions`.
@@ -140,16 +147,12 @@ writing a prop is serialising it, and the cache key would be those same bytes.
 
 ## In the game
 
-`AshlarPlugin` loads `.ashprop` files as `PropAsset`s.
-The loader uploads every piece's mesh once, as a labelled sub-asset (`props/oak.ashprop#level0/piece1`),
-so every copy of a prop draws the same meshes and batches.
-
-For the handful of props a scene places by hand, spawn an `AshlarProp`:
+A cooked prop is spawned like a building, with `AshlarBuilding`:
 
 ```rust
 commands.spawn((
-    AshlarProp {
-        prop: server.load("props/oak.ashprop"),
+    AshlarBuilding {
+        building: server.load("props/oak.ashlar"),
         materials: server.load("materials/library.materials.ron"),
     },
     Transform::from_xyz(12.0, 0.0, -3.0),
@@ -157,25 +160,26 @@ commands.spawn((
 ```
 
 Once both files have loaded, the plugin spawns one child per piece per level,
-with an `AshlarPropPiece`, its level's `VisibilityRange` band, and `NotShadowCaster` on a level that casts none.
+with an `AshlarPiece`, its level's `VisibilityRange` band, and `NotShadowCaster` on a level that casts none.
 The bands and the crossfade are exactly a building's, including `Bands::Auto` on WebGL2.
 A piece a coarser level did not change is one entity whose band runs on through that level.
-The root gets `AshlarSpawned` and an `AshlarPropSpawned` message, or `AshlarFailed` with the reason,
-and a changed file respawns it.
+The root gets `AshlarSpawned` and an `AshlarBuildingSpawned` message, or `AshlarFailed` with the reason,
+and its colliders arrive on it as `AshlarColliders::root`.
+A changed file respawns it.
 
 An impostor level is one more child: `impostor_quad` wearing an `ImpostorMaterial` over the level's two atlas files,
-marked `AshlarPropImpostor`, in the level's band and with `NotShadowCaster`.
-The quad and the material are made once per prop file and shared by every copy.
+marked `AshlarImpostor`, in the level's band and with `NotShadowCaster`.
+The quad and the material are made once per file and shared by every copy.
 `AshlarPlugin` adds the `ImpostorPlugin` that draws them; adding it yourself as well is harmless.
 
 A forest is a different matter.
-Tens of thousands of entities with a component each is the wrong shape,
-so a game drawing that many reads `PropAsset::meshes` and the materials itself and manages its own instances.
-`prop_level_range(&prop, level, crossfade)` is the band `AshlarProp` would have given each level,
+Tens of thousands of roots with a child per piece per level is the wrong shape,
+so a game drawing that many reads the meshes and materials from the loaded `BakedBuildingAsset` and manages its own instances.
+`level_range(&levels, level, crossfade)` is the band the plugin would have given each level,
 so a forest's own entities switch at the same distances.
-`AshlarProp` is for the rest.
+`AshlarBuilding` is for the rest.
 
-`cargo run --example prop -p ashlar-bevy` builds a small prop in code, writes it and loads it back.
+`cargo run --example prop -p ashlar-bevy` builds a small prop in code, cooks it and loads it back.
 
 ## Tables
 

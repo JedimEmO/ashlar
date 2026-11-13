@@ -23,7 +23,9 @@ So we split the work in two, the way a game already splits art from code:
 
 This may look like extra ceremony for something that could just run at startup.
 But it is the same split a game makes for textures and models,
-and it is what keeps a C++ toolchain out of your game's build.
+and it is what keeps the solid kernel and its `cmake` build out of your game.
+The game still needs a C++ compiler, because `ashlar` uses `meshopt`, which compiles a small C++ library;
+a `wasm32` build needs a clang that targets it.
 
 The content itself is Rust in both halves.
 Buildings are recipes written with `ashlar`, and materials are graphs from

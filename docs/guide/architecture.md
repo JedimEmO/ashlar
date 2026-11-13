@@ -38,8 +38,9 @@ ashlar-bevy       ashlar; ashlar-strands under `strands`; ashlar-material only u
 
 `ashlar` knows nothing about Bevy, files or kernels, so a dedicated server can depend on it alone.
 `ashlar-bevy` with default features depends on neither `ashlar-manifold` nor `ashlar-material`,
-so a game has no C++ toolchain and no graph engine in its build.
-A test in `ashlar-bevy` holds that, because a feature added in the wrong place would quietly undo it.
+so a game builds no solid kernel and no graph engine.
+`crates/ashlar-bevy/tests/boundary.rs` holds that with `cargo tree`, because a feature added in the wrong place would quietly undo it.
+A game still needs a C++ compiler: `ashlar` uses `meshopt`, which compiles a small C++ library, and a `wasm32` build needs a clang that targets it.
 
 ## How content flows
 

@@ -257,8 +257,8 @@ cut as a seam.
 `ground_mesh` draws the exact convex corners `fit_ground` produced, so what is
 rendered and what is collided with are one set of vertices.
 
-This crate carries no solid kernel and no C++ toolchain: it consumes meshes,
-whoever evaluated them.
+This crate carries no solid kernel: it consumes meshes, whoever evaluated them.
+It does need a C++ compiler, through `ashlar`'s `meshopt`.
 
 ## Testing and conformance
 

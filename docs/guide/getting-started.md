@@ -143,7 +143,8 @@ cargo run --release -p integration-game      # load them with AshlarPlugin and l
 
 The content crate is where our wall would go.
 The game crate is one short `main.rs` around `AshlarPlugin` and an `AshlarBuilding`,
-and it compiles without the kernel, the graph engine or a C++ toolchain.
+and it compiles without the kernel or the graph engine.
+It still needs a C++ compiler, for `meshopt`, but not `cmake`.
 
 ## Where next
 

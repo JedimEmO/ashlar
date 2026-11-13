@@ -67,12 +67,12 @@ and `--write-example out.ron` writes the current scene as editable RON to start 
 Without `--materials` a recipe draws every slot in its own diagnostic colour,
 which is what we want while the shape is still moving.
 
-## Damage
+## Walking through a scene
 
-In a merged scene, such as `corporate-merged`, shift-clicking a surface blasts a hole in it.
-`[` and `]` change the radius, and holding control reaches three times as far.
-Whatever the blast leaves hanging falls, unless `--no-collapse` says otherwise.
-[ADR 0005](../adr/0005-merged-geometry-and-damage.md) is the design behind it.
+`--walk` starts in a first-person walk mode, and `G` toggles it while the preview runs.
+`WASD` moves, `Shift` sprints and `Space` jumps, at eye height over whatever is below.
+The walker collides with the drawn triangles, not with the collision proxies a game would use,
+so it shows whether a room or a stair reads right at eye height, not whether its colliders are.
 
 ## Screenshots and galleries
 

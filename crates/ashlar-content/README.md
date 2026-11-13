@@ -35,10 +35,14 @@ What it writes, under the root you give it:
 - `materials/graphs.ron`: the graphs the maps came from, for tools and reviewers;
 - `buildings/<name>.ashlar`: each building at every level of detail,
   with its collision proxies, portals and rooms.
-- `props/<name>.ashprop`: a prop your generator made (`write_prop`),
+- a prop your generator made, cooked to a `.ashlar` at the path you give
+  `write_prop`, which `AshlarBuilding` spawns like a building;
   and `albedo.ktx2` and `normal-depth.ktx2` beside it: its nearest level
   baked into an impostor atlas (`write_impostor`), which the prop's last
   level names.
+- `write_world` cooks a generated world under a directory of your choosing:
+  `chunks/terrain_<x>_<z>.ashlar`, `props/<archetype>.ashlar`,
+  `structures/<key>.ashlar` and `manifest.world.ron`.
 
 `ship` resolves per-instance material overrides first, through `flatten_overrides`,
 because a file cannot take a graph parameter at runtime.

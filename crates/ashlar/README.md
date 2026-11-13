@@ -19,13 +19,15 @@ ashlar = { git = "https://github.com/JedimEmO/ashlar" }
 ## Layering
 
 ```
-ashlar                 <- you are here. glam, serde, ron, thiserror. No Bevy, no IO, no kernel.
+ashlar                 <- you are here. glam, meshopt, serde, ron, thiserror. No Bevy, no IO, no kernel.
   <- ashlar-manifold   evaluates recipes into triangles, over the native Manifold kernel.
   <- ashlar-bevy       uploads those as Bevy meshes and PBR materials.
 ```
 
 An arrow never points the other way. A dedicated server can depend on this
-crate alone and carry neither a renderer nor a C++ toolchain.
+crate alone and carry neither a renderer nor the solid kernel. It does need a
+C++ compiler: the cooked file's meshes are coded with `meshopt`, which compiles
+a small C++ library.
 
 ## Example
 
@@ -68,7 +70,7 @@ part meshes, declared collision proxies, and the recipe they were evaluated
 from. `MeshedBuilding::pieces()` walks it into the pieces a renderer draws,
 one per instance, element and cut batch, each already carrying the `Binding`
 that instance's palette resolves for the slot its element declared. None of it
-names a kernel type, so reading meshed results costs no C++ toolchain.
+names a kernel type, so reading meshed results never builds the kernel.
 
 ## Baked buildings and levels of detail
 

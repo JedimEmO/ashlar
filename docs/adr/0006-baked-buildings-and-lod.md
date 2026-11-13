@@ -2,6 +2,12 @@
 
 Status: accepted, 2026-09-24.
 
+Status note, 2026-11-13: two consequences below no longer hold. The runtime
+damage of ADR 0005 is removed, so no game links the mesher for it. And a game's
+build is not free of C++: `ashlar` uses `meshopt` for the cooked file, which
+compiles a small C++ library, so a game needs a C++ compiler though it still
+never builds the Manifold kernel. The rest stands.
+
 ## Context
 
 A production game ships baked resources and draws distant things cheaply.

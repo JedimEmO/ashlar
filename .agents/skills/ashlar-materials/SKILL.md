@@ -172,26 +172,31 @@ Each of these is stated in full, with the check that enforces it, in
   cuts a pattern where two cells meet. `cargo run --release -p ashlar-bevy
   --example anti_tiling -- --material <key> --screenshot <path>` shows a graph
   both ways.
-- **Declarative multi-lobe PBR & environment profiles live on
-  `MaterialDefinition` (`ashlar-surface`)**: `ashlar-bevy`'s unified
-  `AshlarSurfaceMaterial` (`AntiTilingMaterial`) evaluates secondary lobes and
-  environmental shading without extra material pipelines:
-  - `clearcoat: Some(ClearcoatProfile { strength, roughness })` — IOR 1.5 GGX
-    lacquer/varnish/glaze coat (`library:varnished-oak`,
-    `library:glazed-ceramic`).
-  - `anisotropy: Some(AnisotropyProfile { strength, rotation })` — tangent-frame
-    stretched GGX metal highlights (`library:brushed-steel`).
-  - `sheen: Some(SheenProfile { color, roughness })` — Charlie retroreflective
-    cloth grazing lobe (`library:woven-banner`).
+- **Extra shading profiles live on `MaterialDefinition` (`ashlar-surface`)**
+  and are drawn by `ashlar-bevy`'s `AshlarSurfaceMaterial`
+  (`AntiTilingMaterial`) with no extra pipeline. They are approximations,
+  so pick them for the look, not for physical accuracy:
+  - `clearcoat: Some(ClearcoatProfile { strength, roughness })`,
+    `anisotropy: Some(AnisotropyProfile { strength, rotation })` and
+    `sheen: Some(SheenProfile { color, roughness })` add a GGX coat, a
+    stretched GGX highlight and a Charlie cloth lobe after Bevy's own
+    lighting, for directional lights only (`library:varnished-oak`,
+    `library:glazed-ceramic`, `library:brushed-steel`, `library:woven-banner`).
   - `stained_glass: Some(StainedGlassProfile { transmission, thickness, ior, glow })`
-    — thin-walled Beer-Lambert jewel pane transmission (`library:stained-glass`).
-  - `subsurface: Some(SubsurfaceProfile { .. })`, `smart: Some(SmartProfile { .. })`,
-    `interior_mapping: Some(InteriorMapping { .. })`, `water: Some(WaterProfile { .. })`,
-    and `terrain_splat: Some(TerrainSplat { .. })`.
+    is an alpha-blended pane with an additive glow toward the sun; it does
+    not tint what is seen through it (`library:stained-glass`).
+  - `subsurface: Some(SubsurfaceProfile { .. })` is wrap lighting with a
+    back-lit term added on top, not light transport.
+  - `smart: Some(SmartProfile { .. })` (edge wear, grime, moss, damp),
+    `interior_mapping: Some(InteriorMapping { .. })`,
+    `water: Some(WaterProfile { .. })` (an alpha-blended tint over the bed) and
+    `terrain_splat: Some(TerrainSplat { .. })` (four height-blended layers,
+    triplanar on the rock layer only, drawn as `TerrainSplatMaterial`).
+  - Leaves are marked by `diffuse_transmission` above zero, and nothing else.
 - **Hero & organic generator nodes (`references/nodes.md`)**: in addition to
-  `Noise`, `Cells`, `Brick`, `Tile`, `Fibers` and `Weave`, use `Splatter` (2D
+  `Noise`, `Voronoi`, `Bricks`, `Tiles`, `Pattern` and `Weave`, use `Splatter` (2D
   jittered overlapping scales/leaves/shingles with height-priority depth test),
-  `CellUv` / `CellTilt` / `CellEdge` (per-Voronoi-cell local UV, bevelled normal
+  `CellUv` / `CellTilt` / `CellEdge` (per-cell-island local UV, bevelled normal
   tilt, and Euclidean border distance for stained glass, cobbles and crazed
   glazes), `WoodGrain` (3D log-space growth rings + medullary rays + knots),
   `AnisotropicStreak` (wrapped directional metal brush grooves), and

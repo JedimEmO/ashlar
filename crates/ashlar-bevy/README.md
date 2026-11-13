@@ -62,12 +62,12 @@ What the plugin does, and what a game reads back:
 
 | | |
 | --- | --- |
-| Loading | `.ashlar` is a `BakedBuildingAsset`; `.ashprop` is a `PropAsset` whose meshes are labelled sub-assets, spawned by `AshlarProp`; `.materials.ron` is a `MaterialLibraryAsset`, preflighted as it loads: every map and strand set it names is opened through the asset reader, so a missing or miscoloured file is a load error naming the key. |
+| Loading | `.ashlar` is a `BakedBuildingAsset`, whether the content step wrote a building or a prop (`Content::write_prop`); a cooked file's meshes are labelled sub-assets. `.materials.ron` is a `MaterialLibraryAsset`. With `AshlarPlugin::preflight` on, every map and strand set a library names is opened through the asset reader as it loads, so a missing or miscoloured file is a load error naming the key; it is off by default so a shipped game does not read every map twice. |
 | Spawning | When both have loaded, every level's pieces become children of the `AshlarBuilding` entity with `Mesh3d`, `MeshMaterial3d`, a `Transform` and an `AshlarPiece` (level, label, storey, side). The entity gets `AshlarSpawned` and a `AshlarBuildingSpawned` message is sent; a failure puts `AshlarFailed(reason)` on it instead and panics nothing. |
 | Levels of detail | Each piece carries Bevy's `VisibilityRange`: level *n* draws from level *n − 1*'s `until` to its own, crossfading over `AshlarPlugin::crossfade` (a tenth) of the boundary distance. A last level with `until: None` draws to any distance. A merged group, or a cell of a concatenated level (`LodPolicy::cell`), is drawn about the centre of its bounds at the first level it appears in, so its band is measured to it; a concatenated level is one entity per batch per cell, and its meshes are shared with nothing. A piece that hands over to a piece drawn about another point, such as its cell, stays drawn until that one is sure to be, so nothing goes undrawn across the boundary. On WebGL2, where Bevy 0.19.1 cannot crossfade a range, `Bands::Auto` cuts each level at the middle of its margin instead. |
 | Sharing | Meshes are cached per building asset and contents, materials per library asset and `Binding` (`AshlarCache`), so every instance of a part, at every level that draws it unchanged and in every building spawned from one file, is one mesh and one material. |
-| Physics | Each collision proxy is a child with `AshlarCollider { instance, element, vertices }` in the building's frame: the points a physics crate builds a convex hull collider from. |
-| Rooms and portals | `AshlarSpaces { rooms, portals }` on the building entity, in the building's frame. |
+| Physics | `AshlarColliders` on the root entity, in its frame: `parts`, one `AshlarCollider { instance, element, vertices }` per collision proxy, the points a physics crate builds a convex hull from; and `root`, a prop's or terrain chunk's own `PropCollider`s (capsules, hulls, triangle meshes, height fields). Both are shared by every root spawned from one asset. |
+| Rooms and portals | `AshlarSpaces { rooms, portals }` on the building entity, in the building's frame. `PortalCullingPlugin`, which the plugin adds, hides the pieces of rooms no camera can see through a portal; it writes `InheritedVisibility`, never `Visibility`. Put `NoPortalCulling` on a camera whose view opens a building up, such as a storey cut. |
 | Reload | A modified building or library asset is re-spawned in place. |
 
 The plugin draws `Plain` and `Files` surfaces, which is what the
@@ -154,8 +154,8 @@ ashlar-bevy` compares the two.
 
 ## Without the plugin
 
-A game that meshes at runtime — one that cuts damage into walls in play,
-say — or that wants its own spawn logic, uses the functions under the plugin.
+A game that meshes at runtime, or that wants its own spawn logic,
+uses the functions under the plugin.
 `cargo run --example building -p ashlar-bevy` is that path with no features on:
 a recipe authored in code, meshed, dressed in two exported KTX2 sets and
 spawned. Run `just materials` first, because the maps are not committed.
@@ -210,8 +210,8 @@ surfaces and the strand scatter — and how the two bake backends are held to
 one answer are described in
 [the adapter in depth](https://github.com/JedimEmO/ashlar/blob/main/docs/guide/bevy-adapter.md).
 
-This crate carries no solid kernel and no C++ toolchain: it consumes meshes,
-whoever evaluated them.
+This crate carries no solid kernel: it consumes meshes, whoever evaluated
+them. It does need a C++ compiler, through `ashlar`'s `meshopt`.
 
 ## Testing
 

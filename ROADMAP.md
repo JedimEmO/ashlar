@@ -1,104 +1,260 @@
-# Ashlar Roadmap
+# Ashlar roadmap
 
-This document captures the current architectural baseline of the `ashlar`
-workspace and the staged roadmap for upcoming sprints. Read it alongside
-[`README.md`](README.md), [`docs/guide/architecture.md`](docs/guide/architecture.md),
+This document holds the rules every change to the `ashlar` workspace keeps,
+what the workspace can do today, and the stages planned next.
+Read it alongside [`README.md`](README.md), [`docs/guide/architecture.md`](docs/guide/architecture.md)
 and the agent references in [`.agents/skills/`](.agents/skills).
 
 ---
 
-## 1. Architectural Baseline & Non-Negotiable Invariants
+## Invariants
 
-Every future stage must preserve four workspace invariants:
+Every stage keeps four rules.
 
-1. **Strict content / game split (`11` crates).**
-   - `ashlar`, `ashlar-surface`, `ashlar-organic`, `ashlar-terrain`, and
-     `ashlar-world` are pure-Rust data and generator crates: **zero Bevy**,
-     **zero file IO**, and **zero native C++ solid kernel**.
-   - `ashlar-material` has **zero Bevy** and **zero image-codec IO** beyond its
-     own KTX2 container writer.
-   - `ashlar-manifold` (native Manifold CSG), `ashlar-impostor`, and
-     `ashlar-content` belong exclusively to the offline **content step** and
-     authoring tools.
-   - `ashlar-bevy` with **default features (`--no-default-features`)** is the
-     shipping game path: it pulls **neither** `ashlar-manifold` **nor**
-     `ashlar-material` (`crates/ashlar-bevy/tests/draw.rs` asserts this in
-     `cargo tree`). Editor and live-bake features always stay behind explicit
-     tool features (`runtime-bake`, `gpu-bake`, `shader`, `strand-scatter`) or
-     inside `tools/`.
-2. **Unified 32-byte GPU vertex contract.**
-   - Every cooked building, prop, rock, tree, and non-splatted mesh uploads into
-     one shared `MeshAllocator` layout (`POSITION` `Float32x3` + `UV_0`
-     `Float32x2` + `ATTRIBUTE_ASHLAR_FRAME` `Snorm16x4` +
-     `ATTRIBUTE_ASHLAR_SURFACE` `Unorm8x4` = 32 B; terrain chunks add
-     `ATTRIBUTE_ASHLAR_SPLAT` `Unorm8x4`) so Bevy batches across assets via
-     `multi_draw_indexed_indirect`.
-3. **WebGPU & WebGL2 binding budgets.**
-   - `AntiTilingExtension` (`AshlarSurfaceMaterial`) must stay within WebGPU's
-     16 sampled-texture-per-stage bind-group baseline (`Group 2` currently uses
-     14) and keep non-terrain fragment shaders under WebGL2's 16 active combined
-     sampler units (`ASHLAR_TERRAIN_SPLAT` compiles out the 4 `2d_array` splat
-     textures on non-splat meshes).
-4. **Determinism & validation.**
-   - Domain recipes validate with path-addressed errors before any backend runs.
-   - Procedural generators (`ashlar-organic`, `ashlar-terrain`, `ashlar-world`,
-     `ashlar-material`) are bit-deterministic for a given seed and spec.
+**The content step and the game stay apart.**
 
----
+- `ashlar`, `ashlar-surface`, `ashlar-organic`, `ashlar-terrain` and `ashlar-world`
+  link no Bevy, do no file IO, and link no solid kernel.
+  They are not free of C++, though:
+  `ashlar` depends on `meshopt`, whose build script compiles its C++ sources,
+  so every crate above `ashlar`, a shipped game included, needs a C++ compiler,
+  and a `wasm32` build needs a clang that targets it.
+- `ashlar-material` links no Bevy and does no image-codec IO beyond its own KTX2 writer.
+- `ashlar-manifold` (the Manifold kernel), `ashlar-impostor` and `ashlar-content`
+  belong to the offline content step and the authoring tools.
+- `ashlar-bevy` with its default features is the shipping game path.
+  Its `default` feature set is empty, so that build is the same as `--no-default-features`.
+  It pulls neither `ashlar-manifold` nor `ashlar-material`,
+  and `crates/ashlar-bevy/tests/boundary.rs` holds that with `cargo tree`,
+  with and without `strands`.
+  Authoring stays behind the tool features (`runtime-bake`, `gpu-bake`, `shader`, `strand-scatter`)
+  or inside `tools/`.
 
-## 2. What Is Built Today
+**One compact vertex layout for cooked meshes.**
+Every cooked building, prop, rock and tree mesh uploads as
+`POSITION` `Float32x3`, `UV_0` `Float32x2`, `ATTRIBUTE_ASHLAR_FRAME` `Snorm16x4`
+and `ATTRIBUTE_ASHLAR_SURFACE` `Unorm8x4`, 32 bytes a vertex.
+A terrain top adds `ATTRIBUTE_ASHLAR_SPLAT` `Unorm8x4`, so it is 36 bytes and a layout of its own.
+One layout lets Bevy's mesh allocator share slabs between cooked meshes,
+but it does not make them one batch.
+Each material asset is its own bind group, so on native and WebGPU
+multi-draw joins different meshes only within one material instance,
+and WebGL2 has no multi-draw at all: there a piece is one draw unless its mesh and material match another's.
+Meshes under 65 536 vertices cook `u16` indices and larger ones `u32`,
+which we infer splits slabs too; it was not measured.
 
-### Core Geometry & Editor Provenance (`ashlar` + `ashlar-manifold`)
-- **CSG & curved solid primitives**: `cuboid`, `chamfered_cuboid`, `cylinder`,
-  `extrude`, `revolve`, `hull`, `Shape::Sweep` (`Profile2D` along `Spine3D` with
-  Bishop twist-minimising frames, `UvMode::Sweep`, and `CapBevel` chamfers /
-  fillets), `Shape::Loft` (multi-station skinning along +Y or a 3D spine),
-  `Shape::Intersection` (exact boolean solid intersection, e.g. Gothic groin
-  vaults), `Shape::Deform` (`Taper`, `Twist`, `Bend`, `NoiseDisplace` with
-  automatic chordal edge subdivision so deformed CSG meshes stay closed
-  2-manifolds), `Geometry::chain_along`, and `UvTransform`.
-- **Sub-frame interactive provenance**: `Part::content_hash()` +
-  `ashlar_manifold::CachedMesher` re-evaluate only modified parts;
-  `MeshedBuilding::pick_ray` and `resolve_face` trace any building-space ray to
-  the exact `(instance, part, element, cutter_index, material_slot, is_cut)`
-  triangle provenance.
+**The web texture budget.**
+WebGL2 and baseline WebGPU let a fragment stage sample 16 textures,
+summed over every bind group of the pipeline, not per group.
+A wall, floor or prop is drawn as `AshlarSurfaceMaterial` (`AntiTilingExtension`)
+and a splatted terrain as `TerrainSplatMaterial` (`TerrainSplatExtension`).
+Each adds 4 textures to the 6 `StandardMaterial` declares, 10 in the material group.
+`crates/ashlar-bevy/tests/web_limits.rs` counts what the shader declares per variant
+and asserts that the sum with Bevy's view textures stays within 16 for four cameras:
+no environment map (13), an environment map with HDR (15),
+an environment map tonemapped in the shader (16),
+and an environment map with HDR and a depth prepass (16).
+Its GPU half, `#[ignore]`d, creates the real pipeline layouts on a device held to WebGL2 limits.
+Two of those cameras are at the limit to the texture.
+One more view texture, such as screen-space ambient occlusion beside a depth prepass,
+is refused on a device that offers only the baseline.
 
-### Procedural Materials & Multi-Lobe PBR (`ashlar-surface` + `ashlar-material` + `ashlar-bevy`)
-- **53-surface `stdlib`**: architectural masonry/concrete/timber/metals,
-  reference reproductions (`brick`, `soi-cobblestone`, `grass`, `moss-carpet`),
-  natural environment surfaces (`basalt`, `red-sandstone`, `bedrock`, `snow`,
-  `tree-bark`, `birch-bark`), and hero asset surfaces (`varnished-oak`,
-  `brushed-steel`, `forged-iron`, `glazed-ceramic`, `stained-glass`,
-  `woven-banner`, `roof-scales`).
-- **Hero & organic graph nodes**: `Splatter` (depth-tested overlapping scales /
-  shingles / leaves), `CellUv` / `CellTilt` / `CellEdge`, `WoodGrain`,
-  `AnisotropicStreak`, and `HammeredMetal`, plus horizontal `trim_sheet` and
-  botanical `foliage` atlas generators.
-- **Unified `AshlarSurfaceMaterial` (`anti_tiling.wgsl`)**: stochastic lattice
-  anti-tiling, close-up steep POM, `ClearcoatProfile` (IOR 1.5 GGX coat),
-  `AnisotropyProfile` (tangent-aligned stretched GGX), `SheenProfile` (Charlie
-  cloth lobe), `StainedGlassProfile` (thin-walled Beer-Lambert transmission),
-  `SubsurfaceProfile`, `SmartProfile` (edge wear, cavity grime, outdoor moss,
-  rising damp), `InteriorMapping`, `WaterProfile`, 4-layer height-blended
-  triplanar `TerrainSplat`, Dual-AO (`local_ao` + `sky_visibility`), dynamic
-  rain/wetness/puddles, and physical Hosek-Wilkie sky + aerial perspective.
+**Determinism and validation.**
 
-### Natural Props, Terrain, Worlds & Web Demo
-- **`ashlar-organic`**, **`ashlar-terrain`**, and **`ashlar-world`**: seeded
-  rocks/cliffs/trees, pad-graded terrain chunks with carved rivers and roads,
-  seamless cross-chunk stitching, `WorldManifest` cooking
-  (`Content::write_world`), and camera-distance chunk streaming
-  (`AshlarWorldPlugin`).
-- **`examples/showcase` & `examples/web`**: 12 cooked `.ashlar.gz` browser/native
-  demo scenes (including `hero-gallery`, `stone-keep`, `timber-cottage`,
-  `stone-bridge`, `metropolis`) plus live single-threaded WASM material re-bake,
-  and full multi-chunk `river-kingdom` world in `tools/ashlar-preview`.
+- Recipes validate with path-addressed errors before any backend runs.
+- The generators (`ashlar-organic`, `ashlar-terrain`, `ashlar-world`, `ashlar-material`)
+  give the same output for the same seed and spec on one machine.
+  Each of the first three has a test that generates twice and compares the cooked bytes.
+  Across machines it is not promised:
+  `powf`, `sin_cos`, `atan` and `acos` come from the platform's maths library.
 
 ---
 
-## 3. Staged Roadmap for Upcoming Sprints
+## What is built today
+
+The workspace splits into work that is built and has tests that check what it does,
+and draft work that runs and draws but is either thinly tested or known to be approximate.
+The list of known gaps closes the section.
+
+### Built and tested
+
+**Recipes and meshing (`ashlar`, `ashlar-manifold`).**
+Parts, elements, instances, sockets, slots, rooms and portals, merged groups,
+levels of detail and the cooked `.ashlar` file,
+meshed through the Manifold kernel with face provenance.
+On top of the boxes, cylinders, extrusions, revolves and hulls:
+
+- `Profile2D` cross-sections (rectangles, rounded rectangles, circles, ellipses,
+  regular polygons, stars, fluted circles, round, pointed and ogee arches,
+  polygons with per-corner chamfers and fillets, and Bézier and arc paths),
+  with `offset_by` and `hollow`, which refuse an offset that turns a contour inside out.
+- `Spine3D` paths: `Polyline`, `Arc3Pt`, `Catenary`, `QuadBezier`, `CubicBezier` and `Helix`.
+- Sweeps (`Geometry::sweep`, `sweep_closed`, `sweep_tapered`, `sweep_curve`, `sweep_curve_closed`)
+  framed by discrete parallel transport, with a correction that closes a non-planar loop.
+  Validation refuses turns of more than about 133 degrees,
+  a sweep that folds through a neighbouring station's plane,
+  a twisted mid-section that is not simple,
+  and a closed sweep that tapers or twists by less than whole turns.
+- Lofts (`Geometry::loft`, `loft_closed`) over `LoftStation`s.
+  Stations of different vertex counts keep every station's corners;
+  a loft that folds or tangles, or whose merged ring passes 1024 vertices, is refused.
+- `Shape::Intersection` (`Geometry::intersect`), on Manifold's floating-point boolean:
+  the result is guaranteed manifold, not exact.
+- `Shape::Deform` (`tapered`, `twisted`, `bent`, `sculpt_wobble`, or `deform` with any `Deformer`):
+  the kernel splits edges to a uniform length (`max_edge`, where `0.0` means no refinement),
+  then warps the solid.
+  A refinement whose lower-bound triangle count is over the mesher's budget is refused before it runs.
+- `CapBevel` chamfers and fillets on cylinders and extrusions.
+- `Geometry::chain_along`, `UvTransform`, and the `Intrinsic` and `TrimBand` UV modes,
+  with one UV parameterisation for a sweep or loft whether it is meshed alone, cut or merged.
+- `Floorplan`, `Stair`, `Railing` and `Roof` builders, validated by path,
+  for axis-aligned rectangular rooms.
+- Coplanar retriangulation (deterministic flip order) and `cull_coplanar_abutments`.
+
+**Materials (`ashlar-surface`, `ashlar-material`).**
+The graph engine, the bake, the KTX2 export and the default `library:*` surfaces,
+including the reference reproductions (`brick`, `soi-cobblestone`, `grass`, `moss-carpet`),
+natural surfaces (`basalt`, `red-sandstone`, `bedrock`, `snow`, `tree-bark`, `birch-bark`)
+and the hero surfaces (`varnished-oak`, `brushed-steel`, `forged-iron`, `glazed-ceramic`,
+`stained-glass`, `woven-banner`, `roof-scales`).
+The nodes `Splatter`, `CellUv`, `CellTilt`, `CellEdge`, `WoodGrain`, `AnisotropicStreak`
+and `HammeredMetal` run on the CPU interpreter and the WGSL emitter,
+and a GPU conformance case holds each against the CPU.
+Per-cell randomness depends on the cell ID and seed only, so it is the same at every resolution.
+
+**The game half (`ashlar-bevy`).**
+`AshlarPlugin` loads cooked buildings and props, bands their levels of detail,
+and carries collision proxies, rooms and portals.
+It also adds:
+
+- `PortalCullingPlugin`, which hides the pieces of rooms no camera can see through `InheritedVisibility`
+  and never writes `Visibility`, so a game's own storey cut survives it.
+  `NoPortalCulling` turns it off on a camera or a building.
+  `crates/ashlar-bevy/tests/portals.rs` drives it with spawned pieces.
+- `WorldStreamingPlugin`, which streams the chunks of an `AshlarWorld`
+  by distance to the nearest point of each chunk's square,
+  at most `WorldStreamingBudget::chunks_per_frame` new chunks a frame, nearest first.
+  The unit tests in `crates/ashlar-bevy/src/world.rs` and the headless test in
+  `crates/ashlar-bevy/tests/cooked.rs` hold this rule.
+- `AshlarLevelHold`, opt-in on a root, which takes levels no camera can reach out of play.
+
+### Draft
+
+These run, and the showcase uses them, but each is thinly tested or approximate,
+and the names promise more than the code does.
+
+**Surface shading (`AshlarSurfaceMaterial`, `anti_tiling.wgsl`).**
+Stochastic lattice anti-tiling, steep parallax near the camera,
+`SmartProfile` weathering, `InteriorMapping`, wetness and puddles from `AshlarWetness`,
+and wind from `AshlarWind`.
+`ClearcoatProfile`, `AnisotropyProfile` and `SheenProfile` add GGX, anisotropic GGX and Charlie lobes
+after Bevy's lighting, for directional lights only.
+`StainedGlassProfile` is an alpha-blended pane with an additive glow toward the sun;
+nothing behind it is tinted.
+`SubsurfaceProfile` is wrap lighting with a back-lit term added on top of the diffuse,
+not light transport.
+`WaterProfile` is an alpha-blended tint over the bed.
+The tests that run this shader are GPU draw tests,
+and most of them check that a frame arrives and a few patches are lit the right way round.
+
+**Terrain splat (`TerrainSplat`).**
+Four height-blended layers.
+Only layer 1, the rock, is projected triplanar on slopes; the other three stretch.
+
+**Dual ambient occlusion.**
+A ray-traced bake against a SAH BVH for buildings and rocks.
+For terrain it is an eight-direction horizon sweep, and for trees a formula of distance from the crown centre.
+
+**Sky (`AtmospherePlugin`, `AshlarAtmosphere`).**
+A palette gradient between a zenith and a horizon colour, two Henyey-Greenstein lobes, a sun disc and FBM clouds,
+scaled by the camera's exposure.
+It is not a Hosek-Wilkie or any other physical sky model.
+Aerial perspective is Bevy's `DistanceFog`.
+
+**Natural props, terrain and worlds (`ashlar-organic`, `ashlar-terrain`, `ashlar-world`).**
+Seeded rocks, cliffs, trees, shrubs and deadwood;
+terrain chunks graded around building pads, with carved rivers and roads,
+whose levels of detail keep a full-resolution border so neighbours at any two levels meet;
+and `WorldSpec` worlds cooked by `Content::write_world` and streamed by `AshlarWorld`.
+The streaming rule is held by the unit tests in `crates/ashlar-bevy/src/world.rs`
+and by one headless test in `crates/ashlar-bevy/tests/cooked.rs`.
+No example, tool or demo streams a world:
+the preview's `river-kingdom` scene composes the whole world into one mesh.
+
+**Showcase and web demo.**
+`examples/showcase` builds the scenes, including `hero-gallery`, `stone-keep`, `timber-cottage`,
+`stone-bridge`, `metropolis` and `river-kingdom`.
+`examples/web` offers twelve of them in the browser, with live material re-baking on one thread.
+No terrain, organic or world scene is in the web demo or the integration template.
+
+### Known gaps
+
+What the review of 2026-11-12 found that is still open.
+
+Geometry:
+
+- Sweeps are checked for local folds and tangles only.
+  Two distant parts of one sweep, such as overlapping helix turns, can still meet.
+- A `Shape::Deform` over a sweep or revolve keeps the UV field of the undeformed solid.
+- `Intrinsic` UVs are metres along U and a normalised 0 to 1 along V,
+  so texel density across a profile depends on its perimeter.
+- Triangles of a cut or merged sweep that touch a cutter face can differ in UV from the sweep alone,
+  and sweep and loft faces get no coplanar sliver cleanup.
+- A level of detail can coarsen a valid sweep into one validation refuses.
+- `Floorplan` takes axis-aligned rectangular rooms only.
+  Baseboards stop short of corners and do not mitre;
+  a hip roof turns into a pyramid when its sides are within 0.2 m;
+  roof decks are thick vertically, not across the slope;
+  L and U stairs have no railing on the landing.
+- `Deformer::Bend` folds past its radius, and the `SculptWobble` amplitude bound is not a proof that it cannot fold.
+- `MeshedBuilding::pick_ray` tests every triangle.
+  `CachedMesher` has no size bound and is used only by tests.
+
+Shading:
+
+- The extra lobes and subsurface see directional lights only.
+  Bevy's own clearcoat and anisotropy, which handle every light and the environment map, are not used.
+- The sky's environment cubemap is a different function from the dome,
+  and on a camera without HDR the dome is not tonemapped.
+- A change to `AshlarWetness` or `AshlarWind` rewrites every surface material asset,
+  which re-prepares each one's bind group.
+- The surface shader is one file of about 2,400 lines, with most features as runtime branches.
+  Whether a browser's GLSL compiler accepts it, and how long it takes, is unmeasured.
+- Terrain is authored as `AntiTilingMaterial` and drawn through a `TerrainSplatMaterial` twin.
+- Height maps are `R16Unorm`, which WebGL2 has only as an extension.
+  Baked maps are BC or uncompressed, with no ASTC or ETC2 for phones.
+- Moving and wind-blown geometry writes no motion vectors,
+  and a mirrored instance gets an inverted bitangent on the compact vertex path.
+- 17 graphs that predate this work fail the GPU-against-CPU bake conformance test,
+  among them `library:brick`, `wood-floor` and `damaged-plaster`.
+- The cell flood fill can merge touching cells with near-equal IDs;
+  `Splatter`'s `rotation_steps` does not quantise as documented;
+  trim sheets tile along U only, with no gutters between bands.
+
+Worlds and runtime:
+
+- Portal culling stops at five portals deep, so the far end of a long enfilade can be culled while in view,
+  and it treats any thin slab between stacked rooms as open floor.
+- Nothing is drawn past a world's unload distance: no merged far chunks, no impostors for world props.
+- A chunk's terrain, structures and props appear as their own assets arrive, with no gating.
+- Splat layer arrays are stacked on the main thread,
+  and a layer map already loaded by a building may never become ready (inferred, not run).
+- River water level steps on the inside of a bend, roads step on tight bends,
+  and the water ribbon is resampled differently at each level of detail.
+- `GeneratedWorld::compose_scene` merges parts of different structures that share an id.
+- Scatter stops short of chunk borders, and cooked neighbours can differ by under one quantisation step in height.
+- Where storage buffers are missing (WebGL2), a level's band has no hysteresis.
+
+---
+
+## Staged roadmap
+
+Names in backticks below that the code does not have yet
+(`JointSpec`, `CookedJoint`, `AshlarJoint` and the joint variants) are proposals.
 
 ### Stage 1 — Interactive Viewport Editor ("Ashlar Studio")
+
+**Deferred.** The editor is set aside for now; the stages after it do not depend on it.
 
 **Goal:** Turn `tools/ashlar-preview` (or a sibling `tools/ashlar-studio` crate)
 into a direct-manipulation 3D authoring studio backed by `BuildingRecipe` RON
@@ -150,7 +306,7 @@ states without linking a CSG kernel in the shipping game.
     bridge 1-to-1 into Avian / Rapier revolute & prismatic joints.
   - Extend vertex wind animation (`ATTRIBUTE_ASHLAR_SURFACE` wind weight) with a
     pendulum/banner mode anchored at socket/pivot height so hanging tavern
-    signs, chains, lanterns, and woven banners sway in `WeatherState` wind
+    signs, chains, lanterns, and woven banners sway in `AshlarWind`
     without CPU bone updates.
 - **Offline Voronoi / cell-clipped CSG destruction states:**
   - Author a content-step fracture generator (in `ashlar-manifold` /
@@ -203,13 +359,13 @@ growth or sculpted stonework.
 - **Surface-crawling ivy, roots, moss cushions & barnacles:**
   - Seeded growth solver over any `TriangleMesh` / `MeshedBuilding` BVH that
     climbs walls, wraps columns, avoids openings (`portal`s), branches toward
-    high `sky_visibility`, and outputs a cooked `Prop` with woody stems, leaf
+    high sky visibility, and outputs a cooked `Prop` with woody stems, leaf
     cards, wind weights, and host-occluded Dual-AO.
 - **Smooth-union SDF / metaball solid meshing:**
   - Pure-Rust (or `ashlar-manifold` content-side) isosurface mesher with
     smooth-min/max blending and 3D noise displacement that converts into closed
     `Manifold` solids so sculpted statues, gargoyles, sea caves, and gnarled
-    roots can participate in exact CSG booleans and LOD ladders.
+    roots can participate in CSG booleans and LOD ladders.
 - **Acceptance criteria:**
   - Watertight manifold output for sculpted solids; ivy/root props conform
     without z-fighting to arbitrary showcase masonry kits.
@@ -225,7 +381,7 @@ lock down performance budgets in CI.
   - Upgrade `examples/integration-content` + `examples/integration-game` into a
     streamed multi-chunk settlement (`WorldManifest`) featuring a grounded
     walk/run controller over cooked building + `HeightField` colliders, portal
-    interior culling (`AshlarPortalCullingPlugin`), interactive jointed doors,
+    interior culling (`PortalCullingPlugin`), interactive jointed doors,
     live day/night & rainstorm transitions, and distant octahedral impostors.
 - **Automated performance & size regression gates:**
   - Headless benchmark harness checking cooked `.ashlar` byte sizes, unique
@@ -234,10 +390,10 @@ lock down performance budgets in CI.
 
 ---
 
-## 4. Developer Checklist Before Ending Any Sprint
+## Before ending a sprint
 
-Run the full verification gate sequentially (`--test-threads=1` avoids GPU and
-heavy C++/bake contention):
+Run the verification gate in order.
+`--test-threads=1` keeps GPU tests and the heavy native and bake builds from contending.
 
 ```sh
 cargo fmt --all -- --check
