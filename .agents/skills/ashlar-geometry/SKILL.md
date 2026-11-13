@@ -209,9 +209,21 @@ placement belongs to the game that embeds the building.
   size, so `lod_size(1.0)` lasts through level 1 of the default ladder and
   goes at level 2. A size and `far` do not go together. An opening in a far
   or sized element closes at the level that drops its fill, which is how
-  `Floorplan` keeps its exterior walls closed at every level; a door, or a
-  window with no pane, closes by its own size and can stand open onto a
-  dropped interior from level 1. See ADR 0006 and its amendments.
+  `Floorplan` keeps its exterior walls closed at every level. To *start*
+  something at a coarse level, give it a `StandIn`:
+  `Element::stand_in(StandIn::from_size(1.0).replacing(["wall", "sill"]))`
+  draws the element only where `min_feature > 1.0` and the replaced ids only
+  where it is at most 1.0, so every level draws exactly one of them. A
+  stand-in that replaces anything must last (far and exterior), carries no
+  collider or portal, and is never drawn at a level that simplifies nothing.
+  `Instance::stand_in` does the same for placements: a city tower places one
+  shell for its storeys at level 2. Panes on such a shell are
+  `Geometry::facets` (flat one-sided quads, root-only, no collider), with
+  `Element::occlusion(Occlusion::new(ambient, sky))` so they bake as dark as
+  the recessed panes they stand for, and an instance stand-in whose shadow is
+  its storeys' says `.casting_shadow()`. `Floorplan` shuts an exterior door or
+  bare window with a stand-in leaf from level 1 until the opening closes. See
+  ADR 0006 and its amendments.
 - Two elements must not put same-facing faces on one plane in two materials.
   Drawn as parts they fight for depth there, and merged the kernel gives each
   coplanar triangle to one operand and the choice is not ours, so slivers of

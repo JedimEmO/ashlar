@@ -91,6 +91,9 @@ and meshes each building at every level of detail.
 when a game wants to bake materials once and buildings many times.
 `Content::write_building_with_props` bakes a building with props on every level,
 each at the prop level drawn where that building level starts.
+The template's content step spells the three steps out as `flatten_overrides`,
+`write_materials_as` and `write_buildings`,
+because it writes a second, block-compressed copy of the maps and `ship` writes one.
 
 What lands in the asset directory:
 
@@ -139,6 +142,8 @@ Bevy's `CompressedImageFormatSupport` resource holds `CompressedImageFormats::BC
 because a block-compressed map will not load there and the game has to load a raw copy.
 The web demo writes `materials/` and `materials-bc/`, loads the second where it can,
 and loads the first when the second fails to load; `maps=raw` and `maps=bc` force one.
+The template does the same: its content step writes `materials-bc/` when built with `--features bc`,
+and its game loads that copy where the adapter samples BC and the file is there.
 There is no copy for phones yet: neither ETC2 nor ASTC is written.
 
 `Content::collision_files(false)` leaves the `.collision` file out of every building written, for a client that never collides.
@@ -297,7 +302,9 @@ A cell has no storey, so a storey cut does not reach into a concatenated level.
 **The handoff overlaps.** A placed piece's band is measured to its instance and its cell's to the cell's centre,
 so on their own the two would leave a piece on the far side of its cell drawn by neither for a few metres.
 `AshlarPlugin` therefore keeps each piece drawn until its cell is sure to be:
-the piece's band runs on by its distance to the cell's centre.
+the piece's band runs on by its distance to the cell's centre, plus one crossfade margin.
+Two batches drawn about two points cannot dither into each other,
+so the margin lets the cell finish fading in before the piece starts fading out.
 Across that extra stretch both draw, the same surface twice, never nothing.
 Keep the cell small against the distance its level starts at:
 a half-diagonal under a tenth of that distance (a side of about 35 m for a level from 250 m)
@@ -328,6 +335,50 @@ ADR 0006's amendment of 2026-09-28 has the design.
 
 `AshlarPlugin::crossfade` is the fraction of a boundary's distance two levels blend over,
 a tenth by default.
+
+### Stand-ins and their shadows
+
+A recipe's `StandIn` draws one element or placement past a feature size in place of several
+([the recipes guide](recipes.md#stand-ins) has the rules).
+The showcase's city towers each place one stand-in at level 2 for their storeys, roof and lobby,
+which takes the metropolis from 9,997 pieces at level 2 to 2,023.
+The plugin hands over to a stand-in the way it hands over to a cell:
+each piece it replaces runs on by its distance to the farthest stand-in piece, plus one crossfade margin,
+so the replaced storeys fade only once the shell is whole.
+
+Shadows need one more step.
+The sun's shadow maps draw every caster in reach of the camera,
+so without help a city's towers cast storey by storey far past where their storeys are drawn.
+A stand-in marked `casting_shadow` in its recipe is a closed shell that casts nearly the same shadow in a few pieces.
+Give the plugin a render layer for those shadows, and give the sun that layer as well as its own:
+
+```rust
+use ashlar_bevy::prelude::AshlarPlugin;
+use bevy::camera::visibility::RenderLayers;
+use bevy::prelude::*;
+
+const STAND_IN_SHADOWS: usize = 7;
+
+fn plugin() -> AshlarPlugin {
+    AshlarPlugin { stand_in_shadows: Some(STAND_IN_SHADOWS), ..AshlarPlugin::default() }
+}
+
+fn sun(mut commands: Commands) {
+    commands.spawn((
+        DirectionalLight { shadow_maps_enabled: true, ..default() },
+        RenderLayers::from_layers(&[0, STAND_IN_SHADOWS]),
+    ));
+}
+```
+
+Each casting stand-in's pieces at the first level that draws it are spawned once more as an `AshlarShadowCaster`,
+on that layer only, with no band, and nothing it replaces casts at any level.
+No camera may render the layer, or the copies are seen.
+A stand-in drawn only inside a merged group or a cell has no piece of its own to copy, so its placements cast as drawn.
+The cost is what the shell leaves out: fins and reveals no longer shade their own facade,
+and a room behind a window is inside the shell and in its shadow.
+Measured natively on the metropolis by day (RTX 4090), the sun's cascades drew 5,208 casters instead of 20,818 in the overview,
+and a day frame cost what a night frame does.
 
 ### In the browser
 

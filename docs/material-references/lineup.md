@@ -103,6 +103,9 @@ ambientCG reference; each was judged in its kit's scenes.
 | `library:tread-plate` | diamond tread plate, polished on the lugs, rust in the recesses | sci-fi |
 | `library:adobe` | sand-coloured adobe with patches, water runs and hairlines | sci-fi |
 | `library:desert-sand` | wind-rippled sand with grit patches and pebbles | sci-fi |
+| `library:dressed-stone` | tooled freestone with no joints of its own, for mouldings, quoins and sills; `perpends` draws the joints of a long run | keep, villa, bridge |
+| `library:beam-oak` | hewn oak for a frame on a 4 m by 0.5 m repeat, its grain along `U`, with drying checks | cottage |
+| `library:pantiles` | S-profile clay pantiles in lapped courses, 100 mm of relief over 2.4 m | villa |
 
 ## Shared parts
 

@@ -32,6 +32,8 @@ placement applied after evaluation. `Shape` is `#[non_exhaustive]`.
 | `Geometry::revolve_arc(profile, segments, sweep: f64)` | A revolve of plain points through `sweep` degrees, not a full turn. |
 | `Geometry::sweep(profile, path)`, `sweep_closed(profile, path)`, `sweep_tapered(profile, path, scale_end, twist_degrees)` | Sweep plain `[x, y]` points along plain `[x, y, z]` points. Refused: turns over about 133 degrees, local folds and tangles, and a closed sweep that tapers or twists by less than whole turns. |
 | `Geometry::sweep_curve(profile: Profile2D, spine: Spine3D)`, `sweep_curve_closed(..)` | The same over a `Profile2D` and a `Spine3D`. |
+| `Geometry::sweep_section(section: impl IntoIterator<Item = [f64; 3]>, run: [f64; 3])` | A closed outline given in part space, on a plane square to `run`, swept from where it lies; its intrinsic U is metres along `run`. For timber members whose grain must run along them. |
+| `Geometry::facets(quads: impl IntoIterator<Item = [[f64; 3]; 4]>)` | `Shape::Facets`: one-sided flat quads, two triangles each, corners anticlockwise seen from the front. Planar and convex; root-only, never cut, joined or a collider; `standalone` in a merged building. For a far stand-in's panes. |
 | `Geometry::loft(stations)`, `loft_closed(stations)` | Skin `LoftStation { pose, profile }`s (`LoftStation::at_y`, `at_z`); stations of different counts keep every corner. Refused: folds, tangles, a merged ring over 1024 vertices. |
 | `Geometry::chain_along(&spine, link_length, link_width, wire_radius, wire_segments) -> Result<Geometry, ValidationError>` | Links along a spine; `link_width > 4 * wire_radius`. |
 | `.intersect(self, other: Geometry) -> Geometry` | `Shape::Intersection`: what both solids share, by the kernel's floating-point boolean. |
@@ -89,6 +91,8 @@ with `unit()`, `index()` and `tangents()` helpers.
 | `.standalone(self) -> Element` | Keep this element its own mesh in a merged building, and its own piece in a collated part. |
 | `.far(self) -> Element` | Keep this element at every level of detail however thin it is: lights, neon, signs. An opening in it still closes where its fill goes. |
 | `.lod_size(self, metres: f64) -> Element` | Judge this element as `metres` at every level: kept whole where `min_feature <= metres`, dropped beyond. Finite, at least zero, not with `far`. |
+| `.stand_in(self, stand_in: StandIn) -> Element` | Draw this element only where `min_feature > stand_in.from`, in place of the elements of its part it replaces (`StandIn::from_size(metres).replacing(ids)`), which are drawn only up to that size. No collider, no portal. |
+| `.occlusion(self, occlusion: Occlusion) -> Element` | Multiply the ambient occlusion and sky visibility the cooked writer bakes on this element (`Occlusion::new(ambient, sky)`, each `0..=1`). |
 | `.interior(self) -> Element` | Declare `Side::Interior`; a group is split by binding and side. |
 | `.slot_for(&self, origin: FaceOrigin) -> &str` | The slot a face wears: cutter slot, cut slot, main slot. |
 
@@ -139,6 +143,7 @@ by `attach` and `attach_aligned`.
 | `.material(self, slot, material) -> Instance` | Override one slot with a key and no parameters. |
 | `.group(self, id: impl Into<String>) -> Instance` | Name a declared merge group; none means the building. |
 | `.binding(self, slot, binding: Binding) -> Instance` | Override one slot with a key and graph parameter values. |
+| `.stand_in(self, stand_in: StandIn) -> Instance` | Draw this placement only past `stand_in.from`, in place of the building's instances it replaces. `StandIn::casting_shadow()` lets a renderer cast it alone in their place at every distance. |
 
 Resolution formula, from `BuildingRecipe::build`: with `own` the attaching
 socket's pose and `other` the target socket's pose,

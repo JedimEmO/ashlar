@@ -542,9 +542,10 @@ so an opening in a far or sized element, a cutter that carries a portal, closes 
 `Floorplan` relies on this: its exterior wall pieces and slab aprons are far,
 and a window's frame and pane are judged at the opening's own size, so pane, frame and hole go at one level.
 Partitions are not far, so a coarse level judges them by their own size.
-A door, and a window with no pane, close by their own size with nothing in them,
-so from level 1 a door can stand open onto the interior that level dropped.
-Fill such a door with an element marked `lod_size` if the view reaches it.
+A door, and a window with no pane, close by their own size,
+so from level 1 they would stand open onto the interior that level dropped.
+`Floorplan` fills each one in an exterior wall with a shut leaf, `shut_<n>`, from level 1 until the opening closes;
+the next section shows how.
 
 Occlusion is baked per level.
 Levels cook nearest first, and a mesh a nearer level already cooked keeps that level's record;
@@ -556,6 +557,56 @@ Props follow the level too.
 `with_props_seen_from(placed, eye)` at the level of each prop's own distance from `eye`,
 and `BakedBuilding::with_props` gives every building level the prop level drawn where that level starts.
 `from_props` and `with_props` are the same calls at 0 m.
+
+### Stand-ins
+
+The rules above end an element.
+A far tower needs the opposite: its forty storeys are some three hundred pieces at level 2,
+and one shell placed once would draw the same silhouette in a handful.
+A `StandIn` starts an element or a placement at a feature size,
+in place of what it replaces:
+
+```rust
+Element::new("block", block(), "wall")
+    .stand_in(StandIn::from_size(1.0).replacing(["wall", "sill"]))
+    .far()
+```
+
+Notice how the two ranges meet at one number.
+A level whose `min_feature` is larger than `from` draws the block and not the wall or the sill;
+a level whose feature size is at most `from` draws those and not the block.
+No level draws both, and every level draws one.
+With the default ladder, `from_size(1.0)` lies between level 1's 0.35 m and level 2's 1.5 m, so the block is level 2's alone.
+
+`Element::stand_in` replaces elements of its own part,
+and `Instance::stand_in` replaces instances of its own building.
+A level that simplifies nothing never draws a stand-in,
+and collision proxies and portals come from that full level, so a stand-in carries neither.
+Validation refuses a stand-in that would leave a level empty:
+one that replaces anything must last, being far and exterior,
+or, on an instance, placing a part with a far exterior element that starts no later than it does.
+Levels are stored per part, so every placement of a part a stand-in replaces must be replaced at the same size.
+
+`Geometry::facets(quads)` is the stand-in's companion: flat one-sided quads, two triangles each,
+for the panes on a far shell's faces.
+Each quad is planar and convex, and a facet is never cut, joined or used as a collision proxy.
+A facet sits in the open where the pane it stands for sat in a reveal,
+so the occlusion rays would find it lit by the whole sky.
+`Element::occlusion(Occlusion::new(ambient, sky))` multiplies what the cooked writer's rays find by fixed factors,
+so the stand-in bakes about as dark as the storeys while a neighbouring tower still shades it.
+In a merged building, facets and occlusion factors are only accepted on a `standalone` element,
+since a group's union keeps no element's surface apart.
+
+`StandIn::casting_shadow()` says that an instance stand-in's shadow is the shadow of what it replaces.
+A renderer may then cast the shell alone at every distance and let the storeys cast nothing;
+`ashlar-bevy` does so when `AshlarPlugin::stand_in_shadows` names a render layer (see the integration guide).
+Leave it off where the shadow differs, as under a fire escape whose landings a player stands beneath.
+
+A stand-in that replaces nothing only starts late.
+`Floorplan` uses that for its shut leaves: `StandIn::from_size(0.0)` with `lod_size` at the opening's size,
+so the leaf is drawn from level 1, where the interior goes, until the opening closes.
+The leaf starts by feature size, which matches the default ladder.
+With a ladder of your own, give a feature size above zero to exactly the levels that drop the interior.
 
 ### Collated parts
 
@@ -619,6 +670,10 @@ The path is a `Spine3D`: `Polyline`, `Arc3Pt`, `Catenary`, `QuadBezier`, `CubicB
 and `sweep_curve` and `sweep_curve_closed` take a `Profile2D` and a `Spine3D`.
 The section is carried along the path by discrete parallel transport, so it does not roll on a bend,
 and a closed loop that does not lie in a plane is corrected so its two ends meet.
+`Geometry::sweep_section(section, run)` takes the outline in part space instead,
+on a plane square to `run`, and sweeps it from where it lies.
+A timber member is drawn that way, as a section at its foot and a run to its head,
+and with `UvMode::Intrinsic` its U is metres along the member, which is where wood grain runs.
 
 `Geometry::loft` and `loft_closed` skin a list of `LoftStation`s,
 each a profile on a pose (`LoftStation::at_y` and `at_z` for the common cases).

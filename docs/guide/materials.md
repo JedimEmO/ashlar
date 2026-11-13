@@ -754,11 +754,12 @@ nothing is baked at all.
 `ashlar_material::stdlib::graphs()` is the one set of graphs this crate ships
 rather than reads, and it is a whole default material library.
 The finished surfaces are keyed `library:<name>`: concrete, paving, stone
-cladding, ashlar, plaster, the reference brick and cobblestone and their moss,
-four steels, timber, roof and wall tile, asphalt, rubble, grass, the city's
-facades, road and night surfaces, natural terrain stones, barks and snow, hero
-joinery, forged iron, brushed steel, glazed ceramic, stained glass and woven
-cloth, and a small utility set, fifty-three in all.
+cladding, ashlar, dressed stone, plaster, the reference brick and cobblestone
+and their moss, four steels, timber, frame oak, roof and wall tile, pantiles,
+asphalt, rubble, grass, the city's facades, road and night surfaces, natural
+terrain stones, barks and snow, hero joinery, forged iron, brushed steel, glazed
+ceramic, stained glass and woven cloth, and a small utility set, fifty-six in
+all.
 The ground surfaces — `asphalt`, `road` and `paving-slabs` — take a `wet`
 parameter, rain through `weathering:moisture`, whose default of zero leaves
 the dry bake exactly as it was; `stained-concrete` is a storey of dark cast
@@ -771,6 +772,24 @@ a `substances:<name>` graph is a surface with no layout,
 and a finished material instances both through `Subgraph`.
 Under all of them are the weathering compounds and four pattern recipes,
 keyed `weathering:<name>` and `patterns:<name>`.
+
+Three of them are for the parts of a building that are not walling.
+`library:dressed-stone` is tooled freestone with no joints of its own,
+for mouldings, quoins and sills, which are one stone each;
+its `perpends` parameter, zero by default, draws the joints of a long run such as a string course,
+and is only right where U runs along the run.
+`library:pantiles` lays S-profile clay tiles in lapped courses, 100 mm of relief over a 2.4 m repeat.
+`library:beam-oak` is hewn oak for a timber frame on a 4 m by 0.5 m repeat, with drying checks.
+
+Wood grain needs to run along the member, whichever way the member stands.
+Box and planar UVs pick their axes from the face's normal,
+so on a post the grain would run along V and on a rail along U.
+`library:beam-oak` lays its grain along U instead,
+and the timber-framed cottage sweeps every post, rail, brace and rafter along its own axis
+(`Geometry::sweep_section`) and maps it with `UvMode::Intrinsic`,
+with V scaled by the section's perimeter so it is metres too.
+Each member's sweep starts a hashed distance back along the grain and is cut off at the member,
+so two posts built alike do not show the same knot at the same height.
 
 `stdlib::materials()` hands out the other half: a `MaterialDefinition` for every
 finished surface, carrying its physical `tile_metres`, its default parameters and

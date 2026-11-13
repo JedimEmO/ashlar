@@ -95,7 +95,8 @@ On top of the boxes, cylinders, extrusions, revolves and hulls:
   polygons with per-corner chamfers and fillets, and Bézier and arc paths),
   with `offset_by` and `hollow`, which refuse an offset that turns a contour inside out.
 - `Spine3D` paths: `Polyline`, `Arc3Pt`, `Catenary`, `QuadBezier`, `CubicBezier` and `Helix`.
-- Sweeps (`Geometry::sweep`, `sweep_closed`, `sweep_tapered`, `sweep_curve`, `sweep_curve_closed`)
+- Sweeps (`Geometry::sweep`, `sweep_closed`, `sweep_tapered`, `sweep_curve`, `sweep_curve_closed`,
+  and `sweep_section` for an outline drawn in part space)
   framed by discrete parallel transport, with a correction that closes a non-planar loop.
   Validation refuses turns of more than about 133 degrees,
   a sweep that folds through a neighbouring station's plane,
@@ -129,6 +130,20 @@ A `collated` part cooks each placement as one piece per material slot, cut, side
 with each member's occlusion baked as it would be alone.
 `crates/ashlar/tests/lod_ladder.rs` and `crates/ashlar/tests/collated.rs` hold these rules.
 
+A `StandIn` on an element or an instance starts it at a feature size, in place of what it replaces,
+so a far level can swap a tower's storeys for one shell.
+The two ranges meet at one number, so every level draws exactly one of them,
+and validation refuses a stand-in that could leave a level empty.
+`Geometry::facets` gives the shell its panes as one-sided quads, two triangles each,
+and `Element::occlusion` scales what the cooked writer bakes on them, so they bake as dark as recessed panes.
+`StandIn::casting_shadow` marks a stand-in whose shadow is its storeys'.
+A `Floorplan` door or bare window in an exterior wall is shut by a stand-in leaf from level 1 until the opening closes.
+`crates/ashlar/tests/stand_in.rs` and `crates/ashlar-manifold/tests/stand_in.rs` hold the ranges, the validation,
+the facets and the factors through a cook;
+`a_door_and_a_bare_window_are_shut_from_level_one_until_they_close` in `lod_ladder.rs` holds the leaf,
+and `the_tower_stands_in_with_few_pieces_the_same_outline_and_the_same_shade` in `examples/showcase/tests/city.rs`
+holds a cooked city tower's level 2 to level 1's outline and shade.
+
 **Materials (`ashlar-surface`, `ashlar-material`).**
 The graph engine, the bake, the KTX2 export and the default `library:*` surfaces,
 including the reference reproductions (`brick`, `soi-cobblestone`, `grass`, `moss-carpet`),
@@ -159,6 +174,27 @@ with every head joint lapped by at least 0.1 m;
 `library:brick` lays 87.5 mm courses on a 1.4 m repeat (`stdlib::BRICK_TILE_METRES`),
 and `library:roof-scales` 0.2 m slates on a 1.6 m one.
 
+Three surfaces cover the parts of a building that are not walling.
+`library:dressed-stone` is freestone with no joints of its own, for quoins, mouldings and sills,
+with a `perpends` parameter for long runs;
+`library:beam-oak` is frame oak with its grain along U on a 4 m by 0.5 m repeat;
+`library:pantiles` lays S-profile tiles in lapped courses.
+Their tests in `crates/ashlar-material/tests/surfaces.rs` hold the relief, the grain direction, the joints and a 256 bake.
+The showcase cottage sweeps each oak member along its own axis and maps it intrinsically,
+and `the_oak_grain_runs_along_every_member` in `examples/showcase/tests/cottage.rs` checks about 3,900 triangles of it.
+Leaf cards carry reflectance plus transmittance read off published leaf optics,
+and `crates/ashlar-material/tests/foliage.rs` holds every card within four fifths and five quarters of its target.
+
+**Rocks (`ashlar-organic`).**
+Boulders, river boulders, erratics, talus, crags and hoodoos are signed distance fields
+meshed on a lattice and simplified to a budget per level; columnar basalt is built from prisms.
+Every level is closed and consistently wound, and every piece reaches the ground.
+`generate_rock` refuses a spec with a number outside its documented range, NaN included.
+`every_level_of_every_rock_is_closed_consistently_wound_and_grounded` runs 41 specs,
+including the showcase's hamlet bluff and river boulders;
+`many_seeds_of_every_preset_are_closed` runs 32 seeds of each in release, where it takes about two and a half minutes,
+and `specs_out_of_range_are_refused` holds the validation.
+
 **The game half (`ashlar-bevy`).**
 `AshlarPlugin` loads cooked buildings and props, bands their levels of detail,
 and carries collision proxies, rooms and portals.
@@ -174,6 +210,13 @@ It also adds:
   The unit tests in `crates/ashlar-bevy/src/world.rs` and the headless test in
   `crates/ashlar-bevy/tests/cooked.rs` hold this rule.
 - `AshlarLevelHold`, opt-in on a root, which takes levels no camera can reach out of play.
+- The hand-over to a stand-in, and to a cell, which keeps a replaced piece drawn by its distance to the farthest piece
+  taking over plus one crossfade margin.
+  `a_stand_in_takes_over_its_placements_with_no_hole_and_no_pop` and `a_stand_in_in_a_cell_takes_over_with_no_hole`
+  in `crates/ashlar-bevy/tests/cooked.rs` sweep 1,600 eye positions through each.
+- `AshlarPlugin::stand_in_shadows`, which casts each stand-in marked `casting_shadow` alone,
+  at every distance, on a layer only the sun renders, as an `AshlarShadowCaster`.
+  `a_casting_stand_in_casts_for_what_it_replaces_on_its_own_layer` covers it with, without and inside a cell.
 
 `SurfaceQuality` compiles the stochastic lattice and parallax out of every surface and terrain pipeline in the app.
 `the_handheld_quality_draws_a_surface_without_its_lattice_and_parallax` in `crates/ashlar-bevy/tests/draw.rs`
@@ -188,6 +231,21 @@ sharing a `threads` budget that also caps `jobs`, and writes the same bytes what
 A cache keeps every bake and cook, keyed by its inputs and a format number.
 `write_materials_as` writes one bake in several copies, raw and block-compressed (BC7, BC5, BC6H with the `bc` feature),
 each with its own library, and a map whose bytes equal an earlier one in the same slot is written once.
+
+**Budgets and CI.**
+`just budgets` runs the web content step cold and `scene-stats` for six world scenes,
+and holds what they write to `tools/web-probe/budgets.ron`:
+pieces, batches, materials, meshes and triangles per scene and level, cooked bytes, the maps each scene's pieces bind,
+the gallery's maps, the whole asset root and the step's time, 320 quantities in all.
+A missing copy, or a zero where a ceiling expects bytes, fails it.
+The WebGL2 shader tests in `crates/ashlar-bevy/tests/web_limits.rs` open wgpu's noop device,
+which validates every layout, shader module and pipeline and runs nothing,
+so `just webgl2` writes every pipeline the plugin builds as GLSL ES 3.00 with no GPU, and CI's Test step runs it.
+`.github/workflows/web.yml` builds the demo with trunk, checks the budgets with the time advisory,
+and runs `tools/web-probe/smoke.mjs`, which opens scenes in headless Chrome on SwiftShader
+and fails on a quit, a panic, a lost context, a failed download or a frame of one colour;
+its verdicts are unit tested against recorded consoles (`node --test tools/web-probe/smoke.test.mjs`).
+`docs/guide/testing.md` describes each check.
 
 ### Draft
 
@@ -229,7 +287,7 @@ It is not a Hosek-Wilkie or any other physical sky model.
 Aerial perspective is Bevy's `DistanceFog`.
 
 **Natural props, terrain and worlds (`ashlar-organic`, `ashlar-terrain`, `ashlar-world`).**
-Seeded rocks, cliffs, trees, shrubs and deadwood,
+Seeded trees, shrubs and deadwood,
 the broadleaf, birch, olive and shrub grown as a skeleton of limbs, branches and twigs,
 with large mass cards in the crown that keep its body once the leaf cards drop out at a distance;
 terrain chunks graded around building pads, with carved rivers and roads,
@@ -255,7 +313,7 @@ No terrain, organic or world scene is in the web demo or the integration templat
 
 ### Known gaps
 
-What the reviews of 2026-11-12 and 2026-11-13 found that is still open.
+What the reviews of 2026-11-12 and 2026-11-13, and the gap-closing pass after them, left open.
 
 Geometry:
 
@@ -283,13 +341,22 @@ Geometry:
 
 Levels of detail:
 
-- An element can be kept longer than its size (`far`, `lod_size`) but not added late:
-  nothing exists only from level N, so a far level cannot swap a wall's pieces for one box.
-  A `Floorplan` wall still costs about four boxes per opening at level 2,
-  and a 40-storey tower about 300 pieces, seven a storey.
-- A `Floorplan` door, and a window with no pane, close by their own size with nothing filling them,
-  so from level 1 a door stands open onto the interior that level dropped.
-  The villa's front door is one, its leaf being an interior element.
+- The city's stand-ins cost more cooked bytes than the +10 % they were meant to:
+  the metropolis is 4.77 to 5.49 MB (+14.9 %) and `metropolis-large` 9.61 to 12.93 MB (+34.6 %),
+  almost all of it the lit pattern of the panes, one facet each.
+  The lever is a far facade material that draws the window grid, piers and slab bands,
+  with only the lit panes as facets; it is not built.
+- A far tower is 12 to 23 pieces at level 2 (median 16), not single digits:
+  a stand-in is one piece per material and wears eight, and the crown and topper are shared placements of their own.
+- At 250 m by day a stand-in's facade reads flatter and more regular than level 1's,
+  with no slab bands and no lintel shadows; at 600 m the levels cannot be told apart.
+- A stand-in's shadow is the shell's, so fins and reveals no longer shade their own facade,
+  and a room behind a window is inside the shell and in its shadow.
+  A stand-in drawn only inside a merged group or a cell has no piece to copy, so its placements cast as drawn.
+- A `Floorplan` wall still costs about four boxes per opening at level 2; no stand-in replaces it.
+- The `Floorplan` shut leaf wears the plan's trim slot, because a plan has no door slot,
+  so at level 1 the villa's front door reads as a deep shadow rather than a painted door.
+  The leaf starts by feature size, which matches the default ladder; a custom ladder has to match it.
 - A mesh two levels share keeps the nearer level's occlusion,
   so a far tower carries the contact shadow of what its near level drew.
 - Collating parts cut the visible pieces of the metropolis's opening view 2.1 times (22,119 to 10,696), not five.
@@ -312,14 +379,17 @@ Shading:
   so the sun lights them from behind inside a building's shadow.
 - Nothing gives an environment reflection a local occluder.
   Where the bake sees a fifth of the sky or more, metal and coated surfaces mirror all of it,
-  so the gilded lamp under the `hero-gallery` vault reads pale and the boat hull's flanks wash to sky grey.
-- Tree crowns read dull: the leaf graphs' colours were tuned against a glow the shader no longer adds.
+  so the gilded lamp under the `hero-gallery` vault reads pale.
+- Leaf albedos are reflectance plus transmittance at the published values, which brightens the autumn crowns
+  but not the green ones: the remaining gap to the old picture is the glow the shader no longer adds.
+  The pines are left dark, at the top of the published needle range;
+  livelier conifers would be a deliberate tint on a `showcase:` definition, an art-direction call not yet made.
 - The sky's environment cubemap is a different function from the dome,
   and on a camera without HDR the dome is not tonemapped.
 - A change to `AshlarWetness` or `AshlarWind` rewrites every surface material asset,
   which re-prepares each one's bind group.
 - The surface shader is one file of about 2,600 lines, with most features as runtime branches.
-  naga writes every pipeline the plugin builds as WebGL2 GLSL, which a test holds,
+  naga writes every pipeline the plugin builds as WebGL2 GLSL, which a test holds on the noop device,
   but no browser has been run on it since, so whether a driver compiles it, and how long that takes, is unmeasured.
 - `SurfaceQuality` is one setting for the whole app, not per camera,
   and changing it recompiles every surface pipeline.
@@ -367,22 +437,53 @@ Worlds and runtime:
 
 Performance and measurement:
 
-- Shadows by day cost what they did. The pass did not cut casters,
-  so level 0 in the near cascades is what a day frame pays for natively.
-  Taking every caster first drawn at level 1 or 2 out of the shadow saved about half a millisecond at street level
-  and nothing from above, and lit distant streets that should be in shadow, so no shadow proxy was built.
-- `metropolis-large` is 13-14 ms a frame natively, most of it per-entity visibility work.
-- No browser number was taken after this pass: WebGPU, the WebGL2 frame with the GLSL fix,
+- Stand-in shadows cut the sun's casters natively (20,818 to 5,208 in the metropolis overview),
+  but their effect in the browser, where WebGL2 has one cascade, is unmeasured.
+- `metropolis-large`'s near and mid views are 16-17 ms a frame natively on a shared machine,
+  most of it per-entity visibility work on level-0 pieces, which stand-ins do not touch.
+- No browser number was taken after the performance pass or this one: WebGPU, the WebGL2 frame,
   the handheld quality and real phones are all unmeasured, and the phone gains are inferred.
+- The browser smoke test (`just web-smoke`) and the Web workflow (`.github/workflows/web.yml`) have never run end to end,
+  here or on GitHub, and actionlint has not checked the workflows.
+  Whether SwiftShader's WebGL2 loads a scene within the test's 300 s on a hosted runner,
+  and how long the content step takes on its four cores, are unknown.
+  The smoke test's one-colour check catches a blank frame, not a faint broken one; the console catches those.
+- The wasm module's budget is inferred from an earlier stock build, not measured:
+  it needs `just budgets-propose --wasm target/web/dist` after a `just site`.
+  The budgets do not hold chunk-spawn frame spikes.
+- The content step's scene map report counts every material a recipe declares, not what its pieces bind,
+  so it overstates some scenes (city-landmark 57.7 MB against the 27.6 MB its pieces bind); the budgets use the drawn figure.
 - A cold content step for the web demo is dominated by material bakes,
   and running several cooks and bakes at once raises its peak memory by 29-42 % over a serial run.
 - Override variants bake a set per distinct colour; a masked tint that would let eight hull colours share two sets is designed, not built.
 
 Showcase:
 
-- The library has no beam timber and no joint-free dressed stone,
-  so timber frames read as floorboards, mouldings and quoins show block joints,
-  and the bridge's dressed stone, bound to `library:bedrock`, shows a crack pattern.
+- `library:dressed-stone` at 2 m is still mostly an even beige, its figure faint and its quoins alike;
+  in the keep's sun it is near white, which is the binding's pale colour;
+  its `perpends` fall evenly, two to the metre; and `weathering` darkens it by under 3 %.
+  The cottage's porch cope, sills and gable copes are still one piece each.
+- `library:beam-oak`'s 0.5 m repeat across the grain shows four times on a flat 2 m patch, the same knot stacked;
+  it is for members, whose sections are under a metre round.
+  The cottage's arched braces all start their grain at one place (a curved sweep takes no offset),
+  V is scaled by an element's mean section perimeter, up to about 40 % off a single stud's,
+  and the sills, a redder board, read as a second timber beside the frame.
+- `library:pantiles` reads newer and more uniform than the tiles it replaced, the S more shading than relief;
+  the villa's hip slopes stretch their tiles, which is the merged group's planar UVs.
+- The cottage's `timber_frame` slot no longer holds the frame, which is `frame_oak`;
+  its furniture, stair and the keep bind by that name, so it was not renamed.
+- The rocks' crag does not pass at 2-10 m: its faces are soft and its bed lines faint,
+  because a 12,000-triangle near level on a 9.5 m crag has 20-25 cm triangles and a 10 cm groove does not survive.
+  Scree is still too regular, prisms rather than broken slabs, and hoodoo caps are smooth ovals.
+  The crag's vertices are about a third over the old rocks' per triangle,
+  and up to five edges a level (13 on an 80 m crag) are shared by four triangles where two walls were collapsed together.
+  The rock materials' polygonal crackle reads as masonry at every distance.
+  The alpine and timberline crags were judged only at gallery distance.
+- The keep's and villa's string courses bind dressed stone with `perpends`, which changes all four maps.
+  The keep's map budget rose with it: its raw maps' ceiling on disk went from 7.9 to 9.3 MB (+18 %) and on the GPU by 12 %.
+  Whether the course joints are worth that on the web is not decided.
+- The integration template's village floats in fog with no ground, so it shows no contact shadow or scale,
+  and the template has not been built for wasm.
 - The cottage's closed doors and the keep's open gate leaves have no collider.
 
 ---
@@ -527,6 +628,9 @@ lock down performance budgets in CI.
   - Headless benchmark harness checking cooked `.ashlar` byte sizes, unique
     triangle counts per LOD band, KTX2 VRAM footprint, and chunk-spawn frame
     spikes.
+  - Partly built: `just budgets` holds cooked bytes, pieces and triangles per
+    level, and map bytes on disk and on the GPU (see "Budgets and CI" above).
+    Chunk-spawn frame spikes are not gated.
 
 ---
 
@@ -544,4 +648,6 @@ just doc
 cargo deny check
 cargo check --target wasm32-unknown-unknown -p ashlar-web
 cargo test --workspace -- --test-threads=1
+just webgl2
+just budgets
 ```

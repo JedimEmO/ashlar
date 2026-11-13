@@ -398,3 +398,67 @@ Per-level occlusion with this sharing cooks the metropolis in about the time and
 Collating cut the opening view's visible pieces 2.1 times, not the five that was the target,
 and no per-storey, per-material grain reaches five: a storey wears a dozen materials.
 A 40-storey tower is still about 300 pieces at level 2.
+
+## Amendment, 2026-11-13: far-only stand-ins and their shadows
+
+### The problem
+
+The previous amendment ended an element at a size but could not start one.
+So a far level could only keep a subset of what the near levels drew,
+and a 40-storey tower was still about 300 pieces at level 2, seven a storey.
+A `Floorplan` door closed by its own size with nothing in it,
+so from level 1 it stood open onto the interior that level dropped.
+And the sun's shadow maps drew every caster in reach of the camera,
+so a city's towers cast storey by storey far past where their storeys were drawn:
+20,818 casters in the metropolis overview by day.
+
+### Decision
+
+A `StandIn { from, replaces, shadow }` on an `Element` or an `Instance` starts it at a feature size.
+It is drawn only where a level's `min_feature` is larger than `from`,
+and what it replaces only where the feature size is at most `from`,
+so the two ranges meet at one number and every level draws exactly one of them.
+A level that simplifies nothing never draws a stand-in, and colliders and portals stay level zero's.
+Validation refuses a stand-in that could leave a level empty,
+and one whose replaced placements of a part would start or end at different levels, since levels are stored per part.
+The cooked file carries `CookedInstance::replaces` and `CookedInstance::shadow`.
+
+Two smaller pieces make a stand-in cheap and alike.
+`Geometry::facets` is flat one-sided quads, two triangles each, for panes on a far shell,
+root-only and never a collider.
+`Element::occlusion` multiplies what the cooked writer's rays find on an element,
+because a facet in the open sees the whole sky where the pane it stands for sat in a reveal.
+
+`ashlar-bevy` hands a replaced piece over to its stand-in as it hands one over to a cell:
+the piece's band runs on by its distance to the farthest stand-in piece, plus one crossfade margin,
+since two pieces drawn about two points cannot dither into each other.
+The cell hand-over takes the same margin.
+With `AshlarPlugin::stand_in_shadows` set, each stand-in marked `casting_shadow`
+is spawned once more at its first level as an `AshlarShadowCaster`, on a layer only the sun renders,
+and the placements it replaces cast nothing.
+
+A `Floorplan` door or bare window in an exterior wall gets a shut leaf, a stand-in from size zero
+with `lod_size` at the opening's size: drawn from level 1 until the opening closes.
+
+### Alternatives
+
+- *A third range rule, "only where the interior is dropped".* Exact for the shut leaf on any ladder,
+  but a second way to start an element; the leaf starts by feature size, which the default ladder matches.
+- *An `ashlar:ao_sky` vertex attribute for the stand-in's shade.* The encoder honours it,
+  but it is stored uncompressed in every record and reaches Bevy as a vertex stream.
+- *A shadow proxy built from level 1 and 2 casters.* Cast nothing from replaced placements by distance alone;
+  it saved about half a millisecond at street level and lit distant streets that should be in shadow.
+- *One dark facet per window opening, or stand-ins shared between alike towers.* Measured, and neither cut the bytes:
+  the openings are one bay wide, and only 7 of the metropolis's 44 stand-ins share a shape.
+
+### What it costs
+
+The city's towers draw 12 to 23 pieces at level 2 (median 16), not single digits,
+because a stand-in is one piece per material and wears eight, and the crown and topper stay shared placements.
+The cooked city grows by the lit pattern of its panes, one facet each:
+metropolis 4.77 to 5.49 MB (+14.9 %), metropolis-large 9.61 to 12.93 MB (+34.6 %).
+At 250 m by day a stand-in's facade reads flatter than level 1's, with no slab bands and no lintel shadows;
+at 600 m the levels cannot be told apart.
+A stand-in's shadow is a shell's: fins and reveals no longer shade their own facade,
+and a room behind a window is inside the shell and in its shadow.
+The shut leaf wears the plan's trim slot, so on the villa it reads as a shadow rather than a painted door.

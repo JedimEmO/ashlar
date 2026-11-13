@@ -12,6 +12,63 @@ been released yet, so this section is the whole story so far.
 
 ### Changed
 
+- **Far stand-ins, rebuilt rocks, three building materials, and budgets in
+  CI** (2026-11-13). Breaking changes first, each with what replaces it.
+  - `Element` has fields `stand_in` and `occlusion`, and `Instance` a field
+    `stand_in`; a struct literal needs them (`None` keeps the old meaning).
+    `CookedInstance` has fields `replaces` and `shadow`, and `AshlarPlugin`
+    a field `stand_in_shadows`; a literal without `..default()` stops
+    compiling.
+  - `InteriorMapping` has a field `blinds`, the share of virtual rooms with
+    venetian blinds. A library written without it reads 0.58, which is what
+    every interior drew before; a struct literal needs it.
+    `AntiTilingUniform::lobe_glass.z` carries it.
+  - `RockKind` has a variant `RiverBoulder`, made by
+    `RockSpec::river_boulder`; a `match` on `RockKind` without a wildcard arm
+    stops compiling.
+  - `generate_rock` refuses a spec with a number outside its documented
+    range: a dimension under 5 cm or over 100 m, `subdivisions` outside
+    `1..=5`, or a strength, frequency or roughness that is not finite or out
+    of range. It used to clamp some, return an empty rock for others, and
+    panic on a NaN strata strength.
+  - `ashlar-content`'s cache format is 9, so every cached bake and cook is
+    missed once.
+- Behaviour that changes output for the same input:
+  - A level hand-over between two points waits one crossfade margin: a piece
+    replaced by a stand-in, or handed to a cell, runs on by its distance to
+    the farthest piece taking over plus one margin, so the replaced piece
+    fades only once what replaces it is whole. Cell bands move by that
+    margin.
+  - `Floorplan` gives every door and unglazed window in an exterior wall a
+    shut leaf, `shut_<n>`, in the trim or reveal slot, drawn from level 1
+    until the opening closes at its own size. Level 0 is unchanged.
+  - The showcase city's towers, landmarks and tenements each place one
+    stand-in at level 2 for their storeys, roofs and lobby, and their fire
+    escapes stand in as one stack a run. The metropolis cooks to 2,023
+    pieces at level 2 where it had 9,997, and its cooked file grows from
+    4.77 to 5.49 MB.
+  - Rocks other than columnar basalt are signed distance fields meshed into
+    closed, consistently wound levels, each piece reaching the ground, with
+    budgets from 3,200 / 640 / 64 triangles (boulder) to 12,000 / 2,400 / 420
+    (crag); the crate's README gives vertices beside triangles.
+    `subdivisions` sets the lattice relative to the preset. `mossy_erratic`
+    is subrounded, and `WorldPropArchetype::rock` seats a rock `0.05 h` deep
+    where it was `0.14 h`.
+  - Leaf cards author their albedo as reflectance plus transmittance,
+    because Bevy reflects `albedo * (1 - diffuse_transmission)`; they carry
+    no masonry weathering and no subsurface profile, and the pine bough's
+    sprays are narrower.
+  - `library:woven-banner`'s sheen is a wool colour rather than a velvet one.
+  - The cottage's oak frame, porch, barge boards and casement frames are
+    swept along their members and mapped intrinsically on
+    `showcase:beam-oak`; the villa's dressings, the keep's and the bridge's
+    are `library:dressed-stone`, and the villa's roof is `library:pantiles`.
+    `showcase:cottage-glass` and `showcase:keep-glass` draw no blinds.
+  - The river hamlet's river boulders are rolled river boulders,
+    2.4 by 2.5 by 2.0 m, that break the water.
+  - The web demo casts the city's shadows from its stand-ins on layer 7, and
+    groups streamed pieces by band end in 32 m steps.
+
 - **Levels of detail that keep walls closed, collated parts, and a
   performance pass over the shader, the city, the content step and streamed
   worlds** (2026-11-13). Breaking changes first, each with what replaces it.
@@ -267,6 +324,53 @@ been released yet, so this section is the whole story so far.
   stand-in solids the mesher no longer builds.
 
 ### Added
+
+- **Far stand-ins, rebuilt rocks, three building materials, and budgets in
+  CI** (2026-11-13).
+  - *Stand-ins (`ashlar`)*: `StandIn { from, replaces, shadow }`,
+    `StandIn::from_size`, `replacing` and `casting_shadow`;
+    `Element::stand_in` and `Instance::stand_in` draw an element or a
+    placement only where a level's feature size is past `from`, in place of
+    what it replaces. Validation refuses one that could leave a level empty,
+    or that carries a collider or a portal.
+  - *Facets and occlusion factors (`ashlar`)*: `Geometry::facets` and
+    `Shape::Facets`, one-sided flat quads for a far shell's panes, root-only
+    and never a collider; `Element::occlusion` with `Occlusion`, factors on
+    what the cooked writer bakes. A merged building takes either only on a
+    `standalone` element.
+  - *Sweeps (`ashlar`)*: `Geometry::sweep_section(section, run)` sweeps a
+    closed outline given in part space from where it lies.
+  - *Cooked file*: `CookedInstance::replaces` and `CookedInstance::shadow`.
+  - *Runtime (`ashlar-bevy`)*: `AshlarPlugin::stand_in_shadows`,
+    `AshlarShadows` and `AshlarShadowCaster`: a stand-in that casts for what
+    it replaces is drawn once more, on a layer only the sun renders, and its
+    placements cast nothing.
+  - *Materials*: `library:dressed-stone`, tooled freestone with no joints,
+    with a `perpends` parameter for long runs of stones;
+    `library:beam-oak`, hewn frame oak with its grain along `U` over a 4 m by
+    0.5 m repeat; `library:pantiles`, Mediterranean S-profile pantiles;
+    `InteriorMapping::blinds`.
+  - *Rocks (`ashlar-organic`)*: `RockSpec::river_boulder` and
+    `RockKind::RiverBoulder`. The crate is optimised in dev and test builds,
+    since every crate whose tests build rocks pays for it.
+  - *Budgets and CI*: `tools/web-probe`'s `budgets` binary holds what the web
+    content step and six world scenes write to `tools/web-probe/budgets.ron`:
+    pieces, batches, materials, meshes and triangles per level, cooked and map
+    bytes, the asset root and the step's time. `just budgets` checks it
+    (`--time-advisory` prints the time without failing on it, `--wasm DIR`
+    adds the module), and `just budgets-propose` rewrites it from a fresh run
+    (`--rebase` rewrites every ceiling). The WebGL2 shader tests in `crates/ashlar-bevy/tests/web_limits.rs`
+    open wgpu's noop device, so `just webgl2` and CI run them with no GPU;
+    `ASHLAR_WEB_LIMITS_ADAPTER=1` opens a real adapter. `.github/workflows/web.yml`
+    builds the demo, checks the budgets and runs `tools/web-probe/smoke.mjs`,
+    a headless Chrome smoke test (`just web-smoke`). `docs/guide/testing.md`
+    describes all of it.
+  - *Integration template*: the content step writes a block-compressed copy
+    with `--features bc` and the game falls back to the raw one; `--handheld`
+    draws with `SurfaceQuality::HANDHELD`; the cottage and the lamp are
+    collated.
+  - *Measurement*: `world-frames` measures with stand-in shadows on, as the
+    demo draws them.
 
 - **Levels of detail, collated parts, and what the performance pass
   measured with** (2026-11-13).

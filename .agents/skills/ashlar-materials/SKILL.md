@@ -202,11 +202,25 @@ Each of these is stated in full, with the check that enforces it, in
     directional lights, not light transport, and is not drawn on leaves.
     `distortion` is how far the light wraps; `power` is not read.
   - `smart: Some(SmartProfile { .. })` (edge wear, grime, moss, damp),
-    `interior_mapping: Some(InteriorMapping { .. })`,
+    `interior_mapping: Some(InteriorMapping { .. })` (virtual rooms behind
+    glass; `blinds` is the share of rooms with venetian blinds, 0.58 by
+    default for offices, 0 for a house or a keep),
     `water: Some(WaterProfile { .. })` (an alpha-blended tint over the bed) and
     `terrain_splat: Some(TerrainSplat { .. })` (four height-blended layers,
     triplanar on the rock layer only, drawn as `TerrainSplatMaterial`).
   - Leaves are marked by `diffuse_transmission` above zero, and nothing else.
+    Bevy reflects `albedo * (1 - diffuse_transmission)` and transmits the
+    rest, so a leaf's `base_color` is reflectance plus transmittance, read
+    off published leaf optics; `foliage::materials` documents the targets and
+    `ashlar-material/tests/foliage.rs` holds every card to them. A leaf takes
+    no `SmartProfile` and no `SubsurfaceProfile`.
+- **Wood grain runs along U on a member, not by the face's normal.** Box and
+  planar UVs pick axes per face, so a post's grain would run along V and a
+  rail's along U. `library:beam-oak` lays its grain along U; sweep each member
+  along its own axis (`Geometry::sweep_section`) and map it with
+  `UvMode::Intrinsic`, as the showcase cottage does. Mouldings, quoins and
+  sills are one stone each: `library:dressed-stone` has no joints of its own,
+  and its `perpends` parameter draws joints across U on a long run.
 - **Hero & organic generator nodes (`references/nodes.md`)**: in addition to
   `Noise`, `Voronoi`, `Bricks`, `Tiles`, `Pattern` and `Weave`, use `Splatter` (2D
   jittered overlapping scales/leaves/shingles with height-priority depth test),
