@@ -330,8 +330,9 @@ pub struct Element {
     /// Spatial visibility zone this element belongs to.
     #[serde(default, skip_serializing_if = "ZoneId::is_exterior")]
     pub zone: ZoneId,
-    /// Keeps this element its own mesh whatever group its instance is in; for
-    /// glass, lights, doors and anything else that moves or is swapped.
+    /// Keeps this element its own mesh whatever group its instance is in, and
+    /// its own piece in a [collated](PartBuilder::collated) part; for glass,
+    /// lights, doors and anything else that moves or is swapped.
     #[serde(default, skip_serializing_if = "is_false")]
     pub standalone: bool,
     /// Kept at every level of detail whatever its size: a light, a sign, a
@@ -404,7 +405,9 @@ impl Element {
         self.zone(ZoneId::Room(room.into()))
     }
 
-    /// Keep this element its own mesh whatever group its instance is in.
+    /// Keep this element its own mesh whatever group its instance is in, and
+    /// its own piece under its own id when its part is
+    /// [collated](PartBuilder::collated).
     #[must_use]
     pub fn standalone(mut self) -> Self {
         self.standalone = true;
@@ -635,6 +638,10 @@ pub struct Part {
     /// External glTF scene or mesh mounts owned by this definition.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mounts: Vec<GltfMount>,
+    /// Whether a cooked file draws this part's elements collated. Off unless
+    /// said. See [`PartBuilder::collated`].
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub collated: bool,
 }
 
 impl Part {
@@ -645,6 +652,7 @@ impl Part {
             elements: Vec::new(),
             sockets: Vec::new(),
             mounts: Vec::new(),
+            collated: false,
         })
     }
 
@@ -713,6 +721,9 @@ impl Part {
             element
                 .geometry
                 .validate(&format!("{path}.geometry"), &mut Scope::new(&mut portals))?;
+            if self.collated {
+                collated_names(element, &path)?;
+            }
         }
         let mut socket_ids = BTreeSet::new();
         for socket in &self.sockets {
@@ -758,6 +769,51 @@ impl PartBuilder {
     /// Mount an external glTF scene or asset onto this part.
     pub fn mount(mut self, mount: GltfMount) -> Self {
         self.0.mounts.push(mount);
+        self
+    }
+
+    /// Draw this part collated in a cooked file: at each level of detail, each
+    /// placement of the part is one piece per material slot, cut, side and
+    /// zone instead of one piece per element.
+    ///
+    /// A storey of a tower is dozens of elements in a dozen materials, and a
+    /// renderer pays per piece. Collating copies no geometry between
+    /// placements, so every placement still shares its part's meshes. The
+    /// file grows in two places: where one element mesh used to serve two
+    /// elements, and where a coarser level drops one element of a slot, so
+    /// the rest of that slot is stored again for that level. Each element
+    /// keeps the Dual-AO it would have had alone.
+    ///
+    /// What is given up is the element. A collated piece is culled, faded and
+    /// labelled as a whole; its id starts `collated:` and
+    /// [`CookedElement::members`](crate::CookedElement::members) names the
+    /// elements it draws. The meshed path, collision proxies, portals and
+    /// shadows are not touched. A [standalone](Element::standalone) element,
+    /// such as glazing or a lamp a game swaps or animates, stays its own piece
+    /// under its own id. Elements of one slot that carry different vertex
+    /// data, colours or attributes, are drawn as one piece per kind.
+    ///
+    /// Validation refuses an element id starting `collated:` and a slot
+    /// holding `:` in a collated part, since either would make two collated
+    /// ids equal.
+    ///
+    /// This is not the concatenated level of
+    /// [`LodPolicy::cell`](crate::LodPolicy::cell), which copies every piece
+    /// into building space and so trades instancing for fewer pieces.
+    ///
+    /// ```
+    /// use ashlar::{Element, Geometry, Part};
+    ///
+    /// let storey = Part::builder("kit:storey")
+    ///     .element(Element::new("slab", Geometry::cuboid([8.0, 0.3, 8.0]), "concrete"))
+    ///     .element(Element::new("wall", Geometry::cuboid([8.0, 3.0, 0.3]), "concrete"))
+    ///     .collated()
+    ///     .build()?;
+    /// assert!(storey.collated);
+    /// # Ok::<(), ashlar::ValidationError>(())
+    /// ```
+    pub fn collated(mut self) -> Self {
+        self.0.collated = true;
         self
     }
 
@@ -1663,6 +1719,26 @@ fn attachments(recipe: &mut BuildingRecipe, index: &Index) -> Result<(), Validat
                 reason: "attachment cycle".into(),
             });
         }
+    }
+    Ok(())
+}
+
+/// The names an element of a [collated](PartBuilder::collated) part may not
+/// take, since the cooked file's collated ids are built from them.
+fn collated_names(element: &Element, path: &str) -> Result<(), ValidationError> {
+    require(
+        !element.id.starts_with("collated:"),
+        path,
+        "in a collated part an id starting `collated:` is kept for the cooked file's collated elements",
+    )?;
+    for slot in element.slots() {
+        require(
+            !slot.contains(':'),
+            path,
+            &format!(
+                "a slot of a collated part holds no `:`, which separates the fields of a collated element's id: {slot:?}"
+            ),
+        )?;
     }
     Ok(())
 }

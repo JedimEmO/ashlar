@@ -354,12 +354,14 @@ fn kit(id: &str) -> Result<BuildingBuilder, ValidationError> {
             .param("color", ParamValue::Color([0.048, 0.105, 0.155]))
             .param("wear", ParamValue::Float(0.2)),
     );
+    // Every part is collated, so a cooked block draws each placement as one
+    // piece per material rather than one per element.
     builder = builder
-        .part(glazed_bay(false)?)
-        .part(glazed_bay(true)?)
-        .part(lobby()?)
-        .part(service_riser()?)
-        .part(identity()?);
+        .part(collated(glazed_bay(false)?))
+        .part(collated(glazed_bay(true)?))
+        .part(collated(lobby()?))
+        .part(collated(service_riser()?))
+        .part(collated(identity()?));
     // A parapet rail and a paving slab are walked past and over, not into.
     for (id, size, at, slot, collision) in [
         (
@@ -443,7 +445,7 @@ fn kit(id: &str) -> Result<BuildingBuilder, ValidationError> {
                     "metal",
                 ));
         }
-        builder = builder.part(part.build()?);
+        builder = builder.part(collated(part.build()?));
     }
     let mut plant = Part::builder("metro:plant").element(solid(
         "body",
@@ -495,8 +497,16 @@ fn kit(id: &str) -> Result<BuildingBuilder, ValidationError> {
             [2.21, 0.25, 3.64],
             "metal",
         ));
-    builder = builder.part(plant.build()?);
+    builder = builder.part(collated(plant.build()?));
     Ok(builder)
+}
+
+/// `part`, [collated](ashlar::PartBuilder::collated).
+fn collated(part: Part) -> Part {
+    Part {
+        collated: true,
+        ..part
+    }
 }
 
 fn ring(

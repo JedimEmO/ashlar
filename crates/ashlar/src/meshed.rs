@@ -197,6 +197,11 @@ pub enum PieceOrigin<'a> {
         /// Whether every face in this batch was exposed by a subtraction, so an
         /// element with several cut batches marks each one for itself.
         is_cut: bool,
+        /// The elements of the part a [collated](crate::Part::collated) piece of a
+        /// cooked file draws, by their ids, which `element` does not name.
+        /// Empty when the piece draws `element` alone, as every meshed piece
+        /// does.
+        members: &'a [String],
     },
     /// One batch of a merge group: every face of the group wearing one
     /// binding, whichever instances and elements they came from. The faces
@@ -430,6 +435,7 @@ impl MeshedBuilding {
                             element: &element.id,
                             slot: &element.material_slot,
                             is_cut: element.is_cut,
+                            members: &[],
                         },
                         storey: self.building.storey_of(&instance.id),
                         side: element.side,
@@ -463,6 +469,7 @@ impl MeshedBuilding {
                 element,
                 slot,
                 is_cut,
+                ..
             } => {
                 let inst = self.building.instance(instance)?;
                 let part_def = self.building.part(part)?;
@@ -765,8 +772,7 @@ pub(crate) fn append_props_into(
     starts: &dyn Fn(&Pose) -> Vec<f32>,
     placed: &[(crate::prop::Prop, Pose, f64)],
 ) -> Result<(), crate::ValidationError> {
-    let base_idx = recipe.instances.len();
-    for (idx, (prop, pose, raw_scale)) in placed.iter().enumerate() {
+    for (prop, pose, raw_scale) in placed {
         let chosen: Vec<Option<usize>> = starts(pose).iter().map(|&d| prop.level_at(d)).collect();
         let mut used: Vec<usize> = chosen.iter().flatten().copied().collect();
         used.sort_unstable();
@@ -792,10 +798,14 @@ pub(crate) fn append_props_into(
                 .collect();
             format!("@{}", named.join("."))
         };
+        // The instance this placement is about to push numbers a scaled
+        // part and the instance alike. A placement that draws nothing pushes
+        // none, so its index in `placed` would repeat one a later call takes.
+        let number = recipe.instances.len();
         let part_id = if unscaled {
             format!("prop:{}{levels_id}", prop.id)
         } else {
-            format!("prop:{}-{}", prop.id, base_idx + idx)
+            format!("prop:{}-{number}", prop.id)
         };
         // Level zero keeps the names a single-level scene has always had.
         let names = |level: usize, piece: usize| {
@@ -858,8 +868,7 @@ pub(crate) fn append_props_into(
             }
         }
 
-        let inst =
-            crate::Instance::new(format!("prop-inst-{}", base_idx + idx), part_id).placed(*pose);
+        let inst = crate::Instance::new(format!("prop-inst-{number}"), part_id).placed(*pose);
         recipe.instances.push(inst);
     }
     Ok(())

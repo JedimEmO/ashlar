@@ -1585,10 +1585,14 @@ pub(crate) fn simple_parts() -> Result<Vec<Part>, ValidationError> {
 pub fn parts() -> Result<Vec<Part>, ValidationError> {
     let mut parts = simple_parts()?;
     parts.extend(habitat::parts()?);
+    // Every part is collated, so a cooked colony draws each placement as one
+    // piece per material, side and room. Its lights stay their own pieces:
+    // a renderer that stands a lamp in a small bright piece finds each one.
     for part in &mut parts {
+        part.collated = true;
         for element in &mut part.elements {
             if matches!(element.material_slot.as_str(), "light" | "neon" | "warning") {
-                *element = element.clone().far();
+                *element = element.clone().far().standalone();
             }
         }
     }

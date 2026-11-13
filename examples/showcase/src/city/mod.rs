@@ -218,6 +218,12 @@ fn stacking(centre: [f64; 2], height: f64) -> [Socket; 2] {
 
 /// Every part of the city kit, towers, toppers and street, in one list.
 ///
+/// Every part is [collated](ashlar::PartBuilder::collated). A storey is forty
+/// elements in a dozen materials, and a metropolis places thousands of them,
+/// so a cooked city draws each placed part as one piece per material. The
+/// storey stays the unit a storey cut hides, the interior stays pieces of its
+/// own, and the placements still share their part's meshes.
+///
 /// # Errors
 ///
 /// If a part does not validate.
@@ -225,6 +231,9 @@ pub fn parts() -> Result<Vec<Part>, ValidationError> {
     let mut parts = storey::parts()?;
     parts.extend(street::parts()?);
     parts.extend(alley::parts()?);
+    for part in &mut parts {
+        part.collated = true;
+    }
     Ok(parts)
 }
 

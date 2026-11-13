@@ -98,10 +98,14 @@ which is where its pane or leaf goes.
 `Floorplan` exterior walls and slab aprons are built that way,
 so a facade stays closed at every level.
 A door or an unglazed window has no fill, and follows the size rule alone.
-A level of a baked file is shaded by its own occluders:
-what a coarse level dropped casts no ambient occlusion on what it kept.
-A mesh two levels share is stored once when its two bakes agree
-to within a few steps of 255.
+A mesh a level of a baked file draws for the first time is shaded by that level's own occluders,
+so what a nearer level drew casts no ambient occlusion on a far-only mesh.
+A mesh a nearer level already drew, at the same pivot and placements,
+keeps that level's record: it is baked and stored once,
+and the contact shadow of a small neighbour the coarser level dropped stays on it.
+`PartBuilder::collated` draws each placement of a part in a cooked file
+as one piece per material instead of one per element,
+which is how a cooked city keeps its piece count down and still instances its kit.
 `BakedBuilding::with_props` adds props to every level,
 each at the prop level drawn where that building level starts.
 For a scene meshed once, `MeshedBuilding::with_props_at` takes one distance for every prop

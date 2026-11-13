@@ -836,3 +836,111 @@ fn a_cooked_multi_chunk_world_streams_chunks_in_and_out_with_hysteresis() {
         assert_eq!(coords, vec![[1, 0]]);
     }
 }
+
+/// A row of eight collated bays, 32 m long: placed pieces to 50 m, then 8 m
+/// cells.
+fn collated_row() -> BakedBuilding {
+    use ashlar::{LodCell, LodPolicy};
+    let mut recipe = building().into_recipe();
+    recipe.parts[0].collated = true;
+    for index in 2..8 {
+        recipe.instances.push(
+            Instance::new(format!("i{index}"), "test:bay").placed(Pose::at([
+                4.0 * f64::from(index),
+                0.0,
+                0.0,
+            ])),
+        );
+    }
+    let ladder = [
+        LodPolicy::full(Some(50.0)),
+        LodPolicy {
+            until: None,
+            cell: Some(LodCell::Side(8.0)),
+            ..LodPolicy::default()
+        },
+    ];
+    ashlar_manifold::bake(
+        &recipe.build().unwrap(),
+        &ladder,
+        &ManifoldMesher::default(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_collated_piece_hands_over_to_the_cells_that_hold_its_members() {
+    let baked = collated_row();
+    let bytes = baked.write_cooked(&bevy_tangents).unwrap();
+    let cooked = ashlar::CookedBuilding::read(&bytes).unwrap();
+    // Each cell's pivot, and the cell each placed element went into.
+    let mut pivots = BTreeMap::new();
+    let mut cell_of = BTreeMap::new();
+    for group in &cooked.levels[1].groups {
+        let [low, high] = group.bounds.unwrap();
+        pivots.insert(group.id.clone(), ((low + high) * 0.5).as_vec3());
+        for operand in &group.operands {
+            cell_of.insert(
+                (operand.instance.clone(), operand.element.clone()),
+                group.id.clone(),
+            );
+        }
+    }
+    // A collated piece is labelled by its collated id; its members are what
+    // the cells name.
+    let members: BTreeMap<String, Vec<String>> = cooked
+        .pieces(0)
+        .filter_map(|piece| match piece.origin {
+            ashlar::PieceOrigin::Element {
+                instance,
+                element,
+                members,
+                ..
+            } => Some((format!("{instance}/{element}"), members.to_vec())),
+            _ => None,
+        })
+        .collect();
+    assert!(members.keys().any(|label| label.contains("/collated:wall")));
+
+    let root = TempDir::new().unwrap();
+    write(root.path(), "buildings/collated.ashlar", &bytes);
+    write(
+        root.path(),
+        "materials/library.materials.ron",
+        ron::to_string(&library()).unwrap().as_bytes(),
+    );
+    let mut app = app(root.path());
+    let one = spawn(
+        &mut app,
+        "buildings/collated.ashlar",
+        "materials/library.materials.ron",
+    );
+    settle(&mut app, &[one]);
+    assert!(!app.world().entity(one).contains::<AshlarFailed>());
+    let world = app.world_mut();
+    let mut pieces = world.query::<(&AshlarPiece, &Transform, &VisibilityRange)>();
+    let mut handed = 0;
+    for (piece, transform, range) in pieces.iter(world) {
+        if piece.level != 0 || piece.label.ends_with("/lamp") {
+            continue;
+        }
+        let (instance, _) = piece.label.split_once('/').unwrap();
+        let reach = members[&piece.label]
+            .iter()
+            .filter_map(|member| cell_of.get(&(instance.to_owned(), member.clone())))
+            .map(|cell| transform.translation.distance(pivots[cell]))
+            .fold(0.0_f32, f32::max);
+        assert!(reach > 0.0, "{} is in no cell", piece.label);
+        assert_eq!(
+            range.end_margin,
+            50.0 + reach..55.0 + reach,
+            "{} runs on by its distance to the farthest cell holding it",
+            piece.label
+        );
+        handed += 1;
+    }
+    assert!(
+        handed >= 16,
+        "every placement's wall and reveal handed over"
+    );
+}

@@ -11,7 +11,6 @@
 use std::collections::BTreeMap;
 
 use ashlar::impostor::ImpostorLayout;
-use ashlar::occlusion::{OccluderBvh, append_world_triangles, bake_mesh_surface_data};
 use ashlar::prop::{ImpostorRef, Prop, PropLevel, PropPiece};
 use ashlar::{
     BakedBuilding, BakedLevel, Building, CookedBuilding, DoorSpec, Element, ElementMesh,
@@ -704,6 +703,59 @@ fn props_seen_from_an_eye_each_take_the_level_of_their_own_distance() {
     );
 }
 
+#[test]
+fn a_placement_that_draws_nothing_leaves_every_later_scaled_prop_its_own_part() {
+    // A shrub with one level, so past 30 m it draws nothing.
+    let shrub = || {
+        Prop::new(
+            "test:shrub",
+            vec![PropLevel {
+                until: Some(30.0),
+                pieces: vec![PropPiece {
+                    mesh: quad(1.0, 0.0),
+                    material: "test:shrub".into(),
+                }],
+                ..PropLevel::default()
+            }],
+            Vec::new(),
+        )
+    };
+    let base = MeshedBuilding::from_props_at("test:garden", &[(tree(), Pose::default(), 1.0)], 0.0)
+        .unwrap();
+    // The first shrub is skipped, so this call adds one instance for two
+    // placements.
+    let first = [
+        (shrub(), Pose::at([0.0, 0.0, 100.0]), 2.0),
+        (shrub(), Pose::at([0.0, 0.0, 5.0]), 2.0),
+    ];
+    let second = [(shrub(), Pose::at([0.0, 0.0, 8.0]), 3.0)];
+    let garden = base
+        .with_props_seen_from(&first, DVec3::ZERO)
+        .unwrap()
+        .with_props_seen_from(&second, DVec3::ZERO)
+        .unwrap();
+    // Each shrub wears its own scale: the one at 8 m is three metres wide,
+    // not the two of the part an earlier call made.
+    let widths: BTreeMap<String, f64> = garden
+        .pieces()
+        .filter(|piece| piece.binding.material == "test:shrub")
+        .map(|piece| {
+            let (min, max) = piece
+                .mesh
+                .positions
+                .iter()
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(min, max), p| {
+                    (min.min(p.x), max.max(p.x))
+                });
+            (format!("{}", piece.pose.translation.z), max - min)
+        })
+        .collect();
+    assert_eq!(
+        widths,
+        BTreeMap::from([("5".to_owned(), 2.0), ("8".to_owned(), 3.0)])
+    );
+}
+
 fn impostor() -> ImpostorRef {
     ImpostorRef {
         albedo: "test:albedo".into(),
@@ -902,10 +954,8 @@ fn floor_sky(cooked: &CookedBuilding, level: usize) -> Vec<u8> {
     by_position.into_iter().map(|(_, sky)| sky).collect()
 }
 
-#[test]
-fn a_far_level_is_not_shaded_by_what_it_dropped() {
-    // An eight-metre tower stands along the floor's north edge at level 0
-    // and is gone at level 1.
+/// An eight-metre tower along the floor's north edge.
+fn tower() -> TriangleMesh {
     let mut tower = TriangleMesh::default();
     let [a, b, c, d] = [
         DVec3::new(0.0, 0.0, 4.0),
@@ -921,132 +971,74 @@ fn a_far_level_is_not_shaded_by_what_it_dropped() {
             FaceSource::BODY,
         );
     }
+    tower
+}
+
+/// The courtyard with `near` as the floor beside the tower at level 0, and
+/// `far` as the floor alone at level 1.
+fn courtyard_levels(near: TriangleMesh, far: TriangleMesh) -> CookedBuilding {
     let levels = vec![
         BakedLevel {
             until: Some(60.0),
             parts: BTreeMap::from([
-                (
-                    "test:floor".to_owned(),
-                    vec![element("floor", floor(4, 4.0))],
-                ),
-                ("test:tower".to_owned(), vec![element("tower", tower)]),
+                ("test:floor".to_owned(), vec![element("floor", near)]),
+                ("test:tower".to_owned(), vec![element("tower", tower())]),
             ]),
             groups: Vec::new(),
         },
         BakedLevel {
             until: None,
-            parts: BTreeMap::from([(
-                "test:floor".to_owned(),
-                vec![element("floor", floor(4, 4.0))],
-            )]),
+            parts: BTreeMap::from([("test:floor".to_owned(), vec![element("floor", far)])]),
             groups: Vec::new(),
         },
     ];
     let baked = BakedBuilding::new(courtyard(), levels, BTreeMap::new(), BTreeMap::new());
-    let cooked = CookedBuilding::read(&baked.write_cooked(&tangents).unwrap()).unwrap();
+    CookedBuilding::read(&baked.write_cooked(&tangents).unwrap()).unwrap()
+}
+
+/// The floor `mesh` cooked with nothing else in the building.
+fn floor_alone(mesh: TriangleMesh) -> CookedBuilding {
     let alone = BakedBuilding::new(
         courtyard(),
         vec![BakedLevel {
             until: None,
-            parts: BTreeMap::from([(
-                "test:floor".to_owned(),
-                vec![element("floor", floor(4, 4.0))],
-            )]),
+            parts: BTreeMap::from([("test:floor".to_owned(), vec![element("floor", mesh)])]),
             groups: Vec::new(),
         }],
         BTreeMap::new(),
         BTreeMap::new(),
     );
-    let alone = CookedBuilding::read(&alone.write_cooked(&tangents).unwrap()).unwrap();
+    CookedBuilding::read(&alone.write_cooked(&tangents).unwrap()).unwrap()
+}
+
+#[test]
+fn a_far_only_mesh_is_not_shaded_by_what_the_near_level_drew() {
+    // Level 1 draws a coarser floor than level 0 and no tower: its floor is
+    // new at level 1, so it is baked against level 1's occluders alone.
+    let cooked = courtyard_levels(floor(4, 4.0), floor(2, 4.0));
+    let near_alone = floor_alone(floor(4, 4.0));
     assert!(
-        floor_sky(&cooked, 0) < floor_sky(&alone, 0),
+        floor_sky(&cooked, 0) < floor_sky(&near_alone, 0),
         "the tower shades the floor at level 0"
     );
     assert_eq!(
         floor_sky(&cooked, 1),
-        floor_sky(&alone, 0),
-        "level 1 has no tower to shade it"
+        floor_sky(&floor_alone(floor(2, 4.0)), 0),
+        "level 1 has no tower to shade its own floor"
     );
 }
 
-/// A wall `width` x `height` m facing -Z, its foot centred `distance` m north
-/// of the floor's north edge.
-fn far_wall(distance: f64, width: f64, height: f64) -> TriangleMesh {
-    let north = 4.0 + distance;
-    let [a, b, c, d] = [
-        DVec3::new(2.0 - width * 0.5, 0.0, north),
-        DVec3::new(2.0 + width * 0.5, 0.0, north),
-        DVec3::new(2.0 + width * 0.5, height, north),
-        DVec3::new(2.0 - width * 0.5, height, north),
-    ];
-    let mut mesh = TriangleMesh::default();
-    for face in [[a, c, b], [a, d, c]] {
-        mesh.push_triangle(
-            face,
-            [-DVec3::Z; 3],
-            face.map(|p| [p.x, p.y]),
-            FaceSource::BODY,
-        );
-    }
-    mesh
-}
-
-/// The largest difference, in steps of 255, a wall makes to the floor's
-/// occlusion or sky at any vertex.
-fn wall_shade_steps(wall: &TriangleMesh) -> u8 {
-    let floor = floor(4, 4.0);
-    let mut alone = Vec::new();
-    append_world_triangles(&floor, Pose::default(), &mut alone);
-    let mut shaded = alone.clone();
-    append_world_triangles(wall, Pose::default(), &mut shaded);
-    let bake = |triangles: &[[glam::Vec3; 3]]| {
-        bake_mesh_surface_data(
-            &floor,
-            &[Pose::default()],
-            &OccluderBvh::build(triangles),
-            &[],
-            None,
-        )
-    };
-    bake(&shaded)
-        .iter()
-        .zip(&bake(&alone))
-        .map(|(a, b)| a[0].abs_diff(b[0]).max(a[1].abs_diff(b[1])))
-        .max()
-        .unwrap()
-}
-
 #[test]
-fn a_level_that_drops_a_far_wall_shares_the_record_of_the_level_before() {
-    // A wall 60 x 5 m, 20 m off, takes a low sky ray from some of the floor's
-    // vertices: three steps of 255 at most, a shade nobody sees from 60 m.
-    let wall = far_wall(20.0, 60.0, 5.0);
-    assert_eq!(wall_shade_steps(&wall), 3);
-    let levels = vec![
-        BakedLevel {
-            until: Some(60.0),
-            parts: BTreeMap::from([
-                (
-                    "test:floor".to_owned(),
-                    vec![element("floor", floor(4, 4.0))],
-                ),
-                ("test:tower".to_owned(), vec![element("tower", wall)]),
-            ]),
-            groups: Vec::new(),
-        },
-        BakedLevel {
-            until: None,
-            parts: BTreeMap::from([(
-                "test:floor".to_owned(),
-                vec![element("floor", floor(4, 4.0))],
-            )]),
-            groups: Vec::new(),
-        },
-    ];
-    let baked = BakedBuilding::new(courtyard(), levels, BTreeMap::new(), BTreeMap::new());
-    let cooked = CookedBuilding::read(&baked.write_cooked(&tangents).unwrap()).unwrap();
+fn a_mesh_two_levels_share_keeps_the_record_of_the_nearer_one() {
+    // The same floor at both levels: level 1 takes level 0's record, the
+    // tower's shadow with it, rather than baking and storing the floor again.
+    let cooked = courtyard_levels(floor(4, 4.0), floor(4, 4.0));
     assert_eq!(
         cooked.levels[0].parts["test:floor"][0].mesh, cooked.levels[1].parts["test:floor"][0].mesh,
         "one record serves both levels"
+    );
+    assert!(
+        floor_sky(&cooked, 1) < floor_sky(&floor_alone(floor(4, 4.0)), 0),
+        "the shared record carries level 0's contact shadow"
     );
 }

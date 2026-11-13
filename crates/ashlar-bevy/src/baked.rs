@@ -529,9 +529,9 @@ fn report_texture_compression(
     if support.0.contains(bevy::image::CompressedImageFormats::BC) {
         tracing::info!("texture compression: BC7, BC5 and BC6H available on {name}");
     } else {
-        tracing::error!(
+        tracing::warn!(
             "texture compression: {name} reports no BC support (TEXTURE_COMPRESSION_BC); \
-             baked materials and impostors are block-compressed and will fail to load on it"
+             block-compressed maps and impostors will not load on it, so load a raw copy instead"
         );
     }
 }
@@ -808,7 +808,7 @@ struct Spawn {
     clippy::too_many_arguments,
     reason = "a Bevy system's parameters are its dependencies"
 )]
-fn spawn_buildings(
+pub(crate) fn spawn_buildings(
     mut commands: Commands,
     roots: Query<(Entity, &AshlarBuilding), (Without<AshlarSpawned>, Without<AshlarFailed>)>,
     buildings: Res<Assets<BakedBuildingAsset>>,
@@ -1020,10 +1020,11 @@ pub(crate) fn extend_band(
     })
 }
 
-/// What a spawned piece draws: one placed element, or a batch of a group or
-/// of a concatenated level's cell, which draws every operand of it.
+/// What a spawned piece draws: elements of one placement (one, or each member
+/// of a collated element), or a batch of a group or of a concatenated level's
+/// cell, which draws every operand of it.
 enum Draws {
-    Element(String, String),
+    Element(String, Vec<String>),
     Group(String),
     Unknown,
 }
@@ -1032,8 +1033,18 @@ impl Draws {
     fn of(origin: &ashlar::PieceOrigin<'_>) -> Self {
         match *origin {
             ashlar::PieceOrigin::Element {
-                instance, element, ..
-            } => Self::Element(instance.to_owned(), element.to_owned()),
+                instance,
+                element,
+                members,
+                ..
+            } => Self::Element(
+                instance.to_owned(),
+                if members.is_empty() {
+                    vec![element.to_owned()]
+                } else {
+                    members.to_vec()
+                },
+            ),
             ashlar::PieceOrigin::Group { group, .. } => Self::Group(group.to_owned()),
             // An origin this crate does not know hands nothing over.
             _ => Self::Unknown,
@@ -1068,7 +1079,11 @@ impl Origins {
             }
         };
         match what {
-            Draws::Element(instance, element) => add(instance, element),
+            Draws::Element(instance, elements) => {
+                for element in elements {
+                    add(instance, element);
+                }
+            }
             Draws::Group(group) => {
                 if self.groups.insert(group.clone()) {
                     for member in operands.get(group.as_str()).copied().unwrap_or_default() {
@@ -1114,7 +1129,9 @@ fn hand_over(
     for at in ended {
         let from = pieces[at].2.translation;
         let reach = match &draws[at] {
-            Draws::Element(instance, element) => origins.reach(from, instance, element),
+            Draws::Element(instance, elements) => elements.iter().fold(0.0_f32, |far, element| {
+                far.max(origins.reach(from, instance, element))
+            }),
             // Every batch of a group is drawn about one pivot, so its reach is
             // the group's, worked out once.
             Draws::Group(group) => match operands.get_key_value(group.as_str()) {

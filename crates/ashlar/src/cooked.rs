@@ -21,7 +21,7 @@
 //! The same twelve identifying bytes as version 1, the version `2`, a RON
 //! manifest and a binary table. A table record is a kind byte (0 a mesh, 1 a
 //! hull), a `u32` length and the bytes.
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 use glam::DVec3;
@@ -71,6 +71,11 @@ pub struct CookedElement {
     /// Spatial visibility zone this element batch belongs to.
     #[serde(default, skip_serializing_if = "crate::ZoneId::is_exterior")]
     pub zone: crate::ZoneId,
+    /// The elements of the part this one draws, by their ids, when it is a
+    /// [collated](crate::Part::collated) element, in the order they first appear.
+    /// Empty for an element drawn under its own id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<String>,
     /// Index into [`CookedBuilding::meshes`].
     pub mesh: u32,
 }
@@ -297,6 +302,7 @@ impl CookedBuilding {
                             element: &element.id,
                             slot: &element.material_slot,
                             is_cut: element.is_cut,
+                            members: &element.members,
                         },
                         storey: instance.storey,
                         side: element.side,
@@ -614,39 +620,36 @@ struct Table {
     /// Encoded record to its index among its kind, keyed by a hash and
     /// checked against the bytes themselves.
     seen: HashMap<u64, Vec<(u32, usize, usize)>>,
-    /// Source mesh, pivot, placements and occluder set to the record index it
-    /// cooked to, so a part that a coarser level did not change is encoded
-    /// once and not once a level.
+    /// Source mesh, pivot and placements to the record index it cooked to.
+    /// The first level a mesh appears in bakes it; every later level that
+    /// draws the same mesh at the same placements takes that record (see
+    /// [`Table::mesh`]).
     encoded: HashMap<u64, u32>,
-    /// Source mesh, pivot and placements to the surface data each occluder
-    /// set baked for it and the record that holds it, so a level whose
-    /// occluders shade a mesh about as an earlier level's did reuses that
-    /// level's record.
-    shaded: HashMap<u64, Vec<(Vec<[u8; 4]>, u32)>>,
+    /// Source mesh and placements to the surface data baked for it, for the
+    /// members of a collated element: a member a nearer level baked keeps that
+    /// bake in whatever mesh it is collated into here.
+    surfaces: HashMap<u64, Vec<[u8; 4]>>,
 }
 
-/// The most two bakes of one mesh may differ by, in steps of 255 of local
-/// occlusion or sky visibility at any vertex, for one record to serve both.
-///
-/// A level that drops a far wall or a small part changes a vertex's sky by a
-/// ray or two of [`occlusion`](crate::occlusion)'s forty, three to six steps
-/// for one placement and less once several are averaged. Three percent of the
-/// ambient light at a vertex is not a shade anyone sees at the distance a
-/// coarse level draws, and a second record for it costs the whole mesh again
-/// in the file. A part that a dropped neighbour really shaded differs by tens
-/// of steps and keeps its own record.
-const SHARED_SURFACE_STEPS: u8 = 8;
+/// One level's occluders, gathered and built into a BVH only when a mesh new
+/// at that level has to be baked against them.
+struct LevelShade<'a> {
+    gather: Box<dyn Fn() -> Vec<[glam::Vec3; 3]> + 'a>,
+    bvh: std::cell::OnceCell<crate::occlusion::OccluderBvh>,
+}
 
-/// Whether surface data `a` and `b` are close enough to share a record:
-/// occlusion and sky within [`SHARED_SURFACE_STEPS`] at every vertex, and the
-/// curvature and flags, which no occluder changes, equal.
-fn surfaces_agree(a: &[[u8; 4]], b: &[[u8; 4]]) -> bool {
-    a.len() == b.len()
-        && a.iter().zip(b).all(|(a, b)| {
-            a[0].abs_diff(b[0]) <= SHARED_SURFACE_STEPS
-                && a[1].abs_diff(b[1]) <= SHARED_SURFACE_STEPS
-                && a[2..] == b[2..]
-        })
+impl<'a> LevelShade<'a> {
+    fn new(gather: impl Fn() -> Vec<[glam::Vec3; 3]> + 'a) -> Self {
+        Self {
+            gather: Box::new(gather),
+            bvh: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn bvh(&self) -> &crate::occlusion::OccluderBvh {
+        self.bvh
+            .get_or_init(|| crate::occlusion::OccluderBvh::build(&(self.gather)()))
+    }
 }
 
 fn hash_bytes(bytes: &[u8]) -> u64 {
@@ -683,62 +686,229 @@ impl Table {
         Ok(index)
     }
 
-    /// The mesh record of `mesh` drawn about `pivot` with Dual-AO baked
-    /// against `bvh`, the occluder set numbered `at`. It is baked once per
-    /// distinct mesh, pivot and occluder set, and shares the record of an
-    /// earlier set whose bake agrees with it (see [`surfaces_agree`]). `None`
-    /// for a mesh that draws nothing.
+    /// The mesh record of `mesh` drawn about `pivot` at `placements`, with
+    /// Dual-AO baked against `shade`, the occluders of the level being cooked.
+    /// `None` for a mesh that draws nothing.
+    ///
+    /// Levels are cooked nearest first, and a mesh an earlier level already
+    /// cooked at the same pivot and placements takes that level's record
+    /// whatever this level's occluders are. The neighbours a coarser level
+    /// drops are the small ones, by the ladder's definition, and the contact
+    /// shadow they leave on a mesh both levels draw is harmless at the
+    /// distance the coarser level draws; a second record would cost the whole
+    /// mesh again in the file and a second bake. A mesh new at this level is
+    /// baked against this level's occluders only, so a far-only mesh is not
+    /// shaded by what the near levels drew.
     fn mesh(
         &mut self,
         mesh: &TriangleMesh,
         pivot: [f32; 3],
         placements: &[Pose],
-        (at, bvh): (usize, &crate::occlusion::OccluderBvh),
+        shade: &LevelShade<'_>,
         tangents: TangentFn<'_>,
     ) -> Result<Option<u32>, BakedError> {
         if mesh.positions.is_empty() || mesh.indices.is_empty() {
             return Ok(None);
         }
         let source = source_key(mesh, pivot, placements);
-        let key = {
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            (source, at).hash(&mut hasher);
-            hasher.finish()
-        };
-        if let Some(index) = self.encoded.get(&key) {
+        if let Some(index) = self.encoded.get(&source) {
             return Ok(Some(*index));
         }
-        let surface = crate::occlusion::bake_mesh_surface_data(mesh, placements, bvh, &[], None);
-        let index = self.shaded_record(source, surface, |surface| {
-            encode_mesh_with_surface(mesh, pivot, tangents, Some(surface)).map_err(mesh_error)
-        })?;
-        self.encoded.insert(key, index);
+        let surface =
+            crate::occlusion::bake_mesh_surface_data(mesh, placements, shade.bvh(), &[], None);
+        let record =
+            encode_mesh_with_surface(mesh, pivot, tangents, Some(&surface)).map_err(mesh_error)?;
+        let index = self.push_record(RECORD_MESH, &record)?;
+        self.encoded.insert(source, index);
         Ok(Some(index))
     }
+}
 
-    /// The record of the mesh `source` names with `surface` baked in: one an
-    /// earlier occluder set made whose surface agrees with it, or a new one.
-    fn shaded_record(
+impl Table {
+    /// The mesh record of `members` appended into one mesh at `placements`:
+    /// each member's surface data is baked on its own, exactly as it would be
+    /// were it drawn alone, and the one mesh carries them side by side.
+    /// `None` when the members draw nothing.
+    fn collated(
         &mut self,
-        source: u64,
-        surface: Vec<[u8; 4]>,
-        encode: impl FnOnce(&[[u8; 4]]) -> Result<Vec<u8>, BakedError>,
-    ) -> Result<u32, BakedError> {
-        if let Some((_, index)) = self.shaded.get(&source).and_then(|earlier| {
-            earlier
-                .iter()
-                .find(|(baked, _)| surfaces_agree(baked, &surface))
-        }) {
-            return Ok(*index);
+        members: &[&TriangleMesh],
+        placements: &[Pose],
+        shade: &LevelShade<'_>,
+        tangents: TangentFn<'_>,
+    ) -> Result<Option<u32>, BakedError> {
+        let members: Vec<&TriangleMesh> = members
+            .iter()
+            .copied()
+            .filter(|mesh| !mesh.positions.is_empty() && !mesh.indices.is_empty())
+            .collect();
+        let mut mesh = TriangleMesh::default();
+        for member in &members {
+            mesh.append(member)
+                .map_err(|error| BakedError::Mesh(format!("collating elements: {error}")))?;
         }
-        let record = encode(&surface)?;
+        if mesh.indices.is_empty() {
+            return Ok(None);
+        }
+        let source = source_key(&mesh, [0.0; 3], placements);
+        if let Some(index) = self.encoded.get(&source) {
+            return Ok(Some(*index));
+        }
+        let mut surface = Vec::with_capacity(mesh.positions.len());
+        for member in members {
+            let key = source_key(member, [0.0; 3], placements);
+            let baked = self.surfaces.entry(key).or_insert_with(|| {
+                crate::occlusion::bake_mesh_surface_data(member, placements, shade.bvh(), &[], None)
+            });
+            surface.extend_from_slice(baked);
+        }
+        let record = encode_mesh_with_surface(&mesh, [0.0; 3], tangents, Some(&surface))
+            .map_err(mesh_error)?;
         let index = self.push_record(RECORD_MESH, &record)?;
-        self.shaded
-            .entry(source)
-            .or_default()
-            .push((surface, index));
-        Ok(index)
+        self.encoded.insert(source, index);
+        Ok(Some(index))
     }
+}
+
+/// What the elements of `part`, a [collated](crate::Part::collated) part, are
+/// drawn as at one level: one element per material slot, cut, side, zone and
+/// vertex layout, in the order each first appears, and each
+/// [standalone](crate::Element::standalone) element on its own under its own
+/// id. Returns the cooked elements and their triangles.
+fn collated_elements(
+    table: &mut Table,
+    part: &crate::Part,
+    elements: &[crate::ElementMesh],
+    placements: &[Pose],
+    shade: &LevelShade<'_>,
+    tangents: TangentFn<'_>,
+) -> Result<(Vec<CookedElement>, usize), BakedError> {
+    let standalone: HashSet<&str> = part
+        .elements
+        .iter()
+        .filter(|element| element.standalone)
+        .map(|element| element.id.as_str())
+        .collect();
+    let mut order: Vec<CollateKey<'_>> = Vec::new();
+    let mut members: HashMap<CollateKey<'_>, Vec<&crate::ElementMesh>> = HashMap::new();
+    for element in elements {
+        let key = CollateKey {
+            slot: element.material_slot.as_str(),
+            is_cut: element.is_cut,
+            side: element.side,
+            zone: &element.zone,
+            alone: standalone
+                .contains(element.id.as_str())
+                .then_some(element.id.as_str()),
+            layout: VertexLayout::of(&element.mesh),
+        };
+        members
+            .entry(key.clone())
+            .or_insert_with(|| {
+                order.push(key);
+                Vec::new()
+            })
+            .push(element);
+    }
+    // Members of one slot that carry different vertex data cannot share a
+    // mesh; every layout after the first a slot meets is numbered in its id.
+    let mut layouts: HashMap<(&str, bool, Side, &crate::ZoneId), u32> = HashMap::new();
+    let mut cooked = Vec::with_capacity(order.len());
+    let mut triangles = 0;
+    for key in order {
+        let group = &members[&key];
+        let meshes: Vec<&TriangleMesh> = group.iter().map(|element| &element.mesh).collect();
+        let Some(mesh) = table.collated(&meshes, placements, shade, tangents)? else {
+            continue;
+        };
+        triangles += meshes
+            .iter()
+            .map(|mesh| mesh.triangle_count())
+            .sum::<usize>();
+        let (id, members) = if let Some(alone) = key.alone {
+            (alone.to_owned(), Vec::new())
+        } else {
+            let seen = layouts
+                .entry((key.slot, key.is_cut, key.side, key.zone))
+                .or_insert(0);
+            *seen += 1;
+            let mut ids: Vec<String> = Vec::new();
+            for element in group {
+                if !element.mesh.indices.is_empty() && !ids.contains(&element.id) {
+                    ids.push(element.id.clone());
+                }
+            }
+            (collated_id(&key, *seen), ids)
+        };
+        cooked.push(CookedElement {
+            id,
+            material_slot: key.slot.to_owned(),
+            is_cut: key.is_cut,
+            side: key.side,
+            zone: key.zone.clone(),
+            members,
+            mesh,
+        });
+    }
+    Ok((cooked, triangles))
+}
+
+/// What sorts the elements of a collated part into its cooked elements.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct CollateKey<'e> {
+    slot: &'e str,
+    is_cut: bool,
+    side: Side,
+    zone: &'e crate::ZoneId,
+    /// The id of a standalone element, which shares its mesh with nothing.
+    alone: Option<&'e str>,
+    layout: VertexLayout<'e>,
+}
+
+/// Which vertex data a mesh carries besides positions, normals and UVs: two
+/// meshes are appended into one only when they carry the same.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct VertexLayout<'e> {
+    colours: bool,
+    attributes: Vec<(&'e str, std::mem::Discriminant<crate::VertexData>)>,
+}
+
+impl<'e> VertexLayout<'e> {
+    fn of(mesh: &'e TriangleMesh) -> Self {
+        Self {
+            colours: mesh.colors.is_some(),
+            attributes: mesh
+                .attributes
+                .iter()
+                .map(|(name, data)| (name.as_str(), std::mem::discriminant(data)))
+                .collect(),
+        }
+    }
+}
+
+/// The id of a collated element,
+/// `collated:<slot>[:cut][:interior][:<n>][:room=<id>]`: its slot, and what
+/// else tells it apart from the part's other collated elements of that slot.
+/// `n` numbers the second and later vertex layouts one slot meets. A collated
+/// part's slots hold no `:` and its element ids do not start `collated:` (see
+/// [`PartBuilder::collated`](crate::PartBuilder::collated)), so no two
+/// elements of one level share an id.
+fn collated_id(key: &CollateKey<'_>, layout: u32) -> String {
+    let mut id = format!("collated:{}", key.slot);
+    if key.is_cut {
+        id.push_str(":cut");
+    }
+    if key.side == Side::Interior {
+        id.push_str(":interior");
+    }
+    if layout > 1 {
+        id.push(':');
+        id.push_str(&layout.to_string());
+    }
+    if let Some(room) = key.zone.room() {
+        id.push_str(":room=");
+        id.push_str(room);
+    }
+    id
 }
 
 /// A hash of what [`encode_mesh_with_surface`] reads and of the placements the
@@ -971,12 +1141,10 @@ impl BakedBuilding {
             }
         }
 
-        // Record placements per part ID for multi-instance Dual-AO averaging,
-        // and build one world-space occluder BVH per level (skipping
-        // glass/glazing slots so daylight and sky visibility enter through
-        // windows): a level is shaded only by what it draws. A level whose
-        // occluders are exactly an earlier level's shares that level's BVH,
-        // and so the meshes the two share are baked once.
+        // Record placements per part ID for multi-instance Dual-AO averaging.
+        // Each level is shaded by what it draws (less glass and glazing, so
+        // daylight and sky visibility enter through windows), and its
+        // occluders are gathered only if it draws a mesh no nearer level did.
         let mut part_placements: HashMap<&str, Vec<Pose>> = HashMap::new();
         for inst in &building.recipe().instances {
             part_placements
@@ -984,48 +1152,46 @@ impl BakedBuilding {
                 .or_default()
                 .push(inst.pose);
         }
-        let mut occluder_sets: Vec<Vec<[glam::Vec3; 3]>> = Vec::new();
-        let mut bvhs: Vec<crate::occlusion::OccluderBvh> = Vec::new();
-        let mut level_bvh: Vec<usize> = Vec::with_capacity(self.levels.len());
-        for level in &self.levels {
-            let occluders = level_occluders(building, level);
-            let at = occluder_sets
-                .iter()
-                .position(|set| *set == occluders)
-                .unwrap_or_else(|| {
-                    bvhs.push(crate::occlusion::OccluderBvh::build(&occluders));
-                    occluder_sets.push(occluders);
-                    bvhs.len() - 1
-                });
-            level_bvh.push(at);
-        }
-        drop(occluder_sets);
+        let shades: Vec<LevelShade<'_>> = self
+            .levels
+            .iter()
+            .map(|level| LevelShade::new(move || level_occluders(building, level)))
+            .collect();
 
         let mut levels = Vec::with_capacity(self.levels.len());
-        for (level, &bvh_at) in self.levels.iter().zip(&level_bvh) {
-            let occluder_bvh = (bvh_at, &bvhs[bvh_at]);
+        for (level, shade) in self.levels.iter().zip(&shades) {
             let mut triangles = 0usize;
             let mut parts = BTreeMap::new();
             for (id, elements) in &level.parts {
                 let placements = part_placements
                     .get(id.as_str())
                     .map_or(&[][..], Vec::as_slice);
-                let mut cooked = Vec::with_capacity(elements.len());
-                for element in elements {
-                    if let Some(mesh) =
-                        table.mesh(&element.mesh, [0.0; 3], placements, occluder_bvh, tangents)?
-                    {
-                        triangles += element.mesh.triangle_count();
-                        cooked.push(CookedElement {
-                            id: element.id.clone(),
-                            material_slot: element.material_slot.clone(),
-                            is_cut: element.is_cut,
-                            side: element.side,
-                            zone: element.zone.clone(),
-                            mesh,
-                        });
+                let collated_part = building.part(id).filter(|part| part.collated);
+                let cooked = if let Some(part) = collated_part {
+                    let (cooked, collated_triangles) =
+                        collated_elements(&mut table, part, elements, placements, shade, tangents)?;
+                    triangles += collated_triangles;
+                    cooked
+                } else {
+                    let mut cooked = Vec::with_capacity(elements.len());
+                    for element in elements {
+                        if let Some(mesh) =
+                            table.mesh(&element.mesh, [0.0; 3], placements, shade, tangents)?
+                        {
+                            triangles += element.mesh.triangle_count();
+                            cooked.push(CookedElement {
+                                id: element.id.clone(),
+                                material_slot: element.material_slot.clone(),
+                                is_cut: element.is_cut,
+                                side: element.side,
+                                zone: element.zone.clone(),
+                                members: Vec::new(),
+                                mesh,
+                            });
+                        }
                     }
-                }
+                    cooked
+                };
                 parts.insert(id.clone(), cooked);
             }
             let mut groups = Vec::with_capacity(level.groups.len());
@@ -1035,7 +1201,7 @@ impl BakedBuilding {
                 let mut batches = Vec::with_capacity(group.batches.len());
                 for batch in &group.batches {
                     if let Some(mesh) =
-                        table.mesh(&batch.mesh, pivot, &world_pose, occluder_bvh, tangents)?
+                        table.mesh(&batch.mesh, pivot, &world_pose, shade, tangents)?
                     {
                         triangles += batch.mesh.triangle_count();
                         batches.push(CookedBatch {
@@ -1131,45 +1297,38 @@ impl Prop {
         self.check()?;
         let mut table = Table::default();
         let mut bindings = BindingTable::default();
-        // One occluder BVH per level, as a building's: a coarse level is
-        // shaded only by what it draws.
-        let mut occluder_sets: Vec<Vec<[glam::Vec3; 3]>> = Vec::new();
-        let mut bvhs: Vec<crate::occlusion::OccluderBvh> = Vec::new();
-        let mut level_bvh: Vec<usize> = Vec::with_capacity(self.levels.len());
-        for level in &self.levels {
-            let mut occluders = Vec::new();
-            for piece in &level.pieces {
-                if !crate::occlusion::is_transparent_slot(&piece.material)
-                    && !piece.mesh.attributes.contains_key("ashlar:ao_sky")
-                {
-                    crate::occlusion::append_world_triangles(
-                        &piece.mesh,
-                        Pose::default(),
-                        &mut occluders,
-                    );
-                }
-            }
-            let at = occluder_sets
-                .iter()
-                .position(|set| *set == occluders)
-                .unwrap_or_else(|| {
-                    bvhs.push(crate::occlusion::OccluderBvh::build(&occluders));
-                    occluder_sets.push(occluders);
-                    bvhs.len() - 1
-                });
-            level_bvh.push(at);
-        }
-        drop(occluder_sets);
+        // Each level is shaded by what it draws, as a building's level is,
+        // and a piece an earlier level drew keeps that level's record.
+        let shades: Vec<LevelShade<'_>> = self
+            .levels
+            .iter()
+            .map(|level| {
+                LevelShade::new(move || {
+                    let mut occluders = Vec::new();
+                    for piece in &level.pieces {
+                        if !crate::occlusion::is_transparent_slot(&piece.material)
+                            && !piece.mesh.attributes.contains_key("ashlar:ao_sky")
+                        {
+                            crate::occlusion::append_world_triangles(
+                                &piece.mesh,
+                                Pose::default(),
+                                &mut occluders,
+                            );
+                        }
+                    }
+                    occluders
+                })
+            })
+            .collect();
         let world_pose = [Pose::default()];
         let mut levels = Vec::with_capacity(self.levels.len());
-        for (level, &bvh_at) in self.levels.iter().zip(&level_bvh) {
-            let prop_bvh = (bvh_at, &bvhs[bvh_at]);
+        for (level, shade) in self.levels.iter().zip(&shades) {
             let mut triangles = 0usize;
             let mut groups = Vec::with_capacity(level.pieces.len());
             for (piece_idx, piece) in level.pieces.iter().enumerate() {
                 let mut batches = Vec::new();
                 if let Some(mesh) =
-                    table.mesh(&piece.mesh, [0.0; 3], &world_pose, prop_bvh, tangents)?
+                    table.mesh(&piece.mesh, [0.0; 3], &world_pose, shade, tangents)?
                 {
                     triangles += piece.mesh.triangle_count();
                     batches.push(CookedBatch {
