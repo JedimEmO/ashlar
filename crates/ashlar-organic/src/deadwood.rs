@@ -90,13 +90,21 @@ impl DeadwoodSpec {
     }
 }
 
+/// How a deadwood tube ends.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cap {
+    /// Open: the end is buried in its parent.
+    Open,
+    /// A flat cut across the grain.
+    Sawn,
+    /// Snapped: the heartwood splinters into a ring of long and short spikes.
+    Snapped,
+}
+
 /// Sweep a bark-covered tube along `spine` (`(center, radius, flute_amp)`) and emit
-/// planar/splintered heartwood end-grain caps at `cap_start` / `cap_end`.
+/// flat heartwood end-grain caps at `cap_start` / `cap_end`.
 #[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_precision_loss,
     clippy::too_many_arguments,
-    clippy::too_many_lines,
     reason = "single cylindrical bark sweep + heartwood end-cap builder"
 )]
 fn push_wood_tube(
@@ -107,6 +115,34 @@ fn push_wood_tube(
     lobe_count: f64,
     cap_start: bool,
     cap_end: bool,
+    seed: u64,
+) {
+    let cap = |on: bool| if on { Cap::Sawn } else { Cap::Open };
+    push_wood_tube_capped(
+        bark_mesh,
+        heart_mesh,
+        spine,
+        radial_segs,
+        lobe_count,
+        [cap(cap_start), cap(cap_end)],
+        seed,
+    );
+}
+
+/// [`push_wood_tube`] with a chosen end at each side: `[start, end]`.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::too_many_lines,
+    reason = "single cylindrical bark sweep + heartwood end-cap builder"
+)]
+fn push_wood_tube_capped(
+    bark_mesh: &mut TriangleMesh,
+    heart_mesh: &mut TriangleMesh,
+    spine: &[(DVec3, f64, f64)],
+    radial_segs: u32,
+    lobe_count: f64,
+    [cap_start, cap_end]: [Cap; 2],
     seed: u64,
 ) {
     if spine.len() < 2 || radial_segs < 5 {
@@ -193,7 +229,17 @@ fn push_wood_tube(
     }
 
     // Emit exposed heartwood cross-section caps (with subtle weathered splintering).
-    let mut emit_cap = |ring_i: usize, outward_t: DVec3| {
+    let mut emit_cap = |ring_i: usize, outward_t: DVec3, kind: Cap| {
+        if kind == Cap::Snapped {
+            snap_cap(
+                heart_mesh,
+                &ring_pts[ring_i],
+                spine[ring_i],
+                outward_t,
+                seed,
+            );
+            return;
+        }
         let center = spine[ring_i].0 - outward_t * (spine[ring_i].1 * 0.05);
         let c_idx = heart_mesh.positions.len() as u32;
         heart_mesh.positions.push(center);
@@ -231,12 +277,75 @@ fn push_wood_tube(
         }
     };
 
-    if cap_start {
-        emit_cap(0, -tangents[0]);
+    if cap_start != Cap::Open {
+        emit_cap(0, -tangents[0], cap_start);
     }
-    if cap_end {
+    if cap_end != Cap::Open {
         let last = spine.len() - 1;
-        emit_cap(last, tangents[last]);
+        emit_cap(last, tangents[last], cap_end);
+    }
+}
+
+/// A snapped end: from the bark rim the heartwood runs out in a ring of
+/// splinters, one in three long (45-95 % of the radius) and the rest short,
+/// round a torn, slightly sunken heart.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_wrap,
+    reason = "small ring indices and vertex counts"
+)]
+fn snap_cap(
+    heart: &mut TriangleMesh,
+    rim: &[DVec3],
+    (center, radius, _): (DVec3, f64, f64),
+    out: DVec3,
+    seed: u64,
+) {
+    let segs = rim.len() - 1;
+    let base = heart.positions.len() as u32;
+    for (i, &p) in rim.iter().enumerate() {
+        heart.positions.push(p);
+        heart.normals.push(out);
+        let a = i as f64 / segs as f64 * TAU;
+        heart.uvs.push([0.5 + a.cos() * 0.35, 0.5 + a.sin() * 0.35]);
+    }
+    for (i, &p) in rim.iter().enumerate() {
+        let k = (i % segs) as i64;
+        // One splinter in three stands long; the rest are torn short.
+        let spike = if k % 3 == 0 {
+            radius * (0.45 + 0.50 * hash3(k, 31, 7, seed))
+        } else {
+            radius * (0.04 + 0.16 * hash3(k, 31, 7, seed))
+        };
+        let radial = (p - center) * 0.55;
+        heart.positions.push(center + radial + out * spike);
+        heart
+            .normals
+            .push((out + radial.normalize_or_zero() * 0.6).normalize_or(out));
+        let a = i as f64 / segs as f64 * TAU;
+        heart.uvs.push([0.5 + a.cos() * 0.2, 0.5 + a.sin() * 0.2]);
+    }
+    let tip = base + 2 * rim.len() as u32;
+    heart
+        .positions
+        .push(center + out * (radius * (0.02 + 0.08 * hash3(5, 9, 13, seed))));
+    heart.normals.push(out);
+    heart.uvs.push([0.5, 0.5]);
+    let stride = rim.len() as u32;
+    for i in 0..segs as u32 {
+        let (r0, r1) = (base + i, base + i + 1);
+        let (m0, m1) = (base + stride + i, base + stride + i + 1);
+        for tri in [[r0, r1, m1], [r0, m1, m0], [m0, m1, tip]] {
+            // Wind each triangle to face `out`.
+            let [a, b, c] = tri.map(|v| heart.positions[v as usize]);
+            if (b - a).cross(c - a).dot(out) >= 0.0 {
+                heart.indices.extend_from_slice(&tri);
+            } else {
+                heart.indices.extend_from_slice(&[tri[0], tri[2], tri[1]]);
+            }
+            heart.sources.push(FaceSource::BODY);
+        }
     }
 }
 
@@ -262,8 +371,14 @@ fn build_fallen_log(spec: &DeadwoodSpec) -> (TriangleMesh, TriangleMesh, PropCol
         };
         spine.push((DVec3::new(x, y, bow_z), r, flute));
     }
-    push_wood_tube(
-        &mut bark, &mut heart, &spine, 14, 5.0, true, true, spec.seed,
+    push_wood_tube_capped(
+        &mut bark,
+        &mut heart,
+        &spine,
+        14,
+        5.0,
+        [Cap::Sawn, Cap::Snapped],
+        spec.seed,
     );
 
     // 3 weathered broken branch stubs protruding upward/sideways from the fallen log!
@@ -286,14 +401,13 @@ fn build_fallen_log(spec: &DeadwoodSpec) -> (TriangleMesh, TriangleMesh, PropCol
             (origin + dir * (stub_len * 0.55), base_r * 0.72, 0.0),
             (origin + dir * stub_len, base_r * 0.50, 0.0),
         ];
-        push_wood_tube(
+        push_wood_tube_capped(
             &mut bark,
             &mut heart,
             &stub_spine,
             8,
             3.0,
-            false,
-            true,
+            [Cap::Open, Cap::Snapped],
             spec.seed.wrapping_add((stub as u64 + 1) * 71),
         );
     }
@@ -324,8 +438,14 @@ fn build_stump(spec: &DeadwoodSpec) -> (TriangleMesh, TriangleMesh, PropCollider
         let flute = 0.06 + 0.42 * flare;
         spine.push((DVec3::new(lean_x * y, y, lean_z * y), r, flute));
     }
-    push_wood_tube(
-        &mut bark, &mut heart, &spine, 18, 6.0, false, true, spec.seed,
+    push_wood_tube_capped(
+        &mut bark,
+        &mut heart,
+        &spine,
+        18,
+        6.0,
+        [Cap::Open, Cap::Snapped],
+        spec.seed,
     );
 
     // 5 spreading surface roots anchoring the stump into the woodland soil!

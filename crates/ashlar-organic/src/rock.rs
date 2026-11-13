@@ -6,7 +6,7 @@
 //! planes, and diagonal spall scars), with creased facet normals and ray-traced
 //! inter-block crevice ambient occlusion + signed arris curvature.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::f64::consts::PI;
 
 use ashlar::glam::{DQuat, DVec3, EulerRot, Vec3};
@@ -49,7 +49,10 @@ pub struct RockSpec {
     pub seed: u64,
     /// Approximate `[width_x, height_y, depth_z]` bounding dimensions in metres.
     pub dimensions: [f64; 3],
-    /// Geodesic subdivision level for dominant sub-blocks (`1..=5`; `3` = 1,280 tris/block).
+    /// How finely block faces are cut (`1..=5`). `3` cuts a face about every
+    /// `0.32 * sqrt(smallest dimension)` metres (0.4 m on a 1.5 m boulder);
+    /// each step up halves that length, each step down doubles it. Secondary
+    /// blocks are cut a step coarser; columnar basalt ignores it.
     pub subdivisions: u32,
     /// Sedimentary bedding-plane undulation & terrace strength (`0.0..=1.0`).
     pub strata_strength: f64,
@@ -204,74 +207,6 @@ struct SubBlock {
     flat_top_bias: f64,
 }
 
-fn icosphere(subdivisions: u32) -> (Vec<DVec3>, Vec<[u32; 3]>) {
-    let phi = f64::midpoint(1.0, 5.0_f64.sqrt());
-    let raw_verts = [
-        DVec3::new(-1.0, phi, 0.0),
-        DVec3::new(1.0, phi, 0.0),
-        DVec3::new(-1.0, -phi, 0.0),
-        DVec3::new(1.0, -phi, 0.0),
-        DVec3::new(0.0, -1.0, phi),
-        DVec3::new(0.0, 1.0, phi),
-        DVec3::new(0.0, -1.0, -phi),
-        DVec3::new(0.0, 1.0, -phi),
-        DVec3::new(phi, 0.0, -1.0),
-        DVec3::new(phi, 0.0, 1.0),
-        DVec3::new(-phi, 0.0, -1.0),
-        DVec3::new(-phi, 0.0, 1.0),
-    ];
-    let mut positions: Vec<DVec3> = raw_verts.into_iter().map(DVec3::normalize).collect();
-    let mut tris: Vec<[u32; 3]> = vec![
-        [0, 11, 5],
-        [0, 5, 1],
-        [0, 1, 7],
-        [0, 7, 10],
-        [0, 10, 11],
-        [1, 5, 9],
-        [5, 11, 4],
-        [11, 10, 2],
-        [10, 7, 6],
-        [7, 1, 8],
-        [3, 9, 4],
-        [3, 4, 2],
-        [3, 2, 6],
-        [3, 6, 8],
-        [3, 8, 9],
-        [4, 9, 5],
-        [2, 4, 11],
-        [6, 2, 10],
-        [8, 6, 7],
-        [9, 8, 1],
-    ];
-
-    for _ in 0..subdivisions.clamp(1, 5) {
-        let mut midpoint_cache: HashMap<(u32, u32), u32> = HashMap::with_capacity(tris.len() * 2);
-        let mut next_tris = Vec::with_capacity(tris.len() * 4);
-        let mut midpoint = |a: u32, b: u32, pos: &mut Vec<DVec3>| -> u32 {
-            let key = if a < b { (a, b) } else { (b, a) };
-            if let Some(&idx) = midpoint_cache.get(&key) {
-                return idx;
-            }
-            let mid = (pos[a as usize] + pos[b as usize]).normalize();
-            let idx = u32::try_from(pos.len()).unwrap_or(u32::MAX);
-            pos.push(mid);
-            midpoint_cache.insert(key, idx);
-            idx
-        };
-        for [a, b, c] in tris {
-            let ab = midpoint(a, b, &mut positions);
-            let bc = midpoint(b, c, &mut positions);
-            let ca = midpoint(c, a, &mut positions);
-            next_tris.push([a, ab, ca]);
-            next_tris.push([b, bc, ab]);
-            next_tris.push([c, ca, bc]);
-            next_tris.push([ab, bc, ca]);
-        }
-        tris = next_tris;
-    }
-    (positions, tris)
-}
-
 /// Build 9 bold asymmetric fracture planes `(normal, plane_d)` so each block
 /// has wide, unmistakable planar facets and long crisp ridges rather than
 /// over-chamfered rounded corners.
@@ -341,107 +276,426 @@ fn build_joint_planes(
     planes
 }
 
+/// A convex polyhedron as planar faces, each a loop of vertices wound
+/// counter-clockwise seen from outside.
+#[derive(Clone)]
+struct Poly {
+    faces: Vec<(DVec3, Vec<DVec3>)>,
+}
+
+impl Poly {
+    /// The box `[-h, h]³`.
+    fn cube(h: f64) -> Self {
+        let mut faces = Vec::with_capacity(6);
+        for axis in 0..3 {
+            for sign in [-1.0, 1.0] {
+                let mut n = DVec3::ZERO;
+                n[axis] = sign;
+                let (u, w) = plane_basis(n);
+                let verts = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+                    .into_iter()
+                    .map(|(a, b)| n * h + u * (a * h) + w * (b * h))
+                    .collect();
+                faces.push((n, verts));
+            }
+        }
+        Self { faces }
+    }
+
+    /// Keep the half-space `x · n <= d`.
+    #[expect(clippy::many_single_char_names, reason = "plane and edge terms")]
+    fn clip(&self, n: DVec3, d: f64) -> Self {
+        const EPS: f64 = 1e-9;
+        let mut faces = Vec::with_capacity(self.faces.len() + 1);
+        let mut cap: Vec<DVec3> = Vec::new();
+        for (fn_, verts) in &self.faces {
+            let mut out = Vec::with_capacity(verts.len() + 1);
+            for i in 0..verts.len() {
+                let a = verts[i];
+                let b = verts[(i + 1) % verts.len()];
+                let da = a.dot(n) - d;
+                let db = b.dot(n) - d;
+                if da <= EPS {
+                    out.push(a);
+                    if da >= -EPS {
+                        cap.push(a);
+                    }
+                }
+                if (da < -EPS && db > EPS) || (da > EPS && db < -EPS) {
+                    let p = a + (b - a) * (da / (da - db));
+                    out.push(p);
+                    cap.push(p);
+                }
+            }
+            if out.len() >= 3 {
+                faces.push((*fn_, out));
+            }
+        }
+        let mut uniq: Vec<DVec3> = Vec::with_capacity(cap.len());
+        for p in cap {
+            if !uniq.iter().any(|q| q.distance_squared(p) < 1e-14) {
+                uniq.push(p);
+            }
+        }
+        if uniq.len() >= 3 {
+            let c = uniq.iter().copied().sum::<DVec3>() / f64_len(uniq.len());
+            let (u, w) = plane_basis(n);
+            uniq.sort_by(|a, b| {
+                let ka = (*a - c).dot(w).atan2((*a - c).dot(u));
+                let kb = (*b - c).dot(w).atan2((*b - c).dot(u));
+                ka.total_cmp(&kb)
+            });
+            faces.push((n, uniq));
+        }
+        faces.retain(|(_, v)| polygon_area(v) > 1e-10);
+        Self { faces }
+    }
+
+    /// The furthest any vertex reaches along `n`.
+    fn support(&self, n: DVec3) -> f64 {
+        self.faces
+            .iter()
+            .flat_map(|(_, v)| v.iter())
+            .map(|p| p.dot(n))
+            .fold(f64::NEG_INFINITY, f64::max)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.faces.len() < 4
+    }
+}
+
+#[expect(clippy::cast_precision_loss, reason = "a small vertex count")]
+fn f64_len(n: usize) -> f64 {
+    n as f64
+}
+
+/// Two unit vectors spanning the plane with normal `n`, with `u × w = n`.
+fn plane_basis(n: DVec3) -> (DVec3, DVec3) {
+    let r = if n.y.abs() < 0.9 { DVec3::Y } else { DVec3::X };
+    let u = r.cross(n).normalize();
+    let w = n.cross(u);
+    (u, w)
+}
+
+fn polygon_area(v: &[DVec3]) -> f64 {
+    let mut acc = DVec3::ZERO;
+    for i in 1..v.len().saturating_sub(1) {
+        acc += (v[i] - v[0]).cross(v[i + 1] - v[0]);
+    }
+    acc.length() * 0.5
+}
+
+/// One rock triangle: positions, normals and UVs.
+type RockTri = ([DVec3; 3], [DVec3; 3], [[f64; 2]; 3]);
+
+/// How finely a formation's faces are cut and how much relief they carry.
+struct FaceDetail {
+    /// Longest distance in metres from a face's centre to its rim before the face is cut finer.
+    target_edge: f64,
+    /// Most cuts along a fan edge.
+    max_cuts: u32,
+    /// Relief amplitude in metres, zero at every arris.
+    relief: f64,
+    seed: u64,
+}
+
+/// Fan a world-space face from its centre, cut each fan triangle `n` times
+/// along its edges, and lift the inside off the plane by a little noise that
+/// fades to zero at the face's rim, so the arris stays a straight crisp line.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a small cut count"
+)]
+fn emit_face(
+    normal: DVec3,
+    verts: &[DVec3],
+    detail: &FaceDetail,
+    flat: bool,
+    uv_offset: [f64; 2],
+    out: &mut Vec<RockTri>,
+) {
+    let c = verts.iter().copied().sum::<DVec3>() / f64_len(verts.len());
+    let radius = verts.iter().map(|v| v.distance(c)).fold(0.0, f64::max);
+    let cuts = if flat {
+        1
+    } else {
+        ((radius / detail.target_edge).ceil() as u32).clamp(1, detail.max_cuts)
+    };
+    if cuts == 1 && (flat || detail.relief <= 0.0) {
+        for i in 1..verts.len() - 1 {
+            let t = [verts[0], verts[i], verts[i + 1]];
+            if (t[1] - t[0]).cross(t[2] - t[0]).length_squared() <= 1e-14 {
+                continue;
+            }
+            let mut uvs = triplanar_uvs(t).unwrap_or([[0.0; 2]; 3]);
+            for uv in &mut uvs {
+                uv[0] += uv_offset[0];
+                uv[1] += uv_offset[1];
+            }
+            out.push((t, [normal; 3], uvs));
+        }
+        return;
+    }
+    let n = f64::from(cuts);
+    let lift = |p: DVec3, inner: f64| -> DVec3 {
+        if flat || detail.relief <= 0.0 {
+            return p;
+        }
+        let fade = (inner * 2.5).clamp(0.0, 1.0);
+        let q = p * 1.35;
+        let bump = fbm3(q, 3, detail.seed) * 0.75 + fbm3(q * 3.1, 2, detail.seed ^ 0x77) * 0.25;
+        p + normal * (bump * detail.relief * fade)
+    };
+    let mut tris: Vec<[DVec3; 3]> = Vec::new();
+    for i in 0..verts.len() {
+        let a = verts[i];
+        let b = verts[(i + 1) % verts.len()];
+        // Barycentric grid over (c, a, b); the weight on `c` is how far inside the face a point is.
+        let point = |i: u32, j: u32| -> DVec3 {
+            let wa = f64::from(i) / n;
+            let wb = f64::from(j) / n;
+            let wc = 1.0 - wa - wb;
+            lift(c * wc + a * wa + b * wb, wc)
+        };
+        for i in 0..cuts {
+            for j in 0..(cuts - i) {
+                tris.push([point(i, j), point(i + 1, j), point(i, j + 1)]);
+                if i + j + 1 < cuts {
+                    tris.push([point(i + 1, j), point(i + 1, j + 1), point(i, j + 1)]);
+                }
+            }
+        }
+    }
+    // Normals smooth within the face and crisp at its rim.
+    let key = |p: DVec3| -> [i64; 3] {
+        let q = (p * 1e5).round();
+        [q.x as i64, q.y as i64, q.z as i64]
+    };
+    let mut acc: BTreeMap<[i64; 3], DVec3> = BTreeMap::new();
+    for t in &tris {
+        let fnrm = (t[1] - t[0]).cross(t[2] - t[0]);
+        for p in t {
+            *acc.entry(key(*p)).or_insert(DVec3::ZERO) += fnrm;
+        }
+    }
+    for t in tris {
+        if (t[1] - t[0]).cross(t[2] - t[0]).length_squared() <= 1e-14 {
+            continue;
+        }
+        let norms = t.map(|p| {
+            acc.get(&key(p))
+                .and_then(|n| n.try_normalize())
+                .filter(|n| n.dot(normal) > 0.5)
+                .unwrap_or(normal)
+        });
+        let mut uvs = triplanar_uvs(t).unwrap_or([[0.0; 2]; 3]);
+        for uv in &mut uvs {
+            uv[0] += uv_offset[0];
+            uv[1] += uv_offset[1];
+        }
+        out.push((t, norms, uvs));
+    }
+}
+
+/// The bedding of a formation: plane offsets along the strata normal, in
+/// metres, shared by every block so a bed runs on from one block to the next.
+struct Bedding {
+    normal: DVec3,
+    /// Bed boundaries, ascending.
+    bounds: Vec<f64>,
+    /// How far back each bed weathers, as a fraction of a block's half size.
+    recess: Vec<f64>,
+}
+
+impl Bedding {
+    /// Beds `h / frequency / (1 + strength)` thick (0.22-0.9 m), each 65-135 %
+    /// of that; soft beds weather back further than hard ones.
+    fn new(spec: &RockSpec, normal: DVec3) -> Self {
+        let h = spec.dimensions[1];
+        let strength = spec.strata_strength.clamp(0.0, 1.0);
+        let mean = (h / spec.strata_frequency.max(0.5) / (1.0 + strength)).clamp(0.22, 0.9);
+        let erosion = 0.085 * strength;
+        let mut bounds = vec![-1.2 * h - rnd_rock(spec.seed, 900) * mean];
+        let mut recess = Vec::new();
+        let mut k = 0_i64;
+        while bounds.last().copied().unwrap_or(0.0) < 2.4 * h {
+            let last = bounds.last().copied().unwrap_or(0.0);
+            bounds.push(last + mean * (0.65 + 0.7 * rnd_rock(spec.seed, 1000 + k)));
+            let soft = rnd_rock(spec.seed, 2000 + k) > 0.55;
+            recess.push(if soft {
+                erosion * (0.55 + 0.45 * rnd_rock(spec.seed, 3000 + k))
+            } else {
+                erosion * 0.15 * rnd_rock(spec.seed, 4000 + k)
+            });
+            k += 1;
+        }
+        Self {
+            normal,
+            bounds,
+            recess,
+        }
+    }
+}
+
+fn rnd_rock(seed: u64, salt: i64) -> f64 {
+    hash3(salt, 0x3b, 0x61, seed)
+}
+
+/// Whether a block is sliced into weathered beds with spalled corners, or
+/// drawn as its one polyhedron (the furthest level of detail).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlockStyle {
+    Bedded,
+    Whole,
+}
+
+/// Cut one block into a convex polyhedron by its joint planes, slice it into
+/// its beds, weather each bed back by its own amount, spall a corner or two
+/// off each, and emit the faces.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one block: planes, beds, spalls and faces"
+)]
 fn append_sub_block(
     block: &SubBlock,
     spec: &RockSpec,
-    strata_normal: DVec3,
-    out_tris: &mut Vec<([DVec3; 3], [DVec3; 3], [[f64; 2]; 3])>,
+    bedding: &Bedding,
+    detail: &FaceDetail,
+    style: BlockStyle,
+    shift: f64,
+    out_tris: &mut Vec<RockTri>,
 ) {
-    let (unit_verts, tris) = icosphere(block.subdivisions);
     let planes = build_joint_planes(
         block.seed,
         spec.fracture_strength,
         block.upward_taper,
         block.flat_top_bias,
     );
-
-    // Razor-crisp arris intersection (`0.0045` in normalized block space) so adjacent
-    // rock planes meet at sharp geological creases instead of soft loaf corners!
-    let bevel_k = 0.0045;
-    let rough_amp = spec.roughness_amplitude.clamp(0.0, 0.5) * 0.22;
-    let strata_amp = spec.strata_strength.clamp(0.0, 1.0) * 0.032;
-    let local_strata_n = block.rot.inverse().mul_vec3(strata_normal).normalize();
+    let he = block.half_extents;
+    let inv = block.rot.inverse();
+    // A world plane `n · x = c` in the block's normalised space.
+    let to_local = |n_w: DVec3, c: f64| -> (DVec3, f64) {
+        let n_l = inv.mul_vec3(n_w) * he;
+        let len = n_l.length().max(1e-12);
+        (n_l / len, (c - n_w.dot(block.center)) / len)
+    };
+    let to_world = |p: DVec3| block.center + block.rot.mul_vec3(p * he);
+    let normal_world = |n: DVec3| block.rot.mul_vec3(n / he).normalize();
     let h_dim = spec.dimensions[1];
-    let is_basal = block.center.y - block.half_extents.y * 0.78 <= 0.05 * h_dim;
-    let root_floor_y = -0.40 * h_dim;
+    let (floor_n, floor_d) = to_local(-DVec3::Y, 0.42 * h_dim - shift);
+    let (bed_n, _) = to_local(bedding.normal, 0.0);
 
-    let mut displaced = Vec::with_capacity(unit_verts.len());
-    for &dir in &unit_verts {
-        let mut r_poly = 10.0_f64;
-        for &(plane_n, plane_d) in &planes {
-            let proj = dir.dot(plane_n);
-            if proj > 0.06 {
-                let r_plane = plane_d / proj;
-                let h = (0.5 + 0.5 * (r_poly - r_plane) / bevel_k).clamp(0.0, 1.0);
-                r_poly = r_poly * (1.0 - h) + r_plane * h - bevel_k * h * (1.0 - h);
-            }
+    // Secondary blocks are cut a little coarser than the main ones.
+    let coarser = f64::from(
+        spec.subdivisions
+            .clamp(2, 4)
+            .saturating_sub(block.subdivisions),
+    );
+    let detail = &FaceDetail {
+        target_edge: detail.target_edge * 1.4_f64.powf(coarser),
+        max_cuts: detail.max_cuts,
+        relief: detail.relief,
+        seed: detail.seed,
+    };
+    let mut whole = Poly::cube(1.3);
+    for &(n, d) in &planes {
+        whole = whole.clip(n, d);
+    }
+    whole = whole.clip(floor_n, floor_d);
+    if whole.is_empty() {
+        return;
+    }
+    // The world range of the block along the bedding normal.
+    let along: Vec<f64> = whole
+        .faces
+        .iter()
+        .flat_map(|(_, v)| v.iter())
+        .map(|p| to_world(*p).dot(bedding.normal))
+        .collect();
+    let lo = along.iter().copied().fold(f64::INFINITY, f64::min);
+    let hi = along.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if style == BlockStyle::Whole {
+        for (n, verts) in &whole.faces {
+            let world: Vec<DVec3> = verts.iter().map(|p| to_world(*p)).collect();
+            emit_face(
+                normal_world(*n),
+                &world,
+                detail,
+                true,
+                block.uv_offset,
+                out_tris,
+            );
         }
-        let p_poly = dir * r_poly.clamp(0.18, 1.65);
-
-        let warp = DVec3::new(
-            fbm3(p_poly * 1.05, 2, block.seed.wrapping_add(101)),
-            fbm3(
-                p_poly * 1.05 + DVec3::splat(3.7),
-                2,
-                block.seed.wrapping_add(103),
-            ),
-            fbm3(
-                p_poly * 1.05 + DVec3::splat(7.3),
-                2,
-                block.seed.wrapping_add(107),
-            ),
-        ) * rough_amp;
-
-        let bed_coord = p_poly.dot(local_strata_n) * spec.strata_frequency.max(0.5) * PI;
-        let bed_wave = bed_coord.sin() * strata_amp;
-        let p_local = (p_poly + warp + dir * bed_wave) * block.half_extents;
-        let mut p_world = block.center + block.rot.mul_vec3(p_local);
-
-        // Ground-contact blocks flare gently outward toward their subterranean root
-        // (`Y < 0.14 h`) so rocks emerge naturally wider at the soil collar instead
-        // of pinching inward or undercutting above sloped ground.
-        if is_basal && p_world.y < 0.14 * h_dim {
-            let skirt_t = ((0.14 * h_dim - p_world.y) / (0.54 * h_dim)).clamp(0.0, 1.0);
-            let radial_flare = 1.0 + 0.22 * skirt_t * skirt_t;
-            p_world.x = block.center.x + (p_world.x - block.center.x) * radial_flare;
-            p_world.z = block.center.z + (p_world.z - block.center.z) * radial_flare;
-        }
-        if p_world.y < root_floor_y {
-            p_world.y = root_floor_y + (p_world.y - root_floor_y) * 0.12;
-        }
-        displaced.push(p_world);
+        return;
     }
 
-    let flat_indices: Vec<u32> = tris.iter().flatten().copied().collect();
-    // Crease at 24° so every polyhedral rock arris (`25°..110°`) catches crisp light
-    // while triangles within the same cleaved facet (`< 12°`) smooth cleanly.
-    let per_tri_normals = shade_normals(&displaced, &flat_indices, 24.0);
-
-    for (t_idx, &[a, b, c]) in tris.iter().enumerate() {
-        let pts = [
-            displaced[a as usize],
-            displaced[b as usize],
-            displaced[c as usize],
-        ];
-        if (pts[1] - pts[0]).cross(pts[2] - pts[0]).length_squared() <= 1e-12 {
+    for (k, pair) in bedding.bounds.windows(2).enumerate() {
+        // The beds are planes of the whole formation; each block takes them
+        // `shift` along the normal, so where two blocks overlap their bed
+        // faces do not lie in one plane and fight for depth.
+        let (b0, b1) = (pair[0] + shift, pair[1] + shift);
+        if b1 <= lo || b0 >= hi {
             continue;
         }
-        let norms = per_tri_normals.as_ref().map_or_else(
-            || {
-                let n = (pts[1] - pts[0])
-                    .cross(pts[2] - pts[0])
-                    .try_normalize()
-                    .unwrap_or(DVec3::Y);
-                [n; 3]
-            },
-            |v| v[t_idx],
-        );
-        let mut uvs = triplanar_uvs(pts).unwrap_or([[0.0; 2]; 3]);
-        for uv in &mut uvs {
-            uv[0] += block.uv_offset[0];
-            uv[1] += block.uv_offset[1];
+        #[expect(clippy::cast_possible_wrap, reason = "a small bed index")]
+        let ki = k as i64;
+        let recess = bedding.recess.get(k).copied().unwrap_or(0.0);
+        let mut slab = Poly::cube(1.3);
+        for (pi, &(n, d)) in planes.iter().enumerate() {
+            // Lateral joints weather back with the bed; the bed's own top and
+            // bottom do not, and the bed at the ground stands proud of it.
+            let lateral = n.dot(bed_n).abs() < 0.75;
+            #[expect(clippy::cast_possible_wrap, reason = "a small plane index")]
+            let pj = pi as i64;
+            let jitter = 0.35 + 0.65 * hash3(ki, pj, 5, block.seed);
+            let grounded = b0 < 0.05 * h_dim && b1 > -0.25 * h_dim;
+            let back = if !lateral {
+                0.0
+            } else if grounded {
+                -0.03 * (0.5 + 0.5 * jitter)
+            } else {
+                recess * jitter
+            };
+            slab = slab.clip(n, d - back);
         }
-        out_tris.push((pts, norms, uvs));
+        slab = slab.clip(floor_n, floor_d);
+        let (n1, d1) = to_local(bedding.normal, b1);
+        let (n0, d0) = to_local(-bedding.normal, -b0);
+        slab = slab.clip(n1, d1).clip(n0, d0);
+        if slab.is_empty() {
+            continue;
+        }
+        // A tilted crest leaves a knife-thin wedge in the bed it ends in;
+        // rock that thin has broken away, so drop it unless it is all the
+        // block there is.
+        let thick = slab.support(bed_n) + slab.support(-bed_n);
+        let full = (d1 + d0).max(1e-9);
+        if thick < 0.3 * full && hi - lo > 1.5 * (b1 - b0) {
+            continue;
+        }
+        // Spall one or two corners: a plane a little inside the furthest
+        // vertex along a random upward-leaning direction.
+        let spalls = 1 + usize::from(hash3(ki, 7, 9, block.seed) > 0.4);
+        for sp in 0..spalls {
+            #[expect(clippy::cast_possible_wrap, reason = "a small spall index")]
+            let si = sp as i64;
+            let r = hash3_vec(ki, si, 11, block.seed) * 2.0 - DVec3::ONE;
+            let dir = (r + DVec3::Y * 0.35).try_normalize().unwrap_or(DVec3::Y);
+            let reach = slab.support(dir);
+            let depth = (0.06 + 0.16 * hash3(ki, si, 13, block.seed)) * spec.fracture_strength;
+            let cut = slab.clip(dir, reach - depth);
+            if !cut.is_empty() {
+                slab = cut;
+            }
+        }
+        for (n, verts) in &slab.faces {
+            let world: Vec<DVec3> = verts.iter().map(|p| to_world(*p)).collect();
+            let nw = normal_world(*n);
+            let is_bed = nw.dot(bedding.normal).abs() > 0.97;
+            emit_face(nw, &world, detail, is_bed, block.uv_offset, out_tris);
+        }
     }
 }
 
@@ -804,10 +1058,7 @@ fn layout_sub_blocks(spec: &RockSpec) -> Vec<SubBlock> {
     clippy::too_many_lines,
     reason = "self-contained hexagonal honeycomb basalt column cluster generator"
 )]
-fn append_basalt_columns(
-    spec: &RockSpec,
-    out_tris: &mut Vec<([DVec3; 3], [DVec3; 3], [[f64; 2]; 3])>,
-) {
+fn append_basalt_columns(spec: &RockSpec, out_tris: &mut Vec<RockTri>) {
     let [w, h, d] = spec.dimensions;
     let col_r = (w.min(d) * 0.155).max(0.18);
     let dx = col_r * 1.66;
@@ -974,20 +1225,57 @@ pub fn generate_rock(spec: &RockSpec) -> Result<Prop, ValidationError> {
     let strata_normal = DVec3::new(jitter.x * 0.26, 1.0, jitter.z * 0.26).normalize();
 
     let blocks = layout_sub_blocks(spec);
-    let mut raw_tris = Vec::with_capacity(blocks.len().max(2) * 1280);
-    if spec.kind == RockKind::ColumnarBasalt {
-        append_basalt_columns(spec, &mut raw_tris);
-    } else {
-        for block in &blocks {
-            append_sub_block(block, spec, strata_normal, &mut raw_tris);
+    let weld = |raw: Vec<RockTri>| {
+        let mut mesh = TriangleMesh::default();
+        for (pts, norms, uvs) in raw {
+            mesh.push_triangle(pts, norms, uvs, FaceSource::BODY);
         }
-    }
-
-    let mut mesh = TriangleMesh::default();
-    for (pts, norms, uvs) in raw_tris {
-        mesh.push_triangle(pts, norms, uvs, FaceSource::BODY);
-    }
-    mesh.weld(1e-5);
+        mesh.weld(1e-5);
+        mesh
+    };
+    let (mut mesh, mut lod1, mut lod2) = if spec.kind == RockKind::ColumnarBasalt {
+        let mut raw = Vec::new();
+        append_basalt_columns(spec, &mut raw);
+        let mesh = weld(raw);
+        let lod1 = simplify_mesh(&mesh, 0.42, 0.04);
+        let lod2 = simplify_mesh(&mesh, 0.16, 0.10);
+        (mesh, lod1, lod2)
+    } else {
+        let bedding = Bedding::new(spec, strata_normal);
+        let [w, h, d] = spec.dimensions;
+        let size = w.min(h).min(d);
+        // `subdivisions` 3 cuts a face about every 0.4 m on a 1.5 m boulder
+        // and every 0.7 m on a 4.6 m deep cliff; each step up halves it.
+        let near = FaceDetail {
+            target_edge: (0.32 * size.sqrt())
+                * 2.0_f64.powi(3 - spec.subdivisions.clamp(1, 5).cast_signed()),
+            max_cuts: 3,
+            // Joint faces are not flat: up to 14 cm of undulation on a
+            // cliff, 4-5 cm on a boulder, faded out at every arris.
+            relief: (0.03 * size).min(0.14)
+                * (0.5 + spec.roughness_amplitude.clamp(0.0, 0.5) * 5.0),
+            seed: spec.seed.wrapping_add(0x51ed),
+        };
+        let plain = FaceDetail {
+            target_edge: f64::INFINITY,
+            max_cuts: 1,
+            relief: 0.0,
+            seed: near.seed,
+        };
+        let mut levels = [Vec::new(), Vec::new(), Vec::new()];
+        // Each block's beds and floor sit 2 mm along from the last block's.
+        #[expect(clippy::cast_precision_loss, reason = "a dozen blocks")]
+        let shift = |i: usize| (i as f64 - (blocks.len() as f64 - 1.0) * 0.5) * 0.002;
+        for (i, block) in blocks.iter().enumerate() {
+            let s = shift(i);
+            let [l0, l1, l2] = &mut levels;
+            append_sub_block(block, spec, &bedding, &near, BlockStyle::Bedded, s, l0);
+            append_sub_block(block, spec, &bedding, &plain, BlockStyle::Bedded, s, l1);
+            append_sub_block(block, spec, &bedding, &plain, BlockStyle::Whole, s, l2);
+        }
+        let [l0, l1, l2] = levels;
+        (weld(l0), weld(l1), weld(l2))
+    };
 
     let mut occluder_tris = Vec::with_capacity(mesh.triangle_count() + 2);
     append_world_triangles(&mesh, Pose::default(), &mut occluder_tris);
@@ -1003,36 +1291,15 @@ pub fn generate_rock(spec: &RockSpec) -> Result<Prop, ValidationError> {
         Vec3::new(g_ext, -0.02, -g_ext),
     ]);
     let bvh = OccluderBvh::build(&occluder_tris);
-
-    let curv_u8 = compute_signed_curvature(&mesh);
-    let mut curv_f32 = Vec::with_capacity(mesh.positions.len());
-    let mut ao_sky = Vec::with_capacity(mesh.positions.len());
-    for (idx, (&pos, &norm)) in mesh.positions.iter().zip(&mesh.normals).enumerate() {
-        let [ao, sky] = if pos.y < -0.03 {
-            [0.22_f32, 0.20_f32]
-        } else {
-            let [raw_ao, raw_sky] = sample_dual_ao(&bvh, pos.as_vec3(), norm.as_vec3());
-            [raw_ao.clamp(0.16, 1.0), raw_sky.clamp(0.20, 1.0)]
-        };
-        ao_sky.push([ao, sky]);
-
-        let topo_curv = (f32::from(curv_u8[idx]) - 128.0) / 127.0;
-        let seam_concavity = ((0.68 - ao).max(0.0) * 1.45).clamp(0.0, 0.88);
-        let combined_curv = if topo_curv > 0.08 && ao > 0.48 {
-            (topo_curv * 1.40).clamp(-1.0, 1.0)
-        } else {
-            (topo_curv - seam_concavity).clamp(-1.0, 1.0)
-        };
-        curv_f32.push(combined_curv);
+    if spec.kind == RockKind::ColumnarBasalt {
+        bake_rock_streams(&mut mesh, &bvh);
+        lod1 = simplify_mesh(&mesh, 0.42, 0.04);
+        lod2 = simplify_mesh(&mesh, 0.16, 0.10);
+    } else {
+        for m in [&mut mesh, &mut lod1, &mut lod2] {
+            bake_rock_streams(m, &bvh);
+        }
     }
-
-    mesh.attributes
-        .insert("ashlar:curvature".into(), VertexData::F32(curv_f32));
-    mesh.attributes
-        .insert("ashlar:ao_sky".into(), VertexData::F32x2(ao_sky));
-
-    let lod1 = simplify_mesh(&mesh, 0.42, 0.04);
-    let lod2 = simplify_mesh(&mesh, 0.16, 0.10);
 
     let collider = match spec.kind {
         RockKind::CliffFace | RockKind::ColumnarBasalt | RockKind::SandstoneHoodoo => {
@@ -1089,6 +1356,36 @@ pub fn generate_rock(spec: &RockSpec) -> Result<Prop, ValidationError> {
     Ok(prop)
 }
 
+/// Ray-trace a rock mesh's sky and ambient occlusion against `bvh` and fold
+/// the crevices into its signed curvature.
+fn bake_rock_streams(mesh: &mut TriangleMesh, bvh: &OccluderBvh) {
+    let curv_u8 = compute_signed_curvature(mesh);
+    let mut curv_f32 = Vec::with_capacity(mesh.positions.len());
+    let mut ao_sky = Vec::with_capacity(mesh.positions.len());
+    for (idx, (&pos, &norm)) in mesh.positions.iter().zip(&mesh.normals).enumerate() {
+        let [ao, sky] = if pos.y < -0.03 {
+            [0.22_f32, 0.20_f32]
+        } else {
+            let [raw_ao, raw_sky] = sample_dual_ao(bvh, pos.as_vec3(), norm.as_vec3());
+            [raw_ao.clamp(0.16, 1.0), raw_sky.clamp(0.20, 1.0)]
+        };
+        ao_sky.push([ao, sky]);
+
+        let topo_curv = (f32::from(curv_u8[idx]) - 128.0) / 127.0;
+        let seam_concavity = ((0.68 - ao).max(0.0) * 1.45).clamp(0.0, 0.88);
+        let combined_curv = if topo_curv > 0.08 && ao > 0.48 {
+            (topo_curv * 1.40).clamp(-1.0, 1.0)
+        } else {
+            (topo_curv - seam_concavity).clamp(-1.0, 1.0)
+        };
+        curv_f32.push(combined_curv);
+    }
+    mesh.attributes
+        .insert("ashlar:curvature".into(), VertexData::F32(curv_f32));
+    mesh.attributes
+        .insert("ashlar:ao_sky".into(), VertexData::F32x2(ao_sky));
+}
+
 fn support_hull(positions: &[DVec3]) -> ConvexSolid {
     let mut vertices: Vec<DVec3> = Vec::with_capacity(26);
     for sx in [-1, 0, 1] {
@@ -1113,5 +1410,154 @@ fn support_hull(positions: &[DVec3]) -> ConvexSolid {
         ConvexSolid::from_bounds(DVec3::splat(-0.25), DVec3::splat(0.25))
     } else {
         ConvexSolid { vertices }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn volume(poly: &Poly) -> f64 {
+        // Divergence theorem over the fanned faces.
+        poly.faces
+            .iter()
+            .map(|(_, v)| {
+                (1..v.len() - 1)
+                    .map(|i| v[0].dot(v[i].cross(v[i + 1])) / 6.0)
+                    .sum::<f64>()
+            })
+            .sum()
+    }
+
+    #[test]
+    fn clipping_a_cube_keeps_the_half_on_the_inner_side_and_closes_the_cut() {
+        let cube = Poly::cube(1.0);
+        assert!((volume(&cube) - 8.0).abs() < 1e-9);
+        let half = cube.clip(DVec3::Y, 0.0);
+        assert!((volume(&half) - 4.0).abs() < 1e-9, "{}", volume(&half));
+        assert_eq!(half.faces.len(), 6);
+        // A corner cut: the tetrahedron x + y + z > 2 is gone, volume 8 - 1/6 * 1.
+        let n = DVec3::ONE.normalize();
+        let corner = cube.clip(n, 2.0 / 3.0_f64.sqrt());
+        assert!((volume(&corner) - (8.0 - 1.0 / 6.0)).abs() < 1e-9);
+        assert_eq!(corner.faces.len(), 7);
+        for (normal, verts) in &corner.faces {
+            let c = verts.iter().copied().sum::<DVec3>() / f64_len(verts.len());
+            for w in 0..verts.len() {
+                let a = verts[w] - c;
+                let b = verts[(w + 1) % verts.len()] - c;
+                assert!(a.cross(b).dot(*normal) >= -1e-12, "a face winds inward");
+            }
+        }
+    }
+
+    #[test]
+    fn rock_levels_are_rebuilt_coarser_rather_than_stuck_at_their_borders() {
+        for spec in [
+            RockSpec::boulder("test:boulder", 41),
+            RockSpec::cliff("test:cliff", 17),
+            RockSpec::talus("test:talus", 129),
+            RockSpec::sandstone_hoodoo("test:hoodoo", 23),
+        ] {
+            let tris = generate_rock(&spec).expect("rock").triangles();
+            assert!(
+                tris[1] * 2 <= tris[0] && tris[2] * 2 <= tris[1],
+                "{}: {tris:?}",
+                spec.id
+            );
+            assert!(tris[0] <= 14_000, "{}: {tris:?}", spec.id);
+        }
+    }
+
+    /// The area two triangles share in the plane of `u`, `w`.
+    #[expect(clippy::many_single_char_names, reason = "polygon clipping terms")]
+    fn shared_area(p: [DVec3; 3], q: [DVec3; 3], u: DVec3, w: DVec3) -> f64 {
+        let flat = |t: [DVec3; 3]| t.map(|v| (v.dot(u), v.dot(w)));
+        let cross = |a: (f64, f64), b: (f64, f64), c: (f64, f64)| {
+            (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+        };
+        let (p, q) = (flat(p), flat(q));
+        // Clip `p` by each edge of `q`, both wound the same way.
+        let sign = cross(q[0], q[1], q[2]).signum();
+        let mut poly: Vec<(f64, f64)> = p.to_vec();
+        for i in 0..3 {
+            let (a, b) = (q[i], q[(i + 1) % 3]);
+            let mut out = Vec::new();
+            for j in 0..poly.len() {
+                let (c, d) = (poly[j], poly[(j + 1) % poly.len()]);
+                let (sc, sd) = (cross(a, b, c) * sign, cross(a, b, d) * sign);
+                if sc >= 0.0 {
+                    out.push(c);
+                }
+                if (sc > 0.0 && sd < 0.0) || (sc < 0.0 && sd > 0.0) {
+                    let t = sc / (sc - sd);
+                    out.push((c.0 + (d.0 - c.0) * t, c.1 + (d.1 - c.1) * t));
+                }
+            }
+            poly = out;
+            if poly.len() < 3 {
+                return 0.0;
+            }
+        }
+        (1..poly.len() - 1)
+            .map(|i| cross(poly[0], poly[i], poly[i + 1]).abs() * 0.5)
+            .sum()
+    }
+
+    #[test]
+    #[expect(clippy::many_single_char_names, reason = "plane and basis terms")]
+    fn no_two_faces_of_a_rock_lie_over_each_other_in_one_plane() {
+        // Two overlapping triangles in one plane facing one way fight for
+        // depth wherever they are not buried. The beds are planes of the
+        // whole formation, so each block must take them a little apart.
+        for spec in [
+            RockSpec::cliff("test:cliff", 17),
+            RockSpec::cliff("test:alpine-cliff", 61),
+            RockSpec::cliff("test:canyon-wall", 83),
+            RockSpec::boulder("test:boulder", 41),
+            RockSpec::talus("test:talus", 129),
+            RockSpec::sandstone_hoodoo("test:hoodoo", 23),
+        ] {
+            let prop = generate_rock(&spec).expect("rock");
+            for (lod, level) in prop.levels.iter().enumerate() {
+                let mesh = &level.pieces[0].mesh;
+                let mut tris: Vec<([DVec3; 3], DVec3, f64)> = mesh
+                    .indices
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .filter_map(|t| {
+                        let v = t.map(|i| mesh.positions[i as usize]);
+                        let n = (v[1] - v[0]).cross(v[2] - v[0]);
+                        (n.length() > 2e-6).then(|| {
+                            let n = n.normalize();
+                            (v, n, n.dot(v[0]))
+                        })
+                    })
+                    .collect();
+                tris.sort_by(|a, b| a.2.total_cmp(&b.2));
+                let mut overlap = 0.0;
+                for i in 0..tris.len() {
+                    let (p, n, d) = tris[i];
+                    for &(q, m, e) in &tris[i + 1..] {
+                        if e - d > 2e-4 {
+                            break;
+                        }
+                        if n.dot(m) < 0.99999 {
+                            continue;
+                        }
+                        let r = if n.y.abs() < 0.9 { DVec3::Y } else { DVec3::X };
+                        let u = r.cross(n).normalize();
+                        let w = n.cross(u);
+                        overlap += shared_area(p, q, u, w);
+                    }
+                }
+                assert!(
+                    overlap < 1e-3,
+                    "{} LOD{lod}: {overlap:.3} m2 of coplanar faces overlap",
+                    spec.id
+                );
+            }
+        }
     }
 }

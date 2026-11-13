@@ -1,11 +1,17 @@
-//! Procedural broadleaf trees, conifers and shrubs with crooked pipe-rule branch
-//! skeletons, distinct billowing sub-crowns / conifer whorls, cambered `[0, 1]²`
-//! alpha-cutout botanical boughs, canopy self-occlusion and wind weights.
+//! Procedural broadleaf trees, conifers and shrubs.
+//!
+//! The branching species (broadleaf, birch, olive and shrub) grow a skeleton:
+//! a flared trunk with root buttresses, scaffold limbs that reach for a crown
+//! envelope, branches on those and twigs on the branches, each tapering by the
+//! pipe rule. Leaves are clusters of alpha-cutout sprig cards at the twigs,
+//! sized so the sprig's leaves are real leaves. Conifers grow whorls of
+//! branches carrying needle-spray cards along their length. Every limb is a
+//! tube whose bark `u` wraps round it and whose `v` runs along it in metres.
 
 use std::f64::consts::{PI, TAU};
 
 use ashlar::prop::{Prop, PropCollider, PropLevel, PropPiece};
-use ashlar::{FaceSource, TriangleMesh, ValidationError, VertexData, glam::DVec3, simplify_mesh};
+use ashlar::{FaceSource, TriangleMesh, ValidationError, VertexData, glam::DVec3};
 use serde::{Deserialize, Serialize};
 
 use crate::noise::{fbm3, hash3};
@@ -43,11 +49,13 @@ pub struct TreeSpec {
     pub seed: u64,
     /// Total tree height in metres.
     pub height: f64,
-    /// Basal trunk radius at ground level (`Y = 0`) in metres.
+    /// Basal trunk radius at ground level (`Y = 0`) in metres, above the root flare.
     pub trunk_radius: f64,
     /// Horizontal crown radius in metres.
     pub crown_radius: f64,
-    /// Target number of foliage bough cards populating the crown.
+    /// Target number of foliage cards at the nearest level of detail. The
+    /// branching species divide it between their leaf clusters; the conifers
+    /// scale the spacing of their needle sprays by it.
     pub foliage_clusters: u32,
     /// Material key in [`ashlar::MaterialLibrary`] for bark / branches.
     pub bark_material: String,
@@ -58,7 +66,7 @@ pub struct TreeSpec {
 }
 
 impl TreeSpec {
-    /// Mature deciduous broadleaf tree (`9.6 m` tall, `4.1 m` crown radius).
+    /// Mature open-grown oak (`9.6 m` tall, `4.1 m` crown radius, `0.72 m` across the trunk).
     #[must_use]
     pub fn broadleaf(id: impl Into<String>, seed: u64) -> Self {
         Self {
@@ -68,7 +76,7 @@ impl TreeSpec {
             height: 9.6,
             trunk_radius: 0.36,
             crown_radius: 4.1,
-            foliage_clusters: 252,
+            foliage_clusters: 2400,
             bark_material: "library:tree-bark".into(),
             foliage_material: "foliage:broadleaf-sprig".into(),
             lod_distances: [35.0, 95.0],
@@ -85,7 +93,7 @@ impl TreeSpec {
             height: 12.8,
             trunk_radius: 0.28,
             crown_radius: 2.85,
-            foliage_clusters: 320,
+            foliage_clusters: 900,
             bark_material: "library:tree-bark".into(),
             foliage_material: "foliage:pine-bough".into(),
             lod_distances: [40.0, 110.0],
@@ -102,7 +110,7 @@ impl TreeSpec {
             height: 1.85,
             trunk_radius: 0.055,
             crown_radius: 1.40,
-            foliage_clusters: 64,
+            foliage_clusters: 900,
             bark_material: "library:tree-bark".into(),
             foliage_material: "foliage:shrub-sprig".into(),
             lod_distances: [22.0, 60.0],
@@ -119,7 +127,7 @@ impl TreeSpec {
             height: 10.8,
             trunk_radius: 0.17,
             crown_radius: 2.65,
-            foliage_clusters: 210,
+            foliage_clusters: 2000,
             bark_material: "library:birch-bark".into(),
             foliage_material: "foliage:birch-sprig".into(),
             lod_distances: [35.0, 95.0],
@@ -172,9 +180,9 @@ impl TreeSpec {
             kind: TreeKind::Olive,
             seed,
             height: 5.8,
-            trunk_radius: 0.44,
+            trunk_radius: 0.40,
             crown_radius: 3.6,
-            foliage_clusters: 224,
+            foliage_clusters: 2200,
             bark_material: "library:tree-bark".into(),
             foliage_material: "foliage:olive-sprig".into(),
             lod_distances: [32.0, 90.0],
@@ -238,6 +246,9 @@ struct BoughSpec {
     subcloud_center: DVec3,
     subcloud_radius: f64,
     base_wind: f32,
+    /// Multiplies the card's occlusion and sky terms: below one for a card
+    /// that stands for the shaded inside of a crown.
+    shade: f32,
 }
 
 /// The bark's `u` extent around a limb of `mean_radius` metres: a whole number of
@@ -250,6 +261,173 @@ struct BoughSpec {
 /// thick end and packs it a little at the thin end, which reads as bark.
 pub(crate) fn bark_u_extent(mean_radius: f64) -> f64 {
     (TAU * mean_radius / 0.80).round().max(1.0) * 0.80
+}
+
+/// The crown envelope: an ellipsoid the scaffold limbs reach for and the leaf
+/// and bark occlusion are graded by.
+#[derive(Clone, Copy)]
+struct Crown {
+    center: DVec3,
+    radii: DVec3,
+}
+
+impl Crown {
+    /// How far a ray from `p` along unit `d` runs before it leaves the
+    /// envelope, or zero when it never meets it.
+    #[expect(clippy::many_single_char_names, reason = "the ray-quadric terms")]
+    fn reach(&self, p: DVec3, d: DVec3) -> f64 {
+        let q = (p - self.center) / self.radii;
+        let e = d / self.radii;
+        let a = e.length_squared();
+        let b = q.dot(e);
+        let c = q.length_squared() - 1.0;
+        let disc = b * b - a * c;
+        if a <= 1e-12 || disc < 0.0 {
+            return 0.0;
+        }
+        ((-b + disc.sqrt()) / a).max(0.0)
+    }
+
+    /// Zero at the centre, one on the envelope.
+    fn depth(&self, p: DVec3) -> f64 {
+        ((p - self.center) / self.radii).length()
+    }
+
+    /// Bark occlusion and sky factor at `p`: wood deep inside the crown sits
+    /// under the leaves, and wood at the root collar sits against the ground.
+    #[expect(clippy::cast_possible_truncation, reason = "occlusion streams are f32")]
+    fn wood_shade(&self, p: DVec3) -> (f32, f32) {
+        let depth = self.depth(p).min(1.4);
+        let under = (1.0 - depth).max(0.0);
+        let ground = (p.y / 0.6).clamp(0.0, 1.0);
+        let ao = (0.78 - 0.42 * under) * (0.72 + 0.28 * ground);
+        let sky = 1.0 - 0.55 * under;
+        (ao.clamp(0.2, 1.0) as f32, sky.clamp(0.3, 1.0) as f32)
+    }
+}
+
+/// One limb of a skeleton: spine samples of `(centre, radius, wind, ao)`.
+#[derive(Clone)]
+struct Limb {
+    spine: Vec<(DVec3, f64, f32, f32)>,
+    /// `0` trunk and roots, `1` scaffold limbs, `2` branches, `3` twigs.
+    level: u8,
+    /// A surface root, which the far level leaves out.
+    root: bool,
+    /// A fixed radial segment count at the nearest level of detail, or `None`
+    /// to take it from the limb's radius.
+    segs: Option<u32>,
+    /// Horizontal directions of the roots whose buttresses swell this trunk's base.
+    buttress: Vec<DVec3>,
+    /// Height in metres over which the buttress lobes fade into the trunk.
+    buttress_height: f64,
+    /// The old five-lobed flute on the first two rings.
+    flute: bool,
+    /// Sky factor per ring, multiplied into the normal-based sky term.
+    sky: Vec<f32>,
+}
+
+/// The wood of a tree, as limbs, before it is meshed at a level of detail.
+#[derive(Default)]
+struct Skeleton {
+    limbs: Vec<Limb>,
+}
+
+impl Skeleton {
+    /// Record a limb with a fixed radial segment count, in the old builders' form.
+    fn push_limb(&mut self, spine: &[(DVec3, f64, f32, f32)], radial_segs: u32, root_flare: bool) {
+        self.limbs.push(Limb {
+            spine: spine.to_vec(),
+            level: u8::from(!root_flare),
+            root: false,
+            segs: Some(radial_segs),
+            buttress: Vec::new(),
+            buttress_height: 1.0,
+            flute: root_flare,
+            sky: vec![1.0; spine.len()],
+        });
+    }
+
+    /// Record a grown limb, shaded by where it sits in `crown`.
+    fn push_grown(&mut self, spine: &[(DVec3, f64, f32)], level: u8, crown: &Crown) -> usize {
+        let mut shaded = Vec::with_capacity(spine.len());
+        let mut sky = Vec::with_capacity(spine.len());
+        for &(p, r, w) in spine {
+            let (ao, s) = crown.wood_shade(p);
+            shaded.push((p, r, w, ao));
+            sky.push(s);
+        }
+        self.limbs.push(Limb {
+            spine: shaded,
+            level,
+            root: false,
+            segs: None,
+            buttress: Vec::new(),
+            buttress_height: 1.0,
+            flute: false,
+            sky,
+        });
+        self.limbs.len() - 1
+    }
+
+    /// Mesh every limb at `lod` (`0` nearest).
+    fn mesh(&self, lod: u8) -> TriangleMesh {
+        let mut wood = WoodMeshBuilder::new();
+        let deepest = self.limbs.iter().map(|l| l.level).max().unwrap_or(0);
+        for limb in &self.limbs {
+            // Level 1 drops the twigs and the branches under 3 cm across,
+            // which are a pixel at 35 m. Level 2 keeps the trunk and the
+            // scaffolds thick enough to show past 90 m (3 cm is a third of a
+            // pixel there), and leaves out the roots.
+            let base_r = limb.spine.first().map_or(0.0, |s| s.1);
+            let keep = match lod {
+                0 => true,
+                1 => {
+                    limb.level < 3
+                        && (deepest < 2 || limb.level < deepest.max(2))
+                        && (limb.level < 2 || base_r >= 0.015)
+                }
+                _ => !limb.root && (limb.level == 0 || (limb.level == 1 && base_r >= 0.03)),
+            };
+            if !keep {
+                continue;
+            }
+            let segs = limb_segments(limb, lod);
+            let step = if limb.spine.len() <= 3 {
+                1
+            } else {
+                usize::from(lod) + 1
+            };
+            wood.push(limb, segs, step);
+        }
+        wood.finish()
+    }
+}
+
+/// Radial segments for a limb at `lod`: about one every 3.5 cm of
+/// circumference near, coarser further.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a small positive segment count"
+)]
+fn limb_segments(limb: &Limb, lod: u8) -> u32 {
+    if let Some(segs) = limb.segs {
+        return match lod {
+            0 => segs,
+            1 => (segs * 3 / 5).max(4),
+            _ => (segs * 2 / 5).max(3),
+        };
+    }
+    let r = limb.spine.first().map_or(0.02, |s| s.1);
+    let (per, caps) = match lod {
+        0 => (0.035, [18.0_f64, 12.0, 6.0, 3.0]),
+        1 => (0.075, [10.0, 6.0, 4.0, 3.0]),
+        _ => (0.15, [6.0, 4.0, 3.0, 3.0]),
+    };
+    (TAU * r / per)
+        .round()
+        .clamp(3.0, caps[usize::from(limb.level.min(3))]) as u32
 }
 
 struct WoodMeshBuilder {
@@ -271,17 +449,37 @@ impl WoodMeshBuilder {
 
     /// Append a tapered tubular limb swept along `spine` (`(pos, radius, wind_weight, ao)`),
     /// with seamless cylindrical bark UVs and optional 5-lobe fluted root flare & tip cap.
+    #[cfg(test)]
+    fn push_limb(&mut self, spine: &[(DVec3, f64, f32, f32)], radial_segs: u32, root_flare: bool) {
+        let mut skeleton = Skeleton::default();
+        skeleton.push_limb(spine, radial_segs, root_flare);
+        self.push(&skeleton.limbs[0], radial_segs, 1);
+    }
+
+    /// Append one limb as a tube with `radial_segs` sides, taking every
+    /// `ring_step`-th spine sample (and always the last).
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_precision_loss,
+        clippy::too_many_lines,
         reason = "ring counts and shader vertex streams narrow smoothly to u32/f32"
     )]
-    fn push_limb(&mut self, spine: &[(DVec3, f64, f32, f32)], radial_segs: u32, root_flare: bool) {
-        if spine.len() < 2 || radial_segs < 4 {
+    fn push(&mut self, limb: &Limb, radial_segs: u32, ring_step: usize) {
+        let mut rings: Vec<usize> = (0..limb.spine.len()).step_by(ring_step.max(1)).collect();
+        if rings.last() != Some(&(limb.spine.len() - 1)) {
+            rings.push(limb.spine.len() - 1);
+        }
+        if rings.len() < 2 || radial_segs < 3 {
             return;
         }
+        let spine: Vec<(DVec3, f64, f32, f32)> = rings.iter().map(|&i| limb.spine[i]).collect();
+        let sky_ring: Vec<f32> = rings
+            .iter()
+            .map(|&i| limb.sky.get(i).copied().unwrap_or(1.0))
+            .collect();
         let segs = radial_segs as usize;
         let base_vert = self.mesh.positions.len() as u32;
+        let first_index = self.mesh.indices.len();
         let mut prev_tangent = (spine[1].0 - spine[0].0)
             .try_normalize()
             .unwrap_or(DVec3::Y);
@@ -292,8 +490,17 @@ impl WoodMeshBuilder {
         };
         let mut normal = ref_up.cross(prev_tangent).normalize();
         let mut v_dist = 0.0_f64;
-        let mean_radius = spine.iter().map(|s| s.1.max(0.02)).sum::<f64>() / spine.len() as f64;
-        let u_repeats = bark_u_extent(mean_radius);
+        let mean_radius = spine.iter().map(|s| s.1).sum::<f64>() / spine.len() as f64;
+        // A twig's bark keeps its true scale: under 0.4 m round, a seam where
+        // the repeat does not close is a few millimetres of bark and cannot
+        // be seen, where a whole 0.8 m repeat would smear it eightfold.
+        let girth = TAU * mean_radius;
+        let u_repeats = if girth < 0.4 {
+            girth.max(0.01)
+        } else {
+            bark_u_extent(mean_radius)
+        };
+        let mut ring_sky = Vec::with_capacity(spine.len() * (segs + 1));
 
         for (s_idx, &(center, radius, wind_w, ao_val)) in spine.iter().enumerate() {
             if s_idx > 0 {
@@ -318,6 +525,11 @@ impl WoodMeshBuilder {
             }
             prev_tangent = tangent;
             let binormal = tangent.cross(normal).normalize();
+            let lobe_amp = if limb.buttress.is_empty() {
+                0.0
+            } else {
+                0.62 * (-(center.y.max(0.0)) / limb.buttress_height).exp()
+            };
 
             for r_idx in 0..=segs {
                 let frac = r_idx as f64 / segs as f64;
@@ -325,19 +537,32 @@ impl WoodMeshBuilder {
                 let (sin_t, cos_t) = theta.sin_cos();
                 let radial_dir = normal * cos_t + binormal * sin_t;
 
-                let flute = if root_flare && s_idx <= 2 {
+                let flute = if limb.flute && s_idx <= 2 {
                     let t_root = (1.0 - (s_idx as f64 / 2.4)).max(0.0);
                     let buttress = (theta * 5.0 + 0.4).cos() * 0.5 + 0.5;
                     1.0 + 0.34 * t_root * t_root * buttress
                 } else {
                     1.0
                 };
-                let pos = center + radial_dir * (radius * flute);
+                let lobes = if lobe_amp > 0.0 {
+                    let flat = DVec3::new(radial_dir.x, 0.0, radial_dir.z)
+                        .try_normalize()
+                        .unwrap_or(DVec3::X);
+                    let ridge: f64 = limb
+                        .buttress
+                        .iter()
+                        .map(|root| (-(1.0 - flat.dot(*root)) * 11.0).exp())
+                        .sum();
+                    1.0 + lobe_amp * ridge.min(1.3)
+                } else {
+                    1.0
+                };
+                let pos = center + radial_dir * (radius * flute * lobes);
                 self.mesh.positions.push(pos);
                 self.mesh.normals.push(radial_dir);
                 self.mesh.uvs.push([frac * u_repeats, v_dist]);
-                let sky = (0.32 + 0.58 * (radial_dir.y as f32 * 0.5 + 0.5)).clamp(0.18, 0.95);
-                self.ao_sky.push([ao_val, sky]);
+                self.ao_sky.push([ao_val, 1.0]);
+                ring_sky.push(sky_ring[s_idx]);
                 self.curv.push(0.30);
                 self.wind.push(wind_w);
             }
@@ -358,6 +583,7 @@ impl WoodMeshBuilder {
             }
         }
 
+        let tube_end = self.mesh.positions.len();
         if let Some(&(tip_pos, tip_r, tip_w, tip_ao)) = spine.last() {
             let apex = tip_pos + prev_tangent * (tip_r * 1.8);
             let apex_idx = self.mesh.positions.len() as u32;
@@ -377,6 +603,41 @@ impl WoodMeshBuilder {
                 self.mesh.sources.push(FaceSource::BODY);
             }
         }
+
+        // Normals from the tube's own surface, so a flared base and a tapering
+        // limb shade as the shapes they are; the seam's two copies share one.
+        let base = base_vert as usize;
+        let mut acc = vec![DVec3::ZERO; tube_end - base];
+        for tri in self.mesh.indices[first_index..].as_chunks::<3>().0 {
+            let [a, b, c] = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
+            if a >= tube_end || b >= tube_end || c >= tube_end {
+                continue;
+            }
+            let [pa, pb, pc] = [
+                self.mesh.positions[a],
+                self.mesh.positions[b],
+                self.mesh.positions[c],
+            ];
+            let n = (pb - pa).cross(pc - pa);
+            for i in [a, b, c] {
+                acc[i - base] += n;
+            }
+        }
+        for ring in 0..spine.len() {
+            let first = ring * (segs + 1);
+            let last = first + segs;
+            let sum = acc[first] + acc[last];
+            acc[first] = sum;
+            acc[last] = sum;
+        }
+        for (k, n) in acc.into_iter().enumerate() {
+            if let Some(n) = n.try_normalize() {
+                self.mesh.normals[base + k] = n;
+            }
+            let ny = self.mesh.normals[base + k].y as f32;
+            self.ao_sky[base + k][1] =
+                ((0.32 + 0.58 * (ny * 0.5 + 0.5)) * ring_sky[k]).clamp(0.18, 0.95);
+        }
     }
 
     fn finish(mut self) -> TriangleMesh {
@@ -393,6 +654,16 @@ impl WoodMeshBuilder {
     }
 }
 
+/// How finely a card is cut: the nearest level folds it along its midrib and
+/// bends it, the further levels draw it flat.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CardGrid {
+    /// 3 × 3 vertices, eight triangles: midrib fold and an arched, drooping spine.
+    Fine,
+    /// 2 × 2 vertices, two triangles.
+    Flat,
+}
+
 /// Build an alpha-cutout foliage crown mesh from `boughs`, mapping every card
 /// cleanly onto `[0, 1]²` (`v = 0` at branch stem -> `v = 1` at outer drooping tip)
 /// so one whole botanical sprig/bough sits inside each card with zero border clipping.
@@ -404,20 +675,19 @@ fn build_foliage_mesh(
     boughs: &[BoughSpec],
     crown_center: DVec3,
     crown_extents: DVec3,
-    detailed_camber: bool,
-    size_scale: f64,
+    grid: CardGrid,
 ) -> TriangleMesh {
     let mut mesh = TriangleMesh::default();
     let mut ao_sky = Vec::new();
     let mut curv = Vec::new();
     let mut wind = Vec::new();
 
-    let u_grid: &[f64] = if detailed_camber {
-        &[0.0, 0.5, 1.0]
-    } else {
+    let u_grid: &[f64] = if grid == CardGrid::Flat {
         &[0.0, 1.0]
+    } else {
+        &[0.0, 0.5, 1.0]
     };
-    let v_grid: &[f64] = if detailed_camber {
+    let v_grid: &[f64] = if grid == CardGrid::Fine {
         &[0.0, 0.52, 1.0]
     } else {
         &[0.0, 1.0]
@@ -426,8 +696,8 @@ fn build_foliage_mesh(
     let rows = v_grid.len();
 
     for bough in boughs {
-        let len = bough.length * size_scale;
-        let half_w = bough.width * size_scale * 0.5;
+        let len = bough.length;
+        let half_w = bough.width * 0.5;
         let fwd = bough.forward.try_normalize().unwrap_or(DVec3::Z);
         let world_up = if fwd.y.abs() < 0.995 {
             DVec3::Y
@@ -479,6 +749,7 @@ fn build_foliage_mesh(
                     .clamp(0.26, 1.0);
                 let sky = (0.38 + 0.38 * crown_d.min(1.0) + 0.24 * height_t).clamp(0.32, 1.0);
 
+                let (ao, sky) = (ao * bough.shade, sky * bough.shade);
                 mesh.positions.push(v_pos);
                 mesh.normals.push(blended_n);
                 // Strictly `[0, 1]²` so `foliage:*` bakes map 1 complete sprig per card!
@@ -513,607 +784,1096 @@ fn build_foliage_mesh(
     mesh
 }
 
-/// Populate a billowing broadleaf sub-canopy cloudlet of radiating `broadleaf-sprig` fronds.
-fn populate_subcloud(
-    boughs: &mut Vec<BoughSpec>,
-    hub: DVec3,
-    cloud_radius: f64,
-    frond_count: u32,
-    bough_len: f64,
-    base_wind: f32,
-    seed: u64,
-) {
-    let golden_angle = PI * (3.0 - 5.0_f64.sqrt());
-    for k in 0..frond_count {
-        let u = (f64::from(k) + 0.5) / f64::from(frond_count.max(1));
-        // Radiate across upper dome and cascading perimeter (`y_dir` in `-0.22..+0.88`).
-        let y_dir = -0.22 + 1.08 * (1.0 - u);
-        let ring = (1.0 - (y_dir * 0.85).powi(2)).max(0.08).sqrt();
-        let ki = i64::from(k);
-        let theta = f64::from(k) * golden_angle + (hash3(ki, 3, 7, seed) - 0.5) * 0.45;
-        let dir = DVec3::new(ring * theta.cos(), y_dir, ring * theta.sin()).normalize();
-        let stem_offset = dir * (cloud_radius * (0.14 + 0.22 * hash3(ki, 11, 13, seed)));
-        let roll = (hash3(ki, 17, 19, seed) - 0.5) * 0.95;
-        let scale_jit = 0.86 + 0.28 * hash3(ki, 23, 29, seed);
+/// The shade of the nearest level's mass cards, which stand for the inside
+/// of the crown behind the leaf cards.
+const INNER_SHADE: f32 = 0.62;
+/// The shade of the far levels' mass cards, a little under a leaf card's so
+/// a crown of fewer, larger cards keeps its depth.
+const FAR_SHADE: f32 = 0.88;
 
-        boughs.push(BoughSpec {
-            stem: hub + stem_offset,
-            forward: dir,
-            roll,
-            length: bough_len * scale_jit,
-            width: bough_len * scale_jit * 0.92,
-            arch: 0.14,
-            droop: 0.18,
-            camber: 0.20,
-            subcloud_center: hub,
-            subcloud_radius: cloud_radius,
-            base_wind,
-        });
+/// What a species builder hands back: the skeleton, the cards of each level
+/// of detail, the crown and the collider.
+struct Grown {
+    skeleton: Skeleton,
+    /// The foliage cards at levels 0, 1 and 2.
+    cards: [Vec<BoughSpec>; 3],
+    crown: Crown,
+    collider: PropCollider,
+    /// The nearest level's card cut.
+    grid: CardGrid,
+}
+
+impl Grown {
+    /// Wrap one of the older builders, whose cards thin by their index:
+    /// level 1 keeps every second card 1.24 times larger, level 2 every
+    /// fourth 1.54 times larger.
+    fn legacy(
+        skeleton: Skeleton,
+        boughs: Vec<BoughSpec>,
+        (center, extents, collider): (DVec3, DVec3, PropCollider),
+    ) -> Self {
+        let thin = |every: usize, scale: f64| -> Vec<BoughSpec> {
+            boughs
+                .iter()
+                .step_by(every)
+                .map(|b| b.scaled(scale))
+                .collect()
+        };
+        let cards = [boughs.clone(), thin(2, 1.24), thin(4, 1.54)];
+        Self {
+            skeleton,
+            cards,
+            crown: Crown {
+                center,
+                radii: extents,
+            },
+            collider,
+            grid: CardGrid::Fine,
+        }
     }
 }
 
-/// Build a deciduous broadleaf tree (oak / beech) with crooked trunk fork,
-/// pipe-rule scaffold limbs, and distinct billowing sub-canopy cloudlets.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::too_many_lines,
-    reason = "single oak/beech branch skeleton and sub-cloud assembly pipeline"
-)]
-fn build_broadleaf(
-    spec: &TreeSpec,
-    wood: &mut WoodMeshBuilder,
-    boughs: &mut Vec<BoughSpec>,
-) -> (DVec3, DVec3, PropCollider) {
-    let fork_y = spec.height * 0.34;
-    let mut trunk_spine = Vec::with_capacity(7);
-    let mut fork_origin = DVec3::new(0.0, fork_y, 0.0);
-
-    // Sinuous main trunk up to the primary crown fork (`0.34 H`) so no straight
-    // pole pierces the middle of the crown.
-    for i in 0..=6 {
-        let t = f64::from(i) / 6.0;
-        let y = -0.08 + t * (fork_y + 0.08);
-        let sway_x =
-            fbm3(DVec3::new(y * 0.45, 1.3, 2.1), 2, spec.seed) * spec.trunk_radius * 1.45 * t;
-        let sway_z = fbm3(
-            DVec3::new(3.7, y * 0.45, 5.3),
-            2,
-            spec.seed.wrapping_add(17),
-        ) * spec.trunk_radius
-            * 1.45
-            * t;
-        let r = spec.trunk_radius * (1.28 - 0.48 * t.powf(0.65));
-        let pos = DVec3::new(sway_x, y, sway_z);
-        if i == 6 {
-            fork_origin = pos;
-        }
-        trunk_spine.push((pos, r, (t as f32) * 0.08, 0.62 - 0.16 * (t as f32)));
-    }
-    wood.push_limb(&trunk_spine, 11, true);
-
-    let golden_angle = PI * (3.0 - 5.0_f64.sqrt());
-    // 6 primary limbs: 4 spreading scaffold limbs + 2 steeper upper-crown leaders.
-    let limb_count = 6_u32;
-    let mut subclouds: Vec<(DVec3, f64, f32)> = Vec::with_capacity(20);
-
-    for l in 0..limb_count {
-        let li = i64::from(l);
-        let is_upper_leader = l >= 4;
-        let az = if is_upper_leader {
-            f64::from(l - 4) * PI + hash3(li, 2, 3, spec.seed) * 0.9
-        } else {
-            (f64::from(l) / 4.0) * TAU + (hash3(li, 1, 5, spec.seed) - 0.5) * 0.42
-        };
-
-        let start_p = if l < 2 {
-            // Lower lateral limbs branch slightly below the main crown fork.
-            trunk_spine[4].0 + DVec3::Y * (f64::from(l) * spec.height * 0.04)
-        } else {
-            fork_origin
-        };
-
-        let pitch_y = if is_upper_leader {
-            1.15 + 0.25 * hash3(li, 6, 7, spec.seed)
-        } else {
-            0.46 + 0.22 * hash3(li, 8, 9, spec.seed)
-        };
-        let out_dir = DVec3::new(az.cos(), pitch_y, az.sin()).normalize();
-        let limb_len = if is_upper_leader {
-            spec.height * 0.40
-        } else {
-            spec.crown_radius * (0.74 + 0.14 * hash3(li, 10, 11, spec.seed))
-        };
-        // Leonardo's pipe rule: `r_limb ≈ r_trunk * N^(-1/2.2)`
-        let base_r = spec.trunk_radius * if is_upper_leader { 0.48 } else { 0.42 };
-
-        let mut limb_spine = Vec::with_capacity(6);
-        for s in 0..=5 {
-            let st = f64::from(s) / 5.0;
-            let gnarl = DVec3::new(
-                fbm3(
-                    DVec3::new(st * 2.4, f64::from(l) * 3.1, 1.0),
-                    2,
-                    spec.seed.wrapping_add(31),
-                ),
-                fbm3(
-                    DVec3::new(1.0, st * 2.4, f64::from(l) * 3.1),
-                    2,
-                    spec.seed.wrapping_add(47),
-                ) * 0.7,
-                fbm3(
-                    DVec3::new(f64::from(l) * 3.1, 1.0, st * 2.4),
-                    2,
-                    spec.seed.wrapping_add(59),
-                ),
-            ) * (limb_len * 0.14 * st);
-            let phototropism = DVec3::Y * (st * st * limb_len * 0.16);
-            let p = start_p + out_dir * (limb_len * st) + gnarl + phototropism;
-            let r = (base_r * (1.0 - 0.68 * st)).max(0.03);
-            limb_spine.push((p, r, (0.10 + 0.30 * st as f32), 0.44));
-        }
-        wood.push_limb(&limb_spine, 8, false);
-
-        // Secondary forks at mid-limb (`s = 3`) and limb tip (`s = 5`).
-        for &(joint_idx, sec_scale, spread) in &[(3_usize, 0.58_f64, 0.72_f64), (5, 0.48, 0.58)] {
-            let joint_p = limb_spine[joint_idx].0;
-            let joint_r = limb_spine[joint_idx].1;
-            for side in [-1.0_f64, 1.0_f64] {
-                let sec_az = az
-                    + side * spread
-                    + (hash3(
-                        li,
-                        joint_idx as i64,
-                        if side > 0.0 { 1 } else { 2 },
-                        spec.seed,
-                    ) - 0.5)
-                        * 0.25;
-                let sec_pitch = if is_upper_leader {
-                    0.75 + 0.25 * hash3(li, joint_idx as i64, 9, spec.seed)
-                } else {
-                    0.34 + 0.28 * hash3(li, joint_idx as i64, 10, spec.seed)
-                };
-                let sec_dir = DVec3::new(sec_az.cos(), sec_pitch, sec_az.sin()).normalize();
-                let sec_len = limb_len * sec_scale;
-                let mid_sec = joint_p + sec_dir * (sec_len * 0.52) + DVec3::Y * (sec_len * 0.10);
-                let tip_sec = joint_p + sec_dir * sec_len + DVec3::Y * (sec_len * 0.14);
-
-                wood.push_limb(
-                    &[
-                        (joint_p, joint_r * 0.72, 0.26, 0.40),
-                        (mid_sec, joint_r * 0.46, 0.42, 0.46),
-                        (tip_sec, (joint_r * 0.22).max(0.018), 0.58, 0.54),
-                    ],
-                    5,
-                    false,
-                );
-
-                let cloud_r =
-                    spec.crown_radius * (0.26 + 0.06 * hash3(li, joint_idx as i64, 15, spec.seed));
-                subclouds.push((tip_sec, cloud_r, 0.56));
-            }
-        }
+impl BoughSpec {
+    /// The same card `scale` times larger, grown from its stem.
+    fn scaled(mut self, scale: f64) -> Self {
+        self.length *= scale;
+        self.width *= scale;
+        self
     }
 
-    // Add 5 interior & high crown-dome sub-clouds so the upper silhouette rounds
-    // organically without sparse holes while preserving natural branch visibility below.
-    for top_k in 0..5_u32 {
-        let ang = f64::from(top_k) * golden_angle + 0.6;
-        let r_off = spec.crown_radius * (0.14 + 0.11 * f64::from(top_k % 3));
-        let y_frac = 0.64 + 0.055 * f64::from(top_k);
-        let pos = DVec3::new(ang.cos() * r_off, spec.height * y_frac, ang.sin() * r_off);
-        subclouds.push((pos, spec.crown_radius * 0.30, 0.62));
+    /// The roll that turns a card along `forward` to face `facing` as nearly
+    /// as it can.
+    fn roll_toward(forward: DVec3, facing: DVec3) -> f64 {
+        let fwd = forward.try_normalize().unwrap_or(DVec3::Z);
+        let world_up = if fwd.y.abs() < 0.995 {
+            DVec3::Y
+        } else {
+            DVec3::X
+        };
+        let right0 = fwd.cross(world_up).normalize();
+        let up0 = right0.cross(fwd).normalize();
+        (-facing.dot(right0)).atan2(facing.dot(up0))
     }
-
-    let fronds_per_cloud = (spec.foliage_clusters / (subclouds.len() as u32).max(1)).clamp(8, 16);
-    let bough_len = (spec.crown_radius * 0.36).clamp(0.95, 1.65);
-    for (idx, &(hub, cloud_r, wind_w)) in subclouds.iter().enumerate() {
-        populate_subcloud(
-            boughs,
-            hub,
-            cloud_r,
-            fronds_per_cloud,
-            bough_len,
-            wind_w,
-            spec.seed.wrapping_add((idx as u64 + 1) * 173),
-        );
-    }
-
-    let c_center = DVec3::new(0.0, spec.height * 0.64, 0.0);
-    let c_ext = DVec3::new(spec.crown_radius, spec.height * 0.36, spec.crown_radius);
-    let collider = PropCollider::Cylinder {
-        base: DVec3::ZERO,
-        height: spec.height * 0.50,
-        radius: spec.trunk_radius * 1.05,
-    };
-    (c_center, c_ext, collider)
 }
 
-/// Build an alpine conifer (pine / spruce) with bare lower bark, weathered branch
-/// stubs, 16 dense drooping branch whorls, and a crisp pointed apical spire.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::too_many_lines,
-    reason = "single conifer central leader, 16-whorl branch/bough and spire assembly pipeline"
-)]
-fn build_pine(
-    spec: &TreeSpec,
-    wood: &mut WoodMeshBuilder,
-    boughs: &mut Vec<BoughSpec>,
-) -> (DVec3, DVec3, PropCollider) {
-    // Gently organic tapering central leader from `-0.08 m` all the way to `0.99 H`.
-    let mut trunk_spine = Vec::with_capacity(10);
-    let trunk_at_y = |t: f64| -> DVec3 {
-        let y = -0.08 + t * (spec.height * 1.07 - 0.08).min(spec.height * 1.00);
-        let sway_x =
-            fbm3(DVec3::new(y * 0.25, 4.1, 1.7), 2, spec.seed) * spec.trunk_radius * 0.65 * t;
-        let sway_z = fbm3(
-            DVec3::new(2.3, y * 0.25, 6.1),
-            2,
-            spec.seed.wrapping_add(23),
-        ) * spec.trunk_radius
-            * 0.65
-            * t;
-        DVec3::new(sway_x, y, sway_z)
-    };
+/// A deterministic draw in `[0, 1)` for `key` and `salt`.
+fn rnd(key: u64, salt: i64) -> f64 {
+    hash3(salt, 0x2d, 0x51, key)
+}
 
-    for i in 0..=9 {
-        let t = f64::from(i) / 9.0;
-        let p = trunk_at_y(t);
-        let r = (spec.trunk_radius * (1.20 - 1.14 * t.powf(0.82))).max(0.016);
-        let wind = (t * t) as f32 * 0.48;
-        trunk_spine.push((p, r, wind, 0.46));
+/// A child key from a parent key and an index.
+fn child_key(key: u64, index: u64) -> u64 {
+    key.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(index.wrapping_add(1).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+        .rotate_left(23)
+}
+
+/// Two unit vectors perpendicular to `d` and to each other; the first is level.
+fn basis(d: DVec3) -> (DVec3, DVec3) {
+    let a = d.cross(DVec3::Y).try_normalize().unwrap_or(DVec3::X);
+    let b = a.cross(d).normalize();
+    (a, b)
+}
+
+/// A uniformly random unit vector.
+fn random_unit(key: u64, salt: i64) -> DVec3 {
+    let z = rnd(key, salt) * 2.0 - 1.0;
+    let phi = rnd(key, salt + 1) * TAU;
+    let r = (1.0 - z * z).max(0.0).sqrt();
+    DVec3::new(r * phi.cos(), z, r * phi.sin())
+}
+
+/// The point, radius and direction a fraction `s` of the way along `spine` by arc length.
+fn spine_at(spine: &[(DVec3, f64, f32)], s: f64) -> (DVec3, f64, DVec3) {
+    let total: f64 = spine.windows(2).map(|w| w[0].0.distance(w[1].0)).sum();
+    let mut want = s.clamp(0.0, 1.0) * total;
+    for w in spine.windows(2) {
+        let seg = w[0].0.distance(w[1].0);
+        if want <= seg || std::ptr::eq(w, spine.windows(2).last().unwrap_or(w)) {
+            let f = if seg > 1e-9 {
+                (want / seg).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let d = (w[1].0 - w[0].0).try_normalize().unwrap_or(DVec3::Y);
+            return (w[0].0.lerp(w[1].0, f), w[0].1 + (w[1].1 - w[0].1) * f, d);
+        }
+        want -= seg;
     }
-    wood.push_limb(&trunk_spine, 9, true);
+    let last = spine.last().map_or((DVec3::ZERO, 0.01, 0.0), |l| *l);
+    (last.0, last.1, DVec3::Y)
+}
 
-    // 3 short weathered dead branch stubs on the bare lower trunk (`0.11..0.17 H`).
-    for stub in 0..3_u32 {
-        let st_t = 0.11 + 0.025 * f64::from(stub);
-        let origin = trunk_at_y(st_t);
-        let az = f64::from(stub) * 2.2 + hash3(i64::from(stub), 1, 9, spec.seed);
-        let stub_tip =
-            origin + DVec3::new(az.cos(), -0.22, az.sin()).normalize() * (spec.crown_radius * 0.16);
-        wood.push_limb(
-            &[
-                (origin, spec.trunk_radius * 0.14, 0.05, 0.42),
-                (stub_tip, spec.trunk_radius * 0.05, 0.08, 0.52),
-            ],
-            5,
-            false,
-        );
+/// How a branching species grows: its trunk, the scaffold limbs on it, the
+/// branches on those and the twigs carrying the leaf clusters.
+#[derive(Clone, Copy)]
+struct Habit {
+    /// Crown envelope bottom and top, as fractions of the height.
+    crown: [f64; 2],
+    /// Where each stem stops, as a fraction of the height.
+    trunk_top: f64,
+    /// Trunk radius at its top as a fraction of the basal radius.
+    trunk_taper: f64,
+    /// Lean of each stem from vertical in radians (a birch clump leans apart).
+    stem_lean: f64,
+    /// Sinuous sway of the trunk, in basal radii.
+    trunk_sway: f64,
+    /// Corkscrew radius of the trunk, in basal radii (olive).
+    trunk_twist: f64,
+    /// Surface roots, and how far the root collar swells above the taper.
+    roots: u32,
+    flare: f64,
+    /// Scaffold limbs per stem, the stretch of the trunk they leave from (as
+    /// fractions of its length) and their angle from vertical at the bottom
+    /// and the top of that stretch.
+    scaffolds: u32,
+    scaffold_zone: [f64; 2],
+    scaffold_angle: [f64; 2],
+    /// Scaffold radius as a fraction of the trunk's where it leaves.
+    scaffold_radius: f64,
+    /// How far a scaffold runs toward the crown envelope.
+    reach: f64,
+    /// Branches per scaffold and their angle from it in radians.
+    branches: u32,
+    branch_angle: f64,
+    /// Twigs per branch, their angle from it and their length range in metres.
+    twigs: u32,
+    twig_angle: f64,
+    twig_length: [f64; 2],
+    /// Bend per metre toward the sky (positive) or the ground (negative), for
+    /// scaffolds, branches and twigs.
+    tropism: [f64; 3],
+    /// Crookedness of each limb.
+    gnarl: f64,
+    /// Leaf card length in metres. The sprig's leaves are about a quarter of it.
+    card: f64,
+    /// Radius of one leaf cluster in metres.
+    cluster: f64,
+    /// How far a cluster's cards hang toward the ground (weeping birch).
+    weep: f64,
+    /// Mass cards: one large card for every `mass_every[lod]`-th leaf
+    /// cluster, `mass[lod]` metres long, at levels 0, 1 and 2. They give the
+    /// crown its body where the leaf cards are too small to survive the
+    /// alpha cut-off, which is from about 60 m for a 0.3-0.5 m card.
+    mass: [f64; 3],
+    mass_every: [usize; 3],
+    /// How far into the crown the nearest level's mass cards sit, in metres,
+    /// so up close they read as the shaded inside of the crown.
+    mass_inset: f64,
+}
+
+/// The growth habit of each branching kind. Leaf sizes: the sprig's leaves
+/// are 0.24 of its card, so an oak card of 0.48 m carries 11.5 cm leaves and
+/// an olive, shrub or birch card of 0.30 m carries 7 cm leaves.
+#[expect(clippy::too_many_lines, reason = "one table of four habits")]
+fn habit(kind: TreeKind) -> Habit {
+    match kind {
+        TreeKind::Birch => Habit {
+            crown: [0.30, 1.0],
+            trunk_top: 0.94,
+            trunk_taper: 0.10,
+            stem_lean: 0.13,
+            trunk_sway: 0.9,
+            trunk_twist: 0.0,
+            roots: 4,
+            flare: 0.35,
+            scaffolds: 11,
+            scaffold_zone: [0.34, 0.96],
+            scaffold_angle: [1.05, 0.55],
+            scaffold_radius: 0.42,
+            reach: 0.80,
+            branches: 3,
+            branch_angle: 0.62,
+            twigs: 2,
+            twig_angle: 0.55,
+            twig_length: [0.45, 0.85],
+            tropism: [0.10, -0.35, -1.30],
+            gnarl: 0.18,
+            card: 0.30,
+            cluster: 0.30,
+            weep: 0.55,
+            mass: [0.95, 1.15, 1.6],
+            mass_every: [4, 2, 5],
+            mass_inset: 0.40,
+        },
+        TreeKind::Olive => Habit {
+            crown: [0.30, 1.0],
+            trunk_top: 0.27,
+            trunk_taper: 0.78,
+            stem_lean: 0.10,
+            trunk_sway: 0.6,
+            trunk_twist: 0.55,
+            roots: 5,
+            flare: 0.55,
+            scaffolds: 4,
+            scaffold_zone: [0.78, 1.0],
+            scaffold_angle: [1.22, 0.92],
+            scaffold_radius: 0.55,
+            reach: 0.92,
+            branches: 6,
+            branch_angle: 0.85,
+            twigs: 5,
+            twig_angle: 0.75,
+            twig_length: [0.40, 0.80],
+            tropism: [0.05, -0.05, -0.10],
+            gnarl: 0.42,
+            card: 0.30,
+            cluster: 0.30,
+            weep: 0.10,
+            mass: [0.95, 1.15, 1.6],
+            mass_every: [2, 2, 4],
+            mass_inset: 0.45,
+        },
+        TreeKind::Shrub => Habit {
+            crown: [0.08, 1.0],
+            trunk_top: 0.04,
+            trunk_taper: 0.9,
+            stem_lean: 0.0,
+            trunk_sway: 0.0,
+            trunk_twist: 0.0,
+            roots: 0,
+            flare: 0.0,
+            scaffolds: 6,
+            scaffold_zone: [0.0, 1.0],
+            scaffold_angle: [0.75, 0.25],
+            scaffold_radius: 0.85,
+            reach: 0.80,
+            branches: 3,
+            branch_angle: 0.70,
+            twigs: 2,
+            twig_angle: 0.65,
+            twig_length: [0.22, 0.42],
+            tropism: [0.15, 0.0, -0.15],
+            gnarl: 0.30,
+            card: 0.30,
+            cluster: 0.20,
+            weep: 0.05,
+            mass: [0.62, 0.7, 0.95],
+            mass_every: [2, 1, 3],
+            mass_inset: 0.15,
+        },
+        _ => Habit {
+            crown: [0.30, 1.0],
+            trunk_top: 0.34,
+            trunk_taper: 0.74,
+            stem_lean: 0.06,
+            trunk_sway: 1.1,
+            trunk_twist: 0.0,
+            roots: 5,
+            flare: 0.42,
+            scaffolds: 6,
+            scaffold_zone: [0.70, 1.0],
+            scaffold_angle: [1.05, 0.45],
+            scaffold_radius: 0.50,
+            reach: 0.90,
+            branches: 5,
+            branch_angle: 0.80,
+            twigs: 5,
+            twig_angle: 0.80,
+            twig_length: [0.45, 0.95],
+            tropism: [0.06, -0.06, 0.10],
+            gnarl: 0.30,
+            card: 0.48,
+            cluster: 0.45,
+            weep: 0.0,
+            mass: [1.2, 1.25, 1.75],
+            mass_every: [3, 2, 4],
+            mass_inset: 0.60,
+        },
+    }
+}
+
+/// A clump of leaf cards at a twig.
+#[derive(Clone, Copy)]
+struct Cluster {
+    center: DVec3,
+    axis: DVec3,
+    wind: f32,
+    key: u64,
+}
+
+/// Grows a branching species into limbs and leaf clusters.
+struct Grower<'a> {
+    spec: &'a TreeSpec,
+    habit: Habit,
+    crown: Crown,
+    skeleton: Skeleton,
+    clusters: Vec<Cluster>,
+}
+
+impl Grower<'_> {
+    /// Bend a limb from `start` along `dir` for `len` metres, tapering from
+    /// `r0` to `r_tip`, crooked by its key and bent by its tropism.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss,
+        clippy::many_single_char_names,
+        reason = "a small ring count and f32 wind weights"
+    )]
+    fn bend(
+        &self,
+        start: DVec3,
+        dir: DVec3,
+        len: f64,
+        (r0, r_tip): (f64, f64),
+        level: u8,
+        key: u64,
+    ) -> Vec<(DVec3, f64, f32)> {
+        let seg_len = match level {
+            1 => 0.60,
+            2 => 0.50,
+            _ => 0.35,
+        };
+        let max_rings = match level {
+            1 => 7.0,
+            2 => 4.0,
+            _ => 2.0,
+        };
+        let rings = (len / seg_len).round().clamp(2.0, max_rings) as usize;
+        let step = len / rings as f64;
+        let tropism = self.habit.tropism[usize::from(level.clamp(1, 3) - 1)];
+        let base_wind = [0.0_f32, 0.12, 0.30, 0.50][usize::from(level.min(3))];
+        let mut out = Vec::with_capacity(rings + 1);
+        let mut p = start;
+        let mut d = dir.try_normalize().unwrap_or(DVec3::Y);
+        for i in 0..=rings {
+            let t = i as f64 / rings as f64;
+            let r = r0 + (r_tip - r0) * t.powf(0.85);
+            out.push((p, r, base_wind + 0.22 * t as f32));
+            let n = DVec3::new(
+                fbm3(DVec3::new(t * 1.9, 0.3, 0.7), 2, key),
+                fbm3(DVec3::new(0.9, t * 1.9, 0.2), 2, key ^ 0x5bd1),
+                fbm3(DVec3::new(0.4, 0.8, t * 1.9), 2, key ^ 0x9e37),
+            );
+            d = (d + n * self.habit.gnarl + DVec3::Y * (tropism * step))
+                .try_normalize()
+                .unwrap_or(d);
+            p += d * step;
+        }
+        out
     }
 
-    // 16 dense horizontal whorls from `0.16 H` up to `0.95 H`, with inner trunk-collar
-    // boughs AND outer draping fans on every whorl so the central leader is lushly
-    // clothed in evergreen needles all the way up into the pointed apical spire!
-    let tiers = 16_u32;
-    for tier in 0..tiers {
-        let tf = f64::from(tier) / f64::from(tiers - 1);
-        let h_frac = 0.16 + 0.79 * tf;
-        let whorl_origin = trunk_at_y(h_frac);
+    /// A child direction `angle` radians off `d`, at azimuth `phi` round it,
+    /// turned back up when it would dive.
+    fn off_axis(d: DVec3, angle: f64, phi: f64) -> DVec3 {
+        let (a, b) = basis(d);
+        let mut perp = a * phi.cos() + b * phi.sin();
+        let mut child = d * angle.cos() + perp * angle.sin();
+        if child.y < d.y - 0.45 {
+            perp = a * phi.cos() - b * phi.sin();
+            child = d * angle.cos() + perp * angle.sin();
+        }
+        child.normalize()
+    }
 
-        // Full alpine spruce/fir silhouette tapering smoothly into the summit spire.
-        let fullness = 0.92 + 0.18 * (tf * PI * 0.78).sin();
-        let whorl_r = spec.crown_radius * (1.0 - 0.86 * tf.powf(1.06)) * fullness;
-        let branches_in_whorl = if tf < 0.60 { 6_u32 } else { 5_u32 };
+    fn grow(&mut self) {
+        let stems = match self.spec.kind {
+            TreeKind::Birch if rnd(self.spec.seed, 3) > 0.45 => 2,
+            TreeKind::Birch => 3,
+            _ => 1,
+        };
+        for s in 0..stems {
+            self.stem(s, stems);
+        }
+    }
 
-        for b in 0..branches_in_whorl {
-            let bi = i64::from(b);
-            let ti = i64::from(tier);
-            let az = f64::from(tier) * 0.93
-                + (f64::from(b) / f64::from(branches_in_whorl)) * TAU
-                + (hash3(ti, bi, 5, spec.seed) - 0.5) * 0.22;
-            let len_jit = 0.90 + 0.20 * hash3(ti, bi, 6, spec.seed);
-            let b_len = whorl_r * len_jit;
+    /// One trunk with its roots and scaffold limbs.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::many_single_char_names,
+        clippy::too_many_lines,
+        reason = "one trunk, root and scaffold pass"
+    )]
+    fn stem(&mut self, s: u32, stems: u32) {
+        let spec = self.spec;
+        let h = self.habit;
+        let key = child_key(spec.seed, 1000 + u64::from(s));
+        let fs = f64::from(s);
+        let r0 = spec.trunk_radius * (1.0 - 0.16 * fs);
+        let top = (spec.height * h.trunk_top * (1.0 - 0.10 * fs)).max(0.06);
+        let az = fs / f64::from(stems) * TAU + (rnd(key, 1) - 0.5) * 0.7;
+        let lean_dir = DVec3::new(az.cos(), 0.0, az.sin());
+        let lean = if stems > 1 {
+            h.stem_lean * (0.8 + 0.4 * rnd(key, 2))
+        } else {
+            h.stem_lean * rnd(key, 2)
+        };
+        let base = if stems > 1 {
+            lean_dir * (r0 * 0.9)
+        } else {
+            DVec3::ZERO
+        };
+        let twist_phase = rnd(key, 4) * TAU;
 
-            let mid_pitch = -0.24 * (1.0 - tf) + 0.26 * tf;
-            let tip_pitch = -0.10 * (1.0 - tf) + 0.44 * tf;
-            let horiz = DVec3::new(az.cos(), 0.0, az.sin());
-            let p_mid = whorl_origin + (horiz + DVec3::Y * mid_pitch).normalize() * (b_len * 0.55);
-            let p_tip = whorl_origin + (horiz + DVec3::Y * tip_pitch).normalize() * b_len;
+        // Rings close together at the collar, where the flare and the
+        // buttresses change fastest, then about every 0.6 m.
+        let mut ys: Vec<f64> = [-0.12, 0.0, 0.10, 0.24, 0.42, 0.70]
+            .into_iter()
+            .filter(|&y| y < top * 0.9)
+            .collect();
+        let step = (top / 10.0).clamp(0.35, 0.8);
+        let mut y = ys.last().copied().unwrap_or(0.0) + step;
+        while y < top - step * 0.4 {
+            ys.push(y);
+            y += step;
+        }
+        ys.push(top);
+        let trunk: Vec<(DVec3, f64, f32)> = ys
+            .iter()
+            .map(|&y| {
+                let t = (y / top).clamp(0.0, 1.0);
+                let sway = DVec3::new(
+                    fbm3(DVec3::new(y * 0.32, 1.3, 2.1), 2, key),
+                    0.0,
+                    fbm3(DVec3::new(3.7, y * 0.32, 5.3), 2, key ^ 0x17),
+                ) * (r0 * h.trunk_sway * t);
+                let twist_a = twist_phase + t * 1.6;
+                let twist = DVec3::new(twist_a.cos(), 0.0, twist_a.sin())
+                    * (r0 * h.trunk_twist * (t * PI).sin());
+                // Leaning stems curve back toward upright as they climb.
+                let lean_off = lean_dir * (lean.tan() * y.max(0.0) * (1.0 - 0.3 * t));
+                let r = r0
+                    * (1.0 - (1.0 - h.trunk_taper) * t.powf(0.9))
+                    * (1.0 + h.flare * (-(y.max(0.0)) / (1.3 * r0)).exp());
+                let wind = (t * t) as f32 * if h.trunk_top > 0.8 { 0.35 } else { 0.08 };
+                (base + sway + twist + lean_off + DVec3::Y * y, r, wind)
+            })
+            .collect();
+        let crown = self.crown;
+        let idx = self.skeleton.push_grown(&trunk, 0, &crown);
 
-            let br = (spec.trunk_radius * 0.22 * (1.0 - 0.78 * tf)).max(0.012);
-            if tier < 11 {
-                wood.push_limb(
-                    &[
-                        (whorl_origin, br, (tf as f32) * 0.26, 0.32),
-                        (p_mid, br * 0.56, 0.34 + (tf as f32) * 0.28, 0.40),
-                        (p_tip, br * 0.22, 0.48 + (tf as f32) * 0.34, 0.54),
-                    ],
-                    5,
-                    false,
-                );
-            }
+        // Surface roots: they leave the collar, run out low and dive, and the
+        // trunk's lobes swell over each so the buttress meets the root.
+        let roots = if s == 0 { h.roots } else { h.roots / 2 };
+        let mut root_dirs = Vec::new();
+        for k in 0..roots {
+            let rk = child_key(key, 50 + u64::from(k));
+            let raz = f64::from(k) / f64::from(roots) * TAU + (rnd(rk, 1) - 0.5) * 0.8;
+            let dir = DVec3::new(raz.cos(), 0.0, raz.sin());
+            root_dirs.push(dir);
+            let reach = r0 * (3.0 + 1.6 * rnd(rk, 2));
+            let rr = r0 * (0.36 + 0.10 * rnd(rk, 3));
+            let spine = [
+                (base + dir * (r0 * 0.35) + DVec3::Y * (r0 * 1.1), rr, 0.0),
+                (
+                    base + dir * (r0 * 1.15) + DVec3::Y * (r0 * 0.38),
+                    rr * 0.82,
+                    0.0,
+                ),
+                (
+                    base + dir * (reach * 0.55) + DVec3::Y * (r0 * 0.05),
+                    rr * 0.48,
+                    0.0,
+                ),
+                (base + dir * reach + DVec3::Y * (-0.10), rr * 0.20, 0.0),
+            ];
+            let root = self.skeleton.push_grown(&spine, 0, &crown);
+            self.skeleton.limbs[root].root = true;
+        }
+        if let Some(limb) = self.skeleton.limbs.get_mut(idx) {
+            limb.buttress = root_dirs;
+            limb.buttress_height = r0 * 1.8;
+        }
 
-            let bough_len = (0.48 + 0.44 * b_len).clamp(0.46, 1.48);
-            let bough_w = bough_len * 0.94;
-            let side_perp = DVec3::new(-az.sin(), 0.0, az.cos());
-            let out_flat = (horiz + DVec3::Y * (tip_pitch - 0.10)).normalize();
+        let az0 = rnd(key, 5) * TAU;
+        let n = h.scaffolds;
+        let fork = h.scaffold_zone[1] - h.scaffold_zone[0] < 0.4;
+        for k in 0..n {
+            let kk = child_key(key, 100 + u64::from(k));
+            let rel =
+                ((f64::from(k) + 0.5 + (rnd(kk, 1) - 0.5) * 0.7) / f64::from(n)).clamp(0.0, 1.0);
+            let s_along = h.scaffold_zone[0] + (h.scaffold_zone[1] - h.scaffold_zone[0]) * rel;
+            let (origin, r_here, _) = spine_at(&trunk, s_along);
+            let az = if fork {
+                az0 + f64::from(k) / f64::from(n) * TAU + (rnd(kk, 2) - 0.5) * 0.9
+            } else {
+                az0 + f64::from(k) * 2.399_963 + (rnd(kk, 2) - 0.5) * 0.6
+            };
+            let pitch = h.scaffold_angle[0]
+                + (h.scaffold_angle[1] - h.scaffold_angle[0]) * rel
+                + (rnd(kk, 3) - 0.5) * 0.3;
+            let dir = DVec3::new(pitch.sin() * az.cos(), pitch.cos(), pitch.sin() * az.sin());
+            let env = self.crown.reach(origin, dir);
+            let length = (env * h.reach * (0.78 + 0.34 * rnd(kk, 4))).max(spec.crown_radius * 0.3);
+            let r_s = (r_here * h.scaffold_radius).max(0.018);
+            self.scaffold(origin, dir, length, r_s, kk);
+        }
+    }
 
-            // 1. Inner trunk-collar bough starting right at the leader (`6%` out) so no bare
-            // vertical pole shows through the upper/mid canopy!
-            let inner_stem = whorl_origin.lerp(p_mid, 0.12);
-            boughs.push(BoughSpec {
-                stem: inner_stem,
-                forward: (horiz + DVec3::Y * (mid_pitch - 0.06)).normalize(),
-                roll: (hash3(ti, bi, 13, spec.seed) - 0.5) * 0.32,
-                length: (bough_len * 0.86).min(b_len * 0.95 + 0.28),
-                width: bough_w * 0.88,
-                arch: 0.08,
-                droop: 0.18 * (1.0 - 0.5 * tf),
-                camber: 0.20,
-                subcloud_center: whorl_origin + DVec3::Y * 0.22,
-                subcloud_radius: b_len.max(0.45),
-                base_wind: 0.24 + (tf as f32) * 0.34,
+    fn scaffold(&mut self, origin: DVec3, dir: DVec3, len: f64, r_s: f64, key: u64) {
+        let h = self.habit;
+        let r_tip = (r_s * 0.22).max(0.010);
+        let spine = self.bend(origin, dir, len, (r_s, r_tip), 1, key);
+        let crown = self.crown;
+        self.skeleton.push_grown(&spine, 1, &crown);
+        for j in 0..h.branches {
+            let kj = child_key(key, u64::from(j));
+            let s_along = 0.22
+                + 0.74 * (f64::from(j) + 0.5 + (rnd(kj, 1) - 0.5) * 0.6) / f64::from(h.branches);
+            let (p, r_here, d) = spine_at(&spine, s_along);
+            let phi = f64::from(j) * 2.399_963 + rnd(kj, 2) * 0.8;
+            let angle = h.branch_angle * (0.8 + 0.4 * rnd(kj, 3));
+            let cdir = Self::off_axis(d, angle, phi);
+            let remaining = len * (1.0 - s_along);
+            let want = (remaining * 0.8 + 0.4) * (0.75 + 0.45 * rnd(kj, 4));
+            let env = self.crown.reach(p, cdir);
+            let blen = want.min(env + 0.2).max(0.35);
+            let rb = (r_here * 0.62).max(0.012);
+            self.branch(p, cdir, blen, rb, kj);
+        }
+        if let Some(&(tip, _, _)) = spine.last() {
+            let d = dir;
+            self.clusters.push(Cluster {
+                center: tip,
+                axis: d,
+                wind: 0.5,
+                key: child_key(key, 99),
             });
+        }
+    }
 
-            // 2. Outer cascading bough fan extending past the wooden branch tip (`44%` -> tip+).
-            if tf < 0.86 {
-                let term_stem = whorl_origin.lerp(p_mid, 0.82);
-                boughs.push(BoughSpec {
-                    stem: term_stem,
-                    forward: out_flat,
-                    roll: (hash3(ti, bi, 11, spec.seed) - 0.5) * 0.28,
-                    length: bough_len,
-                    width: bough_w,
-                    arch: 0.07,
-                    droop: 0.24 * (1.0 - 0.45 * tf),
-                    camber: 0.18,
-                    subcloud_center: p_mid + DVec3::Y * 0.18,
-                    subcloud_radius: b_len.max(0.40),
-                    base_wind: 0.40 + (tf as f32) * 0.38,
+    fn branch(&mut self, origin: DVec3, dir: DVec3, len: f64, rb: f64, key: u64) {
+        let h = self.habit;
+        let spine = self.bend(origin, dir, len, (rb, (rb * 0.4).max(0.008)), 2, key);
+        let crown = self.crown;
+        self.skeleton.push_grown(&spine, 2, &crown);
+        for j in 0..h.twigs {
+            let kj = child_key(key, u64::from(j));
+            let s_along =
+                0.25 + 0.72 * (f64::from(j) + 0.5 + (rnd(kj, 1) - 0.5) * 0.5) / f64::from(h.twigs);
+            let (p, r_here, d) = spine_at(&spine, s_along);
+            let phi = f64::from(j) * 2.399_963 + 1.1 + rnd(kj, 2) * 0.7;
+            let cdir = Self::off_axis(d, h.twig_angle * (0.8 + 0.4 * rnd(kj, 3)), phi);
+            let want = h.twig_length[0] + (h.twig_length[1] - h.twig_length[0]) * rnd(kj, 4);
+            let env = self.crown.reach(p, cdir);
+            let tlen = want.min(env + 0.25).max(0.15);
+            let rt = (r_here * 0.65).clamp(0.006, 0.018);
+            let twig = self.bend(p, cdir, tlen, (rt, 0.004), 3, kj);
+            self.skeleton.push_grown(&twig, 3, &crown);
+            for (c, s_c) in [0.35_f64, 0.7, 1.0].into_iter().enumerate() {
+                let (cp, _, cd) = spine_at(&twig, s_c);
+                self.clusters.push(Cluster {
+                    center: cp + cd * (h.cluster * 0.3),
+                    axis: cd,
+                    wind: 0.55,
+                    key: child_key(kj, 10 + c as u64),
                 });
             }
-
-            // 3. Lateral left & right draping bough fans (`±36°`) up to `tf = 0.92`.
-            if tf < 0.92 {
-                for side in [-1.0_f64, 1.0_f64] {
-                    let lat_stem = whorl_origin.lerp(p_mid, 0.40);
-                    let lat_fwd =
-                        (horiz * 0.76 + side_perp * (side * 0.60) + DVec3::Y * (mid_pitch - 0.14))
-                            .normalize();
-                    boughs.push(BoughSpec {
-                        stem: lat_stem,
-                        forward: lat_fwd,
-                        roll: side * 0.24,
-                        length: bough_len * 0.86,
-                        width: bough_w * 0.88,
-                        arch: 0.07,
-                        droop: 0.22 * (1.0 - 0.4 * tf),
-                        camber: 0.16,
-                        subcloud_center: p_mid + DVec3::Y * 0.15,
-                        subcloud_radius: b_len.max(0.40),
-                        base_wind: 0.32 + (tf as f32) * 0.34,
-                    });
-                }
-            }
+        }
+        for (c, s_c) in [0.6_f64, 1.0].into_iter().enumerate() {
+            let (p, _, d) = spine_at(&spine, s_c);
+            self.clusters.push(Cluster {
+                center: p + d * (h.cluster * 0.3),
+                axis: d,
+                wind: 0.5,
+                key: child_key(key, 77 + c as u64),
+            });
         }
     }
 
-    // Two-stage overlapping conical apical spire (`0.91..1.03 H`) for a lush pointed summit!
+    /// The mass cards of level `lod`: one large card on every
+    /// `mass_every[lod]`-th cluster, lying across the crown's outward
+    /// direction so a crown seen from any side is covered. The nearest level
+    /// sinks them `mass_inset` into the crown.
+    fn mass_cards(&self, lod: usize) -> Vec<BoughSpec> {
+        let h = self.habit;
+        let inset = if lod == 0 { h.mass_inset } else { 0.0 };
+        self.clusters
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| i % h.mass_every[lod].max(1) == 0)
+            .map(|(_, cl)| {
+                let k = child_key(cl.key, 0x3a55);
+                let out = ((cl.center - self.crown.center) / self.crown.radii)
+                    .try_normalize()
+                    .unwrap_or(DVec3::Y);
+                // Along the crown's surface: the twig's direction with the
+                // outward part taken off, turned a little round `out`, and
+                // hanging as the species weeps.
+                let along = cl.axis - out * cl.axis.dot(out);
+                let along = along.try_normalize().unwrap_or_else(|| basis(out).0);
+                let turn = (rnd(k, 1) - 0.5) * 1.8;
+                let fwd = (along * turn.cos() + out.cross(along) * turn.sin()
+                    - DVec3::Y * (0.15 + 0.5 * h.weep))
+                    .try_normalize()
+                    .unwrap_or(along);
+                let facing = (out * 0.85 + random_unit(k, 2) * 0.45 + DVec3::Y * 0.15)
+                    .try_normalize()
+                    .unwrap_or(out);
+                let len = h.mass[lod] * (0.85 + 0.3 * rnd(k, 4));
+                let center = cl.center - out * inset;
+                BoughSpec {
+                    stem: center - fwd * (len * 0.5),
+                    forward: fwd,
+                    roll: BoughSpec::roll_toward(fwd, facing),
+                    length: len,
+                    width: len * 0.9,
+                    arch: 0.06,
+                    droop: 0.10 + 0.2 * h.weep,
+                    camber: 0.18,
+                    subcloud_center: center - out * (h.cluster * 0.6),
+                    subcloud_radius: h.cluster * 2.4,
+                    base_wind: 0.42,
+                    shade: if lod == 0 { INNER_SHADE } else { FAR_SHADE },
+                }
+            })
+            .collect()
+    }
+
+    /// Hang the leaf cards on every cluster.
+    fn leaves(&self, cards_per_cluster: u32) -> Vec<BoughSpec> {
+        let h = self.habit;
+        let mut boughs = Vec::with_capacity(self.clusters.len() * cards_per_cluster as usize);
+        for cl in &self.clusters {
+            let out = ((cl.center - self.crown.center) / self.crown.radii)
+                .try_normalize()
+                .unwrap_or(DVec3::Y);
+            for j in 0..cards_per_cluster {
+                let k = child_key(cl.key, u64::from(j));
+                let u = random_unit(k, 1);
+                let fwd = (cl.axis * 0.55 + out * 0.50 + u * 0.75 + DVec3::Y * (0.22 - h.weep))
+                    .try_normalize()
+                    .unwrap_or(DVec3::Y);
+                let len = h.card * (0.82 + 0.36 * rnd(k, 3));
+                let offset = random_unit(k, 5) * (h.cluster * 0.45 * rnd(k, 7));
+                boughs.push(BoughSpec {
+                    stem: cl.center + offset - fwd * (len * 0.38),
+                    forward: fwd,
+                    roll: (rnd(k, 8) - 0.5) * 1.3,
+                    length: len,
+                    width: len * 0.90,
+                    arch: 0.10,
+                    droop: 0.12 + 0.25 * h.weep,
+                    camber: 0.22,
+                    subcloud_center: cl.center,
+                    subcloud_radius: h.cluster * 1.4,
+                    base_wind: cl.wind,
+                    shade: 1.0,
+                });
+            }
+        }
+        boughs
+    }
+}
+
+/// Grow a broadleaf, birch, olive or shrub.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "a small card count per cluster"
+)]
+fn build_branching(spec: &TreeSpec) -> Grown {
+    let h = habit(spec.kind);
+    let bottom = spec.height * h.crown[0];
+    let top = spec.height * h.crown[1];
+    let crown = Crown {
+        center: DVec3::new(0.0, f64::midpoint(bottom, top), 0.0),
+        radii: DVec3::new(spec.crown_radius, 0.5 * (top - bottom), spec.crown_radius),
+    };
+    let mut grower = Grower {
+        spec,
+        habit: h,
+        crown,
+        skeleton: Skeleton::default(),
+        clusters: Vec::new(),
+    };
+    grower.grow();
+    let per = (f64::from(spec.foliage_clusters) / grower.clusters.len().max(1) as f64)
+        .round()
+        .clamp(2.0, 9.0) as u32;
+    // Level 0: every leaf card, with the mass cards sunk inside the crown.
+    // Levels 1 and 2: mass cards only, fewer and larger.
+    let mut near = grower.leaves(per);
+    near.extend(grower.mass_cards(0));
+    let cards = [near, grower.mass_cards(1), grower.mass_cards(2)];
+
+    let collider = match spec.kind {
+        TreeKind::Shrub => PropCollider::Sphere {
+            center: DVec3::new(0.0, spec.height * 0.46, 0.0),
+            radius: (spec.crown_radius * 0.62).max(0.25),
+        },
+        TreeKind::Birch => PropCollider::Cylinder {
+            base: DVec3::ZERO,
+            height: spec.height * 0.55,
+            radius: spec.trunk_radius * 1.6,
+        },
+        _ => PropCollider::Cylinder {
+            base: DVec3::ZERO,
+            height: spec.height * 0.50,
+            radius: spec.trunk_radius * 1.10,
+        },
+    };
+    Grown {
+        skeleton: grower.skeleton,
+        cards,
+        crown,
+        collider,
+        grid: CardGrid::Flat,
+    }
+}
+
+/// Build an alpine spruce: a tapering leader with a flared, rooted base, dead
+/// stubs below the crown, and whorls of branches (with shorter ones between)
+/// that droop and turn up at the tip, carrying needle sprays along their length.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    clippy::many_single_char_names,
+    clippy::too_many_lines,
+    reason = "one leader, whorl, spray and spire pass"
+)]
+fn build_pine(spec: &TreeSpec) -> Grown {
+    let h = spec.height;
+    let big_r = spec.crown_radius;
+    let r0 = spec.trunk_radius;
+    let key = child_key(spec.seed, 7);
+    let crown = Crown {
+        center: DVec3::new(0.0, h * 0.55, 0.0),
+        radii: DVec3::new(big_r, h * 0.45, big_r),
+    };
+    let mut skeleton = Skeleton::default();
+    let mut boughs = Vec::new();
+    let mut ranks = Vec::new();
+    let mut mass: Vec<BoughSpec> = Vec::new();
+    let density = (900.0 / f64::from(spec.foliage_clusters.max(100))).clamp(0.5, 2.0);
+
+    let top = h * 0.985;
+    let trunk_at = |y: f64| -> DVec3 {
+        let t = (y / top).clamp(0.0, 1.0);
+        DVec3::new(
+            fbm3(DVec3::new(y * 0.25, 4.1, 1.7), 2, key) * r0 * 0.7 * t,
+            y,
+            fbm3(DVec3::new(2.3, y * 0.25, 6.1), 2, key ^ 0x23) * r0 * 0.7 * t,
+        )
+    };
+    let trunk_r = |y: f64| -> f64 {
+        let t = (y / top).clamp(0.0, 1.0);
+        (r0 * (1.0 - t).powf(0.85) * (1.0 + 0.32 * (-(y.max(0.0)) / (1.3 * r0)).exp())).max(0.012)
+    };
+    let mut ys: Vec<f64> = vec![-0.12, 0.0, 0.10, 0.24, 0.45];
+    let mut y = 0.9;
+    while y < top - 0.4 {
+        ys.push(y);
+        y += 0.8;
+    }
+    ys.push(top);
+    let trunk: Vec<(DVec3, f64, f32)> = ys
+        .iter()
+        .map(|&y| {
+            let t = (y / top).clamp(0.0, 1.0);
+            (trunk_at(y), trunk_r(y), (t * t) as f32 * 0.48)
+        })
+        .collect();
+    let idx = skeleton.push_grown(&trunk, 0, &crown);
+    let mut root_dirs = Vec::new();
+    for k in 0..4_u32 {
+        let rk = child_key(key, 50 + u64::from(k));
+        let raz = f64::from(k) / 4.0 * TAU + (rnd(rk, 1) - 0.5) * 0.9;
+        let dir = DVec3::new(raz.cos(), 0.0, raz.sin());
+        root_dirs.push(dir);
+        let reach = r0 * (2.6 + 1.4 * rnd(rk, 2));
+        let rr = r0 * 0.34;
+        let root = skeleton.push_grown(
+            &[
+                (dir * (r0 * 0.3) + DVec3::Y * (r0 * 0.9), rr, 0.0),
+                (dir * (r0 * 1.1) + DVec3::Y * (r0 * 0.3), rr * 0.75, 0.0),
+                (dir * (reach * 0.6) + DVec3::Y * 0.0, rr * 0.42, 0.0),
+                (dir * reach + DVec3::Y * -0.10, rr * 0.18, 0.0),
+            ],
+            0,
+            &crown,
+        );
+        skeleton.limbs[root].root = true;
+    }
+    if let Some(limb) = skeleton.limbs.get_mut(idx) {
+        limb.buttress = root_dirs;
+        limb.buttress_height = r0 * 1.6;
+    }
+
+    // Dead, snapped branch stubs on the self-pruned lower bole.
+    let crown_base = h * 0.15;
+    for k in 0..6_u32 {
+        let sk = child_key(key, 200 + u64::from(k));
+        let y = crown_base * (0.35 + 0.6 * rnd(sk, 1));
+        let az = rnd(sk, 2) * TAU;
+        let o = trunk_at(y);
+        let dir = DVec3::new(az.cos(), -0.15 - 0.2 * rnd(sk, 3), az.sin()).normalize();
+        let len = 0.25 + 0.45 * rnd(sk, 4);
+        skeleton.push_grown(
+            &[
+                (o, trunk_r(y) * 0.16, 0.05),
+                (o + dir * len, trunk_r(y) * 0.07, 0.08),
+            ],
+            2,
+            &crown,
+        );
+    }
+
+    // Whorls about every 0.55 m (spruce internodes run 0.3-0.6 m), with two
+    // shorter branches between each pair so the crown has no tiers of daylight.
+    let mut y = crown_base;
+    let mut whorl = 0_u64;
+    let span = h * 0.95 - crown_base;
+    while y < h * 0.95 {
+        let wk = child_key(key, 1000 + whorl);
+        let hr = ((y - crown_base) / span).clamp(0.0, 1.0);
+        let main = 5 + u32::from(rnd(wk, 1) > 0.55);
+        let az0 = whorl as f64 * 2.399_963;
+        let mut members: Vec<(f64, f64, f64)> = (0..main)
+            .map(|b| {
+                let bk = child_key(wk, u64::from(b));
+                (
+                    az0 + f64::from(b) / f64::from(main) * TAU + (rnd(bk, 1) - 0.5) * 0.5,
+                    1.0,
+                    0.0,
+                )
+            })
+            .collect();
+        for b in 0..2_u32 {
+            let bk = child_key(wk, 50 + u64::from(b));
+            members.push((az0 + 1.2 + f64::from(b) * PI + rnd(bk, 1) * 0.8, 0.55, 0.26));
+        }
+        for (m, &(az, scale, lift)) in members.iter().enumerate() {
+            let bk = child_key(wk, 100 + m as u64);
+            let y_b = y + lift;
+            if y_b >= h * 0.95 {
+                continue;
+            }
+            let hr_b = ((y_b - crown_base) / span).clamp(0.0, 1.0);
+            let origin = trunk_at(y_b);
+            let horiz = DVec3::new(az.cos(), 0.0, az.sin());
+            let side = DVec3::new(-az.sin(), 0.0, az.cos());
+            let fullness = 0.92 + 0.16 * (hr_b * PI * 0.8).sin();
+            let len = ((big_r * (1.0 - hr_b).powf(0.95) * fullness * (0.82 + 0.3 * rnd(bk, 2)))
+                * scale
+                + 0.18)
+                .max(0.25);
+            // Low branches leave level, sag, and sweep up at the tip; high
+            // ones climb.
+            let pitch0 = -0.22 + 0.62 * hr_b;
+            let rise = 0.30 - 0.10 * hr_b;
+            let sag = 0.10 * (1.0 - hr_b);
+            let rings = 3;
+            let spine: Vec<(DVec3, f64, f32)> = (0..=rings)
+                .map(|i| {
+                    let t = f64::from(i) / f64::from(rings);
+                    let curl = fbm3(DVec3::new(t * 1.5, 0.0, 0.0), 2, bk) * 0.12 * len * t;
+                    let p = origin
+                        + horiz * (len * t)
+                        + side * curl
+                        + DVec3::Y * (len * (pitch0 * t + rise * t * t - sag * (t * PI).sin()));
+                    let rb = (trunk_r(y_b) * 0.30 * scale).clamp(0.012, 0.065);
+                    (
+                        p,
+                        rb + (0.006 - rb) * t,
+                        (0.28 + 0.45 * t + 0.2 * hr) as f32,
+                    )
+                })
+                .collect();
+            let limb = skeleton.push_grown(&spine, 2, &crown);
+            skeleton.limbs[limb].segs = Some(4);
+
+            // Needle sprays along the branch, alternating sides, with an
+            // upward-facing one on every other station and one at the tip.
+            let card = (0.40 + 0.22 * (1.0 - hr_b)) * (0.85 + 0.3 * rnd(bk, 3));
+            let stations = ((len / (0.20 * density)).round() as u32).max(2);
+            let mut rank = 0_u32;
+            let mut push = |b: BoughSpec, boughs: &mut Vec<BoughSpec>, ranks: &mut Vec<u32>| {
+                boughs.push(b);
+                ranks.push(rank % 8);
+                rank += 1;
+            };
+            for st in 0..stations {
+                let sk = child_key(bk, u64::from(st));
+                let s_along = 0.04 + 0.96 * (f64::from(st) + 0.5) / f64::from(stations);
+                let (p, _, d) = spine_at(&spine, s_along);
+                let lr = if st % 2 == 0 { 1.0 } else { -1.0 };
+                let lateral = d.cross(DVec3::Y).try_normalize().unwrap_or(side);
+                let wind = (0.36 + 0.4 * s_along) as f32;
+                // A mass card about every 0.6 m of branch: alternately a
+                // hanging curtain facing out of the crown and a drooping
+                // shelf facing the sky, so the cone stays closed from the
+                // side and from above once the sprays are too small to see.
+                if (st % 3 == 1 && s_along < 0.7) || (stations < 3 && st == 0) {
+                    let hanging = mass.len().is_multiple_of(2);
+                    let m_len = (1.0 * (0.85 + 0.3 * rnd(sk, 6))).min(len * 0.8 + 0.35);
+                    let (fwd, facing) = if hanging {
+                        (
+                            (d * 0.35 + lateral * (lr * 0.45) - DVec3::Y * 0.8).normalize(),
+                            (horiz * 0.9 + lateral * (lr * 0.3) + DVec3::Y * 0.2).normalize(),
+                        )
+                    } else {
+                        (
+                            (d * 0.75 + lateral * (lr * 0.45) - DVec3::Y * 0.25).normalize(),
+                            (DVec3::Y * 0.8 + horiz * 0.5).normalize(),
+                        )
+                    };
+                    let centre = p - DVec3::Y * (m_len * 0.15);
+                    mass.push(BoughSpec {
+                        stem: centre - fwd * (m_len * 0.5),
+                        forward: fwd,
+                        roll: BoughSpec::roll_toward(fwd, facing),
+                        length: m_len,
+                        width: m_len * 0.85,
+                        arch: 0.04,
+                        droop: 0.12,
+                        camber: 0.18,
+                        subcloud_center: p + DVec3::Y * 0.12,
+                        subcloud_radius: (len * 0.6).max(0.4),
+                        base_wind: wind,
+                        shade: INNER_SHADE,
+                    });
+                }
+                let fwd = (d * 0.55 + lateral * (lr * 0.72) + DVec3::Y * -0.06)
+                    .try_normalize()
+                    .unwrap_or(d);
+                let c = card * (0.8 + 0.3 * rnd(sk, 1)) * (0.7 + 0.3 * (1.0 - s_along));
+                push(
+                    BoughSpec {
+                        stem: p - fwd * (c * 0.08),
+                        forward: fwd,
+                        roll: lr * 0.25 + (rnd(sk, 2) - 0.5) * 0.9,
+                        length: c,
+                        width: c * 0.92,
+                        arch: 0.05,
+                        droop: 0.30 * (1.0 - 0.5 * hr_b),
+                        camber: 0.20,
+                        subcloud_center: p + DVec3::Y * 0.12,
+                        subcloud_radius: (len * 0.6).max(0.4),
+                        base_wind: wind,
+                        shade: 1.0,
+                    },
+                    &mut boughs,
+                    &mut ranks,
+                );
+                // Spruce branchlets hang: a spray under the branch faces
+                // sideways, so the crown is closed seen from the side too.
+                let hang = (lateral * (lr * 0.35) + d * 0.30 + DVec3::Y * -0.90)
+                    .try_normalize()
+                    .unwrap_or(-DVec3::Y);
+                push(
+                    BoughSpec {
+                        stem: p,
+                        forward: hang,
+                        roll: (rnd(sk, 4) - 0.5) * 1.2,
+                        length: c * 0.75,
+                        width: c * 0.8,
+                        arch: 0.04,
+                        droop: 0.05,
+                        camber: 0.20,
+                        subcloud_center: p + DVec3::Y * 0.12,
+                        subcloud_radius: (len * 0.6).max(0.4),
+                        base_wind: wind,
+                        shade: 1.0,
+                    },
+                    &mut boughs,
+                    &mut ranks,
+                );
+                if st % 2 == 1 {
+                    let up = (d * 0.75 + DVec3::Y * 0.30 + lateral * (lr * 0.25))
+                        .try_normalize()
+                        .unwrap_or(d);
+                    push(
+                        BoughSpec {
+                            stem: p,
+                            forward: up,
+                            roll: (rnd(sk, 3) - 0.5) * 0.5,
+                            length: c * 0.9,
+                            width: c * 0.85,
+                            arch: 0.06,
+                            droop: 0.18,
+                            camber: 0.22,
+                            subcloud_center: p + DVec3::Y * 0.15,
+                            subcloud_radius: (len * 0.6).max(0.4),
+                            base_wind: wind,
+                            shade: 1.0,
+                        },
+                        &mut boughs,
+                        &mut ranks,
+                    );
+                }
+            }
+            let (tip, _, d) = spine_at(&spine, 1.0);
+            push(
+                BoughSpec {
+                    stem: tip - d * (card * 0.35),
+                    forward: (d + DVec3::Y * 0.12).normalize(),
+                    roll: (rnd(bk, 9) - 0.5) * 0.4,
+                    length: card * 0.95,
+                    width: card * 0.8,
+                    arch: 0.06,
+                    droop: 0.16,
+                    camber: 0.20,
+                    subcloud_center: tip + DVec3::Y * 0.1,
+                    subcloud_radius: (len * 0.6).max(0.4),
+                    base_wind: 0.8,
+                    shade: 1.0,
+                },
+                &mut boughs,
+                &mut ranks,
+            );
+        }
+        y += (0.50 + 0.12 * rnd(wk, 7)) * (h / 12.8);
+        whorl += 1;
+    }
+
+    // The leader's last shoots: a small upward spire.
     for ring in 0..2_u32 {
-        let base_h = 0.915 + 0.045 * f64::from(ring);
-        let spire_base = trunk_at_y(base_h);
-        let tilt_out = if ring == 0 { 0.42 } else { 0.22 };
-        let spire_len = (spec.height * if ring == 0 { 0.072 } else { 0.062 }).clamp(0.48, 0.95);
+        let y = h * (0.92 + 0.04 * f64::from(ring));
+        let base = trunk_at(y.min(top));
+        let tilt = if ring == 0 { 0.42 } else { 0.20 };
+        let len = (h * if ring == 0 { 0.062 } else { 0.05 }).clamp(0.4, 0.8);
         for s in 0..5_u32 {
-            let az = (f64::from(s) / 5.0) * TAU + f64::from(ring) * 0.62;
-            let spire_dir = DVec3::new(az.cos() * tilt_out, 0.94, az.sin() * tilt_out).normalize();
+            let az = f64::from(s) / 5.0 * TAU + f64::from(ring) * 0.62;
             boughs.push(BoughSpec {
-                stem: spire_base,
-                forward: spire_dir,
+                stem: base,
+                forward: DVec3::new(az.cos() * tilt, 0.94, az.sin() * tilt).normalize(),
                 roll: 0.0,
-                length: spire_len,
-                width: spire_len * 0.68,
+                length: len,
+                width: len * 0.68,
                 arch: 0.05,
                 droop: 0.04,
                 camber: 0.18,
-                subcloud_center: spire_base + DVec3::Y * 0.30,
+                subcloud_center: base + DVec3::Y * 0.3,
                 subcloud_radius: 0.48,
                 base_wind: 0.88,
+                shade: 1.0,
             });
+            ranks.push(s % 2 * 2);
         }
     }
 
-    let c_center = DVec3::new(0.0, spec.height * 0.54, 0.0);
-    let c_ext = DVec3::new(spec.crown_radius, spec.height * 0.44, spec.crown_radius);
-    let collider = PropCollider::Cylinder {
-        base: DVec3::ZERO,
-        height: spec.height * 0.72,
-        radius: spec.trunk_radius,
+    // Level 0: every spray and every mass card. Level 1: one spray in eight,
+    // 1.6 times larger, and the mass cards 1.2 times larger. Level 2: every
+    // second mass card, 1.6 times larger.
+    let mut near = boughs.clone();
+    near.extend(mass.iter().copied());
+    let mut mid: Vec<BoughSpec> = boughs
+        .iter()
+        .zip(&ranks)
+        .filter(|&(_, r)| r % 8 == 0)
+        .map(|(b, _)| b.scaled(1.6))
+        .collect();
+    let outer = |b: &BoughSpec, scale: f64| BoughSpec {
+        shade: FAR_SHADE,
+        ..b.scaled(scale)
     };
-    (c_center, c_ext, collider)
-}
-
-/// Build a multi-stemmed arching woody shrub with layered `shrub-sprig` sprays.
-fn build_shrub(
-    spec: &TreeSpec,
-    wood: &mut WoodMeshBuilder,
-    boughs: &mut Vec<BoughSpec>,
-) -> (DVec3, DVec3, PropCollider) {
-    let stems = 7_u32;
-    let mut subclouds = Vec::with_capacity(14);
-
-    for s in 0..stems {
-        let si = i64::from(s);
-        let az =
-            (f64::from(s) / f64::from(stems)) * TAU + (hash3(si, 2, 8, spec.seed) - 0.5) * 0.45;
-        let spread = 0.55 + 0.35 * hash3(si, 3, 9, spec.seed);
-        let dir = DVec3::new(az.cos() * spread, 0.78, az.sin() * spread).normalize();
-        let len = spec.height * (0.62 + 0.20 * hash3(si, 4, 10, spec.seed));
-        let mid = dir * (len * 0.52) + DVec3::Y * (len * 0.08);
-        let tip = dir * len;
-
-        wood.push_limb(
-            &[
-                (
-                    DVec3::new(az.cos() * 0.04, -0.04, az.sin() * 0.04),
-                    spec.trunk_radius,
-                    0.0,
-                    0.32,
-                ),
-                (mid, spec.trunk_radius * 0.62, 0.22, 0.44),
-                (tip, spec.trunk_radius * 0.28, 0.46, 0.56),
-            ],
-            5,
-            false,
-        );
-        subclouds.push((mid + DVec3::Y * 0.10, spec.crown_radius * 0.34, 0.38));
-        subclouds.push((tip, spec.crown_radius * 0.38, 0.54));
+    mid.extend(mass.iter().map(|b| outer(b, 1.2)));
+    let far = mass.iter().step_by(2).map(|b| outer(b, 1.6)).collect();
+    Grown {
+        skeleton,
+        cards: [near, mid, far],
+        crown,
+        collider: PropCollider::Cylinder {
+            base: DVec3::ZERO,
+            height: h * 0.72,
+            radius: r0,
+        },
+        grid: CardGrid::Flat,
     }
-
-    #[expect(clippy::cast_possible_truncation, reason = "small stem count")]
-    let fronds_per_cloud = (spec.foliage_clusters / (subclouds.len() as u32).max(1)).clamp(4, 9);
-    let bough_len = (spec.crown_radius * 0.46).clamp(0.42, 0.82);
-    for (idx, &(hub, cloud_r, wind_w)) in subclouds.iter().enumerate() {
-        let clamped_hub = DVec3::new(hub.x, hub.y.max(0.22), hub.z);
-        populate_subcloud(
-            boughs,
-            clamped_hub,
-            cloud_r,
-            fronds_per_cloud,
-            bough_len,
-            wind_w,
-            spec.seed.wrapping_add((idx as u64 + 1) * 211),
-        );
-    }
-
-    let c_center = DVec3::new(0.0, spec.height * 0.50, 0.0);
-    let c_ext = DVec3::new(spec.crown_radius, spec.height * 0.48, spec.crown_radius);
-    let collider = PropCollider::Sphere {
-        center: DVec3::new(0.0, spec.height * 0.46, 0.0),
-        radius: (spec.crown_radius * 0.62).max(0.25),
-    };
-    (c_center, c_ext, collider)
-}
-
-/// Build a graceful silver birch (`Betula pendula`) with 2–3 clumped leaning
-/// white trunks, delicate ascending boughs, and airy weeping foliage curtains.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::too_many_lines,
-    reason = "single multi-stem silver birch skeleton and weeping subcloud assembly"
-)]
-fn build_birch(
-    spec: &TreeSpec,
-    wood: &mut WoodMeshBuilder,
-    boughs: &mut Vec<BoughSpec>,
-) -> (DVec3, DVec3, PropCollider) {
-    let stem_count = if hash3(1, 2, 3, spec.seed) > 0.45 {
-        2_u32
-    } else {
-        3_u32
-    };
-    let mut subclouds: Vec<(DVec3, f64, f32)> = Vec::with_capacity(22);
-
-    for s in 0..stem_count {
-        let si = i64::from(s);
-        let stem_az = (f64::from(s) / f64::from(stem_count)) * TAU
-            + (hash3(si, 4, 5, spec.seed) - 0.5) * 0.45;
-        let lean = 0.09 + 0.07 * hash3(si, 6, 7, spec.seed);
-        let stem_h = spec.height * (1.0 - 0.12 * f64::from(s));
-        let stem_r0 = spec.trunk_radius * (1.0 - 0.14 * f64::from(s));
-
-        let mut spine = Vec::with_capacity(9);
-        for k in 0..=8 {
-            let t = f64::from(k) / 8.0;
-            let y = -0.06 + t * (stem_h * 0.90 + 0.06);
-            // Graceful outward lean from shared root clump, curving gently back upright aloft!
-            let radial_reach = (t.powf(0.82) * stem_h * lean)
-                + fbm3(DVec3::new(y * 0.35, f64::from(s) * 2.1, 1.3), 2, spec.seed) * 0.18 * t;
-            let pos = DVec3::new(
-                stem_az.cos() * (0.06 + radial_reach),
-                y,
-                stem_az.sin() * (0.06 + radial_reach),
-            );
-            let r = (stem_r0 * (1.16 - 0.92 * t.powf(0.75))).max(0.022);
-            spine.push((pos, r, (t * t) as f32 * 0.28, 0.64 - 0.12 * (t as f32)));
-        }
-        wood.push_limb(&spine, 9, s == 0);
-
-        // Ascending fine limbs from `k = 3..=8` (`0.36..0.90 H`) leaving lower white bark exposed!
-        for (k, &(origin, spine_r, _, _)) in spine.iter().enumerate().take(9).skip(3) {
-            let base_r = spine_r * 0.44;
-            let branch_pairs = if (5..=7).contains(&k) { 2_u32 } else { 1_u32 };
-            for bp in 0..branch_pairs {
-                #[expect(clippy::cast_possible_wrap, reason = "small 3..=8 ring index")]
-                let ki = k as i64;
-                let branch_az = stem_az
-                    + (f64::from(k as u32) * 2.399)
-                    + f64::from(bp) * PI
-                    + (hash3(si, ki, i64::from(bp) + 11, spec.seed) - 0.5) * 0.5;
-                let h_frac = f64::from(k as u32) / 8.0;
-                let reach = spec.crown_radius
-                    * (0.88 - 0.42 * (h_frac - 0.58).abs())
-                    * (0.82 + 0.28 * hash3(si, ki, i64::from(bp) + 19, spec.seed));
-                let dir_up =
-                    DVec3::new(branch_az.cos() * 0.72, 0.85, branch_az.sin() * 0.72).normalize();
-                let mid = origin + dir_up * (reach * 0.56);
-                // Weeping birch tip droops gracefully outward!
-                let tip = mid
-                    + DVec3::new(branch_az.cos() * 0.92, 0.12, branch_az.sin() * 0.92).normalize()
-                        * (reach * 0.50);
-
-                wood.push_limb(
-                    &[
-                        (origin, base_r, 0.22, 0.52),
-                        (mid, base_r * 0.52, 0.44, 0.58),
-                        (tip, (base_r * 0.22).max(0.012), 0.66, 0.66),
-                    ],
-                    5,
-                    false,
-                );
-                subclouds.push((tip, spec.crown_radius * 0.28, 0.58));
-                if k == 8 {
-                    subclouds.push((
-                        origin + DVec3::Y * (spec.height * 0.08),
-                        spec.crown_radius * 0.26,
-                        0.68,
-                    ));
-                }
-            }
-        }
-    }
-
-    let fronds_per_cloud = (spec.foliage_clusters / (subclouds.len() as u32).max(1)).clamp(6, 13);
-    let bough_len = (spec.crown_radius * 0.42).clamp(0.85, 1.38);
-    let golden_angle = PI * (3.0 - 5.0_f64.sqrt());
-    for (idx, &(hub, cloud_r, wind_w)) in subclouds.iter().enumerate() {
-        let c_seed = spec.seed.wrapping_add((idx as u64 + 1) * 191);
-        for k in 0..fronds_per_cloud {
-            let ki = i64::from(k);
-            let u = (f64::from(k) + 0.5) / f64::from(fronds_per_cloud.max(1));
-            // Weeping birch curtains: bias `y_dir` downward (`-0.58..+0.56`) with high `droop`!
-            let y_dir = -0.58 + 1.14 * (1.0 - u);
-            let ring = (1.0 - (y_dir * 0.78).powi(2)).max(0.14).sqrt();
-            let theta = f64::from(k) * golden_angle + (hash3(ki, 5, 9, c_seed) - 0.5) * 0.45;
-            let dir = DVec3::new(ring * theta.cos(), y_dir, ring * theta.sin()).normalize();
-            let scale_jit = 0.85 + 0.30 * hash3(ki, 13, 17, c_seed);
-
-            boughs.push(BoughSpec {
-                stem: hub + dir * (cloud_r * 0.18),
-                forward: dir,
-                roll: (hash3(ki, 23, 29, c_seed) - 0.5) * 0.65,
-                length: bough_len * scale_jit,
-                width: bough_len * scale_jit * 0.84,
-                arch: 0.09,
-                droop: 0.36,
-                camber: 0.16,
-                subcloud_center: hub,
-                subcloud_radius: cloud_r,
-                base_wind: wind_w,
-            });
-        }
-    }
-
-    let c_center = DVec3::new(0.0, spec.height * 0.62, 0.0);
-    let c_ext = DVec3::new(spec.crown_radius, spec.height * 0.38, spec.crown_radius);
-    let collider = PropCollider::Cylinder {
-        base: DVec3::ZERO,
-        height: spec.height * 0.55,
-        radius: spec.trunk_radius * 1.6,
-    };
-    (c_center, c_ext, collider)
 }
 
 /// Build a tall narrow flame-shaped columnar Mediterranean cypress (`Cupressus sempervirens`).
@@ -1123,7 +1883,7 @@ fn build_birch(
 )]
 fn build_cypress(
     spec: &TreeSpec,
-    wood: &mut WoodMeshBuilder,
+    wood: &mut Skeleton,
     boughs: &mut Vec<BoughSpec>,
 ) -> (DVec3, DVec3, PropCollider) {
     let mut trunk_spine = Vec::with_capacity(9);
@@ -1181,6 +1941,7 @@ fn build_cypress(
                 subcloud_center: origin + DVec3::Y * (b_len * 0.45),
                 subcloud_radius: radius_env.max(0.38),
                 base_wind: 0.18 + (tf as f32) * 0.48,
+                shade: 1.0,
             });
         }
     }
@@ -1203,6 +1964,7 @@ fn build_cypress(
             subcloud_center: apex_origin + DVec3::Y * 0.4,
             subcloud_radius: 0.42,
             base_wind: 0.85,
+            shade: 1.0,
         });
     }
 
@@ -1216,154 +1978,6 @@ fn build_cypress(
     (c_center, c_ext, collider)
 }
 
-/// Build an ancient gnarled Mediterranean olive tree (`Olea europaea`) with a
-/// thick twisted trunk splitting low into wide crooked boughs and flattened silvery pads.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::too_many_lines,
-    reason = "single gnarled Mediterranean olive trunk, tortuous boughs and canopy pad builder"
-)]
-fn build_olive(
-    spec: &TreeSpec,
-    wood: &mut WoodMeshBuilder,
-    boughs: &mut Vec<BoughSpec>,
-) -> (DVec3, DVec3, PropCollider) {
-    let fork_y = spec.height * 0.28;
-    let mut trunk_spine = Vec::with_capacity(7);
-    let mut fork_origin = DVec3::new(0.0, fork_y, 0.0);
-
-    for i in 0..=6 {
-        let t = f64::from(i) / 6.0;
-        let y = -0.08 + t * (fork_y + 0.08);
-        let twist_ang = t * 1.45 + hash3(1, 2, 3, spec.seed) * TAU;
-        let twist_r = spec.trunk_radius * 0.55 * (t * PI).sin();
-        let pos = DVec3::new(twist_ang.cos() * twist_r, y, twist_ang.sin() * twist_r);
-        if i == 6 {
-            fork_origin = pos;
-        }
-        let r = spec.trunk_radius * (1.36 - 0.42 * t.powf(0.7));
-        trunk_spine.push((pos, r, (t as f32) * 0.05, 0.58 - 0.14 * (t as f32)));
-    }
-    wood.push_limb(&trunk_spine, 13, true);
-
-    let limb_count = 5_u32;
-    let mut pads: Vec<(DVec3, f64, f32)> = Vec::with_capacity(18);
-    for l in 0..limb_count {
-        let li = i64::from(l);
-        let az = (f64::from(l) / f64::from(limb_count)) * TAU
-            + (hash3(li, 3, 7, spec.seed) - 0.5) * 0.45;
-        let pitch_y = 0.42 + 0.24 * hash3(li, 5, 9, spec.seed);
-        let out_dir = DVec3::new(az.cos(), pitch_y, az.sin()).normalize();
-        let limb_len = spec.crown_radius * (0.78 + 0.16 * hash3(li, 11, 13, spec.seed));
-        let base_r = spec.trunk_radius * 0.46;
-
-        let mut limb_spine = Vec::with_capacity(6);
-        for s in 0..=5 {
-            let st = f64::from(s) / 5.0;
-            let gnarl = DVec3::new(
-                fbm3(
-                    DVec3::new(st * 2.8, f64::from(l) * 3.7, 2.0),
-                    2,
-                    spec.seed.wrapping_add(41),
-                ),
-                fbm3(
-                    DVec3::new(2.0, st * 2.8, f64::from(l) * 3.7),
-                    2,
-                    spec.seed.wrapping_add(53),
-                ) * 0.85,
-                fbm3(
-                    DVec3::new(f64::from(l) * 3.7, 2.0, st * 2.8),
-                    2,
-                    spec.seed.wrapping_add(67),
-                ),
-            ) * (limb_len * 0.24 * st);
-            let lift = DVec3::Y * (st * st * spec.height * 0.22);
-            let p = fork_origin + out_dir * (limb_len * st) + gnarl + lift;
-            let r = (base_r * (1.0 - 0.70 * st)).max(0.032);
-            limb_spine.push((p, r, 0.08 + 0.26 * (st as f32), 0.46));
-        }
-        wood.push_limb(&limb_spine, 8, false);
-
-        for &(j_idx, sc, sp) in &[(3_usize, 0.54_f64, 0.68_f64), (5, 0.44, 0.56)] {
-            let jp = limb_spine[j_idx].0;
-            let jr = limb_spine[j_idx].1;
-            for side in [-1.0_f64, 1.0_f64] {
-                #[expect(clippy::cast_possible_wrap, reason = "small joint index")]
-                let ji = j_idx as i64;
-                let saz = az
-                    + side * sp
-                    + (hash3(li, ji, if side > 0.0 { 1 } else { 2 }, spec.seed) - 0.5) * 0.25;
-                let sdir = DVec3::new(saz.cos(), 0.44, saz.sin()).normalize();
-                let slen = limb_len * sc;
-                let stip = jp + sdir * slen + DVec3::Y * (slen * 0.16);
-                wood.push_limb(
-                    &[
-                        (jp, jr * 0.72, 0.22, 0.44),
-                        (jp.lerp(stip, 0.52) + DVec3::Y * 0.12, jr * 0.45, 0.36, 0.50),
-                        (stip, (jr * 0.22).max(0.02), 0.50, 0.58),
-                    ],
-                    5,
-                    false,
-                );
-                pads.push((stip, spec.crown_radius * 0.28, 0.50));
-            }
-        }
-    }
-    // Central upper umbrella pads bridging the spreading boughs.
-    for k in 0..4_u32 {
-        let ang = f64::from(k) * 1.57 + 0.4;
-        let r_off = spec.crown_radius * 0.22;
-        pads.push((
-            DVec3::new(
-                ang.cos() * r_off,
-                spec.height * (0.72 + 0.04 * f64::from(k)),
-                ang.sin() * r_off,
-            ),
-            spec.crown_radius * 0.32,
-            0.56,
-        ));
-    }
-
-    let fronds_per_pad = (spec.foliage_clusters / (pads.len() as u32).max(1)).clamp(8, 15);
-    let bough_len = (spec.crown_radius * 0.34).clamp(0.85, 1.35);
-    let golden_angle = PI * (3.0 - 5.0_f64.sqrt());
-    for (idx, &(hub, pad_r, wind_w)) in pads.iter().enumerate() {
-        let p_seed = spec.seed.wrapping_add((idx as u64 + 1) * 223);
-        for k in 0..fronds_per_pad {
-            let ki = i64::from(k);
-            let u = (f64::from(k) + 0.5) / f64::from(fronds_per_pad.max(1));
-            // Flattened umbrella pad (`y_dir` compressed into `-0.12..+0.52`)!
-            let y_dir = -0.12 + 0.64 * (1.0 - u);
-            let ring = (1.0 - (y_dir * 0.85).powi(2)).max(0.20).sqrt();
-            let theta = f64::from(k) * golden_angle + (hash3(ki, 3, 11, p_seed) - 0.5) * 0.4;
-            let dir = DVec3::new(ring * theta.cos(), y_dir, ring * theta.sin()).normalize();
-            let sj = 0.86 + 0.26 * hash3(ki, 17, 23, p_seed);
-            boughs.push(BoughSpec {
-                stem: hub + DVec3::new(dir.x, dir.y * 0.45, dir.z) * (pad_r * 0.20),
-                forward: dir,
-                roll: (hash3(ki, 29, 31, p_seed) - 0.5) * 0.55,
-                length: bough_len * sj,
-                width: bough_len * sj * 0.94,
-                arch: 0.12,
-                droop: 0.14,
-                camber: 0.18,
-                subcloud_center: hub,
-                subcloud_radius: pad_r,
-                base_wind: wind_w,
-            });
-        }
-    }
-
-    let c_center = DVec3::new(0.0, spec.height * 0.66, 0.0);
-    let c_ext = DVec3::new(spec.crown_radius, spec.height * 0.30, spec.crown_radius);
-    let collider = PropCollider::Cylinder {
-        base: DVec3::ZERO,
-        height: spec.height * 0.48,
-        radius: spec.trunk_radius * 1.15,
-    };
-    (c_center, c_ext, collider)
-}
-
 /// Build a lush radial forest-floor woodland fern rosette (`18` arching pinnate fronds
 /// around a scaly central rhizome + young fiddlehead shoots).
 #[expect(
@@ -1372,7 +1986,7 @@ fn build_olive(
 )]
 fn build_fern(
     spec: &TreeSpec,
-    wood: &mut WoodMeshBuilder,
+    wood: &mut Skeleton,
     boughs: &mut Vec<BoughSpec>,
 ) -> (DVec3, DVec3, PropCollider) {
     // Central scaly rootstock + 3 small emerging coiled fiddlehead shoots.
@@ -1451,6 +2065,7 @@ fn build_fern(
             subcloud_center: DVec3::new(0.0, spec.height * 0.35, 0.0),
             subcloud_radius: spec.crown_radius,
             base_wind: 0.38,
+            shade: 1.0,
         });
     }
     // Inner ring: steeper ascending young fronds creating lush 3D fountain volume.
@@ -1473,6 +2088,7 @@ fn build_fern(
             subcloud_center: DVec3::new(0.0, spec.height * 0.45, 0.0),
             subcloud_radius: spec.crown_radius * 0.85,
             base_wind: 0.46,
+            shade: 1.0,
         });
     }
 
@@ -1491,7 +2107,7 @@ fn build_fern(
 )]
 fn build_reeds(
     spec: &TreeSpec,
-    wood: &mut WoodMeshBuilder,
+    wood: &mut Skeleton,
     boughs: &mut Vec<BoughSpec>,
 ) -> (DVec3, DVec3, PropCollider) {
     // 7 slender cattail culms emerging from submerged/shoreline mud (`Y = -0.18`),
@@ -1575,6 +2191,7 @@ fn build_reeds(
             subcloud_center: DVec3::new(0.0, spec.height * 0.48, 0.0),
             subcloud_radius: spec.crown_radius,
             base_wind: 0.58,
+            shade: 1.0,
         });
     }
     for k in 0..inner_fans {
@@ -1596,6 +2213,7 @@ fn build_reeds(
             subcloud_center: DVec3::new(0.0, spec.height * 0.58, 0.0),
             subcloud_radius: spec.crown_radius * 0.85,
             base_wind: 0.68,
+            shade: 1.0,
         });
     }
 
@@ -1610,8 +2228,9 @@ fn build_reeds(
 }
 
 /// Generate a deterministic broadleaf tree, pine conifer, or woody shrub [`Prop`]
-/// with tapered branch sweeps, cambered `[0, 1]²` alpha-cutout botanical boughs,
-/// canopy AO, wind weights, 3-level LODs, and trunk collision.
+/// with a flared, rooted trunk, tapering limbs whose bark follows them,
+/// alpha-cutout leaf cards in clusters, canopy occlusion, wind weights,
+/// three levels of detail and a trunk collider.
 ///
 /// # Errors
 ///
@@ -1632,92 +2251,63 @@ pub fn generate_tree(spec: &TreeSpec) -> Result<Prop, ValidationError> {
         });
     }
 
-    let mut wood = WoodMeshBuilder::new();
-    let mut boughs = Vec::with_capacity(spec.foliage_clusters as usize + 32);
-
-    let (crown_center, crown_extents, collider) = match spec.kind {
-        TreeKind::Broadleaf => build_broadleaf(spec, &mut wood, &mut boughs),
-        TreeKind::Pine => build_pine(spec, &mut wood, &mut boughs),
-        TreeKind::Shrub => build_shrub(spec, &mut wood, &mut boughs),
-        TreeKind::Birch => build_birch(spec, &mut wood, &mut boughs),
-        TreeKind::Cypress => build_cypress(spec, &mut wood, &mut boughs),
-        TreeKind::Olive => build_olive(spec, &mut wood, &mut boughs),
-        TreeKind::Fern => build_fern(spec, &mut wood, &mut boughs),
-        TreeKind::Reeds => build_reeds(spec, &mut wood, &mut boughs),
+    let legacy = |build: fn(
+        &TreeSpec,
+        &mut Skeleton,
+        &mut Vec<BoughSpec>,
+    ) -> (DVec3, DVec3, PropCollider)| {
+        let mut skeleton = Skeleton::default();
+        let mut boughs = Vec::new();
+        let shape = build(spec, &mut skeleton, &mut boughs);
+        Grown::legacy(skeleton, boughs, shape)
+    };
+    let grown = match spec.kind {
+        TreeKind::Broadleaf | TreeKind::Birch | TreeKind::Olive | TreeKind::Shrub => {
+            build_branching(spec)
+        }
+        TreeKind::Pine => build_pine(spec),
+        TreeKind::Cypress => legacy(build_cypress),
+        TreeKind::Fern => legacy(build_fern),
+        TreeKind::Reeds => legacy(build_reeds),
     };
 
-    let wood_lod0 = wood.finish();
-    let wood_lod1 = simplify_mesh(&wood_lod0, 0.46, 0.04);
-    let wood_lod2 = simplify_mesh(&wood_lod0, 0.20, 0.08);
+    let foliage = |lod: usize| {
+        let grid = if lod == 0 { grown.grid } else { CardGrid::Flat };
+        build_foliage_mesh(
+            &grown.cards[lod],
+            grown.crown.center,
+            grown.crown.radii,
+            grid,
+        )
+    };
+    let [foliage_lod0, foliage_lod1, foliage_lod2] = [0, 1, 2].map(foliage);
+    let wood = [0, 1, 2].map(|lod| grown.skeleton.mesh(lod));
+    let [wood_lod0, wood_lod1, wood_lod2] = wood;
 
-    // LOD0: 3×3 cambered fronds; LOD1: 55% boughs as 2×2 quads scaled up 1.24x;
-    // LOD2: 28% boughs as 2×2 quads scaled up 1.54x to preserve distant silhouette.
-    let foliage_lod0 = build_foliage_mesh(&boughs, crown_center, crown_extents, true, 1.0);
-
-    let boughs_lod1: Vec<BoughSpec> = boughs
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &b)| (i % 2 == 0).then_some(b))
-        .collect();
-    let foliage_lod1 = build_foliage_mesh(&boughs_lod1, crown_center, crown_extents, false, 1.24);
-
-    let boughs_lod2: Vec<BoughSpec> = boughs
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &b)| (i % 4 == 0).then_some(b))
-        .collect();
-    let foliage_lod2 = build_foliage_mesh(&boughs_lod2, crown_center, crown_extents, false, 1.54);
-
+    let level =
+        |until: Option<f32>, shadows: bool, wood: TriangleMesh, leaves: TriangleMesh| PropLevel {
+            until,
+            cast_shadows: shadows,
+            pieces: vec![
+                PropPiece {
+                    mesh: wood,
+                    material: spec.bark_material.clone(),
+                },
+                PropPiece {
+                    mesh: leaves,
+                    material: spec.foliage_material.clone(),
+                },
+            ],
+            impostor: None,
+        };
     let prop = Prop::new(
         spec.id.clone(),
         vec![
-            PropLevel {
-                until: Some(spec.lod_distances[0]),
-                cast_shadows: true,
-                pieces: vec![
-                    PropPiece {
-                        mesh: wood_lod0,
-                        material: spec.bark_material.clone(),
-                    },
-                    PropPiece {
-                        mesh: foliage_lod0,
-                        material: spec.foliage_material.clone(),
-                    },
-                ],
-                impostor: None,
-            },
-            PropLevel {
-                until: Some(spec.lod_distances[1]),
-                cast_shadows: true,
-                pieces: vec![
-                    PropPiece {
-                        mesh: wood_lod1,
-                        material: spec.bark_material.clone(),
-                    },
-                    PropPiece {
-                        mesh: foliage_lod1,
-                        material: spec.foliage_material.clone(),
-                    },
-                ],
-                impostor: None,
-            },
-            PropLevel {
-                until: None,
-                cast_shadows: false,
-                pieces: vec![
-                    PropPiece {
-                        mesh: wood_lod2,
-                        material: spec.bark_material.clone(),
-                    },
-                    PropPiece {
-                        mesh: foliage_lod2,
-                        material: spec.foliage_material.clone(),
-                    },
-                ],
-                impostor: None,
-            },
+            level(Some(spec.lod_distances[0]), true, wood_lod0, foliage_lod0),
+            level(Some(spec.lod_distances[1]), true, wood_lod1, foliage_lod1),
+            level(None, false, wood_lod2, foliage_lod2),
         ],
-        vec![collider],
+        vec![grown.collider],
     );
     prop.check()?;
     Ok(prop)
@@ -1726,6 +2316,131 @@ pub fn generate_tree(spec: &TreeSpec) -> Result<Prop, ValidationError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_broadleaf_trunk_flares_into_roots_and_its_limbs_taper_into_twigs() {
+        let spec = TreeSpec::broadleaf("test:oak", 19);
+        let grown = build_branching(&spec);
+        let limbs = &grown.skeleton.limbs;
+        let trunk = &limbs[0];
+        let collar = trunk
+            .spine
+            .iter()
+            .find(|s| s.0.y >= 0.0)
+            .expect("collar ring");
+        assert!(
+            collar.1 > 1.3 * spec.trunk_radius,
+            "the collar is {:.3} m against a {:.3} m trunk",
+            collar.1,
+            spec.trunk_radius
+        );
+        assert_eq!(trunk.buttress.len(), 5, "one buttress lobe per root");
+        let roots: Vec<&Limb> = limbs
+            .iter()
+            .filter(|l| l.level == 0 && l.spine.last().is_some_and(|s| s.0.y < 0.0))
+            .collect();
+        assert_eq!(roots.len(), 5);
+        for root in roots {
+            let tip = root.spine.last().expect("root tip").0;
+            assert!(
+                DVec3::new(tip.x, 0.0, tip.z).length() > 2.5 * spec.trunk_radius,
+                "a root ends {tip:?}, inside the flare"
+            );
+        }
+        let twigs: Vec<&Limb> = limbs.iter().filter(|l| l.level == 3).collect();
+        assert!(twigs.len() >= 100, "{} twigs", twigs.len());
+        for twig in twigs {
+            let first = twig.spine.first().expect("twig").1;
+            let last = twig.spine.last().expect("twig").1;
+            assert!(
+                first <= 0.018 && (last - 0.004).abs() < 1e-9,
+                "{first} -> {last}"
+            );
+        }
+        // Each level is thinner than the one it grows from.
+        let mean_base = |level: u8| {
+            let rs: Vec<f64> = limbs
+                .iter()
+                .filter(|l| l.level == level)
+                .map(|l| l.spine[0].1)
+                .collect();
+            rs.iter().sum::<f64>() / f64::from(u32::try_from(rs.len()).expect("few limbs"))
+        };
+        assert!(mean_base(1) > mean_base(2) && mean_base(2) > mean_base(3));
+    }
+
+    #[test]
+    fn leaf_cards_carry_leaves_of_a_real_size() {
+        // The sprig's leaves are 0.24 of its card: oak leaves of 8-14 cm,
+        // birch, olive and shrub leaves of 5-9 cm.
+        for (spec, leaf) in [
+            (TreeSpec::broadleaf("test:oak", 3), [0.08, 0.14]),
+            (TreeSpec::birch("test:birch", 3), [0.05, 0.09]),
+            (TreeSpec::olive("test:olive", 3), [0.05, 0.09]),
+            (TreeSpec::shrub("test:shrub", 3), [0.05, 0.09]),
+        ] {
+            let grown = build_branching(&spec);
+            let mut lengths: Vec<f64> = grown.cards[0].iter().map(|b| b.length).collect();
+            lengths.sort_by(f64::total_cmp);
+            let median = lengths[lengths.len() / 2] * 0.24;
+            assert!(
+                (leaf[0]..=leaf[1]).contains(&median),
+                "{}: median leaf {median:.3} m",
+                spec.id
+            );
+        }
+    }
+
+    #[test]
+    fn the_far_level_draws_cards_large_enough_to_survive_at_range() {
+        // A card that carries a sprig over a third of it drops out under the
+        // alpha cut-off below a few pixels, about 1 m at 200 m. The far level
+        // starts at 90-110 m and has no end.
+        for spec in [
+            TreeSpec::broadleaf("test:oak", 19),
+            TreeSpec::birch("test:birch", 61),
+            TreeSpec::olive("test:olive", 19),
+            TreeSpec::pine("test:pine", 37),
+        ] {
+            let grown = match spec.kind {
+                TreeKind::Pine => build_pine(&spec),
+                _ => build_branching(&spec),
+            };
+            let mut lengths: Vec<f64> = grown.cards[2].iter().map(|b| b.length).collect();
+            lengths.sort_by(f64::total_cmp);
+            let median = lengths[lengths.len() / 2];
+            assert!(median >= 1.3, "{}: far cards of {median:.2} m", spec.id);
+            assert!(
+                lengths.len() <= 300,
+                "{}: {} far cards",
+                spec.id,
+                lengths.len()
+            );
+        }
+    }
+
+    #[test]
+    fn every_preset_keeps_to_its_triangle_budget_and_thins_with_distance() {
+        // `[LOD0, LOD1, LOD2]` ceilings, wood and leaves together. The far
+        // level is where trees are most numerous: 600 triangles at most.
+        for (spec, budget) in [
+            (TreeSpec::broadleaf("test:oak", 19), [12_000, 2_000, 600]),
+            (TreeSpec::birch("test:birch", 61), [12_000, 2_000, 600]),
+            (TreeSpec::olive("test:olive", 19), [10_000, 1_600, 450]),
+            (TreeSpec::pine("test:pine", 37), [12_000, 2_000, 450]),
+            (TreeSpec::shrub("test:shrub", 73), [3_500, 700, 250]),
+        ] {
+            let tris = generate_tree(&spec).expect("tree").triangles();
+            for (lod, (&have, &most)) in tris.iter().zip(&budget).enumerate() {
+                assert!(have <= most, "{} LOD{lod}: {have} > {most}", spec.id);
+            }
+            assert!(
+                tris[1] * 2 <= tris[0] && tris[2] * 2 <= tris[1],
+                "{}: {tris:?} does not halve per level",
+                spec.id
+            );
+        }
+    }
 
     #[test]
     fn a_tapering_limb_wraps_its_bark_the_same_number_of_times_along_its_length() {
