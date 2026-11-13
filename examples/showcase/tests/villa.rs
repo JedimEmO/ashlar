@@ -342,6 +342,37 @@ fn all_stair_shapes_and_roof_styles_mesh_watertight() {
     }
 }
 
+/// Sky visibility (`surface_data[_][1]`, 0..255) averaged over triangle area.
+#[derive(Default)]
+struct AreaMean {
+    weighted: f64,
+    area: f64,
+}
+
+impl AreaMean {
+    fn add(&mut self, mesh: &ashlar::CookedMesh) {
+        let indices: Vec<usize> = match &mesh.indices {
+            ashlar::CookedIndices::U16(v) => v.iter().map(|&i| usize::from(i)).collect(),
+            ashlar::CookedIndices::U32(v) => v.iter().map(|&i| i as usize).collect(),
+        };
+        for tri in indices.as_chunks::<3>().0 {
+            let p = |i: usize| DVec3::from_array(mesh.positions[tri[i]].map(f64::from));
+            let area = (p(1) - p(0)).cross(p(2) - p(0)).length() * 0.5;
+            let sky = tri
+                .iter()
+                .map(|&v| f64::from(mesh.surface_data[v][1]))
+                .sum::<f64>()
+                / 3.0;
+            self.weighted += area * sky;
+            self.area += area;
+        }
+    }
+
+    fn mean(&self) -> f64 {
+        self.weighted / self.area
+    }
+}
+
 #[test]
 fn cooked_villa_bakes_dual_ao_sky_visibility_and_curvature() {
     let villa = building(Scene::Villa).expect("villa builds");
@@ -359,13 +390,16 @@ fn cooked_villa_bakes_dual_ao_sky_visibility_and_curvature() {
         .expect("villa cooks");
     let cooked = ashlar::CookedBuilding::read(&cooked_bytes).expect("cooked villa reads");
 
-    // Exterior roof piece should have high average sky visibility, whereas
+    // Exterior roof pieces should have high average sky visibility, whereas
     // interior ceiling pieces (`ZoneId::Room(...)`) must have near-zero sky
     // visibility so outdoor IBL never leaks into enclosed rooms!
-    let mut roof_sky_sum = 0u64;
-    let mut roof_verts = 0u64;
-    let mut ceiling_sky_sum = 0u64;
-    let mut ceiling_verts = 0u64;
+    //
+    // Both are averaged over surface area, not per vertex: the ridge and hip
+    // tiles carry most of the roof's vertices on a sliver of its area, and a
+    // per-vertex mean measures how finely the roof is tessellated rather than
+    // how much sky it sees.
+    let mut roof = AreaMean::default();
+    let mut ceiling = AreaMean::default();
 
     for piece in cooked.pieces(0) {
         let cm = &cooked.meshes[piece.mesh as usize];
@@ -373,10 +407,7 @@ fn cooked_villa_bakes_dual_ao_sky_visibility_and_curvature() {
         assert_eq!(cm.surface_data.len(), cm.positions.len());
 
         if piece.binding.material == "library:clay-roof-tiles" {
-            for s in &cm.surface_data {
-                roof_sky_sum += u64::from(s[1]);
-                roof_verts += 1;
-            }
+            roof.add(cm);
         }
         if matches!(piece.zone, ZoneId::Room(_))
             && matches!(
@@ -387,16 +418,13 @@ fn cooked_villa_bakes_dual_ao_sky_visibility_and_curvature() {
                 }
             )
         {
-            for s in &cm.surface_data {
-                ceiling_sky_sum += u64::from(s[1]);
-                ceiling_verts += 1;
-            }
+            ceiling.add(cm);
         }
     }
 
-    assert!(roof_verts > 0 && ceiling_verts > 0);
-    let roof_sky_avg = roof_sky_sum as f64 / roof_verts as f64;
-    let ceiling_sky_avg = ceiling_sky_sum as f64 / ceiling_verts as f64;
+    assert!(roof.area > 0.0 && ceiling.area > 0.0);
+    let roof_sky_avg = roof.mean();
+    let ceiling_sky_avg = ceiling.mean();
     assert!(
         roof_sky_avg > 150.0,
         "outdoor roof must see open sky (avg = {roof_sky_avg:.1}/255)"
@@ -404,6 +432,228 @@ fn cooked_villa_bakes_dual_ao_sky_visibility_and_curvature() {
     assert!(
         ceiling_sky_avg < 25.0,
         "indoor room ceilings must block outdoor sky dome (avg = {ceiling_sky_avg:.1}/255)"
+    );
+}
+
+/// The villa's full-detail triangle count stays within this many. The plain
+/// box villa had 6 624 triangles at level 0; the dressed one (mouldings,
+/// windows with sashes and louvred shutters, portico, tiled hips) is held to
+/// a fixed budget rather than to whatever the recipe happens to produce.
+const VILLA_TRIANGLE_BUDGET: usize = 40_000;
+
+#[test]
+fn the_villa_bakes_down_the_ladder_within_its_triangle_budget() {
+    let villa = building(Scene::Villa).expect("villa builds");
+    let mesher = ManifoldMesher::default();
+    let baked = ashlar_manifold::bake(&villa, &ashlar::LodPolicy::ladder(), &mesher)
+        .expect("villa bakes down the LOD ladder");
+    let tris = baked.triangles();
+    println!("villa triangles per level: {tris:?}");
+    assert_eq!(tris.len(), 3);
+    assert!(
+        tris[0] > tris[1] && tris[1] > tris[2],
+        "villa LOD tris: {tris:?}"
+    );
+    assert!(
+        tris[0] <= VILLA_TRIANGLE_BUDGET,
+        "villa level 0 has {} triangles, over the budget of {VILLA_TRIANGLE_BUDGET}",
+        tris[0]
+    );
+    // The coarse levels are the shell: nothing inside a room survives them.
+    for level in &baked.levels[1..] {
+        for group in &level.groups {
+            assert!(
+                group.batches.iter().all(|b| b.side == Side::Exterior),
+                "coarse villa group {} kept an interior batch",
+                group.id
+            );
+        }
+        for (part, elements) in &level.parts {
+            for element in elements {
+                assert_eq!(
+                    element.side,
+                    Side::Exterior,
+                    "coarse villa level keeps interior {part}/{}",
+                    element.id
+                );
+            }
+        }
+    }
+    // Colliders and portals are level zero's at every level.
+    let zero = baked.level(0).expect("level 0");
+    let two = baked.level(2).expect("level 2");
+    assert_eq!(zero.colliders().len(), two.colliders().len());
+    assert_eq!(zero.portals().len(), two.portals().len());
+}
+
+/// The element ids of `part` in `level`, or none when the part is gone.
+fn element_ids(level: &ashlar::Building, part: &str) -> Vec<String> {
+    level
+        .recipe()
+        .parts
+        .iter()
+        .find(|p| p.id == part)
+        .map(|p| p.elements.iter().map(|e| e.id.clone()).collect())
+        .unwrap_or_default()
+}
+
+#[test]
+fn the_villa_coarse_levels_drop_detail_whole_and_keep_what_carries_weight() {
+    let villa = building(Scene::Villa).expect("villa builds");
+    let ladder = ashlar::LodPolicy::ladder();
+    let level = |index: usize| {
+        villa
+            .simplified(&ladder[index])
+            .expect("the villa simplifies")
+            .expect("the villa survives the level")
+    };
+
+    // Level 1 (to 250 m): a shutter is a solid painted leaf, its 55 mm slats
+    // gone, and the window keeps its stone surround.
+    let one = level(1);
+    for part in [
+        "villa:window-ground",
+        "villa:window-upper",
+        "villa:window-blind",
+    ] {
+        let ids = element_ids(&one, part);
+        assert!(
+            ids.iter().any(|id| id == "shutters"),
+            "{part} at level 1: {ids:?}"
+        );
+        assert!(
+            ids.iter().any(|id| id == "surround"),
+            "{part} at level 1: {ids:?}"
+        );
+        assert!(
+            !ids.iter().any(|id| id.starts_with("louvres")),
+            "{part} keeps its slats at level 1: {ids:?}"
+        );
+    }
+
+    // Level 2 (beyond): the portico roof survives, so its columns do; the
+    // chimney stays on the skyline; nothing of a window or a door's
+    // architrave hangs on where the window has gone.
+    let two = level(2);
+    let portico = element_ids(&two, "villa:portico");
+    assert!(
+        portico.iter().any(|id| id.starts_with("roof_")),
+        "{portico:?}"
+    );
+    let column = element_ids(&two, "villa:column");
+    assert!(
+        column.iter().any(|id| id == "shaft"),
+        "columns at level 2: {column:?}"
+    );
+    let chimney = element_ids(&two, "villa:chimney");
+    for piece in ["stack", "stonework", "cap"] {
+        assert!(
+            chimney.iter().any(|id| id == piece),
+            "chimney at level 2: {chimney:?}"
+        );
+    }
+    for part in [
+        "villa:window-ground",
+        "villa:window-upper",
+        "villa:window-blind",
+    ] {
+        assert!(
+            element_ids(&two, part).is_empty(),
+            "{part} at level 2: {:?}",
+            element_ids(&two, part)
+        );
+    }
+    for part in ["villa:front-door", "villa:garden-door"] {
+        let ids = element_ids(&two, part);
+        assert!(
+            !ids.iter()
+                .any(|id| id == "architrave" || id == "door_frame" || id == "consoles"),
+            "{part} at level 2: {ids:?}"
+        );
+    }
+}
+
+/// Writes each ladder level's recipe as RON to `target/villa-levels`, for
+/// rendering a level with `ashlar-preview --recipe`.
+#[test]
+#[ignore = "writes files for a render; run by hand"]
+fn dump_villa_levels() {
+    let villa = building(Scene::Villa).expect("villa builds");
+    let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/villa-levels");
+    std::fs::create_dir_all(&out).expect("out dir");
+    for (index, policy) in ashlar::LodPolicy::ladder().iter().enumerate() {
+        let level = villa
+            .simplified(policy)
+            .expect("simplifies")
+            .expect("survives");
+        std::fs::write(
+            out.join(format!("villa-{index}.ron")),
+            ron::ser::to_string_pretty(level.recipe(), ron::ser::PrettyConfig::default())
+                .expect("serialises"),
+        )
+        .expect("writes");
+    }
+}
+
+#[test]
+fn every_simplified_villa_element_meshes_to_a_closed_solid() {
+    use ashlar::GeometryMesher;
+    let villa = building(Scene::Villa).expect("villa builds");
+    let mesher = ManifoldMesher::default();
+    for policy in &ashlar::LodPolicy::ladder() {
+        let simplified = villa
+            .simplified(policy)
+            .expect("the villa simplifies")
+            .expect("the villa survives the level");
+        for part in &simplified.recipe().parts {
+            for element in &part.elements {
+                let mesh = mesher
+                    .mesh(&element.geometry)
+                    .unwrap_or_else(|error| panic!("{}/{}: {error}", part.id, element.id));
+                assert_closed(
+                    &format!("{}/{} at {policy:?}", part.id, element.id),
+                    &[&mesh],
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_villa_dressing_fights_nothing_for_depth() {
+    // The stonework, windows, doors, portico, roof and chimney put no visible
+    // face on a plane another material's face shares, against each other or
+    // against the floorplan's walls. Pairs inside the floorplan's own output
+    // (`wall_*`, `floor_*`, `ceil_*`, `slab_apron_*`) are its business.
+    let villa = building(Scene::Villa).expect("the villa builds");
+    let meshed = mesh_building(&villa, &ManifoldMesher::default()).expect("the villa meshes");
+    let generated = |label: &str| {
+        ["wall_", "floor_", "ceil_", "slab_apron_"]
+            .iter()
+            .any(|prefix| label.starts_with(&format!("instances[{prefix}")))
+    };
+    let fights: Vec<_> = meshed
+        .coplanar_overlaps()
+        .into_iter()
+        .filter(|overlap| !overlap.covered && !overlap.same_binding())
+        .filter(|overlap| !(generated(&overlap.first) && generated(&overlap.second)))
+        .collect();
+    for overlap in &fights {
+        println!(
+            "{} ({}) / {} ({}): {:.4} m^2 at {:?} facing {:?}",
+            overlap.first,
+            overlap.first_binding.material,
+            overlap.second,
+            overlap.second_binding.material,
+            overlap.area,
+            overlap.point,
+            overlap.normal
+        );
+    }
+    assert!(
+        fights.is_empty(),
+        "{} visible coplanar fights",
+        fights.len()
     );
 }
 

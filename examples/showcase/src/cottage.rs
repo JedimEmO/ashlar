@@ -1,12 +1,29 @@
-//! A two-storey walkable half-timbered rustic cottage / village inn authored
-//! with [`Floorplan`], [`Stair`], [`Railing`], [`Roof`] (`RoofStyle::Gable`),
-//! proud exposed oak framing, stone chimney stack, and furnished rooms.
+//! A two-storey walkable timber-framed cottage authored with [`Floorplan`],
+//! [`Stair`] and [`Railing`], dressed outside as a built thing rather than a
+//! box: a weathered stone plinth, a close-studded oak frame of real section
+//! standing proud of lime-washed infill, moulded bressummer and wall plate,
+//! leaded casements set back in their reveals with weathered oak sills, plank
+//! doors on strap hinges, a pitched plain-tile roof with thickness, rafter
+//! feet, bargeboards, finials, ridge tiles and cast-iron rainwater goods, an
+//! external stone chimney breast with a brick shaft and pots, and a framed
+//! gabled porch on braced posts.
+//!
+//! Dimensions are real-world. Oak posts and rails are 0.18–0.25 m on the face
+//! and studs 0.14–0.18 m, all standing 35 mm proud of the wall and 20 mm proud
+//! of the lime-plaster infill; the bressummer is 0.30 m and the
+//! wall plate 0.25 m. Ground windows are 1.0–1.4 m wide and 1.2 m tall on a
+//! 1.0 m sill, upper ones 1.35 m tall tucked under the wall plate; doors are
+//! 0.95–1.0 m by 2.2 m. The roof is pitched at 42 degrees with a 0.45 m eaves
+//! overhang and 0.35 m verges; plain clay tiles are laid in 0.24 m courses on
+//! a 25 mm deck. The stone plinth stands 0.50 m and projects 75 mm.
 
-use ashlar::glam::DQuat;
+use std::f64::consts::{FRAC_PI_2, PI};
+
+use ashlar::glam::{DMat3, DQuat, DVec3};
 use ashlar::{
     Building, Collision, Cutout, DoorSpec, Element, Floorplan, Geometry, Instance, MergeGroup,
-    Part, Pose, Railing, Roof, RoofStyle, RoomSpec, Stair, StoreyPlan, UvMode, ValidationError,
-    WindowSpec, ZoneId,
+    Part, Pose, Profile2D, Railing, RoomSpec, Spine3D, Stair, StoreyPlan, UvMode, UvTransform,
+    ValidationError, WindowSpec, ZoneId,
 };
 
 use crate::furnishings::{
@@ -31,10 +48,320 @@ const PART_WALL: f64 = 0.14;
 const W: f64 = 9.60;
 /// Interior Z span (`7.00 m`).
 const D: f64 = 7.00;
-/// Steep gable ridge rise above eaves.
-const ROOF_RISE: f64 = 2.95;
 
-/// Build the two-storey walkable half-timbered cottage with interior furnishings.
+/// Outer plaster faces of the four walls.
+const X0: f64 = -EXT_WALL;
+const X1: f64 = W + EXT_WALL;
+const Z0: f64 = -EXT_WALL;
+const Z1: f64 = D + EXT_WALL;
+/// Top of the walls, where the wall plate is and the rafters seat.
+const EAVE_Y: f64 = UPPER_Y + UPPER_CLEAR;
+/// Ridge line along X, over the middle of the plan.
+const RIDGE_Z: f64 = D * 0.5;
+
+/// Roof pitch: 42 degrees, the bottom of the range for plain clay tiles.
+const PITCH_DEGREES: f64 = 42.0;
+/// Horizontal eaves overhang past the wall face.
+const EAVES: f64 = 0.45;
+/// Horizontal verge overhang past the gable face.
+const VERGE: f64 = 0.35;
+/// Tile layer thickness (a double-lapped plain tile course).
+const TILE_T: f64 = 0.05;
+/// Sarking deck under the tiles.
+const DECK_T: f64 = 0.025;
+/// How far tiles oversail the deck and bargeboards at a verge or eave.
+const TILE_LAP: f64 = 0.03;
+
+/// Stone plinth: top height and projection past the plaster.
+const PLINTH_TOP: f64 = 0.50;
+const PLINTH_OUT: f64 = 0.075;
+
+/// Oak framing on the face: how far members stand proud of the plaster.
+const PROUD: f64 = 0.035;
+/// Lime-plaster infill: 15 mm proud of the wall, so the oak stands 20 mm
+/// proud of it. Each panel is its own face, so its baked sky visibility is
+/// read at its own corners rather than at wall vertices that lie under a
+/// post. Its back is let 4 mm into the wall, so it shares no plane with the
+/// backs of the members laid over it.
+const INFILL_W: [f64; 2] = [-0.004, 0.015];
+/// How far an infill panel stops short of the members round it, so its
+/// edges share no plane with the ends of the rails and studs laid over it.
+const INFILL_GAP: f64 = 0.002;
+/// Arris chamfer on framing members.
+const ARRIS: f64 = 0.012;
+/// Corner post width on each face.
+const CORNER: f64 = 0.24;
+/// Jamb post width beside an opening.
+const JAMB: f64 = 0.18;
+/// Intermediate post width.
+const BAY_POST: f64 = 0.20;
+/// Stud width.
+const STUD: f64 = 0.16;
+/// Brace width (perpendicular to its length).
+const BRACE: f64 = 0.16;
+/// Widest bay between posts before another post goes in.
+const MAX_BAY: f64 = 2.4;
+
+/// Sole plate on the plinth.
+const SOLE: [f64; 2] = [PLINTH_TOP, 0.68];
+/// Bressummer (girt) at the first floor, moulded and heavier than the rest.
+const GIRT: [f64; 2] = [3.00, 3.30];
+/// Wall plate under the eaves; the upper windows' heads.
+const PLATE: [f64; 2] = [5.67, EAVE_Y];
+
+/// Door height and window heights (sills and heads lie on the rails).
+const DOOR_H: f64 = 2.20;
+const GROUND_SILL: f64 = 1.00;
+const GROUND_WIN_H: f64 = 1.20;
+const UPPER_SILL: f64 = 1.05;
+const UPPER_WIN_H: f64 = 1.35;
+
+/// Window joinery, `w` measured outward from the plaster face.
+const CASE_F: f64 = 0.06;
+const CASE_W: [f64; 2] = [-0.145, -0.07];
+/// Mullions and transoms step back from the frame's faces, and from each
+/// other's, so no two members of one casement share a face plane.
+const MULLION_W: [f64; 2] = [CASE_W[0] + 0.006, CASE_W[1] - 0.006];
+const TRANSOM_W: [f64; 2] = [CASE_W[0] + 0.011, CASE_W[1] - 0.011];
+const LEAD_W: [f64; 2] = [-0.114, -0.098];
+const GLASS_W: [f64; 2] = [-0.1095, -0.1025];
+const CAME: f64 = 0.012;
+
+/// One side of the house. `u` runs along the face (X on the front and back, Z
+/// on the gables), `v` is height and `w` is distance outward from the plaster.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Face {
+    Front,
+    Back,
+    West,
+    East,
+}
+
+impl Face {
+    const ALL: [Self; 4] = [Self::Front, Self::Back, Self::West, Self::East];
+
+    fn point(self, u: f64, v: f64, w: f64) -> [f64; 3] {
+        match self {
+            Self::Front => [u, v, Z0 - w],
+            Self::Back => [u, v, Z1 + w],
+            Self::West => [X0 - w, v, u],
+            Self::East => [X1 + w, v, u],
+        }
+    }
+
+    fn span(self) -> [f64; 2] {
+        match self {
+            Self::Front | Self::Back => [X0, X1],
+            Self::West | Self::East => [Z0, Z1],
+        }
+    }
+
+    /// An axis-aligned block over `u`, `v` and `w` ranges on this face.
+    fn block(self, u: [f64; 2], v: [f64; 2], w: [f64; 2], bevel: f64) -> Geometry {
+        let first = DVec3::from(self.point(u[0], v[0], w[0]));
+        let second = DVec3::from(self.point(u[1], v[1], w[1]));
+        boxed(first.min(second), first.max(second), bevel)
+    }
+
+    /// An oak member standing `PROUD` off the plaster: a section with its two
+    /// front arrises chamfered (the back lies on the wall and is never seen),
+    /// extruded along its length. `u` and `v` are its extent on the face.
+    fn member(self, run: Run, u: [f64; 2], v: [f64; 2]) -> Geometry {
+        let (across, along) = match run {
+            Run::Up => (u, v),
+            Run::Along => (v, u),
+        };
+        let (w0, w1) = (0.0, PROUD);
+        let section = [
+            [across[0], w0],
+            [across[1], w0],
+            [across[1], w1 - ARRIS],
+            [across[1] - ARRIS, w1],
+            [across[0] + ARRIS, w1],
+            [across[0], w1 - ARRIS],
+        ];
+        let length = along[1] - along[0];
+        match (run, self) {
+            // Extruded straight up `+Y` from a section in plan.
+            (Run::Up, _) => {
+                let plan = section.map(|[a, w]| {
+                    let p = self.point(a, 0.0, w);
+                    [p[0], p[2]]
+                });
+                Geometry::extrude(plan, length).placed(Pose::at([0.0, along[0], 0.0]))
+            }
+            // Turned a quarter about `Z` so `+Y` runs along `+X`: section
+            // `x` is `-v` and `z` stays `z`.
+            (Run::Along, Self::Front | Self::Back) => {
+                let section = section.map(|[a, w]| {
+                    let p = self.point(0.0, a, w);
+                    [-p[1], p[2]]
+                });
+                Geometry::extrude(section, length).placed(
+                    Pose::at([along[0], 0.0, 0.0]).rotated(DQuat::from_rotation_z(-FRAC_PI_2)),
+                )
+            }
+            // Turned a quarter about `X` so `+Y` runs along `+Z`: section
+            // `x` stays `x` and `z` is `-v`.
+            (Run::Along, Self::West | Self::East) => {
+                let section = section.map(|[a, w]| {
+                    let p = self.point(0.0, a, w);
+                    [p[0], -p[1]]
+                });
+                Geometry::extrude(section, length).placed(
+                    Pose::at([0.0, 0.0, along[0]]).rotated(DQuat::from_rotation_x(FRAC_PI_2)),
+                )
+            }
+        }
+    }
+
+    /// A convex outline in `(u, v)` extruded over a `w` range.
+    fn prism(self, outline: &[[f64; 2]], w: [f64; 2]) -> Geometry {
+        Geometry::hull(
+            outline
+                .iter()
+                .flat_map(|&[u, v]| [self.point(u, v, w[0]), self.point(u, v, w[1])]),
+        )
+    }
+}
+
+/// A box between two corners, chamfered when the bevel fits.
+fn boxed(lo: DVec3, hi: DVec3, bevel: f64) -> Geometry {
+    let size = (hi - lo).to_array();
+    let thinnest = size.iter().copied().fold(f64::INFINITY, f64::min);
+    let solid = if bevel > 0.0 && bevel < thinnest * 0.5 - 1e-6 {
+        Geometry::chamfered_cuboid(size, bevel)
+    } else {
+        Geometry::cuboid(size)
+    };
+    solid.placed(Pose::at(lo.to_array()))
+}
+
+/// A door or window in an exterior wall, the one source for the floorplan's
+/// opening and the joinery, frame and plinth around it.
+#[derive(Clone, Copy, Debug)]
+struct Opening {
+    id: &'static str,
+    face: Face,
+    storey: usize,
+    centre: f64,
+    width: f64,
+    door: bool,
+}
+
+impl Opening {
+    const fn door(id: &'static str, face: Face, centre: f64, width: f64) -> Self {
+        Self {
+            id,
+            face,
+            storey: 0,
+            centre,
+            width,
+            door: true,
+        }
+    }
+
+    const fn window(id: &'static str, face: Face, storey: usize, centre: f64, width: f64) -> Self {
+        Self {
+            id,
+            face,
+            storey,
+            centre,
+            width,
+            door: false,
+        }
+    }
+
+    fn u(&self) -> [f64; 2] {
+        [
+            self.centre - self.width * 0.5,
+            self.centre + self.width * 0.5,
+        ]
+    }
+
+    fn floor(&self) -> f64 {
+        if self.storey == 0 { GROUND_Y } else { UPPER_Y }
+    }
+
+    fn sill_above_floor(&self) -> f64 {
+        if self.storey == 0 {
+            GROUND_SILL
+        } else {
+            UPPER_SILL
+        }
+    }
+
+    fn height(&self) -> f64 {
+        match (self.door, self.storey) {
+            (true, _) => DOOR_H,
+            (false, 0) => GROUND_WIN_H,
+            (false, _) => UPPER_WIN_H,
+        }
+    }
+
+    fn v(&self) -> [f64; 2] {
+        let bottom = if self.door {
+            self.floor()
+        } else {
+            self.floor() + self.sill_above_floor()
+        };
+        [bottom, bottom + self.height()]
+    }
+
+    /// Where the floorplan wants it: on the room line of its wall.
+    fn at(&self) -> [f64; 2] {
+        match self.face {
+            Face::Front => [self.centre, 0.0],
+            Face::Back => [self.centre, D],
+            Face::West => [0.0, self.centre],
+            Face::East => [W, self.centre],
+        }
+    }
+}
+
+/// Every exterior opening. Ground windows share a 1.22 m sill and the 2.42 m
+/// door head; upper windows share a 4.32 m sill and the 5.67 m wall plate.
+const OPENINGS: [Opening; 14] = [
+    Opening::door("front-door", Face::Front, 2.30, 1.00),
+    Opening::door("back-door", Face::Back, 3.60, 0.95),
+    Opening::window("win-hall-front", Face::Front, 0, 4.25, 1.20),
+    Opening::window("win-parlour-front", Face::Front, 0, 7.50, 1.40),
+    Opening::window("win-pantry-east", Face::East, 0, 5.60, 1.10),
+    Opening::window("win-pantry-back", Face::Back, 0, 7.50, 1.30),
+    Opening::window("win-hall-west", Face::West, 0, 5.95, 1.00),
+    Opening::window("win-landing-front", Face::Front, 1, 2.30, 1.20),
+    Opening::window("win-chamber-front-a", Face::Front, 1, 5.95, 1.20),
+    Opening::window("win-chamber-front-b", Face::Front, 1, 8.35, 1.20),
+    Opening::window("win-landing-back", Face::Back, 1, 2.30, 1.20),
+    Opening::window("win-garret-back", Face::Back, 1, 7.10, 1.30),
+    Opening::window("win-garret-east", Face::East, 1, 5.60, 1.10),
+    Opening::window("win-landing-west", Face::West, 1, 5.95, 1.00),
+];
+
+/// The chimney breast in front of the east wall: `(storey, [z0, z1])`. The
+/// frame stops at posts either side of it.
+const CHIMNEY_Z: f64 = 2.10;
+const CHIMNEY_BLANKS: [(usize, [f64; 2]); 2] = [(0, [1.24, 2.96]), (1, [1.46, 2.74])];
+
+fn pitch() -> (f64, f64, f64) {
+    let theta = PITCH_DEGREES.to_radians();
+    (theta.sin(), theta.cos(), theta.tan())
+}
+
+/// Height of the deck's underside over the plaster line, so the rafters seat
+/// on the wall plate's outer edge.
+fn rise_under() -> f64 {
+    let (_, _, tan) = pitch();
+    (RIDGE_Z - Z0) * tan
+}
+
+/// Height of the tile surface at the ridge.
+fn ridge_top() -> f64 {
+    let (_, cos, _) = pitch();
+    EAVE_Y + (TILE_T + DECK_T) / cos + rise_under()
+}
+
+/// Build the two-storey walkable timber-framed cottage with interior furnishings.
 ///
 /// # Errors
 ///
@@ -42,7 +369,8 @@ const ROOF_RISE: f64 = 2.95;
 #[allow(
     clippy::too_many_lines,
     clippy::similar_names,
-    reason = "complete two-storey half-timbered cottage recipe with framing, chimney and room furnishings"
+    reason = "the whole cottage: plan, envelope parts, roof, porch and room furnishings; \
+              stair-well corners named by axis"
 )]
 pub fn building() -> Result<Building, ValidationError> {
     let stair = Stair::straight("cottage:stair", GROUND_CLEAR + SLAB, 1.02)
@@ -58,7 +386,7 @@ pub fn building() -> Result<Building, ValidationError> {
     let well_w = stair_w + 0.12;
     let well_d = stair_run + 0.28;
 
-    let ground = StoreyPlan::new("ground", 0, GROUND_Y, GROUND_CLEAR)
+    let mut ground = StoreyPlan::new("ground", 0, GROUND_Y, GROUND_CLEAR)
         .room(RoomSpec::rect(
             "hall",
             [0.0, 0.0],
@@ -83,18 +411,11 @@ pub fn building() -> Result<Building, ValidationError> {
             "stone_floor",
             "ceiling",
         ))
-        .door(DoorSpec::new("front-door", [2.30, 0.0]).size(1.12, 2.20))
-        .door(DoorSpec::new("back-door", [3.60, D]).size(1.05, 2.15))
         .door(DoorSpec::new("door-hall-parlour", [5.4, 2.10]).size(1.05, 2.15))
         .door(DoorSpec::new("door-hall-pantry", [5.4, 5.60]).size(0.95, 2.15))
-        .door(DoorSpec::new("door-parlour-pantry", [7.50, 4.2]).size(1.00, 2.15))
-        .window(WindowSpec::new("win-hall-front", [4.25, 0.0]).dimensions(1.20, 1.30, 0.90))
-        .window(WindowSpec::new("win-parlour-front", [7.50, 0.0]).dimensions(1.45, 1.30, 0.90))
-        .window(WindowSpec::new("win-pantry-east", [W, 5.60]).dimensions(1.15, 1.15, 0.95))
-        .window(WindowSpec::new("win-pantry-back", [7.50, D]).dimensions(1.30, 1.15, 0.95))
-        .window(WindowSpec::new("win-hall-west", [0.0, 5.95]).dimensions(1.00, 1.25, 0.92));
+        .door(DoorSpec::new("door-parlour-pantry", [7.50, 4.2]).size(1.00, 2.15));
 
-    let upper = StoreyPlan::new("upper", 1, UPPER_Y, UPPER_CLEAR)
+    let mut upper = StoreyPlan::new("upper", 1, UPPER_Y, UPPER_CLEAR)
         .cutout(Cutout::rect(
             "stairwell",
             [well_x0, well_z0],
@@ -128,14 +449,27 @@ pub fn building() -> Result<Building, ValidationError> {
             "ceiling",
         ))
         .door(DoorSpec::new("door-landing-chamber", [4.5, 2.10]).size(0.95, 2.08))
-        .door(DoorSpec::new("door-landing-garret", [4.5, 5.60]).size(0.95, 2.08))
-        .window(WindowSpec::new("win-landing-front", [2.30, 0.0]).dimensions(1.20, 1.25, 0.85))
-        .window(WindowSpec::new("win-chamber-front-a", [5.95, 0.0]).dimensions(1.20, 1.25, 0.85))
-        .window(WindowSpec::new("win-chamber-front-b", [8.35, 0.0]).dimensions(1.20, 1.25, 0.85))
-        .window(WindowSpec::new("win-landing-back", [2.30, D]).dimensions(1.20, 1.25, 0.85))
-        .window(WindowSpec::new("win-garret-back", [7.10, D]).dimensions(1.30, 1.20, 0.88))
-        .window(WindowSpec::new("win-garret-east", [W, 5.60]).dimensions(1.15, 1.20, 0.88))
-        .window(WindowSpec::new("win-landing-west", [0.0, 5.95]).dimensions(1.00, 1.20, 0.88));
+        .door(DoorSpec::new("door-landing-garret", [4.5, 5.60]).size(0.95, 2.08));
+
+    // The exterior openings: the plan cuts them and publishes their portals;
+    // the oak frame, joinery and doors below dress them.
+    for op in &OPENINGS {
+        if op.door {
+            let door = DoorSpec::new(op.id, op.at())
+                .size(op.width, op.height())
+                .with_casing(false);
+            ground = ground.door(door);
+        } else {
+            let window = WindowSpec::new(op.id, op.at())
+                .dimensions(op.width, op.height(), op.sill_above_floor())
+                .with_glazing(false);
+            if op.storey == 0 {
+                ground = ground.window(window);
+            } else {
+                upper = upper.window(window);
+            }
+        }
+    }
 
     let railing_part = Railing::new(
         "cottage:well-railing",
@@ -151,26 +485,7 @@ pub fn building() -> Result<Building, ValidationError> {
     .zone(ZoneId::Room("landing".into()))
     .build()?;
 
-    let roof_w = W + 2.0 * EXT_WALL;
-    let roof_d = D + 2.0 * EXT_WALL;
-    let roof_part = Roof::new(
-        "cottage:roof",
-        RoofStyle::Gable {
-            ridge_along_x: true,
-        },
-        [roof_w, roof_d],
-        ROOF_RISE,
-    )
-    .overhang(0.52)
-    .slots("roof", "facade", "timber_frame")
-    .build()?;
-
-    let plinth_part = build_stone_plinth()?;
-    let framing_part = build_half_timber_framing()?;
-    let porch_part = build_timber_porch()?;
-    let chimney_part = build_chimney_stack()?;
-
-    // Interior furniture parts, tagged `.interior()` and bound to their room zones!
+    // Interior furniture parts, tagged `.interior()` and bound to their room zones.
     let hall_table = refectory_table_set("cottage:hall-table", "hall")?;
     let hall_chest = storage_chest("cottage:hall-chest", "hall")?;
     let parlour_hearth = hearth_fireplace("cottage:parlour-hearth", "parlour")?;
@@ -181,13 +496,36 @@ pub fn building() -> Result<Building, ValidationError> {
     let chamber_chest = storage_chest("cottage:chamber-chest", "chamber")?;
     let garret_shelf = bookshelf("cottage:garret-shelf", "garret")?;
 
-    let builder = Floorplan::new("showcase:timber-cottage")
+    let (sin, cos, tan) = pitch();
+    let eave_y = EAVE_Y + (TILE_T + DECK_T) / cos - EAVES * tan;
+    let slope_len = (RIDGE_Z - Z0 + EAVES) / cos;
+    let roof_len = X1 - X0 + 2.0 * VERGE;
+    let front_slope = Pose::at([X0 - VERGE, eave_y, Z0 - EAVES])
+        .rotated(slope_frame(DVec3::X, DVec3::new(0.0, sin, cos)));
+    let back_slope = Pose::at([X1 + VERGE, eave_y, Z1 + EAVES])
+        .rotated(slope_frame(DVec3::NEG_X, DVec3::new(0.0, sin, -cos)));
+    let roof_slope = roof_slope(&SlopeSpec {
+        id: "cottage:roof-slope",
+        length: roof_len,
+        slope: slope_len,
+        rafters: [VERGE + 0.12, roof_len - VERGE - 0.12],
+        rafter_spacing: 0.45,
+        rafter_length: EAVES / cos + 0.30,
+        barges: [true, true],
+        barge_depth: 0.26,
+    })?;
+
+    let porch = Porch::new();
+
+    let mut builder = Floorplan::new("showcase:timber-cottage")
         .wall_thicknesses(EXT_WALL, PART_WALL)
         .slab_thickness(SLAB)
         .material("facade", "showcase:lime-wash")
         .material("structure", "library:ashlar-blocks")
         .material("stone_plinth", "library:ashlar-blocks")
+        .material("chimney_brick", "library:brick")
         .material("timber_frame", "showcase:dark-oak")
+        .material("door", "showcase:dark-oak")
         .material("plaster", "showcase:interior-plaster")
         .material("ceiling", "showcase:interior-plaster")
         .material("wood_floor", "library:wood-floor")
@@ -218,44 +556,101 @@ pub fn building() -> Result<Building, ValidationError> {
                 .placed(Pose::at([0.0, UPPER_Y, 0.0]))
                 .group("upper"),
         )
-        .part(plinth_part)
+        .part(build_stone_plinth()?)
         .instance(
             Instance::new("stone_plinth", "cottage:plinth")
                 .placed(Pose::default())
                 .group("ground"),
         )
-        .part(framing_part)
+        .part(build_doors()?)
         .instance(
-            Instance::new("timber_framing", "cottage:framing")
+            Instance::new("doors", "cottage:doors")
                 .placed(Pose::default())
-                .group("upper"),
-        )
-        .part(porch_part)
-        .instance(
-            Instance::new("entry_porch", "cottage:porch")
-                .placed(Pose::at([2.30, 0.0, -EXT_WALL]))
                 .group("ground"),
         )
-        .part(chimney_part)
+        .part(build_back_step()?)
+        .instance(
+            Instance::new("back_step", "cottage:back-step")
+                .placed(Pose::at([3.60, 0.0, Z1]))
+                .group("ground"),
+        )
+        .part(porch.frame()?)
+        .instance(
+            Instance::new("entry_porch", "cottage:porch")
+                .placed(Pose::at([porch.x, 0.0, Z0]))
+                .group("ground"),
+        )
+        .part(porch.slope(true)?)
+        .part(porch.slope(false)?);
+    for (storey, group) in [(0, "ground"), (1, "upper")] {
+        builder = builder
+            .part(build_oak_frame(storey)?)
+            .instance(
+                Instance::new(
+                    format!("timber_framing_{group}"),
+                    format!("cottage:framing-{storey}"),
+                )
+                .placed(Pose::default())
+                .group(group),
+            )
+            .part(build_windows(storey)?)
+            .instance(
+                Instance::new(
+                    format!("windows_{group}"),
+                    format!("cottage:windows-{storey}"),
+                )
+                .placed(Pose::default())
+                .group(group),
+            );
+    }
+    // The gable framing stands above the wall plate, so a storey cut that
+    // lifts the roof takes it too.
+    builder = builder.part(build_oak_frame(2)?).instance(
+        Instance::new("timber_framing_gables", "cottage:framing-2")
+            .placed(Pose::default())
+            .group("roof"),
+    );
+    for (id, part, pose) in porch.slope_poses() {
+        builder = builder.instance(Instance::new(id, part).placed(pose).group("ground"));
+    }
+    builder = builder
+        .part(build_chimney_stack()?)
         .instance(
             Instance::new("chimney", "cottage:chimney")
-                .placed(Pose::at([W + EXT_WALL, 0.0, 2.10]))
+                .placed(Pose::at([X1, 0.0, CHIMNEY_Z]))
                 .group("roof"),
         )
-        .part(roof_part)
+        .part(build_chimney_pot()?);
+    for (id, dz) in [("chimney_pot_a", -0.19), ("chimney_pot_b", 0.19)] {
+        builder = builder.instance(
+            Instance::new(id, "cottage:chimney-pot")
+                .placed(Pose::at([X1 + 0.27, CHIMNEY_TOP, CHIMNEY_Z + dz]))
+                .group("roof"),
+        );
+    }
+    builder = builder
+        .part(roof_slope)
+        .instance(
+            Instance::new("roof_front", "cottage:roof-slope")
+                .placed(front_slope)
+                .group("roof"),
+        )
+        .instance(
+            Instance::new("roof_back", "cottage:roof-slope")
+                .placed(back_slope)
+                .group("roof"),
+        )
+        .part(build_roof_body(eave_y)?)
         .instance(
             Instance::new("roof", "cottage:roof")
-                .placed(Pose::at([-EXT_WALL, UPPER_Y + UPPER_CLEAR, -EXT_WALL]))
+                .placed(Pose::default())
                 .group("roof"),
         )
         // Ground-floor interior furnishings
         .part(hall_table)
         .instance(
             Instance::new("hall_table", "cottage:hall-table")
-                .placed(
-                    Pose::at([3.35, GROUND_Y, 3.05])
-                        .rotated(DQuat::from_rotation_y(std::f64::consts::FRAC_PI_2)),
-                )
+                .placed(Pose::at([3.35, GROUND_Y, 3.05]).rotated(DQuat::from_rotation_y(FRAC_PI_2)))
                 .group("ground"),
         )
         .part(hall_chest)
@@ -268,8 +663,7 @@ pub fn building() -> Result<Building, ValidationError> {
         .instance(
             Instance::new("parlour_hearth", "cottage:parlour-hearth")
                 .placed(
-                    Pose::at([W - 0.58, GROUND_Y, 2.10])
-                        .rotated(DQuat::from_rotation_y(std::f64::consts::FRAC_PI_2)),
+                    Pose::at([W - 0.58, GROUND_Y, 2.10]).rotated(DQuat::from_rotation_y(FRAC_PI_2)),
                 )
                 .group("ground"),
         )
@@ -282,10 +676,7 @@ pub fn building() -> Result<Building, ValidationError> {
         .part(pantry_chest)
         .instance(
             Instance::new("pantry_chest", "cottage:pantry-chest")
-                .placed(
-                    Pose::at([8.85, GROUND_Y, 4.75])
-                        .rotated(DQuat::from_rotation_y(std::f64::consts::FRAC_PI_2)),
-                )
+                .placed(Pose::at([8.85, GROUND_Y, 4.75]).rotated(DQuat::from_rotation_y(FRAC_PI_2)))
                 .group("ground"),
         )
         // Upper-floor interior furnishings
@@ -299,8 +690,7 @@ pub fn building() -> Result<Building, ValidationError> {
         .instance(
             Instance::new("chamber_bed", "cottage:chamber-bed")
                 .placed(
-                    Pose::at([W - 0.08, UPPER_Y, 2.05])
-                        .rotated(DQuat::from_rotation_y(-std::f64::consts::FRAC_PI_2)),
+                    Pose::at([W - 0.08, UPPER_Y, 2.05]).rotated(DQuat::from_rotation_y(-FRAC_PI_2)),
                 )
                 .group("upper"),
         )
@@ -313,323 +703,1657 @@ pub fn building() -> Result<Building, ValidationError> {
         .part(garret_shelf)
         .instance(
             Instance::new("garret_shelf", "cottage:garret-shelf")
-                .placed(
-                    Pose::at([6.10, UPPER_Y, 4.54])
-                        .rotated(DQuat::from_rotation_y(std::f64::consts::PI)),
-                )
+                .placed(Pose::at([6.10, UPPER_Y, 4.54]).rotated(DQuat::from_rotation_y(PI)))
                 .group("upper"),
         );
 
     builder.build()
 }
 
-/// Dressed ashlar stone plinth collar standing `4.5 cm` proud around the cottage foot,
-/// interrupted cleanly at the front and back doorways.
-fn build_stone_plinth() -> Result<Part, ValidationError> {
-    let h = 0.56;
-    let out = 0.045;
-    let x_min = -EXT_WALL - out;
-    let x_max = W + EXT_WALL + out;
-    let z_min = -EXT_WALL - out;
-    let z_max = D + EXT_WALL + out;
-    let thick = 0.09;
-
-    // Front (`-Z`) left & right of front door (`2.30 ± 0.62`)
-    let f_left = Geometry::chamfered_cuboid([1.64 - x_min, h, thick], 0.012)
-        .placed(Pose::at([x_min, 0.0, z_min]));
-    let f_right = Geometry::chamfered_cuboid([x_max - 2.96, h, thick], 0.012)
-        .placed(Pose::at([2.96, 0.0, z_min]));
-
-    // Back (`+Z`) left & right of back door (`3.60 ± 0.60`)
-    let b_left = Geometry::chamfered_cuboid([3.00 - x_min, h, thick], 0.012).placed(Pose::at([
-        x_min,
-        0.0,
-        z_max - thick,
-    ]));
-    let b_right = Geometry::chamfered_cuboid([x_max - 4.20, h, thick], 0.012).placed(Pose::at([
-        4.20,
-        0.0,
-        z_max - thick,
-    ]));
-
-    // West (`-X`) & East (`+X`) full-depth runs
-    let west = Geometry::chamfered_cuboid([thick, h, z_max - z_min], 0.012)
-        .placed(Pose::at([x_min, 0.0, z_min]));
-    let east = Geometry::chamfered_cuboid([thick, h, z_max - z_min], 0.012).placed(Pose::at([
-        x_max - thick,
-        0.0,
-        z_min,
-    ]));
-
-    let combined = f_left
-        .union(f_right)
-        .union(b_left)
-        .union(b_right)
-        .union(west)
-        .union(east);
-
-    Part::builder("cottage:plinth")
-        .element(
-            Element::new("plinth_collar", combined, "stone_plinth")
-                .uv(UvMode::Box)
-                .standalone(),
-        )
-        .build()
+/// The rotation that lays a slope part's `+X` along the eave (`eave`) and its
+/// `+Z` up the slope (`up_slope`), with `+Y` its outward normal. A slope part
+/// is authored flat, so box UVs lay tile courses along the eave in metres
+/// whatever the pitch.
+fn slope_frame(eave: DVec3, up_slope: DVec3) -> DQuat {
+    let normal = up_slope.cross(eave);
+    DQuat::from_mat3(&DMat3::from_cols(eave, normal, up_slope))
 }
 
-/// Exposed dark-oak half-timber framing (`posts`, `jetty bressummer`, `wall plates`,
-/// `diagonal braces`, and `gable king-post trusses`) standing `4 cm` proud of the
-/// lime-wash facade so every beam casts crisp shadows with zero coplanar overlap!
-#[allow(
-    clippy::too_many_lines,
-    reason = "complete four-elevation oak post, beam, diagonal brace and gable truss assembly"
-)]
-fn build_half_timber_framing() -> Result<Part, ValidationError> {
-    let proud = 0.040;
-    let depth = 0.065;
-    let z_front = -EXT_WALL - proud;
-    let z_back = D + EXT_WALL + proud - depth;
-    let x_west = -EXT_WALL - proud;
-    let x_east = W + EXT_WALL + proud - depth;
-    let eave_y = UPPER_Y + UPPER_CLEAR;
-    let jetty_y = GROUND_Y + GROUND_CLEAR - 0.02;
-
-    let mut beams: Option<Geometry> = None;
-    let mut push = |g: Geometry| {
-        beams = Some(match beams.take() {
-            Some(acc) => acc.union(g),
-            None => g,
-        });
-    };
-
-    // 1. Horizontal mid-storey jetty bressummer belt & upper eaves wall-plate all around!
-    let full_w = W + 2.0 * (EXT_WALL + proud + 0.02);
-    let full_d = D + 2.0 * (EXT_WALL + proud + 0.02);
-    let belt_min = -EXT_WALL - proud - 0.02;
-
-    for (by, bh, extra) in [(jetty_y, 0.24, 0.025), (eave_y - 0.16, 0.16, 0.0)] {
-        push(
-            Geometry::chamfered_cuboid([full_w, bh, depth + extra], 0.008).placed(Pose::at([
-                belt_min,
-                by,
-                z_front - extra,
-            ])),
-        );
-        push(
-            Geometry::chamfered_cuboid([full_w, bh, depth + extra], 0.008)
-                .placed(Pose::at([belt_min, by, z_back])),
-        );
-        push(
-            Geometry::chamfered_cuboid([depth + extra, bh, full_d], 0.008).placed(Pose::at([
-                x_west - extra,
-                by,
-                belt_min,
-            ])),
-        );
-        push(
-            Geometry::chamfered_cuboid([depth + extra, bh, full_d], 0.008)
-                .placed(Pose::at([x_east, by, belt_min])),
-        );
-    }
-
-    // 2. Ground & Upper vertical oak posts on Front (`-Z`) & Back (`+Z`) elevations
-    let ground_post_h = jetty_y - 0.56;
-    for px in [-0.28_f64, 1.32, 3.16, 5.28, 6.40, 8.64, W + 0.14] {
-        push(
-            Geometry::chamfered_cuboid([0.14, ground_post_h, depth], 0.008)
-                .placed(Pose::at([px, 0.56, z_front])),
-        );
-    }
-    for px in [-0.28_f64, 1.32, 3.18, 4.96, 7.10, W + 0.14] {
-        let uh = (eave_y - 0.16) - (jetty_y + 0.24);
-        push(
-            Geometry::chamfered_cuboid([0.14, uh, depth], 0.008).placed(Pose::at([
-                px,
-                jetty_y + 0.24,
-                z_front,
-            ])),
-        );
-    }
-    // Back (`+Z`) posts avoiding back door (`3.60 ± 0.55`) and windows (`2.30`, `7.10..7.50`)
-    for px in [-0.28_f64, 1.30, 4.45, 6.10, 8.45, W + 0.14] {
-        push(
-            Geometry::chamfered_cuboid([0.14, ground_post_h, depth], 0.008)
-                .placed(Pose::at([px, 0.56, z_back])),
-        );
-        let uh = (eave_y - 0.16) - (jetty_y + 0.24);
-        push(
-            Geometry::chamfered_cuboid([0.14, uh, depth], 0.008).placed(Pose::at([
-                px,
-                jetty_y + 0.24,
-                z_back,
-            ])),
-        );
-    }
-
-    // 3. West (`-X`) & East (`+X`) side posts (avoiding windows at `z = 5.60..5.95`)
-    for pz in [-0.28_f64, 1.65, 3.55, 4.80, D + 0.14] {
-        push(
-            Geometry::chamfered_cuboid([depth, ground_post_h, 0.14], 0.008)
-                .placed(Pose::at([x_west, 0.56, pz])),
-        );
-        let uh = (eave_y - 0.16) - (jetty_y + 0.24);
-        push(
-            Geometry::chamfered_cuboid([depth, uh, 0.14], 0.008).placed(Pose::at([
-                x_west,
-                jetty_y + 0.24,
-                pz,
-            ])),
-        );
-    }
-    for pz in [-0.28_f64, 1.15, 3.15, 4.75, D + 0.14] {
-        push(
-            Geometry::chamfered_cuboid([depth, ground_post_h, 0.14], 0.008)
-                .placed(Pose::at([x_east, 0.56, pz])),
-        );
-        let uh = (eave_y - 0.16) - (jetty_y + 0.24);
-        push(
-            Geometry::chamfered_cuboid([depth, uh, 0.14], 0.008).placed(Pose::at([
-                x_east,
-                jetty_y + 0.24,
-                pz,
-            ])),
-        );
-    }
-
-    // 4. Angled diagonal oak wind-braces on the front & side half-timber panels!
-    let add_front_brace = |x0: f64, y0: f64, dx: f64, dy: f64, z_pos: f64| -> Geometry {
-        let len = (dx * dx + dy * dy).sqrt();
-        let ang = dy.atan2(dx);
-        Geometry::chamfered_cuboid([len, 0.11, depth * 0.92], 0.006)
-            .placed(Pose::at([x0, y0, z_pos]).rotated(DQuat::from_rotation_z(ang)))
-    };
-    // Ground left bay & right bay braces
-    push(add_front_brace(-0.10, 0.68, 1.38, 2.25, z_front));
-    push(add_front_brace(5.40, 2.90, 0.98, -2.20, z_front));
-    push(add_front_brace(9.72, 0.68, -0.96, 2.25, z_front));
-    // Upper braces flanking the upper windows
-    push(add_front_brace(-0.10, jetty_y + 0.30, 1.38, 2.25, z_front));
-    push(add_front_brace(3.30, jetty_y + 2.50, 1.62, -2.20, z_front));
-    push(add_front_brace(4.92, jetty_y + 2.50, -1.62, -2.20, z_front));
-
-    // 5. Gable-end king-post & collar-beam trusses on West (`x_west`) and East (`x_east`)!
-    for gx in [x_west, x_east] {
-        // Vertical king post from eaves (`eave_y`) up to gable ridge (`eave_y + ROOF_RISE - 0.25`)
-        push(
-            Geometry::chamfered_cuboid([depth, ROOF_RISE - 0.22, 0.15], 0.008).placed(Pose::at([
-                gx,
-                eave_y,
-                D * 0.5 - 0.075,
-            ])),
-        );
-        // Horizontal collar tie-beam halfway up the gable triangle
-        let collar_y = eave_y + ROOF_RISE * 0.44;
-        let collar_span = f64::midpoint(D, 2.0 * EXT_WALL);
-        push(
-            Geometry::chamfered_cuboid([depth, 0.14, collar_span], 0.008).placed(Pose::at([
-                gx,
-                collar_y,
-                D * 0.5 - collar_span * 0.5,
-            ])),
-        );
-    }
-
-    Part::builder("cottage:framing")
-        .element(
-            Element::new(
-                "oak_framing",
-                beams.expect("non-empty framing"),
-                "timber_frame",
-            )
-            .uv(UvMode::Box)
-            .standalone(),
-        )
-        .build()
+/// A roof slope authored flat: `x` along the eave from `0` to `length`, `z` up
+/// the slope from the eave edge to `slope`, the tile surface at `y = 0`.
+struct SlopeSpec {
+    id: &'static str,
+    length: f64,
+    slope: f64,
+    /// First and last rafter position along the eave.
+    rafters: [f64; 2],
+    rafter_spacing: f64,
+    rafter_length: f64,
+    /// A bargeboard at `x = 0` and at `x = length`.
+    barges: [bool; 2],
+    barge_depth: f64,
 }
 
-/// Covered half-timbered entry porch on the `-Z` front elevation with dressed
-/// stone steps, chamfered oak posts, pitched clay-tile hood, and warm lantern.
-fn build_timber_porch() -> Result<Part, ValidationError> {
-    let step1 =
-        Geometry::chamfered_cuboid([2.10, 0.12, 1.24], 0.012).placed(Pose::at([-1.05, 0.0, -1.24]));
-    let step2 = Geometry::chamfered_cuboid([1.82, 0.11, 0.92], 0.012)
-        .placed(Pose::at([-0.91, 0.11, -0.92]));
+fn roof_slope(spec: &SlopeSpec) -> Result<Part, ValidationError> {
+    let SlopeSpec { length, slope, .. } = *spec;
+    let tiles = Geometry::cuboid([length, TILE_T, slope]).placed(Pose::at([0.0, -TILE_T, 0.0]));
 
-    let post_l = Geometry::chamfered_cuboid([0.13, 2.30, 0.13], 0.010)
-        .placed(Pose::at([-0.86, 0.22, -0.88]));
-    let post_r =
-        Geometry::chamfered_cuboid([0.13, 2.30, 0.13], 0.010).placed(Pose::at([0.73, 0.22, -0.88]));
-    let lintel = Geometry::chamfered_cuboid([1.96, 0.14, 0.98], 0.010)
-        .placed(Pose::at([-0.98, 2.48, -0.96]));
+    // The deck runs into a bargeboard, or stops 10 mm short of an end
+    // without one, so its end never shares the tiles' end plane.
+    let deck_x0 = if spec.barges[0] {
+        TILE_LAP + 0.015
+    } else {
+        0.01
+    };
+    let deck_x1 = if spec.barges[1] {
+        length - TILE_LAP - 0.015
+    } else {
+        length - 0.01
+    };
+    let deck = Geometry::cuboid([deck_x1 - deck_x0, DECK_T, slope - TILE_LAP]).placed(Pose::at([
+        deck_x0,
+        -TILE_T - DECK_T,
+        TILE_LAP,
+    ]));
 
-    let slope_l = Geometry::chamfered_cuboid([1.22, 0.09, 1.16], 0.010)
-        .placed(Pose::at([-1.10, 2.60, -1.06]).rotated(DQuat::from_rotation_z(0.42)));
-    let slope_r = Geometry::chamfered_cuboid([1.22, 0.09, 1.16], 0.010)
-        .placed(Pose::at([0.02, 3.08, -1.06]).rotated(DQuat::from_rotation_z(-0.42)));
+    // Rafter feet: 75 x 130 mm at about 0.45 m centres.
+    let rafter_h = 0.13;
+    let [r0, r1] = spec.rafters;
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a small positive rafter count"
+    )]
+    let count = ((r1 - r0) / spec.rafter_spacing).round().max(1.0) as u32 + 1;
+    let step = (r1 - r0) / f64::from(count - 1);
+    let rafters = Geometry::chamfered_cuboid([0.075, rafter_h, spec.rafter_length], 0.008)
+        .placed(Pose::at([
+            r0 - 0.0375,
+            -TILE_T - DECK_T - rafter_h,
+            TILE_LAP,
+        ]))
+        .arrayed(count, Pose::at([step, 0.0, 0.0]));
 
-    let lantern =
-        Geometry::chamfered_cuboid([0.16, 0.24, 0.16], 0.015).placed(Pose::at([0.62, 1.85, -0.22]));
+    let barge = |x: f64| {
+        Geometry::chamfered_cuboid([0.035, spec.barge_depth, slope], 0.006).placed(Pose::at([
+            x,
+            -TILE_T - spec.barge_depth + 0.005,
+            0.0,
+        ]))
+    };
+    let barges: Vec<Geometry> = [
+        spec.barges[0].then(|| barge(TILE_LAP)),
+        spec.barges[1].then(|| barge(length - TILE_LAP - 0.035)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
 
-    Part::builder("cottage:porch")
+    let mut part = Part::builder(spec.id)
         .element(
-            Element::new("steps", step1.union(step2), "stone_floor")
+            Element::new("tiles", tiles, "roof")
                 .uv(UvMode::Box)
                 .collision(Collision::Bounds)
                 .standalone(),
         )
         .element(
-            Element::new(
-                "posts_and_plate",
-                post_l.union(post_r).union(lintel),
-                "timber_frame",
-            )
-            .uv(UvMode::Box)
-            .collision(Collision::Bounds)
-            .standalone(),
-        )
-        .element(
-            Element::new("porch_roof", slope_l.union(slope_r), "roof")
+            Element::new("deck", deck, "timber_frame")
                 .uv(UvMode::Box)
                 .standalone(),
         )
         .element(
-            Element::new("porch_lantern", lantern, "embers")
+            Element::new("rafter_feet", rafters, "timber_frame")
+                .uv(UvMode::Box)
+                .uv_transform(UvTransform::default().rotated(90.0))
+                .standalone(),
+        );
+    let mut barges = barges.into_iter();
+    if let Some(first) = barges.next() {
+        let geometry = match barges.next() {
+            Some(second) => first.union(second),
+            None => first,
+        };
+        part = part.element(
+            Element::new("bargeboards", geometry, "timber_frame")
+                .uv(UvMode::Box)
+                .standalone()
+                .far(),
+        );
+    }
+    part.build()
+}
+
+/// Weathered stone plinth, 0.50 m high and 75 mm proud, run round the house
+/// as two sweeps that stop at the door reveals.
+fn build_stone_plinth() -> Result<Part, ValidationError> {
+    // Profile `x` points out of the wall (the paths run clockwise seen from
+    // above, so the sweep's right hand is outward) and `y` up.
+    let profile = [
+        [0.0, 0.0],
+        [PLINTH_OUT, 0.0],
+        [PLINTH_OUT, PLINTH_TOP - 0.08],
+        [PROUD + 0.005, PLINTH_TOP],
+        [0.0, PLINTH_TOP],
+    ];
+    let front = OPENINGS[0].u();
+    let back = OPENINGS[1].u();
+    let west_run = Geometry::sweep(
+        profile,
+        [
+            [front[0], 0.0, Z0],
+            [X0, 0.0, Z0],
+            [X0, 0.0, Z1],
+            [back[0], 0.0, Z1],
+        ],
+    );
+    let east_run = Geometry::sweep(
+        profile,
+        [
+            [back[1], 0.0, Z1],
+            [X1, 0.0, Z1],
+            [X1, 0.0, Z0],
+            [front[1], 0.0, Z0],
+        ],
+    );
+
+    Part::builder("cottage:plinth")
+        .element(
+            Element::new("plinth", west_run.union(east_run), "stone_plinth")
                 .uv(UvMode::Box)
                 .standalone(),
         )
         .build()
 }
 
-/// Tall stepped ashlar stone chimney stack (`9.4 m` tall) with terracotta chimney pots.
-fn build_chimney_stack() -> Result<Part, ValidationError> {
-    let base_shaft =
-        Geometry::chamfered_cuboid([0.74, 3.60, 1.56], 0.020).placed(Pose::at([0.0, 0.0, -0.78]));
-    let mid_shaft =
-        Geometry::chamfered_cuboid([0.60, 3.20, 1.24], 0.018).placed(Pose::at([0.0, 3.55, -0.62]));
-    let upper_flue =
-        Geometry::chamfered_cuboid([0.48, 2.55, 0.96], 0.016).placed(Pose::at([0.0, 6.70, -0.48]));
-    let oversailing_cap = Geometry::chamfered_cuboid([0.58, 0.14, 1.08], 0.014)
-        .placed(Pose::at([-0.04, 9.22, -0.54]));
+/// Which way a framing member runs on its face.
+#[derive(Clone, Copy)]
+enum Run {
+    /// Posts and studs.
+    Up,
+    /// Plates and rails.
+    Along,
+}
 
-    let pot_a = Geometry::cylinder(0.11, 0.44, 12).placed(Pose::at([0.24, 9.34, -0.22]));
-    let pot_b = Geometry::cylinder(0.11, 0.44, 12).placed(Pose::at([0.24, 9.34, 0.22]));
+/// Members of the oak frame, by the way their grain runs.
+#[derive(Default)]
+struct Frame {
+    /// Horizontal: sole plates, rails, collars.
+    beams: Vec<Geometry>,
+    /// Vertical: corner, jamb, bay and king posts, whose UVs are turned so
+    /// the grain runs up. They stand at every level of detail.
+    posts: Vec<Geometry>,
+    /// Studs, one [`member_plate`] per row of a bay, grain turned like the
+    /// posts. They go at the far level, where a stud is under a pixel.
+    studs: Vec<Geometry>,
+    /// Rails, one [`member_plate`] each. They go at the far level too.
+    rails: Vec<Geometry>,
+    /// Braces and struts falling left to right along `u`, and rising.
+    braces_down: Vec<Geometry>,
+    braces_up: Vec<Geometry>,
+    /// Lime-plaster infill panels between the members.
+    infill: Vec<Geometry>,
+}
+
+/// One storey of framing: the posts stand from `bottom` to `top`, the rails
+/// divide them into rows and each row has its stud pitch.
+struct Tier {
+    storey: usize,
+    bottom: f64,
+    top: f64,
+    rails: &'static [[f64; 2]],
+    pitches: &'static [f64],
+    /// The row whose corner bays carry a brace instead of studs.
+    braced_row: Option<usize>,
+}
+
+/// Ground storey: close studding on a sole plate, with a sill rail under the
+/// windows and a head rail over windows and doors.
+const GROUND_TIER: Tier = Tier {
+    storey: 0,
+    bottom: SOLE[1],
+    top: GIRT[0],
+    rails: &[[1.04, 1.22], [2.42, 2.60]],
+    pitches: &[0.50, 0.55, 0.50],
+    braced_row: None,
+};
+
+/// Upper storey: close studding under a sill rail, square panels with corner
+/// braces above it up to the wall plate.
+const UPPER_TIER: Tier = Tier {
+    storey: 1,
+    bottom: GIRT[1],
+    top: PLATE[0],
+    rails: &[[4.14, 4.32]],
+    pitches: &[0.55, 1.15],
+    braced_row: Some(1),
+};
+
+/// What occupies a bay between two posts.
+#[derive(Clone, Copy)]
+enum Bay {
+    Wall,
+    Door(f64),
+    Window([f64; 2]),
+    Blank,
+}
+
+/// A post on a face: `[u0, u1]`, the height it starts at, and whether it is
+/// a corner post.
+#[derive(Clone, Copy)]
+struct Post {
+    u: [f64; 2],
+    bottom: f64,
+    corner: bool,
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "one storey of one face: posts, bay posts, rails, studs, braces and infill in one pass"
+)]
+fn frame_tier(face: Face, tier: &Tier, frame: &mut Frame) {
+    let [umin, umax] = face.span();
+    let mut posts = vec![
+        Post {
+            u: [umin - PROUD, umin + CORNER],
+            bottom: tier.bottom,
+            corner: true,
+        },
+        Post {
+            u: [umax - CORNER, umax + PROUD],
+            bottom: tier.bottom,
+            corner: true,
+        },
+    ];
+    let openings: Vec<&Opening> = OPENINGS
+        .iter()
+        .filter(|op| op.face == face && op.storey == tier.storey)
+        .collect();
+    let blanks: Vec<[f64; 2]> = CHIMNEY_BLANKS
+        .iter()
+        .filter(|(storey, _)| face == Face::East && *storey == tier.storey)
+        .map(|(_, span)| *span)
+        .collect();
+    for op in &openings {
+        let [u0, u1] = op.u();
+        let bottom = if op.door { PLINTH_TOP } else { tier.bottom };
+        for u in [[u0 - JAMB, u0], [u1, u1 + JAMB]] {
+            posts.push(Post {
+                u,
+                bottom,
+                corner: false,
+            });
+        }
+    }
+    for [b0, b1] in &blanks {
+        for u in [[b0 - JAMB, *b0], [*b1, b1 + JAMB]] {
+            posts.push(Post {
+                u,
+                bottom: tier.bottom,
+                corner: false,
+            });
+        }
+    }
+    posts.sort_by(|a, b| a.u[0].total_cmp(&b.u[0]));
+    let mut merged: Vec<Post> = Vec::new();
+    for post in posts {
+        match merged.last_mut() {
+            Some(last) if post.u[0] <= last.u[1] + 0.12 => {
+                last.u[1] = last.u[1].max(post.u[1]);
+                last.bottom = last.bottom.min(post.bottom);
+                last.corner |= post.corner;
+            }
+            _ => merged.push(post),
+        }
+    }
+
+    let classify = |a: f64, b: f64| -> Bay {
+        for op in &openings {
+            let [u0, u1] = op.u();
+            if (a - u0).abs() < 1e-6 && (b - u1).abs() < 1e-6 {
+                return if op.door {
+                    Bay::Door(op.v()[1])
+                } else {
+                    Bay::Window(op.v())
+                };
+            }
+        }
+        if blanks
+            .iter()
+            .any(|[b0, b1]| (a - b0).abs() < 1e-6 && (b - b1).abs() < 1e-6)
+        {
+            return Bay::Blank;
+        }
+        Bay::Wall
+    };
+
+    // Intermediate posts where a plain wall bay runs too long.
+    let mut all = Vec::new();
+    for pair in merged.windows(2) {
+        all.push(pair[0]);
+        let (a, b) = (pair[0].u[1], pair[1].u[0]);
+        if matches!(classify(a, b), Bay::Wall) && b - a > MAX_BAY {
+            let n = ((b - a) / MAX_BAY).ceil();
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "a handful of bay posts"
+            )]
+            for k in 1..n as u32 {
+                let c = a + (b - a) * f64::from(k) / n;
+                all.push(Post {
+                    u: [c - BAY_POST * 0.5, c + BAY_POST * 0.5],
+                    bottom: tier.bottom,
+                    corner: false,
+                });
+            }
+        }
+    }
+    if let Some(last) = merged.last() {
+        all.push(*last);
+    }
+
+    for post in &all {
+        frame
+            .posts
+            .push(face.member(Run::Up, post.u, [post.bottom, tier.top]));
+    }
+
+    let mut bounds = vec![tier.bottom];
+    for rail in tier.rails {
+        bounds.extend_from_slice(rail);
+    }
+    bounds.push(tier.top);
+    let rows: Vec<[f64; 2]> = bounds.chunks(2).map(|pair| [pair[0], pair[1]]).collect();
+
+    for pair in all.windows(2) {
+        let (left, right) = (pair[0], pair[1]);
+        let (a, b) = (left.u[1], right.u[0]);
+        if b - a < 0.05 {
+            continue;
+        }
+        let bay = classify(a, b);
+        if matches!(bay, Bay::Blank) {
+            continue;
+        }
+        // Infill panels behind every member of the bay, round the opening if
+        // it has one: their corners sit in the corners of posts, plates and
+        // reveals, never under a rail or stud, so their baked sky visibility
+        // is never read in the dark under a member.
+        let panels: Vec<[f64; 2]> = match bay {
+            Bay::Wall | Bay::Blank => vec![[tier.bottom, tier.top]],
+            Bay::Window(v) => vec![[tier.bottom, v[0]], [v[1], tier.top]],
+            Bay::Door(head) => vec![[head, tier.top]],
+        };
+        for panel in panels.into_iter().filter(|v| v[1] - v[0] > 0.05) {
+            frame.infill.push(face.block(
+                [a + INFILL_GAP, b - INFILL_GAP],
+                [panel[0] + INFILL_GAP, panel[1] - INFILL_GAP],
+                INFILL_W,
+                0.0,
+            ));
+        }
+        for rail in tier.rails {
+            if let Bay::Door(head) = bay
+                && rail[0] < head - 1e-6
+            {
+                continue;
+            }
+            if b - a < RAIL_PLATE_MIN {
+                // Too short to stand as a plate through level 1.
+                frame.beams.push(face.member(Run::Along, [a, b], *rail));
+            } else {
+                frame.rails.push(member_plate(
+                    face,
+                    Run::Along,
+                    &[*rail],
+                    [rail[0] - 0.10, rail[1] + 0.10],
+                    [a, b],
+                ));
+            }
+        }
+        for (index, row) in rows.iter().enumerate() {
+            match bay {
+                Bay::Door(head) if row[0] < head - 1e-6 => continue,
+                Bay::Window(v) if row[0] >= v[0] - 1e-6 && row[1] <= v[1] + 1e-6 => continue,
+                _ => {}
+            }
+            if tier.braced_row == Some(index)
+                && matches!(bay, Bay::Wall)
+                && (left.corner || right.corner)
+            {
+                let braced = brace(face, [a, b], *row, left.corner);
+                if left.corner {
+                    frame.braces_down.push(braced);
+                } else {
+                    frame.braces_up.push(braced);
+                }
+                continue;
+            }
+            let pitch = tier.pitches[index];
+            let panels = ((b - a + STUD) / pitch).round().max(1.0);
+            let mut studs = Vec::new();
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "a handful of studs"
+            )]
+            for k in 1..panels as u32 {
+                // Hand-cut oak: each stud moves up to 25 mm off its mark and
+                // is 140 to 180 mm wide, the same way every build.
+                let seed = [
+                    face as u64,
+                    tier.storey as u64,
+                    a.to_bits(),
+                    row[0].to_bits(),
+                    u64::from(k),
+                ];
+                let c = a + (b - a) * f64::from(k) / panels + 0.025 * jitter(seed, 0);
+                let half = STUD * 0.5 + 0.01 * jitter(seed, 1);
+                studs.push([c - half, c + half]);
+            }
+            if !studs.is_empty() {
+                frame
+                    .studs
+                    .push(member_plate(face, Run::Up, &studs, [a, b], *row));
+            }
+        }
+    }
+}
+
+/// The shortest bay whose rails stand as a [`member_plate`]: a shorter one
+/// would be thinner than level 1's 35 cm along the rail.
+const RAIL_PLATE_MIN: f64 = 0.40;
+
+/// Members of one bay as a single solid: a plate over `across` (`u` for
+/// studs, `v` for rails) and `along`, with the gaps between `members` cut
+/// out. Each cutter flares at the front, so every member keeps the chamfered
+/// arrises of a [`Face::member`].
+///
+/// Levels of detail judge a union member by its own size, and a lone stud or
+/// rail is thinner than level 1's 35 cm. As one plate the members are judged
+/// by the plate's narrower side: a row of studs by the row (0.36 to 1.35 m
+/// tall, at least 0.59 m wide), a rail by the 0.38 m band it is cut from.
+/// So they stand through level 1 and go at level 2's 1.5 m. Every gap cutter
+/// is 0.545 m deep and at least 0.45 m along, so level 1 never drops one and
+/// fills a gap.
+fn member_plate(
+    face: Face,
+    run: Run,
+    members: &[[f64; 2]],
+    across: [f64; 2],
+    along: [f64; 2],
+) -> Geometry {
+    let point = |a: f64, l: f64, w: f64| match run {
+        Run::Up => face.point(a, l, w),
+        Run::Along => face.point(l, a, w),
+    };
+    let plate = match run {
+        Run::Up => face.block(across, along, [0.0, PROUD], 0.0),
+        Run::Along => face.block(along, across, [0.0, PROUD], 0.0),
+    };
+    let mut gaps = Vec::with_capacity(members.len() + 1);
+    let mut cursor = across[0] - 0.05;
+    for [m0, m1] in members {
+        gaps.push([cursor, *m0]);
+        cursor = *m1;
+    }
+    gaps.push([cursor, across[1] + 0.05]);
+    let (low, high) = (along[0] - 0.05, along[1] + 0.05);
+    let flare = ARRIS + 0.01;
+    let cutters = gaps.into_iter().map(|[g0, g1]| {
+        Geometry::hull(
+            [
+                (g0, g1, -0.5),
+                (g0, g1, PROUD - ARRIS),
+                (g0 - flare, g1 + flare, PROUD + 0.01),
+            ]
+            .into_iter()
+            .flat_map(|(a0, a1, w)| {
+                [
+                    point(a0, low, w),
+                    point(a1, low, w),
+                    point(a0, high, w),
+                    point(a1, high, w),
+                ]
+            }),
+        )
+    });
+    plate.subtract(Geometry::union_all(cutters))
+}
+
+/// A deterministic value in `[-1, 1]` from a few words of seed and a channel.
+fn jitter(seed: [u64; 5], channel: u64) -> f64 {
+    let mut h = 0x9e37_79b9_7f4a_7c15_u64 ^ channel;
+    for word in seed {
+        h = (h ^ word).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= h >> 31;
+    }
+    #[expect(clippy::cast_precision_loss, reason = "53 bits of a hash")]
+    let unit = (h >> 11) as f64 / (1_u64 << 53) as f64;
+    unit * 2.0 - 1.0
+}
+
+/// A straight brace across a bay, corner to corner, cut square against the
+/// post at its top and the rail at its foot. `from_left` puts the top at the
+/// bay's left post. With the angle `atan(h / w)` the two long sides are
+/// parallel and `BRACE` apart.
+fn brace(face: Face, u: [f64; 2], v: [f64; 2], from_left: bool) -> Geometry {
+    let width = u[1] - u[0];
+    let height = v[1] - v[0];
+    let angle = height.atan2(width);
+    let along_rail = BRACE / angle.sin();
+    let along_post = BRACE / angle.cos();
+    // Both cut ends run 5 mm on into the post and rail they meet, so no end
+    // face lies on the edge of the infill panel behind.
+    let e = 0.005;
+    let rise = e * height / width;
+    let run = e * width / height;
+    let outline = if from_left {
+        [
+            [u[0] - e, v[1] + rise],
+            [u[0] - e, v[1] - along_post + rise],
+            [u[1] - along_rail + run, v[0] - e],
+            [u[1] + run, v[0] - e],
+        ]
+    } else {
+        [
+            [u[1] + e, v[1] + rise],
+            [u[1] + e, v[1] - along_post + rise],
+            [u[0] + along_rail - run, v[0] - e],
+            [u[0] - run, v[0] - e],
+        ]
+    };
+    // Bedded on the infill and 3 mm short of the post faces, so it shares no
+    // face plane with the panel behind it or the members it runs into.
+    face.prism(&outline, [INFILL_W[1] - 0.005, PROUD - 0.003])
+}
+
+/// The east gable's chimney seen from the wall: the stone middle stage to
+/// 6.15 m, its set-off to 6.50 m and the brick shaft above, each 2 mm
+/// fuller than the stack so the gable infill stops on the stack's faces.
+fn chimney_envelope(face: Face) -> Geometry {
+    let w = [-0.02, 0.70];
+    let band = |half: f64, v: [f64; 2]| {
+        face.block(
+            [CHIMNEY_Z - half - 0.002, CHIMNEY_Z + half + 0.002],
+            v,
+            w,
+            0.0,
+        )
+    };
+    Geometry::union_all([
+        band(0.64, [EAVE_Y - 0.1, 6.15]),
+        face.prism(
+            &[
+                [CHIMNEY_Z - 0.642, 6.149],
+                [CHIMNEY_Z + 0.642, 6.149],
+                [CHIMNEY_Z + 0.462, 6.501],
+                [CHIMNEY_Z - 0.462, 6.501],
+            ],
+            w,
+        ),
+        band(0.46, [6.50, 10.5]),
+    ])
+}
+
+/// The gable framing above the wall plate: king post, collar, studs and
+/// raking struts, all clipped to the triangle under the roof deck.
+fn frame_gable(face: Face, frame: &mut Frame) {
+    let apex = EAVE_Y + rise_under();
+    let clip = || {
+        face.prism(
+            &[[Z0, EAVE_Y], [Z1, EAVE_Y], [RIDGE_Z, apex]],
+            [-0.01, PROUD + 0.01],
+        )
+    };
+    let (_, _, tan) = pitch();
+    let collar = [EAVE_Y + 1.62, EAVE_Y + 1.80];
+    let king = [RIDGE_Z - 0.11, RIDGE_Z + 0.11];
+    let chimney = face == Face::East;
+
+    let mut plates = Vec::new();
+    let mut verticals = vec![king];
+    for k in 1..6 {
+        for side in [-1.0, 1.0] {
+            let c = RIDGE_Z + side * f64::from(k) * 0.62;
+            // Height of the rake over the stud's outer edge.
+            let outer = (c - RIDGE_Z).abs() + STUD * 0.5;
+            if (RIDGE_Z - Z0 - outer) * tan < 0.35 {
+                continue;
+            }
+            let stud = [c - STUD * 0.5, c + STUD * 0.5];
+            // A stud wholly behind the chimney shaft is never seen.
+            if chimney && (c - CHIMNEY_Z).abs() + STUD * 0.5 < 0.46 {
+                continue;
+            }
+            // Each gable stud is its own plate, 0.5 m wide: through level 1,
+            // gone at level 2 (see `member_plate`).
+            plates.push(member_plate(
+                face,
+                Run::Up,
+                &[stud],
+                [c - 0.25, c + 0.25],
+                [EAVE_Y, collar[0]],
+            ));
+            verticals.push(stud);
+        }
+    }
+    // Infill between the studs under the collar, and either side of the
+    // king post above it, all clipped to the triangle with the members. On
+    // the east gable it stops on the chimney's faces: a panel running behind
+    // the stack has corners under it, baked black.
+    verticals.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    let mut cells = Vec::new();
+    let mut cursor = Z0;
+    for [s0, s1] in &verticals {
+        cells.push(face.block([cursor, *s0], [EAVE_Y, collar[0]], INFILL_W, 0.0));
+        cursor = *s1;
+    }
+    cells.push(face.block([cursor, Z1], [EAVE_Y, collar[0]], INFILL_W, 0.0));
+    cells.push(face.block([Z0, king[0]], [collar[1], apex], INFILL_W, 0.0));
+    cells.push(face.block([king[1], Z1], [collar[1], apex], INFILL_W, 0.0));
+    let mut infill = Geometry::union_all(cells).intersect(clip());
+    if chimney {
+        infill = infill.subtract(chimney_envelope(face));
+    }
+    frame.infill.push(infill);
+    frame
+        .posts
+        .push(face.member(Run::Up, king, [EAVE_Y, apex]).intersect(clip()));
+    frame
+        .studs
+        .push(Geometry::union_all(plates).intersect(clip()));
+    // The collar is tenoned into the king post either side, so the two never
+    // share a face plane with their grain crossed.
+    for span in [[Z0, king[0]], [king[1], Z1]] {
+        frame
+            .beams
+            .push(face.member(Run::Along, span, collar).intersect(clip()));
+    }
+    let strut_top = collar[1] + 0.80;
+    frame.braces_up.push(
+        brace(
+            face,
+            [RIDGE_Z - 0.95, king[0]],
+            [collar[1], strut_top],
+            false,
+        )
+        .intersect(clip()),
+    );
+    frame.braces_down.push(
+        brace(
+            face,
+            [king[1], RIDGE_Z + 0.95],
+            [collar[1], strut_top],
+            true,
+        )
+        .intersect(clip()),
+    );
+}
+
+/// Moulded bressummer and wall plate, each one closed sweep round the house
+/// with its corners mitred, standing further proud than the studs.
+fn girt_and_plate() -> [Geometry; 2] {
+    // Clockwise seen from above: the sweep's right hand, profile `+x`, is
+    // outward on every side.
+    let ring = |y: f64| [[X1, y, Z0], [X0, y, Z0], [X0, y, Z1], [X1, y, Z1]];
+    let girt_h = GIRT[1] - GIRT[0];
+    let girt = Geometry::sweep_closed(
+        [
+            [0.0, 0.0],
+            [0.040, 0.0],
+            [0.052, 0.008],
+            [0.058, 0.022],
+            [0.060, 0.040],
+            [0.060, girt_h - 0.012],
+            [0.048, girt_h],
+            [0.0, girt_h],
+        ],
+        ring(GIRT[0]),
+    );
+    let plate_h = PLATE[1] - PLATE[0];
+    let plate = Geometry::sweep_closed(
+        [
+            [0.0, 0.0],
+            [0.038, 0.0],
+            [0.050, 0.012],
+            [0.050, plate_h],
+            [0.0, plate_h],
+        ],
+        ring(PLATE[0]),
+    );
+    [girt, plate]
+}
+
+/// The oak frame of one storey on all four faces: the ground storey (`0`)
+/// with its sole plates and the bressummer, the upper one (`1`) with the
+/// wall plate, and the two gables (`2`), which go with the roof.
+fn build_oak_frame(storey: usize) -> Result<Part, ValidationError> {
+    let mut frame = Frame::default();
+    let [girt, plate] = girt_and_plate();
+    match storey {
+        0 => {
+            for face in Face::ALL {
+                frame_tier(face, &GROUND_TIER, &mut frame);
+                // Sole plate on the plinth, broken where a door comes down to the floor.
+                let [umin, umax] = face.span();
+                let mut cursor = umin - PROUD;
+                for op in OPENINGS.iter().filter(|op| op.face == face && op.door) {
+                    let [u0, u1] = op.u();
+                    frame
+                        .beams
+                        .push(face.member(Run::Along, [cursor, u0 - JAMB], SOLE));
+                    cursor = u1 + JAMB;
+                }
+                frame
+                    .beams
+                    .push(face.member(Run::Along, [cursor, umax + PROUD], SOLE));
+            }
+            frame.beams.push(girt);
+        }
+        1 => {
+            for face in Face::ALL {
+                frame_tier(face, &UPPER_TIER, &mut frame);
+            }
+            frame.beams.push(plate);
+        }
+        _ => {
+            frame_gable(Face::West, &mut frame);
+            frame_gable(Face::East, &mut frame);
+        }
+    }
+
+    // Box UVs lay the oak's grain along `U`; each kind of member turns it to
+    // run along its own length. The posts, plates, girt and braces are the
+    // frame's pattern and stand at every level of detail; the studs and rails
+    // go at the far level by their plates' size.
+    let mut part = Part::builder(format!("cottage:framing-{storey}"));
+    for (id, members, grain_degrees, far) in [
+        ("oak_beams", frame.beams, 0.0, true),
+        ("oak_posts", frame.posts, 90.0, true),
+        ("oak_studs", frame.studs, 90.0, false),
+        ("oak_rails", frame.rails, 0.0, false),
+        ("oak_braces_down", frame.braces_down, 45.0, true),
+        ("oak_braces_up", frame.braces_up, -45.0, true),
+    ] {
+        if let Some(geometry) = fuse(members) {
+            let element = Element::new(id, geometry, "timber_frame")
+                .uv(UvMode::Box)
+                .uv_transform(UvTransform::default().rotated(grain_degrees))
+                .standalone();
+            part = part.element(if far { element.far() } else { element });
+        }
+    }
+    // The infill stands at every level: the cooked file bakes sky visibility
+    // from level 0's occluders, so a bare wall face whose corners lie under
+    // posts would bake dark once the panels were gone.
+    if let Some(infill) = fuse(frame.infill) {
+        part = part.element(
+            Element::new("infill", infill, "facade")
+                .uv(UvMode::Box)
+                .standalone()
+                .far(),
+        );
+    }
+    part.build()
+}
+
+/// One solid from any number of members, or none.
+fn fuse(mut members: Vec<Geometry>) -> Option<Geometry> {
+    match members.len() {
+        0 => None,
+        1 => members.pop(),
+        _ => Some(Geometry::union_all(members)),
+    }
+}
+
+/// Leaded casements: an oak frame set back in the reveal, mullions (and a
+/// transom on the tall upper lights), lead cames over 0.16 x 0.21 m quarries,
+/// glass between the cames, and a weathered oak sill with horns.
+#[allow(
+    clippy::too_many_lines,
+    reason = "a casement's frame, mullions, transom, cames, sill and glass together"
+)]
+fn build_windows(storey: usize) -> Result<Part, ValidationError> {
+    let mut joinery = Vec::new();
+    let mut leading = Vec::new();
+    let mut glazing = Vec::new();
+    for op in OPENINGS.iter().filter(|op| !op.door && op.storey == storey) {
+        let face = op.face;
+        let [u0, u1] = op.u();
+        let [v0, v1] = op.v();
+        let f = CASE_F;
+        // Frame ring, let 10 mm into the reveal so no face lies on the plaster.
+        joinery.push(face.block([u0 - 0.01, u0 + f], [v0 - 0.01, v1 + 0.01], CASE_W, 0.006));
+        joinery.push(face.block([u1 - f, u1 + 0.01], [v0 - 0.01, v1 + 0.01], CASE_W, 0.006));
+        joinery.push(face.block([u0 + f, u1 - f], [v1 - f, v1 + 0.01], CASE_W, 0.006));
+        joinery.push(face.block([u0 + f, u1 - f], [v0 - 0.01, v0 + f], CASE_W, 0.006));
+
+        let lights = if op.width >= 1.25 { 3.0 } else { 2.0 };
+        let mullion = 0.06;
+        let (iu0, iu1) = (u0 + f, u1 - f);
+        let light_w = (iu1 - iu0 - (lights - 1.0) * mullion) / lights;
+        let mut columns = Vec::new();
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "two or three lights"
+        )]
+        for k in 0..lights as u32 {
+            let a = iu0 + f64::from(k) * (light_w + mullion);
+            columns.push([a, a + light_w]);
+            if k > 0 {
+                joinery.push(face.block(
+                    [a - mullion, a],
+                    [v0 + f - 0.02, v1 - f + 0.02],
+                    MULLION_W,
+                    0.004,
+                ));
+            }
+        }
+        let (iv0, iv1) = (v0 + f, v1 - f);
+        let rows = if op.height() > 1.25 {
+            let transom = [iv1 - 0.38 - 0.06, iv1 - 0.38];
+            joinery.push(face.block([iu0 - 0.02, iu1 + 0.02], transom, TRANSOM_W, 0.004));
+            vec![[iv0, transom[0]], [transom[1], iv1]]
+        } else {
+            vec![[iv0, iv1]]
+        };
+        for [a, b] in &columns {
+            for [c, d] in &rows {
+                let across = ((b - a) / 0.16).round().max(1.0);
+                let up = ((d - c) / 0.21).round().max(1.0);
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "a handful of cames"
+                )]
+                for k in 1..across as u32 {
+                    let x = a + (b - a) * f64::from(k) / across;
+                    leading.push(face.block(
+                        [x - CAME * 0.5, x + CAME * 0.5],
+                        [c - 0.008, d + 0.008],
+                        LEAD_W,
+                        0.0,
+                    ));
+                }
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "a handful of cames"
+                )]
+                for k in 1..up as u32 {
+                    let y = c + (d - c) * f64::from(k) / up;
+                    leading.push(face.block(
+                        [a - 0.008, b + 0.008],
+                        [y - CAME * 0.5, y + CAME * 0.5],
+                        [LEAD_W[0] + 0.001, LEAD_W[1] - 0.001],
+                        0.0,
+                    ));
+                }
+            }
+        }
+
+        // Weathered sill: 75 mm out past the plaster, falling 25 mm to the
+        // front, horns running 60 mm past the opening onto the jamb posts.
+        joinery.push(sill(face, [u0 - 0.06, u1 + 0.06], v0));
+
+        glazing.push((
+            op.id,
+            face.block([u0 + 0.01, u1 - 0.01], [v0 + 0.01, v1 - 0.01], GLASS_W, 0.0),
+        ));
+    }
+
+    let mut part = Part::builder(format!("cottage:windows-{storey}"))
+        .element(
+            Element::new("casements", Geometry::union_all(joinery), "timber_frame")
+                .uv(UvMode::Box)
+                .standalone(),
+        )
+        .element(
+            Element::new("leading", Geometry::union_all(leading), "metal")
+                .uv(UvMode::Box)
+                .standalone(),
+        );
+    for (id, glass) in glazing {
+        part = part.element(
+            Element::new(format!("glass_{id}"), glass, "glass")
+                .uv(UvMode::Box)
+                .collision(Collision::Bounds)
+                .standalone(),
+        );
+    }
+    part.build()
+}
+
+/// A weathered oak sill under a casement: a wedge in section, `u` across.
+fn sill(face: Face, u: [f64; 2], v0: f64) -> Geometry {
+    let section = [
+        // (w, v): back top, front top, front bottom, back bottom.
+        [-0.075, v0 + 0.012],
+        [0.075, v0 - 0.013],
+        [0.075, v0 - 0.05],
+        [-0.075, v0 - 0.05],
+    ];
+    Geometry::hull(
+        section
+            .iter()
+            .flat_map(|&[w, v]| [face.point(u[0], v, w), face.point(u[1], v, w)]),
+    )
+}
+
+/// Ledged plank doors set 65 mm back in their reveals, with strap hinges on
+/// pintles, a ring handle and a latch plate.
+fn build_doors() -> Result<Part, ValidationError> {
+    let mut boards = Vec::new();
+    let mut iron = Vec::new();
+    for op in OPENINGS.iter().filter(|op| op.door) {
+        let face = op.face;
+        let [u0, u1] = op.u();
+        let [v0, v1] = op.v();
+        let leaf_w = [-0.115, -0.065];
+        let (a, b) = (u0 + 0.004, u1 - 0.004);
+        let planks = ((b - a) / 0.19).round().max(2.0);
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "five planks"
+        )]
+        for k in 0..planks as u32 {
+            let p0 = a + (b - a) * f64::from(k) / planks;
+            let p1 = a + (b - a) * f64::from(k + 1) / planks;
+            boards.push(face.block([p0, p1], [v0 + 0.004, v1 - 0.004], leaf_w, 0.007));
+        }
+        // Ledges on the inside face.
+        for y in [v0 + 0.22, v0 + 1.05, v1 - 0.30] {
+            boards.push(face.block([a + 0.05, b - 0.05], [y, y + 0.14], [-0.145, -0.114], 0.008));
+        }
+
+        let iron_w = [-0.065, -0.058];
+        let reach = a + (b - a) * 0.74;
+        for y in [v0 + 0.30, v1 - 0.36] {
+            iron.push(face.block([a + 0.01, reach], [y - 0.024, y + 0.024], iron_w, 0.0));
+            iron.push(face.prism(
+                &[
+                    [reach - 0.03, y - 0.04],
+                    [reach + 0.07, y],
+                    [reach - 0.03, y + 0.04],
+                    [reach - 0.05, y],
+                ],
+                iron_w,
+            ));
+            let [px, _, pz] = face.point(u0 + 0.006, 0.0, -0.05);
+            iron.push(Geometry::cylinder(0.016, 0.09, 10).placed(Pose::at([px, y - 0.045, pz])));
+        }
+        // Ring handle on a back plate.
+        let hu = b - 0.13;
+        let hv = v0 + 1.02;
+        iron.push(face.block(
+            [hu - 0.035, hu + 0.035],
+            [hv - 0.07, hv + 0.07],
+            iron_w,
+            0.0,
+        ));
+        let ring: Vec<[f64; 3]> = (0..12)
+            .map(|k| {
+                let t = f64::from(k) / 12.0 * std::f64::consts::TAU;
+                face.point(hu + 0.045 * t.sin(), hv - 0.05 + 0.045 * t.cos(), -0.052)
+            })
+            .collect();
+        iron.push(Geometry::sweep_curve_closed(
+            Profile2D::circle(0.006, 6),
+            Spine3D::Polyline { points: ring },
+        ));
+    }
+    Part::builder("cottage:doors")
+        .element(
+            Element::new("leaves", Geometry::union_all(boards), "door")
+                .uv(UvMode::Box)
+                .uv_transform(UvTransform::default().rotated(90.0))
+                .standalone(),
+        )
+        .element(
+            Element::new("ironwork", Geometry::union_all(iron), "metal")
+                .uv(UvMode::Box)
+                .standalone(),
+        )
+        .build()
+}
+
+/// Two stone steps up to the back door's threshold, `+Z` outward.
+fn build_back_step() -> Result<Part, ValidationError> {
+    let upper =
+        Geometry::chamfered_cuboid([1.30, 0.11, 0.42], 0.012).placed(Pose::at([-0.65, 0.11, 0.0]));
+    let lower =
+        Geometry::chamfered_cuboid([1.50, 0.11, 0.78], 0.012).placed(Pose::at([-0.75, 0.0, 0.0]));
+    Part::builder("cottage:back-step")
+        .element(
+            Element::new("steps", upper.union(lower), "stone_floor")
+                .uv(UvMode::Box)
+                .collision(Collision::Bounds)
+                .standalone(),
+        )
+        .build()
+}
+
+/// The open gabled porch over the front door. Local frame: `x` across the
+/// door centred on it, `z` negative away from the wall face at `z = 0`.
+struct Porch {
+    /// Door centre along the front.
+    x: f64,
+    /// Post centres either side of the door.
+    half_span: f64,
+    /// Post centre out from the wall.
+    depth: f64,
+    post: f64,
+    plate: [f64; 2],
+    eaves: f64,
+    verge: f64,
+}
+
+impl Porch {
+    fn new() -> Self {
+        Self {
+            x: OPENINGS[0].centre,
+            half_span: 0.90,
+            depth: 1.20,
+            post: 0.16,
+            plate: [2.46, 2.64],
+            eaves: 0.25,
+            verge: 0.25,
+        }
+    }
+
+    /// Outer face of the side plates.
+    fn wall_line(&self) -> f64 {
+        self.half_span + self.post * 0.5
+    }
+
+    fn front_tie(&self) -> [f64; 2] {
+        [-self.depth - self.post * 0.5, -self.depth + self.post * 0.5]
+    }
+
+    fn eave_y(&self) -> f64 {
+        let (_, cos, tan) = porch_pitch();
+        self.plate[1] + (TILE_T + DECK_T) / cos - self.eaves * tan
+    }
+
+    /// Height of the tile surface at the ridge.
+    fn ridge_y(&self) -> f64 {
+        let (_, cos, tan) = porch_pitch();
+        self.plate[1] + (TILE_T + DECK_T) / cos + self.wall_line() * tan
+    }
+
+    fn slope_len(&self) -> f64 {
+        let (_, cos, _) = porch_pitch();
+        (self.wall_line() + self.eaves) / cos
+    }
+
+    fn roof_len(&self) -> f64 {
+        -self.front_tie()[0] + self.verge + 0.02
+    }
+
+    /// One porch slope. The left slope's `x` runs from the wall out to the
+    /// front verge, the right one's from the front verge in to the wall, so
+    /// each carries its bargeboard at the front end only and its rafters
+    /// between the wall and the tie beam.
+    fn slope(&self, left: bool) -> Result<Part, ValidationError> {
+        let length = self.roof_len();
+        let (rafters, barges) = if left {
+            ([0.12, length - self.verge - 0.12], [false, true])
+        } else {
+            ([self.verge + 0.12, length - 0.12], [true, false])
+        };
+        roof_slope(&SlopeSpec {
+            id: if left {
+                "cottage:porch-slope-left"
+            } else {
+                "cottage:porch-slope-right"
+            },
+            length,
+            slope: self.slope_len(),
+            rafters,
+            rafter_spacing: 0.40,
+            rafter_length: self.slope_len() - TILE_LAP - 0.06,
+            barges,
+            barge_depth: 0.18,
+        })
+    }
+
+    /// The two slopes in building space, with the part each one places.
+    fn slope_poses(&self) -> [(&'static str, &'static str, Pose); 2] {
+        let (s, c, _) = porch_pitch();
+        let reach = self.wall_line() + self.eaves;
+        let y = self.eave_y();
+        let wall_z = Z0 + 0.02;
+        let front_z = wall_z - self.roof_len();
+        [
+            (
+                "porch_roof_left",
+                "cottage:porch-slope-left",
+                Pose::at([self.x - reach, y, wall_z])
+                    .rotated(slope_frame(DVec3::NEG_Z, DVec3::new(c, s, 0.0))),
+            ),
+            (
+                "porch_roof_right",
+                "cottage:porch-slope-right",
+                Pose::at([self.x + reach, y, front_z])
+                    .rotated(slope_frame(DVec3::Z, DVec3::new(-c, s, 0.0))),
+            ),
+        ]
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one porch: steps, pads, posts, plates, braces, gable, ridge and lantern"
+    )]
+    fn frame(&self) -> Result<Part, ValidationError> {
+        let hs = self.half_span;
+        let p = self.post;
+        let [tie0, tie1] = self.front_tie();
+        // Steps: a platform at the threshold and one step below it.
+        let platform = Geometry::chamfered_cuboid([2.30, 0.11, 1.50], 0.012)
+            .placed(Pose::at([-1.15, 0.11, -1.50]));
+        let step = Geometry::chamfered_cuboid([2.50, 0.11, 1.88], 0.012)
+            .placed(Pose::at([-1.25, 0.0, -1.88]));
+
+        let pad = |x: f64| {
+            Geometry::chamfered_cuboid([0.30, 0.12, 0.30], 0.02).placed(Pose::at([
+                x - 0.15,
+                GROUND_Y,
+                -self.depth - 0.15,
+            ]))
+        };
+        let post = |x: f64| {
+            Geometry::chamfered_cuboid([p, self.plate[0] - GROUND_Y - 0.12, p], 0.025).placed(
+                Pose::at([x - p * 0.5, GROUND_Y + 0.12, -self.depth - p * 0.5]),
+            )
+        };
+
+        // Side plates back to the wall frame, a front tie beam carrying the
+        // gable, a king post to the ridge.
+        let plate_h = self.plate[1] - self.plate[0];
+        let side_plate = |x: f64| {
+            Geometry::chamfered_cuboid([p, plate_h, -tie0 - PROUD], ARRIS).placed(Pose::at([
+                x - p * 0.5,
+                self.plate[0],
+                tie0,
+            ]))
+        };
+        let tie = Geometry::chamfered_cuboid([2.0 * hs + p + 0.08, plate_h, tie1 - tie0], ARRIS)
+            .placed(Pose::at([-hs - p * 0.5 - 0.04, self.plate[0], tie0]));
+        let under_ridge = self.plate[1] + self.wall_line() * porch_pitch().2;
+        let king = Geometry::chamfered_cuboid([0.12, under_ridge - self.plate[1], 0.12], 0.01)
+            .placed(Pose::at([-0.06, self.plate[1], -self.depth - 0.06]));
+
+        // Arched braces from each post to the tie beam and to the side plate.
+        let brace_profile = || Profile2D::centered_rect([0.08, 0.08]);
+        let arch = |start: [f64; 3], control: [f64; 3], end: [f64; 3]| {
+            Geometry::sweep_curve(
+                brace_profile(),
+                Spine3D::QuadBezier {
+                    start,
+                    control,
+                    end,
+                    segments: 8,
+                },
+            )
+        };
+        let foot = self.plate[0] - 0.55;
+        let mut braces = Vec::new();
+        for side in [-1.0, 1.0] {
+            let x_in = side * (hs - p * 0.5 + 0.02);
+            braces.push(arch(
+                [x_in, foot, -self.depth],
+                [
+                    side * (hs - p * 0.5 - 0.04),
+                    self.plate[0] - 0.04,
+                    -self.depth,
+                ],
+                [side * (hs - 0.55), self.plate[0] + 0.02, -self.depth],
+            ));
+            let z_in = -self.depth + p * 0.5 - 0.02;
+            braces.push(arch(
+                [side * hs, foot, z_in],
+                [side * hs, self.plate[0] - 0.04, z_in + 0.06],
+                [side * hs, self.plate[0] + 0.02, z_in + 0.52],
+            ));
+        }
+
+        // Ridge tiles along the porch ridge and a turned finial at the gable.
+        let ridge_y = self.ridge_y();
+        let ridge = ridge_tiles(
+            [0.0, ridge_y, tie0 - self.verge - 0.02],
+            DVec3::Z,
+            self.roof_len(),
+            porch_pitch().2,
+        );
+        let finial = finial().placed(Pose::at([0.0, ridge_y - 0.5, tie0 - self.verge + 0.05]));
+
+        // Lantern on the left door post: a wrought bracket, a glazed box
+        // with its light, and a pyramid cap.
+        let lx = -(OPENINGS[0].width * 0.5 + JAMB * 0.5);
+        let bracket = Geometry::sweep(
+            [
+                [-0.008, -0.008],
+                [0.008, -0.008],
+                [0.008, 0.008],
+                [-0.008, 0.008],
+            ],
+            [
+                [lx, 2.02, -PROUD + 0.01],
+                [lx, 2.30, -PROUD - 0.02],
+                [lx, 2.33, -0.25],
+            ],
+        );
+        let cap = Geometry::hull([
+            [lx - 0.085, 2.22, -0.335],
+            [lx + 0.085, 2.22, -0.335],
+            [lx - 0.085, 2.22, -0.165],
+            [lx + 0.085, 2.22, -0.165],
+            [lx, 2.31, -0.25],
+        ]);
+        let base = Geometry::chamfered_cuboid([0.15, 0.025, 0.15], 0.006).placed(Pose::at([
+            lx - 0.075,
+            2.0,
+            -0.325,
+        ]));
+        let frame_bars = [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)].map(|(sx, sz)| {
+            Geometry::cuboid([0.012, 0.20, 0.012]).placed(Pose::at([
+                lx + sx * 0.062 - 0.006,
+                2.02,
+                -0.25 + sz * 0.062 - 0.006,
+            ]))
+        });
+        let glow = Geometry::chamfered_cuboid([0.11, 0.19, 0.11], 0.01).placed(Pose::at([
+            lx - 0.055,
+            2.025,
+            -0.305,
+        ]));
+
+        Part::builder("cottage:porch")
+            .element(
+                Element::new("steps", platform.union(step), "stone_floor")
+                    .uv(UvMode::Box)
+                    .collision(Collision::Bounds)
+                    .standalone(),
+            )
+            .element(
+                Element::new("post_pads", pad(-hs).union(pad(hs)), "stone_plinth")
+                    .uv(UvMode::Box)
+                    .standalone(),
+            )
+            .element(
+                Element::new("post_left", post(-hs), "timber_frame")
+                    .uv(UvMode::Box)
+                    .uv_transform(UvTransform::default().rotated(90.0))
+                    .collision(Collision::Bounds)
+                    .standalone(),
+            )
+            .element(
+                Element::new("post_right", post(hs), "timber_frame")
+                    .uv(UvMode::Box)
+                    .uv_transform(UvTransform::default().rotated(90.0))
+                    .collision(Collision::Bounds)
+                    .standalone(),
+            )
+            .element(
+                Element::new(
+                    "plates",
+                    Geometry::union_all([side_plate(-hs), side_plate(hs), tie, king]),
+                    "timber_frame",
+                )
+                .uv(UvMode::Box)
+                .standalone(),
+            )
+            .element(
+                Element::new("braces", Geometry::union_all(braces), "timber_frame")
+                    .uv(UvMode::Box)
+                    .standalone(),
+            )
+            .element(
+                Element::new("ridge", ridge, "roof")
+                    .uv(UvMode::Box)
+                    .standalone(),
+            )
+            .element(
+                Element::new("finial", finial, "timber_frame")
+                    .uv(UvMode::Box)
+                    .standalone(),
+            )
+            .element(
+                Element::new(
+                    "lantern_iron",
+                    Geometry::union_all([bracket, cap, base].into_iter().chain(frame_bars)),
+                    "metal",
+                )
+                .uv(UvMode::Box)
+                .standalone(),
+            )
+            .element(
+                Element::new("lantern_light", glow, "embers")
+                    .uv(UvMode::Box)
+                    .standalone()
+                    .far(),
+            )
+            .build()
+    }
+}
+
+/// The porch roof's pitch. Not 45 degrees: there one slope's end face at the
+/// ridge would lie exactly in the other slope's tile plane.
+const PORCH_PITCH_DEGREES: f64 = 50.0;
+
+fn porch_pitch() -> (f64, f64, f64) {
+    let theta = PORCH_PITCH_DEGREES.to_radians();
+    (theta.sin(), theta.cos(), theta.tan())
+}
+
+/// Half-round clay ridge tiles, 0.40 m long with a 10 mm joint, along
+/// `direction` from `start`, sitting on slopes of `tan` either side.
+fn ridge_tiles(start: [f64; 3], direction: DVec3, length: f64, tan: f64) -> Geometry {
+    let radius = 0.12;
+    let mut profile = Vec::new();
+    for k in 0..=8 {
+        let a = PI * f64::from(k) / 8.0;
+        profile.push([radius * a.cos(), radius * a.sin()]);
+    }
+    // Under the arc, an inverted V following both slopes 12 mm down, so the
+    // tile beds onto the roof without a gap at its edges.
+    profile.push([-radius, -radius * tan - 0.012]);
+    profile.push([0.0, -0.012]);
+    profile.push([radius, -radius * tan - 0.012]);
+    let tile = 0.40;
+    let joint = 0.01;
+    let count = ((length + joint) / (tile + joint)).ceil().max(1.0);
+    let tile_len = (length + joint) / count - joint;
+    let start = DVec3::from(start);
+    let one = Geometry::sweep(
+        profile,
+        [start.to_array(), (start + direction * tile_len).to_array()],
+    );
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a few dozen ridge tiles"
+    )]
+    let count = count as u32;
+    one.arrayed(count, Pose::at((direction * (tile_len + joint)).to_array()))
+}
+
+/// A turned oak finial with a pendant, `0.92 m` overall, standing on its
+/// axis at the origin.
+fn finial() -> Geometry {
+    Geometry::revolve(
+        [
+            [0.0, 0.0],
+            [0.025, 0.02],
+            [0.045, 0.09],
+            [0.032, 0.17],
+            [0.05, 0.24],
+            [0.05, 0.56],
+            [0.065, 0.60],
+            [0.04, 0.66],
+            [0.058, 0.74],
+            [0.03, 0.84],
+            [0.0, 0.92],
+        ],
+        12,
+    )
+}
+
+/// Brackets for a downpipe 115 mm off the plaster at `x` along `face`: a
+/// collar round the pipe on a lug back to the wall, at about 1.3 m centres up
+/// the straight run.
+fn pipe_brackets(x: f64, face: Face) -> [Geometry; 4] {
+    [0.95, 2.25, 3.55, 4.75].map(|y| {
+        let [px, _, pz] = face.point(x, y, 0.115);
+        let collar = Geometry::cylinder(0.046, 0.035, 8).placed(Pose::at([px, y, pz]));
+        let lug = face.block(
+            [x - 0.012, x + 0.012],
+            [y + 0.003, y + 0.032],
+            [0.012, 0.115],
+            0.0,
+        );
+        collar.union(lug)
+    })
+}
+
+/// The roof body: the attic mass under both slopes with its plastered gable
+/// triangles, ridge tiles, finials, cast-iron gutters and downpipes.
+fn build_roof_body(eave_y: f64) -> Result<Part, ValidationError> {
+    let (sin, cos, tan) = pitch();
+    let apex = EAVE_Y + rise_under();
+    // Raised 20 mm at the ridge so the gable faces end inside the deck.
+    let attic = Geometry::hull([
+        [X0, EAVE_Y, Z0],
+        [X1, EAVE_Y, Z0],
+        [X0, EAVE_Y, Z1],
+        [X1, EAVE_Y, Z1],
+        [X0, apex + 0.02, RIDGE_Z],
+        [X1, apex + 0.02, RIDGE_Z],
+    ]);
+
+    let top = ridge_top();
+    let ridge = ridge_tiles(
+        [X0 - VERGE - 0.02, top, RIDGE_Z],
+        DVec3::X,
+        X1 - X0 + 2.0 * VERGE + 0.04,
+        tan,
+    );
+    let barge_x = TILE_LAP + 0.0175;
+    let finials = finial()
+        .placed(Pose::at([X0 - VERGE + barge_x, top - 0.55, RIDGE_Z]))
+        .union(finial().placed(Pose::at([X1 + VERGE - barge_x, top - 0.55, RIDGE_Z])));
+
+    // Half-round gutters under the tile edge, with stop ends, on both eaves.
+    let gutter = |z: f64| {
+        let y = eave_y - TILE_T * cos - 0.06;
+        let (outer, inner) = (0.065, 0.058);
+        // The lower half of a disc, raised by `lift` above its diameter.
+        let half_disc = |r: f64, lift: f64| {
+            let mut pts: Vec<[f64; 2]> = (0..=8)
+                .map(|k| {
+                    let a = PI + PI * f64::from(k) / 8.0;
+                    [r * a.cos(), r * a.sin()]
+                })
+                .collect();
+            if lift > 0.0 {
+                pts.extend([[r, lift], [-r, lift]]);
+            }
+            pts
+        };
+        let x0 = X0 - VERGE + 0.05;
+        let x1 = X1 + VERGE - 0.05;
+        Geometry::sweep(half_disc(outer, 0.0), [[x0, y, z], [x1, y, z]]).subtract(Geometry::sweep(
+            half_disc(inner, 0.02),
+            [[x0 + 0.008, y, z], [x1 - 0.008, y, z]],
+        ))
+    };
+    let front_gz = Z0 - EAVES + TILE_T * sin;
+    let back_gz = Z1 + EAVES - TILE_T * sin;
+    let gutter_y = eave_y - TILE_T * cos - 0.06;
+    let downpipe = |x: f64, gz: f64, wall_z: f64, out: f64| {
+        Geometry::sweep_curve(
+            Profile2D::circle(0.035, 10),
+            Spine3D::Polyline {
+                points: vec![
+                    [x, gutter_y - 0.02, gz],
+                    [x, gutter_y - 0.22, gz],
+                    [x, gutter_y - 0.58, wall_z],
+                    [x, 0.12, wall_z],
+                    [x, 0.05, wall_z + out],
+                ],
+            },
+        )
+    };
+    let rainwater = Geometry::union_all([
+        gutter(front_gz),
+        gutter(back_gz),
+        downpipe(X0 + 0.42, front_gz, Z0 - 0.115, -0.10),
+        downpipe(X1 - 0.42, back_gz, Z1 + 0.115, 0.10),
+    ]);
+    // Their own element, so the kernel does not cut the pipe at every collar.
+    let pipe_brackets = Geometry::union_all(
+        pipe_brackets(X0 + 0.42, Face::Front)
+            .into_iter()
+            .chain(pipe_brackets(X1 - 0.42, Face::Back)),
+    );
+
+    Part::builder("cottage:roof")
+        .element(
+            Element::new("attic", attic, "facade")
+                .uv(UvMode::Box)
+                .collision(Collision::Hull),
+        )
+        .element(
+            Element::new("ridge_tiles", ridge, "roof")
+                .uv(UvMode::Box)
+                .standalone(),
+        )
+        .element(
+            Element::new("finials", finials, "timber_frame")
+                .uv(UvMode::Box)
+                .standalone(),
+        )
+        .element(
+            Element::new("rainwater", rainwater, "metal")
+                .uv(UvMode::Box)
+                .standalone(),
+        )
+        .element(
+            Element::new("pipe_brackets", pipe_brackets, "metal")
+                .uv(UvMode::Box)
+                .standalone(),
+        )
+        .build()
+}
+
+/// Height of the chimney's top, where the pots stand.
+const CHIMNEY_TOP: f64 = 10.12;
+
+/// External chimney on the east gable, part origin on the wall face at the
+/// breast's centre: an ashlar breast on a chamfered footing, two sloped
+/// set-offs, a brick shaft through the verge, a corbelled oversailing cap and
+/// mortar flaunching.
+fn build_chimney_stack() -> Result<Part, ValidationError> {
+    let back = -0.06;
+    let rect = |out: f64, half: f64, y: f64| {
+        [
+            [back, y, -half],
+            [out, y, -half],
+            [back, y, half],
+            [out, y, half],
+        ]
+    };
+    let frustum =
+        |lower: [[f64; 3]; 4], upper: [[f64; 3]; 4]| Geometry::hull(lower.into_iter().chain(upper));
+    let block = |out: f64, half: f64, y: [f64; 2], bevel: f64| {
+        boxed(
+            DVec3::new(back, y[0], -half),
+            DVec3::new(out, y[1], half),
+            bevel,
+        )
+    };
+
+    let footing = block(0.86, 0.90, [0.0, 0.28], 0.02)
+        .union(frustum(rect(0.86, 0.90, 0.28), rect(0.80, 0.84, 0.36)));
+    let breast = block(0.80, 0.84, [0.36, 3.05], 0.02);
+    let set_off_1 = frustum(rect(0.80, 0.84, 3.05), rect(0.64, 0.64, 3.45));
+    let middle = block(0.64, 0.64, [3.45, 6.15], 0.02);
+    let set_off_2 = frustum(rect(0.64, 0.64, 6.15), rect(0.56, 0.46, 6.50));
+    let stone = Geometry::union_all([footing, breast, set_off_1, middle, set_off_2]);
+
+    // Brick shaft and a three-course corbel: out, further out, back.
+    let shaft = block(0.56, 0.46, [6.50, 9.80], 0.01);
+    let corbel = Geometry::union_all([
+        block(0.61, 0.51, [9.80, 9.89], 0.008),
+        block(0.66, 0.56, [9.89, 9.98], 0.008),
+        block(0.61, 0.51, [9.98, 10.07], 0.008),
+    ]);
+    let flaunching = frustum(
+        rect(0.61, 0.51, 10.07),
+        rect(0.46, 0.36, CHIMNEY_TOP + 0.04),
+    );
+
+    // Lead flashing where the front slope's verge runs into the shaft: an
+    // apron dressed over the tiles below it and a back gutter above, each
+    // turned 150 mm up the brick and tucked 4 mm into a joint.
+    let (_, cos, tan) = pitch();
+    let tiles_at = |z: f64| EAVE_Y + (TILE_T + DECK_T) / cos + (CHIMNEY_Z + z - Z0) * tan;
+    let lead = 0.006;
+    let flashing = |face_z: f64, away: f64| {
+        let z_far = face_z + away;
+        let z_in = face_z - away.signum() * 0.004;
+        let [x0, x1] = [-0.10, VERGE + 0.012];
+        let lying = Geometry::hull([x0, x1].into_iter().flat_map(|x| {
+            [z_in, z_far].into_iter().flat_map(move |z| {
+                let y = tiles_at(z) + 0.003;
+                [[x, y, z], [x, y + lead, z]]
+            })
+        }));
+        let [z_lo, z_hi] = if away > 0.0 {
+            [z_in, face_z + lead]
+        } else {
+            [face_z - lead, z_in]
+        };
+        let foot = tiles_at(face_z) + 0.003;
+        let upstand = boxed(
+            DVec3::new(back + 0.01, foot, z_lo),
+            DVec3::new(x1, foot + 0.15, z_hi),
+            0.0,
+        );
+        lying.union(upstand)
+    };
+    let lead_work = flashing(-0.46, -0.16).union(flashing(0.46, 0.20));
 
     Part::builder("cottage:chimney")
         .element(
-            Element::new(
-                "stack_masonry",
-                base_shaft
-                    .union(mid_shaft)
-                    .union(upper_flue)
-                    .union(oversailing_cap),
-                "stone_plinth",
-            )
-            .uv(UvMode::Box)
-            .collision(Collision::Bounds)
-            .standalone(),
+            Element::new("stack_stone", stone, "stone_plinth")
+                .uv(UvMode::Box)
+                .collision(Collision::Bounds)
+                .far(),
         )
         .element(
-            Element::new("chimney_pots", pot_a.union(pot_b), "roof")
+            // The stack is the cottage's silhouette above the ridge line, so
+            // it stands at the far level although the shaft is under 1.5 m.
+            Element::new("stack_brick", shaft.union(corbel), "chimney_brick")
+                .uv(UvMode::Box)
+                .collision(Collision::Bounds)
+                .far(),
+        )
+        .element(
+            Element::new("flaunching", flaunching, "stone_plinth")
+                .uv(UvMode::Box)
+                .standalone(),
+        )
+        .element(
+            Element::new("flashing", lead_work, "metal")
+                .uv(UvMode::Box)
+                .standalone(),
+        )
+        .build()
+}
+
+/// A tapered clay chimney pot with a rolled rim, hollow at the top.
+fn build_chimney_pot() -> Result<Part, ValidationError> {
+    let pot = Geometry::revolve(
+        [
+            [0.0, 0.0],
+            [0.135, 0.0],
+            [0.115, 0.40],
+            [0.138, 0.42],
+            [0.138, 0.47],
+            [0.122, 0.50],
+            [0.09, 0.50],
+            [0.09, 0.22],
+            [0.0, 0.22],
+        ],
+        14,
+    );
+    Part::builder("cottage:chimney-pot")
+        .element(
+            Element::new("pot", pot, "roof")
                 .uv(UvMode::Cylindrical {
                     axis: ashlar::Axis::Y,
                 })

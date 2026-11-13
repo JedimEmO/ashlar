@@ -16,11 +16,104 @@ use std::collections::BTreeMap;
 
 use ashlar::prop::Prop;
 use ashlar::{Building, Pose};
+
+use crate::hamlet::BRIDGE_END;
 use ashlar_organic::{DeadwoodSpec, RockSpec, TreeSpec};
 use ashlar_terrain::{BuildingPad, PathSpline, RiverSpline};
 use ashlar_world::{
     BiomeScatterRule, GeneratedWorld, StructurePad, WorldBiome, WorldError, WorldHeroProp,
     WorldPropArchetype, WorldSpec, WorldStructure, WorldTerrainConfig, generate_world,
+};
+
+/// A stone bridge in the world: its centre, the yaw that turns its axis
+/// square to the river, and its road height at the ends.
+#[derive(Clone, Copy, Debug)]
+struct Crossing {
+    centre: [f64; 2],
+    yaw: f64,
+    elevation: f64,
+}
+
+impl Crossing {
+    /// The world `[x, z]` of the point `s` metres along the bridge's axis.
+    fn along(self, s: f64) -> [f64; 2] {
+        [
+            self.centre[0] + s * self.yaw.cos(),
+            self.centre[1] - s * self.yaw.sin(),
+        ]
+    }
+
+    /// The bridge, with an embankment pad at each end that holds the road
+    /// at deck height for 2.6 m and grades down over 6.5 m.
+    fn structure(self, id: &str) -> WorldStructure {
+        let pad = |s: f64| BuildingPad::new(self.along(s), [2.6, 2.6], self.elevation + 0.02, 6.5);
+        WorldStructure::new(id, "stone-bridge", self.centre, self.yaw)
+            .with_elevation(self.elevation)
+            .with_scatter_exclusion([BRIDGE_END + 2.5, 4.5])
+            .with_extra_pad(pad(-BRIDGE_END - 1.4))
+            .with_extra_pad(pad(BRIDGE_END + 1.4))
+    }
+}
+
+/// The lower crossing. Water is at 1.48 m here, so the deck ends are
+/// [`BRIDGE_WATER_DROP`] above it at 3.23 m.
+const LOWER_CROSSING: Crossing = Crossing {
+    centre: [8.0, 4.0],
+    yaw: 0.43,
+    elevation: 3.23,
+};
+/// The upper crossing, over water at 1.84 m.
+const UPPER_CROSSING: Crossing = Crossing {
+    centre: [21.5, 50.0],
+    yaw: -0.115,
+    elevation: 3.59,
+};
+
+/// A corner-authored building placed by its centre, yaw and the offset from
+/// its plan origin to its centre.
+#[derive(Clone, Copy, Debug)]
+struct Plot {
+    centre: [f64; 2],
+    yaw: f64,
+    offset: [f64; 2],
+}
+
+impl Plot {
+    /// The world `[x, z]` of a point in the building's own plan.
+    fn plan_point(self, x: f64, z: f64) -> [f64; 2] {
+        let (lx, lz) = (x + self.offset[0], z + self.offset[1]);
+        let (sin, cos) = self.yaw.sin_cos();
+        [
+            self.centre[0] + lx * cos + lz * sin,
+            self.centre[1] - lx * sin + lz * cos,
+        ]
+    }
+
+    fn structure(self, id: &str, asset: &str) -> WorldStructure {
+        WorldStructure::new(id, asset, self.centre, self.yaw).with_local_offset([
+            self.offset[0],
+            0.0,
+            self.offset[1],
+        ])
+    }
+}
+
+// Front doors are at `DoorSpec` positions in each building's plan (`x` along
+// the `-Z` front); porches and the gatehouse stand about 2 m proud of it.
+const WEST_COTTAGE: Plot = Plot {
+    centre: [-14.5, 14.5],
+    yaw: -0.38,
+    offset: [-4.80, -3.50],
+};
+const EAST_VILLA: Plot = Plot {
+    centre: [46.0, -5.0],
+    yaw: 2.65,
+    offset: [-5.25, -3.75],
+};
+const HIGH_KEEP: Plot = Plot {
+    centre: [52.5, 54.0],
+    yaw: 0.60,
+    offset: [-3.70, -3.40],
 };
 
 /// Build the declarative [`WorldSpec`] for the `2 × 2` (`104 m × 104 m`) `river-kingdom`.
@@ -47,113 +140,112 @@ pub fn river_kingdom_spec() -> WorldSpec {
         "showcase:river-water",
     );
 
-    // Cobblestone road network crossing chunk boundaries seamlessly, with collinear
-    // straight lead-ins and buried threshold tucks at all four bridge approaches:
+    // Cobblestone lanes. Each one runs onto a bridge along the bridge's own
+    // axis and ends 0.4 m under its deck, or ends on a building's doorstep.
+    let (lower, upper) = (LOWER_CROSSING, UPPER_CROSSING);
+    let lead = BRIDGE_END;
     let west_hamlet_lane = PathSpline::new(
         vec![
-            [-22.5, 15.8],
-            [-14.8, 10.4],
-            [-7.6, 9.8],
-            [-2.18, 8.67],
-            [0.55, 7.42],
-            [1.82, 6.83],
+            [-25.5, 8.6],
+            [-18.5, 5.4],
+            [-12.5, 5.0],
+            [-7.4, 8.0],
+            lower.along(-lead - 3.5),
+            lower.along(-lead - 1.0),
+            lower.along(-lead + 0.4),
         ],
         3.75,
         2.5,
         "library:soi-cobblestone",
     );
+    let cottage_door = WEST_COTTAGE.plan_point(2.30, -2.4);
+    let cottage_walk = PathSpline::new(
+        vec![
+            cottage_door,
+            WEST_COTTAGE.plan_point(2.30, -4.0),
+            [-13.2, 5.1],
+        ],
+        2.4,
+        1.8,
+        "library:soi-cobblestone",
+    );
     let kings_highway = PathSpline::new(
         vec![
-            [14.18, 1.17],
-            [15.45, 0.58],
-            [18.45, -0.79],
+            lower.along(lead - 0.4),
+            lower.along(lead + 1.0),
+            lower.along(lead + 3.5),
             [26.0, -0.4],
             [34.5, 7.5],
             [34.5, 26.0],
             [36.2, 41.0],
             [35.8, 48.6],
-            [33.02, 51.33],
-            [29.65, 50.94],
-            [28.26, 50.78],
+            upper.along(lead + 3.5),
+            upper.along(lead + 1.0),
+            upper.along(lead - 0.4),
         ],
         3.75,
         2.6,
         "library:soi-cobblestone",
     );
+    // The causeway climbs from the highway to the keep's gate, square to it
+    // for its last six metres.
+    let keep_gate = HIGH_KEEP.plan_point(2.65, -2.8);
     let keep_causeway = PathSpline::new(
-        vec![[35.4, 47.6], [40.5, 49.2], [46.5, 50.5]],
+        vec![
+            [35.7, 36.0],
+            [40.0, 40.4],
+            HIGH_KEEP.plan_point(2.65, -8.8),
+            HIGH_KEEP.plan_point(2.65, -5.8),
+            keep_gate,
+        ],
         3.4,
         2.6,
         "library:soi-cobblestone",
     );
+    // The villa's drive leaves the highway and ends at its porch steps.
+    let villa_door = EAST_VILLA.plan_point(2.45, -2.4);
     let villa_spur = PathSpline::new(
-        vec![[27.5, -0.1], [34.5, -1.6], [39.0, -2.8]],
+        vec![
+            [34.5, 11.0],
+            [38.6, 10.6],
+            EAST_VILLA.plan_point(2.45, -8.4),
+            EAST_VILLA.plan_point(2.45, -5.4),
+            villa_door,
+        ],
         3.1,
         2.4,
         "library:soi-cobblestone",
     );
     let north_glade_trail = PathSpline::new(
         vec![
-            [14.74, 49.22],
-            [13.35, 49.06],
-            [10.18, 48.69],
+            upper.along(-lead + 0.4),
+            upper.along(-lead - 1.0),
+            upper.along(-lead - 3.5),
             [3.5, 50.8],
             [-8.0, 56.5],
+            // On west out of the kingdom: the map's edge is at x = -26.
+            [-18.0, 60.0],
+            [-29.0, 62.5],
         ],
         3.65,
         2.4,
         "library:soi-cobblestone",
     );
 
-    let lower_bridge_elev = 2.12;
-    let upper_bridge_elev = 2.55;
+    let lower_bridge = lower.structure("lower-bridge");
+    let upper_bridge = upper.structure("upper-bridge");
 
-    // Lower bridge at (8.0, 4.0) rotated yaw = +0.43 rad (axis (+0.909, -0.417) across river)
-    let lower_bridge = WorldStructure::new("lower-bridge", "stone-bridge", [8.0, 4.0], 0.43)
-        .with_elevation(lower_bridge_elev)
-        .with_scatter_exclusion([9.2, 3.6])
-        .with_extra_pad(BuildingPad::new(
-            [0.18, 7.58],
-            [3.2, 3.2],
-            lower_bridge_elev + 0.02,
-            4.0,
-        ))
-        .with_extra_pad(BuildingPad::new(
-            [15.82, 0.42],
-            [3.2, 3.2],
-            lower_bridge_elev + 0.02,
-            4.0,
-        ));
+    let west_cottage = WEST_COTTAGE
+        .structure("west-cottage", "timber-cottage")
+        .with_pad(StructurePad::at_elevation([6.4, 6.8], 2.75, 5.0));
 
-    // Upper bridge at (21.5, 50.0) rotated yaw = -0.115 rad; its east abutment at X = 30.04
-    // grades seamlessly across the X = 26.0 border into chunk [1, 1]!
-    let upper_bridge = WorldStructure::new("upper-bridge", "stone-bridge", [21.5, 50.0], -0.115)
-        .with_elevation(upper_bridge_elev)
-        .with_scatter_exclusion([9.2, 3.6])
-        .with_extra_pad(BuildingPad::new(
-            [12.96, 49.01],
-            [3.2, 3.2],
-            upper_bridge_elev + 0.02,
-            4.0,
-        ))
-        .with_extra_pad(BuildingPad::new(
-            [30.04, 50.99],
-            [3.2, 3.2],
-            upper_bridge_elev + 0.02,
-            4.0,
-        ));
+    let east_villa = EAST_VILLA
+        .structure("east-villa", "villa")
+        .with_pad(StructurePad::at_elevation([7.4, 7.4], 3.35, 5.8));
 
-    let west_cottage = WorldStructure::new("west-cottage", "timber-cottage", [-14.5, 14.5], -0.38)
-        .with_local_offset([-4.80, 0.0, -3.50])
-        .with_pad(StructurePad::at_elevation([6.4, 5.2], 2.75, 5.0));
-
-    let east_villa = WorldStructure::new("east-villa", "villa", [46.0, -5.0], 2.65)
-        .with_local_offset([-5.25, 0.0, -3.75])
-        .with_pad(StructurePad::at_elevation([7.2, 5.6], 3.35, 5.8));
-
-    let high_keep = WorldStructure::new("high-keep", "stone-keep", [52.5, 54.0], 0.60)
-        .with_local_offset([-3.70, 0.0, -3.40])
-        .with_pad(StructurePad::at_elevation([6.2, 5.8], 6.35, 7.6));
+    let high_keep = HIGH_KEEP
+        .structure("high-keep", "stone-keep")
+        .with_pad(StructurePad::at_elevation([6.6, 6.6], 6.35, 7.6));
 
     WorldSpec::new(
         "showcase:river-kingdom",
@@ -174,6 +266,7 @@ pub fn river_kingdom_spec() -> WorldSpec {
     .with_road(kings_highway)
     .with_road(keep_causeway)
     .with_road(villa_spur)
+    .with_road(cottage_walk)
     .with_road(north_glade_trail)
     .with_structure(lower_bridge)
     .with_structure(upper_bridge)
@@ -337,6 +430,7 @@ pub fn river_kingdom_parts() -> Result<(Building, Vec<(Prop, Pose, f64)>), World
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hamlet::BRIDGE_WATER_DROP;
 
     #[test]
     fn river_kingdom_world_composes_and_binds_known_materials() {
@@ -362,68 +456,107 @@ mod tests {
         }
     }
 
+    /// The chunk holding a world point, and the point in that chunk's frame.
+    fn chunk_of(world: &GeneratedWorld, [x, z]: [f64; 2]) -> ([i32; 2], [f64; 2]) {
+        let size = world.manifest.chunk_size;
+        #[expect(clippy::cast_possible_truncation, reason = "a chunk index")]
+        let coords = [
+            (x / size + 0.5).floor() as i32,
+            (z / size + 0.5).floor() as i32,
+        ];
+        (
+            coords,
+            [
+                x - f64::from(coords[0]) * size,
+                z - f64::from(coords[1]) * size,
+            ],
+        )
+    }
+
     #[test]
     fn bridge_structures_meet_terrain_roads_flush_at_all_four_thresholds() {
         let world = river_kingdom_world().expect("generate river-kingdom world");
 
-        // Verify both bridges sit at exact intended elevations (never double-offset).
-        let chunk_00 = world
-            .manifest
-            .chunks
-            .iter()
-            .find(|c| c.coords == [0, 0])
-            .expect("chunk [0,0]");
-        let lower = chunk_00
-            .structures
-            .iter()
-            .find(|s| s.id == "lower-bridge")
-            .expect("lower-bridge");
-        assert!(
-            (lower.translation[1] - 2.12).abs() < 1e-6,
-            "lower-bridge Y={} expected 2.12",
-            lower.translation[1]
-        );
-
-        let chunk_01 = world
-            .manifest
-            .chunks
-            .iter()
-            .find(|c| c.coords == [0, 1])
-            .expect("chunk [0,1]");
-        let upper = chunk_01
-            .structures
-            .iter()
-            .find(|s| s.id == "upper-bridge")
-            .expect("upper-bridge");
-        assert!(
-            (upper.translation[1] - 2.55).abs() < 1e-6,
-            "upper-bridge Y={} expected 2.55",
-            upper.translation[1]
-        );
-
-        // Verify all 4 bridge thresholds hold graded road height (within 4 cm of bridge_elev)
-        // and > 98% cobblestone splat weight (`w[3]`).
-        let thresholds = [
-            ("lower-west", [0, 0], [0.55_f64, 7.42_f64], 2.12_f64),
-            ("lower-east", [0, 0], [15.45, 0.58], 2.12),
-            ("upper-west", [0, 1], [13.35, 49.06], 2.55),
-            ("upper-east", [1, 1], [29.65, 50.94], 2.55),
-        ];
-        for (label, coords, [wx, wz], bridge_y) in thresholds {
-            let h = world.sample_height(wx, wz);
+        // Both bridges sit at their crossing's elevation (never double-offset).
+        for (id, crossing) in [
+            ("lower-bridge", LOWER_CROSSING),
+            ("upper-bridge", UPPER_CROSSING),
+        ] {
+            let (coords, _) = chunk_of(&world, crossing.centre);
+            let chunk = world
+                .manifest
+                .chunks
+                .iter()
+                .find(|c| c.coords == coords)
+                .expect("the bridge's chunk");
+            let bridge = chunk
+                .structures
+                .iter()
+                .find(|s| s.id == id)
+                .unwrap_or_else(|| panic!("{id}"));
             assert!(
-                (h - bridge_y).abs() < 0.04,
-                "{label} terrain height {h:.3} drifted from bridge deck {bridge_y:.3}"
+                (bridge.translation[1] - crossing.elevation).abs() < 1e-6,
+                "{id} Y={} expected {}",
+                bridge.translation[1],
+                crossing.elevation
             );
-            let spec = &world.chunk_specs[&coords];
-            let lx = wx - f64::from(coords[0]) * world.manifest.chunk_size;
-            let lz = wz - f64::from(coords[1]) * world.manifest.chunk_size;
-            let splat = spec.sample_splat_weights(lx, lz);
+        }
+
+        // Half a metre past each end of each bridge the terrain holds the
+        // deck's height (within 4 cm) and is paved (> 98% road splat, `w[3]`).
+        for (label, crossing) in [("lower", LOWER_CROSSING), ("upper", UPPER_CROSSING)] {
+            for side in [-1.0, 1.0] {
+                let point = crossing.along(side * (BRIDGE_END + 0.5));
+                let h = world.sample_height(point[0], point[1]);
+                assert!(
+                    (h - crossing.elevation).abs() < 0.04,
+                    "{label} {side} terrain height {h:.3} drifted from bridge deck {:.3}",
+                    crossing.elevation
+                );
+                let (coords, [lx, lz]) = chunk_of(&world, point);
+                let splat = world.chunk_specs[&coords].sample_splat_weights(lx, lz);
+                assert!(
+                    splat[3] > 0.98,
+                    "{label} {side} road splat weight {:.3} < 0.98: {splat:?}",
+                    splat[3]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn each_bridge_stands_its_drop_above_the_river() {
+        let world = river_kingdom_world().expect("generate river-kingdom world");
+        for crossing in [LOWER_CROSSING, UPPER_CROSSING] {
+            let (coords, [lx, lz]) = chunk_of(&world, crossing.centre);
+            let water = world.chunk_specs[&coords]
+                .water_height(lx, lz)
+                .expect("a bridge crosses water");
             assert!(
-                splat[3] > 0.98,
-                "{label} road splat weight {:.3} < 0.98: {splat:?}",
-                splat[3]
+                (crossing.elevation - water - BRIDGE_WATER_DROP).abs() < 0.03,
+                "deck {} over water {water}",
+                crossing.elevation
             );
+        }
+    }
+
+    #[test]
+    fn lanes_end_on_doorsteps_that_stand_on_their_pads() {
+        let world = river_kingdom_world().expect("generate river-kingdom world");
+        for (label, plot, door_x, pad_y) in [
+            ("cottage", WEST_COTTAGE, 2.30, 2.75),
+            ("villa", EAST_VILLA, 2.45, 3.35),
+            ("keep", HIGH_KEEP, 2.65, 6.35),
+        ] {
+            let step = plot.plan_point(door_x, -2.4);
+            let h = world.sample_height(step[0], step[1]);
+            assert!(
+                (h - pad_y).abs() < 0.1,
+                "{label} doorstep at {h:.3}, pad {pad_y}"
+            );
+            let (coords, [lx, lz]) = chunk_of(&world, step);
+            let splat = world.chunk_specs[&coords].sample_splat_weights(lx, lz);
+            assert!(splat[3] > 0.5, "{label} doorstep is not paved: {splat:?}");
         }
     }
 }

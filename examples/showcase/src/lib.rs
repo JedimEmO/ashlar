@@ -46,13 +46,14 @@ pub enum Scene {
     CorporateBlockMerged,
     /// Two-storey house with an authored, classified interior.
     Interior,
-    /// Two-storey walkable villa authored with `Floorplan`, `Stair`, `Railing` and `Roof`.
+    /// Two-storey walkable villa authored with `Floorplan`, `Stair` and `Railing`, under a hand-built hipped pantile roof.
     Villa,
     /// Two-storey walkable half-timbered cottage with exposed oak framing and furnished rooms.
     TimberCottage,
-    /// Walkable two-storey fortified medieval stone keep with barbican, battlements and beacon turret.
+    /// Walkable two-storey medieval tower keep with a gate porch, machicolated
+    /// parapet, stair turret and crow-stepped slate roof.
     StoneKeep,
-    /// Twin-arch medieval stone bridge with triangular cutwater starlings and humpback cobblestone deck.
+    /// Twin-arch medieval stone bridge with voussoir rings, pointed cutwaters and a humpback sett-paved deck.
     StoneBridge,
     /// Every piece of the frontier sci-fi kit, in two rows.
     ScifiKit,

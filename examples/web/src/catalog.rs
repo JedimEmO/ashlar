@@ -105,7 +105,7 @@ pub const SCENES: [DemoScene; 12] = [
     DemoScene {
         name: "stone-keep",
         title: "Stone keep",
-        blurb: "A walkable fortified medieval keep with barbican, turret, rooms and stairs.",
+        blurb: "A walkable tower keep with a gate porch, machicolations, a stair turret and rooms.",
         night: false,
         distance: 1.35,
         pitch: 0.30,
@@ -113,7 +113,7 @@ pub const SCENES: [DemoScene; 12] = [
     DemoScene {
         name: "timber-cottage",
         title: "Timber cottage",
-        blurb: "A two-storey half-timbered country house with hearths, dormers and furnished rooms.",
+        blurb: "A two-storey half-timbered country house with a stone chimney, a framed porch and furnished rooms.",
         night: false,
         distance: 1.35,
         pitch: 0.30,
