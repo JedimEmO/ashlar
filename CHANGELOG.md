@@ -12,6 +12,80 @@ been released yet, so this section is the whole story so far.
 
 ### Changed
 
+- **Shading lobes, the GPU bake, masonry scale, and the showcase's buildings
+  and trees** (2026-11-13). Breaking changes first, each with what replaces it.
+  - The surface shader's own clearcoat, anisotropic highlight and
+    alpha-blended stained glass are removed. `ClearcoatProfile` and
+    `AnisotropyProfile` are written onto the base as
+    `StandardMaterial::clearcoat` and `anisotropy_strength`, which Bevy lights
+    with every light, its shadow and the environment map.
+    `StainedGlassProfile` is `specular_transmission` with the pane's haze as
+    `diffuse_transmission`: the pane is opaque to Bevy, drawn in its
+    transmissive pass, and shows what is behind it refracted and tinted.
+    Give the camera `Hdr`; without it Bevy 0.19 draws a pane black where the
+    frame behind it is black, and the plugin logs a warning once.
+  - `StainedGlassProfile::glow` is the pane's haze, `glow / (1 + glow)` of
+    the transmitted light, where it was a radiance multiplier.
+  - `SubsurfaceProfile` keeps its name and is now a *wrap scatter*: part of
+    each directional light's diffuse is moved past the terminator and none is
+    added. The forward phase lobe and the back-lit term are removed, `power`
+    is not read, a `color` channel above one is scaled down, and a definition
+    with `diffuse_transmission` takes no wrap.
+  - `SheenProfile` is one Charlie lobe for directional, point and spot lights
+    and the environment, with the surface under it dimmed by the sheen's
+    albedo. The extra grazing sky term is removed; `color` is clamped to one
+    and `roughness` drawn at no less than 0.2.
+  - `AntiTilingUniform::lobe_coat_aniso` is removed; `lobe_glass` is
+    `[is a pane, optical thickness, 0, 0]` and `surface_polish.x` is unused.
+  - A kernel from `wgsl::emit_compute*` declares a 48-byte `AshlarInputs`
+    block (`wgsl::COMPUTE_INPUTS_SIZE`, was 32) whose last word a dispatch
+    writes as zero.
+- Behaviour that changes output for the same input:
+  - CPU bakes of graphs that hash cells with a sine (`library:brick` and its
+    moss variants, `wood-floor`, `painted-boards`, `damaged-plaster`,
+    `clay-roof-tiles`; slightly `ashlar-blocks`, `stone-cladding` and
+    `substances:timber`) draw some cells differently: the interpreter's
+    `Op::Sin` and `Op::Cos` are `ashlar_material::trig`, which the GPU bake
+    computes bit for bit, instead of the platform's libm. The courses and
+    boards are the same; some bricks and boards take another tone.
+  - GPU bakes match CPU bakes cell for cell (`wgsl::Arithmetic::Pinned`, the
+    default), at about twice the driver's compile time.
+    `GpuBaker::with_arithmetic(Arithmetic::Plain)` gives the old kernels and
+    their per-cell differences back. Fragment stages are unchanged.
+  - `library:ashlar-blocks` repeats at 2 m (was 2.4 m), with jittered courses
+    and head joints: 0.175 to 0.325 m courses of 0.35 to 0.65 m blocks, every
+    head joint lapped by at least 0.1 m, a 6 mm joint with an 8 mm chamfer,
+    and a lime grout about 0.7 of the stone rather than near black.
+  - `library:brick`, its moss variants and `library:damaged-plaster` are
+    declared at 1.4 m (`stdlib::BRICK_TILE_METRES`), so a course is 87.5 mm;
+    the bake is unchanged. `library:roof-scales` lays 0.2 m slates on a 1.6 m
+    repeat (was 0.9 m) with 25 mm of relief (was 14 mm). In the showcase the
+    gothic ashlar is laid at 2.4 times the library's, the varnished oak and
+    roof scales at the library's own repeats, and the stained glass takes
+    `AntiTiling::macro_only()`.
+  - The occlusion bake samples a vertex whose hemisphere is mostly buried
+    within 6 cm, under a sill or behind a quoin or stud, again part way into
+    each of its faces and keeps the least buried answer, so open wall next to
+    dressing is no longer shaded as if indoors.
+  - A leaf loses the glow the shader added on top of Bevy's diffuse
+    transmission. A piece whose material transmits diffusely gets a
+    `TransmittedShadowReceiver`, so the light through it is shadowed.
+  - The back face of a double-sided surface with no normal map is lit from
+    its own side.
+  - `ashlar-organic` trees grow a skeleton of limbs, branches and twigs, with
+    leaf-sized sprig cards and large mass cards that keep a crown's body at a
+    distance; rocks are polyhedral blocks cut by joints and beds, each block's
+    bed planes 2 mm from the last so overlapping blocks do not z-fight.
+    `RockSpec::subdivisions` sets how finely a face is cut. Triangle counts
+    per level are in the crate's README.
+  - The showcase's `stone-keep`, `timber-cottage`, `villa` and `stone-bridge`
+    are rebuilt at real dimensions, with closed solids, walkable gates and
+    doors and coarser levels of detail held by tests. The river hamlet's
+    bridge meets its lanes at both ends, and its lanes leave the diorama.
+  - The preview's gallery renders by day in a studio of its own (`studio.rs`):
+    a sun, a sky cubemap that fills the shadows and is the backdrop, a 0.15
+    grey ground, EV100 10.6 and Khronos PBR Neutral on an HDR camera. The
+    interactive viewer keeps its rig, and its camera is HDR.
 - **Review of the curved-solid, material and world work** (2026-11-13).
   Breaking changes first, each with what replaces it.
   - `IntrinsicUvField::Spine` is a tuple variant over the opaque
@@ -97,7 +171,7 @@ been released yet, so this section is the whole story so far.
     to be mip-safe; `uv_bounds_inset_to_level` insets for a given mip level.
   - A double-sided, masked or interior-mapped surface that is not a leaf keeps
     its roughness and reflectance; only `diffuse_transmission` marks a leaf
-    (`SURFACE_FLAG_THIN_LEAF`). The extra lobes' sky term is the scene's
+    (`SURFACE_FLAG_THIN_LEAF`). The sheen's environment term is the scene's
     ambient light and environment map, not a constant. Parallax cavity and the
     terrain seam darken indirect light only, and baked AO combines with Bevy's
     by `min`. Quarter-turned stochastic reads turn their normals the right way.
@@ -126,6 +200,15 @@ been released yet, so this section is the whole story so far.
 
 ### Added
 
+- **A sine both bakes share, pinned GPU kernels, masonry jitter and the
+  shading constants** (2026-11-13).
+  `ashlar_material::trig` (`sin`, `cos`, `wgsl_f32`); `wgsl::Arithmetic`,
+  `wgsl::emit_compute_with`, `wgsl::COMPUTE_INPUTS_SIZE` and
+  `ComputeShader::arithmetic`; `GpuBaker::with_arithmetic` and
+  `GpuBaker::arithmetic`; `stdlib::BRICK_TILE_METRES`; `course_jitter` and
+  `head_jitter` on `layouts:slab-lattice`; and in `ashlar_bevy::anti_tiling`,
+  `SHEEN_ALBEDO_FIT`, `SHEEN_MIN_ROUGHNESS`, `LEAF_REACH_METRES` and
+  `STAINED_GLASS_METRES`. The preview's gallery gains its daylight studio.
 - **Curved solids, deformers, hero materials, natural props, terrain and
   worlds** (2026-11-12; reviewed 2026-11-13). `ROADMAP.md` says which of these
   are tested and which are drafts.
@@ -160,10 +243,13 @@ been released yet, so this section is the whole story so far.
   - *Surface shading and atmosphere (`ashlar-surface`, `ashlar-bevy`)*: the
     32-byte cooked vertex (`ATTRIBUTE_ASHLAR_FRAME`,
     `ATTRIBUTE_ASHLAR_SURFACE`; terrain adds `ATTRIBUTE_ASHLAR_SPLAT`);
-    `ClearcoatProfile`, `AnisotropyProfile` and `SheenProfile`, extra lobes
-    added after Bevy's lighting for directional lights; `StainedGlassProfile`,
-    an alpha-blended pane with an additive glow; `SubsurfaceProfile`, wrap
-    lighting with a back-lit term; `SmartProfile`, `InteriorMapping` and
+    `ClearcoatProfile` and `AnisotropyProfile`, which are Bevy's clearcoat
+    and anisotropy; `StainedGlassProfile`, which is Bevy's specular
+    transmission with its haze as diffuse transmission; `SheenProfile`, a
+    Charlie lobe drawn after Bevy's lighting for directional, point and spot
+    lights and the environment; `SubsurfaceProfile`, a wrap scatter for
+    directional lights, not light transport, and not drawn on leaves;
+    `SmartProfile`, `InteriorMapping` and
     `WaterProfile`, an alpha-blended tint; `TerrainSplat`, four height-blended
     layers with triplanar projection on the rock layer, drawn as
     `TerrainSplatMaterial`; baked dual ambient occlusion; rain, wetness and

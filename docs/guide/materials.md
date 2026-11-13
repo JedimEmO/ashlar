@@ -151,6 +151,13 @@ approximately. A Perlin gradient is a pair of those hashes normalised rather
 than an angle through a sine and a cosine, so no noise here calls `libm` and no
 two backends can disagree about a transcendental function's last bit.
 
+Some library graphs draw per cell with a hash of their own, built from `Math`
+nodes: the shader hash `fract(sin(x) * 4375.31)`, which multiplies any error in
+the sine by about four thousand and then wraps it. That is why `Op::Sin` and
+`Op::Cos` are this crate's own functions, `ashlar_material::trig`, plain adds
+and multiplies the interpreter runs and the GPU bake writes out operation for
+operation, and why a GPU bake pins its arithmetic (`wgsl::Arithmetic::Pinned`).
+
 "Cannot drift apart" is a claim, and one test in the workspace makes it: the
 `#[ignore]`d `tests/conformance.rs` in `ashlar-bevy`, which `just conformance`
 runs on a machine with a GPU. It dispatches the emitted compute kernel and
@@ -158,10 +165,14 @@ compares it with this crate's own interpreter over the same partition, texel for
 texel — one partition per primitive op, one probe per node whose arithmetic no
 shipped graph reaches yet, every shipped graph with every parameter live, the whole
 GPU bake of every shipped graph against the whole CPU bake of it as encoded bytes,
-and the lattice hash, which agrees bit for bit. On the reference machine
-nothing differs by more than eight parts in a million, where a colour has a
-budget of one part in 255. Everything else in this crate checks one backend;
-that one checks that they are the same function.
+and the lattice hash and the sine, which agree bit for bit. Those kernels are
+pinned, as a bake's are; the same op, node and filter cases run once more as
+plain kernels, the arithmetic a shader-delivered material draws with. On the
+reference machine the pinned kernels match the interpreter almost everywhere to
+the bit, the plain ones stay within four parts in a hundred thousand, and the
+whole bake within one eight-bit code, where a colour has a budget of one part
+in 255. Everything else in this crate checks one backend; that one checks that
+they are the same function.
 
 ## The filters that need a neighbourhood
 
@@ -320,7 +331,13 @@ writing the same normal, so screen-space occlusion and the deferred path see the
 procedural relief and not the flat mesh. `wgsl::emit_compute` prints the same
 function as a `@workgroup_size(8, 8)` kernel over the texel centres of a square,
 which is what the conformance test dispatches and what the GPU bake in
-`ashlar-bevy` runs. `wgsl::emit_compute_ports` is that kernel for a *subset* of
+`ashlar-bevy` runs. The kernel's arithmetic is pinned by default
+(`wgsl::Arithmetic::Pinned`): every add, multiply and division is written so the
+driver can neither fuse, fold nor reassociate it, division and square root are
+rounded correctly, and `Sin` and `Cos` call the same polynomial the interpreter
+runs. A driver is otherwise free to do all of that, and a sine hash turns one
+unit in the last place into another cell. `wgsl::emit_compute_with` and
+`Arithmetic::Plain` write the fragment's arithmetic instead. `wgsl::emit_compute_ports` is that kernel for a *subset* of
 the ports, declaring only the images those ports sample: a GPU bake dispatches
 one plane at a time over `partition::over_planes`, which is this partition
 turned inside out — nothing cut, the whole expression on the runtime side, and
@@ -456,7 +473,10 @@ The definition says how the result is drawn:
 `0..=1`, which is what makes a leaf glow with the sun behind it. `ashlar-bevy`
 maps them to `AlphaMode::Mask`, `double_sided` with `cull_mode: None`, and
 `StandardMaterial::diffuse_transmission`. All three are skipped when default,
-so a library that sets none of them is the file it was.
+so a library that sets none of them is the file it was. A surface piece whose
+material transmits is given Bevy's `TransmittedShadowReceiver`, so a leaf in a
+building's shadow is not lit through from behind; strand and card pieces are
+not given one yet.
 
 Two things are refused rather than approximated. Blending is not an `alpha`
 mode at all: sorted transparency is a renderer's problem, and a mask keeps
@@ -706,12 +726,12 @@ giving them. `BakeRequest::threads` names a count where one is wanted, and is
 honoured as named. The answer is the same bytes whatever the number.
 
 Same bytes is a promise about one machine. Across platforms the promise is
-the same picture: the sRGB encoding and the `Pow`, `Exp2`, `Log2`, `Sin`,
-`Cos` and `Atan2` operators go through Rust's `f32` maths functions, whose
-last bit is the platform's, so a value that lands on the edge of a code can
-round the other way on another operating system or architecture. The noises
-and the lattice hash use none of them, which is why most of a surface does not
-move. A content pipeline that caches or compares bakes by their bytes should
+the same picture: the sRGB encoding and the `Pow`, `Exp2`, `Log2` and `Atan2`
+operators go through Rust's `f32` maths functions, whose last bit is the
+platform's, so a value that lands on the edge of a code can round the other way
+on another operating system or architecture. `Sin` and `Cos` are
+`ashlar_material::trig` and the same everywhere. The noises and the lattice
+hash use none of them, which is why most of a surface does not move. A content pipeline that caches or compares bakes by their bytes should
 key on the platform too.
 
 Baking at runtime is for variety — a per-building seed, a tint the game picked

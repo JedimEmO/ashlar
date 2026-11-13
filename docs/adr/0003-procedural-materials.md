@@ -3,6 +3,11 @@
 Status: accepted, 2026-09-15; proposed 2026-09-13; amended 2026-09-20 and 2026-09-24. The long guide to what was built is
 [docs/guide/materials.md](../guide/materials.md).
 
+Note, 2026-11-13: the interpreter's `Sin` and `Cos` are `ashlar_material::trig`, not the platform's,
+and a GPU bake pins its arithmetic and computes the same sine,
+so the two bakes draw the same cells for graphs that hash with a sine.
+The tolerance below is still the contract; a shader-delivered material keeps WGSL's own arithmetic.
+
 ## Context
 
 The material contract from ADR 0001 is a library of `MaterialDefinition`s

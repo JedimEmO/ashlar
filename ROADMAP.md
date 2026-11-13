@@ -67,6 +67,8 @@ is refused on a device that offers only the baseline.
   Each of the first three has a test that generates twice and compares the cooked bytes.
   Across machines it is not promised:
   `powf`, `sin_cos`, `atan` and `acos` come from the platform's maths library.
+  A material graph's `Sin` and `Cos` are the exception;
+  they are `ashlar_material::trig`, plain adds and multiplies that the GPU bake computes bit for bit.
 
 ---
 
@@ -122,6 +124,22 @@ and `HammeredMetal` run on the CPU interpreter and the WGSL emitter,
 and a GPU conformance case holds each against the CPU.
 Per-cell randomness depends on the cell ID and seed only, so it is the same at every resolution.
 
+A GPU bake (`GpuBaker`) draws the same cells as the CPU bake,
+and its maps match to within one 8-bit code.
+Its kernels pin every add, multiply and division against the driver's rewrites
+and compute the interpreter's own sine,
+so the per-cell hashes the library draws with land the same way on both.
+`the_gpu_bake_is_the_cpu_bake_within_the_conformance_budget` holds every shipped graph to that on a GPU,
+and `the_sine_and_cosine_are_bit_exact` holds the sine;
+both run under `just conformance` and were last run on one GPU, an RTX 4090.
+
+The masonry graphs are laid at real size, and `unit_materials_are_laid_at_real_size`
+in `examples/showcase/tests/materials.rs` holds each one's unit to its range.
+`library:ashlar-blocks` lays 0.175 to 0.325 m courses of 0.35 to 0.65 m blocks on a 2 m repeat,
+with every head joint lapped by at least 0.1 m;
+`library:brick` lays 87.5 mm courses on a 1.4 m repeat (`stdlib::BRICK_TILE_METRES`),
+and `library:roof-scales` 0.2 m slates on a 1.6 m one.
+
 **The game half (`ashlar-bevy`).**
 `AshlarPlugin` loads cooked buildings and props, bands their levels of detail,
 and carries collision proxies, rooms and portals.
@@ -147,23 +165,29 @@ and the names promise more than the code does.
 Stochastic lattice anti-tiling, steep parallax near the camera,
 `SmartProfile` weathering, `InteriorMapping`, wetness and puddles from `AshlarWetness`,
 and wind from `AshlarWind`.
-`ClearcoatProfile`, `AnisotropyProfile` and `SheenProfile` add GGX, anisotropic GGX and Charlie lobes
-after Bevy's lighting, for directional lights only.
-`StainedGlassProfile` is an alpha-blended pane with an additive glow toward the sun;
-nothing behind it is tinted.
-`SubsurfaceProfile` is wrap lighting with a back-lit term added on top of the diffuse,
-not light transport.
+`ClearcoatProfile` and `AnisotropyProfile` are Bevy's clearcoat and anisotropy.
+`StainedGlassProfile` is Bevy's specular transmission, with its haze as diffuse transmission.
+`SheenProfile` is a Charlie lobe drawn after Bevy's lighting
+for directional, point and spot lights and the environment.
+`SubsurfaceProfile` is a wrap scatter for directional lights, not light transport,
+and is not drawn on leaves.
+A surface piece whose material transmits diffusely, such as a leaf, gets a `TransmittedShadowReceiver`,
+so the light through it is shadowed.
 `WaterProfile` is an alpha-blended tint over the bed.
-The tests that run this shader are GPU draw tests,
-and most of them check that a frame arrives and a few patches are lit the right way round.
+The tests that run this shader are GPU draw tests.
+Most check that a frame arrives and a few patches are lit the right way round;
+the lobe cases in `crates/ashlar-bevy/tests/draw.rs` measure one patch against another.
 
 **Terrain splat (`TerrainSplat`).**
 Four height-blended layers.
 Only layer 1, the rock, is projected triplanar on slopes; the other three stretch.
 
 **Dual ambient occlusion.**
-A ray-traced bake against a SAH BVH for buildings and rocks.
-For terrain it is an eight-direction horizon sweep, and for trees a formula of distance from the crown centre.
+A ray-traced bake against a SAH BVH for buildings and rocks, one value a vertex.
+A vertex whose hemisphere is mostly buried in other geometry,
+under a sill or behind a quoin or a stud, is sampled again part way into each of its faces,
+so it no longer shades a whole triangle of open wall as if indoors.
+For terrain it is an eight-direction horizon sweep, and for trees a formula of where each vertex sits in the crown.
 
 **Sky (`AtmospherePlugin`, `AshlarAtmosphere`).**
 A palette gradient between a zenith and a horizon colour, two Henyey-Greenstein lobes, a sun disc and FBM clouds,
@@ -172,7 +196,9 @@ It is not a Hosek-Wilkie or any other physical sky model.
 Aerial perspective is Bevy's `DistanceFog`.
 
 **Natural props, terrain and worlds (`ashlar-organic`, `ashlar-terrain`, `ashlar-world`).**
-Seeded rocks, cliffs, trees, shrubs and deadwood;
+Seeded rocks, cliffs, trees, shrubs and deadwood,
+the broadleaf, birch, olive and shrub grown as a skeleton of limbs, branches and twigs,
+with large mass cards in the crown that keep its body once the leaf cards drop out at a distance;
 terrain chunks graded around building pads, with carved rivers and roads,
 whose levels of detail keep a full-resolution border so neighbours at any two levels meet;
 and `WorldSpec` worlds cooked by `Content::write_world` and streamed by `AshlarWorld`.
@@ -184,12 +210,16 @@ the preview's `river-kingdom` scene composes the whole world into one mesh.
 **Showcase and web demo.**
 `examples/showcase` builds the scenes, including `hero-gallery`, `stone-keep`, `timber-cottage`,
 `stone-bridge`, `metropolis` and `river-kingdom`.
+The keep, the cottage, the villa and the bridge are dressed at real dimensions,
+and their tests (`examples/showcase/tests/keep.rs`, `cottage.rs`, `villa.rs`,
+and the unit tests in `src/hamlet.rs`) hold closed solids, walkable gates and doors,
+what each level of detail keeps, and a triangle budget.
 `examples/web` offers twelve of them in the browser, with live material re-baking on one thread.
 No terrain, organic or world scene is in the web demo or the integration template.
 
 ### Known gaps
 
-What the review of 2026-11-12 found that is still open.
+What the reviews of 2026-11-12 and 2026-11-13 found that is still open.
 
 Geometry:
 
@@ -209,24 +239,58 @@ Geometry:
 - `Deformer::Bend` folds past its radius, and the `SculptWobble` amplitude bound is not a proof that it cannot fold.
 - `MeshedBuilding::pick_ray` tests every triangle.
   `CachedMesher` has no size bound and is used only by tests.
+- `Roof` slopes take `UvMode::Box`, projected from above,
+  so tile and slate courses are stretched by the slope's pitch,
+  run down the slope on hip ends, and lap the wrong way on the back slope.
+- A revolve's U is each vertex's angle times its own radius,
+  so on a sloped face (a cone, a corbel table) the pattern shears.
+
+Levels of detail:
+
+- An element is dropped by its own size or kept by `far()` at every level;
+  there is no way to keep it through level 1 and drop it at level 2.
+  Small dressing such as a bridge's voussoirs draws out to 250 m.
+- A `Floorplan` wall builds a bay round each opening,
+  and at level 2 a bay round an opening narrower than 1.5 m drops,
+  leaving a full-height hole through the wall.
+- A sweep's bounds carry a 2.5 times mitre margin,
+  so a thin swept trim survives levels its section would leave.
+- Occlusion is baked once against level 0's geometry and used at every level.
+- `MeshedBuilding::from_props` and `with_props` place each prop's nearest level whatever the distance,
+  so a composed scene such as the preview's `river-kingdom` draws every tree at full detail.
 
 Shading:
 
-- The extra lobes and subsurface see directional lights only.
-  Bevy's own clearcoat and anisotropy, which handle every light and the environment map, are not used.
+- The wrap scatter sees directional lights only; the sheen does not see rect lights.
+  A stained pane needs an HDR camera:
+  without `Hdr`, Bevy 0.19 draws a pane black where the frame behind it is black,
+  and the plugin logs a warning when it sees that.
+- A stained pane casts an opaque shadow and no coloured light,
+  and a pane, water or blended glass behind a pane is not seen through it.
+- Strand and card materials transmit light but get no `TransmittedShadowReceiver`,
+  so the sun lights them from behind inside a building's shadow.
+- Nothing gives an environment reflection a local occluder.
+  Where the bake sees a fifth of the sky or more, metal and coated surfaces mirror all of it,
+  so the gilded lamp under the `hero-gallery` vault reads pale and the boat hull's flanks wash to sky grey.
+- Tree crowns read dull: the leaf graphs' colours were tuned against a glow the shader no longer adds.
 - The sky's environment cubemap is a different function from the dome,
   and on a camera without HDR the dome is not tonemapped.
 - A change to `AshlarWetness` or `AshlarWind` rewrites every surface material asset,
   which re-prepares each one's bind group.
-- The surface shader is one file of about 2,400 lines, with most features as runtime branches.
+- The surface shader is one file of about 2,600 lines, with most features as runtime branches.
   Whether a browser's GLSL compiler accepts it, and how long it takes, is unmeasured.
 - Terrain is authored as `AntiTilingMaterial` and drawn through a `TerrainSplatMaterial` twin.
 - Height maps are `R16Unorm`, which WebGL2 has only as an extension.
   Baked maps are BC or uncompressed, with no ASTC or ETC2 for phones.
 - Moving and wind-blown geometry writes no motion vectors,
   and a mirrored instance gets an inverted bitangent on the compact vertex path.
-- 17 graphs that predate this work fail the GPU-against-CPU bake conformance test,
-  among them `library:brick`, `wood-floor` and `damaged-plaster`.
+- A GPU bake's pinned arithmetic roughly doubles the driver's compile time;
+  `GpuBaker::with_arithmetic(Arithmetic::Plain)` trades it back for per-cell differences from the CPU bake.
+  The pins hold against one driver by measurement and against others by reasoning.
+- A shader-delivered material draws with the GPU's own `sin` and unpinned arithmetic,
+  so a graph that hashes cells with a sine can draw a cell differently live than in its bake.
+- `library:brick` repeats every 1.4 m with no anti-tiling, which would cut its courses,
+  and the millimetres its parameters name are 0.7 of a millimetre on a wall.
 - The cell flood fill can merge touching cells with near-equal IDs;
   `Splatter`'s `rotation_steps` does not quantise as documented;
   trim sheets tile along U only, with no gutters between bands.
@@ -244,6 +308,13 @@ Worlds and runtime:
 - `GeneratedWorld::compose_scene` merges parts of different structures that share an id.
 - Scatter stops short of chunk borders, and cooked neighbours can differ by under one quantisation step in height.
 - Where storage buffers are missing (WebGL2), a level's band has no hysteresis.
+
+Showcase:
+
+- The library has no beam timber and no joint-free dressed stone,
+  so timber frames read as floorboards, mouldings and quoins show block joints,
+  and the bridge's dressed stone, bound to `library:bedrock`, shows a crack pattern.
+- The cottage's closed doors and the keep's open gate leaves have no collider.
 
 ---
 

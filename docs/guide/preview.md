@@ -82,5 +82,13 @@ It is how every capture in this repository's history was made.
 `just references` renders a windowless gallery of every scene, three views each, into `target/references`.
 `--reference-scenes` narrows it, and `--reference-distance` and `--reference-view` set up close captures of a surface.
 
+By day the gallery does not use the window's rig.
+It lights each scene in a studio of its own, `tools/ashlar-preview/src/studio.rs`:
+the same 14 000 lux sun, a sky of 3 200 lux that fills the shadows and is drawn as the backdrop,
+a 0.15 grey ground that fades into the horizon haze, and an HDR camera at EV100 10.6 through Khronos PBR Neutral,
+so a pale wall in the sun keeps its texture and a material shows its own colour.
+`--reference-key` sets the sun and `--reference-ambient` scales the sky; `--night` keeps the night rig.
+A gallery picture is therefore not pixel-comparable with a `--screenshot` of the same view.
+
 Screenshots and galleries work headless on a software renderer such as llvmpipe, just slowly.
 A driver that crashes compiling shaders can be worked around with `--serial-pipelines`.

@@ -64,7 +64,7 @@ The moss variants and `benchmark:moss-carpet` come along unchanged.
 | Rusted steel | [Metal053C](https://ambientcg.com/a/Metal053C) | steel under `weathering:rust`; the `rust` slot |
 | Corrugated steel | [CorrugatedSteel007A](https://ambientcg.com/a/CorrugatedSteel007A), [B](https://ambientcg.com/a/CorrugatedSteel007B), [C](https://ambientcg.com/a/CorrugatedSteel007C) | one graph, clean to rusted on one control |
 | Damaged plaster | [PaintedPlaster016](https://ambientcg.com/a/PaintedPlaster016) | plaster fallen away over the library's own brick |
-| Ashlar blocks | [Bricks066](https://ambientcg.com/a/Bricks066), 2.4 m | dressed, margined stone; the crate's namesake |
+| Ashlar blocks | [Bricks066](https://ambientcg.com/a/Bricks066), 2 m | dressed, margined stone; the crate's namesake |
 | Ceramic tile | [Tiles107](https://ambientcg.com/a/Tiles107), 1 m | glazed, glossy, interior |
 | Painted boards | [WoodSiding009](https://ambientcg.com/a/WoodSiding009) (scan) | doors, trim, siding |
 | Asphalt | [Road012B](https://ambientcg.com/a/Road012B) | ground beside the paving; `patterns:cracks` |

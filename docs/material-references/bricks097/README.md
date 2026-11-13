@@ -3,6 +3,8 @@
 A photogrammetry scan of an old, worn brick wall, rebuilt as `library:brick`
 in [reference_brick.rs](../../../crates/ashlar-material/src/stdlib/reference_brick.rs).
 Seed 17, reviewed at 2048², 2 m repeat, 40 mm height scale.
+It ships laid at 1.4 m (`stdlib::BRICK_TILE_METRES`), the same bake at seven tenths of the size,
+so a course is 87.5 mm and the height scale 28 mm on a wall.
 
 `just preview --scene sheet-brick` shows it at three distances and
 `--scene detail-brick` up close. The flat side-by-side sheets and the studio

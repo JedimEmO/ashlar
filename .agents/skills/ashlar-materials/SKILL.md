@@ -147,7 +147,9 @@ Each of these is stated in full, with the check that enforces it, in
   of `normal_strength`, as the concrete does.
 - **Convert physical relief to UV scale.** For a square repeat, use
   `normal_strength = height_scale_metres / tile_metres`. The library brick
-  uses `0.04 / 2.0 = 0.02`; cobble uses `0.025 / 2.0 = 0.0125`.
+  uses `0.04 / 2.0 = 0.02`, the frame it was drawn in; it is laid at 1.4 m
+  (`stdlib::BRICK_TILE_METRES`), where that is 28 mm over 1.4 m and the same
+  slope. Cobble uses `0.025 / 2.0 = 0.0125`.
   `normal_strength` defaults to zero, which silently produces a flat normal.
   Feed `OcclusionFromHeight` the height multiplied by the same UV relief.
   A coating's normalized `depth = thickness_metres / height_scale_metres`;
@@ -174,19 +176,28 @@ Each of these is stated in full, with the check that enforces it, in
   both ways.
 - **Extra shading profiles live on `MaterialDefinition` (`ashlar-surface`)**
   and are drawn by `ashlar-bevy`'s `AshlarSurfaceMaterial`
-  (`AntiTilingMaterial`) with no extra pipeline. They are approximations,
-  so pick them for the look, not for physical accuracy:
-  - `clearcoat: Some(ClearcoatProfile { strength, roughness })`,
-    `anisotropy: Some(AnisotropyProfile { strength, rotation })` and
-    `sheen: Some(SheenProfile { color, roughness })` add a GGX coat, a
-    stretched GGX highlight and a Charlie cloth lobe after Bevy's own
-    lighting, for directional lights only (`library:varnished-oak`,
-    `library:glazed-ceramic`, `library:brushed-steel`, `library:woven-banner`).
+  (`AntiTilingMaterial`) with no extra pipeline. Clearcoat, anisotropy and
+  stained glass are handed to Bevy's own lobes; the sheen and the wrap
+  scatter are approximations drawn after Bevy's lighting, so pick those for
+  the look, not for physical accuracy:
+  - `clearcoat: Some(ClearcoatProfile { strength, roughness })` and
+    `anisotropy: Some(AnisotropyProfile { strength, rotation })` are Bevy's
+    clearcoat and anisotropy, lit by every light and the environment map
+    (`library:varnished-oak`, `library:glazed-ceramic`, `library:brushed-steel`).
   - `stained_glass: Some(StainedGlassProfile { transmission, thickness, ior, glow })`
-    is an alpha-blended pane with an additive glow toward the sun; it does
-    not tint what is seen through it (`library:stained-glass`).
-  - `subsurface: Some(SubsurfaceProfile { .. })` is wrap lighting with a
-    back-lit term added on top, not light transport.
+    is Bevy's specular transmission, with its haze (`glow / (1 + glow)`) as
+    diffuse transmission. The pane shows what is behind it, refracted and
+    tinted, and lead cames (metal in the graph) stay solid. The camera needs
+    `Hdr`, or the pane goes black where the frame behind it is black
+    (`library:stained-glass`).
+  - `sheen: Some(SheenProfile { color, roughness })` is a Charlie lobe drawn
+    after Bevy's lighting for directional, point and spot lights and the
+    environment; the surface under it is dimmed by its albedo, `color` is
+    clamped to one and `roughness` drawn at no less than 0.2
+    (`library:woven-banner`).
+  - `subsurface: Some(SubsurfaceProfile { .. })` is a wrap scatter for
+    directional lights, not light transport, and is not drawn on leaves.
+    `distortion` is how far the light wraps; `power` is not read.
   - `smart: Some(SmartProfile { .. })` (edge wear, grime, moss, damp),
     `interior_mapping: Some(InteriorMapping { .. })`,
     `water: Some(WaterProfile { .. })` (an alpha-blended tint over the bed) and

@@ -350,6 +350,10 @@ Every failure lands in `AshlarFailed` on the building's root entity, with the re
 - **"names a material graph"**:
   a library with `Surface::Graph` or `Surface::Shader` definitions reached the game.
   The game path draws files; run the definitions through the content step.
+- **Black specks in a stained-glass window**, and a log line about a stained pane and a camera without `Hdr`:
+  a pane is drawn with Bevy's specular transmission,
+  and on a camera that tonemaps in the mesh shader Bevy 0.19 draws it black wherever the frame behind it is black.
+  Give the camera `Hdr`.
 
 ## What it costs
 

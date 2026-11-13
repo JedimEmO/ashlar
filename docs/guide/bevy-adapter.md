@@ -222,9 +222,16 @@ What it is worth: at 1024 in a debug build, the retired study's
 painted metal goes from 3.1 s to 1.1 s and its plaster from 2.3 s to 1.0 s,
 while its cast concrete does not move and its plain metal gets slower — a
 dispatch costs a round trip whatever it evaluates, and a small graph's
-expression was never the expensive part. The bytes agree with the CPU bake to
-within one eight-bit code, which `just conformance` checks map by map and level
-by level.
+expression was never the expensive part. Those timings are of plain kernels.
+By default the GPU bake pins every add, multiply and division against the
+driver's rewrites and computes the interpreter's own sine
+(`ashlar_material::trig`), so a graph that hashes cells with a sine draws the
+same cells on both. That roughly doubles the driver's compile time: 115 s
+against 52 s over the library at 512 in a debug build.
+`GpuBaker::with_arithmetic(Arithmetic::Plain)` gives the plain kernels and
+their per-cell differences back. The bytes agree
+with the CPU bake to within one eight-bit code, which `just conformance`
+checks map by map and level by level.
 
 A plane goes to the next dispatch as sixteen bytes a texel, and it is packed and
 written **once per bake**: the dispatch for each plane and the one for the
@@ -296,6 +303,17 @@ over that same partition, texel for texel at 256 squared:
   tolerance: `hash2` and `hash3` must agree bit for bit, because every noise
   and every scatter in the crate rests on them and a single differing bit is a
   different wall.
+- **the sine and cosine**, bit for bit: `trig::wgsl_f32` dispatched over every
+  sixty-fourth of a turn in ±512 turns, 65,536 angles spread over ±10⁴ radians,
+  and angles out to 10³⁰ radians, where the answer is only clamped into
+  `[-1, 1]`. Five sine-hash cases then put a hash's sums, products, divisions
+  and square roots on the device, where a unit in the last place is a
+  different cell.
+- **the fragment's arithmetic**: every op, node and cell-filter case again,
+  dispatched as a plain kernel (`wgsl::Arithmetic::Plain`). The kernels above
+  are pinned, as a bake's are, and call helpers a fragment never does; a
+  material delivered as a shader draws with WGSL's own division, square root
+  and sine, and this is the case that compares those with the interpreter.
 - **the whole GPU bake against the whole CPU bake**, at 512 squared, for every
   graph of the default library. The other three cases compare numbers; this one compares the
   *encoded bytes* of every map at every mip level, so the four-tap normal, the

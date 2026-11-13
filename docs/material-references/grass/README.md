@@ -261,6 +261,10 @@ whole buildings and lights them to read across a facade; at the scale of a
 material that same rig flattens every recess the relief has and blows the
 shadows off the pile.
 
+The gallery renders in a daylight studio of its own
+(EV100 10.6, Khronos PBR Neutral, a sky fill instead of a directional fill, a 0.15 grey ground),
+so these flags give the same light ratio as the swatch studio, not the same picture.
+
 ## Reproduce
 
 ```sh

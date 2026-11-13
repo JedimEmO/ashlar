@@ -239,7 +239,7 @@ use ashlar_material::{
     nodes::{Subgraph, SurfaceOutput, WorldMask},
 };
 
-const BRICK_RELIEF: f32 = 0.02; // 40 mm over the brick's 2 m repeat
+const BRICK_RELIEF: f32 = 0.02; // 40 mm over the 2 m the brick was drawn at; 28 mm over its 1.4 m on a wall
 
 fn brick_weathered() -> MaterialGraph {
     MaterialGraph::builder("game:brick-weathered")
