@@ -214,6 +214,43 @@ fn every_surface_variant_fits_the_web_texture_budget() {
     );
 }
 
+/// The shader defs Bevy sets on a surface whose material has a clearcoat,
+/// anisotropy or either transmission, and on a camera with an environment
+/// map, which is what the sheen reads.
+const LOBE_DEFS: [&str; 6] = [
+    "STANDARD_MATERIAL_CLEARCOAT",
+    "STANDARD_MATERIAL_ANISOTROPY",
+    "STANDARD_MATERIAL_SPECULAR_TRANSMISSION",
+    "STANDARD_MATERIAL_DIFFUSE_TRANSMISSION",
+    "STANDARD_MATERIAL_DIFFUSE_OR_SPECULAR_TRANSMISSION",
+    "ENVIRONMENT_MAP",
+];
+
+/// A lobe costs a surface no texture.
+///
+/// Clearcoat and anisotropy are numbers on `StandardMaterial`, with their
+/// maps behind Bevy features this workspace leaves off. A stained pane reads
+/// the frame behind it from the view transmission texture, and the sheen
+/// reads the environment map, both of which [`view_textures`] already
+/// counts. So the shader declares the same four textures with every lobe's
+/// def set as with none, and the sums above stand for a lobed surface too.
+/// The layout is the material type's and no field of a material changes it,
+/// which [`the_real_layouts_fit_a_webgl2_device`] holds against a device.
+#[test]
+fn a_lobe_declares_no_texture_of_its_own() {
+    for variant in variants() {
+        let plain = declared_textures(WGSL, variant.defs);
+        let lobed: Vec<&str> = variant.defs.iter().copied().chain(LOBE_DEFS).collect();
+        assert_eq!(
+            declared_textures(WGSL, &lobed),
+            plain,
+            "{}: a lobe's shader def changes the textures the shader declares",
+            variant.name
+        );
+        assert_eq!(plain.len(), 4, "{}", variant.name);
+    }
+}
+
 /// What wgpu said while the test made its layouts.
 #[derive(Resource, Default)]
 struct Refused(Vec<String>);

@@ -456,6 +456,18 @@ struct Rig {
     /// environment map, which is two more textures in every fragment stage.
     /// What a browser would refuse, wgpu refuses here.
     webgl2: bool,
+    /// An HDR camera: the frame is drawn into a float texture and tonemapped
+    /// in a pass of its own, where every other rig tonemaps in the mesh
+    /// shader. It is the camera the web demo and the reference gallery use.
+    hdr: bool,
+    /// Four samples a pixel, where every other rig draws one. The web demo's
+    /// camera is multisampled, and a stained pane then reads a frame that
+    /// was resolved for it.
+    msaa: bool,
+    /// Contact shadows on the camera, with the depth prepass they march.
+    /// They put `CONTACT_SHADOWS` into every main pass, and a shader that
+    /// lights after Bevy has to take the same shadow Bevy did.
+    contact: bool,
 }
 
 impl Rig {
@@ -514,6 +526,33 @@ impl Rig {
     fn webgl2() -> Self {
         Self {
             webgl2: true,
+            ..Self::default()
+        }
+    }
+
+    /// The plainest camera, drawing into an HDR frame.
+    fn hdr() -> Self {
+        Self {
+            hdr: true,
+            ..Self::default()
+        }
+    }
+
+    /// The plainest camera with contact shadows on it.
+    fn contact() -> Self {
+        Self {
+            contact: true,
+            ..Self::default()
+        }
+    }
+
+    /// The web demo's camera: a device held to WebGL2's limits, an HDR
+    /// frame, an environment map and four samples a pixel.
+    fn web_demo() -> Self {
+        Self {
+            webgl2: true,
+            hdr: true,
+            msaa: true,
             ..Self::default()
         }
     }
@@ -862,7 +901,7 @@ fn aim(
         // Off, for two reasons that happen to agree: a deferred camera requires
         // it, and a patch measured through a resolve is a patch with a little
         // of its neighbours in it.
-        Msaa::Off,
+        if rig.msaa { Msaa::Sample4 } else { Msaa::Off },
         Tonemapping::None,
         DebandDither::Disabled,
     ));
@@ -879,6 +918,13 @@ fn aim(
     }
     if rig.g_buffer {
         camera.insert(DeferredPrepass);
+    }
+    if rig.hdr {
+        camera.insert(bevy::camera::Hdr);
+    }
+    if rig.contact {
+        // It requires the depth prepass, and brings it.
+        camera.insert(bevy::pbr::ContactShadows::default());
     }
     if rig.webgl2 {
         // Dim, so the key light still draws the picture: what is under test
@@ -1272,6 +1318,68 @@ fn an_anti_tiled_material_draws_forward_on_a_deferred_camera() {
     anti_tiled_slabs("anti-tiled, deferred camera", Rig::deferred(), false);
 }
 
+/// The studio's library with every lobe but glass on its brick: a clearcoat
+/// and anisotropy, which Bevy lights, and a sheen and a wrap scatter, which
+/// the surface shader does.
+fn lobed_library() -> MaterialLibrary {
+    let mut library = library();
+    let brick = library.materials.get_mut("test:brick").unwrap();
+    brick.clearcoat = Some(ashlar::ClearcoatProfile {
+        strength: 0.85,
+        roughness: 0.08,
+    });
+    brick.anisotropy = Some(ashlar::AnisotropyProfile {
+        strength: 0.72,
+        rotation: 0.45,
+    });
+    brick.sheen = Some(ashlar::SheenProfile {
+        color: [0.32, 0.24, 0.12],
+        roughness: 0.48,
+    });
+    brick.subsurface = Some(ashlar::SubsurfaceProfile::default());
+    library
+}
+
+/// The studio's library with its brick made stained glass.
+fn stained_library() -> MaterialLibrary {
+    let mut library = library();
+    let glass = library.materials.get_mut("test:brick").unwrap();
+    glass.base_color = [0.92, 0.16, 0.12];
+    glass.roughness = 0.08;
+    glass.stained_glass = Some(ashlar::StainedGlassProfile {
+        transmission: 0.84,
+        thickness: 0.65,
+        ior: 1.52,
+        glow: 0.45,
+    });
+    library
+}
+
+/// The slab in [`lobed_library`], drawn on `rig`.
+fn lobed_slabs(what: &str, rig: Rig) {
+    let mut studio = Studio::open(rig);
+    studio
+        .app
+        .add_plugins(ashlar_bevy::anti_tiling::AntiTilingPlugin);
+    drawn_slabs(what, &mut studio, false, lobed_library());
+}
+
+/// The slab in [`stained_library`], drawn on `rig` with a white sheet behind
+/// it.
+///
+/// A pane makes no light of its own, so before the clear colour alone it is
+/// dark. With the sheet behind it the pane is drawn in Bevy's transmissive
+/// pass and shows the sheet through the brick set's colours, lit and
+/// figured.
+fn stained_slabs(what: &str, rig: Rig) {
+    let mut studio = Studio::open(rig);
+    studio
+        .app
+        .add_plugins(ashlar_bevy::anti_tiling::AntiTilingPlugin)
+        .add_systems(Startup, white_sheet_behind_the_right_slab);
+    drawn_slabs(what, &mut studio, false, stained_library());
+}
+
 #[test]
 #[ignore = "needs a GPU: `just draw`"]
 fn multi_lobe_clearcoat_anisotropy_and_sheen_reach_the_frame_through_prepasses() {
@@ -1280,26 +1388,27 @@ fn multi_lobe_clearcoat_anisotropy_and_sheen_reach_the_frame_through_prepasses()
         ("multi-lobe, depth prepass", Rig::depth()),
         ("multi-lobe, normal prepass", Rig::prepass()),
     ] {
-        let mut lib = library();
-        let brick = lib.materials.get_mut("test:brick").unwrap();
-        brick.clearcoat = Some(ashlar::ClearcoatProfile {
-            strength: 0.85,
-            roughness: 0.08,
-        });
-        brick.anisotropy = Some(ashlar::AnisotropyProfile {
-            strength: 0.72,
-            rotation: 0.45,
-        });
-        brick.sheen = Some(ashlar::SheenProfile {
-            color: [0.32, 0.24, 0.12],
-            roughness: 0.48,
-        });
-        let mut studio = Studio::open(rig);
-        studio
-            .app
-            .add_plugins(ashlar_bevy::anti_tiling::AntiTilingPlugin);
-        drawn_slabs(label, &mut studio, false, lib);
+        lobed_slabs(label, rig);
     }
+}
+
+/// An unlit white sheet a metre behind the right slab: something for a pane
+/// to show.
+fn white_sheet_behind_the_right_slab(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    let [width, height, depth] = slab();
+    commands.spawn((
+        Mesh3d(meshes.add(Rectangle::new(width, height))),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            base_color: Color::WHITE,
+            unlit: true,
+            ..default()
+        })),
+        Transform::from_xyz(RIGHT + width / 2.0, 0.0, -depth - 1.0),
+    ));
 }
 
 #[test]
@@ -1309,22 +1418,45 @@ fn stained_glass_transmission_reaches_the_frame_without_pipeline_errors() {
         ("stained-glass, plain", Rig::plain()),
         ("stained-glass, normal prepass", Rig::prepass()),
     ] {
-        let mut lib = library();
-        let glass = lib.materials.get_mut("test:brick").unwrap();
-        glass.base_color = [0.92, 0.16, 0.12];
-        glass.roughness = 0.08;
-        glass.stained_glass = Some(ashlar::StainedGlassProfile {
-            transmission: 0.84,
-            thickness: 0.65,
-            ior: 1.52,
-            glow: 0.45,
-        });
-        let mut studio = Studio::open(rig);
-        studio
-            .app
-            .add_plugins(ashlar_bevy::anti_tiling::AntiTilingPlugin);
-        drawn_slabs(label, &mut studio, false, lib);
+        stained_slabs(label, rig);
     }
+}
+
+/// Every lobe on a device held to WebGL2's limits, with the web demo's
+/// environment map on the camera.
+///
+/// Bevy's clearcoat and anisotropy bind no texture, the sheen reads the
+/// environment map the view already holds, and a stained pane reads the
+/// frame behind it, which the view holds too. So the fragment stage samples
+/// what it sampled without them, and a device that allows sixteen textures
+/// draws them. `tests/web_limits.rs` holds the count; this is the draw.
+///
+/// In a process of its own, as the wall and terrain case is and for its
+/// reason: what a device allows is settled when the first one is opened.
+#[test]
+#[ignore = "needs a GPU: `just draw`"]
+fn the_lobes_draw_on_a_device_held_to_webgl2_limits() {
+    const ALONE: &str = "ASHLAR_DRAW_IN_ITS_OWN_PROCESS";
+    if std::env::var_os(ALONE).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "--nocapture",
+                "the_lobes_draw_on_a_device_held_to_webgl2_limits",
+            ])
+            .env(ALONE, "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "the case failed in its own process");
+        return;
+    }
+    lobed_slabs("multi-lobe, WebGL2 limits", Rig::webgl2());
+    stained_slabs("stained-glass, WebGL2 limits", Rig::webgl2());
+    // The camera the web demo ships: HDR and multisampled as well, so the
+    // pane reads a float frame that was resolved for it.
+    lobed_slabs("multi-lobe, the web demo's camera", Rig::web_demo());
+    stained_slabs("stained-glass, the web demo's camera", Rig::web_demo());
 }
 
 // --------------------------------------------------------------------------
@@ -1352,36 +1484,176 @@ struct Faces {
 #[derive(Resource, Clone, Copy)]
 struct KeyFrom(Vec3);
 
-/// Put [`Faces`] where the slabs stand and the key light where [`KeyFrom`] says.
+/// What a case changes about the studio around its two faces.
+///
+/// The default changes nothing: the key at [`KEY_LUX`], the faces square on
+/// the camera, nothing behind them and no lamp.
+#[derive(Resource, Clone, Copy, Default)]
+struct Staging {
+    /// The key light's illuminance, where it is not [`KEY_LUX`].
+    key_lux: Option<f32>,
+    /// A lamp [`LAMP_HEIGHT`] in front of the centre of each face: the one
+    /// place a face mirrors a lamp into an orthographic camera, so each face
+    /// shows its own highlight whole.
+    lamps: Option<Lamps>,
+    /// How far the faces are tipped back about their horizontal axis, in
+    /// radians, so the camera sees them at a slant.
+    tilt: f32,
+    /// An unlit sheet of this colour a metre behind the right face.
+    backdrop: Option<Color>,
+    /// The right face turned about its vertical axis to show the camera its
+    /// back.
+    right_from_behind: bool,
+    /// The key casts shadows, and the faces receive them on the light that
+    /// comes through them. The lamps cast them too.
+    shadows: bool,
+    /// A sheet this many metres in front of both faces that the key sees and
+    /// the camera does not: it shadows the faces without hiding them.
+    occluder: Option<f32>,
+    /// The key casts contact shadows, on a camera that marches them
+    /// ([`Rig::contact`]).
+    contact_shadows: bool,
+}
+
+/// The lamp a case hangs before each face, by its lumens.
+#[derive(Clone, Copy)]
+enum Lamps {
+    /// A point light.
+    Point(f32),
+    /// A spot light aimed square at its face.
+    Spot(f32),
+}
+
+/// The render layer of what only the key light sees.
+const UNSEEN: usize = 1;
+
+/// How far in front of a face its lamp hangs, in metres.
+const LAMP_HEIGHT: f32 = 1.5;
+
+/// The lumens of a lamp that puts `lux` on the face under it.
+fn lamp_lumens(lux: f32) -> f32 {
+    // A point light of `lm` lumens is `lm / 4 pi` candela, and candela over
+    // the distance squared is lux.
+    lux * LAMP_HEIGHT * LAMP_HEIGHT * 4.0 * std::f32::consts::PI
+}
+
+/// Put [`Faces`] where the slabs stand and the key light where [`KeyFrom`]
+/// says, staged as [`Staging`] says.
+#[allow(clippy::needless_pass_by_value, reason = "Bevy system parameters")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "two faces, their two asset stores, the light and what stages them"
+)]
 fn spawn_faces(
     mut commands: Commands,
     faces: Res<Faces>,
     key: Res<KeyFrom>,
+    staging: Res<Staging>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<ashlar_bevy::anti_tiling::AntiTilingMaterial>>,
-    mut lights: Query<&mut Transform, With<DirectionalLight>>,
+    mut plain: ResMut<Assets<StandardMaterial>>,
+    mut lights: Query<(Entity, &mut Transform, &mut DirectionalLight)>,
 ) {
     let mesh = meshes.add(face_mesh());
     let [width, _, _] = slab();
     for (left, material) in [(LEFT, &faces.left), (RIGHT, &faces.right)] {
+        let centre = Vec3::new(left + width / 2.0, 0.0, 0.0);
+        let turn = if staging.right_from_behind && left == RIGHT {
+            std::f32::consts::PI
+        } else {
+            0.0
+        };
         commands.spawn((
             Mesh3d(mesh.clone()),
             MeshMaterial3d(materials.add(material.clone())),
-            Transform::from_xyz(left + width / 2.0, 0.0, 0.0),
+            Transform::from_translation(centre)
+                .with_rotation(Quat::from_rotation_y(turn) * Quat::from_rotation_x(-staging.tilt)),
+        ));
+        let above = Transform::from_translation(centre + Vec3::Z * LAMP_HEIGHT);
+        match staging.lamps {
+            Some(Lamps::Point(intensity)) => {
+                commands.spawn((
+                    PointLight {
+                        intensity,
+                        range: 20.0,
+                        shadow_maps_enabled: staging.shadows,
+                        ..default()
+                    },
+                    above,
+                ));
+            }
+            Some(Lamps::Spot(intensity)) => {
+                commands.spawn((
+                    SpotLight {
+                        intensity,
+                        range: 20.0,
+                        shadow_maps_enabled: staging.shadows,
+                        outer_angle: 0.9,
+                        inner_angle: 0.8,
+                        ..default()
+                    },
+                    above.looking_at(centre, Vec3::Y),
+                ));
+            }
+            None => {}
+        }
+    }
+    if let Some(before) = staging.occluder {
+        // Wide enough to shadow both faces whole from a key square on them.
+        commands.spawn((
+            Mesh3d(meshes.add(Rectangle::new(2.0 * VIEW, 2.0 * VIEW))),
+            MeshMaterial3d(plain.add(StandardMaterial::default())),
+            Transform::from_xyz(0.0, 0.0, before),
+            bevy::camera::visibility::RenderLayers::layer(UNSEEN),
         ));
     }
-    for mut light in &mut lights {
-        *light = Transform::from_translation(key.0 * 8.0).looking_at(Vec3::ZERO, Vec3::Y);
+    if let Some(base_color) = staging.backdrop {
+        commands.spawn((
+            Mesh3d(mesh),
+            MeshMaterial3d(plain.add(StandardMaterial {
+                base_color,
+                unlit: true,
+                ..default()
+            })),
+            Transform::from_xyz(RIGHT + width / 2.0, 0.0, -1.0),
+        ));
+    }
+    for (key_light, mut transform, mut light) in &mut lights {
+        *transform = Transform::from_translation(key.0 * 8.0).looking_at(Vec3::ZERO, Vec3::Y);
+        if let Some(lux) = staging.key_lux {
+            light.illuminance = lux;
+        }
+        light.shadow_maps_enabled = staging.shadows;
+        light.contact_shadows_enabled = staging.contact_shadows;
+        if staging.occluder.is_some() {
+            commands
+                .entity(key_light)
+                .insert(bevy::camera::visibility::RenderLayers::from_layers(&[
+                    0, UNSEEN,
+                ]));
+        }
     }
 }
 
 /// Draw `faces` in `studio`, lit from `key`, and hand back the frame.
 fn draw_faces(what: &str, studio: &mut Studio, faces: Faces, key: Vec3) -> Frame {
+    draw_staged(what, studio, faces, key, Staging::default())
+}
+
+/// [`draw_faces`], in a studio staged as `staging` says.
+fn draw_staged(
+    what: &str,
+    studio: &mut Studio,
+    faces: Faces,
+    key: Vec3,
+    staging: Staging,
+) -> Frame {
     studio
         .app
         .add_plugins(ashlar_bevy::anti_tiling::AntiTilingPlugin)
         .insert_resource(faces)
         .insert_resource(KeyFrom(key))
+        .insert_resource(staging)
         .add_systems(PostStartup, spawn_faces);
     let frame = studio.draw();
     let errors = studio.pipeline_errors();
@@ -1642,10 +1914,10 @@ fn a_double_sided_surface_keeps_its_highlight() {
 
 /// Stained glass in a scene with no light in it is dark.
 ///
-/// The glass's glow stands in for the sky behind the pane, and a sky is only
-/// as bright as the scene: with the key light at nothing, no ambient and no
-/// environment map there is nothing for the pane to pass on. What is left in
-/// the patch is the clear colour through the pane's alpha.
+/// A pane passes on what is behind it and what lights it, and adds nothing
+/// of its own: with the key light at nothing, no ambient and no environment
+/// map, what is left in the patch is the clear colour behind the pane, tinted
+/// by it.
 #[test]
 #[ignore = "needs a GPU: `just draw`"]
 fn stained_glass_goes_dark_when_the_scene_does() {
@@ -1696,6 +1968,908 @@ fn stained_glass_goes_dark_when_the_scene_does() {
     assert!(
         pane.peak() < 2.0 * clear,
         "{what}: the pane glows with nothing lighting it: {pane}"
+    );
+}
+
+// --------------------------------------------------------------------------
+// The lobes: Bevy's own, and the two the shader keeps
+// --------------------------------------------------------------------------
+
+/// A plain surface material with `definition`'s lobes on it.
+fn lobed(
+    base: StandardMaterial,
+    definition: &MaterialDefinition,
+) -> ashlar_bevy::anti_tiling::AntiTilingMaterial {
+    ashlar_bevy::anti_tiling::ashlar_surface_for(base, definition)
+}
+
+/// The brightest pixel of a box of the frame, as linear luminance.
+fn brightest(frame: &Frame, min: [f32; 2], max: [f32; 2]) -> f32 {
+    let [x0, y0, x1, y1] = pixels_of(min, max);
+    let mut peak = 0.0_f32;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let texel = frame.pixels[(y * SIDE + x) as usize];
+            peak = peak.max(luma([
+                linear_of(texel[0]),
+                linear_of(texel[1]),
+                linear_of(texel[2]),
+            ]));
+        }
+    }
+    peak
+}
+
+/// How much wider than tall the highlight in a box of the frame is: the
+/// spread of its light across the frame over the spread up it.
+///
+/// Each pixel weighs in by its luminance above the box's dimmest, squared, so
+/// the measure is of the highlight and not of the surface it sits on. One is
+/// a round highlight.
+fn highlight_stretch(frame: &Frame, min: [f32; 2], max: [f32; 2]) -> f32 {
+    let [x0, y0, x1, y1] = pixels_of(min, max);
+    let mut pixels = Vec::new();
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let texel = frame.pixels[(y * SIDE + x) as usize];
+            let light = luma([
+                linear_of(texel[0]),
+                linear_of(texel[1]),
+                linear_of(texel[2]),
+            ]);
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "pixel coordinates inside a 256-pixel frame"
+            )]
+            pixels.push((x as f32, y as f32, light));
+        }
+    }
+    let floor = pixels.iter().map(|pixel| pixel.2).fold(f32::MAX, f32::min);
+    let weigh = |light: f32| (light - floor).powi(2);
+    let total: f32 = pixels.iter().map(|pixel| weigh(pixel.2)).sum();
+    assert!(total > 0.0, "the box holds no highlight to measure");
+    let centre = pixels.iter().fold((0.0, 0.0), |sum, pixel| {
+        (
+            sum.0 + pixel.0 * weigh(pixel.2),
+            sum.1 + pixel.1 * weigh(pixel.2),
+        )
+    });
+    let centre = (centre.0 / total, centre.1 / total);
+    let spread = pixels.iter().fold((0.0, 0.0), |sum, pixel| {
+        (
+            sum.0 + (pixel.0 - centre.0).powi(2) * weigh(pixel.2),
+            sum.1 + (pixel.1 - centre.1).powi(2) * weigh(pixel.2),
+        )
+    });
+    (spread.0 / spread.1.max(1e-9)).sqrt()
+}
+
+/// A studio with no light in it but what a case stages: no ambient, and the
+/// key at nothing unless the staging says otherwise.
+fn dark_studio() -> Studio {
+    let mut studio = Studio::open(Rig::plain());
+    studio.app.insert_resource(GlobalAmbientLight {
+        brightness: 0.0,
+        ..default()
+    });
+    studio
+}
+
+/// A clearcoat is lit by a lamp, not only by the sun.
+///
+/// Two black, matte faces, each under a point light of its own and nothing
+/// else in the scene; the right one is lacquered. The coat is Bevy's, so a
+/// point light draws its highlight as a directional one would. A coat the
+/// shader added for directional lights alone leaves both faces black here.
+#[test]
+#[ignore = "needs a GPU: `just draw`"]
+fn a_clearcoat_shows_a_lamp() {
+    let what = "clearcoat under a point light";
+    let face = |clearcoat: Option<ashlar::ClearcoatProfile>| {
+        lobed(
+            StandardMaterial {
+                base_color: Color::BLACK,
+                perceptual_roughness: 1.0,
+                ..default()
+            },
+            &MaterialDefinition {
+                roughness: 1.0,
+                clearcoat,
+                ..MaterialDefinition::default()
+            },
+        )
+    };
+    let mut studio = dark_studio();
+    let faces = Faces {
+        left: face(None),
+        right: face(Some(ashlar::ClearcoatProfile {
+            strength: 1.0,
+            roughness: 0.3,
+        })),
+    };
+    let frame = draw_staged(
+        what,
+        &mut studio,
+        faces,
+        Vec3::Z,
+        Staging {
+            key_lux: Some(0.0),
+            lamps: Some(Lamps::Point(lamp_lumens(1_000.0))),
+            ..Staging::default()
+        },
+    );
+    let (min, max) = patch_of(LEFT);
+    let bare = brightest(&frame, min, max);
+    let (min, max) = patch_of(RIGHT);
+    let coated = brightest(&frame, min, max);
+    println!("\n{what}:\n  bare peak {bare:.4}\n  coated peak {coated:.4}");
+    assert!(
+        coated > 0.1 && coated < 0.95,
+        "{what}: the coat's highlight is missing or clipped: {coated:.4}"
+    );
+    assert!(
+        coated > 8.0 * bare,
+        "{what}: the lacquered face shows no more of the lamp than the bare one: \
+         {coated:.4} against {bare:.4}"
+    );
+}
+
+/// Anisotropy stretches a lamp's highlight along the tangent, and a negative
+/// strength stretches it across.
+///
+/// Brushed metal faces, each under a point light of its own. The plain one
+/// shows a round highlight. The profile says a positive strength stretches
+/// the highlight along the tangent, which on these faces runs across the
+/// frame, and a negative one along the bitangent, which runs up it.
+#[test]
+#[ignore = "needs a GPU: `just draw`"]
+fn anisotropy_stretches_a_lamps_highlight_the_way_the_profile_says() {
+    let face = |strength: Option<f32>| {
+        lobed(
+            StandardMaterial {
+                base_color: Color::linear_rgb(0.6, 0.6, 0.6),
+                perceptual_roughness: 0.35,
+                metallic: 1.0,
+                ..default()
+            },
+            &MaterialDefinition {
+                roughness: 0.35,
+                metallic: 1.0,
+                anisotropy: strength.map(|strength| ashlar::AnisotropyProfile {
+                    strength,
+                    rotation: 0.0,
+                }),
+                ..MaterialDefinition::default()
+            },
+        )
+    };
+    let stretches = |what: &str, left: Option<f32>, right: Option<f32>| {
+        let mut studio = dark_studio();
+        let faces = Faces {
+            left: face(left),
+            right: face(right),
+        };
+        let frame = draw_staged(
+            what,
+            &mut studio,
+            faces,
+            Vec3::Z,
+            Staging {
+                key_lux: Some(0.0),
+                lamps: Some(Lamps::Point(lamp_lumens(400.0))),
+                ..Staging::default()
+            },
+        );
+        let (min, max) = patch_of(LEFT);
+        let left = highlight_stretch(&frame, min, max);
+        let (min, max) = patch_of(RIGHT);
+        let right = highlight_stretch(&frame, min, max);
+        println!("\n{what}: stretch {left:.3} and {right:.3}");
+        (left, right)
+    };
+    let (round, along) = stretches("anisotropy, none and along", None, Some(0.8));
+    let (across, _) = stretches("anisotropy, across", Some(-0.8), None);
+    assert!(
+        (0.8..=1.25).contains(&round),
+        "the plain face's highlight is not round, so the measure is off: {round:.3}"
+    );
+    assert!(
+        along > 1.5 * round,
+        "a positive anisotropy does not stretch the highlight along the tangent: {along:.3}"
+    );
+    assert!(
+        across < round / 1.5,
+        "a negative anisotropy does not stretch the highlight across the tangent: {across:.3}"
+    );
+}
+
+/// Cloth in an evenly lit room is no brighter than the room, and a low sun
+/// behind it picks out its sheen.
+///
+/// First the furnace: two white, matte faces seen at sixty degrees under
+/// ambient light alone, the right one with a white sheen. The sheen returns
+/// light, and the cloth under it is dimmed by as much, so the right face is
+/// no brighter than the white one beside it, which is as bright as a matte
+/// surface in that room gets. Then the lobe: two black faces at
+/// the same slant under the key alone, low and in front, where only the
+/// sheen has anything to return.
+#[test]
+#[ignore = "needs a GPU: `just draw`"]
+fn sheen_returns_no_more_light_than_arrives_and_shows_at_a_slant() {
+    const ROOM_LUX: f32 = 1_000.0;
+    let tilt = 60.0_f32.to_radians();
+    // The slanted face is half as tall in the frame as it stands.
+    let slant = |left: f32| {
+        let (min, max) = patch_of(left);
+        ([min[0], -0.25], [max[0], 0.25])
+    };
+    let face = |base: f32, sheen: Option<[f32; 3]>| {
+        lobed(
+            StandardMaterial {
+                base_color: Color::linear_rgb(base, base, base),
+                perceptual_roughness: 1.0,
+                ..default()
+            },
+            &MaterialDefinition {
+                roughness: 1.0,
+                sheen: sheen.map(|color| ashlar::SheenProfile {
+                    color,
+                    roughness: 0.5,
+                }),
+                ..MaterialDefinition::default()
+            },
+        )
+    };
+
+    let what = "sheen, furnace";
+    let mut studio = Studio::open(Rig::plain());
+    studio.app.insert_resource(GlobalAmbientLight {
+        brightness: ROOM_LUX,
+        ..default()
+    });
+    let frame = draw_staged(
+        what,
+        &mut studio,
+        Faces {
+            left: face(1.0, None),
+            right: face(1.0, Some([1.0, 1.0, 1.0])),
+        },
+        Vec3::Z,
+        Staging {
+            key_lux: Some(0.0),
+            tilt,
+            ..Staging::default()
+        },
+    );
+    let (min, max) = slant(LEFT);
+    let matte = frame.patch("white, matte", min, max);
+    let (min, max) = slant(RIGHT);
+    let cloth = frame.patch("white, sheen", min, max);
+    println!("\n{what}:\n  {matte}\n  {cloth}");
+    assert!(
+        matte.peak() > MIN_LIT && matte.peak() < 0.95,
+        "{what}: the matte face is unlit or clipped: {matte}"
+    );
+    assert!(
+        cloth.peak() <= 1.03 * matte.peak(),
+        "{what}: cloth in an evenly lit room is brighter than the room: {cloth} against {matte}"
+    );
+    assert!(
+        cloth.peak() >= 0.8 * matte.peak(),
+        "{what}: the sheen took more light off the cloth than it gave back: {cloth} against {matte}"
+    );
+
+    let what = "sheen, low key";
+    let mut studio = dark_studio();
+    let frame = draw_staged(
+        what,
+        &mut studio,
+        Faces {
+            left: face(0.0, None),
+            right: face(0.0, Some([1.0, 1.0, 1.0])),
+        },
+        // Below the camera's axis: it skims the tipped faces.
+        Vec3::new(0.0, -0.3, 0.95).normalize(),
+        Staging {
+            tilt,
+            ..Staging::default()
+        },
+    );
+    let (min, max) = slant(LEFT);
+    let matte = frame.patch("black, matte", min, max);
+    let (min, max) = slant(RIGHT);
+    let cloth = frame.patch("black, sheen", min, max);
+    println!("\n{what}:\n  {matte}\n  {cloth}");
+    assert!(
+        cloth.peak() > MIN_LIT && cloth.peak() > 5.0 * matte.peak(),
+        "{what}: the sheen returns nothing of a skimming light: {cloth} against {matte}"
+    );
+}
+
+/// A lamp shows a cloth's sheen, as the sun does.
+///
+/// Faces tipped back sixty degrees under a lamp each and nothing else: no
+/// key, no ambient light. What is under a sheen is dimmed by the share of
+/// light the sheen sends back, whichever light it came from, so the sheen
+/// has to be drawn for a lamp too, or cloth by lamplight is only darker than
+/// the same cloth without it: a quarter darker at this slant, which is what
+/// this case measured before the lobe was evaluated for the cluster's
+/// lights. First white faces under point lights, the right one with a white
+/// sheen: the cloth is at least as bright as the matte face. Then black
+/// ones, where only the sheen returns anything. Then the same black faces
+/// under spot lights that cast shadows, which is the other half of the
+/// cluster's lights and the other shadow lookup.
+#[test]
+#[ignore = "needs a GPU: `just draw`"]
+fn sheen_shows_under_a_lamp() {
+    let tilt = 60.0_f32.to_radians();
+    let slant = |left: f32| {
+        let (min, max) = patch_of(left);
+        ([min[0], -0.25], [max[0], 0.25])
+    };
+    let face = |base: f32, sheen: bool| {
+        lobed(
+            StandardMaterial {
+                base_color: Color::linear_rgb(base, base, base),
+                perceptual_roughness: 1.0,
+                ..default()
+            },
+            &MaterialDefinition {
+                roughness: 1.0,
+                sheen: sheen.then_some(ashlar::SheenProfile {
+                    color: [1.0, 1.0, 1.0],
+                    roughness: 0.5,
+                }),
+                ..MaterialDefinition::default()
+            },
+        )
+    };
+    let lamplit = |what: &str, base: f32, spot_lamps: bool| {
+        let mut studio = dark_studio();
+        let frame = draw_staged(
+            what,
+            &mut studio,
+            Faces {
+                left: face(base, false),
+                right: face(base, true),
+            },
+            Vec3::Z,
+            Staging {
+                key_lux: Some(0.0),
+                lamps: Some(if spot_lamps {
+                    Lamps::Spot(lamp_lumens(3_000.0))
+                } else {
+                    Lamps::Point(lamp_lumens(3_000.0))
+                }),
+                tilt,
+                shadows: spot_lamps,
+                ..Staging::default()
+            },
+        );
+        let (min, max) = slant(LEFT);
+        let matte = frame.patch("matte", min, max);
+        let (min, max) = slant(RIGHT);
+        let cloth = frame.patch("sheen", min, max);
+        println!("\n{what}:\n  {matte}\n  {cloth}");
+        (matte, cloth)
+    };
+
+    let (white, white_cloth) = lamplit("sheen under a point light, white", 1.0, false);
+    assert!(
+        white.peak() > MIN_LIT && white.peak() < 0.95,
+        "the matte face is unlit or clipped: {white}"
+    );
+    assert!(
+        white_cloth.mean[1] >= white.mean[1],
+        "a lamp dims cloth and gives no sheen back: {white_cloth} against {white}"
+    );
+    assert!(
+        white_cloth.mean[1] < 1.6 * white.mean[1],
+        "the sheen under a lamp is out of all proportion: {white_cloth} against {white}"
+    );
+
+    let (black, point_cloth) = lamplit("sheen under a point light, black", 0.0, false);
+    assert!(
+        point_cloth.mean[1] > 0.25 * white.mean[1] && point_cloth.mean[1] > 5.0 * black.mean[1],
+        "black cloth shows nothing of a lamp: {point_cloth} against {black}"
+    );
+
+    // Against what Bevy puts on the matte face under the same light, which
+    // carries the spot's cone and its shadow lookup: the sheen follows both.
+    let (spot_black, spot_cloth) =
+        lamplit("sheen under a spot light with shadows, black", 0.0, true);
+    let under_point = point_cloth.mean[1] / black.mean[1];
+    let under_spot = spot_cloth.mean[1] / spot_black.mean[1];
+    assert!(
+        spot_cloth.mean[1] > MIN_LIT && (0.9..=1.1).contains(&(under_spot / under_point)),
+        "a spot light shows the sheen at {under_spot:.2} times the matte face, a point light \
+         at {under_point:.2}: {spot_cloth} against {spot_black}"
+    );
+}
+
+/// Wrap scatter moves light toward the terminator and adds none.
+///
+/// Two light grey, matte faces under the key alone; the right one scatters
+/// all of its diffuse light, wrapped half way round, with a tint whose red
+/// is above one. Lit head on, the scattering face is dimmer in every lane by
+/// the share the wrap carries off, a third at this wrap, and the tint makes
+/// no lane brighter. Lit at a skim, it is brighter, and most in the tint's
+/// strongest lane.
+#[test]
+#[ignore = "needs a GPU: `just draw`"]
+fn wrap_scatter_dims_the_lit_side_and_lights_the_terminator() {
+    let face = |subsurface: Option<ashlar::SubsurfaceProfile>| {
+        lobed(
+            StandardMaterial {
+                base_color: Color::linear_rgb(0.8, 0.8, 0.8),
+                perceptual_roughness: 1.0,
+                ..default()
+            },
+            &MaterialDefinition {
+                roughness: 1.0,
+                subsurface,
+                ..MaterialDefinition::default()
+            },
+        )
+    };
+    let lanes = |what: &str, key: Vec3, key_lux: f32| {
+        let mut studio = dark_studio();
+        let frame = draw_staged(
+            what,
+            &mut studio,
+            Faces {
+                left: face(None),
+                right: face(Some(ashlar::SubsurfaceProfile {
+                    color: [2.0, 1.0, 0.5],
+                    strength: 1.0,
+                    distortion: 0.5,
+                    power: 4.0,
+                })),
+            },
+            key,
+            Staging {
+                key_lux: Some(key_lux),
+                ..Staging::default()
+            },
+        );
+        let (min, max) = patch_of(LEFT);
+        let plain = frame.patch("matte", min, max);
+        let (min, max) = patch_of(RIGHT);
+        let scattering = frame.patch("scattering", min, max);
+        println!("\n{what}:\n  {plain}\n  {scattering}");
+        assert!(
+            plain.peak() > MIN_LIT && plain.peak() < 0.9,
+            "{what}: the matte face is unlit or clipped: {plain}"
+        );
+        [0, 1, 2].map(|lane| scattering.mean[lane] / plain.mean[lane])
+    };
+
+    let head_on = lanes("wrap scatter, head on", Vec3::Z, KEY_LUX);
+    // 1 / (1 + wrap) of Lambert's at the pole, for a wrap of a half.
+    for (lane, ratio) in head_on.into_iter().enumerate() {
+        assert!(
+            (0.62..=0.71).contains(&ratio),
+            "lit head on, lane {lane} of the scattering face is {ratio:.3} of the matte one's, \
+             where the wrap leaves two thirds"
+        );
+    }
+
+    // A fifth of the light's cosine left: brighter, so the key can be too.
+    let skim = lanes(
+        "wrap scatter, at a skim",
+        Vec3::new(0.98, 0.0, 0.2).normalize(),
+        3.0 * KEY_LUX,
+    );
+    assert!(
+        skim[0] > 1.3,
+        "lit at a skim the scattering face gains nothing in the tint's lane: {skim:?}"
+    );
+    assert!(
+        skim[0] > skim[1] && skim[1] > skim[2] && skim[2] > 1.0,
+        "the wrap is not tinted red over green over blue: {skim:?}"
+    );
+}
+
+/// Wrap scatter takes nothing from a surface that something shadows.
+///
+/// Two grey faces in a room with some ambient light, the key square on them
+/// and a sheet four centimetres in front that the camera does not see: both
+/// faces are in its shadow. The right one scatters. What the wrap takes off
+/// the lit side it takes under the shadow Bevy lit the surface with, and
+/// here that is all of it, so the scattering face is as bright as the plain
+/// one. Cut by the shadow eight centimetres nearer the light instead, which
+/// is past the sheet and lit, it took a third of a key that never arrived.
+#[test]
+#[ignore = "needs a GPU: `just draw`"]
+fn wrap_scatter_takes_nothing_from_a_shadowed_face() {
+    let what = "wrap scatter under a near occluder";
+    let face = |subsurface: Option<ashlar::SubsurfaceProfile>| {
+        lobed(
+            StandardMaterial {
+                base_color: Color::linear_rgb(0.8, 0.8, 0.8),
+                perceptual_roughness: 1.0,
+                ..default()
+            },
+            &MaterialDefinition {
+                roughness: 1.0,
+                subsurface,
+                ..MaterialDefinition::default()
+            },
+        )
+    };
+    let mut studio = Studio::open(Rig::plain());
+    studio.app.insert_resource(GlobalAmbientLight {
+        brightness: 1_000.0,
+        ..default()
+    });
+    let frame = draw_staged(
+        what,
+        &mut studio,
+        Faces {
+            left: face(None),
+            right: face(Some(ashlar::SubsurfaceProfile {
+                color: [1.0, 1.0, 1.0],
+                strength: 1.0,
+                distortion: 0.5,
+                power: 4.0,
+            })),
+        },
+        Vec3::Z,
+        Staging {
+            key_lux: Some(1_000.0),
+            shadows: true,
+            occluder: Some(0.04),
+            ..Staging::default()
+        },
+    );
+    let (min, max) = patch_of(LEFT);
+    let plain = frame.patch("matte, shadowed", min, max);
+    let (min, max) = patch_of(RIGHT);
+    let scattering = frame.patch("scattering, shadowed", min, max);
+    println!("\n{what}:\n  {plain}\n  {scattering}");
+    assert!(
+        plain.peak() > MIN_LIT && plain.peak() < 0.6,
+        "{what}: the matte face is unlit, or the sheet does not shadow it: {plain}"
+    );
+    let ratio = scattering.mean[1] / plain.mean[1];
+    assert!(
+        (0.97..=1.03).contains(&ratio),
+        "{what}: the scattering face is {ratio:.3} of the plain one in the same shadow: \
+         {scattering} against {plain}"
+    );
+}
+
+/// Wrap scatter compiles and takes its share on a camera with contact
+/// shadows.
+///
+/// The share taken from the lit side is cut by the shadow Bevy lit the
+/// surface under, and on such a camera that includes the contact shadow, so
+/// the shader marches the same ray. Nothing stands near these faces: the
+/// march finds nothing, and the scattering face keeps the two thirds a wrap
+/// of a half leaves it, as it does without contact shadows.
+#[test]
+#[ignore = "needs a GPU: `just draw`"]
+fn wrap_scatter_draws_under_contact_shadows() {
+    let what = "wrap scatter, contact shadows";
+    let face = |subsurface: Option<ashlar::SubsurfaceProfile>| {
+        lobed(
+            StandardMaterial {
+                base_color: Color::linear_rgb(0.8, 0.8, 0.8),
+                perceptual_roughness: 1.0,
+                ..default()
+            },
+            &MaterialDefinition {
+                roughness: 1.0,
+                subsurface,
+                ..MaterialDefinition::default()
+            },
+        )
+    };
+    let mut studio = Studio::open(Rig::contact());
+    studio.app.insert_resource(GlobalAmbientLight {
+        brightness: 0.0,
+        ..default()
+    });
+    let frame = draw_staged(
+        what,
+        &mut studio,
+        Faces {
+            left: face(None),
+            right: face(Some(ashlar::SubsurfaceProfile {
+                color: [1.0, 1.0, 1.0],
+                strength: 1.0,
+                distortion: 0.5,
+                power: 4.0,
+            })),
+        },
+        Vec3::Z,
+        Staging {
+            shadows: true,
+            contact_shadows: true,
+            ..Staging::default()
+        },
+    );
+    let (min, max) = patch_of(LEFT);
+    let plain = frame.patch("matte", min, max);
+    let (min, max) = patch_of(RIGHT);
+    let scattering = frame.patch("scattering", min, max);
+    println!("\n{what}:\n  {plain}\n  {scattering}");
+    assert!(
+        plain.peak() > MIN_LIT && plain.peak() < 0.9,
+        "{what}: the matte face is unlit or clipped: {plain}"
+    );
+    let ratio = scattering.mean[1] / plain.mean[1];
+    assert!(
+        (0.62..=0.71).contains(&ratio),
+        "{what}: the scattering face is {ratio:.3} of the matte one, where the wrap leaves two \
+         thirds: {scattering} against {plain}"
+    );
+}
+
+/// A sunlit leaf is not dimmed by a subsurface profile.
+///
+/// Two leaves facing the key; the right one's definition also carries the
+/// profile the leaf library gives its leaves. A sheet's scatter is the light
+/// Bevy passes through it, already taken out of the lit face, so the profile
+/// draws nothing: drawn as a wrap as well it took another sixth.
+#[test]
+#[ignore = "needs a GPU: `just draw`"]
+fn a_sunlit_leaf_takes_no_wrap_scatter() {
+    let what = "a leaf with a subsurface profile";
+    let leaf = |subsurface: Option<ashlar::SubsurfaceProfile>| {
+        let definition = MaterialDefinition {
+            roughness: 1.0,
+            double_sided: true,
+            diffuse_transmission: 0.4,
+            subsurface,
+            ..MaterialDefinition::default()
+        };
+        lobed(
+            StandardMaterial {
+                base_color: Color::linear_rgb(0.3, 0.8, 0.2),
+                perceptual_roughness: 1.0,
+                double_sided: true,
+                cull_mode: None,
+                ..default()
+            },
+            &definition,
+        )
+    };
+    let mut studio = dark_studio();
+    let frame = draw_faces(
+        what,
+        &mut studio,
+        Faces {
+            left: leaf(None),
+            right: leaf(Some(ashlar::SubsurfaceProfile {
+                color: [0.86, 1.24, 0.28],
+                strength: 0.56,
+                distortion: 0.36,
+                power: 4.2,
+            })),
+        },
+        Vec3::Z,
+    );
+    let (min, max) = patch_of(LEFT);
+    let plain = frame.patch("leaf", min, max);
+    let (min, max) = patch_of(RIGHT);
+    let profiled = frame.patch("leaf with a profile", min, max);
+    println!("\n{what}:\n  {plain}\n  {profiled}");
+    assert!(
+        plain.mean[1] > MIN_LIT,
+        "{what}: the leaf is unlit: {plain}"
+    );
+    let ratio = profiled.mean[1] / plain.mean[1];
+    assert!(
+        (0.98..=1.02).contains(&ratio),
+        "{what}: the profile leaves the sunlit leaf at {ratio:.3} of the plain one: \
+         {profiled} against {plain}"
+    );
+}
+
+/// A pane of red glass that passes nine tenths of the light that enters it,
+/// `glow` deciding how much of that is haze.
+fn red_pane(glow: f32) -> ashlar_bevy::anti_tiling::AntiTilingMaterial {
+    lobed(
+        StandardMaterial {
+            base_color: Color::linear_rgb(0.9, 0.1, 0.1),
+            perceptual_roughness: 0.05,
+            ..default()
+        },
+        &MaterialDefinition {
+            roughness: 0.05,
+            stained_glass: Some(ashlar::StainedGlassProfile {
+                transmission: 0.9,
+                thickness: 1.0,
+                ior: 1.5,
+                glow,
+            }),
+            ..MaterialDefinition::default()
+        },
+    )
+}
+
+/// A stained pane shows what is behind it, in its own colour, and its haze
+/// is lit from behind.
+///
+/// Two red panes. In the first studio a white sheet stands behind the right
+/// one and the clear colour behind the left: the right pane is the sheet
+/// seen through red glass, and the left is dark, because a pane passes light
+/// on and makes none. In the second the key shines from behind both, and the
+/// right pane's glass is hazed: the haze scatters that light toward the
+/// camera where clear glass lets it by.
+#[test]
+#[ignore = "needs a GPU: `just draw`"]
+fn stained_glass_shows_what_is_behind_it_and_glows_only_when_lit() {
+    let pane = red_pane;
+
+    let what = "stained glass, a white sheet behind the right pane";
+    let mut studio = Studio::open(Rig::plain());
+    let frame = draw_staged(
+        what,
+        &mut studio,
+        Faces {
+            left: pane(0.0),
+            right: pane(0.0),
+        },
+        Vec3::new(-3.0, 4.0, 6.0).normalize(),
+        Staging {
+            backdrop: Some(Color::WHITE),
+            ..Staging::default()
+        },
+    );
+    let (min, max) = patch_of(LEFT);
+    let before_nothing = frame.patch("pane, nothing behind", min, max);
+    let (min, max) = patch_of(RIGHT);
+    let before_sheet = frame.patch("pane, sheet behind", min, max);
+    println!("\n{what}:\n  {before_nothing}\n  {before_sheet}");
+    assert!(
+        before_sheet.mean[0] > 0.5,
+        "{what}: the sheet does not show through the pane: {before_sheet}"
+    );
+    assert!(
+        before_sheet.mean[0] > 3.0 * before_sheet.mean[1],
+        "{what}: the pane does not tint what is behind it: {before_sheet}"
+    );
+    assert!(
+        before_nothing.mean[0] < 0.3 * before_sheet.mean[0],
+        "{what}: a pane with nothing bright behind it glows: {before_nothing}"
+    );
+
+    // What the key puts on a pane it keeps when the frame behind it is black.
+    // On an HDR camera, which is what this case is drawn on. A camera that
+    // tonemaps in the mesh shader has Bevy undo the tonemapping of each texel
+    // it reads through the pane, by a ratio that is zero over zero for a
+    // black one, and there the pane is lost with everything that lit it:
+    // drawn on `Rig::plain()` this patch is black. That is Bevy's to mend.
+    let what = "stained glass, a black sheet behind the right pane, HDR";
+    let mut studio = Studio::open(Rig::hdr());
+    let frame = draw_staged(
+        what,
+        &mut studio,
+        Faces {
+            left: pane(0.0),
+            right: pane(0.0),
+        },
+        Vec3::new(-3.0, 4.0, 6.0).normalize(),
+        Staging {
+            backdrop: Some(Color::BLACK),
+            ..Staging::default()
+        },
+    );
+    let (min, max) = patch_of(LEFT);
+    let before_clear = frame.patch("pane, clear colour behind", min, max);
+    let (min, max) = patch_of(RIGHT);
+    let before_black = frame.patch("pane, black behind", min, max);
+    println!("\n{what}:\n  {before_clear}\n  {before_black}");
+    assert!(
+        before_black.mean[0] > 0.8 * before_clear.mean[0],
+        "{what}: a pane before a black frame lost the light that falls on it: \
+         {before_black} against {before_clear}"
+    );
+
+    let what = "stained glass, lit from behind";
+    let mut studio = dark_studio();
+    let frame = draw_staged(
+        what,
+        &mut studio,
+        Faces {
+            left: pane(0.0),
+            right: pane(4.0),
+        },
+        -Vec3::Z,
+        Staging::default(),
+    );
+    let (min, max) = patch_of(LEFT);
+    let clear_glass = frame.patch("clear pane", min, max);
+    let (min, max) = patch_of(RIGHT);
+    let hazed = frame.patch("hazed pane", min, max);
+    println!("\n{what}:\n  {clear_glass}\n  {hazed}");
+    assert!(
+        hazed.mean[0] > 0.3 && hazed.mean[0] > 5.0 * clear_glass.mean[0],
+        "{what}: the haze is not lit from behind: {hazed} against {clear_glass}"
+    );
+    assert!(
+        hazed.mean[0] > 3.0 * hazed.mean[1],
+        "{what}: the haze is not the pane's colour: {hazed}"
+    );
+}
+
+/// A leaf passes the light behind it whichever of its sides the camera sees.
+///
+/// Two double-sided leaves with the key behind them, casting shadows, and
+/// the right one turned to show its back. Light through a leaf is Bevy's
+/// diffuse transmission, and with a `TransmittedShadowReceiver`, which the
+/// plugin gives a transmitting piece, that light is looked up in the shadow
+/// map a thickness behind the face. On a back face seen through Bevy's own
+/// normal "behind" is the camera's side, where the leaf shadows itself and
+/// the light is lost; the surface shader hands Bevy the normal that faces
+/// the viewer.
+#[test]
+#[ignore = "needs a GPU: `just draw`"]
+fn a_leaf_is_lit_from_behind_on_either_side() {
+    let what = "a leaf lit from behind";
+    let leaf = || {
+        let definition = MaterialDefinition {
+            roughness: 1.0,
+            double_sided: true,
+            diffuse_transmission: 0.5,
+            ..MaterialDefinition::default()
+        };
+        lobed(
+            StandardMaterial {
+                base_color: Color::linear_rgb(0.2, 0.6, 0.1),
+                perceptual_roughness: 1.0,
+                double_sided: true,
+                cull_mode: None,
+                diffuse_transmission: 0.5,
+                ..default()
+            },
+            &definition,
+        )
+    };
+    let mut studio = dark_studio();
+    let frame = draw_staged(
+        what,
+        &mut studio,
+        Faces {
+            left: leaf(),
+            right: leaf(),
+        },
+        -Vec3::Z,
+        Staging {
+            right_from_behind: true,
+            shadows: true,
+            ..Staging::default()
+        },
+    );
+    let pieces = studio
+        .app
+        .world_mut()
+        .query_filtered::<(), (
+            With<MeshMaterial3d<ashlar_bevy::anti_tiling::AntiTilingMaterial>>,
+            With<bevy::light::TransmittedShadowReceiver>,
+        )>()
+        .iter(studio.app.world())
+        .count();
+    assert_eq!(
+        pieces, 2,
+        "{what}: both leaves receive shadows on what they pass"
+    );
+    let (min, max) = patch_of(LEFT);
+    let front = frame.patch("leaf, front to the camera", min, max);
+    let (min, max) = patch_of(RIGHT);
+    let back = frame.patch("leaf, back to the camera", min, max);
+    println!("\n{what}:\n  {front}\n  {back}");
+    assert!(
+        front.mean[1] > MIN_LIT,
+        "{what}: no light comes through the leaf that faces the camera: {front}"
+    );
+    let ratio = back.mean[1] / front.mean[1];
+    assert!(
+        (0.9..=1.1).contains(&ratio),
+        "{what}: the leaf seen from behind passes {ratio:.3} of what the other does: \
+         {back} against {front}"
     );
 }
 
@@ -2557,19 +3731,28 @@ fn subsurface_backlighting_and_weather_wetness_respect_sky_shelter_on_gpu() {
     let (sss_prop, wet_prop, lib_path) =
         write_phase_c_studio_assets(std::path::Path::new(assets()));
 
-    // 1. Backlit directional light (`L = -Z`, behind `+Z`-facing slabs): outdoor
-    //    `sky_vis = 1` slab glows emerald via forward Mie SSS while indoor `sky_vis = 0` stays dark.
+    // 1. A directional light skimming the `+Z`-facing slabs from their own
+    //    side, a fifth of its cosine left. The outdoor slab (`sky_vis = 1`)
+    //    wraps that light toward its terminator in the profile's emerald; the
+    //    sheltered one (`sky_vis = 0`) scatters none and stays its own grey.
+    //    A slab lit from straight behind is not asked for here: an opaque
+    //    slab passes no light, and the wrap does not pretend it does.
     let mut sss_studio = Studio::open(Rig::plain());
     sss_studio
         .app
+        .insert_resource(GlobalAmbientLight {
+            brightness: 0.0,
+            ..default()
+        })
         .add_plugins(ashlar_bevy::baked::AshlarPlugin::default())
         .add_systems(
             PostStartup,
             |mut commands: Commands,
              server: Res<AssetServer>,
-             mut lights: Query<&mut Transform, With<DirectionalLight>>| {
-                for mut tf in &mut lights {
-                    *tf = Transform::from_xyz(0.0, 0.0, -8.0).looking_at(Vec3::ZERO, Vec3::Y);
+             mut lights: Query<(&mut Transform, &mut DirectionalLight)>| {
+                for (mut tf, mut light) in &mut lights {
+                    *tf = Transform::from_xyz(7.84, 0.0, 1.6).looking_at(Vec3::ZERO, Vec3::Y);
+                    light.illuminance = 3.0 * KEY_LUX;
                 }
                 commands.spawn(ashlar_bevy::baked::AshlarBuilding {
                     building: server.load("buildings/cooked_phase_c_sss.ashlar"),
@@ -2579,13 +3762,19 @@ fn subsurface_backlighting_and_weather_wetness_respect_sky_shelter_on_gpu() {
         );
     let sss_frame = sss_studio.draw();
     assert!(sss_studio.pipeline_errors().is_empty());
-    let outdoor_sss = sss_frame.patch("outdoor backlit sss", [-1.55, -0.60], [-0.35, 0.60]);
+    let outdoor_sss = sss_frame.patch("outdoor skimmed sss", [-1.55, -0.60], [-0.35, 0.60]);
     let indoor_sss = sss_frame.patch("indoor sheltered sss", [0.35, -0.60], [1.55, 0.60]);
-    println!("\nphase-c backlit sss:\n  {outdoor_sss}\n  {indoor_sss}");
+    println!("\nphase-c skimmed sss:\n  {outdoor_sss}\n  {indoor_sss}");
     assert!(
-        outdoor_sss.mean[1] > 2.2 * outdoor_sss.mean[0]
-            && outdoor_sss.mean[1] > 4.0 * indoor_sss.mean[1],
-        "backlit outdoor slab did not glow emerald over sheltered control: {outdoor_sss} vs {indoor_sss}"
+        outdoor_sss.mean[1] > 1.25 * outdoor_sss.mean[0]
+            && outdoor_sss.mean[1] > 1.25 * indoor_sss.mean[1],
+        "the outdoor slab's terminator is not wrapped in emerald over the sheltered control: \
+         {outdoor_sss} vs {indoor_sss}"
+    );
+    assert!(
+        indoor_sss.peak() > 0.5 * MIN_LIT
+            && (indoor_sss.mean[1] / indoor_sss.mean[0] - 1.0).abs() < 0.05,
+        "the sheltered slab is not its own grey under the same light: {indoor_sss}"
     );
 
     // 2. Top-down courtyard brick (`+Y` normal): `AshlarWetness::rainstorm()` darkens porous

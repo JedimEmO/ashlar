@@ -57,9 +57,12 @@
 #endif
 #else
 #import bevy_pbr::{
+    ambient,
+    clustered_forward as clustering,
     forward_io::{VertexOutput, FragmentOutput},
+    lighting,
     mesh_types,
-    mesh_view_bindings::{globals, lights, light_probes},
+    mesh_view_bindings::{clustered_lights, globals, lights},
     mesh_view_types,
     pbr_bindings,
     pbr_fragment::pbr_input_from_standard_material,
@@ -67,6 +70,15 @@
     pbr_types,
     shadows,
 }
+#ifdef ENVIRONMENT_MAP
+#import bevy_pbr::environment_map
+#endif
+#ifdef CONTACT_SHADOWS
+#ifdef DEPTH_PREPASS
+#import bevy_pbr::mesh_view_bindings::contact_shadows_settings
+#import bevy_pbr::pbr_functions::calculate_contact_shadow
+#endif
+#endif
 #ifdef DEPTH_PREPASS
 #import bevy_pbr::prepass_utils
 #import bevy_pbr::view_transformations::depth_ndc_to_view_z
@@ -117,19 +129,20 @@ struct AshlarAntiTiling {
     splat_uv: array<vec4<f32>, 4>,
     // Per-layer [packed_flags, metallic, parallax_depth, micro_detail]
     splat_props: array<vec4<f32>, 4>,
-    // [color_r, color_g, color_b, distortion]
+    // Wrap scatter: xyz the tint of the light it moves past the terminator,
+    // w how far it wraps (0 to 1).
     subsurface: vec4<f32>,
-    // [sss_power, horizon_occlusion, puddle_response, sss_strength]
+    // [unused, horizon_occlusion, puddle_response, wrap_scatter_strength]
     surface_polish: vec4<f32>,
-    // Per-layer subsurface scattering strengths for 4-layer TerrainSplat
+    // Per-layer wrap scatter strengths for 4-layer TerrainSplat
     splat_sss: vec4<f32>,
     // [wetness, rain_intensity, puddle_coverage, ripple_speed]
     weather_wetness: vec4<f32>,
-    // [clearcoat_strength, clearcoat_roughness, anisotropy_strength, anisotropy_rotation]
-    lobe_coat_aniso: vec4<f32>,
     // [sheen_r, sheen_g, sheen_b, sheen_roughness]
     lobe_sheen: vec4<f32>,
-    // [transmission, thickness, ior, glow]
+    // x: one where the surface is a stained-glass pane, y: the pane's optical
+    // thickness, in the thicknesses at which a texel's colour is what the
+    // glass lets through. zw: unused.
     lobe_glass: vec4<f32>,
     // x: bit flags, a whole number (ASHLAR_FLAG_THIN_LEAF). yzw: unused.
     flags: vec4<f32>,
@@ -146,14 +159,17 @@ const ASHLAR_FLAG_THIN_LEAF: u32 = 1u;
 const ASHLAR_SPLAT_WEIGHT_CUT: f32 = 0.004;
 const ASHLAR_SPLAT_WEIGHT_FULL: f32 = 0.035;
 
-// What a unit of environment map intensity is worth to the extra lobes as
-// sky luminance. They do not read the map; they take the scene's ambient
-// light and this share of the map's intensity for a sky. A tenth is what the
-// constant this replaced, 180 against a daytime map at 1750, came to.
-const ASHLAR_SKY_SHARE: f32 = 0.103;
-// How much brighter than that the sky behind a pane of stained glass is taken
-// to be: the pane looks at the sky, a coat mostly at the horizon.
-const ASHLAR_GLASS_SKY: f32 = 1.556;
+// How far under a surface the wrap scatter takes a directional light to
+// reach, in metres: the shadow it is cut by is looked up this much nearer the
+// light, so a surface does not shadow its own terminator. Eight centimetres
+// is wax, snow and a leaf's canopy; stone lets light a tenth as far, and the
+// shadow map cannot tell.
+const ASHLAR_SCATTER_REACH: f32 = 0.08;
+// The fit `ashlar_sheen_albedo_bound` evaluates, `exp(x + y / r - v (z + w / r))`,
+// and the roughest-to-finest sheen it was fitted over. The same numbers are
+// `SHEEN_ALBEDO_FIT` and `SHEEN_MIN_ROUGHNESS` in `anti_tiling.rs`.
+const ASHLAR_SHEEN_FIT: vec4<f32> = vec4<f32>(-0.647, 0.307, 0.065, 1.366);
+const ASHLAR_SHEEN_MIN_ROUGHNESS: f32 = 0.2;
 
 @group(#{MATERIAL_BIND_GROUP}) @binding(100) var<uniform> ashlar_anti_tiling: AshlarAntiTiling;
 #ifdef ASHLAR_TERRAIN_SPLAT
@@ -1308,54 +1324,94 @@ fn vertex(vertex: AshlarCompactVertex) -> VertexOutput {
 }
 #endif
 
-// Isotropic Trowbridge-Reitz GGX normal distribution function (`1 / PI` included).
-fn ashlar_d_ggx(ndoth: f32, a2: f32) -> f32 {
-    let d = (ndoth * a2 - ndoth) * ndoth + 1.0;
-    return a2 / max(3.14159265 * d * d, 1e-6);
+// The lobes of this material, and whose they are.
+//
+// Clearcoat, anisotropy, specular transmission (stained glass) and diffuse
+// transmission (leaves, and the haze of a stained pane) are Bevy's: the
+// fragment below hands `apply_pbr_lighting` their inputs and Bevy lights them
+// with every light, their shadows and the environment map. Two things Bevy
+// does not have are drawn here, after its lighting, and each is one
+// approximation that gives back no more light than it takes:
+//
+// - sheen, the grazing glow of cloth: the Charlie distribution with Neubelt's
+//   visibility, for directional, point and spot lights and for the
+//   environment, with the surface under it dimmed by what the sheen sends
+//   back;
+// - wrap scatter, what stands in for subsurface scattering: part of each
+//   directional light's diffuse moved from the lit side to the terminator.
+//   It is not evaluated for point or spot lights, and not on a thin leaf,
+//   whose scatter is the light Bevy passes through the sheet.
+
+// The sheen's microfacet term, distribution times visibility: Estevez and
+// Kulla's "Charlie" distribution, `(2 + 1/a) sin^(1/a) / 2 pi`, and Neubelt
+// and Pettineo's visibility, `1 / 4 (l + v - l v)`.
+fn ashlar_sheen_lobe(ndotl: f32, ndotv: f32, ndoth: f32, roughness: f32) -> f32 {
+    let inv_alpha = 1.0 / (roughness * roughness);
+    let sin2h = max(1.0 - ndoth * ndoth, 1e-5);
+    let distribution = (2.0 + inv_alpha) * pow(sin2h, 0.5 * inv_alpha) * 0.15915494;
+    let visibility = 1.0 / max(4.0 * (ndotl + ndotv - ndotl * ndotv), 1e-4);
+    return distribution * visibility;
 }
 
-// Anisotropic Trowbridge-Reitz GGX NDF (Burley / Heitz, `1 / PI` included).
-fn ashlar_d_ggx_aniso(
-    ndoth: f32,
-    h: vec3<f32>,
-    t: vec3<f32>,
-    b: vec3<f32>,
-    at: f32,
-    ab: f32,
-) -> f32 {
-    let a2 = at * ab;
-    let d = vec3<f32>(ab * dot(t, h), at * dot(b, h), a2 * ndoth);
-    let d2 = dot(d, d);
-    let b2 = a2 / max(d2, 1e-6);
-    return a2 * b2 * b2 * 0.31830987;
+// No less than the share of light from one direction that `ashlar_sheen_lobe`
+// sends back over the whole hemisphere, for a roughness of 0.2 to 1: its
+// directional albedo, from above. A fit to the integral, which has no closed
+// form, raised until it is nowhere under it (a unit test in `anti_tiling.rs`
+// integrates the lobe and holds this to that). It passes one near grazing
+// and at low roughness, where the lobe alone would return more light than
+// arrives; the caller clamps it and scales the lobe down by the excess.
+fn ashlar_sheen_albedo_bound(ndotv: f32, roughness: f32) -> f32 {
+    let inv_r = 1.0 / roughness;
+    return exp(ASHLAR_SHEEN_FIT.x + ASHLAR_SHEEN_FIT.y * inv_r
+        - ndotv * (ASHLAR_SHEEN_FIT.z + ASHLAR_SHEEN_FIT.w * inv_r));
 }
 
-// Height-correlated Smith GGX visibility function for anisotropic microfacets.
-fn ashlar_v_smith_ggx_aniso(
-    ndotv: f32,
-    ndotl: f32,
-    v: vec3<f32>,
-    l: vec3<f32>,
-    t: vec3<f32>,
-    b: vec3<f32>,
-    at: f32,
-    ab: f32,
-) -> f32 {
-    let lv = ndotl * length(vec3<f32>(at * dot(t, v), ab * dot(b, v), ndotv));
-    let ll = ndotv * length(vec3<f32>(at * dot(t, l), ab * dot(b, l), ndotl));
-    return 0.5 / max(lv + ll, 1e-5);
-}
-
-fn ashlar_f_schlick_scalar(f0: f32, vdoth: f32) -> f32 {
-    let m = clamp(1.0 - vdoth, 0.0, 1.0);
-    let m2 = m * m;
-    return f0 + (1.0 - f0) * (m2 * m2 * m);
-}
-
-fn ashlar_f_schlick_vec3(f0: vec3<f32>, vdoth: f32) -> vec3<f32> {
-    let m = clamp(1.0 - vdoth, 0.0, 1.0);
-    let m2 = m * m;
-    return f0 + (vec3<f32>(1.0) - f0) * (m2 * m2 * m);
+// One of the fragment's clustered lights, a point or a spot light, as it
+// arrives: `xyz` the direction to it and `w` how much of its colour is left
+// after distance, the spot's cone and its shadow. The same falloff, cone and
+// shadow lookup Bevy lights the surface with (`point_light` and `spot_light`
+// in `bevy_pbr`'s `pbr_lighting.wgsl`), less two things: a light's texture
+// is not read and its contact shadow is not marched.
+fn ashlar_local_light(
+    light_id: u32,
+    is_spot: bool,
+    world_position: vec4<f32>,
+    world_normal: vec3<f32>,
+    frag_coord: vec2<f32>,
+    receives_shadow: bool,
+) -> vec4<f32> {
+    let light = &clustered_lights.data[light_id];
+    let to_light = (*light).position_radius.xyz - world_position.xyz;
+    let distance_square = dot(to_light, to_light);
+    let l_dir = to_light * inverseSqrt(max(distance_square, 1e-8));
+    var arrives = lighting::getDistanceAttenuation(distance_square, (*light).color_inverse_square_range.w);
+    let shadowed = receives_shadow
+        && ((*light).flags & mesh_view_types::POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u;
+    if is_spot {
+        var spot_dir = vec3<f32>((*light).light_custom_data.x, 0.0, (*light).light_custom_data.y);
+        spot_dir.y = sqrt(max(0.0, 1.0 - spot_dir.x * spot_dir.x - spot_dir.z * spot_dir.z));
+        if ((*light).flags & mesh_view_types::POINT_LIGHT_FLAGS_SPOT_LIGHT_Y_NEGATIVE) != 0u {
+            spot_dir.y = -spot_dir.y;
+        }
+        let cone = clamp(
+            dot(-spot_dir, l_dir) * (*light).light_custom_data.z + (*light).light_custom_data.w,
+            0.0,
+            1.0,
+        );
+        arrives *= cone * cone;
+        if shadowed && arrives > 0.0 {
+            arrives *= shadows::fetch_spot_shadow(
+                light_id,
+                world_position,
+                world_normal,
+                (*light).shadow_map_near_z,
+                frag_coord,
+            );
+        }
+    } else if shadowed && arrives > 0.0 {
+        arrives *= shadows::fetch_point_shadow(light_id, world_position, world_normal, frag_coord);
+    }
+    return vec4<f32>(l_dir, arrives);
 }
 
 @fragment
@@ -1364,6 +1420,15 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     visibility_range_dither(in.position, in.visibility_range_dither);
 #endif
     var pbr_input = pbr_input_from_standard_material(in, is_front);
+#ifdef VERTEX_TANGENTS
+    // On a mesh with tangents Bevy leaves the back of a double-sided face
+    // for its normal map to turn toward the viewer, and the base has no map:
+    // a read of this shader's normal map turns the normal itself below, and
+    // a surface without one is turned here.
+    if (pbr_input.material.flags & pbr_types::STANDARD_MATERIAL_FLAGS_DOUBLE_SIDED_BIT) != 0u && !is_front {
+        pbr_input.N = -pbr_input.N;
+    }
+#endif
 #ifdef ASHLAR_COMPACT_VERTEX
     // Restore base_color before `ashlar_read` because `in.color` carries
     // `[local_ao, sky_visibility, signed_curvature, cut_flag]`.
@@ -1901,9 +1966,14 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         pbr_input.world_normal / max(gn_len, 1e-5),
         gn_len > 1e-5,
     );
+    // With tangents Bevy leaves the back face's normal to the normal map to
+    // turn, and there is no map on the base for it to turn; without them it
+    // has turned the normal already.
+#ifdef VERTEX_TANGENTS
     if double_sided_mat && !is_front {
         geom_n = -geom_n;
     }
+#endif
 
     // Porous blade/moss canopies self-shadow grazing rays rather than reflecting
     // like a flat `F0 = 0.04` dielectric sheet, keeping grassy hillsides velvety matte.
@@ -2101,22 +2171,17 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         pbr_input.specular_occlusion = mix(0.08, 1.0, sky_open * sky_open);
     }
 
-    let coat_strength = clamp(ashlar_anti_tiling.lobe_coat_aniso.x, 0.0, 1.0);
-    let coat_rough = clamp(ashlar_anti_tiling.lobe_coat_aniso.y, 0.045, 1.0);
-    let aniso_strength = clamp(ashlar_anti_tiling.lobe_coat_aniso.z, -1.0, 1.0);
-    let aniso_rot = ashlar_anti_tiling.lobe_coat_aniso.w;
-    let sheen_rgb = max(ashlar_anti_tiling.lobe_sheen.rgb, vec3<f32>(0.0));
-    let sheen_rough = clamp(ashlar_anti_tiling.lobe_sheen.w, 0.08, 1.0);
-    let has_sheen = max(sheen_rgb.x, max(sheen_rgb.y, sheen_rgb.z)) > 0.002;
-    let glass_trans = clamp(ashlar_anti_tiling.lobe_glass.x, 0.0, 1.0);
-    let glass_thick = clamp(ashlar_anti_tiling.lobe_glass.y, 0.05, 4.0);
-    let glass_ior = max(ashlar_anti_tiling.lobe_glass.z, 1.0);
-    let glass_glow = clamp(ashlar_anti_tiling.lobe_glass.w, 0.0, 4.0);
-    let is_stained_glass = glass_trans > 0.002 && !is_water;
+    let sheen_rgb = clamp(ashlar_anti_tiling.lobe_sheen.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    let sheen_rough = clamp(ashlar_anti_tiling.lobe_sheen.w, ASHLAR_SHEEN_MIN_ROUGHNESS, 1.0);
+    let has_sheen = !is_water && max(sheen_rgb.x, max(sheen_rgb.y, sheen_rgb.z)) > 0.002;
+    let is_stained_glass = ashlar_anti_tiling.lobe_glass.x > 0.5 && !is_water;
 
-    let raw_pigment = max(smart_color, vec3<f32>(0.0));
+    // Under a coat the base is darker and more saturated, the way a varnished
+    // board is against a bare one. A look, not a derivation: it is the base
+    // colour raised to a power a little over one, so it only ever darkens.
+    // The coat itself is Bevy's clearcoat.
+    let coat_strength = clamp(pbr_input.material.clearcoat, 0.0, 1.0);
     if coat_strength > 0.002 && !is_water && !is_stained_glass {
-        // Internal reflections at the air-lacquer interface deepen dielectric pigment chroma.
         let sub_dielectric = clamp(1.0 - smart_metal, 0.0, 1.0);
         let enriched = pow(max(smart_color, vec3<f32>(1e-4)), vec3<f32>(1.18)) * 0.88;
         smart_color = mix(smart_color, enriched, coat_strength * 0.55 * sub_dielectric);
@@ -2145,8 +2210,10 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         );
         pbr_input.specular_occlusion *= 0.45;
     }
-    if !is_water && has_sheen {
-        // Woven cloth replaces hard plastic dielectric specular with Charlie microfibre sheen.
+    if has_sheen {
+        // Cloth has no polished face to mirror anything: its dielectric
+        // highlight is pulled most of the way down, and what it shows at
+        // grazing angles is the sheen below.
         pbr_input.material.reflectance = mix(
             pbr_input.material.reflectance,
             vec3<f32>(0.18),
@@ -2154,39 +2221,60 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         );
         pbr_input.specular_occlusion *= 0.28;
     }
-    if !is_water && abs(aniso_strength) > 0.005 {
-        // Dim the isotropic reflection of the environment, which is all that
-        // specular occlusion reaches: Bevy applies it to indirect specular
-        // only. The isotropic highlight of every direct light is still drawn
-        // at full strength and the anisotropic lobe below is added on top of
-        // it, so a brushed surface reflects more light than falls on it. That
-        // is what the lobe looks like today, not a conservation of energy.
-        pbr_input.specular_occlusion *= mix(1.0, 0.20, abs(aniso_strength));
-    }
 
-    // Dielectric Voronoi glass shards (`smart_metal ~ 0`) transmit Beer-Lambert jewel light,
-    // whereas metallic lead cames (`smart_metal ~ 0.85`) remain 100% opaque pewter.
+    // Stained glass. The lead cames are metal in the graph and stay solid;
+    // the shards between them are dielectric and are glass, by `glass_pane`.
+    // A shard passes light through Bevy's two transmissions, both set on the
+    // material and here cut to the pane: specular transmission shows what is
+    // behind it, refracted and tinted, and diffuse transmission is the haze
+    // of the glass, lit from behind by every light. What tints both is the
+    // pane's transmittance, by Beer and Lambert: the texel's colour is what
+    // one optical thickness lets through, and the path through the pane is
+    // the thickness over the cosine of the refracted ray.
+    //
+    // Bevy's read of the frame has a fault this cannot route round. On a
+    // camera that tonemaps in the mesh shader, which is one without `Hdr`,
+    // it undoes the tonemapping of each texel it reads by a ratio of two
+    // lengths, and a black texel divides zero by zero: the fragment is lost
+    // with everything that lit it, and a pane before black is black
+    // (`bevy_core_pipeline`'s `approximate_inverse_tone_mapping`). An HDR
+    // camera does not take that path.
     let glass_pane = select(
         0.0,
         clamp(1.0 - clamp(smart_metal, 0.0, 1.0) * 1.65, 0.0, 1.0),
         is_stained_glass,
     );
-    let f0_glass = pow((glass_ior - 1.0) / (glass_ior + 1.0), 2.0);
-    let ndotv_glass = clamp(abs(dot(pbr_input.N, pbr_input.V)), 0.0, 1.0);
-    let f_glass = ashlar_f_schlick_scalar(f0_glass, ndotv_glass);
-    if glass_pane > 0.005 {
-        let pane_alpha = clamp(
-            mix(1.0, clamp(0.32 + 0.30 * glass_thick, 0.24, 0.86), glass_trans) + f_glass * 0.55,
-            0.18,
-            0.98,
+    if is_stained_glass {
+        let glass_ior = max(pbr_input.material.ior, 1.0);
+        let ndotv_glass = clamp(abs(dot(pbr_input.N, pbr_input.V)), 0.0, 1.0);
+        let cos_refracted = sqrt(max(
+            1.0 - (1.0 - ndotv_glass * ndotv_glass) / (glass_ior * glass_ior),
+            0.08,
+        ));
+        let optical_path = clamp(ashlar_anti_tiling.lobe_glass.y, 0.05, 4.0) / cos_refracted;
+        let transmittance = pow(
+            clamp(smart_color, vec3<f32>(1e-4), vec3<f32>(1.0)),
+            vec3<f32>(optical_path),
         );
-        pbr_input.material.base_color.a = mix(pbr_input.material.base_color.a, pane_alpha, glass_pane);
-        smart_color = mix(smart_color, smart_color * 0.32, glass_pane * glass_trans * 0.75);
+        smart_color = mix(smart_color, transmittance, glass_pane);
+        pbr_input.material.specular_transmission *= glass_pane;
+        pbr_input.material.diffuse_transmission *= glass_pane;
     }
 
-    var aniso_t = vec3<f32>(1.0, 0.0, 0.0);
-    var aniso_b = vec3<f32>(0.0, 0.0, 1.0);
-    if !is_water && abs(aniso_strength) > 0.005 {
+#ifdef STANDARD_MATERIAL_CLEARCOAT
+    // The coat lies on the surface the mesh has, not on the relief under it:
+    // varnish and glaze level themselves.
+    pbr_input.clearcoat_N = geom_n;
+    if is_water {
+        pbr_input.material.clearcoat = 0.0;
+    }
+#endif
+
+#ifdef STANDARD_MATERIAL_ANISOTROPY
+    // Bevy's anisotropy, which it only fills in itself from an anisotropy
+    // map: the direction the highlight stretches along is the mesh's tangent
+    // turned by the material's rotation, in the plane of the shading normal.
+    {
         let up_ref = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(pbr_input.N.y) > 0.9);
         let fallback_t = normalize(cross(up_ref, pbr_input.N));
 #ifdef VERTEX_TANGENTS
@@ -2198,11 +2286,17 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         let base_t = fallback_t;
 #endif
         let base_b = normalize(cross(pbr_input.N, base_t));
-        let c_rot = cos(aniso_rot);
-        let s_rot = sin(aniso_rot);
-        aniso_t = normalize(base_t * c_rot + base_b * s_rot);
-        aniso_b = normalize(cross(pbr_input.N, aniso_t));
+        let aniso_turn = pbr_bindings::material.anisotropy_rotation;
+        let aniso_t = normalize(base_t * aniso_turn.x + base_b * aniso_turn.y);
+        pbr_input.anisotropy_strength = select(
+            clamp(pbr_bindings::material.anisotropy_strength, 0.0, 1.0),
+            0.0,
+            is_water,
+        );
+        pbr_input.anisotropy_T = aniso_t;
+        pbr_input.anisotropy_B = normalize(cross(pbr_input.N, aniso_t));
     }
+#endif
 
     pbr_input.material.base_color = vec4<f32>(
         max(smart_color, vec3<f32>(0.0)),
@@ -2232,7 +2326,6 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // Marmoset / Schüssler Horizon Specular Occlusion + steep normal-tilt cavity self-AO:
     // extinguishes impossible sub-horizon environment reflections in deep rock/mortar crevices.
     let eff_horizon = ashlar_anti_tiling.surface_polish.y * (1.0 - puddle_flat * 0.92) * select(1.0, 0.0, is_water);
-    let lobe_ao = mix(0.35, 1.0, local_ao);
     if eff_horizon > 0.0 {
         let r_dir = reflect(-pbr_input.V, pbr_input.N);
         let horizon = clamp(1.0 + eff_horizon * dot(r_dir, geom_n), 0.0, 1.0);
@@ -2241,6 +2334,13 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         pbr_input.diffuse_occlusion *= 1.0 - clamp(n_tilt * n_tilt * 0.40 * eff_horizon, 0.0, 0.34);
     }
 
+    // Bevy lights with the mesh's normal in three places: the bias of each
+    // shadow lookup, the coat, and where the far side of a transmitting
+    // sheet is taken to be, a thickness behind the face. On the back of a
+    // double-sided face that normal has to point at the viewer, or the far
+    // side is looked for on the near one and the sheet shadows the light it
+    // should pass.
+    pbr_input.world_normal = geom_n;
     pbr_input.material.base_color = alpha_discard(pbr_input.material, pbr_input.material.base_color);
     var out: FragmentOutput;
     let is_lit_mat = (pbr_input.material.flags & pbr_types::STANDARD_MATERIAL_FLAGS_UNLIT_BIT) == 0u;
@@ -2250,38 +2350,24 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         out.color = pbr_input.material.base_color;
     }
 
-    // Secondary multi-lobe BRDF & thin-walled stained-glass Beer-Lambert transmission:
-    // Clearcoat (IOR 1.5 GGX), Anisotropy (Burley/Heitz stretched GGX), Sheen (Estevez/Kulla
-    // Charlie retroreflective cloth NDF), and Stained Glass (pot-metal spectral absorption).
-    let has_multi_lobe = !is_water
-        && (coat_strength > 0.002 || abs(aniso_strength) > 0.005 || has_sheen || is_stained_glass);
-    if is_lit_mat && has_multi_lobe {
-        let coat_n = normalize(mix(geom_n, pbr_input.N, 0.22));
-        let ndotv_coat = clamp(dot(coat_n, pbr_input.V), 0.001, 1.0);
-        let f_coat_v = coat_strength * ashlar_f_schlick_scalar(0.04, ndotv_coat);
-        if f_coat_v > 0.001 {
-            out.color = vec4<f32>(out.color.rgb * (1.0 - f_coat_v * 0.80), out.color.a);
-        }
-
-        let coat_alpha = max(coat_rough * coat_rough, 0.002);
-        let coat_a2 = coat_alpha * coat_alpha;
-        let base_alpha = max(final_rough * final_rough, 0.004);
-        let aniso_at = max(base_alpha * (1.0 + aniso_strength * 0.88), 0.004);
-        let aniso_ab = max(base_alpha * (1.0 - aniso_strength * 0.88), 0.004);
-        let sub_f0 = mix(vec3<f32>(0.04), raw_pigment, pbr_input.material.metallic);
-        let ndotv_sub = clamp(dot(pbr_input.N, pbr_input.V), 0.001, 1.0);
-        let sheen_alpha = max(sheen_rough * sheen_rough, 0.008);
-        let sheen_inv_a = 1.0 / sheen_alpha;
-
-        let cos_t = sqrt(max(1.0 - (1.0 - ndotv_glass * ndotv_glass) / (glass_ior * glass_ior), 0.08));
-        let optical_d = glass_thick / cos_t;
-        let max_c = max(max(raw_pigment.r, raw_pigment.g), max(raw_pigment.b, 0.04));
-        let pure_chroma = clamp(raw_pigment / max_c, vec3<f32>(0.02), vec3<f32>(1.0));
-        let absorb = (vec3<f32>(1.0) - pure_chroma) * (2.6 * optical_d)
-            + (1.0 - clamp(max_c * 1.4, 0.15, 1.0)) * (0.9 * optical_d);
-        let beer_t = exp(-absorb);
-
-        let view_z_lobe = dot(
+    // Sheen. Bevy has no cloth lobe, so this one is drawn here, on top of its
+    // lighting: for each directional light and each point and spot light of
+    // the fragment's cluster, under that light's own shadow, and for the
+    // environment (the ambient light, and the view's environment map where
+    // it has one) at the lobe's albedo. A rect light adds none.
+    // What is under the sheen is dimmed by the share of light the sheen
+    // sends back, so cloth in a uniformly lit room is never brighter than
+    // the room: the sheen's tint is held to one, its albedo to one, and the
+    // lobe is scaled down where it alone would pass that. The dimming is of
+    // everything under the fibres, whichever light it came from and what the
+    // surface emits too: so under a rect light alone cloth is dimmed and
+    // given nothing back.
+    if is_lit_mat && has_sheen {
+        let ndotv_sheen = clamp(dot(pbr_input.N, pbr_input.V), 0.0, 1.0);
+        let albedo_bound = ashlar_sheen_albedo_bound(ndotv_sheen, sheen_rough);
+        let sheen_albedo = min(albedo_bound, 1.0);
+        let lobe_scale = sheen_albedo / albedo_bound;
+        let view_z_sheen = dot(
             vec4<f32>(
                 view.view_from_world[0].z,
                 view.view_from_world[1].z,
@@ -2290,138 +2376,149 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             ),
             pbr_input.world_position,
         );
-        let recv_shadow_lobe = (pbr_input.flags & mesh_types::MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u;
-        var lobe_accum = vec3<f32>(0.0);
-        var sum_light_rad = vec3<f32>(0.0);
-        let n_dir = lights.n_directional_lights;
-        for (var li = 0u; li < n_dir; li = li + 1u) {
+        let recv_shadow_sheen = (pbr_input.flags & mesh_types::MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u;
+        var sheen_light = vec3<f32>(0.0);
+        let n_dir_sheen = lights.n_directional_lights;
+        for (var li = 0u; li < n_dir_sheen; li = li + 1u) {
             let dlight = &lights.directional_lights[li];
             let l_dir = (*dlight).direction_to_light;
-            let light_rad = (*dlight).color.rgb * view.exposure;
-            sum_light_rad += light_rad;
-
+            let ndotl = clamp(dot(pbr_input.N, l_dir), 0.0, 1.0);
+            if ndotl <= 0.0 {
+                continue;
+            }
             var d_shadow = 1.0;
-            if recv_shadow_lobe && ((*dlight).flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u {
-                let probe_pos = vec4<f32>(pbr_input.world_position.xyz + l_dir * 0.05, pbr_input.world_position.w);
+            if recv_shadow_sheen && ((*dlight).flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u {
                 d_shadow = shadows::fetch_directional_shadow(
                     li,
-                    probe_pos,
-                    l_dir,
-                    view_z_lobe,
+                    pbr_input.world_position,
+                    pbr_input.world_normal,
+                    view_z_sheen,
                     pbr_input.frag_coord.xy,
                 );
             }
-
             let h_vec = normalize(pbr_input.V + l_dir);
-            let vdoth = clamp(dot(pbr_input.V, h_vec), 0.0, 1.0);
-
-            if coat_strength > 0.002 {
-                let ndotl_c = clamp(dot(coat_n, l_dir), 0.0, 1.0);
-                if ndotl_c > 0.0 && d_shadow > 0.001 {
-                    let ndoth_c = clamp(dot(coat_n, h_vec), 0.0, 1.0);
-                    let d_c = ashlar_d_ggx(ndoth_c, coat_a2);
-                    let gv = ndotl_c * sqrt(ndotv_coat * ndotv_coat * (1.0 - coat_a2) + coat_a2);
-                    let gl = ndotv_coat * sqrt(ndotl_c * ndotl_c * (1.0 - coat_a2) + coat_a2);
-                    let v_c = 0.5 / max(gv + gl, 1e-5);
-                    let f_c = coat_strength * ashlar_f_schlick_scalar(0.04, vdoth);
-                    lobe_accum += light_rad * (d_c * v_c * f_c * ndotl_c * d_shadow * lobe_ao);
-                }
-            }
-
-            if abs(aniso_strength) > 0.005 {
-                let ndotl_a = clamp(dot(pbr_input.N, l_dir), 0.0, 1.0);
-                if ndotl_a > 0.0 && d_shadow > 0.001 {
-                    let ndoth_a = clamp(dot(pbr_input.N, h_vec), 0.0, 1.0);
-                    let d_a = ashlar_d_ggx_aniso(ndoth_a, h_vec, aniso_t, aniso_b, aniso_at, aniso_ab);
-                    let v_a = ashlar_v_smith_ggx_aniso(
-                        ndotv_sub,
-                        ndotl_a,
-                        pbr_input.V,
-                        l_dir,
-                        aniso_t,
-                        aniso_b,
-                        aniso_at,
-                        aniso_ab,
-                    );
-                    let f_a = ashlar_f_schlick_vec3(sub_f0, vdoth);
-                    let w_a = abs(aniso_strength) * (1.0 - f_coat_v * 0.80) * lobe_ao;
-                    lobe_accum += light_rad * f_a * (d_a * v_a * ndotl_a * d_shadow * w_a);
-                }
-            }
-
-            if has_sheen {
-                let ndotl_s = clamp(dot(pbr_input.N, l_dir), 0.0, 1.0);
-                if ndotl_s > 0.0 && d_shadow > 0.001 {
-                    let ndoth_s = clamp(dot(pbr_input.N, h_vec), 0.0, 1.0);
-                    let sin2h = max(1.0 - ndoth_s * ndoth_s, 1e-5);
-                    let d_charlie = (2.0 + sheen_inv_a) * pow(sin2h, 0.5 * sheen_inv_a) * 0.15915494;
-                    let v_neubelt = 1.0 / max(4.0 * (ndotl_s + ndotv_sub - ndotl_s * ndotv_sub), 0.15);
-                    lobe_accum += light_rad * sheen_rgb
-                        * (d_charlie * v_neubelt * ndotl_s * d_shadow * lobe_ao * (1.0 - f_coat_v * 0.80));
-                }
-            }
-
-            if glass_pane > 0.005 {
-                let forward_align = clamp(dot(-pbr_input.V, normalize(l_dir - geom_n * 0.18)), 0.0, 1.0);
-                let sun_glow = pow(forward_align, 5.0) * (1.2 + 2.8 * glass_glow);
-                let through_scatter = 0.28 + 0.45 * abs(dot(geom_n, l_dir))
-                    + 0.55 * clamp(dot(-geom_n, l_dir), 0.0, 1.0);
-                let sun_trans = light_rad * 0.31830987 * d_shadow * (through_scatter + sun_glow);
-                lobe_accum += beer_t * sun_trans * (glass_pane * glass_trans * (1.0 - f_glass));
-            }
+            let ndoth = clamp(dot(pbr_input.N, h_vec), 0.0, 1.0);
+            sheen_light += (*dlight).color.rgb
+                * (ashlar_sheen_lobe(ndotl, ndotv_sheen, ndoth, sheen_rough) * lobe_scale * ndotl * d_shadow);
         }
-
-        // The sky these lobes reflect and pass on is not read from anywhere:
-        // it is taken to be as bright as the scene's ambient light and
-        // environment map say the scene is, so it goes dark when they do.
-        var sky_luminance = lights.ambient_color.rgb;
-        if light_probes.view_cubemap_index >= 0 {
-            sky_luminance += vec3<f32>(light_probes.intensity_for_view * ASHLAR_SKY_SHARE);
-        }
-        let sky_rad = sky_luminance * view.exposure;
-        let sky_hemi = (sum_light_rad * 0.08 + sky_rad) * sky_gate * lobe_ao;
-        if coat_strength > 0.002 {
-            let r_coat = reflect(-pbr_input.V, coat_n);
-            let coat_sky_up = smoothstep(-0.15, 0.65, r_coat.y);
-            let coat_sharp = 1.0 - coat_rough * 0.75;
-            lobe_accum += sky_hemi * vec3<f32>(0.88, 0.94, 1.06)
-                * (f_coat_v * coat_sky_up * coat_sharp * 1.35);
-        }
-        if has_sheen {
-            let graze_sheen = pow(
-                clamp(1.0 - ndotv_sub, 0.0, 1.0),
-                mix(1.8, 3.6, 1.0 - sheen_rough),
+        // The point lights of the fragment's cluster, then its spot lights:
+        // the two runs Bevy's own loops make, in one.
+        let sheen_cluster = clustering::view_fragment_cluster_index(
+            pbr_input.frag_coord.xy,
+            view_z_sheen,
+            pbr_input.is_orthographic,
+        );
+        var sheen_ranges = clustering::unpack_clusterable_object_index_ranges(sheen_cluster);
+        for (var ci = sheen_ranges.first_point_light_index_offset;
+                ci < sheen_ranges.first_reflection_probe_index_offset;
+                ci = ci + 1u) {
+            let light_id = clustering::get_clusterable_object_id(ci);
+            let local = ashlar_local_light(
+                light_id,
+                ci >= sheen_ranges.first_spot_light_index_offset,
+                pbr_input.world_position,
+                pbr_input.world_normal,
+                pbr_input.frag_coord.xy,
+                recv_shadow_sheen,
             );
-            lobe_accum += sky_hemi * sheen_rgb * (graze_sheen * 1.45 * (1.0 - f_coat_v * 0.80));
+            let ndotl = clamp(dot(pbr_input.N, local.xyz), 0.0, 1.0);
+            if ndotl <= 0.0 || local.w <= 0.0 {
+                continue;
+            }
+            let h_vec = normalize(pbr_input.V + local.xyz);
+            let ndoth = clamp(dot(pbr_input.N, h_vec), 0.0, 1.0);
+            sheen_light += clustered_lights.data[light_id].color_inverse_square_range.rgb
+                * (ashlar_sheen_lobe(ndotl, ndotv_sheen, ndoth, sheen_rough) * lobe_scale * ndotl * local.w);
         }
-        if glass_pane > 0.005 {
-            let sky_glass = (sum_light_rad * 0.14 + sky_rad * ASHLAR_GLASS_SKY)
-                * mix(0.25, 1.0, sky_gate);
-            lobe_accum += beer_t * sky_glass
-                * ((0.55 + 0.45 * glass_glow) * glass_pane * glass_trans * (1.0 - f_glass));
-        }
-
-        out.color = vec4<f32>(out.color.rgb + lobe_accum, out.color.a);
+        // What the environment gives a white, matte surface facing the shading
+        // normal, which is the mean radiance the broad lobe gathers: Bevy's
+        // ambient light as Bevy draws it, and the environment map read
+        // through Bevy's own function, so light probes and the view's
+        // rotation and intensity are its.
+        var sheen_environment = ambient::ambient_light(
+            pbr_input.world_position,
+            pbr_input.N,
+            pbr_input.V,
+            ndotv_sheen,
+            vec3<f32>(1.0),
+            vec3<f32>(0.0),
+            1.0,
+            vec3<f32>(1.0),
+        );
+#ifdef ENVIRONMENT_MAP
+        var probe: lighting::LightingInput;
+        probe.layers[lighting::LAYER_BASE].NdotV = 1.0;
+        probe.layers[lighting::LAYER_BASE].N = pbr_input.N;
+        probe.layers[lighting::LAYER_BASE].R = pbr_input.N;
+        probe.layers[lighting::LAYER_BASE].perceptual_roughness = 1.0;
+        probe.layers[lighting::LAYER_BASE].roughness = 1.0;
+        probe.P = pbr_input.world_position.xyz;
+        probe.V = pbr_input.V;
+        probe.diffuse_color = vec3<f32>(1.0);
+        probe.metallic = 0.0;
+        probe.F0_dielectric = vec3<f32>(0.0);
+        probe.F0_metallic = vec3<f32>(0.0);
+        probe.F_ab = vec2<f32>(0.0);
+#ifdef STANDARD_MATERIAL_CLEARCOAT
+        probe.clearcoat_strength = 0.0;
+        probe.layers[lighting::LAYER_CLEARCOAT].NdotV = 1.0;
+        probe.layers[lighting::LAYER_CLEARCOAT].N = pbr_input.N;
+        probe.layers[lighting::LAYER_CLEARCOAT].R = pbr_input.N;
+        probe.layers[lighting::LAYER_CLEARCOAT].perceptual_roughness = 1.0;
+        probe.layers[lighting::LAYER_CLEARCOAT].roughness = 1.0;
+#endif
+        sheen_environment += environment_map::environment_map_light(&probe, &sheen_ranges, false).diffuse;
+#endif
+        sheen_light += sheen_environment * pbr_input.diffuse_occlusion * sheen_albedo;
+        let sheen_cover = max(sheen_rgb.x, max(sheen_rgb.y, sheen_rgb.z)) * sheen_albedo;
+        out.color = vec4<f32>(
+            out.color.rgb * (1.0 - sheen_cover) + sheen_rgb * sheen_light * view.exposure,
+            out.color.a,
+        );
     }
 
-    // View-dependent forward Mie backlit Subsurface Scattering + shadow-terminator wrap scatter,
-    // gated by BVH `sky_visibility` and directional shadow maps so enclosed rooms stay leak-free.
-    if is_lit_mat && ashlar_anti_tiling.surface_polish.w > 0.0 && !is_water {
-        let eff_sss = select(
-            ashlar_anti_tiling.surface_polish.w,
-            splat_sss_strength,
-            is_splat,
-        ) * (1.0 - puddle_flat * 0.75);
-        let sky_sss_gate = smoothstep(0.05, 0.48, sky_vis);
-        if eff_sss > 0.002 && sky_sss_gate > 0.002 {
-            let sss_rgb = ashlar_anti_tiling.subsurface.rgb;
-            let sss_dist = ashlar_anti_tiling.subsurface.w;
-            let sss_pow = max(ashlar_anti_tiling.surface_polish.x, 1.0);
-            // A sheet lit from behind shows it on its front: a leaf, or
-            // anything else drawn from both sides.
-            let is_thin_sheet = (is_thin_leaf || double_sided_mat) && !is_stained_glass;
-            let thinness = mix(0.38, 1.0, smoothstep(0.18, 0.88, local_ao)) + convex_edge * 0.32;
-            let pigment = mix(vec3<f32>(0.34), clamp(smart_color * 2.1, vec3<f32>(0.04), vec3<f32>(1.15)), 0.62) * sss_rgb;
+    // Wrap scatter, which stands in for subsurface scattering. Light that
+    // enters wax, snow, a leaf or a blade of grass leaves it a little way
+    // off, so the lit side is dimmer than Lambert's and the terminator is
+    // not a line. For each directional light the diffuse term is moved from
+    // Lambert's cosine toward a cosine wrapped past the terminator and
+    // normalised to return the same light over the sphere; what is added in
+    // the wrap is tinted, with the tint held to one, and what is taken from
+    // the lit side is not, so the surface returns no more than it did. A
+    // point or a spot light is not scattered, nor is the environment.
+    //
+    // A thin leaf takes none of it. Light that enters a sheet comes out of
+    // its other face, which is Bevy's diffuse transmission and is already
+    // taken out of the lit side; a wrap on top would dim a sunlit leaf twice.
+    //
+    // What is taken from the lit side is cut by the shadow Bevy lit the
+    // surface under, the same lookup and the same contact shadow, so no more
+    // is taken than Bevy put there. What is added past the terminator is cut
+    // by the shadow a little nearer the light (`ASHLAR_SCATTER_REACH`), since
+    // the surface there shadows itself.
+    //
+    // Under a light that casts no shadow the wrap reaches faces turned up to
+    // `wrap` away from it, on a wall as on a ball, so it is shut out of rooms
+    // the bake says see no sky, where a directional light has no business.
+    if is_lit_mat && ashlar_anti_tiling.surface_polish.w > 0.0 && !is_water && !is_thin_leaf {
+        let scatter = clamp(
+            select(ashlar_anti_tiling.surface_polish.w, splat_sss_strength, is_splat)
+                * (1.0 - puddle_flat * 0.75)
+                * smoothstep(0.05, 0.48, sky_vis),
+            0.0,
+            1.0,
+        );
+        if scatter > 0.002 {
+            let raw_tint = max(ashlar_anti_tiling.subsurface.rgb, vec3<f32>(0.0));
+            let tint = raw_tint / max(max(raw_tint.x, max(raw_tint.y, raw_tint.z)), 1.0);
+            let wrap = clamp(ashlar_anti_tiling.subsurface.w, 0.0, 1.0);
+            let wrap_norm = 1.0 / ((1.0 + wrap) * (1.0 + wrap));
+            // What Bevy lit as diffuse: the base colour less what is metal
+            // and what is transmitted.
+            let diffuse_albedo = pbr_input.material.base_color.rgb
+                * ((1.0 - pbr_input.material.metallic)
+                    * (1.0 - pbr_input.material.specular_transmission)
+                    * (1.0 - pbr_input.material.diffuse_transmission));
             let view_z = dot(
                 vec4<f32>(
                     view.view_from_world[0].z,
@@ -2432,34 +2529,52 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
                 pbr_input.world_position,
             );
             let recv_shadow = (pbr_input.flags & mesh_types::MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u;
-            var sss_accum = vec3<f32>(0.0);
+            var moved = vec3<f32>(0.0);
             let n_dir_lights = lights.n_directional_lights;
             for (var li = 0u; li < n_dir_lights; li = li + 1u) {
                 let dlight = &lights.directional_lights[li];
                 let l_dir = (*dlight).direction_to_light;
+                let ndotl = dot(pbr_input.N, l_dir);
+                let delta = max(ndotl + wrap, 0.0) * wrap_norm - max(ndotl, 0.0);
+                if abs(delta) < 1e-4 {
+                    continue;
+                }
                 var d_shadow = 1.0;
                 if recv_shadow && ((*dlight).flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u {
-                    let probe_pos = vec4<f32>(pbr_input.world_position.xyz + l_dir * 0.08, pbr_input.world_position.w);
+                    let reach = select(0.0, ASHLAR_SCATTER_REACH, delta > 0.0);
+                    let probe_pos = vec4<f32>(
+                        pbr_input.world_position.xyz + l_dir * reach,
+                        pbr_input.world_position.w,
+                    );
                     d_shadow = shadows::fetch_directional_shadow(
                         li,
                         probe_pos,
-                        l_dir,
+                        pbr_input.world_normal,
                         view_z,
                         pbr_input.frag_coord.xy,
                     );
                 }
-                let h_back = normalize(l_dir + pbr_input.N * sss_dist);
-                let v_dot_h = clamp(dot(pbr_input.V, -h_back), 0.0, 1.0);
-                let mie_lobe = pow(v_dot_h, sss_pow) * (0.35 + 0.11 * sss_pow);
-                let ndotl = dot(pbr_input.N, l_dir);
-                let wrap = clamp((ndotl + 0.55) / 1.55, 0.0, 1.0)
-                    * (1.0 - smoothstep(0.05, 0.65, max(ndotl, 0.0)));
-                let back_sheet = clamp(-ndotl, 0.0, 1.0) * select(0.14, 0.42, is_thin_sheet);
-                let irradiance = (*dlight).color.rgb * view.exposure * 0.31830987;
-                sss_accum += irradiance * d_shadow * (mie_lobe * 0.64 + wrap * 0.46 + back_sheet);
+#ifdef CONTACT_SHADOWS
+#ifdef DEPTH_PREPASS
+                if delta < 0.0 && recv_shadow && d_shadow > 0.0
+                        && contact_shadows_settings.linear_steps > 0u
+                        && ((*dlight).flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_CONTACT_SHADOWS_ENABLED_BIT) != 0u {
+                    d_shadow *= calculate_contact_shadow(
+                        pbr_input.world_position.xyz,
+                        pbr_input.frag_coord.xy,
+                        l_dir,
+                        contact_shadows_settings.linear_steps,
+                    );
+                }
+#endif
+#endif
+                moved += (*dlight).color.rgb * (d_shadow * delta) * select(vec3<f32>(1.0), tint, delta > 0.0);
             }
             out.color = vec4<f32>(
-                out.color.rgb + sss_accum * pigment * (eff_sss * thinness * sky_sss_gate),
+                max(
+                    out.color.rgb + diffuse_albedo * moved * (scatter * 0.31830987 * view.exposure),
+                    vec3<f32>(0.0),
+                ),
                 out.color.a,
             );
         }
@@ -2471,10 +2586,6 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         let spec_excess = max(out.color.rgb - smart_color * 1.4, vec3<f32>(0.0));
         let glint = dot(spec_excess, vec3<f32>(0.2126, 0.7152, 0.0722));
         out.color.a = clamp(max(out.color.a, glint * 0.65 * water_shore_feather), 0.0, 1.0);
-    } else if glass_pane > 0.005 {
-        // Preserve bright specular and refracted solar glints on blended stained-glass panes.
-        let glass_lum = dot(out.color.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-        out.color.a = clamp(max(out.color.a, glass_lum * 0.55), 0.0, 1.0);
     }
     out.color = main_pass_post_lighting_processing(pbr_input, out.color);
     return out;

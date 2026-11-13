@@ -64,6 +64,53 @@
 //! is what the content step writes for a block-compressed bake), and its z is
 //! rebuilt from the red and green as Bevy's own read does.
 //!
+//! # Lobes, and whose they are
+//!
+//! A definition's [`clearcoat`](ashlar::MaterialDefinition::clearcoat) and
+//! [`anisotropy`](ashlar::MaterialDefinition::anisotropy) are written onto the
+//! base as [`StandardMaterial::clearcoat`] and
+//! [`StandardMaterial::anisotropy_strength`], so Bevy lights them: every
+//! light, its shadow and the environment map, and no texture bound for either.
+//! [`stained_glass`](ashlar::MaterialDefinition::stained_glass) is Bevy's
+//! [`specular_transmission`](StandardMaterial::specular_transmission), which
+//! shows what is behind the pane refracted and tinted, with the pane's haze as
+//! [`diffuse_transmission`](StandardMaterial::diffuse_transmission); a leaf's
+//! `diffuse_transmission` is the same field. A piece whose material transmits
+//! diffusely is given a
+//! [`TransmittedShadowReceiver`](bevy::light::TransmittedShadowReceiver), so
+//! the light that comes through it is shadowed like the light that falls on
+//! it.
+//!
+//! A stained pane is drawn in Bevy's transmissive pass, which copies the
+//! frame once when a pane is in view and reads it through the camera's
+//! [`ScreenSpaceTransmission`](bevy::pbr::ScreenSpaceTransmission); the
+//! material is opaque to Bevy and blends nothing. Give the camera
+//! [`Hdr`](bevy::camera::Hdr): on a camera that tonemaps in the mesh shader
+//! Bevy 0.19 undoes the tonemapping of what it reads through the pane by a
+//! ratio that is zero over zero for a black texel, and a pane before black is
+//! drawn black, as specks wherever the frame behind it holds a zero. The
+//! plugin says so once in the log when it sees a pane and such a camera.
+//!
+//! Two things Bevy does not have are drawn by the shader after Bevy's
+//! lighting, and each is one approximation that returns no more light than it
+//! takes.
+//!
+//! [`sheen`](ashlar::MaterialDefinition::sheen) is the Charlie cloth lobe,
+//! for directional, point and spot lights under their own shadows and for the
+//! environment. Everything under the sheen is dimmed by the sheen's albedo,
+//! whichever light put it there and what the surface emits as well; a rect
+//! light is the one light that is dimmed and given no sheen back.
+//!
+//! [`subsurface`](ashlar::MaterialDefinition::subsurface) is a *wrap scatter*:
+//! part of the diffuse light of each directional light moved from the lit
+//! side past the terminator. It is not transport through the material, a
+//! point or spot light is not scattered, and its `power` is not read. A
+//! definition that also sets
+//! [`diffuse_transmission`](ashlar::MaterialDefinition::diffuse_transmission),
+//! a leaf, takes no wrap at all: the light a sheet scatters comes out of its
+//! other face, which is Bevy's diffuse transmission, and a wrap on top of it
+//! dimmed a sunlit leaf twice.
+//!
 //! # Two materials, and the sixteen textures of a web build
 //!
 //! WebGL2 lets a fragment stage sample sixteen textures, and sixteen is all
@@ -149,6 +196,39 @@ const ROUGHNESS_SHARE: f32 = 0.5;
 /// made a matte leaf of every window, banner and fence.
 pub const SURFACE_FLAG_THIN_LEAF: u32 = 1;
 
+/// How far behind a leaf Bevy takes the light that comes through it to
+/// arrive, in metres: the [`StandardMaterial::thickness`] of a definition with
+/// [`diffuse_transmission`](ashlar::MaterialDefinition::diffuse_transmission).
+///
+/// Not the leaf's own thickness. It is where the shadow on the transmitted
+/// light is looked up, and a leaf card stands for a spray of leaves a hand
+/// deep, so the light is taken from just behind the spray.
+pub const LEAF_REACH_METRES: f32 = 0.08;
+
+/// The thickness Bevy refracts a stained-glass pane through, in metres: four
+/// millimetres, in the three to six a leaded pane is cut from.
+///
+/// It bends the view through the pane by a pixel or two and no more. How
+/// dark the glass is comes from
+/// [`StainedGlassProfile::thickness`](ashlar::StainedGlassProfile::thickness),
+/// which is an optical depth and not a length.
+pub const STAINED_GLASS_METRES: f32 = 0.004;
+
+/// The fit the shader's `ashlar_sheen_albedo_bound` evaluates:
+/// `exp(a + b / r - v * (c + d / r))` for a sheen roughness `r` and the cosine
+/// `v` between the normal and the view.
+///
+/// It is nowhere under the directional albedo of the sheen lobe for a
+/// roughness from [`SHEEN_MIN_ROUGHNESS`] to one, which is what lets the
+/// shader dim the surface under the sheen by it and stay within the light
+/// that arrived. A unit test integrates the lobe and holds the fit to that.
+pub const SHEEN_ALBEDO_FIT: [f32; 4] = [-0.647, 0.307, 0.065, 1.366];
+
+/// The finest sheen the shader draws. A profile under it is drawn at it: the
+/// lobe narrows to a rim a pixel wide below this, and the albedo fit was not
+/// made there.
+pub const SHEEN_MIN_ROUGHNESS: f32 = 0.2;
+
 /// The uniform block the shader reads, as rows of `vec4`.
 #[derive(Clone, Copy, Debug, PartialEq, ShaderType)]
 pub struct AntiTilingUniform {
@@ -213,23 +293,28 @@ pub struct AntiTilingUniform {
     /// (has_height << 3) | (flip_normal_y << 4) | (square_turns << 5)`), metallic (`y`),
     /// close-up parallax depth in metres (`z`), and micro-detail grain strength (`w`).
     pub splat_props: [Vec4; 4],
-    /// View-dependent subsurface scattering tint (`xyz`) and normal distortion (`w`).
+    /// The wrap scatter of a [`SubsurfaceProfile`](ashlar::SubsurfaceProfile):
+    /// the tint of the light it moves past the terminator in `xyz` (the
+    /// shader scales a tint with a channel above one down to one), and how far
+    /// it wraps in `w`, the profile's `distortion`.
     pub subsurface: Vec4,
     /// Micro-surface shader polish:
-    /// `[sss_power, horizon_occlusion, puddle_response, sss_strength]`.
+    /// `[unused, horizon_occlusion, puddle_response, wrap_scatter_strength]`.
     pub surface_polish: Vec4,
-    /// Per-layer subsurface scattering strengths for 4-layer [`TerrainSplat`](ashlar::TerrainSplat).
+    /// Per-layer wrap scatter strengths for 4-layer [`TerrainSplat`](ashlar::TerrainSplat).
     pub splat_sss: Vec4,
     /// Dynamic weather wetness, rainfall, standing puddles and ripple speed:
     /// `[wetness, rain_intensity, puddle_coverage, ripple_speed]`.
     pub weather_wetness: Vec4,
-    /// Secondary clearcoat lacquer/glaze and tangent-aligned anisotropy dials:
-    /// `[clearcoat_strength, clearcoat_roughness, anisotropy_strength, anisotropy_rotation]`.
-    pub lobe_coat_aniso: Vec4,
-    /// Retroreflective microfibre cloth sheen tint (`xyz`) and roughness (`w`).
+    /// Cloth sheen tint (`xyz`, held to one in the shader) and roughness
+    /// (`w`, drawn no finer than [`SHEEN_MIN_ROUGHNESS`]).
     pub lobe_sheen: Vec4,
-    /// Thin-walled stained-glass optical transmission:
-    /// `[transmission, thickness, ior, glow]`.
+    /// Stained glass: `x` is one where the surface is a pane, which is what
+    /// cuts the base's transmission to the glass between the lead cames, and
+    /// `y` is the pane's optical thickness
+    /// ([`StainedGlassProfile::thickness`](ashlar::StainedGlassProfile::thickness)).
+    /// `zw` are unused; the transmission and the refractive index are on the
+    /// base material.
     pub lobe_glass: Vec4,
     /// Switches, where the rows above are dials: `x` is a set of bits held as
     /// a whole number ([`SURFACE_FLAG_THIN_LEAF`]), and `yzw` are unused.
@@ -257,12 +342,11 @@ impl Default for AntiTilingUniform {
             splat_uv: [Vec4::new(1.0, 1.0, 0.0, 0.0); 4],
             splat_props: [Vec4::ZERO; 4],
             subsurface: Vec4::ZERO,
-            surface_polish: Vec4::new(4.0, 0.0, 1.0, 0.0),
+            surface_polish: Vec4::new(0.0, 0.0, 1.0, 0.0),
             splat_sss: Vec4::ZERO,
             weather_wetness: Vec4::new(0.0, 0.0, 0.0, 1.0),
-            lobe_coat_aniso: Vec4::new(0.0, 0.08, 0.0, 0.0),
             lobe_sheen: Vec4::new(0.0, 0.0, 0.0, 0.45),
-            lobe_glass: Vec4::new(0.0, 0.65, 1.52, 0.0),
+            lobe_glass: Vec4::new(0.0, 0.65, 0.0, 0.0),
             flags: Vec4::ZERO,
         }
     }
@@ -616,21 +700,59 @@ pub fn ashlar_surface(
     }
 }
 
+/// The wrap scatter a definition asks for, if it asks for any.
+///
+/// Its `subsurface` profile, unless it is a leaf. A leaf's
+/// `diffuse_transmission` is light through the sheet, which Bevy draws: it
+/// makes no scatter of its own, and a profile beside it is not drawn either.
+/// What a sheet scatters leaves by its other face and is already taken out of
+/// the lit one, so a wrap as well takes it twice: at the strengths the leaf
+/// library carries, a sixth of a sunlit leaf. The shader holds the same rule
+/// by the leaf's flag, for a game that writes the uniform itself.
 fn effective_subsurface(
     definition: &ashlar::MaterialDefinition,
 ) -> Option<ashlar::SubsurfaceProfile> {
-    if let Some(sss) = definition.subsurface {
-        return (sss.strength > 0.0).then_some(sss);
-    }
-    if definition.diffuse_transmission > 0.0 {
-        return Some(ashlar::SubsurfaceProfile {
-            color: [0.88, 1.14, 0.34],
-            strength: definition.diffuse_transmission,
-            distortion: 0.38,
-            power: 4.2,
-        });
-    }
-    None
+    definition
+        .subsurface
+        .filter(|sss| sss.strength > 0.0 && definition.diffuse_transmission <= 0.0)
+}
+
+/// A definition's anisotropy as Bevy takes it: a strength from zero to one
+/// and the angle of the direction the highlight stretches along.
+///
+/// A profile's strength runs from minus one to one, negative stretching the
+/// highlight across the tangent where positive stretches it along. That is
+/// the same highlight a quarter turn round.
+fn bevy_anisotropy(profile: ashlar::AnisotropyProfile) -> (f32, f32) {
+    let quarter = if profile.strength < 0.0 {
+        std::f32::consts::FRAC_PI_2
+    } else {
+        0.0
+    };
+    (profile.strength.abs().min(1.0), profile.rotation + quarter)
+}
+
+/// How a stained-glass profile divides the light a pane lets through between
+/// Bevy's two transmissions: `(specular, diffuse)`, as the fields of those
+/// names on [`StandardMaterial`] take them.
+///
+/// Of the light that enters, `transmission` passes. `glow / (1 + glow)` of
+/// that is scattered in the glass and lights the pane itself from behind, the
+/// haze of hand-made glass, and the rest shows what is behind the pane. Bevy
+/// takes the diffuse share as a fraction of what specular transmission
+/// leaves, so it is rescaled; the three shares (seen through, haze, reflected
+/// diffusely) sum to one.
+fn stained_glass_transmission(profile: &ashlar::StainedGlassProfile) -> (f32, f32) {
+    let transmission = profile.transmission.clamp(0.0, 1.0);
+    let glow = profile.glow.max(0.0);
+    let haze = glow / (1.0 + glow);
+    let specular = transmission * (1.0 - haze);
+    let diffuse = if specular < 1.0 {
+        (transmission * haze / (1.0 - specular)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (specular, diffuse)
 }
 
 /// Wrap `material` as a unified [`AshlarSurfaceMaterial`] configured from the
@@ -648,6 +770,11 @@ pub fn ashlar_surface_for(
 /// Wrap `material` as a unified [`AshlarSurfaceMaterial`] configured from the
 /// full [`MaterialDefinition`](ashlar::MaterialDefinition) and an optional
 /// linear height map for close-up parallax occlusion mapping.
+///
+/// The definition's clearcoat, anisotropy, stained glass and diffuse
+/// transmission are written onto the base, where Bevy lights them; its sheen
+/// and subsurface go to the extension's uniform. See the module documentation
+/// for which lobe is whose. Water takes none of them.
 #[must_use]
 #[allow(
     clippy::too_many_lines,
@@ -666,7 +793,8 @@ pub fn ashlar_surface_with_height(
         built.extension.height = Some(height);
     }
     if definition.diffuse_transmission > 0.0 {
-        built.base.thickness = 0.08;
+        built.base.diffuse_transmission = definition.diffuse_transmission;
+        built.base.thickness = LEAF_REACH_METRES;
         built.extension.uniform.smart_extra.z = definition.diffuse_transmission;
         #[expect(
             clippy::cast_precision_loss,
@@ -678,7 +806,6 @@ pub fn ashlar_surface_with_height(
     if let Some(sss) = effective_subsurface(definition) {
         built.extension.uniform.subsurface =
             Vec4::new(sss.color[0], sss.color[1], sss.color[2], sss.distortion);
-        built.extension.uniform.surface_polish.x = sss.power;
         built.extension.uniform.surface_polish.w = sss.strength;
     }
     if let Some(smart) = &definition.smart {
@@ -722,15 +849,18 @@ pub fn ashlar_surface_with_height(
             Vec4::new(flow.x, flow.y, water.wave_amplitude, water.foam_strength);
         built.extension.uniform.smart_extra.w = water.wave_speed;
     }
-    if let Some(clearcoat) = &definition.clearcoat {
-        built.extension.uniform.lobe_coat_aniso.x = clearcoat.strength;
-        built.extension.uniform.lobe_coat_aniso.y = clearcoat.roughness;
+    let is_water = definition.water.is_some();
+    if let Some(clearcoat) = definition.clearcoat.as_ref().filter(|_| !is_water) {
+        built.base.clearcoat = clearcoat.strength;
+        built.base.clearcoat_perceptual_roughness = clearcoat.roughness;
     }
-    if let Some(anisotropy) = &definition.anisotropy {
-        built.extension.uniform.lobe_coat_aniso.z = anisotropy.strength;
-        built.extension.uniform.lobe_coat_aniso.w = anisotropy.rotation;
+    if let Some(anisotropy) = definition.anisotropy.filter(|_| !is_water) {
+        (
+            built.base.anisotropy_strength,
+            built.base.anisotropy_rotation,
+        ) = bevy_anisotropy(anisotropy);
     }
-    if let Some(sheen) = &definition.sheen {
+    if let Some(sheen) = definition.sheen.as_ref().filter(|_| !is_water) {
         built.extension.uniform.lobe_sheen = Vec4::new(
             sheen.color[0],
             sheen.color[1],
@@ -738,16 +868,27 @@ pub fn ashlar_surface_with_height(
             sheen.roughness,
         );
     }
-    if let Some(stained_glass) = &definition.stained_glass {
-        if stained_glass.transmission > 0.0 {
-            built.base.alpha_mode = AlphaMode::Blend;
+    if let Some(stained_glass) = definition
+        .stained_glass
+        .as_ref()
+        .filter(|glass| !is_water && glass.transmission > 0.0)
+    {
+        (
+            built.base.specular_transmission,
+            built.base.diffuse_transmission,
+        ) = stained_glass_transmission(stained_glass);
+        built.base.ior = stained_glass.ior;
+        built.base.thickness = STAINED_GLASS_METRES;
+        // Bevy draws what reads the frame behind it in a pass of its own,
+        // after everything opaque, and only a material that does not blend
+        // goes there. The pane is see-through by transmission, not by alpha.
+        if !matches!(
+            built.base.alpha_mode,
+            AlphaMode::Opaque | AlphaMode::Mask(_) | AlphaMode::AlphaToCoverage
+        ) {
+            built.base.alpha_mode = AlphaMode::Opaque;
         }
-        built.extension.uniform.lobe_glass = Vec4::new(
-            stained_glass.transmission,
-            stained_glass.thickness,
-            stained_glass.ior,
-            stained_glass.glow,
-        );
+        built.extension.uniform.lobe_glass = Vec4::new(1.0, stained_glass.thickness, 0.0, 0.0);
     }
     let has_relief = built.extension.normal.is_some()
         || built.extension.height.is_some()
@@ -936,13 +1077,11 @@ pub fn apply_splat_uniforms(
             explicit.color[2],
             explicit.distortion,
         );
-        material.extension.uniform.surface_polish.x = explicit.power;
         material.extension.uniform.surface_polish.w = explicit.strength;
         material.extension.uniform.splat_sss = Vec4::splat(explicit.strength);
     } else if let Some(sss) = best_sss {
         material.extension.uniform.subsurface =
             Vec4::new(sss.color[0], sss.color[1], sss.color[2], sss.distortion);
-        material.extension.uniform.surface_polish.x = sss.power;
         material.extension.uniform.surface_polish.w = sss.strength;
         material.extension.uniform.splat_sss = Vec4::from_array(splat_sss);
     }
@@ -1886,6 +2025,136 @@ pub struct TerrainSplatSource(pub Handle<AntiTilingMaterial>);
 #[derive(Resource, Default)]
 struct TerrainTwins(HashMap<AssetId<AntiTilingMaterial>, Handle<TerrainSplatMaterial>>);
 
+/// Gives every piece whose [`AntiTilingMaterial`] transmits diffuse light a
+/// [`TransmittedShadowReceiver`](bevy::light::TransmittedShadowReceiver).
+///
+/// Bevy lights the far side of a leaf, or of a hazed pane of stained glass,
+/// with every light, and shadows that light only on a mesh that carries the
+/// component: without it a leaf deep in a crown, or a window with a wall
+/// between it and the sun, is lit from behind as if nothing stood there. The
+/// cost is one more shadow lookup a light on those pieces alone.
+///
+/// A piece is tagged when its material component arrives or changes, and when
+/// the asset behind it arrives or is edited into transmitting. The component
+/// is never taken away again: a game may have put it there itself, and on a
+/// material that does not transmit Bevy does not read it.
+#[allow(clippy::needless_pass_by_value, reason = "Bevy system parameters")]
+#[expect(
+    clippy::type_complexity,
+    reason = "the change filter and the disabled allowance on one query"
+)]
+fn receive_transmitted_shadows(
+    mut commands: Commands,
+    mut events: MessageReader<AssetEvent<AntiTilingMaterial>>,
+    surfaces: Res<Assets<AntiTilingMaterial>>,
+    changed: Query<
+        (Entity, &MeshMaterial3d<AntiTilingMaterial>),
+        (
+            Changed<MeshMaterial3d<AntiTilingMaterial>>,
+            Without<bevy::light::TransmittedShadowReceiver>,
+            Allow<bevy::ecs::entity_disabling::Disabled>,
+        ),
+    >,
+    wearing: Query<
+        (Entity, &MeshMaterial3d<AntiTilingMaterial>),
+        (
+            Without<bevy::light::TransmittedShadowReceiver>,
+            Allow<bevy::ecs::entity_disabling::Disabled>,
+        ),
+    >,
+) {
+    let transmits = |id: AssetId<AntiTilingMaterial>| {
+        surfaces
+            .get(id)
+            .is_some_and(|surface| surface.base.diffuse_transmission > 0.0)
+    };
+    let mut edited = Vec::new();
+    for event in events.read() {
+        if let AssetEvent::Added { id } | AssetEvent::Modified { id } = *event
+            && transmits(id)
+            && !edited.contains(&id)
+        {
+            edited.push(id);
+        }
+    }
+    let mut tagged = Vec::new();
+    for (entity, material) in &changed {
+        if transmits(material.id()) {
+            tagged.push(entity);
+        }
+    }
+    if !edited.is_empty() {
+        for (entity, material) in &wearing {
+            if edited.contains(&material.id()) && !tagged.contains(&entity) {
+                tagged.push(entity);
+            }
+        }
+    }
+    for entity in tagged {
+        commands
+            .entity(entity)
+            .insert(bevy::light::TransmittedShadowReceiver);
+    }
+}
+
+/// What [`warn_of_panes_before_tonemapping`] has seen so far.
+#[derive(Default)]
+struct PaneWatch {
+    /// A material that transmits specularly, a stained pane, has arrived.
+    pane: bool,
+    /// The warning has been logged, and is not logged again.
+    warned: bool,
+}
+
+/// Whether a stained pane is about to be drawn where Bevy loses it: there is
+/// a pane, and a 3D camera that is not [`Hdr`](bevy::camera::Hdr).
+const fn pane_meets_tonemapping_camera(pane: bool, cameras_without_hdr: usize) -> bool {
+    pane && cameras_without_hdr > 0
+}
+
+/// Logs once that a stained pane is drawn on a camera without
+/// [`Hdr`](bevy::camera::Hdr).
+///
+/// Such a camera tonemaps in the mesh shader, and Bevy 0.19 then undoes the
+/// tonemapping of each texel it reads through a pane by `length(in) /
+/// length(out)`, zero over zero for a black one
+/// (`approximate_inverse_tone_mapping` in `bevy_core_pipeline`). The fragment
+/// is lost with everything that lit it, so the pane shows black specks
+/// wherever the frame behind it holds a zero. The material cannot route round
+/// it, since the read is inside Bevy's lighting; the camera can, with `Hdr`.
+///
+/// A pane is noticed when its material arrives or is edited; after that the
+/// system costs one empty-query check a frame until it has warned.
+#[allow(clippy::needless_pass_by_value, reason = "Bevy system parameters")]
+fn warn_of_panes_before_tonemapping(
+    mut watch: Local<PaneWatch>,
+    mut events: MessageReader<AssetEvent<AntiTilingMaterial>>,
+    surfaces: Res<Assets<AntiTilingMaterial>>,
+    cameras: Query<(), (With<Camera3d>, Without<bevy::camera::Hdr>)>,
+) {
+    if watch.warned {
+        events.clear();
+        return;
+    }
+    for event in events.read() {
+        if let AssetEvent::Added { id } | AssetEvent::Modified { id } = *event
+            && surfaces
+                .get(id)
+                .is_some_and(|surface| surface.base.specular_transmission > 0.0)
+        {
+            watch.pane = true;
+        }
+    }
+    if pane_meets_tonemapping_camera(watch.pane, cameras.iter().count()) {
+        watch.warned = true;
+        tracing::warn!(
+            "ashlar: a stained-glass surface is drawn on a camera without `Hdr`. Bevy 0.19 \
+             draws such a pane black wherever the frame behind it is black; add \
+             `bevy::camera::Hdr` to the camera."
+        );
+    }
+}
+
 /// Draws every terrain [`AntiTilingMaterial`] as its [`TerrainSplatMaterial`]
 /// twin, and keeps the twin equal to its source.
 ///
@@ -2053,7 +2322,14 @@ impl Plugin for AntiTilingPlugin {
                 // `Last`, so that a piece spawned anywhere in the frame, and
                 // an asset edited anywhere in it, is seen before the frame is
                 // extracted.
-                .add_systems(Last, route_terrain_surfaces);
+                .add_systems(
+                    Last,
+                    (
+                        route_terrain_surfaces,
+                        receive_transmitted_shadows,
+                        warn_of_panes_before_tonemapping,
+                    ),
+                );
         }
     }
 
@@ -2567,7 +2843,7 @@ mod tests {
             ..ashlar::MaterialDefinition::default()
         };
         let built_leaf = ashlar_surface_for(StandardMaterial::default(), &leaf_def);
-        assert_eq!(built_leaf.base.thickness, 0.08);
+        assert_eq!(built_leaf.base.thickness, LEAF_REACH_METRES);
         assert_eq!(
             built_leaf.extension.uniform.smart_extra,
             Vec4::new(0.15, 0.36, 0.42, 0.0)
@@ -2696,7 +2972,8 @@ mod tests {
         );
         assert_eq!(
             built.extension.uniform.surface_polish,
-            Vec4::new(3.6, 1.35, 1.0, 0.58)
+            Vec4::new(0.0, 1.35, 1.0, 0.58),
+            "the profile's power is the exponent of a lobe the shader does not draw"
         );
 
         let mut app = App::new();
@@ -2728,7 +3005,7 @@ mod tests {
     }
 
     #[test]
-    fn multi_lobe_and_stained_glass_profiles_populate_uniforms_and_blend_mode() {
+    fn the_lobes_bevy_has_go_onto_the_base_and_the_rest_to_the_uniform() {
         let hero_def = ashlar::MaterialDefinition {
             clearcoat: Some(ashlar::ClearcoatProfile {
                 strength: 0.88,
@@ -2745,15 +3022,17 @@ mod tests {
             ..ashlar::MaterialDefinition::default()
         };
         let built = ashlar_surface_for(textured(), &hero_def);
-        assert_eq!(
-            built.extension.uniform.lobe_coat_aniso,
-            Vec4::new(0.88, 0.06, 0.78, 1.57)
-        );
+        assert_eq!(built.base.clearcoat, 0.88);
+        assert_eq!(built.base.clearcoat_perceptual_roughness, 0.06);
+        assert_eq!(built.base.anisotropy_strength, 0.78);
+        assert_eq!(built.base.anisotropy_rotation, 1.57);
         assert_eq!(
             built.extension.uniform.lobe_sheen,
             Vec4::new(0.42, 0.30, 0.14, 0.48)
         );
         assert_eq!(built.extension.uniform.surface_polish.z, 0.0);
+        assert_eq!(built.base.specular_transmission, 0.0);
+        assert_eq!(built.extension.uniform.lobe_glass.x, 0.0, "not a pane");
 
         let glass_def = ashlar::MaterialDefinition {
             stained_glass: Some(ashlar::StainedGlassProfile {
@@ -2764,13 +3043,310 @@ mod tests {
             }),
             ..ashlar::MaterialDefinition::default()
         };
-        let glass = ashlar_surface_for(textured(), &glass_def);
+        let glass = ashlar_surface_for(
+            StandardMaterial {
+                alpha_mode: AlphaMode::Blend,
+                ..textured()
+            },
+            &glass_def,
+        );
+        // A third of what passes is haze (0.5 / 1.5), the rest is seen through.
+        let seen_through = 0.86 * (1.0 - 0.5 / 1.5);
+        assert!((glass.base.specular_transmission - seen_through).abs() < 1e-6);
+        let haze = (1.0 - glass.base.specular_transmission) * glass.base.diffuse_transmission;
+        assert!((haze - 0.86 * 0.5 / 1.5).abs() < 1e-6);
+        assert_eq!(glass.base.ior, 1.52);
+        assert_eq!(glass.base.thickness, STAINED_GLASS_METRES);
         assert_eq!(
             glass.extension.uniform.lobe_glass,
-            Vec4::new(0.86, 0.72, 1.52, 0.50)
+            Vec4::new(1.0, 0.72, 0.0, 0.0)
         );
-        assert_eq!(glass.base.alpha_mode, AlphaMode::Blend);
+        assert_eq!(
+            glass.base.alpha_mode,
+            AlphaMode::Opaque,
+            "a pane is drawn in the pass that reads the frame behind it, which a blend is not"
+        );
         assert_eq!(glass.extension.uniform.surface_polish.y, 0.0);
         assert_eq!(glass.extension.uniform.surface_polish.z, 0.0);
+        assert_eq!(glass.extension.uniform.flags.x, 0.0, "and it is not a leaf");
+    }
+
+    #[test]
+    fn a_negative_anisotropy_is_the_same_stretch_a_quarter_turn_round() {
+        let (strength, rotation) = bevy_anisotropy(ashlar::AnisotropyProfile {
+            strength: -0.7,
+            rotation: 0.45,
+        });
+        assert_eq!(strength, 0.7);
+        assert!((rotation - (0.45 + std::f32::consts::FRAC_PI_2)).abs() < 1e-6);
+        assert_eq!(
+            bevy_anisotropy(ashlar::AnisotropyProfile {
+                strength: 0.7,
+                rotation: 0.45,
+            }),
+            (0.7, 0.45)
+        );
+    }
+
+    #[test]
+    fn a_stained_pane_gives_away_no_more_light_than_enters_it() {
+        for transmission in [0.0, 0.3, 0.84, 1.0] {
+            for glow in [0.0, 0.38, 1.45, 4.0] {
+                let (specular, diffuse) =
+                    stained_glass_transmission(&ashlar::StainedGlassProfile {
+                        transmission,
+                        glow,
+                        ..ashlar::StainedGlassProfile::default()
+                    });
+                assert!((0.0..=1.0).contains(&specular), "{transmission} {glow}");
+                assert!((0.0..=1.0).contains(&diffuse), "{transmission} {glow}");
+                // Bevy's split: seen through, then of the rest the haze, then
+                // of the rest what is reflected diffusely.
+                let passed = specular + (1.0 - specular) * diffuse;
+                assert!(
+                    (passed - transmission).abs() < 1e-5,
+                    "{passed} passes a pane that transmits {transmission} at glow {glow}"
+                );
+            }
+        }
+        let (clear, haze) = stained_glass_transmission(&ashlar::StainedGlassProfile {
+            transmission: 0.8,
+            glow: 0.0,
+            ..ashlar::StainedGlassProfile::default()
+        });
+        assert_eq!((clear, haze), (0.8, 0.0), "no glow is clear glass");
+    }
+
+    #[test]
+    fn a_leaf_transmits_through_bevy_and_takes_no_wrap_scatter() {
+        let leaf = ashlar::MaterialDefinition {
+            double_sided: true,
+            diffuse_transmission: 0.4,
+            ..ashlar::MaterialDefinition::default()
+        };
+        let built = ashlar_surface_for(StandardMaterial::default(), &leaf);
+        assert_eq!(built.base.diffuse_transmission, 0.4);
+        assert_eq!(
+            built.extension.uniform.surface_polish.w, 0.0,
+            "light through a leaf is not drawn a second time as scatter"
+        );
+        // The leaf library's definitions carry a profile beside their
+        // transmission. It is not drawn: the sheet's scatter is the light
+        // Bevy passes through it.
+        let profiled = ashlar::MaterialDefinition {
+            subsurface: Some(ashlar::SubsurfaceProfile::default()),
+            ..leaf
+        };
+        let built = ashlar_surface_for(StandardMaterial::default(), &profiled);
+        assert_eq!(built.extension.uniform.surface_polish.w, 0.0);
+        assert_eq!(built.extension.uniform.subsurface, Vec4::ZERO);
+        assert!(
+            WGSL.contains("surface_polish.w > 0.0 && !is_water && !is_thin_leaf"),
+            "the shader holds the same rule by the leaf's flag"
+        );
+        // The same profile on a surface that is not a sheet is drawn.
+        let solid = ashlar::MaterialDefinition {
+            diffuse_transmission: 0.0,
+            ..profiled
+        };
+        let built = ashlar_surface_for(StandardMaterial::default(), &solid);
+        assert_eq!(built.extension.uniform.surface_polish.w, 0.45);
+    }
+
+    #[test]
+    fn a_pane_is_warned_of_only_before_a_camera_that_tonemaps_in_the_mesh_shader() {
+        assert!(pane_meets_tonemapping_camera(true, 1));
+        assert!(
+            !pane_meets_tonemapping_camera(true, 0),
+            "every camera is HDR"
+        );
+        assert!(!pane_meets_tonemapping_camera(false, 3), "no pane");
+    }
+
+    #[test]
+    fn water_takes_none_of_the_lobes() {
+        let water = ashlar::MaterialDefinition {
+            water: Some(ashlar::WaterProfile::default()),
+            clearcoat: Some(ashlar::ClearcoatProfile::default()),
+            anisotropy: Some(ashlar::AnisotropyProfile::default()),
+            sheen: Some(ashlar::SheenProfile::default()),
+            stained_glass: Some(ashlar::StainedGlassProfile::default()),
+            ..ashlar::MaterialDefinition::default()
+        };
+        let built = ashlar_surface_for(StandardMaterial::default(), &water);
+        assert_eq!(built.base.clearcoat, 0.0);
+        assert_eq!(built.base.anisotropy_strength, 0.0);
+        assert_eq!(built.base.specular_transmission, 0.0);
+        assert_eq!(built.extension.uniform.lobe_sheen.truncate(), Vec3::ZERO);
+        assert_eq!(built.extension.uniform.lobe_glass.x, 0.0);
+        assert_eq!(built.base.alpha_mode, AlphaMode::Blend);
+    }
+
+    #[test]
+    fn the_shader_hands_bevy_its_lobes_and_keeps_two() {
+        for gone in [
+            "lobe_coat_aniso",
+            "ashlar_d_ggx",
+            "ashlar_v_smith_ggx_aniso",
+            "light_probes",
+        ] {
+            assert!(
+                !WGSL.contains(gone),
+                "`{gone}` is a lobe, or a stand-in for an environment, that Bevy draws"
+            );
+        }
+        for kept in [
+            "pbr_input.clearcoat_N = geom_n",
+            "pbr_input.anisotropy_T = aniso_t",
+            "pbr_input.material.specular_transmission *= glass_pane",
+            "pbr_input.material.diffuse_transmission *= glass_pane",
+            "fn ashlar_sheen_lobe(",
+            "environment_map::environment_map_light(",
+        ] {
+            assert!(WGSL.contains(kept), "the shader has `{kept}`");
+        }
+        assert_eq!(
+            WGSL.matches("fetch_directional_shadow(").count(),
+            2,
+            "one shadow lookup for the sheen and one for the wrap scatter"
+        );
+        for local in ["fetch_point_shadow(", "fetch_spot_shadow("] {
+            assert_eq!(
+                WGSL.matches(local).count(),
+                1,
+                "the sheen's lookup of a point or spot light's shadow, and no other"
+            );
+        }
+        let [a, b, c, d] = SHEEN_ALBEDO_FIT;
+        assert!(
+            WGSL.contains(&format!(
+                "const ASHLAR_SHEEN_FIT: vec4<f32> = vec4<f32>({a}, {b}, {c}, {d});"
+            )),
+            "the shader's fit is the one this file tests"
+        );
+        assert!(WGSL.contains(&format!(
+            "const ASHLAR_SHEEN_MIN_ROUGHNESS: f32 = {SHEEN_MIN_ROUGHNESS};"
+        )));
+    }
+
+    /// The shader's `ashlar_sheen_lobe`, in the same arithmetic.
+    ///
+    /// The three cosines are of the normal with the light, the view and the
+    /// half vector between them.
+    fn sheen_lobe(to_light: f64, to_view: f64, to_half: f64, roughness: f64) -> f64 {
+        let inv_alpha = 1.0 / (roughness * roughness);
+        let sine_squared = (1.0 - to_half * to_half).max(1e-5);
+        let distribution =
+            (2.0 + inv_alpha) * sine_squared.powf(0.5 * inv_alpha) / std::f64::consts::TAU;
+        let visibility = 1.0 / (4.0 * (to_light + to_view - to_light * to_view)).max(1e-4);
+        distribution * visibility
+    }
+
+    /// The share of the light from the view direction that the sheen lobe
+    /// returns over the hemisphere, by the midpoint rule.
+    fn sheen_albedo(to_view: f64, roughness: f64) -> f64 {
+        const STEPS: u32 = 160;
+        let view = [(1.0 - to_view * to_view).max(0.0).sqrt(), 0.0, to_view];
+        let (d_theta, d_phi) = (
+            std::f64::consts::FRAC_PI_2 / f64::from(STEPS),
+            std::f64::consts::TAU / f64::from(2 * STEPS),
+        );
+        let mut sum = 0.0;
+        for i in 0..STEPS {
+            let theta = (f64::from(i) + 0.5) * d_theta;
+            for j in 0..2 * STEPS {
+                let phi = (f64::from(j) + 0.5) * d_phi;
+                let light = [
+                    theta.sin() * phi.cos(),
+                    theta.sin() * phi.sin(),
+                    theta.cos(),
+                ];
+                let half = [light[0] + view[0], light[1] + view[1], light[2] + view[2]];
+                let length = (half[0] * half[0] + half[1] * half[1] + half[2] * half[2]).sqrt();
+                let to_half = (half[2] / length).clamp(0.0, 1.0);
+                sum += sheen_lobe(light[2], to_view, to_half, roughness) * light[2] * theta.sin();
+            }
+        }
+        sum * d_theta * d_phi
+    }
+
+    #[test]
+    fn the_sheen_fit_is_nowhere_under_the_lobes_albedo() {
+        let [a, b, c, d] = SHEEN_ALBEDO_FIT.map(f64::from);
+        let mut loosest = 0.0_f64;
+        for r in 0..=16 {
+            let roughness = f64::from(SHEEN_MIN_ROUGHNESS)
+                + (1.0 - f64::from(SHEEN_MIN_ROUGHNESS)) * f64::from(r) / 16.0;
+            for v in 0..=20 {
+                let to_view = (f64::from(v) / 20.0).max(0.005);
+                let bound = (a + b / roughness - to_view * (c + d / roughness)).exp();
+                let albedo = sheen_albedo(to_view, roughness);
+                assert!(
+                    bound >= albedo,
+                    "at roughness {roughness:.2} and cosine {to_view:.3} the lobe returns \
+                     {albedo:.4} of the light and the fit says {bound:.4}"
+                );
+                loosest = loosest.max(bound.min(1.0) - albedo.min(1.0));
+            }
+        }
+        // How much darker than it need be the surface under a sheen can be:
+        // at worst a quarter, at a grazing view of the finest sheen.
+        assert!(
+            loosest < 0.25,
+            "the fit is {loosest:.3} over the albedo somewhere"
+        );
+    }
+
+    #[test]
+    fn a_piece_that_transmits_light_receives_shadows_on_it() {
+        use bevy::light::TransmittedShadowReceiver;
+        let mut app = surface_app();
+        let leaf_definition = ashlar::MaterialDefinition {
+            double_sided: true,
+            diffuse_transmission: 0.4,
+            ..ashlar::MaterialDefinition::default()
+        };
+        let (wall, leaf) = {
+            let mut surfaces = app.world_mut().resource_mut::<Assets<AntiTilingMaterial>>();
+            (
+                surfaces.add(anti_tile(textured(), &ashlar::AntiTiling::default())),
+                surfaces.add(ashlar_surface_for(
+                    StandardMaterial::default(),
+                    &leaf_definition,
+                )),
+            )
+        };
+        let wall_piece = app.world_mut().spawn(MeshMaterial3d(wall.clone())).id();
+        let leaf_piece = app.world_mut().spawn(MeshMaterial3d(leaf)).id();
+        let late_piece = app.world_mut().spawn(MeshMaterial3d(wall.clone())).id();
+        app.update();
+        assert!(
+            app.world()
+                .entity(leaf_piece)
+                .contains::<TransmittedShadowReceiver>()
+        );
+        assert!(
+            !app.world()
+                .entity(wall_piece)
+                .contains::<TransmittedShadowReceiver>(),
+            "a wall pays for no second shadow lookup"
+        );
+
+        // A material edited into transmitting tags the pieces that wear it.
+        app.world_mut()
+            .resource_mut::<Assets<AntiTilingMaterial>>()
+            .get_mut(&wall)
+            .expect("the wall's material")
+            .base
+            .diffuse_transmission = 0.3;
+        app.update();
+        app.update();
+        for piece in [wall_piece, late_piece] {
+            assert!(
+                app.world()
+                    .entity(piece)
+                    .contains::<TransmittedShadowReceiver>()
+            );
+        }
     }
 }
