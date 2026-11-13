@@ -63,27 +63,27 @@ pub fn outcrop_props() -> Result<Vec<(Prop, Pose, f64)>, ValidationError> {
         ),
         (
             boulder_a,
-            plinth_spec.embed_pose(-3.5, -1.8, 0.55, 1.3, 0.16, 0.45),
+            plinth_spec.embed_pose(-3.5, -1.8, 0.55, 1.3, 0.06, 0.45),
             1.0,
         ),
         (
             boulder_b,
-            plinth_spec.embed_pose(3.2, -1.5, -0.85, 1.0, 0.14, 0.45),
+            plinth_spec.embed_pose(3.2, -1.5, -0.85, 1.0, 0.05, 0.45),
             1.0,
         ),
         (
             talus_a.clone(),
-            plinth_spec.embed_pose(-1.2, -2.8, 0.35, 0.85, 0.12, 0.58),
+            plinth_spec.embed_pose(-1.2, -2.8, 0.35, 0.85, 0.04, 0.58),
             1.0,
         ),
         (
             talus_b,
-            plinth_spec.embed_pose(1.3, -2.5, 1.40, 0.85, 0.12, 0.58),
+            plinth_spec.embed_pose(1.3, -2.5, 1.40, 0.85, 0.04, 0.58),
             1.0,
         ),
         (
             talus_a,
-            plinth_spec.embed_pose(4.5, -0.4, -1.9, 0.70, 0.10, 0.58),
+            plinth_spec.embed_pose(4.5, -0.4, -1.9, 0.70, 0.04, 0.58),
             0.82,
         ),
         (
@@ -135,7 +135,7 @@ pub fn grove_props() -> Result<Vec<(Prop, Pose, f64)>, ValidationError> {
 
     let tree_at = |x: f64, z: f64, yaw: f64| knoll_spec.embed_pose(x, z, yaw, 0.55, 0.08, 0.06);
     let shrub_at = |x: f64, z: f64, yaw: f64| knoll_spec.embed_pose(x, z, yaw, 0.55, 0.08, 0.32);
-    let rock_at = |x: f64, z: f64, yaw: f64| knoll_spec.embed_pose(x, z, yaw, 1.15, 0.16, 0.48);
+    let rock_at = |x: f64, z: f64, yaw: f64| knoll_spec.embed_pose(x, z, yaw, 1.15, 0.06, 0.48);
 
     let placed = vec![
         (knoll, Pose::default(), 1.0),
@@ -234,7 +234,7 @@ pub fn alpine_props() -> Result<Vec<(Prop, Pose, f64)>, ValidationError> {
     ] {
         placed.push((
             boulder.clone(),
-            world_embed(lx, lz, yaw, 1.25 * sc, 0.18, 0.48),
+            world_embed(lx, lz, yaw, 1.25 * sc, 0.07, 0.48),
             sc,
         ));
     }
@@ -282,7 +282,7 @@ pub fn autumn_grove_props() -> Result<Vec<(Prop, Pose, f64)>, ValidationError> {
     )?;
 
     let tree_at = |x: f64, z: f64, yaw: f64| terrain_spec.embed_pose(x, z, yaw, 0.60, 0.08, 0.06);
-    let rock_at = |x: f64, z: f64, yaw: f64| terrain_spec.embed_pose(x, z, yaw, 1.25, 0.16, 0.48);
+    let rock_at = |x: f64, z: f64, yaw: f64| terrain_spec.embed_pose(x, z, yaw, 1.25, 0.06, 0.48);
     let log_at = |x: f64, z: f64, yaw: f64| terrain_spec.embed_pose(x, z, yaw, 1.50, 0.07, 0.88);
     let stump_at = |x: f64, z: f64, yaw: f64| terrain_spec.embed_pose(x, z, yaw, 0.55, 0.08, 0.35);
     let fern_at = |x: f64, z: f64, yaw: f64| terrain_spec.embed_pose(x, z, yaw, 0.45, 0.05, 0.72);
@@ -372,8 +372,8 @@ pub fn canyon_props() -> Result<Vec<(Prop, Pose, f64)>, ValidationError> {
     )?;
 
     let spire_at = |x: f64, z: f64, yaw: f64| spec.embed_pose(x, z, yaw, 2.0, 0.22, 0.0);
-    let rock_at = |x: f64, z: f64, yaw: f64| spec.embed_pose(x, z, yaw, 1.25, 0.16, 0.45);
-    let talus_at = |x: f64, z: f64, yaw: f64| spec.embed_pose(x, z, yaw, 0.85, 0.12, 0.58);
+    let rock_at = |x: f64, z: f64, yaw: f64| spec.embed_pose(x, z, yaw, 1.25, 0.06, 0.45);
+    let talus_at = |x: f64, z: f64, yaw: f64| spec.embed_pose(x, z, yaw, 0.85, 0.04, 0.58);
     let scrub_at = |x: f64, z: f64, yaw: f64| spec.embed_pose(x, z, yaw, 0.55, 0.08, 0.30);
 
     let placed = vec![
@@ -519,7 +519,7 @@ pub fn mediterranean_props() -> Result<Vec<(Prop, Pose, f64)>, ValidationError> 
     )?;
 
     let tree_at = |x: f64, z: f64, yaw: f64| spec.embed_pose(x, z, yaw, 0.60, 0.08, 0.06);
-    let rock_at = |x: f64, z: f64, yaw: f64| spec.embed_pose(x, z, yaw, 1.15, 0.16, 0.48);
+    let rock_at = |x: f64, z: f64, yaw: f64| spec.embed_pose(x, z, yaw, 1.15, 0.06, 0.48);
     let shrub_at = |x: f64, z: f64, yaw: f64| spec.embed_pose(x, z, yaw, 0.55, 0.08, 0.32);
 
     let placed = vec![

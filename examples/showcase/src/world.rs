@@ -318,11 +318,19 @@ pub fn river_kingdom_spec() -> WorldSpec {
         RockSpec::mossy_erratic("showcase:kingdom-boulder", 211)
             .with_material("showcase:mossy-rock"),
     ))
+    .with_archetype(WorldPropArchetype::rock(
+        "river-boulder",
+        // The shoals stand in 0.65-0.87 m of water; a boulder this size
+        // breaks the surface by about a third of a metre.
+        RockSpec::river_boulder("showcase:kingdom-river-boulder", 223)
+            .with_dimensions([2.0, 1.8, 1.6])
+            .with_material("showcase:mossy-rock"),
+    ))
     .with_archetype(WorldPropArchetype::deadwood(
         "fallen-log",
         DeadwoodSpec::fallen_log("showcase:kingdom-log", 277),
     ))
-    // Hero geological anchors & riverside boulders:
+    // Hero geological anchors, and rolled boulders on the river's shoals:
     .with_hero_prop(WorldHeroProp::new(
         "keep-escarpment-a",
         "bluff-cliff",
@@ -339,14 +347,14 @@ pub fn river_kingdom_spec() -> WorldSpec {
     ))
     .with_hero_prop(WorldHeroProp::new(
         "river-shoal-a",
-        "mossy-boulder",
+        "river-boulder",
         [11.8, 16.5],
         0.5,
         0.92,
     ))
     .with_hero_prop(WorldHeroProp::new(
         "river-shoal-b",
-        "mossy-boulder",
+        "river-boulder",
         [19.2, 36.0],
         -0.8,
         0.96,

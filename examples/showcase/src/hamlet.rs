@@ -516,16 +516,12 @@ pub fn stone_arch_bridge() -> Result<Building, ValidationError> {
     Building::builder("showcase:stone-bridge")
         .material("bridge_ashlar", "library:ashlar-blocks")
         // Dressings (voussoirs, string course, coping, newels and cutwater
-        // caps) in a plain tooled limestone a shade warmer than the walling:
-        // the bedrock graph with its fissures, veins and bedding turned down,
-        // so each stone shows one face and no joints of its own.
+        // caps) in a tooled limestone a shade warmer than the walling, with
+        // no joints of its own: each stone shows one face.
         .binding(
             "bridge_dressed",
-            Binding::new("library:bedrock")
-                .param("stone", ParamValue::Color([0.25, 0.235, 0.205]))
-                .param("fissures", ParamValue::Float(0.0))
-                .param("veins", ParamValue::Float(0.0))
-                .param("strata", ParamValue::Float(0.15)),
+            Binding::new("library:dressed-stone")
+                .param("color", ParamValue::Color([0.25, 0.235, 0.205])),
         )
         .material("bridge_setts", "library:soi-cobblestone")
         .material("bridge_iron", "showcase:forged-iron")
@@ -924,7 +920,8 @@ pub fn river_hamlet_parts() -> Result<(Building, Vec<(Prop, Pose, f64)>), Valida
             .with_material("showcase:cliff-rock"),
     )?;
     let river_boulder = generate_rock(
-        &RockSpec::mossy_erratic("showcase:hamlet-river-boulder", 211)
+        &RockSpec::river_boulder("showcase:hamlet-river-boulder", 211)
+            .with_dimensions([2.4, 2.5, 2.0])
             .with_material("showcase:mossy-rock"),
     )?;
     let talus = generate_rock(
@@ -969,7 +966,7 @@ pub fn river_hamlet_parts() -> Result<(Building, Vec<(Prop, Pose, f64)>), Valida
         let rx = river_x_at_z(rz) + offset;
         props.push((
             river_boulder.clone(),
-            valley_spec.embed_pose(rx, rz, yaw, 1.1 * sc, 0.18, 0.42),
+            valley_spec.embed_pose(rx, rz, yaw, 0.8 * sc, 0.06, 0.42),
             sc,
         ));
     }
@@ -980,7 +977,7 @@ pub fn river_hamlet_parts() -> Result<(Building, Vec<(Prop, Pose, f64)>), Valida
     ] {
         props.push((
             talus.clone(),
-            valley_spec.embed_pose(tx, tz, yaw, 0.8, 0.14, 0.55),
+            valley_spec.embed_pose(tx, tz, yaw, 0.8, 0.04, 0.55),
             sc,
         ));
     }

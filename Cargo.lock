@@ -327,6 +327,7 @@ dependencies = [
  "ron",
  "tempfile",
  "tracing",
+ "wgpu",
 ]
 
 [[package]]
@@ -395,6 +396,8 @@ version = "0.1.0"
 dependencies = [
  "ashlar",
  "glam",
+ "meshopt",
+ "ron",
  "serde",
 ]
 
@@ -492,6 +495,7 @@ dependencies = [
  "ashlar-web",
  "ashlar-world",
  "bevy",
+ "flate2",
  "ron",
  "serde",
 ]

@@ -16,7 +16,14 @@ categories = ["game-development", "graphics"]
 [dependencies]
 ashlar.workspace = true
 glam.workspace = true
+# The rock levels' simplifier, called directly: a rock level is simplified to
+# an absolute error and a count with borders free, and `ashlar`'s wrapper
+# locks borders and takes a relative error.
+meshopt.workspace = true
 serde.workspace = true
+
+[dev-dependencies]
+ron.workspace = true
 
 [lints]
 workspace = true

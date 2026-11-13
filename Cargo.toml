@@ -160,6 +160,12 @@ opt-level = 3
 [profile.dev.package.ashlar-impostor]
 opt-level = 3
 
+# `ashlar-organic` builds rocks the same way: a signed distance field sampled
+# on a lattice, cell by cell, then simplified level by level. Every crate whose
+# tests build a scene with rocks in it pays for that in a debug build.
+[profile.dev.package.ashlar-organic]
+opt-level = 3
+
 [workspace.lints.rust]
 unsafe_code = "deny"
 missing_docs = "warn"

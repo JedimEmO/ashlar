@@ -1,4 +1,5 @@
-//! Print the triangles per level of detail, piece by piece, for every preset.
+//! Print the triangles per level of detail, piece by piece, and the vertices
+//! of each level, for every preset.
 //!
 //! `cargo run -p ashlar-organic --example organic_stats`
 
@@ -18,13 +19,18 @@ fn row(prop: &Prop) {
                 .map(|p| p.mesh.triangle_count().to_string())
                 .collect();
             format!(
-                "{:>6} ({})",
+                "{:>6} ({}) {:>6}v",
                 level
                     .pieces
                     .iter()
                     .map(|p| p.mesh.triangle_count())
                     .sum::<usize>(),
-                pieces.join("+")
+                pieces.join("+"),
+                level
+                    .pieces
+                    .iter()
+                    .map(|p| p.mesh.positions.len())
+                    .sum::<usize>()
             )
         })
         .collect();
@@ -32,7 +38,9 @@ fn row(prop: &Prop) {
 }
 
 fn main() -> Result<(), ashlar::ValidationError> {
-    println!("prop                   LOD0 (pieces)  LOD1 (pieces)  LOD2 (pieces)");
+    println!(
+        "prop                   LOD0 (pieces) vertices  LOD1 (pieces) vertices  LOD2 (pieces) vertices"
+    );
     for spec in [
         TreeSpec::broadleaf("broadleaf", 19),
         TreeSpec::pine("pine", 37),
@@ -52,6 +60,7 @@ fn main() -> Result<(), ashlar::ValidationError> {
         RockSpec::columnar_basalt("basalt", 31),
         RockSpec::sandstone_hoodoo("hoodoo", 23),
         RockSpec::mossy_erratic("erratic", 179),
+        RockSpec::river_boulder("river-boulder", 211),
     ] {
         row(&generate_rock(&spec)?);
     }

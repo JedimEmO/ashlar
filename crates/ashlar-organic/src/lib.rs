@@ -45,6 +45,7 @@ mod tests {
             RockSpec::columnar_basalt("test:basalt", 44),
             RockSpec::sandstone_hoodoo("test:hoodoo", 55),
             RockSpec::mossy_erratic("test:erratic", 66),
+            RockSpec::river_boulder("test:river-boulder", 77),
         ] {
             let prop = generate_rock(&spec).expect("valid rock prop");
             prop.check().expect("prop check");
@@ -165,6 +166,8 @@ mod tests {
         for spec in [
             RockSpec::boulder("test:boulder", 11),
             RockSpec::cliff("test:cliff", 22),
+            RockSpec::talus("test:talus", 33),
+            RockSpec::river_boulder("test:river-boulder", 77),
         ] {
             twice(&|| generate_rock(&spec).expect("rock"));
         }

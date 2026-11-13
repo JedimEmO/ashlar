@@ -329,8 +329,10 @@ impl WorldPropArchetype {
     /// Register a boulder/outcrop archetype with footprint rim seating and slope alignment.
     #[must_use]
     pub fn rock(key: impl Into<String>, spec: RockSpec) -> Self {
+        // A rock's own root runs a third of its height below `Y = 0`, so a
+        // seat sunk a little past the footprint's lowest rim hides its base.
         let r = spec.dimensions[0].min(spec.dimensions[2]) * 0.36;
-        let sink = spec.dimensions[1] * 0.14;
+        let sink = spec.dimensions[1] * 0.05;
         Self {
             key: key.into(),
             source: WorldPropSource::Rock(spec),
