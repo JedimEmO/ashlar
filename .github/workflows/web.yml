@@ -1,0 +1,123 @@
+name: Web
+
+# What the native CI job cannot see: what the web demo and the world scenes
+# ship and whether the demo still draws in a browser. The job builds the demo
+# as the site does, holds what it ships to tools/web-probe/budgets.ron, and
+# opens two scenes in headless Chrome on SwiftShader, Chrome's CPU renderer,
+# so it needs no GPU.
+#
+# This workflow sets no `RUSTFLAGS`. The target features in
+# .cargo/config.toml apply to x86-64 only, and an environment `RUSTFLAGS` would
+# replace them on the host and reach the wasm32 build as well.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to a pull request makes the older run's answer moot; on main
+# every run finishes.
+concurrency:
+  group: web-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # A hosted runner has four cores.
+  CARGO_BUILD_JOBS: 4
+
+jobs:
+  web:
+    name: Web demo budgets and smoke test
+    runs-on: ubuntu-latest
+    # A release build, a trunk build, a cold content step and the world
+    # scenes' cooks: about 40 minutes cold (inferred, not yet measured on a
+    # runner), less with the cache.
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Bevy and Manifold system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev pkg-config cmake
+
+      - uses: extractions/setup-just@v2
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: web
+          cache-on-failure: true
+          key: ${{ hashFiles('**/Cargo.toml', 'rust-toolchain.toml') }}
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+
+      - name: Install trunk
+        run: cargo binstall --no-confirm trunk
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: tools/web-probe/package-lock.json
+
+      - name: Install the probe's npm dependencies
+        run: npm ci
+        working-directory: tools/web-probe
+
+      - name: Build the content step, the budget checker and scene-stats
+        run: |
+          cargo build --release -p ashlar-web --features content --example content
+          cargo build --release -p ashlar-web-probe --bin budgets --bin scene-stats
+
+      # The build the site deploys, into target/web/dist, by the script
+      # `just site` runs too.
+      - name: Build the demo with trunk
+        id: trunk
+        env:
+          TRUNK_SKIP_VERSION_CHECK: "true"
+        run: examples/web/site/app.sh
+
+      # The world scenes the demo does not carry, cooked as the preview cooks
+      # them, for the budget check below. The list is `budget_world` in the
+      # justfile.
+      - name: Cook the world scenes
+        run: target/release/scene-stats target/budgets/showcase villa metropolis-large river-hamlet river-kingdom grove alpine > /dev/null
+
+      # Runs the content step cold into target/web/assets and times it, then
+      # holds the scenes, their maps, the gallery, the asset root and the
+      # module to their ceilings. A failure prints a table of everything over.
+      # The time is printed against its ceiling but not enforced: the ceiling
+      # was measured on a workstation, not on a runner's cores.
+      - name: Budgets
+        id: budgets
+        run: >
+          target/release/budgets check target/web/assets
+          --content target/release/examples/content --threads 4 --time-advisory
+          --showcase target/budgets/showcase/buildings
+          --wasm target/web/dist
+
+      # Runs after a budget failure too: the assets it serves are there, and a
+      # demo that no longer draws is the worse news.
+      - name: Smoke test in headless Chrome
+        if: ${{ !cancelled() && steps.trunk.outcome == 'success' && hashFiles('target/web/assets/formats.ron') != '' }}
+        run: |
+          node --test tools/web-probe/smoke.test.mjs
+          node tools/web-probe/smoke.mjs --dist target/web/dist --assets target/web/assets --chrome "$(command -v google-chrome)"
+
+      - name: Keep the smoke test's screenshots and logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-smoke
+          path: target/web-probe/smoke
+          if-no-files-found: ignore

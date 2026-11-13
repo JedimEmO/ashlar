@@ -21,6 +21,7 @@
 
 - [Architecture](guide/architecture.md)
 - [The Bevy adapter in depth](guide/bevy-adapter.md)
+- [Testing and CI](guide/testing.md)
 - [Decisions](adr/README.md)
   - [0001 Recipes and backends](adr/0001-recipe-domain-and-backends.md)
   - [0002 Attachment and collision](adr/0002-attachment-and-derived-collision.md)

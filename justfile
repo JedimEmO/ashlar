@@ -62,6 +62,7 @@ configs:
     cargo check -p ashlar-content --features bc --all-targets
     cargo check -p ashlar-web --features content --all-targets
     cargo check -p integration-game --all-targets
+    cargo check -p integration-content --features bc --all-targets
     cargo check -p ashlar-impostor --all-targets
     cargo check -p ashlar-impostor --features zstd --all-targets
     RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p ashlar
@@ -77,7 +78,7 @@ configs:
     RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p ashlar-impostor
 
 # What CI runs.
-ci: fmt-check lint test configs doc deny
+ci: fmt-check lint test webgl2 configs doc deny
 
 # GPU-only checks, outside `ci`: compare emitted WGSL against the CPU
 # interpreter for every primitive IR op, the shipped graphs with live
@@ -106,17 +107,67 @@ conformance *args:
 # Cases run serially for the adapter-initialization reason above. The framing
 # test needs no GPU and runs in normal CI.
 #
-# Then the WebGL2 checks: every pipeline the plugin builds, written as GLSL ES
-# 3.00 the way a browser's WebGL2 gets it, plain and with the strand wind
-# shaders, and the level counts the uniform carries in place of
-# `textureNumLevels`.
+# Then the WebGL2 checks of `just webgl2`, on this machine's adapter rather
+# than wgpu's noop device.
 [doc('GPU: render fixed studios offscreen and assert on the pixels.')]
 draw *args:
     cargo test -p ashlar-bevy --test draw -- --ignored --nocapture --test-threads 1 {{args}}
     cargo test -p ashlar-bevy --features shader --test draw -- --ignored --nocapture --test-threads 1 {{args}}
     cargo test -p ashlar-bevy --features strands --test draw -- --ignored --nocapture --test-threads 1 {{args}}
-    cargo test -p ashlar-bevy --test web_limits -- --ignored --nocapture --test-threads 1 {{args}}
-    cargo test -p ashlar-bevy --features strands --test web_limits -- --ignored --nocapture --test-threads 1 {{args}}
+    ASHLAR_WEB_LIMITS_ADAPTER=1 cargo test -p ashlar-bevy --test web_limits -- --include-ignored --nocapture --test-threads 1 {{args}}
+    ASHLAR_WEB_LIMITS_ADAPTER=1 cargo test -p ashlar-bevy --features strands --test web_limits -- --include-ignored --nocapture --test-threads 1 {{args}}
+
+# The WebGL2 checks: every pipeline the plugin builds, written through naga as
+# GLSL ES 3.00 the way a browser's WebGL2 gets it, plain and with the strand
+# wind shaders; the real bind group layouts against WebGL2's limits; and the
+# level counts the uniform carries in place of `textureNumLevels`. They open
+# Bevy's renderer on wgpu's noop device, which validates every layout, module
+# and pipeline and runs nothing, so they need no GPU and CI runs them.
+# `ASHLAR_WEB_LIMITS_ADAPTER=1` opens this machine's adapter instead, which is
+# what `just draw` does.
+[doc('Every ashlar pipeline written as WebGL2 GLSL, on a noop device: no GPU needed.')]
+webgl2 *args:
+    cargo test -p ashlar-bevy --test web_limits -- --include-ignored --test-threads 1 {{args}}
+    cargo test -p ashlar-bevy --features strands --test web_limits -- --include-ignored --test-threads 1 {{args}}
+
+# The scenes the web demo does not carry whose budgets `just budgets` also
+# holds: the villa and the world scenes. budgets.rs lists the same six.
+budget_world := "villa metropolis-large river-hamlet river-kingdom grove alpine"
+
+# Ceilings on what the web demo and the world scenes ship, from
+# tools/web-probe/budgets.ron: per scene and level the pieces, batches,
+# materials, meshes and triangles; the cooked file and the maps it binds; the
+# gallery's maps, everything the content step wrote, and its time. It runs the
+# content step cold into target/budgets/assets and `scene-stats` for the world
+# scenes into target/budgets/showcase, and fails with a table of what is over.
+# `just budgets --wasm target/web/dist` also holds the module trunk built;
+# `--all` prints every figure. Threads default to three.
+[doc('Run the web content step and the world scenes and hold them to tools/web-probe/budgets.ron.')]
+budgets *args: _budgets-measure
+    target/release/budgets check target/budgets/assets --showcase target/budgets/showcase/buildings --content target/release/examples/content {{args}}
+
+# Rewrite tools/web-probe/budgets.ron from a fresh run, when a change is meant
+# to cost more; the commit says why. A ceiling the run passed, or one more
+# than the margin (10 %, the time 100 %) above it, becomes the measurement
+# plus the margin, and the rest are kept. `--rebase` rewrites every ceiling.
+[doc('Rewrite tools/web-probe/budgets.ron from a fresh run plus a margin.')]
+budgets-propose *args: _budgets-measure
+    target/release/budgets propose target/budgets/assets --showcase target/budgets/showcase/buildings --content target/release/examples/content --write {{args}}
+
+_budgets-measure:
+    cargo build --release -p ashlar-web --features content --example content
+    cargo build --release -p ashlar-web-probe --bin budgets --bin scene-stats
+    target/release/scene-stats target/budgets/showcase {{budget_world}} > /dev/null
+
+# The built demo in headless Chrome on SwiftShader, no GPU needed: each scene
+# must load and keep drawing, and a "Quitting the application", a panic, a lost
+# context or a failed download fails it. Needs `npm install` in
+# tools/web-probe once, trunk's output in target/web/dist and the content
+# step's in target/web/assets (`just site` writes both).
+[doc('Headless Chrome on SwiftShader: the built demo must load and keep drawing.')]
+web-smoke *args:
+    node --test tools/web-probe/smoke.test.mjs
+    node tools/web-probe/smoke.mjs --dist target/web/dist --assets target/web/assets {{args}}
 
 # The content step: bake every showcase scene to assets/buildings/<scene>.ashlar
 # at every level of detail, and export the material library beside them under

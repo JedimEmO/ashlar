@@ -7,6 +7,12 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+# `bc` writes a block-compressed copy of the maps beside the raw one. Off by
+# default for the encoder's sake, as in `ashlar-content`.
+[features]
+default = []
+bc = ["ashlar-content/bc"]
+
 # A game copies this crate and the one beside it. This is the tool half: it
 # links the geometry kernel and the material graph engine, and runs on a
 # developer's machine or a build server, never in the game.

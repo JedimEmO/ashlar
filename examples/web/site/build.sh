@@ -30,15 +30,7 @@ rm -rf "$stage/assets"
 "$root/target/release/examples/content" "$stage/assets" --threads "$jobs" --no-cache
 
 step "app: the demo compiled to WebAssembly by trunk, into $stage/dist"
-# The cargo profile is `web-release`, which index.html names and
-# examples/web/.cargo/config.toml defines. `CARGO_BUILD_JOBS` reaches cargo
-# through the environment, and `BINARYEN_CORES` bounds wasm-opt, which would
-# otherwise take every core for several minutes.
-# Trunk reads NO_COLOR as a boolean and refuses the common `NO_COLOR=1`.
-if [ -n "${NO_COLOR:-}" ]; then
-    export NO_COLOR=true
-fi
-(cd examples/web && CFLAGS="" CXXFLAGS="" CARGO_BUILD_JOBS="$jobs" BINARYEN_CORES="$jobs" trunk build --release)
+CARGO_BUILD_JOBS="$jobs" "$root/examples/web/site/app.sh"
 
 rm -rf "$site"
 mkdir -p "$site"

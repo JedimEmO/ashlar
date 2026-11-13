@@ -97,6 +97,10 @@ image.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+# wgpu's noop backend, the version Bevy uses, so `tests/web_limits.rs` opens a
+# device that validates every layout, shader and pipeline and runs none: the
+# WebGL2 checks then need no GPU.
+wgpu = { version = "29.0.4", default-features = false, features = ["noop"] }
 # Named once, in the test that says the two crates above it share its values.
 ashlar-surface.workspace = true
 # The tests decode a real PNG through Bevy's own image loader to see the colour

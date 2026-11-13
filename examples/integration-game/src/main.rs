@@ -6,25 +6,70 @@
 //! cargo run --release -p integration-game
 //! ```
 //!
-//! `--screenshot <path>` captures one frame and exits.
-use std::path::PathBuf;
+//! `--screenshot <path>` captures one frame and exits. `--handheld` draws
+//! with `SurfaceQuality::HANDHELD`, the surface shader a phone can afford:
+//! no stochastic lattice and no parallax, so a wall is three texture reads.
+//! The content step gives the adobe the lattice and the roof tiles parallax,
+//! so the walls and the roofs are where the difference shows, and from this
+//! camera it is slight. The log names the quality the app started with.
+//!
+//! The village is one building. A streamed world of many is `AshlarWorld`,
+//! and which files it keeps loaded between chunks is its
+//! `WorldAssetRetention`; `docs/guide/worlds.md` covers both.
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
-use ashlar_bevy::prelude::{
-    AshlarAtmosphere, AshlarBuilding, AshlarBuildingSpawned, AshlarCollider, AshlarFailed,
-    AshlarPlugin, AshlarSkyMaterial, AshlarSpaces, AtmosphereCamera, AtmosphereKeyLight,
-    atmosphere_distance_fog, sky_dome_bundle, sky_environment_light_from,
+use ashlar_bevy::{
+    anti_tiling::SurfaceQuality,
+    prelude::{
+        AshlarAtmosphere, AshlarBuilding, AshlarBuildingSpawned, AshlarColliders, AshlarFailed,
+        AshlarPlugin, AshlarSkyMaterial, AshlarSpaces, AtmosphereCamera, AtmosphereKeyLight,
+        atmosphere_distance_fog, sky_dome_bundle, sky_environment_light_from,
+    },
 };
 use bevy::{
     anti_alias::fxaa::Fxaa,
     core_pipeline::tonemapping::Tonemapping,
+    image::{CompressedImageFormatSupport, CompressedImageFormats},
     light::CascadeShadowConfigBuilder,
     pbr::ScreenSpaceAmbientOcclusion,
     prelude::*,
-    render::view::screenshot::{Screenshot, ScreenshotCaptured, save_to_disk},
+    render::{
+        Render, RenderApp, RenderSystems,
+        render_resource::PipelineCache,
+        view::screenshot::{Screenshot, ScreenshotCaptured, save_to_disk},
+    },
 };
 
 /// The game's asset root, where the content step writes.
 const ASSETS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets");
+
+/// The maps as baked, which every adapter samples.
+const RAW_MAPS: &str = "materials/library.materials.ron";
+
+/// The block-compressed copy, a quarter of the memory where the adapter
+/// samples BC; `integration-content --features bc` writes it.
+const BC_MAPS: &str = "materials-bc/library.materials.ron";
+
+/// Whether the block-compressed copy can be loaded. Natively the file is
+/// there or not, and asking first keeps the asset server from logging a
+/// missing file; on the web a request is the only way to know, so the copy is
+/// tried and `fall_back_to_raw_maps` catches the failure.
+fn bc_maps_present() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Path::new(ASSETS).join(BC_MAPS).exists()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        true
+    }
+}
 
 #[derive(Resource)]
 struct Capture(Option<PathBuf>);
@@ -35,7 +80,16 @@ fn setup(
     mut meshes: ResMut<Assets<Mesh>>,
     mut sky_materials: ResMut<Assets<AshlarSkyMaterial>>,
     mut images: ResMut<Assets<Image>>,
+    support: Option<Res<CompressedImageFormatSupport>>,
+    quality: Res<SurfaceQuality>,
 ) {
+    let block_compressed = bc_maps_present()
+        && support.is_some_and(|support| support.0.contains(CompressedImageFormats::BC));
+    info!(
+        "maps: {}; surface quality: {:?}",
+        if block_compressed { BC_MAPS } else { RAW_MAPS },
+        *quality
+    );
     let atmosphere = AshlarAtmosphere::day();
     commands.insert_resource(atmosphere);
     commands.spawn(sky_dome_bundle(
@@ -48,7 +102,7 @@ fn setup(
     commands.spawn((
         AshlarBuilding {
             building: server.load("buildings/village.ashlar"),
-            materials: server.load("materials/library.materials.ron"),
+            materials: server.load(if block_compressed { BC_MAPS } else { RAW_MAPS }),
         },
         Transform::default(),
     ));
@@ -89,17 +143,36 @@ fn setup(
 /// rooms to AI and audio. Here, it says what it got.
 fn report(
     mut spawned: MessageReader<AshlarBuildingSpawned>,
-    spaces: Query<&AshlarSpaces>,
-    colliders: Query<&AshlarCollider>,
+    buildings: Query<(&AshlarSpaces, &AshlarColliders)>,
 ) {
     for event in spawned.read() {
-        if let Ok(spaces) = spaces.get(event.entity) {
+        if let Ok((spaces, colliders)) = buildings.get(event.entity) {
             info!(
                 "spawned: {} rooms, {} portals, {} collision proxies",
                 spaces.rooms.len(),
                 spaces.portals.len(),
-                colliders.iter().count()
+                colliders.parts.len() + colliders.root.len()
             );
+        }
+    }
+}
+
+/// Load the raw maps when the block-compressed copy the adapter allows is not
+/// there, and let the plugin try the building again on them.
+fn fall_back_to_raw_maps(
+    mut commands: Commands,
+    server: Res<AssetServer>,
+    mut buildings: Query<(Entity, &mut AshlarBuilding)>,
+) {
+    for (entity, mut building) in &mut buildings {
+        let block_compressed = building
+            .materials
+            .path()
+            .is_some_and(|path| path.path() == Path::new(BC_MAPS));
+        if block_compressed && server.load_state(&building.materials).is_failed() {
+            info!("no block-compressed copy of the maps; loading {RAW_MAPS}");
+            building.materials = server.load(RAW_MAPS);
+            commands.entity(entity).remove::<AshlarFailed>();
         }
     }
 }
@@ -114,20 +187,40 @@ fn fail(failed: Query<&AshlarFailed>, mut exit: MessageWriter<AppExit>) {
     }
 }
 
+/// Whether the render world had no pipeline left to compile on its last
+/// frame. A piece whose pipeline is still compiling is not drawn, and a debug
+/// build compiles the surface shader for seconds.
+#[derive(Resource, Clone, Default)]
+struct PipelinesReady(Arc<AtomicBool>);
+
+fn note_pipelines(cache: Res<PipelineCache>, ready: Res<PipelinesReady>) {
+    ready.0.store(
+        cache.waiting_pipelines().next().is_none(),
+        Ordering::Relaxed,
+    );
+}
+
+/// Frames the village has to be spawned with every pipeline compiled before
+/// the capture: a map uploaded on one frame draws on the next, and shadows
+/// and exposure take a few.
+const SETTLE: u32 = 30;
+
 fn capture(
     mut commands: Commands,
     path: Res<Capture>,
+    ready: Res<PipelinesReady>,
     spawned: Query<(), With<ashlar_bevy::prelude::AshlarSpawned>>,
-    mut frames: Local<u32>,
+    mut settled: Local<u32>,
 ) {
     let Some(path) = path.0.clone() else {
         return;
     };
-    if spawned.is_empty() {
+    if spawned.is_empty() || !ready.0.load(Ordering::Relaxed) {
+        *settled = 0;
         return;
     }
-    *frames += 1;
-    if *frames == 90 {
+    *settled += 1;
+    if *settled == SETTLE {
         commands
             .spawn(Screenshot::primary_window())
             .observe(save_to_disk(path))
@@ -142,12 +235,20 @@ fn capture(
 fn main() {
     let mut arguments = std::env::args().skip(1);
     let mut screenshot = None;
+    let mut quality = SurfaceQuality::FULL;
     while let Some(argument) = arguments.next() {
-        if argument == "--screenshot" {
-            screenshot = arguments.next().map(PathBuf::from);
+        match argument.as_str() {
+            "--screenshot" => screenshot = arguments.next().map(PathBuf::from),
+            "--handheld" => quality = SurfaceQuality::HANDHELD,
+            _ => {}
         }
     }
-    App::new()
+    let ready = PipelinesReady::default();
+    let mut app = App::new();
+    app
+        // Before the plugin, so the surface shader is compiled this way from
+        // the first frame; changing it later recompiles every surface pipeline.
+        .insert_resource(quality)
         .add_plugins((
             DefaultPlugins.set(AssetPlugin {
                 file_path: ASSETS.to_owned(),
@@ -156,7 +257,14 @@ fn main() {
             AshlarPlugin::default(),
         ))
         .insert_resource(Capture(screenshot))
+        .insert_resource(ready.clone())
         .add_systems(Startup, setup)
-        .add_systems(Update, (report, fail, capture))
-        .run();
+        .add_systems(
+            Update,
+            ((fall_back_to_raw_maps, fail).chain(), report, capture),
+        );
+    app.sub_app_mut(RenderApp)
+        .insert_resource(ready)
+        .add_systems(Render, note_pipelines.in_set(RenderSystems::Cleanup));
+    app.run();
 }

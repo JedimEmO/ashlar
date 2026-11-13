@@ -31,6 +31,9 @@ ron.workspace = true
 serde.workspace = true
 # The web demo's own feature set; `scene-frames` runs the demo's app.
 bevy.workspace = true
+# `budgets` reads the demo's gzipped cooked files and gzips the module it
+# measures: the demo's own decoder, so no new crate in the tree.
+flate2 = { version = "1.1.10", default-features = false, features = ["rust_backend"] }
 
 [[bin]]
 name = "scene-stats"
@@ -47,6 +50,10 @@ path = "src/bin/world-frames.rs"
 [[bin]]
 name = "bake-cost"
 path = "src/bin/bake-cost.rs"
+
+[[bin]]
+name = "budgets"
+path = "src/bin/budgets.rs"
 
 [lints]
 workspace = true

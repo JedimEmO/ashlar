@@ -2,29 +2,46 @@
 //! materials from the default library, and bake both into the game's assets.
 //!
 //! ```text
-//! cargo run --release -p integration-content
+//! cargo run --release -p integration-content                 # maps as baked
+//! cargo run --release -p integration-content --features bc   # and a BC copy
 //! cargo run --release -p integration-game
 //! ```
 //!
 //! Everything here is the game's own. The kit is two parts, a cottage and a
 //! lamp post; the village places them and gives each cottage its own adobe
-//! colour, which the content step resolves into a material of its own.
+//! colour, which the content step resolves into a material of its own. Two
+//! library materials get the game's own tuning: the adobe reads its maps
+//! through the anti-tiling lattice, and the roof tiles have parallax relief.
+//! A phone's `SurfaceQuality::HANDHELD` turns both off.
+//!
+//! The maps go to `materials/` as baked, which every device samples. Built
+//! with `--features bc`, the step also writes `materials-bc/`: BC7, BC5 and
+//! BC6H, a quarter of the memory on a desktop GPU, and nothing a phone can
+//! sample. The game loads the second where the adapter has BC and the first
+//! everywhere else, or when the second is not there.
 use std::f64::consts::PI;
 
 use anyhow::Result;
 use ashlar::{
-    Binding, Building, Collision, Element, Geometry, Instance, LodPolicy, ParamValue, Part, Pose,
-    Room, glam::DQuat,
+    AntiTiling, Binding, Building, Collision, CookedBuilding, Element, Geometry, Instance,
+    LodPolicy, ParamValue, Part, Pose, Room, glam::DQuat,
 };
-use ashlar_content::Content;
+use ashlar_content::{Content, MaterialOutput, TextureEncoding, flatten_overrides};
 use ashlar_material::stdlib;
 
 /// Where the game reads its assets, relative to this crate.
 const ASSETS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../integration-game/assets");
 
 /// A cottage: adobe walls with a door and two windows cut through them, a
-/// floor, a pitched roof of clay tiles, and glass. The door's cutter is a
-/// portal, so a game knows where the way in is.
+/// chimney, sills, a floor, a pitched roof of clay tiles, and glass. The
+/// door's cutter is a portal, so a game knows where the way in is.
+///
+/// The part is collated: each placement cooks to one piece per material slot,
+/// cut and side instead of one per element. The chimney joins the walls'
+/// piece and its cap joins the sills', while the glass, which is standalone,
+/// stays a piece of its own so a game can still find and swap it. A kit part
+/// placed hundreds of times is where that pays, because past a few thousand
+/// pieces in view it is the pieces that cost the frame.
 fn cottage() -> Result<Part> {
     let walls = Geometry::cuboid([6.0, 3.0, 5.0])
         .subtract(
@@ -59,6 +76,25 @@ fn cottage() -> Result<Part> {
             .interior(),
         )
         .element(Element::new("roof", roof, "roof").collision(Collision::Hull))
+        // Up through one slope of the roof, to about a metre above it.
+        .element(Element::new(
+            "chimney",
+            Geometry::cuboid([0.6, 2.0, 0.6]).placed(Pose::at([4.5, 3.0, 3.0])),
+            "wall",
+        ))
+        .element(Element::new(
+            "chimney-cap",
+            Geometry::cuboid([0.8, 0.12, 0.8]).placed(Pose::at([4.4, 5.0, 2.9])),
+            "trim",
+        ))
+        .element(Element::new(
+            "sills",
+            Geometry::union_all([
+                Geometry::cuboid([1.4, 0.1, 0.3]).placed(Pose::at([0.7, 1.0, -0.2])),
+                Geometry::cuboid([1.4, 0.1, 0.3]).placed(Pose::at([3.9, 1.0, -0.2])),
+            ]),
+            "trim",
+        ))
         .element(
             Element::new(
                 "glass",
@@ -70,10 +106,11 @@ fn cottage() -> Result<Part> {
             )
             .standalone(),
         )
+        .collated()
         .build()?)
 }
 
-/// A lamp post with a lit head.
+/// A lamp post with a lit head, collated like the cottage.
 fn lamp() -> Result<Part> {
     Ok(Part::builder("village:lamp")
         .element(
@@ -85,6 +122,7 @@ fn lamp() -> Result<Part> {
             Geometry::cylinder(0.22, 0.12, 16).placed(Pose::at([0.0, 3.2, 0.0])),
             "light",
         ))
+        .collated()
         .build()?)
 }
 
@@ -100,10 +138,13 @@ fn village() -> Result<Building> {
         .material("glass", "library:glass")
         .material("light", "library:emissive-strip")
         .instance(Instance::new("lamp", "village:lamp").placed(Pose::at([0.0, 0.0, 0.0])));
+    // Earth colours in linear albedo, around the library's own 0.38, 0.26,
+    // 0.15: a sunlit wall reads several times brighter than its albedo, so
+    // three pale colours all come out a similar off-white.
     for (index, (x, z, turn, colour)) in [
-        (-10.0, 2.0, 0.4, [0.62, 0.52, 0.40]),
-        (4.0, 4.0, -0.3, [0.55, 0.58, 0.60]),
-        (-3.0, -10.0, PI, [0.66, 0.60, 0.48]),
+        (-10.0, 2.0, 0.4, [0.46, 0.30, 0.17]),
+        (4.0, 4.0, -0.3, [0.30, 0.27, 0.24]),
+        (-3.0, -10.0, PI, [0.52, 0.40, 0.24]),
     ]
     .into_iter()
     .enumerate()
@@ -149,19 +190,57 @@ fn main() -> Result<()> {
     definitions
         .materials
         .retain(|key, _| used.contains(&key.as_str()));
+    // The game's tuning. Earth plaster has no structure at the scale of a
+    // repeat, which is what the lattice suits; tile courses would break where
+    // its cells meet, so the roof gets relief instead.
+    if let Some(adobe) = definitions.materials.get_mut("library:adobe") {
+        adobe.anti_tiling = Some(AntiTiling::default());
+    }
+    if let Some(tiles) = definitions.materials.get_mut("library:clay-roof-tiles") {
+        tiles.parallax_depth = 0.024;
+    }
 
+    // `ship` does the three steps below in one call for a single copy of the
+    // maps. Two copies are baked once and written twice, so the steps are
+    // spelled out: resolve each instance's overrides into materials of their
+    // own, bake and write the maps in every copy, then cook the buildings.
     let content = Content::new(ASSETS).resolution(Some(512));
-    let shipped = content.ship(
-        &graphs,
-        &definitions,
-        "materials",
-        &[("buildings/village.ashlar".to_owned(), village()?)],
+    let (buildings, definitions) = flatten_overrides(&[village()?], &definitions)?;
+    let mut outputs = vec![MaterialOutput {
+        directory: "materials",
+        encoding: TextureEncoding::Raw,
+    }];
+    if cfg!(feature = "bc") {
+        outputs.push(MaterialOutput {
+            directory: "materials-bc",
+            encoding: TextureEncoding::BlockCompressed,
+        });
+    } else {
+        // A copy left by an earlier run with `bc` would be loaded in place of
+        // the maps this run wrote.
+        let stale = std::path::Path::new(ASSETS).join("materials-bc");
+        if stale.exists() {
+            std::fs::remove_dir_all(&stale)?;
+        }
+    }
+    let materials = content.write_materials_as(&graphs, &definitions, &outputs)?;
+    let paths = ["buildings/village.ashlar".to_owned()];
+    let written = content.write_buildings(
+        &paths.into_iter().zip(buildings).collect::<Vec<_>>(),
         &LodPolicy::ladder(),
     )?;
+    let directories: Vec<&str> = outputs.iter().map(|output| output.directory).collect();
+    let cooked = CookedBuilding::read(&std::fs::read(
+        std::path::Path::new(ASSETS).join(&written[0].0),
+    )?)?;
+    let pieces: Vec<usize> = (0..cooked.levels.len())
+        .map(|level| cooked.pieces(level).count())
+        .collect();
     println!(
-        "{} material sets; village triangles by level {:?}",
-        shipped.materials.sets.len(),
-        shipped.buildings[0].1.triangles
+        "{} material sets into {}; village pieces by level {pieces:?}, triangles {:?}",
+        materials[0].sets.len(),
+        directories.join(" and "),
+        written[0].1.triangles
     );
     Ok(())
 }

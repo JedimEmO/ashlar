@@ -94,6 +94,34 @@ Some artefacts look like demo bugs and are not.
   with ANGLE on OpenGL or on Vulkan, and Bevy panics with "Unable to find a GPU".
   A `--webgpu` build cannot be measured headless on this machine.
 
+## Budgets and the smoke test
+
+Two tools here guard the web demo rather than measure it,
+and CI runs both in the `Web` workflow; `docs/guide/testing.md` covers them in full.
+
+`budgets` holds what the demo's content step wrote to the ceilings in `budgets.ron`:
+per scene and level of detail the pieces, batches, materials, meshes and triangles,
+the cooked file raw and gzipped, and the maps each scene's pieces bind in both copies;
+the gallery's maps and the whole asset root.
+With `--showcase` it reads the world scenes `scene-stats` cooked as well,
+with `--content` it runs the content step first and holds its time too,
+and with `--wasm` the module trunk built.
+`just budgets` runs it over a fresh content step and fresh world scenes,
+and `just budgets-propose` rewrites the file from them.
+
+```sh
+CARGO_BUILD_JOBS=3 taskset -c 9-11 just budgets --threads 3
+```
+
+`smoke.mjs` opens the built demo in headless Chrome on SwiftShader and fails a scene that quits,
+panics, loses its context, fails a download, never fetches its scene, stops drawing or shows one flat colour.
+`node --test smoke.test.mjs` checks its verdicts against recorded consoles in `fixtures/`,
+its PNG reading and its server, without a browser.
+
+```sh
+node tools/web-probe/smoke.mjs --dist target/web/dist --assets target/web/assets
+```
+
 ## Native numbers
 
 Three binaries count and time the same scenes without a browser,

@@ -863,7 +863,10 @@ fn run() -> Result<()> {
     )
     .add_plugins((
         ScheduleRunnerPlugin::run_loop(Duration::ZERO),
-        AshlarPlugin::default(),
+        AshlarPlugin {
+            stand_in_shadows: Some(7),
+            ..AshlarPlugin::default()
+        },
         RenderDiagnosticsPlugin,
     ))
     .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(
@@ -1016,6 +1019,7 @@ fn spawn_scene(
             shadow_maps_enabled: true,
             ..default()
         },
+        bevy::camera::visibility::RenderLayers::from_layers(&[0, 7]),
         CascadeShadowConfigBuilder {
             num_cascades: 3,
             maximum_distance: 300.0,

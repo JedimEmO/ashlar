@@ -19,20 +19,22 @@
 //! and [`view_textures`].
 //!
 //! [`the_real_layouts_fit_a_webgl2_device`] is what keeps those tables honest.
-//! It needs a GPU, so it is `#[ignore]`d and runs with the draw tests. It opens
-//! Bevy's renderer the way `WGPU_SETTINGS_PRIO=webgl2` does, on wgpu's own
-//! `downlevel_webgl2_defaults`, takes the real bind group layouts of each
-//! material and of each camera in [`cameras`], checks the tables against them,
-//! and then asks wgpu for the pipeline layout itself, which is the call a
-//! browser refuses.
+//! It opens Bevy's renderer the way `WGPU_SETTINGS_PRIO=webgl2` does, on
+//! wgpu's own `downlevel_webgl2_defaults`, takes the real bind group layouts of
+//! each material and of each camera in [`cameras`], checks the tables against
+//! them, and then asks wgpu for the pipeline layout itself, which is the call a
+//! browser refuses. The device is wgpu's noop backend, which validates every
+//! layout, shader module and pipeline as a real device would and executes
+//! nothing, so the test needs no GPU; `ASHLAR_WEB_LIMITS_ADAPTER=1` opens this
+//! machine's adapter instead, which is what `just draw` does.
 //!
 //! A shader within the budget can still be one a browser cannot compile.
 //! WebGL2 runs GLSL ES 3.00, which naga writes from WGSL and which has no
 //! level count for a texture and no `textureLoad` of a depth texture, among
 //! other things. [`every_ashlar_pipeline_compiles_to_webgl2_glsl`] writes each
 //! of ashlar's shaders through that backend, composed as the web build
-//! composes it. It needs a GPU too, for the shader defs:
-//! `cargo test -p ashlar-bevy --test web_limits -- --ignored --test-threads 1`.
+//! composes it, on the same device. `just webgl2` runs the file with and
+//! without the strand wind shaders.
 #![allow(
     clippy::unwrap_used,
     reason = "fixtures built in the test, where a failure is the test failing"
@@ -288,6 +290,54 @@ fn webgl2_app() -> App {
     webgl2_app_with(AntiTilingPlugin)
 }
 
+/// The renderer at WebGL2's limits: on a real adapter when
+/// `ASHLAR_WEB_LIMITS_ADAPTER` is set, else on wgpu's noop backend, which
+/// validates every layout, shader module and pipeline as a device would and
+/// executes nothing, so the tests need no GPU.
+fn webgl2_render_creation() -> bevy::render::settings::RenderCreation {
+    use bevy::render::{
+        renderer::{RenderAdapter, RenderAdapterInfo, RenderInstance, RenderQueue, WgpuWrapper},
+        settings::RenderResources,
+    };
+    use std::sync::Arc;
+
+    if std::env::var_os("ASHLAR_WEB_LIMITS_ADAPTER").is_some() {
+        return WgpuSettings {
+            priority: WgpuSettingsPriority::WebGL2,
+            limits: WgpuLimits::downlevel_webgl2_defaults(),
+            ..default()
+        }
+        .into();
+    }
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::NOOP,
+        backend_options: wgpu::BackendOptions {
+            noop: wgpu::NoopBackendOptions { enable: true },
+            ..default()
+        },
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    });
+    let adapter =
+        bevy::tasks::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            .expect("wgpu's noop backend offers an adapter");
+    let (device, queue) = bevy::tasks::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        // What Bevy asks for under `WgpuSettingsPriority::WebGL2`: no
+        // optional features, and WebGL2's limits.
+        required_features: wgpu::Features::empty(),
+        required_limits: WgpuLimits::downlevel_webgl2_defaults(),
+        ..default()
+    }))
+    .expect("the noop adapter takes WebGL2's limits");
+    let info = adapter.get_info();
+    bevy::render::settings::RenderCreation::Manual(RenderResources(
+        RenderDevice::from(device),
+        RenderQueue(Arc::new(WgpuWrapper::new(queue))),
+        RenderAdapterInfo(WgpuWrapper::new(info)),
+        RenderAdapter(Arc::new(WgpuWrapper::new(adapter))),
+        RenderInstance(Arc::new(WgpuWrapper::new(instance))),
+    ))
+}
+
 /// [`webgl2_app`] with `ashlar` as the plugin that brings ashlar's shaders.
 fn webgl2_app_with(ashlar: impl Plugin) -> App {
     let mut app = App::new();
@@ -302,12 +352,7 @@ fn webgl2_app_with(ashlar: impl Plugin) -> App {
         .add_plugins(
             DefaultPlugins
                 .set(RenderPlugin {
-                    render_creation: WgpuSettings {
-                        priority: WgpuSettingsPriority::WebGL2,
-                        limits: WgpuLimits::downlevel_webgl2_defaults(),
-                        ..default()
-                    }
-                    .into(),
+                    render_creation: webgl2_render_creation(),
                     synchronous_pipeline_compilation: true,
                     ..default()
                 })
@@ -334,7 +379,6 @@ fn webgl2_app_with(ashlar: impl Plugin) -> App {
 }
 
 #[test]
-#[ignore = "needs a GPU: `just draw`"]
 fn the_real_layouts_fit_a_webgl2_device() {
     let mut app = webgl2_app();
     let (device, views) = {
@@ -796,10 +840,9 @@ struct Composed {
 /// Bevy's cache, composes both of its stages again with the defs the `wasm32`
 /// build adds, and writes each through naga's WebGL2 backend.
 ///
-/// It needs a GPU because the shader defs are the pipeline specialisers', and
-/// those want a device.
+/// It needs a device because the shader defs are the pipeline specialisers',
+/// and the noop device is enough for them.
 #[test]
-#[ignore = "needs a GPU: `cargo test -p ashlar-bevy --test web_limits -- --ignored --test-threads 1`"]
 #[expect(
     clippy::too_many_lines,
     reason = "one scene, one pass over its pipelines and the checks on what it covered"
@@ -1087,7 +1130,6 @@ fn mipped(levels: u32) -> Image {
 /// image on the device has: four for a base colour of five levels, two for a
 /// height map of three, and zero for a map that is not bound.
 #[test]
-#[ignore = "needs a GPU: `just draw`"]
 fn the_uniform_carries_the_last_mip_level_of_the_bound_maps() {
     use ashlar_bevy::anti_tiling::AntiTilingUniform;
     use bevy::render::{
