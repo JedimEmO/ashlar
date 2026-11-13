@@ -23,8 +23,12 @@ ashlar-material.workspace = true
 ashlar-manifold.workspace = true
 ashlar-showcase.workspace = true
 ashlar-web = { path = "../../examples/web" }
+# `world-frames` cooks the river kingdom's generated world.
+ashlar-world.workspace = true
 anyhow.workspace = true
 ron.workspace = true
+# `world-frames` keeps what it cooked in a RON record beside it.
+serde.workspace = true
 # The web demo's own feature set; `scene-frames` runs the demo's app.
 bevy.workspace = true
 
@@ -35,6 +39,10 @@ path = "src/bin/scene-stats.rs"
 [[bin]]
 name = "scene-frames"
 path = "src/bin/scene-frames.rs"
+
+[[bin]]
+name = "world-frames"
+path = "src/bin/world-frames.rs"
 
 [[bin]]
 name = "bake-cost"

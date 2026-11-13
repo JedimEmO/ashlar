@@ -21,7 +21,9 @@ CARGO_BUILD_JOBS=6 BINARYEN_CORES=6 taskset -c 0-5 tools/web-probe/build.sh name
 
 `build.sh <name>` builds the demo into `target/web-probe/www/<name>`.
 The first build also runs the demo's content step into `target/web-probe/assets`,
-timed, and every build links that as its `assets`.
+timed and cold (`--no-cache`), and every build links that as its `assets`.
+A root without `formats.ron` was written before the maps came in a raw and a block-compressed copy,
+so the step runs again over it.
 `content.txt` beside it holds the step's time and bytes,
 and `sizes.txt` in each build holds the module's raw and gzipped sizes.
 
@@ -32,14 +34,6 @@ and `sizes.txt` in each build holds the module's raw and gzipped sizes.
 | `--webgpu` | adds `bevy/webgpu`, which replaces WebGL2 with WebGPU in that build |
 | `--patch FILE` | builds from a copy of the tree under `target/web-probe/tree/<name>` with `FILE` applied |
 | `--content` | runs the content step again |
-
-`patches/webgl2-texture-levels.patch` is the one patch here.
-The surface shader calls `textureNumLevels`, which WebGL2's GLSL cannot express,
-so on the tree as it stands every scene's first anti-tiled material fails to compile in a browser
-and Bevy quits.
-The patch reads a constant sixteen levels instead, which samples the same last mip
-with the same number of fetches, so a build with it measures what the shader would cost once fixed.
-It goes the day the shader stops asking for the level count.
 
 ## Measuring a page
 
@@ -102,7 +96,8 @@ Some artefacts look like demo bugs and are not.
 
 ## Native numbers
 
-Three binaries count and time the same scenes without a browser.
+Three binaries count and time the same scenes without a browser,
+and a fourth times the scenes the web demo does not carry.
 `native.sh` runs the first two over the baseline's scenes.
 
 ```sh
@@ -128,6 +123,8 @@ the frame time, the entities and pieces spawned and streamed out, what this view
 the distinct meshes and materials it draws, the texture memory,
 and Bevy's per-pass render diagnostics, which include the GPU's own triangle count for each pass.
 It only knows the web demo's twelve scenes, because those are the ones with a cooked file and exported maps.
+`--maps raw` or `--maps bc` loads that copy of the maps and never the other,
+so the two can be measured on one root; `auto`, the default, is what the demo picks for the adapter.
 Natively the demo draws with the full rig (three cascades, SSAO, FXAA, a fill light),
 so its numbers are not the browser's.
 
@@ -138,4 +135,76 @@ It recompiles Bevy and costs about a tenth of the frame, so it is off by default
 `bake-cost` bakes a handful of library graphs on the CPU and on the GPU,
 and compiles the GPU's kernels on their own with each arithmetic,
 so a GPU bake's time splits into compiling and running.
-Set `__GL_SHADER_DISK_CACHE=0` on NVIDIA, or the driver's own cache hides the compile.
+The GPU bake runs twice on one baker: the baker keeps the pipelines it compiled,
+so the second compiles nothing and is the run alone.
+The compile columns plan the kernels as a GPU bake does (`bake::device_plan`),
+with float and colour parameters read from the uniform block rather than folded into the text.
+Set `__GL_SHADER_DISK_CACHE=0` on NVIDIA, or the driver's own cache hides the cold compile.
+
+## World scenes
+
+`scene-frames` only knows the web demo's twelve scenes.
+The world scenes (`grove`, `alpine`, `canyon`, `timberline`, `river-hamlet`, `river-kingdom`),
+the `villa` and `metropolis-large` have no cooked file and no exported maps in the demo,
+so `world-frames` cooks them itself and runs them the way a game would.
+
+```sh
+CARGO_BUILD_JOBS=6 taskset -c 0-5 cargo build --release -p ashlar-web-probe --bin world-frames
+taskset -c 0-5 target/release/world-frames --scene river-kingdom --label before
+CPUS=0-5 tools/web-probe/world.sh before
+python3 -I tools/web-probe/world-table.py target/web-probe/native/world-frames.jsonl before
+```
+
+The first run of a scene cooks it under `target/web-probe/world/<scene>/`:
+structures with the standard level ladder, every distinct prop with all its levels,
+the river kingdom as a streamed world, and only the materials those files bind.
+Bakes are cached under `target/web-probe/world/cache`, and later runs reuse the cooked scene;
+pass `--recook` after changing the scene or the cook.
+
+The run spawns what was cooked through `AshlarPlugin`,
+each prop as its own `AshlarBuilding` and the kingdom as an `AshlarWorld` streamed around the camera,
+and renders offscreen with one shadowed sun, the sky dome and the atmosphere's fog.
+It does not grow strands; a game draws grass from baked strand sets on its own.
+
+The camera walks a fixed path, and each segment is one JSON line:
+
+| Segment | Camera |
+| --- | --- |
+| `near`, `mid`, `far` | held 15, 70 and 280 m from a point 1.5 m above the ground at the scene's middle |
+| `across` | 4 m above the ground, 60 % of the way to the edge, looking across the middle (not in the default path) |
+| `fly` | 25 m up, from 320 m beyond the scene on one side to as far on the other, without waiting for anything |
+
+A held segment waits until nothing is loading, spawning or compiling
+and every terrain's splat layers are assembled,
+saves a picture to `--shots`, and then times `--frames` frames.
+A terrain whose layers stay unassembled once everything else has arrived fails the run,
+because it draws white and its timings would describe a scene nobody sees.
+The fly-through crosses every level boundary and, in the kingdom, every chunk's streaming distance,
+so what streams in is timed on the frame it lands.
+
+The kingdom streams, and it unloads a chunk 155 m from its square.
+Its `far` view stands 280 m out, so it measures the sky dome and nothing else;
+what the far views say about trees on mass cards comes from the dioramas.
+
+Each line has the frame time, split into the main world and the render world,
+the GPU time summed over the passes Bevy's `RenderDiagnosticsPlugin` times,
+the entities and the pieces drawn per level, the GPU's triangle count,
+the chunks and assets spawned, the segment's max frame, and the worst hitch.
+A hitch window opens on a frame that spawns a chunk or an asset,
+or on which a file the world holds finishes loading,
+and closes on the second frame after nothing is arriving any more:
+no asset or held file loading or landing, no new image, no pipeline compiling, no splat layer waiting.
+What an arrival starts can land many frames later, so the frame after it is not enough.
+For a fly, quote the max frame; the hitch says how much of it streaming explains.
+Bevy 0.19 does not time its shadow passes, so the GPU sum leaves them out.
+`--frames-log` writes every frame as a tab-separated line, the settling before each held view included,
+which is what finds a hitch and what loading cost;
+`trace-split.py <trace> <frames> <match>` then lists the systems behind it in a traced build.
+
+`--only-terrain` spawns the terrain alone, for timing the terrain shader;
+`world.sh` runs it at 2560 by 1440 from the near, across and far views.
+`--still` stops the wind, `--chunks-per-frame` changes the streaming budget,
+and `--retention nothing|props|everything` sets which files the kingdom keeps loaded beyond its chunks.
+
+Terrain GPU time moves by up to 0.08 ms between runs of the same build on a shared GPU,
+so take three runs before and three after a shader change, and read a difference smaller than that as none.

@@ -3,7 +3,7 @@
 //!
 //! `scene-frames --scene NAME [--night|--day] [--quality full|handheld]
 //!  [--lod N|bands] [--walk] [--interior] [--storey N] [--frames N]
-//!  [--assets DIR] [--out FILE]`
+//!  [--maps auto|raw|bc] [--assets DIR] [--out FILE]`
 //!
 //! This is `ashlar_web::app` with `--screenshot` set, which renders offscreen
 //! at 1280 by 800 with no window, no UI and no pipelined rendering, advances
@@ -25,7 +25,7 @@ use std::{
 };
 
 use ashlar_bevy::{anti_tiling::AntiTilingMaterial, prelude::AshlarPiece};
-use ashlar_web::{LodView, Options, Quality};
+use ashlar_web::{LodView, Maps, Options, Quality};
 use bevy::{
     diagnostic::DiagnosticsStore, ecs::entity_disabling::Disabled, prelude::*,
     render::diagnostic::RenderDiagnosticsPlugin,
@@ -100,6 +100,14 @@ fn parse() -> Result<(Options, usize, PathBuf, String), String> {
                 };
             }
             "--frames" => frames = value()?.parse().map_err(|_| "--frames wants a number")?,
+            "--maps" => {
+                options.maps = match value()?.as_str() {
+                    "auto" => Maps::Auto,
+                    "raw" => Maps::Raw,
+                    "bc" => Maps::BlockCompressed,
+                    other => return Err(format!("unknown maps {other}")),
+                };
+            }
             "--assets" => options.assets = Some(value()?),
             "--out" => out = PathBuf::from(value()?),
             other => return Err(format!("unknown option {other}")),

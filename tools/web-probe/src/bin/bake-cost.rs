@@ -7,11 +7,14 @@
 //!
 //! - `cpu_ms`: `ashlar_material::bake::bake` with mips, on four threads;
 //! - `gpu_cold_ms` and `gpu_warm_ms`: `ashlar_bevy::gpu::bake_with_report`,
-//!   twice. The baker caches no pipelines, so both compile every kernel; the
-//!   second may still find the driver's own shader cache warm. Set
-//!   `__GL_SHADER_DISK_CACHE=0` on NVIDIA to keep that cache out of it;
-//! - `compile_pinned_ms` and `compile_plain_ms`: the same kernels emitted with
-//!   each `wgsl::Arithmetic` and turned into compute pipelines, which is naga's
+//!   twice on one baker. The first compiles every kernel; the baker keeps the
+//!   pipelines it compiled, so the second compiles none and is the run alone.
+//!   Set `__GL_SHADER_DISK_CACHE=0` on NVIDIA to keep the driver's own shader
+//!   cache out of the cold column;
+//! - `compile_pinned_ms` and `compile_plain_ms`: the kernels a GPU bake
+//!   compiles (planned with `bake::device_plan`, so float and colour
+//!   parameters are read from the uniform block), emitted with each
+//!   `wgsl::Arithmetic` and turned into compute pipelines, which is naga's
 //!   translation and the driver's compile and nothing else;
 //! - `kernels` and `wgsl_bytes`: how many kernels the bake dispatches and how
 //!   much pinned WGSL they are;
@@ -144,7 +147,7 @@ fn main() -> Result<()> {
             continue;
         }
         let cpu = ms(started);
-        let plan = bake::plan(&request)?;
+        let plan = bake::device_plan(&request)?;
         let can = dispatchable(&plan.ir, resolution);
         let (cold, warm, pinned_ms, plain_ms, count, bytes) = if can {
             let started = Instant::now();

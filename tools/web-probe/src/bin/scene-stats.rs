@@ -203,10 +203,13 @@ fn main() -> Result<()> {
         env!("CARGO_MANIFEST_DIR"),
         "/../../target/web-probe/assets"
     ));
-    let web_library: Option<MaterialLibrary> =
-        std::fs::read_to_string(web_root.join("materials/library.materials.ron"))
-            .ok()
-            .and_then(|text| ron::from_str(&text).ok());
+    // The demo loads the block-compressed copy on an adapter with BC.
+    let web_library: Option<MaterialLibrary> = ["materials-bc", "materials"]
+        .into_iter()
+        .find_map(|copy| {
+            std::fs::read_to_string(web_root.join(copy).join("library.materials.ron")).ok()
+        })
+        .and_then(|text| ron::from_str(&text).ok());
     let library = library::materials();
 
     let mut levels_tsv = String::from(

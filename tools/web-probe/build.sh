@@ -51,24 +51,24 @@ mkdir -p "$work/www"
 
 step() { printf '\n== %s\n' "$*"; }
 
-if [ "$content" = 1 ] || [ ! -f "$assets/materials/library.materials.ron" ]; then
+if [ "$content" = 1 ] || [ ! -f "$assets/formats.ron" ]; then
     step "content step into $assets"
     cargo build -j "$jobs" --release -p ashlar-web --features content --example content
     rm -rf "$assets"
     start=$(date +%s.%N)
     /usr/bin/time -v -o "$work/content.time" \
-        "$root/target/release/examples/content" "$assets" 2>&1 | tee "$work/content.log"
+        "$root/target/release/examples/content" "$assets" --no-cache 2>&1 | tee "$work/content.log"
     end=$(date +%s.%N)
     {
         printf 'content step wall seconds: %.1f\n' "$(echo "$end - $start" | bc)"
         grep -E 'Maximum resident|User time|System time|Percent of CPU' "$work/content.time"
         printf 'assets on disk (du -sb): %s\n' "$(du -sb "$assets" | cut -f1)"
         printf 'assets file bytes, by directory:\n'
-        for dir in buildings materials gallery; do
+        for dir in buildings materials materials-bc gallery gallery-bc; do
             [ -d "$assets/$dir" ] || continue
             raw=$(find "$assets/$dir" -type f -printf '%s\n' | awk '{s+=$1} END {print s+0}')
             gz=$(find "$assets/$dir" -type f -print0 | xargs -0 -n1 sh -c 'gzip -9 -c "$0" | wc -c' | awk '{s+=$1} END {print s+0}')
-            printf '  %-10s raw %12s  gzip-9 per file %12s\n' "$dir" "$raw" "$gz"
+            printf '  %-12s raw %12s  gzip-9 per file %12s\n' "$dir" "$raw" "$gz"
         done
     } > "$work/content.txt"
     cat "$work/content.txt"
