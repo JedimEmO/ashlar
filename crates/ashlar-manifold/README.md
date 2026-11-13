@@ -99,9 +99,15 @@ surfaces do not. Normals are derived here from the sharp angle, 45 degrees by
 default, and an edge at that angle is a crease. Kernel failures carry the part,
 element and expression path that caused them.
 
-For interactive authoring loops, `CachedMesher` wraps `ManifoldMesher` in a
-thread-safe `Part::content_hash()` cache so editing one part or moving an
-instance re-evaluates only what changed.
+`CachedMesher` wraps any `GeometryMesher` in a thread-safe cache keyed by
+`Geometry::content_hash`, so meshing a geometry it has seen before is a lookup.
+A hit needs the whole geometry to compare equal, so it never answers a stale
+mesh. It keeps everything it has meshed, with no size bound or eviction, and
+two threads that miss on one geometry both evaluate it. Only tests use it so
+far.
+
+A sweep, loft or cap-bevel cutter the kernel will not import as a closed solid
+is an error by path, not a stand-in solid.
 
 ## Documentation
 

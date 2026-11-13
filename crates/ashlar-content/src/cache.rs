@@ -17,7 +17,7 @@ use crate::ContentError;
 /// Bumped whenever the same inputs would write different bytes: a change to
 /// how a set is grouped, named or encoded that the crate version would not
 /// catch during development.
-pub(crate) const FORMAT: u32 = 3;
+pub(crate) const FORMAT: u32 = 4;
 
 /// What one building bake/cook wrote: its triangle counts alongside its
 /// `.ashlar` and `.collision` payloads.

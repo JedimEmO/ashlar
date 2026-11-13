@@ -204,16 +204,51 @@ fn spatial_deformers_and_catenary_chain_links_produce_closed_manifolds() {
     assert!(volume(&chain_mesh) > 0.001);
 }
 
+/// The intrinsic UV the welded `mesh` gives the surface point `point` on a
+/// face turned towards `normal`, interpolated over the triangle that holds it.
+fn uv_at(mesh: &TriangleMesh, point: DVec3, normal: DVec3) -> Option<[f64; 2]> {
+    for corners in mesh.corners() {
+        let [pa, pb, pc] = corners.map(|i| mesh.positions[i]);
+        let Some(face) = (pb - pa).cross(pc - pa).try_normalize() else {
+            continue;
+        };
+        if face.dot(normal) < 0.999 || (point - pa).dot(face).abs() > 1e-7 {
+            continue;
+        }
+        // Barycentric weights in the triangle's plane.
+        let (e1, e2, rel) = (pb - pa, pc - pa, point - pa);
+        let (d11, d12, d22) = (e1.dot(e1), e1.dot(e2), e2.dot(e2));
+        let (r1, r2) = (rel.dot(e1), rel.dot(e2));
+        let denom = d11 * d22 - d12 * d12;
+        let wb = (d22 * r1 - d12 * r2) / denom;
+        let wc = (d11 * r2 - d12 * r1) / denom;
+        let wa = 1.0 - wb - wc;
+        if wa < -1e-9 || wb < -1e-9 || wc < -1e-9 {
+            continue;
+        }
+        let [ua, ub, uc] = corners.map(|i| mesh.uvs[i]);
+        return Some([
+            ua[0] * wa + ub[0] * wb + uc[0] * wc,
+            ua[1] * wa + ub[1] * wb + uc[1] * wc,
+        ]);
+    }
+    None
+}
+
 #[test]
 fn intrinsic_and_trimband_uvs_survive_csg_subtraction_and_merged_groups_with_uv_transform() {
     // Swept pointed arch molding cut by a keystone notch!
     let spine = Spine3D::arc_3pt([-1.5, 0.0, 0.0], [0.0, 1.5, 0.0], [1.5, 0.0, 0.0], 20);
     let molding_profile = Profile2D::rounded_rect([0.22, 0.16], 0.03, 3);
-    let cut_arch = Geometry::sweep_curve(molding_profile, spine).subtract(
+    let molding = Geometry::sweep_curve(molding_profile, spine);
+    let cut_arch = molding.clone().subtract(
         Geometry::cuboid([0.3, 0.4, 0.4])
             .placed(Pose::at([-0.15, 1.35, -0.2]))
             .cut_material("cut_stone"),
     );
+    // The moulding meshed on its own carries the intrinsic UVs every
+    // surviving face must keep, cut or merged.
+    let alone = ManifoldMesher::default().mesh(&molding).unwrap();
 
     let part = Part::builder("test:arch")
         .element(
@@ -228,10 +263,11 @@ fn intrinsic_and_trimband_uvs_survive_csg_subtraction_and_merged_groups_with_uv_
         .build()
         .unwrap();
 
+    let instance_at = DVec3::new(2.0, 1.0, -0.5);
     for merged in [false, true] {
         let mut builder = Building::builder("test:arch_test")
             .part(part.clone())
-            .instance(Instance::new("arch-0", "test:arch").placed(Pose::at([2.0, 1.0, -0.5])))
+            .instance(Instance::new("arch-0", "test:arch").placed(Pose::at(instance_at.to_array())))
             .material("trim_stone", "mat:trim")
             .material("cut_stone", "mat:cut");
         if merged {
@@ -245,24 +281,40 @@ fn intrinsic_and_trimband_uvs_survive_csg_subtraction_and_merged_groups_with_uv_
             .filter(|p| p.binding.material == "mat:trim")
             .collect();
         assert_eq!(trim_pieces.len(), 1);
-        let uvs = &trim_pieces[0].mesh.uvs;
-        assert!(!uvs.is_empty());
+        let piece = &trim_pieces[0];
+        assert!(!piece.mesh.uvs.is_empty());
 
-        let mut u_min = f64::INFINITY;
-        let mut u_max = f64::NEG_INFINITY;
-        for &[u, v] in uvs {
-            assert!(
-                (0.25 - 1e-6..=0.50 + 1e-6).contains(&v),
-                "merged={merged}: TrimBand V={v} escaped [0.25, 0.50]"
-            );
-            u_min = u_min.min(u);
-            u_max = u_max.max(u);
+        // Every corner maps through the band exactly as the moulding alone
+        // maps there: `u = 2 s + 0.5`, `v = 0.25 + 0.25 t`, with `t` read
+        // modulo one turn because a corner on the profile's seam is both 0
+        // and 1.
+        let mut compared = 0;
+        for corners in piece.mesh.corners() {
+            let points = corners.map(|i| piece.pose.transform_point(piece.mesh.positions[i]));
+            let normal = (points[1] - points[0])
+                .cross(points[2] - points[0])
+                .normalize();
+            for (i, point) in corners.into_iter().zip(points) {
+                let [arc, perimeter] = uv_at(&alone, point - instance_at, normal)
+                    .unwrap_or_else(|| panic!("merged={merged}: {point} is not on the moulding"));
+                let [got_u, got_v] = piece.mesh.uvs[i];
+                assert!(
+                    (got_u - (2.0 * arc + 0.5)).abs() < 1e-6,
+                    "merged={merged}: U {got_u} at {point}, expected {}",
+                    2.0 * arc + 0.5
+                );
+                let band = (got_v - 0.25) / 0.25 - perimeter;
+                assert!(
+                    (band - band.round()).abs() < 1e-6
+                        && (0.25 - 1e-9..=0.5 + 1e-9).contains(&got_v),
+                    "merged={merged}: V {got_v} at {point}, expected 0.25 + 0.25 * {perimeter}"
+                );
+                compared += 1;
+            }
         }
-        // Semicircle radius 1.5 has arc length ~4.71 m; scaled by `u_scale = 2.0`
-        // and shifted by `+0.5`, `u` spans ~[0.5, 9.9]!
         assert!(
-            u_min >= 0.45 && u_max > 8.5,
-            "merged={merged}: curve arc-length U should span [~0.5, ~9.9], got [{u_min}, {u_max}]"
+            compared > 100,
+            "merged={merged}: only {compared} corners compared"
         );
     }
 

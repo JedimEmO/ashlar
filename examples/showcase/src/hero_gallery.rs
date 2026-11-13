@@ -187,22 +187,18 @@ fn gothic_pavilion() -> Result<Part, ValidationError> {
     // minus an intersecting/unioned pointed inner vault).
     // Note: `extrude_profile` extrudes in X/Z along `+Y`, so rotating `+Y` onto `+Z` or `+X`
     // places the arch silhouette vertically!
-    let outer_arch = Profile2D::arch(span, 0.32, 1.78, ArchStyle::Pointed, 16);
-    let barrel_z = Geometry::extrude_profile(outer_arch.clone(), span)
-        .placed(Pose::at([0.0, pier_h, -half]).rotated(DQuat::from_rotation_x(FRAC_PI_2)));
-    // Wait: `DQuat::from_rotation_x(FRAC_PI_2)` maps local `+Y` (extrusion) -> `+Z`,
-    // and local `+Z` (arch height `y_2d`) -> `-Y`! Let's orient so arch height `y_2d` (local `+Z` in `extrude_profile`)
-    // maps to world `+Y`: `DQuat::from_rotation_x(-FRAC_PI_2)` maps local `(x, y_extrude, z_arch)` -> `(x, z_arch, -y_extrude)`!
+    // A pointed arch must rise at least half its width, so the vault is a little taller than
+    // an equilateral crown would need. Rotating about X by -90 degrees stands the arch upright.
+    let outer_arch = Profile2D::arch(span, 0.32, 2.34, ArchStyle::Pointed, 16);
     let outer_barrel_ns = Geometry::extrude_profile(outer_arch.clone(), span)
         .placed(Pose::at([0.0, pier_h, half]).rotated(DQuat::from_rotation_x(-FRAC_PI_2)));
     let outer_barrel_ew = Geometry::extrude_profile(outer_arch, span).placed(
         Pose::at([-half, pier_h, 0.0])
             .rotated(DQuat::from_rotation_y(-FRAC_PI_2) * DQuat::from_rotation_x(-FRAC_PI_2)),
     );
-    let _ = barrel_z;
     let groin_outer = outer_barrel_ns.intersect(outer_barrel_ew);
 
-    let inner_arch = Profile2D::arch(span - 0.76, 0.38, 1.48, ArchStyle::Pointed, 16);
+    let inner_arch = Profile2D::arch(span - 0.76, 0.38, 2.04, ArchStyle::Pointed, 16);
     let inner_barrel_ns = Geometry::extrude_profile(inner_arch.clone(), span + 0.40).placed(
         Pose::at([0.0, pier_h - 0.04, half + 0.20]).rotated(DQuat::from_rotation_x(-FRAC_PI_2)),
     );
@@ -729,7 +725,7 @@ fn carved_banquet_set() -> Result<Part, ValidationError> {
             .with_cap_bevel(CapBevel::chamfer(0.010))
             .placed(Pose::at([cx, 0.44, -0.78]));
         let back_crest = Geometry::extrude_profile(
-            Profile2D::arch(0.46, 0.48, 0.16, ArchStyle::Pointed, 10),
+            Profile2D::arch(0.46, 0.48, 0.16, ArchStyle::Round, 10),
             0.042,
         )
         .placed(Pose::at([cx, 0.48, -0.97]).rotated(DQuat::from_rotation_x(-FRAC_PI_2)));

@@ -12,12 +12,16 @@
 
 use glam::{DMat3, DQuat, DVec2, DVec3};
 
+use crate::TriangleMesh;
+use crate::loft::{RuledSurface, SurfaceFault, cap_of, perimeter_fractions};
 use crate::retriangulate::{earcut_polygon_2d, signed_area_2d};
-use crate::{FaceSource, TriangleMesh};
 
-/// Maximum miter stretch factor on sharp acute corners so hairpin turns stay
-/// bounded instead of shooting spikes to infinity.
+/// Largest stretch a mitre may give the profile. A turn sharper than this
+/// (about 133 degrees) is refused: the mitred section would shoot out to a
+/// spike, and squashing it back instead would quietly change the shape.
 const MAX_MITER_SCALE: f64 = 2.5;
+/// The turn at which a mitre reaches `MAX_MITER_SCALE`, for the error message.
+pub(crate) const MAX_TURN_DEGREES: u32 = 133;
 
 /// Parallel-transported local frame `(tangent, normal, binormal)` and miter
 /// plane normal at one spine station, plus cumulative arc length in metres.
@@ -39,9 +43,9 @@ fn initial_normal(tangent: DVec3) -> DVec3 {
     } else {
         DVec3::Z
     };
-    // Right-handed frame: local X = right = tangent x up (or normal x binormal = tangent):
-    // If local profile [px, py] maps to `origin + right * px + up_ortho * py`,
-    // then `right.cross(up_ortho)` points along `+tangent`!
+    // Profile `+X` is `right = tangent x up` and profile `+Y` is
+    // `right x tangent`, which leans towards `up`. Then `right x (+Y)` is
+    // `-tangent`: a counter-clockwise profile turns clockwise seen from ahead.
     tangent.cross(up).normalize()
 }
 
@@ -65,17 +69,13 @@ fn build_stations(path: &[[f64; 3]], closed: bool) -> Result<(Vec<Station>, f64)
         seg_lens.push(len);
     }
 
-    // Double-reflection rotation-minimizing frame transport along segment mid/starts.
+    // Rotation-minimising frames, one per segment: each segment's frame is
+    // the previous one turned about `t_prev x t_curr` by the angle between
+    // the two segments (discrete parallel transport).
     let mut seg_right = Vec::with_capacity(seg_count);
     let mut seg_up = Vec::with_capacity(seg_count);
     let r0 = initial_normal(seg_dirs[0]);
     let u0 = r0.cross(seg_dirs[0]).normalize();
-    // Wait: r0 = t0 x Y -> r0 x t0 = (t0 x Y) x t0 = Y - t0*(Y.t0), which points +Y!
-    // And r0.cross(u0) = r0 x (r0 x t0) = -t0; u0.cross(r0) = +t0.
-    // Let's verify handedness: if point(px, py) = origin + r * px + u * py,
-    // around a CCW 2D profile (e.g. (1,0)->(0,1)->(-1,0)->(0,-1)),
-    // dP/dt at (1,0) is +u; along +tangent, outward normal is dP/ds x dP/dt = t x u:
-    // If r = t x Y and u = r x t (+Y): t x u = t x (r x t) = r! Outward at (+1, 0) is +r!
     seg_right.push(r0);
     seg_up.push(u0);
 
@@ -102,9 +102,17 @@ fn build_stations(path: &[[f64; 3]], closed: bool) -> Result<(Vec<Station>, f64)
     }
 
     let total_length: f64 = seg_lens.iter().sum();
+    if let Some(corner) = corner_past_mitre_limit(&pts, closed) {
+        return Err(format!(
+            "sweep path turns more than about {MAX_TURN_DEGREES} degrees at point {corner}, \
+             where the mitred profile would stretch more than {MAX_MITER_SCALE} times"
+        ));
+    }
 
-    // If closed, distribute any holistic holonomy twist evenly so the last ring
-    // meets ring 0 seamlessly.
+    // A closed path that is not planar brings the transported frame back
+    // rotated about the first tangent (its holonomy). That rotation is spread
+    // along the arc length so the last segment's frame meets the first one's
+    // instead of turning the whole difference in the final segment.
     if closed {
         let t_last = seg_dirs[seg_count - 1];
         let t_first = seg_dirs[0];
@@ -192,16 +200,12 @@ fn place_section_point(station: &Station, point_2d: DVec2, scale: f64, twist_rad
         point_2d.x * sin_t + point_2d.y * cos_t,
     ) * scale;
     let offset = station.normal * rotated.x + station.binormal * rotated.y;
-    // Project along `tangent_ref` onto the miter bisector plane passing through `station.origin`:
-    // `(offset + lambda * tangent_ref) . miter_normal == 0`
+    // Slide along `tangent_ref` onto the miter plane through `station.origin`:
+    // `(offset + lambda * tangent_ref) . miter_normal == 0`. `build_stations`
+    // refuses turns sharp enough for this to stretch past `MAX_MITER_SCALE`.
     let denom = station.tangent_ref.dot(station.miter_normal);
-    if denom.abs() > 1e-6 {
-        let inv_cos = (1.0 / denom).clamp(-MAX_MITER_SCALE, MAX_MITER_SCALE);
-        let lambda = -offset.dot(station.miter_normal) * inv_cos;
-        station.origin + offset + station.tangent_ref * lambda
-    } else {
-        station.origin + offset
-    }
+    let lambda = -offset.dot(station.miter_normal) / denom;
+    station.origin + offset + station.tangent_ref * lambda
 }
 
 fn normalized_ccw_profile(profile: &[[f64; 2]]) -> Result<Vec<DVec2>, String> {
@@ -219,13 +223,176 @@ fn normalized_ccw_profile(profile: &[[f64; 2]]) -> Result<Vec<DVec2>, String> {
     Ok(ring)
 }
 
-/// Tessellate a parametric sweep directly into a watertight [`TriangleMesh`]
-/// with smooth/creased corner normals (`sharp_angle` degrees) and exact
-/// intrinsic `[arc_length_metres, normalized_perimeter]` UVs.
+/// Whether `twist_degrees` is a whole number of turns, the only twist a
+/// closed sweep can carry: its last ring meets its first untwisted.
+pub(crate) fn is_whole_turns(twist_degrees: f64) -> bool {
+    let turns = twist_degrees / 360.0;
+    (turns - turns.round()).abs() < 1e-9
+}
+
+/// Build the surface of a sweep: one profile ring per path point, placed on
+/// that point's mitre plane with the taper and twist reached there.
 ///
 /// # Errors
 ///
-/// Returns an error description if the profile or path is degenerate.
+/// Returns an error description if the profile or path is degenerate, the
+/// path turns too sharply to mitre, a closed sweep asks for a taper or a
+/// twist it cannot close, or the surface folds or tangles.
+pub(crate) fn sweep_surface(
+    profile: &[[f64; 2]],
+    path: &[[f64; 3]],
+    closed: bool,
+    scale_end: f64,
+    twist_degrees: f64,
+) -> Result<RuledSurface, String> {
+    let surface = ruled_sweep(profile, path, closed, scale_end, twist_degrees)?;
+    // The tangle check runs on every sweep, twisted or not: a closed path
+    // that is not planar spreads its holonomy as a roll along the sweep, and
+    // that roll tangles a flat profile just as an authored twist does.
+    match surface.find_fault() {
+        None => Ok(surface),
+        Some(SurfaceFault::Fold { segment }) => Err(format!(
+            "sweep folds through itself between path points {segment} and {}: \
+             the profile reaches further from the path than the bend there allows",
+            (segment + 1) % path.len()
+        )),
+        Some(SurfaceFault::Tangle { segment }) => Err(format!(
+            "sweep tangles between path points {segment} and {}: \
+             it twists too far between them; add path points",
+            (segment + 1) % path.len()
+        )),
+    }
+}
+
+/// The rings, planes and caps of a sweep, not yet checked for folds.
+fn ruled_sweep(
+    profile: &[[f64; 2]],
+    path: &[[f64; 3]],
+    closed: bool,
+    scale_end: f64,
+    twist_degrees: f64,
+) -> Result<RuledSurface, String> {
+    if closed && (scale_end - 1.0).abs() > 1e-12 {
+        return Err("a closed sweep cannot taper: its last ring meets its first".into());
+    }
+    if closed && !is_whole_turns(twist_degrees) {
+        return Err(
+            "a closed sweep can only twist by whole turns: its last ring meets its first".into(),
+        );
+    }
+    let ring_2d = normalized_ccw_profile(profile)?;
+    let (stations, total_len) = build_stations(path, closed)?;
+    let perimeter = perimeter_fractions(&ring_2d).map_err(|e| format!("sweep {e}"))?;
+
+    let station_count = stations.len();
+    let seg_count = station_count - 1;
+    let twist_total_rad = twist_degrees.to_radians();
+    let section = |station: &Station| {
+        let frac = station.arc_length / total_len;
+        (1.0 + (scale_end - 1.0) * frac, twist_total_rad * frac)
+    };
+
+    let unique_station_count = if closed { seg_count } else { station_count };
+    let rings: Vec<Vec<DVec3>> = stations
+        .iter()
+        .take(unique_station_count)
+        .map(|station| {
+            let (scale, twist) = section(station);
+            ring_2d
+                .iter()
+                .map(|&pt| place_section_point(station, pt, scale, twist))
+                .collect()
+        })
+        .collect();
+    let planes = stations
+        .iter()
+        .map(|st| (st.origin, st.miter_normal))
+        .collect();
+    let arcs = stations.iter().map(|st| st.arc_length).collect();
+    let caps = if closed {
+        None
+    } else {
+        let start = cap_of(&ring_2d, 1.0, 0.0);
+        let end = cap_of(&ring_2d, scale_end, total_len);
+        let (Some(start), Some(end)) = (start, end) else {
+            return Err("sweep profile could not be triangulated for end caps".into());
+        };
+        Some([start, end])
+    };
+
+    RuledSurface::new(rings, planes, arcs, perimeter, closed, true, caps)
+}
+
+/// The cutter a cap bevel sweeps round one closed outline ring, in the form
+/// the solid kernel should build it from.
+#[derive(Clone, Debug)]
+pub enum CapBevelCutter {
+    /// The swept surface, a sound closed solid as it stands.
+    Surface(TriangleMesh),
+    /// Convex pieces, six points each, whose union is the swept solid. Used
+    /// when the surface folds through itself.
+    Pieces(Vec<[[f64; 3]; 6]>),
+}
+
+/// Build the cutter a cap bevel sweeps round one closed outline ring.
+///
+/// A bevel whose inset reaches past the radius of a rounded corner folds its
+/// cutter through itself on the inside of that corner. An authored sweep that
+/// does so is refused, because its surface is not a solid, but the cutter's
+/// solid is still well defined. The outline lies in one plane, so the sweep
+/// carries no roll, every side quad is planar, and the piece over one
+/// triangle of the profile between two neighbouring rings is the convex hull
+/// of those six points. The kernel unions the hulls, overlaps and all, which
+/// a single surface folding through itself cannot give it, so a folding
+/// cutter is handed over as pieces. A sound one stays one surface, which is
+/// the same solid in fewer triangles.
+///
+/// # Errors
+///
+/// Returns an error description if the profile or outline is degenerate or
+/// the outline turns too sharply to mitre, which validation refuses first.
+pub fn cap_bevel_cutter(
+    profile: &[[f64; 2]],
+    outline: &[[f64; 3]],
+    sharp_angle: f64,
+) -> Result<CapBevelCutter, String> {
+    let surface = ruled_sweep(profile, outline, true, 1.0, 0.0)?;
+    if surface.find_fault().is_none() {
+        return surface.tessellate(sharp_angle).map(CapBevelCutter::Surface);
+    }
+    let ring_2d = normalized_ccw_profile(profile)?;
+    let (_, triangles) = earcut_polygon_2d(&ring_2d, &[])
+        .ok_or_else(|| "cap bevel profile could not be triangulated".to_string())?;
+    Ok(CapBevelCutter::Pieces(surface.convex_pieces(&triangles)))
+}
+
+/// The first point of `points` where the path turns too sharply to mitre,
+/// that is where the mitred section would stretch more than
+/// `MAX_MITER_SCALE` times. A closed path also turns at its first point.
+pub(crate) fn corner_past_mitre_limit(points: &[DVec3], closed: bool) -> Option<usize> {
+    let n = points.len();
+    let corners = if closed { 0..n } else { 1..n.saturating_sub(1) };
+    corners.into_iter().find(|&i| {
+        let prev = (points[i] - points[(i + n - 1) % n]).try_normalize();
+        let next = (points[(i + 1) % n] - points[i]).try_normalize();
+        let (Some(prev), Some(next)) = (prev, next) else {
+            return false;
+        };
+        let bisector = (prev + next).try_normalize().unwrap_or(next);
+        next.dot(bisector) * MAX_MITER_SCALE < 1.0
+    })
+}
+
+/// Tessellate a parametric sweep directly into a watertight [`TriangleMesh`]
+/// with smooth/creased corner normals (`sharp_angle` degrees) and
+/// intrinsic UVs: arc length in metres along U and the normalised profile
+/// perimeter along V on the sides; metres across the section along U and its
+/// normalised height along V on the end caps.
+///
+/// # Errors
+///
+/// Returns an error description if the profile or path is degenerate, the
+/// path turns too sharply, or the sweep folds or tangles.
 pub fn tessellate_sweep(
     profile: &[[f64; 2]],
     path: &[[f64; 3]],
@@ -234,184 +401,7 @@ pub fn tessellate_sweep(
     twist_degrees: f64,
     sharp_angle: f64,
 ) -> Result<TriangleMesh, String> {
-    let ring_2d = normalized_ccw_profile(profile)?;
-    let (stations, total_len) = build_stations(path, closed)?;
-    let p_len = ring_2d.len();
-
-    // Normalized perimeter parameter `t` in `[0, 1]` around the profile,
-    // including the closing seam `t = 1.0`.
-    let mut perim_cum = Vec::with_capacity(p_len + 1);
-    perim_cum.push(0.0);
-    let mut perim_total = 0.0;
-    for i in 0..p_len {
-        let d = ring_2d[(i + 1) % p_len].distance(ring_2d[i]);
-        perim_total += d;
-        perim_cum.push(perim_total);
-    }
-    if perim_total <= 1e-12 {
-        return Err("sweep profile has zero perimeter".into());
-    }
-    for v in &mut perim_cum {
-        *v /= perim_total;
-    }
-
-    let station_count = stations.len();
-    let seg_count = station_count - 1;
-    let effective_scale_end = if closed { 1.0 } else { scale_end };
-    let twist_total_rad = twist_degrees.to_radians();
-
-    // Build welded geometric positions + indices first so `shade_normals` sees
-    // exact topological adjacency across rings, profile corners, and end caps!
-    let unique_station_count = if closed { seg_count } else { station_count };
-    let mut geom_positions = Vec::with_capacity(unique_station_count * p_len);
-    for (s_idx, station) in stations.iter().take(unique_station_count).enumerate() {
-        let frac = if total_len > 0.0 {
-            station.arc_length / total_len
-        } else {
-            s_idx as f64 / seg_count.max(1) as f64
-        };
-        let scale = 1.0 + (effective_scale_end - 1.0) * frac;
-        let twist = twist_total_rad * frac;
-        for &pt in &ring_2d {
-            geom_positions.push(place_section_point(station, pt, scale, twist));
-        }
-    }
-
-    let mut geom_indices: Vec<u32> = Vec::with_capacity(seg_count * p_len * 6 + p_len * 6);
-    let mut tri_uvs: Vec<[[f64; 2]; 3]> = Vec::with_capacity(seg_count * p_len * 2 + p_len * 2);
-
-    for s in 0..seg_count {
-        let s0_geom = s;
-        let s1_geom = if closed { (s + 1) % seg_count } else { s + 1 };
-        let arc0 = stations[s].arc_length;
-        let arc1 = stations[s + 1].arc_length;
-        for j in 0..p_len {
-            let j_next = (j + 1) % p_len;
-            let v00 = u32::try_from(s0_geom * p_len + j).map_err(|e| e.to_string())?;
-            let v01 = u32::try_from(s0_geom * p_len + j_next).map_err(|e| e.to_string())?;
-            let v10 = u32::try_from(s1_geom * p_len + j).map_err(|e| e.to_string())?;
-            let v11 = u32::try_from(s1_geom * p_len + j_next).map_err(|e| e.to_string())?;
-            let t0 = perim_cum[j];
-            let t1 = perim_cum[j + 1];
-
-            // Outward winding: with `right = t x up` and `up = right x t`,
-            // advancing along `+s` (`v00 -> v10`) crossed with `+j` (`v00 -> v01`)
-            // gives `t x up = +right` (outward at j=0 where point = +right)!
-            // Let's verify: (p(v10) - p(v00)) is +t; (p(v01) - p(v00)) at (+1, 0) -> (0, +1) is (-right + up).
-            // (+t) x (-right + up) = -(t x right) + (t x up) = -(-up) + (+right)?
-            // Wait: right = t x Y, up = right x t = (t x Y) x t = +Y!
-            // Then t x right = t x (t x Y) = -Y = -up! And t x up = t x Y = +right!
-            // So (+t) x (-right + up) = -(-up) + (+right) = +up + right (outward!).
-            // Therefore `[v00, v10, v11]` and `[v00, v11, v01]` wind strictly outward!
-            geom_indices.extend_from_slice(&[v00, v10, v11, v00, v11, v01]);
-            tri_uvs.push([[arc0, t0], [arc1, t0], [arc1, t1]]);
-            tri_uvs.push([[arc0, t0], [arc1, t1], [arc0, t1]]);
-        }
-    }
-
-    if !closed {
-        let (_, cap_tris) = earcut_polygon_2d(&ring_2d, &[])
-            .ok_or_else(|| "sweep profile could not be triangulated for end caps".to_string())?;
-        let mut p_min = DVec2::splat(f64::INFINITY);
-        let mut p_max = DVec2::splat(f64::NEG_INFINITY);
-        for &p in &ring_2d {
-            p_min = p_min.min(p);
-            p_max = p_max.max(p);
-        }
-        let span = (p_max - p_min).max(DVec2::splat(1e-9));
-        let cap_uv = |idx: usize, scale: f64| -> [f64; 2] {
-            let rel = (ring_2d[idx] - p_min) / span;
-            [rel.x * scale, rel.y]
-        };
-
-        // `right x up = -tangent`, so CCW `[a, b, c]` in `(right, up)` faces
-        // `-tangent` (outward at station 0) and pairs with side half-edge `v01 -> v00`.
-        for &[a, b, c] in &cap_tris {
-            let va = u32::try_from(a).map_err(|e| e.to_string())?;
-            let vb = u32::try_from(b).map_err(|e| e.to_string())?;
-            let vc = u32::try_from(c).map_err(|e| e.to_string())?;
-            geom_indices.extend_from_slice(&[va, vb, vc]);
-            tri_uvs.push([cap_uv(a, 1.0), cap_uv(b, 1.0), cap_uv(c, 1.0)]);
-        }
-
-        // End cap at last station faces `+tangent`: reverse CCW `[a, c, b]` to
-        // pair with side half-edge `v10 -> v11`.
-        let base = (unique_station_count - 1) * p_len;
-        for &[a, b, c] in &cap_tris {
-            let va = u32::try_from(base + a).map_err(|e| e.to_string())?;
-            let vb = u32::try_from(base + b).map_err(|e| e.to_string())?;
-            let vc = u32::try_from(base + c).map_err(|e| e.to_string())?;
-            geom_indices.extend_from_slice(&[va, vc, vb]);
-            tri_uvs.push([
-                cap_uv(a, effective_scale_end),
-                cap_uv(c, effective_scale_end),
-                cap_uv(b, effective_scale_end),
-            ]);
-        }
-    }
-
-    let normals = crate::shade_normals(&geom_positions, &geom_indices, sharp_angle)
-        .ok_or_else(|| "sweep generated a degenerate triangle".to_string())?;
-
-    let mut mesh = TriangleMesh::default();
-    for (face, tri) in geom_indices.as_chunks::<3>().0.iter().enumerate() {
-        let pts = tri.map(|idx| geom_positions[idx as usize]);
-        mesh.push_triangle(pts, normals[face], tri_uvs[face], FaceSource::BODY);
-    }
-    mesh.weld(crate::WELD_TOLERANCE);
-    Ok(mesh)
-}
-
-/// Decompose a sweep into convex 6-vertex triangular prism point sets so a
-/// solid kernel (such as Manifold) can union them via `hull_pts` + `batch_union`
-/// for arbitrary CSG boolean operations without requiring direct mesh import.
-///
-/// # Errors
-///
-/// Returns an error description if the profile or path is degenerate.
-pub fn sweep_prism_hulls(
-    profile: &[[f64; 2]],
-    path: &[[f64; 3]],
-    closed: bool,
-    scale_end: f64,
-    twist_degrees: f64,
-) -> Result<Vec<Vec<[f64; 3]>>, String> {
-    let ring_2d = normalized_ccw_profile(profile)?;
-    let (_, cap_tris) = earcut_polygon_2d(&ring_2d, &[])
-        .ok_or_else(|| "sweep profile could not be triangulated".to_string())?;
-    let (stations, total_len) = build_stations(path, closed)?;
-    let p_len = ring_2d.len();
-    let seg_count = stations.len() - 1;
-    let unique_station_count = if closed { seg_count } else { stations.len() };
-    let effective_scale_end = if closed { 1.0 } else { scale_end };
-    let twist_total_rad = twist_degrees.to_radians();
-
-    let mut rings: Vec<Vec<[f64; 3]>> = Vec::with_capacity(unique_station_count);
-    for (s_idx, station) in stations.iter().take(unique_station_count).enumerate() {
-        let frac = if total_len > 0.0 {
-            station.arc_length / total_len
-        } else {
-            s_idx as f64 / seg_count.max(1) as f64
-        };
-        let scale = 1.0 + (effective_scale_end - 1.0) * frac;
-        let twist = twist_total_rad * frac;
-        let ring: Vec<[f64; 3]> = ring_2d
-            .iter()
-            .map(|&pt| place_section_point(station, pt, scale, twist).to_array())
-            .collect();
-        debug_assert_eq!(ring.len(), p_len);
-        rings.push(ring);
-    }
-
-    let mut hulls = Vec::with_capacity(seg_count * cap_tris.len());
-    for s in 0..seg_count {
-        let r0 = &rings[s];
-        let r1 = &rings[if closed { (s + 1) % seg_count } else { s + 1 }];
-        for &[a, b, c] in &cap_tris {
-            hulls.push(vec![r0[a], r0[b], r0[c], r1[a], r1[b], r1[c]]);
-        }
-    }
-    Ok(hulls)
+    sweep_surface(profile, path, closed, scale_end, twist_degrees)?.tessellate(sharp_angle)
 }
 
 #[cfg(test)]
@@ -419,22 +409,12 @@ pub fn sweep_prism_hulls(
 mod tests {
     use super::*;
 
-    #[test]
-    fn mitered_frame_sweep_is_watertight_and_carries_arc_length_uvs() {
-        let profile = [[0.0, 0.0], [0.1, 0.0], [0.1, 0.05], [0.0, 0.05]];
-        let path = [
-            [0.0, 0.0, 0.0],
-            [2.0, 0.0, 0.0],
-            [2.0, 3.0, 0.0],
-            [0.0, 3.0, 0.0],
-        ];
-        let mut closed_mesh =
-            tessellate_sweep(&profile, &path, true, 1.0, 0.0, 45.0).expect("closed sweep");
-        closed_mesh.unweld();
-        // Check closed manifoldness: every edge appears twice in opposite directions.
+    fn assert_watertight(mesh: &TriangleMesh) {
+        let mut copy = mesh.clone();
+        copy.unweld();
         let mut edges = std::collections::BTreeMap::new();
         let key = |p: DVec3| p.to_array().map(|v| if v == 0.0 { 0 } else { v.to_bits() });
-        for tri in closed_mesh.positions.as_chunks::<3>().0 {
+        for tri in copy.positions.as_chunks::<3>().0 {
             for (a, b) in [(0, 1), (1, 2), (2, 0)] {
                 let ka = key(tri[a]);
                 let kb = key(tri[b]);
@@ -445,8 +425,22 @@ mod tests {
         }
         assert!(
             edges.values().all(|&e| e == (2, 0)),
-            "closed sweep must be 100% watertight and outward wound"
+            "sweep must be 100% watertight and outward wound"
         );
+    }
+
+    #[test]
+    fn mitered_frame_sweep_is_watertight_and_carries_arc_length_uvs() {
+        let profile = [[0.0, 0.0], [0.1, 0.0], [0.1, 0.05], [0.0, 0.05]];
+        let path = [
+            [0.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [2.0, 3.0, 0.0],
+            [0.0, 3.0, 0.0],
+        ];
+        let closed_mesh =
+            tessellate_sweep(&profile, &path, true, 1.0, 0.0, 45.0).expect("closed sweep");
+        assert_watertight(&closed_mesh);
         // Max U equals perimeter of rectangle path (2 + 3 + 2 + 3 = 10 m).
         let max_u = closed_mesh
             .uvs
@@ -454,5 +448,192 @@ mod tests {
             .map(|uv| uv[0])
             .fold(0.0_f64, f64::max);
         assert!((max_u - 10.0).abs() < 1e-9, "max_u = {max_u}");
+    }
+
+    #[test]
+    fn a_non_planar_closed_sweep_spreads_its_holonomy_evenly() {
+        // A closed path that is not planar: the transported frame comes back
+        // rotated, and the correction must spread that rotation evenly.
+        let path = [
+            [0.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [2.0, 1.5, 1.0],
+            [1.0, 0.0, 2.0],
+            [0.0, 0.0, 2.0],
+        ];
+        let (stations, total) = build_stations(&path, true).unwrap();
+        let seg_count = path.len();
+        // The roll each segment adds on top of plain transport.
+        let mut rolls = Vec::new();
+        for s in 0..seg_count {
+            let here = &stations[s];
+            let next = &stations[s + 1];
+            let t0 = here.tangent_ref;
+            let t1 = next.tangent_ref;
+            let mut transported = here.normal;
+            if let Some(axis) = t0.cross(t1).try_normalize() {
+                transported =
+                    DQuat::from_axis_angle(axis, t0.dot(t1).clamp(-1.0, 1.0).acos()) * transported;
+            }
+            let sin = transported.cross(next.normal).dot(t1);
+            let cos = transported.dot(next.normal);
+            rolls.push(sin.atan2(cos));
+        }
+        let holonomy: f64 = rolls.iter().sum();
+        assert!(holonomy.abs() > 0.1, "the test path must have holonomy");
+        let even = holonomy / total;
+        for (s, roll) in rolls.iter().enumerate() {
+            let length = stations[s + 1].arc_length - stations[s].arc_length;
+            assert!(
+                (roll - even * length).abs() < 1e-9,
+                "segment {s} rolls {roll}, expected {}",
+                even * length
+            );
+        }
+        let mesh = tessellate_sweep(
+            &[[-0.05, -0.05], [0.05, -0.05], [0.05, 0.05], [-0.05, 0.05]],
+            &path,
+            true,
+            1.0,
+            0.0,
+            45.0,
+        )
+        .unwrap();
+        assert_watertight(&mesh);
+    }
+
+    /// Whether segment `p`-`q` passes through the interior of triangle `tri`.
+    fn segment_hits_triangle(p: DVec3, q: DVec3, tri: [DVec3; 3]) -> bool {
+        let [a, b, c] = tri;
+        let dir = q - p;
+        let (e1, e2) = (b - a, c - a);
+        let h = dir.cross(e2);
+        let det = e1.dot(h);
+        if det.abs() < 1e-14 {
+            return false;
+        }
+        let rel = p - a;
+        let u = rel.dot(h) / det;
+        let qv = rel.cross(e1);
+        let v = dir.dot(qv) / det;
+        let t = e2.dot(qv) / det;
+        let inside = 1e-9;
+        u > inside && v > inside && u + v < 1.0 - inside && t > inside && t < 1.0 - inside
+    }
+
+    /// Whether two triangles of `mesh` that share no corner cross each other.
+    fn crosses_itself(mesh: &TriangleMesh) -> bool {
+        let tris: Vec<[DVec3; 3]> = mesh
+            .corners()
+            .map(|t| t.map(|i| mesh.positions[i]))
+            .collect();
+        let shares = |a: &[DVec3; 3], b: &[DVec3; 3]| {
+            a.iter().any(|p| b.iter().any(|q| p.distance(*q) < 1e-12))
+        };
+        tris.iter().enumerate().any(|(i, a)| {
+            tris[i + 1..].iter().any(|b| {
+                !shares(a, b)
+                    && (0..3).any(|k| {
+                        segment_hits_triangle(a[k], a[(k + 1) % 3], *b)
+                            || segment_hits_triangle(b[k], b[(k + 1) % 3], *a)
+                    })
+            })
+        })
+    }
+
+    #[test]
+    fn a_closed_sweep_whose_holonomy_roll_tangles_a_ribbon_is_refused() {
+        // With no authored twist, the holonomy of this non-planar loop still
+        // rolls the profile along it, and a flat ribbon rolled that far
+        // between two points passes through itself.
+        let path = [
+            [0.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [2.0, 1.5, 1.0],
+            [1.0, 0.0, 2.0],
+            [0.0, 0.0, 2.0],
+        ];
+        let ribbon = [[-0.3, -0.02], [0.3, -0.02], [0.3, 0.02], [-0.3, 0.02]];
+        let unchecked = ruled_sweep(&ribbon, &path, true, 1.0, 0.0).unwrap();
+        assert!(
+            crosses_itself(&unchecked.tessellate(45.0).unwrap()),
+            "the test ribbon must really pass through itself"
+        );
+        let err = tessellate_sweep(&ribbon, &path, true, 1.0, 0.0, 45.0).unwrap_err();
+        assert!(err.contains("tangles"), "{err}");
+
+        // A profile thick enough to take the roll is sound and accepted.
+        let bar = [[-0.3, -0.05], [0.3, -0.05], [0.3, 0.05], [-0.3, 0.05]];
+        let mesh = tessellate_sweep(&bar, &path, true, 1.0, 0.0, 45.0).unwrap();
+        assert!(!crosses_itself(&mesh));
+        assert_watertight(&mesh);
+    }
+
+    #[test]
+    fn a_sweep_round_a_bend_tighter_than_its_profile_is_refused() {
+        // A circle of radius 0.2 round a corner sampled every 15 degrees on a
+        // centre-line radius of 0.15: the inside of the bend folds.
+        let circle: Vec<[f64; 2]> = (0..12)
+            .map(|k| {
+                let a = std::f64::consts::TAU * f64::from(k) / 12.0;
+                [0.2 * a.cos(), 0.2 * a.sin()]
+            })
+            .collect();
+        let bend: Vec<[f64; 3]> = (0..=6)
+            .map(|k| {
+                let a = std::f64::consts::FRAC_PI_2 * f64::from(k) / 6.0;
+                [0.15 * a.cos(), 0.0, 0.15 * a.sin()]
+            })
+            .collect();
+        let err = tessellate_sweep(&circle, &bend, false, 1.0, 0.0, 45.0).unwrap_err();
+        assert!(err.contains("folds through itself"), "{err}");
+
+        // The same profile round a bend of radius 0.4 is sound.
+        let wide: Vec<[f64; 3]> = bend.iter().map(|p| p.map(|v| v / 0.15 * 0.4)).collect();
+        assert_watertight(&tessellate_sweep(&circle, &wide, false, 1.0, 0.0, 45.0).unwrap());
+    }
+
+    #[test]
+    fn a_hairpin_turn_is_refused_instead_of_squashing_the_profile() {
+        let profile = [[-0.05, -0.05], [0.05, -0.05], [0.05, 0.05], [-0.05, 0.05]];
+        let path = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.3]];
+        let err = tessellate_sweep(&profile, &path, false, 1.0, 0.0, 45.0).unwrap_err();
+        assert!(err.contains("turns more than"), "{err}");
+    }
+
+    #[test]
+    fn a_closed_sweep_refuses_a_twist_it_cannot_close_and_any_taper() {
+        let profile = [[-0.05, -0.05], [0.05, -0.05], [0.05, 0.05], [-0.05, 0.05]];
+        let path = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [2.0, 0.0, 1.0],
+            [2.0, 0.0, 2.0],
+            [1.0, 0.0, 2.0],
+            [0.0, 0.0, 2.0],
+            [0.0, 0.0, 1.0],
+        ];
+        assert!(tessellate_sweep(&profile, &path, true, 1.0, 45.0, 45.0).is_err());
+        assert!(tessellate_sweep(&profile, &path, true, 0.5, 0.0, 45.0).is_err());
+        // A whole turn closes, given enough path points that no segment
+        // twists the square by a quarter turn, where its diagonals meet.
+        let full_turn = tessellate_sweep(&profile, &path, true, 1.0, 360.0, 45.0).unwrap();
+        assert_watertight(&full_turn);
+    }
+
+    #[test]
+    fn a_twist_of_half_a_turn_in_one_segment_is_refused_as_tangled() {
+        let profile = [[-0.3, -0.1], [0.3, -0.1], [0.3, 0.1], [-0.3, 0.1]];
+        let path = [[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let err = tessellate_sweep(&profile, &path, false, 1.0, 180.0, 45.0).unwrap_err();
+        assert!(err.contains("tangles"), "{err}");
+        let gentle = [
+            [0.0, 0.0, 0.0],
+            [0.0, 0.5, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 1.5, 0.0],
+        ];
+        assert_watertight(&tessellate_sweep(&profile, &gentle, false, 1.0, 60.0, 45.0).unwrap());
     }
 }

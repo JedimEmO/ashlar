@@ -1,6 +1,7 @@
 //! Multi-station 3D lofting (`LoftStation`) across varying 2D cross-sections,
-//! orientations, and vertex counts, plus shared 3D spine / revolve intrinsic UV
-//! fields that survive CSG boolean operations.
+//! orientations, and vertex counts, the ruled surface that sweeps and lofts
+//! share, and the intrinsic UV fields that carry their UVs through CSG
+//! boolean operations.
 #![allow(
     clippy::many_single_char_names,
     clippy::too_many_lines,
@@ -9,13 +10,19 @@
 )]
 
 use std::f64::consts::{FRAC_PI_2, TAU};
+use std::ops::Range;
 
 use glam::{DQuat, DVec2, DVec3};
 use serde::{Deserialize, Serialize};
 
-use crate::profile::Profile2D;
+use crate::profile::{Profile2D, ring_is_simple};
 use crate::retriangulate::{earcut_polygon_2d, signed_area_2d};
 use crate::{FaceSource, Pose, TriangleMesh, ValidationError, require};
+
+/// Upper bound on the ring size a loft reaches when its stations have
+/// different vertex counts and every station takes the corners of all the
+/// others.
+const MAX_MERGED_RING: usize = 1024;
 
 /// One cross-section station of a [`Shape::Loft`](crate::Shape::Loft).
 ///
@@ -80,8 +87,8 @@ impl LoftStation {
         let up_ortho = (hint - fwd * hint.dot(fwd))
             .try_normalize()
             .unwrap_or_else(|| (fallback - fwd * fallback.dot(fwd)).normalize());
-        // Right-handed frame `(right, up_ortho, fwd)` with `right x up_ortho == fwd`:
-        // `up_ortho x fwd` gives `right` such that `(up x fwd) x up = fwd`!
+        // The columns `(right, up, forward)` must form a right-handed frame,
+        // which `right = up x forward` gives.
         let right = up_ortho.cross(fwd).normalize();
         let rot = DQuat::from_mat3(&glam::DMat3::from_cols(right, up_ortho, fwd)).normalize();
         Self {
@@ -100,6 +107,11 @@ impl LoftStation {
 }
 
 /// Validate a sequence of loft stations before meshing.
+///
+/// Besides the per-station checks this builds the loft's surface, because the
+/// faults that matter (a station ring crossing its neighbour's plane, or the
+/// section between two stations tangling) are only visible once the rings
+/// stand in 3D.
 pub(crate) fn validate_loft(
     stations: &[LoftStation],
     closed: bool,
@@ -147,8 +159,35 @@ pub(crate) fn validate_loft(
             "loft station forward (+Z) normals must advance along the station-to-station vector",
         )?;
     }
-    let _ = evaluated;
+    loft_surface_from_rings(stations, &evaluated, closed).map_err(|fault| match fault {
+        LoftFault::Rings(reason) => ValidationError {
+            path: path.into(),
+            reason,
+        },
+        LoftFault::Segment(segment, reason) => ValidationError {
+            path: format!("{path}.stations[{}]", (segment + 1) % stations.len()),
+            reason,
+        },
+    })?;
     Ok(())
+}
+
+/// Why a loft's surface could not be built: a problem with the rings as a
+/// set, or one with the segment that ends at a station.
+enum LoftFault {
+    Rings(String),
+    Segment(usize, String),
+}
+
+impl LoftFault {
+    fn into_reason(self) -> String {
+        match self {
+            Self::Rings(reason) => reason,
+            Self::Segment(segment, reason) => {
+                format!("between stations {segment} and {}: {reason}", segment + 1)
+            }
+        }
+    }
 }
 
 /// Align or resample station 2D CCW rings so every station has an identical
@@ -208,15 +247,26 @@ fn harmonize_station_rings(raw_rings: &[Vec<[f64; 2]>]) -> Result<Vec<Vec<DVec2>
         return Ok(aligned);
     }
 
-    let target_m = ccw_rings
+    // Different vertex counts: every ring takes the corners of every other
+    // ring, by perimeter fraction from a common anchor. Each ring then keeps
+    // its own vertices exactly, so a square plinth stays square instead of
+    // becoming a polygon with its corners cut off.
+    let walks: Vec<(Vec<DVec2>, Vec<f64>)> = ccw_rings.iter().map(|r| anchored_walk(r)).collect();
+    let mut params: Vec<f64> = walks
         .iter()
-        .map(Vec::len)
-        .max()
-        .unwrap_or(24)
-        .clamp(24, 512);
-    Ok(ccw_rings
+        .flat_map(|(_, fractions)| fractions[..fractions.len() - 1].iter().copied())
+        .collect();
+    params.sort_by(f64::total_cmp);
+    params.dedup_by(|later, earlier| *later - *earlier < 1e-6);
+    if params.len() > MAX_MERGED_RING {
+        return Err(format!(
+            "loft stations with different vertex counts combine into {} ring vertices, more than {MAX_MERGED_RING}",
+            params.len()
+        ));
+    }
+    Ok(walks
         .iter()
-        .map(|ring| resample_ccw_ring(ring, target_m))
+        .map(|(walk, fractions)| sample_walk(walk, fractions, &params))
         .collect())
 }
 
@@ -231,93 +281,104 @@ fn mean_radius_2d(ring: &[DVec2], center: DVec2) -> f64 {
     ring.iter().map(|p| p.distance(center)).sum::<f64>() / (ring.len().max(1) as f64)
 }
 
-/// Resample a CCW 2D polygon into `count` uniform-perimeter vertices starting
-/// at the point closest to angle `0` (`+X`) from the ring's centroid.
-#[expect(clippy::cast_precision_loss, reason = "bounded polygon vertex count")]
-fn resample_ccw_ring(ring: &[DVec2], count: usize) -> Vec<DVec2> {
+/// Walk a CCW ring once round from a phase anchor, answering the closed walk
+/// (first point repeated at the end) and the perimeter fraction at each of
+/// its points.
+///
+/// The anchor is where a ray from the vertex centroid along `+X` leaves the
+/// ring. A concave ring can cross that ray more than once, and the outermost
+/// crossing is the one taken, because it does not depend on where the ring's
+/// vertex list happens to start.
+fn anchored_walk(ring: &[DVec2]) -> (Vec<DVec2>, Vec<f64>) {
     let n = ring.len();
     let center = centroid_2d(ring);
-    // Find ray `(center + t * +X, t > 0)` intersection with an edge to anchor phase 0.
-    let mut start_edge = 0_usize;
-    let mut start_frac = 0.0_f64;
-    let mut best_ang = f64::INFINITY;
-
+    let mut anchor: Option<(usize, f64, f64)> = None;
     for i in 0..n {
         let a = ring[i] - center;
         let b = ring[(i + 1) % n] - center;
         if (a.y <= 0.0 && b.y > 0.0) || (b.y <= 0.0 && a.y > 0.0) {
             let t = -a.y / (b.y - a.y);
             let x = a.x + (b.x - a.x) * t;
-            if x > 0.0 {
-                start_edge = i;
-                start_frac = t.clamp(0.0, 1.0);
-                break;
+            if x > 0.0 && anchor.is_none_or(|(_, _, best)| x > best) {
+                anchor = Some((i, t.clamp(0.0, 1.0), x));
             }
         }
-        let ang = a.y.atan2(a.x).abs();
-        if ang < best_ang {
-            best_ang = ang;
-            start_edge = i;
-            start_frac = 0.0;
-        }
+    }
+    let (mut start_edge, mut start_frac) = anchor.map_or_else(
+        || {
+            // No crossing at all only happens for a ring that does not wrap
+            // its own centroid; start at the vertex nearest the +X direction.
+            let mut best = (0, f64::INFINITY);
+            for (i, p) in ring.iter().enumerate() {
+                let d = *p - center;
+                let ang = d.y.atan2(d.x).abs();
+                if ang < best.1 {
+                    best = (i, ang);
+                }
+            }
+            (best.0, 0.0)
+        },
+        |(edge, frac, _)| (edge, frac),
+    );
+    if start_frac >= 1.0 - 1e-9 {
+        start_edge = (start_edge + 1) % n;
+        start_frac = 0.0;
     }
 
-    // Build ordered polyline starting at `(start_edge, start_frac)` around the full loop.
     let p_start = ring[start_edge].lerp(ring[(start_edge + 1) % n], start_frac);
-    let mut loop_pts = Vec::with_capacity(n + 2);
-    loop_pts.push(p_start);
+    let mut walk = Vec::with_capacity(n + 2);
+    walk.push(p_start);
     for step in 1..=n {
-        let idx = (start_edge + step) % n;
         if step == n && start_frac <= 1e-9 {
             break;
         }
-        loop_pts.push(ring[idx]);
+        walk.push(ring[(start_edge + step) % n]);
     }
-    loop_pts.push(p_start);
+    walk.push(p_start);
 
-    let mut cum = Vec::with_capacity(loop_pts.len());
-    cum.push(0.0);
+    let mut fractions = Vec::with_capacity(walk.len());
+    fractions.push(0.0);
     let mut total = 0.0;
-    for pair in loop_pts.windows(2) {
+    for pair in walk.windows(2) {
         total += pair[0].distance(pair[1]);
-        cum.push(total);
+        fractions.push(total);
     }
+    let inv = 1.0 / total.max(1e-12);
+    for f in &mut fractions {
+        *f *= inv;
+    }
+    (walk, fractions)
+}
 
-    let mut sampled = Vec::with_capacity(count);
+/// Sample a closed walk at each perimeter fraction in `params` (ascending,
+/// in `[0, 1)`).
+fn sample_walk(walk: &[DVec2], fractions: &[f64], params: &[f64]) -> Vec<DVec2> {
+    let mut sampled = Vec::with_capacity(params.len());
     let mut seg = 0_usize;
-    for k in 0..count {
-        let target = total * (k as f64 / count as f64);
-        while seg + 2 < cum.len() && cum[seg + 1] < target {
+    for &target in params {
+        while seg + 2 < fractions.len() && fractions[seg + 1] <= target {
             seg += 1;
         }
-        let denom = (cum[seg + 1] - cum[seg]).max(1e-12);
-        let frac = ((target - cum[seg]) / denom).clamp(0.0, 1.0);
-        sampled.push(loop_pts[seg].lerp(loop_pts[seg + 1], frac));
+        let denom = (fractions[seg + 1] - fractions[seg]).max(1e-15);
+        let frac = ((target - fractions[seg]) / denom).clamp(0.0, 1.0);
+        sampled.push(walk[seg].lerp(walk[seg + 1], frac));
     }
     sampled
 }
 
-/// Tessellate a multi-station loft into a welded topological surface `(positions,
-/// indices)` AND a shaded [`TriangleMesh`] carrying intrinsic `[station_arc,
-/// perimeter_t]` UVs.
-pub fn tessellate_loft(
+/// The shared surface of one loft, built from its stations' evaluated rings.
+fn loft_surface_from_rings(
     stations: &[LoftStation],
+    raw_rings: &[Vec<[f64; 2]>],
     closed: bool,
-    sharp_angle: f64,
-) -> Result<(Vec<DVec3>, Vec<u32>, TriangleMesh), String> {
+) -> Result<RuledSurface, LoftFault> {
     let min_stations = if closed { 3 } else { 2 };
-    if stations.len() < min_stations {
-        return Err(format!("loft requires at least {min_stations} stations"));
+    if stations.len() < min_stations || raw_rings.len() != stations.len() {
+        return Err(LoftFault::Rings(format!(
+            "loft requires at least {min_stations} stations"
+        )));
     }
-    let mut raw_rings = Vec::with_capacity(stations.len());
-    for (i, st) in stations.iter().enumerate() {
-        let eval = st
-            .profile
-            .evaluate(&format!("loft.stations[{i}].profile"))
-            .map_err(|e| e.to_string())?;
-        raw_rings.push(eval.outer);
-    }
-    let rings_2d = harmonize_station_rings(&raw_rings)?;
+    let rings_2d = harmonize_station_rings(raw_rings).map_err(LoftFault::Rings)?;
     let p_len = rings_2d[0].len();
     let unique_count = stations.len();
     let seg_count = if closed {
@@ -326,115 +387,79 @@ pub fn tessellate_loft(
         unique_count - 1
     };
 
-    let mut station_arcs = Vec::with_capacity(seg_count + 1);
-    station_arcs.push(0.0_f64);
+    let mut arcs = Vec::with_capacity(seg_count + 1);
+    arcs.push(0.0_f64);
     let mut acc_arc = 0.0_f64;
     for s in 0..seg_count {
         let a = stations[s].pose.translation;
         let b = stations[(s + 1) % unique_count].pose.translation;
         acc_arc += a.distance(b);
-        station_arcs.push(acc_arc);
+        arcs.push(acc_arc);
     }
+    let planes: Vec<(DVec3, DVec3)> = (0..=seg_count)
+        .map(|s| {
+            let st = &stations[s % unique_count];
+            (st.pose.translation, st.pose.rotation * DVec3::Z)
+        })
+        .collect();
 
     // Average normalized perimeter progression `t in [0, 1]` across stations.
-    let mut perim_t = vec![0.0_f64; p_len + 1];
+    let mut perimeter = vec![0.0_f64; p_len + 1];
     for ring in &rings_2d {
-        let mut cum = vec![0.0_f64; p_len + 1];
-        let mut tot = 0.0;
-        for j in 0..p_len {
-            tot += ring[j].distance(ring[(j + 1) % p_len]);
-            cum[j + 1] = tot;
-        }
-        let inv = 1.0 / tot.max(1e-12);
-        for j in 0..=p_len {
-            perim_t[j] += cum[j] * inv;
+        let fractions = perimeter_fractions(ring).map_err(LoftFault::Rings)?;
+        for (sum, f) in perimeter.iter_mut().zip(fractions) {
+            *sum += f;
         }
     }
-    for v in &mut perim_t {
-        #[expect(clippy::cast_precision_loss, reason = "bounded loft station count")]
-        let inv_rings = 1.0 / (rings_2d.len() as f64);
+    #[expect(clippy::cast_precision_loss, reason = "bounded loft station count")]
+    let inv_rings = 1.0 / (rings_2d.len() as f64);
+    for v in &mut perimeter {
         *v *= inv_rings;
     }
 
-    let mut geom_positions = Vec::with_capacity(unique_count * p_len);
-    for (st, ring) in stations.iter().zip(&rings_2d) {
-        for &pt in ring {
-            geom_positions.push(st.pose.transform_point(DVec3::new(pt.x, pt.y, 0.0)));
-        }
+    let rings: Vec<Vec<DVec3>> = stations
+        .iter()
+        .zip(&rings_2d)
+        .map(|(st, ring)| {
+            ring.iter()
+                .map(|p| st.pose.transform_point(DVec3::new(p.x, p.y, 0.0)))
+                .collect()
+        })
+        .collect();
+
+    let caps = if closed {
+        None
+    } else {
+        let last = unique_count - 1;
+        let untriangulated = |which: &str| {
+            LoftFault::Rings(format!("loft {which} station could not be triangulated"))
+        };
+        let start = cap_of(&rings_2d[0], 1.0, arcs[0]).ok_or_else(|| untriangulated("start"))?;
+        let end =
+            cap_of(&rings_2d[last], 1.0, arcs[seg_count]).ok_or_else(|| untriangulated("end"))?;
+        Some([start, end])
+    };
+
+    let surface = RuledSurface::new(rings, planes, arcs, perimeter, closed, false, caps)
+        .map_err(LoftFault::Rings)?;
+    if let Some(fault) = surface.find_fault() {
+        return Err(match fault {
+            SurfaceFault::Fold { segment } => LoftFault::Segment(
+                segment,
+                "a station ring crosses the plane of its neighbour, so the loft folds through itself"
+                    .into(),
+            ),
+            SurfaceFault::Tangle { segment } => LoftFault::Segment(
+                segment,
+                "the section halfway between the stations crosses itself (too much rotation between them)"
+                    .into(),
+            ),
+        });
     }
-
-    let mut geom_indices: Vec<u32> = Vec::with_capacity(seg_count * p_len * 6 + p_len * 6);
-    let mut tri_uvs: Vec<[[f64; 2]; 3]> = Vec::with_capacity(seg_count * p_len * 2 + p_len * 2);
-
-    for s in 0..seg_count {
-        let s0 = s;
-        let s1 = (s + 1) % unique_count;
-        let u0 = station_arcs[s];
-        let u1 = station_arcs[s + 1];
-        for j in 0..p_len {
-            let j_next = (j + 1) % p_len;
-            let v00 = u32::try_from(s0 * p_len + j).map_err(|e| e.to_string())?;
-            let v01 = u32::try_from(s0 * p_len + j_next).map_err(|e| e.to_string())?;
-            let v10 = u32::try_from(s1 * p_len + j).map_err(|e| e.to_string())?;
-            let v11 = u32::try_from(s1 * p_len + j_next).map_err(|e| e.to_string())?;
-            let t0 = perim_t[j];
-            let t1 = perim_t[j + 1];
-
-            // With right-handed `Pose` (`+X x +Y == +Z` toward next station),
-            // `(v01 - v00) x (v11 - v00) = (+theta) x (+s)` points strictly outward!
-            geom_indices.extend_from_slice(&[v00, v01, v11, v00, v11, v10]);
-            tri_uvs.push([[u0, t0], [u0, t1], [u1, t1]]);
-            tri_uvs.push([[u0, t0], [u1, t1], [u1, t0]]);
-        }
-    }
-
-    if !closed {
-        // Start cap at station 0 faces `-Z` (reverse CCW `[a, c, b]`):
-        let ring0 = &rings_2d[0];
-        let (_, cap0) = earcut_polygon_2d(ring0, &[])
-            .ok_or_else(|| "loft start station could not be triangulated".to_string())?;
-        let uv_cap0 = normalized_cap_uvs(ring0);
-        for &[a, b, c] in &cap0 {
-            let va = u32::try_from(a).map_err(|e| e.to_string())?;
-            let vb = u32::try_from(b).map_err(|e| e.to_string())?;
-            let vc = u32::try_from(c).map_err(|e| e.to_string())?;
-            geom_indices.extend_from_slice(&[va, vc, vb]);
-            tri_uvs.push([uv_cap0[a], uv_cap0[c], uv_cap0[b]]);
-        }
-
-        // End cap at last station faces `+Z` (CCW `[a, b, c]`):
-        let last_idx = unique_count - 1;
-        let ring_last = &rings_2d[last_idx];
-        let (_, cap_last) = earcut_polygon_2d(ring_last, &[])
-            .ok_or_else(|| "loft end station could not be triangulated".to_string())?;
-        let uv_cap_last = normalized_cap_uvs(ring_last);
-        let base = last_idx * p_len;
-        for &[a, b, c] in &cap_last {
-            let va = u32::try_from(base + a).map_err(|e| e.to_string())?;
-            let vb = u32::try_from(base + b).map_err(|e| e.to_string())?;
-            let vc = u32::try_from(base + c).map_err(|e| e.to_string())?;
-            geom_indices.extend_from_slice(&[va, vb, vc]);
-            tri_uvs.push([uv_cap_last[a], uv_cap_last[b], uv_cap_last[c]]);
-        }
-    }
-
-    let normals = crate::shade_normals(&geom_positions, &geom_indices, sharp_angle)
-        .ok_or_else(|| "loft generated a degenerate triangle".to_string())?;
-    let mut mesh = TriangleMesh::default();
-    for (face, tri) in geom_indices.as_chunks::<3>().0.iter().enumerate() {
-        let pts = tri.map(|idx| geom_positions[idx as usize]);
-        mesh.push_triangle(pts, normals[face], tri_uvs[face], FaceSource::BODY);
-    }
-    mesh.weld(crate::WELD_TOLERANCE);
-    Ok((geom_positions, geom_indices, mesh))
+    Ok(surface)
 }
 
-/// Fallback convex 6-vertex triangular prism hulls per loft segment for CSG
-/// evaluation when extreme twist causes a ruled quad to self-intersect.
-pub fn loft_prism_hulls(
-    stations: &[LoftStation],
-    closed: bool,
-) -> Result<Vec<Vec<[f64; 3]>>, String> {
+fn loft_surface(stations: &[LoftStation], closed: bool) -> Result<RuledSurface, String> {
     let mut raw_rings = Vec::with_capacity(stations.len());
     for (i, st) in stations.iter().enumerate() {
         let eval = st
@@ -443,81 +468,553 @@ pub fn loft_prism_hulls(
             .map_err(|e| e.to_string())?;
         raw_rings.push(eval.outer);
     }
-    let rings_2d = harmonize_station_rings(&raw_rings)?;
-    let (_, cap_tris) = earcut_polygon_2d(&rings_2d[0], &[])
-        .ok_or_else(|| "loft profile could not be triangulated".to_string())?;
-    let unique_count = stations.len();
-    let seg_count = if closed {
-        unique_count
-    } else {
-        unique_count - 1
-    };
-
-    let rings_3d: Vec<Vec<[f64; 3]>> = stations
-        .iter()
-        .zip(&rings_2d)
-        .map(|(st, ring)| {
-            ring.iter()
-                .map(|p| {
-                    st.pose
-                        .transform_point(DVec3::new(p.x, p.y, 0.0))
-                        .to_array()
-                })
-                .collect()
-        })
-        .collect();
-
-    let mut hulls = Vec::with_capacity(seg_count * cap_tris.len());
-    for s in 0..seg_count {
-        let r0 = &rings_3d[s];
-        let r1 = &rings_3d[(s + 1) % unique_count];
-        for &[a, b, c] in &cap_tris {
-            hulls.push(vec![r0[a], r0[b], r0[c], r1[a], r1[b], r1[c]]);
-        }
-    }
-    Ok(hulls)
+    loft_surface_from_rings(stations, &raw_rings, closed).map_err(LoftFault::into_reason)
 }
 
-fn normalized_cap_uvs(ring: &[DVec2]) -> Vec<[f64; 2]> {
+/// Tessellate a multi-station loft into a welded topological surface `(positions,
+/// indices)` AND a shaded [`TriangleMesh`] carrying intrinsic `[station_arc,
+/// perimeter_t]` UVs.
+///
+/// # Errors
+///
+/// Returns an error description if a station is degenerate or the loft folds
+/// or tangles between two stations.
+pub fn tessellate_loft(
+    stations: &[LoftStation],
+    closed: bool,
+    sharp_angle: f64,
+) -> Result<(Vec<DVec3>, Vec<u32>, TriangleMesh), String> {
+    let surface = loft_surface(stations, closed)?;
+    let mesh = surface.tessellate(sharp_angle)?;
+    let indices = surface.indices();
+    Ok((surface.positions, indices, mesh))
+}
+
+/// Normalised cumulative perimeter of a closed ring, one entry per vertex
+/// plus the closing one, which is exactly `1.0`.
+pub(crate) fn perimeter_fractions(ring: &[DVec2]) -> Result<Vec<f64>, String> {
+    let n = ring.len();
+    let mut cum = Vec::with_capacity(n + 1);
+    cum.push(0.0);
+    let mut total = 0.0;
+    for j in 0..n {
+        total += ring[j].distance(ring[(j + 1) % n]);
+        cum.push(total);
+    }
+    if !(total.is_finite() && total > 1e-12) {
+        return Err("profile has zero perimeter".into());
+    }
+    for v in &mut cum {
+        *v /= total;
+    }
+    cum[n] = 1.0;
+    Ok(cum)
+}
+
+/// One end cap: triangles over the ring's vertex indices, counter-clockwise
+/// in the ring's own 2D frame, and the UV of each ring vertex on the cap.
+#[derive(Clone, Debug)]
+pub(crate) struct Cap {
+    triangles: Vec<[usize; 3]>,
+    uvs: Vec<[f64; 2]>,
+}
+
+/// Triangulate one end cap. Its UVs are metres across the section in U,
+/// starting at the arc length `arc` of the station it closes, and the
+/// section's height normalised to `[0, 1]` in V, so a trim band maps the cap
+/// the way it maps the sides.
+pub(crate) fn cap_of(ring_2d: &[DVec2], scale: f64, arc: f64) -> Option<Cap> {
+    let (_, triangles) = earcut_polygon_2d(ring_2d, &[])?;
     let mut lo = DVec2::splat(f64::INFINITY);
     let mut hi = DVec2::splat(f64::NEG_INFINITY);
-    for &p in ring {
+    for &p in ring_2d {
         lo = lo.min(p);
         hi = hi.max(p);
     }
-    let span = (hi - lo).max(DVec2::splat(1e-9));
-    ring.iter()
-        .map(|&p| {
-            let rel = (p - lo) / span;
-            [rel.x, rel.y]
+    let span_y = (hi.y - lo.y).max(1e-9);
+    let uvs = ring_2d
+        .iter()
+        .map(|p| [arc + (p.x - lo.x) * scale, (p.y - lo.y) / span_y])
+        .collect();
+    Some(Cap { triangles, uvs })
+}
+
+/// A fault that keeps a ruled surface from being a sound solid.
+pub(crate) enum SurfaceFault {
+    /// A ring crosses the plane of the station before or after it, so the
+    /// surface between the two folds back through itself. This is what a
+    /// sweep does on the inside of a bend tighter than its profile.
+    Fold { segment: usize },
+    /// The section halfway along a segment crosses itself.
+    Tangle { segment: usize },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RuledTriangle {
+    corners: [u32; 3],
+    uvs: [[f64; 2]; 3],
+    normal: DVec3,
+    cap: bool,
+}
+
+/// The surface of a sweep or a loft before meshing: one ring of 3D points per
+/// station, every ring with the same vertex count, joined column by column,
+/// plus two end caps when it is open.
+///
+/// The direct tessellation and the UV field that recovers UVs after a boolean
+/// are both built from this one value. That is what keeps a sweep's texture
+/// mapping the same whether it is meshed alone, cut, or merged into a
+/// building: the field answers the UV of the closest point on these very
+/// triangles.
+#[derive(Clone, Debug)]
+pub(crate) struct RuledSurface {
+    /// Rings flattened: ring `r` occupies `r * columns .. (r + 1) * columns`.
+    /// A closed surface does not repeat ring 0.
+    positions: Vec<DVec3>,
+    columns: usize,
+    ring_count: usize,
+    /// Station plane `(origin, forward normal)` per station, closing one included.
+    planes: Vec<(DVec3, DVec3)>,
+    /// Arc length in metres at each station, closing one included.
+    arcs: Vec<f64>,
+    closed: bool,
+    triangles: Vec<RuledTriangle>,
+    /// Triangles of each segment; the start cap belongs to the first and the
+    /// end cap to the last.
+    by_segment: Vec<Range<usize>>,
+    /// Bounding box `(min, max)` of each segment's triangles.
+    bounds: Vec<(DVec3, DVec3)>,
+}
+
+/// The point of a ruled surface nearest some point, as [`RuledSurface::lookup`]
+/// finds it.
+#[derive(Clone, Copy, Debug)]
+struct Nearest {
+    distance: f64,
+    align: f64,
+    uv: [f64; 2],
+    cap: bool,
+    /// Triangles examined to find it.
+    visited: usize,
+}
+
+impl RuledSurface {
+    /// Assemble the surface. `rings_wind_backward` says that a ring, read in
+    /// order, turns clockwise seen from ahead (a sweep's do, a loft's do not),
+    /// which decides the winding that faces outward.
+    pub(crate) fn new(
+        rings: Vec<Vec<DVec3>>,
+        planes: Vec<(DVec3, DVec3)>,
+        arcs: Vec<f64>,
+        perimeter: Vec<f64>,
+        closed: bool,
+        rings_wind_backward: bool,
+        caps: Option<[Cap; 2]>,
+    ) -> Result<Self, String> {
+        let ring_count = rings.len();
+        let columns = rings.first().map_or(0, Vec::len);
+        let seg_count = if closed {
+            ring_count
+        } else {
+            ring_count.saturating_sub(1)
+        };
+        if columns < 3
+            || seg_count == 0
+            || rings.iter().any(|r| r.len() != columns)
+            || planes.len() != seg_count + 1
+            || arcs.len() != seg_count + 1
+            || perimeter.len() != columns + 1
+            || caps.is_some() == closed
+        {
+            return Err("ruled surface has inconsistent rings".into());
+        }
+        let positions: Vec<DVec3> = rings.into_iter().flatten().collect();
+        let index = |ring: usize, column: usize| -> Result<u32, String> {
+            u32::try_from(ring * columns + column).map_err(|e| e.to_string())
+        };
+
+        let mut triangles = Vec::with_capacity(seg_count * columns * 2 + 2 * columns);
+        let mut by_segment = Vec::with_capacity(seg_count);
+        let push = |triangles: &mut Vec<RuledTriangle>, corners: [u32; 3], uvs, cap| {
+            let [a, b, c] = corners.map(|i| positions[i as usize]);
+            let normal = (b - a).cross(c - a).normalize_or_zero();
+            triangles.push(RuledTriangle {
+                corners,
+                uvs,
+                normal,
+                cap,
+            });
+        };
+        for s in 0..seg_count {
+            let start = triangles.len();
+            if s == 0
+                && let Some([cap, _]) = &caps
+            {
+                for &[a, b, c] in &cap.triangles {
+                    let [a, b, c] = if rings_wind_backward {
+                        [a, b, c]
+                    } else {
+                        [a, c, b]
+                    };
+                    push(
+                        &mut triangles,
+                        [index(0, a)?, index(0, b)?, index(0, c)?],
+                        [cap.uvs[a], cap.uvs[b], cap.uvs[c]],
+                        true,
+                    );
+                }
+            }
+            let r0 = s;
+            let r1 = (s + 1) % ring_count;
+            let (u0, u1) = (arcs[s], arcs[s + 1]);
+            for j in 0..columns {
+                let jn = (j + 1) % columns;
+                let (v00, v01) = (index(r0, j)?, index(r0, jn)?);
+                let (v10, v11) = (index(r1, j)?, index(r1, jn)?);
+                let (t0, t1) = (perimeter[j], perimeter[j + 1]);
+                if rings_wind_backward {
+                    push(
+                        &mut triangles,
+                        [v00, v10, v11],
+                        [[u0, t0], [u1, t0], [u1, t1]],
+                        false,
+                    );
+                    push(
+                        &mut triangles,
+                        [v00, v11, v01],
+                        [[u0, t0], [u1, t1], [u0, t1]],
+                        false,
+                    );
+                } else {
+                    push(
+                        &mut triangles,
+                        [v00, v01, v11],
+                        [[u0, t0], [u0, t1], [u1, t1]],
+                        false,
+                    );
+                    push(
+                        &mut triangles,
+                        [v00, v11, v10],
+                        [[u0, t0], [u1, t1], [u1, t0]],
+                        false,
+                    );
+                }
+            }
+            if s + 1 == seg_count
+                && let Some([_, cap]) = &caps
+            {
+                let last = ring_count - 1;
+                for &[a, b, c] in &cap.triangles {
+                    let [a, b, c] = if rings_wind_backward {
+                        [a, c, b]
+                    } else {
+                        [a, b, c]
+                    };
+                    push(
+                        &mut triangles,
+                        [index(last, a)?, index(last, b)?, index(last, c)?],
+                        [cap.uvs[a], cap.uvs[b], cap.uvs[c]],
+                        true,
+                    );
+                }
+            }
+            by_segment.push(start..triangles.len());
+        }
+        let bounds = by_segment
+            .iter()
+            .map(|range| {
+                triangles[range.clone()]
+                    .iter()
+                    .flat_map(|t| t.corners)
+                    .map(|i| positions[i as usize])
+                    .fold(
+                        (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY)),
+                        |(lo, hi), p| (lo.min(p), hi.max(p)),
+                    )
+            })
+            .collect();
+        Ok(Self {
+            positions,
+            columns,
+            ring_count,
+            planes,
+            arcs,
+            closed,
+            triangles,
+            by_segment,
+            bounds,
         })
-        .collect()
+    }
+
+    fn ring(&self, r: usize) -> &[DVec3] {
+        &self.positions[r * self.columns..(r + 1) * self.columns]
+    }
+
+    /// The first segment whose surface folds or tangles, if any.
+    ///
+    /// A fold is caught exactly: every ring must lie strictly ahead of the
+    /// plane of the station before it and strictly behind the plane of the
+    /// station after it. A tangle is caught by slicing each segment halfway
+    /// along and requiring that slice to be a simple polygon wound the same
+    /// way as the ring. Neither check sees two distant parts of the surface
+    /// meeting, such as a helix whose turns overlap.
+    pub(crate) fn find_fault(&self) -> Option<SurfaceFault> {
+        for s in 0..self.by_segment.len() {
+            let (o0, n0) = self.planes[s];
+            let (o1, n1) = self.planes[s + 1];
+            let r0 = self.ring(s);
+            let r1 = self.ring((s + 1) % self.ring_count);
+            let scale = o0.distance(o1).max(1e-9);
+            let eps = 1e-9 * scale;
+            let ahead = r1.iter().all(|p| (*p - o0).dot(n0) > eps);
+            let behind = r0.iter().all(|p| (*p - o1).dot(n1) < -eps);
+            if !(ahead && behind) {
+                return Some(SurfaceFault::Fold { segment: s });
+            }
+            if !mid_section_is_simple(r0, r1, o1 - o0) {
+                return Some(SurfaceFault::Tangle { segment: s });
+            }
+        }
+        None
+    }
+
+    /// For each segment and each profile triangle, the six points of that
+    /// triangle on the segment's two rings: the convex pieces of a sweep
+    /// whose side quads are planar.
+    pub(crate) fn convex_pieces(&self, triangles: &[[usize; 3]]) -> Vec<[[f64; 3]; 6]> {
+        let mut pieces = Vec::with_capacity(self.by_segment.len() * triangles.len());
+        for s in 0..self.by_segment.len() {
+            let r0 = self.ring(s);
+            let r1 = self.ring((s + 1) % self.ring_count);
+            for &[a, b, c] in triangles {
+                pieces.push([r0[a], r0[b], r0[c], r1[a], r1[b], r1[c]].map(|p| p.to_array()));
+            }
+        }
+        pieces
+    }
+
+    fn indices(&self) -> Vec<u32> {
+        self.triangles.iter().flat_map(|t| t.corners).collect()
+    }
+
+    /// Mesh the surface with creased normals at `sharp_angle` degrees and the
+    /// intrinsic `[arc_length, perimeter]` UVs.
+    pub(crate) fn tessellate(&self, sharp_angle: f64) -> Result<TriangleMesh, String> {
+        let indices = self.indices();
+        let normals = crate::shade_normals(&self.positions, &indices, sharp_angle)
+            .ok_or_else(|| "surface has a degenerate triangle".to_string())?;
+        let mut mesh = TriangleMesh::default();
+        for (tri, normals) in self.triangles.iter().zip(normals) {
+            let pts = tri.corners.map(|i| self.positions[i as usize]);
+            mesh.push_triangle(pts, normals, tri.uvs, FaceSource::BODY);
+        }
+        mesh.weld(crate::WELD_TOLERANCE);
+        Ok(mesh)
+    }
+
+    /// The UV of the point on the surface closest to `point`, preferring,
+    /// among triangles about equally close, the one that faces the way
+    /// `face_normal` does, so a vertex on the rim of a cap takes the cap's
+    /// UV for a cap face and the side's UV for a side face.
+    ///
+    /// The segments whose station slab holds the point are searched first,
+    /// which finds a point on the surface at once. A point off the surface,
+    /// such as one a deformer has moved, then searches the other segments
+    /// nearest box first and stops once no box can hold a nearer triangle,
+    /// so it costs a few segments rather than the whole surface.
+    fn lookup(&self, point: DVec3, face_normal: DVec3) -> Nearest {
+        const NEAR: f64 = 2e-6;
+        let in_slab = |s: usize| {
+            let (o0, n0) = self.planes[s];
+            let (o1, n1) = self.planes[s + 1];
+            (point - o0).dot(n0) >= -1e-5 && (point - o1).dot(n1) <= 1e-5
+        };
+        let mut best = Nearest {
+            distance: f64::INFINITY,
+            align: -1.0,
+            uv: [0.0, 0.0],
+            cap: false,
+            visited: 0,
+        };
+        let scan = |s: usize, best: &mut Nearest| {
+            let range = self.by_segment[s].clone();
+            best.visited += range.len();
+            for tri in &self.triangles[range] {
+                let [a, b, c] = tri.corners.map(|i| self.positions[i as usize]);
+                let (closest, bary) = closest_on_triangle(point, a, b, c);
+                let dist = closest.distance(point);
+                let align = tri.normal.dot(face_normal).abs();
+                let nearer = dist < best.distance - NEAR;
+                let as_near_and_aligned = dist <= best.distance + NEAR && align > best.align;
+                if nearer || as_near_and_aligned {
+                    best.uv = [
+                        tri.uvs[0][0] * bary[0] + tri.uvs[1][0] * bary[1] + tri.uvs[2][0] * bary[2],
+                        tri.uvs[0][1] * bary[0] + tri.uvs[1][1] * bary[1] + tri.uvs[2][1] * bary[2],
+                    ];
+                    best.distance = dist.min(best.distance);
+                    best.align = align;
+                    best.cap = tri.cap;
+                }
+            }
+        };
+        let segments = self.by_segment.len();
+        for s in 0..segments {
+            if in_slab(s) {
+                scan(s, &mut best);
+            }
+        }
+        if best.distance > NEAR {
+            let lower: Vec<f64> = self
+                .bounds
+                .iter()
+                .map(|&(lo, hi)| point.distance(point.clamp(lo, hi)))
+                .collect();
+            let mut order: Vec<usize> = (0..segments).filter(|&s| !in_slab(s)).collect();
+            order.sort_by(|&a, &b| lower[a].total_cmp(&lower[b]).then(a.cmp(&b)));
+            for s in order {
+                if lower[s] > best.distance + NEAR {
+                    break;
+                }
+                scan(s, &mut best);
+            }
+        }
+        best
+    }
+
+    /// UVs for one triangle that lies on this surface, in its local frame.
+    fn project(&self, local_pts: [DVec3; 3]) -> Option<[[f64; 2]; 3]> {
+        let face_normal = (local_pts[1] - local_pts[0])
+            .cross(local_pts[2] - local_pts[0])
+            .try_normalize()?;
+        let looked = local_pts.map(|p| self.lookup(p, face_normal));
+        let mut uvs = looked.map(|near| near.uv);
+        if looked.iter().all(|near| !near.cap) {
+            // A side triangle on the profile's seam reads its far corner at
+            // perimeter 0 rather than 1, and on a closed spine's seam at arc 0
+            // rather than the full length; bring those corners back beside
+            // the others.
+            let mut ts = uvs.map(|uv| uv[1]);
+            unwrap_unit_seam(&mut ts);
+            for (uv, t) in uvs.iter_mut().zip(ts) {
+                uv[1] = t;
+            }
+            if self.closed {
+                let total = self.arcs[self.arcs.len() - 1];
+                let max_u = uvs.iter().map(|uv| uv[0]).fold(f64::NEG_INFINITY, f64::max);
+                for uv in &mut uvs {
+                    if max_u - uv[0] > 0.5 * total {
+                        uv[0] += total;
+                    }
+                }
+            }
+        }
+        uvs.iter().flatten().all(|v| v.is_finite()).then_some(uvs)
+    }
+}
+
+/// Whether the polygon halfway between two rings, seen along `axis`, is
+/// simple and wound like the first ring. The halfway polygon takes the
+/// midpoint of every column edge and of every quad diagonal, so it is the
+/// section the triangulated surface actually has there.
+fn mid_section_is_simple(r0: &[DVec3], r1: &[DVec3], axis: DVec3) -> bool {
+    let Some(axis) = axis.try_normalize() else {
+        return false;
+    };
+    let e1 = axis.any_orthonormal_vector();
+    let e2 = axis.cross(e1);
+    let flat = |p: DVec3| DVec2::new(p.dot(e1), p.dot(e2));
+    let n = r0.len();
+    let mut mid = Vec::with_capacity(2 * n);
+    for j in 0..n {
+        let jn = (j + 1) % n;
+        mid.push(flat((r0[j] + r1[j]) * 0.5));
+        mid.push(flat((r0[j] + r1[jn]) * 0.5));
+    }
+    let ring0: Vec<DVec2> = r0.iter().map(|p| flat(*p)).collect();
+    let a_mid = signed_area_2d(&mid);
+    let a_ring = signed_area_2d(&ring0);
+    a_mid * a_ring > 0.0 && ring_is_simple(&mid)
+}
+
+/// Closest point on triangle `abc` to `p` and its barycentric weights
+/// (Ericson, Real-Time Collision Detection, 5.1.5).
+fn closest_on_triangle(p: DVec3, a: DVec3, b: DVec3, c: DVec3) -> (DVec3, [f64; 3]) {
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
+    let d1 = ab.dot(ap);
+    let d2 = ac.dot(ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return (a, [1.0, 0.0, 0.0]);
+    }
+    let bp = p - b;
+    let d3 = ab.dot(bp);
+    let d4 = ac.dot(bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return (b, [0.0, 1.0, 0.0]);
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3);
+        return (a + ab * v, [1.0 - v, v, 0.0]);
+    }
+    let cp = p - c;
+    let d5 = ab.dot(cp);
+    let d6 = ac.dot(cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return (c, [0.0, 0.0, 1.0]);
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6);
+        return (a + ac * w, [1.0 - w, 0.0, w]);
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return (b + (c - b) * w, [0.0, 1.0 - w, w]);
+    }
+    let denom = 1.0 / (va + vb + vc);
+    let v = vb * denom;
+    let w = vc * denom;
+    (a + ab * v + ac * w, [1.0 - v - w, v, w])
+}
+
+/// The intrinsic UVs of a sweep or loft, kept so they can be recovered on the
+/// faces that survive a boolean.
+///
+/// It holds the very surface the solid was built from, and answers for any
+/// point the UV of the closest point on that surface. On every surviving
+/// face of the primitive those are the UVs the primitive would have had
+/// meshed on its own.
+#[derive(Clone, Debug)]
+pub struct SpineUvField {
+    surface: RuledSurface,
+}
+
+impl SpineUvField {
+    /// Mesh the surface this field was built from, with creased normals at
+    /// `sharp_angle` degrees. Meshing a sweep on its own and importing it
+    /// into a solid kernel both start here, so the field and the mesh cannot
+    /// disagree.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error description if a triangle is degenerate.
+    pub fn tessellate(&self, sharp_angle: f64) -> Result<TriangleMesh, String> {
+        self.surface.tessellate(sharp_angle)
+    }
 }
 
 /// Intrinsic UV evaluator preserved across CSG booleans (`Union`, `Difference`,
 /// `Intersection`, `Array`, `Mirror`) by projecting surviving local-space
-/// triangles back onto the originating primitive's spine or revolution frame.
+/// triangles back onto the originating primitive.
 #[derive(Clone, Debug)]
 pub enum IntrinsicUvField {
-    /// 3D spine stations (`Sweep` or `Loft`): `(origin, right, up)` frames and
-    /// cumulative arc lengths in metres.
-    Spine {
-        /// Station origins in primitive-local space.
-        origins: Vec<DVec3>,
-        /// Unit cross-section `+X` basis per station.
-        rights: Vec<DVec3>,
-        /// Unit cross-section `+Y` basis per station.
-        ups: Vec<DVec3>,
-        /// Cumulative spine arc length in metres per station.
-        arcs: Vec<f64>,
-        /// Whether the spine is a closed loop.
-        /// Whether the spine closes back onto station 0.
-        closed: bool,
-        /// Minimum 2D profile coordinates on open end caps.
-        cap_min: DVec2,
-        /// Positive 2D profile span on open end caps.
-        cap_span: DVec2,
-    },
+    /// A `Sweep` or `Loft`: arc length in metres along U and the normalised
+    /// profile perimeter along V on the sides; on open end caps, metres
+    /// across the section along U and its normalised height along V.
+    Spine(SpineUvField),
     /// Revolution surface around `+Y` (`Revolve` or bevelled `Cylinder`) with
     /// meridian profile `[radius, y]` and cumulative meridian arc-length `[0, 1]`.
     Revolve {
@@ -525,134 +1022,37 @@ pub enum IntrinsicUvField {
         profile: Vec<DVec2>,
         /// Normalized `[0, 1]` cumulative meridian arc-length per vertex (+ closing edge).
         meridian_t: Vec<f64>,
-        /// Total meridian perimeter in metres (used by `UvMode::Intrinsic` so V is metres).
+        /// Total meridian perimeter in metres: the length one unit of V stands for.
         perimeter_metres: f64,
     },
 }
 
-fn profile_bounds_2d(pts: &[[f64; 2]]) -> (DVec2, DVec2) {
-    let mut lo = DVec2::splat(f64::INFINITY);
-    let mut hi = DVec2::splat(f64::NEG_INFINITY);
-    for &p in pts {
-        let v = DVec2::from_array(p);
-        lo = lo.min(v);
-        hi = hi.max(v);
-    }
-    if !lo.is_finite() || !hi.is_finite() {
-        return (DVec2::splat(-0.5), DVec2::ONE);
-    }
-    (lo, (hi - lo).max(DVec2::splat(1e-6)))
-}
-
 impl IntrinsicUvField {
     /// Build a spine UV field from `Sweep` parameters.
-    #[must_use]
-    pub fn from_sweep(profile: &[[f64; 2]], path: &[[f64; 3]], closed: bool) -> Option<Self> {
-        let min_pts = if closed { 3 } else { 2 };
-        if path.len() < min_pts {
-            return None;
-        }
-        let pts: Vec<DVec3> = path.iter().copied().map(DVec3::from_array).collect();
-        let seg_count = if closed { pts.len() } else { pts.len() - 1 };
-        let mut seg_dirs = Vec::with_capacity(seg_count);
-        let mut seg_lens = Vec::with_capacity(seg_count);
-        for i in 0..seg_count {
-            let d = pts[(i + 1) % pts.len()] - pts[i];
-            let len = d.length();
-            if len <= 1e-9 {
-                return None;
-            }
-            seg_dirs.push(d / len);
-            seg_lens.push(len);
-        }
-        let up0 = if seg_dirs[0].y.abs() < 0.99 {
-            DVec3::Y
-        } else {
-            DVec3::Z
-        };
-        let mut r = seg_dirs[0].cross(up0).normalize();
-        let mut origins = Vec::with_capacity(seg_count + 1);
-        let mut rights = Vec::with_capacity(seg_count + 1);
-        let mut ups = Vec::with_capacity(seg_count + 1);
-        let mut arcs = Vec::with_capacity(seg_count + 1);
-        let mut acc = 0.0;
-
-        for i in 0..=seg_count {
-            let t_curr = seg_dirs[i.min(seg_count - 1)];
-            if i > 0 && i < seg_count {
-                let t_prev = seg_dirs[i - 1];
-                let dot = t_prev.dot(t_curr).clamp(-1.0, 1.0);
-                if dot < 0.999_999_999
-                    && let Some(axis) = t_prev.cross(t_curr).try_normalize()
-                {
-                    r = (DQuat::from_axis_angle(axis, dot.acos()) * r).normalize();
-                }
-                r = (r - t_curr * r.dot(t_curr)).normalize();
-            }
-            let u = r.cross(t_curr).normalize();
-            origins.push(pts[i % pts.len()]);
-            rights.push(r);
-            ups.push(u);
-            arcs.push(acc);
-            if i < seg_count {
-                acc += seg_lens[i];
-            }
-        }
-        let (cap_min, cap_span) = profile_bounds_2d(profile);
-        Some(Self::Spine {
-            origins,
-            rights,
-            ups,
-            arcs,
-            closed,
-            cap_min,
-            cap_span,
-        })
+    ///
+    /// # Errors
+    ///
+    /// Returns an error description if the sweep is degenerate, turns too
+    /// sharply, or folds through itself.
+    pub fn from_sweep(
+        profile: &[[f64; 2]],
+        path: &[[f64; 3]],
+        closed: bool,
+        scale_end: f64,
+        twist_degrees: f64,
+    ) -> Result<Self, String> {
+        crate::sweep::sweep_surface(profile, path, closed, scale_end, twist_degrees)
+            .map(|surface| Self::Spine(SpineUvField { surface }))
     }
 
     /// Build a spine UV field from `Loft` stations.
-    #[must_use]
-    pub fn from_loft(stations: &[LoftStation], closed: bool) -> Option<Self> {
-        let min_st = if closed { 3 } else { 2 };
-        if stations.len() < min_st {
-            return None;
-        }
-        let seg_count = if closed {
-            stations.len()
-        } else {
-            stations.len() - 1
-        };
-        let mut origins = Vec::with_capacity(seg_count + 1);
-        let mut rights = Vec::with_capacity(seg_count + 1);
-        let mut ups = Vec::with_capacity(seg_count + 1);
-        let mut arcs = Vec::with_capacity(seg_count + 1);
-        let mut acc = 0.0;
-        for i in 0..=seg_count {
-            let st = &stations[i % stations.len()];
-            origins.push(st.pose.translation);
-            rights.push(st.pose.rotation * DVec3::X);
-            ups.push(st.pose.rotation * DVec3::Y);
-            arcs.push(acc);
-            if i < seg_count {
-                let next = &stations[(i + 1) % stations.len()];
-                acc += st.pose.translation.distance(next.pose.translation);
-            }
-        }
-        let (cap_min, cap_span) = stations[0]
-            .profile
-            .evaluate("loft.stations[0].profile")
-            .map_or((DVec2::splat(-0.5), DVec2::ONE), |eval| {
-                profile_bounds_2d(&eval.outer)
-            });
-        Some(Self::Spine {
-            origins,
-            rights,
-            ups,
-            arcs,
-            closed,
-            cap_min,
-            cap_span,
-        })
+    ///
+    /// # Errors
+    ///
+    /// Returns an error description if a station is degenerate or the loft
+    /// folds or tangles between two stations.
+    pub fn from_loft(stations: &[LoftStation], closed: bool) -> Result<Self, String> {
+        loft_surface(stations, closed).map(|surface| Self::Spine(SpineUvField { surface }))
     }
 
     /// Build a revolution UV field from `[radius, height]` vertices.
@@ -686,100 +1086,14 @@ impl IntrinsicUvField {
     /// for `Spine` and `Revolve`) on a triangle in primitive-local space.
     #[must_use]
     pub fn project_local_triangle(&self, local_pts: [DVec3; 3]) -> Option<[[f64; 2]; 3]> {
-        let centroid = (local_pts[0] + local_pts[1] + local_pts[2]) / 3.0;
-        let face_n = (local_pts[1] - local_pts[0])
-            .cross(local_pts[2] - local_pts[0])
-            .try_normalize()?;
-
         match self {
-            Self::Spine {
-                origins,
-                rights,
-                ups,
-                arcs,
-                closed,
-                cap_min,
-                cap_span,
-            } => {
-                let seg_count = origins.len().checked_sub(1)?;
-                if seg_count == 0 {
-                    return None;
-                }
-                if !*closed {
-                    let t_start = (origins[1] - origins[0]).try_normalize()?;
-                    if face_n.dot(-t_start) > 0.9
-                        && (centroid - origins[0]).dot(t_start).abs() < 1e-3
-                    {
-                        return Some(local_pts.map(|p| {
-                            let d = p - origins[0];
-                            let rel = DVec2::new(d.dot(rights[0]), d.dot(ups[0]));
-                            let uv = ((rel - *cap_min) / *cap_span).clamp(DVec2::ZERO, DVec2::ONE);
-                            [arcs[0] + uv.x * cap_span.x, uv.y]
-                        }));
-                    }
-                    let last = seg_count;
-                    let t_end = (origins[last] - origins[last - 1]).try_normalize()?;
-                    if face_n.dot(t_end) > 0.9 && (centroid - origins[last]).dot(t_end).abs() < 1e-3
-                    {
-                        return Some(local_pts.map(|p| {
-                            let d = p - origins[last];
-                            let rel = DVec2::new(d.dot(rights[last]), d.dot(ups[last]));
-                            let uv = ((rel - *cap_min) / *cap_span).clamp(DVec2::ZERO, DVec2::ONE);
-                            [(arcs[last] - (1.0 - uv.x) * cap_span.x).max(0.0), uv.y]
-                        }));
-                    }
-                }
-
-                let mut best_seg = 0;
-                let mut best_dist_sq = f64::INFINITY;
-                for s in 0..seg_count {
-                    let a = origins[s];
-                    let b = origins[s + 1];
-                    let ab = b - a;
-                    let len_sq = ab.length_squared();
-                    let f = if len_sq > 1e-18 {
-                        ((centroid - a).dot(ab) / len_sq).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    let d_sq = centroid.distance_squared(a + ab * f);
-                    if d_sq < best_dist_sq {
-                        best_dist_sq = d_sq;
-                        best_seg = s;
-                    }
-                }
-
-                let a = origins[best_seg];
-                let b = origins[best_seg + 1];
-                let ab = b - a;
-                let seg_len = ab.length().max(1e-12);
-                let dir = ab / seg_len;
-                let r_axis = (rights[best_seg] + rights[best_seg + 1]).normalize_or_zero();
-                let u_axis = (ups[best_seg] + ups[best_seg + 1]).normalize_or_zero();
-
-                let mut raw_u = [0.0_f64; 3];
-                let mut raw_t = [0.0_f64; 3];
-                for k in 0..3 {
-                    let rel = local_pts[k] - a;
-                    let f = (rel.dot(dir) / seg_len).clamp(0.0, 1.0);
-                    raw_u[k] = arcs[best_seg] + (arcs[best_seg + 1] - arcs[best_seg]) * f;
-                    let radial = local_pts[k] - (a + dir * (f * seg_len));
-                    let x = radial.dot(r_axis);
-                    let y = radial.dot(u_axis);
-                    raw_t[k] = y.atan2(x).rem_euclid(TAU) / TAU;
-                }
-                unwrap_unit_seam(&mut raw_t);
-                Some([
-                    [raw_u[0], raw_t[0]],
-                    [raw_u[1], raw_t[1]],
-                    [raw_u[2], raw_t[2]],
-                ])
-            }
+            Self::Spine(field) => field.surface.project(local_pts),
             Self::Revolve {
                 profile,
                 meridian_t,
-                perimeter_metres,
+                ..
             } => {
+                let centroid = (local_pts[0] + local_pts[1] + local_pts[2]) / 3.0;
                 let radii = local_pts.map(|p| p.x.hypot(p.z));
                 let max_idx = if radii[1] > radii[0] && radii[1] >= radii[2] {
                     1
@@ -792,24 +1106,15 @@ impl IntrinsicUvField {
                 let ref_ang = angle_of(local_pts[max_idx]);
                 let mean_r = (radii[0] + radii[1] + radii[2]) / 3.0;
                 let mut unwrapped_ang = [ref_ang; 3];
-                let mut sum_ang = 0.0;
-                let mut cnt_ang = 0_u32;
                 for k in 0..3 {
                     if radii[k] > 1e-8 {
                         let mut d = angle_of(local_pts[k]) - ref_ang;
                         d -= TAU * (d / TAU).round();
                         unwrapped_ang[k] = ref_ang + d;
-                        sum_ang += unwrapped_ang[k];
-                        cnt_ang += 1;
                     }
                 }
-                let apex_ang = if cnt_ang > 0 {
-                    sum_ang / f64::from(cnt_ang)
-                } else {
-                    ref_ang
-                };
 
-                // Find closest meridian edge to the triangle's `(mean_r, mean_y)` centroid!
+                // Find closest meridian edge to the triangle's `(mean_r, mean_y)` centroid.
                 let c_ry = DVec2::new(mean_r, centroid.y);
                 let n = profile.len();
                 let mut best_edge = 0;
@@ -837,20 +1142,14 @@ impl IntrinsicUvField {
 
                 let mut out = [[0.0_f64; 2]; 3];
                 for k in 0..3 {
-                    let ang = if radii[k] > 1e-8 {
-                        unwrapped_ang[k]
-                    } else {
-                        apex_ang
-                    };
                     let ry = DVec2::new(radii[k], local_pts[k].y);
                     let f = ((ry - pa).dot(ab) / len_sq).clamp(0.0, 1.0);
                     let t_norm = meridian_t[best_edge]
                         + (meridian_t[best_edge + 1] - meridian_t[best_edge]) * f;
-                    // Store normalized `[0, 1]` in V so both `TrimBand` and `Intrinsic`
-                    // (scaled by perimeter if desired, or directly in `[0, 1]` like `Sweep`)
-                    // map meridian rings without stretching horizontal lips!
-                    let _ = perimeter_metres;
-                    out[k] = [-ang * mean_r, t_norm];
+                    // U is the vertex's own arc round the axis, angle times
+                    // its own radius, so every triangle sharing a vertex
+                    // gives it the same U; a vertex on the axis has none.
+                    out[k] = [-unwrapped_ang[k] * radii[k], t_norm];
                 }
                 Some(out)
             }
@@ -858,6 +1157,10 @@ impl IntrinsicUvField {
     }
 }
 
+/// Bring a triangle's perimeter parameters onto one side of the seam: each
+/// corner is moved by whole turns to within half a turn of the first, and
+/// then the triangle is shifted by whole turns so its smallest value lies in
+/// `[0, 1)`.
 fn unwrap_unit_seam(ts: &mut [f64; 3]) {
     let base = ts[0];
     for t in &mut ts[1..] {
@@ -865,12 +1168,46 @@ fn unwrap_unit_seam(ts: &mut [f64; 3]) {
         d -= d.round();
         *t = base + d;
     }
-    let min_t = ts[0].min(ts[1]).min(ts[2]);
-    if min_t < 0.0 {
-        for t in ts {
-            *t += 1.0;
-        }
+    let shift = ts[0].min(ts[1]).min(ts[2]).floor();
+    for t in ts {
+        *t -= shift;
     }
+}
+
+/// Map one triangle's intrinsic `[s, t]` UVs into a horizontal trim band
+/// `[s * u_scale, v_min + t * (v_max - v_min)]`.
+///
+/// `t` is brought into the band per triangle, not per corner: the triangle is
+/// shifted by whole turns so its smallest `t` lies in `[0, 1)`, and what then
+/// still lies past the top of the band is clamped to it. Wrapping each corner
+/// on its own would send one corner of a triangle on the seam to the far edge
+/// of the band and smear the whole strip across it.
+#[must_use]
+pub fn map_trim_band(
+    uvs: [[f64; 2]; 3],
+    v_min: f64,
+    v_max: f64,
+    u_scale: f64,
+) -> Option<[[f64; 2]; 3]> {
+    if !(v_min.is_finite()
+        && v_max.is_finite()
+        && v_max > v_min
+        && u_scale.is_finite()
+        && u_scale > 0.0
+        && uvs.iter().flatten().all(|v| v.is_finite()))
+    {
+        return None;
+    }
+    let shift = uvs[0][1].min(uvs[1][1]).min(uvs[2][1]).floor();
+    let mapped = uvs.map(|[s, t]| {
+        let t_norm = (t - shift).clamp(0.0, 1.0);
+        [s * u_scale, v_min + t_norm * (v_max - v_min)]
+    });
+    mapped
+        .iter()
+        .flatten()
+        .all(|v| v.is_finite())
+        .then_some(mapped)
 }
 
 #[cfg(test)]
@@ -881,6 +1218,7 @@ fn unwrap_unit_seam(ts: &mut [f64; 3]) {
 )]
 mod tests {
     use super::*;
+    use std::f64::consts::PI;
 
     fn assert_closed_watertight(mesh: &TriangleMesh) {
         let mut copy = mesh.clone();
@@ -929,5 +1267,139 @@ mod tests {
         validate_loft(&blade, false, "blade").unwrap();
         let (_, _, mesh) = tessellate_loft(&blade, false, 45.0).unwrap();
         assert_closed_watertight(&mesh);
+    }
+
+    #[test]
+    fn a_loft_between_different_vertex_counts_keeps_every_station_corner() {
+        let stations = vec![
+            LoftStation::at_y(0.0, Profile2D::centered_rect([0.8, 0.8])),
+            LoftStation::at_y(1.0, Profile2D::circle(0.42, 36)),
+        ];
+        let (positions, _, mesh) = tessellate_loft(&stations, false, 45.0).unwrap();
+        assert_closed_watertight(&mesh);
+        // `at_y` lays profile `[x, y]` on world `[x, 0, -y]`.
+        for corner in [[-0.4, -0.4], [0.4, -0.4], [0.4, 0.4], [-0.4, 0.4]] {
+            let world = DVec3::new(corner[0], 0.0, -corner[1]);
+            assert!(
+                positions.iter().any(|p| p.distance(world) < 1e-12),
+                "square corner {corner:?} was cut off by resampling"
+            );
+        }
+        // Every circle vertex survives too.
+        for k in 0..36 {
+            let ang = TAU * f64::from(k) / 36.0;
+            let world = DVec3::new(0.42 * ang.cos(), 1.0, -0.42 * ang.sin());
+            assert!(
+                positions.iter().any(|p| p.distance(world) < 1e-9),
+                "circle vertex {k} was moved by resampling"
+            );
+        }
+    }
+
+    #[test]
+    fn a_loft_whose_stations_cross_each_others_planes_is_refused_by_station() {
+        // The second station is tilted so far that the wide first ring reaches
+        // past its plane.
+        let stations = vec![
+            LoftStation::at_z(0.0, Profile2D::centered_rect([2.0, 0.2])),
+            LoftStation::frame(
+                [0.0, 0.0, 0.1],
+                [0.6, 0.0, 0.8],
+                [0.0, 1.0, 0.0],
+                Profile2D::centered_rect([2.0, 0.2]),
+            ),
+        ];
+        let err = validate_loft(&stations, false, "loft").unwrap_err();
+        assert_eq!(err.path, "loft.stations[1]");
+        assert!(err.reason.contains("folds"), "{}", err.reason);
+    }
+
+    #[test]
+    fn a_loft_that_rotates_half_a_turn_between_two_stations_is_refused_as_tangled() {
+        // Ring alignment works on the 2D profiles, so a half turn given by the
+        // second station's pose is not undone, and every column of the
+        // surface passes through the axis halfway along.
+        let rect = Profile2D::centered_rect([0.9, 0.3]);
+        let half_turn = Pose::at([0.0, 0.0, 1.0]).rotated(DQuat::from_rotation_z(PI));
+        let stations = vec![
+            LoftStation::at_z(0.0, rect.clone()),
+            LoftStation::new(half_turn, rect),
+        ];
+        let err = validate_loft(&stations, false, "loft").unwrap_err();
+        assert_eq!(err.path, "loft.stations[1]");
+        assert!(err.reason.contains("crosses itself"), "{}", err.reason);
+    }
+
+    #[test]
+    fn a_point_off_the_surface_is_found_in_a_few_segments_not_the_whole_surface() {
+        // A deformer moves a solid's points off the surface its UV field was
+        // built from; each of them must still find its nearest point without
+        // examining every triangle.
+        let circle: Vec<[f64; 2]> = (0..24)
+            .map(|k| {
+                let a = TAU * f64::from(k) / 24.0;
+                [0.1 * a.cos(), 0.1 * a.sin()]
+            })
+            .collect();
+        let arc: Vec<[f64; 3]> = (0..=64)
+            .map(|k| {
+                let a = FRAC_PI_2 * f64::from(k) / 64.0;
+                [2.0 * a.cos(), 0.0, 2.0 * a.sin()]
+            })
+            .collect();
+        let surface = crate::sweep::sweep_surface(&circle, &arc, false, 1.0, 0.0).unwrap();
+        let total = surface.triangles.len();
+        let lifted = |k: f64, radius: f64| {
+            let a = FRAC_PI_2 * k / 64.0;
+            DVec3::new(radius * a.cos(), 0.02, radius * a.sin())
+        };
+        for point in [
+            lifted(5.5, 2.13),
+            lifted(31.5, 1.85),
+            lifted(60.2, 2.2),
+            DVec3::new(1.0, 0.5, 1.0),
+        ] {
+            let near = surface.lookup(point, DVec3::Y);
+            let exhaustive = surface
+                .triangles
+                .iter()
+                .map(|t| {
+                    let [a, b, c] = t.corners.map(|i| surface.positions[i as usize]);
+                    closest_on_triangle(point, a, b, c).0.distance(point)
+                })
+                .fold(f64::INFINITY, f64::min);
+            assert!(
+                (near.distance - exhaustive).abs() < 1e-12,
+                "{point}: found {} but the nearest is {exhaustive}",
+                near.distance
+            );
+            assert!(
+                near.visited * 4 < total,
+                "{point}: examined {} of {total} triangles",
+                near.visited
+            );
+        }
+    }
+
+    #[test]
+    fn the_seam_unwrap_keeps_a_triangle_beside_its_first_corner_and_inside_one_turn() {
+        let mut ts = [1.0, 0.1, 0.1];
+        unwrap_unit_seam(&mut ts);
+        assert!(ts[0] == 0.0 && (ts[1] - 0.1).abs() < 1e-12, "{ts:?}");
+        let mut ts = [0.9, 0.0, 0.0];
+        unwrap_unit_seam(&mut ts);
+        assert!(
+            (ts[1] - 1.0).abs() < 1e-12 && (ts[2] - 1.0).abs() < 1e-12,
+            "{ts:?}"
+        );
+    }
+
+    #[test]
+    fn the_trim_band_keeps_a_seam_triangle_together() {
+        let seam = [[0.0, 0.98], [1.0, 1.0 + 1e-12], [1.0, 0.98]];
+        let mapped = map_trim_band(seam, 0.25, 0.5, 1.0).unwrap();
+        for [_, v] in mapped {
+            assert!((0.49..=0.5).contains(&v), "seam corner wrapped to {v}");
+        }
     }
 }

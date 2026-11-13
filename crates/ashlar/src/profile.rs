@@ -140,7 +140,8 @@ pub enum ArchStyle {
     #[default]
     Round,
     /// Two-centred Gothic pointed arch (Drop, Equilateral, or Lancet depending
-    /// on `rise / width`, tangent to vertical jambs at the springing line).
+    /// on `rise / width`, tangent to vertical jambs at the springing line;
+    /// `rise >= width * 0.5`).
     Pointed,
     /// Inflected S-curve Venetian / Flamboyant Gothic ogee crown.
     Ogee,
@@ -1181,12 +1182,21 @@ fn evaluate_arch(
         path,
         "arch requires between 4 and 1024 crown segments",
     )?;
-    if matches!(style, ArchStyle::Round) {
-        require(
+    match style {
+        ArchStyle::Round => require(
             rise <= width * 0.5 + 1e-9,
             path,
             "round arch rise must not exceed half the width (use ArchStyle::Pointed for taller crowns)",
-        )?;
+        )?,
+        // Below half the width the two arcs' centres cross the middle and
+        // each arc climbs above the apex before coming down to it, an M
+        // instead of a point.
+        ArchStyle::Pointed => require(
+            rise >= width * 0.5 - 1e-9,
+            path,
+            "pointed arch rise must be at least half the width (use ArchStyle::Round for flatter crowns)",
+        )?,
+        ArchStyle::Ogee => {}
     }
     require(
         wall_height + rise > 1e-6,
@@ -1354,9 +1364,15 @@ fn offset_ccw_ring(
         normals.push(DVec2::new(dir.y, -dir.x));
     }
 
+    // `spans[i]` is the range of `raw` that vertex `i` became: one point, or
+    // two or more where an expanding corner is bevelled, rounded or clipped.
+    // Offset edge `i` runs from the last point of vertex `i` to the first
+    // point of vertex `i + 1`.
     let mut raw = Vec::with_capacity(n * 3);
+    let mut spans = Vec::with_capacity(n);
     for i in 0..n {
         let p = ring_ccw[i];
+        let first = raw.len();
         let n_prev = normals[(i + n - 1) % n];
         let n_curr = normals[i];
         // Positive `turn` means a convex CCW turn; multiplying by `delta` tells
@@ -1399,18 +1415,36 @@ fn offset_ccw_ring(
                 }
             }
         } else {
+            // The two offset edges meet on the bisector, `delta / cos(half
+            // angle)` from the corner. That is the exact offset however sharp
+            // the corner; if it overshoots the neighbouring edges, those
+            // edges reverse and the check below refuses the offset.
             let sum = n_prev + n_curr;
-            if let Some(bis) = sum.try_normalize() {
-                let cos_half = bis.dot(n_curr).max(0.2);
-                raw.push(p + bis * (delta / cos_half));
-            } else {
-                raw.push(p + n_curr * delta);
-            }
+            let bis = sum.try_normalize().ok_or_else(|| ValidationError {
+                path: path.into(),
+                reason: "profile offset is undefined at a corner that turns back on itself".into(),
+            })?;
+            raw.push(p + bis * (delta / bis.dot(n_curr)));
         }
+        spans.push(first..raw.len());
+    }
+
+    // An offset larger than the local feature size turns edges round. The
+    // ring's signed area alone cannot tell: a square offset inwards by more
+    // than its half-width turns inside out twice and comes back
+    // counter-clockwise, as the ring a smaller offset would give.
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let source = ring_ccw[j] - ring_ccw[i];
+        let offset = raw[spans[j].start] - raw[spans[i].end - 1];
+        require(
+            offset.dot(source) > 1e-12 * source.length_squared(),
+            path,
+            "profile offset is larger than the profile allows: an offset edge turns round",
+        )?;
     }
 
     let cleaned = clean_ccw_ring(&raw, path)?;
-    // Verify the offset did not invert the polygon (e.g. inward offset larger than half-width).
     let raw_area = signed_area_2d(&raw);
     require(
         raw_area > 1e-12,
@@ -1458,8 +1492,21 @@ fn dvec2_rings_intersect(a: &[DVec2], b: &[DVec2]) -> bool {
 }
 
 fn validate_simple_ring(ring: &[DVec2], path: &str) -> Result<(), ValidationError> {
+    require(
+        ring.len() >= 3,
+        path,
+        "profile requires at least 3 vertices",
+    )?;
+    require(
+        ring_is_simple(ring),
+        path,
+        "evaluated profile self-intersects",
+    )
+}
+
+/// Whether no two non-adjacent edges of a closed ring meet.
+pub(crate) fn ring_is_simple(ring: &[DVec2]) -> bool {
     let n = ring.len();
-    require(n >= 3, path, "profile requires at least 3 vertices")?;
     for i in 0..n {
         let a = ring[i];
         let b = ring[(i + 1) % n];
@@ -1467,14 +1514,12 @@ fn validate_simple_ring(ring: &[DVec2], path: &str) -> Result<(), ValidationErro
             if j == i + 1 || (i == 0 && j == n - 1) {
                 continue;
             }
-            require(
-                !seg_intersects(a, b, ring[j], ring[(j + 1) % n]),
-                path,
-                "evaluated profile self-intersects",
-            )?;
+            if seg_intersects(a, b, ring[j], ring[(j + 1) % n]) {
+                return false;
+            }
         }
     }
-    Ok(())
+    n >= 3
 }
 
 #[cfg(test)]

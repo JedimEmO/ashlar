@@ -443,7 +443,11 @@ pub enum Shape {
         solid: Box<Geometry>,
         /// Orientation-preserving spatial warp.
         deformer: Deformer,
-        /// Optional maximum triangle edge length in metres before warping (`0.0` = no pre-refinement).
+        /// Longest triangle edge in metres before warping, so flat faces can
+        /// bend: `0.0` warps the solid's own vertices without refining, and
+        /// any other value must be at least `0.005`. The mesher refuses a
+        /// refinement that would plainly exceed its triangle budget before
+        /// running it.
         #[serde(default, skip_serializing_if = "is_zero_angle")]
         max_edge: f64,
     },
@@ -729,7 +733,9 @@ impl Geometry {
     /// # Errors
     ///
     /// Returns a [`ValidationError`] if `spine` is invalid or link dimensions
-    /// are degenerate (`link_length <= 3.5 * wire_radius` or `link_width <= 2.4 * wire_radius`).
+    /// are degenerate: `link_width <= 4 * wire_radius` bends the wire round a
+    /// centre line tighter than the wire itself, and `link_length` must be at
+    /// least `link_width` and more than `3.5 * wire_radius`.
     pub fn chain_along(
         spine: &Spine3D,
         link_length: f64,
@@ -742,12 +748,12 @@ impl Geometry {
             wire_radius.is_finite()
                 && wire_radius > 0.0
                 && link_width.is_finite()
-                && link_width > 2.4 * wire_radius
+                && link_width > 4.0 * wire_radius
                 && link_length.is_finite()
                 && link_length >= link_width
                 && link_length > 3.5 * wire_radius,
             "chain",
-            "chain requires wire_radius > 0, link_width > 2.4 * wire_radius, and link_length >= max(link_width, 3.5 * wire_radius)",
+            "chain requires wire_radius > 0, link_width > 4 * wire_radius (the wire's bend radius must exceed the wire), and link_length >= max(link_width, 3.5 * wire_radius)",
         )?;
         require(
             (4..=64).contains(&wire_segments),
@@ -795,6 +801,13 @@ impl Geometry {
         }
         let wire_profile = Profile2D::circle(wire_radius, wire_segments);
         let template_link = Self::sweep_curve_closed(wire_profile, Spine3D::polyline(clean_ring));
+        // The link's ends are sampled coarsely, and a wire only a little
+        // thinner than its bend can still fold there; refuse it here rather
+        // than when the chain is meshed.
+        template_link.check().map_err(|e| ValidationError {
+            path: "chain".into(),
+            reason: e.reason,
+        })?;
 
         let pitch = (link_length - 2.6 * wire_radius).max(wire_radius * 1.5);
         #[expect(
@@ -1325,6 +1338,7 @@ impl Geometry {
 
     /// Apply a smooth spatial [`Deformer`] after refining long mesh edges to at
     /// most `max_edge` metres so curved silhouettes stay smooth and watertight.
+    /// A `max_edge` of `0.0` warps the solid's own vertices without refining.
     pub fn deform(self, deformer: Deformer, max_edge: f64) -> Self {
         Self::new(Shape::Deform {
             solid: Box::new(self),
@@ -1603,9 +1617,9 @@ impl Geometry {
                 max_edge,
             } => {
                 require(
-                    max_edge.is_finite() && *max_edge >= 0.005,
+                    max_edge.is_finite() && (*max_edge == 0.0 || *max_edge >= 0.005),
                     &format!("{path}.max_edge"),
-                    "deform max_edge must be finite and at least 0.005 m",
+                    "deform max_edge must be 0 (no refinement) or at least 0.005 m",
                 )?;
                 deformer.validate(&format!("{path}.deformer"))?;
                 solid.validate(
@@ -1920,6 +1934,28 @@ pub fn resolve_extrusion(
         }
         let max_inset = ((max_x - min_x).min(max_z - min_z)) * 0.5;
         validate_cap_bevel(b, max_inset, depth, &format!("{path}.bevel"))?;
+        // The bevel is cut by a cutter mitred round every ring of the outline,
+        // and a corner too sharp to mitre would leave it under-cut there.
+        let rings = std::iter::once(("outline", &outer))
+            .chain(resolved_holes.iter().map(|hole| ("hole", hole)));
+        for (index, (which, ring)) in rings.enumerate() {
+            let points: Vec<DVec3> = ring.iter().map(|&[x, z]| DVec3::new(x, 0.0, z)).collect();
+            if let Some(corner) = crate::sweep::corner_past_mitre_limit(&points, true) {
+                let ring_name = if index == 0 {
+                    which.to_string()
+                } else {
+                    format!("{which} {}", index - 1)
+                };
+                return Err(ValidationError {
+                    path: format!("{path}.bevel"),
+                    reason: format!(
+                        "{ring_name} corner {corner} is sharper than a cap bevel can follow: \
+                         its cutter turns more than about {} degrees there",
+                        crate::sweep::MAX_TURN_DEGREES
+                    ),
+                });
+            }
+        }
     }
     Ok((outer, resolved_holes))
 }
@@ -2276,6 +2312,28 @@ fn validate_sweep(
             "closed sweep path reverses 180 degrees at closure",
         )?;
     }
+    // A closed sweep's last ring is its first, so it can neither taper nor
+    // twist by anything but whole turns; anything else would unwind across
+    // the final segment.
+    require(
+        !closed || (scale_end - 1.0).abs() <= 1e-12,
+        &format!("{path}.scale_end"),
+        "a closed sweep cannot taper: scale_end must be 1",
+    )?;
+    require(
+        !closed || crate::sweep::is_whole_turns(twist_degrees),
+        &format!("{path}.twist_degrees"),
+        "a closed sweep can only twist by whole turns",
+    )?;
+    // The faults that matter (a turn too sharp to mitre, a bend tighter than
+    // the profile, a twist that tangles) only show once the rings stand in
+    // 3D, so the surface is built here, as the mesher will build it.
+    crate::sweep::sweep_surface(profile, spine, closed, scale_end, twist_degrees).map_err(
+        |reason| ValidationError {
+            path: format!("{path}.path"),
+            reason,
+        },
+    )?;
     Ok(())
 }
 

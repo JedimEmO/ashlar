@@ -328,7 +328,7 @@ mod tests {
         };
         bend.validate("bend").unwrap();
         // With span = pi/2 and theta = pi/2, radius = 1.0:
-        // neutral point (pi/2, 0, 0) maps to (1.0, 1.0, 0.0)!
+        // neutral point (pi/2, 0, 0) maps to (1.0, 1.0, 0.0).
         let out = bend.apply_point(DVec3::new(std::f64::consts::FRAC_PI_2, 0.0, 0.0));
         assert!(
             (out - DVec3::new(1.0, 1.0, 0.0)).length() < 1e-9,

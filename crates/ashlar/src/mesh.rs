@@ -597,7 +597,9 @@ pub enum UvMode {
     Triplanar,
     /// Preserve generator-authored intrinsic UVs (such as `[arc_length,
     /// profile_perimeter]` on [`Shape::Sweep`](crate::Shape::Sweep) or organic
-    /// generators) instead of overwriting them with a world projection.
+    /// generators) instead of overwriting them with a world projection. The
+    /// exception to one unit per metre: a sweep's or loft's V is its profile
+    /// perimeter normalised to `[0, 1]`, so a trim band can take it.
     Intrinsic,
     /// Map intrinsic `[s, t]` (or planar fallback) coordinates into a
     /// horizontal trim-sheet band `[s * u_scale, v_min + t * (v_max - v_min)]`.
@@ -966,26 +968,6 @@ fn dominant_axis(points: [DVec3; 3]) -> Option<Axis> {
     })
 }
 
-fn map_trim_uv([s, t]: [f64; 2], v_min: f64, v_max: f64, u_scale: f64) -> Option<[f64; 2]> {
-    if !(s.is_finite()
-        && t.is_finite()
-        && v_min.is_finite()
-        && v_max.is_finite()
-        && v_max > v_min
-        && u_scale.is_finite()
-        && u_scale > 0.0)
-    {
-        return None;
-    }
-    let t_norm = if (0.0..=1.0).contains(&t) {
-        t
-    } else {
-        t.rem_euclid(1.0)
-    };
-    let mapped = [s * u_scale, v_min + t_norm * (v_max - v_min)];
-    (mapped[0].is_finite() && mapped[1].is_finite()).then_some(mapped)
-}
-
 /// Project one triangle under the given mode.
 pub fn project_uvs(points: [DVec3; 3], mode: UvMode) -> Option<[[f64; 2]; 3]> {
     match mode {
@@ -997,14 +979,7 @@ pub fn project_uvs(points: [DVec3; 3], mode: UvMode) -> Option<[[f64; 2]; 3]> {
             v_min,
             v_max,
             u_scale,
-        } => {
-            let base = planar_uvs(points)?;
-            Some([
-                map_trim_uv(base[0], v_min, v_max, u_scale)?,
-                map_trim_uv(base[1], v_min, v_max, u_scale)?,
-                map_trim_uv(base[2], v_min, v_max, u_scale)?,
-            ])
-        }
+        } => crate::loft::map_trim_band(planar_uvs(points)?, v_min, v_max, u_scale),
     }
 }
 
@@ -1028,12 +1003,15 @@ impl TriangleMesh {
                 if self.uvs.len() != self.positions.len() {
                     return false;
                 }
+                // The band is fitted per triangle, so a vertex shared by two
+                // triangles may map differently in each.
+                self.unweld();
                 let mut mapped = Vec::with_capacity(self.uvs.len());
-                for &uv in &self.uvs {
-                    let Some(next) = map_trim_uv(uv, v_min, v_max, u_scale) else {
+                for uvs in self.uvs.as_chunks::<3>().0 {
+                    let Some(next) = crate::loft::map_trim_band(*uvs, v_min, v_max, u_scale) else {
                         return false;
                     };
-                    mapped.push(next);
+                    mapped.extend_from_slice(&next);
                 }
                 self.uvs = mapped;
                 true

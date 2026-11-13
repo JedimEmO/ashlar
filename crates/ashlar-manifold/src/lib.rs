@@ -99,6 +99,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use ashlar::sweep::CapBevelCutter;
 use ashlar::{
     Binding, Building, CapBevel, Collision, ConvexSolid, Element, ElementCollider, ElementMesh,
     FaceOrigin, FaceSource, Geometry, GeometryMesher, GroupBatch, GroupMembers, GroupMesh,
@@ -486,29 +487,29 @@ impl ManifoldMesher {
                     path,
                 )
                 .map_err(|e| error(&e.path, e.reason))?;
-                let result = sweep_to_manifold(
+                let field = IntrinsicUvField::from_sweep(
                     &resolved_profile,
                     &resolved_spine,
                     *closed,
                     *scale_end,
                     *twist_degrees,
-                    self.sharp_angle,
                 )
-                .map_err(|reason| error(path, reason))?
-                .as_original();
-                self.check_solid(&result, path)?;
-                origins.register_uv_field(
-                    &result,
-                    IntrinsicUvField::from_sweep(&resolved_profile, &resolved_spine, *closed),
-                );
-                result
-            }
-            Shape::Loft { stations, closed } => {
-                let result = loft_to_manifold(stations, *closed, self.sharp_angle)
+                .map_err(|reason| error(path, reason))?;
+                let result = surface_solid(&field, self.sharp_angle, "sweep")
                     .map_err(|reason| error(path, reason))?
                     .as_original();
                 self.check_solid(&result, path)?;
-                origins.register_uv_field(&result, IntrinsicUvField::from_loft(stations, *closed));
+                origins.register_uv_field(&result, Some(field));
+                result
+            }
+            Shape::Loft { stations, closed } => {
+                let field = IntrinsicUvField::from_loft(stations, *closed)
+                    .map_err(|reason| error(path, reason))?;
+                let result = surface_solid(&field, self.sharp_angle, "loft")
+                    .map_err(|reason| error(path, reason))?
+                    .as_original();
+                self.check_solid(&result, path)?;
+                origins.register_uv_field(&result, Some(field));
                 result
             }
             Shape::Revolve {
@@ -624,8 +625,35 @@ impl ManifoldMesher {
                         "a portal cannot sit under an array, mirror or deform",
                     ));
                 }
-                let refined = source.refine_to_length(*max_edge);
-                self.check_solid(&refined, path)?;
+                let refined = if *max_edge > 0.0 {
+                    // Refining is allocated in full before any budget check
+                    // can see it, so the result's size is bounded first. A
+                    // refined triangle has edges no longer than `max_edge`,
+                    // so it covers at most an equilateral triangle's area of
+                    // that edge: the surface area over that is the fewest
+                    // triangles refinement can give.
+                    let fewest = source.surface_area() / (0.433 * max_edge * max_edge);
+                    #[expect(
+                        clippy::cast_precision_loss,
+                        reason = "a triangle budget is far below 2^52"
+                    )]
+                    let budget = self.max_triangles as f64;
+                    if fewest > budget {
+                        return Err(error(
+                            &format!("{path}.max_edge"),
+                            format!(
+                                "deform refinement to {max_edge} m would need at least \
+                                 {fewest:.0} triangles, over the budget of {}",
+                                self.max_triangles
+                            ),
+                        ));
+                    }
+                    let refined = source.refine_to_length(*max_edge);
+                    self.check_solid(&refined, path)?;
+                    refined
+                } else {
+                    source
+                };
                 let def = *deformer;
                 let warped =
                     refined.warp(|x, y, z| def.apply_point(DVec3::new(x, y, z)).to_array());
@@ -719,6 +747,29 @@ impl ManifoldMesher {
         Ok((result, sources, uv_fields))
     }
 
+    /// Finish a sweep or loft meshed directly, without the kernel. The kernel
+    /// still has to accept the surface as a closed solid, as it would inside a
+    /// boolean, so a surface that is only sound when meshed alone is refused
+    /// here too.
+    fn direct_surface(
+        &self,
+        mut mesh: TriangleMesh,
+        pose: Pose,
+        what: &str,
+    ) -> Result<TriangleMesh, MeshError> {
+        if mesh.triangle_count() > self.max_triangles {
+            return Err(error("geometry", "solid exceeds triangle budget"));
+        }
+        if manifold_from_triangle_mesh(&mesh).is_none() {
+            return Err(error(
+                "geometry",
+                format!("{what} surface is not a closed solid the kernel accepts"),
+            ));
+        }
+        apply_pose_and_weld(&mut mesh, pose, self.weld_tolerance);
+        Ok(mesh)
+    }
+
     fn check_solid(&self, solid: &Manifold, path: &str) -> Result<(), MeshError> {
         solid.status().map_err(|e| error(path, e))?;
         if solid.num_tri() > self.max_triangles {
@@ -758,7 +809,7 @@ impl GeometryMesher for ManifoldMesher {
                 "geometry",
             )
             .map_err(|e| error(&e.path, e.reason))?;
-            let mut mesh = ashlar::sweep::tessellate_sweep(
+            let mesh = ashlar::sweep::tessellate_sweep(
                 &resolved_profile,
                 &resolved_spine,
                 *closed,
@@ -767,21 +818,12 @@ impl GeometryMesher for ManifoldMesher {
                 self.sharp_angle,
             )
             .map_err(|reason| error("geometry", reason))?;
-            if mesh.triangle_count() > self.max_triangles {
-                return Err(error("geometry", "solid exceeds triangle budget"));
-            }
-            apply_pose_and_weld(&mut mesh, geometry.pose, self.weld_tolerance);
-            return Ok(mesh);
+            return self.direct_surface(mesh, geometry.pose, "sweep");
         }
         if let Shape::Loft { stations, closed } = &geometry.shape {
-            let (_, _, mut mesh) =
-                ashlar::loft::tessellate_loft(stations, *closed, self.sharp_angle)
-                    .map_err(|reason| error("geometry", reason))?;
-            if mesh.triangle_count() > self.max_triangles {
-                return Err(error("geometry", "solid exceeds triangle budget"));
-            }
-            apply_pose_and_weld(&mut mesh, geometry.pose, self.weld_tolerance);
-            return Ok(mesh);
+            let (_, _, mesh) = ashlar::loft::tessellate_loft(stations, *closed, self.sharp_angle)
+                .map_err(|reason| error("geometry", reason))?;
+            return self.direct_surface(mesh, geometry.pose, "loft");
         }
         let mut origins = Origins::default();
         let solid = self.evaluate(geometry, "geometry", &mut origins, Role::Body)?;
@@ -887,52 +929,21 @@ fn manifold_from_triangle_mesh(mesh: &TriangleMesh) -> Option<Manifold> {
     (m.status().is_ok() && !m.is_empty()).then_some(m)
 }
 
-fn sweep_to_manifold(
-    profile: &[[f64; 2]],
-    spine: &[[f64; 3]],
-    closed: bool,
-    scale_end: f64,
-    twist_degrees: f64,
+/// The solid a sweep or loft field was built from. The surface is the one the
+/// field answers UVs for, so the faces that survive a boolean map back onto
+/// it exactly. A surface the kernel will not take is an error: a stand-in
+/// solid built some other way would be a different shape.
+fn surface_solid(
+    field: &IntrinsicUvField,
     sharp_angle: f64,
+    what: &str,
 ) -> Result<Manifold, String> {
-    if let Ok(mesh) = ashlar::sweep::tessellate_sweep(
-        profile,
-        spine,
-        closed,
-        scale_end,
-        twist_degrees,
-        sharp_angle,
-    ) && let Some(fast) = manifold_from_triangle_mesh(&mesh)
-    {
-        return Ok(fast);
-    }
-    let prisms =
-        ashlar::sweep::sweep_prism_hulls(profile, spine, closed, scale_end, twist_degrees)?;
-    let hulls: Vec<Manifold> = prisms.iter().map(|pts| Manifold::hull_pts(pts)).collect();
-    Ok(match hulls.len() {
-        0 => Manifold::empty(),
-        1 => hulls.into_iter().next().expect("single hull"),
-        _ => Manifold::batch_union(&hulls),
-    })
-}
-
-fn loft_to_manifold(
-    stations: &[ashlar::LoftStation],
-    closed: bool,
-    sharp_angle: f64,
-) -> Result<Manifold, String> {
-    if let Ok((_, _, mesh)) = ashlar::loft::tessellate_loft(stations, closed, sharp_angle)
-        && let Some(fast) = manifold_from_triangle_mesh(&mesh)
-    {
-        return Ok(fast);
-    }
-    let prisms = ashlar::loft::loft_prism_hulls(stations, closed)?;
-    let hulls: Vec<Manifold> = prisms.iter().map(|pts| Manifold::hull_pts(pts)).collect();
-    Ok(match hulls.len() {
-        0 => Manifold::empty(),
-        1 => hulls.into_iter().next().expect("single hull"),
-        _ => Manifold::batch_union(&hulls),
-    })
+    let IntrinsicUvField::Spine(surface) = field else {
+        return Err(format!("{what} has no surface of its own"));
+    };
+    let mesh = surface.tessellate(sharp_angle)?;
+    manifold_from_triangle_mesh(&mesh)
+        .ok_or_else(|| format!("{what} surface is not a closed solid the kernel accepts"))
 }
 
 fn signed_xz_area(ring: &[[f64; 2]]) -> f64 {
@@ -974,14 +985,17 @@ fn extrusion_cap_bevel_cutter(
         let cutter_prof = bevel.extrusion_cutter_profile(is_top);
         for ring in &oriented_rings {
             let spine: Vec<[f64; 3]> = ring.iter().map(|&[x, z]| [x, y, z]).collect();
-            cutters.push(sweep_to_manifold(
-                &cutter_prof,
-                &spine,
-                true,
-                1.0,
-                0.0,
-                sharp_angle,
-            )?);
+            let cutter = ashlar::sweep::cap_bevel_cutter(&cutter_prof, &spine, sharp_angle)
+                .map_err(|reason| format!("cap bevel cannot follow the outline: {reason}"))?;
+            cutters.push(match cutter {
+                CapBevelCutter::Surface(mesh) => manifold_from_triangle_mesh(&mesh)
+                    .ok_or("cap bevel surface is not a closed solid the kernel accepts")?,
+                CapBevelCutter::Pieces(pieces) => {
+                    let hulls: Vec<Manifold> =
+                        pieces.iter().map(|p| Manifold::hull_pts(p)).collect();
+                    Manifold::batch_union(&hulls)
+                }
+            });
         }
     }
     Ok(match cutters.len() {
@@ -1164,8 +1178,24 @@ fn extract_solid(
     if kept_indices.is_empty() {
         return Err(error(path, "non-finite or degenerate output triangle"));
     }
-    let (kept_positions, kept_indices, kept_faces) =
-        ashlar::retriangulate_coplanar(&kept_positions, &kept_indices, &kept_faces);
+    // A sweep's or loft's UV is not affine across a flat face made of several
+    // of its triangles (U is constant along each mitred ring), so merging and
+    // retriangulating such a face would interpolate it differently from the
+    // primitive meshed alone. Its triangles each get a tag of their own, which
+    // keeps them out of the merge.
+    let keyed: Vec<_> = kept_faces
+        .iter()
+        .enumerate()
+        .map(|(index, &(source, uv_tag))| {
+            let own = uv_tag
+                .filter(|&run| matches!(*uv_runs[run].0, IntrinsicUvField::Spine(_)))
+                .map(|_| index);
+            ((source, uv_tag), own)
+        })
+        .collect();
+    let (kept_positions, kept_indices, keyed) =
+        ashlar::retriangulate_coplanar(&kept_positions, &kept_indices, &keyed);
+    let kept_faces: Vec<_> = keyed.into_iter().map(|(face, _)| face).collect();
     let normals = ashlar::shade_normals(&kept_positions, &kept_indices, mesher.sharp_angle)
         .ok_or_else(|| error(path, "non-finite or degenerate output triangle"))?;
     let mut mesh = TriangleMesh::default();
@@ -1612,30 +1642,7 @@ fn group_uvs(
             v_min,
             v_max,
             u_scale,
-        } => {
-            if !(v_min.is_finite()
-                && v_max.is_finite()
-                && v_max > v_min
-                && u_scale.is_finite()
-                && u_scale > 0.0
-                && source_uvs.iter().flatten().all(|v| v.is_finite()))
-            {
-                return None;
-            }
-            let mapped = source_uvs.map(|[s, t]| {
-                let t_norm = if (0.0..=1.0).contains(&t) {
-                    t
-                } else {
-                    t.rem_euclid(1.0)
-                };
-                [s * u_scale, v_min + t_norm * (v_max - v_min)]
-            });
-            mapped
-                .iter()
-                .flatten()
-                .all(|v| v.is_finite())
-                .then_some(mapped)
-        }
+        } => ashlar::loft::map_trim_band(source_uvs, v_min, v_max, u_scale),
         // `Planar`, `Box`, and any future `UvMode` fall back to the box mapping
         // rather than refusing the whole building.
         _ => ashlar::box_uvs(points),
