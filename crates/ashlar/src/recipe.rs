@@ -339,6 +339,11 @@ pub struct Element {
     /// Its segments are still scaled.
     #[serde(default, skip_serializing_if = "is_false")]
     pub far: bool,
+    /// The size, in metres, the level-of-detail rule judges this element by
+    /// instead of its own: see [`Element::lod_size`]. `None` judges it by
+    /// its bounds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lod_size: Option<f64>,
 }
 
 impl Element {
@@ -357,6 +362,7 @@ impl Element {
             zone: ZoneId::default(),
             standalone: false,
             far: false,
+            lod_size: None,
         }
     }
 
@@ -407,9 +413,48 @@ impl Element {
 
     /// Keep this element at every level of detail, however thin it is: see
     /// [`LodPolicy::min_feature`](crate::LodPolicy::min_feature).
+    ///
+    /// Every union member and every hole is kept, with one exception: an
+    /// opening, a cutter that carries a portal, closes at a level whose
+    /// feature size is larger than the opening. Its pane or leaf goes at that
+    /// level, and a wall kept for the distance must not stand open there.
     #[must_use]
     pub fn far(mut self) -> Self {
         self.far = true;
+        self
+    }
+
+    /// Judge this element as `metres` across at every level of detail,
+    /// whatever its own size.
+    ///
+    /// A level whose [`min_feature`](crate::LodPolicy::min_feature) is at most
+    /// `metres` keeps the element whole, as it keeps a [`far`](Self::far) one:
+    /// every union member and every hole stays, and only its segments coarsen.
+    /// A level whose feature size is larger leaves it out. So a size names the
+    /// coarsest level an element exists at, in the ladder's own unit. With
+    /// [`LodPolicy::ladder`](crate::LodPolicy::ladder), `lod_size(1.0)` keeps
+    /// a line of ten-centimetre quoins through level 1 (35 cm) and drops it at
+    /// level 2 (1.5 m), and `lod_size(0.0)` keeps a three-metre canopy at
+    /// level 0 only.
+    ///
+    /// The size is a finite number of metres, zero or more, and an element
+    /// does not take both a size and [`far`](Self::far): a far element is the
+    /// one with no coarsest level.
+    ///
+    /// ```
+    /// use ashlar::{Element, Geometry, LodPolicy, Part};
+    /// let part = Part::builder("example:bay")
+    ///     .element(Element::new("wall", Geometry::cuboid([4.0, 3.0, 0.4]), "wall"))
+    ///     .element(Element::new("quoin", Geometry::cuboid([0.1, 3.0, 0.1]), "stone").lod_size(1.0))
+    ///     .build()?;
+    /// let ladder = LodPolicy::ladder();
+    /// assert_eq!(part.simplified(&ladder[1]).unwrap().elements.len(), 2);
+    /// assert_eq!(part.simplified(&ladder[2]).unwrap().elements.len(), 1);
+    /// # Ok::<(), ashlar::ValidationError>(())
+    /// ```
+    #[must_use]
+    pub fn lod_size(mut self, metres: f64) -> Self {
+        self.lod_size = Some(metres);
         self
     }
 
@@ -650,6 +695,20 @@ impl Part {
             element
                 .uv_transform
                 .validate(&format!("{path}.uv_transform"))?;
+            if let Some(size) = element.lod_size {
+                require(
+                    size.is_finite() && size >= 0.0,
+                    &format!("{path}.lod_size"),
+                    &format!(
+                        "a level-of-detail size is a finite number of metres, zero or more, not {size}"
+                    ),
+                )?;
+                require(
+                    !element.far,
+                    &format!("{path}.lod_size"),
+                    "a far element is kept at every level and takes no level-of-detail size",
+                )?;
+            }
             let mut portals = BTreeSet::new();
             element
                 .geometry

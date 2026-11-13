@@ -1062,7 +1062,7 @@ impl Geometry {
                 spine_3d,
                 closed,
                 scale_end,
-                ..
+                twist_degrees,
             } => {
                 let resolved_prof;
                 let prof: &[[f64; 2]] = if let Some(s2d) = shape_2d {
@@ -1078,12 +1078,19 @@ impl Geometry {
                 } else {
                     path
                 };
+                if let Ok(vertices) =
+                    crate::sweep::sweep_vertices(prof, pts, *closed, *scale_end, *twist_degrees)
+                {
+                    return boxed(vertices.into_iter());
+                }
+                // A sweep that does not build is bounded as a sphere round each
+                // path point: a mitre stretches the section at most 2.5 times
+                // before the path is refused as too sharp to mitre.
                 let max_scale = if *closed {
                     1.0
                 } else {
                     1.0_f64.max(*scale_end)
                 };
-                // Mitered corners reach at most MAX_MITER_SCALE times the radial section extent.
                 let radial = prof
                     .iter()
                     .map(|[x, y]| x.hypot(*y))

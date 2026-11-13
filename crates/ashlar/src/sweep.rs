@@ -283,27 +283,14 @@ fn ruled_sweep(
     let ring_2d = normalized_ccw_profile(profile)?;
     let (stations, total_len) = build_stations(path, closed)?;
     let perimeter = perimeter_fractions(&ring_2d).map_err(|e| format!("sweep {e}"))?;
-
-    let station_count = stations.len();
-    let seg_count = station_count - 1;
-    let twist_total_rad = twist_degrees.to_radians();
-    let section = |station: &Station| {
-        let frac = station.arc_length / total_len;
-        (1.0 + (scale_end - 1.0) * frac, twist_total_rad * frac)
-    };
-
-    let unique_station_count = if closed { seg_count } else { station_count };
-    let rings: Vec<Vec<DVec3>> = stations
-        .iter()
-        .take(unique_station_count)
-        .map(|station| {
-            let (scale, twist) = section(station);
-            ring_2d
-                .iter()
-                .map(|&pt| place_section_point(station, pt, scale, twist))
-                .collect()
-        })
-        .collect();
+    let rings = section_rings(
+        &ring_2d,
+        &stations,
+        total_len,
+        closed,
+        scale_end,
+        twist_degrees,
+    );
     let planes = stations
         .iter()
         .map(|st| (st.origin, st.miter_normal))
@@ -321,6 +308,67 @@ fn ruled_sweep(
     };
 
     RuledSurface::new(rings, planes, arcs, perimeter, closed, true, caps)
+}
+
+/// One ring of placed profile points per distinct station: every vertex the
+/// sweep's surface has, sides and caps alike.
+fn section_rings(
+    ring_2d: &[DVec2],
+    stations: &[Station],
+    total_len: f64,
+    closed: bool,
+    scale_end: f64,
+    twist_degrees: f64,
+) -> Vec<Vec<DVec3>> {
+    let twist_total_rad = twist_degrees.to_radians();
+    let unique_station_count = if closed {
+        stations.len() - 1
+    } else {
+        stations.len()
+    };
+    stations
+        .iter()
+        .take(unique_station_count)
+        .map(|station| {
+            let frac = station.arc_length / total_len;
+            let scale = 1.0 + (scale_end - 1.0) * frac;
+            let twist = twist_total_rad * frac;
+            ring_2d
+                .iter()
+                .map(|&pt| place_section_point(station, pt, scale, twist))
+                .collect()
+        })
+        .collect()
+}
+
+/// Every vertex a sweep's surface is made of, mitred corners included: the
+/// box around them is the box around the solid, because each side face is a
+/// quad between two rings and each cap lies in its ring.
+///
+/// # Errors
+///
+/// Returns an error description if the profile or path is degenerate or the
+/// path turns too sharply to mitre.
+pub(crate) fn sweep_vertices(
+    profile: &[[f64; 2]],
+    path: &[[f64; 3]],
+    closed: bool,
+    scale_end: f64,
+    twist_degrees: f64,
+) -> Result<Vec<DVec3>, String> {
+    let ring_2d = normalized_ccw_profile(profile)?;
+    let (stations, total_len) = build_stations(path, closed)?;
+    Ok(section_rings(
+        &ring_2d,
+        &stations,
+        total_len,
+        closed,
+        scale_end,
+        twist_degrees,
+    )
+    .into_iter()
+    .flatten()
+    .collect())
 }
 
 /// The cutter a cap bevel sweeps round one closed outline ring, in the form

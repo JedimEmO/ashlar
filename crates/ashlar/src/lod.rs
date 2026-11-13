@@ -6,7 +6,9 @@
 //! a vent slot — left out so the facade texture carries them, the thin
 //! elements — trim, rails, sills, props, furniture — dropped, and the interior
 //! side dropped entirely. An element that glows declares itself
-//! [`far`](Element::far) and stays. A [`LodPolicy`] says which and from what distance, and the mesher
+//! [`far`](Element::far) and stays, and an element whose own size is the
+//! wrong measure declares the size it is judged by with
+//! [`lod_size`](Element::lod_size). A [`LodPolicy`] says which and from what distance, and the mesher
 //! evaluates the simplified parts exactly as it evaluates the authored ones, so
 //! every level is a closed, correctly shaded and correctly mapped solid, and a
 //! level's texture lines up with the next one's. See ADR 0006.
@@ -47,6 +49,7 @@
 //! assert!(simple.elements[0].geometry.cutters().is_empty(), "so is the vent");
 //! # Ok::<(), ashlar::ValidationError>(())
 //! ```
+use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
@@ -126,7 +129,9 @@ pub struct LodPolicy {
     /// the faces it opens, so a hole is its narrower side too. A dropped
     /// cutter is a hole that is no longer cut; at the distance this level
     /// draws, the material's texture carries it. An element marked
-    /// [`far`](Element::far) is never dropped, nor are its union members.
+    /// [`far`](Element::far) is never dropped, nor are its union members, and
+    /// an element with an [`lod_size`](Element::lod_size) is judged by that
+    /// size instead of its own.
     #[serde(default)]
     pub min_feature: f64,
     /// Multiplies the segment count of every cylinder and revolve, in
@@ -286,13 +291,22 @@ impl LodPolicy {
     /// through a wall, which runs past both faces, the opening's narrower side:
     /// a vent's twenty centimetres, a door's metre.
     fn thin(&self, geometry: &Geometry) -> bool {
-        self.min_feature > 0.0
-            && geometry.placed_bounds().is_none_or(|[low, high]| {
-                let mut extents = (high - low).to_array();
-                extents.sort_by(f64::total_cmp);
-                extents[1] < self.min_feature
-            })
+        self.min_feature > 0.0 && judged_size(geometry).is_none_or(|size| size < self.min_feature)
     }
+}
+
+/// The size the thin rule judges a solid by: the middle of its three placed
+/// extents. `None` for a solid with no bounds, which the rule counts as thin.
+///
+/// A recipe that gives an element the size of another solid, as the
+/// [`Floorplan`](crate::Floorplan) gives a pane its opening's, takes it from
+/// here, so the two are compared with one number and go at one level.
+pub(crate) fn judged_size(geometry: &Geometry) -> Option<f64> {
+    geometry.placed_bounds().map(|[low, high]| {
+        let mut extents = (high - low).to_array();
+        extents.sort_by(f64::total_cmp);
+        extents[1]
+    })
 }
 
 impl Geometry {
@@ -465,6 +479,73 @@ impl Geometry {
         })
     }
 
+    /// This expression with every member and every hole kept and its segments
+    /// coarsened, except an opening narrower than the policy's feature size.
+    ///
+    /// An opening is a cutter that carries a portal: a door or a window,
+    /// wherever it sits in the expression that [`Geometry::cutters`] walks.
+    /// What fills it, a pane or a leaf, is an element judged by its own size,
+    /// and it goes at about the opening's size. An opening kept open after its
+    /// fill is gone is a hole through the wall, so it closes at that level as
+    /// it would in an element that is not kept whole.
+    fn kept_whole(&self, policy: &LodPolicy) -> Option<Self> {
+        self.closing_openings(policy).simplified(&LodPolicy {
+            min_feature: 0.0,
+            ..*policy
+        })
+    }
+
+    /// This expression without the openings `policy` finds thin, walking the
+    /// nodes [`Geometry::cutters`] walks.
+    fn closing_openings(&self, policy: &LodPolicy) -> Self {
+        let shape = match &self.shape {
+            Shape::Difference { solid, cutters } => {
+                let solid = solid.closing_openings(policy);
+                let cutters: Vec<Self> = cutters
+                    .iter()
+                    .filter(|cutter| cutter.portal.is_none() || !policy.thin(cutter))
+                    .cloned()
+                    .collect();
+                if cutters.is_empty() {
+                    return solid.replacing(self);
+                }
+                Shape::Difference {
+                    solid: Box::new(solid),
+                    cutters,
+                }
+            }
+            Shape::Union { solids } => Shape::Union {
+                solids: solids.iter().map(|s| s.closing_openings(policy)).collect(),
+            },
+            Shape::Intersection { solids } => Shape::Intersection {
+                solids: solids.iter().map(|s| s.closing_openings(policy)).collect(),
+            },
+            Shape::Array { solid, count, step } => Shape::Array {
+                solid: Box::new(solid.closing_openings(policy)),
+                count: *count,
+                step: *step,
+            },
+            Shape::Mirror { solid, plane } => Shape::Mirror {
+                solid: Box::new(solid.closing_openings(policy)),
+                plane: *plane,
+            },
+            Shape::Deform {
+                solid,
+                deformer,
+                max_edge,
+            } => Shape::Deform {
+                solid: Box::new(solid.closing_openings(policy)),
+                deformer: *deformer,
+                max_edge: *max_edge,
+            },
+            _ => return self.clone(),
+        };
+        Self {
+            shape,
+            ..self.clone()
+        }
+    }
+
     /// This expression moved by `pose`, after the placement it already has:
     /// what a wrapping node's pose does to the one child that replaces it.
     /// This geometry standing in for `parent`, which simplified down to it:
@@ -499,15 +580,18 @@ impl Part {
             .elements
             .iter()
             .filter(|element| !(policy.drop_interior && element.side == Side::Interior))
-            .filter(|element| element.far || !policy.thin(&element.geometry))
+            .filter(|element| match element.lod_size {
+                // Kept unless plainly smaller, so a NaN feature size keeps it
+                // as the thin rule does.
+                Some(size) => size.partial_cmp(&policy.min_feature) != Some(Ordering::Less),
+                None => element.far || !policy.thin(&element.geometry),
+            })
             .filter_map(|element| {
-                // A far element keeps every member and every hole; only its
-                // segments coarsen.
-                let geometry = if element.far {
-                    element.geometry.simplified(&LodPolicy {
-                        min_feature: 0.0,
-                        ..*policy
-                    })?
+                // A far or sized element keeps every member and every hole
+                // but an opening its fill no longer fills; only its segments
+                // coarsen.
+                let geometry = if element.far || element.lod_size.is_some() {
+                    element.geometry.kept_whole(policy)?
                 } else {
                     element.geometry.simplified(policy)?
                 };

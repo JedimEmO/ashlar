@@ -156,6 +156,47 @@ impl BakedBuilding {
         )
     }
 
+    /// Append placed `(Prop, Pose, scale)` assets to every level, each level
+    /// taking the prop level drawn where that level starts to draw: level zero
+    /// at 0 m, and every later level at the `until` of the one before it.
+    ///
+    /// A level of a building covers a band of distances and a prop level
+    /// another, and the two ladders need not agree. The prop level at the near
+    /// edge of the band is the finer of those the band covers, so a prop never
+    /// shows coarser than its own ladder asks for. See
+    /// [`Prop::level_at`](crate::prop::Prop::level_at) for impostor levels and
+    /// levels that draw nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::ValidationError`] if any prop identifier, material key,
+    /// or placement pose fails validation.
+    pub fn with_props(
+        mut self,
+        placed: &[(crate::prop::Prop, crate::Pose, f64)],
+    ) -> Result<Self, ValidationError> {
+        if placed.is_empty() {
+            return Ok(self);
+        }
+        let starts: Vec<f32> = std::iter::once(0.0)
+            .chain(
+                self.levels
+                    .iter()
+                    .map(|level| level.until.unwrap_or(f32::INFINITY)),
+            )
+            .take(self.levels.len())
+            .collect();
+        let mut recipe = self.building.recipe().clone();
+        let mut parts: Vec<&mut BTreeMap<String, Vec<ElementMesh>>> = self
+            .levels
+            .iter_mut()
+            .map(|level| &mut level.parts)
+            .collect();
+        crate::meshed::append_props_into(&mut recipe, &mut parts, &|_| starts.clone(), placed)?;
+        self.building = recipe.build()?;
+        Ok(self)
+    }
+
     /// The validated recipe this was baked from.
     #[must_use]
     pub fn building(&self) -> &Building {

@@ -467,6 +467,29 @@ impl Prop {
         self
     }
 
+    /// The index of the level that draws meshes at `distance` metres from the
+    /// camera: the first whose `until` is past it. A last level without an
+    /// `until` draws to any distance.
+    ///
+    /// An impostor level draws no pieces, so at its distances this answers the
+    /// nearest finer level that has some: a caller that composes meshes has
+    /// nothing else to draw there. `None` where the prop draws nothing: past
+    /// its last level's `until`, at an empty level that is not an impostor,
+    /// or for a prop with no levels.
+    #[must_use]
+    pub fn level_at(&self, distance: f32) -> Option<usize> {
+        let drawn = self
+            .levels
+            .iter()
+            .position(|level| level.until.is_none_or(|until| distance < until))?;
+        if self.levels[drawn].impostor.is_none() {
+            return (!self.levels[drawn].pieces.is_empty()).then_some(drawn);
+        }
+        (0..drawn)
+            .rev()
+            .find(|&index| !self.levels[index].pieces.is_empty())
+    }
+
     /// The box around every level's positions and every collider.
     #[must_use]
     pub fn fitted_bounds(&self) -> [DVec3; 2] {

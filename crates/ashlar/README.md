@@ -87,6 +87,25 @@ The levels come from the recipe itself rather than from decimating triangles.
 `LodPolicy` says what to leave out at a distance:
 elements and cutters under a size, segments round a cylinder, the interior side.
 `LodPolicy::ladder()` is a three-level default we tune per game.
+An element can overrule the size rule:
+`Element::far()` keeps it at every level,
+and `Element::lod_size(metres)` judges it as that size,
+which names the coarsest level it exists at.
+Both keep the element whole while it is kept, every member and every hole.
+The one exception is an opening, a cutter that carries a portal:
+it closes at a level whose feature size is larger than the opening,
+which is where its pane or leaf goes.
+`Floorplan` exterior walls and slab aprons are built that way,
+so a facade stays closed at every level.
+A door or an unglazed window has no fill, and follows the size rule alone.
+A level of a baked file is shaded by its own occluders:
+what a coarse level dropped casts no ambient occlusion on what it kept.
+A mesh two levels share is stored once when its two bakes agree
+to within a few steps of 255.
+`BakedBuilding::with_props` adds props to every level,
+each at the prop level drawn where that building level starts.
+For a scene meshed once, `MeshedBuilding::with_props_at` takes one distance for every prop
+and `with_props_seen_from` takes each prop's own distance from an eye.
 A policy with a `cell` bakes its level concatenated instead of as placed pieces:
 `MeshedBuilding::concatenated` joins the level into one batch per cell of the plan
 and per material binding, with no kernel, so a far level costs a renderer a few

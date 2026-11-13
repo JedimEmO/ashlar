@@ -19,7 +19,15 @@
 //!   non-overlapping jamb piers, sills, lintels (`Collision::Bounds`) and a
 //!   thin reveal collar carrying `Geometry::portal` (`Collision::None`), so
 //!   first-person capsules walk freely through every doorway while walls block
-//!   everywhere else.
+//!   everywhere else. Every piece of an exterior wall, and the slab apron
+//!   beneath it, is [`far`](crate::Element::far), so a coarse level of detail
+//!   never opens a gap between two windows or along a floor line. A glazed
+//!   window closes at the level its pane and frame go at, which are judged by
+//!   the opening's own size (see [`Element::lod_size`](crate::Element::lod_size)).
+//!   A door or an unglazed window has no fill, so it follows the thin rule
+//!   alone: it stays open while it is wider than a level's feature size, and
+//!   from level 1 on, where the interior is dropped, nothing stands behind it.
+//!   A recipe that fills one brings the fill and gives it the opening's size.
 //! - **Stairwell cutouts**: [`Cutout`] holes pierce structural slabs and
 //!   ceilings using `Geometry::extrude_with_holes` while decomposing slab
 //!   collision into walkable strips around the opening. A cutout must lie in
@@ -54,6 +62,20 @@ const COLLAR_PAD: f64 = 0.04;
 
 /// Distance past both faces of a wall that a boolean cutter extends.
 const CUT_MARGIN: f64 = 0.05;
+
+/// Marks a wall piece [`far`](Element::far) when it belongs to an exterior
+/// wall. A partition is seen only from inside, and a coarse level drops the
+/// interior, so its pieces follow the thin rule.
+trait FarWhen {
+    fn with_far(self, far: bool) -> Self;
+}
+
+impl FarWhen for Element {
+    fn with_far(mut self, far: bool) -> Self {
+        self.far = far;
+        self
+    }
+}
 
 /// Ceiling plasterboard thickness hung beneath the upper slab or roof.
 const CEILING_THICKNESS: f64 = 0.02;
@@ -904,13 +926,18 @@ impl Floorplan {
                 Element::new("shell", wall_box(x_start, x_end, 0.0, height), &base_slot)
                     .face_slots(face_slots)
                     .uv(UvMode::Box)
-                    .collision(Collision::Bounds),
+                    .collision(Collision::Bounds)
+                    .with_far(is_exterior),
             );
             return p.build();
         }
 
         // Slice wall into non-overlapping solid piers (`Collision::Bounds`)
         // plus opening collars (`Collision::None`) carrying `portal` cutters.
+        // Every piece of an exterior wall is far: a pier between two windows
+        // is narrower than a coarse level's feature size, and dropping it
+        // would open the wall. A collar's opening still closes at the level
+        // its pane goes at.
         let mut cursor = x_start;
         for (idx, op) in ops.iter().enumerate() {
             let c_lo = op.centre - op.width * 0.5 - COLLAR_PAD;
@@ -924,7 +951,8 @@ impl Floorplan {
                     )
                     .face_slots(face_slots.clone())
                     .uv(UvMode::Box)
-                    .collision(Collision::Bounds),
+                    .collision(Collision::Bounds)
+                    .with_far(is_exterior),
                 );
             }
 
@@ -938,7 +966,8 @@ impl Floorplan {
                     )
                     .face_slots(face_slots.clone())
                     .uv(UvMode::Box)
-                    .collision(Collision::Bounds),
+                    .collision(Collision::Bounds)
+                    .with_far(is_exterior),
                 );
             }
 
@@ -953,7 +982,8 @@ impl Floorplan {
                         )
                         .face_slots(face_slots.clone())
                         .uv(UvMode::Box)
-                        .collision(Collision::Bounds),
+                        .collision(Collision::Bounds)
+                        .with_far(is_exterior),
                     );
                 }
                 (sill_lo, op.bottom, op.height)
@@ -969,13 +999,18 @@ impl Floorplan {
                 ]))
                 .portal(&op.id)
                 .cut_material(&self.reveal_slot);
+            // The size the level-of-detail rule judges the opening by. The
+            // pane and frame are judged by it too, so they go at exactly the
+            // level the opening closes at.
+            let opening_size = crate::lod::judged_size(&cutter).unwrap_or(0.0);
 
             let collar = wall_box(c_lo, c_hi, collar_y0, head_hi).subtract(cutter);
             p = p.element(
                 Element::new(format!("collar_{idx}"), collar, &base_slot)
                     .face_slots(face_slots.clone())
                     .cut_material(&self.reveal_slot)
-                    .uv(UvMode::Box),
+                    .uv(UvMode::Box)
+                    .with_far(is_exterior),
             );
 
             // Swept architectural millwork for doors and windows.
@@ -1053,7 +1088,8 @@ impl Floorplan {
                             &self.trim_slot,
                         )
                         .zone(back_zone.clone())
-                        .standalone(),
+                        .standalone()
+                        .lod_size(opening_size),
                     );
 
                     // Projecting sill on outward (-Z) face & interior stool on (+Z) face.
@@ -1081,7 +1117,8 @@ impl Floorplan {
                         .zone(back_zone.clone())
                         .uv(UvMode::Box)
                         .collision(Collision::Bounds)
-                        .standalone(),
+                        .standalone()
+                        .lod_size(opening_size),
                     );
                 }
                 _ => {}
@@ -1095,7 +1132,8 @@ impl Floorplan {
                 Element::new("pier_end", wall_box(cursor, x_end, 0.0, height), &base_slot)
                     .face_slots(face_slots)
                     .uv(UvMode::Box)
-                    .collision(Collision::Bounds),
+                    .collision(Collision::Bounds)
+                    .with_far(is_exterior),
             );
         }
 
@@ -1344,10 +1382,13 @@ impl Floorplan {
             let geom =
                 Geometry::cuboid([x1 - x0, self.slab_thickness, self.exterior_wall_thickness])
                     .placed(pose.compose(Pose::at([x0, 0.0, -self.exterior_wall_thickness])));
+            // Far: the apron is slab-high, thinner than a coarse level's
+            // feature size, and without it the facade opens along the floor.
             p = p.element(
                 Element::new(format!("apron_{idx}"), geom, &self.slab_slot)
                     .uv(UvMode::Box)
-                    .collision(Collision::Bounds),
+                    .collision(Collision::Bounds)
+                    .far(),
             );
         }
         Ok(Some(p.build()?))

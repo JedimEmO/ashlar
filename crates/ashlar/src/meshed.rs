@@ -607,7 +607,8 @@ impl MeshedBuilding {
     }
 
     /// Assemble a [`MeshedBuilding`] directly from placed `(Prop, Pose, scale)`
-    /// tuples (using each prop's `LOD0` pieces) without invoking a solid CSG kernel.
+    /// tuples, each prop at its nearest level, without invoking a solid CSG
+    /// kernel. The same as [`from_props_at`](Self::from_props_at) at 0 m.
     ///
     /// # Errors
     ///
@@ -616,6 +617,26 @@ impl MeshedBuilding {
     pub fn from_props(
         id: impl Into<String>,
         placed: &[(crate::prop::Prop, Pose, f64)],
+    ) -> Result<Self, crate::ValidationError> {
+        Self::from_props_at(id, placed, 0.0)
+    }
+
+    /// Assemble a [`MeshedBuilding`] from placed `(Prop, Pose, scale)` tuples,
+    /// each prop at the level it draws at `distance` metres from the camera
+    /// (see [`Prop::level_at`](crate::prop::Prop::level_at)).
+    ///
+    /// A composed scene is drawn as one building, so every prop in it takes the
+    /// level of one distance: the distance the scene is seen from. A prop that
+    /// draws nothing there is left out.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::ValidationError`] if `id`, any prop's slots/materials,
+    /// or any placement pose fails validation, or if `placed` is empty.
+    pub fn from_props_at(
+        id: impl Into<String>,
+        placed: &[(crate::prop::Prop, Pose, f64)],
+        distance: f32,
     ) -> Result<Self, crate::ValidationError> {
         crate::require(
             !placed.is_empty(),
@@ -635,7 +656,7 @@ impl MeshedBuilding {
             materials: BTreeMap::new(),
         };
         let mut parts = BTreeMap::new();
-        append_props_into(&mut recipe, &mut parts, placed)?;
+        append_props_into(&mut recipe, &mut [&mut parts], &|_| vec![distance], placed)?;
         Ok(Self {
             building: recipe.build()?,
             parts,
@@ -645,39 +666,112 @@ impl MeshedBuilding {
         })
     }
 
-    /// Append placed `(Prop, Pose, scale)` assets (`LOD0` pieces) into an
-    /// existing [`MeshedBuilding`], allowing procedural terrain, rocks and trees
-    /// to compose directly around architectural buildings.
+    /// Append placed `(Prop, Pose, scale)` assets, each at its nearest level,
+    /// into an existing [`MeshedBuilding`], allowing procedural terrain, rocks
+    /// and trees to compose directly around architectural buildings. The same
+    /// as [`with_props_at`](Self::with_props_at) at 0 m: right for a building
+    /// meshed as authored and seen from close by.
     ///
     /// # Errors
     ///
     /// Returns [`crate::ValidationError`] if any prop identifier, material key,
     /// or placement pose fails validation.
     pub fn with_props(
+        self,
+        placed: &[(crate::prop::Prop, Pose, f64)],
+    ) -> Result<Self, crate::ValidationError> {
+        self.with_props_at(placed, 0.0)
+    }
+
+    /// Append placed `(Prop, Pose, scale)` assets, each at the level it draws
+    /// at `distance` metres from the camera (see
+    /// [`Prop::level_at`](crate::prop::Prop::level_at)).
+    ///
+    /// Pass the distance the building's own level was made for, so the two
+    /// agree: a building's far level with props at their nearest shows leaf
+    /// cards where mass cards belong. To give every level of a baked building
+    /// its props, use [`BakedBuilding::with_props`](crate::BakedBuilding::with_props),
+    /// and for a scene wider than one level's band of distances,
+    /// [`with_props_seen_from`](Self::with_props_seen_from).
+    ///
+    /// Props appended by earlier calls keep the level they were appended at.
+    /// An unscaled prop shares one part between its placements, and a
+    /// placement at another level gets a part of its own, so the same prop
+    /// can be near in one call and far in the next.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::ValidationError`] if any prop identifier, material key,
+    /// or placement pose fails validation.
+    pub fn with_props_at(
+        self,
+        placed: &[(crate::prop::Prop, Pose, f64)],
+        distance: f32,
+    ) -> Result<Self, crate::ValidationError> {
+        self.with_props_by(placed, &|_| vec![distance])
+    }
+
+    /// Append placed `(Prop, Pose, scale)` assets, each at the level it draws
+    /// at its own distance from `eye`, in the building's frame: the distance
+    /// from the eye to the placement's origin.
+    ///
+    /// A scene a hundred metres across seen from one side has props in more
+    /// than one level's band, so one distance for all of them is wrong for
+    /// some. This picks each prop's level as the runtime would for a prop
+    /// spawned on its own at that spot. The levels are fixed when the scene is
+    /// built; a camera that moves needs the scene built again.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::ValidationError`] if any prop identifier, material key,
+    /// or placement pose fails validation.
+    pub fn with_props_seen_from(
+        self,
+        placed: &[(crate::prop::Prop, Pose, f64)],
+        eye: glam::DVec3,
+    ) -> Result<Self, crate::ValidationError> {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a camera distance in metres, read as the runtime reads it"
+        )]
+        self.with_props_by(placed, &|pose| {
+            vec![(pose.translation - eye).length() as f32]
+        })
+    }
+
+    fn with_props_by(
         mut self,
         placed: &[(crate::prop::Prop, Pose, f64)],
+        distance: &dyn Fn(&Pose) -> Vec<f32>,
     ) -> Result<Self, crate::ValidationError> {
         if placed.is_empty() {
             return Ok(self);
         }
         let mut recipe = self.building.recipe().clone();
-        append_props_into(&mut recipe, &mut self.parts, placed)?;
+        append_props_into(&mut recipe, &mut [&mut self.parts], distance, placed)?;
         self.building = recipe.build()?;
         Ok(self)
     }
 }
 
-fn append_props_into(
+/// Add each placed prop to `recipe` as a part and an instance, and its meshes
+/// to every map in `levels`: map `k` takes the prop's level at the `k`th of
+/// the distances `starts` gives for the placement's pose. The part declares
+/// one element per piece of every prop level any map takes, so one recipe
+/// serves all of them.
+pub(crate) fn append_props_into(
     recipe: &mut crate::BuildingRecipe,
-    parts: &mut BTreeMap<String, Vec<ElementMesh>>,
+    levels: &mut [&mut BTreeMap<String, Vec<ElementMesh>>],
+    starts: &dyn Fn(&Pose) -> Vec<f32>,
     placed: &[(crate::prop::Prop, Pose, f64)],
 ) -> Result<(), crate::ValidationError> {
     let base_idx = recipe.instances.len();
     for (idx, (prop, pose, raw_scale)) in placed.iter().enumerate() {
-        let Some(level0) = prop.levels.first() else {
-            continue;
-        };
-        if level0.pieces.is_empty() {
+        let chosen: Vec<Option<usize>> = starts(pose).iter().map(|&d| prop.level_at(d)).collect();
+        let mut used: Vec<usize> = chosen.iter().flatten().copied().collect();
+        used.sort_unstable();
+        used.dedup();
+        if used.is_empty() {
             continue;
         }
         let scale = if raw_scale.is_finite() && *raw_scale > 0.01 {
@@ -686,48 +780,82 @@ fn append_props_into(
             1.0
         };
         let unscaled = (scale - 1.0).abs() < 1e-3;
+        // An unscaled prop's placements share a part only when they take the
+        // same prop level in every map, so the levels are in the id. Level
+        // zero everywhere keeps the id a single-level scene has always had.
+        let levels_id = if chosen.iter().all(|level| *level == Some(0)) {
+            String::new()
+        } else {
+            let named: Vec<String> = chosen
+                .iter()
+                .map(|level| level.map_or_else(|| "-".to_owned(), |level| level.to_string()))
+                .collect();
+            format!("@{}", named.join("."))
+        };
         let part_id = if unscaled {
-            format!("prop:{}", prop.id)
+            format!("prop:{}{levels_id}", prop.id)
         } else {
             format!("prop:{}-{}", prop.id, base_idx + idx)
         };
+        // Level zero keeps the names a single-level scene has always had.
+        let names = |level: usize, piece: usize| {
+            if level == 0 {
+                (
+                    format!("piece-{piece}"),
+                    format!("prop_slot:{part_id}:{piece}"),
+                )
+            } else {
+                (
+                    format!("l{level}-piece-{piece}"),
+                    format!("prop_slot:{part_id}:l{level}:{piece}"),
+                )
+            }
+        };
 
-        if !parts.contains_key(&part_id) {
+        if !recipe.parts.iter().any(|part| part.id == part_id) {
             let mut part_builder = crate::Part::builder(&part_id);
-            let mut elem_meshes = Vec::with_capacity(level0.pieces.len());
-            for (p_idx, piece) in level0.pieces.iter().enumerate() {
-                let elem_id = format!("piece-{p_idx}");
-                let slot = format!("prop_slot:{part_id}:{p_idx}");
-                part_builder = part_builder.element(crate::Element::new(
-                    &elem_id,
-                    crate::Geometry::cuboid([0.1, 0.1, 0.1]),
-                    &slot,
-                ));
-                recipe
-                    .materials
-                    .insert(slot.clone(), crate::Binding::new(&piece.material));
+            let mut meshes: BTreeMap<usize, Vec<ElementMesh>> = BTreeMap::new();
+            for &level in &used {
+                let pieces = &prop.levels[level].pieces;
+                let mut elem_meshes = Vec::with_capacity(pieces.len());
+                for (p_idx, piece) in pieces.iter().enumerate() {
+                    let (elem_id, slot) = names(level, p_idx);
+                    part_builder = part_builder.element(crate::Element::new(
+                        &elem_id,
+                        crate::Geometry::cuboid([0.1, 0.1, 0.1]),
+                        &slot,
+                    ));
+                    recipe
+                        .materials
+                        .insert(slot.clone(), crate::Binding::new(&piece.material));
 
-                let mut mesh = piece.mesh.clone();
-                if !unscaled {
-                    for p in &mut mesh.positions {
-                        *p *= scale;
+                    let mut mesh = piece.mesh.clone();
+                    if !unscaled {
+                        for p in &mut mesh.positions {
+                            *p *= scale;
+                        }
+                        for uv in &mut mesh.uvs {
+                            uv[0] *= scale;
+                            uv[1] *= scale;
+                        }
                     }
-                    for uv in &mut mesh.uvs {
-                        uv[0] *= scale;
-                        uv[1] *= scale;
-                    }
+                    elem_meshes.push(ElementMesh {
+                        id: elem_id,
+                        material_slot: slot,
+                        is_cut: false,
+                        side: Side::Exterior,
+                        zone: ZoneId::Exterior,
+                        mesh,
+                    });
                 }
-                elem_meshes.push(ElementMesh {
-                    id: elem_id,
-                    material_slot: slot,
-                    is_cut: false,
-                    side: Side::Exterior,
-                    zone: ZoneId::Exterior,
-                    mesh,
-                });
+                meshes.insert(level, elem_meshes);
             }
             recipe.parts.push(part_builder.build()?);
-            parts.insert(part_id.clone(), elem_meshes);
+            for (parts, level) in levels.iter_mut().zip(&chosen) {
+                if let Some(meshes) = level.and_then(|level| meshes.get(&level)) {
+                    parts.insert(part_id.clone(), meshes.clone());
+                }
+            }
         }
 
         let inst =
