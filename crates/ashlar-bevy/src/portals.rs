@@ -5,26 +5,68 @@
 //! while every room-interior [`AshlarPiece`] carries
 //! `zone: ZoneId::Room(room_id)`.
 //!
-//! Each frame in [`PostUpdate`] (after transform propagation),
-//! [`PortalCullingPlugin`] classifies active 3D cameras against each building's
-//! rooms and recursively clips portal quads in homogeneous clip / NDC space
-//! (`[-1, 1]^2`). Any [`ZoneId::Room`] not reachable
-//! through a non-empty chained screen-space portal rectangle is set to
-//! [`Visibility::Hidden`], saving indoor and exterior draw calls without binary
-//! space partitions or baked PVS tables.
+//! Each frame in [`PostUpdate`], [`PortalCullingPlugin`] classifies active 3D
+//! cameras against each building's rooms and recursively clips portal quads in
+//! homogeneous clip / NDC space (`[-1, 1]^2`). Any [`ZoneId::Room`] not
+//! reachable through a non-empty chained screen-space portal rectangle is not
+//! drawn, saving indoor and exterior draw calls without binary space
+//! partitions or baked PVS tables.
+//!
+//! Culling is meant to be conservative: a room the camera might see is drawn.
+//! Where the graph cannot tell (a room no authored portal reaches, a portal
+//! whose sides cannot be told apart, a wall too thick to say which rooms a door
+//! joins) it errs toward drawing. A floor slab thin enough to be a stairwell is
+//! looked through, but it does not make a room with no portal of its own
+//! cullable.
+//!
+//! # What it writes
+//!
+//! The culler never writes [`Visibility`]. That component is the game's: a
+//! storey cut, a hidden exterior or a scripted reveal sets it, and a culler
+//! that rewrote it every frame would undo them. It runs instead between Bevy's
+//! visibility propagation and its per-view checks, and clears the
+//! [`InheritedVisibility`] propagation computed for the pieces of rooms no
+//! camera can see. It only ever hides: a piece of a room in view keeps what
+//! its own `Visibility` and its root's gave it, and a piece it stops hiding is
+//! given back exactly what propagation would have computed.
+//!
+//! A view that opens a building up (a storey cut, a hidden exterior) shows
+//! rooms through walls and floors the culler takes to be solid, and the
+//! culler would hide them. Put [`NoPortalCulling`] on the camera, or on the
+//! building, while such a view is on.
+//!
+//! [`AshlarLevelHold`](crate::levels::AshlarLevelHold) takes pieces out of play
+//! with `Disabled`. A disabled piece is not drawn whatever the culler decides;
+//! when the hold brings it back it re-inserts the piece's `Visibility`,
+//! propagation recomputes the piece, and the culler hides it again in the same
+//! frame if its room is out of view.
+//!
+//! # Cost
+//!
+//! A building's room graph (which portal joins which rooms, and the stairwell
+//! links between storeys) is built once, when its spaces arrive or change, and
+//! its pieces are filed by room when its children change. A frame walks the
+//! graph again only when a camera or the building has moved, and touches only
+//! the pieces of rooms it is hiding.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use ashlar::ZoneId;
 use bevy::{
-    camera::Camera3d,
-    math::{Mat4, Vec2, Vec3, Vec4},
+    camera::{
+        Camera3d,
+        visibility::{InheritedVisibility, VisibilitySystems},
+    },
+    ecs::entity_disabling::Disabled,
+    math::{DVec3, Mat4, Vec2, Vec3, Vec4},
     prelude::*,
 };
 
 use crate::baked::{AshlarBuilding, AshlarPiece, AshlarSpaces, AshlarSpawned};
 
 /// Maximum portal recursion hops (for example `Exterior -> foyer -> hall -> kitchen`).
+/// A room further along a chain of open doors than this is not drawn, which
+/// trades a long enfilade's far end for a bounded walk.
 const MAX_PORTAL_DEPTH: u32 = 5;
 
 /// Near-plane clip `w` epsilon in homogeneous clip space so portals straddling
@@ -36,11 +78,34 @@ const NEAR_W_EPS: f32 = 0.05;
 const CAMERA_ROOM_MARGIN: f32 = 0.28;
 
 /// Room bounding-box expansion (metres) when matching placed wall portals
-/// (doors and windows) to the rooms on either side of the wall.
+/// (doors and windows) to the rooms on either side of the wall. A portal lies
+/// at the middle of its wall, so this matches walls up to twice as thick.
 const PORTAL_WALL_MARGIN: f32 = 0.42;
+
+/// How far either side of a portal's plane, metres, rooms are looked for when
+/// fewer than two lie within [`PORTAL_WALL_MARGIN`] of it: half the thickest
+/// wall a door is expected to pierce.
+const PORTAL_WALL_REACH: f32 = 1.5;
+
+/// The step that search takes along the portal's normal, metres.
+const PORTAL_WALL_STEP: f32 = 0.25;
+
+/// How far past a portal's plane, on the side of the zone it leads to, a camera
+/// may stand and still be taken to look through it, metres. A camera that far
+/// in is either in that zone already or cannot see into it through this
+/// portal, since every ray through the portal heads back the other way.
+const HALF_SPACE_SLACK: f32 = 0.25;
+
+/// A room centre closer than this to a portal's plane, metres, says nothing
+/// about which side of the portal the room is on.
+const SIDE_EPSILON: f32 = 1e-3;
 
 /// Opt-out marker disabling portal culling on either a [`Camera3d`] entity (for
 /// example top-down cutaway views) or a specific [`AshlarBuilding`] root entity.
+///
+/// A view that hides storeys or the exterior to open a building up should put
+/// it on its camera while it does: such a view sees rooms through walls the
+/// culler takes to be solid.
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct NoPortalCulling;
 
@@ -67,6 +132,12 @@ impl ScreenRect {
         let min = self.min.max(other.min);
         let max = self.max.min(other.max);
         (max.x > min.x + 1e-4 && max.y > min.y + 1e-4).then_some(Self { min, max })
+    }
+
+    /// Whether `other` lies wholly inside this rectangle.
+    #[must_use]
+    pub fn contains(self, other: Self) -> bool {
+        self.min.cmple(other.min).all() && self.max.cmpge(other.max).all()
     }
 
     /// Area of the NDC rectangle (`0.0 ..= 4.0`).
@@ -137,46 +208,45 @@ pub fn project_portal_quad(
     viewport.intersect(raw)
 }
 
+/// A room's box in the building's frame.
 #[derive(Clone, Debug)]
 struct LocalRoom {
-    id: String,
     inv_pose_rot: Quat,
     pose_trans: Vec3,
     size: Vec3,
-    world_min: Vec3,
-    world_max: Vec3,
+    /// The bounds of its eight corners.
+    min: Vec3,
+    max: Vec3,
 }
 
 impl LocalRoom {
     fn from_room(room: &ashlar::Room) -> Self {
         let pose_trans = room.pose.translation.as_vec3();
         let rot = room.pose.rotation.as_quat();
-        let size = bevy::math::DVec3::from_array(room.size).as_vec3();
-        let corners = [
-            Vec3::new(0.0, 0.0, 0.0),
-            Vec3::new(size.x, 0.0, 0.0),
-            Vec3::new(0.0, size.y, 0.0),
-            Vec3::new(size.x, size.y, 0.0),
-            Vec3::new(0.0, 0.0, size.z),
-            Vec3::new(size.x, 0.0, size.z),
-            Vec3::new(0.0, size.y, size.z),
-            size,
-        ];
-        let mut world_min = Vec3::splat(f32::INFINITY);
-        let mut world_max = Vec3::splat(f32::NEG_INFINITY);
-        for c in corners {
-            let p = pose_trans + rot * c;
-            world_min = world_min.min(p);
-            world_max = world_max.max(p);
+        let size = DVec3::from_array(room.size).as_vec3();
+        let mut min = Vec3::splat(f32::INFINITY);
+        let mut max = Vec3::splat(f32::NEG_INFINITY);
+        for corner in 0..8 {
+            let local = Vec3::new(
+                if corner & 1 == 0 { 0.0 } else { size.x },
+                if corner & 2 == 0 { 0.0 } else { size.y },
+                if corner & 4 == 0 { 0.0 } else { size.z },
+            );
+            let p = pose_trans + rot * local;
+            min = min.min(p);
+            max = max.max(p);
         }
         Self {
-            id: room.id.clone(),
             inv_pose_rot: rot.inverse(),
             pose_trans,
             size,
-            world_min,
-            world_max,
+            min,
+            max,
         }
+    }
+
+    fn centre(&self) -> Vec3 {
+        (self.min + self.max) * 0.5
     }
 
     fn contains(&self, p_building: Vec3, margin: f32) -> bool {
@@ -190,253 +260,433 @@ impl LocalRoom {
     }
 }
 
+/// The exterior, as a zone of a [`PortalGraph`]; room `i` of the spaces is
+/// zone `i + 1`.
+const EXTERIOR: usize = 0;
+
 #[derive(Clone, Debug)]
 struct PortalEdge {
-    target: ZoneId,
+    target: usize,
     corners: [Vec3; 4],
-    /// Unit vector pointing from portal centre toward `target` so cameras on
-    /// the wrong side of the portal plane (e.g. viewing the windowless back of
-    /// a house whose front windows face away) are half-space culled.
+    centre: Vec3,
+    /// The portal's normal, signed toward `target`, so a camera standing on
+    /// the target's side (the windowless back of a house whose front door
+    /// faces away, say) does not look back through it. `None` where the
+    /// sides cannot be told apart, which keeps the edge.
     into_target: Option<Vec3>,
+}
+
+/// Which zones open onto which, through which quads. Built once per set of
+/// spaces: nothing in it depends on the camera.
+#[derive(Clone, Debug, Default)]
+struct PortalGraph {
+    rooms: Vec<LocalRoom>,
+    /// The edges out of each zone.
+    edges: Vec<Vec<PortalEdge>>,
+    /// Per room, whether an authored wall portal opens onto it. A room none
+    /// does is always drawn, so a cutaway room nobody gave a door does not
+    /// vanish. The stairwell links [`Self::join_storeys`] guesses at do not
+    /// count: a storey whose windows nobody marked as portals would otherwise
+    /// be culled from the street.
+    reached: Vec<bool>,
+}
+
+impl PortalGraph {
+    fn new(spaces: &AshlarSpaces) -> Self {
+        let rooms: Vec<LocalRoom> = spaces.rooms.iter().map(LocalRoom::from_room).collect();
+        let mut graph = Self {
+            edges: vec![Vec::new(); rooms.len() + 1],
+            reached: vec![false; rooms.len()],
+            rooms,
+        };
+        for portal in &spaces.portals {
+            graph.join_portal(portal);
+        }
+        graph.join_storeys();
+        graph
+    }
+
+    /// Two edges, `a` to `b` and back, through one quad. `into_b` is the
+    /// quad's normal signed toward `b`.
+    fn link(&mut self, a: usize, b: usize, corners: [Vec3; 4], into_b: Option<Vec3>) {
+        let centre = (corners[0] + corners[1] + corners[2] + corners[3]) * 0.25;
+        self.edges[a].push(PortalEdge {
+            target: b,
+            corners,
+            centre,
+            into_target: into_b,
+        });
+        self.edges[b].push(PortalEdge {
+            target: a,
+            corners,
+            centre,
+            into_target: into_b.map(|v| -v),
+        });
+    }
+
+    fn rooms_containing(&self, p: Vec3, margin: f32) -> impl Iterator<Item = usize> + '_ {
+        self.rooms
+            .iter()
+            .enumerate()
+            .filter(move |(_, room)| room.contains(p, margin))
+            .map(|(index, _)| index)
+    }
+
+    /// Join the rooms a wall portal opens onto. Two or more within
+    /// [`PORTAL_WALL_MARGIN`] of its centre are joined to each other. Fewer
+    /// means a door in an outside wall, or a wall thicker than the margin
+    /// reaches across; then the nearest room along the normal on each side, up
+    /// to [`PORTAL_WALL_REACH`], is joined too, and since a thick wall and a
+    /// gap of open air look the same from here, so is the exterior.
+    fn join_portal(&mut self, portal: &ashlar::Portal) {
+        let corners = portal.corners.map(DVec3::as_vec3);
+        let centre = (corners[0] + corners[1] + corners[2] + corners[3]) * 0.25;
+        let normal = portal.normal.as_vec3().try_normalize().or_else(|| {
+            (corners[1] - corners[0])
+                .cross(corners[3] - corners[0])
+                .try_normalize()
+        });
+        let mut beside: BTreeSet<usize> =
+            self.rooms_containing(centre, PORTAL_WALL_MARGIN).collect();
+        let open = beside.len() < 2;
+        if let (true, Some(n)) = (open, normal) {
+            for direction in [n, -n] {
+                let mut step = PORTAL_WALL_STEP;
+                while step <= PORTAL_WALL_REACH + 1e-4 {
+                    let found: Vec<usize> = self
+                        .rooms_containing(centre + direction * step, 0.0)
+                        .collect();
+                    if !found.is_empty() {
+                        beside.extend(found);
+                        break;
+                    }
+                    step += PORTAL_WALL_STEP;
+                }
+            }
+        }
+        let beside: Vec<usize> = beside.into_iter().collect();
+        // The side of the portal's plane a room's centre lies on.
+        let side = |room: usize| {
+            let n = normal?;
+            let distance = n.dot(self.rooms[room].centre() - centre);
+            (distance.abs() > SIDE_EPSILON).then(|| n * distance.signum())
+        };
+        let sides: Vec<Option<Vec3>> = beside.iter().map(|&room| side(room)).collect();
+        for (i, &a) in beside.iter().enumerate() {
+            for (j, &b) in beside.iter().enumerate().skip(i + 1) {
+                let into_b = match (sides[i], sides[j]) {
+                    (Some(toward_a), Some(toward_b)) if toward_a != toward_b => Some(toward_b),
+                    _ => None,
+                };
+                self.link(a + 1, b + 1, corners, into_b);
+            }
+        }
+        if open {
+            // The exterior is across the plane from the rooms only when they
+            // all lie on one side of it.
+            let common = sides
+                .iter()
+                .copied()
+                .reduce(|x, y| if x == y { x } else { None })
+                .flatten();
+            for &room in &beside {
+                self.link(EXTERIOR, room + 1, corners, common);
+            }
+        }
+        for &room in &beside {
+            self.reached[room] = true;
+        }
+    }
+
+    /// Link rooms on adjacent storeys whose footprints overlap across a thin
+    /// floor slab (`<= 0.40 m` vertical separation, e.g. open stairwells and
+    /// double-height mezzanines) via their horizontal overlap quad.
+    fn join_storeys(&mut self) {
+        for i in 0..self.rooms.len() {
+            for j in (i + 1)..self.rooms.len() {
+                let (a, b) = (&self.rooms[i], &self.rooms[j]);
+                let x0 = a.min.x.max(b.min.x);
+                let x1 = a.max.x.min(b.max.x);
+                let z0 = a.min.z.max(b.min.z);
+                let z1 = a.max.z.min(b.max.z);
+                if x1 - x0 <= 0.35 || z1 - z0 <= 0.35 {
+                    continue;
+                }
+                let slab_y = if (b.min.y - a.max.y).abs() <= 0.40 {
+                    f32::midpoint(a.max.y, b.min.y)
+                } else if (a.min.y - b.max.y).abs() <= 0.40 {
+                    f32::midpoint(b.max.y, a.min.y)
+                } else {
+                    continue;
+                };
+                let into_b = if b.centre().y > slab_y {
+                    Vec3::Y
+                } else {
+                    Vec3::NEG_Y
+                };
+                let corners = [
+                    Vec3::new(x0, slab_y, z0),
+                    Vec3::new(x1, slab_y, z0),
+                    Vec3::new(x1, slab_y, z1),
+                    Vec3::new(x0, slab_y, z1),
+                ];
+                self.link(i + 1, j + 1, corners, Some(into_b));
+            }
+        }
+    }
+
+    /// Set `visible[room]` for every room a camera at `eye` sees through
+    /// `clip_from_local`, both in the building's frame. Flags already set are
+    /// left set, so several cameras can be marked into one buffer.
+    fn mark_visible(&self, eye: Vec3, clip_from_local: &Mat4, visible: &mut [bool]) {
+        for (flag, reached) in visible.iter_mut().zip(&self.reached) {
+            if !reached {
+                *flag = true;
+            }
+        }
+        let mut walk = Walk {
+            graph: self,
+            eye,
+            clip_from_local,
+            visible,
+            seen: vec![Vec::new(); self.edges.len()],
+        };
+        let mut inside = false;
+        for room in 0..self.rooms.len() {
+            if self.rooms[room].contains(eye, CAMERA_ROOM_MARGIN) {
+                inside = true;
+                walk.enter(room + 1, ScreenRect::FULL, 0);
+            }
+        }
+        if !inside {
+            walk.enter(EXTERIOR, ScreenRect::FULL, 0);
+        }
+    }
+}
+
+/// One camera's walk through a [`PortalGraph`].
+struct Walk<'a> {
+    graph: &'a PortalGraph,
+    eye: Vec3,
+    clip_from_local: &'a Mat4,
+    visible: &'a mut [bool],
+    /// The screen rectangles each zone has been entered through. A zone
+    /// entered again through a rectangle one of these contains can show
+    /// nothing new; any other can, even a smaller one off to the side.
+    seen: Vec<Vec<ScreenRect>>,
+}
+
+impl Walk<'_> {
+    fn enter(&mut self, zone: usize, rect: ScreenRect, depth: u32) {
+        let seen = &mut self.seen[zone];
+        if seen.iter().any(|earlier| earlier.contains(rect)) {
+            return;
+        }
+        seen.retain(|earlier| !rect.contains(*earlier));
+        seen.push(rect);
+        if zone != EXTERIOR {
+            self.visible[zone - 1] = true;
+        }
+        if depth >= MAX_PORTAL_DEPTH {
+            return;
+        }
+        let graph = self.graph;
+        for edge in &graph.edges[zone] {
+            if edge
+                .into_target
+                .is_some_and(|into| (self.eye - edge.centre).dot(into) > HALF_SPACE_SLACK)
+            {
+                continue;
+            }
+            if let Some(next) = project_portal_quad(edge.corners, self.clip_from_local, rect) {
+                self.enter(edge.target, next, depth + 1);
+            }
+        }
+    }
 }
 
 /// Evaluate visible room IDs of `spaces` for one camera (`cam_local` in
 /// building-local metres and `clip_from_local` = `clip_from_world * world_from_local`).
 ///
 /// Pure function so portal visibility can be tested deterministically without
-/// a GPU window.
+/// a GPU window. It builds the room graph each call; the plugin builds it once
+/// per building.
 #[must_use]
-#[allow(
-    clippy::too_many_lines,
-    reason = "builds room-portal adjacency, links multi-storey stairwells and runs recursive scissor clipping"
-)]
 pub fn visible_rooms_for_view(
     spaces: &AshlarSpaces,
     cam_local: Vec3,
     clip_from_local: &Mat4,
 ) -> HashSet<String> {
-    if spaces.rooms.is_empty() {
-        return HashSet::new();
-    }
-    // If the building declared rooms without any portals at all (e.g. a
-    // cutaway-only architectural diagram), keep every room visible.
-    if spaces.portals.is_empty() {
-        return spaces.rooms.iter().map(|r| r.id.clone()).collect();
-    }
+    let graph = PortalGraph::new(spaces);
+    let mut visible = vec![false; graph.rooms.len()];
+    graph.mark_visible(cam_local, clip_from_local, &mut visible);
+    spaces
+        .rooms
+        .iter()
+        .zip(visible)
+        .filter(|(_, visible)| *visible)
+        .map(|(room, _)| room.id.clone())
+        .collect()
+}
 
-    let rooms: Vec<LocalRoom> = spaces.rooms.iter().map(LocalRoom::from_room).collect();
-    let mut adj: HashMap<ZoneId, Vec<PortalEdge>> = HashMap::new();
-    let mut rooms_with_portals: HashSet<String> = HashSet::new();
+/// What the culler keeps on a building root.
+#[derive(Component)]
+struct RoomCulling {
+    graph: PortalGraph,
+    /// Per room, the first room with its id: the one its pieces are filed
+    /// under, and drawn if any room of that id is seen.
+    slot: Vec<usize>,
+    /// The building's room pieces, filed by slot. A piece of a room the
+    /// spaces do not declare is filed nowhere and never culled.
+    pieces: Vec<Vec<Entity>>,
+    /// Per slot, whether its pieces are hidden now.
+    hidden: Vec<bool>,
+    /// The views `hidden` was worked out for, in the building's frame. The
+    /// graph is walked again only when these change.
+    views: Vec<(Vec3, Mat4)>,
+}
 
-    for portal in &spaces.portals {
-        let corners = portal.corners.map(bevy::math::DVec3::as_vec3);
-        let center = (corners[0] + corners[1] + corners[2] + corners[3]) * 0.25;
-        let touching: Vec<usize> = rooms
+impl RoomCulling {
+    fn new(spaces: &AshlarSpaces) -> Self {
+        let mut first: BTreeMap<&str, usize> = BTreeMap::new();
+        let slot = spaces
+            .rooms
             .iter()
             .enumerate()
-            .filter(|(_, r)| r.contains(center, PORTAL_WALL_MARGIN))
-            .map(|(idx, _)| idx)
+            .map(|(index, room)| *first.entry(room.id.as_str()).or_insert(index))
             .collect();
+        Self {
+            graph: PortalGraph::new(spaces),
+            slot,
+            pieces: vec![Vec::new(); spaces.rooms.len()],
+            hidden: vec![false; spaces.rooms.len()],
+            views: Vec::new(),
+        }
+    }
 
-        if touching.len() >= 2 {
-            for i in 0..touching.len() {
-                rooms_with_portals.insert(rooms[touching[i]].id.clone());
-                for j in (i + 1)..touching.len() {
-                    let ca = (rooms[touching[i]].world_min + rooms[touching[i]].world_max) * 0.5;
-                    let cb = (rooms[touching[j]].world_min + rooms[touching[j]].world_max) * 0.5;
-                    let a = ZoneId::Room(rooms[touching[i]].id.clone());
-                    let b = ZoneId::Room(rooms[touching[j]].id.clone());
-                    adj.entry(a.clone()).or_default().push(PortalEdge {
-                        target: b.clone(),
-                        corners,
-                        into_target: (cb - center).try_normalize(),
-                    });
-                    adj.entry(b).or_default().push(PortalEdge {
-                        target: a,
-                        corners,
-                        into_target: (ca - center).try_normalize(),
-                    });
+    /// File the room pieces among `children` by slot, and forget the views
+    /// so the next frame walks the graph for them.
+    fn file(
+        &mut self,
+        spaces: &AshlarSpaces,
+        children: Option<&Children>,
+        filing: &Query<&AshlarPiece, Allow<Disabled>>,
+    ) {
+        let by_id: BTreeMap<&str, usize> = spaces
+            .rooms
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(index, room)| (room.id.as_str(), index))
+            .collect();
+        for pieces in &mut self.pieces {
+            pieces.clear();
+        }
+        for &child in children.into_iter().flatten() {
+            if let Ok(piece) = filing.get(child)
+                && let ZoneId::Room(id) = &piece.zone
+                && let Some(&room) = by_id.get(id.as_str())
+            {
+                self.pieces[room].push(child);
+            }
+        }
+        self.views.clear();
+    }
+
+    /// Give every piece this has hidden back what propagation gave it.
+    fn show_all(&mut self, root: InheritedVisibility, pieces: &mut Pieces) {
+        for slot in 0..self.hidden.len() {
+            if self.hidden[slot] {
+                self.hidden[slot] = false;
+                restore(&self.pieces[slot], root, pieces);
+            }
+        }
+        self.views.clear();
+    }
+
+    /// Hide the pieces of rooms none of `views` sees, and show those of rooms
+    /// that came back into view.
+    fn cull(&mut self, views: Vec<(Vec3, Mat4)>, root: InheritedVisibility, pieces: &mut Pieces) {
+        if views != self.views {
+            let mut seen = vec![false; self.slot.len()];
+            for (eye, clip_from_local) in &views {
+                self.graph.mark_visible(*eye, clip_from_local, &mut seen);
+            }
+            let mut slot_seen = vec![false; self.slot.len()];
+            for (room, &slot) in self.slot.iter().enumerate() {
+                slot_seen[slot] |= seen[room];
+            }
+            for (slot, &seen) in slot_seen.iter().enumerate() {
+                if self.hidden[slot] && seen {
+                    restore(&self.pieces[slot], root, pieces);
+                }
+                self.hidden[slot] = !seen;
+            }
+            self.views = views;
+        }
+        // Every frame: propagation gives a hidden piece its value back
+        // whenever the piece's or its root's `Visibility` changes.
+        for (slot, &hidden) in self.hidden.iter().enumerate() {
+            if hidden {
+                for &piece in &self.pieces[slot] {
+                    if let Ok((_, mut inherited)) = pieces.get_mut(piece) {
+                        inherited.set_if_neq(InheritedVisibility::HIDDEN);
+                    }
                 }
             }
-        } else if touching.len() == 1 {
-            let r = &rooms[touching[0]];
-            let r_center = (r.world_min + r.world_max) * 0.5;
-            let into_room = (r_center - center).try_normalize();
-            rooms_with_portals.insert(r.id.clone());
-            let r_zone = ZoneId::Room(r.id.clone());
-            adj.entry(ZoneId::Exterior).or_default().push(PortalEdge {
-                target: r_zone.clone(),
-                corners,
-                into_target: into_room,
-            });
-            adj.entry(r_zone).or_default().push(PortalEdge {
-                target: ZoneId::Exterior,
-                corners,
-                into_target: into_room.map(|v| -v),
-            });
         }
     }
+}
 
-    // Also link rooms on adjacent storeys whose footprints overlap across a
-    // thin floor slab (`<= 0.40 m` vertical separation, e.g. open stairwells
-    // and double-height mezzanines) via their horizontal overlap quad.
-    for i in 0..rooms.len() {
-        for j in (i + 1)..rooms.len() {
-            let a = &rooms[i];
-            let b = &rooms[j];
-            let x0 = a.world_min.x.max(b.world_min.x);
-            let x1 = a.world_max.x.min(b.world_max.x);
-            let z0 = a.world_min.z.max(b.world_min.z);
-            let z1 = a.world_max.z.min(b.world_max.z);
-            if x1 - x0 <= 0.35 || z1 - z0 <= 0.35 {
-                continue;
-            }
-            let gap_ab = (b.world_min.y - a.world_max.y).abs();
-            let gap_ba = (a.world_min.y - b.world_max.y).abs();
-            let slab_y = if gap_ab <= 0.40 {
-                Some(f32::midpoint(a.world_max.y, b.world_min.y))
-            } else if gap_ba <= 0.40 {
-                Some(f32::midpoint(b.world_max.y, a.world_min.y))
-            } else {
-                None
+type Pieces<'w, 's> = Query<
+    'w,
+    's,
+    (&'static Visibility, &'static mut InheritedVisibility),
+    (With<AshlarPiece>, Without<AshlarBuilding>, Allow<Disabled>),
+>;
+
+/// Set each piece's [`InheritedVisibility`] to what Bevy's propagation would:
+/// its own [`Visibility`], or its root's where it inherits. Pieces are
+/// spawned straight under the root and have no children of their own.
+fn restore(entities: &[Entity], root: InheritedVisibility, pieces: &mut Pieces) {
+    for &entity in entities {
+        if let Ok((visibility, mut inherited)) = pieces.get_mut(entity) {
+            let shown = match visibility {
+                Visibility::Visible => true,
+                Visibility::Hidden => false,
+                Visibility::Inherited => root.get(),
             };
-            if let Some(y) = slab_y {
-                let corners = [
-                    Vec3::new(x0, y, z0),
-                    Vec3::new(x1, y, z0),
-                    Vec3::new(x1, y, z1),
-                    Vec3::new(x0, y, z1),
-                ];
-                let center = Vec3::new(f32::midpoint(x0, x1), y, f32::midpoint(z0, z1));
-                let ca = (a.world_min + a.world_max) * 0.5;
-                let cb = (b.world_min + b.world_max) * 0.5;
-                let za = ZoneId::Room(a.id.clone());
-                let zb = ZoneId::Room(b.id.clone());
-                adj.entry(za.clone()).or_default().push(PortalEdge {
-                    target: zb.clone(),
-                    corners,
-                    into_target: (cb - center).try_normalize(),
-                });
-                adj.entry(zb).or_default().push(PortalEdge {
-                    target: za,
-                    corners,
-                    into_target: (ca - center).try_normalize(),
-                });
-            }
-        }
-    }
-
-    let mut visible_rooms = HashSet::new();
-    // Keep any room that has zero portals at all unconditionally visible so
-    // non-portalized cutaway rooms never disappear unexpectedly.
-    for r in &rooms {
-        if !rooms_with_portals.contains(&r.id) {
-            visible_rooms.insert(r.id.clone());
-        }
-    }
-
-    let containing: Vec<ZoneId> = rooms
-        .iter()
-        .filter(|r| r.contains(cam_local, CAMERA_ROOM_MARGIN))
-        .map(|r| ZoneId::Room(r.id.clone()))
-        .collect();
-
-    let mut best_area_visited: HashMap<ZoneId, f32> = HashMap::new();
-    let start_zones: Vec<ZoneId> = if containing.is_empty() {
-        vec![ZoneId::Exterior]
-    } else {
-        containing
-    };
-
-    for start in start_zones {
-        traverse_zone(
-            &start,
-            ScreenRect::FULL,
-            0,
-            cam_local,
-            &adj,
-            clip_from_local,
-            &mut visible_rooms,
-            &mut best_area_visited,
-        );
-    }
-
-    visible_rooms
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal recursive portal traversal state"
-)]
-fn traverse_zone(
-    zone: &ZoneId,
-    rect: ScreenRect,
-    depth: u32,
-    cam_local: Vec3,
-    adj: &HashMap<ZoneId, Vec<PortalEdge>>,
-    clip_from_local: &Mat4,
-    visible_rooms: &mut HashSet<String>,
-    best_area_visited: &mut HashMap<ZoneId, f32>,
-) {
-    let area = rect.area();
-    if best_area_visited
-        .get(zone)
-        .is_some_and(|&prev| prev >= area - 1e-4)
-    {
-        return;
-    }
-    best_area_visited.insert(zone.clone(), area);
-
-    if let ZoneId::Room(id) = zone {
-        visible_rooms.insert(id.clone());
-    }
-    if depth >= MAX_PORTAL_DEPTH {
-        return;
-    }
-    let Some(edges) = adj.get(zone) else {
-        return;
-    };
-    for edge in edges {
-        if let Some(into_target) = edge.into_target {
-            let p_center =
-                (edge.corners[0] + edge.corners[1] + edge.corners[2] + edge.corners[3]) * 0.25;
-            if (cam_local - p_center).dot(into_target) > 0.25 {
-                continue;
-            }
-        }
-        if let Some(next_rect) = project_portal_quad(edge.corners, clip_from_local, rect) {
-            traverse_zone(
-                &edge.target,
-                next_rect,
-                depth + 1,
-                cam_local,
-                adj,
-                clip_from_local,
-                visible_rooms,
-                best_area_visited,
-            );
+            inherited.set_if_neq(if shown {
+                InheritedVisibility::VISIBLE
+            } else {
+                InheritedVisibility::HIDDEN
+            });
         }
     }
 }
 
-/// System updating [`Visibility`] on `ZoneId::Room(...)` [`AshlarPiece`]
-/// children from active [`Camera3d`] frustums and portal chains.
-#[allow(clippy::needless_pass_by_value, reason = "Bevy system parameters")]
+/// Hide the room pieces of each spawned building that no active [`Camera3d`]
+/// sees through its portals.
 fn cull_building_portals(
+    mut commands: Commands,
     cameras: Query<(&GlobalTransform, &Camera, Has<NoPortalCulling>), With<Camera3d>>,
-    buildings: Query<
+    mut buildings: Query<
         (
+            Entity,
             &GlobalTransform,
-            &AshlarSpaces,
-            &Children,
+            &InheritedVisibility,
+            Ref<AshlarSpaces>,
+            Option<Ref<Children>>,
             Has<NoPortalCulling>,
+            Option<&mut RoomCulling>,
         ),
         (With<AshlarBuilding>, With<AshlarSpawned>),
     >,
-    mut pieces: Query<(&AshlarPiece, &mut Visibility)>,
+    filing: Query<&AshlarPiece, Allow<Disabled>>,
+    mut pieces: Pieces,
 ) {
     // Collect active culling cameras; if any active 3D camera opts out via
-    // `NoPortalCulling`, all rooms stay `Visibility::Inherited`.
+    // `NoPortalCulling`, every room is drawn.
     let mut active_cams: Vec<(Vec3, Mat4)> = Vec::new();
     let mut any_uncullable_cam = false;
     for (cam_tf, cam, opt_out) in &cameras {
@@ -447,55 +697,59 @@ fn cull_building_portals(
             any_uncullable_cam = true;
             break;
         }
-        let world_from_view = cam_tf.to_matrix();
-        let view_from_world = world_from_view.inverse();
-        let clip_from_world = cam.clip_from_view() * view_from_world;
-        active_cams.push((cam_tf.translation(), clip_from_world));
+        let view_from_world = cam_tf.to_matrix().inverse();
+        active_cams.push((cam_tf.translation(), cam.clip_from_view() * view_from_world));
     }
     if active_cams.is_empty() && !any_uncullable_cam {
         return;
     }
 
-    for (b_tf, spaces, children, building_opt_out) in &buildings {
+    for (root, b_tf, root_visibility, spaces, children, building_opt_out, state) in &mut buildings {
         if spaces.rooms.is_empty() || spaces.portals.is_empty() {
+            // Nothing to cull (a prop, or a cutaway with no doors); give back
+            // whatever earlier spaces on this root had hidden.
+            if let Some(mut state) = state {
+                state.show_all(*root_visibility, &mut pieces);
+            }
             continue;
         }
+        let mut fresh = None;
+        let state = if let Some(state) = state {
+            let state = state.into_inner();
+            if spaces.is_changed() {
+                state.show_all(*root_visibility, &mut pieces);
+                *state = RoomCulling::new(&spaces);
+                state.file(&spaces, children.as_deref(), &filing);
+            } else if children.as_ref().is_some_and(Ref::is_changed) {
+                state.show_all(*root_visibility, &mut pieces);
+                state.file(&spaces, children.as_deref(), &filing);
+            }
+            state
+        } else {
+            let mut state = RoomCulling::new(&spaces);
+            state.file(&spaces, children.as_deref(), &filing);
+            fresh.insert(state)
+        };
+
         if any_uncullable_cam || building_opt_out {
-            for child in children.iter() {
-                if let Ok((piece, mut vis)) = pieces.get_mut(child)
-                    && matches!(piece.zone, ZoneId::Room(_))
-                    && *vis != Visibility::Inherited
-                {
-                    *vis = Visibility::Inherited;
-                }
-            }
-            continue;
+            state.show_all(*root_visibility, &mut pieces);
+        } else {
+            let world_from_local = b_tf.to_matrix();
+            let local_from_world = world_from_local.inverse();
+            // Union visible rooms across all active 3D cameras (e.g. main camera + minimap).
+            let views = active_cams
+                .iter()
+                .map(|(eye, clip_from_world)| {
+                    (
+                        local_from_world.transform_point3(*eye),
+                        *clip_from_world * world_from_local,
+                    )
+                })
+                .collect();
+            state.cull(views, *root_visibility, &mut pieces);
         }
-
-        let world_from_local = b_tf.to_matrix();
-        let local_from_world = world_from_local.inverse();
-
-        // Union visible rooms across all active 3D cameras (e.g. main camera + minimap).
-        let mut visible: HashSet<String> = HashSet::new();
-        for (cam_world, clip_from_world) in &active_cams {
-            let cam_local = local_from_world.transform_point3(*cam_world);
-            let clip_from_local = *clip_from_world * world_from_local;
-            visible.extend(visible_rooms_for_view(spaces, cam_local, &clip_from_local));
-        }
-
-        for child in children.iter() {
-            if let Ok((piece, mut vis)) = pieces.get_mut(child)
-                && let ZoneId::Room(room_id) = &piece.zone
-            {
-                let wanted = if visible.contains(room_id) {
-                    Visibility::Inherited
-                } else {
-                    Visibility::Hidden
-                };
-                if *vis != wanted {
-                    *vis = wanted;
-                }
-            }
+        if let Some(state) = fresh {
+            commands.entity(root).insert(state);
         }
     }
 }
@@ -517,7 +771,8 @@ impl Plugin for PortalCullingPlugin {
                 PostUpdate,
                 cull_building_portals
                     .after(bevy::transform::TransformSystems::Propagate)
-                    .before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate),
+                    .after(VisibilitySystems::VisibilityPropagate)
+                    .before(VisibilitySystems::CheckVisibility),
             );
         }
     }
@@ -590,7 +845,7 @@ mod tests {
 
         // Looking straight along +X from `r0` (`[2.0, 1.6, 2.0]` -> `[12.0, 1.6, 2.0]`):
         // sees `r0`, through `d01` into `r1`, and through `d12` into `r2`, while `r_side`
-        // (`d_side` at `z = 4.1`) is clipped out by `d01`'s narrow scissor rect!
+        // (`d_side` at `z = 4.1`) is clipped out by `d01`'s narrow scissor rect.
         let eye = Vec3::new(1.5, 1.6, 2.0);
         let clip = perspective_clip(eye, Vec3::new(12.0, 1.6, 2.0));
         let vis = visible_rooms_for_view(&spaces, eye, &clip);
@@ -606,7 +861,7 @@ mod tests {
         );
 
         // Turn 180° inside `r0` to face `-Z` (solid wall at `z = 0`):
-        // ONLY `r0` is visible (`3` of `4` rooms culled)!
+        // only `r0` is visible (`3` of `4` rooms culled).
         let clip_wall = perspective_clip(eye, Vec3::new(1.5, 1.6, 0.0));
         let vis_wall = visible_rooms_for_view(&spaces, eye, &clip_wall);
         assert_eq!(
@@ -622,7 +877,7 @@ mod tests {
         // Camera behind `r2`'s windowless back wall (`x = 16.0`) looking toward the
         // building (`x = 6.0`): `front_door` at `x = 0.0` is in the camera frustum,
         // but half-space portal culling sees it faces `-X` (away from the camera),
-        // so ZERO rooms are drawn!
+        // so no room is drawn.
         let eye_back = Vec3::new(16.0, 1.6, 2.0);
         let clip_back = perspective_clip(eye_back, Vec3::new(6.0, 1.6, 2.0));
         let vis_back = visible_rooms_for_view(&spaces, eye_back, &clip_back);
@@ -632,12 +887,197 @@ mod tests {
         );
 
         // Standing outside the front door (`x = -3.0`) looking straight in along `+X`
-        // reveals `r0 -> r1 -> r2` through the open front door!
+        // reveals `r0 -> r1 -> r2` through the open front door.
         let eye_front = Vec3::new(-3.0, 1.6, 2.0);
         let clip_front = perspective_clip(eye_front, Vec3::new(10.0, 1.6, 2.0));
         let vis_front = visible_rooms_for_view(&spaces, eye_front, &clip_front);
         assert!(vis_front.contains("r0") && vis_front.contains("r1") && vis_front.contains("r2"));
         assert!(!vis_front.contains("r_side"));
+    }
+
+    /// A portal in a wall of constant `x`, from `z0` to `z1`, two metres tall.
+    fn wall_door(id: &str, x: f64, z0: f64, z1: f64) -> Portal {
+        Portal {
+            id: id.into(),
+            instance: "wall".into(),
+            element: "w".into(),
+            corners: [
+                DVec3::new(x, 0.0, z0),
+                DVec3::new(x, 0.0, z1),
+                DVec3::new(x, 2.1, z1),
+                DVec3::new(x, 2.1, z0),
+            ],
+            normal: DVec3::X,
+            storey: Some(0),
+        }
+    }
+
+    #[test]
+    fn a_door_near_the_end_of_a_long_room_is_looked_through_by_its_normal_not_the_rooms_centre() {
+        // Two twelve-metre rooms side by side, joined by a door near one end;
+        // the gallery's centre is five metres down the wall from the door.
+        let spaces = AshlarSpaces {
+            rooms: vec![
+                Room::new("hall", [4.0, 3.0, 12.0]),
+                Room::new("gallery", [4.0, 3.0, 12.0]).placed(Pose::at([4.2, 0.0, 0.0])),
+            ],
+            portals: vec![
+                wall_door("front", 0.0, 5.5, 6.5),
+                wall_door("hall-gallery", 4.1, 0.5, 1.5),
+            ],
+        };
+        // From the hall's other end, looking at the door.
+        let eye = Vec3::new(2.0, 1.6, 10.0);
+        let clip = perspective_clip(eye, Vec3::new(4.1, 1.2, 1.0));
+        let vis = visible_rooms_for_view(&spaces, eye, &clip);
+        assert!(vis.contains("gallery"), "{vis:?}");
+
+        // From inside the gallery, the hall seen back through the door.
+        let eye = Vec3::new(6.2, 1.6, 10.0);
+        let clip = perspective_clip(eye, Vec3::new(4.1, 1.2, 1.0));
+        let vis = visible_rooms_for_view(&spaces, eye, &clip);
+        assert!(vis.contains("hall"), "{vis:?}");
+    }
+
+    #[test]
+    fn a_door_through_a_wall_thicker_than_the_margin_still_joins_its_rooms() {
+        // A 1.2 m wall between `x = 4.0` and `x = 5.2`; the portal lies at its
+        // middle, 0.6 m from either room. Each room has a door of its own to
+        // the street, so neither is drawn just for having no portal.
+        let spaces = AshlarSpaces {
+            rooms: vec![
+                Room::new("keep", [4.0, 3.0, 4.0]),
+                Room::new("hall", [4.0, 3.0, 4.0]).placed(Pose::at([5.2, 0.0, 0.0])),
+            ],
+            portals: vec![
+                wall_door("keep-front", 0.0, 1.5, 2.5),
+                wall_door("thick", 4.6, 1.5, 2.5),
+                wall_door("hall-back", 9.2, 1.5, 2.5),
+            ],
+        };
+        let eye = Vec3::new(1.0, 1.6, 2.0);
+        let clip = perspective_clip(eye, Vec3::new(9.0, 1.2, 2.0));
+        let vis = visible_rooms_for_view(&spaces, eye, &clip);
+        assert!(vis.contains("hall"), "{vis:?}");
+    }
+
+    #[test]
+    fn a_room_seen_through_a_smaller_second_door_still_shows_what_lies_beyond_it() {
+        // `a` opens onto `b` through a wide door and a narrow one; `c` lies
+        // beyond `b`, in line with the narrow door only. The wide door is
+        // listed first, so `b` is first entered through the larger rectangle.
+        let spaces = AshlarSpaces {
+            rooms: vec![
+                Room::new("a", [4.0, 3.0, 8.0]),
+                Room::new("b", [4.0, 3.0, 8.0]).placed(Pose::at([4.2, 0.0, 0.0])),
+                Room::new("c", [4.0, 3.0, 8.0]).placed(Pose::at([8.4, 0.0, 0.0])),
+            ],
+            portals: vec![
+                wall_door("wide", 4.1, 0.5, 5.0),
+                wall_door("narrow", 4.1, 6.0, 7.0),
+                wall_door("b-c", 8.3, 6.3, 6.7),
+            ],
+        };
+        let eye = Vec3::new(2.0, 1.6, 6.5);
+        let clip = perspective_clip(eye, Vec3::new(8.0, 1.6, 4.0));
+        let area = |portal: &Portal| {
+            project_portal_quad(portal.corners.map(DVec3::as_vec3), &clip, ScreenRect::FULL)
+                .map_or(0.0, ScreenRect::area)
+        };
+        let (wide, narrow) = (area(&spaces.portals[0]), area(&spaces.portals[1]));
+        assert!(
+            wide > narrow && narrow > 0.0,
+            "the fixture needs both doors in view, the wide one the larger: {wide} {narrow}"
+        );
+        let vis = visible_rooms_for_view(&spaces, eye, &clip);
+        assert!(vis.contains("c"), "{vis:?}");
+    }
+
+    #[test]
+    fn a_stairwell_is_looked_through_from_below_and_from_above() {
+        // Two storeys with the same footprint across a 0.2 m slab, each with
+        // a portal of its own to the street, so neither is drawn just for
+        // having none and the slab link is what shows the other storey.
+        let mut window = wall_door("upper-window", 0.0, 1.5, 2.5);
+        for corner in &mut window.corners {
+            corner.y += 4.2;
+        }
+        let spaces = AshlarSpaces {
+            rooms: vec![
+                Room::new("ground", [4.0, 3.0, 4.0]),
+                Room::new("upper", [4.0, 3.0, 4.0]).placed(Pose::at([0.0, 3.2, 0.0])),
+            ],
+            portals: vec![wall_door("front", 0.0, 1.5, 2.5), window],
+        };
+        let eye = Vec3::new(2.0, 1.6, 2.0);
+        let up = perspective_clip(eye, Vec3::new(2.5, 9.0, 2.0));
+        assert!(visible_rooms_for_view(&spaces, eye, &up).contains("upper"));
+        let eye = Vec3::new(2.0, 4.8, 2.0);
+        let down = perspective_clip(eye, Vec3::new(2.5, -9.0, 2.0));
+        assert!(visible_rooms_for_view(&spaces, eye, &down).contains("ground"));
+    }
+
+    #[test]
+    fn a_storey_no_wall_portal_reaches_is_drawn_from_every_view() {
+        // The ground room has the only door; the upper room sits on it across
+        // a 0.2 m slab with no door or window marked. The slab link is a guess
+        // at a stairwell, not an authored portal, so it must not make the
+        // upper room cullable: its glazing may be unmarked.
+        let rooms = vec![
+            Room::new("ground", [4.0, 3.0, 4.0]),
+            Room::new("upper", [4.0, 3.0, 4.0]).placed(Pose::at([0.0, 3.2, 0.0])),
+        ];
+        let spaces = AshlarSpaces {
+            rooms: rooms.clone(),
+            portals: vec![wall_door("front", 0.0, 1.5, 2.5)],
+        };
+        // Behind the house, looking at its doorless back.
+        let eye = Vec3::new(10.0, 4.0, 2.0);
+        let clip = perspective_clip(eye, Vec3::new(2.0, 3.0, 2.0));
+        let vis = visible_rooms_for_view(&spaces, eye, &clip);
+        assert!(vis.contains("upper"), "from behind: {vis:?}");
+        // From the street, looking up at the upper storey.
+        let eye = Vec3::new(-8.0, 1.6, 2.0);
+        let clip = perspective_clip(eye, Vec3::new(0.0, 4.7, 2.0));
+        let vis = visible_rooms_for_view(&spaces, eye, &clip);
+        assert!(vis.contains("upper"), "from the street: {vis:?}");
+        // In the ground room, facing a solid wall.
+        let eye = Vec3::new(2.0, 1.6, 2.0);
+        let clip = perspective_clip(eye, Vec3::new(2.0, 1.6, 0.0));
+        let vis = visible_rooms_for_view(&spaces, eye, &clip);
+        assert!(vis.contains("upper"), "facing a wall: {vis:?}");
+
+        // With no portals at all, every room is drawn, stacked or not.
+        let bare = AshlarSpaces {
+            rooms,
+            portals: Vec::new(),
+        };
+        let eye = Vec3::new(10.0, 4.0, 2.0);
+        let clip = perspective_clip(eye, Vec3::new(2.0, 3.0, 2.0));
+        assert_eq!(
+            visible_rooms_for_view(&bare, eye, &clip),
+            HashSet::from(["ground".to_owned(), "upper".to_owned()])
+        );
+    }
+
+    #[test]
+    fn a_screen_rect_contains_only_rects_wholly_inside_it() {
+        let outer = ScreenRect {
+            min: Vec2::new(-0.5, -0.5),
+            max: Vec2::new(0.5, 0.5),
+        };
+        let inner = ScreenRect {
+            min: Vec2::new(-0.2, -0.1),
+            max: Vec2::new(0.4, 0.5),
+        };
+        let beside = ScreenRect {
+            min: Vec2::new(0.3, -0.1),
+            max: Vec2::new(0.6, 0.1),
+        };
+        assert!(outer.contains(inner));
+        assert!(outer.contains(outer));
+        assert!(!outer.contains(beside));
+        assert!(!inner.contains(outer));
     }
 
     #[test]

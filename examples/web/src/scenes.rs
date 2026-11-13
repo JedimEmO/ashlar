@@ -8,6 +8,12 @@
 //! exterior toggle `AshlarPiece::side`, and the level-of-detail views read
 //! `AshlarPiece::level` and the `VisibilityRange` the plugin gave the piece.
 //!
+//! Those views own each piece's `Visibility`; the plugin's portal culling
+//! never writes it, and hides a room's pieces through `InheritedVisibility`
+//! instead. A storey cut or a hidden exterior shows rooms through floors and
+//! walls the culler takes to be solid, so while either is on the camera wears
+//! `NoPortalCulling`.
+//!
 //! In a browser that range is an abrupt one, cut at the middle of each
 //! crossfade, because Bevy 0.19.1 cannot crossfade on WebGL2 (see
 //! `ashlar_bevy::baked`). Nothing here has to know: Bevy culls to either kind,
@@ -19,7 +25,7 @@ use ashlar_bevy::{
     anti_tiling::{AntiTilingMaterial, ashlar_surface},
     prelude::{
         AshlarBuilding, AshlarBuildingSpawned, AshlarFailed, AshlarPiece, BakedBuildingAsset,
-        MaterialLibraryAsset,
+        MaterialLibraryAsset, NoPortalCulling,
     },
 };
 use bevy::{
@@ -53,6 +59,7 @@ pub(crate) fn plugin(app: &mut App) {
                 spawned,
                 failed,
                 apply_view,
+                portal_culling_follows_view,
                 apply_emission,
                 show_mode,
             )
@@ -585,6 +592,24 @@ fn apply_view(
         } else {
             Visibility::Hidden
         });
+    }
+}
+
+/// Take the camera out of portal culling while a view opens the building up:
+/// the culler takes floors and walls to be solid, and would hide the rooms a
+/// storey cut or a hidden exterior is there to show.
+fn portal_culling_follows_view(
+    mut commands: Commands,
+    view: Res<View>,
+    camera: Query<(Entity, Has<NoPortalCulling>), With<crate::camera::MainCamera>>,
+) {
+    let opened = view.max_storey.is_some() || view.hide_exterior;
+    for (entity, opted_out) in &camera {
+        if opened && !opted_out {
+            commands.entity(entity).insert(NoPortalCulling);
+        } else if !opened && opted_out {
+            commands.entity(entity).remove::<NoPortalCulling>();
+        }
     }
 }
 
