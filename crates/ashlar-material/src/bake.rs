@@ -586,6 +586,7 @@ pub fn rasterise_with(
     let Plan {
         ir,
         normal_strength,
+        ..
     } = plan(request)?;
     let (buffers, memo) = rasterise_buffers_memoised(&ir, resolution, request.threads, cache)?;
     let planes = rasterise_ir(
@@ -615,6 +616,12 @@ pub struct Plan {
     /// [`PbrOutput::normal_strength`](crate::PbrOutput), which the normal is
     /// derived with and which [`Planes`] carries.
     pub normal_strength: f32,
+    /// The value of each parameter the expression reads as an [`Op::Param`],
+    /// in [`Ir::params`] order and three lanes each, the way
+    /// [`UniformLayout::bytes`](crate::wgsl::UniformLayout::bytes) takes
+    /// them. Empty from [`plan`], which folds every parameter, and filled by
+    /// [`device_plan`].
+    pub params: Vec<[f32; 3]>,
 }
 
 /// Validate and lower a request without rasterising a texel.
@@ -639,6 +646,70 @@ pub fn preflight(request: &BakeRequest<'_>) -> Result<Ir, BakeError> {
 /// with, which a backend deriving its own normal from a height plane needs and
 /// which lives on the graph's output rather than in the expression.
 pub fn plan(request: &BakeRequest<'_>) -> Result<Plan, BakeError> {
+    plan_for(request, |_| Target::Bake)
+}
+
+/// [`plan`] for a backend that compiles the expression: every float and
+/// colour parameter stays an [`Op::Param`], with its value in
+/// [`Plan::params`], and every integer and switch is folded as before.
+///
+/// A GPU bake pays mostly for compiling its kernels, and it keeps what it
+/// compiled under the kernel's text. A parameter folded into that text makes
+/// a new kernel at every value, so a slider in a preview or a per-instance
+/// tint would compile the whole graph again. Read from the uniform block, it
+/// leaves the text alone and the kernels are found again.
+///
+/// The answer is the same bake. The fold runs the interpreter's own
+/// arithmetic on the parameter, and a kernel runs the same op on the same
+/// `f32` read from the block. What differs is the work: whatever depended on
+/// the parameter alone is now evaluated per texel instead of once, which a
+/// kernel does in a few instructions. An integer or a switch stays folded,
+/// because a count or a branch that folds away is a smaller kernel.
+pub fn device_plan(request: &BakeRequest<'_>) -> Result<Plan, BakeError> {
+    let mut plan = plan_for(request, |material| Target::DeviceBake {
+        live: material
+            .graph()
+            .params
+            .iter()
+            .filter(|param| matches!(param.value, ParamValue::Float(_) | ParamValue::Color(_)))
+            .map(|param| param.name.clone())
+            .collect(),
+    })?;
+    let graph = request.graph.with_params(request.params)?;
+    plan.params = plan
+        .ir
+        .params()
+        .iter()
+        .map(|binding| {
+            graph
+                .params
+                .iter()
+                .find(|param| param.name == binding.name)
+                .map_or([0.0; 3], |param| lanes(param.value))
+        })
+        .collect();
+    Ok(plan)
+}
+
+/// A parameter's value as the three lanes a register holds.
+fn lanes(value: ParamValue) -> [f32; 3] {
+    match value {
+        ParamValue::Color(rgb) => rgb,
+        ParamValue::Float(value) => [value, 0.0, 0.0],
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "an authored count, not a bit pattern; the IR runs on f32"
+        )]
+        ParamValue::Int(value) => [value as f32, 0.0, 0.0],
+        ParamValue::Bool(value) => [f32::from(u8::from(value)), 0.0, 0.0],
+    }
+}
+
+/// [`plan`] with the target chosen from the built material.
+fn plan_for(
+    request: &BakeRequest<'_>,
+    target: impl FnOnce(&crate::Material) -> Target,
+) -> Result<Plan, BakeError> {
     require_resolution(request.resolution)?;
     let graph = request.graph.with_params(request.params)?;
     let material = graph.build_in(request.library)?;
@@ -650,9 +721,11 @@ pub fn plan(request: &BakeRequest<'_>) -> Result<Plan, BakeError> {
         });
     }
     let normal_strength = material.graph().output.normal_strength;
+    let target = target(&material);
     Ok(Plan {
-        ir: lower(&material, Target::Bake)?,
+        ir: lower(&material, target)?,
         normal_strength,
+        params: Vec::new(),
     })
 }
 

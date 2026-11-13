@@ -25,14 +25,34 @@
 //! material and of each camera in [`cameras`], checks the tables against them,
 //! and then asks wgpu for the pipeline layout itself, which is the call a
 //! browser refuses.
+//!
+//! A shader within the budget can still be one a browser cannot compile.
+//! WebGL2 runs GLSL ES 3.00, which naga writes from WGSL and which has no
+//! level count for a texture and no `textureLoad` of a depth texture, among
+//! other things. [`every_ashlar_pipeline_compiles_to_webgl2_glsl`] writes each
+//! of ashlar's shaders through that backend, composed as the web build
+//! composes it. It needs a GPU too, for the shader defs:
+//! `cargo test -p ashlar-bevy --test web_limits -- --ignored --test-threads 1`.
 #![allow(
     clippy::unwrap_used,
     reason = "fixtures built in the test, where a failure is the test failing"
 )]
 
-use ashlar_bevy::anti_tiling::{AntiTilingMaterial, AntiTilingPlugin, TerrainSplatMaterial, WGSL};
+use ashlar_bevy::{
+    anti_tiling::{
+        AntiTilingMaterial, AntiTilingPlugin, AntiTilingUniform, TerrainSplatExtension,
+        TerrainSplatMaterial, WGSL,
+    },
+    environment::{AshlarAtmosphere, AshlarSkyMaterial},
+    impostor::{ImpostorExtension, ImpostorMaterial},
+};
 use bevy::{
     app::{TaskPoolOptions, TaskPoolPlugin},
+    asset::RenderAssetUsages,
+    camera::{Hdr, RenderTarget},
+    core_pipeline::{prepass::DepthPrepass, tonemapping::Tonemapping},
+    light::EnvironmentMapLight,
+    mesh::{Indices, MeshVertexAttribute, PrimitiveTopology, VertexAttributeValues, VertexFormat},
     pbr::{MeshPipelineViewLayoutKey, MeshPipelineViewLayouts},
     prelude::*,
     render::{
@@ -40,11 +60,14 @@ use bevy::{
         error_handler::{RenderErrorHandler, RenderErrorPolicy},
         pipelined_rendering::PipelinedRenderingPlugin,
         render_resource::{
-            AsBindGroup, BindGroupLayoutEntry, BindingType, PipelineLayoutDescriptor, ShaderStages,
+            AsBindGroup, BindGroupLayoutEntry, BindingType, DownlevelFlags, PipelineCache,
+            PipelineDescriptor, PipelineLayoutDescriptor, ShaderStages, TextureFormat,
+            WgpuFeatures,
         },
         renderer::RenderDevice,
         settings::{WgpuLimits, WgpuSettings, WgpuSettingsPriority},
     },
+    shader::{ShaderCache, ShaderCacheError, ShaderCacheSource, ShaderDefVal, ValidateShader},
     window::ExitCondition,
     winit::WinitPlugin,
 };
@@ -262,6 +285,11 @@ struct Refused(Vec<String>);
 /// `downlevel_webgl2_defaults` for limits. Bevy decides its view bindings
 /// from those at run time, so it lays the view out as it does in a browser.
 fn webgl2_app() -> App {
+    webgl2_app_with(AntiTilingPlugin)
+}
+
+/// [`webgl2_app`] with `ashlar` as the plugin that brings ashlar's shaders.
+fn webgl2_app_with(ashlar: impl Plugin) -> App {
     let mut app = App::new();
     app.init_resource::<Refused>()
         .insert_resource(RenderErrorHandler(|error, main_world, _| {
@@ -296,7 +324,7 @@ fn webgl2_app() -> App {
                 .disable::<PipelinedRenderingPlugin>()
                 .disable::<bevy::log::LogPlugin>(),
         )
-        .add_plugins(AntiTilingPlugin);
+        .add_plugins(ashlar);
     app.finish();
     app.cleanup();
     // The render world builds its view layouts in its startup schedule, which
@@ -391,4 +419,713 @@ fn the_real_layouts_fit_a_webgl2_device() {
         over.join("\n"),
         refused.join("\n")
     );
+}
+
+/// The shading language a browser's WebGL2 compiles, as wgpu's GL backend
+/// asks naga for it: GLSL ES 3.00, flagged as WebGL.
+const WEBGL2_GLSL: naga::back::glsl::Version = naga::back::glsl::Version::Embedded {
+    version: 300,
+    is_webgl: true,
+};
+
+/// What a WebGL2 device lets a shader module use.
+///
+/// The capabilities `wgpu_naga_bridge` derives from what wgpu's GL backend
+/// reports for an ES 3.0 context: immediates, which it always grants, and
+/// half floats carried in 32 bits. No cube arrays and no sample shading,
+/// which need ES 3.2.
+fn webgl2_capabilities() -> naga::valid::Capabilities {
+    naga::valid::Capabilities::IMMEDIATES | naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32
+}
+
+/// The shader defs Bevy sets only in a `wasm32` build with `webgl2`, which a
+/// native run of the same app does not: the pipeline cache's own three, the
+/// storage buffers a WebGL2 device does not have, and the one `WEBGL2` the
+/// mesh and prepass pipelines push. The light counts are set on
+/// `mesh_view_types.wgsl` rather than on a pipeline, and in that build they
+/// are one directional light with one cascade.
+fn web_global_defs() -> Vec<ShaderDefVal> {
+    vec![
+        "NO_ARRAY_TEXTURES_SUPPORT".into(),
+        "NO_CUBE_ARRAY_TEXTURES_SUPPORT".into(),
+        "SIXTEEN_BYTE_ALIGNMENT".into(),
+        ShaderDefVal::UInt("AVAILABLE_STORAGE_BUFFER_BINDINGS".into(), 0),
+    ]
+}
+
+/// A shader as the `wasm32` build registers it.
+fn as_on_the_web(mut shader: Shader) -> Shader {
+    for def in &mut shader.shader_defs {
+        if let ShaderDefVal::UInt(name, value) = def
+            && (name == "MAX_DIRECTIONAL_LIGHTS" || name == "MAX_CASCADES_PER_LIGHT")
+        {
+            *value = 1;
+        }
+    }
+    shader.shader_defs.extend(web_global_defs());
+    shader
+}
+
+/// The composed module, kept as naga's IR rather than handed to a device.
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    clippy::unnecessary_wraps,
+    reason = "the signature `ShaderCache::new` takes"
+)]
+fn keep_module(
+    _: &(),
+    source: ShaderCacheSource<'_>,
+    _: &ValidateShader,
+) -> Result<naga::Module, ShaderCacheError> {
+    match source {
+        ShaderCacheSource::Naga(module) => Ok(module),
+        _ => panic!("a WGSL shader composed to something other than a naga module"),
+    }
+}
+
+/// One composed stage through naga's GLSL ES 3.00 writer, with the options
+/// wgpu's GL backend passes for a WebGL2 context.
+///
+/// The binding map numbers every resource in its class, as the backend's
+/// pipeline layout does. The bounds checks are all off, which is what the
+/// backend picks below desktop GL 4.3, and `TEXTURE_SHADOW_LOD` is off because
+/// a browser without `EXT_texture_shadow_lod` does not grant it.
+fn webgl2_glsl(module: &naga::Module, stage: naga::ShaderStage, entry: &str) -> Result<(), String> {
+    use naga::back::glsl;
+    let info =
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), webgl2_capabilities())
+            .validate(module)
+            .map_err(|error| format!("validation: {}", error.emit_to_string("")))?;
+    let (module, info) = naga::back::pipeline_constants::process_overrides(
+        module,
+        &info,
+        Some((stage, entry)),
+        &naga::back::PipelineConstants::default(),
+    )
+    .map_err(|error| format!("overrides: {error}"))?;
+    let mut binding_map = glsl::BindingMap::default();
+    let mut slots = [0_u8; 5];
+    for (_, global) in module.global_variables.iter() {
+        let Some(binding) = global.binding else {
+            continue;
+        };
+        let class = match module.types[global.ty].inner {
+            naga::TypeInner::Sampler { .. } => 0,
+            naga::TypeInner::Image {
+                class: naga::ImageClass::Storage { .. },
+                ..
+            } => 2,
+            naga::TypeInner::Image { .. } => 1,
+            _ if global.space == naga::AddressSpace::Uniform => 3,
+            _ => 4,
+        };
+        binding_map.insert(binding, slots[class]);
+        slots[class] += 1;
+    }
+    let options = glsl::Options {
+        version: WEBGL2_GLSL,
+        writer_flags: glsl::WriterFlags::ADJUST_COORDINATE_SPACE
+            | glsl::WriterFlags::FORCE_POINT_SIZE,
+        binding_map,
+        zero_initialize_workgroup_memory: true,
+    };
+    let pipeline_options = glsl::PipelineOptions {
+        shader_stage: stage,
+        entry_point: entry.to_owned(),
+        multiview: None,
+    };
+    let unchecked = naga::proc::BoundsCheckPolicy::Unchecked;
+    let policies = naga::proc::BoundsCheckPolicies {
+        index: unchecked,
+        buffer: unchecked,
+        image_load: unchecked,
+        binding_array: unchecked,
+    };
+    let mut glsl_text = String::new();
+    glsl::Writer::new(
+        &mut glsl_text,
+        &module,
+        &info,
+        &options,
+        &pipeline_options,
+        policies,
+    )
+    .and_then(|mut writer| writer.write().map(|_| ()))
+    .map_err(|error| format!("GLSL ES 3.00: {error}"))
+}
+
+/// A triangle with the vertex streams `attributes` names, each filled with
+/// zeros of its own format, plus positions.
+fn triangle(attributes: &[MeshVertexAttribute]) -> Mesh {
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    )
+    .with_inserted_attribute(
+        Mesh::ATTRIBUTE_POSITION,
+        vec![[0.0_f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+    )
+    .with_inserted_indices(Indices::U16(vec![0, 1, 2]));
+    for attribute in attributes {
+        let values = match attribute.format {
+            VertexFormat::Float32x2 => VertexAttributeValues::Float32x2(vec![[0.0; 2]; 3]),
+            VertexFormat::Float32x3 => VertexAttributeValues::Float32x3(vec![[0.0, 1.0, 0.0]; 3]),
+            VertexFormat::Float32x4 => {
+                VertexAttributeValues::Float32x4(vec![[1.0, 0.0, 0.0, 1.0]; 3])
+            }
+            VertexFormat::Snorm16x4 => VertexAttributeValues::Snorm16x4(vec![[0; 4]; 3]),
+            VertexFormat::Unorm8x4 => VertexAttributeValues::Unorm8x4(vec![[0; 4]; 3]),
+            other => panic!("no zeros for {other:?}"),
+        };
+        mesh.insert_attribute(*attribute, values);
+    }
+    mesh
+}
+
+/// The cameras a web build draws through: the web demo's desktop and
+/// handheld tiers, and the other view layouts a game on WebGL2 can pick,
+/// tonemapping in the mesh shader, a depth prepass and distance fog, which
+/// [`AtmosphereCamera`](ashlar_bevy::environment::AtmosphereCamera) adds.
+fn web_cameras(world: &mut World) {
+    let environment = {
+        let mut images = world.resource_mut::<Assets<Image>>();
+        EnvironmentMapLight::solid_color(&mut images, Color::WHITE)
+    };
+    let tiers: [(&str, bool, Msaa, bool, bool); 5] = [
+        (
+            "the web demo's desktop tier",
+            true,
+            Msaa::Sample4,
+            false,
+            false,
+        ),
+        (
+            "the web demo's handheld tier",
+            true,
+            Msaa::Off,
+            false,
+            false,
+        ),
+        (
+            "a camera that tonemaps in the shader",
+            false,
+            Msaa::Off,
+            false,
+            false,
+        ),
+        (
+            "a camera with a depth prepass",
+            true,
+            Msaa::Off,
+            true,
+            false,
+        ),
+        ("a camera with distance fog", true, Msaa::Off, false, true),
+    ];
+    for (order, (name, hdr, msaa, prepass, fog)) in tiers.into_iter().enumerate() {
+        let target = world
+            .resource_mut::<Assets<Image>>()
+            .add(Image::new_target_texture(
+                32,
+                32,
+                TextureFormat::Rgba8UnormSrgb,
+                None,
+            ));
+        let mut camera = world.spawn((
+            Name::new(name),
+            Camera3d::default(),
+            Camera {
+                order: isize::try_from(order).unwrap(),
+                ..default()
+            },
+            RenderTarget::Image(target.into()),
+            Tonemapping::AcesFitted,
+            msaa,
+            environment.clone(),
+            Transform::from_xyz(0.0, 0.0, 4.0).looking_at(Vec3::ZERO, Vec3::Y),
+        ));
+        if hdr {
+            camera.insert(Hdr);
+        }
+        if prepass {
+            camera.insert(DepthPrepass);
+        }
+        if fog {
+            camera.insert(bevy::pbr::DistanceFog::default());
+        }
+    }
+    world.spawn((
+        DirectionalLight {
+            shadow_maps_enabled: true,
+            ..default()
+        },
+        Transform::from_xyz(1.0, 2.0, 3.0).looking_at(Vec3::ZERO, Vec3::Y),
+    ));
+    world.spawn((PointLight::default(), Transform::from_xyz(0.0, 1.0, 1.0)));
+}
+
+/// Every surface a web build can draw, on every vertex layout it can be drawn
+/// on: each standard lobe and alpha mode on a wall, a terrain with and without
+/// splat weights, an impostor and the sky.
+#[expect(clippy::too_many_lines, reason = "one table of surfaces and meshes")]
+fn web_surfaces(world: &mut World) {
+    let compact = [
+        Mesh::ATTRIBUTE_UV_0,
+        ashlar_bevy::ATTRIBUTE_ASHLAR_FRAME,
+        ashlar_bevy::ATTRIBUTE_ASHLAR_SURFACE,
+    ];
+    let splat = [
+        Mesh::ATTRIBUTE_UV_0,
+        ashlar_bevy::ATTRIBUTE_ASHLAR_FRAME,
+        ashlar_bevy::ATTRIBUTE_ASHLAR_SURFACE,
+        ashlar_bevy::ATTRIBUTE_ASHLAR_SPLAT,
+    ];
+    let standard = [
+        Mesh::ATTRIBUTE_NORMAL,
+        Mesh::ATTRIBUTE_UV_0,
+        Mesh::ATTRIBUTE_TANGENT,
+    ];
+    let coloured = [
+        Mesh::ATTRIBUTE_NORMAL,
+        Mesh::ATTRIBUTE_UV_0,
+        Mesh::ATTRIBUTE_UV_1,
+        Mesh::ATTRIBUTE_TANGENT,
+        Mesh::ATTRIBUTE_COLOR,
+    ];
+    let meshes: Vec<Handle<Mesh>> = {
+        let mut assets = world.resource_mut::<Assets<Mesh>>();
+        [&compact[..], &splat[..], &standard[..], &coloured[..]]
+            .into_iter()
+            .map(|attributes| assets.add(triangle(attributes)))
+            .collect()
+    };
+    let bases = [
+        StandardMaterial::default(),
+        StandardMaterial {
+            alpha_mode: AlphaMode::Mask(0.5),
+            ..default()
+        },
+        StandardMaterial {
+            alpha_mode: AlphaMode::Blend,
+            ..default()
+        },
+        StandardMaterial {
+            double_sided: true,
+            cull_mode: None,
+            ..default()
+        },
+        StandardMaterial {
+            clearcoat: 0.5,
+            ..default()
+        },
+        StandardMaterial {
+            anisotropy_strength: 0.5,
+            ..default()
+        },
+        StandardMaterial {
+            specular_transmission: 0.5,
+            thickness: 0.004,
+            ..default()
+        },
+        StandardMaterial {
+            diffuse_transmission: 0.5,
+            ..default()
+        },
+    ];
+    let settings = ashlar::AntiTiling::default();
+    for base in &bases {
+        let wall = world
+            .resource_mut::<Assets<AntiTilingMaterial>>()
+            .add(ashlar_bevy::anti_tiling::anti_tile(base.clone(), &settings));
+        let terrain =
+            world
+                .resource_mut::<Assets<TerrainSplatMaterial>>()
+                .add(TerrainSplatMaterial {
+                    base: base.clone(),
+                    extension: TerrainSplatExtension {
+                        uniform: AntiTilingUniform::default(),
+                        base_color: None,
+                        normal: None,
+                        orm: None,
+                        height: None,
+                    },
+                });
+        for mesh in &meshes {
+            world.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(wall.clone())));
+            world.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(terrain.clone())));
+        }
+    }
+    let atlas = world.resource_mut::<Assets<Image>>().add(Image::default());
+    let impostor = world
+        .resource_mut::<Assets<ImpostorMaterial>>()
+        .add(ImpostorMaterial {
+            base: StandardMaterial {
+                alpha_mode: AlphaMode::Mask(0.5),
+                ..default()
+            },
+            extension: ImpostorExtension {
+                uniform: default(),
+                albedo: atlas.clone(),
+                normal_depth: atlas,
+            },
+        });
+    world.spawn((Mesh3d(meshes[2].clone()), MeshMaterial3d(impostor)));
+    let sky =
+        world
+            .resource_mut::<Assets<AshlarSkyMaterial>>()
+            .add(AshlarSkyMaterial::from_atmosphere(
+                &AshlarAtmosphere::default(),
+            ));
+    world.spawn((Mesh3d(meshes[2].clone()), MeshMaterial3d(sky)));
+}
+
+/// One stage of one pipeline: the shader, its entry point and the defs it is
+/// composed with.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Composed {
+    path: String,
+    stage: &'static str,
+    entry: Option<String>,
+    defs: Vec<String>,
+}
+
+/// A browser cannot compile a shader the GLSL ES 3.00 writer refuses, and Bevy
+/// quits on its first frame when one of its mesh pipelines is invalid. This
+/// draws every surface on every web camera on a device held to WebGL2's
+/// limits, takes each pipeline that runs one of ashlar's shaders out of
+/// Bevy's cache, composes both of its stages again with the defs the `wasm32`
+/// build adds, and writes each through naga's WebGL2 backend.
+///
+/// It needs a GPU because the shader defs are the pipeline specialisers', and
+/// those want a device.
+#[test]
+#[ignore = "needs a GPU: `cargo test -p ashlar-bevy --test web_limits -- --ignored --test-threads 1`"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one scene, one pass over its pipelines and the checks on what it covered"
+)]
+fn every_ashlar_pipeline_compiles_to_webgl2_glsl() {
+    #[cfg(not(feature = "strands"))]
+    let mut app = webgl2_app_with(ashlar_bevy::baked::AshlarPlugin::default());
+    #[cfg(feature = "strands")]
+    let mut app = webgl2_app_with(WithStrandWind);
+    web_cameras(app.world_mut());
+    web_surfaces(app.world_mut());
+    #[cfg(feature = "strands")]
+    strand_surfaces(app.world_mut());
+    for _ in 0..6 {
+        app.update();
+    }
+
+    let shaders: Vec<(AssetId<Shader>, Shader)> = app
+        .world()
+        .resource::<Assets<Shader>>()
+        .iter()
+        .map(|(id, shader)| (id, shader.clone()))
+        .collect();
+    let path_of = |id: AssetId<Shader>| {
+        shaders
+            .iter()
+            .find(|(each, _)| *each == id)
+            .map(|(_, shader)| shader.path.clone())
+            .unwrap_or_default()
+    };
+
+    let mut stages = std::collections::BTreeMap::new();
+    {
+        let cache = app.sub_app(RenderApp).world().resource::<PipelineCache>();
+        for pipeline in cache.pipelines() {
+            let PipelineDescriptor::RenderPipelineDescriptor(descriptor) = &pipeline.descriptor
+            else {
+                continue;
+            };
+            let vertex = path_of(descriptor.vertex.shader.id());
+            let fragment = descriptor
+                .fragment
+                .as_ref()
+                .map(|fragment| path_of(fragment.shader.id()));
+            let ours = vertex.starts_with("ashlar/")
+                || fragment
+                    .as_deref()
+                    .is_some_and(|path| path.starts_with("ashlar/"));
+            if !ours {
+                continue;
+            }
+            let mut add = |id: AssetId<Shader>,
+                           stage: &'static str,
+                           entry: &Option<std::borrow::Cow<'static, str>>,
+                           defs: &[ShaderDefVal]| {
+                let mut defs: Vec<ShaderDefVal> = defs.to_vec();
+                defs.push("WEBGL2".into());
+                let key = Composed {
+                    path: path_of(id),
+                    stage,
+                    entry: entry.as_ref().map(ToString::to_string),
+                    defs: defs.iter().map(|def| format!("{def:?}")).collect(),
+                };
+                stages.entry(key).or_insert((id, defs));
+            };
+            add(
+                descriptor.vertex.shader.id(),
+                "vertex",
+                &descriptor.vertex.entry_point,
+                &descriptor.vertex.shader_defs,
+            );
+            if let Some(fragment) = &descriptor.fragment {
+                add(
+                    fragment.shader.id(),
+                    "fragment",
+                    &fragment.entry_point,
+                    &fragment.shader_defs,
+                );
+            }
+        }
+    }
+
+    let features = WgpuFeatures::IMMEDIATES;
+    let downlevel = DownlevelFlags::SHADER_F16_IN_F32
+        | DownlevelFlags::COMPARISON_SAMPLERS
+        | DownlevelFlags::NON_POWER_OF_TWO_MIPMAPPED_TEXTURES;
+    let mut composer: ShaderCache<naga::Module, ()> =
+        ShaderCache::new((), features, downlevel, keep_module);
+    for (id, shader) in &shaders {
+        composer.set_shader(*id, as_on_the_web(shader.clone()));
+    }
+
+    // The handheld tier's surface shader: `SurfaceQuality::HANDHELD` on the
+    // handheld camera, which renders to HDR without multisampling.
+    let handheld: Vec<(Composed, (AssetId<Shader>, Vec<ShaderDefVal>))> = stages
+        .iter()
+        .filter(|(key, _)| {
+            key.path == "ashlar/anti_tiling.wgsl"
+                && !key.defs.iter().any(|def| {
+                    def.contains("\"MULTISAMPLED\"") || def.contains("\"TONEMAP_IN_SHADER\"")
+                })
+        })
+        .map(|(key, (id, defs))| {
+            let mut defs = defs.clone();
+            defs.extend(["ASHLAR_NO_LATTICE".into(), "ASHLAR_NO_PARALLAX".into()]);
+            let mut key = key.clone();
+            key.defs = defs.iter().map(|def| format!("{def:?}")).collect();
+            (key, (*id, defs))
+        })
+        .collect();
+    stages.extend(handheld);
+
+    let mut refused = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for (index, (key, (id, defs))) in stages.iter().enumerate() {
+        let module = match composer.get(index, *id, defs) {
+            Ok(module) => module,
+            Err(error) => {
+                refused.push(format!("{} {}: composing: {error}", key.path, key.stage));
+                continue;
+            }
+        };
+        let stage = if key.stage == "vertex" {
+            naga::ShaderStage::Vertex
+        } else {
+            naga::ShaderStage::Fragment
+        };
+        let entry = key.entry.clone().unwrap_or_else(|| {
+            module
+                .entry_points
+                .iter()
+                .find(|point| point.stage == stage)
+                .map(|point| point.name.clone())
+                .unwrap_or_default()
+        });
+        for marker in [
+            "ASHLAR_TERRAIN_SPLAT",
+            "ASHLAR_SPLAT_WEIGHTS",
+            "ASHLAR_COMPACT_VERTEX",
+            "ASHLAR_NO_LATTICE",
+            "PREPASS_PIPELINE",
+            "MULTISAMPLED",
+            "TONEMAP_IN_SHADER",
+            "DEPTH_PREPASS",
+            "DISTANCE_FOG",
+        ] {
+            if key
+                .defs
+                .iter()
+                .any(|def| def.contains(&format!("\"{marker}\"")))
+            {
+                seen.insert(format!("{} {} {marker}", key.path, key.stage));
+            }
+        }
+        seen.insert(format!("{} {}", key.path, key.stage));
+        if let Err(error) = webgl2_glsl(&module, stage, &entry) {
+            refused.push(format!(
+                "{} {} `{entry}` with {}:\n    {error}",
+                key.path,
+                key.stage,
+                key.defs.join(" ")
+            ));
+        }
+    }
+    println!(
+        "{} stages composed and written as WebGL2 GLSL",
+        stages.len()
+    );
+    for line in &seen {
+        println!("  {line}");
+    }
+    #[cfg(feature = "strands")]
+    for wanted in [
+        "ashlar/strand-wind/vertex.wgsl vertex",
+        "ashlar/strand-wind/prepass.wgsl vertex PREPASS_PIPELINE",
+    ] {
+        assert!(
+            seen.contains(wanted),
+            "no pipeline drew {wanted}, so the test checked less than it says"
+        );
+    }
+    for wanted in [
+        "ashlar/anti_tiling.wgsl fragment DISTANCE_FOG",
+        "ashlar/anti_tiling.wgsl fragment ASHLAR_TERRAIN_SPLAT",
+        "ashlar/anti_tiling.wgsl fragment ASHLAR_SPLAT_WEIGHTS",
+        "ashlar/anti_tiling.wgsl vertex ASHLAR_COMPACT_VERTEX",
+        "ashlar/anti_tiling.wgsl fragment PREPASS_PIPELINE",
+        "ashlar/anti_tiling.wgsl fragment MULTISAMPLED",
+        "ashlar/anti_tiling.wgsl fragment TONEMAP_IN_SHADER",
+        "ashlar/anti_tiling.wgsl fragment DEPTH_PREPASS",
+        "ashlar/anti_tiling.wgsl fragment ASHLAR_NO_LATTICE",
+        "ashlar/impostor.wgsl fragment",
+        "ashlar/sky.wgsl fragment",
+    ] {
+        assert!(
+            seen.contains(wanted),
+            "no pipeline drew {wanted}, so the test checked less than it says"
+        );
+    }
+    assert!(
+        refused.is_empty(),
+        "{} of {} stages do not compile for WebGL2:\n{}",
+        refused.len(),
+        stages.len(),
+        refused.join("\n")
+    );
+}
+
+/// Ashlar's plugin and the strand wind's, which a game with strands adds
+/// beside it.
+#[cfg(feature = "strands")]
+struct WithStrandWind;
+
+#[cfg(feature = "strands")]
+impl Plugin for WithStrandWind {
+    fn build(&self, app: &mut App) {
+        app.add_plugins((
+            ashlar_bevy::baked::AshlarPlugin::default(),
+            ashlar_bevy::wind::StrandWindPlugin,
+        ));
+    }
+}
+
+/// Strand cards on the wind material, opaque, cut out and lit through. The
+/// GPU-instanced strands are not drawn: they read a storage buffer, which a
+/// WebGL2 device does not have.
+#[cfg(feature = "strands")]
+fn strand_surfaces(world: &mut World) {
+    let blade = world.resource_mut::<Assets<Mesh>>().add(triangle(&[
+        Mesh::ATTRIBUTE_NORMAL,
+        Mesh::ATTRIBUTE_UV_0,
+        Mesh::ATTRIBUTE_COLOR,
+        ashlar_bevy::strands::ATTRIBUTE_STRAND_WIND,
+    ]));
+    for base in [
+        StandardMaterial::default(),
+        StandardMaterial {
+            alpha_mode: AlphaMode::Mask(0.5),
+            ..default()
+        },
+        StandardMaterial {
+            double_sided: true,
+            cull_mode: None,
+            diffuse_transmission: 0.4,
+            ..default()
+        },
+    ] {
+        let wind = world
+            .resource_mut::<Assets<ashlar_bevy::wind::StrandWindMaterial>>()
+            .add(ashlar_bevy::wind::StrandWindMaterial {
+                base,
+                extension: default(),
+            });
+        world.spawn((Mesh3d(blade.clone()), MeshMaterial3d(wind)));
+    }
+}
+
+/// A square image with `levels` mip levels, every texel grey.
+fn mipped(levels: u32) -> Image {
+    use bevy::{
+        asset::RenderAssetUsages,
+        render::render_resource::{Extent3d, TextureDimension, TextureFormat},
+    };
+
+    let side = 1_u32 << (levels - 1);
+    let mut image = Image::new_fill(
+        Extent3d {
+            width: side,
+            height: side,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        &[128, 128, 128, 255],
+        TextureFormat::Rgba8Unorm,
+        RenderAssetUsages::default(),
+    );
+    let texels: u32 = (0..levels).map(|level| (side >> level).pow(2)).sum();
+    image.data = Some(vec![128; texels as usize * 4]);
+    image.texture_descriptor.mip_level_count = levels;
+    image
+}
+
+/// The shader reads a map's last mip level from the uniform, because GLSL ES
+/// 3.00 cannot ask the texture, so the bind group has to write the level the
+/// image on the device has: four for a base colour of five levels, two for a
+/// height map of three, and zero for a map that is not bound.
+#[test]
+#[ignore = "needs a GPU: `just draw`"]
+fn the_uniform_carries_the_last_mip_level_of_the_bound_maps() {
+    use ashlar_bevy::anti_tiling::AntiTilingUniform;
+    use bevy::render::{
+        render_asset::RenderAssets, render_resource::AsBindGroupShaderType, texture::GpuImage,
+    };
+
+    let read = |extension: &ashlar_bevy::anti_tiling::AntiTilingExtension,
+                images: &RenderAssets<GpuImage>| {
+        let uniform: AntiTilingUniform = extension.as_bind_group_shader_type(images);
+        (uniform.flags.y, uniform.flags.z)
+    };
+
+    let mut app = webgl2_app();
+    let (base, height) = {
+        let mut images = app.world_mut().resource_mut::<Assets<Image>>();
+        (images.add(mipped(5)), images.add(mipped(3)))
+    };
+    let mut wall = ashlar_bevy::anti_tiling::anti_tile(
+        StandardMaterial::default(),
+        &ashlar::AntiTiling::default(),
+    )
+    .extension;
+    wall.base_color = Some(base);
+    wall.height = Some(height);
+    let mut unbound = wall.clone();
+    unbound.base_color = None;
+    unbound.height = None;
+    for _ in 0..3 {
+        app.update();
+    }
+    let images = app
+        .sub_app(RenderApp)
+        .world()
+        .resource::<RenderAssets<GpuImage>>();
+    assert_eq!(
+        read(&wall, images),
+        (4.0, 2.0),
+        "the last levels of 5 and 3"
+    );
+    assert_eq!(read(&unbound, images), (0.0, 0.0), "no map bound");
 }

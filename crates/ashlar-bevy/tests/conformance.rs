@@ -3459,13 +3459,14 @@ fn assert_fallback_images(
     }
 }
 
-/// The lowering of one study graph at [`BAKE_RESOLUTION`], planned as a bake.
+/// The lowering of one study graph at [`BAKE_RESOLUTION`], planned as a
+/// device bake, with its float and colour parameters read from the block.
 fn plan_of(
     library: &MaterialGraphLibrary,
     key: &str,
     threads: Option<NonZeroUsize>,
 ) -> ashlar_material::bake::Plan {
-    ashlar_material::bake::plan(&ashlar_material::bake::BakeRequest {
+    ashlar_material::bake::device_plan(&ashlar_material::bake::BakeRequest {
         graph: library.get(key).unwrap(),
         library,
         params: &std::collections::BTreeMap::new(),
@@ -3659,4 +3660,176 @@ fn images_uploaded_once(key: &str, ir: &ashlar_material::ir::Ir, uploads: u64) -
         images.len()
     );
     images.len()
+}
+
+/// A second bake of the same graph compiles no kernel and draws the same
+/// bytes, because the baker keeps every pipeline it compiled under the
+/// kernel's text.
+///
+/// Every study graph that bakes on the device is baked twice on one baker.
+/// The first bake has to compile at least one kernel, or the count would say
+/// nothing; the second has to compile none and answer a texture set equal to
+/// the first, byte for byte.
+#[test]
+#[ignore = "needs a GPU; run it with `just conformance`"]
+fn a_second_bake_of_a_graph_compiles_nothing_and_draws_the_same_bytes() {
+    use ashlar_bevy::gpu::{GpuBaker, bake_with_report, dispatchable};
+
+    let gpu = Gpu::open();
+    let baker = GpuBaker::new(gpu.device.clone(), gpu.queue.clone());
+    let library = study();
+    let params = std::collections::BTreeMap::new();
+    let mut graphs = 0;
+    for key in library.graphs.keys() {
+        let request = ashlar_material::bake::BakeRequest {
+            graph: library.get(key).unwrap(),
+            library: &library,
+            params: &params,
+            resolution: BAKE_RESOLUTION,
+            mips: true,
+            threads: NonZeroUsize::new(THREADS),
+        };
+        let Ok(plan) = ashlar_material::bake::plan(&request) else {
+            continue;
+        };
+        if !dispatchable(&plan.ir, BAKE_RESOLUTION) {
+            continue;
+        }
+        let before = baker.compiles();
+        let Ok((first, _)) = bake_with_report(&baker, &request) else {
+            continue;
+        };
+        let cold = baker.compiles() - before;
+        let (second, _) = bake_with_report(&baker, &request).expect("bakes a second time");
+        let warm = baker.compiles() - before - cold;
+        assert!(
+            cold > 0 || graphs > 0,
+            "{key}: the first bake compiled nothing"
+        );
+        assert_eq!(warm, 0, "{key}: the second bake compiled {warm} kernels");
+        assert!(first == second, "{key}: the second bake drew other bytes");
+        graphs += 1;
+    }
+    assert!(graphs > 0, "no study graph baked on the device");
+}
+
+/// A bake of a graph with one float or colour parameter moved compiles no
+/// kernel the bake at the defaults compiled, and still draws what the CPU
+/// draws at the moved value.
+///
+/// A preview slider and a per-instance tint bake the same graph at another
+/// value. The device bake reads those parameters from the uniform block every
+/// kernel binds, so the kernel text, which is the pipeline cache's key, does
+/// not move with them. Integer and switch parameters are folded into the text
+/// and are not tried here.
+///
+/// It prints one line per bake: the kernels compiled and the milliseconds.
+/// One moved parameter of each graph is held to the CPU bake at that value,
+/// at the conformance budget, since the defaults alone would not show a
+/// parameter read from the wrong slot of the block. The cobblestone's is its
+/// roughness and not its `warping`: warping moves the cell boundaries, and a
+/// texel that ties between two cells lands in either on the two backends.
+/// With the parameter folded into the kernel, as a bake did before it read
+/// the block, the height at a moved `warping` differed by 6e-3 already.
+#[test]
+#[ignore = "needs a GPU; run it with `just conformance`"]
+fn a_bake_with_a_parameter_moved_compiles_nothing_and_draws_the_cpu_bake() {
+    use ashlar_bevy::gpu::{GpuBaker, bake_with_report};
+
+    let gpu = Gpu::open();
+    let baker = GpuBaker::new(gpu.device.clone(), gpu.queue.clone());
+    let library = shipped();
+    let threads = NonZeroUsize::new(THREADS);
+    let mut report =
+        String::from("\ngraph                      parameter          compiles      ms\n");
+    let mut failures: Vec<String> = Vec::new();
+    for (key, compared_on) in [
+        ("library:brick", "lime_residue"),
+        ("library:soi-cobblestone", "roughness"),
+        ("library:rusted-steel", "age"),
+        ("library:road", "wear"),
+    ] {
+        let graph = library.get(key).unwrap();
+        let mut timed = |params: &std::collections::BTreeMap<String, ParamValue>, what: &str| {
+            let before = baker.compiles();
+            let started = std::time::Instant::now();
+            let (set, _) = bake_with_report(&baker, &request(graph, &library, params, threads))
+                .unwrap_or_else(|error| panic!("{key} {what}: {error}"));
+            let compiled = baker.compiles() - before;
+            let _ = writeln!(
+                report,
+                "{key:<26} {what:<18} {compiled:>8} {:>7}",
+                started.elapsed().as_millis()
+            );
+            (compiled, set)
+        };
+        let defaults = std::collections::BTreeMap::new();
+        let (cold, _) = timed(&defaults, "(defaults)");
+        assert!(cold > 0, "{key}: the first bake compiled nothing");
+        let mut compared = false;
+        for param in graph.params.iter().take(6) {
+            let moved = match param.value {
+                ParamValue::Float(value) => ParamValue::Float(value * 0.9 + 0.01),
+                ParamValue::Color([r, g, b]) => ParamValue::Color([r * 0.9, g * 0.8, b * 0.7]),
+                ParamValue::Int(_) | ParamValue::Bool(_) => continue,
+            };
+            let params: std::collections::BTreeMap<String, ParamValue> =
+                [(param.name.clone(), moved)].into();
+            let (compiled, theirs) = timed(&params, &param.name);
+            if compiled != 0 {
+                failures.push(format!(
+                    "{key}: moving {} compiled {compiled} kernels",
+                    param.name
+                ));
+            }
+            if param.name != compared_on {
+                continue;
+            }
+            compared = true;
+            let mine = ashlar_material::bake::bake(&request(graph, &library, &params, threads))
+                .unwrap_or_else(|error| panic!("{key} {}: the CPU bakes: {error}", param.name));
+            for ((map, left), (_, right)) in maps(&mine).into_iter().zip(maps(&theirs)) {
+                let budget = map_budget(map, left.format);
+                for (level, (ours, hers)) in left.mips.iter().zip(&right.mips).enumerate() {
+                    let lanes = ours.len() / left.format.bytes_per_texel().max(1) * 4;
+                    let worst = (0..lanes)
+                        .map(|lane| {
+                            (decode(ours, lane, left.format) - decode(hers, lane, left.format))
+                                .abs()
+                        })
+                        .fold(0.0_f32, f32::max);
+                    if worst > budget || !worst.is_finite() {
+                        failures.push(format!(
+                            "{key} with {} moved: {map} level {level} differs by {worst:.4e}, \
+                             past {budget:.4e}",
+                            param.name
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            compared,
+            "{key}: {compared_on} is not among the parameters moved"
+        );
+    }
+    println!("{report}");
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A bake of `graph` at [`BAKE_RESOLUTION`] with these parameters.
+fn request<'a>(
+    graph: &'a MaterialGraph,
+    library: &'a MaterialGraphLibrary,
+    params: &'a std::collections::BTreeMap<String, ParamValue>,
+    threads: Option<NonZeroUsize>,
+) -> ashlar_material::bake::BakeRequest<'a> {
+    ashlar_material::bake::BakeRequest {
+        graph,
+        library,
+        params,
+        resolution: BAKE_RESOLUTION,
+        mips: true,
+        threads,
+    }
 }

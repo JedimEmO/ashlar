@@ -676,8 +676,9 @@ impl Studio {
         Self { app }
     }
 
-    /// Render until everything a spawned material names has arrived, then read
-    /// the target back.
+    /// Render until everything a spawned material names has arrived, and the
+    /// render world holds every visible mesh and its material, then read the
+    /// target back.
     ///
     /// The wait is a load state and not a frame count, which is the difference
     /// between this and `examples/building.rs`: a capture taken before a KTX2
@@ -700,7 +701,7 @@ impl Studio {
             self.app.update();
             self.fail_on_refusal();
             frames += 1;
-            settled = if ready(self.app.world()) {
+            settled = if ready(self.app.world()) && prepared(&self.app) {
                 settled + 1
             } else {
                 0
@@ -868,6 +869,50 @@ fn ready(world: &World) -> bool {
         all &= server.is_loaded_with_dependencies(handle.id());
     }
     all
+}
+
+/// Whether the render world has prepared every visible mesh and the material
+/// it is drawn with.
+///
+/// The load states [`ready`] reads say a texture is in memory, not that the
+/// render world has made a bind group of it. A capture taken in between draws
+/// the slab whose material came through and leaves the clear colour where the
+/// other one stands, which a device held to WebGL2's limits was seen to do
+/// under load. Visibility is asked of the main world, because an entity no view
+/// sees is never extracted and would hold the wait for ever.
+fn prepared(app: &App) -> bool {
+    use bevy::{
+        camera::visibility::ViewVisibility,
+        pbr::{PreparedMaterial, RenderMaterialInstances},
+        render::{
+            erased_render_asset::ErasedRenderAssets, mesh::RenderMesh, render_asset::RenderAssets,
+            sync_world::MainEntity,
+        },
+    };
+
+    let render = app.sub_app(RenderApp).world();
+    let (Some(instances), Some(materials), Some(meshes)) = (
+        render.get_resource::<RenderMaterialInstances>(),
+        render.get_resource::<ErasedRenderAssets<PreparedMaterial>>(),
+        render.get_resource::<RenderAssets<RenderMesh>>(),
+    ) else {
+        return false;
+    };
+    app.world().iter_entities().all(|entity| {
+        let (Some(mesh), Some(visibility)) =
+            (entity.get::<Mesh3d>(), entity.get::<ViewVisibility>())
+        else {
+            return true;
+        };
+        if !visibility.get() {
+            return true;
+        }
+        meshes.get(&mesh.0).is_some()
+            && instances
+                .instances
+                .get(&MainEntity::from(entity.id()))
+                .is_some_and(|instance| materials.get(instance.asset_id).is_some())
+    })
 }
 
 /// The one camera and the one light.
@@ -4816,3 +4861,271 @@ const MOST_ROOT_SKY: f32 = 0.75;
 /// there is nowhere else for green to have come from.
 #[cfg(feature = "strands")]
 const LAWN_GREEN: f32 = 1.12;
+
+// --------------------------------------------------------------------------
+// The surface quality and the terrain's four-way blend
+// --------------------------------------------------------------------------
+
+/// The studio with the brick drawn anti-tiled at `quality`, the lattice on or
+/// off and parallax at `depth`, and both slabs turned away from the camera so
+/// a parallax march has a slant to offset along.
+fn quality_frame(
+    what: &str,
+    quality: ashlar_bevy::anti_tiling::SurfaceQuality,
+    stochastic: bool,
+    depth: f32,
+) -> Frame {
+    let mut library = library();
+    let brick = library
+        .materials
+        .get_mut("test:brick")
+        .expect("the studio library has its brick");
+    brick.anti_tiling = Some(ashlar::AntiTiling {
+        stochastic,
+        rotate: true,
+        ..ashlar::AntiTiling::default()
+    });
+    brick.parallax_depth = depth;
+    let mut studio = Studio::open(Rig::plain());
+    studio
+        .app
+        .insert_resource(quality)
+        .add_plugins(ashlar_bevy::anti_tiling::AntiTilingPlugin)
+        .insert_resource(Shell {
+            meshed: mesh_building(
+                &building(false).expect("the studio is a valid building"),
+                &ManifoldMesher::default(),
+            )
+            .expect("the studio meshes"),
+            library,
+        })
+        .add_systems(Startup, spawn)
+        .add_systems(Update, |mut slabs: Query<&mut Transform, With<Mesh3d>>| {
+            for mut slab in &mut slabs {
+                slab.rotation = Quat::from_rotation_y(SLANT);
+            }
+        });
+    let frame = studio.draw();
+    let errors = studio.pipeline_errors();
+    assert!(
+        errors.is_empty(),
+        "{what}: pipelines failed:\n{}",
+        errors.join("\n")
+    );
+    frame
+}
+
+/// How far the slabs are turned from facing the camera, in radians.
+const SLANT: f32 = 0.9;
+
+/// The parallax depth the quality case asks for, in metres: deep enough that
+/// the march moves the brick by several pixels at [`SLANT`].
+const QUALITY_DEPTH: f32 = 0.08;
+
+/// The largest difference between two frames in any lane, in eight-bit codes,
+/// and the mean over every lane.
+fn frame_difference(left: &Frame, right: &Frame) -> (u8, f32) {
+    let mut largest = 0_u8;
+    let mut sum = 0_u64;
+    for (ours, theirs) in left.pixels.iter().zip(&right.pixels) {
+        for lane in 0..3 {
+            let difference = ours[lane].abs_diff(theirs[lane]);
+            largest = largest.max(difference);
+            sum += u64::from(difference);
+        }
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a sum of codes over a 256-pixel-square frame, far inside f32"
+    )]
+    let mean = sum as f32 / (left.pixels.len() * 3) as f32;
+    (largest, mean)
+}
+
+/// `SurfaceQuality::HANDHELD` draws a material that asks for the lattice and
+/// for parallax exactly as the full shader draws one that asks for neither.
+///
+/// The two controls say each feature moves this frame at all, so the equality
+/// cannot pass because neither showed: the lattice on its own, and parallax on
+/// its own, each against the material that asks for neither.
+#[test]
+#[ignore = "needs a GPU: `just draw`"]
+fn the_handheld_quality_draws_a_surface_without_its_lattice_and_parallax() {
+    use ashlar_bevy::anti_tiling::SurfaceQuality;
+
+    let plain = quality_frame("neither, full", SurfaceQuality::FULL, false, 0.0);
+    let lattice = quality_frame("lattice, full", SurfaceQuality::FULL, true, 0.0);
+    let parallax = quality_frame("parallax, full", SurfaceQuality::FULL, false, QUALITY_DEPTH);
+    let handheld = quality_frame(
+        "both, handheld",
+        SurfaceQuality::HANDHELD,
+        true,
+        QUALITY_DEPTH,
+    );
+    let (_, by_lattice) = frame_difference(&plain, &lattice);
+    let (_, by_parallax) = frame_difference(&plain, &parallax);
+    let (largest, mean) = frame_difference(&plain, &handheld);
+    println!(
+        "  the lattice moves the frame by {by_lattice:.3} codes, parallax by \
+         {by_parallax:.3}; handheld against neither: largest {largest}, mean {mean:.4}"
+    );
+    assert!(
+        by_lattice > 0.5,
+        "the lattice does not move this frame, so the comparison below proves nothing"
+    );
+    assert!(
+        by_parallax > 0.2,
+        "parallax does not move this frame, so the comparison below proves nothing"
+    );
+    assert!(
+        largest <= 1,
+        "the handheld quality drew the lattice or the parallax: largest difference \
+         {largest} codes, mean {mean:.4}"
+    );
+}
+
+/// The splatted slab with the same four weights at every vertex and four plain
+/// layers, red, green, blue and white, so the frame's colour says what share
+/// of each layer the blend drew. Answers the slab's mean colour.
+fn four_way_mean(weights: [u8; 4]) -> [f32; 3] {
+    let root = std::path::Path::new(assets());
+    let name = format!(
+        "four_way_{}_{}_{}_{}",
+        weights[0], weights[1], weights[2], weights[3]
+    );
+    let mut prop = build_splat_prop(3);
+    let mesh = &mut prop.levels[0].pieces[0].mesh;
+    let count = mesh.positions.len();
+    mesh.attributes.insert(
+        "ashlar:splat".to_owned(),
+        ashlar::VertexData::U32(vec![u32::from_le_bytes(weights); count]),
+    );
+    let prop_path = root.join(format!("buildings/{name}.ashlar"));
+    let library_path = root.join(format!("materials/{name}.materials.ron"));
+    std::fs::create_dir_all(prop_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &prop_path,
+        prop.write_cooked(&ashlar_content::mikktspace_tangents)
+            .unwrap(),
+    )
+    .unwrap();
+    let colours = [
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 1.0, 1.0],
+    ];
+    let mut materials: std::collections::BTreeMap<String, MaterialDefinition> = colours
+        .iter()
+        .enumerate()
+        .map(|(index, colour)| {
+            (
+                format!("test:layer-{index}"),
+                MaterialDefinition {
+                    base_color: *colour,
+                    roughness: 1.0,
+                    surface: Surface::Plain,
+                    ..MaterialDefinition::default()
+                },
+            )
+        })
+        .collect();
+    materials.insert(
+        "test:splat-terrain".to_owned(),
+        MaterialDefinition {
+            base_color: [1.0, 1.0, 1.0],
+            roughness: 1.0,
+            anti_tiling: Some(ashlar::AntiTiling {
+                stochastic: false,
+                macro_strength: 0.0,
+                ..ashlar::AntiTiling::default()
+            }),
+            terrain_splat: Some(ashlar::TerrainSplat {
+                layers: std::array::from_fn(|index| format!("test:layer-{index}")),
+                height_sharpness: 0.05,
+                triplanar_rock: false,
+            }),
+            ..MaterialDefinition::default()
+        },
+    );
+    std::fs::create_dir_all(library_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &library_path,
+        ron::to_string(&MaterialLibrary {
+            materials: materials.into_iter().collect(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let building = format!("buildings/{name}.ashlar");
+    let library = format!("materials/{name}.materials.ron");
+    let mut studio = Studio::open(Rig::plain());
+    studio
+        .app
+        .add_plugins(ashlar_bevy::baked::AshlarPlugin::default())
+        .add_systems(
+            Startup,
+            move |mut commands: Commands, server: Res<AssetServer>| {
+                commands.spawn(ashlar_bevy::baked::AshlarBuilding {
+                    building: server.load(building.clone()),
+                    materials: server.load(library.clone()),
+                });
+            },
+        );
+    let frame = studio.draw();
+    let errors = studio.pipeline_errors();
+    let _ = std::fs::remove_file(&prop_path);
+    let _ = std::fs::remove_file(&library_path);
+    assert!(
+        errors.is_empty(),
+        "pipelines failed:\n{}",
+        errors.join("\n")
+    );
+    let slab = frame.patch("four-way slab", [-1.2, -0.5], [1.2, 0.5]);
+    println!("  weights {weights:?}: {slab}");
+    assert!(slab.clear < 0.01, "nothing was drawn: {slab}");
+    slab.mean
+}
+
+/// A terrain blends every layer that has weight, in proportion to it.
+///
+/// Four plain layers at fixed weights over the whole slab: red, green, blue and
+/// white. White alone gives the lit level of a full share, and each case's
+/// channel is that level times the share of the layers that carry the channel,
+/// which is its own colour's weight and white's. The two near-ties differ by
+/// one byte of weight moved between two layers and must both come out
+/// neutral, which a blend that dropped a layer at a tie would not.
+#[test]
+#[ignore = "needs a GPU: `just draw`"]
+fn a_four_way_terrain_blend_draws_every_layer_by_its_weight() {
+    let white = four_way_mean([0, 0, 0, 255]);
+    let level = white[0];
+    assert!(
+        level > 0.3 && (white[0] - white[2]).abs() < 0.01,
+        "the white layer alone is not a lit white: {white:?}"
+    );
+    for weights in [
+        [51, 51, 51, 102],
+        [102, 77, 51, 25],
+        [65, 63, 64, 63],
+        [64, 65, 63, 63],
+    ] {
+        let mean = four_way_mean(weights);
+        let total: f32 = weights.iter().map(|&weight| f32::from(weight)).sum();
+        for channel in 0..3 {
+            let share = (f32::from(weights[channel]) + f32::from(weights[3])) / total;
+            let expected = level * share;
+            assert!(
+                (mean[channel] - expected).abs() < FOUR_WAY_SLACK,
+                "weights {weights:?}: channel {channel} is {:.3}, where its share of \
+                 {share:.3} of the white level {level:.3} is {expected:.3}",
+                mean[channel]
+            );
+        }
+    }
+}
+
+/// How far a four-way blend's channel may sit from its share of the white
+/// level. The height blend at the terrain's sharpness and the shading leave
+/// about a hundredth; a dropped layer moves a channel by a tenth or more.
+const FOUR_WAY_SLACK: f32 = 0.03;

@@ -106,6 +106,34 @@
 //! within the budget; a coarse level of a soft-edged mask may not, and the CPU
 //! bake is still the one that ships.
 //!
+//! # Compiled kernels are kept
+//!
+//! Compiling is most of a bake: the reference cobblestone compiles its 25
+//! kernels in about twelve seconds and runs them in well under one. So a
+//! [`GpuBaker`] keeps every pipeline it compiles, keyed by the kernel's text,
+//! and [`GpuBaker::compiles`] counts what was compiled rather than found. The
+//! text is the whole key because it is the whole input: the emitter writes the
+//! resolution, the arithmetic and every folded value into it, and the bind
+//! group layout is read off the same kernel.
+//!
+//! What makes the cache pay is that a parameter is not folded into the text.
+//! [`bake_with_report`] and [`bake_images_gpu`] plan with
+//! [`device_plan`](ashlar_material::bake::device_plan), which keeps every
+//! float and colour parameter a uniform, so a bake of the same graph at
+//! another value finds the kernels the first bake compiled. That is what a
+//! slider in a preview or a per-instance tint asks for. An integer or a switch
+//! is still folded, so moving one compiles the graph again. At 512 texels on
+//! the reference machine, moving one of the brick's float parameters used to
+//! compile both its kernels again in 5.3 s, as long as the first bake; it now
+//! compiles none and takes 140 ms. The cobblestone's take 1.1 to 1.3 s
+//! against 14 s for its first bake.
+//!
+//! The cache is bounded at [`KEPT_KERNELS`] pipelines and drops the one
+//! used longest ago, because a driver's compiled pipeline is device memory
+//! and a [`GpuBaker`] lives as long as the app. A game that bakes on the
+//! device at load and not again releases them with
+//! [`GpuBaker::forget_pipelines`].
+//!
 //! # Refusals
 //!
 //! A graph the GPU path cannot take is an error rather than a wrong picture,
@@ -126,7 +154,7 @@
 use std::{
     num::NonZeroUsize,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -212,6 +240,94 @@ pub struct GpuBaker {
     queue: RenderQueue,
     uploads: Arc<AtomicU64>,
     arithmetic: wgsl::Arithmetic,
+    pipelines: Arc<Mutex<Kept<Compiled>>>,
+    compiles: Arc<AtomicU64>,
+}
+
+/// How many compiled kernels a [`GpuBaker`] keeps.
+///
+/// The library's largest graph dispatches 25 kernels, so this holds about ten
+/// such graphs, or the whole of a scene's materials where they share their
+/// planes.
+pub const KEPT_KERNELS: usize = 256;
+
+/// A kernel's text, as the key it is kept under: its length and two
+/// independent 64-bit hashes of it. Holding the text itself would hold up to
+/// half a megabyte per kernel for a comparison the hashes make with a chance
+/// of a false match of one in 2^128.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct KernelKey(usize, u64, u64);
+
+impl KernelKey {
+    fn of(text: &str) -> Self {
+        use std::hash::{Hash, Hasher};
+        let hash = |salt: u8| {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            salt.hash(&mut hasher);
+            text.hash(&mut hasher);
+            hasher.finish()
+        };
+        Self(text.len(), hash(0), hash(1))
+    }
+}
+
+/// What a [`GpuBaker`] keeps per kernel: the compiled pipeline and the bind
+/// group layout its dispatch fills.
+type Compiled = (ComputePipeline, BindGroupLayout);
+
+/// Values kept by key, at most `capacity` of them, with when each was last
+/// used. A [`GpuBaker`] keeps its compiled kernels in one; it is generic so
+/// the eviction order can be tested without a device.
+struct Kept<T> {
+    entries: std::collections::HashMap<KernelKey, (T, u64)>,
+    clock: u64,
+    capacity: usize,
+}
+
+impl<T: Clone> Kept<T> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: std::collections::HashMap::new(),
+            clock: 0,
+            capacity,
+        }
+    }
+
+    /// The value kept for `key`, marked as used now.
+    fn get(&mut self, key: KernelKey) -> Option<T> {
+        self.clock += 1;
+        let clock = self.clock;
+        self.entries.get_mut(&key).map(|(value, used)| {
+            *used = clock;
+            value.clone()
+        })
+    }
+
+    /// Keep `value` under `key`, dropping the least recently used entry when
+    /// the cache is full.
+    fn insert(&mut self, key: KernelKey, value: T) {
+        if !self.entries.contains_key(&key)
+            && self.entries.len() >= self.capacity
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(key, _)| *key)
+        {
+            self.entries.remove(&oldest);
+        }
+        self.clock += 1;
+        self.entries.insert(key, (value, self.clock));
+    }
+
+    /// Drop everything kept.
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
 }
 
 /// Put a [`GpuBaker`] in the world wherever the app has a render device.
@@ -299,6 +415,8 @@ impl GpuBaker {
             queue,
             uploads: Arc::new(AtomicU64::new(0)),
             arithmetic: wgsl::Arithmetic::Pinned,
+            pipelines: Arc::new(Mutex::new(Kept::new(KEPT_KERNELS))),
+            compiles: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -356,6 +474,33 @@ impl GpuBaker {
         self.uploads.load(Ordering::Relaxed)
     }
 
+    /// How many kernels this baker has compiled into pipelines, counting from
+    /// when it was made.
+    ///
+    /// Shared by every clone, as the kept pipelines are. A kernel found among
+    /// the kept ones is not counted, so a caller that bakes the same graph
+    /// twice and takes the difference across the second bake sees zero; see
+    /// the module's "Compiled kernels are kept".
+    pub fn compiles(&self) -> u64 {
+        self.compiles.load(Ordering::Relaxed)
+    }
+
+    /// How many compiled kernels this baker and its clones keep now, at most
+    /// [`KEPT_KERNELS`].
+    pub fn kept_pipelines(&self) -> usize {
+        self.kept().len()
+    }
+
+    /// Drop every compiled kernel this baker and its clones keep.
+    ///
+    /// A game that bakes on the device at load and not again calls this
+    /// afterwards, so the pipelines do not hold driver memory for the rest of
+    /// the app. A later bake compiles what it needs again; nothing else
+    /// changes.
+    pub fn forget_pipelines(&self) {
+        self.kept().clear();
+    }
+
     /// Rasterise every plane of a lowered expression, in
     /// [`Ir::buffers`] order.
     ///
@@ -365,12 +510,14 @@ impl GpuBaker {
     /// filtered. `threads` is how the *filters* divide their rows, because the
     /// filters are still CPU passes.
     ///
-    /// The expression must not read a live parameter. Nothing that reaches here
-    /// does: a bake folds every parameter, and a shader partition freezes any
-    /// parameter that reaches a filter, which is the whole of
+    /// The expression must not read a live parameter, because nothing here
+    /// carries a value for one. Nothing that reaches here does: a shader
+    /// partition freezes any parameter that reaches a filter, which is the
+    /// whole of
     /// [`Partition::frozen`](ashlar_material::partition::Partition::frozen)'s
     /// reason for existing. The uniform block is bound as zeros on that
-    /// understanding.
+    /// understanding. A whole bake with live parameters goes through
+    /// [`Self::rasterise`], which takes their values from its plan.
     pub fn planes(
         &self,
         ir: &Ir,
@@ -382,6 +529,7 @@ impl GpuBaker {
             .context("splitting an expression into the planes a GPU bake dispatches")?;
         self.rasterise_planes(
             &split,
+            &[],
             &vec![true; ir.buffers().len()],
             threads,
             &mut Uploaded::default(),
@@ -409,7 +557,8 @@ impl GpuBaker {
         let split = over_planes(ir, resolution)
             .map_err(anyhow::Error::from)
             .context("splitting an expression into the planes a GPU bake dispatches")?;
-        let planes = self.rasterise_planes(&split, &needed, threads, &mut Uploaded::default())?;
+        let planes =
+            self.rasterise_planes(&split, &[], &needed, threads, &mut Uploaded::default())?;
         Ok(planes
             .into_iter()
             .zip(&needed)
@@ -424,6 +573,11 @@ impl GpuBaker {
     /// by the bake's own wrapped central difference. What comes back is what
     /// [`Planes::encode_mips`] turns into a texture set, so everything past
     /// this point is the CPU bake unchanged.
+    ///
+    /// Plan with [`bake::device_plan`] rather than [`bake::plan`], so the
+    /// float and colour parameters ride in the uniform block and a bake at
+    /// another value finds the kernels this one compiled; see the module's
+    /// "Compiled kernels are kept". A folded plan bakes the same texels.
     pub fn rasterise(
         &self,
         plan: &bake::Plan,
@@ -442,13 +596,15 @@ impl GpuBaker {
         // one `split`, which is what makes this sound — an image id is an index
         // into that split's bound textures and means nothing outside it.
         let mut uploaded = Uploaded::default();
+        let values = block_values(plan, &split);
         let planes = self.rasterise_planes(
             &split,
+            &values,
             &vec![true; plan.ir.buffers().len()],
             threads,
             &mut uploaded,
         )?;
-        let ports = self.rasterise_outputs(&split, resolution, &planes, &mut uploaded)?;
+        let ports = self.rasterise_outputs(&split, &values, resolution, &planes, &mut uploaded)?;
         let texels = texels(resolution);
         let lane = |port: &str| -> Option<Vec<f32>> {
             ports
@@ -491,10 +647,12 @@ impl GpuBaker {
     ///
     /// `uploaded` is the bake's image cache, handed in rather than made here
     /// so that the outputs dispatch binds the textures these dispatches
-    /// uploaded instead of packing them all a second time.
+    /// uploaded instead of packing them all a second time. `values` fills the
+    /// uniform block; see [`Self::dispatch`].
     fn rasterise_planes(
         &self,
         split: &Partition,
+        values: &[[f32; 3]],
         needed: &[bool],
         threads: Option<NonZeroUsize>,
         uploaded: &mut Uploaded,
@@ -546,7 +704,7 @@ impl GpuBaker {
             .map_err(anyhow::Error::from)
             .with_context(|| format!("emitting the kernel for plane {index} of {}", plan.path))?;
             let mut written = self
-                .dispatch(&kernel, split, &planes, needed, size, uploaded)
+                .dispatch(&kernel, split, values, &planes, needed, size, uploaded)
                 .with_context(|| format!("dispatching plane {index} of {}", plan.path))?;
             let raw = written
                 .pop()
@@ -575,6 +733,7 @@ impl GpuBaker {
     fn rasterise_outputs(
         &self,
         split: &Partition,
+        values: &[[f32; 3]],
         resolution: u32,
         planes: &[Plane],
         uploaded: &mut Uploaded,
@@ -612,7 +771,7 @@ impl GpuBaker {
             .map_err(anyhow::Error::from)
             .context("emitting the kernel for a bake's outputs")?;
             written.extend(
-                self.dispatch(&kernel, split, planes, &made, resolution, uploaded)
+                self.dispatch(&kernel, split, values, planes, &made, resolution, uploaded)
                     .context("dispatching a bake's outputs")?,
             );
         }
@@ -628,8 +787,9 @@ impl GpuBaker {
             .min(limits.max_buffer_size)
     }
 
-    /// Compile one emitted kernel into a pipeline, and answer the bind group
-    /// layout the dispatch has to fill.
+    /// Compile one emitted kernel into a pipeline, or take the one kept for
+    /// the same text, and answer the bind group layout the dispatch has to
+    /// fill.
     ///
     /// The refusal lives here because this is where a device that cannot run
     /// compute would otherwise take the process down with it:
@@ -652,6 +812,10 @@ impl GpuBaker {
                  it on the CPU"
             );
         }
+        let key = KernelKey::of(kernel.module());
+        if let Some(kept) = self.kept().get(key) {
+            return Ok(kept);
+        }
         let module = device.create_and_validate_shader_module(ShaderModuleDescriptor {
             label: Some(label),
             source: ShaderSource::Wgsl(kernel.module().into()),
@@ -671,14 +835,34 @@ impl GpuBaker {
             compilation_options: PipelineCompilationOptions::default(),
             cache: None,
         });
+        self.compiles.fetch_add(1, Ordering::Relaxed);
+        self.kept().insert(key, (pipeline.clone(), layout.clone()));
         Ok((pipeline, layout))
     }
 
+    /// The kept pipelines. A panic while the lock was held left nothing half
+    /// written, since each update is one insert or one stamp, so a poisoned
+    /// lock is taken as it is.
+    fn kept(&self) -> std::sync::MutexGuard<'_, Kept<Compiled>> {
+        self.pipelines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Run one emitted kernel and read its ports back as planes.
+    ///
+    /// `values` are the live parameters in the order the split's uniform
+    /// block declares them, three lanes each; a parameter past the end of
+    /// the list reads as zero.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one dispatch's inputs; grouping them would be a struct built once per call"
+    )]
     fn dispatch(
         &self,
         kernel: &ComputeShader,
         split: &Partition,
+        values: &[[f32; 3]],
         planes: &[Plane],
         made: &[bool],
         resolution: u32,
@@ -706,10 +890,10 @@ impl GpuBaker {
             usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        // A bake has no frame and no mesh, so the four runtime inputs are zero
-        // — which is what `Target::Bake` already folded them to — and no
-        // parameter survives to the block, so it is zeros the width the layout
-        // declares.
+        // A bake has no frame and no mesh, so the four runtime inputs are
+        // zero, which is what a bake target already folded them to. The block
+        // holds the parameters a device plan kept live, and is zeros the
+        // width the layout declares for an expression that kept none.
         let inputs = device.create_buffer(&BufferDescriptor {
             label: Some("AshlarInputs"),
             size: INPUTS.len() as u64,
@@ -724,11 +908,9 @@ impl GpuBaker {
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        self.queue.write_buffer(
-            &block,
-            0,
-            &vec![0_u8; usize::try_from(block_size).unwrap_or_default()],
-        );
+        let mut bytes = kernel.layout().bytes(values);
+        bytes.resize(usize::try_from(block_size).unwrap_or_default(), 0);
+        self.queue.write_buffer(&block, 0, &bytes);
 
         let mut bind_entries = vec![
             BindGroupEntry {
@@ -1106,6 +1288,24 @@ fn layout_entries(kernel: &ComputeShader) -> Vec<BindGroupLayoutEntry> {
     entries
 }
 
+/// The values of a plan's live parameters in the order `split`'s uniform
+/// block declares them, matched by name.
+fn block_values(plan: &bake::Plan, split: &Partition) -> Vec<[f32; 3]> {
+    split
+        .runtime()
+        .params()
+        .iter()
+        .map(|binding| {
+            plan.ir
+                .params()
+                .iter()
+                .zip(&plan.params)
+                .find(|(planned, _)| planned.name == binding.name)
+                .map_or([0.0; 3], |(_, value)| *value)
+        })
+        .collect()
+}
+
 /// Bake a graph on the GPU and answer what it cost.
 ///
 /// [`bake_with_report`](ashlar_material::bake::bake_with_report) on a device,
@@ -1138,7 +1338,7 @@ pub fn bake_with_report(
     use ashlar_material::bake::{BakeError, BakeReport, Dither};
 
     let started = std::time::Instant::now();
-    let plan = bake::plan(request)?;
+    let plan = bake::device_plan(request)?;
     let planes = gpu
         .rasterise(&plan, request.resolution, request.threads)
         .map_err(|error| BakeError::Backend(format!("{error:#}")))?;
@@ -1185,7 +1385,7 @@ pub fn bake_images_gpu(
     threads: Option<NonZeroUsize>,
 ) -> Result<crate::runtime_bake::GraphTextures> {
     let graph = crate::runtime_bake::graph_of(&bake.graph, graphs)?;
-    let plan = bake::plan(&ashlar_material::bake::BakeRequest {
+    let plan = bake::device_plan(&ashlar_material::bake::BakeRequest {
         graph,
         library: graphs,
         params: &bake.params,
@@ -1202,4 +1402,46 @@ pub fn bake_images_gpu(
         .with_context(|| format!("baking material graph {:?} on the GPU", bake.graph))?;
     let set = planes.encode_mips(ashlar_material::bake::Dither::Ordered);
     Ok(crate::runtime_bake::GraphTextures::from(&set))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Kept, KernelKey};
+
+    #[test]
+    fn the_kept_kernels_drop_the_one_used_longest_ago() {
+        let keys: Vec<KernelKey> = ["a", "b", "c", "d"].map(KernelKey::of).to_vec();
+        let mut kept = Kept::new(3);
+        kept.insert(keys[0], 0);
+        kept.insert(keys[1], 1);
+        kept.insert(keys[2], 2);
+        // Reading `a` makes `b` the oldest, so `d` pushes `b` out.
+        assert_eq!(kept.get(keys[0]), Some(0));
+        kept.insert(keys[3], 3);
+        assert_eq!(kept.len(), 3);
+        assert_eq!(kept.get(keys[1]), None);
+        assert_eq!(kept.get(keys[0]), Some(0));
+        assert_eq!(kept.get(keys[2]), Some(2));
+        assert_eq!(kept.get(keys[3]), Some(3));
+
+        // Keeping a key again replaces it in place and evicts nothing.
+        kept.insert(keys[2], 20);
+        assert_eq!(kept.len(), 3);
+        assert_eq!(kept.get(keys[0]), Some(0));
+        assert_eq!(kept.get(keys[2]), Some(20));
+
+        kept.clear();
+        assert_eq!(kept.len(), 0);
+        assert_eq!(kept.get(keys[0]), None);
+    }
+
+    #[test]
+    fn a_kernel_key_tells_texts_apart() {
+        assert_eq!(KernelKey::of("fn main() {}"), KernelKey::of("fn main() {}"));
+        assert_ne!(
+            KernelKey::of("fn main() {}"),
+            KernelKey::of("fn main() { }")
+        );
+        assert_ne!(KernelKey::of("ab"), KernelKey::of("ba"));
+    }
 }

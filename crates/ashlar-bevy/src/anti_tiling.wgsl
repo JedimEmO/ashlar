@@ -144,7 +144,11 @@ struct AshlarAntiTiling {
     // thickness, in the thicknesses at which a texel's colour is what the
     // glass lets through. zw: unused.
     lobe_glass: vec4<f32>,
-    // x: bit flags, a whole number (ASHLAR_FLAG_THIN_LEAF). yzw: unused.
+    // x: bit flags, a whole number (ASHLAR_FLAG_THIN_LEAF). y: the last mip
+    // level of the base colour map (a terrain's base array), z: of the height
+    // map (a terrain's height array), both written from the bound images when
+    // the bind group is made; GLSL ES 3.00 cannot ask a texture for its level
+    // count. w: unused.
     flags: vec4<f32>,
 };
 
@@ -188,6 +192,35 @@ const ASHLAR_SHEEN_MIN_ROUGHNESS: f32 = 0.2;
 @group(#{MATERIAL_BIND_GROUP}) @binding(107) var ashlar_height_texture: texture_2d<f32>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(108) var ashlar_height_sampler: sampler;
 #endif
+
+// What the game's `SurfaceQuality` compiles in. Off, a material that asks for
+// the lattice or for parallax takes the plain read instead, and the code that
+// would have run is folded away as a constant branch.
+#ifdef ASHLAR_NO_LATTICE
+const ASHLAR_LATTICE: bool = false;
+#else
+const ASHLAR_LATTICE: bool = true;
+#endif
+#ifdef ASHLAR_NO_PARALLAX
+const ASHLAR_PARALLAX: bool = false;
+#else
+const ASHLAR_PARALLAX: bool = true;
+#endif
+
+// Whether a wall's maps are read through the lattice.
+fn ashlar_stochastic() -> bool {
+    return ASHLAR_LATTICE && ashlar_anti_tiling.lattice.x >= 0.5;
+}
+
+// A terrain's lattice cells a repeat, zero for none.
+fn ashlar_splat_cells() -> f32 {
+    return select(0.0, ashlar_anti_tiling.splat_control.w, ASHLAR_LATTICE);
+}
+
+// A wall's parallax depth in metres, zero for none.
+fn ashlar_parallax_depth() -> f32 {
+    return select(0.0, ashlar_anti_tiling.variation.w, ASHLAR_PARALLAX);
+}
 
 // An integer hash of a lattice point in [0, 1); stable however far from the
 // origin, where a sine-based hash breaks down.
@@ -347,7 +380,7 @@ fn ashlar_read(uv: vec2<f32>, uv_dx: vec2<f32>, uv_dy: vec2<f32>) -> AshlarRead 
     let bias = exp2(view.mip_bias);
     let ddx = uv_dx * bias;
     let ddy = uv_dy * bias;
-    if ashlar_anti_tiling.lattice.x < 0.5 {
+    if !ashlar_stochastic() {
         return ashlar_read_once(uv, ddx, ddy);
     }
     let cells = ashlar_lattice(uv * ashlar_anti_tiling.lattice.z);
@@ -382,13 +415,13 @@ fn ashlar_read(uv: vec2<f32>, uv_dx: vec2<f32>, uv_dy: vec2<f32>) -> AshlarRead 
     // vector. A map with no mip chain has no mean to hand, and keeps the
     // plain average.
     if ashlar_anti_tiling.maps.x > 0.5 {
-        let levels = textureNumLevels(ashlar_base_color_texture);
-        if levels > 1u {
+        let last_level = ashlar_anti_tiling.flags.y;
+        if last_level > 0.5 {
             let mean = textureSampleLevel(
                 ashlar_base_color_texture,
                 ashlar_base_color_sampler,
                 vec2<f32>(0.5),
-                f32(levels - 1u),
+                last_level,
             ).rgb;
             let contrast = 1.0 / max(length(weight), 1e-3);
             blended.base_color = vec4<f32>(
@@ -404,7 +437,7 @@ fn ashlar_read(uv: vec2<f32>, uv_dx: vec2<f32>, uv_dy: vec2<f32>) -> AshlarRead 
 // the exact same single-sample or 3-corner stochastic lattice as `ashlar_read`,
 // using explicit `lod` so raymarching inside dynamic loops stays derivative-safe.
 fn ashlar_sample_height(uv: vec2<f32>, lod: f32) -> f32 {
-    if ashlar_anti_tiling.lattice.x < 0.5 {
+    if !ashlar_stochastic() {
         return textureSampleLevel(ashlar_height_texture, ashlar_height_sampler, uv, lod).r;
     }
     let cells = ashlar_lattice(uv * ashlar_anti_tiling.lattice.z);
@@ -552,7 +585,7 @@ fn ashlar_read_splat_uv(
     let bias = exp2(view.mip_bias);
     let ddx = uv_dx * bias;
     let ddy = uv_dy * bias;
-    let cells_per_repeat = ashlar_anti_tiling.splat_control.w;
+    let cells_per_repeat = ashlar_splat_cells();
     if cells_per_repeat <= 0.0 {
         return ashlar_read_splat_once(layer, flags, uv, ddx, ddy);
     }
@@ -594,14 +627,14 @@ fn ashlar_read_splat_uv(
     }
     blended.normal = normalize(blended.normal);
     if (flags & 1u) != 0u {
-        let levels = textureNumLevels(ashlar_splat_base_texture);
-        if levels > 1u {
+        let last_level = ashlar_anti_tiling.flags.y;
+        if last_level > 0.5 {
             let mean = textureSampleLevel(
                 ashlar_splat_base_texture,
                 ashlar_splat_sampler,
                 vec2<f32>(0.5),
                 layer,
-                f32(levels - 1u),
+                last_level,
             ).rgb;
             let contrast = 1.0 / max(length(weight), 1e-3);
             blended.base_color = max(
@@ -615,7 +648,7 @@ fn ashlar_read_splat_uv(
 }
 
 fn ashlar_sample_splat_height(layer: i32, flags: u32, uv: vec2<f32>, lod: f32) -> f32 {
-    let cells_per_repeat = ashlar_anti_tiling.splat_control.w;
+    let cells_per_repeat = ashlar_splat_cells();
     if cells_per_repeat <= 0.0 {
         return textureSampleLevel(ashlar_splat_height_texture, ashlar_splat_sampler, uv, layer, lod).r;
     }
@@ -1175,7 +1208,7 @@ fn ashlar_read_alpha(uv: vec2<f32>, uv_dx: vec2<f32>, uv_dy: vec2<f32>) -> f32 {
     let bias = exp2(view.mip_bias);
     let ddx = uv_dx * bias;
     let ddy = uv_dy * bias;
-    if ashlar_anti_tiling.lattice.x < 0.5 {
+    if !ashlar_stochastic() {
         return textureSampleGrad(ashlar_base_color_texture, ashlar_base_color_sampler, uv, ddx, ddy).a;
     }
     let cells = ashlar_lattice(uv * ashlar_anti_tiling.lattice.z);
@@ -1524,8 +1557,25 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         let graze_fade = smoothstep(0.08, 0.30, raw_steep);
         let pom_dist_fade = smoothstep(12.5, 2.8, cam_dist) * graze_fade;
         let h_dims = vec2<f32>(textureDimensions(ashlar_splat_height_texture, 0));
-        let max_h_lod = f32(max(textureNumLevels(ashlar_splat_height_texture), 1u) - 1u);
+        let max_h_lod = ashlar_anti_tiling.flags.z;
         let verge_breakup = (ashlar_value_noise(in.world_position.xyz * 1.45 + vec3<f32>(5.3, 1.9, 11.7)) - 0.5) * 0.12;
+
+        // Parallax marches the heaviest layer alone, and fades out as the
+        // next catches up, so the relief does not change hands at a line.
+        // Every layer with weight is still read; only the march is limited.
+        var first = 0;
+        for (var k = 1; k < 4; k++) {
+            if splat_weights[k] > splat_weights[first] {
+                first = k;
+            }
+        }
+        var runner_up = 0.0;
+        for (var k = 0; k < 4; k++) {
+            if k != first {
+                runner_up = max(runner_up, splat_weights[k]);
+            }
+        }
+        let dominance = smoothstep(0.0, 0.25, splat_weights[first] - runner_up);
 
         var layer_albedo: array<vec3<f32>, 4>;
         var layer_rough: array<f32, 4>;
@@ -1570,8 +1620,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             }
             let reads_uv = cliff_t < 0.999;
 
-            if reads_uv && has_tbn && props.z > 0.0 && (flags & 8u) != 0u && pom_dist_fade > 0.002 && wk > 0.06 {
-                let eff_depth = props.z * pom_dist_fade * smoothstep(0.06, 0.34, wk);
+            let marches = ASHLAR_PARALLAX && k == first && dominance > 0.0;
+            if marches && reads_uv && has_tbn && props.z > 0.0 && (flags & 8u) != 0u && pom_dist_fade > 0.002 && wk > 0.06 {
+                let eff_depth = props.z * pom_dist_fade * smoothstep(0.06, 0.34, wk) * dominance;
                 if eff_depth > 0.0004 {
                     let steepness = max(raw_steep, 0.28);
                     let meters_offset = vec2<f32>(
@@ -1736,9 +1787,10 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         let uv_dy = dpdy(base_uv);
         var sample_uv = base_uv;
         var pom_cavity = 1.0;
+        let parallax_depth = ashlar_parallax_depth();
 #ifdef VERTEX_TANGENTS
         let tbn = calculate_tbn_mikktspace(pbr_input.world_normal, in.world_tangent);
-        if ashlar_anti_tiling.variation.w > 0.0 && !is_water && cam_dist < 13.5 {
+        if parallax_depth > 0.0 && !is_water && cam_dist < 13.5 {
             let pom_fade = smoothstep(13.5, 3.0, cam_dist);
             let t_len = length(tbn[0]);
             let b_len = length(tbn[1]);
@@ -1750,7 +1802,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
                 let view_to_frag = -pbr_input.V;
                 let raw_steep = abs(dot(view_to_frag, n_dir));
                 let graze_fade = smoothstep(0.08, 0.30, raw_steep);
-                let eff_depth = ashlar_anti_tiling.variation.w * pom_fade * graze_fade;
+                let eff_depth = parallax_depth * pom_fade * graze_fade;
                 if eff_depth > 0.0004 {
                     let steepness = max(raw_steep, 0.28);
                     let meters_offset = vec2<f32>(
@@ -1761,7 +1813,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
                     let h_dims = vec2<f32>(textureDimensions(ashlar_height_texture, 0));
                     let gx = uv_dx * h_dims;
                     let gy = uv_dy * h_dims;
-                    let max_lod = f32(max(textureNumLevels(ashlar_height_texture), 1u) - 1u);
+                    let max_lod = ashlar_anti_tiling.flags.z;
                     let pom_lod = clamp(
                         0.5 * log2(max(max(dot(gx, gx), dot(gy, gy)), 1e-8)) + view.mip_bias,
                         0.0,
@@ -1775,7 +1827,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         }
 #endif
         let read = ashlar_read(sample_uv, uv_dx, uv_dy);
-        if ashlar_anti_tiling.variation.w > 0.0 && ashlar_anti_tiling.weather_wetness.z > 0.005 {
+        if parallax_depth > 0.0 && ashlar_anti_tiling.weather_wetness.z > 0.005 {
             surface_height = ashlar_sample_height(sample_uv, 1.0);
         } else {
             let lum = dot(read.base_color.rgb, vec3<f32>(0.299, 0.587, 0.114));
@@ -2066,7 +2118,10 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         var vert_depth_m = depth_frac * clarity * 1.35;
         var optical_path = vert_depth_m / ndotv_flat;
         var has_scene_depth = false;
+        // WebGL2's GLSL cannot `textureLoad` a depth texture, so water in a
+        // browser keeps the vertex's depth fraction even under a prepass.
 #ifdef DEPTH_PREPASS
+#ifndef WEBGL2
         let bg_ndc_depth = prepass_utils::prepass_depth(in.position, 0u);
         if bg_ndc_depth > 1e-5 {
             let bg_view_z = depth_ndc_to_view_z(bg_ndc_depth);
@@ -2078,6 +2133,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             vert_depth_m = slant_m * max(abs(pbr_input.V.y), 0.16);
             has_scene_depth = true;
         }
+#endif
 #endif
 
         let eff_depth_frac = select(

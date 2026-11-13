@@ -1205,3 +1205,100 @@ fn a_lattice_bound_through_an_input_is_the_lattice_the_bake_has_to_carry() {
     // And with the texels to carry it, ordinary.
     bake(&request(512)).expect("512 texels carry 512 cells");
 }
+
+/// A device plan keeps the float and colour parameters as uniforms and folds
+/// the rest, and with their values handed in it is the folded plan's
+/// expression bit for bit.
+///
+/// What a GPU bake keys its compiled kernels on is the expression, so the
+/// expression must not move with a float or a colour, and must move with an
+/// integer, which stays folded.
+#[test]
+fn a_device_plan_keeps_float_and_colour_parameters_live_and_folds_the_rest() {
+    use ashlar_material::{
+        bake::{device_plan, plan},
+        interp::{Inputs, Interpreter},
+    };
+
+    let graph = MaterialGraph::builder("test:device-plan")
+        .param(Param::float("lift", 0.25))
+        .param(Param::color("tint", [0.5, 0.4, 0.3]))
+        .param(Param::int("steps", 3))
+        .node("grain", Noise::value().period(8))
+        .node(
+            "lifted",
+            Math::new(MathOp::Add, "grain", Input::param("lift")),
+        )
+        .node(
+            "stepped",
+            Math::new(MathOp::Mul, "lifted", Input::param("steps")),
+        )
+        .node(
+            "tinted",
+            Blend::new(BlendMode::Multiply, "lifted", Input::param("tint")),
+        )
+        .output(PbrOutput::new().base_color("tinted").roughness("stepped"))
+        .into_graph();
+    let library = MaterialGraphLibrary::default();
+    let planned = |params: &BTreeMap<String, ParamValue>| {
+        let request = BakeRequest {
+            graph: &graph,
+            library: &library,
+            params,
+            resolution: MIN_RESOLUTION,
+            mips: false,
+            threads: NonZeroUsize::new(1),
+        };
+        (plan(&request).unwrap(), device_plan(&request).unwrap())
+    };
+
+    let (folded, device) = planned(&BTreeMap::new());
+    assert!(folded.ir.params().is_empty() && folded.params.is_empty());
+    let live: Vec<&str> = device
+        .ir
+        .params()
+        .iter()
+        .map(|binding| binding.name.as_str())
+        .collect();
+    assert_eq!(live, ["lift", "tint"]);
+    assert_eq!(device.params, [[0.25, 0.0, 0.0], [0.5, 0.4, 0.3]]);
+
+    let moved: BTreeMap<String, ParamValue> = [
+        ("lift".to_owned(), ParamValue::Float(0.6)),
+        ("tint".to_owned(), ParamValue::Color([0.2, 0.7, 0.9])),
+    ]
+    .into();
+    let (moved_folded, moved_device) = planned(&moved);
+    assert_ne!(
+        moved_folded.ir, folded.ir,
+        "a folded value is in the expression"
+    );
+    assert_eq!(moved_device.ir, device.ir, "a live value is not");
+    assert_eq!(moved_device.params, [[0.6, 0.0, 0.0], [0.2, 0.7, 0.9]]);
+
+    let stepped: BTreeMap<String, ParamValue> = [("steps".to_owned(), ParamValue::Int(4))].into();
+    let (_, stepped_device) = planned(&stepped);
+    assert_ne!(stepped_device.ir, device.ir, "an integer stays folded");
+
+    for (folded, device) in [(&folded, &device), (&moved_folded, &moved_device)] {
+        let ours = Interpreter::new(&folded.ir);
+        let theirs = Interpreter::new(&device.ir);
+        let with_values = Inputs {
+            params: &device.params,
+            ..Inputs::default()
+        };
+        for port in ["base_color", "roughness"] {
+            let (a, b) = (folded.ir.root(port).unwrap(), device.ir.root(port).unwrap());
+            for step in 0..64 {
+                let uv = [(step as f32 + 0.5) / 64.0, ((step * 7) % 64) as f32 / 64.0];
+                let expected = ours.eval(uv, &Inputs::default(), a).unwrap();
+                let found = theirs.eval(uv, &with_values, b).unwrap();
+                assert_eq!(
+                    expected.map(f32::to_bits),
+                    found.map(f32::to_bits),
+                    "{port} at {uv:?}"
+                );
+            }
+        }
+    }
+}

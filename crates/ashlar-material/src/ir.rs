@@ -933,6 +933,18 @@ pub enum Target {
         /// Parameter names that stay [`Op::Param`] instead of folding.
         live: Vec<String>,
     },
+    /// A bake compiled for a device: [`Self::Bake`] in everything it refuses
+    /// and folds, except that these parameters stay uniforms.
+    ///
+    /// A device bake pays mostly for compiling its kernels, and a kernel with
+    /// a parameter folded into its text is a different kernel at every value.
+    /// Kept live, the value rides in the uniform block and one compiled kernel
+    /// serves every value of it; [`bake::device_plan`](crate::bake::device_plan)
+    /// says which parameters it keeps.
+    DeviceBake {
+        /// Parameter names that stay [`Op::Param`] instead of folding.
+        live: Vec<String>,
+    },
 }
 
 impl Target {
@@ -950,11 +962,19 @@ impl Target {
         }
     }
 
+    /// Whether this target is a bake, folded or compiled for a device, and so
+    /// refuses what only a fragment can answer.
+    pub fn is_bake(&self) -> bool {
+        matches!(self, Self::Bake | Self::DeviceBake { .. })
+    }
+
     /// Whether this target keeps `name` as a uniform.
     fn keeps(&self, name: &str) -> bool {
         match self {
             Self::Bake => false,
-            Self::Shader { live } => live.iter().any(|param| param == name),
+            Self::Shader { live } | Self::DeviceBake { live } => {
+                live.iter().any(|param| param == name)
+            }
         }
     }
 
@@ -963,6 +983,7 @@ impl Target {
         match self {
             Self::Bake => 0,
             Self::Shader { .. } => 1,
+            Self::DeviceBake { .. } => 2,
         }
     }
 }

@@ -123,6 +123,10 @@ ashlar-impostor.workspace = true
 ashlar-content.workspace = true
 ashlar-organic.workspace = true
 ashlar-world.workspace = true
+# The WebGL2 test writes every surface shader through naga's GLSL ES
+# backend, the translation a browser's WebGL2 runs. wgpu only turns that
+# backend on for wasm, so a native test asks for it here.
+naga = { workspace = true, features = ["glsl-out"] }
 
 # The join `AshlarPlugin` makes, done by hand: a meshed building and a material
 # library of baked files through `drawables`, no tool features, one window. Its

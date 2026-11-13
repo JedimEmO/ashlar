@@ -45,7 +45,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::ir::{Lower, Lowering, NodeInputs, Op, Target, ValueId};
+use crate::ir::{Lower, Lowering, NodeInputs, Op, ValueId};
 use crate::nodes::frame::{abs, add, div, k, mul, smoothstep, vec2};
 use crate::{
     GraphError, Input, Period, ValueType, finite,
@@ -516,7 +516,7 @@ pub(crate) const WORLD_PERIOD: Period = Period::UNIT;
 /// the surface that answers rather than only the one that does not, because an
 /// author who wrote a triplanar wants to know what to do with it.
 fn outside_a_bake(cx: &mut Lowering, what: &str) -> Option<ValueId> {
-    matches!(cx.target(), Target::Bake).then(|| {
+    cx.target().is_bake().then(|| {
         cx.reject(format!(
             "{what} is a fact about the mesh and the frame it is drawn in, and a texture has no \
              axis to store one along; deliver this material as a Shader surface, which is where \

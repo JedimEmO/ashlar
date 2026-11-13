@@ -48,7 +48,13 @@
 //!
 //! Nine texture reads a fragment where a standard material makes three, plus
 //! one of the last mip, and the hashes. A definition that turns `stochastic`
-//! off keeps three reads and pays for the macro variation alone.
+//! off keeps three reads and pays for the macro variation alone. A game that
+//! cannot afford the lattice or parallax anywhere, on a phone say, compiles
+//! both out of every surface with [`SurfaceQuality`].
+//!
+//! A terrain reads every layer that has weight at a fragment, and marches
+//! parallax on the heaviest alone. The relief fades out as the next layer
+//! catches up, so no line shows where the heaviest changes hands.
 //!
 //! Everything else is the standard material's: constants, `uv_transform`, the
 //! emissive map and its exposure, alpha, double-sidedness, fog, lights and
@@ -149,6 +155,8 @@
 //! `Assets<StandardMaterial>` and edits `base`. [`MaterialHandle`](crate::MaterialHandle)
 //! is the handle the building and prop paths hand back for either.
 
+use std::time::Duration;
+
 use anyhow::{Context, Result};
 use bevy::{
     asset::{RenderAssetUsages, uuid::Uuid},
@@ -161,9 +169,13 @@ use bevy::{
     pbr::{ExtendedMaterial, MaterialExtension},
     platform::collections::HashMap,
     prelude::*,
-    render::render_resource::{
-        AsBindGroup, Extent3d, ShaderType, TextureDataOrder, TextureDimension, TextureFormat,
-        TextureViewDescriptor, TextureViewDimension,
+    render::{
+        render_asset::RenderAssets,
+        render_resource::{
+            AsBindGroup, AsBindGroupShaderType, Extent3d, ShaderType, TextureDataOrder,
+            TextureDimension, TextureFormat, TextureViewDescriptor, TextureViewDimension,
+        },
+        texture::GpuImage,
     },
     shader::{Shader, ShaderRef},
 };
@@ -317,7 +329,12 @@ pub struct AntiTilingUniform {
     /// base material.
     pub lobe_glass: Vec4,
     /// Switches, where the rows above are dials: `x` is a set of bits held as
-    /// a whole number ([`SURFACE_FLAG_THIN_LEAF`]), and `yzw` are unused.
+    /// a whole number ([`SURFACE_FLAG_THIN_LEAF`]). `y` and `z` are the last
+    /// mip level of the base colour map and of the height map: the 2D maps on
+    /// an [`AntiTilingMaterial`] and the layer arrays on a
+    /// [`TerrainSplatMaterial`]. Both are written from the bound images when
+    /// the bind group is made, and what a game stores there is not read.
+    /// `w` is unused.
     pub flags: Vec4,
 }
 
@@ -404,9 +421,10 @@ pub struct SplatLayerImages<'a> {
 /// where a terrain's arrays are kept until the plugin draws the material as a
 /// [`TerrainSplatMaterial`], which is the type that binds them.
 #[derive(Asset, AsBindGroup, Clone, Debug, TypePath)]
+#[uniform(100, AntiTilingUniform)]
 pub struct AntiTilingExtension {
-    /// The settings; see [`AntiTilingUniform`].
-    #[uniform(100)]
+    /// The settings; see [`AntiTilingUniform`]. The shader reads them with the
+    /// bound maps' mip counts filled in; see [`AntiTilingUniform::flags`].
     pub uniform: AntiTilingUniform,
     /// The sRGB base colour map, with its own sampler.
     #[texture(101)]
@@ -461,9 +479,10 @@ pub type AshlarSurfaceMaterial = AntiTilingMaterial;
 /// maps is more textures than a web fragment stage may sample. The arrays
 /// share one sampler: they are stacked with the same one.
 #[derive(Asset, AsBindGroup, Clone, Debug, TypePath)]
+#[uniform(100, AntiTilingUniform)]
 pub struct TerrainSplatExtension {
-    /// The settings; see [`AntiTilingUniform`].
-    #[uniform(100)]
+    /// The settings; see [`AntiTilingUniform`]. The shader reads them with the
+    /// bound arrays' mip counts filled in; see [`AntiTilingUniform::flags`].
     pub uniform: AntiTilingUniform,
     /// Four-layer sRGB base-colour `2d_array`, with the sampler all four
     /// arrays are read through.
@@ -484,6 +503,59 @@ pub struct TerrainSplatExtension {
 /// A standard material that blends four terrain layers by height. See the
 /// [module documentation](self).
 pub type TerrainSplatMaterial = ExtendedMaterial<StandardMaterial, TerrainSplatExtension>;
+
+/// The last mip level of `image` as the shader samples it, or zero for an
+/// image with one level or none bound.
+///
+/// The shader needs it twice: the lattice renormalises its blend about the
+/// base colour's mean, which is its last level, and parallax clamps its
+/// level of detail to the height map's chain. WGSL asks the texture with
+/// `textureNumLevels`, which GLSL ES 3.00 does not have, so a WebGL2 browser
+/// refuses the whole shader. The count is known here, where the image is.
+fn last_mip_level(images: &RenderAssets<GpuImage>, image: Option<&Handle<Image>>) -> f32 {
+    image
+        .and_then(|image| images.get(image))
+        .map_or(0.0, |gpu| {
+            last_level_of(
+                gpu.texture_descriptor.mip_level_count,
+                gpu.texture_view_descriptor.as_ref(),
+            )
+        })
+}
+
+/// The last level a view of a texture with `levels` mip levels sees, counted
+/// from the view's own first level: the view's count where it gives one, and
+/// otherwise every level from its base down.
+fn last_level_of(levels: u32, view: Option<&TextureViewDescriptor>) -> f32 {
+    let base = view.map_or(0, |view| view.base_mip_level);
+    let levels = view
+        .and_then(|view| view.mip_level_count)
+        .unwrap_or_else(|| levels.saturating_sub(base));
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a mip count, at most 32, which f32 holds exactly"
+    )]
+    let last = levels.saturating_sub(1) as f32;
+    last
+}
+
+impl AsBindGroupShaderType<AntiTilingUniform> for AntiTilingExtension {
+    fn as_bind_group_shader_type(&self, images: &RenderAssets<GpuImage>) -> AntiTilingUniform {
+        let mut uniform = self.uniform;
+        uniform.flags.y = last_mip_level(images, self.base_color.as_ref());
+        uniform.flags.z = last_mip_level(images, self.height.as_ref());
+        uniform
+    }
+}
+
+impl AsBindGroupShaderType<AntiTilingUniform> for TerrainSplatExtension {
+    fn as_bind_group_shader_type(&self, images: &RenderAssets<GpuImage>) -> AntiTilingUniform {
+        let mut uniform = self.uniform;
+        uniform.flags.y = last_mip_level(images, self.base_color.as_ref());
+        uniform.flags.z = last_mip_level(images, self.height.as_ref());
+        uniform
+    }
+}
 
 /// Whether `material` is one the plugin draws as a [`TerrainSplatMaterial`]:
 /// one configured for a [`TerrainSplat`](ashlar::TerrainSplat) that is not
@@ -1500,14 +1572,37 @@ pub fn configure_terrain_splat_files(
     Ok(())
 }
 
+/// How long a splat layer's image may stay unassembled before the assembly
+/// warns that the terrain is drawing without it.
+const SPLAT_WAIT_WARNING: Duration = Duration::from_secs(5);
+
+/// What the assembly remembers about one image it is still waiting on.
+#[derive(Clone, Copy, Debug)]
+struct SplatWait {
+    /// When the assembly first saw the image missing.
+    since: Duration,
+    /// Whether the image was asked to load again.
+    reloaded: bool,
+    /// Whether the wait was reported.
+    warned: bool,
+}
+
 impl PendingSplatSlot {
-    fn poll(&mut self, images: &Assets<Image>, server: Option<&AssetServer>) -> Option<bool> {
+    fn poll(
+        &mut self,
+        images: &Assets<Image>,
+        server: Option<&AssetServer>,
+        waits: &mut HashMap<AssetId<Image>, SplatWait>,
+        now: Duration,
+    ) -> Option<bool> {
         match self {
             Self::Absent | Self::Ready(_) => Some(true),
             Self::Loading(handle) => {
-                if let Some(img) = images.get(&*handle)
+                let image = images.get(&*handle);
+                if let Some(img) = image
                     && img.data.is_some()
                 {
+                    waits.remove(&handle.id());
                     *self = Self::Ready(Box::new(img.clone()));
                     return Some(true);
                 }
@@ -1517,8 +1612,36 @@ impl PendingSplatSlot {
                         Some(bevy::asset::LoadState::Failed(_))
                     )
                 {
+                    waits.remove(&handle.id());
                     *self = Self::Absent;
                     return None;
+                }
+                let wait = waits.entry(handle.id()).or_insert(SplatWait {
+                    since: now,
+                    reloaded: false,
+                    warned: false,
+                });
+                // An image already in the main world without its pixels was
+                // loaded under this path by something that kept only the GPU
+                // copy; a stack needs the bytes, so ask for them once.
+                if image.is_some()
+                    && !wait.reloaded
+                    && let Some(server) = server
+                    && let Some(path) = handle.path()
+                {
+                    server.reload(path.clone());
+                    wait.reloaded = true;
+                }
+                if !wait.warned && now.saturating_sub(wait.since) >= SPLAT_WAIT_WARNING {
+                    wait.warned = true;
+                    tracing::warn!(
+                        "terrain splat layer {} has been waiting {:.0} s for its pixels; \
+                         the terrain draws without it until it arrives",
+                        handle
+                            .path()
+                            .map_or_else(|| format!("{:?}", handle.id()), ToString::to_string),
+                        SPLAT_WAIT_WARNING.as_secs_f32(),
+                    );
                 }
                 Some(false)
             }
@@ -1536,8 +1659,10 @@ impl PendingSplatSlot {
 #[allow(clippy::needless_pass_by_value, reason = "Bevy system parameters")]
 fn assemble_pending_splat_arrays(
     server: Option<Res<AssetServer>>,
+    time: Option<Res<Time<Real>>>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<AntiTilingMaterial>>,
+    mut waits: Local<HashMap<AssetId<Image>, SplatWait>>,
 ) {
     let mut ready_ids = Vec::new();
     for (id, material) in materials.iter() {
@@ -1549,6 +1674,7 @@ fn assemble_pending_splat_arrays(
         return;
     }
     let srv = server.as_deref();
+    let now = time.map_or(Duration::ZERO, |time| time.elapsed());
     for id in ready_ids {
         let (all_done, stacked) = {
             let Some(mut material) = materials.get_mut(id) else {
@@ -1565,7 +1691,7 @@ fn assemble_pending_splat_arrays(
                     &mut layer.orm,
                     &mut layer.height,
                 ] {
-                    match slot.poll(&images, srv) {
+                    match slot.poll(&images, srv, &mut waits, now) {
                         Some(true) | None => {}
                         Some(false) => ready = false,
                     }
@@ -2288,7 +2414,9 @@ struct BaseTagging;
 
 /// Teaches an app to draw [`AntiTilingMaterial`] and its terrain twin,
 /// [`TerrainSplatMaterial`]: the two material plugins, the shader they share
-/// and the system that draws a terrain through the second.
+/// and the system that draws a terrain through the second. The shader is
+/// compiled for the [`SurfaceQuality`] in the world, the full one when there
+/// is none.
 ///
 /// [`AshlarPlugin`](crate::baked::AshlarPlugin) adds it. A game that uploads
 /// buildings itself through [`drawables`](crate::drawables) adds this one.
@@ -2310,7 +2438,9 @@ impl Plugin for AntiTilingPlugin {
                 .add_systems(
                     Update,
                     (
-                        assemble_pending_splat_arrays,
+                        // After the spawn, so a map that lands on the frame a
+                        // building's materials are made is seen by both.
+                        assemble_pending_splat_arrays.after(crate::baked::spawn_buildings),
                         drive_surface_wind,
                         drive_surface_wetness,
                     ),
@@ -2328,6 +2458,7 @@ impl Plugin for AntiTilingPlugin {
                         route_terrain_surfaces,
                         receive_transmitted_shadows,
                         warn_of_panes_before_tonemapping,
+                        apply_surface_quality.run_if(resource_changed_or_removed::<SurfaceQuality>),
                     ),
                 );
         }
@@ -2341,16 +2472,124 @@ impl Plugin for AntiTilingPlugin {
     /// `Assets<Shader>` is another plugin's, and an app without it has no
     /// renderer to need one.
     fn finish(&self, app: &mut App) {
+        let quality = app
+            .world()
+            .get_resource::<SurfaceQuality>()
+            .copied()
+            .unwrap_or_default();
         let Some(mut shaders) = app.world_mut().get_resource_mut::<Assets<Shader>>() else {
             return;
         };
         shaders
-            .insert(
-                shader_handle().id(),
-                Shader::from_wgsl(WGSL, "ashlar/anti_tiling.wgsl"),
-            )
+            .insert(shader_handle().id(), surface_shader(quality))
             .unwrap_or_else(|error| panic!("registering the anti-tiling shader: {error}"));
     }
+}
+
+/// How much per-pixel work the surface shader does, for every
+/// [`AntiTilingMaterial`] and [`TerrainSplatMaterial`] in the app.
+///
+/// The stochastic lattice reads each map three times and once more for its
+/// mean, and parallax marches the height map up to a dozen times, both on top
+/// of the three reads a plain surface makes. On a phone that is fill rate the
+/// frame does not have. A setting turned off here is compiled out of the
+/// shader, so a surface takes its plain read whatever its material asks for:
+/// no texture is bound for it, no uniform carries it, and a game that never
+/// inserts the resource draws exactly the full shader.
+///
+/// Insert it before [`AntiTilingPlugin`] is built to compile the shader that
+/// way from the first frame:
+///
+/// ```no_run
+/// use ashlar_bevy::anti_tiling::SurfaceQuality;
+/// use bevy::prelude::*;
+///
+/// App::new()
+///     .insert_resource(SurfaceQuality::HANDHELD)
+///     .add_plugins((DefaultPlugins, ashlar_bevy::baked::AshlarPlugin::default()));
+/// ```
+///
+/// Changing it later recompiles every surface pipeline once, which is a
+/// hitch of a frame or several, so it is a setting for a quality menu and not
+/// for a frame-time governor. Removing the resource is the same as setting
+/// [`SurfaceQuality::FULL`]. It applies to every view the app draws; the
+/// shader has no per-camera switch, because one would cost a binding.
+#[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SurfaceQuality {
+    /// Read the maps through the stochastic lattice where a material asks for
+    /// it. Off, the repeat of a tile shows, as it does on a material without
+    /// [`AntiTiling`](ashlar::AntiTiling); the macro variation stays.
+    pub stochastic: bool,
+    /// March the height map where a material has
+    /// [`parallax_depth`](ashlar::MaterialDefinition::parallax_depth) and the
+    /// camera is close. Off, the relief is the normal map's alone, and the
+    /// puddle height that rides on parallax goes with it.
+    pub parallax: bool,
+}
+
+impl SurfaceQuality {
+    /// Everything a material asks for. The default.
+    pub const FULL: Self = Self {
+        stochastic: true,
+        parallax: true,
+    };
+
+    /// No lattice and no parallax: a wall is three reads, a terrain layer
+    /// four.
+    pub const HANDHELD: Self = Self {
+        stochastic: false,
+        parallax: false,
+    };
+
+    /// The shader defs that compile this quality.
+    fn shader_defs(self) -> Vec<bevy::shader::ShaderDefVal> {
+        let mut defs = Vec::new();
+        if !self.stochastic {
+            defs.push("ASHLAR_NO_LATTICE".into());
+        }
+        if !self.parallax {
+            defs.push("ASHLAR_NO_PARALLAX".into());
+        }
+        defs
+    }
+}
+
+impl Default for SurfaceQuality {
+    fn default() -> Self {
+        Self::FULL
+    }
+}
+
+/// The surface shader, compiled for `quality`.
+fn surface_shader(quality: SurfaceQuality) -> Shader {
+    let mut shader = Shader::from_wgsl(WGSL, "ashlar/anti_tiling.wgsl");
+    shader.shader_defs = quality.shader_defs();
+    shader
+}
+
+/// Recompile the surface shader when the game changes or removes its
+/// [`SurfaceQuality`]; a removed one compiles the full shader.
+///
+/// The asset is only touched when its defs differ, because touching it at
+/// all recompiles every pipeline it is in.
+fn apply_surface_quality(
+    quality: Option<Res<SurfaceQuality>>,
+    shaders: Option<ResMut<Assets<Shader>>>,
+) {
+    let Some(mut shaders) = shaders else {
+        return;
+    };
+    let quality = quality.map_or(SurfaceQuality::FULL, |quality| *quality);
+    let wanted = quality.shader_defs();
+    if shaders
+        .get(shader_handle().id())
+        .is_some_and(|shader| shader.shader_defs == wanted)
+    {
+        return;
+    }
+    shaders
+        .insert(shader_handle().id(), surface_shader(quality))
+        .unwrap_or_else(|error| panic!("recompiling the anti-tiling shader: {error}"));
 }
 
 #[cfg(test)]
@@ -2447,6 +2686,128 @@ mod tests {
                 "binding {binding}"
             );
         }
+    }
+
+    #[test]
+    fn the_shader_asks_no_texture_for_its_level_count() {
+        // GLSL ES 3.00 has no `textureQueryLevels`, so one call is a shader a
+        // WebGL2 browser refuses outright. The counts come in the uniform.
+        assert!(!WGSL.contains("textureNumLevels"));
+    }
+
+    #[test]
+    fn a_surface_quality_compiles_out_what_it_turns_off() {
+        assert_eq!(SurfaceQuality::default(), SurfaceQuality::FULL);
+        assert!(SurfaceQuality::FULL.shader_defs().is_empty());
+        let names = |quality: SurfaceQuality| -> Vec<String> {
+            quality
+                .shader_defs()
+                .into_iter()
+                .map(|def| match def {
+                    bevy::shader::ShaderDefVal::Bool(name, _)
+                    | bevy::shader::ShaderDefVal::Int(name, _)
+                    | bevy::shader::ShaderDefVal::UInt(name, _) => name,
+                })
+                .collect()
+        };
+        assert_eq!(
+            names(SurfaceQuality::HANDHELD),
+            ["ASHLAR_NO_LATTICE", "ASHLAR_NO_PARALLAX"]
+        );
+        assert_eq!(
+            names(SurfaceQuality {
+                parallax: false,
+                ..SurfaceQuality::FULL
+            }),
+            ["ASHLAR_NO_PARALLAX"]
+        );
+        for name in names(SurfaceQuality::HANDHELD) {
+            assert!(
+                WGSL.contains(&format!("#ifdef {name}")),
+                "the shader does not read {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn changing_the_surface_quality_recompiles_the_shader_once() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Shader>()
+            .insert_resource(SurfaceQuality::FULL)
+            .add_systems(
+                Update,
+                apply_surface_quality.run_if(resource_changed_or_removed::<SurfaceQuality>),
+            );
+        app.world_mut()
+            .resource_mut::<Assets<Shader>>()
+            .insert(shader_handle().id(), surface_shader(SurfaceQuality::FULL))
+            .expect("inserts the shader");
+        let modified = |app: &mut App| {
+            app.world_mut()
+                .resource_mut::<bevy::ecs::message::Messages<AssetEvent<Shader>>>()
+                .drain()
+                .filter(|event| matches!(event, AssetEvent::Modified { .. }))
+                .count()
+        };
+        app.update();
+        modified(&mut app);
+        app.update();
+        assert_eq!(modified(&mut app), 0, "the same quality touches nothing");
+
+        *app.world_mut().resource_mut::<SurfaceQuality>() = SurfaceQuality::HANDHELD;
+        app.update();
+        let defs = &app
+            .world()
+            .resource::<Assets<Shader>>()
+            .get(shader_handle().id())
+            .expect("the shader")
+            .shader_defs;
+        assert_eq!(defs, &SurfaceQuality::HANDHELD.shader_defs());
+        app.update();
+        assert_eq!(modified(&mut app), 1, "one recompile for one change");
+
+        app.world_mut().remove_resource::<SurfaceQuality>();
+        app.update();
+        let defs = &app
+            .world()
+            .resource::<Assets<Shader>>()
+            .get(shader_handle().id())
+            .expect("the shader")
+            .shader_defs;
+        assert!(
+            defs.is_empty(),
+            "a removed quality compiles the full shader"
+        );
+        app.update();
+        assert_eq!(modified(&mut app), 1, "one recompile for the removal");
+    }
+
+    #[test]
+    fn the_last_mip_level_counts_from_the_view() {
+        let from = |base: u32, count: Option<u32>| TextureViewDescriptor {
+            base_mip_level: base,
+            mip_level_count: count,
+            ..TextureViewDescriptor::default()
+        };
+        assert_eq!(last_level_of(10, None), 9.0);
+        assert_eq!(last_level_of(10, Some(&from(2, None))), 7.0);
+        assert_eq!(last_level_of(10, Some(&from(2, Some(3)))), 2.0);
+        assert_eq!(last_level_of(1, None), 0.0);
+        assert_eq!(last_level_of(0, None), 0.0);
+        assert_eq!(
+            last_mip_level(&RenderAssets::<GpuImage>::default(), None),
+            0.0,
+            "no image bound"
+        );
+        assert_eq!(
+            last_mip_level(
+                &RenderAssets::<GpuImage>::default(),
+                Some(&Handle::<Image>::default())
+            ),
+            0.0,
+            "an image not yet on the device"
+        );
     }
 
     fn terrain() -> AntiTilingMaterial {
