@@ -13,10 +13,10 @@
 //! - [`AshlarBuilding`] on an entity asks for one cooked `.ashlar` asset
 //!   dressed in one library. When both have loaded, the plugin spawns its
 //!   pieces as children of that entity — every level, each with a
-//!   [`VisibilityRange`] band — along with any [`AshlarImpostor`],
-//!   [`AshlarCollider`] and [`AshlarRootCollider`] children, puts its rooms and
-//!   portals on the entity as [`AshlarSpaces`], marks it [`AshlarSpawned`] and
-//!   sends [`AshlarBuildingSpawned`].
+//!   [`VisibilityRange`] band — along with any [`AshlarImpostor`] and
+//!   [`AshlarGltfMount`] children, puts its collision shapes on the entity as
+//!   [`AshlarColliders`] and its rooms and portals as [`AshlarSpaces`], marks it
+//!   [`AshlarSpawned`] and sends [`AshlarBuildingSpawned`].
 //!
 //! No feature is needed for any of it. The featureless crate draws `Plain` and
 //! `Files` surfaces, which is what a content step writes; a library naming
@@ -644,13 +644,19 @@ pub struct AshlarRootCollider(pub ashlar::prop::PropCollider);
 
 /// Consolidated collision shapes of a spawned [`AshlarBuilding`] in its root
 /// local frame, avoiding dozens of per-collider ECS child entities.
+///
+/// Both lists are shared, not copied: every entity spawned from one cooked
+/// asset and library holds the same two allocations as the cached template it
+/// was spawned from. A terrain chunk's height grid or a cliff's trimesh is the
+/// large part of an asset that is not on the GPU, and a forest of one tree
+/// would otherwise hold it once per tree.
 #[derive(Component, Clone, Debug, Default)]
 pub struct AshlarColliders {
     /// Convex hull proxies emitted by placed building parts.
-    pub parts: Vec<AshlarCollider>,
+    pub parts: std::sync::Arc<[AshlarCollider]>,
     /// Root-frame analytical, hull, trimesh or heightfield colliders (props,
     /// rocks, trees and terrain chunks).
-    pub root: Vec<ashlar::prop::PropCollider>,
+    pub root: std::sync::Arc<[ashlar::prop::PropCollider]>,
 }
 
 /// Child entity spawned for an external glTF scene mount (`GltfMount` /
@@ -1275,7 +1281,7 @@ fn resolve(
         .collect();
     let colliders = AshlarColliders {
         parts: part_colliders,
-        root: cooked.root_colliders.clone(),
+        root: cooked.root_colliders.as_slice().into(),
     };
     let mounts = cooked
         .mounts
@@ -1453,5 +1459,82 @@ impl<A: Asset> AssetChanges<A> {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.modified.is_empty() && self.loaded.is_empty() && self.stale.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ashlar::{glam::DVec3, prop::PropCollider};
+
+    use super::*;
+
+    /// A cooked asset with nothing to draw and one root collider: the whole of
+    /// what the collider path reads, built in memory so no file is involved.
+    fn collider_only() -> BakedBuildingAsset {
+        BakedBuildingAsset {
+            cooked: CookedBuilding {
+                id: "test:post".to_owned(),
+                bounds: [DVec3::ZERO, DVec3::ONE],
+                instances: Vec::new(),
+                bindings: Vec::new(),
+                palettes: Vec::new(),
+                levels: Vec::new(),
+                rooms: Vec::new(),
+                portals: Vec::new(),
+                part_hulls: BTreeMap::new(),
+                root_colliders: vec![PropCollider::Cylinder {
+                    base: DVec3::ZERO,
+                    height: 2.0,
+                    radius: 0.25,
+                }],
+                mounts: Vec::new(),
+                tables: BTreeMap::new(),
+                meshes: Vec::new(),
+                hulls: Vec::new(),
+            },
+            meshes: Vec::new(),
+            bounds: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn every_root_spawned_from_one_asset_shares_its_colliders() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Mesh>()
+            .init_asset::<Image>()
+            .init_asset::<StandardMaterial>()
+            .add_plugins(AshlarPlugin::default());
+        let building = app
+            .world_mut()
+            .resource_mut::<Assets<BakedBuildingAsset>>()
+            .add(collider_only());
+        let materials = app
+            .world_mut()
+            .resource_mut::<Assets<MaterialLibraryAsset>>()
+            .add(MaterialLibraryAsset(MaterialLibrary::default()));
+        let roots = [(); 2].map(|()| {
+            app.world_mut()
+                .spawn(AshlarBuilding {
+                    building: building.clone(),
+                    materials: materials.clone(),
+                })
+                .id()
+        });
+        for _ in 0..3 {
+            app.update();
+        }
+
+        let world = app.world();
+        let [one, two] = roots.map(|root| {
+            world
+                .get::<AshlarColliders>(root)
+                .unwrap_or_else(|| panic!("{:?}", world.get::<AshlarFailed>(root)))
+        });
+        assert_eq!(one.root.len(), 1);
+        assert_eq!(two.root.len(), 1);
+        // The same allocation, not an equal copy: a thousand trees of one
+        // asset hold one trimesh between them, the one the template holds.
+        assert!(std::ptr::eq(one.root.as_ptr(), two.root.as_ptr()));
     }
 }

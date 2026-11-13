@@ -1,0 +1,113 @@
+//! The crate boundaries the layering rests on, read off the resolved
+//! dependency graph rather than off the manifests.
+//!
+//! A game links `ashlar-bevy` with no features and gets the file path alone: no
+//! solid kernel (`ashlar-manifold`) and no graph engine (`ashlar-material`).
+//! The data and generator crates link no Bevy at all. Nothing else in the suite
+//! would notice either claim breaking, because every build would still compile;
+//! the only symptom would be a game's binary quietly gaining a C++ kernel or a
+//! bake engine, or a pure crate gaining an engine. So the graph `cargo tree`
+//! resolves is asserted here, with the edges and features a game's build would
+//! resolve.
+//!
+//! `cargo tree` only resolves; it compiles nothing and reads no network
+//! (`--offline`, and the test that runs it has already built everything it
+//! names), so the whole file takes about a second.
+#![allow(clippy::unwrap_used, reason = "a failure is a test failure")]
+use std::{collections::BTreeSet, path::Path, process::Command};
+
+/// The package names in the dependency graph of `package`, through `edges`,
+/// with `arguments` added: the root itself included, every target platform
+/// included, so a dependency gated to `wasm32` is seen as well as a native one.
+fn tree(package: &str, edges: &str, arguments: &[&str]) -> BTreeSet<String> {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let output = Command::new(cargo)
+        .current_dir(&workspace)
+        .args(["tree", "--offline", "--target", "all", "--prefix", "none"])
+        .args(["--format", "{p}", "-e", edges, "-p", package])
+        .args(arguments)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "cargo tree -p {package} -e {edges} {arguments:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let names: BTreeSet<String> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .map(str::to_owned)
+        .collect();
+    // An empty set would pass every absence below, so the root has to be in
+    // it: what was read is a dependency graph and not an error message.
+    assert!(
+        names.contains(package),
+        "cargo tree -p {package} did not list {package}: {names:?}"
+    );
+    names
+}
+
+#[test]
+fn the_game_path_pulls_no_solid_kernel_and_no_graph_engine() {
+    let featureless = tree("ashlar-bevy", "normal", &[]);
+    assert!(featureless.contains("ashlar") && featureless.contains("bevy"));
+    for absent in ["ashlar-manifold", "ashlar-material"] {
+        assert!(
+            !featureless.contains(absent),
+            "ashlar-bevy with no features pulls {absent} as a normal dependency, so a game \
+             that links it builds the tool half as well"
+        );
+    }
+
+    // `strands` is the one game feature: it adds the strand crate and nothing
+    // from the tool half.
+    let strands = tree("ashlar-bevy", "normal", &["--features", "strands"]);
+    assert!(strands.contains("ashlar-strands"));
+    for absent in ["ashlar-manifold", "ashlar-material"] {
+        assert!(
+            !strands.contains(absent),
+            "ashlar-bevy with `strands` pulls {absent}"
+        );
+    }
+}
+
+#[test]
+fn the_absence_check_sees_the_tool_crates_where_they_are_wired() {
+    // The same reading through the edges and the feature that do bring them
+    // in. Without this a change in what `cargo tree` prints, or a misspelled
+    // name above, would let the absence test pass on a graph it never parsed.
+    let tool = tree("ashlar-bevy", "normal", &["--features", "runtime-bake"]);
+    assert!(tool.contains("ashlar-material"), "{tool:?}");
+    let development = tree("ashlar-bevy", "normal,dev", &[]);
+    for present in ["ashlar-manifold", "ashlar-material"] {
+        assert!(development.contains(present), "{development:?}");
+    }
+}
+
+#[test]
+fn the_pure_crates_link_no_bevy_and_no_solid_kernel() {
+    for package in [
+        "ashlar",
+        "ashlar-surface",
+        "ashlar-organic",
+        "ashlar-terrain",
+        "ashlar-world",
+    ] {
+        let names = tree(package, "normal", &[]);
+        let engine: Vec<&String> = names.iter().filter(|name| name.contains("bevy")).collect();
+        assert!(
+            engine.is_empty(),
+            "{package} is a pure crate and depends on {engine:?}"
+        );
+        let kernel: Vec<&String> = names
+            .iter()
+            .filter(|name| name.contains("manifold"))
+            .collect();
+        assert!(
+            kernel.is_empty(),
+            "{package} is a pure crate and depends on {kernel:?}"
+        );
+    }
+}

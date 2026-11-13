@@ -48,6 +48,32 @@ const VIEWS: [(&str, f32, f32); 3] = [
 ];
 const WARMUP: u32 = 12;
 
+/// How long one scene may take, from the end of its setup to its last view
+/// saved, before the run fails.
+///
+/// Per scene rather than per run, because the catalog grows and a run-wide
+/// budget that fits today's gallery times out tomorrow's with every scene
+/// healthy. The waiting a run does is bounded all the same: this times the
+/// number of scenes. A healthy scene waits seconds; the slack is for the first
+/// one, which compiles every pipeline the gallery shares.
+const SCENE_BUDGET: Duration = Duration::from_secs(120);
+
+/// Whether the scene `scene` is still within [`SCENE_BUDGET`] after `elapsed`.
+///
+/// # Errors
+///
+/// When it is not, naming the scene, so the capture that hung is the one the
+/// message points at.
+fn within_budget(scene: &str, elapsed: Duration) -> Result<()> {
+    ensure!(
+        elapsed < SCENE_BUDGET,
+        "reference scene `{scene}` timed out after {:.0}s (the budget is {}s per scene)",
+        elapsed.as_secs_f64(),
+        SCENE_BUDGET.as_secs()
+    );
+    Ok(())
+}
+
 /// The views this run takes: the three fixed ones, or the single one
 /// `--reference-view` named.
 ///
@@ -64,7 +90,7 @@ fn views(options: &Options) -> Result<Vec<(String, f32, f32)>> {
             .collect()),
         [yaw, pitch] => Ok(vec![("custom".to_owned(), *yaw, *pitch)]),
         other => anyhow::bail!(
-            "--reference-view takes a yaw and a pitch in radians, as `yaw,pitch`;              got {} values",
+            "--reference-view takes a yaw and a pitch in radians, as `yaw,pitch`; got {} values",
             other.len()
         ),
     }
@@ -92,7 +118,9 @@ struct Batch {
     ready_frames: u32,
     pending: bool,
     advance: bool,
-    started: Instant,
+    /// When the scene being captured finished its setup: what [`SCENE_BUDGET`]
+    /// runs from.
+    scene_started: Instant,
 }
 
 pub(crate) fn run(catalog: &Catalog, options: &Options) -> Result<()> {
@@ -183,7 +211,7 @@ pub(crate) fn run(catalog: &Catalog, options: &Options) -> Result<()> {
         ready_frames: 0,
         pending: false,
         advance: true,
-        started,
+        scene_started: Instant::now(),
     });
     ensure!(
         matches!(app.run(), AppExit::Success),
@@ -239,6 +267,7 @@ fn next_scene(world: &mut World) -> Result<bool> {
     let Some(prepared) = world.resource_mut::<Batch>().queue.pop_front() else {
         return Ok(false);
     };
+    let setup_started = Instant::now();
     let entities = world
         .query_filtered::<Entity, With<PreviewObject>>()
         .iter(world)
@@ -295,6 +324,19 @@ fn next_scene(world: &mut World) -> Result<bool> {
         .run_system_once::<_, (), _>(setup_strands)
         .map_err(|e| anyhow::anyhow!("growing reference strands: {e:?}"))?;
     aim(world);
+    // The budget starts here and not before the setup above. The setup bakes
+    // the scene's materials in this one call, which takes minutes for a city
+    // in a debug build, and a watchdog checked between frames could not stop
+    // it if it hung: counting it would only fail a slow scene that finished.
+    // What the budget is for is the waiting that follows, for a texture or a
+    // capture that never arrives.
+    let mut batch = world.resource_mut::<Batch>();
+    println!(
+        "{}: set up in {:.1}s",
+        batch.current,
+        setup_started.elapsed().as_secs_f64()
+    );
+    batch.scene_started = Instant::now();
     Ok(true)
 }
 
@@ -406,13 +448,15 @@ fn palette_textures_ready(world: &World) -> Result<bool> {
 }
 
 fn step(world: &mut World) -> Result<()> {
-    ensure!(
-        world.resource::<Batch>().started.elapsed() < Duration::from_secs(120),
-        "reference batch timed out"
-    );
+    // Advance first, so the budget checked is the scene now being captured and
+    // the first frame has a scene to name.
     if world.resource::<Batch>().advance && !next_scene(world)? {
         world.write_message(AppExit::Success);
         return Ok(());
+    }
+    {
+        let batch = world.resource::<Batch>();
+        within_budget(&batch.current, batch.scene_started.elapsed())?;
     }
     if world.resource::<Batch>().pending || !palette_textures_ready(world)? {
         return Ok(());
@@ -601,6 +645,24 @@ mod tests {
             front[6].parse::<f32>().expect("distance") > 1.0,
             "the camera stands off the building"
         );
+    }
+
+    #[test]
+    fn the_time_budget_is_per_scene_and_a_timeout_names_the_scene() {
+        // The budget is what one scene gets, so a scene spawned after the
+        // batch has run for an hour starts with all of it.
+        within_budget("corporate", Duration::ZERO).expect("a fresh scene");
+        within_budget(
+            "corporate",
+            SCENE_BUDGET.saturating_sub(Duration::from_secs(1)),
+        )
+        .expect("just inside the budget");
+        let Err(error) = within_budget("corporate", SCENE_BUDGET) else {
+            panic!("a scene past its budget must fail the run");
+        };
+        let error = error.to_string();
+        assert!(error.contains("`corporate`"), "{error}");
+        assert!(error.contains("per scene"), "{error}");
     }
 
     #[test]
