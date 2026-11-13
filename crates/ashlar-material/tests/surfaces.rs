@@ -533,3 +533,266 @@ fn hero_materials_bake_physically_plausible_channels_and_respond_to_params() {
     assert!(glass.metallic.iter().any(|&m| m > 0.7));
     assert!(glass.metallic.iter().any(|&m| m < 0.05));
 }
+
+/// Mean absolute step between neighbouring texels along `u` (in a row) and
+/// along `v` (in a column), wrapping at the seams.
+fn steps(plane: &[f32], resolution: usize) -> (f32, f32) {
+    let (mut along_u, mut along_v) = (0.0, 0.0);
+    for row in 0..resolution {
+        for column in 0..resolution {
+            let here = plane[row * resolution + column];
+            along_u += (plane[row * resolution + (column + 1) % resolution] - here).abs();
+            along_v += (plane[((row + 1) % resolution) * resolution + column] - here).abs();
+        }
+    }
+    let texels = (resolution * resolution) as f32;
+    (along_u / texels, along_v / texels)
+}
+
+/// The share of texels standing lower than `depth` under the plane's mean.
+fn share_below(height: &[f32], depth: f32) -> f32 {
+    let mean = height.iter().sum::<f32>() / height.len() as f32;
+    height.iter().filter(|h| **h < mean - depth).count() as f32 / height.len() as f32
+}
+
+#[test]
+fn dressed_stone_has_no_joints_and_its_tooling_is_relief() {
+    let graph = stdlib::dressed_stone();
+    let tooled = bake(&graph, &[]);
+    let plain = bake(&graph, &[("tooling", 0.0)]);
+    let height = tooled.height.unwrap();
+    // An ashlar's joints and chamfers sink a few percent of the repeat 1.2 mm
+    // or more under its face; nothing on a dressed stone does.
+    let ashlar = bake(&stdlib::ashlar_blocks(), &[]).height.unwrap();
+    assert!(share_below(&ashlar, 0.06) > 0.02);
+    assert!(
+        share_below(&height, 0.12) < 0.001,
+        "the dressed stone has joints: {}",
+        share_below(&height, 0.12)
+    );
+    // The tooling is grooves one after another along `u`.
+    let (tooled_u, _) = steps(&height, 512);
+    let (plain_u, _) = steps(plain.height.as_ref().unwrap(), 512);
+    assert!(
+        tooled_u > plain_u * 1.5,
+        "tooling adds {tooled_u} against {plain_u} along u"
+    );
+    assert!(tooled.metallic.iter().all(|m| *m == 0.0));
+}
+
+#[test]
+fn pantiles_are_an_s_in_lapped_courses() {
+    let graph = stdlib::pantiles();
+    let height = bake(&graph, &[("irregularity", 0.0)]).height.unwrap();
+    let resolution = 512_usize;
+    // The first texel whose centre lies past the start of tile `column`, a
+    // tenth of the repeat each: the least `i` with `(i + 0.5) / 512 >= c / 10`.
+    let texel_after = |column: usize| (column * 2 * resolution + 9) / 20;
+    // Across the middle of each course: each tile's pan is in its first
+    // half and its roll in its second, at least 30 mm apart, and the roll's
+    // edge stands proud of the next tile's pan at the side lap.
+    for course in 0..8 {
+        let row = (course * resolution) / 8 + resolution / 16;
+        let line = &height[row * resolution..(row + 1) * resolution];
+        for column in 0..10 {
+            let start = texel_after(column);
+            let end = texel_after(column + 1);
+            let cells = &line[start..end];
+            let tile = cells.len();
+            let (low_at, low) = cells
+                .iter()
+                .enumerate()
+                .min_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap();
+            let (high_at, high) = cells
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap();
+            assert!(
+                low_at < tile / 2 && high_at >= tile / 2,
+                "course {course}, tile {column}"
+            );
+            assert!(high - low > 0.4, "roll {high} over pan {low}");
+            let next = line[end % resolution];
+            assert!(
+                cells[tile - 1] - next > 0.07,
+                "no side lap at tile {column}"
+            );
+        }
+    }
+    // Down the roof: every lip stands well above the head of the course
+    // below it.
+    let row_mean = |v: f32| band_mean(&height, 512, v, v + 1.0 / 512.0);
+    for course in 0..8 {
+        let lip = (course as f32 + 0.9) / 8.0;
+        let head = ((course + 1) % 8) as f32 / 8.0 + 0.01;
+        assert!(row_mean(lip) - row_mean(head) > 0.15, "course {course}");
+    }
+}
+
+#[test]
+fn beam_oak_grain_runs_along_u_with_no_board_joints() {
+    let graph = stdlib::beam_oak();
+    let planes = bake(&graph, &[]);
+    let (along_u, along_v) = steps(&luminance(&planes.base_color), 512);
+    // Per metre: the repeat is 4 m along `U` and 0.5 m across it.
+    let (per_metre_u, per_metre_v) = (along_u / 4.0, along_v / 0.5);
+    assert!(
+        per_metre_v > per_metre_u * 6.0,
+        "the grain crosses v {per_metre_v} and u {per_metre_u} a metre"
+    );
+    // A board's butt joint is a column that sinks across the whole of `v`.
+    let height = planes.height.unwrap();
+    let mean = height.iter().sum::<f32>() / height.len() as f32;
+    for column in 0..512 {
+        let column_mean = (0..512).map(|row| height[row * 512 + column]).sum::<f32>() / 512.0;
+        assert!(column_mean > mean - 0.05, "a joint at u {column}");
+    }
+    let mut checks = stdlib::beam_oak();
+    checks.output.roughness = ashlar_material::Input::node("check_mask");
+    let split =
+        |amount: f32| -> f32 { bake(&checks, &[("checks", amount)]).roughness.iter().sum() };
+    assert_eq!(split(0.0), 0.0, "checks with none asked for");
+    assert!(split(1.0) > split(0.6) && split(0.6) > 0.0);
+}
+
+/// A bake at `resolution` with any parameters, colours included.
+fn bake_at(graph: &MaterialGraph, params: &[(&str, ParamValue)], resolution: u32) -> Planes {
+    let library = stdlib::graphs();
+    let params = params.iter().map(|(k, v)| ((*k).into(), *v)).collect();
+    rasterise(&BakeRequest {
+        graph,
+        library: &library,
+        params: &params,
+        resolution,
+        mips: false,
+        threads: NonZeroUsize::new(4),
+    })
+    .unwrap()
+    .0
+}
+
+fn mean(plane: &[f32]) -> f32 {
+    plane.iter().sum::<f32>() / plane.len() as f32
+}
+
+/// Mean over the texels of each colour of how far its brightest channel
+/// stands over its dimmest: zero for a grey.
+fn chroma(color: &[[f32; 3]]) -> f32 {
+    color
+        .iter()
+        .map(|c| c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2]))
+        .sum::<f32>()
+        / color.len() as f32
+}
+
+#[test]
+fn dressed_stone_takes_its_colour_and_weathers_darker() {
+    let graph = stdlib::dressed_stone();
+    let colour = |c: [f32; 3]| bake_at(&graph, &[("color", ParamValue::Color(c))], 512);
+    let pale = mean(&luminance(&colour([0.46, 0.41, 0.33]).base_color));
+    let dark = mean(&luminance(&colour([0.23, 0.205, 0.165]).base_color));
+    assert!(
+        (dark / pale - 0.5).abs() < 0.05,
+        "half the colour gives {dark} against {pale}"
+    );
+    let weathered = |w: f32| bake_at(&graph, &[("weathering", ParamValue::Float(w))], 512);
+    let (clean, dirty) = (weathered(0.0), weathered(1.0));
+    assert!(
+        mean(&luminance(&dirty.base_color)) < mean(&luminance(&clean.base_color)) * 0.99,
+        "weathering does not darken the stone: {} against {}",
+        mean(&luminance(&dirty.base_color)),
+        mean(&luminance(&clean.base_color))
+    );
+    assert!(mean(&dirty.roughness) > mean(&clean.roughness));
+}
+
+#[test]
+fn dressed_stone_perpends_cut_across_u_only() {
+    let graph = stdlib::dressed_stone();
+    let jointed = bake_at(&graph, &[("perpends", ParamValue::Float(1.0))], 512);
+    let height = jointed.height.unwrap();
+    let column_mean =
+        |column: usize| (0..512).map(|row| height[row * 512 + column]).sum::<f32>() / 512.0;
+    let level = mean(&height);
+    // The joints at the start of the metre and 0.56 m into it sink the
+    // whole column, about 3 mm of the 10 mm range, and nothing between does.
+    for column in [0, 287] {
+        assert!(
+            column_mean(column) < level - 0.2,
+            "no joint at u {column}: {} against {level}",
+            column_mean(column)
+        );
+    }
+    for column in (12..276).chain(298..500) {
+        assert!(column_mean(column) > level - 0.08, "a joint at u {column}");
+    }
+    // No joint runs along `U`.
+    for row in 0..512 {
+        let row_mean = mean(&height[row * 512..(row + 1) * 512]);
+        assert!(row_mean > level - 0.08, "a joint at v {row}");
+    }
+}
+
+#[test]
+fn beam_oak_takes_its_colour_and_silvers_grey() {
+    let graph = stdlib::beam_oak();
+    let at = |params: &[(&str, ParamValue)]| bake_at(&graph, params, 256);
+    let silver = |s: f32| ("silvering", ParamValue::Float(s));
+    let pale = at(&[
+        silver(0.0),
+        ("color", ParamValue::Color([0.13, 0.08, 0.045])),
+    ]);
+    let dark = at(&[
+        silver(0.0),
+        ("color", ParamValue::Color([0.065, 0.04, 0.0225])),
+    ]);
+    let ratio = mean(&luminance(&dark.base_color)) / mean(&luminance(&pale.base_color));
+    assert!((ratio - 0.5).abs() < 0.05, "half the colour gives {ratio}");
+    let silvered = at(&[silver(1.0)]);
+    assert!(
+        chroma(&silvered.base_color) < chroma(&pale.base_color) * 0.8,
+        "silvering leaves the oak as brown: {} against {}",
+        chroma(&silvered.base_color),
+        chroma(&pale.base_color)
+    );
+}
+
+#[test]
+fn beam_oak_keeps_its_grain_in_a_256_bake() {
+    // The web demo bakes a graph at 256 unless its finest lattice asks for
+    // more, so the late-wood lines must still be resolved there: four texels
+    // a line across the 0.5 m repeat.
+    let material = stdlib::beam_oak().build_in(&stdlib::graphs()).unwrap();
+    let [u, v] = material.finest_lattice();
+    assert!(
+        u.max(v) <= 128,
+        "the lattice {u} x {v} asks for more than 256"
+    );
+    let planes = bake_at(&stdlib::beam_oak(), &[], 256);
+    let (along_u, along_v) = steps(&luminance(&planes.base_color), 256);
+    let (per_metre_u, per_metre_v) = (along_u / 4.0, along_v / 0.5);
+    assert!(
+        per_metre_v > per_metre_u * 6.0,
+        "the grain crosses v {per_metre_v} and u {per_metre_u} a metre at 256"
+    );
+    // The relief carries the grain too, so the normal map is not blank.
+    let height = planes.height.unwrap();
+    let (relief_u, relief_v) = steps(&height, 256);
+    assert!(
+        relief_v / 0.5 > relief_u / 4.0 * 6.0 && relief_v > 0.004,
+        "the relief crosses v {relief_v} and u {relief_u} at 256"
+    );
+}
+
+#[test]
+fn pantiles_weather_darker_in_the_pans() {
+    let graph = stdlib::pantiles();
+    let weathered = |w: f32| bake_at(&graph, &[("weathering", ParamValue::Float(w))], 512);
+    let (clean, old) = (weathered(0.0), weathered(1.0));
+    assert!(
+        mean(&luminance(&old.base_color)) < mean(&luminance(&clean.base_color)) * 0.95,
+        "weathering does not darken the roof"
+    );
+}

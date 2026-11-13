@@ -10,11 +10,8 @@
 //! coverage-preserving mip chains and opacity-weighted colour filtering) paired
 //! with `Alpha::Mask`, `double_sided: true`, and `diffuse_transmission`.
 
-use std::collections::BTreeMap;
-
 use ashlar_surface::{
-    Alpha, AntiTiling, Bake, MaterialDefinition, MaterialLibrary, ParamValue, SmartProfile,
-    SubsurfaceProfile, Surface,
+    Alpha, AntiTiling, Bake, MaterialDefinition, MaterialLibrary, ParamValue, SmartProfile, Surface,
 };
 
 use crate::{
@@ -297,7 +294,7 @@ fn add_leaf(g: MaterialGraphBuilder, idx: usize, spec: &LeafSpec) -> MaterialGra
 pub fn broadleaf_sprig() -> MaterialGraph {
     use MathOp::{Add, Max, Mul, Sub};
     let mut g = MaterialGraph::builder("foliage:broadleaf-sprig")
-        .param(Param::color("foliage", [0.105, 0.215, 0.038]))
+        .param(Param::color("foliage", [0.130, 0.227, 0.070]))
         .param(Param::float("autumn", 0.08).range(0.0, 1.0))
         .node("raw_u", Decompose::new(Uv::new(), Channel::R))
         .node("raw_v", Decompose::new(Uv::new(), Channel::G))
@@ -730,7 +727,7 @@ use crate::nodes::Invert;
 pub fn pine_bough() -> MaterialGraph {
     use MathOp::{Add, Max, Mul, Sub};
     let mut g = MaterialGraph::builder("foliage:pine-bough")
-        .param(Param::color("needles", [0.065, 0.155, 0.052]))
+        .param(Param::color("needles", [0.080, 0.147, 0.062]))
         .param(Param::float("snow", 0.0).range(0.0, 1.0))
         .node("raw_u", Decompose::new(Uv::new(), Channel::R))
         .node("raw_v", Decompose::new(Uv::new(), Channel::G))
@@ -763,72 +760,72 @@ pub fn pine_bough() -> MaterialGraph {
         PlumeSpec {
             start: [0.50, 0.06],
             end: [0.22, 0.31],
-            half_width: 0.115,
-            needle_freq: 42.0,
+            half_width: 0.090,
+            needle_freq: 62.0,
             tone: 0.08,
             lift: 0.30,
         },
         PlumeSpec {
             start: [0.50, 0.07],
             end: [0.78, 0.32],
-            half_width: 0.115,
-            needle_freq: 42.0,
+            half_width: 0.090,
+            needle_freq: 62.0,
             tone: 0.10,
             lift: 0.32,
         },
         PlumeSpec {
             start: [0.50, 0.14],
             end: [0.14, 0.48],
-            half_width: 0.130,
-            needle_freq: 46.0,
+            half_width: 0.100,
+            needle_freq: 66.0,
             tone: 0.14,
             lift: 0.36,
         },
         PlumeSpec {
             start: [0.50, 0.16],
             end: [0.86, 0.50],
-            half_width: 0.130,
-            needle_freq: 46.0,
+            half_width: 0.100,
+            needle_freq: 66.0,
             tone: 0.18,
             lift: 0.38,
         },
         PlumeSpec {
             start: [0.50, 0.35],
             end: [0.18, 0.70],
-            half_width: 0.125,
-            needle_freq: 48.0,
+            half_width: 0.096,
+            needle_freq: 70.0,
             tone: 0.24,
             lift: 0.44,
         },
         PlumeSpec {
             start: [0.50, 0.37],
             end: [0.82, 0.72],
-            half_width: 0.125,
-            needle_freq: 48.0,
+            half_width: 0.096,
+            needle_freq: 70.0,
             tone: 0.28,
             lift: 0.46,
         },
         PlumeSpec {
             start: [0.50, 0.56],
             end: [0.27, 0.86],
-            half_width: 0.115,
-            needle_freq: 50.0,
+            half_width: 0.090,
+            needle_freq: 72.0,
             tone: 0.34,
             lift: 0.54,
         },
         PlumeSpec {
             start: [0.50, 0.58],
             end: [0.73, 0.87],
-            half_width: 0.115,
-            needle_freq: 50.0,
+            half_width: 0.090,
+            needle_freq: 72.0,
             tone: 0.38,
             lift: 0.56,
         },
         PlumeSpec {
             start: [0.50, 0.08],
             end: [0.50, 0.94],
-            half_width: 0.138,
-            needle_freq: 48.0,
+            half_width: 0.106,
+            needle_freq: 70.0,
             tone: 0.30,
             lift: 0.62,
         },
@@ -943,7 +940,7 @@ pub fn pine_bough() -> MaterialGraph {
 pub fn fern_frond() -> MaterialGraph {
     use MathOp::{Add, Max, Mul, Sub};
     let mut g = MaterialGraph::builder("foliage:fern-frond")
-        .param(Param::color("fern", [0.092, 0.218, 0.036]))
+        .param(Param::color("fern", [0.150, 0.280, 0.085]))
         .param(Param::float("autumn", 0.06).range(0.0, 1.0))
         .node("raw_u", Decompose::new(Uv::new(), Channel::R))
         .node("raw_v", Decompose::new(Uv::new(), Channel::G))
@@ -1114,7 +1111,7 @@ fn remap_const(input: impl Into<Input>, lo: f32, hi: f32) -> Levels {
 pub fn reed_blades() -> MaterialGraph {
     use MathOp::{Add, Max, Mul, Sub};
     let mut g = MaterialGraph::builder("foliage:reed-blades")
-        .param(Param::color("reed", [0.115, 0.215, 0.052]))
+        .param(Param::color("reed", [0.150, 0.229, 0.070]))
         .param(Param::float("dryness", 0.34).range(0.0, 1.0))
         .node("raw_u", Decompose::new(Uv::new(), Channel::R))
         .node("raw_v", Decompose::new(Uv::new(), Channel::G))
@@ -1312,16 +1309,40 @@ pub fn graphs() -> MaterialGraphLibrary {
 
 /// Ready-to-render `MaterialDefinition`s for alpha-masked deciduous, autumn,
 /// Mediterranean, conifer, snow-laden, and woodland fern bough cards.
+///
+/// Bevy reads a leaf's `base_color` as everything the leaf scatters and
+/// splits it by `diffuse_transmission`: `1 - dt` of it is reflected and `dt`
+/// transmitted. So each card's albedo is its reflectance plus its
+/// transmittance, and `dt` is the transmitted share. The targets, as mean
+/// linear sRGB over the opaque texels (reflectance; the transmittance follows
+/// from the share), are read off typical published ranges for leaf optics
+/// (as summarised in Jacquemoud and Ustin, *Leaf Optical Properties*, 2019)
+/// and the foliage patch of a colour checker chart, linear about
+/// (0.095, 0.150, 0.056). They were not measured for this library: each
+/// card is held to a plausible value inside the range, not to a sample.
+///
+/// | Card | Reflectance | `dt` | Range it is read from |
+/// |---|---|---|---|
+/// | broadleaf | 0.09, 0.15, 0.038 | 0.40 | fresh broadleaves, 0.10-0.15 at 550 nm and 0.03-0.05 in the blue, transmitting about as much again |
+/// | shrub | 0.08, 0.148, 0.031 | 0.38 | the broadleaf darker and yellower in the red and blue: a thicker evergreen leaf |
+/// | birch | 0.10, 0.17, 0.04 | 0.45 | a thin, light-green leaf at the top of the broadleaf range |
+/// | olive | 0.09, 0.12, 0.075 | 0.30 | a grey-green upper face with the silvered underside showing |
+/// | autumn gold | 0.31, 0.18, 0.015 | 0.45 | yellow senescent leaves, 0.25-0.30 at 550 nm and 0.35-0.45 at 650 nm, with the blue absorbed by carotenoids |
+/// | autumn amber | 0.22, 0.05, 0.012 | 0.42 | red-orange senescent leaves, high in the red and dark below 600 nm |
+/// | pine | 0.052, 0.105, 0.036 | 0.25 | conifer needles, 0.07-0.10 at 550 nm, too thick to pass much |
+/// | snowy pine | 0.24, 0.27, 0.275 | 0.24 | the pine needles with about a quarter of the card under snow, which reflects about 0.85 |
+/// | cypress | 0.036, 0.072, 0.03 | 0.20 | the darkest conifer foliage |
+/// | fern, reeds | 0.085, 0.16, 0.035 and 0.095, 0.15, 0.038 | 0.45, 0.40 | thin fronds and blades |
+///
+/// None of the masonry weathering in [`SmartProfile`] is drawn on a leaf:
+/// cavity grime keyed on the crown's vertex occlusion would darken the inside
+/// of a crown a second time over the occlusion the lighting already applies.
+/// No card carries a subsurface profile, because the renderer draws no wrap
+/// scatter on a surface that transmits.
 #[must_use]
-#[expect(
-    clippy::too_many_lines,
-    reason = "registers all ready-to-render alpha-cutout botanical foliage definitions"
-)]
 pub fn materials() -> MaterialLibrary {
-    let mut out = BTreeMap::new();
     let card_def = |graph: &str,
                     transmission: f32,
-                    sss: SubsurfaceProfile,
                     tint: [f32; 3],
                     params: &[(&str, ParamValue)]| MaterialDefinition {
         base_color: tint,
@@ -1331,11 +1352,10 @@ pub fn materials() -> MaterialLibrary {
         alpha: Alpha::Mask { cutoff: 0.42 },
         double_sided: true,
         diffuse_transmission: transmission,
-        subsurface: Some(sss),
         anti_tiling: Some(AntiTiling::macro_only()),
         smart: Some(SmartProfile {
-            edge_wear: 0.08,
-            cavity_grime: 0.22,
+            edge_wear: 0.0,
+            cavity_grime: 0.0,
             moss: 0.0,
             rising_damp: 0.0,
             tint_variation: 0.18,
@@ -1348,191 +1368,67 @@ pub fn materials() -> MaterialLibrary {
         }),
         ..MaterialDefinition::default()
     };
-
-    out.insert(
-        "foliage:broadleaf-sprig".into(),
-        card_def(
-            "foliage:broadleaf-sprig",
-            0.44,
-            SubsurfaceProfile {
-                color: [0.86, 1.24, 0.28],
-                strength: 0.56,
-                distortion: 0.36,
-                power: 4.0,
-            },
-            [1.0, 1.0, 1.0],
-            &[],
+    let white = [1.0, 1.0, 1.0];
+    let broadleaf = |foliage: [f32; 3], autumn: f32| {
+        [
+            ("foliage", ParamValue::Color(foliage)),
+            ("autumn", ParamValue::Float(autumn)),
+        ]
+    };
+    let conifer = |needles: [f32; 3], snow: f32| {
+        [
+            ("needles", ParamValue::Color(needles)),
+            ("snow", ParamValue::Float(snow)),
+        ]
+    };
+    let sprig = "foliage:broadleaf-sprig";
+    let bough = "foliage:pine-bough";
+    let cards = [
+        ("foliage:broadleaf-sprig", card_def(sprig, 0.40, white, &[])),
+        (
+            "foliage:shrub-sprig",
+            card_def(sprig, 0.38, [0.88, 0.96, 0.80], &[]),
         ),
-    );
-    out.insert(
-        "foliage:shrub-sprig".into(),
-        card_def(
-            "foliage:broadleaf-sprig",
-            0.38,
-            SubsurfaceProfile {
-                color: [0.80, 1.18, 0.30],
-                strength: 0.48,
-                distortion: 0.36,
-                power: 4.2,
-            },
-            [0.88, 0.96, 0.80],
-            &[],
+        (
+            "foliage:birch-sprig",
+            card_def(sprig, 0.45, white, &broadleaf([0.150, 0.281, 0.095], 0.16)),
         ),
-    );
-    out.insert(
-        "foliage:birch-sprig".into(),
-        card_def(
-            "foliage:broadleaf-sprig",
-            0.48,
-            SubsurfaceProfile {
-                color: [1.05, 1.26, 0.32],
-                strength: 0.62,
-                distortion: 0.34,
-                power: 3.8,
-            },
-            [1.0, 1.0, 1.0],
-            &[
-                ("foliage", ParamValue::Color([0.118, 0.240, 0.044])),
-                ("autumn", ParamValue::Float(0.16)),
-            ],
+        (
+            "foliage:autumn-gold",
+            card_def(sprig, 0.45, white, &broadleaf([0.480, 0.285, 0.035], 0.88)),
         ),
-    );
-    out.insert(
-        "foliage:autumn-gold".into(),
-        card_def(
-            "foliage:broadleaf-sprig",
-            0.50,
-            SubsurfaceProfile {
-                color: [1.34, 0.94, 0.18],
-                strength: 0.68,
-                distortion: 0.32,
-                power: 3.6,
-            },
-            [1.0, 1.0, 1.0],
-            &[
-                ("foliage", ParamValue::Color([0.315, 0.195, 0.022])),
-                ("autumn", ParamValue::Float(0.88)),
-            ],
+        (
+            "foliage:autumn-amber",
+            card_def(sprig, 0.42, white, &broadleaf([0.309, 0.065, 0.028], 0.96)),
         ),
-    );
-    out.insert(
-        "foliage:autumn-amber".into(),
-        card_def(
-            "foliage:broadleaf-sprig",
-            0.42,
-            SubsurfaceProfile {
-                color: [1.38, 0.46, 0.12],
-                strength: 0.62,
-                distortion: 0.34,
-                power: 3.8,
-            },
-            [1.0, 1.0, 1.0],
-            &[
-                ("foliage", ParamValue::Color([0.255, 0.072, 0.016])),
-                ("autumn", ParamValue::Float(0.96)),
-            ],
+        (
+            "foliage:olive-sprig",
+            card_def(sprig, 0.30, white, &broadleaf([0.113, 0.152, 0.141], 0.0)),
         ),
-    );
-    out.insert(
-        "foliage:olive-sprig".into(),
-        card_def(
-            "foliage:broadleaf-sprig",
-            0.34,
-            SubsurfaceProfile {
-                color: [0.84, 1.06, 0.46],
-                strength: 0.42,
-                distortion: 0.40,
-                power: 4.6,
-            },
-            [1.0, 1.0, 1.0],
-            &[
-                ("foliage", ParamValue::Color([0.095, 0.142, 0.074])),
-                ("autumn", ParamValue::Float(0.0)),
-            ],
+        ("foliage:pine-bough", card_def(bough, 0.25, white, &[])),
+        (
+            "foliage:cypress-bough",
+            card_def(bough, 0.20, white, &conifer([0.052, 0.095, 0.048], 0.0)),
         ),
-    );
-    out.insert(
-        "foliage:pine-bough".into(),
-        card_def(
-            "foliage:pine-bough",
-            0.28,
-            SubsurfaceProfile {
-                color: [0.58, 1.12, 0.32],
-                strength: 0.36,
-                distortion: 0.44,
-                power: 5.0,
-            },
-            [1.0, 1.0, 1.0],
-            &[],
+        (
+            "foliage:snowy-pine-bough",
+            card_def(bough, 0.24, white, &conifer([0.064, 0.122, 0.057], 0.76)),
         ),
-    );
-    out.insert(
-        "foliage:cypress-bough".into(),
-        card_def(
-            "foliage:pine-bough",
-            0.22,
-            SubsurfaceProfile {
-                color: [0.52, 0.98, 0.30],
-                strength: 0.28,
-                distortion: 0.46,
-                power: 5.4,
-            },
-            [1.0, 1.0, 1.0],
-            &[
-                ("needles", ParamValue::Color([0.040, 0.105, 0.034])),
-                ("snow", ParamValue::Float(0.0)),
-            ],
-        ),
-    );
-    out.insert(
-        "foliage:snowy-pine-bough".into(),
-        card_def(
-            "foliage:pine-bough",
-            0.24,
-            SubsurfaceProfile {
-                color: [0.64, 1.02, 1.18],
-                strength: 0.42,
-                distortion: 0.42,
-                power: 4.2,
-            },
-            [1.0, 1.0, 1.0],
-            &[
-                ("needles", ParamValue::Color([0.052, 0.128, 0.048])),
-                ("snow", ParamValue::Float(0.76)),
-            ],
-        ),
-    );
-    out.insert(
-        "foliage:fern-frond".into(),
-        card_def(
+        (
             "foliage:fern-frond",
-            0.46,
-            SubsurfaceProfile {
-                color: [0.92, 1.30, 0.30],
-                strength: 0.64,
-                distortion: 0.30,
-                power: 3.6,
-            },
-            [1.0, 1.0, 1.0],
-            &[],
+            card_def("foliage:fern-frond", 0.45, white, &[]),
         ),
-    );
-    out.insert(
-        "foliage:reed-blades".into(),
-        card_def(
+        (
             "foliage:reed-blades",
-            0.44,
-            SubsurfaceProfile {
-                color: [1.08, 1.18, 0.38],
-                strength: 0.58,
-                distortion: 0.34,
-                power: 3.8,
-            },
-            [1.0, 1.0, 1.0],
-            &[],
+            card_def("foliage:reed-blades", 0.40, white, &[]),
         ),
-    );
-    MaterialLibrary { materials: out }
+    ];
+    MaterialLibrary {
+        materials: cards
+            .into_iter()
+            .map(|(key, definition)| (key.to_owned(), definition))
+            .collect(),
+    }
 }
 
 #[cfg(test)]
@@ -1557,7 +1453,7 @@ mod tests {
             let (planes, _) = rasterise(&BakeRequest {
                 graph,
                 library: &lib,
-                params: &BTreeMap::new(),
+                params: &std::collections::BTreeMap::new(),
                 resolution: 256,
                 mips: false,
                 threads: NonZeroUsize::new(4),

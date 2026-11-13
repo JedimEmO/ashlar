@@ -165,11 +165,17 @@ impl Face {
 
     /// An oak member standing `PROUD` off the plaster: a section with its two
     /// front arrises chamfered (the back lies on the wall and is never seen),
-    /// extruded along its length. `u` and `v` are its extent on the face.
-    fn member(self, run: Run, u: [f64; 2], v: [f64; 2]) -> Geometry {
+    /// swept along its length. `u` and `v` are its extent on the face.
+    fn member(self, run: Run, u: [f64; 2], v: [f64; 2]) -> Oak {
         let (across, along) = match run {
             Run::Up => (u, v),
             Run::Along => (v, u),
+        };
+        let at = |a: f64, l: f64, w: f64| {
+            DVec3::from(match run {
+                Run::Up => self.point(a, l, w),
+                Run::Along => self.point(l, a, w),
+            })
         };
         let (w0, w1) = (0.0, PROUD);
         let section = [
@@ -179,40 +185,42 @@ impl Face {
             [across[1] - ARRIS, w1],
             [across[0] + ARRIS, w1],
             [across[0], w1 - ARRIS],
-        ];
-        let length = along[1] - along[0];
-        match (run, self) {
-            // Extruded straight up `+Y` from a section in plan.
-            (Run::Up, _) => {
-                let plan = section.map(|[a, w]| {
-                    let p = self.point(a, 0.0, w);
-                    [p[0], p[2]]
-                });
-                Geometry::extrude(plan, length).placed(Pose::at([0.0, along[0], 0.0]))
-            }
-            // Turned a quarter about `Z` so `+Y` runs along `+X`: section
-            // `x` is `-v` and `z` stays `z`.
-            (Run::Along, Self::Front | Self::Back) => {
-                let section = section.map(|[a, w]| {
-                    let p = self.point(0.0, a, w);
-                    [-p[1], p[2]]
-                });
-                Geometry::extrude(section, length).placed(
-                    Pose::at([along[0], 0.0, 0.0]).rotated(DQuat::from_rotation_z(-FRAC_PI_2)),
-                )
-            }
-            // Turned a quarter about `X` so `+Y` runs along `+Z`: section
-            // `x` stays `x` and `z` is `-v`.
-            (Run::Along, Self::West | Self::East) => {
-                let section = section.map(|[a, w]| {
-                    let p = self.point(0.0, a, w);
-                    [p[0], -p[1]]
-                });
-                Geometry::extrude(section, length).placed(
-                    Pose::at([0.0, 0.0, along[0]]).rotated(DQuat::from_rotation_x(FRAC_PI_2)),
-                )
-            }
-        }
+        ]
+        .map(|[a, w]| at(a, along[0], w));
+        let mid = f64::midpoint(across[0], across[1]);
+        Oak::swept(
+            &section,
+            at(mid, along[0], PROUD * 0.5),
+            at(mid, along[1], PROUD * 0.5),
+        )
+    }
+
+    /// A plain member over `u`, `v` and `w` ranges with its long arrises
+    /// chamfered, swept along its length the way `run` says.
+    fn timber(self, run: Run, u: [f64; 2], v: [f64; 2], w: [f64; 2], chamfer: f64) -> Oak {
+        let (across, along) = match run {
+            Run::Up => (u, v),
+            Run::Along => (v, u),
+        };
+        let at = |a: f64, l: f64, w: f64| {
+            DVec3::from(match run {
+                Run::Up => self.point(a, l, w),
+                Run::Along => self.point(l, a, w),
+            })
+        };
+        let (mid_a, mid_w) = (
+            f64::midpoint(across[0], across[1]),
+            f64::midpoint(w[0], w[1]),
+        );
+        let from = at(mid_a, along[0], mid_w);
+        let section = chamfered_section(
+            from,
+            at(mid_a + 1.0, along[0], mid_w) - from,
+            at(mid_a, along[0], mid_w + 1.0) - from,
+            [across[1] - across[0], w[1] - w[0]],
+            chamfer,
+        );
+        Oak::swept(&section, from, at(mid_a, along[1], mid_w))
     }
 
     /// A convex outline in `(u, v)` extruded over a `w` range.
@@ -235,6 +243,160 @@ fn boxed(lo: DVec3, hi: DVec3, bevel: f64) -> Geometry {
         Geometry::cuboid(size)
     };
     solid.placed(Pose::at(lo.to_array()))
+}
+
+/// The beam oak's repeat along the grain (`library:beam-oak`), and so the
+/// most a member's grain is moved along it.
+const GRAIN_REPEAT: f64 = 4.0;
+
+/// A rectangle `size` across, its corners chamfered by `chamfer`, centred on
+/// `centre` in the plane spanned by the unit vectors `a` and `b`.
+fn chamfered_section(
+    centre: DVec3,
+    a: DVec3,
+    b: DVec3,
+    size: [f64; 2],
+    chamfer: f64,
+) -> [DVec3; 8] {
+    let [ha, hb] = size.map(|s| s * 0.5);
+    let c = chamfer;
+    [
+        [-ha + c, -hb],
+        [ha - c, -hb],
+        [ha, -hb + c],
+        [ha, hb - c],
+        [ha - c, hb],
+        [-ha + c, hb],
+        [-ha, hb - c],
+        [-ha, -hb + c],
+    ]
+    .map(|[s, t]| centre + a * s + b * t)
+}
+
+/// An oak member, the perimeter of its section and where its grain starts.
+///
+/// Every member is swept along its own axis and mapped with
+/// [`UvMode::Intrinsic`], so its U runs along it in metres and its V once
+/// round its section, whichever way it stands: the beam oak's grain follows
+/// a post, a rail, a brace or a rafter without any member's UVs being turned
+/// by hand. The element scales V by its members' mean perimeter, so V is in
+/// metres too (see [`fuse_oak`]).
+///
+/// Each member is cut from its own stretch of the timber: its sweep starts up
+/// to one grain repeat before the member does and is cut off there, and its
+/// section starts at a different corner, both hashed from where the member
+/// stands. Two posts built alike do not show the same knot at the same
+/// height.
+struct Oak {
+    solid: Geometry,
+    perimeter: f64,
+    /// The point on the member's axis where its U is zero.
+    origin: DVec3,
+}
+
+impl Oak {
+    /// `section`, an outline in part space on the plane through `from` square
+    /// to the member, swept from `from` to `to`. The cut at `from` is the
+    /// member's end, so the end that runs into a joint goes there.
+    fn swept(section: &[DVec3], from: DVec3, to: DVec3) -> Self {
+        let run = to - from;
+        let axis = run.normalize();
+        let seed = [from.x, from.y, from.z, to.x, to.y + to.z].map(f64::to_bits);
+        // At least 5 cm, so a plate's gap cutters, which start where its
+        // grain does, never end on its cut.
+        let lead = 0.05 + (jitter(seed, 1) * 0.5 + 0.5) * (GRAIN_REPEAT - 0.05);
+        let count = section.len();
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            clippy::cast_precision_loss,
+            reason = "a corner of a handful"
+        )]
+        let first = ((jitter(seed, 2) * 0.5 + 0.5) * count as f64) as usize % count;
+        let timber: Vec<DVec3> = (0..count)
+            .map(|i| section[(first + i) % count] - axis * lead)
+            .collect();
+        let timber = Geometry::sweep_section(
+            timber.iter().map(DVec3::to_array),
+            (run + axis * lead).to_array(),
+        );
+        // The cut: the section 5 % fuller about `from`, so none of its long
+        // faces lies on the member's, run on past `to`.
+        let fuller: Vec<DVec3> = section.iter().map(|p| from + (*p - from) * 1.05).collect();
+        let keep = Geometry::sweep_section(
+            fuller.iter().map(DVec3::to_array),
+            (run + axis * 0.05).to_array(),
+        );
+        Self {
+            solid: timber.intersect(keep),
+            perimeter: outline_length(section.iter().copied()),
+            origin: from - axis * lead,
+        }
+    }
+
+    /// The same member with `clip` kept.
+    fn intersect(self, clip: Geometry) -> Self {
+        Self {
+            solid: self.solid.intersect(clip),
+            ..self
+        }
+    }
+
+    /// Several members as one solid, with their mean perimeter, or `None`
+    /// for no members. The origin is the first member's.
+    fn union(members: Vec<Self>) -> Option<Self> {
+        let origin = members.first()?.origin;
+        let (solid, perimeter) = fuse_oak(members)?;
+        Some(Self {
+            solid,
+            perimeter,
+            origin,
+        })
+    }
+
+    /// This member and `others` as one solid, with their mean perimeter.
+    fn with(self, others: Vec<Self>) -> Self {
+        #[expect(clippy::cast_precision_loss, reason = "a handful of members")]
+        let count = (others.len() + 1) as f64;
+        let perimeter = (self.perimeter + others.iter().map(|m| m.perimeter).sum::<f64>()) / count;
+        Self {
+            solid: Geometry::union_all(
+                std::iter::once(self.solid).chain(others.into_iter().map(|m| m.solid)),
+            ),
+            perimeter,
+            origin: self.origin,
+        }
+    }
+}
+
+/// Oak members as one element on the frame's oak, mapped along the grain
+/// with V in metres (see [`Oak`]).
+fn oak_element(id: &str, oak: Oak) -> Element {
+    Element::new(id, oak.solid, "frame_oak")
+        .uv(UvMode::Intrinsic)
+        .uv_transform(UvTransform::default().scaled([1.0, oak.perimeter]))
+        .standalone()
+}
+
+/// The length round a closed outline.
+fn outline_length(points: impl IntoIterator<Item = DVec3>) -> f64 {
+    let points: Vec<DVec3> = points.into_iter().collect();
+    points
+        .iter()
+        .zip(points.iter().cycle().skip(1))
+        .map(|(a, b)| a.distance(*b))
+        .sum()
+}
+
+/// Members of one kind as one solid, and the perimeter their element scales
+/// V by: the mean over the members, since an element has one UV transform.
+/// A member whose own perimeter is off the mean has its grain drawn that much
+/// finer or coarser across it.
+fn fuse_oak(members: Vec<Oak>) -> Option<(Geometry, f64)> {
+    #[expect(clippy::cast_precision_loss, reason = "a handful of members")]
+    let count = members.len() as f64;
+    let perimeter = members.iter().map(|m| m.perimeter).sum::<f64>() / count;
+    fuse(members.into_iter().map(|m| m.solid).collect()).map(|solid| (solid, perimeter))
 }
 
 /// A door or window in an exterior wall, the one source for the floorplan's
@@ -524,7 +686,11 @@ pub fn building() -> Result<Building, ValidationError> {
         .material("structure", "library:ashlar-blocks")
         .material("stone_plinth", "library:ashlar-blocks")
         .material("chimney_brick", "library:brick")
+        // `timber_frame` is the joinery and furniture boards the furnishings
+        // and the stair bind by that name; the frame itself, the porch, the
+        // barge boards and the casement frames are `frame_oak`.
         .material("timber_frame", "showcase:dark-oak")
+        .material("frame_oak", "showcase:beam-oak")
         .material("door", "showcase:dark-oak")
         .material("plaster", "showcase:interior-plaster")
         .material("ceiling", "showcase:interior-plaster")
@@ -766,22 +932,38 @@ fn roof_slope(spec: &SlopeSpec) -> Result<Part, ValidationError> {
     )]
     let count = ((r1 - r0) / spec.rafter_spacing).round().max(1.0) as u32 + 1;
     let step = (r1 - r0) / f64::from(count - 1);
-    let rafters = Geometry::chamfered_cuboid([0.075, rafter_h, spec.rafter_length], 0.008)
-        .placed(Pose::at([
-            r0 - 0.0375,
-            -TILE_T - DECK_T - rafter_h,
-            TILE_LAP,
-        ]))
-        .arrayed(count, Pose::at([step, 0.0, 0.0]));
+    // Swept down the slope with their arrises chamfered 8 mm, so the beam
+    // oak's grain runs along each (see [`Oak`]), from the end buried in the
+    // wall to the foot under the eave, each its own stretch of timber.
+    let mid_y = -TILE_T - DECK_T - rafter_h * 0.5;
+    let rafters: Vec<Oak> = (0..count)
+        .map(|i| {
+            let x = r0 + step * f64::from(i);
+            let top = DVec3::new(x, mid_y, TILE_LAP + spec.rafter_length);
+            Oak::swept(
+                &chamfered_section(top, DVec3::X, DVec3::Y, [0.075, rafter_h], 0.008),
+                top,
+                DVec3::new(x, mid_y, TILE_LAP),
+            )
+        })
+        .collect();
 
+    // Barge boards, swept down the verge from the ridge so their grain runs
+    // along them, 3 mm short of the slope's ends so neither end face lies on
+    // the end planes of the deck and the tiles.
     let barge = |x: f64| {
-        Geometry::chamfered_cuboid([0.035, spec.barge_depth, slope], 0.006).placed(Pose::at([
-            x,
-            -TILE_T - spec.barge_depth + 0.005,
-            0.0,
-        ]))
+        let top = DVec3::new(
+            x + 0.0175,
+            -TILE_T - spec.barge_depth * 0.5 + 0.005,
+            slope - 0.003,
+        );
+        Oak::swept(
+            &chamfered_section(top, DVec3::X, DVec3::Y, [0.035, spec.barge_depth], 0.006),
+            top,
+            DVec3::new(top.x, top.y, 0.003),
+        )
     };
-    let barges: Vec<Geometry> = [
+    let barges: Vec<Oak> = [
         spec.barges[0].then(|| barge(TILE_LAP)),
         spec.barges[1].then(|| barge(length - TILE_LAP - 0.035)),
     ]
@@ -800,22 +982,20 @@ fn roof_slope(spec: &SlopeSpec) -> Result<Part, ValidationError> {
             Element::new("deck", deck, "timber_frame")
                 .uv(UvMode::Box)
                 .standalone(),
-        )
-        .element(
-            Element::new("rafter_feet", rafters, "timber_frame")
-                .uv(UvMode::Box)
-                .uv_transform(UvTransform::default().rotated(90.0))
+        );
+    if let Some((geometry, perimeter)) = fuse_oak(rafters) {
+        part = part.element(
+            Element::new("rafter_feet", geometry, "frame_oak")
+                .uv(UvMode::Intrinsic)
+                .uv_transform(UvTransform::default().scaled([1.0, perimeter]))
                 .standalone(),
         );
-    let mut barges = barges.into_iter();
-    if let Some(first) = barges.next() {
-        let geometry = match barges.next() {
-            Some(second) => first.union(second),
-            None => first,
-        };
+    }
+    if let Some((geometry, perimeter)) = fuse_oak(barges) {
         part = part.element(
-            Element::new("bargeboards", geometry, "timber_frame")
-                .uv(UvMode::Box)
+            Element::new("bargeboards", geometry, "frame_oak")
+                .uv(UvMode::Intrinsic)
+                .uv_transform(UvTransform::default().scaled([1.0, perimeter]))
                 .standalone()
                 .far(),
         );
@@ -878,18 +1058,18 @@ enum Run {
 #[derive(Default)]
 struct Frame {
     /// Horizontal: sole plates, rails, collars.
-    beams: Vec<Geometry>,
-    /// Vertical: corner, jamb, bay and king posts, whose UVs are turned so
-    /// the grain runs up. They stand at every level of detail.
-    posts: Vec<Geometry>,
-    /// Studs, one [`member_plate`] per row of a bay, grain turned like the
-    /// posts. They go at the far level, where a stud is under a pixel.
-    studs: Vec<Geometry>,
+    beams: Vec<Oak>,
+    /// Vertical: corner, jamb, bay and king posts. They stand at every level
+    /// of detail.
+    posts: Vec<Oak>,
+    /// Studs, one [`member_plate`] per row of a bay. They go at the far
+    /// level, where a stud is under a pixel.
+    studs: Vec<Oak>,
     /// Rails, one [`member_plate`] each. They go at the far level too.
-    rails: Vec<Geometry>,
+    rails: Vec<Oak>,
     /// Braces and struts falling left to right along `u`, and rising.
-    braces_down: Vec<Geometry>,
-    braces_up: Vec<Geometry>,
+    braces_down: Vec<Oak>,
+    braces_up: Vec<Oak>,
     /// Lime-plaster infill panels between the members.
     infill: Vec<Geometry>,
 }
@@ -1182,15 +1362,25 @@ fn member_plate(
     members: &[[f64; 2]],
     across: [f64; 2],
     along: [f64; 2],
-) -> Geometry {
+) -> Oak {
     let point = |a: f64, l: f64, w: f64| match run {
         Run::Up => face.point(a, l, w),
         Run::Along => face.point(l, a, w),
     };
-    let plate = match run {
-        Run::Up => face.block(across, along, [0.0, PROUD], 0.0),
-        Run::Along => face.block(along, across, [0.0, PROUD], 0.0),
-    };
+    // Swept along the members, so each one cut from it keeps U along its
+    // length and its own stretch of the plate's V across it.
+    let at = |a: f64, l: f64, w: f64| DVec3::from(point(a, l, w));
+    let mid = f64::midpoint(across[0], across[1]);
+    let plate = Oak::swept(
+        &[
+            at(across[0], along[0], 0.0),
+            at(across[1], along[0], 0.0),
+            at(across[1], along[0], PROUD),
+            at(across[0], along[0], PROUD),
+        ],
+        at(mid, along[0], PROUD * 0.5),
+        at(mid, along[1], PROUD * 0.5),
+    );
     let mut gaps = Vec::with_capacity(members.len() + 1);
     let mut cursor = across[0] - 0.05;
     for [m0, m1] in members {
@@ -1198,27 +1388,29 @@ fn member_plate(
         cursor = *m1;
     }
     gaps.push([cursor, across[1] + 0.05]);
-    let (low, high) = (along[0] - 0.05, along[1] + 0.05);
+    // The gaps are swept along the members from the plate's own grain
+    // origin, so the reveals they cut, a stud's sides, carry the same U as
+    // its face.
+    let start = plate.origin - at(mid, along[0], PROUD * 0.5);
+    let high = along[1] + 0.05;
     let flare = ARRIS + 0.01;
     let cutters = gaps.into_iter().map(|[g0, g1]| {
-        Geometry::hull(
-            [
-                (g0, g1, -0.5),
-                (g0, g1, PROUD - ARRIS),
-                (g0 - flare, g1 + flare, PROUD + 0.01),
-            ]
-            .into_iter()
-            .flat_map(|(a0, a1, w)| {
-                [
-                    point(a0, low, w),
-                    point(a1, low, w),
-                    point(a0, high, w),
-                    point(a1, high, w),
-                ]
-            }),
-        )
+        // Widening slightly towards the front, so a stud's sides lean in a
+        // degree or so and catch the light at its arrises.
+        let section = [
+            (g0, -0.5),
+            (g1, -0.5),
+            (g1 + flare, PROUD + 0.01),
+            (g0 - flare, PROUD + 0.01),
+        ]
+        .map(|(a, w)| at(a, along[0], w) + start);
+        let run = at(mid, high, 0.0) - at(mid, along[0], 0.0) - start;
+        Geometry::sweep_section(section.map(|p| p.to_array()), run.to_array())
     });
-    plate.subtract(Geometry::union_all(cutters))
+    Oak {
+        solid: plate.solid.subtract(Geometry::union_all(cutters)),
+        ..plate
+    }
 }
 
 /// A deterministic value in `[-1, 1]` from a few words of seed and a channel.
@@ -1237,7 +1429,7 @@ fn jitter(seed: [u64; 5], channel: u64) -> f64 {
 /// post at its top and the rail at its foot. `from_left` puts the top at the
 /// bay's left post. With the angle `atan(h / w)` the two long sides are
 /// parallel and `BRACE` apart.
-fn brace(face: Face, u: [f64; 2], v: [f64; 2], from_left: bool) -> Geometry {
+fn brace(face: Face, u: [f64; 2], v: [f64; 2], from_left: bool) -> Oak {
     let width = u[1] - u[0];
     let height = v[1] - v[0];
     let angle = height.atan2(width);
@@ -1265,7 +1457,38 @@ fn brace(face: Face, u: [f64; 2], v: [f64; 2], from_left: bool) -> Geometry {
     };
     // Bedded on the infill and 3 mm short of the post faces, so it shares no
     // face plane with the panel behind it or the members it runs into.
-    face.prism(&outline, [INFILL_W[1] - 0.005, PROUD - 0.003])
+    let w = [INFILL_W[1] - 0.005, PROUD - 0.003];
+    let cut = face.prism(&outline, w);
+    // Swept down its centre line, which runs through the middles of its two
+    // cut ends, from 0.1 m past one to 0.1 m past the other, and cut by the
+    // outline. The sweep is a millimetre inside the outline all round, so
+    // its long faces, front and back are the sweep's and only the cut ends
+    // are the outline's.
+    let middle = |a: [f64; 2], b: [f64; 2]| [f64::midpoint(a[0], b[0]), f64::midpoint(a[1], b[1])];
+    let top = middle(outline[0], outline[1]);
+    let foot = middle(outline[2], outline[3]);
+    let length = (foot[0] - top[0]).hypot(foot[1] - top[1]);
+    let dir = [(foot[0] - top[0]) / length, (foot[1] - top[1]) / length];
+    let side = [-dir[1], dir[0]];
+    let half = BRACE * 0.5 - 0.001;
+    let start = [top[0] - dir[0] * 0.1, top[1] - dir[1] * 0.1];
+    let end = [foot[0] + dir[0] * 0.1, foot[1] + dir[1] * 0.1];
+    let at = |p: [f64; 2], s: f64, depth: f64| {
+        DVec3::from(face.point(p[0] + side[0] * s, p[1] + side[1] * s, depth))
+    };
+    let (w0, w1) = (w[0] + 0.001, w[1] - 0.001);
+    let mid_w = f64::midpoint(w0, w1);
+    Oak::swept(
+        &[
+            at(start, -half, w0),
+            at(start, half, w0),
+            at(start, half, w1),
+            at(start, -half, w1),
+        ],
+        at(start, 0.0, mid_w),
+        at(end, 0.0, mid_w),
+    )
+    .intersect(cut)
 }
 
 /// The east gable's chimney seen from the wall: the stone middle stage to
@@ -1360,9 +1583,9 @@ fn frame_gable(face: Face, frame: &mut Frame) {
     frame
         .posts
         .push(face.member(Run::Up, king, [EAVE_Y, apex]).intersect(clip()));
-    frame
-        .studs
-        .push(Geometry::union_all(plates).intersect(clip()));
+    if let Some(studs) = Oak::union(plates) {
+        frame.studs.push(studs.intersect(clip()));
+    }
     // The collar is tenoned into the king post either side, so the two never
     // share a face plane with their grain crossed.
     for span in [[Z0, king[0]], [king[1], Z1]] {
@@ -1393,13 +1616,18 @@ fn frame_gable(face: Face, frame: &mut Frame) {
 
 /// Moulded bressummer and wall plate, each one closed sweep round the house
 /// with its corners mitred, standing further proud than the studs.
-fn girt_and_plate() -> [Geometry; 2] {
+fn girt_and_plate() -> [Oak; 2] {
     // Clockwise seen from above: the sweep's right hand, profile `+x`, is
     // outward on every side.
     let ring = |y: f64| [[X1, y, Z0], [X0, y, Z0], [X0, y, Z1], [X1, y, Z1]];
+    let closed = |profile: &[[f64; 2]], y: f64| Oak {
+        solid: Geometry::sweep_closed(profile.iter().copied(), ring(y)),
+        perimeter: outline_length(profile.iter().map(|&[x, y]| DVec3::new(x, y, 0.0))),
+        origin: DVec3::from(ring(y)[0]),
+    };
     let girt_h = GIRT[1] - GIRT[0];
-    let girt = Geometry::sweep_closed(
-        [
+    let girt = closed(
+        &[
             [0.0, 0.0],
             [0.040, 0.0],
             [0.052, 0.008],
@@ -1409,18 +1637,18 @@ fn girt_and_plate() -> [Geometry; 2] {
             [0.048, girt_h],
             [0.0, girt_h],
         ],
-        ring(GIRT[0]),
+        GIRT[0],
     );
     let plate_h = PLATE[1] - PLATE[0];
-    let plate = Geometry::sweep_closed(
-        [
+    let plate = closed(
+        &[
             [0.0, 0.0],
             [0.038, 0.0],
             [0.050, 0.012],
             [0.050, plate_h],
             [0.0, plate_h],
         ],
-        ring(PLATE[0]),
+        PLATE[0],
     );
     [girt, plate]
 }
@@ -1463,23 +1691,24 @@ fn build_oak_frame(storey: usize) -> Result<Part, ValidationError> {
         }
     }
 
-    // Box UVs lay the oak's grain along `U`; each kind of member turns it to
-    // run along its own length. The posts, plates, girt and braces are the
-    // frame's pattern and stand at every level of detail; the studs and rails
-    // go at the far level by their plates' size.
+    // Every member is swept along its length, so its intrinsic U is the
+    // grain's direction; V is scaled to metres (see [`Oak`]). The posts,
+    // plates, girt and braces are the frame's pattern and stand at every
+    // level of detail; the studs and rails go at the far level by their
+    // plates' size.
     let mut part = Part::builder(format!("cottage:framing-{storey}"));
-    for (id, members, grain_degrees, far) in [
-        ("oak_beams", frame.beams, 0.0, true),
-        ("oak_posts", frame.posts, 90.0, true),
-        ("oak_studs", frame.studs, 90.0, false),
-        ("oak_rails", frame.rails, 0.0, false),
-        ("oak_braces_down", frame.braces_down, 45.0, true),
-        ("oak_braces_up", frame.braces_up, -45.0, true),
+    for (id, members, far) in [
+        ("oak_beams", frame.beams, true),
+        ("oak_posts", frame.posts, true),
+        ("oak_studs", frame.studs, false),
+        ("oak_rails", frame.rails, false),
+        ("oak_braces_down", frame.braces_down, true),
+        ("oak_braces_up", frame.braces_up, true),
     ] {
-        if let Some(geometry) = fuse(members) {
-            let element = Element::new(id, geometry, "timber_frame")
-                .uv(UvMode::Box)
-                .uv_transform(UvTransform::default().rotated(grain_degrees))
+        if let Some((geometry, perimeter)) = fuse_oak(members) {
+            let element = Element::new(id, geometry, "frame_oak")
+                .uv(UvMode::Intrinsic)
+                .uv_transform(UvTransform::default().scaled([1.0, perimeter]))
                 .standalone();
             part = part.element(if far { element.far() } else { element });
         }
@@ -1516,6 +1745,7 @@ fn fuse(mut members: Vec<Geometry>) -> Option<Geometry> {
 )]
 fn build_windows(storey: usize) -> Result<Part, ValidationError> {
     let mut joinery = Vec::new();
+    let mut frames = Vec::new();
     let mut leading = Vec::new();
     let mut glazing = Vec::new();
     for op in OPENINGS.iter().filter(|op| !op.door && op.storey == storey) {
@@ -1523,11 +1753,36 @@ fn build_windows(storey: usize) -> Result<Part, ValidationError> {
         let [u0, u1] = op.u();
         let [v0, v1] = op.v();
         let f = CASE_F;
-        // Frame ring, let 10 mm into the reveal so no face lies on the plaster.
-        joinery.push(face.block([u0 - 0.01, u0 + f], [v0 - 0.01, v1 + 0.01], CASE_W, 0.006));
-        joinery.push(face.block([u1 - f, u1 + 0.01], [v0 - 0.01, v1 + 0.01], CASE_W, 0.006));
-        joinery.push(face.block([u0 + f, u1 - f], [v1 - f, v1 + 0.01], CASE_W, 0.006));
-        joinery.push(face.block([u0 + f, u1 - f], [v0 - 0.01, v0 + f], CASE_W, 0.006));
+        // Frame ring, let 10 mm into the reveal so no face lies on the plaster:
+        // oak members swept along their length, as the frame's are.
+        frames.push(face.timber(
+            Run::Up,
+            [u0 - 0.01, u0 + f],
+            [v0 - 0.01, v1 + 0.01],
+            CASE_W,
+            0.006,
+        ));
+        frames.push(face.timber(
+            Run::Up,
+            [u1 - f, u1 + 0.01],
+            [v0 - 0.01, v1 + 0.01],
+            CASE_W,
+            0.006,
+        ));
+        frames.push(face.timber(
+            Run::Along,
+            [u0 + f, u1 - f],
+            [v1 - f, v1 + 0.01],
+            CASE_W,
+            0.006,
+        ));
+        frames.push(face.timber(
+            Run::Along,
+            [u0 + f, u1 - f],
+            [v0 - 0.01, v0 + f],
+            CASE_W,
+            0.006,
+        ));
 
         let lights = if op.width >= 1.25 { 3.0 } else { 2.0 };
         let mullion = 0.06;
@@ -1543,7 +1798,8 @@ fn build_windows(storey: usize) -> Result<Part, ValidationError> {
             let a = iu0 + f64::from(k) * (light_w + mullion);
             columns.push([a, a + light_w]);
             if k > 0 {
-                joinery.push(face.block(
+                frames.push(face.timber(
+                    Run::Up,
                     [a - mullion, a],
                     [v0 + f - 0.02, v1 - f + 0.02],
                     MULLION_W,
@@ -1554,7 +1810,13 @@ fn build_windows(storey: usize) -> Result<Part, ValidationError> {
         let (iv0, iv1) = (v0 + f, v1 - f);
         let rows = if op.height() > 1.25 {
             let transom = [iv1 - 0.38 - 0.06, iv1 - 0.38];
-            joinery.push(face.block([iu0 - 0.02, iu1 + 0.02], transom, TRANSOM_W, 0.004));
+            frames.push(face.timber(
+                Run::Along,
+                [iu0 - 0.02, iu1 + 0.02],
+                transom,
+                TRANSOM_W,
+                0.004,
+            ));
             vec![[iv0, transom[0]], [transom[1], iv1]]
         } else {
             vec![[iv0, iv1]]
@@ -1615,6 +1877,9 @@ fn build_windows(storey: usize) -> Result<Part, ValidationError> {
                 .uv(UvMode::Box)
                 .standalone(),
         );
+    if let Some(frames) = Oak::union(frames) {
+        part = part.element(oak_element("casement_frames", frames));
+    }
     for (id, glass) in glazing {
         part = part.element(
             Element::new(format!("glass_{id}"), glass, "glass")
@@ -1864,27 +2129,46 @@ impl Porch {
                 -self.depth - 0.15,
             ]))
         };
+        // The frame is oak members swept along their own axes, as the
+        // house's is (see [`Oak`]): each post from its foot on the pad.
         let post = |x: f64| {
-            Geometry::chamfered_cuboid([p, self.plate[0] - GROUND_Y - 0.12, p], 0.025).placed(
-                Pose::at([x - p * 0.5, GROUND_Y + 0.12, -self.depth - p * 0.5]),
+            let foot = DVec3::new(x, GROUND_Y + 0.12, -self.depth);
+            Oak::swept(
+                &chamfered_section(foot, DVec3::X, DVec3::Z, [p, p], 0.025),
+                foot,
+                DVec3::new(x, self.plate[0], -self.depth),
             )
         };
 
         // Side plates back to the wall frame, a front tie beam carrying the
         // gable, a king post to the ridge.
         let plate_h = self.plate[1] - self.plate[0];
+        let plate_y = f64::midpoint(self.plate[0], self.plate[1]);
         let side_plate = |x: f64| {
-            Geometry::chamfered_cuboid([p, plate_h, -tie0 - PROUD], ARRIS).placed(Pose::at([
-                x - p * 0.5,
-                self.plate[0],
-                tie0,
-            ]))
+            let back = DVec3::new(x, plate_y, -PROUD);
+            Oak::swept(
+                &chamfered_section(back, DVec3::X, DVec3::Y, [p, plate_h], ARRIS),
+                back,
+                DVec3::new(x, plate_y, tie0),
+            )
         };
-        let tie = Geometry::chamfered_cuboid([2.0 * hs + p + 0.08, plate_h, tie1 - tie0], ARRIS)
-            .placed(Pose::at([-hs - p * 0.5 - 0.04, self.plate[0], tie0]));
+        let tie = {
+            let left = DVec3::new(-hs - p * 0.5 - 0.04, plate_y, f64::midpoint(tie0, tie1));
+            Oak::swept(
+                &chamfered_section(left, DVec3::Z, DVec3::Y, [tie1 - tie0, plate_h], ARRIS),
+                left,
+                DVec3::new(hs + p * 0.5 + 0.04, plate_y, left.z),
+            )
+        };
         let under_ridge = self.plate[1] + self.wall_line() * porch_pitch().2;
-        let king = Geometry::chamfered_cuboid([0.12, under_ridge - self.plate[1], 0.12], 0.01)
-            .placed(Pose::at([-0.06, self.plate[1], -self.depth - 0.06]));
+        let king = {
+            let foot = DVec3::new(0.0, self.plate[1], -self.depth);
+            Oak::swept(
+                &chamfered_section(foot, DVec3::X, DVec3::Z, [0.12, 0.12], 0.01),
+                foot,
+                DVec3::new(0.0, under_ridge, -self.depth),
+            )
+        };
 
         // Arched braces from each post to the tie beam and to the side plate.
         let brace_profile = || Profile2D::centered_rect([0.08, 0.08]);
@@ -1983,32 +2267,19 @@ impl Porch {
                     .uv(UvMode::Box)
                     .standalone(),
             )
+            .element(oak_element("post_left", post(-hs)).collision(Collision::Bounds))
+            .element(oak_element("post_right", post(hs)).collision(Collision::Bounds))
+            .element(oak_element(
+                "plates",
+                side_plate(-hs).with(vec![side_plate(hs), tie]),
+            ))
+            .element(oak_element("king_post", king))
+            // The arched braces are curves swept along their own spines
+            // already, so their U runs round the arch.
             .element(
-                Element::new("post_left", post(-hs), "timber_frame")
-                    .uv(UvMode::Box)
-                    .uv_transform(UvTransform::default().rotated(90.0))
-                    .collision(Collision::Bounds)
-                    .standalone(),
-            )
-            .element(
-                Element::new("post_right", post(hs), "timber_frame")
-                    .uv(UvMode::Box)
-                    .uv_transform(UvTransform::default().rotated(90.0))
-                    .collision(Collision::Bounds)
-                    .standalone(),
-            )
-            .element(
-                Element::new(
-                    "plates",
-                    Geometry::union_all([side_plate(-hs), side_plate(hs), tie, king]),
-                    "timber_frame",
-                )
-                .uv(UvMode::Box)
-                .standalone(),
-            )
-            .element(
-                Element::new("braces", Geometry::union_all(braces), "timber_frame")
-                    .uv(UvMode::Box)
+                Element::new("braces", Geometry::union_all(braces), "frame_oak")
+                    .uv(UvMode::Intrinsic)
+                    .uv_transform(UvTransform::default().scaled([1.0, 0.32]))
                     .standalone(),
             )
             .element(

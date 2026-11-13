@@ -142,7 +142,8 @@ struct AshlarAntiTiling {
     lobe_sheen: vec4<f32>,
     // x: one where the surface is a stained-glass pane, y: the pane's optical
     // thickness, in the thicknesses at which a texel's colour is what the
-    // glass lets through. zw: unused.
+    // glass lets through. z: the share of virtual interior rooms with
+    // blinds. w: unused.
     lobe_glass: vec4<f32>,
     // x: bit flags, a whole number (ASHLAR_FLAG_THIN_LEAF). y: the last mip
     // level of the base colour map (a terrain's base array), z: of the height
@@ -1035,7 +1036,7 @@ fn ashlar_interior_mapping(
 
     // Venetian blinds pulled partly down on a subset of rooms.
     var blind_mask = 0.0;
-    if h_blind > 0.42 {
+    if h_blind > 1.0 - ashlar_anti_tiling.lobe_glass.z {
         let drop = 0.62 + 0.30 * fract(h_blind * 7.3);
         if p0.y > drop {
             let slats = 0.72 + 0.28 * sin(p0.y * room.y * 95.0);

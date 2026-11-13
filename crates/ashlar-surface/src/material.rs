@@ -998,6 +998,9 @@ pub struct InteriorMapping {
     pub night_lit_fraction: f32,
     /// Normal-incidence Schlick Fresnel exterior glass reflectance, in `0..=1`.
     pub glass_reflectance: f32,
+    /// Share of virtual rooms with venetian blinds part drawn, in `0..=1`.
+    /// The default suits offices; a house or a keep has none.
+    pub blinds: f32,
 }
 
 impl Default for InteriorMapping {
@@ -1007,6 +1010,7 @@ impl Default for InteriorMapping {
             emission: [2.8, 2.2, 1.5],
             night_lit_fraction: 0.45,
             glass_reflectance: 0.08,
+            blinds: 0.58,
         }
     }
 }
@@ -1033,6 +1037,11 @@ impl InteriorMapping {
             self.glass_reflectance.is_finite() && (0.0..=1.0).contains(&self.glass_reflectance),
             &format!("{path}.glass_reflectance"),
             "glass_reflectance must be finite in 0..=1",
+        )?;
+        require(
+            self.blinds.is_finite() && (0.0..=1.0).contains(&self.blinds),
+            &format!("{path}.blinds"),
+            "blinds must be finite in 0..=1",
         )
     }
 }
@@ -1775,6 +1784,14 @@ mod tests {
             ..InteriorMapping::default()
         });
         assert!(def.check("materials[glass]").is_err());
+        def.interior_mapping = Some(InteriorMapping {
+            blinds: 1.2,
+            ..InteriorMapping::default()
+        });
+        assert_eq!(
+            def.check("materials[glass]").err().map(|error| error.path),
+            Some("materials[glass].interior_mapping.blinds".to_owned())
+        );
 
         def.interior_mapping = None;
         def.water = Some(WaterProfile {

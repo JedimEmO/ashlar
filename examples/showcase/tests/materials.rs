@@ -345,7 +345,8 @@ fn units_per_repeat(field: &impl Fn([f32; 2]) -> f32) -> [f32; 2] {
 /// crosses in the graph. The ranges are the real ones: ashlar courses of 0.2
 /// to 0.35 m and blocks under 0.8 m; bricks in courses of 65 to 95 mm (a
 /// brick and its joint) and 0.1 to 0.3 m long on average; plain clay or
-/// barrel tiles 0.15 to 0.25 m wide in 0.2 to 0.3 m courses; slates 0.15 to
+/// barrel tiles 0.15 to 0.25 m wide in 0.2 to 0.3 m courses; pantiles 0.2
+/// to 0.3 m wide with 0.25 to 0.4 m showing; slates 0.15 to
 /// 0.3 m; paving and cladding slabs 0.3 to 0.7 m; and cobbles or setts
 /// 0.1 to 0.3 m.
 #[test]
@@ -354,7 +355,7 @@ fn unit_materials_are_laid_at_real_size() {
     let definitions = library::materials();
     // (definition, graph whose units are counted, the unit's identity,
     // (min, max) metres along u, (min, max) metres along v)
-    let cases: [(&str, &str, &str, (f32, f32), (f32, f32)); 7] = [
+    let cases: [(&str, &str, &str, (f32, f32), (f32, f32)); 8] = [
         (
             "library:ashlar-blocks",
             "library:ashlar-blocks",
@@ -389,6 +390,13 @@ fn unit_materials_are_laid_at_real_size() {
             "unit_id",
             (0.15, 0.25),
             (0.2, 0.3),
+        ),
+        (
+            "library:pantiles",
+            "library:pantiles",
+            "unit_id",
+            (0.2, 0.3),
+            (0.25, 0.4),
         ),
         (
             "library:brick",

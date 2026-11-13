@@ -325,8 +325,10 @@ pub struct AntiTilingUniform {
     /// cuts the base's transmission to the glass between the lead cames, and
     /// `y` is the pane's optical thickness
     /// ([`StainedGlassProfile::thickness`](ashlar::StainedGlassProfile::thickness)).
-    /// `zw` are unused; the transmission and the refractive index are on the
-    /// base material.
+    /// `z` is the share of an [`InteriorMapping`](ashlar::InteriorMapping)'s
+    /// virtual rooms with blinds, which belong to the glass too. `w` is
+    /// unused; the transmission and the refractive index are on the base
+    /// material.
     pub lobe_glass: Vec4,
     /// Switches, where the rows above are dials: `x` is a set of bits held as
     /// a whole number ([`SURFACE_FLAG_THIN_LEAF`]). `y` and `z` are the last
@@ -903,6 +905,7 @@ pub fn ashlar_surface_with_height(
             interior.emission[2],
             interior.glass_reflectance,
         );
+        built.extension.uniform.lobe_glass.z = interior.blinds;
     }
     if let Some(water) = &definition.water {
         built.base.alpha_mode = AlphaMode::Blend;
@@ -960,7 +963,8 @@ pub fn ashlar_surface_with_height(
         ) {
             built.base.alpha_mode = AlphaMode::Opaque;
         }
-        built.extension.uniform.lobe_glass = Vec4::new(1.0, stained_glass.thickness, 0.0, 0.0);
+        built.extension.uniform.lobe_glass.x = 1.0;
+        built.extension.uniform.lobe_glass.y = stained_glass.thickness;
     }
     let has_relief = built.extension.normal.is_some()
         || built.extension.height.is_some()

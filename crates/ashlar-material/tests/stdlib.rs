@@ -98,7 +98,7 @@ fn at(plane: &[f32], x: u32, y: u32) -> f32 {
 /// builder that came to answer another's key would shrink the library by one
 /// and every generic test here would keep passing over what was left. The
 /// count is the one claim that catches it.
-const SHIPPED: usize = 76;
+const SHIPPED: usize = 79;
 
 #[test]
 fn every_stdlib_graph_builds_alone_tiles_and_says_nothing_suspicious() {

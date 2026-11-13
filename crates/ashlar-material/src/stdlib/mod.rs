@@ -104,7 +104,7 @@ mod timber;
 mod utility;
 mod weathering;
 
-pub use ceramics::{ceramic_tile, clay_roof_tiles, fired_clay, lapped_courses};
+pub use ceramics::{ceramic_tile, clay_roof_tiles, fired_clay, lapped_courses, pantiles};
 pub use city::{
     curtain_wall, holo_sign, interior_panelling, office_window, road, shopfront, stained_concrete,
     window_band,
@@ -130,9 +130,10 @@ pub use reference_support::BRICK_TILE_METRES;
 pub use render::{damaged_plaster, lime_render, plaster};
 pub use scifi::{adobe, desert_sand, hull_plating, tread_plate};
 pub use surfaces::{
-    ashlar_blocks, cast_cement, cut_limestone, formed_concrete, paving_slabs, stone_cladding,
+    ashlar_blocks, cast_cement, cut_limestone, dressed_stone, formed_concrete, paving_slabs,
+    stone_cladding,
 };
-pub use timber::{board_lattice, painted_boards, timber, wood_floor};
+pub use timber::{beam_oak, board_lattice, painted_boards, timber, wood_floor};
 pub use utility::{dark_recess, emissive_strip, glass, signage_ink};
 pub use weathering::{dirt_dust, edge_wear, moisture, peeling_paint, rust, streaks};
 
@@ -181,6 +182,7 @@ pub fn graphs() -> MaterialGraphLibrary {
         cut_limestone(),
         stone_cladding(),
         ashlar_blocks(),
+        dressed_stone(),
         brick(17),
         lime_render(),
         plaster(),
@@ -196,9 +198,11 @@ pub fn graphs() -> MaterialGraphLibrary {
         timber(),
         wood_floor(),
         painted_boards(),
+        beam_oak(),
         fired_clay(),
         lapped_courses(),
         clay_roof_tiles(),
+        pantiles(),
         ceramic_tile(),
         bitumen_aggregate(),
         asphalt(),
@@ -328,8 +332,10 @@ pub fn materials() -> ashlar_surface::MaterialLibrary {
                             _ => None,
                         },
                         sheen: match key.as_str() {
+                            // Wool's sheen: a dim, warm grey. A bright
+                            // gold tint is a velvet's.
                             "library:woven-banner" => Some(ashlar_surface::SheenProfile {
-                                color: [0.82, 0.66, 0.36],
+                                color: [0.30, 0.25, 0.16],
                                 roughness: 0.42,
                             }),
                             _ => None,

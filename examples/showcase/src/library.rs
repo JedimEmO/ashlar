@@ -311,6 +311,34 @@ pub fn materials() -> MaterialLibrary {
         .materials
         .insert("showcase:dark-oak".into(), dark_oak);
 
+    // A close-studded frame's oak: the beam timber's grain along every
+    // member, aged far darker than the library's seasoned heartwood, as an
+    // old frame under centuries of oil and soot is, and not silvered. Its
+    // grain is a pattern, so the repeat is only varied by the macro tint,
+    // never cut by the lattice.
+    let mut beam_oak = library.materials["library:beam-oak"].clone();
+    if let Surface::Graph(bake) = &mut beam_oak.surface {
+        bake.params
+            .insert("color".into(), ParamValue::Color([0.07, 0.04, 0.02]));
+        bake.params
+            .insert("silvering".into(), ParamValue::Float(0.0));
+    }
+    beam_oak.anti_tiling = Some(ashlar::AntiTiling::macro_only());
+    beam_oak.parallax_depth = 0.006;
+    // Little edge wear: the smart profile's wear lightens an arris towards a
+    // worn stone's grey, which on a dark oak reads as dust.
+    beam_oak.smart = Some(SmartProfile {
+        edge_wear: 0.08,
+        cavity_grime: 0.36,
+        moss: 0.04,
+        rising_damp: 0.20,
+        tint_variation: 0.12,
+        micro_detail: 0.20,
+    });
+    library
+        .materials
+        .insert("showcase:beam-oak".into(), beam_oak);
+
     let mut lime_wash = library.materials["library:plaster"].clone();
     lime_wash.base_color = [1.0, 0.96, 0.88];
     lime_wash.smart = Some(SmartProfile {
@@ -366,6 +394,7 @@ pub fn materials() -> MaterialLibrary {
         emission: [5.4, 3.6, 1.8],
         night_lit_fraction: 0.92,
         glass_reflectance: 0.12,
+        blinds: 0.0,
     });
     library
         .materials
@@ -376,6 +405,7 @@ pub fn materials() -> MaterialLibrary {
         emission: [6.0, 3.8, 1.6],
         night_lit_fraction: 0.95,
         glass_reflectance: 0.14,
+        blinds: 0.0,
     });
     library
         .materials
@@ -536,6 +566,28 @@ pub fn materials() -> MaterialLibrary {
             },
         ),
         (
+            "library:pantiles",
+            SmartProfile {
+                edge_wear: 0.20,
+                cavity_grime: 0.34,
+                moss: 0.10,
+                rising_damp: 0.0,
+                tint_variation: 0.14,
+                micro_detail: 0.20,
+            },
+        ),
+        (
+            "library:dressed-stone",
+            SmartProfile {
+                edge_wear: 0.40,
+                cavity_grime: 0.36,
+                moss: 0.12,
+                rising_damp: 0.24,
+                tint_variation: 0.10,
+                micro_detail: 0.30,
+            },
+        ),
+        (
             "library:plaster",
             SmartProfile {
                 edge_wear: 0.20,
@@ -579,6 +631,8 @@ pub fn materials() -> MaterialLibrary {
         ("showcase:riverbed", 0.024),
         ("library:rubble", 0.026),
         ("library:clay-roof-tiles", 0.024),
+        ("library:pantiles", 0.03),
+        ("library:dressed-stone", 0.004),
         ("library:bedrock", 0.022),
         ("showcase:cliff-rock", 0.022),
         ("showcase:mossy-rock", 0.022),
@@ -595,6 +649,14 @@ pub fn materials() -> MaterialLibrary {
     ] {
         if let Some(def) = library.materials.get_mut(key) {
             def.parallax_depth = profile;
+        }
+    }
+
+    // Tooling and tile courses are patterns: vary their repeat by the macro
+    // tint alone, where the lattice would cut them.
+    for key in ["library:dressed-stone", "library:pantiles"] {
+        if let Some(def) = library.materials.get_mut(key) {
+            def.anti_tiling = Some(ashlar::AntiTiling::macro_only());
         }
     }
 
@@ -800,18 +862,18 @@ pub fn materials() -> MaterialLibrary {
         .materials
         .insert("showcase:varnished-oak".into(), varnished_oak.clone());
 
+    // An oiled hull rather than a varnished one: with a mirror coat the
+    // flanks reflect the bright sky at a grazing angle and read as grey, not
+    // oak, since there is nothing local in the reflection.
     let mut hull_oak = varnished_oak;
     if let Surface::Graph(bake) = &mut hull_oak.surface {
         bake.params
             .insert("color".into(), ParamValue::Color([0.34, 0.17, 0.07]));
-        bake.params.insert("gloss".into(), ParamValue::Float(0.88));
+        bake.params.insert("gloss".into(), ParamValue::Float(0.1));
     }
     hull_oak.tile_metres = [1.20, 1.20];
     hull_oak.tile_scale = Some(1.20 / oak_base_tile);
-    hull_oak.clearcoat = Some(ClearcoatProfile {
-        strength: 0.92,
-        roughness: 0.05,
-    });
+    hull_oak.clearcoat = None;
     library
         .materials
         .insert("showcase:hull-oak".into(), hull_oak);
@@ -868,10 +930,12 @@ pub fn materials() -> MaterialLibrary {
 
     let mut gilded_bronze = brushed_steel;
     if let Surface::Graph(bake) = &mut gilded_bronze.surface {
+        // Old gilding, worn and dulled: a deeper gold, and rough enough that
+        // the open sky it mirrors under the vault blurs into its own tint.
         bake.params
-            .insert("color".into(), ParamValue::Color([0.84, 0.58, 0.20]));
+            .insert("color".into(), ParamValue::Color([0.74, 0.47, 0.13]));
         bake.params
-            .insert("roughness".into(), ParamValue::Float(0.22));
+            .insert("roughness".into(), ParamValue::Float(0.36));
     }
     gilded_bronze.anisotropy = Some(AnisotropyProfile {
         strength: 0.68,
@@ -908,10 +972,9 @@ pub fn materials() -> MaterialLibrary {
     // laid at made them 0.11 m, a shingle rather than a slate.
     roof_scales.parallax_depth = 0.018;
     roof_scales.horizon_occlusion = Some(1.28);
-    roof_scales.anti_tiling = Some(ashlar::AntiTiling {
-        rotate: false,
-        ..ashlar::AntiTiling::default()
-    });
+    // Slates are a pattern: the lattice cut them in straight lines every
+    // half repeat, so the repeat is varied by the macro tint alone.
+    roof_scales.anti_tiling = Some(ashlar::AntiTiling::macro_only());
     roof_scales.smart = Some(SmartProfile {
         edge_wear: 0.34,
         cavity_grime: 0.40,
@@ -1012,6 +1075,7 @@ pub fn corporate_materials() -> MaterialLibrary {
         emission: [4.2, 3.6, 2.7],
         night_lit_fraction: 0.42,
         glass_reflectance: 0.14,
+        ..InteriorMapping::default()
     });
     materials.insert("showcase:corporate-glass".into(), glass);
 
@@ -1022,6 +1086,7 @@ pub fn corporate_materials() -> MaterialLibrary {
         emission: [6.4, 5.0, 3.4],
         night_lit_fraction: 0.94,
         glass_reflectance: 0.10,
+        ..InteriorMapping::default()
     });
     materials.insert("showcase:occupied-glass".into(), occupied);
     materials.insert(

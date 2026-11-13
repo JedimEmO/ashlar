@@ -292,12 +292,18 @@ pub fn building() -> Result<Building, ValidationError> {
     let chamber_bed = wooden_bed("keep:chamber-bed", "lord_chamber")?;
     let chamber_chest = storage_chest("keep:chamber-chest", "lord_chamber")?;
 
-    // The keep's limestone, darker in the plinth and warmer and paler in the
-    // dressings: one material at one stone size, toned by its parameter.
+    // The keep's limestone, darker in the plinth. The dressings are a warmer,
+    // paler freestone with tooled faces and no joints of their own, because
+    // every joint in a quoin, a voussoir or a corbel is geometry.
     let plinth_stone = Binding::new("library:ashlar-blocks")
         .param("color", ParamValue::Color([0.16, 0.155, 0.145]));
-    let dressed_stone = Binding::new("library:ashlar-blocks")
+    let dressed_stone = Binding::new("library:dressed-stone")
         .param("color", ParamValue::Color([0.33, 0.295, 0.24]));
+    // The string and plinth courses and the gate steps are long runs of
+    // stones, so the same stone draws the joints between them.
+    let course_stone = dressed_stone
+        .clone()
+        .param("perpends", ParamValue::Float(1.0));
     // Weathered blue-black slate, matt: the showcase slate is a glossy
     // blue-grey that reads as glazed tile on a keep.
     let slate = Binding::new("showcase:roof-scales")
@@ -328,6 +334,7 @@ pub fn building() -> Result<Building, ValidationError> {
         .into_builder()?
         .binding("stone_plinth", plinth_stone)
         .binding("dressed", dressed_stone.clone())
+        .binding("dressed_course", course_stone)
         .binding("sill", dressed_stone)
         .binding("roof", slate)
         .group(MergeGroup::new("roof").storey(2))
@@ -492,6 +499,21 @@ fn meridian_length(profile: &[[f64; 2]]) -> f64 {
         .sum()
 }
 
+/// A long run of dressed stone swept along the wall from `profile`: mapped
+/// along the run, U in metres and V once round the profile scaled to metres,
+/// so the course binding's perpends fall across it as the joints between its
+/// stones.
+fn course(id: &str, geometry: Geometry, profile: &[[f64; 2]]) -> Element {
+    let perimeter: f64 = profile
+        .iter()
+        .zip(profile.iter().cycle().skip(1))
+        .map(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1]))
+        .sum();
+    Element::new(id, geometry, "dressed_course")
+        .uv(UvMode::Intrinsic)
+        .uv_transform(UvTransform::default().scaled([1.0, perimeter]))
+}
+
 /// The plinth, wall-face mouldings and quoins share this outward-facing
 /// ring: travelled this way, a sweep's profile `+X` points out of the wall.
 fn wall_ring() -> [[f64; 2]; 4] {
@@ -579,7 +601,7 @@ fn plinth() -> Result<Part, ValidationError> {
     }
     // A chamfered plinth course along the top of the batter, in two runs
     // that stop at the porch and the back door.
-    let course = [
+    let profile = [
         [-0.06, -0.08],
         [0.09, -0.08],
         [0.09, 0.0],
@@ -599,14 +621,11 @@ fn plinth() -> Result<Part, ValidationError> {
         [X1, y, Z0],
         [porch[1] - 0.05, y, Z0],
     ];
-    part = part.element(
-        Element::new(
-            "plinth_course",
-            Geometry::sweep(course, west_run).union(Geometry::sweep(course, east_run)),
-            "dressed",
-        )
-        .uv(UvMode::Box),
-    );
+    part = part.element(course(
+        "plinth_course",
+        Geometry::sweep(profile, west_run).union(Geometry::sweep(profile, east_run)),
+        &profile,
+    ));
     part.build()
 }
 
@@ -667,14 +686,11 @@ fn dressings() -> Result<Part, ValidationError> {
             Element::new("garderobe_stones", garderobe_stones.placed(at), "dressed")
                 .uv(UvMode::Box),
         )
-        .element(
-            Element::new(
-                "string_course",
-                Geometry::sweep_closed(string_profile, ring),
-                "dressed",
-            )
-            .uv(UvMode::Box),
-        )
+        .element(course(
+            "string_course",
+            Geometry::sweep_closed(string_profile, ring),
+            &string_profile,
+        ))
         .build()
 }
 
@@ -1105,7 +1121,9 @@ fn gate() -> Result<Part, ValidationError> {
         0.015,
     ));
 
-    // Steps up to the threshold at the finished floor.
+    // Steps up to the threshold at the finished floor. The upper step stops
+    // at the threshold's face rather than running under it: the two are
+    // different slots, and their tops are both at the floor.
     let step_1 = block(
         [GATE_X - 1.05, 0.0, front - 0.75],
         [GATE_X + 1.05, 0.13, front + 0.05],
@@ -1113,7 +1131,7 @@ fn gate() -> Result<Part, ValidationError> {
     );
     let step_2 = block(
         [GATE_X - 0.95, 0.13, front - 0.38],
-        [GATE_X + 0.95, GROUND_Y, front + 0.05],
+        [GATE_X + 0.95, GROUND_Y, front],
         0.015,
     );
     let threshold = cut_box(
@@ -1204,13 +1222,13 @@ fn gate() -> Result<Part, ValidationError> {
         )
         .element(Element::new("hood_mould", hood, "dressed").uv(UvMode::Box))
         .element(
-            Element::new("step_lower", step_1, "dressed")
+            Element::new("step_lower", step_1, "dressed_course")
                 .uv(UvMode::Box)
                 .collision(Collision::Bounds)
                 .far(),
         )
         .element(
-            Element::new("step_upper", step_2, "dressed")
+            Element::new("step_upper", step_2, "dressed_course")
                 .uv(UvMode::Box)
                 .collision(Collision::Bounds)
                 .far(),

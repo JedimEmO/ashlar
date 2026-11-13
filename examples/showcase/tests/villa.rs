@@ -406,7 +406,7 @@ fn cooked_villa_bakes_dual_ao_sky_visibility_and_curvature() {
         assert_eq!(cm.oct_frames.len(), cm.positions.len());
         assert_eq!(cm.surface_data.len(), cm.positions.len());
 
-        if piece.binding.material == "library:clay-roof-tiles" {
+        if piece.binding.material == "library:pantiles" {
             roof.add(cm);
         }
         if matches!(piece.zone, ZoneId::Room(_))

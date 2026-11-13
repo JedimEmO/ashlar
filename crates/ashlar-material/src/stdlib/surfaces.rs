@@ -1048,3 +1048,324 @@ fn laid_limestone(ashlar: bool) -> MaterialGraph {
         0.02,
     )
 }
+
+/// Dressed freestone with no joints of its own: fine boasted tooling over cut
+/// limestone, for mouldings, sills, quoins, copings and voussoirs, whose
+/// joints are geometry.
+///
+/// A one metre repeat. The face is worked in bands of chisel strokes 31 mm
+/// apart: each band a run of parallel grooves 7.8 mm apart and about 0.6 mm
+/// deep, leaning a few degrees its own way and broken where the chisel
+/// lifted, with a faint ridge where one band overlaps the next. Under the
+/// tooling the stone is `substances:cut-limestone` with few voids, its tone
+/// drifting over half a metre rather than block by block, and the face is
+/// not machine flat: it wanders by about a millimetre. Between the two
+/// scales the stone carries its own figure: bedding streaks a few
+/// millimetres wide running along `U`, where the beds weathered greyer, and
+/// dark shell fragments a few millimetres across, a few to every hand's
+/// breadth. Light grime gathers in broad patches and in the tooling.
+/// `tooling` scales the grooves, `weathering` the grime, and `color` is the
+/// stone's.
+///
+/// `perpends`, zero by default, draws the joints of a long run of stones
+/// across `U`: worn arrises and a 6 mm mortar line at the start of each
+/// metre and 0.56 m into it, so stones 0.56 and 0.44 m long, each a shade
+/// off the next. It is for a member whose `U` runs along it, such as a
+/// string course or a coping mapped with `UvMode::Intrinsic` or a step's
+/// box UVs, and only there: on a quoin or a jamb, `U` runs across the
+/// stone and the joints would cut it.
+///
+/// Height is in a 10 mm range. The bands are stacked up `V`, and in each the
+/// grooves follow one another along `U`, each running across its band; the
+/// stone has no grain that would show which way a face's UVs are turned.
+#[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one graph, in field dependency order"
+)]
+pub fn dressed_stone() -> MaterialGraph {
+    use MathOp::{Abs, Add, Floor, Fract, Min, Mul, Pow, Sin, Sub};
+    let color = [0.46, 0.41, 0.33];
+    let g = MaterialGraph::builder("library:dressed-stone")
+        .param(Param::color("color", color))
+        .param(Param::float("tooling", 1.0).range(0.0, 2.0))
+        .param(Param::float("weathering", 0.5).range(0.0, 1.0))
+        .param(Param::float("perpends", 0.0).range(0.0, 1.0))
+        .node("u", Decompose::new(Uv::new(), Channel::R))
+        .node("v", Decompose::new(Uv::new(), Channel::G))
+        // The tone drifts over half a metre, so a long moulding is not one
+        // flat colour, and no edge in it reads as a joint.
+        .node(
+            "drift",
+            Noise::perlin()
+                .period(2)
+                .octaves(3)
+                .persistence(0.5)
+                .seed(971),
+        )
+        .layer(
+            "stone",
+            Subgraph::new("substances:cut-limestone")
+                .input("unit_id", "drift")
+                .param("color", ParamValue::Color(color))
+                .param("pitting", ParamValue::Float(0.6))
+                .param("mineral_amount", ParamValue::Float(0.12)),
+            &CHANNELS,
+        )
+        // Bands of strokes across `V`: each with its own phase and lean.
+        .node("band_f", m(Mul, "v", 32.0))
+        .node("band", Math::unary(Floor, "band_f"))
+        .node("in_band", Math::unary(Fract, "band_f"))
+        .node(
+            "band_phase",
+            Math::unary(
+                Fract,
+                m(
+                    Mul,
+                    Math::unary(Sin, m(Add, m(Mul, "band", 0.1371), 0.217)),
+                    4375.31,
+                ),
+            ),
+        )
+        .node(
+            "band_lean",
+            Math::unary(
+                Fract,
+                m(
+                    Mul,
+                    Math::unary(Sin, m(Add, m(Mul, "band", 0.7193), 0.531)),
+                    4375.31,
+                ),
+            ),
+        )
+        .node(
+            "wobble",
+            Noise::perlin().periods(16, 64).octaves(2).seed(977),
+        )
+        .node(
+            "stroke_phase",
+            m(
+                Add,
+                m(Add, m(Mul, "u", 128.0), m(Mul, "band_phase", 5.0)),
+                m(
+                    Add,
+                    m(Mul, m(Sub, "band_lean", 0.5), m(Mul, "in_band", 3.0)),
+                    m(Mul, m(Sub, "wobble", 0.5), 0.8),
+                ),
+            ),
+        )
+        // A narrow groove: the low half of a sine, sharpened.
+        .node(
+            "groove_wave",
+            m(
+                Pow,
+                Clamp::new(m(Sub, 0.5, m(Mul, Math::unary(Sin, "stroke_phase"), 0.5))),
+                3.0,
+            ),
+        )
+        // Strokes lift and break: the depth fades in and out along the band.
+        .node("lift", Noise::perlin().periods(8, 32).octaves(2).seed(983))
+        .node(
+            "groove_shape",
+            m(Mul, "groove_wave", Levels::new("lift").in_range(0.3, 0.7)),
+        )
+        .node("groove", m(Mul, "groove_shape", p("tooling")))
+        // Where a band overlaps the one before it, a faint ridge.
+        .node(
+            "overlap",
+            Invert::new(Levels::new("in_band").in_range(0.0, 0.12)),
+        )
+        .node("cloud", Noise::perlin().period(8).octaves(4).seed(989))
+        // Bedding streaks along `U`, a few millimetres wide, in patches.
+        .node(
+            "bed_lines",
+            Noise::perlin().periods(2, 128).octaves(2).seed(993),
+        )
+        .node(
+            "bed_patch",
+            Noise::perlin().periods(4, 8).octaves(2).seed(995),
+        )
+        .node(
+            "beds",
+            m(
+                Mul,
+                Levels::new("bed_lines").in_range(0.58, 0.72),
+                Levels::new("bed_patch").in_range(0.4, 0.7),
+            ),
+        )
+        // Shell fragments: a dark speck in about one cell in five, each cell
+        // 16 mm across.
+        .node(
+            "shell_cells",
+            Voronoi::new().periods(64, 64).seed(997).jitter(0.9),
+        )
+        .node(
+            "shell_id",
+            Voronoi::new()
+                .periods(64, 64)
+                .seed(997)
+                .jitter(0.9)
+                .output(VoronoiOutput::Cell),
+        )
+        .node(
+            "shells",
+            m(
+                Mul,
+                Invert::new(Levels::new("shell_cells").in_range(0.08, 0.2)),
+                Math::new(MathOp::Step, "shell_id", 0.8),
+            ),
+        )
+        // Perpends: the distance along `U` to the nearer of the two joints in
+        // the metre, at its start and 0.56 m into it.
+        .node(
+            "joint_distance",
+            m(
+                Min,
+                Math::unary(Abs, m(Sub, Math::unary(Fract, m(Add, "u", 0.5)), 0.5)),
+                Math::unary(Abs, m(Sub, "u", 0.56)),
+            ),
+        )
+        .node(
+            "joint",
+            m(
+                Mul,
+                Invert::new(Levels::new("joint_distance").in_range(0.002, 0.004)),
+                p("perpends"),
+            ),
+        )
+        .node(
+            "arris",
+            m(
+                Mul,
+                Invert::new(Levels::new("joint_distance").in_range(0.003, 0.016)),
+                p("perpends"),
+            ),
+        )
+        // The second stone of the metre a shade darker than the first.
+        .node(
+            "stone_tone",
+            m(
+                Sub,
+                1.0,
+                m(
+                    Mul,
+                    Math::new(MathOp::Step, "u", 0.56),
+                    m(Mul, p("perpends"), 0.07),
+                ),
+            ),
+        )
+        .node("undulation", Noise::perlin().period(4).octaves(3).seed(987))
+        .node(
+            "grime_field",
+            Noise::perlin().period(4).octaves(4).seed(991),
+        )
+        .node(
+            "grime",
+            m(
+                Mul,
+                Levels::new("grime_field").in_range(0.45, 0.8),
+                m(Add, 0.2, m(Mul, p("weathering"), 0.8)),
+            ),
+        )
+        // What does not move with a parameter is gathered into as few fields
+        // as it can be, so a compiled material with every parameter live
+        // binds few textures: the stone's colour and figure, its surface and
+        // its roughness.
+        .node(
+            "figure",
+            m(
+                Mul,
+                Mix::new(
+                    Mix::new(1.0, Input::color([0.8, 0.8, 0.82]), "beds"),
+                    Input::color([0.66, 0.63, 0.58]),
+                    m(Mul, "shells", 0.8),
+                ),
+                // The tone drifts a tenth either way, so neighbouring quoins
+                // and voussoirs differ.
+                remap("drift", 0.88, 1.1),
+            ),
+        )
+        .node(
+            "stone_face",
+            m(
+                Mul,
+                m(Mul, "stone.base_color", color.map(|c| 1.0 / c)),
+                m(Mul, remap("cloud", 0.84, 1.1), "figure"),
+            ),
+        )
+        .node(
+            "surface",
+            m(
+                Add,
+                m(Add, 0.6, m(Mul, m(Sub, "stone.height", 0.5), 1.2)),
+                m(
+                    Sub,
+                    m(Sub, m(Mul, "undulation", 0.1), 0.05),
+                    m(Mul, "beds", 0.012),
+                ),
+            ),
+        )
+        .node(
+            "stone_roughness",
+            m(Sub, "stone.roughness", m(Mul, "shells", 0.06)),
+        )
+        .node(
+            "height",
+            m(
+                Add,
+                "surface",
+                m(
+                    Sub,
+                    m(Mul, "overlap", m(Mul, p("tooling"), 0.01)),
+                    m(
+                        Add,
+                        m(Mul, "groove", 0.06),
+                        m(Add, m(Mul, "joint", 0.3), m(Mul, "arris", 0.06)),
+                    ),
+                ),
+            ),
+        )
+        .node(
+            "color",
+            m(
+                Mul,
+                m(
+                    Mul,
+                    m(Mul, "stone_face", p("color")),
+                    m(
+                        Mul,
+                        Invert::new(m(Mul, "groove", 0.12)),
+                        Mix::new(1.0, Input::color([0.78, 0.76, 0.74]), m(Mul, "grime", 0.5)),
+                    ),
+                ),
+                m(
+                    Mul,
+                    "stone_tone",
+                    Mix::new(1.0, Input::color([0.62, 0.6, 0.57]), "joint"),
+                ),
+            ),
+        )
+        .node(
+            "roughness",
+            Clamp::new(m(
+                Add,
+                "stone_roughness",
+                m(
+                    Add,
+                    m(Add, m(Mul, "groove", 0.06), m(Mul, "grime", 0.05)),
+                    m(Mul, "joint", 0.08),
+                ),
+            )),
+        );
+    finish(
+        g,
+        PbrOutput::new()
+            .base_color("color")
+            .roughness("roughness")
+            .metallic(0.0)
+            .extra("tooling", "groove")
+            .extra("perpends", "joint"),
+        1.0,
+        0.01,
+    )
+}

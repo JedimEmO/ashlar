@@ -12,7 +12,7 @@
 //!    Charlie-sheen tapestries.
 //! 2. **Lofted Clinker Boat Hull on Trestles**:
 //!    7-station `Geometry::loft` (`LoftStation::at_z`) hollowed into an open
-//!    strake hull with `Spine3D::cubic_bezier` stem/sternposts in clearcoat
+//!    strake hull with `Spine3D::cubic_bezier` stem/sternposts in oiled
 //!    `showcase:hull-oak`.
 //! 3. **Turned Craquelure-Glazed Ceramic Amphorae**:
 //!    `Geometry::revolve` classical vessels (`UvMode::Intrinsic`) with swept

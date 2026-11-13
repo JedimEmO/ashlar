@@ -276,6 +276,14 @@ pub fn building() -> Result<Building, ValidationError> {
 
     let stone =
         Binding::new("library:ashlar-blocks").param("color", ParamValue::Color([0.30, 0.27, 0.21]));
+    // The dressings are the plinth's stone, worked: tooled faces with no
+    // joints of their own, since every joint in a quoin or a moulding is
+    // geometry.
+    let dressing =
+        Binding::new("library:dressed-stone").param("color", ParamValue::Color([0.31, 0.27, 0.20]));
+    // The string course, cornice and entablature are long runs of stones,
+    // so the same stone draws the joints between them.
+    let dressing_course = dressing.clone().param("perpends", ParamValue::Float(1.0));
     // Paint on joinery: little worn, so the film's chips do not flash bare
     // metal in the sun.
     let joinery = Binding::new("library:painted-metal")
@@ -309,12 +317,14 @@ pub fn building() -> Result<Building, ValidationError> {
         .material("trim", "showcase:dark-metal")
         .material("metal", "showcase:dark-metal")
         .material("glass", "showcase:cottage-glass")
-        .material("roof", "library:clay-roof-tiles")
+        .material("roof", "library:pantiles")
         .material("eaves", "showcase:dark-oak")
         .storey(ground)
         .storey(upper)
         .into_builder()?
         .binding("stone", stone)
+        .binding("dressing", dressing)
+        .binding("dressing_course", dressing_course)
         .binding("joinery", joinery)
         .binding("shutter", shutter)
         .binding("door", door)
@@ -420,10 +430,25 @@ fn hull(points: impl IntoIterator<Item = DVec3>) -> Geometry {
     Geometry::hull(points.into_iter().map(|p| p.to_array()))
 }
 
-/// A stone element with box UVs, so the ashlar's courses run level and
-/// metre-true across every face.
-fn stone(id: &str, geometry: Geometry) -> Element {
-    Element::new(id, geometry, "stone").uv(UvMode::Box)
+/// A dressed stone element with box UVs, so the tooling is metre-true on
+/// every face.
+fn dressed(id: &str, geometry: Geometry) -> Element {
+    Element::new(id, geometry, "dressing").uv(UvMode::Box)
+}
+
+/// A long run of dressed stone swept along the wall from `profile`: mapped
+/// along the run, U in metres and V once round the profile scaled to metres,
+/// so the course binding's perpends fall across it as the joints between its
+/// stones.
+fn course(id: &str, geometry: Geometry, profile: &[[f64; 2]]) -> Element {
+    let perimeter: f64 = profile
+        .iter()
+        .zip(profile.iter().cycle().skip(1))
+        .map(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1]))
+        .sum();
+    Element::new(id, geometry, "dressing_course")
+        .uv(UvMode::Intrinsic)
+        .uv_transform(UvTransform::default().scaled([1.0, perimeter]))
 }
 
 /// `geometry` clipped to the box from `low` to `high`, which must contain it.
@@ -495,7 +520,7 @@ fn quoins(bottom: f64, top: f64, courses: u32) -> Vec<Element> {
             let column = pair
                 .arrayed(courses / 2, Pose::at([0.0, 2.0 * course, 0.0]))
                 .placed(Pose::at([0.0, bottom, 0.0]));
-            stone(&format!("quoins_{name}"), column)
+            dressed(&format!("quoins_{name}"), column)
         })
         .collect()
 }
@@ -530,8 +555,10 @@ fn ground_dressings() -> Result<Part, ValidationError> {
             [back[0], 0.0, Z1],
         ],
     );
-    let mut part =
-        Part::builder("villa:dressings-ground").element(stone("plinth", east_run.union(west_run)));
+    let mut part = Part::builder("villa:dressings-ground").element(
+        // The plinth is coursed: the ashlar's own joints are its courses.
+        Element::new("plinth", east_run.union(west_run), "stone").uv(UvMode::Box),
+    );
     for element in quoins(PLINTH_TOP, STRING_BOTTOM, 8) {
         part = part.element(element);
     }
@@ -558,12 +585,13 @@ fn upper_dressings() -> Result<Part, ValidationError> {
         [0.075, STRING_HEIGHT],
         [-0.05, STRING_HEIGHT],
     ];
-    let course = Geometry::sweep_closed(string_profile, perimeter(STRING_BOTTOM));
+    let string_course = Geometry::sweep_closed(string_profile, perimeter(STRING_BOTTOM));
     let mut part = Part::builder("villa:dressings-upper")
-        .element(stone("string_course", course))
-        .element(stone(
+        .element(course("string_course", string_course, &string_profile))
+        .element(course(
             "cornice",
             Geometry::sweep_closed(cornice_profile(), perimeter(WALL_TOP)),
+            &cornice_profile(),
         ));
     for element in quoins(STRING_BOTTOM + STRING_HEIGHT, CORNICE_BOTTOM, 8) {
         part = part.element(element);
@@ -762,9 +790,9 @@ fn window_stone(part: PartBuilder, height: f64) -> PartBuilder {
             [sill_length * 0.5, 0.0, 0.0],
         ],
     );
-    part.element(stone("surround", architrave(w, height, 0.01)))
-        .element(stone("hood", hood(w, height + ARCHITRAVE)))
-        .element(stone("sill", sill))
+    part.element(dressed("surround", architrave(w, height, 0.01)))
+        .element(dressed("hood", hood(w, height + ARCHITRAVE)))
+        .element(dressed("sill", sill))
 }
 
 /// One louvred shutter leaf from `x0` to `x1` and `y0` to `y1`, 35 mm thick
@@ -919,7 +947,10 @@ fn front_door_part() -> Result<Part, ValidationError> {
     let [w, h] = FRONT_DOOR;
     let (frame, leaves) = door_joinery(w, h);
     Part::builder("villa:front-door")
-        .element(stone("architrave", architrave(w, h, DOOR_ARCHITRAVE_FOOT)))
+        .element(dressed(
+            "architrave",
+            architrave(w, h, DOOR_ARCHITRAVE_FOOT),
+        ))
         .element(door_frame(frame))
         .element(door_leaves(leaves))
         .build()
@@ -928,7 +959,7 @@ fn front_door_part() -> Result<Part, ValidationError> {
 /// A stone step or platform with paving on its tread, its own box collider
 /// so each step is stood on at its own height.
 fn stone_step(id: &str, geometry: Geometry) -> Element {
-    Element::new(id, geometry, "stone")
+    Element::new(id, geometry, "dressing")
         .face_slots(FaceSlots::new().top("stone_floor"))
         .uv(UvMode::Box)
         .collision(Collision::Bounds)
@@ -973,11 +1004,14 @@ fn garden_door_part() -> Result<Part, ValidationError> {
     };
     let (frame, leaves) = door_joinery(w, h);
     Part::builder("villa:garden-door")
-        .element(stone("architrave", architrave(w, h, DOOR_ARCHITRAVE_FOOT)))
+        .element(dressed(
+            "architrave",
+            architrave(w, h, DOOR_ARCHITRAVE_FOOT),
+        ))
         .element(door_frame(frame))
         .element(door_leaves(leaves))
-        .element(stone("hood", hood(w + 0.24, hood_y)))
-        .element(stone("consoles", consoles))
+        .element(dressed("hood", hood(w + 0.24, hood_y)))
+        .element(dressed("consoles", consoles))
         .element(stone_step("step_upper", step(0.0, -0.32, 0.0, 0.80, -0.25)))
         .element(stone_step(
             "step_lower",
@@ -1032,16 +1066,16 @@ fn column_part() -> Result<Part, ValidationError> {
     // portico roof that survives that level stands on it: every piece is
     // kept far, with its segments still coarsened.
     Part::builder("villa:column")
-        .element(stone("plinth", plinth).far())
+        .element(dressed("plinth", plinth).far())
         .element(
-            Element::new("shaft", shaft, "stone")
+            Element::new("shaft", shaft, "dressing")
                 .uv(UvMode::Cylindrical {
                     axis: ashlar::Axis::Y,
                 })
                 .collision(Collision::Bounds)
                 .far(),
         )
-        .element(stone("abacus", abacus).far())
+        .element(dressed("abacus", abacus).far())
         .build()
 }
 
@@ -1195,11 +1229,11 @@ fn portico_part() -> Result<Part, ValidationError> {
     Part::builder("villa:portico")
         .element(stone_step("platform", platform))
         .element(stone_step("step", step))
-        .element(stone("pilasters", pilasters))
-        .element(stone("entablature", entablature))
+        .element(dressed("pilasters", pilasters))
+        .element(course("entablature", entablature, &entablature_profile))
         .element(Element::new("ceiling", ceiling, "facade").uv(UvMode::Box))
         .element(Element::new("tympanum", tympanum, "facade").uv(UvMode::Box))
-        .element(stone("raking_cornice", raking))
+        .element(course("raking_cornice", raking, &raking_profile))
         .element(
             Element::new("roof_west", slab(ex0), "eaves")
                 .face_slots(roof_faces())
@@ -1210,13 +1244,25 @@ fn portico_part() -> Result<Part, ValidationError> {
                 .face_slots(roof_faces())
                 .uv_transform(UvTransform::default().rotated(-90.0)),
         )
-        .element(Element::new("ridge", ridge, "roof").uv(UvMode::Box))
+        .element(ridge_element("ridge", ridge))
         .build()
 }
 
 // ---------------------------------------------------------------------------
 // Roof
 // ---------------------------------------------------------------------------
+
+/// Ridge or hip tiles as an element on the roof's pantiles, mapped round
+/// each tile: U is metres round its axis and V once along its length (see
+/// [`ridge_tiles`]). The scale lays one course of a single tile's roll over
+/// the 0.31 m of a tile's upper half and its 0.40 m length, so each reads as
+/// one curved clay tile with a lip at its foot rather than the slope's
+/// courses and side laps wrapped round it.
+fn ridge_element(id: &str, tiles: Geometry) -> Element {
+    Element::new(id, tiles, "roof")
+        .uv(UvMode::Intrinsic)
+        .uv_transform(UvTransform::default().scaled([0.4, 0.73]))
+}
 
 /// Half-round ridge or hip tiles (coppi) from `from` to `to`: tapered 0.40 m
 /// tiles laid at 0.36 m, each lapping the next, their axis on the line.
@@ -1340,7 +1386,7 @@ fn roof_part() -> Result<Part, ValidationError> {
         );
     }
     let (gutter, downpipes) = rainwater(eave_top, [xa, xb, za, zb]);
-    part.element(Element::new("ridge_and_hips", hips, "roof").uv(UvMode::Box))
+    part.element(ridge_element("ridge_and_hips", hips))
         .element(Element::new("gutter", gutter, "gutter").uv(UvMode::Box))
         .element(Element::new("downpipes", downpipes, "gutter").uv(UvMode::Box))
         .build()
@@ -1451,7 +1497,7 @@ fn chimney_part() -> Result<Part, ValidationError> {
     // far, though it is narrower than the coarsest level's 1.5 m.
     Part::builder("villa:chimney")
         .element(Element::new("stack", shaft, "facade").uv(UvMode::Box).far())
-        .element(stone("stonework", fuse(vec![band, corbel, fuse(piers), cap_slab])).far())
+        .element(dressed("stonework", fuse(vec![band, corbel, fuse(piers), cap_slab])).far())
         .element(Element::new("cap", tiles, "roof").uv(UvMode::Box).far())
         .build()
 }

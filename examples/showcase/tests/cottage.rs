@@ -239,3 +239,173 @@ fn the_dressing_fights_nothing_for_depth() {
         fights.len()
     );
 }
+
+/// The gradient of U across a triangle: the direction it grows fastest, in
+/// metres of U per metre. `None` for a degenerate triangle.
+fn u_gradient(points: [DVec3; 3], us: [f64; 3]) -> Option<DVec3> {
+    let (e1, e2) = (points[1] - points[0], points[2] - points[0]);
+    let (d1, d2) = (us[1] - us[0], us[2] - us[0]);
+    let (g11, g12, g22) = (e1.dot(e1), e1.dot(e2), e2.dot(e2));
+    let det = g11 * g22 - g12 * g12;
+    if det.abs() < 1e-14 {
+        return None;
+    }
+    Some(e1 * ((d1 * g22 - d2 * g12) / det) + e2 * ((d2 * g11 - d1 * g12) / det))
+}
+
+/// The world axis a unit normal lies along, if it is within a degree of one.
+fn axis_of(normal: DVec3) -> Option<usize> {
+    let a = normal.abs();
+    let i = a.max_position();
+    (a[i] > 1f64.to_radians().cos()).then_some(i)
+}
+
+const STRAIGHT_OAK: [&str; 11] = [
+    "oak_posts",
+    "oak_studs",
+    "oak_rails",
+    "oak_beams",
+    "post_left",
+    "post_right",
+    "plates",
+    "king_post",
+    "casement_frames",
+    "rafter_feet",
+    "bargeboards",
+];
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one walk over the frame's triangles, straight members and braces"
+)]
+fn the_oak_grain_runs_along_every_member() {
+    // Every straight oak member is swept along its axis and mapped
+    // intrinsically, so on each long face U grows along the member at a metre
+    // a metre, whichever way the member stands. A face is told by its normal
+    // lying on a world axis, and the member's axis by the face triangle's
+    // long extent; cut ends and short pieces are skipped by size, and a
+    // triangle across a mitre by its U running diagonally.
+    let cottage = building(Scene::TimberCottage).expect("the cottage builds");
+    let meshed = mesh_building(&cottage, &ManifoldMesher::default()).expect("the cottage meshes");
+    let tolerance = 5f64.to_radians().cos();
+    let mut checked: BTreeMap<String, usize> = BTreeMap::new();
+    // U less the height along each post, so each post's grain origin, and
+    // which post it was found on.
+    let mut origins: Vec<(f64, String, DVec3)> = Vec::new();
+    for (part, elements) in &meshed.parts {
+        for element in elements {
+            let straight = STRAIGHT_OAK.contains(&element.id.as_str());
+            let brace = element.id.starts_with("oak_braces");
+            if !straight && !brace {
+                continue;
+            }
+            let mesh = &element.mesh;
+            for corners in mesh.corners() {
+                let p = corners.map(|i| mesh.positions[i]);
+                let u = corners.map(|i| mesh.uvs[i][0]);
+                let Some(normal) = (p[1] - p[0]).cross(p[2] - p[0]).try_normalize() else {
+                    continue;
+                };
+                let Some(axis) = axis_of(normal) else {
+                    continue;
+                };
+                let [a, b] = [(axis + 1) % 3, (axis + 2) % 3];
+                let extent = |k: usize| {
+                    let values = p.map(|q| q[k]);
+                    values.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+                        - values.iter().copied().fold(f64::INFINITY, f64::min)
+                };
+                let (ea, eb) = (extent(a), extent(b));
+                let Some(gradient) = u_gradient(p, u) else {
+                    continue;
+                };
+                let label = format!("{part}/{}", element.id);
+                if straight {
+                    let (long, short) = if ea > eb { (a, eb) } else { (b, ea) };
+                    if ea.max(eb) < 0.3 || ea.max(eb) < short * 2.0 {
+                        continue;
+                    }
+                    let along = gradient.normalize()[long].abs();
+                    // A closed sweep's top face turns a corner on a mitre,
+                    // and a triangle across the mitre takes U from both runs.
+                    if (0.5..0.87).contains(&along) {
+                        continue;
+                    }
+                    assert!(
+                        along > tolerance,
+                        "{label}: U runs {gradient:?} on a face along axis {long} at {:?}",
+                        p[0]
+                    );
+                    if long == 1 && element.id.contains("post") {
+                        let origin = u[0] - p[0].y * gradient.y.signum();
+                        origins.push((origin, part.clone(), (p[0] + p[1] + p[2]) / 3.0));
+                    }
+                } else {
+                    // A brace's face: wide in both directions of its plane.
+                    if ea < 0.1 || eb < 0.1 {
+                        continue;
+                    }
+                    let rise = gradient.normalize().y.abs().asin().to_degrees();
+                    assert!(
+                        (15.0..75.0).contains(&rise),
+                        "{label}: U rises {rise} degrees across a brace at {:?}",
+                        p[0]
+                    );
+                }
+                // Within 2 %: a mitred sweep's U is the spine's arc length,
+                // so a face standing off the spine is a few centimetres
+                // longer than the U it carries.
+                assert!(
+                    (gradient.length() - 1.0).abs() < 0.02,
+                    "{label}: U grows {} a metre at {p:?}",
+                    gradient.length()
+                );
+                *checked.entry(label).or_default() += 1;
+            }
+        }
+    }
+    println!("triangles checked: {checked:#?}");
+    for element in [
+        "cottage:framing-0/oak_posts",
+        "cottage:framing-0/oak_studs",
+        "cottage:framing-0/oak_rails",
+        "cottage:framing-0/oak_beams",
+        "cottage:framing-1/oak_braces_up",
+        "cottage:framing-1/oak_braces_down",
+        "cottage:framing-2/oak_braces_up",
+        "cottage:framing-2/oak_posts",
+        "cottage:porch/post_left",
+        "cottage:porch/plates",
+        "cottage:windows-0/casement_frames",
+        "cottage:roof-slope/rafter_feet",
+        "cottage:roof-slope/bargeboards",
+    ] {
+        assert!(
+            checked.get(element).is_some_and(|count| *count >= 4),
+            "{element} was not checked: {checked:?}"
+        );
+    }
+    // Each post is cut from its own stretch of the timber: no two share where
+    // their grain starts.
+    let mut by_origin: BTreeMap<i64, Vec<(String, DVec3)>> = BTreeMap::new();
+    for (origin, part, at) in origins {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "millimetres of a few metres"
+        )]
+        let key = (origin * 1000.0).round() as i64;
+        by_origin.entry(key).or_default().push((part, at));
+    }
+    assert!(by_origin.len() > 8, "{by_origin:?}");
+    for (origin, faces) in &by_origin {
+        let (part, at) = &faces[0];
+        for (other_part, other) in faces {
+            let apart = (other.x - at.x).hypot(other.z - at.z);
+            assert!(
+                other_part == part && apart < 0.35,
+                "{part} at {at:?} and {other_part} at {other:?} share a grain origin at {origin} mm"
+            );
+        }
+    }
+}

@@ -11,7 +11,7 @@ use crate::{
     Channel, Input, MaterialGraph, MathOp, Param, ParamValue, PbrOutput, SurfaceOutput,
     nodes::{
         Clamp, Decompose, GraphInput, Invert, Levels, Math, Mix, Noise, OcclusionFromHeight,
-        Scratches, Subgraph, Uv,
+        Scratches, Subgraph, Uv, Voronoi, VoronoiOutput,
     },
 };
 
@@ -1048,6 +1048,373 @@ pub fn painted_boards() -> MaterialGraph {
                 .occlusion("ao")
                 .normal_strength(0.02 / 1.3)
                 .extra("loss", "loss"),
+        )
+        .into_graph()
+}
+
+/// The share of the beam oak's knot cells, a quarter by an eighth of a metre
+/// each, that hold a knot: about one knot to every third of a square metre.
+/// A constant rather than a parameter, because the knots bend the grain, and a
+/// live knot count would put the whole figure in the fragment.
+const KNOT_ODDS: f32 = 0.1;
+
+/// Hewn and sawn green oak for a frame's posts, rails, braces and rafters:
+/// one timber the length of the member, with no board joints.
+///
+/// Laid with the grain along `U`, over a repeat 4 m along the member and
+/// 0.5 m across it, for UVs that run along each member in metres: a member swept
+/// along its axis and mapped with `UvMode::Intrinsic`, with its V scaled by
+/// its section's perimeter so that it is metres too. Across the member the
+/// figure is straight-grained heartwood: late-wood lines 7.8 mm apart on
+/// average that drift, pinch and part along the length, fine fibre streaks,
+/// and the silver flecks of the medullary rays in patches where the face runs
+/// near the radius. Along it the hewing left shallow scallops a few
+/// centimetres apart. Drying checks, the long splits every green oak frame
+/// opens as it seasons, run with the grain for 0.3 to 0.6 m at a time and
+/// are 2 to 3 mm deep; `checks` sets how many, and zero leaves none. Small
+/// knots, ovals drawn out along the grain with a dark rim that the grain
+/// bends round, come about one to every third of a square metre.
+/// `silvering` greys the wood where it has weathered, in broad patches, and
+/// `color` is the seasoned heartwood.
+///
+/// The repeat is long along the grain so that a beam's knots do not come
+/// round again within a member, and narrow across it so that a 256 bake
+/// still gives each late-wood line four texels: the figure across the grain
+/// is what a frame seen from a few metres shows, and along it the lines run
+/// unbroken.
+///
+/// Height is in a 10 mm range. The normal strength is the relief across the
+/// grain over the 0.5 m repeat; along it the repeat is eight times as long,
+/// so slopes along the member are drawn eight times as steep, and the
+/// scallops, the only relief that runs along it, are drawn shallower to
+/// match.
+///
+/// Extras: `checks` (the split mask) and `rays` (the fleck mask).
+#[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one graph, in field dependency order"
+)]
+pub fn beam_oak() -> MaterialGraph {
+    use MathOp::{Abs, Add, Fract, Mul, Pow, Sin, Step, Sub};
+    let g = MaterialGraph::builder("library:beam-oak")
+        .param(Param::color("color", [0.13, 0.08, 0.045]))
+        .param(Param::float("silvering", 0.15).range(0.0, 1.0))
+        .param(Param::float("checks", 0.6).range(0.0, 1.0))
+        .node("u", Decompose::new(Uv::new(), Channel::R))
+        .node("v", Decompose::new(Uv::new(), Channel::G))
+        // Knots: ovals twice as long as wide, at `KNOT_ODDS` a cell.
+        .node(
+            "knot_cells",
+            Voronoi::new().periods(16, 4).seed(823).jitter(0.8),
+        )
+        .node(
+            "knot_id",
+            Voronoi::new()
+                .periods(16, 4)
+                .seed(823)
+                .jitter(0.8)
+                .output(VoronoiOutput::Cell),
+        )
+        .node("knot_present", Math::new(Step, "knot_id", 1.0 - KNOT_ODDS))
+        .node(
+            "knot_core",
+            m(
+                Mul,
+                "knot_present",
+                Invert::new(ramp("knot_cells", 0.07, 0.16)),
+            ),
+        )
+        .node(
+            "knot_rim",
+            m(
+                Mul,
+                "knot_present",
+                m(
+                    Mul,
+                    ramp("knot_cells", 0.12, 0.17),
+                    Invert::new(ramp("knot_cells", 0.2, 0.3)),
+                ),
+            ),
+        )
+        // The grain bends round a knot over a few of its radii.
+        .node(
+            "knot_halo",
+            m(
+                Mul,
+                "knot_present",
+                Invert::new(ramp("knot_cells", 0.14, 0.45)),
+            ),
+        )
+        // Late-wood lines along U: 64 across the half metre, bent at the log's
+        // sweep, a mid-scale lean and a short wobble.
+        .node(
+            "sweep",
+            Noise::perlin()
+                .periods(4, 4)
+                .octaves(3)
+                .persistence(0.55)
+                .seed(801),
+        )
+        .node("lean", Noise::perlin().periods(16, 8).octaves(2).seed(803))
+        .node("pinch", Noise::perlin().periods(8, 16).octaves(2).seed(805))
+        .node(
+            "phase",
+            m(
+                Add,
+                m(Add, m(Mul, "v", 64.0), m(Mul, "knot_halo", 2.5)),
+                m(
+                    Add,
+                    m(Mul, m(Sub, "sweep", 0.5), 9.0),
+                    m(
+                        Add,
+                        m(Mul, m(Sub, "lean", 0.5), 2.5),
+                        m(Mul, m(Sub, "pinch", 0.5), 1.2),
+                    ),
+                ),
+            ),
+        )
+        .node("ring", Math::unary(Fract, "phase"))
+        .node(
+            "late_band",
+            m(
+                Mul,
+                Math::new(Pow, ramp("ring", 0.5, 0.84), 1.6),
+                Invert::new(ramp("ring", 0.86, 1.0)),
+            ),
+        )
+        .node("fade", Noise::perlin().periods(8, 8).octaves(2).seed(807))
+        .node("contrast", remap(ramp("fade", 0.25, 0.75), 0.35, 1.0))
+        .node("late", m(Mul, "late_band", "contrast"))
+        .node(
+            "fibre_noise",
+            Noise::perlin().periods(32, 128).octaves(1).seed(809),
+        )
+        .node("fibre", ramp("fibre_noise", 0.2, 0.8))
+        // Long tonal streaks with the grain, heartwood darker and lighter
+        // over a few centimetres across.
+        .node(
+            "streaks",
+            Noise::perlin().periods(4, 16).octaves(2).seed(827),
+        )
+        .node("mottle", Noise::perlin().periods(4, 2).octaves(3).seed(811))
+        // Medullary rays: short lenses along the grain, in patches.
+        .node(
+            "ray_cells",
+            Voronoi::new().periods(64, 64).seed(813).jitter(0.9),
+        )
+        .node(
+            "ray_id",
+            Voronoi::new()
+                .periods(64, 64)
+                .seed(813)
+                .jitter(0.9)
+                .output(VoronoiOutput::Cell),
+        )
+        .node(
+            "ray_zone",
+            Noise::perlin().periods(8, 4).octaves(2).seed(815),
+        )
+        .node(
+            "rays",
+            m(
+                Mul,
+                m(
+                    Mul,
+                    Invert::new(ramp("ray_cells", 0.08, 0.32)),
+                    Math::new(Step, 0.55, "ray_id"),
+                ),
+                ramp("ray_zone", 0.5, 0.7),
+            ),
+        )
+        // Hewing: shallow scallops across the face every 62 mm, about a
+        // millimetre deep, broken up. Their height is an eighth of that,
+        // because along `U` the normal is drawn eight times as steep (see the
+        // doc comment).
+        .node(
+            "hew_break",
+            Noise::perlin().periods(16, 2).octaves(2).seed(817),
+        )
+        .node(
+            "hewing",
+            m(
+                Mul,
+                m(
+                    Add,
+                    0.5,
+                    m(
+                        Mul,
+                        Math::unary(
+                            Sin,
+                            m(
+                                Add,
+                                m(Mul, "u", 64.0),
+                                m(Mul, m(Sub, "hew_break", 0.5), 1.5),
+                            ),
+                        ),
+                        0.5,
+                    ),
+                ),
+                ramp("hew_break", 0.35, 0.75),
+            ),
+        )
+        // Drying checks: one line every 125 mm across, wandering, open for
+        // a few tenths of a metre where the gate is high.
+        .node(
+            "check_wander",
+            Noise::perlin().periods(8, 4).octaves(2).seed(819),
+        )
+        .node(
+            "check_line",
+            Math::unary(
+                Abs,
+                m(
+                    Sub,
+                    Math::unary(
+                        Fract,
+                        m(
+                            Add,
+                            m(Mul, "v", 4.0),
+                            m(Mul, m(Sub, "check_wander", 0.5), 0.6),
+                        ),
+                    ),
+                    0.5,
+                ),
+            ),
+        )
+        .node(
+            "check_gate",
+            Noise::perlin().periods(16, 4).octaves(2).seed(821),
+        )
+        .node(
+            "check_open",
+            ramp(m(Add, "check_gate", m(Mul, p("checks"), 0.25)), 0.72, 0.8),
+        )
+        // None at all when `checks` is zero.
+        .node(
+            "check_mask",
+            m(
+                Mul,
+                Clamp::new(m(
+                    MathOp::Div,
+                    m(Sub, m(Mul, "check_open", 0.008), "check_line"),
+                    0.003,
+                )),
+                Clamp::new(m(Mul, p("checks"), 5.0)),
+            ),
+        )
+        // The figure as a multiplier on `color`, so a live colour costs one
+        // sampled plane rather than every field the figure is drawn from.
+        .node(
+            "grain",
+            m(
+                Mul,
+                Mix::new(1.0, Input::color([0.4, 0.34, 0.28]), "late"),
+                m(
+                    Mul,
+                    m(
+                        Mul,
+                        remap("mottle", 0.82, 1.12),
+                        remap("streaks", 0.78, 1.16),
+                    ),
+                    remap("fibre", 0.88, 1.08),
+                ),
+            ),
+        )
+        .node(
+            "rayed",
+            Mix::new(
+                "grain",
+                Input::color([1.45, 1.4, 1.35]),
+                m(Mul, "rays", 0.55),
+            ),
+        )
+        .node(
+            "figure",
+            Mix::new(
+                Mix::new("rayed", 0.32, m(Mul, "knot_rim", 0.65)),
+                Input::color([0.56, 0.42, 0.32]),
+                m(Mul, "knot_core", 0.75),
+            ),
+        )
+        .node("knotted", m(Mul, p("color"), "figure"))
+        .node(
+            "weather",
+            Noise::perlin().periods(4, 2).octaves(3).seed(825),
+        )
+        .node(
+            "silver",
+            Clamp::new(m(
+                Mul,
+                p("silvering"),
+                remap(ramp("weather", 0.4, 0.75), 0.4, 1.8),
+            )),
+        )
+        .node(
+            "weathered",
+            Mix::new(
+                "knotted",
+                m(
+                    Mul,
+                    Input::color([0.25, 0.235, 0.21]),
+                    m(Mul, remap("fibre", 0.85, 1.1), remap("late", 1.04, 0.82)),
+                ),
+                "silver",
+            ),
+        )
+        .node(
+            "color",
+            Mix::new(
+                "weathered",
+                Input::color([0.012, 0.009, 0.007]),
+                "check_mask",
+            ),
+        )
+        .node(
+            "face",
+            m(
+                Sub,
+                m(
+                    Add,
+                    m(Add, 0.62, m(Mul, "late", 0.03)),
+                    m(
+                        Add,
+                        m(Mul, "fibre", 0.012),
+                        m(Mul, m(Sub, "hewing", 0.5), 0.0125),
+                    ),
+                ),
+                m(Mul, "knot_rim", 0.02),
+            ),
+        )
+        .node("height", m(Sub, "face", m(Mul, "check_mask", 0.3)))
+        .node(
+            "roughness",
+            Clamp::new(m(
+                Add,
+                m(
+                    Add,
+                    m(Sub, 0.74, m(Mul, "late", 0.05)),
+                    m(Sub, m(Mul, "fibre", 0.06), m(Mul, "rays", 0.12)),
+                ),
+                m(Add, m(Mul, "check_mask", 0.2), m(Mul, "silver", 0.08)),
+            )),
+        )
+        .node("physical_height", m(Mul, "height", 0.02))
+        .node(
+            "ao",
+            OcclusionFromHeight::new("physical_height").radius(0.016),
+        );
+    g.tile_metres([4.0, 0.5])
+        .output(
+            PbrOutput::new()
+                .base_color("color")
+                .roughness("roughness")
+                .metallic(0.0)
+                .height("height")
+                .occlusion("ao")
+                .normal_strength(0.02)
+                .extra("checks", "check_mask")
+                .extra("rays", "rays"),
         )
         .into_graph()
 }
