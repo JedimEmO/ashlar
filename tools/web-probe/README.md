@@ -1,0 +1,141 @@
+# web-probe
+
+Measurement for the web demo and the showcase scenes:
+a headless Chrome probe for the browser build,
+and native binaries that count what a scene draws, time its frames and time its material bakes.
+It is a tool for planning performance work, not part of anything a game ships.
+
+Every number it writes lands under `target/web-probe/`, never in the repository.
+
+## Before you start
+
+The probe needs Node 20 or later, `/usr/bin/google-chrome`,
+`trunk`, `wasm-opt` and `rsync` on the path, and `npm install` run once in this directory.
+On this machine every build is bounded from outside,
+because the CPU faults under full load:
+
+```sh
+cd tools/web-probe && npm install && cd ../..
+CARGO_BUILD_JOBS=6 BINARYEN_CORES=6 taskset -c 0-5 tools/web-probe/build.sh names
+```
+
+`build.sh <name>` builds the demo into `target/web-probe/www/<name>`.
+The first build also runs the demo's content step into `target/web-probe/assets`,
+timed, and every build links that as its `assets`.
+`content.txt` beside it holds the step's time and bytes,
+and `sizes.txt` in each build holds the module's raw and gzipped sizes.
+
+| Option | What it does |
+| --- | --- |
+| *(none)* | wasm-opt at `-Oz` with the name section kept, so a CPU profile names Rust functions |
+| `--stock` | exactly the site's build, names stripped: the one to measure download size with |
+| `--webgpu` | adds `bevy/webgpu`, which replaces WebGL2 with WebGPU in that build |
+| `--patch FILE` | builds from a copy of the tree under `target/web-probe/tree/<name>` with `FILE` applied |
+| `--content` | runs the content step again |
+
+`patches/webgl2-texture-levels.patch` is the one patch here.
+The surface shader calls `textureNumLevels`, which WebGL2's GLSL cannot express,
+so on the tree as it stands every scene's first anti-tiled material fails to compile in a browser
+and Bevy quits.
+The patch reads a constant sixteen levels instead, which samples the same last mip
+with the same number of fetches, so a build with it measures what the shader would cost once fixed.
+It goes the day the shader stops asking for the level count.
+
+## Measuring a page
+
+`probe.mjs` serves a build on a free local port, opens it in headless Chrome,
+waits for the scene to load, records frames for a fixed window and takes a screenshot.
+One JSON file and one PNG per run go to `target/web-probe/results/`.
+
+```sh
+node tools/web-probe/probe.mjs --build fixed --scene metropolis --uncapped
+node tools/web-probe/probe.mjs --build fixed --scene stone-keep --uncapped --profile
+node tools/web-probe/probe.mjs --build fixed --scene city-alley --phone --uncapped
+```
+
+A page counts as loaded when the app has started, has drawn,
+and the network has been quiet for `--quiet` milliseconds (two seconds by default).
+After that the probe waits `--settle` seconds and records `--window` seconds.
+`load.loaded` is the later of the network going quiet and the end of the last frame over 50 ms,
+because a frame that long after the downloads is still decoding maps or compiling pipelines.
+
+The frame numbers come from wrapping `requestAnimationFrame`, which is where winit runs Bevy's frame in a browser.
+`intervalMs` is the time between frames, which is what a visitor sees.
+`callbackMs` is the time spent inside the frame's callback,
+the main thread's share: the ECS, visibility, extraction, batching and the GL calls.
+Without `--uncapped` the interval sits on the display's refresh and says little.
+
+| Option | What it does |
+| --- | --- |
+| `--build` | the directory under `target/web-probe/www` to serve |
+| `--scene`, `--material`, `--query` | what the page opens on; the query takes the demo's own keys (`night`, `walk`, `lod`, `quality`, `storey`, `interior`) |
+| `--angle gl` | the default; ANGLE on OpenGL, which renders on the real GPU |
+| `--uncapped` | no vsync and no frame-rate limit |
+| `--phone` | 412 by 915 CSS pixels at a pixel ratio of 2.625, touch, a mobile user agent |
+| `--dpr`, `--size` | the pixel ratio and the viewport, alone or with `--phone` |
+| `--profile` | a V8 CPU profile over the window, summarised as self and inclusive time per function |
+| `--draws` | counts draw calls per frame; it wraps the GL entry points, which costs little but is not nothing |
+| `--gpu-timer` | times each frame's GL work with `EXT_disjoint_timer_query_webgl2` |
+| `--webgpu` | turns on WebGPU in Chrome, for a `--webgpu` build |
+
+`baseline.sh <build>` runs the whole browser matrix of the baseline,
+and `node summarise.mjs <results-dir>` turns a results directory into Markdown tables,
+including each profile's share of the frame by part (extraction, culling, batching, the GL submit).
+
+## What headless Chrome gets wrong
+
+Some artefacts look like demo bugs and are not.
+
+- **ANGLE on Vulkan loses the context.**
+  Headless Chrome on Vulkan loses every WebGL context about 1.6 seconds in, even on a trivial page.
+  `--angle gl` is the default for that reason.
+- **Phone emulation draws at a pixel ratio of one.**
+  The canvas is 412 by 915 however high the ratio, and egui looks three times too large.
+  A phone's real fill cost cannot be measured here,
+  and neither can its GPU, its thermal limit or its slower thread.
+  What phone emulation does measure is the handheld tier's work on this machine's CPU and GPU:
+  `(pointer: coarse)` matches, so the demo picks the handheld tier itself.
+- **No WebGPU adapter.**
+  `navigator.gpu` exists in headless Chrome, but `requestAdapter` finds no adapter
+  with ANGLE on OpenGL or on Vulkan, and Bevy panics with "Unable to find a GPU".
+  A `--webgpu` build cannot be measured headless on this machine.
+
+## Native numbers
+
+Three binaries count and time the same scenes without a browser.
+`native.sh` runs the first two over the baseline's scenes.
+
+```sh
+CARGO_BUILD_JOBS=6 taskset -c 0-5 cargo build --release -p ashlar-web-probe
+taskset -c 0-5 target/release/scene-stats target/web-probe/native
+taskset -c 0-5 target/release/scene-frames --scene metropolis --night
+__GL_SHADER_DISK_CACHE=0 taskset -c 0-5 target/release/bake-cost 512
+```
+
+`scene-stats` cooks each scene the way its content step does
+and reads the cooked file back: per level of detail, the pieces, the interior pieces,
+the distinct meshes, the merged groups, the triangles once per mesh and once per placed piece,
+and the materials, with how many of them switch on the surface extension, the stochastic lattice, parallax and terrain splatting.
+Texture bytes are read from the web build's KTX2 headers where the material was exported for the web,
+and estimated from its bake resolution where it was not; a column says which.
+With no scene named it does the web demo's twelve, the villa and the four world scenes and `metropolis-large`.
+
+`scene-frames` runs the web demo's own app natively and headless,
+at 1280 by 800 with no window and no UI,
+and starts timing once the demo's own screenshot capture says everything has loaded.
+It appends one JSON line per run to `target/web-probe/native/frames.jsonl`:
+the frame time, the entities and pieces spawned and streamed out, what this view draws by level,
+the distinct meshes and materials it draws, the texture memory,
+and Bevy's per-pass render diagnostics, which include the GPU's own triangle count for each pass.
+It only knows the web demo's twelve scenes, because those are the ones with a cooked file and exported maps.
+Natively the demo draws with the full rig (three cascades, SSAO, FXAA, a fill light),
+so its numbers are not the browser's.
+
+The `trace` feature adds `bevy/trace_chrome`, which writes a Chrome trace of every system to the working directory;
+`python3 -I trace-split.py <trace.json>` turns it into milliseconds per frame by schedule and by system.
+It recompiles Bevy and costs about a tenth of the frame, so it is off by default.
+
+`bake-cost` bakes a handful of library graphs on the CPU and on the GPU,
+and compiles the GPU's kernels on their own with each arithmetic,
+so a GPU bake's time splits into compiling and running.
+Set `__GL_SHADER_DISK_CACHE=0` on NVIDIA, or the driver's own cache hides the compile.

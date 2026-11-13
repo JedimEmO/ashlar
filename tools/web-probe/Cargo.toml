@@ -1,0 +1,44 @@
+[package]
+name = "ashlar-web-probe"
+description = "Performance measurement for the web demo and the showcase scenes: native scene statistics and frame times beside the browser probe."
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[features]
+default = []
+# Bevy's tracing spans written as a Chrome trace, for a frame split by system.
+# Off by default: it changes how Bevy is compiled for every member built with it.
+trace = ["bevy/trace_chrome"]
+
+[dependencies]
+ashlar.workspace = true
+# `gpu-bake` for `bake-cost`, which times a bake on the device.
+ashlar-bevy = { workspace = true, features = ["gpu-bake"] }
+ashlar-content.workspace = true
+ashlar-material.workspace = true
+ashlar-manifold.workspace = true
+ashlar-showcase.workspace = true
+ashlar-web = { path = "../../examples/web" }
+anyhow.workspace = true
+ron.workspace = true
+# The web demo's own feature set; `scene-frames` runs the demo's app.
+bevy.workspace = true
+
+[[bin]]
+name = "scene-stats"
+path = "src/bin/scene-stats.rs"
+
+[[bin]]
+name = "scene-frames"
+path = "src/bin/scene-frames.rs"
+
+[[bin]]
+name = "bake-cost"
+path = "src/bin/bake-cost.rs"
+
+[lints]
+workspace = true

@@ -1,0 +1,9 @@
+{
+  "name": "ashlar-web-probe",
+  "private": true,
+  "description": "Measures the ashlar web demo in headless Chrome: frame times, load times, CPU profiles.",
+  "type": "module",
+  "dependencies": {
+    "puppeteer-core": "24.10.0"
+  }
+}

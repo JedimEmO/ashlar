@@ -1,0 +1,38 @@
+--- a/crates/ashlar-bevy/src/anti_tiling.wgsl	2026-11-13 09:18:40.715914687 +0100
++++ b/crates/ashlar-bevy/src/anti_tiling.wgsl	2026-11-13 09:18:40.717914701 +0100
+@@ -382,7 +382,7 @@
+     // vector. A map with no mip chain has no mean to hand, and keeps the
+     // plain average.
+     if ashlar_anti_tiling.maps.x > 0.5 {
+-        let levels = textureNumLevels(ashlar_base_color_texture);
++        let levels = 16u;
+         if levels > 1u {
+             let mean = textureSampleLevel(
+                 ashlar_base_color_texture,
+@@ -594,7 +594,7 @@
+     }
+     blended.normal = normalize(blended.normal);
+     if (flags & 1u) != 0u {
+-        let levels = textureNumLevels(ashlar_splat_base_texture);
++        let levels = 16u;
+         if levels > 1u {
+             let mean = textureSampleLevel(
+                 ashlar_splat_base_texture,
+@@ -1524,7 +1524,7 @@
+         let graze_fade = smoothstep(0.08, 0.30, raw_steep);
+         let pom_dist_fade = smoothstep(12.5, 2.8, cam_dist) * graze_fade;
+         let h_dims = vec2<f32>(textureDimensions(ashlar_splat_height_texture, 0));
+-        let max_h_lod = f32(max(textureNumLevels(ashlar_splat_height_texture), 1u) - 1u);
++        let max_h_lod = f32(max(16u, 1u) - 1u);
+         let verge_breakup = (ashlar_value_noise(in.world_position.xyz * 1.45 + vec3<f32>(5.3, 1.9, 11.7)) - 0.5) * 0.12;
+ 
+         var layer_albedo: array<vec3<f32>, 4>;
+@@ -1761,7 +1761,7 @@
+                     let h_dims = vec2<f32>(textureDimensions(ashlar_height_texture, 0));
+                     let gx = uv_dx * h_dims;
+                     let gy = uv_dy * h_dims;
+-                    let max_lod = f32(max(textureNumLevels(ashlar_height_texture), 1u) - 1u);
++                    let max_lod = f32(max(16u, 1u) - 1u);
+                     let pom_lod = clamp(
+                         0.5 * log2(max(max(dot(gx, gx), dot(gy, gy)), 1e-8)) + view.mip_bias,
+                         0.0,
