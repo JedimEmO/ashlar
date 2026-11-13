@@ -24,6 +24,14 @@ struct AshlarSkyUniform {
 @group(#{MATERIAL_BIND_GROUP}) @binding(0)
 var<uniform> sky: AshlarSkyUniform;
 
+// The exposure the palette's colours are written for: Bevy's default camera,
+// EV100 9.7, which is `1 / (2^9.7 * 1.2)`. At that exposure a colour of the
+// palette is the colour on screen. The dome is drawn at the palette's colour
+// times the view's exposure over this one, so a camera that is stopped down
+// darkens the sky by what it darkens every lit surface under it.
+// `environment.rs` holds the number against Bevy's own.
+const SKY_AUTHORED_EXPOSURE: f32 = 0.00100191;
+
 struct Vertex {
     @builtin(instance_index) instance_index: u32,
     @location(0) position: vec3<f32>,
@@ -258,5 +266,6 @@ fn fragment(in: SkyVertexOutput) -> @location(0) vec4<f32> {
         radiance = mix(radiance, ground_mist, nadir_t);
     }
 
-    return vec4<f32>(max(radiance, vec3<f32>(0.0)), 1.0);
+    let exposed = radiance * (view.exposure / SKY_AUTHORED_EXPOSURE);
+    return vec4<f32>(max(exposed, vec3<f32>(0.0)), 1.0);
 }

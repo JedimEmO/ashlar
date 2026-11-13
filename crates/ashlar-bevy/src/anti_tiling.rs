@@ -52,16 +52,46 @@
 //!
 //! Everything else is the standard material's: constants, `uv_transform`, the
 //! emissive map and its exposure, alpha, double-sidedness, fog, lights and
-//! shadows received. The **prepass** draws the same reads, so a mask cuts out
-//! the same texels in the depth, normal and shadow passes, and a normal
-//! prepass writes the same bent normal; an opaque surface's depth and shadow
-//! passes have no fragment stage at all, as a standard material's do not.
+//! shadows received. The **prepass** makes the same reads of the base colour's
+//! alpha, so a mask cuts out the same texels in the depth, normal and shadow
+//! passes; the normal a prepass writes is the vertex normal, not the map's.
+//! An opaque surface's depth and shadow passes have no fragment stage at all,
+//! as a standard material's do not.
 //! The material is always **forward**: its maps are not where Bevy's deferred
 //! prepass would look for them, so a deferred camera draws it in its forward
 //! pass beside the deferred geometry. The normal map is read as three
 //! channels; one whose blue reads exactly zero is a two-channel map (BC5, which
 //! is what the content step writes for a block-compressed bake), and its z is
 //! rebuilt from the red and green as Bevy's own read does.
+//!
+//! # Two materials, and the sixteen textures of a web build
+//!
+//! WebGL2 lets a fragment stage sample sixteen textures, and sixteen is all
+//! WebGPU promises. The count runs over every bind group of a pipeline: the
+//! view takes three, five with an environment map, six on a camera that also
+//! tonemaps in the mesh shader or runs a depth prepass; `StandardMaterial`
+//! declares six whether an extended material binds them or not. That leaves
+//! an extension four.
+//!
+//! So there are two, and each binds four. [`AntiTilingExtension`] binds the
+//! four 2D maps of a wall, floor or prop. [`TerrainSplatExtension`] binds the
+//! four 2D arrays of a [`TerrainSplat`](ashlar::TerrainSplat), a layer of each
+//! array for each of its four layers, and no 2D map. One shader draws both,
+//! compiled with `ASHLAR_TERRAIN_SPLAT` for the second, and the def is set by
+//! the material's type, so the bindings the shader declares are the ones the
+//! type's layout has. `tests/web_limits.rs` holds the sum.
+//!
+//! A terrain is still *made* as an [`AntiTilingMaterial`], by the same calls
+//! as every other surface: [`assign_splat_layer_images`] and
+//! [`configure_terrain_splat_files`] put its arrays on the extension's
+//! `splat_*` fields, which that material does not bind. The plugin draws such
+//! a material as its [`TerrainSplatMaterial`] twin: a piece that is given one
+//! has its [`MeshMaterial3d`] swapped for the twin's before the frame it is
+//! first drawn in, and keeps the handle it was given in a
+//! [`TerrainSplatSource`]. The twin follows its source, so a game that edits
+//! the [`AntiTilingMaterial`] asset (its shade, its emissive) edits what is
+//! drawn. A system that looks for terrain pieces by component looks for
+//! `MeshMaterial3d<TerrainSplatMaterial>`.
 //!
 //! # Where it lives in a game
 //!
@@ -82,6 +112,7 @@ use bevy::{
     },
     mesh::{Mesh3d, MeshTag},
     pbr::{ExtendedMaterial, MaterialExtension},
+    platform::collections::HashMap,
     prelude::*,
     render::render_resource::{
         AsBindGroup, Extent3d, ShaderType, TextureDataOrder, TextureDimension, TextureFormat,
@@ -107,7 +138,18 @@ pub const WGSL: &str = include_str!("anti_tiling.wgsl");
 /// as grime rather than as a second pattern.
 const ROUGHNESS_SHARE: f32 = 0.5;
 
-/// The uniform block the shader reads, as four `vec4` rows.
+/// The bit of [`AntiTilingUniform::flags`]`.x` that says the surface is a thin
+/// leaf: a sheet that passes diffuse light through, shaded matte, with its
+/// roughness lifted and its reflectance pulled down.
+///
+/// A flag of its own, set from a definition's
+/// [`diffuse_transmission`](ashlar::MaterialDefinition::diffuse_transmission)
+/// and nothing else. It used to be read off the puddle response, which is
+/// zero for every double-sided, masked or interior-mapped material, and so
+/// made a matte leaf of every window, banner and fence.
+pub const SURFACE_FLAG_THIN_LEAF: u32 = 1;
+
+/// The uniform block the shader reads, as rows of `vec4`.
 #[derive(Clone, Copy, Debug, PartialEq, ShaderType)]
 pub struct AntiTilingUniform {
     /// One where reads go through the lattice, one where they may turn, the
@@ -189,6 +231,9 @@ pub struct AntiTilingUniform {
     /// Thin-walled stained-glass optical transmission:
     /// `[transmission, thickness, ior, glow]`.
     pub lobe_glass: Vec4,
+    /// Switches, where the rows above are dials: `x` is a set of bits held as
+    /// a whole number ([`SURFACE_FLAG_THIN_LEAF`]), and `yzw` are unused.
+    pub flags: Vec4,
 }
 
 impl Default for AntiTilingUniform {
@@ -218,6 +263,7 @@ impl Default for AntiTilingUniform {
             lobe_coat_aniso: Vec4::new(0.0, 0.08, 0.0, 0.0),
             lobe_sheen: Vec4::new(0.0, 0.0, 0.0, 0.45),
             lobe_glass: Vec4::new(0.0, 0.65, 1.52, 0.0),
+            flags: Vec4::ZERO,
         }
     }
 }
@@ -266,8 +312,13 @@ pub struct SplatLayerImages<'a> {
     pub height: Option<&'a Image>,
 }
 
-/// The anti-tiling half of an [`AntiTilingMaterial`]: the three maps the
+/// The anti-tiling half of an [`AntiTilingMaterial`]: the four maps the
 /// fragment reads through the lattice, and how.
+///
+/// Four textures and no more; see the module documentation for the budget
+/// that number comes from. The `splat_*` fields are not bound here. They are
+/// where a terrain's arrays are kept until the plugin draws the material as a
+/// [`TerrainSplatMaterial`], which is the type that binds them.
 #[derive(Asset, AsBindGroup, Clone, Debug, TypePath)]
 pub struct AntiTilingExtension {
     /// The settings; see [`AntiTilingUniform`].
@@ -292,20 +343,17 @@ pub struct AntiTilingExtension {
     #[texture(107)]
     #[sampler(108)]
     pub height: Option<Handle<Image>>,
-    /// Four-layer sRGB base-colour `2d_array` for [`TerrainSplat`](ashlar::TerrainSplat),
-    /// sharing `@binding(110)` across all four splat texture arrays to stay
-    /// comfortably inside WebGPU's 16-texture bind-group baseline.
-    #[texture(109, dimension = "2d_array")]
-    #[sampler(110)]
+    /// Four-layer sRGB base-colour `2d_array` for [`TerrainSplat`](ashlar::TerrainSplat).
+    /// Kept, not bound: [`TerrainSplatExtension::base_color`] is its binding.
     pub splat_base_color: Option<Handle<Image>>,
     /// Four-layer linear normal `2d_array` for [`TerrainSplat`](ashlar::TerrainSplat).
-    #[texture(111, dimension = "2d_array")]
+    /// Kept, not bound: [`TerrainSplatExtension::normal`] is its binding.
     pub splat_normal: Option<Handle<Image>>,
     /// Four-layer linear packed ORM `2d_array` for [`TerrainSplat`](ashlar::TerrainSplat).
-    #[texture(112, dimension = "2d_array")]
+    /// Kept, not bound: [`TerrainSplatExtension::orm`] is its binding.
     pub splat_orm: Option<Handle<Image>>,
     /// Four-layer linear height `2d_array` for [`TerrainSplat`](ashlar::TerrainSplat).
-    #[texture(113, dimension = "2d_array")]
+    /// Kept, not bound: [`TerrainSplatExtension::height`] is its binding.
     pub splat_height: Option<Handle<Image>>,
     /// Source file handles awaiting `D2Array` stacking on the `Surface::Files` path.
     pub pending_splat: Option<PendingSplatLayers>,
@@ -315,10 +363,68 @@ pub struct AntiTilingExtension {
 /// the [module documentation](self).
 pub type AntiTilingMaterial = ExtendedMaterial<StandardMaterial, AntiTilingExtension>;
 
-/// Unified surface material used by all cooked `.ashlar` v2 pieces so 100% of
-/// architecture, interior, prop, organic and terrain meshes share one 32-byte
-/// vertex layout and one PBR pipeline.
+/// The surface material every cooked `.ashlar` v2 piece is given, so that
+/// architecture, interior, prop, organic and terrain meshes are made by one
+/// call and share one 32-byte vertex layout. A terrain is then drawn as its
+/// [`TerrainSplatMaterial`] twin; see the module documentation.
 pub type AshlarSurfaceMaterial = AntiTilingMaterial;
+
+/// The terrain half of a [`TerrainSplatMaterial`]: the four layer arrays of a
+/// [`TerrainSplat`](ashlar::TerrainSplat), and the same settings a wall has.
+///
+/// Its own type because a material's bind group layout belongs to its type,
+/// and a layout with these four arrays beside [`AntiTilingExtension`]'s four
+/// maps is more textures than a web fragment stage may sample. The arrays
+/// share one sampler: they are stacked with the same one.
+#[derive(Asset, AsBindGroup, Clone, Debug, TypePath)]
+pub struct TerrainSplatExtension {
+    /// The settings; see [`AntiTilingUniform`].
+    #[uniform(100)]
+    pub uniform: AntiTilingUniform,
+    /// Four-layer sRGB base-colour `2d_array`, with the sampler all four
+    /// arrays are read through.
+    #[texture(109, dimension = "2d_array")]
+    #[sampler(110)]
+    pub base_color: Option<Handle<Image>>,
+    /// Four-layer linear tangent-space normal `2d_array`.
+    #[texture(111, dimension = "2d_array")]
+    pub normal: Option<Handle<Image>>,
+    /// Four-layer linear occlusion, roughness and metallic `2d_array`.
+    #[texture(112, dimension = "2d_array")]
+    pub orm: Option<Handle<Image>>,
+    /// Four-layer linear height `2d_array`.
+    #[texture(113, dimension = "2d_array")]
+    pub height: Option<Handle<Image>>,
+}
+
+/// A standard material that blends four terrain layers by height. See the
+/// [module documentation](self).
+pub type TerrainSplatMaterial = ExtendedMaterial<StandardMaterial, TerrainSplatExtension>;
+
+/// Whether `material` is one the plugin draws as a [`TerrainSplatMaterial`]:
+/// one configured for a [`TerrainSplat`](ashlar::TerrainSplat) that is not
+/// water, which keeps its own maps and is drawn as itself.
+#[must_use]
+pub fn is_terrain_splat(material: &AntiTilingMaterial) -> bool {
+    let uniform = &material.extension.uniform;
+    uniform.splat_control.x > 0.5 && uniform.water_optics.w <= 0.0
+}
+
+/// The [`TerrainSplatMaterial`] that draws `source`: its standard half, its
+/// settings and its four layer arrays, and none of its 2D maps.
+#[must_use]
+pub fn terrain_splat_material(source: &AntiTilingMaterial) -> TerrainSplatMaterial {
+    TerrainSplatMaterial {
+        base: source.base.clone(),
+        extension: TerrainSplatExtension {
+            uniform: source.extension.uniform,
+            base_color: source.extension.splat_base_color.clone(),
+            normal: source.extension.splat_normal.clone(),
+            orm: source.extension.splat_orm.clone(),
+            height: source.extension.splat_height.clone(),
+        },
+    }
+}
 
 fn shader_def_present(defs: &[bevy::shader::ShaderDefVal], wanted: &str) -> bool {
     defs.iter().any(|def| {
@@ -352,80 +458,114 @@ impl MaterialExtension for AntiTilingExtension {
         layout: &bevy::mesh::MeshVertexBufferLayoutRef,
         _key: bevy::pbr::MaterialExtensionKey<Self>,
     ) -> Result<(), bevy::render::render_resource::SpecializedMeshPipelineError> {
-        if !layout.0.contains(crate::ATTRIBUTE_ASHLAR_FRAME) {
-            if layout.0.contains(crate::ATTRIBUTE_ASHLAR_SPLAT)
-                || layout.0.contains(Mesh::ATTRIBUTE_COLOR)
-            {
-                push_shader_def(&mut descriptor.vertex.shader_defs, "ASHLAR_TERRAIN_SPLAT");
-                if let Some(fragment) = descriptor.fragment.as_mut() {
-                    push_shader_def(&mut fragment.shader_defs, "ASHLAR_TERRAIN_SPLAT");
-                }
-            }
-            return Ok(());
-        }
-        let has_splat = layout.0.contains(crate::ATTRIBUTE_ASHLAR_SPLAT);
-        descriptor.vertex.shader = shader_handle();
-        descriptor.vertex.buffers = if has_splat {
-            vec![layout.0.get_layout(&[
-                Mesh::ATTRIBUTE_POSITION.at_shader_location(0),
-                Mesh::ATTRIBUTE_UV_0.at_shader_location(1),
-                crate::ATTRIBUTE_ASHLAR_FRAME.at_shader_location(8),
-                crate::ATTRIBUTE_ASHLAR_SURFACE.at_shader_location(9),
-                crate::ATTRIBUTE_ASHLAR_SPLAT.at_shader_location(10),
-            ])?]
-        } else {
-            vec![layout.0.get_layout(&[
-                Mesh::ATTRIBUTE_POSITION.at_shader_location(0),
-                Mesh::ATTRIBUTE_UV_0.at_shader_location(1),
-                crate::ATTRIBUTE_ASHLAR_FRAME.at_shader_location(8),
-                crate::ATTRIBUTE_ASHLAR_SURFACE.at_shader_location(9),
-            ])?]
-        };
+        specialize_surface(descriptor, layout, false)
+    }
+}
 
-        let prepass = shader_def_present(&descriptor.vertex.shader_defs, "PREPASS_PIPELINE");
-        push_shader_def(&mut descriptor.vertex.shader_defs, "ASHLAR_COMPACT_VERTEX");
+impl MaterialExtension for TerrainSplatExtension {
+    fn fragment_shader() -> ShaderRef {
+        shader_handle().into()
+    }
+
+    fn prepass_fragment_shader() -> ShaderRef {
+        shader_handle().into()
+    }
+
+    fn specialize(
+        _pipeline: &bevy::pbr::MaterialExtensionPipeline,
+        descriptor: &mut bevy::render::render_resource::RenderPipelineDescriptor,
+        layout: &bevy::mesh::MeshVertexBufferLayoutRef,
+        _key: bevy::pbr::MaterialExtensionKey<Self>,
+    ) -> Result<(), bevy::render::render_resource::SpecializedMeshPipelineError> {
+        specialize_surface(descriptor, layout, true)
+    }
+}
+
+/// What both extensions ask of a pipeline, `terrain` being which of them asks.
+///
+/// `ASHLAR_TERRAIN_SPLAT` follows the material's type and nothing else,
+/// because it picks which textures the shader declares and those have to be
+/// the ones the type's bind group layout holds. Whether the mesh carries
+/// splat weights is a second question with a def of its own,
+/// `ASHLAR_SPLAT_WEIGHTS`: a terrain material on a mesh without them draws
+/// its first layer alone, and a wall's material on a mesh that has them
+/// leaves them unread.
+fn specialize_surface(
+    descriptor: &mut bevy::render::render_resource::RenderPipelineDescriptor,
+    layout: &bevy::mesh::MeshVertexBufferLayoutRef,
+    terrain: bool,
+) -> Result<(), bevy::render::render_resource::SpecializedMeshPipelineError> {
+    if terrain {
+        push_shader_def(&mut descriptor.vertex.shader_defs, "ASHLAR_TERRAIN_SPLAT");
         if let Some(fragment) = descriptor.fragment.as_mut() {
-            push_shader_def(&mut fragment.shader_defs, "ASHLAR_COMPACT_VERTEX");
+            push_shader_def(&mut fragment.shader_defs, "ASHLAR_TERRAIN_SPLAT");
+        }
+    }
+    if !layout.0.contains(crate::ATTRIBUTE_ASHLAR_FRAME) {
+        return Ok(());
+    }
+    let has_splat = terrain && layout.0.contains(crate::ATTRIBUTE_ASHLAR_SPLAT);
+    descriptor.vertex.shader = shader_handle();
+    descriptor.vertex.buffers = if has_splat {
+        vec![layout.0.get_layout(&[
+            Mesh::ATTRIBUTE_POSITION.at_shader_location(0),
+            Mesh::ATTRIBUTE_UV_0.at_shader_location(1),
+            crate::ATTRIBUTE_ASHLAR_FRAME.at_shader_location(8),
+            crate::ATTRIBUTE_ASHLAR_SURFACE.at_shader_location(9),
+            crate::ATTRIBUTE_ASHLAR_SPLAT.at_shader_location(10),
+        ])?]
+    } else {
+        vec![layout.0.get_layout(&[
+            Mesh::ATTRIBUTE_POSITION.at_shader_location(0),
+            Mesh::ATTRIBUTE_UV_0.at_shader_location(1),
+            crate::ATTRIBUTE_ASHLAR_FRAME.at_shader_location(8),
+            crate::ATTRIBUTE_ASHLAR_SURFACE.at_shader_location(9),
+        ])?]
+    };
+
+    let prepass = shader_def_present(&descriptor.vertex.shader_defs, "PREPASS_PIPELINE");
+    push_shader_def(&mut descriptor.vertex.shader_defs, "ASHLAR_COMPACT_VERTEX");
+    if let Some(fragment) = descriptor.fragment.as_mut() {
+        push_shader_def(&mut fragment.shader_defs, "ASHLAR_COMPACT_VERTEX");
+    }
+    if has_splat {
+        push_shader_def(&mut descriptor.vertex.shader_defs, "ASHLAR_SPLAT_WEIGHTS");
+        if let Some(fragment) = descriptor.fragment.as_mut() {
+            push_shader_def(&mut fragment.shader_defs, "ASHLAR_SPLAT_WEIGHTS");
+        }
+    }
+    if prepass {
+        if shader_def_present(
+            &descriptor.vertex.shader_defs,
+            "NORMAL_PREPASS_OR_DEFERRED_PREPASS",
+        ) {
+            push_shader_def(&mut descriptor.vertex.shader_defs, "VERTEX_NORMALS");
+            if let Some(fragment) = descriptor.fragment.as_mut() {
+                push_shader_def(&mut fragment.shader_defs, "VERTEX_NORMALS");
+            }
+        }
+    } else {
+        for def in [
+            "VERTEX_POSITIONS",
+            "VERTEX_NORMALS",
+            "VERTEX_TANGENTS",
+            "VERTEX_UVS_A",
+            "VERTEX_COLORS",
+            "VERTEX_OUTPUT_INSTANCE_INDEX",
+        ] {
+            push_shader_def(&mut descriptor.vertex.shader_defs, def);
+            if let Some(fragment) = descriptor.fragment.as_mut() {
+                push_shader_def(&mut fragment.shader_defs, def);
+            }
         }
         if has_splat {
-            push_shader_def(&mut descriptor.vertex.shader_defs, "ASHLAR_TERRAIN_SPLAT");
+            push_shader_def(&mut descriptor.vertex.shader_defs, "VERTEX_UVS_B");
             if let Some(fragment) = descriptor.fragment.as_mut() {
-                push_shader_def(&mut fragment.shader_defs, "ASHLAR_TERRAIN_SPLAT");
+                push_shader_def(&mut fragment.shader_defs, "VERTEX_UVS_B");
             }
         }
-        if prepass {
-            if shader_def_present(
-                &descriptor.vertex.shader_defs,
-                "NORMAL_PREPASS_OR_DEFERRED_PREPASS",
-            ) {
-                push_shader_def(&mut descriptor.vertex.shader_defs, "VERTEX_NORMALS");
-                if let Some(fragment) = descriptor.fragment.as_mut() {
-                    push_shader_def(&mut fragment.shader_defs, "VERTEX_NORMALS");
-                }
-            }
-        } else {
-            for def in [
-                "VERTEX_POSITIONS",
-                "VERTEX_NORMALS",
-                "VERTEX_TANGENTS",
-                "VERTEX_UVS_A",
-                "VERTEX_COLORS",
-                "VERTEX_OUTPUT_INSTANCE_INDEX",
-            ] {
-                push_shader_def(&mut descriptor.vertex.shader_defs, def);
-                if let Some(fragment) = descriptor.fragment.as_mut() {
-                    push_shader_def(&mut fragment.shader_defs, def);
-                }
-            }
-            if has_splat {
-                push_shader_def(&mut descriptor.vertex.shader_defs, "VERTEX_UVS_B");
-                if let Some(fragment) = descriptor.fragment.as_mut() {
-                    push_shader_def(&mut fragment.shader_defs, "VERTEX_UVS_B");
-                }
-            }
-        }
-        Ok(())
     }
+    Ok(())
 }
 
 /// Wrap `material` as a unified [`AshlarSurfaceMaterial`], applying stochastic
@@ -528,6 +668,12 @@ pub fn ashlar_surface_with_height(
     if definition.diffuse_transmission > 0.0 {
         built.base.thickness = 0.08;
         built.extension.uniform.smart_extra.z = definition.diffuse_transmission;
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "a handful of low bits, which f32 holds exactly"
+        )]
+        let leaf = SURFACE_FLAG_THIN_LEAF as f32;
+        built.extension.uniform.flags.x = leaf;
     }
     if let Some(sss) = effective_subsurface(definition) {
         built.extension.uniform.subsurface =
@@ -808,6 +954,14 @@ pub fn apply_splat_uniforms(
         material.extension.uniform.surface_polish.y = max_layer_h;
     }
 }
+
+/// The height array of a terrain none of whose layers has a height map: its
+/// format, and the mid-height texel it is filled with.
+///
+/// Eight bits, not the sixteen a baked height map has. Nothing reads this
+/// array, but it is still created, and a 16-bit normalised texture is one a
+/// WebGL2 device only has as an extension.
+const HEIGHT_FALLBACK: (TextureFormat, [u8; 1]) = (TextureFormat::R8Unorm, [128]);
 
 fn uncompressed_texel_bytes(format: TextureFormat) -> Option<usize> {
     match format {
@@ -1097,8 +1251,8 @@ pub fn assign_splat_layer_images(
     );
     let height_arr = stack_splat_array_image(
         layer_images.map(|li| li.height),
-        TextureFormat::R16Unorm,
-        &32768_u16.to_le_bytes(),
+        HEIGHT_FALLBACK.0,
+        &HEIGHT_FALLBACK.1,
     );
     material.extension.splat_base_color = Some(images.add(base_arr));
     material.extension.splat_normal = Some(images.add(norm_arr));
@@ -1302,8 +1456,8 @@ fn assemble_pending_splat_arrays(
                 );
                 let height_arr = stack_splat_array_image(
                     refs.map(|r| r.height),
-                    TextureFormat::R16Unorm,
-                    &32768_u16.to_le_bytes(),
+                    HEIGHT_FALLBACK.0,
+                    &HEIGHT_FALLBACK.1,
                 );
                 (true, Some((base_arr, norm_arr, orm_arr, height_arr)))
             } else {
@@ -1439,8 +1593,8 @@ fn lowest_y(global: &GlobalTransform, aabb: &Aabb) -> f32 {
 
 /// Tags the pieces of each spawned building and prop with the world height of
 /// its base, for the shader's gradient, and only those that draw an
-/// [`AntiTilingMaterial`]: a prop that moves every frame and has no use for the
-/// gradient (a held weapon) is left alone.
+/// [`AntiTilingMaterial`] or its terrain twin: a prop that moves every frame
+/// and has no use for the gradient (a held weapon) is left alone.
 ///
 /// The base is the lowest point of any piece's bounds, not the root's own
 /// height: a baked building's frame is not always its ground (a terraced
@@ -1467,7 +1621,13 @@ fn tag_bases(
         ),
     >,
     meshes: Query<(&GlobalTransform, Option<&Aabb>), With<Mesh3d>>,
-    pieces: Query<Option<&MeshTag>, With<MeshMaterial3d<AntiTilingMaterial>>>,
+    pieces: Query<
+        Option<&MeshTag>,
+        Or<(
+            With<MeshMaterial3d<AntiTilingMaterial>>,
+            With<MeshMaterial3d<TerrainSplatMaterial>>,
+        )>,
+    >,
 ) {
     for (root, global, children, overrides, flat, measured) in &roots {
         let ov_changed = overrides.as_ref().is_some_and(DetectChanges::is_changed);
@@ -1710,13 +1870,156 @@ fn drive_surface_wetness(
     }
 }
 
+/// On a piece drawn through a [`TerrainSplatMaterial`]: the
+/// [`AntiTilingMaterial`] it was given, which is still the asset a game edits
+/// and the one the twin is kept equal to.
+///
+/// The handle is strong, so the source lives as long as a piece wears its
+/// twin.
+#[derive(Component, Clone, Debug)]
+pub struct TerrainSplatSource(pub Handle<AntiTilingMaterial>);
+
+/// The twin that draws each terrain [`AntiTilingMaterial`], by the source's id.
+///
+/// The handles are strong: a twin lives as long as its source does, and is
+/// dropped from here when the source is removed or loses its last handle.
+#[derive(Resource, Default)]
+struct TerrainTwins(HashMap<AssetId<AntiTilingMaterial>, Handle<TerrainSplatMaterial>>);
+
+/// Draws every terrain [`AntiTilingMaterial`] as its [`TerrainSplatMaterial`]
+/// twin, and keeps the twin equal to its source.
+///
+/// A piece is rerouted in the frame its material component arrives or
+/// changes, before that frame is extracted, so it is never drawn through the
+/// wall's pipeline first. A source that is edited has its twin rebuilt from
+/// it. A source edited *into* a terrain, or out of being one, which is what a
+/// tool reloading a definition does, has the pieces that wear it moved the
+/// way the edit went. A routed piece handed a wall's material drops its twin,
+/// so it is not drawn as both.
+///
+/// Every query allows [`Disabled`] pieces. A building's out-of-reach levels,
+/// and a streamed cell's pieces, are disabled in `Update` of the frame they
+/// spawn, and the change that would route them is stale by the time they are
+/// enabled again; a disabled piece is routed with the rest so that it comes
+/// back drawn as a terrain.
+///
+/// [`Disabled`]: bevy::ecs::entity_disabling::Disabled
+#[allow(clippy::needless_pass_by_value, reason = "Bevy system parameters")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the two asset stores, the twins between them and the pieces on either side"
+)]
+#[expect(
+    clippy::type_complexity,
+    reason = "the change filter and the disabled allowance on one query"
+)]
+fn route_terrain_surfaces(
+    mut commands: Commands,
+    mut events: MessageReader<AssetEvent<AntiTilingMaterial>>,
+    surfaces: Res<Assets<AntiTilingMaterial>>,
+    mut terrains: ResMut<Assets<TerrainSplatMaterial>>,
+    mut twins: ResMut<TerrainTwins>,
+    changed: Query<
+        (Entity, &MeshMaterial3d<AntiTilingMaterial>),
+        (
+            Changed<MeshMaterial3d<AntiTilingMaterial>>,
+            Allow<bevy::ecs::entity_disabling::Disabled>,
+        ),
+    >,
+    wearing: Query<
+        (Entity, &MeshMaterial3d<AntiTilingMaterial>),
+        Allow<bevy::ecs::entity_disabling::Disabled>,
+    >,
+    routed: Query<(Entity, &TerrainSplatSource), Allow<bevy::ecs::entity_disabling::Disabled>>,
+) {
+    let mut became_terrain = Vec::new();
+    let mut stopped_being_terrain = Vec::new();
+    for event in events.read() {
+        match *event {
+            // Added as well as modified: a piece may be given a handle before
+            // the asset behind it arrives, and is then routed when it does.
+            AssetEvent::Added { id } | AssetEvent::Modified { id } => {
+                let source = surfaces.get(id).filter(|source| is_terrain_splat(source));
+                match (source, twins.0.get(&id)) {
+                    (Some(source), Some(twin)) => {
+                        if let Some(mut twin) = terrains.get_mut(twin) {
+                            *twin = terrain_splat_material(source);
+                        }
+                    }
+                    (Some(_), None) => became_terrain.push(id),
+                    (None, Some(_)) => {
+                        twins.0.remove(&id);
+                        stopped_being_terrain.push(id);
+                    }
+                    (None, None) => {}
+                }
+            }
+            AssetEvent::Removed { id } | AssetEvent::Unused { id } => {
+                twins.0.remove(&id);
+            }
+            AssetEvent::LoadedWithDependencies { .. } => {}
+        }
+    }
+
+    // Returns whether the piece was routed.
+    let mut route = |entity: Entity, handle: &Handle<AntiTilingMaterial>| {
+        let Some(source) = surfaces
+            .get(handle)
+            .filter(|source| is_terrain_splat(source))
+        else {
+            return false;
+        };
+        let twin = twins
+            .0
+            .entry(handle.id())
+            .or_insert_with(|| terrains.add(terrain_splat_material(source)))
+            .clone();
+        commands
+            .entity(entity)
+            .remove::<MeshMaterial3d<AntiTilingMaterial>>()
+            .insert((MeshMaterial3d(twin), TerrainSplatSource(handle.clone())));
+        true
+    };
+    // A piece that wore a twin and was handed a wall's material keeps only
+    // the wall's.
+    let mut handed_a_wall = Vec::new();
+    for (entity, material) in &changed {
+        if !route(entity, &material.0) && routed.contains(entity) {
+            handed_a_wall.push(entity);
+        }
+    }
+    if !became_terrain.is_empty() {
+        for (entity, material) in &wearing {
+            if became_terrain.contains(&material.id()) {
+                route(entity, &material.0);
+            }
+        }
+    }
+    for entity in handed_a_wall {
+        commands
+            .entity(entity)
+            .remove::<(MeshMaterial3d<TerrainSplatMaterial>, TerrainSplatSource)>();
+    }
+    if !stopped_being_terrain.is_empty() {
+        for (entity, source) in &routed {
+            if stopped_being_terrain.contains(&source.0.id()) {
+                commands
+                    .entity(entity)
+                    .remove::<(MeshMaterial3d<TerrainSplatMaterial>, TerrainSplatSource)>()
+                    .insert(MeshMaterial3d(source.0.clone()));
+            }
+        }
+    }
+}
+
 /// Marks that the base-tagging system is installed, so adding the plugin
 /// twice does not run it twice.
 #[derive(Resource)]
 struct BaseTagging;
 
-/// Teaches an app to draw [`AntiTilingMaterial`]: the material plugin and the
-/// shader.
+/// Teaches an app to draw [`AntiTilingMaterial`] and its terrain twin,
+/// [`TerrainSplatMaterial`]: the two material plugins, the shader they share
+/// and the system that draws a terrain through the second.
 ///
 /// [`AshlarPlugin`](crate::baked::AshlarPlugin) adds it. A game that uploads
 /// buildings itself through [`drawables`](crate::drawables) adds this one.
@@ -1729,8 +2032,12 @@ impl Plugin for AntiTilingPlugin {
         if !app.is_plugin_added::<MaterialPlugin<AntiTilingMaterial>>() {
             app.add_plugins(MaterialPlugin::<AntiTilingMaterial>::default());
         }
+        if !app.is_plugin_added::<MaterialPlugin<TerrainSplatMaterial>>() {
+            app.add_plugins(MaterialPlugin::<TerrainSplatMaterial>::default());
+        }
         if !app.world().contains_resource::<BaseTagging>() {
             app.insert_resource(BaseTagging)
+                .init_resource::<TerrainTwins>()
                 .add_systems(
                     Update,
                     (
@@ -1742,7 +2049,11 @@ impl Plugin for AntiTilingPlugin {
                 .add_systems(
                     PostUpdate,
                     tag_bases.after(bevy::transform::TransformSystems::Propagate),
-                );
+                )
+                // `Last`, so that a piece spawned anywhere in the frame, and
+                // an asset edited anywhere in it, is seen before the frame is
+                // extracted.
+                .add_systems(Last, route_terrain_surfaces);
         }
     }
 
@@ -1849,15 +2160,344 @@ mod tests {
     }
 
     #[test]
-    fn the_shader_has_both_passes_and_the_bindings_the_extension_declares() {
+    fn the_shader_has_both_passes_and_the_bindings_the_extensions_declare() {
         assert!(WGSL.contains("#ifdef PREPASS_PIPELINE"));
         assert_eq!(WGSL.matches("@fragment").count(), 3);
+        // 100 is the uniform both share, 101 to 108 the wall's maps and
+        // samplers, 109 to 113 the terrain's arrays and their sampler.
         for binding in 100..=113 {
             assert!(
                 WGSL.contains(&format!("@binding({binding})")),
                 "binding {binding}"
             );
         }
+    }
+
+    fn terrain() -> AntiTilingMaterial {
+        let mut material = ashlar_surface(StandardMaterial::default(), None);
+        material.extension.uniform.splat_control.x = 1.0;
+        material.extension.splat_base_color =
+            Some(Handle::Uuid(Uuid::from_u128(21), std::marker::PhantomData));
+        material
+    }
+
+    fn surface_app() -> App {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Shader>()
+            .init_asset::<Image>()
+            .init_asset::<Mesh>()
+            .init_asset::<StandardMaterial>()
+            .add_plugins(AntiTilingPlugin);
+        app.finish();
+        app.cleanup();
+        app
+    }
+
+    #[test]
+    fn a_terrain_piece_is_drawn_as_its_twin_and_a_wall_as_itself() {
+        let mut app = surface_app();
+        let (wall, ground) = {
+            let mut surfaces = app.world_mut().resource_mut::<Assets<AntiTilingMaterial>>();
+            (
+                surfaces.add(anti_tile(textured(), &ashlar::AntiTiling::default())),
+                surfaces.add(terrain()),
+            )
+        };
+        let wall_piece = app.world_mut().spawn(MeshMaterial3d(wall.clone())).id();
+        let ground_pieces = [
+            app.world_mut().spawn(MeshMaterial3d(ground.clone())).id(),
+            app.world_mut().spawn(MeshMaterial3d(ground.clone())).id(),
+        ];
+        app.update();
+
+        let world = app.world();
+        assert!(
+            world
+                .entity(wall_piece)
+                .contains::<MeshMaterial3d<AntiTilingMaterial>>()
+        );
+        assert!(
+            !world
+                .entity(wall_piece)
+                .contains::<MeshMaterial3d<TerrainSplatMaterial>>()
+        );
+        let twins: Vec<_> = ground_pieces
+            .iter()
+            .map(|piece| {
+                let piece = world.entity(*piece);
+                assert!(
+                    !piece.contains::<MeshMaterial3d<AntiTilingMaterial>>(),
+                    "a terrain is not also drawn through the wall's pipeline"
+                );
+                assert_eq!(
+                    piece
+                        .get::<TerrainSplatSource>()
+                        .map(|source| source.0.id()),
+                    Some(ground.id())
+                );
+                piece
+                    .get::<MeshMaterial3d<TerrainSplatMaterial>>()
+                    .expect("a terrain piece wears the twin")
+                    .0
+                    .clone()
+            })
+            .collect();
+        assert_eq!(twins[0], twins[1], "one source, one twin");
+        let twin = world
+            .resource::<Assets<TerrainSplatMaterial>>()
+            .get(&twins[0])
+            .expect("the twin is an asset");
+        assert_eq!(twin.extension.uniform.splat_control.x, 1.0);
+        assert!(twin.extension.base_color.is_some(), "the arrays moved over");
+    }
+
+    #[test]
+    fn a_twin_follows_its_source_into_and_out_of_being_a_terrain() {
+        let mut app = surface_app();
+        let ground = app
+            .world_mut()
+            .resource_mut::<Assets<AntiTilingMaterial>>()
+            .add(terrain());
+        let piece = app.world_mut().spawn(MeshMaterial3d(ground.clone())).id();
+        app.update();
+        let twin = app
+            .world()
+            .get::<MeshMaterial3d<TerrainSplatMaterial>>(piece)
+            .expect("routed")
+            .0
+            .clone();
+
+        // An edit to the source, the way a game tints its shade, reaches the twin.
+        app.world_mut()
+            .resource_mut::<Assets<AntiTilingMaterial>>()
+            .get_mut(&ground)
+            .expect("the source")
+            .extension
+            .uniform
+            .shade = Vec4::new(0.5, 0.6, 0.7, 1.0);
+        app.update();
+        app.update();
+        assert_eq!(
+            app.world()
+                .resource::<Assets<TerrainSplatMaterial>>()
+                .get(&twin)
+                .expect("the twin")
+                .extension
+                .uniform
+                .shade,
+            Vec4::new(0.5, 0.6, 0.7, 1.0)
+        );
+
+        // Edited out of being a terrain, the piece is the wall's again.
+        app.world_mut()
+            .resource_mut::<Assets<AntiTilingMaterial>>()
+            .get_mut(&ground)
+            .expect("the source")
+            .extension
+            .uniform
+            .splat_control
+            .x = 0.0;
+        app.update();
+        app.update();
+        let entity = app.world().entity(piece);
+        assert!(!entity.contains::<MeshMaterial3d<TerrainSplatMaterial>>());
+        assert!(!entity.contains::<TerrainSplatSource>());
+        assert_eq!(
+            entity
+                .get::<MeshMaterial3d<AntiTilingMaterial>>()
+                .map(|material| material.0.id()),
+            Some(ground.id())
+        );
+
+        // And edited back into one, it is the twin's.
+        app.world_mut()
+            .resource_mut::<Assets<AntiTilingMaterial>>()
+            .get_mut(&ground)
+            .expect("the source")
+            .extension
+            .uniform
+            .splat_control
+            .x = 1.0;
+        app.update();
+        app.update();
+        assert!(
+            app.world()
+                .entity(piece)
+                .contains::<MeshMaterial3d<TerrainSplatMaterial>>()
+        );
+    }
+
+    /// Stands in for `hold_levels` and the web demo's streaming: a piece out
+    /// of reach is disabled in `Update` of the frame it spawns, before the
+    /// router in `Last` sees it.
+    #[derive(Component)]
+    struct OutOfReach;
+
+    fn hold_out_of_reach(mut commands: Commands, pieces: Query<Entity, Added<OutOfReach>>) {
+        for piece in &pieces {
+            commands
+                .entity(piece)
+                .insert(bevy::ecs::entity_disabling::Disabled);
+        }
+    }
+
+    #[test]
+    fn a_terrain_piece_disabled_the_frame_it_spawns_comes_back_as_its_twin() {
+        let mut app = surface_app();
+        app.add_systems(Update, hold_out_of_reach);
+        let ground = app
+            .world_mut()
+            .resource_mut::<Assets<AntiTilingMaterial>>()
+            .add(terrain());
+        let far = app
+            .world_mut()
+            .spawn((MeshMaterial3d(ground.clone()), OutOfReach))
+            .id();
+        app.update();
+        assert!(
+            app.world()
+                .entity(far)
+                .contains::<bevy::ecs::entity_disabling::Disabled>(),
+            "the stand-in held the piece"
+        );
+
+        app.world_mut()
+            .entity_mut(far)
+            .remove::<bevy::ecs::entity_disabling::Disabled>();
+        app.update();
+        let piece = app.world().entity(far);
+        assert!(
+            !piece.contains::<MeshMaterial3d<AntiTilingMaterial>>(),
+            "a terrain is not drawn through the wall's pipeline once it is back"
+        );
+        assert!(piece.contains::<MeshMaterial3d<TerrainSplatMaterial>>());
+        assert_eq!(
+            piece
+                .get::<TerrainSplatSource>()
+                .map(|source| source.0.id()),
+            Some(ground.id())
+        );
+    }
+
+    #[test]
+    fn a_disabled_piece_follows_its_source_into_and_out_of_being_a_terrain() {
+        let mut app = surface_app();
+        let ground = app
+            .world_mut()
+            .resource_mut::<Assets<AntiTilingMaterial>>()
+            .add(terrain());
+        let piece = app.world_mut().spawn(MeshMaterial3d(ground.clone())).id();
+        app.update();
+        app.world_mut()
+            .entity_mut(piece)
+            .insert(bevy::ecs::entity_disabling::Disabled);
+
+        let set_terrain = |app: &mut App, on: f32| {
+            app.world_mut()
+                .resource_mut::<Assets<AntiTilingMaterial>>()
+                .get_mut(&ground)
+                .expect("the source")
+                .extension
+                .uniform
+                .splat_control
+                .x = on;
+            app.update();
+            app.update();
+        };
+        set_terrain(&mut app, 0.0);
+        assert!(
+            app.world()
+                .entity(piece)
+                .contains::<MeshMaterial3d<AntiTilingMaterial>>(),
+            "a held piece is moved out with the edit"
+        );
+        set_terrain(&mut app, 1.0);
+        assert!(
+            app.world()
+                .entity(piece)
+                .contains::<MeshMaterial3d<TerrainSplatMaterial>>(),
+            "and back in"
+        );
+    }
+
+    #[test]
+    fn a_routed_piece_given_a_walls_material_drops_its_twin() {
+        let mut app = surface_app();
+        let (ground, wall) = {
+            let mut surfaces = app.world_mut().resource_mut::<Assets<AntiTilingMaterial>>();
+            (
+                surfaces.add(terrain()),
+                surfaces.add(anti_tile(textured(), &ashlar::AntiTiling::default())),
+            )
+        };
+        let piece = app.world_mut().spawn(MeshMaterial3d(ground)).id();
+        app.update();
+        app.world_mut()
+            .entity_mut(piece)
+            .insert(MeshMaterial3d(wall.clone()));
+        app.update();
+        let piece = app.world().entity(piece);
+        assert_eq!(
+            piece
+                .get::<MeshMaterial3d<AntiTilingMaterial>>()
+                .map(|material| material.0.id()),
+            Some(wall.id())
+        );
+        assert!(
+            !piece.contains::<MeshMaterial3d<TerrainSplatMaterial>>(),
+            "a piece is not drawn twice, as the wall and as the old terrain"
+        );
+        assert!(!piece.contains::<TerrainSplatSource>());
+    }
+
+    #[test]
+    fn water_over_a_splat_keeps_its_own_maps() {
+        let mut material = terrain();
+        assert!(is_terrain_splat(&material));
+        material.extension.uniform.water_optics.w = 1.5;
+        assert!(!is_terrain_splat(&material));
+    }
+
+    #[test]
+    fn only_a_surface_that_passes_light_is_a_thin_leaf() {
+        // A window: double-sided, masked and interior-mapped, which is every
+        // reason a surface holds no puddles, and none of them makes it a leaf.
+        let window = ashlar::MaterialDefinition {
+            double_sided: true,
+            alpha: ashlar::Alpha::Mask { cutoff: 0.5 },
+            interior_mapping: Some(ashlar::InteriorMapping::default()),
+            ..ashlar::MaterialDefinition::default()
+        };
+        let built = ashlar_surface_for(StandardMaterial::default(), &window);
+        assert_eq!(built.extension.uniform.surface_polish.z, 0.0, "no puddles");
+        assert_eq!(built.extension.uniform.flags.x, 0.0, "and not a leaf");
+
+        let leaf = ashlar::MaterialDefinition {
+            double_sided: true,
+            alpha: ashlar::Alpha::Mask { cutoff: 0.5 },
+            diffuse_transmission: 0.4,
+            ..ashlar::MaterialDefinition::default()
+        };
+        let built = ashlar_surface_for(StandardMaterial::default(), &leaf);
+        assert_eq!(built.extension.uniform.flags.x, 1.0);
+        assert!(
+            WGSL.contains("flags.x)) & ASHLAR_FLAG_THIN_LEAF"),
+            "the shader reads the flag"
+        );
+        assert_eq!(
+            WGSL.matches("surface_polish.z").count(),
+            1,
+            "the puddle response is read for puddles and nothing else"
+        );
+    }
+
+    #[test]
+    fn a_terrain_without_height_maps_stacks_a_height_array_any_device_has() {
+        let stacked = stack_splat_array_image([None; 4], HEIGHT_FALLBACK.0, &HEIGHT_FALLBACK.1);
+        assert_eq!(stacked.texture_descriptor.format, TextureFormat::R8Unorm);
+        assert_eq!(stacked.texture_descriptor.size.depth_or_array_layers, 4);
+        assert_eq!(stacked.data.as_deref().map(<[u8]>::len), Some(4 * 16));
     }
 
     #[test]

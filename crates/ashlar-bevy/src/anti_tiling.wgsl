@@ -22,9 +22,18 @@
 // terrain's in the game this was written for, ported onto a StandardMaterial.
 //
 // Both passes are this one module: the prepass pipeline defines
-// PREPASS_PIPELINE, and there the fragment cuts out and writes the normal
-// with the same reads, so a mask, a normal prepass and a shadow all agree
-// with the colour pass.
+// PREPASS_PIPELINE, and there the fragment cuts a mask out with the same
+// reads of the base colour's alpha, so the depth, normal and shadow passes
+// agree with the colour pass about where the surface is. The normal a
+// prepass writes is the vertex normal, not the map's.
+//
+// Two materials draw through it, and ASHLAR_TERRAIN_SPLAT says which. A wall,
+// floor or prop binds four 2D maps; a splatted terrain binds four 2D arrays,
+// a layer of each array for each of its four layers. Never both: a fragment
+// stage on the web samples sixteen textures across all of its bind groups,
+// the view takes five or six of them and StandardMaterial six more, which
+// leaves four. The def is set by the material's type, so the bindings below
+// are the ones that type's bind group layout declares.
 
 #import bevy_pbr::mesh_view_bindings::view
 #import bevy_pbr::mesh_functions
@@ -50,7 +59,7 @@
 #import bevy_pbr::{
     forward_io::{VertexOutput, FragmentOutput},
     mesh_types,
-    mesh_view_bindings::{globals, lights},
+    mesh_view_bindings::{globals, lights, light_probes},
     mesh_view_types,
     pbr_bindings,
     pbr_fragment::pbr_input_from_standard_material,
@@ -122,9 +131,38 @@ struct AshlarAntiTiling {
     lobe_sheen: vec4<f32>,
     // [transmission, thickness, ior, glow]
     lobe_glass: vec4<f32>,
+    // x: bit flags, a whole number (ASHLAR_FLAG_THIN_LEAF). yzw: unused.
+    flags: vec4<f32>,
 };
 
+// `flags.x`, bit 0: the surface is a thin leaf, one that passes diffuse light
+// through, and is shaded matte.
+const ASHLAR_FLAG_THIN_LEAF: u32 = 1u;
+
+// A terrain layer lighter than this at a fragment is not read, and its blend
+// gate opens from here; the gate is fully open at ASHLAR_SPLAT_WEIGHT_FULL.
+// One number for the cut and the gate's foot, so a layer never arrives with
+// weight already in hand.
+const ASHLAR_SPLAT_WEIGHT_CUT: f32 = 0.004;
+const ASHLAR_SPLAT_WEIGHT_FULL: f32 = 0.035;
+
+// What a unit of environment map intensity is worth to the extra lobes as
+// sky luminance. They do not read the map; they take the scene's ambient
+// light and this share of the map's intensity for a sky. A tenth is what the
+// constant this replaced, 180 against a daytime map at 1750, came to.
+const ASHLAR_SKY_SHARE: f32 = 0.103;
+// How much brighter than that the sky behind a pane of stained glass is taken
+// to be: the pane looks at the sky, a coat mostly at the horizon.
+const ASHLAR_GLASS_SKY: f32 = 1.556;
+
 @group(#{MATERIAL_BIND_GROUP}) @binding(100) var<uniform> ashlar_anti_tiling: AshlarAntiTiling;
+#ifdef ASHLAR_TERRAIN_SPLAT
+@group(#{MATERIAL_BIND_GROUP}) @binding(109) var ashlar_splat_base_texture: texture_2d_array<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(110) var ashlar_splat_sampler: sampler;
+@group(#{MATERIAL_BIND_GROUP}) @binding(111) var ashlar_splat_normal_texture: texture_2d_array<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(112) var ashlar_splat_orm_texture: texture_2d_array<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(113) var ashlar_splat_height_texture: texture_2d_array<f32>;
+#else
 @group(#{MATERIAL_BIND_GROUP}) @binding(101) var ashlar_base_color_texture: texture_2d<f32>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(102) var ashlar_base_color_sampler: sampler;
 @group(#{MATERIAL_BIND_GROUP}) @binding(103) var ashlar_normal_texture: texture_2d<f32>;
@@ -133,11 +171,7 @@ struct AshlarAntiTiling {
 @group(#{MATERIAL_BIND_GROUP}) @binding(106) var ashlar_orm_sampler: sampler;
 @group(#{MATERIAL_BIND_GROUP}) @binding(107) var ashlar_height_texture: texture_2d<f32>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(108) var ashlar_height_sampler: sampler;
-@group(#{MATERIAL_BIND_GROUP}) @binding(109) var ashlar_splat_base_texture: texture_2d_array<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(110) var ashlar_splat_sampler: sampler;
-@group(#{MATERIAL_BIND_GROUP}) @binding(111) var ashlar_splat_normal_texture: texture_2d_array<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(112) var ashlar_splat_orm_texture: texture_2d_array<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(113) var ashlar_splat_height_texture: texture_2d_array<f32>;
+#endif
 
 // An integer hash of a lattice point in [0, 1); stable however far from the
 // origin, where a sine-based hash breaks down.
@@ -220,6 +254,22 @@ fn ashlar_turn(v: vec2<f32>, k: u32) -> vec2<f32> {
     }
 }
 
+// The slope of a tangent-space normal read at a lookup turned `k` quarters,
+// in the frame of the surface it is drawn on.
+//
+// The lookup is `R uv`, so the height the surface shows is `h(R uv)` and its
+// gradient in (u, v) is the map's turned back, by R's inverse. A normal's
+// slope is not written in (u, v) though. Its x runs along u and its y runs
+// *against* v, because green points up the image and v runs down it, and
+// the bitangent follows green: the slope is the gradient mirrored in v. A
+// rotation seen through a mirror runs the other way, so in the normal's own
+// frame the inverse of R is R, and the slope turns the way the lookup did.
+// Turning it back, by `4 - k`, negates the slope of every odd turn and
+// shades its bumps as dents.
+fn ashlar_turn_normal(xy: vec2<f32>, k: u32) -> vec2<f32> {
+    return ashlar_turn(xy, k);
+}
+
 // What the three maps say at one point, with each absent map's neutral value.
 struct AshlarRead {
     base_color: vec4<f32>,
@@ -229,6 +279,13 @@ struct AshlarRead {
     orm: vec3<f32>,
 };
 
+// Where a parallax march ended: the UV to read at, and how deep it went.
+struct AshlarPomHit {
+    uv: vec2<f32>,
+    cavity_depth: f32,
+};
+
+#ifndef ASHLAR_TERRAIN_SPLAT
 // One plain read at `uv` with the given gradients: what a map says with no
 // lattice, and each corner's read on it.
 fn ashlar_read_once(uv: vec2<f32>, ddx: vec2<f32>, ddy: vec2<f32>) -> AshlarRead {
@@ -289,9 +346,7 @@ fn ashlar_read(uv: vec2<f32>, uv_dx: vec2<f32>, uv_dy: vec2<f32>) -> AshlarRead 
         }
         let cuv = ashlar_turn(uv, turn) + ashlar_hash2(corner);
         reads[k] = ashlar_read_once(cuv, ashlar_turn(ddx, turn), ashlar_turn(ddy, turn));
-        // The normal's slope turns back with the read.
-        let xy = ashlar_turn(reads[k].normal.xy, (4u - turn) % 4u);
-        reads[k].normal = vec3<f32>(xy, reads[k].normal.z);
+        reads[k].normal = vec3<f32>(ashlar_turn_normal(reads[k].normal.xy, turn), reads[k].normal.z);
         let w = cells.weight[k];
         weight[k] = w * w * w;
     }
@@ -357,11 +412,6 @@ fn ashlar_sample_height(uv: vec2<f32>, lod: f32) -> f32 {
     return h;
 }
 
-struct AshlarPomHit {
-    uv: vec2<f32>,
-    cavity_depth: f32,
-};
-
 // Adaptive 5..12-step Steep Parallax Occlusion Mapping + 1-step secant refinement.
 fn ashlar_pom_raymarch(
     base_uv: vec2<f32>,
@@ -397,6 +447,7 @@ fn ashlar_pom_raymarch(
     res.cavity_depth = clamp(curr_layer - w_sec * step_depth, 0.0, 1.0);
     return res;
 }
+#endif
 
 #ifdef ASHLAR_TERRAIN_SPLAT
 struct AshlarSplatRead {
@@ -509,8 +560,7 @@ fn ashlar_read_splat_uv(
             ashlar_turn(ddx, turn),
             ashlar_turn(ddy, turn),
         );
-        let xy = ashlar_turn(reads[k].normal.xy, (4u - turn) % 4u);
-        reads[k].normal = vec3<f32>(xy, reads[k].normal.z);
+        reads[k].normal = vec3<f32>(ashlar_turn_normal(reads[k].normal.xy, turn), reads[k].normal.z);
         let w = cells.weight[k];
         weight[k] = w * w * w;
     }
@@ -969,7 +1019,7 @@ struct AshlarCompactVertex {
     @location(1) uv: vec2<f32>,
     @location(8) oct_frame: vec4<f32>,
     @location(9) surface: vec4<f32>,
-#ifdef ASHLAR_TERRAIN_SPLAT
+#ifdef ASHLAR_SPLAT_WEIGHTS
     @location(10) splat: vec4<f32>,
 #endif
 };
@@ -1098,6 +1148,11 @@ fn vertex(vertex: AshlarCompactVertex) -> VertexOutput {
 
 // Sample only base-colour alpha for mask cutouts, avoiding normal/ORM reads.
 fn ashlar_read_alpha(uv: vec2<f32>, uv_dx: vec2<f32>, uv_dy: vec2<f32>) -> f32 {
+#ifdef ASHLAR_TERRAIN_SPLAT
+    // A terrain has no base colour map of its own to cut out with: its
+    // layers are the arrays, and ground is solid.
+    return 1.0;
+#else
     if ashlar_anti_tiling.maps.x < 0.5 {
         return 1.0;
     }
@@ -1133,6 +1188,7 @@ fn ashlar_read_alpha(uv: vec2<f32>, uv_dx: vec2<f32>, uv_dy: vec2<f32>) -> f32 {
         alpha += weight[k] * a;
     }
     return alpha;
+#endif
 }
 
 // The cut-out of a mask; opaque surfaces never sample textures in the prepass.
@@ -1228,7 +1284,7 @@ fn vertex(vertex: AshlarCompactVertex) -> VertexOutput {
     out.world_position = world;
     out.position = position_world_to_clip(world.xyz);
     out.uv = vertex.uv;
-#ifdef ASHLAR_TERRAIN_SPLAT
+#ifdef ASHLAR_SPLAT_WEIGHTS
     // Pack `[local_ao, sky_visibility, signed_curvature, splat_rock]` in `out.color`
     // and `[splat_scree, splat_road]` in `out.uv_b`; `splat_turf = 1 - sum`.
     out.color = vec4<f32>(vertex.surface.x, vertex.surface.y, vertex.surface.z, vertex.splat.y);
@@ -1315,12 +1371,16 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let local_ao = in.color.x;
     let sky_vis = in.color.y;
     let signed_curv = in.color.z * 2.0 - 1.0;
-    // Dual-AO: block outdoor sky cubemap diffuse & specular light-leaking in
-    // enclosed rooms (`sky_vis < 0.02 -> 0.03`) while keeping outdoor vertical
-    // walls (`sky_vis >= 0.22`) free of double-occlusion blotches alongside SSAO.
+    // Two occlusions from the bake. The sky gate shuts the sky's diffuse and
+    // specular light out of enclosed rooms (`sky_vis < 0.02 -> 0.03`) and
+    // leaves outdoor walls (`sky_vis >= 0.22`) alone. The short-range one
+    // says the same thing screen-space occlusion does, a crease is dark, so
+    // the darker of the two is taken, as Bevy does for its own occlusion
+    // map; their product would darken every crease twice.
     let sky_gate = smoothstep(0.02, 0.22, sky_vis);
     let ao_soft = mix(0.42, 1.0, local_ao);
-    pbr_input.diffuse_occlusion *= ao_soft * mix(0.03, 1.0, sky_gate);
+    pbr_input.diffuse_occlusion = min(pbr_input.diffuse_occlusion, vec3<f32>(ao_soft))
+        * mix(0.03, 1.0, sky_gate);
     pbr_input.specular_occlusion *= ao_soft * sky_gate * sky_gate;
 #else
     let local_ao = 1.0;
@@ -1334,7 +1394,11 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
 #endif
     let cam_dist = distance(view.world_position, in.world_position.xyz);
     let is_water = ashlar_anti_tiling.water_optics.w > 0.0;
+#ifdef ASHLAR_TERRAIN_SPLAT
     let is_splat = ashlar_anti_tiling.splat_control.x > 0.5 && !is_water;
+#else
+    let is_splat = false;
+#endif
     var splat_micro_detail = 0.0;
     var splat_sss_strength = ashlar_anti_tiling.surface_polish.w;
     var surface_height = 0.5;
@@ -1342,7 +1406,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     var splat_turf_weight = 0.0;
     var splat_weights = vec4<f32>(1.0, 0.0, 0.0, 0.0);
 #ifdef ASHLAR_COMPACT_VERTEX
-#ifdef ASHLAR_TERRAIN_SPLAT
+#ifdef ASHLAR_SPLAT_WEIGHTS
 #ifdef VERTEX_UVS_B
     let sw_rock = clamp(in.color.w, 0.0, 1.0);
     let sw_scree = clamp(in.uv_b.x, 0.0, 1.0);
@@ -1416,7 +1480,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             layer_wn[k] = pbr_input.world_normal;
 
             let wk = splat_weights[k];
-            if wk <= 0.004 {
+            if wk <= ASHLAR_SPLAT_WEIGHT_CUT {
                 continue;
             }
             let uv_cfg = ashlar_anti_tiling.splat_uv[k];
@@ -1429,7 +1493,19 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             let l_dy = raw_uv_dy * uv_cfg.xy;
             var l_pom_cavity = 1.0;
 
-            if has_tbn && props.z > 0.0 && (flags & 8u) != 0u && pom_dist_fade > 0.002 && wk > 0.06 {
+            // How far rock (`k == 1`) is given over to its side projections: nothing on
+            // a slope a UV can cover, all of it on a scarp. Known before any read, so
+            // that a full cliff does not pay for a UV read and march it then throws away.
+            let gn_len = length(pbr_input.world_normal);
+            let gn = select(vec3<f32>(0.0, 1.0, 0.0), pbr_input.world_normal / max(gn_len, 1e-5), gn_len > 1e-5);
+            let an = abs(gn);
+            var cliff_t = 0.0;
+            if k == 1 && ashlar_anti_tiling.splat_control.z > 0.5 {
+                cliff_t = smoothstep(0.76, 0.38, an.y);
+            }
+            let reads_uv = cliff_t < 0.999;
+
+            if reads_uv && has_tbn && props.z > 0.0 && (flags & 8u) != 0u && pom_dist_fade > 0.002 && wk > 0.06 {
                 let eff_depth = props.z * pom_dist_fade * smoothstep(0.06, 0.34, wk);
                 if eff_depth > 0.0004 {
                     let steepness = max(raw_steep, 0.28);
@@ -1451,9 +1527,16 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
                 }
             }
 
-            var read = ashlar_read_splat_uv(k, flags, l_uv, l_dx, l_dy);
+            var read: AshlarSplatRead;
+            read.base_color = vec3<f32>(1.0);
+            read.normal = vec3<f32>(0.0, 0.0, 1.0);
+            read.orm = vec3<f32>(1.0);
+            read.height = 0.5;
+            if reads_uv {
+                read = ashlar_read_splat_uv(k, flags, l_uv, l_dx, l_dy);
+            }
             var wn = pbr_input.world_normal;
-            if has_tbn && (flags & 2u) != 0u {
+            if reads_uv && has_tbn && (flags & 2u) != 0u {
                 var nt = read.normal;
                 if double_sided && !is_front {
                     nt = -nt;
@@ -1465,57 +1548,56 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
 
             // Steep-slope world triplanar projection for rock (`k == 1`) so cliffs
             // never stretch heightfield UVs down vertical scarps.
-            if k == 1 && ashlar_anti_tiling.splat_control.z > 0.5 {
-                let gn_len = length(pbr_input.world_normal);
-                let gn = select(vec3<f32>(0.0, 1.0, 0.0), pbr_input.world_normal / max(gn_len, 1e-5), gn_len > 1e-5);
-                let an = abs(gn);
-                let cliff_t = smoothstep(0.76, 0.38, an.y);
-                if cliff_t > 0.01 {
-                    let wp = in.world_position.xyz;
-                    let sgn_x = select(-1.0, 1.0, gn.x >= 0.0);
-                    let sgn_z = select(-1.0, 1.0, gn.z >= 0.0);
-                    let uv_zy = vec2<f32>(-sgn_x * wp.z, -wp.y) * uv_cfg.xy + uv_cfg.zw;
-                    let dx_zy = vec2<f32>(-sgn_x * wp_dx.z, -wp_dx.y) * uv_cfg.xy;
-                    let dy_zy = vec2<f32>(-sgn_x * wp_dy.z, -wp_dy.y) * uv_cfg.xy;
-                    let uv_xy = vec2<f32>(sgn_z * wp.x, -wp.y) * uv_cfg.xy + uv_cfg.zw;
-                    let dx_xy = vec2<f32>(sgn_z * wp_dx.x, -wp_dx.y) * uv_cfg.xy;
-                    let dy_xy = vec2<f32>(sgn_z * wp_dy.x, -wp_dy.y) * uv_cfg.xy;
+            if cliff_t > 0.01 {
+                let wp = in.world_position.xyz;
+                let sgn_x = select(-1.0, 1.0, gn.x >= 0.0);
+                let sgn_z = select(-1.0, 1.0, gn.z >= 0.0);
+                let uv_zy = vec2<f32>(-sgn_x * wp.z, -wp.y) * uv_cfg.xy + uv_cfg.zw;
+                let dx_zy = vec2<f32>(-sgn_x * wp_dx.z, -wp_dx.y) * uv_cfg.xy;
+                let dy_zy = vec2<f32>(-sgn_x * wp_dy.z, -wp_dy.y) * uv_cfg.xy;
+                let uv_xy = vec2<f32>(sgn_z * wp.x, -wp.y) * uv_cfg.xy + uv_cfg.zw;
+                let dx_xy = vec2<f32>(sgn_z * wp_dx.x, -wp_dx.y) * uv_cfg.xy;
+                let dy_xy = vec2<f32>(sgn_z * wp_dy.x, -wp_dy.y) * uv_cfg.xy;
 
-                    let wx = pow(an.x, 4.0);
-                    let wz = pow(an.z, 4.0);
-                    let w_lat_sum = max(wx + wz, 1e-5);
-                    let lat_x = wx / w_lat_sum;
-                    let lat_z = wz / w_lat_sum;
+                let wx = pow(an.x, 4.0);
+                let wz = pow(an.z, 4.0);
+                let w_lat_sum = max(wx + wz, 1e-5);
+                let lat_x = wx / w_lat_sum;
+                let lat_z = wz / w_lat_sum;
 
-                    var side_col = vec3<f32>(0.0);
-                    var side_orm = vec3<f32>(0.0);
-                    var side_h = 0.0;
-                    var side_wn = vec3<f32>(0.0);
+                var side_col = vec3<f32>(0.0);
+                var side_orm = vec3<f32>(0.0);
+                var side_h = 0.0;
+                var side_wn = vec3<f32>(0.0);
 
-                    if lat_x > 0.02 {
-                        let rx = ashlar_read_splat_uv(1, flags, uv_zy, dx_zy, dy_zy);
-                        side_col += lat_x * rx.base_color;
-                        side_orm += lat_x * rx.orm;
-                        side_h += lat_x * rx.height;
-                        let wn_x = normalize(vec3<f32>(gn.x, gn.y + rx.normal.y, gn.z - sgn_x * rx.normal.x));
-                        side_wn += lat_x * wn_x;
-                    }
-                    if lat_z > 0.02 {
-                        let rz = ashlar_read_splat_uv(1, flags, uv_xy, dx_xy, dy_xy);
-                        side_col += lat_z * rz.base_color;
-                        side_orm += lat_z * rz.orm;
-                        side_h += lat_z * rz.height;
-                        let wn_z = normalize(vec3<f32>(gn.x + sgn_z * rz.normal.x, gn.y + rz.normal.y, gn.z));
-                        side_wn += lat_z * wn_z;
-                    }
-                    read.base_color = mix(read.base_color, side_col, cliff_t);
-                    read.orm = mix(read.orm, side_orm, cliff_t);
-                    read.height = mix(read.height, side_h, cliff_t);
-                    wn = normalize(mix(wn, normalize(side_wn), cliff_t));
+                if lat_x > 0.02 {
+                    let rx = ashlar_read_splat_uv(1, flags, uv_zy, dx_zy, dy_zy);
+                    side_col += lat_x * rx.base_color;
+                    side_orm += lat_x * rx.orm;
+                    side_h += lat_x * rx.height;
+                    let wn_x = normalize(vec3<f32>(gn.x, gn.y + rx.normal.y, gn.z - sgn_x * rx.normal.x));
+                    side_wn += lat_x * wn_x;
                 }
+                if lat_z > 0.02 {
+                    let rz = ashlar_read_splat_uv(1, flags, uv_xy, dx_xy, dy_xy);
+                    side_col += lat_z * rz.base_color;
+                    side_orm += lat_z * rz.orm;
+                    side_h += lat_z * rz.height;
+                    let wn_z = normalize(vec3<f32>(gn.x + sgn_z * rz.normal.x, gn.y + rz.normal.y, gn.z));
+                    side_wn += lat_z * wn_z;
+                }
+                // All of it where the UV read was skipped, so none of the
+                // skipped read's neutral values come through.
+                let side_t = select(1.0, cliff_t, reads_uv);
+                read.base_color = mix(read.base_color, side_col, side_t);
+                read.orm = mix(read.orm, side_orm, side_t);
+                read.height = mix(read.height, side_h, side_t);
+                wn = normalize(mix(wn, normalize(side_wn), side_t));
             }
 
-            layer_albedo[k] = tint_cfg.rgb * read.base_color * mix(1.0, l_pom_cavity, 0.45);
+            // The relief's cavity is occlusion, and occlusion is what indirect light is
+            // multiplied by. It stays out of the albedo, which direct light reads too.
+            layer_albedo[k] = tint_cfg.rgb * read.base_color;
             layer_rough[k] = tint_cfg.w * read.orm.y;
             layer_metal[k] = props.y * read.orm.z;
             layer_ao[k] = read.orm.x * l_pom_cavity;
@@ -1534,8 +1616,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         var raw_b = vec4<f32>(0.0);
         for (var k = 0; k < 4; k++) {
             let wk = splat_weights[k];
-            if wk > 0.004 {
-                let gate = smoothstep(0.004, 0.035, wk);
+            if wk > ASHLAR_SPLAT_WEIGHT_CUT {
+                let gate = smoothstep(ASHLAR_SPLAT_WEIGHT_CUT, ASHLAR_SPLAT_WEIGHT_FULL, wk);
                 let above = max(scores[k] - (max_score - blend_window), 0.0) / blend_window;
                 raw_b[k] = pow(above, 1.35) * gate;
             }
@@ -1569,8 +1651,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         let seam_mix = clamp(1.0 - dominant, 0.0, 0.5);
         let transition_ao = 1.0 - seam_mix * 0.28;
 
+        // The seam between layers is occlusion too, and goes where the cavity went.
         pbr_input.material.base_color = vec4<f32>(
-            pbr_input.material.base_color.rgb * out_albedo * mix(1.0, transition_ao, 0.45),
+            pbr_input.material.base_color.rgb * out_albedo,
             pbr_input.material.base_color.a,
         );
         pbr_input.diffuse_occlusion *= out_ao * transition_ao;
@@ -1580,8 +1663,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             pbr_input.N = normalize(out_wn);
         }
     }
-#endif
-    if !is_splat {
+#else
+    // A wall, floor or prop: its own four maps, through the lattice.
+    {
         let base_uv = (pbr_input.material.uv_transform * vec3<f32>(in.uv, 1.0)).xy;
         let uv_dx = dpdx(base_uv);
         let uv_dy = dpdy(base_uv);
@@ -1632,10 +1716,10 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             let lum = dot(read.base_color.rgb, vec3<f32>(0.299, 0.587, 0.114));
             surface_height = clamp(0.5 + (lum - 0.5) * 0.24 - (1.0 - read.orm.x) * 0.52, 0.0, 1.0);
         }
-        pbr_input.material.base_color *= vec4<f32>(
-            read.base_color.rgb * mix(1.0, pom_cavity, 0.45),
-            read.base_color.a,
-        );
+        // The relief's cavity is occlusion, and occlusion is what indirect
+        // light is multiplied by. It stays out of the albedo, which direct
+        // light reads too.
+        pbr_input.material.base_color *= read.base_color;
         pbr_input.diffuse_occlusion *= read.orm.x * pom_cavity;
         pbr_input.material.perceptual_roughness *= read.orm.y;
         pbr_input.material.metallic *= read.orm.z;
@@ -1650,6 +1734,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         }
 #endif
     }
+#endif
 #endif
     // The game's shade colour, outside the UV guard so a mesh without UVs takes it too.
     pbr_input.diffuse_occlusion *= ashlar_anti_tiling.shade.xyz;
@@ -2026,7 +2111,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let glass_trans = clamp(ashlar_anti_tiling.lobe_glass.x, 0.0, 1.0);
     let glass_thick = clamp(ashlar_anti_tiling.lobe_glass.y, 0.05, 4.0);
     let glass_ior = max(ashlar_anti_tiling.lobe_glass.z, 1.0);
-    let glass_glow = clamp(ashlar_anti_tiling.lobe_glass.w, 0.0, 2.0);
+    let glass_glow = clamp(ashlar_anti_tiling.lobe_glass.w, 0.0, 4.0);
     let is_stained_glass = glass_trans > 0.002 && !is_water;
 
     let raw_pigment = max(smart_color, vec3<f32>(0.0));
@@ -2047,8 +2132,10 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         );
         pbr_input.specular_occlusion *= mix(1.0, 0.24, matte_keep);
     }
-    let is_thin_leaf = (ashlar_anti_tiling.surface_polish.z < 0.5 && !is_stained_glass && !has_sheen)
-        || translucency > 0.005;
+    // A leaf is what its material says it is, by a flag of its own. Whether a
+    // surface holds puddles says nothing about it: a window, a banner and a
+    // fence hold none either, and are not matte.
+    let is_thin_leaf = (u32(round(ashlar_anti_tiling.flags.x)) & ASHLAR_FLAG_THIN_LEAF) != 0u;
     if !is_water && is_thin_leaf {
         smart_rough = max(smart_rough, 0.64);
         pbr_input.material.reflectance = mix(
@@ -2068,7 +2155,12 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         pbr_input.specular_occlusion *= 0.28;
     }
     if !is_water && abs(aniso_strength) > 0.005 {
-        // Attenuate base isotropic specular proportionally so the anisotropic GGX lobe conserves energy.
+        // Dim the isotropic reflection of the environment, which is all that
+        // specular occlusion reaches: Bevy applies it to indirect specular
+        // only. The isotropic highlight of every direct light is still drawn
+        // at full strength and the anisotropic lobe below is added on top of
+        // it, so a brushed surface reflects more light than falls on it. That
+        // is what the lobe looks like today, not a conservation of energy.
         pbr_input.specular_occlusion *= mix(1.0, 0.20, abs(aniso_strength));
     }
 
@@ -2279,7 +2371,15 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             }
         }
 
-        let sky_hemi = (sum_light_rad * 0.08 + vec3<f32>(180.0 * view.exposure)) * sky_gate * lobe_ao;
+        // The sky these lobes reflect and pass on is not read from anywhere:
+        // it is taken to be as bright as the scene's ambient light and
+        // environment map say the scene is, so it goes dark when they do.
+        var sky_luminance = lights.ambient_color.rgb;
+        if light_probes.view_cubemap_index >= 0 {
+            sky_luminance += vec3<f32>(light_probes.intensity_for_view * ASHLAR_SKY_SHARE);
+        }
+        let sky_rad = sky_luminance * view.exposure;
+        let sky_hemi = (sum_light_rad * 0.08 + sky_rad) * sky_gate * lobe_ao;
         if coat_strength > 0.002 {
             let r_coat = reflect(-pbr_input.V, coat_n);
             let coat_sky_up = smoothstep(-0.15, 0.65, r_coat.y);
@@ -2295,7 +2395,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             lobe_accum += sky_hemi * sheen_rgb * (graze_sheen * 1.45 * (1.0 - f_coat_v * 0.80));
         }
         if glass_pane > 0.005 {
-            let sky_glass = (sum_light_rad * 0.14 + vec3<f32>(280.0 * view.exposure))
+            let sky_glass = (sum_light_rad * 0.14 + sky_rad * ASHLAR_GLASS_SKY)
                 * mix(0.25, 1.0, sky_gate);
             lobe_accum += beer_t * sky_glass
                 * ((0.55 + 0.45 * glass_glow) * glass_pane * glass_trans * (1.0 - f_glass));
@@ -2317,7 +2417,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             let sss_rgb = ashlar_anti_tiling.subsurface.rgb;
             let sss_dist = ashlar_anti_tiling.subsurface.w;
             let sss_pow = max(ashlar_anti_tiling.surface_polish.x, 1.0);
-            let is_thin_sheet = ashlar_anti_tiling.surface_polish.z < 0.5 && !is_stained_glass;
+            // A sheet lit from behind shows it on its front: a leaf, or
+            // anything else drawn from both sides.
+            let is_thin_sheet = (is_thin_leaf || double_sided_mat) && !is_stained_glass;
             let thinness = mix(0.38, 1.0, smoothstep(0.18, 0.88, local_ao)) + convex_edge * 0.32;
             let pigment = mix(vec3<f32>(0.34), clamp(smart_color * 2.1, vec3<f32>(0.04), vec3<f32>(1.15)), 0.62) * sss_rgb;
             let view_z = dot(

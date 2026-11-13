@@ -63,8 +63,11 @@ use ashlar::{
 use ashlar_manifold::{ManifoldMesher, mesh_building};
 use bevy::render::{
     RenderApp,
+    error_handler::{RenderErrorHandler, RenderErrorPolicy},
     render_resource::{CachedPipelineState, PipelineCache, PipelineDescriptor},
+    settings::{WgpuFeatures, WgpuLimits, WgpuSettings, WgpuSettingsPriority},
 };
+use bevy::shader::ShaderCacheError;
 use bevy::{
     app::{TaskPoolOptions, TaskPoolPlugin},
     camera::{ClearColorConfig, RenderTarget, ScalingMode},
@@ -449,6 +452,10 @@ struct Rig {
     /// A depth prepass and nothing else, which is the one prepass whose
     /// fragment stage a masked surface runs without a colour target.
     depth: bool,
+    /// A device held to WebGL2's limits, and the web demo's camera on it: an
+    /// environment map, which is two more textures in every fragment stage.
+    /// What a browser would refuse, wgpu refuses here.
+    webgl2: bool,
 }
 
 impl Rig {
@@ -502,7 +509,25 @@ impl Rig {
             ..Self::default()
         }
     }
+
+    /// The plainest camera on a device held to WebGL2's limits.
+    fn webgl2() -> Self {
+        Self {
+            webgl2: true,
+            ..Self::default()
+        }
+    }
 }
+
+/// What wgpu refused outright while a studio drew.
+///
+/// A pipeline whose shader does not compile lands in the `PipelineCache`,
+/// which [`Studio::pipeline_errors`] reads. A pipeline *layout* over a device
+/// limit does not: wgpu reports it to the device, Bevy stops rendering, and
+/// the frame a case is waiting for never comes. This is where that report is
+/// kept, so the case can fail on what was said and not on a timeout.
+#[derive(Resource, Default)]
+struct Refused(Vec<String>);
 
 /// Where the camera draws, so that the capture can ask for the same image.
 #[derive(Resource)]
@@ -535,7 +560,15 @@ impl Studio {
                 brightness: AMBIENT_LUX,
                 ..default()
             })
-            .init_resource::<Captured>();
+            .init_resource::<Captured>()
+            .init_resource::<Refused>()
+            .insert_resource(RenderErrorHandler(|error, main_world, _| {
+                main_world
+                    .resource_mut::<Refused>()
+                    .0
+                    .push(error.description.clone());
+                RenderErrorPolicy::StopRendering
+            }));
         if rig.deferred {
             // Before `DefaultPlugins`, which only `init_resource`s this and so
             // leaves an insert alone. What it changes is what
@@ -551,6 +584,23 @@ impl Studio {
                     // the case looks at the cache, and not two frames
                     // later.
                     synchronous_pipeline_compilation: true,
+                    render_creation: if rig.webgl2 {
+                        // What `WGPU_SETTINGS_PRIO=webgl2` asks Bevy for:
+                        // wgpu's own WebGL2 limits, on whatever adapter this
+                        // machine has, and no optional feature but one. The
+                        // baked height map is 16-bit, which WebGL2 has only as
+                        // an extension (`EXT_texture_norm16`); it is asked for
+                        // here because the limits are what this rig is about.
+                        WgpuSettings {
+                            priority: WgpuSettingsPriority::WebGL2,
+                            limits: WgpuLimits::downlevel_webgl2_defaults(),
+                            features: WgpuFeatures::TEXTURE_FORMAT_16BIT_NORM,
+                            ..default()
+                        }
+                        .into()
+                    } else {
+                        default()
+                    },
                     ..default()
                 })
                 .set(AssetPlugin {
@@ -609,6 +659,7 @@ impl Studio {
         let mut settled = 0;
         while frames < FRAMES && settled < SETTLE {
             self.app.update();
+            self.fail_on_refusal();
             frames += 1;
             settled = if ready(self.app.world()) {
                 settled + 1
@@ -631,6 +682,7 @@ impl Studio {
             );
         while frames < FRAMES && self.app.world().resource::<Captured>().0.is_none() {
             self.app.update();
+            self.fail_on_refusal();
             frames += 1;
         }
         let captured = self
@@ -642,6 +694,16 @@ impl Studio {
             .unwrap_or_else(|| panic!("no frame came back from the target in {frames} frames"));
         println!("  drew in {frames} frames");
         Frame::of(&captured)
+    }
+
+    /// Stop the case on the first thing wgpu refused; see [`Refused`].
+    fn fail_on_refusal(&self) {
+        let refused = &self.app.world().resource::<Refused>().0;
+        assert!(
+            refused.is_empty(),
+            "wgpu refused what this scene asked of it:\n{}",
+            refused.join("\n")
+        );
     }
 
     /// Every pipeline the render world failed to build, named and explained.
@@ -661,6 +723,15 @@ impl Studio {
         cache
             .pipelines()
             .filter_map(|pipeline| match &pipeline.state {
+                // Not a failure: a shader that has not arrived yet, which the
+                // cache queues again every frame. Bevy's own buffer-update
+                // pipeline can still be waiting on one when a short case
+                // ends. A surface whose own shader never arrived does not
+                // draw, and the patches say so.
+                CachedPipelineState::Err(
+                    ShaderCacheError::ShaderNotLoaded(_)
+                    | ShaderCacheError::ShaderImportNotYetAvailable,
+                ) => None,
                 CachedPipelineState::Err(error) => {
                     Some(format!("{}: {error}", label_of(&pipeline.descriptor)))
                 }
@@ -767,7 +838,12 @@ fn ready(world: &World) -> bool {
 /// straight down the view axis so that a normal map has something to do with
 /// the picture, and shadows are off because nothing here casts one that any
 /// patch is inside.
-fn aim(mut commands: Commands, rig: Res<Rig>, target: Res<Target>) {
+fn aim(
+    mut commands: Commands,
+    rig: Res<Rig>,
+    target: Res<Target>,
+    mut images: ResMut<Assets<Image>>,
+) {
     let mut camera = commands.spawn((
         Camera3d::default(),
         Camera {
@@ -803,6 +879,17 @@ fn aim(mut commands: Commands, rig: Res<Rig>, target: Res<Target>) {
     }
     if rig.g_buffer {
         camera.insert(DeferredPrepass);
+    }
+    if rig.webgl2 {
+        // Dim, so the key light still draws the picture: what is under test
+        // is that the two cubemaps are bound, not what they add.
+        let sky = images.add(ashlar_bevy::environment::sky_environment_cubemap(false));
+        camera.insert(bevy::light::EnvironmentMapLight {
+            diffuse_map: sky.clone(),
+            specular_map: sky,
+            intensity: AMBIENT_LUX,
+            ..default()
+        });
     }
     commands.spawn((
         DirectionalLight {
@@ -1240,6 +1327,606 @@ fn stained_glass_transmission_reaches_the_frame_without_pipeline_errors() {
     }
 }
 
+// --------------------------------------------------------------------------
+// What the surface shader computes, read off the frame
+// --------------------------------------------------------------------------
+
+/// A flat face where a slab's front stands: Bevy's rectangle, with the
+/// tangents a normal map is read in.
+fn face_mesh() -> Mesh {
+    let [width, height, _] = slab();
+    let mut mesh = Mesh::from(Rectangle::new(width, height));
+    mesh.generate_tangents()
+        .expect("a rectangle carries what tangents are made from");
+    mesh
+}
+
+/// The two surface materials a case made by hand, one per face.
+#[derive(Resource)]
+struct Faces {
+    left: ashlar_bevy::anti_tiling::AntiTilingMaterial,
+    right: ashlar_bevy::anti_tiling::AntiTilingMaterial,
+}
+
+/// Where the key light stands in a case that moves it: the direction to it.
+#[derive(Resource, Clone, Copy)]
+struct KeyFrom(Vec3);
+
+/// Put [`Faces`] where the slabs stand and the key light where [`KeyFrom`] says.
+fn spawn_faces(
+    mut commands: Commands,
+    faces: Res<Faces>,
+    key: Res<KeyFrom>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<ashlar_bevy::anti_tiling::AntiTilingMaterial>>,
+    mut lights: Query<&mut Transform, With<DirectionalLight>>,
+) {
+    let mesh = meshes.add(face_mesh());
+    let [width, _, _] = slab();
+    for (left, material) in [(LEFT, &faces.left), (RIGHT, &faces.right)] {
+        commands.spawn((
+            Mesh3d(mesh.clone()),
+            MeshMaterial3d(materials.add(material.clone())),
+            Transform::from_xyz(left + width / 2.0, 0.0, 0.0),
+        ));
+    }
+    for mut light in &mut lights {
+        *light = Transform::from_translation(key.0 * 8.0).looking_at(Vec3::ZERO, Vec3::Y);
+    }
+}
+
+/// Draw `faces` in `studio`, lit from `key`, and hand back the frame.
+fn draw_faces(what: &str, studio: &mut Studio, faces: Faces, key: Vec3) -> Frame {
+    studio
+        .app
+        .add_plugins(ashlar_bevy::anti_tiling::AntiTilingPlugin)
+        .insert_resource(faces)
+        .insert_resource(KeyFrom(key))
+        .add_systems(PostStartup, spawn_faces);
+    let frame = studio.draw();
+    let errors = studio.pipeline_errors();
+    assert!(
+        errors.is_empty(),
+        "{what}: pipelines failed:\n{}",
+        errors.join("\n")
+    );
+    frame
+}
+
+/// Texels to a side of the relief maps.
+const RELIEF: u16 = 64;
+
+/// How steep the relief's normal map is: its slope a unit of height gradient.
+const RELIEF_DEPTH: f32 = 0.1;
+
+/// A height field that repeats once a tile, and its gradient in `(u, v)`.
+///
+/// Three waves at three angles, so that the field turned a quarter is a
+/// different picture and a normal turned the wrong way is a wrong one.
+fn relief(u: f32, v: f32) -> (f32, Vec2) {
+    use std::f32::consts::TAU;
+    let (along, skew, cross) = (TAU * u, TAU * (u + 2.0 * v), TAU * (3.0 * u - v));
+    let height = 0.5 + 0.17 * along.sin() + 0.13 * skew.sin() + 0.08 * cross.cos();
+    let slope = Vec2::new(
+        TAU * (0.17 * along.cos() + 0.13 * skew.cos() - 0.24 * cross.sin()),
+        TAU * (0.26 * skew.cos() + 0.08 * cross.sin()),
+    );
+    (height, slope)
+}
+
+/// [`relief`] as a height image and the normal map of the same surface.
+///
+/// The normal is in the convention Bevy reads: red along `u`, green *up* the
+/// image, which is against `v`. A surface rising along `u` leans its normal
+/// back against `u`; one rising down the image leans it up the image.
+fn relief_maps() -> (Image, Image) {
+    use bevy::{
+        asset::RenderAssetUsages,
+        image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor},
+        render::render_resource::{Extent3d, TextureDimension},
+    };
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped into 0..=255 before it is cast"
+    )]
+    let code = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let texels = usize::from(RELIEF) * usize::from(RELIEF);
+    let mut heights = Vec::with_capacity(texels * 4);
+    let mut normals = Vec::with_capacity(texels * 4);
+    for y in 0..RELIEF {
+        for x in 0..RELIEF {
+            let (height, slope) = relief(
+                (f32::from(x) + 0.5) / f32::from(RELIEF),
+                (f32::from(y) + 0.5) / f32::from(RELIEF),
+            );
+            heights.extend([code(height), code(height), code(height), 255]);
+            let normal =
+                Vec3::new(-RELIEF_DEPTH * slope.x, RELIEF_DEPTH * slope.y, 1.0).normalize();
+            normals.extend(normal.to_array().map(|lane| code(lane * 0.5 + 0.5)));
+            normals.push(255);
+        }
+    }
+    let image = |data: Vec<u8>| {
+        let mut image = Image::new(
+            Extent3d {
+                width: u32::from(RELIEF),
+                height: u32::from(RELIEF),
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            data,
+            TextureFormat::Rgba8Unorm,
+            RenderAssetUsages::default(),
+        );
+        image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+            address_mode_u: ImageAddressMode::Repeat,
+            address_mode_v: ImageAddressMode::Repeat,
+            mag_filter: ImageFilterMode::Linear,
+            min_filter: ImageFilterMode::Linear,
+            ..default()
+        });
+        image
+    };
+    (image(heights), image(normals))
+}
+
+/// How the shading of the lit face follows the relief shown on the other.
+///
+/// The two faces carry the same UVs, so the lattice cuts both the same way and
+/// a pixel of one is the same texels as the pixel a slab's pitch along on the
+/// other. The left face shows the height it reads, unlit. The right is lit from
+/// up and to the right through the normal map. Where the left's height rises
+/// toward the light the right must be darker, because that slope faces away:
+/// the number is the correlation of the two, and a normal map that agrees
+/// with its height field makes it strongly negative.
+fn relief_agreement(rotate: bool) -> f32 {
+    let what = if rotate {
+        "relief, quarter turns"
+    } else {
+        "relief, no turns"
+    };
+    let mut studio = Studio::open(Rig::plain());
+    let (height, normal) = {
+        let (height, normal) = relief_maps();
+        let mut images = studio.app.world_mut().resource_mut::<Assets<Image>>();
+        (images.add(height), images.add(normal))
+    };
+    let settings = ashlar::AntiTiling {
+        rotate,
+        cells_per_repeat: 3.0,
+        macro_strength: 0.0,
+        ..ashlar::AntiTiling::default()
+    };
+    // Two repeats a face, and square, which is what lets a read turn.
+    let uv_transform = bevy::math::Affine2::from_scale(Vec2::splat(2.0));
+    let faces = Faces {
+        left: ashlar_bevy::anti_tiling::anti_tile(
+            StandardMaterial {
+                base_color_texture: Some(height),
+                unlit: true,
+                uv_transform,
+                ..default()
+            },
+            &settings,
+        ),
+        right: ashlar_bevy::anti_tiling::anti_tile(
+            StandardMaterial {
+                normal_map_texture: Some(normal),
+                perceptual_roughness: 1.0,
+                uv_transform,
+                ..default()
+            },
+            &settings,
+        ),
+    };
+    let frame = draw_faces(
+        what,
+        &mut studio,
+        faces,
+        Vec3::new(1.0, 1.0, 1.2).normalize(),
+    );
+
+    let (min, max) = patch_of(LEFT);
+    let [x0, y0, x1, y1] = pixels_of(min, max);
+    let (min, max) = patch_of(RIGHT);
+    let pitch = pixels_of(min, max)[0] - x0;
+    let height = |x: u32, y: u32| linear_of(frame.pixels[(y * SIDE + x) as usize][0]);
+    let mut pairs = Vec::new();
+    // Three pixels either way: the frame holds eight bits a lane, and the
+    // height's step from one pixel to the next is only a few of its codes.
+    let reach = 3;
+    for y in y0 + reach..y1 - reach {
+        for x in x0 + reach..x1 - reach {
+            // Rising to the right and up the frame, which is toward the light.
+            let rise = height(x + reach, y) - height(x - reach, y) + height(x, y - reach)
+                - height(x, y + reach);
+            let lit = frame.pixels[(y * SIDE + x + pitch) as usize];
+            let shade = luma([linear_of(lit[0]), linear_of(lit[1]), linear_of(lit[2])]);
+            pairs.push((rise, shade));
+        }
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a pixel count below the frame's own, which f32 holds exactly"
+    )]
+    let count = pairs.len() as f32;
+    let mean = pairs
+        .iter()
+        .fold((0.0, 0.0), |sum, pair| (sum.0 + pair.0, sum.1 + pair.1));
+    let mean = (mean.0 / count, mean.1 / count);
+    let (mut cross, mut rises, mut shades) = (0.0_f32, 0.0_f32, 0.0_f32);
+    for (rise, shade) in pairs {
+        cross += (rise - mean.0) * (shade - mean.1);
+        rises += (rise - mean.0).powi(2);
+        shades += (shade - mean.1).powi(2);
+    }
+    let agreement = cross / (rises * shades).sqrt().max(1e-9);
+    println!("  {what}: shading against rise {agreement:.3}");
+    agreement
+}
+
+/// A read the lattice turns a quarter must turn its normal the same way.
+///
+/// With turns off the lattice only shifts each read, and the shading follows
+/// the relief: that is the control, and it also says the fixture's normal map
+/// is in the convention the shader reads. With turns on, half the lattice
+/// reads the maps a quarter or three quarters round. If their normals are
+/// turned back the wrong way the slope there comes out negated, bumps shade as
+/// dents, and the agreement over the whole face falls toward nothing.
+#[test]
+#[ignore = "needs a GPU: `just draw`"]
+fn a_turned_read_turns_its_normal_with_it() {
+    let straight = relief_agreement(false);
+    let turned = relief_agreement(true);
+    assert!(
+        straight < -0.5,
+        "the control does not shade its own relief, so the fixture is wrong: {straight:.3}"
+    );
+    assert!(
+        turned < 0.75 * straight,
+        "turned reads do not shade the relief they show: {turned:.3} against {straight:.3} unturned"
+    );
+}
+
+/// A sheet drawn from both sides is not thereby a leaf.
+///
+/// Two faces of one grey, semi-gloss material, lit straight down the view so
+/// each returns its whole highlight to the camera; the right one is
+/// double-sided. A leaf is shaded matte, with its roughness lifted and its
+/// reflectance pulled down, and a double-sided window, banner or fence that
+/// took that treatment by accident would lose two thirds of this patch.
+#[test]
+#[ignore = "needs a GPU: `just draw`"]
+fn a_double_sided_surface_keeps_its_highlight() {
+    let face = |double_sided: bool| {
+        let definition = MaterialDefinition {
+            roughness: 0.4,
+            double_sided,
+            ..MaterialDefinition::default()
+        };
+        ashlar_bevy::anti_tiling::ashlar_surface_for(
+            StandardMaterial {
+                base_color: Color::linear_rgb(0.2, 0.2, 0.2),
+                perceptual_roughness: 0.4,
+                double_sided,
+                cull_mode: (!double_sided).then_some(bevy::render::render_resource::Face::Back),
+                ..default()
+            },
+            &definition,
+        )
+    };
+    let what = "double-sided highlight";
+    let mut studio = Studio::open(Rig::plain());
+    let faces = Faces {
+        left: face(false),
+        right: face(true),
+    };
+    let frame = draw_faces(what, &mut studio, faces, Vec3::Z);
+    let (min, max) = patch_of(LEFT);
+    let one = frame.patch("one-sided", min, max);
+    let (min, max) = patch_of(RIGHT);
+    let two = frame.patch("two-sided", min, max);
+    println!("\n{what}:\n  {one}\n  {two}");
+    assert!(
+        one.peak() > MIN_LIT && one.peak() < 0.9,
+        "the one-sided face is unlit or clipped, so the comparison says nothing: {one}"
+    );
+    let ratio = two.mean[1] / one.mean[1];
+    assert!(
+        (0.95..=1.05).contains(&ratio),
+        "a double-sided face lost its highlight ({ratio:.3} of the one-sided face's): \
+         {two} against {one}"
+    );
+}
+
+/// Stained glass in a scene with no light in it is dark.
+///
+/// The glass's glow stands in for the sky behind the pane, and a sky is only
+/// as bright as the scene: with the key light at nothing, no ambient and no
+/// environment map there is nothing for the pane to pass on. What is left in
+/// the patch is the clear colour through the pane's alpha.
+#[test]
+#[ignore = "needs a GPU: `just draw`"]
+fn stained_glass_goes_dark_when_the_scene_does() {
+    let what = "stained glass, unlit scene";
+    let mut library = library();
+    let glass = library.materials.get_mut("test:brick").unwrap();
+    glass.base_color = [0.92, 0.16, 0.12];
+    glass.roughness = 0.08;
+    glass.stained_glass = Some(ashlar::StainedGlassProfile {
+        transmission: 0.84,
+        thickness: 0.65,
+        ior: 1.52,
+        glow: 0.45,
+    });
+    let mut studio = Studio::open(Rig::plain());
+    studio
+        .app
+        .insert_resource(GlobalAmbientLight {
+            brightness: 0.0,
+            ..default()
+        })
+        .add_plugins(ashlar_bevy::anti_tiling::AntiTilingPlugin)
+        .insert_resource(Shell {
+            meshed: mesh_building(
+                &building(false).expect("the studio is a valid building"),
+                &ManifoldMesher::default(),
+            )
+            .expect("the studio meshes"),
+            library,
+        })
+        .add_systems(Startup, spawn)
+        .add_systems(PostStartup, |mut lights: Query<&mut DirectionalLight>| {
+            for mut light in &mut lights {
+                light.illuminance = 0.0;
+            }
+        });
+    let frame = studio.draw();
+    let errors = studio.pipeline_errors();
+    assert!(
+        errors.is_empty(),
+        "{what}: pipelines failed:\n{}",
+        errors.join("\n")
+    );
+    let (min, max) = patch_of(RIGHT);
+    let pane = frame.patch("unlit pane", min, max);
+    println!("\n{what}:\n  {pane}");
+    let clear = CLEAR_CODES.map(linear_of).into_iter().fold(0.0, f32::max);
+    assert!(
+        pane.peak() < 2.0 * clear,
+        "{what}: the pane glows with nothing lighting it: {pane}"
+    );
+}
+
+/// The splatted slab's library with every layer the same plain grey.
+///
+/// A blend of four identical layers is that layer, so anything the blend zone
+/// shows that the pure ends do not was put there by the blend itself.
+fn write_even_splat_studio_assets(
+    root: &std::path::Path,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let prop_path = root.join("buildings/cooked_even_splat.ashlar");
+    let library_path = root.join("materials/even_splat.materials.ron");
+    std::fs::create_dir_all(prop_path.parent().unwrap()).unwrap();
+    let bytes = build_phase_b_splat_prop()
+        .write_cooked(&ashlar_content::mikktspace_tangents)
+        .expect("cooks splat terrain");
+    std::fs::write(&prop_path, bytes).unwrap();
+    let layer = || "test:even".to_owned();
+    let materials = [
+        (
+            layer(),
+            MaterialDefinition {
+                base_color: [0.5, 0.5, 0.5],
+                roughness: 1.0,
+                surface: Surface::Plain,
+                ..MaterialDefinition::default()
+            },
+        ),
+        (
+            "test:splat-terrain".to_owned(),
+            MaterialDefinition {
+                base_color: [1.0, 1.0, 1.0],
+                roughness: 1.0,
+                anti_tiling: Some(ashlar::AntiTiling {
+                    stochastic: false,
+                    macro_strength: 0.0,
+                    ..ashlar::AntiTiling::default()
+                }),
+                terrain_splat: Some(ashlar::TerrainSplat {
+                    layers: [layer(), layer(), layer(), layer()],
+                    // The widest blend there is, so the zone fills a patch.
+                    height_sharpness: 0.05,
+                    triplanar_rock: false,
+                }),
+                ..MaterialDefinition::default()
+            },
+        ),
+    ]
+    .into_iter()
+    .collect();
+    std::fs::create_dir_all(library_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &library_path,
+        ron::to_string(&MaterialLibrary { materials }).unwrap(),
+    )
+    .unwrap();
+    (prop_path, library_path)
+}
+
+/// A blend between two terrain layers is not darker in direct light.
+///
+/// The seam between layers is a little occluded, and occlusion is what
+/// indirect light is multiplied by. Under the key light alone, with no ambient
+/// at all, a blend of four identical grey layers must be the grey of either
+/// end. The ends differ slightly in gloss, turf being matte and a lane not, so
+/// the blend is held to the mean of the two.
+#[test]
+#[ignore = "needs a GPU: `just draw`"]
+fn a_terrain_blend_is_not_darker_in_direct_light() {
+    let what = "even splat, key light only";
+    let (prop_path, library_path) = write_even_splat_studio_assets(std::path::Path::new(assets()));
+    let mut studio = Studio::open(Rig::plain());
+    studio
+        .app
+        .insert_resource(GlobalAmbientLight {
+            brightness: 0.0,
+            ..default()
+        })
+        .add_plugins(ashlar_bevy::baked::AshlarPlugin::default())
+        .add_systems(
+            Startup,
+            |mut commands: Commands, server: Res<AssetServer>| {
+                commands.spawn(ashlar_bevy::baked::AshlarBuilding {
+                    building: server.load("buildings/cooked_even_splat.ashlar"),
+                    materials: server.load("materials/even_splat.materials.ron"),
+                });
+            },
+        );
+    let frame = studio.draw();
+    let errors = studio.pipeline_errors();
+    assert!(
+        errors.is_empty(),
+        "{what}: pipelines failed:\n{}",
+        errors.join("\n")
+    );
+    let turf = frame.patch("pure turf end", [-1.65, -0.65], [-0.90, 0.65]);
+    let blend = frame.patch("blend zone", [-0.12, -0.65], [0.12, 0.65]);
+    let lane = frame.patch("pure lane end", [0.90, -0.65], [1.65, 0.65]);
+    println!("\n{what}:\n  {turf}\n  {blend}\n  {lane}");
+    for patch in [&turf, &blend, &lane] {
+        assert!(!is_magenta(patch.mean), "{what}: magenta: {patch}");
+        assert!(patch.peak() > MIN_LIT, "{what}: unlit: {patch}");
+    }
+    let ends = f32::midpoint(turf.mean[1], lane.mean[1]);
+    let ratio = blend.mean[1] / ends;
+    assert!(
+        (0.985..=1.015).contains(&ratio),
+        "{what}: the blend zone is {ratio:.3} of its ends in direct light: \
+         {blend} against {turf} and {lane}"
+    );
+    let _ = std::fs::remove_file(&prop_path);
+    let _ = std::fs::remove_file(&library_path);
+}
+
+/// Rock on a scarp is read from its side projections alone.
+///
+/// The slab stands upright, so to the terrain it is a cliff, and its right
+/// end is all rock: there the UV read is skipped and the two world-space
+/// projections are the whole of what the layer says. The rock wears the
+/// brick's maps, so the end must come out brick, figured and lit. This guards
+/// the skip, and passes with or without it: what the skip saves is samples,
+/// which a frame does not show.
+#[test]
+#[ignore = "needs a GPU: `just draw`"]
+fn rock_on_a_scarp_is_drawn_from_its_side_projections() {
+    let what = "triplanar rock, full cliff";
+    let root = std::path::Path::new(assets());
+    let (_, library_path) = write_phase_b_splat_studio_assets(root);
+    let prop_path = root.join("buildings/cooked_splat_terrain.ashlar");
+    std::fs::write(
+        &prop_path,
+        build_splat_prop(1)
+            .write_cooked(&ashlar_content::mikktspace_tangents)
+            .expect("cooks splat terrain"),
+    )
+    .unwrap();
+    // The same library, with the brick's maps on the rock layer.
+    let mut library: MaterialLibrary =
+        ron::from_str(&std::fs::read_to_string(&library_path).unwrap()).unwrap();
+    let brick = library.materials["test:brick"].clone();
+    library.materials.insert("test:rock".to_owned(), brick);
+    std::fs::write(&library_path, ron::to_string(&library).unwrap()).unwrap();
+
+    let mut studio = Studio::open(Rig::plain());
+    studio
+        .app
+        .add_plugins(ashlar_bevy::baked::AshlarPlugin::default())
+        .add_systems(
+            Startup,
+            |mut commands: Commands, server: Res<AssetServer>| {
+                commands.spawn(ashlar_bevy::baked::AshlarBuilding {
+                    building: server.load("buildings/cooked_splat_terrain.ashlar"),
+                    materials: server.load("materials/phase_b_splat.materials.ron"),
+                });
+            },
+        );
+    let frame = studio.draw();
+    let errors = studio.pipeline_errors();
+    assert!(
+        errors.is_empty(),
+        "{what}: pipelines failed:\n{}",
+        errors.join("\n")
+    );
+    let rock = frame.patch("rock on a scarp", [0.90, -0.65], [1.65, 0.65]);
+    println!("\n{what}:\n  {rock}");
+    assert!(!is_magenta(rock.mean), "{what}: magenta: {rock}");
+    assert!(rock.clear < 0.01, "{what}: clear leaked: {rock}");
+    assert!(rock.peak() > MIN_LIT, "{what}: unlit: {rock}");
+    assert!(
+        rock.mean[0] > 1.2 * rock.mean[1] && rock.figure > MIN_FIGURE,
+        "{what}: the scarp is not the brick its rock layer wears: {rock}"
+    );
+    let _ = std::fs::remove_file(&prop_path);
+    let _ = std::fs::remove_file(&library_path);
+}
+
+/// A wall and a terrain, each drawn on a device held to WebGL2's limits.
+///
+/// The wall binds all four of its maps and the terrain all four of its
+/// arrays, on a camera with an environment map: the web demo's. A fragment
+/// stage there may sample sixteen textures across every bind group of its
+/// pipeline, and a surface over that is refused when its pipeline layout is
+/// made, which [`Studio::draw`] reports. `tests/web_limits.rs` holds the
+/// count; this holds that the pipelines it counts are built, and draw.
+///
+/// It runs in a process of its own, which it starts itself. Bevy asks once a
+/// process whether storage buffers exist and keeps the answer
+/// (`bevy_render::storage_buffers_are_unsupported`), so a WebGL2 device opened
+/// after any other case's is handed layouts with storage buffers in them and
+/// refuses those instead. The first device of a fresh process is asked
+/// honestly.
+#[test]
+#[ignore = "needs a GPU: `just draw`"]
+fn a_wall_and_a_terrain_draw_on_a_device_held_to_webgl2_limits() {
+    const ALONE: &str = "ASHLAR_DRAW_IN_ITS_OWN_PROCESS";
+    if std::env::var_os(ALONE).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "--nocapture",
+                "a_wall_and_a_terrain_draw_on_a_device_held_to_webgl2_limits",
+            ])
+            .env(ALONE, "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "the case failed in its own process");
+        return;
+    }
+    let mut library = library();
+    let brick = library.materials.get_mut("test:brick").unwrap();
+    brick.anti_tiling = Some(ashlar::AntiTiling::default());
+    brick.parallax_depth = 0.02;
+    let mut studio = Studio::open(Rig::webgl2());
+    studio
+        .app
+        .add_plugins(ashlar_bevy::anti_tiling::AntiTilingPlugin);
+    drawn_slabs(
+        "a wall with four maps, WebGL2 limits",
+        &mut studio,
+        false,
+        library,
+    );
+
+    let (prop_path, library_path) =
+        write_phase_b_splat_studio_assets(std::path::Path::new(assets()));
+    splat_terrain_case("4-layer splat terrain, WebGL2 limits", Rig::webgl2());
+    let _ = std::fs::remove_file(&prop_path);
+    let _ = std::fs::remove_file(&library_path);
+}
+
 fn cooked_v2_slabs(what: &str, rig: Rig) {
     let root = std::path::Path::new(assets());
     let building_rel = "buildings/cooked_studio.ashlar";
@@ -1465,6 +2152,12 @@ fn pom_height_depth_prepass_water_and_surface_wind_reach_the_frame() {
 }
 
 fn build_phase_b_splat_prop() -> ashlar::prop::Prop {
+    build_splat_prop(3)
+}
+
+/// The splatted slab: one welded grid whose weights ramp from turf (layer 0)
+/// at the left to layer `far` at the right.
+fn build_splat_prop(far: usize) -> ashlar::prop::Prop {
     use ashlar::glam::DVec3;
 
     let cols = 25_usize;
@@ -1494,8 +2187,10 @@ fn build_phase_b_splat_prop() -> ashlar::prop::Prop {
                 reason = "clamped into 0..=255"
             )]
             let road = (u * 255.0).round() as u8;
-            let turf = 255_u8.saturating_sub(road);
-            splats.push(u32::from_le_bytes([turf, 0, 0, road]));
+            let mut weights = [0_u8; 4];
+            weights[0] = 255_u8.saturating_sub(road);
+            weights[far] = road;
+            splats.push(u32::from_le_bytes(weights));
         }
     }
     let mut indices = Vec::with_capacity((cols - 1) * (rows - 1) * 6);
@@ -1659,62 +2354,68 @@ fn a_cooked_splatted_terrain_blends_grass_and_brick_by_height_without_geometry_s
             Rig::prepass(),
         ),
     ] {
-        let mut studio = Studio::open(rig);
-        studio
-            .app
-            .add_plugins(ashlar_bevy::baked::AshlarPlugin::default())
-            .add_systems(
-                Startup,
-                |mut commands: Commands, server: Res<AssetServer>| {
-                    commands.spawn(ashlar_bevy::baked::AshlarBuilding {
-                        building: server.load("buildings/cooked_splat_terrain.ashlar"),
-                        materials: server.load("materials/phase_b_splat.materials.ron"),
-                    });
-                },
-            );
-        let frame = studio.draw();
-        let errors = studio.pipeline_errors();
-        assert!(
-            errors.is_empty(),
-            "{what}: pipelines failed:\n{}",
-            errors.join("\n")
-        );
-
-        let sky = frame.patch("background", SKY.0, SKY.1);
-        let grass_patch = frame.patch("splat pure grass", [-1.65, -0.65], [-0.90, 0.65]);
-        let mid_patch = frame.patch("splat height blend", [-0.30, -0.65], [0.30, 0.65]);
-        let brick_patch = frame.patch("splat pure brick", [0.90, -0.65], [1.65, 0.65]);
-        println!("\n{what}:\n  {sky}\n  {grass_patch}\n  {mid_patch}\n  {brick_patch}");
-
-        assert!(sky.clear > 0.99, "{what}: sky dirty: {sky}");
-        for patch in [&grass_patch, &mid_patch, &brick_patch] {
-            assert!(!is_magenta(patch.mean), "{what}: magenta: {patch}");
-            assert!(patch.clear < 0.01, "{what}: clear leaked: {patch}");
-            assert!(patch.peak() > MIN_LIT, "{what}: unlit: {patch}");
-        }
-        assert!(
-            grass_patch.mean[1] > grass_patch.mean[0]
-                && grass_patch.mean[1] > 2.5 * grass_patch.mean[2],
-            "{what}: turf side is not olive-green grass: {grass_patch}"
-        );
-        assert!(
-            brick_patch.mean[0] > 1.2 * brick_patch.mean[1],
-            "{what}: road side is not red-warm brick: {brick_patch}"
-        );
-        let grass_rg = grass_patch.mean[0] / grass_patch.mean[1].max(1e-5);
-        let mid_rg = mid_patch.mean[0] / mid_patch.mean[1].max(1e-5);
-        let brick_rg = brick_patch.mean[0] / brick_patch.mean[1].max(1e-5);
-        assert!(
-            mid_rg > grass_rg * 1.15 && mid_rg < brick_rg * 0.96,
-            "{what}: transition zone did not blend between grass ({grass_rg:.3}) and brick ({brick_rg:.3}): {mid_rg:.3} ({mid_patch})"
-        );
-        assert!(
-            mid_patch.figure > MIN_FIGURE && mid_patch.figure > grass_patch.figure,
-            "{what}: height-modulated transition collapsed to flat blur instead of stone/grass relief: {mid_patch} vs {grass_patch}"
-        );
+        splat_terrain_case(what, rig);
     }
     let _ = std::fs::remove_file(&prop_path);
     let _ = std::fs::remove_file(&library_path);
+}
+
+/// The splatted slab of [`write_phase_b_splat_studio_assets`] drawn on `rig`:
+/// grass at one end, brick at the other, and a blend between that is neither.
+fn splat_terrain_case(what: &str, rig: Rig) {
+    let mut studio = Studio::open(rig);
+    studio
+        .app
+        .add_plugins(ashlar_bevy::baked::AshlarPlugin::default())
+        .add_systems(
+            Startup,
+            |mut commands: Commands, server: Res<AssetServer>| {
+                commands.spawn(ashlar_bevy::baked::AshlarBuilding {
+                    building: server.load("buildings/cooked_splat_terrain.ashlar"),
+                    materials: server.load("materials/phase_b_splat.materials.ron"),
+                });
+            },
+        );
+    let frame = studio.draw();
+    let errors = studio.pipeline_errors();
+    assert!(
+        errors.is_empty(),
+        "{what}: pipelines failed:\n{}",
+        errors.join("\n")
+    );
+
+    let sky = frame.patch("background", SKY.0, SKY.1);
+    let grass_patch = frame.patch("splat pure grass", [-1.65, -0.65], [-0.90, 0.65]);
+    let mid_patch = frame.patch("splat height blend", [-0.30, -0.65], [0.30, 0.65]);
+    let brick_patch = frame.patch("splat pure brick", [0.90, -0.65], [1.65, 0.65]);
+    println!("\n{what}:\n  {sky}\n  {grass_patch}\n  {mid_patch}\n  {brick_patch}");
+
+    assert!(sky.clear > 0.99, "{what}: sky dirty: {sky}");
+    for patch in [&grass_patch, &mid_patch, &brick_patch] {
+        assert!(!is_magenta(patch.mean), "{what}: magenta: {patch}");
+        assert!(patch.clear < 0.01, "{what}: clear leaked: {patch}");
+        assert!(patch.peak() > MIN_LIT, "{what}: unlit: {patch}");
+    }
+    assert!(
+        grass_patch.mean[1] > grass_patch.mean[0]
+            && grass_patch.mean[1] > 2.5 * grass_patch.mean[2],
+        "{what}: turf side is not olive-green grass: {grass_patch}"
+    );
+    assert!(
+        brick_patch.mean[0] > 1.2 * brick_patch.mean[1],
+        "{what}: road side is not red-warm brick: {brick_patch}"
+    );
+    let grass_rg = grass_patch.mean[0] / grass_patch.mean[1].max(1e-5);
+    let mid_rg = mid_patch.mean[0] / mid_patch.mean[1].max(1e-5);
+    let brick_rg = brick_patch.mean[0] / brick_patch.mean[1].max(1e-5);
+    assert!(
+        mid_rg > grass_rg * 1.15 && mid_rg < brick_rg * 0.96,
+        "{what}: transition zone did not blend between grass ({grass_rg:.3}) and brick ({brick_rg:.3}): {mid_rg:.3} ({mid_patch})"
+    );
+    assert!(
+        mid_patch.figure > MIN_FIGURE && mid_patch.figure > grass_patch.figure,
+        "{what}: height-modulated transition collapsed to flat blur instead of stone/grass relief: {mid_patch} vs {grass_patch}"
+    );
 }
 
 fn build_paired_shelter_prop(
@@ -1945,7 +2646,7 @@ fn atmosphere_sky_dome_shifts_between_midday_sunset_and_night_on_gpu() {
         AshlarAtmosphere, AshlarSkyMaterial, AtmospherePlugin, sky_dome_bundle,
     };
 
-    let render_sky = |atmo: AshlarAtmosphere| -> (Patch, Patch) {
+    let render_sky = |atmo: AshlarAtmosphere, stops_down: f32| -> (Patch, Patch) {
         let mut studio = Studio::open(Rig::prepass());
         studio
             .app
@@ -1957,8 +2658,14 @@ fn atmosphere_sky_dome_shifts_between_midday_sunset_and_night_on_gpu() {
                       mut meshes: ResMut<Assets<Mesh>>,
                       mut std_mats: ResMut<Assets<StandardMaterial>>,
                       mut sky_mats: ResMut<Assets<AshlarSkyMaterial>>,
-                      mut cams: Query<(&mut Transform, &mut Projection), With<Camera3d>>| {
-                    for (mut tf, mut proj) in &mut cams {
+                      mut cams: Query<
+                    (Entity, &mut Transform, &mut Projection),
+                    With<Camera3d>,
+                >| {
+                    for (camera, mut tf, mut proj) in &mut cams {
+                        commands.entity(camera).insert(bevy::camera::Exposure {
+                            ev100: bevy::camera::Exposure::default().ev100 + stops_down,
+                        });
                         *proj = Projection::Perspective(PerspectiveProjection {
                             fov: 1.0,
                             near: 0.1,
@@ -1996,9 +2703,11 @@ fn atmosphere_sky_dome_shifts_between_midday_sunset_and_night_on_gpu() {
         )
     };
 
-    let (day_sky, day_fg) = render_sky(AshlarAtmosphere::day());
-    let (sunset_sky, sunset_fg) = render_sky(AshlarAtmosphere::golden_hour_sunset());
-    let (night_sky, night_fg) = render_sky(AshlarAtmosphere::night());
+    let (day_sky, day_fg) = render_sky(AshlarAtmosphere::day(), 0.0);
+    let (sunset_sky, sunset_fg) = render_sky(AshlarAtmosphere::golden_hour_sunset(), 0.0);
+    let (night_sky, night_fg) = render_sky(AshlarAtmosphere::night(), 0.0);
+    // The same day through a camera stopped down by one: half the light.
+    let (dim_sky, _) = render_sky(AshlarAtmosphere::day(), 1.0);
     println!(
         "\nphase-d sky dome:\n  day: {day_sky} | fg={day_fg}\n  sunset: {sunset_sky} | fg={sunset_fg}\n  night: {night_sky} | fg={night_fg}"
     );
@@ -2029,6 +2738,15 @@ fn atmosphere_sky_dome_shifts_between_midday_sunset_and_night_on_gpu() {
     assert!(
         night_sky.peak() < day_sky.peak() * 0.25 && night_sky.mean[2] > night_sky.mean[0],
         "night sky must drop to dark nocturnal indigo: night={night_sky} vs day={day_sky}"
+    );
+    // The dome is drawn in the scene's light, so it answers the camera's
+    // exposure as every lit surface under it does. One stop is a factor of
+    // two; the slack is for the few cloud texels that clip at full exposure.
+    let stop = day_sky.mean[2] / dim_sky.mean[2].max(1e-5);
+    println!("  one stop down: {dim_sky}  (day / dim = {stop:.3})");
+    assert!(
+        (1.8..=2.2).contains(&stop),
+        "a camera stopped down by one must halve the sky: day={day_sky} vs dim={dim_sky}"
     );
 }
 

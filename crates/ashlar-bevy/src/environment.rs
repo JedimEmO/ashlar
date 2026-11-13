@@ -11,7 +11,9 @@
 //! [`AshlarAtmosphere`] resource and [`AtmospherePlugin`]:
 //! - **Real-time WGSL Sky Dome** ([`AshlarSkyDome`] + [`AshlarSkyMaterial`]):
 //!   rendered directly onto the reversed-Z far plane (`clip.z = 0.0`,
-//!   `depth_write_enabled = false`, no prepass or shadow-pass pollution) with
+//!   `depth_write_enabled = false`, no prepass or shadow-pass pollution), in
+//!   the scene's light, so it follows the camera's exposure as the lit
+//!   surfaces under it do (its palette is written for Bevy's default), with
 //!   Rayleigh + Henyey-Greenstein Mie scattering, limb-darkened solar/lunar
 //!   discs, a Planck-tinted nocturnal starfield, and wind-drifted clouds that
 //!   thicken automatically with [`AshlarWetness`].
@@ -928,6 +930,27 @@ mod tests {
             let bytes = image.data.as_ref().expect("cubemap bytes");
             assert_eq!(bytes.len(), (CUBEMAP_SIDE * CUBEMAP_SIDE * 6 * 8) as usize);
         }
+    }
+
+    /// The dome multiplies its palette by the view's exposure over the one
+    /// the palette is written for. That one is a literal in the shader, and
+    /// has to be Bevy's default or a default camera would draw another sky.
+    #[test]
+    fn the_dome_follows_exposure_from_bevys_default() {
+        let authored: f32 = SKY_WGSL
+            .lines()
+            .find_map(|line| line.strip_prefix("const SKY_AUTHORED_EXPOSURE: f32 = "))
+            .and_then(|rest| rest.trim_end_matches(';').parse().ok())
+            .expect("sky.wgsl names the exposure its palette is written for");
+        let default = bevy::camera::Exposure::default().exposure();
+        assert!(
+            (authored / default - 1.0).abs() < 1e-3,
+            "the palette is written for {authored}, Bevy's default camera exposes at {default}"
+        );
+        assert!(
+            SKY_WGSL.contains("view.exposure / SKY_AUTHORED_EXPOSURE"),
+            "the dome's radiance does not read the view's exposure"
+        );
     }
 
     #[test]
