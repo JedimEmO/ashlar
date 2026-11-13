@@ -1084,23 +1084,26 @@ impl TerrainSplat {
     }
 }
 
-/// View-dependent backlit subsurface scattering and convex-terminator wrap
-/// scatter profile (`AshlarSurfaceMaterial`).
+/// Wrap scatter, which stands in for subsurface scattering
+/// (`AshlarSurfaceMaterial`).
 ///
-/// Combines a view-aligned forward Mie phase lobe (`dot(V, -(L + N * distortion))^power`)
-/// for thin backlit foliage, fronds, reeds, snow crests and translucent cloth
-/// with chromatic wrap-diffuse softening across shadow terminators, gated by
-/// baked `sky_visibility` so enclosed interiors stay free of outdoor sun leaks.
+/// Part of each directional light's diffuse is moved from the lit side past
+/// the terminator and none is added. Not light transport. Shut out where the
+/// baked sky visibility is low. Not drawn on a definition with
+/// `diffuse_transmission`, whose scatter is the light Bevy passes through the
+/// sheet.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SubsurfaceProfile {
-    /// Linear RGB subsurface transmission & scatter spectrum, each channel in `0..=2`.
+    /// Tint of the light moved past the terminator, each channel in `0..=2`.
+    /// Scaled down so no channel is above one.
     pub color: [f32; 3],
-    /// Overall subsurface scatter intensity in `0..=1`.
+    /// How much of the diffuse term follows the wrapped cosine instead of
+    /// Lambert's, in `0..=1`.
     pub strength: f32,
-    /// Surface-normal distortion applied to the transmitted light vector in `0..=1`.
+    /// How far the light wraps past the terminator, in `0..=1`.
     pub distortion: f32,
-    /// Forward Mie phase exponent in `1..=16` (`2` = broad isotropic glow, `6` = tight solar rim).
+    /// Not read. Still checked to be in `1..=16`.
     pub power: f32,
 }
 
@@ -1219,12 +1222,17 @@ impl AnisotropyProfile {
 
 /// Retroreflective grazing microfibre cloth sheen lobe (Charlie distribution) for
 /// woven banners, velvet, brocade, wool and felt (`AshlarSurfaceMaterial`).
+///
+/// Drawn for directional, point and spot lights and the environment; what is
+/// under it is dimmed by the sheen's albedo.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SheenProfile {
-    /// Linear RGB grazing microfibre sheen tint, each channel in `0..=2`.
+    /// Linear RGB grazing microfibre sheen tint, each channel in `0..=2`,
+    /// clamped to one.
     pub color: [f32; 3],
-    /// Microfibre sheen roughness in `0.05..=1` (`0.2` = tight satin rim, `0.6` = soft wool/velvet).
+    /// Microfibre sheen roughness in `0.05..=1` (`0.2` = tight satin rim,
+    /// `0.6` = soft wool/velvet), drawn at no less than 0.2.
     pub roughness: f32,
 }
 
@@ -1255,9 +1263,9 @@ impl SheenProfile {
     }
 }
 
-/// Thin-walled coloured stained-glass transmission and backlit jewel-radiance
-/// profile (`AshlarSurfaceMaterial`), automatically masked out on metallic lead
-/// cames so metalwork stays solid while dielectric panes transmit coloured light.
+/// Stained glass through Bevy's specular transmission (`AshlarSurfaceMaterial`):
+/// the pane shows what is behind it, refracted and tinted. Lead cames, metal in
+/// the graph, stay solid. Give the camera `Hdr`.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct StainedGlassProfile {
@@ -1267,7 +1275,8 @@ pub struct StainedGlassProfile {
     pub thickness: f32,
     /// Refractive index in `1..=2.5` (`1.52` = crown cathedral glass).
     pub ior: f32,
-    /// Backlit directional and sky jewel-radiance multiplier in `0..=4`.
+    /// Haze, in `0..=4`: `glow / (1 + glow)` of the transmitted light is
+    /// scattered in the glass and lit from behind by every light.
     pub glow: f32,
 }
 
@@ -1425,8 +1434,8 @@ pub struct MaterialDefinition {
     /// see [`TerrainSplat`]. Skipped when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terrain_splat: Option<TerrainSplat>,
-    /// Optional view-dependent backlit subsurface scattering and terminator
-    /// wrap-scatter profile; see [`SubsurfaceProfile`]. Skipped when absent.
+    /// Optional wrap scatter, which stands in for subsurface scattering; see
+    /// [`SubsurfaceProfile`]. Skipped when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subsurface: Option<SubsurfaceProfile>,
     /// Optional explicit strength in `0..=2` for horizon specular/normal
@@ -1446,8 +1455,8 @@ pub struct MaterialDefinition {
     /// [`SheenProfile`]. Skipped when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sheen: Option<SheenProfile>,
-    /// Optional thin-walled coloured stained-glass transmission and jewel-glow
-    /// profile; see [`StainedGlassProfile`]. Skipped when absent.
+    /// Optional stained glass through Bevy's specular transmission; see
+    /// [`StainedGlassProfile`]. Skipped when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stained_glass: Option<StainedGlassProfile>,
 }

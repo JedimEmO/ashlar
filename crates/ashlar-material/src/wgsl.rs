@@ -49,9 +49,30 @@
 //! compiling one, and by the conformance test the plan puts after it.
 //!
 //! [`emit_compute`] has no such split. A compute kernel imports nothing, so
-//! what it emits is what is validated, and it is the same surface function over
-//! the same bindings evaluated at texel centres — which is what the conformance
-//! test dispatches and what a GPU bake would.
+//! what it emits is what is validated: the same expression over the same
+//! bindings evaluated at texel centres, which is what the conformance test
+//! dispatches and what a GPU bake does.
+//!
+//! # Two arithmetics
+//!
+//! A GPU compiler may fuse a multiply into an add, reassociate a sum and reduce
+//! a sine's argument however it likes, and WGSL has no way to forbid it. That
+//! is a unit in the last place, and the default library hashes cells with
+//! `fract(sin(x) * 4375.31)`, which turns a unit into another brick. So the
+//! text comes in two arithmetics ([`Arithmetic`]):
+//!
+//! - **Pinned**, which every compute emitter writes unless told otherwise:
+//!   each rounding pinned so the driver cannot rewrite it, a correctly rounded
+//!   division and square root, and [`trig`](crate::trig)'s sine. A GPU bake is
+//!   then the CPU bake per cell, which is what the conformance suite's bake
+//!   comparison asserts.
+//! - **Plain**, which is what the fragment stage always writes: plain
+//!   operators, the guarded helpers above over WGSL's own division and square
+//!   root, `dot`, and the built-in `sin` and `cos`. [`emit_compute_with`] puts
+//!   it in a kernel, and the conformance suite dispatches every primitive op and
+//!   node that way as well as pinned, so the fragment's arithmetic is still
+//!   compared with the interpreter — within the budget a driver's rounding
+//!   needs, not bit for bit.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -82,6 +103,12 @@ pub const FIRST_TEXTURE_BINDING: u32 = 101;
 /// bindings; a compute dispatch has neither, so [`emit_compute`] declares one
 /// small uniform of its own just below the parameter block.
 pub const INPUTS_BINDING: u32 = 99;
+
+/// Bytes a compute kernel's `AshlarInputs` block occupies: the world position
+/// and the time, the world normal and the cut flag, and a `u32` that must be
+/// zero — the opaque zero every exact sum and product is pinned with — padded
+/// to the block's sixteen-byte alignment.
+pub const COMPUTE_INPUTS_SIZE: usize = 48;
 
 /// The binding the compute kernel writes its answers into.
 pub const OUTPUT_BINDING: u32 = 0;
@@ -214,6 +241,34 @@ pub enum MeshInputs {
     Planes,
 }
 
+/// How a compute kernel writes its arithmetic: as the interpreter's, pinned
+/// operation for operation, or as the fragment stage's.
+///
+/// A bake wants [`Self::Pinned`]: its answer is compared against the CPU bake
+/// and a GPU bake that drew another brick would be a different material. But
+/// pinning is the expensive part of a kernel's compile, and it makes the kernel
+/// run code a fragment stage never does, so there are two:
+///
+/// - [`Self::Pinned`], the default, is every sum, difference, product,
+///   quotient, `fract` and step of a `mix` pinned by `exact` so the driver
+///   can neither fuse nor reassociate it; a correctly rounded division, square
+///   root, smoothstep and normalise; and [`trig`](crate::trig)'s sine and
+///   cosine. Bit for bit the interpreter on the reference machine.
+/// - [`Self::Plain`] is the arithmetic the fragment stage writes, text for
+///   text: plain operators, the guarded [`Op::Div`], [`Op::Smoothstep`] and
+///   [`Op::Normalize`] helpers over WGSL's own division and square root, `dot`,
+///   and the built-in `sin` and `cos`. What a shader-delivered material draws,
+///   so it is what a test of the fragment's arithmetic dispatches; and a GPU
+///   bake that accepts the driver's rounding for half the compile time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Arithmetic {
+    /// The interpreter's arithmetic, pinned against the driver's rewrites.
+    #[default]
+    Pinned,
+    /// The fragment stage's arithmetic, as the driver compiles it.
+    Plain,
+}
+
 /// Which stage an emitted module is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
@@ -238,7 +293,23 @@ enum Flavour {
     Compute {
         /// The mip level every bound texture is read at.
         level: u32,
+        /// Whether the arithmetic is pinned to the interpreter's.
+        arithmetic: Arithmetic,
     },
+}
+
+impl Flavour {
+    /// Whether this text writes the interpreter's arithmetic, pinned, rather
+    /// than the fragment stage's.
+    fn pinned(self) -> bool {
+        matches!(
+            self,
+            Self::Compute {
+                arithmetic: Arithmetic::Pinned,
+                ..
+            }
+        )
+    }
 }
 
 /// Where one live parameter sits in the uniform block's bytes.
@@ -441,9 +512,16 @@ pub struct ComputeShader {
     resolution: u32,
     mesh: MeshInputs,
     level: u32,
+    arithmetic: Arithmetic,
 }
 
 impl ComputeShader {
+    /// Whether the kernel's arithmetic is pinned to the interpreter's or is the
+    /// fragment stage's; see [`Arithmetic`].
+    pub fn arithmetic(&self) -> Arithmetic {
+        self.arithmetic
+    }
+
     /// The whole module. It imports nothing, so this is also what is validated.
     pub fn module(&self) -> &str {
         &self.module
@@ -583,17 +661,23 @@ pub fn emit(partition: &Partition, stage: Stage) -> Result<Shader, GraphError> {
 /// Emit a compute kernel that evaluates the partition at the texel centres of a
 /// `resolution` square.
 ///
-/// The same surface function over the same bindings, dispatched
+/// The same expression over the same bindings, dispatched
 /// [`WORKGROUP`] by [`WORKGROUP`], writing one `vec4<f32>` per port per texel
-/// into a storage buffer. [`emit_compute_mesh`] and [`emit_compute_ports`] are
-/// the variants the GPU bake and `ashlar-bevy`'s conformance test dispatch.
+/// into a storage buffer. [`emit_compute_mesh`], [`emit_compute_ports`] and
+/// [`emit_compute_with`] are the variants the GPU bake and `ashlar-bevy`'s
+/// conformance test dispatch.
 ///
-/// Two things differ from the fragment flavour, and both are forced. A compute
+/// Three things differ from the fragment flavour. Two are forced: a compute
 /// stage has no derivatives, so a bound texture is read with
 /// `textureSampleLevel` at level zero — which is the level the CPU's own
-/// [`Plane`](crate::interp::Plane) is. And it has neither a view nor a mesh, so
+/// [`Plane`](crate::interp::Plane) is — and it has neither a view nor a mesh, so
 /// the four runtime inputs come from a small uniform of its own at
-/// [`INPUTS_BINDING`] instead of from Bevy's bindings.
+/// [`INPUTS_BINDING`] instead of from Bevy's bindings. The third is chosen: the
+/// arithmetic is [`Arithmetic::Pinned`] here, the interpreter's operation for
+/// operation, where a fragment stage leaves the driver free to fuse and
+/// reassociate and calls WGSL's own `sin`, `cos`, division and square root.
+/// [`emit_compute_with`] and [`Arithmetic::Plain`] give a kernel the fragment's
+/// arithmetic instead, which is what a test of the fragment dispatches.
 pub fn emit_compute(partition: &Partition, resolution: u32) -> Result<ComputeShader, GraphError> {
     require(
         crate::bake::in_range(resolution),
@@ -658,12 +742,41 @@ pub fn emit_compute_ports(
 /// being read and not of level 0; `resolution << level` is therefore the
 /// material's own resolution, and asking for a level past the end of that chain
 /// is refused here rather than silently clamped by the view.
+///
+/// The arithmetic is [`Arithmetic::Pinned`]; [`emit_compute_with`] says it.
 pub fn emit_compute_mesh(
     partition: &Partition,
     resolution: u32,
     ports: &[String],
     mesh: MeshInputs,
     level: u32,
+) -> Result<ComputeShader, GraphError> {
+    emit_compute_with(
+        partition,
+        resolution,
+        ports,
+        mesh,
+        level,
+        Arithmetic::Pinned,
+    )
+}
+
+/// [`emit_compute_mesh`] with the arithmetic written out.
+///
+/// [`Arithmetic::Pinned`] is what every other compute emitter writes: the
+/// kernel a bake dispatches, bit for bit the interpreter on the reference
+/// machine. [`Arithmetic::Plain`] writes the fragment stage's arithmetic into
+/// the same kernel, so that a harness can dispatch what a shader-delivered
+/// material actually draws with — its `ashlar_div`, its `ashlar_smoothstep`,
+/// its `sqrt` and `sin` — and a bake that would rather compile in half the time
+/// than match the CPU bake per cell can have that.
+pub fn emit_compute_with(
+    partition: &Partition,
+    resolution: u32,
+    ports: &[String],
+    mesh: MeshInputs,
+    level: u32,
+    arithmetic: Arithmetic,
 ) -> Result<ComputeShader, GraphError> {
     require(
         (1..=crate::bake::MAX_RESOLUTION).contains(&resolution),
@@ -691,7 +804,8 @@ pub fn emit_compute_mesh(
         ),
     )?;
     let layout = UniformLayout::of(partition.runtime().params());
-    let body = Body::build(partition, &layout, Flavour::Compute { level }, ports)?;
+    let flavour = Flavour::Compute { level, arithmetic };
+    let body = Body::build(partition, &layout, flavour, ports)?;
     let bindings = images(partition, &body.reads)?;
     let mut module = String::new();
     module.push_str(COMPUTE_BINDINGS);
@@ -721,6 +835,7 @@ pub fn emit_compute_mesh(
              array<vec4<f32>>;"
         );
     }
+    let _ = writeln!(module, "var<private> {OPAQUE_VAR}: u32;");
     module.push('\n');
     module.push_str(&core_text(&body, &layout, &bindings, "0"));
     module.push_str(&compute_entry(&body, resolution, mesh));
@@ -732,19 +847,23 @@ pub fn emit_compute_mesh(
         resolution,
         mesh,
         level,
+        arithmetic,
     })
 }
 
 /// The runtime inputs a compute dispatch has to be told, since it has neither a
 /// view nor a mesh to read them from.
 ///
-/// Laid out so that nothing pads: two `vec3<f32>`s each followed by the scalar
-/// that fits in the fourth lane, which is thirty-two bytes exactly.
+/// Two `vec3<f32>`s each followed by the scalar that fits in the fourth lane,
+/// and then `opaque`, which a dispatch writes as zero and [`exact`] pins every
+/// sum and product with: forty-eight bytes, [`COMPUTE_INPUTS_SIZE`], the last
+/// twelve of them padding.
 const COMPUTE_BINDINGS: &str = r"struct AshlarInputs {
     world_pos: vec3<f32>,
     time: f32,
     world_normal: vec3<f32>,
     cut_flag: f32,
+    opaque: u32,
 };
 
 ";
@@ -904,12 +1023,43 @@ enum Helper {
     Smoothstep(IrType),
     /// A normalisation that answers zero for a vector of length zero.
     Normalize(IrType),
+    /// The sine and cosine of [`trig`](crate::trig), which the interpreter
+    /// computes operation for operation; the built-ins reduce a large angle
+    /// however the GPU likes. Pinned kernels only.
+    Trig(IrType),
+    /// A value the compiler has to materialise as the `f32`s it rounded to.
+    /// Pinned kernels only: see [`exact`].
+    Exact(IrType),
+    /// A correctly rounded quotient, for [`Helper::ExactDiv`] and the other
+    /// exact helpers. Pinned kernels only.
+    Quotient(IrType),
+    /// A correctly rounded square root. Pinned kernels only.
+    Root(IrType),
+    /// A quotient by a divisor whose correctly rounded reciprocal is known.
+    QuotientBy(IrType),
+    /// [`Helper::Div`] through [`Helper::Quotient`].
+    ExactDiv(IrType),
+    /// [`Helper::Smoothstep`] with every step [`exact`].
+    ExactSmoothstep(IrType),
+    /// [`Helper::Normalize`] with the interpreter's dot product, square root
+    /// and division.
+    ExactNormalize(IrType),
 }
 
 impl Helper {
     fn text(self) -> String {
         match self {
             Self::Hash => HASH.to_owned(),
+            Self::Trig(width) => crate::trig::wgsl(wgsl_type(width), suffix(width), |value| {
+                splat(width, &literal(value))
+            }),
+            Self::Quotient(_)
+            | Self::QuotientBy(_)
+            | Self::Root(_)
+            | Self::ExactDiv(_)
+            | Self::ExactSmoothstep(_)
+            | Self::ExactNormalize(_)
+            | Self::Exact(_) => self.exact_text(),
             Self::Div(width) => {
                 let name = wgsl_type(width);
                 format!(
@@ -952,6 +1102,141 @@ impl Helper {
                     zero = zero(width),
                 )
             }
+        }
+    }
+
+    /// The helpers only a compute kernel carries, which [`exact`] and the
+    /// exact arithmetic in [`expression`] call.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per helper, each the WGSL text it is"
+    )]
+    fn exact_text(self) -> String {
+        match self {
+            Self::Quotient(width) => {
+                let name = wgsl_type(width);
+                let s = suffix(width);
+                // WGSL holds a division to 2.5 units in the last place, and the
+                // reference machine's differed from the interpreter's. One
+                // refinement by the residual `a - q * b`, which a fused
+                // multiply-add holds exactly (WGSL lets a driver split `fma`;
+                // the reference machine's does not here, and a split one would
+                // only leave the unrefined quotient's error) — over a `q` pinned by
+                // `exact`, or the compiler cancels `(a / b) * b` against `a` and
+                // the residual is zero — brings it to the correctly
+                // rounded quotient: the correction is a couple of units and is
+                // itself only off by a part in four million, so the sum rounds
+                // the interpreter's way unless the true quotient is within that
+                // of a tie. Outside the range where the residual could
+                // overflow or flush, the plain division stands.
+                format!(
+                    "fn ashlar_quotient_{s}(a: {name}, b: {name}) -> {name} {{\n    \
+                     let plain = ashlar_exact_{s}(a / b);\n    \
+                     let refined = fma(fma(-plain, b, a), {one} / b, plain);\n    \
+                     let tame = abs(b) > {small} & abs(b) < {large} & abs(a) < {large} & \
+                     abs(plain) < {large} & abs(plain) > {small};\n    \
+                     return select(plain, refined, tame);\n}}\n",
+                    one = splat(width, "1.0"),
+                    small = splat(width, "1e-30"),
+                    large = splat(width, "1e30"),
+                )
+            }
+            Self::QuotientBy(width) => {
+                let name = wgsl_type(width);
+                let s = suffix(width);
+                // The same refinement from a first guess that is already the
+                // product with the correctly rounded reciprocal.
+                format!(
+                    "fn ashlar_quotient_by_{s}(a: {name}, b: {name}, y: {name}) -> {name} {{\n    \
+                     let q0 = ashlar_exact_{s}(a * y);\n    \
+                     let refined = fma(fma(-q0, b, a), y, q0);\n    \
+                     return select(a / b, refined, abs(a) < {large} & abs(q0) > {small} & \
+                     abs(q0) < {large});\n}}\n",
+                    small = splat(width, "1e-30"),
+                    large = splat(width, "1e30"),
+                )
+            }
+            Self::Root(width) => {
+                let name = wgsl_type(width);
+                let s = suffix(width);
+                // The same idea for a square root: refine by the residual
+                // `x - s * s`, which a fused multiply-add has exactly, over an
+                // approximate `2 s`, which only scales the small correction.
+                format!(
+                    "fn ashlar_root_{s}(x: {name}) -> {name} {{\n    \
+                     let plain = ashlar_exact_{s}(sqrt(x));\n    \
+                     let refined = fma(fma(-plain, plain, x), {half} / plain, plain);\n    \
+                     let tame = x > {small} & x < {large};\n    \
+                     return select(plain, refined, tame);\n}}\n",
+                    half = splat(width, "0.5"),
+                    small = splat(width, "1e-30"),
+                    large = splat(width, "1e30"),
+                )
+            }
+            Self::ExactDiv(width) => {
+                let name = wgsl_type(width);
+                format!(
+                    "fn ashlar_div_{suffix}(a: {name}, b: {name}) -> {name} {{\n    \
+                     return select(ashlar_quotient_{suffix}(a, b), {zero}, b == {zero});\n}}\n",
+                    suffix = suffix(width),
+                    zero = zero(width),
+                )
+            }
+            Self::ExactSmoothstep(width) => {
+                let name = wgsl_type(width);
+                let s = suffix(width);
+                format!(
+                    "fn ashlar_smoothstep_{s}(low: {name}, high: {name}, x: {name}) -> {name} {{\n    \
+                     let t = min(max(ashlar_quotient_{s}(ashlar_exact_{s}(x - low), \
+                     ashlar_exact_{s}(high - low)), {zero}), {one});\n    \
+                     let rise = ashlar_exact_{s}({three} - ashlar_exact_{s}({two} * t));\n    \
+                     let ramp = ashlar_exact_{s}(ashlar_exact_{s}(t * t) * rise);\n    \
+                     return select(ramp, step(low, x), high == low);\n}}\n",
+                    zero = zero(width),
+                    one = splat(width, "1.0"),
+                    two = splat(width, "2.0"),
+                    three = splat(width, "3.0"),
+                )
+            }
+            Self::ExactNormalize(width) => {
+                let name = wgsl_type(width);
+                let s = suffix(width);
+                let square = match width {
+                    IrType::Float => "ashlar_exact_f32(a * a)".to_owned(),
+                    _ => exact_dot(width, "a", "a"),
+                };
+                let magnitude = match width {
+                    IrType::Float => "magnitude".to_owned(),
+                    _ => format!("{name}(magnitude)"),
+                };
+                format!(
+                    "fn ashlar_normalize_{s}(a: {name}) -> {name} {{\n    \
+                     let magnitude = ashlar_root_f32({square});\n    \
+                     return select(ashlar_quotient_{s}(a, {magnitude}), {zero}, magnitude == 0.0);\n}}\n",
+                    zero = zero(width),
+                )
+            }
+            Self::Exact(width) => {
+                let (name, bits) = match width {
+                    IrType::Float => ("f32", "u32"),
+                    IrType::Vec2 => ("vec2<f32>", "vec2<u32>"),
+                    IrType::Vec3 => ("vec3<f32>", "vec3<u32>"),
+                };
+                let opaque = match width {
+                    IrType::Float => OPAQUE_VAR.to_owned(),
+                    _ => format!("{bits}({OPAQUE_VAR})"),
+                };
+                format!(
+                    "fn ashlar_exact_{suffix}(x: {name}) -> {name} {{\n    \
+                     return bitcast<{name}>(bitcast<{bits}>(x) + {opaque});\n}}\n",
+                    suffix = suffix(width),
+                )
+            }
+            Self::Hash
+            | Self::Div(_)
+            | Self::Smoothstep(_)
+            | Self::Normalize(_)
+            | Self::Trig(_) => self.text(),
         }
     }
 }
@@ -1251,6 +1536,10 @@ fn port_width(port: &str) -> Option<IrType> {
 /// Every arm is the arithmetic [`interp::apply`](crate::interp) does, and where
 /// the two could differ the difference is in a helper rather than in a built-in
 /// that is nearly right.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one arm per op, a table that splitting would hide"
+)]
 fn expression(
     partition: &Partition,
     layout: &UniformLayout,
@@ -1275,6 +1564,14 @@ fn expression(
         .and_then(|id| ir.type_of(*id))
         .unwrap_or(inst.value_type);
     let (a, b, c) = (at(0), at(1), at(2));
+    // The value of an operand that is a literal.
+    let constant = |slot: usize| -> Option<f32> {
+        let id = inst.operands.as_slice().get(slot)?;
+        match ir.inst(*id)?.op {
+            Op::Const(value) => Some(value),
+            _ => None,
+        }
+    };
     Ok(match inst.op {
         Op::Const(value) => literal(value),
         Op::Uv => "uv".to_owned(),
@@ -1297,9 +1594,13 @@ fn expression(
             uses.cut_flag = true;
             "cut_flag".to_owned()
         }
-        Op::Add => format!("({a} + {b})"),
-        Op::Sub => format!("({a} - {b})"),
-        Op::Mul => format!("({a} * {b})"),
+        // Every sum as well as every product: a compiler that may rewrite
+        // `(a + b) + 7.13` as `a + (b + 7.13)` rounds a different number, and
+        // pinning only the sum with the constant in it leaves `a + b` free.
+        Op::Add => exact(flavour, width, format!("({a} + {b})"), helpers),
+        Op::Sub => exact(flavour, width, format!("({a} - {b})"), helpers),
+        Op::Mul => exact(flavour, width, format!("({a} * {b})"), helpers),
+        Op::Div if flavour.pinned() => exact_div(flavour, width, &a, &b, constant(1), helpers),
         Op::Div => {
             helpers.insert(Helper::Div(width));
             format!("ashlar_div_{}({a}, {b})", suffix(width))
@@ -1308,19 +1609,36 @@ fn expression(
         Op::Max => format!("max({a}, {b})"),
         Op::Abs => format!("abs({a})"),
         Op::Floor => format!("floor({a})"),
-        Op::Fract => format!("fract({a})"),
+        // Exact, but `x - floor(x)` to a compiler, which may then fold the
+        // subtraction into whatever subtracts from it next.
+        Op::Fract => exact(flavour, width, format!("fract({a})"), helpers),
+        Op::Sqrt if flavour.pinned() => {
+            exact_helpers(width, helpers);
+            format!("ashlar_root_{}({a})", suffix(width))
+        }
         Op::Sqrt => format!("sqrt({a})"),
         Op::Pow => format!("pow({a}, {b})"),
         Op::Exp2 => format!("exp2({a})"),
         Op::Log2 => format!("log2({a})"),
-        Op::Sin => format!("sin({a})"),
-        Op::Cos => format!("cos({a})"),
+        Op::Sin => trig(flavour, width, "sin", &a, helpers),
+        Op::Cos => trig(flavour, width, "cos", &a, helpers),
         Op::Atan2 => format!("atan2({a}, {b})"),
         // `mix` in WGSL is `a * (1 - t) + b * t`, which rounds differently.
+        Op::Mix if flavour.pinned() => {
+            let span = exact(flavour, width, format!("({b} - {a})"), helpers);
+            let step = exact(flavour, width, format!("({span} * {c})"), helpers);
+            exact(flavour, width, format!("({a} + {step})"), helpers)
+        }
         Op::Mix => format!("({a} + ({b} - {a}) * {c})"),
         Op::Step => format!("step({a}, {b})"),
         Op::Smoothstep => {
-            helpers.insert(Helper::Smoothstep(width));
+            let helper = if flavour.pinned() {
+                exact_helpers(width, helpers);
+                Helper::ExactSmoothstep(width)
+            } else {
+                Helper::Smoothstep(width)
+            };
+            helpers.insert(helper);
             format!("ashlar_smoothstep_{}({a}, {b}, {c})", suffix(width))
         }
         // `clamp` is this, except that WGSL leaves it indeterminate where the
@@ -1344,14 +1662,23 @@ fn expression(
         // and a scalar's dot product is a multiply.
         Op::Length => match width {
             IrType::Float => format!("abs({a})"),
+            _ if flavour.pinned() => root(&dot(flavour, width, &a, &a, helpers), helpers),
             _ => format!("sqrt(dot({a}, {a}))"),
         },
         Op::Dot => match width {
-            IrType::Float => format!("({a} * {b})"),
+            IrType::Float => exact(flavour, width, format!("({a} * {b})"), helpers),
+            _ if flavour.pinned() => dot(flavour, width, &a, &b, helpers),
             _ => format!("dot({a}, {b})"),
         },
         Op::Normalize => {
-            helpers.insert(Helper::Normalize(width));
+            let helper = if flavour.pinned() {
+                exact_helpers(width, helpers);
+                exact_helpers(IrType::Float, helpers);
+                Helper::ExactNormalize(width)
+            } else {
+                Helper::Normalize(width)
+            };
+            helpers.insert(helper);
             format!("ashlar_normalize_{}({a})", suffix(width))
         }
         Op::Sample(buffer) => sample(partition, flavour, buffer, &a)?,
@@ -1361,6 +1688,194 @@ fn expression(
         },
         Op::Extract(channel) => extract(&a, width, channel),
     })
+}
+
+/// The private the compute entry fills with a zero the compiler cannot see.
+const OPAQUE_VAR: &str = "ashlar_opaque";
+
+/// `text`, which rounds once to the `f32`s the interpreter rounds it to, made
+/// a value a compute kernel's compiler has to produce exactly that way.
+///
+/// A GPU compiler is allowed liberties with floating point that the
+/// interpreter is not, and the reference machine's takes them: it fuses a
+/// multiply into the add after it, folds `(x * a) * b` into `x * (a * b)` and
+/// `(x + a) + b` into `x + (a + b)`, and reads `fract(x) - y` as
+/// `x - (floor(x) + y)`. Each moves an answer by a unit in the last place,
+/// which is nothing to a colour — and everything to the shader hash
+/// `fract(sin(x) * 4375.31)` the default library draws its per-brick and
+/// per-board numbers from, which turns that unit into a different brick. Worse,
+/// the compiler makes the choice afresh wherever it inlines a value, so one
+/// kernel held two different hashes for the same cell and a `mix` between them
+/// answered neither.
+///
+/// So in a kernel with [`Arithmetic::Pinned`] — a bake, and every comparison of
+/// one — each sum, difference, product, quotient and `fract` goes through an
+/// integer add of `AshlarInputs::opaque`, a zero the compiler cannot know is
+/// zero because it is a uniform. No float rewrite can see through an integer op
+/// whose operand it does not know, so the value has to exist as the `f32` it
+/// rounded to, and the next op starts from that. It is not a comparison folded
+/// to a number, nor an exclusive-or: a compiler may version a function on a
+/// boolean, and two exclusive-ors with one value cancel. The price is the
+/// driver's compile time, which roughly doubles on a large bake. A fragment
+/// stage, and a kernel with [`Arithmetic::Plain`], is left alone: a fragment is
+/// drawn rather than compared, and it is where the cost would be paid every
+/// frame.
+fn exact(flavour: Flavour, width: IrType, text: String, helpers: &mut BTreeSet<Helper>) -> String {
+    if !flavour.pinned() {
+        return text;
+    }
+    helpers.insert(Helper::Exact(width));
+    format!("ashlar_exact_{}({text})", suffix(width))
+}
+
+/// A sine or cosine: the interpreter's own in a pinned kernel, and WGSL's in a
+/// fragment stage, where nothing could pin it — see [`trig`](crate::trig) — and
+/// in a plain kernel, which is the fragment's arithmetic.
+fn trig(
+    flavour: Flavour,
+    width: IrType,
+    name: &str,
+    a: &str,
+    helpers: &mut BTreeSet<Helper>,
+) -> String {
+    if !flavour.pinned() {
+        return format!("{name}({a})");
+    }
+    helpers.insert(Helper::Exact(width));
+    helpers.insert(Helper::Trig(width));
+    format!("ashlar_{name}_{}({a})", suffix(width))
+}
+
+/// The declaration of the private [`exact`] reads, for a module that is not an
+/// emitted kernel.
+pub(crate) fn opaque_declaration() -> String {
+    format!("var<private> {OPAQUE_VAR}: u32;\n")
+}
+
+/// [`Helper::Exact`]'s text, for a module that is not an emitted kernel.
+pub(crate) fn exact_helper(width: IrType) -> String {
+    Helper::Exact(width).text()
+}
+
+/// A division in a compute kernel: the interpreter's correctly rounded
+/// quotient, and zero where the divisor is zero.
+///
+/// A constant divisor is the common case — a texel count, a band width — and
+/// its reciprocal can be the correctly rounded one, written as a literal: a
+/// power of two then divides exactly as a multiply, and anything else needs one
+/// refinement from that product rather than a division first.
+fn exact_div(
+    flavour: Flavour,
+    width: IrType,
+    a: &str,
+    b: &str,
+    divisor: Option<f32>,
+    helpers: &mut BTreeSet<Helper>,
+) -> String {
+    match divisor.filter(|_| width == IrType::Float) {
+        Some(0.0) => zero(width),
+        Some(divisor) if divisor.is_normal() && (1.0 / divisor).is_normal() => {
+            let reciprocal = 1.0 / divisor;
+            if divisor.abs().to_bits().trailing_zeros() >= 23 {
+                exact(
+                    flavour,
+                    width,
+                    format!("({a} * {})", literal(reciprocal)),
+                    helpers,
+                )
+            } else {
+                exact_helpers(width, helpers);
+                exact(
+                    flavour,
+                    width,
+                    format!(
+                        "ashlar_quotient_by_f32({a}, {}, {})",
+                        literal(divisor),
+                        literal(reciprocal)
+                    ),
+                    helpers,
+                )
+            }
+        }
+        _ => {
+            exact_helpers(width, helpers);
+            helpers.insert(Helper::ExactDiv(width));
+            exact(
+                flavour,
+                width,
+                format!("ashlar_div_{}({a}, {b})", suffix(width)),
+                helpers,
+            )
+        }
+    }
+}
+
+/// The helpers every exact helper of one width calls.
+fn exact_helpers(width: IrType, helpers: &mut BTreeSet<Helper>) {
+    helpers.insert(Helper::Exact(width));
+    helpers.insert(Helper::Quotient(width));
+    helpers.insert(Helper::QuotientBy(width));
+    helpers.insert(Helper::Root(width));
+}
+
+/// A correctly rounded square root, for a pinned kernel.
+fn root(value: &str, helpers: &mut BTreeSet<Helper>) -> String {
+    exact_helpers(IrType::Float, helpers);
+    format!("ashlar_root_f32({value})")
+}
+
+/// [`dot`]'s compute spelling as text, for a helper body.
+fn exact_dot(width: IrType, a: &str, b: &str) -> String {
+    let lanes: &[&str] = match width {
+        IrType::Vec3 => &["x", "y", "z"],
+        _ => &["x", "y"],
+    };
+    let mut sum = String::new();
+    for lane in lanes {
+        let product = format!("ashlar_exact_f32({a}.{lane} * {b}.{lane})");
+        sum = if sum.is_empty() {
+            product
+        } else {
+            format!("ashlar_exact_f32({sum} + {product})")
+        };
+    }
+    sum
+}
+
+/// The dot product of two vectors in the order the interpreter adds it,
+/// `(x * x + y * y) + z * z`, rather than WGSL's `dot`, whose order and fusing
+/// are the implementation's: a pinned kernel's spelling of [`Op::Dot`].
+fn dot(
+    flavour: Flavour,
+    width: IrType,
+    a: &str,
+    b: &str,
+    helpers: &mut BTreeSet<Helper>,
+) -> String {
+    let lanes: &[&str] = match width {
+        IrType::Vec3 => &["x", "y", "z"],
+        _ => &["x", "y"],
+    };
+    let mut sum = String::new();
+    for lane in lanes {
+        let product = exact(
+            flavour,
+            IrType::Float,
+            format!("({a}.{lane} * {b}.{lane})"),
+            helpers,
+        );
+        sum = if sum.is_empty() {
+            product
+        } else {
+            exact(
+                flavour,
+                IrType::Float,
+                format!("({sum} + {product})"),
+                helpers,
+            )
+        };
+    }
+    sum
 }
 
 /// One texture read, swizzled to the lanes this binding owns and decoded if the
@@ -1425,7 +1940,7 @@ fn fetch(flavour: Flavour, image: u32, uv: &str) -> String {
         Flavour::Fragment => {
             format!("textureSample(ashlar_texture_{image}, ashlar_sampler_{image}, {uv})")
         }
-        Flavour::Compute { level } => format!(
+        Flavour::Compute { level, .. } => format!(
             "textureSampleLevel(ashlar_texture_{image}, ashlar_sampler_{image}, {uv}, {level}.0)"
         ),
     }
@@ -1736,6 +2251,13 @@ fn compute_entry(body: &Body, resolution: u32, mesh: MeshInputs) -> String {
     text.push_str(
         "    if id.x >= ASHLAR_RESOLUTION || id.y >= ASHLAR_RESOLUTION {\n        return;\n    }\n",
     );
+    // Zero, as every dispatch writes it; but a uniform's value is not the
+    // compiler's to know. [`exact`] is what reads it. Not a comparison folded
+    // to a number, such as an empty output's length: a compiler is free to
+    // version the whole function on a boolean, and the version where it is
+    // false has no pins left in it — which the reference machine did, in one
+    // kernel of five.
+    let _ = writeln!(text, "    {OPAQUE_VAR} = ashlar_inputs.opaque;");
     // The centre of the texel's cell, which is where the rasteriser evaluates
     // it and where a plane reads back exactly.
     text.push_str(
@@ -1834,7 +2356,7 @@ fn round_up(value: u32, align: u32) -> u32 {
 /// can produce one, `log2(0)` being the ordinary way, so those are written as
 /// the bits they are. Exact either way: a constant that changed on the way into
 /// the shader would be a different material.
-fn literal(value: f32) -> String {
+pub(crate) fn literal(value: f32) -> String {
     if value.is_finite() {
         format!("{value:?}f")
     } else {
@@ -2098,3 +2620,97 @@ const RESERVED: &[&str] = &[
     "writeonly",
     "yield",
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The `let` lines of a module's surface function that compute rather than
+    /// read: everything but a texture read, whose spelling is the one thing a
+    /// stage decides for itself.
+    fn arithmetic_lines(module: &str) -> BTreeSet<String> {
+        module
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("let v") && !line.contains("textureSample"))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// A plain kernel computes with exactly the fragment's arithmetic, for
+    /// every graph the library ships with every parameter live (so that the
+    /// arithmetic is in the shader rather than in a bound texture), and neither
+    /// carries a pin: that is what
+    /// makes a dispatch of a plain kernel a test of what a shader-delivered
+    /// material draws. A pinned kernel of a graph with arithmetic in it is not
+    /// that text, or the switch would be switching nothing.
+    #[test]
+    fn a_plain_kernel_is_the_fragments_arithmetic_and_a_pinned_one_is_not() {
+        let library = crate::stdlib::graphs();
+        let (mut pinned_differs, mut compared) = (0, 0);
+        for key in library.graphs.keys() {
+            let material = library.build(key).expect("a shipped graph builds");
+            let target = crate::ir::Target::Shader {
+                live: material
+                    .graph()
+                    .params
+                    .iter()
+                    .map(|param| param.name.clone())
+                    .collect(),
+            };
+            // At the finest lattice the library lays, which is the runtime
+            // bake's ceiling; a coarser square refuses most of the library.
+            let split = match crate::partition::partition(&material, &target, 512) {
+                Ok(split) => split,
+                // The grass's strand reliefs are eleven planes, and with every
+                // parameter live none of them folds; it ships baked.
+                Err(error) if key == "library:grass" => {
+                    assert!(error.reason.contains("binds 11 textures"), "{error}");
+                    continue;
+                }
+                Err(error) => panic!("{key} with everything live: {error}"),
+            };
+            let ports: Vec<String> = split.outputs().keys().cloned().collect();
+            let fragment = emit(&split, Stage::Fragment).expect("a fragment emits");
+            let plain = emit_compute_with(
+                &split,
+                512,
+                &ports,
+                MeshInputs::Uniform,
+                0,
+                Arithmetic::Plain,
+            )
+            .expect("a plain kernel emits");
+            let pinned = emit_compute_mesh(&split, 512, &ports, MeshInputs::Uniform, 0)
+                .expect("a pinned kernel emits");
+            compared += 1;
+            assert_eq!(plain.arithmetic(), Arithmetic::Plain);
+            assert_eq!(pinned.arithmetic(), Arithmetic::Pinned);
+            for (what, text) in [("fragment", fragment.module()), ("plain", plain.module())] {
+                for pin in [
+                    "ashlar_exact_",
+                    "ashlar_sin_",
+                    "ashlar_root_",
+                    "ashlar_quotient",
+                ] {
+                    assert!(!text.contains(pin), "{key}: the {what} text calls {pin}");
+                }
+            }
+            assert_eq!(
+                arithmetic_lines(plain.module()),
+                arithmetic_lines(fragment.module()),
+                "{key}: a plain kernel computes something the fragment does not"
+            );
+            if arithmetic_lines(pinned.module()) != arithmetic_lines(fragment.module()) {
+                pinned_differs += 1;
+            }
+        }
+        // Every graph but the grass, whose strand reliefs bind too many planes
+        // with everything live.
+        assert_eq!(compared, library.graphs.len() - 1);
+        assert!(
+            pinned_differs > 0,
+            "no pinned kernel differs from its fragment"
+        );
+    }
+}

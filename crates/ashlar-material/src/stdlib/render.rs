@@ -439,7 +439,9 @@ pub fn damaged_plaster() -> MaterialGraph {
             "ao",
             OcclusionFromHeight::new("physical_height").radius(0.015),
         )
-        .tile_metres([2.0; 2])
+        // The brick's own repeat: the render is laid over that wall, so its
+        // patches and the bricks they bare are one size.
+        .tile_metres([super::reference_support::BRICK_TILE_METRES; 2])
         .output(
             PbrOutput::new()
                 .base_color("color")

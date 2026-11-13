@@ -807,6 +807,11 @@ pub fn stone_cladding() -> MaterialGraph {
 /// centimetre deep, grime in the joints and rain streaks running down each
 /// face from the block above. The margin is a band of the same layout's edge
 /// distance, not another grid. `color` is the stone's.
+///
+/// Laid at the size of a dressed wall: 0.25 m courses of 0.5 m blocks on a
+/// 2 m repeat, each course 0.175 to 0.325 m high and each block 0.35 to
+/// 0.65 m long, most near the middle of each range, with 6 mm lime joints.
+/// Every head joint laps the ones above and below it by at least 0.1 m.
 #[must_use]
 pub fn ashlar_blocks() -> MaterialGraph {
     laid_limestone(true)
@@ -828,13 +833,27 @@ fn laid_limestone(ashlar: bool) -> MaterialGraph {
     } else {
         [0.66, 0.45, 0.28]
     };
-    // UV widths. The ashlar repeat is 2.4 m: a 12 mm joint and a 19 mm
-    // chamfer; the cladding's is 2 m: a 1.6 mm joint and a 1 mm arris.
-    let joint = if ashlar { 0.005 } else { 0.0008 };
-    let bevel = if ashlar { 0.008 } else { 0.0005 };
+    // UV widths, both over a 2 m repeat. The ashlar's is a 6 mm joint and an
+    // 8 mm chamfer, which is dressed stone's; the cladding's a 1.6 mm joint
+    // and a 1 mm arris.
+    let joint = if ashlar { 0.003 } else { 0.0008 };
+    let bevel = if ashlar { 0.004 } else { 0.0005 };
+    // Units. The ashlar lays eight courses of four over the repeat, 0.25 m
+    // courses of 0.5 m blocks on average, and then moves every bed joint by up
+    // to 0.15 of a course and every head joint by up to 0.15 of a block, so
+    // courses run from 0.175 to 0.325 m and blocks from 0.35 to 0.65 m, most
+    // near the middle, as a dressed wall's do. The head joints stop there
+    // because the half bond puts the next course's joint half a block away:
+    // at 0.15 either way the lap is never under 0.2 of a block (0.1 m; 0.114
+    // m with these hashes), where a quarter block either way let joints in
+    // four courses line up within 23 mm. The cladding is a sawn product, 0.40
+    // by 0.33 m and regular.
     let (columns, rows, offset) = if ashlar { (4, 8, 0.5) } else { (5, 6, 0.34) };
+    let (course_jitter, head_jitter) = if ashlar { (0.3, 0.3) } else { (0.0, 0.0) };
+    // Ashlar is laid in lime, about 0.7 of the stone and dirtier in the
+    // joint's shadow, rather than in the near-black a brick's raked joint is.
     let grout_color = if ashlar {
-        [0.05, 0.05, 0.045]
+        [0.17, 0.166, 0.15]
     } else {
         [0.42, 0.33, 0.22]
     };
@@ -852,7 +871,9 @@ fn laid_limestone(ashlar: bool) -> MaterialGraph {
                 .param(
                     "irregularity",
                     ParamValue::Float(if ashlar { 0.8 } else { 0.2 }),
-                ),
+                )
+                .param("course_jitter", ParamValue::Float(course_jitter))
+                .param("head_jitter", ParamValue::Float(head_jitter)),
             &[
                 SurfaceOutput::Extra("unit_id".into()),
                 SurfaceOutput::Extra("mask".into()),
@@ -1023,7 +1044,7 @@ fn laid_limestone(ashlar: bool) -> MaterialGraph {
             .extra("mask", "layout.mask")
             .extra("margin", "margin")
             .extra("joint_depth", "layout.joint_depth"),
-        if ashlar { 2.4 } else { 2.0 },
+        2.0,
         0.02,
     )
 }

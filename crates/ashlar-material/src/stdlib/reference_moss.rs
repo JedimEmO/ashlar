@@ -41,7 +41,14 @@ pub fn brick_moss(heavy: bool) -> MaterialGraph {
                 ),
             )),
         );
-    coat(g, "brick", 0.02, 0.065, "brick_id")
+    coat(
+        g,
+        "brick",
+        0.02,
+        0.065,
+        "brick_id",
+        super::reference_support::BRICK_TILE_METRES,
+    )
 }
 
 /// Layer shared moss over the cobblestone, preserving its 25 mm height scale.
@@ -74,7 +81,14 @@ pub fn cobblestone_moss(heavy: bool) -> MaterialGraph {
                 Math::new(Mul, "stone.dirt", 0.15),
             )),
         );
-    coat(g, "stone", 0.0125, 0.104, "stone_id")
+    coat(
+        g,
+        "stone",
+        0.0125,
+        0.104,
+        "stone_id",
+        super::reference_support::TILE_METRES,
+    )
 }
 
 fn coat(
@@ -83,6 +97,7 @@ fn coat(
     relief: f32,
     depth: f32,
     identity: &str,
+    tile: f32,
 ) -> MaterialGraph {
     g.layer(
         "moss",
@@ -122,6 +137,6 @@ fn coat(
     // The substrate this coats declares the same repeat, and a coat that
     // declared another would be moss growing at a different scale from the
     // stone under it.
-    .tile_metres([super::reference_support::TILE_METRES; 2])
+    .tile_metres([tile; 2])
     .into_graph()
 }

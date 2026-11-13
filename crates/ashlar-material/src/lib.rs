@@ -373,6 +373,7 @@ pub mod planes;
 pub mod stdlib;
 pub mod strands;
 mod strip;
+pub mod trig;
 pub mod trim_sheet;
 pub mod wgsl;
 

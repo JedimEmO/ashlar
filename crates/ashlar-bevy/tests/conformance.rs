@@ -17,6 +17,17 @@
 //! [`RESOLUTION`] square and compared with the interpreter over the same
 //! partition, texel for texel.
 //!
+//! A kernel comes in two arithmetics ([`wgsl::Arithmetic`]), and both are under
+//! test. **Pinned** is what a GPU bake dispatches: every rounding pinned
+//! against the driver, a correctly rounded division and square root, and the
+//! interpreter's own sine — bit for bit the CPU, which [`hash_cases`] and the
+//! bake comparison hold it to. **Plain** is the fragment stage's arithmetic,
+//! text for text: WGSL's division, square root, `dot`, `sin` and `cos`, with
+//! the driver free to fuse. It is what a shader-delivered material draws with,
+//! so the primitive ops, the nodes and the cell filters are dispatched that way
+//! too, against the same budgets, in
+//! [`every_primitive_op_node_and_cell_filter_agrees_in_the_fragments_arithmetic`].
+//!
 //! **This needs a GPU**, so every test that dispatches one is `#[ignore]`d and
 //! `just conformance` is what runs them. A machine with no adapter fails at
 //! [`Gpu::open`] with Bevy's own "unable to find a GPU" message rather than
@@ -61,7 +72,7 @@ use ashlar_material::{
     },
     partition::{BoundTexture, Partition, partition},
     planes::{BakeCache, rasterise_buffers},
-    wgsl::{self, ComputeShader, HASH, MeshInputs},
+    wgsl::{self, Arithmetic, ComputeShader, HASH, MeshInputs},
 };
 use bevy::{
     platform::future::block_on,
@@ -564,7 +575,7 @@ fn dispatch(
     });
     let runtime = device.create_buffer(&BufferDescriptor {
         label: Some("AshlarInputs"),
-        size: 32,
+        size: wgsl::COMPUTE_INPUTS_SIZE as u64,
         usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
@@ -684,9 +695,10 @@ fn upload_mesh(gpu: &Gpu, mesh: &MeshPlanes) -> [Buffer; 3] {
     ]
 }
 
-/// The thirty-two bytes of `AshlarInputs`, laid out as the kernel declares it.
+/// The bytes of `AshlarInputs`, laid out as the kernel declares it, with the
+/// opaque zero and the padding after it.
 fn runtime_bytes(inputs: &Inputs<'_>) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(32);
+    let mut bytes = Vec::with_capacity(wgsl::COMPUTE_INPUTS_SIZE);
     for lane in inputs.world_pos {
         bytes.extend_from_slice(&lane.to_le_bytes());
     }
@@ -695,6 +707,7 @@ fn runtime_bytes(inputs: &Inputs<'_>) -> Vec<u8> {
         bytes.extend_from_slice(&lane.to_le_bytes());
     }
     bytes.extend_from_slice(&inputs.cut_flag.to_le_bytes());
+    bytes.resize(wgsl::COMPUTE_INPUTS_SIZE, 0);
     bytes
 }
 
@@ -842,6 +855,9 @@ struct Case {
     /// by *position*, or the mesh by which side of a cut it is on, needs to be a
     /// comparison at all.
     inputs: MeshInputs,
+    /// Which arithmetic the kernel is written in: the bake's, pinned to the
+    /// interpreter's, or the fragment stage's.
+    arithmetic: Arithmetic,
 }
 
 impl Case {
@@ -855,7 +871,15 @@ impl Case {
             world_normal: [0.3, 0.6, 0.742_775],
             cut_flag: 1.0,
             inputs: MeshInputs::Uniform,
+            arithmetic: Arithmetic::Pinned,
         }
+    }
+
+    /// Dispatch the fragment stage's arithmetic rather than the bake's.
+    fn plain(mut self) -> Self {
+        self.arithmetic = Arithmetic::Plain;
+        self.name = format!("{} (plain)", self.name);
+        self
     }
 
     /// Read the mesh's three inputs per texel rather than per dispatch.
@@ -897,14 +921,16 @@ fn run(gpu: &Gpu, case: &Case) -> Vec<Difference> {
         &mut BakeCache::new(),
     )
     .expect("the partition's planes rasterise");
-    let kernel = wgsl::emit_compute_mesh(
+    let kernel = wgsl::emit_compute_with(
         split,
         RESOLUTION,
         &split.outputs().keys().cloned().collect::<Vec<String>>(),
         case.inputs,
         0,
+        case.arithmetic,
     )
     .expect("the partition emits a kernel");
+    assert_eq!(kernel.arithmetic(), case.arithmetic, "{}", case.name);
     let mesh = (case.inputs == MeshInputs::Planes).then(|| MeshPlanes::over(RESOLUTION));
     let uploads: Vec<Upload> = kernel
         .bindings()
@@ -1974,6 +2000,122 @@ fn hole() -> Shape {
 }
 
 // --------------------------------------------------------------------------
+// The sine hash, which turns a unit in the last place into another brick
+// --------------------------------------------------------------------------
+
+/// The cases that hold the GPU to the interpreter's *rounding*, not only to its
+/// arithmetic.
+///
+/// Every other case here can afford a unit in the last place: a colour is
+/// stored in eight bits and a height is compared to a part in ten thousand.
+/// These cannot, because each ends in the shader hash the default library
+/// draws its per-brick, per-board and per-shop numbers from,
+/// `fract(sin(x) * 4375.31)`, which multiplies whatever the sine is off by by
+/// four thousand and then wraps it. So they are the place where three liberties
+/// a GPU takes, and the interpreter does not, became whole bricks of another
+/// colour in `the_gpu_bake_is_the_cpu_bake_within_the_conformance_budget`:
+///
+/// - the built-in `sin`, which WGSL only bounds on `[-π, π]` and the reference
+///   machine reduces coarsely past it (5.7e-5 off at four hundred radians);
+/// - fusing a multiply into the add after it, and folding `(x * a) * b` into
+///   `x * (a * b)` — differently in each place it inlines a value, so one
+///   kernel held two hashes for the same cell;
+/// - a division, and a square root, that are not correctly rounded.
+///
+/// Each case puts its arithmetic on the device with a live parameter, and each
+/// fails against the emitter from before `ashlar_material::trig` and the exact
+/// compute kernels, by most of the hash's range.
+fn hash_cases() -> Vec<Case> {
+    use MathOp::{Add, Div, Floor, Fract, Mul, Sin, Sqrt, Step};
+    let hash = |x: Math, salt: f32, scale: f32| {
+        Math::unary(
+            Fract,
+            Math::new(Mul, Math::unary(Sin, Math::new(Add, x, salt)), scale),
+        )
+    };
+    vec![
+        case(
+            "Sin tens of turns out, through the sine hash",
+            &[("x", 37.0)],
+            &[],
+            |b| {
+                b.node("under", Math::new(Mul, grain(), Input::param("x")))
+                    .node("n", hash(Math::new(Add, "under", 0.0), 0.0, 4375.31))
+                    .output(PbrOutput::new().roughness("n"))
+            },
+        ),
+        case(
+            "the library's per-cell hash, summed and mixed on the device",
+            &[("k", 0.1731)],
+            &[],
+            |b| {
+                let uv = || ashlar_material::nodes::Uv::new();
+                b.node("u", Decompose::new(uv(), Channel::R))
+                    .node("v", Decompose::new(uv(), Channel::G))
+                    .node("a", Math::unary(Floor, Math::new(Mul, "u", 64.0)))
+                    .node("c", Math::unary(Floor, Math::new(Mul, "v", 64.0)))
+                    // `a * k + c * 0.7549 + 7.13`, the shape of `city.rs`'s
+                    // `hash`: two products and two sums a compiler can fuse.
+                    .node(
+                        "arg",
+                        Math::new(
+                            Add,
+                            Math::new(
+                                Add,
+                                Math::new(Mul, "a", Input::param("k")),
+                                Math::new(Mul, "c", 0.7549),
+                            ),
+                            7.13,
+                        ),
+                    )
+                    .node("first", hash(Math::new(Mul, "arg", 1.0), 0.0, 4375.31))
+                    .node("second", hash(Math::new(Mul, "arg", 1.0), 0.37, 4371.234))
+                    // As the brick picks between two draws: a mix whose weight
+                    // is a step of one of them.
+                    .node(
+                        "n",
+                        Mix::new("first", "second", Math::new(Step, 0.5, "first")),
+                    )
+                    .output(PbrOutput::new().roughness("n"))
+            },
+        ),
+        case(
+            "Div by a constant that is not a power of two, magnified",
+            &[("x", 1.0)],
+            &[],
+            |b| {
+                b.node(
+                    "q",
+                    Math::new(Div, Math::new(Mul, grain(), Input::param("x")), 0.0034),
+                )
+                .node("n", Math::unary(Fract, Math::new(Mul, "q", 37.0)))
+                .output(PbrOutput::new().roughness("n"))
+            },
+        ),
+        case("Div by a field, magnified", &[("x", 1.0)], &[], |b| {
+            b.node(
+                "q",
+                Math::new(
+                    Div,
+                    Math::new(Mul, grain(), Input::param("x")),
+                    Math::new(Add, other(), 0.01),
+                ),
+            )
+            .node("n", Math::unary(Fract, Math::new(Mul, "q", 37.0)))
+            .output(PbrOutput::new().roughness("n"))
+        }),
+        case("Sqrt, magnified", &[("x", 300.0)], &[], |b| {
+            b.node(
+                "r",
+                Math::unary(Sqrt, Math::new(Mul, grain(), Input::param("x"))),
+            )
+            .node("n", Math::unary(Fract, Math::new(Mul, "r", 4375.31)))
+            .output(PbrOutput::new().roughness("n"))
+        }),
+    ]
+}
+
+// --------------------------------------------------------------------------
 // The tests
 // --------------------------------------------------------------------------
 
@@ -2083,6 +2225,50 @@ fn every_cell_filter_agrees_with_the_interpreter() {
         &gpu,
         &cases,
         "every cell filter, read back and finished in the fragment",
+    );
+}
+
+/// The fragment stage's arithmetic against the interpreter: every primitive op,
+/// node and cell filter above, dispatched in a kernel written with
+/// [`Arithmetic::Plain`].
+///
+/// The tests above dispatch the bake's pinned arithmetic, whose division,
+/// smoothstep, normalise, square root and sine are helpers a fragment never
+/// calls. A material delivered as a shader draws with WGSL's own, through
+/// `ashlar_div`, `ashlar_smoothstep` and `ashlar_normalize`, and this is what
+/// still compares those — "Div by zero, which answers zero", "Smoothstep with
+/// edges that meet", "Dot and Normalize" — with the interpreter, against the
+/// same budgets the op cases have always had. Not the [`hash_cases`]: those
+/// exist to show what a unit in the last place does through a sine hash, and
+/// a driver free to fuse is exactly what they catch.
+#[test]
+#[ignore = "needs a GPU; run it with `just conformance`"]
+fn every_primitive_op_node_and_cell_filter_agrees_in_the_fragments_arithmetic() {
+    let gpu = Gpu::open();
+    let cases: Vec<Case> = op_cases()
+        .into_iter()
+        .chain(node_cases())
+        .chain(cell_filter_cases())
+        .map(Case::plain)
+        .collect();
+    check(
+        &gpu,
+        &cases,
+        "every primitive op, node and cell filter, in the fragment's arithmetic",
+    );
+}
+
+/// The GPU against the interpreter where a unit in the last place is a
+/// different answer: [`hash_cases`].
+#[test]
+#[ignore = "needs a GPU; run it with `just conformance`"]
+fn every_sine_hash_agrees_with_the_interpreter() {
+    let gpu = Gpu::open();
+    let cases = hash_cases();
+    check(
+        &gpu,
+        &cases,
+        "every sine hash, with its sums, products and quotients on the device",
     );
 }
 
@@ -2665,6 +2851,118 @@ fn the_lattice_hashes_are_bit_exact() {
         "\nthe lattice hash, on {}: {} rows, worst difference {worst_f32} ulp",
         gpu.adapter,
         cells.len()
+    );
+}
+
+/// A kernel over `ashlar_material::trig`'s WGSL verbatim, answering the sine
+/// and cosine of a table of angles.
+///
+/// Each row is `(turns, radians, 0, 0)`. The turns are multiplied into radians
+/// *in the kernel*, by the same constant [`MathOp::Sin`]'s lowering multiplies
+/// by, because that multiply is what the reference machine's compiler folds
+/// into the reduction's own: `(t * 2π) * 2/π` became `t * 4`, and where `4t` is
+/// a half-integer the two backends picked neighbouring quadrants. Nothing here
+/// is pinned by the exact kernels' guard, so this is the function standing on
+/// its own.
+const TRIG_KERNEL: &str = r"
+@group(0) @binding(0) var<storage, read_write> answers: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> cells: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> periods: array<vec4<f32>>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x >= arrayLength(&cells) {
+        return;
+    }
+    ashlar_opaque = bitcast<u32>(periods[id.x].x);
+    let turned = ashlar_exact_f32(cells[id.x].x * 6.2831855f);
+    let radians = ashlar_exact_f32(cells[id.x].y);
+    answers[id.x] = vec4<f32>(
+        ashlar_sin_f32(turned),
+        ashlar_cos_f32(turned),
+        ashlar_sin_f32(radians),
+        ashlar_cos_f32(radians),
+    );
+}
+";
+
+/// The sine and cosine both backends compute are the same function to the bit.
+///
+/// The claim [`hash_cases`] rests on, without a graph around it: every
+/// sixty-fourth of a turn over ±512 turns, which holds the class of angle that
+/// splits the quadrant, beside 65,536 radians spread over ±10⁴, which is past
+/// anything a graph reaches; and then angles from 10⁴ to 10³⁰ radians, where
+/// the reduction has lost the angle and the answer is only clamped into
+/// `[-1, 1]`, which has to be the same clamp on both sides and inside the range
+/// on the device.
+#[test]
+#[ignore = "needs a GPU; run it with `just conformance`"]
+fn the_sine_and_cosine_are_bit_exact() {
+    use std::f32::consts::TAU;
+    let gpu = Gpu::open();
+    let source = format!("{}\n{TRIG_KERNEL}", ashlar_material::trig::wgsl_f32());
+    let mut cells: Vec<[f32; 4]> = Vec::new();
+    let mut state = 0x2545_f491_u32;
+    for step in -32_768_i32..32_768 {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "a step count and a 24-bit fraction, both exact in an f32"
+        )]
+        let (turns, radians) = (
+            step as f32 / 64.0,
+            ((state >> 8) as f32 / 16_777_216.0).mul_add(20_000.0, -10_000.0),
+        );
+        cells.push([turns, radians, 0.0, 0.0]);
+    }
+    // Far out: 10^4 to 10^30 radians in steps of about one part in a hundred,
+    // both signs, beside zero turns. Past 10^30 the reduction's own products
+    // overflow, and what a device does with an infinity WGSL leaves to it.
+    let mut far = 1.0e4_f32;
+    while far < 1.0e30 {
+        cells.push([0.0, far, 0.0, 0.0]);
+        cells.push([0.0, -far * 1.003, 0.0, 0.0]);
+        far *= 1.01;
+    }
+    let periods = vec![[0.0_f32; 4]; cells.len()];
+    let answers = dispatch_hash(&gpu, &source, &cells, &periods);
+    let mut mismatches = Vec::new();
+    for (cell, theirs) in cells.iter().zip(&answers) {
+        let turned = cell[0] * TAU;
+        let mine = [
+            ashlar_material::trig::sin(turned),
+            ashlar_material::trig::cos(turned),
+            ashlar_material::trig::sin(cell[1]),
+            ashlar_material::trig::cos(cell[1]),
+        ];
+        if mine
+            .iter()
+            .zip(theirs)
+            .any(|(left, right)| left.to_bits() != right.to_bits())
+        {
+            mismatches.push(format!("{cell:?}: {mine:?} against {theirs:?}"));
+        }
+        if theirs.iter().any(|answer| !(-1.0..=1.0).contains(answer)) {
+            mismatches.push(format!("{cell:?}: {theirs:?} leaves [-1, 1] on the device"));
+        }
+    }
+    println!(
+        "\nthe sine and cosine, on {}: {} rows, {} not bit-exact",
+        gpu.adapter,
+        cells.len(),
+        mismatches.len()
+    );
+    assert!(
+        mismatches.is_empty(),
+        "{} of {} rows differ, the first: {}",
+        mismatches.len(),
+        cells.len(),
+        mismatches
+            .iter()
+            .take(4)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("; ")
     );
 }
 

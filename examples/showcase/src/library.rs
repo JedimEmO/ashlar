@@ -741,8 +741,11 @@ pub fn materials() -> MaterialLibrary {
         def.tile_metres = [metres, metres];
     };
 
+    // A cathedral's ashlar is laid bigger than a keep's: 0.3 m courses of
+    // 0.6 m blocks (0.21 to 0.39 m and 0.42 to 0.78 m), at 1.2 times the
+    // library's 0.25 m by 0.5 m.
     let mut gothic_ashlar = library.materials["library:ashlar-blocks"].clone();
-    rescale(&mut gothic_ashlar, 1.85);
+    rescale(&mut gothic_ashlar, 2.4);
     gothic_ashlar.base_color = [0.96, 0.92, 0.84];
     gothic_ashlar.parallax_depth = 0.016;
     gothic_ashlar.horizon_occlusion = Some(1.30);
@@ -776,9 +779,10 @@ pub fn materials() -> MaterialLibrary {
         .materials
         .insert("showcase:gallery-paving".into(), gallery_paving);
 
+    // At the library's own 0.8 m repeat: 0.2 m boards, a joiner's oak. The
+    // 1.35 m this was laid at made them 0.34 m wide.
     let mut varnished_oak = library.materials["library:varnished-oak"].clone();
     let oak_base_tile = varnished_oak.tile_metres[0];
-    rescale(&mut varnished_oak, 1.35);
     varnished_oak.anti_tiling = Some(ashlar::AntiTiling::default());
     varnished_oak.clearcoat = Some(ClearcoatProfile {
         strength: 0.88,
@@ -900,7 +904,8 @@ pub fn materials() -> MaterialLibrary {
         bake.params
             .insert("roughness".into(), ParamValue::Float(0.42));
     }
-    rescale(&mut roof_scales, 0.85);
+    // At the library's own 1.6 m repeat: 0.2 m slates. The 0.85 m this was
+    // laid at made them 0.11 m, a shingle rather than a slate.
     roof_scales.parallax_depth = 0.018;
     roof_scales.horizon_occlusion = Some(1.28);
     roof_scales.anti_tiling = Some(ashlar::AntiTiling {
@@ -965,7 +970,7 @@ pub fn materials() -> MaterialLibrary {
     }
     rescale(&mut stained_glass, 1.05);
     stained_glass.double_sided = true;
-    stained_glass.anti_tiling = Some(ashlar::AntiTiling::default());
+    stained_glass.anti_tiling = Some(ashlar::AntiTiling::macro_only());
     stained_glass.stained_glass = Some(StainedGlassProfile {
         transmission: 0.86,
         thickness: 0.78,

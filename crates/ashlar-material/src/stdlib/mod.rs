@@ -126,6 +126,7 @@ pub use reference_carpet::{SHOOTS_PER_CELL as CARPET_SHOOTS_PER_CELL, moss_carpe
 pub use reference_cobblestone::cobblestone;
 pub use reference_grass::grass;
 pub use reference_moss::{brick_moss, cobblestone_moss};
+pub use reference_support::BRICK_TILE_METRES;
 pub use render::{damaged_plaster, lime_render, plaster};
 pub use scifi::{adobe, desert_sand, hull_plating, tread_plate};
 pub use surfaces::{

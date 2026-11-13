@@ -6,7 +6,7 @@
 //! both an interpreter walking a few hundred instructions over a megatexel,
 //! and at 1024 squared in a debug build that is seconds rather than
 //! milliseconds. The same expression is already printed as WGSL for the
-//! fragment shader, and [`wgsl::emit_compute_ports`] prints it as a compute
+//! fragment shader, and [`wgsl::emit_compute_with`] prints it as a compute
 //! kernel, so the device that is going to display the texels can compute them.
 //!
 //! # What runs where
@@ -74,15 +74,28 @@
 //!
 //! # Where the two backends are allowed to differ
 //!
-//! Exactly where `just conformance` says they are, and for the same two
-//! reasons: `sin` and `cos`, whose accuracy WGSL states in ULP, and the
-//! hardware's bilinear weights, which carry eight fractional bits of subtexel
-//! precision where [`Plane::sample`](ashlar_material::interp::Plane::sample)
-//! carries all of them — so a graph that samples a plane through a `Warp` is
-//! where a difference shows. The CPU bake stays the reference, the shipped
-//! files are written by it, and
+//! Exactly where `just conformance` says they are. A kernel's arithmetic is
+//! [`Arithmetic::Pinned`](wgsl::Arithmetic::Pinned) by default: every rounding
+//! pinned against the driver's fusing and reassociating, a correctly rounded
+//! division and square root, and the interpreter's own sine and cosine, so the
+//! default library's sine hashes — which turn a unit in the last place into
+//! another brick — draw the same cell on both backends. What is left is `pow`,
+//! `exp2`, `log2` and `atan2`, a unit or two apart, and the hardware's bilinear
+//! weights, which carry eight fractional bits of subtexel precision where
+//! [`Plane::sample`](ashlar_material::interp::Plane::sample) carries all of
+//! them — so a graph that samples a plane through a `Warp` is where a
+//! difference shows. The CPU bake stays the reference, the shipped files are
+//! written by it, and
 //! `the_gpu_bake_is_the_cpu_bake_within_the_conformance_budget` in
 //! `tests/conformance.rs` is what says the two agree.
+//!
+//! The pins cost compile time: the driver's pipeline compile is most of a
+//! small bake, and pinned it roughly doubles (the 51 dispatchable library
+//! graphs at 512, rasterised in a debug test on the reference machine: 52 s
+//! plain, 115 s pinned).
+//! [`GpuBaker::with_arithmetic`] with
+//! [`Arithmetic::Plain`](wgsl::Arithmetic::Plain) is the old kernel, for a game
+//! that would rather bake sooner than match the CPU bake cell for cell.
 //!
 //! A cut-out adds a third place, downstream of both. The opacity plane comes
 //! back from the device like any other output, and its chain is the CPU's own
@@ -160,13 +173,15 @@ const OUTPUT_STRIDE: usize = 16;
 
 /// Bytes the runtime-input block occupies, as
 /// [`wgsl`](ashlar_material::wgsl)'s `AshlarInputs` declares it: two
-/// three-lane vectors each followed by the scalar that fills the fourth lane.
+/// three-lane vectors each followed by the scalar that fills the fourth lane,
+/// and the opaque zero the kernel pins its arithmetic with.
 ///
 /// A bake has no frame and no mesh, so every one of them is zero: the two
 /// world-space ops never reach a bake at all, `Target::Bake` having refused
 /// them by node path, and the clock and the cut flag read this block and get
-/// the same zero the CPU interpreter's own `Inputs` defaults to.
-const INPUTS: [u8; 32] = [0; 32];
+/// the same zero the CPU interpreter's own `Inputs` defaults to. The opaque
+/// lane has to be zero, and is.
+const INPUTS: [u8; wgsl::COMPUTE_INPUTS_SIZE] = [0; wgsl::COMPUTE_INPUTS_SIZE];
 
 /// A device and queue a bake can be dispatched on.
 ///
@@ -196,6 +211,7 @@ pub struct GpuBaker {
     device: RenderDevice,
     queue: RenderQueue,
     uploads: Arc<AtomicU64>,
+    arithmetic: wgsl::Arithmetic,
 }
 
 /// Put a [`GpuBaker`] in the world wherever the app has a render device.
@@ -282,7 +298,28 @@ impl GpuBaker {
             device,
             queue,
             uploads: Arc::new(AtomicU64::new(0)),
+            arithmetic: wgsl::Arithmetic::Pinned,
         }
+    }
+
+    /// The same baker, compiling its kernels with `arithmetic`.
+    ///
+    /// [`Arithmetic::Pinned`](wgsl::Arithmetic::Pinned), the default, is the
+    /// CPU bake per cell, which is what the conformance suite holds a GPU bake
+    /// to. [`Arithmetic::Plain`](wgsl::Arithmetic::Plain) lets the driver fuse
+    /// and reassociate and calls its own `sin`, division and square root: the
+    /// kernels compile in about half the time, and a graph that hashes cells
+    /// with a sine draws some of them differently from the CPU bake — the same
+    /// material, another draw of its bricks or boards.
+    #[must_use]
+    pub fn with_arithmetic(mut self, arithmetic: wgsl::Arithmetic) -> Self {
+        self.arithmetic = arithmetic;
+        self
+    }
+
+    /// The arithmetic this baker compiles its kernels with.
+    pub fn arithmetic(&self) -> wgsl::Arithmetic {
+        self.arithmetic
     }
 
     /// Open the default adapter with no window, no `App` and no render world.
@@ -498,11 +535,16 @@ impl GpuBaker {
                 continue;
             }
             let port = plane_port(index);
-            let kernel = wgsl::emit_compute_ports(split, size, std::slice::from_ref(&port))
-                .map_err(anyhow::Error::from)
-                .with_context(|| {
-                    format!("emitting the kernel for plane {index} of {}", plan.path)
-                })?;
+            let kernel = wgsl::emit_compute_with(
+                split,
+                size,
+                std::slice::from_ref(&port),
+                wgsl::MeshInputs::Uniform,
+                0,
+                self.arithmetic,
+            )
+            .map_err(anyhow::Error::from)
+            .with_context(|| format!("emitting the kernel for plane {index} of {}", plan.path))?;
             let mut written = self
                 .dispatch(&kernel, split, &planes, needed, size, uploaded)
                 .with_context(|| format!("dispatching plane {index} of {}", plan.path))?;
@@ -559,9 +601,16 @@ impl GpuBaker {
         // every image complete and every bind of one a cache hit.
         let made = vec![true; planes.len()];
         for batch in ports.chunks(per_batch) {
-            let kernel = wgsl::emit_compute_ports(split, resolution, batch)
-                .map_err(anyhow::Error::from)
-                .context("emitting the kernel for a bake's outputs")?;
+            let kernel = wgsl::emit_compute_with(
+                split,
+                resolution,
+                batch,
+                wgsl::MeshInputs::Uniform,
+                0,
+                self.arithmetic,
+            )
+            .map_err(anyhow::Error::from)
+            .context("emitting the kernel for a bake's outputs")?;
             written.extend(
                 self.dispatch(&kernel, split, planes, &made, resolution, uploaded)
                     .context("dispatching a bake's outputs")?,

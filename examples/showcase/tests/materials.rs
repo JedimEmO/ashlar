@@ -250,3 +250,263 @@ fn the_wet_concrete_gates_its_wetness_on_the_world_and_cannot_be_baked() {
     // the static side, in the seven bound textures.
     assert!(report.ops > 0 && report.ops <= 32, "{report}");
 }
+
+/// One extra of a library graph, as a float the interpreter answers at any UV.
+fn probe(key: &str, extra: &str) -> impl Fn([f32; 2]) -> f32 {
+    use ashlar_material::{
+        MaterialGraph, PbrOutput, SurfaceOutput,
+        interp::{Inputs, Interpreter},
+        ir::lower,
+        nodes::Subgraph,
+    };
+    let library = materials::graphs();
+    let graph = MaterialGraph::builder("test:unit-probe")
+        .node(
+            "field",
+            Subgraph::new(key).output(SurfaceOutput::Extra(extra.into())),
+        )
+        .output(PbrOutput::new().roughness("field"))
+        .build_in(&library)
+        .unwrap();
+    let ir = lower(&graph, Target::Bake).unwrap();
+    move |uv| {
+        let root = ir.root("roughness").unwrap();
+        Interpreter::new(&ir)
+            .eval_float(uv, &Inputs::default(), root)
+            .unwrap()
+    }
+}
+
+/// One extra of a library graph, baked at 512 and read at the nearest texel:
+/// what [`probe`] answers for a graph whose extra reads a neighbourhood.
+fn baked(key: &str, extra: &str) -> impl Fn([f32; 2]) -> f32 {
+    use ashlar_material::{
+        MaterialGraph, PbrOutput, SurfaceOutput, bake::rasterise, nodes::Subgraph,
+    };
+    const RESOLUTION: u16 = 512;
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a coordinate wrapped into 0..1, times the resolution, is a texel index"
+    )]
+    fn texel(t: f32) -> usize {
+        let scaled = (t.rem_euclid(1.0) * f32::from(RESOLUTION)).floor();
+        usize::from(scaled as u16).min(usize::from(RESOLUTION) - 1)
+    }
+    let library = materials::graphs();
+    let graph = MaterialGraph::builder("test:unit-probe")
+        .node(
+            "field",
+            Subgraph::new(key).output(SurfaceOutput::Extra(extra.into())),
+        )
+        .output(PbrOutput::new().roughness("field"))
+        .into_graph();
+    let plane = rasterise(&BakeRequest {
+        graph: &graph,
+        library: &library,
+        params: &BTreeMap::new(),
+        resolution: u32::from(RESOLUTION),
+        mips: false,
+        threads: std::num::NonZeroUsize::new(3),
+    })
+    .unwrap()
+    .0
+    .roughness;
+    move |[u, v]: [f32; 2]| plane[texel(v) * usize::from(RESOLUTION) + texel(u)]
+}
+
+/// How many units a line across the whole repeat crosses, counted as changes
+/// of the unit's identity, averaged over a few lines. The first coordinate is
+/// along `u`, the second along `v`.
+fn units_per_repeat(field: &impl Fn([f32; 2]) -> f32) -> [f32; 2] {
+    const SAMPLES: u16 = 512;
+    let lines = [0.11_f32, 0.37, 0.62, 0.89];
+    let count = |along_u: bool| {
+        let mut total = 0.0;
+        for &across in &lines {
+            let at = |i: u16| {
+                let t = f32::from(i) / f32::from(SAMPLES);
+                field(if along_u { [t, across] } else { [across, t] })
+            };
+            let changes = (0..SAMPLES)
+                .filter(|&i| (at(i) - at((i + 1) % SAMPLES)).abs() > 1e-4)
+                .count();
+            total += f32::from(u16::try_from(changes).unwrap());
+        }
+        total / 4.0
+    };
+    [count(true), count(false)]
+}
+
+/// The unit materials are laid at the size of the thing they draw.
+///
+/// What is measured is the material as a wall wears it: the definition's own
+/// repeat in metres, divided by how many units a line across one repeat
+/// crosses in the graph. The ranges are the real ones: ashlar courses of 0.2
+/// to 0.35 m and blocks under 0.8 m; bricks in courses of 65 to 95 mm (a
+/// brick and its joint) and 0.1 to 0.3 m long on average; plain clay or
+/// barrel tiles 0.15 to 0.25 m wide in 0.2 to 0.3 m courses; slates 0.15 to
+/// 0.3 m; paving and cladding slabs 0.3 to 0.7 m; and cobbles or setts
+/// 0.1 to 0.3 m.
+#[test]
+fn unit_materials_are_laid_at_real_size() {
+    use std::fmt::Write as _;
+    let definitions = library::materials();
+    // (definition, graph whose units are counted, the unit's identity,
+    // (min, max) metres along u, (min, max) metres along v)
+    let cases: [(&str, &str, &str, (f32, f32), (f32, f32)); 7] = [
+        (
+            "library:ashlar-blocks",
+            "library:ashlar-blocks",
+            "unit_id",
+            (0.35, 0.8),
+            (0.2, 0.35),
+        ),
+        (
+            "showcase:gothic-ashlar",
+            "library:ashlar-blocks",
+            "unit_id",
+            (0.35, 0.9),
+            (0.2, 0.4),
+        ),
+        (
+            "library:stone-cladding",
+            "library:stone-cladding",
+            "unit_id",
+            (0.3, 0.7),
+            (0.25, 0.7),
+        ),
+        (
+            "library:paving-slabs",
+            "library:paving-slabs",
+            "unit_id",
+            (0.3, 0.7),
+            (0.3, 0.7),
+        ),
+        (
+            "library:clay-roof-tiles",
+            "layouts:lapped-courses",
+            "unit_id",
+            (0.15, 0.25),
+            (0.2, 0.3),
+        ),
+        (
+            "library:brick",
+            "library:brick",
+            "brick_id",
+            (0.1, 0.3),
+            (0.065, 0.095),
+        ),
+        (
+            "library:soi-cobblestone",
+            "library:soi-cobblestone",
+            "stone_id",
+            (0.1, 0.3),
+            (0.1, 0.3),
+        ),
+    ];
+    let mut report = String::new();
+    let mut wrong = Vec::new();
+    for (key, graph, extra, along_u, along_v) in cases {
+        let [tile_u, tile_v] = definitions.materials[key].tile_metres;
+        let [units_u, units_v] = units_per_repeat(&baked(graph, extra));
+        let size = [tile_u / units_u, tile_v / units_v];
+        writeln!(
+            report,
+            "{key}: {:.3} x {:.3} m ({units_u} x {units_v} over {tile_u} x {tile_v} m)",
+            size[0], size[1]
+        )
+        .unwrap();
+        if !(along_u.0..=along_u.1).contains(&size[0])
+            || !(along_v.0..=along_v.1).contains(&size[1])
+        {
+            wrong.push(key);
+        }
+    }
+    // Slates overlap, so a line crosses each one twice and an identity count
+    // says nothing; the graph splats eight to a repeat each way.
+    for key in ["library:roof-scales", "showcase:roof-scales"] {
+        let slate = definitions.materials[key]
+            .tile_metres
+            .map(|tile| tile / 8.0);
+        writeln!(report, "{key}: {:.3} x {:.3} m (8 x 8)", slate[0], slate[1]).unwrap();
+        if !slate.iter().all(|size| (0.15..=0.3).contains(size)) {
+            wrong.push(key);
+        }
+    }
+    println!("{report}");
+    assert!(wrong.is_empty(), "not at real size: {wrong:?}\n{report}");
+}
+
+/// The coursed ashlar's moved joints still close at both seams: every line is
+/// moved by a hash of its index wrapped into the repeat, so the line one
+/// repeat away moves with it.
+#[test]
+fn the_coursed_ashlar_closes_at_both_seams() {
+    for extra in ["unit_id", "mask", "joint_depth"] {
+        let field = probe("library:ashlar-blocks", extra);
+        for along in [0.03, 0.17, 0.43, 0.61, 0.79, 0.97] {
+            for (a, b) in [([0.0, along], [1.0, along]), ([along, 0.0], [along, 1.0])] {
+                assert!(
+                    (field(a) - field(b)).abs() < 1e-4,
+                    "{extra} differs across the seam at {a:?} and {b:?}"
+                );
+            }
+        }
+    }
+}
+
+/// The coursed ashlar's moved head joints still break bond: every perpend
+/// laps the ones in the courses above and below by at least 0.1 m, a fifth of
+/// a block, so no joint runs straight through two courses, and every block is
+/// 0.35 to 0.65 m long. Read along the middle of each nominal course, which
+/// the bed joints' moves never leave, at 2 mm a sample.
+#[test]
+fn the_coursed_ashlar_laps_every_head_joint() {
+    const ROWS: u16 = 8;
+    const SAMPLES: u16 = 1000;
+    let field = probe("library:ashlar-blocks", "unit_id");
+    let tile = library::materials().materials["library:ashlar-blocks"].tile_metres[0];
+    let metres = |i: u16| f32::from(i) / f32::from(SAMPLES) * tile;
+    // Where the identity changes along each course, in metres from the seam.
+    let joints: Vec<Vec<f32>> = (0..ROWS)
+        .map(|row| {
+            let v = (f32::from(row) + 0.5) / f32::from(ROWS);
+            let at = |i: u16| field([f32::from(i % SAMPLES) / f32::from(SAMPLES), v]);
+            (0..SAMPLES)
+                .filter(|&i| (at(i) - at(i + 1)).abs() > 1e-4)
+                .map(|i| metres(i) + 0.5 * tile / f32::from(SAMPLES))
+                .collect()
+        })
+        .collect();
+    let wrapped = |a: f32, b: f32| {
+        let d = (a - b).rem_euclid(tile);
+        d.min(tile - d)
+    };
+    let mut report = Vec::new();
+    for (row, course) in joints.iter().enumerate() {
+        assert_eq!(course.len(), 4, "course {row} lays {} blocks", course.len());
+        let above = &joints[(row + 1) % joints.len()];
+        for &joint in course {
+            let lap = above
+                .iter()
+                .map(|&other| wrapped(joint, other))
+                .fold(f32::INFINITY, f32::min);
+            if lap < 0.1 {
+                report.push(format!(
+                    "course {row}: joint at {joint:.3} m laps by {lap:.3} m"
+                ));
+            }
+        }
+        for (k, &joint) in course.iter().enumerate() {
+            let next = course[(k + 1) % course.len()];
+            let length = (next - joint).rem_euclid(tile);
+            if !(0.35 - 0.005..=0.65 + 0.005).contains(&length) {
+                report.push(format!(
+                    "course {row}: block at {joint:.3} m is {length:.3} m long"
+                ));
+            }
+        }
+    }
+    assert!(report.is_empty(), "{}", report.join("\n"));
+}

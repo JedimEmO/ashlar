@@ -498,7 +498,9 @@ fn brick_weathered() -> MaterialGraph {
                 .height("brick.height")
                 .normal_strength(0.02),
         )
-        .tile_metres([2.0; 2])
+        // The brick's own repeat, which the definition this ships under is
+        // cloned from.
+        .tile_metres([ashlar_material::stdlib::BRICK_TILE_METRES; 2])
         .into_graph()
 }
 

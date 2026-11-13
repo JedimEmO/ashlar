@@ -241,7 +241,7 @@ pub fn brushed_steel() -> MaterialGraph {
 }
 
 /// Overlapping fish-scale slate / armour scales laid with Z-priority [`Splatter`]
-/// (`library:roof-scales`).
+/// (`library:roof-scales`), 0.2 m wide in 0.2 m courses.
 #[must_use]
 pub fn roof_scales() -> MaterialGraph {
     use MathOp::{Add, Mul};
@@ -330,8 +330,10 @@ pub fn roof_scales() -> MaterialGraph {
             .roughness("rough")
             .metallic(0.0)
             .extra("scale_id", "splat_id"),
-        0.9,
-        0.014,
+        // Eight scales across a 1.6 m repeat: 0.2 m wide slates in 0.2 m
+        // courses, a cut slate's size, with 25 mm of lap and tilt.
+        1.6,
+        0.025,
     )
 }
 

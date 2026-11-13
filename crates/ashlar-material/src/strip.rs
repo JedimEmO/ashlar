@@ -684,8 +684,8 @@ fn eval(
         Op::Pow => binary(block, width, span, a, b, f32::powf),
         Op::Exp2 => unary(block, width, span, a, f32::exp2),
         Op::Log2 => unary(block, width, span, a, f32::log2),
-        Op::Sin => unary(block, width, span, a, f32::sin),
-        Op::Cos => unary(block, width, span, a, f32::cos),
+        Op::Sin => unary(block, width, span, a, crate::trig::sin),
+        Op::Cos => unary(block, width, span, a, crate::trig::cos),
         Op::Atan2 => binary(block, width, span, a, b, f32::atan2),
         Op::Mix => ternary(block, width, span, a, b, c, |x, y, t| x + (y - x) * t),
         Op::Step => binary(

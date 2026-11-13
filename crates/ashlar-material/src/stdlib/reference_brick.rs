@@ -6,7 +6,7 @@
     clippy::too_many_lines,
     reason = "authored reference graph in dependency order"
 )]
-use super::reference_support::{finish, m, p, remap};
+use super::reference_support::{BRICK_TILE_METRES, finish_at, m, p, remap};
 use crate::{
     Channel, MaterialGraph,
     MathOp::{Add, Div, Floor, Fract, Max, Min, Mul, Sin, Sqrt, Step, Sub},
@@ -1817,7 +1817,7 @@ pub fn brick(seed: u32) -> MaterialGraph {
             ))
             .range(0.12, 1.0),
         );
-    finish(
+    finish_at(
         g,
         PbrOutput::new()
             .base_color("color")
@@ -1835,5 +1835,6 @@ pub fn brick(seed: u32) -> MaterialGraph {
             .extra("flaked_skin", "skin")
             .extra("face_colour", "face_mask"),
         0.04,
+        BRICK_TILE_METRES,
     )
 }
