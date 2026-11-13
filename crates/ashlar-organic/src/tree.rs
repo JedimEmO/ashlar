@@ -240,6 +240,18 @@ struct BoughSpec {
     base_wind: f32,
 }
 
+/// The bark's `u` extent around a limb of `mean_radius` metres: a whole number of
+/// `library:tree-bark`'s 0.8 m repeats, so the seam where `u` returns to zero meets
+/// itself.
+///
+/// A limb takes one count from its mean radius. Rounding it ring by ring instead
+/// changes the count where a taper crosses a rounding boundary, and the texture
+/// shears across that ring pair; one count stretches the bark a little at the
+/// thick end and packs it a little at the thin end, which reads as bark.
+pub(crate) fn bark_u_extent(mean_radius: f64) -> f64 {
+    (TAU * mean_radius / 0.80).round().max(1.0) * 0.80
+}
+
 struct WoodMeshBuilder {
     mesh: TriangleMesh,
     ao_sky: Vec<[f32; 2]>,
@@ -280,6 +292,8 @@ impl WoodMeshBuilder {
         };
         let mut normal = ref_up.cross(prev_tangent).normalize();
         let mut v_dist = 0.0_f64;
+        let mean_radius = spine.iter().map(|s| s.1.max(0.02)).sum::<f64>() / spine.len() as f64;
+        let u_repeats = bark_u_extent(mean_radius);
 
         for (s_idx, &(center, radius, wind_w, ao_val)) in spine.iter().enumerate() {
             if s_idx > 0 {
@@ -304,11 +318,6 @@ impl WoodMeshBuilder {
             }
             prev_tangent = tangent;
             let binormal = tangent.cross(normal).normalize();
-
-            // Match `library:tree-bark`'s `0.8 m` repeat with an integer number of wraps
-            // around the trunk circumference so the seam at `frac = 0 / 1` is invisible.
-            let circumference = TAU * radius.max(0.02);
-            let u_repeats = (circumference / 0.80).round().max(1.0) * 0.80;
 
             for r_idx in 0..=segs {
                 let frac = r_idx as f64 / segs as f64;
@@ -1712,4 +1721,36 @@ pub fn generate_tree(spec: &TreeSpec) -> Result<Prop, ValidationError> {
     );
     prop.check()?;
     Ok(prop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tapering_limb_wraps_its_bark_the_same_number_of_times_along_its_length() {
+        // From 0.6 m to 0.05 m: the circumference falls from about 3.8 m to 0.3 m.
+        let spine: Vec<(DVec3, f64, f32, f32)> = (0..=8)
+            .map(|k| {
+                let t = f64::from(k) / 8.0;
+                (DVec3::new(0.0, t * 6.0, 0.0), 0.6 - 0.55 * t, 0.0, 1.0)
+            })
+            .collect();
+        let segs = 12_usize;
+        let mut wood = WoodMeshBuilder::new();
+        wood.push_limb(&spine, 12, false);
+        let seam_u: Vec<f64> = (0..spine.len())
+            .map(|ring| wood.mesh.uvs[ring * (segs + 1) + segs][0])
+            .collect();
+        assert!(
+            seam_u.windows(2).all(|w| w[0].to_bits() == w[1].to_bits()),
+            "the bark's u extent changes along the limb: {seam_u:?}"
+        );
+        assert!(seam_u[0] > 0.0);
+        assert!(
+            (seam_u[0] / 0.8 - (seam_u[0] / 0.8).round()).abs() < 1e-9,
+            "the wrap is not a whole number of 0.8 m repeats: {}",
+            seam_u[0]
+        );
+    }
 }

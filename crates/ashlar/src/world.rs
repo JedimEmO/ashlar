@@ -144,9 +144,13 @@ pub struct WorldManifest {
     pub id: String,
     /// Edge length in metres of every square terrain chunk (`> 0.0`).
     pub chunk_size: f64,
-    /// Horizontal distance in metres from the streaming origin within which a chunk loads.
+    /// Horizontal distance in metres from the streaming origin to the nearest point
+    /// of a chunk's square within which the chunk loads. Measuring to the square
+    /// rather than the centre keeps a chunk wider than this distance loaded while
+    /// the origin stands on it.
     pub stream_load_distance: f32,
-    /// Horizontal distance in metres beyond which a loaded chunk unloads (`>= stream_load_distance`).
+    /// Horizontal distance in metres, measured the same way, beyond which a loaded
+    /// chunk unloads (`>= stream_load_distance`).
     pub stream_unload_distance: f32,
     /// Ordered list of chunks comprising the world.
     pub chunks: Vec<ChunkManifest>,

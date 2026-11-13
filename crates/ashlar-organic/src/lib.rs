@@ -143,4 +143,36 @@ mod tests {
             assert_eq!(cooked.root_colliders.len(), 1);
         }
     }
+
+    #[test]
+    fn generating_the_same_spec_twice_cooks_identical_bytes() {
+        let cook = |prop: &ashlar::prop::Prop| {
+            prop.write_cooked(&|input| Ok(vec![[1.0, 0.0, 0.0, 1.0]; input.positions.len()]))
+                .expect("cook prop")
+        };
+        let twice = |make: &dyn Fn() -> ashlar::prop::Prop| {
+            let (first, second) = (make(), make());
+            assert_eq!(format!("{first:?}"), format!("{second:?}"), "{}", first.id);
+            assert_eq!(cook(&first), cook(&second), "{}", first.id);
+        };
+        for spec in [
+            TreeSpec::broadleaf("test:oak", 101),
+            TreeSpec::pine("test:pine", 202),
+            TreeSpec::reeds("test:reeds", 708),
+        ] {
+            twice(&|| generate_tree(&spec).expect("tree"));
+        }
+        for spec in [
+            RockSpec::boulder("test:boulder", 11),
+            RockSpec::cliff("test:cliff", 22),
+        ] {
+            twice(&|| generate_rock(&spec).expect("rock"));
+        }
+        for spec in [
+            DeadwoodSpec::fallen_log("test:log", 808),
+            DeadwoodSpec::stump("test:stump", 909),
+        ] {
+            twice(&|| generate_deadwood(&spec).expect("deadwood"));
+        }
+    }
 }

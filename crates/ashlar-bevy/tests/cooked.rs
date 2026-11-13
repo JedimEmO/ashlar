@@ -674,14 +674,15 @@ fn a_cooked_multi_chunk_world_streams_chunks_in_and_out_with_hysteresis() {
     let root = TempDir::new().unwrap();
     let content = ashlar_content::Content::new(root.path());
 
-    // Build a 2x2 stitched world (`chunk_size = 60 m`, centres at (0,0), (60,0), (0,60), (60,60))
-    // with load = 40 m and unload = 55 m so moving WorldStreamOrigin exercises streaming + hysteresis.
+    // Build a 2x2 stitched world (`chunk_size = 60 m`, squares x and z in -30..30 and 30..90)
+    // with load = 20 m and unload = 25 m, measured to the nearest point of a chunk's square,
+    // so moving WorldStreamOrigin exercises streaming + hysteresis.
     let mut rock_spec = RockSpec::boulder("test:boulder", 5);
     rock_spec.material = "test:steel".into();
 
     let world_spec = WorldSpec::new("test:kingdom", 1234, 60.0, WorldBiome::Alpine)
         .with_rect_chunks(0..=1, 0..=1)
-        .with_stream_distances(40.0, 55.0)
+        .with_stream_distances(20.0, 25.0)
         .with_terrain_config(WorldTerrainConfig {
             grid_resolution: [17, 17],
             splat_material: Some("test:plaster".into()),
@@ -768,7 +769,7 @@ fn a_cooked_multi_chunk_world_streams_chunks_in_and_out_with_hysteresis() {
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
 
-    // 1. At (0, 0), ONLY chunk [0, 0] is within 40 m (`[1,0]` & `[0,1]` are 60 m away).
+    // 1. At (0, 0), ONLY chunk [0, 0] is within 20 m (`[1,0]` & `[0,1]` are 30 m from their squares).
     {
         let loaded = world_app
             .world()
@@ -780,7 +781,7 @@ fn a_cooked_multi_chunk_world_streams_chunks_in_and_out_with_hysteresis() {
         assert_eq!(failed_q.iter(world_app.world()).count(), 0);
     }
 
-    // 2. Move origin to (30, 0): 30 m from both [0, 0] and [1, 0] (< 40 m load radius) -> both active!
+    // 2. Move origin to (30, 0): on the shared edge of [0, 0] and [1, 0] -> both active (one per frame).
     world_app
         .world_mut()
         .entity_mut(origin)
@@ -797,7 +798,7 @@ fn a_cooked_multi_chunk_world_streams_chunks_in_and_out_with_hysteresis() {
         assert!(loaded.active.contains_key(&[1, 0]));
     }
 
-    // 3. Move origin to (48, 0): 48 m from [0, 0] (above load=40 m, below unload=55 m) -> hysteresis retains [0, 0]!
+    // 3. Move origin to (48, 0): 18 m from [0, 0]'s square (inside unload = 25 m) -> hysteresis retains [0, 0].
     world_app
         .world_mut()
         .entity_mut(origin)
@@ -812,11 +813,11 @@ fn a_cooked_multi_chunk_world_streams_chunks_in_and_out_with_hysteresis() {
         assert_eq!(
             loaded.active.len(),
             2,
-            "hysteresis must retain [0, 0] inside [40, 55] m band"
+            "hysteresis must retain [0, 0] inside the 25 m unload distance"
         );
     }
 
-    // 4. Move origin to (65, 0): 65 m > 55 m from [0, 0], 5 m from [1, 0] -> [0, 0] unloads cleanly!
+    // 4. Move origin to (65, 0): 35 m > 25 m from [0, 0]'s square, inside [1, 0] -> [0, 0] unloads.
     world_app
         .world_mut()
         .entity_mut(origin)

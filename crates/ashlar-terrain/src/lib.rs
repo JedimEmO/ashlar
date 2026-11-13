@@ -209,7 +209,8 @@ pub struct TerrainSpec {
     pub skirt_edges: [bool; 4],
     /// Chunk horizontal size `[width_x, depth_z]` in metres, centred on `(0, 0)`.
     pub size_xz: [f64; 2],
-    /// LOD0 sample grid dimensions `[cols_x, rows_z]` (each `>= 5`).
+    /// LOD0 sample grid dimensions `[cols_x, rows_z]`, each `4k + 1` and at least 5,
+    /// so the half and quarter levels keep level 0's grid lines.
     pub grid_resolution: [u32; 2],
     /// Peak-to-trough vertical relief amplitude in metres.
     pub height_amplitude: f64,
@@ -653,12 +654,12 @@ impl TerrainSpec {
         let rows = ((half_z * 2.0) / spacing).floor().max(1.0) as usize;
         let min_normal_y = rule.max_slope_degrees.clamp(0.0, 89.0).to_radians().cos();
 
-        let mut out = Vec::new();
+        // Every cell that passes is a candidate with a hashed rank; the cap keeps
+        // the lowest ranks, so a capped rule thins evenly over the chunk instead of
+        // filling the first rows of the scan and leaving the rest bare.
+        let mut candidates: Vec<(f64, (Pose, f64))> = Vec::new();
         for rz in 0..rows {
             for cx in 0..cols {
-                if out.len() >= rule.max_count {
-                    return out;
-                }
                 let s = self
                     .seed
                     .wrapping_add(rule_seed)
@@ -688,13 +689,17 @@ impl TerrainSpec {
                 let t_scale = hash2(cx as i64 + 307, rz as i64 + 401, s);
                 let scale =
                     rule.scale_range[0] + (rule.scale_range[1] - rule.scale_range[0]) * t_scale;
-                out.push((
-                    Pose::at([x, y, z]).rotated(DQuat::from_rotation_y(yaw)),
-                    scale.max(0.05),
+                let rank = hash2(cx as i64 + 613, rz as i64 + 727, s);
+                candidates.push((
+                    rank,
+                    (
+                        Pose::at([x, y, z]).rotated(DQuat::from_rotation_y(yaw)),
+                        scale.max(0.05),
+                    ),
                 ));
             }
         }
-        out
+        thin_to_cap(candidates, rule.max_count)
     }
 }
 
@@ -705,8 +710,8 @@ struct PreparedPoly {
 }
 
 impl PreparedPoly {
-    fn from_points(points: &[[f64; 2]], subdivisions_per_span: usize, expand: f64) -> Self {
-        let pts = resample_catmull_rom(points, subdivisions_per_span);
+    fn from_points(points: &[[f64; 2]], expand: f64) -> Self {
+        let pts = spline_centreline(points);
         let mut min = DVec2::splat(f64::INFINITY);
         let mut max = DVec2::splat(f64::NEG_INFINITY);
         for &p in &pts {
@@ -740,7 +745,7 @@ impl<'a> PreparedTerrain<'a> {
             .filter(|p| p.points.len() >= 2)
             .map(|p| {
                 let reach = p.width.max(0.2) * 0.5 + p.blend_margin.max(0.1) + 0.5;
-                (p, PreparedPoly::from_points(&p.points, 8, reach))
+                (p, PreparedPoly::from_points(&p.points, reach))
             })
             .collect();
         let rivers = spec
@@ -749,7 +754,7 @@ impl<'a> PreparedTerrain<'a> {
             .filter(|r| r.points.len() >= 2)
             .map(|r| {
                 let reach = r.width.max(0.4) * 0.5 + r.bank_margin.max(0.25) + 1.0;
-                (r, PreparedPoly::from_points(&r.points, 8, reach))
+                (r, PreparedPoly::from_points(&r.points, reach))
             })
             .collect();
         Self {
@@ -804,7 +809,12 @@ impl<'a> PreparedTerrain<'a> {
                 } else {
                     let s = ((dist - half_w) / bank).clamp(0.0, 1.0);
                     let blend = s * s * (3.0 - 2.0 * s);
-                    let dry_h = height.max(water_y + 0.16 + 0.65 * blend);
+                    // The bank stands at least a little above the water, but where the
+                    // natural ground lies lower that raise fades out toward the outer edge
+                    // of the bank, which must land on `height` itself: otherwise ground
+                    // below the water meets the corridor in a cliff.
+                    let raised = height.max(water_y + 0.16 + 0.65 * blend);
+                    let dry_h = raised + (height - raised) * blend;
                     let bank_h = water_y + 0.02 + (dry_h - (water_y + 0.02)) * blend;
                     let shore_guard = smoothstep_f64(0.15, 1.15, dist - half_w);
                     let pad_hold = self
@@ -1046,6 +1056,75 @@ pub fn pack_splat_weights(weights: [f32; 4]) -> u32 {
 #[must_use]
 pub fn unpack_splat_weights(packed: u32) -> [f32; 4] {
     packed.to_le_bytes().map(|b| f32::from(b) / 255.0)
+}
+
+/// Keep at most `cap` of `candidates`, the ones with the lowest rank, in the
+/// order they came in.
+///
+/// A scatter scans its lattice row by row; stopping the scan at the cap would fill
+/// the first rows and leave the rest of the chunk bare. Ranking every candidate
+/// by a hash of its cell and keeping the lowest thins the whole lattice evenly
+/// instead, and the result depends only on the candidates, never on a map's order.
+#[must_use]
+pub fn thin_to_cap<T>(candidates: Vec<(f64, T)>, cap: usize) -> Vec<T> {
+    if candidates.len() <= cap {
+        return candidates.into_iter().map(|(_, item)| item).collect();
+    }
+    let mut order: Vec<usize> = (0..candidates.len()).collect();
+    order.sort_by(|&a, &b| candidates[a].0.total_cmp(&candidates[b].0).then(a.cmp(&b)));
+    let mut keep = vec![false; candidates.len()];
+    for &i in &order[..cap] {
+        keep[i] = true;
+    }
+    candidates
+        .into_iter()
+        .zip(keep)
+        .filter_map(|((_, item), kept)| kept.then_some(item))
+        .collect()
+}
+
+/// How many straight pieces each span of a [`PathSpline`] or [`RiverSpline`] is
+/// cut into for carving and for every distance measured against it.
+const CENTRELINE_SUBDIVISIONS: usize = 8;
+
+/// The centreline of a [`PathSpline`] or [`RiverSpline`] (its `points`) as the
+/// terrain carves it: a Catmull-Rom curve through the control points, its end
+/// tangents taken from end points reflected through their neighbours, cut into
+/// eight straight pieces per span.
+///
+/// Anything that measures against a carved road or river (scatter clearance,
+/// shoreline bands, water seating) uses this with [`closest_on_centreline`],
+/// so it measures the same curve the ground was cut to.
+#[must_use]
+pub fn spline_centreline(points: &[[f64; 2]]) -> Vec<DVec2> {
+    resample_catmull_rom(points, CENTRELINE_SUBDIVISIONS)
+}
+
+/// Where a query point lies relative to a centreline polyline.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CentrelineHit {
+    /// Horizontal distance from the query to the closest point, in metres.
+    pub distance: f64,
+    /// The closest point on the centreline.
+    pub point: DVec2,
+    /// Unit direction of the piece the closest point lies on.
+    pub tangent: DVec2,
+    /// Arc-length fraction of the closest point along the centreline, `0.0..=1.0`
+    /// (upstream to downstream for a river).
+    pub along: f64,
+}
+
+/// The closest point to `query` on a polyline from [`spline_centreline`].
+/// An empty polyline answers an infinite distance.
+#[must_use]
+pub fn closest_on_centreline(centreline: &[DVec2], query: DVec2) -> CentrelineHit {
+    let (distance, point, tangent, along) = polyline_closest(centreline, query);
+    CentrelineHit {
+        distance,
+        point,
+        tangent,
+        along,
+    }
 }
 
 #[expect(
@@ -1297,169 +1376,235 @@ impl PartitionBuilder {
     }
 }
 
-/// Build one terrain LOD level: a continuous welded `cols × rows` heightfield
-/// carrying 4-layer `"ashlar:splat"` weights (`[turf, rock, scree, road]`),
-/// gated perimeter cliff skirts, and physical river water surface ribbons.
+/// The level-of-detail steps: level `n` keeps every `LEVEL_STEPS[n]`-th grid
+/// line of level 0. The grid must be `4k + 1` vertices per axis for them to nest.
+const LEVEL_STEPS: [usize; 3] = [1, 2, 4];
+
+/// The top surface's vertex streams, built one vertex at a time.
+#[derive(Default)]
+struct TopVertices {
+    positions: Vec<DVec3>,
+    normals: Vec<DVec3>,
+    uvs: Vec<[f64; 2]>,
+    splat: Vec<u32>,
+    ao_sky: Vec<[f32; 2]>,
+    curv: Vec<f32>,
+}
+
+impl TopVertices {
+    /// Sample one vertex at chunk-local `(x, z)`. `spacing` is the grid step
+    /// the curvature and the horizon sweep measure over; a border vertex is given
+    /// level 0's at every level, so it is the same vertex in every level and in
+    /// the neighbouring chunk.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "AO, sky and curvature are clamped to small ranges before narrowing to f32"
+    )]
+    fn push(&mut self, prepared: &PreparedTerrain<'_>, x: f64, z: f64, spacing: [f64; 2]) -> u32 {
+        let index = u32::try_from(self.positions.len()).unwrap_or(u32::MAX);
+        let spec = prepared.spec;
+        let y = prepared.sample_height(x, z);
+        let [wx, wz] = spec.world_xz(x, z);
+        let [dx, dz] = spacing;
+
+        // Discrete Laplacian curvature (`> 0` on a convex knoll, `< 0` in a gully),
+        // from world queries so a border vertex agrees with its neighbour's.
+        let step_len = dx.min(dz).max(0.25);
+        let mean_nbr = (prepared.sample_height(x - dx, z)
+            + prepared.sample_height(x + dx, z)
+            + prepared.sample_height(x, z - dz)
+            + prepared.sample_height(x, z + dz))
+            * 0.25;
+        let lap = ((y - mean_nbr) / (step_len * 0.42)).clamp(-1.0, 1.0) as f32;
+
+        // Horizon sweep: 8 directions, 6 steps out; the first two steps give the
+        // local occlusion and all six the sky visibility.
+        let mut open_sky = 0.0_f32;
+        let mut local_open = 0.0_f32;
+        for dir_idx in 0..8 {
+            let angle = f64::from(dir_idx) * (std::f64::consts::TAU / 8.0);
+            let (sin_a, cos_a) = angle.sin_cos();
+            let mut max_slope = 0.0_f64;
+            let mut short_slope = 0.0_f64;
+            for s in 1..=6 {
+                let dist = f64::from(s) * step_len * 1.4;
+                let sh = prepared.sample_height(x + cos_a * dist, z + sin_a * dist);
+                let slope = (sh - y) / dist;
+                max_slope = max_slope.max(slope);
+                if s <= 2 {
+                    short_slope = short_slope.max(slope);
+                }
+            }
+            open_sky += (1.0 - (max_slope.atan() / std::f64::consts::FRAC_PI_2)) as f32;
+            local_open += (1.0 - (short_slope.atan() / std::f64::consts::FRAC_PI_2)) as f32;
+        }
+        let sky = (open_sky / 8.0).clamp(0.28, 1.0);
+        let ao = ((local_open / 8.0) * (1.0 - (-lap).max(0.0) * 0.28)).clamp(0.32, 1.0);
+
+        self.positions.push(DVec3::new(x, y, z));
+        self.normals.push(prepared.sample_normal(x, z));
+        self.uvs.push([wx, -wz]);
+        self.splat
+            .push(pack_splat_weights(prepared.sample_splat_weights(x, z)));
+        self.ao_sky.push([ao, sky]);
+        self.curv.push(lap);
+        index
+    }
+}
+
+/// Build one terrain level: a welded heightfield carrying 4-layer `"ashlar:splat"`
+/// weights (`[turf, rock, scree, road]`), the gated perimeter cliff skirts, and
+/// the river water ribbons.
+///
+/// Level `step` keeps every `step`-th grid line of the `cols0 × rows0` level-0
+/// grid inside the chunk, but keeps the border at level 0's full resolution.
+/// That is what lets two neighbouring chunks drawn at different levels meet: each
+/// draws the same border vertices at whatever level it is at, so there is no
+/// coarse chord across a fine edge and no crack to hide. A cell of the coarse grid
+/// that touches the border is fanned from a vertex at its centre, which reaches
+/// every border vertex along its edge without a sliver.
 #[expect(
-    clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
     clippy::too_many_lines,
-    reason = "single welded grid + horizon AO + Laplacian curvature + splat weights + water/skirt builder"
+    reason = "grid indices are small (<= 4097 per axis); one pass builds the welded grid, its border fans, and the skirts"
 )]
 fn build_terrain_level(
     prepared: &PreparedTerrain<'_>,
-    cols: usize,
-    rows: usize,
+    [cols0, rows0]: [usize; 2],
+    step: usize,
     skirt_floor_y: f64,
 ) -> Vec<PropPiece> {
     let spec = prepared.spec;
     let half_x = spec.size_xz[0] * 0.5;
     let half_z = spec.size_xz[1] * 0.5;
-    let dx = spec.size_xz[0] / (cols - 1) as f64;
-    let dz = spec.size_xz[1] / (rows - 1) as f64;
+    let dx0 = spec.size_xz[0] / (cols0 - 1) as f64;
+    let dz0 = spec.size_xz[1] / (rows0 - 1) as f64;
+    let fine_spacing = [dx0, dz0];
+    let coarse_spacing = [dx0 * step as f64, dz0 * step as f64];
+    let x_at = |i: usize| -half_x + (i as f64) * dx0;
+    let z_at = |j: usize| -half_z + (j as f64) * dz0;
+    let on_border = |i: usize, j: usize| i == 0 || j == 0 || i == cols0 - 1 || j == rows0 - 1;
 
-    let vtx_count = cols * rows;
-    let mut positions = vec![DVec3::ZERO; vtx_count];
-    let mut normals = vec![DVec3::Y; vtx_count];
-    let mut uvs = vec![[0.0_f64; 2]; vtx_count];
-    let mut splat = vec![0_u32; vtx_count];
-    for rz in 0..rows {
-        let z = -half_z + (rz as f64) * dz;
-        for cx in 0..cols {
-            let x = -half_x + (cx as f64) * dx;
-            let y = prepared.sample_height(x, z);
-            let idx = rz * cols + cx;
-            let [wx, wz] = spec.world_xz(x, z);
-            positions[idx] = DVec3::new(x, y, z);
-            normals[idx] = prepared.sample_normal(x, z);
-            uvs[idx] = [wx, -wz];
-            splat[idx] = pack_splat_weights(prepared.sample_splat_weights(x, z));
+    // Every vertex of the level, in row-major order of the level-0 grid.
+    let mut top = TopVertices::default();
+    let mut index_of = vec![u32::MAX; cols0 * rows0];
+    for j in 0..rows0 {
+        for i in 0..cols0 {
+            let border = on_border(i, j);
+            if border || (i % step == 0 && j % step == 0) {
+                let spacing = if border { fine_spacing } else { coarse_spacing };
+                index_of[j * cols0 + i] = top.push(prepared, x_at(i), z_at(j), spacing);
+            }
         }
     }
+    let at = |i: usize, j: usize| index_of[j * cols0 + i];
 
-    // Bake 8-azimuth horizon-swept AO & sky visibility + discrete Laplacian curvature!
-    // Unclamped world queries at border samples keep AO/sky & curvature seamless across chunks.
-    let mut ao_sky = vec![[1.0_f32, 1.0_f32]; vtx_count];
-    let mut curv = vec![0.0_f32; vtx_count];
-    let step_len = dx.min(dz).max(0.25);
-
-    for rz in 0..rows {
-        for cx in 0..cols {
-            let idx = rz * cols + cx;
-            let p = positions[idx];
-
-            // Discrete Laplacian curvature (`> 0` = convex ridge/knoll, `< 0` = concave gully).
-            let h_l = if cx > 0 {
-                positions[rz * cols + cx - 1].y
-            } else {
-                prepared.sample_height(p.x - dx, p.z)
-            };
-            let h_r = if cx + 1 < cols {
-                positions[rz * cols + cx + 1].y
-            } else {
-                prepared.sample_height(p.x + dx, p.z)
-            };
-            let h_d = if rz > 0 {
-                positions[(rz - 1) * cols + cx].y
-            } else {
-                prepared.sample_height(p.x, p.z - dz)
-            };
-            let h_u = if rz + 1 < rows {
-                positions[(rz + 1) * cols + cx].y
-            } else {
-                prepared.sample_height(p.x, p.z + dz)
-            };
-            let mean_nbr = (h_l + h_r + h_d + h_u) * 0.25;
-            let lap = ((p.y - mean_nbr) / (step_len * 0.42)).clamp(-1.0, 1.0) as f32;
-            curv[idx] = lap;
-
-            // 8-direction horizon angle sweep across 6 radial steps.
-            let mut open_sky = 0.0_f32;
-            let mut local_open = 0.0_f32;
-            for dir_idx in 0..8 {
-                let angle = f64::from(dir_idx) * (std::f64::consts::TAU / 8.0);
-                let (sin_a, cos_a) = angle.sin_cos();
-                let mut max_slope = 0.0_f64;
-                let mut short_slope = 0.0_f64;
-                for s in 1..=6 {
-                    let dist = f64::from(s) * step_len * 1.4;
-                    let sx = p.x + cos_a * dist;
-                    let sz = p.z + sin_a * dist;
-                    let sh = prepared.sample_height(sx, sz);
-                    let slope = (sh - p.y) / dist;
-                    max_slope = max_slope.max(slope);
-                    if s <= 2 {
-                        short_slope = short_slope.max(slope);
-                    }
+    let cell_cols = (cols0 - 1) / step;
+    let cell_rows = (rows0 - 1) / step;
+    let mut indices = Vec::with_capacity(cell_cols * cell_rows * 6);
+    for cj in 0..cell_rows {
+        for ci in 0..cell_cols {
+            let (i0, i1) = (ci * step, (ci + 1) * step);
+            let (j0, j1) = (cj * step, (cj + 1) * step);
+            let touches_border = i0 == 0 || j0 == 0 || i1 == cols0 - 1 || j1 == rows0 - 1;
+            if step == 1 || !touches_border {
+                let (i00, i10, i01, i11) = (at(i0, j0), at(i1, j0), at(i0, j1), at(i1, j1));
+                // Alternate the diagonal on a checkerboard to avoid a directional bias.
+                let tris = if (ci + cj) % 2 == 0 {
+                    [[i00, i01, i11], [i00, i11, i10]]
+                } else {
+                    [[i00, i01, i10], [i10, i01, i11]]
+                };
+                for tri in tris {
+                    indices.extend_from_slice(&tri);
                 }
-                let elev = max_slope.atan();
-                let short_elev = short_slope.atan();
-                open_sky += (1.0 - (elev / std::f64::consts::FRAC_PI_2)) as f32;
-                local_open += (1.0 - (short_elev / std::f64::consts::FRAC_PI_2)) as f32;
+                continue;
             }
-            let sky = (open_sky / 8.0).clamp(0.28, 1.0);
-            let ao = ((local_open / 8.0) * (1.0 - (-lap).max(0.0) * 0.28)).clamp(0.32, 1.0);
-            ao_sky[idx] = [ao, sky];
-        }
-    }
 
-    let tri_count = 2 * (cols - 1) * (rows - 1);
-    let mut indices = Vec::with_capacity(tri_count * 3);
-    for rz in 0..(rows - 1) {
-        for cx in 0..(cols - 1) {
-            let i00 = (rz * cols + cx) as u32;
-            let i10 = i00 + 1;
-            let i01 = ((rz + 1) * cols + cx) as u32;
-            let i11 = i01 + 1;
-
-            // Alternate diagonal along checkerboard to avoid directional triangulation bias.
-            let tris = if (cx + rz) % 2 == 0 {
-                [[i00, i01, i11], [i00, i11, i10]]
+            // The cell's outline, counter-clockwise seen from above: up the west
+            // side, along the north, down the east and back along the south. A side
+            // on the chunk border carries every level-0 vertex; an inner side only
+            // its corners.
+            let mut outline = Vec::with_capacity(4 * step);
+            let west: Vec<usize> = if i0 == 0 {
+                (j0..j1).collect()
             } else {
-                [[i00, i01, i10], [i10, i01, i11]]
+                vec![j0]
             };
-            for [a, b, c] in tris {
-                indices.extend_from_slice(&[a, b, c]);
+            outline.extend(west.into_iter().map(|j| at(i0, j)));
+            let north: Vec<usize> = if j1 == rows0 - 1 {
+                (i0..i1).collect()
+            } else {
+                vec![i0]
+            };
+            outline.extend(north.into_iter().map(|i| at(i, j1)));
+            let east: Vec<usize> = if i1 == cols0 - 1 {
+                (j0 + 1..=j1).rev().collect()
+            } else {
+                vec![j1]
+            };
+            outline.extend(east.into_iter().map(|j| at(i1, j)));
+            let south: Vec<usize> = if j0 == 0 {
+                (i0 + 1..=i1).rev().collect()
+            } else {
+                vec![i1]
+            };
+            outline.extend(south.into_iter().map(|i| at(i, j0)));
+
+            let centre = top.push(
+                prepared,
+                f64::midpoint(x_at(i0), x_at(i1)),
+                f64::midpoint(z_at(j0), z_at(j1)),
+                coarse_spacing,
+            );
+            for k in 0..outline.len() {
+                indices.extend_from_slice(&[centre, outline[k], outline[(k + 1) % outline.len()]]);
             }
         }
     }
 
-    // Perimeter vertical cliff skirts gated per border `[-Z, +Z, -X, +X]` (CCW outward winding!):
+    // Perimeter cliff skirts gated per border `[-Z, +Z, -X, +X]`, wound to face
+    // outward, along the full-resolution border every level shares.
+    let border_point = |i: usize, j: usize| top.positions[at(i, j) as usize];
     let mut cliff_skirt = PartitionBuilder::new();
     if spec.skirt_edges[0] {
-        // -Z south border (`rz = 0`, outward normal `-Z`): `x` increasing `(cx -> cx + 1)`
-        for cx in 0..(cols - 1) {
-            let top0 = positions[cx];
-            let top1 = positions[cx + 1];
+        // South (`j = 0`, outward `-Z`): `x` increasing.
+        for i in 0..(cols0 - 1) {
+            let (top0, top1) = (border_point(i, 0), border_point(i + 1, 0));
             push_skirt_quad(&mut cliff_skirt, top0, top1, -DVec3::Z, skirt_floor_y);
         }
     }
     if spec.skirt_edges[1] {
-        // +Z north border (`rz = rows - 1`, outward normal `+Z`): `x` decreasing `(cx + 1 -> cx)`
-        let last_row = (rows - 1) * cols;
-        for cx in 0..(cols - 1) {
-            let top0 = positions[last_row + cx + 1];
-            let top1 = positions[last_row + cx];
+        // North (`j = rows0 - 1`, outward `+Z`): `x` decreasing.
+        for i in 0..(cols0 - 1) {
+            let (top0, top1) = (border_point(i + 1, rows0 - 1), border_point(i, rows0 - 1));
             push_skirt_quad(&mut cliff_skirt, top0, top1, DVec3::Z, skirt_floor_y);
         }
     }
     if spec.skirt_edges[2] {
-        // -X west border (`cx = 0`, outward normal `-X`): `z` decreasing `(rz + 1 -> rz)`
-        for rz in 0..(rows - 1) {
-            let top0 = positions[(rz + 1) * cols];
-            let top1 = positions[rz * cols];
+        // West (`i = 0`, outward `-X`): `z` decreasing.
+        for j in 0..(rows0 - 1) {
+            let (top0, top1) = (border_point(0, j + 1), border_point(0, j));
             push_skirt_quad(&mut cliff_skirt, top0, top1, -DVec3::X, skirt_floor_y);
         }
     }
     if spec.skirt_edges[3] {
-        // +X east border (`cx = cols - 1`, outward normal `+X`): `z` increasing `(rz -> rz + 1)`
-        for rz in 0..(rows - 1) {
-            let top0 = positions[rz * cols + (cols - 1)];
-            let top1 = positions[(rz + 1) * cols + (cols - 1)];
+        // East (`i = cols0 - 1`, outward `+X`): `z` increasing.
+        for j in 0..(rows0 - 1) {
+            let (top0, top1) = (border_point(cols0 - 1, j), border_point(cols0 - 1, j + 1));
             push_skirt_quad(&mut cliff_skirt, top0, top1, DVec3::X, skirt_floor_y);
         }
     }
 
+    let TopVertices {
+        positions,
+        normals,
+        uvs,
+        splat,
+        ao_sky,
+        curv,
+    } = top;
+    let tri_count = indices.len() / 3;
     let mut top_mesh = TriangleMesh {
         positions,
         normals,
@@ -1494,7 +1639,7 @@ fn build_terrain_level(
         pieces.push(p);
     }
     for river in &spec.rivers {
-        if let Some(water_piece) = build_water_ribbon(prepared, river, cols) {
+        if let Some(water_piece) = build_water_ribbon(prepared, river, cell_cols + 1) {
             pieces.push(water_piece);
         }
     }
@@ -1734,6 +1879,16 @@ pub fn generate_terrain(spec: &TerrainSpec) -> Result<Prop, ValidationError> {
             reason: "terrain grid_resolution must be at least 5x5".into(),
         });
     }
+    if spec.grid_resolution.iter().any(|&n| (n - 1) % 4 != 0) {
+        return Err(ValidationError {
+            path: "grid_resolution".into(),
+            reason: format!(
+                "terrain grid_resolution {:?} must be 4k + 1 per axis (17, 33, 65, ...) \
+                 so the half and quarter levels keep level 0's grid lines",
+                spec.grid_resolution
+            ),
+        });
+    }
     if !spec.skirt_depth.is_finite() || spec.skirt_depth <= 0.05 {
         return Err(ValidationError {
             path: "skirt_depth".into(),
@@ -1794,19 +1949,8 @@ pub fn generate_terrain(spec: &TerrainSpec) -> Result<Prop, ValidationError> {
     }
     let skirt_floor_y = spec.skirt_floor_y.unwrap_or(min_h - spec.skirt_depth);
 
-    let lod0 = build_terrain_level(&prepared, cols0, rows0, skirt_floor_y);
-    let lod1 = build_terrain_level(
-        &prepared,
-        ((cols0 - 1) / 2 + 1).max(3),
-        ((rows0 - 1) / 2 + 1).max(3),
-        skirt_floor_y,
-    );
-    let lod2 = build_terrain_level(
-        &prepared,
-        ((cols0 - 1) / 4 + 1).max(3),
-        ((rows0 - 1) / 4 + 1).max(3),
-        skirt_floor_y,
-    );
+    let [lod0, lod1, lod2] =
+        LEVEL_STEPS.map(|step| build_terrain_level(&prepared, [cols0, rows0], step, skirt_floor_y));
 
     let collider = PropCollider::HeightField {
         origin: DVec3::new(-half_x, 0.0, -half_z),
@@ -2033,6 +2177,163 @@ mod tests {
             road_verge[3] > 0.08 && road_verge[3] < 0.88,
             "road verge should blend continuously into turf: {road_verge:?}"
         );
+    }
+
+    /// The vertices of `mesh` on the chunk border `z == at` (`along_x`) or
+    /// `x == at`, in order along it, after checking that the mesh's open edges on
+    /// that line chain them end to end with no gap.
+    fn border_chain(mesh: &TriangleMesh, along_x: bool, at: f64) -> Vec<DVec3> {
+        let on_line = |p: DVec3| (if along_x { p.z } else { p.x } - at).abs() < 1e-9;
+        let key = |p: DVec3| if along_x { p.x } else { p.z };
+        let mut edge_uses = std::collections::BTreeMap::new();
+        for tri in mesh.indices.as_chunks::<3>().0 {
+            for k in 0..3 {
+                let (a, b) = (tri[k], tri[(k + 1) % 3]);
+                *edge_uses.entry((a.min(b), a.max(b))).or_insert(0_u32) += 1;
+            }
+        }
+        let mut open: Vec<(DVec3, DVec3)> = edge_uses
+            .iter()
+            .filter(|&(_, &uses)| uses == 1)
+            .map(|(&(a, b), _)| (mesh.positions[a as usize], mesh.positions[b as usize]))
+            .filter(|&(a, b)| on_line(a) && on_line(b))
+            .map(|(a, b)| if key(a) <= key(b) { (a, b) } else { (b, a) })
+            .collect();
+        open.sort_by(|a, b| key(a.0).total_cmp(&key(b.0)));
+        assert!(!open.is_empty(), "no open edges on the border at {at}");
+        for pair in open.windows(2) {
+            assert!(
+                (key(pair[0].1) - key(pair[1].0)).abs() < 1e-9,
+                "the border at {at} has a gap or overlap between {:?} and {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        let mut chain = vec![open[0].0];
+        chain.extend(open.iter().map(|e| e.1));
+        chain
+    }
+
+    #[test]
+    fn every_level_keeps_the_level_zero_border_so_neighbours_at_any_levels_meet() {
+        let spec = TerrainSpec::alpine("terrain:levels", 5)
+            .with_river(RiverSpline::new(
+                vec![[-30.0, -10.0], [0.0, 6.0], [30.0, -4.0]],
+                5.0,
+                1.2,
+                3.0,
+                [2.0, 1.6],
+                "showcase:riverbed",
+                "showcase:river-water",
+            ))
+            .with_skirt_edges([false; 4]);
+        let prop = generate_terrain(&spec).expect("valid terrain");
+        let hx = spec.size_xz[0] * 0.5;
+        let hz = spec.size_xz[1] * 0.5;
+        let borders = [(true, -hz), (true, hz), (false, -hx), (false, hx)];
+        let level0 = &prop.levels[0].pieces[0].mesh;
+        for (along_x, at) in borders {
+            let reference = border_chain(level0, along_x, at);
+            assert_eq!(reference.len(), spec.grid_resolution[0] as usize);
+            for (lod, level) in prop.levels.iter().enumerate().skip(1) {
+                let chain = border_chain(&level.pieces[0].mesh, along_x, at);
+                assert_eq!(
+                    chain, reference,
+                    "level {lod} border at {at} differs from level 0's"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn grid_resolution_whose_levels_do_not_nest_is_rejected() {
+        let mut spec = TerrainSpec::alpine("terrain:odd-grid", 5);
+        spec.grid_resolution = [63, 65];
+        let err = generate_terrain(&spec).expect_err("a 63-column grid does not nest");
+        assert_eq!(err.path, "grid_resolution");
+    }
+
+    #[test]
+    fn a_river_above_low_ground_meets_the_ground_without_a_step_at_its_bank() {
+        // Water 20 m up, above anything the 7.5 m alpine relief reaches.
+        let river = RiverSpline::new(
+            vec![[-40.0, 0.0], [40.0, 0.0]],
+            4.0,
+            1.0,
+            2.0,
+            [20.0, 20.0],
+            "showcase:riverbed",
+            "showcase:river-water",
+        );
+        let spec = TerrainSpec::alpine("terrain:perched", 3).with_river(river);
+        let plain = TerrainSpec::alpine("terrain:perched", 3);
+        let edge = 4.0 * 0.5 + 2.0;
+        for x in [-12.0, 0.0, 9.0] {
+            let inside = spec.sample_height(x, edge - 1e-6);
+            let outside = spec.sample_height(x, edge + 1e-6);
+            assert!(
+                (inside - outside).abs() < 1e-3,
+                "the bank steps {:.3} m at x={x}",
+                inside - outside
+            );
+            assert!((outside - plain.sample_height(x, edge + 1e-6)).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn a_capped_scatter_rule_thins_across_the_whole_chunk() {
+        let mut rule = ScatterRule::new("grass", "props/tuft.glb", 1.5);
+        rule.max_slope_degrees = 85.0;
+        rule.max_count = 40;
+        let spec = TerrainSpec::mediterranean("terrain:cap", 8).with_scatter(rule.clone());
+        let placed = spec.sample_scatter(&rule, 0);
+        assert_eq!(placed.len(), 40);
+        let south = placed.iter().filter(|(p, _)| p.translation.z < 0.0).count();
+        let north = placed.len() - south;
+        assert!(
+            south >= 10 && north >= 10,
+            "capped scatter is lopsided: {south} south, {north} north"
+        );
+        let mut west_east = [0_usize; 2];
+        for (p, _) in &placed {
+            west_east[usize::from(p.translation.x >= 0.0)] += 1;
+        }
+        assert!(
+            west_east[0] >= 10 && west_east[1] >= 10,
+            "capped scatter is lopsided: {west_east:?} west/east"
+        );
+    }
+
+    #[test]
+    fn generating_the_same_spec_twice_cooks_identical_bytes() {
+        let spec = || {
+            TerrainSpec::river_valley("terrain:twice", 17)
+                .with_pad(BuildingPad::new([6.0, -9.0], [4.0, 3.0], 2.0, 3.0))
+                .with_path(PathSpline::new(
+                    vec![[-30.0, 12.0], [0.0, 10.0], [30.0, 14.0]],
+                    3.0,
+                    2.0,
+                    "library:soi-cobblestone",
+                ))
+                .with_river(RiverSpline::new(
+                    vec![[-30.0, -8.0], [0.0, 2.0], [30.0, -5.0]],
+                    5.0,
+                    1.2,
+                    3.0,
+                    [1.6, 1.1],
+                    "showcase:riverbed",
+                    "showcase:river-water",
+                ))
+                .with_scatter(ScatterRule::new("pine", "trees/pine.glb", 4.0))
+        };
+        let cook = |prop: &Prop| {
+            prop.write_cooked(&|input| Ok(vec![[1.0, 0.0, 0.0, 1.0]; input.positions.len()]))
+                .expect("cook terrain")
+        };
+        let first = generate_terrain(&spec()).expect("first");
+        let second = generate_terrain(&spec()).expect("second");
+        assert_eq!(format!("{first:?}"), format!("{second:?}"));
+        assert_eq!(cook(&first), cook(&second));
     }
 
     #[test]

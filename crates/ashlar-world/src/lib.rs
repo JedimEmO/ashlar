@@ -24,7 +24,10 @@ use ashlar::{Building, BuildingRecipe, Pose, Room, ValidationError};
 use ashlar_organic::{
     DeadwoodSpec, RockSpec, TreeSpec, generate_deadwood, generate_rock, generate_tree,
 };
-use ashlar_terrain::{BuildingPad, PathSpline, RiverSpline, TerrainSpec, generate_terrain};
+use ashlar_terrain::{
+    BuildingPad, PathSpline, RiverSpline, TerrainSpec, closest_on_centreline, generate_terrain,
+    spline_centreline, thin_to_cap,
+};
 use serde::{Deserialize, Serialize};
 
 pub use ashlar::world::{
@@ -85,7 +88,8 @@ impl WorldBiome {
 /// Optional terrain tuning applied uniformly across every chunk in a [`WorldSpec`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WorldTerrainConfig {
-    /// LOD0 vertex grid resolution `[cols, rows]` per chunk (`>= 5`, odd preferred).
+    /// LOD0 vertex grid resolution `[cols, rows]` per chunk, each `4k + 1` and at
+    /// least 5 (see [`TerrainSpec::grid_resolution`]).
     pub grid_resolution: [u32; 2],
     /// Optional override for peak-to-trough geological relief in metres.
     pub height_amplitude: Option<f64>,
@@ -520,9 +524,11 @@ pub struct WorldSpec {
     pub hero_props: Vec<WorldHeroProp>,
     /// Seeded biome scatter rules evaluated per chunk.
     pub scatter_rules: Vec<BiomeScatterRule>,
-    /// Default runtime horizontal streaming load radius in metres.
+    /// Default runtime streaming load distance in metres, from the origin to the
+    /// nearest point of a chunk's square.
     pub stream_load_distance: f32,
-    /// Default runtime horizontal streaming unload radius in metres (`>= load * 1.12`).
+    /// Default runtime streaming unload distance in metres, measured the same way
+    /// (`>= load * 1.12`).
     pub stream_unload_distance: f32,
 }
 
@@ -1072,42 +1078,27 @@ fn owning_chunk(chunks: &BTreeSet<[i32; 2]>, chunk_size: f64, wx: f64, wz: f64) 
         .unwrap_or([0, 0])
 }
 
+/// A road or river centreline resampled once, measured with the same functions
+/// `ashlar-terrain` carves with, so scatter clearance, shoreline bands and water
+/// seating see the river that was cut into the ground.
 struct PreparedCorridor {
-    pts: Vec<DVec2>,
-    cum_len: Vec<f64>,
-    total_len: f64,
+    centreline: Vec<DVec2>,
     half_width: f64,
     water_elev: [f64; 2],
 }
 
 impl PreparedCorridor {
     fn from_river(river: &RiverSpline) -> Self {
-        let pts = resample_catmull(&river.points, 8);
-        let mut cum_len = vec![0.0_f64; pts.len()];
-        for i in 1..pts.len() {
-            cum_len[i] = cum_len[i - 1] + pts[i - 1].distance(pts[i]);
-        }
-        let total_len = cum_len.last().copied().unwrap_or(1.0).max(1e-9);
         Self {
-            pts,
-            cum_len,
-            total_len,
+            centreline: spline_centreline(&river.points),
             half_width: river.width.max(0.4) * 0.5,
             water_elev: river.water_elevation,
         }
     }
 
     fn from_road(road: &PathSpline) -> Self {
-        let pts = resample_catmull(&road.points, 8);
-        let mut cum_len = vec![0.0_f64; pts.len()];
-        for i in 1..pts.len() {
-            cum_len[i] = cum_len[i - 1] + pts[i - 1].distance(pts[i]);
-        }
-        let total_len = cum_len.last().copied().unwrap_or(1.0).max(1e-9);
         Self {
-            pts,
-            cum_len,
-            total_len,
+            centreline: spline_centreline(&road.points),
             half_width: road.width.max(0.2) * 0.5,
             water_elev: [0.0, 0.0],
         }
@@ -1115,61 +1106,10 @@ impl PreparedCorridor {
 
     /// Returns `(distance_to_centerline, interpolated_water_elevation)`.
     fn closest(&self, wx: f64, wz: f64) -> (f64, f64) {
-        let q = DVec2::new(wx, wz);
-        let mut best_d2 = f64::INFINITY;
-        let mut best_along = 0.0;
-        for i in 0..self.pts.len().saturating_sub(1) {
-            let a = self.pts[i];
-            let b = self.pts[i + 1];
-            let ab = b - a;
-            let len2 = ab.length_squared();
-            let t = if len2 > 1e-12 {
-                ((q - a).dot(ab) / len2).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let proj = a + ab * t;
-            let d2 = q.distance_squared(proj);
-            if d2 < best_d2 {
-                best_d2 = d2;
-                let seg_len = len2.sqrt();
-                best_along = ((self.cum_len[i] + seg_len * t) / self.total_len).clamp(0.0, 1.0);
-            }
-        }
-        let water_y = self.water_elev[0] + (self.water_elev[1] - self.water_elev[0]) * best_along;
-        (best_d2.sqrt(), water_y)
+        let hit = closest_on_centreline(&self.centreline, DVec2::new(wx, wz));
+        let water_y = self.water_elev[0] + (self.water_elev[1] - self.water_elev[0]) * hit.along;
+        (hit.distance, water_y)
     }
-}
-
-#[expect(clippy::cast_precision_loss, reason = "small subdivision index")]
-fn resample_catmull(points: &[[f64; 2]], subdivisions: usize) -> Vec<DVec2> {
-    if points.len() < 2 {
-        return points.iter().map(|&p| DVec2::from_array(p)).collect();
-    }
-    let n = points.len();
-    let subs = subdivisions.max(1);
-    let mut out = Vec::with_capacity((n - 1) * subs + 1);
-    for seg in 0..(n - 1) {
-        let p0 = DVec2::from_array(points[seg.saturating_sub(1)]);
-        let p1 = DVec2::from_array(points[seg]);
-        let p2 = DVec2::from_array(points[seg + 1]);
-        let p3 = DVec2::from_array(points[(seg + 2).min(n - 1)]);
-        for s in 0..subs {
-            let t = (s as f64) / (subs as f64);
-            let t2 = t * t;
-            let t3 = t2 * t;
-            let pos = 0.5
-                * ((2.0 * p1)
-                    + (-p0 + p2) * t
-                    + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
-                    + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3);
-            out.push(pos);
-        }
-    }
-    if let Some(&last) = points.last() {
-        out.push(DVec2::from_array(last));
-    }
-    out
 }
 
 #[expect(
@@ -1252,12 +1192,12 @@ fn sample_chunk_biome_scatter(
         .wrapping_add(rule_idx.wrapping_mul(0x94D0_49BB_1331_11EB))
         ^ chunk_salt;
 
-    let mut out = Vec::new();
+    // Every cell that passes the filters is a candidate with a hashed rank, and the
+    // cap keeps the lowest ranks: stopping the row-major scan at the cap instead
+    // would fill the south rows of the chunk and leave the north bare.
+    let mut candidates: Vec<(f64, ([f64; 2], f64, f64, &String))> = Vec::new();
     for rz in 0..rows {
         for cx in 0..cols {
-            if out.len() >= rule.max_per_chunk {
-                return out;
-            }
             let cell_seed = base_seed
                 .wrapping_add((rz as u64).wrapping_mul(7919))
                 .wrapping_add((cx as u64).wrapping_mul(104_729));
@@ -1343,7 +1283,6 @@ fn sample_chunk_biome_scatter(
                 * (rule.archetypes.len() as f64))
                 .floor() as usize;
             let arch_key = &rule.archetypes[arch_pick.min(rule.archetypes.len() - 1)];
-            let arch = archetypes[arch_key];
 
             let yaw =
                 scatter_hash(cx as i64 + 101, rz as i64 + 211, cell_seed) * std::f64::consts::TAU;
@@ -1351,28 +1290,29 @@ fn sample_chunk_biome_scatter(
             let scale = (rule.scale_range[0]
                 + (rule.scale_range[1] - rule.scale_range[0]) * t_scale)
                 .max(0.05);
+            let rank = scatter_hash(cx as i64 + 613, rz as i64 + 727, cell_seed);
+            candidates.push((rank, ([wx, wz], yaw, scale, arch_key)));
+        }
+    }
 
+    thin_to_cap(candidates, rule.max_per_chunk)
+        .into_iter()
+        .enumerate()
+        .map(|(n, (world_xz, yaw, scale, arch_key))| {
             let pose = seat_world_prop(
                 chunk_spec,
                 coords,
                 world.chunk_size,
-                [wx, wz],
+                world_xz,
                 yaw,
                 scale,
-                arch,
+                archetypes[arch_key],
                 rivers,
             );
-            let inst_id = format!(
-                "{}_{}_{}_{}",
-                rule.id_prefix,
-                coords[0],
-                coords[1],
-                out.len()
-            );
-            out.push(PlacedWorldAsset::from_pose(inst_id, arch_key, pose, scale));
-        }
-    }
-    out
+            let inst_id = format!("{}_{}_{}_{n}", rule.id_prefix, coords[0], coords[1]);
+            PlacedWorldAsset::from_pose(inst_id, arch_key, pose, scale)
+        })
+        .collect()
 }
 
 #[expect(
@@ -1408,7 +1348,7 @@ fn compose_world_buildings(
             .build()?;
         return Building::builder(world_id)
             .part(anchor)
-            .material("stone", "library:limestone")
+            .material("stone", "library:rubble")
             .instance(ashlar::Instance::new("anchor", "world:anchor"))
             .build();
     }
@@ -1760,5 +1700,250 @@ mod tests {
         let ron_text = world.manifest_ron().expect("serialize world manifest RON");
         let parsed = parse_manifest_ron(&ron_text).expect("parse world manifest RON");
         assert_eq!(parsed, world.manifest);
+    }
+
+    fn cook(prop: &Prop) -> Vec<u8> {
+        prop.write_cooked(&|input| Ok(vec![[1.0, 0.0, 0.0, 1.0]; input.positions.len()]))
+            .expect("cook prop")
+    }
+
+    /// The vertices along the open edges of `mesh` that lie on the line `z == at`
+    /// (`along_x`) or `x == at`, in order along it, after checking the edges chain
+    /// end to end from `-half` to `half` with no gap.
+    fn cooked_border(
+        mesh: &ashlar::CookedMesh,
+        along_x: bool,
+        at: f32,
+        half: f32,
+        tol: f32,
+    ) -> Vec<[f32; 3]> {
+        let indices = mesh.indices.to_u32();
+        let across = |p: [f32; 3]| if along_x { p[2] } else { p[0] };
+        let key = |p: [f32; 3]| if along_x { p[0] } else { p[2] };
+        let mut uses = BTreeMap::new();
+        for tri in indices.as_chunks::<3>().0 {
+            for k in 0..3 {
+                let (a, b) = (tri[k], tri[(k + 1) % 3]);
+                *uses.entry((a.min(b), a.max(b))).or_insert(0_u32) += 1;
+            }
+        }
+        let mut edges: Vec<([f32; 3], [f32; 3])> = uses
+            .iter()
+            .filter(|&(_, &n)| n == 1)
+            .map(|(&(a, b), _)| (mesh.positions[a as usize], mesh.positions[b as usize]))
+            .filter(|&(a, b)| (across(a) - at).abs() <= tol && (across(b) - at).abs() <= tol)
+            .map(|(a, b)| if key(a) <= key(b) { (a, b) } else { (b, a) })
+            .collect();
+        edges.sort_by(|a, b| key(a.0).total_cmp(&key(b.0)));
+        assert!(!edges.is_empty(), "no open edges on the border at {at}");
+        assert!((key(edges[0].0) + half).abs() <= tol);
+        assert!((key(edges[edges.len() - 1].1) - half).abs() <= tol);
+        let mut chain = vec![edges[0].0];
+        for pair in edges.windows(2) {
+            assert!(
+                (key(pair[0].1) - key(pair[1].0)).abs() <= tol,
+                "a gap in the border at {at} between {:?} and {:?}",
+                pair[0].1,
+                pair[1].0
+            );
+        }
+        chain.extend(edges.iter().map(|e| e.1));
+        chain
+    }
+
+    #[test]
+    fn cooked_neighbours_drawn_at_different_levels_share_every_border_vertex() {
+        let chunk_size = 32.0_f64;
+        let spec = WorldSpec::new("test:mixed-levels", 515, chunk_size, WorldBiome::Alpine)
+            .with_rect_chunks(0..=1, 0..=1)
+            .with_terrain_config(WorldTerrainConfig {
+                grid_resolution: [17, 17],
+                ..WorldTerrainConfig::default()
+            })
+            .with_river(RiverSpline::new(
+                vec![[-16.0, -6.0], [16.0, 4.0], [48.0, 30.0]],
+                4.0,
+                1.0,
+                2.0,
+                [3.5, 2.5],
+                "showcase:riverbed",
+                "showcase:river-water",
+            ));
+        let world = generate_world(&spec).expect("generate world");
+        let cooked: BTreeMap<[i32; 2], ashlar::CookedBuilding> = world
+            .terrain_chunks
+            .iter()
+            .map(|(&c, prop)| (c, ashlar::CookedBuilding::read(&cook(prop)).expect("read")))
+            .collect();
+        let top = |coords: [i32; 2], level: usize| {
+            let chunk = &cooked[&coords];
+            let mesh = chunk.levels[level].groups[0].batches[0].mesh as usize;
+            &chunk.meshes[mesh]
+        };
+        let quantum = |m: &ashlar::CookedMesh| {
+            let [lo, hi] = m.bounds();
+            (0..3).map(|a| hi[a] - lo[a]).fold(0.0_f32, f32::max) / 65_535.0
+        };
+
+        #[expect(clippy::cast_possible_truncation, reason = "a 32 m chunk")]
+        let half = (chunk_size * 0.5) as f32;
+        // (first chunk, its neighbour, along x, offset of the neighbour's frame)
+        let seams = [
+            ([0, 0], [1, 0], false, [half * 2.0, 0.0]),
+            ([0, 1], [1, 1], false, [half * 2.0, 0.0]),
+            ([0, 0], [0, 1], true, [0.0, half * 2.0]),
+            ([1, 0], [1, 1], true, [0.0, half * 2.0]),
+        ];
+        for (a, b, along_x, [ox, oz]) in seams {
+            for la in 0..3 {
+                for lb in 0..3 {
+                    let (ma, mb) = (top(a, la), top(b, lb));
+                    let tol = quantum(ma) + quantum(mb) + 1e-5;
+                    let side_a = cooked_border(ma, along_x, half, half, tol);
+                    let side_b = cooked_border(mb, along_x, -half, half, tol);
+                    assert_eq!(
+                        side_a.len(),
+                        side_b.len(),
+                        "{a:?} level {la} and {b:?} level {lb} split their border differently"
+                    );
+                    for (pa, pb) in side_a.iter().zip(&side_b) {
+                        let pb = [pb[0] + ox, pb[1], pb[2] + oz];
+                        assert!(
+                            (0..3).all(|k| (pa[k] - pb[k]).abs() <= tol),
+                            "{a:?} level {la} and {b:?} level {lb} part at {pa:?} / {pb:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scatter_and_seating_measure_the_river_the_terrain_carved() {
+        // A tight bend makes the end spans depend on how the curve's ends are closed.
+        let river = RiverSpline::new(
+            vec![[-20.0, -16.0], [0.0, 10.0], [20.0, -16.0]],
+            4.0,
+            1.0,
+            2.0,
+            [3.0, 1.0],
+            "showcase:riverbed",
+            "showcase:river-water",
+        );
+        let terrain = TerrainSpec::river_valley("test:carve", 3).with_river(river.clone());
+        let corridor = PreparedCorridor::from_river(&river);
+        let mut disagreements = 0;
+        for iz in -48..=48 {
+            for ix in -48..=48 {
+                let (x, z) = (f64::from(ix) * 0.5, f64::from(iz) * 0.5);
+                let carved = terrain.water_height(x, z);
+                let (dist, water_y) = corridor.closest(x, z);
+                let in_channel = dist <= corridor.half_width;
+                let same_level = carved.is_none_or(|wy| (wy - water_y).abs() < 1e-9);
+                if carved.is_some() != in_channel || !same_level {
+                    disagreements += 1;
+                }
+            }
+        }
+        assert_eq!(
+            disagreements, 0,
+            "the scatter's river and the carved river disagree at {disagreements} points"
+        );
+    }
+
+    #[test]
+    fn a_capped_scatter_rule_thins_across_the_whole_chunk() {
+        let spec = WorldSpec::new("test:cap", 31, 48.0, WorldBiome::Mediterranean)
+            .with_chunk([0, 0])
+            .with_archetype(WorldPropArchetype::rock(
+                "pebble",
+                ashlar_organic::RockSpec::boulder("test:pebble", 4),
+            ))
+            .with_scatter(
+                BiomeScatterRule::new("pebbles", vec!["pebble".into()], 2.0, 40)
+                    .with_terrain_filter(-500.0, 500.0, 89.0),
+            );
+        let world = generate_world(&spec).expect("generate world");
+        let props = &world.manifest.chunks[0].props;
+        assert_eq!(props.len(), 40);
+        let north = props.iter().filter(|p| p.translation[2] >= 0.0).count();
+        let east = props.iter().filter(|p| p.translation[0] >= 0.0).count();
+        for (name, count) in [("north", north), ("east", east)] {
+            assert!(
+                (10..=30).contains(&count),
+                "capped scatter is lopsided: {count} of 40 to the {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn generating_the_same_spec_twice_gives_identical_output() {
+        let spec = || {
+            WorldSpec::new("test:twice", 2024, 32.0, WorldBiome::RiverValley)
+                .with_rect_chunks(0..=1, 0..=0)
+                .with_terrain_config(WorldTerrainConfig {
+                    grid_resolution: [17, 17],
+                    ..WorldTerrainConfig::default()
+                })
+                .with_river(RiverSpline::new(
+                    vec![[-16.0, -10.0], [10.0, 2.0], [48.0, -6.0]],
+                    4.0,
+                    1.0,
+                    2.0,
+                    [2.0, 1.4],
+                    "showcase:riverbed",
+                    "showcase:river-water",
+                ))
+                .with_road(PathSpline::new(
+                    vec![[-16.0, 10.0], [48.0, 12.0]],
+                    3.0,
+                    2.0,
+                    "library:soi-cobblestone",
+                ))
+                .with_structure(
+                    WorldStructure::new("hall", "hall", [20.0, 8.0], 0.4)
+                        .with_pad(StructurePad::auto([4.0, 3.0], 3.0)),
+                )
+                .with_archetype(WorldPropArchetype::rock(
+                    "boulder",
+                    ashlar_organic::RockSpec::boulder("test:boulder", 9),
+                ))
+                .with_archetype(WorldPropArchetype::littoral_reeds(
+                    "reeds",
+                    TreeSpec::reeds("test:reeds", 22),
+                    0.15,
+                ))
+                .with_hero_prop(WorldHeroProp::new("big", "boulder", [4.0, -8.0], 1.0, 1.4))
+                .with_scatter(BiomeScatterRule::new(
+                    "boulders",
+                    vec!["boulder".into()],
+                    5.0,
+                    6,
+                ))
+                .with_scatter(
+                    BiomeScatterRule::new("bank", vec!["reeds".into()], 2.5, 8)
+                        .with_shoreline_band(-0.5, 1.5),
+                )
+        };
+        let first = generate_world(&spec()).expect("first");
+        let second = generate_world(&spec()).expect("second");
+        assert_eq!(
+            first.manifest_ron().expect("ron"),
+            second.manifest_ron().expect("ron")
+        );
+        assert_eq!(
+            format!("{:?}", first.chunk_specs),
+            format!("{:?}", second.chunk_specs)
+        );
+        for (coords, prop) in &first.terrain_chunks {
+            assert_eq!(
+                cook(prop),
+                cook(&second.terrain_chunks[coords]),
+                "{coords:?}"
+            );
+        }
+        for (key, prop) in &first.prop_catalog {
+            assert_eq!(cook(prop), cook(&second.prop_catalog[key]), "{key}");
+        }
     }
 }

@@ -207,7 +207,7 @@ pub mod prelude {
     pub use crate::portals::{NoPortalCulling, PortalCullingPlugin};
     pub use crate::world::{
         AshlarLoadedChunks, AshlarWorld, AshlarWorldChunk, WORLD_EXTENSION, WorldManifestAsset,
-        WorldStreamOrigin, WorldStreamingPlugin,
+        WorldStreamOrigin, WorldStreamingBudget, WorldStreamingPlugin,
     };
     pub use crate::{
         ATTRIBUTE_ASHLAR_FRAME, ATTRIBUTE_ASHLAR_SPLAT, ATTRIBUTE_ASHLAR_SURFACE, MaterialHandle,
