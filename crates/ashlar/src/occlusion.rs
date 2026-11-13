@@ -415,12 +415,24 @@ pub fn is_transparent_slot(slot_or_material: &str) -> bool {
 /// point and unit normal against `bvh`.
 #[must_use]
 pub fn sample_dual_ao(bvh: &OccluderBvh, world_pos: Vec3, world_normal: Vec3) -> [f32; 2] {
+    let [ao, sky, _] = sample_dual_ao_buried(bvh, world_pos, world_normal);
+    [ao, sky]
+}
+
+/// A hit nearer than this counts toward a sample being buried: the point sits
+/// inside or flush against other geometry (a sill, a quoin, a stud standing
+/// proud of the wall), so its hemisphere says nothing about the face around it.
+const BURIED_DISTANCE: f32 = 0.06;
+
+/// [`sample_dual_ao`], with the share of rays that hit within
+/// [`BURIED_DISTANCE`] as the third value.
+fn sample_dual_ao_buried(bvh: &OccluderBvh, world_pos: Vec3, world_normal: Vec3) -> [f32; 3] {
     let Some(n) = world_normal.try_normalize() else {
-        return [1.0, 1.0];
+        return [1.0, 1.0, 0.0];
     };
     if bvh.is_empty() {
         let sky = (0.55 + 0.45 * n.y).clamp(0.18, 1.0);
-        return [1.0, sky];
+        return [1.0, sky, 0.0];
     }
 
     let up = if n.y.abs() < 0.99 { Vec3::Y } else { Vec3::X };
@@ -432,6 +444,7 @@ pub fn sample_dual_ao(bvh: &OccluderBvh, world_pos: Vec3, world_normal: Vec3) ->
     let mut occ_sum = 0.0_f32;
     let mut sky_unblocked = 0.0_f32;
     let mut sky_weight_total = 0.0_f32;
+    let mut near_hits = 0_u32;
 
     for i in 0..HEMISPHERE_RAYS {
         // Cosine-weighted Fibonacci hemisphere in local frame `(tangent, bitangent, n)`.
@@ -447,6 +460,9 @@ pub fn sample_dual_ao(bvh: &OccluderBvh, world_pos: Vec3, world_normal: Vec3) ->
         if let Some(hit_t) = bvh.closest_hit(origin, dir, LOCAL_AO_RADIUS) {
             let falloff = 1.0 - (hit_t / LOCAL_AO_RADIUS).clamp(0.0, 1.0);
             occ_sum += falloff * falloff;
+            if hit_t < BURIED_DISTANCE {
+                near_hits += 1;
+            }
         } else if !bvh.any_hit(origin, dir, SKY_RAY_MAX) {
             sky_unblocked += sky_w;
         }
@@ -455,7 +471,7 @@ pub fn sample_dual_ao(bvh: &OccluderBvh, world_pos: Vec3, world_normal: Vec3) ->
     let local_ao = (1.0 - occ_sum / HEMISPHERE_RAYS as f32).clamp(0.0, 1.0);
     let sky_vis = (sky_unblocked / sky_weight_total.max(1e-4)).clamp(0.0, 1.0);
 
-    [local_ao, sky_vis]
+    [local_ao, sky_vis, near_hits as f32 / HEMISPHERE_RAYS as f32]
 }
 
 /// Compute 1-ring topological signed dihedral curvature per vertex of `mesh`
@@ -581,6 +597,8 @@ pub fn bake_mesh_surface_data(
     let mut cut_per_vertex = vec![false; v_count];
     let mut pull_dir = vec![DVec3::ZERO; v_count];
     let mut pull_count = vec![0u32; v_count];
+    // Up to six incident face centres per vertex, for the buried-vertex resample below.
+    let mut face_centers: Vec<Vec<DVec3>> = vec![Vec::new(); v_count];
     for (face, corners) in mesh.corners().enumerate() {
         if mesh.is_cut(face) {
             for c in corners {
@@ -593,6 +611,9 @@ pub fn bake_mesh_surface_data(
         for c in corners {
             pull_dir[c] += center - mesh.positions[c];
             pull_count[c] += 1;
+            if face_centers[c].len() < 6 {
+                face_centers[c].push(center);
+            }
         }
     }
 
@@ -648,7 +669,23 @@ pub fn bake_mesh_surface_data(
             for pose in active_poses {
                 let wp = pose.transform_point(p).as_vec3();
                 let wn = (pose.rotation * n).as_vec3();
-                let [ao, sky] = sample_dual_ao(bvh, wp, wn);
+                let [mut ao, mut sky, mut buried] = sample_dual_ao_buried(bvh, wp, wn);
+                // A vertex buried behind dressing (under a sill, behind a quoin or a
+                // stud) would shade the whole triangle it belongs to as if indoors.
+                // Its faces are mostly in the open, so sample part way into each
+                // and keep the least buried answer.
+                if buried > 0.5 {
+                    for center in &face_centers[i] {
+                        let toward = p_raw + (*center - p_raw) * 0.35;
+                        let [a, s, b] =
+                            sample_dual_ao_buried(bvh, pose.transform_point(toward).as_vec3(), wn);
+                        if b < buried || (b <= buried && s > sky) {
+                            ao = a;
+                            sky = s;
+                            buried = b;
+                        }
+                    }
+                }
                 sum_ao += ao;
                 sum_sky += sky;
             }
