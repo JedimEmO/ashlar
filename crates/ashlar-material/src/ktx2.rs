@@ -79,6 +79,8 @@
 use crate::bake::{Encoded, PlaneFormat};
 use crate::mips::levels;
 
+#[cfg(feature = "astc")]
+mod astc;
 mod block;
 pub use block::BlockFormat;
 pub use block::{
@@ -170,9 +172,17 @@ pub enum Ktx2Error {
         /// The format the map was in.
         found: PlaneFormat,
     },
-    /// Block compression was asked for by a build without the `bc` feature.
-    #[error("block compression: ashlar-material was built without its `bc` feature")]
+    /// Block compression was asked for by a build without the feature that
+    /// encodes the format: `bc` for BC7, BC5 and BC6H, `astc` for ASTC.
+    #[error(
+        "block compression: ashlar-material was built without the feature for this format \
+         (`bc` for BC, `astc` for ASTC)"
+    )]
     NoEncoder,
+    /// The ASTC encoder refused its configuration or a level, with its own
+    /// message.
+    #[error("block compression: {0}")]
+    Encoder(String),
     /// A level's zstd frame did not decompress, or a supercompression scheme
     /// this crate does not read.
     #[error("reading level {level}: {reason}")]

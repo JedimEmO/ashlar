@@ -7,11 +7,13 @@ default: check
 check:
     cargo check --workspace --all-targets
 
-# Run the whole test suite, and the content step's block-compressed copies,
-# which no workspace member turns on.
+# Run the whole test suite, and the content step's block-compressed and ASTC
+# copies, which no workspace member turns on.
 test:
     cargo test --workspace
     cargo test -p ashlar-content --features bc
+    cargo test -p ashlar-content --features astc
+    cargo test -p ashlar-material --features astc,zstd --test astc
 
 # Clippy with the workspace lint set, warnings fatal, and the web demo's
 # content step, which only its `content` feature builds.
@@ -44,9 +46,10 @@ deny:
 # game path, impostor drawing included; `strands` is the one game feature;
 # `ashlar-material` without `zstd` is a crate that bakes in memory;
 # `integration-game` is the template; `ashlar-impostor` bakes in memory
-# without `zstd` and writes supercompressed files with it. Two tool
+# without `zstd` and writes supercompressed files with it. Tool
 # configurations ride along because nothing else builds them: `ashlar-content`
-# with `bc`, and the web demo's content step.
+# with `bc` and with `astc` (each alone, so neither leans on the other), and
+# the web demo's content step.
 [doc('Check and document each configuration a game compiles, one at a time.')]
 configs:
     cargo check -p ashlar --all-targets
@@ -60,9 +63,12 @@ configs:
     cargo check -p ashlar-material --all-targets
     cargo check -p ashlar-content --all-targets
     cargo check -p ashlar-content --features bc --all-targets
+    cargo check -p ashlar-content --features astc --all-targets
+    cargo check -p ashlar-material --features astc --all-targets
     cargo check -p ashlar-web --features content --all-targets
     cargo check -p integration-game --all-targets
     cargo check -p integration-content --features bc --all-targets
+    cargo check -p integration-content --features astc --all-targets
     cargo check -p ashlar-impostor --all-targets
     cargo check -p ashlar-impostor --features zstd --all-targets
     RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p ashlar

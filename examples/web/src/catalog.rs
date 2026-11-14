@@ -1,9 +1,12 @@
 //! What the demo shows: the scenes, where their files are, and a line about
 //! each material in the gallery.
 //!
-//! Plain data with no Bevy in it, because the content step reads the same list
-//! to decide what to bake: a scene listed here and not baked is a 404 in the
-//! browser, and one baked and not listed is download size nobody sees.
+//! Plain data, with nothing from Bevy but the name of a copy of the maps,
+//! because the content step reads the same list to decide what to bake: a
+//! scene listed here and not baked is a 404 in the browser, and one baked and
+//! not listed is download size nobody sees.
+
+use ashlar_bevy::prelude::MapCopy;
 
 /// The directory under the asset root the scene materials are exported to.
 pub const SCENE_MATERIALS: &str = "materials";
@@ -30,34 +33,51 @@ pub const GALLERY_MATERIALS_BC: &str = "gallery-bc";
 /// The library naming [`GALLERY_MATERIALS_BC`].
 pub const GALLERY_LIBRARY_BC: &str = "gallery-bc/library.materials.ron";
 
-/// The scene library to load: the block-compressed copy on an adapter that
-/// samples BC, the raw one on any other.
+/// The ASTC copy of [`SCENE_MATERIALS`]: ASTC 4x4, a quarter of the GPU
+/// memory, for an adapter that samples ASTC and not BC, which is a phone's.
+pub const SCENE_MATERIALS_ASTC: &str = "materials-astc";
+
+/// The library naming [`SCENE_MATERIALS_ASTC`].
+pub const SCENE_LIBRARY_ASTC: &str = "materials-astc/library.materials.ron";
+
+/// The ASTC copy of [`GALLERY_MATERIALS`].
+pub const GALLERY_MATERIALS_ASTC: &str = "gallery-astc";
+
+/// The library naming [`GALLERY_MATERIALS_ASTC`].
+pub const GALLERY_LIBRARY_ASTC: &str = "gallery-astc/library.materials.ron";
+
+/// The copies of the maps the content step writes, which the app chooses
+/// among with [`MapCopy::best`].
+pub const COPIES: [MapCopy; 3] = [MapCopy::Raw, MapCopy::BlockCompressed, MapCopy::Astc];
+
+/// The scene library of `copy`.
 #[must_use]
-pub const fn scene_library(block_compressed: bool) -> &'static str {
-    if block_compressed {
-        SCENE_LIBRARY_BC
-    } else {
-        SCENE_LIBRARY
+pub const fn scene_library(copy: MapCopy) -> &'static str {
+    match copy {
+        MapCopy::BlockCompressed => SCENE_LIBRARY_BC,
+        MapCopy::Astc => SCENE_LIBRARY_ASTC,
+        _ => SCENE_LIBRARY,
     }
 }
 
-/// The gallery library to load, chosen as [`scene_library`] chooses.
+/// The gallery library of `copy`.
 #[must_use]
-pub const fn gallery_library(block_compressed: bool) -> &'static str {
-    if block_compressed {
-        GALLERY_LIBRARY_BC
-    } else {
-        GALLERY_LIBRARY
+pub const fn gallery_library(copy: MapCopy) -> &'static str {
+    match copy {
+        MapCopy::BlockCompressed => GALLERY_LIBRARY_BC,
+        MapCopy::Astc => GALLERY_LIBRARY_ASTC,
+        _ => GALLERY_LIBRARY,
     }
 }
 
 /// The raw library to load in place of `library` when `library` is a
-/// block-compressed copy that is not there; `None` for a raw library.
+/// compressed copy, BC or ASTC, that is not there or will not load; `None`
+/// for a raw library.
 #[must_use]
 pub fn raw_library(library: &str) -> Option<&'static str> {
     match library {
-        SCENE_LIBRARY_BC => Some(SCENE_LIBRARY),
-        GALLERY_LIBRARY_BC => Some(GALLERY_LIBRARY),
+        SCENE_LIBRARY_BC | SCENE_LIBRARY_ASTC => Some(SCENE_LIBRARY),
+        GALLERY_LIBRARY_BC | GALLERY_LIBRARY_ASTC => Some(GALLERY_LIBRARY),
         _ => None,
     }
 }
@@ -315,16 +335,19 @@ mod tests {
     }
 
     #[test]
-    fn each_block_compressed_library_falls_back_to_its_raw_copy() {
-        for block_compressed in [false, true] {
+    fn each_compressed_library_falls_back_to_its_raw_copy() {
+        for copy in COPIES {
+            let compressed = copy != MapCopy::Raw;
             for (library, raw) in [
-                (scene_library(block_compressed), SCENE_LIBRARY),
-                (gallery_library(block_compressed), GALLERY_LIBRARY),
+                (scene_library(copy), SCENE_LIBRARY),
+                (gallery_library(copy), GALLERY_LIBRARY),
             ] {
                 let fallback = raw_library(library);
-                assert_eq!(fallback, block_compressed.then_some(raw), "{library}");
+                assert_eq!(fallback, compressed.then_some(raw), "{library}");
             }
         }
+        assert_eq!(scene_library(MapCopy::Astc), SCENE_LIBRARY_ASTC);
+        assert_eq!(gallery_library(MapCopy::Astc), GALLERY_LIBRARY_ASTC);
     }
 
     #[test]

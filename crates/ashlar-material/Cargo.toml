@@ -18,7 +18,7 @@ categories = ["game-development", "graphics"]
 all-features = true
 
 [features]
-# Zstandard supercompression for the KTX2 writer. Off by default, and the only
+# Zstandard supercompression for the KTX2 writer. Off by default, like every
 # feature this crate has: the encoder is a C library, and a crate that bakes a
 # texture set or writes an uncompressed container should not compile one. The
 # step that writes assets to disk, `ashlar-content`, turns it on. Nothing on the reading side needs it: a loader decompresses, and
@@ -27,6 +27,10 @@ zstd = ["dep:zstd", "ashlar-strands/zstd"]
 # Block-compressed KTX2 output (BC7, BC5, BC6H). Off by default for the same
 # reason: the encoder is native code, and only the content step needs it.
 bc = ["dep:ctt-intel-texture-compressor"]
+# ASTC 4x4 KTX2 output, for GPUs that sample ASTC and not BC (phones). Off by
+# default for the same reason, and more so: the encoder is ARM's astcenc, C++
+# that the build compiles with the system's C++ compiler.
+astc = ["dep:ctt-astcenc"]
 
 [dependencies]
 # The half of the strand story a game links: the set, the file it goes on disk
@@ -47,6 +51,8 @@ thiserror.workspace = true
 zstd = { workspace = true, optional = true }
 # The `bc` feature's encoder.
 ctt-intel-texture-compressor = { workspace = true, optional = true }
+# The `astc` feature's encoder.
+ctt-astcenc = { workspace = true, optional = true }
 
 # A clock for the bake's report in a browser, where `std::time::Instant::now`
 # panics. The version Bevy 0.19.1 already pins, so a web build gets no second

@@ -88,6 +88,16 @@ tracing = { version = "0.1.44", default-features = false }
 # which is the half this writer is missing. Licence `(MIT OR Apache-2.0) AND
 # MIT`, both on the allow list; no C++ build and no `ispc` on PATH.
 ctt-intel-texture-compressor = { version = "0.6.0", default-features = false, features = ["prebuilt"] }
+# ASTC for the KTX2 writer, behind `ashlar-material`'s `astc` feature: ARM's
+# astcenc, vendored and built with the `cc` crate by the same family of crates
+# as the BC encoder above, and compiled three times (SSE2, SSE4.1, AVX2) with
+# the variant chosen when it starts. The only maintained binding that builds
+# astcenc on every desktop platform: `astcenc-sys` builds with GNU Make and on
+# Linux alone. It needs a C++14 compiler, which `ashlar-manifold` already
+# does, and nothing at runtime. Licence `(MIT OR Apache-2.0 OR Zlib) AND
+# Apache-2.0`, all on the allow list. No `rayon`: the writer runs its own
+# threads within the content step's budget.
+ctt-astcenc = { version = "0.6.1", default-features = false }
 # The entropy coder of the cooked building file (version 2): the vertex and index
 # codecs and the cache and fetch reordering that makes them pay. Bevy 0.19.1
 # pins 0.6.2 for its meshlet path, so a game that turns that on shares the copy.

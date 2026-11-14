@@ -3,21 +3,23 @@
 // counts). Written by `budgets propose`: a ceiling is the measurement plus
 // 10%, or an older, tighter ceiling the measurement still keeps under.
 // The content step's time is plus 100%, measured cold on 3 threads, the
-// recipe's default: 286 to 326 s. On 8 threads it took 154.6 s.
+// recipe's default: 283 s with the ASTC copy (2026-11-14).
 #![enable(implicit_some)]
 (
-    content_seconds: 572.0,
-    // Inferred from a trunk build of the same day, not measured at this tree;
+    content_seconds: 567.0,
+    // Inferred from a trunk build of 2026-11-13, not measured at this tree;
     // `just budgets-propose --wasm target/web/dist` after `just site` measures it.
     wasm: (raw: 39826408, gzip: 13041784),
-    assets_bytes: 166836116,
+    assets_bytes: 231362284,
     gallery_raw: (disk: 51678910, gpu: 177244034),
     gallery_bc: (disk: 29793267, gpu: 42970418),
+    gallery_astc: (disk: 30451522, gpu: 52389868),
     scenes: {
         "city-alley": (
             cooked: (raw: 1433461, gzip: 760452),
             maps_raw: (disk: 13188189, gpu: 63054271),
             maps_bc: (disk: 8448475, gpu: 15284844),
+            maps_astc: (disk: 8852501, gpu: 18648864),
             levels: [
                 (pieces: 1711, batches: 343, materials: 36, meshes: 310, triangles: 222997),
                 (pieces: 714, batches: 203, materials: 32, meshes: 173, triangles: 57341),
@@ -28,6 +30,7 @@
             cooked: (raw: 2035546, gzip: 1083892),
             maps_raw: (disk: 13608994, gpu: 66130091),
             maps_bc: (disk: 8895559, gpu: 16053858),
+            maps_astc: (disk: 9277969, gpu: 19417878),
             levels: [
                 (pieces: 3822, batches: 503, materials: 39, meshes: 426, triangles: 495007),
                 (pieces: 1488, batches: 300, materials: 36, meshes: 230, triangles: 137912),
@@ -38,6 +41,7 @@
             cooked: (raw: 980597, gzip: 453989),
             maps_raw: (disk: 5426044, gpu: 30373689),
             maps_bc: (disk: 3387714, gpu: 7210104),
+            maps_astc: (disk: 3689715, gpu: 9901320),
             levels: [
                 (pieces: 2491, batches: 214, materials: 20, meshes: 184, triangles: 465452),
                 (pieces: 910, batches: 129, materials: 18, meshes: 103, triangles: 155776),
@@ -48,6 +52,7 @@
             cooked: (raw: 209572, gzip: 121272),
             maps_raw: (disk: 4742873, gpu: 24991019),
             maps_bc: (disk: 3762317, gpu: 6152468),
+            maps_astc: (disk: 3772259, gpu: 6825272),
             levels: [
                 (pieces: 790, batches: 50, materials: 14, meshes: 40, triangles: 56496),
                 (pieces: 685, batches: 42, materials: 10, meshes: 32, triangles: 36001),
@@ -58,6 +63,7 @@
             cooked: (raw: 1128435, gzip: 838005),
             maps_raw: (disk: 4696381, gpu: 18839357),
             maps_bc: (disk: 3216204, gpu: 4614879),
+            maps_astc: (disk: 3453723, gpu: 5287683),
             levels: [
                 (pieces: 29, batches: 27, materials: 16, meshes: 27, triangles: 65356),
                 (pieces: 21, batches: 20, materials: 16, meshes: 20, triangles: 10536),
@@ -68,6 +74,7 @@
             cooked: (raw: 107514, gzip: 62919),
             maps_raw: (disk: 6362125, gpu: 29989239),
             maps_bc: (disk: 4195452, gpu: 7498023),
+            maps_astc: (disk: 4291025, gpu: 7498023),
             levels: [
                 (pieces: 27, batches: 19, materials: 9, meshes: 19, triangles: 2922),
                 (pieces: 19, batches: 11, materials: 7, meshes: 11, triangles: 1533),
@@ -78,6 +85,7 @@
             cooked: (raw: 5973246, gzip: 2329206),
             maps_raw: (disk: 13791737, gpu: 68052473),
             maps_bc: (disk: 9037795, gpu: 16534602),
+            maps_astc: (disk: 9418064, gpu: 19898622),
             levels: [
                 (pieces: 34998, batches: 1107, materials: 43, meshes: 816, triangles: 4670279),
                 (pieces: 14256, batches: 739, materials: 40, meshes: 466, triangles: 1325085),
@@ -88,6 +96,7 @@
             cooked: (raw: 2887278, gzip: 1861048),
             maps_raw: (disk: 9913323, gpu: 49982047),
             maps_bc: (disk: 6999394, gpu: 12208610),
+            maps_astc: (disk: 7086233, gpu: 14227022),
             levels: [
                 (pieces: 609, batches: 247, materials: 24, meshes: 240, triangles: 160009),
                 (pieces: 228, batches: 134, materials: 21, meshes: 127, triangles: 57541),
@@ -98,6 +107,7 @@
             cooked: (raw: 3364326, gzip: 2307378),
             maps_raw: (disk: 8833400, gpu: 46521755),
             maps_bc: (disk: 6317274, gpu: 11439508),
+            maps_astc: (disk: 6430969, gpu: 12785116),
             levels: [
                 (pieces: 472, batches: 206, materials: 24, meshes: 202, triangles: 159784),
                 (pieces: 234, batches: 113, materials: 21, meshes: 108, triangles: 61754),
@@ -108,6 +118,7 @@
             cooked: (raw: 228903, gzip: 133227),
             maps_raw: (disk: 5011495, gpu: 14994620),
             maps_bc: (disk: 3042816, gpu: 3749012),
+            maps_astc: (disk: 3014293, gpu: 3749012),
             levels: [
                 (pieces: 13, batches: 13, materials: 6, meshes: 13, triangles: 8910),
                 (pieces: 11, batches: 11, materials: 5, meshes: 11, triangles: 7727),
@@ -118,6 +129,7 @@
             cooked: (raw: 1254178, gzip: 778293),
             maps_raw: (disk: 9344948, gpu: 41908038),
             maps_bc: (disk: 6609155, gpu: 10478020),
+            maps_astc: (disk: 6675330, gpu: 10478020),
             levels: [
                 (pieces: 162, batches: 141, materials: 16, meshes: 141, triangles: 42974),
                 (pieces: 65, batches: 52, materials: 8, meshes: 52, triangles: 14726),
@@ -128,6 +140,7 @@
             cooked: (raw: 847943, gzip: 423863),
             maps_raw: (disk: 10008026, gpu: 40370128),
             maps_bc: (disk: 6409214, gpu: 10093512),
+            maps_astc: (disk: 6584756, gpu: 10093512),
             levels: [
                 (pieces: 205, batches: 200, materials: 17, meshes: 200, triangles: 34978),
                 (pieces: 63, batches: 60, materials: 11, meshes: 60, triangles: 8390),

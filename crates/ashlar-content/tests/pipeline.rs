@@ -1,6 +1,6 @@
 //! The content step's throughput options: cooking several buildings at once,
-//! leaving out collision files, several copies of one bake, and a scene with
-//! props at every level.
+//! leaving out collision files, several copies of one bake (raw, BC and
+//! ASTC), and a scene with props at every level.
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::path::Path;
@@ -435,6 +435,96 @@ fn a_block_compressed_copy_is_what_a_block_compressed_step_writes() {
     assert!(written == tree(alone.path()), "the same bytes");
     assert!(written.contains_key("materials/library/paving-slabs/height.ktx2"));
     assert!(!written.contains_key("materials-bc/library/paving-slabs/height.ktx2"));
+}
+
+#[cfg(feature = "astc")]
+#[test]
+fn an_astc_copy_is_what_an_astc_step_writes() {
+    let both = tempfile::tempdir().expect("a temp dir");
+    let alone = tempfile::tempdir().expect("a temp dir");
+    let content = |root: &Path| Content::new(root).resolution(Some(256));
+    content(both.path())
+        .write_materials_as(
+            &stdlib::graphs(),
+            &paving(),
+            &[
+                MaterialOutput {
+                    directory: "materials",
+                    encoding: TextureEncoding::Raw,
+                },
+                MaterialOutput {
+                    directory: "materials-astc",
+                    encoding: TextureEncoding::Astc,
+                },
+            ],
+        )
+        .expect("both copies write");
+    content(alone.path())
+        .write_materials(&stdlib::graphs(), &paving(), "materials")
+        .expect("the raw copy writes");
+    content(alone.path())
+        .encoding(TextureEncoding::Astc)
+        .write_materials(&stdlib::graphs(), &paving(), "materials-astc")
+        .expect("the ASTC copy writes");
+    let written = tree(both.path());
+    assert!(written == tree(alone.path()), "the same bytes");
+    assert!(written.contains_key("materials/library/paving-slabs/height.ktx2"));
+    assert!(!written.contains_key("materials-astc/library/paving-slabs/height.ktx2"));
+    for (map, vk_format) in [("base", 158), ("normal", 157), ("orm", 157)] {
+        let file = &written[&format!("materials-astc/library/paving-slabs/{map}.ktx2")];
+        let info = ashlar_material::ktx2::inspect(file).expect("a KTX2 file");
+        assert_eq!(info.vk_format, vk_format, "{map}");
+        assert_eq!(info.levels, 9, "{map} keeps its mip chain");
+    }
+    let text = std::fs::read_to_string(both.path().join("materials-astc").join(LIBRARY_FILE))
+        .expect("the copy's library");
+    let library: MaterialLibrary = ron::from_str(&text).expect("the library parses");
+    let Surface::Files { height, normal, .. } = &library.materials["library:paving-slabs"].surface
+    else {
+        panic!("a baked definition names files");
+    };
+    assert_eq!(*height, None);
+    assert_eq!(
+        normal.as_deref(),
+        Some("materials-astc/library/paving-slabs/normal.ktx2")
+    );
+}
+
+/// ASTC copies are the same bytes however many sets encode at once and
+/// however many threads each divides its levels across, and on a second run.
+#[cfg(feature = "astc")]
+#[test]
+fn an_astc_copy_is_the_same_bytes_under_any_budget() {
+    let mut definitions = stdlib::materials();
+    definitions.materials.retain(|key, _| {
+        [
+            "library:paving-slabs",
+            "library:formed-concrete",
+            "library:varnished-oak",
+        ]
+        .contains(&key.as_str())
+    });
+    let outputs = [MaterialOutput {
+        directory: "materials-astc",
+        encoding: TextureEncoding::Astc,
+    }];
+    let trees: Vec<_> = [(1, 1), (3, 3), (3, 1), (1, 1)]
+        .into_iter()
+        .map(|(threads, jobs)| {
+            let root = tempfile::tempdir().expect("a temp dir");
+            Content::new(root.path())
+                .resolution(Some(256))
+                .threads(NonZeroUsize::new(threads))
+                .jobs(NonZeroUsize::new(jobs).expect("not zero"))
+                .write_materials_as(&stdlib::graphs(), &definitions, &outputs)
+                .expect("the copy writes");
+            tree(root.path())
+        })
+        .collect();
+    assert!(trees[0].len() > 9);
+    for (index, other) in trees.iter().enumerate().skip(1) {
+        assert!(*other == trees[0], "budget {index} wrote other bytes");
+    }
 }
 
 /// One triangle in `material`, `size` metres across.

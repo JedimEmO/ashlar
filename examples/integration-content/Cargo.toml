@@ -7,11 +7,13 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
-# `bc` writes a block-compressed copy of the maps beside the raw one. Off by
-# default for the encoder's sake, as in `ashlar-content`.
+# `bc` writes a block-compressed copy of the maps beside the raw one, and
+# `astc` an ASTC copy for phones. Off by default for the encoders' sake, as in
+# `ashlar-content`; `astc` compiles ARM's astcenc, which is C++.
 [features]
 default = []
 bc = ["ashlar-content/bc"]
+astc = ["ashlar-content/astc"]
 
 # A game copies this crate and the one beside it. This is the tool half: it
 # links the geometry kernel and the material graph engine, and runs on a

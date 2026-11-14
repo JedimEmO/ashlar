@@ -2,8 +2,8 @@
 //! materials from the default library, and bake both into the game's assets.
 //!
 //! ```text
-//! cargo run --release -p integration-content                 # maps as baked
-//! cargo run --release -p integration-content --features bc   # and a BC copy
+//! cargo run --release -p integration-content                      # maps as baked
+//! cargo run --release -p integration-content --features bc,astc   # and BC and ASTC copies
 //! cargo run --release -p integration-game
 //! ```
 //!
@@ -17,8 +17,10 @@
 //! The maps go to `materials/` as baked, which every device samples. Built
 //! with `--features bc`, the step also writes `materials-bc/`: BC7, BC5 and
 //! BC6H, a quarter of the memory on a desktop GPU, and nothing a phone can
-//! sample. The game loads the second where the adapter has BC and the first
-//! everywhere else, or when the second is not there.
+//! sample. With `--features astc` it writes `materials-astc/`: ASTC 4x4, a
+//! quarter of the memory on a phone, which most desktop GPUs cannot sample.
+//! The game loads the copy `MapCopy::best` names for its adapter among the
+//! ones that are there, and the raw one when that copy will not load.
 use std::f64::consts::PI;
 
 use anyhow::Result;
@@ -210,17 +212,30 @@ fn main() -> Result<()> {
         directory: "materials",
         encoding: TextureEncoding::Raw,
     }];
-    if cfg!(feature = "bc") {
-        outputs.push(MaterialOutput {
-            directory: "materials-bc",
-            encoding: TextureEncoding::BlockCompressed,
-        });
-    } else {
-        // A copy left by an earlier run with `bc` would be loaded in place of
-        // the maps this run wrote.
-        let stale = std::path::Path::new(ASSETS).join("materials-bc");
-        if stale.exists() {
-            std::fs::remove_dir_all(&stale)?;
+    for (wanted, directory, encoding) in [
+        (
+            cfg!(feature = "bc"),
+            "materials-bc",
+            TextureEncoding::BlockCompressed,
+        ),
+        (
+            cfg!(feature = "astc"),
+            "materials-astc",
+            TextureEncoding::Astc,
+        ),
+    ] {
+        if wanted {
+            outputs.push(MaterialOutput {
+                directory,
+                encoding,
+            });
+        } else {
+            // A copy left by an earlier run with the feature would be loaded
+            // in place of the maps this run wrote.
+            let stale = std::path::Path::new(ASSETS).join(directory);
+            if stale.exists() {
+                std::fs::remove_dir_all(&stale)?;
+            }
         }
     }
     let materials = content.write_materials_as(&graphs, &definitions, &outputs)?;

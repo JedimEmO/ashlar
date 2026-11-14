@@ -3,7 +3,7 @@
 //!
 //! `scene-frames --scene NAME [--night|--day] [--quality full|handheld]
 //!  [--lod N|bands] [--walk] [--interior] [--storey N] [--frames N]
-//!  [--maps auto|raw|bc] [--assets DIR] [--out FILE]`
+//!  [--maps auto|raw|bc|astc] [--assets DIR] [--out FILE]`
 //!
 //! This is `ashlar_web::app` with `--screenshot` set, which renders offscreen
 //! at 1280 by 800 with no window, no UI and no pipelined rendering, advances
@@ -105,6 +105,7 @@ fn parse() -> Result<(Options, usize, PathBuf, String), String> {
                     "auto" => Maps::Auto,
                     "raw" => Maps::Raw,
                     "bc" => Maps::BlockCompressed,
+                    "astc" => Maps::Astc,
                     other => return Err(format!("unknown maps {other}")),
                 };
             }

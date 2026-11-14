@@ -1,7 +1,7 @@
 //! The web demo's content step: the demo's scenes baked to `.ashlar` files,
 //! the materials they wear, and the gallery's maps, sized for a download.
 //!
-//! `cargo run --release -p ashlar-web --features content --example content -- <asset-root> [scene-floor] [gallery-floor] [--threads N] [--cache DIR | --no-cache] [--raw-only]`
+//! `cargo run --release -p ashlar-web --features content --example content -- <asset-root> [scene-floor] [gallery-floor] [--threads N] [--cache DIR | --no-cache] [--raw-only | --no-astc]`
 //!
 //! Writes under `<asset-root>`, which `just site` points at a staging
 //! directory under `target/` — never the repository:
@@ -15,7 +15,12 @@
 //!   own `library.materials.ron`;
 //! - `materials-bc/` and `gallery-bc/`: the same maps block-compressed (BC7,
 //!   BC5, BC6H), which a GPU with BC samples at a quarter of the memory; the
-//!   app picks them when the adapter reports BC. `--raw-only` leaves them out;
+//!   app picks them when the adapter reports BC;
+//! - `materials-astc/` and `gallery-astc/`: the same maps in ASTC 4x4, the
+//!   emissive maps raw, which a GPU with ASTC and no BC (a phone) samples at
+//!   a quarter of the memory; the app picks them when the adapter reports ASTC
+//!   and not BC. `--no-astc` leaves them out, and `--raw-only` leaves out both
+//!   compressed copies;
 //! - `formats.ron`: which copies of the maps this run wrote.
 //!
 //! `--threads` is the step's thread budget: that many material sets bake at
@@ -196,7 +201,43 @@ fn floor(argument: Option<String>, default: u32) -> Result<u32> {
 }
 
 const USAGE: &str = "usage: content <asset-root> [scene-floor] [gallery-floor] \
-                     [--threads N] [--cache DIR | --no-cache] [--raw-only]";
+                     [--threads N] [--cache DIR | --no-cache] [--raw-only | --no-astc]";
+
+/// A copy of the maps this step can write: its name in `formats.ron` and the
+/// size report, its encoding, and its directory and library for the scenes
+/// and for the gallery.
+struct MapsCopy {
+    name: &'static str,
+    encoding: TextureEncoding,
+    scenes: (&'static str, &'static str),
+    gallery: (&'static str, &'static str),
+}
+
+/// Every copy, raw first: the raw copy is the one every adapter samples, and
+/// the one the others' sizes are read against.
+const COPIES: [MapsCopy; 3] = [
+    MapsCopy {
+        name: "raw",
+        encoding: TextureEncoding::Raw,
+        scenes: (catalog::SCENE_MATERIALS, catalog::SCENE_LIBRARY),
+        gallery: (catalog::GALLERY_MATERIALS, catalog::GALLERY_LIBRARY),
+    },
+    MapsCopy {
+        name: "bc",
+        encoding: TextureEncoding::BlockCompressed,
+        scenes: (catalog::SCENE_MATERIALS_BC, catalog::SCENE_LIBRARY_BC),
+        gallery: (catalog::GALLERY_MATERIALS_BC, catalog::GALLERY_LIBRARY_BC),
+    },
+    MapsCopy {
+        name: "astc",
+        encoding: TextureEncoding::Astc,
+        scenes: (catalog::SCENE_MATERIALS_ASTC, catalog::SCENE_LIBRARY_ASTC),
+        gallery: (
+            catalog::GALLERY_MATERIALS_ASTC,
+            catalog::GALLERY_LIBRARY_ASTC,
+        ),
+    },
+];
 
 /// What the command line asks for.
 struct Options {
@@ -206,6 +247,7 @@ struct Options {
     threads: NonZeroUsize,
     cache: Option<PathBuf>,
     block_compressed: bool,
+    astc: bool,
 }
 
 impl Options {
@@ -215,6 +257,7 @@ impl Options {
         // `None` until an option names one: this build's own cache.
         let mut cache: Option<Option<PathBuf>> = None;
         let mut block_compressed = true;
+        let mut astc = true;
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
             match arg.as_str() {
@@ -228,7 +271,11 @@ impl Options {
                 }
                 "--cache" => cache = Some(Some(PathBuf::from(args.next().context(USAGE)?))),
                 "--no-cache" => cache = Some(None),
-                "--raw-only" => block_compressed = false,
+                "--raw-only" => {
+                    block_compressed = false;
+                    astc = false;
+                }
+                "--no-astc" => astc = false,
                 flag if flag.starts_with("--") => bail!("unknown option {flag}; {USAGE}"),
                 _ => positional.push(arg),
             }
@@ -255,6 +302,7 @@ impl Options {
             threads,
             cache,
             block_compressed,
+            astc,
         })
     }
 
@@ -267,33 +315,32 @@ impl Options {
             .cache(self.cache.as_ref())
     }
 
-    /// Where each copy of the maps under `raw` goes: `raw` itself, and its
-    /// block-compressed twin when there is one.
-    fn outputs<'a>(&self, raw: &'a str, block_compressed: &'a str) -> Vec<MaterialOutput<'a>> {
-        let mut outputs = vec![MaterialOutput {
-            directory: raw,
-            encoding: TextureEncoding::Raw,
-        }];
-        if self.block_compressed {
-            outputs.push(MaterialOutput {
-                directory: block_compressed,
-                encoding: TextureEncoding::BlockCompressed,
-            });
-        }
-        outputs
+    /// The copies this run writes, raw first.
+    fn copies(&self) -> Vec<&'static MapsCopy> {
+        COPIES
+            .iter()
+            .filter(|copy| match copy.encoding {
+                TextureEncoding::BlockCompressed => self.block_compressed,
+                TextureEncoding::Astc => self.astc,
+                _ => true,
+            })
+            .collect()
     }
 
-    /// Remove the block-compressed copies a run that writes none leaves
-    /// behind, so a root never holds a copy `formats.ron` does not list.
+    /// Remove the compressed copies a run that writes none leaves behind, so
+    /// a root never holds a copy `formats.ron` does not list.
     fn remove_stale_copies(&self) -> Result<()> {
-        if self.block_compressed {
-            return Ok(());
-        }
-        for directory in [catalog::SCENE_MATERIALS_BC, catalog::GALLERY_MATERIALS_BC] {
-            let path = Path::new(&self.root).join(directory);
-            if path.exists() {
-                std::fs::remove_dir_all(&path)
-                    .with_context(|| format!("removing {}", path.display()))?;
+        let written = self.copies();
+        for copy in &COPIES {
+            if written.iter().any(|kept| kept.name == copy.name) {
+                continue;
+            }
+            for (directory, _) in [copy.scenes, copy.gallery] {
+                let path = Path::new(&self.root).join(directory);
+                if path.exists() {
+                    std::fs::remove_dir_all(&path)
+                        .with_context(|| format!("removing {}", path.display()))?;
+                }
             }
         }
         Ok(())
@@ -308,8 +355,13 @@ fn map_cost(root: &Path, path: &str) -> Result<(u64, u64)> {
     for level in 0..info.levels {
         let width = u64::from((info.width >> level).max(1));
         let height = u64::from((info.height >> level).max(1));
-        gpu += if BlockFormat::from_vk_format(info.vk_format).is_some() {
-            width.div_ceil(4) * height.div_ceil(4) * 16
+        gpu += if let Some(block) = BlockFormat::from_vk_format(info.vk_format) {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "a level of a bake, far under u32 on each side"
+            )]
+            let bytes = block.level_bytes(width as u32, height as u32) as u64;
+            bytes
         } else {
             let texel = match plane_format(info.vk_format) {
                 Some(ashlar_material::bake::PlaneFormat::R16Unorm) => 2,
@@ -380,21 +432,25 @@ fn report_sizes(
 
 /// `formats.ron`: which copies of the maps this run wrote, by the library
 /// that names each, so a loader or a deploy script can tell which exist.
-fn manifest(copies: &[(&str, &str, &str)]) -> String {
+fn manifest(copies: &[&MapsCopy]) -> String {
     let mut text = String::from(
         "// Written by the web demo's content step: each copy of the maps, by the\n\
          // library that names it. `raw` is RGBA8 and half-float as baked, without\n\
-         // height maps; `bc` is BC7, BC5 and BC6H.\n(\n",
+         // height maps; `bc` is BC7, BC5 and BC6H; `astc` is ASTC 4x4 with the\n\
+         // emissive maps raw and each normal map's y in alpha.\n(\n",
     );
-    for (field, raw, block_compressed) in copies {
-        let _ = write!(
-            text,
-            "    {field}: [\n        (encoding: \"raw\", library: \"{raw}\"),\n"
-        );
-        if !block_compressed.is_empty() {
+    for field in ["scene_materials", "gallery"] {
+        let _ = writeln!(text, "    {field}: [");
+        for copy in copies {
+            let library = if field == "gallery" {
+                copy.gallery.1
+            } else {
+                copy.scenes.1
+            };
             let _ = writeln!(
                 text,
-                "        (encoding: \"bc\", library: \"{block_compressed}\"),"
+                "        (encoding: \"{}\", library: \"{library}\"),",
+                copy.name
             );
         }
         text += "    ],\n";
@@ -486,18 +542,22 @@ fn main() -> Result<()> {
         }
     }
 
+    let copies = options.copies();
+    let outputs = |directory: fn(&MapsCopy) -> &'static str| -> Vec<MaterialOutput<'static>> {
+        copies
+            .iter()
+            .map(|copy| MaterialOutput {
+                directory: directory(copy),
+                encoding: copy.encoding,
+            })
+            .collect()
+    };
     let scenes = options.content();
-    let written = scenes.write_materials_as(
-        &graphs,
-        &scene_library,
-        &options.outputs(catalog::SCENE_MATERIALS, catalog::SCENE_MATERIALS_BC),
-    )?;
+    let written =
+        scenes.write_materials_as(&graphs, &scene_library, &outputs(|copy| copy.scenes.0))?;
     let mut scene_copies = Vec::new();
-    for (copy, directory) in written
-        .iter()
-        .zip([catalog::SCENE_MATERIALS, catalog::SCENE_MATERIALS_BC])
-    {
-        scene_copies.push(trim(&scenes, directory, &copy.library)?);
+    for (written, copy) in written.iter().zip(&copies) {
+        scene_copies.push(trim(&scenes, copy.scenes.0, &written.library)?);
     }
     eprintln!(
         "scene materials: {} definitions, {} sets baked, {} from the cache, {:.1} MB before trimming, {:.1?}",
@@ -516,13 +576,10 @@ fn main() -> Result<()> {
     let gallery = gallery_content.write_materials_as(
         &library_graphs,
         &narrowed(&defaults, &every, &library_graphs, options.gallery_floor),
-        &options.outputs(catalog::GALLERY_MATERIALS, catalog::GALLERY_MATERIALS_BC),
+        &outputs(|copy| copy.gallery.0),
     )?;
-    for (copy, directory) in gallery
-        .iter()
-        .zip([catalog::GALLERY_MATERIALS, catalog::GALLERY_MATERIALS_BC])
-    {
-        trim(&gallery_content, directory, &copy.library)?;
+    for (written, copy) in gallery.iter().zip(&copies) {
+        trim(&gallery_content, copy.gallery.0, &written.library)?;
     }
     eprintln!(
         "gallery: {} sets baked, {} from the cache, {:.1} MB before trimming",
@@ -532,21 +589,12 @@ fn main() -> Result<()> {
     );
 
     options.remove_stale_copies()?;
-    let (scene_bc, gallery_bc) = if options.block_compressed {
-        (catalog::SCENE_LIBRARY_BC, catalog::GALLERY_LIBRARY_BC)
-    } else {
-        ("", "")
-    };
-    scenes.write_file(
-        "formats.ron",
-        manifest(&[
-            ("scene_materials", catalog::SCENE_LIBRARY, scene_bc),
-            ("gallery", catalog::GALLERY_LIBRARY, gallery_bc),
-        ])
-        .as_bytes(),
-    )?;
-    let names = ["raw", "bc"];
-    let copies: Vec<(&str, &MaterialLibrary)> = names.into_iter().zip(&scene_copies).collect();
+    scenes.write_file("formats.ron", manifest(&copies).as_bytes())?;
+    let copies: Vec<(&str, &MaterialLibrary)> = copies
+        .iter()
+        .map(|copy| copy.name)
+        .zip(&scene_copies)
+        .collect();
     let per_scene: Vec<(String, BTreeSet<String>)> = catalog::SCENES
         .iter()
         .zip(&flattened)

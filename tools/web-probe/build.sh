@@ -64,7 +64,7 @@ if [ "$content" = 1 ] || [ ! -f "$assets/formats.ron" ]; then
         grep -E 'Maximum resident|User time|System time|Percent of CPU' "$work/content.time"
         printf 'assets on disk (du -sb): %s\n' "$(du -sb "$assets" | cut -f1)"
         printf 'assets file bytes, by directory:\n'
-        for dir in buildings materials materials-bc gallery gallery-bc; do
+        for dir in buildings materials materials-bc materials-astc gallery gallery-bc gallery-astc; do
             [ -d "$assets/$dir" ] || continue
             raw=$(find "$assets/$dir" -type f -printf '%s\n' | awk '{s+=$1} END {print s+0}')
             gz=$(find "$assets/$dir" -type f -print0 | xargs -0 -n1 sh -c 'gzip -9 -c "$0" | wc -c' | awk '{s+=$1} END {print s+0}')

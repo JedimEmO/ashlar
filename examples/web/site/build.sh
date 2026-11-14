@@ -25,9 +25,16 @@ step() { printf '\n== %s\n' "$*"; }
 step "content: the demo's scenes and materials, into $stage/assets"
 # A deploy bakes and cooks everything again rather than replaying a cache,
 # on as many threads as cargo builds on. `just web-content` is the cached run.
+# It writes three copies of the maps: raw for any GPU, BC for desktop GPUs and
+# ASTC for phones, whose encoder is C++ the build compiles with the system's
+# compiler. The app picks one by what the browser's GPU samples.
 cargo build -j "$jobs" --release -p ashlar-web --features content --example content
 rm -rf "$stage/assets"
 "$root/target/release/examples/content" "$stage/assets" --threads "$jobs" --no-cache
+for copy in raw bc astc; do
+    grep -q "encoding: \"$copy\"" "$stage/assets/formats.ron" \
+        || { echo "the content step wrote no $copy copy of the maps" >&2; exit 1; }
+done
 
 step "app: the demo compiled to WebAssembly by trunk, into $stage/dist"
 CARGO_BUILD_JOBS="$jobs" "$root/examples/web/site/app.sh"

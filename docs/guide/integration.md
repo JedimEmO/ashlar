@@ -93,7 +93,7 @@ when a game wants to bake materials once and buildings many times.
 each at the prop level drawn where that building level starts.
 The template's content step spells the three steps out as `flatten_overrides`,
 `write_materials_as` and `write_buildings`,
-because it writes a second, block-compressed copy of the maps and `ship` writes one.
+because it can write BC and ASTC copies of the maps beside the raw one, and `ship` writes one copy.
 
 What lands in the asset directory:
 
@@ -129,22 +129,63 @@ or kept one directory per build of the step, which is what the web demo's step d
 ### Copies for different devices
 
 A desktop GPU samples block-compressed maps at a quarter of the memory of raw ones, and a phone does not sample them at all.
+A phone samples ASTC instead, which most desktop GPUs do not.
+So a game that runs on both ships more than one copy of its maps.
 `Content::write_materials_as` bakes each set once and writes it in as many copies as you name,
 each a `MaterialOutput` with its own directory and `TextureEncoding`, and each with its own library.
-A block-compressed copy (`TextureEncoding::BlockCompressed`: BC7 colour and packed maps, BC5 normals,
-BC6H emissive and no height map) needs the `bc` feature.
+
+| `TextureEncoding` | Feature | Colour and ORM | Normal | Emissive | Height |
+| --- | --- | --- | --- | --- | --- |
+| `Raw` | none | RGBA8 | RGBA8 | RGBA16F | R16 |
+| `BlockCompressed` | `bc` | BC7 | BC5 | BC6H | not written |
+| `Astc` | `astc` | ASTC 4x4 | ASTC 4x4, x in red, y in alpha | raw RGBA16F | not written |
+
 Within one call, a map whose bytes equal an earlier one in the same slot is written once, and both libraries name that file.
 Two outputs in one directory are refused with `ContentError::SharedOutput`.
+`Content::encoding` writes a single copy in any of the three, for a game that ships to one kind of device.
 
-The game picks a library by what the adapter can sample:
-Bevy's `CompressedImageFormatSupport` resource holds `CompressedImageFormats::BC` where BC is available.
-`AshlarPlugin` logs a warning on an adapter without it,
-because a block-compressed map will not load there and the game has to load a raw copy.
-The web demo writes `materials/` and `materials-bc/`, loads the second where it can,
-and loads the first when the second fails to load; `maps=raw` and `maps=bc` force one.
-The template does the same: its content step writes `materials-bc/` when built with `--features bc`,
-and its game loads that copy where the adapter samples BC and the file is there.
-There is no copy for phones yet: neither ETC2 nor ASTC is written.
+The `astc` feature compiles ARM's astcenc, which is C++,
+with the compiler the `cc` crate finds: `CXX`, or `c++` on the `PATH`.
+Keep it on the content step and off the game, as the template does.
+Every ASTC map is 4x4 blocks, one byte a texel like BC7.
+A larger block would be smaller, but wgpu refuses a compressed texture whose size is not a multiple of its block,
+and a bake is a power of two, so 8x8 is the only other candidate;
+it measured 10 to 12 dB worse on the web demo's maps, where 4x4 is within half a decibel of BC7 and BC5.
+Emissive stays raw because ASTC's HDR profile is a GPU feature of its own, which many phones lack.
+The encoder writes the same bytes on every run and at every thread count,
+but it picks SSE2, SSE4.1 or AVX2 code when it starts,
+so a machine without AVX2 can write different, equally valid blocks.
+
+The game picks a library by what the adapter can sample, with `MapCopy::best`:
+
+```rust
+use ashlar_bevy::prelude::MapCopy;
+use bevy::image::CompressedImageFormatSupport;
+use bevy::prelude::*;
+
+fn library(support: Option<Res<CompressedImageFormatSupport>>) -> &'static str {
+    let shipped = [MapCopy::Raw, MapCopy::BlockCompressed, MapCopy::Astc];
+    match MapCopy::best(support.as_deref(), &shipped) {
+        MapCopy::BlockCompressed => "materials-bc/library.materials.ron",
+        MapCopy::Astc => "materials-astc/library.materials.ron",
+        _ => "materials/library.materials.ron",
+    }
+}
+```
+
+It answers BC where the adapter samples BC, ASTC where it samples ASTC and not BC, and raw otherwise.
+List only the copies you shipped; a copy that is not in `shipped` is never answered.
+`AshlarPlugin` logs which compressed copies the adapter samples, and warns when it samples neither.
+An ASTC normal map keeps y in alpha, and the surface shader reads it from there
+whenever the bound image is ASTC, so there is nothing to set.
+
+The web demo writes `materials/`, `materials-bc/` and `materials-astc/`,
+loads the one `MapCopy::best` names, and loads the raw copy when that one fails to load.
+`maps=raw`, `maps=bc` and `maps=astc` force a copy;
+a forced copy the adapter cannot sample loads the raw copy instead, with a warning.
+The template does the same: its content step writes `materials-bc/` and `materials-astc/` when built with
+`--features bc,astc`, and its game loads the best copy that is there.
+The ASTC copy has been checked by decoding it, not by drawing it: no GPU it has run on samples ASTC.
 
 `Content::collision_files(false)` leaves the `.collision` file out of every building written, for a client that never collides.
 

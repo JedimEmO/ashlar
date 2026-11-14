@@ -58,9 +58,9 @@ pub(crate) fn plugin(
                       support: Option<Res<bevy::image::CompressedImageFormatSupport>>,
                       maps: Option<Res<crate::Maps>>| {
                     let maps = maps.map_or(crate::Maps::Auto, |maps| *maps);
-                    let block_compressed = maps.block_compressed(support.as_deref());
+                    let copy = maps.copy(support.as_deref());
                     commands.insert_resource(Gallery {
-                        library: server.load(catalog::gallery_library(block_compressed)),
+                        library: server.load(catalog::gallery_library(copy)),
                         keys: Vec::new(),
                         selected: selected.clone(),
                         shown: None,
@@ -231,7 +231,7 @@ fn stage(
 #[derive(Resource)]
 struct StageMaterial(Handle<AntiTilingMaterial>);
 
-/// Load the raw gallery library when the block-compressed copy chosen by the
+/// Load the raw gallery library when the compressed copy chosen by the
 /// adapter is not there; see the scene half's fallback.
 fn fall_back_to_raw_maps(
     server: Res<AssetServer>,
@@ -250,7 +250,7 @@ fn fall_back_to_raw_maps(
     else {
         return;
     };
-    warn!("the block-compressed gallery maps did not load; loading {raw}");
+    warn!("the compressed gallery maps did not load; loading {raw}");
     gallery.library = server.load(raw);
 }
 

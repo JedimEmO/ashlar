@@ -192,7 +192,7 @@ pub mod prelude {
         AshlarBuilding, AshlarBuildingSpawned, AshlarCollider, AshlarColliders, AshlarFailed,
         AshlarGltfMount, AshlarImpostor, AshlarPiece, AshlarPlugin, AshlarRootCollider,
         AshlarShadowCaster, AshlarShadows, AshlarSpaces, AshlarSpawned, BakedBuildingAsset, Bands,
-        MaterialLibraryAsset, level_range,
+        MapCopy, MaterialLibraryAsset, level_range,
     };
     pub use crate::environment::{
         AshlarAtmosphere, AshlarSkyDome, AshlarSkyMaterial, AtmosphereCamera, AtmosphereFillLight,

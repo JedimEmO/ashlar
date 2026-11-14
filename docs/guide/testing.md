@@ -64,7 +64,8 @@ For each scene it counts, per level of detail,
 the pieces, the distinct pairs of mesh and binding (the draws left if Bevy batched perfectly),
 the distinct bindings, the distinct meshes and the triangles of every piece,
 and it measures the cooked file raw and gzipped.
-For the demo's scenes it also measures the maps the scene's pieces bind in each copy, on disk and on the GPU.
+For the demo's scenes it also measures the maps the scene's pieces bind in each copy,
+raw, BC and ASTC, on disk and on the GPU.
 The material gallery's maps, which no scene binds, have ceilings of their own,
 and so does the size of everything the content step wrote.
 `--wasm target/web/dist` adds the module trunk built, raw and gzipped.
@@ -84,7 +85,7 @@ stone-keep  cooked gzip bytes   706,898  622,070  OVER by 13.6%
 
 A figure with no ceiling fails too, and so does a ceiling whose scene, level or map copy went missing.
 A figure that measures nothing against a ceiling above nothing fails as well,
-because that is what a content step that stopped writing the block-compressed copy looks like.
+because that is what a content step that stopped writing a compressed copy looks like.
 
 ### Changing a ceiling
 

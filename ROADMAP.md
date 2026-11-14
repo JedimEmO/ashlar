@@ -229,14 +229,16 @@ A streamed world keeps its prop files loaded for its life, and a structure's whi
 sharing a `threads` budget that also caps `jobs`, and writes the same bytes whatever the count;
 `tests/pipeline.rs` compares one job with three, and `tests/thread_budget.rs` counts the process's threads.
 A cache keeps every bake and cook, keyed by its inputs and a format number.
-`write_materials_as` writes one bake in several copies, raw and block-compressed (BC7, BC5, BC6H with the `bc` feature),
+`write_materials_as` writes one bake in several copies, raw, block-compressed (BC7, BC5, BC6H with the `bc` feature)
+and ASTC 4x4 for phones (with the `astc` feature, emissive raw),
 each with its own library, and a map whose bytes equal an earlier one in the same slot is written once.
+`ashlar_bevy`'s `MapCopy::best` names the copy an adapter should load: BC, then ASTC, then raw.
 
 **Budgets and CI.**
 `just budgets` runs the web content step cold and `scene-stats` for six world scenes,
 and holds what they write to `tools/web-probe/budgets.ron`:
 pieces, batches, materials, meshes and triangles per scene and level, cooked bytes, the maps each scene's pieces bind,
-the gallery's maps, the whole asset root and the step's time, 320 quantities in all.
+the gallery's maps, the whole asset root and the step's time, 346 quantities in all.
 A missing copy, or a zero where a ceiling expects bytes, fails it.
 The WebGL2 shader tests in `crates/ashlar-bevy/tests/web_limits.rs` open wgpu's noop device,
 which validates every layout, shader module and pipeline and runs nothing,
@@ -306,8 +308,10 @@ and their tests (`examples/showcase/tests/keep.rs`, `cottage.rs`, `villa.rs`,
 and the unit tests in `src/hamlet.rs`) hold closed solids, walkable gates and doors,
 what each level of detail keeps, and a triangle budget.
 `examples/web` offers twelve of them in the browser, with live material re-baking on one thread.
-It loads the block-compressed maps where the adapter samples BC and falls back to the raw copy when they fail to load;
-`maps=raw` or `maps=bc` in the query string loads one copy and never the other.
+It loads the block-compressed maps where the adapter samples BC, the ASTC maps where it samples ASTC and not BC,
+and falls back to the raw copy when the chosen copy fails to load;
+`maps=raw`, `maps=bc` or `maps=astc` in the query string loads one copy,
+or the raw one, with a warning, when the adapter cannot sample the copy named.
 Its handheld quality draws with `SurfaceQuality::HANDHELD`.
 No terrain, organic or world scene is in the web demo or the integration template.
 
@@ -395,12 +399,14 @@ Shading:
   and changing it recompiles every surface pipeline.
 - Terrain is authored as `AntiTilingMaterial` and drawn through a `TerrainSplatMaterial` twin.
 - Height maps are `R16Unorm`, which WebGL2 has only as an extension.
-- There is no texture set for phones. Maps ship raw or as BC, and a phone has no BC,
-  so it loads the raw copy at four bytes a texel.
-  The one encoder in the dependency tree, `ctt-intel-texture-compressor`, has ETC1 but no ETC2 alpha, no EAC and no ASTC.
-  ETC1 measured close to BC1 on base colour (37.7 dB mean over ten sets) and poorly on packed ORM (28.8 dB mean, 21 dB worst),
-  whose independent channels it smears; normals want EAC RG11, which nothing here encodes.
-  ASTC would cover all three and needs a C++ encoder (`astcenc`), which has not been measured.
+- The ASTC copy has never been drawn on a real phone, or on any GPU:
+  neither this workstation's Vulkan adapter nor headless Chrome samples ASTC.
+  It is checked by decoding every file with astcenc and an independent decoder against the raw bake,
+  and the demo's fallback to raw on an adapter without ASTC is checked natively;
+  the shader's read of an ASTC normal map's y from alpha has run on no device.
+- A phone without ASTC (older Android GPUs with ETC2 only) still loads the raw copy at four bytes a texel.
+- On a phone, emissive maps stay raw half-float, because ASTC's HDR profile is a separate GPU feature,
+  and impostor atlases are raw: `Content` writes them in BC or raw only.
 - Moving and wind-blown geometry writes no motion vectors,
   and a mirrored instance gets an inverted bitangent on the compact vertex path.
 - A GPU bake's pinned arithmetic roughly doubles the driver's compile time;

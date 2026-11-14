@@ -112,4 +112,29 @@ fn no_more_threads_work_than_the_budget() {
             .expect("the materials write");
     });
     assert!(baking <= 2, "baking on {baking} threads at a budget of two");
+
+    // The ASTC encoder runs inside the same jobs, on the same budget.
+    #[cfg(feature = "astc")]
+    {
+        let root = tempfile::tempdir().expect("a temp dir");
+        let encoding = peak_extra(|| {
+            Content::new(root.path())
+                .resolution(Some(256))
+                .threads(Some(two))
+                .jobs(eight)
+                .write_materials_as(
+                    &stdlib::graphs(),
+                    &definitions,
+                    &[ashlar_content::MaterialOutput {
+                        directory: "materials-astc",
+                        encoding: ashlar_content::TextureEncoding::Astc,
+                    }],
+                )
+                .expect("the ASTC copy writes");
+        });
+        assert!(
+            encoding <= 2,
+            "baking and encoding ASTC on {encoding} threads at a budget of two"
+        );
+    }
 }

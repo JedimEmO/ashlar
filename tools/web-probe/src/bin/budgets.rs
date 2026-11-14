@@ -123,6 +123,9 @@ struct Scene {
     /// The same maps in the block-compressed copy.
     #[serde(default)]
     maps_bc: Option<Maps>,
+    /// The same maps in the ASTC copy, which a phone loads.
+    #[serde(default)]
+    maps_astc: Option<Maps>,
     /// Level zero first.
     levels: Vec<Level>,
 }
@@ -147,6 +150,9 @@ struct Budgets {
     /// The gallery's block-compressed copy.
     #[serde(default)]
     gallery_bc: Option<Maps>,
+    /// The gallery's ASTC copy.
+    #[serde(default)]
+    gallery_astc: Option<Maps>,
     /// Per demo scene.
     scenes: BTreeMap<String, Scene>,
     /// Per world scene, from `scene-stats`.
@@ -223,6 +229,13 @@ impl Budgets {
         }
         maps(visit, Group::Assets, GALLERY, "raw", &mut self.gallery_raw);
         maps(visit, Group::Assets, GALLERY, "bc", &mut self.gallery_bc);
+        maps(
+            visit,
+            Group::Assets,
+            GALLERY,
+            "astc",
+            &mut self.gallery_astc,
+        );
         for (group, scenes) in [
             (Group::Scene, &mut self.scenes),
             (Group::Showcase, &mut self.showcase),
@@ -232,6 +245,7 @@ impl Budgets {
                 visit(group, name, "cooked gzip bytes", &mut scene.cooked.gzip);
                 maps(visit, group, name, "raw", &mut scene.maps_raw);
                 maps(visit, group, name, "bc", &mut scene.maps_bc);
+                maps(visit, group, name, "astc", &mut scene.maps_astc);
                 for (index, level) in scene.levels.iter_mut().enumerate() {
                     for (quantity, value) in [
                         ("pieces", &mut level.pieces),
@@ -753,6 +767,7 @@ fn scene(
     path: &str,
     raw_maps: Option<&MaterialLibrary>,
     bc_maps: Option<&MaterialLibrary>,
+    astc_maps: Option<&MaterialLibrary>,
 ) -> Result<Scene> {
     let gzipped = std::fs::read(root.join(path)).with_context(|| format!("reading {path}"))?;
     let mut bytes = Vec::new();
@@ -767,6 +782,7 @@ fn scene(
         },
         maps_raw: maps(root, raw_maps, Some(&keys))?,
         maps_bc: maps(root, bc_maps, Some(&keys))?,
+        maps_astc: maps(root, astc_maps, Some(&keys))?,
         levels,
     })
 }
@@ -788,6 +804,7 @@ fn showcase_scene(directory: &Path, name: &str) -> Result<Scene> {
         },
         maps_raw: None,
         maps_bc: None,
+        maps_astc: None,
         levels,
     })
 }
@@ -886,6 +903,7 @@ fn measure(
     );
     let raw_maps = library(root, catalog::SCENE_LIBRARY)?;
     let bc_maps = library(root, catalog::SCENE_LIBRARY_BC)?;
+    let astc_maps = library(root, catalog::SCENE_LIBRARY_ASTC)?;
     ensure!(
         raw_maps.is_some(),
         "{} has no {}; is it a content step's output?",
@@ -896,7 +914,13 @@ fn measure(
     for demo in &catalog::SCENES {
         scenes.insert(
             demo.name.to_owned(),
-            scene(root, &demo.path(), raw_maps.as_ref(), bc_maps.as_ref())?,
+            scene(
+                root,
+                &demo.path(),
+                raw_maps.as_ref(),
+                bc_maps.as_ref(),
+                astc_maps.as_ref(),
+            )?,
         );
     }
     let mut world = BTreeMap::new();
@@ -917,6 +941,11 @@ fn measure(
         gallery_bc: maps(
             root,
             library(root, catalog::GALLERY_LIBRARY_BC)?.as_ref(),
+            None,
+        )?,
+        gallery_astc: maps(
+            root,
+            library(root, catalog::GALLERY_LIBRARY_ASTC)?.as_ref(),
             None,
         )?,
         scenes,
@@ -945,6 +974,7 @@ fn scenes_block(out: &mut String, field: &str, scenes: &BTreeMap<String, Scene>)
         );
         maps_line(out, "            ", "maps_raw", scene.maps_raw);
         maps_line(out, "            ", "maps_bc", scene.maps_bc);
+        maps_line(out, "            ", "maps_astc", scene.maps_astc);
         *out += "            levels: [\n";
         for level in &scene.levels {
             let _ = writeln!(
@@ -999,6 +1029,7 @@ fn proposal(ceilings: &Budgets, provenance: &Provenance) -> String {
     }
     maps_line(&mut out, "    ", "gallery_raw", ceilings.gallery_raw);
     maps_line(&mut out, "    ", "gallery_bc", ceilings.gallery_bc);
+    maps_line(&mut out, "    ", "gallery_astc", ceilings.gallery_astc);
     scenes_block(&mut out, "scenes", &ceilings.scenes);
     if !ceilings.showcase.is_empty() {
         scenes_block(&mut out, "showcase", &ceilings.showcase);
@@ -1214,6 +1245,7 @@ mod tests {
             },
             maps_raw: Some(Maps { disk: 10, gpu: 40 }),
             maps_bc: Some(Maps { disk: 5, gpu: 10 }),
+            maps_astc: Some(Maps { disk: 6, gpu: 10 }),
             levels: vec![Level {
                 pieces: 100,
                 batches: 50,
@@ -1237,12 +1269,17 @@ mod tests {
                 disk: 150,
                 gpu: 300,
             }),
+            gallery_astc: Some(Maps {
+                disk: 160,
+                gpu: 310,
+            }),
             scenes: BTreeMap::from([("keep".to_owned(), keep())]),
             showcase: BTreeMap::from([(
                 "grove".to_owned(),
                 Scene {
                     maps_raw: None,
                     maps_bc: None,
+                    maps_astc: None,
                     ..keep()
                 },
             )]),
@@ -1285,11 +1322,13 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_block_compressed_copy_fails() {
+    fn a_missing_compressed_copy_fails() {
         let mut measured = measured();
         let ceilings = measured.with_margin(10.0, 100.0);
         measured.scenes.get_mut("keep").unwrap().maps_bc = None;
         measured.gallery_bc = None;
+        measured.scenes.get_mut("keep").unwrap().maps_astc = None;
+        measured.gallery_astc = None;
         let checked = compare(&measured, &ceilings);
         let missing: Vec<_> = checked
             .iter()
@@ -1301,8 +1340,12 @@ mod tests {
             [
                 "(gallery) bc maps disk bytes",
                 "(gallery) bc maps gpu bytes",
+                "(gallery) astc maps disk bytes",
+                "(gallery) astc maps gpu bytes",
                 "keep bc maps disk bytes",
                 "keep bc maps gpu bytes",
+                "keep astc maps disk bytes",
+                "keep astc maps gpu bytes",
             ]
         );
     }
@@ -1443,12 +1486,16 @@ mod tests {
         }
         for (name, scene) in &budgets.scenes {
             assert!(
-                scene.maps_raw.is_some() && scene.maps_bc.is_some(),
+                scene.maps_raw.is_some() && scene.maps_bc.is_some() && scene.maps_astc.is_some(),
                 "{name}"
             );
         }
         assert!(budgets.assets_bytes.is_some());
-        assert!(budgets.gallery_raw.is_some() && budgets.gallery_bc.is_some());
+        assert!(
+            budgets.gallery_raw.is_some()
+                && budgets.gallery_bc.is_some()
+                && budgets.gallery_astc.is_some()
+        );
     }
 
     #[test]

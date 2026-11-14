@@ -12,6 +12,45 @@ been released yet, so this section is the whole story so far.
 
 ### Changed
 
+- **An ASTC copy of the maps for phones** (2026-11-14). Breaking changes
+  first, each with what replaces it.
+  - `AntiTilingUniform::flags.w` is written when the bind group is made: one
+    where the bound normal map is ASTC, whose y the shader then reads from
+    alpha. A value a game put there is overwritten.
+  - In the web demo, `Maps::block_compressed` is `Maps::copy`, which answers
+    a `MapCopy`, and `catalog::scene_library` and `gallery_library` take a
+    `MapCopy` where they took a `bool`.
+- Added:
+  - `TextureEncoding::Astc`, behind `ashlar-content`'s and
+    `ashlar-material`'s `astc` feature: colour, ORM and normal maps in ASTC
+    4x4 LDR with their mip chains, the normal map with x in red, green and
+    blue and y in alpha, emissive raw and no height map. The encoder is ARM's
+    astcenc through `ctt-astcenc` 0.6.1, C++ built with the system's
+    compiler, on the content step's thread budget. Level 0 of the web demo's
+    scene maps decodes at 54.7 dB (colour), 52.4 dB (normal) and 54.2 dB
+    (ORM) mean PSNR against the RGBA8 bake, where BC7 and BC5 measure 54.7,
+    52.0 and 53.8.
+  - `BlockFormat::Astc4x4Srgb`, `Astc4x4Unorm` and `Astc4x4Normal`,
+    `BlockFormat::is_astc`, `TextureEncoding::block_format` and
+    `keeps_height`, `Ktx2Error::Encoder`, and `Content::encoding`.
+  - `ashlar_bevy::prelude::MapCopy`, with `samplable` and `best`: the copy of
+    the maps an adapter should load, BC before ASTC before raw.
+    `AshlarPlugin` logs which compressed copies the adapter samples.
+  - The web demo's content step writes `materials-astc/` and `gallery-astc/`
+    and lists them in `formats.ron`; `--no-astc` leaves them out. The demo
+    loads them where the adapter samples ASTC and not BC, and `maps=astc`
+    forces them. The template's content step has an `astc` feature.
+  - `tools/web-probe/budgets.ron` holds ceilings for the ASTC copy.
+- Behaviour that changes output for the same input:
+  - The web demo's content step takes 58 s longer cold on three threads
+    (283 s against 225 s, one run each), and the deployed assets grow by
+    56.2 MB, from 154.1 to 210.3 MB.
+  - A forced `maps=bc` or `maps=astc` on an adapter that cannot sample the
+    copy loads the raw copy with a warning, where a forced `bc` loaded maps
+    that could not upload.
+  - An adapter without BC logs at `info` when it samples ASTC, and warns only
+    when it samples neither.
+
 - **Far stand-ins, rebuilt rocks, three building materials, and budgets in
   CI** (2026-11-13). Breaking changes first, each with what replaces it.
   - `Element` has fields `stand_in` and `occlusion`, and `Instance` a field

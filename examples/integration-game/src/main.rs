@@ -29,13 +29,13 @@ use ashlar_bevy::{
     prelude::{
         AshlarAtmosphere, AshlarBuilding, AshlarBuildingSpawned, AshlarColliders, AshlarFailed,
         AshlarPlugin, AshlarSkyMaterial, AshlarSpaces, AtmosphereCamera, AtmosphereKeyLight,
-        atmosphere_distance_fog, sky_dome_bundle, sky_environment_light_from,
+        MapCopy, atmosphere_distance_fog, sky_dome_bundle, sky_environment_light_from,
     },
 };
 use bevy::{
     anti_alias::fxaa::Fxaa,
     core_pipeline::tonemapping::Tonemapping,
-    image::{CompressedImageFormatSupport, CompressedImageFormats},
+    image::CompressedImageFormatSupport,
     light::CascadeShadowConfigBuilder,
     pbr::ScreenSpaceAmbientOcclusion,
     prelude::*,
@@ -56,19 +56,30 @@ const RAW_MAPS: &str = "materials/library.materials.ron";
 /// samples BC; `integration-content --features bc` writes it.
 const BC_MAPS: &str = "materials-bc/library.materials.ron";
 
-/// Whether the block-compressed copy can be loaded. Natively the file is
-/// there or not, and asking first keeps the asset server from logging a
-/// missing file; on the web a request is the only way to know, so the copy is
-/// tried and `fall_back_to_raw_maps` catches the failure.
-fn bc_maps_present() -> bool {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        Path::new(ASSETS).join(BC_MAPS).exists()
+/// The ASTC copy, a quarter of the memory where the adapter samples ASTC and
+/// not BC, which is a phone; `integration-content --features astc` writes it.
+const ASTC_MAPS: &str = "materials-astc/library.materials.ron";
+
+/// The library of each copy of the maps.
+fn library(copy: MapCopy) -> &'static str {
+    match copy {
+        MapCopy::BlockCompressed => BC_MAPS,
+        MapCopy::Astc => ASTC_MAPS,
+        _ => RAW_MAPS,
     }
-    #[cfg(target_arch = "wasm32")]
-    {
-        true
-    }
+}
+
+/// The copies that can be loaded. Natively a copy's library is there or not,
+/// and asking first keeps the asset server from logging a missing file; on the
+/// web a request is the only way to know, so every copy counts and
+/// `fall_back_to_raw_maps` catches the failure.
+fn shipped() -> Vec<MapCopy> {
+    [MapCopy::Raw, MapCopy::BlockCompressed, MapCopy::Astc]
+        .into_iter()
+        .filter(|&copy| {
+            cfg!(target_arch = "wasm32") || Path::new(ASSETS).join(library(copy)).exists()
+        })
+        .collect()
 }
 
 #[derive(Resource)]
@@ -83,13 +94,8 @@ fn setup(
     support: Option<Res<CompressedImageFormatSupport>>,
     quality: Res<SurfaceQuality>,
 ) {
-    let block_compressed = bc_maps_present()
-        && support.is_some_and(|support| support.0.contains(CompressedImageFormats::BC));
-    info!(
-        "maps: {}; surface quality: {:?}",
-        if block_compressed { BC_MAPS } else { RAW_MAPS },
-        *quality
-    );
+    let maps = library(MapCopy::best(support.as_deref(), &shipped()));
+    info!("maps: {maps}; surface quality: {:?}", *quality);
     let atmosphere = AshlarAtmosphere::day();
     commands.insert_resource(atmosphere);
     commands.spawn(sky_dome_bundle(
@@ -102,7 +108,7 @@ fn setup(
     commands.spawn((
         AshlarBuilding {
             building: server.load("buildings/village.ashlar"),
-            materials: server.load(if block_compressed { BC_MAPS } else { RAW_MAPS }),
+            materials: server.load(maps),
         },
         Transform::default(),
     ));
@@ -157,20 +163,20 @@ fn report(
     }
 }
 
-/// Load the raw maps when the block-compressed copy the adapter allows is not
-/// there, and let the plugin try the building again on them.
+/// Load the raw maps when the compressed copy the adapter allows, BC or ASTC,
+/// is not there, and let the plugin try the building again on them.
 fn fall_back_to_raw_maps(
     mut commands: Commands,
     server: Res<AssetServer>,
     mut buildings: Query<(Entity, &mut AshlarBuilding)>,
 ) {
     for (entity, mut building) in &mut buildings {
-        let block_compressed = building
+        let compressed = building
             .materials
             .path()
-            .is_some_and(|path| path.path() == Path::new(BC_MAPS));
-        if block_compressed && server.load_state(&building.materials).is_failed() {
-            info!("no block-compressed copy of the maps; loading {RAW_MAPS}");
+            .is_some_and(|path| [BC_MAPS, ASTC_MAPS].map(Path::new).contains(&path.path()));
+        if compressed && server.load_state(&building.materials).is_failed() {
+            info!("no compressed copy of the maps; loading {RAW_MAPS}");
             building.materials = server.load(RAW_MAPS);
             commands.entity(entity).remove::<AshlarFailed>();
         }

@@ -13,8 +13,17 @@ publish = false
 # app itself compiles without it, and `trunk` builds the app alone.
 [features]
 default = []
-# `ashlar-content/bc` writes the block-compressed copy of the maps.
-content = ["dep:ashlar-showcase", "dep:ashlar-content", "ashlar-content/bc", "dep:anyhow", "dep:ron"]
+# `ashlar-content/bc` writes the block-compressed copy of the maps, and
+# `ashlar-content/astc` the ASTC copy for phones (astcenc, C++ built with the
+# system's compiler). Native only: the app the browser runs has neither.
+content = [
+    "dep:ashlar-showcase",
+    "dep:ashlar-content",
+    "ashlar-content/bc",
+    "ashlar-content/astc",
+    "dep:anyhow",
+    "dep:ron",
+]
 
 [dependencies]
 # The game path, plus `runtime-bake` for the one thing a game does not do: the

@@ -537,20 +537,106 @@ pub fn abrupt(range: &VisibilityRange) -> VisibilityRange {
     )
 }
 
-/// Say once, when the renderer is up, whether the adapter can sample the
-/// block-compressed maps a content step writes.
+/// A copy of a content step's maps, as `ashlar-content` writes them with
+/// `MaterialOutput` and `TextureEncoding`: each its own directory and library,
+/// and each sampled by a different set of GPUs.
+///
+/// A game that ships more than one loads the library of
+/// [`MapCopy::best`] for the adapter it runs on, and the raw one when that
+/// library will not load:
+///
+/// ```no_run
+/// use ashlar_bevy::prelude::MapCopy;
+/// use bevy::image::CompressedImageFormatSupport;
+/// use bevy::prelude::*;
+///
+/// fn library(support: Option<Res<CompressedImageFormatSupport>>) -> &'static str {
+///     let shipped = [MapCopy::Raw, MapCopy::BlockCompressed, MapCopy::Astc];
+///     match MapCopy::best(support.as_deref(), &shipped) {
+///         MapCopy::BlockCompressed => "materials-bc/library.materials.ron",
+///         MapCopy::Astc => "materials-astc/library.materials.ron",
+///         _ => "materials/library.materials.ron",
+///     }
+/// }
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum MapCopy {
+    /// RGBA8 and half-float as baked: four bytes a texel, and every adapter
+    /// samples it.
+    Raw,
+    /// BC7, BC5 and BC6H, one byte a texel: adapters with
+    /// `TEXTURE_COMPRESSION_BC`, which is desktop GPUs and the browsers on them
+    /// that expose all four WebGL BC extensions.
+    BlockCompressed,
+    /// ASTC 4x4 LDR, one byte a texel, emissive raw: adapters with
+    /// `TEXTURE_COMPRESSION_ASTC`, which is phones, tablets and Apple GPUs,
+    /// and browsers exposing `WEBGL_compressed_texture_astc` with the LDR
+    /// profile. The normal map stores x in red and y in alpha, which the
+    /// surface shader reads from the image's format.
+    Astc,
+}
+
+impl MapCopy {
+    /// Whether an adapter with `support` samples this copy. `None`, an app
+    /// with no renderer yet, samples only the raw copy.
+    #[must_use]
+    pub fn samplable(self, support: Option<&bevy::image::CompressedImageFormatSupport>) -> bool {
+        use bevy::image::CompressedImageFormats;
+        let has = |formats| support.is_some_and(|support| support.0.contains(formats));
+        match self {
+            Self::Raw => true,
+            Self::BlockCompressed => has(CompressedImageFormats::BC),
+            Self::Astc => has(CompressedImageFormats::ASTC_LDR),
+        }
+    }
+
+    /// The copy of `shipped` to load on an adapter with `support`: BC where
+    /// it samples BC, ASTC where it samples ASTC and not BC, and raw
+    /// otherwise. BC goes first where both are sampled (an Apple GPU): the two
+    /// are the same bytes on the GPU, and BC keeps the emissive map
+    /// compressed. Raw whether or not `shipped` names it, because a raw copy is
+    /// what every adapter can draw and what a content step always writes.
+    #[must_use]
+    pub fn best(
+        support: Option<&bevy::image::CompressedImageFormatSupport>,
+        shipped: &[Self],
+    ) -> Self {
+        [Self::BlockCompressed, Self::Astc]
+            .into_iter()
+            .find(|copy| shipped.contains(copy) && copy.samplable(support))
+            .unwrap_or(Self::Raw)
+    }
+}
+
+/// Say once, when the renderer is up, which compressed copies of a content
+/// step's maps the adapter can sample.
 fn report_texture_compression(
     support: Res<bevy::image::CompressedImageFormatSupport>,
     adapter: Option<Res<bevy::render::renderer::RenderAdapterInfo>>,
 ) {
     let name = adapter.map_or_else(|| "unknown adapter".to_owned(), |info| info.name.clone());
-    if support.0.contains(bevy::image::CompressedImageFormats::BC) {
-        tracing::info!("texture compression: BC7, BC5 and BC6H available on {name}");
-    } else {
-        tracing::warn!(
-            "texture compression: {name} reports no BC support (TEXTURE_COMPRESSION_BC); \
-             block-compressed maps and impostors will not load on it, so load a raw copy instead"
-        );
+    let support = Some(&*support);
+    let bc = MapCopy::BlockCompressed.samplable(support);
+    let astc = MapCopy::Astc.samplable(support);
+    match (bc, astc) {
+        (true, true) => tracing::info!(
+            "texture compression: BC7, BC5 and BC6H, and ASTC 4x4, available on {name}"
+        ),
+        (true, false) => tracing::info!(
+            "texture compression: BC7, BC5 and BC6H available on {name}; no ASTC \
+             (TEXTURE_COMPRESSION_ASTC), so an ASTC copy of the maps will not load on it"
+        ),
+        (false, true) => tracing::info!(
+            "texture compression: ASTC 4x4 available on {name}; no BC \
+             (TEXTURE_COMPRESSION_BC), so block-compressed maps and impostors will not load \
+             on it: load an ASTC or a raw copy"
+        ),
+        (false, false) => tracing::warn!(
+            "texture compression: {name} reports neither BC (TEXTURE_COMPRESSION_BC) nor ASTC \
+             (TEXTURE_COMPRESSION_ASTC); block-compressed and ASTC maps and block-compressed \
+             impostors will not load on it, so load a raw copy instead"
+        ),
     }
 }
 
@@ -1746,6 +1832,32 @@ mod tests {
             meshes: Vec::new(),
             bounds: Vec::new(),
         }
+    }
+
+    /// BC where the adapter samples it, ASTC where it samples only ASTC, and
+    /// raw where it samples neither or the copy it samples is not shipped.
+    #[test]
+    fn the_best_copy_is_the_smallest_one_the_adapter_samples() {
+        use bevy::image::{CompressedImageFormatSupport, CompressedImageFormats};
+        let all = [MapCopy::Raw, MapCopy::BlockCompressed, MapCopy::Astc];
+        let adapter = |formats| CompressedImageFormatSupport(formats);
+        let desktop = adapter(CompressedImageFormats::BC);
+        let phone = adapter(CompressedImageFormats::ASTC_LDR | CompressedImageFormats::ETC2);
+        let apple = adapter(CompressedImageFormats::BC | CompressedImageFormats::ASTC_LDR);
+        let neither = adapter(CompressedImageFormats::ETC2);
+        assert_eq!(
+            MapCopy::best(Some(&desktop), &all),
+            MapCopy::BlockCompressed
+        );
+        assert_eq!(MapCopy::best(Some(&phone), &all), MapCopy::Astc);
+        assert_eq!(MapCopy::best(Some(&apple), &all), MapCopy::BlockCompressed);
+        assert_eq!(MapCopy::best(Some(&neither), &all), MapCopy::Raw);
+        assert_eq!(MapCopy::best(None, &all), MapCopy::Raw);
+        let no_astc = [MapCopy::Raw, MapCopy::BlockCompressed];
+        assert_eq!(MapCopy::best(Some(&phone), &no_astc), MapCopy::Raw);
+        assert_eq!(MapCopy::best(Some(&apple), &[MapCopy::Astc]), MapCopy::Astc);
+        assert!(!MapCopy::Astc.samplable(Some(&desktop)));
+        assert!(MapCopy::Raw.samplable(None));
     }
 
     #[test]

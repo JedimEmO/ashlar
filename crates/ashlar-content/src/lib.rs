@@ -228,9 +228,10 @@ pub struct MaterialOutput<'a> {
     /// [`write_materials`](Content::write_materials) takes it. Every output
     /// needs its own.
     pub directory: &'a str,
-    /// How this copy's maps are stored: as baked, or block-compressed (BC7,
-    /// BC5, BC6H, no height map). Namespaces kept raw by
-    /// [`Content::raw_namespaces`] are raw in every copy.
+    /// How this copy's maps are stored: as baked, block-compressed (BC7, BC5,
+    /// BC6H, no height map) or ASTC (4x4, emissive raw, no height map).
+    /// Namespaces kept raw by [`Content::raw_namespaces`] are raw in every
+    /// copy.
     pub encoding: TextureEncoding,
 }
 
@@ -438,6 +439,20 @@ impl Content {
         self
     }
 
+    /// Write the maps in `encoding`: [`TextureEncoding::Raw`], or
+    /// [`TextureEncoding::BlockCompressed`] as
+    /// [`block_compressed`](Self::block_compressed) sets it, or
+    /// [`TextureEncoding::Astc`] for a game that ships to phones alone: ASTC
+    /// 4x4 colour, packed data and normals, emissive raw, no height map. An
+    /// ASTC encoding leaves impostor atlases raw. Each needs its feature,
+    /// `bc` or `astc`, or the first write fails with [`Ktx2Error`]'s
+    /// `NoEncoder`.
+    #[must_use]
+    pub fn encoding(mut self, encoding: TextureEncoding) -> Self {
+        self.encoding = encoding;
+        self
+    }
+
     /// Keep the materials of these key namespaces (`terrain` for
     /// `terrain:grass`) in the bake's raw formats, height map included, even
     /// under [`block_compressed`](Self::block_compressed): a game that reads a
@@ -510,13 +525,13 @@ impl Content {
     /// Bake every `Surface::Graph` definition once and write it in each of
     /// `outputs`, each with its own library and graph library, as
     /// [`write_materials`](Self::write_materials) writes one. A game that
-    /// ships a block-compressed copy for desktop GPUs beside a raw one for
-    /// adapters without BC pays for one bake.
+    /// ships a block-compressed copy for desktop GPUs, an ASTC copy for
+    /// phones and a raw one for everything else pays for one bake.
     ///
     /// Each copy is the bytes the same `Content` would write with
-    /// [`block_compressed`](Self::block_compressed) set to that copy's
-    /// encoding; what this setting itself says is ignored here. No outputs
-    /// write nothing and answer an empty list.
+    /// [`encoding`](Self::encoding) set to that copy's encoding; what this
+    /// setting itself says is ignored here. No outputs write nothing and
+    /// answer an empty list.
     ///
     /// Only materials come in copies. An impostor atlas is written once, in
     /// the encoding [`block_compressed`](Self::block_compressed) sets, so a
@@ -816,7 +831,7 @@ impl Content {
 
     /// The miss half of [`write_outputs`](Self::write_outputs): bake `group`
     /// once, raw, on `threads`, and encode each copy from the same maps under
-    /// its own directory. A block-compressed copy drops the height map, as an
+    /// its own directory. A compressed copy, BC or ASTC, drops the height map, as an
     /// export asked for one directly would, and a group in a raw namespace is
     /// raw in every copy. Answers each copy's library, files and bake reports.
     #[expect(
@@ -862,7 +877,7 @@ impl Content {
                 encoding
             };
             let directory = directory.trim_end_matches('/');
-            let compressed = encoding == TextureEncoding::BlockCompressed;
+            let compressed = !encoding.keeps_height();
             let mut files = Vec::new();
             let mut sets = Vec::new();
             for set in &mut exported.sets {
@@ -1737,7 +1752,7 @@ fn rebased(path: &str, from: &str, to: &str) -> String {
 }
 
 /// A definition [`export`] wrote under `from`, naming its files under `to`
-/// instead, and naming no height map when the copy is block-compressed. A
+/// instead, and naming no height map when the copy is compressed. A
 /// strand set the input already named (`named_set`) is the caller's file,
 /// which no copy writes, so its path stays as it was.
 fn rebase_definition(

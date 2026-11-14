@@ -17,6 +17,11 @@ categories = ["game-development"]
 # Block-compressed output (BC7, BC5, BC6H) for `Content::block_compressed`.
 # Off by default for the encoder's sake, like `zstd` in the crates below.
 bc = ["ashlar-material/bc", "ashlar-impostor/bc"]
+# ASTC 4x4 output for GPUs that sample ASTC and not BC, which is a phone's:
+# `TextureEncoding::Astc` in a `MaterialOutput` or `Content::encoding`. Off by
+# default and separate from `bc`, because its encoder is ARM's astcenc, C++
+# that the build compiles with the system's C++ compiler.
+astc = ["ashlar-material/astc"]
 
 [dependencies]
 ashlar.workspace = true

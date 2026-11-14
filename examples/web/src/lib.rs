@@ -13,6 +13,7 @@
 //!
 //! Nothing it draws is committed. `examples/content.rs` writes the files, and
 //! `just site` runs it into a staging directory under `target/`.
+use ashlar_bevy::prelude::MapCopy;
 use bevy::{asset::AssetMetaCheck, prelude::*};
 
 pub mod catalog;
@@ -66,35 +67,45 @@ pub enum Quality {
 }
 
 /// Which copy of the scene and gallery maps the demo loads. `maps` in the
-/// query string, or `--maps` natively, picks one, so the two can be measured
-/// against each other on one machine.
+/// query string, or `--maps` natively, picks one, so the copies can be
+/// measured against each other on one machine.
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Maps {
-    /// The block-compressed copy where the adapter samples BC, and the raw
-    /// copy on any other adapter or where the block-compressed one is not
-    /// deployed.
+    /// The block-compressed copy where the adapter samples BC, the ASTC copy
+    /// where it samples ASTC and not BC, and the raw copy on any other adapter
+    /// or where the chosen copy is not deployed.
     #[default]
     Auto,
     /// The raw copy: RGBA8 and half-float, as baked.
     Raw,
-    /// The block-compressed copy, BC7, BC5 and BC6H, which an adapter without
-    /// BC cannot draw.
+    /// The block-compressed copy, BC7, BC5 and BC6H. On an adapter without BC
+    /// the raw copy is loaded instead, with a warning.
     BlockCompressed,
+    /// The ASTC copy, ASTC 4x4 with emissive raw. On an adapter without ASTC
+    /// the raw copy is loaded instead, with a warning.
+    Astc,
 }
 
 impl Maps {
-    /// Whether to load the block-compressed copy on an adapter with this
-    /// support.
+    /// The copy to load on an adapter with this support. A copy asked for by
+    /// name that the adapter cannot sample would load as missing textures, so
+    /// the raw copy is loaded in its place and the swap is logged.
     #[must_use]
-    pub fn block_compressed(
-        self,
-        support: Option<&bevy::image::CompressedImageFormatSupport>,
-    ) -> bool {
-        match self {
-            Self::Auto => support
-                .is_some_and(|support| support.0.contains(bevy::image::CompressedImageFormats::BC)),
-            Self::Raw => false,
-            Self::BlockCompressed => true,
+    pub fn copy(self, support: Option<&bevy::image::CompressedImageFormatSupport>) -> MapCopy {
+        let asked = match self {
+            Self::Auto => return MapCopy::best(support, &catalog::COPIES),
+            Self::Raw => return MapCopy::Raw,
+            Self::BlockCompressed => MapCopy::BlockCompressed,
+            Self::Astc => MapCopy::Astc,
+        };
+        if asked.samplable(support) {
+            asked
+        } else {
+            warn!(
+                "maps: {asked:?} was asked for and this adapter cannot sample it; \
+                 loading the raw maps instead"
+            );
+            MapCopy::Raw
         }
     }
 }

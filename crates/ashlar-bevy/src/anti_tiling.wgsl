@@ -348,9 +348,12 @@ fn ashlar_read_once(uv: vec2<f32>, ddx: vec2<f32>, ddy: vec2<f32>) -> AshlarRead
         read.base_color = textureSampleGrad(ashlar_base_color_texture, ashlar_base_color_sampler, uv, ddx, ddy);
     }
     if maps.y > 0.5 {
-        let stored = textureSampleGrad(ashlar_normal_texture, ashlar_normal_sampler, uv, ddx, ddy).rgb;
+        let sampled = textureSampleGrad(ashlar_normal_texture, ashlar_normal_sampler, uv, ddx, ddy);
+        // An ASTC normal map keeps x in red and y in alpha; it is read as
+        // the two-channel map it is.
+        let stored = select(sampled.rgb, vec3<f32>(sampled.r, sampled.a, 0.0), ashlar_anti_tiling.flags.w > 0.5);
         var n = stored * 2.0 - 1.0;
-        // A two-channel map (BC5) reads blue as exactly zero, which a
+        // A two-channel map (BC5, ASTC) reads blue as exactly zero, which a
         // three-channel one never stores: that would be z of minus one, a
         // normal pointing into the surface. Rebuild z from x and y as Bevy's
         // own read does for the maps it flags two-component.
@@ -531,14 +534,15 @@ fn ashlar_read_splat_once(
         ).rgb;
     }
     if (flags & 2u) != 0u {
-        let stored = textureSampleGrad(
+        let sampled = textureSampleGrad(
             ashlar_splat_normal_texture,
             ashlar_splat_sampler,
             uv,
             layer,
             ddx,
             ddy,
-        ).rgb;
+        );
+        let stored = select(sampled.rgb, vec3<f32>(sampled.r, sampled.a, 0.0), ashlar_anti_tiling.flags.w > 0.5);
         var n = stored * 2.0 - 1.0;
         if stored.b == 0.0 {
             n.z = sqrt(max(1.0 - dot(n.xy, n.xy), 0.0));

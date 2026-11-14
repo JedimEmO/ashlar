@@ -58,6 +58,49 @@ pub enum TextureEncoding {
     /// all, because the renderer has no slot for one. Needs the `bc` feature
     /// to write.
     BlockCompressed,
+    /// What a GPU without BC samples, which is a phone's: colour, packed data
+    /// and the normal map in ASTC 4x4 (LDR), the normal map with x in red,
+    /// green and blue and y in alpha, emissive raw, because ASTC's HDR profile
+    /// is a feature of its own that many devices lack, and no height map.
+    /// Needs the `astc` feature to write.
+    Astc,
+}
+
+impl TextureEncoding {
+    /// The block format a map is written in under this encoding, by the name
+    /// [`maps`] gives it; `None` for a map written raw.
+    #[must_use]
+    pub const fn block_format(self, map: &str) -> Option<BlockFormat> {
+        let (base, normal, orm, emissive) = match self {
+            Self::Raw => return None,
+            Self::BlockCompressed => (
+                BlockFormat::Bc7Srgb,
+                BlockFormat::Bc5Unorm,
+                BlockFormat::Bc7Unorm,
+                Some(BlockFormat::Bc6hUfloat),
+            ),
+            Self::Astc => (
+                BlockFormat::Astc4x4Srgb,
+                BlockFormat::Astc4x4Normal,
+                BlockFormat::Astc4x4Unorm,
+                None,
+            ),
+        };
+        match map.as_bytes() {
+            b"base" => Some(base),
+            b"normal" => Some(normal),
+            b"orm" => Some(orm),
+            b"emissive" => emissive,
+            _ => None,
+        }
+    }
+
+    /// Whether the height map is written: only raw, since a renderer has no
+    /// slot that samples one.
+    #[must_use]
+    pub const fn keeps_height(self) -> bool {
+        matches!(self, Self::Raw)
+    }
 }
 
 /// What an export is asked for.
@@ -82,8 +125,9 @@ pub struct ExportRequest<'a> {
     /// What rasterises each bake: [`bake_with_report`](crate::bake::bake_with_report) on the CPU, which is the
     /// reference, or a device baker a tool supplies.
     pub backend: Backend<'a>,
-    /// How the maps are written. [`TextureEncoding::BlockCompressed`] also
-    /// drops the height map, so the returned definitions name none.
+    /// How the maps are written. [`TextureEncoding::BlockCompressed`] and
+    /// [`TextureEncoding::Astc`] also drop the height map, so the returned
+    /// definitions name none.
     pub encoding: TextureEncoding,
 }
 
@@ -117,7 +161,7 @@ pub struct ExportedSet {
     pub report: BakeReport,
     /// How [`files`](Self::files) writes the maps.
     pub encoding: TextureEncoding,
-    /// Threads [`files`](Self::files) divides a block-compressed level across:
+    /// Threads [`files`](Self::files) divides a compressed level across:
     /// the export's own [`ExportRequest::threads`], so that writing the files
     /// keeps to the budget the bake was given.
     pub threads: Option<NonZeroUsize>,
@@ -137,15 +181,15 @@ impl ExportedSet {
     ) -> Result<Vec<(String, Vec<u8>)>, ExportError> {
         let mut files = Vec::new();
         for (name, map) in maps(&self.maps) {
-            let bytes = match (self.encoding, block_format(name)) {
-                (TextureEncoding::BlockCompressed, Some(format)) => ktx2::write_block_with_threads(
+            let bytes = match self.encoding.block_format(name) {
+                Some(format) => ktx2::write_block_with_threads(
                     map,
                     self.maps.resolution,
                     format,
                     supercompression,
                     self.threads,
                 )?,
-                _ => ktx2::write_with(map, self.maps.resolution, supercompression)?,
+                None => ktx2::write_with(map, self.maps.resolution, supercompression)?,
             };
             files.push((format!("{}/{name}.ktx2", self.directory), bytes));
         }
@@ -162,18 +206,6 @@ impl ExportedSet {
             files.push((format!("{}/set.strands", self.directory), strand_bytes));
         }
         Ok(files)
-    }
-}
-
-/// The block format a map is written in under
-/// [`TextureEncoding::BlockCompressed`], by the name [`maps`] gives it.
-fn block_format(name: &str) -> Option<BlockFormat> {
-    match name {
-        "base" => Some(BlockFormat::Bc7Srgb),
-        "normal" => Some(BlockFormat::Bc5Unorm),
-        "orm" => Some(BlockFormat::Bc7Unorm),
-        "emissive" => Some(BlockFormat::Bc6hUfloat),
-        _ => None,
     }
 }
 
@@ -335,7 +367,7 @@ fn bake_set(
         key: key.to_owned(),
         source,
     })?;
-    if request.encoding == TextureEncoding::BlockCompressed {
+    if !request.encoding.keeps_height() {
         // The material build reads no height map, so a compressed bake ships
         // none; the report still says what range the height covered.
         maps.height = None;

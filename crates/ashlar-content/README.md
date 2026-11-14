@@ -70,9 +70,11 @@ Material sets share that budget between them; each building cooks on one thread.
 A cook of a large scene holds hundreds of megabytes, which is why the default is small.
 The files are the same bytes whatever the count.
 
-`write_materials_as` bakes each set once and writes it in several copies,
-such as a raw one and a block-compressed one (the `bc` feature) for GPUs that sample BC
-at a quarter of the memory.
+`write_materials_as` bakes each set once and writes it in several copies:
+a raw one for any GPU, a block-compressed one (the `bc` feature) for desktop GPUs that sample BC,
+and an ASTC one (the `astc` feature) for phones, which sample ASTC and not BC.
+Each compressed copy is a quarter of the raw one's memory on the GPU.
+A game picks among them with `ashlar_bevy`'s `MapCopy::best`.
 Within a copy, two sets whose maps in one slot come out the same bytes share one file;
 an override that changes only a colour bakes its parent's normal map again,
 and the library names the parent's.
@@ -82,6 +84,8 @@ and the library names the parent's.
 
 This crate links `ashlar-manifold`, so it needs `cmake`, a C++ compiler and Git,
 and its first build clones and compiles upstream Manifold.
+The `astc` feature compiles ARM's astcenc as well, three times over for SSE2, SSE4.1 and AVX2,
+with the C++ compiler the `cc` crate finds (`CXX`, or `c++` on the `PATH`).
 That is the reason it is a separate step and not something the game does at startup.
 
 The whole path, from dependencies to a game drawing levels of detail, is in

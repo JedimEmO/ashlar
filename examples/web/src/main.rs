@@ -57,7 +57,8 @@ fn set(options: &mut Options, key: &str, value: &str) -> Result<(), String> {
                 "auto" => Maps::Auto,
                 "raw" => Maps::Raw,
                 "bc" => Maps::BlockCompressed,
-                _ => return Err(format!("maps wants auto, raw or bc, not {value:?}")),
+                "astc" => Maps::Astc,
+                _ => return Err(format!("maps wants auto, raw, bc or astc, not {value:?}")),
             }
         }
         "assets" => options.assets = Some(value.to_owned()),
@@ -148,7 +149,8 @@ Usage: ashlar-web [OPTIONS]
   --lod bands|tint|N   Show distance bands, tint levels, or force a level
   --walk              Start at street level
   --quality NAME      Draw as for a desktop (full) or a phone (handheld)
-  --maps auto|raw|bc   Load the raw or block-compressed maps (auto: by adapter)
+  --maps auto|raw|bc|astc
+                      Load the raw, BC or ASTC maps (auto: by adapter)
   --assets PATH       Asset root (default: target/web/assets)
   --screenshot PATH   Capture a loaded frame and exit
   -h, --help          Show this help
@@ -197,6 +199,21 @@ mod tests {
         assert_eq!(options.maps, Maps::Raw);
         assert!(options.assets.is_none());
         assert!(options.screenshot.is_none());
+    }
+
+    #[test]
+    fn maps_names_each_copy() {
+        let mut options = Options::default();
+        for (value, maps) in [
+            ("auto", Maps::Auto),
+            ("raw", Maps::Raw),
+            ("bc", Maps::BlockCompressed),
+            ("astc", Maps::Astc),
+        ] {
+            set(&mut options, "maps", value).expect("a copy");
+            assert_eq!(options.maps, maps);
+        }
+        assert!(set(&mut options, "maps", "etc2").is_err());
     }
 
     #[test]

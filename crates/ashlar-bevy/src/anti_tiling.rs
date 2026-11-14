@@ -172,7 +172,7 @@ use bevy::{
     render::{
         render_asset::RenderAssets,
         render_resource::{
-            AsBindGroup, AsBindGroupShaderType, Extent3d, ShaderType, TextureDataOrder,
+            AsBindGroup, AsBindGroupShaderType, AstcBlock, Extent3d, ShaderType, TextureDataOrder,
             TextureDimension, TextureFormat, TextureViewDescriptor, TextureViewDimension,
         },
         texture::GpuImage,
@@ -336,7 +336,10 @@ pub struct AntiTilingUniform {
     /// an [`AntiTilingMaterial`] and the layer arrays on a
     /// [`TerrainSplatMaterial`]. Both are written from the bound images when
     /// the bind group is made, and what a game stores there is not read.
-    /// `w` is unused.
+    /// `w` is one where the bound normal map is ASTC, which a content step
+    /// writes with x in red, green and blue and y in alpha; it too is written
+    /// from the bound image, so the shader reads y from alpha only for a map
+    /// that stores it there.
     pub flags: Vec4,
 }
 
@@ -525,6 +528,15 @@ fn last_mip_level(images: &RenderAssets<GpuImage>, image: Option<&Handle<Image>>
         })
 }
 
+/// One where `image` is bound and ASTC, whose normal maps keep y in alpha;
+/// see [`AntiTilingUniform::flags`].
+fn astc_normal(images: &RenderAssets<GpuImage>, image: Option<&Handle<Image>>) -> f32 {
+    let astc = image
+        .and_then(|image| images.get(image))
+        .is_some_and(|gpu| matches!(gpu.texture_descriptor.format, TextureFormat::Astc { .. }));
+    if astc { 1.0 } else { 0.0 }
+}
+
 /// The last level a view of a texture with `levels` mip levels sees, counted
 /// from the view's own first level: the view's count where it gives one, and
 /// otherwise every level from its base down.
@@ -546,6 +558,7 @@ impl AsBindGroupShaderType<AntiTilingUniform> for AntiTilingExtension {
         let mut uniform = self.uniform;
         uniform.flags.y = last_mip_level(images, self.base_color.as_ref());
         uniform.flags.z = last_mip_level(images, self.height.as_ref());
+        uniform.flags.w = astc_normal(images, self.normal.as_ref());
         uniform
     }
 }
@@ -555,6 +568,7 @@ impl AsBindGroupShaderType<AntiTilingUniform> for TerrainSplatExtension {
         let mut uniform = self.uniform;
         uniform.flags.y = last_mip_level(images, self.base_color.as_ref());
         uniform.flags.z = last_mip_level(images, self.height.as_ref());
+        uniform.flags.w = astc_normal(images, self.normal.as_ref());
         uniform
     }
 }
@@ -1197,7 +1211,11 @@ fn mip_byte_len(format: TextureFormat, width: u32, height: u32) -> Option<usize>
         TextureFormat::Bc5RgUnorm
         | TextureFormat::Bc6hRgbUfloat
         | TextureFormat::Bc7RgbaUnorm
-        | TextureFormat::Bc7RgbaUnormSrgb => 16,
+        | TextureFormat::Bc7RgbaUnormSrgb
+        | TextureFormat::Astc {
+            block: AstcBlock::B4x4,
+            ..
+        } => 16,
         _ => return None,
     };
     let bx = (width as usize).div_ceil(4).max(1);

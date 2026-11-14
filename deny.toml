@@ -95,6 +95,7 @@ yanked = "deny"
 ignore = [
     { id = "RUSTSEC-2026-0192", reason = "winit's Wayland decorations, unmaintained but not vulnerable; upstream's to fix. Review 2027-03-06." },
     { id = "RUSTSEC-2026-0344", reason = "ruzstd 0.8.3 decompression-bomb DoS (no memory corruption); bevy_image 0.19.1 pins ^0.8 and ashlar-strands shares that pin for trusted cooked assets with bounded headers. Upgrade when Bevy moves to ruzstd >= 0.9.1. Review 2027-03-06." },
+    { id = "RUSTSEC-2024-0436", reason = "paste, unmaintained and not vulnerable: a proc macro ctt-astcenc 0.6.1 uses at compile time to name astcenc's per-ISA symbols, reached only through ashlar-material's `astc` feature, which only a content step turns on. Drop it when ctt-astcenc moves off paste. Review 2027-03-06." },
     { crate = "async-executor@1.14.0", reason = "pulled by bevy_tasks 0.19.1 in Cargo.lock and yanked upstream while building offline; run `cargo update -p async-executor` online and drop this entry." },
 ]
 

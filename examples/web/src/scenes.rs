@@ -185,10 +185,8 @@ fn setup(
     maps: Option<Res<crate::Maps>>,
 ) {
     let maps = maps.map_or(crate::Maps::Auto, |maps| *maps);
-    let block_compressed = maps.block_compressed(support.as_deref());
-    commands.insert_resource(Library(
-        server.load(catalog::scene_library(block_compressed)),
-    ));
+    let copy = maps.copy(support.as_deref());
+    commands.insert_resource(Library(server.load(catalog::scene_library(copy))));
     commands.insert_resource(Tints(
         TINTS
             .iter()
@@ -206,9 +204,9 @@ fn setup(
     ));
 }
 
-/// Load the raw scene library when the block-compressed copy chosen by the
-/// adapter is not there, as on a root staged before the copy existed or by a
-/// `--raw-only` content step, and retry the scene on it. A copy asked for by
+/// Load the raw scene library when the compressed copy, BC or ASTC, chosen by
+/// the adapter is not there, as on a root staged before the copy existed or by
+/// a `--raw-only` content step, and retry the scene on it. A copy asked for by
 /// name is not replaced, so a measurement of it never measures the other.
 fn fall_back_to_raw_maps(
     mut commands: Commands,
@@ -229,7 +227,7 @@ fn fall_back_to_raw_maps(
     else {
         return;
     };
-    warn!("the block-compressed scene maps did not load; loading {raw}");
+    warn!("the compressed scene maps did not load; loading {raw}");
     library.0 = server.load(raw);
     for (entity, mut building) in &mut roots {
         building.materials = library.0.clone();
