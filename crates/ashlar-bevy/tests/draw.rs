@@ -3915,7 +3915,7 @@ fn subsurface_backlighting_and_weather_wetness_respect_sky_shelter_on_gpu() {
             },
         );
     let sss_frame = sss_studio.draw();
-    assert!(sss_studio.pipeline_errors().is_empty());
+    assert_eq!(sss_studio.pipeline_errors(), [] as [std::string::String; 0]);
     let outdoor_sss = sss_frame.patch("outdoor skimmed sss", [-1.55, -0.60], [-0.35, 0.60]);
     let indoor_sss = sss_frame.patch("indoor sheltered sss", [0.35, -0.60], [1.55, 0.60]);
     println!("\nphase-c skimmed sss:\n  {outdoor_sss}\n  {indoor_sss}");
@@ -3959,7 +3959,7 @@ fn subsurface_backlighting_and_weather_wetness_respect_sky_shelter_on_gpu() {
                 },
             );
         let frame = studio.draw();
-        assert!(studio.pipeline_errors().is_empty());
+        assert_eq!(studio.pipeline_errors(), [] as [std::string::String; 0]);
         (
             frame.patch("exposed brick", [-1.55, -0.60], [-0.35, 0.60]),
             frame.patch("sheltered brick", [0.35, -0.60], [1.55, 0.60]),

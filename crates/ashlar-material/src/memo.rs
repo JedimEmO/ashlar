@@ -678,13 +678,13 @@ mod tests {
         let chain = chain_root(&ir);
         let mut table = MemoTable::new(ir.len());
         assert!(table.is_empty());
-        assert!(table.frontier(&ir, &[root]).is_empty());
+        assert_eq!(table.frontier(&ir, &[root]).len(), 0);
         table.insert(chain, Plane::new(2, IrType::Float, vec![0.0; 4]));
         assert_eq!(table.len(), 1);
         let held = table.frontier(&ir, &[root]);
         assert_eq!(held.len(), 1);
         assert_eq!(held.first().map(|(value, _)| *value), Some(chain));
         table.drop_value(chain);
-        assert!(table.frontier(&ir, &[root]).is_empty());
+        assert_eq!(table.frontier(&ir, &[root]).len(), 0);
     }
 }

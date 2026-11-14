@@ -346,7 +346,10 @@ fn identical_maps_of_two_sets_are_one_file() {
     let replayed = content()
         .write_materials(&stdlib::graphs(), &two_limes(), "materials")
         .expect("the limes replay");
-    assert!(replayed.sets.is_empty());
+    assert_eq!(
+        replayed.sets,
+        [] as [(std::string::String, ashlar_material::bake::BakeReport); 0]
+    );
     assert_eq!(replayed.library, written.library);
     assert!(tree(root.path()) == files, "the same files");
 }

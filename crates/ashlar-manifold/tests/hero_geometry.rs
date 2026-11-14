@@ -282,7 +282,7 @@ fn intrinsic_and_trimband_uvs_survive_csg_subtraction_and_merged_groups_with_uv_
             .collect();
         assert_eq!(trim_pieces.len(), 1);
         let piece = &trim_pieces[0];
-        assert!(!piece.mesh.uvs.is_empty());
+        assert_ne!(piece.mesh.uvs, [] as [[f64; 2]; 0]);
 
         // Every corner maps through the band exactly as the moulding alone
         // maps there: `u = 2 s + 0.5`, `v = 0.25 + 0.25 t`, with `t` read

@@ -409,7 +409,7 @@ fn the_static_images_carry_the_formats_the_bindings_declare() {
         .expect("registered")
         .bindings
         .clone();
-    assert!(!bindings.is_empty());
+    assert_ne!(bindings.len(), 0);
     let slots = material.extension.textures();
     for (index, binding) in bindings.iter().enumerate() {
         let handle = slots[index].expect("a bound image fills its slot");
@@ -750,7 +750,7 @@ fn a_graph_with_nothing_live_compiles_to_texture_reads_and_says_to_bake_it() {
         .expect("registered");
     assert_eq!(entry.report.ops, 0, "{}", entry.report);
     assert_eq!(entry.report.verdict, "no live inputs: bake this");
-    assert!(entry.key.live().is_empty());
+    assert_eq!(entry.key.live().len(), 0);
     // The uniform block is still there, and still empty: the layout does not
     // change shape from one graph to the next.
     assert_eq!(material.extension.params, GraphParams::default());

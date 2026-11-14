@@ -537,7 +537,10 @@ fn nothing_planted_builds_nothing() {
         uvs: &[],
         indices: &[],
     };
-    assert!(place(&set, &empty, 1.0).is_empty());
+    assert_eq!(
+        place(&set, &empty, 1.0),
+        [] as [ashlar_material::strands::PlacedStrand; 0]
+    );
 }
 
 #[test]

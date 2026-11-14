@@ -766,7 +766,7 @@ mod tests {
     fn architectural_trim_sheet_builds_and_bakes() {
         let sheet = architectural_trim_sheet().expect("valid architectural trim sheet");
         let built = sheet.graph.clone().build().expect("builds standalone");
-        assert!(built.warnings().is_empty());
+        assert_eq!(built.warnings().len(), 0);
         assert_eq!(sheet.bands.len(), 5);
         let cornice = sheet.band("cornice").expect("cornice band");
         let (v0, v1) = cornice.uv_bounds_inset(512);
@@ -803,7 +803,7 @@ mod tests {
         assert!((sill.v_max - 0.4375).abs() < 1e-6);
 
         let built = composed.validate(&lib).expect("validates against stdlib");
-        assert!(built.warnings().is_empty());
+        assert_eq!(built.warnings().len(), 0);
 
         let textures = bake(&BakeRequest {
             graph: &composed.graph,

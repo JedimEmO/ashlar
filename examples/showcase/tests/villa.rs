@@ -61,7 +61,7 @@ fn villa_meshes_cleanly_with_room_zones_portals_and_walkable_openings() {
     // Walkability check 1: no collider AABB may obstruct the clear walkthrough
     // probe at chest height (`1.1 m` above storey floor) at the centre of any doorway!
     let colliders = meshed.colliders();
-    assert!(!colliders.is_empty());
+    assert_ne!(colliders, [] as [ashlar::InstanceCollider; 0]);
 
     let door_probes = [
         ("front-door", DVec3::new(2.45, 0.20 + 1.1, -0.14)),
@@ -730,7 +730,7 @@ fn stone_keep_floorplan_passes_validation() {
     // The third scene compiled by `Floorplan`; its rooms, cutout and openings
     // must satisfy the same checks as the villa's and the cottage's.
     let keep = building(Scene::StoneKeep).expect("stone keep builds");
-    assert!(!keep.rooms().is_empty());
+    assert_ne!(keep.rooms(), []);
 }
 
 #[test]

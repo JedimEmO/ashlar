@@ -100,11 +100,9 @@ impl GeometryMesher for MeshOnly {
 fn a_backend_without_portals_answers_none_for_plain_geometry_and_refuses_marked() {
     let plain = Geometry::cuboid([4.0, 3.0, 0.3])
         .subtract(Geometry::cuboid([1.0, 2.2, 0.5]).placed(Pose::at([1.5, -0.2, -0.1])));
-    assert!(
-        MeshOnly
-            .portals(&plain)
-            .expect("no portal marked")
-            .is_empty()
+    assert_eq!(
+        MeshOnly.portals(&plain).expect("no portal marked"),
+        [] as [ashlar::PortalShape; 0]
     );
 
     let error = MeshOnly

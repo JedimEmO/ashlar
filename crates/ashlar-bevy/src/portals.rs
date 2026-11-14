@@ -452,8 +452,8 @@ impl PortalGraph {
             seen: vec![Vec::new(); self.edges.len()],
         };
         let mut inside = false;
-        for room in 0..self.rooms.len() {
-            if self.rooms[room].contains(eye, CAMERA_ROOM_MARGIN) {
+        for (room, bounds) in self.rooms.iter().enumerate() {
+            if bounds.contains(eye, CAMERA_ROOM_MARGIN) {
                 inside = true;
                 walk.enter(room + 1, ScreenRect::FULL, 0);
             }

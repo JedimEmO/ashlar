@@ -744,7 +744,7 @@ mod tests {
         let queue = prepared(&catalog, &options).expect("the scene builds");
         let asked = asked.lock().expect("lock").clone();
         assert_eq!(asked.len(), 2, "once to frame it and once for every view");
-        assert!(asked[0].is_empty());
+        assert_eq!(asked[0], [] as [ashlar::glam::DVec3; 0]);
         assert_eq!(asked[1].len(), VIEWS.len());
         let prepared = &queue[0];
         let framed = prepared.center.target().as_dvec3() + prepared.center.origin;

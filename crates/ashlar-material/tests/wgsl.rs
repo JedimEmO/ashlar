@@ -1313,7 +1313,7 @@ fn a_block_with_no_parameters_is_still_a_block() {
         .unwrap();
     let split = partition(&material, &Target::Shader { live: Vec::new() }, RESOLUTION).unwrap();
     let shader = emit(&split, Stage::Fragment).unwrap();
-    assert!(shader.layout().entries().is_empty());
+    assert_eq!(shader.layout().entries(), []);
     // Sixteen bytes and one padding member, so the bind group layout does not
     // change shape from one graph to the next.
     assert_eq!(shader.layout().size(), 16);

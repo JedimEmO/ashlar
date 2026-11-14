@@ -844,7 +844,7 @@ mod tests {
 
         // Walking off the world unloads every chunk and every structure; the props stay.
         walk_to(&mut app, 500.0);
-        assert!(active(&app, root).is_empty());
+        assert_eq!(active(&app, root).len(), 0);
         assert_eq!(
             held_paths(&app, root),
             ["props/oak.ashlar", "props/pine.ashlar"]
@@ -868,7 +868,7 @@ mod tests {
             assert_eq!(assets.is_empty(), paths.is_empty());
             paths
         };
-        assert!(held(WorldAssetRetention::Nothing).is_empty());
+        assert_eq!(held(WorldAssetRetention::Nothing).len(), 0);
         assert_eq!(
             held(WorldAssetRetention::Everything),
             [

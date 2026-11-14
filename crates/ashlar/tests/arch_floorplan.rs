@@ -192,7 +192,7 @@ fn floor_collision_is_split_only_round_the_rooms_own_cutout() {
         .iter()
         .filter(|e| e.id.starts_with("floor_col_"))
         .collect();
-    assert!(!strips.is_empty());
+    assert_ne!(strips, [] as [&ashlar::Element; 0]);
     for strip in &strips {
         let [lo, hi] = strip.geometry.bounds().expect("bounds");
         let clear =

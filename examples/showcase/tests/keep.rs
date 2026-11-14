@@ -150,7 +150,7 @@ fn the_exterior_proxies_stay_out_of_the_rooms() {
                 .is_some_and(|instance| EXTERIOR_PARTS.contains(&instance.part.as_str()))
         })
         .collect();
-    assert!(!exterior.is_empty());
+    assert_ne!(exterior, [] as [ashlar::InstanceCollider; 0]);
     let mut intruding = Vec::new();
     for room in keep.rooms() {
         let size = room.size;

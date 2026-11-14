@@ -10,7 +10,6 @@ edition = "2024"
 rust-version = "1.96"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/JedimEmO/ashlar"
-homepage = "https://github.com/JedimEmO/ashlar"
 authors = ["Mathias Myrland <jedimemo@gmail.com>"]
 
 [workspace.dependencies]
@@ -131,7 +130,6 @@ ashlar-world = { path = "crates/ashlar-world", version = "0.1.0" }
 # instead. `deny.toml`'s `allow-wildcard-paths` covers the wildcard this leaves
 # in the graph.
 ashlar-showcase = { path = "examples/showcase" }
-ashlar-preview = { path = "tools/ashlar-preview" }
 
 # Bevy is slow in a plain dev profile; optimise dependencies.
 # Keep dev builds fast to run but small on disk: dependencies optimised, and

@@ -260,7 +260,7 @@ fn a_cooked_piece_carries_its_box_and_its_mesh_is_the_source_one_quantised() {
         .resource::<Assets<BakedBuildingAsset>>()
         .get(asset_handle)
         .unwrap();
-    assert!(!asset.mesh_handles().is_empty());
+    assert_ne!(asset.mesh_handles().len(), 0);
     assert_eq!(asset.mesh_handles().len(), asset.mesh_bounds().len());
 
     let oct_decode = |e: [i16; 2]| -> [f32; 3] {

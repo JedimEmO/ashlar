@@ -98,9 +98,18 @@ fn each_level_draws_either_the_storeys_or_their_stand_in() {
     };
     assert_eq!(element_ids(zero, "test:storey"), ["walls"]);
     assert_eq!(element_ids(one, "test:storey"), ["walls", "panel"]);
-    assert!(element_ids(two, "test:storey").is_empty());
-    assert!(element_ids(zero, "test:shell").is_empty());
-    assert!(element_ids(one, "test:shell").is_empty());
+    assert_eq!(
+        element_ids(two, "test:storey"),
+        [] as [std::string::String; 0]
+    );
+    assert_eq!(
+        element_ids(zero, "test:shell"),
+        [] as [std::string::String; 0]
+    );
+    assert_eq!(
+        element_ids(one, "test:shell"),
+        [] as [std::string::String; 0]
+    );
     assert_eq!(element_ids(two, "test:shell"), ["shell"]);
     let drawn = |level: usize| -> Vec<String> {
         baked

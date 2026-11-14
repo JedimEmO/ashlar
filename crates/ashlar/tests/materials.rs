@@ -1,9 +1,4 @@
 //! Material validation and independent palette interchange.
-#![expect(
-    clippy::float_cmp,
-    reason = "a constant carried through an override has to arrive as exactly the number \
-              the definition wrote"
-)]
 use std::collections::BTreeMap;
 
 use ashlar::{
@@ -492,7 +487,7 @@ fn a_strand_setting_round_trips_and_a_definition_without_one_is_the_file_it_was(
     let bare = ashlar::StrandSettings::new(["blades"]);
     assert_eq!(bare.density, 1.0);
     assert!(bare.cast_shadows);
-    assert!(bare.lod_metres.is_empty());
+    assert_eq!(bare.lod_metres, [] as [f32; 0]);
     assert!(bare.card_metres.is_none());
 
     // A card distance is skipped where there is none, so a library written

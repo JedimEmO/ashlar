@@ -285,7 +285,7 @@ fn a_warm_cache_replays_every_file_and_bakes_nothing() {
         .write_materials(&stdlib::graphs(), &definitions, "materials")
         .expect("materials write");
     assert_eq!(first.sets.len(), 2, "the wide paving shares a set");
-    assert!(first.cached.is_empty());
+    assert_eq!(first.cached, [] as [std::string::String; 0]);
     let baked = content(cold.path())
         .write_building("buildings/shed.ashlar", &building(), &LodPolicy::ladder())
         .expect("the building writes");

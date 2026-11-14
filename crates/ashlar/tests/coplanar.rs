@@ -318,6 +318,6 @@ fn a_million_triangles_are_checked_in_seconds() {
         found.len()
     );
     assert!(triangles >= 1_000_000);
-    assert!(!found.is_empty());
+    assert_ne!(found, [] as [ashlar::CoplanarOverlap; 0]);
     assert!(elapsed.as_secs_f64() < 10.0);
 }

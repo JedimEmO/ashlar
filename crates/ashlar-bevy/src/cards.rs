@@ -1163,12 +1163,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "the claim is that two spellings of one curve are the same \
-                  function, so an exact comparison is the claim; a tolerance \
-                  would pass a copy that had drifted"
-    )]
     fn the_srgb_curve_written_out_here_is_the_bakes_own() {
         // `cards` is the game half and cannot depend on the crate that owns
         // `linear_to_srgb`, so the curve is written out twice. This is the one

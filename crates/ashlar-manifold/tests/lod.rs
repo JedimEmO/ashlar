@@ -412,7 +412,10 @@ fn a_cell_on_level_zero_still_takes_the_authored_meshes() {
     bare.part_colliders.clear();
     bare.part_portals.clear();
     let back = BakedBuilding::read(&bare.write().unwrap()).unwrap();
-    assert!(back.level(0).unwrap().colliders().is_empty());
-    assert!(back.level(0).unwrap().portals().is_empty());
+    assert_eq!(
+        back.level(0).unwrap().colliders(),
+        [] as [ashlar::InstanceCollider; 0]
+    );
+    assert_eq!(back.level(0).unwrap().portals(), [] as [ashlar::Portal; 0]);
     assert_eq!(back.triangles(), bare.triangles());
 }

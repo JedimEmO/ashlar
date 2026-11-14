@@ -7,7 +7,6 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 documentation = "https://docs.rs/ashlar-bevy"
 readme = "README.md"
 keywords = ["bevy", "procedural", "architecture", "pbr", "gamedev"]

@@ -504,7 +504,7 @@ fn a_changed_building_takes_its_disabled_pieces_with_it() {
     let world = app.world_mut();
     let mut pieces = world.query_filtered::<Entity, With<AshlarPiece>>();
     let out: Vec<Entity> = pieces.iter(world).collect();
-    assert!(!out.is_empty());
+    assert_ne!(out.len(), 0);
     for piece in &out {
         world.entity_mut(*piece).insert(Disabled);
     }

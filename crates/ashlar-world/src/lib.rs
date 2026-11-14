@@ -1660,7 +1660,7 @@ mod tests {
 
         let world = generate_world(&spec).expect("generate scatter world");
         let chunk = &world.manifest.chunks[0];
-        assert!(!chunk.props.is_empty());
+        assert_ne!(chunk.props, [] as [ashlar::world::PlacedWorldAsset; 0]);
 
         let mut saw_oak = false;
         let mut saw_reeds = false;

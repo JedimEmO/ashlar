@@ -159,7 +159,7 @@ fn a_graph_with_no_live_inputs_reports_zero_runtime_ops_and_says_to_bake() {
     assert_eq!(report.ops, 0, "the fragment computes nothing: {report}");
     assert!(split.is_static());
     assert_eq!(report.params, 0);
-    assert!(report.frozen.is_empty());
+    assert_eq!(report.frozen.len(), 0);
     // Base colour and roughness are textures; the two constant outputs are
     // literals, and a literal binds nothing.
     assert!(matches!(
@@ -487,7 +487,7 @@ fn a_parameter_that_reaches_the_height_a_slope_blur_walks_is_frozen_too() {
         .unwrap();
     let split = partition(&material, &everything(&material), RESOLUTION).unwrap();
     assert_eq!(split.frozen(), ["tilt"]);
-    assert!(split.live().is_empty());
+    assert_eq!(split.live().len(), 0);
     assert!(split.is_static(), "{}", split.report());
 }
 
@@ -1481,7 +1481,7 @@ fn a_triplanar_over_a_buffered_filter_binds_the_plane_and_reads_it_three_times()
     );
     // The blur was not frozen and nothing was refused: what reaches the filter
     // is the coordinate and a noise, and neither of those moves per frame.
-    assert!(split.frozen().is_empty());
+    assert_eq!(split.frozen().len(), 0);
 }
 
 #[test]
@@ -1582,10 +1582,11 @@ fn a_live_parameter_a_strand_field_reads_is_frozen_for_the_blades_and_says_so() 
         .output(PbrOutput::new().roughness("glossed"))
         .build()
         .unwrap();
-    assert!(
+    assert_eq!(
         partition(&plain, &everything(&plain), RESOLUTION)
             .unwrap()
             .frozen()
-            .is_empty()
+            .len(),
+        0
     );
 }

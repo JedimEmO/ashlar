@@ -190,10 +190,9 @@ fn nested_rotated_subtraction_preserves_operand_and_parent_frames() {
 #[test]
 fn empty_and_disjoint_differences_have_defined_results() {
     let base = Geometry::cuboid([1.0; 3]);
-    assert!(
-        mesh(&base.clone().subtract(base.clone()))
-            .positions
-            .is_empty()
+    assert_eq!(
+        mesh(&base.clone().subtract(base.clone())).positions,
+        [] as [glam::DVec3; 0]
     );
     close(
         volume(&mesh(&base.subtract(

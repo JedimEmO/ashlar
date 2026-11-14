@@ -46,7 +46,7 @@ fn a_built_material_carries_the_type_and_period_of_every_port() {
     );
     assert_eq!(material.output_port("emissive"), None);
     assert_eq!(material.order(), ["noise"]);
-    assert!(material.warnings().is_empty());
+    assert_eq!(material.warnings(), []);
 }
 
 #[test]

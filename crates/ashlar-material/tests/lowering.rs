@@ -69,7 +69,7 @@ fn a_graph_lowers_to_an_expression_the_interpreter_runs() {
         Some(IrType::Float)
     );
     assert_eq!(ir.root("height"), None, "an unbound output has no root");
-    assert!(ir.buffers().is_empty());
+    assert_eq!(ir.buffers(), []);
     assert_eq!(ir.params(), &[]);
 }
 
@@ -90,7 +90,7 @@ fn a_baked_parameter_folds_away_and_a_live_one_stays_a_uniform() {
     // expression exists, live or not.
     let baked = lower(&material, Target::Bake).unwrap();
     assert_eq!(count(&baked, |op| matches!(op, Op::Param(_))), 0);
-    assert!(baked.params().is_empty());
+    assert_eq!(baked.params(), []);
     assert!((constant(&baked, baked.root("roughness").unwrap()) - 0.25).abs() < 1e-7);
 
     // A shader keeps what the author declared live, and only that.

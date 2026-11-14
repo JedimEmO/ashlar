@@ -2788,7 +2788,7 @@ mod tests {
     #[test]
     fn a_surface_quality_compiles_out_what_it_turns_off() {
         assert_eq!(SurfaceQuality::default(), SurfaceQuality::FULL);
-        assert!(SurfaceQuality::FULL.shader_defs().is_empty());
+        assert_eq!(SurfaceQuality::FULL.shader_defs().len(), 0);
         let names = |quality: SurfaceQuality| -> Vec<String> {
             quality
                 .shader_defs()

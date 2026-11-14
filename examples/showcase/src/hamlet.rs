@@ -1212,6 +1212,6 @@ mod tests {
                 .with_props(&props)
                 .expect("attach hamlet props");
         assert!(meshed.parts.len() > 25);
-        assert!(!meshed.colliders().is_empty());
+        assert_ne!(meshed.colliders(), [] as [ashlar::InstanceCollider; 0]);
     }
 }
