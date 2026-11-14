@@ -41,6 +41,20 @@
 //! [`AntiTilingUniform::gradient`] and [`AntiTilingUniform::warm`], set by the
 //! game from its look data.
 //!
+//! **Window lights.** A definition's
+//! [`window_lights`](ashlar::MaterialDefinition::window_lights) multiplies the
+//! emissive by a glazing's colour picked window by window: the UV cell a
+//! fragment falls in is a window, and an integer hash of its row and its class
+//! picks the glazing, the same hash
+//! [`WindowLights::glazing`](ashlar::WindowLights::glazing) runs on the CPU.
+//! Seen at an angle, the strip of each window that the pattern's
+//! [`depth`](ashlar::WindowLights::depth),
+//! [`fins`](ashlar::WindowLights::fins) and
+//! [`blade`](ashlar::WindowLights::blade) would hide loses its light and its
+//! reflection: the emissive map is read a second time where the line of sight
+//! meets the glass. Six rows of the uniform, one more read of a map already
+//! bound and a few integer operations, on these surfaces only.
+//!
 //! The macro variation and the repeat-breaking are the terrain's in the game
 //! this was written for, ported onto a standard material.
 //!
@@ -341,6 +355,21 @@ pub struct AntiTilingUniform {
     /// from the bound image, so the shader reads y from alpha only for a map
     /// that stores it there.
     pub flags: Vec4,
+    /// A [`WindowLights`](ashlar::WindowLights) pattern: `x` and `y` the
+    /// windows a texture repeat holds across and up (zero for none), `z` the
+    /// classes a row's windows are dealt into, `w` the hash's seed. Each a
+    /// whole number a float holds exactly.
+    pub window_grid: Vec4,
+    /// The pattern's thresholds
+    /// ([`WindowLights::thresholds`](ashlar::WindowLights::thresholds)), whole
+    /// numbers up to `2^24`, which a float holds exactly.
+    pub window_cuts: Vec4,
+    /// Each glazing's colour in `xyz`, multiplied into the emissive of a
+    /// window that wears it. `w`, in order: the pattern's
+    /// [`depth`](ashlar::WindowLights::depth), its two
+    /// [`fins`](ashlar::WindowLights::fins) measures and its
+    /// [`blade`](ashlar::WindowLights::blade), in metres.
+    pub window_glazing: [Vec4; 4],
 }
 
 impl Default for AntiTilingUniform {
@@ -370,6 +399,9 @@ impl Default for AntiTilingUniform {
             lobe_sheen: Vec4::new(0.0, 0.0, 0.0, 0.45),
             lobe_glass: Vec4::new(0.0, 0.65, 0.0, 0.0),
             flags: Vec4::ZERO,
+            window_grid: Vec4::ZERO,
+            window_cuts: Vec4::ZERO,
+            window_glazing: [Vec4::ZERO; 4],
         }
     }
 }
@@ -843,6 +875,27 @@ fn stained_glass_transmission(profile: &ashlar::StainedGlassProfile) -> (f32, f3
     (specular, diffuse)
 }
 
+/// A whole number below `2^24` as the float that holds it exactly.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "every caller passes a value below 2^24, which f32 holds exactly"
+)]
+fn exact(value: u32) -> f32 {
+    debug_assert!(value <= ashlar::WindowLights::ONE);
+    value as f32
+}
+
+/// The `window_grid` row of the uniform for `lights`; see
+/// [`AntiTilingUniform::window_grid`].
+fn window_grid(lights: &ashlar::WindowLights) -> Vec4 {
+    Vec4::new(
+        exact(lights.cells[0]),
+        exact(lights.cells[1]),
+        exact(lights.classes),
+        exact(lights.seed),
+    )
+}
+
 /// Wrap `material` as a unified [`AshlarSurfaceMaterial`] configured from the
 /// full [`MaterialDefinition`](ashlar::MaterialDefinition) (`anti_tiling`,
 /// `smart` weathering + micro-detail profile, foliage translucency, subsurface
@@ -920,6 +973,21 @@ pub fn ashlar_surface_with_height(
             interior.glass_reflectance,
         );
         built.extension.uniform.lobe_glass.z = interior.blinds;
+    }
+    if let Some(lights) = &definition.window_lights {
+        built.extension.uniform.window_grid = window_grid(lights);
+        built.extension.uniform.window_cuts = Vec4::from_array(lights.thresholds().map(exact));
+        let reach = [lights.depth, lights.fins[0], lights.fins[1], lights.blade];
+        for ((row, [r, g, b]), w) in built
+            .extension
+            .uniform
+            .window_glazing
+            .iter_mut()
+            .zip(lights.glazings)
+            .zip(reach)
+        {
+            *row = Vec4::new(r, g, b, w);
+        }
     }
     if let Some(water) = &definition.water {
         built.base.alpha_mode = AlphaMode::Blend;

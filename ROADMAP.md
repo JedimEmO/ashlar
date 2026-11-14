@@ -345,15 +345,24 @@ Geometry:
 
 Levels of detail:
 
-- The city's stand-ins cost more cooked bytes than the +10 % they were meant to:
-  the metropolis is 4.77 to 5.49 MB (+14.9 %) and `metropolis-large` 9.61 to 12.93 MB (+34.6 %),
-  almost all of it the lit pattern of the panes, one facet each.
-  The lever is a far facade material that draws the window grid, piers and slab bands,
-  with only the lit panes as facets; it is not built.
-- A far tower is 12 to 23 pieces at level 2 (median 16), not single digits:
-  a stand-in is one piece per material and wears eight, and the crown and topper are shared placements of their own.
-- At 250 m by day a stand-in's facade reads flatter and more regular than level 1's,
-  with no slab bands and no lintel shadows; at 600 m the levels cannot be told apart.
+- The city's stand-ins draw their windows with `library:far-facade` and `WindowLights`,
+  and cost the metropolis +2.7 % cooked bytes over no stand-ins (4.77 to 4.90 MB)
+  but `metropolis-large` +10.5 % (9.61 to 10.61 MB), over the +5 % they were meant to.
+  What is left is the shell's faces, about ninety a building, each with four vertices of its own;
+  a stand-in is unique to its building because its UVs carry the building's rows of the lit pattern.
+  Drawing no crown and no topper at level 2 at all still leaves `metropolis-large` at +7.4 % (measured),
+  so keeping them as shared placements, at two to four more pieces a building, would not reach +5 % either.
+- A banded tower's three tiers are three far facade bakes, so 3 of the 235 buildings of the two metropolises are six pieces at level 2.
+- A far facade bake is four maps at 256 texels, and the emissive one is an RGBA half-float image in the raw and ASTC copies
+  although it is grey: about 0.7 MB on a phone's GPU a family, eight families (inferred from the format).
+- Seen at an angle a far window hides the strip its reveal, fin or blade would, by a second read of the emissive map;
+  a face read at 250 m and 30 degrees still glows within about 15 % of level 1's,
+  more on a frame tower's top tier, whose windows are a little taller than its family's.
+- The far facade's glass is the office window's in quarter-bay cells, but its slab edges, reveals and head shadows are baked,
+  so by day they do not follow the sun as level 1's do, and an oblique face reads up to a quarter lighter than level 1's.
+- A corner's light line at level 2 is a box's front and sides from the tier's foot to its roof;
+  level 1's sits in a channel, so seen nearly edge on the two levels show it over lengths that differ by a few storeys.
+  A roofline band ten centimetres tall is under a pixel from 600 m at either level, and which level's band catches a pixel is luck.
 - A stand-in's shadow is the shell's, so fins and reveals no longer shade their own facade,
   and a room behind a window is inside the shell and in its shadow.
   A stand-in drawn only inside a merged group or a cell has no piece to copy, so its placements cast as drawn.

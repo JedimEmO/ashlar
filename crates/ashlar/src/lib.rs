@@ -118,7 +118,7 @@ pub use ashlar_surface::{
     Alpha, AnisotropyProfile, AntiTiling, Bake, Binding, BoundSlots, ClearcoatProfile,
     InteriorMapping, MaterialDefinition, MaterialLibrary, ParamValue, SheenProfile, SmartProfile,
     StainedGlassProfile, StrandSettings, SubsurfaceProfile, Surface, TerrainSplat, ValidationError,
-    WaterProfile,
+    WaterProfile, WindowLights,
 };
 pub use baked::{BakedBuilding, BakedError, BakedLevel};
 pub use collision::{Collision, ConvexSolid};

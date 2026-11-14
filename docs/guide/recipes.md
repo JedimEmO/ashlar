@@ -588,14 +588,35 @@ or, on an instance, placing a part with a far exterior element that starts no la
 Levels are stored per part, so every placement of a part a stand-in replaces must be replaced at the same size.
 
 `Geometry::facets(quads)` is the stand-in's companion: flat one-sided quads, two triangles each,
-for the panes on a far shell's faces.
+for the faces of a far shell.
 Each quad is planar and convex, and a facet is never cut, joined or used as a collision proxy.
-A facet sits in the open where the pane it stands for sat in a reveal,
+A facet is flat in the open where the facade it stands for was reveals and fins,
 so the occlusion rays would find it lit by the whole sky.
 `Element::occlusion(Occlusion::new(ambient, sky))` multiplies what the cooked writer's rays find by fixed factors,
 so the stand-in bakes about as dark as the storeys while a neighbouring tower still shades it.
 In a merged building, facets and occlusion factors are only accepted on a `standalone` element,
 since a group's union keeps no element's surface apart.
+
+A far tower has hundreds of windows, and a facet for each was most of the bytes of a city.
+So the showcase's towers draw their windows with a material instead.
+Each straight run of a tier is one facet wearing `library:far-facade` for its family of storeys,
+four bays by four storeys a repeat, with the run's UVs stretched so a repeat's bay lands on each of the run's own bays.
+The material's `WindowLights` picks each window's glazing by a hash of its row and column,
+and the tower's lit storeys ask `WindowLights::glazing` for the same row and column,
+so a tower lights the same offices at every level; where its UVs start is which rows it draws.
+The city hands each tower rows no other tower has, so no two light the same offices.
+
+A flat face shows every window whole, where the storeys hide a strip of glass behind each jamb, fin and blade.
+`WindowLights::depth`, `fins` and `blade` say how deep the glass stands and what stands beside it,
+and the shader hides the same strip at the angle it is seen from.
+Each family's `emissive` is set so a lit far window gives the light of the pane it stands for, measured on the bakes.
+
+Corners, parapets, roofs and the crown wear the same material read at one point of plain wall,
+and a topper's steel reads it at a steel swatch the facade keeps in one window of its repeat,
+so a tower at level 2 is one piece for each family of its tiers, one for its neon and one for its shop,
+and one more for a topper that lights up.
+`examples/showcase/src/city/far.rs` and `standin.rs` are the worked example,
+and `tests/city.rs` cooks the kit and holds every lit pane to the far window behind it.
 
 `StandIn::casting_shadow()` says that an instance stand-in's shadow is the shadow of what it replaces.
 A renderer may then cast the shell alone at every distance and let the storeys cast nothing;

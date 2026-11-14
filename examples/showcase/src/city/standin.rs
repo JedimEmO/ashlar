@@ -1,55 +1,53 @@
 //! A far stand-in for each building of the dark city: one part, placed once at
 //! the middle of the building, that the coarsest level draws in place of its
-//! storeys, ceilings, roofs and roof vents.
+//! storeys, ceilings, roofs, roof vents, crown and topper.
 //!
 //! At that level a tower of forty storeys is otherwise three hundred pieces,
 //! seven a storey, because every storey is its own placement wearing its own
-//! materials. The stand-in is the same tower as a handful of pieces, one per
-//! material: a closed shell of concrete stepping in tier by tier, and on its
-//! faces every pane of every storey as a flat facet in the glazing that storey
-//! wears, so the offices lit at night are the same offices lit on the levels
-//! nearer. The lit lines down the corners and under each parapet, the
-//! shopfront, the portal and the canopy of the lobby, and a landmark's transfer
-//! beams are drawn the same way. The crown and the topper stay placements of
-//! their own: they are a building's silhouette and are shared between towers.
+//! materials. The stand-in is the same tower as a handful of faces: each
+//! tier's four straight runs wear the far facade of its family
+//! ([`far::look`]), which draws the windows, the slab edges and the reveals
+//! and lights the windows the storeys light ([`far::LIGHTS`]); everything else
+//! that is not lit (the corners, the parapets, the roofs, the crown's and the
+//! topper's masses, the lobby's portal) wears the same far facade read at one
+//! point of plain wall. What glows wears what glows nearer: the lit lines and
+//! bands in the tower's neon, the shopfront, a topper's lamps and screen. A
+//! topper's steel wears the far facade too, read at the steel swatch it keeps
+//! in one window of its repeat, so it stays light without a slot of its own.
+//! So a tower is one piece for each family of its tiers, one for its neon, one
+//! for its shop, and one for a topper that lights up.
 //!
-//! The shell stands two centimetres inside the facade and every facet a
-//! centimetre in front of it. Across the hand-over, where a renderer draws
-//! the storeys and the stand-in together, the storeys hide the shell and the
-//! facets fill each opening flush. Flat facets in the open would bake lighter
-//! than panes in their reveals, so the stand-in's surfaces carry an occlusion
-//! factor each.
+//! The faces stand two centimetres inside the facade, so across the
+//! hand-over, where a renderer draws the storeys and the stand-in together,
+//! the storeys hide them. Flat faces in the open bake lighter than a facade
+//! of reveals and fins, so they carry an occlusion factor; the far facade's
+//! own occlusion map does the rest.
 use ashlar::{
-    Element, Geometry, Instance, Occlusion, Part, Pose, StandIn, UvMode, ValidationError,
+    Element, Geometry, Instance, Occlusion, Part, Pose, StandIn, UvTransform, ValidationError,
+    glam::DVec3,
 };
 
-use super::storey::{CORNER_LINE, PARAPET, PaneRect, Plan, ROOF_THICKNESS, Shopfront, pane_rects};
-use super::{STOREY, at};
+use super::STOREY;
+use super::far::{self, BAY_UV, Look};
+use super::metropolis::Topper;
+use super::storey::{CORNER_LINE, Crown, PARAPET, Plan, ROOF_THICKNESS, Shopfront, far_crown};
 
 /// The feature size past which a stand-in is drawn: between the default
 /// ladder's level 1 (35 cm) and level 2 (1.5 m), so it draws level 2 alone.
 pub(super) const FROM: f64 = 1.0;
 
-/// How far the shell stands inside the facade.
+/// How far the faces stand inside the facade.
 const INSET: f64 = 0.02;
-/// How far a pane's facet stands in front of the facade.
+/// How far the lobby's shop and portal stand in front of it.
 const PROUD: f64 = 0.01;
 
-/// What the occlusion rays find on a pane's facet is multiplied by this. A
-/// storey's pane sits in a reveal under the slab above, which takes about a
-/// third of its ambient light and three fifths of its sky; the facet sits in
-/// the open on a flat shell. Measured on the cooked city tower, landmark and
-/// block, area-weighted over the glazing of level 1 and of the stand-in; a
-/// test in `tests/city.rs` holds the two levels together.
-const PANE_SHADE: Occlusion = Occlusion {
+/// What the occlusion rays find on a face of the far facade is multiplied by
+/// this. The storeys it stands for are reveals, fins and slab edges that
+/// shade one another; the faces are flat in the open. Measured on the cooked
+/// city tower against level 1, area-weighted; a test in `tests/city.rs` holds
+/// the two levels together.
+const FACE_SHADE: Occlusion = Occlusion {
     ambient: 0.65,
-    sky: 0.37,
-};
-
-/// The same for the shell, which stands for a facade of fins, bands and
-/// reveals that shade one another.
-const SHELL_SHADE: Occlusion = Occlusion {
-    ambient: 0.7,
     sky: 0.4,
 };
 
@@ -59,12 +57,338 @@ const SHOP_SHADE: Occlusion = Occlusion {
     sky: 0.05,
 };
 
-/// The slot a pane's facet wears for the glazing `key` its storey binds.
-///
-/// One slot per window material, each bound in the palette to that material,
-/// so a collated stand-in draws one piece per material, not one per storey.
-pub(super) fn glazing_slot(key: &str) -> &str {
-    key.strip_prefix("showcase:").unwrap_or(key)
+/// One flat face: four corners anticlockwise seen from the side it faces.
+pub(super) type Quad = [[f64; 3]; 4];
+
+/// `quad` with its corners in the order that turns it towards `outward`.
+pub(super) fn facing(quad: Quad, outward: DVec3) -> Quad {
+    let c = quad.map(DVec3::from_array);
+    if (c[2] - c[0]).cross(c[3] - c[1]).dot(outward) >= 0.0 {
+        quad
+    } else {
+        [quad[3], quad[2], quad[1], quad[0]]
+    }
+}
+
+/// `points` (X/Z) moved `by` along both axes.
+pub(super) fn shifted(points: &[[f64; 2]], by: f64) -> Vec<[f64; 2]> {
+    points.iter().map(|[x, z]| [x + by, z + by]).collect()
+}
+
+/// The middle of `points` (X/Z).
+fn centroid(points: &[[f64; 2]]) -> [f64; 2] {
+    #[expect(clippy::cast_precision_loss, reason = "a handful of points")]
+    let n = points.len().max(1) as f64;
+    let sum = points
+        .iter()
+        .fold([0.0, 0.0], |acc, p| [acc[0] + p[0], acc[1] + p[1]]);
+    [sum[0] / n, sum[1] / n]
+}
+
+/// The sides of a frustum over the convex outline `low` at `y[0]` and `high`,
+/// the same outline grown or shrunk, at `y[1]`, facing out.
+pub(super) fn frustum(low: &[[f64; 2]], high: &[[f64; 2]], y: [f64; 2]) -> Vec<Quad> {
+    let centre = centroid(low);
+    (0..low.len())
+        .map(|i| {
+            let j = (i + 1) % low.len();
+            let quad = [
+                [low[i][0], y[0], low[i][1]],
+                [low[j][0], y[0], low[j][1]],
+                [high[j][0], y[1], high[j][1]],
+                [high[i][0], y[1], high[i][1]],
+            ];
+            let mid = [
+                f64::midpoint(low[i][0], low[j][0]) - centre[0],
+                f64::midpoint(low[i][1], low[j][1]) - centre[1],
+            ];
+            facing(quad, DVec3::new(mid[0], 0.0, mid[1]))
+        })
+        .collect()
+}
+
+/// The sides of a prism over the convex outline `ring` from `y[0]` to `y[1]`.
+pub(super) fn walls(ring: &[[f64; 2]], y: [f64; 2]) -> Vec<Quad> {
+    frustum(ring, ring, y)
+}
+
+/// A lit band round `ring` (X/Z) from `y[0]` to `y[1]` as four faces on the
+/// sides of its bounding rectangle: a chamfered corner's short face is
+/// bridged by the two runs meeting in the air beyond it, which is a sharp
+/// corner where the near level's band turns two chamfers, and half the faces.
+pub(super) fn band(ring: &[[f64; 2]], y: [f64; 2]) -> Vec<Quad> {
+    walls(&rectangle(ring), y)
+}
+
+/// The bounding rectangle of `ring` (X/Z), anticlockwise from its low corner.
+fn rectangle(ring: &[[f64; 2]]) -> [[f64; 2]; 4] {
+    let low = ring.iter().fold([f64::INFINITY; 2], |acc, p| {
+        [acc[0].min(p[0]), acc[1].min(p[1])]
+    });
+    let high = ring.iter().fold([f64::NEG_INFINITY; 2], |acc, p| {
+        [acc[0].max(p[0]), acc[1].max(p[1])]
+    });
+    [low, [high[0], low[1]], high, [low[0], high[1]]]
+}
+
+/// The underside of a lit band that stands out from `inner` to `outer` (X/Z)
+/// at `y`, facing down: four faces between the two outlines' bounding
+/// rectangles, what a viewer below sees of a deep box of light.
+pub(super) fn underside(outer: &[[f64; 2]], inner: &[[f64; 2]], y: f64) -> Vec<Quad> {
+    let (outer, inner) = (rectangle(outer), rectangle(inner));
+    (0..4)
+        .map(|i| {
+            let j = (i + 1) % 4;
+            facing(
+                [
+                    [outer[i][0], y, outer[i][1]],
+                    [outer[j][0], y, outer[j][1]],
+                    [inner[j][0], y, inner[j][1]],
+                    [inner[i][0], y, inner[i][1]],
+                ],
+                DVec3::NEG_Y,
+            )
+        })
+        .collect()
+}
+
+/// A flat lid over the convex outline `ring` at `y`, facing up: a fan of
+/// quads, so `ring` has an even number of points.
+pub(super) fn lid(ring: &[[f64; 2]], y: f64) -> Vec<Quad> {
+    let at = |i: usize| [ring[i][0], y, ring[i][1]];
+    (1..ring.len().saturating_sub(2))
+        .step_by(2)
+        .map(|i| facing([at(0), at(i), at(i + 1), at(i + 2)], DVec3::Y))
+        .collect()
+}
+
+/// A regular `sides`-gon of `radius` about `centre` (X/Z).
+fn polygon(centre: [f64; 2], radius: f64, sides: u32) -> Vec<[f64; 2]> {
+    (0..sides)
+        .map(|i| {
+            let angle = std::f64::consts::TAU * f64::from(i) / f64::from(sides);
+            [
+                centre[0] + radius * angle.cos(),
+                centre[1] + radius * angle.sin(),
+            ]
+        })
+        .collect()
+}
+
+/// A box from `low` to `high` as its four sides and its top.
+fn block(low: [f64; 3], high: [f64; 3]) -> Vec<Quad> {
+    let ring = [
+        [low[0], low[2]],
+        [high[0], low[2]],
+        [high[0], high[2]],
+        [low[0], high[2]],
+    ];
+    let mut quads = walls(&ring, [low[1], high[1]]);
+    quads.extend(lid(&ring, high[1]));
+    quads
+}
+
+/// Flat faces a far stand-in draws, by what they wear.
+#[derive(Default)]
+pub(super) struct FarShapes {
+    /// Masses, in the far facade read at a point of wall.
+    pub solid: Vec<Quad>,
+    /// Steel, in the far facade read at its steel swatch.
+    pub steel: Vec<Quad>,
+    /// Lit edges, in the tower's neon.
+    pub crown: Vec<Quad>,
+    /// Lamps and beacons.
+    pub light: Vec<Quad>,
+    /// A billboard's screen.
+    pub holo: Vec<Quad>,
+}
+
+impl FarShapes {
+    /// Every face moved by `by`.
+    fn moved(self, by: [f64; 3]) -> Self {
+        let move_all = |quads: Vec<Quad>| -> Vec<Quad> {
+            quads
+                .into_iter()
+                .map(|quad| quad.map(|[x, y, z]| [x + by[0], y + by[1], z + by[2]]))
+                .collect()
+        };
+        Self {
+            solid: move_all(self.solid),
+            steel: move_all(self.steel),
+            crown: move_all(self.crown),
+            light: move_all(self.light),
+            holo: move_all(self.holo),
+        }
+    }
+
+    fn extend(&mut self, other: Self) {
+        self.solid.extend(other.solid);
+        self.steel.extend(other.steel);
+        self.crown.extend(other.crown);
+        self.light.extend(other.light);
+        self.holo.extend(other.holo);
+    }
+}
+
+/// A topper as the far level draws it, in its part's frame: its steel, its
+/// dark painted metal and its lights. The lattice of a mast, an antenna's whips, a helipad's
+/// markings and rails are under a pixel this far off and are left out.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one arm a topper, each a handful of faces"
+)]
+pub(super) fn far_topper(topper: Topper) -> FarShapes {
+    let mut far = FarShapes::default();
+    let beacon = |y: f64, half: f64| block([-half, y - half, -half], [half, y + half, half]);
+    match topper {
+        Topper::Spire => {
+            let profile = [
+                (2.6, 0.0),
+                (2.6, 1.6),
+                (1.6, 2.4),
+                (1.1, 8.0),
+                (0.6, 16.0),
+                (0.12, 26.0),
+            ];
+            for pair in profile.windows(2) {
+                far.steel.extend(frustum(
+                    &polygon([0.0, 0.0], pair[0].0, 6),
+                    &polygon([0.0, 0.0], pair[1].0, 6),
+                    [pair[0].1, pair[1].1],
+                ));
+            }
+            for (radius, y) in [(1.25, 6.0), (0.95, 11.0), (0.62, 16.0)] {
+                far.light
+                    .extend(walls(&polygon([0.0, 0.0], radius, 6), [y, y + 0.18]));
+            }
+            far.light.extend(beacon(26.6, 0.22));
+        }
+        Topper::Mast => {
+            for [x, z] in [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]] {
+                let outward = DVec3::new(x, 0.0, z);
+                let across = DVec3::new(-z, 0.0, x).normalize() * 0.12;
+                let foot = DVec3::new(x * 0.85, 0.0, z * 0.85);
+                let head = DVec3::new(x * 0.15, 14.0, z * 0.15);
+                far.steel.push(facing(
+                    [foot - across, foot + across, head + across, head - across]
+                        .map(|corner| corner.to_array()),
+                    outward,
+                ));
+            }
+            far.light.extend(beacon(19.0, 0.16));
+        }
+        Topper::Helipad => {
+            let deck = polygon([0.0, 0.0], 7.0, 8);
+            far.steel.extend(walls(&deck, [1.6, 1.9]));
+            far.steel.extend(lid(&deck, 1.9));
+            for [x, z] in polygon([0.0, 0.0], 7.0 * 0.9 - 0.15, 8) {
+                far.light.extend(lid(
+                    &[
+                        [x - 0.15, z - 0.15],
+                        [x + 0.15, z - 0.15],
+                        [x + 0.15, z + 0.15],
+                        [x - 0.15, z + 0.15],
+                    ],
+                    1.92,
+                ));
+            }
+        }
+        // Plant and an antenna farm's base are dark painted metal: wall.
+        Topper::Plant => far.solid.extend(roof_plant(0.0)),
+        Topper::Dish => {
+            far.steel.extend(frustum(
+                &polygon([0.0, 0.0], 0.8, 6),
+                &polygon([0.0, 0.0], 0.3, 6),
+                [0.0, 2.0],
+            ));
+            // The dish turned up and away from -Z, both faces.
+            let (sin, cos) = 0.8_f64.sin_cos();
+            let disc: Vec<[f64; 3]> = polygon([0.0, 0.0], 2.0, 8)
+                .into_iter()
+                .map(|[x, z]| [x, 3.4 - z * sin, -0.6 + z * cos])
+                .collect();
+            for i in [1, 3, 5] {
+                let quad = [disc[0], disc[i], disc[i + 1], disc[i + 2]];
+                far.steel.push(quad);
+                far.steel.push([quad[3], quad[2], quad[1], quad[0]]);
+            }
+        }
+        Topper::Antennas => far.solid.extend(block([-1.7, 0.0, -1.5], [1.7, 0.3, 1.5])),
+        Topper::Billboard => {
+            far.holo.push(facing(
+                [
+                    [-6.0, 2.0, 0.28],
+                    [6.0, 2.0, 0.28],
+                    [6.0, 7.0, 0.28],
+                    [-6.0, 7.0, 0.28],
+                ],
+                DVec3::NEG_Z,
+            ));
+            far.steel.push(facing(
+                [
+                    [-6.2, 1.8, 0.6],
+                    [6.2, 1.8, 0.6],
+                    [6.2, 7.2, 0.6],
+                    [-6.2, 7.2, 0.6],
+                ],
+                DVec3::Z,
+            ));
+            for x in [-5.0, 0.0, 5.0] {
+                far.steel.push(facing(
+                    [
+                        [x - 0.15, 0.0, 0.6],
+                        [x + 0.15, 0.0, 0.6],
+                        [x + 0.15, 1.8, 0.6],
+                        [x - 0.15, 1.8, 0.6],
+                    ],
+                    DVec3::NEG_Z,
+                ));
+            }
+        }
+        Topper::Tank => far.steel.extend(water_tank([0.0, 0.0])),
+    }
+    far
+}
+
+/// Rooftop plant as the far level draws it: the air handler and the tank.
+fn roof_plant(x: f64) -> Vec<Quad> {
+    let mut quads = block([x - 3.2, 0.0, -1.1], [x + 2.0, 1.6, 1.1]);
+    let tank = polygon([x + 3.1, 0.0], 0.9, 4);
+    quads.extend(walls(&tank, [0.0, 2.6]));
+    quads.extend(lid(&tank, 2.6));
+    quads
+}
+
+/// A water tank on its legs as the far level draws it, centred on `at`.
+fn water_tank(at: [f64; 2]) -> Vec<Quad> {
+    let body = polygon(at, 1.8, 6);
+    let mut quads = walls(&body, [2.4, 5.4]);
+    quads.extend(frustum(&body, &polygon(at, 0.4, 6), [5.4, 6.5]));
+    for index in 0..4 {
+        let angle = f64::from(index) * std::f64::consts::FRAC_PI_2 + std::f64::consts::FRAC_PI_4;
+        let (sin, cos) = angle.sin_cos();
+        let foot = DVec3::new(at[0] + 1.3 * cos, 0.0, at[1] + 1.3 * sin);
+        let across = DVec3::new(-sin, 0.0, cos) * 0.1;
+        quads.push(facing(
+            [
+                foot - across,
+                foot + across,
+                foot + across + DVec3::Y * 2.4,
+                foot - across + DVec3::Y * 2.4,
+            ]
+            .map(|corner| corner.to_array()),
+            DVec3::new(cos, 0.0, sin),
+        ));
+    }
+    quads
+}
+
+/// What stands on a tenement's roof beside its tank: a stair head or plant,
+/// at `x` along it.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Service {
+    Access(f64),
+    Plant(f64),
 }
 
 /// One level of a building's stack, as the stand-in reads it.
@@ -75,8 +399,6 @@ pub(super) struct Level {
     pub y: f64,
     pub height: f64,
     pub kind: Kind,
-    /// The glazing each of [`PANES`] wears on a storey, by material key.
-    pub panes: [&'static str; 3],
 }
 
 /// What a level of the stack is.
@@ -90,128 +412,185 @@ pub(super) enum Kind {
     Roof,
 }
 
-/// The facets and solids of one stand-in, gathered by what they wear.
-#[derive(Default)]
-struct Gather {
-    shell: Vec<Geometry>,
-    concrete: Vec<Geometry>,
-    metal: Vec<[[f64; 3]; 4]>,
-    metal_solids: Vec<Geometry>,
-    dark: Vec<[[f64; 3]; 4]>,
-    shop: Vec<[[f64; 3]; 4]>,
-    /// The lit lines down the corners and round a sky floor, and the lit
-    /// bands under the parapets, as the storeys and roofs draw them.
-    lines: Vec<Geometry>,
-    dark_lines: Vec<[[f64; 3]; 4]>,
-    lit: Vec<[[f64; 3]; 4]>,
-    neon: Vec<[[f64; 3]; 4]>,
-    /// Pane facets by glazing slot and texture offset (see [`uv_offset`]).
-    panes: Vec<((String, [i64; 2]), Vec<[[f64; 3]; 4]>, [f64; 2])>,
+/// Everything a stand-in draws: the stack, whether its corners are lit, where
+/// its storeys sit in the lit pattern, and what stands on its roof.
+pub(super) struct Building<'a> {
+    pub levels: &'a [Level],
+    pub lines: bool,
+    pub tower: far::Tower,
+    /// The crown over the top plan.
+    pub crown: Option<Crown>,
+    /// The topper, and where it stands over the building's base.
+    pub topper: Option<(Topper, [f64; 3])>,
+    /// A tenement's roof services, standing on its roof.
+    pub services: Vec<Service>,
 }
 
-impl Gather {
-    /// One pane's facet in glazing `slot`, mapped as a storey whose origin
-    /// is `origin` maps it, on a face that looks along X or along Z.
-    fn pane(&mut self, slot: &str, facet: [[f64; 3]; 4], origin: [f64; 3], looks_along_x: bool) {
-        let offset = uv_offset(origin, looks_along_x);
-        // The glazing repeats once a storey each way, so two offsets a whole
-        // number of repeats apart map alike and share an element. A test
-        // holds the glazing's repeat to that.
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "an offset within one repeat, in millimetres"
-        )]
-        let millimetres = |metres: f64| (metres * 1000.0).round() as i64;
-        let phase = offset.map(|o| millimetres(o.rem_euclid(STOREY)) % millimetres(STOREY));
-        let key = (slot.to_owned(), phase);
-        match self.panes.iter_mut().find(|(k, _, _)| *k == key) {
-            Some((_, facets, _)) => facets.push(facet),
-            None => self.panes.push((key, vec![facet], offset)),
-        }
-    }
-}
-
-/// An upright facet between two plan points `a` and `b` (X/Z), from `y[0]`
-/// to `y[1]`, facing away from `centre`.
-fn upright(a: [f64; 2], b: [f64; 2], y: [f64; 2], centre: [f64; 2]) -> [[f64; 3]; 4] {
-    let (dx, dz) = (b[0] - a[0], b[1] - a[1]);
-    let mid = [
-        f64::midpoint(a[0], b[0]) - centre[0],
-        f64::midpoint(a[1], b[1]) - centre[1],
-    ];
-    // The quad's corners run anticlockwise seen from (-dz, dx).
-    let (a, b) = if -dz * mid[0] + dx * mid[1] >= 0.0 {
-        (a, b)
-    } else {
-        (b, a)
-    };
-    [
-        [a[0], y[0], a[1]],
-        [b[0], y[0], b[1]],
-        [b[0], y[1], b[1]],
-        [a[0], y[1], a[1]],
-    ]
-}
-
-/// The texture offset that puts a pane's planar mapping where a storey's own
-/// pane has it. A storey's frame starts at its footprint's corner and its
-/// floor; the stand-in's at the building's middle. Planar mapping reads U
-/// along X on a face that looks along Z and along Z on one that looks along X,
-/// and V up, so the offset is the storey's origin in the stand-in's frame,
-/// subtracted.
-fn uv_offset(origin: [f64; 3], looks_along_x: bool) -> [f64; 2] {
-    [
-        -(if looks_along_x { origin[2] } else { origin[0] }),
-        -origin[1],
-    ]
+/// An upright face between two plan points `a` and `b` (X/Z), from `y[0]` to
+/// `y[1]`, facing away from the building's middle.
+fn upright(a: [f64; 2], b: [f64; 2], y: [f64; 2]) -> Quad {
+    let mid = DVec3::new(f64::midpoint(a[0], b[0]), 0.0, f64::midpoint(a[1], b[1]));
+    facing(
+        [
+            [a[0], y[0], a[1]],
+            [b[0], y[0], b[1]],
+            [b[0], y[1], b[1]],
+            [a[0], y[1], a[1]],
+        ],
+        mid,
+    )
 }
 
 /// A plan point of `plan`, whose footprint corner stands at `origin` (X/Z),
 /// from a point `[x, z]` in the frame of run `side`.
 fn on_run(plan: &Plan, side: usize, x: f64, z: f64, origin: [f64; 2]) -> [f64; 2] {
-    let point = plan
-        .side(side)
-        .transform_point(ashlar::glam::DVec3::new(x, 0.0, z));
+    let point = plan.side(side).transform_point(DVec3::new(x, 0.0, z));
     [point.x + origin[0], point.z + origin[1]]
 }
 
-/// The front face of each corner's line, as its two ends on the plan: where
-/// [`CORNER_LINE`] stands proud of the chamfer, for the footprint whose
-/// corner is at `origin`. Front-left, front-right, back-right, back-left.
-fn corner_line_faces(plan: &Plan, origin: [f64; 2]) -> [[[f64; 2]; 2]; 4] {
+/// The bands round a footprint's outline `offset` in from its face, placed
+/// with its corner at `origin`, from `y[0]` to `y[1]`.
+fn round(plan: &Plan, offset: f64, origin: [f64; 2], y: [f64; 2]) -> Vec<Quad> {
+    let outline: Vec<[f64; 2]> = plan
+        .outline(offset)
+        .into_iter()
+        .map(|[x, z]| [x + origin[0], z + origin[1]])
+        .collect();
+    walls(&outline, y)
+}
+
+/// [`band`] round a footprint's outline `offset` in from its face.
+fn lit_band(plan: &Plan, offset: f64, origin: [f64; 2], y: [f64; 2]) -> Vec<Quad> {
+    let outline: Vec<[f64; 2]> = plan
+        .outline(offset)
+        .into_iter()
+        .map(|[x, z]| [x + origin[0], z + origin[1]])
+        .collect();
+    band(&outline, y)
+}
+
+/// Each corner's light line from `y[0]` to `y[1]`, for the footprint whose
+/// corner is at `origin`: the front of [`CORNER_LINE`] where it stands proud
+/// of the chamfer, and its two sides back to the far faces, so a corner seen
+/// edge on still shows the line's side as the near level's box does.
+fn corner_lines(plan: &Plan, origin: [f64; 2], y: [f64; 2]) -> Vec<Quad> {
     let (w, d) = (plan.width, plan.depth);
     let m = plan.chamfer / 2.0;
-    let out = CORNER_LINE[2][1];
     let along = CORNER_LINE[1][0];
-    let at = |along: f64| {
+    // A point `along` the chamfer and `out` of it, at the front-left corner.
+    let at = |along: f64, out: f64| {
         [
             m + (along - out) / std::f64::consts::SQRT_2,
             m + (-along - out) / std::f64::consts::SQRT_2,
         ]
     };
-    let ends = [at(-along), at(along)];
-    let mirror = |flip_x: bool, flip_z: bool| {
-        ends.map(|[x, z]| {
+    let front = CORNER_LINE[2][1];
+    let corners = [
+        at(-along, -INSET),
+        at(-along, front),
+        at(along, front),
+        at(along, -INSET),
+    ];
+    let mut quads = Vec::with_capacity(12);
+    for (flip_x, flip_z) in [(false, false), (true, false), (true, true), (false, true)] {
+        let [back_left, left, right, back_right] = corners.map(|[x, z]| {
             [
                 origin[0] + if flip_x { w - x } else { x },
                 origin[1] + if flip_z { d - z } else { z },
             ]
-        })
-    };
-    [
-        mirror(false, false),
-        mirror(true, false),
-        mirror(true, true),
-        mirror(false, true),
-    ]
+        });
+        let side = |from: [f64; 2], to: [f64; 2], outward: [f64; 2]| {
+            facing(
+                [
+                    [from[0], y[0], from[1]],
+                    [to[0], y[0], to[1]],
+                    [to[0], y[1], to[1]],
+                    [from[0], y[1], from[1]],
+                ],
+                DVec3::new(outward[0], 0.0, outward[1]),
+            )
+        };
+        let across = [right[0] - left[0], right[1] - left[1]];
+        quads.push(upright(left, right, y));
+        quads.push(side(back_left, left, [-across[0], -across[1]]));
+        quads.push(side(right, back_right, across));
+    }
+    quads
 }
 
-/// The stand-in part `id` for a building whose stack is `levels`, from its
-/// base to the top of its last roof, and the height of its middle, where the
-/// part's origin is: place it there. `lines` says whether the building's
-/// corners are lit, in which case they wear `crown` with its lit parapets, and
-/// otherwise `dark` with the doorway: unlit, `edge` binds the same material,
-/// and one slot is one piece fewer.
+/// A run of storeys of one plan whose rows the far facade lays one a storey,
+/// or one storey of another height laid as one row.
+struct Segment {
+    plan: &'static Plan,
+    /// Bottom and top, in the part's frame.
+    y: [f64; 2],
+    /// The lit pattern's row of its first storey.
+    row: i32,
+    /// UV metres a metre of height is: one, or a storey over its height.
+    scale: f64,
+    lobby: bool,
+}
+
+/// The faces gathered so far, by what they wear.
+#[derive(Default)]
+struct Gather {
+    /// Far facade faces by slot, with the UV transform that lays the window
+    /// grid on them.
+    facade: Vec<(&'static str, UvTransform, Vec<Quad>)>,
+    /// Far facade faces read at the family's point of wall, by slot.
+    solid: Vec<(Look, Vec<Quad>)>,
+    far: FarShapes,
+    shop: Vec<Quad>,
+}
+
+impl Gather {
+    fn solid(&mut self, look: Look, quads: impl IntoIterator<Item = Quad>) {
+        match self
+            .solid
+            .iter_mut()
+            .find(|(have, _)| have.slot == look.slot)
+        {
+            Some((_, have)) => have.extend(quads),
+            None => self.solid.push((look, quads.into_iter().collect())),
+        }
+    }
+}
+
+/// The UV transform that lays the far facade on run `side` of `plan`, whose
+/// corner stands at `corner`: a repeat of four bays across, whatever the
+/// run's own bay, counted from the run's first bay; a row a storey up from
+/// `y0`, which is row `row`; and the window in bay `b` of a storey on run
+/// `side` in class `2 side + b` modulo three, as the storey's own panes are.
+fn run_uv(
+    plan: &Plan,
+    side: usize,
+    corner: [f64; 2],
+    y0: f64,
+    row: i32,
+    scale: f64,
+) -> UvTransform {
+    let (pitch, centres) = plan.bays(side);
+    let start = on_run(plan, side, centres[0] - pitch / 2.0, 0.0, corner);
+    let along = plan.side(side).rotation * DVec3::X;
+    // Planar mapping reads U along X on a face that looks along Z, along Z on
+    // one that looks along X, and V up.
+    let (u0, sign) = if side.is_multiple_of(2) {
+        (start[0], along.x.signum())
+    } else {
+        (start[1], along.z.signum())
+    };
+    let su = sign * BAY_UV / pitch;
+    #[expect(clippy::cast_precision_loss, reason = "a side index under four")]
+    let phase = (2 * side) as f64;
+    UvTransform::IDENTITY.scaled([su, scale]).shifted([
+        phase * BAY_UV - su * u0,
+        f64::from(row) * STOREY - scale * y0,
+    ])
+}
+
+/// The stand-in part `id` for `building`, from its base to the top of its
+/// topper, and the height of its middle, where the part's origin is: place it
+/// there.
 ///
 /// # Errors
 ///
@@ -220,100 +599,84 @@ fn corner_line_faces(plan: &Plan, origin: [f64; 2]) -> [[[f64; 2]; 2]; 4] {
     clippy::too_many_lines,
     reason = "one pass up the stack, level by level, gathering what each draws"
 )]
-pub(super) fn part(
-    id: &str,
-    levels: &[Level],
-    lines: bool,
-) -> Result<(Part, f64), ValidationError> {
+pub(super) fn part(id: &str, building: &Building) -> Result<(Part, f64), ValidationError> {
+    let levels = building.levels;
     let top = levels.last().map_or(0.0, |level| level.y + level.height);
     let middle = top / 2.0;
     let mut gather = Gather::default();
-    let mut tier_base = levels.first().map_or(0.0, |level| level.y);
-    for (index, level) in levels.iter().enumerate() {
+    let mut segments: Vec<Segment> = Vec::new();
+    let mut storey = 0_u32;
+    let mut tier_base = levels.first().map_or(0.0, |level| level.y) - middle;
+    for level in levels {
         let plan = level.plan;
-        let (w, d) = (plan.width, plan.depth);
-        let corner = [-w / 2.0, -d / 2.0];
+        let look = far::look(plan);
+        let corner = [-plan.width / 2.0, -plan.depth / 2.0];
         let base = level.y - middle;
-        let origin = [corner[0], base, corner[1]];
-        let centre = [0.0, 0.0];
-        match level.kind {
-            Kind::Roof => {
-                // The tier's shell runs from its base to the top of this
-                // roof's parapet, its lit band under the coping.
-                let parapet = base + ROOF_THICKNESS + PARAPET;
-                // Every storey of the tier carries its corners' lines, so the
-                // tier carries one line a corner from its base to this roof.
-                let from = tier_base - middle;
-                if lines {
-                    // Lit, its sides glow too, so it is the storeys' prism.
-                    gather.lines.extend(
-                        plan.on_corners(CORNER_LINE, from, base - from)
-                            .map(|line| at(line, Pose::at([corner[0], 0.0, corner[1]]))),
-                    );
-                } else {
-                    // Unlit, only its face reads.
-                    for [a, b] in corner_line_faces(plan, corner) {
-                        gather.dark_lines.push(upright(a, b, [from, base], centre));
-                    }
-                }
-                gather.shell.push(
-                    Geometry::extrude(plan.outline(INSET), parapet - (tier_base - middle))
-                        .placed(Pose::at([corner[0], tier_base - middle, corner[1]])),
-                );
-                let outline: Vec<[f64; 2]> = plan
-                    .outline(-0.03)
-                    .into_iter()
-                    .map(|[x, z]| [x + corner[0], z + corner[1]])
-                    .collect();
-                for i in 0..outline.len() {
-                    gather.lit.push(upright(
-                        outline[i],
-                        outline[(i + 1) % outline.len()],
-                        [parapet - 0.18, parapet - 0.08],
-                        centre,
-                    ));
-                }
-                tier_base = levels
-                    .get(index + 1)
-                    .map_or(level.y + level.height, |next| next.y);
-                continue;
+        if level.kind == Kind::Roof {
+            // The tier's corners from its foot to the top of this roof's
+            // parapet, the parapet over its runs, the terrace, the lit band
+            // under the coping and the lit lines down the corners.
+            let slab = base + ROOF_THICKNESS;
+            let parapet = slab + PARAPET;
+            let outline: Vec<[f64; 2]> = plan
+                .outline(INSET)
+                .into_iter()
+                .map(|[x, z]| [x + corner[0], z + corner[1]])
+                .collect();
+            let sides = walls(&outline, [tier_base, parapet]);
+            let parapets = walls(&outline, [base, parapet]);
+            // Edges 0, 2, 4 and 6 are the corners; the odd ones the runs.
+            gather.solid(
+                look,
+                sides
+                    .iter()
+                    .step_by(2)
+                    .copied()
+                    .chain(parapets.iter().skip(1).step_by(2).copied())
+                    .chain(lid(&outline, slab)),
+            );
+            gather.far.crown.extend(lit_band(
+                plan,
+                -0.03,
+                corner,
+                [parapet - 0.18, parapet - 0.08],
+            ));
+            if building.lines {
+                gather
+                    .far
+                    .crown
+                    .extend(corner_lines(plan, corner, [tier_base, base]));
             }
-            Kind::Lobby | Kind::Storey | Kind::Sky => {}
+            tier_base = base + level.height;
+            continue;
         }
-        // Two panes side by side in one opening that wear the same glazing
-        // meet at a mullion the far level does not draw, so they are one
-        // facet.
-        let mut runs: Vec<(PaneRect, &str)> = Vec::new();
-        for pane in pane_rects(plan, level.height, level.kind == Kind::Lobby) {
-            let slot = glazing_slot(level.panes[pane.class]);
-            match runs.last_mut() {
-                Some((last, last_slot))
-                    if *last_slot == slot
-                        && last.side == pane.side
-                        && (0..2).all(|i| (last.y[i] - pane.y[i]).abs() < 1e-9)
-                        && (last.x[1] - pane.x[0]).abs() < 1e-9 =>
-                {
-                    last.x[1] = pane.x[1];
-                }
-                _ => runs.push((pane, slot)),
+        let row = building.tower.row + i32::try_from(storey).unwrap_or(0);
+        storey += 1;
+        match (level.kind, segments.last_mut()) {
+            (Kind::Storey, Some(last))
+                if !last.lobby
+                    && std::ptr::eq(last.plan, plan)
+                    && (last.scale - 1.0).abs() < 1e-12
+                    && (last.y[1] - base).abs() < 1e-9 =>
+            {
+                last.y[1] = base + level.height;
             }
-        }
-        for (pane, slot) in runs {
-            let a = on_run(plan, pane.side, pane.x[0], -PROUD, corner);
-            let b = on_run(plan, pane.side, pane.x[1], -PROUD, corner);
-            let facet = upright(a, b, [base + pane.y[0], base + pane.y[1]], centre);
-            gather.pane(slot, facet, origin, pane.side % 2 == 1);
+            _ => segments.push(Segment {
+                plan,
+                y: [base, base + level.height],
+                row,
+                scale: STOREY / level.height,
+                lobby: level.kind == Kind::Lobby,
+            }),
         }
         if level.kind == Kind::Sky {
             // The transfer beam and its lit line.
-            gather.concrete.push(at(
-                plan.ring(-0.5, 0.0, base + level.height - 1.35, 1.25),
-                Pose::at([corner[0], 0.0, corner[1]]),
-            ));
-            gather.lines.push(at(
-                plan.ring(-0.52, -0.49, base + level.height - 0.7, 0.18),
-                Pose::at([corner[0], 0.0, corner[1]]),
-            ));
+            let beam = base + level.height;
+            gather.solid(look, round(plan, -0.5, corner, [beam - 1.35, beam - 0.1]));
+            gather
+                .far
+                .crown
+                .extend(lit_band(plan, -0.52, corner, [beam - 0.7, beam - 0.52]));
         }
         if level.kind == Kind::Lobby {
             let front = Shopfront::of(plan, level.height);
@@ -322,23 +685,24 @@ pub(super) fn part(
                     on_run(plan, 0, x0, z, corner),
                     on_run(plan, 0, x1, z, corner),
                     [base + y0, base + y1],
-                    centre,
                 )
             };
+            // The front behind it all, then the shop glass, the fascia, the
+            // dark glass over it, the neon under the fascia, the portal round
+            // the door, the doorway and the canopy.
+            let s = plan.run_start(INSET);
+            gather.solid(
+                look,
+                [on_front(s, plan.width - s, 0.0, level.height, INSET)],
+            );
+            // The portal, the fascia and the dark glass over the shop are the
+            // backing's colour this far off; the shop glass, its neon and the
+            // canopy's top and nose are not.
             for (from, to) in front.spans {
                 gather
                     .shop
                     .push(on_front(from, to, 0.0, front.transom, -PROUD));
-                gather
-                    .metal
-                    .push(on_front(from, to, front.transom, front.fascia, -PROUD));
-                gather.pane(
-                    glazing_slot(PANE_DARK),
-                    on_front(from, to, front.fascia, front.beam, -PROUD),
-                    origin,
-                    false,
-                );
-                gather.neon.push(on_front(
+                gather.far.crown.push(on_front(
                     from + 0.15,
                     to - 0.15,
                     front.transom - 0.05,
@@ -346,49 +710,141 @@ pub(super) fn part(
                     -0.26,
                 ));
             }
-            // The portal round the door, the dark doorway, and the canopy.
-            let (left, right) = (front.left - front.jamb, front.right + front.jamb);
-            let face = -front.proud - PROUD;
-            gather.metal.extend([
-                on_front(left, front.left, 0.0, front.beam, face),
-                on_front(front.right, right, 0.0, front.beam, face),
-                on_front(front.left, front.right, front.door, front.beam, face),
-            ]);
-            gather
-                .dark
-                .push(on_front(front.left, front.right, 0.0, front.door, face));
-            gather.metal_solids.push(
-                Geometry::cuboid([right - left + 2.0, 0.25, front.reach + 0.3]).placed(Pose::at([
-                    corner[0] + left - 1.0,
-                    base + front.door + 0.6,
-                    corner[1] - front.proud - front.reach - 0.2,
-                ])),
+            let (left, right) = (
+                front.left - front.jamb - 1.0,
+                front.right + front.jamb + 1.0,
             );
+            let nose = -front.proud - front.reach - 0.2;
+            let y = base + front.door + 0.6;
+            let canopy = [
+                upright(
+                    on_run(plan, 0, left, nose, corner),
+                    on_run(plan, 0, right, nose, corner),
+                    [y, y + 0.25],
+                ),
+                facing(
+                    [left, right, right, left]
+                        .into_iter()
+                        .zip([nose, nose, -front.proud, -front.proud])
+                        .map(|(x, z)| {
+                            let [x, z] = on_run(plan, 0, x, z, corner);
+                            [x, y + 0.25, z]
+                        })
+                        .collect::<Vec<_>>()
+                        .try_into()
+                        .expect("four corners"),
+                    DVec3::Y,
+                ),
+            ];
+            gather.solid(look, canopy);
         }
     }
-    let lines_slot = if lines { "crown" } else { "dark" };
-    let mut part = Part::builder(id)
-        .element(
-            Element::new("shell", fuse(gather.shell), "clad")
-                .uv(UvMode::Box)
-                .occlusion(SHELL_SHADE)
-                .far(),
-        )
-        .element(Element::new("lit", Geometry::facets(gather.lit), "crown").far())
-        .collated();
-    if !gather.lines.is_empty() {
-        part = part.element(Element::new("lines", fuse(gather.lines), lines_slot).far());
+    // Each run of storeys on each side wears its family's facade, laid so
+    // its rows are the storeys' rows of the lit pattern.
+    for segment in &segments {
+        let plan = segment.plan;
+        let look = far::look(plan);
+        let corner = [-plan.width / 2.0, -plan.depth / 2.0];
+        let s = plan.run_start(INSET);
+        for side in 0..4_usize {
+            if segment.lobby && side == 0 {
+                continue;
+            }
+            let length = if side.is_multiple_of(2) {
+                plan.width
+            } else {
+                plan.depth
+            };
+            let quad = upright(
+                on_run(plan, side, s, INSET, corner),
+                on_run(plan, side, length - s, INSET, corner),
+                segment.y,
+            );
+            let uv = run_uv(plan, side, corner, segment.y[0], segment.row, segment.scale);
+            gather.facade.push((look.slot, uv, vec![quad]));
+        }
     }
-    // The lobby's steel trim and canopy wear `dark` with the doorway: both
-    // read black this far out, and one slot is one piece fewer.
-    for (name, slot, facets) in [
-        ("dark-lines", "dark", gather.dark_lines),
-        ("neon", "crown", gather.neon),
-        ("trim", "dark", gather.metal),
-        ("doorway", "dark", gather.dark),
+    // The crown on the last roof and the topper on the crown's deck.
+    let top_plan = levels.last().map(|level| level.plan);
+    if let (Some(kind), Some(plan)) = (building.crown, top_plan) {
+        gather.far.extend(far_crown(plan, kind).moved([
+            -plan.width / 2.0,
+            top - middle,
+            -plan.depth / 2.0,
+        ]));
+    }
+    if let Some((topper, [x, y, z])) = building.topper {
+        gather
+            .far
+            .extend(far_topper(topper).moved([x, y - middle, z]));
+    }
+    for service in &building.services {
+        let shapes = match *service {
+            Service::Access(x) => FarShapes {
+                solid: block([x - 1.2, 0.0, -1.1], [x + 1.2, 2.5, 1.1]),
+                ..FarShapes::default()
+            },
+            Service::Plant(x) => FarShapes {
+                solid: roof_plant(x),
+                ..FarShapes::default()
+            },
+        };
+        gather.far.extend(shapes.moved([0.0, top - middle, 0.0]));
+    }
+    let steel = std::mem::take(&mut gather.far.steel);
+    if let Some(plan) = top_plan {
+        let solid = std::mem::take(&mut gather.far.solid);
+        gather.solid(far::look(plan), solid);
+    }
+
+    let mut part = Part::builder(id).collated();
+    for (index, (slot, uv, quads)) in gather.facade.into_iter().enumerate() {
+        part = part.element(
+            Element::new(format!("f{index}"), Geometry::facets(quads), slot)
+                .uv_transform(uv)
+                .occlusion(FACE_SHADE)
+                .far(),
+        );
+    }
+    // Read at one point: the faces' own planar UVs shrunk to nothing, near
+    // the UVs of the tower's facade, so the mesh's UVs quantise over a
+    // tower's height and not the city's. The steel swatch is in the first row
+    // of a repeat.
+    let near = |[u, v]: [f64; 2], rows: i32| {
+        UvTransform::IDENTITY
+            .scaled([1e-4, 1e-4])
+            .shifted([u, f64::from(rows) * STOREY + v])
+    };
+    let repeat = i32::try_from(far::LIGHTS.cells[1]).unwrap_or(1);
+    let first = building.tower.row.div_euclid(repeat) * repeat;
+    let steel_look = top_plan.map(far::look);
+    for (look, quads) in gather.solid {
+        part = part.element(
+            Element::new(
+                format!("s-{}", look.slot),
+                Geometry::facets(quads),
+                look.slot,
+            )
+            .uv_transform(near(look.wall_point(), first))
+            .occlusion(FACE_SHADE)
+            .far(),
+        );
+    }
+    if let (Some(look), false) = (steel_look, steel.is_empty()) {
+        part = part.element(
+            Element::new("steel", Geometry::facets(steel), look.slot)
+                .uv_transform(near(look.steel_point(), first))
+                .occlusion(FACE_SHADE)
+                .far(),
+        );
+    }
+    for (name, slot, quads) in [
+        ("lit", "crown", gather.far.crown),
+        ("lamps", "light", gather.far.light),
+        ("screen", "holo", gather.far.holo),
     ] {
-        if !facets.is_empty() {
-            part = part.element(Element::new(name, Geometry::facets(facets), slot).far());
+        if !quads.is_empty() {
+            part = part.element(Element::new(name, Geometry::facets(quads), slot).far());
         }
     }
     if !gather.shop.is_empty() {
@@ -398,45 +854,11 @@ pub(super) fn part(
                 .far(),
         );
     }
-    if !gather.concrete.is_empty() {
-        part = part.element(
-            Element::new("beams", fuse(gather.concrete), "concrete")
-                .uv(UvMode::Box)
-                .far(),
-        );
-    }
-    if !gather.metal_solids.is_empty() {
-        part = part.element(
-            Element::new("canopy", fuse(gather.metal_solids), "dark")
-                .uv(UvMode::Box)
-                .far(),
-        );
-    }
-    for (index, ((slot, _), facets, offset)) in gather.panes.into_iter().enumerate() {
-        part = part.element(
-            Element::new(format!("panes-{index}"), Geometry::facets(facets), slot)
-                .uv_offset(offset)
-                .occlusion(PANE_SHADE)
-                .far(),
-        );
-    }
     Ok((part.build()?, middle))
 }
 
-/// The glazing a pane wears where nothing lights it.
-pub(super) const PANE_DARK: &str = "showcase:window-dark";
-
-/// The solids of one element fused into one, or the one.
-fn fuse(mut solids: Vec<Geometry>) -> Geometry {
-    if solids.len() == 1 {
-        solids.remove(0)
-    } else {
-        Geometry::union_all(solids)
-    }
-}
-
 /// The stand-in's placement: at the middle of the building whose base is
-/// `base`, `middle` above it, replacing `replaces`. Its shell is the
+/// `base`, `middle` above it, replacing `replaces`. Its faces are the
 /// building's mass, so it casts the building's shadow in their place.
 pub(super) fn instance(
     id: &str,
@@ -473,112 +895,36 @@ mod tests {
         }
     }
 
-    /// The panes a stand-in reads off a plan are the panes the storey sets:
-    /// as many in each slot, each with the same box once placed.
     #[test]
-    fn the_stand_in_reads_every_pane_the_storey_sets() {
-        use super::super::storey::{
-            BANDED, CAGE, PANES, SKY_HEIGHT, SPIRE, TENEMENT, TOWER, rect_storey,
-        };
-        use super::super::{LOBBY, STOREY};
-        // Every storey the kit builds: a floor of every plan, a lobby of each
-        // foot, and the landmark's sky floors.
-        let floors = TOWER
-            .iter()
-            .chain(&BANDED)
-            .chain(&CAGE)
-            .chain(&SPIRE)
-            .chain([&TENEMENT]);
-        let cases: Vec<(&Plan, f64, bool)> = floors
-            .map(|plan| (plan, STOREY, false))
-            .chain([&TOWER[0], &BANDED[0], &CAGE[0], &TENEMENT].map(|plan| (plan, LOBBY, true)))
-            .chain(SPIRE[..2].iter().map(|plan| (plan, SKY_HEIGHT, false)))
-            .collect();
-        for (plan, height, lobby) in cases {
-            {
-                let part =
-                    rect_storey("test:storey", plan, height, lobby).expect("the kit builds it");
-                let rects = pane_rects(plan, height, lobby);
-                for (class, slot) in PANES.iter().enumerate() {
-                    // Each pane as its box's middle on the plan, its width
-                    // along X and Z, and its sill and head.
-                    let panes: Vec<([f64; 2], [f64; 2], [f64; 2])> = part
-                        .elements
-                        .iter()
-                        .filter(|e| e.material_slot == *slot)
-                        .flat_map(|e| match &e.geometry.shape {
-                            ashlar::Shape::Union { solids } => solids.clone(),
-                            _ => vec![e.geometry.clone()],
-                        })
-                        .map(|pane| {
-                            let [low, high] = pane.bounds().expect("a pane is a box");
-                            let mid = (low + high) / 2.0;
-                            (
-                                [mid.x, mid.z],
-                                [high.x - low.x, high.z - low.z],
-                                [low.y, high.y],
-                            )
-                        })
-                        .collect();
-                    let read: Vec<&PaneRect> = rects.iter().filter(|r| r.class == class).collect();
-                    assert_eq!(panes.len(), read.len(), "{} {slot}", plan.name);
-                    for rect in read {
-                        let a = on_run(plan, rect.side, rect.x[0], 0.0, [0.0, 0.0]);
-                        let b = on_run(plan, rect.side, rect.x[1], 0.0, [0.0, 0.0]);
-                        let mid = [f64::midpoint(a[0], b[0]), f64::midpoint(a[1], b[1])];
-                        let width = rect.x[1] - rect.x[0];
-                        // The pane stands in the reveal, under a metre behind
-                        // the face the rect is read on.
-                        let found = panes.iter().any(|(at, size, y)| {
-                            let along = if rect.side % 2 == 0 { size[0] } else { size[1] };
-                            (at[0] - mid[0]).hypot(at[1] - mid[1]) < 1.0
-                                && (along - width).abs() < 1e-6
-                                && (y[0] - rect.y[0]).abs() < 1e-9
-                                && (y[1] - rect.y[1]).abs() < 1e-9
-                        });
-                        assert!(found, "{} {slot}: no pane for {rect:?}", plan.name);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Panes share an element by their texture offset modulo one storey,
-    /// which holds only while every glazing repeats once a storey each way.
-    #[test]
-    fn every_glazing_repeats_once_a_storey() {
-        let library = crate::library::dark_city_materials();
-        for key in [
-            PANE_DARK,
-            "showcase:window-dim",
-            "showcase:window-warm",
-            "showcase:window-cold",
-        ] {
-            let glazing = &library.materials[key];
-            let repeat = glazing
-                .tile_metres
-                .map(|t| f64::from(t) * f64::from(glazing.tile_scale.unwrap_or(1.0)));
-            for metres in repeat {
-                let per_storey = STOREY / metres;
-                assert!(
-                    (per_storey - per_storey.round()).abs() < 1e-4 && per_storey.round() >= 1.0,
-                    "{key} repeats every {repeat:?} m, not a whole number of times a {STOREY} m storey"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn an_upright_facet_faces_away_from_the_middle() {
-        for (a, b) in [([1.0, -2.0], [-1.0, -2.0]), ([-1.0, -2.0], [1.0, -2.0])] {
-            let quad = upright(a, b, [0.0, 3.0], [0.0, 0.0]);
+    fn faces_face_out_and_lids_up() {
+        let ring = [[1.0, -1.0], [1.0, 1.0], [-1.0, 1.0], [-1.0, -1.0]];
+        for quad in walls(&ring, [0.0, 2.0]).into_iter().chain(lid(&ring, 2.0)) {
             Geometry::facets([quad]).check().expect("a valid facet");
-            let c = quad.map(ashlar::glam::DVec3::from_array);
+            let c = quad.map(DVec3::from_array);
             let normal = (c[2] - c[0]).cross(c[3] - c[1]);
-            assert!(
-                normal.z < 0.0,
-                "a facet on the -Z side looks along -Z: {normal}"
-            );
+            let middle = (c[0] + c[2]) / 2.0;
+            let out = DVec3::new(middle.x, if middle.y > 1.9 { 1.0 } else { 0.0 }, middle.z);
+            assert!(normal.dot(out) > 0.0, "{quad:?}");
+        }
+        for topper in [
+            Topper::Spire,
+            Topper::Mast,
+            Topper::Helipad,
+            Topper::Plant,
+            Topper::Dish,
+            Topper::Antennas,
+            Topper::Billboard,
+            Topper::Tank,
+        ] {
+            let far = far_topper(topper);
+            for quads in [far.solid, far.steel, far.light, far.holo] {
+                if quads.is_empty() {
+                    continue;
+                }
+                Geometry::facets(quads)
+                    .check()
+                    .expect("a topper's faces are valid");
+            }
         }
     }
 }

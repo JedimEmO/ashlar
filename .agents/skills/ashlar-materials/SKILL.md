@@ -208,6 +208,22 @@ Each of these is stated in full, with the check that enforces it, in
     `water: Some(WaterProfile { .. })` (an alpha-blended tint over the bed) and
     `terrain_splat: Some(TerrainSplat { .. })` (four height-blended layers,
     triplanar on the rock layer only, drawn as `TerrainSplatMaterial`).
+  - `window_lights: Some(WindowLights { .. })` lights a facade window by
+    window in the shader: the window is the UV cell a fragment falls in
+    (`cells` a repeat, counted from the UV origin, not wrapped), and its
+    row and class (`column % classes`) pick one of four `glazings` by an
+    integer hash, which multiplies the surface's emissive. A building's own
+    pattern is where its UVs start, and `WindowLights::glazing(row, column)`
+    is the same hash on the CPU, so a game lights the nearer levels' panes
+    by it and the far level agrees to the bit (`ashlar-bevy`'s draw test
+    holds the shader to it). `depth`, `fins` and `blade` make a flat face
+    hide the strip of each window a modelled reveal, fin or blade would at
+    the angle it is seen from. Without the surface extension every window
+    glows. `library:far-facade` is the facade drawn for it; its repeat is
+    four `bay` by four `storey`, so a definition that changes either sets
+    `tile_metres` to match. The dark city's stand-ins wear it, each family's
+    `emissive` measured so a lit far window gives its pane's light
+    (`examples/showcase/src/city/far.rs`).
   - Leaves are marked by `diffuse_transmission` above zero, and nothing else.
     Bevy reflects `albedo * (1 - diffuse_transmission)` and transmits the
     rest, so a leaf's `base_color` is reflectance plus transmittance, read

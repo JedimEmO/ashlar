@@ -12,6 +12,68 @@ been released yet, so this section is the whole story so far.
 
 ### Changed
 
+- **A far facade material for the city's stand-ins** (2026-11-14). Breaking
+  changes first, each with what replaces it.
+  - `MaterialDefinition` has a field `window_lights`; a struct literal
+    without `..MaterialDefinition::default()` needs it (`None` keeps the old
+    meaning). `AntiTilingUniform` has rows `window_grid`, `window_cuts` and
+    `window_glazing`, so a game that writes the uniform itself gives them
+    their defaults.
+  - The showcase's palette has no `window-dark`, `window-dim`,
+    `window-warm` and `window-cold` slots; its stand-ins wear `far-frame`,
+    `far-frame-blade`, `far-band-0` to `far-band-2`, `far-cage`,
+    `far-cage-blade` and `far-tenement`.
+  - `stdlib::FAR_FACADE_STEEL` is new and public: where the far facade keeps
+    its steel swatch.
+- Added:
+  - `WindowLights`: a facade's lit pattern, window by window, decided in
+    `ashlar-bevy`'s surface shader. A window is the UV cell a fragment
+    falls in; its row and class pick one of four glazings by an integer
+    hash, whose colour multiplies the surface's emissive.
+    `WindowLights::glazing` and `dark_row` run the same hash on the CPU, so
+    a game can light its near levels slot by slot and its far level agrees
+    to the bit; a GPU draw test holds the shader to it, a dark row and
+    negative cells included. `depth`, `fins` and `blade` say how deep the
+    glass stands and what stands beside it, and seen at an angle the shader
+    hides the strip of each window a modelled reveal, fin or blade would,
+    light and reflection both, by reading the emissive map a second time
+    where the line of sight meets the glass. The pattern needs no texture
+    and no binding, so it is the same in the raw, BC and ASTC copies of the
+    maps and in WebGL2. Without the surface extension every window glows.
+  - `library:far-facade`: a tower's facade as it reads from a few hundred
+    metres, four bays by four storeys a repeat, its openings, piers, fins,
+    spandrels, slab edges, frames and reveals drawn as relief, and the
+    office window's glass in quarter-bay cells with their blinds. Its room
+    light is the same in every window, the definition's `emissive` setting
+    its level. A two-texel steel swatch sits low in its first window, for a
+    far level to read rooftop steel at.
+- Behaviour that changes output for the same input:
+  - Each city building's stand-in is a shell of flat faces wearing the far
+    facade of its family of storeys, with its crown, topper and roof
+    services folded in, where it was a shell, a facet a pane and eight
+    materials. The stand-in is three to six pieces at level 2, five or
+    fewer for 232 of the 235 buildings of the two metropolises, where it
+    was eleven to seventeen with its crown and topper. Counting every
+    placement under a building's prefix that level 2 draws (facade signs,
+    fire-escape stacks, holo pillars), a building is three to thirteen,
+    median six. The metropolis cooks to 4,903,320 bytes (5,486,343 before,
+    4,774,065 before stand-ins), and `metropolis-large` to 10,614,297
+    (12,930,362, and 9,607,591).
+  - A far window emits the light of the pane it stands for, measured on the
+    bakes per family; a frame tower's and a cage's upper tiers have a far
+    facade of their own, with the blade down each bay.
+  - A topper's steel reads the far facade's steel swatch, so a mast, a
+    spire, a helipad or a dish stays light at the hand-over.
+  - The city gives each building its own rows of the lit pattern, in the
+    order it raises them, so no two light the same offices, and a building
+    starts on a row that is lit, so no lobby is dark. A tower's storeys
+    light their panes by that pattern (`far::LIGHTS` in the showcase), so
+    the lit offices differ from before for the same seed.
+  - The stand-ins no longer replace their storeys' ceilings, which no
+    level past the nearest draws.
+  - The eight far facade bakes add 298 KB to the web demo's BC maps, 338 KB
+    to the raw copy and 311 KB to the ASTC copy.
+
 - **An ASTC copy of the maps for phones** (2026-11-14). Breaking changes
   first, each with what replaces it.
   - `AntiTilingUniform::flags.w` is written when the bind group is made: one

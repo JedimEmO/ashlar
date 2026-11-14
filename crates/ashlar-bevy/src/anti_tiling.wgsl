@@ -151,6 +151,17 @@ struct AshlarAntiTiling {
     // the bind group is made; GLSL ES 3.00 cannot ask a texture for its level
     // count. w: unused.
     flags: vec4<f32>,
+    // A window-by-window lit pattern (`WindowLights`). x, y: windows a
+    // texture repeat holds across and up (zero: off); z: classes; w: seed.
+    window_grid: vec4<f32>,
+    // The pattern's thresholds, whole numbers up to 2^24: the dark rows' share,
+    // then the running weights after glazings 0, 1 and 2.
+    window_cuts: vec4<f32>,
+    // Each glazing's colour in xyz. w, in order: how deep the glass stands
+    // behind the face, how far a fin stands out of it, how far a fin stands
+    // from the opening beside it, and how far a blade down a window's middle
+    // stands out, in metres (`WindowLights::depth`, `fins`, `blade`).
+    window_glazing: array<vec4<f32>, 4>,
 };
 
 // `flags.x`, bit 0: the surface is a thin leaf, one that passes diffuse light
@@ -852,6 +863,101 @@ fn ashlar_rain_ripples(xz: vec2<f32>, t: f32, intensity: f32) -> vec2<f32> {
 
     return (s0 * 0.45 + s1 * 0.34 + s2 * 0.25) * intensity;
 }
+
+// `WindowLights`' hash, integer for integer: Wellons' `lowbias32`, and a
+// draw in [0, 2^24) of a row, a class, a seed and a stream. A change here is a
+// change to `window_mix` and `window_draw` in ashlar-surface, whose test pins
+// three draws.
+fn ashlar_window_mix(x: u32) -> u32 {
+    var h = x;
+    h = h ^ (h >> 16u);
+    h = h * 0x7feb352du;
+    h = h ^ (h >> 15u);
+    h = h * 0x846ca68bu;
+    h = h ^ (h >> 16u);
+    return h;
+}
+
+fn ashlar_window_draw(row: i32, kind: u32, seed: u32, stream: u32) -> u32 {
+    let salt = ashlar_window_mix(seed ^ (stream * 0x9e3779b9u));
+    return ashlar_window_mix(bitcast<u32>(row) ^ ashlar_window_mix(kind ^ salt)) >> 8u;
+}
+
+// The glazing, 0 to 3, of the window in row `cell.y` and column `cell.x`,
+// both whole numbers. The class is taken in floats, exact below 2^24, because
+// GLSL ES leaves an integer `%` of a negative number undefined.
+fn ashlar_window_glazing(cell: vec2<f32>) -> u32 {
+    let grid = ashlar_anti_tiling.window_grid;
+    let cuts = vec4<u32>(ashlar_anti_tiling.window_cuts);
+    let seed = u32(grid.w);
+    let row = i32(cell.y);
+    if ashlar_window_draw(row, 0u, seed, 1u) < cuts.x {
+        return 0u;
+    }
+    let classes = max(grid.z, 1.0);
+    let kind = u32(cell.x - classes * floor(cell.x / classes));
+    let draw = ashlar_window_draw(row, kind, seed, 2u);
+    return select(0u, 1u, draw >= cuts.y) + select(0u, 1u, draw >= cuts.z)
+        + select(0u, 1u, draw >= cuts.w);
+}
+
+// How much of a window's glass the fragment at `world` (UV `uv`) shows: one
+// head on, falling to none where the jamb of a reveal `window_glazing[0].w`
+// deep, a fin or a blade stands between it and the eye. The glass lies that deep
+// behind the face, so the line of sight meets it displaced from the fragment
+// across the face; the emissive map says where the glass is, and is read
+// again there. One on wall, where there is no glass to hide.
+#ifdef VERTEX_UVS_A
+fn ashlar_window_seen(world: vec3<f32>, uv: vec2<f32>, pbr_input: pbr_types::PbrInput) -> f32 {
+    let depth = ashlar_anti_tiling.window_glazing[0].w;
+    let fin = vec2<f32>(ashlar_anti_tiling.window_glazing[1].w, ashlar_anti_tiling.window_glazing[2].w);
+    let blade = ashlar_anti_tiling.window_glazing[3].w;
+    let here = pbr_input.material.emissive.rgb;
+    let lit_here = max(here.r, max(here.g, here.b));
+    let constant = pbr_bindings::material.emissive.rgb;
+    // The face's metres a unit of U and of V, from the screen-space
+    // derivatives of the position and the UV.
+    let dpx = dpdx(world);
+    let dpy = dpdy(world);
+    let dux = dpdx(uv);
+    let duy = dpdy(uv);
+    if depth <= 0.0 || lit_here <= 1e-5 {
+        return 1.0;
+    }
+    let det = dux.x * duy.y - duy.x * dux.y;
+    if abs(det) < 1e-20 {
+        return 1.0;
+    }
+    let along_u = (dpx * duy.y - dpy * dux.y) / det;
+    let along_v = (dpy * dux.x - dpx * duy.x) / det;
+    let metres = vec2<f32>(length(along_u), length(along_v));
+    let n = normalize(pbr_input.world_normal);
+    let facing = max(dot(pbr_input.V, n), 0.05);
+    // Tangents of the view angle across the face and up it.
+    let slope = vec2<f32>(
+        dot(pbr_input.V, along_u / max(metres.x, 1e-6)),
+        dot(pbr_input.V, along_v / max(metres.y, 1e-6)),
+    ) / facing;
+    // A blade hides a strip as deep as itself and the reveal; a fin `fin.x`
+    // out, `fin.y` from the opening, hides more than either once the view is
+    // steep enough along the face.
+    let across = select(
+        depth + blade,
+        max(depth + blade, depth + fin.x - fin.y / max(abs(slope.x), 1e-4)),
+        fin.x > 0.0,
+    );
+    let shift = -slope * vec2<f32>(across, depth) / max(metres, vec2<f32>(1e-6));
+    let there = constant * textureSampleGrad(
+        pbr_bindings::emissive_texture,
+        pbr_bindings::emissive_sampler,
+        uv + shift,
+        dux,
+        duy,
+    ).rgb;
+    let lit_there = max(there.r, max(there.g, there.b));
+    return clamp(lit_there / lit_here, 0.0, 1.0);
+}
+#endif
 
 struct AshlarTagInfo {
     base_y: f32,
@@ -1969,6 +2075,25 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             smart_rough = mix(smart_rough, 0.26, damp_mask * 0.55 * dielectric);
         }
     }
+
+#ifdef VERTEX_UVS_A
+    // A window's emissive takes its glazing's colour, or none, by the cell
+    // its UV falls in; see `WindowLights`.
+    if ashlar_anti_tiling.window_grid.x > 0.0 {
+        let window_uv = (pbr_input.material.uv_transform * vec3<f32>(in.uv, 1.0)).xy;
+        let cell = floor(window_uv * ashlar_anti_tiling.window_grid.xy);
+        let glazing = ashlar_window_glazing(cell);
+        let seen = ashlar_window_seen(in.world_position.xyz, window_uv, pbr_input);
+        pbr_input.material.emissive = vec4<f32>(
+            pbr_input.material.emissive.rgb * ashlar_anti_tiling.window_glazing[glazing].xyz * seen,
+            pbr_input.material.emissive.a,
+        );
+        // Glass the reveal hides is the jamb's side: matte, not a mirror.
+        pbr_input.material.metallic *= seen;
+        pbr_input.material.perceptual_roughness =
+            mix(0.9, pbr_input.material.perceptual_roughness, seen);
+    }
+#endif
 
     if ashlar_anti_tiling.interior_room.z > 0.0 {
         let im = ashlar_interior_mapping(

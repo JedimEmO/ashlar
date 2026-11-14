@@ -1208,6 +1208,9 @@ pub fn dark_city_materials() -> MaterialLibrary {
         window.uv_offset = [shift, 0.0];
         materials.insert(key.into(), window);
     }
+    // A tower's far facade, one bake per family of storeys, lit window by
+    // window in the pattern its storeys light.
+    materials.extend(crate::city::far_materials(&defaults));
     // A lobby's shop, lit warm; the colours are in the bake.
     let mut shop = defaults.materials["library:shopfront"].clone();
     shop.emissive = [1.0, 0.9, 0.78];

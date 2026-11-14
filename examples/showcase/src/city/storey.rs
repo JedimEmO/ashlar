@@ -91,6 +91,64 @@ impl Style {
     }
 }
 
+/// A tier's facade as the far facade material draws it: the parameters of
+/// `library:far-facade` that the tier's own [`Facade`] sets and the level
+/// before the far one keeps. Its mullions, transoms and steel sills are
+/// thinner than that level draws, so they are not here. Metres.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FarFacade {
+    pub sill: f64,
+    pub head: f64,
+    pub pier: f64,
+    /// Bays an opening spans: zero for a ribbon.
+    pub group: usize,
+    pub glass: f64,
+    /// The slab edge's height and how far it stands out.
+    pub band: [f64; 2],
+    pub spandrel: f64,
+    pub fin: f64,
+    pub blade: f64,
+}
+
+impl FarFacade {
+    /// What `style`'s tier `tier` draws.
+    pub(super) fn of(style: Style, tier: usize) -> Self {
+        let facade = Facade::of(style, tier);
+        Self {
+            sill: facade.sill,
+            head: facade.head,
+            pier: facade.pier,
+            group: facade.group,
+            glass: facade.glass,
+            band: facade.band,
+            spandrel: facade.spandrel,
+            fin: facade.fin,
+            blade: facade.blade,
+        }
+    }
+
+    /// Halfway between two tiers that group their bays alike: one look for
+    /// both, each measure within half their difference of either.
+    pub(super) fn between(self, other: Self) -> Self {
+        debug_assert_eq!(self.group, other.group);
+        let mid = f64::midpoint;
+        Self {
+            sill: mid(self.sill, other.sill),
+            head: mid(self.head, other.head),
+            pier: mid(self.pier, other.pier),
+            group: self.group,
+            glass: mid(self.glass, other.glass),
+            band: [
+                mid(self.band[0], other.band[0]),
+                mid(self.band[1], other.band[1]),
+            ],
+            spandrel: mid(self.spandrel, other.spandrel),
+            fin: mid(self.fin, other.fin),
+            blade: mid(self.blade, other.blade),
+        }
+    }
+}
+
 /// What stands under an opening.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Under {
@@ -358,7 +416,7 @@ impl Plan {
     /// This footprint `by` in from every edge, with the same chamfer: what a
     /// penthouse or a crown's step stands on. Its origin is `[by, 0, by]` in
     /// this one's frame.
-    fn inset(&self, by: f64) -> Self {
+    pub(super) fn inset(&self, by: f64) -> Self {
         Self {
             width: self.width - 2.0 * by,
             depth: self.depth - 2.0 * by,
@@ -368,7 +426,7 @@ impl Plan {
 
     /// Where a straight run starts along its edge, for a band `offset` in
     /// from the outer face.
-    fn run_start(&self, offset: f64) -> f64 {
+    pub(super) fn run_start(&self, offset: f64) -> f64 {
         self.chamfer + offset * (SQRT_2 - 1.0)
     }
 
@@ -486,7 +544,7 @@ impl Plan {
 
     /// The bay pitch of straight run `side` and where its bays' centres are,
     /// measured along the run from its start.
-    fn bays(&self, side: usize) -> (f64, Vec<f64>) {
+    pub(super) fn bays(&self, side: usize) -> (f64, Vec<f64>) {
         let s = self.run_start(0.0);
         let length = if side.is_multiple_of(2) {
             self.width - 2.0 * s
@@ -507,7 +565,7 @@ impl Plan {
     }
 
     /// The lines between run `side`'s bays, along the run from its start.
-    fn lines(&self, side: usize) -> Vec<f64> {
+    pub(super) fn lines(&self, side: usize) -> Vec<f64> {
         let (_, centres) = self.bays(side);
         centres
             .windows(2)
@@ -658,48 +716,6 @@ fn storey_look(plan: &Plan, height: f64, lobby: bool) -> Facade {
     } else {
         plan.facade()
     }
-}
-
-/// One pane of a storey, in the frame of the straight run it is set in (see
-/// [`Plan::side`]): X along the run, Y up from the storey's base, out of the
-/// wall along -Z.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct PaneRect {
-    /// Which run: front, right, back, left.
-    pub side: usize,
-    /// Which of [`PANES`] it wears.
-    pub class: usize,
-    /// From and to along the run.
-    pub x: [f64; 2],
-    /// Its sill and head.
-    pub y: [f64; 2],
-}
-
-/// Every pane [`rect_storey`] sets in a storey of `plan`, `height` tall, in
-/// the order it sets them: run by run, opening by opening, bay by bay.
-pub(super) fn pane_rects(plan: &Plan, height: f64, lobby: bool) -> Vec<PaneRect> {
-    let look = storey_look(plan, height, lobby);
-    let mut panes = Vec::new();
-    for side in 0..4 {
-        if lobby && side == 0 {
-            continue;
-        }
-        let (pitch, centres) = plan.bays(side);
-        for (x0, x1, bays) in look.openings(pitch, &centres) {
-            for bay in bays {
-                panes.push(PaneRect {
-                    side,
-                    class: (side * 2 + bay) % 3,
-                    x: [
-                        (centres[bay] - pitch / 2.0).max(x0),
-                        (centres[bay] + pitch / 2.0).min(x1),
-                    ],
-                    y: [look.sill, look.head],
-                });
-            }
-        }
-    }
-    panes
 }
 
 /// One storey of a tower: its style's facade for its tier, liners, slab,
@@ -3045,3 +3061,165 @@ pub(super) fn parts() -> Result<Vec<Part>, ValidationError> {
 /// The height of a roof slab, which is how far a crown or a topper stands
 /// above the last storey.
 pub(super) const ROOF_THICKNESS: f64 = ROOF;
+
+/// The crown of `kind` over `plan` as the far level draws it, in the crown
+/// part's frame: its masses as flat faces, its lit edges as lit faces, and
+/// nothing the far level would drop. What reads from a few hundred metres is
+/// the silhouette and the neon; the ribs, louvres and copings do not.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one arm a crown, each a handful of faces"
+)]
+pub(super) fn far_crown(plan: &Plan, kind: Crown) -> super::standin::FarShapes {
+    use super::standin::{FarShapes, band, frustum, lid, shifted, underside, walls};
+    let mut far = FarShapes::default();
+    let lit = |sub: &Plan, by: f64, at: f64, y: [f64; 2]| band(&shifted(&sub.outline(by), at), y);
+    // A band of faces round `outline` of `sub`, placed at `at`, from `y0` to `y1`.
+    let ring = |sub: &Plan, by: f64, at: f64, y: [f64; 2]| walls(&shifted(&sub.outline(by), at), y);
+    // The four faces of the front of a slab along each side's frame: from
+    // `x0` to `x1` along the run, `out` in front of the face, from `y0` to
+    // `y1`, leaning back `lean` over its height.
+    let fronts = |x: [f64; 2], out: f64, y: [f64; 2], lean: f64| -> Vec<super::standin::Quad> {
+        (0..4)
+            .map(|side| {
+                let frame = plan.side(side);
+                let corner = |x: f64, y: f64, z: f64| {
+                    frame.transform_point(glam::DVec3::new(x, y, z)).to_array()
+                };
+                let quad = [
+                    corner(x[0], y[0], -out),
+                    corner(x[1], y[0], -out),
+                    corner(x[1], y[1], -out + lean),
+                    corner(x[0], y[1], -out + lean),
+                ];
+                let outward = frame.rotation * glam::DVec3::NEG_Z;
+                super::standin::facing(quad, outward)
+            })
+            .collect()
+    };
+    let middle = |side: usize| if side.is_multiple_of(2) { plan.width } else { plan.depth } / 2.0;
+    if plan.name == SPIRE[2].name {
+        let h = HERO_CROWN_HEIGHT;
+        let low = plan.inset(1.15);
+        let high = plan.inset(1.15 + 4.0);
+        far.solid.extend(frustum(
+            &shifted(&low.outline(0.0), 1.15),
+            &shifted(&high.outline(0.0), 5.15),
+            [0.0, h],
+        ));
+        far.solid.extend(lid(&shifted(&high.outline(0.0), 5.15), h));
+        far.solid.extend(ring(plan, -0.6, 0.0, [0.35, 1.35]));
+        for side in 0..4 {
+            let m = middle(side);
+            far.solid
+                .push(fronts([m - 0.85, m + 0.85], -0.45, [0.03, h], 4.0)[side]);
+            far.crown
+                .push(fronts([m - 0.24, m + 0.24], -0.4, [1.5, h - 1.0], 4.0)[side]);
+        }
+        return far;
+    }
+    match kind {
+        Crown::Screen => {
+            // The near level drops the louvres and keeps the penthouse's wall,
+            // the band of light standing 36 cm out of it and the coping, whose
+            // overhang hides the band's top. Under the band the wall is the
+            // penthouse's; over it the wall and coping are one mass.
+            let sub = plan.inset(PENTHOUSE);
+            let (low, high) = (4.15, 4.27);
+            far.solid.extend(ring(&sub, 0.0, PENTHOUSE, [0.0, low]));
+            far.solid
+                .extend(ring(&sub, -0.37, PENTHOUSE, [high, SCREEN + 0.15]));
+            far.solid
+                .extend(lid(&shifted(&sub.outline(-0.37), PENTHOUSE), SCREEN + 0.15));
+            far.crown.extend(lit(&sub, -0.37, PENTHOUSE, [low, high]));
+            far.crown.extend(underside(
+                &shifted(&sub.outline(-0.37), PENTHOUSE),
+                &shifted(&sub.outline(0.0), PENTHOUSE),
+                low,
+            ));
+        }
+        Crown::Stepped => {
+            // The lower steps' tops are ledges round the step on them, and
+            // looking into one this far off finds the roof's top a step lower,
+            // as dark as a ledge: only the last step has a lid.
+            let last = steps(plan).len() - 1;
+            for (index, (inset, base, height)) in steps(plan).into_iter().enumerate() {
+                let sub = plan.inset(inset);
+                far.solid
+                    .extend(ring(&sub, 0.0, inset, [base, base + height]));
+                if index == last {
+                    far.solid
+                        .extend(lid(&shifted(&sub.outline(0.0), inset), base + height));
+                }
+                far.crown.extend(lit(
+                    &sub,
+                    -0.05,
+                    inset,
+                    [base + height - 0.3, base + height - 0.18],
+                ));
+            }
+        }
+        Crown::Blades if plan.style != Style::Cage => {
+            let inset = lantern_inset(plan);
+            let top = shifted(&plan.inset(inset).outline(0.0), inset);
+            far.solid.extend(frustum(
+                &shifted(&plan.inset(1.0).outline(0.0), 1.0),
+                &top,
+                [0.0, LANTERN],
+            ));
+            far.solid.extend(lid(&top, LANTERN));
+            for side in 0..4 {
+                let m = middle(side);
+                far.solid
+                    .push(fronts([m - 0.9, m + 0.9], -0.48, [0.03, LANTERN], inset - 1.0)[side]);
+                far.crown.push(
+                    fronts(
+                        [m - 0.055, m + 0.055],
+                        -0.44,
+                        [0.35, LANTERN - 0.35],
+                        inset - 1.0,
+                    )[side],
+                );
+            }
+            // The lantern's band of light stands 17 cm out under its coping:
+            // its front and, for a viewer below, its underside.
+            let top_plan = plan.inset(inset);
+            far.crown.extend(lit(
+                &top_plan,
+                -0.12,
+                inset,
+                [LANTERN - 0.25, LANTERN - 0.13],
+            ));
+            far.crown.extend(underside(
+                &shifted(&top_plan.outline(-0.12), inset),
+                &shifted(&top_plan.outline(0.05), inset),
+                LANTERN - 0.25,
+            ));
+        }
+        Crown::Blades => {
+            let attic = plan.inset(ATTIC_INSET);
+            let low = 6.5;
+            far.solid
+                .extend(ring(&attic, 0.0, ATTIC_INSET, [0.0, ATTIC]));
+            far.solid
+                .extend(lid(&shifted(&attic.outline(0.0), ATTIC_INSET), ATTIC));
+            far.solid
+                .extend(ring(plan, -0.3, 0.0, [ATTIC - 0.3, ATTIC]));
+            far.solid
+                .extend(ring(plan, -0.55, 0.0, [low - 0.1, low + 0.5]));
+            far.crown
+                .extend(lit(plan, -0.33, 0.0, [ATTIC - 0.24, ATTIC - 0.12]));
+            far.crown
+                .extend(lit(plan, -0.58, 0.0, [low - 0.4, low - 0.28]));
+            for side in 0..4 {
+                for x in plan.lines(side) {
+                    far.solid
+                        .push(fronts([x - 0.07, x + 0.07], 0.55, [0.0, low + 0.5], 0.0)[side]);
+                    far.crown
+                        .push(fronts([x - 0.03, x + 0.03], 0.58, [0.3, low - 1.6], 0.0)[side]);
+                }
+            }
+        }
+    }
+    far
+}

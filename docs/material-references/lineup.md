@@ -95,6 +95,7 @@ ambientCG reference; each was judged in its kit's scenes.
 | `library:window-band` | banded cladding with recessed window strips on the same grid | city |
 | `library:office-window` | office glazing with blinds; lit or dark from one bake | city |
 | `library:shopfront` | a lit shop behind glass; the definition's `emissive` is how bright | city |
+| `library:far-facade` | a tower's facade as it reads from a few hundred metres: openings, piers, fins, blades, spandrels and reveals drawn on a 4 by 4 bay grid, the office window's glass in quarter-bay cells, a steel swatch in one window, lit window by window by the definition's `WindowLights` | city |
 | `library:holo-sign` | a glowing advertising panel behind a glass cover | city |
 | `library:road` | a marked carriageway with ruts, cracks, a repair and a `wet` control | city |
 | `library:stained-concrete` | dark formed concrete streaked with soot and water | city |

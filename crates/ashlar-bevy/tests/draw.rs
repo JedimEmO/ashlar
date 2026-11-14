@@ -1333,6 +1333,115 @@ fn anti_tiled_slabs(what: &str, rig: Rig, masked: bool) {
     );
 }
 
+/// The shader lights the windows `WindowLights::glazing` says, cell for cell.
+///
+/// The right slab glows in four colours by a window pattern three cells by
+/// three over its face, and each cell's middle is held to the colour the
+/// hash on the CPU picks for its row and column: black, red, green or blue. A
+/// game lights its near levels by that function and its far level by the
+/// shader, so the two must agree to the bit, and a cell that disagrees is a
+/// window that changes as the hand-over passes. The face's UVs are offset so
+/// its cells are rows -3 to -1 and columns -1 to 1: a row that is dark end to
+/// end, negative rows and a negative column, which GLSL ES leaves an integer
+/// remainder undefined for.
+#[test]
+#[ignore = "needs a GPU: `just draw`"]
+fn the_shader_lights_the_windows_the_cpu_picks() {
+    let what = "window lights";
+    let lights = ashlar::WindowLights {
+        cells: [1, 1],
+        classes: 3,
+        glazings: [[0.0; 3], [4.0, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 4.0]],
+        weights: [0.25; 4],
+        dark_rows: 0.2,
+        // A seed whose nine cells, at the offset below, wear all four
+        // glazings and hold one dark row.
+        seed: 1,
+        depth: 0.0,
+        fins: [0.0, 0.0],
+        blade: 0.0,
+    };
+    let offset = [-1_i32, -3_i32];
+    let mut library = library();
+    library.materials.insert(
+        "test:brick".to_owned(),
+        MaterialDefinition {
+            base_color: [0.0; 3],
+            roughness: 1.0,
+            emissive: [1.0; 3],
+            tile_metres: [0.6, 0.6],
+            #[expect(clippy::cast_precision_loss, reason = "a small whole offset")]
+            uv_offset: offset.map(|cells| cells as f32),
+            window_lights: Some(lights),
+            ..MaterialDefinition::default()
+        },
+    );
+    let mut studio = Studio::open(Rig::plain());
+    studio
+        .app
+        .add_plugins(ashlar_bevy::anti_tiling::AntiTilingPlugin)
+        .insert_resource(Shell {
+            meshed: mesh_building(
+                &building(false).expect("the studio is a valid building"),
+                &ManifoldMesher::default(),
+            )
+            .expect("the studio meshes"),
+            library,
+        })
+        .add_systems(Startup, spawn);
+    let frame = studio.draw();
+    let errors = studio.pipeline_errors();
+    assert!(
+        errors.is_empty(),
+        "{what}: pipelines failed:\n{}",
+        errors.join("\n")
+    );
+    let (min, _) = face_of(RIGHT);
+    let mut checked = 0;
+    for row in 0..3_i32 {
+        for column in 0..3_i32 {
+            #[expect(clippy::cast_precision_loss, reason = "a cell index under three")]
+            let centre = [
+                min[0] + 0.3 + 0.6 * column as f32,
+                min[1] + 0.3 + 0.6 * row as f32,
+            ];
+            let patch = frame.patch(
+                &format!("cell {column}, {row}"),
+                [centre[0] - 0.1, centre[1] - 0.1],
+                [centre[0] + 0.1, centre[1] + 0.1],
+            );
+            let glazing = lights.glazing(row + offset[1], column + offset[0]);
+            println!("  glazing {glazing}: {patch}");
+            if glazing == 0 {
+                assert!(patch.peak() < 0.1, "{what}: a dark window glows: {patch}");
+            } else {
+                let lane = glazing - 1;
+                let others = (0..3)
+                    .filter(|&other| other != lane)
+                    .map(|other| patch.mean[other]);
+                for other in others {
+                    assert!(
+                        patch.mean[lane] > 4.0 * other + 0.05,
+                        "{what}: glazing {glazing} is not the colour drawn: {patch}"
+                    );
+                }
+            }
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 9);
+    let worn: std::collections::BTreeSet<usize> = (0..3)
+        .flat_map(|row| {
+            (0..3).map(move |column| lights.glazing(row + offset[1], column + offset[0]))
+        })
+        .collect();
+    assert_eq!(worn.len(), 4, "the case exercises every glazing");
+    assert!(
+        (0..3).any(|row| lights.dark_row(row + offset[1])),
+        "the case holds a dark row"
+    );
+}
+
 #[test]
 #[ignore = "needs a GPU: `just draw`"]
 fn an_anti_tiled_material_reaches_the_frame() {

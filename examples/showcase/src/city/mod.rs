@@ -51,7 +51,9 @@ use ashlar::{
 use glam::DQuat;
 
 mod alley;
+mod far;
 mod metropolis;
+pub(crate) use far::materials as far_materials;
 mod standin;
 mod storey;
 mod street;
@@ -91,7 +93,7 @@ const ROUND: u32 = 48;
 const SMALL: u32 = 20;
 
 /// Slot to material key for every piece of the city kit.
-pub const PALETTE: [(&str, &str); 36] = [
+pub const PALETTE: [(&str, &str); 40] = [
     // Structure.
     ("clad", "showcase:stained-concrete"),
     ("concrete", "showcase:dark-concrete"),
@@ -112,12 +114,15 @@ pub const PALETTE: [(&str, &str); 36] = [
     ("pane-a", "showcase:window-dark"),
     ("pane-b", "showcase:window-dark"),
     ("pane-c", "showcase:window-dark"),
-    // A far stand-in's panes, one slot per glazing so it draws one piece per
-    // glazing however many storeys wear it.
-    ("window-dark", "showcase:window-dark"),
-    ("window-dim", "showcase:window-dim"),
-    ("window-warm", "showcase:window-warm"),
-    ("window-cold", "showcase:window-cold"),
+    // A far stand-in's facade, one slot per family of storeys.
+    ("far-frame", "showcase:far-frame"),
+    ("far-frame-blade", "showcase:far-frame-blade"),
+    ("far-band-0", "showcase:far-band-0"),
+    ("far-band-1", "showcase:far-band-1"),
+    ("far-band-2", "showcase:far-band-2"),
+    ("far-cage", "showcase:far-cage"),
+    ("far-cage-blade", "showcase:far-cage-blade"),
+    ("far-tenement", "showcase:far-tenement"),
     // A lobby's shopfronts, lit.
     ("shop", "showcase:shopfront"),
     // Ground.

@@ -1046,6 +1046,210 @@ impl InteriorMapping {
     }
 }
 
+/// Which windows of a facade are lit, decided window by window in the shader
+/// (`AshlarSurfaceMaterial`), so one baked facade serves every building of a
+/// family and each building still lights its own offices.
+///
+/// The surface's texture repeat holds [`Self::cells`] windows, a bay across
+/// and a storey up each. A fragment's window is the cell its UV falls in,
+/// counted from the UV origin and not wrapped: column `floor(u * cells[0])`
+/// and row `floor(v * cells[1])`, with `u` and `v` in texture repeats. Every
+/// window of one row whose column is the same modulo [`Self::classes`] wears
+/// one glazing, picked by a hash of the row and the class
+/// ([`Self::glazing`]); a share of rows ([`Self::dark_rows`]) wears glazing 0
+/// in every class. The surface's own emissive, its constant times its map, is
+/// multiplied by that glazing's colour, so the emissive map says where a window
+/// glows and how, and this says in what colour and whether at all.
+///
+/// A building gives itself a pattern of its own by where its UVs start: a
+/// whole number of rows of offset is another set of storeys. A game that lights
+/// the same building's nearer levels slot by slot asks [`Self::glazing`] for
+/// each storey and class, and the two agree texel for texel because the shader
+/// runs the same integer hash on the same thresholds.
+///
+/// A flat face shows every window whole from any angle, where a modelled one
+/// hides a strip of glass behind each jamb, fin and blade. [`Self::depth`],
+/// [`Self::fins`] and [`Self::blade`] say how deep the glass stands and how
+/// far the fins and blades reach,
+/// and the shader hides the strip they would: it reads the emissive map again
+/// where the line of sight meets the glass, and a fragment whose glass that
+/// is not keeps neither the light nor the glass's reflection.
+///
+/// The pattern, and the hiding, are the surface extension's
+/// (`AshlarSurfaceMaterial`, which `AntiTilingPlugin` registers). A renderer
+/// without it draws the surface's own emissive in every window, all of them
+/// lit.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WindowLights {
+    /// Windows a texture repeat holds, across and up, each in `1..=64`.
+    pub cells: [u32; 2],
+    /// How many classes a row's windows are dealt into by column, in `1..=16`.
+    pub classes: u32,
+    /// Each glazing's colour, linear RGB multiplied into the surface's emissive;
+    /// every channel finite and nonnegative. Glazing 0 is the one a dark row
+    /// wears.
+    pub glazings: [[f32; 3]; 4],
+    /// How often each glazing is picked in a row that is not dark, relative to
+    /// the others; finite, nonnegative, not all zero.
+    pub weights: [f32; 4],
+    /// The share of rows that wear glazing 0 in every class, in `0..=1`.
+    pub dark_rows: f32,
+    /// The hash's seed, below `2^24` so the shader's uniform carries it exactly.
+    pub seed: u32,
+    /// How far the glass stands behind the surface, in metres, in `0..=4`:
+    /// seen at an angle, its reveal hides a strip of each window this deep
+    /// times the angle's tangent. Zero for glass on the face.
+    pub depth: f32,
+    /// Fins between the windows: how far each stands out of the face, and how
+    /// far it stands from the edge of the opening beside it, in metres, each
+    /// in `0..=4`. Seen steeply enough along the facade a fin hides more of
+    /// the next window than the reveal does. `[0.0, 0.0]` for none.
+    pub fins: [f32; 2],
+    /// A blade down the middle of each window, how far it stands out of the
+    /// face in metres, in `0..=4`; zero for none. Seen at an angle it hides a
+    /// strip of glass beside it as deep as the reveal and the blade together,
+    /// and the shader hides that much beside every edge of a window's glass,
+    /// the blade's own included, so the emissive map leaves the blade dark.
+    pub blade: f32,
+}
+
+impl Default for WindowLights {
+    fn default() -> Self {
+        Self {
+            cells: [1, 1],
+            classes: 3,
+            glazings: [
+                [0.0; 3],
+                [0.16, 0.18, 0.24],
+                [0.95, 0.52, 0.2],
+                [0.42, 0.66, 1.0],
+            ],
+            weights: [0.5, 0.22, 0.16, 0.12],
+            dark_rows: 0.3,
+            seed: 0,
+            depth: 0.0,
+            fins: [0.0, 0.0],
+            blade: 0.0,
+        }
+    }
+}
+
+impl WindowLights {
+    /// The hash's resolution: draws are compared as integers in `0..ONE`,
+    /// which a 32-bit float holds exactly.
+    pub const ONE: u32 = 1 << 24;
+
+    /// Check the grid, the glazings, the weights, the dark share and the seed.
+    pub fn check(&self, path: &str) -> Result<(), ValidationError> {
+        require(
+            self.cells.iter().all(|c| (1..=64).contains(c)),
+            &format!("{path}.cells"),
+            "cells must be in 1..=64 each way",
+        )?;
+        require(
+            (1..=16).contains(&self.classes),
+            &format!("{path}.classes"),
+            "classes must be in 1..=16",
+        )?;
+        require(
+            self.glazings
+                .iter()
+                .flatten()
+                .all(|c| c.is_finite() && *c >= 0.0),
+            &format!("{path}.glazings"),
+            "glazing colours must be finite and nonnegative",
+        )?;
+        require(
+            self.weights.iter().all(|w| w.is_finite() && *w >= 0.0)
+                && self.weights.iter().sum::<f32>() > 0.0,
+            &format!("{path}.weights"),
+            "weights must be finite, nonnegative and not all zero",
+        )?;
+        require(
+            self.dark_rows.is_finite() && (0.0..=1.0).contains(&self.dark_rows),
+            &format!("{path}.dark_rows"),
+            "dark_rows must be finite in 0..=1",
+        )?;
+        require(
+            self.seed < Self::ONE,
+            &format!("{path}.seed"),
+            "seed must be below 2^24",
+        )?;
+        require(
+            [self.depth, self.blade]
+                .into_iter()
+                .chain(self.fins)
+                .all(|metres| metres.is_finite() && (0.0..=4.0).contains(&metres)),
+            &format!("{path}.depth"),
+            "depth, fins and blade must be finite in 0..=4 metres",
+        )
+    }
+
+    /// The thresholds the draws are compared with, in `0..=ONE`: the dark
+    /// rows' share, then the running sum of the weights after glazings 0, 1
+    /// and 2. A draw below the first makes a row dark; a draw at or above the
+    /// `k`th running sum picks a glazing past `k`. What the shader's uniform
+    /// carries, so both sides compare the same integers.
+    #[must_use]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "shares in 0..=1 scaled to 2^24, which f64 and u32 both hold exactly"
+    )]
+    pub fn thresholds(&self) -> [u32; 4] {
+        let one = f64::from(Self::ONE);
+        let total: f64 = self.weights.iter().map(|w| f64::from(*w)).sum();
+        let mut running = 0.0;
+        let mut cuts = [0; 4];
+        cuts[0] = (f64::from(self.dark_rows.clamp(0.0, 1.0)) * one).round() as u32;
+        for (cut, weight) in cuts[1..].iter_mut().zip(self.weights) {
+            running += f64::from(weight);
+            *cut = ((running / total) * one).round().min(one) as u32;
+        }
+        cuts
+    }
+
+    /// The glazing, `0..4`, the window in `row` and `column` wears.
+    #[must_use]
+    pub fn glazing(&self, row: i32, column: i32) -> usize {
+        let cuts = self.thresholds();
+        if window_draw(row, 0, self.seed, 1) < cuts[0] {
+            return 0;
+        }
+        let class = column
+            .rem_euclid(self.classes.max(1).cast_signed())
+            .cast_unsigned();
+        let draw = window_draw(row, class, self.seed, 2);
+        cuts[1..].iter().filter(|cut| draw >= **cut).count()
+    }
+
+    /// Whether every window of `row` is dark because the row is.
+    #[must_use]
+    pub fn dark_row(&self, row: i32) -> bool {
+        window_draw(row, 0, self.seed, 1) < self.thresholds()[0]
+    }
+}
+
+/// One avalanche of a 32-bit integer (Wellons' `lowbias32`), the step both the
+/// window hash here and its copy in the shader are built from.
+const fn window_mix(x: u32) -> u32 {
+    let mut h = x;
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x7feb_352d);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x846c_a68b);
+    h ^= h >> 16;
+    h
+}
+
+/// A draw in `0..WindowLights::ONE` for a row, a class, a seed and a stream.
+/// Integer arithmetic only, so the shader's copy gives the same bits.
+const fn window_draw(row: i32, class: u32, seed: u32, stream: u32) -> u32 {
+    let salt = window_mix(seed ^ stream.wrapping_mul(0x9e37_79b9));
+    window_mix(row.cast_unsigned() ^ window_mix(class ^ salt)) >> 8
+}
+
 /// Four-layer height-modulated terrain splat palette (`[turf, rock, scree, road]`).
 ///
 /// When present on a [`MaterialDefinition`], continuous welded terrain meshes
@@ -1435,6 +1639,10 @@ pub struct MaterialDefinition {
     /// [`InteriorMapping`]. Skipped when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interior_mapping: Option<InteriorMapping>,
+    /// Optional window-by-window lit pattern over the surface's emissive; see
+    /// [`WindowLights`]. Skipped when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_lights: Option<WindowLights>,
     /// Optional animated physical water surface profile; see [`WaterProfile`].
     /// Skipped when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1489,6 +1697,7 @@ impl Default for MaterialDefinition {
             anti_tiling: None,
             smart: None,
             interior_mapping: None,
+            window_lights: None,
             water: None,
             terrain_splat: None,
             subsurface: None,
@@ -1589,6 +1798,9 @@ impl MaterialDefinition {
         if let Some(interior) = &self.interior_mapping {
             interior.check(&format!("{path}.interior_mapping"))?;
         }
+        if let Some(lights) = &self.window_lights {
+            lights.check(&format!("{path}.window_lights"))?;
+        }
         if let Some(water) = &self.water {
             water.check(&format!("{path}.water"))?;
         }
@@ -1621,15 +1833,17 @@ impl MaterialDefinition {
     }
 
     /// Whether this definition asks for Ashlar's extended surface shader
-    /// ([`AntiTiling`], [`SmartProfile`], [`InteriorMapping`], [`WaterProfile`],
-    /// [`TerrainSplat`], [`SubsurfaceProfile`], [`ClearcoatProfile`],
-    /// [`AnisotropyProfile`], [`SheenProfile`], [`StainedGlassProfile`],
-    /// [`Self::horizon_occlusion`] or [`Self::parallax_depth`]).
+    /// ([`AntiTiling`], [`SmartProfile`], [`InteriorMapping`], [`WindowLights`],
+    /// [`WaterProfile`], [`TerrainSplat`], [`SubsurfaceProfile`],
+    /// [`ClearcoatProfile`], [`AnisotropyProfile`], [`SheenProfile`],
+    /// [`StainedGlassProfile`], [`Self::horizon_occlusion`] or
+    /// [`Self::parallax_depth`]).
     #[must_use]
     pub fn uses_surface_extension(&self) -> bool {
         self.anti_tiling.is_some()
             || self.smart.is_some()
             || self.interior_mapping.is_some()
+            || self.window_lights.is_some()
             || self.water.is_some()
             || self.terrain_splat.is_some()
             || self.subsurface.is_some()
@@ -1968,5 +2182,107 @@ mod tests {
             ..MaterialDefinition::default()
         };
         assert!(bad_glass.check("materials[glass]").is_err());
+    }
+
+    #[test]
+    fn window_lights_deal_glazings_in_their_shares_and_check_their_ranges() {
+        let lights = WindowLights {
+            seed: 4242,
+            ..WindowLights::default()
+        };
+        lights.check("lights").expect("the default is valid");
+        let cuts = lights.thresholds();
+        assert!(cuts.windows(2).skip(1).all(|pair| pair[0] <= pair[1]));
+        assert!(cuts[3] < WindowLights::ONE);
+        // Over many rows the dark share and the glazings come out near what
+        // was asked for.
+        let rows = 20_000;
+        let mut counts = [0_usize; 4];
+        let mut dark = 0;
+        for row in -rows / 2..rows / 2 {
+            if lights.dark_row(row) {
+                dark += 1;
+                assert!((0..3).all(|class| lights.glazing(row, class) == 0));
+                continue;
+            }
+            counts[lights.glazing(row, 1)] += 1;
+        }
+        #[expect(clippy::cast_precision_loss, reason = "counts far under 2^24")]
+        let share = |n: usize, of: usize| n as f32 / of as f32;
+        let total = usize::try_from(rows).expect("positive");
+        assert!(
+            (share(dark, total) - lights.dark_rows).abs() < 0.02,
+            "{dark}"
+        );
+        let lit = total - dark;
+        for (count, weight) in counts.iter().zip(lights.weights) {
+            assert!((share(*count, lit) - weight).abs() < 0.02, "{counts:?}");
+        }
+        // A class is the column modulo the class count, negative columns too.
+        for row in 0..50 {
+            for column in -9..9 {
+                assert_eq!(
+                    lights.glazing(row, column),
+                    lights.glazing(row, column.rem_euclid(3))
+                );
+            }
+        }
+        // Another seed is another pattern.
+        let other = WindowLights {
+            seed: 4243,
+            ..lights
+        };
+        assert!((0..64).any(|row| (0..3).any(|c| lights.glazing(row, c) != other.glazing(row, c))));
+        // The bits the shader's copy of the hash has to reproduce.
+        assert_eq!(
+            [
+                window_draw(0, 0, 0, 1),
+                window_draw(7, 2, 4242, 2),
+                window_draw(-5, 1, 99, 2)
+            ],
+            [9_719_733, 4_898_346, 5_050_368],
+        );
+        for bad in [
+            WindowLights {
+                cells: [0, 2],
+                ..lights
+            },
+            WindowLights {
+                classes: 0,
+                ..lights
+            },
+            WindowLights {
+                weights: [0.0; 4],
+                ..lights
+            },
+            WindowLights {
+                dark_rows: 1.5,
+                ..lights
+            },
+            WindowLights {
+                seed: WindowLights::ONE,
+                ..lights
+            },
+            WindowLights {
+                glazings: [[-1.0, 0.0, 0.0]; 4],
+                ..lights
+            },
+            WindowLights {
+                depth: -0.1,
+                ..lights
+            },
+            WindowLights {
+                fins: [0.4, f32::NAN],
+                ..lights
+            },
+        ] {
+            assert!(bad.check("lights").is_err(), "{bad:?}");
+        }
+        let definition = MaterialDefinition {
+            window_lights: Some(lights),
+            ..MaterialDefinition::default()
+        };
+        assert!(definition.uses_surface_extension());
+        definition.check("materials[facade]").expect("valid");
     }
 }

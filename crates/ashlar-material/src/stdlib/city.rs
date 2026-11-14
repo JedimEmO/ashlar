@@ -2210,3 +2210,550 @@ fn band_of_fract(x: impl Into<Input>, lo: f32, hi: f32) -> Math {
     let f = Math::unary(MathOp::Fract, x);
     m(MathOp::Mul, ramp(f.clone(), lo, 0.03), ramp(hi, f, 0.03))
 }
+
+/// One inside `lo..hi` of `x`, falling to zero over `soft` either side, with
+/// bounds that are fields.
+fn between(
+    x: impl Into<Input> + Clone,
+    lo: impl Into<Input>,
+    hi: impl Into<Input>,
+    soft: f32,
+) -> Math {
+    m(MathOp::Mul, ramp(x.clone(), lo, soft), ramp(hi, x, soft))
+}
+
+/// One within `half` of zero in `d`, falling to zero over `soft` outside it.
+fn near(d: impl Into<Input>, half: f32, soft: f32) -> Invert {
+    Invert::new(ramp(d, half, soft))
+}
+
+/// Where `library:far-facade` keeps its steel swatch: in the first window of
+/// its repeat, this far right of the opening's left jamb and this far over its
+/// sill, in metres, taken down to the texel line of a 256 bake below each;
+/// two texels each way from there.
+pub const FAR_FACADE_STEEL: [f32; 2] = [0.3, 0.25];
+
+/// A tower's facade as it reads from a few hundred metres: the window grid
+/// drawn into the maps instead of modelled, for a far level of detail that is
+/// a shell wearing this and nothing else.
+///
+/// Four bays by four storeys a repeat, each bay `bay` across and each storey
+/// `storey` up, so a 256 bake is 64 texels a bay. A bay holds one opening
+/// from `sill` to `head`, `pier` of wall between openings: every bay its own
+/// (`group` 1), a pair of bays to an opening with a mullion at the line
+/// between (`group` 2), or one ribbon the length of the run (`group` 0). An
+/// opening is split into `lights` by mullions, with a transom `transom` over
+/// the sill where that is not zero, and its glass stands `glass_depth` behind
+/// the face. Concrete stands out of the face where the facade has it: a slab
+/// edge `band` tall at every floor line, `band_out` proud; spandrels over and
+/// under the openings, `spandrel` proud, parted by a joint at the floor; a fin
+/// `fin` deep at every bay line; a blade `blade` deep down the middle of every
+/// bay. `steel_sill` puts a steel sill under each opening, and `frames` the
+/// mullions, rails and transom in it; a far level that has already dropped
+/// what is thin turns both off. `wall`, `concrete` and `metal` are the face,
+/// the concrete standing out of it and the window frames.
+///
+/// All of it is relief on a height plane 1.4 m deep, so the normal map and
+/// the occlusion carry the reveals, the slab edges and the shadow under each
+/// head that the modelled storeys cast. The glass is the office window's: dark
+/// and reflective, in cells a quarter of a bay across with blinds dropped
+/// behind a share of them, and an emissive map of the room's light, the same
+/// in every window, at about one under the fittings and zero everywhere but
+/// the glass. Which windows are lit, and in what colour, is the definition's
+/// [`WindowLights`](ashlar_surface::WindowLights), four windows across and four
+/// up a repeat, so one bake lights every building of a family in its own
+/// pattern.
+///
+/// One spot of the repeat is steel rather than glass: two texels square, low
+/// in its first window ([`FAR_FACADE_STEEL`]), where a far level that has
+/// folded a building's rooftop steel into the same faces reads it at a point.
+/// Seen as a facade it is a speck of reflection among the glass's.
+///
+/// The repeat is fixed at 16 by 15.2 metres, four of the default `bay` by four
+/// of the default `storey`. A definition that sets either sets its
+/// `tile_metres` to four of each to match, or its windows stop short of the
+/// repeat's edge.
+#[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one graph, in field dependency order"
+)]
+pub fn far_facade() -> MaterialGraph {
+    use MathOp::{Abs, Add, Div, Floor, Fract, Max, Min, Mul, Pow, Step, Sub};
+    // The height plane spans this many metres, and the wall's face stands
+    // here on it: room for a 0.6 m recess and a 0.8 m fin.
+    const RELIEF: f32 = 1.4;
+    const FACE: f32 = 0.45;
+    // One texel of a 256 bake, a bay of 4 m being 64.
+    const SOFT: f32 = 0.06;
+    // The steel swatch: its colour, and how far its corner stands from the
+    // opening's left jamb and sill.
+    const STEEL_COLOR: [f32; 3] = [0.52, 0.54, 0.55];
+    const STEEL: [f32; 2] = FAR_FACADE_STEEL;
+    // The share of cells with a blind down, the office window's own, and
+    // the weight a blind takes over the glass: lighter than the office
+    // window's 0.4, since this far off a blind is a paler stretch of glass
+    // and every blind of a storey is drawn at once.
+    const BLINDS: f32 = 0.45;
+    const BLIND_WEIGHT: f32 = 0.3;
+    let depth = |metres: Input| m(Mul, metres, 1.0 / RELIEF);
+    let g = MaterialGraph::builder("library:far-facade")
+        .param(Param::float("bay", 4.0).range(2.0, 8.0))
+        .param(Param::float("storey", 3.8).range(2.5, 6.0))
+        .param(Param::float("sill", 0.67).range(0.0, 3.0))
+        .param(Param::float("head", 3.37).range(1.0, 6.0))
+        .param(Param::float("pier", 1.0).range(0.0, 3.0))
+        .param(Param::float("group", 1.0).range(0.0, 2.0))
+        .param(Param::float("lights", 2.0).range(1.0, 4.0))
+        .param(Param::float("transom", 0.0).range(0.0, 2.0))
+        .param(Param::float("glass_depth", 0.27).range(0.05, 0.6))
+        .param(Param::float("band", 0.34).range(0.0, 1.0))
+        .param(Param::float("band_out", 0.06).range(0.0, 0.4))
+        .param(Param::float("spandrel", 0.0).range(0.0, 0.4))
+        .param(Param::float("fin", 0.4).range(0.0, 0.8))
+        .param(Param::float("blade", 0.0).range(0.0, 0.5))
+        .param(Param::float("steel_sill", 1.0).range(0.0, 1.0))
+        .param(Param::float("frames", 1.0).range(0.0, 1.0))
+        .param(Param::color("wall", STAINED_BASE))
+        .param(Param::color("concrete", [0.024, 0.024, 0.026]))
+        .param(Param::color("metal", [0.03, 0.035, 0.04]))
+        .node("u", Decompose::new(Uv::new(), Channel::R))
+        .node("v", Decompose::new(Uv::new(), Channel::G))
+        .node("col", Math::unary(Floor, m(Mul, "u", 4.0)))
+        .node("row", Math::unary(Floor, m(Mul, "v", 4.0)))
+        .node("x", m(Mul, Math::unary(Fract, m(Mul, "u", 4.0)), p("bay")))
+        .node(
+            "y",
+            m(Mul, Math::unary(Fract, m(Mul, "v", 4.0)), p("storey")),
+        )
+        // Which ends of this bay's opening stand against a pier: both, for a
+        // window a bay; the outer end of each pair; neither, in a ribbon.
+        .node(
+            "parity",
+            m(
+                Sub,
+                "col",
+                m(Mul, Math::unary(Floor, m(Div, "col", 2.0)), 2.0),
+            ),
+        )
+        .node(
+            "single",
+            Clamp::new(m(Sub, 1.0, Math::unary(Abs, m(Sub, p("group"), 1.0)))),
+        )
+        .node("paired", Clamp::new(m(Sub, p("group"), 1.0)))
+        .node("half_pier", m(Mul, p("pier"), 0.5))
+        .node(
+            "left",
+            m(
+                Mul,
+                m(Add, "single", m(Mul, "paired", m(Sub, 1.0, "parity"))),
+                "half_pier",
+            ),
+        )
+        .node(
+            "right",
+            m(
+                Sub,
+                p("bay"),
+                m(
+                    Mul,
+                    m(Add, "single", m(Mul, "paired", "parity")),
+                    "half_pier",
+                ),
+            ),
+        )
+        .node("open_x", between("x", "left", "right", SOFT))
+        .node("open_y", between("y", p("sill"), p("head"), SOFT))
+        .node("opening", m(Mul, "open_x", "open_y"))
+        // Mullions split the opening into lights, jambs and rails frame it.
+        .node("span", m(Max, m(Sub, "right", "left"), 0.1))
+        .node(
+            "light_t",
+            m(Mul, m(Div, m(Sub, "x", "left"), "span"), p("lights")),
+        )
+        .node(
+            "mullion_d",
+            m(
+                Mul,
+                Math::unary(Abs, m(Sub, Math::unary(Fract, m(Add, "light_t", 0.5)), 0.5)),
+                m(Div, "span", p("lights")),
+            ),
+        )
+        .node("mullion", near("mullion_d", 0.04, SOFT))
+        .node(
+            "rails",
+            m(
+                Max,
+                near(Math::unary(Abs, m(Sub, "y", p("sill"))), 0.06, SOFT),
+                near(Math::unary(Abs, m(Sub, "y", p("head"))), 0.06, SOFT),
+            ),
+        )
+        .node(
+            "transom_bar",
+            m(
+                Mul,
+                m(Step, p("transom"), 0.01),
+                near(
+                    Math::unary(Abs, m(Sub, "y", m(Add, p("sill"), p("transom")))),
+                    0.04,
+                    SOFT,
+                ),
+            ),
+        )
+        .node(
+            "frame",
+            m(
+                Mul,
+                m(Mul, "opening", p("frames")),
+                m(Max, m(Max, "mullion", "rails"), "transom_bar"),
+            ),
+        )
+        .node("glass", m(Mul, "opening", Invert::new("frame")))
+        // The glass short of the reveal's slope, where the height plane ramps
+        // into the opening: what is smooth and metallic, so the slope is not
+        // a mirror catching the sky along every sill and jamb.
+        .node(
+            "glass_core",
+            m(
+                Mul,
+                m(
+                    Mul,
+                    between("x", m(Add, "left", SOFT), m(Sub, "right", SOFT), SOFT),
+                    between("y", m(Add, p("sill"), SOFT), m(Sub, p("head"), SOFT), SOFT),
+                ),
+                Invert::new("frame"),
+            ),
+        )
+        // Steel: two texels by two of a 256 bake, low in the first window of
+        // the repeat, where the glass is as bright by day and the room as
+        // dim by night. A far level reads it at one point for a topper's
+        // steel, which would otherwise wear the wall. Its corner is on a
+        // texel line, so the texels' middles are half a texel inside it.
+        .node("texel_x", m(Div, p("bay"), 64.0))
+        .node("texel_y", m(Div, p("storey"), 64.0))
+        .node(
+            "steel_x",
+            m(
+                Mul,
+                Math::unary(Floor, m(Div, m(Add, "left", STEEL[0]), "texel_x")),
+                "texel_x",
+            ),
+        )
+        .node(
+            "steel_y",
+            m(
+                Mul,
+                Math::unary(Floor, m(Div, m(Add, p("sill"), STEEL[1]), "texel_y")),
+                "texel_y",
+            ),
+        )
+        .node(
+            "swatch",
+            m(
+                Mul,
+                m(
+                    Mul,
+                    Invert::new(m(Step, "col", 0.5)),
+                    Invert::new(m(Step, "row", 0.5)),
+                ),
+                m(
+                    Mul,
+                    m(
+                        Mul,
+                        m(Step, "x", "steel_x"),
+                        Invert::new(m(Step, "x", m(Add, "steel_x", m(Mul, "texel_x", 2.0)))),
+                    ),
+                    m(
+                        Mul,
+                        m(Step, "y", "steel_y"),
+                        Invert::new(m(Step, "y", m(Add, "steel_y", m(Mul, "texel_y", 2.0)))),
+                    ),
+                ),
+            ),
+        )
+        // Concrete standing out of the face.
+        .node(
+            "slab_edge",
+            m(
+                Mul,
+                m(Step, p("band"), 0.01),
+                Invert::new(ramp("y", p("band"), SOFT)),
+            ),
+        )
+        .node(
+            "spandrels",
+            m(
+                Mul,
+                m(Step, p("spandrel"), 0.01),
+                m(
+                    Mul,
+                    Invert::new(between(
+                        "y",
+                        m(Sub, p("sill"), 0.02),
+                        m(Add, p("head"), 0.02),
+                        SOFT,
+                    )),
+                    between("y", 0.03, m(Sub, p("storey"), 0.03), SOFT),
+                ),
+            ),
+        )
+        .node(
+            "sill_steel",
+            m(
+                Mul,
+                p("steel_sill"),
+                m(
+                    Mul,
+                    between("y", m(Sub, p("sill"), 0.09), m(Sub, p("sill"), 0.01), 0.02),
+                    between("x", m(Sub, "left", 0.1), m(Add, "right", 0.1), SOFT),
+                ),
+            ),
+        )
+        .node("line_d", m(Min, "x", m(Sub, p("bay"), "x")))
+        .node(
+            "fin_mask",
+            m(Mul, m(Step, p("fin"), 0.01), near("line_d", 0.1, SOFT)),
+        )
+        .node(
+            "blade_mask",
+            m(
+                Mul,
+                m(Step, p("blade"), 0.01),
+                near(
+                    Math::unary(Abs, m(Sub, "x", m(Mul, p("bay"), 0.5))),
+                    0.07,
+                    SOFT,
+                ),
+            ),
+        )
+        // The glass: the office window's, in its cells a quarter of a bay
+        // across, each with its own reflection and blind.
+        .node(
+            "vy",
+            Clamp::new(m(Div, m(Sub, "y", p("sill")), m(Sub, p("head"), p("sill")))),
+        )
+        .node(
+            "cell",
+            m(
+                Add,
+                m(Mul, "col", 4.0),
+                Math::unary(Floor, m(Div, m(Mul, "x", 4.0), p("bay"))),
+            ),
+        )
+        .node("pane", hash("cell", "row", 0.37))
+        .node(
+            "sky",
+            remap(Noise::perlin().period(4).octaves(2).seed(2101), 0.8, 1.2),
+        )
+        .node(
+            "reflect",
+            m(
+                Mul,
+                m(Mul, "sky", remap("pane", 0.8, 1.2)),
+                m(Add, 0.88, m(Mul, "vy", 0.22)),
+            ),
+        )
+        .node("has_blind", m(Step, BLINDS, hash("cell", "row", 1.37)))
+        .node("blind_drop", remap(hash("cell", "row", 2.11), 0.15, 0.9))
+        .node(
+            "blind",
+            m(
+                Mul,
+                "has_blind",
+                ramp("vy", m(Sub, 1.0, "blind_drop"), 0.01),
+            ),
+        )
+        .node(
+            "slats",
+            remap(Math::unary(Fract, m(Mul, "y", 1.0 / 0.05)), 0.72, 1.0),
+        )
+        // The head of every opening throws its shadow down the top of the
+        // glass, and the glass is deep enough in its reveal that its jambs
+        // shade it as well, which a modelled reveal does for most of a day.
+        .node(
+            "head_shade",
+            m(Mul, Invert::new(m(Mul, ramp("vy", 0.8, 0.15), 0.45)), 0.8),
+        )
+        .node(
+            "glass_color",
+            m(
+                Mul,
+                Mix::new(
+                    m(Mul, [0.024, 0.042, 0.052], "reflect"),
+                    m(Mul, [0.12, 0.115, 0.1], "slats"),
+                    m(Mul, "blind", BLIND_WEIGHT),
+                ),
+                "head_shade",
+            ),
+        )
+        // The room's light: a glow rising to the ceiling, the luminaires
+        // under it and desks against it, the same in every window. A cell's
+        // level, its blind and its warmth are left out: nearer, they vary
+        // within a window, and here a window is all one cell, so they would
+        // be a dim or tinted window where the office's is not. The
+        // definition's `emissive` brings the mean to the office window's.
+        .node("rise", m(Add, 0.25, m(Mul, m(Pow, "vy", 1.6), 0.6)))
+        .node(
+            "luminaire",
+            m(
+                Mul,
+                between("x", m(Add, "left", 0.3), m(Sub, "right", 0.3), 0.1),
+                band("vy", 0.92, 0.95, 0.006),
+            ),
+        )
+        .node("fittings", m(Max, "rise", m(Mul, "luminaire", 1.2)))
+        .node("low", m(Mul, band("vy", 0.0, 0.2, 0.02), 0.35))
+        .node("glow", m(Mul, "fittings", Invert::new("low")))
+        .node(
+            "emissive",
+            m(
+                Mul,
+                m(Mul, "glow", "glass"),
+                m(Mul, Invert::new("blade_mask"), Invert::new("swatch")),
+            ),
+        )
+        // Layered back to front: the wall, the concrete on it, the opening,
+        // its frame, the sill, the fins and the blades. Each layer's weight
+        // is its mask times what the layers over it leave, so the colours
+        // are a weighted sum and a live colour costs a multiply, not a
+        // plane for every layer under it.
+        .node("concrete_mask", m(Max, "slab_edge", "spandrels"))
+        .node("metal_mask", m(Max, "frame", "sill_steel"))
+        .node(
+            "over_metal",
+            m(Mul, Invert::new("blade_mask"), Invert::new("fin_mask")),
+        )
+        .node(
+            "over_glass",
+            m(Mul, "over_metal", Invert::new("metal_mask")),
+        )
+        .node("over_concrete", m(Mul, "over_glass", Invert::new("glass")))
+        .node("w_metal", m(Mul, "metal_mask", "over_metal"))
+        .node("w_glass", m(Mul, "glass", "over_glass"))
+        .node(
+            "w_concrete",
+            m(
+                Add,
+                m(Mul, "concrete_mask", "over_concrete"),
+                m(
+                    Add,
+                    "blade_mask",
+                    m(Mul, "fin_mask", Invert::new("blade_mask")),
+                ),
+            ),
+        )
+        .node(
+            "w_wall",
+            m(Mul, Invert::new("concrete_mask"), "over_concrete"),
+        )
+        .node(
+            "layered",
+            m(
+                Add,
+                m(
+                    Add,
+                    m(Mul, p("wall"), "w_wall"),
+                    m(Mul, p("concrete"), "w_concrete"),
+                ),
+                m(
+                    Add,
+                    m(Mul, p("metal"), "w_metal"),
+                    m(Mul, "glass_color", "w_glass"),
+                ),
+            ),
+        )
+        .node("color", Mix::new("layered", STEEL_COLOR, "swatch"))
+        .node("glass_roughness", m(Add, 0.05, m(Mul, "pane", 0.05)))
+        .node(
+            "roughness",
+            Mix::new(
+                Mix::new(
+                    Mix::new(
+                        Mix::new(0.92, "glass_roughness", "glass_core"),
+                        0.55,
+                        m(Max, "frame", "sill_steel"),
+                    ),
+                    0.88,
+                    m(Max, "fin_mask", "blade_mask"),
+                ),
+                0.35,
+                "swatch",
+            ),
+        )
+        .node(
+            "metallic",
+            Mix::new(
+                Mix::new(
+                    m(Mul, "glass_core", 0.5),
+                    0.3,
+                    m(
+                        Mul,
+                        m(Max, "frame", "sill_steel"),
+                        Invert::new(m(Max, "fin_mask", "blade_mask")),
+                    ),
+                ),
+                1.0,
+                "swatch",
+            ),
+        )
+        .node(
+            "height",
+            Mix::new(
+                Mix::new(
+                    Mix::new(
+                        Mix::new(
+                            Mix::new(
+                                Mix::new(FACE, m(Add, FACE, depth(p("band_out"))), "slab_edge"),
+                                m(Add, FACE, depth(p("spandrel"))),
+                                "spandrels",
+                            ),
+                            m(Sub, FACE, depth(p("glass_depth"))),
+                            "glass",
+                        ),
+                        m(
+                            Sub,
+                            FACE,
+                            depth(m(Max, m(Sub, p("glass_depth"), 0.1), 0.0).into()),
+                        ),
+                        "frame",
+                    ),
+                    m(Add, FACE, 0.2 / RELIEF),
+                    "sill_steel",
+                ),
+                m(
+                    Add,
+                    FACE,
+                    depth(
+                        m(
+                            Mul,
+                            p("fin"),
+                            Clamp::new(m(Sub, 1.0, m(Div, "line_d", 0.16))),
+                        )
+                        .into(),
+                    ),
+                ),
+                "fin_mask",
+            ),
+        )
+        .node(
+            "height_out",
+            Mix::new("height", m(Add, FACE, depth(p("blade"))), "blade_mask"),
+        )
+        .node("physical_height", m(Mul, "height_out", RELIEF / 16.0))
+        .node(
+            "ao",
+            OcclusionFromHeight::new("physical_height").radius(0.03),
+        );
+    g.tile_metres([16.0, 15.2])
+        .output(
+            PbrOutput::new()
+                .base_color("color")
+                .roughness("roughness")
+                .metallic("metallic")
+                .emissive("emissive")
+                .height("height_out")
+                .occlusion("ao")
+                .normal_strength(RELIEF / 16.0),
+        )
+        .into_graph()
+}

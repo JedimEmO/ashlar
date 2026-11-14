@@ -217,11 +217,14 @@ placement belongs to the game that embeds the building.
   stand-in that replaces anything must last (far and exterior), carries no
   collider or portal, and is never drawn at a level that simplifies nothing.
   `Instance::stand_in` does the same for placements: a city tower places one
-  shell for its storeys at level 2. Panes on such a shell are
-  `Geometry::facets` (flat one-sided quads, root-only, no collider), with
-  `Element::occlusion(Occlusion::new(ambient, sky))` so they bake as dark as
-  the recessed panes they stand for, and an instance stand-in whose shadow is
-  its storeys' says `.casting_shadow()`. `Floorplan` shuts an exterior door or
+  shell for its storeys, crown and topper at level 2. The shell is
+  `Geometry::facets` (flat one-sided quads, root-only, no collider) wearing
+  `library:far-facade`, which draws the window grid, and a
+  `WindowLights` profile lights the windows the storeys light, from rows
+  the city gives each tower alone (see the materials skill); a topper's
+  steel reads the facade's steel swatch (`Look::steel_point`); `Element::occlusion(Occlusion::new(ambient, sky))` makes
+  the flat faces bake as dark as the facade they stand for, and an instance
+  stand-in whose shadow is its storeys' says `.casting_shadow()`. `Floorplan` shuts an exterior door or
   bare window with a stand-in leaf from level 1 until the opening closes. See
   ADR 0006 and its amendments.
 - Two elements must not put same-facing faces on one plane in two materials.

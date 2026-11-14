@@ -297,19 +297,181 @@ fn metropolis_retains_the_recovered_draw_budget_at_every_level() {
     }
 }
 
-/// The city tower cooked down the default ladder.
-fn cooked_tower() -> ashlar::CookedBuilding {
+/// `scene` cooked down `ladder`.
+fn cooked(scene: Scene, ladder: &[ashlar::LodPolicy]) -> ashlar::CookedBuilding {
     let tangents = |input: &ashlar::TangentInput<'_>| -> Result<Vec<[f32; 4]>, String> {
         Ok(vec![[1.0, 0.0, 0.0, 1.0]; input.positions.len()])
     };
-    let tower = building(Scene::CityTower).unwrap();
-    let baked = ashlar_manifold::bake(
-        &tower,
-        &ashlar::LodPolicy::ladder(),
-        &ManifoldMesher::default(),
-    )
-    .unwrap();
+    let tower = building(scene).unwrap();
+    let baked = ashlar_manifold::bake(&tower, ladder, &ManifoldMesher::default()).unwrap();
     ashlar::CookedBuilding::read(&baked.write_cooked(&tangents).unwrap()).unwrap()
+}
+
+/// The city tower cooked down the default ladder.
+fn cooked_tower() -> ashlar::CookedBuilding {
+    cooked(Scene::CityTower, &ashlar::LodPolicy::ladder())
+}
+
+/// One placed triangle of a cooked level: its corners, their UVs, its unit
+/// normal and the material it wears.
+struct Placed {
+    corners: [DVec3; 3],
+    uvs: [[f64; 2]; 3],
+    normal: DVec3,
+    material: String,
+}
+
+/// The placed triangles of `piece`.
+fn placed(cooked: &ashlar::CookedBuilding, piece: &ashlar::CookedPiece<'_>) -> Vec<Placed> {
+    let mesh = &cooked.meshes[piece.mesh as usize];
+    mesh.indices
+        .to_u32()
+        .chunks(3)
+        .map(|t| {
+            let corners = [0, 1, 2].map(|k| {
+                piece
+                    .pose
+                    .transform_point(DVec3::from(mesh.positions[t[k] as usize].map(f64::from)))
+            });
+            let uvs = [0, 1, 2].map(|k| mesh.uvs[t[k] as usize].map(f64::from));
+            Placed {
+                corners,
+                uvs,
+                normal: (corners[1] - corners[0])
+                    .cross(corners[2] - corners[0])
+                    .normalize_or_zero(),
+                material: piece.binding.material.clone(),
+            }
+        })
+        .collect()
+}
+
+/// The UV of `face` at the foot of `point` on its plane, if the foot lies on
+/// the triangle.
+fn uv_on(face: &Placed, point: DVec3) -> Option<[f64; 2]> {
+    let [p0, p1, p2] = face.corners;
+    let foot = point - face.normal * (point - p0).dot(face.normal);
+    let (edge1, edge2, offset) = (p1 - p0, p2 - p0, foot - p0);
+    let (e11, e12, e22) = (edge1.dot(edge1), edge1.dot(edge2), edge2.dot(edge2));
+    let den = e11 * e22 - e12 * e12;
+    if den.abs() < 1e-12 {
+        return None;
+    }
+    let w1 = (e22 * offset.dot(edge1) - e12 * offset.dot(edge2)) / den;
+    let w2 = (e11 * offset.dot(edge2) - e12 * offset.dot(edge1)) / den;
+    if w1 < -1e-6 || w2 < -1e-6 || w1 + w2 > 1.0 + 1e-6 {
+        return None;
+    }
+    let w0 = 1.0 - w1 - w2;
+    Some([0, 1].map(|k| w0 * face.uvs[0][k] + w1 * face.uvs[1][k] + w2 * face.uvs[2][k]))
+}
+
+/// What the hand-over checks of a cooked city: how many level-1 pane
+/// triangles stand in front of a far facade face, and how many of those
+/// light another glazing than the far window behind them. Cooked down the
+/// default ladder's last two levels, the two either side of the hand-over.
+fn handover(scene: Scene) -> (usize, Vec<String>) {
+    let ladder = ashlar::LodPolicy::ladder();
+    let cooked = cooked(scene, &ladder[1..]);
+    let [near_level, far_level] = [0, 1];
+    let library = scene.materials().unwrap();
+    // A building's placements are its prefix and one more segment.
+    let tower_of = |instance: &str| {
+        instance
+            .rsplit_once('/')
+            .map_or(instance, |(prefix, _)| prefix)
+            .to_owned()
+    };
+    let mut far: BTreeMap<String, Vec<Placed>> = BTreeMap::new();
+    for piece in cooked.pieces(far_level) {
+        let ashlar::PieceOrigin::Element { instance, .. } = piece.origin else {
+            continue;
+        };
+        if piece.binding.material.starts_with("showcase:far-") {
+            // A face read at one point is not a window grid.
+            let faces = placed(&cooked, &piece).into_iter().filter(|face| {
+                let span = |k: usize| {
+                    let values = face.uvs.map(|uv| uv[k]);
+                    values.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+                        - values.iter().copied().fold(f64::INFINITY, f64::min)
+                };
+                span(0) + span(1) > 0.05
+            });
+            far.entry(tower_of(instance)).or_default().extend(faces);
+        }
+    }
+    let glazings = [
+        "showcase:window-dark",
+        "showcase:window-dim",
+        "showcase:window-warm",
+        "showcase:window-cold",
+    ];
+    let mut checked = 0;
+    let mut wrong = Vec::new();
+    for piece in cooked.pieces(near_level) {
+        let Some(near) = glazings.iter().position(|g| *g == piece.binding.material) else {
+            continue;
+        };
+        let ashlar::PieceOrigin::Element { instance, .. } = piece.origin else {
+            continue;
+        };
+        let Some(faces) = far.get(&tower_of(instance)) else {
+            continue;
+        };
+        for pane in placed(&cooked, &piece) {
+            let area = (pane.corners[1] - pane.corners[0])
+                .cross(pane.corners[2] - pane.corners[0])
+                .length()
+                / 2.0;
+            // A pane's face, not its four-centimetre edges.
+            if pane.normal.y.abs() > 0.2 || area < 0.3 {
+                continue;
+            }
+            let middle = (pane.corners[0] + pane.corners[1] + pane.corners[2]) / 3.0;
+            let Some((face, uv)) = faces.iter().find_map(|face| {
+                (face.normal.dot(pane.normal) > 0.99
+                    && (middle - face.corners[0]).dot(face.normal).abs() < 0.9)
+                    .then(|| uv_on(face, middle).map(|uv| (face, uv)))
+                    .flatten()
+            }) else {
+                continue;
+            };
+            let definition = &library.materials[&face.material];
+            let lights = definition.window_lights.unwrap();
+            #[allow(clippy::cast_possible_truncation, reason = "a window cell")]
+            let cell = [0, 1].map(|k| {
+                (uv[k] / f64::from(definition.tile_metres[k]) * f64::from(lights.cells[k])).floor()
+                    as i32
+            });
+            let far_glazing = lights.glazing(cell[1], cell[0]);
+            checked += 1;
+            if far_glazing != near {
+                wrong.push(format!(
+                    "{instance}: {} lights {} where the far window in row {} column {} is {}",
+                    face.material, glazings[near], cell[1], cell[0], glazings[far_glazing]
+                ));
+            }
+        }
+    }
+    (checked, wrong)
+}
+
+/// Every lit pane of every level-1 storey stands in front of a far window
+/// that the shader lights in the same glazing, so the hand-over keeps every
+/// office as it was: the storeys and the stand-in ask the same pattern for
+/// the same row and class. Over the kit, which stands every style at one,
+/// two and three tiers, every crown and every topper.
+#[test]
+fn every_pane_of_the_kit_hands_over_to_the_far_window_behind_it() {
+    let (checked, wrong) = handover(Scene::CityKit);
+    println!("{checked} pane triangles in front of a far window");
+    assert!(checked > 2_000, "only {checked} panes checked");
+    assert!(
+        wrong.is_empty(),
+        "{} of {checked} panes light another glazing than the far window behind them: {:#?}",
+        wrong.len(),
+        &wrong[..wrong.len().min(10)]
+    );
 }
 
 /// The tower's pieces at `level`, each with its material and its mesh's
@@ -395,10 +557,11 @@ fn every_tower_of_the_metropolis_places_one_stand_in() {
     }
 }
 
-/// At its last level the tower is a handful of pieces, where its storeys
-/// were hundreds; it stands where they stood, its outline theirs to within
-/// ten centimetres; and its glazing and concrete bake about as
-/// dark as theirs, so the hand-over does not brighten the tower by day.
+/// At its last level the tower is a handful of pieces, where its storeys,
+/// crown and topper were hundreds: one for its facade, one for its neon and
+/// one for its shop. It stands where its storeys stood, its outline theirs to
+/// within ten centimetres, and its facade bakes about as dark as theirs, so
+/// the hand-over does not brighten the tower by day.
 #[test]
 fn the_tower_stands_in_with_few_pieces_the_same_outline_and_the_same_shade() {
     let cooked = cooked_tower();
@@ -411,7 +574,7 @@ fn the_tower_stands_in_with_few_pieces_the_same_outline_and_the_same_shade() {
     );
     let labels: Vec<&String> = far.iter().map(|(label, ..)| label).collect();
     assert!(
-        far.len() <= 13,
+        far.len() <= 5,
         "level 2 draws {} pieces: {labels:?}",
         far.len()
     );
@@ -422,13 +585,12 @@ fn the_tower_stands_in_with_few_pieces_the_same_outline_and_the_same_shade() {
     );
     assert!(
         far.iter()
-            .any(|(label, ..)| label.starts_with("tower/stand-in/"))
+            .all(|(label, ..)| label.starts_with("tower/stand-in/"))
     );
 
-    // The stand-in against the placements it replaces. Their fins and slab
-    // edges (dark concrete) stand up to forty centimetres proud and are thin,
-    // so level 2 drops them with or without a stand-in; the crown and the
-    // topper are no part of either.
+    // The stand-in's facade against the storeys it replaces. Their fins and
+    // slab edges (dark concrete) stand up to forty centimetres proud and are
+    // thin, so level 2 drops them with or without a stand-in.
     let bounds = |pieces: &[(String, String, Vec<DVec3>)], keep: &dyn Fn(&str, &str) -> bool| {
         pieces
             .iter()
@@ -439,31 +601,34 @@ fn the_tower_stands_in_with_few_pieces_the_same_outline_and_the_same_shade() {
                 |[low, high], p| [low.min(*p), high.max(*p)],
             )
     };
-    let replaced = |label: &str, material: &str| {
+    let storeys = |label: &str, material: &str| {
         let placement = label.split('/').nth(1).unwrap_or_default();
-        (placement.starts_with("vent-") || placement.chars().all(|c| c.is_ascii_digit()))
+        placement.chars().all(|c| c.is_ascii_digit())
             && material != "showcase:dark-concrete"
+            && !label.ends_with("/ceiling")
     };
-    let [near_low, near_high] = bounds(&near, &replaced);
-    let [far_low, far_high] = bounds(&far, &|label: &str, _: &str| {
-        label.starts_with("tower/stand-in/")
+    let [near_low, near_high] = bounds(&near, &storeys);
+    let [far_low, far_high] = bounds(&far, &|label: &str, material: &str| {
+        label.starts_with("tower/stand-in/") && material.starts_with("showcase:far-")
     });
-    // Within the shell's inset and the facets' standing proud, and the
-    // parapet's coping lip and the lobby canopy's nose the stand-in leaves
-    // out: ten centimetres.
-    for (a, b) in [(near_low, far_low), (near_high, far_high)] {
+    // Within the faces' inset, the parapet's coping lip and the lobby
+    // canopy's nose: ten centimetres across. The far level's top is its
+    // crown's and its topper's.
+    for axis in [0, 2] {
         assert!(
-            (a - b).abs().max_element() < 0.11,
+            (near_low[axis] - far_low[axis]).abs() < 0.11
+                && (near_high[axis] - far_high[axis]).abs() < 0.11,
             "the storeys span {near_low}..{near_high}, the stand-in {far_low}..{far_high}"
         );
     }
+    assert!((near_low.y - far_low.y).abs() < 0.11 && far_high.y >= near_high.y - 0.11);
 
-    // Area-weighted ambient occlusion and sky visibility of a material's
-    // faces that look sideways, at one level.
-    let shade = |level: usize, material: &str| {
+    // Area-weighted ambient occlusion and sky visibility of the faces of
+    // `materials` that look sideways, at one level.
+    let shade = |level: usize, materials: &[&str]| {
         let mut sum = [0.0_f64; 3];
         for piece in cooked.pieces(level) {
-            if piece.binding.material != material
+            if !materials.contains(&piece.binding.material.as_str())
                 || !matches!(piece.origin, ashlar::PieceOrigin::Element { instance, .. } if instance.starts_with("tower/"))
             {
                 continue;
@@ -487,18 +652,20 @@ fn the_tower_stands_in_with_few_pieces_the_same_outline_and_the_same_shade() {
         }
         [sum[0] / sum[2], sum[1] / sum[2]]
     };
-    for (material, tolerance) in [
-        ("showcase:window-dark", 0.08),
-        ("showcase:stained-concrete", 0.1),
-    ] {
-        let [near_ao, near_sky] = shade(1, material);
-        let [far_ao, far_sky] = shade(2, material);
-        println!(
-            "{material}: level 1 ao {near_ao:.3} sky {near_sky:.3}, level 2 ao {far_ao:.3} sky {far_sky:.3}"
-        );
-        assert!(
-            (near_ao - far_ao).abs() < tolerance && (near_sky - far_sky).abs() < tolerance,
-            "{material}: level 1 bakes ao {near_ao:.3} sky {near_sky:.3}, the stand-in ao {far_ao:.3} sky {far_sky:.3}"
-        );
-    }
+    let [near_ao, near_sky] = shade(
+        1,
+        &[
+            "showcase:window-dark",
+            "showcase:window-dim",
+            "showcase:window-warm",
+            "showcase:window-cold",
+            "showcase:stained-concrete",
+        ],
+    );
+    let [far_ao, far_sky] = shade(2, &["showcase:far-frame"]);
+    println!("level 1 ao {near_ao:.3} sky {near_sky:.3}, level 2 ao {far_ao:.3} sky {far_sky:.3}");
+    assert!(
+        (near_ao - far_ao).abs() < 0.1 && (near_sky - far_sky).abs() < 0.1,
+        "level 1 bakes ao {near_ao:.3} sky {near_sky:.3}, the stand-in ao {far_ao:.3} sky {far_sky:.3}"
+    );
 }

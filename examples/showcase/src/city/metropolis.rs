@@ -5,7 +5,7 @@ use super::{
     BLOCK, Binding, Building, BuildingBuilder, FRAC_PI_2, Instance, KERB, LINER, LOBBY, LOT, PI,
     PITCH, ParamValue, Pose, ROAD, SIDEWALK, SLAB, STOREY, ValidationError,
     alley::GUTTER,
-    palette, spot, standin,
+    far, palette, spot, standin,
     storey::{
         Crown, LANDMARK_CROWN, LANDMARK_LOBBY, PANES, Plan, ROOF_THICKNESS, SKY_HEIGHT, SPIRE,
         Style, TENEMENT, part_id, portals,
@@ -214,17 +214,6 @@ pub(crate) fn storey_groups(mut builder: BuildingBuilder) -> BuildingBuilder {
     builder
 }
 
-/// Glazing a storey's panes pick from, weighted: mostly dark, some lit.
-const WINDOWS: [(&str, f64); 4] = [
-    ("showcase:window-dark", 0.5),
-    ("showcase:window-dim", 0.22),
-    ("showcase:window-warm", 0.16),
-    ("showcase:window-cold", 0.12),
-];
-
-/// The share of storeys dark from end to end: nobody works there any more.
-const DARK_STOREYS: f64 = 0.3;
-
 /// Neon a tower's crown, a sign or a lantern may wear.
 const NEON: [&str; 4] = [
     "showcase:neon-magenta",
@@ -239,19 +228,6 @@ const HOLO: [&str; 3] = [
     "showcase:holo-magenta",
     "showcase:holo-cyan",
 ];
-
-/// The key a roll in `0..1` picks from a weighted list.
-fn weighted(keys: &[(&'static str, f64)], roll: f64) -> &'static str {
-    let total: f64 = keys.iter().map(|(_, weight)| weight).sum();
-    let mut at = roll * total;
-    for (key, weight) in keys {
-        if at < *weight {
-            return key;
-        }
-        at -= weight;
-    }
-    keys.last().map_or("", |(key, _)| key)
-}
 
 /// One of `keys`, by a roll in `0..1`.
 #[allow(
@@ -276,12 +252,14 @@ fn name_hash(name: &str) -> u64 {
 /// `base`'s -Z. A tower is dressed in `spec`'s style; a landmark and a
 /// tenement have their own plans.
 ///
-/// Every storey lights a third of its offices at a time from `WINDOWS`,
-/// seeded by `seed` and the building's `prefix`, a share of them
-/// (`DARK_STOREYS`) stay dark end to end, and the building wears one
-/// neon colour round its crowns. Every level is put in its storey's group —
-/// the lobby in `storey-0` — and a roof or a crown in the group of the storey
-/// it covers, so `builder` must already declare them: see [`storey_groups`].
+/// Every storey lights a third of its offices at a time in the city's lit
+/// pattern ([`far::LIGHTS`]), from the row `lit` starts on, which its far
+/// stand-in lights the same; a share of storeys stay dark end to end; and the
+/// building wears one neon colour round its crowns. Every level is put in its
+/// storey's group — the lobby in `storey-0` — and a roof or a crown in the
+/// group of the storey it covers, so `builder` must already declare them: see
+/// [`storey_groups`]. Returns the builder and how many rows of the pattern the
+/// building's storeys take, from `lit.row` on.
 #[expect(
     clippy::too_many_lines,
     reason = "storey, crown and rooftop placement share one height cursor"
@@ -293,7 +271,8 @@ pub(crate) fn tower(
     base: Pose,
     spec: Spec,
     seed: u64,
-) -> BuildingBuilder {
+    lit: far::Tower,
+) -> (BuildingBuilder, u32) {
     let Spec {
         storeys,
         topper,
@@ -328,7 +307,7 @@ pub(crate) fn tower(
     let mut storey = 0_u32;
     let stack = levels(kind, style, storeys);
     // What the far stand-in draws, level by level, and the placements it
-    // replaces: every level, its ceiling and its roof vents.
+    // replaces: every level, its roof vents, the crown and the topper.
     let mut far: Vec<standin::Level> = Vec::with_capacity(stack.len());
     let mut replaced: Vec<String> = Vec::new();
     let mut top: &Plan = stack[0].plan;
@@ -344,21 +323,17 @@ pub(crate) fn tower(
         }
         .group(&group);
         let floor = i64::from(storey);
-        let mut panes = [standin::PANE_DARK; 3];
         if level.storey {
             instance = instance.material("floor", "showcase:dark-paving");
             if !level.lobby {
                 instance = instance.material("glass", "library:glass");
             }
-            let dark = !level.lobby && hash(seed, floor, 0, 9) < DARK_STOREYS;
-            for ((salt, slot), pane) in (10..).zip(PANES).zip(&mut panes) {
-                let roll = hash(seed, floor, 0, salt);
-                if !dark {
-                    *pane = weighted(&WINDOWS, roll);
-                    instance = instance.material(slot, *pane);
+            for (slot, pane) in PANES.into_iter().zip(lit.panes(storey)) {
+                if pane != far::GLAZINGS[0] {
+                    instance = instance.material(slot, pane);
                 }
             }
-            if dark || hash(seed, floor, 0, 20) < 0.4 {
+            if lit.dark(storey) || hash(seed, floor, 0, 20) < 0.4 {
                 instance = instance.material("strip", "library:dark-recess");
             }
             if kind == Kind::Tenement {
@@ -418,13 +393,13 @@ pub(crate) fn tower(
             } else {
                 standin::Kind::Storey
             },
-            panes,
         });
         // The ceiling hangs at the top of the storey, in the next storey's
         // group with the slab above it, so cutting that storey away shows
         // this one's room.
+        // A ceiling is inside, which every level past the nearest drops, so the
+        // stand-in has nothing of it to replace.
         if let Some(ceiling) = level.ceiling {
-            replaced.push(format!("{id}/ceiling"));
             builder = builder.instance(
                 Instance::new(format!("{id}/ceiling"), ceiling)
                     .placed(local.compose(Pose::at([0.0, level.height - LINER, 0.0])))
@@ -438,33 +413,11 @@ pub(crate) fn tower(
         top = level.plan;
         previous = Some(id);
     }
-    // The far stand-in, at the middle of the stack, for everything but the
-    // crown and the topper.
-    let far_id = format!("city:stand-in-{}", prefix.replace('/', "-"));
-    let (far_part, middle) =
-        standin::part(&far_id, &far, lines).expect("a stand-in built from a validated stack");
-    builder = builder.part(far_part);
-    let mut far_instance = standin::instance(
-        &format!("{prefix}/stand-in"),
-        &far_id,
-        base,
-        middle,
-        replaced,
-    )
-    .material("crown", crown);
-    if kind == Kind::Tenement {
-        far_instance = far_instance.material("clad", "showcase:alley-wall");
-    }
-    builder = builder.instance(far_instance);
     // The crown stands on the last roof, and the topper on the crown's deck.
+    let crown_id = format!("{prefix}/crown");
     let mut edge = 0.0;
-    if let (Some(finish), Some(below)) = (finish, &previous) {
-        builder = builder.instance(
-            Instance::new(format!("{prefix}/crown"), part_id(top, finish.name()))
-                .attach_aligned("bottom", below, "top")
-                .group(storey_group(storey))
-                .material("crown", crown),
-        );
+    if let (Some(finish), Some(_)) = (finish, &previous) {
+        replaced.push(crown_id.clone());
         y += finish.deck(top);
         edge = finish.inset(top);
     }
@@ -475,28 +428,77 @@ pub(crate) fn tower(
     } else {
         [0.0, y, 0.0]
     };
+    replaced.push(format!("{prefix}/top"));
+    let services: Vec<(standin::Service, &str)> = if kind == Kind::Tenement {
+        [-10.0, 10.0]
+            .into_iter()
+            .enumerate()
+            .map(|(index, x)| {
+                if hash(seed, 0, i64::try_from(index).unwrap_or_default(), 92) < 0.5 {
+                    (standin::Service::Access(x), "city:roof-access")
+                } else {
+                    (standin::Service::Plant(x), "city:roof-plant")
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    replaced.extend((0..services.len()).map(|index| format!("{prefix}/roof-service-{index}")));
+    // The far stand-in, at the middle of the stack, for all of it.
+    let far_id = format!("city:stand-in-{}", prefix.replace('/', "-"));
+    let (far_part, middle) = standin::part(
+        &far_id,
+        &standin::Building {
+            levels: &far,
+            lines,
+            tower: lit,
+            crown: finish,
+            topper: Some((topper, at)),
+            services: services.iter().map(|(service, _)| *service).collect(),
+        },
+    )
+    .expect("a stand-in built from a validated stack");
+    builder = builder.part(far_part);
+    let mut far_instance = standin::instance(
+        &format!("{prefix}/stand-in"),
+        &far_id,
+        base,
+        middle,
+        replaced,
+    )
+    .material("crown", crown);
+    let holo = one_of(&HOLO, hash(seed, 0, 0, 2));
+    if topper == Topper::Billboard {
+        far_instance = far_instance.material("holo", holo);
+    }
+    builder = builder.instance(far_instance);
+    if let (Some(finish), Some(below)) = (finish, &previous) {
+        builder = builder.instance(
+            Instance::new(crown_id, part_id(top, finish.name()))
+                .attach_aligned("bottom", below, "top")
+                .group(storey_group(storey))
+                .material("crown", crown),
+        );
+    }
     let mut instance = Instance::new(format!("{prefix}/top"), topper.part())
         .placed(base.compose(Pose::at(at)))
         .group(storey_group(storey));
     if topper == Topper::Billboard {
-        instance = instance.material("holo", one_of(&HOLO, hash(seed, 0, 0, 2)));
+        instance = instance.material("holo", holo);
     }
     builder = builder.instance(instance);
-    if kind == Kind::Tenement {
-        for (index, x) in [-10.0, 10.0].into_iter().enumerate() {
-            let part = if hash(seed, 0, i64::try_from(index).unwrap_or_default(), 92) < 0.5 {
-                "city:roof-access"
-            } else {
-                "city:roof-plant"
-            };
-            builder = builder.instance(
-                Instance::new(format!("{prefix}/roof-service-{index}"), part)
-                    .placed(base.compose(Pose::at([x, y, 0.0])))
-                    .group(storey_group(storey)),
-            );
-        }
+    for (index, (service, part)) in services.into_iter().enumerate() {
+        let x = match service {
+            standin::Service::Access(x) | standin::Service::Plant(x) => x,
+        };
+        builder = builder.instance(
+            Instance::new(format!("{prefix}/roof-service-{index}"), part)
+                .placed(base.compose(Pose::at([x, y, 0.0])))
+                .group(storey_group(storey)),
+        );
     }
-    builder
+    (builder, storey)
 }
 
 /// What stands on one lot.
@@ -652,6 +654,12 @@ struct City {
     blocks: [u32; 2],
     /// The fire-escape stacks already added, by how many escapes they hold.
     stacks: std::collections::BTreeSet<u32>,
+    /// The first row of the lit pattern no building has taken: each takes
+    /// the rows of its storeys from here, so no two light the same offices.
+    rows: i32,
+    /// Each building raised, by its prefix, and the rows it took.
+    #[cfg(test)]
+    taken: Vec<(String, std::ops::Range<i32>)>,
 }
 
 impl City {
@@ -665,6 +673,9 @@ impl City {
             seed,
             blocks,
             stacks: std::collections::BTreeSet::new(),
+            rows: 0,
+            #[cfg(test)]
+            taken: Vec::new(),
         })
     }
 
@@ -937,7 +948,12 @@ impl City {
 
     fn raise(&mut self, prefix: &str, kind: Kind, base: Pose, spec: Spec) {
         let builder = std::mem::replace(&mut self.builder, Building::builder(""));
-        self.builder = tower(builder, prefix, kind, base, spec, self.seed);
+        let lit = far::Tower::from(self.rows);
+        let (builder, storeys) = tower(builder, prefix, kind, base, spec, self.seed, lit);
+        self.builder = builder;
+        self.rows = lit.row + i32::try_from(storeys).unwrap_or(i32::MAX);
+        #[cfg(test)]
+        self.taken.push((prefix.to_owned(), lit.row..self.rows));
     }
 
     /// The alleys of a quad lot: a gutter down each, and on every tower's
@@ -1484,6 +1500,12 @@ impl City {
     }
 
     fn lay(mut self, lots: &[Lot]) -> Result<Building, ValidationError> {
+        self.place(lots);
+        self.builder.build()
+    }
+
+    /// Everything on `lots`, the streets and the bridges, into the builder.
+    fn place(&mut self, lots: &[Lot]) {
         let [nx, nz] = self.blocks;
         self.streets();
         for j in 0..nz {
@@ -1493,7 +1515,6 @@ impl City {
             }
         }
         self.skybridges(lots);
-        self.builder.build()
     }
 }
 
@@ -1784,6 +1805,44 @@ pub fn piece(name: &str) -> Result<Building, ValidationError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// No two buildings of either metropolis light the same storeys, every
+    /// lobby starts on a row that is lit, and the last row stays where a
+    /// float in the shader still tells a millimetre: the rows a city takes
+    /// are its storeys, a few kilometres of facade.
+    #[test]
+    fn every_building_of_a_metropolis_lights_rows_of_its_own() {
+        for blocks in [[4, 4], [8, 8]] {
+            let lots = plan_lots(7, blocks);
+            let mut city = City::new("city:rows", 7, blocks).expect("a city");
+            city.place(&lots);
+            let mut taken = city.taken.clone();
+            assert!(taken.len() > 40, "{blocks:?}: {} buildings", taken.len());
+            taken.sort_by_key(|(_, rows)| rows.start);
+            for pair in taken.windows(2) {
+                assert!(
+                    pair[0].1.end <= pair[1].1.start,
+                    "{} {:?} and {} {:?} share rows",
+                    pair[0].0,
+                    pair[0].1,
+                    pair[1].0,
+                    pair[1].1
+                );
+            }
+            for (prefix, rows) in &taken {
+                assert!(
+                    !far::LIGHTS.dark_row(rows.start),
+                    "{prefix}'s lobby is dark"
+                );
+            }
+            let last = taken.last().map_or(0, |(_, rows)| rows.end);
+            println!("{blocks:?}: {} buildings, rows 0..{last}", taken.len());
+            assert!(
+                f64::from(last) * STOREY < 65_536.0,
+                "{blocks:?}: {last} rows"
+            );
+        }
+    }
 
     #[test]
     fn the_hash_is_a_unit_float_and_deterministic() {

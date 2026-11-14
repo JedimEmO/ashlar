@@ -237,10 +237,13 @@ stack of lobby, floors and a roof per tier, and `tower` places the stack with
 room and one ceiling per storey in that storey's merge group, then the crown on
 the last roof and the topper on the crown's deck. `plan_lots` draws each quad
 tower's style and crown from the seed, as a `Spec`. What varies per storey is
-material, not geometry: `tower` puts `WINDOWS` overrides on the pane slots by
-hash, turns off `DARK_STOREYS` of the storeys and their strips, and binds the
+material, not geometry. The city hands each building its own rows of the lit
+pattern (`far::Tower::from`, starting on a row that is lit), and `tower` binds
+each storey's three pane slots to the glazings `far::LIGHTS` deals that row,
+darkens the strip of a dark row and of a share of the rest, and binds the
 building's one neon colour to `crown` (and to `edge` on landmarks and a third of
-towers). A thousand storeys of one part cost a handful of materials.
+towers). A thousand storeys of one part cost a handful of materials, and the far
+stand-in lights the same windows because it asks `far::LIGHTS` for the same rows.
 
 **Alleys.** Quad-lot towers stand flush with the lot's edges, which leaves a
 six-metre alley east to west and a ten-metre one north to south. `alley_walls`

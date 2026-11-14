@@ -381,8 +381,8 @@ a tenth by default.
 
 A recipe's `StandIn` draws one element or placement past a feature size in place of several
 ([the recipes guide](recipes.md#stand-ins) has the rules).
-The showcase's city towers each place one stand-in at level 2 for their storeys, roof and lobby,
-which takes the metropolis from 9,997 pieces at level 2 to 2,023.
+The showcase's city towers each place one stand-in at level 2 for their storeys, roofs, lobby, crown and topper,
+which takes the metropolis from 9,997 pieces at level 2 to 1,611, and a building's stand-in to three to six pieces.
 The plugin hands over to a stand-in the way it hands over to a cell:
 each piece it replaces runs on by its distance to the farthest stand-in piece, plus one crossfade margin,
 so the replaced storeys fade only once the shell is whole.

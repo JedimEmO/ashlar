@@ -293,6 +293,7 @@ pub fn describe(key: &str) -> &'static str {
         "interior-panelling" => "Lit interior wall panels, sci-fi.",
         "moss-carpet" => "A dense moss carpet.",
         "office-window" => "An office window with blinds, lit or dark by its emissive.",
+        "far-facade" => "A tower's facade drawn for far off, its windows lit one by one.",
         "painted-boards" => "Painted timber boards, weathered at the edges.",
         "painted-metal" => "Painted steel, chipped at the edges.",
         "pantiles" => "Mediterranean S-profile clay pantiles in lapped courses.",

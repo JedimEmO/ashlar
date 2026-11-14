@@ -106,8 +106,8 @@ mod weathering;
 
 pub use ceramics::{ceramic_tile, clay_roof_tiles, fired_clay, lapped_courses, pantiles};
 pub use city::{
-    curtain_wall, holo_sign, interior_panelling, office_window, road, shopfront, stained_concrete,
-    window_band,
+    FAR_FACADE_STEEL, curtain_wall, far_facade, holo_sign, interior_panelling, office_window, road,
+    shopfront, stained_concrete, window_band,
 };
 pub use ground::{asphalt, bitumen_aggregate, rubble};
 pub use hero::{
@@ -223,6 +223,7 @@ pub fn graphs() -> MaterialGraphLibrary {
         stained_concrete(),
         office_window(),
         shopfront(),
+        far_facade(),
         cobblestone(17),
         grass(17),
         moss_carpet(17),
@@ -258,7 +259,7 @@ fn emissive(key: &str) -> [f32; 3] {
         "library:interior-panelling" => [40.0; 3],
         "library:holo-sign" => [22.0; 3],
         "library:office-window" => [1.0, 0.8, 0.55],
-        "library:shopfront" => [1.0; 3],
+        "library:shopfront" | "library:far-facade" => [1.0; 3],
         "library:stained-glass" => [1.6, 1.5, 1.4],
         _ => [0.0; 3],
     }
@@ -349,6 +350,14 @@ pub fn materials() -> ashlar_surface::MaterialLibrary {
                             }),
                             _ => None,
                         },
+                        // Four windows across and four up a repeat, which
+                        // is how the graph lays them out.
+                        window_lights: (key == "library:far-facade").then(|| {
+                            ashlar_surface::WindowLights {
+                                cells: [4, 4],
+                                ..ashlar_surface::WindowLights::default()
+                            }
+                        }),
                         ..MaterialDefinition::default()
                     },
                 )
