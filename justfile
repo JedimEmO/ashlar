@@ -235,3 +235,19 @@ web-content *args:
 [doc('The web demo natively, over the files `just site` staged.')]
 web *args:
     cargo run -j 4 -p ashlar-web -- {{args}}
+
+# Cargo never removes an artefact it has replaced, and every test binary here
+# links Bevy, so `target/debug` grows by a few hundred megabytes per rebuild.
+# This removes incremental caches and linked test and example binaries that no
+# build has touched for `hours`; cargo relinks any it still needs.
+[doc('Delete stale incremental caches and test binaries from target/debug.')]
+sweep hours="12":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd target/debug 2>/dev/null || exit 0
+    before=$(du -sm . | cut -f1)
+    minutes=$(( {{hours}} * 60 ))
+    find incremental -mindepth 1 -maxdepth 1 -type d -mmin +"$minutes" -exec rm -rf {} + 2>/dev/null || true
+    find deps examples -maxdepth 1 -type f -perm -u+x ! -name '*.so' ! -name '*.rlib' ! -name '*.rmeta' ! -name '*.d' -size +20M -mmin +"$minutes" -delete 2>/dev/null || true
+    after=$(du -sm . | cut -f1)
+    echo "target/debug: ${before} MB -> ${after} MB"
