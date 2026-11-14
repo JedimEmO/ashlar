@@ -98,9 +98,14 @@ jobs:
       # module to their ceilings. A failure prints a table of everything over.
       # The time is printed against its ceiling but not enforced: the ceiling
       # was measured on a workstation, not on a runner's cores.
+      #
+      # The restored build cache can carry the directory of an earlier run
+      # without its files, which the checker refuses to replace, so the step
+      # starts from none.
       - name: Budgets
         id: budgets
         run: >
+          rm -rf target/web/assets &&
           target/release/budgets check target/web/assets
           --content target/release/examples/content --threads 4 --time-advisory
           --showcase target/budgets/showcase/buildings
