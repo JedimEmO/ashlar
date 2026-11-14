@@ -375,10 +375,10 @@ pub(super) fn drop_loose(surface: Surface, ground: f64, buried: f64, min_volume:
     }
     let mut lowest = vec![f64::INFINITY; n];
     let mut highest = vec![f64::NEG_INFINITY; n];
-    for i in 0..n {
+    for (i, position) in surface.positions.iter().enumerate() {
         let r = root(&mut parent, i);
-        lowest[r] = lowest[r].min(surface.positions[i].y);
-        highest[r] = highest[r].max(surface.positions[i].y);
+        lowest[r] = lowest[r].min(position.y);
+        highest[r] = highest[r].max(position.y);
     }
     let mut volume = vec![0.0; n];
     for t in surface.indices.as_chunks::<3>().0 {
