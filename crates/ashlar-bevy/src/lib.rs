@@ -193,8 +193,8 @@ pub mod prelude {
     pub use crate::baked::{
         AshlarBuilding, AshlarBuildingSpawned, AshlarCollider, AshlarColliders, AshlarFailed,
         AshlarGltfMount, AshlarImpostor, AshlarPiece, AshlarPlugin, AshlarRootCollider,
-        AshlarShadowCaster, AshlarShadows, AshlarSpaces, AshlarSpawned, BakedBuildingAsset, Bands,
-        MapCopy, MaterialLibraryAsset, level_range,
+        AshlarShadowCaster, AshlarShadows, AshlarSpaces, AshlarSpawnBeyond, AshlarSpawned,
+        BakedBuildingAsset, Bands, MapCopy, MaterialLibraryAsset, level_range,
     };
     pub use crate::environment::{
         AshlarAtmosphere, AshlarSkyDome, AshlarSkyMaterial, AtmosphereCamera, AtmosphereFillLight,
@@ -214,9 +214,10 @@ pub mod prelude {
     pub use crate::levels::AshlarLevelHold;
     pub use crate::portals::{NoPortalCulling, PortalCullingPlugin};
     pub use crate::world::{
-        AshlarLoadedChunks, AshlarWorld, AshlarWorldAssets, AshlarWorldChunk, WORLD_EXTENSION,
-        WorldAssetRetention, WorldManifestAsset, WorldStreamOrigin, WorldStreamingBudget,
-        WorldStreamingPlugin,
+        AshlarChunkReady, AshlarChunkTerrain, AshlarFarChunk, AshlarLoadedChunks, AshlarWorld,
+        AshlarWorldAssets, AshlarWorldChunk, FAR_UNLOAD_FACTOR, WORLD_EXTENSION,
+        WorldAssetRetention, WorldFarRing, WorldManifestAsset, WorldStreamOrigin,
+        WorldStreamingBudget, WorldStreamingPlugin,
     };
     pub use crate::{
         ATTRIBUTE_ASHLAR_FRAME, ATTRIBUTE_ASHLAR_SPLAT, ATTRIBUTE_ASHLAR_SURFACE, MaterialHandle,

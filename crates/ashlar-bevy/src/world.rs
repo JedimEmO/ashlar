@@ -10,6 +10,15 @@
 //! measured to the nearest point of a chunk's square, and chunks come in a few
 //! per frame, nearest first, as [`WorldStreamingBudget`] allows.
 //!
+//! A streamed chunk is spawned hidden and shown on the frame its terrain root
+//! has spawned ([`AshlarChunkReady`]), so nothing on it is drawn floating
+//! before its ground. A world with a [`WorldFarRing`] also spawns the chunks
+//! past its load distance and within the ring, each root with only the pieces
+//! drawn that far away ([`AshlarSpawnBeyond`]), so the world is drawn to the
+//! ring and not cut off at the unload distance. A chunk handing over between
+//! its near and far selves keeps the one it leaves until the one it takes is
+//! ready.
+//!
 //! A world also keeps structure and prop files loaded beyond the chunks that
 //! place them, as its [`WorldAssetRetention`] says ([`AshlarWorldAssets`]). By
 //! default every prop stays loaded for the world's life and a structure from
@@ -30,7 +39,10 @@ use bevy::{
     prelude::*,
 };
 
-use crate::baked::{AshlarBuilding, BakedBuildingAsset, MaterialLibraryAsset, boxed, in_source};
+use crate::baked::{
+    AshlarBuilding, AshlarFailed, AshlarSpawnBeyond, AshlarSpawned, BakedBuildingAsset,
+    MaterialLibraryAsset, boxed, in_source,
+};
 
 /// Two-part file extension matched by [`WorldManifestLoader`] (`"world.ron"`).
 pub const WORLD_EXTENSION: &str = WORLD_MANIFEST_EXTENSION;
@@ -123,6 +135,51 @@ pub struct AshlarWorld {
     /// Which structure and prop files the world keeps loaded beyond the chunks
     /// that place them.
     pub retention: WorldAssetRetention,
+    /// The far ring, or `None` to draw nothing past the unload distance.
+    pub far: Option<WorldFarRing>,
+}
+
+/// How far a far chunk's ring reaches past its own distance, as a multiple: a
+/// far chunk loads within [`WorldFarRing::distance`] and unloads past this
+/// many times it.
+pub const FAR_UNLOAD_FACTOR: f32 = 1.12;
+
+/// What an [`AshlarWorld`] draws past its load distance.
+///
+/// A chunk that is not near and whose square comes within `distance` is
+/// spawned *far*: its terrain, structures and props as usual, but each root
+/// carries [`AshlarSpawnBeyond`] at `load − overhang`, so it spawns only the
+/// pieces drawn that far away: coarse terrain, a structure's far levels, a
+/// tree's coarse levels and impostor.
+///
+/// When the chunk comes within the load distance its near self spawns, and the
+/// far self is despawned on the frame after the near self is ready
+/// ([`AshlarChunkReady`]). Going out past the unload distance is the same the
+/// other way round, so the chunk is never missing for a frame. A far chunk's
+/// roots hold their files as any root does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WorldFarRing {
+    /// Metres from the origin to the nearest point of a chunk's square.
+    pub distance: f32,
+    /// How much nearer than its chunk's square a piece of the chunk may stand,
+    /// in metres: a structure overhanging its chunk, or a pivot at a group's
+    /// centre.
+    pub overhang: f32,
+    /// Far chunks started per frame, across every world. Below one it is taken
+    /// as one.
+    pub chunks_per_frame: usize,
+}
+
+impl WorldFarRing {
+    /// A ring to `distance` with a 20 m overhang and one far chunk a frame.
+    #[must_use]
+    pub const fn new(distance: f32) -> Self {
+        Self {
+            distance,
+            overhang: 20.0,
+            chunks_per_frame: 1,
+        }
+    }
 }
 
 impl AshlarWorld {
@@ -138,6 +195,7 @@ impl AshlarWorld {
             load_distance_override: None,
             unload_distance_override: None,
             retention: WorldAssetRetention::Props,
+            far: None,
         }
     }
 
@@ -145,6 +203,13 @@ impl AshlarWorld {
     #[must_use]
     pub const fn with_retention(mut self, retention: WorldAssetRetention) -> Self {
         self.retention = retention;
+        self
+    }
+
+    /// The same world, drawing `far` past its load distance.
+    #[must_use]
+    pub const fn with_far_ring(mut self, far: WorldFarRing) -> Self {
+        self.far = Some(far);
         self
     }
 }
@@ -190,9 +255,30 @@ pub const RELEASE_FACTOR: f32 = 2.0;
 /// Runtime tracking map of currently active `[cx, cz] -> chunk Entity` children on an [`AshlarWorld`].
 #[derive(Component, Debug, Default)]
 pub struct AshlarLoadedChunks {
-    /// Map from integer chunk coordinates `[cx, cz]` to the spawned [`AshlarWorldChunk`] child entity.
+    /// Near chunks: map from integer chunk coordinates `[cx, cz]` to the
+    /// spawned [`AshlarWorldChunk`] child entity.
     pub active: HashMap<[i32; 2], Entity>,
+    /// Far chunks, spawned by the world's [`WorldFarRing`]. A chunk handing
+    /// over between the two is in both for a frame or a few.
+    pub far: HashMap<[i32; 2], Entity>,
 }
+
+/// On a chunk entity spawned by the far ring, beside its [`AshlarWorldChunk`].
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct AshlarFarChunk;
+
+/// On the terrain root of a streamed chunk, near or far.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct AshlarChunkTerrain;
+
+/// On a chunk entity once its terrain root has spawned, or failed to.
+///
+/// A chunk is spawned with `Visibility::Hidden` and turned
+/// `Visibility::Inherited` in the same frame this arrives, so nothing on it is
+/// drawn before its ground is. A failed terrain reveals the chunk too, with a
+/// warning, so a broken file does not hide a chunk's buildings for good.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct AshlarChunkReady;
 
 /// The structure and prop files an [`AshlarWorld`] holds as its
 /// [`WorldAssetRetention`] says, one strong handle per distinct file.
@@ -427,6 +513,15 @@ impl Plugin for WorldStreamingPlugin {
             .add_systems(
                 Update,
                 (reload_modified_worlds, stream_world_chunks).chain(),
+            )
+            // After the spawn, so a terrain root spawned this frame shows its
+            // chunk this frame. Without `AshlarPlugin` the ordering names a
+            // system that is not there, which Bevy allows.
+            .add_systems(
+                Update,
+                reveal_chunks
+                    .after(crate::baked::spawn_buildings)
+                    .after(stream_world_chunks),
             );
     }
 
@@ -450,7 +545,8 @@ fn reload_modified_worlds(
         };
         for (world, mut loaded, mut assets) in &mut worlds {
             if world.manifest.id() == *id {
-                for (_, chunk_entity) in loaded.active.drain() {
+                let AshlarLoadedChunks { active, far } = &mut *loaded;
+                for (_, chunk_entity) in active.drain().chain(far.drain()) {
                     commands.entity(chunk_entity).despawn();
                 }
                 assets.manifest = None;
@@ -464,18 +560,26 @@ fn reload_modified_worlds(
 /// load distance that are not yet in, up to the [`WorldStreamingBudget`] for
 /// the frame.
 ///
+/// With a [`WorldFarRing`], a chunk past the load distance and within the ring
+/// is spawned far instead, nearest first within the ring's own budget, and a
+/// chunk wanted near or far keeps the self it no longer wants until the one it
+/// wants has [`AshlarChunkReady`].
+///
 /// Distance is to the nearest point of the chunk's square, not to its centre: a
 /// chunk wider than the load distance is in range for as long as the origin
 /// stands on it.
 #[expect(
     clippy::type_complexity,
-    reason = "disjoint ECS queries keep borrows conflict-free"
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "disjoint ECS queries keep borrows conflict-free; one pass decides every chunk's near and far self"
 )]
 fn stream_world_chunks(
     mut commands: Commands,
     server: Res<AssetServer>,
     manifests: Res<Assets<WorldManifestAsset>>,
     budget: Res<WorldStreamingBudget>,
+    ready: Query<(), With<AshlarChunkReady>>,
     origins: Query<(&Transform, Option<&GlobalTransform>), With<WorldStreamOrigin>>,
     cameras: Query<
         (&Transform, Option<&GlobalTransform>),
@@ -499,6 +603,8 @@ fn stream_world_chunks(
 
     // (distance, world, chunk index in its manifest) for every chunk waiting to load.
     let mut waiting: Vec<(f32, Entity, usize)> = Vec::new();
+    // The same for far chunks, with the world's far budget and `load − overhang`.
+    let mut waiting_far: Vec<(f32, Entity, usize, usize, f32)> = Vec::new();
     let mut held_loads = budget.held_loads_per_frame;
     let mut distances = Vec::new();
     for (world_entity, world, world_tf, world_gtf, mut loaded, mut assets) in &mut worlds {
@@ -520,13 +626,49 @@ fn stream_world_chunks(
         for (index, chunk) in manifest.chunks.iter().enumerate() {
             let dist = distance_to_chunk(origin_xz, root_matrix, chunk, manifest.chunk_size);
             distances.push(dist);
-            if let Some(&chunk_entity) = loaded.active.get(&chunk.coords) {
-                if dist > unload_dist {
-                    commands.entity(chunk_entity).despawn();
-                    loaded.active.remove(&chunk.coords);
+            let near = loaded.active.get(&chunk.coords).copied();
+            let far = loaded.far.get(&chunk.coords).copied();
+            let near_wanted = dist <= load_dist || (near.is_some() && dist <= unload_dist);
+            // A chunk already in, near or far, stays far out to the ring's
+            // unload distance; one not in comes in within the ring itself.
+            let far_ring = world.far.filter(|ring| {
+                let reach = if near.is_some() || far.is_some() {
+                    ring.distance * FAR_UNLOAD_FACTOR
+                } else {
+                    ring.distance
+                };
+                !near_wanted && dist <= reach
+            });
+            if near_wanted {
+                match (near, far) {
+                    (None, _) => waiting.push((dist, world_entity, index)),
+                    (Some(near), Some(far)) if ready.contains(near) => {
+                        commands.entity(far).despawn();
+                        loaded.far.remove(&chunk.coords);
+                    }
+                    (Some(_), _) => {}
                 }
-            } else if dist <= load_dist {
-                waiting.push((dist, world_entity, index));
+            } else if let Some(ring) = far_ring {
+                match (far, near) {
+                    (None, _) => waiting_far.push((
+                        dist,
+                        world_entity,
+                        index,
+                        ring.chunks_per_frame.max(1),
+                        load_dist - ring.overhang,
+                    )),
+                    (Some(far), Some(near)) if ready.contains(far) => {
+                        commands.entity(near).despawn();
+                        loaded.active.remove(&chunk.coords);
+                    }
+                    (Some(_), _) => {}
+                }
+            } else {
+                for entity in near.into_iter().chain(far) {
+                    commands.entity(entity).despawn();
+                }
+                loaded.active.remove(&chunk.coords);
+                loaded.far.remove(&chunk.coords);
             }
         }
         assets.catalog.retain(
@@ -555,8 +697,65 @@ fn stream_world_chunks(
             world_entity,
             &world.materials,
             chunk,
+            None,
         );
         loaded.active.insert(chunk.coords, chunk_entity);
+    }
+
+    // Far chunks have their own budget, spent nearest first across every world;
+    // a world's own `chunks_per_frame` caps how many of the frame's it takes.
+    waiting_far.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    let mut started = 0;
+    for &(_, world_entity, index, world_budget, beyond) in &waiting_far {
+        if started >= world_budget {
+            continue;
+        }
+        let Ok((_, world, _, _, mut loaded, _)) = worlds.get_mut(world_entity) else {
+            continue;
+        };
+        let Some(chunk) = manifests
+            .get(&world.manifest)
+            .and_then(|WorldManifestAsset(manifest)| manifest.chunks.get(index))
+        else {
+            continue;
+        };
+        let chunk_entity = spawn_chunk_hierarchy(
+            &mut commands,
+            &server,
+            world_entity,
+            &world.materials,
+            chunk,
+            Some(beyond),
+        );
+        loaded.far.insert(chunk.coords, chunk_entity);
+        started += 1;
+    }
+}
+
+/// Shows each streamed chunk on the frame its terrain root has spawned or
+/// failed: see [`AshlarChunkReady`].
+fn reveal_chunks(
+    mut commands: Commands,
+    terrains: Query<
+        (&ChildOf, Option<&AshlarFailed>),
+        (
+            With<AshlarChunkTerrain>,
+            Or<(With<AshlarSpawned>, With<AshlarFailed>)>,
+        ),
+    >,
+    chunks: Query<&AshlarWorldChunk, Without<AshlarChunkReady>>,
+) {
+    for (child_of, failed) in &terrains {
+        let chunk = child_of.parent();
+        let Ok(AshlarWorldChunk { coords }) = chunks.get(chunk) else {
+            continue;
+        };
+        if let Some(AshlarFailed(reason)) = failed {
+            tracing::warn!("chunk {coords:?} is shown without its terrain, which failed: {reason}");
+        }
+        commands
+            .entity(chunk)
+            .insert((AshlarChunkReady, Visibility::Inherited));
     }
 }
 
@@ -636,6 +835,9 @@ fn placement_transform(p: &PlacedWorldAsset) -> Transform {
     }
 }
 
+/// Spawn one chunk hidden, its terrain root marked [`AshlarChunkTerrain`], and
+/// for a far chunk ([`AshlarFarChunk`]) every root spawning only what is drawn
+/// past `beyond` metres.
 #[expect(
     clippy::cast_possible_truncation,
     reason = "chunk translation narrows from f64 to Bevy f32"
@@ -646,6 +848,7 @@ fn spawn_chunk_hierarchy(
     world_entity: Entity,
     materials: &Handle<MaterialLibraryAsset>,
     chunk: &ashlar::world::ChunkManifest,
+    beyond: Option<f32>,
 ) -> Entity {
     let chunk_entity = commands
         .spawn((
@@ -653,48 +856,41 @@ fn spawn_chunk_hierarchy(
                 coords: chunk.coords,
             },
             Transform::IDENTITY,
-            Visibility::default(),
+            Visibility::Hidden,
             ChildOf(world_entity),
         ))
         .id();
+    if beyond.is_some() {
+        commands.entity(chunk_entity).insert(AshlarFarChunk);
+    }
+    let mut root = |asset: &str, transform: Transform| {
+        let mut root = commands.spawn((
+            AshlarBuilding {
+                building: server.load(asset.to_owned()),
+                materials: materials.clone(),
+            },
+            transform,
+            Visibility::default(),
+            ChildOf(chunk_entity),
+        ));
+        if let Some(beyond) = beyond {
+            root.insert(AshlarSpawnBeyond(beyond));
+        }
+        root.id()
+    };
 
-    commands.spawn((
-        AshlarBuilding {
-            building: server.load(chunk.terrain_asset.clone()),
-            materials: materials.clone(),
-        },
+    let terrain = root(
+        &chunk.terrain_asset,
         Transform::from_xyz(
             chunk.terrain_translation[0] as f32,
             chunk.terrain_translation[1] as f32,
             chunk.terrain_translation[2] as f32,
         ),
-        Visibility::default(),
-        ChildOf(chunk_entity),
-    ));
-
-    for s in &chunk.structures {
-        commands.spawn((
-            AshlarBuilding {
-                building: server.load(s.asset.clone()),
-                materials: materials.clone(),
-            },
-            placement_transform(s),
-            Visibility::default(),
-            ChildOf(chunk_entity),
-        ));
+    );
+    for placed in chunk.structures.iter().chain(&chunk.props) {
+        root(&placed.asset, placement_transform(placed));
     }
-
-    for p in &chunk.props {
-        commands.spawn((
-            AshlarBuilding {
-                building: server.load(p.asset.clone()),
-                materials: materials.clone(),
-            },
-            placement_transform(p),
-            Visibility::default(),
-            ChildOf(chunk_entity),
-        ));
-    }
+    commands.entity(terrain).insert(AshlarChunkTerrain);
 
     chunk_entity
 }
@@ -1076,5 +1272,334 @@ mod tests {
         assert_eq!(active(&app, world).len(), 7);
         app.update();
         assert_eq!(active(&app, world).len(), 9);
+    }
+
+    // ------------------------------------------------------------ far ring
+
+    /// A strip of five 60 m chunks, `[0, 0]` to `[4, 0]`, loading at 20 m and
+    /// unloading at 25 m; from x = 0 their squares are 0, 30, 90, 150 and
+    /// 210 m off.
+    fn strip() -> WorldManifest {
+        manifest(60.0, &[[0, 0], [1, 0], [2, 0], [3, 0], [4, 0]], 20.0, 25.0)
+    }
+
+    /// [`app`] with `ring` on the world.
+    fn ringed(manifest: WorldManifest, origin: Vec3, ring: Option<WorldFarRing>) -> (App, Entity) {
+        let (mut app, world) = app(manifest, origin);
+        app.world_mut()
+            .get_mut::<AshlarWorld>(world)
+            .expect("the world")
+            .far = ring;
+        (app, world)
+    }
+
+    fn far(app: &App, world: Entity) -> Vec<[i32; 2]> {
+        let mut coords: Vec<[i32; 2]> = app
+            .world()
+            .get::<AshlarLoadedChunks>(world)
+            .map(|loaded| loaded.far.keys().copied().collect())
+            .unwrap_or_default();
+        coords.sort_unstable();
+        coords
+    }
+
+    /// The near or the far self of chunk `coords`, if it is in.
+    fn chunk(app: &App, world: Entity, coords: [i32; 2], far: bool) -> Option<Entity> {
+        let loaded = app.world().get::<AshlarLoadedChunks>(world)?;
+        let map = if far { &loaded.far } else { &loaded.active };
+        map.get(&coords).copied()
+    }
+
+    /// The roots under a chunk entity, terrain first.
+    fn roots(app: &App, chunk: Entity) -> Vec<Entity> {
+        app.world()
+            .get::<Children>(chunk)
+            .map(|children| children.iter().collect())
+            .unwrap_or_default()
+    }
+
+    fn terrain(app: &App, chunk: Entity) -> Entity {
+        roots(app, chunk)
+            .into_iter()
+            .find(|&root| app.world().entity(root).contains::<AshlarChunkTerrain>())
+            .expect("every chunk has a terrain root")
+    }
+
+    /// What the plugin's spawn would do for every terrain root not yet spawned,
+    /// as this app has no `AshlarPlugin`.
+    fn spawn_every_terrain(app: &mut App) {
+        let terrains: Vec<Entity> = app
+            .world_mut()
+            .query_filtered::<Entity, (With<AshlarChunkTerrain>, Without<AshlarSpawned>)>()
+            .iter(app.world())
+            .collect();
+        for terrain in terrains {
+            app.world_mut().entity_mut(terrain).insert(AshlarSpawned);
+        }
+    }
+
+    /// Update `frames` times, every terrain spawning as soon as it is asked for.
+    fn settle(app: &mut App, frames: usize) {
+        for _ in 0..frames {
+            app.update();
+            spawn_every_terrain(app);
+        }
+    }
+
+    fn move_origin(app: &mut App, x: f32) {
+        app.world_mut()
+            .query_filtered::<&mut Transform, With<WorldStreamOrigin>>()
+            .single_mut(app.world_mut())
+            .expect("one origin")
+            .translation
+            .x = x;
+    }
+
+    fn visibility(app: &App, entity: Entity) -> Visibility {
+        *app.world()
+            .get::<Visibility>(entity)
+            .expect("a chunk has a visibility")
+    }
+
+    #[test]
+    fn a_far_ring_holds_the_chunks_past_the_load_distance_and_within_its_own() {
+        let (mut app, world) = ringed(strip(), Vec3::ZERO, Some(WorldFarRing::new(200.0)));
+        settle(&mut app, 6);
+        assert_eq!(active(&app, world), vec![[0, 0]]);
+        assert_eq!(
+            far(&app, world),
+            vec![[1, 0], [2, 0], [3, 0]],
+            "30, 90 and 150 m are within the ring, 210 m is not"
+        );
+        for coords in far(&app, world) {
+            let entity = chunk(&app, world, coords, true).expect("in the far map");
+            assert!(app.world().entity(entity).contains::<AshlarFarChunk>());
+        }
+        let near = chunk(&app, world, [0, 0], false).expect("the near chunk");
+        assert!(!app.world().entity(near).contains::<AshlarFarChunk>());
+    }
+
+    #[test]
+    fn far_chunks_stream_within_their_own_budget_nearest_first() {
+        let (mut app, world) = ringed(strip(), Vec3::ZERO, Some(WorldFarRing::new(200.0)));
+        app.update();
+        assert_eq!(
+            active(&app, world),
+            vec![[0, 0]],
+            "the near budget is its own"
+        );
+        assert_eq!(
+            far(&app, world),
+            vec![[1, 0]],
+            "and the far one starts beside it"
+        );
+        app.update();
+        assert_eq!(far(&app, world), vec![[1, 0], [2, 0]]);
+        app.update();
+        assert_eq!(far(&app, world), vec![[1, 0], [2, 0], [3, 0]]);
+        app.update();
+        assert_eq!(far(&app, world).len(), 3, "and no more");
+
+        let mut ring = WorldFarRing::new(200.0);
+        ring.chunks_per_frame = 2;
+        let (mut app, world) = ringed(strip(), Vec3::ZERO, Some(ring));
+        app.update();
+        assert_eq!(far(&app, world), vec![[1, 0], [2, 0]]);
+    }
+
+    #[test]
+    fn a_chunk_coming_near_keeps_its_far_self_until_its_near_self_is_ready() {
+        let (mut app, world) = ringed(strip(), Vec3::ZERO, Some(WorldFarRing::new(200.0)));
+        settle(&mut app, 6);
+        let far_self = chunk(&app, world, [1, 0], true).expect("[1, 0] is far");
+        assert_eq!(visibility(&app, far_self), Visibility::Inherited);
+
+        // At x = 40 the square of [1, 0] is 10 m off: within the load distance.
+        move_origin(&mut app, 40.0);
+        app.update();
+        let near_self = chunk(&app, world, [1, 0], false).expect("its near self spawns");
+        for frame in 0..5 {
+            assert!(
+                app.world().get_entity(far_self).is_ok(),
+                "frame {frame}: the far self is gone before the near self is ready"
+            );
+            assert_eq!(visibility(&app, far_self), Visibility::Inherited);
+            assert_eq!(visibility(&app, near_self), Visibility::Hidden);
+            app.update();
+        }
+        assert_eq!(far(&app, world), vec![[1, 0], [2, 0], [3, 0], [4, 0]]);
+
+        let ground = terrain(&app, near_self);
+        app.world_mut().entity_mut(ground).insert(AshlarSpawned);
+        app.update();
+        assert!(app.world().entity(near_self).contains::<AshlarChunkReady>());
+        assert_eq!(visibility(&app, near_self), Visibility::Inherited);
+        assert!(
+            app.world().get_entity(far_self).is_ok(),
+            "on the frame the near self is shown, the far self still is"
+        );
+        app.update();
+        assert!(
+            app.world().get_entity(far_self).is_err(),
+            "and it is gone the frame after"
+        );
+        assert!(!far(&app, world).contains(&[1, 0]));
+        assert_eq!(chunk(&app, world, [1, 0], false), Some(near_self));
+    }
+
+    #[test]
+    fn a_chunk_going_far_keeps_its_near_self_until_its_far_self_is_ready() {
+        let (mut app, world) = ringed(strip(), Vec3::ZERO, Some(WorldFarRing::new(200.0)));
+        settle(&mut app, 6);
+        let near_self = chunk(&app, world, [0, 0], false).expect("[0, 0] is near");
+
+        // At x = 60 the square of [0, 0] is 30 m off: past the unload distance.
+        move_origin(&mut app, 60.0);
+        app.update();
+        let far_self = chunk(&app, world, [0, 0], true).expect("its far self spawns");
+        assert!(app.world().entity(far_self).contains::<AshlarFarChunk>());
+        for frame in 0..5 {
+            assert!(
+                app.world().get_entity(near_self).is_ok(),
+                "frame {frame}: the near self is gone before the far self is ready"
+            );
+            assert_eq!(visibility(&app, near_self), Visibility::Inherited);
+            assert_eq!(visibility(&app, far_self), Visibility::Hidden);
+            app.update();
+        }
+
+        let ground = terrain(&app, far_self);
+        app.world_mut().entity_mut(ground).insert(AshlarSpawned);
+        app.update();
+        assert_eq!(visibility(&app, far_self), Visibility::Inherited);
+        assert!(app.world().get_entity(near_self).is_ok());
+        app.update();
+        assert!(app.world().get_entity(near_self).is_err());
+        assert!(!active(&app, world).contains(&[0, 0]));
+        assert_eq!(chunk(&app, world, [0, 0], true), Some(far_self));
+    }
+
+    #[test]
+    fn a_far_chunk_unloads_past_its_ring() {
+        let (mut app, world) = ringed(strip(), Vec3::ZERO, Some(WorldFarRing::new(200.0)));
+        settle(&mut app, 6);
+        assert!(far(&app, world).contains(&[3, 0]));
+
+        // The square of [3, 0] spans x 150..210.
+        move_origin(&mut app, -60.0);
+        settle(&mut app, 3);
+        assert!(
+            far(&app, world).contains(&[3, 0]),
+            "210 m: past the ring but inside its unload distance (224 m)"
+        );
+        move_origin(&mut app, -75.0);
+        app.update();
+        assert!(!far(&app, world).contains(&[3, 0]), "225 m: gone");
+    }
+
+    #[test]
+    fn without_a_far_ring_nothing_is_kept_past_the_unload_distance() {
+        let (mut app, world) = ringed(strip(), Vec3::ZERO, None);
+        settle(&mut app, 6);
+        assert_eq!(active(&app, world), vec![[0, 0]]);
+        assert_eq!(far(&app, world), Vec::<[i32; 2]>::new());
+
+        move_origin(&mut app, 40.0);
+        settle(&mut app, 3);
+        assert_eq!(active(&app, world), vec![[0, 0], [1, 0]]);
+        assert_eq!(far(&app, world), Vec::<[i32; 2]>::new());
+
+        let leaving = chunk(&app, world, [0, 0], false).expect("[0, 0] is near");
+        move_origin(&mut app, 60.0);
+        app.update();
+        assert_eq!(
+            active(&app, world),
+            vec![[1, 0]],
+            "despawned on the frame it went"
+        );
+        assert!(app.world().get_entity(leaving).is_err());
+        assert_eq!(far(&app, world), Vec::<[i32; 2]>::new());
+    }
+
+    #[test]
+    fn a_chunk_is_hidden_until_its_terrain_has_spawned_or_failed() {
+        let mut world = manifest(60.0, &[[0, 0], [1, 0]], 100.0, 120.0);
+        for chunk in &mut world.chunks {
+            chunk.structures = vec![placed("keep", "structures/keep.ashlar")];
+            chunk.props = vec![placed("oak", "props/oak.ashlar")];
+        }
+        let (mut app, root) = app(world, Vec3::ZERO);
+        app.update();
+        app.update();
+        let first = chunk(&app, root, [0, 0], false).expect("[0, 0] is in");
+        let second = chunk(&app, root, [1, 0], false).expect("[1, 0] is in");
+
+        for chunk in [first, second] {
+            let ground = terrain(&app, chunk);
+            let others: Vec<Entity> = roots(&app, chunk)
+                .into_iter()
+                .filter(|&r| r != ground)
+                .collect();
+            assert_eq!(others.len(), 2, "a structure and a prop beside the terrain");
+            for other in others {
+                app.world_mut().entity_mut(other).insert(AshlarSpawned);
+            }
+        }
+        for _ in 0..3 {
+            app.update();
+            for chunk in [first, second] {
+                assert_eq!(visibility(&app, chunk), Visibility::Hidden);
+                assert!(!app.world().entity(chunk).contains::<AshlarChunkReady>());
+            }
+        }
+
+        let ground = terrain(&app, first);
+        app.world_mut().entity_mut(ground).insert(AshlarSpawned);
+        app.update();
+        assert_eq!(visibility(&app, first), Visibility::Inherited);
+        assert!(app.world().entity(first).contains::<AshlarChunkReady>());
+        assert_eq!(visibility(&app, second), Visibility::Hidden);
+
+        let ground = terrain(&app, second);
+        app.world_mut()
+            .entity_mut(ground)
+            .insert(crate::baked::AshlarFailed("no such file".into()));
+        app.update();
+        assert_eq!(visibility(&app, second), Visibility::Inherited);
+        assert!(app.world().entity(second).contains::<AshlarChunkReady>());
+    }
+
+    #[test]
+    fn far_roots_spawn_only_what_is_drawn_beyond_the_load_distance() {
+        let mut world = strip();
+        for chunk in &mut world.chunks {
+            chunk.structures = vec![placed("keep", "structures/keep.ashlar")];
+            chunk.props = vec![
+                placed("oak", "props/oak.ashlar"),
+                placed("pine", "props/pine.ashlar"),
+            ];
+        }
+        let mut ring = WorldFarRing::new(200.0);
+        ring.overhang = 5.0;
+        let (mut app, root) = ringed(world, Vec3::ZERO, Some(ring));
+        settle(&mut app, 6);
+        assert_eq!(far(&app, root).len(), 3);
+
+        for coords in far(&app, root) {
+            let entity = chunk(&app, root, coords, true).expect("in the far map");
+            let roots = roots(&app, entity);
+            assert_eq!(roots.len(), 4, "terrain, keep and two trees");
+            for r in roots {
+                assert_eq!(
+                    app.world().get::<AshlarSpawnBeyond>(r),
+                    Some(&AshlarSpawnBeyond(15.0)),
+                    "load 20 less overhang 5"
+                );
+            }
+        }
+        let near = chunk(&app, root, [0, 0], false).expect("[0, 0] is near");
+        for r in roots(&app, near) {
+            assert!(app.world().get::<AshlarSpawnBeyond>(r).is_none());
+        }
     }
 }

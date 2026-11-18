@@ -724,6 +724,30 @@ pub struct AshlarBuilding {
     pub materials: Handle<MaterialLibraryAsset>,
 }
 
+/// On an [`AshlarBuilding`] root: spawn only the pieces that can be drawn at
+/// least `.0` metres from the camera, for a building known to stand at least
+/// that far away. A far chunk's roots carry it ([`crate::world::WorldFarRing`]).
+///
+/// A piece is left out when its band ends there: its [`VisibilityRange`]'s
+/// `end_margin.end` is at most `.0`. A piece with no band (a one-level
+/// asset), an impostor quad whose band reaches past it and a stand-in's
+/// shadow copy are spawned as usual. Joints, colliders, spaces and breakables
+/// are given as usual too, so a far root still answers `AshlarJoints` and
+/// [`AshlarColliders`]; a game that builds physics from them skips roots
+/// carrying this.
+///
+/// It is read once, when the root spawns. Adding or changing it afterwards
+/// changes nothing until the root spawns again.
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+pub struct AshlarSpawnBeyond(pub f32);
+
+impl AshlarSpawnBeyond {
+    /// Whether a piece with band `range` is drawn somewhere past this distance.
+    fn keeps(self, range: Option<&VisibilityRange>) -> bool {
+        range.is_none_or(|range| range.end_margin.end > self.0)
+    }
+}
+
 /// On an [`AshlarBuilding`] entity once its children have been spawned.
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct AshlarSpawned;
@@ -1025,7 +1049,10 @@ pub(crate) struct Spawn {
 )]
 pub(crate) fn spawn_buildings(
     mut commands: Commands,
-    roots: Query<(Entity, &AshlarBuilding), (Without<AshlarSpawned>, Without<AshlarFailed>)>,
+    roots: Query<
+        (Entity, &AshlarBuilding, Option<&AshlarSpawnBeyond>),
+        (Without<AshlarSpawned>, Without<AshlarFailed>),
+    >,
     buildings: Res<Assets<BakedBuildingAsset>>,
     libraries: Res<Assets<MaterialLibraryAsset>>,
     server: Res<AssetServer>,
@@ -1042,7 +1069,9 @@ pub(crate) fn spawn_buildings(
     // Decided per spawn rather than once, because a browser's render device
     // arrives after startup; see `Bands::Auto`.
     let cut = lod.bands.abrupt_on(device.as_deref());
-    for (entity, request) in &roots {
+    for (entity, request, beyond) in &roots {
+        let drawn =
+            |range: Option<&VisibilityRange>| beyond.is_none_or(|beyond| beyond.keeps(range));
         for (id, what) in [
             (request.building.id().untyped(), "building"),
             (request.materials.id().untyped(), "material library"),
@@ -1083,8 +1112,10 @@ pub(crate) fn spawn_buildings(
             }),
         };
         match resolved {
-            Ok(spawn) => {
-                let spawn = Spawn::clone(&spawn);
+            Ok(template) => {
+                // Read by reference: a far root skips most of the pieces, and
+                // nothing it skips is cloned.
+                let spawn: &Spawn = &template;
                 let mut joints = BTreeMap::new();
                 let mut nodes = Vec::with_capacity(spawn.joints.len());
                 let shut = crate::joints::shut_by(
@@ -1097,61 +1128,68 @@ pub(crate) fn spawn_buildings(
                     .map(|(joint, _)| matches!(joint.kind, ashlar::JointKind::Swing { .. }))
                     .collect();
                 commands.entity(entity).with_children(|parent| {
-                    for (joint, colliders) in spawn.joints {
+                    for (joint, colliders) in &spawn.joints {
                         let at = joint.transform_at(joint.position);
                         let was = crate::joints::WasShut(joint.is_shut());
                         let id = joint.id.clone();
-                        let node = parent.spawn((joint, colliders, at, was)).id();
+                        let node = parent
+                            .spawn((joint.clone(), colliders.clone(), at, was))
+                            .id();
                         joints.insert(id, node);
                         nodes.push(node);
                     }
+                    // The band is the template's, filtered before `abrupt` cuts it.
                     for (mesh, material, transform, piece, range, aabb, cast_shadows, joint) in
-                        spawn.pieces
+                        spawn.pieces.iter().filter(|spawn| drawn(spawn.4.as_ref()))
                     {
                         let node = joint.and_then(|at| Some((*nodes.get(at)?, swings[at])));
                         let mut child = match node {
                             Some((node, _)) => parent.commands_mut().spawn((
-                                Mesh3d(mesh),
+                                Mesh3d(mesh.clone()),
                                 Transform::IDENTITY,
-                                piece,
+                                piece.clone(),
                                 ChildOf(node),
                             )),
-                            None => parent.spawn((Mesh3d(mesh), transform, piece)),
+                            None => parent.spawn((Mesh3d(mesh.clone()), *transform, piece.clone())),
                         };
                         if node.is_some_and(|(_, swings)| swings) {
                             child.insert(crate::anti_tiling::AshlarSway);
                         }
                         material.insert(&mut child);
                         if let Some(aabb) = aabb {
-                            child.insert(aabb);
+                            child.insert(*aabb);
                         }
                         if !cast_shadows {
                             child.insert(NotShadowCaster);
                         }
                         if let Some(range) = range {
-                            child.insert(if cut { abrupt(&range) } else { range });
+                            child.insert(if cut { abrupt(range) } else { range.clone() });
                         }
                     }
                     if let Some(layer) = shadows.stand_in_layer {
-                        spawn_shadow_casters(parent, spawn.shadow_casters, layer);
+                        spawn_shadow_casters(parent, &spawn.shadow_casters, layer);
                     }
-                    for (mesh, material, impostor, range) in spawn.impostors {
+                    for (mesh, material, impostor, range) in spawn
+                        .impostors
+                        .iter()
+                        .filter(|spawn| drawn(spawn.3.as_ref()))
+                    {
                         let mut child = parent.spawn((
-                            Mesh3d(mesh),
-                            MeshMaterial3d(material),
+                            Mesh3d(mesh.clone()),
+                            MeshMaterial3d(material.clone()),
                             Transform::IDENTITY,
-                            impostor,
+                            *impostor,
                             NotShadowCaster,
                         ));
                         if let Some(range) = range {
-                            child.insert(if cut { abrupt(&range) } else { range });
+                            child.insert(if cut { abrupt(range) } else { range.clone() });
                         }
                     }
-                    for (scene, transform, mount) in spawn.mounts {
+                    for (scene, transform, mount) in &spawn.mounts {
                         parent.spawn((
-                            bevy::world_serialization::WorldAssetRoot(scene),
-                            transform,
-                            mount,
+                            bevy::world_serialization::WorldAssetRoot(scene.clone()),
+                            *transform,
+                            mount.clone(),
                         ));
                     }
                 });
@@ -1160,8 +1198,8 @@ pub(crate) fn spawn_buildings(
                     broken: std::collections::BTreeSet::new(),
                 };
                 commands.entity(entity).insert((
-                    spawn.spaces,
-                    spawn.colliders,
+                    spawn.spaces.clone(),
+                    spawn.colliders.clone(),
                     crate::joints::AshlarJoints::new(joints),
                     shut,
                     breakables,
@@ -1182,20 +1220,20 @@ pub(crate) fn spawn_buildings(
 /// [`AshlarShadowCaster`].
 fn spawn_shadow_casters(
     parent: &mut bevy::ecs::hierarchy::ChildSpawnerCommands<'_>,
-    casters: Vec<ShadowSpawn>,
+    casters: &[ShadowSpawn],
     layer: usize,
 ) {
     for (mesh, material, transform, piece, aabb) in casters {
         let mut child = parent.spawn((
-            Mesh3d(mesh),
-            transform,
-            piece,
+            Mesh3d(mesh.clone()),
+            *transform,
+            piece.clone(),
             AshlarShadowCaster,
             bevy::camera::visibility::RenderLayers::layer(layer),
         ));
         material.insert(&mut child);
         if let Some(aabb) = aabb {
-            child.insert(aabb);
+            child.insert(*aabb);
         }
     }
 }

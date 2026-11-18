@@ -177,6 +177,13 @@ pub enum PropCollider {
     },
     /// Regular grid heightfield collider (`cols * rows` height samples in
     /// metres relative to `origin.y`).
+    ///
+    /// Between its samples the field is two triangles a cell, split on a
+    /// checkerboard: cell `(i, j)` with `i + j` even runs its diagonal from its
+    /// `(i, j)` corner to its `(i + 1, j + 1)` corner, and an odd cell from
+    /// `(i + 1, j)` to `(i, j + 1)`. That is how `ashlar-terrain` triangulates
+    /// level zero, so [`height_at`](Self::height_at) answers the ground the
+    /// chunk draws up close.
     HeightField {
         /// Minimum XZ corner and base Y elevation in prop space.
         origin: DVec3,
@@ -269,6 +276,87 @@ impl PropCollider {
                 ]
             }
         }
+    }
+
+    /// The ground of a [`HeightField`](Self::HeightField) at prop-space
+    /// `(x, z)`, in prop-space metres (`origin.y` plus the field there).
+    ///
+    /// It is read off the triangle the field's grid draws at that point, split
+    /// on the checkerboard the variant describes, so it is exact on the drawn
+    /// level-zero surface and not a bilinear blend of the four corners. A point
+    /// on a cell's edge belongs to the cell with the lower index, and the far
+    /// edges of the grid still answer. `None` outside the grid, where a corner
+    /// of the cell is not a finite sample, for a field whose sample count does
+    /// not match its grid, and for every other variant.
+    #[must_use]
+    pub fn height_at(&self, x: f64, z: f64) -> Option<f64> {
+        let cell = self.height_cell(x, z)?;
+        Some(cell.base + cell.height())
+    }
+
+    /// The unit upward normal of the triangle [`height_at`](Self::height_at)
+    /// reads, `None` wherever it is.
+    #[must_use]
+    pub fn normal_at(&self, x: f64, z: f64) -> Option<DVec3> {
+        let cell = self.height_cell(x, z)?;
+        let [slope_x, slope_z] = cell.slope();
+        Some(DVec3::new(-slope_x, 1.0, -slope_z).normalize())
+    }
+
+    /// The cell of a height field under `(x, z)`, with the point's place in it.
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "sample counts are u32, and the cell index is floored from a value already checked to lie in the grid"
+    )]
+    fn height_cell(&self, x: f64, z: f64) -> Option<HeightCell> {
+        // A billionth of a cell of slack, so a far edge reached by arithmetic
+        // that rounds a hair past it still answers.
+        const SLACK: f64 = 1e-9;
+        let Self::HeightField {
+            origin,
+            cell_size,
+            cols,
+            rows,
+            heights,
+        } = self
+        else {
+            return None;
+        };
+        let (cols, rows) = (*cols as usize, *rows as usize);
+        if cols < 2 || rows < 2 || heights.len() != cols.saturating_mul(rows) {
+            return None;
+        }
+        let locate = |at: f64, start: f64, size: f64, samples: usize| {
+            let span = (samples - 1) as f64;
+            let cells = (at - start) / size;
+            if !(cells >= -SLACK && cells <= span + SLACK) {
+                return None;
+            }
+            let index = (cells.floor().max(0.0) as usize).min(samples - 2);
+            Some((index, (cells - index as f64).clamp(0.0, 1.0)))
+        };
+        let (column, across) = locate(x, origin.x, cell_size[0], cols)?;
+        let (row, along) = locate(z, origin.z, cell_size[1], rows)?;
+        let sample = |column: usize, row: usize| f64::from(heights[row * cols + column]);
+        let corners = [
+            sample(column, row),
+            sample(column + 1, row),
+            sample(column, row + 1),
+            sample(column + 1, row + 1),
+        ];
+        if !corners.iter().all(|height| height.is_finite()) || !origin.y.is_finite() {
+            return None;
+        }
+        Some(HeightCell {
+            base: origin.y,
+            size: *cell_size,
+            corners,
+            even: (column + row) % 2 == 0,
+            u: across,
+            v: along,
+        })
     }
 
     pub(crate) fn check(&self, path: &str) -> Result<(), ValidationError> {
@@ -371,6 +459,52 @@ impl PropCollider {
                 )
             }
         }
+    }
+}
+
+/// One cell of a height field and a point in it: the cell's four samples
+/// (`(i, j)`, `(i + 1, j)`, `(i, j + 1)`, `(i + 1, j + 1)`), which diagonal
+/// it is split on, and the point's fraction `u` across and `v` along it.
+struct HeightCell {
+    base: f64,
+    size: [f64; 2],
+    corners: [f64; 4],
+    even: bool,
+    u: f64,
+    v: f64,
+}
+
+impl HeightCell {
+    /// The plane of the triangle under the point, as the height at the cell's
+    /// `(i, j)` corner and the rise per cell across `u` and `v`.
+    fn plane(&self) -> [f64; 3] {
+        let [h00, h10, h01, h11] = self.corners;
+        let (u, v) = (self.u, self.v);
+        if self.even {
+            // Diagonal from (i, j) to (i + 1, j + 1).
+            if u >= v {
+                [h00, h10 - h00, h11 - h10]
+            } else {
+                [h00, h11 - h01, h01 - h00]
+            }
+        } else if u + v <= 1.0 {
+            // Diagonal from (i + 1, j) to (i, j + 1), the near triangle.
+            [h00, h10 - h00, h01 - h00]
+        } else {
+            let (rise_u, rise_v) = (h11 - h01, h11 - h10);
+            [h11 - rise_u - rise_v, rise_u, rise_v]
+        }
+    }
+
+    fn height(&self) -> f64 {
+        let [at, rise_u, rise_v] = self.plane();
+        at + rise_u * self.u + rise_v * self.v
+    }
+
+    /// The triangle's rise per metre along X and along Z.
+    fn slope(&self) -> [f64; 2] {
+        let [_, rise_u, rise_v] = self.plane();
+        [rise_u / self.size[0], rise_v / self.size[1]]
     }
 }
 
@@ -725,4 +859,128 @@ struct ManifestLevel {
 struct ManifestPiece {
     material: String,
     mesh: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn field(origin: DVec3, cell_size: [f64; 2], cols: u32, heights: Vec<f32>) -> PropCollider {
+        let rows = u32::try_from(heights.len()).expect("a small field") / cols;
+        PropCollider::HeightField {
+            origin,
+            cell_size,
+            cols,
+            rows,
+            heights,
+        }
+    }
+
+    #[test]
+    fn a_height_field_answers_its_samples_at_its_samples() {
+        let heights: Vec<f32> = (0..9u8).map(f32::from).collect();
+        let collider = field(DVec3::new(-1.0, 0.5, -1.0), [1.0, 1.0], 3, heights);
+        for j in 0..3u8 {
+            for i in 0..3u8 {
+                let (x, z) = (f64::from(i) - 1.0, f64::from(j) - 1.0);
+                let height = collider
+                    .height_at(x, z)
+                    .expect("a sample point is in the grid");
+                let want = 0.5 + f64::from(j * 3 + i);
+                assert!(
+                    (height - want).abs() < 1e-12,
+                    "sample ({i}, {j}) at ({x}, {z}): {height}, want {want}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_height_field_cell_splits_on_the_checkerboard_diagonal() {
+        // Three columns, two rows; only column 1 of row 1 is raised.
+        let collider = field(
+            DVec3::ZERO,
+            [1.0, 1.0],
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        );
+        let height = |x: f64, z: f64| collider.height_at(x, z).expect("inside the grid");
+        // Both cells' centres lie on their own diagonal, which reaches the peak.
+        assert!((height(0.5, 0.5) - 0.5).abs() < 1e-12);
+        assert!((height(1.5, 0.5) - 0.5).abs() < 1e-12);
+        // Off the centres the two diagonals disagree. Cell (0, 0) is even, split
+        // from (0, 0) to (1, 1); the other split would put (0.75, 0.25) at 0.
+        assert!((height(0.75, 0.25) - 0.25).abs() < 1e-12);
+        // Cell (1, 0) is odd, split from (2, 0) to (1, 1); the other split would
+        // put (1.75, 0.25) at 0 and (1.25, 0.75) at 0.5.
+        assert!((height(1.75, 0.25) - 0.25).abs() < 1e-12);
+        assert!((height(1.25, 0.75) - 0.75).abs() < 1e-12);
+    }
+
+    #[test]
+    fn outside_its_grid_a_height_field_has_no_height() {
+        let collider = field(DVec3::new(-1.0, 0.5, -1.0), [1.0, 1.0], 3, vec![0.0; 9]);
+        let mm = 1e-3;
+        assert_eq!(collider.height_at(-1.0 - mm, 0.0), None);
+        assert_eq!(collider.height_at(1.0 + mm, 0.0), None);
+        assert_eq!(collider.height_at(0.0, -1.0 - mm), None);
+        assert_eq!(collider.height_at(0.0, 1.0 + mm), None);
+        assert_eq!(collider.height_at(f64::NAN, 0.0), None);
+        assert_eq!(collider.height_at(1.0, 1.0), Some(0.5));
+        assert_eq!(collider.height_at(1.0, -1.0), Some(0.5));
+        assert_eq!(collider.height_at(-1.0, 1.0), Some(0.5));
+        assert!(collider.normal_at(1.0 + mm, 0.0).is_none());
+
+        let mut broken = vec![0.0; 9];
+        broken[8] = f32::NAN;
+        let broken = field(DVec3::ZERO, [1.0, 1.0], 3, broken);
+        assert_eq!(
+            broken.height_at(1.5, 1.5),
+            None,
+            "the cell with the NaN corner"
+        );
+        assert_eq!(broken.height_at(0.5, 0.5), Some(0.0), "a cell without it");
+
+        let solid = PropCollider::Box {
+            center: DVec3::ZERO,
+            half_extents: DVec3::ONE,
+            rotation: DQuat::IDENTITY,
+        };
+        assert_eq!(solid.height_at(0.0, 0.0), None);
+        let mesh = PropCollider::TriMesh {
+            positions: vec![DVec3::ZERO, DVec3::X, DVec3::Z],
+            indices: vec![[0, 2, 1]],
+        };
+        assert_eq!(mesh.height_at(0.1, 0.1), None);
+        assert!(mesh.normal_at(0.1, 0.1).is_none());
+    }
+
+    #[test]
+    fn the_normal_of_a_height_field_triangle_points_up() {
+        // A ramp rising 30 degrees along +X, on cells of 2 m by 0.5 m so a slope
+        // that forgets the cell size is caught.
+        let rise = 30f64.to_radians().tan();
+        let (cols, rows) = (5u32, 4u32);
+        #[expect(clippy::cast_possible_truncation, reason = "a small test ramp")]
+        let heights = (0..rows)
+            .flat_map(|_| (0..cols).map(move |i| (f64::from(i) * 2.0 * rise) as f32))
+            .collect();
+        let collider = field(DVec3::new(3.0, -2.0, 1.0), [2.0, 0.5], cols, heights);
+        for &(x, z) in &[(3.3, 1.1), (4.9, 1.45), (6.2, 1.7), (9.9, 2.4), (10.5, 2.0)] {
+            let normal = collider.normal_at(x, z).expect("on the ramp");
+            assert!((normal.length() - 1.0).abs() < 1e-12, "unit at ({x}, {z})");
+            assert!(
+                (normal.y - 30f64.to_radians().cos()).abs() < 1e-6,
+                "y = cos 30 at ({x}, {z}): {normal}"
+            );
+            assert!(
+                normal.x < 0.0,
+                "down the slope, toward -X, at ({x}, {z}): {normal}"
+            );
+            assert!(
+                normal.z.abs() < 1e-6,
+                "no tilt across the ramp at ({x}, {z}): {normal}"
+            );
+        }
+    }
 }

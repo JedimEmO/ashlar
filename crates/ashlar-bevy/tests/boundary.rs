@@ -90,6 +90,36 @@ fn the_game_path_links_no_physics_engine() {
     }
 }
 
+/// The template game is what a developer copies, so its own graph is held to
+/// the game path too: its Cargo comment says it builds no kernel and no graph
+/// engine, and its walker is written against the colliders `ashlar-bevy`
+/// gives, with no physics engine. The content step's crates belong to the
+/// other binary, and any of them here means the game builds the tool half.
+#[test]
+fn the_template_game_links_no_kernel_no_graph_engine_and_no_physics_engine() {
+    let names = tree("integration-game", "normal", &[]);
+    assert!(
+        names.contains("ashlar-bevy") && names.contains("bevy"),
+        "{names:?}"
+    );
+    for absent in [
+        "ashlar-manifold",
+        "ashlar-material",
+        "ashlar-content",
+        "ashlar-showcase",
+        "avian3d",
+        "bevy_rapier3d",
+        "rapier3d",
+        "parry3d",
+    ] {
+        assert!(
+            !names.contains(absent),
+            "integration-game links {absent}, so the template game builds what only its \
+             content step or a physics engine of the game's choosing should"
+        );
+    }
+}
+
 #[test]
 fn the_absence_check_sees_the_tool_crates_where_they_are_wired() {
     // The same reading through the edges and the feature that do bring them
