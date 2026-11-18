@@ -39,6 +39,15 @@ fn switchback_first_flight(total_steps: u32) -> u32 {
     total_steps.div_ceil(2)
 }
 
+/// How far a riser's foot stands above the tread or floor below: three times
+/// the depth a coplanar check calls one plane, so it does not share a plane with
+/// the carriage under the flight.
+const RISER_CLEAR: f64 = 0.003;
+
+/// How far a bottom newel post's foot stands above the floor: clear of the
+/// carriage's underside and of the first riser's foot both.
+const NEWEL_CLEAR: f64 = 0.006;
+
 /// Geometry layout of a [`Stair`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum StairShape {
@@ -365,14 +374,21 @@ impl Stair {
                     z_start - nosing,
                 ]))),
             );
+            // Each riser stands a little clear of the tread below it, and the first
+            // as far clear of the floor: a bottom within a millimetre of the
+            // carriage's would fight it for depth where the flight is seen from
+            // under a well.
             risers.push(
-                Geometry::cuboid([tread_w - 0.004, riser - tread_t - 0.002, 0.018]).placed(
-                    pose.compose(Pose::at([
-                        tread_inset + 0.002,
-                        f64::from(i) * riser + 0.001,
-                        z_start + 0.002,
-                    ])),
-                ),
+                Geometry::cuboid([
+                    tread_w - 0.004,
+                    riser - tread_t - RISER_CLEAR - 0.001,
+                    0.018,
+                ])
+                .placed(pose.compose(Pose::at([
+                    tread_inset + 0.002,
+                    f64::from(i) * riser + RISER_CLEAR,
+                    z_start + 0.002,
+                ]))),
             );
         }
 
@@ -400,15 +416,19 @@ impl Stair {
         // the first riser to the top nosing, a full riser below the nosing
         // line, so it is drawn but has no collision: a capsule standing on it
         // would sink into the treads.
+        //
+        // It stands between the stringers, its sides on their inner faces, so its
+        // underside and theirs never share the floor's plane.
+        let (ramp_l, ramp_r) = (stringer_w, self.width - stringer_w);
         let ramp_pts_local = [
-            [0.03, 0.0, -nosing],
-            [self.width - 0.03, 0.0, -nosing],
-            [0.03, rise, run - nosing],
-            [self.width - 0.03, rise, run - nosing],
-            [0.03, 0.0, self.tread_going * 0.6],
-            [self.width - 0.03, 0.0, self.tread_going * 0.6],
-            [0.03, (rise - 0.14).max(0.02), run],
-            [self.width - 0.03, (rise - 0.14).max(0.02), run],
+            [ramp_l, 0.0, -nosing],
+            [ramp_r, 0.0, -nosing],
+            [ramp_l, rise, run - nosing],
+            [ramp_r, rise, run - nosing],
+            [ramp_l, 0.0, self.tread_going * 0.6],
+            [ramp_r, 0.0, self.tread_going * 0.6],
+            [ramp_l, (rise - 0.14).max(0.02), run],
+            [ramp_r, (rise - 0.14).max(0.02), run],
         ];
         let ramp_geom = Geometry::hull(
             ramp_pts_local.map(|p| pose.transform_point(DVec3::from_array(p)).to_array()),
@@ -477,11 +497,16 @@ impl Stair {
                 .standalone(),
             );
 
-            // Newel posts at bottom and top + two balusters per step.
+            // Newel posts at bottom and top + two balusters per step. The bottom
+            // post stands on the stringer and the carriage it is let into, its foot
+            // just above the floor so it does not share their undersides' plane.
             let mut posts = Vec::new();
             posts.push(
-                Geometry::chamfered_cuboid([0.055, self.rail_height + riser * 0.6, 0.055], 0.006)
-                    .placed(pose.compose(Pose::at([rx - 0.0275, 0.0, -0.02]))),
+                Geometry::chamfered_cuboid(
+                    [0.055, self.rail_height + riser * 0.6 - NEWEL_CLEAR, 0.055],
+                    0.006,
+                )
+                .placed(pose.compose(Pose::at([rx - 0.0275, NEWEL_CLEAR, -0.02]))),
             );
             posts.push(
                 Geometry::chamfered_cuboid([0.055, self.rail_height + 0.08, 0.055], 0.006)

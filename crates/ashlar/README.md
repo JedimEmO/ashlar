@@ -147,7 +147,7 @@ entities per cell and gives up instancing to do it.
 
 A part may declare joints (`Joint::hinge`, `slider`, `rotor`, `swing`) and an
 element moves with one through `Element::on_joint`; position zero is the
-geometry as authored, which for a door is shut. A cooked file (version 3)
+geometry as authored, which for a door is shut. A cooked file (version 4)
 stores a jointed element's mesh in its joint's frame and lists one
 `CookedJoint` per placement, so a renderer moves a door by one transform and
 knows which portal it shuts. `Element::fracture` marks an element breakable:

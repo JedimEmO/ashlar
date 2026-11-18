@@ -1059,7 +1059,7 @@ fn a_version_two_file_is_refused() {
     let (baked, _) = hung_door();
     let mut bytes = baked.write_cooked(&tangents).unwrap();
     assert!(CookedBuilding::is_cooked(&bytes));
-    assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 3);
+    assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 4);
     bytes[12..16].copy_from_slice(&2_u32.to_le_bytes());
     assert!(!CookedBuilding::is_cooked(&bytes));
     let error = CookedBuilding::read(&bytes).unwrap_err();

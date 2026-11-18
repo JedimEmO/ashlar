@@ -1,14 +1,19 @@
 //! High-level 2D multi-storey floorplan and room-graph authoring API.
 //!
-//! [`Floorplan`] compiles rectangular [`RoomSpec`] layouts across one or more
+//! [`Floorplan`] compiles polygon [`RoomSpec`] layouts across one or more
 //! [`StoreyPlan`]s into a validated [`Building`]:
 //!
-//! - **Rooms are axis-aligned rectangles.** Walls are boxes whose corners are
-//!   closed for right angles only, and a [`Room`] volume is a box, so an L or
-//!   a rotated room would build with open wedges at its corners, notches where
-//!   partitions meet, and a room volume and floor collision covering its
-//!   notch. Validation refuses such a room, and rooms that overlap, rather
-//!   than emit that.
+//! - **Rooms are simple polygons.** Exterior walls meet at any corner from 60
+//!   to 300 degrees: a right angle is closed by extending one wall by its
+//!   thickness, as a rectangular plan always was, and any other corner is
+//!   mitred. Partitions meet each other at right angles only, and an exterior
+//!   wall at 20 to 160 degrees; a slanted one is pushed into the exterior
+//!   wall until both corners of its end are buried. A room that is not a
+//!   rectangle gets a [`Room`] with a plan
+//!   [outline](crate::Room::outline), so it is a prism and not its box, and a
+//!   non-convex one collides as convex floor pieces. A room with a corner
+//!   under 50 degrees has no cornice, because a closed sweep cannot turn that
+//!   sharply. Rooms that overlap are refused.
 //! - **Non-overlapping wall topology**: room boundaries are split at every
 //!   T-junction and paired so shared interior walls become a single solid
 //!   partition dressed on each side via [`FaceSlots`] and [`ZoneId::Room`], and
@@ -38,13 +43,14 @@
 //! - **Stairwell cutouts**: [`Cutout`] holes pierce structural slabs and
 //!   ceilings using `Geometry::extrude_with_holes` while decomposing slab
 //!   collision into walkable strips around the opening. A cutout must lie in
-//!   one room, clear of its walls, and must not cross a wall of the storey
-//!   below, whose ceiling it pierces.
+//!   one room, an axis-aligned rectangle, clear of its walls, and must not
+//!   cross a wall of the storey below, whose ceiling it pierces; the room
+//!   below it must be a rectangle too.
 //! - **Architectural millwork**: swept 3D mitered door casings, window frames,
 //!   projecting exterior sills, standalone glazing panes, room-clipped
 //!   baseboards and closed-loop ceiling cornices tagged with each room's
-//!   [`ZoneId`]. Cornices follow the face of each wall, stepping where a side
-//!   changes from partition to exterior wall.
+//!   [`ZoneId`]. Cornices, ceilings and baseboards follow the face of each
+//!   wall, stepping where a side changes from partition to exterior wall.
 #![allow(
     clippy::too_many_lines,
     clippy::similar_names,
@@ -56,6 +62,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use glam::{DMat3, DQuat, DVec2, DVec3};
 
+mod walls;
+
+use self::walls::{FaceEdge, WallEnds};
+use crate::footprint::{clean_ring, ring_area, ring_is_simple, rings_overlap};
 use crate::retriangulate::signed_area_2d;
 use crate::{
     Building, BuildingBuilder, CardinalFace, Collision, Element, FaceSlots, Geometry, Instance,
@@ -102,17 +112,27 @@ const CORNICE_DEPTH: f64 = 0.062;
 /// shares an edge with the slab's outline.
 const CUTOUT_CLEARANCE: f64 = 0.01;
 
+/// Shortest side a room may have, in metres.
+const MIN_ROOM_EDGE: f64 = 0.2;
+
+/// Smallest floor a room may have, in square metres.
+const MIN_ROOM_AREA: f64 = 0.5;
+
+/// Sharpest corner a room's cornice can turn, in degrees: a closed sweep
+/// refuses a turn over 133 degrees, which is a corner under 47.
+const MIN_CORNICE_CORNER: f64 = 50.0;
+
 /// One room footprint and its interior surface slots within a [`StoreyPlan`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct RoomSpec {
     /// Unique identifier of this room within the building (used for [`Room`]
     /// and [`ZoneId::Room`]).
     pub id: String,
-    /// Unclosed 2D room boundary `[x, z]` in building metres: the four
-    /// corners of an axis-aligned rectangle, starting at any corner. Winding
-    /// is normalized automatically so either clockwise or counter-clockwise
-    /// input is accepted. Anything else is refused by
-    /// [`Floorplan::into_builder`] (see the module documentation for why).
+    /// Unclosed 2D room boundary `[x, z]` in building metres: a simple
+    /// polygon, starting at any corner, in either winding. Collinear and
+    /// repeated points are dropped. What is left needs at least three corners,
+    /// sides of at least 0.2 m and a floor over 0.5 m²; the angles its walls
+    /// may meet at are in the module documentation.
     pub polygon: Vec<[f64; 2]>,
     /// Material slot applied to this room's interior wall faces.
     pub wall_slot: String,
@@ -150,9 +170,9 @@ impl RoomSpec {
         )
     }
 
-    /// Define a room from an unclosed `[x, z]` loop, which must be the four
-    /// corners of an axis-aligned rectangle; [`Self::rect`] is the usual way
-    /// to write one.
+    /// Define a room from an unclosed `[x, z]` loop, any simple polygon; the
+    /// `polygon` field says what it must be, and [`Self::rect`] writes the
+    /// usual rectangle.
     #[must_use]
     pub fn polygon(
         id: impl Into<String>,
@@ -492,12 +512,19 @@ impl Floorplan {
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError`] if a room is not an axis-aligned rectangle,
-    /// rooms overlap, a storey's slab would cut into the storey below, an
-    /// opening is not finite, does not lie on any wall edge, overlaps another
-    /// or leaves a lintel thinner than 5 cm, a cutout is not inside one room
-    /// clear of its walls or crosses a wall of the storey below, or any
-    /// generated part fails validation.
+    /// Returns [`ValidationError`] if a room is not a simple polygon with
+    /// sides of at least 0.2 m and over 0.5 m² of floor, rooms overlap, an
+    /// exterior corner is outside 60 to 300 degrees, partitions meet at other
+    /// than right angles, a partition meets an exterior wall outside 20 to 160
+    /// degrees or too near its end to be buried in it, a wall is too short for
+    /// the mitres at its ends, a storey's slab would cut into the storey below,
+    /// an opening is not finite, does not fit on one wall run (past any mitre),
+    /// overlaps another or leaves a lintel thinner than 5 cm, a cutout is not
+    /// inside one rectangular room clear of its walls or crosses a wall or a
+    /// room that is not a rectangle on the storey below, or any generated
+    /// part fails validation. A room's error is at
+    /// `storeys[{storey}].rooms[{room}]`, an angle's at the room on the left
+    /// of the wall that meets it, and its reason names the angle and where.
     pub fn into_builder(self) -> Result<BuildingBuilder, ValidationError> {
         require(
             !self.storeys.is_empty(),
@@ -549,12 +576,12 @@ impl Floorplan {
                 .get(s_idx + 1)
                 .map_or(&[], |next| next.cutouts.as_slice());
 
-            // 1. Decompose room boundaries into elementary wall segments split
-            //    at every T-junction vertex, pairing shared interior partitions.
-            let mut walls = decompose_walls(norm_rooms, &s_path)?;
-            self.apply_corner_extensions(&mut walls);
+            // 1. The room boundaries as wall runs split at every junction,
+            //    shared partitions paired, and every corner closed; validation
+            //    did both.
+            let walls = &layout.walls;
 
-            // 3. Match doors and windows onto wall segments and record portals
+            // 2. Match doors and windows onto wall segments and record portals
             //    per room.
             let mut wall_openings: Vec<Vec<WallOpening>> = vec![Vec::new(); walls.len()];
             let mut room_portals: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -568,7 +595,7 @@ impl Floorplan {
                     &d_path,
                     "door position must be finite and its width over 0.3 m",
                 )?;
-                let (w_idx, offset) = match_opening_to_wall(&walls, door.at, door.width, &d_path)?;
+                let (w_idx, offset) = match_opening_to_wall(walls, door.at, door.width, &d_path)?;
                 require(
                     door.height.is_finite()
                         && door.height > 0.2
@@ -608,7 +635,7 @@ impl Floorplan {
                     &w_path,
                     "window position must be finite and its width over 0.15 m",
                 )?;
-                let (w_idx, offset) = match_opening_to_wall(&walls, win.at, win.width, &w_path)?;
+                let (w_idx, offset) = match_opening_to_wall(walls, win.at, win.width, &w_path)?;
                 require(
                     win.sill_height.is_finite()
                         && win.height.is_finite()
@@ -643,11 +670,11 @@ impl Floorplan {
                 }
             }
 
-            // 4. Emit wall parts & instances (shell + walkable colliders + millwork).
+            // 3. Emit wall parts & instances (shell + walkable colliders + millwork).
             for (w_idx, wall) in walls.iter().enumerate() {
                 let mut ops = std::mem::take(&mut wall_openings[w_idx]);
                 ops.sort_by(|a, b| a.centre.total_cmp(&b.centre));
-                validate_non_overlapping_openings(&ops, wall.length, &s_path)?;
+                validate_non_overlapping_openings(&ops, walls::opening_range(wall), &s_path)?;
 
                 let part_id = format!("{}:wall_{}_{w_idx}", self.id, storey.id);
                 let inst_id = format!("wall_{}_{w_idx}", storey.id);
@@ -666,7 +693,7 @@ impl Floorplan {
                 );
             }
 
-            // 5. Emit per-room floor slabs (with cutout holes & walkable split
+            // 4. Emit per-room floor slabs (with cutout holes & walkable split
             //    collision), ceiling panels, swept baseboards, swept cornices,
             //    and `ashlar::Room` volumes.
             for (r_idx, room) in norm_rooms.iter().enumerate() {
@@ -678,7 +705,7 @@ impl Floorplan {
                     room,
                     layout.interiors[r_idx],
                     storey,
-                    &walls,
+                    walls,
                     upper_cutouts,
                 )?;
                 let ceil_part_id = ceil_part.id.clone();
@@ -708,6 +735,14 @@ impl Floorplan {
                 )
                 .placed(Pose::at([min_pt.x, storey.elevation, min_pt.y]))
                 .group(&storey.id);
+                if layout.interiors[r_idx].is_none() {
+                    // Not a rectangle: the room is the prism of its plan.
+                    room_vol = room_vol.with_outline(
+                        room.polygon
+                            .iter()
+                            .map(|&[x, z]| [x - min_pt.x, z - min_pt.y]),
+                    );
+                }
                 if let Some(portals) = room_portals.get(&room.id) {
                     for pid in portals {
                         room_vol = room_vol.portal(pid);
@@ -718,7 +753,7 @@ impl Floorplan {
 
             // Exterior perimeter slab apron under exterior walls so exterior
             // walls sit on solid masonry rather than overhanging air.
-            if let Some(apron_part) = self.build_exterior_slab_apron(&storey.id, &walls)? {
+            if let Some(apron_part) = self.build_exterior_slab_apron(&storey.id, walls)? {
                 let apron_id = apron_part.id.clone();
                 builder = builder.part(apron_part).instance(
                     Instance::new(format!("slab_apron_{}", storey.id), apron_id)
@@ -781,7 +816,6 @@ impl Floorplan {
             )?;
 
             let mut rooms = Vec::with_capacity(storey.rooms.len());
-            let mut rects: Vec<[f64; 4]> = Vec::with_capacity(storey.rooms.len());
             for room in &storey.rooms {
                 let r_path = format!("{s_path}.rooms[{}]", room.id);
                 require(
@@ -789,29 +823,27 @@ impl Floorplan {
                     &r_path,
                     &format!("duplicate room id {:?}", room.id),
                 )?;
-                let corners = axis_aligned_rect(&room.polygon).ok_or_else(|| ValidationError {
-                    path: r_path.clone(),
-                    reason: "room polygon must be the four corners of an axis-aligned \
-                             rectangle; walls close right-angled corners only and a room \
-                             volume is a box"
-                        .into(),
-                })?;
-                let rect = rect_of(&corners);
-                if let Some(other) = rects.iter().position(|&r| rects_overlap(r, rect)) {
-                    return Err(ValidationError {
-                        path: r_path,
-                        reason: format!("room overlaps room {:?}", storey.rooms[other].id),
-                    });
-                }
-                let mut spec = room.clone();
-                spec.polygon = corners;
-                rooms.push(spec);
-                rects.push(rect);
+                rooms.push(normalized_room(room, &r_path)?);
             }
-            let interiors: Vec<[f64; 4]> = (0..rects.len())
-                .map(|r| interior_rect(r, &rects, self.partition_wall_thickness * 0.5))
-                .collect();
+            let (rooms, is_rect): (Vec<RoomSpec>, Vec<bool>) = rooms.into_iter().unzip();
+            let rects: Vec<[f64; 4]> = rooms.iter().map(|room| rect_of(&room.polygon)).collect();
+            refuse_overlapping_rooms(&rooms, &rects, &is_rect, &s_path)?;
 
+            let mut walls = decompose_walls(&rooms, &s_path)?;
+            walls::shape_walls(
+                &mut walls,
+                &rooms,
+                self.exterior_wall_thickness,
+                self.partition_wall_thickness,
+                &s_path,
+            )?;
+            let interiors: Vec<Option<[f64; 4]>> = (0..rooms.len())
+                .map(|r| {
+                    is_rect[r].then(|| {
+                        interior_rect(r, rects[r], &walls, self.partition_wall_thickness * 0.5)
+                    })
+                })
+                .collect();
             for (c_idx, cutout) in storey.cutouts.iter().enumerate() {
                 let c_path = format!("{s_path}.cutouts[{}]", cutout.id);
                 let c = cutout.extent();
@@ -822,9 +854,7 @@ impl Floorplan {
                     &c_path,
                     "cutout must be finite and over 5 cm on each side",
                 )?;
-                let homes: Vec<usize> = (0..rects.len())
-                    .filter(|&r| rects_overlap(rects[r], c))
-                    .collect();
+                let homes = rooms_under(&rooms, &rects, &is_rect, cutout);
                 let clear = |inside: [f64; 4]| {
                     rect_contains(
                         [
@@ -836,8 +866,19 @@ impl Floorplan {
                         c,
                     )
                 };
+                if let [home] = homes[..] {
+                    require(
+                        is_rect[home],
+                        &c_path,
+                        &format!(
+                            "cutout lies in room {:?}, which is not an axis-aligned rectangle; \
+                             a cutout needs a rectangular room",
+                            rooms[home].id
+                        ),
+                    )?;
+                }
                 require(
-                    homes.len() == 1 && clear(interiors[homes[0]]),
+                    homes.len() == 1 && interiors[homes[0]].is_some_and(clear),
                     &c_path,
                     "cutout must lie inside one room, at least 1 cm clear of its wall faces",
                 )?;
@@ -853,9 +894,20 @@ impl Floorplan {
                 if let Some(below) = s_idx.checked_sub(1).map(|i| &layouts[i]) {
                     // The hole pierces the ceiling of whichever room is
                     // under it, which must take it whole.
-                    for (r, &rect) in below.rects.iter().enumerate() {
+                    let is_rect: Vec<bool> = below.interiors.iter().map(Option::is_some).collect();
+                    for r in rooms_under(&below.rooms, &below.rects, &is_rect, cutout) {
+                        let Some(interior) = below.interiors[r] else {
+                            return Err(ValidationError {
+                                path: c_path,
+                                reason: format!(
+                                    "cutout is over room {:?} on the storey below, which is not \
+                                     an axis-aligned rectangle; its ceiling cannot take a hole",
+                                    below.rooms[r].id
+                                ),
+                            });
+                        };
                         require(
-                            !rects_overlap(rect, c) || clear(below.interiors[r]),
+                            clear(interior),
                             &c_path,
                             &format!(
                                 "cutout crosses a wall of room {:?} on the storey below",
@@ -869,6 +921,7 @@ impl Floorplan {
                 rooms,
                 rects,
                 interiors,
+                walls,
             });
         }
         Ok(layouts)
@@ -923,20 +976,35 @@ impl Floorplan {
             front_room.wall_slot.clone()
         };
 
-        let x_start = -wall.extend_start;
-        let x_end = wall.length + wall.extend_end;
+        let ends = WallEnds::of(wall);
 
         let mut p = Part::builder(part_id);
         let wall_box = |xa: f64, xb: f64, ya: f64, yb: f64| {
             Geometry::cuboid([xb - xa, yb - ya, thickness]).placed(Pose::at([xa, ya, z0]))
         };
+        // A piece from `from` to `to`, each `[x on the room face, x on the far
+        // face]`: a box where both ends are square, which is every piece of a
+        // rectangular plan, and the hull of its plan's corners where a mitre
+        // slants an end. A hull keeps its corners exactly where they are given,
+        // so the piece fuses with the boxes beside it; an extrusion goes
+        // through the kernel's cross-sections, which move a corner by a
+        // nanometre and leave the two faces apart.
+        let piece = |from: [f64; 2], to: [f64; 2], ya: f64, yb: f64| {
+            if walls::square(from, to) {
+                return (wall_box(from[0], to[0], ya, yb), Collision::Bounds);
+            }
+            let plan = walls::piece_plan(from, to, z0 + thickness, z0)
+                .expect("validation keeps every wall piece longer than its mitres");
+            (walls::prism(&plan, ya, yb), Collision::Hull)
+        };
 
         if ops.is_empty() {
+            let (shell, collision) = piece(ends.start, ends.end, 0.0, height);
             p = p.element(
-                Element::new("shell", wall_box(x_start, x_end, 0.0, height), &base_slot)
+                Element::new("shell", shell, &base_slot)
                     .face_slots(face_slots)
                     .uv(UvMode::Box)
-                    .collision(Collision::Bounds)
+                    .collision(collision)
                     .with_far(is_exterior),
             );
             return p.build();
@@ -948,21 +1016,18 @@ impl Floorplan {
         // is narrower than a coarse level's feature size, and dropping it
         // would open the wall. A collar's opening still closes at the level
         // its pane goes at.
-        let mut cursor = x_start;
+        let mut cursor = ends.start;
         for (idx, op) in ops.iter().enumerate() {
             let c_lo = op.centre - op.width * 0.5 - COLLAR_PAD;
             let c_hi = op.centre + op.width * 0.5 + COLLAR_PAD;
-            if c_lo - cursor > 1e-4 {
+            if c_lo - cursor[0].min(cursor[1]) > 1e-4 {
+                let (pier, collision) = piece(cursor, [c_lo; 2], 0.0, height);
                 p = p.element(
-                    Element::new(
-                        format!("pier_{idx}"),
-                        wall_box(cursor, c_lo, 0.0, height),
-                        &base_slot,
-                    )
-                    .face_slots(face_slots.clone())
-                    .uv(UvMode::Box)
-                    .collision(Collision::Bounds)
-                    .with_far(is_exterior),
+                    Element::new(format!("pier_{idx}"), pier, &base_slot)
+                        .face_slots(face_slots.clone())
+                        .uv(UvMode::Box)
+                        .collision(collision)
+                        .with_far(is_exterior),
                 );
             }
 
@@ -1081,17 +1146,23 @@ impl Floorplan {
                         .standalone(),
                     );
 
-                    // Back (-Z) casing (either exterior or `back_room`).
+                    // Back (-Z) casing (either exterior or `back_room`). The
+                    // path runs the other way round, which turns the section's
+                    // first axis about; its second keeps its sense, so the
+                    // section is turned half a turn as well. Otherwise the
+                    // casing would sink 2 mm into the wall, its flat edge on
+                    // the plane of the reveal.
                     let back_path = [
                         [x1 + 0.035, 0.0, z0 - 0.01],
                         [x1 + 0.035, yh + 0.035, z0 - 0.01],
                         [x0 - 0.035, yh + 0.035, z0 - 0.01],
                         [x0 - 0.035, 0.0, z0 - 0.01],
                     ];
+                    let back_section = casing_section.map(|[u, v]| [-u, -v]);
                     p = p.element(
                         Element::new(
                             format!("door_casing_back_{idx}"),
-                            Geometry::sweep(casing_section, back_path),
+                            Geometry::sweep(back_section, back_path),
                             &self.trim_slot,
                         )
                         .zone(back_zone.clone())
@@ -1161,15 +1232,16 @@ impl Floorplan {
                 _ => {}
             }
 
-            cursor = c_hi;
+            cursor = [c_hi; 2];
         }
 
-        if x_end - cursor > 1e-4 {
+        if ends.end[0].max(ends.end[1]) - cursor[0] > 1e-4 {
+            let (pier, collision) = piece(cursor, ends.end, 0.0, height);
             p = p.element(
-                Element::new("pier_end", wall_box(cursor, x_end, 0.0, height), &base_slot)
+                Element::new("pier_end", pier, &base_slot)
                     .face_slots(face_slots)
                     .uv(UvMode::Box)
-                    .collision(Collision::Bounds)
+                    .collision(collision)
                     .with_far(is_exterior),
             );
         }
@@ -1186,14 +1258,23 @@ impl Floorplan {
         part_id: &str,
         r_idx: usize,
         room: &RoomSpec,
-        interior: [f64; 4],
+        interior: Option<[f64; 4]>,
         storey: &StoreyPlan,
         walls: &[WallSeg],
         upper_cutouts: &[Cutout],
     ) -> Result<(Part, Part), ValidationError> {
         let mut p = Part::builder(part_id);
         let room_rect = rect_of(&room.polygon);
-        let floor_cutouts = cutouts_in_rect(room_rect, &storey.cutouts);
+        // Validation lets a cutout into a rectangular room only, and a room
+        // that is not one may still share a bounding box with a cutout.
+        let pierced = |cutouts: &[Cutout]| {
+            if interior.is_some() {
+                cutouts_in_rect(room_rect, cutouts)
+            } else {
+                Vec::new()
+            }
+        };
+        let floor_cutouts = pierced(&storey.cutouts);
         let floor_holes: Vec<Vec<[f64; 2]>> = floor_cutouts.iter().map(Cutout::polygon).collect();
         let floor_geom = if floor_holes.is_empty() {
             Geometry::extrude(room.polygon.clone(), self.slab_thickness)
@@ -1206,7 +1287,39 @@ impl Floorplan {
             .top(&room.floor_slot)
             .face_zone(CardinalFace::Top, ZoneId::Room(room.id.clone()));
 
-        if floor_cutouts.is_empty() {
+        let plan = ring_of(&room.polygon);
+        if interior.is_none() && walls::is_convex(&plan) {
+            p = p.element(
+                Element::new("floor_slab", floor_geom, &self.slab_slot)
+                    .face_slots(slab_faces)
+                    .uv(UvMode::Box)
+                    .collision(Collision::Hull),
+            );
+        } else if interior.is_none() {
+            // A hull would fill the notch of a room that is not convex, so it
+            // collides as convex prisms, a centimetre under the floor as the
+            // strips round a cutout are.
+            p = p.element(
+                Element::new("floor_slab", floor_geom, &self.slab_slot)
+                    .face_slots(slab_faces)
+                    .uv(UvMode::Box),
+            );
+            for (s_i, piece) in walls::convex_pieces(&plan).into_iter().enumerate() {
+                p = p.element(
+                    Element::new(
+                        format!("floor_col_{s_i}"),
+                        walls::prism(
+                            &piece.iter().map(DVec2::to_array).collect::<Vec<_>>(),
+                            -self.slab_thickness,
+                            -0.01,
+                        ),
+                        &self.slab_slot,
+                    )
+                    .uv(UvMode::Box)
+                    .collision(Collision::Hull),
+                );
+            }
+        } else if floor_cutouts.is_empty() {
             p = p.element(
                 Element::new("floor_slab", floor_geom, &self.slab_slot)
                     .face_slots(slab_faces)
@@ -1241,13 +1354,20 @@ impl Floorplan {
         // separate part assigned to `storey + 1` so top-down cutaway slicing
         // (`max_storey = s`) lifts the lid off storey `s` cleanly while keeping
         // ceilings `Side::Interior` + `ZoneId::Room` during first-person play.
-        let ceiling_cutouts = cutouts_in_rect(room_rect, upper_cutouts);
+        //
+        // The panel fills the room to the faces of its walls, not to the room
+        // line: half of a partition stands inside the line, and a panel over
+        // it would put its top on the plane of the partition's.
+        let faces = walls::face_edges(r_idx, room, walls, self.partition_wall_thickness * 0.5);
+        let face_ring: Vec<DVec2> = faces.iter().map(|edge| edge.a).collect();
+        let ceiling_cutouts = pierced(upper_cutouts);
         let ceiling_holes: Vec<Vec<[f64; 2]>> =
             ceiling_cutouts.iter().map(Cutout::polygon).collect();
+        let face_plan: Vec<[f64; 2]> = face_ring.iter().map(DVec2::to_array).collect();
         let ceiling_geom = if ceiling_holes.is_empty() {
-            Geometry::extrude(room.polygon.clone(), CEILING_THICKNESS)
+            Geometry::extrude(face_plan, CEILING_THICKNESS)
         } else {
-            Geometry::extrude_with_holes(room.polygon.clone(), ceiling_holes, CEILING_THICKNESS)
+            Geometry::extrude_with_holes(face_plan, ceiling_holes, CEILING_THICKNESS)
         }
         .placed(Pose::at([
             0.0,
@@ -1268,23 +1388,24 @@ impl Floorplan {
         // that room goes without.
         let reach = CORNICE_DEPTH + CUTOUT_CLEARANCE;
         let cornice_clear = ceiling_cutouts.iter().all(|c| {
-            rect_contains(
-                [
-                    interior[0] + reach,
-                    interior[1] + reach,
-                    interior[2] - reach,
-                    interior[3] - reach,
-                ],
-                c.extent(),
-            )
+            interior.is_some_and(|interior| {
+                rect_contains(
+                    [
+                        interior[0] + reach,
+                        interior[1] + reach,
+                        interior[2] - reach,
+                        interior[3] - reach,
+                    ],
+                    c.extent(),
+                )
+            })
         });
-        if room.cornice && cornice_clear {
+        // A closed sweep cannot turn a corner much sharper than this.
+        let cornice_turns = (0..face_ring.len())
+            .all(|k| walls::interior_angle(&face_ring, k).to_degrees() >= MIN_CORNICE_CORNER);
+        if room.cornice && cornice_clear && cornice_turns {
             let y_top = storey.clear_height - CEILING_THICKNESS;
-            let cornice_ring: Vec<[f64; 3]> = self
-                .wall_face_ring(r_idx, room, walls)
-                .into_iter()
-                .map(|v| [v.x, y_top, v.y])
-                .collect();
+            let cornice_ring: Vec<[f64; 3]> = face_ring.iter().map(|v| [v.x, y_top, v.y]).collect();
             let cornice_profile = [
                 [0.0, 0.0],
                 [0.0, -0.065],
@@ -1304,8 +1425,9 @@ impl Floorplan {
         }
         let ceil_part = ceil_builder.build()?;
 
-        // Swept baseboard skirtings along each wall facing this room, neatly
-        // interrupted at doorways and shifted flush against interior partitions.
+        // Swept baseboard skirtings along each wall face of this room, neatly
+        // interrupted at doorways. Each stops short of the faces at its ends,
+        // far enough at a sharp corner that it never reaches its neighbour.
         if room.baseboard {
             let baseboard_profile = [
                 [0.0, 0.0],
@@ -1314,39 +1436,48 @@ impl Floorplan {
                 [0.009, 0.095],
                 [0.0, 0.095],
             ];
-            let mut run_idx = 0usize;
-            for wall in walls {
-                let (p0, p1, inward_shift) = if wall.room_front == r_idx {
-                    let shift = if wall.room_back.is_some() {
-                        self.partition_wall_thickness * 0.5
-                    } else {
-                        0.0
-                    };
-                    (wall.a, wall.b, shift)
-                } else if wall.room_back == Some(r_idx) {
-                    (wall.b, wall.a, self.partition_wall_thickness * 0.5)
+            let trim = |k: usize| {
+                let angle = walls::interior_angle(&face_ring, k);
+                if angle < std::f64::consts::PI - 1e-9 {
+                    (0.016 / (angle * 0.5).tan() + 0.004).max(0.02)
                 } else {
+                    0.02
+                }
+            };
+            let mut run_idx = 0usize;
+            for (
+                k,
+                &FaceEdge {
+                    a: p0,
+                    b: p1,
+                    offset,
+                },
+            ) in faces.iter().enumerate()
+            {
+                let Some(offset) = offset else {
                     continue;
                 };
                 let dir = (p1 - p0).normalize();
                 let inward = DVec2::new(-dir.y, dir.x);
-                let base_a = p0 + inward * inward_shift + dir * 0.02;
-                let len = (p1 - p0).length() - 0.04;
+                let (trim_a, trim_b) = (trim(k), trim((k + 1) % faces.len()));
+                let base_a = p0 + dir * trim_a;
+                let len = (p1 - p0).length() - trim_a - trim_b;
                 if len <= 0.12 {
                     continue;
                 }
 
-                // Collect door intervals along `p0 -> p1`.
+                // Collect door intervals along `p0 -> p1`. A door stands on
+                // the room line, `offset` behind this face.
                 let mut blocked: Vec<[f64; 2]> = storey
                     .doors
                     .iter()
                     .filter_map(|d| {
                         let rel = DVec2::from_array(d.at) - p0;
-                        let perp = rel.dot(inward).abs();
+                        let perp = (rel.dot(inward) + offset).abs();
                         let t = rel.dot(dir);
                         if perp < 0.05 && t > 0.0 && t < (p1 - p0).length() {
                             let half = d.width * 0.5 + 0.07;
-                            Some([(t - half - 0.02).max(0.0), (t + half - 0.02).min(len)])
+                            Some([(t - half - trim_a).max(0.0), (t + half - trim_a).min(len)])
                         } else {
                             None
                         }
@@ -1413,18 +1544,31 @@ impl Floorplan {
             let u_x = DVec3::new(dir.x, 0.0, dir.y);
             let u_z = DVec3::new(-dir.y, 0.0, dir.x);
             let rot = DQuat::from_mat3(&DMat3::from_cols(u_x, DVec3::Y, u_z));
-            let x0 = -wall.extend_start;
-            let x1 = wall.length + wall.extend_end;
+            let ends = WallEnds::of(wall);
             let pose = Pose::at([wall.a.x, -self.slab_thickness, wall.a.y]).rotated(rot);
-            let geom =
-                Geometry::cuboid([x1 - x0, self.slab_thickness, self.exterior_wall_thickness])
-                    .placed(pose.compose(Pose::at([x0, 0.0, -self.exterior_wall_thickness])));
+            let (geom, collision) = if walls::square(ends.start, ends.end) {
+                let (x0, x1) = (ends.start[0], ends.end[0]);
+                (
+                    Geometry::cuboid([x1 - x0, self.slab_thickness, self.exterior_wall_thickness])
+                        .placed(pose.compose(Pose::at([x0, 0.0, -self.exterior_wall_thickness]))),
+                    Collision::Bounds,
+                )
+            } else {
+                // Mitred as the wall above it is.
+                let plan =
+                    walls::piece_plan(ends.start, ends.end, 0.0, -self.exterior_wall_thickness)
+                        .expect("validation keeps every wall longer than its mitres");
+                (
+                    walls::prism(&plan, 0.0, self.slab_thickness).placed(pose),
+                    Collision::Hull,
+                )
+            };
             // Far: the apron is slab-high, thinner than a coarse level's
             // feature size, and without it the facade opens along the floor.
             p = p.element(
                 Element::new(format!("apron_{idx}"), geom, &self.slab_slot)
                     .uv(UvMode::Box)
-                    .collision(Collision::Bounds)
+                    .collision(collision)
                     .far(),
             );
         }
@@ -1436,30 +1580,30 @@ impl Floorplan {
 struct StoreyLayout {
     /// Rooms with their polygons wound counter-clockwise.
     rooms: Vec<RoomSpec>,
-    /// `[x0, z0, x1, z1]` of each room.
+    /// `[x0, z0, x1, z1]` of each room's bounds.
     rects: Vec<[f64; 4]>,
-    /// The part of each room inside its wall faces (see [`interior_rect`]).
-    interiors: Vec<[f64; 4]>,
+    /// For a room that is an axis-aligned rectangle, the part of it inside
+    /// its wall faces (see [`interior_rect`]); `None` for any other room.
+    interiors: Vec<Option<[f64; 4]>>,
+    /// The storey's wall runs with their corners closed.
+    walls: Vec<WallSeg>,
 }
 
-/// The part of room `r` inside its wall faces. Exterior walls stand outside
-/// the room line, so a side that is all exterior keeps it; a partition is
-/// centred on the line, so a side another room touches anywhere is moved in
-/// by half a partition along its whole length.
-fn interior_rect(r: usize, rects: &[[f64; 4]], half_partition: f64) -> [f64; 4] {
-    let [x0, z0, x1, z1] = rects[r];
+/// The part of rectangular room `r` inside its wall faces. Exterior walls
+/// stand outside the room line, so a side that is all exterior keeps it; a
+/// partition is centred on the line, so a side that is a partition anywhere
+/// is moved in by half a partition along its whole length.
+fn interior_rect(r: usize, rect: [f64; 4], walls: &[WallSeg], half_partition: f64) -> [f64; 4] {
+    let [x0, z0, x1, z1] = rect;
     let shared = |along_x: bool, at: f64| {
-        rects.iter().enumerate().any(|(o, &[ox0, oz0, ox1, oz1])| {
-            if o == r {
-                return false;
-            }
-            if along_x {
-                ((oz0 - at).abs() < 1e-6 || (oz1 - at).abs() < 1e-6)
-                    && x1.min(ox1) - x0.max(ox0) > 1e-4
-            } else {
-                ((ox0 - at).abs() < 1e-6 || (ox1 - at).abs() < 1e-6)
-                    && z1.min(oz1) - z0.max(oz0) > 1e-4
-            }
+        walls.iter().any(|w| {
+            (w.room_front == r || w.room_back == Some(r))
+                && w.room_back.is_some()
+                && if along_x {
+                    (w.a.y - at).abs() < 1e-6 && (w.b.y - at).abs() < 1e-6
+                } else {
+                    (w.a.x - at).abs() < 1e-6 && (w.b.x - at).abs() < 1e-6
+                }
         })
     };
     let inset = |is_shared: bool| if is_shared { half_partition } else { 0.0 };
@@ -1478,8 +1622,167 @@ struct WallSeg {
     length: f64,
     room_front: usize,
     room_back: Option<usize>,
+    /// How far a square start reaches back past `a`.
     extend_start: f64,
+    /// How far a square end reaches on past `b`.
     extend_end: f64,
+    /// For a mitred exterior start, where the far face starts along the wall
+    /// (negative at a convex corner); the room face starts at 0.
+    mitre_start: Option<f64>,
+    /// For a mitred exterior end, where the far face ends along the wall; the
+    /// room face ends at the wall's length.
+    mitre_end: Option<f64>,
+}
+
+/// One run of wall as a plan decomposes it: split at every room vertex on it, and paired where two rooms share it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WallRun {
+    /// Where the run starts.
+    pub a: [f64; 2],
+    /// Where the run ends.
+    pub b: [f64; 2],
+    /// The room on the left of `a -> b`.
+    pub front: String,
+    /// The room on the right, or `None` for an exterior wall.
+    pub back: Option<String>,
+}
+
+/// The wall runs of one storey's rooms, in the order `Floorplan` builds them. An opening fits a run when its centre
+/// lies on it and `width / 2 + 0.04` (the reveal collar) stays inside it, past any mitre overhang at its ends.
+///
+/// The angle rules of the module documentation are not checked here; [`Floorplan::into_builder`] checks them.
+///
+/// # Errors
+///
+/// What room validation refuses (path `rooms[{id}]`).
+pub fn wall_runs(rooms: &[RoomSpec]) -> Result<Vec<WallRun>, ValidationError> {
+    let mut seen = BTreeSet::new();
+    let mut normalized = Vec::with_capacity(rooms.len());
+    for room in rooms {
+        let path = format!("rooms[{}]", room.id);
+        require(
+            seen.insert(room.id.as_str()),
+            &path,
+            &format!("duplicate room id {:?}", room.id),
+        )?;
+        normalized.push(normalized_room(room, &path)?);
+    }
+    let (rooms, is_rect): (Vec<RoomSpec>, Vec<bool>) = normalized.into_iter().unzip();
+    let rects: Vec<[f64; 4]> = rooms.iter().map(|room| rect_of(&room.polygon)).collect();
+    refuse_overlapping_rooms(&rooms, &rects, &is_rect, "")?;
+    let walls = decompose_walls(&rooms, "rooms")?;
+    Ok(walls
+        .into_iter()
+        .map(|w| WallRun {
+            a: w.a.to_array(),
+            b: w.b.to_array(),
+            front: rooms[w.room_front].id.clone(),
+            back: w.room_back.map(|r| rooms[r].id.clone()),
+        })
+        .collect())
+}
+
+/// `room` with its polygon cleaned and wound counter-clockwise, and whether
+/// it is an axis-aligned rectangle. A rectangle given as four corners keeps
+/// its corners in the order given, reversed if it was clockwise, so a
+/// rectangular plan builds exactly what it always did.
+fn normalized_room(room: &RoomSpec, path: &str) -> Result<(RoomSpec, bool), ValidationError> {
+    let mut spec = room.clone();
+    let ring = if let Some(corners) = axis_aligned_rect(&room.polygon) {
+        spec.polygon = corners;
+        ring_of(&spec.polygon)
+    } else {
+        require(
+            room.polygon.iter().flatten().all(|v| v.is_finite()),
+            path,
+            "room polygon must be finite",
+        )?;
+        clean_ring(&ring_of(&room.polygon), 1e-6)
+    };
+    require(
+        ring.len() >= 3 && ring_is_simple(&ring),
+        path,
+        "room polygon must be a simple polygon with some area once its repeated and \
+         collinear points are dropped",
+    )?;
+    let area = ring_area(&ring);
+    require(
+        area > MIN_ROOM_AREA,
+        path,
+        &format!("room floor of {area:.3} m² is not over {MIN_ROOM_AREA} m²"),
+    )?;
+    for (k, v) in ring.iter().enumerate() {
+        let next = ring[(k + 1) % ring.len()];
+        let side = v.distance(next);
+        require(
+            side >= MIN_ROOM_EDGE,
+            path,
+            &format!(
+                "room side from [{:.3}, {:.3}] is {side:.3} m, under {MIN_ROOM_EDGE} m",
+                v.x, v.y
+            ),
+        )?;
+    }
+    if axis_aligned_rect(&room.polygon).is_some() {
+        return Ok((spec, true));
+    }
+    spec.polygon = ring.iter().map(DVec2::to_array).collect();
+    let corners = axis_aligned_rect(&spec.polygon);
+    let is_rect = corners.is_some();
+    if let Some(corners) = corners {
+        spec.polygon = corners;
+    }
+    Ok((spec, is_rect))
+}
+
+/// Refuse the first room that shares floor with an earlier one, at
+/// `{path}.rooms[{id}]` (or `rooms[{id}]` when `path` is empty).
+fn refuse_overlapping_rooms(
+    rooms: &[RoomSpec],
+    rects: &[[f64; 4]],
+    is_rect: &[bool],
+    path: &str,
+) -> Result<(), ValidationError> {
+    for (r, room) in rooms.iter().enumerate() {
+        let other = (0..r).find(|&o| {
+            rects_overlap(rects[o], rects[r])
+                && ((is_rect[o] && is_rect[r])
+                    || rings_overlap(&ring_of(&rooms[o].polygon), &ring_of(&room.polygon)))
+        });
+        if let Some(other) = other {
+            let rooms_path = if path.is_empty() {
+                format!("rooms[{}]", room.id)
+            } else {
+                format!("{path}.rooms[{}]", room.id)
+            };
+            return Err(ValidationError {
+                path: rooms_path,
+                reason: format!("room overlaps room {:?}", rooms[other].id),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The rooms a cutout shares floor with.
+fn rooms_under(
+    rooms: &[RoomSpec],
+    rects: &[[f64; 4]],
+    is_rect: &[bool],
+    cutout: &Cutout,
+) -> Vec<usize> {
+    let c = cutout.extent();
+    let hole = ring_of(&cutout.polygon());
+    (0..rooms.len())
+        .filter(|&r| {
+            rects_overlap(rects[r], c)
+                && (is_rect[r] || rings_overlap(&ring_of(&rooms[r].polygon), &hole))
+        })
+        .collect()
+}
+
+fn ring_of(polygon: &[[f64; 2]]) -> Vec<DVec2> {
+    polygon.iter().copied().map(DVec2::from_array).collect()
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1583,97 +1886,12 @@ fn decompose_walls(rooms: &[RoomSpec], path: &str) -> Result<Vec<WallSeg>, Valid
             room_back: back,
             extend_start: 0.0,
             extend_end: 0.0,
+            mitre_start: None,
+            mitre_end: None,
         });
     }
 
     Ok(walls)
-}
-
-impl Floorplan {
-    /// Close the convex corners of the exterior shell, pinwheel fashion.
-    ///
-    /// Exterior walls stand outside the room line, so at a convex corner the
-    /// two walls leave a thickness-square open between their ends. Extending
-    /// the start of the outgoing wall by the thickness fills it exactly,
-    /// because rooms are axis-aligned and every convex turn is a right angle.
-    /// At a reflex corner the two walls already overlap and nothing is added.
-    fn apply_corner_extensions(&self, walls: &mut [WallSeg]) {
-        let snapshot = walls.to_vec();
-        for wall in walls.iter_mut() {
-            if wall.room_back.is_some() {
-                continue;
-            }
-            let curr_dir = (wall.b - wall.a) / wall.length;
-            if let Some(prev) = snapshot
-                .iter()
-                .find(|w| w.room_back.is_none() && w.b.distance(wall.a) < 1e-4)
-            {
-                let prev_dir = (prev.b - prev.a) / prev.length;
-                // Rooms wind counter-clockwise in (x, z), so a left turn is convex.
-                if prev_dir.perp_dot(curr_dir) > 0.5 {
-                    wall.extend_start = self.exterior_wall_thickness;
-                }
-            }
-        }
-    }
-
-    /// The faces of the walls round room `r_idx`, counter-clockwise from the
-    /// corner at its first polygon vertex: the room line itself where the
-    /// wall is exterior, and half a partition in from it where it is shared.
-    /// Where one side changes from one to the other the ring steps across.
-    fn wall_face_ring(&self, r_idx: usize, room: &RoomSpec, walls: &[WallSeg]) -> Vec<DVec2> {
-        let half = self.partition_wall_thickness * 0.5;
-        // This room's sides as directed runs (room on the left) with their offset.
-        let mut runs: Vec<(DVec2, DVec2, f64)> = walls
-            .iter()
-            .filter_map(|w| {
-                if w.room_front == r_idx {
-                    Some((w.a, w.b, if w.room_back.is_some() { half } else { 0.0 }))
-                } else if w.room_back == Some(r_idx) {
-                    Some((w.b, w.a, half))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        // Chain the runs head to tail, starting at the first polygon vertex.
-        let start = DVec2::from_array(room.polygon[0]);
-        let mut ordered = Vec::with_capacity(runs.len());
-        let mut at = start;
-        while let Some(i) = runs.iter().position(|r| r.0.distance(at) < 1e-4) {
-            let run = runs.swap_remove(i);
-            at = run.1;
-            ordered.push(run);
-        }
-        // The runs are sub-edges of the room's own sides, so they always chain.
-        debug_assert!(runs.is_empty(), "room {} sides do not chain", room.id);
-        let inward = |a: DVec2, b: DVec2| {
-            let dir = (b - a).normalize();
-            DVec2::new(-dir.y, dir.x)
-        };
-        let mut ring = Vec::with_capacity(ordered.len() + 2);
-        for i in 0..ordered.len() {
-            let (pa, pb, po) = ordered[(i + ordered.len() - 1) % ordered.len()];
-            let (na, nb, no) = ordered[i];
-            let (n_prev, n_next) = (inward(pa, pb), inward(na, nb));
-            if n_prev.perp_dot(n_next).abs() < 1e-9 {
-                // Straight on: a step if the offset changes, nothing otherwise.
-                if (po - no).abs() > 1e-9 {
-                    ring.push(na + n_prev * po);
-                    ring.push(na + n_next * no);
-                }
-            } else {
-                // A corner: where the two offset faces meet.
-                let det = n_prev.perp_dot(n_next);
-                let offset = DVec2::new(
-                    (po * n_next.y - no * n_prev.y) / det,
-                    (no * n_prev.x - po * n_next.x) / det,
-                );
-                ring.push(na + offset);
-            }
-        }
-        ring
-    }
 }
 
 fn match_opening_to_wall(
@@ -1689,9 +1907,11 @@ fn match_opening_to_wall(
         let rel = pt - wall.a;
         let t = rel.dot(dir);
         let perp = (rel - dir * t).length();
+        // Past any mitre: a collar there would stand clear of the far face.
+        let [lo, hi] = walls::opening_range(wall);
         if perp < 0.05
-            && t >= width * 0.5 + COLLAR_PAD
-            && t <= wall.length - width * 0.5 - COLLAR_PAD
+            && t - lo >= width * 0.5 + COLLAR_PAD
+            && t <= hi - width * 0.5 - COLLAR_PAD
             && best.is_none_or(|(_, _, b_perp)| perp < b_perp)
         {
             best = Some((idx, t, perp));
@@ -1711,14 +1931,14 @@ fn match_opening_to_wall(
 
 fn validate_non_overlapping_openings(
     ops: &[WallOpening],
-    wall_len: f64,
+    [wall_lo, wall_hi]: [f64; 2],
     path: &str,
 ) -> Result<(), ValidationError> {
     for (i, op) in ops.iter().enumerate() {
         let lo = op.centre - op.width * 0.5 - COLLAR_PAD;
         let hi = op.centre + op.width * 0.5 + COLLAR_PAD;
         require(
-            lo >= -1e-6 && hi <= wall_len + 1e-6,
+            lo >= wall_lo - 1e-6 && hi <= wall_hi + 1e-6,
             path,
             &format!("opening {:?} exceeds wall segment bounds", op.id),
         )?;

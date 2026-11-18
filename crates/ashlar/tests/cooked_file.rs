@@ -1,4 +1,4 @@
-//! The cooked building file, version 3: what a game draws, quantised, with its
+//! The cooked building file, version 4: what a game draws, quantised, with its
 //! tangents baked, and none of the recipe. Built by hand, with no kernel.
 #![allow(
     clippy::unwrap_used,
@@ -342,7 +342,7 @@ fn version_one_still_reads_and_the_readers_say_which_they_are() {
     assert!(BakedBuilding::read(&v1).is_ok());
     assert!(matches!(
         BakedBuilding::read(&v2),
-        Err(BakedError::Version(3))
+        Err(BakedError::Version(4))
     ));
     assert!(matches!(
         CookedBuilding::read(&v1),

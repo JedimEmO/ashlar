@@ -1669,7 +1669,9 @@ fn bounds_of(positions: &[DVec3]) -> Option<[DVec3; 2]> {
 
 /// Project one building-space face under the element's own UV mode. `Planar`
 /// and `Box` both become the building-frame box mapping, `Triplanar` uses
-/// un-mirrored world-axis mapping, `Intrinsic` / `TrimBand` preserve the
+/// un-mirrored world-axis mapping, `Slope` lays courses level in the building
+/// frame (an arm of its own, or the fallback would turn it into `Box`),
+/// `Intrinsic` / `TrimBand` preserve the
 /// kernel-tracked intrinsic coordinates `source_uvs`, and a cylinder wraps
 /// about its own axis reached through the inverse of the pose that placed it.
 fn group_uvs(
@@ -1689,6 +1691,7 @@ fn group_uvs(
             ashlar::cylindrical_uvs(local, axis)
         }
         UvMode::Triplanar => ashlar::triplanar_uvs(points),
+        UvMode::Slope => ashlar::slope_uvs(points),
         UvMode::TrimBand {
             v_min,
             v_max,

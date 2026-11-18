@@ -62,9 +62,9 @@ fn sweep_path(element: &Element) -> &[[f64; 3]] {
 }
 
 #[test]
-fn rooms_must_be_axis_aligned_rectangles() {
-    // The walls only close right-angled corners and a `Room` volume is a box,
-    // so an L or a rotated room would build with gaps and a wrong volume.
+fn rooms_must_be_simple_polygons() {
+    // An L and a turned square are rooms now: their corners are closed and
+    // their volumes are prisms. What is not a simple polygon is refused.
     let l_shape = RoomSpec::polygon(
         "l",
         [
@@ -79,8 +79,10 @@ fn rooms_must_be_axis_aligned_rectangles() {
         "floor",
         "ceiling",
     );
-    let error = refusal(floorplan([StoreyPlan::new("g", 0, 0.0, 2.8).room(l_shape)]));
-    assert_eq!(error.path, "storeys[g].rooms[l]");
+    let building = floorplan([StoreyPlan::new("g", 0, 0.0, 2.8).room(l_shape)])
+        .build()
+        .expect("an L is a room");
+    assert_eq!(building.rooms()[0].outline.len(), 6);
 
     let diamond = RoomSpec::polygon(
         "d",
@@ -89,8 +91,35 @@ fn rooms_must_be_axis_aligned_rectangles() {
         "floor",
         "ceiling",
     );
-    let error = refusal(floorplan([StoreyPlan::new("g", 0, 0.0, 2.8).room(diamond)]));
-    assert_eq!(error.path, "storeys[g].rooms[d]");
+    floorplan([StoreyPlan::new("g", 0, 0.0, 2.8).room(diamond)])
+        .build()
+        .expect("a turned square is a room");
+
+    for (id, polygon) in [
+        (
+            "bowtie",
+            vec![[0.0, 0.0], [4.0, 4.0], [4.0, 0.0], [0.0, 4.0]],
+        ),
+        (
+            "sliver",
+            vec![[0.0, 0.0], [4.0, 0.0], [4.0, 0.1], [0.0, 0.1]],
+        ),
+        ("tiny", vec![[0.0, 0.0], [0.6, 0.0], [0.6, 0.6], [0.0, 0.6]]),
+        (
+            "short",
+            vec![[0.0, 0.0], [4.0, 0.0], [4.0, 3.0], [3.9, 3.0], [0.0, 2.9]],
+        ),
+        ("line", vec![[0.0, 0.0], [2.0, 0.0], [4.0, 0.0]]),
+    ] {
+        let room = RoomSpec::polygon(id, polygon, "plaster", "floor", "ceiling");
+        let error = refusal(floorplan([StoreyPlan::new("g", 0, 0.0, 2.8).room(room)]));
+        assert_eq!(
+            error.path,
+            format!("storeys[g].rooms[{id}]"),
+            "{}",
+            error.reason
+        );
+    }
 
     // Clockwise input and any starting corner still make a rectangle.
     let clockwise = RoomSpec::polygon(
