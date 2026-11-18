@@ -1,0 +1,8 @@
+# The browser build of the template game: `trunk build --release` here writes
+# the page, the module and a copy of `assets/` under target/, like every
+# other build product.
+[build]
+target = "index.html"
+dist = "../../target/slice/dist"
+# Relative, so the build works at a domain's root and under a project path.
+public_url = "./"

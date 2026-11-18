@@ -10,6 +10,11 @@ publish = false
 # The game half. `ashlar-bevy` with no features: no geometry kernel, no
 # material graph engine, no C++ toolchain. `cargo tree -e normal -p
 # integration-game` has neither `ashlar-manifold` nor `ashlar-material` in it.
+# A library beside the binary, so the walker and the slice's systems can be
+# tested and driven over cooked files without opening a window.
+[lib]
+path = "src/lib.rs"
+
 [dependencies]
 ashlar-bevy.workspace = true
 bevy = { workspace = true, features = ["default"] }

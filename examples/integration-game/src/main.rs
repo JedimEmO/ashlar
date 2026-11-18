@@ -1,276 +1,224 @@
-//! A game that ships baked ashlar content: one plugin, one component, and the
-//! files `integration-content` wrote into `assets/`.
+//! A game that walks a streamed settlement: the files `integration-content`
+//! wrote into `assets/`, one `AshlarWorld`, and a first-person walker.
 //!
 //! ```text
 //! cargo run --release -p integration-content   # once, and whenever content changes
 //! cargo run --release -p integration-game
 //! ```
 //!
-//! `--screenshot <path>` captures one frame and exits. `--handheld` draws
-//! with `SurfaceQuality::HANDHELD`, the surface shader a phone can afford:
-//! no stochastic lattice and no parallax, so a wall is three texture reads.
-//! The content step gives the adobe the lattice and the roof tiles parallax,
-//! so the walls and the roofs are where the difference shows, and from this
-//! camera it is slight. The log names the quality the app started with.
+//! `W A S D` or the arrows walk and `Shift` runs; a click captures the mouse
+//! and `Esc` lets it go. `E` opens or shuts the door in reach, `R` brings a
+//! storm in or out, `T` pauses the day, `[` and `]` move it an hour and `N`
+//! jumps between noon and night. `P` turns portal culling off and on, `F`
+//! flies the camera free of the walker (`Space` and `C` up and down) and `F3`
+//! hides the HUD.
 //!
-//! The village is one building. A streamed world of many is `AshlarWorld`,
-//! and which files it keeps loaded between chunks is its
-//! `WorldAssetRetention`; `docs/guide/worlds.md` covers both.
-use std::{
-    path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+//! `--webgl2-profile` draws with the browser's choices on a device held to
+//! WebGL2's limits, so a pipeline over them fails here as it would there.
+//! `--handheld` draws with `SurfaceQuality::HANDHELD`. `--tour <dir>` takes
+//! nine stills headless and exits; `--shot <name> --screenshot <path>` takes
+//! one of them, and `--screenshot <path>` with `--at X,Z`, `--yaw DEG`,
+//! `--pitch DEG`, `--lift M` (the camera above the eye), `--hour H`,
+//! `--storm 0|1` and `--doors open|shut` takes any.
+use ashlar_bevy::prelude::{AshlarPlugin, Bands, SurfaceQuality};
+use bevy::{asset::AssetMetaCheck, prelude::*};
+use integration_game::{ASSETS, Options, Profile, SlicePlugin, capture};
 
-use ashlar_bevy::{
-    anti_tiling::SurfaceQuality,
-    prelude::{
-        AshlarAtmosphere, AshlarBuilding, AshlarBuildingSpawned, AshlarColliders, AshlarFailed,
-        AshlarPlugin, AshlarSkyMaterial, AshlarSpaces, AtmosphereCamera, AtmosphereKeyLight,
-        MapCopy, atmosphere_distance_fog, sky_dome_bundle, sky_environment_light_from,
-    },
-};
-use bevy::{
-    anti_alias::fxaa::Fxaa,
-    core_pipeline::tonemapping::Tonemapping,
-    image::CompressedImageFormatSupport,
-    light::CascadeShadowConfigBuilder,
-    pbr::ScreenSpaceAmbientOcclusion,
-    prelude::*,
-    render::{
-        Render, RenderApp, RenderSystems,
-        render_resource::PipelineCache,
-        view::screenshot::{Screenshot, ScreenshotCaptured, save_to_disk},
-    },
-};
+/// The options from the command line. An argument it does not know is
+/// ignored with a warning.
+#[cfg(not(target_arch = "wasm32"))]
+fn options() -> Options {
+    use integration_game::capture::{Doors, Shot};
+    use std::path::PathBuf;
 
-/// The game's asset root, where the content step writes.
-const ASSETS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets");
-
-/// The maps as baked, which every adapter samples.
-const RAW_MAPS: &str = "materials/library.materials.ron";
-
-/// The block-compressed copy, a quarter of the memory where the adapter
-/// samples BC; `integration-content --features bc` writes it.
-const BC_MAPS: &str = "materials-bc/library.materials.ron";
-
-/// The ASTC copy, a quarter of the memory where the adapter samples ASTC and
-/// not BC, which is a phone; `integration-content --features astc` writes it.
-const ASTC_MAPS: &str = "materials-astc/library.materials.ron";
-
-/// The library of each copy of the maps.
-fn library(copy: MapCopy) -> &'static str {
-    match copy {
-        MapCopy::BlockCompressed => BC_MAPS,
-        MapCopy::Astc => ASTC_MAPS,
-        _ => RAW_MAPS,
+    let mut options = Options::default();
+    let mut shot: Option<Shot> = None;
+    let mut arguments = std::env::args().skip(1);
+    let number = |value: Option<String>| value.and_then(|v| v.parse::<f32>().ok());
+    while let Some(argument) = arguments.next() {
+        let custom =
+            |shot: &mut Option<Shot>| shot.get_or_insert_with(Shot::spawn).name = "custom".into();
+        match argument.as_str() {
+            "--webgl2-profile" => options.profile_webgl2 = true,
+            "--handheld" => options.handheld = true,
+            "--screenshot" => options.screenshot = arguments.next().map(PathBuf::from),
+            "--tour" => options.tour = arguments.next().map(PathBuf::from),
+            "--shot" => {
+                let name = arguments.next().unwrap_or_default();
+                shot = Shot::named(&name);
+                if shot.is_none() {
+                    warn!("no shot called {name:?}; taking the spawn");
+                }
+            }
+            "--at" => {
+                let at: Vec<f32> = arguments
+                    .next()
+                    .unwrap_or_default()
+                    .split(',')
+                    .filter_map(|v| v.trim().parse().ok())
+                    .collect();
+                custom(&mut shot);
+                if let (Some(shot), [x, z]) = (shot.as_mut(), at.as_slice()) {
+                    shot.at = [*x, *z];
+                }
+            }
+            "--yaw" | "--pitch" | "--hour" | "--lift" => {
+                let value = number(arguments.next());
+                custom(&mut shot);
+                if let (Some(shot), Some(value)) = (shot.as_mut(), value) {
+                    match argument.as_str() {
+                        "--yaw" => shot.yaw = value.to_radians(),
+                        "--pitch" => shot.pitch = value.to_radians(),
+                        "--lift" => shot.lift = value,
+                        _ => shot.hour = value,
+                    }
+                }
+            }
+            "--storm" => {
+                let storm = arguments.next().as_deref() == Some("1");
+                custom(&mut shot);
+                if let Some(shot) = shot.as_mut() {
+                    shot.storm = storm;
+                }
+            }
+            "--doors" => {
+                let doors = match arguments.next().as_deref() {
+                    Some("open") => Some(Doors::Open),
+                    Some("shut") => Some(Doors::Shut),
+                    _ => None,
+                };
+                custom(&mut shot);
+                if let Some(shot) = shot.as_mut() {
+                    shot.doors = doors;
+                }
+            }
+            other => warn!("unknown argument {other:?}"),
+        }
     }
+    options.shot = shot;
+    options
 }
 
-/// The copies that can be loaded. Natively a copy's library is there or not,
-/// and asking first keeps the asset server from logging a missing file; on the
-/// web a request is the only way to know, so every copy counts and
-/// `fall_back_to_raw_maps` catches the failure.
-fn shipped() -> Vec<MapCopy> {
-    [MapCopy::Raw, MapCopy::BlockCompressed, MapCopy::Astc]
-        .into_iter()
-        .filter(|&copy| {
-            cfg!(target_arch = "wasm32") || Path::new(ASSETS).join(library(copy)).exists()
-        })
-        .collect()
+/// A browser has no command line.
+#[cfg(target_arch = "wasm32")]
+fn options() -> Options {
+    Options::default()
 }
 
-#[derive(Resource)]
-struct Capture(Option<PathBuf>);
-
-fn setup(
-    mut commands: Commands,
-    server: Res<AssetServer>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut sky_materials: ResMut<Assets<AshlarSkyMaterial>>,
-    mut images: ResMut<Assets<Image>>,
-    support: Option<Res<CompressedImageFormatSupport>>,
-    quality: Res<SurfaceQuality>,
-) {
-    let maps = library(MapCopy::best(support.as_deref(), &shipped()));
-    info!("maps: {maps}; surface quality: {:?}", *quality);
-    let atmosphere = AshlarAtmosphere::day();
-    commands.insert_resource(atmosphere);
-    commands.spawn(sky_dome_bundle(
-        &mut meshes,
-        &mut sky_materials,
-        &atmosphere,
-    ));
-
-    // The whole integration: a building, the library it wears, and a place.
-    commands.spawn((
-        AshlarBuilding {
-            building: server.load("buildings/village.ashlar"),
-            materials: server.load(maps),
-        },
-        Transform::default(),
-    ));
-    commands.insert_resource(GlobalAmbientLight {
-        brightness: 70.0,
+/// The device the renderer asks for: WebGL2's limits under the profile, so a
+/// pipeline over them fails natively as it would in a browser.
+#[cfg(not(target_arch = "wasm32"))]
+fn render_plugin(profile: Profile, headless: bool) -> bevy::render::RenderPlugin {
+    use bevy::render::settings::{RenderCreation, WgpuLimits, WgpuSettings};
+    let mut settings = WgpuSettings::default();
+    if profile == Profile::WebGl2 {
+        settings.constrained_limits = Some(WgpuLimits::downlevel_webgl2_defaults());
+    }
+    bevy::render::RenderPlugin {
+        render_creation: RenderCreation::Automatic(Box::new(settings)),
+        synchronous_pipeline_compilation: headless,
         ..default()
-    });
-    commands.spawn((
-        AtmosphereKeyLight::default(),
-        DirectionalLight {
-            illuminance: 14_000.0,
-            shadow_maps_enabled: true,
-            ..default()
-        },
-        CascadeShadowConfigBuilder {
-            num_cascades: 3,
-            maximum_distance: 80.0,
-            first_cascade_far_bound: 14.0,
-            ..default()
-        }
-        .build(),
-        Transform::from_xyz(-10.0, 18.0, -14.0).looking_at(Vec3::ZERO, Vec3::Y),
-    ));
-    commands.spawn((
-        Camera3d::default(),
-        Tonemapping::AcesFitted,
-        Msaa::Off,
-        Fxaa::default(),
-        ScreenSpaceAmbientOcclusion::default(),
-        AtmosphereCamera::default(),
-        atmosphere_distance_fog(&atmosphere, None),
-        sky_environment_light_from(&mut images, &atmosphere, None, None),
-        Transform::from_xyz(18.0, 12.0, 20.0).looking_at(Vec3::new(-2.0, 0.0, -2.0), Vec3::Y),
-    ));
-}
-
-/// What a game does once a building is in: hand its proxies to physics, its
-/// rooms to AI and audio. Here, it says what it got.
-fn report(
-    mut spawned: MessageReader<AshlarBuildingSpawned>,
-    buildings: Query<(&AshlarSpaces, &AshlarColliders)>,
-) {
-    for event in spawned.read() {
-        if let Ok((spaces, colliders)) = buildings.get(event.entity) {
-            info!(
-                "spawned: {} rooms, {} portals, {} collision proxies",
-                spaces.rooms.len(),
-                spaces.portals.len(),
-                colliders.parts.len() + colliders.root.len()
-            );
-        }
     }
 }
 
-/// Load the raw maps when the compressed copy the adapter allows, BC or ASTC,
-/// is not there, and let the plugin try the building again on them.
-fn fall_back_to_raw_maps(
-    mut commands: Commands,
-    server: Res<AssetServer>,
-    mut buildings: Query<(Entity, &mut AshlarBuilding)>,
-) {
-    for (entity, mut building) in &mut buildings {
-        let compressed = building
-            .materials
-            .path()
-            .is_some_and(|path| [BC_MAPS, ASTC_MAPS].map(Path::new).contains(&path.path()));
-        if compressed && server.load_state(&building.materials).is_failed() {
-            info!("no compressed copy of the maps; loading {RAW_MAPS}");
-            building.materials = server.load(RAW_MAPS);
-            commands.entity(entity).remove::<AshlarFailed>();
-        }
-    }
-}
-
-fn fail(failed: Query<&AshlarFailed>, mut exit: MessageWriter<AppExit>) {
-    for failure in &failed {
-        error!(
-            "{}; run `cargo run -p integration-content` first",
-            failure.0
-        );
-        exit.write(AppExit::error());
-    }
-}
-
-/// Whether the render world had no pipeline left to compile on its last
-/// frame. A piece whose pipeline is still compiling is not drawn, and a debug
-/// build compiles the surface shader for seconds.
-#[derive(Resource, Clone, Default)]
-struct PipelinesReady(Arc<AtomicBool>);
-
-fn note_pipelines(cache: Res<PipelineCache>, ready: Res<PipelinesReady>) {
-    ready.0.store(
-        cache.waiting_pipelines().next().is_none(),
-        Ordering::Relaxed,
-    );
-}
-
-/// Frames the village has to be spawned with every pipeline compiled before
-/// the capture: a map uploaded on one frame draws on the next, and shadows
-/// and exposure take a few.
-const SETTLE: u32 = 30;
-
-fn capture(
-    mut commands: Commands,
-    path: Res<Capture>,
-    ready: Res<PipelinesReady>,
-    spawned: Query<(), With<ashlar_bevy::prelude::AshlarSpawned>>,
-    mut settled: Local<u32>,
-) {
-    let Some(path) = path.0.clone() else {
-        return;
+/// The window, or for a headless capture no window, a manual clock at 60 Hz
+/// and a 1280 × 800 image to draw into.
+fn add_host_plugins(app: &mut App, profile: Profile, headless: bool) {
+    let assets = AssetPlugin {
+        file_path: ASSETS.to_owned(),
+        // A `.meta` file is a request per asset and a 404 per request over
+        // HTTP; the content step writes none.
+        meta_check: AssetMetaCheck::Never,
+        ..default()
     };
-    if spawned.is_empty() || !ready.0.load(Ordering::Relaxed) {
-        *settled = 0;
+    #[cfg(not(target_arch = "wasm32"))]
+    if headless {
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_secs_f64(1.0 / 60.0),
+        ))
+        .add_plugins(
+            DefaultPlugins
+                .set(render_plugin(profile, true))
+                .set(assets)
+                .set(WindowPlugin {
+                    primary_window: None,
+                    exit_condition: bevy::window::ExitCondition::DontExit,
+                    ..default()
+                })
+                .disable::<bevy::winit::WinitPlugin>()
+                .disable::<bevy::render::pipelined_rendering::PipelinedRenderingPlugin>(),
+        )
+        .add_plugins(bevy::app::ScheduleRunnerPlugin::run_loop(
+            std::time::Duration::from_millis(1),
+        ));
+        let target =
+            app.world_mut()
+                .resource_mut::<Assets<Image>>()
+                .add(Image::new_target_texture(
+                    1280,
+                    800,
+                    bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb,
+                    None,
+                ));
+        app.insert_resource(capture::RenderTo(target));
         return;
     }
-    *settled += 1;
-    if *settled == SETTLE {
-        commands
-            .spawn(Screenshot::primary_window())
-            .observe(save_to_disk(path))
-            .observe(
-                |_: On<ScreenshotCaptured>, mut exit: MessageWriter<AppExit>| {
-                    exit.write(AppExit::Success);
-                },
-            );
+    let _ = headless;
+    let window = WindowPlugin {
+        primary_window: Some(Window {
+            title: "ashlar — the settlement".into(),
+            canvas: Some("#slice".into()),
+            fit_canvas_to_parent: true,
+            prevent_default_event_handling: true,
+            resolution: (1280, 800).into(),
+            ..default()
+        }),
+        ..default()
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    app.add_plugins(
+        DefaultPlugins
+            .set(render_plugin(profile, false))
+            .set(assets)
+            .set(window),
+    );
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = profile;
+        app.add_plugins(DefaultPlugins.set(assets).set(window));
     }
 }
 
 fn main() {
-    let mut arguments = std::env::args().skip(1);
-    let mut screenshot = None;
-    let mut quality = SurfaceQuality::FULL;
-    while let Some(argument) = arguments.next() {
-        match argument.as_str() {
-            "--screenshot" => screenshot = arguments.next().map(PathBuf::from),
-            "--handheld" => quality = SurfaceQuality::HANDHELD,
-            _ => {}
-        }
-    }
-    let ready = PipelinesReady::default();
+    let options = options();
+    let profile = if cfg!(target_arch = "wasm32") || options.profile_webgl2 {
+        Profile::WebGl2
+    } else {
+        Profile::Desktop
+    };
+    let headless = options.headless();
     let mut app = App::new();
-    app
+    if options.handheld {
         // Before the plugin, so the surface shader is compiled this way from
         // the first frame; changing it later recompiles every surface pipeline.
-        .insert_resource(quality)
-        .add_plugins((
-            DefaultPlugins.set(AssetPlugin {
-                file_path: ASSETS.to_owned(),
-                ..default()
-            }),
-            AshlarPlugin::default(),
-        ))
-        .insert_resource(Capture(screenshot))
-        .insert_resource(ready.clone())
-        .add_systems(Startup, setup)
-        .add_systems(
-            Update,
-            ((fall_back_to_raw_maps, fail).chain(), report, capture),
-        );
-    app.sub_app_mut(RenderApp)
-        .insert_resource(ready)
-        .add_systems(Render, note_pipelines.in_set(RenderSystems::Cleanup));
+        app.insert_resource(SurfaceQuality::HANDHELD);
+    }
+    add_host_plugins(&mut app, profile, headless);
+    app.add_plugins((
+        AshlarPlugin {
+            // A browser cuts between levels; so does its profile natively.
+            bands: if profile == Profile::WebGl2 {
+                Bands::Abrupt
+            } else {
+                Bands::Auto
+            },
+            ..default()
+        },
+        SlicePlugin { profile, headless },
+    ));
+    let captures = options.captures();
+    if !captures.is_empty() {
+        app.add_plugins(capture::plugin(captures));
+    }
     app.run();
 }

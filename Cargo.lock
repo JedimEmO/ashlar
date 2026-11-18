@@ -497,6 +497,8 @@ dependencies = [
  "ashlar-world",
  "bevy",
  "flate2",
+ "integration-content",
+ "integration-game",
  "ron",
  "serde",
 ]
@@ -3705,6 +3707,11 @@ dependencies = [
  "ashlar",
  "ashlar-content",
  "ashlar-material",
+ "ashlar-organic",
+ "ashlar-showcase",
+ "ashlar-terrain",
+ "ashlar-world",
+ "ron",
 ]
 
 [[package]]

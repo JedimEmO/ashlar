@@ -15,14 +15,36 @@ default = []
 bc = ["ashlar-content/bc"]
 astc = ["ashlar-content/astc"]
 
+# The library is the content step as functions, so a tool or a test can cook
+# the settlement or read its numbers; the binary runs it into the game's
+# assets.
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "integration-content"
+path = "src/main.rs"
+
 # A game copies this crate and the one beside it. This is the tool half: it
 # links the geometry kernel and the material graph engine, and runs on a
 # developer's machine or a build server, never in the game.
+#
+# `ashlar-showcase` stands in for a game's kit crate: the keep yard, the timber
+# cottage, the stone bridge and the material library come from it. A game that
+# copies the template swaps it for its own kit.
 [dependencies]
 ashlar.workspace = true
 ashlar-content.workspace = true
 ashlar-material.workspace = true
+ashlar-organic.workspace = true
+ashlar-showcase.workspace = true
+ashlar-terrain.workspace = true
+ashlar-world.workspace = true
 anyhow.workspace = true
+
+[dev-dependencies]
+# The cooked world's test reads the written material library back.
+ron.workspace = true
 
 [lints]
 workspace = true

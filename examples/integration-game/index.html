@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>ashlar — the settlement</title>
+    <!-- The game, built in release; the content step's files are copied
+         beside it as `assets/`, which is where the game reads them. -->
+    <link data-trunk rel="rust" data-bin="integration-game" data-cargo-profile="release" />
+    <link data-trunk rel="copy-dir" href="assets" />
+    <style>
+      html, body { margin: 0; height: 100%; background: #0c0e12; overflow: hidden; }
+      canvas#slice { display: block; width: 100%; height: 100%; outline: none; }
+    </style>
+  </head>
+  <body>
+    <canvas id="slice" tabindex="0"></canvas>
+    <script>
+      // Keys go to the canvas once the module has started.
+      addEventListener("TrunkApplicationStarted", () => document.getElementById("slice").focus());
+    </script>
+  </body>
+</html>
