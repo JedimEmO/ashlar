@@ -79,7 +79,7 @@
             ],
         ),
         "keep-yard": (
-            cooked: (raw: 1358817, gzip: 831598),
+            cooked: (raw: 1358762, gzip: 831397),
             maps_raw: (disk: 9951922, gpu: 44214896),
             maps_bc: (disk: 6948955, gpu: 11054912),
             maps_astc: (disk: 7001913, gpu: 11054912),
@@ -139,7 +139,7 @@
             maps_bc: (disk: 6409214, gpu: 10093512),
             maps_astc: (disk: 6584756, gpu: 10093512),
             levels: [
-                (pieces: 205, batches: 200, materials: 17, meshes: 200, triangles: 34978),
+                (pieces: 205, batches: 200, materials: 17, meshes: 200, triangles: 34943),
                 (pieces: 63, batches: 60, materials: 11, meshes: 60, triangles: 8390),
                 (pieces: 37, batches: 33, materials: 9, meshes: 33, triangles: 4318),
             ],
@@ -147,9 +147,9 @@
     },
     showcase: {
         "alpine": (
-            cooked: (raw: 6103698, gzip: 4058272),
+            cooked: (raw: 6102667, gzip: 4057569),
             levels: [
-                (pieces: 162, batches: 149, materials: 24, meshes: 149, triangles: 157263),
+                (pieces: 162, batches: 149, materials: 24, meshes: 149, triangles: 157259),
             ],
         ),
         "grove": (
@@ -167,7 +167,7 @@
             ],
         ),
         "river-hamlet": (
-            cooked: (raw: 9608497, gzip: 5910564),
+            cooked: (raw: 9608497, gzip: 5910515),
             levels: [
                 (pieces: 963, batches: 909, materials: 38, meshes: 909, triangles: 296224),
             ],
@@ -175,13 +175,13 @@
         "river-kingdom": (
             cooked: (raw: 19781377, gzip: 12382990),
             levels: [
-                (pieces: 1634, batches: 1434, materials: 47, meshes: 1433, triangles: 540206),
+                (pieces: 1634, batches: 1434, materials: 47, meshes: 1433, triangles: 540188),
             ],
         ),
         "villa": (
-            cooked: (raw: 1033879, gzip: 580700),
+            cooked: (raw: 1032859, gzip: 580016),
             levels: [
-                (pieces: 135, batches: 121, materials: 17, meshes: 121, triangles: 35262),
+                (pieces: 135, batches: 121, materials: 17, meshes: 121, triangles: 35227),
                 (pieces: 40, batches: 28, materials: 15, meshes: 28, triangles: 8705),
                 (pieces: 17, batches: 17, materials: 9, meshes: 17, triangles: 3355),
             ],
@@ -191,8 +191,8 @@
     // `slice-stats`: counts and bytes, as tight as the cooked figures.
     chunk_spawns: {
         "integration-settlement": (
-            near: (roots: 43, pieces: 399, joints: 10, materials: 35, terrain_bytes: 300722, file_bytes: 3095762),
-            far: (roots: 43, pieces: 152, joints: 10, materials: 35, terrain_bytes: 300722, file_bytes: 3095762),
+            near: (roots: 43, pieces: 396, joints: 10, materials: 35, terrain_bytes: 300722, file_bytes: 3095707),
+            far: (roots: 43, pieces: 152, joints: 10, materials: 35, terrain_bytes: 300722, file_bytes: 3095707),
         ),
     },
     // Native walk spikes on one workstation, from `just spikes`: plus

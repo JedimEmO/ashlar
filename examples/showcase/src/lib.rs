@@ -12,6 +12,7 @@ pub mod keep;
 pub mod library;
 pub mod materials;
 pub mod organic;
+pub mod parametric;
 pub mod scifi;
 pub mod sheet;
 pub mod villa;
@@ -84,12 +85,14 @@ pub enum Scene {
     /// Multi-lobe hero asset gallery: gothic groin vault, stained glass, lofted boat hull,
     /// glazed amphorae, carved oak furniture, forged weapons & catenary chains.
     HeroGallery,
+    /// Generated buildings on six kinds of lot along a street, and a courtyard block.
+    ParametricStreet,
 }
 
 impl Scene {
     /// Every scene: the name the preview and the content step use, the scene,
     /// and a heading for the gallery.
-    pub const ALL: [(&'static str, Self, &'static str); 27] = [
+    pub const ALL: [(&'static str, Self, &'static str); 28] = [
         ("basic", Self::Basic, "Primitive fixture"),
         ("facade", Self::Facade, "Facade bay"),
         ("entrance", Self::Entrance, "Service entrance"),
@@ -148,6 +151,11 @@ impl Scene {
             "hero-gallery",
             Self::HeroGallery,
             "Hero asset & multi-lobe surface gallery",
+        ),
+        (
+            "parametric-street",
+            Self::ParametricStreet,
+            "Generated buildings on six kinds of lot",
         ),
     ];
 
@@ -541,6 +549,7 @@ pub fn building(scene: Scene) -> Result<Building, ValidationError> {
         Scene::KeepYard => return yard::building(),
         Scene::StoneBridge => return hamlet::stone_arch_bridge(),
         Scene::HeroGallery => return hero_gallery::building(),
+        Scene::ParametricStreet => return parametric::building(),
         Scene::Basic => return example::building(),
         Scene::ScifiKit => return scifi::kit_scene(),
         Scene::ScifiOutpost => return scifi::outpost(),

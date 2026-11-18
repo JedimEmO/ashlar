@@ -1,5 +1,10 @@
 //! Metropolitan corporate kit: podium, curtain bays and a separate service spine.
 //! Proportions and finishes belong to this content, never to the geometry backend.
+use std::collections::BTreeMap;
+
+use ashlar::facade::{
+    self, EdgeRows, FacadeEdge, FacadeGrammar, Module, ModuleWidth, Row, Term, Tier, TierCount,
+};
 use ashlar::{
     Binding, Building, BuildingBuilder, Collision, Element, Geometry, Instance, MergeGroup,
     ParamValue, Part, Pose, Socket, ValidationError,
@@ -509,55 +514,96 @@ fn collated(part: Part) -> Part {
     }
 }
 
-fn ring(
-    mut builder: BuildingBuilder,
-    level: u32,
-    origin: [f64; 3],
-    bays: [u32; 2],
-    podium: bool,
-) -> BuildingBuilder {
-    let width = f64::from(bays[0]) * 4.0;
-    let depth = f64::from(bays[1]) * 4.0;
-    for (side, count, corner, angle) in [
-        ("front", bays[0], [0.0, 0.0, 0.0], 0.0),
-        ("back", bays[0], [width, 0.0, depth], std::f64::consts::PI),
+/// Width of one bay module, podium or curtain.
+const BAY: f64 = 4.0;
+
+/// The tower's facade: 4 m bays round a 16 x 12 m podium with an 8 m lobby in
+/// the second and third bays of its front, and round a 12 x 8 m body above.
+pub fn facade() -> FacadeGrammar {
+    let module = |id: &str, width: f64| Module {
+        id: id.into(),
+        width: ModuleWidth::Fixed(width),
+    };
+    let row = |id: &str, terms: Vec<Term>| Row {
+        id: id.into(),
+        terms,
+        symmetric: false,
+    };
+    let many = |module: &str| Term::Repeat {
+        module: module.into(),
+        min: 0,
+        max: None,
+    };
+    FacadeGrammar {
+        modules: vec![
+            module("podium", BAY),
+            module("curtain", BAY),
+            module("lobby", 2.0 * BAY),
+        ],
+        rows: vec![
+            row(
+                "podium-front",
+                vec![
+                    Term::One("podium".into()),
+                    Term::One("lobby".into()),
+                    many("podium"),
+                ],
+            ),
+            row("podium", vec![many("podium")]),
+            row("curtain", vec![many("curtain")]),
+        ],
+        tiers: vec![
+            Tier {
+                id: "podium".into(),
+                height: PODIUM,
+                count: TierCount::Once,
+                rows: EdgeRows {
+                    default: vec!["podium".into()],
+                    by_edge: BTreeMap::from([("front".into(), vec!["podium-front".into()])]),
+                },
+            },
+            Tier {
+                id: "body".into(),
+                height: STOREY,
+                count: TierCount::Fill,
+                rows: EdgeRows {
+                    default: vec!["curtain".into()],
+                    by_edge: BTreeMap::new(),
+                },
+            },
+        ],
+    }
+}
+
+/// The four edges of a `width` x `depth` ring from `origin`, each turned so
+/// the bays face out. The yaws are written out rather than taken from
+/// [`FacadeEdge::along`], which gives the back edge `-π` where the kit has
+/// always placed it at `π`.
+fn ring_edges(origin: [f64; 3], width: f64, depth: f64) -> Vec<FacadeEdge> {
+    [
+        ("front", [0.0, 0.0, 0.0], 0.0, width),
+        ("back", [width, 0.0, depth], std::f64::consts::PI, width),
         (
             "left",
-            bays[1],
             [0.0, 0.0, depth],
             std::f64::consts::FRAC_PI_2,
+            depth,
         ),
         (
             "right",
-            bays[1],
             [width, 0.0, 0.0],
             -std::f64::consts::FRAC_PI_2,
+            depth,
         ),
-    ] {
-        let rotation = DQuat::from_rotation_y(angle);
-        for bay in 0..count {
-            if podium && side == "front" && (bay == 1 || bay == 2) {
-                continue;
-            }
-            let at = DVec3::from_array(origin)
-                + DVec3::from_array(corner)
-                + rotation * DVec3::new(f64::from(bay) * 4.0, 0.0, 0.0);
-            let mut instance = Instance::new(
-                format!("{level}-{side}-{bay}"),
-                if podium {
-                    "metro:podium"
-                } else {
-                    "metro:curtain"
-                },
-            )
-            .placed(Pose::at(at.to_array()).rotated(rotation));
-            if !podium && (bay + level).is_multiple_of(3) {
-                instance = instance.material("glass", "showcase:occupied-glass");
-            }
-            builder = builder.instance(instance);
-        }
-    }
-    builder
+    ]
+    .into_iter()
+    .map(|(id, corner, yaw, length)| FacadeEdge {
+        id: id.into(),
+        origin: DVec3::from_array(origin) + DVec3::from_array(corner),
+        yaw,
+        length,
+    })
+    .collect()
 }
 
 /// The most upper storeys [`building`] assembles.
@@ -565,6 +611,10 @@ pub const MAX_STOREYS: u32 = 40;
 
 /// Assemble one to [`MAX_STOREYS`] upper storeys over a double-height public
 /// podium.
+///
+/// The bays are placed by `facade()`: each is named
+/// `{band}-{edge}-{bay}`, and every third curtain bay, counted along the edge
+/// and up the bands, is occupied.
 pub fn building(storeys: u32) -> Result<Building, ValidationError> {
     if !(1..=MAX_STOREYS).contains(&storeys) {
         return Err(ValidationError {
@@ -572,21 +622,67 @@ pub fn building(storeys: u32) -> Result<Building, ValidationError> {
             reason: format!("expected 1..={MAX_STOREYS} upper storeys"),
         });
     }
-    let mut builder = ring(
-        kit(&format!("metro:tower-{storeys}"))?,
-        0,
-        [0.0, 0.0, 0.0],
-        [4, 3],
-        true,
-    )
-    .instance(Instance::new("base", "metro:base"))
-    .instance(Instance::new("lobby", "metro:lobby").placed(Pose::at([4.0, 0.0, 0.0])))
-    .instance(Instance::new("podium-cap", "metro:podium-cap").placed(Pose::at([0.0, 6.0, 0.0])))
-    .instance(Instance::new("core-base", "metro:core-base").placed(Pose::at([13.35, 0.0, 5.0])))
-    .instance(Instance::new("identity", "metro:identity").placed(Pose::at([4.5, 6.48, -0.52])));
-    for floor in 0..storeys {
+    let edges = BTreeMap::from([
+        (
+            "podium".to_owned(),
+            ring_edges([0.0, 0.0, 0.0], 4.0 * BAY, 3.0 * BAY),
+        ),
+        (
+            "body".to_owned(),
+            ring_edges([2.0, 0.0, 2.0], 3.0 * BAY, 2.0 * BAY),
+        ),
+    ]);
+    let placements = facade().place(&edges, storeys)?;
+    let mut bands = placements
+        .chunk_by(|a, b| a.tier.band == b.tier.band)
+        .map(|band| {
+            facade::instances(band, |placement| {
+                let slot = &placement.slot;
+                let level = placement.tier.band;
+                if slot.module == "lobby" {
+                    return Some(Instance::new("lobby", "metro:lobby"));
+                }
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "a bay index along a 16 m edge"
+                )]
+                let bay = (slot.start / BAY).round() as u32;
+                let mut instance = Instance::new(
+                    format!("{level}-{}-{bay}", placement.edge),
+                    format!("metro:{}", slot.module),
+                );
+                if slot.module == "curtain" && (bay + level).is_multiple_of(3) {
+                    instance = instance.material("glass", "showcase:occupied-glass");
+                }
+                Some(instance)
+            })
+        });
+    let mut podium = bands.next().unwrap_or_default();
+    // The lobby keeps its place in the recipe after the base, where it has
+    // always been, so the cooked tower is the same bytes it was.
+    let lobby = podium
+        .iter()
+        .position(|instance| instance.id == "lobby")
+        .map(|at| podium.remove(at));
+    let mut builder = kit(&format!("metro:tower-{storeys}"))?;
+    for instance in podium {
+        builder = builder.instance(instance);
+    }
+    builder = builder.instance(Instance::new("base", "metro:base"));
+    if let Some(lobby) = lobby {
+        builder = builder.instance(lobby);
+    }
+    builder = builder
+        .instance(Instance::new("podium-cap", "metro:podium-cap").placed(Pose::at([0.0, 6.0, 0.0])))
+        .instance(Instance::new("core-base", "metro:core-base").placed(Pose::at([13.35, 0.0, 5.0])))
+        .instance(Instance::new("identity", "metro:identity").placed(Pose::at([4.5, 6.48, -0.52])));
+    for (floor, band) in (0..storeys).zip(bands) {
         let y = PODIUM + f64::from(floor) * STOREY;
-        builder = ring(builder, floor + 1, [2.0, y, 2.0], [3, 2], false).instance(
+        for instance in band {
+            builder = builder.instance(instance);
+        }
+        builder = builder.instance(
             Instance::new(format!("core-{floor}"), "metro:service-riser")
                 .placed(Pose::at([13.35, y, 5.0])),
         );
