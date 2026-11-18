@@ -25,6 +25,9 @@ ashlar-showcase.workspace = true
 ashlar-web = { path = "../../examples/web" }
 # `world-frames` cooks the river kingdom's generated world.
 ashlar-world.workspace = true
+# `slice-stats` and `world-frames` cook the template's settlement through its
+# own content step.
+integration-content = { path = "../../examples/integration-content" }
 anyhow.workspace = true
 ron.workspace = true
 # `world-frames` keeps what it cooked in a RON record beside it.
@@ -54,6 +57,16 @@ path = "src/bin/bake-cost.rs"
 [[bin]]
 name = "budgets"
 path = "src/bin/budgets.rs"
+
+[[bin]]
+name = "slice-stats"
+path = "src/bin/slice-stats.rs"
+
+# `slice_walk` steps the template game's walker over the cooked settlement.
+# A dev-dependency, so the binaries keep the demo's Bevy features: the game
+# asks for Bevy's default set.
+[dev-dependencies]
+integration-game = { path = "../../examples/integration-game" }
 
 [lints]
 workspace = true

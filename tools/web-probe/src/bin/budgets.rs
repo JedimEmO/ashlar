@@ -3,16 +3,34 @@
 //! detail, the pieces, batches, materials, meshes and triangles a full view of
 //! the scene draws; per scene, the cooked file's bytes and, for the demo's
 //! scenes, the bytes of the maps it binds in each copy; the gallery's maps and
-//! everything the content step wrote; and, when they are measured, the content
-//! step's time and the WebAssembly module's size. The ceilings are
-//! `tools/web-probe/budgets.ron`.
+//! everything the content step wrote; per streamed world, what its worst near
+//! and far chunk spawn; and, when they are measured, the content step's time,
+//! the WebAssembly module's size and the native frame-time spikes of a walk.
+//! The ceilings are `tools/web-probe/budgets.ron`.
 //!
 //! ```text
 //! budgets check <asset-root> [--budgets FILE] [--showcase DIR] [--content BIN [--threads N]]
-//!               [--time-advisory] [--wasm PATH] [--all]
+//!               [--time-advisory] [--wasm PATH] [--chunks FILE] [--native FILE] [--all]
 //! budgets propose <asset-root> [--budgets FILE] [--showcase DIR] [--content BIN [--threads N]]
-//!               [--wasm PATH] [--margin PCT] [--time-margin PCT] [--rebase] [--write]
+//!               [--wasm PATH] [--chunks FILE] [--native FILE] [--margin PCT]
+//!               [--time-margin PCT] [--rebase] [--write]
+//! budgets check|propose --only chunk_spawns --chunks FILE [--budgets FILE] [--write] ...
+//! budgets check|propose --only native --native FILE [--budgets FILE] [--write] ...
 //! ```
+//!
+//! `--chunks` is the `chunks.ron` that `slice-stats` wrote. Its figures are
+//! counts of what the cooked files say and the plugin spawns (roots, pieces,
+//! joints, distinct materials, file bytes), so their ceilings are as tight as
+//! the cooked figures'. `--native` is a file of `world-frames` lines; each
+//! world's `walk` lines give its worst hitch and its 95th-percentile frame,
+//! the median of each over the runs. Those are milliseconds on one machine,
+//! so they are checked only when `--native` is given, which CI never does, and
+//! their ceilings are generous: the measurement plus 100 %, and the hitch at
+//! least 33.3 ms, two frames at 60 Hz.
+//!
+//! `--only SECTION` measures and checks that one section alone and needs no
+//! asset root; `propose --only` rewrites that section of the budgets file and
+//! leaves every other line of it as it was.
 //!
 //! `<asset-root>` is a directory the content step
 //! (`cargo run --release -p ashlar-web --features content --example content`)
@@ -38,6 +56,9 @@
 //! The cooked and map numbers are deterministic, so a ceiling over them is
 //! tight: passing one means the scene grew. The time is not, and its ceiling
 //! is generous for that reason.
+#[path = "../chunk_work.rs"]
+mod chunk_work;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
@@ -50,6 +71,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use ashlar::{CookedBuilding, MaterialLibrary, Surface};
 use ashlar_web::catalog;
+use chunk_work::{ChunkSpawns, ChunksFile};
 use serde::{Deserialize, Serialize};
 
 /// The checked-in ceilings.
@@ -158,7 +180,57 @@ struct Budgets {
     /// Per world scene, from `scene-stats`.
     #[serde(default)]
     showcase: BTreeMap<String, Scene>,
+    /// Per streamed world, from `slice-stats`: its worst near and far chunk.
+    #[serde(default)]
+    chunk_spawns: BTreeMap<String, ChunkSpawns>,
+    /// Per streamed world, from `world-frames` walks on one machine.
+    #[serde(default)]
+    native: BTreeMap<String, Native>,
 }
+
+/// The frame-time spikes of one world's walk, in milliseconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Native {
+    /// The worst frame from a spawn until the scene is quiet again.
+    walk_worst_hitch_ms: f64,
+    /// The 95th-percentile frame of the walk.
+    walk_p95_ms: f64,
+}
+
+/// A section `--only` measures and checks alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Section {
+    ChunkSpawns,
+    Native,
+}
+
+impl Section {
+    fn parse(text: &str) -> Result<Self> {
+        Ok(match text {
+            "chunk_spawns" => Self::ChunkSpawns,
+            "native" => Self::Native,
+            other => bail!("--only wants chunk_spawns or native, not {other:?}"),
+        })
+    }
+
+    /// The field's name in the budgets file.
+    const fn field(self) -> &'static str {
+        match self {
+            Self::ChunkSpawns => "chunk_spawns",
+            Self::Native => "native",
+        }
+    }
+}
+
+/// The margin on a native ceiling, in percent.
+const NATIVE_MARGIN: f64 = 100.0;
+
+/// The least a native hitch ceiling is: two frames at 60 Hz.
+const HITCH_FLOOR_MS: f64 = 33.3;
+
+const HITCH: &str = "walk worst hitch ms";
+const P95: &str = "walk p95 ms";
 
 /// Which measurement a row comes from: the rows of a measurement that was not
 /// taken this run are not missing, only unchecked.
@@ -169,6 +241,8 @@ enum Group {
     Assets,
     Scene,
     Showcase,
+    Chunks,
+    Native,
 }
 
 /// One quantity under a ceiling, by where it is and what it is.
@@ -259,6 +333,36 @@ impl Budgets {
                 }
             }
         }
+        for (name, spawns) in &mut self.chunk_spawns {
+            for (ring, work) in [("near", &mut spawns.near), ("far", &mut spawns.far)] {
+                for (quantity, value) in work.fields_mut() {
+                    visit(
+                        Group::Chunks,
+                        name,
+                        &format!("{ring} chunk {quantity}"),
+                        value,
+                    );
+                }
+            }
+        }
+    }
+
+    /// The native figures, which are not whole numbers.
+    fn native_mut(&mut self, visit: &mut dyn FnMut(&str, &str, &mut f64)) {
+        for (name, native) in &mut self.native {
+            visit(name, HITCH, &mut native.walk_worst_hitch_ms);
+            visit(name, P95, &mut native.walk_p95_ms);
+        }
+    }
+
+    /// Only `section`, everything else left out.
+    fn section(&self, section: Section) -> Self {
+        let mut out = Self::default();
+        match section {
+            Section::ChunkSpawns => out.chunk_spawns.clone_from(&self.chunk_spawns),
+            Section::Native => out.native.clone_from(&self.native),
+        }
+        out
     }
 
     /// Every quantity, the content step's time first.
@@ -281,13 +385,31 @@ impl Budgets {
                     value: float(*value),
                 });
             });
+        self.clone().native_mut(&mut |scene, quantity, value| {
+            rows.push(Row {
+                group: Group::Native,
+                scene: scene.to_owned(),
+                quantity: quantity.to_owned(),
+                value: *value,
+            });
+        });
         rows
     }
 
     /// The groups this measurement took, so a ceiling in another is not
-    /// reported missing.
+    /// reported missing. An asset root measures the demo's scenes and its
+    /// files together.
     fn measured_groups(&self) -> BTreeSet<Group> {
-        let mut groups = BTreeSet::from([Group::Assets, Group::Scene]);
+        let mut groups = BTreeSet::new();
+        if self.assets_bytes.is_some() {
+            groups.extend([Group::Assets, Group::Scene]);
+        }
+        if !self.chunk_spawns.is_empty() {
+            groups.insert(Group::Chunks);
+        }
+        if !self.native.is_empty() {
+            groups.insert(Group::Native);
+        }
         if self.content_seconds.is_some() {
             groups.insert(Group::Content);
         }
@@ -318,6 +440,15 @@ impl Budgets {
         out.leaves_mut(&mut |_, _, _, value| {
             *value += (*value * basis).div_ceil(10_000);
         });
+        // Up to a tenth of a millisecond, the hitch no lower than its floor.
+        out.native_mut(&mut |_, quantity, value| {
+            let ceiling = (*value * (1.0 + NATIVE_MARGIN / 100.0) * 10.0).ceil() / 10.0;
+            *value = if quantity == HITCH {
+                ceiling.max(HITCH_FLOOR_MS)
+            } else {
+                ceiling
+            };
+        });
         out
     }
 }
@@ -347,6 +478,12 @@ fn merge(
     }
     if out.showcase.is_empty() {
         out.showcase.clone_from(&old.showcase);
+    }
+    if out.chunk_spawns.is_empty() {
+        out.chunk_spawns.clone_from(&old.chunk_spawns);
+    }
+    if out.native.is_empty() {
+        out.native.clone_from(&old.native);
     }
     let key = |r: &Row| (r.scene.clone(), r.quantity.clone());
     let before: BTreeMap<_, f64> = old.rows().iter().map(|r| (key(r), r.value)).collect();
@@ -379,6 +516,9 @@ fn merge(
     if let Some(seconds) = out.content_seconds {
         out.content_seconds = Some(settle(CONTENT, "seconds", seconds));
     }
+    out.native_mut(&mut |scene, quantity, value| {
+        *value = settle(scene, quantity, *value);
+    });
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -436,7 +576,11 @@ fn compare(measured: &Budgets, ceilings: &Budgets) -> Vec<Checked> {
             let verdict = match ceiling {
                 None => Verdict::Unbudgeted,
                 Some(ceiling) if r.value > ceiling => Verdict::Over,
-                Some(ceiling) if r.value == 0.0 && ceiling > 0.0 => Verdict::Vanished,
+                // A walk that opened no hitch window measured no hitch, which
+                // is a pass, not a file the content step stopped writing.
+                Some(ceiling) if r.value == 0.0 && ceiling > 0.0 && r.group != Group::Native => {
+                    Verdict::Vanished
+                }
                 Some(ceiling) => Verdict::Within {
                     headroom: if ceiling > 0.0 {
                         1.0 - r.value / ceiling
@@ -473,13 +617,18 @@ fn failed(checked: &Checked) -> bool {
     !matches!(checked.verdict, Verdict::Within { .. })
 }
 
+/// Whether a quantity is a time, whose ceiling is generous on purpose.
+fn is_timed(quantity: &str) -> bool {
+    quantity == "seconds" || quantity.ends_with(" ms")
+}
+
 /// A number as the table prints it: whole numbers with thousands separated,
-/// seconds to one decimal.
+/// seconds and milliseconds to one decimal.
 fn shown(value: Option<f64>, quantity: &str) -> String {
     let Some(value) = value else {
         return "-".to_owned();
     };
-    if quantity == "seconds" {
+    if is_timed(quantity) {
         return format!("{value:.1}");
     }
     #[expect(
@@ -604,7 +753,7 @@ fn report(checked: &[Checked], all: bool, slack: f64) -> (String, bool) {
     let loose: Vec<String> = checked
         .iter()
         .filter_map(|c| match c.verdict {
-            Verdict::Within { headroom } if headroom > slack && c.quantity != "seconds" => {
+            Verdict::Within { headroom } if headroom > slack && !is_timed(&c.quantity) => {
                 Some(format!(
                     "  {} {}: {:.0}% headroom",
                     c.scene,
@@ -851,6 +1000,88 @@ fn wasm(path: &Path) -> Result<Bytes> {
     })
 }
 
+/// The chunk figures `slice-stats` wrote, under the world they name.
+fn read_chunks(path: &Path) -> Result<BTreeMap<String, ChunkSpawns>> {
+    let text = std::fs::read_to_string(path).with_context(|| {
+        format!(
+            "reading {}; run `slice-stats` for the settlement first",
+            path.display()
+        )
+    })?;
+    let file: ChunksFile =
+        ron::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+    ensure!(file.chunks > 0, "{} counts no chunks", path.display());
+    Ok(BTreeMap::from([(
+        file.world,
+        ChunkSpawns {
+            near: file.near,
+            far: file.far,
+        },
+    )]))
+}
+
+/// The number after `"key":` in a `world-frames` line; `None` when the key
+/// is missing or its value is `null`.
+fn json_number(line: &str, key: &str) -> Option<f64> {
+    let at = line.find(&format!("\"{key}\":"))? + key.len() + 3;
+    let rest = &line[at..];
+    let end = rest
+        .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | 'e' | 'E' | '+')))
+        .unwrap_or(rest.len());
+    rest[..end].parse().ok()
+}
+
+/// The string after `"key":` in a `world-frames` line.
+fn json_string<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let at = line.find(&format!("\"{key}\":\""))? + key.len() + 4;
+    let rest = &line[at..];
+    Some(&rest[..rest.find('"')?])
+}
+
+fn median(values: &mut [f64]) -> f64 {
+    values.sort_by(f64::total_cmp);
+    let middle = values.len() / 2;
+    if values.len().is_multiple_of(2) {
+        f64::midpoint(values[middle - 1], values[middle])
+    } else {
+        values[middle]
+    }
+}
+
+/// Each world's walk spikes from `world-frames` lines: the median over its
+/// `walk` lines of the worst hitch and of the 95th-percentile frame. A walk
+/// that opened no hitch window counts its worst hitch as nothing.
+fn read_native(text: &str) -> Result<BTreeMap<String, Native>> {
+    let mut runs: BTreeMap<String, (Vec<f64>, Vec<f64>)> = BTreeMap::new();
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        if json_string(line, "segment") != Some("walk") {
+            continue;
+        }
+        let scene = json_string(line, "scene").context("a walk line names no scene")?;
+        let p95 = json_number(line, "p95_ms").context("a walk line has no p95_ms")?;
+        let hitch = json_number(line, "worst_hitch_ms").unwrap_or(0.0);
+        let entry = runs.entry(scene.to_owned()).or_default();
+        entry.0.push(hitch);
+        entry.1.push(p95);
+    }
+    ensure!(
+        !runs.is_empty(),
+        "no walk lines: run `world-frames --segments walk`"
+    );
+    Ok(runs
+        .into_iter()
+        .map(|(scene, (mut hitches, mut p95s))| {
+            (
+                scene,
+                Native {
+                    walk_worst_hitch_ms: median(&mut hitches),
+                    walk_p95_ms: median(&mut p95s),
+                },
+            )
+        })
+        .collect())
+}
+
 /// Run the content step into `root`, cold, and time it. A root is replaced
 /// only when it is a content step's output, finished or interrupted, or
 /// empty.
@@ -933,6 +1164,8 @@ fn measure(
         content_seconds,
         wasm: module.map(wasm).transpose()?,
         assets_bytes: Some(tree_bytes(root)?),
+        chunk_spawns: BTreeMap::new(),
+        native: BTreeMap::new(),
         gallery_raw: maps(
             root,
             library(root, catalog::GALLERY_LIBRARY)?.as_ref(),
@@ -1034,7 +1267,89 @@ fn proposal(ceilings: &Budgets, provenance: &Provenance) -> String {
     if !ceilings.showcase.is_empty() {
         scenes_block(&mut out, "showcase", &ceilings.showcase);
     }
+    for section in [Section::ChunkSpawns, Section::Native] {
+        out += &section_block(ceilings, section);
+    }
     out + ")\n"
+}
+
+/// One of the sections `--only` rewrites, with the comment that opens it;
+/// nothing when it is empty.
+fn section_block(ceilings: &Budgets, section: Section) -> String {
+    let mut out = String::new();
+    match section {
+        Section::ChunkSpawns if !ceilings.chunk_spawns.is_empty() => {
+            out += "    // What the worst near and far chunk of each streamed world spawn, from\n\
+                    \x20   // `slice-stats`: counts and bytes, as tight as the cooked figures.\n\
+                    \x20   chunk_spawns: {\n";
+            for (name, spawns) in &ceilings.chunk_spawns {
+                let _ = writeln!(out, "        {name:?}: (");
+                let _ = writeln!(out, "            near: {},", spawns.near.ron());
+                let _ = writeln!(out, "            far: {},", spawns.far.ron());
+                out += "        ),\n";
+            }
+            out += "    },\n";
+        }
+        Section::Native if !ceilings.native.is_empty() => {
+            let _ = writeln!(
+                out,
+                "    // Native walk spikes on one workstation, from `just spikes`: plus\n\
+                 \x20   // {NATIVE_MARGIN}%, the hitch at least {HITCH_FLOOR_MS} ms. CI does not check them.\n\
+                 \x20   native: {{"
+            );
+            for (name, native) in &ceilings.native {
+                let _ = writeln!(
+                    out,
+                    "        {name:?}: (walk_worst_hitch_ms: {:.1}, walk_p95_ms: {:.1}),",
+                    native.walk_worst_hitch_ms, native.walk_p95_ms
+                );
+            }
+            out += "    },\n";
+        }
+        _ => {}
+    }
+    out
+}
+
+/// `text`, a budgets file `propose` wrote, with `section`'s block replaced by
+/// the one `ceilings` give and every other line as it was. The result must
+/// read back as `ceilings`, or this refuses it.
+fn splice(text: &str, section: Section, ceilings: &Budgets) -> Result<String> {
+    let mut lines: Vec<&str> = text.lines().collect();
+    let opening = format!("    {}: {{", section.field());
+    if let Some(start) = lines.iter().position(|line| *line == opening) {
+        let end = start
+            + lines[start..]
+                .iter()
+                .position(|line| *line == "    },")
+                .with_context(|| format!("the {} section never closes", section.field()))?;
+        let mut first = start;
+        while first > 0 && lines[first - 1].starts_with("    //") {
+            first -= 1;
+        }
+        lines.drain(first..=end);
+    }
+    let close = lines
+        .iter()
+        .rposition(|line| *line == ")")
+        .context("the budgets file does not end with `)`")?;
+    let block = section_block(ceilings, section);
+    let mut out = String::new();
+    for line in &lines[..close] {
+        out += line;
+        out += "\n";
+    }
+    out += &block;
+    for line in &lines[close..] {
+        out += line;
+        out += "\n";
+    }
+    let read: Budgets = ron::from_str(&out).context("the spliced budgets file does not parse")?;
+    ensure!(
+        read == *ceilings,
+        "the spliced budgets file does not read back as the ceilings it was given"
+    );
+    Ok(out)
 }
 
 #[expect(
@@ -1043,13 +1358,17 @@ fn proposal(ceilings: &Budgets, provenance: &Provenance) -> String {
 )]
 struct Options {
     command: String,
-    root: PathBuf,
+    /// `None` only with `--only`.
+    root: Option<PathBuf>,
     budgets: PathBuf,
     showcase: Option<PathBuf>,
     content: Option<PathBuf>,
     threads: usize,
     time_advisory: bool,
     wasm: Option<PathBuf>,
+    chunks: Option<PathBuf>,
+    native: Option<PathBuf>,
+    only: Option<Section>,
     all: bool,
     rebase: bool,
     write: bool,
@@ -1059,8 +1378,11 @@ struct Options {
 }
 
 const USAGE: &str = "usage: budgets check|propose <asset-root> [--budgets FILE] [--showcase DIR] \
-                     [--content BIN] [--threads N] [--time-advisory] [--wasm PATH] [--all] \
-                     [--margin PCT] [--time-margin PCT] [--slack PCT] [--rebase] [--write]";
+                     [--content BIN] [--threads N] [--time-advisory] [--wasm PATH] \
+                     [--chunks FILE] [--native FILE] [--all] [--margin PCT] [--time-margin PCT] \
+                     [--slack PCT] [--rebase] [--write]\n       \
+                     budgets check|propose --only chunk_spawns|native [--chunks FILE] \
+                     [--native FILE] [--budgets FILE] [--all] [--rebase] [--write]";
 
 fn number<T: std::str::FromStr>(name: &str, value: &str) -> Result<T>
 where
@@ -1080,13 +1402,16 @@ fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Options> {
     );
     let mut options = Options {
         command,
-        root: PathBuf::new(),
+        root: None,
         budgets: PathBuf::from(DEFAULT_BUDGETS),
         showcase: None,
         content: None,
         threads: 3,
         time_advisory: false,
         wasm: None,
+        chunks: None,
+        native: None,
+        only: None,
         all: false,
         rebase: false,
         write: false,
@@ -1107,6 +1432,9 @@ fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Options> {
             "--content" => options.content = Some(value("--content")?.into()),
             "--threads" => options.threads = number("--threads", &value("--threads")?)?,
             "--wasm" => options.wasm = Some(value("--wasm")?.into()),
+            "--chunks" => options.chunks = Some(value("--chunks")?.into()),
+            "--native" => options.native = Some(value("--native")?.into()),
+            "--only" => options.only = Some(Section::parse(&value("--only")?)?),
             "--margin" => options.margin = number("--margin", &value("--margin")?)?,
             "--time-margin" => {
                 options.time_margin = number("--time-margin", &value("--time-margin")?)?;
@@ -1123,7 +1451,33 @@ fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Options> {
             }
         }
     }
-    options.root = root.context(USAGE)?;
+    match options.only {
+        None => options.root = Some(root.context(USAGE)?),
+        Some(section) => {
+            ensure!(
+                root.is_none()
+                    && options.content.is_none()
+                    && options.showcase.is_none()
+                    && options.wasm.is_none(),
+                "--only {} measures that section alone: no asset root, --content, --showcase \
+                 or --wasm",
+                section.field()
+            );
+            let (wanted, other) = match section {
+                Section::ChunkSpawns => (&options.chunks, &options.native),
+                Section::Native => (&options.native, &options.chunks),
+            };
+            ensure!(
+                wanted.is_some() && other.is_none(),
+                "--only {} wants {} and nothing else to measure",
+                section.field(),
+                match section {
+                    Section::ChunkSpawns => "--chunks",
+                    Section::Native => "--native",
+                }
+            );
+        }
+    }
     ensure!(options.threads > 0, "--threads wants at least one");
     ensure!(
         options.margin >= 0.0 && options.time_margin >= 0.0,
@@ -1138,27 +1492,92 @@ fn read_budgets(path: &Path) -> Result<Budgets> {
     ron::from_str(&text).with_context(|| format!("parsing {}", path.display()))
 }
 
+/// Everything this run measures: the asset root and what rides with it
+/// unless `--only` names one section, then the chunk and native files.
+fn measure_all(options: &Options) -> Result<(Budgets, Option<f64>)> {
+    let mut seconds = None;
+    let mut measured = Budgets::default();
+    if let Some(root) = &options.root {
+        seconds = options
+            .content
+            .as_deref()
+            .map(|binary| run_content(binary, root, options.threads))
+            .transpose()?;
+        measured = measure(
+            root,
+            options.showcase.as_deref(),
+            seconds,
+            options.wasm.as_deref(),
+        )?;
+    }
+    if let Some(path) = &options.chunks {
+        measured.chunk_spawns = read_chunks(path)?;
+    }
+    if let Some(path) = &options.native {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("reading {}; run `just spikes` first", path.display()))?;
+        measured.native =
+            read_native(&text).with_context(|| format!("reading {}", path.display()))?;
+    }
+    Ok((measured, seconds))
+}
+
+/// The proposal for one section: the old file with that section's ceilings
+/// merged from the measurement, and the lines that moved.
+fn propose_section(
+    old: &Budgets,
+    measured: &Budgets,
+    section: Section,
+    (margin, rebase): (f64, bool),
+) -> (Budgets, Vec<String>) {
+    let measured = measured.section(section);
+    let fresh = measured.with_margin(margin, 0.0);
+    let (merged, moved) = merge(&fresh, Some(&old.section(section)), &measured, rebase);
+    let mut ceilings = old.clone();
+    match section {
+        Section::ChunkSpawns => ceilings.chunk_spawns = merged.chunk_spawns,
+        Section::Native => ceilings.native = merged.native,
+    }
+    (ceilings, moved)
+}
+
 fn run() -> Result<bool> {
     let options = parse(std::env::args().skip(1))?;
-    let seconds = options
-        .content
-        .as_deref()
-        .map(|binary| run_content(binary, &options.root, options.threads))
-        .transpose()?;
-    let measured = measure(
-        &options.root,
-        options.showcase.as_deref(),
-        seconds,
-        options.wasm.as_deref(),
-    )?;
+    let (measured, seconds) = measure_all(&options)?;
     if options.command == "propose" {
         let old = if options.budgets.exists() {
             Some(read_budgets(&options.budgets)?)
         } else {
             None
         };
-        let fresh = measured.with_margin(options.margin, options.time_margin);
-        let (ceilings, moved) = merge(&fresh, old.as_ref(), &measured, options.rebase);
+        let (moved, text) = if let Some(section) = options.only {
+            let old = old.with_context(|| {
+                format!(
+                    "--only rewrites one section of {}, which is not there",
+                    options.budgets.display()
+                )
+            })?;
+            let (ceilings, moved) =
+                propose_section(&old, &measured, section, (options.margin, options.rebase));
+            let text = splice(
+                &std::fs::read_to_string(&options.budgets)?,
+                section,
+                &ceilings,
+            )?;
+            (moved, text)
+        } else {
+            let fresh = measured.with_margin(options.margin, options.time_margin);
+            let (ceilings, moved) = merge(&fresh, old.as_ref(), &measured, options.rebase);
+            let text = proposal(
+                &ceilings,
+                &Provenance {
+                    margin: options.margin,
+                    time_margin: options.time_margin,
+                    timed_on: seconds.map(|_| options.threads),
+                },
+            );
+            (moved, text)
+        };
         eprintln!("ceilings that moved from {}:", options.budgets.display());
         for line in &moved {
             eprintln!("  {line}");
@@ -1166,14 +1585,6 @@ fn run() -> Result<bool> {
         if moved.is_empty() {
             eprintln!("  none");
         }
-        let text = proposal(
-            &ceilings,
-            &Provenance {
-                margin: options.margin,
-                time_margin: options.time_margin,
-                timed_on: seconds.map(|_| options.threads),
-            },
-        );
         if options.write {
             std::fs::write(&options.budgets, text)
                 .with_context(|| format!("writing {}", options.budgets.display()))?;
@@ -1198,16 +1609,26 @@ fn run() -> Result<bool> {
     }
     let (out, passed) = report(&checked, options.all, options.slack);
     print!("{out}");
-    if seconds.is_none() && ceilings.content_seconds.is_some() {
-        notes.push("content step time not checked: run with --content to time it".to_owned());
+    if options.only.is_none() {
+        if seconds.is_none() && ceilings.content_seconds.is_some() {
+            notes.push("content step time not checked: run with --content to time it".to_owned());
+        }
+        if options.wasm.is_none() && ceilings.wasm.is_some() {
+            notes.push("module size not checked: pass --wasm to measure it".to_owned());
+        }
+        if options.showcase.is_none() && !ceilings.showcase.is_empty() {
+            notes.push(
+                "world scenes not checked: pass --showcase with scene-stats' buildings/".to_owned(),
+            );
+        }
+        if options.chunks.is_none() && !ceilings.chunk_spawns.is_empty() {
+            notes.push(
+                "chunk spawns not checked: pass --chunks with slice-stats' chunks.ron".to_owned(),
+            );
+        }
     }
-    if options.wasm.is_none() && ceilings.wasm.is_some() {
-        notes.push("module size not checked: pass --wasm to measure it".to_owned());
-    }
-    if options.showcase.is_none() && !ceilings.showcase.is_empty() {
-        notes.push(
-            "world scenes not checked: pass --showcase with scene-stats' buildings/".to_owned(),
-        );
+    if options.native.is_none() {
+        notes.push("native spikes: not measured in this run".to_owned());
     }
     if !notes.is_empty() {
         println!();
@@ -1283,7 +1704,176 @@ mod tests {
                     ..keep()
                 },
             )]),
+            chunk_spawns: BTreeMap::from([("settlement".to_owned(), settlement())]),
+            native: BTreeMap::new(),
         }
+    }
+
+    fn settlement() -> ChunkSpawns {
+        let near = chunk_work::ChunkWork {
+            roots: 40,
+            pieces: 400,
+            joints: 9,
+            materials: 30,
+            terrain_bytes: 270_000,
+            file_bytes: 2_800_000,
+        };
+        ChunkSpawns {
+            near,
+            far: chunk_work::ChunkWork {
+                pieces: 140,
+                ..near
+            },
+        }
+    }
+
+    fn walk_line(scene: &str, hitch: Option<f64>, p95: f64) -> String {
+        format!(
+            "{{\"label\":\"\",\"scene\":\"{scene}\",\"segment\":\"walk\",\"frame_ms\":{{\"median\":8.0,\
+             \"p95\":{p95},\"max\":40.0}},\"p95_ms\":{p95},\"max_ms\":40.0,\"worst_hitch_ms\":{}}}",
+            hitch.map_or_else(|| "null".to_owned(), |ms| ms.to_string())
+        )
+    }
+
+    #[test]
+    fn chunk_work_over_its_ceiling_fails_the_check() {
+        let measured = measured();
+        let ceilings = measured.clone();
+        let (_, passed) = report(&compare(&measured, &ceilings), false, 0.25);
+        assert!(passed, "a chunk equal to its ceiling passes");
+
+        let mut grown = measured.clone();
+        grown.chunk_spawns.get_mut("settlement").unwrap().far.pieces += 1;
+        let (out, passed) = report(&compare(&grown, &ceilings), false, 0.25);
+        assert!(!passed);
+        assert!(out.contains("far chunk pieces"), "{out}");
+        assert!(!out.contains("near chunk pieces"), "{out}");
+
+        // A world whose chunks stopped spawning joints, and one not measured
+        // at all, fail; a run with no chunk file checks none of them.
+        let mut lost = measured.clone();
+        lost.chunk_spawns.get_mut("settlement").unwrap().near.joints = 0;
+        let (out, passed) = report(&compare(&lost, &ceilings), false, 0.25);
+        assert!(!passed && out.contains("NOTHING"), "{out}");
+        let mut renamed = measured.clone();
+        let spawns = renamed.chunk_spawns.remove("settlement").unwrap();
+        renamed.chunk_spawns.insert("hamlet".to_owned(), spawns);
+        assert!(
+            compare(&renamed, &ceilings)
+                .iter()
+                .any(|c| c.scene == "settlement" && c.verdict == Verdict::Missing)
+        );
+        let mut unmeasured = measured;
+        unmeasured.chunk_spawns.clear();
+        assert!(compare(&unmeasured, &ceilings).iter().all(|c| !failed(c)));
+    }
+
+    #[test]
+    fn native_spikes_are_checked_only_when_given() {
+        let mut ceilings = measured();
+        ceilings
+            .native
+            .insert("settlement".to_owned(), Native::default());
+        let (_, passed) = report(&compare(&measured(), &ceilings), false, 0.25);
+        assert!(
+            passed,
+            "without --native a native ceiling of nothing holds nothing"
+        );
+
+        let text = [
+            walk_line("settlement", Some(40.0), 9.0),
+            walk_line("settlement", Some(55.0), 12.0),
+            walk_line("settlement", Some(31.0), 10.0),
+            walk_line("other", None, 8.0),
+        ]
+        .join("\n");
+        let native = read_native(&text).unwrap();
+        assert_eq!(
+            native["settlement"],
+            Native {
+                walk_worst_hitch_ms: 40.0,
+                walk_p95_ms: 10.0,
+            },
+            "the median of the three walks"
+        );
+        assert!((native["other"].walk_worst_hitch_ms).abs() < f64::EPSILON);
+
+        ceilings.native.insert(
+            "settlement".to_owned(),
+            Native {
+                walk_worst_hitch_ms: HITCH_FLOOR_MS,
+                walk_p95_ms: 20.0,
+            },
+        );
+        let mut walked = measured();
+        walked.native = BTreeMap::from([("settlement".to_owned(), native["settlement"])]);
+        let (out, passed) = report(&compare(&walked, &ceilings), false, 0.25);
+        assert!(!passed, "40 ms against 33.3 fails");
+        assert!(out.contains(HITCH) && out.contains("40.0"), "{out}");
+
+        // A walk that spawned nothing heavy enough to open a hitch window
+        // reads its hitch as nothing, and that is within the ceiling.
+        let mut quiet = measured();
+        quiet.native = BTreeMap::from([("settlement".to_owned(), native["other"])]);
+        let (out, passed) = report(&compare(&quiet, &ceilings), false, 0.25);
+        assert!(passed, "a walk with no hitch fails:\n{out}");
+
+        // The proposed ceiling is double the walk, the hitch no lower than
+        // its floor.
+        let fresh = walked.with_margin(10.0, 100.0);
+        assert!((fresh.native["settlement"].walk_worst_hitch_ms - 80.0).abs() < 1e-9);
+        assert!((fresh.native["settlement"].walk_p95_ms - 20.0).abs() < 1e-9);
+        walked
+            .native
+            .get_mut("settlement")
+            .unwrap()
+            .walk_worst_hitch_ms = 5.0;
+        let fresh = walked.with_margin(10.0, 100.0);
+        assert!((fresh.native["settlement"].walk_worst_hitch_ms - HITCH_FLOOR_MS).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_proposal_of_one_section_leaves_the_rest_of_the_file_alone() {
+        let mut old = measured().with_margin(10.0, 100.0);
+        old.chunk_spawns.clear();
+        let text = format!(
+            "// a comment the full proposal would not write\n{}",
+            proposal(&old, &provenance())
+        );
+        let walked = Budgets {
+            chunk_spawns: measured().chunk_spawns,
+            ..Budgets::default()
+        };
+        let (ceilings, moved) = propose_section(&old, &walked, Section::ChunkSpawns, (10.0, false));
+        assert_eq!(ceilings.chunk_spawns["settlement"].near.pieces, 440);
+        assert_eq!(ceilings.scenes, old.scenes);
+        assert!(moved.iter().all(|line| line.contains("chunk")), "{moved:?}");
+        let spliced = splice(&text, Section::ChunkSpawns, &ceilings).unwrap();
+        assert!(spliced.starts_with(&text[..text.rfind(")\n").unwrap()]));
+        assert!(spliced.contains("    chunk_spawns: {"), "{spliced}");
+
+        // Again over its own output: the block is replaced, not added twice.
+        let mut grown = walked.clone();
+        grown
+            .chunk_spawns
+            .get_mut("settlement")
+            .unwrap()
+            .near
+            .pieces = 500;
+        let (again, _) = propose_section(&ceilings, &grown, Section::ChunkSpawns, (10.0, false));
+        let twice = splice(&spliced, Section::ChunkSpawns, &again).unwrap();
+        assert_eq!(twice.matches("chunk_spawns: {").count(), 1, "{twice}");
+        assert_eq!(
+            read_budgets_text(&twice).chunk_spawns["settlement"]
+                .near
+                .pieces,
+            550
+        );
+        assert!(twice.starts_with("// a comment the full proposal would not write\n"));
+    }
+
+    fn read_budgets_text(text: &str) -> Budgets {
+        ron::from_str(text).unwrap()
     }
 
     fn provenance() -> Provenance {
@@ -1491,6 +2081,12 @@ mod tests {
             );
         }
         assert!(budgets.assets_bytes.is_some());
+        // `slice-stats` names the settlement so, and CI checks it.
+        assert!(
+            budgets.chunk_spawns.contains_key("integration-settlement"),
+            "{:?}",
+            budgets.chunk_spawns.keys().collect::<Vec<_>>()
+        );
         assert!(
             budgets.gallery_raw.is_some()
                 && budgets.gallery_bc.is_some()
@@ -1525,6 +2121,18 @@ mod tests {
         assert_eq!(options.threads, 4);
         assert!(options.rebase);
         assert!(parse("check assets --time-advisory").unwrap().time_advisory);
+        let only = parse("propose --only chunk_spawns --chunks c.ron --write").unwrap();
+        assert_eq!(only.only, Some(Section::ChunkSpawns));
+        assert!(only.root.is_none());
+        assert!(parse("check --only native --native n.jsonl").is_ok());
+        assert!(
+            parse("check --only chunk_spawns").is_err(),
+            "no file to measure"
+        );
+        assert!(parse("check --only native --native n --chunks c").is_err());
+        assert!(parse("check assets --only chunk_spawns --chunks c").is_err());
+        assert!(parse("check --only everything --chunks c").is_err());
+        assert!(parse("check assets --chunks c.ron --native n").is_ok());
     }
 
     #[test]

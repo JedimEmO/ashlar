@@ -35,6 +35,12 @@
 //!   frames, crossing every level boundary of every asset and, for the
 //!   kingdom, every chunk's streaming distance. It does not wait for anything,
 //!   so what streams in is timed where it lands.
+//! - `walk`, for `integration-settlement` only: the camera stands 1.65 m
+//!   above the ground at the spawn and waits as a held view does, which is
+//!   what the template game's loading screen waits for. Then it walks the
+//!   settlement's `WALK` from the spawn over the bridge to the keep gate at
+//!   5 m/s, eye height above the ground (above the deck on the bridge),
+//!   looking along the route, and waits for nothing.
 //!
 //! One JSON line per segment is appended to `--out`. Frame time is wall time
 //! between successive ends of the `Last` schedule. With pipelined rendering
@@ -60,6 +66,13 @@
 //! The kingdom streams: past its unload distance (155 m) nothing is loaded, so
 //! its `far` view at 280 m draws the sky and nothing else.
 //!
+//! `integration-settlement` is the template's settlement, cooked by
+//! `integration_content::cook` with its raw maps at 512 texels and the tree
+//! impostors, sharing the template's own cache under
+//! `target/integration-content/cache`. It streams as the template game
+//! streams it: every file held and a far ring to 300 m. Its ground is read
+//! from the terrain files' height fields.
+//!
 //! A held view does not start until every terrain's splat layers are
 //! assembled; one that stays unassembled once everything else has arrived
 //! fails the run, because that terrain draws white.
@@ -70,8 +83,12 @@
 //! finding which frame a hitch was and what loading cost.
 //!
 //! `--only-terrain` spawns the terrain alone, for timing the terrain shader;
-//! `--still` stops the wind; `--retention nothing|props|everything` sets the
-//! kingdom's `WorldAssetRetention` (default `props`).
+//! `--still` stops the wind; `--retention nothing|props|everything` sets a
+//! streamed world's `WorldAssetRetention` (default `props`, and `everything`
+//! for the settlement).
+//!
+//! Each line also carries `p95_ms` and `max_ms`, the segment's 95th-percentile
+//! and longest frame, where `budgets --native` reads them.
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     fmt::Write as _,
@@ -94,11 +111,11 @@ use ashlar_bevy::{
     },
     prelude::{AshlarBuilding, AshlarPiece, AshlarPlugin},
     world::{
-        AshlarWorld, AshlarWorldAssets, AshlarWorldChunk, WorldAssetRetention, WorldStreamOrigin,
-        WorldStreamingBudget,
+        AshlarWorld, AshlarWorldAssets, AshlarWorldChunk, WorldAssetRetention, WorldFarRing,
+        WorldStreamOrigin, WorldStreamingBudget,
     },
 };
-use ashlar_content::{Content, LIBRARY_FILE, flatten_overrides};
+use ashlar_content::{Content, LIBRARY_FILE, MaterialOutput, TextureEncoding, flatten_overrides};
 use ashlar_showcase::{self as showcase, Scene};
 use bevy::{
     app::ScheduleRunnerPlugin,
@@ -120,8 +137,11 @@ use bevy::{
 };
 use serde::{Deserialize, Serialize};
 
+/// The template's settlement, cooked by its own content step.
+const SETTLEMENT: &str = "integration-settlement";
+
 /// The scenes this knows, in the order `--scene all` would take them.
-const SCENES: [&str; 8] = [
+const SCENES: [&str; 9] = [
     "grove",
     "alpine",
     "canyon",
@@ -130,6 +150,7 @@ const SCENES: [&str; 8] = [
     "river-kingdom",
     "villa",
     "metropolis-large",
+    SETTLEMENT,
 ];
 
 /// Bake and cook threads, bounded for this machine.
@@ -142,6 +163,12 @@ const FAR: f32 = 280.0;
 
 /// How far past the scene's edge the fly-through starts and ends.
 const FLY_MARGIN: f32 = 320.0;
+
+/// The walk's speed, metres a second: the template walker's run.
+const WALK_SPEED: f32 = 5.0;
+
+/// The walk's eye height above the ground, metres: the template walker's.
+const WALK_EYE: f32 = 1.65;
 
 /// Frames without a spawn, a pending asset or a new image before a held view
 /// counts as settled; more for the first, which also compiles pipelines.
@@ -537,6 +564,75 @@ fn cook(scene: &str, dir: &Path) -> Result<Cooked> {
     })
 }
 
+/// The settlement through the template's own content step, with the ground
+/// grid read from its terrain files' height fields.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "heights narrow from f64 to the ground grid's f32, over a grid a few hundred cells a side"
+)]
+fn cook_settlement(dir: &Path) -> Result<Cooked> {
+    let started = Instant::now();
+    let content = Content::new(dir)
+        .resolution(Some(512))
+        .threads(THREADS)
+        .cache(Some(root().join("../integration-content/cache")));
+    eprintln!("{SETTLEMENT}: cooking the settlement and its raw maps");
+    let cooked = integration_content::cook(
+        &content,
+        &integration_content::CookOptions {
+            outputs: &[MaterialOutput {
+                directory: "materials",
+                encoding: TextureEncoding::Raw,
+            }],
+            impostors: true,
+        },
+    )?;
+    let mut terrains = Vec::new();
+    let mut bounds = [[f64::INFINITY; 3], [f64::NEG_INFINITY; 3]];
+    for chunk in &cooked.world.manifest.chunks {
+        let file = dir.join(&chunk.terrain_asset);
+        let terrain = CookedBuilding::read(&std::fs::read(&file)?)
+            .with_context(|| format!("reading {}", file.display()))?;
+        let pose = Pose::at(chunk.terrain_translation);
+        grow(&mut bounds, terrain.bounds, &pose, 1.0);
+        let field = terrain
+            .root_colliders
+            .into_iter()
+            .find(|collider| matches!(collider, ashlar::prop::PropCollider::HeightField { .. }))
+            .with_context(|| format!("{} has no height field", file.display()))?;
+        terrains.push((field, chunk.terrain_translation));
+    }
+    ensure!(!terrains.is_empty(), "the settlement has no terrain");
+    let mut ground = Ground::new(bounds);
+    for row in 0..ground.rows {
+        for col in 0..ground.cols {
+            let x = ground.min[0] + (col as f64 + 0.5) * ground.cell;
+            let z = ground.min[1] + (row as f64 + 0.5) * ground.cell;
+            let height = terrains
+                .iter()
+                .filter_map(|(field, at)| Some(field.height_at(x - at[0], z - at[2])? + at[1]))
+                .fold(None, |best: Option<f64>, h| {
+                    Some(best.map_or(h, |b| b.max(h)))
+                });
+            ground.heights[row * ground.cols + col] = height.map(|h| h as f32);
+        }
+    }
+    Ok(Cooked {
+        scene: SETTLEMENT.to_owned(),
+        materials: cooked
+            .libraries
+            .first()
+            .cloned()
+            .context("the settlement wrote no material library")?,
+        world: Some(cooked.world.manifest_path.clone()),
+        spawns: Vec::new(),
+        bounds,
+        ground,
+        cook_s: started.elapsed().as_secs_f64(),
+    })
+}
+
 fn cooked(scene: &str, recook: bool) -> Result<(PathBuf, Cooked)> {
     let dir = root().join("world").join(scene);
     let record = dir.join("cooked.ron");
@@ -544,7 +640,11 @@ fn cooked(scene: &str, recook: bool) -> Result<(PathBuf, Cooked)> {
         return Ok((dir, ron::from_str(&text)?));
     }
     std::fs::create_dir_all(&dir)?;
-    let cooked = cook(scene, &dir)?;
+    let cooked = if scene == SETTLEMENT {
+        cook_settlement(&dir)?
+    } else {
+        cook(scene, &dir)?
+    };
     std::fs::write(
         &record,
         ron::ser::to_string_pretty(&cooked, ron::ser::PrettyConfig::default())?,
@@ -563,6 +663,7 @@ enum Segment {
     Far,
     Across,
     Fly,
+    Walk,
 }
 
 impl Segment {
@@ -573,6 +674,7 @@ impl Segment {
             Self::Far => "far",
             Self::Across => "across",
             Self::Fly => "fly",
+            Self::Walk => "walk",
         }
     }
 
@@ -583,8 +685,15 @@ impl Segment {
             "far" => Self::Far,
             "across" => Self::Across,
             "fly" => Self::Fly,
+            "walk" => Self::Walk,
             other => bail!("unknown segment {other}"),
         })
+    }
+
+    /// Whether the camera moves through the segment instead of holding a
+    /// view and taking a picture.
+    fn moves(self) -> bool {
+        matches!(self, Self::Fly | Self::Walk)
     }
 }
 
@@ -593,6 +702,9 @@ struct CameraPath {
     look: Vec3,
     radius: f32,
     ground: Ground,
+    /// The settlement's walk at eye height, from the spawn to the keep gate;
+    /// empty for every other scene.
+    walk: Vec<Vec3>,
 }
 
 impl CameraPath {
@@ -606,11 +718,60 @@ impl CameraPath {
         let ground = cooked.ground.clone();
         let look = Vec3::new(x, ground.at(x, z) + 1.5, z);
         let radius = ((max[0] - min[0]).hypot(max[2] - min[2]) * 0.5) as f32;
+        let walk = if cooked.scene == SETTLEMENT {
+            settlement_walk(&ground)
+        } else {
+            Vec::new()
+        };
         Self {
             look,
             radius,
             ground,
+            walk,
         }
+    }
+
+    /// The walk's length, metres.
+    fn walk_length(&self) -> f32 {
+        self.walk
+            .windows(2)
+            .map(|pair| pair[0].distance(pair[1]))
+            .sum()
+    }
+
+    /// Frames the walk takes at a sixtieth of a second each.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a walk of a few hundred metres, in frames"
+    )]
+    fn walk_frames(&self) -> usize {
+        ((self.walk_length() / WALK_SPEED * 60.0).ceil() as usize).max(2)
+    }
+
+    /// The point `distance` metres along the walk.
+    fn along(&self, distance: f32) -> Vec3 {
+        let mut left = distance.max(0.0);
+        for pair in self.walk.windows(2) {
+            let length = pair[0].distance(pair[1]);
+            if left <= length && length > 0.0 {
+                return pair[0].lerp(pair[1], left / length);
+            }
+            left -= length;
+        }
+        self.walk.last().copied().unwrap_or(self.look)
+    }
+
+    /// The walk at `t` in `0..=1`, looking 10 m on along it.
+    fn walk(&self, t: f32) -> Transform {
+        let length = self.walk_length();
+        let eye = self.along(t * length);
+        let mut ahead = self.along(t * length + 10.0);
+        if ahead.distance(eye) < 1.0 {
+            ahead = eye + (eye - self.along(t * length - 10.0)).normalize_or(Vec3::X);
+        }
+        ahead.y = eye.y;
+        Transform::from_translation(eye).looking_at(ahead, Vec3::Y)
     }
 
     /// The camera held `distance` from the look-at point, above the ground.
@@ -628,6 +789,7 @@ impl CameraPath {
             Segment::Far => self.held(FAR, 0.22),
             Segment::Across => self.across(),
             Segment::Fly => self.fly(0.0),
+            Segment::Walk => self.walk(0.0),
         }
     }
 
@@ -654,6 +816,45 @@ impl CameraPath {
     }
 }
 
+/// The settlement's `WALK` at eye height over `ground`, one point a metre so
+/// the eye follows the ground between the route's corners. On the bridge,
+/// whose deck the ground grid does not hold, the eye stands over the deck.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "renderer coordinates, and a step count of at most a few hundred"
+)]
+fn settlement_walk(ground: &Ground) -> Vec<Vec3> {
+    use integration_content::settlement::{BRIDGE, BRIDGE_DECK, WALK};
+    let corners: Vec<Vec2> = WALK
+        .iter()
+        .map(|&[x, z]| Vec2::new(x as f32, z as f32))
+        .collect();
+    let mut points = Vec::new();
+    for pair in corners.windows(2) {
+        let steps = pair[0].distance(pair[1]).ceil().max(1.0);
+        for step in 0..steps as u32 {
+            #[expect(clippy::cast_precision_loss, reason = "a step count under a thousand")]
+            points.push(pair[0].lerp(pair[1], step as f32 / steps));
+        }
+    }
+    points.extend(corners.last());
+    // The road meets the deck `BRIDGE_END` either side of the bridge's middle.
+    let end = ashlar_showcase::hamlet::BRIDGE_END as f32;
+    let on_bridge =
+        |at: Vec2| (at.x - BRIDGE[0] as f32).abs() <= end && (at.y - BRIDGE[1] as f32).abs() <= 3.0;
+    points
+        .into_iter()
+        .map(|at| {
+            let mut height = ground.at(at.x, at.y);
+            if on_bridge(at) {
+                height = height.max(BRIDGE_DECK as f32);
+            }
+            Vec3::new(at.x, height + WALK_EYE, at.y)
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // The run
 
@@ -670,7 +871,8 @@ struct Args {
     only_terrain: bool,
     still: bool,
     chunks_per_frame: Option<usize>,
-    retention: WorldAssetRetention,
+    /// `None` takes the scene's own.
+    retention: Option<WorldAssetRetention>,
     label: String,
     recook: bool,
     cook_only: bool,
@@ -690,7 +892,7 @@ fn parse() -> Result<Args> {
         only_terrain: false,
         still: false,
         chunks_per_frame: None,
-        retention: WorldAssetRetention::default(),
+        retention: None,
         label: String::new(),
         recook: false,
         cook_only: false,
@@ -720,12 +922,12 @@ fn parse() -> Result<Args> {
             "--still" => args.still = true,
             "--chunks-per-frame" => args.chunks_per_frame = Some(value()?.parse()?),
             "--retention" => {
-                args.retention = match value()?.as_str() {
+                args.retention = Some(match value()?.as_str() {
                     "nothing" => WorldAssetRetention::Nothing,
                     "props" => WorldAssetRetention::Props,
                     "everything" => WorldAssetRetention::Everything,
                     other => bail!("--retention wants nothing, props or everything, not {other}"),
-                };
+                });
             }
             "--label" => args.label = value()?,
             "--recook" => args.recook = true,
@@ -744,6 +946,10 @@ fn parse() -> Result<Args> {
     ensure!(
         args.frames > 0 && args.fly_frames > 1,
         "frames must be positive"
+    );
+    ensure!(
+        args.scene == SETTLEMENT || !args.segments.contains(&Segment::Walk),
+        "the walk segment is the {SETTLEMENT} scene's"
     );
     Ok(args)
 }
@@ -836,7 +1042,7 @@ fn main() {
     reason = "the app, its plugins and the render world's pipeline count, set up in one place"
 )]
 fn run() -> Result<()> {
-    let args = parse()?;
+    let mut args = parse()?;
     let (dir, cooked) = cooked(&args.scene, args.recook)?;
     if args.cook_only {
         return Ok(());
@@ -907,11 +1113,20 @@ fn run() -> Result<()> {
         );
     let first = args.segments.first().copied().unwrap_or(Segment::Near);
     let camera = path.view(first);
+    // The settlement streams as the template game streams it.
+    let settlement = args.scene == SETTLEMENT;
+    let retention = args.retention.unwrap_or(if settlement {
+        WorldAssetRetention::Everything
+    } else {
+        WorldAssetRetention::default()
+    });
+    args.retention = Some(retention);
+    let far = settlement.then(|| WorldFarRing::new(integration_content::settlement::FAR_DISTANCE));
     spawn_scene(
         app.world_mut(),
         &dir,
         &cooked,
-        (args.only_terrain, args.retention),
+        (args.only_terrain, retention, far),
         camera,
         &target,
     )?;
@@ -959,7 +1174,7 @@ fn spawn_scene(
     world: &mut World,
     dir: &Path,
     cooked: &Cooked,
-    (only_terrain, retention): (bool, WorldAssetRetention),
+    (only_terrain, retention, far): (bool, WorldAssetRetention, Option<WorldFarRing>),
     camera: Transform,
     target: &Handle<Image>,
 ) -> Result<()> {
@@ -998,11 +1213,12 @@ fn spawn_scene(
                 ));
             }
         } else {
-            world.spawn((
-                AshlarWorld::new(server.load(manifest.clone()), materials)
-                    .with_retention(retention),
-                Transform::IDENTITY,
-            ));
+            let mut streamed = AshlarWorld::new(server.load(manifest.clone()), materials)
+                .with_retention(retention);
+            if let Some(far) = far {
+                streamed = streamed.with_far_ring(far);
+            }
+            world.spawn((streamed, Transform::IDENTITY));
         }
     }
     let dome = |mut commands: Commands,
@@ -1275,7 +1491,7 @@ fn try_step(world: &mut World) -> Result<()> {
             if harness.loaded_s.is_none() {
                 harness.loaded_s = Some(harness.started.elapsed().as_secs_f64());
             }
-            if segment == Segment::Fly {
+            if segment.moves() {
                 harness.phase = Phase::Measuring;
                 harness.samples.clear();
                 harness.passes.clear();
@@ -1307,16 +1523,20 @@ fn try_step(world: &mut World) -> Result<()> {
             let mut harness = world.resource_mut::<Harness>();
             harness.passes = passes;
             harness.samples.push(Sample { gpu_ms, ..sample });
-            let want = if segment == Segment::Fly {
-                harness.args.fly_frames
-            } else {
-                harness.args.frames
+            let want = match segment {
+                Segment::Fly => harness.args.fly_frames,
+                Segment::Walk => harness.path.walk_frames(),
+                _ => harness.args.frames,
             };
             let done = harness.samples.len();
-            if segment == Segment::Fly {
+            if segment.moves() {
                 #[expect(clippy::cast_precision_loss, reason = "a frame count")]
-                let t = done as f32 / (want - 1) as f32;
-                let transform = harness.path.fly(t.min(1.0));
+                let t = (done as f32 / (want - 1) as f32).min(1.0);
+                let transform = if segment == Segment::Walk {
+                    harness.path.walk(t)
+                } else {
+                    harness.path.fly(t)
+                };
                 move_camera(world, transform);
             }
             if done < want {
@@ -1390,6 +1610,23 @@ fn move_camera(world: &mut World, transform: Transform) {
     for camera in cameras {
         world.entity_mut(camera).insert(transform);
     }
+}
+
+/// The `q` quantile of `values`, as `stats` takes it; zero for none.
+fn percentile(values: impl Iterator<Item = f64>, q: f64) -> f64 {
+    let mut sorted: Vec<f64> = values.collect();
+    sorted.sort_by(f64::total_cmp);
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss,
+        reason = "an index into a short sorted list"
+    )]
+    let at = ((q * (sorted.len() - 1) as f64).round() as usize).min(sorted.len() - 1);
+    sorted[at]
 }
 
 fn stats(values: impl Iterator<Item = f64>) -> String {
@@ -1539,7 +1776,7 @@ fn report(world: &mut World) -> Result<()> {
          \"frame_ms\":{},\"main_ms\":{},\"render_ms\":{},\"gpu_ms\":{},\"gpu_passes\":{passes},\
          \"chunk_spawns\":{},\"max_chunk_spawns_in_a_frame\":{},\"asset_spawns\":{},\
          \"spawn_frames\":{spawn_frames},\"worst_hitch_ms\":{},\"worst_hitch_frame\":{},\
-         \"max_frame_ms\":{:.3},\"settle_frames\":{},\"settle_max_ms\":{:.3},\
+         \"max_frame_ms\":{:.3},\"p95_ms\":{:.3},\"max_ms\":{:.3},\"settle_frames\":{},\"settle_max_ms\":{:.3},\
          \"retention\":\"{:?}\",\"pending_splat_at_end\":{splats_at_end},{census}}}\n",
         harness.args.label,
         harness.args.scene,
@@ -1563,6 +1800,8 @@ fn report(world: &mut World) -> Result<()> {
         hitch.map_or_else(|| "null".to_owned(), |(ms, _)| format!("{ms:.3}")),
         hitch.map_or_else(|| "null".to_owned(), |(_, index)| index.to_string()),
         samples.iter().map(|s| s.frame_ms).fold(0.0, f64::max),
+        percentile(samples.iter().map(|s| s.frame_ms), 0.95),
+        samples.iter().map(|s| s.frame_ms).fold(0.0, f64::max),
         harness.settle.len(),
         harness
             .settle
@@ -1570,7 +1809,7 @@ fn report(world: &mut World) -> Result<()> {
             .skip(1)
             .map(|s| s.frame_ms)
             .fold(0.0, f64::max),
-        harness.args.retention,
+        harness.args.retention.unwrap_or_default(),
     );
     print!("{line}");
     if let Some(path) = &harness.args.frames_log {

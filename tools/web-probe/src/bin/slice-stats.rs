@@ -1,0 +1,376 @@
+//! What one chunk of the template's settlement costs to spawn, near and far,
+//! counted headless so the same files give the same numbers on every machine.
+//!
+//! `slice-stats <dir>`
+//!
+//! The run cooks the settlement with `integration_content::cook` into
+//! `<dir>/assets`, impostors on and no material copies, with its bakes and
+//! meshings cached under `target/budgets/slice-cache`. Then it opens an `App`
+//! with `MinimalPlugins`, the asset server at `<dir>/assets` and
+//! `AshlarPlugin`, over a library in which every bound key is a plain colour,
+//! so no map is read.
+//!
+//! Each distinct file the manifest names is spawned twice: once as a near
+//! root, and once carrying `AshlarSpawnBeyond` at the load distance less the
+//! far ring's overhang, as a far chunk's roots carry it. Once both have
+//! spawned, the run counts the pieces (impostor quads included) and joints
+//! under each. A chunk's near work is the sum of its roots' near counts, the
+//! distinct materials its files bind, and the bytes of its terrain file and of
+//! its structure and prop files; its far work is the same with the far counts.
+//!
+//! `<dir>/chunks.ron` holds the worst of each figure over the chunks, which
+//! `budgets check --chunks` holds to `chunk_spawns` in `budgets.ron`. Every
+//! figure counts what the files say and the plugin spawns, so a ceiling over
+//! it is tight: passing it means a chunk grew. The per-chunk table goes to
+//! stderr.
+#[path = "../chunk_work.rs"]
+mod chunk_work;
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroUsize,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use ashlar::{CookedBuilding, MaterialDefinition, MaterialLibrary, Surface};
+use ashlar_bevy::{
+    baked::{
+        AshlarBuilding, AshlarFailed, AshlarImpostor, AshlarPiece, AshlarPlugin, AshlarSpawnBeyond,
+        AshlarSpawned, MaterialLibraryAsset,
+    },
+    joints::AshlarJoint,
+    world::WorldFarRing,
+};
+use ashlar_content::Content;
+use bevy::{
+    app::{TaskPoolOptions, TaskPoolPlugin},
+    asset::AssetPlugin,
+    prelude::*,
+};
+use chunk_work::{ChunkWork, ChunksFile};
+use integration_content::{
+    CookOptions, cook, manifest_files,
+    settlement::{FAR_DISTANCE, LOAD_DISTANCE},
+};
+
+/// The name `budgets.ron` holds the settlement's figures under.
+const WORLD: &str = "integration-settlement";
+
+/// Where the plain library is written, under the asset root.
+const PLAIN_LIBRARY: &str = "plain/library.materials.ron";
+
+/// Bake and cook threads, and the app's task pool, bounded for this machine.
+const THREADS: usize = 3;
+
+/// The frames the spawn may take before the run gives up.
+const MOST_FRAMES: usize = 6000;
+
+fn cache() -> PathBuf {
+    PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../target/budgets/slice-cache"
+    ))
+}
+
+/// A library that draws every bound key in grey, with no maps and no splat.
+fn plain_library(bound: &BTreeSet<String>) -> MaterialLibrary {
+    MaterialLibrary {
+        materials: bound
+            .iter()
+            .map(|key| {
+                (
+                    key.clone(),
+                    MaterialDefinition {
+                        base_color: [0.5, 0.5, 0.5],
+                        surface: Surface::Plain,
+                        ..MaterialDefinition::default()
+                    },
+                )
+            })
+            .collect(),
+    }
+}
+
+/// What one file spawns as a root.
+#[derive(Clone, Copy, Debug, Default)]
+struct Spawned {
+    pieces: u64,
+    joints: u64,
+    /// Of the pieces, how many are impostor quads; printed, not held.
+    impostors: u64,
+}
+
+/// One distinct cooked file: its bytes, the keys it binds, and what it
+/// spawns near and far.
+#[derive(Debug, Default)]
+struct File {
+    bytes: u64,
+    keys: BTreeSet<String>,
+    near: Spawned,
+    far: Spawned,
+}
+
+/// Count the pieces (an `AshlarPiece` or an `AshlarImpostor`, once each) and
+/// joints anywhere under `root`.
+fn count_under(world: &World, root: Entity) -> Spawned {
+    let mut counted = Spawned::default();
+    let mut pending = vec![root];
+    while let Some(entity) = pending.pop() {
+        let entity = world.entity(entity);
+        if entity.contains::<AshlarPiece>() || entity.contains::<AshlarImpostor>() {
+            counted.pieces += 1;
+        }
+        if entity.contains::<AshlarImpostor>() {
+            counted.impostors += 1;
+        }
+        if entity.contains::<AshlarJoint>() {
+            counted.joints += 1;
+        }
+        if let Some(children) = entity.get::<Children>() {
+            pending.extend(children.iter());
+        }
+    }
+    counted
+}
+
+/// Spawn every file near and far in one headless app and count what each
+/// spawned.
+fn spawn_counts(root: &Path, files: &mut BTreeMap<String, File>) -> Result<()> {
+    let ring = WorldFarRing::new(FAR_DISTANCE);
+    let beyond = LOAD_DISTANCE - ring.overhang;
+    let mut app = App::new();
+    app.add_plugins((
+        MinimalPlugins.set(TaskPoolPlugin {
+            task_pool_options: TaskPoolOptions::with_num_threads(THREADS),
+        }),
+        AssetPlugin {
+            file_path: root.to_string_lossy().into_owned(),
+            ..default()
+        },
+        TransformPlugin,
+    ))
+    .init_asset::<Mesh>()
+    .init_asset::<Image>()
+    .init_asset::<StandardMaterial>()
+    .add_plugins(AshlarPlugin::default());
+    let server = app.world().resource::<AssetServer>().clone();
+    let library: Handle<MaterialLibraryAsset> = server.load(PLAIN_LIBRARY);
+    let mut roots = Vec::new();
+    for path in files.keys() {
+        for far in [false, true] {
+            let mut entity = app.world_mut().spawn(AshlarBuilding {
+                building: server.load(path.clone()),
+                materials: library.clone(),
+            });
+            if far {
+                entity.insert(AshlarSpawnBeyond(beyond));
+            }
+            roots.push((path.clone(), far, entity.id()));
+        }
+    }
+    let mut frames = 0;
+    loop {
+        app.update();
+        frames += 1;
+        let world = app.world();
+        if let Some((path, _, entity)) = roots
+            .iter()
+            .find(|(_, _, entity)| world.entity(*entity).contains::<AshlarFailed>())
+        {
+            let reason = &world
+                .entity(*entity)
+                .get::<AshlarFailed>()
+                .map(|f| f.0.clone());
+            bail!("{path} failed to spawn: {reason:?}");
+        }
+        if roots
+            .iter()
+            .all(|(_, _, entity)| world.entity(*entity).contains::<AshlarSpawned>())
+        {
+            break;
+        }
+        ensure!(
+            frames < MOST_FRAMES,
+            "the files had not all spawned after {MOST_FRAMES} frames"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // A frame more, so whatever the spawn's commands left (a joint's pieces,
+    // an impostor quad) has landed under its root.
+    app.update();
+    for (path, far, entity) in roots {
+        let counted = count_under(app.world(), entity);
+        let file = files.get_mut(&path).context("a root of no file")?;
+        if far {
+            file.far = counted;
+        } else {
+            file.near = counted;
+        }
+    }
+    eprintln!("slice-stats: every file spawned near and far in {frames} frames");
+    Ok(())
+}
+
+/// The keys `keys` name and the splat layers those name in `library`.
+fn with_splat_layers(keys: &BTreeSet<String>, library: &MaterialLibrary) -> BTreeSet<String> {
+    let mut all = keys.clone();
+    let mut pending: Vec<String> = keys.iter().cloned().collect();
+    while let Some(key) = pending.pop() {
+        if let Some(splat) = library
+            .materials
+            .get(&key)
+            .and_then(|definition| definition.terrain_splat.as_ref())
+        {
+            for layer in &splat.layers {
+                if all.insert(layer.clone()) {
+                    pending.push(layer.clone());
+                }
+            }
+        }
+    }
+    all
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "the cook, the spawn and the per-chunk sums, in the order the run takes them"
+)]
+fn run() -> Result<()> {
+    let mut arguments = std::env::args().skip(1);
+    let dir = PathBuf::from(arguments.next().context("usage: slice-stats <dir>")?);
+    ensure!(arguments.next().is_none(), "usage: slice-stats <dir>");
+    // The asset server reads a relative root against the executable's
+    // directory, not the working one.
+    let dir = std::path::absolute(&dir)?;
+    let assets = dir.join("assets");
+    std::fs::create_dir_all(&assets)?;
+
+    let started = Instant::now();
+    let content = Content::new(&assets)
+        .resolution(Some(512))
+        .threads(NonZeroUsize::new(THREADS))
+        .cache(Some(cache()));
+    let cooked = cook(
+        &content,
+        &CookOptions {
+            outputs: &[],
+            impostors: true,
+        },
+    )
+    .context("cooking the settlement")?;
+    eprintln!(
+        "slice-stats: cooked {} chunks in {:.1} s",
+        cooked.world.manifest.chunks.len(),
+        started.elapsed().as_secs_f64()
+    );
+    let plain = assets.join(PLAIN_LIBRARY);
+    std::fs::create_dir_all(plain.parent().context("a library path with no directory")?)?;
+    std::fs::write(&plain, ron::to_string(&plain_library(&cooked.bound))?)?;
+
+    let (_, definitions) = integration_content::materials();
+    let mut files = BTreeMap::new();
+    for path in manifest_files(&cooked.world) {
+        let bytes = std::fs::read(assets.join(&path)).with_context(|| format!("reading {path}"))?;
+        let building = CookedBuilding::read(&bytes).with_context(|| format!("reading {path}"))?;
+        files.insert(
+            path,
+            File {
+                bytes: bytes.len() as u64,
+                keys: building
+                    .bindings
+                    .iter()
+                    .map(|binding| binding.material.clone())
+                    .collect(),
+                ..File::default()
+            },
+        );
+    }
+    spawn_counts(&assets, &mut files)?;
+    eprintln!("file\tbytes\tnear pieces\tfar pieces\tfar impostors\tjoints");
+    for (path, file) in &files {
+        eprintln!(
+            "{path}\t{}\t{}\t{}\t{}\t{}",
+            file.bytes, file.near.pieces, file.far.pieces, file.far.impostors, file.near.joints
+        );
+    }
+
+    let mut worst_near = ChunkWork::default();
+    let mut worst_far = ChunkWork::default();
+    eprintln!(
+        "chunk\tnear roots\tnear pieces\tfar pieces\tjoints\tmaterials\tterrain bytes\tfile bytes"
+    );
+    for chunk in &cooked.world.manifest.chunks {
+        let terrain = &files[&chunk.terrain_asset];
+        let placed: Vec<&String> = chunk
+            .structures
+            .iter()
+            .chain(&chunk.props)
+            .map(|placed| &placed.asset)
+            .collect();
+        let distinct: BTreeSet<&String> = placed.iter().copied().collect();
+        let mut keys = terrain.keys.clone();
+        for path in &distinct {
+            keys.extend(files[*path].keys.iter().cloned());
+        }
+        let materials = with_splat_layers(&keys, &definitions).len() as u64;
+        let file_bytes = distinct.iter().map(|path| files[*path].bytes).sum();
+        let work = |pick: fn(&File) -> Spawned| {
+            let mut sum = pick(terrain);
+            for path in &placed {
+                let spawned = pick(&files[*path]);
+                sum.pieces += spawned.pieces;
+                sum.joints += spawned.joints;
+            }
+            ChunkWork {
+                roots: 1 + placed.len() as u64,
+                pieces: sum.pieces,
+                joints: sum.joints,
+                materials,
+                terrain_bytes: terrain.bytes,
+                file_bytes,
+            }
+        };
+        let near = work(|file| file.near);
+        let far = work(|file| file.far);
+        eprintln!(
+            "{:?}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            chunk.coords,
+            near.roots,
+            near.pieces,
+            far.pieces,
+            near.joints,
+            near.materials,
+            near.terrain_bytes,
+            near.file_bytes
+        );
+        worst_near = worst_near.max(near);
+        worst_far = worst_far.max(far);
+    }
+    let out = ChunksFile {
+        world: WORLD.to_owned(),
+        chunks: cooked.world.manifest.chunks.len() as u64,
+        near: worst_near,
+        far: worst_far,
+    };
+    let path = dir.join("chunks.ron");
+    std::fs::write(&path, out.ron()).with_context(|| format!("writing {}", path.display()))?;
+    print!("{}", out.ron());
+    eprintln!(
+        "slice-stats: wrote {} in {:.1} s",
+        path.display(),
+        started.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("slice-stats: {error:#}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}

@@ -105,9 +105,11 @@ the cooked file raw and gzipped, and the maps each scene's pieces bind in both c
 the gallery's maps and the whole asset root.
 With `--showcase` it reads the world scenes `scene-stats` cooked as well,
 with `--content` it runs the content step first and holds its time too,
-and with `--wasm` the module trunk built.
-`just budgets` runs it over a fresh content step and fresh world scenes,
+with `--wasm` the module trunk built,
+and with `--chunks` what the worst near and far chunk of the template's settlement spawn, from `slice-stats`.
+`just budgets` runs it over a fresh content step, fresh world scenes and a fresh settlement count,
 and `just budgets-propose` rewrites the file from them.
+`--only chunk_spawns` or `--only native` checks or proposes that one section, with no asset root.
 
 ```sh
 CARGO_BUILD_JOBS=3 taskset -c 9-11 just budgets --threads 3
@@ -121,6 +123,26 @@ its PNG reading and its server, without a browser.
 ```sh
 node tools/web-probe/smoke.mjs --dist target/web/dist --assets target/web/assets
 ```
+
+## The template's settlement
+
+`integration-content`'s settlement is a world scene of its own, and three tools here know it.
+
+`slice-stats <dir>` cooks it and counts, headless, what each file spawns near and far:
+pieces, joints, roots, distinct materials and bytes, and the worst chunk of each.
+It writes `<dir>/chunks.ron`, which `budgets --chunks` holds to the `chunk_spawns` section.
+CI runs it, because the counts are the same on every machine.
+
+`world-frames --scene integration-settlement` cooks it into `target/web-probe/world/integration-settlement/`,
+sharing the template's own cache, and streams it as the game does, with every file held and a far ring to 300 m.
+Its `walk` segment starts at the spawn, waits as a held view does, and then walks the route to the keep gate at 5 m/s,
+looking along it.
+`just spikes` runs that three times into `target/budgets/native.jsonl` and holds the median worst hitch and 95th-percentile frame to the `native` section.
+Those are milliseconds on one machine, and CI never runs them.
+
+`tests/slice_walk.rs` steps the game's `Walker` over the cooked files with no renderer:
+the route, the bridge, both doors, the stair and the keep's gate.
+Its walks are ignored by default; `just slice-check` runs them in release.
 
 ## Native numbers
 
@@ -233,6 +255,7 @@ which is what finds a hitch and what loading cost;
 `world.sh` runs it at 2560 by 1440 from the near, across and far views.
 `--still` stops the wind, `--chunks-per-frame` changes the streaming budget,
 and `--retention nothing|props|everything` sets which files the kingdom keeps loaded beyond its chunks.
+Every line also carries `p95_ms`, the segment's 95th-percentile frame, and `max_ms`.
 
 Terrain GPU time moves by up to 0.08 ms between runs of the same build on a shared GPU,
 so take three runs before and three after a shader change, and read a difference smaller than that as none.

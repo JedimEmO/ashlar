@@ -1,0 +1,107 @@
+//! What one streamed chunk costs to spawn, as `slice-stats` writes it and
+//! `budgets` reads it. Both binaries include this file.
+#![allow(
+    dead_code,
+    reason = "each binary that includes this uses a different half of it"
+)]
+use serde::{Deserialize, Serialize};
+
+/// The work a chunk's spawn creates: counts of what the cooked files say and
+/// the plugin spawns, and the bytes of the files it reads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChunkWork {
+    /// `AshlarBuilding` roots: the terrain, each structure and each prop.
+    pub roots: u64,
+    /// `AshlarPiece` entities under them, impostor quads included.
+    pub pieces: u64,
+    /// `AshlarJoint` entities under them.
+    pub joints: u64,
+    /// Distinct material keys the chunk's files bind, splat layers included.
+    pub materials: u64,
+    /// The chunk's terrain file.
+    pub terrain_bytes: u64,
+    /// Its structure and prop files, each distinct file once.
+    pub file_bytes: u64,
+}
+
+impl ChunkWork {
+    /// Each figure the larger of the two, so a fold over chunks gives the
+    /// worst of every figure, not the figures of one worst chunk.
+    #[must_use]
+    pub fn max(self, other: Self) -> Self {
+        Self {
+            roots: self.roots.max(other.roots),
+            pieces: self.pieces.max(other.pieces),
+            joints: self.joints.max(other.joints),
+            materials: self.materials.max(other.materials),
+            terrain_bytes: self.terrain_bytes.max(other.terrain_bytes),
+            file_bytes: self.file_bytes.max(other.file_bytes),
+        }
+    }
+
+    /// Every figure with its name, in the order the file has them.
+    pub fn fields_mut(&mut self) -> [(&'static str, &mut u64); 6] {
+        [
+            ("roots", &mut self.roots),
+            ("pieces", &mut self.pieces),
+            ("joints", &mut self.joints),
+            ("materials", &mut self.materials),
+            ("terrain bytes", &mut self.terrain_bytes),
+            ("file bytes", &mut self.file_bytes),
+        ]
+    }
+
+    /// The figure as RON writes it, on one line.
+    #[must_use]
+    pub fn ron(&self) -> String {
+        format!(
+            "(roots: {}, pieces: {}, joints: {}, materials: {}, terrain_bytes: {}, file_bytes: {})",
+            self.roots,
+            self.pieces,
+            self.joints,
+            self.materials,
+            self.terrain_bytes,
+            self.file_bytes
+        )
+    }
+}
+
+/// The worst near chunk and the worst far chunk of one world.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChunkSpawns {
+    /// Spawned in full, inside the load distance.
+    pub near: ChunkWork,
+    /// Spawned by the far ring, with only the pieces drawn past the load
+    /// distance less the overhang.
+    pub far: ChunkWork,
+}
+
+/// `chunks.ron`: what `slice-stats` measured.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChunksFile {
+    /// The name the budgets file holds the figures under.
+    pub world: String,
+    /// How many chunks the figures are the worst of.
+    pub chunks: u64,
+    /// See [`ChunkSpawns::near`].
+    pub near: ChunkWork,
+    /// See [`ChunkSpawns::far`].
+    pub far: ChunkWork,
+}
+
+impl ChunksFile {
+    /// The file's text: one figure to a line.
+    #[must_use]
+    pub fn ron(&self) -> String {
+        format!(
+            "(\n    world: {:?},\n    chunks: {},\n    near: {},\n    far: {},\n)\n",
+            self.world,
+            self.chunks,
+            self.near.ron(),
+            self.far.ron()
+        )
+    }
+}

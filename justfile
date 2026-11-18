@@ -143,14 +143,16 @@ budget_world := "villa metropolis-large river-hamlet river-kingdom grove alpine"
 # Ceilings on what the web demo and the world scenes ship, from
 # tools/web-probe/budgets.ron: per scene and level the pieces, batches,
 # materials, meshes and triangles; the cooked file and the maps it binds; the
-# gallery's maps, everything the content step wrote, and its time. It runs the
-# content step cold into target/budgets/assets and `scene-stats` for the world
-# scenes into target/budgets/showcase, and fails with a table of what is over.
+# gallery's maps, everything the content step wrote, and its time; and what the
+# worst near and far chunk of the template's settlement spawn. It runs the
+# content step cold into target/budgets/assets, `scene-stats` for the world
+# scenes into target/budgets/showcase and `slice-stats` for the settlement into
+# target/budgets/slice, and fails with a table of what is over.
 # `just budgets --wasm target/web/dist` also holds the module trunk built;
 # `--all` prints every figure. Threads default to three.
-[doc('Run the web content step and the world scenes and hold them to tools/web-probe/budgets.ron.')]
+[doc('Run the web content step, the world scenes and the slice and hold them to tools/web-probe/budgets.ron.')]
 budgets *args: _budgets-measure
-    target/release/budgets check target/budgets/assets --showcase target/budgets/showcase/buildings --content target/release/examples/content {{args}}
+    target/release/budgets check target/budgets/assets --showcase target/budgets/showcase/buildings --content target/release/examples/content --chunks target/budgets/slice/chunks.ron {{args}}
 
 # Rewrite tools/web-probe/budgets.ron from a fresh run, when a change is meant
 # to cost more; the commit says why. A ceiling the run passed, or one more
@@ -158,12 +160,66 @@ budgets *args: _budgets-measure
 # plus the margin, and the rest are kept. `--rebase` rewrites every ceiling.
 [doc('Rewrite tools/web-probe/budgets.ron from a fresh run plus a margin.')]
 budgets-propose *args: _budgets-measure
-    target/release/budgets propose target/budgets/assets --showcase target/budgets/showcase/buildings --content target/release/examples/content --write {{args}}
+    target/release/budgets propose target/budgets/assets --showcase target/budgets/showcase/buildings --content target/release/examples/content --chunks target/budgets/slice/chunks.ron --write {{args}}
 
 _budgets-measure:
     cargo build --release -p ashlar-web --features content --example content
-    cargo build --release -p ashlar-web-probe --bin budgets --bin scene-stats
+    cargo build --release -p ashlar-web-probe --bin budgets --bin scene-stats --bin slice-stats
     target/release/scene-stats target/budgets/showcase {{budget_world}} > /dev/null
+    target/release/slice-stats target/budgets/slice > /dev/null
+
+# The frame-time spikes of walking the template's settlement, natively, on
+# this machine's GPU: `world-frames` walks the camera from the spawn to the
+# keep gate at a run three times into target/budgets/native.jsonl (the first
+# cooks the settlement again, in seconds from the template's cache), and
+# `budgets` holds the median worst hitch and 95th-percentile frame to the
+# `native` section of budgets.ron. Milliseconds on one workstation, so CI
+# never runs it and holds the chunk-spawn counts instead.
+[doc('Walk the settlement natively three times and hold its frame-time spikes to budgets.ron.')]
+spikes *args:
+    cargo build --release -p ashlar-web-probe --bin world-frames --bin budgets
+    rm -f target/budgets/native.jsonl
+    target/release/world-frames --scene integration-settlement --recook --segments walk --label spikes-1 --out target/budgets/native.jsonl {{args}} > /dev/null
+    target/release/world-frames --scene integration-settlement --segments walk --label spikes-2 --out target/budgets/native.jsonl {{args}} > /dev/null
+    target/release/world-frames --scene integration-settlement --segments walk --label spikes-3 --out target/budgets/native.jsonl {{args}} > /dev/null
+    target/release/budgets check --only native --native target/budgets/native.jsonl --all
+
+# The template game in a window over a fresh content step: the settlement,
+# streamed, walked on foot. `just slice --webgl2-profile` takes the browser's
+# render choices under WebGL2's device limits; `just slice --handheld` the
+# phone quality. The first run cooks cold, about a minute and a half on three
+# threads; later runs read the cache.
+[doc('The content step, then the template game in a window: `just slice --webgl2-profile`.')]
+slice *args:
+    cargo run --release -p integration-content
+    cargo run --release -p integration-game -- {{args}}
+
+# The template game's nine tour stills into target/slice/tour, headless.
+[doc("The template game's nine tour stills into target/slice/tour, headless.")]
+slice-tour *args:
+    cargo run --release -p integration-content
+    cargo run --release -p integration-game -- --tour target/slice/tour {{args}}
+
+# The template game for the browser: the content step with its
+# block-compressed copy, then trunk into target/slice/dist with the assets
+# beside the module. Needs `trunk` and the wasm32-unknown-unknown target.
+[doc('The template game built for the browser into target/slice/dist.')]
+slice-web:
+    cargo run --release -p integration-content --features bc
+    cd examples/integration-game && CFLAGS="" CXXFLAGS="" BINARYEN_CORES="${CARGO_BUILD_JOBS:-4}" trunk build --release
+
+# Serve target/slice/dist; open http://localhost:8081/ in Chrome or Firefox.
+[doc('Serve the browser build of the template game on port 8081.')]
+slice-serve port="8081":
+    python3 -m http.server --directory target/slice/dist {{port}}
+
+# The template's tests that cook the settlement, in release: the content
+# step's own written world, and the walker over the cooked files from the
+# spawn to the keep gate, over the bridge, through the doors and up the stair.
+[doc("The template's ignored content and walk tests, in release.")]
+slice-check:
+    cargo test --release -p integration-content -- --ignored --test-threads 1
+    cargo test --release -p ashlar-web-probe --test slice_walk -- --ignored --test-threads 1
 
 # The built demo in headless Chrome on SwiftShader, no GPU needed: each scene
 # must load and keep drawing, and a "Quitting the application", a panic, a lost

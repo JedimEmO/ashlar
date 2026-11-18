@@ -4,7 +4,9 @@ name: Web
 # ship and whether the demo still draws in a browser. The job builds the demo
 # as the site does, holds what it ships to tools/web-probe/budgets.ron, and
 # opens two scenes in headless Chrome on SwiftShader, Chrome's CPU renderer,
-# so it needs no GPU.
+# so it needs no GPU. It also checks that the template game compiles for the
+# browser, holds what one chunk of its settlement spawns, and walks the
+# template's walker over the cooked settlement.
 #
 # This workflow sets no `RUSTFLAGS`. The target features in
 # .cargo/config.toml apply to x86-64 only, and an environment `RUSTFLAGS` would
@@ -57,6 +59,11 @@ jobs:
           cache-on-failure: true
           key: ${{ hashFiles('**/Cargo.toml', 'rust-toolchain.toml') }}
 
+      # The template game's browser build after the cache is restored, including its wasm32-only paths.
+      # Nothing below runs it in a browser; `just slice-web` is the local run.
+      - name: Check the template game for wasm32
+        run: cargo check --target wasm32-unknown-unknown -p integration-game
+
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-binstall
@@ -74,10 +81,10 @@ jobs:
         run: npm ci
         working-directory: tools/web-probe
 
-      - name: Build the content step, the budget checker and scene-stats
+      - name: Build the content step, the budget checker, scene-stats and slice-stats
         run: |
           cargo build --release -p ashlar-web --features content --example content
-          cargo build --release -p ashlar-web-probe --bin budgets --bin scene-stats
+          cargo build --release -p ashlar-web-probe --bin budgets --bin scene-stats --bin slice-stats
 
       # The build the site deploys, into target/web/dist, by the script
       # `just site` runs too.
@@ -92,6 +99,13 @@ jobs:
       # justfile.
       - name: Cook the world scenes
         run: target/release/scene-stats target/budgets/showcase villa metropolis-large river-hamlet river-kingdom grove alpine > /dev/null
+
+      # The template's settlement through its own content step, and what its
+      # worst near and far chunk spawn, counted headless: the chunk-spawn
+      # figures the budget check below holds. Counts, not milliseconds; the
+      # frame times are `just spikes`, on a workstation.
+      - name: Count what a chunk of the settlement spawns
+        run: target/release/slice-stats target/budgets/slice
 
       # Runs the content step cold into target/web/assets and times it, then
       # holds the scenes, their maps, the gallery, the asset root and the
@@ -109,7 +123,15 @@ jobs:
           target/release/budgets check target/web/assets
           --content target/release/examples/content --threads 4 --time-advisory
           --showcase target/budgets/showcase/buildings
+          --chunks target/budgets/slice/chunks.ron
           --wasm target/web/dist
+
+      # The template game's walker over the settlement slice-stats cooked: the
+      # walk from the spawn to the keep gate, the bridge, the doors and the
+      # stair. Runs after a budget failure too, since it reads other files.
+      - name: Walk the settlement
+        if: ${{ !cancelled() && hashFiles('target/budgets/slice/chunks.ron') != '' }}
+        run: cargo test --release -p ashlar-web-probe --test slice_walk -- --ignored --test-threads 1
 
       # Runs after a budget failure too: the assets it serves are there, and a
       # demo that no longer draws is the worse news.

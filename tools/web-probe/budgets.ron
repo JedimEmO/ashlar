@@ -187,4 +187,17 @@
             ],
         ),
     },
+    // What the worst near and far chunk of each streamed world spawn, from
+    // `slice-stats`: counts and bytes, as tight as the cooked figures.
+    chunk_spawns: {
+        "integration-settlement": (
+            near: (roots: 43, pieces: 399, joints: 10, materials: 35, terrain_bytes: 300722, file_bytes: 3095762),
+            far: (roots: 43, pieces: 152, joints: 10, materials: 35, terrain_bytes: 300722, file_bytes: 3095762),
+        ),
+    },
+    // Native walk spikes on one workstation, from `just spikes`: plus
+    // 100%, the hitch at least 33.3 ms. CI does not check them.
+    native: {
+        "integration-settlement": (walk_worst_hitch_ms: 33.3, walk_p95_ms: 9.7),
+    },
 )
