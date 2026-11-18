@@ -30,9 +30,10 @@ use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
 use ashlar::glam::{DMat3, DQuat, DVec3};
 use ashlar::{
-    ArchStyle, Axis, Binding, Building, Collision, Cutout, DoorSpec, Element, Floorplan, Geometry,
-    Instance, Joint, LoftStation, MergeGroup, ParamValue, Part, Pose, Profile2D, Railing, RoomSpec,
-    Stair, StoreyPlan, UvMode, UvTransform, ValidationError, WindowSpec, ZoneId,
+    ArchStyle, Axis, Binding, Building, BuildingBuilder, Collision, Cutout, DoorSpec, Element,
+    Floorplan, Geometry, Instance, Joint, LoftStation, MergeGroup, ParamValue, Part, Pose,
+    Profile2D, Railing, RoomSpec, Stair, StoreyPlan, UvMode, UvTransform, ValidationError,
+    WindowSpec, ZoneId,
 };
 
 use crate::furnishings::{
@@ -190,13 +191,64 @@ const LIGHTS: [(&str, Face, f64); 7] = [
 /// # Errors
 ///
 /// Propagates any [`ValidationError`] if a part or assembly fails validation.
+pub fn building() -> Result<Building, ValidationError> {
+    builder()?.build()
+}
+
+/// The keep with a gargoyle on each of the parapet's two left corner legs,
+/// front and back, fused into the breastwork through the roof's merge group.
+///
+/// The plain keep is [`building`], whose recipe this one holds unchanged with
+/// one part and two instances added. The front-right corner is the stair
+/// turret, so both gargoyles stand on the left.
+///
+/// # Errors
+///
+/// Propagates any [`ValidationError`] if a part or assembly fails validation.
+pub fn carved() -> Result<Building, ValidationError> {
+    let mut builder = builder()?.part(crate::carving::gargoyle("keep:gargoyle")?);
+    for (id, face) in [
+        ("gargoyle_front", Face::Front),
+        ("gargoyle_back", Face::Back),
+    ] {
+        builder = builder.instance(
+            Instance::new(id, "keep:gargoyle")
+                .placed(gargoyle_pose(face))
+                .group("roof"),
+        );
+    }
+    builder.build()
+}
+
+/// Where a gargoyle's spout foot sits on `face`'s parapet: the middle of the
+/// run's 1.2 m left corner leg, 0.30 m above the walk, on the breastwork's
+/// outer face, with local `+Z` out of the wall.
+fn gargoyle_pose(face: Face) -> Pose {
+    face.pose(X0, EAVE_Y + DECK + 0.30)
+        .compose(Pose::at([0.0, 0.0, PARAPET_OUT]))
+}
+
+/// The ivy's roots, each 8 cm in front of the battered plinth's foot: two on
+/// the front face left of the gate porch, one on the west face. Ivy grown
+/// from them climbs the plinth, the front wall left of the gate and round the
+/// front-left corner onto the west face.
+#[must_use]
+pub fn ivy_roots() -> Vec<[f64; 3]> {
+    vec![
+        [0.3, 0.05, Z0 - PLINTH_OUT - 0.08],
+        [1.2, 0.05, Z0 - PLINTH_OUT - 0.08],
+        [X0 - PLINTH_OUT - 0.08, 0.05, 1.0],
+    ]
+}
+
+/// The keep's recipe up to its build, so [`carved`] can add to it.
 #[allow(
     clippy::too_many_lines,
     clippy::similar_names,
     reason = "one place that lists the keep's rooms, openings, dressings and furnishings; \
               the stair well's x and z origins"
 )]
-pub fn building() -> Result<Building, ValidationError> {
+fn builder() -> Result<BuildingBuilder, ValidationError> {
     let stair = Stair::straight("keep:stair", GROUND_CLEAR + SLAB, 1.04)
         .step_profile(0.24, 0.176)
         .slots("stone_floor", "timber_frame", "metal")
@@ -413,7 +465,7 @@ pub fn building() -> Result<Building, ValidationError> {
         );
     }
 
-    builder
+    Ok(builder
         // Ground-floor guardroom and armoury furnishings.
         .part(guard_table)
         .instance(
@@ -471,8 +523,7 @@ pub fn building() -> Result<Building, ValidationError> {
             Instance::new("chamber_chest", "keep:chamber-chest")
                 .placed(Pose::at([5.95, UPPER_Y, 0.40]))
                 .group("upper"),
-        )
-        .build()
+        ))
 }
 
 /// A chamfered block from `min` to `max`.

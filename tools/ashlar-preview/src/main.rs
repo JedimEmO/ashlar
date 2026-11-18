@@ -146,6 +146,14 @@ fn catalog() -> Catalog {
                 Ok((Some(mesh(&building)?), props))
             })
             .display_name("Stitched 2x2 multi-chunk river kingdom (104m x 104m)"),
+        ))
+        .scene(library(
+            props_scene("ivy-keep", move || {
+                let keep = mesh(&showcase::keep::carved()?)?;
+                let ivy = showcase::ivy::keep_ivy(&keep)?;
+                Ok((Some(keep), vec![(ivy, Pose::default(), 1.0)]))
+            })
+            .display_name("Stone keep with ivy and gargoyles"),
         ));
     catalog.default_scene("outpost")
 }

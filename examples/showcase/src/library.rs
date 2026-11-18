@@ -152,6 +152,18 @@ pub fn materials() -> MaterialLibrary {
     let foliage = library.materials["foliage:broadleaf-sprig"].clone();
     library.materials.insert("showcase:foliage".into(), foliage);
 
+    // The keep's ivy wears the broadleaf sprig, darker and bluer than the
+    // oak's and with no autumn in it: ivy is evergreen.
+    let mut ivy_leaves = library.materials["foliage:broadleaf-sprig"].clone();
+    if let Surface::Graph(bake) = &mut ivy_leaves.surface {
+        bake.params
+            .insert("foliage".into(), ParamValue::Color([0.040, 0.078, 0.026]));
+        bake.params.insert("autumn".into(), ParamValue::Float(0.0));
+    }
+    library
+        .materials
+        .insert("showcase:ivy-leaves".into(), ivy_leaves);
+
     let pine_foliage = library.materials["foliage:pine-bough"].clone();
     library
         .materials

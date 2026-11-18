@@ -1,5 +1,6 @@
 //! Architectural content for the material study; all style and dimensions live here.
 use glam::DQuat;
+pub mod carving;
 pub mod city;
 pub mod corporate;
 pub mod cottage;
@@ -8,6 +9,7 @@ pub mod furnishings;
 pub mod hamlet;
 pub mod hero_gallery;
 pub mod interior;
+pub mod ivy;
 pub mod keep;
 pub mod library;
 pub mod materials;
