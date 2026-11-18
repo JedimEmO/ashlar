@@ -8,7 +8,7 @@ The *game* half loads those files and draws them, and never links the content ha
 
 | Crate | What it is | Half |
 | --- | --- | --- |
-| `ashlar` | The domain: parts, curves, sweeps, lofts, deformers, instances, sockets, slots, rooms, terrain fitting, levels of detail, `WorldManifest`, and the `.ashlar` file | both |
+| `ashlar` | The domain: parts, curves, sweeps, lofts, deformers, instances, sockets, slots, rooms, polygon footprints, skeleton roofs, facade grammars, a lot solver, terrain fitting, levels of detail, `WorldManifest`, and the `.ashlar` file | both |
 | `ashlar-surface` | The material vocabulary both halves share: `MaterialDefinition`, `Surface`, `Binding`, multi-lobe PBR, terrain splat, water and weathering profiles | both |
 | `ashlar-strands` | Strand sets: placing, meshing and reading baked grass, fur and moss | game |
 | `ashlar-bevy` | The Bevy adapter: `AshlarPlugin`, unified 32-byte PBR surface shader, atmosphere, weather and world streaming for the game; tool features for authoring | game |
@@ -112,8 +112,15 @@ A *far* element stays at every level of detail, however thin: a neon line, a cro
 An element with a *level-of-detail size* (`Element::lod_size`) is judged as that size, so it lasts as long as the size says.
 
 **Room, portal.**
-A *room* is a declared box volume with a storey, and a *portal* an opening a door or window cutter publishes.
+A *room* is a declared box or prism volume with a storey, and a *portal* an opening a door or window cutter publishes.
 Neither is meshed; they are what AI navigation, audio and "which room is the player in" read.
+
+**Footprint, skeleton, grammar.**
+A *footprint* is a simple polygon in plan, with holes, that a roof, a facade and a plan are all read off.
+Its *straight skeleton* is the tree the corners trace when every edge moves inward at one speed, and a roof is that tree lifted to a pitch.
+A *facade grammar* is a length solver: rows of named modules that fit an edge, stacked in tiers, placing nothing itself.
+`ashlar::layout::generate` turns a footprint, a storey count and a room program into an ordinary building,
+and nothing it makes is a node the recipe does not already have.
 
 **Joint.**
 A *joint* is a frame on a part that some of its elements move with: a hinge, a slider, a rotor or a swing.

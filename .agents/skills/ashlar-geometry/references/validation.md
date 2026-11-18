@@ -46,6 +46,26 @@ surfaces before the assembly exists. Checks stop at the first failure.
 | `parts[<part>].sockets[<socket>]` | `duplicate identity` / `name must not be blank` | Two sockets with one name. |
 | `parts[<part>].sockets[<socket>]` | `translation must be finite` / `rotation must be a finite unit quaternion` | A socket pose built from a non-normalized quaternion. Use `DQuat::from_rotation_y` and friends. |
 
+## Footprint, roof, facade and layout paths
+
+| Path | Reason | Cause and fix |
+| --- | --- | --- |
+| `footprint.outer`, `footprint.holes[<h>]` | `the ring crosses or touches itself` / `the ring has no area` | A self-crossing or zero-area ring. |
+| `footprint.outer[<i>]`, `footprint.holes[<h>][<i>]` | `a vertex must be finite`, or an edge under 5 cm or a corner under 5 degrees | `<i>` is the vertex the edge or corner starts at. Chamfer a sharp corner or drop the vertex. |
+| `footprint.holes[<h>]` | `a hole must lie strictly inside the outer ring` / `the hole touches, crosses or holds hole <k>` | A hole on or outside the outer ring, or overlapping another. |
+| `footprint.offset`, `footprint.chamfer` | the footprint rules' reason, with the inner path in the message | An offset or chamfer that collapses an edge or makes the ring invalid. |
+| `parts[<id>].tiers[<k>].pitch`, `.run` | `a hipped roof's pitch must be 5 to 75 degrees`, a mansard's lower 45 to 80 and upper 5 to 45 | A pitch in degrees given in radians, or the reverse. |
+| `parts[<id>].overhang`, `.deck`, `.gable_wall` | out of range, or `an overhang of <m> m swallows an edge` | The ranges are 0 to 1.5, 0.02 to 0.5 and 0.05 to 1 m. |
+| `parts[<id>].gables[<i>]` | not a triangular hip end, on a court, on a mansard, or sharing a vertex with another gable | Gable only a short end of a rectangle or an L's arm end. `<i>` counts `Footprint::simplified`'s edges. |
+| `parts[<id>].elements[fascia_<n>].geometry.path` | the sweep's own reason | A corner under about 47 degrees, or a notch too narrow for two boards. Not a roof path. |
+| `facade.modules[<id>]`, `facade.rows[<id>].terms[<i>]`, `facade.tiers[<id>]` | duplicate ids, an unknown module or row, a non-positive width or height, `min > max`, more than one `Fill` tier, a row with no terms | A repeat of a module that may be 0 m wide needs a `max`. |
+| `facade.tiers[<tier>].edges[<edge>]` | no row of the tier fits the edge, or two edges of the tier share an id | Add a row that fits, or give each edge of a tier its own id. |
+| `storeys[<s>].rooms[<room>]` | a polygon that is not simple, under 0.5 m², a side under 0.2 m, an exterior corner outside 60 to 300 degrees, partitions not at right angles, a partition meeting an exterior wall outside 20 to 160 degrees, a room overlapping another | The angle and the point are in the reason. A rectangle as four corners keeps its order. |
+| `rooms[<id>].outline` | `an outline needs at least 3 points`, not finite, an edge under 1 mm, `crosses or touches itself`, `must wind counter-clockwise`, `must lie inside the room's size` | A hand-written `Room::with_outline`; `Floorplan` writes its own. |
+| `lot.footprint` | a hole, an exterior corner outside 60 to 300 degrees, `too small for its walls`, a storey with too little floor for its rooms | Chamfer a sharp corner; the solver does not take holes. |
+| `lot.storeys`, `lot.storeys[<s>]`, `lot.storeys[<s>].rooms[<id>]` | not 1 to 4 storeys, not exactly one entrance on the ground storey, a storey with no rooms or more than 32, a bad room id or weight | Room ids are letters, digits, `-` and `_`. |
+| `lot.storey_height`, `lot.street_edge`, `lot.core` | outside 2.9 to 4.0 m; an edge that does not exist or whose wall cannot take the street door; no place for the stair core | A longer street edge, or a bigger lot. |
+
 ## Joint and fracture paths
 
 `<joint>` and `<element>` are ids, as everywhere. A joint's own checks run

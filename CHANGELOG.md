@@ -12,6 +12,59 @@ been released yet, so this section is the whole story so far.
 
 ### Changed
 
+- **Parametric buildings: polygon plans, skeleton roofs, a facade grammar and a room solver** (2026-11-18,
+  ADR 0010). Breaking changes first, each with what replaces it.
+  - The cooked file is version 4 and version 3 is refused, so every cooked file is cooked
+    again; the content cache's `FORMAT` is 12 for the same reason. `Room` has a field
+    `outline`, which a struct literal must give; `Room::new` sets it empty.
+  - A `Floorplan` takes simple-polygon rooms, and the old refusal of anything but an
+    axis-aligned rectangle is gone. Every room, rectangles included, must be over 0.5 m²
+    with sides of at least 0.2 m. A cutout must lie in a rectangular room and so must the
+    room under it.
+  - Rectangular plans do not build what they built. A plan's ceilings and baseboards follow
+    the wall faces, the back door casing is turned half a turn, and a `Stair`'s risers stand
+    3 mm clear of the tread or floor below it. The villa, the timber cottage and the stone keep
+    have new cooked bytes, and so does anything else that places a `Stair`; wall bodies, aprons and room boxes are unchanged.
+    The corporate tower is unchanged bit for bit.
+  - `corporate::ring` is gone from the showcase; `corporate::facade()` returns the grammar
+    that places the tower's bays.
+- Added:
+  - `ashlar::footprint`: `Footprint` (`new`, `with_holes`, `rect`, `offset`, `offset_edges`,
+    `chamfered`, `simplified`, `transformed`, `principal_yaw` and the ring queries),
+    `FootprintEdge`, and the ring functions `split_ring`, `rings_overlap`, `clean_ring`,
+    `ring_contains`, `ring_area`, `ring_is_simple` and `line_intersection`. At most 256 vertices,
+    edges of at least 5 cm and corners of at least 5 degrees, refused at `footprint.*`.
+  - `ashlar::skeleton::straight_skeleton`: the straight skeleton of any footprint, holes
+    and simultaneous events included, as a `StraightSkeleton` of nodes, arcs and one face per edge.
+  - `ashlar::roof`: `FootprintRoof` (`hip`, `mansard`, `gable`, `overhang`, `deck`, `gable_wall`,
+    `slots`, `ridge_height`, `build`) and `RoofSpec`. Hips, gable ends on triangular hip ends, a
+    mansard with a curb and a courtyard roof over any footprint, with decks thick across the
+    slope and no pyramid under 0.2 m of difference. The old `Roof` is unchanged and keeps its gaps.
+  - `UvMode::Slope` and `ashlar::slope_uvs`: courses level on every face of a slope, the same way
+    up on front, back and hip-end slopes. `ashlar-manifold` reads it in the building frame in a
+    merged group.
+  - `Room::outline` and `Room::with_outline`: a room may be a prism, and `Room::contains` tests it.
+  - `RoomSpec::polygon` and `ashlar::floorplan::{WallRun, wall_runs}`. Exterior walls meet at
+    any corner from 60 to 300 degrees, mitred unless the corner is square; partitions meet at right
+    angles. A non-convex room collides as convex floor pieces.
+  - `ashlar::facade`: `FacadeGrammar` (`validate`, `resolve_row`, `stack`, `place`), `Module`,
+    `ModuleWidth`, `Row`, `Term`, `Tier`, `TierCount`, `EdgeRows`, `FacadeEdge`, `Slot`,
+    `TierSlot`, `Placement` and `instances`. A length solver that fits modules to an edge and
+    places nothing itself.
+  - `ashlar::layout`: `generate` turns a `LotSpec` into a `GeneratedBuilding` with a
+    `LayoutReport`, with a stair core, rooms, doors on a spanning tree, windows, dressing and a
+    roof; `room_graph` reads connectivity off meshed portals; `seeded_spec`, `seeded_lot` and
+    `LotFamily` draw lots of six kinds. A storey may ask for up to 32 rooms, refused above that at
+    `lot.storeys[{s}]`.
+  - The showcase's `parametric-street` scene: eight generated buildings and a hand-written courtyard
+    block, with `showcase::parametric::street`.
+  - The acceptance test, `crates/ashlar-manifold/tests/generated_buildings.rs`: no coplanar overlap
+    and every room reachable from the street door through the meshed portals, over 48 seeds, and 300
+    in an ignored sweep (`cargo test --release -p ashlar-manifold --test generated_buildings -- --ignored`).
+  - `the_villa_plan_fights_nothing_for_depth`, the first test to mesh a `Floorplan`'s own
+    output with no pair filtered out.
+- Fixed:
+  - Doc comments that still said the cooked file is version 3 now say 4.
 - **A streamed slice, a far ring and chunk-spawn gates** (2026-11-18, ADR 0009). Breaking
   changes first, each with what replaces it.
   - A streamed chunk is spawned `Visibility::Hidden` and shown on the frame its

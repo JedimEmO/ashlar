@@ -65,7 +65,7 @@ It still needs a C++ compiler, because `ashlar` uses `meshopt`, which compiles a
 
 | Crate | What it is | Half |
 | --- | --- | --- |
-| [`ashlar`](crates/ashlar/README.md) | The domain: parts, curves, sweeps, lofts, deformers, instances, slots, sockets, rooms, terrain fitting, levels of detail, `WorldManifest`, and the `.ashlar` file | both |
+| [`ashlar`](crates/ashlar/README.md) | The domain: parts, curves, sweeps, lofts, deformers, instances, slots, sockets, rooms, polygon footprints, skeleton roofs, facade grammars, a lot solver, terrain fitting, levels of detail, `WorldManifest`, and the `.ashlar` file | both |
 | [`ashlar-surface`](crates/ashlar-surface/README.md) | The material vocabulary both halves share, including multi-lobe PBR, terrain splat, water and weathering profiles | both |
 | [`ashlar-strands`](crates/ashlar-strands/README.md) | Grass, fur and moss from a baked strand set | game |
 | [`ashlar-bevy`](crates/ashlar-bevy/README.md) | The Bevy adapter: `AshlarPlugin`, unified 32-byte PBR surface shader, atmosphere, weather and world streaming for games; tool features for authoring | game |

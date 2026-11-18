@@ -134,3 +134,8 @@ The intact element keeps its static proxy until the game removes it on `AshlarBr
   shards are meshed in `ashlar-manifold`, and the game path gains no dependency.
 - The showcase's `keep-yard` scene is the worked example: hinged gate leaves and postern, two banners,
   a turning windmill, a sliding gate, a lantern, three breakable crates and a breakable wall section.
+
+## Amendment, 2026-11-18: version 4
+
+The cooked file moved on to version 4 for room outlines (ADR 0010).
+Everything above about the joint frame holds, and 4 is now the only version read.

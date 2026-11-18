@@ -31,6 +31,9 @@ have drip edges. The lobby canopy has fascia, soffit ribs and supports, and the 
 fan cowls, grilles and a coupled duct.
 Every bay is one part placed many times, so a forty-storey tower is a few dozen unique meshes.
 
+The ring of bays is placed by a facade grammar, `corporate::facade()`, fitted to the podium's and the body's four edges.
+The recipe is the one the kit always had, bit for bit, and `examples/showcase/tests/corporate_grammar.rs` holds that.
+
 `corporate-merged` and `corporate-block-merged` are the same buildings merged by storey.
 A merged building unions each storey into one solid, which removes the seams between parts
 and gives each storey one mesh in place of its parts.
@@ -127,6 +130,19 @@ just preview --scene city-alley --night --zoom 0.35 --pitch 0.12
 `metropolis` is `city::metropolis(seed, blocks)`, and the same seed lays the same city.
 It is also the scene the content step bakes to measure levels of detail:
 [ADR 0006](../adr/0006-baked-buildings-and-lod.md) has the numbers.
+
+## The parametric street
+
+`parametric-street` is `parametric.rs`: eight buildings generated from lots, 30 m apart, and a courtyard block at the end of the street.
+The lots are a rectangle with gable ends, a three-storey L, a T, a U, a chamfered street corner, a one-storey wedge,
+a chamfered corner under a mansard in `library:roof-scales`, and a two-storey L gabled on both arm ends.
+Each comes out of `ashlar::layout::generate`, with its street door facing the street, a stair core stacked through its storeys and doors on every room.
+The courtyard block is written by hand: four trapezoid rooms round a 10 by 8 m court under a hipped `FootprintRoof` with a hole in it,
+because the solver does not cut holed lots yet.
+
+`PageDown` in the preview cuts the street storey by storey, and the rooms, the doors and each stair's well show.
+`examples/showcase/tests/parametric.rs` holds that the street fights nothing, that every room can be walked to, that every level is closed and that it stays inside a triangle budget.
+[ADR 0010](../adr/0010-parametric-buildings-are-generators-over-the-recipe.md) says how the generator works, and what it leaves rough.
 
 ## The materials
 

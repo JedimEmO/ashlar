@@ -203,6 +203,30 @@ the walk runs neither the game's day cycle nor its storm.
 and `integration-game --shot NAME --screenshot PATH` takes one.
 They are for a person or an agent looking at the settlement, and no test reads their pixels.
 
+## Generated buildings
+
+The acceptance test of `ashlar::layout::generate` meshes each generated building and holds three things.
+No two faces fight for depth anywhere in it, with `coplanar_overlaps()` unfiltered.
+The room graph read from the meshed portals and the declared rooms reaches every room from the one street door, across storeys.
+And straight up from the middle of each stair's first flight, nothing of the floor above or the ceiling below is in the way.
+It reads the building the mesher produced, so a door the plan dropped or a stair that lands in the wrong room fails it.
+
+```sh
+cargo test -p ashlar-manifold --test generated_buildings -- --test-threads=1
+cargo test --release -p ashlar-manifold --test generated_buildings -- --ignored --test-threads=1
+```
+
+The first runs 48 seeds and took about 22 seconds in a debug build.
+The second is the ignored sweep of 300 seeds and took about 42 seconds in release.
+One building meshes at a time, which is why both pin the test to one thread.
+The solver may refuse up to a twentieth of the lots it is given and the sweeps allow that; both runs built every seed.
+
+The rest of the stage's tests need no kernel except where they say so.
+`crates/ashlar-manifold/tests/footprint_roof.rs` meshes twenty roofs and the seeds that once fought, and requires each closed with no coplanar pair.
+`crates/ashlar-manifold/tests/floorplan_polygons.rs` meshes five polygon plans and shoots rays through their walls to catch a missing mitre,
+and `examples/showcase/tests/villa_plan.rs` meshes the villa's plan with no pair filtered out.
+`examples/showcase/tests/parametric.rs` holds the street scene, and `corporate_grammar.rs` holds the tower's recipe bit for bit against the hand-written ring.
+
 ## The browser smoke test
 
 `tools/web-probe/smoke.mjs` opens the built demo in headless Chrome on SwiftShader, Chrome's CPU renderer,

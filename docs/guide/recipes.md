@@ -292,6 +292,8 @@ single seam, and faces perpendicular to the axis fall back to the plane mapping.
 `Triplanar` is `Box` without the mirroring on back faces, and `Intrinsic` and
 `TrimBand` keep or remap a sweep's or loft's own UVs, as described under
 "Sweeps, lofts, intersections and deformers" below.
+`Slope` lays courses level on a sloped face, with U along the level and V up the slope, which is what roofing wants;
+"Footprints, roofs and generated buildings" below says how.
 The mode is applied after evaluation. Foundation and ramp meshes use the planar
 projection. Physical
 texture scale comes from the material's `tile_metres`, so repeated and rotated
@@ -504,7 +506,7 @@ The library does not cull. It classifies, and the policy is the game's:
 - `Geometry::portal(id)` on a cutter publishes the opening.
   `MeshedBuilding::portals()` answers one `Portal` per placement, in building space:
   a rectangle at the middle of the wall's thickness, clipped to the wall, with its normal and its storey.
-- `Room` is a declared box with a pose, a group and the portal ids that open onto it.
+- `Room` is a declared box, or a prism when it has a plan `outline`, with a pose, a group and the portal ids that open onto it.
   `Building::room_at(point)` and `Room::contains` need no kernel, so a server can ask which room a player is in with `ashlar` alone.
 
 Side is declared and not detected, and this is deliberate.
@@ -520,6 +522,153 @@ A portal cutter cannot sit under an `Array` or a `Mirror`, because its frame wou
 `just preview --scene interior` is a small house built this way.
 `PageUp` and `PageDown` move the highest storey shown and `I` hides the exterior,
 which is a top-down game's whole culling policy in a dozen lines.
+
+### Footprints, roofs and generated buildings
+
+A hand-written building fits one lot.
+When the lot is an L, a wedge or a chamfered street corner, the plan, the roof and the facade each want to follow it,
+and `ashlar` has builders for all three that emit ordinary parts and buildings.
+Nothing here is a new recipe node; what comes out validates, meshes and cooks like anything you wrote by hand.
+The modules are reached by path: `ashlar::footprint`, `ashlar::skeleton`, `ashlar::roof`, `ashlar::facade` and `ashlar::layout`.
+
+#### A footprint
+
+A `Footprint` is a simple polygon in `[x, z]` metres, with holes if you want a court.
+It is the outer face of the exterior walls, so a roof's eaves, a facade's edges and a plan's room line are all read off it.
+Construction normalises the winding, so the outer ring runs counter-clockwise and the solid is on the left of every edge.
+
+```rust
+use ashlar::{Footprint, glam::DVec2};
+
+// Given clockwise; stored counter-clockwise, starting at the same vertex.
+let plan = Footprint::new([[0.0, 0.0], [0.0, 6.0], [10.0, 6.0], [10.0, 0.0]])?;
+assert_eq!(plan.outer()[1], DVec2::new(10.0, 0.0));
+assert!((plan.area() - 60.0).abs() < 1e-12);
+
+// The room line of a 0.28 m wall.
+let rooms = plan.offset(0.28)?;
+assert!((rooms.area() - 9.44 * 5.44).abs() < 1e-9);
+# Ok::<(), ashlar::ValidationError>(())
+```
+
+A footprint refuses more than 256 vertices over all its rings, an edge under 5 cm, a corner sharper than 5 degrees or more reflex than 355,
+a self-crossing, and a hole that is not strictly inside the outer ring; every refusal is at a path under `footprint.`.
+`offset_edges` moves each edge by its own distance, `chamfered` cuts every corner under an angle, and `split_ring` cuts a ring by a line.
+
+#### A roof over any footprint
+
+`FootprintRoof` builds one `Part` from a footprint's straight skeleton: hips over convex corners, valleys over reflex ones, ridges where two eaves meet.
+Each roof face is its own slab, thick across the slope, and wears `UvMode::Slope`.
+
+```rust
+use ashlar::{Footprint, roof::FootprintRoof};
+
+let plan = Footprint::rect([0.0, 0.0], [10.0, 6.0])?;
+let roof = FootprintRoof::hip("example:roof", plan, 40_f64.to_radians());
+assert!((roof.ridge_height()? - 3.0 * 40_f64.to_radians().tan()).abs() < 1e-9);
+let part = roof.gable(1).gable(3).build()?;
+assert!(part.elements.iter().any(|e| e.id == "gable_1"));
+# Ok::<(), ashlar::ValidationError>(())
+```
+
+Notice that the gable ends are edge indices.
+A rectangle from `Footprint::rect` numbers its edges bottom, right, top, left, so a 10 by 6 rectangle's short ends are 1 and 3.
+`FootprintRoof::gable` counts the edges of `Footprint::simplified`, which is the footprint's own numbering unless it has a collinear vertex;
+`RoofSpec::Gable` counts the footprint as you gave it and renumbers for you.
+
+`FootprintRoof::mansard(id, footprint, lower, run, upper)` puts a steep lower tier `run` metres deep under a shallow hipped cap, with a curb round the break.
+A hip pitch is 5 to 75 degrees, a mansard's lower tier 45 to 80 and its upper 5 to 45.
+`overhang`, `deck` and `gable_wall` set the eave overhang, the slab thickness square to the slope and the gable wall's thickness, and `slots` renames the three material slots.
+A gable can only stand on a triangular hip end, and a mansard takes none.
+
+Two things are approximations, and you should know them before you rely on a roof.
+Hips and ridges are capped, not mitred: two slabs square to their own planes leave a V groove above a convex fold, and a cap sweep covers it.
+And every slab collides as its convex hull, so a face beside a reflex corner collides a little above the drawn roof over the valley.
+The old `Roof` is a separate builder for a `[w, d]` rectangle, and it keeps its own gaps.
+
+`UvMode::Slope` is the reason a pantile roof reads right.
+It runs U along the level and V up the slope, so courses are level on every face, the same way up on front, back and hip-end slopes, and they meet at the hips.
+In a merged group it is read in the building frame, so V is height above the building's origin there and above the part's origin standalone.
+
+#### Polygon rooms
+
+`RoomSpec::polygon(id, points, wall_slot, floor_slot, ceiling_slot)` takes any simple polygon over 0.5 m² with sides of at least 0.2 m, where `RoomSpec::rect` takes a box.
+Exterior walls meet at any corner from 60 to 300 degrees: a right angle keeps the extension a rectangular plan always had, and any other corner is mitred.
+Partitions meet each other at right angles only and meet an exterior wall at 20 to 160 degrees.
+A room that is not a rectangle publishes a `Room` with an `outline`, so `Room::contains` and `Building::room_at` test the prism and not its box,
+and a non-convex room collides as convex floor pieces.
+A room with a corner under 50 degrees gets no cornice, because a closed sweep cannot turn that sharply.
+A `Cutout` must lie in a rectangular room, and so must the room under it.
+The refusals are at `storeys[s].rooms[r]`, with the angle and the point in the reason.
+
+`ashlar-bevy`'s portal culler still builds a box per room.
+That errs toward drawing, so a polygon room is drawn at least as often as it should be.
+
+#### A facade by length
+
+A `FacadeGrammar` fits named modules to an edge length.
+A row such as `corner | bay* | entrance | bay* | corner` says what stands along the edge, and tiers stack rows up the building.
+It places nothing: `place` returns a `Placement` per module, and `facade::instances` turns them into instances.
+
+```rust
+use ashlar::facade::{FacadeGrammar, Module, ModuleWidth, Row, Term};
+
+let grammar = FacadeGrammar {
+    modules: vec![
+        Module { id: "corner".into(), width: ModuleWidth::Stretch { min: 0.6, max: None } },
+        Module { id: "bay".into(), width: ModuleWidth::Fixed(2.7) },
+    ],
+    rows: vec![Row {
+        id: "plain".into(),
+        terms: vec![
+            Term::One("corner".into()),
+            Term::Repeat { module: "bay".into(), min: 0, max: None },
+            Term::One("corner".into()),
+        ],
+        symmetric: false,
+    }],
+    tiers: Vec::new(),
+};
+let slots = grammar.resolve_row("plain", 10.0)?;
+// Three bays fit; the two corners share the 0.7 m left over.
+assert_eq!(slots.len(), 5);
+assert!((slots[0].width - 0.95).abs() < 1e-9);
+# Ok::<(), ashlar::ValidationError>(())
+```
+
+Only a `Stretch` module takes up slack.
+A `Fixed` module is never scaled, because a `Pose` has no scale and a kit part is fixed geometry.
+A `symmetric` row grows all its repeats together, so `bay* | entrance | bay*` keeps the entrance in the middle.
+The corporate kit's tower is placed this way: `corporate::facade()` is its grammar.
+
+#### A building from a lot
+
+`layout::generate` takes a `LotSpec`: a footprint, a storey height, the rooms each storey wants, a roof and a seed.
+
+```rust
+use ashlar::layout::{generate, seeded_spec};
+
+let generated = generate(&seeded_spec(7))?;
+assert!(!generated.building.rooms().is_empty());
+# Ok::<(), ashlar::ValidationError>(())
+```
+
+It stacks one U-switchback stair core through every storey, cuts the rest of each storey into rooms,
+joins them with doors along a spanning tree from the street door, takes windows from the grammar's bays,
+and puts a plinth, string courses and a `FootprintRoof` over it all.
+The building comes back in its principal frame, with the footprint turned so its longest edge lies along an axis,
+and `GeneratedBuilding::frame` puts it back on its lot.
+The same spec gives the same recipe on one machine.
+
+Read `GeneratedBuilding::report` before you trust a layout.
+It lists each room's area against what its requests asked for, every door and window, the stair links,
+the windows no wall could take, the adjacencies that were not met and why a roof fell back to a hip.
+Room areas follow the weights roughly, adjacencies are wishes, and about a fifth of the facade's bays get no window;
+the solver promises a connected building with no faces fighting for depth, not a beautiful plan.
+
+`generate` refuses a lot with a hole, a storey of more than 32 rooms, a storey height outside 2.9 to 4.0 m and an exterior corner outside 60 to 300 degrees,
+at `lot.footprint`, `lot.storeys[{s}]`, `lot.storey_height` and `lot.street_edge`.
+`seeded_spec(seed)` draws lots of six kinds (`LotFamily::ALL`), which is how the showcase and the tests share them.
 
 ### Levels of detail
 

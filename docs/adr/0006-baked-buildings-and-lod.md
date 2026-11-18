@@ -462,3 +462,10 @@ at 600 m the levels cannot be told apart.
 A stand-in's shadow is a shell's: fins and reveals no longer shade their own facade,
 and a room behind a window is inside the shell and in its shadow.
 The shut leaf wears the plan's trim slot, so on the villa it reads as a shadow rather than a painted door.
+
+## Amendment, 2026-11-18: the cooked file is version 4
+
+A `Room` may have a plan outline (ADR 0010), and a version 3 reader would refuse a manifest that carries one.
+`COOKED_VERSION` is 4, and 4 is the only cooked version read; the content cache's `FORMAT` is 12.
+The full file is unchanged at version 1, with the outline a defaulted field, so a recipe with no outlined room reads and writes as before.
+Every cooked file is cooked again.

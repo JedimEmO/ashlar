@@ -103,6 +103,7 @@ with `unit()`, `index()` and `tangents()` helpers.
 `Box` (part axes, shared origin, foreshortens angled faces),
 `Cylindrical { axis: Axis }` (arc length along U, height along V, one seam),
 `Triplanar` (`Box` without the back-face mirroring),
+`Slope` (courses level on a sloped face; roofing),
 `Intrinsic` (a sweep's or loft's own UVs: arc length in metres along U, the
 profile perimeter normalised to 0..1 along V) and
 `TrimBand { v_min, v_max, u_scale }` (those mapped into one trim-sheet band,
@@ -203,7 +204,7 @@ is the editable, Serde-facing form; `SCHEMA_VERSION` is 1.
 | `BuildingBuilder::merged(self)` | Union elements by group instead of drawing parts; gives up instancing. |
 | `PartBuilder::collated(self)` | Cook each placement as one piece per slot, cut, side and zone (`collated:<slot>...`); keeps instancing. Refuses element ids starting `collated:` and slots holding `:`. |
 | `BuildingBuilder::group(self, group: MergeGroup)` | Declare a group; `MergeGroup::new(id).storey(n)`. |
-| `BuildingBuilder::room(self, room: Room)` | Declare a box volume; `Room::new(id, size).placed(pose).group(id).portal(id)`. |
+| `BuildingBuilder::room(self, room: Room)` | Declare a box volume, or a prism with `with_outline`; `Room::new(id, size).placed(pose).group(id).portal(id)`. |
 | `BuildingBuilder::build(self) -> Result<Building, ValidationError>` | Validate the whole assembly and resolve attachments. |
 | `BuildingRecipe::build(self) -> Result<Building, ValidationError>` | The same validation over loaded data. |
 | `Building::recipe(&self) -> &BuildingRecipe` | Read the validated data. |
@@ -238,6 +239,34 @@ box of the evaluated solid in part space), `Hull` (convex hull).
 `ConvexSolid { vertices: Vec<DVec3> }` is what a backend hands back:
 `ConvexSolid::from_bounds(min, max)`, `.bounds() -> Option<[DVec3; 2]>`,
 `.placed(&self, pose) -> ConvexSolid`.
+
+## Footprints, roofs, facades and generated buildings
+
+Reached by module path, not from the crate root: `ashlar::footprint`, `ashlar::skeleton`, `ashlar::roof`,
+`ashlar::facade` and `ashlar::layout`. Only `Footprint`, `FootprintEdge` and `slope_uvs` are also at the root.
+Plan points are `[x, z]` metres, and a counter-clockwise ring has the solid on its left.
+
+| Type or function | Meaning |
+| --- | --- |
+| `Footprint::new(outer: impl IntoIterator<Item = [f64; 2]>) -> Result<Footprint, ValidationError>` | A simple polygon, normalised counter-clockwise. At most 256 vertices over all rings, edges of 5 cm or more, corners of 5 degrees or more. |
+| `Footprint::with_holes(outer, holes: impl IntoIterator<Item = Vec<[f64; 2]>>)` | The same with holes, normalised clockwise, each strictly inside and clear of the others. |
+| `Footprint::rect(min: [f64; 2], size: [f64; 2])` | A rectangle; edges number bottom, right, top, left. |
+| `.outer()`, `.holes()`, `.ring(r)`, `.ring_count()`, `.edges()`, `.edge(ring, index)`, `.area()`, `.bounds()`, `.contains(p)`, `.interior_angle(ring, vertex)` | Reading it. `FootprintEdge` has `length()`, `direction()`, `inward()`, `yaw()` and `inward_distance(p)`. |
+| `.simplified()`, `.offset(inward)`, `.offset_edges(&[Vec<f64>])`, `.chamfered(min_angle, cut)`, `.transformed(yaw, translation)`, `.principal_yaw()` | Ring operations. `offset` is negative to grow; refusals are at `footprint.offset` and `footprint.chamfer`. |
+| `footprint::{split_ring, rings_overlap, clean_ring, ring_contains, ring_area, ring_is_simple, line_intersection}` | The same on plain unclosed `Vec<DVec2>` rings. |
+| `skeleton::straight_skeleton(&Footprint) -> Result<StraightSkeleton, ValidationError>` | `StraightSkeleton { nodes, arcs, faces, max_time }`, one `SkeletonFace` per edge; `.face(EdgeRef)`, `.wavefront(time)`. |
+| `FootprintRoof::hip(id, footprint, pitch)` / `mansard(id, footprint, lower, run, upper)` | A roof builder; pitches in radians. Hip 5 to 75 degrees; mansard lower 45 to 80, upper 5 to 45. |
+| `.gable(edge)`, `.overhang(m)`, `.deck(m)`, `.gable_wall(m)`, `.slots(roof, wall, trim)`, `.ridge_height()`, `.build() -> Result<Part, ValidationError>` | Gable ends count `Footprint::simplified`'s edges and need a triangular hip end. Defaults: overhang 0.35 m (0 to 1.5), deck 0.16 m (0.02 to 0.5), gable wall 0.28 m (0.05 to 1), slots `roof`, `facade`, `trim`. Element ids: `slab_{ring}_{edge}_{tier}_{piece}`, `soffit_{ring}_{edge}`, `cap_{n}`, `curb_{n}`, `fascia_{n}`, `barge_{edge}`, `gable_{edge}`. |
+| `RoofSpec::{Hip { pitch }, Gable { pitch, ends }, Mansard { lower, run, upper }}` and `.roof(id, footprint) -> FootprintRoof` | Serde-facing; `Gable`'s `ends` count the footprint as given. |
+| `UvMode::Slope`, `slope_uvs(points: [DVec3; 3]) -> Option<[[f64; 2]; 3]>` | Courses level on a sloped face, U along the level and V up the slope; a flat face falls back to `triplanar_uvs`. |
+| `Room::with_outline(self, outline: impl IntoIterator<Item = [f64; 2]>)`, `Room::outline` | A plan in the room's frame, counter-clockwise, inside `size`; `Room::contains` then tests the prism. |
+| `RoomSpec::polygon(id, points, wall_slot, floor_slot, ceiling_slot)`, `floorplan::{WallRun, wall_runs(&[RoomSpec])}` | A polygon room, and the wall runs a plan decomposes into, which an opening must fit. |
+| `FacadeGrammar { modules, rows, tiers }`, `Module { id, width: ModuleWidth }`, `ModuleWidth::{Fixed(f64), Stretch { min, max }}` | A length solver. Only a `Stretch` module takes slack. |
+| `Row { id, terms: Vec<Term>, symmetric }`, `Term::{One(module), Repeat { module, min, max }}`, `Tier { id, height, count: TierCount, rows: EdgeRows }`, `EdgeRows { default, by_edge }` | Rows tried in order; the first that fits an edge wins. |
+| `.validate()`, `.resolve_row(row, length) -> Result<Vec<Slot>, _>`, `.stack(fill) -> Result<Vec<TierSlot>, _>`, `.place(&BTreeMap<String, Vec<FacadeEdge>>, fill) -> Result<Vec<Placement>, _>` | `FacadeEdge::along(id, a, b, y)` builds an edge; `facade::instances(&placements, make)` turns placements into instances. |
+| `layout::generate(&LotSpec) -> Result<GeneratedBuilding, ValidationError>` | `LotSpec { id, footprint, street_edge, storey_height, storeys: Vec<StoreyProgram>, adjacent, roof: RoofSpec, facade, materials, seed }`; a `StoreyProgram` holds `RoomRequest { id, weight, entrance }`. Deterministic. |
+| `GeneratedBuilding { building, frame, report: LayoutReport }` | The building is in its principal frame; `frame` puts it on the lot. `LayoutReport` has `rooms`, `doors`, `windows`, `stair_links`, `dropped_windows`, `unmet_adjacency` and `roof_fallback`. |
+| `layout::{seeded_spec(seed), seeded_lot(LotFamily, seed), LotFamily::ALL, room_graph(&Building, &[Portal], &[StairLink]), SLOTS, default_facade(storey_height)}` | The seeded lots the showcase and the acceptance test share, the connectivity check, the 13 slots a generated building names, and the default grammar. |
 
 ## Mesh output
 

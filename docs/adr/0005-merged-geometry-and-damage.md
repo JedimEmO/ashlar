@@ -103,6 +103,9 @@ a portal polygon, and a declared room volume is published as data. A top-down
 game hides the storeys above the player, a first-person game walks the portals,
 and a third-person game ignores all of it. That policy is the game's.
 
+Amended 2026-11-18 (ADR 0010): a declared room may be a prism, with a plan `outline` inside its box,
+and `Room::contains` tests the prism. `size` stays the bounding box.
+
 ### Damage is data
 
 A damage record is a solid, a pose and a slot for the faces it exposes. A

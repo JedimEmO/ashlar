@@ -74,6 +74,20 @@ which is what we want while the shape is still moving.
 The walker collides with the drawn triangles, not with the collision proxies a game would use,
 so it shows whether a room or a stair reads right at eye height, not whether its colliders are.
 
+## Looking into a generated building
+
+`parametric-street` is eight generated buildings and a courtyard block.
+Cut it open with `PageDown`, which hides every storey above the cut, to see the rooms, the doors on each of them and the stair core with its well:
+
+```sh
+just preview --scene parametric-street
+just preview --scene parametric-street --screenshot target/street.png --yaw 0.6 --pitch 0.35
+```
+
+The second writes the street from the front and a little above, framed by the scene's own bounds.
+Add `--max-storey 0` to start with the upper storeys hidden, and `--focus` and `--zoom` to get close to one roof.
+The stage's captures were taken with `ashlar-preview` and these options; the `just preview` spelling passes them through and was not run for this page.
+
 ## Doors, sails and banners stand still
 
 The preview draws the meshed building, not the cooked file a game spawns,

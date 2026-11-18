@@ -32,6 +32,7 @@
   - [0007 Props, cut-out materials and impostors](adr/0007-props-cutouts-and-impostors.md)
   - [0008 Joints, sway and fracture](adr/0008-joints-sway-and-fracture.md)
   - [0009 A streamed slice and its walker](adr/0009-a-streamed-slice-and-its-walker.md)
+  - [0010 Parametric buildings](adr/0010-parametric-buildings-are-generators-over-the-recipe.md)
 
 ---
 

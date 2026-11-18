@@ -19,3 +19,4 @@ They are what to read when something looks surprising and you want to know why.
 | [0007](0007-props-cutouts-and-impostors.md) | Props, cut-out and translucent materials, vertex data and impostors; props now ship as cooked `.ashlar` files |
 | [0008](0008-joints-sway-and-fracture.md) | Parts declare joints a game drives, swings sway in the vertex shader, and elements break into shards cut offline |
 | [0009](0009-a-streamed-slice-and-its-walker.md) | The template streams a settlement with a far ring and a reveal on terrain, a walker lives in the game, and CI counts what a chunk spawn costs |
+| [0010](0010-parametric-buildings-are-generators-over-the-recipe.md) | Parametric buildings are generators over the recipe: polygon footprints, skeleton roofs, a facade grammar and a room solver emit ordinary buildings |

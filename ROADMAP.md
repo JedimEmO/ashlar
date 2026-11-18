@@ -114,8 +114,9 @@ On top of the boxes, cylinders, extrusions, revolves and hulls:
 - `CapBevel` chamfers and fillets on cylinders and extrusions.
 - `Geometry::chain_along`, `UvTransform`, and the `Intrinsic` and `TrimBand` UV modes,
   with one UV parameterisation for a sweep or loft whether it is meshed alone, cut or merged.
-- `Floorplan`, `Stair`, `Railing` and `Roof` builders, validated by path,
-  for axis-aligned rectangular rooms.
+- `Floorplan`, `Stair`, `Railing` and `Roof` builders, validated by path.
+  A `Floorplan` takes simple-polygon rooms, and `Roof` takes a `[w, d]` rectangle;
+  parametric buildings, below, says what sits on top of them.
 - Coplanar retriangulation (deterministic flip order) and `cull_coplanar_abutments`.
 
 Levels of detail drop what is thin for the level, keep what is `far`,
@@ -249,7 +250,8 @@ each with its own library, and a map whose bytes equal an earlier one in the sam
 A part declares `Joint`s (hinge, slider, rotor, swing) and an element moves with one through `Element::on_joint`;
 position zero is the authored geometry, shut for a door, and `Joint::closes` names the portals it shuts there,
 resolved by the cook to the nearest placed portal within 2 m of the pivot.
-The cooked file is version 3: a jointed element's meshes are in its joint's frame,
+The cooked file is version 4 (version 3 added the joint frames, and 4 the room outlines of ADR 0010):
+a jointed element's meshes are in its joint's frame,
 its proxy leaves the static set, and the file lists one `CookedJoint` per placement and joint.
 `ashlar-bevy` spawns an `AshlarJoint` entity per joint with its pieces under it and its colliders on it,
 drives hinges, sliders and rotors directly, shuts portals while a door is shut,
@@ -288,6 +290,32 @@ and `the_template_game_links_no_kernel_no_graph_engine_and_no_physics_engine` in
 The game builds for `wasm32` (`cargo check --target wasm32-unknown-unknown -p integration-game`, and a trunk build)
 and draws under `--webgl2-profile`.
 It has not been opened in a browser, and nothing reads the pixels of the nine stills `--tour` writes.
+
+**Parametric buildings ([ADR 0010](docs/adr/0010-parametric-buildings-are-generators-over-the-recipe.md)).**
+A lot polygon, a storey count and a list of rooms become an ordinary validated `Building`, with nothing new in the recipe.
+`Footprint` (`ashlar::footprint`) is a validated simple polygon with holes, offset per edge, chamfered, split by a line.
+`straight_skeleton` (`ashlar::skeleton`) is a brute-force kinetic wavefront over footprints of up to 256 vertices,
+and `FootprintRoof` (`ashlar::roof`) builds hips, gable ends on triangular hip ends, mansards with a curb and courtyard roofs from it,
+with each deck thick across the slope and a cap over every convex fold.
+`UvMode::Slope` lays tile courses level on every face, the same way up on front, back and hip-end slopes.
+`Floorplan` takes simple-polygon rooms: exterior walls meet at any corner from 60 to 300 degrees, mitred unless the corner is square,
+partitions meet at right angles, and a room that is not a rectangle has a `Room::outline`, so it is a prism and not its box.
+`FacadeGrammar` (`ashlar::facade`) fits named modules to an edge by length and places nothing itself,
+and the corporate tower's bays are placed through it with the recipe unchanged bit for bit.
+`ashlar::layout::generate` turns a `LotSpec` into a building: one stair core stacked through every storey, rooms cut from each storey,
+doors on a spanning tree from the street door, windows where the grammar puts bays, a plinth, string courses and a roof,
+with a `LayoutReport` of what it decided.
+The acceptance test meshes every generated building and requires no coplanar overlap, unfiltered,
+and a walk from the street door to every room across storeys through the portals the mesher found,
+with each stair's well open through the floor above and the ceiling below.
+It runs 48 seeds by default, and all 300 seeded lots of its ignored sweep built and passed in release;
+roofs alone were meshed for seeds 0 to 9,999 with none fighting.
+Tests: `crates/ashlar/tests/{footprint,skeleton,roof,facade,floorplan_polygons,layout,room_outline,uv_slope}.rs`,
+`crates/ashlar-manifold/tests/{footprint_roof,floorplan_polygons,generated_buildings,slope_uvs}.rs`,
+and `examples/showcase/tests/{parametric,villa_plan,corporate_grammar}.rs`.
+`the_villa_plan_fights_nothing_for_depth` is the first test to mesh a `Floorplan` with no pair filtered out,
+and it found 49 pairs in the untouched plan, which are fixed.
+The showcase's `parametric-street` scene holds eight generated buildings on six kinds of lot and a hand-written courtyard block under a roof with a hole.
 
 **Budgets and CI.**
 `just budgets` runs the web content step cold, `scene-stats` for six world scenes and `slice-stats` for the template's settlement,
@@ -375,6 +403,15 @@ or the raw one, with a warning, when the adapter cannot sample the copy named.
 Its handheld quality draws with `SurfaceQuality::HANDHELD`.
 No terrain, organic or world scene is in the web demo; the integration template streams one.
 
+**Generated room layouts (`ashlar::layout`).**
+Every generated building is connected and fights for depth nowhere, and the layout inside it is approximate.
+Rooms follow their weights roughly: a cut snaps to 5 cm and keeps clear of corners, the street door and the stair core,
+and 243 of the 4,628 rooms over 300 seeds hold more than one request because no cut was acceptable.
+About a fifth of the facade's bays get no window (2,376 of 10,853 over the same seeds), where the core backs onto a wall,
+where no cut avoided a bay, and where a mitre or a reflex corner shortens a run, so the window rhythm is even on most faces and not all.
+Adjacencies are wishes, there is one kind of stair core, and every storey shares the footprint.
+The acceptance test holds connectivity and depth, and nothing holds how a layout looks.
+
 ### Known gaps
 
 What the reviews of 2026-11-12 and 2026-11-13, and the gap-closing pass after them, left open.
@@ -389,17 +426,19 @@ Geometry:
 - Triangles of a cut or merged sweep that touch a cutter face can differ in UV from the sweep alone,
   and sweep and loft faces get no coplanar sliver cleanup.
 - A level of detail can coarsen a valid sweep into one validation refuses.
-- `Floorplan` takes axis-aligned rectangular rooms only.
-  Baseboards stop short of corners and do not mitre;
-  a hip roof turns into a pyramid when its sides are within 0.2 m;
-  roof decks are thick vertically, not across the slope;
-  L and U stairs have no railing on the landing.
+- Baseboards stop short of every corner and do not mitre,
+  and L and U stairs have no railing on the landing.
+- The old `Roof`, a `[w, d]` rectangle, is unchanged:
+  a hip roof turns into a pyramid when its sides are within 0.2 m,
+  and its decks are thick vertically, not across the slope.
+  `FootprintRoof` has neither gap.
 - `Deformer::Bend` folds past its radius, and the `SculptWobble` amplitude bound is not a proof that it cannot fold.
 - `MeshedBuilding::pick_ray` tests every triangle.
   `CachedMesher` has no size bound and is used only by tests.
-- `Roof` slopes take `UvMode::Box`, projected from above,
+- The old `Roof`'s slopes take `UvMode::Box`, projected from above,
   so tile and slate courses are stretched by the slope's pitch,
   run down the slope on hip ends, and lap the wrong way on the back slope.
+  `FootprintRoof`'s slabs take `UvMode::Slope`.
 - A revolve's U is each vertex's angle times its own radius,
   so on a sloped face (a cone, a corbel table) the pattern shears.
 
@@ -568,6 +607,44 @@ Showcase:
   The keep's map budget rose with it: its raw maps' ceiling on disk went from 7.9 to 9.3 MB (+18 %) and on the GPU by 12 %.
   Whether the course joints are worth that on the web is not decided.
 
+Parametric buildings:
+
+- The portal culler sees a polygon room as its bounding box, so it draws more than a room's own volume and never less.
+- A roof's collision is a hull per slab, so a face beside a reflex corner collides above the drawn roof over the valley.
+- Gables stand only on triangular hip ends, and a mansard takes none.
+  A gable end whose neighbouring edges are not square to it has slab rake faces that do not lie flush on the barge board,
+  and at a gable corner a small triangle of slab underside shows under the rake's overhang.
+- On a fold of more than about 58 degrees between face normals the cap's top meets the slab top inside the groove's opening,
+  which reads as a small step beside the cap.
+- The fascia and curb sweeps refuse a corner sharper than about 47 degrees and a notch too narrow for two boards,
+  with the sweep's own message under `parts[{id}].elements[fascia_n].geometry.path` and not a `FootprintRoof` path.
+  A check ahead of the sweep would name it. Generated lots never meet it.
+- A collapsed skeleton loop of three or more vertices with no area is not retired specially.
+  It never occurred in 360,000 random footprints, and it would come back as an `internal:` skeleton error and not a wrong roof.
+  The skeleton's tests hold node distances to `1e-6` of the footprint's diagonal and not `1e-9`,
+  because a node stands for every event within its cluster radius.
+- Polygon floor slabs are `Geometry::extrude`, which goes through the kernel's `CrossSection`, and mitred and non-convex pieces are hulls.
+  If a generated building ever shows open edges along a slab, that is the first place to look.
+  The plan test's open-edge count nets directed edges, so two solids that meet only along an edge count as closed; its outside probes catch a missing mitre.
+- A slanted partition's burial check looks only at the exterior walls that end at the junction vertex.
+  A room so small and sharp that its face ring folds is refused by the part builder at `parts[...].elements[ceiling]` and not at the room's path.
+- A cutout needs a rectangular room above and below.
+- The solver refuses holes, builds one U-switchback core, and keeps one footprint and one eave height for every storey.
+  Its guard rail stands on the top storey only and covers the first flight, so the 0.1 m well between the flights is open there.
+- The street door is in the middle of the street edge with an entrance module round it only when the default grammar's `street` row fits.
+- Whole generated buildings were swept for 300 seeds after the last solver change, and roofs alone for 10,000.
+  Seeds 300 to 1,000 were probed once before the roof fix, 699 of 700 clean, and have not been run since.
+- `reported_windows_lie_inside_one_exterior_run_of_their_room` holds the layout report against the building's walls,
+  and `Floorplan` already refuses a window across a partition, so the test cannot fail alone.
+  Reading the positions from the built window portals was left undone.
+- `UvMode::Slope`'s lap direction was judged by eye on one close render, where each course's dark lower edge sat at its foot,
+  and the pantile's roll side could not be judged at that distance. No test reads the pixels.
+- The `parametric-street` scene is not in the web demo's catalogue or the budgets, and `just content` has not baked it.
+  Its level-0 triangles are held to a ceiling of 104,300, the 83,426 measured plus a quarter.
+- `BakedError::Version` prints the full file's version in its message, so a refused cooked file says "this reader reads version 1".
+- The rectangular plans the stage changed (the villa, the timber cottage, the stone keep) have new cooked bytes.
+  `just budgets` passed at the end of the stage, with the villa's level 2 materials and the city landmark's level 2 batches at 0.0 % headroom.
+
 Joints, sway and fracture:
 
 - A swing is drawn, not simulated: its angle is a function of wind, time and the pivot's position,
@@ -632,6 +709,7 @@ The slice:
 Names in backticks below that the code does not have are proposals.
 Stage 2 is built, and its `JointSpec` became `Joint` with `JointKind`;
 `CookedJoint` and `AshlarJoint` exist as ADR 0008 describes.
+Stage 3's first pass is built as ADR 0010 describes; the names its second pass uses, such as `ashlar::furnish`, are proposals.
 
 ### Stage 1 — Interactive Viewport Editor ("Ashlar Studio")
 
@@ -712,30 +790,51 @@ what flattened them was a concatenated cell level, which now keeps jointed and f
 
 ### Stage 3 — Parametric Architecture & Interior Layout Solver
 
-**Goal:** Scale from hand-assembled bay loops to constraint-driven buildings on
-arbitrary lot polygons with automatically partitioned interiors.
+**First pass built, 2026-11-18**, and held by tests ([ADR 0010](docs/adr/0010-parametric-buildings-are-generators-over-the-recipe.md);
+"Built and tested" above has what each piece does).
+The acceptance criterion is met as the roadmap worded it: every generated building has zero `coplanar_overlaps`
+and portal connectivity from the exterior entrance to every room across storeys,
+checked on 48 seeded lots by default and 300 in an ignored sweep, read from the meshed building and not from the solver's intent.
+The acceptance scene is `just preview --scene parametric-street`.
 
-- **Polygon footprints & straight-skeleton roofs (`ashlar`):**
-  - Generalize `floorplan` beyond axis-aligned rectangles to arbitrary simple
-    polygons (chamfered street corners, L/T/U wings, wedges) and compute clean
-    hip, gable, mansard, and courtyard rooflines from the polygon's straight
-    skeleton.
-- **Bay-rhythm facade grammars:**
-  - Declarative horizontal (`corner | bay* | entrance | bay* | corner`) and
-    vertical (`plinth -> piano_nobile -> body* -> cornice`) rules that stretch
-    or snap bay modules to arbitrary wall edge lengths without gaps or seams.
-- **Room-connectivity & stairwell solver:**
-  - Given a footprint, storey count, and room program graph (e.g.
-    `entry -> hall -> {kitchen, study, stair} -> upper_landing`), partition
-    floors into `Room` volumes, place interior walls with matched `portal`
-    doorways, cut stairwell openings, and route stairs automatically.
-- **Rule-based interior furnishing scatter:**
-  - Declarative wall-aligned, corner, room-centre, and surface-top mount rules
-    with clearance boxes so rooms populate deterministically without blocking
-    portal paths.
-- **Acceptance criteria:**
-  - Every generated building validates with zero `coplanar_overlaps` and clean
-    portal connectivity from exterior entrance to every room across storeys.
+What was built:
+
+- Polygon footprints, a straight skeleton and roofs over them: hip, gable-ended, mansard and courtyard,
+  with decks thick across the slope and `UvMode::Slope` courses.
+- Polygon rooms in `Floorplan`, with exterior walls at any corner from 60 to 300 degrees and a plan outline on each `Room`;
+  the cooked file is version 4 for it.
+- A facade grammar that fits modules to an edge, and the corporate tower's ring rewritten on it.
+- A solver, `ashlar::layout::generate`, with one stair core stacked through every storey, rooms cut per storey,
+  doors on a spanning tree, windows from the grammar and a roof, and `seeded_spec` to draw lots of six kinds.
+
+What was cut, and why:
+
+- Rule-based furnishing. Four packages were full without it, and a room that is connected and clear of depth faults was the criterion.
+- A hard "room program graph". Adjacencies are soft: kept where two rooms share a wall long enough for a door, and reported otherwise.
+  A hard adjacency solver is a search problem, and the spanning tree already guarantees connectivity.
+- Stair routing. One U-switchback core is placed by the solver; L, straight and multiple cores are not.
+- Courtyard footprints in the solver. `FootprintRoof` and `Floorplan` take holes, and the street's courtyard block is written by hand.
+- Stretching a part-backed module. A `Pose` has no scale and a kit part is fixed geometry, so only stretch modules, such as a pier or a corner, take slack.
+- Partitions at arbitrary angles. They stay axis-aligned in the building's principal frame; exterior walls take any angle.
+- Shed and flat roofs on footprints, and rebasing the old `Roof`, which keeps its four gaps.
+- Rewriting the city and sci-fi kits on the grammar. Only the corporate ring is.
+- Polygon rooms in the portal culler, which keeps using each room's box.
+
+What a second pass would hold:
+
+1. **Furnishing rules** (`ashlar::furnish`): mount rules (along a wall, in a corner, at the room's centre, on a surface) with clearance boxes, placed by seed;
+   a 0.9 m corridor kept clear between every pair of a room's doors, measured along the shortest path over the room outline;
+   kit furniture from `showcase::furnishings`.
+   Acceptance: no clearance box crosses a corridor or a wall, and every room of the street is furnished.
+2. **Courtyards and setbacks in the solver**: holed footprints, and a footprint per storey with roofs over the terraces.
+3. **More stairs**: straight and L cores, a corridor spine for deep plans, a second core past about 600 m² a storey,
+   and landing railings for L and U stairs, an open known gap.
+4. **Hard adjacency**: a small search over cut orders that satisfies the program's adjacencies and stacks wet rooms.
+5. **Rebase `Roof` on `FootprintRoof`** for rectangles, closing the old builder's gaps, and move the villa's hand roof to it.
+6. **Port the city storey loops** (`examples/showcase/src/city/storey.rs`) to the grammar.
+7. **Polygon rooms in the portal culler** (`crates/ashlar-bevy/src/portals.rs`): test the outline and not the box.
+8. **Better layouts**: fewer merged rooms and fewer bays without a window, and a test that reads how a layout looks.
+   "Known gaps" lists what the first pass leaves rough.
 
 ---
 

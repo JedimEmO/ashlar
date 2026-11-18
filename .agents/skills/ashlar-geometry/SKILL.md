@@ -285,9 +285,23 @@ placement belongs to the game that embeds the building.
 - `Floorplan` (with `StoreyPlan`, `RoomSpec`, `DoorSpec`, `WindowSpec` and
   `Cutout`) compiles storeys of rooms into a whole `Building` with walls,
   openings, portals, slabs and millwork, through `build` or `into_builder`.
-  Rooms must be axis-aligned rectangles that do not overlap; errors are at
-  `storeys[s].rooms[r]` and its neighbours. `Stair`, `Railing` and `Roof`
-  build one `Part` each, with errors at `parts[<id>].<field>`.
+  Rooms are simple polygons that do not overlap (`RoomSpec::rect` for a box,
+  `RoomSpec::polygon` for the rest): exterior walls meet at 60 to 300 degrees,
+  mitred unless square, partitions meet at right angles, and a room that is
+  not a rectangle publishes a `Room` with an `outline`. A `Cutout` needs a
+  rectangular room above and below. Errors are at `storeys[s].rooms[r]` and
+  its neighbours. `Stair`, `Railing` and `Roof` build one `Part` each, with
+  errors at `parts[<id>].<field>`; `Roof` takes a `[w, d]` rectangle only.
+- For a lot that is not a rectangle, reach for the generators, which emit
+  ordinary parts and buildings. `Footprint::new(points)` is the plan;
+  `FootprintRoof::hip`, `mansard` or `RoofSpec::roof` builds a roof over any
+  footprint from its straight skeleton (slabs wear `UvMode::Slope`, hips and
+  ridges are capped, each slab collides as a hull); `FacadeGrammar` fits
+  modules to an edge length and `place` returns placements for
+  `facade::instances`; `layout::generate(&LotSpec)` builds a whole building
+  from a lot, a storey count and a room program. Read its `report`: room areas
+  follow the weights roughly and adjacencies are wishes. It refuses holes, more
+  than 32 rooms to a storey and more than four storeys.
 - `MeshedBuilding::pick_ray(origin, direction)` answers a `PickHit` for the
   triangle a building-space ray hits: a `PickedElement` (instance, part,
   element, slot and `FaceOrigin`), the piece, the face, the point and the
@@ -398,7 +412,8 @@ and also needs Git and CMake.
 ## References
 
 - `references/api.md`: every public type and constructor a part author uses,
-  grouped, with signatures and one-line meanings.
+  grouped, with signatures and one-line meanings, the footprint, roof, facade
+  and layout generators included.
 - `references/walkthrough.md`: the facade bay element by element with the
   reason for each decision, then the corporate kit assembled into a tower, an
   annex and a courtyard block.
