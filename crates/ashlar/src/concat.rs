@@ -185,7 +185,9 @@ impl MeshedBuilding {
 /// `mesh` moved into its parent's frame by `pose`. A pose is rigid and a unit
 /// rotation keeps handedness, so winding is unchanged; a normal is turned and
 /// renormalised against rounding, and one with no direction stays as it was.
-fn placed(mesh: &TriangleMesh, pose: Pose) -> TriangleMesh {
+/// The cooked writer also moves a jointed element's mesh into its joint's
+/// frame with it.
+pub(crate) fn placed(mesh: &TriangleMesh, pose: Pose) -> TriangleMesh {
     let mut placed = mesh.clone();
     if pose == Pose::default() {
         return placed;

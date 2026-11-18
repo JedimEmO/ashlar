@@ -96,9 +96,11 @@ mod cooked_mesh;
 mod coplanar;
 pub mod deform;
 pub mod floorplan;
+pub mod fracture;
 mod geometry;
 mod ground;
 pub mod impostor;
+pub mod joint;
 mod lod;
 pub mod loft;
 mod mesh;
@@ -123,8 +125,9 @@ pub use ashlar_surface::{
 pub use baked::{BakedBuilding, BakedError, BakedLevel};
 pub use collision::{Collision, ConvexSolid};
 pub use cooked::{
-    COOKED_VERSION, CookedBatch, CookedBuilding, CookedCollider, CookedElement, CookedGroup,
-    CookedHull, CookedInstance, CookedLevel, CookedPiece, CookedPortal,
+    COOKED_VERSION, CookedBatch, CookedBuilding, CookedCollider, CookedElement, CookedFracture,
+    CookedGroup, CookedHull, CookedInstance, CookedJoint, CookedLevel, CookedPiece, CookedPortal,
+    CookedShard, CookedShardBatch,
 };
 pub use cooked_mesh::{
     CookedIndices, CookedMesh, CookedMeshError, TangentFn, TangentInput, decode_mesh, encode_mesh,
@@ -133,6 +136,8 @@ pub use cooked_mesh::{
 pub use coplanar::{CoplanarOverlap, CoplanarTolerance};
 pub use deform::Deformer;
 pub use floorplan::{Cutout, DoorSpec, Floorplan, RoomSpec, StoreyPlan, WindowSpec};
+pub use fracture::Fracture;
+pub use joint::{Joint, JointKind};
 pub use lod::{LodCell, LodPolicy, MIN_SEGMENTS, StandIn};
 pub use loft::{IntrinsicUvField, LoftStation};
 /// The baked building file's identifier and version.

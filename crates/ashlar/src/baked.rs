@@ -46,6 +46,7 @@ use glam::DVec3;
 use serde::{Deserialize, Serialize};
 
 use crate::container::{self, ContainerError, MeshTable};
+use crate::fracture::{ElementFracture, Shard};
 use crate::{
     Binding, Building, BuildingRecipe, ConvexSolid, ElementCollider, ElementMesh, GroupBatch,
     MergedGroup, MeshedBuilding, Operand, PortalShape, Side, TriangleMesh, ValidationError,
@@ -90,6 +91,10 @@ pub struct BakedBuilding {
     pub part_colliders: BTreeMap<String, Vec<ElementCollider>>,
     /// Portals per part id, from level zero.
     pub part_portals: BTreeMap<String, Vec<(String, PortalShape)>>,
+    /// The shards of every [fracturable](crate::Element::fracture) element,
+    /// per part id, cut from level zero's geometry. Empty for a building that
+    /// breaks nowhere.
+    pub fractures: BTreeMap<String, Vec<ElementFracture>>,
 }
 
 /// Why a baked building could not be written or read.
@@ -99,8 +104,8 @@ pub enum BakedError {
     #[error("not a baked ashlar building")]
     Identifier,
     /// A version this reader does not read: [`BakedBuilding`] reads the full
-    /// file, version 1, and a cooked file, version 2, is a
-    /// [`CookedBuilding`](crate::CookedBuilding).
+    /// file, version 1, and a cooked file, version 3, is a
+    /// [`CookedBuilding`](crate::CookedBuilding), which reads no other.
     #[error("baked building version {0}; this reader reads version {VERSION}")]
     Version(u32),
     /// A length or offset points past the end of the file.
@@ -136,7 +141,16 @@ impl BakedBuilding {
             levels,
             part_colliders,
             part_portals,
+            fractures: BTreeMap::new(),
         }
+    }
+
+    /// This building with the shards of its fracturable elements, per part
+    /// id. [`new`](Self::new) leaves them empty, since a kernel cuts them.
+    #[must_use]
+    pub fn with_fractures(mut self, fractures: BTreeMap<String, Vec<ElementFracture>>) -> Self {
+        self.fractures = fractures;
+        self
     }
 
     /// Wrap an already-meshed building (such as a diorama composed via
@@ -260,19 +274,31 @@ impl BakedBuilding {
             &self.part_colliders,
             &self.part_portals,
         )?;
-        for mesh in self.levels.iter().flat_map(|level| {
-            level
-                .parts
-                .values()
-                .flatten()
-                .map(|element| &element.mesh)
-                .chain(
-                    level
-                        .groups
-                        .iter()
-                        .flat_map(|group| group.batches.iter().map(|b| &b.mesh)),
-                )
-        }) {
+        check_fractures(&self.building, &self.fractures)?;
+        let shards = self
+            .fractures
+            .values()
+            .flatten()
+            .flat_map(|fracture| &fracture.shards)
+            .flat_map(|shard| shard.meshes.iter().map(|element| &element.mesh));
+        for mesh in self
+            .levels
+            .iter()
+            .flat_map(|level| {
+                level
+                    .parts
+                    .values()
+                    .flatten()
+                    .map(|element| &element.mesh)
+                    .chain(
+                        level
+                            .groups
+                            .iter()
+                            .flat_map(|group| group.batches.iter().map(|b| &b.mesh)),
+                    )
+            })
+            .chain(shards)
+        {
             if !mesh.is_consistent() {
                 return Err(BakedError::Mesh("a mesh's arrays disagree".into()));
             }
@@ -307,14 +333,7 @@ impl BakedBuilding {
                         .map(|(id, elements)| {
                             let elements = elements
                                 .iter()
-                                .map(|element| ManifestElement {
-                                    id: element.id.clone(),
-                                    material_slot: element.material_slot.clone(),
-                                    is_cut: element.is_cut,
-                                    side: element.side,
-                                    zone: element.zone.clone(),
-                                    mesh: table.push(&element.mesh),
-                                })
+                                .map(|element| manifest_element(element, &mut table))
                                 .collect();
                             (id.clone(), elements)
                         })
@@ -377,6 +396,7 @@ impl BakedBuilding {
                     (id.clone(), portals)
                 })
                 .collect(),
+            fractures: manifest_fractures(&self.fractures, &mut table),
         };
         let manifest = container::manifest_text(&manifest)?;
         Ok(container::write(&IDENTIFIER, VERSION, &manifest, &table))
@@ -409,11 +429,14 @@ impl BakedBuilding {
         let part_colliders = decode_colliders(manifest.colliders);
         let part_portals = decode_portals(manifest.portals);
         check_against_recipe(&building, &levels, &part_colliders, &part_portals)?;
+        let fractures = decode_fractures(manifest.fractures, &mesh)?;
+        check_fractures(&building, &fractures)?;
         Ok(Self {
             building,
             levels,
             part_colliders,
             part_portals,
+            fractures,
         })
     }
 }
@@ -515,21 +538,147 @@ fn drawable(mesh: TriangleMesh) -> Result<TriangleMesh, BakedError> {
     Ok(mesh)
 }
 
+fn manifest_element(element: &ElementMesh, table: &mut MeshTable) -> ManifestElement {
+    ManifestElement {
+        id: element.id.clone(),
+        material_slot: element.material_slot.clone(),
+        is_cut: element.is_cut,
+        side: element.side,
+        zone: element.zone.clone(),
+        mesh: table.push(&element.mesh),
+    }
+}
+
+fn manifest_fractures(
+    fractures: &BTreeMap<String, Vec<ElementFracture>>,
+    table: &mut MeshTable,
+) -> BTreeMap<String, Vec<ManifestFracture>> {
+    fractures
+        .iter()
+        .map(|(id, fractures)| {
+            let fractures = fractures
+                .iter()
+                .map(|fracture| ManifestFracture {
+                    element: fracture.element.clone(),
+                    shards: fracture
+                        .shards
+                        .iter()
+                        .map(|shard| ManifestShard {
+                            meshes: shard
+                                .meshes
+                                .iter()
+                                .map(|element| manifest_element(element, table))
+                                .collect(),
+                            hull: shard.hull.vertices.iter().map(DVec3::to_array).collect(),
+                            centroid: shard.centroid.to_array(),
+                            volume: shard.volume,
+                        })
+                        .collect(),
+                })
+                .collect();
+            (id.clone(), fractures)
+        })
+        .collect()
+}
+
+fn decode_element(element: ManifestElement, mesh: &MeshOf<'_>) -> Result<ElementMesh, BakedError> {
+    Ok(ElementMesh {
+        id: element.id,
+        material_slot: element.material_slot,
+        is_cut: element.is_cut,
+        side: element.side,
+        zone: element.zone,
+        mesh: drawable(mesh(element.mesh)?)?,
+    })
+}
+
+fn decode_fractures(
+    fractures: BTreeMap<String, Vec<ManifestFracture>>,
+    mesh: &MeshOf<'_>,
+) -> Result<BTreeMap<String, Vec<ElementFracture>>, BakedError> {
+    let mut decoded = BTreeMap::new();
+    for (id, fractures) in fractures {
+        let fractures = fractures
+            .into_iter()
+            .map(|fracture| {
+                let shards = fracture
+                    .shards
+                    .into_iter()
+                    .map(|shard| {
+                        Ok(Shard {
+                            meshes: shard
+                                .meshes
+                                .into_iter()
+                                .map(|element| decode_element(element, mesh))
+                                .collect::<Result<Vec<_>, BakedError>>()?,
+                            hull: ConvexSolid {
+                                vertices: shard.hull.into_iter().map(DVec3::from_array).collect(),
+                            },
+                            centroid: DVec3::from_array(shard.centroid),
+                            volume: shard.volume,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, BakedError>>()?;
+                Ok(ElementFracture {
+                    element: fracture.element,
+                    shards,
+                })
+            })
+            .collect::<Result<Vec<_>, BakedError>>()?;
+        decoded.insert(id, fractures);
+    }
+    Ok(decoded)
+}
+
+/// Every set of shards belongs to a fracturable element of a part the recipe
+/// holds, each shard batch wears one of that element's slots, and each shard
+/// has a finite, positive volume and a finite centroid.
+fn check_fractures(
+    building: &Building,
+    fractures: &BTreeMap<String, Vec<ElementFracture>>,
+) -> Result<(), BakedError> {
+    for (id, fractures) in fractures {
+        let part = building.part(id).ok_or_else(|| {
+            BakedError::Mesh(format!("shards of part {id}, which is not in the recipe"))
+        })?;
+        for fracture in fractures {
+            let Some(element) = part
+                .elements
+                .iter()
+                .find(|element| element.id == fracture.element && element.fracture.is_some())
+            else {
+                return Err(BakedError::Mesh(format!(
+                    "shards of {id}/{}, which is no fracturable element",
+                    fracture.element
+                )));
+            };
+            for shard in &fracture.shards {
+                if !(shard.volume.is_finite() && shard.volume > 0.0 && shard.centroid.is_finite()) {
+                    return Err(BakedError::Mesh(format!(
+                        "a shard of {id}/{} has a volume of {} at {}",
+                        fracture.element, shard.volume, shard.centroid
+                    )));
+                }
+                for batch in &shard.meshes {
+                    if !element.slots().any(|slot| slot == batch.material_slot) {
+                        return Err(BakedError::Mesh(format!(
+                            "a shard of {id}/{} wears slot {}, which the element does not name",
+                            fracture.element, batch.material_slot
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn decode_level(level: ManifestLevel, mesh: &MeshOf<'_>) -> Result<BakedLevel, BakedError> {
     let mut parts = BTreeMap::new();
     for (id, elements) in level.parts {
         let elements = elements
             .into_iter()
-            .map(|element| {
-                Ok(ElementMesh {
-                    id: element.id,
-                    material_slot: element.material_slot,
-                    is_cut: element.is_cut,
-                    side: element.side,
-                    zone: element.zone,
-                    mesh: drawable(mesh(element.mesh)?)?,
-                })
-            })
+            .map(|element| decode_element(element, mesh))
             .collect::<Result<Vec<_>, BakedError>>()?;
         parts.insert(id, elements);
     }
@@ -620,6 +769,22 @@ struct Manifest {
     levels: Vec<ManifestLevel>,
     colliders: BTreeMap<String, Vec<(String, Vec<[f64; 3]>)>>,
     portals: BTreeMap<String, Vec<ManifestPortal>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    fractures: BTreeMap<String, Vec<ManifestFracture>>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ManifestFracture {
+    element: String,
+    shards: Vec<ManifestShard>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ManifestShard {
+    meshes: Vec<ManifestElement>,
+    hull: Vec<[f64; 3]>,
+    centroid: [f64; 3],
+    volume: f64,
 }
 
 #[derive(Serialize, Deserialize)]

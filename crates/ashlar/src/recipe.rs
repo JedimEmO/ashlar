@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::geometry::Scope;
 use crate::{
-    Binding, BoundSlots, Collision, FaceOrigin, Geometry, Pose, StandIn, UvMode, UvTransform,
-    ValidationError, name, require,
+    Binding, BoundSlots, Collision, FaceOrigin, Fracture, Geometry, Joint, JointKind, Pose,
+    StandIn, UvMode, UvTransform, ValidationError, name, require,
 };
 
 /// Which side of the building's envelope an element's faces are seen from.
@@ -355,6 +355,13 @@ pub struct Element {
     /// what the rays find.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub occlusion: Option<Occlusion>,
+    /// The id of the part [joint](Joint) this element moves with: see
+    /// [`Element::on_joint`]. `None` for an element that stands still.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joint: Option<String>,
+    /// How the element breaks, if it can: see [`Element::fracture`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fracture: Option<Fracture>,
 }
 
 /// Factors on the ambient light the rays bake on an element's surface: see
@@ -396,7 +403,61 @@ impl Element {
             lod_size: None,
             stand_in: None,
             occlusion: None,
+            joint: None,
+            fracture: None,
         }
+    }
+
+    /// Move with the part's joint `id`, and be [standalone](Self::standalone).
+    ///
+    /// The element is authored where it stands at position zero, which for a
+    /// door or a gate is shut. A cooked file stores its mesh in the joint's
+    /// frame and its proxy beside the joint, not among the static ones.
+    /// Validation holds a jointed element to what moving needs: the joint is
+    /// one of its part's, the element is no [stand-in](StandIn) and is
+    /// replaced by none, it is not also [fracturable](Self::fracture), and on
+    /// a swing, which only the vertex shader moves, it has no collision proxy.
+    ///
+    /// ```
+    /// use ashlar::{Axis, Collision, Element, Geometry, Joint, Part, Pose};
+    /// let door = Part::builder("example:door")
+    ///     .element(
+    ///         Element::new("leaf", Geometry::cuboid([1.0, 2.1, 0.05]), "door")
+    ///             .collision(Collision::Bounds)
+    ///             .on_joint("leaf"),
+    ///     )
+    ///     .joint(Joint::hinge("leaf", Pose::default(), Axis::Y, [0.0, 1.6]).closing("doorway"))
+    ///     .build()?;
+    /// assert!(door.elements[0].standalone);
+    /// # Ok::<(), ashlar::ValidationError>(())
+    /// ```
+    #[must_use]
+    pub fn on_joint(mut self, id: impl Into<String>) -> Self {
+        self.joint = Some(id.into());
+        self.standalone = true;
+        self
+    }
+
+    /// Break as `fracture` says, and be [standalone](Self::standalone).
+    ///
+    /// The content step cuts the element into shards once; a game swaps the
+    /// intact pieces for them when it breaks it. Until then the element and
+    /// its proxy are static. The fracture's slot is bound like any other. An
+    /// element made of [facets](Geometry::facets) has no inside to break, and a
+    /// fracturable element is no stand-in, is replaced by none, and is on no
+    /// joint.
+    #[must_use]
+    pub fn fracture(mut self, fracture: Fracture) -> Self {
+        self.fracture = Some(fracture);
+        self.standalone = true;
+        self
+    }
+
+    /// Whether the element moves or is swapped at run time: on a joint, or
+    /// fracturable.
+    #[must_use]
+    pub fn is_dynamic(&self) -> bool {
+        self.joint.is_some() || self.fracture.is_some()
     }
 
     /// Create a thin standalone surface panel / decal `[width, height]` offset
@@ -639,6 +700,11 @@ impl Element {
                     .into_iter()
                     .filter_map(|cutter| cutter.cut_slot.as_deref()),
             )
+            .chain(
+                self.fracture
+                    .as_ref()
+                    .map(|fracture| fracture.slot.as_str()),
+            )
     }
 
     /// Resolve both the material slot and [`Side`] worn by one triangle of this
@@ -747,6 +813,10 @@ pub struct Part {
     /// said. See [`PartBuilder::collated`].
     #[serde(default, skip_serializing_if = "is_false")]
     pub collated: bool,
+    /// The joints the part's elements move with. Empty unless said: see
+    /// [`PartBuilder::joint`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joints: Vec<Joint>,
 }
 
 impl Part {
@@ -758,7 +828,14 @@ impl Part {
             sockets: Vec::new(),
             mounts: Vec::new(),
             collated: false,
+            joints: Vec::new(),
         })
+    }
+
+    /// The joint with this id, if the part declares one.
+    #[must_use]
+    pub fn joint(&self, id: &str) -> Option<&Joint> {
+        self.joints.iter().find(|joint| joint.id == id)
     }
 
     fn validate(&self, path: &str) -> Result<(), ValidationError> {
@@ -768,10 +845,17 @@ impl Part {
             path,
             "part requires at least one element",
         )?;
+        let mut joint_ids = BTreeSet::new();
+        for joint in &self.joints {
+            let path = format!("{path}.joints[{}]", joint.id);
+            joint.validate(&path)?;
+            unique(&mut joint_ids, &joint.id, &format!("{path}.id"))?;
+        }
         let mut ids = BTreeSet::new();
         for element in &self.elements {
             let path = format!("{path}.elements[{}]", element.id);
             unique(&mut ids, &element.id, &path)?;
+            dynamic(self, element, &path)?;
             name(&element.material_slot, &format!("{path}.material_slot"))?;
             if let Some(slot) = &element.cut_material_slot {
                 name(slot, &format!("{path}.cut_material_slot"))?;
@@ -879,6 +963,17 @@ impl PartBuilder {
     /// Mount an external glTF scene or asset onto this part.
     pub fn mount(mut self, mount: GltfMount) -> Self {
         self.0.mounts.push(mount);
+        self
+    }
+
+    /// Declare a joint the part's elements may move with: see
+    /// [`Element::on_joint`].
+    ///
+    /// Every placement of the part gets its own joint at run time. A joint no
+    /// element names is allowed, because a coarse level of detail may drop
+    /// every element of a joint and still revalidate.
+    pub fn joint(mut self, joint: Joint) -> Self {
+        self.0.joints.push(joint);
         self
     }
 
@@ -1895,6 +1990,78 @@ fn attachments(recipe: &mut BuildingRecipe, index: &Index) -> Result<(), Validat
     Ok(())
 }
 
+/// What a dynamic element, one on a joint or fracturable, must be: a joint of
+/// its own part and not both, standalone, no stand-in, no proxy on a swing,
+/// a fracture of `2..=32` cells with a slot and a solid to break, and replaced
+/// by no stand-in of its part.
+fn dynamic(part: &Part, element: &Element, path: &str) -> Result<(), ValidationError> {
+    if let Some(stand_in) = &element.stand_in {
+        for target in &stand_in.replaces {
+            let replaced = part.elements.iter().find(|other| other.id == *target);
+            require(
+                replaced.is_none_or(|other| !other.is_dynamic()),
+                &format!("{path}.stand_in.replaces"),
+                &format!(
+                    "replaces {target:?}, which moves or breaks at run time; a stand-in stands for still geometry"
+                ),
+            )?;
+        }
+    }
+    if !element.is_dynamic() {
+        return Ok(());
+    }
+    if let Some(id) = &element.joint {
+        let at = format!("{path}.joint");
+        let Some(joint) = part.joint(id) else {
+            return Err(ValidationError {
+                path: at,
+                reason: format!("part has no joint {id:?}"),
+            });
+        };
+        require(
+            element.fracture.is_none(),
+            &at,
+            "an element either moves with a joint or breaks, not both",
+        )?;
+        if matches!(joint.kind, JointKind::Swing { .. }) {
+            require(
+                element.collision == Collision::None,
+                &format!("{path}.collision"),
+                "a swing is moved by the vertex shader alone, so the CPU never knows where to put its proxy",
+            )?;
+        }
+    }
+    require(
+        element.standalone,
+        &format!("{path}.standalone"),
+        "an element that moves or breaks at run time is its own piece: mark it standalone",
+    )?;
+    require(
+        element.stand_in.is_none(),
+        &format!("{path}.stand_in"),
+        "an element that moves or breaks at run time stands in for nothing",
+    )?;
+    if let Some(fracture) = &element.fracture {
+        require(
+            (crate::fracture::MIN_CELLS..=crate::fracture::MAX_CELLS).contains(&fracture.cells),
+            &format!("{path}.fracture.cells"),
+            &format!(
+                "a fracture cuts {} to {} cells, not {}",
+                crate::fracture::MIN_CELLS,
+                crate::fracture::MAX_CELLS,
+                fracture.cells
+            ),
+        )?;
+        name(&fracture.slot, &format!("{path}.fracture.slot"))?;
+        require(
+            !matches!(element.geometry.shape, crate::Shape::Facets { .. }),
+            &format!("{path}.geometry"),
+            "facets are a surface with no inside, and have nothing to break",
+        )?;
+    }
+    Ok(())
+}
+
 /// An element's occlusion factors are in `0..=1`, and facets, which have no
 /// inside, declare no collision proxy.
 fn surface(element: &Element, path: &str) -> Result<(), ValidationError> {
@@ -2090,6 +2257,23 @@ fn instance_stand_ins(recipe: &BuildingRecipe, index: &Index) -> Result<(), Vali
                 &format!("{path}.stand_in.shadow"),
                 "a stand-in that replaces nothing casts no shadow for anything",
             )?;
+            let dynamic_part =
+                |instance: &Instance| part_of(instance).elements.iter().any(Element::is_dynamic);
+            require(
+                !dynamic_part(instance),
+                &format!("{path}.stand_in"),
+                "a stand-in's part has an element that moves or breaks at run time; a stand-in stands for still geometry",
+            )?;
+            for target in &stand_in.replaces {
+                let replaced = recipe.instances.iter().find(|other| other.id == *target);
+                require(
+                    replaced.is_none_or(|other| !dynamic_part(other)),
+                    &format!("{path}.stand_in"),
+                    &format!(
+                        "replaces {target:?}, whose part has an element that moves or breaks at run time"
+                    ),
+                )?;
+            }
             for element in &part_of(instance).elements {
                 require(
                     element.collision == Collision::None

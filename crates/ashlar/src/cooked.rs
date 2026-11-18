@@ -1,4 +1,4 @@
-//! A building cooked for a game to draw: version 2 of the building file.
+//! A building cooked for a game to draw: version 3 of the building file.
 //!
 //! [`BakedBuilding`] is the whole of what a content step knows about a
 //! building: the recipe it was made from, a mesh for every part at every level
@@ -11,14 +11,24 @@
 //! [`CookedBuilding`] is what is left when the questions are asked once, in the
 //! content step ([`BakedBuilding::write_cooked`]): where each instance stands
 //! and which material each of its slots wears, the structure of every level,
-//! the rooms and portals, the collision proxies, and a table of
-//! [`CookedMesh`]es that are quantised, carry their tangents and are coded with
-//! `meshopt`. It cannot be edited back into a recipe. The full file stays what
-//! the content step caches, and what [`BakedBuilding::read`] reads.
+//! the rooms and portals, the collision proxies, the joints and the shards of
+//! what breaks, and a table of [`CookedMesh`]es that are quantised, carry their
+//! tangents and are coded with `meshopt`. It cannot be edited back into a
+//! recipe. The full file stays what the content step caches, and what
+//! [`BakedBuilding::read`] reads.
+//!
+//! # Joints and shards
+//!
+//! A jointed element's meshes are cooked in its joint's frame, so the mesh
+//! origin is the pivot and its axes are the joint's; [`CookedJoint`] says where
+//! that frame stands. Its proxy is listed with the part's others, tagged with
+//! the joint, and [`CookedBuilding::colliders`] leaves it out. The shards of a
+//! fracturable element are cooked once per part, each mesh about the shard's
+//! centroid, with no baked occlusion.
 //!
 //! # The container
 //!
-//! The same twelve identifying bytes as version 1, the version `2`, a RON
+//! The same twelve identifying bytes as version 1, the version `3`, a RON
 //! manifest and a binary table. A table record is a kind byte (0 a mesh, 1 a
 //! hull), a `u32` length and the bytes.
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -32,15 +42,19 @@ use crate::container;
 use crate::cooked_mesh::{
     CookedMesh, CookedMeshError, TangentFn, decode_mesh, encode_mesh_with_surface,
 };
+use crate::joint::{CLOSES_REACH, SWAY_MAX_ANGLE};
 use crate::prop::{ImpostorRef, Prop, PropCollider};
 use crate::{
-    Binding, BoundSlots, ConvexSolid, Operand, PieceOrigin, PlacedGltfMount, Pose, Room, Side,
-    TriangleMesh, VertexData, baked::BakedBuilding,
+    Binding, BoundSlots, ConvexSolid, Joint, JointKind, Operand, PieceOrigin, PlacedGltfMount,
+    Pose, Room, Side, TriangleMesh, ValidationError, VertexData, baked::BakedBuilding,
 };
 
-/// The version of the cooked building file. Version 1 is the full file
-/// ([`crate::baked_file::VERSION`]).
-pub const COOKED_VERSION: u32 = 2;
+/// The version of the cooked building file, and the only one
+/// [`CookedBuilding::read`] reads. Version 1 is the full file
+/// ([`crate::baked_file::VERSION`]). A reader of version 2 would draw a
+/// jointed element's mesh, which is in its joint's frame, at its part's
+/// origin, so it is refused one.
+pub const COOKED_VERSION: u32 = 3;
 
 /// One placement: where a part stands and which palette its slots wear.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -88,6 +102,69 @@ pub struct CookedElement {
     /// Empty for an element drawn under its own id.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub members: Vec<String>,
+    /// Index into [`CookedBuilding::meshes`].
+    pub mesh: u32,
+    /// The id of the part joint this element moves with. Its mesh is then in
+    /// that joint's frame, not in part space. `None` for a still element.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joint: Option<String>,
+}
+
+/// One joint of one placement: what a renderer spawns one entity for.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CookedJoint {
+    /// The part joint's id.
+    pub id: String,
+    /// Index into [`CookedBuilding::instances`].
+    pub instance: u32,
+    /// The pivot and axes in the placement's part space.
+    pub frame: Pose,
+    /// What the joint allows.
+    pub kind: JointKind,
+    /// Where a spawned building puts it, in radians or metres.
+    pub initial: f64,
+    /// Indices into [`CookedBuilding::portals`] this joint shuts while it
+    /// stands at zero.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub closes: Vec<u32>,
+}
+
+/// The shards of one fracturable element of one part, shared by every
+/// placement of the part.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CookedFracture {
+    /// The part's id.
+    pub part: String,
+    /// The element's id within the part.
+    pub element: String,
+    /// The shards, in cell order.
+    pub shards: Vec<CookedShard>,
+}
+
+/// One shard of a fracturable element.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CookedShard {
+    /// Its surface, one batch per slot, cut flag and side.
+    pub batches: Vec<CookedShardBatch>,
+    /// Index into the hull records, [`CookedBuilding::hulls`]; in part space.
+    pub hull: u32,
+    /// In part space. Every batch mesh is cooked about it, so a renderer puts
+    /// the shard's origin here.
+    pub centroid: [f64; 3],
+    /// Cubic metres.
+    pub volume: f64,
+}
+
+/// The faces of one shard that share a slot, a cut flag and a side.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CookedShardBatch {
+    /// The slot its faces wear, resolved by each placement's palette.
+    pub material_slot: String,
+    /// Whether every face here was exposed by a subtraction, the break's own
+    /// faces among them.
+    pub is_cut: bool,
+    /// The declared side of the element.
+    pub side: Side,
     /// Index into [`CookedBuilding::meshes`].
     pub mesh: u32,
 }
@@ -175,11 +252,15 @@ pub struct CookedHull {
     pub element: String,
     /// Index of the hull record.
     pub hull: u32,
+    /// The part joint the element moves with. The hull stays in part space,
+    /// at the joint's position zero. `None` for a static proxy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joint: Option<String>,
 }
 
 /// A building or prop as a game draws it, made by
 /// [`BakedBuilding::write_cooked`] or [`Prop::write_cooked`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 pub struct CookedBuilding {
     /// The asset's id.
     pub id: String,
@@ -212,6 +293,13 @@ pub struct CookedBuilding {
     /// wind pivots).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tables: BTreeMap<String, Vec<f32>>,
+    /// One per placement and joint of its part, in instance order and then the
+    /// part's joint order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joints: Vec<CookedJoint>,
+    /// One per fracturable element of a placed part.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fractures: Vec<CookedFracture>,
     /// The meshes, decoded. Not part of the manifest: [`read`](Self::read)
     /// fills it from the table and a renderer takes it.
     #[serde(skip)]
@@ -239,6 +327,10 @@ pub struct CookedPiece<'a> {
     pub mesh: u32,
     /// The binding in force on every face here.
     pub binding: &'a Binding,
+    /// Index into [`CookedBuilding::joints`] for a jointed element's piece.
+    /// Its mesh is then in the joint's frame, and `pose` is
+    /// [`joint_pose`](CookedBuilding::joint_pose) at the joint's `initial`.
+    pub joint: Option<usize>,
 }
 
 /// One placed collision proxy, in building space.
@@ -298,38 +390,123 @@ impl CookedBuilding {
                         pose: Pose::default(),
                         mesh: b.mesh,
                         binding: &self.bindings[b.binding as usize],
+                        joint: None,
                     })
             })
         });
-        let elements = self.instances.iter().flat_map(move |instance| {
-            level
-                .and_then(|level| level.parts.get(&instance.part))
-                .map_or(&[][..], Vec::as_slice)
-                .iter()
-                .filter_map(move |element| {
-                    Some(CookedPiece {
-                        origin: PieceOrigin::Element {
-                            instance: &instance.id,
-                            part: &instance.part,
-                            element: &element.id,
-                            slot: &element.material_slot,
-                            is_cut: element.is_cut,
-                            members: &element.members,
-                        },
-                        storey: instance.storey,
-                        side: element.side,
-                        zone: &element.zone,
-                        pose: instance.pose,
-                        mesh: element.mesh,
-                        binding: self.binding_of(instance, &element.material_slot)?,
+        let elements = self
+            .instances
+            .iter()
+            .enumerate()
+            .flat_map(move |(at, instance)| {
+                level
+                    .and_then(|level| level.parts.get(&instance.part))
+                    .map_or(&[][..], Vec::as_slice)
+                    .iter()
+                    .filter_map(move |element| {
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            reason = "instances are indexed by u32 throughout the file"
+                        )]
+                        let joint = match &element.joint {
+                            Some(id) => Some(self.joint_of(at as u32, id)?),
+                            None => None,
+                        };
+                        let pose = joint.map_or(instance.pose, |joint| {
+                            self.joint_pose(joint, self.joints[joint].initial)
+                        });
+                        Some(CookedPiece {
+                            origin: PieceOrigin::Element {
+                                instance: &instance.id,
+                                part: &instance.part,
+                                element: &element.id,
+                                slot: &element.material_slot,
+                                is_cut: element.is_cut,
+                                members: &element.members,
+                            },
+                            storey: instance.storey,
+                            side: element.side,
+                            zone: &element.zone,
+                            pose,
+                            mesh: element.mesh,
+                            binding: self.binding_of(instance, &element.material_slot)?,
+                            joint,
+                        })
                     })
-                })
-        });
+            });
         groups.chain(elements)
     }
 
-    /// Every declared proxy, placed once per instance of its part, as
+    /// The joint `id` of placement `instance`, as an index into
+    /// [`joints`](Self::joints).
+    #[must_use]
+    pub fn joint_of(&self, instance: u32, id: &str) -> Option<usize> {
+        self.joints
+            .iter()
+            .position(|joint| joint.instance == instance && joint.id == id)
+    }
+
+    /// Where joint `joint` puts its pieces at `position`, in the building's
+    /// frame: `instances[j.instance].pose ∘ j.frame ∘ j.kind.motion(position)`.
+    /// A jointed mesh, which is in the joint's frame, is drawn at this.
+    ///
+    /// # Panics
+    ///
+    /// If `joint` is out of range, or names an instance that is not there,
+    /// which [`read`](Self::read) refuses.
+    pub fn joint_pose(&self, joint: usize, position: f64) -> Pose {
+        let joint = &self.joints[joint];
+        self.instances[joint.instance as usize]
+            .pose
+            .compose(joint.frame)
+            .compose(joint.kind.motion(position))
+    }
+
+    /// The proxies of joint `joint`'s elements, in the joint's own frame: each
+    /// part-space hull mapped by the frame's inverse. Placed by
+    /// [`joint_pose`](Self::joint_pose) at zero they stand where they were
+    /// authored. Empty for a joint out of range.
+    #[must_use]
+    pub fn joint_colliders(&self, joint: usize) -> Vec<CookedCollider> {
+        let Some(cooked) = self.joints.get(joint) else {
+            return Vec::new();
+        };
+        let Some(instance) = self.instances.get(cooked.instance as usize) else {
+            return Vec::new();
+        };
+        let to_joint = cooked.frame.inverse();
+        self.part_hulls
+            .get(&instance.part)
+            .into_iter()
+            .flatten()
+            .filter(|hull| hull.joint.as_deref() == Some(cooked.id.as_str()))
+            .filter_map(|hull| {
+                Some(CookedCollider {
+                    instance: instance.id.clone(),
+                    element: hull.element.clone(),
+                    solid: ConvexSolid {
+                        vertices: self.hulls.get(hull.hull as usize)?.clone(),
+                    }
+                    .placed(to_joint),
+                })
+            })
+            .collect()
+    }
+
+    /// The shards of element `element` of part `part`, if it is fracturable.
+    #[must_use]
+    pub fn fracture_of(&self, part: &str, element: &str) -> Option<&CookedFracture> {
+        self.fractures
+            .iter()
+            .find(|fracture| fracture.part == part && fracture.element == element)
+    }
+
+    /// Every static proxy, placed once per instance of its part, as
     /// [`crate::MeshedBuilding::colliders`] answers.
+    ///
+    /// The proxy of a jointed element is left out, since it moves: see
+    /// [`joint_colliders`](Self::joint_colliders). A fracturable element's
+    /// intact proxy is kept; it stands still until the element is broken.
     #[must_use]
     pub fn colliders(&self) -> Vec<CookedCollider> {
         let mut result = Vec::new();
@@ -337,7 +514,7 @@ impl CookedBuilding {
             let Some(hulls) = self.part_hulls.get(&instance.part) else {
                 continue;
             };
-            for hull in hulls {
+            for hull in hulls.iter().filter(|hull| hull.joint.is_none()) {
                 let Some(points) = self.hulls.get(hull.hull as usize) else {
                     continue;
                 };
@@ -354,7 +531,8 @@ impl CookedBuilding {
         result
     }
 
-    /// Unique triangles per level, every mesh once.
+    /// Unique triangles per level, every mesh once. Shards are not counted:
+    /// they are drawn only once their element is broken.
     #[must_use]
     pub fn triangles(&self) -> Vec<usize> {
         if self.meshes.is_empty() {
@@ -381,8 +559,8 @@ impl CookedBuilding {
             .collect()
     }
 
-    /// Whether `bytes` is a cooked building file, from its first sixteen
-    /// bytes: the identifier and version 2.
+    /// Whether `bytes` is a cooked building file this reader reads, from its
+    /// first sixteen bytes: the identifier and version 3.
     #[must_use]
     pub fn is_cooked(bytes: &[u8]) -> bool {
         matches!(
@@ -397,8 +575,10 @@ impl CookedBuilding {
     /// # Errors
     ///
     /// Whatever the bytes cannot account for: the identifier, a version that is
-    /// not 2, a length past the end, a manifest that does not parse, a record
-    /// that does not decode, or an index the manifest holds that names nothing.
+    /// not 3, a length past the end, a manifest that does not parse, a record
+    /// that does not decode, an index the manifest holds that names nothing, a
+    /// jointed element with no joint on a placement of its part, or a shard
+    /// with no volume.
     pub fn read(bytes: &[u8]) -> Result<Self, BakedError> {
         let sections = container::open(bytes, &crate::baked_file::IDENTIFIER, COOKED_VERSION)?;
         let mut building: Self = ron::from_str(sections.manifest)
@@ -544,6 +724,98 @@ impl CookedBuilding {
                     "collider {} names hull {}",
                     hull.element, hull.hull
                 ));
+            }
+        }
+        self.check_joints()?;
+        self.check_fractures()
+    }
+
+    /// Every joint stands on a placement and shuts portals that are there,
+    /// and every jointed element and proxy of a placed part finds its joint
+    /// on each placement of it.
+    fn check_joints(&self) -> Result<(), BakedError> {
+        let bad = |what: String| Err(BakedError::Mesh(what));
+        for joint in &self.joints {
+            if joint.instance as usize >= self.instances.len() {
+                return bad(format!(
+                    "joint {} names instance {}",
+                    joint.id, joint.instance
+                ));
+            }
+            if let Some(portal) = joint
+                .closes
+                .iter()
+                .find(|&&at| at as usize >= self.portals.len())
+            {
+                return bad(format!("joint {} shuts portal {portal}", joint.id));
+            }
+            if !(joint.initial.is_finite() && joint.frame.translation.is_finite()) {
+                return bad(format!("joint {} is not finite", joint.id));
+            }
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "instances are indexed by u32 throughout the file"
+        )]
+        for (at, instance) in self.instances.iter().enumerate() {
+            let elements = self
+                .levels
+                .iter()
+                .flat_map(|level| level.parts.get(&instance.part).into_iter().flatten())
+                .map(|element| (&element.id, &element.joint));
+            let hulls = self
+                .part_hulls
+                .get(&instance.part)
+                .into_iter()
+                .flatten()
+                .map(|hull| (&hull.element, &hull.joint));
+            for (element, joint) in elements.chain(hulls) {
+                if let Some(joint) = joint
+                    && self.joint_of(at as u32, joint).is_none()
+                {
+                    return bad(format!(
+                        "{element} of instance {} moves with joint {joint}, which it does not have",
+                        instance.id
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Every shard names meshes and a hull that are there, has a finite,
+    /// positive volume, and wears slots every placement of its part binds.
+    fn check_fractures(&self) -> Result<(), BakedError> {
+        let bad = |what: String| Err(BakedError::Mesh(what));
+        for fracture in &self.fractures {
+            for (index, shard) in fracture.shards.iter().enumerate() {
+                let name = format!("shard {index} of {}/{}", fracture.part, fracture.element);
+                if shard.hull as usize >= self.hulls.len() {
+                    return bad(format!("{name} names hull {}", shard.hull));
+                }
+                if !(shard.volume.is_finite() && shard.volume > 0.0) {
+                    return bad(format!("{name} has a volume of {}", shard.volume));
+                }
+                if !shard.centroid.iter().all(|c| c.is_finite()) {
+                    return bad(format!("{name} has a centroid that is not finite"));
+                }
+                for batch in &shard.batches {
+                    if batch.mesh as usize >= self.meshes.len() {
+                        return bad(format!("{name} names mesh {}", batch.mesh));
+                    }
+                    for instance in self
+                        .instances
+                        .iter()
+                        .filter(|instance| instance.part == fracture.part)
+                    {
+                        if self.binding_of(instance, &batch.material_slot).is_none() {
+                            return bad(format!(
+                                "instance {} has no binding for slot {} of {name}",
+                                instance.id, batch.material_slot
+                            ));
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -817,7 +1089,7 @@ impl Table {
 fn collated_elements(
     table: &mut Table,
     part: &crate::Part,
-    elements: &[crate::ElementMesh],
+    elements: &[&crate::ElementMesh],
     placements: &[Pose],
     shade: &LevelShade<'_>,
     tangents: TangentFn<'_>,
@@ -830,7 +1102,7 @@ fn collated_elements(
         .collect();
     let mut order: Vec<CollateKey<'_>> = Vec::new();
     let mut members: HashMap<CollateKey<'_>, Vec<&crate::ElementMesh>> = HashMap::new();
-    for element in elements {
+    for &element in elements {
         let key = CollateKey {
             slot: element.material_slot.as_str(),
             is_cut: element.is_cut,
@@ -890,6 +1162,7 @@ fn collated_elements(
             zone: key.zone.clone(),
             members,
             mesh,
+            joint: None,
         });
     }
     Ok((cooked, triangles))
@@ -1074,7 +1347,9 @@ impl BindingTable {
 }
 
 /// The world-space triangles that shade `level`: every piece it draws, less
-/// glass and glazing.
+/// glass and glazing, and less every jointed element. A door that moves would
+/// leave its shadow where it stood, so it shades nothing, and its own mesh is
+/// baked against the still building.
 fn level_occluders(building: &crate::Building, level: &crate::BakedLevel) -> Vec<[glam::Vec3; 3]> {
     let mut occluders = Vec::new();
     for group in &level.groups {
@@ -1089,8 +1364,12 @@ fn level_occluders(building: &crate::Building, level: &crate::BakedLevel) -> Vec
         }
     }
     for inst in &building.recipe().instances {
+        let part = building.part(&inst.part);
         if let Some(elems) = level.parts.get(&inst.part) {
-            for elem in elems {
+            for elem in elems.iter().filter(|elem| {
+                part.and_then(|part| joint_of_element(part, &elem.id))
+                    .is_none()
+            }) {
                 let mat = building
                     .material(&inst.id, &elem.material_slot)
                     .unwrap_or(&elem.material_slot);
@@ -1103,6 +1382,168 @@ fn level_occluders(building: &crate::Building, level: &crate::BakedLevel) -> Vec
         }
     }
     occluders
+}
+
+/// The joint element `id` of `part` moves with, if it is on one.
+fn joint_of_element<'a>(part: &'a crate::Part, id: &str) -> Option<&'a Joint> {
+    let element = part.elements.iter().find(|element| element.id == id)?;
+    part.joint(element.joint.as_deref()?)
+}
+
+/// `mesh`, a part-space mesh of an element on `joint`, moved into the joint's
+/// frame, and on a swing given the wind weight that is its lever.
+///
+/// A rigid swing's every vertex weighs `max_angle / SWAY_MAX_ANGLE`. A
+/// flexing one's weight grows from zero at the pivot's height to that at its
+/// lowest vertex, in proportion to depth; nothing above the pivot bends.
+fn jointed_mesh(mesh: &TriangleMesh, joint: &Joint) -> TriangleMesh {
+    let mut moved = crate::concat::placed(mesh, joint.frame.inverse());
+    if let JointKind::Swing { max_angle, flex } = joint.kind {
+        let lever = max_angle / SWAY_MAX_ANGLE;
+        let depth = moved.positions.iter().map(|p| -p.y).fold(0.0_f64, f64::max);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a weight in 0..=1 that the encoder narrows to six bits"
+        )]
+        let weights = moved
+            .positions
+            .iter()
+            .map(|p| {
+                let along = if !flex {
+                    1.0
+                } else if depth > 1e-9 {
+                    (-p.y / depth).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                (lever * along) as f32
+            })
+            .collect();
+        moved
+            .attributes
+            .insert("ashlar:wind_weight".to_owned(), VertexData::F32(weights));
+    }
+    moved
+}
+
+/// The joints of every placement, in instance order and then each part's
+/// joint order, each `closes` id resolved to the nearest level-zero portal of
+/// that id within [`CLOSES_REACH`] of the pivot.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "instances and portals are indexed by u32 throughout the file"
+)]
+fn cooked_joints(
+    building: &crate::Building,
+    portals: &[crate::Portal],
+) -> Result<Vec<CookedJoint>, BakedError> {
+    let mut joints = Vec::new();
+    for (at, instance) in building.recipe().instances.iter().enumerate() {
+        let Some(part) = building.part(&instance.part) else {
+            continue;
+        };
+        for joint in &part.joints {
+            let pivot = instance.pose.compose(joint.frame).translation;
+            let mut closes = Vec::with_capacity(joint.closes.len());
+            for (k, id) in joint.closes.iter().enumerate() {
+                let nearest = portals
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, portal)| portal.id == *id)
+                    .map(|(index, portal)| {
+                        let centre = portal.corners.iter().copied().sum::<DVec3>() * 0.25;
+                        (index, centre.distance(pivot))
+                    })
+                    .filter(|(_, distance)| *distance <= CLOSES_REACH)
+                    .min_by(|a, b| a.1.total_cmp(&b.1));
+                let Some((index, _)) = nearest else {
+                    return Err(BakedError::Recipe(ValidationError {
+                        path: format!("parts[{}].joints[{}].closes[{k}]", part.id, joint.id),
+                        reason: format!(
+                            "instance {} places no portal {id:?} within {CLOSES_REACH} m of the joint's pivot",
+                            instance.id
+                        ),
+                    }));
+                };
+                closes.push(index as u32);
+            }
+            joints.push(CookedJoint {
+                id: joint.id.clone(),
+                instance: at as u32,
+                frame: joint.frame,
+                kind: joint.kind,
+                initial: joint.initial,
+                closes,
+            });
+        }
+    }
+    Ok(joints)
+}
+
+/// The shards of every fracturable element of a placed part, each batch cooked
+/// about its shard's centroid with no ray bake, and each hull a record in part
+/// space.
+fn cooked_fractures(
+    baked: &BakedBuilding,
+    table: &mut Table,
+    tangents: TangentFn<'_>,
+) -> Result<Vec<CookedFracture>, BakedError> {
+    let placed: HashSet<&str> = baked
+        .building()
+        .recipe()
+        .instances
+        .iter()
+        .map(|instance| instance.part.as_str())
+        .collect();
+    let mut cooked = Vec::new();
+    for (part, fractures) in &baked.fractures {
+        if !placed.contains(part.as_str()) {
+            continue;
+        }
+        for fracture in fractures {
+            let mut shards = Vec::with_capacity(fracture.shards.len());
+            for shard in &fracture.shards {
+                let pivot = shard.centroid.as_vec3().to_array();
+                let mut batches = Vec::with_capacity(shard.meshes.len());
+                for batch in &shard.meshes {
+                    if batch.mesh.positions.is_empty() || batch.mesh.indices.is_empty() {
+                        continue;
+                    }
+                    let record = encode_mesh_with_surface(&batch.mesh, pivot, tangents, None)
+                        .map_err(mesh_error)?;
+                    batches.push(CookedShardBatch {
+                        material_slot: batch.material_slot.clone(),
+                        is_cut: batch.is_cut,
+                        side: batch.side,
+                        mesh: table.push_record(RECORD_MESH, &record)?,
+                    });
+                }
+                shards.push(CookedShard {
+                    batches,
+                    hull: table.push_record(RECORD_HULL, &hull_record(&shard.hull))?,
+                    centroid: shard.centroid.to_array(),
+                    volume: shard.volume,
+                });
+            }
+            cooked.push(CookedFracture {
+                part: part.clone(),
+                element: fracture.element.clone(),
+                shards,
+            });
+        }
+    }
+    Ok(cooked)
+}
+
+/// A hull's points as a table record: three little-endian `f64`s each.
+fn hull_record(solid: &ConvexSolid) -> Vec<u8> {
+    let mut record = Vec::with_capacity(solid.vertices.len() * 24);
+    for v in &solid.vertices {
+        for c in v.to_array() {
+            record.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    record
 }
 
 fn fitted_building_bounds(baked: &BakedBuilding) -> [DVec3; 2] {
@@ -1149,12 +1590,15 @@ fn fitted_building_bounds(baked: &BakedBuilding) -> [DVec3; 2] {
 }
 
 impl BakedBuilding {
-    /// Write the building as a version 2 file: the cooked form a game draws.
+    /// Write the building as a version 3 file: the cooked form a game draws.
     /// See [`CookedBuilding`] for what it holds and what it leaves out.
     ///
     /// # Errors
     ///
-    /// A mesh that does not cook or a manifest that will not serialize.
+    /// A mesh that does not cook, a manifest that will not serialize, or a
+    /// joint that names a portal no placement has within
+    /// [`CLOSES_REACH`](crate::joint::CLOSES_REACH) of its pivot, which is
+    /// [`BakedError::Recipe`] at `parts[p].joints[j].closes[k]`.
     pub fn write_cooked(&self, tangents: TangentFn<'_>) -> Result<Vec<u8>, BakedError> {
         let (building, table) = self.cook(tangents)?;
         let manifest = container::manifest_text(&building)?;
@@ -1268,16 +1712,66 @@ impl BakedBuilding {
                 let placements = part_placements
                     .get(id.as_str())
                     .map_or(&[][..], Vec::as_slice);
-                let collated_part = building.part(id).filter(|part| part.collated);
+                let part = building.part(id);
+                let joint_of = |element: &crate::ElementMesh| {
+                    part.and_then(|part| joint_of_element(part, &element.id))
+                };
+                // A jointed element is cooked in its joint's frame, shaded at
+                // the placements of that frame, and never collated.
+                let jointed = |element: &crate::ElementMesh,
+                               joint: &Joint,
+                               table: &mut Table|
+                 -> Result<Option<CookedElement>, BakedError> {
+                    let moved = jointed_mesh(&element.mesh, joint);
+                    let frames: Vec<Pose> = placements
+                        .iter()
+                        .map(|placement| placement.compose(joint.frame))
+                        .collect();
+                    let occlusion = part.and_then(|part| occlusion_of(part, &element.id));
+                    let Some(mesh) =
+                        table.mesh((&moved, occlusion), [0.0; 3], &frames, shade, tangents)?
+                    else {
+                        return Ok(None);
+                    };
+                    Ok(Some(CookedElement {
+                        id: element.id.clone(),
+                        material_slot: element.material_slot.clone(),
+                        is_cut: element.is_cut,
+                        side: element.side,
+                        zone: element.zone.clone(),
+                        members: Vec::new(),
+                        mesh,
+                        joint: Some(joint.id.clone()),
+                    }))
+                };
+                let collated_part = part.filter(|part| part.collated);
                 let cooked = if let Some(part) = collated_part {
-                    let (cooked, collated_triangles) =
-                        collated_elements(&mut table, part, elements, placements, shade, tangents)?;
+                    let still: Vec<&crate::ElementMesh> = elements
+                        .iter()
+                        .filter(|element| joint_of(element).is_none())
+                        .collect();
+                    let (mut cooked, collated_triangles) =
+                        collated_elements(&mut table, part, &still, placements, shade, tangents)?;
+                    for element in elements {
+                        if let Some(joint) = joint_of(element)
+                            && let Some(cooked_element) = jointed(element, joint, &mut table)?
+                        {
+                            triangles += element.mesh.triangle_count();
+                            cooked.push(cooked_element);
+                        }
+                    }
                     triangles += collated_triangles;
                     cooked
                 } else {
                     let mut cooked = Vec::with_capacity(elements.len());
-                    let part = building.part(id);
                     for element in elements {
+                        if let Some(joint) = joint_of(element) {
+                            if let Some(cooked_element) = jointed(element, joint, &mut table)? {
+                                triangles += element.mesh.triangle_count();
+                                cooked.push(cooked_element);
+                            }
+                            continue;
+                        }
                         let occlusion = part.and_then(|part| occlusion_of(part, &element.id));
                         if let Some(mesh) = table.mesh(
                             (&element.mesh, occlusion),
@@ -1295,6 +1789,7 @@ impl BakedBuilding {
                                 zone: element.zone.clone(),
                                 members: Vec::new(),
                                 mesh,
+                                joint: None,
                             });
                         }
                     }
@@ -1340,17 +1835,15 @@ impl BakedBuilding {
 
         let mut part_hulls: BTreeMap<String, Vec<CookedHull>> = BTreeMap::new();
         for (id, colliders) in &self.part_colliders {
+            let part = building.part(id);
             for collider in colliders {
-                let mut record = Vec::with_capacity(collider.solid.vertices.len() * 24);
-                for v in &collider.solid.vertices {
-                    for c in v.to_array() {
-                        record.extend_from_slice(&c.to_le_bytes());
-                    }
-                }
-                let hull = table.push_record(RECORD_HULL, &record)?;
+                let hull = table.push_record(RECORD_HULL, &hull_record(&collider.solid))?;
                 part_hulls.entry(id.clone()).or_default().push(CookedHull {
                     element: collider.id.clone(),
                     hull,
+                    joint: part
+                        .and_then(|part| joint_of_element(part, &collider.id))
+                        .map(|joint| joint.id.clone()),
                 });
             }
         }
@@ -1358,8 +1851,10 @@ impl BakedBuilding {
         let level_zero = self
             .level(0)
             .ok_or_else(|| BakedError::Mesh("a baked building has no level zero".into()))?;
-        let portals = level_zero
-            .portals()
+        let placed_portals = level_zero.portals();
+        let joints = cooked_joints(building, &placed_portals)?;
+        let fractures = cooked_fractures(self, &mut table, tangents)?;
+        let portals = placed_portals
             .into_iter()
             .map(|portal| CookedPortal {
                 id: portal.id,
@@ -1384,6 +1879,8 @@ impl BakedBuilding {
             root_colliders: Vec::new(),
             mounts: building.gltf_mounts(),
             tables: BTreeMap::new(),
+            joints,
+            fractures,
             meshes: Vec::new(),
             hulls: Vec::new(),
         };
@@ -1392,7 +1889,7 @@ impl BakedBuilding {
 }
 
 impl Prop {
-    /// Write the prop as a cooked version 2 `.ashlar` file: quantised,
+    /// Write the prop as a cooked version 3 `.ashlar` file: quantised,
     /// `meshopt`-encoded meshes with tangents, colours, named vertex attributes,
     /// shadow flags, optional impostor level and root colliders, drawn by the
     /// same runtime path as a cooked building.
@@ -1476,6 +1973,8 @@ impl Prop {
             root_colliders: self.colliders.clone(),
             mounts: self.mounts.clone(),
             tables: self.tables.clone(),
+            joints: Vec::new(),
+            fractures: Vec::new(),
             meshes: Vec::new(),
             hulls: Vec::new(),
         };

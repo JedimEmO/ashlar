@@ -12,7 +12,7 @@ use crate::{
 };
 
 /// An element mesh retains its slot so all instances can share its geometry.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ElementMesh {
     /// Element identity within its part.
     pub id: String,
@@ -330,20 +330,38 @@ impl<'a> Piece<'a> {
 }
 
 impl MeshedBuilding {
-    /// Every declared proxy, placed once per instance of its part. A part is
-    /// evaluated once however many times it is placed, so this is a transform
-    /// per proxy and no further kernel work.
+    /// Every declared static proxy, placed once per instance of its part. A
+    /// part is evaluated once however many times it is placed, so this is a
+    /// transform per proxy and no further kernel work.
+    ///
+    /// The proxy of an element on a [joint](crate::Joint) is left out: it
+    /// moves with the joint, and a renderer puts it on the joint instead. So a
+    /// walk through these treats every door as open. A fracturable element
+    /// keeps its proxy, since it stands still until it is broken.
     pub fn colliders(&self) -> Vec<InstanceCollider> {
         let mut result = Vec::new();
         for instance in &self.building.recipe().instances {
             let Some(colliders) = self.part_colliders.get(&instance.part) else {
                 continue;
             };
-            result.extend(colliders.iter().map(|collider| InstanceCollider {
-                instance: instance.id.clone(),
-                element: collider.id.clone(),
-                solid: collider.solid.placed(instance.pose),
-            }));
+            let part = self.building.part(&instance.part);
+            let jointed = |id: &str| {
+                part.is_some_and(|part| {
+                    part.elements
+                        .iter()
+                        .any(|element| element.id == id && element.joint.is_some())
+                })
+            };
+            result.extend(
+                colliders
+                    .iter()
+                    .filter(|collider| !jointed(&collider.id))
+                    .map(|collider| InstanceCollider {
+                        instance: instance.id.clone(),
+                        element: collider.id.clone(),
+                        solid: collider.solid.placed(instance.pose),
+                    }),
+            );
         }
         result
     }
