@@ -13,6 +13,10 @@ would come back as offline fracture baked by the content step (see
 `ROADMAP.md`), not as a runtime kernel. The record below is kept as it was
 written.
 
+Status note, 2026-11-18: damage came back as offline fracture in
+[ADR 0008](0008-joints-sway-and-fracture.md), whose shards wear their broken
+faces' slot through the face provenance this record built.
+
 ## Context
 
 A building is drawn as the parts it was authored from. `mesh_building` meshes

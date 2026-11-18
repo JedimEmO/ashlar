@@ -140,7 +140,9 @@ targets along with the IDs it renames.
 part space, or `Hull` for its convex hull. The mesher derives the proxy from the
 same surface it meshed, once per part definition, and
 `MeshedBuilding::colliders()` places one per instance. Trim, slats, lights and
-signage stay `None` and cost nothing.
+signage stay `None` and cost nothing. The proxy of an element on a joint moves
+with the joint and is not among them (see
+[Doors, gates, sails and banners](#doors-gates-sails-and-banners)).
 
 A proxy is convex and conservative: **an opening subtracted inside an element is
 not subtracted from its proxy**. An opening that has to be walked through is the
@@ -655,6 +657,79 @@ Validation refuses an element id starting `collated:` and a slot holding `:` in 
 Collating applies to the cooked file alone; the meshed building, colliders, portals and shadows are unchanged.
 It is not `LodPolicy::cell`, which copies a level into building space and gives up instancing.
 The showcase's metropolis, collated, cooks to 31,816 pieces at level 0 against 70,593 uncollated.
+
+### Doors, gates, sails and banners
+
+A door that only ever stands one way is a door a player cannot open.
+A part declares *joints*, frames its elements move with, and an element names the one it is on:
+
+```rust
+let door = Part::builder("kit:door")
+    .element(Element::new("frame", wall_with_doorway(), "plaster"))
+    .element(
+        Element::new("leaf", leaf(), "oak")
+            .collision(Collision::Bounds)
+            .on_joint("leaf"),
+    )
+    .joint(
+        Joint::hinge("leaf", Pose::at([1.0, 0.0, 0.1]), Axis::Y, [0.0, 1.6])
+            .starting_at(1.2)
+            .closing("door"),
+    )
+    .build()?;
+```
+
+Notice that the leaf is authored shut.
+Position zero is the geometry as written, the limits must hold zero,
+and `starting_at` says where a spawned building stands the joint, here open by 1.2 rad.
+`closing("door")` names the portal the leaf shuts while it stands at zero;
+the cook resolves the id to the nearest placed portal within 2 m of the pivot
+and refuses the bake when there is none, which is how a misspelled id surfaces.
+The portal culler never hides a closing joint's elements, whatever room they are in,
+since a shut door is what fills its doorway.
+
+The four kinds are `Joint::hinge`, `slider` (along an axis, between two offsets in metres),
+`rotor` (turning without limit at a speed, as a windmill's sails do) and `swing`.
+A swing hangs from its frame's +X, the rod, with -Y down,
+and the vertex shader turns it about the rod in the wind; nothing on the CPU moves it.
+So a banner's rod runs straight out of the wall and the cloth swings along it,
+while a rod laid along the wall would swing the cloth into it.
+`.flexing()` bends the swing from the rod instead of turning it whole,
+and a swing's elements carry no collider, because nothing knows where it is drawn.
+
+`on_joint` makes the element standalone, so no merge group, collated piece or cell level takes it in.
+Every placement of the part is its own door at run time, `"<instance>/<joint>"`.
+A jointed element's proxy moves with its joint,
+so `MeshedBuilding::colliders()` leaves it out and a walkability check through it sees the door open.
+A `Floorplan` door draws its own shut stand-in leaf from level 1,
+so a jointed leaf in a plan door wants `.lod_size(0.0)` to keep the two from drawing together.
+A joint on an instance, a joint on a joint, and props or sockets that follow one do not exist.
+
+### Breakable elements
+
+A crate or a wall section that breaks is fractured when the building bakes, not when it is hit:
+
+```rust
+let crate_part = Part::builder("yard:crate")
+    .element(
+        Element::new("body", crate_shell(), "crate")
+            .collision(Collision::Bounds)
+            .fracture(Fracture::new(11, 8, "splinters")),
+    )
+    .build()?;
+```
+
+The content step draws up to eight seeded Voronoi cells over the element's bounds
+and meshes each shard as the element less the half-spaces outside its cell.
+The faces the break exposes are those half-spaces' cutter faces, so they wear `splinters`,
+which needs a binding like any other slot,
+and a window already cut in the element keeps its own slot.
+Each shard is cooked with its convex hull, its volume and its centroid.
+The intact element keeps its static proxy until it breaks.
+A fracturable element is standalone and is never also on a joint;
+`Shape::Facets`, which has no inside, cannot break.
+`ashlar-bevy` swaps the intact pieces for the shards at run time without computing any geometry,
+as [the Bevy adapter guide](bevy-adapter.md) describes.
 
 ### Sweeps, lofts, intersections and deformers
 

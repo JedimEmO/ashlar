@@ -1,8 +1,9 @@
 # Validation and mesher failure modes
 
 Every domain error is a `ValidationError { path, reason }`, printed as
-`path: reason`. Sources: `crates/ashlar/src/{geometry,recipe,material,ground}.rs`
-and `crates/ashlar-manifold/src/lib.rs`; the cases are exercised in
+`path: reason`. Sources: `crates/ashlar/src/{geometry,recipe,joint,material,ground}.rs`,
+`crates/ashlar/src/cooked.rs` for the one cook-time rule, and
+`crates/ashlar-manifold/src/{lib,fracture}.rs`; the cases are exercised in
 `crates/ashlar/tests/*.rs` and `crates/ashlar-manifold/tests/geometry.rs`.
 
 ## Order of checks in `BuildingRecipe::build`
@@ -10,7 +11,8 @@ and `crates/ashlar-manifold/src/lib.rs`; the cases are exercised in
 1. `version`, `id`, `grid`.
 2. `instances` non-empty.
 3. Palette bindings under `materials`.
-4. Each part under `parts[<part>]`: unique id, then the part's own checks.
+4. Each part under `parts[<part>]`: unique id, then the part's own checks,
+   its joints, and its elements' joint and fracture rules.
 5. Each instance under `instances[<instance>]`: unique id, pose, its own
    bindings, part reference, override slots, missing slots.
 6. Attachments, resolved targets first.
@@ -43,6 +45,39 @@ surfaces before the assembly exists. Checks stop at the first failure.
 | `parts[<part>].elements[<element>].cut_material_slot` | `name must not be blank` | `cut_material("")`. |
 | `parts[<part>].sockets[<socket>]` | `duplicate identity` / `name must not be blank` | Two sockets with one name. |
 | `parts[<part>].sockets[<socket>]` | `translation must be finite` / `rotation must be a finite unit quaternion` | A socket pose built from a non-normalized quaternion. Use `DQuat::from_rotation_y` and friends. |
+
+## Joint and fracture paths
+
+`<joint>` and `<element>` are ids, as everywhere. A joint's own checks run
+before its id's uniqueness, so a duplicate with a bad kind reports the kind.
+An element on a joint or with a fracture is *dynamic*; the element rules below
+apply to dynamic elements only, apart from `.stand_in.replaces`.
+
+| Path | Reason | Cause and fix |
+| --- | --- | --- |
+| `parts[<part>].joints[<joint>].id` | `name must not be blank` / `duplicate identity` | A blank joint id, or two joints of one part sharing one. |
+| `parts[<part>].joints[<joint>].frame` | `translation must be finite` / `rotation must be a finite unit quaternion` | A frame built from a scaled quaternion. |
+| `parts[<part>].joints[<joint>].kind` | `limits are finite, hold zero, are not empty and span at most ...` | A hinge's limits or a slider's range that leave out zero, are empty, or span more than a whole turn or 50 m. Position zero is the authored geometry, so it must be inside them. |
+| `parts[<part>].joints[<joint>].kind` | `a rotor spins at a finite speed of at most 20 ...` / `a swing's largest angle is more than zero and at most 0.35 ...` | A rotor faster than 20 rad/s, or a swing's `max_angle` outside `(0, SWAY_MAX_ANGLE]`. |
+| `parts[<part>].joints[<joint>].initial` | `a joint starts at a finite position` / `a joint starts within its limits ...` / `a swing is drawn by the wind alone and starts at zero` | `starting_at` outside a hinge's or slider's limits, NaN, or any start on a swing. |
+| `parts[<part>].joints[<joint>].closes` | `name must not be blank` / `only a hinge or a slider comes back to zero and shuts a portal` | A blank portal id in `closing`, or `closing` on a rotor or a swing. |
+| `parts[<part>].joints[<joint>].closes[<k>]`, from `write_cooked` | `instance <id> places no portal "<portal>" within 2 m of the joint's pivot` | The portal id is misspelled, or the pivot is more than `CLOSES_REACH` from the doorway's centre. Validation cannot see it, because a coarse level closes openings and drops their portals; the cook refuses it. `<k>` is the index into `closes`. |
+| `parts[<part>].elements[<element>].joint` | `part has no joint "<id>"` / `an element either moves with a joint or breaks, not both` | `on_joint` naming a joint the part does not declare, or an element with both `on_joint` and `fracture`. |
+| `parts[<part>].elements[<element>].collision` | `a swing is moved by the vertex shader alone, so the CPU never knows where to put its proxy` | A collision proxy on an element of a swing. Leave it `Collision::None`. |
+| `parts[<part>].elements[<element>].standalone` | `an element that moves or breaks at run time is its own piece: mark it standalone` | A deserialized recipe with `standalone: false` on a dynamic element. `on_joint` and `fracture` set it. |
+| `parts[<part>].elements[<element>].stand_in` | `an element that moves or breaks at run time stands in for nothing` | A dynamic element that is also a stand-in. |
+| `parts[<part>].elements[<element>].stand_in.replaces` | `replaces "<id>", which moves or breaks at run time; a stand-in stands for still geometry` | An element stand-in replacing a door or a breakable. `<element>` is the stand-in. |
+| `parts[<part>].elements[<element>].fracture.cells` | `a fracture cuts 2 to 32 cells, not <n>` | `Fracture::new(seed, cells, slot)` with fewer than 2 or more than 32 cells. |
+| `parts[<part>].elements[<element>].fracture.slot` | `name must not be blank` | A blank fracture slot. The slot needs a binding like any other: `instances[<instance>].materials[<slot>]`, `material slot has no binding`. |
+| `parts[<part>].elements[<element>].geometry` | `facets are a surface with no inside, and have nothing to break` | A fracture on `Shape::Facets`. |
+| `instances[<instance>].stand_in` | `a stand-in's part has an element that moves or breaks at run time ...` / `replaces "<id>", whose part has an element that moves or breaks at run time` | An instance stand-in placing a part with a dynamic element, or replacing an instance whose part has one. |
+
+A joint no element names is allowed, because a level of detail may drop all
+of its elements.
+
+`ashlar_manifold::fracture` reports a shard that fails to mesh at
+`parts[<part>].elements[<element>].fracture.cells[<c>]`, with the mesher's own
+path in the reason as `(at <path>)`.
 
 ## Geometry paths
 

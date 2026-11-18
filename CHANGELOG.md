@@ -12,6 +12,63 @@ been released yet, so this section is the whole story so far.
 
 ### Changed
 
+- **Joints, sway and offline fracture** (2026-11-18, ADR 0008). Breaking
+  changes first, each with what replaces it.
+  - The cooked file is version 3 and version 2 is refused, so every cooked file
+    is cooked again; the content cache's `FORMAT` is 11 for the same reason.
+    `CookedBuilding` has fields `joints` and `fractures`, and `CookedElement`,
+    `CookedHull` and `CookedPiece` have a field `joint`; a struct literal needs
+    `..Default::default()`, which `CookedBuilding` now derives.
+  - `MeshedBuilding::colliders`, `CookedBuilding::colliders` and
+    `AshlarColliders` leave out the proxy of a jointed element, so a
+    walkability check over them sees every door open. The proxy is on its
+    joint: `CookedBuilding::joint_colliders`, `AshlarJointColliders`.
+  - `.collision` is version 2 and `CollisionFile` has a field `joints`, one
+    `CollisionJoint` per placement and joint that carries a proxy; a server
+    that reads `colliders` alone sees every door open.
+  - The pieces of a joint and the shards of a break hang under an
+    `AshlarNode` entity, one level below the building root. A system that
+    walks the root's children must walk those too.
+  - A `MeshTag` height code is at most 4,093, so the highest base a building
+    can be tagged at is 383.625 m, down from 383.75 m; `0xffe` is the sway
+    code.
+  - `Part` has a field `joints` and `Element` has fields `joint` and
+    `fracture`, which a struct literal must give.
+  - The showcase's `keep:gate` leaves are no longer authored open: they stand
+    shut at position zero and a joint's `starting_at` opens them, and
+    `door_leaf` has no `open` argument. The web demo ships `keep-yard` in
+    place of `stone-keep`; `tools/web-probe/budgets.ron` still budgets the
+    old name until `just budgets-propose` is run.
+- Added:
+  - `ashlar::joint`: `Joint` with `hinge`, `slider`, `rotor`, `swing`,
+    `flexing`, `starting_at`, `closing` and `pose_at`, `JointKind`,
+    `SWAY_MAX_ANGLE` and `CLOSES_REACH`. A part declares joints
+    (`PartBuilder::joint`) and an element names one (`Element::on_joint`).
+    Position zero is the geometry as authored, which for a door is shut;
+    `Joint::closes` names the portals a hinge or slider shuts there, and the
+    cook refuses one with no portal of that id within 2 m of the pivot. The
+    portal culler never hides the pieces of a closing joint.
+  - `ashlar::fracture`: `Fracture`, `cells`, `shard_geometry`,
+    `volume_and_centroid`, `Shard` and `ElementFracture`, and
+    `Element::fracture`. `ashlar_manifold::fracture` meshes the shards, which
+    `ashlar_manifold::bake` calls once; `BakedBuilding::fractures` holds them,
+    and `CookedFracture` carries each with a convex hull, a volume and a
+    centroid. A shard is the element less the half-spaces outside its Voronoi
+    cell, so the faces a break exposes wear the fracture slot.
+  - `ashlar_bevy::joints`: `AshlarJoint` (`open`, `close`, `toggle`,
+    `set_target`, `is_shut`, `physics`), `AshlarJoints`, `AshlarShutPortals`,
+    `AshlarJointChanged` and `AshlarJointPhysics`, the plain data a game
+    builds an Avian or Rapier joint from with `driven = false`. No physics
+    crate is a dependency, and `boundary.rs` holds that.
+  - `ashlar_bevy::fracture`: the `AshlarBreak` message, `AshlarBroken`,
+    `AshlarShard` and `AshlarBreakables`. A break creates no mesh and no
+    material.
+  - A swing sways in the surface shader's vertex stage, flagged by
+    `SWAY_TAG_CODE` and scaled by the wind weight; nothing on the CPU moves
+    it, and it has no collider.
+  - The showcase's `keep-yard` scene, and `doors=open|shut` and `break=all`
+    on the web demo. The cottage's doors are jointed with colliders.
+
 - **A far facade material for the city's stand-ins** (2026-11-14). Breaking
   changes first, each with what replaces it.
   - `MaterialDefinition` has a field `window_lights`; a struct literal

@@ -285,6 +285,92 @@ rendered and what is collided with are one set of vertices.
 This crate carries no solid kernel: it consumes meshes, whoever evaluated them.
 It does need a C++ compiler, through `ashlar`'s `meshopt`.
 
+## Joints and breakables
+
+Most of a spawned building's pieces hang straight under its root. Doors,
+gates, sails, banners and shards hang one level down, under entities of their
+own marked `AshlarNode`, so a game has one entity per door to hold, move or
+put a physics body on.
+
+The cooked file lists one `CookedJoint` per placement and part joint, and the
+plugin spawns one entity for each under the root. It carries `AshlarJoint`
+(`id` as `"<instance>/<joint>"`, the kind, the `rest` transform, `position`,
+`target`, `speed`, `driven` and the portals it `closes`), and the joint's
+pieces at every level are its children with identity transforms. Their meshes
+are cooked in the joint's frame, with the pivot at the mesh origin, so the
+joint entity's `Transform`, `rest ∘ motion(position)`, is all that moves them.
+The root carries `AshlarJoints`, every joint entity by id:
+
+```rust
+fn use_door(
+    keys: Res<ButtonInput<KeyCode>>,
+    buildings: Query<&AshlarJoints>,
+    mut joints: Query<&mut AshlarJoint>,
+) {
+    if keys.just_pressed(KeyCode::KeyE) {
+        for index in &buildings {
+            if let Some(mut door) = index.get("doors/front-door").and_then(|e| joints.get_mut(e).ok()) {
+                door.toggle();
+            }
+        }
+    }
+}
+```
+
+`open`, `close`, `toggle` and `set_target` set the target, and `drive_joints`
+moves `position` toward it in `PostUpdate`, before transform propagation, at
+`HINGE_SPEED` (1.5 rad/s) or `SLIDER_SPEED` (0.5 m/s) unless the game changes
+`speed`. A rotor spins at its cooked speed and wraps to `[0, 2π)`. With
+`driven = false` the driver writes nothing and reads `position` back from the
+`Transform` something else wrote, by swing-twist about the rest axis for a
+hinge or the offset along it for a slider. That is the hook a physics engine
+uses; `AshlarJoint::physics()` gives the anchor, axis, limits and motor speed
+in the building frame, and [the integration guide](integration.md) maps them
+onto Avian and Rapier.
+
+A hinge or slider within `SHUT_ANGLE` (0.02 rad) or `SHUT_OFFSET` (1 cm) of
+zero is shut. `shut_portals` writes the root's `AshlarShutPortals`, a portal
+being shut while every joint that names it is shut, and sends
+`AshlarJointChanged` when a joint becomes shut or stops being shut. The
+portal culler does not look through a shut portal, and it never hides the
+pieces of a joint that closes one, since a shut door is what fills its
+doorway from the far side.
+
+A swing is never moved on the CPU. Its pieces carry `AshlarSway`, a
+`MeshTag` whose height code is `SWAY_TAG_CODE` (`0xffe`), and an `Aabb` grown
+by 0.7 of their largest extent so frustum culling does not lose them mid-sway.
+The surface shader's compact vertex stage reads the tag and turns each vertex
+about the mesh origin and the mesh's +X, by an angle `AshlarWind` drives and
+the vertex's 6-bit wind weight scales. The weight is written by the cook:
+`max_angle / SWAY_MAX_ANGLE` on a rigid swing, growing from zero at the rod on
+a flexing one. No vertex attribute, uniform or texture is added, and the
+shadow and depth prepasses sway too. Swaying pieces write no motion vectors.
+
+Collision changes with the hierarchy. `AshlarColliders::parts` holds the
+static proxies only. A jointed element's proxy is on its joint entity, as
+`AshlarJointColliders`, in the joint's own frame, so a collider built from it
+on that entity moves with the door. A fracturable element keeps its static
+proxy in `AshlarColliders` until and after it breaks; `AshlarBroken` is the
+cue to remove the collider the game built from it.
+
+Breaking is a message. `AshlarBreak { building, element: "<instance>/<element>" }`
+makes `break_elements` despawn every piece of that element at every level and
+spawn its shards from the cached template, which resolved their meshes and
+materials when the building first spawned, so a break creates no `Mesh` and no
+material. Each shard is an `AshlarShard` entity under the root with its origin
+at its centroid, its `volume` in cubic metres and its convex `hull` about the
+centroid, ready for a convex collider; its batches are its children, labelled
+`"<instance>/<element>#<index>"`. The root's `AshlarBreakables` moves the id
+from `intact` to `broken`, and `AshlarBroken` lists the shard entities. An
+unknown or already broken id logs a warning and changes nothing. Shards have
+no baked occlusion and no `VisibilityRange`.
+
+A system that walks a root's children itself has to walk the children of its
+`AshlarNode` children too, as the portal culler, the level holds, the tagger
+and the reloader do. A reload of a changed file respawns the root whole: every
+element intact, every joint at its `initial` position, and the shard entities
+gone.
+
 ## Testing and conformance
 
 Everything in `tests/` runs headless on `MinimalPlugins` and needs no adapter,

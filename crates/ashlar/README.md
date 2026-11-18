@@ -145,6 +145,19 @@ entities per cell and gives up instancing to do it.
 `ashlar_manifold::bake` is what evaluates the ladder;
 [ADR 0006](https://github.com/JedimEmO/ashlar/blob/main/docs/adr/0006-baked-buildings-and-lod.md) has the design and the numbers.
 
+A part may declare joints (`Joint::hinge`, `slider`, `rotor`, `swing`) and an
+element moves with one through `Element::on_joint`; position zero is the
+geometry as authored, which for a door is shut. A cooked file (version 3)
+stores a jointed element's mesh in its joint's frame and lists one
+`CookedJoint` per placement, so a renderer moves a door by one transform and
+knows which portal it shuts. `Element::fracture` marks an element breakable:
+the content step cuts it into seeded Voronoi shards whose broken faces wear a
+slot of their own, and `BakedBuilding::fractures` and `CookedFracture` carry
+them with a convex hull, a volume and a centroid each, so nothing is cut at
+run time.
+[ADR 0008](https://github.com/JedimEmO/ashlar/blob/main/docs/adr/0008-joints-sway-and-fracture.md)
+has the design.
+
 The crate also owns `fit_ground`, a pure solver that levels a building on a
 caller-supplied triangulated height patch and returns convex foundation and
 ramp solids. It samples no world and creates no engine handles.

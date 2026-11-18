@@ -94,6 +94,9 @@ with `unit()`, `index()` and `tangents()` helpers.
 | `.stand_in(self, stand_in: StandIn) -> Element` | Draw this element only where `min_feature > stand_in.from`, in place of the elements of its part it replaces (`StandIn::from_size(metres).replacing(ids)`), which are drawn only up to that size. No collider, no portal. |
 | `.occlusion(self, occlusion: Occlusion) -> Element` | Multiply the ambient occlusion and sky visibility the cooked writer bakes on this element (`Occlusion::new(ambient, sky)`, each `0..=1`). |
 | `.interior(self) -> Element` | Declare `Side::Interior`; a group is split by binding and side. |
+| `.on_joint(self, id: impl Into<String>) -> Element` | Move with the part's joint `id`; also makes the element standalone. Not with a fracture, and no collider on a swing. |
+| `.fracture(self, fracture: Fracture) -> Element` | Break into shards cut at bake time (`Fracture::new(seed: u64, cells: u32, slot)`, 2 to 32 cells, the broken faces wearing `slot`); also makes the element standalone. |
+| `.is_dynamic(&self) -> bool` | On a joint or fracturable: moved or swapped at run time. |
 | `.slot_for(&self, origin: FaceOrigin) -> &str` | The slot a face wears: cutter slot, cut slot, main slot. |
 
 `UvMode` is `#[non_exhaustive]`: `Planar` (default, per-face frame and origin),
@@ -107,14 +110,47 @@ a triangle at a time).
 
 ## Parts
 
-`Part { id, elements: Vec<Element>, sockets: Vec<Socket> }`.
+`Part { id, elements: Vec<Element>, sockets: Vec<Socket>, joints: Vec<Joint> }`.
 
 | Function | Meaning |
 | --- | --- |
 | `Part::builder(id: impl Into<String>) -> PartBuilder` | Start a reusable definition. |
 | `PartBuilder::element(self, element: Element) -> PartBuilder` | Append a solid. |
 | `PartBuilder::socket(self, socket: Socket) -> PartBuilder` | Append an attachment frame. |
-| `PartBuilder::build(self) -> Result<Part, ValidationError>` | Validate names, geometry and socket poses under `parts[id]`. |
+| `PartBuilder::joint(self, joint: Joint) -> PartBuilder` | Append a joint its elements may move with. |
+| `PartBuilder::build(self) -> Result<Part, ValidationError>` | Validate names, geometry, socket poses and joints under `parts[id]`. |
+| `Part::joint(&self, id) -> Option<&Joint>` | Look up a joint. |
+
+## Joints
+
+`Joint { id, frame: Pose, kind: JointKind, initial: f64, closes: Vec<String> }`, in
+`ashlar::joint` and at the root. The frame is the pivot and axes in part space.
+Position zero is the authored geometry, and for a door, a gate or a slider that is shut.
+
+| Function | Meaning |
+| --- | --- |
+| `Joint::hinge(id, frame: Pose, axis: Axis, limits: [f64; 2]) -> Joint` | Turns about `axis` between `limits` radians; the limits hold zero and span at most a whole turn. |
+| `Joint::slider(id, frame, axis, range: [f64; 2]) -> Joint` | Slides along `axis` between `range` metres; holds zero, at most 50 m. |
+| `Joint::rotor(id, frame, axis, speed: f64) -> Joint` | Turns without limit at `speed` rad/s once spawned, at most 20 either way. |
+| `Joint::swing(id, frame, max_angle: f64) -> Joint` | Sways in the wind about the frame's +X (the rod), -Y down, drawn by the vertex shader; `max_angle` in `(0, SWAY_MAX_ANGLE]` (0.35). Rigid. |
+| `.flexing(self) -> Joint` | A swing that bends, its angle growing from zero at the rod to `max_angle` at its lowest vertex. |
+| `.starting_at(self, position: f64) -> Joint` | Where a spawned building stands it: within the limits, any angle for a rotor, zero for a swing. |
+| `.closing(self, portal: impl Into<String>) -> Joint` | Shut that portal id while at zero (hinge and slider). The cook resolves it to the nearest placed portal within `CLOSES_REACH` (2 m) of the pivot, or refuses the bake. The portal culler never hides a closing joint's elements. |
+| `.pose_at(&self, position: f64) -> Pose` | `frame ∘ kind.motion(position)`; a part-space point of a jointed element moves by this composed with `frame.inverse()`. |
+| `JointKind::motion(&self, position) -> Pose`, `.limits() -> Option<[f64; 2]>`, `.shuts() -> bool` | The motion in the joint frame; a hinge's or slider's limits; whether it can shut a portal. |
+
+## Fracture
+
+`ashlar::fracture` describes the shards; `ashlar_manifold::fracture(building, mesher)`
+meshes them, and `ashlar_manifold::bake` calls it once.
+
+| Type or function | Meaning |
+| --- | --- |
+| `Fracture { seed: u64, cells: u32, slot: String }` | How an element breaks; `Fracture::new(seed, cells, slot)`. |
+| `fracture::cells(bounds: [DVec3; 2], fracture: &Fracture) -> Vec<FractureCell>` | Seeded Voronoi cells over the element's bounds; same input, same bits. |
+| `fracture::shard_geometry(geometry, bounds, cell, slot) -> Geometry` | The element less one box cutter per cell plane, each `.cut_material(slot)`, after the element's own cutters. |
+| `fracture::volume_and_centroid(mesh: &TriangleMesh) -> (f64, DVec3)` | Of a closed mesh. |
+| `Shard { meshes, hull: ConvexSolid, centroid, volume }`, `ElementFracture { element, shards }` | One element's shards in part space; `BakedBuilding::fractures` holds them per part id. |
 
 ## Sockets
 
@@ -212,7 +248,7 @@ Types a content test reads, from `ashlar` and `ashlar_manifold`.
 | `trait GeometryMesher { fn mesh(&self, geometry: &Geometry) -> Result<TriangleMesh, MeshError>; }` | The evaluation port. |
 | `ashlar_manifold::ManifoldMesher { sharp_angle: 45.0, max_segments: 4096, max_triangles: 1_000_000, weld_tolerance: WELD_TOLERANCE }` | Default tessellation policy. |
 | `ashlar_manifold::mesh_building(building: &Building, mesher: &dyn GeometryMesher) -> Result<MeshedBuilding, MeshError>` | Evaluate every used part once. |
-| `MeshedBuilding { building, parts: BTreeMap<String, Vec<ElementMesh>>, part_colliders: BTreeMap<String, Vec<ElementCollider>> }` | Shared part meshes; `colliders()` places proxies per instance. |
+| `MeshedBuilding { building, parts: BTreeMap<String, Vec<ElementMesh>>, part_colliders: BTreeMap<String, Vec<ElementCollider>> }` | Shared part meshes; `colliders()` places the static proxies per instance, leaving out those of jointed elements. |
 | `ElementMesh { id, material_slot, is_cut, mesh: TriangleMesh }` | One batch; two per element when a cut slot is set and both batches are non-empty. |
 | `TriangleMesh { positions, normals, uvs, indices, sources, colors, attributes }` | Indexed, outward-wound, f64. `colors: Option<Vec<[f32; 4]>>` and `attributes: BTreeMap<String, VertexData>` are per-vertex data for props; a mesher never sets them and a building file refuses them. `triangle_count()`, `triangles()`, `corners()`, `is_consistent()`, `check(path)`, `has_vertex_data()`, `is_cut(face)`, `cut_faces()`, `weld(tolerance)`, `unweld()`, `append(&other)`, `project_uvs(mode) -> bool`. |
 | `FaceSource { operand: u32, origin: FaceOrigin }` | Where a face came from; `FaceOrigin` is `Body` or `Cutter(k)`. `operand` indexes what was handed to the mesher. |

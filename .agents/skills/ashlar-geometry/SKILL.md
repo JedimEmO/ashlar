@@ -256,6 +256,32 @@ placement belongs to the game that embeds the building.
   unique within one geometry. Mark the wall's cutter, not the liner's.
   `Room::new(id, size)` declares a box volume with a pose, a group and the
   portal ids opening onto it; it is data and is never meshed.
+- Moving things are joints on the part, and the element names one.
+  `Part::builder(..).joint(Joint::hinge(id, frame, Axis::Y, [low, high]))`
+  declares a joint in part space, with `slider`, `rotor` and `swing` beside
+  it; `Element::on_joint(id)` moves an element with it and makes it
+  standalone. Every placement of the part gets its own joint. Author a door,
+  gate or slider *shut*: position zero is the geometry as written, the limits
+  must hold zero, and `.starting_at(p)` says where a spawned building stands
+  it. `.closing(portal_id)` on a hinge or slider shuts that portal for the
+  portal culler while it stands at zero; the cook resolves it to the nearest
+  placed portal of that id within 2 m of the pivot and refuses the bake if
+  there is none. A swing hangs from the frame's +X (the rod) with -Y down;
+  `.flexing()` bends it from the rod. Its elements carry no collider. It
+  turns about the rod, so a banner's rod runs straight out of the wall and
+  the cloth swings along the wall; a rod along the wall swings the cloth into
+  it. A door's proxy
+  moves with its joint, so `MeshedBuilding::colliders()` leaves it out and a
+  walk through it treats the door as open. A jointed leaf in a `Floorplan`
+  door wants `lod_size(0.0)`, since the plan's shut stand-in takes over from
+  level 1. Nested joints, joints on instances and props on a jointed part do
+  not exist.
+- Breakables are fractured offline. `Element::fracture(Fracture::new(seed,
+  cells, slot))` cuts the element into up to `cells` (2 to 32) Voronoi shards
+  at bake time, each the element less the half-spaces outside its cell, so the
+  faces the break exposes wear `slot`, which needs a binding. The intact
+  element keeps its static proxy; each shard gets a convex hull, a volume and
+  a centroid. A fracturable element is standalone and never on a joint.
 - `Floorplan` (with `StoreyPlan`, `RoomSpec`, `DoorSpec`, `WindowSpec` and
   `Cutout`) compiles storeys of rooms into a whole `Building` with walls,
   openings, portals, slabs and millwork, through `build` or `into_builder`.

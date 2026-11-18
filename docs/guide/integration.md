@@ -189,6 +189,14 @@ The ASTC copy has been checked by decoding it, not by drawing it: no GPU it has 
 
 `Content::collision_files(false)` leaves the `.collision` file out of every building written, for a client that never collides.
 
+A `.collision` file (`ashlar::collision_file::CollisionFile`, version 2) holds the static proxies in `colliders`
+and then, in `joints`, every joint that carries a proxy:
+its placement and id, its frame in building space, its `JointKind` with the limits, its `initial` position,
+and its proxies at position zero, where a door is shut.
+`CollisionJoint::colliders_at(position)` puts them where the joint stands,
+so a server knows a shut door blocks its doorway.
+A server that reads `colliders` alone sees every door open.
+
 ## The game
 
 The game adds one plugin and spawns one entity per building:
@@ -245,6 +253,15 @@ A physics crate builds a convex hull collider from those points.
 They are tight and convex by construction, one per straight run of wall,
 so a doorway is the gap between two proxies and a room is never filled by one.
 They are level zero's at every distance, because physics does not coarsen with the camera.
+
+**Doors, gates and breakables.** A door's proxy is not among the static ones.
+Each joint of each placement is an entity under the root with an `AshlarJoint` on it,
+listed by `"<instance>/<joint>"` in the root's `AshlarJoints`,
+and its proxies are on it as `AshlarJointColliders`, in its own frame,
+so a collider built from them on that entity moves with the door.
+A breakable element keeps its static proxy until the game drops it on `AshlarBroken`,
+and each shard arrives as an `AshlarShard` entity with its convex `hull` and its `volume`.
+The [Bevy adapter guide](bevy-adapter.md#joints-and-breakables) has the whole runtime.
 
 **Rooms and portals.** The root entity gets an `AshlarSpaces`,
 with every declared `Room` and every `Portal`: the opening a door or window cutter publishes,
@@ -437,6 +454,35 @@ Bevy still culls each piece to its band; a visitor loses the dithered fade, not 
 Nothing else changes: a game that hides pieces itself, a storey cut for instance, sets their `Visibility` as it would natively.
 `Bands::Crossfade` and `Bands::Abrupt` force one or the other.
 [The web demo](https://github.com/JedimEmO/ashlar/tree/main/examples/web) runs on exactly this.
+
+## Doors under a physics engine
+
+`ashlar-bevy` drives its joints itself and depends on no physics crate.
+A door opened with `AshlarJoint::open` swings at its speed and stops at its limit, and nothing pushes it.
+A game that wants a door a body can push sets `driven = false` on the joint,
+puts a dynamic body and a collider built from `AshlarJointColliders` on the joint entity,
+and builds the engine's joint between the building's static body and that entity.
+From then on the engine writes the joint entity's `Transform`,
+and the driver reads `position` back from it, so `is_shut`, the portal culler and `AshlarJointChanged` keep working.
+
+`AshlarJoint::physics()` returns an `AshlarJointPhysics`:
+its `kind`, the pivot `anchor` and unit `axis` in the building's frame, the `limits` and a rotor's `motor_speed`.
+The joint entity's origin is the pivot while the joint stands at zero.
+
+| `AshlarJointPhysics` | Avian (`avian3d` 0.7) | Rapier (`bevy_rapier3d`) |
+| --- | --- | --- |
+| `kind: Revolute` (a hinge) | `RevoluteJoint::new(building, door)` | `RevoluteJointBuilder::new(axis)` in an `ImpulseJoint` on the door |
+| `kind: Prismatic` (a slider) | `PrismaticJoint::new(building, gate)` | `PrismaticJointBuilder::new(axis)` |
+| `kind: Motor` (a rotor) | `RevoluteJoint` `.with_motor(AngularMotor::new(..).with_target_velocity(speed))` | `RevoluteJointBuilder` `.motor_velocity(speed, factor)` |
+| `kind: None` (a swing) | nothing; the shader sways it | nothing |
+| `anchor` | `.with_local_anchor1(anchor)`, `.with_local_anchor2(Vec3::ZERO)` | `.local_anchor1(anchor)`, `.local_anchor2(Vec3::ZERO)` |
+| `axis` | `.with_hinge_axis(..)` / `.with_slider_axis(..)` | the builder's `axis` |
+| `limits` | `.with_angle_limits(min, max)` / `.with_limits(min, max)` | `.limits([min, max])` |
+
+The Avian names are checked against `avian3d` 0.7.0's source, and the Rapier builders against `rapier3d` 0.36.1's documentation.
+Neither has been run against `physics()` here: the axis each engine expects is in the joint's own frame on the door's side,
+which for a turned door is not the building-frame `axis`, and the sign of an engine's angle may not be the joint's.
+Treat the table as the field mapping and check one door by hand before trusting it.
 
 ## Per-instance overrides
 

@@ -101,7 +101,7 @@ let written = content.write_prop("props/oak.ashlar", &tree)?;
 println!("{:?} triangles by level", written.triangles);
 ```
 
-That is `Prop::write_cooked`: the cooked building file, version 2, with the prop's levels as its levels,
+That is `Prop::write_cooked`: the cooked building file, version 3, with the prop's levels as its levels,
 its colliders as the file's root colliders, and its meshes quantised and coded with `meshopt` as a building's are.
 A game loads it exactly as it loads a building.
 A server reads its colliders with `CookedBuilding::read` and nothing but `ashlar`: no Bevy and no kernel.

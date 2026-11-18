@@ -74,6 +74,15 @@ which is what we want while the shape is still moving.
 The walker collides with the drawn triangles, not with the collision proxies a game would use,
 so it shows whether a room or a stair reads right at eye height, not whether its colliders are.
 
+## Doors, sails and banners stand still
+
+The preview draws the meshed building, not the cooked file a game spawns,
+so every joint stands at position zero, the geometry as authored.
+A door or a gate is drawn shut, even one a game spawns open, such as the keep's gate leaves in `keep-yard`.
+Sails do not turn, banners and lanterns do not sway, and nothing breaks.
+To see them move, run the web demo with `--scene keep-yard`, which spawns the cooked file;
+`examples/web/README.md` says how to run it natively.
+
 ## Screenshots and galleries
 
 `--screenshot out.png` renders one frame and exits, with `--yaw`, `--pitch` and `--zoom` for a reproducible view.

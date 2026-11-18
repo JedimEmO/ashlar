@@ -234,6 +234,28 @@ and ASTC 4x4 for phones (with the `astc` feature, emissive raw),
 each with its own library, and a map whose bytes equal an earlier one in the same slot is written once.
 `ashlar_bevy`'s `MapCopy::best` names the copy an adapter should load: BC, then ASTC, then raw.
 
+**Joints, sway and fracture ([ADR 0008](docs/adr/0008-joints-sway-and-fracture.md)).**
+A part declares `Joint`s (hinge, slider, rotor, swing) and an element moves with one through `Element::on_joint`;
+position zero is the authored geometry, shut for a door, and `Joint::closes` names the portals it shuts there,
+resolved by the cook to the nearest placed portal within 2 m of the pivot.
+The cooked file is version 3: a jointed element's meshes are in its joint's frame,
+its proxy leaves the static set, and the file lists one `CookedJoint` per placement and joint.
+`ashlar-bevy` spawns an `AshlarJoint` entity per joint with its pieces under it and its colliders on it,
+drives hinges, sliders and rotors directly, shuts portals while a door is shut,
+and gives `AshlarJoint::physics()` for an Avian or Rapier joint with `driven = false`.
+A swing is flagged by `MeshTag` height code `0xffe` and swayed by the surface shader's vertex stage, scaled by the wind weight.
+`Element::fracture` cuts an element at bake time into seeded Voronoi shards,
+each the element less the half-spaces outside its cell, so the broken faces wear the fracture slot,
+cooked with a convex hull, a volume and a centroid; `AshlarBreak` swaps the intact pieces for them with no new mesh.
+The `.collision` file, version 2, carries each joint with its proxies at position zero.
+The `keep-yard` showcase scene holds it together: the keep's gate leaves and postern on hinges that block the gate shut,
+two swaying banners, a windmill whose sails clear the ground and the buck at every angle,
+a sliding yard gate, a lantern, three breakable crates and a breakable wall section;
+the cottage's doors are jointed with colliders and its porch lantern swings.
+Tests: `crates/ashlar/tests/{joints,fracture}.rs`, `crates/ashlar-manifold/tests/{joints,fracture}.rs`,
+`crates/ashlar-bevy/tests/{joints,fracture}.rs`, `examples/showcase/tests/articulated.rs`,
+and the GPU draw test `a_swinging_piece_turns_about_its_pivot_in_the_wind`.
+
 **Budgets and CI.**
 `just budgets` runs the web content step cold and `scene-stats` for six world scenes,
 and holds what they write to `tools/web-probe/budgets.ron`:
@@ -401,7 +423,7 @@ Shading:
   and on a camera without HDR the dome is not tonemapped.
 - A change to `AshlarWetness` or `AshlarWind` rewrites every surface material asset,
   which re-prepares each one's bind group.
-- The surface shader is one file of about 2,600 lines, with most features as runtime branches.
+- The surface shader is one file of about 2,860 lines, with most features as runtime branches.
   naga writes every pipeline the plugin builds as WebGL2 GLSL, which a test holds on the noop device,
   but no browser has been run on it since, so whether a driver compiles it, and how long that takes, is unmeasured.
 - `SurfaceQuality` is one setting for the whole app, not per camera,
@@ -499,14 +521,50 @@ Showcase:
   Whether the course joints are worth that on the web is not decided.
 - The integration template's village floats in fog with no ground, so it shows no contact shadow or scale,
   and the template has not been built for wasm.
-- The cottage's closed doors and the keep's open gate leaves have no collider.
+
+Joints, sway and fracture:
+
+- A swing is drawn, not simulated: its angle is a function of wind, time and the pivot's position,
+  a flexing banner bends by an angle that grows with depth and is not cloth,
+  and a swinging piece has no collider because the CPU never knows where it is drawn.
+- Occlusion is baked at position zero against the static building only,
+  so an opened door keeps the contact shadow its jambs gave it shut; shards carry no baked occlusion.
+- Beyond level 0 a `Floorplan` door reads shut, because the plan's shut-leaf stand-in takes over from level 1.
+  The cottage's leaves take `lod_size(0.0)`; the keep's gate and postern leaves do not yet,
+  so where the thin rule keeps them, an open leaf and the shut stand-in can draw together.
+- A shard's collider is the convex hull of its surface, so a shell piece of a hollow crate collides as if filled.
+- The preview draws joints at position zero and does not sway; moving and swaying pieces write no motion vectors.
+- The level holds file a joint's pieces at the joint's translation when they file,
+  so a long slider keeps its old band centre, and `CookedBuilding::bounds` is fitted at position zero.
+- A reload of a changed file respawns the building with every element intact and every joint at `initial`.
+- The physics mapping in `docs/guide/integration.md` has not been run against Avian or Rapier.
+- `tools/web-probe/budgets.ron` still budgets `stone-keep`, which the web demo replaced with `keep-yard`,
+  so `just budgets` fails until `just budgets-propose` measures the new scene.
+- Shards are cut from level zero only, so a coarser level that simplifies a fracturable element still breaks into level zero's shards,
+  and `BakedBuilding::level(i)` carries no fractures; the cooked and full files do.
+  The content step meshes each fracturable element a second time for its bounds,
+  which a `CachedMesher` answers from its cache and a plain `ManifoldMesher` pays about a millisecond for.
+- Every spawn of a cooked building clones its shard handles and piece labels, though a break reads them from the cache.
+- A joint's pieces carry `Transform::IDENTITY` under their joint entity,
+  so `examples/web/src/streaming.rs`, which bins pieces by their own `Transform`, puts them in the root's cell.
+  That is harmless while only the metropolis streams, and wrong for a jointed building it streams later.
+- `the_keep_gate_leaves_block_the_gate_shut_and_clear_it_open` walks the gate along the seam between the two shut leaves,
+  where "blocked" rests on a point within a micrometre of a box face; lines either side of the seam are not tested.
+- `keep-yard` turns the whole keep half round in `yard::keep_pose()`, because the web demo's camera frames every scene from the south-east (+X and +Z)
+  and the keep's gate faces -Z; a per-scene yaw in `DemoScene` would let the keep stand as authored.
+- The demo's shards fall straight to the ground with no collision between them,
+  so a heap interpenetrates and a crate stacked on a broken one floats until it breaks too.
+  The frame time at a break was not measured, `timber-cottage` was not captured with its jointed doors,
+  and sway and the turning sails were checked only by the GPU draw test, not by eye.
+- `break_elements` warns and does nothing when a break arrives during a respawn after a file changed, while the template is gone.
 
 ---
 
 ## Staged roadmap
 
-Names in backticks below that the code does not have yet
-(`JointSpec`, `CookedJoint`, `AshlarJoint` and the joint variants) are proposals.
+Names in backticks below that the code does not have are proposals.
+Stage 2 is built, and its `JointSpec` became `Joint` with `JointKind`;
+`CookedJoint` and `AshlarJoint` exist as ADR 0008 describes.
 
 ### Stage 1 — Interactive Viewport Editor ("Ashlar Studio")
 
@@ -544,37 +602,44 @@ and `ashlar-manifold`.
 
 ### Stage 2 — Articulated Assemblies, Physics Joints & Destructible Assets
 
-**Goal:** Support interactive moving parts (doors, chests, drawbridges, levers,
-waterwheels, windmills, swaying chains/lanterns) and deterministic fracture
-states without linking a CSG kernel in the shipping game.
+**Built, 2026-11-18**, and held by tests ([ADR 0008](docs/adr/0008-joints-sway-and-fracture.md);
+"Built and tested" above has what each piece does).
+The acceptance scene is the web demo's `keep-yard`: an opening keep gate and postern, a turning windmill,
+swaying banners and lanterns, and three crates and a wall section that break into shards
+with no solid kernel in the game.
 
-- **Declarative `JointSpec` in `ashlar`:**
-  - Attach `JointSpec` (`Hinge { axis, limits_rad }`, `Slider { axis, range_m }`,
-    `Rotor { axis, rad_per_sec }`, `Swing { max_angle_rad }`) to an `Instance`
-    or `Socket` attachment.
-  - Preserve articulated sub-trees as distinct child sub-entities in
-    `CookedBuilding` (`CookedJoint` / sub-root hierarchy) with their own local
-    pivots and `ElementCollider`s rather than flattening them into static merge
-    groups.
-- **Runtime joint & motion drivers in `ashlar-bevy`:**
-  - Spawn `AshlarJoint` components on articulated child entities so downstream
-    games can either drive angles directly (open/close door, turn waterwheel) or
-    bridge 1-to-1 into Avian / Rapier revolute & prismatic joints.
-  - Extend vertex wind animation (`ATTRIBUTE_ASHLAR_SURFACE` wind weight) with a
-    pendulum/banner mode anchored at socket/pivot height so hanging tavern
-    signs, chains, lanterns, and woven banners sway in `AshlarWind`
-    without CPU bone updates.
-- **Offline Voronoi / cell-clipped CSG destruction states:**
-  - Author a content-step fracture generator (in `ashlar-manifold` /
-    `ashlar-content`) that clips an intact `Part` or `MergedGroup` against
-    seeded 3D Voronoi cells via `Shape::Intersection`, tagging interior fracture
-    planes with `cut_material` (splintered wood, rubble core, broken stone) and
-    emitting cooked intact + fractured piece sets with convex-hull colliders.
-- **Acceptance criteria:**
-  - Showcase scene with an opening keep portcullis/door, spinning waterwheel or
-    windmill, wind-swaying banners/lanterns, and a pre-fractured destructible
-    crate/wall swapping cleanly from intact to physics-ready shards with zero
-    runtime CSG.
+What was built:
+
+- Joints on a part (`Joint::hinge`, `slider`, `rotor`, `swing`), moved by the elements that name them,
+  cooked in the joint's frame as cooked file version 3, and spawned as an `AshlarJoint` entity per placement and joint.
+- A driver in `ashlar-bevy` that opens and closes hinges and sliders, spins rotors,
+  shuts the portals a joint names, and steps aside for a physics engine with `driven = false`.
+- A swing mode in the vertex shader, flagged by `MeshTag` height code `0xffe` and scaled by the wind weight.
+- Offline fracture per element, with a convex hull, a volume and a centroid on each shard,
+  and `AshlarBreak` to swap the intact pieces for them.
+- A `.collision` file, version 2, that carries each joint with its proxies.
+
+What was cut, and why:
+
+- Joints on an `Instance` or a `Socket` attachment, and joints on joints.
+  Every moving thing in the showcase is an element of a part, and a part's joint serves every placement.
+  Props and glTF mounts on a jointed part, and instances attached to a moving element, do not follow it.
+- Fracture of a `Part` or a `MergedGroup`, and fracture through `Shape::Intersection`.
+  An intersection gives every operand's faces the body origin, so no cut slot could be tagged;
+  subtracting the outside of each cell's half-spaces can.
+- A dependency on Avian or Rapier.
+  `AshlarJoint::physics()` is plain data, and `docs/guide/integration.md` maps it, unrun, onto both.
+- A portcullis.
+  The keep's porch stands 0.44 m above the gate arch, so a portcullis has no room to rise;
+  the gate leaves meet "portcullis/door", and a sliding yard gate shows the slider.
+- Chains, multi-link pendulums and cloth.
+  A swing is one rigid piece or one bending sheet, drawn and not simulated.
+- A waterwheel. The windmill meets "waterwheel or windmill".
+
+The plan said articulated sub-trees must be kept from being flattened into static merge groups.
+Standalone elements were already outside every merge group;
+what flattened them was a concatenated cell level, which now keeps jointed and fracturable elements as parts.
+
 
 ---
 

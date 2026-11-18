@@ -17,3 +17,4 @@ They are what to read when something looks surprising and you want to know why.
 | [0005](0005-merged-geometry-and-damage.md) | Merged buildings, interiors and face provenance; its damage half was removed in 2026-11 |
 | [0006](0006-baked-buildings-and-lod.md) | Buildings bake to files with levels of detail, like materials do |
 | [0007](0007-props-cutouts-and-impostors.md) | Props, cut-out and translucent materials, vertex data and impostors; props now ship as cooked `.ashlar` files |
+| [0008](0008-joints-sway-and-fracture.md) | Parts declare joints a game drives, swings sway in the vertex shader, and elements break into shards cut offline |

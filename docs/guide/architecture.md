@@ -106,9 +106,24 @@ A *merged* building unions its elements by *merge group*, usually a storey, into
 A *collated* part keeps its elements apart as solids but cooks each placement as one piece per material slot,
 so a kit keeps its instancing and loses most of its pieces.
 A *standalone* element stays its own mesh and its own piece anyway: glass, lights, doors.
+An element on a joint, or one that can break, is always standalone,
+so no merge group, collated piece or level-of-detail cell ever swallows it.
 A *far* element stays at every level of detail, however thin: a neon line, a crown of lights.
 An element with a *level-of-detail size* (`Element::lod_size`) is judged as that size, so it lasts as long as the size says.
 
 **Room, portal.**
 A *room* is a declared box volume with a storey, and a *portal* an opening a door or window cutter publishes.
 Neither is meshed; they are what AI navigation, audio and "which room is the player in" read.
+
+**Joint.**
+A *joint* is a frame on a part that some of its elements move with: a hinge, a slider, a rotor or a swing.
+Every placement of the part gets its own.
+Position zero is the geometry as authored, which for a door is shut,
+and a hinge or slider standing there may *close* a portal.
+A game drives hinges, sliders and rotors; a swing is drawn swaying by the vertex shader and nothing else moves it.
+
+**Fracture.**
+A *fracturable* element is cut into *shards* by the content step,
+each the element less the outside of one Voronoi cell and each with a convex hull,
+so the faces a break exposes wear a slot of their own.
+At run time a break swaps the intact pieces for the shards, and no geometry is computed.
