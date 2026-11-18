@@ -29,7 +29,8 @@ error path.
   Y, for domes, pods and tanks), `extrude_profile` and `revolve_profile` (the
   same over a `Profile2D`), `sweep_curve` (a `Profile2D` swept along a
   `Spine3D`; `sweep`, `sweep_closed` and `sweep_tapered` take plain points),
-  `loft` (`LoftStation` cross-sections, each on its own pose) and `hull`;
+  `loft` (`LoftStation` cross-sections, each on its own pose), `hull` and
+  `sdf` (a signed distance field, for organic carving);
   `subtract`, `union`, `intersect`, `arrayed`, `mirrored` and the deformers
   (`tapered`, `twisted`, `bent`, `sculpt_wobble`, or `deform` with any
   `Deformer`) wrap an existing tree in a new node. `CapBevel` chamfers or
@@ -302,6 +303,20 @@ placement belongs to the game that embeds the building.
   from a lot, a storey count and a room program. Read its `report`: room areas
   follow the weights roughly and adjacencies are wishes. It refuses holes, more
   than 32 rooms to a storey and more than four storeys.
+- Reach for `Geometry::sdf(field, edge)` when a solid is organic: a gargoyle, a
+  boss, a root, a worn corbel. Hard-edged masonry stays boxes, extrusions and
+  cuts, which are exact and far cheaper. `ashlar::sdf::Sdf` is `sphere`,
+  `ellipsoid`, `capsule`, `round_cone` and `round_box`, joined by
+  `smooth_union`, `smooth_intersect` and `minus`, then `posed`, `folded` (author
+  the field on the positive side of the plane) and `displaced`. A field is
+  negative inside, in metres, in the geometry's frame. `edge` is the kernel's
+  lattice spacing, 4 mm to 0.5 m, and a surface of area `A` comes out at about
+  `5.3 * A / edge²` triangles, so pick the edge from the budget:
+  `sqrt(5.3 * A / triangles)`. Map it `UvMode::Triplanar`; a sculpt has no UVs
+  of its own. Give an element of small members `lod_size`, or the thin rule
+  strips it to a lump at level 1. The ladder doubles and quadruples the edge on
+  its own. Errors are at `<path>.field...` and `<path>.edge`. The showcase's
+  `carving::gargoyle` is the worked case.
 - `MeshedBuilding::pick_ray(origin, direction)` answers a `PickHit` for the
   triangle a building-space ray hits: a `PickedElement` (instance, part,
   element, slot and `FaceOrigin`), the piece, the face, the point and the
@@ -309,7 +324,8 @@ placement belongs to the game that embeds the building.
   mesher in a cache keyed by `Geometry::content_hash`, with no size bound.
 - Natural props, terrain chunks and multi-chunk worlds sit beside `ashlar`:
   `ashlar-organic` generates deterministic rocks, cliffs, trees and shrubs as
-  `ashlar::prop::Prop`s; `ashlar-terrain` builds height-field chunks with
+  `ashlar::prop::Prop`s, and ivy grown over a meshed building (`IvyHost::from_meshed`,
+  `grow_ivy`; the prop is placed at the identity and has no collider); `ashlar-terrain` builds height-field chunks with
   building-pad grading, rivers, roads, skirts and four splat weights (its
   `grid_resolution` is `4k + 1` per axis); and `ashlar-world` turns a
   `WorldSpec` into stitched chunks and a `WorldManifest`, cooked by

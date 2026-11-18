@@ -27,6 +27,7 @@ placement applied after evaluation. `Shape` is `#[non_exhaustive]`.
 | `.portal(self, id: impl Into<String>) -> Geometry` | On a cutter only, and not under an array or mirror: publish the opening as a portal rectangle. |
 | `.cutters(&self) -> Vec<&Geometry>` | Cutter roots in depth-first order; index `k` is `FaceOrigin::Cutter(k)`. |
 | `Geometry::hull(points) -> Geometry` | Convex hull of 4 to `MAX_HULL_POINTS` points that are not coplanar. |
+| `Geometry::sdf(field: Sdf, edge: f64) -> Geometry` | `Shape::Sdf`: a signed distance field meshed by the kernel's level set. `edge` in `0.004 ..= 0.5` m is the lattice spacing; about `5.3 * area / edge²` triangles; at most 8,000,000 lattice samples. |
 | `Geometry::ball(radius: f64, rings: u32) -> Geometry` | A hull of generated points, centred on the origin; never a kernel sphere. |
 | `Geometry::extrude_profile(profile: Profile2D, depth: f64)`, `revolve_profile(profile, segments)` | Extrusion and revolve over a `Profile2D`. |
 | `Geometry::revolve_arc(profile, segments, sweep: f64)` | A revolve of plain points through `sweep` degrees, not a full turn. |
@@ -46,7 +47,7 @@ placement applied after evaluation. `Shape` is `#[non_exhaustive]`.
 `Extrusion { profile, holes, shape_2d, depth, bevel }`,
 `Sweep { profile, shape_2d, path, spine_3d, closed, scale_end, twist_degrees }`,
 `Loft { stations, closed }`,
-`Revolve { profile, shape_2d, segments, sweep }`, `Hull { points }`,
+`Revolve { profile, shape_2d, segments, sweep }`, `Hull { points }`, `Sdf { field: Sdf, edge }`,
 `Difference { solid: Box<Geometry>, cutters: Vec<Geometry> }`,
 `Union { solids: Vec<Geometry> }`, `Intersection { solids: Vec<Geometry> }`,
 `Deform { solid: Box<Geometry>, deformer: Deformer, max_edge }`,
@@ -230,6 +231,24 @@ is the editable, Serde-facing form; `SCHEMA_VERSION` is 1.
 | `MaterialDefinition` | `base_color`, `roughness`, `metallic`, `emissive`, `tile_metres: [f32; 2]`, `tile_scale: Option<f32>` (declares a deliberate scale of the graph's own repeat), `uv_offset`, `surface: Surface`, `strands: Option<StrandSettings>`, `alpha: Alpha` (`Opaque` or `Mask { cutoff }`), `double_sided: bool`, `diffuse_transmission: f32` (the last three skipped when default); `check(&self, path)`. |
 | `Surface` | `Plain`, `Files { base_color, normal, orm, height, emissive, baked_from }`, `Graph(Bake)`, `Shader { graph, params }`. Only the last two accept parameter overrides. |
 | `Bake { graph, params, resolution }` | Resolution a power of two in `256 ..= 4096`. |
+
+## Signed distance fields
+
+`ashlar::sdf::Sdf` (re-exported as `ashlar::Sdf`) is `#[non_exhaustive]`, negative inside, in metres.
+
+| Call | What it makes |
+| --- | --- |
+| `Sdf::sphere(centre, radius)`, `Sdf::ellipsoid(centre, radii)`, `Sdf::capsule(a, b, radius)` | Primitives. A capsule with `a == b` is a sphere. |
+| `Sdf::round_cone(a, b, radius_a, radius_b)` | A cone with spherical ends; the radii must differ by less than `|b - a|`. |
+| `Sdf::round_box(centre, half_extents, rounding)` | Axis-aligned, every edge rounded; `rounding <= min(half_extents)`. |
+| `Sdf::smooth_union(members, blend)`, `Sdf::smooth_intersect(members, blend)` | Two or more members over `blend` metres (`0.0` is hard), folded left to right. |
+| `.minus(self, cutters, blend)` | The field less each cutter, at least one. |
+| `.posed(self, pose)`, `.folded(self, axis, offset)` | A rigid pose; a mirror across `axis = offset` that draws the positive half and its reflection. |
+| `.displaced(self, amplitude, wavelength, octaves, seed)` | Value noise: `amplitude <= 0.25 * wavelength`, `wavelength >= 0.01`, `octaves` 1 to 6. |
+| `.eval(&self, p: DVec3) -> f64`, `.bounds()`, `.node_count()`, `.check(path)`, `.simplified(min_feature)` | Evaluate, a conservative box, size, validate by path, and the field a level of that feature size draws. |
+
+`ashlar::sdf` also has `mesh_bounds(field, edge)`, `sample_count(bounds, edge)` and the limits
+`MIN_SDF_EDGE`, `MAX_SDF_EDGE`, `MAX_SDF_NODES` (256), `MAX_SDF_DEPTH` (32), `MAX_SDF_SAMPLES` and `MIN_SDF_RADIUS`.
 
 ## Collision
 

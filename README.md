@@ -65,13 +65,13 @@ It still needs a C++ compiler, because `ashlar` uses `meshopt`, which compiles a
 
 | Crate | What it is | Half |
 | --- | --- | --- |
-| [`ashlar`](crates/ashlar/README.md) | The domain: parts, curves, sweeps, lofts, deformers, instances, slots, sockets, rooms, polygon footprints, skeleton roofs, facade grammars, a lot solver, terrain fitting, levels of detail, `WorldManifest`, and the `.ashlar` file | both |
+| [`ashlar`](crates/ashlar/README.md) | The domain: parts, curves, sweeps, lofts, deformers, signed distance fields, instances, slots, sockets, rooms, polygon footprints, skeleton roofs, facade grammars, a lot solver, terrain fitting, levels of detail, `WorldManifest`, and the `.ashlar` file | both |
 | [`ashlar-surface`](crates/ashlar-surface/README.md) | The material vocabulary both halves share, including multi-lobe PBR, terrain splat, water and weathering profiles | both |
 | [`ashlar-strands`](crates/ashlar-strands/README.md) | Grass, fur and moss from a baked strand set | game |
 | [`ashlar-bevy`](crates/ashlar-bevy/README.md) | The Bevy adapter: `AshlarPlugin`, unified 32-byte PBR surface shader, atmosphere, weather and world streaming for games; tool features for authoring | game |
-| [`ashlar-manifold`](crates/ashlar-manifold/README.md) | The mesher and `CachedMesher`, over the native [Manifold](https://github.com/elalish/manifold) kernel | content |
+| [`ashlar-manifold`](crates/ashlar-manifold/README.md) | The mesher and `CachedMesher`, over the native [Manifold](https://github.com/elalish/manifold) kernel, with its level set for sculpted solids | content |
 | [`ashlar-material`](crates/ashlar-material/README.md) | Material graphs, the default library of 53 surfaces, the bake and the KTX2 export | content |
-| [`ashlar-organic`](crates/ashlar-organic/README.md) | Deterministic rocks, cliffs, boulders, broadleaf trees, conifers and shrubs | content |
+| [`ashlar-organic`](crates/ashlar-organic/README.md) | Deterministic rocks, cliffs, boulders, broadleaf trees, conifers, shrubs, deadwood, and ivy grown over a meshed building | content |
 | [`ashlar-terrain`](crates/ashlar-terrain/README.md) | Heightfield terrain chunks with building-pad grading, rivers, roads, cliff skirts and splat weights | content |
 | [`ashlar-world`](crates/ashlar-world/README.md) | Multi-chunk world authoring, cross-chunk stitching, biome scatter and `WorldManifest` generation | content |
 | [`ashlar-content`](crates/ashlar-content/README.md) | The content step as a library: buildings, props, materials, impostors and multi-chunk worlds | content |
@@ -87,6 +87,7 @@ and on Linux, Bevy's usual `libasound2-dev libudev-dev libwayland-dev libxkbcomm
 ```sh
 just preview --scene hero-gallery                                      # Gothic vault, stained glass, clinker boat, forged arms
 just preview --scene river-kingdom                                     # a 2x2-chunk world composed into one mesh: keep, cottage, bridges, river
+just preview --scene ivy-keep                                          # the keep with two gargoyles and ivy grown over it
 just preview --scene corporate-block                                   # the corporate kit
 just preview --scene metropolis --night --focus 30,2,10 --zoom 0.03    # a street, by night
 just preview --scene sheet-brick                                       # one material, twelve ways

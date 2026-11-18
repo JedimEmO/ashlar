@@ -317,6 +317,24 @@ and `examples/showcase/tests/{parametric,villa_plan,corporate_grammar}.rs`.
 and it found 49 pairs in the untouched plan, which are fixed.
 The showcase's `parametric-street` scene holds eight generated buildings on six kinds of lot and a hand-written courtyard block under a roof with a hole.
 
+**Sculpted solids ([ADR 0011](docs/adr/0011-sculpted-solids-and-surface-grown-ivy.md)).**
+`Shape::Sdf` (`Geometry::sdf(field, edge)`) is a solid described as a signed distance field, negative inside and in metres.
+`ashlar::sdf::Sdf` has five primitives (sphere, ellipsoid, capsule, round cone, rounded box),
+smooth union, subtraction and intersection, a rigid pose, a mirror fold and value-noise displacement.
+It evaluates in pure Rust, so it validates by path with no kernel, and `ashlar-manifold` meshes its zero set with the kernel's level set,
+`Manifold::from_sdf_seq`, sequentially, so the same field gives the same triangles on one machine.
+A sculpt is a closed two-manifold solid like any primitive: it can be cut, used as a cutter, joined into a merge group and coarsened by the ladder.
+The ladder doubles and quadruples its edge and drops its fine displacement and thin members, and `lod_size` keeps a sculpt of small members whole.
+A sculpt comes out at about `5.3 * area / edge²` triangles, measured on a 1.15 m² gargoyle.
+`OccluderBvh::closest_hit_normal` answers the nearest hit with its face's normal.
+Tests: `crates/ashlar/tests/{sdf,occluder_hits}.rs`, `crates/ashlar-manifold/tests/sdf.rs` and `examples/showcase/tests/carving.rs`.
+They hold the sign and the zero set of every primitive, the field's bounds over thin ellipsoids under a wide blend and a displacement sampled metres past the box,
+a sphere's volume, a cut block's volume to 0.5 %, a cut, a cutter and a merge group, the ladder, determinism, the refusal of a field with no inside,
+and the showcase beast meshing alone and closed at every 2 mm from 0.024 to 0.072 m.
+The showcase keep carries two gargoyles fused into its parapet through the roof's merge group,
+and the carved keep bakes down the ladder with every level closed, the gargoyle whole at level 1 and gone at level 2.
+The bounds are held by sampling and not proved.
+
 **Budgets and CI.**
 `just budgets` runs the web content step cold, `scene-stats` for six world scenes and `slice-stats` for the template's settlement,
 and holds what they write to `tools/web-probe/budgets.ron`:
@@ -387,6 +405,18 @@ The streaming rule is held by the unit tests in `crates/ashlar-bevy/src/world.rs
 and by one headless test in `crates/ashlar-bevy/tests/cooked.rs`.
 The preview's `river-kingdom` scene composes the whole world into one mesh.
 `world-frames` in `tools/web-probe` streams it as an `AshlarWorld`, to measure it, and so does the template game.
+
+**Ivy over a building (`ashlar_organic::ivy`, [ADR 0011](docs/adr/0011-sculpted-solids-and-surface-grown-ivy.md)).**
+`grow_ivy(&IvySpec, &IvyHost)` walks seeded stems over a meshed building and cooks a `Prop` in the building's frame,
+with woody stems, leaf cards, wind weights, three levels and `ashlar:ao_sky` ray traced against the host.
+`IvyHost::from_meshed` keeps it out of a box round every portal and room.
+The walker is a ray-reprojection walker and not botany: it steps along the surface, finds the surface again by ray and turns corners by ray, and it does not hang or trail.
+The leaf is the broadleaf sprig card, darker and with no autumn in it, and no ivy leaf was drawn.
+The tests hold every stem vertex at least 4 mm and every leaf vertex at least 1.9 cm clear of the host, by lattice rays, with no vertex inside the host or a keep-out,
+on a wall, an overhang, a column, a corner, a ledged wall with a plinth and a string course, a slot, and the stone keep, the timber cottage, the villa and the stone bridge.
+`crates/ashlar-organic/tests/ivy.rs` and `examples/showcase/tests/ivy.rs` hold it.
+It is Draft because nobody has looked at the repaired ivy: the renders under `target/roadmap-stages/stage-4/renders/` show the first walker, sunk into the plinth course,
+and the second walker's look, its coverage of the keep and its shade on the wall behind it are unjudged.
 
 **Showcase and web demo.**
 `examples/showcase` builds the scenes, including `hero-gallery`, `stone-keep`, `timber-cottage`,
@@ -645,6 +675,42 @@ Parametric buildings:
 - The rectangular plans the stage changed (the villa, the timber cottage, the stone keep) have new cooked bytes.
   `just budgets` passed at the end of the stage, with the villa's level 2 materials and the city landmark's level 2 batches at 0.0 % headroom.
 
+Sculpted solids and ivy:
+
+- The kernel's level set can keep two vertices at one position where two thin sheets of a field touch.
+  The showcase beast shows it at 0.024, 0.030 and 0.072 m and not at 0.018 m.
+  Extraction welds them, so every edge is still used once each way and the solid re-imports, but its Euler characteristic is odd and a shading normal there averages two fans.
+  A fix belongs in extraction, welding only within one kernel vertex's fan, which every shape shares, or in the field.
+  A sheet thinner than the lattice comes out in slivers that the weld collapses.
+- A field's bounds are held by sampling and not proved.
+  A displaced field is not a distance bound, an ellipsoid and a blend answer under the distance, and the bounds grow to cover them.
+  A thin ellipsoid under a wide blend broke them once, which is fixed and tested, and a shape no test samples could do the same.
+- A sculpt costs about `5.3 * area / edge²` triangles and the author picks the edge by hand.
+  The carved keep draws 50,991 at level 0 against about 39,300 for the plain keep.
+  It is not in the web demo or in `tools/web-probe/budgets.ron`, and `just budgets` was not run, since the plain keep's recipe is unchanged bit for bit.
+- A sculpt has no UVs of its own.
+  `UvMode::Triplanar` shows a seam where the dominant axis changes, and its shading normals are the mesh's and not the field's gradient.
+- The gargoyle is approximate.
+  Its wings read as large fins and its head as a dog's more than a demon's, a dark shading notch sits on one wing,
+  triangles of the wall behind it show the per-vertex occlusion darkened in a patch, and its jaws are shut: a mouth round the spout was too thin to stay manifold at a 3 cm lattice.
+  Its tail is a rounded box blended into the field, because a kernel union of a block left slivers under the weld.
+  The showcase's two-manifold check does not re-import into the kernel, since the showcase does not link it.
+- Ivy keeps nodes wherever the surface normal moves at all, so a host with many turns coarsens less.
+  The repaired ivy on the stone keep is 0.41 and 0.11 of level 0 at levels 1 and 2, and the chord guard that keeps a coarse level from cutting a corner has no test of its own.
+- `IvyHost::clearance` reads along 26 lattice directions, up to about 8 % over the true distance on a face at an angle to them,
+  and the conformance tests use the same function, so they agree with the walker and not with an independent measure.
+- Ivy cards are opaque to the building's own occlusion bake, so a patch of leaves darkens the wall behind it more than a card that is about 40 % covered should.
+  How much was not measured.
+  The fix is one line in `level_occluders`, which skips element meshes carrying `ashlar:ao_sky` as the prop cook does,
+  but it changes the cooked bytes of every scene with props and moves the budgets, so it is the owner's call.
+- A portal's keep-out reaches 60 cm either way through the wall, and the keep's walls are 60 cm thick.
+  No vertex entered a keep-out on any of the four hosts, and the gate's reveal was not judged by eye.
+- Ivy was grown over four hosts, each from three roots, and the time to grow and cook the keep's was not measured after the walker was repaired.
+  Before the repair it was 15.2 s, most of it zig-zag.
+- The `ashlar` plugin's building-authoring skill, which does not live in this tree, does not know `Geometry::sdf` or `ashlar_organic::ivy`.
+- The rocks are as they were.
+  The crag's gap above, the scree's prisms, the hoodoo caps and the four-triangle edges stand: this stage did not touch the rock mesher.
+
 Joints, sway and fracture:
 
 - A swing is drawn, not simulated: its angle is a function of wind, time and the pivot's position,
@@ -710,6 +776,7 @@ Names in backticks below that the code does not have are proposals.
 Stage 2 is built, and its `JointSpec` became `Joint` with `JointKind`;
 `CookedJoint` and `AshlarJoint` exist as ADR 0008 describes.
 Stage 3's first pass is built as ADR 0010 describes; the names its second pass uses, such as `ashlar::furnish`, are proposals.
+Stage 4 is built as ADR 0011 describes.
 
 ### Stage 1 — Interactive Viewport Editor ("Ashlar Studio")
 
@@ -838,24 +905,59 @@ What a second pass would hold:
 
 ---
 
-### Stage 4 — Surface-Growing Organics & Sculpted SDF Solids (`ashlar-organic` 2.0)
+### Stage 4 — Surface-Growing Organics & Sculpted SDF Solids
 
-**Goal:** Bridge the boundary between crisp B-rep architecture and organic
-growth or sculpted stonework.
+**Built, 2026-11-18**, and held by tests ([ADR 0011](docs/adr/0011-sculpted-solids-and-surface-grown-ivy.md);
+"Built and tested" and "Draft" above have what each piece does), with the ivy's look still unjudged.
+The acceptance scene is `just preview --scene ivy-keep`: the stone keep with a gargoyle on each of its front and back parapets and ivy grown over it.
+The stage's title said `ashlar-organic` 2.0, which was wrong twice.
+The crate is 0.1.0, and half the stage could not live in it: `ashlar-organic` links no kernel, so sculpted solids are described in `ashlar` and meshed in `ashlar-manifold`.
 
-- **Surface-crawling ivy, roots, moss cushions & barnacles:**
-  - Seeded growth solver over any `TriangleMesh` / `MeshedBuilding` BVH that
-    climbs walls, wraps columns, avoids openings (`portal`s), branches toward
-    high sky visibility, and outputs a cooked `Prop` with woody stems, leaf
-    cards, wind weights, and host-occluded Dual-AO.
-- **Smooth-union SDF / metaball solid meshing:**
-  - Pure-Rust (or `ashlar-manifold` content-side) isosurface mesher with
-    smooth-min/max blending and 3D noise displacement that converts into closed
-    `Manifold` solids so sculpted statues, gargoyles, sea caves, and gnarled
-    roots can participate in CSG booleans and LOD ladders.
-- **Acceptance criteria:**
-  - Watertight manifold output for sculpted solids; ivy/root props conform
-    without z-fighting to arbitrary showcase masonry kits.
+The criteria are met as the roadmap worded them, and what each means in the tests is narrower than the words.
+Sculpted solids are closed two-manifold solids that take part in booleans, as solid and as cutter, in merge groups and in the ladder.
+Ivy conforms to the stone keep, the timber cottage, the villa and the stone bridge:
+no stem vertex within 4 mm of the host, no leaf vertex within 1.9 cm, and nothing in a portal's or a room's keep-out, measured by rays.
+"Without z-fighting" is that gap and not a pixel: no test reads a frame.
+
+What was built:
+
+- `Shape::Sdf` and `ashlar::sdf::Sdf`, meshed by the kernel's level set, coarsened by the ladder, validated by path.
+- `ashlar_organic::ivy`: `IvySpec`, `IvyHost`, `KeepOut`, `grow_ivy`, and `grow_stems` with the node types.
+- `OccluderBvh::closest_hit_normal`, which the walker steers by.
+- The showcase's gargoyle, a carved keep with two of them fused into the parapet, the keep's ivy and a darker evergreen leaf, and the `ivy-keep` scene.
+
+What was cut, and why:
+
+- Roots, moss cushions and barnacles. Ivy alone meets the criteria, moss already ships as strands, and the other two are a generator each with a look to find.
+- A pure-Rust isosurface mesher for solids. The rock mesher's levels can pinch after `meshopt` into edges four triangles share, which the kernel refuses,
+  and unsimplified marching tetrahedra make several times the triangles. The kernel's level set is manifold by construction and already linked where buildings are meshed.
+- Named presets for sea caves, statues and gnarled roots. The vocabulary can author them; only the gargoyle is authored.
+- The rocks. The cheap fix for their four-triangle edges is the kernel, which `ashlar-organic` may not link, and the crag's softness is a triangle budget.
+  The known gaps about the crag and the scree stand as written.
+- A web demo scene and a content-step file for the carved keep, which would move `tools/web-probe/budgets.ron`.
+- A lobed ivy leaf. The ivy wears the broadleaf sprig, recoloured.
+- A kernel-unioned tail block and a mouth round the gargoyle's spout. Both left slivers or a non-manifold edge at a 3 cm lattice.
+
+Where the build departed from the plan, and why:
+
+- A sculpt costs `5.3 * area / edge²` triangles, not the `1.15` the plan assumed, so the gargoyle is meshed at 0.028 m and not 0.018 m.
+- The plan's union bounds, its displacement bounds and its ellipsoid were too tight.
+  Review found the ellipsoid letting a blend of thin sheets go negative a metre past its box, and it was fixed with a test.
+- The level set left zero-area triangles at some edges, which a solid meshed alone refuses, so every sculpt is simplified at zero tolerance.
+- Review found the ivy failing its own criterion: the walker sank stems into the host at every inner corner, in the stone keep and the cottage, the villa and the bridge.
+  It was repaired, and each repair has a test in the crate.
+
+What a second pass would hold:
+
+1. **Look at the ivy.** Render `ivy-keep` again, judge the keep's coverage, the bare band round the gate and the windows, the ragged top, and the shade on the wall behind,
+   and decide whether the wall's darkening by leaf cards (`level_occluders`) needs the one-line change, which moves every scene with props.
+2. **An ivy leaf.** A lobed leaf material graph, so it reads as *Hedera* and not as broadleaf creeper.
+3. **The pinch.** Weld in extraction only within one kernel vertex's fan, or thicken what the field makes too thin, and hold an Euler characteristic on a sculpt.
+4. **The gargoyle.** Wings that fold, a head that is not a dog's, a mouth a wider lattice can keep, and a look at the occlusion patches on the wall behind it.
+5. **Roots, moss cushions and barnacles**, as generators over the same host, and presets for the solids the vocabulary can already author.
+6. **A coarse level for ivy** that keeps a node by how far skipping it would move the chord and not by whether the normal moved, with a test of the chord guard.
+7. **The carved keep in the web demo**, with its budgets, once its triangles are a decision.
+8. **Rock meshing in the content step** through the level set, which is a stage of its own and would close the crag's four-triangle edges.
 
 ---
 

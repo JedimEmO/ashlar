@@ -88,6 +88,18 @@ The second writes the street from the front and a little above, framed by the sc
 Add `--max-storey 0` to start with the upper storeys hidden, and `--focus` and `--zoom` to get close to one roof.
 The stage's captures were taken with `ashlar-preview` and these options; the `just preview` spelling passes them through and was not run for this page.
 
+## The carved keep with its ivy
+
+`ivy-keep` is the stone keep with two gargoyles on its parapet and ivy grown over its front and west faces.
+It meshes the keep, grows the ivy over the meshed result and places the prop at the identity, so opening it grows the ivy every time:
+
+```sh
+just preview --scene ivy-keep
+```
+
+The close views of the gargoyle and the plinth course need `--focus`, which the viewer takes and the reference gallery does not.
+The `just preview` spelling passes the options through and was not run for this page; the scene was run with `ashlar-preview --scene ivy-keep` itself.
+
 ## Doors, sails and banners stand still
 
 The preview draws the meshed building, not the cooked file a game spawns,

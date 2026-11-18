@@ -181,6 +181,69 @@ so a forest's own entities switch at the same distances.
 
 `cargo run --example prop -p ashlar-bevy` builds a small prop in code, cooks it and loads it back.
 
+## Grown over a building
+
+Most props stand on open ground, and one generator makes a prop that depends on a building.
+`ashlar_organic::ivy` grows ivy over the exterior of a meshed building, keeps it out of the doors and windows,
+and cooks it into a prop in the building's own frame.
+[ADR 0011](../adr/0011-sculpted-solids-and-surface-grown-ivy.md) says why it is a generator over a mesh and not a recipe node.
+
+Mesh the building first, then read it into a host and grow:
+
+```rust
+use ashlar_organic::{IvyHost, IvySpec, grow_ivy};
+
+# fn ivy(meshed: &ashlar::MeshedBuilding) -> Result<ashlar::prop::Prop, ashlar::ValidationError> {
+let host = IvyHost::from_meshed(meshed);
+let spec = IvySpec::climbing("env:ivy", 7, vec![[0.3, 0.05, -0.1], [1.2, 0.05, -0.1]]);
+grow_ivy(&spec, &host)
+# }
+```
+
+`IvyHost::from_meshed` takes every exterior piece whose material is not glass, posed into building space,
+and a keep-out box round every portal and every room.
+A portal's box reaches 15 cm past the opening in its plane and 60 cm either way through the wall,
+and a room's is its own box, its bounding box when it has an outline.
+Ivy never enters a keep-out, so it grows round a window and not across it.
+`host.keep_out().len()` is exactly the portals plus the rooms.
+The roots are points in building space.
+Each moves onto the nearest face within 1 m, and a root that has none, or that stands inside a solid, is skipped;
+a spec none of whose roots reaches the host is refused at `roots`, with "no root lies within 1 m of the host and outside it".
+`IvyHost::new(triangles, keep_out)` builds a host from outward-wound triangles that are not a building.
+
+`IvySpec::climbing(id, seed, roots)` gives the defaults, and every field is checked by path:
+`reach` and `max_height` in metres, `max_stem_metres` over every root and branch together,
+`branching` per metre of stem, `leaf_density` and `leaf_size`, the two material keys and `lod_distances`.
+The stem material defaults to `library:tree-bark` and the leaf material to `foliage:broadleaf-sprig`,
+and a game binds both as it binds any prop's materials.
+The same spec and host give the same prop on one machine.
+
+The prop has three levels and no collider.
+Level 0 has every stem and every node, with 3 to 5 sides.
+Level 1 keeps every second node, level 2 the main stems at every fourth node and 3 sides,
+with the leaf cards coarser at each, and the last level casts no shadow.
+A coarse level keeps every node where the surface turns, so a host with many turns keeps more of them.
+Stems stand 6 mm off the surface, in an inner corner off both faces, and a leaf card that would come within 2 cm of the host is dropped.
+Occlusion is ray traced against the host and the stems, so leaves under a sill are darker than leaves in the open.
+
+Place the ivy at the identity in the building it was grown on, since its frame is the building's:
+
+```rust
+let placed = [(ivy, ashlar::Pose::default(), 1.0)];
+```
+
+and hand it to `MeshedBuilding::with_props`, `BakedBuilding::with_props` or `Content::write_building_with_props`, as any prop.
+Grow the ivy before appending props to the meshed building, because props already appended are host,
+and an ivy grown over a building that already wears one climbs over it.
+A building that changes needs its ivy grown again.
+When the cooked building is baked with the ivy appended, the building's occlusion sees the leaf cards as opaque,
+so the wall behind a patch of leaves is darker than the wall alone.
+We have not measured how much.
+
+The walker steps, finds the surface again by ray and turns corners by ray; it is not a model of a plant.
+It climbs and wraps, and it does not hang or trail.
+`showcase::ivy::keep_ivy` is the worked case, and `just preview --scene ivy-keep` draws it on the keep with its two gargoyles.
+
 ## Tables
 
 A prop can carry named tables of numbers in `Prop::tables`, for data a game's

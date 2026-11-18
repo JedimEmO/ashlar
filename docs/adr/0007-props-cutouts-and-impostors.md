@@ -11,6 +11,10 @@ included; `level_range` is the band rule for a game's own entities.
 `Prop`, its colliders, vertex data, cut-out materials and impostors stand as
 decided. The record below is kept as it was written.
 
+Status note, 2026-11-18: "What this does not do: Generators" is out of date.
+`ashlar-organic` grows trees, rocks, deadwood and, since ADR 0011, ivy over a meshed building,
+and every one of them hands back a `Prop`, which is what this record decided a prop would be.
+
 ## Context
 
 ashlar bakes buildings: recipes of parts meshed by a kernel into levels of

@@ -12,6 +12,40 @@ been released yet, so this section is the whole story so far.
 
 ### Changed
 
+- **Sculpted solids and ivy grown over a building** (2026-11-18, ADR 0011). Nothing breaks.
+  No cooked file or cache moves: the cooked file stays version 4 and the content cache's `FORMAT` stays 12.
+  `Shape` is `#[non_exhaustive]`, so a `match` over it already has a wildcard for the new variant.
+- Added:
+  - `ashlar::sdf`: `Sdf`, a signed distance field as recipe data, negative inside and in metres.
+    The primitives are `sphere`, `ellipsoid`, `capsule`, `round_cone` and `round_box`;
+    `smooth_union`, `smooth_intersect` and `minus` join them, `posed` places them, `folded` mirrors them and `displaced` roughens them with value noise.
+    `eval`, `bounds`, `node_count`, `check` and `simplified` are pure Rust.
+    The module also has `mesh_bounds`, `sample_count`, and the limits `MIN_SDF_EDGE`, `MAX_SDF_EDGE`, `MAX_SDF_NODES`, `MAX_SDF_DEPTH`, `MAX_SDF_SAMPLES` and `MIN_SDF_RADIUS`.
+  - `Shape::Sdf { field, edge }` and `Geometry::sdf`, validated by path at `<path>.field` and `<path>.edge`:
+    at most 256 nodes and 32 levels, an `edge` of 4 mm to 0.5 m, and a lattice of at most 8,000,000 samples.
+    A sculpt takes the element's `UvMode`, and `UvMode::Triplanar` is the one to use.
+    `Geometry::bounds` of one is the mesh box, the field's bounds grown by two edges.
+  - The ladder coarsens a sculpt by recipe.
+    The edge grows by the level's segment scale, so level 1 of the default ladder meshes at twice the edge and level 2 at four times.
+    A displacement whose `4 * amplitude` is under the level's feature size is dropped, and so is a union member or cutter whose middle extent is.
+    An element with `lod_size` keeps every member and coarsens only the edge.
+  - `ashlar-manifold` meshes `Shape::Sdf` with the kernel's level set, `Manifold::from_sdf_seq`, sequentially so the same field gives the same triangles.
+    The result is a closed two-manifold solid that can be cut, used as a cutter, joined into a merge group and coarsened by the ladder.
+    A sculpt comes out at about `5.3 * area / edge²` triangles, measured: a 1.15 m² gargoyle is 18,740 at 0.018 m and 6,514 at 0.030 m.
+  - `ashlar::OccluderBvh::closest_hit_normal`: the nearest hit and the wound normal of the face, over the traversal `closest_hit` already runs.
+  - `ashlar_organic::ivy`: `grow_ivy(&IvySpec, &IvyHost)` grows seeded ivy over a meshed building and cooks a `Prop` in the building's frame,
+    with woody stems, leaf cards, wind weights, `ashlar:ao_sky` ray traced against the host, three levels and no collider.
+    `IvyHost::from_meshed` reads a `MeshedBuilding`, with a keep-out box round every portal and room, and `IvyHost::new` takes raw triangles.
+    `IvySpec::climbing` gives the defaults, and `grow_stems` with `IvyStems`, `IvyStem`, `IvyNode` and `GrowthStats` shows where stems went and why they stopped.
+    Stems stand 6 mm off every face they pass, both faces of an inner corner included, and a step into a slot too narrow for a stem is refused.
+  - The showcase's `carving` module (`gargoyle_field`, `gargoyle`, `GARGOYLE_EDGE`), `keep::carved` (two gargoyles fused into the parapet through the roof's merge group),
+    `keep::ivy_roots`, the `ivy` module (`keep_ivy_spec`, `keep_ivy`, `front_roots`) and the material `showcase:ivy-leaves`.
+    `keep::building` is unchanged bit for bit.
+  - The preview's `ivy-keep` scene: `just preview --scene ivy-keep`.
+  - The tests: `crates/ashlar/tests/{sdf,occluder_hits}.rs`, `crates/ashlar-manifold/tests/sdf.rs`, `crates/ashlar-organic/tests/ivy.rs`
+    and `examples/showcase/tests/{carving,ivy}.rs`.
+    The last grows ivy over the stone keep, the timber cottage, the villa and the stone bridge and holds every stem and leaf clear of the host and out of every keep-out.
+  - [ADR 0011](docs/adr/0011-sculpted-solids-and-surface-grown-ivy.md), a section in the recipes guide, one in the props guide, and the skill's notes on `Geometry::sdf`.
 - **Parametric buildings: polygon plans, skeleton roofs, a facade grammar and a room solver** (2026-11-18,
   ADR 0010). Breaking changes first, each with what replaces it.
   - The cooked file is version 4 and version 3 is refused, so every cooked file is cooked

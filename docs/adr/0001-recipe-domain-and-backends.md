@@ -56,6 +56,11 @@ keeps the provenance of the faces it mirrors. `Shape` is `#[non_exhaustive]`,
 and a backend rejects by path what it does not implement, so the vocabulary can
 grow without breaking one.
 
+Status note, 2026-11-18: `Shape` has a node for a sculpted solid, `Shape::Sdf`, a signed distance field
+that the kernel meshes with its own level set.
+It follows the rule above: the domain describes it and validates it by path, and `ashlar-manifold` implements it.
+ADR 0011 has the decision.
+
 ## Material and physical detail
 
 The domain also describes opaque PBR material libraries independently of

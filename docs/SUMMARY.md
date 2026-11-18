@@ -33,6 +33,7 @@
   - [0008 Joints, sway and fracture](adr/0008-joints-sway-and-fracture.md)
   - [0009 A streamed slice and its walker](adr/0009-a-streamed-slice-and-its-walker.md)
   - [0010 Parametric buildings](adr/0010-parametric-buildings-are-generators-over-the-recipe.md)
+  - [0011 Sculpted solids and ivy](adr/0011-sculpted-solids-and-surface-grown-ivy.md)
 
 ---
 

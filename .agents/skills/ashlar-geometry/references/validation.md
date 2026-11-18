@@ -66,6 +66,20 @@ surfaces before the assembly exists. Checks stop at the first failure.
 | `lot.storeys`, `lot.storeys[<s>]`, `lot.storeys[<s>].rooms[<id>]` | not 1 to 4 storeys, not exactly one entrance on the ground storey, a storey with no rooms or more than 32, a bad room id or weight | Room ids are letters, digits, `-` and `_`. |
 | `lot.storey_height`, `lot.street_edge`, `lot.core` | outside 2.9 to 4.0 m; an edge that does not exist or whose wall cannot take the street door; no place for the stair core | A longer street edge, or a bigger lot. |
 
+## Sculpted solid paths
+
+| Path | Reason | Cause and fix |
+| --- | --- | --- |
+| `<geometry>.field`, then the node's own path (`.members[<i>]`, `.cutters[<i>]`, `.solid`, `.field`) | `sdf field has <n> nodes, over the 256 one field may hold` / `nests deeper than 32 levels` | Split the sculpt into elements, or share a sub-field. |
+| `<node>.radius`, `.radii`, `.radius_a`, `.radius_b`, `.half_extents`, `.rounding` | `sdf radius, half extent or rounding must be finite, at least 0.002 m and at most 100 m` / `rounding must be at most the smallest half extent` | A radius given in millimetres, or a rounding over the box's smallest half extent. |
+| `<node>` (a round cone) | `round cone ends must differ in radius by less than their distance apart` | One end's sphere holds the other; move the ends apart or make it a capsule. |
+| `<node>.blend` | `sdf blend must be finite and in 0 to 2 m` | |
+| `<node>.members`, `<node>.cutters` | `sdf union requires two members` / `sdf intersection requires two members` / `sdf subtraction requires a cutter` | |
+| `<node>.wavelength`, `.amplitude`, `.octaves` | at least 0.01 m; positive, at most 0.5 m and at most a quarter of the wavelength; 1 to 6 | The quarter rule bounds how far the surface moves, not the field's slope. |
+| `<node>` | `sdf field has no inside: its bounds hold no point where it is negative` | A member or cutter that is empty is an error wherever it sits. |
+| `<geometry>.edge` | `sdf edge must be finite and in 0.004 to 0.5 m` / `sdf lattice of <n> points at <edge> m is over the 8000000 the mesher samples` | Raise the edge or shrink the field. |
+| `<geometry>` from the mesher | `sdf field has no inside within its bounds` | A field empty everywhere, such as a sphere less a larger sphere, passes validation and is refused here. |
+
 ## Joint and fracture paths
 
 `<joint>` and `<element>` are ids, as everywhere. A joint's own checks run

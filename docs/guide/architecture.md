@@ -8,13 +8,13 @@ The *game* half loads those files and draws them, and never links the content ha
 
 | Crate | What it is | Half |
 | --- | --- | --- |
-| `ashlar` | The domain: parts, curves, sweeps, lofts, deformers, instances, sockets, slots, rooms, polygon footprints, skeleton roofs, facade grammars, a lot solver, terrain fitting, levels of detail, `WorldManifest`, and the `.ashlar` file | both |
+| `ashlar` | The domain: parts, curves, sweeps, lofts, deformers, signed distance fields, instances, sockets, slots, rooms, polygon footprints, skeleton roofs, facade grammars, a lot solver, terrain fitting, levels of detail, `WorldManifest`, and the `.ashlar` file | both |
 | `ashlar-surface` | The material vocabulary both halves share: `MaterialDefinition`, `Surface`, `Binding`, multi-lobe PBR, terrain splat, water and weathering profiles | both |
 | `ashlar-strands` | Strand sets: placing, meshing and reading baked grass, fur and moss | game |
 | `ashlar-bevy` | The Bevy adapter: `AshlarPlugin`, unified 32-byte PBR surface shader, atmosphere, weather and world streaming for the game; tool features for authoring | game |
-| `ashlar-manifold` | The mesher and `CachedMesher`, over the native Manifold kernel | content |
+| `ashlar-manifold` | The mesher and `CachedMesher`, over the native Manifold kernel, with its level set for sculpted solids | content |
 | `ashlar-material` | Material graphs, the default library of 53 surfaces, the bake and the KTX2 export | content |
-| `ashlar-organic` | Deterministic rocks, cliffs, boulders, broadleaf trees, conifers and shrubs | content |
+| `ashlar-organic` | Deterministic rocks, cliffs, boulders, broadleaf trees, conifers, shrubs, deadwood, and ivy grown over a meshed building | content |
 | `ashlar-terrain` | Heightfield terrain chunks with pad grading, rivers, roads, cliff skirts and splat weights | content |
 | `ashlar-world` | Multi-chunk world authoring, cross-chunk stitching, biome scatter and `WorldManifest` generation | content |
 | `ashlar-content` | The content step as a library: bake a game's buildings, props, materials and multi-chunk worlds to files | content |

@@ -227,6 +227,31 @@ The rest of the stage's tests need no kernel except where they say so.
 and `examples/showcase/tests/villa_plan.rs` meshes the villa's plan with no pair filtered out.
 `examples/showcase/tests/parametric.rs` holds the street scene, and `corporate_grammar.rs` holds the tower's recipe bit for bit against the hand-written ring.
 
+## Sculpted solids and ivy
+
+A sculpt is tested in the domain, in the kernel and in the showcase, and ivy in its crate and over the showcase's buildings.
+`crates/ashlar/tests/sdf.rs` needs no kernel: it checks the sign and the zero set of every primitive,
+that a smooth union is never above the hard union, that the field's bounds hold at sampled points inside, and metres outside for thin ellipsoids under a wide blend and a displacement,
+the validation paths, the RON round trip and the ladder.
+`crates/ashlar-manifold/tests/sdf.rs` meshes sculpts and holds them closed by welding positions at 1e-5 m and requiring every directed edge once and its reverse once,
+then a cut, a cutter, a merge group, the ladder and determinism;
+`a_sculpt_meshed_alone_meshes_at_every_edge` meshes the showcase beast at every 2 mm from 0.024 to 0.072 m.
+`examples/showcase/tests/carving.rs` holds the gargoyle closed and bored, fused into the parapet and baked down the ladder.
+
+`crates/ashlar-organic/tests/ivy.rs` grows ivy over hand-built hosts: a wall with a window, an overhang, a column, a corner box, a wall with a ledged plinth and a string course, and a slot.
+`examples/showcase/tests/ivy.rs` grows it over the stone keep, the timber cottage, the villa and the stone bridge, with one test each so they can run apart.
+Every stem and leaf vertex of every level is checked against the host by lattice rays, and "inside" is a vote of back faces among axis rays.
+
+```sh
+cargo test -p ashlar --test sdf
+cargo test -p ashlar-manifold --test sdf
+cargo test -p ashlar-organic --test ivy
+cargo test -p ashlar-showcase --test carving --test ivy
+```
+
+The showcase tests mesh a building with the kernel, so they are heavy; run them with `--test-threads=4` or fewer.
+These commands were run for the stage, with every test passing, and are not part of a gate beyond `cargo test --workspace`.
+
 ## The browser smoke test
 
 `tools/web-probe/smoke.mjs` opens the built demo in headless Chrome on SwiftShader, Chrome's CPU renderer,

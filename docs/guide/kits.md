@@ -144,6 +144,22 @@ because the solver does not cut holed lots yet.
 `examples/showcase/tests/parametric.rs` holds that the street fights nothing, that every room can be walked to, that every level is closed and that it stays inside a triangle budget.
 [ADR 0010](../adr/0010-parametric-buildings-are-generators-over-the-recipe.md) says how the generator works, and what it leaves rough.
 
+## The carved keep and its ivy
+
+`keep::carved()` is the stone keep with a gargoyle on the left corner leg of its front and back parapets.
+The recipe is the plain keep's with one part and two instances added, in the roof's merge group, so each beast is fused into the breastwork.
+`carving.rs` holds the gargoyle: a field of blended ellipsoids, cones and capsules with a displacement for the mason's tooling,
+smooth-unioned with a rounded block that runs into the wall and bored by a 22 mm spout.
+It is meshed at 0.028 m, 7,366 triangles alone, and the carved keep draws 50,991 at level 0 against the plain keep's 39,300 or so.
+It is whole at level 1 and gone at level 2.
+
+`ivy.rs` grows ivy over the meshed keep from three roots, two on the front face left of the gate and one on the west face,
+under a 6.6 m ceiling that stops it below the corbels.
+`examples/showcase/tests/ivy.rs` grows ivy over the keep, the timber cottage, the villa and the stone bridge,
+and holds every stem and leaf clear of the stone and out of every opening.
+The gargoyle's wings read as large fins and its head as a dog's more than a demon's, and its look has not been judged since the ivy was repaired.
+[ADR 0011](../adr/0011-sculpted-solids-and-surface-grown-ivy.md) says how both are built.
+
 ## The materials
 
 Every surface in the showcase comes from `ashlar-material`'s default library of fifty-three surfaces,

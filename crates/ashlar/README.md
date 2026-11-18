@@ -158,6 +158,52 @@ run time.
 [ADR 0008](https://github.com/JedimEmO/ashlar/blob/main/docs/adr/0008-joints-sway-and-fracture.md)
 has the design.
 
+## Sculpted solids
+
+Masonry is boxes, extrusions and cuts; a gargoyle is not.
+`Geometry::sdf(field, edge)` describes a solid as a signed distance field,
+negative inside and positive outside, in metres and in the geometry's own frame.
+`ashlar::sdf::Sdf` is the field: spheres, ellipsoids, capsules, round cones and rounded boxes,
+joined by smooth union, subtraction and intersection,
+placed by a rigid pose, mirrored by a fold and roughened by value noise.
+
+```rust
+use ashlar::{Axis, Geometry, Sdf};
+
+let horned = Sdf::smooth_union(
+    [
+        Sdf::sphere([0.0, 0.0, 0.0], 0.1),
+        Sdf::round_cone([0.05, 0.07, 0.0], [0.1, 0.18, -0.04], 0.025, 0.012).folded(Axis::X, 0.0),
+    ],
+    0.03,
+)
+.displaced(0.004, 0.04, 3, 7);
+let head = Geometry::sdf(horned, 0.01);
+```
+
+The field is plain data with a pure-Rust `Sdf::eval`, so it validates by path with no kernel,
+and `ashlar-manifold` meshes its zero set with the kernel's own level set.
+`edge` is the lattice spacing, 4 mm to 0.5 m, which bounds the longest triangle edge;
+the mean edge is well under it, and a surface of area `A` comes out at about `5.3 * A / edge²` triangles,
+and validation refuses a field whose sampling lattice would pass eight million points.
+A sculpt is a closed solid like any other primitive:
+it can be cut, used as a cutter, joined, merged, arrayed, mirrored and deformed.
+The ladder coarsens it by recipe, as it does everything else:
+the edge grows as the segment counts shrink,
+noise finer than a quarter of the feature size goes,
+and union members and cutters under the feature size are dropped.
+
+Most fields are bounds rather than exact distances:
+an ellipsoid and a smooth blend answer under the true distance, and a displacement moves the value by up to its amplitude either way.
+Only the bounds and the mesher's vertex tolerance lean on that number.
+A sculpt has no UVs of its own, so it takes its element's `UvMode`;
+`UvMode::Triplanar` is the one to reach for.
+
+`OccluderBvh::closest_hit_normal` answers the nearest hit with the face it hit,
+which is what a generator that grows over a building steers by.
+
+## Ground
+
 The crate also owns `fit_ground`, a pure solver that levels a building on a
 caller-supplied triangulated height patch and returns convex foundation and
 ramp solids. It samples no world and creates no engine handles.

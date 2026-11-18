@@ -967,6 +967,90 @@ It tests every triangle, so it is for picking, not for per-frame queries on a la
 `ashlar_manifold::CachedMesher` keeps every geometry it has meshed, keyed by `Geometry::content_hash`,
 so meshing an unchanged geometry again is a lookup.
 
+### Sculpted solids
+
+Masonry is boxes, extrusions and cuts; a gargoyle is not.
+`Geometry::sdf(field, edge)` describes a solid as a signed distance field, and the kernel meshes its zero set into a closed solid.
+After that it is a primitive like the others: it can be cut, used as a cutter, unioned into a merge group, arrayed and mirrored.
+[ADR 0011](../adr/0011-sculpted-solids-and-surface-grown-ivy.md) has the reasoning.
+
+`ashlar::sdf::Sdf` is the field, and a field is a tree.
+The primitives are `sphere`, `ellipsoid`, `capsule`, `round_cone` and `round_box`.
+`smooth_union`, `smooth_intersect` and `minus` join them over a `blend` width in metres, where `0.0` is the hard join.
+`posed` places a field by a rigid `Pose`, `folded(axis, offset)` mirrors it across a plane, and `displaced(amplitude, wavelength, octaves, seed)` roughens it with value noise.
+The value is negative inside, positive outside, in metres and in the geometry's own frame.
+
+```rust
+use ashlar::{Axis, Geometry, Sdf};
+// A horned head: a ball, and one horn folded across X into a pair.
+let head = Sdf::smooth_union(
+    [
+        Sdf::sphere([0.0, 0.0, 0.0], 0.1),
+        Sdf::round_cone([0.05, 0.07, 0.0], [0.1, 0.18, -0.04], 0.025, 0.012)
+            .folded(Axis::X, 0.0),
+    ],
+    0.03,
+);
+assert!(head.eval([0.0, 0.0, 0.0].into()) < 0.0);
+Geometry::sdf(head, 0.01).check()?;
+# Ok::<(), ashlar::ValidationError>(())
+```
+
+Notice that the horn is authored on the positive side of X only.
+A fold evaluates the field at the point reflected onto the positive side, so what it draws is that half and its mirror image.
+`showcase::carving::gargoyle_field` is the worked field, and `showcase::carving::gargoyle` wraps it in an element,
+bored by a cylinder and mapped with `UvMode::Triplanar`.
+
+#### Choosing an edge
+
+`edge` is the spacing of the kernel's sampling lattice, from 4 mm to 0.5 m.
+It bounds the longest triangle edge, and the mean edge is well under it,
+so the triangle count of a sculpt with a surface of area `A` is about `5.3 * A / edge²`.
+That factor was measured on a 1.15 m² gargoyle: 18,740 triangles at 0.018 m, 10,714 at 0.024 m and 6,514 at 0.030 m.
+Start from the budget and solve for the edge: `edge = sqrt(5.3 * A / triangles)`.
+Validation refuses an `edge` whose lattice over the field's box would pass eight million samples, at `<path>.edge`.
+
+The kernel samples a box a little larger than the field's own, its bounds grown by two edges.
+`Geometry::bounds` of a sculpt answers that box, so the thin rule judges a sculpt four edges larger than the field.
+
+#### What validation refuses
+
+A field is checked by path before any kernel runs, under `<path>.field` and then at the node.
+A radius, half extent or rounding outside 2 mm to 100 m, a blend over 2 m, a union or intersection of fewer than two members,
+a subtraction with no cutter, a round cone whose ends differ in radius by more than their distance apart,
+a displacement whose `amplitude` is over a quarter of its `wavelength` or whose `octaves` are outside 1 to 6,
+more than 256 nodes, more than 32 levels, and any node whose bounds hold no point where it is negative.
+A field that is empty everywhere but whose bounds look fine, a sphere less a larger sphere, passes validation,
+and the mesher refuses it at the geometry's path with "no inside".
+
+A sculpt is a primitive, so a `minus` inside the field is part of the field and is not a cutter.
+Cutters are the ones in a `Shape::Difference` around the sculpt, and they are numbered as before.
+
+#### What the ladder does
+
+A sculpt coarsens by recipe, like every other shape.
+At each level the edge grows by the level's segment scale, so the default ladder meshes level 1 at twice the edge and level 2 at four times,
+a quarter and a sixteenth of the triangles.
+A displacement whose `4 * amplitude` is under the level's feature size is dropped,
+and so is any union member or cutter whose middle extent is under it.
+A sculpt made of small members, such as a head, a horn and a paw, loses them all at the first level with a feature size over its parts.
+Give the element `Element::lod_size(metres)`: it then keeps every member and coarsens only the edge, until the level's feature size passes that size.
+The gargoyle takes `lod_size(0.6)`, so it is whole at level 1 and gone at level 2.
+
+#### What a sculpt approximates
+
+- A field is a bound on the distance and not the distance.
+  Ellipsoids, blends and displacements answer under the true distance, and a displaced field is not a distance bound at all.
+  The mesher needs only the zero set, so only the field's bounds and the lattice's vertex tolerance depend on the number.
+- A sculpt has no UVs of its own.
+  It takes its element's `UvMode`, and `Triplanar` is the one to use.
+  A texture with a direction shows a seam where the dominant axis changes, which `library:dressed-stone` hides because it has no joints.
+- Shading normals are the extracted mesh's and not the field's gradient.
+- The same field gives the same triangles on one machine, and across machines it is not promised.
+- At some edges the level set keeps two vertices at one position where two thin sheets of a field touch.
+  Every edge of the mesh is still used once each way, but a shading normal at that point averages two fans.
+  It was seen on the gargoyle at 0.024, 0.030 and 0.072 m, where its wings meet its body, and not at 0.018 m.
+
 ## PBR materials and exposed cuts
 
 `MaterialLibrary` is a serializable map from opaque material keys to
