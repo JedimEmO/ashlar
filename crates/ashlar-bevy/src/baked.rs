@@ -1,7 +1,7 @@
 //! Cooked content as Bevy assets: the path a game ships.
 //!
 //! A content step cooks buildings and props to `.ashlar` files
-//! (`ashlar::CookedBuilding`, version 2) and materials to KTX2 maps beside a
+//! (`ashlar::CookedBuilding`, version 3) and materials to KTX2 maps beside a
 //! file-backed material library. [`AshlarPlugin`] teaches an app to load both
 //! through its [`AssetServer`] and to spawn what they describe:
 //!
@@ -102,6 +102,16 @@
 //! CPU visibility-range culling while Desktop and WebGPU keep the dithered
 //! crossfade.
 //!
+//! # Joints and breakables
+//!
+//! A jointed element's pieces are not children of the root. Each joint of
+//! each placement gets an entity of its own under the root, carrying
+//! [`AshlarJoint`](crate::joints::AshlarJoint), and the joint's pieces at
+//! every level are that entity's children; see [`joints`](crate::joints). A
+//! fracturable element is spawned whole, and its shards are resolved beside it
+//! for an [`AshlarBreak`](crate::fracture::AshlarBreak) to swap in; see
+//! [`fracture`](crate::fracture).
+//!
 //! # Sharing
 //!
 //! Every cooked mesh is uploaded once as a render-world-only sub-asset of its
@@ -111,7 +121,10 @@
 //! copy clones handles and reads nothing. [`AshlarCache`] is that cache; a
 //! change to either asset, or an asset nothing holds any more, purges its
 //! entries.
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::Arc,
+};
 
 use anyhow::{Context, Result};
 use ashlar::{CookedBuilding, CookedLevel, MaterialLibrary, prop::ImpostorRef};
@@ -136,7 +149,7 @@ pub const BUILDING_EXTENSION: &str = "ashlar";
 /// because a plain `.ron` belongs to whatever else a game reads as RON.
 pub const LIBRARY_EXTENSION: &str = "materials.ron";
 
-/// A cooked building or prop, as loaded from a version 2 `.ashlar` file.
+/// A cooked building or prop, as loaded from a version 3 `.ashlar` file.
 ///
 /// Its meshes have already been turned into render-world-only [`Mesh`]
 /// sub-assets (`building.ashlar#mesh3`) on the IO pool, so nothing but the
@@ -159,7 +172,7 @@ impl BakedBuildingAsset {
     ///
     /// # Errors
     ///
-    /// Returns an error if `bytes` is not a valid version 2 cooked `.ashlar`
+    /// Returns an error if `bytes` is not a valid version 3 cooked `.ashlar`
     /// container or if a mesh attribute cannot be uploaded.
     pub fn from_cooked_bytes(
         bytes: &[u8],
@@ -230,7 +243,7 @@ impl BakedBuildingAsset {
 #[derive(Asset, TypePath, Clone, Debug)]
 pub struct MaterialLibraryAsset(pub MaterialLibrary);
 
-/// Loads [`BakedBuildingAsset`]s from version 2 cooked `.ashlar` files.
+/// Loads [`BakedBuildingAsset`]s from version 3 cooked `.ashlar` files.
 ///
 /// Every mesh is decoded on the IO pool into a labelled sub-asset that only the
 /// render world keeps.
@@ -657,6 +670,9 @@ impl Plugin for AshlarPlugin {
                 stand_in_layer: self.stand_in_shadows,
             })
             .add_message::<AshlarBuildingSpawned>()
+            .add_message::<crate::joints::AshlarJointChanged>()
+            .add_message::<crate::fracture::AshlarBreak>()
+            .add_message::<crate::fracture::AshlarBroken>()
             .add_systems(
                 Update,
                 (
@@ -665,6 +681,19 @@ impl Plugin for AshlarPlugin {
                     crate::levels::hold_levels,
                 )
                     .chain(),
+            )
+            .add_systems(
+                Update,
+                crate::fracture::break_elements.after(spawn_buildings),
+            )
+            // Before propagation, so a joint moved this frame is drawn where
+            // it stands, and so the portal culler, which runs after it, sees
+            // this frame's shut portals.
+            .add_systems(
+                PostUpdate,
+                (crate::joints::drive_joints, crate::joints::shut_portals)
+                    .chain()
+                    .before(bevy::transform::TransformSystems::Propagate),
             )
             .add_systems(
                 Update,
@@ -871,6 +900,22 @@ impl AshlarCache {
     pub fn templates(&self) -> usize {
         self.templates.len()
     }
+
+    /// The resolved shards of breakable element `element`
+    /// (`"<instance>/<element>"`) of a building spawned from this pair of
+    /// assets.
+    pub(crate) fn shards(
+        &self,
+        building: AssetId<BakedBuildingAsset>,
+        materials: AssetId<MaterialLibraryAsset>,
+        element: &str,
+    ) -> Option<&[crate::fracture::ShardSpawn]> {
+        self.templates
+            .get(&(building, materials))?
+            .breakables
+            .get(element)
+            .map(Vec::as_slice)
+    }
 }
 
 /// The [`VisibilityRange`] of level `index`, or `None` for an asset with one
@@ -912,6 +957,12 @@ pub(crate) fn band(
 
 /// Everything one piece spawns, resolved before anything is spawned, so a
 /// failure leaves the entity untouched.
+///
+/// The last field is the index of the joint in [`Spawn::joints`] a jointed
+/// piece moves with. Such a piece is spawned under its joint's entity with an
+/// identity transform, and the transform here, where it stands at the joint's
+/// initial position, serves only to hand levels over and to tell two pieces
+/// apart.
 type PieceSpawn = (
     Handle<Mesh>,
     crate::MaterialHandle,
@@ -920,6 +971,13 @@ type PieceSpawn = (
     Option<VisibilityRange>,
     Option<Aabb>,
     bool,
+    Option<usize>,
+);
+
+/// One joint entity, resolved when the building first spawns.
+type JointSpawn = (
+    crate::joints::AshlarJoint,
+    crate::joints::AshlarJointColliders,
 );
 
 /// One shadow-only copy of a stand-in's piece: see [`AshlarShadowCaster`].
@@ -940,7 +998,7 @@ type ImpostorSpawn = (
 );
 
 #[derive(Clone)]
-struct Spawn {
+pub(crate) struct Spawn {
     pieces: Vec<PieceSpawn>,
     shadow_casters: Vec<ShadowSpawn>,
     impostors: Vec<ImpostorSpawn>,
@@ -951,11 +1009,19 @@ struct Spawn {
         AshlarGltfMount,
     )>,
     spaces: AshlarSpaces,
+    /// One per cooked joint, in the file's order.
+    joints: Vec<JointSpawn>,
+    /// The shards of every breakable element, by `"<instance>/<element>"`.
+    breakables: crate::fracture::Breakables,
 }
 
 #[expect(
     clippy::too_many_arguments,
     reason = "a Bevy system's parameters are its dependencies"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one spawn of a resolved template: joints, pieces, impostors, mounts and the root's components"
 )]
 pub(crate) fn spawn_buildings(
     mut commands: Commands,
@@ -1019,11 +1085,42 @@ pub(crate) fn spawn_buildings(
         match resolved {
             Ok(spawn) => {
                 let spawn = Spawn::clone(&spawn);
+                let mut joints = BTreeMap::new();
+                let mut nodes = Vec::with_capacity(spawn.joints.len());
+                let shut = crate::joints::shut_by(
+                    spawn.spaces.portals.len(),
+                    spawn.joints.iter().map(|(joint, _)| joint),
+                );
+                let swings: Vec<bool> = spawn
+                    .joints
+                    .iter()
+                    .map(|(joint, _)| matches!(joint.kind, ashlar::JointKind::Swing { .. }))
+                    .collect();
                 commands.entity(entity).with_children(|parent| {
-                    for (mesh, material, transform, piece, range, aabb, cast_shadows) in
+                    for (joint, colliders) in spawn.joints {
+                        let at = joint.transform_at(joint.position);
+                        let was = crate::joints::WasShut(joint.is_shut());
+                        let id = joint.id.clone();
+                        let node = parent.spawn((joint, colliders, at, was)).id();
+                        joints.insert(id, node);
+                        nodes.push(node);
+                    }
+                    for (mesh, material, transform, piece, range, aabb, cast_shadows, joint) in
                         spawn.pieces
                     {
-                        let mut child = parent.spawn((Mesh3d(mesh), transform, piece));
+                        let node = joint.and_then(|at| Some((*nodes.get(at)?, swings[at])));
+                        let mut child = match node {
+                            Some((node, _)) => parent.commands_mut().spawn((
+                                Mesh3d(mesh),
+                                Transform::IDENTITY,
+                                piece,
+                                ChildOf(node),
+                            )),
+                            None => parent.spawn((Mesh3d(mesh), transform, piece)),
+                        };
+                        if node.is_some_and(|(_, swings)| swings) {
+                            child.insert(crate::anti_tiling::AshlarSway);
+                        }
                         material.insert(&mut child);
                         if let Some(aabb) = aabb {
                             child.insert(aabb);
@@ -1058,9 +1155,18 @@ pub(crate) fn spawn_buildings(
                         ));
                     }
                 });
-                commands
-                    .entity(entity)
-                    .insert((spawn.spaces, spawn.colliders, AshlarSpawned));
+                let breakables = crate::fracture::AshlarBreakables {
+                    intact: spawn.breakables.keys().cloned().collect(),
+                    broken: std::collections::BTreeSet::new(),
+                };
+                commands.entity(entity).insert((
+                    spawn.spaces,
+                    spawn.colliders,
+                    crate::joints::AshlarJoints::new(joints),
+                    shut,
+                    breakables,
+                    AshlarSpawned,
+                ));
                 spawned.write(AshlarBuildingSpawned { entity });
             }
             Err(error) => {
@@ -1499,7 +1605,17 @@ fn resolve(
                 .get(at)
                 .with_context(|| format!("{label} names mesh {at}"))?
                 .clone();
-            let aabb = asset.bounds.get(at).copied();
+            let swings = piece.joint.is_some_and(|joint| {
+                matches!(
+                    cooked.joints.get(joint).map(|joint| joint.kind),
+                    Some(ashlar::JointKind::Swing { .. })
+                )
+            });
+            let aabb = asset
+                .bounds
+                .get(at)
+                .copied()
+                .map(|aabb| if swings { swaying(aabb) } else { aabb });
             let material = cache.material(
                 library_id,
                 library,
@@ -1567,6 +1683,7 @@ fn resolve(
                 range.clone(),
                 aabb,
                 piece_shadows,
+                piece.joint,
             ));
         }
         hand_over(
@@ -1659,6 +1776,10 @@ fn resolve(
             pieces[at].6 = true;
         }
     }
+    let joints = (0..cooked.joints.len())
+        .map(|at| joint_spawn(cooked, at))
+        .collect();
+    let breakables = breakables(asset, (library_id, library), cache, cx)?;
     Ok(Spawn {
         pieces,
         shadow_casters,
@@ -1666,7 +1787,178 @@ fn resolve(
         colliders,
         mounts,
         spaces,
+        joints,
+        breakables,
     })
+}
+
+/// A swaying piece's box, grown by 0.7 of its largest extent across X and Z,
+/// so the frustum culler keeps it while the shader swings it out of the box
+/// its mesh was measured in.
+fn swaying(aabb: Aabb) -> Aabb {
+    let grow = 0.7 * 2.0 * aabb.half_extents.max_element();
+    Aabb {
+        center: aabb.center,
+        half_extents: aabb.half_extents + bevy::math::Vec3A::new(grow, 0.0, grow),
+    }
+}
+
+/// Cooked joint `at` as the entity that moves it, standing at its initial
+/// position.
+fn joint_spawn(cooked: &CookedBuilding, at: usize) -> JointSpawn {
+    use crate::joints::{AshlarJoint, AshlarJointColliders, HINGE_SPEED, SLIDER_SPEED, single};
+    let joint = &cooked.joints[at];
+    let instance = cooked.instances.get(joint.instance as usize);
+    let rest = cooked.joint_pose(at, 0.0);
+    let speed = match joint.kind {
+        ashlar::JointKind::Hinge { .. } => HINGE_SPEED,
+        ashlar::JointKind::Slider { .. } => SLIDER_SPEED,
+        ashlar::JointKind::Rotor { speed, .. } => single(speed),
+        _ => 0.0,
+    };
+    let initial = single(joint.initial);
+    let colliders = cooked
+        .joint_colliders(at)
+        .into_iter()
+        .map(|collider| AshlarCollider {
+            instance: collider.instance,
+            element: collider.element,
+            vertices: collider
+                .solid
+                .vertices
+                .iter()
+                .map(|v| v.as_vec3())
+                .collect(),
+        })
+        .collect();
+    (
+        AshlarJoint {
+            id: format!(
+                "{}/{}",
+                instance.map_or("", |instance| instance.id.as_str()),
+                joint.id
+            ),
+            kind: joint.kind,
+            rest: Transform {
+                translation: rest.translation.as_vec3(),
+                rotation: rest.rotation.as_quat(),
+                ..default()
+            },
+            position: initial,
+            target: initial,
+            speed,
+            driven: true,
+            closes: joint.closes.iter().map(|&portal| portal as usize).collect(),
+        },
+        AshlarJointColliders(colliders),
+    )
+}
+
+/// The shards of every fracturable element of every placement, their meshes
+/// and materials resolved, by `"<instance>/<element>"`.
+fn breakables(
+    asset: &BakedBuildingAsset,
+    (library_id, library): (AssetId<MaterialLibraryAsset>, &MaterialLibrary),
+    cache: &mut AshlarCache,
+    cx: &mut crate::UploadContext<'_>,
+) -> Result<crate::fracture::Breakables> {
+    use crate::fracture::{AshlarShard, ShardSpawn};
+    let cooked = &asset.cooked;
+    let mut breakables = crate::fracture::Breakables::new();
+    for fracture in &cooked.fractures {
+        // The element's zone, from the level that draws it whole.
+        let zone = cooked
+            .levels
+            .first()
+            .and_then(|level| level.parts.get(&fracture.part))
+            .and_then(|elements| elements.iter().find(|e| e.id == fracture.element))
+            .map(|element| element.zone.clone())
+            .unwrap_or_default();
+        // Every placement shares the element's shards and their hulls.
+        let shards: Vec<(Vec3, Arc<[Vec3]>)> = fracture
+            .shards
+            .iter()
+            .map(|shard| {
+                let centroid = ashlar::glam::DVec3::from_array(shard.centroid);
+                let hull = cooked
+                    .hulls
+                    .get(shard.hull as usize)
+                    .into_iter()
+                    .flatten()
+                    .map(|point| (*point - centroid).as_vec3())
+                    .collect();
+                (centroid.as_vec3(), hull)
+            })
+            .collect();
+        for instance in cooked
+            .instances
+            .iter()
+            .filter(|instance| instance.part == fracture.part)
+        {
+            let element = format!("{}/{}", instance.id, fracture.element);
+            let rotation = instance.pose.rotation.as_quat();
+            let mut spawns = Vec::with_capacity(fracture.shards.len());
+            for (index, (shard, (centroid, hull))) in
+                fracture.shards.iter().zip(&shards).enumerate()
+            {
+                let label = format!("{element}#{index}");
+                let mut batches = Vec::with_capacity(shard.batches.len());
+                for batch in &shard.batches {
+                    let binding = cooked
+                        .binding_of(instance, &batch.material_slot)
+                        .with_context(|| {
+                            format!("{label}: slot {} has no binding", batch.material_slot)
+                        })?;
+                    let definition = crate::definition(library, binding)
+                        .with_context(|| format!("material {binding}"))?;
+                    crate::files_only(&definition, binding, &label)?;
+                    let at = batch.mesh as usize;
+                    let mesh = asset
+                        .meshes
+                        .get(at)
+                        .with_context(|| format!("{label} names mesh {at}"))?
+                        .clone();
+                    let material = cache.material(
+                        library_id,
+                        library,
+                        binding,
+                        &definition,
+                        cx.server,
+                        cx.materials,
+                        cx.anti_tiled.as_deref_mut(),
+                    )?;
+                    batches.push((
+                        mesh,
+                        material,
+                        AshlarPiece {
+                            level: 0,
+                            label: label.clone(),
+                            storey: instance.storey,
+                            side: batch.side,
+                            zone: zone.clone(),
+                        },
+                        asset.bounds.get(at).copied(),
+                    ));
+                }
+                spawns.push(ShardSpawn {
+                    transform: Transform {
+                        translation: instance.pose.translation.as_vec3() + rotation * *centroid,
+                        rotation,
+                        ..default()
+                    },
+                    shard: AshlarShard {
+                        element: element.clone(),
+                        index: u32::try_from(index).unwrap_or(u32::MAX),
+                        volume: crate::joints::single(shard.volume),
+                        hull: hull.clone(),
+                    },
+                    batches,
+                });
+            }
+            breakables.insert(element, spawns);
+        }
+    }
+    Ok(breakables)
 }
 
 fn operands_by_group(cooked: &CookedBuilding, level: usize) -> HashMap<&str, &[ashlar::Operand]> {
@@ -1721,6 +2013,8 @@ fn reload_buildings(
                 With<AshlarImpostor>,
                 With<AshlarRootCollider>,
                 With<AshlarGltfMount>,
+                // Joint and shard entities, which take their pieces with them.
+                With<crate::joints::AshlarNode>,
             )>,
             Allow<bevy::ecs::entity_disabling::Disabled>,
         ),
@@ -1754,6 +2048,9 @@ fn reload_buildings(
                 AshlarColliders,
                 AshlarFailed,
                 crate::levels::LevelHolds,
+                crate::joints::AshlarJoints,
+                crate::joints::AshlarShutPortals,
+                crate::fracture::AshlarBreakables,
             )>();
         } else if failed
             && (buildings.loaded.contains(&building) || libraries.loaded.contains(&materials))
@@ -1828,6 +2125,7 @@ mod tests {
                 tables: BTreeMap::new(),
                 meshes: Vec::new(),
                 hulls: Vec::new(),
+                ..Default::default()
             },
             meshes: Vec::new(),
             bounds: Vec::new(),

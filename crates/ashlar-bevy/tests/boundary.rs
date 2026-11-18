@@ -73,6 +73,23 @@ fn the_game_path_pulls_no_solid_kernel_and_no_graph_engine() {
     }
 }
 
+/// Joints and shards hand a game plain data (`AshlarJoint::physics`, a shard's
+/// hull and volume) and leave the physics engine to the game, so no engine is
+/// in the tree a game links, whichever one it picks.
+#[test]
+fn the_game_path_links_no_physics_engine() {
+    for features in [&[][..], &["--features", "strands"][..]] {
+        let names = tree("ashlar-bevy", "normal", features);
+        for engine in ["avian3d", "bevy_rapier3d", "rapier3d", "parry3d"] {
+            assert!(
+                !names.contains(engine),
+                "ashlar-bevy {features:?} links {engine}, so a game gets a physics engine \
+                 it did not choose"
+            );
+        }
+    }
+}
+
 #[test]
 fn the_absence_check_sees_the_tool_crates_where_they_are_wired() {
     // The same reading through the edges and the feature that do bring them

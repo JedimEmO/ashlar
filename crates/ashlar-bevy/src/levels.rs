@@ -120,18 +120,36 @@ type Pieces<'w, 's> = Query<
     Allow<Disabled>,
 >;
 
-/// Files a root's pieces and impostors by level and band end. A child with no
-/// range draws at every distance and is never held.
-fn file(children: &Children, pieces: &Pieces) -> Vec<Held> {
+/// The joint and shard entities under a root, with their pieces.
+type Nodes<'w, 's> = Query<
+    'w,
+    's,
+    (&'static Transform, &'static Children),
+    (With<crate::joints::AshlarNode>, Allow<Disabled>),
+>;
+
+/// Files a root's pieces and impostors by level and band end, and the pieces
+/// of its joint and shard entities at the node's own translation, which is
+/// where their bands are measured to. A child with no range draws at every
+/// distance and is never held.
+fn file(children: &Children, pieces: &Pieces, nodes: &Nodes) -> Vec<Held> {
     let mut by_key: BTreeMap<(usize, i32), Held> = BTreeMap::new();
-    for &child in children {
+    let walked = children.iter().flat_map(|child| {
+        let under = nodes.get(child).ok();
+        std::iter::once((child, None)).chain(under.into_iter().flat_map(|(transform, pieces)| {
+            pieces
+                .iter()
+                .map(move |piece| (piece, Some(transform.translation)))
+        }))
+    });
+    for (child, node) in walked {
         let Ok((piece, impostor, transform, _, Some(range))) = pieces.get(child) else {
             continue;
         };
         let Some(level) = piece.map(|p| p.level).or_else(|| impostor.map(|i| i.level)) else {
             continue;
         };
-        let at = transform.translation;
+        let at = node.unwrap_or(transform.translation);
         let (near, far) = (range.start_margin.start, range.end_margin.end);
         let held = by_key.entry((level, bucket(far))).or_insert_with(|| Held {
             low: at,
@@ -204,6 +222,7 @@ pub(crate) fn hold_levels(
         With<AshlarSpawned>,
     >,
     pieces: Pieces,
+    nodes: Nodes,
 ) {
     let eyes: Vec<Vec3> = cameras
         .iter()
@@ -222,7 +241,7 @@ pub(crate) fn hold_levels(
         if let Some(mut holds) = holds {
             settle(&mut commands, &mut holds.0, &local, *hold, &pieces);
         } else if let Some(children) = children {
-            let mut held = file(children, &pieces);
+            let mut held = file(children, &pieces, &nodes);
             settle(&mut commands, &mut held, &local, *hold, &pieces);
             commands.entity(root).insert(LevelHolds(held));
         }

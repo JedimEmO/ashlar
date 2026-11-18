@@ -3261,7 +3261,8 @@ fn cooked_v2_slabs(what: &str, rig: Rig) {
     let library_rel = "materials/cooked_studio.materials.ron";
     let building_path = root.join(building_rel);
     let library_path = root.join(library_rel);
-    if !building_path.exists() {
+    {
+        // Written every run: a file an older build left is a version this reader refuses.
         std::fs::create_dir_all(building_path.parent().unwrap()).unwrap();
         let meshed = mesh_building(
             &building(false).expect("the studio is a valid building"),
@@ -3359,7 +3360,8 @@ fn a_cooked_v2_building_reaches_the_frame_across_forward_prepass_and_deferred_ri
 fn write_phase_a_studio_assets(root: &std::path::Path) -> std::path::PathBuf {
     let building_path = root.join("buildings/cooked_studio.ashlar");
     let library_path = root.join("materials/phase_a_studio.materials.ron");
-    if !building_path.exists() {
+    {
+        // Written every run: a file an older build left is a version this reader refuses.
         std::fs::create_dir_all(building_path.parent().unwrap()).unwrap();
         let meshed = mesh_building(
             &building(false).expect("the studio is a valid building"),
@@ -5238,3 +5240,313 @@ fn a_four_way_terrain_blend_draws_every_layer_by_its_weight() {
 /// level. The height blend at the terrain's sharpness and the shading leave
 /// about a hundredth; a dropped layer moves a channel by a tenth or more.
 const FOUR_WAY_SLACK: f32 = 0.03;
+
+// --------------------------------------------------------------------------
+// A swing, swayed by the surface shader
+// --------------------------------------------------------------------------
+
+/// One more frame, `after` updates from now, taken the way [`Studio::draw`]
+/// takes its own: a screenshot of the target, read back.
+fn capture_after(studio: &mut Studio, after: u32) -> Frame {
+    for _ in 0..after {
+        studio.app.update();
+        studio.fail_on_refusal();
+    }
+    studio.app.world_mut().resource_mut::<Captured>().0 = None;
+    let target = studio.app.world().resource::<Target>().0.clone();
+    studio
+        .app
+        .world_mut()
+        .spawn(Screenshot::image(target))
+        .observe(
+            |event: On<ScreenshotCaptured>, mut captured: ResMut<Captured>| {
+                captured.0 = Some(event.image.clone());
+            },
+        );
+    let mut frames = 0;
+    while frames < FRAMES && studio.app.world().resource::<Captured>().0.is_none() {
+        studio.app.update();
+        studio.fail_on_refusal();
+        frames += 1;
+    }
+    let captured = studio.app.world().resource::<Captured>().0.clone();
+    Frame::of(&captured.unwrap_or_else(|| panic!("no frame came back in {frames} frames")))
+}
+
+/// The mean pixel column of the lit pixels between `left` and `right` metres
+/// across and `low` and `high` metres up, or `None` where there are none.
+fn lit_column(frame: &Frame, [left, right]: [f32; 2], low: f32, high: f32) -> Option<f32> {
+    let [x0, y0, x1, y1] = pixels_of([left, low], [right, high]);
+    let (mut sum, mut count) = (0.0_f32, 0.0_f32);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let texel = frame.pixels[(y * SIDE + x) as usize];
+            let linear = [texel[0], texel[1], texel[2]].map(linear_of);
+            if luma(linear) > SWING_LIT {
+                #[expect(clippy::cast_precision_loss, reason = "a column of a 256 px frame")]
+                let column = x as f32;
+                sum += column;
+                count += 1.0;
+            }
+        }
+    }
+    (count > 0.0).then(|| sum / count)
+}
+
+/// The linear luminance above which a pixel is the white panel and not the
+/// background. The panel's lit face is several times this; the clear colour
+/// is a hundredth of it.
+const SWING_LIT: f32 = 0.15;
+
+/// Where the swing hangs from, metres above the frame's centre.
+const SWING_PIVOT: f64 = 1.2;
+
+/// Where each panel stands across the frame, metres from its centre: the
+/// flexing one to the left, the rigid one to the right. A hem swings at most
+/// about a third of a metre, so the two never meet.
+const FLEX_AT: f32 = -0.9;
+const RIGID_AT: f32 = 0.9;
+
+/// Metres either side of a panel's rest column that its measurements look in.
+const SWING_REACH: f32 = 0.6;
+
+/// A white panel on a swing, hung `above` metres over its pivot and a metre
+/// under it.
+fn swing_panel(id: &str, above: f64, flex: bool) -> anyhow::Result<Part> {
+    let joint = ashlar::Joint::swing("panel", Pose::at([0.0, SWING_PIVOT, 0.0]), 0.35);
+    Ok(Part::builder(id)
+        .element(
+            Element::new(
+                "panel",
+                Geometry::cuboid([0.3, 1.0 + above, 0.1]).placed(Pose::at([
+                    -0.15,
+                    SWING_PIVOT - 1.0,
+                    -0.05,
+                ])),
+                "white",
+            )
+            .on_joint("panel"),
+        )
+        .joint(if flex { joint.flexing() } else { joint })
+        .build()?)
+}
+
+/// Two metre-tall white panels on swings, their rods along world Z so the
+/// orthographic camera looks down the rods and sees each panel edge-on: what
+/// the shader turns it by is then a sideways shift of the pixels in each row.
+///
+/// The flexing panel's weight is zero at its pivot, so its top barely moves
+/// wherever the shader turns it about. The rigid one turns whole, and it runs
+/// 0.2 m up past its pivot, so the row at the pivot's height cuts it in a
+/// span centred on the pivot at any angle. That row holds still only when
+/// the shader turns the panel about its pivot.
+fn swing_building() -> anyhow::Result<Building> {
+    // A quarter turn about Y: the rod (the frame's +X) runs along world -Z,
+    // and the frame's +Z, the side a wind along it pushes the hem to, along
+    // world +X.
+    let turned = |x: f32| {
+        Pose::at([f64::from(x), 0.0, 0.0]).rotated(ashlar::glam::DQuat::from_rotation_y(
+            std::f64::consts::FRAC_PI_2,
+        ))
+    };
+    Ok(Building::builder("test:swing")
+        .part(swing_panel("test:flex", 0.0, true)?)
+        .part(swing_panel("test:rigid", 0.2, false)?)
+        .material("white", "test:white")
+        .instance(Instance::new("flex", "test:flex").placed(turned(FLEX_AT)))
+        .instance(Instance::new("rigid", "test:rigid").placed(turned(RIGID_AT)))
+        .build()?)
+}
+
+#[test]
+#[ignore = "needs a GPU: `just draw`"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "cooks the swing, then measures it still and in a wind"
+)]
+fn a_swinging_piece_turns_about_its_pivot_in_the_wind() {
+    use ashlar_bevy::anti_tiling::AshlarWind;
+    let root = std::path::Path::new(assets());
+    let building_path = root.join("buildings/swing_studio.ashlar");
+    let library_path = root.join("materials/swing_studio.materials.ron");
+    std::fs::create_dir_all(building_path.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(library_path.parent().unwrap()).unwrap();
+    let meshed = mesh_building(
+        &swing_building().expect("the swing is a valid building"),
+        &ManifoldMesher::default(),
+    )
+    .expect("the swing meshes");
+    let baked = ashlar::BakedBuilding::new(
+        meshed.building,
+        vec![ashlar::BakedLevel {
+            until: None,
+            parts: meshed.parts,
+            groups: meshed.groups,
+        }],
+        meshed.part_colliders,
+        meshed.part_portals,
+    );
+    let bytes = baked
+        .write_cooked(&ashlar_content::mikktspace_tangents)
+        .expect("cooks the swing");
+    std::fs::write(&building_path, bytes).unwrap();
+    let library = MaterialLibrary {
+        materials: std::collections::BTreeMap::from([(
+            "test:white".to_owned(),
+            MaterialDefinition {
+                base_color: [0.9, 0.9, 0.9],
+                surface: Surface::Plain,
+                ..MaterialDefinition::default()
+            },
+        )]),
+    };
+    std::fs::write(&library_path, ron::to_string(&library).unwrap()).unwrap();
+
+    let mut studio = Studio::open(Rig::plain());
+    studio
+        .app
+        .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_secs_f64(1.0 / 60.0),
+        ))
+        .insert_resource(AshlarWind::still())
+        .add_plugins(ashlar_bevy::baked::AshlarPlugin::default())
+        .add_systems(
+            Startup,
+            |mut commands: Commands, server: Res<AssetServer>| {
+                commands.spawn(ashlar_bevy::baked::AshlarBuilding {
+                    building: server.load("buildings/swing_studio.ashlar"),
+                    materials: server.load("materials/swing_studio.materials.ron"),
+                });
+            },
+        );
+    // Each panel's rows, measured only in its own strip of the frame. The hem:
+    // the lowest tenth, a little above the rest bottom so a swing that lifts
+    // it stays in the band. The middle: a tenth half-way down. The pivot row:
+    // the one pixel row at the pivot's height, which only the rigid panel
+    // reaches past.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a pivot height of a few decimals"
+    )]
+    let pivot = SWING_PIVOT as f32;
+    let strip = |at: f32| [at - SWING_REACH, at + SWING_REACH];
+    let row = |frame: &Frame, at: f32, low: f32, high: f32, what: &str| {
+        lit_column(frame, strip(at), pivot + low, pivot + high)
+            .unwrap_or_else(|| panic!("the {what} is drawn"))
+    };
+    let hem = |frame: &Frame, at: f32| row(frame, at, -0.95, -0.85, "hem");
+    let middle = |frame: &Frame, at: f32| row(frame, at, -0.55, -0.45, "middle");
+    let level = |frame: &Frame| row(frame, RIGID_AT, -0.008, 0.008, "pivot row");
+
+    let still = studio.draw();
+    let errors = studio.pipeline_errors();
+    assert!(
+        errors.is_empty(),
+        "pipelines failed:\n{}",
+        errors.join("\n")
+    );
+    let later = capture_after(&mut studio, 24);
+    let rest = |frame: &Frame| {
+        [
+            hem(frame, FLEX_AT),
+            middle(frame, FLEX_AT),
+            hem(frame, RIGID_AT),
+            level(frame),
+        ]
+    };
+    let [flex_hem, flex_middle, rigid_hem, rigid_level] = rest(&still);
+    println!(
+        "\nstill: flex hem {flex_hem:.2}, middle {flex_middle:.2}; \
+         rigid hem {rigid_hem:.2}, pivot row {rigid_level:.2}"
+    );
+    let names = [
+        "flexing hem",
+        "flexing middle",
+        "rigid hem",
+        "rigid pivot row",
+    ];
+    for ((now, then), what) in rest(&later).into_iter().zip(rest(&still)).zip(names) {
+        assert!(
+            (now - then).abs() < 0.5,
+            "with no wind the {what} moved from {then} to {now}"
+        );
+    }
+
+    // A wind along +X, broadside to the panels, at the default strength.
+    studio.app.insert_resource(AshlarWind {
+        direction: Vec2::X,
+        ..AshlarWind::default()
+    });
+    let mut frames = Vec::new();
+    for _ in 0..20 {
+        frames.push(rest(&capture_after(&mut studio, 6)));
+    }
+    let column = |index: usize| {
+        frames
+            .iter()
+            .map(|frame| frame[index])
+            .collect::<Vec<f32>>()
+    };
+    let (flex_hems, flex_middles, rigid_hems, rigid_levels) =
+        (column(0), column(1), column(2), column(3));
+    println!("wind: flex hem      {flex_hems:.2?}");
+    println!("wind: flex middle   {flex_middles:.2?}");
+    println!("wind: rigid hem     {rigid_hems:.2?}");
+    println!("wind: rigid pivot   {rigid_levels:.2?}");
+    // Frames 0.4 s apart: four captures of six frames each at 1/60 s.
+    let swing = |columns: &[f32]| {
+        columns
+            .windows(5)
+            .map(|pair| (pair[4] - pair[0]).abs())
+            .fold(0.0_f32, f32::max)
+    };
+    for (columns, what) in [(&flex_hems, "flexing"), (&rigid_hems, "rigid")] {
+        let moved = swing(columns);
+        assert!(
+            moved > 3.0,
+            "the {what} hem moved at most {moved:.2} px over 0.4 s"
+        );
+    }
+    // The rigid panel turns about its pivot: the row at the pivot's height
+    // keeps its column while the hem swings. Half a pixel is the centroid's
+    // own step, a column entering or leaving the panel's six-pixel span in
+    // that row; the true shift there is a tenth of a pixel. Turned about any
+    // point a few centimetres off the pivot, the row moves with the hem.
+    for (level, hem) in rigid_levels.iter().zip(&rigid_hems) {
+        assert!(
+            (level - rigid_level).abs() <= 0.5,
+            "the rigid pivot row moved from {rigid_level} to {level} while its hem stood at {hem}"
+        );
+    }
+    // The flexing panel bends: its hem moves most, its middle about half as
+    // far.
+    let farthest = |columns: &[f32], from: f32| {
+        columns
+            .iter()
+            .map(|column| (column - from).abs())
+            .fold(0.0_f32, f32::max)
+    };
+    let (hem_reach, middle_reach) = (
+        farthest(&flex_hems, flex_hem),
+        farthest(&flex_middles, flex_middle),
+    );
+    assert!(
+        middle_reach < 0.75 * hem_reach && middle_reach > 0.25 * hem_reach,
+        "the flexing middle reached {middle_reach:.2} px from rest where the hem reached \
+         {hem_reach:.2}"
+    );
+    #[expect(clippy::cast_precision_loss, reason = "twenty frames")]
+    let mean = |columns: &[f32]| columns.iter().sum::<f32>() / columns.len() as f32;
+    for (columns, rest, what) in [
+        (&flex_hems, flex_hem, "flexing"),
+        (&rigid_hems, rigid_hem, "rigid"),
+    ] {
+        let mean = mean(columns);
+        assert!(
+            mean > rest,
+            "on average the {what} hem stood at {mean:.2}, upwind of its rest at {rest:.2}"
+        );
+    }
+    let _ = std::fs::remove_file(&building_path);
+    let _ = std::fs::remove_file(&library_path);
+}

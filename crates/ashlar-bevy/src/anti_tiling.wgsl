@@ -984,7 +984,8 @@ fn ashlar_unpack_tag(tag: u32, origin_y: f32) -> AshlarTagInfo {
         return info;
     }
     let y_code = tag & 0xfffu;
-    if y_code == 0xfffu {
+    // 0xfff: no gradient; 0xffe: a swaying piece, which has none either.
+    if y_code >= 0xffeu {
         info.has_gradient = false;
     } else if y_code > 0u {
         info.base_y = (f32(y_code) - 1024.0) * 0.125;
@@ -1245,6 +1246,65 @@ fn ashlar_vertex_wind(world: vec3<f32>, origin: vec3<f32>, weight: f32, seconds:
 
     return vec3<f32>(world.x + dx, world.y - arc_drop, world.z + dz);
 }
+
+// A swing joint's pieces: a banner, a lantern. The piece's tag carries height
+// code 0xffe, its mesh is cooked in the joint's frame, so the pivot is the
+// mesh origin and the rod it hangs from the mesh's +X, and the wind weight of
+// each vertex is the share of the swing's angle it turns by.
+const ASHLAR_SWAY_TAG: u32 = 0xffeu;
+// `ashlar::SWAY_MAX_ANGLE`: the angle at weight one under the default wind.
+const ASHLAR_SWAY_MAX: f32 = 0.35;
+// `AshlarWind::default().strength`, the wind that angle is reached in.
+const ASHLAR_SWAY_REFERENCE: f32 = 0.168;
+
+fn ashlar_sways(tag: u32) -> bool {
+    return tag != 0xffffffffu && (tag & 0xfffu) == ASHLAR_SWAY_TAG;
+}
+
+// The swing's angle at weight one, about the rod, for a pivot at `pivot` whose
+// frame's +Z is `side` in world space. Negative turns the hem toward +Z, so a
+// wind along +Z pushes the hem downwind.
+fn ashlar_sway_angle(pivot: vec3<f32>, side: vec3<f32>, seconds: f32) -> f32 {
+    let amp = ashlar_anti_tiling.wind.z;
+    let dir_raw = ashlar_anti_tiling.wind.xy;
+    let dir_len = length(dir_raw);
+    if amp <= 0.0 || dir_len < 1e-4 {
+        return 0.0;
+    }
+    let dir = dir_raw / dir_len;
+    let strength = min(amp / ASHLAR_SWAY_REFERENCE, 1.5);
+    let side_len = length(side.xz);
+    var along = 0.0;
+    if side_len > 1e-4 {
+        along = dot(side.xz / side_len, dir);
+    }
+    // A cloth broadside to the wind swings most; one edge-on still flutters.
+    let drive = select(-1.0, 1.0, along >= 0.0) * (0.4 + 0.6 * abs(along));
+    let hz = max(ashlar_anti_tiling.wind.w, 0.05);
+    let tau = 6.2831855;
+    let phase = fract(dot(pivot.xz, vec2<f32>(0.137, 0.271)) + pivot.y * 0.073);
+    // The canopy's two travelling gust fronts, read at the pivot.
+    let gust_coord = dot(pivot.xz, dir) * 0.095;
+    let gust_a = 0.5 + 0.5 * sin(tau * (0.27 * hz * seconds - gust_coord));
+    let gust_b = 0.5 + 0.5 * sin(tau * (0.16 * hz * seconds - gust_coord * 0.58 + 0.37));
+    let gust_env = 0.38 + 0.62 * (gust_a * 0.65 + gust_b * 0.35);
+    let swing = gust_env * (0.35 + 0.65 * sin(tau * (0.7 * hz * seconds + phase)));
+    return -ASHLAR_SWAY_MAX * strength * drive * swing;
+}
+
+// `v` turned by `angle` about the unit axis `k` (Rodrigues).
+fn ashlar_rotate(v: vec3<f32>, k: vec3<f32>, angle: f32) -> vec3<f32> {
+    let c = cos(angle);
+    let s = sin(angle);
+    return v * c + cross(k, v) * s + k * dot(k, v) * (1.0 - c);
+}
+
+// The rod a swaying piece turns about: its mesh's +X in world space.
+fn ashlar_sway_axis(world_from_local: mat4x4<f32>) -> vec3<f32> {
+    let x = world_from_local[0].xyz;
+    let len = length(x);
+    return select(vec3<f32>(1.0, 0.0, 0.0), x / max(len, 1e-6), len > 1e-6);
+}
 #endif
 
 #ifdef PREPASS_PIPELINE
@@ -1261,10 +1321,20 @@ fn vertex(vertex: AshlarCompactVertex) -> VertexOutput {
         mesh_world_from_local,
         vec4<f32>(vertex.position, 1.0),
     );
-    world = vec4<f32>(
-        ashlar_vertex_wind(world.xyz, mesh_world_from_local[3].xyz, wind_weight, ashlar_globals.time),
-        world.w,
-    );
+    // A swing turns about its pivot, so its shadow and depth swing with it.
+    let sways = ashlar_sways(get_tag(vertex.instance_index));
+    let pivot = mesh_world_from_local[3].xyz;
+    let sway_axis = ashlar_sway_axis(mesh_world_from_local);
+    var sway = 0.0;
+    if sways {
+        sway = wind_weight * ashlar_sway_angle(pivot, mesh_world_from_local[2].xyz, ashlar_globals.time);
+        world = vec4<f32>(pivot + ashlar_rotate(world.xyz - pivot, sway_axis, sway), world.w);
+    } else {
+        world = vec4<f32>(
+            ashlar_vertex_wind(world.xyz, pivot, wind_weight, ashlar_globals.time),
+            world.w,
+        );
+    }
     out.position = position_world_to_clip(world.xyz);
 
 #ifdef VERTEX_OUTPUT_WORLD_POSITION
@@ -1283,7 +1353,11 @@ fn vertex(vertex: AshlarCompactVertex) -> VertexOutput {
 #ifdef NORMAL_PREPASS_OR_DEFERRED_PREPASS
 #ifdef VERTEX_NORMALS
     let local_n = ashlar_oct_decode(vertex.oct_frame.xy);
-    out.world_normal = mesh_functions::mesh_normal_local_to_world(local_n, vertex.instance_index);
+    out.world_normal = ashlar_rotate(
+        mesh_functions::mesh_normal_local_to_world(local_n, vertex.instance_index),
+        sway_axis,
+        sway,
+    );
 #endif
 #endif
 
@@ -1437,10 +1511,21 @@ fn vertex(vertex: AshlarCompactVertex) -> VertexOutput {
         mesh_world_from_local,
         vec4<f32>(vertex.position, 1.0),
     );
-    world = vec4<f32>(
-        ashlar_vertex_wind(world.xyz, mesh_world_from_local[3].xyz, wind_weight, globals.time),
-        world.w,
-    );
+    let pivot = mesh_world_from_local[3].xyz;
+    if ashlar_sways(get_tag(vertex.instance_index)) {
+        // A swing in place of the canopy's sway: the whole frame turns about
+        // the rod, by the share of the angle this vertex's weight says.
+        let axis = ashlar_sway_axis(mesh_world_from_local);
+        let angle = wind_weight * ashlar_sway_angle(pivot, mesh_world_from_local[2].xyz, globals.time);
+        world = vec4<f32>(pivot + ashlar_rotate(world.xyz - pivot, axis, angle), world.w);
+        out.world_normal = ashlar_rotate(out.world_normal, axis, angle);
+        out.world_tangent = vec4<f32>(ashlar_rotate(wt_dir, axis, angle), tangent_w);
+    } else {
+        world = vec4<f32>(
+            ashlar_vertex_wind(world.xyz, pivot, wind_weight, globals.time),
+            world.w,
+        );
+    }
     out.world_position = world;
     out.position = position_world_to_clip(world.xyz);
     out.uv = vertex.uv;

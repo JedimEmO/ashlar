@@ -176,7 +176,9 @@ pub mod baked;
 #[cfg(feature = "strands")]
 pub mod cards;
 pub mod environment;
+pub mod fracture;
 pub mod impostor;
+pub mod joints;
 pub mod levels;
 pub mod portals;
 pub mod world;
@@ -186,7 +188,7 @@ pub mod world;
 pub mod prelude {
     pub use crate::anti_tiling::{
         AntiTilingMaterial, AntiTilingPlugin, AshlarInstanceOverrides, AshlarSurfaceMaterial,
-        AshlarWetness, AshlarWind, SurfaceQuality,
+        AshlarSway, AshlarWetness, AshlarWind, SurfaceQuality,
     };
     pub use crate::baked::{
         AshlarBuilding, AshlarBuildingSpawned, AshlarCollider, AshlarColliders, AshlarFailed,
@@ -201,8 +203,13 @@ pub mod prelude {
         sky_environment_cubemap, sky_environment_cubemap_from, sky_environment_light,
         sky_environment_light_from,
     };
+    pub use crate::fracture::{AshlarBreak, AshlarBreakables, AshlarBroken, AshlarShard};
     pub use crate::impostor::{
         ImpostorMaterial, ImpostorPlugin, impostor_material, impostor_quad, load_impostor_images,
+    };
+    pub use crate::joints::{
+        AshlarJoint, AshlarJointChanged, AshlarJointColliders, AshlarJointPhysics,
+        AshlarJointPhysicsKind, AshlarJoints, AshlarNode, AshlarShutPortals,
     };
     pub use crate::levels::AshlarLevelHold;
     pub use crate::portals::{NoPortalCulling, PortalCullingPlugin};

@@ -41,6 +41,16 @@
 //! propagation recomputes the piece, and the culler hides it again in the same
 //! frame if its room is out of view.
 //!
+//! A door that stands shut closes its doorway. The culler does not look
+//! through a portal the root's
+//! [`AshlarShutPortals`](crate::joints::AshlarShutPortals) marks as shut, and it
+//! walks the graph again when a door opens or shuts. The pieces of joints and
+//! shards hang under entities of their own below the root, and are filed with
+//! the root's own, except the pieces of a joint that shuts a portal: those are
+//! never hidden, whatever room they are in. Shut, a door in room A fills the
+//! doorway seen from room B, and room A is out of view from B because the
+//! door shut it.
+//!
 //! # Cost
 //!
 //! A building's room graph (which portal joins which rooms, and the stairwell
@@ -274,6 +284,9 @@ struct PortalEdge {
     /// faces away, say) does not look back through it. `None` where the
     /// sides cannot be told apart, which keeps the edge.
     into_target: Option<Vec3>,
+    /// The index of the portal in [`AshlarSpaces::portals`] the edge goes
+    /// through, which a shut door closes; `None` for a stairwell link.
+    portal: Option<usize>,
 }
 
 /// Which zones open onto which, through which quads. Built once per set of
@@ -299,28 +312,36 @@ impl PortalGraph {
             reached: vec![false; rooms.len()],
             rooms,
         };
-        for portal in &spaces.portals {
-            graph.join_portal(portal);
+        for (index, portal) in spaces.portals.iter().enumerate() {
+            graph.join_portal(index, portal);
         }
         graph.join_storeys();
         graph
     }
 
     /// Two edges, `a` to `b` and back, through one quad. `into_b` is the
-    /// quad's normal signed toward `b`.
-    fn link(&mut self, a: usize, b: usize, corners: [Vec3; 4], into_b: Option<Vec3>) {
+    /// quad's normal signed toward `b`; `portal` is the portal it is, if any.
+    fn link(
+        &mut self,
+        (a, b): (usize, usize),
+        corners: [Vec3; 4],
+        into_b: Option<Vec3>,
+        portal: Option<usize>,
+    ) {
         let centre = (corners[0] + corners[1] + corners[2] + corners[3]) * 0.25;
         self.edges[a].push(PortalEdge {
             target: b,
             corners,
             centre,
             into_target: into_b,
+            portal,
         });
         self.edges[b].push(PortalEdge {
             target: a,
             corners,
             centre,
             into_target: into_b.map(|v| -v),
+            portal,
         });
     }
 
@@ -338,7 +359,7 @@ impl PortalGraph {
     /// reaches across; then the nearest room along the normal on each side, up
     /// to [`PORTAL_WALL_REACH`], is joined too, and since a thick wall and a
     /// gap of open air look the same from here, so is the exterior.
-    fn join_portal(&mut self, portal: &ashlar::Portal) {
+    fn join_portal(&mut self, index: usize, portal: &ashlar::Portal) {
         let corners = portal.corners.map(DVec3::as_vec3);
         let centre = (corners[0] + corners[1] + corners[2] + corners[3]) * 0.25;
         let normal = portal.normal.as_vec3().try_normalize().or_else(|| {
@@ -378,7 +399,7 @@ impl PortalGraph {
                     (Some(toward_a), Some(toward_b)) if toward_a != toward_b => Some(toward_b),
                     _ => None,
                 };
-                self.link(a + 1, b + 1, corners, into_b);
+                self.link((a + 1, b + 1), corners, into_b, Some(index));
             }
         }
         if open {
@@ -390,7 +411,7 @@ impl PortalGraph {
                 .reduce(|x, y| if x == y { x } else { None })
                 .flatten();
             for &room in &beside {
-                self.link(EXTERIOR, room + 1, corners, common);
+                self.link((EXTERIOR, room + 1), corners, common, Some(index));
             }
         }
         for &room in &beside {
@@ -430,15 +451,16 @@ impl PortalGraph {
                     Vec3::new(x1, slab_y, z1),
                     Vec3::new(x0, slab_y, z1),
                 ];
-                self.link(i + 1, j + 1, corners, Some(into_b));
+                self.link((i + 1, j + 1), corners, Some(into_b), None);
             }
         }
     }
 
     /// Set `visible[room]` for every room a camera at `eye` sees through
-    /// `clip_from_local`, both in the building's frame. Flags already set are
-    /// left set, so several cameras can be marked into one buffer.
-    fn mark_visible(&self, eye: Vec3, clip_from_local: &Mat4, visible: &mut [bool]) {
+    /// `clip_from_local`, both in the building's frame, never through a
+    /// portal `shut` says is shut. Flags already set are left set, so several
+    /// cameras can be marked into one buffer.
+    fn mark_visible(&self, eye: Vec3, clip_from_local: &Mat4, visible: &mut [bool], shut: &[bool]) {
         for (flag, reached) in visible.iter_mut().zip(&self.reached) {
             if !reached {
                 *flag = true;
@@ -449,6 +471,7 @@ impl PortalGraph {
             eye,
             clip_from_local,
             visible,
+            shut,
             seen: vec![Vec::new(); self.edges.len()],
         };
         let mut inside = false;
@@ -470,6 +493,8 @@ struct Walk<'a> {
     eye: Vec3,
     clip_from_local: &'a Mat4,
     visible: &'a mut [bool],
+    /// Per portal, whether a joint shuts it now.
+    shut: &'a [bool],
     /// The screen rectangles each zone has been entered through. A zone
     /// entered again through a rectangle one of these contains can show
     /// nothing new; any other can, even a smaller one off to the side.
@@ -498,6 +523,12 @@ impl Walk<'_> {
             {
                 continue;
             }
+            if edge
+                .portal
+                .is_some_and(|portal| self.shut.get(portal).copied().unwrap_or(false))
+            {
+                continue;
+            }
             if let Some(next) = project_portal_quad(edge.corners, self.clip_from_local, rect) {
                 self.enter(edge.target, next, depth + 1);
             }
@@ -517,9 +548,22 @@ pub fn visible_rooms_for_view(
     cam_local: Vec3,
     clip_from_local: &Mat4,
 ) -> HashSet<String> {
+    visible_rooms_with_shut(spaces, cam_local, clip_from_local, &[])
+}
+
+/// [`visible_rooms_for_view`], never looking through a portal `shut` marks,
+/// by its index in [`AshlarSpaces::portals`], as shut by a door. A portal
+/// past the end of `shut` is open.
+#[must_use]
+pub fn visible_rooms_with_shut(
+    spaces: &AshlarSpaces,
+    cam_local: Vec3,
+    clip_from_local: &Mat4,
+    shut: &[bool],
+) -> HashSet<String> {
     let graph = PortalGraph::new(spaces);
     let mut visible = vec![false; graph.rooms.len()];
-    graph.mark_visible(cam_local, clip_from_local, &mut visible);
+    graph.mark_visible(cam_local, clip_from_local, &mut visible, shut);
     spaces
         .rooms
         .iter()
@@ -536,15 +580,23 @@ struct RoomCulling {
     /// Per room, the first room with its id: the one its pieces are filed
     /// under, and drawn if any room of that id is seen.
     slot: Vec<usize>,
-    /// The building's room pieces, filed by slot. A piece of a room the
+    /// The building's room pieces, filed by slot, each with the joint or
+    /// shard entity it hangs under, if not the root. A piece of a room the
     /// spaces do not declare is filed nowhere and never culled.
-    pieces: Vec<Vec<Entity>>,
+    pieces: Vec<Vec<Filed>>,
     /// Per slot, whether its pieces are hidden now.
     hidden: Vec<bool>,
     /// The views `hidden` was worked out for, in the building's frame. The
     /// graph is walked again only when these change.
     views: Vec<(Vec3, Mat4)>,
+    /// The shut portals `hidden` was worked out for; a door that opens or
+    /// shuts walks the graph again too.
+    shut: Vec<bool>,
 }
+
+/// A filed piece, and the [`AshlarNode`](crate::joints::AshlarNode) it hangs
+/// under, if it does not hang under the root.
+type Filed = (Entity, Option<Entity>);
 
 impl RoomCulling {
     fn new(spaces: &AshlarSpaces) -> Self {
@@ -561,16 +613,18 @@ impl RoomCulling {
             pieces: vec![Vec::new(); spaces.rooms.len()],
             hidden: vec![false; spaces.rooms.len()],
             views: Vec::new(),
+            shut: Vec::new(),
         }
     }
 
-    /// File the room pieces among `children` by slot, and forget the views
-    /// so the next frame walks the graph for them.
+    /// File the room pieces among `children`, and among the children of the
+    /// joint and shard entities among them, by slot, and forget the views so
+    /// the next frame walks the graph for them.
     fn file(
         &mut self,
         spaces: &AshlarSpaces,
         children: Option<&Children>,
-        filing: &Query<&AshlarPiece, Allow<Disabled>>,
+        (filing, nodes): (&Query<&AshlarPiece, Allow<Disabled>>, &Nodes),
     ) {
         let by_id: BTreeMap<&str, usize> = spaces
             .rooms
@@ -582,35 +636,53 @@ impl RoomCulling {
         for pieces in &mut self.pieces {
             pieces.clear();
         }
-        for &child in children.into_iter().flatten() {
+        // The pieces of a joint that shuts a portal are never filed. Shut,
+        // such a door fills the doorway seen from the far room, and its own
+        // room is out of view from there because the door shut it.
+        let walked = children.into_iter().flatten().flat_map(|&child| {
+            let under = nodes
+                .get(child)
+                .ok()
+                .filter(|(_, _, joint)| joint.is_none_or(|joint| joint.closes.is_empty()));
+            std::iter::once((child, None)).chain(under.into_iter().flat_map(
+                move |(pieces, _, _)| pieces.iter().map(move |piece| (piece, Some(child))),
+            ))
+        });
+        for (child, node) in walked {
             if let Ok(piece) = filing.get(child)
                 && let ZoneId::Room(id) = &piece.zone
                 && let Some(&room) = by_id.get(id.as_str())
             {
-                self.pieces[room].push(child);
+                self.pieces[room].push((child, node));
             }
         }
         self.views.clear();
     }
 
     /// Give every piece this has hidden back what propagation gave it.
-    fn show_all(&mut self, root: InheritedVisibility, pieces: &mut Pieces) {
+    fn show_all(&mut self, root: InheritedVisibility, pieces: &mut Pieces, nodes: &Nodes) {
         for slot in 0..self.hidden.len() {
             if self.hidden[slot] {
                 self.hidden[slot] = false;
-                restore(&self.pieces[slot], root, pieces);
+                restore(&self.pieces[slot], (root, nodes), pieces);
             }
         }
         self.views.clear();
     }
 
-    /// Hide the pieces of rooms none of `views` sees, and show those of rooms
-    /// that came back into view.
-    fn cull(&mut self, views: Vec<(Vec3, Mat4)>, root: InheritedVisibility, pieces: &mut Pieces) {
-        if views != self.views {
+    /// Hide the pieces of rooms none of `views` sees through portals `shut`
+    /// leaves open, and show those of rooms that came back into view.
+    fn cull(
+        &mut self,
+        (views, shut): (Vec<(Vec3, Mat4)>, &[bool]),
+        (root, nodes): (InheritedVisibility, &Nodes),
+        pieces: &mut Pieces,
+    ) {
+        if views != self.views || shut != self.shut.as_slice() {
             let mut seen = vec![false; self.slot.len()];
             for (eye, clip_from_local) in &views {
-                self.graph.mark_visible(*eye, clip_from_local, &mut seen);
+                self.graph
+                    .mark_visible(*eye, clip_from_local, &mut seen, shut);
             }
             let mut slot_seen = vec![false; self.slot.len()];
             for (room, &slot) in self.slot.iter().enumerate() {
@@ -618,17 +690,18 @@ impl RoomCulling {
             }
             for (slot, &seen) in slot_seen.iter().enumerate() {
                 if self.hidden[slot] && seen {
-                    restore(&self.pieces[slot], root, pieces);
+                    restore(&self.pieces[slot], (root, nodes), pieces);
                 }
                 self.hidden[slot] = !seen;
             }
             self.views = views;
+            shut.clone_into(&mut self.shut);
         }
         // Every frame: propagation gives a hidden piece its value back
         // whenever the piece's or its root's `Visibility` changes.
         for (slot, &hidden) in self.hidden.iter().enumerate() {
             if hidden {
-                for &piece in &self.pieces[slot] {
+                for &(piece, _) in &self.pieces[slot] {
                     if let Ok((_, mut inherited)) = pieces.get_mut(piece) {
                         inherited.set_if_neq(InheritedVisibility::HIDDEN);
                     }
@@ -645,16 +718,36 @@ type Pieces<'w, 's> = Query<
     (With<AshlarPiece>, Without<AshlarBuilding>, Allow<Disabled>),
 >;
 
+/// The joint and shard entities under a building root, with their pieces.
+type Nodes<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Children,
+        &'static InheritedVisibility,
+        Option<&'static crate::joints::AshlarJoint>,
+    ),
+    (
+        With<crate::joints::AshlarNode>,
+        Without<AshlarPiece>,
+        Allow<Disabled>,
+    ),
+>;
+
 /// Set each piece's [`InheritedVisibility`] to what Bevy's propagation would:
-/// its own [`Visibility`], or its root's where it inherits. Pieces are
-/// spawned straight under the root and have no children of their own.
-fn restore(entities: &[Entity], root: InheritedVisibility, pieces: &mut Pieces) {
-    for &entity in entities {
+/// its own [`Visibility`], or its parent's where it inherits. A piece hangs
+/// under the root or under a joint or shard entity, and has no children of
+/// its own.
+fn restore(entities: &[Filed], (root, nodes): (InheritedVisibility, &Nodes), pieces: &mut Pieces) {
+    for &(entity, node) in entities {
+        let parent = node
+            .and_then(|node| nodes.get(node).ok())
+            .map_or(root, |(_, inherited, _)| *inherited);
         if let Ok((visibility, mut inherited)) = pieces.get_mut(entity) {
             let shown = match visibility {
                 Visibility::Visible => true,
                 Visibility::Hidden => false,
-                Visibility::Inherited => root.get(),
+                Visibility::Inherited => parent.get(),
             };
             inherited.set_if_neq(if shown {
                 InheritedVisibility::VISIBLE
@@ -679,10 +772,12 @@ fn cull_building_portals(
             Option<Ref<Children>>,
             Has<NoPortalCulling>,
             Option<&mut RoomCulling>,
+            Option<&crate::joints::AshlarShutPortals>,
         ),
         (With<AshlarBuilding>, With<AshlarSpawned>),
     >,
     filing: Query<&AshlarPiece, Allow<Disabled>>,
+    nodes: Nodes,
     mut pieces: Pieces,
 ) {
     // Collect active culling cameras; if any active 3D camera opts out via
@@ -704,35 +799,38 @@ fn cull_building_portals(
         return;
     }
 
-    for (root, b_tf, root_visibility, spaces, children, building_opt_out, state) in &mut buildings {
+    for (root, b_tf, root_visibility, spaces, children, building_opt_out, state, shut) in
+        &mut buildings
+    {
         if spaces.rooms.is_empty() || spaces.portals.is_empty() {
             // Nothing to cull (a prop, or a cutaway with no doors); give back
             // whatever earlier spaces on this root had hidden.
             if let Some(mut state) = state {
-                state.show_all(*root_visibility, &mut pieces);
+                state.show_all(*root_visibility, &mut pieces, &nodes);
             }
             continue;
         }
+        let shut = shut.map_or(&[][..], |shut| shut.0.as_slice());
         let mut fresh = None;
         let state = if let Some(state) = state {
             let state = state.into_inner();
             if spaces.is_changed() {
-                state.show_all(*root_visibility, &mut pieces);
+                state.show_all(*root_visibility, &mut pieces, &nodes);
                 *state = RoomCulling::new(&spaces);
-                state.file(&spaces, children.as_deref(), &filing);
+                state.file(&spaces, children.as_deref(), (&filing, &nodes));
             } else if children.as_ref().is_some_and(Ref::is_changed) {
-                state.show_all(*root_visibility, &mut pieces);
-                state.file(&spaces, children.as_deref(), &filing);
+                state.show_all(*root_visibility, &mut pieces, &nodes);
+                state.file(&spaces, children.as_deref(), (&filing, &nodes));
             }
             state
         } else {
             let mut state = RoomCulling::new(&spaces);
-            state.file(&spaces, children.as_deref(), &filing);
+            state.file(&spaces, children.as_deref(), (&filing, &nodes));
             fresh.insert(state)
         };
 
         if any_uncullable_cam || building_opt_out {
-            state.show_all(*root_visibility, &mut pieces);
+            state.show_all(*root_visibility, &mut pieces, &nodes);
         } else {
             let world_from_local = b_tf.to_matrix();
             let local_from_world = world_from_local.inverse();
@@ -746,7 +844,7 @@ fn cull_building_portals(
                     )
                 })
                 .collect();
-            state.cull(views, *root_visibility, &mut pieces);
+            state.cull((views, shut), (*root_visibility, &nodes), &mut pieces);
         }
         if let Some(state) = fresh {
             commands.entity(root).insert(state);

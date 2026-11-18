@@ -1874,8 +1874,11 @@ impl Default for AshlarInstanceOverrides {
     }
 }
 
-/// Pack a piece's building base height (`0.125 m` steps across `[-127.875, 383.75] m`)
+/// Pack a piece's building base height (`0.125 m` steps across `[-127.875, 383.625] m`)
 /// and optional [`AshlarInstanceOverrides`] into a 32-bit [`MeshTag`].
+///
+/// The height code stays within `1..=4093`: `0xffe` is [`SWAY_TAG_CODE`] and
+/// `0xfff` says there is no gradient.
 #[must_use]
 #[allow(
     clippy::cast_possible_truncation,
@@ -1893,7 +1896,7 @@ pub fn pack_instance_tag(
     let y_code: u32 = if !has_gradient {
         0x0fff
     } else if let Some(y) = base_y {
-        ((y * 8.0).round() + 1024.0).clamp(1.0, 4094.0) as u32
+        ((y * 8.0).round() + 1024.0).clamp(1.0, 4093.0) as u32
     } else {
         0
     };
@@ -1928,6 +1931,26 @@ pub fn base_tag(y: f32) -> u32 {
     pack_instance_tag(Some(y), true, None)
 }
 
+/// The height code of a [`MeshTag`] that says the piece sways in the wind and
+/// has no height gradient.
+///
+/// The surface shader reads it in the vertex stage and turns the piece about
+/// its mesh origin, which is its joint's pivot, around the mesh's +X, by an
+/// angle the vertex's wind weight scales. No height is ever packed to it.
+pub const SWAY_TAG_CODE: u32 = 0xffe;
+
+/// The [`MeshTag`] of a swaying piece: the sway code and the root's
+/// overrides, with no height.
+#[must_use]
+pub fn sway_tag(overrides: Option<&AshlarInstanceOverrides>) -> u32 {
+    (pack_instance_tag(Some(0.0), true, overrides) & !0xfff) | SWAY_TAG_CODE
+}
+
+/// On a piece of a swing joint, which the surface shader sways in the wind.
+/// The plugin tags it with [`sway_tag`] in place of a base height.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct AshlarSway;
+
 /// Marks a root whose base has been measured from every piece's bounds, so
 /// [`tag_bases`] only looks at it again when it moves.
 #[derive(Component)]
@@ -1958,6 +1981,12 @@ fn lowest_y(global: &GlobalTransform, aabb: &Aabb) -> f32 {
 /// group. A root is measured once its pieces all carry bounds (a cooked file
 /// records them, an old one has them computed a frame later), and again when
 /// it moves.
+///
+/// The pieces of joint and shard entities ([`AshlarNode`](crate::joints::AshlarNode))
+/// are tagged as the root's own are. A joint's pieces count toward the base,
+/// a shard's do not, since a shard spawned on the ground would otherwise move
+/// the base of a whole building. A swing's pieces ([`AshlarSway`]) take
+/// [`sway_tag`] instead.
 #[allow(clippy::needless_pass_by_value, reason = "Bevy system parameters")]
 fn tag_bases(
     mut commands: Commands,
@@ -1977,21 +2006,37 @@ fn tag_bases(
     >,
     meshes: Query<(&GlobalTransform, Option<&Aabb>), With<Mesh3d>>,
     pieces: Query<
-        Option<&MeshTag>,
+        (Option<&MeshTag>, Has<AshlarSway>),
         Or<(
             With<MeshMaterial3d<AntiTilingMaterial>>,
             With<MeshMaterial3d<TerrainSplatMaterial>>,
         )>,
     >,
+    nodes: Query<(&Children, Has<crate::fracture::AshlarShard>), With<crate::joints::AshlarNode>>,
 ) {
     for (root, global, children, overrides, flat, measured) in &roots {
         let ov_changed = overrides.as_ref().is_some_and(DetectChanges::is_changed);
         if measured && !global.is_changed() && !children.is_changed() && !ov_changed {
             continue;
         }
+        // The root's own pieces, then those of its joints and shards, each
+        // with whether it counts toward the base.
+        let walked: Vec<(Entity, bool)> =
+            children
+                .iter()
+                .flat_map(|child| {
+                    let under = nodes.get(child).ok();
+                    std::iter::once((child, true)).chain(under.into_iter().flat_map(
+                        |(pieces, shard)| pieces.iter().map(move |piece| (piece, !shard)),
+                    ))
+                })
+                .collect();
         let mut all_bounded = true;
         let mut lowest: Option<f32> = None;
-        for child in children.iter() {
+        for &(child, counts) in &walked {
+            if !counts {
+                continue;
+            }
             if let Ok((at, aabb)) = meshes.get(child) {
                 let y = if let Some(aabb) = aabb {
                     lowest_y(at, aabb)
@@ -2004,11 +2049,13 @@ fn tag_bases(
         }
         let base = lowest.unwrap_or_else(|| global.translation().y);
         let tag = pack_instance_tag(Some(base), !flat, overrides.as_deref());
-        for child in children.iter() {
-            if let Ok(have) = pieces.get(child)
-                && have.is_none_or(|t| t.0 != tag)
-            {
-                commands.entity(child).insert(MeshTag(tag));
+        let swaying = sway_tag(overrides.as_deref());
+        for &(child, _) in &walked {
+            if let Ok((have, sways)) = pieces.get(child) {
+                let tag = if sways { swaying } else { tag };
+                if have.is_none_or(|t| t.0 != tag) {
+                    commands.entity(child).insert(MeshTag(tag));
+                }
             }
         }
         if all_bounded && !measured {
