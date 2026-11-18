@@ -168,11 +168,11 @@ pub const SCENES: [DemoScene; 12] = [
         pitch: 0.32,
     },
     DemoScene {
-        name: "stone-keep",
-        title: "Stone keep",
-        blurb: "A walkable tower keep with a gate porch, machicolations, a stair turret and rooms.",
+        name: "keep-yard",
+        title: "Keep with a working yard",
+        blurb: "A walkable tower keep whose gates open and shut, beside a yard with a turning windmill, a sliding gate, banners in the wind and crates and a wall to break.",
         night: false,
-        distance: 1.35,
+        distance: 0.95,
         pitch: 0.30,
     },
     DemoScene {

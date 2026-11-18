@@ -20,7 +20,7 @@ mkdir -p "$out"
 frames() {
     taskset -c "$cpus" "$bin/scene-frames" --out "$out/frames.jsonl" "$@" 2>/dev/null | grep '^{' || echo "failed: $*"
 }
-for scene in hero-gallery metropolis stone-keep timber-cottage stone-bridge city-block city-alley city-landmark corporate-block interior scifi-colony scifi-outpost; do
+for scene in hero-gallery metropolis keep-yard timber-cottage stone-bridge city-block city-alley city-landmark corporate-block interior scifi-colony scifi-outpost; do
     frames --scene "$scene"
 done
 frames --scene metropolis --day

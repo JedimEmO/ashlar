@@ -16,6 +16,7 @@ pub mod scifi;
 pub mod sheet;
 pub mod villa;
 pub mod world;
+pub mod yard;
 use ashlar::{
     Building, BuildingBuilder, Collision, Element, Geometry, Instance, Part, PartBuilder, Pose,
     Socket, ValidationError,
@@ -53,6 +54,10 @@ pub enum Scene {
     /// Walkable two-storey medieval tower keep with a gate porch, machicolated
     /// parapet, stair turret and crow-stepped slate roof.
     StoneKeep,
+    /// The stone keep with a working yard: gate leaves and a postern on
+    /// hinges, banners in the wind, a post mill whose sails turn, a sliding
+    /// gate, and crates and a wall section that break.
+    KeepYard,
     /// Twin-arch medieval stone bridge with voussoir rings, pointed cutwaters and a humpback sett-paved deck.
     StoneBridge,
     /// Every piece of the frontier sci-fi kit, in two rows.
@@ -84,7 +89,7 @@ pub enum Scene {
 impl Scene {
     /// Every scene: the name the preview and the content step use, the scene,
     /// and a heading for the gallery.
-    pub const ALL: [(&'static str, Self, &'static str); 26] = [
+    pub const ALL: [(&'static str, Self, &'static str); 27] = [
         ("basic", Self::Basic, "Primitive fixture"),
         ("facade", Self::Facade, "Facade bay"),
         ("entrance", Self::Entrance, "Service entrance"),
@@ -119,6 +124,7 @@ impl Scene {
             Self::StoneKeep,
             "Fortified medieval stone keep with furnished rooms",
         ),
+        ("keep-yard", Self::KeepYard, "Keep with a working yard"),
         (
             "stone-bridge",
             Self::StoneBridge,
@@ -532,8 +538,10 @@ pub fn building(scene: Scene) -> Result<Building, ValidationError> {
         Scene::Villa => return villa::building(),
         Scene::TimberCottage => return cottage::building(),
         Scene::StoneKeep => return keep::building(),
+        Scene::KeepYard => return yard::building(),
         Scene::StoneBridge => return hamlet::stone_arch_bridge(),
         Scene::HeroGallery => return hero_gallery::building(),
+        Scene::Basic => return example::building(),
         Scene::ScifiKit => return scifi::kit_scene(),
         Scene::ScifiOutpost => return scifi::outpost(),
         Scene::ScifiColony => return scifi::colony(),
@@ -547,9 +555,6 @@ pub fn building(scene: Scene) -> Result<Building, ValidationError> {
             return city_scene(scene);
         }
         _ => {}
-    }
-    if scene == Scene::Basic {
-        return example::building();
     }
     let mut builder = kit(match scene {
         Scene::Facade => "study:facade-specimen",

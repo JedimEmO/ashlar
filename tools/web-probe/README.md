@@ -43,7 +43,7 @@ One JSON file and one PNG per run go to `target/web-probe/results/`.
 
 ```sh
 node tools/web-probe/probe.mjs --build fixed --scene metropolis --uncapped
-node tools/web-probe/probe.mjs --build fixed --scene stone-keep --uncapped --profile
+node tools/web-probe/probe.mjs --build fixed --scene keep-yard --uncapped --profile
 node tools/web-probe/probe.mjs --build fixed --scene city-alley --phone --uncapped
 ```
 

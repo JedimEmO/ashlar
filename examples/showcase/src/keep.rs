@@ -10,8 +10,9 @@
 //!   round-headed windows in the hall storey, each with jamb stones, a head,
 //!   a weathered sill, a swept hood mould and iron saddle bars,
 //! - a projecting gate porch with jamb stones, imposts, eleven voussoirs, an
-//!   extruded hood mould and a pair of boarded, iron-strapped oak leaves
-//!   standing open,
+//!   extruded hood mould and a pair of boarded, iron-strapped oak leaves on
+//!   hinges, authored shut and standing open when the keep spawns,
+//! - two banners on iron rods on the front face, swaying in the wind,
 //! - stepped machicolation corbels carrying an arcaded parapet with merlons
 //!   2.0 m above the wall walk, crenels 0.73 to 0.88 m wide and weathered
 //!   copes,
@@ -30,8 +31,8 @@ use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 use ashlar::glam::{DMat3, DQuat, DVec3};
 use ashlar::{
     ArchStyle, Axis, Binding, Building, Collision, Cutout, DoorSpec, Element, Floorplan, Geometry,
-    Instance, LoftStation, MergeGroup, ParamValue, Part, Pose, Profile2D, Railing, RoomSpec, Stair,
-    StoreyPlan, UvMode, UvTransform, ValidationError, WindowSpec, ZoneId,
+    Instance, Joint, LoftStation, MergeGroup, ParamValue, Part, Pose, Profile2D, Railing, RoomSpec,
+    Stair, StoreyPlan, UvMode, UvTransform, ValidationError, WindowSpec, ZoneId,
 };
 
 use crate::furnishings::{
@@ -329,6 +330,7 @@ pub fn building() -> Result<Building, ValidationError> {
         .material("book_red", "showcase:book-red")
         .material("book_blue", "showcase:book-blue")
         .material("embers", "showcase:embers")
+        .material("banner", "library:woven-banner")
         .storey(ground)
         .storey(upper)
         .into_builder()?
@@ -378,7 +380,16 @@ pub fn building() -> Result<Building, ValidationError> {
         .instance(Instance::new("roof", "keep:roof").group("roof"))
         .part(roof_slope()?)
         .part(loop_surround()?)
-        .part(light_surround()?);
+        .part(light_surround()?)
+        .part(banner()?);
+
+    for (id, along) in BANNERS {
+        builder = builder.instance(
+            Instance::new(id, "keep:banner")
+                .placed(Face::Front.pose(along, BANNER_Y))
+                .group("upper"),
+        );
+    }
 
     for (index, pose) in roof_slope_poses().into_iter().enumerate() {
         builder = builder.instance(
@@ -912,17 +923,17 @@ fn light_surround() -> Result<Part, ValidationError> {
         .build()
 }
 
-/// One leaf of a boarded oak door, `width` wide, hung on `hinge` and running
-/// toward `side` (-1 or +1) in X, 0.08 m thick toward `+Z`, opened `open`
-/// radians about the hinge. A `rounded` leaf is half of a round arch springing
-/// at `spring`; otherwise it is `spring` tall. Returns the leaf and its iron.
+/// One leaf of a boarded oak door, shut, `width` wide, hung on `hinge` and
+/// running toward `side` (-1 or +1) in X, 0.08 m thick toward `+Z`. A joint
+/// framed at `hinge` opens it. A `rounded` leaf is half of a round arch
+/// springing at `spring`; otherwise it is `spring` tall. Returns the leaf and
+/// its iron.
 fn door_leaf(
     hinge: Pose,
     width: f64,
     spring: f64,
     side: f64,
     rounded: bool,
-    open: f64,
 ) -> (Geometry, Geometry) {
     let t = 0.08;
     let full = if rounded {
@@ -979,15 +990,14 @@ fn door_leaf(
             Pose::at([side * 0.04, y + 0.0275, -0.028]).rotated(DQuat::from_rotation_x(FRAC_PI_2)),
         ));
     }
-    let swing = hinge.compose(Pose::default().rotated(DQuat::from_rotation_y(open)));
-    let iron = Geometry::union_all(straps).placed(swing);
-    (leaf.placed(swing), iron)
+    let iron = Geometry::union_all(straps).placed(hinge);
+    (leaf.placed(hinge), iron)
 }
 
 /// The gate porch: a projecting frontispiece with a round arch of eleven
 /// voussoirs on moulded imposts and jamb stones, an extruded hood mould, a
-/// weathered cope, entrance steps, the two open oak leaves and a cresset to
-/// either side. In building space.
+/// weathered cope, entrance steps, the two oak leaves on their hinges and a
+/// cresset to either side. In building space.
 #[allow(
     clippy::too_many_lines,
     reason = "the porch's masonry, arch, leaves and lamps are one composition"
@@ -1139,16 +1149,16 @@ fn gate() -> Result<Part, ValidationError> {
         [GATE_X + r_in + 0.05, GROUND_Y, Z0 + 0.02],
     );
 
-    // Two oak leaves standing open into the passage.
+    // Two oak leaves, authored shut across the passage and hung on hinges
+    // that stand them open into it when the keep spawns. A shut leaf blocks
+    // the gate and shuts its portal; an open one does neither.
     let leaf_spring = SPRING - GROUND_Y;
     let leaf_w = GATE_W * 0.5 - 0.01;
     let hinge_z = Z0 + 0.07;
     let at_l = Pose::at([GATE_X - leaf_w, GROUND_Y, hinge_z]);
     let at_r = Pose::at([GATE_X + leaf_w, GROUND_Y, hinge_z]);
-    let (leaf_l, iron_l) = door_leaf(at_l, leaf_w, leaf_spring, 1.0, true, -1.25);
-    let (leaf_r, iron_r) = door_leaf(at_r, leaf_w, leaf_spring, -1.0, true, 1.15);
-    let leaves = leaf_l.union(leaf_r);
-    let leaf_iron = iron_l.union(iron_r);
+    let (leaf_l, iron_l) = door_leaf(at_l, leaf_w, leaf_spring, 1.0, true);
+    let (leaf_r, iron_r) = door_leaf(at_r, leaf_w, leaf_spring, -1.0, true);
 
     // Cressets on iron brackets either side of the porch.
     let mut lamp_iron = Vec::new();
@@ -1239,15 +1249,44 @@ fn gate() -> Result<Part, ValidationError> {
                 .collision(Collision::Bounds),
         )
         .element(
-            Element::new("gate_leaves", leaves, "door")
+            Element::new("leaf_west", leaf_l, "door")
                 .uv(UvMode::Box)
                 .uv_transform(UvTransform::default().rotated(90.0))
-                .standalone(),
+                .collision(Collision::Bounds)
+                .lod_size(0.0)
+                .on_joint("leaf-west"),
         )
         .element(
-            Element::new("gate_iron", leaf_iron, "metal")
+            Element::new("iron_west", iron_l, "metal")
                 .uv(UvMode::Box)
-                .standalone(),
+                .lod_size(0.0)
+                .on_joint("leaf-west"),
+        )
+        .element(
+            Element::new("leaf_east", leaf_r, "door")
+                .uv(UvMode::Box)
+                .uv_transform(UvTransform::default().rotated(90.0))
+                .collision(Collision::Bounds)
+                .lod_size(0.0)
+                .on_joint("leaf-east"),
+        )
+        .element(
+            Element::new("iron_east", iron_r, "metal")
+                .uv(UvMode::Box)
+                .lod_size(0.0)
+                .on_joint("leaf-east"),
+        )
+        // The west leaf opens by a negative turn about its hinge and the east
+        // leaf by a positive one, so both swing their free edges inward.
+        .joint(
+            Joint::hinge("leaf-west", at_l, Axis::Y, [-1.6, 0.0])
+                .starting_at(-1.25)
+                .closing("front-gate"),
+        )
+        .joint(
+            Joint::hinge("leaf-east", at_r, Axis::Y, [0.0, 1.6])
+                .starting_at(1.15)
+                .closing("front-gate"),
         )
         .element(
             Element::new("cressets", Geometry::union_all(lamp_iron), "metal")
@@ -1265,7 +1304,7 @@ fn gate() -> Result<Part, ValidationError> {
 
 /// The back door's surround, in the back face's frame at the threshold:
 /// jamb stones, a lintel with a segmental head, a hood mould, a step and an
-/// oak leaf standing open.
+/// oak leaf on a hinge, authored shut and standing open when spawned.
 fn postern() -> Result<Part, ValidationError> {
     let depth = [-0.10, 0.04];
     let head_y = POSTERN_H - 0.20;
@@ -1288,14 +1327,7 @@ fn postern() -> Result<Part, ValidationError> {
     stones.push(lintel);
     let step = block([-0.80, -GROUND_Y, -0.06], [0.80, 0.0, 0.48], 0.015);
     let hinge = Pose::at([POSTERN_W * 0.5 - 0.01, 0.0, -0.15]);
-    let (leaf, iron) = door_leaf(
-        hinge,
-        POSTERN_W - 0.02,
-        POSTERN_H - 0.01,
-        -1.0,
-        false,
-        -1.35,
-    );
+    let (leaf, iron) = door_leaf(hinge, POSTERN_W - 0.02, POSTERN_H - 0.01, -1.0, false);
     Part::builder("keep:postern")
         .element(
             Element::new("postern_stones", Geometry::union_all(stones), "dressed").uv(UvMode::Box),
@@ -1317,13 +1349,55 @@ fn postern() -> Result<Part, ValidationError> {
             Element::new("postern_leaf", leaf, "door")
                 .uv(UvMode::Box)
                 .uv_transform(UvTransform::default().rotated(90.0))
-                .standalone(),
+                .collision(Collision::Bounds)
+                .lod_size(0.0)
+                .on_joint("leaf"),
         )
         .element(
             Element::new("postern_iron", iron, "metal")
                 .uv(UvMode::Box)
+                .lod_size(0.0)
+                .on_joint("leaf"),
+        )
+        .joint(
+            Joint::hinge("leaf", hinge, Axis::Y, [-1.6, 0.0])
+                .starting_at(-1.35)
+                .closing("postern-door"),
+        )
+        .build()
+}
+
+/// Height of the banner rods on the front face, in the hall storey.
+const BANNER_Y: f64 = 5.0;
+
+/// Where along the front face the two banners hang: clear of the hall
+/// windows' surrounds, the gate porch and the cressets beside it.
+const BANNERS: [(&str, f64); 2] = [("banner_west", 0.40), ("banner_east", 4.80)];
+
+/// A banner on an iron rod, in a face frame at the rod's root: `+X` along the
+/// wall, `+Z` out of it. The rod runs 1.70 m out of the wall; the cloth, 0.90
+/// by 2.40 m, hangs under it from 0.70 to 1.60 m out.
+///
+/// The cloth sways on a flexing swing whose axis is the rod. A turn about the
+/// rod keeps every point of the cloth as far from the wall as it hangs, so
+/// the wind moves the hem along the wall and never into it.
+fn banner() -> Result<Part, ValidationError> {
+    let rod = cut_box([-0.015, -0.015, -0.05], [0.015, 0.015, 1.70]);
+    let cloth = cut_box([-0.0075, -2.42, 0.70], [0.0075, -0.02, 1.60]);
+    // The swing frame's +X along the rod, so -Y stays down.
+    let frame = Pose::at([0.0, 0.0, 1.15]).rotated(DQuat::from_rotation_y(-FRAC_PI_2));
+    Part::builder("keep:banner")
+        .element(
+            Element::new("rod", rod, "metal")
+                .uv(UvMode::Box)
                 .standalone(),
         )
+        .element(
+            Element::new("cloth", cloth, "banner")
+                .uv(UvMode::Box)
+                .on_joint("banner"),
+        )
+        .joint(Joint::swing("banner", frame, 0.15).flexing())
         .build()
 }
 

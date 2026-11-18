@@ -1,7 +1,7 @@
 //! The demo's entry point: options from the command line natively, and from
 //! the page's query string in a browser, so `?scene=city-alley&night=1` opens
 //! the demo on one view.
-use ashlar_web::{LodView, Maps, Options, Quality};
+use ashlar_web::{Doors, LodView, Maps, Options, Quality};
 
 /// Fold one `key`/`value` pair into the options. Both sources speak the same
 /// keys, so a native flag and a query parameter are one vocabulary.
@@ -60,6 +60,19 @@ fn set(options: &mut Options, key: &str, value: &str) -> Result<(), String> {
                 "astc" => Maps::Astc,
                 _ => return Err(format!("maps wants auto, raw, bc or astc, not {value:?}")),
             }
+        }
+        "doors" => {
+            options.doors = Some(match value {
+                "open" => Doors::Open,
+                "shut" => Doors::Shut,
+                _ => return Err(format!("doors wants open or shut, not {value:?}")),
+            });
+        }
+        "break" => {
+            if value != "all" {
+                return Err(format!("break wants all, not {value:?}"));
+            }
+            options.break_all = true;
         }
         "assets" => options.assets = Some(value.to_owned()),
         "screenshot" => options.screenshot = Some(value.to_owned()),
@@ -151,6 +164,8 @@ Usage: ashlar-web [OPTIONS]
   --quality NAME      Draw as for a desktop (full) or a phone (handheld)
   --maps auto|raw|bc|astc
                       Load the raw, BC or ASTC maps (auto: by adapter)
+  --doors open|shut   Start every door and sliding gate open or shut
+  --break all         Start with everything that breaks broken
   --assets PATH       Asset root (default: target/web/assets)
   --screenshot PATH   Capture a loaded frame and exit
   -h, --help          Show this help
@@ -214,6 +229,19 @@ mod tests {
             assert_eq!(options.maps, maps);
         }
         assert!(set(&mut options, "maps", "etc2").is_err());
+    }
+
+    #[test]
+    fn doors_and_breaks_are_read_for_a_capture() {
+        let mut options = Options::default();
+        query_options(&mut options, "?scene=keep-yard&doors=shut&break=all");
+        assert_eq!(options.scene.as_deref(), Some("keep-yard"));
+        assert_eq!(options.doors, Some(Doors::Shut));
+        assert!(options.break_all);
+        set(&mut options, "doors", "open").expect("open is a state");
+        assert_eq!(options.doors, Some(Doors::Open));
+        assert!(set(&mut options, "doors", "ajar").is_err());
+        assert!(set(&mut options, "break", "some").is_err());
     }
 
     #[test]

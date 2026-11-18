@@ -3,7 +3,7 @@
 //! box: a weathered stone plinth, a close-studded oak frame of real section
 //! standing proud of lime-washed infill, moulded bressummer and wall plate,
 //! leaded casements set back in their reveals with weathered oak sills, plank
-//! doors on strap hinges, a pitched plain-tile roof with thickness, rafter
+//! doors on strap hinges that open inward, a pitched plain-tile roof with thickness, rafter
 //! feet, bargeboards, finials, ridge tiles and cast-iron rainwater goods, an
 //! external stone chimney breast with a brick shaft and pots, and a framed
 //! gabled porch on braced posts.
@@ -21,9 +21,9 @@ use std::f64::consts::{FRAC_PI_2, PI};
 
 use ashlar::glam::{DMat3, DQuat, DVec3};
 use ashlar::{
-    Building, Collision, Cutout, DoorSpec, Element, Floorplan, Geometry, Instance, MergeGroup,
-    Part, Pose, Profile2D, Railing, RoomSpec, Spine3D, Stair, StoreyPlan, UvMode, UvTransform,
-    ValidationError, WindowSpec, ZoneId,
+    Axis, Building, Collision, Cutout, DoorSpec, Element, Floorplan, Geometry, Instance, Joint,
+    MergeGroup, Part, Pose, Profile2D, Railing, RoomSpec, Spine3D, Stair, StoreyPlan, UvMode,
+    UvTransform, ValidationError, WindowSpec, ZoneId,
 };
 
 use crate::furnishings::{
@@ -1907,12 +1907,23 @@ fn sill(face: Face, u: [f64; 2], v0: f64) -> Geometry {
     )
 }
 
+/// How far an exterior door opens into the house, in radians: past square,
+/// so the leaf lies back toward the wall inside.
+const DOOR_OPEN: f64 = 1.75;
+
 /// Ledged plank doors set 65 mm back in their reveals, with strap hinges on
 /// pintles, a ring handle and a latch plate.
+///
+/// Each door is two elements, `leaf_<id>` and `iron_<id>`, on a hinge named
+/// after its opening. The leaves are authored shut, so a shut door blocks
+/// its doorway and shuts its portal; the hinge opens it inward by
+/// [`DOOR_OPEN`]. The plan's own shut leaf stands in for the doorway from the
+/// first coarse level, so both elements end at level zero.
 fn build_doors() -> Result<Part, ValidationError> {
-    let mut boards = Vec::new();
-    let mut iron = Vec::new();
+    let mut part = Part::builder("cottage:doors");
     for op in OPENINGS.iter().filter(|op| op.door) {
+        let mut boards = Vec::new();
+        let mut iron = Vec::new();
         let face = op.face;
         let [u0, u1] = op.u();
         let [v0, v1] = op.v();
@@ -1969,20 +1980,47 @@ fn build_doors() -> Result<Part, ValidationError> {
             Profile2D::circle(0.006, 6),
             Spine3D::Polyline { points: ring },
         ));
-    }
-    Part::builder("cottage:doors")
-        .element(
-            Element::new("leaves", Geometry::union_all(boards), "door")
+
+        // The hinge stands on the pintles' line, at the leaf's inner face
+        // (the ledges' back), so the leaf turns into the room clear of the
+        // reveal behind it.
+        let hinge = DVec3::from(face.point(u0 + 0.006, v0, -0.145));
+        let along = DVec3::from(face.point(1.0, 0.0, 0.0)) - DVec3::from(face.point(0.0, 0.0, 0.0));
+        let outward =
+            DVec3::from(face.point(0.0, 0.0, 1.0)) - DVec3::from(face.point(0.0, 0.0, 0.0));
+        // A positive turn about Y moves the free edge, which lies along the
+        // face from the hinge, along `Y x along`; inward is against `outward`.
+        let limits = if DVec3::Y.cross(along).dot(outward) < 0.0 {
+            [0.0, DOOR_OPEN]
+        } else {
+            [-DOOR_OPEN, 0.0]
+        };
+        part = part
+            .element(
+                Element::new(
+                    format!("leaf_{}", op.id),
+                    Geometry::union_all(boards),
+                    "door",
+                )
                 .uv(UvMode::Box)
                 .uv_transform(UvTransform::default().rotated(90.0))
-                .standalone(),
-        )
-        .element(
-            Element::new("ironwork", Geometry::union_all(iron), "metal")
+                .collision(Collision::Bounds)
+                .lod_size(0.0)
+                .on_joint(op.id),
+            )
+            .element(
+                Element::new(
+                    format!("iron_{}", op.id),
+                    Geometry::union_all(iron),
+                    "metal",
+                )
                 .uv(UvMode::Box)
-                .standalone(),
-        )
-        .build()
+                .lod_size(0.0)
+                .on_joint(op.id),
+            )
+            .joint(Joint::hinge(op.id, Pose::at(hinge.to_array()), Axis::Y, limits).closing(op.id));
+    }
+    part.build()
 }
 
 /// Two stone steps up to the back door's threshold, `+Z` outward.
@@ -2292,21 +2330,35 @@ impl Porch {
                     .uv(UvMode::Box)
                     .standalone(),
             )
+            // The bracket is fixed to the post. The lantern hangs from its tip
+            // and swings there, about the bracket's arm, so it moves along the
+            // wall and never into it.
+            .element(
+                Element::new("lantern_iron", bracket, "metal")
+                    .uv(UvMode::Box)
+                    .standalone(),
+            )
             .element(
                 Element::new(
-                    "lantern_iron",
-                    Geometry::union_all([bracket, cap, base].into_iter().chain(frame_bars)),
+                    "lantern_cage",
+                    Geometry::union_all([cap, base].into_iter().chain(frame_bars)),
                     "metal",
                 )
                 .uv(UvMode::Box)
-                .standalone(),
+                .on_joint("lantern"),
             )
             .element(
                 Element::new("lantern_light", glow, "embers")
                     .uv(UvMode::Box)
-                    .standalone()
+                    .on_joint("lantern")
                     .far(),
             )
+            .joint(Joint::swing(
+                "lantern",
+                // The swing frame's +X along the arm, out from the wall.
+                Pose::at([lx, 2.31, -0.25]).rotated(DQuat::from_rotation_y(FRAC_PI_2)),
+                0.12,
+            ))
             .build()
     }
 }

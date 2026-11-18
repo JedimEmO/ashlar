@@ -34,7 +34,7 @@ use ashlar_showcase::{self as showcase, Scene, library};
 const DEFAULT_SCENES: [&str; 18] = [
     "hero-gallery",
     "metropolis",
-    "stone-keep",
+    "keep-yard",
     "timber-cottage",
     "stone-bridge",
     "city-block",

@@ -2,13 +2,10 @@
 // `just budgets` (tools/web-probe/src/bin/budgets.rs says what each figure
 // counts). Written by `budgets propose`: a ceiling is the measurement plus
 // 10%, or an older, tighter ceiling the measurement still keeps under.
-// The content step's time is plus 100%, measured cold on 3 threads, the
-// recipe's default: 283 s with the ASTC copy (2026-11-14).
+// The content step's time is plus 100%, measured cold on 3 threads.
 #![enable(implicit_some)]
 (
-    content_seconds: 567.0,
-    // Inferred from a trunk build of 2026-11-13, not measured at this tree;
-    // `just budgets-propose --wasm target/web/dist` after `just site` measures it.
+    content_seconds: 551.0,
     wasm: (raw: 39826408, gzip: 13041784),
     assets_bytes: 231362284,
     gallery_raw: (disk: 51678910, gpu: 177244034),
@@ -81,6 +78,17 @@
                 (pieces: 5, batches: 5, materials: 4, meshes: 5, triangles: 184),
             ],
         ),
+        "keep-yard": (
+            cooked: (raw: 1358817, gzip: 831598),
+            maps_raw: (disk: 9951922, gpu: 44214896),
+            maps_bc: (disk: 6948955, gpu: 11054912),
+            maps_astc: (disk: 7001913, gpu: 11054912),
+            levels: [
+                (pieces: 184, batches: 159, materials: 19, meshes: 159, triangles: 44600),
+                (pieces: 77, batches: 61, materials: 11, meshes: 61, triangles: 15088),
+                (pieces: 40, batches: 27, materials: 9, meshes: 27, triangles: 3380),
+            ],
+        ),
         "metropolis": (
             cooked: (raw: 5361663, gzip: 2086034),
             maps_raw: (disk: 13791737, gpu: 78048859),
@@ -115,7 +123,7 @@
             ],
         ),
         "stone-bridge": (
-            cooked: (raw: 228903, gzip: 133227),
+            cooked: (raw: 228903, gzip: 133226),
             maps_raw: (disk: 5011495, gpu: 14994620),
             maps_bc: (disk: 3042816, gpu: 3749012),
             maps_astc: (disk: 3014293, gpu: 3749012),
@@ -123,17 +131,6 @@
                 (pieces: 13, batches: 13, materials: 6, meshes: 13, triangles: 8910),
                 (pieces: 11, batches: 11, materials: 5, meshes: 11, triangles: 7727),
                 (pieces: 6, batches: 6, materials: 4, meshes: 6, triangles: 1437),
-            ],
-        ),
-        "stone-keep": (
-            cooked: (raw: 1254178, gzip: 778293),
-            maps_raw: (disk: 9344948, gpu: 41908038),
-            maps_bc: (disk: 6609155, gpu: 10478020),
-            maps_astc: (disk: 6675330, gpu: 10478020),
-            levels: [
-                (pieces: 162, batches: 141, materials: 16, meshes: 141, triangles: 42974),
-                (pieces: 65, batches: 52, materials: 8, meshes: 52, triangles: 14726),
-                (pieces: 37, batches: 24, materials: 7, meshes: 24, triangles: 3209),
             ],
         ),
         "timber-cottage": (

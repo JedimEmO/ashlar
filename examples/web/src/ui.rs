@@ -6,6 +6,7 @@ use bevy_egui::{EguiContexts, EguiPrimaryContextPass, egui};
 
 use crate::{
     LodView, Mode, Quality, View,
+    articulated::{self, Articulated},
     camera::{NARROW, Rig},
     catalog,
     gallery::{BakeState, Gallery},
@@ -56,7 +57,7 @@ fn style(ctx: &egui::Context, quality: Quality) {
 }
 
 /// A section heading.
-fn heading(ui: &mut egui::Ui, text: &str) {
+pub(crate) fn heading(ui: &mut egui::Ui, text: &str) {
     ui.add_space(4.0);
     ui.label(egui::RichText::new(text).small().strong().color(ACCENT));
 }
@@ -76,6 +77,7 @@ fn panel(
     quality: Res<Quality>,
     mut folded: Local<bool>,
     mut was_narrow: Local<Option<bool>>,
+    mut articulated: Articulated,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
     if !*styled {
@@ -152,7 +154,7 @@ fn panel(
             egui::ScrollArea::vertical()
                 .auto_shrink([false, true])
                 .show(ui, |ui| match *mode {
-                    Mode::Scenes => scenes(ui, &mut view, &status, &mut rigs),
+                    Mode::Scenes => scenes(ui, &mut view, &status, &mut rigs, &mut articulated),
                     Mode::Materials => {
                         if let Some(mut gallery) = gallery {
                             materials(ui, &mut gallery);
@@ -166,7 +168,13 @@ fn panel(
 }
 
 /// The scene half of the panel.
-fn scenes(ui: &mut egui::Ui, view: &mut ResMut<View>, status: &Status, rigs: &mut Query<&mut Rig>) {
+fn scenes(
+    ui: &mut egui::Ui,
+    view: &mut ResMut<View>,
+    status: &Status,
+    rigs: &mut Query<&mut Rig>,
+    articulated: &mut Articulated,
+) {
     let current = catalog::SCENES[view.scene];
     heading(ui, "SCENE");
     let mut scene = view.scene;
@@ -230,6 +238,7 @@ fn scenes(ui: &mut egui::Ui, view: &mut ResMut<View>, status: &Status, rigs: &mu
     let Some(info) = &status.info else {
         return;
     };
+    articulated::section(ui, articulated);
     if let Some((low, high)) = info.storeys
         && high > low
     {

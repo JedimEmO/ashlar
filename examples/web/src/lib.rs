@@ -5,7 +5,8 @@
 //! the file-backed material library it wears through
 //! [`AshlarPlugin`](ashlar_bevy::prelude::AshlarPlugin) — the path a game ships,
 //! levels of detail and all — and lets a visitor orbit it, walk its streets,
-//! light it by night, cut its storeys away and see its level bands.
+//! light it by night, cut its storeys away, see its level bands, open and
+//! shut its doors and break what breaks.
 //! **Materials** shows the default library on a sphere, a wall and a floor,
 //! loaded from files like everything else; moving one of a material's
 //! parameters re-bakes its graph on the spot, single-threaded, which is the
@@ -18,6 +19,7 @@ use bevy::{asset::AssetMetaCheck, prelude::*};
 
 pub mod catalog;
 
+mod articulated;
 mod camera;
 #[cfg(not(target_arch = "wasm32"))]
 mod capture;
@@ -110,6 +112,17 @@ impl Maps {
     }
 }
 
+/// How a scene's doors stand when it spawns: every hinge and slider at its
+/// open limit, or shut. `doors` in the query string, or `--doors` natively,
+/// picks one; without it each joint starts where the recipe says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Doors {
+    /// Every hinge and slider at the limit farther from zero.
+    Open,
+    /// Every hinge and slider at zero, where it was authored.
+    Shut,
+}
+
 /// What a visitor has chosen. The UI writes it; the systems that act on it
 /// run when it changes.
 #[derive(Resource, Clone, Debug)]
@@ -153,6 +166,11 @@ pub struct Options {
     pub quality: Quality,
     /// Which copy of the maps to load.
     pub maps: Maps,
+    /// How the doors stand when a scene spawns, where given.
+    pub doors: Option<Doors>,
+    /// Break every breakable element as a scene spawns, its shards already
+    /// on the ground.
+    pub break_all: bool,
     /// Where the asset root is. Natively this defaults to the staging
     /// directory `just site` writes; in a browser it is `assets` beside the
     /// page and cannot be changed.
@@ -274,6 +292,9 @@ pub fn app(options: Options) -> App {
     .insert_resource(view)
     .insert_resource(options.quality)
     .insert_resource(options.maps)
+    // The library's own breeze, which sways the banners and lanterns and
+    // the trees' canopies.
+    .insert_resource(ashlar_bevy::prelude::AshlarWind::default())
     .insert_resource(if options.material.is_some() {
         Mode::Materials
     } else {
@@ -285,6 +306,7 @@ pub fn app(options: Options) -> App {
         scenes::plugin,
         streaming::plugin,
         gallery::plugin(options.material.clone(), options.params.clone()),
+        articulated::plugin(options.doors, options.break_all),
     ));
     if options.quality == Quality::Handheld {
         app.insert_resource(ashlar_bevy::prelude::SurfaceQuality::HANDHELD);

@@ -43,7 +43,7 @@ The browser build reads the same options from the page's query string:
 
 | Option | What it does |
 | --- | --- |
-| `scene` | `hero-gallery`, `metropolis`, `stone-keep`, `timber-cottage`, `stone-bridge`, `city-block`, `city-alley`, `city-landmark`, `corporate-block`, `interior`, `scifi-colony`, `scifi-outpost` |
+| `scene` | `hero-gallery`, `metropolis`, `keep-yard`, `timber-cottage`, `stone-bridge`, `city-block`, `city-alley`, `city-landmark`, `corporate-block`, `interior`, `scifi-colony`, `scifi-outpost` |
 | `night`, `day` | the lighting; each scene has its own default |
 | `material` | open on the material stage with this library material |
 | `param` | `name=value`, as if a slider had moved; colours are `r,g,b` linear |
