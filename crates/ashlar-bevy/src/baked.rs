@@ -1,7 +1,7 @@
 //! Cooked content as Bevy assets: the path a game ships.
 //!
 //! A content step cooks buildings and props to `.ashlar` files
-//! (`ashlar::CookedBuilding`, version 3) and materials to KTX2 maps beside a
+//! (`ashlar::CookedBuilding`, version 4) and materials to KTX2 maps beside a
 //! file-backed material library. [`AshlarPlugin`] teaches an app to load both
 //! through its [`AssetServer`] and to spawn what they describe:
 //!
@@ -149,7 +149,7 @@ pub const BUILDING_EXTENSION: &str = "ashlar";
 /// because a plain `.ron` belongs to whatever else a game reads as RON.
 pub const LIBRARY_EXTENSION: &str = "materials.ron";
 
-/// A cooked building or prop, as loaded from a version 3 `.ashlar` file.
+/// A cooked building or prop, as loaded from a version 4 `.ashlar` file.
 ///
 /// Its meshes have already been turned into render-world-only [`Mesh`]
 /// sub-assets (`building.ashlar#mesh3`) on the IO pool, so nothing but the
@@ -172,7 +172,7 @@ impl BakedBuildingAsset {
     ///
     /// # Errors
     ///
-    /// Returns an error if `bytes` is not a valid version 3 cooked `.ashlar`
+    /// Returns an error if `bytes` is not a valid version 4 cooked `.ashlar`
     /// container or if a mesh attribute cannot be uploaded.
     pub fn from_cooked_bytes(
         bytes: &[u8],
@@ -243,7 +243,7 @@ impl BakedBuildingAsset {
 #[derive(Asset, TypePath, Clone, Debug)]
 pub struct MaterialLibraryAsset(pub MaterialLibrary);
 
-/// Loads [`BakedBuildingAsset`]s from version 3 cooked `.ashlar` files.
+/// Loads [`BakedBuildingAsset`]s from version 4 cooked `.ashlar` files.
 ///
 /// Every mesh is decoded on the IO pool into a labelled sub-asset that only the
 /// render world keeps.

@@ -16,8 +16,10 @@ use crate::ContentError;
 
 /// Bumped whenever the same inputs would write different bytes: a change to
 /// how a set is grouped, named or encoded that the crate version would not
-/// catch during development.
-pub(crate) const FORMAT: u32 = 11;
+/// catch during development. At 12 since the cooked file went to version 4 for
+/// room outlines, so no cached version 3 file is replayed to a reader that
+/// refuses it.
+pub(crate) const FORMAT: u32 = 12;
 
 /// What one building bake/cook wrote: its triangle counts alongside its
 /// `.ashlar` and `.collision` payloads.

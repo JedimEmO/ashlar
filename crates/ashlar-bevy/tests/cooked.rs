@@ -1,4 +1,4 @@
-//! The cooked building (version 3) through the game path: a cooked mesh is the
+//! The cooked building (version 4) through the game path: a cooked mesh is the
 //! source mesh quantised, carries its render-world `Aabb` and the tangents the
 //! renderer used to compute at spawn, and refuses a library missing any bound
 //! material.

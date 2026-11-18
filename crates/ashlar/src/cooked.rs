@@ -1,4 +1,4 @@
-//! A building cooked for a game to draw: version 3 of the building file.
+//! A building cooked for a game to draw: version 4 of the building file.
 //!
 //! [`BakedBuilding`] is the whole of what a content step knows about a
 //! building: the recipe it was made from, a mesh for every part at every level
@@ -28,7 +28,7 @@
 //!
 //! # The container
 //!
-//! The same twelve identifying bytes as version 1, the version `3`, a RON
+//! The same twelve identifying bytes as version 1, the version `4`, a RON
 //! manifest and a binary table. A table record is a kind byte (0 a mesh, 1 a
 //! hull), a `u32` length and the bytes.
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -53,8 +53,11 @@ use crate::{
 /// [`CookedBuilding::read`] reads. Version 1 is the full file
 /// ([`crate::baked_file::VERSION`]). A reader of version 2 would draw a
 /// jointed element's mesh, which is in its joint's frame, at its part's
-/// origin, so it is refused one.
-pub const COOKED_VERSION: u32 = 3;
+/// origin, so it is refused one. Version 4 adds a room's plan
+/// [`outline`](Room::outline): a version 3 reader would refuse a manifest that
+/// carries one with a RON error, and the bump turns that into a plain
+/// refusal by version.
+pub const COOKED_VERSION: u32 = 4;
 
 /// One placement: where a part stands and which palette its slots wear.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -276,7 +279,7 @@ pub struct CookedBuilding {
     pub palettes: Vec<Vec<(String, u32)>>,
     /// Level zero first.
     pub levels: Vec<CookedLevel>,
-    /// The rooms the recipe declared.
+    /// The rooms the recipe declared, outlines included.
     pub rooms: Vec<Room>,
     /// Every portal, placed.
     pub portals: Vec<CookedPortal>,
@@ -560,7 +563,7 @@ impl CookedBuilding {
     }
 
     /// Whether `bytes` is a cooked building file this reader reads, from its
-    /// first sixteen bytes: the identifier and version 3.
+    /// first sixteen bytes: the identifier and version 4.
     #[must_use]
     pub fn is_cooked(bytes: &[u8]) -> bool {
         matches!(
@@ -575,7 +578,7 @@ impl CookedBuilding {
     /// # Errors
     ///
     /// Whatever the bytes cannot account for: the identifier, a version that is
-    /// not 3, a length past the end, a manifest that does not parse, a record
+    /// not 4, a length past the end, a manifest that does not parse, a record
     /// that does not decode, an index the manifest holds that names nothing, a
     /// jointed element with no joint on a placement of its part, or a shard
     /// with no volume.
@@ -1590,7 +1593,7 @@ fn fitted_building_bounds(baked: &BakedBuilding) -> [DVec3; 2] {
 }
 
 impl BakedBuilding {
-    /// Write the building as a version 3 file: the cooked form a game draws.
+    /// Write the building as a version 4 file: the cooked form a game draws.
     /// See [`CookedBuilding`] for what it holds and what it leaves out.
     ///
     /// # Errors
@@ -1889,7 +1892,7 @@ impl BakedBuilding {
 }
 
 impl Prop {
-    /// Write the prop as a cooked version 3 `.ashlar` file: quantised,
+    /// Write the prop as a cooked version 4 `.ashlar` file: quantised,
     /// `meshopt`-encoded meshes with tangents, colours, named vertex attributes,
     /// shadow flags, optional impostor level and root colliders, drawn by the
     /// same runtime path as a cooked building.

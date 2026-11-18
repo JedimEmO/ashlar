@@ -3,7 +3,7 @@ use std::{
     f64::consts::PI,
 };
 
-use glam::{DQuat, DVec3};
+use glam::{DQuat, DVec2, DVec3};
 use serde::{Deserialize, Serialize};
 
 use crate::geometry::Scope;
@@ -1320,10 +1320,16 @@ pub struct Room {
     /// placed portal is meant is the game's to resolve by position.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub portals: Vec<String>,
+    /// The room's plan in its own frame, `[x, z]`, counter-clockwise, inside
+    /// `[0, size[0]] × [0, size[2]]`. The room is then that prism, `size[1]` tall,
+    /// and `size` its bounding box. Empty for a box room, which is every room
+    /// written before this field existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outline: Vec<[f64; 2]>,
 }
 
 impl Room {
-    /// Declare a room with no placement, group or portals.
+    /// Declare a box room with no placement, group or portals.
     pub fn new(id: impl Into<String>, size: [f64; 3]) -> Self {
         Self {
             id: id.into(),
@@ -1331,7 +1337,16 @@ impl Room {
             pose: Pose::default(),
             group: None,
             portals: Vec::new(),
+            outline: Vec::new(),
         }
+    }
+
+    /// Give the room a plan outline; see [`Room::outline`]. `size` stays the
+    /// outline's bounding box, so set it to cover the outline.
+    #[must_use]
+    pub fn with_outline(mut self, outline: impl IntoIterator<Item = [f64; 2]>) -> Self {
+        self.outline = outline.into_iter().collect();
+        self
     }
 
     /// Place the room's minimum corner in building space.
@@ -1355,13 +1370,30 @@ impl Room {
         self
     }
 
-    /// Whether a building-space point lies in the room, boundary included.
+    /// Whether a building-space point lies in the room, boundary included: in
+    /// its box, or, for a room with an [`outline`](Room::outline), in its prism
+    /// (within 1e-9 m of the outline counts as on it).
     pub fn contains(&self, point: DVec3) -> bool {
         let local = self.pose.inverse().transform_point(point);
-        (0..3).all(|axis| local[axis] >= 0.0 && local[axis] <= self.size[axis])
+        if !(local.y >= 0.0 && local.y <= self.size[1]) {
+            return false;
+        }
+        if self.outline.is_empty() {
+            [0, 2]
+                .into_iter()
+                .all(|axis| local[axis] >= 0.0 && local[axis] <= self.size[axis])
+        } else {
+            let outline: Vec<DVec2> = self
+                .outline
+                .iter()
+                .map(|&[x, z]| DVec2::new(x, z))
+                .collect();
+            crate::footprint::ring_contains(&outline, DVec2::new(local.x, local.z))
+        }
     }
 
-    /// The eight corners in building space, for a game that draws the volume.
+    /// The eight corners of the room's bounding box in building space, for a
+    /// game that draws the volume.
     pub fn corners(&self) -> [DVec3; 8] {
         let mut corners = [DVec3::ZERO; 8];
         for (index, corner) in corners.iter_mut().enumerate() {
@@ -2421,8 +2453,54 @@ fn room_volumes(rooms: &[Room], groups: &BTreeMap<String, usize>) -> Result<(), 
         for portal in &room.portals {
             name(portal, &format!("{path}.portals"))?;
         }
+        if !room.outline.is_empty() {
+            room_outline(room, &format!("{path}.outline"))?;
+        }
     }
     Ok(())
+}
+
+/// A room's plan: a simple counter-clockwise ring inside its bounding box.
+fn room_outline(room: &Room, path: &str) -> Result<(), ValidationError> {
+    require(
+        room.outline.len() >= 3,
+        path,
+        "an outline needs at least 3 points",
+    )?;
+    require(
+        room.outline.iter().flatten().all(|value| value.is_finite()),
+        path,
+        "outline points must be finite",
+    )?;
+    let ring: Vec<DVec2> = room
+        .outline
+        .iter()
+        .map(|&[x, z]| DVec2::new(x, z))
+        .collect();
+    let n = ring.len();
+    require(
+        (0..n).all(|i| ring[i].distance(ring[(i + 1) % n]) >= 1e-3),
+        path,
+        "every outline edge must be at least 1 mm long",
+    )?;
+    require(
+        crate::footprint::ring_is_simple(&ring),
+        path,
+        "the outline crosses or touches itself",
+    )?;
+    require(
+        crate::footprint::ring_area(&ring) > 0.0,
+        path,
+        "the outline must wind counter-clockwise in [x, z], with positive area",
+    )?;
+    let [width, _, depth] = room.size;
+    require(
+        ring.iter().all(|p| {
+            (-1e-6..=width + 1e-6).contains(&p.x) && (-1e-6..=depth + 1e-6).contains(&p.y)
+        }),
+        path,
+        "the outline must lie inside the room's size, from its origin",
+    )
 }
 
 fn bindings(materials: &BTreeMap<String, Binding>, path: &str) -> Result<(), ValidationError> {

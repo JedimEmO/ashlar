@@ -95,12 +95,15 @@ mod cooked;
 mod cooked_mesh;
 mod coplanar;
 pub mod deform;
+pub mod facade;
 pub mod floorplan;
+pub mod footprint;
 pub mod fracture;
 mod geometry;
 mod ground;
 pub mod impostor;
 pub mod joint;
+pub mod layout;
 mod lod;
 pub mod loft;
 mod mesh;
@@ -111,6 +114,8 @@ pub mod profile;
 pub mod prop;
 mod recipe;
 mod retriangulate;
+pub mod roof;
+pub mod skeleton;
 pub mod spine;
 pub mod sweep;
 pub mod world;
@@ -136,6 +141,7 @@ pub use cooked_mesh::{
 pub use coplanar::{CoplanarOverlap, CoplanarTolerance};
 pub use deform::Deformer;
 pub use floorplan::{Cutout, DoorSpec, Floorplan, RoomSpec, StoreyPlan, WindowSpec};
+pub use footprint::{Footprint, FootprintEdge};
 pub use fracture::Fracture;
 pub use joint::{Joint, JointKind};
 pub use lod::{LodCell, LodPolicy, MIN_SEGMENTS, StandIn};
@@ -156,7 +162,7 @@ pub use ground::{
 pub use mesh::{
     FaceOrigin, FaceSource, GeometryMesher, GroupMesh, MeshError, PlacedGeometry, PortalShape,
     TriangleMesh, UvMode, UvTransform, VertexData, WELD_TOLERANCE, box_uvs, cylindrical_uvs,
-    planar_uvs, project_uvs, triplanar_uvs,
+    planar_uvs, project_uvs, slope_uvs, triplanar_uvs,
 };
 pub use meshed::{
     ElementCollider, ElementMesh, GroupBatch, InstanceCollider, MergedGroup, MeshKey,

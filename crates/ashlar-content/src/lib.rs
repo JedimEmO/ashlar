@@ -399,7 +399,7 @@ impl Content {
         self
     }
 
-    /// Whether to write each building as the cooked version 3 file a game
+    /// Whether to write each building as the cooked version 4 file a game
     /// draws (`true`, the default) or the full version 1 intermediate file
     /// (`false`). The cache keeps the full file either way, so cooking again
     /// costs the cook and not a meshing.
@@ -1219,7 +1219,7 @@ impl Content {
     }
 
     /// Cook `prop` and write it to `path`, relative to the root, as a cooked
-    /// version 3 `.ashlar` file.
+    /// version 4 `.ashlar` file.
     ///
     /// # Errors
     ///

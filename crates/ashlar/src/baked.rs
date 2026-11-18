@@ -104,7 +104,7 @@ pub enum BakedError {
     #[error("not a baked ashlar building")]
     Identifier,
     /// A version this reader does not read: [`BakedBuilding`] reads the full
-    /// file, version 1, and a cooked file, version 3, is a
+    /// file, version 1, and a cooked file, version 4, is a
     /// [`CookedBuilding`](crate::CookedBuilding), which reads no other.
     #[error("baked building version {0}; this reader reads version {VERSION}")]
     Version(u32),

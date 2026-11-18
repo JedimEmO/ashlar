@@ -611,6 +611,17 @@ pub enum UvMode {
         /// Horizontal scale factor multiplying arc length `s` into U repeats.
         u_scale: f64,
     },
+    /// Courses laid level on any slope: U along the face's level line, to the right as the face
+    /// is seen from outside, and V up its fall line, both in metres. V is height over the sine of
+    /// the pitch, so two faces of one pitch put one course at one height and their courses meet
+    /// at a hip. Right-handed on every face, like `Triplanar`, which it matches on vertical
+    /// faces. A face within 2 degrees of horizontal falls back to `Triplanar`.
+    ///
+    /// Its U runs the other way from a slope mapped `Planar` with no rotation, which mirrors a
+    /// pantile's roll; both handednesses exist on real roofs, and right-handed is the rule
+    /// everywhere else here. In a merged group it is read in the building frame, so V is height
+    /// above the building's origin there and above the part's origin standalone.
+    Slope,
 }
 
 fn default_uv_scale() -> [f64; 2] {
@@ -897,6 +908,21 @@ pub fn triplanar_uvs(points: [DVec3; 3]) -> Option<[[f64; 2]; 3]> {
     })
 }
 
+/// Lay courses level on a sloped face; see [`UvMode::Slope`]. Returns `None` for
+/// non-finite or degenerate triangles.
+pub fn slope_uvs(points: [DVec3; 3]) -> Option<[[f64; 2]; 3]> {
+    /// `cos(2°)`: a face whose normal is closer to vertical than this is a flat.
+    const FLAT: f64 = 0.999_390_827_019_095_7;
+    let normal = face_normal(points)?;
+    if normal.y.abs() > FLAT {
+        return triplanar_uvs(points);
+    }
+    // `Y × n`: level, and to the right of the fall line seen from outside.
+    let across = DVec3::new(normal.z, 0.0, -normal.x).try_normalize()?;
+    let up = (DVec3::Y - normal * normal.y).try_normalize()?;
+    Some(points.map(|p| [p.dot(across), p.y / up.y]))
+}
+
 /// Wrap a face around an axis; see [`UvMode::Cylindrical`]. Returns `None` for
 /// non-finite or degenerate triangles.
 pub fn cylindrical_uvs(points: [DVec3; 3], axis: Axis) -> Option<[[f64; 2]; 3]> {
@@ -974,6 +1000,7 @@ pub fn project_uvs(points: [DVec3; 3], mode: UvMode) -> Option<[[f64; 2]; 3]> {
         UvMode::Planar | UvMode::Intrinsic => planar_uvs(points),
         UvMode::Box => box_uvs(points),
         UvMode::Triplanar => triplanar_uvs(points),
+        UvMode::Slope => slope_uvs(points),
         UvMode::Cylindrical { axis } => cylindrical_uvs(points, axis),
         UvMode::TrimBand {
             v_min,
