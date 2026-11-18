@@ -1,7 +1,7 @@
 # ashlar-organic
 
-Seeded rocks, cliffs, trees, shrubs and deadwood for the [`ashlar`](https://github.com/JedimEmO/ashlar) content step.
-Each generator is a pure function from a spec to an `ashlar::prop::Prop`,
+Seeded rocks, cliffs, trees, shrubs, deadwood and ivy for the [`ashlar`](https://github.com/JedimEmO/ashlar) content step.
+Each generator is a pure function from a spec (and, for ivy, the building it grows on) to an `ashlar::prop::Prop`,
 which the content step cooks and `ashlar-bevy` draws like any other prop.
 It links no Bevy, does no file IO and links no solid kernel.
 
@@ -104,11 +104,64 @@ and each of its pieces reaches the ground.
 Where the simplifier pinches two close walls together, a level can keep a few edges that four triangles share;
 over 196 preset rocks surveyed the most any level kept was five, and an 80 m crag keeps about a dozen.
 
+## Ivy grown over a building
+
+Ivy is the one generator that needs something to grow on.
+`IvyHost::from_meshed` takes a meshed building's exterior pieces, glass left out,
+and a keep-out box round every portal (grown 15 cm in its plane, 60 cm either way through the wall) and every room.
+`grow_ivy` walks stems over that surface from the spec's roots and cooks them into a prop in the building's frame,
+so the prop is placed at the identity in the building it was grown on.
+`IvyHost::new` takes raw outward-wound triangles and keep-outs instead, for a host that is not a building.
+
+```rust
+use ashlar_organic::{IvyHost, IvySpec, grow_ivy};
+
+# fn ivy(meshed: &ashlar::MeshedBuilding) -> Result<ashlar::prop::Prop, ashlar::ValidationError> {
+let host = IvyHost::from_meshed(meshed);
+let spec = IvySpec::climbing("env:ivy", 7, vec![[0.3, 0.05, -0.1], [1.2, 0.05, -0.1]]);
+grow_ivy(&spec, &host)
+# }
+```
+
+Each root moves to the nearest face within 1 m and climbs from there;
+a root inside a solid, a plinth the wall it stands by runs down into, is skipped.
+A step goes 8 cm along the surface, pulled upward, carried on its last direction and turned a little at random,
+and finds the surface again by ray: a face ahead is an inner corner, a face below is the same wall or a curve,
+and a face back under the edge is an outer corner, which the stem wraps with an extra node off the arris.
+A step into a keep-out turns 40° either way and then 90°, so a stem slides along under a window until it clears the corner;
+a step above `max_height` turns 40° either way and then stops, which leaves the top edge ragged.
+Where the step runs into an underside that hangs over the face it left, a sill or a string course,
+the stem walks out along the underside and round its nose rather than back into the wedge.
+A step into a slot or wedge too tight for the thickest tube, the gap over an infill panel or the groove under a chamfer, is refused.
+Branches leave more often where a ray-traced probe sees more sky, and lean toward the brighter side.
+This is a walker, not botany: ivy here climbs and wraps, and does not hang or trail.
+
+Stems are tubes 6 mm off the surface, 2.5 mm thick at a tip and up to 1.4 cm at the root,
+by the stem metres downstream of each node.
+In an inner corner a tube stands that far off both faces, and near one it is pushed off the neighbouring face too.
+Leaves are sprig cards 3 cm off the surface, tilted out 20°, and a card that would come within 2 cm of the host
+or into a keep-out is dropped.
+A leaf's wind weight is at most 0.12, which sways it under 1 cm at the default wind, half its clearance.
+Occlusion is ray traced per vertex against the host and the near level's stems,
+so leaves under a sill or a cornice are darker than leaves in the open; the leaves do not shade each other.
+The prop has no collider.
+
+Triangles and vertices per level for the default spec's 36 m of stem from three roots on a plain 6 m wall:
+
+| Level | Stems | Leaves | Triangles | Vertices |
+| --- | --- | --- | --- | --- |
+| 0 | every stem, every node, 5, 4 or 3 sides | 3 x 3 cards, 8 triangles each | 6 763 | 5 565 |
+| 1 | main stems and their branches, every second node, 4 sides | every second card x 1.3, flat | 2 212 | 1 890 |
+| 2 | main stems, every fourth node, 3 sides | every fourth card x 1.6, flat | 501 | 567 |
+
+A coarse level keeps every node where the surface turns, so its tubes do not cut a corner or a column,
+and a host with many turns keeps more: on the stone keep's walls level 1 is 0.41 of level 0, and on a plain wall it is about a third.
+
 ## Layering
 
 ```text
 ashlar                 the domain: recipes, meshes, props, cooked files.
-  <- ashlar-organic    <- you are here. Rocks, cliffs, trees and deadwood.
+  <- ashlar-organic    <- you are here. Rocks, cliffs, trees, deadwood and ivy.
   <- ashlar-content    cooks props, buildings and worlds to .ashlar files.
   <- ashlar-bevy       loads and draws cooked files in Bevy.
 ```

@@ -308,23 +308,23 @@ impl Crown {
 
 /// One limb of a skeleton: spine samples of `(centre, radius, wind, ao)`.
 #[derive(Clone)]
-struct Limb {
-    spine: Vec<(DVec3, f64, f32, f32)>,
+pub(crate) struct Limb {
+    pub(crate) spine: Vec<(DVec3, f64, f32, f32)>,
     /// `0` trunk and roots, `1` scaffold limbs, `2` branches, `3` twigs.
-    level: u8,
+    pub(crate) level: u8,
     /// A surface root, which the far level leaves out.
-    root: bool,
+    pub(crate) root: bool,
     /// A fixed radial segment count at the nearest level of detail, or `None`
     /// to take it from the limb's radius.
-    segs: Option<u32>,
+    pub(crate) segs: Option<u32>,
     /// Horizontal directions of the roots whose buttresses swell this trunk's base.
-    buttress: Vec<DVec3>,
+    pub(crate) buttress: Vec<DVec3>,
     /// Height in metres over which the buttress lobes fade into the trunk.
-    buttress_height: f64,
+    pub(crate) buttress_height: f64,
     /// The old five-lobed flute on the first two rings.
-    flute: bool,
+    pub(crate) flute: bool,
     /// Sky factor per ring, multiplied into the normal-based sky term.
-    sky: Vec<f32>,
+    pub(crate) sky: Vec<f32>,
 }
 
 /// The wood of a tree, as limbs, before it is meshed at a level of detail.
@@ -430,7 +430,7 @@ fn limb_segments(limb: &Limb, lod: u8) -> u32 {
         .clamp(3.0, caps[usize::from(limb.level.min(3))]) as u32
 }
 
-struct WoodMeshBuilder {
+pub(crate) struct WoodMeshBuilder {
     mesh: TriangleMesh,
     ao_sky: Vec<[f32; 2]>,
     curv: Vec<f32>,
@@ -438,7 +438,7 @@ struct WoodMeshBuilder {
 }
 
 impl WoodMeshBuilder {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             mesh: TriangleMesh::default(),
             ao_sky: Vec::new(),
@@ -464,7 +464,7 @@ impl WoodMeshBuilder {
         clippy::too_many_lines,
         reason = "ring counts and shader vertex streams narrow smoothly to u32/f32"
     )]
-    fn push(&mut self, limb: &Limb, radial_segs: u32, ring_step: usize) {
+    pub(crate) fn push(&mut self, limb: &Limb, radial_segs: u32, ring_step: usize) {
         let mut rings: Vec<usize> = (0..limb.spine.len()).step_by(ring_step.max(1)).collect();
         if rings.last() != Some(&(limb.spine.len() - 1)) {
             rings.push(limb.spine.len() - 1);
@@ -640,7 +640,7 @@ impl WoodMeshBuilder {
         }
     }
 
-    fn finish(mut self) -> TriangleMesh {
+    pub(crate) fn finish(mut self) -> TriangleMesh {
         self.mesh
             .attributes
             .insert("ashlar:ao_sky".into(), VertexData::F32x2(self.ao_sky));
