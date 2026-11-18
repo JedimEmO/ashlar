@@ -15,7 +15,9 @@ So the web build has checks of its own, and they run without a GPU.
 | --- | --- | --- |
 | `just ci` | formatting, clippy, the test suite, the WebGL2 checks, each configuration a game compiles, rustdoc, `cargo deny` | the `CI` workflow, on every push and pull request |
 | `just webgl2` | every pipeline the plugin builds, written as WebGL2 GLSL; the real bind group layouts against WebGL2's limits | the `CI` workflow, on wgpu's noop device |
-| `just budgets` | what the web demo and the world scenes ship, against `tools/web-probe/budgets.ron` | the `Web` workflow |
+| `just budgets` | what the web demo and the world scenes ship, and what one chunk of the template's settlement spawns, against `tools/web-probe/budgets.ron` | the `Web` workflow |
+| `just slice-check` | the template's content step and its walker, run over the cooked settlement | the `Web` workflow, in release |
+| `just spikes` | the frame-time spikes of walking the settlement, against the `native` section of `budgets.ron` | a machine with a GPU, never CI |
 | `just web-smoke` | the built demo, loaded in headless Chrome | the `Web` workflow, on SwiftShader |
 | `just draw` | fixed studios drawn offscreen, with assertions on the pixels; then the WebGL2 checks on the real adapter | a machine with a GPU |
 | `just conformance` | the WGSL bake against the CPU bake, texel for texel | a machine with a GPU |
@@ -57,9 +59,10 @@ just budgets
 ```
 
 The recipe runs the web demo's content step cold into `target/budgets/assets`, timing it,
-and cooks the world scenes the demo does not carry into `target/budgets/showcase` with `scene-stats`:
-the villa, `metropolis-large`, `river-hamlet`, `river-kingdom`, `grove` and `alpine`.
-Then it reads what both wrote.
+cooks the world scenes the demo does not carry into `target/budgets/showcase` with `scene-stats`:
+the villa, `metropolis-large`, `river-hamlet`, `river-kingdom`, `grove` and `alpine`,
+and counts what the template's settlement spawns into `target/budgets/slice` with `slice-stats`.
+Then it reads what they wrote.
 For each scene it counts, per level of detail,
 the pieces, the distinct pairs of mesh and binding (the draws left if Bevy batched perfectly),
 the distinct bindings, the distinct meshes and the triangles of every piece,
@@ -110,9 +113,95 @@ What the run did not measure, such as the module without `--wasm`, keeps its old
 
 ### On CI
 
-The `Web` workflow runs the same check on a hosted runner, with the module included.
+The `Web` workflow runs the same check on a hosted runner, with the module included and the chunk figures.
 It prints the content step's time against its ceiling but does not fail on it (`--time-advisory`),
 because the ceiling was measured on a workstation and a runner's cores are slower by an amount nobody has measured yet.
+
+## The template settlement
+
+The template game streams a settlement of fifteen chunks, and three checks hold it.
+Two are in CI. The third needs a GPU, and says so.
+
+### What one chunk spawns
+
+A hitch while walking is a chunk spawn: its roots, its pieces and the materials they create.
+Milliseconds of that vary with the machine, but the work does not, so CI counts the work.
+
+```sh
+cargo build --release -p ashlar-web-probe --bin slice-stats
+target/release/slice-stats target/budgets/slice
+```
+
+`slice-stats` cooks the settlement with `integration_content::cook` into `target/budgets/slice/assets`,
+with the tree impostors and no material copies, caching bakes under `target/budgets/slice-cache`.
+Then it opens a headless app with `AshlarPlugin` over a library that wears every bound key as a plain colour,
+and spawns every file the manifest names twice.
+One root is near.
+The other carries `AshlarSpawnBeyond` at the load distance less the far ring's overhang, 80 m, as a far chunk's roots do.
+It counts the pieces, impostor quads included, and the joints under each root.
+A chunk's figures are the sum over its roots, the distinct materials its files bind, splat layers included,
+and the bytes of its terrain file and of each distinct structure and prop file it places.
+`target/budgets/slice/chunks.ron` holds the worst of each figure over the chunks, near and far.
+A cold cook takes about 13 seconds and a warm one about 3, on the workstation that wrote the budgets.
+
+`budgets check --chunks target/budgets/slice/chunks.ron` holds them to `chunk_spawns` in `budgets.ron`,
+and `just budgets` passes the flag.
+The figures are deterministic, so their ceilings sit 10 % above the measurement, like the cooked bytes,
+and a figure that measures nothing against a ceiling above nothing fails.
+`--only chunk_spawns` checks or proposes that section alone and needs no asset root.
+`propose --only` splices that block into the file and leaves every other line as it was.
+
+### The walker over the cooked files
+
+`tools/web-probe/tests/slice_walk.rs` builds the collision world from the cooked settlement as the game builds it
+and steps a `Walker` at a sixtieth of a second, steered at a point of its route two metres ahead.
+Its tests walk from the spawn to the keep gate, across the bridge, through the cottage's door shut and open, up the cottage's stair,
+and through the keep's gate shut and open.
+A shut door must stop the walker outside it, and an open one must let it in.
+Another test holds the game's `landmarks.rs` equal to the content's `settlement.rs`, since the game reads no file the content step does not write.
+The walks are `#[ignore]`d and meant for a release build:
+
+```sh
+just slice-check
+```
+
+The recipe also runs the content step's own ignored test, which cooks the world and reads the library back.
+The `Web` workflow runs the walks after the budgets, even when the budgets fail, because they read other files.
+
+`examples/integration-game` has tests of its own: `src/walk.rs` for each rule of the walker, `src/sky.rs`,
+and `tests/slice.rs` for the browser profile, the door key and the colliders following their roots.
+`the_template_game_links_no_kernel_no_graph_engine_and_no_physics_engine` in `crates/ashlar-bevy/tests/boundary.rs` reads
+`cargo tree -e normal -p integration-game` and refuses the kernel, the graph engine, the content step, the showcase and the physics crates.
+
+### Frame-time spikes, natively
+
+```sh
+just spikes
+```
+
+`world-frames --scene integration-settlement --segments walk` cooks the settlement, streams it as the game does,
+with every file held and a far ring to 300 m, and walks the camera along the route from the spawn over the bridge to the keep gate at 5 m/s.
+The recipe does it three times into `target/budgets/native.jsonl`, the first with `--recook`.
+Then `budgets check --only native --native target/budgets/native.jsonl --all` takes the median over the three runs of the worst hitch and of the 95th-percentile frame,
+and holds them to the `native` section of `budgets.ron`.
+A walk that opened no hitch window counts as passing.
+
+This is milliseconds on one workstation, so CI never runs it.
+`budgets check` without `--native` prints "native spikes: not measured in this run" and checks nothing in that section.
+The ceilings are the measurement plus 100 %, and the hitch ceiling is at least 33.3 ms.
+Rewrite them from a fresh run with `target/release/budgets propose --only native --native target/budgets/native.jsonl --write`.
+
+On the workstation that wrote them, an RTX 4090 over Vulkan drawing 1280 by 800 offscreen,
+each walk ran 2,965 frames and the median frame was about 4 ms.
+The worst hitch of the three walks was 5.2, 5.1 and 5.7 ms, and the 95th-percentile frame 4.8, 4.7 and 4.9 ms.
+That is the view `world-frames` draws, with its own sun and sky, and not the game's;
+the walk runs neither the game's day cycle nor its storm.
+
+### Looking at it
+
+`just slice-tour` writes nine 1280 by 800 stills into `target/slice/tour`, headless,
+and `integration-game --shot NAME --screenshot PATH` takes one.
+They are for a person or an agent looking at the settlement, and no test reads their pixels.
 
 ## The browser smoke test
 

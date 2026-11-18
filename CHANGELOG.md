@@ -12,6 +12,67 @@ been released yet, so this section is the whole story so far.
 
 ### Changed
 
+- **A streamed slice, a far ring and chunk-spawn gates** (2026-11-18, ADR 0009). Breaking
+  changes first, each with what replaces it.
+  - A streamed chunk is spawned `Visibility::Hidden` and shown on the frame its
+    terrain root has `AshlarSpawned` or `AshlarFailed`, which also puts
+    `AshlarChunkReady` on it. Code that reads a chunk's visibility before then
+    sees `Hidden`; wait for `AshlarChunkReady`.
+  - `AshlarWorld` and `AshlarLoadedChunks` have a field `far`; a struct literal
+    of either must give it. `AshlarWorld::new` sets `None`.
+  - `integration-content` is a library and a binary, and its step cooks a
+    streamed world under `world/` in place of `buildings/village.ashlar`. The
+    step never deletes a directory it did not write, so a checkout that ran the
+    old one keeps the old file; `rm -rf examples/integration-game/assets` clears it.
+  - `just budgets` also runs `slice-stats`, and `tools/web-probe/budgets.ron`
+    has `chunk_spawns` and `native` sections. A `budgets.ron` with no
+    `chunk_spawns` entry for `integration-settlement` fails the checked-in
+    test.
+- Added:
+  - `PropCollider::height_at(x, z)` and `normal_at(x, z)`: the ground a
+    `HeightField` draws, read off the triangle its checkerboard split puts under
+    the point, so exact on level 0 and not a blend of four corners.
+  - `ashlar_bevy::world`: `WorldFarRing` (`new`, `distance`, `overhang`,
+    `chunks_per_frame`), `AshlarWorld::far` and `with_far_ring`,
+    `AshlarLoadedChunks::far`, `AshlarFarChunk`, `AshlarChunkTerrain`,
+    `AshlarChunkReady` and `FAR_UNLOAD_FACTOR`. A chunk past the load distance
+    and within the ring is spawned far, nearest first within the ring's own
+    budget, and a chunk changing sides keeps the self it is leaving until the
+    other has `AshlarChunkReady`.
+  - `ashlar_bevy::baked::AshlarSpawnBeyond`: on a root, it spawns only the
+    pieces whose band reaches past its distance. A far chunk's roots carry it
+    at the load distance less the ring's overhang. The spawn also reads the
+    cached template by reference and clones only what it spawns.
+  - The integration template is the flagship slice. `integration-content` cooks
+    a settlement of fifteen 64 m chunks (`cook`, `CookOptions`, `Cooked`,
+    `structures`, `materials`, `shape_props`, `add_impostors`, `manifest_files`,
+    `bound_materials`, and `settlement::spec`): a river valley, a hamlet, a stone
+    bridge and a keep, with two tree species that end in impostors, and only the
+    materials its files bind. `integration-game` streams it with one
+    `AshlarWorld` and a far ring to 300 m, and walks it with a kinematic capsule
+    over the colliders the plugin spawns (`walk`, `colliders`), with doors on
+    `E`, a day and a storm (`sky`), portal culling, a loading screen and a HUD
+    (`hud`), and headless stills (`capture`). It links no kernel, no graph
+    engine and no physics engine, which `boundary.rs` holds.
+  - `index.html` and `Trunk.toml` for a browser build of the template,
+    `--webgl2-profile` to draw the browser's choices on a device held to WebGL2's
+    limits, and `cargo check --target wasm32-unknown-unknown -p integration-game`
+    in the Web workflow. The slice has been built with trunk and not yet opened
+    in a browser.
+  - `slice-stats` counts what each file of the settlement spawns, near and far,
+    headless, and `budgets check --chunks` holds the worst chunk to
+    `chunk_spawns`; `world-frames --scene integration-settlement` walks the
+    route from the spawn to the keep gate, every line now carries `p95_ms` and
+    `max_ms`, and `just spikes` holds the median worst hitch and 95th-percentile
+    frame to `native`, locally. `budgets` takes `--chunks`, `--native` and
+    `--only chunk_spawns|native`, and `propose --only` splices one section.
+  - `tools/web-probe/tests/slice_walk.rs` walks the cooked settlement: the route,
+    the bridge, both doors, the stair and the keep gate. The Web workflow runs it.
+  - The recipes `slice`, `slice-tour`, `slice-web`, `slice-serve`, `slice-check`
+    and `spikes`.
+  - [ADR 0009](docs/adr/0009-a-streamed-slice-and-its-walker.md), the integration
+    guide rewritten around the slice, and the template's README.
+
 - **Joints, sway and offline fracture** (2026-11-18, ADR 0008). Breaking
   changes first, each with what replaces it.
   - The cooked file is version 3 and version 2 is refused, so every cooked file

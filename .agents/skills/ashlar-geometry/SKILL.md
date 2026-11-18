@@ -303,7 +303,11 @@ placement belongs to the game that embeds the building.
   `ashlar_bevy::world::AshlarWorld`, which `AshlarPlugin`'s
   `WorldStreamingPlugin` drives. `examples/showcase/src/hero_gallery.rs` and
   `examples/showcase/src/world.rs` are the worked examples, and
-  `docs/guide/worlds.md` is the guide.
+  `docs/guide/worlds.md` is the guide. `examples/integration-content/src/settlement.rs`
+  is a `WorldSpec` a game streams and walks: `AshlarWorld::with_far_ring` draws
+  chunks past the load distance (their roots carry `AshlarSpawnBeyond`), a chunk
+  is hidden until its terrain has spawned, and `PropCollider::height_at` gives
+  the drawn ground under a point.
 - Attachment order in the file does not matter; cycles do. `build()` resolves
   attachments in dependency order, so a target may be declared later. `placed`
   after `attach` clears the attachment; `attach` after `placed` wins at build
@@ -325,7 +329,8 @@ A game does not mesh at play. A content step (`ashlar-content`, a small binary
 in the game's repository) meshes each building at every level of detail into a
 `.ashlar` file, and `ashlar_bevy::prelude::AshlarPlugin` draws it with each level
 in a `VisibilityRange` band. `docs/guide/integration.md` is the whole path, and
-`examples/integration-content` is the template. What that asks of an author:
+`examples/integration-content` is the template, and `examples/integration-game` streams
+and walks what it cooks (`cook` is its whole step as a function). What that asks of an author:
 
 - Levels come from `LodPolicy`, not decimation. Past 60 m,
   `LodPolicy::ladder()` drops interior elements and every element, union

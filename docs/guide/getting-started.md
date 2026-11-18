@@ -137,13 +137,14 @@ The real one is the game path.
 the split a game copies:
 
 ```sh
-cargo run --release -p integration-content   # bake the village's buildings and materials to files
-cargo run --release -p integration-game      # load them with AshlarPlugin and look
+cargo run --release -p integration-content   # cook a settlement's world, buildings and materials to files
+cargo run --release -p integration-game      # stream it with AshlarPlugin and walk it
 ```
 
 The content crate is where our wall would go.
-The game crate is one short `main.rs` around `AshlarPlugin` and an `AshlarBuilding`,
+The game crate streams the settlement with one `AshlarWorld` and walks it, on top of `AshlarPlugin`,
 and it compiles without the kernel or the graph engine.
+Its README has the controls, and [Shipping to a game](integration.md) is the path it follows.
 It still needs a C++ compiler, for `meshopt`, but not `cmake`.
 
 ## Where next

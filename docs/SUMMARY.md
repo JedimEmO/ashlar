@@ -30,6 +30,8 @@
   - [0005 Merged geometry and damage](adr/0005-merged-geometry-and-damage.md)
   - [0006 Baked buildings and levels of detail](adr/0006-baked-buildings-and-lod.md)
   - [0007 Props, cut-out materials and impostors](adr/0007-props-cutouts-and-impostors.md)
+  - [0008 Joints, sway and fracture](adr/0008-joints-sway-and-fracture.md)
+  - [0009 A streamed slice and its walker](adr/0009-a-streamed-slice-and-its-walker.md)
 
 ---
 

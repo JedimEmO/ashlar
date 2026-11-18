@@ -285,6 +285,18 @@ rendered and what is collided with are one set of vertices.
 This crate carries no solid kernel: it consumes meshes, whoever evaluated them.
 It does need a C++ compiler, through `ashlar`'s `meshopt`.
 
+## Spawning only what is drawn far away
+
+`AshlarSpawnBeyond(metres)` on an `AshlarBuilding` root spawns only the pieces that can be drawn at least that far away.
+A piece is left out when its `VisibilityRange`'s `end_margin.end` is at most the distance, before `Bands::Abrupt` cuts it.
+A piece with no band, an impostor quad whose band reaches past the distance and a stand-in's shadow copy spawn as usual,
+and so do the joints, colliders, rooms and breakables, so a far root still answers `AshlarJoints` and `AshlarColliders`.
+The spawn reads the component once, so adding it to a root that has spawned changes nothing until it spawns again.
+
+A streamed world puts it on every root of a far chunk, at its load distance less the far ring's overhang
+([the worlds guide](worlds.md#the-far-ring)).
+The spawn reads the cached template by reference and clones only what it spawns, so a far root, which spawns less, clones less.
+
 ## Joints and breakables
 
 Most of a spawned building's pieces hang straight under its root. Doors,

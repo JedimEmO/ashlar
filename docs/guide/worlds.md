@@ -7,8 +7,9 @@ portal culling and `AshlarLevelHold`.
 It assumes the split from [Shipping to a game](integration.md): a content step that writes files, and a game that loads them.
 
 All of this is newer than the building path and less proven.
-Streaming a world is held by unit tests and one headless test;
-no example, no demo and not the integration template streams one yet.
+Streaming a world is held by unit tests and headless tests,
+and the integration template streams one: a settlement of fifteen chunks that a walker crosses.
+The web demo streams none.
 [The roadmap](../roadmap.md) lists what is known to be missing.
 
 ## A rock, a tree, a chunk of ground
@@ -133,9 +134,41 @@ and `AshlarWorldAssets` on the world says which are held.
 
 So a chunk that streams in reads no structure or prop file, as long as its files were held in time.
 It still reads its terrain, which is one file per chunk and never held,
-so ground can arrive a frame or two after what stands on it.
+so the ground spawns a frame or two after what stands on it.
+Nothing on the chunk shows before it does: a streamed chunk is spawned `Visibility::Hidden`,
+and `reveal_chunks` shows it on the frame its terrain root has `AshlarSpawned` or `AshlarFailed`, putting `AshlarChunkReady` on it.
+A terrain that failed reveals the chunk too, with a warning, so one broken file does not hide a chunk's buildings for good.
 A material's maps load the first time something wearing it spawns, and stay loaded after.
-Nothing is drawn past the unload distance either: there are no merged far chunks and no impostors for world props yet.
+
+### The far ring
+
+Past the unload distance a world draws nothing, unless it is given a far ring:
+
+```rust
+let world = AshlarWorld::new(manifest, library)
+    .with_far_ring(WorldFarRing::new(300.0));
+```
+
+A chunk that is not near, and whose square comes within the ring's `distance`, is spawned *far*.
+It is the same files, but every root carries `AshlarSpawnBeyond(load − overhang)`,
+and a root with that component spawns only the pieces whose bands reach past it.
+So a far chunk draws coarse terrain, a structure's far levels, and a tree's coarse levels and its impostor,
+and leaves out the levels and the small props that the near chunk will draw instead.
+`WorldFarRing::overhang` is how far nearer than its chunk's square a piece may stand, 20 m by default;
+the filter sits at `load − overhang`, 80 m for a 100 m load distance.
+
+The ring has its own budget, `WorldFarRing::chunks_per_frame`, one a frame by default, nearest first.
+A chunk moving between near and far keeps the self it is leaving until the self it is going to has `AshlarChunkReady`,
+so it is drawn both ways for a frame or a few and never missing.
+A far chunk is let go past `FAR_UNLOAD_FACTOR` times (1.12) its distance.
+`AshlarLoadedChunks::far` says which chunks are far, and `AshlarFarChunk` marks the chunk entity.
+
+Three limits are worth knowing.
+The filter is by distance band and not by visibility,
+so a structure standing more than the overhang outside its chunk's square could lose a near piece for a frame or two at the handover.
+A far root still answers `AshlarColliders` and `AshlarJoints`, so a game that builds physics from them skips roots carrying `AshlarSpawnBeyond`.
+And a far chunk draws each structure's own far levels, since there are no merged far chunks.
+What a far chunk costs to spawn is held by `slice-stats` in CI; [Testing and CI](testing.md#the-template-settlement) has the figures.
 
 ## Portal culling
 

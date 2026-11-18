@@ -209,6 +209,17 @@ It also adds:
   at most `WorldStreamingBudget::chunks_per_frame` new chunks a frame, nearest first.
   The unit tests in `crates/ashlar-bevy/src/world.rs` and the headless test in
   `crates/ashlar-bevy/tests/cooked.rs` hold this rule.
+- The far ring and the reveal ([ADR 0009](docs/adr/0009-a-streamed-slice-and-its-walker.md)).
+  A `WorldFarRing` on an `AshlarWorld` spawns the chunks past the load distance far:
+  each root carries `AshlarSpawnBeyond`, so only the pieces drawn past `load - overhang` spawn.
+  A chunk changing between near and far keeps the self it is leaving until the other has `AshlarChunkReady`,
+  and a streamed chunk is hidden until its terrain root has spawned or failed.
+  `crates/ashlar-bevy/tests/far_ring.rs` holds a far root's pieces, the reveal over a 600-frame walk of a streamed world,
+  and the ring drawing past the unload distance; the unit tests in `world.rs` hold the hand-overs, the ring's budget and its release.
+- `PropCollider::height_at` and `normal_at`, the ground a `HeightField` draws,
+  read off the checkerboard triangle under the point.
+  Four unit tests in `crates/ashlar/src/prop.rs` hold the split,
+  and `crates/ashlar-terrain/tests/height_at.rs` compares 400 seeded points with level 0's own mesh, at most 1.8e-7 m apart.
 - `AshlarLevelHold`, opt-in on a root, which takes levels no camera can reach out of play.
 - The hand-over to a stand-in, and to a cell, which keeps a replaced piece drawn by its distance to the farthest piece
   taking over plus one crossfade margin.
@@ -256,16 +267,43 @@ Tests: `crates/ashlar/tests/{joints,fracture}.rs`, `crates/ashlar-manifold/tests
 `crates/ashlar-bevy/tests/{joints,fracture}.rs`, `examples/showcase/tests/articulated.rs`,
 and the GPU draw test `a_swinging_piece_turns_about_its_pivot_in_the_wind`.
 
+**The flagship slice ([ADR 0009](docs/adr/0009-a-streamed-slice-and-its-walker.md)).**
+`examples/integration-content` cooks a settlement of fifteen 64 m chunks (`integration_content::cook`):
+a river valley with a river, a cobbled road, a hamlet, a stone bridge and a keep on the east rise,
+trees, shrubs, reeds and rocks scattered, and two tree species that end in impostors.
+Its structures are the game's own adobe green and the showcase's keep yard, timber cottage and stone bridge,
+and it bakes only the materials the cooked files bind.
+`examples/integration-game` streams it with one `AshlarWorld` held whole and a far ring to 300 m, behind a loading screen,
+and walks it: a kinematic capsule (`walk.rs`, with no `App` in it) over the colliders the plugin spawns,
+terrain height fields through `height_at`, bridge deck, floors and stairs, stopped by walls, trunks and shut doors,
+with `E` opening hinged doors and sliding gates, portal culling on every building, a day that runs in eight minutes,
+and a storm that wets every surface in sixteenths.
+It links `ashlar-bevy` and `bevy` and no kernel, graph engine or physics engine.
+The walker is not library code: a game with an engine builds colliders from `AshlarColliders` and `AshlarJointColliders` and needs none of it.
+Tests: `examples/integration-content/tests/settlement.rs` (the doorsteps, the bridge deck over the water, the keep's pad,
+the walk on paved ground, the trees ending in impostors, the terrain's level 0 ending before a far chunk begins, and a release test that cooks and reads the world back),
+`examples/integration-game/src/walk.rs` and `tests/slice.rs`,
+`tools/web-probe/tests/slice_walk.rs` (the walker over the cooked settlement from the spawn to the keep gate, over the bridge, through both doors and up the stair),
+and `the_template_game_links_no_kernel_no_graph_engine_and_no_physics_engine` in `crates/ashlar-bevy/tests/boundary.rs`.
+The game builds for `wasm32` (`cargo check --target wasm32-unknown-unknown -p integration-game`, and a trunk build)
+and draws under `--webgl2-profile`.
+It has not been opened in a browser, and nothing reads the pixels of the nine stills `--tour` writes.
+
 **Budgets and CI.**
-`just budgets` runs the web content step cold and `scene-stats` for six world scenes,
+`just budgets` runs the web content step cold, `scene-stats` for six world scenes and `slice-stats` for the template's settlement,
 and holds what they write to `tools/web-probe/budgets.ron`:
 pieces, batches, materials, meshes and triangles per scene and level, cooked bytes, the maps each scene's pieces bind,
-the gallery's maps, the whole asset root and the step's time, 346 quantities in all.
+the gallery's maps, the whole asset root and the step's time,
+and the roots, pieces, joints, materials and bytes that the worst near chunk and the worst far chunk of the settlement spawn,
+358 quantities in all.
 A missing copy, or a zero where a ceiling expects bytes, fails it.
+`just spikes` walks the settlement natively three times and holds the median worst hitch and 95th-percentile frame to a `native` section;
+it is local, because it is milliseconds on one workstation, and CI holds the counts instead.
 The WebGL2 shader tests in `crates/ashlar-bevy/tests/web_limits.rs` open wgpu's noop device,
 which validates every layout, shader module and pipeline and runs nothing,
-so `just webgl2` writes every pipeline the plugin builds as GLSL ES 3.00 with no GPU, and CI's Test step runs it.
-`.github/workflows/web.yml` builds the demo with trunk, checks the budgets with the time advisory,
+so `just webgl2` writes every pipeline the plugin builds as GLSL ES 3.00 with no GPU, and CI's WebGL2 shaders step runs it.
+`.github/workflows/web.yml` checks the template game for `wasm32`, builds the demo with trunk,
+checks the budgets with the time advisory, walks the template's walker over the cooked settlement,
 and runs `tools/web-probe/smoke.mjs`, which opens scenes in headless Chrome on SwiftShader
 and fails on a quit, a panic, a lost context, a failed download or a frame of one colour;
 its verdicts are unit tested against recorded consoles (`node --test tools/web-probe/smoke.test.mjs`).
@@ -320,7 +358,7 @@ and `WorldSpec` worlds cooked by `Content::write_world` and streamed by `AshlarW
 The streaming rule is held by the unit tests in `crates/ashlar-bevy/src/world.rs`
 and by one headless test in `crates/ashlar-bevy/tests/cooked.rs`.
 The preview's `river-kingdom` scene composes the whole world into one mesh.
-`world-frames` in `tools/web-probe` streams it as an `AshlarWorld`, to measure it; no example does.
+`world-frames` in `tools/web-probe` streams it as an `AshlarWorld`, to measure it, and so does the template game.
 
 **Showcase and web demo.**
 `examples/showcase` builds the scenes, including `hero-gallery`, `stone-keep`, `timber-cottage`,
@@ -335,7 +373,7 @@ and falls back to the raw copy when the chosen copy fails to load;
 `maps=raw`, `maps=bc` or `maps=astc` in the query string loads one copy,
 or the raw one, with a warning, when the adapter cannot sample the copy named.
 Its handheld quality draws with `SurfaceQuality::HANDHELD`.
-No terrain, organic or world scene is in the web demo or the integration template.
+No terrain, organic or world scene is in the web demo; the integration template streams one.
 
 ### Known gaps
 
@@ -458,11 +496,17 @@ Worlds and runtime:
 
 - Portal culling stops at five portals deep, so the far end of a long enfilade can be culled while in view,
   and it treats any thin slab between stacked rooms as open floor.
-- Nothing is drawn past a world's unload distance: no merged far chunks, no impostors for world props.
-- A chunk's terrain is one file per chunk and is never held, so ground can arrive a frame or two after what stands on it.
+- A far chunk is a respawn of the files a near chunk reads, with the near levels left out, and not a merged mesh:
+  there are no merged far chunks, and a building cannot carry an impostor, since an impostor is a level of a prop.
+  The filter is by distance band and not by visibility,
+  so a structure standing more than the ring's overhang (20 m) outside its chunk's square could lose a near piece for a frame or two at the handover.
+  No structure in the settlement does.
+- A chunk's terrain is one file per chunk and is never held, so it spawns a frame or two after what stands on it;
+  the chunk is hidden until it has.
   Under the default retention a structure taken again past its release distance uploads in one 21-30 ms frame,
-  and an asset's first spawn creates its materials and maps in the frame it spawns
+  and an asset's first spawn creates its materials and starts its maps' loads in the frame it spawns
   (17 ms of `prepare_assets` in one frame of the river kingdom).
+  The template avoids both by holding every file and waiting behind a loading screen; the library's behaviour is unchanged.
 - Splat layer arrays are stacked on the main thread.
   A layer whose image is in the main world without its pixels is loaded once more,
   and one that waits five seconds logs a warning; no test drives that path.
@@ -487,7 +531,11 @@ Performance and measurement:
   The smoke test's one-colour check catches a blank frame, not a faint broken one; the console catches those.
 - The wasm module's budget is inferred from an earlier stock build, not measured:
   it needs `just budgets-propose --wasm target/web/dist` after a `just site`.
-  The budgets do not hold chunk-spawn frame spikes.
+- CI holds what a chunk spawn creates and never milliseconds; `just spikes` holds the frame spikes of walking the settlement,
+  on one workstation (an RTX 4090 over Vulkan), and its `native` ceilings are that machine's.
+  The walk is `world-frames`' view, with its own sun and sky, and runs neither the game's day cycle nor its storm,
+  so whether each of the storm's sixteen weather steps costs a visible frame,
+  and whether the sky's re-bake about twice a second shows as a spike on a desktop GPU, are unmeasured.
 - The content step's scene map report counts every material a recipe declares, not what its pieces bind,
   so it overstates some scenes (city-landmark 57.7 MB against the 27.6 MB its pieces bind); the budgets use the drawn figure.
 - A cold content step for the web demo is dominated by material bakes,
@@ -519,8 +567,6 @@ Showcase:
 - The keep's and villa's string courses bind dressed stone with `perpends`, which changes all four maps.
   The keep's map budget rose with it: its raw maps' ceiling on disk went from 7.9 to 9.3 MB (+18 %) and on the GPU by 12 %.
   Whether the course joints are worth that on the web is not decided.
-- The integration template's village floats in fog with no ground, so it shows no contact shadow or scale,
-  and the template has not been built for wasm.
 
 Joints, sway and fracture:
 
@@ -538,8 +584,6 @@ Joints, sway and fracture:
   so a long slider keeps its old band centre, and `CookedBuilding::bounds` is fitted at position zero.
 - A reload of a changed file respawns the building with every element intact and every joint at `initial`.
 - The physics mapping in `docs/guide/integration.md` has not been run against Avian or Rapier.
-- `tools/web-probe/budgets.ron` still budgets `stone-keep`, which the web demo replaced with `keep-yard`,
-  so `just budgets` fails until `just budgets-propose` measures the new scene.
 - Shards are cut from level zero only, so a coarser level that simplifies a fracturable element still breaks into level zero's shards,
   and `BakedBuilding::level(i)` carries no fractures; the cooked and full files do.
   The content step meshes each fracturable element a second time for its bounds,
@@ -557,6 +601,29 @@ Joints, sway and fracture:
   The frame time at a break was not measured, `timber-cottage` was not captured with its jointed doors,
   and sway and the turning sails were checked only by the GPU draw test, not by eye.
 - `break_elements` warns and does nothing when a break arrives during a respawn after a file changed, while the template is gone.
+
+The slice:
+
+- It has been built with trunk and has not been opened in a browser: nobody has walked it to the bridge in Chrome or Firefox and read the console.
+  Its module is 54,185,550 bytes raw and 14,128,732 gzipped, over the 40 MB raw mark set for it, with Bevy's `default` features and the plain `release` profile.
+  The web demo's module is held under 39.8 MB raw with a cut-down feature set and a size-optimised profile;
+  whether the game takes the same is an owner decision that is open.
+- The walker is approximate, and says so in `walk.rs`.
+  Ground is the terrain under the capsule's centre, so on a 30 degree bank the downhill rim dips about 0.17 m into the slope.
+  A cliff collides as the convex hull of its mesh, so its overhangs are filled.
+  A shrub or a fern, a sphere under 0.75 m, does not block, and the cottage's stair is one ramp hull and not a hull a tread.
+  A walker wades the river and cannot jump, crouch or swim.
+- The slice does not offer breaking.
+  The keep yard's crates and wall stay breakable through `AshlarBreak`,
+  but with no physics a shard hangs where it was cut, and a crate stacked on a broken one floats.
+- The storm has no falling rain, because no rain material exists.
+  Under a full overcast the sun's key light still casts hard dark shadows, which is `AtmospherePlugin`'s light and not the slice's.
+- The interiors have no lights of their own, so the cottage's hall is dim and blue by day.
+  Lamps are emissive only, and no point light is added at night.
+- The far keep is 80 pieces, near 192, and a far chunk draws each structure's own far levels.
+  Merged far chunks (HLOD) are the lever if the far ring ever costs more than that.
+- The content step never deletes a directory it did not write, so a checkout that ran the template before it streamed a world keeps `buildings/village.ashlar`
+  and about 3.5 MB of old material sets until `examples/integration-game/assets` is removed.
 
 ---
 
@@ -695,22 +762,53 @@ growth or sculpted stonework.
 
 ### Stage 5 — Flagship Vertical Slice (`examples/integration-game`) & CI Budgets
 
-**Goal:** Prove the entire stack in a playable, self-contained game template and
-lock down performance budgets in CI.
+**Built, 2026-11-18**, and held by tests ([ADR 0009](docs/adr/0009-a-streamed-slice-and-its-walker.md);
+"Built and tested" above has what each piece does), except one run in a browser, which has not been done.
+The acceptance scene is `just slice`: a streamed settlement of fifteen chunks
+that a first-person walker crosses from the spawn, over the bridge and through the keep's gate,
+with doors that open, a day and a storm, and the ground under everything that stands on it.
 
-- **Playable `integration-game` vertical slice:**
-  - Upgrade `examples/integration-content` + `examples/integration-game` into a
-    streamed multi-chunk settlement (`WorldManifest`) featuring a grounded
-    walk/run controller over cooked building + `HeightField` colliders, portal
-    interior culling (`PortalCullingPlugin`), interactive jointed doors,
-    live day/night & rainstorm transitions, and distant octahedral impostors.
-- **Automated performance & size regression gates:**
-  - Headless benchmark harness checking cooked `.ashlar` byte sizes, unique
-    triangle counts per LOD band, KTX2 VRAM footprint, and chunk-spawn frame
-    spikes.
-  - Partly built: `just budgets` holds cooked bytes, pieces and triangles per
-    level, and map bytes on disk and on the GPU (see "Budgets and CI" above).
-    Chunk-spawn frame spikes are not gated.
+What was built:
+
+- A far ring in `ashlar-bevy` (`WorldFarRing`, `AshlarSpawnBeyond`), and chunks that are hidden until their terrain has spawned.
+- `PropCollider::height_at` and `normal_at` in `ashlar`.
+- The template as a streamed settlement: `integration-content` cooks it (`cook`, `settlement::spec`),
+  and `integration-game` streams it, walks it and draws its day and storm.
+  The walker is a kinematic capsule in the template, with a loading screen, a HUD, nine headless stills and a browser build.
+- A chunk-spawn gate: `slice-stats` counts the roots, pieces, joints, materials and bytes of the worst near and far chunk,
+  `budgets check --chunks` holds them in CI, and `just spikes` holds the frame spikes of a walk locally.
+- `tools/web-probe/tests/slice_walk.rs`, the walker over the cooked settlement, in the Web workflow,
+  and `cargo check --target wasm32-unknown-unknown -p integration-game` in it and in the sprint gate.
+
+What was cut, and why:
+
+- A physics engine.
+  `avian3d` 0.7.0 builds against Bevy 0.19, but ships no character controller, so a capsule would still be written on top of it,
+  and it would put a second physics tree into `cargo test --workspace`.
+  Every game with an engine builds its own colliders from `AshlarColliders`, so the walker stays in the template.
+- Merged far chunks (HLOD).
+  The far ring respawns the files a near chunk reads, and the far keep is 80 pieces against 192 near.
+- Distant impostors for buildings.
+  An impostor is a level of a prop, and a building cannot carry one;
+  the settlement's two tree species end in impostors, which is where the plan's "distant octahedral impostors" ended up.
+  They cover the upper hemisphere only.
+- Breaking things, falling rain, swimming, jumping and a phone tier in the slice.
+  The crates and the wall stay breakable, the storm is the sky and the surfaces, a walker wades, and `--handheld` still sets `SurfaceQuality::HANDHELD`.
+- Frame times in CI.
+  A hosted runner has no GPU and shared cores vary by more than the regressions worth catching,
+  so CI counts the work of a chunk spawn and a workstation measures the milliseconds.
+- A browser run in the gate.
+  `wasm32` compilation, `just webgl2`, the browser-profile test and `--webgl2-profile` stand in for it.
+
+What a second pass would hold:
+
+- One run in a browser, recorded with the browser, the adapter and the console, and the decision on the 54 MB module.
+- Merged far chunks, or a per-frame piece budget in `spawn_buildings`, if a measured spike ever asks for either.
+  The worst hitch of the walk was 5.2 ms natively, so neither is needed now.
+- A `--storm-at` option on the walk, so the sixteen weather steps and the sky's re-bake are measured, and native ceilings from more than one machine.
+- A walker that jumps, swims, stands under the rim of its feet and climbs a stair a tread at a time,
+  and a rain material.
+- A physics engine's joints run against `AshlarJoint::physics()`, which is still unrun.
 
 ---
 
@@ -727,6 +825,7 @@ just configs
 just doc
 cargo deny check
 cargo check --target wasm32-unknown-unknown -p ashlar-web
+cargo check --target wasm32-unknown-unknown -p integration-game
 cargo test --workspace -- --test-threads=1
 just webgl2
 just budgets

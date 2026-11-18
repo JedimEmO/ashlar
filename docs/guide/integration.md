@@ -1,9 +1,12 @@
 # Using ashlar in a game
 
-This guide takes a game from nothing to drawing its own buildings,
-with levels of detail, collision proxies and rooms, from files it ships.
+This guide takes a game from nothing to walking a streamed world of its own buildings,
+with levels of detail, collision proxies, rooms and doors, from files it ships.
 It is the path the two crates under `examples/integration-content` and
 `examples/integration-game` walk, so every step here has code you can run.
+Those crates are a settlement of fifteen chunks: a river valley, a hamlet, a bridge and a keep,
+with a first-person walker, a day and a storm.
+[The template's README](../../examples/integration-game/README.md) has the commands and the controls.
 
 ## The shape of it
 
@@ -78,7 +81,7 @@ let shipped = content.ship(
     &graphs,
     &definitions,
     "materials",
-    &[("buildings/village.ashlar".to_owned(), village()?)],
+    &[("buildings/outpost.ashlar".to_owned(), outpost()?)],
     &LodPolicy::ladder(),
 )?;
 ```
@@ -91,9 +94,10 @@ and meshes each building at every level of detail.
 when a game wants to bake materials once and buildings many times.
 `Content::write_building_with_props` bakes a building with props on every level,
 each at the prop level drawn where that building level starts.
-The template's content step spells the three steps out as `flatten_overrides`,
-`write_materials_as` and `write_buildings`,
-because it can write BC and ASTC copies of the maps beside the raw one, and `ship` writes one copy.
+The template's content step spells the steps out as `flatten_overrides`, `write_world` and `write_materials_as`,
+because it cooks a world, bakes only the materials the cooked files bind,
+and can write BC and ASTC copies of the maps beside the raw one, where `ship` writes one copy.
+[A world's content step](#a-worlds-content-step) walks it.
 
 What lands in the asset directory:
 
@@ -197,6 +201,62 @@ and its proxies at position zero, where a door is shut.
 so a server knows a shut door blocks its doorway.
 A server that reads `colliders` alone sees every door open.
 
+## A world's content step
+
+A building is one file. A world is a manifest, a terrain file for each chunk,
+and a file for each building and prop the chunks place.
+`Content::write_world` cooks all of them, and `integration_content::cook` is the template's whole step around it, as a function.
+The content binary, `world-frames`, `slice-stats` and the tests all call it,
+so they all cook the same settlement the game reads.
+
+```rust
+use std::num::NonZeroUsize;
+
+use ashlar_content::{Content, MaterialOutput, TextureEncoding};
+use integration_content::{ASSETS, CookOptions, cook};
+
+let content = Content::new(ASSETS)
+    .resolution(Some(512))
+    .threads(NonZeroUsize::new(3))
+    .cache(Some("target/integration-content/cache"));
+let outputs = [MaterialOutput { directory: "materials", encoding: TextureEncoding::Raw }];
+let cooked = cook(&content, &CookOptions { outputs: &outputs, impostors: true })?;
+println!("{} chunks, {} bound materials", cooked.world.chunks_written, cooked.bound.len());
+```
+
+`cook` does these things in this order:
+
+1. It generates the world from `settlement::spec()`, a `WorldSpec`: a seeded river valley with a river, roads, pads that grade the ground under each structure, and scatter rules for trees, shrubs, reeds and rocks.
+2. `shape_props` says how far each prop is drawn. The oak's and the birch's last mesh level ends at 150 m, shrubs, ferns and reeds at 70 m, boulders and logs at 200 m. The bluff and the terrain are drawn at every distance.
+3. `add_impostors` bakes an impostor for each tree under `world/impostors/<key>/` and appends it as the prop's last level, so a far tree is one quad. The atlas is 8 by 8 frames of 64 texels over the upper hemisphere, written raw so every adapter can sample it.
+4. `flatten_overrides` resolves the per-instance colours of the four structures into materials of their own, as `ship` does.
+5. `Content::write_world("world", &world, &structures, &LodPolicy::ladder())` cooks every chunk and structure.
+6. It reads every cooked file for the materials it binds, plus the layers of each terrain splat, and fails when a bound key is missing from the library. Then it bakes only that subset into each copy in `options.outputs`. A material the kit holds and the world never wears costs nothing.
+
+What lands under the asset root:
+
+| Path | What it is |
+| --- | --- |
+| `world/manifest.world.ron` | The chunks, what each places, and the load and unload distances |
+| `world/chunks/terrain_<x>_<z>.ashlar` | One terrain chunk, with its `HeightField` collider |
+| `world/structures/<key>.ashlar`, `.collision` | A building at every level of detail, and its collision file |
+| `world/props/<key>.ashlar` | A prop at every level, the impostor last where it has one |
+| `world/impostors/<key>/albedo.ktx2`, `normal-depth.ktx2` | A tree's impostor atlas |
+| `materials/` and, with the features, `materials-bc/`, `materials-astc/` | The maps and a library for each copy |
+
+Two things in `settlement.rs` are worth copying as habits.
+The settlement's structures come from two sources, as a game's would:
+the adobe green is the game's own, authored in `kit.rs`,
+and the keep yard, the timber cottage and the stone bridge come from `ashlar-showcase`, which stands in for a kit crate.
+A game that copies the template swaps that dependency for its own kit.
+
+And a number that depends on the generated ground is a constant with a test that fails when the ground moves.
+The bridge deck stands 3.37 m, which is the water at the bridge plus 1.75 m,
+and the keep's pad is 4.55 m, the natural ground there plus 2.0 m.
+`the_bridge_stands_its_drop_above_the_river_and_meets_the_road_at_both_ends` and
+`the_keep_stands_two_metres_above_its_natural_ground` in `examples/integration-content/tests/settlement.rs` hold them.
+A doorstep is the same kind of number: `every_door_opens_onto_the_road_at_its_pad_height` holds the three doors' steps to paved ground.
+
 ## The game
 
 The game adds one plugin and spawns one entity per building:
@@ -215,7 +275,7 @@ fn main() {
 fn setup(mut commands: Commands, server: Res<AssetServer>) {
     commands.spawn((
         AshlarBuilding {
-            building: server.load("buildings/village.ashlar"),
+            building: server.load("buildings/outpost.ashlar"),
             materials: server.load("materials/library.materials.ron"),
         },
         Transform::from_xyz(0.0, 0.0, 0.0),
@@ -438,7 +498,132 @@ and a room behind a window is inside the shell and in its shadow.
 Measured natively on the metropolis by day (RTX 4090), the sun's cascades drew 5,208 casters instead of 20,818 in the overview,
 and a day frame cost what a night frame does.
 
-### In the browser
+## Streaming a world
+
+A world is one entity.
+Spawn an `AshlarWorld` with the manifest and a material library, and mark what the world streams around:
+
+```rust
+use ashlar_bevy::prelude::{
+    AshlarWorld, WorldAssetRetention, WorldFarRing, WorldManifestAsset, WorldStreamOrigin,
+};
+use bevy::prelude::*;
+
+fn spawn_world(mut commands: Commands, server: Res<AssetServer>) {
+    let manifest: Handle<WorldManifestAsset> = server.load("world/manifest.world.ron");
+    commands.spawn((
+        Name::new("settlement"),
+        AshlarWorld::new(manifest, server.load("materials/library.materials.ron"))
+            .with_retention(WorldAssetRetention::Everything)
+            .with_far_ring(WorldFarRing::new(300.0)),
+    ));
+    commands.spawn((WorldStreamOrigin, Transform::default())); // the player
+}
+```
+
+The template waits until the library has loaded before it spawns the world, and loads the raw maps when the compressed copy fails.
+[The worlds guide](worlds.md#streaming-it-in-the-game) says how chunks stream, and what the retention and the far ring do.
+Two behaviours matter to a game:
+
+- A chunk is spawned hidden and shown on the frame its terrain has spawned, so nothing on it stands in the air.
+  A chunk carries `AshlarChunkReady` from then on.
+- A far chunk's roots carry `AshlarSpawnBeyond`. They still answer `AshlarColliders` and `AshlarJoints`,
+  so a game that builds physics from them must skip those roots, as the template's `colliders.rs` does.
+
+### Holding the screen until it is in
+
+An asset's first spawn creates its materials and starts its maps' loads, which costs a frame of its own.
+The template moves every one of those out of play by waiting.
+`WorldAssetRetention::Everything` holds every structure and prop file from the start,
+and the far ring covers the whole settlement from anywhere in it,
+so every template is resolved once before the player moves.
+
+The wait is `hud::Loading`, a resource the template writes every frame. It is ready when all of these hold:
+
+- every file the world holds, and every root's file, has loaded or failed;
+- every chunk within the far ring of the player is in the map it is wanted in, near or far, and has `AshlarChunkReady`;
+- every root has `AshlarSpawned` or `AshlarFailed`;
+- every map of every surface, terrain, impostor and standard material the plugin made has loaded, failed or was never asked for.
+
+A loading screen sits over the view until then, and the headless captures wait on the same test.
+
+## Walking on it without a physics engine
+
+The plugin gives a game every collider it needs and no engine to run them.
+Every static proxy of a building is an `AshlarCollider` in `AshlarColliders::parts`, in the root's frame.
+A prop's or a terrain chunk's own colliders are `AshlarColliders::root`.
+A door's proxies are `AshlarJointColliders`, on the joint entity, in the joint's frame.
+A game with an engine builds its colliders from those and is done.
+
+A game without one needs a ground to stand on, and `ashlar` answers that:
+`PropCollider::height_at(x, z)` and `normal_at(x, z)` read a terrain chunk's `HeightField` on the triangle level 0 draws,
+in prop-space metres.
+So the answer is the surface the chunk draws, and not a blend of the four corners of a cell.
+
+The template's answer to the rest is `examples/integration-game/src/walk.rs`,
+a kinematic capsule with no `App` in it, so a test can drive it over cooked files.
+`CollisionWorld` holds shapes in the world frame, `CollisionWorld::add_cooked` files a cooked building's proxies,
+and `Walker::step(&mut self, world, input, dt, settings)` moves a capsule through them.
+`colliders.rs` is the adapter that feeds it from the ECS:
+a root that has spawned adds its proxies once, a root of a far chunk adds nothing,
+the proxies of every joint within 8 m of the walker are placed again each frame,
+and an element's proxy leaves when `AshlarBroken` says it has.
+
+The defaults, in `WalkerSettings`:
+
+| Setting | Default |
+| --- | --- |
+| Radius, height, eye | 0.30 m, 1.80 m, 1.65 m above the feet |
+| Walk, run | 2 m/s, 5 m/s |
+| Step height | 0.40 m |
+| Steepest ground | 50° |
+| Snap down | 0.25 m |
+| A sphere that does not block | under 0.75 m |
+
+The rules are few, and each is an approximation:
+
+- Ground is the terrain under the capsule's centre, or a hull face within 50° of up. A steeper convex face is a wall.
+  On a 30° bank the downhill rim of the capsule dips about 0.17 m into the slope.
+- A wall pushes the capsule out straight across, so a walker slides along it and never climbs it, however fast it runs.
+- A riser up to the step height is stepped onto, met square or at an angle, and a walker that was on the ground follows a stair down.
+- A cliff is the convex hull of its mesh, so its overhangs are filled.
+- A shrub or a fern, a sphere under 0.75 m, does not block; a trunk does.
+- A river is terrain, and a walker wades it.
+- A walker with no ground under it waits where it is, so a chunk still streaming in never drops it through the world.
+
+There is no jumping, no crouching and no swimming.
+`walk.rs` has tests for each rule, and `tools/web-probe/tests/slice_walk.rs` runs the walker over the cooked settlement:
+from the spawn to the keep gate, across the bridge, through both doors and up the cottage's stair.
+
+## Doors
+
+A door is any joint that can shut, a hinge or a slider.
+`E` toggles the nearest one within 2.5 m of the camera, with `AshlarJoint::toggle`.
+A rotor, the windmill's sails, and a swing, a banner, are never picked, because they have nothing to open.
+The HUD names the door in reach.
+
+The driver in `ashlar-bevy` moves the joint to its target, and the door's proxies are moving shapes in the collision world,
+so the doorway is passable the moment the leaf has moved out of it.
+A shut door shuts its portals, so the culler hides the rooms behind it.
+Joints start where `Joint::initial` puts them: the timber cottage's doors shut and the keep's gate leaves open.
+
+## Sky and weather
+
+`DayCycle` runs a day in eight minutes from 10:00, and rewrites `AshlarAtmosphere` from the clock every frame.
+`T` pauses it, `[` and `]` move it an hour, and `N` jumps between noon and 23:00.
+The moon is the sun's mirror, and lamps are emissive only.
+
+`R` brings a storm in over twenty seconds, and out again.
+The storm is the sky clouding over, the fog thickening, the wind rising and every surface wetting through `AshlarWetness`.
+It has no falling rain; no rain material exists.
+
+Clouds and fog follow the storm's level continuously, since they are one material and one camera.
+Wetness and wind are written in sixteenths of the storm and at most four times a second.
+A change to either rewrites every surface material asset, which re-prepares each one's bind group,
+so a storm that moved them every frame would hitch every frame.
+A whole storm rewrites them sixteen times.
+
+## In the browser
 
 A game built for the web runs on WebGL2, where Bevy 0.19.1 cannot crossfade a `VisibilityRange`.
 On a device with fewer than six storage buffers per shader stage,
@@ -454,6 +639,33 @@ Bevy still culls each piece to its band; a visitor loses the dithered fade, not 
 Nothing else changes: a game that hides pieces itself, a storey cut for instance, sets their `Visibility` as it would natively.
 `Bands::Crossfade` and `Bands::Abrupt` force one or the other.
 [The web demo](https://github.com/JedimEmO/ashlar/tree/main/examples/web) runs on exactly this.
+
+The template game has a browser build too: `index.html` and `Trunk.toml` sit beside it, and
+`just slice-web` runs the content step with its block-compressed copy and then `trunk build --release` into `target/slice/dist`.
+`just slice-serve` serves that on port 8081.
+Three things in the game differ for the browser:
+
+- The asset root is `assets` beside the page on `wasm32`, and the crate's own `assets` directory natively.
+  A browser has no manifest directory, and a `.meta` file would be a request and a 404 for every asset,
+  so the asset plugin never checks for one.
+- `Profile::WebGl2` asks for nothing WebGL2 lacks: no HDR, no SSAO, no prepass, no environment map,
+  one directional light with one cascade out to 50 m, `Msaa::Off` and FXAA.
+- The compressed maps load when the adapter samples them, and a copy that fails to load falls back to the raw maps.
+
+A browser is a slow place to find out that a pipeline is over WebGL2's limits, so the template has four checks that are not a browser:
+
+1. `cargo check --target wasm32-unknown-unknown -p integration-game`, in the Web workflow, compiles the `wasm32` paths.
+2. `just webgl2` writes every pipeline the plugin builds as GLSL ES 3.00 under WebGL2's limits, on wgpu's noop device.
+3. `the_webgl2_profile_asks_for_nothing_webgl2_lacks` in `examples/integration-game/tests/slice.rs` holds what the browser's camera and lights are.
+4. `cargo run --release -p integration-game -- --webgl2-profile` draws the same choices on a device held to `downlevel_webgl2_defaults()`,
+   with `Bands::Abrupt`, so a pipeline over the limits fails there as it would in a browser.
+
+The slice has been built with trunk and has not been opened in a browser.
+Before it ships, run `just slice-web` and `just slice-serve`, open `http://localhost:8081/` in Chrome or Firefox, walk to the bridge, and read the console.
+The module trunk wrote was 54,185,550 bytes raw and 14,128,732 gzipped,
+with the game's Bevy `default` features and the plain `release` profile.
+The web demo's module is held under 39.8 MB raw, with Bevy's features cut down and its own size-optimised profile;
+a game that ships the template to the web has that choice to make.
 
 ## Doors under a physics engine
 
@@ -532,6 +744,14 @@ Every failure lands in `AshlarFailed` on the building's root entity, with the re
   Bake the materials and the buildings from the same definitions, which `ship` does.
 - **"binds no graph parameters, so an instance cannot override"**:
   a building with per-instance overrides was baked without `flatten_overrides`.
+- **"`world/manifest.world.ron` did not load; run `cargo run --release -p integration-content` first"**,
+  and the game exits: the content step has not written the world.
+  The same message for `materials/library.materials.ron` means the raw maps are missing.
+- **A chunk with buildings and no ground**, and a warning that its terrain failed:
+  the terrain file did not load or spawn. The chunk is shown anyway, so its buildings are not hidden with it.
+- **Old files beside the new ones**: the content step never deletes a directory it did not write this run.
+  After the template stopped writing `buildings/village.ashlar`, a checkout that had run it still held the file.
+  `rm -rf examples/integration-game/assets` before the next run gives a clean tree.
 - **"names a material graph"**:
   a library with `Surface::Graph` or `Surface::Shader` definitions reached the game.
   The game path draws files; run the definitions through the content step.
@@ -548,6 +768,21 @@ much of that is the recipe, which the manifest carries whole.
 Materials are the slow half, a few seconds per set at 2048 texels,
 which is why `Content::resolution` exists.
 `just content` runs it, and `cargo run --example baked -p ashlar-bevy -- metropolis` draws the result.
+
+The template's settlement costs this, measured on the workstation that wrote the budgets:
+
+| | |
+| --- | --- |
+| Content step, cold, with `--features bc` on three threads | 76.3 s, peak 704 MB |
+| The same, replaying the cache | 3.3 s |
+| What it writes | 15 terrain chunks, 4 structures and 9 props: about 10.6 MB under `world/`; 46 bound materials; 79.0 MB of maps and impostor atlases across the raw and BC copies |
+| One chunk's spawn, the ceilings the budgets hold | near 399 pieces from 43 roots, far 152 pieces; 35 materials; 3.1 MB of files |
+| Walking the 246 m route from the spawn to the keep gate | 48.8 s at a run |
+| Worst frame hitch along that walk, natively (RTX 4090, Vulkan, 1280 by 800 offscreen) | 5.2 ms, with a 95th-percentile frame of 4.8 ms |
+
+The chunk figures are what `slice-stats` counts, headless, and CI holds them.
+The hitch is one machine's, which is why `just spikes` is local.
+[Testing and CI](testing.md#the-template-settlement) says how each is measured.
 
 The design behind all of this is [ADR 0006](../adr/0006-baked-buildings-and-lod.md)
 for buildings and [ADR 0003](../adr/0003-procedural-materials.md) for materials.

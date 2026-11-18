@@ -90,8 +90,8 @@ just preview --scene river-kingdom                                     # a 2x2-c
 just preview --scene corporate-block                                   # the corporate kit
 just preview --scene metropolis --night --focus 30,2,10 --zoom 0.03    # a street, by night
 just preview --scene sheet-brick                                       # one material, twelve ways
-cargo run --release -p integration-content                             # the template: bake a village
-cargo run --release -p integration-game                                # and play it
+cargo run --release -p integration-content                             # the template: cook a streamed settlement
+cargo run --release -p integration-game                                # and walk it
 ```
 
 Nothing is on crates.io yet, so a game depends on the repository through git:
@@ -111,7 +111,7 @@ ashlar-content = { git = "https://github.com/JedimEmO/ashlar" } # the content st
 | --- | --- |
 | `crates/` | The eleven crates, each with a README and its own examples |
 | `examples/showcase` | The kits and worlds: hero gallery, medieval keep, timber cottage, river kingdom, corporate, dark city, sci-fi frontier |
-| `examples/integration-content`, `examples/integration-game` | The split a game copies: a content crate and a game crate |
+| `examples/integration-content`, `examples/integration-game` | The split a game copies: a content crate and a game crate that walks a streamed settlement |
 | `examples/web` | The browser demo |
 | `tools/ashlar-preview` | The authoring tool |
 | `docs/` | The manual: guides, the [decisions](docs/adr/README.md) behind the design, and material references |
