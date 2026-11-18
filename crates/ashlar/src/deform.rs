@@ -261,7 +261,7 @@ impl Deformer {
 }
 
 /// Deterministic C2-quintic 3D value noise in `[-1.0, 1.0]`.
-fn smooth_value_noise_3d(pos: DVec3, seed: u32) -> f64 {
+pub(crate) fn smooth_value_noise_3d(pos: DVec3, seed: u32) -> f64 {
     let fl = pos.floor();
     let fr = pos - fl;
     // Quintic smoothstep 6t^5 - 15t^4 + 10t^3

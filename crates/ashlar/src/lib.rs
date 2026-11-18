@@ -115,6 +115,7 @@ pub mod prop;
 mod recipe;
 mod retriangulate;
 pub mod roof;
+pub mod sdf;
 pub mod skeleton;
 pub mod spine;
 pub mod sweep;
@@ -179,6 +180,7 @@ pub use recipe::{
     SCHEMA_VERSION, Side, Socket, ZoneId,
 };
 pub use retriangulate::{cull_coplanar_abutments, earcut_polygon_2d, retriangulate_coplanar};
+pub use sdf::Sdf;
 pub use spine::Spine3D;
 
 pub(crate) use ashlar_surface::{name, require};

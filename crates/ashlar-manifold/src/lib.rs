@@ -112,6 +112,7 @@ use manifold_csg::{CrossSection, FillRule, Manifold, OpType};
 mod bake;
 mod cache;
 pub mod fracture;
+mod sdf;
 
 pub use bake::bake;
 pub use cache::{CacheStats, CachedMesher};
@@ -668,6 +669,7 @@ impl ManifoldMesher {
                 self.check_solid(&warped, path)?;
                 warped
             }
+            Shape::Sdf { field, edge } => sdf::solid(field, *edge, path)?,
             // `Shape` is non-exhaustive so the domain can grow a node before
             // every backend implements it; refusing by path beats a panic.
             other => return Err(error(path, format!("unsupported shape {other:?}"))),

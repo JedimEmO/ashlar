@@ -109,6 +109,34 @@ far.
 A sweep, loft or cap-bevel cutter the kernel will not import as a closed solid
 is an error by path, not a stand-in solid.
 
+## Sculpted solids
+
+A `Shape::Sdf` is meshed by the kernel's own level set,
+`Manifold::from_sdf_seq`, over `ashlar::sdf::mesh_bounds`.
+The field is negated on the way in, because ashlar counts negative as inside
+and the kernel counts positive.
+The sequential mesher is used, not the parallel one,
+so the same field gives the same triangles bit for bit.
+
+The result is a closed two-manifold solid like any other primitive:
+it can be cut, used as a cutter, unioned into a merge group and coarsened by the ladder.
+A sculpt used as a cutter marks the faces it cuts, as a box would.
+A field with no inside inside its bounds is refused at its path.
+
+The `edge` is the lattice spacing, which bounds the longest triangle edge;
+the mean edge is well under it.
+A sculpt comes out at about `5.3 * area / edge²` triangles,
+measured on a 1.15 m² test gargoyle: 18,740 triangles at 0.018 m,
+6,514 at 0.030 m, in 0.35 s and 0.10 s in a debug build.
+Choose the edge from the triangle budget, not from the smallest feature alone.
+
+The level set can collapse a triangle to zero area at one lattice and not the next,
+and a solid meshed alone refuses a zero-area triangle.
+So the solid passes through the kernel's `simplify` at zero tolerance,
+which collapses only edges under the kernel's own epsilon and leaves every other triangle as it was.
+A coarser `simplify` would raise the solid's tolerance,
+and every boolean after it would inherit the looser one.
+
 ## Documentation
 
 The mesh contract, the UV modes and the tessellation budgets are in

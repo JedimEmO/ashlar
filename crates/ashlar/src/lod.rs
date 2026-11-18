@@ -509,6 +509,13 @@ impl Geometry {
                 segments: policy.segments(*segments),
                 sweep: *sweep,
             },
+            // The field loses its fine tooling and thin members, and the edge
+            // grows as the segment counts shrink: half the segments is twice
+            // the edge, a quarter of the triangles.
+            Shape::Sdf { field, edge } => Shape::Sdf {
+                field: field.simplified(policy.min_feature)?,
+                edge: (*edge / policy.segment_scale.clamp(0.1, 1.0)).min(crate::sdf::MAX_SDF_EDGE),
+            },
             Shape::Difference { solid, cutters } => {
                 let solid = solid.simplified(policy)?;
                 let cutters: Vec<Self> = cutters

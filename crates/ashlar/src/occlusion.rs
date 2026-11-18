@@ -181,6 +181,56 @@ impl OccluderBvh {
         hit.then_some(closest)
     }
 
+    /// The nearest hit in `(1e-4, max_dist)` along `dir`, with the hit
+    /// triangle's unit geometric normal as the triangle is wound
+    /// (`normalize(e1 × e2)`, outward for an outward-wound solid). `None` if
+    /// nothing is hit. Same traversal as [`closest_hit`](Self::closest_hit),
+    /// so the distance is the one it answers.
+    #[must_use]
+    pub fn closest_hit_normal(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        max_dist: f32,
+    ) -> Option<(f32, Vec3)> {
+        if self.nodes.is_empty() {
+            return None;
+        }
+        let inv_dir = Vec3::new(safe_rcp(dir.x), safe_rcp(dir.y), safe_rcp(dir.z));
+        let mut closest = max_dist;
+        let mut hit: Option<&Tri> = None;
+        let mut stack = [0u32; 64];
+        let mut sp = 1usize;
+        stack[0] = 0;
+
+        while sp > 0 {
+            sp -= 1;
+            let node = &self.nodes[stack[sp] as usize];
+            if !ray_aabb(origin, inv_dir, node.min, node.max, closest) {
+                continue;
+            }
+            if (node.right_or_count & INTERNAL_FLAG) == 0 {
+                let first = node.left_or_first as usize;
+                let count = node.right_or_count as usize;
+                for tri in &self.tris[first..first + count] {
+                    if let Some(t) = ray_tri(origin, dir, tri, closest) {
+                        closest = t;
+                        hit = Some(tri);
+                    }
+                }
+            } else {
+                let left = node.left_or_first;
+                let right = node.right_or_count & !INTERNAL_FLAG;
+                if sp + 2 <= stack.len() {
+                    stack[sp] = right;
+                    stack[sp + 1] = left;
+                    sp += 2;
+                }
+            }
+        }
+        hit.map(|tri| (closest, tri.e1.cross(tri.e2).normalize()))
+    }
+
     /// Fast shadow / sky-escape query returning `true` as soon as any triangle
     /// blocks `origin + t * dir` within `(1e-4, max_dist)`.
     #[must_use]

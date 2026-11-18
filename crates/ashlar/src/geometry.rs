@@ -412,6 +412,16 @@ pub enum Shape {
         /// At least four points that are not all in one plane.
         points: Vec<[f64; 3]>,
     },
+    /// A solid sculpted as a signed distance field ([`crate::sdf::Sdf`]), meshed
+    /// by the backend as the field's zero set with triangles about `edge`
+    /// metres on a side. A closed solid: it can be cut, joined, merged, arrayed,
+    /// mirrored and deformed like any primitive.
+    Sdf {
+        /// The field, in this expression's frame.
+        field: crate::sdf::Sdf,
+        /// Target triangle edge in metres, `MIN_SDF_EDGE..=MAX_SDF_EDGE`.
+        edge: f64,
+    },
     /// One-sided flat quads, drawn as they are: a surface, not a solid. See
     /// [`Geometry::facets`].
     Facets {
@@ -996,6 +1006,27 @@ impl Geometry {
         })
     }
 
+    /// A solid sculpted as a signed distance field. See [`Shape::Sdf`].
+    ///
+    /// The field is negative inside and in this expression's frame. `edge` is
+    /// the lattice spacing, which bounds the longest triangle edge; the mean
+    /// edge is well under it, and a surface of area `A` comes out at about
+    /// `5.3 * A / edge²` triangles. Validation refuses a field
+    /// whose sampling lattice at that edge would pass
+    /// [`MAX_SDF_SAMPLES`](crate::sdf::MAX_SDF_SAMPLES).
+    ///
+    /// ```
+    /// use ashlar::{Geometry, Sdf};
+    /// let boss = Sdf::round_box([0.0, 0.0, 0.0], [0.2, 0.1, 0.2], 0.03);
+    /// Geometry::sdf(boss.clone(), 0.01).check()?;
+    /// // A millimetre edge is finer than the mesher is asked for.
+    /// assert!(Geometry::sdf(boss, 0.001).check().is_err());
+    /// # Ok::<(), ashlar::ValidationError>(())
+    /// ```
+    pub fn sdf(field: crate::sdf::Sdf, edge: f64) -> Self {
+        Self::new(Shape::Sdf { field, edge })
+    }
+
     /// Describe flat, one-sided quads that are drawn exactly as given: two
     /// triangles each, facing the side from which their corners run
     /// anticlockwise.
@@ -1215,6 +1246,10 @@ impl Geometry {
                 })
             }
             Shape::Hull { points } => boxed(points.iter().map(|point| DVec3::from_array(*point))),
+            // The mesh box, not the field's: an extracted vertex sits between a
+            // lattice point inside and one outside, so it can stand up to an
+            // edge past the field's own bounds.
+            Shape::Sdf { field, edge } => crate::sdf::mesh_bounds(field, *edge),
             Shape::Facets { quads } => boxed(quads.iter().flatten().map(|c| DVec3::from_array(*c))),
             Shape::Difference { solid, .. } => solid.bounds(),
             Shape::Union { solids } => {
@@ -1529,7 +1564,8 @@ impl Geometry {
     ///   inside `solid`. An array's copies all share the numbers of the one
     ///   authored solid.
     /// - The primitives (`Cuboid`, `ChamferedCuboid`, `Cylinder`, `Extrusion`,
-    ///   `Sweep`, `Loft`, `Revolve`, `Hull`) hold nothing.
+    ///   `Sweep`, `Loft`, `Revolve`, `Hull`, `Sdf`) hold nothing. A signed
+    ///   distance field's own subtractions are inside the field, not cutters.
     ///
     /// This function *is* the definition of that numbering, so a backend that
     /// meshes cutters and a resolver that looks one up by a
@@ -1565,6 +1601,7 @@ impl Geometry {
             | Shape::Loft { .. }
             | Shape::Revolve { .. }
             | Shape::Hull { .. }
+            | Shape::Sdf { .. }
             | Shape::Facets { .. } => {}
         }
     }
@@ -1656,6 +1693,7 @@ impl Geometry {
                 sweep,
             } => validate_revolve_full(profile, shape_2d.as_ref(), *segments, *sweep, path),
             Shape::Hull { points } => validate_hull_shape(points, path),
+            Shape::Sdf { field, edge } => validate_sdf(field, *edge, path),
             Shape::Facets { quads } => {
                 require(
                     scope.depth == 0 && context == CutContext::Solid,
@@ -2523,6 +2561,30 @@ fn validate_hull_shape(points: &[[f64; 3]], path: &str) -> Result<(), Validation
         "hull points must be finite",
     )?;
     validate_hull(points, path)
+}
+
+/// The field by its own rules, then an edge in range, then a lattice the
+/// mesher can sample: the same box and count the kernel uses.
+fn validate_sdf(field: &crate::sdf::Sdf, edge: f64, path: &str) -> Result<(), ValidationError> {
+    use crate::sdf::{MAX_SDF_EDGE, MAX_SDF_SAMPLES, MIN_SDF_EDGE, mesh_bounds, sample_count};
+    field.check(&format!("{path}.field"))?;
+    let at = format!("{path}.edge");
+    require(
+        edge.is_finite() && (MIN_SDF_EDGE..=MAX_SDF_EDGE).contains(&edge),
+        &at,
+        "sdf edge must be finite and in 0.004 to 0.5 m",
+    )?;
+    let Some(bounds) = mesh_bounds(field, edge) else {
+        return require(false, &format!("{path}.field"), "sdf field has no inside");
+    };
+    let samples = sample_count(bounds, edge);
+    require(
+        samples <= MAX_SDF_SAMPLES,
+        &at,
+        &format!(
+            "sdf lattice of {samples} points at {edge} m is over the 8000000 the mesher samples; raise the edge or shrink the field"
+        ),
+    )
 }
 
 /// A hull spans space only when its first point, the point farthest from it,
