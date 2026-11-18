@@ -7,8 +7,10 @@
 //! simplified by that level's [`LodPolicy`] and meshed the same way. A level
 //! whose policy has a [`cell`](LodPolicy::cell) is then concatenated: its
 //! pieces are copied into building space and joined per cell and binding, and
-//! it is stored as groups with no parts. See ADR 0006.
-use std::collections::BTreeMap;
+//! it is stored as groups. A door or a crate is never joined into a cell: it
+//! moves or breaks, so it stays its own piece in that level's parts. See
+//! ADR 0006.
+use std::collections::{BTreeMap, BTreeSet};
 
 use ashlar::{
     BakedBuilding, BakedLevel, Building, Collision, ElementMesh, GeometryMesher, LodPolicy,
@@ -27,17 +29,22 @@ use crate::{batches, error, mesh_building, mesh_element, mesh_groups};
 ///
 /// A level whose policy has a [`cell`](LodPolicy::cell) is meshed exactly as
 /// it would be without one, and then joined by
-/// [`MeshedBuilding::concatenated`]: its `parts` are empty and its `groups`
-/// are the cells, merge groups' batches and standalone elements alike. The
-/// reuse above compares against the level before as it was meshed, not as it
-/// was joined, so a concatenated level in the middle of a ladder costs the
-/// levels after it nothing.
+/// [`MeshedBuilding::concatenated`]: its `groups` are the cells, merge groups'
+/// batches and standalone elements alike, and its `parts` hold only the
+/// [dynamic](ashlar::Element::is_dynamic) elements, which a cell would freeze
+/// in place. The reuse above compares against the level before as it was
+/// meshed, not as it was joined, so a concatenated level in the middle of a
+/// ladder costs the levels after it nothing.
+///
+/// Every fracturable element is cut into its shards once, from the authored
+/// building, by [`fracture`](crate::fracture()); the answer carries them in
+/// [`BakedBuilding::fractures`].
 ///
 /// # Errors
 ///
 /// A policy [`LodPolicy::check`] refuses, at `levels[n].cell`; the first
-/// element or group the mesher refuses, by path; or a simplification that no
-/// longer validates, which would be a bug.
+/// element, group or shard the mesher refuses, by path; or a simplification
+/// that no longer validates, which would be a bug.
 #[allow(
     clippy::too_many_lines,
     reason = "evaluates each LOD level and strips dropped interiors"
@@ -152,12 +159,14 @@ pub fn bake(
         .enumerate()
         .map(|(index, (level, policy))| concatenate(building, level, policy, index))
         .collect::<Result<Vec<_>, _>>()?;
+    let fractures = crate::fracture(building, mesher)?;
     Ok(BakedBuilding::new(
         building.clone(),
         levels,
         authored.part_colliders,
         authored.part_portals,
-    ))
+    )
+    .with_fractures(fractures))
 }
 
 /// `level` as its policy stores it: unchanged without a cell, joined into
@@ -168,15 +177,47 @@ pub fn bake(
 /// instances' resolved poses and the slots its parts still use, so the walk
 /// over the authored one yields the same pieces with the same bindings, and a
 /// part the level dropped has no meshes to yield.
+///
+/// The meshes of dynamic elements are taken out before joining and kept as
+/// the level's parts, so a door still turns and a crate still breaks at that
+/// distance. Everything else goes into the cells.
 fn concatenate(
     building: &Building,
-    level: BakedLevel,
+    mut level: BakedLevel,
     policy: &LodPolicy,
     index: usize,
 ) -> Result<BakedLevel, MeshError> {
     let Some(cell) = policy.cell else {
         return Ok(level);
     };
+    let dynamic: BTreeMap<&str, BTreeSet<&str>> = building
+        .recipe()
+        .parts
+        .iter()
+        .map(|part| {
+            let ids: BTreeSet<&str> = part
+                .elements
+                .iter()
+                .filter(|element| element.is_dynamic())
+                .map(|element| element.id.as_str())
+                .collect();
+            (part.id.as_str(), ids)
+        })
+        .filter(|(_, ids)| !ids.is_empty())
+        .collect();
+    let mut kept: BTreeMap<String, Vec<ElementMesh>> = BTreeMap::new();
+    for (part, meshes) in &mut level.parts {
+        let Some(ids) = dynamic.get(part.as_str()) else {
+            continue;
+        };
+        let (moving, still): (Vec<ElementMesh>, Vec<ElementMesh>) = std::mem::take(meshes)
+            .into_iter()
+            .partition(|mesh| ids.contains(mesh.id.as_str()));
+        *meshes = still;
+        if !moving.is_empty() {
+            kept.insert(part.clone(), moving);
+        }
+    }
     let meshed = MeshedBuilding {
         building: building.clone(),
         parts: level.parts,
@@ -189,7 +230,7 @@ fn concatenate(
         .map_err(|e| error(&format!("levels[{index}].{}", e.path), e.reason))?;
     Ok(BakedLevel {
         until: level.until,
-        parts: BTreeMap::new(),
+        parts: kept,
         groups,
     })
 }
@@ -213,7 +254,8 @@ fn used_parts(building: &Building) -> BTreeMap<String, Part> {
         .collect()
 }
 
-fn unmark(shape: &mut Shape) {
+/// Take every portal mark off `shape`, at any depth.
+pub(crate) fn unmark(shape: &mut Shape) {
     match shape {
         Shape::Difference { solid, cutters } => {
             unmark(&mut solid.shape);

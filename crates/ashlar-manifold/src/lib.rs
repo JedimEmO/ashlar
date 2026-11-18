@@ -111,9 +111,11 @@ use manifold_csg::{CrossSection, FillRule, Manifold, OpType};
 
 mod bake;
 mod cache;
+pub mod fracture;
 
 pub use bake::bake;
 pub use cache::{CacheStats, CachedMesher};
+pub use fracture::fracture;
 
 /// Tessellation policy, independent of architectural style.
 #[derive(Clone, Copy, Debug)]

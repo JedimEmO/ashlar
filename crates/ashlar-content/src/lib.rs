@@ -16,7 +16,8 @@
 //!   which the same plugin loads and spawns;
 //! - `<path>.collision`: that building's level-zero collision proxies alone
 //!   (`ashlar::collision_file`), for a server or a physics step that must not
-//!   parse a render file;
+//!   parse a render file; the proxies of doors and other jointed elements
+//!   come with their joints, shut;
 //! - `<directory>/albedo.ktx2` and `normal-depth.ktx2`: a prop's nearest level
 //!   baked into an impostor atlas ([`Content::write_impostor`]), which the
 //!   prop's last level names and the plugin draws past every other level.
@@ -398,7 +399,7 @@ impl Content {
         self
     }
 
-    /// Whether to write each building as the cooked version 2 file a game
+    /// Whether to write each building as the cooked version 3 file a game
     /// draws (`true`, the default) or the full version 1 intermediate file
     /// (`false`). The cache keeps the full file either way, so cooking again
     /// costs the cook and not a meshing.
@@ -1218,7 +1219,7 @@ impl Content {
     }
 
     /// Cook `prop` and write it to `path`, relative to the root, as a cooked
-    /// version 2 `.ashlar` file.
+    /// version 3 `.ashlar` file.
     ///
     /// # Errors
     ///
