@@ -3,8 +3,14 @@
 //!
 //! Every cut is a line along `x` or `z`, so partitions always meet at right angles. A cut is
 //! placed where the area behind it is the share its half of the program asks for, snapped to
-//! 5 cm, and refused where it would leave a sliver, a short wall beside a corner, a shallow
-//! junction with an exterior wall, or a partition through the street door.
+//! 5 cm, and refused where it would leave a sliver, a short wall beside a corner, an arm
+//! narrower than a room beside an inside corner, a shallow junction with an exterior wall, or a
+//! partition through the street door.
+//!
+//! The cut that leaves the entrance on its own is tried first where that side is a room you
+//! stand in, 2.4 m across and no more than 2.2 times as long as it is wide, even when that
+//! takes up to twice its share; only when no such cut passes does the entrance keep to its
+//! share like any other room.
 
 use glam::DVec2;
 
@@ -15,7 +21,7 @@ pub(super) const CUT_GRID: f64 = 0.05;
 /// Smallest room a cut may leave, in square metres.
 const MIN_SIDE_AREA: f64 = 4.0;
 /// Narrowest room a cut may leave, across its bounding box, in metres.
-const MIN_SIDE_ACROSS: f64 = 1.8;
+pub(super) const MIN_SIDE_ACROSS: f64 = 1.8;
 /// Narrowest any part of a room may be.
 const MIN_WIDTH: f64 = 1.2;
 /// A cut this close to a vertex coordinate, and not on it, would leave a stub of wall.
@@ -35,6 +41,16 @@ const JOINT_SHARE: f64 = 1.25;
 const NUDGE_SHARE: f64 = 1.3;
 /// A room whose bounding box is longer than this many times its width reads as a passage.
 const SLENDER: f64 = 3.0;
+/// Narrowest a hall is tried at first, across its bounding box: room to stand in and turn.
+pub(super) const HALL_ACROSS: f64 = 2.4;
+/// Most a hall's bounding box is tried at first longer than it is wide.
+pub(super) const HALL_ASPECT: f64 = 2.2;
+/// Narrowest the rooms beside a hall are left by the hall's first tier, so a living room keeps
+/// a wall for its hearth.
+const REST_ACROSS: f64 = 3.0;
+/// The most floor a hall is given to make it a room, in square metres: beyond this it is a
+/// waste of a house, and it keeps to its share.
+const HALL_MOST: f64 = 28.0;
 /// Two coordinates closer than this are one.
 const SAME: f64 = 1e-7;
 
@@ -566,6 +582,40 @@ pub(super) fn bisect(
     }
     nudged.sort_by(|a, b| a.0.total_cmp(&b.0));
     candidates.extend(nudged.into_iter().map(|(_, c)| c));
+    // For a hall on its own, the cuts that make it just a room: as deep as it is across, or
+    // as its length asks, and clear of the street door, while it takes no more than twice its
+    // share and no more than `HALL_MOST`. These are tried only in the hall's own tiers.
+    let mut hall_cuts = Vec::new();
+    if let Some(d) = door.filter(|_| first.len() == 1) {
+        for axis in [primary, 1 - primary] {
+            let other = size[1 - axis];
+            let least = HALL_ACROSS.max(other / HALL_ASPECT);
+            for first_behind in [true, false] {
+                // The nearest grid line past both the hall's least depth and the door's clear.
+                let edge = if first_behind {
+                    (lo[axis] + least).max(d[axis] + DOOR_CLEAR)
+                } else {
+                    (hi[axis] - least).min(d[axis] - DOOR_CLEAR)
+                };
+                for more in [0.0, 0.3] {
+                    let c = if first_behind {
+                        ((edge + more) / CUT_GRID - 1e-9).ceil() * CUT_GRID
+                    } else {
+                        ((edge - more) / CUT_GRID + 1e-9).floor() * CUT_GRID
+                    };
+                    let behind = area_behind(ring, axis, c, &ctx.grid);
+                    let got = if first_behind { behind } else { area - behind };
+                    if got <= (2.0 * first_share).min(HALL_MOST) {
+                        hall_cuts.push(Candidate {
+                            axis,
+                            c,
+                            first_behind,
+                        });
+                    }
+                }
+            }
+        }
+    }
 
     // Cuts clear of the facade's windows first; a cut through a bay only when none is. Within
     // each, a cut that leaves neither side slender comes first.
@@ -575,15 +625,58 @@ pub(super) fn bisect(
         size.x.max(size.y) / size.x.min(size.y).max(1e-9)
     };
     let slender = SLENDER.max(aspect(ring));
-    let tries = [(true, true), (true, false), (false, true), (false, false)]
-        .into_iter()
-        .flat_map(|(clear, shapely)| candidates.iter().map(move |c| (clear, shapely, *c)));
-    for (clear_of_windows, shapely, candidate) in tries {
+    // A side left holding the entrance alone is the hall. The entrance is the first request
+    // where the street door is, and the door keeps to the first half's side.
+    let hall_alone = door.is_some() && first.len() == 1;
+    let hall_tiers: &[(bool, bool, bool)] = if hall_alone {
+        &[(true, true, true), (true, true, false)]
+    } else {
+        &[]
+    };
+    let tries = hall_tiers
+        .iter()
+        .copied()
+        .chain([
+            (false, true, true),
+            (false, true, false),
+            (false, false, true),
+            (false, false, false),
+        ])
+        .flat_map(|(hall, clear, shapely)| {
+            let extra = if hall { &hall_cuts[..] } else { &[] };
+            candidates
+                .iter()
+                .chain(extra)
+                .map(move |c| (hall, clear, shapely, *c))
+        });
+    for (hall, clear_of_windows, shapely, candidate) in tries {
         let Some((behind, ahead)) = try_cut(ring, candidate, door, clear_of_windows, ctx) else {
             continue;
         };
         if shapely && (aspect(&behind) > slender || aspect(&ahead) > slender) {
             continue;
+        }
+        if hall {
+            let side = if candidate.first_behind {
+                &behind
+            } else {
+                &ahead
+            };
+            let rest = if candidate.first_behind {
+                &ahead
+            } else {
+                &behind
+            };
+            let extent = |ring: &[DVec2]| {
+                let [l, h] = bounds(ring);
+                h - l
+            };
+            if extent(side).min_element() < HALL_ACROSS - 1e-9
+                || aspect(side) > HALL_ASPECT + 1e-9
+                || extent(rest)[candidate.axis] < REST_ACROSS - 1e-9
+            {
+                continue;
+            }
         }
         {
             let (back_requests, front_requests) = if candidate.first_behind {
@@ -669,6 +762,17 @@ fn try_cut(
             .iter()
             .any(|w| on_boundary(ring, *w, 1e-6) && (w[axis] - c).abs() < ctx.window_clear)
     {
+        return None;
+    }
+    // Not so near an inside corner of the piece that the room beside it is an arm too narrow
+    // to furnish.
+    let n = ring.len();
+    if (0..n).any(|k| {
+        let (prev, p, next) = (ring[(k + n - 1) % n], ring[k], ring[(k + 1) % n]);
+        let inside_corner = (p - prev).perp_dot(next - p) < -1e-9;
+        let gap = (p[axis] - c).abs();
+        inside_corner && gap > 1e-9 && gap < MIN_SIDE_ACROSS
+    }) {
         return None;
     }
     let mut grid = ctx.grid.clone();

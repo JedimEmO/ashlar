@@ -588,3 +588,86 @@ fn the_content_step_writes_a_world_the_game_can_read() {
     }
     std::fs::remove_dir_all(&root).expect("clearing the scratch root");
 }
+
+/// No house's ground floor lies in the plane of the ground graded under it,
+/// where the two would fight for depth and the grass would show through the
+/// boards: the terrain under every ground-floor room is at least 1.5 cm under
+/// the finished floor.
+#[test]
+fn every_house_floor_stands_clear_of_the_ground_under_it() {
+    let world = world();
+    for house in houses::houses().expect("the houses generate") {
+        let floor_y = placed(world, house.site.id)[1];
+        let mut highest = f64::NEG_INFINITY;
+        for room in house
+            .generated
+            .report
+            .rooms
+            .iter()
+            .filter(|r| r.storey == 0)
+        {
+            let (lo, hi) = room.ring.iter().fold(
+                ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]),
+                |(lo, hi), p| {
+                    (
+                        [lo[0].min(p[0]), lo[1].min(p[1])],
+                        [hi[0].max(p[0]), hi[1].max(p[1])],
+                    )
+                },
+            );
+            let mut x = lo[0];
+            while x <= hi[0] {
+                let mut z = lo[1];
+                while z <= hi[1] {
+                    let [wx, wz] = house.plot.plan_point(x, z);
+                    let ground = world.sample_height(wx, wz);
+                    highest = highest.max(ground - (floor_y + room.floor));
+                    z += 0.25;
+                }
+                x += 0.25;
+            }
+        }
+        assert!(
+            highest <= -0.015,
+            "{}: the ground stands {highest:.3} m from its floor",
+            house.site.id
+        );
+    }
+}
+
+/// HSV saturation and value of a linear colour.
+fn saturation_value([r, g, b]: [f32; 3]) -> (f32, f32) {
+    let high = r.max(g).max(b);
+    let low = r.min(g).min(b);
+    (if high > 0.0 { (high - low) / high } else { 0.0 }, high)
+}
+
+/// The settlement's palette is muted against the showcase's: every colour it
+/// tunes is darker than the showcase's, no more than 0.6 saturated and no
+/// brighter than 0.92. Darker, and not less saturated: an old wash or an
+/// unbleached cloth is a dimmer and slightly yellower white, which measures a
+/// little more saturated than the clean one. The interior plaster shows its
+/// thrown coat and is damp at the floor.
+#[test]
+fn the_slice_palette_is_muted() {
+    use integration_content::palette::{COLOURS, PAINTS, WALLS};
+    let showcase = ashlar_showcase::library::materials();
+    let (_, tuned) = integration_content::materials();
+    for (key, _) in COLOURS.iter().chain(&PAINTS).chain(&WALLS) {
+        let (sat, value) = saturation_value(tuned.materials[*key].base_color);
+        let (_, was) = saturation_value(showcase.materials[*key].base_color);
+        assert!(
+            sat <= 0.6 + 1e-6 && value <= 0.92 + 1e-6 && value < was,
+            "{key}: saturation {sat:.3}, value {value:.3}, the showcase's value {was:.3}"
+        );
+    }
+    let plaster = &tuned.materials["showcase:interior-plaster"];
+    let Surface::Graph(bake) = &plaster.surface else {
+        panic!("the interior plaster bakes its graph");
+    };
+    assert_eq!(
+        bake.params.get("smoothness"),
+        Some(&ashlar::ParamValue::Float(0.55))
+    );
+    assert!(plaster.smart.is_some_and(|s| s.rising_damp > 0.0));
+}

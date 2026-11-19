@@ -12,6 +12,13 @@
 //! origin: it hangs from its bulb, [`LAMP_DROP`] under the ceiling, which is where a game's
 //! room light goes.
 //!
+//! A lived-in house has things lying about, so most pieces carry a little clutter of their
+//! own: a runner, a jug, bowls and a loaf on the table, books and a sheet on the desk, a
+//! folded blanket on the chest and across the foot of the bed, cups on the dresser, a pot on
+//! its trivet in the hearth and tongs against it, a pan on the range's rail and a hat on the
+//! last peg. It is geometry of the piece in a slot the piece already wears, in elements named
+//! `clutter-*`, so it costs no placement, and the furnishing of every room stays what it was.
+//!
 //! The parts are [collated](ashlar::PartBuilder::collated), so a building that is not merged
 //! draws each placement as one piece per material. In a merged building, as a generated house
 //! is, the pieces are unioned into their storey's group instead.
@@ -26,13 +33,14 @@ use ashlar::{Collision, Element, Geometry, Part, Pose, UvMode, ValidationError, 
 use crate::furnishings::{bookshelf, refectory_table_set, storage_chest, wooden_bed};
 
 /// The slots a household part wears.
-pub const SLOTS: [&str; 10] = [
+pub const SLOTS: [&str; 11] = [
     "timber_frame",
     "metal",
     "linen",
     "cloth",
     "ceramic",
     "lamp",
+    "shade",
     "embers",
     "book_red",
     "book_blue",
@@ -106,7 +114,7 @@ fn items() -> Vec<FurnitureItem> {
             flat: true,
             ..item(
                 "rug",
-                [1.80, 0.013, 1.20],
+                [1.80, 0.013, 1.25],
                 Mount::Centre,
                 &[Living, Bedroom, Hall],
             )
@@ -218,10 +226,19 @@ impl Catalogue for Household {
         let part = match item {
             "pendant" => pendant(part_id, &zone),
             "bench-pegs" => bench_pegs(part_id, &zone),
-            "chest" => reposed(storage_chest(part_id, room_id)?, PI, 0.268),
+            "chest" => with(
+                reposed(storage_chest(part_id, room_id)?, PI, 0.268),
+                chest_clutter(&zone),
+            ),
             "bookshelf" => reposed(bookshelf(part_id, room_id)?, PI, 0.36),
-            "table-set" => reposed(refectory_table_set(part_id, room_id)?, 0.0, 0.80),
-            "bed" => reposed(wooden_bed(part_id, room_id)?, 0.0, 0.0),
+            "table-set" => with(
+                reposed(refectory_table_set(part_id, room_id)?, 0.0, 0.80),
+                table_clutter(&zone),
+            ),
+            "bed" => with(
+                reposed(wooden_bed(part_id, room_id)?, 0.0, 0.0),
+                bed_clutter(&zone),
+            ),
             "rug" => rug(part_id, &zone),
             "hearth" => hearth(part_id, &zone, tall),
             "range" => range(part_id, &zone, tall),
@@ -264,6 +281,95 @@ fn reposed(mut part: Part, turn: f64, back: f64) -> Part {
         element.geometry = element.geometry.clone().placed(shift.compose(pose));
     }
     part
+}
+
+/// The part with `extra` elements added.
+fn with(mut part: Part, extra: Vec<Element>) -> Part {
+    part.elements.extend(extra);
+    part
+}
+
+/// A box of `size` standing on `[x, y, z]`, the middle of its base, turned `yaw` about `+Y`.
+fn turned(size: [f64; 3], at: [f64; 3], yaw: f64, bevel: f64) -> Geometry {
+    Geometry::chamfered_cuboid(size, bevel).placed(
+        Pose::at(at)
+            .rotated(DQuat::from_rotation_y(yaw))
+            .compose(Pose::at([-size[0] * 0.5, 0.0, -size[2] * 0.5])),
+    )
+}
+
+/// A bowl of rim radius `r` standing on `[x, y, z]`.
+fn bowl(at: [f64; 3], r: f64) -> Geometry {
+    Geometry::revolve(
+        [
+            [0.0, 0.0],
+            [r * 0.55, 0.0],
+            [r, r * 0.55],
+            [r * 0.9, r * 0.55],
+            [r * 0.48, r * 0.12],
+            [0.0, r * 0.12],
+        ],
+        18,
+    )
+    .placed(Pose::at(at))
+}
+
+/// A clutter element: `clutter-{id}` in `slot`, zoned to the room, box-mapped.
+fn clutter(id: &str, geometry: Geometry, slot: &str, zone: &ZoneId) -> Element {
+    element(&format!("clutter-{id}"), geometry, slot, zone)
+}
+
+/// What lies on the refectory table, whose top is at 0.77 m: a linen runner a little off its
+/// line, a jug, two bowls and a loaf. Each is sunk a few millimetres into what it stands on,
+/// each to its own depth, so no two faces lie in one plane.
+fn table_clutter(zone: &ZoneId) -> Vec<Element> {
+    let top = 0.768;
+    vec![
+        clutter(
+            "runner",
+            turned([1.60, 0.006, 0.34], [0.0, top, 0.80], 0.08, 0.002),
+            "linen",
+            zone,
+        ),
+        clutter(
+            "jug",
+            post([0.62, top - 0.003, 0.58], 0.055, 0.15),
+            "ceramic",
+            zone,
+        ),
+        clutter(
+            "bowls",
+            bowl([-0.30, top + 0.005, 0.86], 0.13).union(bowl([0.12, top + 0.005, 0.74], 0.09)),
+            "ceramic",
+            zone,
+        ),
+        clutter(
+            "loaf",
+            turned([0.26, 0.10, 0.15], [-0.62, top - 0.002, 1.13], 0.4, 0.04),
+            "timber_frame",
+            zone,
+        ),
+    ]
+}
+
+/// A folded blanket off the middle of the chest's lid, at 0.48 m.
+fn chest_clutter(zone: &ZoneId) -> Vec<Element> {
+    vec![clutter(
+        "blanket",
+        turned([0.52, 0.06, 0.34], [0.14, 0.477, 0.27], 0.12, 0.012),
+        "cloth",
+        zone,
+    )]
+}
+
+/// A blanket across the foot of the bed, 0.12 m off its middle, on the mattress at 0.57 m.
+fn bed_clutter(zone: &ZoneId) -> Vec<Element> {
+    vec![clutter(
+        "blanket",
+        rounded([-0.50, 0.565, 1.30], [0.74, 0.60, 1.88], 0.012),
+        "cloth",
+        zone,
+    )]
 }
 
 /// A box from `min` to `max`.
@@ -331,7 +437,7 @@ fn pendant(id: &str, zone: &ZoneId) -> Part {
     );
     Part::builder(id)
         .element(element("fitting", metal, "metal", zone))
-        .element(element("shade", shade, "ceramic", zone))
+        .element(element("shade", shade, "shade", zone))
         .element(element("bulb", Geometry::ball(0.042, 6), "lamp", zone))
         .build()
         .expect("the pendant is valid")
@@ -351,20 +457,25 @@ fn bench_pegs(id: &str, zone: &ZoneId) -> Part {
         rounded([-0.56, 0.98, 0.045], [-0.28, 1.70, 0.17], 0.04),
         rounded([0.02, 1.04, 0.045], [0.27, 1.70, 0.16], 0.04),
     ]);
+    // A felt hat on the last peg, its crown over the peg's end and its brim to the wall.
+    let hat = bar_z([0.42, 1.62, 0.035], 0.15, 0.012).union(bar_z([0.42, 1.62, 0.04], 0.085, 0.10));
     Part::builder(id)
         .element(element("bench", wood, "timber_frame", zone).collision(Collision::Bounds))
         .element(element("pegs", pegs, "metal", zone))
         .element(element("coats", coats, "cloth", zone))
+        .element(clutter("hat", hat, "cloth", zone))
         .build()
         .expect("the bench is valid")
 }
 
-/// A woven rug, a millimetre off the floor so nothing standing on it shares its plane.
+/// A woven rug, a millimetre off the floor so nothing standing on it shares its plane. It is
+/// 1.70 x 1.10 m turned 0.09 rad, so it lies a little askew and still inside its 1.80 x 1.25 m
+/// footprint.
 fn rug(id: &str, zone: &ZoneId) -> Part {
     Part::builder(id)
         .element(element(
             "rug",
-            rounded([-0.90, 0.001, 0.0], [0.90, 0.013, 1.20], 0.004),
+            turned([1.70, 0.012, 1.10], [0.0, 0.001, 0.625], 0.09, 0.004),
             "cloth",
             zone,
         ))
@@ -393,8 +504,34 @@ fn hearth(id: &str, zone: &ZoneId, top: f64) -> Part {
             "embers",
             zone,
         ))
+        .element(clutter("pot", hearth_pot(), "metal", zone))
         .build()
         .expect("the hearth is valid")
+}
+
+/// An iron pot on a trivet over the hearth's logs, and a pair of tongs leaning on the breast
+/// beside the opening, their foot on the slab.
+fn hearth_pot() -> Geometry {
+    let mut iron = vec![
+        post([0.0, 0.385, 0.36], 0.15, 0.015),
+        post([0.0, 0.395, 0.36], 0.12, 0.15),
+    ];
+    for k in 0..3 {
+        let a = f64::from(k) * 2.0 * PI / 3.0 + 0.3;
+        iron.push(post(
+            [0.13 * a.cos(), 0.115, 0.36 + 0.13 * a.sin()],
+            0.008,
+            0.28,
+        ));
+    }
+    // Leaning back 0.136 rad, from the slab at z 0.66 to the breast's face at 0.55.
+    let lean = DQuat::from_rotation_x(-0.136);
+    for x in [0.645, 0.675] {
+        iron.push(
+            Geometry::cylinder(0.007, 0.77, 8).placed(Pose::at([x, 0.095, 0.66]).rotated(lean)),
+        );
+    }
+    union(iron)
 }
 
 /// A kitchen range: an iron stove in a stone alcove whose breast reaches `top`, a shelf over
@@ -422,6 +559,14 @@ fn range(id: &str, zone: &ZoneId, top: f64) -> Part {
             "fire",
             boxed([-0.39, 0.31, 0.59], [-0.11, 0.54, 0.60]),
             "embers",
+            zone,
+        ))
+        .element(clutter(
+            "pan",
+            // Flat against the oven's front behind the rail, its handle up over the rail.
+            bar_z([0.26, 0.50, 0.624], 0.11, 0.024)
+                .union(boxed([0.245, 0.60, 0.628], [0.275, 0.715, 0.645])),
+            "metal",
             zone,
         ))
         .build()
@@ -457,9 +602,12 @@ fn dresser(id: &str, zone: &ZoneId) -> Part {
         bar_z([-0.08, 0.55, 0.49], 0.012, 0.03),
         bar_z([0.08, 0.55, 0.49], 0.012, 0.03),
     ]);
+    // Two cups on the lower shelf, in front of its plates.
+    let cups = union([(-0.30, 0.18), (0.27, 0.16)].map(|(x, z)| post([x, 1.273, z], 0.04, 0.08)));
     Part::builder(id)
         .element(element("cupboard", wood, "timber_frame", zone).collision(Collision::Bounds))
         .element(element("crockery", union(plates), "ceramic", zone))
+        .element(clutter("cups", cups, "ceramic", zone))
         .element(element("handles", handles, "metal", zone))
         .build()
         .expect("the dresser is valid")
@@ -653,10 +801,22 @@ fn desk(id: &str, zone: &ZoneId) -> Part {
         stool.push(boxed([x, 0.0, z], [x + 0.03, 0.42, z + 0.03]));
     }
     let knobs = union([0.36, 0.60].map(|y| bar_z([0.355, y, 0.575], 0.012, 0.03)));
+    // Three books stacked askew, red, blue and red, and a sheet of paper beside them.
+    let book = |y: f64, yaw: f64| turned([0.22, 0.034, 0.16], [-0.30, y, 0.24], yaw, 0.003);
+    let red = book(0.758, 0.10).union(book(0.824, 0.22));
+    let blue = book(0.791, -0.12);
     Part::builder(id)
         .element(element("desk", wood, "timber_frame", zone).collision(Collision::Bounds))
         .element(element("stool", union(stool), "timber_frame", zone))
         .element(element("knobs", knobs, "metal", zone))
+        .element(clutter("books_red", red, "book_red", zone))
+        .element(clutter("books_blue", blue, "book_blue", zone))
+        .element(clutter(
+            "sheet",
+            turned([0.21, 0.004, 0.30], [0.12, 0.758, 0.32], -0.2, 0.001),
+            "linen",
+            zone,
+        ))
         .build()
         .expect("the desk is valid")
 }

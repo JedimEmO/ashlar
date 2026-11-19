@@ -155,6 +155,22 @@ fn ivy_conforms_to_the_stone_keep() {
     assert!(tris[2] * 100 <= tris[0] * 15, "level 2 {tris:?}");
 }
 
+/// The keep carries ivy over more of it than its first three roots gave: at
+/// least 70 stem metres from at least six roots, still conforming.
+#[test]
+fn the_keep_carries_more_ivy() {
+    let spec = ivy::keep_ivy_spec();
+    assert!(spec.roots.len() >= 6, "{} roots", spec.roots.len());
+    let carved = keep::carved().expect("the carved keep builds");
+    let meshed = mesh_building(&carved, &ManifoldMesher::default()).expect("the keep meshes");
+    let stems = grow_stems(&spec, &IvyHost::from_meshed(&meshed)).expect("the ivy grows");
+    assert!(
+        stems.stats.stem_metres >= 70.0,
+        "the keep's ivy grows {:.1} stem metres",
+        stems.stats.stem_metres
+    );
+}
+
 #[test]
 fn ivy_conforms_to_the_timber_cottage() {
     let cottage = building(Scene::TimberCottage).expect("the cottage builds");

@@ -36,18 +36,29 @@ fn parts() -> Vec<(ashlar::furnish::FurnitureItem, ashlar::Part)> {
         .collect()
 }
 
+/// The bounds of `elements`, at level 0.
+fn bounds<'a>(
+    elements: impl Iterator<Item = &'a ashlar::Element>,
+) -> Option<[ashlar::glam::DVec3; 2]> {
+    elements
+        .filter_map(|e| e.geometry.bounds())
+        .reduce(|[a, b], [c, d]| [a.min(c), b.max(d)])
+}
+
+/// Every part but its clutter is the size its item declares, within 2 cm. The clutter, the
+/// `clutter-*` elements that lie on or hang from a piece, stays inside the piece's footprint
+/// and rises no more than 0.15 m over its declared height, so it never reaches past where the
+/// furnisher put the piece.
 #[test]
-fn every_catalogue_part_fits_its_declared_size() {
+fn every_catalogue_part_fits_its_declared_size_but_its_clutter() {
     let level = &LodPolicy::ladder()[0];
     let mut wrong = Vec::new();
+    let mut cluttered = 0;
     for (item, part) in parts() {
         let part = part.simplified(level).expect("level 0 keeps the part");
-        let [lo, hi] = part
-            .elements
-            .iter()
-            .filter_map(|e| e.geometry.bounds())
-            .reduce(|[a, b], [c, d]| [a.min(c), b.max(d)])
-            .expect("the part has bounds");
+        let is_clutter = |e: &&ashlar::Element| e.id.starts_with("clutter-");
+        let [lo, hi] =
+            bounds(part.elements.iter().filter(|e| !is_clutter(e))).expect("the part has bounds");
         let [w, mut h, d] = item.size;
         if item.to_ceiling {
             h = 2.7 - 0.025;
@@ -72,8 +83,73 @@ fn every_catalogue_part_fits_its_declared_size() {
                 [w, h, d]
             ));
         }
+        for element in part.elements.iter().filter(is_clutter) {
+            cluttered += 1;
+            let Some([lo, hi]) = element.geometry.bounds() else {
+                continue;
+            };
+            let inside = lo.x >= -w * 0.5 - 1e-6
+                && hi.x <= w * 0.5 + 1e-6
+                && lo.z >= z0 - 1e-6
+                && hi.z <= z1 + 1e-6
+                && lo.y >= y0 - 1e-6
+                && hi.y <= y1 + 0.15;
+            if !inside {
+                wrong.push(format!(
+                    "{}.{}: bounds {lo} to {hi}, outside {:?} by more than its 0.15 m",
+                    item.id,
+                    element.id,
+                    [w, h, d]
+                ));
+            }
+        }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(cluttered >= 9, "only {cluttered} clutter elements");
+}
+
+/// The pendant's shade wears a slot of its own, which the village binds to a warm parchment
+/// that glows, and not the ceramic of the bowls, which lit from inside read as cold glass.
+#[test]
+fn the_pendant_wears_its_own_shade() {
+    let pendant = Household
+        .part("pendant", "test:pendant", &room())
+        .expect("the pendant builds");
+    let shade = pendant
+        .elements
+        .iter()
+        .find(|e| e.id == "shade")
+        .expect("the pendant has a shade");
+    assert_eq!(shade.material_slot, "shade");
+    assert!(SLOTS.contains(&"shade"));
+    for (name, size, seed) in VILLAGE {
+        let spec = village_spec(name, size, seed);
+        assert_eq!(
+            spec.materials.get("shade").map(String::as_str),
+            Some("showcase:lamp-shade"),
+            "{name}"
+        );
+        assert_eq!(
+            spec.materials.get("ceramic").map(String::as_str),
+            Some("showcase:earthenware"),
+            "{name}"
+        );
+    }
+}
+
+/// The bulbs, flames and shades glow the colour of a flame, about 2500 K, and not a cold
+/// white: blue at most 0.3 of red and green at most half of it.
+#[test]
+fn the_lamps_glow_warm() {
+    let library = ashlar_showcase::library::materials();
+    for key in ["showcase:lamp-glow", "showcase:lamp-shade"] {
+        let [r, g, b] = library.materials[key].emissive;
+        assert!(
+            r > 0.0 && b / r <= 0.3 && g / r <= 0.5,
+            "{key} glows {:?}",
+            [r, g, b]
+        );
+    }
 }
 
 #[test]

@@ -256,6 +256,21 @@ fn the_ivy_conforms_to_its_houses() {
     assert_eq!(grown, 2, "two houses carry ivy");
 }
 
+/// The green's lamp post burns as warm as the lamps indoors: its head glows red over blue,
+/// as `the_lamps_glow_warm` holds the household's.
+#[test]
+fn the_green_s_lamp_post_glows_warm() {
+    let green = kit::village().unwrap();
+    let (_, library) = materials();
+    let key = green.material("lamp", "light").expect("the lamp's head");
+    let [r, g, b] = library.materials[key].emissive;
+    assert!(
+        r > 0.0 && b / r <= 0.3 && g / r <= 0.5,
+        "the lamp's head wears {key}, which glows {:?}",
+        [r, g, b]
+    );
+}
+
 #[test]
 fn the_adobe_cottage_has_a_collider_per_wall_and_none_in_its_doorway() {
     let green = kit::village().unwrap();
@@ -516,4 +531,76 @@ fn the_views_are_where_the_plans_put_them_and_clear_of_furniture() {
             }
         }
     }
+}
+
+/// Whether a ray straight down from `origin` meets the triangle within `reach`.
+#[allow(
+    clippy::many_single_char_names,
+    reason = "a triangle's corners and barycentrics read best in their letters"
+)]
+fn down_hit(t: &[ashlar::glam::Vec3; 3], origin: DVec3, reach: f64) -> bool {
+    let [a, b, c] = t.map(ashlar::glam::Vec3::as_dvec3);
+    // Barycentric test in plan, then the height of the plane there.
+    let d = (b.x - a.x) * (c.z - a.z) - (c.x - a.x) * (b.z - a.z);
+    if d.abs() < 1e-12 {
+        return false;
+    }
+    let u = ((origin.x - a.x) * (c.z - a.z) - (c.x - a.x) * (origin.z - a.z)) / d;
+    let v = ((b.x - a.x) * (origin.z - a.z) - (origin.x - a.x) * (b.z - a.z)) / d;
+    if u < 0.0 || v < 0.0 || u + v > 1.0 {
+        return false;
+    }
+    let y = a.y + u * (b.y - a.y) + v * (c.y - a.y);
+    y <= origin.y && origin.y - y <= reach
+}
+
+/// The stair core of every two-storey house has a floor under its flights on the ground
+/// storey: a ray cast down from 10 cm over the finished floor, anywhere on a 25 cm grid inside
+/// the core's room line, meets a face of the house within 2 cm of the floor, so no ground
+/// shows beside the foot of the stair.
+#[test]
+fn the_stair_core_has_a_floor_on_the_ground_storey() {
+    let mut missed = Vec::new();
+    for house in built() {
+        let Some(core) = house
+            .generated
+            .report
+            .rooms
+            .iter()
+            .find(|r| r.id == "stair-0")
+        else {
+            continue;
+        };
+        let meshed =
+            mesh_building(&house.building, &ManifoldMesher::default()).expect("the house meshes");
+        let mut triangles = Vec::new();
+        for piece in meshed.pieces() {
+            ashlar::occlusion::append_world_triangles(piece.mesh, piece.pose, &mut triangles);
+        }
+        let (lo, hi) = core.ring.iter().fold(
+            ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]),
+            |(lo, hi), p| {
+                (
+                    [lo[0].min(p[0]), lo[1].min(p[1])],
+                    [hi[0].max(p[0]), hi[1].max(p[1])],
+                )
+            },
+        );
+        let mut probes = 0;
+        let mut x = lo[0] + 0.15;
+        while x < hi[0] - 0.15 {
+            let mut z = lo[1] + 0.15;
+            while z < hi[1] - 0.15 {
+                probes += 1;
+                let origin = DVec3::new(x, core.floor + 0.10, z);
+                if !triangles.iter().any(|t| down_hit(t, origin, 0.12)) {
+                    missed.push(format!("{} at [{x:.2}, {z:.2}]", house.site.id));
+                }
+                z += 0.25;
+            }
+            x += 0.25;
+        }
+        assert!(probes > 40, "{}: {probes} probes", house.site.id);
+    }
+    assert!(missed.is_empty(), "no floor under\n{}", missed.join("\n"));
 }

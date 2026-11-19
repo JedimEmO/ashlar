@@ -1190,10 +1190,43 @@ fn village_materials(library: &mut MaterialLibrary) {
         MaterialDefinition {
             base_color: [0.90, 0.85, 0.70],
             roughness: 0.4,
-            emissive: [7.0, 4.6, 2.0],
+            emissive: [8.0, 3.3, 0.85],
             ..MaterialDefinition::default()
         },
     );
+    // A pendant's shade: warm parchment that glows by itself, as a shade lit from inside
+    // does. No graph, so no maps to bake.
+    library.materials.insert(
+        "showcase:lamp-shade".into(),
+        MaterialDefinition {
+            base_color: [0.78, 0.64, 0.42],
+            roughness: 0.85,
+            emissive: [2.2, 0.95, 0.26],
+            ..MaterialDefinition::default()
+        },
+    );
+    // The household's bowls, jugs, basins, pots and tub: a brown earthenware glaze, lightly
+    // crazed and worn at the rims, in place of the library's blue. The colour is linear: a
+    // lamp-lit glaze of 0.48 reads as cream, so the brown is darker than it looks written down.
+    let mut earthenware = library.materials["library:glazed-ceramic"].clone();
+    if let Surface::Graph(bake) = &mut earthenware.surface {
+        bake.params
+            .insert("color".into(), ParamValue::Color([0.30, 0.17, 0.08]));
+        bake.params
+            .insert("crazing".into(), ParamValue::Float(0.25));
+    }
+    earthenware.clearcoat = Some(ClearcoatProfile {
+        strength: 0.6,
+        roughness: 0.18,
+    });
+    earthenware.smart = Some(SmartProfile {
+        edge_wear: 0.20,
+        cavity_grime: 0.30,
+        ..SmartProfile::default()
+    });
+    library
+        .materials
+        .insert("showcase:earthenware".into(), earthenware);
 }
 
 /// Corporate customizations: a repeat that closes across 3.8 m storeys and

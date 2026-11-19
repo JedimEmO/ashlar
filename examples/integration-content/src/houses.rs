@@ -203,8 +203,14 @@ pub fn half_extents(site: &Site) -> Result<[f64; 2]> {
     Ok(half)
 }
 
+/// How far a house's ground floor stands above its pad. A generated house's
+/// finished floor is at its origin, and a floor in the plane of the graded
+/// ground fights it for depth, so the grass shows through the boards.
+pub const FLOOR_ABOVE_PAD: f64 = 0.02;
+
 /// The world structure for `site`: placed by its plot on a pad 1.4 m wider
-/// than the house on every side, which holds the doorstep level.
+/// than the house on every side, which holds the doorstep level, its floor
+/// [`FLOOR_ABOVE_PAD`] over the pad.
 ///
 /// # Errors
 ///
@@ -213,6 +219,7 @@ pub fn structure(site: &Site) -> Result<WorldStructure> {
     let half = half_extents(site)?;
     Ok(plot(site)?
         .structure(site.id, site.id)
+        .with_elevation_offset(FLOOR_ABOVE_PAD)
         .with_pad(StructurePad::auto(
             [half[0] + PAD_MARGIN, half[1] + PAD_MARGIN],
             5.0,
@@ -455,11 +462,13 @@ pub struct View {
 
 /// The views the tour takes of the houses and the green's cottage: from
 /// inside each looking out of a window, from 4 m outside that window looking
-/// in, and a room of each kind. The world points are written down; a test
+/// in, a room of each kind, and last the floor under a window the morning sun
+/// comes through (`sun-patch`, the baker's hall, whose window faces south) and
+/// a living room's hearth from 3 m (`hearth`, the stone house). The world points are written down; a test
 /// holds them to the plans, and the game keeps a twin of each.
 ///
 /// Every point inside stands clear of the furniture the seeds place.
-pub const VIEWS: [View; 19] = [
+pub const VIEWS: [View; 21] = [
     view(
         "baker-door",
         "house-baker",
@@ -499,64 +508,64 @@ pub const VIEWS: [View; 19] = [
     view(
         "stone-kitchen",
         "house-stone",
-        [5.4, 4.2],
-        [0.8, 3.3],
+        [7.9, 3.0],
+        [10.9, 4.0],
         0,
-        [54.65, 99.8],
-        [50.05, 98.9],
+        [57.15, 98.6],
+        [60.15, 99.6],
     ),
     view(
         "stone-bedroom",
         "house-stone",
-        [3.465, 5.6],
-        [3.5, 8.5],
+        [4.6, 4.6],
+        [3.6, 7.6],
         1,
-        [52.715, 101.2],
-        [52.75, 104.1],
+        [53.85, 100.2],
+        [52.85, 103.2],
     ),
     view(
         "stone-window-out",
         "house-stone",
-        [1.48, 6.7],
-        [0.28, 6.7],
+        [6.22, 7.125],
+        [7.42, 7.125],
         0,
-        [50.73, 102.3],
-        [49.53, 102.3],
+        [55.47, 102.725],
+        [56.67, 102.725],
     ),
     view(
         "stone-window-in",
         "house-stone",
-        [-3.72, 6.7],
-        [1.0, 6.7],
+        [11.42, 7.125],
+        [6.7, 7.125],
         0,
-        [45.53, 102.3],
-        [50.25, 102.3],
+        [60.67, 102.725],
+        [55.95, 102.725],
     ),
     view(
         "stone-bath",
         "house-stone",
-        [8.0, 2.3],
-        [11.0, 1.5],
+        [1.2, 3.3],
+        [1.8, 0.8],
         1,
-        [57.25, 97.9],
-        [60.25, 97.1],
+        [50.45, 98.9],
+        [51.05, 96.4],
     ),
     view(
         "stone-store",
         "house-stone",
-        [8.0, 1.55],
-        [11.2, 1.3],
+        [2.0, 2.4],
+        [0.6, 1.0],
         0,
-        [57.25, 97.15],
-        [60.45, 96.9],
+        [51.25, 98.0],
+        [49.85, 96.6],
     ),
     view(
         "cottage-living",
         "house-cottage",
-        [4.2, 3.0],
+        [4.2, 4.2],
         [1.2, 5.6],
         0,
-        [55.875, 75.7],
+        [55.875, 76.9],
         [52.875, 78.3],
     ),
     view(
@@ -580,38 +589,38 @@ pub const VIEWS: [View; 19] = [
     view(
         "brick-stair",
         "house-brick",
-        [4.165, 2.4],
-        [0.9, 3.25],
+        [8.25, 3.7],
+        [8.25, 6.5],
         0,
-        [16.685, 48.65],
-        [19.95, 47.8],
+        [12.6, 47.35],
+        [12.6, 44.55],
     ),
     view(
         "brick-study",
         "house-brick",
-        [5.82, 3.25],
-        [9.4, 3.25],
+        [8.6, 2.6],
+        [7.8, 0.6],
         1,
-        [15.03, 47.8],
-        [11.45, 47.8],
+        [12.25, 48.45],
+        [13.05, 50.45],
     ),
     view(
         "brick-window-out",
         "house-brick",
-        [8.22, 6.35],
-        [9.42, 6.35],
+        [8.22, 1.749],
+        [9.42, 1.749],
         0,
-        [12.63, 44.7],
-        [11.43, 44.7],
+        [12.63, 49.301],
+        [11.43, 49.301],
     ),
     view(
         "brick-window-in",
         "house-brick",
-        [13.42, 6.35],
-        [8.0, 6.35],
+        [13.42, 1.749],
+        [8.0, 1.749],
         0,
-        [7.43, 44.7],
-        [12.85, 44.7],
+        [7.43, 49.301],
+        [12.85, 49.301],
     ),
     view(
         "adobe-inside",
@@ -630,6 +639,24 @@ pub const VIEWS: [View; 19] = [
         0,
         [42.52, 82.592],
         [41.338, 86.414],
+    ),
+    view(
+        "sun-patch",
+        "house-baker",
+        [3.6, 2.7],
+        [2.5, 1.2],
+        0,
+        [12.4, 74.0],
+        [11.3, 72.5],
+    ),
+    view(
+        "hearth",
+        "house-stone",
+        [6.5, 4.8],
+        [6.5, 8.0],
+        0,
+        [55.75, 100.4],
+        [55.75, 103.6],
     ),
 ];
 

@@ -192,7 +192,7 @@
     chunk_spawns: {
         "integration-settlement": (
             near: (roots: 43, pieces: 688, joints: 10, materials: 50, terrain_bytes: 300722, file_bytes: 3767802),
-            far: (roots: 43, pieces: 227, joints: 10, materials: 50, terrain_bytes: 300722, file_bytes: 3767802),
+            far: (roots: 43, pieces: 224, joints: 10, materials: 50, terrain_bytes: 300722, file_bytes: 3767802),
         ),
     },
     // Native walk spikes on one workstation, from `just spikes`: plus

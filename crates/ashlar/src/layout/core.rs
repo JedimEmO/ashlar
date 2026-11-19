@@ -5,8 +5,8 @@ use glam::{DQuat, DVec2, DVec3};
 
 use super::lots::SplitMix64;
 use super::partition::{
-    CUT_GRID, Grid, NEAR_VERTEX, bounds, carve, meets_exterior_well, rect_inside, roomy,
-    segment_distance,
+    CUT_GRID, DOOR_CLEAR, Grid, HALL_ACROSS, HALL_ASPECT, MIN_SIDE_ACROSS, NEAR_VERTEX, bounds,
+    carve, meets_exterior_well, on_boundary, rect_inside, roomy, segment_distance,
 };
 use crate::arch::Stair;
 use crate::{Collision, Element, Geometry, Part, Pose, UvMode, ValidationError, ZoneId};
@@ -290,10 +290,15 @@ impl Core {
     }
 }
 
+/// How [`place`] ranks a core that fits, least first.
+type Rank = (bool, usize, bool, std::cmp::Reverse<u8>, i64, u64);
+
 /// The core with its rectangle inside `line`, its front 2 m clear, `DOOR_SIDE_CLEAR` from the
 /// street door's span, nearest the door; ties broken by the seed. A core backing onto the
-/// street wall is taken only when no other place is left, and one in a corner before one in the
-/// middle of a wall.
+/// street wall is taken only when no other place is left. One that leaves the floor round the
+/// street door room for a hall that is a room, and not a strip between the core and the street
+/// wall, comes before one that does not; then one in a corner before one in the middle of a
+/// wall. Each edge is tried from both ends, so a core can stand in either corner.
 pub(super) fn place(
     line: &[DVec2],
     grid: &Grid,
@@ -305,7 +310,7 @@ pub(super) fn place(
     let door_mid = door.0.midpoint(door.1);
     // Where the core fits, which pair of its sides to carry first, and how many pieces of
     // floor it leaves too small for a room.
-    let fits = |core: &Core| -> Option<(usize, usize)> {
+    let fits = |core: &Core| -> Option<(usize, usize, bool)> {
         let [x0, z0, x1, z1] = core.rect;
         // Clear of the door's span.
         if rect_segment_distance(core.rect, door.0, door.1) < DOOR_SIDE_CLEAR {
@@ -334,7 +339,9 @@ pub(super) fn place(
         for (axis, v) in [(0, x0), (0, x1), (1, z0), (1, z1)] {
             grid.add(axis, v);
         }
-        [0, 1].into_iter().find_map(|first| {
+        // Of the two ways to carry its sides across, the one that leaves fewer slivers, then
+        // the one that leaves a hall.
+        let choice = [0, 1].into_iter().filter_map(|first| {
             let pieces = carve(line, core.rect, first, &grid)?;
             let fine = {
                 // Where a carried line meets the room line, it meets it well.
@@ -360,8 +367,13 @@ pub(super) fn place(
                     })
             };
             let slivers = pieces.iter().filter(|p| !roomy(p)).count();
-            fine.then_some((first, slivers))
-        })
+            let hall = pieces
+                .iter()
+                .find(|p| on_boundary(p, door_mid, 1e-6))
+                .is_some_and(|p| leaves_a_hall(p, door_mid, door.1 - door.0, pieces.len() > 2));
+            fine.then_some((first, slivers, hall))
+        });
+        choice.min_by_key(|&(first, slivers, hall)| (slivers, !hall, first))
     };
     let mut rng = SplitMix64::new(seed ^ 0x636F_7265);
     // A core backing onto the street wall blanks that much of the street facade, since no
@@ -397,7 +409,7 @@ pub(super) fn place(
     };
     // A core that leaves a sliver of floor beside it makes that sliver part of a room that
     // wraps round it, so one that leaves none comes first.
-    let rank = |core: &Core, slivers: usize, rng: &mut SplitMix64| {
+    let rank = |core: &Core, slivers: usize, hall: bool, rng: &mut SplitMix64| {
         #[allow(
             clippy::cast_possible_truncation,
             reason = "distances of metres in micrometres"
@@ -406,17 +418,18 @@ pub(super) fn place(
         (
             on_street(core),
             slivers,
+            !hall,
             std::cmp::Reverse(sides_on_walls(core)),
             distance,
             rng.next_u64(),
         )
     };
     let pick = |candidates: Vec<Core>, rng: &mut SplitMix64| {
-        let mut best: Option<((bool, usize, std::cmp::Reverse<u8>, i64, u64), Core)> = None;
+        let mut best: Option<(Rank, Core)> = None;
         for mut core in candidates {
-            if let Some((first, slivers)) = fits(&core) {
+            if let Some((first, slivers, hall)) = fits(&core) {
                 core.lines_first = first;
-                let key = rank(&core, slivers, rng);
+                let key = rank(&core, slivers, hall, rng);
                 if best.as_ref().is_none_or(|(k, _)| key < *k) {
                     best = Some((key, core));
                 }
@@ -447,17 +460,24 @@ pub(super) fn place(
         } else {
             (a.y.min(b.y), a.y.max(b.y))
         };
-        let mut k = 0.0;
-        while lo + k * CUT_GRID + width <= hi + 1e-9 {
-            let s = lo + k * CUT_GRID;
+        let at = |s: f64| {
             let min = match turns {
                 2 => DVec2::new(s, a.y),
                 0 => DVec2::new(s, a.y - depth),
                 1 => DVec2::new(a.x - depth, s),
                 _ => DVec2::new(a.x, s),
             };
-            along_edges.push(Core::at(shape, turns, min));
+            Core::at(shape, turns, min)
+        };
+        let mut k = 0.0;
+        while lo + k * CUT_GRID + width <= hi + 1e-9 {
+            along_edges.push(at(lo + k * CUT_GRID));
             k += 1.0;
+        }
+        // Flush with the edge's far end too, which the steps from its near end miss, so a
+        // core can stand in either corner.
+        if hi - width > lo + 1e-9 {
+            along_edges.push(at(hi - width));
         }
     }
     let mut best = pick(along_edges, &mut rng);
@@ -484,6 +504,28 @@ pub(super) fn place(
              front of it and {DOOR_SIDE_CLEAR} m from the street door"
         ),
     })
+}
+
+/// Whether the piece of floor holding the street door can give a hall that is a room: 2.4 m
+/// across and no more than 2.2 times as long, either the whole piece, or cut from it across the
+/// street wall past the door, or along it, with a room's width left beyond the cut.
+fn leaves_a_hall(piece: &[DVec2], door: DVec2, street: DVec2, alone: bool) -> bool {
+    let a = usize::from(street.x.abs() < street.y.abs());
+    let [lo, hi] = bounds(piece);
+    let (wide, deep) = (hi[a] - lo[a], hi[1 - a] - lo[1 - a]);
+    let room = |p: f64, q: f64| {
+        p.min(q) >= HALL_ACROSS - 1e-9 && p.max(q) <= HALL_ASPECT * p.min(q) + 1e-9
+    };
+    if room(wide, deep) || alone {
+        return room(wide, deep);
+    }
+    let past_door = (door[a] - lo[a]).min(hi[a] - door[a]) + DOOR_CLEAR;
+    let across = past_door.max(HALL_ACROSS).max(deep / HALL_ASPECT);
+    if across <= wide - MIN_SIDE_ACROSS && room(across, deep) {
+        return true;
+    }
+    let along = HALL_ACROSS.max(wide / HALL_ASPECT);
+    along <= deep - MIN_SIDE_ACROSS && room(wide, along)
 }
 
 /// Distance from an axis-aligned rectangle to a segment; zero when they meet.

@@ -410,8 +410,13 @@ fn rectangular_lots_keep_room_areas_near_their_targets() {
             .filter(|r| r.merged_from.is_empty() && !r.id.starts_with("stair-"));
         for room in rooms_asked {
             let ratio = room.area / room.target_area;
+            // The entrance is cut to be a room you stand in before it is cut to its share, so
+            // a hall takes more than its weight asks. The cut may take twice; the sweep's
+            // largest is 1.67 (lot-216), and the pin sits just above it, under the cap, so a
+            // drift toward the cap fails here.
+            let most = if room.id == "s0-hall" { 1.75 } else { 1.5 };
             assert!(
-                (0.65..=1.5).contains(&ratio),
+                (0.65..=most).contains(&ratio),
                 "{}: {} is {:.1} m² for a target of {:.1} ({ratio:.2})",
                 spec.id,
                 room.id,

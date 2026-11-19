@@ -10,15 +10,30 @@ use ashlar::prop::Prop;
 use ashlar::{MeshedBuilding, ValidationError};
 use ashlar_organic::{IvyHost, IvySpec, grow_ivy};
 
-/// The keep's ivy: roots from [`crate::keep::ivy_roots`], seed 7, `reach` 7.5,
-/// `max_height` 6.6 (under the corbels), `max_stem_metres` 40, stems in
-/// `library:tree-bark` and leaves in `showcase:ivy-leaves`.
+/// Four more roots for the keep, beyond [`crate::keep::ivy_roots`]'s three:
+/// two on the front face right of the gate porch, short of the stair turret,
+/// and two on the east face behind it, each 8 cm in front of the battered
+/// plinth's foot as the others are. In the keep's frame its front plinth's
+/// foot is at `z` -0.92 and its east plinth's at `x` 8.32.
+pub const KEEP_MORE_ROOTS: [[f64; 3]; 4] = [
+    [4.6, 0.05, -1.0],
+    [5.9, 0.05, -1.0],
+    [8.4, 0.05, 2.4],
+    [8.4, 0.05, 4.6],
+];
+
+/// The keep's ivy: roots from [`crate::keep::ivy_roots`] and
+/// [`KEEP_MORE_ROOTS`], seed 7, `reach` 8.5, `max_height` 6.6 (under the
+/// corbels), `max_stem_metres` 90, stems in `library:tree-bark` and leaves in
+/// `showcase:ivy-leaves`.
 #[must_use]
 pub fn keep_ivy_spec() -> IvySpec {
-    let mut spec = IvySpec::climbing("showcase:keep-ivy", 7, crate::keep::ivy_roots());
-    spec.reach = 7.5;
+    let mut roots = crate::keep::ivy_roots();
+    roots.extend(KEEP_MORE_ROOTS);
+    let mut spec = IvySpec::climbing("showcase:keep-ivy", 7, roots);
+    spec.reach = 8.5;
     spec.max_height = 6.6;
-    spec.max_stem_metres = 40.0;
+    spec.max_stem_metres = 90.0;
     spec.stem_material = "library:tree-bark".into();
     spec.leaf_material = "showcase:ivy-leaves".into();
     spec

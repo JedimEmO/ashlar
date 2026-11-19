@@ -39,6 +39,7 @@ use ashlar_world::{GeneratedWorld, generate_world};
 
 pub mod houses;
 pub mod kit;
+pub mod palette;
 pub mod settlement;
 
 /// The game's asset root: `integration-game/assets` beside this crate.
@@ -132,7 +133,8 @@ pub fn structure_props(houses: &[houses::House]) -> Result<BTreeMap<String, Vec<
 pub type Placed = (ashlar::prop::Prop, ashlar::Pose, f64);
 
 /// The graphs and definitions the settlement wears: the showcase's library,
-/// with the game's tuning of two of its materials.
+/// with the game's tuning of two of its materials and, last, its own palette
+/// ([`palette::tune`]).
 ///
 /// Earth plaster has no structure at the scale of a repeat, which is what
 /// the anti-tiling lattice suits, so the adobe reads its maps through it.
@@ -149,6 +151,7 @@ pub fn materials() -> (MaterialGraphLibrary, MaterialLibrary) {
     if let Some(tiles) = definitions.materials.get_mut("library:clay-roof-tiles") {
         tiles.parallax_depth = 0.024;
     }
+    palette::tune(&mut definitions);
     (graphs, definitions)
 }
 

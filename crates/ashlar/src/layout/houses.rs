@@ -207,7 +207,7 @@ pub fn seeded_house(size: HouseSize, seed: u64) -> LotSpec {
             (
                 vec![[0.0, 0.0], [w, 0.0], [w, d], [0.0, d]],
                 vec![
-                    program(&[("hall", 0.8), ("living", 2.0), ("kitchen", 1.5)], true),
+                    program(&[("hall", 1.0), ("living", 2.0), ("kitchen", 1.5)], true),
                     program(&[("bed-1", 1.6), ("bed-2", 1.3), third], false),
                 ],
                 roof,
@@ -240,7 +240,7 @@ pub fn seeded_house(size: HouseSize, seed: u64) -> LotSpec {
                 vec![
                     program(
                         &[
-                            ("hall", 0.9),
+                            ("hall", 1.1),
                             ("living", 2.2),
                             ("kitchen", 1.6),
                             ("store", 0.7),
@@ -273,7 +273,7 @@ pub fn seeded_house(size: HouseSize, seed: u64) -> LotSpec {
             (
                 ring,
                 vec![
-                    program(&[("hall", 0.8), ("living", 2.0), ("kitchen", 1.5)], true),
+                    program(&[("hall", 1.0), ("living", 2.0), ("kitchen", 1.5)], true),
                     program(&[("bed-1", 1.6), ("bed-2", 1.3), ("study", 1.0)], false),
                 ],
                 RoofSpec::Hip {
