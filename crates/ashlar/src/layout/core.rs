@@ -153,6 +153,17 @@ impl Core {
         }
     }
 
+    /// The core with its room's sides on the grid's own coordinates where they are within its
+    /// tolerance of one. The rectangle is its near corner plus its size, so a side meant to lie
+    /// on the room line lands an ulp off it, and a room an ulp from its neighbour is a wall an
+    /// ulp from the next one along the same face.
+    fn on_grid(mut self, grid: &Grid) -> Self {
+        let [x0, z0, x1, z1] = self.rect;
+        let (min, max) = (grid.snap(DVec2::new(x0, z0)), grid.snap(DVec2::new(x1, z1)));
+        self.rect = [min.x, min.y, max.x, max.y];
+        self
+    }
+
     pub(super) fn strip(&self) -> [f64; 4] {
         mapped_rect(self.turns, self.origin, self.shape.strip())
     }
@@ -426,7 +437,8 @@ pub(super) fn place(
     };
     let pick = |candidates: Vec<Core>, rng: &mut SplitMix64| {
         let mut best: Option<(Rank, Core)> = None;
-        for mut core in candidates {
+        for core in candidates {
+            let mut core = core.on_grid(grid);
             if let Some((first, slivers, hall)) = fits(&core) {
                 core.lines_first = first;
                 let key = rank(&core, slivers, hall, rng);

@@ -77,3 +77,35 @@ fn two_storey_halls_are_rooms() {
         );
     }
 }
+
+/// The stair core's sides lie on the room line's own coordinates where they meet it: two rooms
+/// of one storey never stand a rounding apart. A core flush with the far end of a wall once had
+/// its far side at `(end - width) + width`, an ulp off the room line beside it, and the wall
+/// and apron along it fought the plinth's and the neighbour's for depth.
+#[test]
+fn rooms_of_a_storey_share_their_coordinates_exactly() {
+    let mut wrong = String::new();
+    for size in SIZES {
+        for seed in 0..48 {
+            let generated = generate(&seeded_house(size, seed)).expect("generates");
+            let rooms = &generated.report.rooms;
+            for axis in 0..2 {
+                let mut keys: Vec<(u32, f64)> = rooms
+                    .iter()
+                    .flat_map(|r| r.ring.iter().map(move |p| (r.storey, p[axis])))
+                    .collect();
+                keys.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+                keys.dedup();
+                for pair in keys.windows(2) {
+                    let ((s, a), (t, b)) = (pair[0], pair[1]);
+                    if s == t && (b - a).abs() < 1e-6 {
+                        wrong.push_str(&format!(
+                            "{size:?} seed {seed} storey {s}: {a:?} and {b:?} on axis {axis}\n"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
