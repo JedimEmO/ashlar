@@ -1,6 +1,6 @@
 //! The day and the weather.
 //!
-//! The sky runs a day in eight minutes. [`DayCycle`] keeps the clock and
+//! The sky runs a day in 24 minutes, a minute an hour. [`DayCycle`] keeps the clock and
 //! rewrites `AshlarAtmosphere` every frame from it, and the atmosphere plugin
 //! moves the sun, the moon, the fog and the sky dome to match. Dawn is at
 //! 06:00 and noon puts the sun 54° up; the moon is the sun's mirror, so the
@@ -44,7 +44,7 @@ impl Default for DayCycle {
     fn default() -> Self {
         Self {
             hour: 10.0,
-            minutes_per_day: 8.0,
+            minutes_per_day: 24.0,
             running: true,
             day: 1,
         }
@@ -308,14 +308,14 @@ mod tests {
         let mut day = DayCycle::default();
         let start = day.hour;
         let (mut elapsed, mut last) = (0.0_f64, day.hour);
-        for _ in 0..8 * 60 * 60 {
+        for _ in 0..24 * 60 * 60 {
             day.advance(1.0 / 60.0);
             elapsed += f64::from((day.hour - last).rem_euclid(24.0));
             last = day.hour;
         }
         assert!(
             (elapsed - 24.0).abs() < 1.0 / 60.0,
-            "eight minutes ran {elapsed} h"
+            "24 minutes ran {elapsed} h"
         );
         assert!(((day.hour - start + 12.0).rem_euclid(24.0) - 12.0).abs() < 1.0 / 60.0);
 
@@ -334,8 +334,8 @@ mod tests {
             ..DayCycle::default()
         };
         assert_eq!(day.day, 1);
-        // An hour of game time is 20 s of real time at eight minutes a day.
-        day.advance(20.0);
+        // An hour of game time is a minute of real time at 24 minutes a day.
+        day.advance(60.0);
         assert_eq!(day.day, 2);
         assert!((day.hour - 0.5).abs() < 1e-4, "{}", day.hour);
         day.shift(-1.0);

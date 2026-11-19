@@ -567,6 +567,31 @@ pub fn sky_dome_bundle(
 pub struct AtmosphereKeyLight {
     /// Optional explicit lux override (e.g. CLI `--key`); `None` uses physical solar/lunar curve.
     pub fixed_illuminance: Option<f32>,
+    /// Turn the light in steps of this many radians, not with the sun; `None`
+    /// follows the sun every frame.
+    ///
+    /// A shadow map is drawn on a grid that turns with its light. Where its
+    /// texels are coarse, as under WebGL2's single cascade, a sun that creeps
+    /// redraws every fine shadow (a canopy's, a railing's) differently each
+    /// frame, and the shadows boil. Held between steps they stand still, and
+    /// move at once when the sun has gone a step further. The sky's disc
+    /// still follows the sun.
+    pub direction_step: Option<f32>,
+}
+
+/// `direction` with its elevation and its azimuth each rounded to a multiple
+/// of `step` radians.
+fn stepped_direction(direction: Vec3, step: f32) -> Vec3 {
+    if step <= 0.0 || direction.length_squared() < 1e-8 {
+        return direction;
+    }
+    let direction = direction.normalize();
+    let snap = |angle: f32| (angle / step).round() * step;
+    let elevation = snap(direction.y.clamp(-1.0, 1.0).asin());
+    let azimuth = snap(direction.z.atan2(direction.x));
+    let (sin_e, cos_e) = elevation.sin_cos();
+    let (sin_a, cos_a) = azimuth.sin_cos();
+    Vec3::new(cos_e * cos_a, sin_e, cos_e * sin_a)
 }
 
 /// Marker on the opposing sky-bounce [`DirectionalLight`] driven by [`AtmospherePlugin`].
@@ -730,8 +755,16 @@ fn sync_atmosphere(
             palette.key_srgb[1],
             palette.key_srgb[2],
         );
-        if body_pos.length_squared() > 1e-4 {
-            *tf = Transform::from_translation(body_pos).looking_at(Vec3::ZERO, Vec3::Y);
+        let at = cfg
+            .direction_step
+            .map_or(body_pos, |step| stepped_direction(body_pos, step) * 24.0);
+        if at.length_squared() > 1e-4 {
+            let turned = Transform::from_translation(at).looking_at(Vec3::ZERO, Vec3::Y);
+            // Written only when it turns: a stepped light is the same for
+            // seconds on end.
+            if *tf != turned {
+                *tf = turned;
+            }
         }
     }
 
@@ -950,6 +983,47 @@ pub fn sky_environment_light(
         environment_map: images.add(sky_environment_cubemap(night)),
         intensity,
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod stepped_tests {
+    use super::*;
+
+    #[test]
+    fn a_stepped_light_holds_between_steps_and_stays_within_a_step_of_the_sun() {
+        let step = 0.75_f32.to_radians();
+        let toward = |elevation: f32, azimuth: f32| {
+            let (sin_e, cos_e) = elevation.sin_cos();
+            let (sin_a, cos_a) = azimuth.sin_cos();
+            Vec3::new(cos_e * cos_a, sin_e, cos_e * sin_a)
+        };
+        // Two suns a twentieth of a step apart snap to one direction.
+        let a = stepped_direction(toward(0.5003, -1.0002), step);
+        let b = stepped_direction(toward(0.5003 + step / 20.0, -1.0002 + step / 20.0), step);
+        assert!(a.distance(b) < 1e-6, "{a} {b}");
+        // Over a day's arc the stepped light is never more than a step off.
+        let mut directions = Vec::new();
+        for i in 0..2000_u16 {
+            let hour = f32::from(i) * 12.0 / 2000.0;
+            let sun = toward(
+                0.02 + 0.93 * (std::f32::consts::PI * hour / 12.0).sin(),
+                -std::f32::consts::PI * hour / 12.0,
+            );
+            let held = stepped_direction(sun, step);
+            assert!((held.length() - 1.0).abs() < 1e-5);
+            assert!(held.angle_between(sun) <= step, "hour {hour}");
+            if directions
+                .last()
+                .is_none_or(|last: &Vec3| last.distance(held) > 1e-6)
+            {
+                directions.push(held);
+            }
+        }
+        // It holds: far fewer directions than samples.
+        assert!(directions.len() < 700, "{} directions", directions.len());
+        // No step, no change.
+        assert_eq!(stepped_direction(toward(0.4, 1.0), 0.0), toward(0.4, 1.0));
     }
 }
 

@@ -1420,6 +1420,7 @@ pub(crate) fn setup(
     if atmosphere.is_some() {
         key_entity.insert(materials::environment::AtmosphereKeyLight {
             fixed_illuminance: fixed_key,
+            ..default()
         });
     }
     let fill_ratio = if night { NIGHT_FILL } else { 2500.0 / 14000.0 };

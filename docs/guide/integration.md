@@ -803,7 +803,7 @@ A browser also starts audio only after a gesture.
 
 ## Sky and weather
 
-`DayCycle` runs a day in eight minutes from 10:00, and rewrites `AshlarAtmosphere` from the clock every frame.
+`DayCycle` runs a day in 24 minutes from 10:00, and rewrites `AshlarAtmosphere` from the clock every frame.
 `T` pauses it, `[` and `]` move it an hour, and `N` jumps between noon and 23:00.
 The moon is the sun's mirror, and a lamp's own mesh is emissive; the lights in the rooms are under "Light indoors" above.
 The slice spawns no fill light. The sky's light indoors is the sky gate's business, and outdoors it is the environment map,

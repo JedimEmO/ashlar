@@ -279,7 +279,7 @@ and it bakes only the materials the cooked files bind.
 `examples/integration-game` streams it with one `AshlarWorld` held whole and a far ring to 300 m, behind a loading screen,
 and walks it: a kinematic capsule (`walk.rs`, with no `App` in it) over the colliders the plugin spawns,
 terrain height fields through `height_at`, bridge deck, floors and stairs, stopped by walls, trunks and shut doors,
-with `E` opening hinged doors and sliding gates, portal culling on every building, a day that runs in eight minutes,
+with `E` opening hinged doors and sliding gates, portal culling on every building, a day that runs in 24 minutes,
 and a storm that wets every surface in sixteenths.
 It links `ashlar-bevy` and `bevy` and no kernel, graph engine or physics engine.
 The walker is not library code: a game with an engine builds colliders from `AshlarColliders` and `AshlarJointColliders` and needs none of it.

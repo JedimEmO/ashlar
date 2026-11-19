@@ -36,7 +36,7 @@ You start on the road facing east.
 - A play layer on top: a crosshair and a label that names what you look at, chests to search, three readable books,
   a locked keep and the key to it, crates and a wall that break, fatigue that jumps spend and rest restores, and a day count.
 - Portal culling on every building, with the HUD saying how many rooms it hides.
-- A day that runs in eight minutes, and a storm that comes in over twenty seconds.
+- A day that runs in 24 minutes, and a storm that comes in over twenty seconds.
 - A loading screen that holds until every file is in and every chunk in range is spawned.
 
 ## Controls

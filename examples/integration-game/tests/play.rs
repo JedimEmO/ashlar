@@ -518,8 +518,8 @@ fn the_clock_counts_days_and_rest_crosses_midnight() {
         hour: 23.5,
         ..DayCycle::default()
     };
-    // An hour of the day's own time: 8 minutes a day is 20 s an hour.
-    day.advance(20.0);
+    // An hour of the day's own time: 24 minutes a day is a minute an hour.
+    day.advance(60.0);
     assert_eq!(day.day, 2);
     assert!((day.hour - 0.5).abs() < 1e-3, "{}", day.hour);
     day.shift(-1.0);
