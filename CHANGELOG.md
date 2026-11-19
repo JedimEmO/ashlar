@@ -12,6 +12,31 @@ been released yet, so this section is the whole story so far.
 
 ### Changed
 
+- **The browser is WebGPU** (2026-11-19, ADR 0015). WebGL2 is gone from the workspace, and the browser builds draw the desktop frame. Breaking changes first, each with what replaces it.
+  - `ashlar_bevy::baked::Bands::Auto` and `Bands::abrupt_on` are removed, and `Bands::Crossfade` is the default. Compare with `bands == Bands::Abrupt`.
+    A browser crossfades as a desktop does.
+  - `AntiTilingUniform::flags.y` and `.z` are unused; the shader asks each map with `textureNumLevels`. The layout stays 43 `vec4` rows.
+  - On a device without `TEXTURE_FORMAT_16BIT_NORM`, which every browser is, the plugin narrows an arriving `R16Unorm` image to `R16Float` before its first upload.
+  - In `examples/integration-game`: `Profile`, `Options::profile_webgl2` and `--webgl2-profile` are gone.
+    `SlicePlugin` is `{ headless }`, `spawn_view` and `spawn_view_in` and `Look::{plain, soft, heavy}` take no profile,
+    and `Looks::for_profile` and `RoomLights::for_profile` are `Default` impls (soft on; 28 lights, 3 shadow units).
+    The browser draws `Hdr`, SSAO, the generated environment map, three cascades, shadowed room lights, bloom and the film pass.
+  - In `examples/web`: the full tier draws the native rig everywhere (depth prepass, SSAO, FXAA, the environment cubemap, the fill light, three cascades, night shadows, 128 lamps, shadow-casting interiors).
+    The handheld tier fits WebGPU's guaranteed limits, and its sky is filtered on the CPU at startup, because Bevy's compute filter needs 6 storage textures.
+  - Both apps name bevy's `webgpu` feature in place of `webgl2`, so the GL backend is not in the module.
+  - `just webgl2` is `just webgpu`, and CI's "WebGL2 shaders" step is "WebGPU limits". `crates/ashlar-bevy/tests/web_limits.rs` is `tests/webgpu_limits.rs`.
+    `just draw` has no `ASHLAR_WEB_LIMITS_ADAPTER` runs.
+  - `tools/web-probe`: `probe.mjs` loses `--webgpu` and `--gpu-timer`, its default `--angle` is `vulkan`, and `--draws` counts `GPURenderPassEncoder` draws.
+    `build.sh` loses `--webgpu`. `smoke.mjs` runs on WebGPU, `vulkan` by default and `swiftshader` in CI.
+  - Added:
+    - `ashlar_bevy::browser`: `BROWSER_LIMITS` (WebGPU's guaranteed limits with 24 sampled and 8 storage textures per stage), `HANDHELD_LIMITS` (the guaranteed limits), `FLOOR_FEATURES` (`RG11B10UFLOAT_RENDERABLE | FLOAT32_FILTERABLE`) and `HANDHELD_FEATURES` (`RG11B10UFLOAT_RENDERABLE`), which bloom and SSAO need, `browser_features()`, `held_to_browser(limits)` and `prefiltered_environment_light(images, cubemap, intensity)`, an `EnvironmentMapLight` filtered on the CPU for a device with fewer than 6 storage textures. The four constants are in the prelude.
+    - `crates/ashlar-bevy/web/webgpu-check.mjs`, a Trunk initializer that refuses a browser without a secure context, WebGPU, an adapter, the floor's limits or its features, with a message on the page, before the module runs. Both pages name it and say their floors in `<meta name="ashlar-webgpu">`.
+    - `tests/webgpu_limits.rs` holds every layout and pipeline to the floor on wgpu's noop device, with each tier's features and no more, checks that each camera's view has an environment map and that the filter runs only on the floor, and writes every ashlar stage as WGSL; `the_browser_floor_raises_only_what_it_names` and `the_page_check_demands_the_floor` hold the floor and the script together.
+    - `just browser-check`: every ashlar stage compiled by Chrome's own compiler (`tools/web-probe/shaders.mjs`), then the slice and two demo scenes drawn in headless Chrome on the GPU.
+    - `smoke.mjs --app slice` and the `:refused` scene suffix; `smoke.test.mjs` checks recorded WebGPU consoles, a validation error and a refusal, and that both pages name the check.
+    - Tests in the template (`the_view_asks_for_the_desktop_frame`, `every_look_blooms_by_night`, `the_room_lights_are_the_desktop_budget`) and in the demo (`the_full_camera_draws_the_desktop_frame`, `the_handheld_camera_fits_webgpus_guaranteed_limits`, `the_rig_lights_the_same_everywhere`).
+  - The slice's Trunk link runs wasm-opt at `-Oz`, as the demo's does.
+  - [ADR 0015](docs/adr/0015-the-browser-is-webgpu.md), dated notes on ADRs 0009, 0013 and 0014, the browser floor as the roadmap's third invariant, and the guides rewritten for one frame.
 - **A look you can step through: warm, dim, hazy and a little soft** (2026-11-19, ADR 0014). Breaking changes first, each with what replaces it.
   - `AntiTilingUniform` has two more rows, `interior_light` and `interior_windows`, so it is 43 `vec4` rows, 688 bytes; a struct literal must give them, and `..Default::default()` does.
   - An interior piece of a room whose `AshlarSpaces` its root holds measures its height gradient and rising damp from that room's floor, not from the building's lowest point.

@@ -2,6 +2,11 @@
 
 Status: accepted, 2026-11-19.
 
+Status note, 2026-11-19, [ADR 0015](0015-the-browser-is-webgpu.md): the slice's WebGL2 profile is gone, and the browser draws the desktop frame.
+The cheap pane stays the way a building is glazed for its own reasons: it copies nothing of the frame per window, and it needs no `Hdr`.
+The browser draws 28 room lights with three shadow units, as natively, so the counts under WebGL2 below describe a build that no longer exists.
+The record below is kept as it was written.
+
 ## Context
 
 The slice's windows were not windows.

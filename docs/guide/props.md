@@ -161,7 +161,7 @@ commands.spawn((
 
 Once both files have loaded, the plugin spawns one child per piece per level,
 with an `AshlarPiece`, its level's `VisibilityRange` band, and `NotShadowCaster` on a level that casts none.
-The bands and the crossfade are exactly a building's, including `Bands::Auto` on WebGL2.
+The bands and the crossfade are exactly a building's: a crossfade by default, in a browser as natively, and `Bands::Abrupt` when a game asks for it.
 A piece a coarser level did not change is one entity whose band runs on through that level.
 The root gets `AshlarSpawned` and an `AshlarBuildingSpawned` message, or `AshlarFailed` with the reason,
 and its colliders arrive on it as `AshlarColliders::root`.

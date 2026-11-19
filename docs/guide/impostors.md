@@ -98,7 +98,7 @@ Twelve across puts neighbouring frames about eight degrees apart at the horizon,
 which is where blending between them stops showing.
 A frame need be no larger than the prop ever is on screen at the distance the impostor takes over:
 a tree two hundred pixels tall at forty metres wants 256, and the same tree from eighty metres wants 128.
-Keep the atlas at 4096 or under for WebGL2.
+WebGPU guarantees 8192 texels a side for a 2D texture, so keep `frames * frame_px` at 8192 or under for a browser.
 
 A 15,000-triangle tree at 12 x 12 frames of 256 texels bakes in about a second on 32 threads.
 The bytes are the same whatever the thread count.

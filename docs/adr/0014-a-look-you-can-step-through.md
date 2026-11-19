@@ -2,6 +2,12 @@
 
 Status: accepted, 2026-11-19.
 
+Status note, 2026-11-19, [ADR 0015](0015-the-browser-is-webgpu.md): the browser build is WebGPU, and the WebGL2 profile this record held itself to is gone.
+TAA's "not on WebGL2" no longer applies, and volumetric light needs no separate browser path.
+The room-light counts, the looks without bloom and the harness frame times under WebGL2 describe a build that no longer exists;
+every look blooms by night in the browser too.
+The record below is kept as it was written.
+
 ## Context
 
 The owner walked the slice after the houses and said it looked sterile, like a doctor's office, indoors most of all.

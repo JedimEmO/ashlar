@@ -629,7 +629,7 @@ The leaf is level 0 only; from level 1 an exterior door's shut stand-in takes th
 A window you can see through is a material with a `glazing` profile.
 Bind `library:window-glass`, or a definition of your own that sets `glazing`, to the slot a pane wears,
 and the pane is drawn blended over whatever is behind it, from both sides, with a little reflection of its own and no shadow.
-It copies nothing of the frame and needs no `Hdr`, so it draws under the WebGL2 profile, where stained glass cannot.
+It copies nothing of the frame and needs no `Hdr`, so it draws on any camera, where stained glass needs `Hdr` and a copy of the frame per window.
 
 The profile has five fields.
 `tint` is the colour the pane passes, `opacity` the share of the view behind that the pane's own lit colour covers (above 0 and at most 0.6),
@@ -687,9 +687,8 @@ In `soft` and `heavy` a pendant is a downward spot with its shadow's near plane 
 A spot does not light the ceiling it hangs from, and the bounce does.
 
 Each frame the lights are ranked by the camera's distance to their room's box, and the nearest within `RoomLights::reach` (40 m) are drawn, under a cap for each kind.
-`RoomLights::for_profile` gives 28 on a desktop (12 pendants and lamps, 3 fires, 3 candles, 10 windows) and 8 under WebGL2 (5, 1, 1 and 3),
-where each light is drawn into every fragment it reaches with no clustering to spare it.
-A desktop has three shadow units, a spot costing one and a point light three; WebGL2 has none.
+`RoomLights::default()` gives 28 (12 pendants and lamps, 3 fires, 3 candles, 10 windows), in the browser as natively.
+There are three shadow units, a spot costing one and a point light three.
 
 A light with no shadow lights through walls and floors, and a range cut to the partition is no answer, since a bulb hangs 2.15 m over its floor and 1.2 to 1.8 m from the next room.
 So `rank_lights` keeps a light in its room by rules:
@@ -697,8 +696,8 @@ So `rank_lights` keeps a light in its room by rules:
 - A pendant's range ends 1.4 times the way to its room's far corner and 0.5 m past it, kept to 3 to 7 m, and short of the floor of a room under it.
 - The fixtures of a room the portals do not let the camera see are off, from inside a house and from the street.
 - Inside a house, the lamps of its other storeys are off, but for the stair's.
-- On a desktop the pendants of the camera's room, then of the rooms it sees, nearest first, cast shadows, from outside too.
-- While the camera is in a room, every light of its house without a shadow stops short of that room and goes off under half a metre, on WebGL2 as well.
+- The pendants of the camera's room, then of the rooms it sees, nearest first, cast shadows, from outside too.
+- While the camera is in a room, every light of its house without a shadow stops short of that room and goes off under half a metre.
 
 Two rooms seen at once, both lit and neither shadowed, still light each other a little, and an unshadowed pendant upstairs still lights the walls of the room below through its ceiling.
 
@@ -706,8 +705,8 @@ A sunlit facade takes thousands of lux and a room under its lamp a few hundred, 
 While the camera is in a room (a prism test with 0.1 m of hysteresis) `Exposure` eases over half a second down by the look's `LampLook::open_ev`, 2.0 EV by day and 1.6 by night in `soft`, and back up on stepping out.
 Those figures were tuned against stills; they are not a photometric model.
 
-On a desktop one spot shadow cost about 0.8 to 1.0 ms and two about 1.7 ms, in the harness at 1280 by 800; three at once were not measured.
-Under WebGL2 the room lights cost nothing that showed over the noise.
+Natively one spot shadow cost about 0.8 to 1.0 ms and two about 1.7 ms, in the harness at 1280 by 800; three at once were not measured,
+and neither was any of it in a browser.
 
 ## Looks
 
@@ -725,9 +724,8 @@ The grain and the vignette are `AshlarFilm`, a component on a camera that `Ashla
 `AshlarFilm::new(grain, grain_size, vignette, vignette_from)` takes the grain as a share of each pixel's value, its cell in pixels, and the vignette's darkening and the radius where it starts.
 `AshlarFilm::OFF` does nothing, and leaving it on the camera costs one pass and keeps the render graph the same when a look changes.
 
-Two things to know about the pictures.
-WebGL2 has no HDR target, so its looks have no bloom, and the rest is the same.
-And `soft` lifts the night outdoors above `plain`, because `TonyMcMapface` keeps the darks that ACES Fitted crushes; it reads as moonlit, and `ambient` or the shadow lift is the knob if you want it black.
+One thing to know about the pictures:
+`soft` lifts the night outdoors above `plain`, because `TonyMcMapface` keeps the darks that ACES Fitted crushes; it reads as moonlit, and `ambient` or the shadow lift is the knob if you want it black.
 
 `just slice-looks` takes the tour in all three, `<still>@<look>.png` and a `<still>.compare.png` with the three side by side, into `target/slice/looks`.
 `just slice-looks --shots stone-kitchen,green` takes only those.
@@ -742,10 +740,10 @@ The controls are in the template's README.
 
 `main.rs` is the whole of the host, and it fits a page.
 `options()` reads the command line on a desktop build, and ignores an argument it does not know with a warning.
-`main` picks a `Profile`, `Desktop` or `WebGl2`, and `Options::headless()` says whether the run renders into an image and exits.
+`Options::headless()` says whether the run renders into an image and exits.
 It inserts `SurfaceQuality::HANDHELD` first when asked, because the surface shader is compiled from the first frame.
 `add_host_plugins` adds Bevy's plugins: a window and the asset root, or a headless render target for stills.
-Then it adds `AshlarPlugin`, with `Bands::Abrupt` under the WebGL2 profile, and `SlicePlugin { profile, headless }`,
+Then it adds `AshlarPlugin::default()` and `SlicePlugin { headless }`,
 which is the world, the walker, the view, the sky, the doors and the debug line.
 That is a bare slice.
 
@@ -823,49 +821,86 @@ The sun casts no shadow from storm level 0.8, where its key is about a twentieth
 
 ## In the browser
 
-A game built for the web runs on WebGL2, where Bevy 0.19.1 cannot crossfade a `VisibilityRange`.
-On a device with fewer than six storage buffers per shader stage,
-the visibility ranges go in a uniform buffer that the shader declares as `array<vec4<f32>, 64>`, 1024 bytes,
-while the bind group layout gives it a `min_binding_size` of `Vec4::min_size()`, 16 bytes.
-The shader reads that binding only to dither a crossfade,
-so the first mesh with a crossfading range fails pipeline validation and the app quits.
+A game built for the browser runs on WebGPU, and it draws the frame it draws natively.
+Name bevy's `webgpu` feature and leave out the GL backend's, which Bevy's `default` features bring through `default_platform`,
+so a browser build writes its feature list out; `examples/integration-game/Cargo.toml` has one.
+With both, WebGPU wins at run time and the GL backend is compiled into the module for nothing.
 
-`AshlarPlugin::bands` is `Bands::Auto` by default, and it decides from the render device when a building spawns.
-Where the device cannot crossfade, every piece gets an *abrupt* range instead,
-cut at the middle of each crossfade margin.
-Bevy still culls each piece to its band; a visitor loses the dithered fade, not the levels.
-Nothing else changes: a game that hides pieces itself, a storey cut for instance, sets their `Visibility` as it would natively.
-`Bands::Crossfade` and `Bands::Abrupt` force one or the other.
-[The web demo](https://github.com/JedimEmO/ashlar/tree/main/examples/web) runs on exactly this.
+What a browser can offer is smaller than a desktop.
+WebGPU guarantees 16 sampled and 4 storage textures per shader stage, and ashlar's full frame needs more:
+a wall beside an environment map, SSAO and a depth and normal prepass samples 18 textures,
+and Bevy's SSAO and environment-map filter want 5 and 6 storage textures.
+`ashlar_bevy::browser::BROWSER_LIMITS` is the floor: WebGPU's guaranteed limits with 24 sampled and 8 storage textures per stage.
+Every pipeline the plugin builds fits it, and `just webgpu` holds that on wgpu's noop device.
+A camera without SSAO, with no normal prepass and no multisampling, such as the web demo's handheld tier, fits `HANDHELD_LIMITS`, the guaranteed limits unchanged.
 
-The template game has a browser build too: `index.html` and `Trunk.toml` sit beside it, and
+Limits are half of it. Bevy's bloom draws into an `Rg11b10Ufloat` texture and its SSAO filters a 32-bit float depth,
+so the full frame also needs the optional features `rg11b10ufloat-renderable` and `float32-filterable` (`FLOOR_FEATURES`), and the handheld one the first (`HANDHELD_FEATURES`).
+Without one, a texture is refused in the browser and Bevy quits.
+Bevy's compute filter for an environment map wants 6 storage textures, so a camera held to `HANDHELD_LIMITS` cannot use `GeneratedEnvironmentMapLight`;
+`ashlar_bevy::browser::prefiltered_environment_light(&mut images, &cubemap, intensity)` filters a six-layer `Rgba16Float` cubemap on the CPU into the `EnvironmentMapLight` that pass would make.
+It is a few million sums, once, and the demo calls it for its two skies on the handheld tier.
+
+A browser below the floor should see a page that says so, and not a panic.
+`crates/ashlar-bevy/web/webgpu-check.mjs` is that check, as a Trunk initializer on the rust link:
+
+```html
+<meta name="ashlar-webgpu" content="full" />
+<link data-trunk rel="rust" data-bin="integration-game" data-cargo-profile="release" data-wasm-opt="z"
+      data-initializer="../../crates/ashlar-bevy/web/webgpu-check.mjs" />
+```
+
+Trunk's loader imports the initializer before it fetches the module, and the check runs during that import.
+It asks for a secure context, `navigator.gpu`, an adapter and the limits and features of the floor the meta names,
+and when one fails it writes `<div id="ashlar-webgpu-message">` over the canvas and throws, so Bevy never starts.
+Style that element in the page; the template's `index.html` and the web demo's show it centred on the page's background.
+`content="full handheld"` adds the phone floor: the web demo's page applies it for `?quality=handheld`, or on a touch screen with no quality asked,
+and offers that link, your address with `quality=handheld` set, when the full floor fails and the handheld one would pass.
+Copy the script with the page, and keep its `FLOOR` and `FEATURES` lines equal to the Rust constants; `the_page_check_demands_the_floor` holds the library's copy to them.
+
+WebGPU runs only in a secure context: a page over HTTPS, or from `localhost`.
+`just slice-serve` serves `target/slice/dist` on port 8081, and `http://localhost:8081/` works; a LAN address over plain HTTP does not.
+Chrome on Linux under X11 with an NVIDIA GPU offers no WebGPU adapter without `chrome://flags/#enable-unsafe-webgpu`, or a Wayland session.
+
+`ashlar_bevy::browser::held_to_browser(BROWSER_LIMITS)` holds a native adapter to the floor and to the features a browser can report,
+for a game that wants to catch natively what a browser refuses:
+
+```rust
+use ashlar_bevy::browser::{BROWSER_LIMITS, held_to_browser};
+use bevy::{prelude::*, render::RenderPlugin};
+
+App::new().add_plugins(DefaultPlugins.set(RenderPlugin {
+    render_creation: held_to_browser(BROWSER_LIMITS).into(),
+    ..default()
+}));
+```
+
+It keeps one feature a browser never grants, `TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES`,
+because Bevy picks SSAO's storage format from what the adapter says and a device without the feature then refuses it.
+So it does not catch a format a browser cannot store or filter; the noop test does.
+
+The template game has a browser build: `index.html` and `Trunk.toml` sit beside it, and
 `just slice-web` runs the content step with its block-compressed copy and then `trunk build --release` into `target/slice/dist`.
-`just slice-serve` serves that on port 8081.
-Three things in the game differ for the browser:
+These are the things in the game that differ for the browser:
 
 - The asset root is `assets` beside the page on `wasm32`, and the crate's own `assets` directory natively.
   A browser has no manifest directory, and a `.meta` file would be a request and a 404 for every asset,
   so the asset plugin never checks for one.
-- `Profile::WebGl2` asks for nothing WebGL2 lacks: no HDR, no SSAO, no prepass, no environment map,
-  one directional light with one cascade out to 50 m, eight shadowless room lights at most, no bloom, `Msaa::Off` and FXAA.
-  A glazed pane needs none of the things it lacks: it is a premultiplied blend with no `Hdr` and no copy of the frame.
-  `just webgl2` writes that pipeline as GLSL ES 3.00; no browser has drawn it.
+- There is no command line, so `options()` reads nothing there.
 - The compressed maps load when the adapter samples them, and a copy that fails to load falls back to the raw maps.
+  The raw copy stores height as `R16Unorm`, which wgpu's WebGPU backend cannot name;
+  on a device without `TEXTURE_FORMAT_16BIT_NORM` the plugin narrows such an image to `R16Float` as it arrives.
+  The block-compressed copies carry no height map.
+- The module is single-threaded, and the adapter's limits are the floor's or more, which the page check makes sure of.
 
-A browser is a slow place to find out that a pipeline is over WebGL2's limits, so the template has four checks that are not a browser:
+The slice's module was 42,920,330 bytes raw and 13,125,565 gzipped from `just slice-web` on 2026-11-19,
+with the feature list in its `Cargo.toml` and wasm-opt at `-Oz`.
+The web demo's module is held under a ceiling in `tools/web-probe/budgets.ron`, with Bevy's features cut down further and its own size-optimised profile;
+a game that ships the template to the browser has that choice to make.
 
-1. `cargo check --target wasm32-unknown-unknown -p integration-game`, in the Web workflow, compiles the `wasm32` paths.
-2. `just webgl2` writes every pipeline the plugin builds as GLSL ES 3.00 under WebGL2's limits, on wgpu's noop device.
-3. `the_webgl2_profile_asks_for_nothing_webgl2_lacks` in `examples/integration-game/tests/slice.rs` holds what the browser's camera and lights are.
-4. `cargo run --release -p integration-game -- --webgl2-profile` draws the same choices on a device held to `downlevel_webgl2_defaults()`,
-   with `Bands::Abrupt`, so a pipeline over the limits fails there as it would in a browser.
-
-The slice has been built with trunk and has not been opened in a browser.
-Before it ships, run `just slice-web` and `just slice-serve`, open `http://localhost:8081/` in Chrome or Firefox, walk to the bridge, and read the console.
-The module trunk wrote was 54,185,550 bytes raw and 14,128,732 gzipped,
-with the game's Bevy `default` features and the plain `release` profile.
-The web demo's module is held under 39.8 MB raw, with Bevy's features cut down and its own size-optimised profile;
-a game that ships the template to the web has that choice to make.
+`just browser-check` compiles every ashlar shader stage in headless Chrome's own compiler on this machine's GPU,
+then draws the slice and two of the web demo's scenes there and reads the console; `docs/guide/testing.md` says how.
+It runs by hand, after `just slice-web` and `just site`.
 
 ## Doors under a physics engine
 

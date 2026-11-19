@@ -2,6 +2,12 @@
 
 Status: accepted, 2026-11-18.
 
+Status note, 2026-11-19, [ADR 0015](0015-the-browser-is-webgpu.md): the browser build is WebGPU.
+The WebGL2 shader tests and `--webgl2-profile` named under "What this does not do" are gone;
+`just webgpu`, which holds every pipeline to the browser floor on wgpu's noop device,
+and the headless `just browser-check` stand in for a browser run.
+The record below is kept as it was written.
+
 ## Context
 
 Every piece of the game path had been built and tested alone, and nothing had been run together.

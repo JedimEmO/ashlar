@@ -4,50 +4,80 @@ This page says what checks the workspace, where each check runs, and what to do 
 It is for anyone changing ashlar itself; a game that depends on the crates needs none of it.
 
 Most of the suite runs anywhere.
-Some of it needs a GPU, and the web build needs a browser,
+Some of it needs a GPU, and the browser build needs a browser,
 and those two are where breakage has gone unnoticed longest:
-a WebGL2 shader that would not compile sat in the tree until someone opened the demo in a browser by hand.
-So the web build has checks of its own, and they run without a GPU.
+a shader that would not compile for the browser once sat in the tree until someone opened the demo by hand.
+So the browser build has checks of its own, and the one CI runs needs no GPU.
 
 ## What runs where
 
 | Command | What it holds | Where it runs |
 | --- | --- | --- |
-| `just ci` | formatting, clippy, the test suite, the WebGL2 checks, each configuration a game compiles, rustdoc, `cargo deny` | the `CI` workflow, on every push and pull request |
-| `just webgl2` | every pipeline the plugin builds, written as WebGL2 GLSL; the real bind group layouts against WebGL2's limits | the `CI` workflow, on wgpu's noop device |
+| `just ci` | formatting, clippy, the test suite, the browser floor, each configuration a game compiles, rustdoc, `cargo deny` | the `CI` workflow, on every push and pull request |
+| `just webgpu` | every layout and pipeline the plugin builds held to the browser floor, every ashlar shader stage written as WGSL, and no trace of the retired GL path left in the tree | the `CI` workflow, on wgpu's noop device |
+| `just browser-check` | every ashlar shader stage compiled by Chrome itself, then the slice and two demo scenes drawn in headless Chrome | a machine with a GPU, by hand |
 | `just budgets` | what the web demo and the world scenes ship, and what one chunk of the template's settlement spawns, against `tools/web-probe/budgets.ron` | the `Web` workflow |
 | `just slice-check` | the template's content step and its walker, run over the cooked settlement | the `Web` workflow, in release |
 | `just spikes` | the frame-time spikes of walking the settlement, against the `native` section of `budgets.ron` | a machine with a GPU, never CI |
-| `just web-smoke` | the built demo, loaded in headless Chrome | the `Web` workflow, on SwiftShader |
-| `just draw` | fixed studios drawn offscreen, with assertions on the pixels; then the WebGL2 checks on the real adapter | a machine with a GPU |
+| `just web-smoke` | the built demo, loaded in headless Chrome: the phone scene draws and the full tier is refused | the `Web` workflow, on SwiftShader's WebGPU |
+| `just draw` | fixed studios drawn offscreen, with assertions on the pixels, two of them on the real adapter held to the browser floor | a machine with a GPU |
 | `just conformance` | the WGSL bake against the CPU bake, texel for texel | a machine with a GPU |
 
 The tests behind `just draw` and `just conformance` are `#[ignore]`d,
 so `cargo test` skips them and they run only when asked for.
 Run them after a change to a shader, the emitter, the bake or the plugin's materials.
 
-## The WebGL2 checks
+## The browser floor
 
-A browser's WebGL2 compiles GLSL ES 3.00, which naga writes from our WGSL.
-A shader that is valid WGSL can still be one naga cannot write that way,
-or one whose bindings add up to more textures than WebGL2 allows in a stage.
-Either fails in the browser only, and Bevy then quits the app.
+The browser builds are WebGPU, and a browser's adapter can offer fewer textures per shader stage than a desktop's.
+A pipeline whose bindings add up to more than the adapter allows is refused in the browser only, and Bevy then quits the app.
+So is a stage naga cannot write as WGSL, since wgpu's WebGPU backend unwraps that write in the page.
 
-`crates/ashlar-bevy/tests/web_limits.rs` catches both natively.
-It opens Bevy's renderer at WebGL2's limits, spawns the surfaces and cameras a web build draws,
-and writes every resulting pipeline through naga's GLSL ES 3.00 backend:
-1,340 shader stages, or 1,418 with the strand wind shaders.
-Two of its cameras tonemap with a lookup table, `TonyMcMapface` and `AgX`, and one of those carries `AshlarFilm`, so the look's tonemappers and its film pass are written as GLSL ES 3.00 too.
+`crates/ashlar-bevy/tests/webgpu_limits.rs` catches both natively.
+It opens Bevy's renderer on wgpu's noop device asked for `ashlar_bevy::browser::BROWSER_LIMITS`,
+WebGPU's guaranteed limits with 24 sampled and 8 storage textures per stage,
+and for the features each camera's tier needs and no others.
+It spawns the surfaces and cameras the slice, the web demo and a game draw,
+creates every layout and pipeline, and writes each ashlar shader stage through naga's WGSL writer as wgpu's WebGPU backend does:
+1,560 stages without `strands`.
+The handheld cameras run on a second device held to WebGPU's guaranteed limits unchanged, `HANDHELD_LIMITS`.
+Each device has its tier's features, `FLOOR_FEATURES` or `HANDHELD_FEATURES`, and nothing more, so a feature the page forgot to demand fails here and not in a browser.
 
 ```sh
-just webgl2
+just webgpu
 ```
 
-The renderer runs on wgpu's noop device,
-which validates every bind group layout, shader module and pipeline as a real device would and executes nothing.
-So the checks need no GPU, and both feature sets take about 40 seconds each in a debug build.
-A layout over WebGL2's sixteen textures is still refused, because the refusal comes from wgpu's validation and not from a driver.
-`ASHLAR_WEB_LIMITS_ADAPTER=1` opens this machine's adapter instead, which is what `just draw` does.
+The noop device validates every bind group layout, shader module and pipeline as a real device would and executes nothing.
+wgpu-core holds a device to the limits it was asked for, not to what the adapter has,
+so a pipeline over the floor is refused here exactly as a browser at the floor would refuse it, and no GPU is needed.
+Both feature sets take about a minute each in a debug build.
+`the_browser_floor_raises_only_what_it_names` holds the floor to WebGPU's defaults but for the two raised limits,
+and `the_page_check_demands_the_floor` holds the numbers in `crates/ashlar-bevy/web/webgpu-check.mjs` to it,
+so raising the floor in one place alone fails; the same test holds its `FEATURES` line to the two feature constants.
+`the_frame_needs_every_floor_feature` takes each feature from its tier in turn and expects the refusal Bevy gives, so neither constant is longer than it has to be.
+Bevy turns the SSAO and the environment-map filter off with a log line and not an error, so the WGSL test also checks, per camera, that the view carries an environment map and an SSAO pipeline that compiled, and that the filter's compute pipelines exist on the floor device and not on the handheld one.
+The recipe ends by failing on any mention of the retired GL path outside the changelog, the roadmap's stage records and the decision records.
+
+Raising the floor is a decision with its own record (see ADR 0015), never a way to make a test pass.
+
+## The browser's own compiler
+
+naga validates what it writes, but the browser compiles the text again with its own compiler, Tint in Chrome.
+WGSL makes a derivative in non-uniform control flow an error, and Tint may be stricter about it than naga.
+`just browser-check` hands every stage to Chrome before it draws anything:
+
+```sh
+cd tools/web-probe && npm install && cd ../..
+just slice-web
+just site
+just browser-check
+```
+
+Its first two lines dump the stages, `ASHLAR_WGSL_DUMP=target/webgpu/wgsl`, and run `tools/web-probe/shaders.mjs` over them,
+which compiles each in headless Chrome on this machine's GPU and fails on any compilation error.
+Warnings are printed and pass.
+Then `smoke.mjs` draws the slice (`--app slice`) and the demo's `stone-bridge` and `interior` as a phone, on the GPU (`--angle vulkan`).
+It needs the GPU and both Trunk builds, so neither CI nor the gate runs it.
 
 ## Budgets
 
@@ -259,7 +289,7 @@ A pane, a leaf and a furnished room are tested at four depths: the data, the sha
 `crates/ashlar-surface/tests/glazing.rs` refuses each glazing field by path, refuses the profiles a pane cannot be drawn with, and holds that a library with no glazing serialises as it did.
 `crates/ashlar-bevy/tests/glazing.rs` holds a glazed definition premultiplied and unmasked, the reflectance conversion, no shadow, one glazing branch and no new binding in the WGSL, and that the pane's smudge reads the albedo map and nothing else.
 That last one reads the shader's text, since a draw test would see a difference of about 0.03, inside its lighting spread.
-`crates/ashlar-bevy/tests/web_limits.rs` adds a glazed surface and asks for `BLEND_PREMULTIPLIED_ALPHA`, so `just webgl2` writes the pane's pipeline as GLSL ES 3.00.
+`crates/ashlar-bevy/tests/webgpu_limits.rs` adds a glazed surface and asks for `BLEND_PREMULTIPLIED_ALPHA`, so `just webgpu` holds the pane's pipeline to the browser floor and writes it as WGSL.
 `crates/ashlar-bevy/tests/portals.rs` holds the culler on L rooms: a camera in the notch is outside, and a room seen through a window stays drawn.
 
 Two GPU cases are in `crates/ashlar-bevy/tests/draw.rs` and are ignored, like every draw test, and `just draw` runs them.
@@ -285,15 +315,16 @@ The slice's own tests are in `examples/integration-content/tests/houses.rs` and 
 `each_house_costs_what_the_design_allows` cooks the four houses and holds each to 313 near pieces, 115 far, 8 joints, 60,000 triangles and 1.23 MB, a tenth over the worst house; it is `#[ignore]`d and wants a release build.
 `every_ceiling_proxy_stays_inside_its_house`, `no_near_pane_is_interior_mapped` and `the_ivy_conforms_to_its_houses` mesh the houses and are not ignored.
 `examples/integration-game/tests/lights.rs` holds the lights: the budget (`room_lights_keep_to_their_budget`), the exposure, a pendant at its bulb with a shade that casts nothing, the stair's light under its pendant,
-hidden rooms dark inside a house and from outside it, no unshadowed light reaching the camera's room through a wall on either profile, the nearest rooms seen from the street casting shadows on a desktop,
+hidden rooms dark inside a house and from outside it, no unshadowed light reaching the camera's room through a wall, the nearest rooms seen from the street casting shadows,
 a window's light stopping at its room's far wall, and the spot and the point swapping when a look changes.
-`tests/slice.rs` holds the looks: `F4` steps and wraps, `soft` is the default, `plain` keeps the old tone, no look asks WebGL2 for what it lacks, there is no fill light, a storm dims the sun and drops its shadow,
+`tests/slice.rs` holds the looks: `F4` steps and wraps, `soft` is the default, `plain` keeps the old tone, every look blooms by night, there is no fill light, a storm dims the sun and drops its shadow,
 windows glow by night only, haze thickens with the look, and the tour takes each still in each look.
 `tools/web-probe/tests/lights.rs` reads the cooked houses and holds that every room has a pendant and a light, each bulb hangs `LAMP_DROP` under its ceiling, and the fire and flame offsets match the catalogue; it reads the shared cook under `target/budgets/slice/assets` and cooks its own when that has no houses.
 `crates/ashlar/tests/halls.rs` holds that 85 per cent of the halls of the generated houses, seeds 0 to 47 of every size, are rooms, 2.4 m across with an aspect of at most 2.2 (125 of 144 today), and that the slice's three two-storey houses are,
 `the_slice_palette_is_muted` in `settlement.rs` holds every tuned colour darker than the showcase's, and the plaster at smoothness 0.55 with damp, and `the_green_s_lamp_post_glows_warm` holds the post's glow to the lamps' bound.
 The renderer's GPU cases, `#[ignore]`d and run by `just draw`, hold the bounce on a shut-in wall and not on an open one, `window_glow` and `mapped_room_light` at zero, and the film's corners and centre.
-The WebGL2 profile test asks that no room light casts a shadow there.
+`the_view_asks_for_the_desktop_frame` holds the camera the browser draws too: `Hdr`, SSAO, the prepasses, the generated environment map, bloom by day in `soft`, and three cascades to 150 m;
+`the_room_lights_are_the_desktop_budget` holds 28 room lights and three shadow units.
 `the_walker_enters_every_room_of_every_house` in `slice_walk.rs` walks the cooked houses, grounded on every step, through every room, with the library's doorstep; the shut front doors stop the walker.
 It is `#[ignore]`d with the other walks and runs in `just slice-check`.
 `tools/web-probe/tests/slice_jump.rs` still flags `house-brick`, a false positive on a washstand upstairs; it is `#[ignore]`d and `just slice-check` does not run it.
@@ -328,13 +359,14 @@ These commands were run for the stage, with every test passing, and are not part
 
 ## The browser smoke test
 
-`tools/web-probe/smoke.mjs` opens the built demo in headless Chrome on SwiftShader, Chrome's CPU renderer,
-and fails a scene that logs `Quitting the application`, panics, loses its WebGL context,
-fails a download, or does not know the scene it was asked for.
+`tools/web-probe/smoke.mjs` opens a browser build in headless Chrome on WebGPU,
+and fails a scene that logs `Quitting the application`, panics, raises a WebGPU validation error,
+loses its device, finds no adapter, fails a download, or does not know the scene it was asked for.
 A scene also has to fetch its cooked file and at least one map, draw, go quiet on the network,
-and then keep drawing for 20 frames, which get a deadline of their own.
-Its screenshot fails when one colour covers more than 90 % of it,
-which is what a frame with nothing on it but the clear colour and the panel looks like.
+and then keep drawing and submitting work for 20 frames, which get a deadline of their own.
+Each scene's screenshot is kept, but headless Chrome puts no WebGPU canvas into a screenshot,
+so the check that fails a frame one colour covers more than 90 % of is off unless `--flat-check on`;
+the queue's submits after loading are what says the app is still drawing.
 It measures nothing; `probe.mjs` does that, on a real GPU.
 
 ```sh
@@ -345,7 +377,13 @@ just web-smoke
 
 `just site` builds both halves the test serves: trunk's output in `target/web/dist`
 and the content step's files in `target/web/assets`.
-By default it opens `stone-bridge`, and `interior` as a phone at a device pixel ratio of one,
-asking for the handheld tier so that tier's shaders compile.
-`--scenes` names others from the demo's catalog, with `:phone` for the phone.
+`just web-smoke` runs on SwiftShader's WebGPU, Chrome's CPU adapter, as CI does,
+and SwiftShader is below the browser floor: it lets a shader read 16 textures and write 4.
+So it opens `interior` as a phone at a device pixel ratio of one, asking for the handheld tier, which must draw,
+and `stone-bridge` asked for as refused (`stone-bridge:refused`).
+A refused scene passes when the page check's message shows within 30 seconds and names the adapter's two numbers,
+the app never starts, and no module download starts after the refusal.
+Trunk's preload starts one before the check runs; the result notes it and does not fail on it.
+`--scenes` names others from the demo's catalog, with `:phone` for the phone and `:refused` for the refusal,
+`--angle vulkan` runs on this machine's GPU instead, and `--app slice --dist target/slice/dist` opens the template game.
 A screenshot and the console of each scene go to `target/web-probe/smoke/`.

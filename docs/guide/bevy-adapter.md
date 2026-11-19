@@ -306,7 +306,7 @@ A glazed piece gets `NotShadowCaster`, as water and stained glass do, because Be
 Its alpha is `clamp(opacity * (1 + 0.6 * (1 - luma)), 0, 0.85)`, where the luma is the albedo map's alone;
 the glow is added to the lit colour after Bevy's lighting and not through `emissive`, which Bevy multiplies by the pane's alpha;
 and under `DISTANCE_FOG` the shader fogs the pane itself before `main_pass_post_lighting_processing`, with the material's fog bit cleared for that call, so a camera that tonemaps in the shader fogs a linear colour.
-The WebGL2 test asks for `BLEND_PREMULTIPLIED_ALPHA`, so `just webgl2` compiles the pane's pipeline to GLSL ES 3.00; no browser has drawn it.
+`tests/webgpu_limits.rs` asks for `BLEND_PREMULTIPLIED_ALPHA`, so `just webgpu` holds the pane's pipeline to the browser floor and writes it as WGSL.
 Without `AntiTilingPlugin` a glazed definition falls back to the standard material and draws opaque, and `AshlarPlugin` always adds the plugin.
 
 The portal culler holds the room behind a pane.
@@ -344,7 +344,7 @@ The grain is `c * (1 + grain * (n - 0.5) * 2 * w)`, with `n` a hash of the pixel
 the vignette is `c * (1 - vignette * smoothstep(from, 1, r))`, with `r` the distance from the middle in pixels over the half-diagonal.
 Zero grain and zero vignette return the texel unchanged.
 The frame number is stamped in the render world, so the `AshlarFilm` a game wrote is the one it reads back.
-It binds one texture and one uniform, which WebGL2 takes.
+It binds one texture and one uniform, well within the browser floor, and its 32-byte uniform is a multiple of 16, as std140 lays a uniform block out.
 
 `AshlarAtmosphere::key_illuminance(wetness)` and `environment_illuminance(wetness)` return what `AtmospherePlugin` gives an `AtmosphereKeyLight` and an `AtmosphereCamera` with no `fixed_*` value.
 A game that wants a storm to take more of the sun sets `fixed_illuminance` from the first times its own factor, and the key keeps following the hour.
@@ -524,22 +524,25 @@ A run that lands near a budget has found something; the fix belongs in the
 emitter, not in the budget. Each case prints its own worst difference, which is
 the number to read rather than the pass.
 
-`tests/web_limits.rs` is the other GPU file, and it holds the browser.
-Its first half counts the textures each surface variant declares against
-WebGL2's sixteen, with no device. Its GPU half opens Bevy's renderer on
-wgpu's `downlevel_webgl2_defaults`, draws every surface a web build can draw
-through seven cameras (the web demo's desktop and handheld tiers, one that
-tonemaps in the shader, one with a depth prepass, one with `DistanceFog`,
-one on `TonyMcMapface` carrying `AshlarFilm` and one on `AgX`),
-and takes every pipeline with an `ashlar/` shader out of Bevy's pipeline
-cache. It composes both stages again with the shader defs only a `wasm32`
-WebGL2 build sets, validates each module with the capabilities wgpu's GL
-backend grants, and writes it with naga's GLSL ES 3.00 writer, which is what a
-browser's WebGL2 is handed. With `--features strands` it adds the strand wind
-material. It asserts it saw the terrain, the compact vertex, the prepass,
-MSAA, the handheld quality, the impostor and the sky, so an empty scene cannot
-pass. This is why the shader takes its maps' last mip level from the uniform
-(`flags.y` and `.z`, written when the bind group is made) rather than calling
-`textureNumLevels`, and why water reads no prepass depth under `WEBGL2`. It
-needs naga's `glsl-out`, a dev-dependency, and `just draw` runs it.
+`tests/webgpu_limits.rs` holds the browser, and it needs no GPU.
+Its first half counts the textures and samplers each surface variant declares
+against each camera's floor, `BROWSER_LIMITS` or `HANDHELD_LIMITS`, from
+tables of what Bevy's view and `StandardMaterial` add. The rest opens Bevy's
+renderer on wgpu's noop device, asked for the browser floor and the features
+the full frame needs (`FLOOR_FEATURES`), and a second device asked for
+WebGPU's guaranteed limits and `HANDHELD_FEATURES` for the handheld cameras. It checks the tables
+against the real bind group layouts, creates each camera's pipeline layout,
+and draws every surface a browser build can draw through the slice's camera,
+the web demo's two tiers, a camera that tonemaps in the shader, one with
+`DistanceFog`, one on `TonyMcMapface` carrying `AshlarFilm`, one on `AgX`,
+and Bevy's multisampled default. wgpu-core validates each pipeline against the
+limits the device was asked for, so a pipeline over the floor fails here. It
+then composes every stage that runs an `ashlar/` shader with the pipeline's
+own shader defs, validates it, and writes it with naga's WGSL writer, which is
+the call wgpu's WebGPU backend makes before it hands the text to the browser.
+With `--features strands` it adds the strand wind and instanced strand
+materials. It asserts it saw the terrain, the compact vertex, the prepasses,
+SSAO, MSAA, the handheld quality, the impostor, the sky and the film, so an
+empty scene cannot pass. It needs naga's `wgsl-out`, a dev-dependency, and
+`just webgpu` runs it with and without `strands`.
 

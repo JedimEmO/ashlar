@@ -37,32 +37,34 @@ and `ATTRIBUTE_ASHLAR_SURFACE` `Unorm8x4`, 32 bytes a vertex.
 A terrain top adds `ATTRIBUTE_ASHLAR_SPLAT` `Unorm8x4`, so it is 36 bytes and a layout of its own.
 One layout lets Bevy's mesh allocator share slabs between cooked meshes,
 but it does not make them one batch.
-Each material asset is its own bind group, so on native and WebGPU
-multi-draw joins different meshes only within one material instance,
-and WebGL2 has no multi-draw at all: there a piece is one draw unless its mesh and material match another's.
+Each material asset is its own bind group, so multi-draw joins different meshes only within one material instance.
+In a browser, WebGPU has no multi-draw-count and wgpu issues a multi-draw as one indirect draw per batch,
+so there a batch is a draw call.
 Meshes under 65 536 vertices cook `u16` indices and larger ones `u32`,
 which we infer splits slabs too; it was not measured.
 
-**The web texture budget.**
-WebGL2 and baseline WebGPU let a fragment stage sample 16 textures,
-summed over every bind group of the pipeline, not per group.
-A wall, floor or prop is drawn as `AshlarSurfaceMaterial` (`AntiTilingExtension`)
-and a splatted terrain as `TerrainSplatMaterial` (`TerrainSplatExtension`).
-Each adds 4 textures to the 6 `StandardMaterial` declares, 10 in the material group.
-`crates/ashlar-bevy/tests/web_limits.rs` counts what the shader declares per variant
-and asserts that the sum with Bevy's view textures stays within 16 for four cameras:
-no environment map (13), an environment map with HDR (15),
-an environment map tonemapped in the shader (16),
-and an environment map with HDR and a depth prepass (16).
-Its GPU half, `#[ignore]`d, creates the real pipeline layouts on a device held to WebGL2 limits,
-and `every_ashlar_pipeline_compiles_to_webgl2_glsl` writes every pipeline the plugin builds,
-through seven cameras, the five it had and two on the lookup-table tonemappers, `TonyMcMapface` carrying `AshlarFilm` and `AgX`,
-with the shader defs only a `wasm32` WebGL2 build sets,
-as GLSL ES 3.00 through naga's GLSL writer, the translation a browser's WebGL2 runs.
-`just draw` runs both, plain and with `strands`.
-Two of those cameras are at the limit to the texture.
-One more view texture, such as screen-space ambient occlusion beside a depth prepass,
-is refused on a device that offers only the baseline.
+**The browser floor.**
+The browser builds are WebGPU, and every pipeline the plugin and the two builds make fits `ashlar_bevy::browser::BROWSER_LIMITS`.
+That is WebGPU's guaranteed limits (`wgpu::Limits::defaults()`) with two raised:
+24 sampled textures and 8 storage textures per shader stage, against 16 and 4.
+The full frame needs them: a wall or terrain beside an environment map, SSAO and a depth and normal prepass
+samples 18 textures in its fragment stage, Bevy's SSAO wants 5 storage textures and its environment-map filter 6.
+The sum runs over every bind group of a pipeline:
+Bevy's view, the 6 textures `StandardMaterial` always declares, and the 4 an ashlar extension adds.
+Samplers stay at WebGPU's 16, which no browser raises.
+The slice's surface uses 14, and PCSS would take the last two.
+Limits are not all it needs: Bevy's bloom wants the optional feature `rg11b10ufloat-renderable` and its SSAO `float32-filterable`, named by `FLOOR_FEATURES`.
+The handheld cameras fit `HANDHELD_LIMITS`, WebGPU's guaranteed limits unchanged, and `HANDHELD_FEATURES`, bloom's feature alone, so a WebGPU adapter that has it draws them.
+`crates/ashlar-bevy/tests/webgpu_limits.rs` holds this on wgpu's noop device,
+held to those limits and to the features of the tier under test and no more.
+It checks every layout and pipeline the plugin builds for the slice's, the web demo's and a game's cameras,
+and writes every ashlar shader stage as the WGSL a browser receives.
+`just webgpu` runs it with and without `strands`, and CI runs `just webgpu`.
+A browser whose adapter offers less is shown a page that says so (`crates/ashlar-bevy/web/webgpu-check.mjs`),
+and the module is never started.
+What each scene downloads and binds, cooked bytes and map bytes on disk and on the GPU,
+is held by `just budgets` against `tools/web-probe/budgets.ron`.
+Raising the floor is a decision with an ADR, never a test fix.
 
 **Determinism and validation.**
 
@@ -291,6 +293,7 @@ and `the_template_game_links_no_kernel_no_graph_engine_and_no_physics_engine` in
 The game builds for `wasm32` (`cargo check --target wasm32-unknown-unknown -p integration-game`, and a trunk build)
 and draws under `--webgl2-profile`.
 It has not been opened in a browser, and nothing reads the pixels of the 44 stills `--tour` writes.
+Since [ADR 0015](docs/adr/0015-the-browser-is-webgpu.md): the browser build is WebGPU and draws the desktop frame, and `--webgl2-profile` is gone.
 
 **The slice plays ([ADR 0012](docs/adr/0012-a-play-layer-that-names-things-by-cooked-ids.md)).**
 The walker runs by default and jumps 0.95 m under a gravity of 13 m/s², with coyote time, a press buffer, ground acceleration, air steering that cannot turn round
@@ -307,6 +310,7 @@ Tests: `examples/integration-game/src/walk.rs` (the jump, the ground, the air, t
 `tests/hud.rs` (the label, the clock and the play tour's staging), and `tools/web-probe/tests/slice_jump.rs` (no roof within a jump of anything a walker can stand on, `#[ignore]`d with the walks).
 `--play-tour DIR` writes eight stills of the HUD's states, each looked at once, and the HUD draws under `--webgl2-profile`.
 Nobody has played it in a window: the jump's feel, the eye on the cottage's stair, and a click on a panel row are judged by tests and stills alone.
+Since [ADR 0015](docs/adr/0015-the-browser-is-webgpu.md): there is no WebGL2 profile; the HUD draws in the one frame.
 
 **Parametric buildings ([ADR 0010](docs/adr/0010-parametric-buildings-are-generators-over-the-recipe.md)).**
 A lot polygon, a storey count and a list of rooms become an ordinary validated `Building`, with nothing new in the recipe.
@@ -389,6 +393,7 @@ the leaf on its hinge and what the hinge may not meet, no furniture through a wa
 the houses meshing clean with a walk to every room through the mesher's portals, each house's cost, the ceilings' proxies inside their houses,
 the lights' budget and the exposure's shift, and a walker entering every room of every house on its feet, with the shut front doors stopping it.
 The GPU cases are `#[ignore]`d and run by `just draw`; the walks and the cost test are `#[ignore]`d and run in release.
+Since [ADR 0015](docs/adr/0015-the-browser-is-webgpu.md): the browser draws the desktop's room lights and shadows, `web_limits.rs` is `webgpu_limits.rs`, and the WebGL2 counts above describe a build that no longer exists.
 
 **A look you can step through ([ADR 0014](docs/adr/0014-a-look-you-can-step-through.md)).**
 The slice has three looks in `examples/integration-game/src/look.rs`, stepped by `F4` and chosen by `--look`: `plain`, the old tone with the faults fixed, `soft`, the default, and `heavy`.
@@ -412,6 +417,29 @@ They hold the looks' keys and defaults, no look asking WebGL2 for what it lacks,
 the lights' budget, hidden rooms dark, no unshadowed light reaching the camera's room through a wall, a bounce on a shut-in wall and none on an open one, the film's corners, and the halls.
 The GPU cases are `#[ignore]`d and run by `just draw`.
 The look was tuned in five rounds of stills and the lights in three.
+Since [ADR 0015](docs/adr/0015-the-browser-is-webgpu.md): every look blooms in the browser too, the browser draws 28 room lights with three shadow units, and `just webgpu` writes the film pass and the tonemappers as WGSL.
+
+**The browser is WebGPU ([ADR 0015](docs/adr/0015-the-browser-is-webgpu.md)).**
+WebGL2 is gone from the workspace, and the slice and the web demo draw the desktop frame in a browser: `Hdr`, SSAO, the environment light, three cascades, shadowed room lights, bloom and the film pass.
+`Profile`, `--webgl2-profile`, `Bands::Auto` and every `WEBGL2` branch are deleted, both apps name bevy's `webgpu` feature, and the shader asks each map for its level count with `textureNumLevels`.
+`ashlar_bevy::browser` holds the floor: `BROWSER_LIMITS` (24 sampled and 8 storage textures), `HANDHELD_LIMITS` (WebGPU's guaranteed 16 and 4),
+`FLOOR_FEATURES` and `HANDHELD_FEATURES` (`rg11b10ufloat-renderable` for bloom, and on the full tier `float32-filterable` for SSAO), `browser_features()`, `held_to_browser` and `prefiltered_environment_light`.
+The last filters a sky on the CPU into an `EnvironmentMapLight`, which is how the demo's handheld tier gets its light, since Bevy's own filter needs 6 storage textures.
+On a device without `TEXTURE_FORMAT_16BIT_NORM` the plugin narrows an arriving `R16Unorm` height map to `R16Float`, and a splat height stack that meets both formats narrows the rest.
+`crates/ashlar-bevy/web/webgpu-check.mjs` is a Trunk initializer that refuses a browser below the floor's limits or features, or without a secure context, WebGPU or an adapter, with a message on the page and before the module starts.
+Its handheld link keeps the visitor's query.
+`tests/webgpu_limits.rs` runs on wgpu's noop device with each tier's limits and features and no more:
+it validates every layout and pipeline, writes every ashlar stage as WGSL (1,560 without `strands`),
+holds the script's `FLOOR` and `FEATURES` lines to the Rust constants, takes each feature away in turn and expects the refusal,
+and checks that each camera's view has an environment map and an SSAO pipeline that compiled, with the filter's compute pipelines on the floor device and not the handheld one.
+`just webgpu` runs it with and without `strands` and then fails on any mention of the retired GL path outside the changelog, the roadmap's stage records and the decision records; CI runs it.
+`just browser-check` compiles every stage in Chrome's own compiler (`tools/web-probe/shaders.mjs`) and draws the slice and two demo scenes in headless Chrome on this machine's GPU, by hand.
+In headless Chrome 157 on the RTX 4090 the slice loaded on WebGPU with the BC maps, drew 121 frames and 242 submits after loading with no validation error and no lost device,
+and 1,687 stages compiled with no error and no warning (counted before the review's fixes).
+On SwiftShader's WebGPU, 16 and 4, the slice's page showed the refusal and the app never started.
+The slice's module is 42,920,330 bytes raw and 13,125,565 gzipped, with wasm-opt at `-Oz`.
+Tests: `crates/ashlar-bevy/tests/{webgpu_limits,draw,baked}.rs` and the lib tests of `browser` and `anti_tiling`, `examples/integration-game/tests/{lights,slice}.rs`, `examples/web`'s lib tests, and `node --test tools/web-probe/smoke.test.mjs` (12, over recorded consoles).
+The web demo's full tier, its handheld light and the smoke test's SwiftShader scenes have not run in a browser since the change.
 
 **Budgets and CI.**
 `just budgets` runs the web content step cold, `scene-stats` for six world scenes and `slice-stats` for the template's settlement,
@@ -423,13 +451,14 @@ and the roots, pieces, joints, materials and bytes that the worst near chunk and
 A missing copy, or a zero where a ceiling expects bytes, fails it.
 `just spikes` walks the settlement natively three times and holds the median worst hitch and 95th-percentile frame to a `native` section;
 it is local, because it is milliseconds on one workstation, and CI holds the counts instead.
-The WebGL2 shader tests in `crates/ashlar-bevy/tests/web_limits.rs` open wgpu's noop device,
+The browser-floor tests in `crates/ashlar-bevy/tests/webgpu_limits.rs` open wgpu's noop device held to `BROWSER_LIMITS`,
 which validates every layout, shader module and pipeline and runs nothing,
-so `just webgl2` writes every pipeline the plugin builds as GLSL ES 3.00 with no GPU, and CI's WebGL2 shaders step runs it.
+so `just webgpu` holds every pipeline the plugin builds to the floor and writes it as WGSL with no GPU, and CI's WebGPU limits step runs it.
 `.github/workflows/web.yml` checks the template game for `wasm32`, builds the demo with trunk,
 checks the budgets with the time advisory, walks the template's walker over the cooked settlement,
-and runs `tools/web-probe/smoke.mjs`, which opens scenes in headless Chrome on SwiftShader
-and fails on a quit, a panic, a lost context, a failed download or a frame of one colour;
+and runs `tools/web-probe/smoke.mjs`, which opens scenes in headless Chrome on SwiftShader's WebGPU,
+expects the phone scene to draw and the full-tier scene to be refused by the page check,
+and fails on a quit, a panic, a WebGPU validation error, a lost device, a failed download or a frame of one colour;
 its verdicts are unit tested against recorded consoles (`node --test tools/web-probe/smoke.test.mjs`).
 `docs/guide/testing.md` describes each check.
 
@@ -612,12 +641,16 @@ Shading:
 - A change to `AshlarWetness` or `AshlarWind` rewrites every surface material asset,
   which re-prepares each one's bind group.
 - The surface shader is one file of about 2,860 lines, with most features as runtime branches.
-  naga writes every pipeline the plugin builds as WebGL2 GLSL, which a test holds on the noop device,
-  but no browser has been run on it since, so whether a driver compiles it, and how long that takes, is unmeasured.
+  naga writes every pipeline the plugin builds as the WGSL a browser receives, which `just webgpu` holds on the noop device,
+  and `just browser-check` compiles every stage in Chrome's own compiler on this machine.
+  WebGPU has no pipeline cache, so a browser compiles each material and camera combination on first sight,
+  and how long that stalls a phone is unmeasured.
 - `SurfaceQuality` is one setting for the whole app, not per camera,
   and changing it recompiles every surface pipeline.
 - Terrain is authored as `AntiTilingMaterial` and drawn through a `TerrainSplatMaterial` twin.
-- Height maps are `R16Unorm`, which WebGL2 has only as an extension.
+- Height maps are `R16Unorm`, which a browser's WebGPU cannot name.
+  On a device without 16-bit normalised textures the plugin narrows each to `R16Float` as it arrives,
+  which no phone has run: a desktop browser loads the BC copy, which carries no height map.
 - The ASTC copy has never been drawn on a real phone, or on any GPU:
   neither this workstation's Vulkan adapter nor headless Chrome samples ASTC.
   It is checked by decoding every file with astcenc and an independent decoder against the raw bake,
@@ -664,23 +697,36 @@ Worlds and runtime:
   and the water ribbon is resampled differently at each level of detail.
 - `GeneratedWorld::compose_scene` merges parts of different structures that share an id.
 - Scatter stops short of chunk borders, and cooked neighbours can differ by under one quantisation step in height.
-- Where storage buffers are missing (WebGL2), a level's band has no hysteresis.
 
 Performance and measurement:
 
 - Stand-in shadows cut the sun's casters natively (20,818 to 5,208 in the metropolis overview),
-  but their effect in the browser, where WebGL2 has one cascade, is unmeasured.
+  but their effect in the browser, which draws three cascades, is unmeasured.
 - `metropolis-large`'s near and mid views are 16-17 ms a frame natively on a shared machine,
   most of it per-entity visibility work on level-0 pieces, which stand-ins do not touch.
-- No browser number was taken after the performance pass or this one: WebGPU, the WebGL2 frame,
+- No browser frame time was taken on WebGPU: the full tier with three cascades, night shadows, shadow-casting interiors and SSAO,
   the handheld quality and real phones are all unmeasured, and the phone gains are inferred.
-- The browser smoke test (`just web-smoke`) and the Web workflow (`.github/workflows/web.yml`) have never run end to end,
+- Who sees the page check's refusal is unknown. The browser floor is 24 sampled and 8 storage textures per stage;
+  Chrome gave this machine's RTX 4090 48 and 8 and SwiftShader 16 and 4,
+  and what Safari, Firefox and Android GPUs report has not been read.
+- The handheld tier's sky is filtered on the CPU at startup, some four million lobe weights for each of two skies, and nobody has timed that in a phone's browser.
+- The page check's refusals for a missing feature, and its handheld link, were run against fake adapters in Node and never in a browser that lacks a feature.
+- Bevy warns once per mesh layout that the default normal prepass expects vertex normals, which cooked meshes do not carry, in the browser as natively;
+  whether SSAO reads a meaningful normal on a cooked mesh was not checked.
+- `held_to_browser` keeps `TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES`, because Bevy picks SSAO's storage format from the adapter, so it does not catch a format a browser cannot store or filter; the noop test does.
+- Trunk's preload fetches the module before the page check runs, so a refused visitor may still download it.
+- The browser smoke test has run on the slice on Vulkan and on the slice's refusal on SwiftShader.
+  Its demo half (`interior:phone` and `stone-bridge:refused` on SwiftShader, which need `just site`) and the Web workflow (`.github/workflows/web.yml`) have never run end to end,
   here or on GitHub, and actionlint has not checked the workflows.
-  Whether SwiftShader's WebGL2 loads a scene within the test's 300 s on a hosted runner,
+  Whether SwiftShader's WebGPU loads the phone scene within the test's 300 s on a hosted runner,
   and how long the content step takes on its four cores, are unknown.
-  The smoke test's one-colour check catches a blank frame, not a faint broken one; the console catches those.
-- The wasm module's budget is inferred from an earlier stock build, not measured:
-  it needs `just budgets-propose --wasm target/web/dist` after a `just site`.
+  Headless Chrome 157 puts no WebGPU canvas into a screenshot, so the one-colour check is off by default and a run passes when its console is clean and the queue submits after loading:
+  a build that draws every surface black passes. Reading the frame back through a `COPY_SRC` canvas texture would close it, and is not built.
+- `budgets.ron`'s `wasm` ceiling is still the GL build's figure (39,826,408 bytes raw): a ceiling above what the WebGPU demo needs.
+  `just site`, then `just budgets-propose --wasm target/web/dist`, tightens it; the slice's module was measured, the demo's was not.
+- `just webgpu`'s grep gate exempts all of `ROADMAP.md` and every ADR, so a new ADR or a non-history section of the roadmap that points a reader at the GL path is not caught.
+  Narrowing it needs a marker on the dated stage records.
+- The installed `ashlar` plugin skills outside this repository, which `ashlar:ashlar-game-setup` and `ashlar:ashlar-runtime` come from, still teach WebGL2 builds.
 - CI holds what a chunk spawn creates and never milliseconds; `just spikes` holds the frame spikes of walking the settlement,
   on one workstation (an RTX 4090 over Vulkan), and its `native` ceilings are that machine's.
   The walk is `world-frames`' view, with its own sun and sky, and runs neither the game's day cycle nor its storm,
@@ -828,10 +874,9 @@ Joints, sway and fracture:
 
 The slice:
 
-- It has been built with trunk and has not been opened in a browser: nobody has walked it to the bridge in Chrome or Firefox and read the console.
-  Its module is 54,185,550 bytes raw and 14,128,732 gzipped, over the 40 MB raw mark set for it, with Bevy's `default` features and the plain `release` profile.
-  The web demo's module is held under 39.8 MB raw with a cut-down feature set and a size-optimised profile;
-  whether the game takes the same is an owner decision that is open.
+- It has been built with trunk and run in headless Chrome on WebGPU, which drew it and read its console clean, and nobody has walked it to the bridge in Chrome or Firefox.
+  Its module is 42,920,330 bytes raw and 13,125,565 gzipped, over the 40 MB raw mark set for it: the feature list is a cut-down `default`, the GL backend is out and wasm-opt runs at `-Oz`, and the size pass is not done.
+  The web demo's module is held under 39.8 MB raw; whether the game takes the same is an owner decision that is open.
 - The walker is approximate, and says so in `walk.rs`.
   Ground is the terrain under the capsule's centre, so on a 30 degree bank the downhill rim dips about 0.17 m into the slope.
   A cliff collides as the convex hull of its mesh, so its overhangs are filled.
@@ -868,19 +913,16 @@ Glazing and houses:
 - A pane is blended and sorted by its own origin, so two panes seen one through the other can come out in the wrong order.
   The design put the error under 2 % of a pixel at 12 to 18 % opacity; it was seen once, in the timber cottage with no fault, and not measured by moving the camera.
   A pane has no refraction, blur or coloured shadow, and it casts no shadow at all.
-- A pane in a storm has the fog correction built and held by the WebGL2 compile, and no picture of it was taken.
-  No browser has drawn the premultiplied pipeline; `just webgl2` compiles it to GLSL ES 3.00 on a noop device and on this machine's adapter.
+- A pane in a storm has the fog correction built and held by the WGSL write in `just webgpu`, and no picture of it was taken.
+  No browser has drawn a pane by hand; `just webgpu` holds the premultiplied pipeline to the browser floor on a noop device.
 - A glazed definition added without `AntiTilingPlugin` (a game using `add_material` with no anti-tiled store) falls back to the standard material and draws opaque.
   `AshlarPlugin` always adds the plugin.
 - Nothing holds the pane's smudge from the albedo map on a GPU: the text test holds the shader line, and the difference a draw test would see, about 0.03, is inside that test's lighting spread.
 - Shadowless room lights still leak a little, after the look pass's rules ([ADR 0014](docs/adr/0014-a-look-you-can-step-through.md)).
-  Two rooms seen at once, both lit and neither shadowed, light each other: on a desktop every seen room past the third shadow, and under WebGL2 every seen room from the street.
+  Two rooms seen at once, both lit and neither shadowed, light each other: every seen room past the third shadow, in the browser as natively.
   An unshadowed pendant upstairs lights the walls of the room below through its ceiling, because a range short of the lower ceiling would leave the bulb's own floor out of range.
   Bevy 0.19 cannot limit a light to certain meshes; `RenderLayers` on a light only filters views.
-- Under WebGL2 the lights are capped at 8, and the cap is a choice and not a limit: eight cost under 0.1 ms natively.
-  Rooms past the nearest eight are lit by their pendant's emissive and the pane's distance glow only.
-  The WebGL2 frame in the harness was 2.7 to 3.9 ms against 2.6 ms before the look pass, with or without the room lights, and was not chased.
-  Nothing was run in a browser.
+- The browser draws the desktop's 28 room lights with three shadow units, and what they cost there is unmeasured.
 - The look was tuned against stills, by eye, in a few rounds.
   The pendant's disc, the pale blue plaster and the dark rooms seen from outside by day are gone from `plain` as well as `soft`.
   The numbers (the grade, the bounce, each lamp's lumens and cone, the night exposure) are starting values the owner may want moved, not a photometric model.
@@ -1093,7 +1135,7 @@ What was cut, and why:
 - Refraction, blur and coloured shadows through a pane.
   Blended glazing has none, and the stained-glass transmission path stays for stained glass.
 - Chimneys on generated roofs. A hearth or a range stands against a wall with its breast to the ceiling and no flue; a chimney through a merged roof is a roof change of its own.
-- Shadows from room lights other than the camera's room, and any on WebGL2.
+- Shadows from room lights other than the camera's room.
 - Closing curtains and dimming lamps by the hour.
 - Room lights in `ashlar-bevy`. They live in the template, as the walker does.
 - The design's levers on piece counts (curtains and stools upstairs, one house's shutters), because merging the trim took out more than all of them,
@@ -1205,7 +1247,7 @@ What was cut, and why:
   A hosted runner has no GPU and shared cores vary by more than the regressions worth catching,
   so CI counts the work of a chunk spawn and a workstation measures the milliseconds.
 - A browser run in the gate.
-  `wasm32` compilation, `just webgl2`, the browser-profile test and `--webgl2-profile` stand in for it.
+  `wasm32` compilation and `just webgpu` stand in for it there, and `just browser-check` runs the browser builds headless by hand.
 
 What a second pass would hold:
 
@@ -1234,7 +1276,7 @@ What was built:
 
 What was cut, and why:
 
-- PCSS, which is experimental and noisy without TAA, and TAA, which fights blended panes and the sway shader's motion vectors and is not on WebGL2.
+- PCSS, which is experimental and noisy without TAA, and TAA, which fights blended panes and the sway shader's motion vectors.
 - Volumetric fog and light shafts (1.5 to 3 ms on a desktop and WebGPU in a browser), contact shadows (a ray march per light), light cookies and area lights (bindings over the web budget), decals and auto exposure.
 - The gargoyle's sculpt, which is art direction on the signed distance field and not the look.
 - A cap on a pendant's range to its nearest partition, which cannot be built: a bulb hangs 2.15 m over its floor and 1.2 to 1.8 m from the next room.
@@ -1250,6 +1292,32 @@ What a second pass would hold:
 - Gating the damp base behind the resource, or a still of the keep's upper room and a web-demo interior before and after.
 - The walks over the new plans: the reviewer ran the three house walks in `slice_walk.rs` against a cook whose freshness was not checked, and the rest of `slice_walk`, `slice_jump` and the two ignored content tests (`each_house_costs_what_the_design_allows`, the settlement cook) have not run on them.
 - The gargoyle.
+
+**The WebGPU pass, built 2026-11-19** and held by tests ([ADR 0015](docs/adr/0015-the-browser-is-webgpu.md); "Built and tested" above has what each piece does).
+It had no stage of its own: the owner asked to cut WebGL2 completely, for feature parity and a simpler setup, so that volumetric light, compute particles and camera effects have one path to land on.
+
+What was built:
+
+- One render path. `Profile`, `--webgl2-profile`, `Bands::Auto` and the GL branches are gone, and the browser draws the desktop frame.
+- `ashlar_bevy::browser`: the floor's limits and features, `held_to_browser`, and a CPU filter for the sky on a device that cannot run Bevy's compute pass.
+- A page check that refuses a browser below the floor before the module runs, a limits test on wgpu's noop device that holds each tier to exactly what it asks, and `just webgpu` with a gate against the old name.
+- `just browser-check` and a smoke test on WebGPU, with recorded consoles for a healthy run, a validation error and a refusal.
+- The review's four major findings, fixed: a missing feature let a browser through to a quit, nothing held the environment-map filter, the handheld tier had no image-based light, and a mixed `R16Float` and `R16Unorm` height stack lost a layer.
+
+What was cut, and why:
+
+- A WebGL2 fallback, which is keeping the subset.
+- Holding the browser to WebGPU's guaranteed 16 and 4, which means no SSAO and no generated environment map in a browser.
+- Making bloom conditional on the feature, which would let one tier draw differently on different adapters.
+- Dropping the module preload, a size pass on the module, and a browser step in the gate, which needs both Trunk builds and the GPU.
+
+What a second pass would hold:
+
+- The demo half: `just site`, the SwiftShader smoke line, `just browser-check`'s two demo scenes and `just budgets-propose --wasm`, which tightens `budgets.ron`.
+- A smoke test that can tell a drawn frame from a black one.
+- Frame times for the full tier and the handheld tier, and the CPU filter's time, in a real browser and on a phone.
+- Who sees the refusal: what Safari, Firefox and Android GPUs report.
+- A narrower grep gate, a normal vertex attribute or no normal prepass on cooked meshes, and the installed plugin skills.
 
 ---
 
@@ -1268,6 +1336,6 @@ cargo deny check
 cargo check --target wasm32-unknown-unknown -p ashlar-web
 cargo check --target wasm32-unknown-unknown -p integration-game
 cargo test --workspace -- --test-threads=1
-just webgl2
+just webgpu
 just budgets
 ```
