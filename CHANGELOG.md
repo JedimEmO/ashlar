@@ -12,6 +12,32 @@ been released yet, so this section is the whole story so far.
 
 ### Changed
 
+- **A slice that feels like a game: jumping, a living camera, a crosshair and a play layer** (2026-11-19, ADR 0012).
+  The change is in `examples/integration-game` and `tools/web-probe`; no library crate and no cooked file moves.
+  Breaking changes first, each with what replaces it.
+  - `WalkerSettings` has seven more fields (`jump_height`, `coyote_time`, `jump_buffer`, `ground_accel`, `ground_friction`, `air_accel`, `air_steps`),
+    and its `gravity` default is 13 where it was 9.81. A struct literal must give the fields; `..WalkerSettings::default()` does.
+  - A walker on the ground keeps its speed between steps and gains it at `ground_accel`, where the velocity was the wish. A game that relied on an instant stop must set `ground_accel` and `ground_friction` high.
+  - `Walker` has fields `airborne`, `jump_wanted`, `jumped`, `air_steps_left` and `events`. `CollisionWorld::set_moving` is `set_moving_owned` with owner 0.
+  - `DayCycle` has a field `day`, and `N` does not touch it.
+  - `Options` has a field `play_tour`. `Options::captures` lists the slice's own stills only, and `play::stills::captures(dir)` has the play tour's.
+  - The default gait is a run, and `Shift` walks. `E` acts on what the crosshair is on when the play layer is there, and on the nearest door when it is not.
+    The debug line is hidden until `F3` shows it.
+  - Added:
+    - `walk`: a jump with coyote time, a press buffer and one airborne step-up, exact gravity, air steering that cannot turn round,
+      `StepEvents { stepped, landed, jumped }` on `Walker::events`, `CollisionWorld::cast_ray` returning a `RayHit` with a `HitKind`,
+      `set_moving_owned`, `set_limits` and `limits`. `colliders` adds `WalkerGate`, `MouseLook`, `Gait`, `SENSITIVITY`, `SENSITIVITY_STEP` and `fence`,
+      which keeps the walker inside the manifest's chunks.
+      `Caps Lock` toggles always-walk, `Space` jumps and `-` and `=` change the mouse's speed.
+    - `view`: the eye glides out of a step's lift, dips on a landing, bobs at a stride (`B` turns it off) and kicks when a strike lands.
+      `Kick`, `Footfall`, `ViewFeel` and `ViewState` are public; the eye stays under the capsule's crown.
+    - `play`, deletable as one block in `main.rs` and a directory: `PlayPlugin`, `PlaySet`, a crosshair and a label that names the thing under it and its key,
+      a table and rules that name things from the ids a cooked file carries, containers, an inventory, three readable books, a locked keep and its key,
+      fatigue that jumps spend and rest restores, `Z` to rest while the day runs on, crates and a wall that break with shards that fall and settle,
+      a clock with a day count, message lines and panels that free the mouse.
+    - `--play-tour DIR`, eight stills of the play layer's states, and `tools/web-probe/tests/slice_jump.rs`, which holds every roof out of reach of anything a walker can stand on.
+  - [ADR 0012](docs/adr/0012-a-play-layer-that-names-things-by-cooked-ids.md), the integration guide's "Playing it", the template's README and controls,
+    and the testing guide's `slice_jump` and play tests.
 - **Sculpted solids and ivy grown over a building** (2026-11-18, ADR 0011). Nothing breaks.
   No cooked file or cache moves: the cooked file stays version 4 and the content cache's `FORMAT` stays 12.
   `Shape` is `#[non_exhaustive]`, so a `match` over it already has a wildcard for the new variant.

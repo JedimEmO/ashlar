@@ -291,6 +291,22 @@ The game builds for `wasm32` (`cargo check --target wasm32-unknown-unknown -p in
 and draws under `--webgl2-profile`.
 It has not been opened in a browser, and nothing reads the pixels of the nine stills `--tour` writes.
 
+**The slice plays ([ADR 0012](docs/adr/0012-a-play-layer-that-names-things-by-cooked-ids.md)).**
+The walker runs by default and jumps 0.95 m under a gravity of 13 m/s², with coyote time, a press buffer, ground acceleration, air steering that cannot turn round
+and one airborne step-up, so its reach is 1.35 m, and a fence from the manifest keeps it on the ground.
+`view.rs` glides the eye up a step, dips it on a landing, bobs it and kicks it when a strike lands, and the eye stays under the capsule's crown.
+`CollisionWorld::cast_ray` finds what the crosshair is on against the collision proxies, doors included.
+`examples/integration-game/src/play/` is the game on top, one plugin and one block in `main.rs`, deletable whole:
+a label that names the thing and its key, `E` on what is looked at, chests and crates searched into an inventory, three readable books,
+a keep that starts locked with its key in the cottage's chamber chest, crates and a wall that break with shards that fall and settle,
+fatigue that jumps spend and `Z` rest restores while the day runs on, a day count, message lines and panels that free the mouse.
+Things are named from the ids the cooked file carries, through a table and rules, with state keyed by placement.
+Tests: `examples/integration-game/src/walk.rs` (the jump, the ground, the air, the step events, the fence, the ray) and `src/view.rs`,
+`tests/play.rs` (the crosshair, a shut door hiding what is behind it, searching, fatigue and rest, the lock, a break and its shards at any frame rate, the panel's freeze, and that nothing outside the play block names the layer),
+`tests/hud.rs` (the label, the clock and the play tour's staging), and `tools/web-probe/tests/slice_jump.rs` (no roof within a jump of anything a walker can stand on, `#[ignore]`d with the walks).
+`--play-tour DIR` writes eight stills of the HUD's states, each looked at once, and the HUD draws under `--webgl2-profile`.
+Nobody has played it in a window: the jump's feel, the eye on the cottage's stair, and a click on a panel row are judged by tests and stills alone.
+
 **Parametric buildings ([ADR 0010](docs/adr/0010-parametric-buildings-are-generators-over-the-recipe.md)).**
 A lot polygon, a storey count and a list of rooms become an ordinary validated `Building`, with nothing new in the recipe.
 `Footprint` (`ashlar::footprint`) is a validated simple polygon with holes, offset per edge, chamfered, split by a line.
@@ -755,10 +771,26 @@ The slice:
   Ground is the terrain under the capsule's centre, so on a 30 degree bank the downhill rim dips about 0.17 m into the slope.
   A cliff collides as the convex hull of its mesh, so its overhangs are filled.
   A shrub or a fern, a sphere under 0.75 m, does not block, and the cottage's stair is one ramp hull and not a hull a tread.
-  A walker wades the river and cannot jump, crouch or swim.
-- The slice does not offer breaking.
-  The keep yard's crates and wall stay breakable through `AshlarBreak`,
-  but with no physics a shard hangs where it was cut, and a crate stacked on a broken one floats.
+  A walker wades the river and cannot crouch or swim.
+- The play layer has no sound, no saving and no health.
+  `view::Footfall` and `play::Say` are the seams for sound, the state a save would keep is six resources with no format behind them,
+  and `StepEvents::landed` carries the impact speed for fall damage.
+  Nothing in the settlement can be picked up from the world: what you carry comes out of containers, and there are no signposts.
+- Nobody has played the slice in a window.
+  The jump's feel, the eye on the cottage's stair, `F3`, the look hint and a click on a panel row were not seen, and 13 px text was judged only on native 1280 by 800 stills, not in a browser at a device pixel ratio of 1.
+  The HUD's panels read dark over a sunlit wall, and the interiors are very dark at 11:00 and darker under the WebGL2 profile.
+- A shard rests on the support under its centre and does not touch another shard, so shards balanced on corners or lying over an intact neighbour are possible.
+  The respawn's re-break and the lock's shutter are tested on hand-spawned roots and joints, not on a streamed near and far swap.
+- The play layer's state key is the root's position rounded to the metre, so one asset placed twice within a metre is one chest.
+  `AshlarPlacement` in `ashlar-bevy` would fix that and does not exist.
+- The fence is the chunks' bounding box and not their union, so a world with a missing or L-shaped chunk layout has fenced ground with no terrain, where a jump hangs.
+  The settlement's five by three grid is full.
+- Running downhill, the eye sits up to about 0.1 m high until the flat, because a terrain lift is not reported as a step.
+- `slice_jump` looks one level down for what a walker can stand on, so a roof reachable from a high floor far from its stair is not seen.
+  It was not run after the last change to the ray, and `just slice-check` does not run it.
+  The ray's cost, 10,000 casts in under 5 ms, was not measured.
+- The HUD's text is ASCII, because Bevy's default font has nothing else, and it sits on plates because bare text read badly over bright walls and a dusk sky.
+- The browser's pointer lock after a panel closes has not been tried.
 - The storm has no falling rain, because no rain material exists.
   Under a full overcast the sun's key light still casts hard dark shadows, which is `AtmospherePlugin`'s light and not the slice's.
 - The interiors have no lights of their own, so the cottage's hall is dim and blue by day.

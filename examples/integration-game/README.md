@@ -27,7 +27,11 @@ You start on the road facing east.
 
 - A streamed `AshlarWorld`, held whole, with a far ring to 300 m, so the settlement is drawn from anywhere in it.
 - A walker on the ground: terrain, bridge deck, floors and stairs, stopped by walls, trunks and shut doors.
+  It runs by default, starts and stops over a few frames, jumps 0.95 m and may step up one riser before it lands.
+- A camera that glides up a stair, dips on a landing and bobs a little at a stride.
 - Doors and gates on hinges and sliders, which `E` opens and shuts.
+- A play layer on top: a crosshair and a label that names what you look at, chests to search, three readable books,
+  a locked keep and the key to it, crates and a wall that break, fatigue that jumps spend and rest restores, and a day count.
 - Portal culling on every building, with the HUD saying how many rooms it hides.
 - A day that runs in eight minutes, and a storm that comes in over twenty seconds.
 - A loading screen that holds until every file is in and every chunk in range is spawned.
@@ -36,18 +40,26 @@ You start on the road facing east.
 
 | Key | Does |
 | --- | --- |
-| `W` `A` `S` `D`, arrows | Walk; `Shift` runs |
-| Mouse | Look; click captures it and `Esc` lets it go |
-| `E` | Open or shut the door or gate within 2.5 m |
+| `W` `A` `S` `D`, arrows | Run; hold `Shift` to walk; `Caps Lock` toggles always-walk |
+| `Space` | Jump |
+| Mouse | Look; click captures it and `Esc` lets it go; `-` and `=` change its speed |
+| `E` | Use what the crosshair is on: open, close, search, read, unlock |
+| Left click | Strike what the crosshair is on, a crate or the loose wall |
+| `Tab` | What you carry |
+| `Z` (hold) | Rest; the day runs on an hour a second |
+| `B` | Head bob off and on |
 | `R` | Bring the storm in or out |
 | `T` | Pause or resume the day |
 | `[` `]` | Move the day an hour back or forward |
 | `N` | Jump between noon and 23:00 |
 | `P` | Turn portal culling off and on |
 | `F` | Fly the camera free of the walker; `Space` and `C` go up and down |
-| `F3` | Hide the HUD |
+| `F3` | Show the debug line |
 
-The HUD is one line: position, near and far chunks, pieces drawn, rooms culled, the hour, the weather, the frame time and the door in reach.
+Look at a door, a chest or a shelf and a label under the crosshair says what it is and which key uses it.
+A jump spends fatigue and a walker with too little left is too winded to jump; stand, walk or hold `Z` to get it back.
+The keep is locked, and the cottage's landing shelf says where the key is.
+The debug line is one line: position, near and far chunks, pieces drawn, rooms culled, the hour, the weather and the frame time.
 Switch `P` off at the cottage's front door to see what the culler hides.
 
 ## Options
@@ -57,6 +69,7 @@ Switch `P` off at the cottage's front door to see what the culler hides.
 | `--webgl2-profile` | Draw with the browser's choices on a device held to WebGL2's limits |
 | `--handheld` | `SurfaceQuality::HANDHELD`: no stochastic lattice, no parallax |
 | `--tour DIR` | Take nine stills into `DIR` and exit |
+| `--play-tour DIR` | Take eight stills of the play layer, HUD drawn, into `DIR` and exit |
 | `--screenshot PATH` | Take one still and exit; `--shot NAME` picks one of the nine |
 | `--at X,Z`, `--yaw DEG`, `--pitch DEG`, `--lift M`, `--hour H`, `--storm 0\|1`, `--doors open\|shut` | Take any still |
 
@@ -64,6 +77,8 @@ Switch `P` off at the cottage's front door to see what the culler hides.
 The stills are 1280 by 800, taken headless on a manual clock of a sixtieth of a second.
 Each waits for what the loading screen waits for, and then for 30 frames, and a still that is not ready after 6,000 frames fails the run.
 The nine are `spawn`, `green`, `cottage-door`, `cottage-inside`, `bridge`, `keep-gate`, `far-view`, `night` and `storm`.
+They run without the play layer, so they draw what the slice drew before it had one.
+The play tour's eight are `play-door`, `play-container`, `play-read`, `play-inventory`, `play-locked`, `play-broken`, `play-rest` and `play-night`.
 `just slice-tour` writes them into `target/slice/tour`.
 
 ## In the browser
@@ -88,25 +103,33 @@ Without a browser, `cargo check --target wasm32-unknown-unknown -p integration-g
 | --- | --- |
 | `src/lib.rs` | `SlicePlugin`, the view for each `Profile`, and the choice of maps |
 | `src/walk.rs` | The walker and its collision world, with no `App` in it |
-| `src/colliders.rs` | Feeds the walker from the colliders the plugin spawns, and moves the player |
-| `src/doors.rs` | `E` |
+| `src/colliders.rs` | Feeds the walker from the colliders the plugin spawns, moves the player, and fences the world |
+| `src/view.rs` | Camera feel: step smoothing, the landing dip, the bob and the strike's kick |
+| `src/doors.rs` | `E` on the nearest door, when the play layer is not there |
 | `src/sky.rs` | The day and the storm |
-| `src/hud.rs` | The loading test, the loading screen and the HUD |
+| `src/hud.rs` | The loading test, the loading screen and the debug line |
+| `src/play/` | The game on top: `target`, `things`, `items`, `texts`, `fatigue`, `rest`, `breaking`, `ui` and `stills` |
 | `src/capture.rs` | The stills |
 | `src/landmarks.rs` | The settlement's numbers, as `f32` twins of `integration_content::settlement`; a test in `tools/web-probe` holds them equal |
 
-`just slice-check` runs the walker over the cooked settlement, and [Testing and CI](../../docs/guide/testing.md#the-template-settlement) says what else holds it.
+`just slice-check` runs the walker over the cooked settlement, and `tools/web-probe/tests/slice_jump.rs` checks that no roof is within a jump of anything a walker can stand on, and [Testing and CI](../../docs/guide/testing.md#the-template-settlement) says what else holds it.
 
 ## Copying it
 
 Take both crates, `integration-content` and this one.
 Swap the `ashlar-showcase` dependency in `integration-content` for your own kit, and write your own `settlement::spec()`.
 Put its landmark numbers in `landmarks.rs`.
+The play layer is one block in `main.rs` and the `src/play/` directory.
+Keep it and write your own rows in `play/things.rs`, or delete it: remove `src/play/`, `pub mod play;` in `lib.rs`, the block between `// play: begin` and `// play: end`, and `tests/play.rs` and `tests/hud.rs`.
+What is left is the walk, with `E` on the nearest door.
 Keep `walk.rs` if you have no physics engine, and drop it and build colliders from `AshlarColliders` and `AshlarJointColliders` if you have one.
 Run `cargo tree -e normal -p integration-game` against your copy; it should list neither `ashlar-manifold` nor `ashlar-material`.
 
 ## What it is not
 
-It is not a game. There is no jumping, no swimming and no inventory, and the breakable crates in the keep yard are not offered.
+It is a slice of a game, not a game.
+There is no sound, no saving, no health and no combat, and no swimming or crouching.
+The settlement has no loose items to pick up; what you carry comes out of containers.
+Shards from a broken crate fall and rest but do not collide with each other.
 The storm has no falling rain, and the interiors have no lights of their own, so the cottage's hall is dim.
 The walker wades the river and treats a cliff as a solid hull.

@@ -359,8 +359,10 @@ A game does not mesh at play. A content step (`ashlar-content`, a small binary
 in the game's repository) meshes each building at every level of detail into a
 `.ashlar` file, and `ashlar_bevy::prelude::AshlarPlugin` draws it with each level
 in a `VisibilityRange` band. `docs/guide/integration.md` is the whole path, and
-`examples/integration-content` is the template, and `examples/integration-game` streams
-and walks what it cooks (`cook` is its whole step as a function). What that asks of an author:
+`examples/integration-content` is the template, and `examples/integration-game` streams,
+walks and plays what it cooks (`cook` is its whole step as a function; its `play/` layer
+names doors, chests and breakables from the instance, element and joint ids you give them,
+so a name worth a label is an id worth choosing). What that asks of an author:
 
 - Levels come from `LodPolicy`, not decimation. Past 60 m,
   `LodPolicy::ladder()` drops interior elements and every element, union

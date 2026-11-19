@@ -168,8 +168,24 @@ just slice-check
 The recipe also runs the content step's own ignored test, which cooks the world and reads the library back.
 The `Web` workflow runs the walks after the budgets, even when the budgets fail, because they read other files.
 
-`examples/integration-game` has tests of its own: `src/walk.rs` for each rule of the walker, `src/sky.rs`,
+`tools/web-probe/tests/slice_jump.rs` holds the jump against the same files.
+A walker reaches 0.95 m by jumping and 0.40 m more by one step-up, so every roof's lowest point must be farther than 1.35 m, and a margin, from anything a walker can stand on within a metre of it.
+When it fails, the message names the roof and the top, which means the content has put a crate, a wall or a porch rail under an eave.
+What a walker can stand on is checked: a roof is not a top, a top needs the walker's height clear above it and no roof over it within a jump,
+and it needs a way on, terrain or another top within a jump below it.
+That last rule looks one level down, so a floor reached only by a long stair counts only near the stair.
+It is `#[ignore]`d and meant for a release build, and `just slice-check` does not run it yet:
+
+```sh
+cargo test --release -p ashlar-web-probe --test slice_jump -- --ignored --test-threads 1
+```
+
+`examples/integration-game` has tests of its own: `src/walk.rs` for each rule of the walker, the jump, the ground's acceleration, the air's steering and the ray,
+`src/view.rs` for the eye's glide and its clamp under the crown, `src/sky.rs`,
 and `tests/slice.rs` for the browser profile, the door key and the colliders following their roots.
+`tests/play.rs` runs the play layer headless under `MinimalPlugins`, with no cooked files and roots named by `Name`:
+what the crosshair picks, a shut door hiding the chest behind it, searching, fatigue, the day count across midnight, the lock, a break and its shards' rest at any frame rate, and the panel's freeze.
+`tests/hud.rs` holds what the label, the clock and the play tour's staging say.
 `the_template_game_links_no_kernel_no_graph_engine_and_no_physics_engine` in `crates/ashlar-bevy/tests/boundary.rs` reads
 `cargo tree -e normal -p integration-game` and refuses the kernel, the graph engine, the content step, the showcase and the physics crates.
 
@@ -201,6 +217,8 @@ the walk runs neither the game's day cycle nor its storm.
 
 `just slice-tour` writes nine 1280 by 800 stills into `target/slice/tour`, headless,
 and `integration-game --shot NAME --screenshot PATH` takes one.
+`just slice-tour` runs without the play layer.
+`cargo run --release -p integration-game -- --play-tour DIR` writes the play layer's eight, with the HUD drawn.
 They are for a person or an agent looking at the settlement, and no test reads their pixels.
 
 ## Generated buildings

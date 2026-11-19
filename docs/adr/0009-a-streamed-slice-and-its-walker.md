@@ -132,9 +132,9 @@ every template is resolved before the player can move.
 ## What this does not do
 
 - Merged far chunks, and impostors for buildings. An impostor is a level of a prop and a building cannot carry one.
-- Jumping, crouching, swimming and ladders.
-- Breaking things in the slice. The keep yard's crates and wall stay breakable through `AshlarBreak`,
-  but with no physics a shard hangs where it was cut, so the slice does not offer it.
+- Crouching, swimming and ladders. Jumping was taken up by [ADR 0012](0012-a-play-layer-that-names-things-by-cooked-ids.md).
+- Breaking things in the slice, as first built. The keep yard's crates and wall stayed breakable through `AshlarBreak`,
+  but with no physics a shard hung where it was cut. [ADR 0012](0012-a-play-layer-that-names-things-by-cooked-ids.md) settles the shards and offers it.
 - Falling rain. The storm is the sky clouding over, the fog thickening, the wind rising and every surface wetting.
 - A physics engine mapping that has been run; the table in `docs/guide/integration.md` is still unrun.
 - A browser run in the gate. `cargo check --target wasm32-unknown-unknown -p integration-game`, the WebGL2 shader tests

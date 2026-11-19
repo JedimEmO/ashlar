@@ -21,3 +21,4 @@ They are what to read when something looks surprising and you want to know why.
 | [0009](0009-a-streamed-slice-and-its-walker.md) | The template streams a settlement with a far ring and a reveal on terrain, a walker lives in the game, and CI counts what a chunk spawn costs |
 | [0010](0010-parametric-buildings-are-generators-over-the-recipe.md) | Parametric buildings are generators over the recipe: polygon footprints, skeleton roofs, a facade grammar and a room solver emit ordinary buildings |
 | [0011](0011-sculpted-solids-and-surface-grown-ivy.md) | A signed distance field is recipe data meshed by the kernel's level set, and ivy is grown over a meshed building and ships as a prop |
+| [0012](0012-a-play-layer-that-names-things-by-cooked-ids.md) | The template's play layer jumps, looks and uses things by the ids the cooked file already carries, and can be deleted whole |

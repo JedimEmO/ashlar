@@ -576,6 +576,10 @@ The defaults, in `WalkerSettings`:
 | Radius, height, eye | 0.30 m, 1.80 m, 1.65 m above the feet |
 | Walk, run | 2 m/s, 5 m/s |
 | Step height | 0.40 m |
+| Gravity, jump height | 13 m/s², 0.95 m |
+| Coyote time, jump buffer | 0.12 s, 0.10 s |
+| Ground acceleration, friction | 30 m/s², 40 m/s² |
+| Air acceleration, airborne step-ups | 3 m/s², 1 |
 | Steepest ground | 50° |
 | Snap down | 0.25 m |
 | A sphere that does not block | under 0.75 m |
@@ -590,22 +594,99 @@ The rules are few, and each is an approximation:
 - A shrub or a fern, a sphere under 0.75 m, does not block; a trunk does.
 - A river is terrain, and a walker wades it.
 - A walker with no ground under it waits where it is, so a chunk still streaming in never drops it through the world.
+  A fence set from the manifest keeps it from leaving the chunks, where a jump would hang in the air.
+- A walker jumps 0.95 m and may step up one riser before it lands, once per airborne spell, so its reach is 1.35 m.
+  It may jump for 0.12 s after leaving an edge, and a press up to 0.10 s before landing is kept.
+  Its speed carries from step to step, so it starts and stops over a few frames, and in the air it steers but cannot turn round.
+- `CollisionWorld::cast_ray(from, direction, max)` returns the first shape or terrain a ray meets as a `RayHit`: its distance, point, normal, owner, `(instance, element)` and whether it was static, moving or terrain.
 
-There is no jumping, no crouching and no swimming.
+`Walker::events` says what the last step did: how far it lifted, the speed it landed at, and whether it jumped.
+`view.rs` reads the lift to glide the eye up a stair, and a game reads the rest for its own feel.
+
+There is no crouching and no swimming.
 `walk.rs` has tests for each rule, and `tools/web-probe/tests/slice_walk.rs` runs the walker over the cooked settlement:
 from the spawn to the keep gate, across the bridge, through both doors and up the cottage's stair.
 
 ## Doors
 
 A door is any joint that can shut, a hinge or a slider.
-`E` toggles the nearest one within 2.5 m of the camera, with `AshlarJoint::toggle`.
-A rotor, the windmill's sails, and a swing, a banner, are never picked, because they have nothing to open.
-The HUD names the door in reach.
+A rotor, the windmill's sails, and a swing, a banner, are never one, because they have nothing to open.
+With the play layer, `E` acts on the door the crosshair is on, and a gate's two leaves swing together (see "Playing it" below).
+Without it, `doors.rs` is the fallback: `E` toggles the nearest door within 2.5 m of the camera, with `AshlarJoint::toggle`, and the HUD names it.
 
 The driver in `ashlar-bevy` moves the joint to its target, and the door's proxies are moving shapes in the collision world,
 so the doorway is passable the moment the leaf has moved out of it.
 A shut door shuts its portals, so the culler hides the rooms behind it.
 Joints start where `Joint::initial` puts them: the timber cottage's doors shut and the keep's gate leaves open.
+
+## Playing it
+
+The slice has a game on top of its walk, and it is separate: `src/play/`, one plugin, `PlayPlugin`.
+You look at a thing and a small label names it, press `E` to use it, and read, search, strike and rest.
+The controls are in the template's README.
+
+### Reading main.rs
+
+`main.rs` is the whole of the host, and it fits a page.
+`options()` reads the command line on a desktop build, and ignores an argument it does not know with a warning.
+`main` picks a `Profile`, `Desktop` or `WebGl2`, and `Options::headless()` says whether the run renders into an image and exits.
+It inserts `SurfaceQuality::HANDHELD` first when asked, because the surface shader is compiled from the first frame.
+`add_host_plugins` adds Bevy's plugins: a window and the asset root, or a headless render target for stills.
+Then it adds `AshlarPlugin`, with `Bands::Abrupt` under the WebGL2 profile, and `SlicePlugin { profile, headless }`,
+which is the world, the walker, the view, the sky, the doors and the debug line.
+That is a bare slice.
+
+Between `// play: begin` and `// play: end` the game goes on top.
+`PlayPlugin { hud: true }` is added in a window, and in a headless run only for `--play-tour`, so the slice's own stills draw what they always drew.
+`--play-tour DIR` adds `play::stills::plugin` and takes its captures from `play::stills::captures(DIR)` in place of the slice's.
+After the block, `capture::plugin` is added when there is anything to capture, and a headless run with nothing to capture logs an error and exits.
+
+The block is the whole of the deletion.
+Delete `src/play/`, `pub mod play;` in `lib.rs`, the block in `main.rs`, and `tests/play.rs` and `tests/hud.rs`, which drive the layer,
+and what is left builds and walks, with `E` on the nearest door.
+`the_play_layer_is_named_only_in_its_block` in `tests/play.rs` reads the sources and fails if anything outside the block names the layer, so the deletion stays true.
+
+### What the layer does
+
+The walker knows nothing of it.
+It talks to the walker through `WalkerGate` (freeze it, refuse a jump), `MouseLook` (whether the cursor is captured, and the mouse's speed) and `Walker::events`.
+Each frame, after the walker has stepped and the view has moved, four sets run in order: `PlaySet::Aim`, `Act`, `Tick` and `Show`.
+
+- `aim` casts a ray from the camera to 2.6 m against the collision world and resolves what it hits into a `Thing`.
+  It uses the collision proxies and not the render meshes, because pieces are merged per material slot and a mesh does not map to an element.
+  A shut door is a moving shape, so it hides what is behind it.
+- `E` does what the `Thing` says: open or close a door, unlock it with the key, open a container's panel, read a text.
+  The two leaves of a gate swing together, because they share a portal.
+- A left click strikes a breakable within 2 m.
+  A crate takes two strikes and the loose wall five, and the last one writes `AshlarBreak`.
+  The shards fly, bounce once and come to rest on what a ray down from their centre meets; they do not collide with each other.
+- Jumps spend fatigue, and `Z` held rests: the day runs an hour a second and fatigue fills.
+- `Tab` opens what you carry, and any panel frees the mouse and freezes the walker without pausing the world.
+
+### How a thing gets its name
+
+A cooked file carries a structure's asset path, instance ids, element ids and joint ids.
+That is all the layer reads.
+A structure is named by its asset's file stem, so `timber-cottage`, and a thing by `(instance, element)` or `(instance, joint)`.
+`TABLE` in `play/things.rs` names the slice's own, such as the cottage's hall chest and the keep gate, and gives each its use and its contents.
+Rules name the rest: any hinge or slider is a door, any `chest_body` is a chest, and any element the plugin reports as breakable can be struck.
+So a door or a chest from your own recipes works with no row, and a row is only for a name, a lock, a book or fixed contents.
+
+State is keyed by placement, `"<structure>@<x>,<z>/<instance>"`, where the position is the root's, rounded to the metre.
+One structure placed twice keeps two chests.
+If you place one asset twice within a metre, the key cannot tell the two apart; that is the case for an `AshlarPlacement` in the library, which does not exist yet.
+What a game would save lives in six resources: `Inventory`, `Containers`, `Locks`, `Broken`, `Fatigue` and `DayCycle`.
+Nothing saves them.
+
+The keep starts locked.
+The key is in the cottage's chamber chest, and a book on the cottage's landing shelf says so.
+
+### Why there is no sound
+
+`view::Footfall` and `play::Say` are written on every footfall and every use, for an audio module to hang a sound on.
+The template has none.
+Bevy's audio is available without a new dependency, but a footstep or a creak made from noise has to be tuned by ear, and a toy sound feels worse than silence.
+A browser also starts audio only after a gesture.
 
 ## Sky and weather
 
