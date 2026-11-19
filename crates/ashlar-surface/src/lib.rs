@@ -18,9 +18,9 @@ mod material;
 
 pub use material::{
     Alpha, AnisotropyProfile, AntiTiling, Bake, Binding, BoundSlots, ClearcoatProfile,
-    InteriorMapping, MaterialDefinition, MaterialLibrary, ParamValue, SheenProfile, SmartProfile,
-    StainedGlassProfile, StrandSettings, SubsurfaceProfile, Surface, TerrainSplat, WaterProfile,
-    WindowLights,
+    GlazingProfile, InteriorMapping, MaterialDefinition, MaterialLibrary, ParamValue, SheenProfile,
+    SmartProfile, StainedGlassProfile, StrandSettings, SubsurfaceProfile, Surface, TerrainSplat,
+    WaterProfile, WindowLights,
 };
 
 /// A validation error with a path suitable for an editor or command-line diagnostic.

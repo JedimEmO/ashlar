@@ -5550,3 +5550,362 @@ fn a_swinging_piece_turns_about_its_pivot_in_the_wind() {
     let _ = std::fs::remove_file(&building_path);
     let _ = std::fs::remove_file(&library_path);
 }
+
+// --------------------------------------------------------------------------
+// Glazing: a pane drawn blended over what is behind it
+// --------------------------------------------------------------------------
+
+/// `library:window-glass` as a plain surface: the default library's glazed
+/// definition with the smudge graph's mean colour and gloss as constants, so
+/// the case needs no bake.
+fn window_glass() -> MaterialDefinition {
+    let stdlib = ashlar_material::stdlib::materials();
+    let shipped = &stdlib.materials["library:window-glass"];
+    assert!(shipped.glazing.is_some(), "window glass ships glazed");
+    MaterialDefinition {
+        base_color: [0.97, 0.97, 0.97],
+        roughness: 0.08,
+        metallic: 0.0,
+        surface: Surface::Plain,
+        ..shipped.clone()
+    }
+}
+
+/// `library:glass` as a plain surface: the opaque facade convention, a dark
+/// half-metal mirror, by the graph's own constants.
+fn facade_glass() -> MaterialDefinition {
+    MaterialDefinition {
+        base_color: [0.04, 0.05, 0.05],
+        roughness: 0.12,
+        metallic: 0.5,
+        surface: Surface::Plain,
+        ..MaterialDefinition::default()
+    }
+}
+
+fn plain_colour(base_color: [f32; 3]) -> MaterialDefinition {
+    MaterialDefinition {
+        base_color,
+        roughness: 1.0,
+        metallic: 0.0,
+        surface: Surface::Plain,
+        ..MaterialDefinition::default()
+    }
+}
+
+/// Cook `building` and `materials` into the studio's asset root under `name`,
+/// and hand back the two keys an [`ashlar_bevy::baked::AshlarBuilding`] loads.
+fn cook_into_assets(
+    name: &str,
+    building: &Building,
+    materials: Vec<(&str, MaterialDefinition)>,
+) -> (String, String) {
+    let meshed = mesh_building(building, &ManifoldMesher::default()).unwrap();
+    let baked = ashlar::BakedBuilding::new(
+        meshed.building.clone(),
+        vec![ashlar::BakedLevel {
+            until: None,
+            parts: meshed.parts.clone(),
+            groups: Vec::new(),
+        }],
+        meshed.part_colliders.clone(),
+        meshed.part_portals.clone(),
+    );
+    let root = std::path::Path::new(assets());
+    let building_key = format!("buildings/{name}.ashlar");
+    let library_key = format!("materials/{name}.materials.ron");
+    for (key, bytes) in [
+        (
+            &building_key,
+            baked
+                .write_cooked(&ashlar_content::mikktspace_tangents)
+                .unwrap(),
+        ),
+        (
+            &library_key,
+            ron::to_string(&MaterialLibrary {
+                materials: materials
+                    .into_iter()
+                    .map(|(key, definition)| (key.to_owned(), definition))
+                    .collect(),
+            })
+            .unwrap()
+            .into_bytes(),
+        ),
+    ] {
+        let path = root.join(key);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+    (building_key, library_key)
+}
+
+/// Spawn the cooked building `keys` names in `studio` through the plugin, as a
+/// game does, draw it, and remove its files.
+fn draw_cooked(what: &str, studio: &mut Studio, keys: (String, String)) -> Frame {
+    let (building, library) = keys.clone();
+    studio
+        .app
+        .add_plugins(ashlar_bevy::baked::AshlarPlugin::default())
+        .add_systems(
+            Startup,
+            move |mut commands: Commands, server: Res<AssetServer>| {
+                commands.spawn(ashlar_bevy::baked::AshlarBuilding {
+                    building: server.load(building.clone()),
+                    materials: server.load(library.clone()),
+                });
+            },
+        );
+    let frame = studio.draw();
+    let errors = studio.pipeline_errors();
+    assert!(
+        errors.is_empty(),
+        "{what}: pipelines failed:\n{}",
+        errors.join("\n")
+    );
+    let root = std::path::Path::new(assets());
+    let _ = std::fs::remove_file(root.join(&keys.0));
+    let _ = std::fs::remove_file(root.join(&keys.1));
+    frame
+}
+
+/// A coloured box across the whole studio a metre behind the panes' plane,
+/// and a pane before its right half, turned to show the camera its back when
+/// `from_behind`: the left half is the box seen bare, the right half the same
+/// box seen through the pane.
+fn pane_before_a_box(from_behind: bool) -> Building {
+    let [width, height, _] = slab();
+    let (width, height) = (f64::from(width), f64::from(height));
+    let backdrop = Part::builder("test:backdrop")
+        .element(Element::new(
+            "box",
+            Geometry::cuboid([3.8, height, 0.4]),
+            "box",
+        ))
+        .build()
+        .unwrap();
+    // Centred on its own origin, so turning it keeps it where it stands.
+    let pane = Part::builder("test:pane")
+        .element(
+            Element::new(
+                "pane",
+                Geometry::cuboid([width, height, 0.01]).placed(Pose::at([
+                    -width / 2.0,
+                    -height / 2.0,
+                    -0.005,
+                ])),
+                "glass",
+            )
+            .standalone(),
+        )
+        .build()
+        .unwrap();
+    let turn = if from_behind {
+        ashlar::glam::DQuat::from_rotation_y(std::f64::consts::PI)
+    } else {
+        ashlar::glam::DQuat::IDENTITY
+    };
+    Building::builder("test:glazed-studio")
+        .part(backdrop)
+        .part(pane)
+        .material("box", "test:box")
+        .material("glass", "test:glass")
+        .instance(Instance::new("backdrop", "test:backdrop").placed(Pose::at([
+            f64::from(LEFT),
+            -height / 2.0,
+            -1.4,
+        ])))
+        .instance(
+            Instance::new("pane", "test:pane")
+                .placed(Pose::at([f64::from(RIGHT) + width / 2.0, 0.0, 0.0]).rotated(turn)),
+        )
+        .build()
+        .unwrap()
+}
+
+/// A glazed pane shows what is behind it, from either of its sides, and the
+/// opaque facade glass does not.
+///
+/// A red box a metre behind a pane of `library:window-glass`, and beside the
+/// pane the same box with nothing before it. Seen through the pane the box
+/// keeps most of its red: the pane's own colour covers an eighth of the view
+/// and its reflection adds a little. Then a green box, with the pane turned to
+/// show its back: a pane is a closed box drawn one face at a time, and its
+/// inner face is glass as its outer one is. Then the red box behind
+/// `library:glass`, the half-metal mirror the windows wore before, which hides
+/// it. Each on a camera that tonemaps in the mesh shader and on an HDR one:
+/// the blend is the same in both.
+#[test]
+#[ignore = "needs a GPU: `just draw`"]
+fn a_glazed_pane_shows_what_is_behind_it_from_both_sides() {
+    for (rig, camera) in [(Rig::plain(), "plain"), (Rig::hdr(), "HDR")] {
+        for (colour, from_behind, glass, glazed) in [
+            ([0.85, 0.05, 0.05], false, window_glass(), true),
+            ([0.05, 0.85, 0.05], true, window_glass(), true),
+            ([0.85, 0.05, 0.05], false, facade_glass(), false),
+        ] {
+            let lane = usize::from(colour[0] <= colour[1]);
+            let what = format!(
+                "{} before a {} box, {}, {camera} camera",
+                if glazed {
+                    "window glass"
+                } else {
+                    "facade glass"
+                },
+                if lane == 0 { "red" } else { "green" },
+                if from_behind {
+                    "from behind"
+                } else {
+                    "from the front"
+                },
+            );
+            let keys = cook_into_assets(
+                "glazed_studio",
+                &pane_before_a_box(from_behind),
+                vec![("test:box", plain_colour(colour)), ("test:glass", glass)],
+            );
+            let mut studio = Studio::open(rig);
+            let frame = draw_cooked(&what, &mut studio, keys);
+            let (min, max) = patch_of(LEFT);
+            let bare = frame.patch("the box, bare", min, max);
+            let (min, max) = patch_of(RIGHT);
+            let through = frame.patch("the box, through the pane", min, max);
+            let (min, max) = SKY;
+            let sky = frame.patch("sky", min, max);
+            println!("\n{what}:\n  {bare}\n  {through}\n  {sky}");
+            assert!(sky.clear > 0.99, "{what}: the framing moved: {sky}");
+            assert!(
+                bare.mean[lane] > MIN_LIT,
+                "{what}: the bare box is not lit: {bare}"
+            );
+            let kept = through.mean[lane] / bare.mean[lane];
+            if glazed {
+                assert!(
+                    kept >= 0.7,
+                    "{what}: the pane keeps {kept:.3} of the box behind it: {through} against {bare}"
+                );
+                assert!(
+                    kept <= 1.2,
+                    "{what}: the pane is brighter than the box behind it: {through} against {bare}"
+                );
+            } else {
+                assert!(
+                    kept < 0.1,
+                    "{what}: the opaque pane shows {kept:.3} of the box: {through} against {bare}"
+                );
+            }
+        }
+    }
+}
+
+/// A box room with a roof plate, a window in the plate and a glazed pane in
+/// the window, and a floor the camera looks at square on.
+///
+/// The camera faces the floor through the roof, which only the key light sees
+/// (it is moved onto [`UNSEEN`] once spawned), so the picture is the floor with
+/// the roof's shadow on it and the window's patch of sun.
+fn sunlit_room() -> Building {
+    let floor = Part::builder("test:floor")
+        .element(Element::new(
+            "floor",
+            Geometry::cuboid([3.8, 3.8, 0.2]),
+            "floor",
+        ))
+        .build()
+        .unwrap();
+    let roof = Part::builder("test:roof")
+        .element(Element::new(
+            "roof",
+            Geometry::cuboid([8.0, 8.0, 0.05])
+                .subtract(Geometry::cuboid([1.2, 1.2, 0.2]).placed(Pose::at([3.4, 3.4, -0.075]))),
+            "roof",
+        ))
+        .element(
+            Element::new(
+                "pane",
+                Geometry::cuboid([1.2, 1.2, 0.01]).placed(Pose::at([3.4, 3.4, 0.02])),
+                "glass",
+            )
+            .standalone(),
+        )
+        .build()
+        .unwrap();
+    Building::builder("test:sunlit-room")
+        .part(floor)
+        .part(roof)
+        .material("floor", "test:floor")
+        .material("roof", "test:roof")
+        .material("glass", "test:glass")
+        .instance(Instance::new("floor", "test:floor").placed(Pose::at([-1.9, -1.9, -0.2])))
+        .instance(Instance::new("roof", "test:roof").placed(Pose::at([-4.0, -4.0, 0.8])))
+        .build()
+        .unwrap()
+}
+
+/// Move the roof and its pane onto the layer only the key light sees, and let
+/// the key cast shadows there.
+#[allow(clippy::needless_pass_by_value, reason = "Bevy system parameters")]
+fn roof_out_of_view(
+    mut commands: Commands,
+    pieces: Query<
+        (Entity, &ashlar_bevy::baked::AshlarPiece),
+        Added<ashlar_bevy::baked::AshlarPiece>,
+    >,
+    mut lights: Query<(Entity, &mut DirectionalLight)>,
+) {
+    for (entity, piece) in &pieces {
+        if !piece.label.contains("floor") {
+            commands
+                .entity(entity)
+                .insert(bevy::camera::visibility::RenderLayers::layer(UNSEEN));
+        }
+    }
+    for (entity, mut light) in &mut lights {
+        if !light.shadow_maps_enabled {
+            light.shadow_maps_enabled = true;
+            commands
+                .entity(entity)
+                .insert(bevy::camera::visibility::RenderLayers::from_layers(&[
+                    0, UNSEEN,
+                ]));
+        }
+    }
+}
+
+/// A glazed pane lets the sun through onto the floor of the room behind it.
+///
+/// A pane is drawn blended, and Bevy draws a blended surface into the shadow
+/// map as if it were solid, so the plugin spawns a glazed piece without a
+/// shadow. The floor under the window takes the key whole, and the floor under
+/// the roof the ambient alone.
+#[test]
+#[ignore = "needs a GPU: `just draw`"]
+fn a_glazed_pane_lets_the_sun_onto_the_floor() {
+    let what = "a room lit through its glazed window";
+    let keys = cook_into_assets(
+        "sunlit_room",
+        &sunlit_room(),
+        vec![
+            ("test:floor", plain_colour([0.6, 0.6, 0.6])),
+            ("test:roof", plain_colour([0.5, 0.5, 0.5])),
+            ("test:glass", window_glass()),
+        ],
+    );
+    let mut studio = Studio::open(Rig::plain());
+    studio.app.add_systems(Update, roof_out_of_view);
+    let frame = draw_cooked(what, &mut studio, keys);
+    // The key comes from `(-3, 4, 6)`, so the window at the middle of a roof
+    // 0.8 m before the floor throws its patch `(0.4, -0.53)` off the middle.
+    let sun = frame.patch("floor in the window's sun", [0.15, -0.8], [0.65, -0.3]);
+    let shade = frame.patch("floor under the roof", [-1.6, 1.0], [-1.1, 1.5]);
+    println!("\n{what}:\n  {sun}\n  {shade}");
+    assert!(
+        shade.peak() > 0.0,
+        "{what}: the shaded floor is not drawn: {shade}"
+    );
+    assert!(
+        sun.mean[1] >= 5.0 * shade.mean[1],
+        "{what}: the floor under the window is {:.2} times the shaded floor: {sun} against {shade}",
+        sun.mean[1] / shade.mean[1].max(1e-6)
+    );
+}

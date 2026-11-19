@@ -799,6 +799,19 @@ fn web_surfaces(world: &mut World) {
             world.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(terrain.clone())));
         }
     }
+    // A glazed pane: premultiplied, its runtime branch and its fog
+    // correction in the pipelines every wall shares, on every web camera.
+    let glazed = ashlar::MaterialDefinition {
+        glazing: Some(ashlar::GlazingProfile::default()),
+        metallic: 0.0,
+        ..ashlar::MaterialDefinition::default()
+    };
+    let pane = world.resource_mut::<Assets<AntiTilingMaterial>>().add(
+        ashlar_bevy::anti_tiling::ashlar_surface_for(StandardMaterial::default(), &glazed),
+    );
+    for mesh in [&meshes[0], &meshes[2]] {
+        world.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(pane.clone())));
+    }
     let atlas = world.resource_mut::<Assets<Image>>().add(Image::default());
     let impostor = world
         .resource_mut::<Assets<ImpostorMaterial>>()
@@ -988,6 +1001,7 @@ fn every_ashlar_pipeline_compiles_to_webgl2_glsl() {
             "TONEMAP_IN_SHADER",
             "DEPTH_PREPASS",
             "DISTANCE_FOG",
+            "BLEND_PREMULTIPLIED_ALPHA",
         ] {
             if key
                 .defs
@@ -1034,6 +1048,7 @@ fn every_ashlar_pipeline_compiles_to_webgl2_glsl() {
         "ashlar/anti_tiling.wgsl fragment TONEMAP_IN_SHADER",
         "ashlar/anti_tiling.wgsl fragment DEPTH_PREPASS",
         "ashlar/anti_tiling.wgsl fragment ASHLAR_NO_LATTICE",
+        "ashlar/anti_tiling.wgsl fragment BLEND_PREMULTIPLIED_ALPHA",
         "ashlar/impostor.wgsl fragment",
         "ashlar/sky.wgsl fragment",
     ] {

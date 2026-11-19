@@ -430,3 +430,165 @@ fn a_piece_added_under_a_root_after_it_was_filed_is_culled_with_its_room() {
     assert!(!shown(&app, late));
     assert_eq!(rooms_shown(&app, &fixture), set(&["hall", "gallery"]));
 }
+
+/// A window in a wall of constant `z`, from `x0` to `x1`, sill to head.
+fn window_z(id: &str, z: f64, x0: f64, x1: f64) -> Portal {
+    let mut portal = door_z(id, z, x0, x1);
+    portal.corners = [
+        DVec3::new(x0, 0.9, z),
+        DVec3::new(x1, 0.9, z),
+        DVec3::new(x1, 2.2, z),
+        DVec3::new(x0, 2.2, z),
+    ];
+    portal
+}
+
+/// A window in a wall of constant `x`, from `z0` to `z1`, sill to head.
+fn window_x(id: &str, x: f64, z0: f64, z1: f64) -> Portal {
+    let mut portal = door_x(id, x, z0, z1);
+    portal.corners = [
+        DVec3::new(x, 0.9, z0),
+        DVec3::new(x, 0.9, z1),
+        DVec3::new(x, 2.2, z1),
+        DVec3::new(x, 2.2, z0),
+    ];
+    portal
+}
+
+/// An L room 8 by 8 m with the 4 by 4 m quarter at `+X`, `+Z` cut away: its
+/// box covers the notch, its outline does not.
+fn l_room(id: &str) -> Room {
+    Room::new(id, [8.0, 3.0, 8.0]).with_outline([
+        [0.0, 0.0],
+        [8.0, 0.0],
+        [8.0, 4.0],
+        [4.0, 4.0],
+        [4.0, 8.0],
+        [0.0, 8.0],
+    ])
+}
+
+/// The rooms one camera at `eye` looking at `target` sees, both in the
+/// building's frame, with a 60 degree, 16:9 perspective.
+fn seen_from(spaces: &AshlarSpaces, eye: Vec3, target: Vec3, shut: &[bool]) -> BTreeSet<String> {
+    let clip_from_local =
+        Mat4::perspective_infinite_reverse_rh(std::f32::consts::FRAC_PI_3, 16.0 / 9.0, 0.1)
+            * Mat4::look_at_rh(eye, target, Vec3::Y);
+    ashlar_bevy::portals::visible_rooms_with_shut(spaces, eye, &clip_from_local, shut)
+        .into_iter()
+        .collect()
+}
+
+#[test]
+fn a_camera_in_an_l_rooms_notch_is_outside_it() {
+    // The L, with a window from its notch, and a shed across the yard to
+    // `+X` with a window facing the notch.
+    let spaces = AshlarSpaces {
+        rooms: vec![
+            l_room("hall"),
+            Room::new("shed", [3.0, 3.0, 4.0]).placed(Pose::at([10.0, 0.0, 4.0])),
+        ],
+        portals: vec![
+            window_x("hall-yard", 4.0, 5.0, 7.0),
+            window_x("shed-yard", 10.0, 5.0, 7.0),
+        ],
+    };
+    let in_notch = Vec3::new(6.0, 1.6, 6.0);
+    // Toward the shed: the walk starts outdoors, and the shed's window shows
+    // the shed. A culler that took the notch for the hall started in the hall
+    // and never reached the yard.
+    assert_eq!(
+        seen_from(&spaces, in_notch, Vec3::new(12.0, 1.4, 6.0), &[]),
+        set(&["shed"])
+    );
+    // Back toward the hall's own window: the hall is seen through it.
+    assert_eq!(
+        seen_from(&spaces, in_notch, Vec3::new(0.0, 1.4, 6.0), &[]),
+        set(&["hall"])
+    );
+}
+
+#[test]
+fn a_window_portal_joins_its_own_room_and_not_its_neighbour() {
+    // A study in the L's notch, its box inside the L's box. Its window on the
+    // building's east face lies in both boxes and in the study's room alone.
+    let spaces = AshlarSpaces {
+        rooms: vec![
+            l_room("hall"),
+            Room::new("study", [3.8, 3.0, 3.8]).placed(Pose::at([4.2, 0.0, 4.2])),
+        ],
+        portals: vec![
+            window_x("study-east", 8.0, 5.5, 6.5),
+            window_z("hall-south", 0.0, 1.5, 2.5),
+        ],
+    };
+    // From the east, through the study's window: the study, and not the
+    // hall, which the window was joined to when the boxes stood for the rooms.
+    assert_eq!(
+        seen_from(
+            &spaces,
+            Vec3::new(14.0, 1.6, 6.0),
+            Vec3::new(6.0, 1.4, 6.0),
+            &[]
+        ),
+        set(&["study"])
+    );
+    // From inside the study, the yard and nothing of the hall's.
+    assert_eq!(
+        seen_from(
+            &spaces,
+            Vec3::new(6.0, 1.6, 6.0),
+            Vec3::new(14.0, 1.4, 6.0),
+            &[]
+        ),
+        set(&["study"])
+    );
+}
+
+#[test]
+fn rooms_seen_through_windows_stay_drawn() {
+    // A two-room plan: the L hall with a window onto the yard in its notch,
+    // and a parlour off its east end through a door, with a window south.
+    let spaces = AshlarSpaces {
+        rooms: vec![
+            Room::new("hall", [8.0, 3.0, 8.0]).with_outline([
+                [0.0, 0.0],
+                [8.0, 0.0],
+                [8.0, 3.0],
+                [3.0, 3.0],
+                [3.0, 8.0],
+                [0.0, 8.0],
+            ]),
+            Room::new("parlour", [3.8, 3.0, 3.0]).placed(Pose::at([8.2, 0.0, 0.0])),
+        ],
+        portals: vec![
+            window_z("hall-yard", 3.0, 5.0, 7.0),
+            door_x("hall-parlour", 8.1, 1.0, 2.0),
+            window_z("parlour-south", 0.0, 9.5, 10.5),
+        ],
+    };
+    // The door between is shut.
+    let shut = [false, true, false];
+    // From the yard through the hall's window. The hall's box centre lies on
+    // the yard's side of that window, so the window's sides must come from
+    // the outline, or the walk takes the yard for the hall's side and skips it.
+    assert_eq!(
+        seen_from(
+            &spaces,
+            Vec3::new(6.0, 1.6, 12.0),
+            Vec3::new(6.0, 1.4, 2.0),
+            &shut
+        ),
+        set(&["hall"])
+    );
+    // From the street through the parlour's window: the parlour alone.
+    assert_eq!(
+        seen_from(
+            &spaces,
+            Vec3::new(10.0, 1.6, -6.0),
+            Vec3::new(10.0, 1.4, 2.0),
+            &shut
+        ),
+        set(&["parlour"])
+    );
+}

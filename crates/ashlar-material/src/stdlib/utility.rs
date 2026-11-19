@@ -42,6 +42,43 @@ pub fn glass() -> MaterialGraph {
         .into_graph()
 }
 
+/// Clear window glass you see through, for a pane the renderer draws
+/// blended: a near-white base of 0.94 to 1.0 that the pane's tint multiplies,
+/// and perlin smudges that raise the roughness from 0.04 to 0.20 and grey the
+/// base a little where they lie. Not metal.
+///
+/// The graph is the pane's own surface and nothing of what is behind it. Its
+/// default definition carries a
+/// [`GlazingProfile`](ashlar_surface::GlazingProfile), which is what makes it
+/// see-through; [`glass`] is the opaque facade convention for a building with
+/// no rooms behind its windows.
+#[must_use]
+pub fn window_glass() -> MaterialGraph {
+    MaterialGraph::builder("library:window-glass")
+        .param(Param::float("smudge", 0.35).range(0.0, 1.0))
+        .node(
+            "smudge",
+            Noise::perlin().periods(8, 16).octaves(3).seed(907),
+        )
+        .node("dirt", m(MathOp::Mul, "smudge", p("smudge")))
+        .node(
+            "roughness",
+            m(MathOp::Add, 0.04, m(MathOp::Mul, "dirt", 0.16)),
+        )
+        .node(
+            "color",
+            Mix::new([1.0, 1.0, 1.0], [0.94, 0.94, 0.93], "dirt"),
+        )
+        .tile_metres([1.5; 2])
+        .output(
+            PbrOutput::new()
+                .base_color("color")
+                .roughness("roughness")
+                .metallic(0.0),
+        )
+        .into_graph()
+}
+
 /// Deep, matte recess behind vents, reveals and open joints.
 #[must_use]
 pub fn dark_recess() -> MaterialGraph {

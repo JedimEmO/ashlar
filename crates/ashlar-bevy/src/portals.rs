@@ -19,6 +19,12 @@
 //! looked through, but it does not make a room with no portal of its own
 //! cullable.
 //!
+//! A room with a plan [`outline`](ashlar::Room::outline) is its prism, not
+//! its box. A camera in the notch of an L room's box is outdoors, and a window
+//! there joins the room whose outline it pierces, not every room whose box
+//! reaches it. Behind clear glass a room the culler got wrong shows as a void,
+//! so this matters for every window, not only for doors.
+//!
 //! # What it writes
 //!
 //! The culler never writes [`Visibility`]. That component is the game's: a
@@ -109,6 +115,10 @@ const HALF_SPACE_SLACK: f32 = 0.25;
 /// A room centre closer than this to a portal's plane, metres, says nothing
 /// about which side of the portal the room is on.
 const SIDE_EPSILON: f32 = 1e-3;
+
+/// The step, metres, an outlined room is probed at either side of a portal
+/// to tell which side it lies on: a few to cross the thinnest wall.
+const SIDE_PROBE_STEP: f32 = 0.05;
 
 /// Opt-out marker disabling portal culling on either a [`Camera3d`] entity (for
 /// example top-down cutaway views) or a specific [`AshlarBuilding`] root entity.
@@ -218,7 +228,7 @@ pub fn project_portal_quad(
     viewport.intersect(raw)
 }
 
-/// A room's box in the building's frame.
+/// A room's box in the building's frame, and its plan outline when it has one.
 #[derive(Clone, Debug)]
 struct LocalRoom {
     inv_pose_rot: Quat,
@@ -227,6 +237,10 @@ struct LocalRoom {
     /// The bounds of its eight corners.
     min: Vec3,
     max: Vec3,
+    /// The room's plan in its own frame, `[x, z]`, or empty for a box room.
+    /// An L room's box covers its notch, and a camera in the notch, or a
+    /// window of the room in the notch, is not in the room.
+    outline: Vec<Vec2>,
 }
 
 impl LocalRoom {
@@ -234,6 +248,20 @@ impl LocalRoom {
         let pose_trans = room.pose.translation.as_vec3();
         let rot = room.pose.rotation.as_quat();
         let size = DVec3::from_array(room.size).as_vec3();
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a room's plan in metres, which f32 holds to well under a millimetre"
+        )]
+        let outline = room
+            .outline
+            .iter()
+            .map(|&[x, z]| Vec2::new(x as f32, z as f32))
+            .collect::<Vec<_>>();
+        let outline = if outline.len() >= 3 {
+            outline
+        } else {
+            Vec::new()
+        };
         let mut min = Vec3::splat(f32::INFINITY);
         let mut max = Vec3::splat(f32::NEG_INFINITY);
         for corner in 0..8 {
@@ -252,6 +280,7 @@ impl LocalRoom {
             size,
             min,
             max,
+            outline,
         }
     }
 
@@ -259,15 +288,72 @@ impl LocalRoom {
         (self.min + self.max) * 0.5
     }
 
+    /// Whether `p_building` is in the room grown by `margin`: in its box, or,
+    /// for a room with an outline, in its prism: within the box's height and
+    /// inside the outline or within `margin` of it.
     fn contains(&self, p_building: Vec3, margin: f32) -> bool {
         let local = self.inv_pose_rot * (p_building - self.pose_trans);
-        local.x >= -margin
+        let in_box = local.x >= -margin
             && local.y >= -margin
             && local.z >= -margin
             && local.x <= self.size.x + margin
             && local.y <= self.size.y + margin
-            && local.z <= self.size.z + margin
+            && local.z <= self.size.z + margin;
+        if !in_box || self.outline.is_empty() {
+            return in_box;
+        }
+        let plan = Vec2::new(local.x, local.z);
+        inside_ring(&self.outline, plan) || distance_to_ring(&self.outline, plan) <= margin
     }
+
+    /// Which side of a portal's plane, through `centre` with normal `n`, the
+    /// room lies on: `n` or `-n`, or `None` where that cannot be told.
+    ///
+    /// A box room's centre says. An outlined room's box centre can lie in its
+    /// notch, across the very window it is asked about, so the room is
+    /// probed instead, a step at a time either side of the portal, and the
+    /// first side found inside it, and not the other, is its side.
+    fn side_of(&self, centre: Vec3, n: Vec3) -> Option<Vec3> {
+        if !self.outline.is_empty() {
+            let mut step = SIDE_PROBE_STEP;
+            while step <= PORTAL_WALL_REACH + 1e-4 {
+                let ahead = self.contains(centre + n * step, 0.0);
+                let behind = self.contains(centre - n * step, 0.0);
+                if ahead != behind {
+                    return Some(if ahead { n } else { -n });
+                }
+                step += SIDE_PROBE_STEP;
+            }
+        }
+        let distance = n.dot(self.centre() - centre);
+        (distance.abs() > SIDE_EPSILON).then(|| n * distance.signum())
+    }
+}
+
+/// Whether `p` lies inside the closed `ring`, by the even-odd rule.
+fn inside_ring(ring: &[Vec2], p: Vec2) -> bool {
+    let mut inside = false;
+    let mut j = ring.len() - 1;
+    for i in 0..ring.len() {
+        let (a, b) = (ring[i], ring[j]);
+        if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+/// How far `p` lies from the nearest edge of the closed `ring`.
+fn distance_to_ring(ring: &[Vec2], p: Vec2) -> f32 {
+    let mut nearest = f32::INFINITY;
+    for (i, &a) in ring.iter().enumerate() {
+        let b = ring[(i + 1) % ring.len()];
+        let edge = b - a;
+        let t = ((p - a).dot(edge) / edge.length_squared().max(1e-12)).clamp(0.0, 1.0);
+        nearest = nearest.min(p.distance(a + edge * t));
+    }
+    nearest
 }
 
 /// The exterior, as a zone of a [`PortalGraph`]; room `i` of the spaces is
@@ -386,12 +472,8 @@ impl PortalGraph {
             }
         }
         let beside: Vec<usize> = beside.into_iter().collect();
-        // The side of the portal's plane a room's centre lies on.
-        let side = |room: usize| {
-            let n = normal?;
-            let distance = n.dot(self.rooms[room].centre() - centre);
-            (distance.abs() > SIDE_EPSILON).then(|| n * distance.signum())
-        };
+        // The side of the portal's plane a room lies on.
+        let side = |room: usize| self.rooms[room].side_of(centre, normal?);
         let sides: Vec<Option<Vec3>> = beside.iter().map(|&room| side(room)).collect();
         for (i, &a) in beside.iter().enumerate() {
             for (j, &b) in beside.iter().enumerate().skip(i + 1) {

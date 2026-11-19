@@ -98,7 +98,7 @@ fn at(plane: &[f32], x: u32, y: u32) -> f32 {
 /// builder that came to answer another's key would shrink the library by one
 /// and every generic test here would keep passing over what was left. The
 /// count is the one claim that catches it.
-const SHIPPED: usize = 80;
+const SHIPPED: usize = 81;
 
 #[test]
 fn every_stdlib_graph_builds_alone_tiles_and_says_nothing_suspicious() {
@@ -990,4 +990,52 @@ fn assert_reference_warnings(key: &str, warnings: &[ashlar_material::GraphWarnin
     } else {
         assert!(warnings.is_empty(), "{key}: {warnings:?}");
     }
+}
+
+/// The see-through pane: a glazed definition, a dielectric, and a graph that
+/// bakes to the near-white smudged surface its tint multiplies.
+#[test]
+fn window_glass_is_a_glazed_dielectric() {
+    let definitions = stdlib::materials();
+    let glass = definitions
+        .materials
+        .get("library:window-glass")
+        .expect("the standard library defines window glass");
+    let glazing = glass.glazing.expect("window glass is glazed");
+    assert!(
+        glazing.opacity < 0.2,
+        "a pane hides {} of the room",
+        glazing.opacity
+    );
+    assert_eq!(glass.metallic, 0.0, "a pane is no metal");
+    assert!(
+        glass.base_color.iter().all(|c| *c <= 0.5),
+        "a near-white pane of {:?} reads as frosted glass in the sun",
+        glass.base_color
+    );
+    assert!(glass.uses_surface_extension());
+    glass.check("library:window-glass").unwrap();
+
+    let graph = stdlib::graphs()
+        .get("library:window-glass")
+        .expect("and ships its graph")
+        .clone();
+    let planes = planes(&graph, &BTreeMap::new());
+    assert!(planes.metallic.iter().all(|metal| *metal == 0.0));
+    for rgb in &planes.base_color {
+        assert!(
+            rgb.iter().all(|c| (0.93..=1.0).contains(c)),
+            "window glass bakes a base colour of {rgb:?}, not near white"
+        );
+    }
+    let (least, most) = planes
+        .roughness
+        .iter()
+        .fold((f32::INFINITY, 0.0_f32), |(lo, hi), r| {
+            (lo.min(*r), hi.max(*r))
+        });
+    assert!(
+        (0.039..=0.201).contains(&least) && (0.039..=0.201).contains(&most) && most > least,
+        "window glass bakes a roughness of {least} to {most}, not smudged within 0.04 to 0.20"
+    );
 }

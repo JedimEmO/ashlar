@@ -111,6 +111,40 @@
 //! drawn black, as specks wherever the frame behind it holds a zero. The
 //! plugin says so once in the log when it sees a pane and such a camera.
 //!
+//! # Glazing
+//!
+//! A window pane in a building with rooms should show the room. Stained
+//! glass cannot be that pane: it reads a copy of the frame, which costs a
+//! full-frame copy whenever a window is in view, and it needs `Hdr`, which a
+//! WebGL2 camera does not have. So a definition's
+//! [`glazing`](ashlar::MaterialDefinition::glazing) is drawn the cheap way:
+//! blended, with premultiplied alpha, over whatever was drawn behind it.
+//!
+//! The pane's own lit colour covers
+//! [`opacity`](ashlar::GlazingProfile::opacity) of the view, a little more
+//! where a smudge darkens its map. Its reflection is Bevy's specular lobe and
+//! environment light, which the premultiplied colour does not scale, so the
+//! sky's reflection stays whole however clear the pane is. It is a one-sided
+//! dielectric with Bevy's reflectance set from the profile's F0, and the
+//! plugin spawns it without a shadow, so the sun reaches the floor behind it.
+//! Bevy draws nothing blended in its prepasses.
+//!
+//! Past [`glow_from`](ashlar::GlazingProfile::glow_from) the pane adds its
+//! [`glow`](ashlar::GlazingProfile::glow), faded in over 20 m: what a lit
+//! room gives off seen from far away. The interior-mapped pane a building
+//! swaps in at its next level gives off about as much, so the handover
+//! changes the picture and not the brightness. Fog is mixed into a blended
+//! pane's colour by its own share of the pixel only, since what shows through
+//! it was fogged when it was drawn.
+//!
+//! Panes are sorted back to front by their piece's origin, and the panes of
+//! one wall share it. Seen through each other in the wrong order, two layers
+//! of opacity `a` and `b` are off by about `a b`: under two percent at the
+//! opacities the library ships. Nothing here refracts or blurs, and coloured
+//! shadows through glass are not drawn.
+//!
+//! # Lobes Bevy does not have
+//!
 //! Two things Bevy does not have are drawn by the shader after Bevy's
 //! lighting, and each is one approximation that returns no more light than it
 //! takes.
@@ -370,6 +404,14 @@ pub struct AntiTilingUniform {
     /// [`fins`](ashlar::WindowLights::fins) measures and its
     /// [`blade`](ashlar::WindowLights::blade), in metres.
     pub window_glazing: [Vec4; 4],
+    /// A see-through pane ([`GlazingProfile`](ashlar::GlazingProfile)): the
+    /// tint it passes in `xyz` and the share of the view its own colour
+    /// covers in `w`. Zero in `w` is no glazing, and the shader takes the
+    /// branch only above it.
+    pub glazing: Vec4,
+    /// The pane's glow from afar: linear radiance in `xyz`, and in `w` the
+    /// metres from the camera where it starts to fade in, over 20 m.
+    pub glazing_glow: Vec4,
 }
 
 impl Default for AntiTilingUniform {
@@ -402,6 +444,8 @@ impl Default for AntiTilingUniform {
             window_grid: Vec4::ZERO,
             window_cuts: Vec4::ZERO,
             window_glazing: [Vec4::ZERO; 4],
+            glazing: Vec4::ZERO,
+            glazing_glow: Vec4::ZERO,
         }
     }
 }
@@ -1048,6 +1092,9 @@ pub fn ashlar_surface_with_height(
         built.extension.uniform.lobe_glass.x = 1.0;
         built.extension.uniform.lobe_glass.y = stained_glass.thickness;
     }
+    if let Some(glazing) = &definition.glazing {
+        apply_glazing(&mut built, glazing);
+    }
     let has_relief = built.extension.normal.is_some()
         || built.extension.height.is_some()
         || definition.terrain_splat.is_some()
@@ -1067,10 +1114,39 @@ pub fn ashlar_surface_with_height(
         && definition.stained_glass.is_none()
         && definition.sheen.is_none()
         && definition.interior_mapping.is_none()
+        && definition.glazing.is_none()
         && !definition.double_sided
         && matches!(definition.alpha, ashlar::Alpha::Opaque);
     built.extension.uniform.surface_polish.z = if allow_puddles { 1.0 } else { 0.0 };
     built
+}
+
+/// Bevy's [`StandardMaterial::reflectance`] for a reflectance at normal
+/// incidence: Bevy takes `F0 = 0.16 reflectance²`, so this is `sqrt(F0 / 0.16)`,
+/// and glass's 0.04 is Bevy's 0.5.
+fn bevy_reflectance(f0: f32) -> f32 {
+    (f0.max(0.0) / 0.16).sqrt()
+}
+
+/// Make `built` a see-through pane: blended with premultiplied alpha, so its
+/// own lit colour covers [`GlazingProfile::opacity`](ashlar::GlazingProfile)
+/// of what is behind it and its reflection is added on top at full strength.
+///
+/// A pane is a closed box, each face drawn from its own side, so it stays one
+/// sided. It is a dielectric whatever its maps say. Bevy draws nothing blended
+/// in its depth or normal prepass, so what is behind the pane is what screen
+/// space occlusion and water read there; the piece's shadow is
+/// [`baked`](crate::baked)'s to leave out.
+fn apply_glazing(built: &mut AntiTilingMaterial, glazing: &ashlar::GlazingProfile) {
+    built.base.alpha_mode = AlphaMode::Premultiplied;
+    built.base.double_sided = false;
+    built.base.cull_mode = StandardMaterial::default().cull_mode;
+    built.base.metallic = 0.0;
+    built.base.reflectance = bevy_reflectance(glazing.reflectance);
+    let [r, g, b] = glazing.tint;
+    built.extension.uniform.glazing = Vec4::new(r, g, b, glazing.opacity);
+    let [r, g, b] = glazing.glow;
+    built.extension.uniform.glazing_glow = Vec4::new(r, g, b, glazing.glow_from);
 }
 
 /// `material` drawn with `settings`: its base colour, normal and ORM maps

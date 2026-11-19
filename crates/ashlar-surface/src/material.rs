@@ -1530,6 +1530,89 @@ impl StainedGlassProfile {
     }
 }
 
+/// A window pane you can see through, drawn blended over what is behind it
+/// (`AshlarSurfaceMaterial`, premultiplied alpha): its own lit colour covers
+/// `opacity` of the view, its reflection is added on top whatever the
+/// opacity, and it casts no shadow. The one surface ashlar draws blended (ADR
+/// 0012); a cut-out still uses [`Alpha::Mask`].
+///
+/// It needs no `Hdr` and copies nothing of the frame, which is what sets it
+/// apart from [`StainedGlassProfile`]: there is no refraction, and a pane seen
+/// through another pane may come out in the wrong order by a percent or two.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GlazingProfile {
+    /// Linear RGB the pane passes, each in `0..=1`; multiplies the base colour
+    /// map.
+    pub tint: [f32; 3],
+    /// Share of the view behind that the pane's own lit colour covers, above
+    /// 0 and at most 0.6. The shader takes a zero opacity as no glazing, so a
+    /// pane of 0 would draw opaque; the least clear pane is a small positive
+    /// value.
+    pub opacity: f32,
+    /// Fresnel reflectance at normal incidence (F0), in `0..=0.2`; 0.04 is
+    /// glass.
+    pub reflectance: f32,
+    /// Linear radiance added to the pane past `glow_from`, faded in over 20 m;
+    /// what a lit room behind it gives off seen from that far. Finite, `>= 0`.
+    pub glow: [f32; 3],
+    /// Metres from the camera where the glow starts, in `0..=1000`.
+    pub glow_from: f32,
+}
+
+impl Default for GlazingProfile {
+    fn default() -> Self {
+        Self {
+            tint: [0.88, 0.93, 0.91],
+            opacity: 0.12,
+            reflectance: 0.04,
+            glow: [0.0; 3],
+            glow_from: 40.0,
+        }
+    }
+}
+
+impl GlazingProfile {
+    /// Check the ranges the fields give, each at its own path: `{path}.tint`,
+    /// `{path}.opacity`, `{path}.reflectance`, `{path}.glow` and
+    /// `{path}.glow_from`.
+    ///
+    /// # Errors
+    ///
+    /// The first field outside its range.
+    pub fn check(&self, path: &str) -> Result<(), ValidationError> {
+        require(
+            self.tint
+                .iter()
+                .all(|v| v.is_finite() && (0.0..=1.0).contains(v)),
+            &format!("{path}.tint"),
+            "glazing tint must be finite in 0..=1",
+        )?;
+        require(
+            self.opacity.is_finite() && self.opacity > 0.0 && self.opacity <= 0.6,
+            &format!("{path}.opacity"),
+            "glazing opacity must be finite, above 0 and at most 0.6; the shader reads 0 as \
+             no glazing and draws the pane opaque, and a pane that hides more of the room \
+             behind it than 0.6 is a wall",
+        )?;
+        require(
+            self.reflectance.is_finite() && (0.0..=0.2).contains(&self.reflectance),
+            &format!("{path}.reflectance"),
+            "glazing reflectance is F0 and must be finite in 0..=0.2; glass is 0.04",
+        )?;
+        require(
+            self.glow.iter().all(|v| v.is_finite() && *v >= 0.0),
+            &format!("{path}.glow"),
+            "glazing glow must be finite and nonnegative",
+        )?;
+        require(
+            self.glow_from.is_finite() && (0.0..=1000.0).contains(&self.glow_from),
+            &format!("{path}.glow_from"),
+            "glazing glow_from must be finite in 0..=1000 metres",
+        )
+    }
+}
+
 /// Whether a float is the default zero by its bits, so that a definition
 /// written before a field existed serialises without it and `-0.0`, which is
 /// a value somebody wrote, still round-trips as itself.
@@ -1676,6 +1759,10 @@ pub struct MaterialDefinition {
     /// [`StainedGlassProfile`]. Skipped when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stained_glass: Option<StainedGlassProfile>,
+    /// Optional see-through window pane, drawn blended; see
+    /// [`GlazingProfile`]. Skipped when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glazing: Option<GlazingProfile>,
 }
 
 impl Default for MaterialDefinition {
@@ -1706,6 +1793,7 @@ impl Default for MaterialDefinition {
             anisotropy: None,
             sheen: None,
             stained_glass: None,
+            glazing: None,
         }
     }
 }
@@ -1789,6 +1877,11 @@ impl MaterialDefinition {
     }
 
     fn check_profiles(&self, path: &str) -> Result<(), ValidationError> {
+        // First, so a pane that also asks for a profile it cannot be drawn
+        // with is told so, whatever else is wrong with that profile.
+        if let Some(glazing) = &self.glazing {
+            self.check_glazing(glazing, &format!("{path}.glazing"))?;
+        }
         if let Some(anti_tiling) = &self.anti_tiling {
             anti_tiling.check(&format!("{path}.anti_tiling"))?;
         }
@@ -1832,15 +1925,45 @@ impl MaterialDefinition {
         Ok(())
     }
 
+    /// A blended pane is drawn by one branch of the surface shader, which
+    /// can be none of the others: each of these either needs the depth the
+    /// pane does not write, or paints over the colour the pane lets through.
+    fn check_glazing(&self, glazing: &GlazingProfile, path: &str) -> Result<(), ValidationError> {
+        glazing.check(path)?;
+        let clash = [
+            (self.stained_glass.is_some(), "stained_glass"),
+            (self.water.is_some(), "water"),
+            (self.interior_mapping.is_some(), "interior_mapping"),
+            (self.window_lights.is_some(), "window_lights"),
+            (self.terrain_splat.is_some(), "terrain_splat"),
+            (self.strands.is_some(), "strands"),
+            (self.diffuse_transmission > 0.0, "diffuse_transmission"),
+            (matches!(self.alpha, Alpha::Mask { .. }), "a mask alpha"),
+        ]
+        .into_iter()
+        .find_map(|(set, name)| set.then_some(name));
+        match clash {
+            Some(name) => Err(ValidationError {
+                path: path.to_owned(),
+                reason: format!(
+                    "a glazed pane is drawn blended and cannot also have {name}; a definition \
+                     is one or the other"
+                ),
+            }),
+            None => Ok(()),
+        }
+    }
+
     /// Whether this definition asks for Ashlar's extended surface shader
     /// ([`AntiTiling`], [`SmartProfile`], [`InteriorMapping`], [`WindowLights`],
     /// [`WaterProfile`], [`TerrainSplat`], [`SubsurfaceProfile`],
     /// [`ClearcoatProfile`], [`AnisotropyProfile`], [`SheenProfile`],
-    /// [`StainedGlassProfile`], [`Self::horizon_occlusion`] or
-    /// [`Self::parallax_depth`]).
+    /// [`StainedGlassProfile`], [`GlazingProfile`], [`Self::horizon_occlusion`]
+    /// or [`Self::parallax_depth`]).
     #[must_use]
     pub fn uses_surface_extension(&self) -> bool {
-        self.anti_tiling.is_some()
+        self.glazing.is_some()
+            || self.anti_tiling.is_some()
             || self.smart.is_some()
             || self.interior_mapping.is_some()
             || self.window_lights.is_some()

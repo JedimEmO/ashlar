@@ -1690,7 +1690,8 @@ fn every_stage_of_a_compute_bake_emits_a_module_naga_takes() {
     // per buffered plane. A drop here is coverage quietly going away, and a
     // rise is a graph that grew a plane; either way, read the diff and move
     // the number deliberately.
-    assert_eq!(stages, 207, "the shipped library's stages");
+    // 208 with `library:window-glass`, one outputs stage and no buffered plane.
+    assert_eq!(stages, 208, "the shipped library's stages");
 }
 
 #[test]

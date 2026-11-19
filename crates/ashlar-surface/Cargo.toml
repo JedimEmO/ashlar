@@ -16,5 +16,10 @@ categories = ["game-development", "graphics"]
 serde.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+# Reads and writes a definition the way a library file holds it, so a field
+# added later is held to leaving the files written before it as they were.
+ron.workspace = true
+
 [lints]
 workspace = true

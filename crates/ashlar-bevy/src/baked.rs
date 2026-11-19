@@ -1624,8 +1624,13 @@ fn resolve(
             let label = piece_label(&piece.origin, piece.binding);
             crate::files_only(&definition, piece.binding, &label)?;
             crate::files_only_splat(library, &definition, piece.binding, &label)?;
-            let casts =
-                cast_shadows && definition.water.is_none() && definition.stained_glass.is_none();
+            // A pane the view sees through lets the sun through too: water,
+            // stained glass and glazing cast nothing, and the bars and frame
+            // round a pane cast their own shadow on the floor.
+            let casts = cast_shadows
+                && definition.water.is_none()
+                && definition.stained_glass.is_none()
+                && definition.glazing.is_none();
             let placement = match piece.origin {
                 ashlar::PieceOrigin::Element { instance, .. } => Some(instance),
                 _ => None,

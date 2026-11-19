@@ -83,6 +83,10 @@
 #import bevy_pbr::prepass_utils
 #import bevy_pbr::view_transformations::depth_ndc_to_view_z
 #endif
+#ifdef DISTANCE_FOG
+#import bevy_pbr::mesh_view_bindings::fog
+#import bevy_pbr::pbr_functions::apply_fog
+#endif
 #endif
 #ifdef VISIBILITY_RANGE_DITHER
 #import bevy_pbr::pbr_functions::visibility_range_dither
@@ -162,7 +166,18 @@ struct AshlarAntiTiling {
     // from the opening beside it, and how far a blade down a window's middle
     // stands out, in metres (`WindowLights::depth`, `fins`, `blade`).
     window_glazing: array<vec4<f32>, 4>,
+    // A see-through pane (`GlazingProfile`): xyz the tint it passes, w the
+    // share of the view its own colour covers. Zero in w: no glazing.
+    glazing: vec4<f32>,
+    // The pane's glow from afar: xyz linear radiance, w the metres from the
+    // camera where it starts to fade in, over 20 m.
+    glazing_glow: vec4<f32>,
 };
+
+// Metres over which a pane's far glow fades in, from `glazing_glow.w`.
+const ASHLAR_GLAZING_GLOW_FADE: f32 = 20.0;
+// The most of the view a smudged pane may cover, whatever its opacity.
+const ASHLAR_GLAZING_MAX_COVER: f32 = 0.85;
 
 // `flags.x`, bit 0: the surface is a thin leaf, one that passes diffuse light
 // through, and is shaded matte.
@@ -1699,6 +1714,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     var splat_puddle_perm = 1.0;
     var splat_turf_weight = 0.0;
     var splat_weights = vec4<f32>(1.0, 0.0, 0.0, 0.0);
+    // The albedo map's own texel, before the base colour, the weathering and
+    // the weather touch it: a pane's smudges are read from it alone.
+    var map_albedo = vec3<f32>(1.0);
 #ifdef ASHLAR_COMPACT_VERTEX
 #ifdef ASHLAR_SPLAT_WEIGHTS
 #ifdef VERTEX_UVS_B
@@ -2033,6 +2051,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         // light is multiplied by. It stays out of the albedo, which direct
         // light reads too.
         pbr_input.material.base_color *= read.base_color;
+        map_albedo = read.base_color.rgb;
         pbr_input.diffuse_occlusion *= read.orm.x * pom_cavity;
         pbr_input.material.perceptual_roughness *= read.orm.y;
         pbr_input.material.metallic *= read.orm.z;
@@ -2569,12 +2588,31 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     }
 #endif
 
+    // Glazing: a pane drawn blended over what is behind it, with
+    // premultiplied alpha. Its own colour covers `glazing.w` of the view, more
+    // where a smudge darkens the albedo map. The smudge is read from the map's
+    // texel alone, so a darker base colour, grime or rain does not cloud the
+    // whole pane. The colour is premultiplied here, so Bevy's
+    // diffuse light scales with the cover. The specular lobe and the
+    // environment's reflection are not scaled by the base colour, so the
+    // reflection is added on top at full strength whatever the cover. A
+    // runtime branch on the uniform, not a shader def: every glazed pane
+    // shares the wall's pipelines.
+    let glazing = ashlar_anti_tiling.glazing;
+    let is_glazing = glazing.w > 0.0 && !is_water;
+    var surface_alpha = pbr_input.material.base_color.a;
+    if is_glazing {
+        let smudge = 1.0 - clamp(dot(map_albedo, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+        surface_alpha = clamp(glazing.w * (1.0 + 0.6 * smudge), 0.0, ASHLAR_GLAZING_MAX_COVER);
+        smart_color = smart_color * clamp(glazing.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * surface_alpha;
+        smart_metal = 0.0;
+    }
     pbr_input.material.base_color = vec4<f32>(
         max(smart_color, vec3<f32>(0.0)),
-        pbr_input.material.base_color.a,
+        surface_alpha,
     );
     pbr_input.material.metallic = clamp(smart_metal, 0.0, 1.0);
-    let min_rough = select(0.089, 0.045, is_water || is_stained_glass || puddle_flat > 0.25);
+    let min_rough = select(0.089, 0.045, is_water || is_stained_glass || is_glazing || puddle_flat > 0.25);
     var final_rough = clamp(
         mix(smart_rough, 0.11, tag_info.wetness * 0.78 * dielectric * select(1.0, 0.0, is_water)),
         min_rough,
@@ -2857,6 +2895,53 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         let spec_excess = max(out.color.rgb - smart_color * 1.4, vec3<f32>(0.0));
         let glint = dot(spec_excess, vec3<f32>(0.2126, 0.7152, 0.0722));
         out.color.a = clamp(max(out.color.a, glint * 0.65 * water_shore_feather), 0.0, 1.0);
+    }
+    if is_glazing {
+        // A lit room behind a pane seen from afar: radiance that fades in
+        // past `glazing_glow.w`, added whole and not scaled by the cover as
+        // Bevy scales a material's emissive by its alpha. It is what the far
+        // pane's virtual room gives off, so the handover changes the picture
+        // and not the brightness.
+        let glow_t = smoothstep(
+            ashlar_anti_tiling.glazing_glow.w,
+            ashlar_anti_tiling.glazing_glow.w + ASHLAR_GLAZING_GLOW_FADE,
+            cam_dist,
+        );
+        out.color = vec4<f32>(
+            out.color.rgb + max(ashlar_anti_tiling.glazing_glow.rgb, vec3<f32>(0.0)) * glow_t,
+            out.color.a,
+        );
+#ifdef DISTANCE_FOG
+        // Bevy's fog mixes the colour toward the fog's at full strength, and
+        // a premultiplied pane's colour is only its own share of the pixel:
+        // the fog of the clear part is the fog of what is behind it, drawn
+        // already. Fog is affine in the colour, so fogging black gives what
+        // it adds, and the clear part's share of that is taken back. Done
+        // here, before Bevy's processing tonemaps on a camera without `Hdr`,
+        // with the material's fog turned off for that call.
+        let fog_bit = pbr_types::STANDARD_MATERIAL_FLAGS_FOG_ENABLED_BIT;
+        if (pbr_input.material.flags & fog_bit) != 0u {
+            let fogged = apply_fog(
+                fog,
+                vec4<f32>(out.color.rgb, 1.0),
+                pbr_input.world_position.xyz,
+                view.world_position.xyz,
+                pbr_input.frag_coord.xy,
+            );
+            let fog_only = apply_fog(
+                fog,
+                vec4<f32>(0.0, 0.0, 0.0, 1.0),
+                pbr_input.world_position.xyz,
+                view.world_position.xyz,
+                pbr_input.frag_coord.xy,
+            );
+            out.color = vec4<f32>(
+                max(fogged.rgb - fog_only.rgb * (1.0 - out.color.a), vec3<f32>(0.0)),
+                out.color.a,
+            );
+            pbr_input.material.flags = pbr_input.material.flags & ~fog_bit;
+        }
+#endif
     }
     out.color = main_pass_post_lighting_processing(pbr_input, out.color);
     return out;

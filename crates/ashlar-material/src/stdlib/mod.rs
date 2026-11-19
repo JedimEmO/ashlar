@@ -134,7 +134,7 @@ pub use surfaces::{
     stone_cladding,
 };
 pub use timber::{beam_oak, board_lattice, painted_boards, timber, wood_floor};
-pub use utility::{dark_recess, emissive_strip, glass, signage_ink};
+pub use utility::{dark_recess, emissive_strip, glass, signage_ink, window_glass};
 pub use weathering::{dirt_dust, edge_wear, moisture, peeling_paint, rust, streaks};
 
 use crate::{
@@ -208,6 +208,7 @@ pub fn graphs() -> MaterialGraphLibrary {
         asphalt(),
         rubble(),
         glass(),
+        window_glass(),
         dark_recess(),
         emissive_strip(),
         signage_ink(),
@@ -269,6 +270,10 @@ fn emissive(key: &str) -> [f32; 3] {
 /// bounded 512-square runtime bake. Merge [`graphs`] into the graph library
 /// supplied to the renderer alongside these definitions.
 #[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one definition after another, in the order the library lists them"
+)]
 pub fn materials() -> ashlar_surface::MaterialLibrary {
     use ashlar_surface::{Bake, MaterialDefinition, MaterialLibrary, Surface};
     let graphs = graphs();
@@ -284,7 +289,14 @@ pub fn materials() -> ashlar_surface::MaterialLibrary {
                         tile_metres: graph.tile_metres.unwrap_or([2.0; 2]),
                         emissive: emissive(key),
                         roughness: 1.0,
-                        metallic: 1.0,
+                        // A glazed pane is a dielectric whatever its map
+                        // says; the renderer draws its metal as zero anyway.
+                        metallic: if key == "library:window-glass" {
+                            0.0
+                        } else {
+                            1.0
+                        },
+                        base_color: base_colour(key),
                         strands: match key.as_str() {
                             "library:grass" => Some(
                                 ashlar_surface::StrandSettings::new([
@@ -350,6 +362,19 @@ pub fn materials() -> ashlar_surface::MaterialLibrary {
                             }),
                             _ => None,
                         },
+                        // The see-through pane of a building with rooms: a
+                        // dielectric drawn blended, glowing a lamp-lit room's
+                        // warmth from 40 m so a far pane takes over without a
+                        // jump in brightness.
+                        glazing: (key == "library:window-glass").then_some(
+                            ashlar_surface::GlazingProfile {
+                                tint: [0.88, 0.93, 0.91],
+                                opacity: 0.12,
+                                reflectance: 0.04,
+                                glow: [1.2, 0.8, 0.42],
+                                glow_from: 40.0,
+                            },
+                        ),
                         // Four windows across and four up a repeat, which
                         // is how the graph lays them out.
                         window_lights: (key == "library:far-facade").then(|| {
@@ -363,6 +388,22 @@ pub fn materials() -> ashlar_surface::MaterialLibrary {
                 )
             })
             .collect(),
+    }
+}
+
+/// The base colour of `library:window-glass`, which multiplies the near-white
+/// smudges its graph bakes. Its own colour covers an eighth of the view behind
+/// the pane, so a dark glass reads clear from the street.
+pub const WINDOW_GLASS_COLOUR: [f32; 3] = [0.3, 0.3, 0.3];
+
+/// The base colour of the default definition of `key`: white, which leaves the baked map as
+/// it is, but for the window glass. The pane's own colour covers an eighth of the view behind
+/// it; near white and lit by the sun, that reads as frosted glass from the street.
+fn base_colour(key: &str) -> [f32; 3] {
+    if key == "library:window-glass" {
+        WINDOW_GLASS_COLOUR
+    } else {
+        [1.0; 3]
     }
 }
 
