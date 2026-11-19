@@ -235,6 +235,27 @@ impl AshlarAtmosphere {
         let rain_boost = wetness.map_or(0.0, |w| w.rain_intensity * 0.0022 + w.wetness * 0.0008);
         (self.mist_density.max(0.0) + rain_boost).clamp(0.0, 0.025)
     }
+
+    /// The sun's or moon's illuminance, lux, that `AtmospherePlugin` gives an
+    /// `AtmosphereKeyLight` with no `fixed_illuminance`.
+    ///
+    /// A game that wants the key a little different from the sky's own curve,
+    /// a storm that takes more of it say, sets `fixed_illuminance` from this
+    /// times its own factor, and the key keeps following the hour.
+    #[must_use]
+    pub fn key_illuminance(&self, wetness: Option<AshlarWetness>) -> f32 {
+        SkyPalette::evaluate(self, wetness).key_lux
+    }
+
+    /// The environment map's intensity, lux, that `AtmospherePlugin` gives an
+    /// `AtmosphereCamera` with no `fixed_ibl_intensity`.
+    ///
+    /// The same use as [`Self::key_illuminance`]: a game that raises or
+    /// lowers the sky's light sets `fixed_ibl_intensity` from this.
+    #[must_use]
+    pub fn environment_illuminance(&self, wetness: Option<AshlarWetness>) -> f32 {
+        SkyPalette::evaluate(self, wetness).ibl_lux
+    }
 }
 
 /// Precomputed linear HDR sky palette derived from [`AshlarAtmosphere`], shared
@@ -1151,6 +1172,77 @@ mod tests {
             "the stars twinkle by the clock"
         );
         assert_eq!(modified, 1, "so the night sky changes every frame");
+    }
+
+    #[test]
+    fn key_and_environment_illuminance_are_what_the_sun_and_sky_get() {
+        let noon = AshlarAtmosphere::day().with_elevation_deg(60.0);
+        let dusk = AshlarAtmosphere::day().with_elevation_deg(-1.0);
+        let overcast = AshlarAtmosphere {
+            cloud_coverage: 1.0,
+            ..AshlarAtmosphere::overcast_storm()
+        };
+        let mut seen = Vec::new();
+        for (what, atmosphere) in [("noon", noon), ("dusk", dusk), ("overcast", overcast)] {
+            let mut app = App::new();
+            app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+                .init_asset::<Shader>()
+                .init_asset::<Image>()
+                .init_asset::<Mesh>()
+                .init_asset::<StandardMaterial>()
+                .insert_resource(atmosphere)
+                .add_plugins(AtmospherePlugin);
+            app.finish();
+            app.cleanup();
+            let key = app
+                .world_mut()
+                .spawn((
+                    AtmosphereKeyLight::default(),
+                    DirectionalLight::default(),
+                    Transform::default(),
+                ))
+                .id();
+            let camera = app
+                .world_mut()
+                .spawn((
+                    AtmosphereCamera::default(),
+                    GeneratedEnvironmentMapLight::default(),
+                    Transform::default(),
+                ))
+                .id();
+            app.update();
+            let lux = app
+                .world()
+                .get::<DirectionalLight>(key)
+                .expect("the key")
+                .illuminance;
+            let ibl = app
+                .world()
+                .get::<GeneratedEnvironmentMapLight>(camera)
+                .expect("the camera's environment")
+                .intensity;
+            assert!(
+                (lux - atmosphere.key_illuminance(None)).abs() < 1e-3,
+                "{what}: the key gets {lux}, the accessor says {}",
+                atmosphere.key_illuminance(None)
+            );
+            assert!(
+                (ibl - atmosphere.environment_illuminance(None)).abs() < 1e-3,
+                "{what}: the sky gets {ibl}, the accessor says {}",
+                atmosphere.environment_illuminance(None)
+            );
+            seen.push((lux, ibl));
+        }
+        // Three different skies, so the accessors are not one number.
+        assert!(
+            seen[0].0 > seen[2].0 && (seen[2].0 - seen[1].0).abs() > 1.0,
+            "{seen:?}"
+        );
+        assert!(seen[0].1 > seen[1].1, "{seen:?}");
+        // The storm's wetness thickens the cloud, and both follow it.
+        let wet = Some(AshlarWetness::rainstorm());
+        assert!(noon.key_illuminance(wet) < noon.key_illuminance(None));
+        assert!(noon.environment_illuminance(wet) < noon.environment_illuminance(None));
     }
 
     #[test]

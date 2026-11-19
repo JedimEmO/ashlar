@@ -1667,6 +1667,48 @@ struct Staging {
     /// The key casts contact shadows, on a camera that marches them
     /// ([`Rig::contact`]).
     contact_shadows: bool,
+    /// The faces as cooked meshes, in the 32-byte layout a cooked building
+    /// draws with, with this sky visibility baked into every vertex of the
+    /// left and the right face: 0 is a room the sky never reaches, 255 open
+    /// sky. `None` draws Bevy's rectangle, which carries no bake at all.
+    cooked_sky: Option<[u8; 2]>,
+    /// How far behind their usual plane the faces stand, in metres. The
+    /// camera is orthographic, so they stay the same size in the frame.
+    depth: f32,
+}
+
+/// A face as a cooked mesh: the compact layout (position, UV, the packed
+/// normal and tangent, the packed surface signals) with `sky` as every
+/// vertex's sky visibility, full local occlusion and no curvature, wind or
+/// cut.
+fn cooked_face_mesh(sky: u8) -> Mesh {
+    use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
+    let [width, height, _] = slab();
+    let (x, y) = (width / 2.0, height / 2.0);
+    // The normal +Z and the tangent +X, octahedrally packed: (0, 0) and
+    // (1, 0), as `Snorm16x4`.
+    let frame = [0_i16, 0, i16::MAX, 0];
+    Mesh::new(
+        PrimitiveTopology::TriangleList,
+        bevy::asset::RenderAssetUsages::default(),
+    )
+    .with_inserted_attribute(
+        Mesh::ATTRIBUTE_POSITION,
+        vec![[-x, -y, 0.0], [x, -y, 0.0], [x, y, 0.0], [-x, y, 0.0]],
+    )
+    .with_inserted_attribute(
+        Mesh::ATTRIBUTE_UV_0,
+        vec![[0.0_f32, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]],
+    )
+    .with_inserted_attribute(
+        ashlar_bevy::ATTRIBUTE_ASHLAR_FRAME,
+        VertexAttributeValues::Snorm16x4(vec![frame; 4]),
+    )
+    .with_inserted_attribute(
+        ashlar_bevy::ATTRIBUTE_ASHLAR_SURFACE,
+        VertexAttributeValues::Unorm8x4(vec![[255, sky, 128, 0]; 4]),
+    )
+    .with_inserted_indices(Indices::U16(vec![0, 1, 2, 0, 2, 3]))
 }
 
 /// The lamp a case hangs before each face, by its lumens.
@@ -1710,15 +1752,22 @@ fn spawn_faces(
 ) {
     let mesh = meshes.add(face_mesh());
     let [width, _, _] = slab();
-    for (left, material) in [(LEFT, &faces.left), (RIGHT, &faces.right)] {
-        let centre = Vec3::new(left + width / 2.0, 0.0, 0.0);
+    for (index, (left, material)) in [(LEFT, &faces.left), (RIGHT, &faces.right)]
+        .into_iter()
+        .enumerate()
+    {
+        let centre = Vec3::new(left + width / 2.0, 0.0, -staging.depth);
         let turn = if staging.right_from_behind && left == RIGHT {
             std::f32::consts::PI
         } else {
             0.0
         };
+        let face = match staging.cooked_sky {
+            Some(sky) => meshes.add(cooked_face_mesh(sky[index])),
+            None => mesh.clone(),
+        };
         commands.spawn((
-            Mesh3d(mesh.clone()),
+            Mesh3d(face),
             MeshMaterial3d(materials.add(material.clone())),
             Transform::from_translation(centre)
                 .with_rotation(Quat::from_rotation_y(turn) * Quat::from_rotation_x(-staging.tilt)),
@@ -4092,6 +4141,382 @@ fn atmosphere_sky_dome_shifts_between_midday_sunset_and_night_on_gpu() {
     assert!(
         (1.8..=2.2).contains(&stop),
         "a camera stopped down by one must halve the sky: day={day_sky} vs dim={dim_sky}"
+    );
+}
+
+// --------------------------------------------------------------------------
+// The light inside a room, and the film over the frame
+// --------------------------------------------------------------------------
+
+/// The interior bounce the room cases light a shut-in wall with, cd/m².
+const BOUNCE: f32 = 50.0;
+
+/// The albedo of the walls the bounce falls on.
+const WALL: f32 = 0.8;
+
+/// Write `frame` to `$ASHLAR_DRAW_STILLS/<name>.png` when that is set, so a
+/// report can show what a case drew. A run without it writes nothing.
+fn keep_still(name: &str, frame: &Frame) {
+    let Some(directory) = std::env::var_os("ASHLAR_DRAW_STILLS") else {
+        return;
+    };
+    let directory = std::path::PathBuf::from(directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let bytes: Vec<u8> = frame.pixels.iter().flatten().copied().collect();
+    image::RgbaImage::from_raw(SIDE, SIDE, bytes)
+        .unwrap()
+        .save(directory.join(format!("{name}.png")))
+        .unwrap();
+}
+
+/// A matte grey wall with nothing on it but what the case is about.
+fn plain_wall() -> ashlar_bevy::anti_tiling::AntiTilingMaterial {
+    ashlar_bevy::anti_tiling::ashlar_surface(
+        StandardMaterial {
+            base_color: Color::linear_rgb(WALL, WALL, WALL),
+            perceptual_roughness: 1.0,
+            ..default()
+        },
+        None,
+    )
+}
+
+/// The bounce lights a room the sky gate shuts out, and only that room.
+///
+/// Two cooked faces in the dark: no key, no ambient. The left one's vertices
+/// say the sky never reaches them, the right one's that it is open sky. With
+/// no bounce both are black; with one, the shut-in face rises by its albedo
+/// times the bounce at the camera's exposure, which is what Bevy's ambient
+/// light would have given it, and the open face does not move. Under the old
+/// shader the gate took the ambient term out of a room, and nothing put it
+/// back: the left face stays black whatever the bounce.
+#[test]
+#[ignore = "needs a GPU: `just draw`"]
+fn a_shut_in_wall_takes_the_bounce_and_an_open_one_does_not() {
+    use ashlar_bevy::anti_tiling::AshlarInteriorLight;
+    let staging = Staging {
+        key_lux: Some(0.0),
+        cooked_sky: Some([0, 255]),
+        ..Staging::default()
+    };
+    let measure = |bounce: f32| {
+        let what = format!("a shut-in and an open wall, bounce {bounce}");
+        let mut studio = dark_studio();
+        studio.app.insert_resource(AshlarInteriorLight {
+            bounce: [bounce; 3],
+            ..AshlarInteriorLight::default()
+        });
+        let frame = draw_staged(
+            &what,
+            &mut studio,
+            Faces {
+                left: plain_wall(),
+                right: plain_wall(),
+            },
+            Vec3::Z,
+            staging,
+        );
+        keep_still(&format!("bounce-{bounce}"), &frame);
+        let (min, max) = patch_of(LEFT);
+        let shut = frame.patch("shut in", min, max);
+        let (min, max) = patch_of(RIGHT);
+        let open = frame.patch("open", min, max);
+        println!("\n{what}:\n  {shut}\n  {open}");
+        (shut, open)
+    };
+    let (dark_shut, dark_open) = measure(0.0);
+    let (lit_shut, lit_open) = measure(BOUNCE);
+    let exposure = bevy::camera::Exposure::default().exposure();
+    let expected = WALL * BOUNCE * exposure;
+    for lane in 0..3 {
+        let rise = lit_shut.mean[lane] - dark_shut.mean[lane];
+        assert!(
+            (rise / expected - 1.0).abs() <= 0.15,
+            "lane {lane}: the shut-in wall rose by {rise:.5}, the bounce gives {expected:.5}"
+        );
+        let moved = (lit_open.mean[lane] - dark_open.mean[lane]).abs();
+        assert!(
+            moved < 1.0 / 255.0,
+            "lane {lane}: the open wall moved by {moved:.5} under the bounce"
+        );
+    }
+}
+
+/// `library:window-glass` as a plain material, its far glow kept or taken off.
+fn window_pane(glow: bool) -> ashlar_bevy::anti_tiling::AntiTilingMaterial {
+    let library = ashlar_material::stdlib::materials();
+    let mut definition = library.materials["library:window-glass"].clone();
+    if !glow {
+        definition.glazing.as_mut().unwrap().glow = [0.0; 3];
+    }
+    let [r, g, b] = ashlar_material::stdlib::WINDOW_GLASS_COLOUR;
+    lobed(
+        StandardMaterial {
+            base_color: Color::linear_rgb(r, g, b),
+            ..default()
+        },
+        &definition,
+    )
+}
+
+/// `window_glow` takes a pane's far glow away, and one gives it back whole.
+///
+/// Two window panes 70 m from the camera, past where the glow has faded in,
+/// over the dark clear colour and in the dark: the left one with its glow
+/// taken off the definition, the right one as the library ships it. With
+/// `window_glow` 0 the two are the same pixel; with 1 the right one is
+/// brighter by the glow. The red lane of the library's glow is over one and
+/// clips in an eight-bit frame, so green and blue are what is measured.
+#[test]
+#[ignore = "needs a GPU: `just draw`"]
+fn window_glow_zero_takes_the_far_glow_away() {
+    use ashlar_bevy::anti_tiling::AshlarInteriorLight;
+    let staging = Staging {
+        key_lux: Some(0.0),
+        depth: 62.0,
+        ..Staging::default()
+    };
+    let measure = |window_glow: f32| {
+        let what = format!("window glass at 70 m, window_glow {window_glow}");
+        let mut studio = dark_studio();
+        studio.app.insert_resource(AshlarInteriorLight {
+            window_glow,
+            ..AshlarInteriorLight::default()
+        });
+        let frame = draw_staged(
+            &what,
+            &mut studio,
+            Faces {
+                left: window_pane(false),
+                right: window_pane(true),
+            },
+            Vec3::Z,
+            staging,
+        );
+        let (min, max) = patch_of(LEFT);
+        let bare = frame.patch("no glow", min, max);
+        let (min, max) = patch_of(RIGHT);
+        let glowing = frame.patch("the library's glow", min, max);
+        println!("\n{what}:\n  {bare}\n  {glowing}");
+        (bare, glowing)
+    };
+    let (bare, off) = measure(0.0);
+    for lane in 0..3 {
+        assert!(
+            (off.mean[lane] - bare.mean[lane]).abs() < 1.0 / 255.0,
+            "lane {lane}: with window_glow 0 the pane still glows: {off} against {bare}"
+        );
+    }
+    let (bare, on) = measure(1.0);
+    let glow = ashlar_material::stdlib::materials().materials["library:window-glass"]
+        .glazing
+        .as_ref()
+        .unwrap()
+        .glow;
+    for lane in 1..3 {
+        let rise = on.mean[lane] - bare.mean[lane];
+        assert!(
+            (rise / glow[lane] - 1.0).abs() <= 0.15,
+            "lane {lane}: the glow added {rise:.4}, the library's is {}",
+            glow[lane]
+        );
+    }
+}
+
+/// An interior-mapped pane whose virtual rooms are all dark, so what it shows
+/// is the scene's light on their walls.
+///
+/// The glass is black and reflects nothing of the key: at Bevy's default
+/// reflectance its highlight under a 10,000 lux key is a third of what the
+/// virtual room shows, and neither it nor the glass's own colour is what
+/// `mapped_room_light` is about.
+fn mapped_pane() -> ashlar_bevy::anti_tiling::AntiTilingMaterial {
+    lobed(
+        StandardMaterial {
+            base_color: Color::BLACK,
+            perceptual_roughness: 0.9,
+            reflectance: 0.0,
+            ..default()
+        },
+        &MaterialDefinition {
+            roughness: 0.9,
+            interior_mapping: Some(ashlar::InteriorMapping {
+                night_lit_fraction: 0.0,
+                blinds: 0.0,
+                ..ashlar::InteriorMapping::default()
+            }),
+            ..MaterialDefinition::default()
+        },
+    )
+}
+
+/// `mapped_room_light` dims the scene light on a pane's virtual room.
+///
+/// Two interior-mapped panes under a 10,000 lux key, drawn once at
+/// `mapped_room_light` 1 and once at 0.2. The virtual room's walls are
+/// albedo, which the key lights as if they were the facade, and at 0.2 they
+/// take a fifth of it, so the pane is under 30 % as bright. Measured, it is
+/// 20 %.
+#[test]
+#[ignore = "needs a GPU: `just draw`"]
+fn mapped_room_light_dims_the_virtual_room() {
+    use ashlar_bevy::anti_tiling::AshlarInteriorLight;
+    let staging = Staging {
+        key_lux: Some(10_000.0),
+        ..Staging::default()
+    };
+    let measure = |mapped_room_light: f32| {
+        let what = format!("an interior-mapped pane, mapped_room_light {mapped_room_light}");
+        let mut studio = dark_studio();
+        studio.app.insert_resource(AshlarInteriorLight {
+            mapped_room_light,
+            ..AshlarInteriorLight::default()
+        });
+        let frame = draw_staged(
+            &what,
+            &mut studio,
+            Faces {
+                left: mapped_pane(),
+                right: mapped_pane(),
+            },
+            Vec3::new(0.3, 0.4, 1.0).normalize(),
+            staging,
+        );
+        let (min, max) = patch_of(RIGHT);
+        let pane = frame.patch("pane", min, max);
+        println!("\n{what}:\n  {pane}");
+        luma(pane.mean)
+    };
+    let full = measure(1.0);
+    let dim = measure(0.2);
+    assert!(
+        full > MIN_LIT,
+        "the key does not light the virtual room at all: {full:.4}"
+    );
+    assert!(
+        dim < 0.3 * full,
+        "at 0.2 the virtual room is {dim:.4}, at 1 it is {full:.4}"
+    );
+}
+
+/// What a flat-frame case puts on its camera.
+#[derive(Resource, Clone, Copy)]
+struct FlatFilm(Option<ashlar_bevy::film::AshlarFilm>);
+
+/// The linear grey the flat frame is drawn in.
+const FLAT: f32 = 0.5;
+
+/// An unlit grey sheet over the whole view, and the case's film on the camera.
+#[allow(clippy::needless_pass_by_value, reason = "Bevy system parameters")]
+fn spawn_flat(
+    mut commands: Commands,
+    film: Res<FlatFilm>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    cameras: Query<Entity, With<Camera3d>>,
+) {
+    commands.spawn((
+        Mesh3d(meshes.add(Rectangle::new(2.0 * VIEW, 2.0 * VIEW))),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            base_color: Color::linear_rgb(FLAT, FLAT, FLAT),
+            unlit: true,
+            ..default()
+        })),
+        Transform::default(),
+    ));
+    if let Some(film) = film.0 {
+        for camera in &cameras {
+            commands.entity(camera).insert(film);
+        }
+    }
+}
+
+/// A flat grey frame, drawn through `film` or with no film on the camera.
+fn flat_frame(what: &str, film: Option<ashlar_bevy::film::AshlarFilm>) -> Frame {
+    let mut studio = Studio::open(Rig::plain());
+    studio
+        .app
+        .add_plugins(ashlar_bevy::film::AshlarFilmPlugin)
+        .insert_resource(FlatFilm(film))
+        .add_systems(PostStartup, spawn_flat);
+    let frame = studio.draw();
+    let errors = studio.pipeline_errors();
+    assert!(
+        errors.is_empty(),
+        "{what}: pipelines failed:\n{}",
+        errors.join("\n")
+    );
+    frame
+}
+
+/// The film pass with nothing to do leaves the frame as it was.
+#[test]
+#[ignore = "needs a GPU: `just draw`"]
+fn film_off_is_the_identity() {
+    let plain = flat_frame("no film", None);
+    let off = flat_frame("film off", Some(ashlar_bevy::film::AshlarFilm::OFF));
+    let worst = plain
+        .pixels
+        .iter()
+        .zip(&off.pixels)
+        .flat_map(|(a, b)| (0..3).map(move |lane| (i16::from(a[lane]) - i16::from(b[lane])).abs()))
+        .max()
+        .unwrap();
+    assert!(
+        worst <= 1,
+        "the film pass with nothing on moved a pixel by {worst} codes"
+    );
+    let (min, max) = ([-1.0, -1.0], [1.0, 1.0]);
+    let patch = off.patch("flat", min, max);
+    assert!(
+        (patch.mean[1] - FLAT).abs() < 0.01,
+        "the flat frame is not the grey it was drawn in: {patch}"
+    );
+}
+
+/// The vignette darkens the corners and leaves the centre, and the grain is
+/// a trace of noise and not a wash of it.
+#[test]
+#[ignore = "needs a GPU: `just draw`"]
+fn film_darkens_the_corners_and_not_the_centre() {
+    use ashlar_bevy::film::AshlarFilm;
+    let corner = (
+        [-VIEW / 2.0, VIEW / 2.0 - 0.1],
+        [-VIEW / 2.0 + 0.1, VIEW / 2.0],
+    );
+    let centre = ([-0.05, -0.05], [0.05, 0.05]);
+
+    let plain = flat_frame("no film", None);
+    let vignetted = flat_frame("vignette 0.3", Some(AshlarFilm::new(0.0, 1.0, 0.3, 0.55)));
+    let dark = vignetted.patch("corner", corner.0, corner.1);
+    println!("\nvignette 0.3 from 0.55:\n  {dark}");
+    assert!(
+        dark.peak() <= 0.38,
+        "a vignette of 0.3 leaves the corner at {dark}"
+    );
+    let [x0, y0, x1, y1] = pixels_of(centre.0, centre.1);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let at = (y * SIDE + x) as usize;
+            for lane in 0..3 {
+                let moved = (i16::from(plain.pixels[at][lane])
+                    - i16::from(vignetted.pixels[at][lane]))
+                .abs();
+                assert!(
+                    moved <= 1,
+                    "the vignette moved the centre pixel ({x}, {y}) by {moved}"
+                );
+            }
+        }
+    }
+
+    let grained = flat_frame("grain 0.04", Some(AshlarFilm::new(0.04, 1.5, 0.0, 1.0)));
+    let patch = grained.patch("grain", [-0.5, -0.5], [0.5, 0.5]);
+    let deviation = patch.figure * luma(patch.mean);
+    println!("\ngrain 0.04 in 1.5 px cells:\n  {patch}\n  deviation {deviation:.4}");
+    assert!(
+        (0.004..=0.03).contains(&deviation),
+        "a grain of 0.04 on a flat {FLAT} frame deviates by {deviation:.4}"
     );
 }
 

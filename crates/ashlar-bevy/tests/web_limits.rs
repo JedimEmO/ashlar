@@ -629,7 +629,9 @@ fn triangle(attributes: &[MeshVertexAttribute]) -> Mesh {
 /// The cameras a web build draws through: the web demo's desktop and
 /// handheld tiers, and the other view layouts a game on WebGL2 can pick,
 /// tonemapping in the mesh shader, a depth prepass and distance fog, which
-/// [`AtmosphereCamera`](ashlar_bevy::environment::AtmosphereCamera) adds.
+/// [`AtmosphereCamera`](ashlar_bevy::environment::AtmosphereCamera) adds,
+/// and the two tonemappers that read a lookup table, one with the film pass.
+#[expect(clippy::too_many_lines, reason = "one table of cameras")]
 fn web_cameras(world: &mut World) {
     let environment = {
         let mut images = world.resource_mut::<Assets<Image>>();
@@ -696,6 +698,45 @@ fn web_cameras(world: &mut World) {
         }
         if fog {
             camera.insert(bevy::pbr::DistanceFog::default());
+        }
+    }
+    // The two tonemappers that read a 3D lookup table, each tonemapping in
+    // the mesh shader as a camera without `Hdr` does, so the surface shader
+    // is written with the table's texture and the code that reads it. One of
+    // them carries the film pass, which on such a camera reads the
+    // tonemapped frame.
+    let lut_cameras = [
+        (
+            "a camera that tonemaps with TonyMcMapface",
+            Tonemapping::TonyMcMapface,
+            true,
+        ),
+        ("a camera that tonemaps with AgX", Tonemapping::AgX, false),
+    ];
+    for (index, (name, tonemapping, film)) in lut_cameras.into_iter().enumerate() {
+        let target = world
+            .resource_mut::<Assets<Image>>()
+            .add(Image::new_target_texture(
+                32,
+                32,
+                TextureFormat::Rgba8UnormSrgb,
+                None,
+            ));
+        let mut camera = world.spawn((
+            Name::new(name),
+            Camera3d::default(),
+            Camera {
+                order: 10 + isize::try_from(index).unwrap(),
+                ..default()
+            },
+            RenderTarget::Image(target.into()),
+            tonemapping,
+            Msaa::Off,
+            environment.clone(),
+            Transform::from_xyz(0.0, 0.0, 4.0).looking_at(Vec3::ZERO, Vec3::Y),
+        ));
+        if film {
+            camera.insert(ashlar_bevy::film::AshlarFilm::new(0.02, 1.5, 0.2, 0.55));
         }
     }
     world.spawn((
@@ -1002,6 +1043,8 @@ fn every_ashlar_pipeline_compiles_to_webgl2_glsl() {
             "DEPTH_PREPASS",
             "DISTANCE_FOG",
             "BLEND_PREMULTIPLIED_ALPHA",
+            "TONEMAP_METHOD_TONY_MC_MAPFACE",
+            "TONEMAP_METHOD_AGX",
         ] {
             if key
                 .defs
@@ -1049,8 +1092,11 @@ fn every_ashlar_pipeline_compiles_to_webgl2_glsl() {
         "ashlar/anti_tiling.wgsl fragment DEPTH_PREPASS",
         "ashlar/anti_tiling.wgsl fragment ASHLAR_NO_LATTICE",
         "ashlar/anti_tiling.wgsl fragment BLEND_PREMULTIPLIED_ALPHA",
+        "ashlar/anti_tiling.wgsl fragment TONEMAP_METHOD_TONY_MC_MAPFACE",
+        "ashlar/anti_tiling.wgsl fragment TONEMAP_METHOD_AGX",
         "ashlar/impostor.wgsl fragment",
         "ashlar/sky.wgsl fragment",
+        "ashlar/film.wgsl fragment",
     ] {
         assert!(
             seen.contains(wanted),

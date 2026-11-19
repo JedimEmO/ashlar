@@ -707,6 +707,8 @@ impl Plugin for AshlarPlugin {
         // Every cooked surface draws through `AshlarSurfaceMaterial` (`AntiTilingPlugin`).
         app.add_plugins(crate::anti_tiling::AntiTilingPlugin);
         app.add_plugins(crate::environment::AtmospherePlugin);
+        // Nothing runs until a camera carries an `AshlarFilm`.
+        app.add_plugins(crate::film::AshlarFilmPlugin);
         app.add_plugins(crate::portals::PortalCullingPlugin);
         app.add_plugins(crate::world::WorldStreamingPlugin);
     }

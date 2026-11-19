@@ -172,6 +172,13 @@ struct AshlarAntiTiling {
     // The pane's glow from afar: xyz linear radiance, w the metres from the
     // camera where it starts to fade in, over 20 m.
     glazing_glow: vec4<f32>,
+    // `AshlarInteriorLight`. xyz: the bounce, linear cd/m², added where the
+    // sky gate shuts the sky out; w: `window_glow`, a multiplier on every
+    // pane's far glow and every interior-mapped pane's emission.
+    interior_light: vec4<f32>,
+    // x: `mapped_room_light`, a multiplier on the scene light an
+    // interior-mapped pane's virtual room takes. yzw unused.
+    interior_windows: vec4<f32>,
 };
 
 // Metres over which a pane's far glow fades in, from `glazing_glow.w`.
@@ -1688,13 +1695,19 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // map; their product would darken every crease twice.
     let sky_gate = smoothstep(0.02, 0.22, sky_vis);
     let ao_soft = mix(0.42, 1.0, local_ao);
+    // What the gate lets through of the sky. The interior bounce below
+    // divides it back out of the diffuse occlusion, so a room's bounce is
+    // shaped by the same occlusion (SSAO, the bake's AO, the maps') and not
+    // shut out with the sky.
+    let sky_through = mix(0.03, 1.0, sky_gate);
     pbr_input.diffuse_occlusion = min(pbr_input.diffuse_occlusion, vec3<f32>(ao_soft))
-        * mix(0.03, 1.0, sky_gate);
+        * sky_through;
     pbr_input.specular_occlusion *= ao_soft * sky_gate * sky_gate;
 #else
     let local_ao = 1.0;
     let sky_vis = 1.0;
     let sky_gate = 1.0;
+    let sky_through = 1.0;
     let signed_curv = clamp(
         (length(dpdx(pbr_input.world_normal)) + length(dpdy(pbr_input.world_normal))) * 0.6,
         0.0,
@@ -2208,9 +2221,14 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             tag_info,
         );
         let trans = 1.0 - im.fresnel;
-        smart_color = smart_color * im.fresnel + im.diffuse * trans;
+        // The virtual room's walls go in as albedo, so the scene's lights
+        // light them as if they were the facade; `mapped_room_light` takes
+        // that down by day. Its lamps are emission, and follow `window_glow`.
+        let room_light = max(ashlar_anti_tiling.interior_windows.x, 0.0);
+        let room_glow = max(ashlar_anti_tiling.interior_light.w, 0.0);
+        smart_color = smart_color * im.fresnel + im.diffuse * (trans * room_light);
         pbr_input.material.emissive = vec4<f32>(
-            pbr_input.material.emissive.rgb + im.emissive * trans,
+            pbr_input.material.emissive.rgb + im.emissive * (trans * room_glow),
             pbr_input.material.emissive.a,
         );
     }
@@ -2659,6 +2677,27 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         out.color = pbr_input.material.base_color;
     }
 
+    // The interior bounce (`AshlarInteriorLight::bounce`): light that has
+    // gone round a room the sky gate shuts out, on the diffuse albedo, in
+    // proportion to how shut the surface is, under the same occlusion the
+    // sky would have had. Bevy's ambient light and SSAO act through that
+    // occlusion, and the gate takes both out of a room; this is what they
+    // would have given back. Not on water, glass or a terrain, which the sky
+    // reaches. Before the sheen, so cloth is dimmed under it as under any
+    // light. Zero bounce, the default, adds zero; so does an open sky.
+    let interior_bounce = max(ashlar_anti_tiling.interior_light.xyz, vec3<f32>(0.0));
+    if is_lit_mat && !is_water && !is_glazing && !is_stained_glass && !is_splat
+            && sky_gate < 1.0 && any(interior_bounce > vec3<f32>(0.0)) {
+        let room_occlusion = pbr_input.diffuse_occlusion / sky_through;
+        let bounce_albedo = pbr_input.material.base_color.rgb
+            * (1.0 - pbr_input.material.metallic);
+        out.color = vec4<f32>(
+            out.color.rgb + bounce_albedo * interior_bounce * room_occlusion
+                * ((1.0 - sky_gate) * view.exposure),
+            out.color.a,
+        );
+    }
+
     // Sheen. Bevy has no cloth lobe, so this one is drawn here, on top of its
     // lighting: for each directional light and each point and spot light of
     // the fragment's cluster, under that light's own shadow, and for the
@@ -2907,8 +2946,12 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             ashlar_anti_tiling.glazing_glow.w + ASHLAR_GLAZING_GLOW_FADE,
             cam_dist,
         );
+        // `window_glow` scales it with the hour: none by day, when a room
+        // seen through clear glass is lit by its own lights and no more.
+        let glow_gain = max(ashlar_anti_tiling.interior_light.w, 0.0);
         out.color = vec4<f32>(
-            out.color.rgb + max(ashlar_anti_tiling.glazing_glow.rgb, vec3<f32>(0.0)) * glow_t,
+            out.color.rgb
+                + max(ashlar_anti_tiling.glazing_glow.rgb, vec3<f32>(0.0)) * (glow_t * glow_gain),
             out.color.a,
         );
 #ifdef DISTANCE_FOG

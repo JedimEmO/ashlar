@@ -176,6 +176,7 @@ pub mod baked;
 #[cfg(feature = "strands")]
 pub mod cards;
 pub mod environment;
+pub mod film;
 pub mod fracture;
 pub mod impostor;
 pub mod joints;
@@ -187,8 +188,8 @@ pub mod world;
 /// building or prop, and what a spawned one carries.
 pub mod prelude {
     pub use crate::anti_tiling::{
-        AntiTilingMaterial, AntiTilingPlugin, AshlarInstanceOverrides, AshlarSurfaceMaterial,
-        AshlarSway, AshlarWetness, AshlarWind, SurfaceQuality,
+        AntiTilingMaterial, AntiTilingPlugin, AshlarInstanceOverrides, AshlarInteriorLight,
+        AshlarSurfaceMaterial, AshlarSway, AshlarWetness, AshlarWind, SurfaceQuality,
     };
     pub use crate::baked::{
         AshlarBuilding, AshlarBuildingSpawned, AshlarCollider, AshlarColliders, AshlarFailed,
@@ -203,6 +204,7 @@ pub mod prelude {
         sky_environment_cubemap, sky_environment_cubemap_from, sky_environment_light,
         sky_environment_light_from,
     };
+    pub use crate::film::{AshlarFilm, AshlarFilmPlugin};
     pub use crate::fracture::{AshlarBreak, AshlarBreakables, AshlarBroken, AshlarShard};
     pub use crate::impostor::{
         ImpostorMaterial, ImpostorPlugin, impostor_material, impostor_quad, load_impostor_images,

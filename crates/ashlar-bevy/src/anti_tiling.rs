@@ -412,6 +412,16 @@ pub struct AntiTilingUniform {
     /// The pane's glow from afar: linear radiance in `xyz`, and in `w` the
     /// metres from the camera where it starts to fade in, over 20 m.
     pub glazing_glow: Vec4,
+    /// [`AshlarInteriorLight`] as the shader reads it: the bounce in `xyz`,
+    /// linear RGB in cd/m², and `window_glow` in `w`. The default,
+    /// `(0, 0, 0, 1)`, adds no bounce and leaves every glow as authored.
+    /// [`AntiTilingPlugin`] writes it from the resource; what a game stores
+    /// here by hand is overwritten when the resource changes.
+    pub interior_light: Vec4,
+    /// `mapped_room_light` of [`AshlarInteriorLight`] in `x`; `yzw` unused.
+    /// The default, one, lights an interior-mapped pane's virtual room as
+    /// authored.
+    pub interior_windows: Vec4,
 }
 
 impl Default for AntiTilingUniform {
@@ -446,6 +456,8 @@ impl Default for AntiTilingUniform {
             window_glazing: [Vec4::ZERO; 4],
             glazing: Vec4::ZERO,
             glazing_glow: Vec4::ZERO,
+            interior_light: Vec4::new(0.0, 0.0, 0.0, 1.0),
+            interior_windows: Vec4::new(1.0, 0.0, 0.0, 0.0),
         }
     }
 }
@@ -2063,7 +2075,20 @@ fn lowest_y(global: &GlobalTransform, aabb: &Aabb) -> f32 {
 /// a shard's do not, since a shard spawned on the ground would otherwise move
 /// the base of a whole building. A swing's pieces ([`AshlarSway`]) take
 /// [`sway_tag`] instead.
+///
+/// An interior piece of a room ([`Side::Interior`](ashlar::Side) and
+/// [`ZoneId::Room`](ashlar::ZoneId)) whose room the root's
+/// [`AshlarSpaces`](crate::baked::AshlarSpaces) holds is measured from that
+/// room's floor instead, the world height of the room's pose. Its gradient and
+/// its rising damp then start at the floor it stands on, upstairs as well as
+/// down; measured from the building's foot, a room on the first floor was
+/// three metres above any damp. It still counts toward the building's lowest
+/// point, which every other piece takes.
 #[allow(clippy::needless_pass_by_value, reason = "Bevy system parameters")]
+#[expect(
+    clippy::type_complexity,
+    reason = "the root's change ticks and markers on one query"
+)]
 fn tag_bases(
     mut commands: Commands,
     roots: Query<
@@ -2072,6 +2097,7 @@ fn tag_bases(
             Ref<GlobalTransform>,
             Ref<Children>,
             Option<Ref<AshlarInstanceOverrides>>,
+            Option<Ref<crate::baked::AshlarSpaces>>,
             Has<NoHeightGradient>,
             Has<BaseMeasured>,
         ),
@@ -2082,7 +2108,11 @@ fn tag_bases(
     >,
     meshes: Query<(&GlobalTransform, Option<&Aabb>), With<Mesh3d>>,
     pieces: Query<
-        (Option<&MeshTag>, Has<AshlarSway>),
+        (
+            Option<&MeshTag>,
+            Has<AshlarSway>,
+            Option<&crate::baked::AshlarPiece>,
+        ),
         Or<(
             With<MeshMaterial3d<AntiTilingMaterial>>,
             With<MeshMaterial3d<TerrainSplatMaterial>>,
@@ -2090,9 +2120,15 @@ fn tag_bases(
     >,
     nodes: Query<(&Children, Has<crate::fracture::AshlarShard>), With<crate::joints::AshlarNode>>,
 ) {
-    for (root, global, children, overrides, flat, measured) in &roots {
+    for (root, global, children, overrides, spaces, flat, measured) in &roots {
         let ov_changed = overrides.as_ref().is_some_and(DetectChanges::is_changed);
-        if measured && !global.is_changed() && !children.is_changed() && !ov_changed {
+        let spaces_changed = spaces.as_ref().is_some_and(DetectChanges::is_changed);
+        if measured
+            && !global.is_changed()
+            && !children.is_changed()
+            && !ov_changed
+            && !spaces_changed
+        {
             continue;
         }
         // The root's own pieces, then those of its joints and shards, each
@@ -2126,9 +2162,36 @@ fn tag_bases(
         let base = lowest.unwrap_or_else(|| global.translation().y);
         let tag = pack_instance_tag(Some(base), !flat, overrides.as_deref());
         let swaying = sway_tag(overrides.as_deref());
+        // Each room's floor, as the tag of a piece that stands on it.
+        let floors: HashMap<&str, u32> = spaces
+            .as_deref()
+            .map(|spaces| {
+                spaces
+                    .rooms
+                    .iter()
+                    .map(|room| {
+                        let corner = room.pose.translation.as_vec3();
+                        let floor = global.transform_point(corner).y;
+                        let tag = pack_instance_tag(Some(floor), !flat, overrides.as_deref());
+                        (room.id.as_str(), tag)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let room_tag = |piece: Option<&crate::baked::AshlarPiece>| {
+            let piece = piece.filter(|piece| piece.side == ashlar::Side::Interior)?;
+            match &piece.zone {
+                ashlar::ZoneId::Room(id) => floors.get(id.as_str()).copied(),
+                ashlar::ZoneId::Exterior => None,
+            }
+        };
         for &(child, _) in &walked {
-            if let Ok((have, sways)) = pieces.get(child) {
-                let tag = if sways { swaying } else { tag };
+            if let Ok((have, sways, piece)) = pieces.get(child) {
+                let tag = if sways {
+                    swaying
+                } else {
+                    room_tag(piece).unwrap_or(tag)
+                };
                 if have.is_none_or(|t| t.0 != tag) {
                     commands.entity(child).insert(MeshTag(tag));
                 }
@@ -2344,6 +2407,109 @@ fn drive_surface_wetness(
             && material.extension.uniform.weather_wetness != target
         {
             material.extension.uniform.weather_wetness = target;
+        }
+    }
+}
+
+/// How lit interiors look: light that has bounced round a room where the sky
+/// cannot reach, and how much windows glow from afar. A game writes it for
+/// its hour; the default changes nothing.
+///
+/// The surface shader shuts the sky's light out of a room by the baked sky
+/// visibility of each vertex, and Bevy's [`GlobalAmbientLight`] and its
+/// screen-space occlusion go out with it, since both act through the same
+/// diffuse occlusion. A room lit by one lamp then has nothing soft in it: no
+/// light gathers in a corner and no crease is darker than the wall. The
+/// bounce puts that term back where the sky is shut out, and only there.
+///
+/// [`AntiTilingPlugin`] writes it into every [`AntiTilingMaterial`] when it
+/// changes, and into a material that arrives later. With no resource the
+/// materials keep the default, which is what they are built with.
+#[derive(Resource, Clone, Copy, Debug, PartialEq)]
+pub struct AshlarInteriorLight {
+    /// Linear RGB, cd/m² (the units of `GlobalAmbientLight::brightness`
+    /// times its colour), added to every cooked surface in proportion to how
+    /// shut off from the sky it is (`1 - sky gate`), times its albedo and its
+    /// occlusion (the bake's short-range AO and, where the camera has it,
+    /// SSAO). Zero adds nothing.
+    pub bounce: [f32; 3],
+    /// Multiplies every glazing's far glow and every interior-mapped pane's
+    /// emission: 1 as authored, 0 for none (by day).
+    pub window_glow: f32,
+    /// Multiplies the scene light an interior-mapped pane's virtual room
+    /// receives: 1 as authored, lower by day, when the real room behind clear
+    /// glass is lit only by its own lights.
+    pub mapped_room_light: f32,
+}
+
+impl Default for AshlarInteriorLight {
+    fn default() -> Self {
+        Self {
+            bounce: [0.0; 3],
+            window_glow: 1.0,
+            mapped_room_light: 1.0,
+        }
+    }
+}
+
+impl AshlarInteriorLight {
+    /// The two uniform rows, `interior_light` and `interior_windows`, with
+    /// nothing negative in them.
+    fn uniform_rows(self) -> (Vec4, Vec4) {
+        let [r, g, b] = self.bounce.map(|lane| lane.max(0.0));
+        (
+            Vec4::new(r, g, b, self.window_glow.max(0.0)),
+            Vec4::new(self.mapped_room_light.max(0.0), 0.0, 0.0, 0.0),
+        )
+    }
+}
+
+/// Writes [`AshlarInteriorLight`] into every [`AntiTilingMaterial`] when it
+/// changes, and into each one that arrives; the terrain twins follow their
+/// sources. With no resource nothing is written.
+///
+/// Only a material whose rows differ is touched, because a touched material
+/// is prepared again on the GPU. A game that writes the same value again, as
+/// a system that sets the resource every frame does, costs a look at each
+/// material and no upload. A new value is every material prepared once, so a
+/// game that moves it with the hour moves it in steps.
+#[allow(clippy::needless_pass_by_value, reason = "Bevy system parameters")]
+fn drive_surface_interior_light(
+    interior: Option<Res<AshlarInteriorLight>>,
+    mut events: MessageReader<AssetEvent<AntiTilingMaterial>>,
+    mut materials: ResMut<Assets<AntiTilingMaterial>>,
+) {
+    let Some(interior) = interior else {
+        events.clear();
+        return;
+    };
+    let (light, windows) = interior.uniform_rows();
+    let stale = |uniform: &AntiTilingUniform| {
+        uniform.interior_light != light || uniform.interior_windows != windows
+    };
+    if interior.is_changed() {
+        events.clear();
+        // `iter_mut` would mark every material modified, changed or not.
+        let behind: Vec<AssetId<AntiTilingMaterial>> = materials
+            .iter()
+            .filter(|(_, material)| stale(&material.extension.uniform))
+            .map(|(id, _)| id)
+            .collect();
+        for id in behind {
+            if let Some(mut material) = materials.get_mut(id) {
+                material.extension.uniform.interior_light = light;
+                material.extension.uniform.interior_windows = windows;
+            }
+        }
+        return;
+    }
+    for event in events.read() {
+        if let AssetEvent::Added { id } = event
+            && let Some(mut material) = materials.get_mut(*id)
+            && stale(&material.extension.uniform)
+        {
+            material.extension.uniform.interior_light = light;
+            material.extension.uniform.interior_windows = windows;
         }
     }
 }
@@ -2656,6 +2822,7 @@ impl Plugin for AntiTilingPlugin {
                         assemble_pending_splat_arrays.after(crate::baked::spawn_buildings),
                         drive_surface_wind,
                         drive_surface_wetness,
+                        drive_surface_interior_light,
                     ),
                 )
                 .add_systems(
@@ -3922,5 +4089,247 @@ mod tests {
                     .contains::<TransmittedShadowReceiver>()
             );
         }
+    }
+
+    /// The two interior rows of `material`.
+    fn interior_rows(app: &App, material: &Handle<AntiTilingMaterial>) -> (Vec4, Vec4) {
+        let uniform = app
+            .world()
+            .resource::<Assets<AntiTilingMaterial>>()
+            .get(material)
+            .expect("material present")
+            .extension
+            .uniform;
+        (uniform.interior_light, uniform.interior_windows)
+    }
+
+    #[test]
+    fn interior_light_defaults_change_nothing() {
+        let neutral = (Vec4::new(0.0, 0.0, 0.0, 1.0), Vec4::new(1.0, 0.0, 0.0, 0.0));
+        let uniform = AntiTilingUniform::default();
+        assert_eq!((uniform.interior_light, uniform.interior_windows), neutral);
+        assert_eq!(
+            AshlarInteriorLight::default().uniform_rows(),
+            neutral,
+            "the resource's default is the uniform's"
+        );
+        let built = ashlar_surface_for(textured(), &ashlar::MaterialDefinition::default());
+        assert_eq!(
+            (
+                built.extension.uniform.interior_light,
+                built.extension.uniform.interior_windows
+            ),
+            neutral
+        );
+
+        // With no resource, the plugin writes nothing over them.
+        let mut app = surface_app();
+        let material = app
+            .world_mut()
+            .resource_mut::<Assets<AntiTilingMaterial>>()
+            .add(built);
+        app.update();
+        app.update();
+        assert_eq!(interior_rows(&app, &material), neutral);
+    }
+
+    #[test]
+    fn the_interior_light_reaches_every_surface_material() {
+        let mut app = surface_app();
+        let (wall, ground) = {
+            let mut surfaces = app.world_mut().resource_mut::<Assets<AntiTilingMaterial>>();
+            (
+                surfaces.add(anti_tile(textured(), &ashlar::AntiTiling::default())),
+                surfaces.add(terrain()),
+            )
+        };
+        app.update();
+        let evening = AshlarInteriorLight {
+            bounce: [16.0, 6.4, 1.5],
+            window_glow: 1.0,
+            mapped_room_light: 1.0,
+        };
+        app.insert_resource(evening);
+        app.update();
+        let lit = (
+            Vec4::new(16.0, 6.4, 1.5, 1.0),
+            Vec4::new(1.0, 0.0, 0.0, 0.0),
+        );
+        for material in [&wall, &ground] {
+            assert_eq!(interior_rows(&app, material), lit);
+        }
+
+        // A change of hour reaches the materials already there...
+        let noon = AshlarInteriorLight {
+            bounce: [50.0, 35.4, 24.5],
+            window_glow: 0.0,
+            mapped_room_light: 0.2,
+        };
+        *app.world_mut().resource_mut::<AshlarInteriorLight>() = noon;
+        app.update();
+        let day = (
+            Vec4::new(50.0, 35.4, 24.5, 0.0),
+            Vec4::new(0.2, 0.0, 0.0, 0.0),
+        );
+        for material in [&wall, &ground] {
+            assert_eq!(interior_rows(&app, material), day);
+        }
+
+        // The same hour written again prepares nothing again.
+        app.update();
+        app.world_mut()
+            .resource_mut::<bevy::ecs::message::Messages<AssetEvent<AntiTilingMaterial>>>()
+            .clear();
+        *app.world_mut().resource_mut::<AshlarInteriorLight>() = noon;
+        app.update();
+        let touched = app
+            .world_mut()
+            .resource_mut::<bevy::ecs::message::Messages<AssetEvent<AntiTilingMaterial>>>()
+            .drain()
+            .filter(|event| matches!(event, AssetEvent::Modified { .. }))
+            .count();
+        assert_eq!(touched, 0, "an unchanged value touched {touched} materials");
+
+        // ...and a material added afterwards takes it on arrival.
+        let late = app
+            .world_mut()
+            .resource_mut::<Assets<AntiTilingMaterial>>()
+            .add(ashlar_surface(StandardMaterial::default(), None));
+        // The asset's `Added` is sent at the end of the frame it lands in,
+        // and read in the next.
+        app.update();
+        app.update();
+        assert_eq!(interior_rows(&app, &late), day);
+
+        // A terrain's twin draws what its source holds.
+        let piece = app.world_mut().spawn(MeshMaterial3d(ground.clone())).id();
+        app.update();
+        app.update();
+        let twin = app
+            .world()
+            .get::<MeshMaterial3d<TerrainSplatMaterial>>(piece)
+            .expect("routed")
+            .0
+            .clone();
+        let twin = app
+            .world()
+            .resource::<Assets<TerrainSplatMaterial>>()
+            .get(&twin)
+            .expect("the twin")
+            .extension
+            .uniform;
+        assert_eq!((twin.interior_light, twin.interior_windows), day);
+    }
+
+    /// The height a [`MeshTag`] says its piece is measured from.
+    fn decoded_base(tag: u32) -> f32 {
+        let code = tag & 0xfff;
+        assert!(
+            (1..=4093).contains(&code),
+            "the tag {tag:#x} carries no height"
+        );
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "a twelve-bit code, which f32 holds exactly"
+        )]
+        let code = code as f32;
+        (code - 1024.0) / 8.0
+    }
+
+    #[test]
+    fn interior_pieces_take_their_room_s_floor_as_their_base() {
+        use crate::baked::{AshlarBuilding, AshlarPiece, AshlarSpaces, AshlarSpawned};
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            AssetPlugin::default(),
+            bevy::transform::TransformPlugin,
+        ))
+        .init_asset::<Shader>()
+        .init_asset::<Image>()
+        .init_asset::<Mesh>()
+        .init_asset::<StandardMaterial>()
+        .init_asset::<crate::baked::BakedBuildingAsset>()
+        .init_asset::<crate::baked::MaterialLibraryAsset>()
+        .add_plugins(AntiTilingPlugin);
+        app.finish();
+        app.cleanup();
+        let material = app
+            .world_mut()
+            .resource_mut::<Assets<AntiTilingMaterial>>()
+            .add(anti_tile(textured(), &ashlar::AntiTiling::default()));
+        let declared = |id: &str, y: f64| {
+            let mut declared = ashlar::Room::new(id, [4.0, 2.8, 4.0]);
+            declared.pose.translation = bevy::math::DVec3::new(0.0, y, 0.0);
+            declared
+        };
+        let spaces = AshlarSpaces {
+            rooms: vec![declared("hall", 0.0), declared("bedroom", 3.0)],
+            portals: Vec::new(),
+        };
+        // The root stands two metres up: the room's floor is a height in the
+        // building's frame and is taken into the world as the pieces are.
+        let root = app
+            .world_mut()
+            .spawn((
+                AshlarBuilding {
+                    building: Handle::default(),
+                    materials: Handle::default(),
+                },
+                AshlarSpawned,
+                spaces,
+                Transform::from_xyz(0.0, 2.0, 0.0),
+            ))
+            .id();
+        let mut piece = |side: ashlar::Side, zone: ashlar::ZoneId, y: f32| {
+            app.world_mut()
+                .spawn((
+                    Mesh3d(Handle::default()),
+                    MeshMaterial3d(material.clone()),
+                    Transform::from_xyz(0.0, y, 0.0),
+                    Aabb::from_min_max(Vec3::ZERO, Vec3::new(4.0, 2.8, 0.2)),
+                    AshlarPiece {
+                        level: 0,
+                        label: "piece".to_owned(),
+                        storey: None,
+                        side,
+                        zone,
+                    },
+                    ChildOf(root),
+                ))
+                .id()
+        };
+        let outside = piece(ashlar::Side::Exterior, ashlar::ZoneId::Exterior, 0.0);
+        let upstairs = piece(
+            ashlar::Side::Interior,
+            ashlar::ZoneId::Room("bedroom".to_owned()),
+            3.0,
+        );
+        let roomless = piece(ashlar::Side::Interior, ashlar::ZoneId::Exterior, 1.0);
+        app.update();
+        app.update();
+        let base = |piece: Entity| {
+            decoded_base(
+                app.world()
+                    .get::<MeshTag>(piece)
+                    .unwrap_or_else(|| panic!("{piece} is tagged"))
+                    .0,
+            )
+        };
+        assert!(
+            (base(outside) - 2.0).abs() < 1e-3,
+            "the shell takes the building's foot: {}",
+            base(outside)
+        );
+        assert!(
+            (base(upstairs) - 5.0).abs() <= 0.125,
+            "the bedroom's wall takes the bedroom's floor: {}",
+            base(upstairs)
+        );
+        assert!(
+            (base(roomless) - 2.0).abs() < 1e-3,
+            "an interior piece in no room takes the building's foot: {}",
+            base(roomless)
+        );
     }
 }
