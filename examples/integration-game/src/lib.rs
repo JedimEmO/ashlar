@@ -318,10 +318,6 @@ fn start(
     });
 }
 
-/// The step the sun's light turns in under WebGL2, radians: three quarters
-/// of a degree, which the sun covers in three seconds of a 24-minute day.
-pub const SUN_STEP: f32 = 0.013_09;
-
 /// The camera, the sun and the sky for `profile` in the `soft` look; public
 /// so a test can check what WebGL2 is asked for. Answers the camera.
 pub fn spawn_view(
@@ -385,13 +381,7 @@ pub fn spawn_view_in(
     };
     commands.spawn((
         Name::new("sun"),
-        // WebGL2's one cascade has coarse texels, and a sun that creeps
-        // redraws a canopy's shadow differently every frame; there the light
-        // turns in steps and its shadows stand still between them.
-        AtmosphereKeyLight {
-            direction_step: (!desktop).then_some(SUN_STEP),
-            ..default()
-        },
+        AtmosphereKeyLight::default(),
         DirectionalLight {
             shadow_maps_enabled: true,
             ..default()

@@ -32,7 +32,11 @@
 use bevy::{
     asset::{Assets, RenderAssetUsages, uuid::Uuid},
     camera::visibility::NoFrustumCulling,
-    light::{DirectionalLight, GeneratedEnvironmentMapLight, NotShadowCaster, NotShadowReceiver},
+    light::{
+        DirectionalLight, GeneratedEnvironmentMapLight, NotShadowCaster, NotShadowReceiver,
+        SimulationLightSystems,
+        cascade::{Cascade, Cascades},
+    },
     mesh::{Mesh, Mesh3d, MeshVertexBufferLayoutRef},
     pbr::{
         DistanceFog, FogFalloff, Material, MaterialPipeline, MaterialPipelineKey, MaterialPlugin,
@@ -567,31 +571,83 @@ pub fn sky_dome_bundle(
 pub struct AtmosphereKeyLight {
     /// Optional explicit lux override (e.g. CLI `--key`); `None` uses physical solar/lunar curve.
     pub fixed_illuminance: Option<f32>,
-    /// Turn the light in steps of this many radians, not with the sun; `None`
-    /// follows the sun every frame.
-    ///
-    /// A shadow map is drawn on a grid that turns with its light. Where its
-    /// texels are coarse, as under WebGL2's single cascade, a sun that creeps
-    /// redraws every fine shadow (a canopy's, a railing's) differently each
-    /// frame, and the shadows boil. Held between steps they stand still, and
-    /// move at once when the sun has gone a step further. The sky's disc
-    /// still follows the sun.
-    pub direction_step: Option<f32>,
 }
 
-/// `direction` with its elevation and its azimuth each rounded to a multiple
-/// of `step` radians.
-fn stepped_direction(direction: Vec3, step: f32) -> Vec3 {
-    if step <= 0.0 || direction.length_squared() < 1e-8 {
-        return direction;
+/// How far a camera goes before the shadow grid of an [`AtmosphereKeyLight`]
+/// is anchored afresh, metres.
+pub const SHADOW_ANCHOR_METRES: f32 = 16.0;
+
+/// The world point the shadow grid of a camera at `camera` is anchored to:
+/// the camera's place rounded to [`SHADOW_ANCHOR_METRES`].
+#[must_use]
+pub fn shadow_anchor(camera: Vec3) -> Vec3 {
+    (camera / SHADOW_ANCHOR_METRES).round() * SHADOW_ANCHOR_METRES
+}
+
+/// `cascade` with its texel grid laid out from `anchor` and not from the
+/// world's origin. It covers the same ground, moved by under a texel.
+///
+/// Bevy snaps a cascade to whole texels in the light's own frame, which turns
+/// about the world's origin. A sun that moves a hair therefore slides the
+/// grid by that angle times the distance to the origin: centimetres a frame
+/// a few hundred metres out, which is a texel, and every fine shadow is drawn
+/// anew each frame and boils. Laid out from a point near the camera the grid
+/// slides by that angle times a few metres, and the shadows only move as the
+/// sun does.
+#[must_use]
+pub fn anchored_cascade(cascade: &Cascade, anchor: Vec3) -> Cascade {
+    let texel = cascade.texel_size;
+    if texel <= 0.0 || !texel.is_finite() {
+        return cascade.clone();
     }
-    let direction = direction.normalize();
-    let snap = |angle: f32| (angle / step).round() * step;
-    let elevation = snap(direction.y.clamp(-1.0, 1.0).asin());
-    let azimuth = snap(direction.z.atan2(direction.x));
-    let (sin_e, cos_e) = elevation.sin_cos();
-    let (sin_a, cos_a) = azimuth.sin_cos();
-    Vec3::new(cos_e * cos_a, sin_e, cos_e * sin_a)
+    let world_from_light = Mat4::from_cols(
+        cascade.world_from_cascade.x_axis,
+        cascade.world_from_cascade.y_axis,
+        cascade.world_from_cascade.z_axis,
+        Vec4::W,
+    );
+    let light_from_world = world_from_light.transpose();
+    let centre = light_from_world.transform_point3(cascade.world_from_cascade.w_axis.truncate());
+    let anchor = light_from_world.transform_point3(anchor);
+    let snap = |c: f32, a: f32| ((c - a) / texel).round() * texel + a;
+    let centre = Vec3::new(snap(centre.x, anchor.x), snap(centre.y, anchor.y), centre.z);
+    let cascade_from_world = Mat4::from_cols(
+        light_from_world.x_axis,
+        light_from_world.y_axis,
+        light_from_world.z_axis,
+        (-centre).extend(1.0),
+    );
+    let world_from_cascade = Mat4::from_cols(
+        world_from_light.x_axis,
+        world_from_light.y_axis,
+        world_from_light.z_axis,
+        world_from_light * centre.extend(1.0),
+    );
+    Cascade {
+        world_from_cascade,
+        clip_from_cascade: cascade.clip_from_cascade,
+        clip_from_world: cascade.clip_from_cascade * cascade_from_world,
+        texel_size: texel,
+    }
+}
+
+/// Lay the shadow grid of every [`AtmosphereKeyLight`] out from a point near
+/// each camera; see [`anchored_cascade`].
+fn anchor_key_light_cascades(
+    views: Query<&GlobalTransform, With<Camera>>,
+    mut lights: Query<&mut Cascades, With<AtmosphereKeyLight>>,
+) {
+    for mut cascades in &mut lights {
+        for (view, cascades) in &mut cascades.cascades {
+            let Ok(camera) = views.get(*view) else {
+                continue;
+            };
+            let anchor = shadow_anchor(camera.translation());
+            for cascade in cascades {
+                *cascade = anchored_cascade(cascade, anchor);
+            }
+        }
+    }
 }
 
 /// Marker on the opposing sky-bounce [`DirectionalLight`] driven by [`AtmospherePlugin`].
@@ -755,16 +811,8 @@ fn sync_atmosphere(
             palette.key_srgb[1],
             palette.key_srgb[2],
         );
-        let at = cfg
-            .direction_step
-            .map_or(body_pos, |step| stepped_direction(body_pos, step) * 24.0);
-        if at.length_squared() > 1e-4 {
-            let turned = Transform::from_translation(at).looking_at(Vec3::ZERO, Vec3::Y);
-            // Written only when it turns: a stepped light is the same for
-            // seconds on end.
-            if *tf != turned {
-                *tf = turned;
-            }
+        if body_pos.length_squared() > 1e-4 {
+            *tf = Transform::from_translation(body_pos).looking_at(Vec3::ZERO, Vec3::Y);
         }
     }
 
@@ -820,7 +868,13 @@ impl Plugin for AtmospherePlugin {
             app.add_plugins(MaterialPlugin::<AshlarSkyMaterial>::default());
         }
         app.init_resource::<AtmosphereSyncState>()
-            .add_systems(Update, sync_atmosphere);
+            .add_systems(Update, sync_atmosphere)
+            .add_systems(
+                PostUpdate,
+                anchor_key_light_cascades
+                    .after(SimulationLightSystems::UpdateDirectionalLightCascades)
+                    .before(SimulationLightSystems::UpdateLightFrusta),
+            );
     }
 
     fn is_unique(&self) -> bool {
@@ -987,43 +1041,115 @@ pub fn sky_environment_light(
 }
 
 #[cfg(test)]
-mod stepped_tests {
+mod anchor_tests {
     use super::*;
 
-    #[test]
-    fn a_stepped_light_holds_between_steps_and_stays_within_a_step_of_the_sun() {
-        let step = 0.75_f32.to_radians();
-        let toward = |elevation: f32, azimuth: f32| {
-            let (sin_e, cos_e) = elevation.sin_cos();
-            let (sin_a, cos_a) = azimuth.sin_cos();
-            Vec3::new(cos_e * cos_a, sin_e, cos_e * sin_a)
-        };
-        // Two suns a twentieth of a step apart snap to one direction.
-        let a = stepped_direction(toward(0.5003, -1.0002), step);
-        let b = stepped_direction(toward(0.5003 + step / 20.0, -1.0002 + step / 20.0), step);
-        assert!(a.distance(b) < 1e-6, "{a} {b}");
-        // Over a day's arc the stepped light is never more than a step off.
-        let mut directions = Vec::new();
-        for i in 0..2000_u16 {
-            let hour = f32::from(i) * 12.0 / 2000.0;
-            let sun = toward(
-                0.02 + 0.93 * (std::f32::consts::PI * hour / 12.0).sin(),
-                -std::f32::consts::PI * hour / 12.0,
-            );
-            let held = stepped_direction(sun, step);
-            assert!((held.length() - 1.0).abs() < 1e-5);
-            assert!(held.angle_between(sun) <= step, "hour {hour}");
-            if directions
-                .last()
-                .is_none_or(|last: &Vec3| last.distance(held) > 1e-6)
-            {
-                directions.push(held);
-            }
+    /// A cascade as Bevy lays it out: 60 m across 2048 texels, snapped to
+    /// whole texels from the world's origin, over `ground`.
+    fn bevy_cascade(toward_sun: Vec3, ground: Vec3) -> Cascade {
+        let world_from_light = Mat4::from_quat(
+            Transform::from_translation(toward_sun)
+                .looking_at(Vec3::ZERO, Vec3::Y)
+                .rotation,
+        );
+        let texel = 60.0 / 2048.0;
+        let c = world_from_light.transpose().transform_point3(ground);
+        let centre = Vec3::new(
+            (c.x / texel).floor() * texel,
+            (c.y / texel).floor() * texel,
+            c.z + 40.0,
+        );
+        let light_from_world = world_from_light.transpose();
+        let cascade_from_world = Mat4::from_cols(
+            light_from_world.x_axis,
+            light_from_world.y_axis,
+            light_from_world.z_axis,
+            (-centre).extend(1.0),
+        );
+        let clip_from_cascade = Mat4::from_cols(
+            Vec4::new(2.0 / 60.0, 0.0, 0.0, 0.0),
+            Vec4::new(0.0, 2.0 / 60.0, 0.0, 0.0),
+            Vec4::new(0.0, 0.0, 1.0 / 80.0, 0.0),
+            Vec4::new(0.0, 0.0, 1.0, 1.0),
+        );
+        Cascade {
+            world_from_cascade: Mat4::from_cols(
+                world_from_light.x_axis,
+                world_from_light.y_axis,
+                world_from_light.z_axis,
+                world_from_light * centre.extend(1.0),
+            ),
+            clip_from_cascade,
+            clip_from_world: clip_from_cascade * cascade_from_world,
+            texel_size: texel,
         }
-        // It holds: far fewer directions than samples.
-        assert!(directions.len() < 700, "{} directions", directions.len());
-        // No step, no change.
-        assert_eq!(stepped_direction(toward(0.4, 1.0), 0.0), toward(0.4, 1.0));
+    }
+
+    /// Where in its texel `point` falls, as a fraction of a texel on each axis.
+    fn phase(cascade: &Cascade, point: Vec3) -> Vec2 {
+        let texels = cascade.clip_from_world.project_point3(point).truncate() * 1024.0;
+        texels - texels.floor()
+    }
+
+    fn apart(a: Vec2, b: Vec2) -> f32 {
+        let d = (a - b).abs();
+        d.x.min(1.0 - d.x).max(d.y.min(1.0 - d.y))
+    }
+
+    #[test]
+    fn an_anchored_grid_stands_still_under_a_creeping_sun_far_from_the_origin() {
+        // 300 m out, a point 5 m from the camera, the sun a frame further on
+        // (a 24-minute day at 60 Hz turns 7.3e-5 rad a frame).
+        let camera = Vec3::new(260.0, 3.0, -150.0);
+        let point = camera + Vec3::new(4.0, -2.0, 3.0);
+        let sun = |turn: f32| Quat::from_rotation_y(turn) * Vec3::new(0.4, 0.7, -0.6);
+        let (before, after) = (
+            bevy_cascade(sun(0.0), camera),
+            bevy_cascade(sun(7.3e-5), camera),
+        );
+        let slid = apart(phase(&before, point), phase(&after, point));
+        assert!(slid > 0.2, "Bevy's grid slides {slid} of a texel a frame");
+        let anchor = shadow_anchor(camera);
+        let (before, after) = (
+            anchored_cascade(&before, anchor),
+            anchored_cascade(&after, anchor),
+        );
+        let slid = apart(phase(&before, point), phase(&after, point));
+        assert!(
+            slid < 0.03,
+            "the anchored grid slides {slid} of a texel a frame"
+        );
+    }
+
+    #[test]
+    fn anchoring_moves_a_cascade_by_under_a_texel_and_keeps_its_size() {
+        let camera = Vec3::new(260.0, 3.0, -150.0);
+        let cascade = bevy_cascade(Vec3::new(0.4, 0.7, -0.6), camera);
+        let anchored = anchored_cascade(&cascade, shadow_anchor(camera));
+        let moved = cascade
+            .world_from_cascade
+            .w_axis
+            .distance(anchored.world_from_cascade.w_axis);
+        assert!(moved <= cascade.texel_size, "{moved}");
+        assert_eq!(anchored.clip_from_cascade, cascade.clip_from_cascade);
+        // The anchor itself sits on a texel corner or centre line of the new grid.
+        let at = anchored
+            .clip_from_world
+            .project_point3(shadow_anchor(camera))
+            .truncate()
+            * 1024.0;
+        let centre = anchored
+            .clip_from_world
+            .project_point3(anchored.world_from_cascade.w_axis.truncate())
+            .truncate()
+            * 1024.0;
+        let off = at - centre;
+        assert!((off - off.round()).abs().max_element() < 1e-2, "{off}");
+        // Walking within the anchor's cell keeps the anchor.
+        assert_eq!(
+            shadow_anchor(camera),
+            shadow_anchor(camera + Vec3::new(2.0, 0.5, -1.0))
+        );
     }
 }
 
