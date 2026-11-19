@@ -15,11 +15,15 @@
 //! times a second. A whole storm coming in rewrites the materials sixteen
 //! times, not twelve hundred.
 //!
+//! The particles' wind, [`AshlarParticleWind`], rises with the storm too,
+//! from a breeze to a gale along the trees' wind, so chimney smoke leans and
+//! tears. It is one vector and is written every frame.
+//!
 //! Keys: `T` pauses and resumes the day, `[` and `]` move it an hour, `N`
 //! jumps between noon and 23:00, `R` brings the storm in or out.
 use std::f32::consts::{PI, TAU};
 
-use ashlar_bevy::prelude::{AshlarAtmosphere, AshlarWetness, AshlarWind};
+use ashlar_bevy::prelude::{AshlarAtmosphere, AshlarParticleWind, AshlarWetness, AshlarWind};
 use bevy::prelude::*;
 
 use crate::{
@@ -177,6 +181,19 @@ pub fn wind_at(t: f32) -> AshlarWind {
     }
 }
 
+/// The wind smoke and dust drift in, metres a second: a breeze when dry, a
+/// gale in the full storm.
+pub const PARTICLE_WIND: [f32; 2] = [1.2, 6.0];
+
+/// The wind the particles drift in `t` of the way into the storm, along the
+/// trees' wind: `PARTICLE_WIND` from a breeze to a gale.
+#[must_use]
+pub fn particle_wind_at(t: f32, wind: &AshlarWind) -> AshlarParticleWind {
+    let along = wind.direction.normalize_or_zero();
+    let speed = mix(PARTICLE_WIND[0], PARTICLE_WIND[1], t.clamp(0.0, 1.0));
+    AshlarParticleWind(Vec3::new(along.x, 0.0, along.y) * speed)
+}
+
 /// Registers the clock, the weather and the systems that drive the sky.
 pub fn plugin(app: &mut App) {
     app.init_resource::<DayCycle>()
@@ -184,10 +201,28 @@ pub fn plugin(app: &mut App) {
         .init_resource::<AshlarAtmosphere>()
         .insert_resource(AshlarWetness::dry())
         .insert_resource(AshlarWind::default())
+        .init_resource::<AshlarParticleWind>()
         .add_systems(
             Update,
-            (keys, advance_day, advance_weather, write_atmosphere).chain(),
+            (
+                keys,
+                advance_day,
+                advance_weather,
+                blow_particles,
+                write_atmosphere,
+            )
+                .chain(),
         );
+}
+
+/// The particles' wind follows the storm as it comes in, every frame: it is
+/// one vector, and nothing is rewritten for it.
+fn blow_particles(
+    weather: Res<Weather>,
+    wind: Res<AshlarWind>,
+    mut particles: ResMut<AshlarParticleWind>,
+) {
+    particles.set_if_neq(particle_wind_at(weather.level, &wind));
 }
 
 fn keys(

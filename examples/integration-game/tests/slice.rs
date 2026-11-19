@@ -6,7 +6,7 @@ use std::sync::Arc;
 use ashlar_bevy::{
     ashlar::{Axis, JointKind, prop::PropCollider},
     prelude::{
-        AshlarAtmosphere, AshlarBroken, AshlarCollider, AshlarColliders, AshlarFilm,
+        AshlarAtmosphere, AshlarBroken, AshlarCollider, AshlarColliders, AshlarFilm, AshlarHaze,
         AshlarInteriorLight, AshlarJoint, AshlarJointColliders, AshlarSkyMaterial,
         AshlarSpawnBeyond, AshlarSpawned, AtmosphereKeyLight,
     },
@@ -60,8 +60,9 @@ fn view() -> (App, Entity) {
 }
 
 /// One frame natively and in a browser: the camera asks for `Hdr`, SSAO and
-/// its two prepasses, the sky's environment light and the day's bloom, and
-/// the sun has three cascades to 150 m.
+/// its two prepasses, the sky's environment light, the day's bloom and the
+/// look's haze, and the sun has the measured cascades: three to 150 m, the
+/// first to 6 m.
 #[test]
 fn the_view_asks_for_the_desktop_frame() {
     let (mut app, camera) = view();
@@ -74,6 +75,13 @@ fn the_view_asks_for_the_desktop_frame() {
     assert!(entity.contains::<GeneratedEnvironmentMapLight>());
     assert_eq!(entity.get::<Msaa>(), Some(&Msaa::Off));
     assert!(entity.contains::<Bloom>(), "soft blooms by day");
+    let haze = entity.get::<AshlarHaze>().expect("the camera carries haze");
+    assert_eq!(
+        *haze,
+        integration_game::air::haze_for(&Look::soft().air, 0.0, 0.0, 0.0),
+        "soft's street haze by day"
+    );
+    assert!(!haze.is_off());
     assert_eq!(directional_lights(&mut app), 1, "the sun only");
     let cascades: Vec<Vec<f32>> = app
         .world_mut()
@@ -86,8 +94,18 @@ fn the_view_asks_for_the_desktop_frame() {
     };
     assert_eq!(bounds.len(), 3, "three cascades: {bounds:?}");
     assert!(
+        (bounds[0] - 6.0).abs() < 1e-3,
+        "the first ends at 6 m: {bounds:?}"
+    );
+    assert!(
         (bounds[2] - 150.0).abs() < 1e-3,
         "the last ends at 150 m: {bounds:?}"
+    );
+    assert_eq!(
+        app.world()
+            .resource::<bevy::light::DirectionalLightShadowMap>()
+            .size,
+        2048
     );
 }
 
@@ -356,12 +374,75 @@ fn the_tour_takes_each_shot_in_each_look() {
 }
 
 #[test]
+fn the_flicker_check_counts_in_plain_unless_told_otherwise() {
+    let check = Options {
+        flicker: Some("flicker".into()),
+        ..Options::default()
+    };
+    assert_eq!(check.start_look(), Some("plain"));
+    let soft = Options {
+        look: Some("soft".into()),
+        ..check.clone()
+    };
+    assert_eq!(soft.start_look(), Some("soft"), "`--look` wins");
+    assert_eq!(
+        Options::default().start_look(),
+        None,
+        "play starts in the default"
+    );
+    assert_eq!(
+        check.mode(),
+        integration_game::capture::Mode::Flicker { ceiling: None },
+        "each shot's own ceiling"
+    );
+}
+
+#[test]
+fn the_flicker_check_fails_the_old_cascades_and_every_whole_frame_step() {
+    use integration_game::capture::{FLICKER_STEP, FlickerFault, flicker_ceiling, judge_flicker};
+    // Counts in `plain`, the chosen cascades against the old (3, the first
+    // to 16 m), as the review measured them.
+    let sun = flicker_ceiling("sun-patch");
+    let beam = flicker_ceiling("beam");
+    assert_eq!(judge_flicker(&[960; 4], sun), Ok(960));
+    assert_eq!(
+        judge_flicker(&[2076; 4], sun),
+        Err(FlickerFault::Over(2076))
+    );
+    assert_eq!(judge_flicker(&[681; 4], beam), Ok(681));
+    assert_eq!(
+        judge_flicker(&[1008; 4], beam),
+        Err(FlickerFault::Over(1008))
+    );
+    // In `soft` the old cascades measured 610 on `sun-patch`: a ceiling that
+    // passes it holds nothing there.
+    assert!(
+        sun < 2076 && 610 < sun,
+        "the plain ceiling is between the cascades"
+    );
+    // A pair that steps the whole frame fails the shot; it is not dropped
+    // for the least pair, which passed `[377, 377, 377, 20555]` before.
+    assert!(FLICKER_STEP > sun && FLICKER_STEP < 10_936);
+    for counts in [
+        [377, 377, 377, 20555],
+        [19891, 19891, 377, 377],
+        [10936, 853, 853, 10936],
+    ] {
+        assert!(
+            matches!(judge_flicker(&counts, sun), Err(FlickerFault::Step(_))),
+            "{counts:?}"
+        );
+    }
+    assert_eq!(judge_flicker(&[], sun), Err(FlickerFault::NoPairs));
+}
+
+#[test]
 fn the_tour_names_every_shot_once_and_the_new_ones() {
     let names: Vec<String> = integration_game::capture::tour()
         .into_iter()
         .map(|shot| shot.name)
         .collect();
-    assert_eq!(names.len(), 44);
+    assert_eq!(names.len(), 50);
     let mut unique = names.clone();
     unique.sort();
     unique.dedup();
@@ -374,6 +455,12 @@ fn the_tour_names_every_shot_once_and_the_new_ones() {
         "brick-stair-night",
         "handover-58-day",
         "handover-62-day",
+        "beam",
+        "motes",
+        "hearth-fire",
+        "candle",
+        "chimney",
+        "chimney-storm",
     ] {
         assert!(names.iter().any(|n| n == name), "{name}");
     }

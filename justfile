@@ -114,11 +114,17 @@ conformance *args:
 # test needs no GPU and runs in normal CI. Two of the default build's cases,
 # `..._held_to_the_browser_floor`, open this machine's adapter held to
 # `ashlar_bevy::browser::BROWSER_LIMITS` and the features a browser can report.
+#
+# Then the air's studios: the particle simulation read back against its CPU
+# mirror, motes in a beam, a window's beam in haze, a lamp's haze kept behind
+# its wall, soft particles against a wall, and the particles on a device held
+# to the browser floor. `ASHLAR_AIR_DUMP=<dir>` writes each capture as a PNG.
 [doc('GPU: render fixed studios offscreen and assert on the pixels.')]
 draw *args:
     cargo test -p ashlar-bevy --test draw -- --ignored --nocapture --test-threads 1 {{args}}
     cargo test -p ashlar-bevy --features shader --test draw -- --ignored --nocapture --test-threads 1 {{args}}
     cargo test -p ashlar-bevy --features strands --test draw -- --ignored --nocapture --test-threads 1 {{args}}
+    cargo test -p ashlar-bevy --test air -- --ignored --nocapture --test-threads 1 {{args}}
 
 # The browser floor: every ashlar pipeline on wgpu's noop device, held to
 # `ashlar_bevy::browser::BROWSER_LIMITS` and `FLOOR_FEATURES`, the handheld
@@ -136,8 +142,10 @@ webgpu *args:
     git grep --untracked -n -i 'web[g]l' -- ':!CHANGELOG.md' ':!ROADMAP.md' ':!docs/adr/00[0-9][0-9]-*'; test $? -eq 1
 
 # The browser builds in headless Chrome on this machine's GPU: every ashlar
-# shader stage compiled by the browser's own compiler, then the template game
-# and two demo scenes drawn. It needs `npm install` in tools/web-probe once,
+# shader stage compiled by the browser's own compiler, Bevy's haze and the
+# particle compute shader among them, then the template game with its haze
+# and particles drawn, and three demo scenes, the timber cottage's smoke on
+# both tiers. It needs `npm install` in tools/web-probe once,
 # and `just slice-web` and `just site` first. Minutes of CPU and the GPU, so
 # neither CI nor the gate runs it.
 [doc('Headless Chrome on the GPU: every ashlar shader compiled by the browser, then the slice and the demo drawn.')]
@@ -145,7 +153,7 @@ browser-check:
     ASHLAR_WGSL_DUMP=target/webgpu/wgsl cargo test -p ashlar-bevy --features strands --test webgpu_limits -- --test-threads 1 every_ashlar_pipeline_validates_and_writes_wgsl
     node tools/web-probe/shaders.mjs target/webgpu/wgsl
     node tools/web-probe/smoke.mjs --app slice --dist target/slice/dist --angle vulkan
-    node tools/web-probe/smoke.mjs --dist target/web/dist --assets target/web/assets --angle vulkan --scenes stone-bridge,interior:phone
+    node tools/web-probe/smoke.mjs --dist target/web/dist --assets target/web/assets --angle vulkan --scenes stone-bridge,interior:phone,timber-cottage,timber-cottage:phone
 
 # The scenes the web demo does not carry whose budgets `just budgets` also
 # holds: the villa and the world scenes. budgets.rs lists the same six.
@@ -204,8 +212,8 @@ slice *args:
     cargo run --release -p integration-content
     cargo run --release -p integration-game -- {{args}}
 
-# The template game's 44 tour stills into target/slice/tour, headless.
-[doc("The template game's 44 tour stills into target/slice/tour, headless.")]
+# The template game's 50 tour stills into target/slice/tour, headless.
+[doc("The template game's 50 tour stills into target/slice/tour, headless.")]
 slice-tour *args:
     cargo run --release -p integration-content
     cargo run --release -p integration-game -- --tour target/slice/tour {{args}}
@@ -216,6 +224,38 @@ slice-tour *args:
 [doc("The template game's tour in each look, with side-by-side stills, into target/slice/looks.")]
 slice-looks *args:
     cargo run --release -p integration-game -- --tour target/slice/looks --looks plain,soft,heavy {{args}}
+
+# The six air stills in each look into target/slice/air: the sun's beam and
+# the motes in it, a hearth and a candle by night, and the chimneys by day
+# and in a storm. Each is taken after six settled seconds of particles, so a
+# still with no tree in its window is the same on every run.
+[doc("The template game's air stills, beam, motes, fires and smoke, in each look, into target/slice/air.")]
+slice-air *args:
+    cargo run --release -p integration-content
+    cargo run --release -p integration-game -- --tour target/slice/air --shots beam,motes,hearth-fire,candle,chimney,chimney-storm --looks plain,soft,heavy {{args}}
+
+# The shadow flicker in the sunlit room: `sun-patch` and `beam` taken one
+# frame of the day apart with every other clock stopped, the changed pixels
+# counted into target/slice/flicker in the `plain` look. It fails when a pair
+# of a shot changes more pixels than the shot's ceiling
+# (`capture::FLICKER_CEILINGS`), or a pair steps the whole frame;
+# `--flicker-ceiling N` sets one ceiling for all, `--look soft` counts in soft.
+[doc('Count the sun shadow flicker in the sunlit room and fail past the ceiling.')]
+slice-flicker *args:
+    cargo run --release -p integration-content
+    cargo run --release -p integration-game -- --flicker target/slice/flicker --shots sun-patch,beam {{args}}
+
+# What the air costs: 300 frames of four shots with the haze and every
+# emitter taken away, then with them, into target/slice/air-cost/time.jsonl,
+# one line a shot and run with the median and 95th-percentile frame and each
+# GPU span. `just air-cost --size 2560x1600` draws them larger, for when the
+# frame is bound by the CPU.
+[doc('Time four shots with the air off and on into target/slice/air-cost/time.jsonl.')]
+air-cost *args:
+    cargo run --release -p integration-content
+    rm -f target/slice/air-cost/time.jsonl
+    cargo run --release -p integration-game -- --time target/slice/air-cost --shots beam,hearth-fire,chimney,green --air off {{args}}
+    cargo run --release -p integration-game -- --time target/slice/air-cost --shots beam,hearth-fire,chimney,green --air on {{args}}
 
 # The template game for the browser: the content step with its
 # block-compressed copy, then trunk into target/slice/dist with the assets

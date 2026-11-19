@@ -416,6 +416,14 @@ fn the_game_and_the_content_agree_on_their_landmarks() {
     );
     pair(landmarks::KEEP, settlement::KEEP, "KEEP");
     pair(landmarks::KEEP_GATE, settlement::KEEP_GATE, "KEEP_GATE");
+    // The keep's smoke hangs at the game's copy of its chimney top.
+    for axis in 0..3 {
+        close(
+            landmarks::KEEP_CHIMNEY[axis],
+            settlement::KEEP_CHIMNEY[axis],
+            "KEEP_CHIMNEY",
+        );
+    }
     for (game, content) in landmarks::HOUSE_DOORS.iter().zip(houses::HOUSE_DOORS) {
         pair(*game, content, "HOUSE_DOORS");
     }

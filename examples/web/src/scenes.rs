@@ -18,14 +18,23 @@
 //! `AshlarPlugin` for abrupt ones instead (see `ashlar_bevy::baked`), and
 //! nothing here has to know: Bevy culls to either kind, and the views only
 //! take a range off and put it back.
+//!
+//! A scene that places chimney pots smokes from them: one
+//! [`AshlarEmitter`] at the mouth of each `chimney_pot` placement, found in
+//! the cooked file's placements as it spawns, under the scene's root so it
+//! goes with the scene. Only the timber cottage has any. The preset is a copy
+//! of the template game's chimney smoke, kept here so the demo shows what a
+//! game writes for itself. No scene has haze.
 use std::collections::HashMap;
 use std::io::Read;
 
+use ashlar::CookedInstance;
 use ashlar_bevy::{
     anti_tiling::{AntiTilingMaterial, ashlar_surface},
     prelude::{
-        AshlarBuilding, AshlarBuildingSpawned, AshlarFailed, AshlarPiece, AshlarShadowCaster,
-        BakedBuildingAsset, MaterialLibraryAsset, NoPortalCulling,
+        AshlarBuilding, AshlarBuildingSpawned, AshlarEffect, AshlarEmitter, AshlarFailed,
+        AshlarPiece, AshlarShadowCaster, BakedBuildingAsset, MaterialLibraryAsset, NoPortalCulling,
+        ParticleBlend, ParticleLight, ParticleSprite, SpawnShape,
     },
 };
 use bevy::{
@@ -61,6 +70,7 @@ pub(crate) fn plugin(app: &mut App) {
                 apply_view,
                 portal_culling_follows_view,
                 apply_emission,
+                smoke_follows_view,
                 show_mode,
             )
                 .chain(),
@@ -456,6 +466,19 @@ fn spawned(
             ))
             .id();
         commands.entity(message.entity).add_child(ground);
+        for plume in plumes(&cooked.instances) {
+            let smoke = commands
+                .spawn((
+                    Smoke {
+                        storey: plume.storey,
+                    },
+                    AshlarEmitter::new(smoke(view.night), plume.seed)
+                        .with_distances(SMOKE_DRAW, SMOKE_SIM),
+                    Transform::from_translation(plume.at),
+                ))
+                .id();
+            commands.entity(message.entity).add_child(smoke);
+        }
         status.load = Load::Ready;
         status.info = Some(Info {
             storeys,
@@ -684,6 +707,138 @@ fn apply_emission(
     }
 }
 
+/// How far a chimney pot's mouth stands above its placement's origin, in
+/// metres: the timber cottage's `cottage:chimney-pot` is 0.50 m tall from its
+/// foot.
+const POT_MOUTH: f32 = 0.50;
+
+/// The id every chimney pot's placement carries.
+const POT_ID: &str = "chimney_pot";
+
+/// How far from the camera a plume is drawn, and how far it is simulated, in
+/// metres. A plume is seen from across the scene, so both reach well past the
+/// orbit.
+const SMOKE_DRAW: f32 = 300.0;
+const SMOKE_SIM: f32 = 320.0;
+
+/// Smoke's colour, a brownish grey, as the template game's.
+const SMOKE: [f32; 3] = [0.17, 0.155, 0.14];
+
+/// The sky's fill on smoke, in cd/m² per unit of colour, by day and by night.
+const SMOKE_FILL: [f32; 2] = [2000.0, 6.0];
+
+/// One plume: where it rises in the building's frame, the seed its particles
+/// come from, and the storey its pot stands on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Plume {
+    at: Vec3,
+    seed: u32,
+    storey: Option<i32>,
+}
+
+/// A plume the scene hung, with the storey of its pot, so a storey cut can
+/// hide it with the roof it rises from.
+#[derive(Component, Clone, Copy, Debug)]
+struct Smoke {
+    storey: Option<i32>,
+}
+
+/// The plumes of a building's placements: one at the mouth of each chimney
+/// pot, [`POT_MOUTH`] up its placement's frame. The seed is a hash of the
+/// placement's id, so a plume makes the same smoke however the file orders
+/// its placements.
+fn plumes(instances: &[CookedInstance]) -> Vec<Plume> {
+    instances
+        .iter()
+        .filter(|instance| instance.id.contains(POT_ID))
+        .map(|instance| Plume {
+            at: instance
+                .pose
+                .transform_point(ashlar::glam::DVec3::new(0.0, f64::from(POT_MOUTH), 0.0))
+                .as_vec3(),
+            seed: seed_of(&instance.id),
+            storey: instance.storey,
+        })
+        .collect()
+}
+
+/// FNV-1a of `id`: a seed that depends on the name alone.
+fn seed_of(id: &str) -> u32 {
+    id.bytes().fold(0x811c_9dc5_u32, |hash, byte| {
+        (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+    })
+}
+
+/// Chimney smoke, copied from the template game's preset for a dry day:
+/// six puffs a second that rise, spread, drift with the wind and grow from
+/// 0.4 m to 2.4 m over five to eight seconds, lit by the sun and the lamps,
+/// with the sky's fill by day or by night.
+fn smoke(night: bool) -> AshlarEffect {
+    let fill = SMOKE_FILL[usize::from(night)];
+    let [r, g, b] = SMOKE;
+    AshlarEffect {
+        rate: 6.0,
+        lifetime: [5.0, 8.0],
+        capacity: 110,
+        prewarm: 8.0,
+        shape: SpawnShape::Disc { radius: 0.15 },
+        direction: Vec3::Y,
+        spread: 0.2,
+        speed: [0.8, 1.2],
+        acceleration: Vec3::new(0.0, 0.5, 0.0),
+        drag: 0.4,
+        wind: 1.0,
+        turbulence: [0.4, 1.5],
+        size: [0.4, 2.4],
+        size_jitter: 0.25,
+        colour: [
+            LinearRgba::new(r, g, b, 0.55),
+            LinearRgba::new(r, g, b, 0.0),
+        ],
+        emissive: 0.0,
+        fade: [0.08, 0.3],
+        sprite: ParticleSprite::Puff,
+        blend: ParticleBlend::Alpha,
+        light: ParticleLight {
+            sun: 1.0,
+            lamps: 1.0,
+            ambient: LinearRgba::rgb(fill, fill, fill),
+        },
+        soft: 0.5,
+        bounds: 12.0,
+    }
+}
+
+/// Keep each plume with the roof it rises from and the hour: hidden with the
+/// exterior or under a storey cut below its pot, and filled by the sky by day
+/// or by night. Its ring keeps its size, so a change of hour does not hang it
+/// again.
+fn smoke_follows_view(
+    view: Res<View>,
+    added: Query<(), Added<Smoke>>,
+    mut plumes: Query<(&Smoke, &mut AshlarEmitter, &mut Visibility)>,
+) {
+    if !view.is_changed() && added.is_empty() {
+        return;
+    }
+    let fill = SMOKE_FILL[usize::from(view.night)];
+    let ambient = LinearRgba::rgb(fill, fill, fill);
+    for (smoke, mut emitter, mut visibility) in &mut plumes {
+        if emitter.effect.light.ambient != ambient {
+            emitter.effect.light.ambient = ambient;
+        }
+        let shown = !view.hide_exterior
+            && view
+                .max_storey
+                .is_none_or(|cut| smoke.storey.is_none_or(|storey| storey <= cut));
+        visibility.set_if_neq(if shown {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        });
+    }
+}
+
 /// Hide the scene while the material stage is up.
 fn show_mode(mode: Res<Mode>, mut roots: Query<&mut Visibility, With<SceneRoot>>) {
     let wanted = if *mode == Mode::Scenes {
@@ -707,5 +862,98 @@ mod tests {
         assert_eq!(drawn_at(&levels, 60.0), 1);
         assert_eq!(drawn_at(&levels, 1000.0), 2);
         assert_eq!(drawn_at(&[], 10.0), 0);
+    }
+
+    /// A placement of `part` at `at` on `storey`.
+    fn placed(id: &str, part: &str, at: [f64; 3], storey: Option<i32>) -> CookedInstance {
+        CookedInstance {
+            id: id.to_owned(),
+            part: part.to_owned(),
+            pose: ashlar::Pose::at(at),
+            storey,
+            palette: 0,
+            replaces: Vec::new(),
+            shadow: false,
+        }
+    }
+
+    /// Every plume of the cooked placements of `scene` as `just site` staged
+    /// it, or `None` where it has not been staged.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn staged(scene: &str) -> Option<(Vec<Plume>, Vec<CookedInstance>)> {
+        let path = format!("{}/buildings/{scene}.ashlar.gz", crate::NATIVE_ASSETS);
+        let gzipped = std::fs::read(path).ok()?;
+        let mut bytes = Vec::new();
+        flate2::read::GzDecoder::new(gzipped.as_slice())
+            .read_to_end(&mut bytes)
+            .expect("a staged scene inflates");
+        let cooked = ashlar::CookedBuilding::read(&bytes).expect("a staged scene reads");
+        Some((plumes(&cooked.instances), cooked.instances))
+    }
+
+    #[test]
+    fn the_timber_cottage_smokes_from_both_pots() {
+        // The cottage's chimney, its two pots and its hearth, placed as its
+        // recipe places them: only the pots smoke, each from its mouth.
+        let instances = [
+            placed("chimney", "cottage:chimney", [9.86, 0.0, 2.10], Some(2)),
+            placed(
+                "chimney_pot_a",
+                "cottage:chimney-pot",
+                [10.13, 10.12, 1.91],
+                Some(2),
+            ),
+            placed(
+                "chimney_pot_b",
+                "cottage:chimney-pot",
+                [10.13, 10.12, 2.29],
+                Some(2),
+            ),
+            placed(
+                "parlour_hearth",
+                "cottage:parlour-hearth",
+                [4.0, 0.0, 2.0],
+                Some(0),
+            ),
+        ];
+        let found = plumes(&instances);
+        assert_eq!(found.len(), 2, "{found:?}");
+        for (plume, pot) in found.iter().zip(&instances[1..3]) {
+            let mouth = pot.pose.translation.as_vec3() + Vec3::Y * POT_MOUTH;
+            assert!(plume.at.distance(mouth) < 1e-4, "{plume:?} against {mouth}");
+            assert_eq!(plume.storey, Some(2));
+            assert_eq!(plume.seed, seed_of(&pot.id));
+        }
+        assert_ne!(found[0].seed, found[1].seed, "two plumes, two seeds");
+        // The seed is the name's, wherever the file lists it.
+        let mut turned = instances.clone();
+        turned.reverse();
+        let mut again = plumes(&turned);
+        again.reverse();
+        assert_eq!(again, found);
+
+        // The cottage `just site` staged, where it has staged one: two
+        // plumes, each at the mouth of a pot, and no other scene smokes.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((found, instances)) = staged("timber-cottage") {
+            assert_eq!(found.len(), 2, "{found:?}");
+            for plume in &found {
+                assert!(
+                    instances.iter().any(|pot| pot.part == "cottage:chimney-pot"
+                        && plume
+                            .at
+                            .distance(pot.pose.translation.as_vec3() + Vec3::Y * POT_MOUTH)
+                            < 1e-4),
+                    "{plume:?} is at no pot's mouth"
+                );
+            }
+            for scene in catalog::SCENES {
+                if scene.name != "timber-cottage"
+                    && let Some((found, _)) = staged(scene.name)
+                {
+                    assert!(found.is_empty(), "{} smokes: {found:?}", scene.name);
+                }
+            }
+        }
     }
 }

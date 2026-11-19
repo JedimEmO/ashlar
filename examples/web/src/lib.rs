@@ -250,6 +250,16 @@ fn add_host_plugins(app: &mut App, file_path: String, headless: bool) {
     .add_plugins(bevy_egui::EguiPlugin::default());
 }
 
+/// The breeze smoke drifts in, in metres per second, as the template game's on
+/// a dry day.
+const SMOKE_BREEZE: f32 = 1.2;
+
+/// The wind particles drift in: [`SMOKE_BREEZE`] along the trees' wind.
+fn smoke_wind(wind: &ashlar_bevy::prelude::AshlarWind) -> ashlar_bevy::prelude::AshlarParticleWind {
+    let along = wind.direction.normalize_or_zero();
+    ashlar_bevy::prelude::AshlarParticleWind(Vec3::new(along.x, 0.0, along.y) * SMOKE_BREEZE)
+}
+
 /// Build the app.
 pub fn app(options: Options) -> App {
     let scene = options
@@ -294,8 +304,10 @@ pub fn app(options: Options) -> App {
     .insert_resource(options.quality)
     .insert_resource(options.maps)
     // The library's own breeze, which sways the banners and lanterns and
-    // the trees' canopies.
+    // the trees' canopies, and the same breeze for the cottage's smoke to
+    // lean in.
     .insert_resource(ashlar_bevy::prelude::AshlarWind::default())
+    .insert_resource(smoke_wind(&ashlar_bevy::prelude::AshlarWind::default()))
     .insert_resource(if options.material.is_some() {
         Mode::Materials
     } else {
@@ -310,7 +322,8 @@ pub fn app(options: Options) -> App {
         articulated::plugin(options.doors, options.break_all),
     ));
     if options.quality == Quality::Handheld {
-        app.insert_resource(ashlar_bevy::prelude::SurfaceQuality::HANDHELD);
+        app.insert_resource(ashlar_bevy::prelude::SurfaceQuality::HANDHELD)
+            .insert_resource(ashlar_bevy::prelude::AshlarParticleBudget::HANDHELD);
     }
     if !headless {
         app.add_plugins(ui::plugin);

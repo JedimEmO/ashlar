@@ -35,6 +35,9 @@ You start on the road facing east.
   The lamp is `src/lights.rs`: up to 28 lights in the rooms nearest you, three of them casting shadows, in the browser as natively, and the exposure opens a little when you step inside.
 - A play layer on top: a crosshair and a label that names what you look at, chests to search, three readable books,
   a locked keep and the key to it, crates and a wall that break, fatigue that jumps spend and rest restores, and a day count.
+- Air: haze the sun's beams and the shadowed lamps' cones show in, flames and sparks in every hearth and range, candle flames by night,
+  smoke from every chimney in the village, and dust in the rooms you are in, in `src/air.rs`.
+  The haze and the dust are the look's, and `plain` has neither.
 - Portal culling on every building, with the HUD saying how many rooms it hides.
 - A day that runs in 24 minutes, and a storm that comes in over twenty seconds.
 - A loading screen that holds until every file is in and every chunk in range is spawned.
@@ -70,26 +73,34 @@ Switch `P` off at the cottage's front door to see what the culler hides.
 
 | Option | Does |
 | --- | --- |
-| `--handheld` | `SurfaceQuality::HANDHELD`: no stochastic lattice, no parallax |
+| `--handheld` | `SurfaceQuality::HANDHELD`: no stochastic lattice, no parallax, and `AshlarParticleBudget::HANDHELD` with no haze |
 | `--look NAME` | Start in a look, `soft` by default |
-| `--tour DIR` | Take the tour's 44 stills into `DIR` and exit |
+| `--tour DIR` | Take the tour's 50 stills into `DIR` and exit |
 | `--looks a,b,c` | With `--tour`, take each still in each look, and put them side by side in `<still>.compare.png` |
 | `--shots a,b` | With `--tour`, take only the stills named |
 | `--play-tour DIR` | Take eight stills of the play layer, HUD drawn, into `DIR` and exit |
 | `--screenshot PATH` | Take one still and exit; `--shot NAME` picks one of the tour's |
 | `--at X,Z`, `--yaw DEG`, `--pitch DEG`, `--lift M`, `--hour H`, `--storm 0\|1`, `--doors open\|shut` | Take any still |
+| `--air on\|off` | The haze and every emitter, on by default; `off` for an A/B |
+| `--flicker DIR` | Count the shadow flicker of each shot named by `--shots`, one frame of the day apart, and fail past `--flicker-ceiling N` (by default each shot's own, 1,200 on `sun-patch` and 850 on `beam`) or when a pair steps the whole frame; it starts in `plain` unless `--look` is given |
+| `--time DIR` | Time 300 frames of each shot into `DIR/time.jsonl` |
+| `--size WxH` | Draw the stills and the timing at another size |
+| `--cascades COUNT,FIRST[,MAP[,DEPTH,NORMAL]]` | Try other sun shadow cascades |
 
 `just slice --handheld` passes the options through.
 The stills are 1280 by 800, taken headless on a manual clock of a sixtieth of a second.
-Each waits for what the loading screen waits for, and then for 30 frames, and a still that is not ready after 6,000 frames fails the run.
+Each waits for what the loading screen waits for and the pipelines it draws with, the particles' compute pipeline among them,
+then settles the particles for six seconds of `AshlarClock` and holds the clock, then waits 30 frames; a still that is not ready after 6,000 frames fails the run.
 The tour is the slice's nine, `spawn`, `green`, `cottage-door`, `cottage-inside`, `bridge`, `keep-gate`, `far-view`, `night` and `storm`,
 and 35 of the houses (`capture::houses_tour`): `houses-street` and `baker-door`; for each house `<house>-window-out`, `-window-in-day` and `-window-in-night`;
 a room of each kind (`stone-kitchen`, `stone-bedroom`, `stone-bath`, `stone-store`, `cottage-living`, `brick-stair`, `brick-study`, `baker-bath`) and the adobe cottage inside and by night;
 `stone-bedroom-night` and `village-night`; `handover-58` and `handover-62`, a lit window just inside the 60 m handover to the far pane and just past it, and `handover-58-day` and `handover-62-day`;
 and `stone-kitchen-night`, `cottage-living-night`, `sun-patch`, `hearth-night` and `brick-stair-night`.
+The last six are the air's: `beam`, the sun patch's shaft, `motes` across it, `hearth-fire` and `candle` by night, and `chimney` and `chimney-storm` from south of the green.
 They run without the play layer, so they draw what the slice drew before it had one.
 The play tour's eight are `play-door`, `play-container`, `play-read`, `play-inventory`, `play-locked`, `play-broken`, `play-rest` and `play-night`.
 `just slice-tour` writes them into `target/slice/tour`, and `just slice-looks` writes them in all three looks into `target/slice/looks`.
+`just slice-air` takes the air's six in all three looks, `just slice-flicker` the flicker check on `sun-patch` and `beam`, and `just air-cost` the timing with the air off and on.
 
 ## In the browser
 
@@ -103,7 +114,7 @@ The second serves it on port 8081.
 You need `trunk` and the `wasm32-unknown-unknown` target.
 Open `http://localhost:8081/` in a browser with WebGPU, walk to the bridge, and read the console.
 
-The browser draws the frame the desktop draws: `Hdr`, SSAO, the sky's environment light, three shadow cascades, the 28 room lights with their shadows, bloom and the film pass.
+The browser draws the frame the desktop draws: `Hdr`, SSAO, the sky's environment light, three shadow cascades, the 28 room lights with their shadows, the haze, the particles, bloom and the film pass.
 Bevy's `webgpu` feature is the only browser backend the manifest names; its `default` features are written out without the GL backend that `default_platform` brings.
 `just slice-web` on 2026-11-19 wrote a module of 42,920,330 bytes raw and 13,125,565 gzipped, with wasm-opt at `-Oz`.
 
@@ -128,6 +139,7 @@ Without opening a browser, `cargo check --target wasm32-unknown-unknown -p integ
 | `src/look.rs` | The three looks, `F4`, and the systems that dress the camera, the sun, the sky's light and the indoor bounce |
 | `src/lights.rs` | The room lights near the camera, kept in their rooms, and the exposure that opens indoors |
 | `src/fixtures.rs` | Where each light goes, read from a building's cooked furniture ids and its rooms |
+| `src/air.rs` | The haze by look, hour and weather, and the fires, smoke and dust, read from the same ids and rooms |
 | `src/hud.rs` | The loading test, the loading screen and the debug line |
 | `src/play/` | The game on top: `target`, `things`, `items`, `texts`, `fatigue`, `rest`, `breaking`, `ui` and `stills` |
 | `src/capture.rs` | The stills |
@@ -145,6 +157,7 @@ Keep it and write your own rows in `play/things.rs`, or delete it: remove `src/p
 What is left is the walk, with `E` on the nearest door.
 The room lights are two modules and a few lines in `lib.rs`, `pub mod lights;`, `pub mod fixtures;` and `lights::plugin`; copy them, replace them or delete both.
 The look writes `lights::Lamps`, and the lights read it, so a game without the look keeps the lights' default, `soft`.
+The air is `pub mod air;` and `air::plugin`, and reads the fixtures, the lights' `RoomSight` and the look's `AirLook`; delete it and nothing else changes.
 Keep `walk.rs` if you have no physics engine, and drop it and build colliders from `AshlarColliders` and `AshlarJointColliders` if you have one.
 Run `cargo tree -e normal -p integration-game` against your copy; it should list neither `ashlar-manifold` nor `ashlar-material`.
 
@@ -157,5 +170,8 @@ Shards from a broken crate fall and rest but do not collide with each other.
 The storm has no falling rain.
 Room lights without a shadow leak a little: two rooms seen at once, both lit and neither shadowed, light each other, and an unshadowed pendant upstairs lights the walls below it through the ceiling.
 Only three shadow units go round, so from the street that is every room seen past the nearest few.
-The grain and the flicker depend on how many frames a still waited, so two runs of one still can differ.
+Trees sway by Bevy's own clock, so a still with a tree in it can differ between runs; the rest of a still is held by `AshlarClock`.
+The sun's shadow still flickers a little at the edges of a sun patch as the day turns, and the haze bands a little without a temporal filter.
+In `soft` and `heavy` the day's bloom steps the whole picture by about 3 % now and then, for a reason we have not found.
+Only shadowed lights scatter in the haze, so a fire glows by its flames and not in the air.
 The walker wades the river and treats a cliff as a solid hull.

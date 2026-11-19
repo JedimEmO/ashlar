@@ -47,10 +47,11 @@ use ashlar_bevy::{
     },
     portals::visible_rooms_with_shut,
     prelude::{
-        AshlarBuilding, AshlarShutPortals, AshlarSpaces, AshlarSpawnBeyond, BakedBuildingAsset,
+        AshlarBuilding, AshlarClock, AshlarShutPortals, AshlarSpaces, AshlarSpawnBeyond,
+        BakedBuildingAsset,
     },
 };
-use bevy::{camera::Exposure, prelude::*};
+use bevy::{camera::Exposure, light::VolumetricLight, prelude::*};
 
 use crate::{
     SliceCamera,
@@ -331,11 +332,45 @@ pub struct LightsHung;
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Indoors(pub bool);
 
+/// Which rooms near the camera it can see, as [`rank_lights`] worked it out
+/// this frame. The air reads it, so a fire in a room the portals hide is
+/// hidden by the same rule as its light.
+#[derive(Resource, Clone, Debug, Default, PartialEq)]
+pub struct RoomSight {
+    /// The root and the room the camera stands in, and that room's floor
+    /// height in its building's frame.
+    pub within: Option<(Entity, String, f64)>,
+    /// The rooms each root within [`RoomLights::reach`] shows through its
+    /// open portals.
+    pub seen: HashMap<Entity, HashSet<String>>,
+}
+
+impl RoomSight {
+    /// Whether what stands in `room` under the root `owner` is out of sight: its room
+    /// is one the portals hide, or it is on another storey of the house the
+    /// camera is in and not on the stair, whose well the camera looks up and
+    /// down.
+    #[must_use]
+    pub fn hides(&self, owner: Entity, room: &Room) -> bool {
+        let unseen = self
+            .seen
+            .get(&owner)
+            .is_some_and(|seen| !seen.contains(&room.id));
+        unseen
+            || self.within.as_ref().is_some_and(|(here, _, floor)| {
+                *here == owner
+                    && (room.pose.translation.y - floor).abs() > 1.0
+                    && !room.id.contains("stair")
+            })
+    }
+}
+
 /// Registers the room lights, the look's [`Lamps`], and the indoor exposure.
 pub fn plugin(app: &mut App) {
     app.init_resource::<RoomLights>()
         .init_resource::<Lamps>()
         .init_resource::<Indoors>()
+        .init_resource::<RoomSight>()
         .add_systems(
             PostUpdate,
             (hang_lights, (rank_lights, adapt_exposure))
@@ -620,7 +655,6 @@ struct Ranked {
     root: Entity,
     /// Its room's floor, building frame.
     floor: f64,
-    stair: bool,
     /// Lumens and colour for the hour and the weather, flicker aside.
     lumens: f32,
     colour: [f32; 3],
@@ -670,7 +704,8 @@ pub fn rank_lights(
     mut commands: Commands,
     budget: Res<RoomLights>,
     lamps: Res<Lamps>,
-    time: Res<Time>,
+    (time, clock): (Res<Time>, Option<Res<AshlarClock>>),
+    mut sight: ResMut<RoomSight>,
     day: Option<Res<DayCycle>>,
     weather: Option<Res<Weather>>,
     cameras: Query<(&GlobalTransform, Option<&Projection>), With<SliceCamera>>,
@@ -685,10 +720,12 @@ pub fn rank_lights(
         Option<&mut PointLight>,
         Option<&mut SpotLight>,
         &mut Visibility,
+        Has<VolumetricLight>,
     )>,
     mut sights: Local<HashMap<Entity, Sight>>,
 ) {
     let Some((camera, projection)) = cameras.iter().next() else {
+        sight.set_if_neq(RoomSight::default());
         return;
     };
     let eye = camera.translation();
@@ -718,7 +755,6 @@ pub fn rank_lights(
                 within: false,
                 root: light.root,
                 floor: 0.0,
-                stair: false,
                 lumens: 0.0,
                 colour,
                 at: Vec3::ZERO,
@@ -731,7 +767,6 @@ pub fn rank_lights(
             within: inside(&light.room, p, 0.0),
             root: light.root,
             floor: light.room.pose.translation.y,
-            stair: light.room.id.contains("stair"),
             lumens,
             colour,
             at: root.transform_point(light.fixture.at),
@@ -763,23 +798,25 @@ pub fn rank_lights(
             clip_from_view(projection),
         );
     }
-    let sights = &*sights;
+    sight.set_if_neq(RoomSight {
+        within: within.map(|here| {
+            (
+                ranked[here].root,
+                which[here].room.id.clone(),
+                ranked[here].floor,
+            )
+        }),
+        seen: sights
+            .iter()
+            .map(|(root, seen)| (*root, seen.rooms.clone()))
+            .collect(),
+    });
     // A light without a shadow lights through floors and walls. A room the
     // portals hide is dark, seen from inside its house or from the street.
     // Inside a house, a lamp on another storey lights the walls of the room
     // you stand in from above; it is left off, but for the stair's, which
     // you look up and down the well at.
-    let hidden = |index: usize| {
-        let there = &ranked[index];
-        let unseen = sights
-            .get(&there.root)
-            .is_some_and(|sight| !sight.rooms.contains(&which[index].room.id));
-        unseen
-            || within.is_some_and(|room| {
-                let here = &ranked[room];
-                there.root == here.root && (there.floor - here.floor).abs() > 1.0 && !there.stair
-            })
-    };
+    let hidden = |index: usize| sight.hides(ranked[index].root, &which[index].room);
     let mut on = vec![false; ranked.len()];
     let mut drawn = 0;
     let mut per_kind = [0_usize; 4];
@@ -864,8 +901,22 @@ pub fn rank_lights(
         }
     }
 
-    let t = time.elapsed_secs();
-    for (index, (entity, light, point, spot, mut visibility)) in lights.iter_mut().enumerate() {
+    // The fires flicker on ashlar's clock, so a held still holds them.
+    #[expect(clippy::cast_possible_truncation, reason = "seconds of play")]
+    let t = clock.map_or_else(|| time.elapsed_secs(), |clock| clock.seconds() as f32);
+    for (index, (entity, light, point, spot, mut visibility, volumetric)) in
+        lights.iter_mut().enumerate()
+    {
+        // Haze scatters a light only while it casts a shadow, which keeps an
+        // unshadowed lamp from glowing through a wall; Bevy needs both. And
+        // only by night: by day the sun's beams are the haze's, and a lamp's
+        // cone filling the room would bury them.
+        let scatters = shadowed[index] && dark >= 0.5;
+        if scatters && !volumetric {
+            commands.entity(entity).insert(VolumetricLight);
+        } else if !scatters && volumetric {
+            commands.entity(entity).remove::<VolumetricLight>();
+        }
         let wanted = if on[index] {
             Visibility::Inherited
         } else {

@@ -830,3 +830,57 @@ fn a_look_that_changes_a_spot_to_a_point_swaps_the_light() {
     run(&mut app, 3);
     assert_eq!(spot(&mut app), Some((true, true)), "soft again");
 }
+
+/// A showcase fireplace, a part whose name ends `-hearth`, lights its room
+/// as a household hearth does: a flickering spot over its ember bed,
+/// pointing out of its opening, which faces the part's `-Z`. It casts no
+/// shadow, so it does not scatter in haze; the room's lamp, which does,
+/// does.
+#[test]
+fn a_fireplace_lights_its_room_as_a_hearth() {
+    let (mut app, _) = lighting(21.0, Vec3::new(1.0, 1.6, 1.0), Vec3::new(3.0, 1.0, 3.0));
+    let spaces = AshlarSpaces {
+        rooms: vec![Room::new("parlour", [4.0, 2.8, 4.0])],
+        portals: Vec::new(),
+    };
+    // Turned a quarter, its 0.56 m breast against the `x = 4` wall.
+    let fireplace = CookedInstance {
+        id: "parlour_hearth".into(),
+        part: "cottage:parlour-hearth".into(),
+        ..turned("parlour", "x", [3.44, 0.0, 2.0], FRAC_PI_2)
+    };
+    house(&mut app, Vec3::ZERO, spaces, vec![fireplace]);
+    run(&mut app, 3);
+    let lights = lit(&mut app);
+    let fire = lights
+        .iter()
+        .find(|l| l.kind == FixtureKind::Hearth)
+        .expect("the fireplace is lit as a hearth");
+    assert!(fire.drawn && fire.spot, "{fire:?}");
+    let wanted = Vec3::new(
+        3.44 + integration_game::fixtures::FIREPLACE_FIRE[2],
+        0.25,
+        2.0,
+    );
+    assert!(fire.at.distance(wanted) < 1e-3, "{:?}", fire.at);
+    assert!(
+        fire.aim.x < -0.9,
+        "out of the opening, into the room: {:?}",
+        fire.aim
+    );
+    assert!(!fire.shadows);
+    // By night the room's lamp casts the shadow and scatters; the fire does
+    // neither.
+    let scattering: Vec<FixtureKind> = app
+        .world_mut()
+        .query_filtered::<&RoomLight, With<bevy::light::VolumetricLight>>()
+        .iter(app.world())
+        .map(|light| light.fixture.kind)
+        .collect();
+    assert_eq!(scattering, [FixtureKind::Lamp]);
+    assert!(
+        lights
+            .iter()
+            .any(|l| l.kind == FixtureKind::Lamp && l.shadows)
+    );
+}

@@ -37,6 +37,22 @@ pub const KEEP: [f32; 2] = [244.0, 72.0];
 /// The doorstep of the keep's gate, which faces west.
 pub const KEEP_GATE: [f32; 2] = [240.85, 67.31];
 
+/// The top of the keep's chimney, world `[x, y, z]`: the middle of its cope
+/// between the two flues, where its smoke leaves. The keep's smoke is hung
+/// here by hand, the worked example of an effect placed without cooked data.
+pub const KEEP_CHIMNEY: [f32; 3] = [249.3, 18.227, 66.26];
+
+/// Where the air's chimney stills stand, world `[x, z]`, and the point they
+/// look at, world `[x, y, z]`: south of the cottage by the green, looking
+/// north up at its two stacks, so the wind, which blows east, leans their
+/// smoke across the view.
+pub const CHIMNEY_VIEW: ([f32; 2], [f32; 3]) = ([52.0, 58.0], [56.3, 11.0, 76.2]);
+
+/// Where the air's candle still stands upstairs in the stone house's first
+/// bedroom, world `[x, z]`, and the candle's flame on the chest by the bed,
+/// world `[x, y, z]`.
+pub const CANDLE_VIEW: ([f32; 2], [f32; 3]) = ([53.9, 100.0], [52.17, 6.01, 97.71]);
+
 /// Each house's doorstep, 1.2 m out from its street door, in the order
 /// `house-baker`, `house-stone`, `house-cottage`, `house-brick`.
 pub const HOUSE_DOORS: [[f32; 2]; 4] = [[14.0, 70.1], [55.0, 94.4], [56.0, 71.5], [16.0, 52.25]];

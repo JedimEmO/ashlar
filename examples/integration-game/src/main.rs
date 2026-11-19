@@ -23,8 +23,9 @@
 //! | `F3` | The debug line |
 //! | `F4` | Step the look: plain, soft, heavy |
 //!
-//! `--handheld` draws with `SurfaceQuality::HANDHELD`. `--look NAME` starts
-//! in that look, `soft` by default. `--tour <dir>` takes its 44 stills
+//! `--handheld` draws with `SurfaceQuality::HANDHELD`, the handheld particle
+//! pool and no haze. `--look NAME` starts in that look, `soft` by default.
+//! `--tour <dir>` takes its 50 stills
 //! headless and exits, and `--shots a,b` takes only those of them; `--shot
 //! <name> --screenshot <path>` takes one, and `--screenshot <path>` with `--at
 //! X,Z`, `--yaw DEG`, `--pitch DEG`, `--lift M` (the camera above the eye),
@@ -33,6 +34,16 @@
 //! and puts them side by side in `<name>.compare.png`. `--play-tour <dir>`
 //! takes the play layer's stills, with its HUD drawn, and exits. The slice's
 //! own stills run without the play layer.
+//!
+//! Three measurements use the same shots, `--shots` or one placed by hand.
+//! `--flicker <dir>` takes each twice, one frame of the day apart with every
+//! other clock stopped, prints `flicker <name> <pixels>`, and fails past
+//! each shot's ceiling or `--flicker-ceiling N`; it starts in `plain`, where
+//! the ceilings were measured, unless `--look` says another. `--time <dir>`
+//! times 300 frames of each into `<dir>/time.jsonl`; `--size WxH` draws them at another size. `--air off`
+//! takes the haze and every emitter away, for an A/B of what they cost.
+//! `--cascades COUNT,FIRST[,MAP[,DEPTH_BIAS,NORMAL_BIAS]]` tries other sun
+//! shadow cascades.
 //!
 //! The play layer is one block in `main`, between `// play: begin` and
 //! `// play: end`. Delete it, `src/play/`, `pub mod play;` in `lib.rs`, and
@@ -59,6 +70,14 @@ fn options() -> Options {
             "--handheld" => options.handheld = true,
             "--screenshot" => options.screenshot = arguments.next().map(PathBuf::from),
             "--tour" => options.tour = arguments.next().map(PathBuf::from),
+            "--flicker" => options.flicker = arguments.next().map(PathBuf::from),
+            "--flicker-ceiling" => {
+                options.flicker_ceiling = arguments.next().and_then(|v| v.parse().ok());
+            }
+            "--time" => options.time = arguments.next().map(PathBuf::from),
+            "--air" => options.air = arguments.next().as_deref() != Some("off"),
+            "--cascades" => options.cascades = cascades(arguments.next()).or(options.cascades),
+            "--size" => options.size = size(arguments.next()).or(options.size),
             "--play-tour" => options.play_tour = arguments.next().map(PathBuf::from),
             "--look" => options.look = arguments.next(),
             "--looks" | "--shots" => {
@@ -131,6 +150,59 @@ fn options() -> Options {
     options
 }
 
+/// `--cascades COUNT,FIRST[,MAP[,DEPTH_BIAS,NORMAL_BIAS]]`: the sun's
+/// shadow cascades for an experiment, the rest as [`Cascades::default`].
+#[cfg(not(target_arch = "wasm32"))]
+fn cascades(value: Option<String>) -> Option<integration_game::Cascades> {
+    use integration_game::Cascades;
+    let values: Vec<f32> = value
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|v| v.trim().parse().ok())
+        .collect();
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a cascade count of a few, a map of a few thousand texels"
+    )]
+    let whole = |value: f32| value.max(1.0) as usize;
+    let made = Cascades::default();
+    match values.as_slice() {
+        [count, first] => Some(Cascades {
+            count: whole(*count),
+            first: *first,
+            ..made
+        }),
+        [count, first, map] => Some(Cascades {
+            count: whole(*count),
+            first: *first,
+            map: whole(*map),
+            ..made
+        }),
+        [count, first, map, depth, normal] => Some(Cascades {
+            count: whole(*count),
+            first: *first,
+            map: whole(*map),
+            bias: [*depth, *normal],
+        }),
+        _ => None,
+    }
+}
+
+/// `--size WIDTHxHEIGHT`: the headless image's size.
+#[cfg(not(target_arch = "wasm32"))]
+fn size(value: Option<String>) -> Option<[u32; 2]> {
+    let values: Vec<u32> = value
+        .unwrap_or_default()
+        .split(['x', ','])
+        .filter_map(|v| v.trim().parse().ok())
+        .collect();
+    match values.as_slice() {
+        [width, height] => Some([*width, *height]),
+        _ => None,
+    }
+}
+
 /// A browser has no command line.
 #[cfg(target_arch = "wasm32")]
 fn options() -> Options {
@@ -147,8 +219,8 @@ fn render_plugin(headless: bool) -> bevy::render::RenderPlugin {
 }
 
 /// The window, or for a headless capture no window, a manual clock at 60 Hz
-/// and a 1280 × 800 image to draw into.
-fn add_host_plugins(app: &mut App, headless: bool) {
+/// and an image of `size` (1280 × 800) to draw into.
+fn add_host_plugins(app: &mut App, headless: bool, size: Option<[u32; 2]>) {
     let assets = AssetPlugin {
         file_path: ASSETS.to_owned(),
         // A `.meta` file is a request per asset and a 404 per request over
@@ -176,19 +248,20 @@ fn add_host_plugins(app: &mut App, headless: bool) {
         .add_plugins(bevy::app::ScheduleRunnerPlugin::run_loop(
             std::time::Duration::from_millis(1),
         ));
+        let [width, height] = size.unwrap_or([1280, 800]);
         let target =
             app.world_mut()
                 .resource_mut::<Assets<Image>>()
                 .add(Image::new_target_texture(
-                    1280,
-                    800,
+                    width,
+                    height,
                     bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb,
                     None,
                 ));
         app.insert_resource(capture::RenderTo(target));
         return;
     }
-    let _ = headless;
+    let _ = (headless, size);
     let window = WindowPlugin {
         primary_window: Some(Window {
             title: "ashlar — the settlement".into(),
@@ -208,18 +281,29 @@ fn add_host_plugins(app: &mut App, headless: bool) {
     );
 }
 
-fn main() {
+/// The game; a run that fails, a still that never got ready or a flicker
+/// check over its ceiling among them, exits with an error.
+fn main() -> AppExit {
     let options = options();
     let headless = options.headless();
     let mut app = App::new();
     if options.handheld {
         // Before the plugin, so the surface shader is compiled this way from
         // the first frame; changing it later recompiles every surface pipeline.
-        app.insert_resource(SurfaceQuality::HANDHELD);
+        // The phone's pool too; the haze goes with the tier (`air::drive_haze`).
+        app.insert_resource(SurfaceQuality::HANDHELD)
+            .insert_resource(ashlar_bevy::prelude::AshlarParticleBudget::HANDHELD);
     }
-    add_host_plugins(&mut app, headless);
-    app.add_plugins((AshlarPlugin::default(), SlicePlugin { headless }));
-    if let Some(name) = &options.look {
+    if let Some(cascades) = options.cascades {
+        app.insert_resource(cascades);
+    }
+    add_host_plugins(&mut app, headless, options.size);
+    app.add_plugins((AshlarPlugin::default(), SlicePlugin { headless }))
+        .insert_resource(integration_game::air::AirOn(options.air));
+    if options.time.is_some() {
+        app.add_plugins(bevy::render::diagnostic::RenderDiagnosticsPlugin);
+    }
+    if let Some(name) = options.start_look() {
         let mut looks = app.world_mut().resource_mut::<look::Looks>();
         if !looks.select(name) {
             warn!("no look called {name:?}; the looks are {:?}", looks.names());
@@ -242,10 +326,11 @@ fn main() {
     };
     // play: end.
     if !captures.is_empty() {
-        app.add_plugins(capture::plugin(captures));
+        app.add_plugins(capture::plugin(captures))
+            .insert_resource(options.mode());
     } else if headless {
         error!("nothing to capture; is the play block in `main.rs` gone?");
-        return;
+        return AppExit::error();
     }
-    app.run();
+    app.run()
 }

@@ -22,6 +22,8 @@
 //!   looks that `F4` steps through.
 //! - [`lights`] and [`fixtures`]: the lamps, fires, candles and window light
 //!   of the rooms near the camera, and the indoor exposure.
+//! - [`air`]: the haze the light shows in, the fires' flames and embers,
+//!   chimney smoke and the dust in a sunbeam.
 //! - [`hud`]: the loading screen and the debug line.
 //! - [`capture`]: stills, taken headless.
 //! - [`landmarks`]: the settlement's numbers the game needs.
@@ -52,6 +54,7 @@ use bevy::{
     prelude::*,
 };
 
+pub mod air;
 pub mod capture;
 pub mod colliders;
 pub mod doors;
@@ -67,13 +70,13 @@ pub mod walk;
 
 /// The options `main.rs` reads from the command line (natively) and nothing
 /// else.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Options {
     /// `SurfaceQuality::HANDHELD`: no stochastic lattice and no parallax.
     pub handheld: bool,
     /// Capture one still here and exit.
     pub screenshot: Option<PathBuf>,
-    /// Capture the tour's 44 stills into this directory and exit.
+    /// Capture the tour's 50 stills into this directory and exit.
     pub tour: Option<PathBuf>,
     /// Only the tour's stills with these names; every one when empty.
     pub shots: Vec<String>,
@@ -89,6 +92,44 @@ pub struct Options {
     /// `<still>@<look>.png`, and with two or more, put each still's looks
     /// side by side in `<still>.compare.png`.
     pub looks: Vec<String>,
+    /// Take each still twice, one frame of day apart with every other clock
+    /// stopped, into this directory, count the pixels that changed, and fail
+    /// past [`Options::flicker_ceiling`]. See [`capture::Mode::Flicker`].
+    pub flicker: Option<PathBuf>,
+    /// The most changed pixels a flicker pair may have; each shot's
+    /// [`capture::flicker_ceiling`] when `None`.
+    pub flicker_ceiling: Option<usize>,
+    /// Time 300 frames of each still after it settles, into
+    /// `<dir>/time.jsonl`. See [`capture::Mode::Time`].
+    pub time: Option<PathBuf>,
+    /// The air: haze, fire, smoke and motes. Off for an A/B of what they cost.
+    pub air: bool,
+    /// The sun's shadow cascades; [`Cascades::default`] when `None`.
+    pub cascades: Option<Cascades>,
+    /// The headless image's width and height; 1280 × 800 when `None`.
+    pub size: Option<[u32; 2]>,
+}
+
+impl Default for Options {
+    /// A window, the `soft` look, the air on.
+    fn default() -> Self {
+        Self {
+            handheld: false,
+            screenshot: None,
+            tour: None,
+            shots: Vec::new(),
+            shot: None,
+            play_tour: None,
+            look: None,
+            looks: Vec::new(),
+            flicker: None,
+            flicker_ceiling: None,
+            time: None,
+            air: true,
+            cascades: None,
+            size: None,
+        }
+    }
 }
 
 impl Options {
@@ -96,7 +137,41 @@ impl Options {
     /// window.
     #[must_use]
     pub fn headless(&self) -> bool {
-        self.screenshot.is_some() || self.tour.is_some() || self.play_tour.is_some()
+        self.screenshot.is_some()
+            || self.tour.is_some()
+            || self.play_tour.is_some()
+            || self.flicker.is_some()
+            || self.time.is_some()
+    }
+
+    /// The look the run starts in: [`Options::look`], or `plain` for a
+    /// flicker check, where its ceilings were measured. `None` keeps the
+    /// default, `soft`.
+    #[must_use]
+    pub fn start_look(&self) -> Option<&str> {
+        match (&self.look, &self.flicker) {
+            (Some(look), _) => Some(look),
+            (None, Some(_)) => Some("plain"),
+            (None, None) => None,
+        }
+    }
+
+    /// What the stills are taken for: an image each, a flicker pair each, or
+    /// a timing each.
+    #[must_use]
+    pub fn mode(&self) -> capture::Mode {
+        if self.flicker.is_some() {
+            capture::Mode::Flicker {
+                ceiling: self.flicker_ceiling,
+            }
+        } else if let Some(directory) = &self.time {
+            capture::Mode::Time {
+                out: directory.join("time.jsonl"),
+                air: self.air,
+            }
+        } else {
+            capture::Mode::Still
+        }
     }
 
     /// The slice's own stills this run takes, each with its file. The play
@@ -142,7 +217,14 @@ impl Options {
 
     /// Each still with its file, before looks.
     fn stills(&self) -> Vec<(capture::Shot, PathBuf)> {
-        if let Some(directory) = &self.tour {
+        let measured = self.flicker.as_ref().or(self.time.as_ref());
+        if let (Some(directory), None, true, Some(shot)) =
+            (measured, &self.tour, self.shots.is_empty(), &self.shot)
+        {
+            // A flicker pair or a timing of one shot placed by hand.
+            return vec![(shot.clone(), directory.join(format!("{}.png", shot.name)))];
+        }
+        if let Some(directory) = self.tour.as_ref().or(measured) {
             return capture::tour()
                 .into_iter()
                 .filter(|shot| self.shots.is_empty() || self.shots.contains(&shot.name))
@@ -172,6 +254,66 @@ fn in_look(path: &Path, look: &str) -> PathBuf {
     path.with_file_name(format!("{stem}@{look}.png"))
 }
 
+/// The sun's shadow cascades: how many, and where the first ends. The last
+/// ends at [`Cascades::REACH`].
+///
+/// Cascade 0 covers the camera's frustum from 0.1 m to `first`, in a 2048
+/// map, so its texel is about `2.4 × first / 2048` at the slice's 65° field.
+/// A glazing bar is 25 mm across. With a texel near its size, the sun turning
+/// moves the bar across texel centres and its shadow pops on and off, which
+/// the shadow filter turns into a soft round blob. Smaller texels make the
+/// pops smaller and rarer; [`Cascades::default`] is the measured choice.
+#[derive(Resource, Clone, Copy, Debug, PartialEq)]
+pub struct Cascades {
+    /// How many cascades.
+    pub count: usize,
+    /// Where the first ends, metres.
+    pub first: f32,
+    /// Each cascade's map is this many texels square.
+    pub map: usize,
+    /// The sun's `shadow_depth_bias` and `shadow_normal_bias`.
+    pub bias: [f32; 2],
+}
+
+impl Cascades {
+    /// Where the last cascade ends, metres.
+    pub const REACH: f32 = 150.0;
+
+    /// The configuration Bevy is given.
+    #[must_use]
+    pub fn config(self) -> bevy::light::CascadeShadowConfig {
+        CascadeShadowConfigBuilder {
+            num_cascades: self.count,
+            maximum_distance: Self::REACH,
+            first_cascade_far_bound: self.first,
+            ..default()
+        }
+        .build()
+    }
+}
+
+impl Default for Cascades {
+    /// Three cascades in 2048 maps, the first to 6 m: a 0.7 cm texel.
+    ///
+    /// Measured on the `sun-patch` view at five hours, one frame of the day
+    /// apart: 926 changed pixels on average, against 1,744 with the first to
+    /// 16 m. A fourth cascade, a first bound of 4 or 8 m and 4096 maps were
+    /// no better. What is left is texel-sized dots along the patch's edges
+    /// and leaks of sun into the shade, not the round blobs at the glazing
+    /// bars.
+    fn default() -> Self {
+        Self {
+            count: 3,
+            first: 6.0,
+            map: 2048,
+            bias: [
+                DirectionalLight::DEFAULT_SHADOW_DEPTH_BIAS,
+                DirectionalLight::DEFAULT_SHADOW_NORMAL_BIAS,
+            ],
+        }
+    }
+}
+
 /// The camera, on whichever entity draws the game.
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct SliceCamera;
@@ -194,6 +336,7 @@ impl Plugin for SlicePlugin {
             doors::plugin,
             hud::plugin(self.headless),
             lights::plugin,
+            air::plugin,
         ))
         .add_systems(Startup, start)
         .add_systems(Update, (spawn_world, report_failures));
@@ -269,6 +412,7 @@ fn start(
     support: Option<Res<CompressedImageFormatSupport>>,
     target: Option<Res<capture::RenderTo>>,
     looks: Res<look::Looks>,
+    cascades: Option<Res<Cascades>>,
 ) {
     let camera = spawn_view_in(
         &mut commands,
@@ -277,6 +421,7 @@ fn start(
         &mut sky,
         &atmosphere,
         looks.look(),
+        cascades.map_or_else(Cascades::default, |cascades| *cascades),
     );
     if let Some(target) = target {
         commands
@@ -309,15 +454,24 @@ pub fn spawn_view(
     atmosphere: &AshlarAtmosphere,
 ) -> Entity {
     let soft = look::Look::soft();
-    spawn_view_in(commands, images, meshes, sky, atmosphere, &soft)
+    spawn_view_in(
+        commands,
+        images,
+        meshes,
+        sky,
+        atmosphere,
+        &soft,
+        Cascades::default(),
+    )
 }
 
 /// The camera, the sun and the sky, dressed in `look` so the first frame
 /// draws in it, spawned by [`SlicePlugin`]'s startup. Answers the camera.
 ///
 /// The frame is the same natively and in a browser: `Hdr`, SSAO with its
-/// depth and normal prepasses, the sky's environment light, and a sun with
-/// three shadow cascades. It fits `ashlar_bevy::browser::BROWSER_LIMITS`.
+/// depth and normal prepasses, the sky's environment light, a sun with
+/// `cascades` (see [`Cascades`]), and [`air::haze_for`]'s haze. It fits
+/// `ashlar_bevy::browser::BROWSER_LIMITS`.
 ///
 /// There is one directional light, the sun or the moon. The slice used to
 /// add the atmosphere's sky fill, a second directional light with no shadow
@@ -332,8 +486,10 @@ pub fn spawn_view_in(
     sky: &mut Assets<AshlarSkyMaterial>,
     atmosphere: &AshlarAtmosphere,
     look: &look::Look,
+    cascades: Cascades,
 ) -> Entity {
     commands.spawn(sky_dome_bundle(meshes, sky, atmosphere));
+    commands.insert_resource(bevy::light::DirectionalLightShadowMap { size: cascades.map });
     let [r, g, b] = look.ambient.1;
     commands.insert_resource(GlobalAmbientLight {
         brightness: look.ambient_at(atmosphere.sun_elevation),
@@ -346,15 +502,11 @@ pub fn spawn_view_in(
         AtmosphereKeyLight::default(),
         DirectionalLight {
             shadow_maps_enabled: true,
+            shadow_depth_bias: cascades.bias[0],
+            shadow_normal_bias: cascades.bias[1],
             ..default()
         },
-        CascadeShadowConfigBuilder {
-            num_cascades: 3,
-            maximum_distance: 150.0,
-            first_cascade_far_bound: 16.0,
-            ..default()
-        }
-        .build(),
+        cascades.config(),
         Transform::default(),
     ));
     let mut camera = commands.spawn((
@@ -382,6 +534,12 @@ pub fn spawn_view_in(
     if let Some(bloom) = look.bloom[usize::from(night)].as_ref() {
         camera.insert(bloom.clone());
     }
+    camera.insert(air::haze_for(
+        &look.air,
+        if night { 1.0 } else { 0.0 },
+        0.0,
+        0.0,
+    ));
     camera.id()
 }
 

@@ -1,10 +1,11 @@
 //! The look: what the camera and the room lights do to the picture.
 //!
 //! A [`Look`] is the tonemapper, the colour grade, the bloom by day and by
-//! night, the film's grain and vignette, how thick the haze is, how much the
-//! sky lights the world, the light that has bounced round a room, and the
-//! room lights' own [`LampLook`]. The slice carries three, in the order `F4`
-//! steps through them:
+//! night, the film's grain and vignette, how thick the mist is, how much the
+//! sky lights the world, the light that has bounced round a room, the room
+//! lights' own [`LampLook`], and the [`AirLook`]: the haze the sun's beams
+//! and the shadowed lamps' cones show in, and the motes in them. The slice
+//! carries three, in the order `F4` steps through them:
 //!
 //! - `plain`: the slice's old camera and lamp colours, with the faults fixed.
 //! - `soft`, the default: warm lamps in pools, rooms that fall off into
@@ -32,6 +33,7 @@ use bevy::{
 
 use crate::{
     SliceCamera,
+    air::AirLook,
     lights::{LampLook, Lamps, night},
     sky::{self, DayCycle, Weather},
 };
@@ -73,6 +75,9 @@ pub struct Look {
     pub mapped_room_light: [f32; 2],
     /// How the room lights shine, and how far the exposure opens indoors.
     pub lamps: LampLook,
+    /// The haze the light shows in and the dust in it; see [`crate::air`].
+    /// Fire and smoke are the world, the same in every look.
+    pub air: AirLook,
 }
 
 impl std::fmt::Debug for Look {
@@ -166,6 +171,7 @@ impl Look {
             bounce: [(0.0, [1.0; 3]), (0.0, [1.0; 3])],
             mapped_room_light: [0.2, 1.0],
             lamps: LampLook::PLAIN,
+            air: AirLook::PLAIN,
         }
     }
 
@@ -204,6 +210,7 @@ impl Look {
                 open_ev: [LampLook::SOFT.open_ev[0], NIGHT_OPEN_EV[0]],
                 ..LampLook::SOFT
             },
+            air: AirLook::SOFT,
         }
     }
 
@@ -235,6 +242,7 @@ impl Look {
                 open_ev: [LampLook::HEAVY.open_ev[0], NIGHT_OPEN_EV[1]],
                 ..LampLook::HEAVY
             },
+            air: AirLook::HEAVY,
         }
     }
 

@@ -6,7 +6,8 @@
 //! [`fixtures`] reads those ids and the building's [`AshlarSpaces`] and answers
 //! where each light goes and which way it points. A pendant is lit at its bulb,
 //! which is the part's origin. A hearth, a range and a candle are lit at their
-//! fire or flame, an offset in the part's frame. A room with no pendant gets a
+//! fire or flame, an offset in the part's frame. A showcase fireplace, a part
+//! whose name ends `-hearth`, is a hearth too, lit over its ember bed. A room with no pendant gets a
 //! lamp under the middle of its ceiling, and a window, a portal with a room on
 //! one side and the outside on the other, gets a cone of daylight into its room.
 //!
@@ -46,6 +47,11 @@ pub const HEARTH_RANGE: f32 = 3.5;
 pub const RANGE_FIRE: [f32; 3] = [-0.25, 0.42, 0.72];
 /// How far a range's fire reaches, metres.
 pub const RANGE_RANGE: f32 = 2.5;
+/// The fire of a showcase fireplace (`cottage:parlour-hearth`,
+/// `keep:guard-hearth`, `keep:solar-hearth`), in its part's frame: over the
+/// ember bed, which lies at y 0.125 to 0.195 and z 0.10 to 0.34. Its opening
+/// faces `-Z`, the other way from a household hearth's.
+pub const FIREPLACE_FIRE: [f32; 3] = [0.0, 0.25, 0.20];
 /// A candle's flame in the candle part's frame.
 pub const CANDLE_FLAME: [f32; 3] = [0.0, 0.283, 0.06];
 /// How far a candle reaches, metres.
@@ -86,6 +92,8 @@ pub fn fixtures(instances: &[CookedInstance], spaces: &AshlarSpaces) -> Vec<Fixt
             (FixtureKind::Pendant, [0.0; 3], Vec3::NEG_Y, 0.0)
         } else if id.contains("-hearth-") {
             (FixtureKind::Hearth, HEARTH_FIRE, Vec3::Z, HEARTH_TIP)
+        } else if instance.part.ends_with("-hearth") {
+            (FixtureKind::Hearth, FIREPLACE_FIRE, Vec3::NEG_Z, HEARTH_TIP)
         } else if id.contains("-range-") {
             (FixtureKind::Range, RANGE_FIRE, Vec3::Z, 0.0)
         } else if id.contains("candle-on-") {
@@ -153,8 +161,9 @@ fn in_room(room: &Room, point: Vec3) -> Vec3 {
 }
 
 /// The room whose prism holds `point`, building frame, the first if several
-/// do.
-fn room_of(rooms: &[Room], point: Vec3) -> Option<usize> {
+/// do, allowing 5 cm outside it for a fire set into a wall.
+#[must_use]
+pub fn room_of(rooms: &[Room], point: Vec3) -> Option<usize> {
     rooms
         .iter()
         .position(|room| inside(room, in_room(room, point), IN_ROOM))
