@@ -445,3 +445,106 @@ fn a_content_step_can_write_the_cooked_building() {
         std::fs::read(root.path().join("buildings/full.collision")).expect("written"),
     );
 }
+
+#[test]
+fn a_world_with_props_cooks_them_into_their_structure() {
+    use std::collections::BTreeMap;
+
+    use ashlar::{
+        FaceSource, TriangleMesh,
+        glam::DVec3,
+        prop::{Prop, PropLevel, PropPiece},
+    };
+    use ashlar_world::{WorldBiome, WorldSpec, WorldStructure, WorldTerrainConfig, generate_world};
+
+    // A one-chunk world placing the shed twice, as two structures.
+    let spec = WorldSpec::new("test:yard", 7, 32.0, WorldBiome::RiverValley)
+        .with_rect_chunks(0..=0, 0..=0)
+        .with_terrain_config(WorldTerrainConfig {
+            grid_resolution: [9, 9],
+            ..WorldTerrainConfig::default()
+        })
+        .with_structure(WorldStructure::new("one", "shed", [-6.0, 0.0], 0.0))
+        .with_structure(WorldStructure::new("two", "barn", [6.0, 0.0], 0.0));
+    let world = generate_world(&spec).expect("the world generates");
+    let mut structures = BTreeMap::new();
+    structures.insert("shed".to_owned(), building());
+    structures.insert("barn".to_owned(), building());
+
+    // A marker in a material nothing else wears, one level, standing on the
+    // shed's roof.
+    let mut mesh = TriangleMesh::default();
+    let points = [DVec3::ZERO, DVec3::X, DVec3::Y];
+    mesh.push_triangle(
+        points,
+        [DVec3::Z; 3],
+        points.map(|p| [p.x, p.y]),
+        FaceSource::BODY,
+    );
+    let marker = Prop::new(
+        "game:marker",
+        vec![PropLevel {
+            pieces: vec![PropPiece {
+                mesh,
+                material: "library:glass".into(),
+            }],
+            ..PropLevel::default()
+        }],
+        Vec::new(),
+    );
+    let mut props = BTreeMap::new();
+    props.insert(
+        "shed".to_owned(),
+        vec![(marker, ashlar::Pose::at([1.0, 3.0, 1.0]), 1.0)],
+    );
+
+    let root = tempfile::tempdir().expect("a temp dir");
+    let content = Content::new(root.path());
+    let ladder = LodPolicy::ladder();
+    let written = content
+        .write_world_with_props("world", &world, &structures, &props, &ladder)
+        .expect("the world writes");
+    let read = |file: &str| {
+        CookedBuilding::read(&std::fs::read(root.path().join(file)).expect("written"))
+            .expect("reads back")
+    };
+    let markers = |cooked: &CookedBuilding, level: usize| {
+        cooked
+            .pieces(level)
+            .filter(|piece| piece.binding.material == "library:glass")
+            .count()
+    };
+    let shed = read("world/structures/shed.ashlar");
+    let barn = read("world/structures/barn.ashlar");
+    assert_eq!(shed.levels.len(), barn.levels.len());
+    for level in 0..shed.levels.len() {
+        assert!(
+            markers(&shed, level) > 0,
+            "the shed has no marker at level {level}"
+        );
+        assert_eq!(
+            markers(&barn, level),
+            0,
+            "the barn has a marker at level {level}"
+        );
+    }
+
+    // An empty map writes what `write_world` writes, byte for byte.
+    let plain = tempfile::tempdir().expect("a temp dir");
+    let empty = tempfile::tempdir().expect("a temp dir");
+    let by_world = Content::new(plain.path())
+        .write_world("world", &world, &structures, &ladder)
+        .expect("the world writes");
+    let by_props = Content::new(empty.path())
+        .write_world_with_props("world", &world, &structures, &BTreeMap::new(), &ladder)
+        .expect("the world writes");
+    assert_eq!(by_world.manifest, by_props.manifest);
+    assert_eq!(by_world.bytes, by_props.bytes);
+    assert_eq!(tree(plain.path()), tree(empty.path()));
+    assert_ne!(
+        std::fs::read(plain.path().join("world/structures/shed.ashlar")).expect("written"),
+        std::fs::read(root.path().join("world/structures/shed.ashlar")).expect("written"),
+        "the props changed the shed's file"
+    );
+    assert_eq!(written.structures_written, 2);
+}

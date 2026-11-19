@@ -5,7 +5,8 @@ use glam::{DQuat, DVec2, DVec3};
 
 use super::lots::SplitMix64;
 use super::partition::{
-    CUT_GRID, Grid, NEAR_VERTEX, bounds, carve, meets_exterior_well, rect_inside, segment_distance,
+    CUT_GRID, Grid, NEAR_VERTEX, bounds, carve, meets_exterior_well, rect_inside, roomy,
+    segment_distance,
 };
 use crate::arch::Stair;
 use crate::{Collision, Element, Geometry, Part, Pose, UvMode, ValidationError, ZoneId};
@@ -189,6 +190,27 @@ impl Core {
         )
     }
 
+    /// The way the core's back faces, out over the half landing, in the building frame.
+    pub(super) fn back(&self) -> DVec2 {
+        turn(self.turns, DVec2::Y)
+    }
+
+    /// The middle of the half landing, 0.05 m above it, for the stair from storey
+    /// `elevation` to the next.
+    pub(super) fn landing_point(&self, elevation: f64) -> DVec3 {
+        let h = self.shape.storey_height;
+        let n = risers(h);
+        let n1 = n.div_ceil(2);
+        self.point(
+            DVec3::new(
+                CoreShape::width() * 0.5,
+                h * f64::from(n1) / f64::from(n) + 0.05,
+                f64::from(n1) * GOING + FLIGHT * 0.5,
+            ),
+            elevation,
+        )
+    }
+
     /// The guard rail across the drop over the first flight, on a storey with no stair of its
     /// own up, in that storey's frame (its floor at `y = 0`).
     ///
@@ -281,7 +303,9 @@ pub(super) fn place(
 ) -> Result<Core, ValidationError> {
     let [width, depth] = shape.size();
     let door_mid = door.0.midpoint(door.1);
-    let fits = |core: &Core| -> Option<usize> {
+    // Where the core fits, which pair of its sides to carry first, and how many pieces of
+    // floor it leaves too small for a room.
+    let fits = |core: &Core| -> Option<(usize, usize)> {
         let [x0, z0, x1, z1] = core.rect;
         // Clear of the door's span.
         if rect_segment_distance(core.rect, door.0, door.1) < DOOR_SIDE_CLEAR {
@@ -310,8 +334,9 @@ pub(super) fn place(
         for (axis, v) in [(0, x0), (0, x1), (1, z0), (1, z1)] {
             grid.add(axis, v);
         }
-        [0, 1].into_iter().find(|&first| {
-            carve(line, core.rect, first, &grid).is_some_and(|pieces| {
+        [0, 1].into_iter().find_map(|first| {
+            let pieces = carve(line, core.rect, first, &grid)?;
+            let fine = {
                 // Where a carried line meets the room line, it meets it well.
                 let lines_meet_well = pieces.iter().flatten().all(|&p| {
                     let on_line = line.iter().any(|v| v.distance(p) < 1e-6);
@@ -333,7 +358,9 @@ pub(super) fn place(
                             })
                             .all(|p| p.distance(door_mid) >= super::partition::DOOR_CLEAR + 0.6)
                     })
-            })
+            };
+            let slivers = pieces.iter().filter(|p| !roomy(p)).count();
+            fine.then_some((first, slivers))
         })
     };
     let mut rng = SplitMix64::new(seed ^ 0x636F_7265);
@@ -368,7 +395,9 @@ pub(super) fn place(
         }
         on
     };
-    let rank = |core: &Core, rng: &mut SplitMix64| {
+    // A core that leaves a sliver of floor beside it makes that sliver part of a room that
+    // wraps round it, so one that leaves none comes first.
+    let rank = |core: &Core, slivers: usize, rng: &mut SplitMix64| {
         #[allow(
             clippy::cast_possible_truncation,
             reason = "distances of metres in micrometres"
@@ -376,17 +405,18 @@ pub(super) fn place(
         let distance = (core.front().distance(door_mid) * 1e6).round() as i64;
         (
             on_street(core),
+            slivers,
             std::cmp::Reverse(sides_on_walls(core)),
             distance,
             rng.next_u64(),
         )
     };
     let pick = |candidates: Vec<Core>, rng: &mut SplitMix64| {
-        let mut best: Option<((bool, std::cmp::Reverse<u8>, i64, u64), Core)> = None;
+        let mut best: Option<((bool, usize, std::cmp::Reverse<u8>, i64, u64), Core)> = None;
         for mut core in candidates {
-            if let Some(first) = fits(&core) {
+            if let Some((first, slivers)) = fits(&core) {
                 core.lines_first = first;
-                let key = rank(&core, rng);
+                let key = rank(&core, slivers, rng);
                 if best.as_ref().is_none_or(|(k, _)| key < *k) {
                     best = Some((key, core));
                 }

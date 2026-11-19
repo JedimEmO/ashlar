@@ -1252,6 +1252,38 @@ impl Content {
         structures: &std::collections::BTreeMap<String, Building>,
         ladder: &[LodPolicy],
     ) -> Result<WorldWritten, ContentError> {
+        self.write_world_with_props(
+            directory,
+            world,
+            structures,
+            &std::collections::BTreeMap::new(),
+            ladder,
+        )
+    }
+
+    /// [`write_world`](Self::write_world), with props cooked into the
+    /// structures that list them: a structure whose key `props` names, with at
+    /// least one prop, is written through
+    /// [`write_building_with_props`](Self::write_building_with_props), so its
+    /// props are pieces of its own file at every level. Each prop is posed in
+    /// the structure's frame. A key `props` names that the world never places
+    /// is ignored.
+    ///
+    /// Ivy grown over a building is the case: it belongs to that building,
+    /// streams with it, and should not be a placement of its own.
+    ///
+    /// # Errors
+    ///
+    /// As [`write_world`](Self::write_world), and a prop that does not
+    /// validate.
+    pub fn write_world_with_props(
+        &self,
+        directory: &str,
+        world: &ashlar_world::GeneratedWorld,
+        structures: &std::collections::BTreeMap<String, Building>,
+        props: &std::collections::BTreeMap<String, Vec<(Prop, ashlar::Pose, f64)>>,
+        ladder: &[LodPolicy],
+    ) -> Result<WorldWritten, ContentError> {
         let dir = directory.trim_end_matches('/');
         if dir.is_empty() {
             return Err(ContentError::OutsideRoot(directory.to_owned()));
@@ -1302,7 +1334,12 @@ impl Content {
                 ))
             })?;
             let rel_path = format!("{dir}/structures/{}.ashlar", slug(key));
-            let written = self.write_building(&rel_path, bldg, ladder)?;
+            let written = match props.get(key) {
+                Some(placed) if !placed.is_empty() => {
+                    self.write_building_with_props(&rel_path, bldg, ladder, placed)?
+                }
+                _ => self.write_building(&rel_path, bldg, ladder)?,
+            };
             bytes += written.bytes;
             structure_paths.insert(key.clone(), rel_path);
         }

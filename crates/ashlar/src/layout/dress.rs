@@ -1,5 +1,6 @@
 //! A little dressing on the outer face: a plinth round the ground storey, broken at the street
-//! door, and a string course at every upper floor line.
+//! door, a string course at every upper floor line, closed shutters on a bay that takes no
+//! window, and a doorstep.
 //!
 //! Both are in their storey's merge group, so they union with the walls they are sunk 2 cm
 //! into. Nothing else lands on their planes: sills stand 0.9 m above a floor and window heads
@@ -7,7 +8,7 @@
 
 use glam::DVec2;
 
-use crate::{Element, Geometry, Part, UvMode, ValidationError};
+use crate::{Element, Geometry, Part, Pose, UvMode, ValidationError};
 
 /// The plinth's height above the ground floor.
 const PLINTH_HEIGHT: f64 = 0.45;
@@ -78,6 +79,78 @@ pub(super) fn string_course(id: &str, ring: &[DVec2], y: f64) -> Result<Part, Va
                 "dressing",
             )
             .uv(UvMode::Triplanar),
+        )
+        .build()
+}
+
+/// How far a blind bay's shutters stand off the facade.
+const BLIND_GAP: f64 = 0.005;
+/// A shutter's thickness.
+const SHUTTER: f64 = 0.03;
+
+/// A box from `min` to `max`.
+fn boxed(min: [f64; 3], max: [f64; 3]) -> Geometry {
+    Geometry::cuboid([max[0] - min[0], max[1] - min[1], max[2] - min[2]]).placed(Pose::at(min))
+}
+
+/// Closed shutters and a sill for a bay that takes no window, in a facade frame: `x` along the
+/// wall, the outer face at `z = 0` with `+Z` into the building, and the sill's top at `y = 0`.
+///
+/// Two leaves, each half of `width` and `height` high, stand 5 mm off the face with a batten
+/// near each end; the sill is sunk 2 cm into the wall, so its storey's union takes it in.
+pub(super) fn blind(id: &str, width: f64, height: f64) -> Result<Part, ValidationError> {
+    let half = width * 0.5;
+    let (front, back) = (-BLIND_GAP - SHUTTER, -BLIND_GAP);
+    let mut leaves = Vec::new();
+    for (x0, x1) in [(-half, -0.004), (0.004, half)] {
+        let mut leaf = boxed([x0, 0.015, front], [x1, height, back]);
+        for y in [0.18 * height, 0.78 * height] {
+            leaf = leaf.union(boxed(
+                [x0 + 0.03, y, front - 0.02],
+                [x1 - 0.03, y + 0.09, front + 0.005],
+            ));
+        }
+        leaves.push(leaf);
+    }
+    let leaves = leaves
+        .into_iter()
+        .reduce(Geometry::union)
+        .expect("two leaves");
+    Part::builder(id)
+        .element(
+            Element::new(
+                "blind_sill",
+                boxed([-half - 0.06, -0.07, -0.06], [half + 0.06, 0.0, SUNK]),
+                "sill",
+            )
+            .uv(UvMode::Box)
+            .lod_size(width),
+        )
+        .element(
+            Element::new("blind_shutters", leaves, "shutter")
+                .uv(UvMode::Box)
+                .lod_size(width),
+        )
+        .build()
+}
+
+/// A threshold stone 1.6 m across and 0.6 m out from the street door, its top 2 cm over the
+/// floor and its back sunk 2 cm into the wall, in the same facade frame as [`blind`] with the
+/// floor at `y = 0`.
+///
+/// The stone has no collision proxy. A box round it is sunk into the wall with the stone, so its
+/// back edge lies over the front edge of the floor slab's proxy, and a walker stepping off the
+/// one onto the other is held on the threshold. Without it the walker crosses on the ground and
+/// the floor slab, a little under the stone's top.
+pub(super) fn doorstep(id: &str) -> Result<Part, ValidationError> {
+    Part::builder(id)
+        .element(
+            Element::new(
+                "doorstep",
+                boxed([-0.8, -0.10, -0.6], [0.8, 0.02, SUNK]),
+                "sill",
+            )
+            .uv(UvMode::Box),
         )
         .build()
 }

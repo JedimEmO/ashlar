@@ -10,9 +10,9 @@ use crate::ValidationError;
 use crate::floorplan::{RoomSpec, WallRun, wall_runs};
 use crate::footprint::line_intersection;
 
-/// A door's clear width between rooms.
+/// A door's clear width between rooms, unless the lot says otherwise.
 pub(super) const DOOR_WIDTH: f64 = 0.9;
-/// A window's clear width.
+/// A window's clear width, unless the lot says otherwise.
 pub(super) const WINDOW_WIDTH: f64 = 1.2;
 /// The reveal collar either side of an opening.
 const COLLAR: f64 = 0.04;
@@ -23,9 +23,9 @@ const DOOR_SPARE: f64 = 0.16;
 /// Wall kept beyond a window's collar at each end of its run.
 const WINDOW_SPARE: f64 = 0.10;
 
-/// Shortest shared run that takes a door.
-pub(super) fn door_run() -> f64 {
-    DOOR_WIDTH + 2.0 * (COLLAR + DOOR_SPARE)
+/// Shortest shared run that takes a door `width` wide.
+pub(super) fn door_run(width: f64) -> f64 {
+    width + 2.0 * (COLLAR + DOOR_SPARE)
 }
 
 /// One planned room of a storey.
@@ -60,7 +60,7 @@ pub(super) struct PlannedDoor {
 
 /// Where a door between two rooms can go: the run's middle, or for the core the middle of the
 /// part of the run beside its landing strip, with the usable length.
-fn door_spot(run: &WallRun, strip: Option<[f64; 4]>) -> Option<(f64, DVec2)> {
+fn door_spot(run: &WallRun, strip: Option<[f64; 4]>, width: f64) -> Option<(f64, DVec2)> {
     let (a, b) = (DVec2::from_array(run.a), DVec2::from_array(run.b));
     let (a, b) = match strip {
         None => (a, b),
@@ -87,7 +87,7 @@ fn door_spot(run: &WallRun, strip: Option<[f64; 4]>) -> Option<(f64, DVec2)> {
         }
     };
     let length = a.distance(b);
-    (length >= door_run() - 1e-9).then(|| (length, a.midpoint(b)))
+    (length >= door_run(width) - 1e-9).then(|| (length, a.midpoint(b)))
 }
 
 /// The tree's doors, or the rooms the tree cannot reach.
@@ -96,12 +96,13 @@ pub(super) enum Doors {
     Unreached(Vec<String>),
 }
 
-/// Doors for one storey: a breadth-first tree from `root`, then one per requested adjacency
-/// that has a usable run.
+/// Doors for one storey, each `width` wide: a breadth-first tree from `root`, then one per
+/// requested adjacency that has a usable run.
 pub(super) fn plan_doors(
     rooms: &[PlanRoom],
     root: &str,
     strip: [f64; 4],
+    width: f64,
     adjacent: &[[String; 2]],
     unmet: &mut Vec<[String; 2]>,
 ) -> Result<Doors, ValidationError> {
@@ -121,7 +122,7 @@ pub(super) fn plan_doors(
             (back.clone(), run.front.clone())
         };
         let into_core = core.contains(run.front.as_str()) || core.contains(back.as_str());
-        if let Some(spot) = door_spot(run, into_core.then_some(strip))
+        if let Some(spot) = door_spot(run, into_core.then_some(strip), width)
             && spots.get(&pair).is_none_or(|(l, _)| spot.0 > *l + 1e-9)
         {
             spots.insert(pair, spot);
@@ -262,20 +263,21 @@ fn opening_room(
         })
 }
 
-/// The room a window centred at `at` opens from, when it fits one exterior run with wall to
-/// spare at both ends.
+/// The room a window `width` wide centred at `at` opens from, when it fits one exterior run
+/// with wall to spare at both ends.
 pub(super) fn window_room(
     runs: &[WallRun],
     line: &[DVec2],
     thickness: f64,
     at: DVec2,
+    width: f64,
 ) -> Option<String> {
     opening_room(
         runs,
         line,
         thickness,
         at,
-        WINDOW_WIDTH * 0.5 + COLLAR + WINDOW_SPARE,
+        width * 0.5 + COLLAR + WINDOW_SPARE,
     )
 }
 

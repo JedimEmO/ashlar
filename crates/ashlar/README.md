@@ -124,6 +124,7 @@ which lets a renderer cast the shell alone at every distance;
 `ashlar-bevy` does when its plugin is given a shadow layer.
 A `Floorplan` door or unglazed window in an exterior wall gets a shut leaf
 that stands in from level 1, where the interior goes, until the opening closes at its own size.
+A glazed window with a far-glass slot swaps its clear pane for an opaque twin from level 1, until its opening closes.
 The leaf starts by feature size, so a ladder of your own gives a feature size above zero
 to exactly the levels that drop the interior.
 A mesh a level of a baked file draws for the first time is shaded by that level's own occluders,
@@ -201,6 +202,21 @@ A sculpt has no UVs of its own, so it takes its element's `UvMode`;
 
 `OccluderBvh::closest_hit_normal` answers the nearest hit with the face it hit,
 which is what a generator that grows over a building steers by.
+
+## Houses
+
+A lot becomes a building with `ashlar::layout::generate`, and a house is a lot with a dress.
+`seeded_house(HouseSize, seed)` draws a cottage, a farmhouse, an L house or a corner house, and its `HouseDress` hangs leaves on every door,
+dresses the windows with bars, stools, curtains and shutters, closes a bay that takes no window and picks a wall, floor, ceiling and trim per room by its kind.
+The leaves are hinges that close their doorway's portal, so a game can open them; a `Floorplan` takes the same leaves and dress by hand
+through `DoorSpec::with_leaf`, `WindowSpec::dressed` and `RoomSpec::with_trim`.
+
+`ashlar::furnish` is the vocabulary of a furnishing: a `Catalogue` offers `FurnitureItem`s with a `Mount`, and `layout::furnish_rooms` places them in a generated building's rooms by seed,
+keeping every door, swing, corridor and window clear, with a pendant in each room.
+The catalogue is yours; the showcase's `Household` is the worked one.
+
+A pane you can see through is a material with a `GlazingProfile`, which `ashlar-bevy` draws blended, and `library:window-glass` is the library's.
+[ADR 0013](https://github.com/JedimEmO/ashlar/blob/main/docs/adr/0013-glazing-and-houses-you-can-enter.md) has the design and what it costs.
 
 ## Ground
 

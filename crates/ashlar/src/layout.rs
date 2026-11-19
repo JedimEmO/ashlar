@@ -41,7 +41,10 @@
 
 mod core;
 mod dress;
+mod fit;
+mod furnish;
 mod graph;
+mod houses;
 mod lots;
 mod openings;
 mod partition;
@@ -51,30 +54,43 @@ use std::collections::{BTreeMap, BTreeSet};
 use glam::{DQuat, DVec2, DVec3};
 use serde::{Deserialize, Serialize};
 
+pub use self::furnish::{furnish_rooms, rooms_of, with_furniture};
 pub use self::graph::{LinkKind, RoomEnd, RoomGraph, RoomLink, room_graph};
+pub use self::houses::{HouseSize, cottage_facade, seeded_house};
 pub use self::lots::{LotFamily, seeded_lot, seeded_spec};
 
 use self::core::{Core, CoreShape};
+use self::lots::SplitMix64;
 use self::openings::{Doors, PlanRoom};
 use self::partition::{Context, Grid, rect_ring};
 use crate::facade::{
     EdgeRows, FacadeEdge, FacadeGrammar, Module, ModuleWidth, Row, Term, Tier, TierCount,
 };
-use crate::floorplan::{Cutout, DoorSpec, Floorplan, StoreyPlan, WindowSpec, wall_runs};
+use crate::floorplan::{
+    Cutout, DoorLeaf, DoorSpec, Floorplan, LeafStyle, RoomSpec, StoreyPlan, WindowDress,
+    WindowSpec, wall_runs,
+};
 use crate::footprint::{Footprint, ring_area};
+use crate::furnish::RoomKind;
 use crate::roof::RoofSpec;
 use crate::{Building, Instance, MergeGroup, Pose, ValidationError};
 
 /// Exterior wall thickness: `Floorplan`'s default, and the roof's gable walls.
 const EXTERIOR: f64 = 0.28;
+/// Partition thickness: `Floorplan`'s default.
+const PARTITION: f64 = 0.14;
 /// Floor slab thickness.
 const SLAB: f64 = 0.2;
-/// The street door, `[width, height]`.
-const ENTRANCE: [f64; 2] = [1.2, 2.3];
-/// A door between rooms, `[width, height]`.
-const INNER_DOOR: [f64; 2] = [openings::DOOR_WIDTH, 2.1];
-/// A window, `[width, height, sill]`.
-const WINDOW: [f64; 3] = [openings::WINDOW_WIDTH, 1.4, 0.9];
+/// Most a window moves along its bay before it is dropped, in steps of this.
+const SLIDE_STEP: f64 = 0.10;
+/// How many slide steps are tried each way.
+const SLIDE_STEPS: u32 = 4;
+/// What a slid window keeps from its bay's edge, past its own half width.
+const SLIDE_MARGIN: f64 = 0.05;
+/// Least wall between two windows' jambs on one storey.
+const WINDOW_GAP: f64 = 0.5;
+/// Most retries of a plan whose dress a wall refused.
+const DRESS_RETRIES: usize = 400;
 /// Most pieces a storey's room line is shared out over.
 const MAX_PIECES: usize = 4;
 /// Most rooms a storey asks for.
@@ -93,6 +109,190 @@ pub struct RoomRequest {
     /// The room the street door opens into. Exactly one, on the ground storey.
     #[serde(default)]
     pub entrance: bool,
+    /// What the room is for; [`RoomKind::from_id`] of `id` when `None`.
+    #[serde(default)]
+    pub kind: Option<RoomKind>,
+}
+
+impl RoomRequest {
+    /// A request with this id and weight, not the entrance, its kind read from the id.
+    #[must_use]
+    pub fn new(id: impl Into<String>, weight: f64) -> Self {
+        Self {
+            id: id.into(),
+            weight,
+            entrance: false,
+            kind: None,
+        }
+    }
+
+    /// The same request, as the room the street door opens into.
+    #[must_use]
+    pub fn entrance(mut self) -> Self {
+        self.entrance = true;
+        self
+    }
+
+    /// What the room is for: its own kind, or the one its id names.
+    #[must_use]
+    pub fn room_kind(&self) -> RoomKind {
+        self.kind.unwrap_or_else(|| RoomKind::from_id(&self.id))
+    }
+}
+
+/// The sizes of a generated building's openings.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OpeningSizes {
+    /// The street door, `[width, height]`.
+    pub entrance: [f64; 2],
+    /// A door between two rooms, `[width, height]`.
+    pub door: [f64; 2],
+    /// A window, `[width, height, sill]`.
+    pub window: [f64; 3],
+}
+
+impl Default for OpeningSizes {
+    fn default() -> Self {
+        Self {
+            entrance: [1.2, 2.3],
+            door: [openings::DOOR_WIDTH, 2.1],
+            window: [openings::WINDOW_WIDTH, 1.4, 0.9],
+        }
+    }
+}
+
+/// [`WindowDress`] as RON writes it.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "WindowDress", default, deny_unknown_fields)]
+struct WindowDressDef {
+    bars: [u32; 2],
+    shutters: bool,
+    stool: bool,
+    curtains: bool,
+}
+
+impl Default for WindowDressDef {
+    fn default() -> Self {
+        let WindowDress {
+            bars,
+            shutters,
+            stool,
+            curtains,
+        } = WindowDress::default();
+        Self {
+            bars,
+            shutters,
+            stool,
+            curtains,
+        }
+    }
+}
+
+/// [`LeafStyle`] as RON writes it.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "LeafStyle")]
+enum LeafStyleDef {
+    Boarded,
+    Panelled,
+}
+
+/// What a generated house wears besides its walls: door leaves, window dress, the
+/// finishes of its rooms, shutters on bays with no window, a doorstep.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "four independent pieces of dress, each one a lot asks for or not"
+)]
+pub struct HouseDress {
+    /// A leaf on the street door and on every door between two rooms. Doors into the
+    /// stair core stay open doorways.
+    pub leaves: bool,
+    /// How the street door's leaf is made.
+    #[serde(with = "LeafStyleDef")]
+    pub street_leaf: LeafStyle,
+    /// How the leaves between rooms are made.
+    #[serde(with = "LeafStyleDef")]
+    pub inner_leaf: LeafStyle,
+    /// Radians the inner leaves stand open at when spawned; a door into a bath stays shut.
+    pub inner_open: f64,
+    /// Bars, stools and shutters on every window; curtains only in a living room, a
+    /// bedroom or a study.
+    #[serde(with = "WindowDressDef")]
+    pub window: WindowDress,
+    /// Give every pane a far twin in slot `glass_far` for the levels that drop the rooms.
+    pub far_glass: bool,
+    /// Dress a bay that takes no window with closed shutters and a sill on the facade.
+    pub blind_bays: bool,
+    /// A 1.6 x 0.6 m threshold stone in front of the street door, 2 cm proud of the floor.
+    pub doorstep: bool,
+    /// The slots each kind of room may wear.
+    pub finishes: Finishes,
+}
+
+impl Default for HouseDress {
+    fn default() -> Self {
+        Self {
+            leaves: false,
+            street_leaf: LeafStyle::Boarded,
+            inner_leaf: LeafStyle::Panelled,
+            inner_open: 1.45,
+            window: WindowDress::default(),
+            far_glass: false,
+            blind_bays: false,
+            doorstep: false,
+            finishes: Finishes::default(),
+        }
+    }
+}
+
+/// The slots a room's surfaces may wear, by the kind of room. The lot binds the materials.
+///
+/// A list with nothing for a room's kind leaves that surface in the plain slot
+/// (`plaster`, `floor`, `ceiling`, or the plan's trim).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Finishes {
+    /// Wall faces.
+    pub walls: Vec<Finish>,
+    /// Floors.
+    pub floors: Vec<Finish>,
+    /// Ceilings.
+    pub ceilings: Vec<Finish>,
+    /// Baseboards, cornices, casings and stools.
+    pub trims: Vec<Finish>,
+}
+
+/// One slot a surface may wear, the rooms it goes in, and how often it is chosen.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Finish {
+    /// The slot.
+    pub slot: String,
+    /// The kinds of room it goes in; empty is every kind.
+    #[serde(default)]
+    pub kinds: Vec<RoomKind>,
+    /// Relative chance among the finishes a room may wear.
+    pub weight: f64,
+}
+
+impl Finish {
+    /// `slot` in rooms of `kinds` (every kind when empty) at `weight`.
+    #[must_use]
+    pub fn new(slot: impl Into<String>, kinds: &[RoomKind], weight: f64) -> Self {
+        Self {
+            slot: slot.into(),
+            kinds: kinds.to_vec(),
+            weight,
+        }
+    }
+
+    /// Whether a room of `kind` may wear it.
+    #[must_use]
+    pub fn fits(&self, kind: RoomKind) -> bool {
+        self.kinds.is_empty() || self.kinds.contains(&kind)
+    }
 }
 
 /// The rooms one storey asks for.
@@ -131,6 +331,12 @@ pub struct LotSpec {
     pub materials: BTreeMap<String, String>,
     /// Seeds every choice the solver makes between equals.
     pub seed: u64,
+    /// The sizes of the street door, the doors between rooms and the windows.
+    #[serde(default)]
+    pub openings: OpeningSizes,
+    /// Leaves, window dress, finishes, blind bays and a doorstep; `None` builds none of them.
+    #[serde(default)]
+    pub dress: Option<HouseDress>,
 }
 
 /// The slots a generated building names.
@@ -160,6 +366,24 @@ fn default_material(slot: &str) -> &'static str {
         "roof" => "library:clay-roof-tiles",
         "metal" => "library:steel",
         "dressing" => "library:ashlar-blocks",
+        _ => "library:plaster",
+    }
+}
+
+/// The slots a dressed building adds, and what each is bound to when the lot leaves it out.
+const DRESS_SLOTS: [(&str, &str); 5] = [
+    ("glass", "library:window-glass"),
+    ("glass_far", "library:glass"),
+    ("door", "library:painted-boards"),
+    ("shutter", "library:painted-boards"),
+    ("curtain", "library:woven-banner"),
+];
+
+/// What a finish slot is bound to when the lot leaves it out.
+fn finish_default(surface: usize) -> &'static str {
+    match surface {
+        1 => "library:wood-floor",
+        3 => "library:painted-boards",
         _ => "library:plaster",
     }
 }
@@ -261,6 +485,8 @@ pub struct StairLink {
     pub foot: DVec3,
     /// Building-frame point 0.3 m past the last nosing, 0.05 m above the upper floor.
     pub head: DVec3,
+    /// Building-frame point in the middle of the half landing, 0.05 m above it.
+    pub landing: DVec3,
 }
 
 /// A door or window the solver placed.
@@ -274,6 +500,30 @@ pub struct DoorOutcome {
     pub rooms: [Option<String>; 2],
     /// Its centre in the building frame, on the wall's room line.
     pub at: [f64; 2],
+    /// Clear width.
+    pub width: f64,
+    /// Clear height.
+    pub height: f64,
+    /// Sill above the storey's floor; 0 for a door.
+    pub sill: f64,
+    /// Unit normal on the room line pointing into `rooms[0]`.
+    pub normal: [f64; 2],
+    /// The leaf hung in it, for a door that has one.
+    pub leaf: Option<LeafOutcome>,
+}
+
+/// A door leaf as the built plan hung it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LeafOutcome {
+    /// The hinge on the room line, building frame: on the wall face for an exterior door,
+    /// on the partition's middle line for a door between rooms.
+    pub hinge: [f64; 2],
+    /// The room it swings into.
+    pub into: String,
+    /// Open limit, radians.
+    pub open: f64,
+    /// Where a spawned building stands it, radians.
+    pub initial: f64,
 }
 
 /// A room the solver made, and how near it came to what was asked.
@@ -289,6 +539,17 @@ pub struct RoomOutcome {
     pub target_area: f64,
     /// The request ids it holds when it holds more than one; empty otherwise.
     pub merged_from: Vec<String>,
+    /// What it is for: its first request's kind, or `Stair` for the core.
+    pub kind: RoomKind,
+    /// The room line, building frame, counter-clockwise: wall faces on the exterior and
+    /// partitions' middle lines inside, as the plan was given it.
+    pub ring: Vec<[f64; 2]>,
+    /// Finished floor height.
+    pub floor: f64,
+    /// Clear height.
+    pub height: f64,
+    /// The slots its surfaces wear: `[wall, floor, ceiling, trim]`.
+    pub slots: [String; 4],
 }
 
 /// Everything the solver decided that a caller may want to check.
@@ -308,6 +569,11 @@ pub struct LayoutReport {
     pub unmet_adjacency: Vec<[String; 2]>,
     /// Why the roof asked for was not built, if it fell back to a hip.
     pub roof_fallback: Option<String>,
+    /// Bays dressed with closed shutters because no window fitted them.
+    pub blind_bays: Vec<String>,
+    /// Windows moved along their bay off its centre, and how far, in metres (signed along
+    /// the edge).
+    pub slid_windows: Vec<(String, f64)>,
 }
 
 /// A generated building.
@@ -439,6 +705,76 @@ fn validate(spec: &LotSpec) -> Result<(), ValidationError> {
             format!("the ground storey has {entrances} entrance rooms; it needs exactly one"),
         ));
     }
+    let clear = spec.storey_height - SLAB;
+    let OpeningSizes {
+        entrance,
+        door,
+        window,
+    } = spec.openings;
+    for (path, [width, height], least) in [
+        ("lot.openings.entrance", entrance, 0.6),
+        ("lot.openings.door", door, 0.6),
+    ] {
+        let fits = width.is_finite()
+            && height.is_finite()
+            && (least..=1.6).contains(&width)
+            && (1.8..=clear - 0.1).contains(&height);
+        if !fits {
+            return Err(refuse(
+                path,
+                format!(
+                    "a door is 0.6 to 1.6 m wide and 1.8 m high up to 0.1 m under the clear \
+                     height, not {width} x {height} m"
+                ),
+            ));
+        }
+    }
+    let [width, height, sill] = window;
+    let fits = width.is_finite()
+        && height.is_finite()
+        && sill.is_finite()
+        && (0.4..=2.0).contains(&width)
+        && height >= 0.4
+        && sill >= 0.1
+        && sill + height <= clear - 0.1;
+    if !fits {
+        return Err(refuse(
+            "lot.openings.window",
+            format!(
+                "a window is 0.4 to 2.0 m wide, 0.4 m high or more, its sill 0.1 m up or more and \
+                 its head 0.1 m under the clear height, not {width} x {height} m at {sill} m"
+            ),
+        ));
+    }
+    if let Some(dress) = &spec.dress {
+        if !(dress.inner_open.is_finite() && (0.0..=1.6).contains(&dress.inner_open)) {
+            return Err(refuse(
+                "lot.dress.inner_open",
+                format!(
+                    "an inner leaf stands 0 to 1.6 radians open, not {}",
+                    dress.inner_open
+                ),
+            ));
+        }
+        let finishes = &dress.finishes;
+        for (name, list) in [
+            ("walls", &finishes.walls),
+            ("floors", &finishes.floors),
+            ("ceilings", &finishes.ceilings),
+            ("trims", &finishes.trims),
+        ] {
+            for (k, finish) in list.iter().enumerate() {
+                let path = format!("lot.dress.finishes.{name}[{k}]");
+                crate::name(&finish.slot, &format!("{path}.slot"))?;
+                if !(finish.weight.is_finite() && finish.weight > 0.0) {
+                    return Err(refuse(
+                        format!("{path}.weight"),
+                        "a finish's weight is finite and positive",
+                    ));
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -539,9 +875,10 @@ pub fn generate(spec: &LotSpec) -> Result<GeneratedBuilding, ValidationError> {
             || outer[street].distance(outer[(street + 1) % n]) * 0.5,
             |p| p.slot.start + p.slot.width * 0.5,
         );
+    let sizes = spec.openings;
     let door_face = outer[street] + edge_dir(street) * along_street;
     let door = door_face + inward(street) * EXTERIOR;
-    let half = ENTRANCE[0] * 0.5;
+    let half = sizes.entrance[0] * 0.5;
     let door_span = (
         door - edge_dir(street) * half,
         door + edge_dir(street) * half,
@@ -580,8 +917,26 @@ pub fn generate(spec: &LotSpec) -> Result<GeneratedBuilding, ValidationError> {
         .filter(|p| p.slot.module == "bay")
         .filter_map(bay_centre)
         .collect();
+    // Where one facade module meets the next on the room line, storey by storey: the
+    // joints a partition would rather meet the wall at.
+    let joints: Vec<(usize, DVec2)> = placements
+        .iter()
+        .filter(|p| p.slot.module == "bay")
+        .filter_map(|p| {
+            let edge = p.edge.strip_prefix('e')?.parse::<usize>().ok()?;
+            let s = (p.tier.y / h + 1e-9).floor() as usize;
+            Some([p.slot.start, p.slot.start + p.slot.width].map(|t| {
+                (
+                    s,
+                    outer[edge] + edge_dir(edge) * t + inward(edge) * EXTERIOR,
+                )
+            }))
+        })
+        .flatten()
+        .collect();
     for (s, program) in spec.storeys.iter().enumerate() {
         let windows: Vec<DVec2> = bays.iter().filter(|b| b.0 == s).map(|b| b.2).collect();
+        let storey_joints: Vec<DVec2> = joints.iter().filter(|j| j.0 == s).map(|j| j.1).collect();
         let (plan, storey_doors) = plan_storey(
             spec,
             s,
@@ -590,21 +945,25 @@ pub fn generate(spec: &LotSpec) -> Result<GeneratedBuilding, ValidationError> {
             &grid,
             core.as_ref(),
             door,
-            &windows,
+            (&windows, &storey_joints),
             &mut report,
         )?;
         plans.push(plan);
         doors.push(storey_doors);
     }
 
-    // 7. Windows.
+    // 7. Windows: at the bay's centre, or slid along it, or none.
+    let dress = spec.dress.as_ref();
+    let [window_width, window_height, window_sill] = sizes.window;
     let mut windows: Vec<Vec<WindowSpec>> = vec![Vec::new(); storeys];
+    let mut blinds: Vec<(String, usize, Pose)> = Vec::new();
     let runs: Vec<Vec<crate::floorplan::WallRun>> = plans
         .iter()
         .map(|p| wall_runs(&openings::room_specs(&p.rooms)).map_err(under_lot))
         .collect::<Result<_, _>>()?;
+    let mut placed_windows: Vec<Vec<DVec2>> = vec![Vec::new(); storeys];
     for placement in placements.iter().filter(|p| p.slot.module == "bay") {
-        let Some((s, _, centre)) = bay_centre(placement) else {
+        let Some((s, edge, centre)) = bay_centre(placement) else {
             continue;
         };
         let id = format!(
@@ -615,25 +974,69 @@ pub fn generate(spec: &LotSpec) -> Result<GeneratedBuilding, ValidationError> {
             report.dropped_windows.push(id);
             continue;
         }
-        let room = openings::window_room(&runs[s], &line, EXTERIOR, centre);
-        let into_core = room
-            .as_ref()
-            .is_some_and(|r| plans[s].rooms.iter().any(|p| p.core && &p.id == r));
-        let Some(room) = room.filter(|_| !into_core) else {
-            report.dropped_windows.push(id);
+        let reach = ((placement.slot.width - window_width) * 0.5 - SLIDE_MARGIN).max(0.0);
+        let mut offsets = vec![0.0];
+        for k in 1..=SLIDE_STEPS {
+            let o = SLIDE_STEP * f64::from(k);
+            if o > reach + 1e-9 {
+                break;
+            }
+            offsets.extend([o, -o]);
+        }
+        let fitted = offsets.iter().find_map(|&offset| {
+            let at = centre + edge_dir(edge) * offset;
+            let room = openings::window_room(&runs[s], &line, EXTERIOR, at, window_width)?;
+            // A window may look onto a flight, but not out from behind its half landing.
+            let behind_landing = core
+                .as_ref()
+                .is_some_and(|core| s + 1 < storeys && (-inward(edge)).dot(core.back()) > 0.99);
+            let into_core = plans[s].rooms.iter().any(|p| p.core && p.id == room)
+                && (dress.is_none() || behind_landing);
+            let crowded = placed_windows[s]
+                .iter()
+                .any(|other| other.distance(at) < window_width + WINDOW_GAP - 1e-9);
+            (!into_core && !crowded).then_some((offset, at, room))
+        });
+        let Some((offset, at, room)) = fitted else {
+            report.dropped_windows.push(id.clone());
+            if dress.is_some_and(|d| d.blind_bays) {
+                let face = centre - inward(edge) * EXTERIOR;
+                let pose = facade_pose(face, edge_dir(edge), s as f64 * h + window_sill);
+                report.blind_bays.push(id.clone());
+                blinds.push((id, s, pose));
+            }
             continue;
         };
+        if offset != 0.0 {
+            report.slid_windows.push((id.clone(), offset));
+        }
+        placed_windows[s].push(at);
         report.windows.push(DoorOutcome {
             id: id.clone(),
             storey: s as u32,
-            rooms: [Some(room), None],
-            at: centre.to_array(),
+            rooms: [Some(room.clone()), None],
+            at: at.to_array(),
+            width: window_width,
+            height: window_height,
+            sill: window_sill,
+            normal: inward(edge).to_array(),
+            leaf: None,
         });
-        windows[s].push(
-            WindowSpec::new(id, centre.to_array()).dimensions(WINDOW[0], WINDOW[1], WINDOW[2]),
-        );
+        let mut window =
+            WindowSpec::new(id, at.to_array()).dimensions(window_width, window_height, window_sill);
+        if let Some(dress) = dress {
+            let kind = room_kind(spec, s, &plans[s], &room);
+            window = window.dressed(WindowDress {
+                // A stool would reach the flight that stands 5 cm off the core's wall.
+                stool: dress.window.stool && kind != RoomKind::Stair,
+                curtains: dress.window.curtains
+                    && matches!(kind, RoomKind::Living | RoomKind::Bedroom | RoomKind::Study),
+                ..dress.window
+            });
+        }
+        windows[s].push(window);
     }
-    let entrance_room = openings::entrance_room(&runs[0], &line, EXTERIOR, door, ENTRANCE[0])
+    let entrance_room = openings::entrance_room(&runs[0], &line, EXTERIOR, door, sizes.entrance[0])
         .ok_or_else(|| {
             refuse(
                 "lot.street_edge",
@@ -644,47 +1047,141 @@ pub fn generate(spec: &LotSpec) -> Result<GeneratedBuilding, ValidationError> {
             )
         })?;
 
-    // 8. The floorplan.
+    // 8. The rooms' finishes, the doors and their leaves, and the floorplan.
+    let finishes = choose_finishes(spec, &plans)?;
     let mut plan = Floorplan::new(&spec.id)
-        .wall_thicknesses(EXTERIOR, 0.14)
+        .wall_thicknesses(EXTERIOR, PARTITION)
         .slab_thickness(SLAB);
-    for slot in SLOTS {
-        let key = spec
-            .materials
+    let bound = |slot: &str, default: &str| {
+        spec.materials
             .get(slot)
-            .map_or_else(|| default_material(slot).to_owned(), Clone::clone);
-        plan = plan.material(slot, key);
+            .map_or_else(|| default.to_owned(), Clone::clone)
+    };
+    for slot in SLOTS {
+        plan = plan.material(slot, bound(slot, default_material(slot)));
+    }
+    if let Some(dress) = dress {
+        for (slot, default) in DRESS_SLOTS {
+            plan = plan.material(slot, bound(slot, default));
+        }
+        for slots in finishes.iter().flatten() {
+            for (surface, slot) in slots.0.iter().enumerate() {
+                if !SLOTS.contains(&slot.as_str()) {
+                    plan = plan.material(slot, bound(slot, finish_default(surface)));
+                }
+            }
+        }
+        plan = plan
+            .door_slot("door")
+            .shutter_slot("shutter")
+            .curtain_slot("curtain");
+        if dress.far_glass {
+            plan = plan.far_glass_slot("glass_far");
+        }
     }
     for (slot, key) in &spec.materials {
         plan = plan.material(slot, key);
     }
+    let kind_of = |s: usize, id: &str| room_kind(spec, s, &plans[s], id);
     report.doors.push(DoorOutcome {
         id: "entrance".into(),
         storey: 0,
-        rooms: [Some(entrance_room), None],
+        rooms: [Some(entrance_room.clone()), None],
         at: door.to_array(),
+        width: sizes.entrance[0],
+        height: sizes.entrance[1],
+        sill: 0.0,
+        normal: inward(street).to_array(),
+        leaf: None,
     });
+    let mut storey_plans = Vec::with_capacity(storeys);
     for s in 0..storeys {
         let elevation = s as f64 * h;
         let mut storey = StoreyPlan::new(format!("s{s}"), s as i32, elevation, h - SLAB);
-        for room in openings::room_specs(&plans[s].rooms) {
-            storey = storey.room(room);
+        for (room, (slots, own_trim)) in plans[s].rooms.iter().zip(&finishes[s]) {
+            let mut room_spec = RoomSpec::polygon(
+                &room.id,
+                room.ring.iter().map(DVec2::to_array),
+                &slots[0],
+                &slots[1],
+                &slots[2],
+            );
+            if *own_trim {
+                room_spec = room_spec.with_trim(&slots[3]);
+            }
+            storey = storey.room(room_spec);
         }
         if s == 0 {
-            storey = storey
-                .door(DoorSpec::new("entrance", door.to_array()).size(ENTRANCE[0], ENTRANCE[1]));
+            let mut entrance = DoorSpec::new("entrance", door.to_array())
+                .size(sizes.entrance[0], sizes.entrance[1]);
+            if let Some(dress) = dress.filter(|d| d.leaves) {
+                entrance = entrance.with_leaf(DoorLeaf {
+                    style: dress.street_leaf,
+                    ..DoorLeaf::boarded().into_room(&entrance_room)
+                });
+            }
+            storey = storey.door(entrance);
+        }
+        // How far each room is from the root of the storey's tree of doors: the tree's
+        // doors come first, each from a room already reached.
+        let mut depth: BTreeMap<&str, usize> = BTreeMap::new();
+        for (_, planned) in &doors[s] {
+            let [a, b] = &planned.rooms;
+            if depth.is_empty() {
+                depth.insert(a, 0);
+            }
+            if let (Some(&d), false) = (depth.get(a.as_str()), depth.contains_key(b.as_str())) {
+                depth.insert(b, d + 1);
+            }
         }
         for (id, planned) in &doors[s] {
-            storey = storey
-                .door(DoorSpec::new(id, planned.at.to_array()).size(INNER_DOOR[0], INNER_DOOR[1]));
+            let [a, b] = &planned.rooms;
+            let mut spec_door =
+                DoorSpec::new(id, planned.at.to_array()).size(sizes.door[0], sizes.door[1]);
+            let core_door = plans[s]
+                .rooms
+                .iter()
+                .any(|r| r.core && (r.id == *a || r.id == *b));
+            if let Some(dress) = dress.filter(|d| d.leaves && !core_door) {
+                let into = if depth.get(a.as_str()) > depth.get(b.as_str()) {
+                    a
+                } else {
+                    b
+                };
+                let bath = kind_of(s, a) == RoomKind::Bath || kind_of(s, b) == RoomKind::Bath;
+                spec_door = spec_door.with_leaf(DoorLeaf {
+                    style: dress.inner_leaf,
+                    ..DoorLeaf::boarded().into_room(into).standing_open(if bath {
+                        0.0
+                    } else {
+                        dress.inner_open
+                    })
+                });
+            }
+            storey = storey.door(spec_door);
+            let normal = runs[s]
+                .iter()
+                .filter(|run| run.back.is_some())
+                .find_map(|run| {
+                    let (p, q) = (DVec2::from_array(run.a), DVec2::from_array(run.b));
+                    if partition::segment_distance(planned.at, p, q) > 1e-6 {
+                        return None;
+                    }
+                    let d = (q - p).normalize();
+                    let left = DVec2::new(-d.y, d.x);
+                    Some(if run.front == *a { left } else { -left })
+                })
+                .unwrap_or(DVec2::X);
             report.doors.push(DoorOutcome {
                 id: id.clone(),
                 storey: s as u32,
-                rooms: [
-                    Some(planned.rooms[0].clone()),
-                    Some(planned.rooms[1].clone()),
-                ],
+                rooms: [Some(a.clone()), Some(b.clone())],
                 at: planned.at.to_array(),
+                width: sizes.door[0],
+                height: sizes.door[1],
+                sill: 0.0,
+                normal: normal.to_array(),
+                leaf: None,
             });
         }
         for window in std::mem::take(&mut windows[s]) {
@@ -698,9 +1195,28 @@ pub fn generate(spec: &LotSpec) -> Result<GeneratedBuilding, ValidationError> {
                 [x1 - x0, z1 - z0],
             ));
         }
-        plan = plan.storey(storey);
+        storey_plans.push(storey);
     }
-    let mut builder = plan.into_builder().map_err(under_lot)?;
+    // A wall refuses dress it has no room for: a leaf that would meet the next wall, curtains
+    // or shutters with no wall beside a jamb. Give up that piece and try again.
+    let mut retries = 0;
+    let mut builder = loop {
+        let mut attempt = plan.clone();
+        for storey in &storey_plans {
+            attempt = attempt.storey(storey.clone());
+        }
+        match attempt.into_builder() {
+            Ok(builder) => break builder,
+            Err(error)
+                if dress.is_some()
+                    && retries < DRESS_RETRIES
+                    && undress(&mut storey_plans, &error) =>
+            {
+                retries += 1;
+            }
+            Err(error) => return Err(under_lot(error)),
+        }
+    };
 
     // 9. Stairs and the guard rail at the top.
     if let Some(core) = &core {
@@ -725,6 +1241,7 @@ pub fn generate(spec: &LotSpec) -> Result<GeneratedBuilding, ValidationError> {
                     upper: format!("stair-{}", s + 1),
                     foot,
                     head,
+                    landing: core.landing_point(elevation),
                 });
             } else {
                 let id = format!("{}:rail-{s}", spec.id);
@@ -748,6 +1265,27 @@ pub fn generate(spec: &LotSpec) -> Result<GeneratedBuilding, ValidationError> {
         builder = builder
             .part(dress::string_course(&id, &outer, s as f64 * h).map_err(under_lot)?)
             .instance(Instance::new(format!("course-{s}"), &id).group(format!("s{s}")));
+    }
+    if !blinds.is_empty() {
+        let id = format!("{}:blind", spec.id);
+        builder = builder.part(dress::blind(&id, window_width, window_height).map_err(under_lot)?);
+        for (bay, s, pose) in &blinds {
+            builder = builder.instance(
+                Instance::new(format!("blind-{bay}"), &id)
+                    .placed(*pose)
+                    .group(format!("s{s}")),
+            );
+        }
+    }
+    if dress.is_some_and(|d| d.doorstep) {
+        let id = format!("{}:doorstep", spec.id);
+        builder = builder
+            .part(dress::doorstep(&id).map_err(under_lot)?)
+            .instance(
+                Instance::new("doorstep", &id)
+                    .placed(facade_pose(door_face, edge_dir(street), 0.0))
+                    .group("s0"),
+            );
     }
 
     // 11. The roof.
@@ -781,7 +1319,10 @@ pub fn generate(spec: &LotSpec) -> Result<GeneratedBuilding, ValidationError> {
         );
 
     // 12. Build.
-    let building = builder.build().map_err(under_lot)?;
+    let mut building = builder.build().map_err(under_lot)?;
+    if dress.is_some() {
+        building = merged_trim(building).map_err(under_lot)?;
+    }
     for (s, plan) in plans.iter().enumerate() {
         let targets = targets(spec, s, plan);
         for (r, room) in plan.rooms.iter().enumerate() {
@@ -800,14 +1341,101 @@ pub fn generate(spec: &LotSpec) -> Result<GeneratedBuilding, ValidationError> {
                 } else {
                     Vec::new()
                 },
+                kind: room_kind(spec, s, plan, &room.id),
+                ring: room.ring.iter().map(DVec2::to_array).collect(),
+                floor: s as f64 * h,
+                height: h - SLAB,
+                slots: finishes[s][r].0.clone(),
             });
         }
+    }
+    // Each leaf as the plan hung it: the hinge from the wall part's joint, moved onto the
+    // partition's middle line for a door between rooms.
+    for outcome in &mut report.doors {
+        let storey = &storey_plans[outcome.storey as usize];
+        let Some(leaf) = storey
+            .doors
+            .iter()
+            .find(|d| d.id == outcome.id)
+            .and_then(|d| d.leaf.as_ref())
+        else {
+            continue;
+        };
+        let into = leaf
+            .into
+            .clone()
+            .or_else(|| outcome.rooms[0].clone())
+            .unwrap_or_default();
+        let hinge = building.recipe().instances.iter().find_map(|instance| {
+            let part = building.part(&instance.part)?;
+            let joint = part.joint(&outcome.id)?;
+            Some(instance.pose.transform_point(joint.frame.translation))
+        });
+        let Some(hinge) = hinge else { continue };
+        let mut hinge = DVec2::new(hinge.x, hinge.z);
+        if outcome.rooms[1].is_some() {
+            let normal = DVec2::from_array(outcome.normal);
+            let swing = if outcome.rooms[0].as_deref() == Some(into.as_str()) {
+                normal
+            } else {
+                -normal
+            };
+            hinge -= swing * PARTITION * 0.5;
+        }
+        outcome.leaf = Some(LeafOutcome {
+            hinge: hinge.to_array(),
+            into,
+            open: leaf.open,
+            initial: leaf.initial,
+        });
     }
     Ok(GeneratedBuilding {
         building,
         frame,
         report,
     })
+}
+
+/// Whether a plan element is trim a dressed house merges into its storey: the ceiling, the
+/// cornice, the baseboards, the door casings, and at each window the frame, the sill, the
+/// stool, the curtains and the shutters. The glass stays a piece of its own: it is drawn
+/// blended, and blended pieces are sorted by their own origin.
+fn is_merged_trim(id: &str) -> bool {
+    id == "ceiling"
+        || id == "cornice"
+        || [
+            "baseboard_",
+            "door_casing_",
+            "win_frame_",
+            "win_sill_",
+            "win_stool_",
+            "curtains_",
+            "shutters_",
+        ]
+        .iter()
+        .any(|prefix| id.starts_with(prefix))
+}
+
+/// `building` with its trim in its storey's merge group, not each a piece of its own.
+///
+/// A `Floorplan` keeps every trim standalone, which costs a hand-authored building little. A
+/// dressed farmhouse has 45 baseboards, a casing either side of every door, a frame, sill,
+/// stool, curtains and shutters at most of its 18 windows, and a ceiling and cornice per room:
+/// some 170 of its 290 pieces at level 0, and the sills and shutters again at level 1. Merged,
+/// they cost one batch per storey, room and slot. Each touches or sinks into a wall, a floor or
+/// a ceiling, or stands clear of everything, as the shutters do, so the union takes it in with
+/// no coplanar face left over. A stand-in, such as the plain frame that replaces a barred one
+/// from level 1, stays standalone.
+fn merged_trim(building: Building) -> Result<Building, ValidationError> {
+    let mut recipe = building.into_recipe();
+    for part in &mut recipe.parts {
+        for element in &mut part.elements {
+            if is_merged_trim(&element.id) && !element.is_dynamic() && element.stand_in.is_none() {
+                element.standalone = false;
+            }
+        }
+    }
+    recipe.build()
 }
 
 /// Each room's target area: its requests' share of the storey's floor outside the core.
@@ -826,6 +1454,182 @@ fn targets(spec: &LotSpec, s: usize, plan: &StoreyRooms) -> Vec<f64> {
         .collect()
 }
 
+/// The frame of a point on the outer face at height `y`: `x` along the edge, `+Z` into the
+/// building, as a `Floorplan` wall's frame is.
+fn facade_pose(point: DVec2, along: DVec2, y: f64) -> Pose {
+    let x = DVec3::new(along.x, 0.0, along.y);
+    let z = DVec3::new(-along.y, 0.0, along.x);
+    Pose::at([point.x, y, point.y]).rotated(DQuat::from_mat3(&glam::DMat3::from_cols(
+        x,
+        DVec3::Y,
+        z,
+    )))
+}
+
+/// What the room `id` of storey `s` is for: the core is a stair, any other room is its
+/// first request's kind.
+fn room_kind(spec: &LotSpec, s: usize, plan: &StoreyRooms, id: &str) -> RoomKind {
+    plan.rooms
+        .iter()
+        .position(|r| r.id == id)
+        .map_or(RoomKind::Other, |r| {
+            if plan.rooms[r].core {
+                RoomKind::Stair
+            } else {
+                plan.holds[r]
+                    .first()
+                    .map_or(RoomKind::Other, |&q| spec.storeys[s].rooms[q].room_kind())
+            }
+        })
+}
+
+/// Each room's slots, `[wall, floor, ceiling, trim]`, storey by storey, and whether the trim
+/// is a finish of its own rather than the plan's.
+///
+/// Rooms are taken in recipe order, each from its own `SplitMix64`. A wall slot an earlier
+/// neighbour on the storey wears is passed over while the room's kind allows another.
+fn choose_finishes(
+    spec: &LotSpec,
+    plans: &[StoreyRooms],
+) -> Result<Vec<Vec<([String; 4], bool)>>, ValidationError> {
+    let plain = || {
+        [
+            "plaster".to_owned(),
+            "floor".to_owned(),
+            "ceiling".to_owned(),
+            "trim".to_owned(),
+        ]
+    };
+    let Some(dress) = &spec.dress else {
+        return Ok(plans
+            .iter()
+            .map(|p| vec![(plain(), false); p.rooms.len()])
+            .collect());
+    };
+    let lists = [
+        &dress.finishes.walls,
+        &dress.finishes.floors,
+        &dress.finishes.ceilings,
+        &dress.finishes.trims,
+    ];
+    let mut index = 0_u64;
+    let mut out = Vec::with_capacity(plans.len());
+    for (s, plan) in plans.iter().enumerate() {
+        let shared = openings::shared_runs(&plan.rooms).map_err(under_lot)?;
+        let mut chosen: Vec<([String; 4], bool)> = Vec::with_capacity(plan.rooms.len());
+        for room in &plan.rooms {
+            let kind = room_kind(spec, s, plan, &room.id);
+            let mut rng = SplitMix64::new(spec.seed ^ 0x6669_6E69 ^ index);
+            index += 1;
+            let mut slots = plain();
+            let mut own_trim = false;
+            for (surface, list) in lists.iter().enumerate() {
+                let mut allowed: Vec<&Finish> = list.iter().filter(|f| f.fits(kind)).collect();
+                if surface == 0 {
+                    let taken: BTreeSet<&str> = chosen
+                        .iter()
+                        .zip(&plan.rooms)
+                        .filter(|(_, other)| {
+                            shared.contains_key(&(room.id.clone(), other.id.clone()))
+                        })
+                        .map(|(c, _)| c.0[0].as_str())
+                        .collect();
+                    let fresh: Vec<&Finish> = allowed
+                        .iter()
+                        .copied()
+                        .filter(|f| !taken.contains(f.slot.as_str()))
+                        .collect();
+                    if !fresh.is_empty() {
+                        allowed = fresh;
+                    }
+                }
+                let total: f64 = allowed.iter().map(|f| f.weight).sum();
+                let mut pick = rng.unit() * total;
+                let choice = allowed
+                    .iter()
+                    .find(|f| {
+                        pick -= f.weight;
+                        pick < 0.0
+                    })
+                    .or(allowed.last());
+                if let Some(choice) = choice {
+                    slots[surface].clone_from(&choice.slot);
+                    own_trim |= surface == 3;
+                }
+            }
+            chosen.push((slots, own_trim));
+        }
+        out.push(chosen);
+    }
+    Ok(out)
+}
+
+/// Give up the piece of dress `error` refuses, so the plan can be tried again; `false` when
+/// the error is not one of dress, or there is nothing left to give up.
+///
+/// A leaf that would meet the next wall is hung on the other jamb first, then opens less,
+/// 0.15 rad at a time, and is left out below 0.3 rad. Curtains, shutters and bars are left off
+/// the window that cannot take them.
+fn undress(storeys: &mut [StoreyPlan], error: &ValidationError) -> bool {
+    use crate::floorplan::Hinge;
+    for storey in storeys.iter_mut() {
+        let Some(rest) = error.path.strip_prefix(&format!("storeys[{}].", storey.id)) else {
+            continue;
+        };
+        for door in &mut storey.doors {
+            let Some(field) = rest.strip_prefix(&format!("doors[{}].", door.id)) else {
+                continue;
+            };
+            let Some(leaf) = door.leaf.as_mut() else {
+                return false;
+            };
+            match field {
+                "leaf.open" | "leaf.initial" => {
+                    match leaf.hinge {
+                        Hinge::Auto => leaf.hinge = Hinge::Left,
+                        Hinge::Left => leaf.hinge = Hinge::Right,
+                        _ => {
+                            leaf.hinge = Hinge::Auto;
+                            let lower = leaf.open - 0.15;
+                            if lower < 0.3 {
+                                door.leaf = None;
+                            } else {
+                                leaf.open = lower;
+                                leaf.initial = leaf.initial.min(lower);
+                            }
+                        }
+                    }
+                    return true;
+                }
+                "size" => {
+                    door.leaf = None;
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+        for window in &mut storey.windows {
+            let Some(field) = rest.strip_prefix(&format!("windows[{}].", window.id)) else {
+                continue;
+            };
+            let dress = &mut window.dress;
+            let gave = match field {
+                "dress.curtains" => std::mem::take(&mut dress.curtains),
+                "dress.shutters" => std::mem::take(&mut dress.shutters),
+                "dress.bars" => {
+                    dress.has_bars() && {
+                        dress.bars = [1, 1];
+                        true
+                    }
+                }
+                _ => false,
+            };
+            return gave;
+        }
+    }
+    false
+}
+
 /// Cut one storey into rooms and join them with doors.
 #[allow(
     clippy::too_many_arguments,
@@ -839,7 +1643,7 @@ fn plan_storey(
     grid: &Grid,
     core: Option<&Core>,
     door: DVec2,
-    windows: &[DVec2],
+    (windows, joints): (&[DVec2], &[DVec2]),
     report: &mut LayoutReport,
 ) -> Result<(StoreyRooms, Vec<(String, openings::PlannedDoor)>), ValidationError> {
     let path = format!("lot.storeys[{s}]");
@@ -935,6 +1739,8 @@ fn plan_storey(
         door: door_here,
         grid,
         windows: windows.to_vec(),
+        window_clear: spec.openings.window[0] * 0.5 + 0.04 + 0.10 + PARTITION * 0.5,
+        joints: joints.to_vec(),
         junctions: line
             .iter()
             .chain(pieces.iter().flatten())
@@ -995,8 +1801,15 @@ fn plan_storey(
             })
             .collect();
         let mut unmet = Vec::new();
-        match openings::plan_doors(&rooms, &root, strip, &adjacent, &mut unmet)
-            .map_err(under_lot)?
+        match openings::plan_doors(
+            &rooms,
+            &root,
+            strip,
+            spec.openings.door[0],
+            &adjacent,
+            &mut unmet,
+        )
+        .map_err(under_lot)?
         {
             Doors::Reached(planned) => {
                 report.unmet_adjacency.extend(unmet);

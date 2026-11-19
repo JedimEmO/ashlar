@@ -99,6 +99,7 @@ pub mod facade;
 pub mod floorplan;
 pub mod footprint;
 pub mod fracture;
+pub mod furnish;
 mod geometry;
 mod ground;
 pub mod impostor;
@@ -124,9 +125,9 @@ pub mod world;
 pub use arch::{Railing, Roof, RoofStyle, Stair, StairShape};
 pub use ashlar_surface::{
     Alpha, AnisotropyProfile, AntiTiling, Bake, Binding, BoundSlots, ClearcoatProfile,
-    InteriorMapping, MaterialDefinition, MaterialLibrary, ParamValue, SheenProfile, SmartProfile,
-    StainedGlassProfile, StrandSettings, SubsurfaceProfile, Surface, TerrainSplat, ValidationError,
-    WaterProfile, WindowLights,
+    GlazingProfile, InteriorMapping, MaterialDefinition, MaterialLibrary, ParamValue, SheenProfile,
+    SmartProfile, StainedGlassProfile, StrandSettings, SubsurfaceProfile, Surface, TerrainSplat,
+    ValidationError, WaterProfile, WindowLights,
 };
 pub use baked::{BakedBuilding, BakedError, BakedLevel};
 pub use collision::{Collision, ConvexSolid};
@@ -141,7 +142,10 @@ pub use cooked_mesh::{
 };
 pub use coplanar::{CoplanarOverlap, CoplanarTolerance};
 pub use deform::Deformer;
-pub use floorplan::{Cutout, DoorSpec, Floorplan, RoomSpec, StoreyPlan, WindowSpec};
+pub use floorplan::{
+    Cutout, DoorLeaf, DoorSpec, Floorplan, Hinge, LeafStyle, RoomSpec, StoreyPlan, WindowDress,
+    WindowSpec,
+};
 pub use footprint::{Footprint, FootprintEdge};
 pub use fracture::Fracture;
 pub use joint::{Joint, JointKind};

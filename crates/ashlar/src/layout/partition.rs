@@ -27,9 +27,14 @@ pub(super) const DOOR_CLEAR: f64 = 0.9;
 /// Least distance along a slanted exterior wall, or from a mitred corner, to where a cut meets
 /// it, so the partition pushed into the wall stays buried in it and clear of the mitre.
 const SLANT_END_CLEAR: f64 = 0.6;
-/// Least distance from a window's centre to a cut: half its width, its collar, the wall kept
-/// beside it and half a partition.
-const WINDOW_CLEAR: f64 = 0.6 + 0.04 + 0.10 + 0.07;
+/// How far a cut moves to meet the facade where two of its modules meet.
+const JOINT_REACH: f64 = 0.6;
+/// The most a cut snapped to a joint may change its side's share of the floor, as a ratio.
+const JOINT_SHARE: f64 = 1.25;
+/// The most a cut moved to leave both sides wide enough may change either side's share.
+const NUDGE_SHARE: f64 = 1.3;
+/// A room whose bounding box is longer than this many times its width reads as a passage.
+const SLENDER: f64 = 3.0;
 /// Two coordinates closer than this are one.
 const SAME: f64 = 1e-7;
 
@@ -293,6 +298,13 @@ pub(super) struct Context<'a> {
     /// Where the facade puts this storey's windows, on the room line. A cut keeps clear of
     /// them, so a partition never lands in a bay and the facade keeps its rhythm.
     pub(super) windows: Vec<DVec2>,
+    /// Least distance from a window's centre to a cut: half its width, its collar, the wall
+    /// kept beside it and half a partition.
+    pub(super) window_clear: f64,
+    /// Where two of the facade's modules meet on this storey's room line. A cut that would
+    /// meet the wall near one moves onto it, so a partition lands between two bays and not
+    /// in one.
+    pub(super) joints: Vec<DVec2>,
     /// Every corner of the storey's room line and of its rooms so far. Where one lies on a
     /// piece's boundary, a wall of that piece changes there, even when the piece itself has no
     /// corner at it.
@@ -466,6 +478,28 @@ pub(super) fn bisect(
             });
         }
     }
+    // A cut near where two facade modules meet moves onto the joint, tried before it.
+    let mut snapped_first = Vec::with_capacity(candidates.len() * 2);
+    for candidate in candidates {
+        if let Some(c) = joint_near(ring, candidate.axis, candidate.c, ctx) {
+            let wanted = if candidate.first_behind {
+                first_share
+            } else {
+                area - first_share
+            };
+            let behind = area_behind(ring, candidate.axis, c, &ctx.grid);
+            let got = if candidate.first_behind {
+                behind
+            } else {
+                area - behind
+            };
+            if (got / wanted).ln().abs() <= JOINT_SHARE.ln() {
+                snapped_first.push(Candidate { c, ..candidate });
+            }
+        }
+        snapped_first.push(candidate);
+    }
+    let mut candidates = snapped_first;
     // Then through each vertex coordinate, nearest the wanted share first.
     let mut through = Vec::new();
     for axis in [primary, 1 - primary] {
@@ -495,14 +529,63 @@ pub(super) fn bisect(
         }
     }
     through.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let base: Vec<Candidate> = candidates.iter().take(8).copied().collect();
     candidates.extend(through.into_iter().map(|(_, c)| c));
+    // Last, each cut moved as little as lets both sides be 1.8 m across and keeps it off the
+    // street door, while the halves stay near their shares.
+    let mut nudged = Vec::new();
+    for candidate in base {
+        let axis = candidate.axis;
+        let least =
+            (((lo[axis] + MIN_SIDE_ACROSS + 0.05) / CUT_GRID).ceil() * CUT_GRID).min(hi[axis]);
+        let most = ((hi[axis] - MIN_SIDE_ACROSS - 0.05) / CUT_GRID).floor() * CUT_GRID;
+        let mut tries = Vec::new();
+        if least <= most {
+            tries.push(candidate.c.clamp(least, most));
+        }
+        if let Some(d) = door {
+            for side in [-1.0, 1.0] {
+                tries.push(((d[axis] + side * (DOOR_CLEAR + 0.05)) / CUT_GRID).round() * CUT_GRID);
+            }
+        }
+        for c in tries {
+            if (c - candidate.c).abs() < 1e-9 || c <= lo[axis] || c >= hi[axis] {
+                continue;
+            }
+            let behind = area_behind(ring, axis, c, &ctx.grid);
+            let (first_got, second_got) = if candidate.first_behind {
+                (behind, area - behind)
+            } else {
+                (area - behind, behind)
+            };
+            let near = |got: f64, wanted: f64| (got / wanted).ln().abs() <= NUDGE_SHARE.ln();
+            if near(first_got, first_share) && near(second_got, area - first_share) {
+                nudged.push(((c - candidate.c).abs(), Candidate { c, ..candidate }));
+            }
+        }
+    }
+    nudged.sort_by(|a, b| a.0.total_cmp(&b.0));
+    candidates.extend(nudged.into_iter().map(|(_, c)| c));
 
-    // Cuts clear of the facade's windows first; a cut through a bay only when none is.
-    let tries = [true, false]
+    // Cuts clear of the facade's windows first; a cut through a bay only when none is. Within
+    // each, a cut that leaves neither side slender comes first.
+    let aspect = |side: &[DVec2]| {
+        let [l, h] = bounds(side);
+        let size = h - l;
+        size.x.max(size.y) / size.x.min(size.y).max(1e-9)
+    };
+    let slender = SLENDER.max(aspect(ring));
+    let tries = [(true, true), (true, false), (false, true), (false, false)]
         .into_iter()
-        .flat_map(|clear| candidates.iter().map(move |c| (clear, *c)));
-    for (clear_of_windows, candidate) in tries {
-        if let Some((behind, ahead)) = try_cut(ring, candidate, door, clear_of_windows, ctx) {
+        .flat_map(|(clear, shapely)| candidates.iter().map(move |c| (clear, shapely, *c)));
+    for (clear_of_windows, shapely, candidate) in tries {
+        let Some((behind, ahead)) = try_cut(ring, candidate, door, clear_of_windows, ctx) else {
+            continue;
+        };
+        if shapely && (aspect(&behind) > slender || aspect(&ahead) > slender) {
+            continue;
+        }
+        {
             let (back_requests, front_requests) = if candidate.first_behind {
                 (first, second)
             } else {
@@ -521,6 +604,25 @@ pub(super) fn bisect(
         ring: ring.to_vec(),
         requests: requests.to_vec(),
     }]
+}
+
+/// The coordinate of the facade joint nearest a cut along `axis` at `c`, within
+/// [`JOINT_REACH`], on a wall of the room line the cut can meet: one on the piece's boundary
+/// that does not run along the cut.
+fn joint_near(ring: &[DVec2], axis: usize, c: f64, ctx: &Context<'_>) -> Option<f64> {
+    let n = ctx.line.len();
+    ctx.joints
+        .iter()
+        .filter(|j| on_boundary(ring, **j, 1e-6))
+        .filter(|j| {
+            (0..n).any(|k| {
+                let (a, b) = (ctx.line[k], ctx.line[(k + 1) % n]);
+                segment_distance(**j, a, b) < 1e-6 && (b - a).normalize()[axis].abs() > 0.1
+            })
+        })
+        .map(|j| j[axis])
+        .filter(|v| (v - c).abs() < JOINT_REACH && (v - c).abs() > 1e-9)
+        .min_by(|a, b| (a - c).abs().total_cmp(&(b - c).abs()).then(a.total_cmp(b)))
 }
 
 /// The two sides of an acceptable cut, or `None`.
@@ -565,7 +667,7 @@ fn try_cut(
         && ctx
             .windows
             .iter()
-            .any(|w| on_boundary(ring, *w, 1e-6) && (w[axis] - c).abs() < WINDOW_CLEAR)
+            .any(|w| on_boundary(ring, *w, 1e-6) && (w[axis] - c).abs() < ctx.window_clear)
     {
         return None;
     }

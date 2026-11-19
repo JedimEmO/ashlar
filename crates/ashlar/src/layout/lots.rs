@@ -199,6 +199,7 @@ pub fn seeded_spec(seed: u64) -> LotSpec {
         id: id.into(),
         weight,
         entrance,
+        kind: None,
     };
     let mut ground = vec![
         request("hall", 1.0, true),
@@ -266,5 +267,7 @@ pub fn seeded_spec(seed: u64) -> LotSpec {
         facade: None,
         materials: std::collections::BTreeMap::new(),
         seed,
+        openings: super::OpeningSizes::default(),
+        dress: None,
     }
 }

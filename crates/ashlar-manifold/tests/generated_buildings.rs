@@ -16,9 +16,13 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
+use ashlar::furnish::{Catalogue, FurnishRoom, FurnitureItem, LAMP_DROP, Mount, RoomKind};
 use ashlar::glam::DVec3;
-use ashlar::layout::{RoomEnd, generate, room_graph, seeded_spec};
-use ashlar::{Building, MeshedBuilding};
+use ashlar::layout::{
+    HouseSize, RoomEnd, furnish_rooms, generate, room_graph, rooms_of, seeded_house, seeded_spec,
+    with_furniture,
+};
+use ashlar::{Building, Element, Geometry, MeshedBuilding, Part, Pose, ValidationError, ZoneId};
 use ashlar_manifold::{ManifoldMesher, mesh_building};
 
 /// How many of a sweep's lots the solver may refuse: 5 % of them, rounded down.
@@ -225,4 +229,170 @@ fn generated_buildings_fight_nothing_and_reach_every_room() {
 #[ignore = "300 buildings: run in release"]
 fn a_wide_sweep_of_seeds_holds_the_same() {
     sweep(0..300);
+}
+
+/// Boxes the sizes of the showcase's household pieces, each in the slot `furniture`.
+struct Boxes(Vec<FurnitureItem>);
+
+impl Boxes {
+    fn new() -> Self {
+        use RoomKind::{Bath, Bedroom, Hall, Kitchen, Living, Store, Study};
+        let item = |id: &str, size: [f64; 3], mount: Mount, kinds: &[RoomKind]| FurnitureItem {
+            kinds: kinds.to_vec(),
+            ..FurnitureItem::new(id, size, mount)
+        };
+        let required = |item: FurnitureItem| FurnitureItem {
+            required: true,
+            count: [1, 1],
+            ..item
+        };
+        Self(vec![
+            required(FurnitureItem::new(
+                "pendant",
+                [0.40, 0.70, 0.40],
+                Mount::Ceiling,
+            )),
+            required(item("bench-pegs", [1.20, 1.75, 0.40], Mount::Wall, &[Hall])),
+            item(
+                "chest",
+                [0.96, 0.49, 0.54],
+                Mount::Wall,
+                &[Hall, Bedroom, Store],
+            ),
+            item(
+                "bookshelf",
+                [1.42, 2.04, 0.38],
+                Mount::Wall,
+                &[Living, Study],
+            ),
+            FurnitureItem {
+                min_area: 11.0,
+                ..item(
+                    "table-set",
+                    [1.92, 0.78, 1.60],
+                    Mount::Centre,
+                    &[Kitchen, Living],
+                )
+            },
+            FurnitureItem {
+                flat: true,
+                min_area: 6.0,
+                ..item(
+                    "rug",
+                    [1.80, 0.013, 1.20],
+                    Mount::Centre,
+                    &[Living, Bedroom, Hall],
+                )
+            },
+            required(FurnitureItem {
+                to_ceiling: true,
+                min_area: 12.0,
+                ..item("hearth", [1.72, 2.68, 0.70], Mount::Wall, &[Living])
+            }),
+            required(FurnitureItem {
+                to_ceiling: true,
+                ..item("range", [1.40, 2.68, 0.67], Mount::Wall, &[Kitchen])
+            }),
+            required(item("bed", [1.52, 1.06, 2.06], Mount::Wall, &[Bedroom])),
+            item("wardrobe", [1.10, 2.00, 0.60], Mount::Wall, &[Bedroom]),
+            required(item("washstand", [0.80, 0.85, 0.50], Mount::Wall, &[Bath])),
+            item("tub", [1.60, 0.60, 0.75], Mount::Corner, &[Bath]),
+            item(
+                "barrels",
+                [0.60, 0.90, 0.60],
+                Mount::Corner,
+                &[Store, Kitchen],
+            ),
+            required(item("crates", [0.80, 0.70, 0.60], Mount::Wall, &[Store])),
+            required(item("desk", [1.10, 0.76, 0.60], Mount::Wall, &[Study])),
+            FurnitureItem::new("candle", [0.12, 0.30, 0.12], Mount::OnTop("chest".into())),
+        ])
+    }
+}
+
+impl Catalogue for Boxes {
+    fn items(&self) -> &[FurnitureItem] {
+        &self.0
+    }
+
+    fn part(&self, item: &str, part_id: &str, room: &FurnishRoom) -> Result<Part, ValidationError> {
+        let found = self
+            .0
+            .iter()
+            .find(|i| i.id == item)
+            .expect("the item is ours");
+        let [w, mut h, d] = found.size;
+        // The ceiling's board hangs 2 cm under the clear height, and its cornice's top is
+        // there too: a piece to the ceiling stops 5 mm short of both.
+        if found.to_ceiling {
+            h = room.height - 0.025;
+        }
+        // A rug floats a millimetre so the table standing on it shares no plane with it; a
+        // pendant's top is sunk 5 mm into the ceiling's board.
+        let (y, h) = match found.mount {
+            Mount::Ceiling => (LAMP_DROP - 0.005 - h, h),
+            _ if found.flat => (0.001, h),
+            _ => (0.0, h),
+        };
+        let (x, z) = (
+            -w * 0.5,
+            if found.mount == Mount::Ceiling {
+                -d * 0.5
+            } else {
+                0.0
+            },
+        );
+        Part::builder(part_id)
+            .element(
+                Element::new(
+                    "body",
+                    Geometry::chamfered_cuboid([w, h, d], 0.004).placed(Pose::at([x, y, z])),
+                    "furniture",
+                )
+                .zone(ZoneId::Room(room.id.clone()))
+                .interior(),
+            )
+            .build()
+    }
+}
+
+#[test]
+fn dressed_houses_mesh_clean_and_reach_every_room() {
+    let kernel = ManifoldMesher::default();
+    let catalogue = Boxes::new();
+    let mut wrong = String::new();
+    for (k, size) in HouseSize::ALL.into_iter().enumerate() {
+        for seed in 0..12 {
+            let mut spec = seeded_house(size, seed);
+            spec.materials
+                .insert("furniture".into(), "library:wood-floor".into());
+            let generated = generate(&spec).unwrap_or_else(|e| {
+                panic!(
+                    "{size:?} seed {seed} is refused at {}: {}",
+                    e.path, e.reason
+                )
+            });
+            let furnished = furnish_rooms(&rooms_of(&generated), &catalogue, "furniture:", seed)
+                .expect("furnishes");
+            let building = with_furniture(generated.building.clone(), &furnished)
+                .expect("the furniture joins the building");
+            let meshed = match mesh_building(&building, &kernel) {
+                Ok(meshed) => meshed,
+                Err(e) => {
+                    let _ = writeln!(wrong, "{size:?} seed {seed}: does not mesh: {e}");
+                    continue;
+                }
+            };
+            let report = check(
+                (k as u64) * 1000 + seed,
+                &building,
+                &meshed,
+                &generated.report.stair_links,
+            );
+            if !report.is_empty() {
+                let _ = writeln!(wrong, "{size:?} seed {seed}:\n{report}");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
 }

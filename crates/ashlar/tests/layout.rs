@@ -16,8 +16,8 @@ use ashlar::floorplan::{RoomSpec, WallRun, wall_runs};
 use ashlar::footprint::{Footprint, rings_overlap};
 use ashlar::glam::{DVec2, DVec3};
 use ashlar::layout::{
-    GeneratedBuilding, LotFamily, LotSpec, RoomRequest, StoreyProgram, generate, seeded_lot,
-    seeded_spec,
+    GeneratedBuilding, LotFamily, LotSpec, OpeningSizes, RoomRequest, StoreyProgram, generate,
+    seeded_lot, seeded_spec,
 };
 use ashlar::roof::RoofSpec;
 use ashlar::{Building, Room};
@@ -443,6 +443,7 @@ fn crowded(rooms: usize) -> LotSpec {
                 id: format!("r{i}"),
                 weight: 1.0,
                 entrance: entrance && i == 0,
+                kind: None,
             })
             .collect(),
     };
@@ -505,6 +506,7 @@ fn impossible_lots_are_refused_by_path() {
                 id: format!("r{i}"),
                 weight: 1.0,
                 entrance: i < entrances,
+                kind: None,
             })
             .collect(),
     };
@@ -519,6 +521,8 @@ fn impossible_lots_are_refused_by_path() {
         facade: None,
         materials: BTreeMap::new(),
         seed: 1,
+        openings: OpeningSizes::default(),
+        dress: None,
     };
     let refused = |spec: &LotSpec| generate(spec).err().map(|e| e.path);
     let small = Footprint::rect([0.0, 0.0], [6.0, 5.0]).expect("a 6 x 5 lot");
@@ -542,4 +546,54 @@ fn impossible_lots_are_refused_by_path() {
     );
     // And the same lot with one entrance builds.
     assert!(generate(&lot(plain, vec![program(1)])).is_ok());
+}
+
+/// Over seeds `0..48` of `seeded_spec` before windows slid and cuts met bay joints, 388 of
+/// 1,749 bays got no window (22.2 %).
+const HEAD_WINDOWLESS: (usize, usize) = (388, 1749);
+
+/// Over the same seeds then, 93 of 613 rooms other than the hall and the cores had a bounding
+/// box more than three times as long as it is wide (15.2 %).
+const HEAD_SLENDER: (u32, u32) = (93, 613);
+
+#[test]
+fn seeded_specs_lose_fewer_windows_than_at_head() {
+    let (built, refused) = sweep(0..48);
+    assert!(refused.is_empty(), "{refused:?}");
+    let (mut bays, mut lost) = (0, 0);
+    for (_, generated) in &built {
+        bays += generated.report.windows.len() + generated.report.dropped_windows.len();
+        lost += generated.report.dropped_windows.len();
+    }
+    println!("{lost} of {bays} bays without a window");
+    assert!(
+        (lost as f64) / (bays as f64) < (HEAD_WINDOWLESS.0 as f64) / (HEAD_WINDOWLESS.1 as f64),
+        "{lost} of {bays} bays have no window, against {} of {} before",
+        HEAD_WINDOWLESS.0,
+        HEAD_WINDOWLESS.1
+    );
+}
+
+#[test]
+fn slender_rooms_are_fewer_than_at_head() {
+    let (built, refused) = sweep(0..48);
+    assert!(refused.is_empty(), "{refused:?}");
+    let (mut rooms, mut slender) = (0_usize, 0_usize);
+    for (_, generated) in &built {
+        for room in generated.building.rooms() {
+            if room.id == "s0-hall" || room.id.starts_with("stair-") {
+                continue;
+            }
+            let (a, b) = (room.size[0], room.size[2]);
+            rooms += 1;
+            slender += usize::from(a.max(b) / a.min(b) > 3.0);
+        }
+    }
+    println!("{slender} of {rooms} rooms slender");
+    assert!(
+        (slender as f64) / (rooms as f64) <= f64::from(HEAD_SLENDER.0) / f64::from(HEAD_SLENDER.1),
+        "{slender} of {rooms} rooms are over three times as long as wide, against {} of {} before",
+        HEAD_SLENDER.0,
+        HEAD_SLENDER.1
+    );
 }

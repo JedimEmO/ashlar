@@ -50,7 +50,16 @@
 //!   projecting exterior sills, standalone glazing panes, room-clipped
 //!   baseboards and closed-loop ceiling cornices tagged with each room's
 //!   [`ZoneId`]. Cornices, ceilings and baseboards follow the face of each
-//!   wall, stepping where a side changes from partition to exterior wall.
+//!   wall, stepping where a side changes from partition to exterior wall. A
+//!   room may wear its own [trim slot](RoomSpec::with_trim).
+//! - **Dress, where asked for**: a [`DoorLeaf`] hangs in a doorway on a
+//!   hinge that shuts its portal, and a [`WindowDress`] adds glazing bars, a
+//!   stool, curtains and open shutters. Leaves, bars, stools and curtains are
+//!   level 0's alone; a [far glass slot](Floorplan::far_glass_slot) gives
+//!   every pane a twin that stands in for it from level 1. Each piece needs
+//!   room beside its opening, and a plan that cannot give it is refused at
+//!   the opening's path. A plan that asks for none of it builds exactly what
+//!   it built before the dress existed.
 #![allow(
     clippy::too_many_lines,
     clippy::similar_names,
@@ -62,8 +71,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use glam::{DMat3, DQuat, DVec2, DVec3};
 
+mod dress;
 mod walls;
 
+use self::dress::LeafPlan;
 use self::walls::{FaceEdge, WallEnds};
 use crate::footprint::{clean_ring, ring_area, ring_is_simple, rings_overlap};
 use crate::retriangulate::signed_area_2d;
@@ -145,6 +156,9 @@ pub struct RoomSpec {
     pub baseboard: bool,
     /// Whether to sweep a closed mitered ceiling cornice around this room.
     pub cornice: bool,
+    /// Slot of this room's baseboard, cornice, door casings on its side and
+    /// window stools; the plan's trim slot when `None`.
+    pub trim_slot: Option<String>,
 }
 
 impl RoomSpec {
@@ -189,7 +203,17 @@ impl RoomSpec {
             ceiling_slot: ceiling_slot.into(),
             baseboard: true,
             cornice: true,
+            trim_slot: None,
         }
+    }
+
+    /// Dress this room's baseboard, cornice, the door casings on its side and
+    /// its window stools in `slot` rather than the plan's trim slot, so two
+    /// rooms either side of one door can wear different woods or paints.
+    #[must_use]
+    pub fn with_trim(mut self, slot: impl Into<String>) -> Self {
+        self.trim_slot = Some(slot.into());
+        self
     }
 
     /// Enable or disable swept baseboard trim inside this room.
@@ -207,6 +231,118 @@ impl RoomSpec {
     }
 }
 
+/// A door leaf on a hinge in a plan's doorway: drawn at level 0 only, shut at
+/// position zero, closing the doorway's portal while shut (ADR 0008).
+///
+/// The leaf is the element `leaf_{idx}` of the wall part, in the plan's
+/// [door slot](Floorplan::door_slot), with a box collision proxy that turns
+/// with it; its ironmongery is `leaf_iron_{idx}` in the
+/// [metal slot](Floorplan::metal_slot). Both hang on the part's joint of the
+/// door's id, a hinge about `+Y` standing on the jamb at the face of the
+/// room the leaf swings into. A [`DoorSpec`] without a leaf is an open
+/// doorway, as it always was.
+///
+/// ```
+/// use ashlar::{DoorLeaf, DoorSpec, Hinge};
+/// let door = DoorSpec::new("front", [1.5, 0.0])
+///     .size(0.9, 2.1)
+///     .with_leaf(DoorLeaf::panelled().hinged(Hinge::Left).standing_open(1.2));
+/// assert_eq!(door.leaf.as_ref().map(|leaf| leaf.initial), Some(1.2));
+/// ```
+#[derive(Clone, Debug, PartialEq)]
+pub struct DoorLeaf {
+    /// The room it swings into, by id: one of the two the door joins. `None`:
+    /// into the room for an exterior door, into the wall's front room
+    /// otherwise.
+    pub into: Option<String>,
+    /// Which jamb carries it, seen from the room it swings into.
+    pub hinge: Hinge,
+    /// Open limit in radians, `0.3..=1.75`, and no further than clears the
+    /// wall at the run's end (validated).
+    pub open: f64,
+    /// Where a spawned building stands it, radians in `0..=open`.
+    pub initial: f64,
+    /// How the leaf is made.
+    pub style: LeafStyle,
+}
+
+/// Which jamb of a doorway carries a [`DoorLeaf`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Hinge {
+    /// The jamb nearer the corner of the room the leaf swings into, so the
+    /// open leaf stands beside the corner rather than across the room.
+    #[default]
+    Auto,
+    /// The jamb on your left, standing in the room it swings into and facing
+    /// the door.
+    Left,
+    /// The jamb on your right, seen the same way.
+    Right,
+}
+
+/// How a [`DoorLeaf`] is made.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LeafStyle {
+    /// Vertical boards with three ledges on the swing face and strap hinges.
+    #[default]
+    Boarded,
+    /// Stiles, rails and four sunk panels; lever handle, no visible hinges.
+    Panelled,
+}
+
+impl DoorLeaf {
+    /// `into: None, hinge: Auto, open: 1.6, initial: 0.0, style: Boarded`.
+    #[must_use]
+    pub fn boarded() -> Self {
+        Self {
+            into: None,
+            hinge: Hinge::Auto,
+            open: 1.6,
+            initial: 0.0,
+            style: LeafStyle::Boarded,
+        }
+    }
+
+    /// As [`Self::boarded`] with [`LeafStyle::Panelled`].
+    #[must_use]
+    pub fn panelled() -> Self {
+        Self {
+            style: LeafStyle::Panelled,
+            ..Self::boarded()
+        }
+    }
+
+    /// Swing into the room with id `room`, one of the two the door joins.
+    #[must_use]
+    pub fn into_room(mut self, room: impl Into<String>) -> Self {
+        self.into = Some(room.into());
+        self
+    }
+
+    /// Hang the leaf on this jamb.
+    #[must_use]
+    pub fn hinged(mut self, hinge: Hinge) -> Self {
+        self.hinge = hinge;
+        self
+    }
+
+    /// Let the leaf open as far as `radians`.
+    #[must_use]
+    pub fn opening(mut self, radians: f64) -> Self {
+        self.open = radians;
+        self
+    }
+
+    /// Stand the leaf `radians` open when the building is spawned.
+    #[must_use]
+    pub fn standing_open(mut self, radians: f64) -> Self {
+        self.initial = radians;
+        self
+    }
+}
+
 /// A walkable doorway opening placed on the wall passing through `at` `[x, z]`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DoorSpec {
@@ -220,6 +356,10 @@ pub struct DoorSpec {
     pub height: f64,
     /// Whether to sweep 3D mitered casings around both faces of the doorway.
     pub casing: bool,
+    /// A leaf on a hinge, or `None` for an open doorway.
+    ///
+    /// A leafed door is 0.6 to 1.6 m wide and at least 1.8 m high.
+    pub leaf: Option<DoorLeaf>,
 }
 
 impl DoorSpec {
@@ -232,7 +372,15 @@ impl DoorSpec {
             width: 1.0,
             height: 2.15,
             casing: true,
+            leaf: None,
         }
+    }
+
+    /// Hang `leaf` in the doorway.
+    #[must_use]
+    pub fn with_leaf(mut self, leaf: DoorLeaf) -> Self {
+        self.leaf = Some(leaf);
+        self
     }
 
     /// Override clear doorway `[width, height]` in metres.
@@ -251,6 +399,45 @@ impl DoorSpec {
     }
 }
 
+/// What a glazed window carries besides its pane, frame and sill.
+///
+/// The default carries nothing, which is the window a plan always built. Each
+/// piece goes at level 1: bars with the near frame, the stool and curtains
+/// with the interior, and shutters at the opening's own size.
+///
+/// ```
+/// use ashlar::{WindowDress, WindowSpec};
+/// let window = WindowSpec::new("front", [2.0, 0.0]).dressed(WindowDress {
+///     bars: [2, 3],
+///     stool: true,
+///     curtains: true,
+///     ..WindowDress::default()
+/// });
+/// assert_eq!(window.dress.bars, [2, 3]);
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WindowDress {
+    /// Panes across and up, each `1..=6`; `[0, 0]` or `[1, 1]` is no bars.
+    /// Every pane at least 0.15 m. Bars are 25 x 35 mm, joined to the frame.
+    pub bars: [u32; 2],
+    /// Two board shutters standing open against the facade, each half the
+    /// window wide; needs that much facade beside each jamb plus 0.06 m.
+    pub shutters: bool,
+    /// A 30 mm board on the room side under the opening, 0.14 m deep.
+    pub stool: bool,
+    /// Two curtain panels over the jambs on the room side, 0.26 m wide each,
+    /// from 0.12 m over the head to 0.04 m over the sill, and a rod.
+    pub curtains: bool,
+}
+
+impl WindowDress {
+    /// Whether the bars ask for more than one pane.
+    #[must_use]
+    pub fn has_bars(&self) -> bool {
+        self.bars[0] * self.bars[1] > 1
+    }
+}
+
 /// A window opening placed on the wall passing through `at` `[x, z]`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WindowSpec {
@@ -266,6 +453,8 @@ pub struct WindowSpec {
     pub sill_height: f64,
     /// Whether to emit a standalone glazing pane, mitered frame and exterior sill.
     pub glazing: bool,
+    /// Bars, shutters, a stool and curtains. Ignored when `glazing` is false.
+    pub dress: WindowDress,
 }
 
 impl WindowSpec {
@@ -279,7 +468,15 @@ impl WindowSpec {
             height: 1.35,
             sill_height: 0.85,
             glazing: true,
+            dress: WindowDress::default(),
         }
+    }
+
+    /// Dress the window with bars, shutters, a stool or curtains.
+    #[must_use]
+    pub fn dressed(mut self, dress: WindowDress) -> Self {
+        self.dress = dress;
+        self
     }
 
     /// Override clear window `[width, height]` and `sill_height` in metres.
@@ -424,6 +621,11 @@ pub struct Floorplan {
     sill_slot: String,
     reveal_slot: String,
     glass_slot: String,
+    door_slot: Option<String>,
+    shutter_slot: Option<String>,
+    curtain_slot: String,
+    metal_slot: String,
+    far_glass_slot: Option<String>,
     materials: BTreeMap<String, String>,
 }
 
@@ -442,6 +644,11 @@ impl Floorplan {
             sill_slot: "sill".into(),
             reveal_slot: "reveal".into(),
             glass_slot: "glass".into(),
+            door_slot: None,
+            shutter_slot: None,
+            curtain_slot: "curtain".into(),
+            metal_slot: "metal".into(),
+            far_glass_slot: None,
             materials: BTreeMap::new(),
         }
     }
@@ -495,6 +702,59 @@ impl Floorplan {
         self
     }
 
+    /// Slot of door leaves and of the shut leaf that stands in for an
+    /// exterior door from level 1. The trim slot when not set, as before.
+    pub fn door_slot(mut self, slot: impl Into<String>) -> Self {
+        self.door_slot = Some(slot.into());
+        self
+    }
+
+    /// Slot of shutters; the door slot when not set.
+    pub fn shutter_slot(mut self, slot: impl Into<String>) -> Self {
+        self.shutter_slot = Some(slot.into());
+        self
+    }
+
+    /// Slot of curtains and their rods; `"curtain"` when not set. Bound only
+    /// if a window has curtains.
+    pub fn curtain_slot(mut self, slot: impl Into<String>) -> Self {
+        self.curtain_slot = slot.into();
+        self
+    }
+
+    /// Slot of a leaf's ironmongery: strap hinges, a ring or a lever; `"metal"`
+    /// when not set. Bound only if a door has a leaf.
+    pub fn metal_slot(mut self, slot: impl Into<String>) -> Self {
+        self.metal_slot = slot.into();
+        self
+    }
+
+    /// Give every glazed window a far pane in `slot`, for an interior-mapped
+    /// glass a coarse level can show without the rooms it dropped.
+    ///
+    /// The clear pane `win_glass_{idx}` is then drawn at level 0 only, and an
+    /// identical pane `win_far_{idx}` stands in for it from level 1 until the
+    /// opening closes at its own size. Not set: the clear pane stays until
+    /// the opening closes, as before.
+    pub fn far_glass_slot(mut self, slot: impl Into<String>) -> Self {
+        self.far_glass_slot = Some(slot.into());
+        self
+    }
+
+    fn door_slot_or_trim(&self) -> &str {
+        self.door_slot.as_deref().unwrap_or(&self.trim_slot)
+    }
+
+    fn shutter_slot_or_door(&self) -> &str {
+        self.shutter_slot
+            .as_deref()
+            .unwrap_or_else(|| self.door_slot_or_trim())
+    }
+
+    fn room_trim<'a>(&'a self, room: &'a RoomSpec) -> &'a str {
+        room.trim_slot.as_deref().unwrap_or(&self.trim_slot)
+    }
+
     /// Add one [`StoreyPlan`] to the building.
     pub fn storey(mut self, storey: StoreyPlan) -> Self {
         self.storeys.push(storey);
@@ -525,6 +785,20 @@ impl Floorplan {
     /// part fails validation. A room's error is at
     /// `storeys[{storey}].rooms[{room}]`, an angle's at the room on the left
     /// of the wall that meets it, and its reason names the angle and where.
+    ///
+    /// Dress is refused at its opening: a leafed door outside 0.6 to 1.6 m
+    /// wide or under 1.8 m high at `storeys[{s}].doors[{id}].size`, a leaf
+    /// into a room the door does not open onto at `.leaf.into`, an open limit
+    /// outside 0.3 to 1.75 radians or past the wall at the end of its run at
+    /// `.leaf.open`, and a spawned position past it at `.leaf.initial`; bars
+    /// that are not 1 to 6 panes each way or leave a pane under 0.15 m at
+    /// `storeys[{s}].windows[{id}].dress.bars`, shutters without half the
+    /// window and 6 cm of facade beside each jamb at `.dress.shutters`, and
+    /// curtains within 5 cm of the ceiling or without 0.13 m of wall beside
+    /// each jamb at `.dress.curtains`. Two neighbours on one wall whose
+    /// shutters or curtain rods would meet are refused at the later of them
+    /// that carries the shutters or rod. A stool is never refused; it stops
+    /// short of whatever stands beside its jambs.
     pub fn into_builder(self) -> Result<BuildingBuilder, ValidationError> {
         require(
             !self.storeys.is_empty(),
@@ -603,14 +877,31 @@ impl Floorplan {
                     &d_path,
                     "door height must leave a lintel of at least 5 cm under the storey clear_height",
                 )?;
+                let leaf = door
+                    .leaf
+                    .as_ref()
+                    .map(|leaf| {
+                        self.plan_leaf(
+                            door,
+                            leaf,
+                            &walls[w_idx],
+                            offset,
+                            walls,
+                            norm_rooms,
+                            &d_path,
+                        )
+                    })
+                    .transpose()?;
                 wall_openings[w_idx].push(WallOpening {
                     id: door.id.clone(),
+                    path: d_path,
                     centre: offset,
                     width: door.width,
                     bottom: 0.0,
                     height: door.height,
                     kind: OpeningKind::Door {
                         casing: door.casing,
+                        leaf,
                     },
                 });
                 let wall = &walls[w_idx];
@@ -647,14 +938,31 @@ impl Floorplan {
                     "window sill and head must fit inside storey clear_height with a lintel \
                      of at least 5 cm",
                 )?;
+                let (dress, stool) = if win.glazing {
+                    let stool = self.check_window_dress(
+                        win,
+                        w_idx,
+                        offset,
+                        walls,
+                        norm_rooms,
+                        storey.clear_height,
+                        &w_path,
+                    )?;
+                    (win.dress, stool)
+                } else {
+                    (WindowDress::default(), [0.0; 2])
+                };
                 wall_openings[w_idx].push(WallOpening {
                     id: win.id.clone(),
+                    path: w_path,
                     centre: offset,
                     width: win.width,
                     bottom: win.sill_height,
                     height: win.height,
                     kind: OpeningKind::Window {
                         glazing: win.glazing,
+                        dress,
+                        stool,
                     },
                 });
                 let wall = &walls[w_idx];
@@ -675,6 +983,7 @@ impl Floorplan {
                 let mut ops = std::mem::take(&mut wall_openings[w_idx]);
                 ops.sort_by(|a, b| a.centre.total_cmp(&b.centre));
                 validate_non_overlapping_openings(&ops, walls::opening_range(wall), &s_path)?;
+                fit_dress_between(&mut ops, wall.room_back.is_none())?;
 
                 let part_id = format!("{}:wall_{}_{w_idx}", self.id, storey.id);
                 let inst_id = format!("wall_{}_{w_idx}", storey.id);
@@ -774,6 +1083,223 @@ impl Floorplan {
     /// [`BuildingBuilder::build`].
     pub fn build(self) -> Result<Building, ValidationError> {
         self.into_builder()?.build()
+    }
+
+    /// The `z` of a wall's face away from its front room, and its thickness.
+    fn wall_depth(&self, wall: &WallSeg) -> (f64, f64) {
+        if wall.room_back.is_some() {
+            (
+                -self.partition_wall_thickness * 0.5,
+                self.partition_wall_thickness,
+            )
+        } else {
+            (-self.exterior_wall_thickness, self.exterior_wall_thickness)
+        }
+    }
+
+    /// Check a door's leaf against its doorway and the room it swings into,
+    /// and settle its hinge, at `{path}.size` and `{path}.leaf.*`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "a leaf needs its door, its wall, the storey's walls and rooms"
+    )]
+    fn plan_leaf(
+        &self,
+        door: &DoorSpec,
+        leaf: &DoorLeaf,
+        wall: &WallSeg,
+        offset: f64,
+        walls: &[WallSeg],
+        rooms: &[RoomSpec],
+        path: &str,
+    ) -> Result<LeafPlan, ValidationError> {
+        require(
+            (0.6..=1.6).contains(&door.width) && door.height >= 1.8,
+            &format!("{path}.size"),
+            &format!(
+                "a door with a leaf is 0.6 to 1.6 m wide and at least 1.8 m high, not {:.3} by \
+                 {:.3} m",
+                door.width, door.height
+            ),
+        )?;
+        let front = wall.room_front;
+        let into = match &leaf.into {
+            None => front,
+            Some(id) if rooms[front].id == *id => front,
+            Some(id) => wall
+                .room_back
+                .filter(|&back| rooms[back].id == *id)
+                .ok_or_else(|| ValidationError {
+                    path: format!("{path}.leaf.into"),
+                    reason: format!(
+                        "the leaf swings into room {id:?}, which this door does not open onto; \
+                         it joins {:?}{}",
+                        rooms[front].id,
+                        wall.room_back
+                            .map(|back| format!(" and {:?}", rooms[back].id))
+                            .unwrap_or_default()
+                    ),
+                })?,
+        };
+        require(
+            leaf.open.is_finite() && (0.3..=1.75).contains(&leaf.open),
+            &format!("{path}.leaf.open"),
+            &format!(
+                "a leaf opens between 0.3 and 1.75 radians, not {}",
+                leaf.open
+            ),
+        )?;
+        let (lo, hi) = (offset - door.width * 0.5, offset + door.width * 0.5);
+        let [(spare_lo, across_lo), (spare_hi, across_hi)] = dress::room_face_spare(
+            into,
+            &rooms[into],
+            wall,
+            walls,
+            self.partition_wall_thickness * 0.5,
+            [lo, hi],
+        );
+        let swing_front = into == front;
+        // Facing the door from the front room, `+x` is on your right; from
+        // the back room, on your left.
+        let hinge_lo = match leaf.hinge {
+            Hinge::Auto => spare_lo <= spare_hi,
+            Hinge::Left => swing_front,
+            Hinge::Right => !swing_front,
+        };
+        let (spare, across) = if hinge_lo {
+            (spare_lo, across_lo)
+        } else {
+            (spare_hi, across_hi)
+        };
+        if across {
+            let limit = dress::open_limit(door.width, spare);
+            require(
+                leaf.open <= limit + 1e-9,
+                &format!("{path}.leaf.open"),
+                &format!(
+                    "the open leaf would meet the wall {spare:.3} m past its hinge jamb: it opens \
+                     at most {limit:.3} radians there, not {}",
+                    leaf.open
+                ),
+            )?;
+        }
+        require(
+            leaf.initial.is_finite() && (0.0..=leaf.open).contains(&leaf.initial),
+            &format!("{path}.leaf.initial"),
+            &format!(
+                "a leaf stands between shut and its open limit of {}, not at {}",
+                leaf.open, leaf.initial
+            ),
+        )?;
+        let (z0, thickness) = self.wall_depth(wall);
+        Ok(LeafPlan {
+            hinge_x: if hinge_lo { lo } else { hi },
+            toward: if hinge_lo { 1.0 } else { -1.0 },
+            face_z: if swing_front { z0 + thickness } else { z0 },
+            inward: if swing_front { 1.0 } else { -1.0 },
+            open: leaf.open,
+            initial: leaf.initial,
+            style: leaf.style,
+        })
+    }
+
+    /// Check a glazed window's dress at `{path}.dress.*`, and say how far its
+    /// stool may reach past each jamb along the room face.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the dress needs its window, its wall, the storey's walls, rooms and height"
+    )]
+    fn check_window_dress(
+        &self,
+        win: &WindowSpec,
+        w_idx: usize,
+        offset: f64,
+        walls: &[WallSeg],
+        rooms: &[RoomSpec],
+        clear_height: f64,
+        path: &str,
+    ) -> Result<[f64; 2], ValidationError> {
+        let dress = win.dress;
+        let [across, up] = dress.bars;
+        let bars_path = format!("{path}.dress.bars");
+        require(
+            (across == 0 && up == 0) || ((1..=6).contains(&across) && (1..=6).contains(&up)),
+            &bars_path,
+            &format!(
+                "a window is 1 to 6 panes across and up, or [0, 0] for no bars, not [{across}, \
+                 {up}]"
+            ),
+        )?;
+        if dress.has_bars() {
+            let cell = dress::smallest_cell(win.width, win.height, dress.bars);
+            require(
+                cell >= dress::MIN_CELL - 1e-9,
+                &bars_path,
+                &format!(
+                    "[{across}, {up}] panes in a {:.3} by {:.3} m window leaves a pane of {cell:.3} \
+                     m; each must be at least {} m",
+                    win.width,
+                    win.height,
+                    dress::MIN_CELL
+                ),
+            )?;
+        }
+        let wall = &walls[w_idx];
+        let edges = [offset - win.width * 0.5, offset + win.width * 0.5];
+        if dress.shutters {
+            let at = format!("{path}.dress.shutters");
+            require(
+                wall.room_back.is_none(),
+                &at,
+                "shutters stand open against a facade, and this window is in a partition",
+            )?;
+            let [before, after] =
+                dress::facade_spare(walls, w_idx, self.exterior_wall_thickness, edges);
+            let need = win.width * 0.5 + dress::SHUTTER_SPARE;
+            require(
+                before >= need - 1e-9 && after >= need - 1e-9,
+                &at,
+                &format!(
+                    "an open shutter needs {need:.3} m of facade beside each jamb, and this window \
+                     has {before:.3} and {after:.3} m"
+                ),
+            )?;
+        }
+        let face = dress::room_face_spare(
+            wall.room_front,
+            &rooms[wall.room_front],
+            wall,
+            walls,
+            self.partition_wall_thickness * 0.5,
+            edges,
+        );
+        if dress.curtains {
+            let at = format!("{path}.dress.curtains");
+            let top = win.sill_height + win.height + 0.12;
+            require(
+                top <= clear_height - 0.05,
+                &at,
+                &format!(
+                    "the curtains hang from {top:.3} m, within 5 cm of the ceiling at \
+                     {clear_height:.3} m"
+                ),
+            )?;
+            let [(before, _), (after, _)] = face;
+            require(
+                before >= dress::CURTAIN_REACH - 1e-9 && after >= dress::CURTAIN_REACH - 1e-9,
+                &at,
+                &format!(
+                    "the curtain rod reaches {} m past each jamb, and the wall beside this window \
+                     is {before:.3} and {after:.3} m",
+                    dress::CURTAIN_REACH
+                ),
+            )?;
+        }
+        Ok(if dress.stool {
+            dress::stool_reach(face.map(|(spare, _)| spare))
+        } else {
+            [0.0; 2]
+        })
     }
 
     /// Check every storey's rooms and cutouts and normalise the rooms to
@@ -1093,10 +1619,10 @@ impl Floorplan {
             // stands in from the first level past level zero until the
             // opening itself closes: in the trim for a door, in the reveal
             // for a bare window.
-            let filled = matches!(op.kind, OpeningKind::Window { glazing: true });
+            let filled = matches!(op.kind, OpeningKind::Window { glazing: true, .. });
             if is_exterior && !filled {
                 let slot = match op.kind {
-                    OpeningKind::Door { .. } => &self.trim_slot,
+                    OpeningKind::Door { .. } => self.door_slot_or_trim(),
                     OpeningKind::Window { .. } => &self.reveal_slot,
                 };
                 p = p.element(
@@ -1115,9 +1641,44 @@ impl Floorplan {
                 );
             }
 
+            // A leaf on its hinge, drawn at level 0 only: a coarser level
+            // shuts an exterior doorway with the leaf above, and drops the
+            // interior a partition's doorway opens onto.
+            if let OpeningKind::Door {
+                leaf: Some(leaf), ..
+            } = &op.kind
+            {
+                let (body, iron) = leaf.geometry(op.width, op.height);
+                let zone = if is_exterior {
+                    ZoneId::Exterior
+                } else if leaf.inward > 0.0 {
+                    ZoneId::Room(front_room.id.clone())
+                } else {
+                    back_zone.clone()
+                };
+                p = p
+                    .element(
+                        Element::new(format!("leaf_{idx}"), body, self.door_slot_or_trim())
+                            .zone(zone.clone())
+                            .uv(UvMode::Box)
+                            .uv_transform(crate::UvTransform::default().rotated(90.0))
+                            .collision(Collision::Bounds)
+                            .lod_size(0.0)
+                            .on_joint(&op.id),
+                    )
+                    .element(
+                        Element::new(format!("leaf_iron_{idx}"), iron, &self.metal_slot)
+                            .zone(zone)
+                            .uv(UvMode::Box)
+                            .lod_size(0.0)
+                            .on_joint(&op.id),
+                    )
+                    .joint(leaf.joint(&op.id));
+            }
+
             // Swept architectural millwork for doors and windows.
-            match op.kind {
-                OpeningKind::Door { casing } if casing => {
+            match &op.kind {
+                OpeningKind::Door { casing, .. } if *casing => {
                     let x0 = op.centre - op.width * 0.5;
                     let x1 = op.centre + op.width * 0.5;
                     let yh = op.height;
@@ -1140,7 +1701,7 @@ impl Floorplan {
                         Element::new(
                             format!("door_casing_front_{idx}"),
                             Geometry::sweep(casing_section, front_path),
-                            &self.trim_slot,
+                            self.room_trim(front_room),
                         )
                         .zone(ZoneId::Room(front_room.id.clone()))
                         .standalone(),
@@ -1163,18 +1724,25 @@ impl Floorplan {
                         Element::new(
                             format!("door_casing_back_{idx}"),
                             Geometry::sweep(back_section, back_path),
-                            &self.trim_slot,
+                            wall.room_back.map_or(self.trim_slot.as_str(), |back| {
+                                self.room_trim(&rooms[back])
+                            }),
                         )
                         .zone(back_zone.clone())
                         .standalone(),
                     );
                 }
-                OpeningKind::Window { glazing } if glazing => {
+                OpeningKind::Window {
+                    glazing,
+                    dress,
+                    stool,
+                } if *glazing => {
                     let x0 = op.centre - op.width * 0.5;
                     let x1 = op.centre + op.width * 0.5;
                     let y0 = op.bottom;
                     let y1 = op.bottom + op.height;
                     let z_mid = z0 + thickness * 0.5;
+                    let room_face = z0 + thickness;
 
                     // Closed mitered window frame centred in the wall reveal.
                     let frame_ring = [
@@ -1189,16 +1757,83 @@ impl Floorplan {
                         [0.025, 0.035],
                         [-0.025, 0.035],
                     ];
-                    p = p.element(
-                        Element::new(
-                            format!("win_frame_{idx}"),
-                            Geometry::sweep_closed(frame_section, frame_ring),
-                            &self.trim_slot,
-                        )
-                        .zone(back_zone.clone())
-                        .standalone()
-                        .lod_size(opening_size),
-                    );
+                    let frame = Geometry::sweep_closed(frame_section, frame_ring);
+                    if dress.has_bars() {
+                        // The bars are one solid with the frame and go at
+                        // level 1; from there a plain frame stands in until
+                        // the opening closes.
+                        let mut solids = vec![frame.clone()];
+                        solids.extend(dress::bars(x0, x1, y0, y1, z_mid, dress.bars));
+                        p = p
+                            .element(
+                                Element::new(
+                                    format!("win_frame_{idx}"),
+                                    Geometry::union_all(solids),
+                                    &self.trim_slot,
+                                )
+                                .zone(back_zone.clone())
+                                .standalone()
+                                .lod_size(0.0),
+                            )
+                            .element(
+                                Element::new(
+                                    format!("win_frame_far_{idx}"),
+                                    frame,
+                                    &self.trim_slot,
+                                )
+                                .zone(back_zone.clone())
+                                .standalone()
+                                .stand_in(StandIn::from_size(0.0))
+                                .lod_size(opening_size),
+                            );
+                    } else {
+                        p = p.element(
+                            Element::new(format!("win_frame_{idx}"), frame, &self.trim_slot)
+                                .zone(back_zone.clone())
+                                .standalone()
+                                .lod_size(opening_size),
+                        );
+                    }
+
+                    if dress.stool {
+                        p = p.element(
+                            Element::new(
+                                format!("win_stool_{idx}"),
+                                dress::stool(x0, x1, y0, z_mid, room_face, 1.0, *stool),
+                                self.room_trim(front_room),
+                            )
+                            .in_room(&front_room.id)
+                            .uv(UvMode::Box)
+                            .uv_transform(crate::UvTransform::default().rotated(90.0))
+                            .standalone(),
+                        );
+                    }
+                    if dress.curtains {
+                        p = p.element(
+                            Element::new(
+                                format!("curtains_{idx}"),
+                                dress::curtains(x0, x1, y0, y1, room_face, 1.0),
+                                &self.curtain_slot,
+                            )
+                            .in_room(&front_room.id)
+                            .uv(UvMode::Box)
+                            .standalone()
+                            .lod_size(0.0),
+                        );
+                    }
+                    if dress.shutters && is_exterior {
+                        p = p.element(
+                            Element::new(
+                                format!("shutters_{idx}"),
+                                dress::shutters(x0, x1, y0, y1, z0, -1.0),
+                                self.shutter_slot_or_door(),
+                            )
+                            .uv(UvMode::Box)
+                            .uv_transform(crate::UvTransform::default().rotated(90.0))
+                            .standalone()
+                            .lod_size(opening_size),
+                        );
+                    }
 
                     // Projecting sill on outward (-Z) face & interior stool on (+Z) face.
                     let sill_depth = thickness + 0.09;
@@ -1215,19 +1850,34 @@ impl Floorplan {
                     );
 
                     // Standalone glazing pane (kept out of solid union & BVH AO).
+                    // With a far glass slot the clear pane is level 0's alone,
+                    // and the same pane in the far slot stands in from level 1
+                    // until the opening closes.
+                    let pane = Geometry::cuboid([op.width - 0.04, op.height - 0.04, 0.016])
+                        .placed(Pose::at([x0 + 0.02, y0 + 0.02, z_mid - 0.008]));
+                    let near_until = if self.far_glass_slot.is_some() {
+                        0.0
+                    } else {
+                        opening_size
+                    };
                     p = p.element(
-                        Element::new(
-                            format!("win_glass_{idx}"),
-                            Geometry::cuboid([op.width - 0.04, op.height - 0.04, 0.016])
-                                .placed(Pose::at([x0 + 0.02, y0 + 0.02, z_mid - 0.008])),
-                            &self.glass_slot,
-                        )
-                        .zone(back_zone.clone())
-                        .uv(UvMode::Box)
-                        .collision(Collision::Bounds)
-                        .standalone()
-                        .lod_size(opening_size),
+                        Element::new(format!("win_glass_{idx}"), pane.clone(), &self.glass_slot)
+                            .zone(back_zone.clone())
+                            .uv(UvMode::Box)
+                            .collision(Collision::Bounds)
+                            .standalone()
+                            .lod_size(near_until),
                     );
+                    if let Some(far_slot) = &self.far_glass_slot {
+                        p = p.element(
+                            Element::new(format!("win_far_{idx}"), pane, far_slot)
+                                .zone(back_zone.clone())
+                                .uv(UvMode::Box)
+                                .standalone()
+                                .stand_in(StandIn::from_size(0.0))
+                                .lod_size(opening_size),
+                        );
+                    }
                 }
                 _ => {}
             }
@@ -1417,7 +2067,7 @@ impl Floorplan {
                 Element::new(
                     "cornice",
                     Geometry::sweep_closed(cornice_profile, cornice_ring),
-                    &self.trim_slot,
+                    self.room_trim(room),
                 )
                 .in_room(&room.id)
                 .standalone(),
@@ -1497,7 +2147,7 @@ impl Floorplan {
                                     baseboard_profile,
                                     [[s0.x, 0.0, s0.y], [s1.x, 0.0, s1.y]],
                                 ),
-                                &self.trim_slot,
+                                self.room_trim(room),
                             )
                             .in_room(&room.id)
                             .standalone(),
@@ -1516,7 +2166,7 @@ impl Floorplan {
                                 baseboard_profile,
                                 [[s0.x, 0.0, s0.y], [s1.x, 0.0, s1.y]],
                             ),
-                            &self.trim_slot,
+                            self.room_trim(room),
                         )
                         .in_room(&room.id)
                         .standalone(),
@@ -1785,20 +2435,134 @@ fn ring_of(polygon: &[[f64; 2]]) -> Vec<DVec2> {
     polygon.iter().copied().map(DVec2::from_array).collect()
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 enum OpeningKind {
-    Door { casing: bool },
-    Window { glazing: bool },
+    Door {
+        casing: bool,
+        leaf: Option<LeafPlan>,
+    },
+    Window {
+        glazing: bool,
+        /// The dress, already validated; empty for an unglazed window.
+        dress: WindowDress,
+        /// How far the stool reaches past each jamb, short of its neighbours.
+        stool: [f64; 2],
+    },
 }
 
 #[derive(Clone, Debug)]
 struct WallOpening {
     id: String,
+    /// Where an error about this opening is reported.
+    path: String,
     centre: f64,
     width: f64,
     bottom: f64,
     height: f64,
     kind: OpeningKind,
+}
+
+impl WallOpening {
+    fn edges(&self) -> [f64; 2] {
+        [
+            self.centre - self.width * 0.5,
+            self.centre + self.width * 0.5,
+        ]
+    }
+
+    fn dress(&self) -> WindowDress {
+        match self.kind {
+            OpeningKind::Window { dress, .. } => dress,
+            OpeningKind::Door { .. } => WindowDress::default(),
+        }
+    }
+
+    /// How far it reaches past a jamb along the facade: its casing, its sill
+    /// or its open shutter.
+    fn facade_reach(&self) -> f64 {
+        match self.kind {
+            OpeningKind::Door { casing, .. } => {
+                if casing {
+                    0.07
+                } else {
+                    0.0
+                }
+            }
+            OpeningKind::Window { glazing, dress, .. } => {
+                if dress.shutters {
+                    dress::shutter_reach(self.width)
+                } else if glazing {
+                    0.06
+                } else {
+                    0.0
+                }
+            }
+        }
+    }
+}
+
+/// Refuse dress that would stand in the dress of the next opening along one
+/// wall, and cut each stool short of what stands beside it. Openings are in
+/// order along the wall. Plans with no shutters, curtains or stools pass as
+/// they always did.
+fn fit_dress_between(ops: &mut [WallOpening], exterior: bool) -> Result<(), ValidationError> {
+    for i in 1..ops.len() {
+        let gap = ops[i].edges()[0] - ops[i - 1].edges()[1];
+        let (prev, next) = (ops[i - 1].dress(), ops[i].dress());
+        if exterior && (prev.shutters || next.shutters) {
+            let need = ops[i - 1].facade_reach() + ops[i].facade_reach();
+            let at = if next.shutters { i } else { i - 1 };
+            require(
+                need <= gap + 1e-9,
+                &format!("{}.dress.shutters", ops[at].path),
+                &format!(
+                    "the open shutters need {need:.3} m of facade between {:?} and {:?}, which \
+                     are {gap:.3} m apart",
+                    ops[i - 1].id,
+                    ops[i].id
+                ),
+            )?;
+        }
+        if prev.curtains && next.curtains {
+            require(
+                2.0 * dress::CURTAIN_REACH <= gap + 1e-9,
+                &format!("{}.dress.curtains", ops[i].path),
+                &format!(
+                    "the curtain rods of {:?} and {:?} would meet: they need {:.2} m between the \
+                     windows, which are {gap:.3} m apart",
+                    ops[i - 1].id,
+                    ops[i].id,
+                    2.0 * dress::CURTAIN_REACH
+                ),
+            )?;
+        }
+        // What stands on the room face beside each jamb, for a stool to stop
+        // short of.
+        let room_reach = |op: &WallOpening| match op.kind {
+            OpeningKind::Door { casing: true, .. } => 0.07,
+            OpeningKind::Window { dress, .. } if dress.curtains => dress::CURTAIN_REACH,
+            _ => 0.0,
+        };
+        let (reach_prev, reach_next) = (room_reach(&ops[i - 1]), room_reach(&ops[i]));
+        let both_stools = prev.stool && next.stool;
+        if let OpeningKind::Window { stool, .. } = &mut ops[i - 1].kind {
+            let room = if both_stools {
+                gap * 0.5
+            } else {
+                gap - reach_next
+            };
+            stool[1] = stool[1].min((room - 0.005).max(0.0));
+        }
+        if let OpeningKind::Window { stool, .. } = &mut ops[i].kind {
+            let room = if both_stools {
+                gap * 0.5
+            } else {
+                gap - reach_prev
+            };
+            stool[0] = stool[0].min((room - 0.005).max(0.0));
+        }
+    }
+    Ok(())
 }
 
 fn decompose_walls(rooms: &[RoomSpec], path: &str) -> Result<Vec<WallSeg>, ValidationError> {
