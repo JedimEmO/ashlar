@@ -217,6 +217,10 @@ Each of these is stated in full, with the check that enforces it, in
     `water: Some(WaterProfile { .. })` (an alpha-blended tint over the bed) and
     `terrain_splat: Some(TerrainSplat { .. })` (four height-blended layers,
     triplanar on the rock layer only, drawn as `TerrainSplatMaterial`).
+  - A smart profile's height gradient and rising damp are measured from the piece's base:
+    the building's lowest point or, for an interior piece of a room the root's `AshlarSpaces`
+    holds, that room's own floor, so a room upstairs has its damp at its floor. A scene whose
+    roots carry spaces gets this with no setup.
   - `window_lights: Some(WindowLights { .. })` lights a facade window by
     window in the shader: the window is the UV cell a fragment falls in
     (`cells` a repeat, counted from the UV origin, not wrapped), and its

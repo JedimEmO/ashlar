@@ -156,7 +156,8 @@ The furniture is `examples/showcase/src/household.rs`, and it is the worked exam
 `Household` offers the pieces the showcase already had, such as the bed, chest, table set and bookshelf, re-posed to the catalogue's origin (the middle of the back edge, front on `+Z`), and thirteen new ones:
 a pendant, a bench with pegs, a rug, a hearth and a range that stand to the ceiling, a dresser, a worktable, a wardrobe, a washstand, a tub, barrels, crates, a desk with a stool and a candle.
 Each item says its footprint, its mount, how much floor it keeps clear, the rooms it goes in and whether a room must have it, and `part` builds it per room with every element zoned to that room.
-`SLOTS` lists the ten material slots the pieces wear, so a game binds them once.
+`SLOTS` lists the eleven material slots the pieces wear, so a game binds them once.
+The pendant's shade has a slot of its own, `shade`, so a game can make it glow without lighting the metal; the table set, desk, chest, bed, dresser, hearth, range and bench carry clutter (a jug and bowls, books, a blanket, cups, a pot, a pan, a hat) in slots the part already wears.
 Copy it and swap the pieces for your own; `furnish_rooms` neither knows nor cares what a bed looks like.
 
 `PageDown` in the preview cuts the row storey by storey, and `--hide-exterior` shows every room furnished by its use: a hall with a bench and a chest, a living room with a hearth and a table over a rug,

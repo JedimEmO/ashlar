@@ -162,6 +162,25 @@ is built, and both are compiled out of every surface and terrain pipeline in the
 app, so a wall is three reads. The setting is per app, not per camera, and
 changing it later recompiles every surface pipeline once.
 
+## Light indoors and film
+
+The surface shader shuts the sky out of a room, and Bevy's ambient light and
+screen-space occlusion with it. `AshlarInteriorLight` is a resource that puts a
+bounce back where the sky is shut out: `bounce`, a linear colour, is added to
+every cooked surface in proportion to how shut off it is. Its `window_glow` and
+`mapped_room_light` scale the far panes' glow and the light of their virtual
+rooms by the hour. The default changes nothing, so a game that never inserts it
+draws as before. An interior piece of a room that the root's `AshlarSpaces`
+holds also measures its gradient and rising damp from that room's floor.
+
+`AshlarFilm` on a camera adds film grain and a vignette in one pass, before the
+tonemapper; `AshlarFilm::OFF` does nothing. `AshlarPlugin` adds the pass.
+`AshlarAtmosphere::key_illuminance` and `environment_illuminance` give the sun
+and the sky's light that `AtmospherePlugin` would, for a game that sets
+`fixed_illuminance` or `fixed_ibl_intensity` from them times a factor of its own.
+[ADR 0014](https://github.com/JedimEmO/ashlar/blob/main/docs/adr/0014-a-look-you-can-step-through.md)
+has the design and what it costs.
+
 ## Without the plugin
 
 A game that meshes at runtime, or that wants its own spawn logic,

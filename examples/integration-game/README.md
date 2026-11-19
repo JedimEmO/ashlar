@@ -58,6 +58,7 @@ You start on the road facing east.
 | `P` | Turn portal culling off and on |
 | `F` | Fly the camera free of the walker; `Space` and `C` go up and down |
 | `F3` | Show the debug line |
+| `F4` | Step the look: `plain`, `soft`, `heavy` |
 
 Look at a door, a chest or a shelf and a label under the crosshair says what it is and which key uses it.
 A jump spends fatigue and a walker with too little left is too winded to jump; stand, walk or hold `Z` to get it back.
@@ -71,7 +72,10 @@ Switch `P` off at the cottage's front door to see what the culler hides.
 | --- | --- |
 | `--webgl2-profile` | Draw with the browser's choices on a device held to WebGL2's limits |
 | `--handheld` | `SurfaceQuality::HANDHELD`: no stochastic lattice, no parallax |
-| `--tour DIR` | Take the tour's 37 stills into `DIR` and exit |
+| `--look NAME` | Start in a look, `soft` by default |
+| `--tour DIR` | Take the tour's 44 stills into `DIR` and exit |
+| `--looks a,b,c` | With `--tour`, take each still in each look, and put them side by side in `<still>.compare.png` |
+| `--shots a,b` | With `--tour`, take only the stills named |
 | `--play-tour DIR` | Take eight stills of the play layer, HUD drawn, into `DIR` and exit |
 | `--screenshot PATH` | Take one still and exit; `--shot NAME` picks one of the tour's |
 | `--at X,Z`, `--yaw DEG`, `--pitch DEG`, `--lift M`, `--hour H`, `--storm 0\|1`, `--doors open\|shut` | Take any still |
@@ -80,12 +84,13 @@ Switch `P` off at the cottage's front door to see what the culler hides.
 The stills are 1280 by 800, taken headless on a manual clock of a sixtieth of a second.
 Each waits for what the loading screen waits for, and then for 30 frames, and a still that is not ready after 6,000 frames fails the run.
 The tour is the slice's nine, `spawn`, `green`, `cottage-door`, `cottage-inside`, `bridge`, `keep-gate`, `far-view`, `night` and `storm`,
-and 28 of the houses (`capture::houses_tour`): `houses-street` and `baker-door`; for each house `<house>-window-out`, `-window-in-day` and `-window-in-night`;
+and 35 of the houses (`capture::houses_tour`): `houses-street` and `baker-door`; for each house `<house>-window-out`, `-window-in-day` and `-window-in-night`;
 a room of each kind (`stone-kitchen`, `stone-bedroom`, `stone-bath`, `stone-store`, `cottage-living`, `brick-stair`, `brick-study`, `baker-bath`) and the adobe cottage inside and by night;
-`stone-bedroom-night` and `village-night`; and `handover-58` and `handover-62`, a lit window just inside the 60 m handover to the far pane and just past it.
+`stone-bedroom-night` and `village-night`; `handover-58` and `handover-62`, a lit window just inside the 60 m handover to the far pane and just past it, and `handover-58-day` and `handover-62-day`;
+and `stone-kitchen-night`, `cottage-living-night`, `sun-patch`, `hearth-night` and `brick-stair-night`.
 They run without the play layer, so they draw what the slice drew before it had one.
 The play tour's eight are `play-door`, `play-container`, `play-read`, `play-inventory`, `play-locked`, `play-broken`, `play-rest` and `play-night`.
-`just slice-tour` writes them into `target/slice/tour`.
+`just slice-tour` writes them into `target/slice/tour`, and `just slice-looks` writes them in all three looks into `target/slice/looks`.
 
 ## In the browser
 
@@ -113,7 +118,9 @@ Without a browser, `cargo check --target wasm32-unknown-unknown -p integration-g
 | `src/view.rs` | Camera feel: step smoothing, the landing dip, the bob and the strike's kick |
 | `src/doors.rs` | `E` on the nearest door, when the play layer is not there |
 | `src/sky.rs` | The day and the storm |
-| `src/lights.rs` | A light in every room near the camera, and the exposure that opens indoors |
+| `src/look.rs` | The three looks, `F4`, and the systems that dress the camera, the sun, the sky's light and the indoor bounce |
+| `src/lights.rs` | The room lights near the camera, kept in their rooms, and the exposure that opens indoors |
+| `src/fixtures.rs` | Where each light goes, read from a building's cooked furniture ids and its rooms |
 | `src/hud.rs` | The loading test, the loading screen and the debug line |
 | `src/play/` | The game on top: `target`, `things`, `items`, `texts`, `fatigue`, `rest`, `breaking`, `ui` and `stills` |
 | `src/capture.rs` | The stills |
@@ -129,7 +136,8 @@ Put its landmark numbers in `landmarks.rs`.
 The play layer is one block in `main.rs` and the `src/play/` directory.
 Keep it and write your own rows in `play/things.rs`, or delete it: remove `src/play/`, `pub mod play;` in `lib.rs`, the block between `// play: begin` and `// play: end`, and `tests/play.rs` and `tests/hud.rs`.
 What is left is the walk, with `E` on the nearest door.
-The room lights are one module and two lines in `lib.rs`, `pub mod lights;` and `lights::plugin`; copy it, replace it or delete both, since nothing else depends on it.
+The room lights are two modules and a few lines in `lib.rs`, `pub mod lights;`, `pub mod fixtures;` and `lights::plugin`; copy them, replace them or delete both.
+The look writes `lights::Lamps`, and the lights read it, so a game without the look keeps the lights' default, `soft`.
 Keep `walk.rs` if you have no physics engine, and drop it and build colliders from `AshlarColliders` and `AshlarJointColliders` if you have one.
 Run `cargo tree -e normal -p integration-game` against your copy; it should list neither `ashlar-manifold` nor `ashlar-material`.
 
@@ -140,5 +148,7 @@ There is no sound, no saving, no health and no combat, and no swimming or crouch
 The settlement has no loose items to pick up; what you carry comes out of containers.
 Shards from a broken crate fall and rest but do not collide with each other.
 The storm has no falling rain.
-The room lights are shadowless but for the room you stand in on a desktop, so a lamp leaks a little through a partition, and a dark disc lies on the ceiling over the pendant you stand under.
+Room lights without a shadow leak a little: two rooms seen at once, both lit and neither shadowed, light each other, and an unshadowed pendant upstairs lights the walls below it through the ceiling.
+Under WebGL2 no light casts a shadow, so that is every room seen from the street.
+The grain and the flicker depend on how many frames a still waited, so two runs of one still can differ.
 The walker wades the river and treats a cliff as a solid hull.

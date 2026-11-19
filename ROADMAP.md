@@ -56,7 +56,8 @@ an environment map tonemapped in the shader (16),
 and an environment map with HDR and a depth prepass (16).
 Its GPU half, `#[ignore]`d, creates the real pipeline layouts on a device held to WebGL2 limits,
 and `every_ashlar_pipeline_compiles_to_webgl2_glsl` writes every pipeline the plugin builds,
-through five cameras, with the shader defs only a `wasm32` WebGL2 build sets,
+through seven cameras, the five it had and two on the lookup-table tonemappers, `TonyMcMapface` carrying `AshlarFilm` and `AgX`,
+with the shader defs only a `wasm32` WebGL2 build sets,
 as GLSL ES 3.00 through naga's GLSL writer, the translation a browser's WebGL2 runs.
 `just draw` runs both, plain and with `strands`.
 Two of those cameras are at the limit to the texture.
@@ -289,7 +290,7 @@ the walk on paved ground, the trees ending in impostors, the terrain's level 0 e
 and `the_template_game_links_no_kernel_no_graph_engine_and_no_physics_engine` in `crates/ashlar-bevy/tests/boundary.rs`.
 The game builds for `wasm32` (`cargo check --target wasm32-unknown-unknown -p integration-game`, and a trunk build)
 and draws under `--webgl2-profile`.
-It has not been opened in a browser, and nothing reads the pixels of the nine stills `--tour` writes.
+It has not been opened in a browser, and nothing reads the pixels of the 44 stills `--tour` writes.
 
 **The slice plays ([ADR 0012](docs/adr/0012-a-play-layer-that-names-things-by-cooked-ids.md)).**
 The walker runs by default and jumps 0.95 m under a gravity of 13 m/s², with coyote time, a press buffer, ground acceleration, air steering that cannot turn round
@@ -373,8 +374,9 @@ Over 192 such houses (four sizes, seeds 0 to 47), 86.1 % of the bays have a wind
 and the dressed, furnished houses mesh with no coplanar overlap, unfiltered.
 The slice's four houses (`examples/integration-content/src/houses.rs`) are the showcase's `parametric::VILLAGE`, furnished from its household catalogue, with ivy on two,
 and the green keeps one hand-authored adobe cottage as the worked example of a building written to be entered.
-`examples/integration-game/src/lights.rs` hangs a `PointLight` in every room near the camera, ranks them by distance to the camera
-(16 drawn on a desktop with the camera's room shadowed, 8 under WebGL2 with no shadows), and eases the exposure while the camera is in a room.
+`examples/integration-game/src/lights.rs` first hung a `PointLight` in every room near the camera, ranked them by distance to the camera
+(16 drawn on a desktop with the camera's room shadowed, 8 under WebGL2 with no shadows), and eased the exposure while the camera is in a room;
+the look pass (below) replaced the lights with a fixture for each pendant, fire, candle and window.
 Measured on the workstation that wrote the budgets: the worst near chunk spawns 688 pieces and the worst far chunk 227;
 a house is 118 to 284 near pieces and 41 to 104 far, as cooked; under the WebGL2 profile eight shadowless room lights cost under 0.1 ms of a frame of about 2 ms,
 and on a desktop the one shadowed room light costs about 2.3 ms (RTX 4090, natively, one run each).
@@ -387,6 +389,29 @@ the leaf on its hinge and what the hinge may not meet, no furniture through a wa
 the houses meshing clean with a walk to every room through the mesher's portals, each house's cost, the ceilings' proxies inside their houses,
 the lights' budget and the exposure's shift, and a walker entering every room of every house on its feet, with the shut front doors stopping it.
 The GPU cases are `#[ignore]`d and run by `just draw`; the walks and the cost test are `#[ignore]`d and run in release.
+
+**A look you can step through ([ADR 0014](docs/adr/0014-a-look-you-can-step-through.md)).**
+The slice has three looks in `examples/integration-game/src/look.rs`, stepped by `F4` and chosen by `--look`: `plain`, the old tone with the faults fixed, `soft`, the default, and `heavy`.
+`soft` is `TonyMcMapface`, a slight warm grade, a halo by day on a desktop, grain, a vignette and haze that takes the far end of the village, with warm lamps in pools.
+`heavy` is that on `AgX`, further. WebGL2 has the same looks without bloom.
+The slice spawns no fill light: the sun is `AshlarAtmosphere::key_illuminance` times a storm gain, its shadow goes off from storm level 0.8, and the sky's light is `environment_illuminance` times the look's `ibl_gain`.
+`ashlar-bevy` has `AshlarInteriorLight`, a bounce added where the sky is shut out, with `window_glow` and `mapped_room_light` that let a far pane glow by night and not by day;
+it adds two rows to `AntiTilingUniform`, 688 bytes in all, no binding and no texture, and a game that does not insert it draws as before.
+An interior piece of a room takes its damp and gradient from that room's floor.
+`AshlarFilm` is one fullscreen pass for grain and a vignette, before the tonemapper, and `just webgl2` writes it and both lookup-table tonemappers as GLSL ES 3.00.
+`fixtures.rs` reads the cooked furniture ids and the rooms: a pendant at its bulb, a hearth, a range, a candle and a cone of daylight at each window.
+`lights.rs` hangs them, up to 28 on a desktop with three shadow units and 8 under WebGL2 with none.
+In `soft` and `heavy` a pendant is a downward spot with its near plane inside the shade, so the ceiling's disc is gone.
+The rooms the camera cannot see are dark from inside a house and from the street, the nearest rooms seen cast shadows on a desktop, and every unshadowed light stops short of the camera's room.
+`integration-content`'s `palette::tune` warms and darkens the plaster, paints, cloths, boards and tiles, the household has clutter and a shade slot of its own, the keep has seven ivy roots,
+the generator gives a house a hall that is a room (125 of 144 over seeds 0 to 47), and each house stands 2 cm over its pad.
+The tour is 44 stills, `just slice-looks` takes it in each look, and `<still>.compare.png` puts the three side by side.
+The worst near chunk is 632 pieces against a ceiling of 688, and `budgets.ron` did not move.
+Tests: `examples/integration-game/tests/{lights,slice}.rs`, `tools/web-probe/tests/lights.rs`, `crates/ashlar/tests/halls.rs`, `crates/ashlar-bevy/tests/{draw,web_limits}.rs`, `examples/integration-content/tests/{houses,settlement}.rs` and the showcase's `household.rs` and `ivy.rs`.
+They hold the looks' keys and defaults, no look asking WebGL2 for what it lacks, no fill light, a storm that dims the sun, windows that glow by night only,
+the lights' budget, hidden rooms dark, no unshadowed light reaching the camera's room through a wall, a bounce on a shut-in wall and none on an open one, the film's corners, and the halls.
+The GPU cases are `#[ignore]`d and run by `just draw`.
+The look was tuned in five rounds of stills and the lights in three.
 
 **Budgets and CI.**
 `just budgets` runs the web content step cold, `scene-stats` for six world scenes and `slice-stats` for the template's settlement,
@@ -848,28 +873,45 @@ Glazing and houses:
 - A glazed definition added without `AntiTilingPlugin` (a game using `add_material` with no anti-tiled store) falls back to the standard material and draws opaque.
   `AshlarPlugin` always adds the plugin.
 - Nothing holds the pane's smudge from the albedo map on a GPU: the text test holds the shader line, and the difference a draw test would see, about 0.03, is inside that test's lighting spread.
-- Shadowless room lights leak: a lamp lights the walls of the next room near the partition and, through the glass, the ground outside.
-  Only the camera's room casts shadows, and only on a desktop, where that one light costs about 2.3 ms of a frame because its cube map draws the house six times.
-  Smaller shadow maps, or shadows only from a room with a window toward the sun, would cut it; neither is built.
+- Shadowless room lights still leak a little, after the look pass's rules ([ADR 0014](docs/adr/0014-a-look-you-can-step-through.md)).
+  Two rooms seen at once, both lit and neither shadowed, light each other: on a desktop every seen room past the third shadow, and under WebGL2 every seen room from the street.
+  An unshadowed pendant upstairs lights the walls of the room below through its ceiling, because a range short of the lower ceiling would leave the bulb's own floor out of range.
+  Bevy 0.19 cannot limit a light to certain meshes; `RenderLayers` on a light only filters views.
 - Under WebGL2 the lights are capped at 8, and the cap is a choice and not a limit: eight cost under 0.1 ms natively.
   Rooms past the nearest eight are lit by their pendant's emissive and the pane's distance glow only.
+  The WebGL2 frame in the harness was 2.7 to 3.9 ms against 2.6 ms before the look pass, with or without the room lights, and was not chased.
   Nothing was run in a browser.
-- The lamps were tuned against stills.
-  A dark disc lies on the ceiling over the pendant of the room the camera stands in, where the shade shadows the ceiling and nothing else lights that patch.
-  Plain plaster reads pale blue indoors on a desktop, from the sky's environment light under the indoor exposure; under WebGL2, which has none, it is warm.
-  A room seen from outside by day is dark, the hall through `baker-door` near black, and a brighter day lamp blew out the walls beside it from inside.
-- The stair room's light hangs over the well at the middle of the core's box, and its pendant hangs over the floor in front of the core's first door, so they are apart in that room only.
-- The pane's glow starts at 40 m and the far pane at 60 m; the handover was judged at night only, on stills that look at the corner house's back, not the farmhouse.
-  By day a window changes from the real dark room to a similar virtual one, and the far pane's virtual rooms are cells of one size.
-- A near chunk spawns 688 pieces, more than twice the 396 it was.
+- The look was tuned against stills, by eye, in a few rounds.
+  The pendant's disc, the pale blue plaster and the dark rooms seen from outside by day are gone from `plain` as well as `soft`.
+  The numbers (the grade, the bounce, each lamp's lumens and cone, the night exposure) are starting values the owner may want moved, not a photometric model.
+  `soft` lifts the night outdoors above `plain`, because `TonyMcMapface` keeps darks that ACES Fitted crushes; `ambient` or the grade's shadow lift darkens it.
+  A brighter bounce flattened the rooms back into the office in the first rounds, so the bounce is the lever between a room with a shape and a room without one.
+  The bounce is one colour for every room at one hour, and a window's light is a cone and not a sky through the opening.
+- Three spot shadows were never measured together: no slice view has three shadowed pendants in sight, and the most was two, 1.7 ms over none in `brick-stair`.
+  A spot shadow cost 0.8 to 1.0 ms in the harness. The desktop's 28 lights were not measured along a walk.
+- Grain and flicker depend on how many frames a still waited.
+  `AshlarFilm` hashes `FrameCount % 1024` and the lights read `Time`, so two runs of one still can differ.
+  The fix is a per-still clock that the capture zeroes when a still settles, and that the film and the lights read; it is not built.
+- The per-room damp base acts with no resource set, so it moved the rising damp of the keep's, the timber cottage's and the web demo's interiors too.
+  Only the `village-houses` and `interior` previews were compared, and they came out the same pixel for pixel; the others were not.
+  Gating it behind `AshlarInteriorLight` would mean re-measuring a root when the resource appears.
+- The wasm module's growth from the look was not measured against a build of the commit before it; the release module is 119,411,978 bytes.
+  The material rewrites from the indoor light were not measured with `just spikes`, only held to 32nds at most four times a second.
+  The two lookup-table tonemappers and the film pass have not been drawn in a browser.
+- The pane's glow starts at 40 m and the far pane at 60 m.
+  The look pass judged the handover by day and by night (`handover-58`, `handover-62` and their `-day` stills) in each look, but only on the corner house's back, not the farmhouse.
+  The far pane's virtual rooms are cells of one size, and by day the real room behind a clear pane at 58 m and the far pane at 62 m are two different dim rooms.
+- A near chunk spawned 688 pieces at its worst when the houses came in, more than twice the 396 it was, and spawns 632 now that the plans changed; the ceiling is still 688.
   The stone and corner houses stay over the 220 near pieces aimed at per house (284 and 274): the stair's 20 standalone pieces, the glass, the leaves on joints and the mansard's caps and slabs.
   Merged far chunks (HLOD) are the lever, and the frame time of a chunk of houses was measured in one room, not along a walk.
 - Furnishing approximates.
   A door's swing is kept clear as a square of the leaf's width, not a quarter disc, and a corridor is the straight band between two doors' approach points, not the shortest path over the outline.
   A window's keep-out is 0.14 m a side whether or not it is curtained, so a curtainless window loses 8 cm of wall each side.
   The placer may stand a wall piece 0.15 m off a window wall when it finds no other place.
-- 30 rooms over 192 houses, every one a bedroom, cannot take a bed and report it in `missing`; the L house's third bedroom is 2.3 m wide.
-  Halls of the farmhouse and the corner house are strips across the front, 1.9 to 2.7 m deep, and read as passages.
+- 33 rooms over 192 houses (1,428 rooms, from 30 of 1,382) cannot take a required piece and report it in `missing`.
+  The halls took the floor: the brick house's kitchen is 2.34 by 2.97 m and the study over it as small, and the baker's kitchen is 5.3 m².
+  125 of 144 halls are rooms; the four Corner seeds and `LHouse` 11, 20 and 46 that are not are printed by `two_storey_halls_are_rooms`, which holds 85 per cent.
+  A hall may take up to twice its share and 28 m², and `s0-hall` is pinned at 0.65 to 1.75 of its target, where the largest of the sweep is 1.67.
   The L house's ground storey still merges a request into another room in 16 of 48 seeds.
 - The shutter and curtain neighbour checks look along one wall run only.
   A shutter beside a window across a partition junction, on the next run of the same facade, is not checked against it.
@@ -1174,6 +1216,40 @@ What a second pass would hold:
 - A walker that jumps, swims, stands under the rim of its feet and climbs a stair a tread at a time,
   and a rain material.
 - A physics engine's joints run against `AshlarJoint::physics()`, which is still unrun.
+
+**The look pass, built 2026-11-19** and held by tests ([ADR 0014](docs/adr/0014-a-look-you-can-step-through.md); "Built and tested" above has what each piece does).
+It had no stage of its own: the owner walked the slice after the houses and found it sterile, "like a fake doctor's office", indoors most of all, and asked for something fuzzier.
+We took that as a mood: hazy air, muted earthy colour, dim rooms with pools of warm lamplight.
+
+What was built:
+
+- The cause, found in the code and not in a missing effect: the sky gate shut Bevy's ambient and its occlusion out of every room, and a fill light of blue sky lit every wall that faced away from the sun.
+  The slice spawns no fill light, and `AshlarInteriorLight` puts a soft bounce back where the sky is shut out.
+- Three looks, `plain`, `soft` and `heavy`, that `F4` steps through, with `--look`, `--looks` and `--shots`, and `just slice-looks` for the whole tour in each with the three side by side.
+- `AshlarFilm`, the far glow and the virtual room's light that follow the hour, the damp measured from each room's floor, and two accessors on `AshlarAtmosphere`.
+- Room lights from the cooked ids, shaped by the look, and kept in their rooms by rules.
+- The eight faults the stills showed: the ceiling disc, rooms near black from outside by day, pale blue plaster, light through partitions in part, halls that were strips,
+  a far pane that glowed by day, a stair light off its pendant, a storm with hard shadows, and boards that fought the grass at the stair's foot.
+- A palette that is warmer and darker, clutter on the household's pieces, a shade slot, earthenware and seven ivy roots on the keep.
+
+What was cut, and why:
+
+- PCSS, which is experimental and noisy without TAA, and TAA, which fights blended panes and the sway shader's motion vectors and is not on WebGL2.
+- Volumetric fog and light shafts (1.5 to 3 ms on a desktop and WebGPU in a browser), contact shadows (a ray march per light), light cookies and area lights (bindings over the web budget), decals and auto exposure.
+- The gargoyle's sculpt, which is art direction on the signed distance field and not the look.
+- A cap on a pendant's range to its nearest partition, which cannot be built: a bulb hangs 2.15 m over its floor and 1.2 to 1.8 m from the next room.
+- New wall-mounted catalogue items, and moving the rug off the hub.
+
+What a second pass would hold:
+
+- The owner's verdict on `soft`: the grade, the bounce, the haze and the night exposure are numbers tuned by eye, and `heavy` is a guess at "further".
+- The leak that is left: a shadow for every seen room on a desktop, and a way to keep an unshadowed pendant upstairs off the walls below.
+- A per-still clock, so a capture repeats its grain and its flicker.
+- A browser run of the lookup-table tonemappers, the film pass and the lights, a `just spikes` walk with the indoor light moving, and the module's growth against the commit before.
+- A bounce that takes each room's own colour, and a sky through the window and not a cone.
+- Gating the damp base behind the resource, or a still of the keep's upper room and a web-demo interior before and after.
+- The walks over the new plans: the reviewer ran the three house walks in `slice_walk.rs` against a cook whose freshness was not checked, and the rest of `slice_walk`, `slice_jump` and the two ignored content tests (`each_house_costs_what_the_design_allows`, the settlement cook) have not run on them.
+- The gargoyle.
 
 ---
 

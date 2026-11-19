@@ -66,6 +66,9 @@ The clear pane takes `lod_size(0.0)` and the twin `StandIn::from_size(0.0)` with
 The twin cannot use `replacing`: validation refuses a stand-in that both replaces something and has an `lod_size`.
 The glow starts at 40 m, the same distance the template's room lights reach, so a window lit by a real lamp hands over to a glowing one and to the far pane without a jump at night.
 
+Amended 2026-11-19, [ADR 0014](0014-a-look-you-can-step-through.md): the far glow and the far pane's emission now follow the hour, through `AshlarInteriorLight::window_glow`, and the light a virtual room takes from the scene through `mapped_room_light`.
+By day the far pane no longer glows, and a clear pane at 58 m and the far pane at 62 m meet in a room in shade.
+
 ### Leaves and dress belong to `Floorplan`
 
 A plan door can hang a `DoorLeaf`: a boarded or panelled leaf on a hinge that closes the door's portal, with its iron on the same joint.
@@ -131,6 +134,12 @@ The room the camera stands in casts shadows on a desktop only.
 While the camera is inside a house the lamps on its other storeys are off, but for the stair's, because a lamp with no shadow lights the room below through its ceiling.
 Power follows the sun: 25,000 lm of warm white by day and 100,000 lm of amber by night.
 The camera's `Exposure` eases over 0.5 s to 1.5 EV under the outdoor value by day and 0.5 by night while it stands in a room, with a hysteresis of 0.1 m.
+
+Amended 2026-11-19, [ADR 0014](0014-a-look-you-can-step-through.md): what is written here is the lights as first built.
+They are now one light per fixture of the cooked furniture (a pendant at its bulb, a fire, a candle, a cone of daylight at each window), shaped by the current look,
+up to 28 on a desktop and 8 under WebGL2, with the camera's room and the rooms it sees casting shadows on a desktop.
+Lamps are no longer on at every hour: candles burn only at night and windows give light only by day.
+The exposure's figures belong to the look's `LampLook::open_ev`.
 
 The four houses are the showcase's village, `parametric::VILLAGE` (a farmhouse, an L house, a cottage and a corner house, seeds 1, 5, 2 and 6),
 generated and furnished with `parametric::furnished_house`, with ivy on two of them.

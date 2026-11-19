@@ -36,7 +36,8 @@ Either fails in the browser only, and Bevy then quits the app.
 `crates/ashlar-bevy/tests/web_limits.rs` catches both natively.
 It opens Bevy's renderer at WebGL2's limits, spawns the surfaces and cameras a web build draws,
 and writes every resulting pipeline through naga's GLSL ES 3.00 backend:
-1,024 shader stages, or 1,082 with the strand wind shaders.
+1,340 shader stages, or 1,418 with the strand wind shaders.
+Two of its cameras tonemap with a lookup table, `TonyMcMapface` and `AgX`, and one of those carries `AshlarFilm`, so the look's tonemappers and its film pass are written as GLSL ES 3.00 too.
 
 ```sh
 just webgl2
@@ -215,9 +216,16 @@ the walk runs neither the game's day cycle nor its storm.
 
 ### Looking at it
 
-`just slice-tour` writes nine 1280 by 800 stills into `target/slice/tour`, headless,
+`just slice-tour` writes the tour's 44 1280 by 800 stills into `target/slice/tour`, headless, in the default look, `soft`,
 and `integration-game --shot NAME --screenshot PATH` takes one.
 `just slice-tour` runs without the play layer.
+
+`just slice-looks` takes the tour in `plain`, `soft` and `heavy` into `target/slice/looks`:
+`<still>@<look>.png` for each, and `<still>.compare.png`, the three side by side left to right, 3840 by 800.
+`--shots a,b` narrows it to the stills named, which is what a round of tuning wants, about 30 seconds for ten stills after the build.
+`--look NAME` takes the plain tour in one look.
+A still turns on its look before it is placed and waits for the pipelines the new tonemapper needs.
+Grain and flicker depend on how many frames a still waited, so two runs of one still can differ in both.
 `cargo run --release -p integration-game -- --play-tour DIR` writes the play layer's eight, with the HUD drawn.
 They are for a person or an agent looking at the settlement, and no test reads their pixels.
 
@@ -276,7 +284,16 @@ cargo test --release -p ashlar-web-probe --test slice_walk -- --include-ignored 
 The slice's own tests are in `examples/integration-content/tests/houses.rs` and `examples/integration-game/tests/slice.rs`.
 `each_house_costs_what_the_design_allows` cooks the four houses and holds each to 313 near pieces, 115 far, 8 joints, 60,000 triangles and 1.23 MB, a tenth over the worst house; it is `#[ignore]`d and wants a release build.
 `every_ceiling_proxy_stays_inside_its_house`, `no_near_pane_is_interior_mapped` and `the_ivy_conforms_to_its_houses` mesh the houses and are not ignored.
-`room_lights_keep_to_their_budget`, `the_exposure_shifts_indoors_and_back` and two more hold the lights, and the WebGL2 profile test asks that no room light casts a shadow there.
+`examples/integration-game/tests/lights.rs` holds the lights: the budget (`room_lights_keep_to_their_budget`), the exposure, a pendant at its bulb with a shade that casts nothing, the stair's light under its pendant,
+hidden rooms dark inside a house and from outside it, no unshadowed light reaching the camera's room through a wall on either profile, the nearest rooms seen from the street casting shadows on a desktop,
+a window's light stopping at its room's far wall, and the spot and the point swapping when a look changes.
+`tests/slice.rs` holds the looks: `F4` steps and wraps, `soft` is the default, `plain` keeps the old tone, no look asks WebGL2 for what it lacks, there is no fill light, a storm dims the sun and drops its shadow,
+windows glow by night only, haze thickens with the look, and the tour takes each still in each look.
+`tools/web-probe/tests/lights.rs` reads the cooked houses and holds that every room has a pendant and a light, each bulb hangs `LAMP_DROP` under its ceiling, and the fire and flame offsets match the catalogue; it reads the shared cook under `target/budgets/slice/assets` and cooks its own when that has no houses.
+`crates/ashlar/tests/halls.rs` holds that 85 per cent of the halls of the generated houses, seeds 0 to 47 of every size, are rooms, 2.4 m across with an aspect of at most 2.2 (125 of 144 today), and that the slice's three two-storey houses are,
+`the_slice_palette_is_muted` in `settlement.rs` holds every tuned colour darker than the showcase's, and the plaster at smoothness 0.55 with damp, and `the_green_s_lamp_post_glows_warm` holds the post's glow to the lamps' bound.
+The renderer's GPU cases, `#[ignore]`d and run by `just draw`, hold the bounce on a shut-in wall and not on an open one, `window_glow` and `mapped_room_light` at zero, and the film's corners and centre.
+The WebGL2 profile test asks that no room light casts a shadow there.
 `the_walker_enters_every_room_of_every_house` in `slice_walk.rs` walks the cooked houses, grounded on every step, through every room, with the library's doorstep; the shut front doors stop the walker.
 It is `#[ignore]`d with the other walks and runs in `just slice-check`.
 `tools/web-probe/tests/slice_jump.rs` still flags `house-brick`, a false positive on a washstand upstairs; it is `#[ignore]`d and `just slice-check` does not run it.

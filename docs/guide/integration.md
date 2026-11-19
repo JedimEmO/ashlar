@@ -662,28 +662,75 @@ It tests a room with an outline as a prism and not as its box, so a camera stand
 
 ## Light indoors
 
-The sun's shadow and the sky's fill stop at a building's walls, so a room you stand in is lit by its own lamp or by nothing.
+The sun's shadow and the sky's light stop at a building's walls, so a room you stand in is lit by its own fixtures, or by nothing.
+Left like that it reads as an office: one lamp, no soft light in a corner, no crease where a wall meets the floor.
+Two things fix it, and they live in different places.
+
+`ashlar-bevy` has the bounce.
+`AshlarInteriorLight` is a resource whose `bounce` is a linear colour in cd/m² that the surface shader adds wherever the sky is shut out,
+in proportion to how shut out it is, times the surface's albedo and its occlusion.
+A wall in the open takes none of it, and `AshlarInteriorLight::default()` adds nothing, so a game that never inserts the resource draws as before.
+The same resource has `window_glow`, which multiplies every glazing's far glow and every interior-mapped pane's emission, and `mapped_room_light`,
+which multiplies the light a virtual room takes from the scene.
+Write it as the day goes round and in coarse steps, because a new value re-prepares every surface material.
+
+The game has the lamps.
 `ashlar-bevy` has no lights, because what a lamp looks like and how many a frame can afford are a game's choices.
-The template's are in `examples/integration-game/src/lights.rs`; copy or replace the module, since nothing else in the slice depends on it.
+The template's are in `examples/integration-game/src/lights.rs` and `fixtures.rs`; copy or replace them, since nothing else in the slice depends on them.
 
-It hangs one `PointLight` in every room of every near root's `AshlarSpaces`.
-The light sits 0.55 m under `ashlar::furnish::lamp_point(room)`, which is where the furnisher's pendant hangs,
-so the shade shadows a patch of ceiling and not the room's walls.
-Its range is 1.4 times the way to the room's far corner and 0.5 m, kept between 4 and 8 m, because Bevy fades a light toward its range and a range that only just reaches the corners leaves the far walls at a third of their light.
+`fixtures(instances, spaces)` reads a building's cooked furniture ids and its rooms and says where each light goes.
+A pendant is lit at its bulb, the origin of the part, so a stair room's light is under its pendant and not at the hub.
+A hearth, a range and a candle are lit at the fire or the flame, a fixed offset in the part's frame.
+A room with no pendant gets a lamp under its ceiling, and a window, a portal with a room on one side and the outside on the other, gets a cone of daylight into its room.
+`lights.rs` hangs one light per fixture, and `LampLook` says how each kind shines: spot or point, colour, lumens by day and by night, and flicker.
+In `soft` and `heavy` a pendant is a downward spot with its shadow's near plane at 0.30 m, inside the shade, so the shade casts no disc on the ceiling.
+A spot does not light the ceiling it hangs from, and the bounce does.
 
-Each frame the lights are ranked by the camera's distance to their room's box, and the nearest `RoomLights::max` within `RoomLights::reach` (40 m) are drawn.
-`RoomLights::for_profile` gives 16 on a desktop and 8 under WebGL2, where each light is drawn into every fragment it reaches with no clustering to spare it.
-The room the camera stands in casts shadows on a desktop only, and nothing does under WebGL2.
-A lamp with no shadow lights through walls and floors, so while the camera is in a house the lamps on its other storeys are off, but for the stair's.
+Each frame the lights are ranked by the camera's distance to their room's box, and the nearest within `RoomLights::reach` (40 m) are drawn, under a cap for each kind.
+`RoomLights::for_profile` gives 28 on a desktop (12 pendants and lamps, 3 fires, 3 candles, 10 windows) and 8 under WebGL2 (5, 1, 1 and 3),
+where each light is drawn into every fragment it reaches with no clustering to spare it.
+A desktop has three shadow units, a spot costing one and a point light three; WebGL2 has none.
 
-Power follows the sun: 25,000 lm of warm white by day and 100,000 lm of amber by night, which is what makes a room glow through its panes.
+A light with no shadow lights through walls and floors, and a range cut to the partition is no answer, since a bulb hangs 2.15 m over its floor and 1.2 to 1.8 m from the next room.
+So `rank_lights` keeps a light in its room by rules:
+
+- A pendant's range ends 1.4 times the way to its room's far corner and 0.5 m past it, kept to 3 to 7 m, and short of the floor of a room under it.
+- The fixtures of a room the portals do not let the camera see are off, from inside a house and from the street.
+- Inside a house, the lamps of its other storeys are off, but for the stair's.
+- On a desktop the pendants of the camera's room, then of the rooms it sees, nearest first, cast shadows, from outside too.
+- While the camera is in a room, every light of its house without a shadow stops short of that room and goes off under half a metre, on WebGL2 as well.
+
+Two rooms seen at once, both lit and neither shadowed, still light each other a little, and an unshadowed pendant upstairs still lights the walls of the room below through its ceiling.
+
 A sunlit facade takes thousands of lux and a room under its lamp a few hundred, so the exposure eases too.
-While the camera is in a room (a prism test with 0.1 m of hysteresis) `Exposure` eases over half a second to 1.5 EV under the outdoor value by day and 0.5 EV by night, and back up on stepping out.
-Those figures are starting values tuned against the slice's stills, not a photometric model.
-They leave a dark disc on the ceiling over the pendant of the room you stand in, where the shade shadows it, and they read plain plaster pale blue on a desktop (see the roadmap's known gaps).
+While the camera is in a room (a prism test with 0.1 m of hysteresis) `Exposure` eases over half a second down by the look's `LampLook::open_ev`, 2.0 EV by day and 1.6 by night in `soft`, and back up on stepping out.
+Those figures were tuned against stills; they are not a photometric model.
 
-Measured once on an RTX 4090 at 1280 by 800 in the farmhouse's living room, eight shadowless room lights under the WebGL2 profile cost under 0.1 ms of a frame of about 2 ms,
-and on a desktop the lights themselves cost about 0.2 ms while the one shadowed room light costs about 2.3 ms, because its cube shadow map draws the house six times.
+On a desktop one spot shadow cost about 0.8 to 1.0 ms and two about 1.7 ms, in the harness at 1280 by 800; three at once were not measured.
+Under WebGL2 the room lights cost nothing that showed over the noise.
+
+## Looks
+
+A look is everything the camera and the lamps do to the picture, and the template carries three in `look.rs`.
+`F4` steps through `plain`, `soft` and `heavy`, and `--look NAME` starts in one; `soft` is the default.
+
+`plain` is the old tone with the faults fixed, and it is what to judge the others against.
+`soft` is `TonyMcMapface` with a slight warm grade, a halo round what is bright, a trace of grain, a vignette, haze that takes the far end of the village,
+and warm lamps in pools with a bounce of 4000 K by day and 2700 K by night.
+`heavy` is the same pushed further, on `AgX`.
+A `Look` holds the tonemapper, the grade, the bloom for day and night, the `AshlarFilm`, the haze gains, `ibl_gain`, the ambient, the bounce, `mapped_room_light` and the `LampLook`.
+A game with its own look copies `look.rs`, writes its own `Look`s and keeps the systems that dress the camera and write `AshlarInteriorLight`.
+
+The grain and the vignette are `AshlarFilm`, a component on a camera that `AshlarPlugin` draws.
+`AshlarFilm::new(grain, grain_size, vignette, vignette_from)` takes the grain as a share of each pixel's value, its cell in pixels, and the vignette's darkening and the radius where it starts.
+`AshlarFilm::OFF` does nothing, and leaving it on the camera costs one pass and keeps the render graph the same when a look changes.
+
+Two things to know about the pictures.
+WebGL2 has no HDR target, so its looks have no bloom, and the rest is the same.
+And `soft` lifts the night outdoors above `plain`, because `TonyMcMapface` keeps the darks that ACES Fitted crushes; it reads as moonlit, and `ambient` or the shadow lift is the knob if you want it black.
+
+`just slice-looks` takes the tour in all three, `<still>@<look>.png` and a `<still>.compare.png` with the three side by side, into `target/slice/looks`.
+`just slice-looks --shots stone-kitchen,green` takes only those.
 
 ## Playing it
 
@@ -758,7 +805,9 @@ A browser also starts audio only after a gesture.
 
 `DayCycle` runs a day in eight minutes from 10:00, and rewrites `AshlarAtmosphere` from the clock every frame.
 `T` pauses it, `[` and `]` move it an hour, and `N` jumps between noon and 23:00.
-The moon is the sun's mirror, and a lamp's own mesh is emissive; the point lights in the rooms are under "Light indoors" above.
+The moon is the sun's mirror, and a lamp's own mesh is emissive; the lights in the rooms are under "Light indoors" above.
+The slice spawns no fill light. The sky's light indoors is the sky gate's business, and outdoors it is the environment map,
+whose intensity the look sets from `AshlarAtmosphere::environment_illuminance` times its `ibl_gain`; the sun is `key_illuminance` times a storm gain.
 
 `R` brings a storm in over twenty seconds, and out again.
 The storm is the sky clouding over, the fog thickening, the wind rising and every surface wetting through `AshlarWetness`.
@@ -769,6 +818,8 @@ Wetness and wind are written in sixteenths of the storm and at most four times a
 A change to either rewrites every surface material asset, which re-prepares each one's bind group,
 so a storm that moved them every frame would hitch every frame.
 A whole storm rewrites them sixteen times.
+The indoor light follows the same rule, in 32nds of the night and of the storm.
+The sun casts no shadow from storm level 0.8, where its key is about a twentieth of a clear sun.
 
 ## In the browser
 
@@ -796,7 +847,7 @@ Three things in the game differ for the browser:
   A browser has no manifest directory, and a `.meta` file would be a request and a 404 for every asset,
   so the asset plugin never checks for one.
 - `Profile::WebGl2` asks for nothing WebGL2 lacks: no HDR, no SSAO, no prepass, no environment map,
-  one directional light with one cascade out to 50 m, up to eight shadowless room lights, `Msaa::Off` and FXAA.
+  one directional light with one cascade out to 50 m, eight shadowless room lights at most, no bloom, `Msaa::Off` and FXAA.
   A glazed pane needs none of the things it lacks: it is a premultiplied blend with no `Hdr` and no copy of the frame.
   `just webgl2` writes that pipeline as GLSL ES 3.00; no browser has drawn it.
 - The compressed maps load when the adapter samples them, and a copy that fails to load falls back to the raw maps.

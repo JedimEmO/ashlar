@@ -313,6 +313,42 @@ The portal culler holds the room behind a pane.
 `LocalRoom` keeps a room's outline, so containment is the prism, and the portal side of an outlined room is found by probing along the portal's normal in 5 cm steps to 1.5 m,
 because the box's centre of an L-shaped room can lie across its own notch window.
 
+## Indoor light, the film and the room base
+
+The surface shader shuts the sky out of a room by the cook's per-vertex sky visibility.
+It does that by multiplying the diffuse occlusion by `mix(0.03, 1.0, sky_gate)`, and Bevy's `GlobalAmbientLight` and its screen-space occlusion act through the same term,
+so a room lit by one lamp had nothing soft in it.
+`AshlarInteriorLight` puts a term back where the sky is shut out, and only there.
+
+`AntiTilingPlugin` writes the resource into every surface material's uniform when it changes, and into a material that arrives later, in `drive_surface_interior_light`.
+It touches only the materials whose rows differ, so an unchanged value costs no upload; a new one re-prepares every material once.
+The uniform has two rows for it, `interior_light` (`bounce` in `xyz`, `window_glow` in `w`) and `interior_windows` (`mapped_room_light` in `x`), the default `(0, 0, 0, 1)` and `(1, 0, 0, 0)`.
+`AntiTilingUniform` is 43 `vec4` rows, 688 bytes, with no new binding.
+
+The shader keeps the gate's factor as `sky_through` and, after Bevy's lighting, adds `base * (1 - metallic) * bounce * (diffuse_occlusion / sky_through) * ((1 - sky_gate) * exposure)`.
+Dividing it back out of the final occlusion means the bounce sees the bake's AO, the map's AO, the parallax cavity and SSAO, all of which are multiplied in after the gate.
+It is skipped on water, glazing, stained glass, a terrain splat and unlit materials, where `sky_gate` is 1, and where the bounce is zero.
+A mesh without the cooked vertex layout has no sky visibility, so it takes none.
+The same rows scale the glazing's far glow and the interior-mapped pane's emission by `window_glow` and its virtual room's light by `mapped_room_light`.
+
+`tag_bases` measures a root's base height for the height gradient and the rising damp.
+An interior piece of a room whose room the root's `AshlarSpaces` holds takes `global.transform_point(room.pose.translation).y` as its base, and every other piece takes the building's lowest point as before.
+A room on the first floor therefore has its damp at its own floor.
+The root is measured again when its spaces change. This acts with no `AshlarInteriorLight` set, on every scene whose roots carry spaces.
+
+`AshlarFilm` is a component on a camera: `grain`, `grain_size`, `vignette` and `vignette_from`, 32 bytes of uniform.
+`film.rs` draws it as Bevy's `FullscreenMaterial` in the post-process set, before the tonemapper.
+On an `Hdr` camera it reads the frame before it is tonemapped, and on one without, which tonemaps in the mesh shader, the tonemapped colour.
+Both effects multiply, so the same numbers look about the same on either.
+The grain is `c * (1 + grain * (n - 0.5) * 2 * w)`, with `n` a hash of the pixel's cell and the frame and `w` falling to zero in the highlights;
+the vignette is `c * (1 - vignette * smoothstep(from, 1, r))`, with `r` the distance from the middle in pixels over the half-diagonal.
+Zero grain and zero vignette return the texel unchanged.
+The frame number is stamped in the render world, so the `AshlarFilm` a game wrote is the one it reads back.
+It binds one texture and one uniform, which WebGL2 takes.
+
+`AshlarAtmosphere::key_illuminance(wetness)` and `environment_illuminance(wetness)` return what `AtmospherePlugin` gives an `AtmosphereKeyLight` and an `AtmosphereCamera` with no `fixed_*` value.
+A game that wants a storm to take more of the sun sets `fixed_illuminance` from the first times its own factor, and the key keeps following the hour.
+
 ## Joints and breakables
 
 Most of a spawned building's pieces hang straight under its root. Doors,
@@ -492,8 +528,9 @@ the number to read rather than the pass.
 Its first half counts the textures each surface variant declares against
 WebGL2's sixteen, with no device. Its GPU half opens Bevy's renderer on
 wgpu's `downlevel_webgl2_defaults`, draws every surface a web build can draw
-through five cameras (the web demo's desktop and handheld tiers, one that
-tonemaps in the shader, one with a depth prepass and one with `DistanceFog`),
+through seven cameras (the web demo's desktop and handheld tiers, one that
+tonemaps in the shader, one with a depth prepass, one with `DistanceFog`,
+one on `TonyMcMapface` carrying `AshlarFilm` and one on `AgX`),
 and takes every pipeline with an `ashlar/` shader out of Bevy's pipeline
 cache. It composes both stages again with the shader defs only a `wasm32`
 WebGL2 build sets, validates each module with the capabilities wgpu's GL

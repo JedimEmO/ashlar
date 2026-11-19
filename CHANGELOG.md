@@ -12,6 +12,45 @@ been released yet, so this section is the whole story so far.
 
 ### Changed
 
+- **A look you can step through: warm, dim, hazy and a little soft** (2026-11-19, ADR 0014). Breaking changes first, each with what replaces it.
+  - `AntiTilingUniform` has two more rows, `interior_light` and `interior_windows`, so it is 43 `vec4` rows, 688 bytes; a struct literal must give them, and `..Default::default()` does.
+  - An interior piece of a room whose `AshlarSpaces` its root holds measures its height gradient and rising damp from that room's floor, not from the building's lowest point.
+    It acts with no resource set, so a scene with such roots draws its damp band at a different height.
+  - The slice spawns no fill light, and its default look is `soft`: `TonyMcMapface`, a warm grade, bloom by day, grain, a vignette and thicker haze.
+    `plain` is the old tone with the faults fixed, and `F4` steps through `plain`, `soft` and `heavy`.
+  - In `examples/integration-game`, `Options` has fields `look`, `looks` and `shots`, `lights::INDOOR_DAY_EV` and `INDOOR_NIGHT_EV` are gone (a look's `LampLook::open_ev` says it),
+    `RoomLights` has per-kind caps `lamps`, `fires`, `candles` and `windows` and its `shadows` is a count of units, and the desktop draws 28 room lights where it drew 16.
+    `sky::write_atmosphere` is public and no longer writes the ambient. `spawn_view_in` is `spawn_view` in a given look; `spawn_view` spawns `soft`.
+  - `household::SLOTS` is `[&str; 11]` with `"shade"`, so a pendant's shade wears its own slot, and `village_palette` binds `ceramic` to `showcase:earthenware`, so the household's tub and bowls are brown glaze wherever the catalogue is used.
+    `showcase:lamp-glow` is `[8.0, 3.3, 0.85]`.
+  - The solver gives a house a hall that is a room: it ranks a stair core by whether the street door's floor can give one, tries two hall tiers first, and refuses a cut within 1.8 m of an inside corner.
+    A lot builds a different building from the same seed; halls 2.4 m across with an aspect of at most 2.2 are 125 of 144 over seeds 0 to 47 of every size, from 18.
+    The slice's four houses have new plans and furnishing, and the tour's views of them moved with them, 19 to 21.
+    `rectangular_lots_keep_room_areas_near_their_targets` lets `s0-hall` take 0.65 to 1.75 of its target.
+  - Each of the slice's houses stands 2 cm over its pad, because the grade had put its boards and the grass in one plane.
+  - The tour is 44 stills where it was 37, and `capture::Shot` has a field `look`.
+  - Added:
+    - `ashlar-bevy`: `AshlarInteriorLight { bounce, window_glow, mapped_room_light }`, a resource whose default changes nothing, in the prelude.
+      The bounce is added where the sky is shut out, times the albedo and the occlusion, and is skipped on water, glazing, stained glass, a splat and unlit materials.
+      `AshlarFilm` and `AshlarFilmPlugin` (`AshlarFilm::OFF`, a `const fn new(grain, grain_size, vignette, vignette_from)`), one fullscreen pass that `AshlarPlugin` adds.
+      `AshlarAtmosphere::key_illuminance` and `environment_illuminance`.
+      No binding, texture or vertex attribute was added, the cooked file stays at version 4 and `FORMAT` at 12.
+      `web_limits.rs` has a `TonyMcMapface` camera with the film and an `AgX` camera, so `just webgl2` writes 1,340 stages, or 1,418 with `strands`,.
+    - `integration-game`: `look` (`Look`, `Looks`, `F4`, `--look`, `--looks`, `--shots`, the indoor light written in 32nds at most four times a second),
+      `fixtures` (a pendant at its bulb, a hearth, a range, a candle and a window's cone, read from the cooked ids) and `lights` that hang them,
+      pendants as downward spots in `soft` and `heavy` with their near plane inside the shade, candles by night and windows by day, and a storm that drops the sun's shadow from level 0.8.
+      Rooms the camera cannot see are dark from inside a house and from the street, the nearest seen rooms cast shadows on a desktop, and every unshadowed light stops short of the camera's room.
+      `just slice-looks` takes the tour in each look and writes `<still>.compare.png` with the three side by side; seven stills are new, among them `sun-patch` and `hearth-night`.
+    - `integration-content`: `palette::tune`, which warms and darkens the slice's plaster, paints, cloths, boards and tiles and gives the glazed panes a warm glow;
+      the interior plaster is at smoothness 0.55, so it and the four washes cloned from it are the settlement's own bake.
+    - The showcase: clutter on the household's pieces (a table set, books, a blanket, cups, a pot, a pan, a hat), `showcase:lamp-shade`, `showcase:earthenware`, and seven roots and 90 stem metres of ivy on the keep.
+    - The tests: `examples/integration-game/tests/lights.rs`, `tools/web-probe/tests/lights.rs`, `crates/ashlar/tests/halls.rs`, and more in `slice.rs`, `draw.rs`, `web_limits.rs`, `settlement.rs`, `houses.rs` and the showcase's `household.rs` and `ivy.rs`.
+  - Fixed: a dark disc on the ceiling under every pendant, plaster that read pale blue, rooms near black from outside by day, light from a lamp through partitions (not wholly; see below),
+    halls that were strips, a far pane that glowed by day, a stair room's light away from its pendant, a storm that kept hard shadows, the stair core's boards fighting the grass for the depth, and the green's lamp post glowing cool white.
+  - Not fixed: two rooms seen at once, both lit and neither shadowed, light each other a little, and an unshadowed pendant upstairs lights the walls of the room below through its ceiling.
+    Grain and flicker repeat only if a capture waited the same number of frames. The gargoyle is unchanged.
+  - [ADR 0014](docs/adr/0014-a-look-you-can-step-through.md), a section on looks and a rewritten one on light indoors in the integration guide, a section in the adapter guide, the stills in the testing guide,
+    and the skill's note on where damp is measured from.
 - **Windows you can see through and houses you can walk into** (2026-11-19, ADR 0013). Breaking changes first, each with what replaces it.
   - `MaterialDefinition` has a field `glazing: Option<GlazingProfile>`, skipped when `None`; a struct literal must give it, and `..Default::default()` does.
     `AntiTilingUniform` has two more rows, `glazing` and `glazing_glow`.
