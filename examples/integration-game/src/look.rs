@@ -14,8 +14,7 @@
 //!
 //! Every look draws the same world. What a surface looks like is content and
 //! lives in `integration-content`; a look only changes how the camera sees it
-//! and how the lamps shine. WebGL2 has no HDR target, so its looks have no
-//! bloom, and the rest is the same.
+//! and how the lamps shine.
 //!
 //! The material uniforms are rewritten whenever [`AshlarInteriorLight`]
 //! changes, so the indoor light is written in 32nds of the night and of the
@@ -32,7 +31,7 @@ use bevy::{
 };
 
 use crate::{
-    Profile, SliceCamera,
+    SliceCamera,
     lights::{LampLook, Lamps, night},
     sky::{self, DayCycle, Weather},
 };
@@ -56,7 +55,7 @@ pub struct Look {
     pub tonemapping: Tonemapping,
     /// The camera's colour grade.
     pub grade: ColorGrading,
-    /// Bloom by day and by night; `None` for none, always under WebGL2.
+    /// Bloom by day and by night; `None` for none.
     pub bloom: [Option<Bloom>; 2],
     /// Grain and vignette.
     pub film: AshlarFilm,
@@ -154,17 +153,16 @@ impl Look {
     /// The slice's old tone and lamps, with every fault fixed: `AcesFitted`,
     /// no grade, no film, bloom only by night, the haze as the sky makes it.
     #[must_use]
-    pub fn plain(profile: Profile) -> Self {
-        let desktop = profile == Profile::Desktop;
+    pub fn plain() -> Self {
         Self {
             name: "plain",
             tonemapping: Tonemapping::AcesFitted,
             grade: ColorGrading::default(),
-            bloom: [None, desktop.then_some(Bloom::NATURAL)],
+            bloom: [None, Some(Bloom::NATURAL)],
             film: AshlarFilm::OFF,
             haze: [1.0, 1.0, 1.0],
             ibl_gain: 1.45,
-            ambient: (if desktop { 70.0 } else { 560.0 }, [1.0; 3]),
+            ambient: (70.0, [1.0; 3]),
             bounce: [(0.0, [1.0; 3]), (0.0, [1.0; 3])],
             mapped_room_light: [0.2, 1.0],
             lamps: LampLook::PLAIN,
@@ -175,8 +173,7 @@ impl Look {
     /// out of the deepest shadow, a soft halo by day, grain, a vignette, and
     /// haze that takes the far end of the village.
     #[must_use]
-    pub fn soft(profile: Profile) -> Self {
-        let desktop = profile == Profile::Desktop;
+    pub fn soft() -> Self {
         Self {
             name: "soft",
             tonemapping: Tonemapping::TonyMcMapface,
@@ -193,15 +190,11 @@ impl Look {
                 0.97,
                 [0.92, 0.92, 0.94],
             ),
-            bloom: if desktop {
-                [Some(bloom(0.08)), Some(bloom(0.16))]
-            } else {
-                [None, None]
-            },
+            bloom: [Some(bloom(0.08)), Some(bloom(0.16))],
             film: AshlarFilm::new(0.022, 1.5, 0.18, 0.55),
             haze: [2.2, 1.5, 1.6],
             ibl_gain: 1.35,
-            ambient: (if desktop { 60.0 } else { 520.0 }, [1.0, 0.96, 0.90]),
+            ambient: (60.0, [1.0, 0.96, 0.90]),
             bounce: [(32.0, K4000), (40.0, K2700)],
             mapped_room_light: [0.2, 1.0],
             // A room by night is its lamp and the bounce alone, and at 1 EV
@@ -217,8 +210,7 @@ impl Look {
     /// `soft` pushed further: `AgX`'s faded print, darker rooms, thicker haze,
     /// more grain and a stronger vignette.
     #[must_use]
-    pub fn heavy(profile: Profile) -> Self {
-        let desktop = profile == Profile::Desktop;
+    pub fn heavy() -> Self {
         Self {
             name: "heavy",
             tonemapping: Tonemapping::AgX,
@@ -232,15 +224,11 @@ impl Look {
                 0.94,
                 [0.85, 0.86, 0.86],
             ),
-            bloom: if desktop {
-                [Some(bloom(0.14)), Some(bloom(0.24))]
-            } else {
-                [None, None]
-            },
+            bloom: [Some(bloom(0.14)), Some(bloom(0.24))],
             film: AshlarFilm::new(0.040, 2.0, 0.30, 0.45),
             haze: [3.2, 2.0, 2.0],
             ibl_gain: 1.20,
-            ambient: (if desktop { 50.0 } else { 470.0 }, [1.0, 0.93, 0.84]),
+            ambient: (50.0, [1.0, 0.93, 0.84]),
             bounce: [(24.0, K4000), (26.0, K2700)],
             mapped_room_light: [0.15, 1.0],
             lamps: LampLook {
@@ -321,20 +309,17 @@ pub struct Looks {
     pub current: usize,
 }
 
-impl Looks {
-    /// `plain`, `soft` and `heavy` for `profile`, with `soft` on.
-    #[must_use]
-    pub fn for_profile(profile: Profile) -> Self {
+impl Default for Looks {
+    /// `plain`, `soft` and `heavy`, with `soft` on.
+    fn default() -> Self {
         Self {
-            all: vec![
-                Look::plain(profile),
-                Look::soft(profile),
-                Look::heavy(profile),
-            ],
+            all: vec![Look::plain(), Look::soft(), Look::heavy()],
             current: 1,
         }
     }
+}
 
+impl Looks {
     /// The next look, wrapping.
     pub fn step(&mut self) {
         self.current = (self.current + 1) % self.all.len().max(1);
@@ -375,15 +360,10 @@ pub struct Dressed {
     pub night: bool,
 }
 
-/// Registers the looks for the app's [`Profile`], `F4`, and the systems that
-/// write the look to the camera, the sky and the rooms.
+/// Registers the looks, `F4`, and the systems that write the look to the
+/// camera, the sky and the rooms.
 pub fn plugin(app: &mut App) {
-    let profile = app
-        .world()
-        .get_resource::<Profile>()
-        .copied()
-        .unwrap_or(Profile::Desktop);
-    let looks = Looks::for_profile(profile);
+    let looks = Looks::default();
     app.insert_resource(Lamps(looks.look().lamps))
         .insert_resource(looks)
         .init_resource::<AshlarInteriorLight>()
@@ -550,9 +530,9 @@ mod tests {
 
     #[test]
     fn the_bounce_is_off_in_plain_and_warmer_by_night_in_soft() {
-        let plain = Look::plain(Profile::Desktop).interior_at(0.0, 0.0);
+        let plain = Look::plain().interior_at(0.0, 0.0);
         assert_eq!(plain.bounce, [0.0; 3]);
-        let soft = Look::soft(Profile::Desktop);
+        let soft = Look::soft();
         let day = soft.interior_at(0.0, 0.0);
         let storm = soft.interior_at(0.0, 1.0);
         let full = soft.bounce[0].0;

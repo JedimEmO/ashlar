@@ -110,8 +110,9 @@ pub const ATTRIBUTE_STRAND_PACKED: MeshVertexAttribute =
 /// How strand geometry is delivered to the GPU.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StrandDelivery {
-    /// Use GPU storage-buffer blade expansion on Desktop and WebGPU, falling
-    /// back to CPU-expanded meshes on WebGL2 or headless worlds.
+    /// Use GPU storage-buffer blade expansion wherever the device has storage
+    /// buffers, falling back to CPU-expanded meshes on a device without them,
+    /// or in a headless world with no device.
     #[default]
     Auto,
     /// Force GPU storage-buffer blade expansion (`StrandInstancedMaterial`).

@@ -96,11 +96,10 @@
 //!
 //! ## In the browser
 //!
-//! Bevy 0.19.1 cannot crossfade a [`VisibilityRange`] on WebGL2. On a device
-//! with fewer than six storage buffers per shader stage, [`Bands::Auto`] cuts
-//! every piece at the middle of each crossfade margin so WebGL2 falls back to
-//! CPU visibility-range culling while Desktop and WebGPU keep the dithered
-//! crossfade.
+//! Bevy's dithered crossfade reads the visibility ranges from a storage
+//! buffer, and needs six of them per shader stage. WebGPU guarantees eight, so
+//! a browser crossfades as a desktop does. [`Bands::Abrupt`] is there for a
+//! game that wants its levels cut at the middle of each margin instead.
 //!
 //! # Joints and breakables
 //!
@@ -137,7 +136,6 @@ use bevy::{
     light::NotShadowCaster,
     mesh::Indices,
     prelude::*,
-    render::renderer::RenderDevice,
 };
 
 use crate::impostor::{ImpostorMaterial, impostor_material, impostor_quad, load_impostor_images};
@@ -482,8 +480,8 @@ pub struct AshlarPlugin {
     /// The crossfade across a level boundary, as a fraction of the boundary's
     /// distance. See the module documentation.
     pub crossfade: f32,
-    /// How one level gives way to the next: crossfading where the device can
-    /// draw it, cut where it cannot. See [`Bands`].
+    /// How one level gives way to the next: crossfading, or cut at the middle
+    /// of each margin. See [`Bands`].
     pub bands: Bands,
     /// The render layer stand-ins cast their shadows on, or `None` to cast
     /// what is drawn. See [`AshlarShadowCaster`].
@@ -495,7 +493,7 @@ impl Default for AshlarPlugin {
         Self {
             preflight: false,
             crossfade: 0.1,
-            bands: Bands::Auto,
+            bands: Bands::Crossfade,
             stand_in_shadows: None,
         }
     }
@@ -504,38 +502,12 @@ impl Default for AshlarPlugin {
 /// How one level of detail gives way to the next across a boundary.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Bands {
-    /// [`Crossfade`](Self::Crossfade) where the render device can draw one and
-    /// [`Abrupt`](Self::Abrupt) where it cannot, decided from the
-    /// [`RenderDevice`] when a building spawns. An app with no render device
-    /// yet crossfades natively and cuts on `wasm32`, where a browser's device is
-    /// WebGL2 and arrives a few frames after startup. See the module
-    /// documentation.
-    #[default]
-    Auto,
     /// Bevy's dithered crossfade over each margin.
+    #[default]
     Crossfade,
     /// A cut at the middle of each margin: an abrupt [`VisibilityRange`],
     /// which Bevy culls on the CPU and never dithers.
     Abrupt,
-}
-
-/// The fewest storage buffers per shader stage at which Bevy 0.19.1's shader
-/// and bind group layout agree on the visibility-range binding, which a
-/// crossfade reads. See the module documentation.
-const CROSSFADE_STORAGE_BUFFERS: u32 = 6;
-
-impl Bands {
-    /// Whether levels are cut rather than crossfaded on `device`.
-    #[must_use]
-    pub fn abrupt_on(self, device: Option<&RenderDevice>) -> bool {
-        match self {
-            Self::Crossfade => false,
-            Self::Abrupt => true,
-            Self::Auto => device.map_or(cfg!(target_arch = "wasm32"), |device| {
-                device.limits().max_storage_buffers_per_shader_stage < CROSSFADE_STORAGE_BUFFERS
-            }),
-        }
-    }
 }
 
 /// `range` cut at the middle of each margin: the band a crossfade would
@@ -580,12 +552,11 @@ pub enum MapCopy {
     Raw,
     /// BC7, BC5 and BC6H, one byte a texel: adapters with
     /// `TEXTURE_COMPRESSION_BC`, which is desktop GPUs and the browsers on them
-    /// that expose all four WebGL BC extensions.
+    /// that report `texture-compression-bc`.
     BlockCompressed,
     /// ASTC 4x4 LDR, one byte a texel, emissive raw: adapters with
     /// `TEXTURE_COMPRESSION_ASTC`, which is phones, tablets and Apple GPUs,
-    /// and browsers exposing `WEBGL_compressed_texture_astc` with the LDR
-    /// profile. The normal map stores x in red and y in alpha, which the
+    /// and browsers that report `texture-compression-astc`. The normal map stores x in red and y in alpha, which the
     /// surface shader reads from the image's format.
     Astc,
 }
@@ -1065,12 +1036,9 @@ pub(crate) fn spawn_buildings(
     mut cache: ResMut<AshlarCache>,
     lod: Res<AshlarCrossfade>,
     shadows: Res<AshlarShadows>,
-    device: Option<Res<RenderDevice>>,
     mut spawned: MessageWriter<AshlarBuildingSpawned>,
 ) {
-    // Decided per spawn rather than once, because a browser's render device
-    // arrives after startup; see `Bands::Auto`.
-    let cut = lod.bands.abrupt_on(device.as_deref());
+    let cut = lod.bands == Bands::Abrupt;
     for (entity, request, beyond) in &roots {
         let drawn =
             |range: Option<&VisibilityRange>| beyond.is_none_or(|beyond| beyond.keeps(range));

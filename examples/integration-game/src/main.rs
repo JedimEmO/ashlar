@@ -23,8 +23,6 @@
 //! | `F3` | The debug line |
 //! | `F4` | Step the look: plain, soft, heavy |
 //!
-//! `--webgl2-profile` draws with the browser's choices on a device held to
-//! WebGL2's limits, so a pipeline over them fails here as it would there.
 //! `--handheld` draws with `SurfaceQuality::HANDHELD`. `--look NAME` starts
 //! in that look, `soft` by default. `--tour <dir>` takes its 44 stills
 //! headless and exits, and `--shots a,b` takes only those of them; `--shot
@@ -39,9 +37,9 @@
 //! The play layer is one block in `main`, between `// play: begin` and
 //! `// play: end`. Delete it, `src/play/`, `pub mod play;` in `lib.rs`, and
 //! `tests/play.rs` and `tests/hud.rs`, and what is left is the bare slice.
-use ashlar_bevy::prelude::{AshlarPlugin, Bands, SurfaceQuality};
+use ashlar_bevy::prelude::{AshlarPlugin, SurfaceQuality};
 use bevy::{asset::AssetMetaCheck, prelude::*};
-use integration_game::{ASSETS, Options, Profile, SlicePlugin, capture, look};
+use integration_game::{ASSETS, Options, SlicePlugin, capture, look};
 
 /// The options from the command line. An argument it does not know is
 /// ignored with a warning.
@@ -58,7 +56,6 @@ fn options() -> Options {
         let custom =
             |shot: &mut Option<Shot>| shot.get_or_insert_with(Shot::spawn).name = "custom".into();
         match argument.as_str() {
-            "--webgl2-profile" => options.profile_webgl2 = true,
             "--handheld" => options.handheld = true,
             "--screenshot" => options.screenshot = arguments.next().map(PathBuf::from),
             "--tour" => options.tour = arguments.next().map(PathBuf::from),
@@ -140,17 +137,10 @@ fn options() -> Options {
     Options::default()
 }
 
-/// The device the renderer asks for: WebGL2's limits under the profile, so a
-/// pipeline over them fails natively as it would in a browser.
-#[cfg(not(target_arch = "wasm32"))]
-fn render_plugin(profile: Profile, headless: bool) -> bevy::render::RenderPlugin {
-    use bevy::render::settings::{RenderCreation, WgpuLimits, WgpuSettings};
-    let mut settings = WgpuSettings::default();
-    if profile == Profile::WebGl2 {
-        settings.constrained_limits = Some(WgpuLimits::downlevel_webgl2_defaults());
-    }
+/// The renderer: a headless capture compiles each pipeline before the frame
+/// that needs it, so no still is taken with a surface missing.
+fn render_plugin(headless: bool) -> bevy::render::RenderPlugin {
     bevy::render::RenderPlugin {
-        render_creation: RenderCreation::Automatic(Box::new(settings)),
         synchronous_pipeline_compilation: headless,
         ..default()
     }
@@ -158,7 +148,7 @@ fn render_plugin(profile: Profile, headless: bool) -> bevy::render::RenderPlugin
 
 /// The window, or for a headless capture no window, a manual clock at 60 Hz
 /// and a 1280 × 800 image to draw into.
-fn add_host_plugins(app: &mut App, profile: Profile, headless: bool) {
+fn add_host_plugins(app: &mut App, headless: bool) {
     let assets = AssetPlugin {
         file_path: ASSETS.to_owned(),
         // A `.meta` file is a request per asset and a 404 per request over
@@ -173,7 +163,7 @@ fn add_host_plugins(app: &mut App, profile: Profile, headless: bool) {
         ))
         .add_plugins(
             DefaultPlugins
-                .set(render_plugin(profile, true))
+                .set(render_plugin(true))
                 .set(assets)
                 .set(WindowPlugin {
                     primary_window: None,
@@ -210,27 +200,16 @@ fn add_host_plugins(app: &mut App, profile: Profile, headless: bool) {
         }),
         ..default()
     };
-    #[cfg(not(target_arch = "wasm32"))]
     app.add_plugins(
         DefaultPlugins
-            .set(render_plugin(profile, false))
+            .set(render_plugin(false))
             .set(assets)
             .set(window),
     );
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = profile;
-        app.add_plugins(DefaultPlugins.set(assets).set(window));
-    }
 }
 
 fn main() {
     let options = options();
-    let profile = if cfg!(target_arch = "wasm32") || options.profile_webgl2 {
-        Profile::WebGl2
-    } else {
-        Profile::Desktop
-    };
     let headless = options.headless();
     let mut app = App::new();
     if options.handheld {
@@ -238,19 +217,8 @@ fn main() {
         // the first frame; changing it later recompiles every surface pipeline.
         app.insert_resource(SurfaceQuality::HANDHELD);
     }
-    add_host_plugins(&mut app, profile, headless);
-    app.add_plugins((
-        AshlarPlugin {
-            // A browser cuts between levels; so does its profile natively.
-            bands: if profile == Profile::WebGl2 {
-                Bands::Abrupt
-            } else {
-                Bands::Auto
-            },
-            ..default()
-        },
-        SlicePlugin { profile, headless },
-    ));
+    add_host_plugins(&mut app, headless);
+    app.add_plugins((AshlarPlugin::default(), SlicePlugin { headless }));
     if let Some(name) = &options.look {
         let mut looks = app.world_mut().resource_mut::<look::Looks>();
         if !looks.select(name) {

@@ -32,7 +32,7 @@ You start on the road facing east.
 - A camera that glides up a stair, dips on a landing and bobs a little at a stride.
 - Doors and gates on hinges and sliders, which `E` opens and shuts.
 - Four houses you can walk into, with leaves on their doors, windows you see through from both sides, and a lamp in every room near you.
-  The lamp is `src/lights.rs`: the nearest 16 rooms light up on a desktop and 8 under WebGL2, and the exposure opens a little when you step inside.
+  The lamp is `src/lights.rs`: up to 28 lights in the rooms nearest you, three of them casting shadows, in the browser as natively, and the exposure opens a little when you step inside.
 - A play layer on top: a crosshair and a label that names what you look at, chests to search, three readable books,
   a locked keep and the key to it, crates and a wall that break, fatigue that jumps spend and rest restores, and a day count.
 - Portal culling on every building, with the HUD saying how many rooms it hides.
@@ -70,7 +70,6 @@ Switch `P` off at the cottage's front door to see what the culler hides.
 
 | Option | Does |
 | --- | --- |
-| `--webgl2-profile` | Draw with the browser's choices on a device held to WebGL2's limits |
 | `--handheld` | `SurfaceQuality::HANDHELD`: no stochastic lattice, no parallax |
 | `--look NAME` | Start in a look, `soft` by default |
 | `--tour DIR` | Take the tour's 44 stills into `DIR` and exit |
@@ -80,7 +79,7 @@ Switch `P` off at the cottage's front door to see what the culler hides.
 | `--screenshot PATH` | Take one still and exit; `--shot NAME` picks one of the tour's |
 | `--at X,Z`, `--yaw DEG`, `--pitch DEG`, `--lift M`, `--hour H`, `--storm 0\|1`, `--doors open\|shut` | Take any still |
 
-`just slice --webgl2-profile` passes the options through.
+`just slice --handheld` passes the options through.
 The stills are 1280 by 800, taken headless on a manual clock of a sixtieth of a second.
 Each waits for what the loading screen waits for, and then for 30 frames, and a still that is not ready after 6,000 frames fails the run.
 The tour is the slice's nine, `spawn`, `green`, `cottage-door`, `cottage-inside`, `bridge`, `keep-gate`, `far-view`, `night` and `storm`,
@@ -102,17 +101,25 @@ just slice-serve
 The first cooks the settlement with its block-compressed copy and runs `trunk build --release` into `target/slice/dist`.
 The second serves it on port 8081.
 You need `trunk` and the `wasm32-unknown-unknown` target.
-The slice has been built this way and has not been opened in a browser; open `http://localhost:8081/` in Chrome or Firefox, walk to the bridge, and read the console.
-The module is 54,185,550 bytes raw and 14,128,732 gzipped, with Bevy's `default` features and the plain `release` profile.
+Open `http://localhost:8081/` in a browser with WebGPU, walk to the bridge, and read the console.
 
-Without a browser, `cargo check --target wasm32-unknown-unknown -p integration-game` and `--webgl2-profile` stand in for it.
-[The integration guide](../../docs/guide/integration.md#in-the-browser) has all four checks.
+The browser draws the frame the desktop draws: `Hdr`, SSAO, the sky's environment light, three shadow cascades, the 28 room lights with their shadows, bloom and the film pass.
+Bevy's `webgpu` feature is the only browser backend the manifest names; its `default` features are written out without the GL backend that `default_platform` brings.
+`just slice-web` on 2026-11-19 wrote a module of 42,920,330 bytes raw and 13,125,565 gzipped, with wasm-opt at `-Oz`.
+
+Before the page fetches the module, `crates/ashlar-bevy/web/webgpu-check.mjs` asks the browser for a WebGPU adapter and holds its limits to the browser floor, 24 sampled and 8 storage textures per shader stage, and its features to `rg11b10ufloat-renderable` and `float32-filterable`.
+When the browser has no WebGPU, no adapter or a smaller one, the page says which in place of the game, and the module never starts.
+WebGPU runs only in a secure context, so serve the page over HTTPS or open it from `localhost` on the machine that serves it; a LAN address over plain HTTP gets the message and no game.
+Chrome on Linux under X11 with an NVIDIA GPU offers no WebGPU adapter until `chrome://flags/#enable-unsafe-webgpu` is on; under Wayland it does.
+
+Without opening a browser, `cargo check --target wasm32-unknown-unknown -p integration-game` checks that the module builds, and `just browser-check` loads it in headless Chrome on this machine's GPU.
+[The integration guide](../../docs/guide/integration.md#in-the-browser) has all the checks.
 
 ## Where things are
 
 | File | What it holds |
 | --- | --- |
-| `src/lib.rs` | `SlicePlugin`, the view for each `Profile`, and the choice of maps |
+| `src/lib.rs` | `SlicePlugin`, the view, and the choice of maps |
 | `src/walk.rs` | The walker and its collision world, with no `App` in it |
 | `src/colliders.rs` | Feeds the walker from the colliders the plugin spawns, moves the player, and fences the world |
 | `src/view.rs` | Camera feel: step smoothing, the landing dip, the bob and the strike's kick |
@@ -149,6 +156,6 @@ The settlement has no loose items to pick up; what you carry comes out of contai
 Shards from a broken crate fall and rest but do not collide with each other.
 The storm has no falling rain.
 Room lights without a shadow leak a little: two rooms seen at once, both lit and neither shadowed, light each other, and an unshadowed pendant upstairs lights the walls below it through the ceiling.
-Under WebGL2 no light casts a shadow, so that is every room seen from the street.
+Only three shadow units go round, so from the street that is every room seen past the nearest few.
 The grain and the flicker depend on how many frames a still waited, so two runs of one still can differ.
 The walker wades the river and treats a cliff as a solid hull.

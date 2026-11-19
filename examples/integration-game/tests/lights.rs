@@ -14,7 +14,7 @@ use std::f64::consts::FRAC_PI_2;
 
 use bevy::{camera::Exposure, prelude::*, time::TimeUpdateStrategy, transform::TransformPlugin};
 use integration_game::{
-    Profile, SliceCamera,
+    SliceCamera,
     fixtures::{Fixture, WINDOW_INSET, fixtures},
     lights::{
         self, FixtureKind, LampLook, Lamps, PENDANT_NEAR_Z, RoomFurniture, RoomLight, RoomLights,
@@ -89,15 +89,14 @@ fn door_x(id: &str, x: f64, [z0, z1]: [f64; 2]) -> Portal {
     }
 }
 
-/// An app with the room lights for `profile`, a clock at 60 Hz, the day
-/// stopped at `hour`, and a camera at `eye` looking at `towards`.
-fn lighting(profile: Profile, hour: f32, eye: Vec3, towards: Vec3) -> (App, Entity) {
+/// An app with the room lights, a clock at 60 Hz, the day stopped at `hour`,
+/// and a camera at `eye` looking at `towards`.
+fn lighting(hour: f32, eye: Vec3, towards: Vec3) -> (App, Entity) {
     let mut app = App::new();
     app.add_plugins((MinimalPlugins, TransformPlugin))
         .insert_resource(TimeUpdateStrategy::ManualDuration(
             std::time::Duration::from_secs_f64(1.0 / 60.0),
         ))
-        .insert_resource(profile)
         .insert_resource(DayCycle {
             hour,
             running: false,
@@ -197,107 +196,100 @@ fn furnished_room(app: &mut App, id: &str, at: Vec3) -> Entity {
     house(app, at, spaces, furniture)
 }
 
+/// The budget is the same natively and in a browser: 28 lights, 12 lamps, 3
+/// fires, 3 candles and 10 windows, to 40 m, and three shadow units.
+#[test]
+fn the_room_lights_are_the_desktop_budget() {
+    let budget = RoomLights::default();
+    assert_eq!(budget.max, 28);
+    assert_eq!(
+        [budget.lamps, budget.fires, budget.candles, budget.windows],
+        [12, 3, 3, 10]
+    );
+    assert!((budget.reach - 40.0).abs() < 1e-6, "{}", budget.reach);
+    assert_eq!(budget.shadows, 3);
+    // And the plugin draws with it.
+    let (app, _) = lighting(12.0, Vec3::ZERO, Vec3::Z);
+    let installed = app.world().resource::<RoomLights>();
+    assert_eq!(
+        [
+            installed.max,
+            installed.lamps,
+            installed.fires,
+            installed.candles,
+            installed.windows
+        ],
+        [28, 12, 3, 3, 10]
+    );
+    assert_eq!(installed.shadows, 3);
+}
+
 #[test]
 fn room_lights_keep_to_their_budget() {
-    for profile in [Profile::Desktop, Profile::WebGl2] {
-        let budget = RoomLights::for_profile(profile);
-        for hour in [12.0, 23.0] {
-            let (mut app, _) = lighting(
-                profile,
-                hour,
-                Vec3::new(1.2, 1.6, 1.5),
-                Vec3::new(30.0, 1.6, 1.5),
-            );
-            // Thirty rooms in a row every 2.5 m, the camera in the first.
-            for index in 0..30 {
-                let x = index as f32 * 2.5;
-                furnished_room(&mut app, &format!("room-{index}"), Vec3::new(x, 0.0, 0.0));
-            }
-            run(&mut app, 3);
-            let lights = lit(&mut app);
-            assert_eq!(lights.len(), 30 * 5, "{profile:?}: five fixtures a room");
-            let drawn = lights.iter().filter(|l| l.drawn).count();
-            assert!(drawn <= budget.max, "{profile:?} {hour}: {drawn} drawn");
-            if profile == Profile::WebGl2 {
-                assert!(drawn <= 8, "WebGL2 drew {drawn}");
-            }
-            assert!(drawn > 0, "{profile:?} {hour}: nothing drawn");
-            for (kinds, cap) in [
-                (&[FixtureKind::Pendant, FixtureKind::Lamp][..], budget.lamps),
-                (&[FixtureKind::Hearth, FixtureKind::Range][..], budget.fires),
-                (&[FixtureKind::Candle][..], budget.candles),
-                (&[FixtureKind::Window][..], budget.windows),
-            ] {
-                let mut of_kind: Vec<&Lit> =
-                    lights.iter().filter(|l| kinds.contains(&l.kind)).collect();
-                of_kind.sort_by(|a, b| a.at.x.total_cmp(&b.at.x));
-                let on: Vec<bool> = of_kind.iter().map(|l| l.drawn).collect();
-                let count = on.iter().filter(|&&on| on).count();
-                assert!(
-                    count <= cap,
-                    "{profile:?} {hour} {kinds:?}: {count} over {cap}"
-                );
-                // The nearest are the ones drawn: no drawn light stands past
-                // one of its kind left dark, but for fires, which come two to a
-                // room.
-                let last_on = on.iter().rposition(|&on| on);
-                let first_off = on.iter().position(|&on| !on);
-                if let (Some(last_on), Some(first_off)) = (last_on, first_off) {
-                    let slack = usize::from(kinds.len() == 2);
-                    assert!(
-                        last_on <= first_off + slack,
-                        "{profile:?} {hour} {kinds:?}: {on:?}"
-                    );
-                }
-            }
-            // Candles burn only at night, and windows give no light then.
-            let count =
-                |kind: FixtureKind| lights.iter().filter(|l| l.kind == kind && l.drawn).count();
-            if hour < 20.0 {
-                assert_eq!(count(FixtureKind::Candle), 0, "candles by day");
-            } else {
-                assert_eq!(count(FixtureKind::Window), 0, "windows at night");
-            }
-            if profile == Profile::Desktop {
-                // The caps add up to more than the desktop draws neither by
-                // day nor at night, so each kind fills its own.
-                let lit_kind = if hour < 20.0 {
-                    (FixtureKind::Window, budget.windows)
-                } else {
-                    (FixtureKind::Candle, budget.candles)
-                };
-                assert_eq!(count(lit_kind.0), lit_kind.1, "{hour}");
-                assert_eq!(count(FixtureKind::Pendant), budget.lamps);
-            } else {
-                // Under WebGL2 the eight in all bind first by day; at night,
-                // with the windows dark, the other caps do.
-                let most = if hour < 20.0 {
-                    budget.max
-                } else {
-                    budget.lamps + budget.fires + budget.candles
-                };
-                assert_eq!(drawn, most.min(budget.max), "{hour}");
-                assert!(count(FixtureKind::Pendant) >= 3, "{hour}");
-            }
-            let shadows = lights.iter().filter(|l| l.shadows).count();
-            assert!(
-                shadows as u32 <= budget.shadows,
-                "{profile:?}: {shadows} shadows"
-            );
-            if profile == Profile::WebGl2 {
-                assert_eq!(shadows, 0, "a room light casts shadows under WebGL2");
-            } else {
-                assert!(
-                    lights
-                        .iter()
-                        .any(|l| l.shadows && l.room == "room-0" && l.kind == FixtureKind::Pendant),
-                    "the camera's own pendant casts"
-                );
+    let budget = RoomLights::default();
+    for hour in [12.0, 23.0] {
+        let (mut app, _) = lighting(hour, Vec3::new(1.2, 1.6, 1.5), Vec3::new(30.0, 1.6, 1.5));
+        // Thirty rooms in a row every 2.5 m, the camera in the first.
+        for index in 0..30 {
+            let x = index as f32 * 2.5;
+            furnished_room(&mut app, &format!("room-{index}"), Vec3::new(x, 0.0, 0.0));
+        }
+        run(&mut app, 3);
+        let lights = lit(&mut app);
+        assert_eq!(lights.len(), 30 * 5, "five fixtures a room");
+        let drawn = lights.iter().filter(|l| l.drawn).count();
+        assert!(drawn <= 28, "{hour}: {drawn} drawn");
+        assert!(drawn <= budget.max, "{hour}: {drawn} drawn");
+        assert!(drawn > 0, "{hour}: nothing drawn");
+        for (kinds, cap) in [
+            (&[FixtureKind::Pendant, FixtureKind::Lamp][..], budget.lamps),
+            (&[FixtureKind::Hearth, FixtureKind::Range][..], budget.fires),
+            (&[FixtureKind::Candle][..], budget.candles),
+            (&[FixtureKind::Window][..], budget.windows),
+        ] {
+            let mut of_kind: Vec<&Lit> =
+                lights.iter().filter(|l| kinds.contains(&l.kind)).collect();
+            of_kind.sort_by(|a, b| a.at.x.total_cmp(&b.at.x));
+            let on: Vec<bool> = of_kind.iter().map(|l| l.drawn).collect();
+            let count = on.iter().filter(|&&on| on).count();
+            assert!(count <= cap, "{hour} {kinds:?}: {count} over {cap}");
+            // The nearest are the ones drawn: no drawn light stands past
+            // one of its kind left dark, but for fires, which come two to a
+            // room.
+            let last_on = on.iter().rposition(|&on| on);
+            let first_off = on.iter().position(|&on| !on);
+            if let (Some(last_on), Some(first_off)) = (last_on, first_off) {
+                let slack = usize::from(kinds.len() == 2);
+                assert!(last_on <= first_off + slack, "{hour} {kinds:?}: {on:?}");
             }
         }
+        // Candles burn only at night, and windows give no light then.
+        let count = |kind: FixtureKind| lights.iter().filter(|l| l.kind == kind && l.drawn).count();
+        if hour < 20.0 {
+            assert_eq!(count(FixtureKind::Candle), 0, "candles by day");
+        } else {
+            assert_eq!(count(FixtureKind::Window), 0, "windows at night");
+        }
+        // The caps add up to more than is drawn neither by day nor at
+        // night, so each kind fills its own.
+        let lit_kind = if hour < 20.0 {
+            (FixtureKind::Window, budget.windows)
+        } else {
+            (FixtureKind::Candle, budget.candles)
+        };
+        assert_eq!(count(lit_kind.0), lit_kind.1, "{hour}");
+        assert_eq!(count(FixtureKind::Pendant), budget.lamps);
+        let shadows = lights.iter().filter(|l| l.shadows).count();
+        assert!(shadows as u32 <= budget.shadows, "{shadows} shadows");
+        assert!(
+            lights
+                .iter()
+                .any(|l| l.shadows && l.room == "room-0" && l.kind == FixtureKind::Pendant),
+            "the camera's own pendant casts"
+        );
     }
     // None past the reach: ten rooms 45 m off.
-    let (mut app, _) = lighting(Profile::Desktop, 12.0, Vec3::ZERO, Vec3::Z);
+    let (mut app, _) = lighting(12.0, Vec3::ZERO, Vec3::Z);
     for index in 0..10 {
         let z = 45.0 + index as f32 * 3.5;
         furnished_room(&mut app, &format!("far-{index}"), Vec3::new(0.0, 0.0, z));
@@ -313,7 +305,7 @@ fn the_exposure_shifts_indoors_and_back() {
     let inside = Vec3::new(1.2, 1.6, 1.5);
     for look in [LampLook::SOFT, LampLook::HEAVY, LampLook::PLAIN] {
         for (hour, open) in [(12.0, look.open_ev[0]), (0.0, look.open_ev[1])] {
-            let (mut app, camera) = lighting(Profile::Desktop, hour, outside, Vec3::X);
+            let (mut app, camera) = lighting(hour, outside, Vec3::X);
             app.insert_resource(Lamps(look));
             furnished_room(&mut app, "hall", Vec3::ZERO);
             let ev = |app: &App| app.world().get::<Exposure>(camera).map(|e| e.ev100);
@@ -354,7 +346,6 @@ fn a_pendant_light_is_at_its_bulb_and_its_shade_casts_nothing() {
     let bulb = [1.3, 2.05, 1.4];
     for look in [LampLook::SOFT, LampLook::PLAIN, LampLook::HEAVY] {
         let (mut app, _) = lighting(
-            Profile::Desktop,
             22.5,
             root + Vec3::new(1.5, 1.6, 1.0),
             root + Vec3::new(1.5, 1.6, 3.0),
@@ -428,7 +419,7 @@ fn the_stair_light_is_under_the_stair_pendant() {
     assert!(lights[0].at.distance(hub) > 1.0, "at the hub");
 
     // And in the app, the light stands there too.
-    let (mut app, _) = lighting(Profile::Desktop, 22.5, Vec3::new(1.2, 1.6, 1.0), Vec3::Z);
+    let (mut app, _) = lighting(22.5, Vec3::new(1.2, 1.6, 1.0), Vec3::Z);
     house(
         &mut app,
         Vec3::ZERO,
@@ -492,36 +483,24 @@ fn pendants(spaces: &AshlarSpaces) -> Vec<CookedInstance> {
 
 #[test]
 fn inside_a_house_its_hidden_rooms_are_dark() {
-    for profile in [Profile::Desktop, Profile::WebGl2] {
-        for shut in [false, true] {
-            let (mut app, _) = lighting(
-                profile,
-                22.5,
-                Vec3::new(1.5, 1.6, 2.0),
-                Vec3::new(12.0, 1.6, 2.0),
-            );
-            let spaces = three_room_suite();
-            let furniture = pendants(&spaces);
-            let root = house(&mut app, Vec3::ZERO, spaces, furniture);
-            app.world_mut()
-                .entity_mut(root)
-                .insert(AshlarShutPortals(vec![false, false, shut, false]));
-            run(&mut app, 3);
-            let lights = lit(&mut app);
-            let on = |room: &str| lights.iter().any(|l| l.room == room && l.drawn);
-            assert!(on("r0"), "the camera's own room");
-            assert!(on("r1"), "{profile:?}: the room through the open door");
-            assert_eq!(on("r2"), !shut, "{profile:?}: past d12, shut {shut}");
-            assert!(!on("r_side"), "{profile:?}: the side room is out of view");
-        }
+    for shut in [false, true] {
+        let (mut app, _) = lighting(22.5, Vec3::new(1.5, 1.6, 2.0), Vec3::new(12.0, 1.6, 2.0));
+        let spaces = three_room_suite();
+        let furniture = pendants(&spaces);
+        let root = house(&mut app, Vec3::ZERO, spaces, furniture);
+        app.world_mut()
+            .entity_mut(root)
+            .insert(AshlarShutPortals(vec![false, false, shut, false]));
+        run(&mut app, 3);
+        let lights = lit(&mut app);
+        let on = |room: &str| lights.iter().any(|l| l.room == room && l.drawn);
+        assert!(on("r0"), "the camera's own room");
+        assert!(on("r1"), "the room through the open door");
+        assert_eq!(on("r2"), !shut, "past d12, shut {shut}");
+        assert!(!on("r_side"), "the side room is out of view");
     }
     // Turned round to look out of the front door, only its own room is lit.
-    let (mut app, _) = lighting(
-        Profile::Desktop,
-        22.5,
-        Vec3::new(1.5, 1.6, 2.0),
-        Vec3::new(-10.0, 1.6, 2.0),
-    );
+    let (mut app, _) = lighting(22.5, Vec3::new(1.5, 1.6, 2.0), Vec3::new(-10.0, 1.6, 2.0));
     let spaces = three_room_suite();
     let furniture = pendants(&spaces);
     house(&mut app, Vec3::ZERO, spaces, furniture);
@@ -573,58 +552,52 @@ fn no_unshadowed_light_reaches_the_camera_s_room_through_a_wall() {
             [x + 0.3, 0.5, 2.5],
         ));
     }
-    for profile in [Profile::Desktop, Profile::WebGl2] {
-        for (look, hour) in [
-            (LampLook::SOFT, 22.5),
-            (LampLook::SOFT, 12.0),
-            (LampLook::PLAIN, 22.5),
-            (LampLook::HEAVY, 22.5),
-        ] {
-            for camera in [0.5_f32, 1.5, 2.5] {
-                let here = Vec3::new(5.0, 1.0, -3.0);
-                let (mut app, _) = lighting(
-                    profile,
-                    hour,
-                    here + Vec3::new(camera, 1.6, 1.5),
-                    here + Vec3::new(30.0, 1.6, 1.5),
-                );
-                app.insert_resource(Lamps(look));
-                let root = house(&mut app, here, spaces.clone(), furniture.clone());
-                run(&mut app, 3);
-                let lights = lit(&mut app);
-                let drawn: Vec<&Lit> = lights.iter().filter(|l| l.drawn).collect();
-                assert!(drawn.len() >= 3, "{profile:?} {hour}: {drawn:?}");
-                if profile == Profile::Desktop {
-                    assert!(
-                        drawn.iter().any(|l| l.room == "r0" && l.shadows),
-                        "the camera's pendant casts"
-                    );
+    for (look, hour) in [
+        (LampLook::SOFT, 22.5),
+        (LampLook::SOFT, 12.0),
+        (LampLook::PLAIN, 22.5),
+        (LampLook::HEAVY, 22.5),
+    ] {
+        for camera in [0.5_f32, 1.5, 2.5] {
+            let here = Vec3::new(5.0, 1.0, -3.0);
+            let (mut app, _) = lighting(
+                hour,
+                here + Vec3::new(camera, 1.6, 1.5),
+                here + Vec3::new(30.0, 1.6, 1.5),
+            );
+            app.insert_resource(Lamps(look));
+            let root = house(&mut app, here, spaces.clone(), furniture.clone());
+            run(&mut app, 3);
+            let lights = lit(&mut app);
+            let drawn: Vec<&Lit> = lights.iter().filter(|l| l.drawn).collect();
+            assert!(drawn.len() >= 3, "{hour}: {drawn:?}");
+            assert!(
+                drawn.iter().any(|l| l.room == "r0" && l.shadows),
+                "the camera's pendant casts"
+            );
+            // Something past r0 is still lit, cut short or shadowed.
+            assert!(
+                drawn.iter().any(|l| l.room != "r0"),
+                "{hour}: only the camera's room is lit"
+            );
+            for light in drawn {
+                assert_eq!(light.root, root);
+                if light.shadows || light.room == "r0" {
+                    continue;
                 }
-                // Something past r0 is still lit, cut short or shadowed.
+                // The way to the camera's room, r0: 0..3 x 0..2.7 x 0..3.
+                let p = light.at - here;
+                let gap = (Vec3::ZERO - p)
+                    .max(p - Vec3::new(3.0, 2.7, 3.0))
+                    .max(Vec3::ZERO)
+                    .length();
                 assert!(
-                    drawn.iter().any(|l| l.room != "r0"),
-                    "{profile:?} {hour}: only the camera's room is lit"
+                    light.range < gap,
+                    "{hour}: {:?} in {} reaches {} of the {gap} m to the camera's room",
+                    light.kind,
+                    light.room,
+                    light.range
                 );
-                for light in drawn {
-                    assert_eq!(light.root, root);
-                    if light.shadows || light.room == "r0" {
-                        continue;
-                    }
-                    // The way to the camera's room, r0: 0..3 x 0..2.7 x 0..3.
-                    let p = light.at - here;
-                    let gap = (Vec3::ZERO - p)
-                        .max(p - Vec3::new(3.0, 2.7, 3.0))
-                        .max(Vec3::ZERO)
-                        .length();
-                    assert!(
-                        light.range < gap,
-                        "{profile:?} {hour}: {:?} in {} reaches {} of the {gap} m to the \
-                         camera's room",
-                        light.kind,
-                        light.room,
-                        light.range
-                    );
-                }
             }
         }
     }
@@ -633,8 +606,8 @@ fn no_unshadowed_light_reaches_the_camera_s_room_through_a_wall() {
 /// Every room of [`three_room_suite`] lit by a pendant, a camera outside its
 /// front door at `x = -6` looking along `+X` into `r0`, `r1` and `r2`, and
 /// the lights after three frames.
-fn from_the_street(profile: Profile, look: &LampLook, towards: Vec3) -> Vec<Lit> {
-    let (mut app, _) = lighting(profile, 22.5, Vec3::new(-6.0, 1.6, 2.0), towards);
+fn from_the_street(look: &LampLook, towards: Vec3) -> Vec<Lit> {
+    let (mut app, _) = lighting(22.5, Vec3::new(-6.0, 1.6, 2.0), towards);
     app.insert_resource(Lamps(*look));
     let spaces = three_room_suite();
     let furniture = pendants(&spaces);
@@ -645,24 +618,22 @@ fn from_the_street(profile: Profile, look: &LampLook, towards: Vec3) -> Vec<Lit>
 
 #[test]
 fn from_outside_a_room_the_camera_cannot_see_is_dark() {
-    for profile in [Profile::Desktop, Profile::WebGl2] {
-        let lights = from_the_street(profile, &LampLook::SOFT, Vec3::new(12.0, 1.6, 2.0));
-        let on = |room: &str| lights.iter().any(|l| l.room == room && l.drawn);
-        assert!(on("r0") && on("r1") && on("r2"), "{profile:?}: {lights:?}");
-        // r_side lies behind r1's side wall: lit, its pendant would light
-        // r1's floor through it.
-        assert!(!on("r_side"), "{profile:?}: the side room is out of view");
-        // Turned away from the house, nothing in it is lit.
-        let lights = from_the_street(profile, &LampLook::SOFT, Vec3::new(-20.0, 1.6, 2.0));
-        assert!(!lights.iter().any(|l| l.drawn), "{profile:?}: {lights:?}");
-    }
+    let lights = from_the_street(&LampLook::SOFT, Vec3::new(12.0, 1.6, 2.0));
+    let on = |room: &str| lights.iter().any(|l| l.room == room && l.drawn);
+    assert!(on("r0") && on("r1") && on("r2"), "{lights:?}");
+    // r_side lies behind r1's side wall: lit, its pendant would light
+    // r1's floor through it.
+    assert!(!on("r_side"), "the side room is out of view");
+    // Turned away from the house, nothing in it is lit.
+    let lights = from_the_street(&LampLook::SOFT, Vec3::new(-20.0, 1.6, 2.0));
+    assert!(!lights.iter().any(|l| l.drawn), "{lights:?}");
 }
 
 #[test]
-fn from_outside_on_a_desktop_the_nearest_rooms_seen_cast_shadows() {
+fn from_outside_the_nearest_rooms_seen_cast_shadows() {
     let towards = Vec3::new(12.0, 1.6, 2.0);
     // Soft's spots cost a unit each: the three rooms seen all cast.
-    let lights = from_the_street(Profile::Desktop, &LampLook::SOFT, towards);
+    let lights = from_the_street(&LampLook::SOFT, towards);
     for room in ["r0", "r1", "r2"] {
         assert!(
             lights
@@ -672,16 +643,13 @@ fn from_outside_on_a_desktop_the_nearest_rooms_seen_cast_shadows() {
         );
     }
     // Plain's point light costs all three: the nearest room's casts.
-    let lights = from_the_street(Profile::Desktop, &LampLook::PLAIN, towards);
+    let lights = from_the_street(&LampLook::PLAIN, towards);
     let shadowed: Vec<&str> = lights
         .iter()
         .filter(|l| l.shadows)
         .map(|l| l.room.as_str())
         .collect();
     assert_eq!(shadowed, ["r0"]);
-    // WebGL2 has no shadows to give.
-    let lights = from_the_street(Profile::WebGl2, &LampLook::SOFT, towards);
-    assert!(!lights.iter().any(|l| l.shadows), "{lights:?}");
 }
 
 #[test]
@@ -807,12 +775,7 @@ fn lamps_are_warmer_than_daylight() {
 
 #[test]
 fn inside_a_house_its_other_storeys_lamps_stay_off_but_the_stairs() {
-    let (mut app, _) = lighting(
-        Profile::Desktop,
-        12.0,
-        Vec3::new(1.5, 1.6, 1.5),
-        Vec3::new(1.5, 1.6, 10.0),
-    );
+    let (mut app, _) = lighting(12.0, Vec3::new(1.5, 1.6, 1.5), Vec3::new(1.5, 1.6, 10.0));
     let place = |y: f64, x: f64| Pose::at([x, y, 0.0]);
     let rooms = vec![
         Room::new("s0-hall", [3.0, 2.6, 3.0]).placed(place(0.0, 0.0)),
@@ -845,7 +808,7 @@ fn inside_a_house_its_other_storeys_lamps_stay_off_but_the_stairs() {
 
 #[test]
 fn a_look_that_changes_a_spot_to_a_point_swaps_the_light() {
-    let (mut app, _) = lighting(Profile::Desktop, 22.5, Vec3::new(1.2, 1.6, 1.5), Vec3::Z);
+    let (mut app, _) = lighting(22.5, Vec3::new(1.2, 1.6, 1.5), Vec3::Z);
     furnished_room(&mut app, "hall", Vec3::ZERO);
     run(&mut app, 3);
     let spot = |app: &mut App| {

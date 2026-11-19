@@ -126,8 +126,8 @@ pub const MIN_FRAME_PX: u32 = 16;
 pub const MAX_FRAME_PX: u32 = 2048;
 
 /// The largest atlas, in texels across: what every desktop GPU accepts as a
-/// 2D texture. WebGL2 guarantees less, and a grid meant for a browser keeps
-/// `frames * frame_px` at 4096 or under.
+/// 2D texture. WebGPU guarantees 8192, so a grid meant for a browser keeps
+/// `frames * frame_px` at 8192 or under.
 pub const MAX_ATLAS: u32 = 16384;
 
 /// An RGBA8 picture a piece samples, row-major from the top.

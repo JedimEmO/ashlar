@@ -65,24 +65,10 @@ pub mod sky;
 pub mod view;
 pub mod walk;
 
-/// What the renderer may ask for: everything on a desktop, WebGL2's subset in
-/// a browser or under `--webgl2-profile`.
-#[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Profile {
-    /// SSAO, an environment map, HDR with bloom, and a key light with three
-    /// shadow cascades.
-    Desktop,
-    /// What WebGL2 can draw: no SSAO, no environment map, no prepass, no HDR
-    /// and one directional light with one cascade.
-    WebGl2,
-}
-
 /// The options `main.rs` reads from the command line (natively) and nothing
 /// else.
 #[derive(Clone, Debug, Default)]
 pub struct Options {
-    /// Draw with the browser's choices, on a device held to WebGL2's limits.
-    pub profile_webgl2: bool,
     /// `SurfaceQuality::HANDHELD`: no stochastic lattice and no parallax.
     pub handheld: bool,
     /// Capture one still here and exit.
@@ -194,26 +180,23 @@ pub struct SliceCamera;
 /// walker and its view, the sky, the doors and the debug HUD. `main.rs` adds
 /// the host plugins, this, and the play layer on top.
 pub struct SlicePlugin {
-    /// What the renderer may ask for.
-    pub profile: Profile,
     /// No window: no HUD or loading screen is drawn.
     pub headless: bool,
 }
 
 impl Plugin for SlicePlugin {
     fn build(&self, app: &mut App) {
-        app.insert_resource(self.profile)
-            .add_plugins((
-                sky::plugin,
-                look::plugin,
-                colliders::plugin,
-                view::plugin,
-                doors::plugin,
-                hud::plugin(self.headless),
-                lights::plugin,
-            ))
-            .add_systems(Startup, start)
-            .add_systems(Update, (spawn_world, report_failures));
+        app.add_plugins((
+            sky::plugin,
+            look::plugin,
+            colliders::plugin,
+            view::plugin,
+            doors::plugin,
+            hud::plugin(self.headless),
+            lights::plugin,
+        ))
+        .add_systems(Startup, start)
+        .add_systems(Update, (spawn_world, report_failures));
     }
 }
 
@@ -283,7 +266,6 @@ fn start(
     mut meshes: ResMut<Assets<Mesh>>,
     mut sky: ResMut<Assets<AshlarSkyMaterial>>,
     atmosphere: Res<AshlarAtmosphere>,
-    profile: Res<Profile>,
     support: Option<Res<CompressedImageFormatSupport>>,
     target: Option<Res<capture::RenderTo>>,
     looks: Res<look::Looks>,
@@ -294,7 +276,6 @@ fn start(
         &mut meshes,
         &mut sky,
         &atmosphere,
-        *profile,
         looks.look(),
     );
     if let Some(target) = target {
@@ -318,23 +299,25 @@ fn start(
     });
 }
 
-/// The camera, the sun and the sky for `profile` in the `soft` look; public
-/// so a test can check what WebGL2 is asked for. Answers the camera.
+/// The camera, the sun and the sky in the `soft` look; public so a test can
+/// check what the renderer is asked for. Answers the camera.
 pub fn spawn_view(
     commands: &mut Commands,
     images: &mut Assets<Image>,
     meshes: &mut Assets<Mesh>,
     sky: &mut Assets<AshlarSkyMaterial>,
     atmosphere: &AshlarAtmosphere,
-    profile: Profile,
 ) -> Entity {
-    let soft = look::Look::soft(profile);
-    spawn_view_in(commands, images, meshes, sky, atmosphere, profile, &soft)
+    let soft = look::Look::soft();
+    spawn_view_in(commands, images, meshes, sky, atmosphere, &soft)
 }
 
-/// The camera, the sun and the sky for `profile`, dressed in `look` so the
-/// first frame draws in it, spawned by [`SlicePlugin`]'s startup. Answers the
-/// camera.
+/// The camera, the sun and the sky, dressed in `look` so the first frame
+/// draws in it, spawned by [`SlicePlugin`]'s startup. Answers the camera.
+///
+/// The frame is the same natively and in a browser: `Hdr`, SSAO with its
+/// depth and normal prepasses, the sky's environment light, and a sun with
+/// three shadow cascades. It fits `ashlar_bevy::browser::BROWSER_LIMITS`.
 ///
 /// There is one directional light, the sun or the moon. The slice used to
 /// add the atmosphere's sky fill, a second directional light with no shadow
@@ -342,43 +325,22 @@ pub fn spawn_view(
 /// about eight times a room's lamp, which is what turned interior plaster
 /// blue. The sky's environment light, which the walls do keep out, carries
 /// its share instead ([`look::Look::ibl_gain`]).
-#[allow(
-    clippy::too_many_arguments,
-    reason = "what the view is spawned into, and how it looks"
-)]
 pub fn spawn_view_in(
     commands: &mut Commands,
     images: &mut Assets<Image>,
     meshes: &mut Assets<Mesh>,
     sky: &mut Assets<AshlarSkyMaterial>,
     atmosphere: &AshlarAtmosphere,
-    profile: Profile,
     look: &look::Look,
 ) -> Entity {
     commands.spawn(sky_dome_bundle(meshes, sky, atmosphere));
-    let desktop = profile == Profile::Desktop;
     let [r, g, b] = look.ambient.1;
     commands.insert_resource(GlobalAmbientLight {
         brightness: look.ambient_at(atmosphere.sun_elevation),
         color: Color::linear_rgb(r, g, b),
         ..default()
     });
-    // The sun, and by night the moon. WebGL2 draws one directional light and
-    // one cascade; the near 50 m is where a shadow is seen.
-    let cascades = if desktop {
-        CascadeShadowConfigBuilder {
-            num_cascades: 3,
-            maximum_distance: 150.0,
-            first_cascade_far_bound: 16.0,
-            ..default()
-        }
-    } else {
-        CascadeShadowConfigBuilder {
-            num_cascades: 1,
-            maximum_distance: 50.0,
-            ..default()
-        }
-    };
+    // The sun, and by night the moon.
     commands.spawn((
         Name::new("sun"),
         AtmosphereKeyLight::default(),
@@ -386,7 +348,13 @@ pub fn spawn_view_in(
             shadow_maps_enabled: true,
             ..default()
         },
-        cascades.build(),
+        CascadeShadowConfigBuilder {
+            num_cascades: 3,
+            maximum_distance: 150.0,
+            first_cascade_far_bound: 16.0,
+            ..default()
+        }
+        .build(),
         Transform::default(),
     ));
     let mut camera = commands.spawn((
@@ -403,17 +371,13 @@ pub fn spawn_view_in(
         look.film,
         Msaa::Off,
         Fxaa::default(),
+        Hdr,
+        ScreenSpaceAmbientOcclusion::default(),
+        sky_environment_light_from(images, atmosphere, None, None),
         AtmosphereCamera::default(),
         atmosphere_distance_fog(atmosphere, None),
         Transform::from_xyz(landmarks::SPAWN[0], 2.0, landmarks::SPAWN[1]),
     ));
-    if desktop {
-        camera.insert((
-            Hdr,
-            ScreenSpaceAmbientOcclusion::default(),
-            sky_environment_light_from(images, atmosphere, None, None),
-        ));
-    }
     let night = atmosphere.is_night();
     if let Some(bloom) = look.bloom[usize::from(night)].as_ref() {
         camera.insert(bloom.clone());

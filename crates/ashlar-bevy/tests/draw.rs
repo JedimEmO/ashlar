@@ -65,7 +65,6 @@ use bevy::render::{
     RenderApp,
     error_handler::{RenderErrorHandler, RenderErrorPolicy},
     render_resource::{CachedPipelineState, PipelineCache, PipelineDescriptor},
-    settings::{WgpuFeatures, WgpuLimits, WgpuSettings, WgpuSettingsPriority},
 };
 use bevy::shader::ShaderCacheError;
 use bevy::{
@@ -452,17 +451,17 @@ struct Rig {
     /// A depth prepass and nothing else, which is the one prepass whose
     /// fragment stage a masked surface runs without a colour target.
     depth: bool,
-    /// A device held to WebGL2's limits, and the web demo's camera on it: an
-    /// environment map, which is two more textures in every fragment stage.
-    /// What a browser would refuse, wgpu refuses here.
-    webgl2: bool,
+    /// A real adapter held to `BROWSER_LIMITS` and the browser's features,
+    /// with the environment map the browser frame binds. What a browser would
+    /// refuse, wgpu refuses here.
+    browser: bool,
     /// An HDR camera: the frame is drawn into a float texture and tonemapped
     /// in a pass of its own, where every other rig tonemaps in the mesh
     /// shader. It is the camera the web demo and the reference gallery use.
     hdr: bool,
-    /// Four samples a pixel, where every other rig draws one. The web demo's
-    /// camera is multisampled, and a stained pane then reads a frame that
-    /// was resolved for it.
+    /// Four samples a pixel, where every other rig draws one. Bevy's default
+    /// camera is multisampled, and a stained pane then reads a frame that was
+    /// resolved for it.
     msaa: bool,
     /// Contact shadows on the camera, with the depth prepass they march.
     /// They put `CONTACT_SHADOWS` into every main pass, and a shader that
@@ -522,10 +521,10 @@ impl Rig {
         }
     }
 
-    /// The plainest camera on a device held to WebGL2's limits.
-    fn webgl2() -> Self {
+    /// The plainest camera on a device held to the browser floor.
+    fn browser() -> Self {
         Self {
-            webgl2: true,
+            browser: true,
             ..Self::default()
         }
     }
@@ -546,11 +545,23 @@ impl Rig {
         }
     }
 
-    /// The web demo's camera: a device held to WebGL2's limits, an HDR
-    /// frame, an environment map and four samples a pixel.
+    /// The web demo's full tier without its occlusion, which this harness
+    /// does not set up: a device held to the browser floor, an HDR frame, an
+    /// environment map and a depth prepass.
     fn web_demo() -> Self {
         Self {
-            webgl2: true,
+            browser: true,
+            hdr: true,
+            depth: true,
+            ..Self::default()
+        }
+    }
+
+    /// Bevy's default camera on a device held to the browser floor: an HDR
+    /// frame, an environment map and four samples a pixel.
+    fn msaa() -> Self {
+        Self {
+            browser: true,
             hdr: true,
             msaa: true,
             ..Self::default()
@@ -623,20 +634,14 @@ impl Studio {
                     // the case looks at the cache, and not two frames
                     // later.
                     synchronous_pipeline_compilation: true,
-                    render_creation: if rig.webgl2 {
-                        // What `WGPU_SETTINGS_PRIO=webgl2` asks Bevy for:
-                        // wgpu's own WebGL2 limits, on whatever adapter this
-                        // machine has, and no optional feature but one. The
-                        // baked height map is 16-bit, which WebGL2 has only as
-                        // an extension (`EXT_texture_norm16`); it is asked for
-                        // here because the limits are what this rig is about.
-                        WgpuSettings {
-                            priority: WgpuSettingsPriority::WebGL2,
-                            limits: WgpuLimits::downlevel_webgl2_defaults(),
-                            features: WgpuFeatures::TEXTURE_FORMAT_16BIT_NORM,
-                            ..default()
-                        }
-                        .into()
+                    render_creation: if rig.browser {
+                        // This machine's adapter as a browser sees it: no
+                        // limit above the floor and no feature a browser
+                        // cannot report. That takes 16-bit normalised
+                        // textures away, so the baked height map arrives
+                        // narrowed to `R16Float`.
+                        ashlar_bevy::browser::held_to_browser(ashlar_bevy::browser::BROWSER_LIMITS)
+                            .into()
                     } else {
                         default()
                     },
@@ -877,7 +882,7 @@ fn ready(world: &World) -> bool {
 /// The load states [`ready`] reads say a texture is in memory, not that the
 /// render world has made a bind group of it. A capture taken in between draws
 /// the slab whose material came through and leaves the clear colour where the
-/// other one stands, which a device held to WebGL2's limits was seen to do
+/// other one stands, which a device held to a browser's limits was seen to do
 /// under load. Visibility is asked of the main world, because an entity no view
 /// sees is never extracted and would hold the wait for ever.
 fn prepared(app: &App) -> bool {
@@ -971,7 +976,7 @@ fn aim(
         // It requires the depth prepass, and brings it.
         camera.insert(bevy::pbr::ContactShadows::default());
     }
-    if rig.webgl2 {
+    if rig.browser {
         // Dim, so the key light still draws the picture: what is under test
         // is that the two cubemaps are bound, not what they add.
         let sky = images.add(ashlar_bevy::environment::sky_environment_cubemap(false));
@@ -1576,41 +1581,26 @@ fn stained_glass_transmission_reaches_the_frame_without_pipeline_errors() {
     }
 }
 
-/// Every lobe on a device held to WebGL2's limits, with the web demo's
-/// environment map on the camera.
+/// Every lobe on a device held to the browser floor, with an environment map
+/// on the camera.
 ///
 /// Bevy's clearcoat and anisotropy bind no texture, the sheen reads the
 /// environment map the view already holds, and a stained pane reads the
 /// frame behind it, which the view holds too. So the fragment stage samples
-/// what it sampled without them, and a device that allows sixteen textures
-/// draws them. `tests/web_limits.rs` holds the count; this is the draw.
-///
-/// In a process of its own, as the wall and terrain case is and for its
-/// reason: what a device allows is settled when the first one is opened.
+/// what it sampled without them, and a device at the floor draws them.
+/// `tests/webgpu_limits.rs` holds the count; this is the draw.
 #[test]
 #[ignore = "needs a GPU: `just draw`"]
-fn the_lobes_draw_on_a_device_held_to_webgl2_limits() {
-    const ALONE: &str = "ASHLAR_DRAW_IN_ITS_OWN_PROCESS";
-    if std::env::var_os(ALONE).is_none() {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--ignored",
-                "--exact",
-                "--nocapture",
-                "the_lobes_draw_on_a_device_held_to_webgl2_limits",
-            ])
-            .env(ALONE, "1")
-            .status()
-            .unwrap();
-        assert!(status.success(), "the case failed in its own process");
-        return;
-    }
-    lobed_slabs("multi-lobe, WebGL2 limits", Rig::webgl2());
-    stained_slabs("stained-glass, WebGL2 limits", Rig::webgl2());
-    // The camera the web demo ships: HDR and multisampled as well, so the
-    // pane reads a float frame that was resolved for it.
+fn the_lobes_draw_on_a_device_held_to_the_browser_floor() {
+    lobed_slabs("multi-lobe, the browser floor", Rig::browser());
+    stained_slabs("stained-glass, the browser floor", Rig::browser());
+    // The web demo's camera: HDR and a depth prepass.
     lobed_slabs("multi-lobe, the web demo's camera", Rig::web_demo());
     stained_slabs("stained-glass, the web demo's camera", Rig::web_demo());
+    // Bevy's default camera, multisampled, so the pane reads a float frame
+    // that was resolved for it.
+    lobed_slabs("multi-lobe, a multisampled camera", Rig::msaa());
+    stained_slabs("stained-glass, a multisampled camera", Rig::msaa());
 }
 
 // --------------------------------------------------------------------------
@@ -3249,57 +3239,64 @@ fn rock_on_a_scarp_is_drawn_from_its_side_projections() {
     let _ = std::fs::remove_file(&library_path);
 }
 
-/// A wall and a terrain, each drawn on a device held to WebGL2's limits.
+/// A wall and a terrain, each drawn on a device held to the browser floor.
 ///
 /// The wall binds all four of its maps and the terrain all four of its
-/// arrays, on a camera with an environment map: the web demo's. A fragment
-/// stage there may sample sixteen textures across every bind group of its
-/// pipeline, and a surface over that is refused when its pipeline layout is
-/// made, which [`Studio::draw`] reports. `tests/web_limits.rs` holds the
-/// count; this holds that the pipelines it counts are built, and draw.
+/// arrays, on a camera with an environment map. A fragment stage may sample
+/// only so many textures across every bind group of its pipeline, and a
+/// surface over that is refused when its pipeline layout is made, which
+/// [`Studio::draw`] reports. `tests/webgpu_limits.rs` holds the count; this
+/// holds that the pipelines it counts are built, and draw.
 ///
-/// It runs in a process of its own, which it starts itself. Bevy asks once a
-/// process whether storage buffers exist and keeps the answer
-/// (`bevy_render::storage_buffers_are_unsupported`), so a WebGL2 device opened
-/// after any other case's is handed layouts with storage buffers in them and
-/// refuses those instead. The first device of a fresh process is asked
-/// honestly.
+/// The device has no 16-bit normalised textures, as a browser's has none, so
+/// the wall's baked height map has to arrive narrowed to `R16Float`.
 #[test]
 #[ignore = "needs a GPU: `just draw`"]
-fn a_wall_and_a_terrain_draw_on_a_device_held_to_webgl2_limits() {
-    const ALONE: &str = "ASHLAR_DRAW_IN_ITS_OWN_PROCESS";
-    if std::env::var_os(ALONE).is_none() {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--ignored",
-                "--exact",
-                "--nocapture",
-                "a_wall_and_a_terrain_draw_on_a_device_held_to_webgl2_limits",
-            ])
-            .env(ALONE, "1")
-            .status()
-            .unwrap();
-        assert!(status.success(), "the case failed in its own process");
-        return;
-    }
+fn a_wall_and_a_terrain_draw_on_a_device_held_to_the_browser_floor() {
+    use bevy::render::{render_asset::RenderAssets, texture::GpuImage};
+
     let mut library = library();
     let brick = library.materials.get_mut("test:brick").unwrap();
     brick.anti_tiling = Some(ashlar::AntiTiling::default());
     brick.parallax_depth = 0.02;
-    let mut studio = Studio::open(Rig::webgl2());
+    let mut studio = Studio::open(Rig::browser());
     studio
         .app
         .add_plugins(ashlar_bevy::anti_tiling::AntiTilingPlugin);
     drawn_slabs(
-        "a wall with four maps, WebGL2 limits",
+        "a wall with four maps, the browser floor",
         &mut studio,
         false,
         library,
     );
+    let heights: Vec<TextureFormat> = {
+        let materials = studio
+            .app
+            .world()
+            .resource::<Assets<ashlar_bevy::anti_tiling::AntiTilingMaterial>>();
+        let images = studio
+            .app
+            .sub_app(RenderApp)
+            .world()
+            .resource::<RenderAssets<GpuImage>>();
+        materials
+            .iter()
+            .filter_map(|(_, material)| material.extension.height.as_ref())
+            .filter_map(|height| images.get(height))
+            .map(|image| image.texture_descriptor.format)
+            .collect()
+    };
+    assert!(!heights.is_empty(), "no height map was bound to the wall");
+    assert!(
+        heights
+            .iter()
+            .all(|format| *format == TextureFormat::R16Float),
+        "a height map reached a device without 16-bit normalised textures as {heights:?}"
+    );
 
     let (prop_path, library_path) =
         write_phase_b_splat_studio_assets(std::path::Path::new(assets()));
-    splat_terrain_case("4-layer splat terrain, WebGL2 limits", Rig::webgl2());
+    splat_terrain_case("4-layer splat terrain, the browser floor", Rig::browser());
     let _ = std::fs::remove_file(&prop_path);
     let _ = std::fs::remove_file(&library_path);
 }

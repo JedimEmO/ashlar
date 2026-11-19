@@ -173,6 +173,7 @@
 
 pub mod anti_tiling;
 pub mod baked;
+pub mod browser;
 #[cfg(feature = "strands")]
 pub mod cards;
 pub mod environment;
@@ -197,6 +198,7 @@ pub mod prelude {
         AshlarShadowCaster, AshlarShadows, AshlarSpaces, AshlarSpawnBeyond, AshlarSpawned,
         BakedBuildingAsset, Bands, MapCopy, MaterialLibraryAsset, level_range,
     };
+    pub use crate::browser::{BROWSER_LIMITS, FLOOR_FEATURES, HANDHELD_FEATURES, HANDHELD_LIMITS};
     pub use crate::environment::{
         AshlarAtmosphere, AshlarSkyDome, AshlarSkyMaterial, AtmosphereCamera, AtmosphereFillLight,
         AtmosphereKeyLight, AtmospherePlugin, DAY_ENVIRONMENT_INTENSITY,

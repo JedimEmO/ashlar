@@ -55,8 +55,9 @@ pub enum LodView {
 /// How much the device the demo runs on can draw.
 ///
 /// A phone runs the same app as a desktop on a slower thread and a smaller
-/// GPU, at two or three device pixels to each CSS pixel, so it draws less:
-/// no multisampling, no shadow map and fewer lamps. The browser picks
+/// GPU, at two or three device pixels to each CSS pixel, so it draws less: no
+/// multisampling, no shadow map, no surface lattice or parallax, and fewer
+/// lamps, and it fits WebGPU's guaranteed limits. The browser picks
 /// [`Quality::Handheld`] where the primary pointer is a finger; `quality` in
 /// the query string, or `--quality` natively, overrides it.
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]

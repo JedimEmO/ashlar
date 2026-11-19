@@ -34,8 +34,9 @@ ashlar-material.workspace = true
 ashlar.workspace = true
 # A lean Bevy: the 3D renderer, bloom, KTX2 with its zstd decoder, windowing
 # and input. No audio, glTF, scenes, animation or picking, all of which would
-# be download size for nothing. `webgl2` because it is what every browser
-# draws; `x11` and `wayland` so the same app opens a window on Linux.
+# be download size for nothing. `webgpu` because the browser build is WebGPU;
+# it compiles nothing natively. `x11` and `wayland` so the same app opens a
+# window on Linux.
 bevy = { workspace = true, features = [
     "std",
     "async_executor",
@@ -56,7 +57,7 @@ bevy = { workspace = true, features = [
     "zstd_rust",
     "png",
     "tonemapping_luts",
-    "webgl2",
+    "webgpu",
     "x11",
     "wayland",
     "mouse",

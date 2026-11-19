@@ -12,8 +12,8 @@
 //! tonemapped; on a camera without `Hdr`, which tonemaps in the mesh shader, it
 //! reads the tonemapped colour. Both effects multiply the colour, so the same
 //! numbers look about the same either way. It binds one texture and one
-//! uniform, which is within what WebGL2 takes, and `tests/web_limits.rs`
-//! writes it as GLSL ES 3.00.
+//! uniform, which is within WebGPU's floor; `tests/webgpu_limits.rs` writes
+//! it as WGSL.
 //!
 //! The grain is a hash of the pixel's cell and the frame number, with no noise
 //! texture, so a capture on a manual clock that takes the same number of frames
@@ -54,8 +54,8 @@ const FRAME_PERIOD: u32 = 1024;
 /// it, before tonemapping on an HDR camera and on the tonemapped colour on one
 /// without. Zero in both does nothing but cost the pass.
 ///
-/// The uniform is 32 bytes, a multiple of the 16 WebGL2 asks a uniform block
-/// to be.
+/// The uniform is 32 bytes, a multiple of 16, as std140 lays a uniform block
+/// out.
 #[derive(Component, ExtractComponent, Clone, Copy, Debug, PartialEq, ShaderType, Default)]
 pub struct AshlarFilm {
     /// Grain amplitude as a share of each pixel's luminance (0.02 is a trace).

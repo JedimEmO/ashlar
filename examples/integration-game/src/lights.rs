@@ -17,17 +17,16 @@
 //! its room's far corner and short of the floor under it. The fixtures of a
 //! room the portals do not let the camera see are off, from inside a house
 //! or from the street; inside one, so are the lamps of its other storeys but
-//! the stair's. On a desktop the pendants of the camera's room and then of
-//! the rooms it sees, nearest first, cast shadows, as many as
-//! [`RoomLights::shadows`] allows, and from outside the nearest seen rooms'
-//! pendants do. And while the camera is in a room, every light of its house
-//! that casts no shadow stops short of that room, under WebGL2 too.
+//! the stair's. The pendants of the camera's room and then of the rooms it
+//! sees, nearest first, cast shadows, as many as [`RoomLights::shadows`]
+//! allows, and from outside the nearest seen rooms' pendants do. And while the camera is in a room, every light of its house
+//! that casts no shadow stops short of that room.
 //!
 //! A range cut to every partition is no way out: a bulb hangs 2.15 m over
 //! its floor and 1.2 to 1.8 m from the next room, so its own floor would lie
 //! past its range. Two rooms seen at once, both lit and neither shadowed,
-//! still light each other a little; under WebGL2, from the street, that is
-//! the leak left.
+//! still light each other a little once the shadows are spent; that is the
+//! leak left.
 //!
 //! A sunlit facade takes 3,200 to 14,000 lux and a room under its lamp a few
 //! hundred, so one exposure for both leaves a room near black. While the
@@ -54,7 +53,7 @@ use ashlar_bevy::{
 use bevy::{camera::Exposure, prelude::*};
 
 use crate::{
-    Profile, SliceCamera,
+    SliceCamera,
     colliders::Player,
     fixtures::{Fixture, fixtures},
     sky::{DayCycle, Weather, sun_elevation},
@@ -256,35 +255,23 @@ pub struct RoomLights {
     pub shadows: u32,
 }
 
-impl RoomLights {
-    /// On a desktop 28 lights to 40 m (12 lamps, 3 fires, 3 candles and 10
-    /// windows) and three spot shadows. Under WebGL2 eight (5, 1, 1 and 3)
-    /// and no shadows: it draws each light into every fragment it reaches
-    /// with no clustering to spare it, and it has no spot shadows.
-    #[must_use]
-    pub fn for_profile(profile: Profile) -> Self {
-        match profile {
-            Profile::Desktop => Self {
-                max: 28,
-                lamps: 12,
-                fires: 3,
-                candles: 3,
-                windows: 10,
-                reach: 40.0,
-                shadows: 3,
-            },
-            Profile::WebGl2 => Self {
-                max: 8,
-                lamps: 5,
-                fires: 1,
-                candles: 1,
-                windows: 3,
-                reach: 40.0,
-                shadows: 0,
-            },
+impl Default for RoomLights {
+    /// 28 lights to 40 m (12 lamps, 3 fires, 3 candles and 10 windows) and
+    /// three spot shadows, natively and in a browser.
+    fn default() -> Self {
+        Self {
+            max: 28,
+            lamps: 12,
+            fires: 3,
+            candles: 3,
+            windows: 10,
+            reach: 40.0,
+            shadows: 3,
         }
     }
+}
 
+impl RoomLights {
     /// The cap on `kind`.
     #[must_use]
     pub fn cap(&self, kind: FixtureKind) -> usize {
@@ -344,15 +331,9 @@ pub struct LightsHung;
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Indoors(pub bool);
 
-/// Registers the room lights for the [`Profile`] in the app, the look's
-/// [`Lamps`], and the indoor exposure.
+/// Registers the room lights, the look's [`Lamps`], and the indoor exposure.
 pub fn plugin(app: &mut App) {
-    let profile = app
-        .world()
-        .get_resource::<Profile>()
-        .copied()
-        .unwrap_or(Profile::Desktop);
-    app.insert_resource(RoomLights::for_profile(profile))
+    app.init_resource::<RoomLights>()
         .init_resource::<Lamps>()
         .init_resource::<Indoors>()
         .add_systems(
@@ -856,8 +837,8 @@ pub fn rank_lights(
     if let Some(here) = within {
         // Every light of the camera's house that casts no shadow, whatever
         // its kind, stops short of the camera's room, so it cannot light it
-        // through a wall. Under WebGL2, which has no shadows to give, that is
-        // every light of the rooms seen through its doors.
+        // through a wall: the lights of the rooms seen through its doors that
+        // the shadow units did not reach.
         if let Ok((placed, ..)) = roots.get(ranked[here].root) {
             let room = &which[here].room;
             let mut dark = Vec::new();

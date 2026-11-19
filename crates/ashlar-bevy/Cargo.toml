@@ -94,11 +94,15 @@ image.workspace = true
 # prepass cannot draw to. Both are discovered inside a `Plugin::finish` or a
 # render-world `specialize`, where there is nobody to return a `Result` to.
 tracing.workspace = true
+# Half floats, for the one format a browser cannot name: a 16-bit normalised
+# height map is narrowed to `R16Float` on a device without it (`browser`). Bevy's
+# image crate already links this version.
+half = "2.4.1"
 
 [dev-dependencies]
-# wgpu's noop backend, the version Bevy uses, so `tests/web_limits.rs` opens a
-# device that validates every layout, shader and pipeline and runs none: the
-# WebGL2 checks then need no GPU.
+# wgpu's noop backend, the version Bevy uses, so `tests/webgpu_limits.rs` opens
+# a device held to the browser floor that validates every layout, shader and
+# pipeline and runs none: the browser checks then need no GPU.
 wgpu = { version = "29.0.4", default-features = false, features = ["noop"] }
 # Named once, in the test that says the two crates above it share its values.
 ashlar-surface.workspace = true
@@ -126,10 +130,10 @@ ashlar-impostor.workspace = true
 ashlar-content.workspace = true
 ashlar-organic.workspace = true
 ashlar-world.workspace = true
-# The WebGL2 test writes every surface shader through naga's GLSL ES
-# backend, the translation a browser's WebGL2 runs. wgpu only turns that
-# backend on for wasm, so a native test asks for it here.
-naga = { workspace = true, features = ["glsl-out"] }
+# The browser-floor test writes each composed stage as the WGSL wgpu's WebGPU
+# backend sends a browser. wgpu only turns that writer on for wasm, so a native
+# test asks for it here.
+naga = { workspace = true, features = ["wgsl-out"] }
 
 # The join `AshlarPlugin` makes, done by hand: a meshed building and a material
 # library of baked files through `drawables`, no tool features, one window. Its

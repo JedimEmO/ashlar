@@ -24,7 +24,8 @@
 //!   which is a phone's: one byte a texel like BC7. A normal map is stored as
 //!   ASTC stores two channels, x in red, green and blue and y in alpha, and a
 //!   reader that samples one has to know that; ASTC has no HDR emissive here,
-//!   because LDR is all a WebGL2 or Vulkan device that samples ASTC promises.
+//!   because LDR is all WebGPU's `texture-compression-astc` and a Vulkan
+//!   device that samples ASTC promise.
 //!   Why 4x4 and not a larger block is in [`astc`](super::astc)'s source.
 //!
 //! The BC encoder is the Intel ISPC one (`ctt-intel-texture-compressor`), at

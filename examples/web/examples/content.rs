@@ -159,10 +159,10 @@ fn narrowed(
 
 /// Drop what the demo never reads from a written materials directory: each
 /// set's height map, which reaches no material slot and whose sixteen-bit
-/// format WebGL2 could not upload anyway, and the graph library, since the app
-/// builds the default library's graphs itself. The file-backed library is
-/// written again without the height paths, so it names no file that is not
-/// there. About two fifths of the bytes.
+/// normalised format the browser's WebGPU does not have, and the graph
+/// library, since the app builds the default library's graphs itself. The
+/// file-backed library is written again without the height paths, so it names
+/// no file that is not there. About two fifths of the bytes.
 fn trim(content: &Content, directory: &str, library: &MaterialLibrary) -> Result<MaterialLibrary> {
     let mut library = library.clone();
     for definition in library.materials.values_mut() {

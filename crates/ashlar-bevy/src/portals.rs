@@ -210,7 +210,7 @@ pub fn project_portal_quad(
         let inv_w = 1.0 / v.w.max(NEAR_W_EPS);
         let ndc = Vec2::new(v.x * inv_w, v.y * inv_w);
         let ndc_z = v.z * inv_w;
-        // Bevy uses reverse-Z (`ndc_z` in `[0, 1]` for perspective, `[-1, 1]` on WebGL2).
+        // Bevy uses reverse-Z (`ndc_z` in `[0, 1]` for perspective).
         if ndc_z >= -1.0 {
             any_in_front_of_far = true;
         }

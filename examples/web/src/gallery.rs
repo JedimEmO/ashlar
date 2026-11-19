@@ -464,8 +464,8 @@ fn bake_rows(
     })
     .map_err(|error| error.to_string())?;
     let mut textures = GraphTextures::from(&set);
-    // Height reaches no material slot, and its sixteen-bit format is one
-    // WebGL2 cannot upload.
+    // Height reaches no material slot, and its sixteen-bit normalised format
+    // is one the browser's WebGPU does not have.
     textures.height = None;
     dressed.surface = Surface::Graph(ashlar::Bake {
         graph: key,

@@ -388,10 +388,10 @@ impl Plugin for GpuBakePlugin {
 /// [`RenderDevice::create_shader_module`] hands a module error to wgpu's
 /// uncaptured-error handler rather than answering a `Result`, and
 /// `create_compute_pipeline` does the same: the failure would be a panic rather
-/// than the fallback every caller is written for. WebGL2's downlevel limits
-/// report exactly this shape — `max_storage_buffers_per_shader_stage` and every
-/// `max_compute_*` at zero (`wgpu-types`' `limits.rs:574`) — which is the case
-/// this exists for.
+/// than the fallback every caller is written for. A device asked for zero
+/// compute limits reports exactly this shape, `max_storage_buffers_per_shader_stage`
+/// and every `max_compute_*` at zero, and so can wgpu's noop device; those are
+/// the cases this exists for.
 ///
 /// The answer is the phrase that completes "this render device ...", so that a
 /// caller's line reads as one sentence.

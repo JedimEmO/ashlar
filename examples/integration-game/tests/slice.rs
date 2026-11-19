@@ -1,6 +1,6 @@
 //! The slice's systems, headless under `MinimalPlugins` and with no cooked
-//! files: what the WebGL2 profile asks the renderer for, the door key, and the
-//! walker fed from the components the plugin spawns.
+//! files: what the view asks the renderer for, the looks, the door key, and
+//! the walker fed from the components the plugin spawns.
 use std::sync::Arc;
 
 use ashlar_bevy::{
@@ -24,7 +24,7 @@ use bevy::{
     transform::TransformPlugin,
 };
 use integration_game::{
-    Options, Profile, SliceCamera,
+    Options, SliceCamera,
     colliders::{self, Collisions, Player},
     doors::{self, DoorInReach},
     look::{self, Look, Looks},
@@ -33,10 +33,9 @@ use integration_game::{
     walk::Shape,
 };
 
-fn view(profile: Profile) -> (App, Entity) {
+fn view() -> (App, Entity) {
     let mut app = App::new();
     app.add_plugins(MinimalPlugins)
-        .insert_resource(profile)
         .init_resource::<Assets<Image>>()
         .init_resource::<Assets<Mesh>>()
         .init_resource::<Assets<AshlarSkyMaterial>>();
@@ -53,7 +52,6 @@ fn view(profile: Profile) -> (App, Entity) {
                     &mut meshes,
                     &mut sky,
                     &AshlarAtmosphere::day(),
-                    profile,
                 )
             },
         )
@@ -61,41 +59,35 @@ fn view(profile: Profile) -> (App, Entity) {
     (app, camera)
 }
 
+/// One frame natively and in a browser: the camera asks for `Hdr`, SSAO and
+/// its two prepasses, the sky's environment light and the day's bloom, and
+/// the sun has three cascades to 150 m.
 #[test]
-fn the_webgl2_profile_asks_for_nothing_webgl2_lacks() {
-    let (mut app, camera) = view(Profile::WebGl2);
-    let camera = app.world().entity(camera);
-    assert!(camera.contains::<SliceCamera>());
-    assert!(!camera.contains::<ScreenSpaceAmbientOcclusion>());
-    assert!(!camera.contains::<bevy::core_pipeline::prepass::DepthPrepass>());
-    assert!(!camera.contains::<bevy::core_pipeline::prepass::NormalPrepass>());
-    assert!(!camera.contains::<GeneratedEnvironmentMapLight>());
-    assert!(!camera.contains::<bevy::camera::Hdr>());
-    assert!(!camera.contains::<Bloom>());
-    assert_eq!(camera.get::<Msaa>(), Some(&Msaa::Off));
-    let lights: Vec<usize> = app
+fn the_view_asks_for_the_desktop_frame() {
+    let (mut app, camera) = view();
+    let entity = app.world().entity(camera);
+    assert!(entity.contains::<SliceCamera>());
+    assert!(entity.contains::<bevy::camera::Hdr>());
+    assert!(entity.contains::<ScreenSpaceAmbientOcclusion>());
+    assert!(entity.contains::<bevy::core_pipeline::prepass::DepthPrepass>());
+    assert!(entity.contains::<bevy::core_pipeline::prepass::NormalPrepass>());
+    assert!(entity.contains::<GeneratedEnvironmentMapLight>());
+    assert_eq!(entity.get::<Msaa>(), Some(&Msaa::Off));
+    assert!(entity.contains::<Bloom>(), "soft blooms by day");
+    assert_eq!(directional_lights(&mut app), 1, "the sun only");
+    let cascades: Vec<Vec<f32>> = app
         .world_mut()
         .query_filtered::<&CascadeShadowConfig, With<DirectionalLight>>()
         .iter(app.world())
-        .map(|cascades| cascades.bounds.len())
+        .map(|cascades| cascades.bounds.clone())
         .collect();
-    let count = app
-        .world_mut()
-        .query::<&DirectionalLight>()
-        .iter(app.world())
-        .count();
-    assert_eq!(count, 1, "WebGL2 draws one directional light");
-    assert_eq!(lights, vec![1], "one cascade");
-
-    // The desktop's camera asks for them, so the test sees the difference.
-    let (app, camera) = view(Profile::Desktop);
-    let entity = app.world().entity(camera);
-    assert!(entity.contains::<ScreenSpaceAmbientOcclusion>());
-    assert!(entity.contains::<GeneratedEnvironmentMapLight>());
-    assert!(entity.contains::<bevy::camera::Hdr>());
+    let [bounds] = cascades.as_slice() else {
+        panic!("one sun with cascades: {cascades:?}");
+    };
+    assert_eq!(bounds.len(), 3, "three cascades: {bounds:?}");
     assert!(
-        entity.contains::<Bloom>(),
-        "soft blooms by day on a desktop"
+        (bounds[2] - 150.0).abs() < 1e-3,
+        "the last ends at 150 m: {bounds:?}"
     );
 }
 
@@ -109,22 +101,20 @@ fn directional_lights(app: &mut App) -> usize {
 
 #[test]
 fn the_fill_light_is_gone() {
-    for profile in [Profile::Desktop, Profile::WebGl2] {
-        let (mut app, _) = view(profile);
-        assert_eq!(directional_lights(&mut app), 1, "{profile:?}: the sun only");
-        let fills = app
-            .world_mut()
-            .query::<&ashlar_bevy::prelude::AtmosphereFillLight>()
-            .iter(app.world())
-            .count();
-        assert_eq!(fills, 0, "{profile:?}");
-    }
+    let (mut app, _) = view();
+    assert_eq!(directional_lights(&mut app), 1, "the sun only");
+    let fills = app
+        .world_mut()
+        .query::<&ashlar_bevy::prelude::AtmosphereFillLight>()
+        .iter(app.world())
+        .count();
+    assert_eq!(fills, 0);
 }
 
-/// The view for `profile` with the sky and the looks running, the day stopped
-/// at `hour` and the storm at `storm`.
-fn looking(profile: Profile, hour: f32, storm: bool) -> (App, Entity) {
-    let (mut app, camera) = view(profile);
+/// The view with the sky and the looks running, the day stopped at `hour` and
+/// the storm at `storm`.
+fn looking(hour: f32, storm: bool) -> (App, Entity) {
+    let (mut app, camera) = view();
     app.insert_resource(TimeUpdateStrategy::ManualDuration(
         std::time::Duration::from_secs_f64(1.0 / 60.0),
     ))
@@ -145,43 +135,33 @@ fn tonemapping(app: &App, camera: Entity) -> Option<Tonemapping> {
 
 #[test]
 fn the_soft_look_is_the_default() {
-    for profile in [Profile::Desktop, Profile::WebGl2] {
-        let (mut app, camera) = looking(profile, 12.0, false);
-        assert_eq!(app.world().resource::<Looks>().look().name, "soft");
-        assert_eq!(
-            tonemapping(&app, camera),
-            Some(Tonemapping::TonyMcMapface),
-            "{profile:?}: the camera is spawned soft"
-        );
-        app.update();
-        assert_eq!(
-            tonemapping(&app, camera),
-            Some(Tonemapping::TonyMcMapface),
-            "{profile:?}: frame 1"
-        );
-        assert_eq!(
-            app.world().get::<AshlarFilm>(camera),
-            Some(&Look::soft(profile).film)
-        );
-    }
+    let (mut app, camera) = looking(12.0, false);
+    assert_eq!(app.world().resource::<Looks>().look().name, "soft");
+    assert_eq!(
+        tonemapping(&app, camera),
+        Some(Tonemapping::TonyMcMapface),
+        "the camera is spawned soft"
+    );
+    app.update();
+    assert_eq!(
+        tonemapping(&app, camera),
+        Some(Tonemapping::TonyMcMapface),
+        "frame 1"
+    );
+    assert_eq!(
+        app.world().get::<AshlarFilm>(camera),
+        Some(&Look::soft().film)
+    );
 }
 
 #[test]
 fn f4_steps_through_the_looks_and_wraps() {
-    let (mut app, camera) = looking(Profile::Desktop, 12.0, false);
+    let (mut app, camera) = looking(12.0, false);
     app.update();
     for (name, tone, film) in [
-        (
-            "heavy",
-            Tonemapping::AgX,
-            Look::heavy(Profile::Desktop).film,
-        ),
+        ("heavy", Tonemapping::AgX, Look::heavy().film),
         ("plain", Tonemapping::AcesFitted, AshlarFilm::OFF),
-        (
-            "soft",
-            Tonemapping::TonyMcMapface,
-            Look::soft(Profile::Desktop).film,
-        ),
+        ("soft", Tonemapping::TonyMcMapface, Look::soft().film),
     ] {
         press(&mut app, KeyCode::F4);
         app.update();
@@ -203,24 +183,22 @@ fn same_grade(a: &ColorGrading, b: &ColorGrading) -> bool {
 
 #[test]
 fn plain_keeps_today_s_tone() {
-    for profile in [Profile::Desktop, Profile::WebGl2] {
-        let plain = Look::plain(profile);
-        assert_eq!(plain.name, "plain");
-        assert_eq!(plain.tonemapping, Tonemapping::AcesFitted);
-        assert!(same_grade(&plain.grade, &ColorGrading::default()));
-        assert_eq!(plain.film, AshlarFilm::OFF);
-        assert!(plain.bloom[0].is_none(), "no bloom by day");
-        assert_eq!(plain.haze, [1.0; 3]);
-        assert_eq!(plain.interior_at(0.0, 0.0).bounce, [0.0; 3]);
-        // And the other two are not plain.
-        for other in [Look::soft(profile), Look::heavy(profile)] {
-            assert_ne!(other.tonemapping, plain.tonemapping);
-            assert!(!same_grade(&other.grade, &plain.grade), "{}", other.name);
-            assert_ne!(other.film, AshlarFilm::OFF, "{}", other.name);
-        }
+    let plain = Look::plain();
+    assert_eq!(plain.name, "plain");
+    assert_eq!(plain.tonemapping, Tonemapping::AcesFitted);
+    assert!(same_grade(&plain.grade, &ColorGrading::default()));
+    assert_eq!(plain.film, AshlarFilm::OFF);
+    assert!(plain.bloom[0].is_none(), "no bloom by day");
+    assert_eq!(plain.haze, [1.0; 3]);
+    assert_eq!(plain.interior_at(0.0, 0.0).bounce, [0.0; 3]);
+    // And the other two are not plain.
+    for other in [Look::soft(), Look::heavy()] {
+        assert_ne!(other.tonemapping, plain.tonemapping);
+        assert!(!same_grade(&other.grade, &plain.grade), "{}", other.name);
+        assert_ne!(other.film, AshlarFilm::OFF, "{}", other.name);
     }
     // The grade on the camera follows: plain clears it.
-    let (mut app, camera) = looking(Profile::Desktop, 12.0, false);
+    let (mut app, camera) = looking(12.0, false);
     app.world_mut().resource_mut::<Looks>().select("plain");
     app.update();
     let grade = app.world().get::<ColorGrading>(camera).expect("a grade");
@@ -229,46 +207,10 @@ fn plain_keeps_today_s_tone() {
 }
 
 #[test]
-fn every_look_on_webgl2_asks_for_nothing_the_profile_lacks() {
+fn every_look_blooms_by_night() {
     for name in ["plain", "soft", "heavy"] {
-        for hour in [12.0, 23.0] {
-            let (mut app, camera) = looking(Profile::WebGl2, hour, false);
-            assert!(app.world_mut().resource_mut::<Looks>().select(name));
-            for _ in 0..3 {
-                app.update();
-            }
-            let entity = app.world().entity(camera);
-            let at = format!("{name} at {hour}");
-            assert!(!entity.contains::<Bloom>(), "{at}");
-            assert!(!entity.contains::<bevy::camera::Hdr>(), "{at}");
-            assert!(!entity.contains::<ScreenSpaceAmbientOcclusion>(), "{at}");
-            assert!(
-                !entity.contains::<bevy::core_pipeline::prepass::DepthPrepass>(),
-                "{at}"
-            );
-            assert!(
-                !entity.contains::<bevy::core_pipeline::prepass::NormalPrepass>(),
-                "{at}"
-            );
-            assert_eq!(
-                tonemapping(&app, camera),
-                Some(
-                    Looks::for_profile(Profile::WebGl2)
-                        .all
-                        .iter()
-                        .find(|l| l.name == name)
-                        .map(|l| l.tonemapping)
-                        .expect("a look")
-                ),
-                "{at}"
-            );
-            assert_eq!(directional_lights(&mut app), 1, "{at}");
-        }
-    }
-    // On a desktop the night blooms in every look.
-    for name in ["plain", "soft", "heavy"] {
-        let (mut app, camera) = looking(Profile::Desktop, 23.0, false);
-        app.world_mut().resource_mut::<Looks>().select(name);
+        let (mut app, camera) = looking(23.0, false);
+        assert!(app.world_mut().resource_mut::<Looks>().select(name));
         app.update();
         assert!(app.world().entity(camera).contains::<Bloom>(), "{name}");
     }
@@ -297,7 +239,7 @@ fn sun(app: &mut App) -> (f32, bool, f32) {
 
 #[test]
 fn a_storm_dims_the_sun_and_drops_its_shadow() {
-    let (mut app, _) = looking(Profile::Desktop, 12.0, true);
+    let (mut app, _) = looking(12.0, true);
     for _ in 0..3 {
         app.update();
     }
@@ -305,7 +247,7 @@ fn a_storm_dims_the_sun_and_drops_its_shadow() {
     assert!(key <= 0.15 * sky, "storm key {key} of {sky}");
     assert!(!shadows, "a storm casts no sun shadow");
 
-    let (mut app, _) = looking(Profile::Desktop, 12.0, false);
+    let (mut app, _) = looking(12.0, false);
     for _ in 0..3 {
         app.update();
     }
@@ -316,7 +258,7 @@ fn a_storm_dims_the_sun_and_drops_its_shadow() {
 
 #[test]
 fn windows_glow_by_night_only() {
-    let (mut app, _) = looking(Profile::Desktop, 12.0, false);
+    let (mut app, _) = looking(12.0, false);
     for _ in 0..3 {
         app.update();
     }
@@ -340,7 +282,7 @@ fn windows_glow_by_night_only() {
 #[test]
 fn haze_thickens_with_the_look() {
     let density = |look: &Look, storm: f32| sky::atmosphere_at(12.0, storm, look.haze).mist_density;
-    let looks = Looks::for_profile(Profile::Desktop);
+    let looks = Looks::default();
     let [plain, soft, heavy] = [0, 1, 2].map(|k| &looks.all[k]);
     assert!(density(plain, 0.0) < density(soft, 0.0));
     assert!(density(soft, 0.0) < density(heavy, 0.0));
@@ -358,7 +300,7 @@ fn haze_thickens_with_the_look() {
     // The sky's own mist under plain.
     assert!((density(plain, 0.0) - AshlarAtmosphere::day().mist_density).abs() < 1e-7);
     // And the running app writes the look's mist.
-    let (mut app, _) = looking(Profile::Desktop, 12.0, false);
+    let (mut app, _) = looking(12.0, false);
     app.world_mut().resource_mut::<Looks>().select("heavy");
     app.update();
     let written = app.world().resource::<AshlarAtmosphere>().mist_density;

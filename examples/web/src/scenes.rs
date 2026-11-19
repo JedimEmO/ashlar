@@ -14,10 +14,10 @@
 //! walls the culler takes to be solid, so while either is on the camera wears
 //! `NoPortalCulling`.
 //!
-//! In a browser that range is an abrupt one, cut at the middle of each
-//! crossfade, because Bevy 0.19.1 cannot crossfade on WebGL2 (see
-//! `ashlar_bevy::baked`). Nothing here has to know: Bevy culls to either kind,
-//! and the views only take a range off and put it back.
+//! In a browser the bands crossfade as they do on a desktop. A game may ask
+//! `AshlarPlugin` for abrupt ones instead (see `ashlar_bevy::baked`), and
+//! nothing here has to know: Bevy culls to either kind, and the views only
+//! take a range off and put it back.
 use std::collections::HashMap;
 use std::io::Read;
 
@@ -32,7 +32,6 @@ use bevy::{
     asset::{AssetLoader, LoadContext, io::Reader},
     camera::visibility::VisibilityRange,
     ecs::entity_disabling::Disabled,
-    light::NotShadowCaster,
     prelude::*,
 };
 
@@ -40,7 +39,7 @@ use crate::{
     LodView, Mode, View,
     camera::Rig,
     catalog,
-    lighting::{DAY_EMISSIVE, Lamp, WEBGL2},
+    lighting::{DAY_EMISSIVE, Lamp},
 };
 
 /// Registers the scene half.
@@ -481,22 +480,16 @@ fn failed(roots: Query<&AshlarFailed, With<SceneRoot>>, mut status: ResMut<Statu
 
 /// Keep the material the plugin gave each new piece. The plugin inserts the
 /// material right after spawning the `AshlarPiece`, so this watches the
-/// material rather than the piece. In a browser, a piece seen from inside
-/// casts no shadow: the building's own walls already shade its rooms from the
-/// sun, and the shadow pass is a third of the frame.
+/// material rather than the piece.
 fn record(
     add: On<Add, MeshMaterial3d<AntiTilingMaterial>>,
     mut commands: Commands,
-    pieces: Query<(&MeshMaterial3d<AntiTilingMaterial>, &AshlarPiece), Without<Kept>>,
+    pieces: Query<&MeshMaterial3d<AntiTilingMaterial>, (With<AshlarPiece>, Without<Kept>)>,
 ) {
-    if let Ok((material, piece)) = pieces.get(add.entity) {
-        let mut entity = commands.entity(add.entity);
-        entity.insert(Kept {
+    if let Ok(material) = pieces.get(add.entity) {
+        commands.entity(add.entity).insert(Kept {
             material: material.0.clone(),
         });
-        if WEBGL2 && piece.side == ashlar::Side::Interior {
-            entity.insert(NotShadowCaster);
-        }
     }
 }
 

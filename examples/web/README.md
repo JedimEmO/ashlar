@@ -62,7 +62,7 @@ The browser build reads the same options from the page's query string:
 | `src/catalog.rs` | the scenes, the material descriptions and the bake resolutions, shared with the content step |
 | `src/scenes.rs` | loading a scene, framing it, the storey, exterior and level views, and the gzipped building loader |
 | `src/streaming.rs` | taking pieces whose level cannot be drawn from the camera out of the world, cell by cell |
-| `src/lighting.rs` | the preview's day and night rig, with a budget of lit lamps for WebGL2 |
+| `src/lighting.rs` | the preview's day and night rig, with a budget of lit lamps, since every lit fragment loops over its cluster's |
 | `src/gallery.rs` | the material stage and the live re-bake |
 | `src/camera.rs` | orbit and walk, mouse and touch |
 | `src/ui.rs` | the side panel (`bevy_egui`), folded over the view on a narrow screen |
@@ -77,7 +77,7 @@ Baked buildings travel gzipped as `.ashlar.gz`:
 a static host serves an unknown extension uncompressed,
 and a baked building deflates to between an eighth and a quarter.
 Height maps are left out of the web export: no material slot reads one,
-and WebGL2 cannot upload their sixteen-bit format.
+and the browser's WebGPU has no sixteen-bit normalised format to hold them.
 Materials bake at 256 texels per repeat, or at a graph's finest lattice where that is finer,
 which for most of the library is 512.
 
@@ -86,7 +86,7 @@ It is built with the `web-release` profile in `.cargo/config.toml`:
 optimised for size, except two hot loops that are optimised for speed.
 One is `ashlar-material` and `ashlar-strands`, whose bake loop is what a visitor waits on when a slider moves;
 a re-bake at 512 takes one to three seconds in a browser.
-The other is the frame's per-entity path (Bevy's ECS, visibility, extraction and batching, and wgpu's GL backend),
+The other is the frame's per-entity path (Bevy's ECS, visibility, extraction and batching, and wgpu's WebGPU backend),
 which in a browser runs on one thread with no GPU culling.
 
 ## Frame time
@@ -96,11 +96,9 @@ Most of them are out of their level's range from any one place,
 so `src/streaming.rs` groups them by band and by 40 m cell and takes a group whose band cannot reach the camera out of the world with Bevy's `Disabled`.
 The per-piece range still decides what draws, so nothing on screen changes.
 Rooms are streamed within 40 m while the buildings are closed, and at their full band once a storey cut or the exterior toggle opens them.
-Rooms cast no shadow in the browser, where the building's own walls already shade them.
 
-`handheld` quality is for a phone or a tablet: no multisampling, no shadow map, and 16 lit lamps rather than 64.
-
-Measured 2026-09-26 in Chrome on a desktop, the metropolis at 1600 by 813:
+Measured 2026-09-26 in Chrome on a desktop, the metropolis at 1600 by 813,
+on an earlier browser build that drew less than the full tier does now:
 
 | View | Before | After |
 | --- | --- | --- |
@@ -113,17 +111,31 @@ What is left by day is the shadow map, which draws every piece in its reach a se
 Past that, the lever is fewer pieces: a far level is still one instance per storey and element,
 about 170 pieces for a tower that would read as a dozen.
 
+## Two tiers, and the page check
+
+The browser draws what a native window draws.
+There are two tiers, picked by `quality`, and each is the same frame on both targets.
+
+| Tier | What the camera has | What it needs from WebGPU |
+| --- | --- | --- |
+| `full` | HDR, a depth prepass, SSAO, FXAA, the sky's environment cubemap filtered on the GPU, bloom by night, a key and a fill light, three shadow cascades by day and by night, 128 lit lamps | more than WebGPU guarantees: 24 sampled and 8 storage textures per shader stage, `ashlar_bevy::browser::BROWSER_LIMITS`, and the features `rg11b10ufloat-renderable` and `float32-filterable` (`FLOOR_FEATURES`) |
+| `handheld` | HDR, a depth prepass, the sky's light filtered on the CPU at startup, bloom by night, no multisampling, no shadow map, no surface lattice or parallax, 16 lit lamps | WebGPU's guaranteed limits and the feature `rg11b10ufloat-renderable` (`HANDHELD_FEATURES`), so a WebGPU browser that has it draws it |
+
+The depth prepass is there on both because water reads it.
+On both, the level bands crossfade as they do natively.
+
+Before the page fetches the module, `crates/ashlar-bevy/web/webgpu-check.mjs` asks the browser for an adapter
+and compares its limits and features with the floor of the tier the page will draw.
+When the browser has no WebGPU, or less than that tier needs, the page says so in place of the demo, and the module never starts.
+Below the full tier's floor, the message links to the same address with `quality=handheld`, when the browser passes that tier's floor, which needs nothing past WebGPU's guaranteed limits and one feature.
+WebGPU runs only in a secure context, so serve the page over HTTPS or open it from `http://localhost`.
+
 ## Limits
 
-- **Level bands switch without a crossfade in the browser.**
-  Bevy 0.19.1 cannot crossfade a `VisibilityRange` on WebGL2,
-  so `AshlarPlugin`'s default `Bands::Auto` gives each piece an abrupt range there,
-  cut at the middle of each crossfade; see `ashlar_bevy::baked`.
-  Natively the crossfade is untouched.
-- WebGL2 draws one directional light, so there is no fill light in the browser; the ambient carries its share.
-- At most 204 clustered lights: the night rig lights the 64 lamps nearest the camera, 16 on a phone.
-- One shadow cascade in the browser, three natively, and none by night:
-  the moon's shadows are the least of the night rig, and the shadow map is a third of a browser's frame.
+- The night rig lights the 128 lamps nearest the camera, 16 on a phone:
+  every lit fragment loops over the lamps of its cluster, and the metropolis has hundreds.
+- The frame times above are from an earlier browser build, which drew one shadow cascade, none by night and none from rooms.
+  The full tier now draws three cascades and casts both, at a cost not yet measured in a browser.
 - Strand layers (the grass blades) are not grown; their relief is in the maps.
 - The four compiled `showcase:*` surfaces are shaders over the world,
   so the study scenes that wear them are not in the demo.

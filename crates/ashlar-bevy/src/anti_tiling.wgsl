@@ -149,11 +149,9 @@ struct AshlarAntiTiling {
     // glass lets through. z: the share of virtual interior rooms with
     // blinds. w: unused.
     lobe_glass: vec4<f32>,
-    // x: bit flags, a whole number (ASHLAR_FLAG_THIN_LEAF). y: the last mip
-    // level of the base colour map (a terrain's base array), z: of the height
-    // map (a terrain's height array), both written from the bound images when
-    // the bind group is made; GLSL ES 3.00 cannot ask a texture for its level
-    // count. w: unused.
+    // x: bit flags, a whole number (ASHLAR_FLAG_THIN_LEAF). y, z: unused; the
+    // shader asks each map for its level count with `textureNumLevels`. w: one
+    // where the normal map is ASTC's two-channel layout.
     flags: vec4<f32>,
     // A window-by-window lit pattern (`WindowLights`). x, y: windows a
     // texture repeat holds across and up (zero: off); z: classes; w: seed.
@@ -452,7 +450,7 @@ fn ashlar_read(uv: vec2<f32>, uv_dx: vec2<f32>, uv_dy: vec2<f32>) -> AshlarRead 
     // vector. A map with no mip chain has no mean to hand, and keeps the
     // plain average.
     if ashlar_anti_tiling.maps.x > 0.5 {
-        let last_level = ashlar_anti_tiling.flags.y;
+        let last_level = f32(textureNumLevels(ashlar_base_color_texture) - 1u);
         if last_level > 0.5 {
             let mean = textureSampleLevel(
                 ashlar_base_color_texture,
@@ -665,7 +663,7 @@ fn ashlar_read_splat_uv(
     }
     blended.normal = normalize(blended.normal);
     if (flags & 1u) != 0u {
-        let last_level = ashlar_anti_tiling.flags.y;
+        let last_level = f32(textureNumLevels(ashlar_splat_base_texture) - 1u);
         if last_level > 0.5 {
             let mean = textureSampleLevel(
                 ashlar_splat_base_texture,
@@ -1784,7 +1782,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         let graze_fade = smoothstep(0.08, 0.30, raw_steep);
         let pom_dist_fade = smoothstep(12.5, 2.8, cam_dist) * graze_fade;
         let h_dims = vec2<f32>(textureDimensions(ashlar_splat_height_texture, 0));
-        let max_h_lod = ashlar_anti_tiling.flags.z;
+        let max_h_lod = f32(textureNumLevels(ashlar_splat_height_texture) - 1u);
         let verge_breakup = (ashlar_value_noise(in.world_position.xyz * 1.45 + vec3<f32>(5.3, 1.9, 11.7)) - 0.5) * 0.12;
 
         // Parallax marches the heaviest layer alone, and fades out as the
@@ -2040,7 +2038,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
                     let h_dims = vec2<f32>(textureDimensions(ashlar_height_texture, 0));
                     let gx = uv_dx * h_dims;
                     let gy = uv_dy * h_dims;
-                    let max_lod = ashlar_anti_tiling.flags.z;
+                    let max_lod = f32(textureNumLevels(ashlar_height_texture) - 1u);
                     let pom_lod = clamp(
                         0.5 * log2(max(max(dot(gx, gx), dot(gy, gy)), 1e-8)) + view.mip_bias,
                         0.0,
@@ -2370,10 +2368,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         var vert_depth_m = depth_frac * clarity * 1.35;
         var optical_path = vert_depth_m / ndotv_flat;
         var has_scene_depth = false;
-        // WebGL2's GLSL cannot `textureLoad` a depth texture, so water in a
-        // browser keeps the vertex's depth fraction even under a prepass.
+        // Under a depth prepass the water reads how far the floor below it
+        // stands; without one it keeps the vertex's depth fraction.
 #ifdef DEPTH_PREPASS
-#ifndef WEBGL2
         let bg_ndc_depth = prepass_utils::prepass_depth(in.position, 0u);
         if bg_ndc_depth > 1e-5 {
             let bg_view_z = depth_ndc_to_view_z(bg_ndc_depth);
@@ -2385,7 +2382,6 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             vert_depth_m = slant_m * max(abs(pbr_input.V.y), 0.16);
             has_scene_depth = true;
         }
-#endif
 #endif
 
         let eff_depth_frac = select(

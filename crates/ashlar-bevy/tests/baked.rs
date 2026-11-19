@@ -804,7 +804,7 @@ fn drawn(range: &VisibilityRange, distance: f32) -> u16 {
 
 /// Every place along three sight lines where some wall of `baked`, spawned
 /// by the plugin, is not wholly drawn: no level's piece covers every pixel of
-/// it. `cut` applies the abrupt bands a WebGL2 device gets.
+/// it. `cut` applies the abrupt bands of `Bands::Abrupt`.
 fn holes(app: &mut App, baked: &BakedBuilding, bays: u32, cut: bool) -> Vec<String> {
     let world = app.world_mut();
     let mut query = world.query::<(&AshlarPiece, &Transform, &VisibilityRange)>();
@@ -949,9 +949,8 @@ fn a_building_nothing_holds_leaves_the_cache() {
 
 #[test]
 fn abrupt_bands_cut_each_level_at_the_middle_of_its_crossfade() {
-    // What a browser gets: Bevy 0.19.1 cannot crossfade a range on WebGL2, so
-    // `Bands::Auto` cuts there instead. Forced here so a native test checks
-    // the ranges; Bevy culls to them on the CPU either way.
+    // A game's choice, not a device's: `Bands::Abrupt` cuts where a crossfade
+    // would dither. Bevy culls to the cut ranges on the CPU.
     let root = fixture();
     let mut app = App::new();
     app.add_plugins((
@@ -994,13 +993,11 @@ fn abrupt_bands_cut_each_level_at_the_middle_of_its_crossfade() {
 }
 
 #[test]
-fn auto_bands_crossfade_natively_without_a_render_device() {
-    // A render device decides `Auto` when one exists; a headless app has none,
-    // and a native one crossfades as it always did.
-    assert!(!Bands::Auto.abrupt_on(None));
-    assert!(!Bands::Crossfade.abrupt_on(None));
-    assert!(Bands::Abrupt.abrupt_on(None));
-    assert_eq!(AshlarPlugin::default().bands, Bands::Auto);
+fn the_plugin_crossfades_by_default() {
+    // Every device the plugin draws on, a browser's included, has the storage
+    // buffers Bevy's crossfade reads, so nothing decides it per device.
+    assert_eq!(Bands::default(), Bands::Crossfade);
+    assert_eq!(AshlarPlugin::default().bands, Bands::Crossfade);
 }
 
 /// A library under a named asset source resolves its maps in that source,

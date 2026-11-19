@@ -115,8 +115,8 @@
 //!
 //! A window pane in a building with rooms should show the room. Stained
 //! glass cannot be that pane: it reads a copy of the frame, which costs a
-//! full-frame copy whenever a window is in view, and it needs `Hdr`, which a
-//! WebGL2 camera does not have. So a definition's
+//! full-frame copy whenever a window is in view, and it needs `Hdr`, which the
+//! cheap pane does not. So a definition's
 //! [`glazing`](ashlar::MaterialDefinition::glazing) is drawn the cheap way:
 //! blended, with premultiplied alpha, over whatever was drawn behind it.
 //!
@@ -165,14 +165,17 @@
 //! other face, which is Bevy's diffuse transmission, and a wrap on top of it
 //! dimmed a sunlit leaf twice.
 //!
-//! # Two materials, and the sixteen textures of a web build
+//! # Two materials, and the browser floor
 //!
-//! WebGL2 lets a fragment stage sample sixteen textures, and sixteen is all
-//! WebGPU promises. The count runs over every bind group of a pipeline: the
-//! view takes three, five with an environment map, six on a camera that also
-//! tonemaps in the mesh shader or runs a depth prepass; `StandardMaterial`
-//! declares six whether an extended material binds them or not. That leaves
-//! an extension four.
+//! A browser's WebGPU device lets a fragment stage sample a fixed number of
+//! textures, and the count runs over every bind group of a pipeline, not over
+//! one. The view takes three, five with an environment map, and one more for
+//! each of screen-space occlusion, a prepass and tonemapping in the mesh
+//! shader; `StandardMaterial` declares six whether an extended material binds
+//! them or not. The slice's camera comes to eight, so a surface there samples
+//! eighteen of the 24 [`BROWSER_LIMITS`](crate::browser::BROWSER_LIMITS)
+//! allows, and the phone camera sixteen of WebGPU's guaranteed sixteen. That
+//! leaves an extension four.
 //!
 //! So there are two, and each binds four. [`AntiTilingExtension`] binds the
 //! four 2D maps of a wall, floor or prop. [`TerrainSplatExtension`] binds the
@@ -180,7 +183,7 @@
 //! array for each of its four layers, and no 2D map. One shader draws both,
 //! compiled with `ASHLAR_TERRAIN_SPLAT` for the second, and the def is set by
 //! the material's type, so the bindings the shader declares are the ones the
-//! type's layout has. `tests/web_limits.rs` holds the sum.
+//! type's layout has. `tests/webgpu_limits.rs` holds the sum.
 //!
 //! A terrain is still *made* as an [`AntiTilingMaterial`], by the same calls
 //! as every other surface: [`assign_splat_layer_images`] and
@@ -379,12 +382,9 @@ pub struct AntiTilingUniform {
     /// material.
     pub lobe_glass: Vec4,
     /// Switches, where the rows above are dials: `x` is a set of bits held as
-    /// a whole number ([`SURFACE_FLAG_THIN_LEAF`]). `y` and `z` are the last
-    /// mip level of the base colour map and of the height map: the 2D maps on
-    /// an [`AntiTilingMaterial`] and the layer arrays on a
-    /// [`TerrainSplatMaterial`]. Both are written from the bound images when
-    /// the bind group is made, and what a game stores there is not read.
-    /// `w` is one where the bound normal map is ASTC, which a content step
+    /// a whole number ([`SURFACE_FLAG_THIN_LEAF`]). `y` and `z` are unused:
+    /// the shader asks the base colour and height maps for their level counts
+    /// with `textureNumLevels`. `w` is one where the bound normal map is ASTC, which a content step
     /// writes with x in red, green and blue and y in alpha; it too is written
     /// from the bound image, so the shader reads y from alpha only for a map
     /// that stores it there.
@@ -517,7 +517,7 @@ pub struct SplatLayerImages<'a> {
 #[uniform(100, AntiTilingUniform)]
 pub struct AntiTilingExtension {
     /// The settings; see [`AntiTilingUniform`]. The shader reads them with the
-    /// bound maps' mip counts filled in; see [`AntiTilingUniform::flags`].
+    /// bound normal map's layout filled in; see [`AntiTilingUniform::flags`].
     pub uniform: AntiTilingUniform,
     /// The sRGB base colour map, with its own sampler.
     #[texture(101)]
@@ -569,13 +569,13 @@ pub type AshlarSurfaceMaterial = AntiTilingMaterial;
 ///
 /// Its own type because a material's bind group layout belongs to its type,
 /// and a layout with these four arrays beside [`AntiTilingExtension`]'s four
-/// maps is more textures than a web fragment stage may sample. The arrays
+/// maps is more textures than a browser's fragment stage may sample. The arrays
 /// share one sampler: they are stacked with the same one.
 #[derive(Asset, AsBindGroup, Clone, Debug, TypePath)]
 #[uniform(100, AntiTilingUniform)]
 pub struct TerrainSplatExtension {
     /// The settings; see [`AntiTilingUniform`]. The shader reads them with the
-    /// bound arrays' mip counts filled in; see [`AntiTilingUniform::flags`].
+    /// bound normal array's layout filled in; see [`AntiTilingUniform::flags`].
     pub uniform: AntiTilingUniform,
     /// Four-layer sRGB base-colour `2d_array`, with the sampler all four
     /// arrays are read through.
@@ -597,25 +597,6 @@ pub struct TerrainSplatExtension {
 /// [module documentation](self).
 pub type TerrainSplatMaterial = ExtendedMaterial<StandardMaterial, TerrainSplatExtension>;
 
-/// The last mip level of `image` as the shader samples it, or zero for an
-/// image with one level or none bound.
-///
-/// The shader needs it twice: the lattice renormalises its blend about the
-/// base colour's mean, which is its last level, and parallax clamps its
-/// level of detail to the height map's chain. WGSL asks the texture with
-/// `textureNumLevels`, which GLSL ES 3.00 does not have, so a WebGL2 browser
-/// refuses the whole shader. The count is known here, where the image is.
-fn last_mip_level(images: &RenderAssets<GpuImage>, image: Option<&Handle<Image>>) -> f32 {
-    image
-        .and_then(|image| images.get(image))
-        .map_or(0.0, |gpu| {
-            last_level_of(
-                gpu.texture_descriptor.mip_level_count,
-                gpu.texture_view_descriptor.as_ref(),
-            )
-        })
-}
-
 /// One where `image` is bound and ASTC, whose normal maps keep y in alpha;
 /// see [`AntiTilingUniform::flags`].
 fn astc_normal(images: &RenderAssets<GpuImage>, image: Option<&Handle<Image>>) -> f32 {
@@ -625,27 +606,9 @@ fn astc_normal(images: &RenderAssets<GpuImage>, image: Option<&Handle<Image>>) -
     if astc { 1.0 } else { 0.0 }
 }
 
-/// The last level a view of a texture with `levels` mip levels sees, counted
-/// from the view's own first level: the view's count where it gives one, and
-/// otherwise every level from its base down.
-fn last_level_of(levels: u32, view: Option<&TextureViewDescriptor>) -> f32 {
-    let base = view.map_or(0, |view| view.base_mip_level);
-    let levels = view
-        .and_then(|view| view.mip_level_count)
-        .unwrap_or_else(|| levels.saturating_sub(base));
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "a mip count, at most 32, which f32 holds exactly"
-    )]
-    let last = levels.saturating_sub(1) as f32;
-    last
-}
-
 impl AsBindGroupShaderType<AntiTilingUniform> for AntiTilingExtension {
     fn as_bind_group_shader_type(&self, images: &RenderAssets<GpuImage>) -> AntiTilingUniform {
         let mut uniform = self.uniform;
-        uniform.flags.y = last_mip_level(images, self.base_color.as_ref());
-        uniform.flags.z = last_mip_level(images, self.height.as_ref());
         uniform.flags.w = astc_normal(images, self.normal.as_ref());
         uniform
     }
@@ -654,8 +617,6 @@ impl AsBindGroupShaderType<AntiTilingUniform> for AntiTilingExtension {
 impl AsBindGroupShaderType<AntiTilingUniform> for TerrainSplatExtension {
     fn as_bind_group_shader_type(&self, images: &RenderAssets<GpuImage>) -> AntiTilingUniform {
         let mut uniform = self.uniform;
-        uniform.flags.y = last_mip_level(images, self.base_color.as_ref());
-        uniform.flags.z = last_mip_level(images, self.height.as_ref());
         uniform.flags.w = astc_normal(images, self.normal.as_ref());
         uniform
     }
@@ -1343,15 +1304,16 @@ pub fn apply_splat_uniforms(
 /// The height array of a terrain none of whose layers has a height map: its
 /// format, and the mid-height texel it is filled with.
 ///
-/// Eight bits, not the sixteen a baked height map has. Nothing reads this
-/// array, but it is still created, and a 16-bit normalised texture is one a
-/// WebGL2 device only has as an extension.
+/// Eight bits, not the sixteen a baked height map has, because nothing reads
+/// this array and the smaller format is the cheaper one to create.
 const HEIGHT_FALLBACK: (TextureFormat, [u8; 1]) = (TextureFormat::R8Unorm, [128]);
 
 fn uncompressed_texel_bytes(format: TextureFormat) -> Option<usize> {
     match format {
         TextureFormat::R8Unorm => Some(1),
-        TextureFormat::R16Unorm => Some(2),
+        // `R16Float` is a 16-bit height map narrowed on a device without
+        // 16-bit normalised textures; see `browser`.
+        TextureFormat::R16Unorm | TextureFormat::R16Float => Some(2),
         TextureFormat::Rgba8Unorm | TextureFormat::Rgba8UnormSrgb => Some(4),
         TextureFormat::Rgba16Float => Some(8),
         _ => None,
@@ -1432,6 +1394,30 @@ pub fn stack_splat_array_image(
     fallback_format: TextureFormat,
     fallback_pixel: &[u8],
 ) -> Image {
+    // A height map that loaded on an earlier frame may already be narrowed to
+    // `R16Float` while one that arrived this frame is still `R16Unorm`. They
+    // stack as one format, the narrowed one, or the odd layer would be padded.
+    let mixed = [TextureFormat::R16Unorm, TextureFormat::R16Float].map(|format| {
+        layers
+            .iter()
+            .flatten()
+            .any(|img| img.texture_descriptor.format == format)
+    });
+    let narrowed: [Option<Image>; 4] = if mixed == [true, true] {
+        layers.map(|slot| {
+            slot.filter(|img| img.texture_descriptor.format == TextureFormat::R16Unorm)
+                .map(|img| {
+                    let mut copy = img.clone();
+                    crate::browser::narrow(&mut copy);
+                    copy
+                })
+        })
+    } else {
+        [None, None, None, None]
+    };
+    let layers: [Option<&Image>; 4] =
+        std::array::from_fn(|index| narrowed[index].as_ref().or(layers[index]));
+
     let first_some =
         layers.iter().flatten().copied().find(|img| {
             img.texture_descriptor.size.depth_or_array_layers == 1 && img.data.is_some()
@@ -2829,6 +2815,16 @@ impl Plugin for AntiTilingPlugin {
                     PostUpdate,
                     tag_bases.after(bevy::transform::TransformSystems::Propagate),
                 )
+                // After the frame's asset events, so the extraction that
+                // follows prepares a narrowed height map and never sees the
+                // format a browser cannot name. No device, no renderer to
+                // narrow for.
+                .add_systems(
+                    PostUpdate,
+                    crate::browser::narrow_unorm16_images
+                        .after(bevy::asset::AssetEventSystems)
+                        .run_if(resource_exists::<bevy::render::renderer::RenderDevice>),
+                )
                 // `Last`, so that a piece spawned anywhere in the frame, and
                 // an asset edited anywhere in it, is seen before the frame is
                 // extracted.
@@ -3069,10 +3065,23 @@ mod tests {
     }
 
     #[test]
-    fn the_shader_asks_no_texture_for_its_level_count() {
-        // GLSL ES 3.00 has no `textureQueryLevels`, so one call is a shader a
-        // WebGL2 browser refuses outright. The counts come in the uniform.
-        assert!(!WGSL.contains("textureNumLevels"));
+    fn the_shader_asks_the_texture_for_its_level_count() {
+        // The lattice's mean colour is the base map's last level, and parallax
+        // clamps its level of detail to the height map's chain. Both are asked
+        // of the bound texture, so no uniform row can disagree with it.
+        for texture in [
+            "ashlar_base_color_texture",
+            "ashlar_height_texture",
+            "ashlar_splat_base_texture",
+            "ashlar_splat_height_texture",
+        ] {
+            assert!(
+                WGSL.contains(&format!("textureNumLevels({texture})")),
+                "{texture}"
+            );
+        }
+        assert!(!WGSL.contains("flags.y"));
+        assert!(!WGSL.contains("flags.z"));
     }
 
     #[test]
@@ -3161,33 +3170,6 @@ mod tests {
         );
         app.update();
         assert_eq!(modified(&mut app), 1, "one recompile for the removal");
-    }
-
-    #[test]
-    fn the_last_mip_level_counts_from_the_view() {
-        let from = |base: u32, count: Option<u32>| TextureViewDescriptor {
-            base_mip_level: base,
-            mip_level_count: count,
-            ..TextureViewDescriptor::default()
-        };
-        assert_eq!(last_level_of(10, None), 9.0);
-        assert_eq!(last_level_of(10, Some(&from(2, None))), 7.0);
-        assert_eq!(last_level_of(10, Some(&from(2, Some(3)))), 2.0);
-        assert_eq!(last_level_of(1, None), 0.0);
-        assert_eq!(last_level_of(0, None), 0.0);
-        assert_eq!(
-            last_mip_level(&RenderAssets::<GpuImage>::default(), None),
-            0.0,
-            "no image bound"
-        );
-        assert_eq!(
-            last_mip_level(
-                &RenderAssets::<GpuImage>::default(),
-                Some(&Handle::<Image>::default())
-            ),
-            0.0,
-            "an image not yet on the device"
-        );
     }
 
     fn terrain() -> AntiTilingMaterial {
@@ -3692,6 +3674,59 @@ mod tests {
         assert_eq!(bytes[0], 40);
         assert_eq!(bytes[2 * 8 * 8 * 4], 160);
         assert_eq!(bytes[3 * 8 * 8 * 4], 220);
+    }
+
+    /// A height map narrowed on an earlier frame beside one that is still
+    /// `R16Unorm`: both stack as `R16Float`, each with its own texels, and
+    /// neither is padded with the other's first texel.
+    #[test]
+    fn a_narrowed_height_layer_stacks_beside_one_still_unorm() {
+        let layer = |format: TextureFormat, texels: [u16; 4]| {
+            Image::new(
+                Extent3d {
+                    width: 2,
+                    height: 2,
+                    depth_or_array_layers: 1,
+                },
+                TextureDimension::D2,
+                texels
+                    .iter()
+                    .flat_map(|texel| texel.to_le_bytes())
+                    .collect(),
+                format,
+                RenderAssetUsages::default(),
+            )
+        };
+        let half = |value: f32| half::f16::from_f32(value).to_bits();
+        let narrowed = layer(
+            TextureFormat::R16Float,
+            [half(0.0), half(0.25), half(0.5), half(1.0)],
+        );
+        let unorm = layer(
+            TextureFormat::R16Unorm,
+            [u16::MAX, 0, u16::MAX / 2, u16::MAX],
+        );
+        let stacked = stack_splat_array_image(
+            [Some(&narrowed), Some(&unorm), None, None],
+            TextureFormat::R8Unorm,
+            &[128],
+        );
+        assert_eq!(stacked.texture_descriptor.format, TextureFormat::R16Float);
+        let texels: Vec<f32> = stacked
+            .data
+            .as_deref()
+            .expect("stacked bytes")
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|texel| half::f16::from_le_bytes(*texel).to_f32())
+            .collect();
+        assert_eq!(texels.len(), 4 * 4);
+        assert_eq!(texels[..4], [0.0, 0.25, 0.5, 1.0]);
+        assert_eq!(texels[4], 1.0);
+        assert_eq!(texels[5], 0.0);
+        assert!((texels[6] - 0.5).abs() < 1.0 / 2048.0, "{}", texels[6]);
+        assert_eq!(texels[7], 1.0);
     }
 
     #[test]

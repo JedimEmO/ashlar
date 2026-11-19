@@ -164,21 +164,18 @@ fn spawn(
     if let Some(target) = target {
         camera.insert(bevy::camera::RenderTarget::Image(target.0.clone().into()));
     }
-    if !crate::lighting::WEBGL2 && *quality == Quality::Full {
-        camera.insert((
+    // Water reads the depth prepass on both tiers. The handheld tier stops
+    // there, which keeps its surfaces within WebGPU's guaranteed 16 sampled
+    // textures and needs no storage texture.
+    match *quality {
+        Quality::Full => camera.insert((
             bevy::core_pipeline::prepass::DepthPrepass,
             Msaa::Off,
             bevy::anti_alias::fxaa::Fxaa::default(),
             bevy::pbr::ScreenSpaceAmbientOcclusion::default(),
-        ));
-    } else if *quality == Quality::Handheld {
-        camera.insert(Msaa::Off);
-        if !crate::lighting::WEBGL2 {
-            camera.insert(bevy::core_pipeline::prepass::DepthPrepass);
-        }
-    } else {
-        camera.insert(Msaa::Sample4);
-    }
+        )),
+        Quality::Handheld => camera.insert((bevy::core_pipeline::prepass::DepthPrepass, Msaa::Off)),
+    };
 }
 
 /// Keep the walking eye where the orbit left it when walking starts, so the
@@ -401,5 +398,57 @@ fn place(
         } else {
             rig.orbit_transform(stand, shift)
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bevy::{
+        anti_alias::fxaa::Fxaa,
+        camera::Hdr,
+        core_pipeline::prepass::{DepthPrepass, NormalPrepass},
+        pbr::ScreenSpaceAmbientOcclusion,
+    };
+
+    use super::*;
+
+    /// The camera [`spawn`] makes at `quality`, in a world with no renderer.
+    fn camera(quality: Quality) -> (App, Entity) {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(quality)
+            .add_systems(Startup, spawn);
+        app.update();
+        let entity = app
+            .world_mut()
+            .query_filtered::<Entity, With<MainCamera>>()
+            .single(app.world())
+            .expect("one camera");
+        (app, entity)
+    }
+
+    #[test]
+    fn the_full_camera_draws_the_desktop_frame() {
+        let (app, entity) = camera(Quality::Full);
+        let camera = app.world().entity(entity);
+        assert!(camera.contains::<Hdr>());
+        assert!(camera.contains::<DepthPrepass>());
+        assert!(camera.contains::<ScreenSpaceAmbientOcclusion>());
+        assert!(camera.contains::<Fxaa>());
+        assert_eq!(camera.get::<Msaa>(), Some(&Msaa::Off));
+    }
+
+    /// The handheld camera binds no texture past WebGPU's guaranteed 16 and
+    /// needs no storage texture: no SSAO, so no normal prepass either, which
+    /// `crates/ashlar-bevy/tests/webgpu_limits.rs` counts.
+    #[test]
+    fn the_handheld_camera_fits_webgpus_guaranteed_limits() {
+        let (app, entity) = camera(Quality::Handheld);
+        let camera = app.world().entity(entity);
+        assert!(camera.contains::<Hdr>());
+        assert!(camera.contains::<DepthPrepass>());
+        assert_eq!(camera.get::<Msaa>(), Some(&Msaa::Off));
+        assert!(!camera.contains::<ScreenSpaceAmbientOcclusion>());
+        assert!(!camera.contains::<NormalPrepass>());
     }
 }

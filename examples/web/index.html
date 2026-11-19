@@ -8,7 +8,13 @@
     <!-- The app, built by trunk with the size-first profile in
          .cargo/config.toml, then wasm-opt at -Oz: the renderer is most of the
          download, and a smaller module starts sooner on a slow connection. -->
-    <link data-trunk rel="rust" data-bin="ashlar-web" data-cargo-profile="web-release" data-wasm-opt="z" />
+    <!-- The floor the page checks before it fetches the module: `full` for
+         the full tier and `handheld` for the phone tier, which the query
+         string or a finger pointer picks. -->
+    <meta name="ashlar-webgpu" content="full handheld" />
+    <!-- The initializer runs before the loader fetches the module, and throws
+         with a message on the page when this browser's WebGPU cannot draw it. -->
+    <link data-trunk rel="rust" data-bin="ashlar-web" data-cargo-profile="web-release" data-wasm-opt="z" data-initializer="../../crates/ashlar-bevy/web/webgpu-check.mjs" />
     <style>
       :root { color-scheme: dark; --bg: #0c0e12; --ink: #d9d5cc; --muted: #8b8f98; --accent: #d6b270; }
       html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink);
@@ -24,6 +30,11 @@
       @keyframes slide { from { transform: translateX(-100%); } to { transform: translateX(250%); } }
       #loading.gone { opacity: 0; }
       noscript { position: fixed; inset: 0; display: grid; place-items: center; }
+      #ashlar-webgpu-message { position: fixed; inset: 0; z-index: 10; display: grid; place-items: center;
+        padding: 0 16px; background: var(--bg); color: var(--ink); text-align: center; }
+      #ashlar-webgpu-message > * { max-width: 34em; }
+      #ashlar-webgpu-message p { margin: 0.6em 0; }
+      #ashlar-webgpu-message a { color: var(--accent); }
     </style>
   </head>
   <body>
@@ -32,7 +43,7 @@
       <div>
         <h1>ashlar</h1>
         <p>Loading the demo: a Bevy app compiled to WebAssembly.</p>
-        <p>It needs WebGL2, and a few seconds on a fast connection.</p>
+        <p>It needs WebGPU, and a few seconds on a fast connection.</p>
         <div class="bar"></div>
       </div>
     </div>

@@ -343,9 +343,9 @@ pub struct RenderTo(pub Handle<Image>);
 /// Whether the render world had no render pipeline left to compile on its
 /// last frame. A piece whose pipeline is still compiling is not drawn.
 ///
-/// Compute pipelines are not waited for. On a device held to WebGL2's limits
-/// Bevy still queues one whose shader it never loads, which would wait for
-/// ever, and nothing the slice draws needs a compute pass.
+/// Compute pipelines are not waited for. SSAO's and the environment-map
+/// filter's compile after the first frame, and nothing a still waits on is
+/// drawn by them.
 #[derive(Resource, Clone, Default)]
 pub struct PipelinesReady(pub Arc<AtomicBool>);
 

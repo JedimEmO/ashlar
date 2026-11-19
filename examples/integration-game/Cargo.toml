@@ -17,7 +17,29 @@ path = "src/lib.rs"
 
 [dependencies]
 ashlar-bevy.workspace = true
-bevy = { workspace = true, features = ["default"] }
+# Bevy's `default` written out less the browser's GL backend, which
+# `default_platform` brings, and less 2D, the UI widgets, gamepads and audio,
+# which the slice does not use: in a browser it draws with WebGPU and nothing
+# else. Never `default` beside `webgpu`: that module failed to create its
+# surface in Chrome. Trimming the list further is the size pass.
+bevy = { workspace = true, features = [
+    "default_app",
+    "3d_bevy_render",
+    "ui_api",
+    "ui_bevy_render",
+    "scene",
+    "picking",
+    "std",
+    "bevy_winit",
+    "bevy_clipboard",
+    "default_font",
+    "multi_threaded",
+    "x11",
+    "wayland",
+    "custom_cursor",
+    "sysinfo_plugin",
+    "webgpu",
+] }
 
 [lints]
 workspace = true

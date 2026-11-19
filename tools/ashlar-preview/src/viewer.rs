@@ -1634,9 +1634,10 @@ struct GrownChunk {
 /// because it binds a normal map and the wind stages declare no tangent to read
 /// one in.
 enum ChunkMaterial {
-    /// GPU storage-buffer-instanced strands (Desktop & WebGPU).
+    /// GPU storage-buffer-instanced strands, on every device with storage
+    /// buffers.
     InstancedStrands(Handle<materials::wind::StrandInstancedMaterial>),
-    /// CPU-expanded strands (WebGL2 & headless fallback).
+    /// CPU-expanded strands (headless fallback).
     Strands(Handle<materials::wind::StrandWindMaterial>),
     /// The card level, standing still.
     Cards(Handle<StandardMaterial>),
@@ -1766,7 +1767,7 @@ pub(crate) fn setup_strands(
 /// specimen instead of one batch per repeat.
 #[expect(
     clippy::too_many_lines,
-    reason = "supports both Desktop/WebGPU instanced storage-buffer strands and WebGL2/headless mesh fallback"
+    reason = "grows both instanced storage-buffer strands and the CPU-expanded mesh a headless device without storage buffers draws"
 )]
 fn grow(
     definition: &ashlar::MaterialDefinition,
