@@ -12,13 +12,14 @@
 //! and hidden until `F3` shows it:
 //!
 //! ```text
-//! x 41 z 63 | near 9 far 6 | pieces drawn 2,410 | rooms culled 6 | 10:24 | dry | 16.7 ms | E: open front-door
+//! x 41 z 63 | near 9 far 6 | pieces drawn 2,410 | rooms culled 6 | 10:24 | dry | look soft | 16.7 ms | E: open front-door
 //! ```
 //!
 //! "Pieces drawn" counts the pieces some view drew last frame; "rooms culled"
 //! counts the rooms of revealed chunks whose pieces the portal culler hid.
 //! `P` turns portal culling off and on, so the two can be compared; `F3`
-//! shows and hides the line.
+//! shows and hides the line. When `F4` steps the look, its name shows in the
+//! middle of the screen for two seconds.
 use std::{collections::HashSet, fmt::Write};
 
 use ashlar_bevy::{
@@ -36,6 +37,7 @@ use crate::{
     SliceCamera,
     colliders::Player,
     doors::DoorInReach,
+    look::Looks,
     sky::{DayCycle, Weather},
 };
 
@@ -243,7 +245,7 @@ pub fn plugin(headless: bool) -> impl Fn(&mut App) {
             .add_systems(Update, check_loading);
         if !headless {
             app.add_systems(Startup, spawn)
-                .add_systems(Update, (loading_screen, keys, write_line));
+                .add_systems(Update, (loading_screen, keys, write_line, toast_look));
         }
     }
 }
@@ -288,6 +290,61 @@ fn spawn(mut commands: Commands) {
         // The game's own HUD is the default; `F3` shows this line.
         Visibility::Hidden,
     ));
+    commands.spawn((
+        LookToast,
+        Text::new(""),
+        TextFont {
+            font_size: FontSize::Px(22.0),
+            ..default()
+        },
+        TextColor(Color::srgb(0.95, 0.92, 0.85)),
+        TextShadow::default(),
+        Node {
+            position_type: PositionType::Absolute,
+            top: Val::Px(48.0),
+            width: Val::Percent(100.0),
+            justify_content: JustifyContent::Center,
+            ..default()
+        },
+        TextLayout::justify(Justify::Center),
+        Visibility::Hidden,
+    ));
+}
+
+/// The name of a look `F4` has just turned on, shown for [`TOAST_SECONDS`].
+#[derive(Component)]
+pub struct LookToast;
+
+/// How long the look's name stays up.
+pub const TOAST_SECONDS: f32 = 2.0;
+
+/// Show the look's name when it changes, and hide it again after
+/// [`TOAST_SECONDS`].
+fn toast_look(
+    time: Res<Time>,
+    looks: Option<Res<Looks>>,
+    mut left: Local<f32>,
+    mut toasts: Query<(&mut Text, &mut Visibility), With<LookToast>>,
+) {
+    let Some(looks) = looks else {
+        return;
+    };
+    if looks.is_changed() && !looks.is_added() {
+        *left = TOAST_SECONDS;
+        for (mut text, mut visibility) in &mut toasts {
+            text.0 = format!("look: {}", looks.look().name);
+            *visibility = Visibility::Inherited;
+        }
+        return;
+    }
+    if *left > 0.0 {
+        *left -= time.delta_secs();
+        if *left <= 0.0 {
+            for (_, mut visibility) in &mut toasts {
+                *visibility = Visibility::Hidden;
+            }
+        }
+    }
 }
 
 fn loading_screen(
@@ -382,6 +439,7 @@ fn write_line(
     )>,
     parents: Query<(Option<&ChildOf>, Has<AshlarBuilding>, Has<AshlarChunkReady>)>,
     culling_off: Query<(), (With<SliceCamera>, With<NoPortalCulling>)>,
+    looks: Option<Res<Looks>>,
     mut lines: Query<&mut Text, With<HudLine>>,
 ) {
     let dt = time.delta_secs();
@@ -454,8 +512,9 @@ fn write_line(
     } else {
         "portal culling off".to_owned()
     };
+    let look = looks.map_or("", |looks| looks.look().name);
     let mut line = format!(
-        "x {:.0} z {:.0} | near {near} far {far} | pieces drawn {} | {culling} | {clock} | {weather} | {:.1} ms",
+        "x {:.0} z {:.0} | near {near} far {far} | pieces drawn {} | {culling} | {clock} | {weather} | look {look} | {:.1} ms",
         at.x,
         at.z,
         grouped(drawn),

@@ -1,108 +1,351 @@
-//! Light indoors: a lamp in every room near the camera, and the camera's
-//! exposure opening up when it steps inside.
+//! Light indoors: the lamps, fires, candles and window light of the rooms near
+//! the camera, and the camera's exposure opening up when it steps inside.
 //!
-//! The sun's shadow and the sky's fill stop at a building's walls, so a room
-//! seen through its window, or stood in, is lit by its own lamp or not at
-//! all. Every spawned structure root that is not a far spawn gets one
-//! [`PointLight`] per room of its [`AshlarSpaces`], hung just under the shade
-//! of the room's pendant ([`light_point`]). The lights are cheap to have and costly to
-//! draw, so each frame only the nearest [`RoomLights::max`] within
-//! [`RoomLights::reach`] of the camera are drawn, and only the room the
-//! camera stands in casts shadows, on a desktop. A lamp without a shadow
-//! lights through walls and floors, so while the camera is in a house the
-//! lamps on its other storeys are off, but for the stair's. A lamp's power follows the
-//! sun: a warm 100,000 lm at night, when a room should glow through its
-//! windows, and a whiter 25,000 lm by day.
+//! The sun's shadow and the sky stop at a building's walls, so a room seen
+//! through its window, or stood in, is lit by its own fixtures or by the
+//! indoor bounce alone. Every spawned structure root that is not a far spawn
+//! gets one light per [`Fixture`] of its rooms: a pendant at its bulb, a fire
+//! in a hearth or a range, a candle's flame, a lamp in a room with no
+//! pendant, and a cone of daylight at each window. How each kind shines is
+//! the current look's [`LampLook`], in [`Lamps`]: whether it is a spot or a
+//! point, its colour and power by day and by night, and its flicker.
+//!
+//! The lights are cheap to have and costly to draw. Each frame only the
+//! nearest within [`RoomLights::reach`] are drawn, up to a cap per kind and
+//! one in all. A light with no shadow lights through walls and floors, so
+//! four rules keep a lamp in its room. A pendant's range ends a little past
+//! its room's far corner and short of the floor under it. The fixtures of a
+//! room the portals do not let the camera see are off, from inside a house
+//! or from the street; inside one, so are the lamps of its other storeys but
+//! the stair's. On a desktop the pendants of the camera's room and then of
+//! the rooms it sees, nearest first, cast shadows, as many as
+//! [`RoomLights::shadows`] allows, and from outside the nearest seen rooms'
+//! pendants do. And while the camera is in a room, every light of its house
+//! that casts no shadow stops short of that room, under WebGL2 too.
+//!
+//! A range cut to every partition is no way out: a bulb hangs 2.15 m over
+//! its floor and 1.2 to 1.8 m from the next room, so its own floor would lie
+//! past its range. Two rooms seen at once, both lit and neither shadowed,
+//! still light each other a little; under WebGL2, from the street, that is
+//! the leak left.
 //!
 //! A sunlit facade takes 3,200 to 14,000 lux and a room under its lamp a few
 //! hundred, so one exposure for both leaves a room near black. While the
-//! camera is inside a room the exposure eases down by [`INDOOR_DAY_EV`] by
-//! day and [`INDOOR_NIGHT_EV`] by night, as an eye adapts on stepping in, and
-//! back up on stepping out.
+//! camera is inside a room the exposure eases down by the look's
+//! [`LampLook::open_ev`], by day and by night, as an eye adapts on stepping
+//! in, and back up on stepping out.
 //!
 //! The lights live here, not in `ashlar-bevy`: what a room's lamp looks like
 //! and how many a frame can afford are a game's choices. Copy or replace the
-//! module; nothing else in the slice depends on it.
+//! module and [`fixtures`](crate::fixtures); the look writes [`Lamps`], and
+//! nothing else in the slice depends on them.
+use std::collections::{HashMap, HashSet};
+
 use ashlar_bevy::{
     ashlar::{
-        Room,
+        CookedInstance, Room,
         furnish::{LAMP_DROP, lamp_point},
     },
-    prelude::{AshlarSpaces, AshlarSpawnBeyond},
+    portals::visible_rooms_with_shut,
+    prelude::{
+        AshlarBuilding, AshlarShutPortals, AshlarSpaces, AshlarSpawnBeyond, BakedBuildingAsset,
+    },
 };
 use bevy::{camera::Exposure, prelude::*};
 
-use crate::{Profile, SliceCamera, colliders::Player, sky::DayCycle, sky::sun_elevation};
+use crate::{
+    Profile, SliceCamera,
+    colliders::Player,
+    fixtures::{Fixture, fixtures},
+    sky::{DayCycle, Weather, sun_elevation},
+};
 
-/// How many room lights a frame draws, how far away, and whether the room the
-/// camera stands in casts shadows.
+/// What lights a room.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FixtureKind {
+    /// A pendant lamp, lit at its bulb.
+    Pendant,
+    /// A room's light where it has no pendant, under the middle of its
+    /// ceiling.
+    Lamp,
+    /// The fire in a hearth.
+    Hearth,
+    /// The fire in a kitchen range.
+    Range,
+    /// A candle's flame.
+    Candle,
+    /// Daylight through a window.
+    Window,
+}
+
+/// How one kind of fixture shines in a look.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FixtureLook {
+    /// Whether this kind is lit at all.
+    pub on: bool,
+    /// Linear RGB by day and by night, brightest channel 1.
+    pub colour: [[f32; 3]; 2],
+    /// Lumens by day and by night. A candle that burns only at night has 0
+    /// by day, a window 0 at night.
+    pub lumens: [f32; 2],
+    /// Spot cone `(outer, inner)` in radians; `None` is a point light.
+    pub cone: Option<(f32, f32)>,
+    /// Relative flicker amplitude, 0 for none.
+    pub flicker: f32,
+}
+
+/// Linear RGB of a black body, normalised to its brightest channel.
+mod kelvin {
+    pub const K1800: [f32; 3] = [1.0, 0.209, 0.0];
+    pub const K1900: [f32; 3] = [1.0, 0.227, 0.0];
+    pub const K2200: [f32; 3] = [1.0, 0.292, 0.025];
+    pub const K2500: [f32; 3] = [1.0, 0.356, 0.065];
+    pub const K5500: [f32; 3] = [1.0, 0.839, 0.745];
+    pub const K7500: [f32; 3] = [0.831, 0.855, 1.0];
+}
+
+/// A kind of fixture that is not lit.
+const OFF: FixtureLook = FixtureLook {
+    on: false,
+    colour: [[1.0; 3]; 2],
+    lumens: [0.0; 2],
+    cone: None,
+    flicker: 0.0,
+};
+
+/// A fixture lit the same at every hour.
+const fn steady(colour: [f32; 3], lumens: [f32; 2], cone: Option<(f32, f32)>) -> FixtureLook {
+    FixtureLook {
+        on: true,
+        colour: [colour, colour],
+        lumens,
+        cone,
+        flicker: 0.0,
+    }
+}
+
+/// A fire or a flame: a spot that flickers.
+const fn fire(colour: [f32; 3], lumens: [f32; 2], cone: (f32, f32), flicker: f32) -> FixtureLook {
+    FixtureLook {
+        on: true,
+        colour: [colour, colour],
+        lumens,
+        cone: Some(cone),
+        flicker,
+    }
+}
+
+/// How a look lights rooms and how far the camera's exposure opens in one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LampLook {
+    /// A pendant, at its bulb.
+    pub pendant: FixtureLook,
+    /// A room's light where it has no pendant.
+    pub lamp: FixtureLook,
+    /// A hearth's fire.
+    pub hearth: FixtureLook,
+    /// A kitchen range's fire.
+    pub range: FixtureLook,
+    /// A candle.
+    pub candle: FixtureLook,
+    /// Daylight through a window.
+    pub window: FixtureLook,
+    /// What a full storm leaves of the window light, and its colour then.
+    pub window_storm: (f32, [f32; 3]),
+    /// Stops the exposure opens indoors, by day and by night.
+    pub open_ev: [f32; 2],
+}
+
+impl LampLook {
+    /// The lamps before the look pass, with the leaks and the shadowed disc
+    /// over the pendant fixed: a white point light at each pendant's bulb,
+    /// no fires or candles, and a neutral cone of daylight at each window.
+    pub const PLAIN: Self = Self {
+        pendant: FixtureLook {
+            on: true,
+            colour: [[1.0, 0.84, 0.66], [1.0, 0.70, 0.42]],
+            lumens: [25_000.0, 100_000.0],
+            cone: None,
+            flicker: 0.0,
+        },
+        lamp: FixtureLook {
+            on: true,
+            colour: [[1.0, 0.84, 0.66], [1.0, 0.70, 0.42]],
+            lumens: [25_000.0, 100_000.0],
+            cone: None,
+            flicker: 0.0,
+        },
+        hearth: OFF,
+        range: OFF,
+        candle: OFF,
+        window: steady(kelvin::K5500, [30_000.0, 0.0], Some((1.05, 0.35))),
+        window_storm: (0.45, [0.85, 0.87, 0.95]),
+        open_ev: [1.5, 0.5],
+    };
+
+    /// Pools of warm lamplight: a 2500 K pendant pointing down, fires that
+    /// flicker, candles at night, and cool daylight by the windows.
+    pub const SOFT: Self = Self {
+        pendant: steady(kelvin::K2500, [20_000.0, 80_000.0], Some((1.45, 1.10))),
+        lamp: steady(kelvin::K2500, [12_000.0, 45_000.0], None),
+        hearth: fire(kelvin::K1900, [14_000.0, 14_000.0], (1.45, 0.70), 0.12),
+        range: fire(kelvin::K1900, [7_000.0, 7_000.0], (1.40, 0.70), 0.10),
+        candle: fire(kelvin::K1900, [0.0, 2_500.0], (1.45, 0.90), 0.06),
+        window: steady(kelvin::K7500, [40_000.0, 0.0], Some((1.05, 0.35))),
+        window_storm: (0.45, [0.85, 0.87, 0.95]),
+        open_ev: [2.0, 1.0],
+    };
+
+    /// Soft pushed further: dimmer, redder lamps in narrower cones, and
+    /// brighter fires.
+    pub const HEAVY: Self = Self {
+        pendant: steady(kelvin::K2200, [16_000.0, 64_000.0], Some((1.40, 1.00))),
+        lamp: steady(kelvin::K2200, [10_000.0, 36_000.0], None),
+        hearth: fire(kelvin::K1800, [16_000.0, 16_000.0], (1.45, 0.70), 0.16),
+        range: fire(kelvin::K1900, [8_000.0, 8_000.0], (1.40, 0.70), 0.10),
+        candle: fire(kelvin::K1900, [0.0, 2_700.0], (1.45, 0.90), 0.06),
+        window: steady(kelvin::K7500, [34_000.0, 0.0], Some((1.05, 0.35))),
+        window_storm: (0.45, [0.85, 0.87, 0.95]),
+        open_ev: [1.8, 0.8],
+    };
+
+    /// How `kind` shines.
+    #[must_use]
+    pub fn of(&self, kind: FixtureKind) -> &FixtureLook {
+        match kind {
+            FixtureKind::Pendant => &self.pendant,
+            FixtureKind::Lamp => &self.lamp,
+            FixtureKind::Hearth => &self.hearth,
+            FixtureKind::Range => &self.range,
+            FixtureKind::Candle => &self.candle,
+            FixtureKind::Window => &self.window,
+        }
+    }
+}
+
+/// The look's lamps. The look writes it and the lights read it; it starts
+/// [`LampLook::SOFT`].
+#[derive(Resource, Clone, Copy, Debug, PartialEq)]
+pub struct Lamps(pub LampLook);
+
+impl Default for Lamps {
+    fn default() -> Self {
+        Self(LampLook::SOFT)
+    }
+}
+
+/// How many room lights a frame draws, of each kind and in all, how far
+/// away, and how many shadows they may cast.
 #[derive(Resource, Clone, Copy, Debug, PartialEq)]
 pub struct RoomLights {
     /// The most lights drawn at once.
     pub max: usize,
-    /// Metres from the camera to a room's box past which its light is off.
+    /// The most pendants and lamps.
+    pub lamps: usize,
+    /// The most hearth and range fires.
+    pub fires: usize,
+    /// The most candles.
+    pub candles: usize,
+    /// The most windows.
+    pub windows: usize,
+    /// Metres from the camera to a room's box past which its lights are off.
     /// The far pane's glow starts here, so a window lit by a real light hands
     /// over to a glowing one.
     pub reach: f32,
-    /// Whether the room the camera stands in casts shadows.
-    pub shadows: bool,
+    /// Shadow units: a spot's shadow costs one, a point light's cube three.
+    pub shadows: u32,
 }
 
 impl RoomLights {
-    /// Sixteen to 40 m with the camera's room shadowed on a desktop; eight to
-    /// 40 m with no shadows under WebGL2, which draws each light into every
-    /// fragment it reaches with no clustering to spare it.
+    /// On a desktop 28 lights to 40 m (12 lamps, 3 fires, 3 candles and 10
+    /// windows) and three spot shadows. Under WebGL2 eight (5, 1, 1 and 3)
+    /// and no shadows: it draws each light into every fragment it reaches
+    /// with no clustering to spare it, and it has no spot shadows.
     #[must_use]
     pub fn for_profile(profile: Profile) -> Self {
         match profile {
             Profile::Desktop => Self {
-                max: 16,
+                max: 28,
+                lamps: 12,
+                fires: 3,
+                candles: 3,
+                windows: 10,
                 reach: 40.0,
-                shadows: true,
+                shadows: 3,
             },
             Profile::WebGl2 => Self {
                 max: 8,
+                lamps: 5,
+                fires: 1,
+                candles: 1,
+                windows: 3,
                 reach: 40.0,
-                shadows: false,
+                shadows: 0,
             },
         }
+    }
+
+    /// The cap on `kind`.
+    #[must_use]
+    pub fn cap(&self, kind: FixtureKind) -> usize {
+        match kind {
+            FixtureKind::Pendant | FixtureKind::Lamp => self.lamps,
+            FixtureKind::Hearth | FixtureKind::Range => self.fires,
+            FixtureKind::Candle => self.candles,
+            FixtureKind::Window => self.windows,
+        }
+    }
+}
+
+/// The share of a cap `kind` draws from: pendants and lamps one, fires one.
+fn cap_group(kind: FixtureKind) -> usize {
+    match kind {
+        FixtureKind::Pendant | FixtureKind::Lamp => 0,
+        FixtureKind::Hearth | FixtureKind::Range => 1,
+        FixtureKind::Candle => 2,
+        FixtureKind::Window => 3,
     }
 }
 
 /// Bevy's default exposure, which the slice draws outdoors with.
 pub const OUTDOOR_EV: f32 = Exposure::EV100_BLENDER;
-/// How far the exposure opens indoors by day, in stops.
-pub const INDOOR_DAY_EV: f32 = 1.5;
-/// How far it opens indoors by night, when the outside is dark too.
-pub const INDOOR_NIGHT_EV: f32 = 0.5;
 /// The exposure's time constant, seconds.
 pub const ADAPT_SECONDS: f32 = 0.5;
 /// How far inside a room the camera must be to count as in it, and how far
 /// out to count as out again, so standing in a doorway does not flicker.
 pub const HYSTERESIS: f32 = 0.1;
-/// A lamp's power by day and by night, lumens. By day the sun through the
-/// windows and the indoor exposure do most of the work, and a brighter lamp
-/// blows out the walls near it; by night the lamp is all a room has, and it
-/// must outshine a moonlit facade to read as lit through the glass.
-pub const LUMENS: [f32; 2] = [25_000.0, 100_000.0];
-/// A lamp's colour by day and by night, linear RGB.
-pub const COLOURS: [[f32; 3]; 2] = [[1.0, 0.84, 0.66], [1.0, 0.70, 0.42]];
+/// How near a pendant's light its shadow starts, metres: past the far rim of
+/// its own shade, 0.25 m from the bulb, so the shade casts nothing.
+pub const PENDANT_NEAR_Z: f32 = 0.30;
 
-/// One room's lamp, a child of its structure's root.
+/// One fixture's light, a child of its structure's root.
 #[derive(Component, Clone, Debug)]
 pub struct RoomLight {
     /// The root it hangs under.
     pub root: Entity,
-    /// The room, in the root's frame.
+    /// The room it lights, in the root's frame.
     pub room: Room,
+    /// What it is and where, in the root's frame.
+    pub fixture: Fixture,
+    /// Its flicker's phase, seconds, so two fires do not flicker as one.
+    pub phase: f32,
 }
+
+/// On a building root: its furniture's placements, where they do not come
+/// from a cooked [`AshlarBuilding`]. The lights are hung from these instead.
+#[derive(Component, Clone, Debug, Default)]
+pub struct RoomFurniture(pub Vec<CookedInstance>);
+
+/// On a building root whose lights are hung.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct LightsHung;
 
 /// Whether the camera is inside a room now, with hysteresis.
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Indoors(pub bool);
 
-/// Registers the room lights for the [`Profile`] in the app, and the indoor
-/// exposure.
+/// Registers the room lights for the [`Profile`] in the app, the look's
+/// [`Lamps`], and the indoor exposure.
 pub fn plugin(app: &mut App) {
     let profile = app
         .world()
@@ -110,6 +353,7 @@ pub fn plugin(app: &mut App) {
         .copied()
         .unwrap_or(Profile::Desktop);
     app.insert_resource(RoomLights::for_profile(profile))
+        .init_resource::<Lamps>()
         .init_resource::<Indoors>()
         .add_systems(
             PostUpdate,
@@ -119,20 +363,21 @@ pub fn plugin(app: &mut App) {
         );
 }
 
-/// How far under the pendant's bulb its light hangs, metres: a quarter metre
-/// under the rim of its shade, so the shade shadows only a patch of ceiling
-/// over it, about 1.5 m across in a 2.7 m room, and not the room's walls.
+/// How far under a room's lamp point its lamp hangs where it has no pendant,
+/// metres: as far under it as a pendant's shade reaches, so it lights the
+/// ceiling and the walls alike.
 pub const UNDER_SHADE: f64 = 0.55;
 
-/// Where a room's light hangs, in its building's frame: under the pendant at
-/// [`lamp_point`], by [`UNDER_SHADE`].
+/// Where a room's lamp hangs where it has no pendant, in its building's
+/// frame: under [`lamp_point`] by [`UNDER_SHADE`].
 #[must_use]
 pub fn light_point(room: &Room) -> Vec3 {
     (lamp_point(room) - ashlar_bevy::ashlar::glam::DVec3::Y * UNDER_SHADE).as_vec3()
 }
 
-/// How far a room's lamp reaches: 1.4 times the way from where it hangs to
-/// the room's far corner, and 0.5 m more, kept between 4 and 8 m.
+/// How far a room's lamp reaches before [`LAMP_REACH`](crate::fixtures::LAMP_REACH):
+/// 1.4 times the way from where it hangs to the room's far corner, and 0.5 m
+/// more, kept between 4 and 8 m.
 ///
 /// Bevy fades a light out toward its range, by `(1 - (d / range)^4)^2`, so
 /// a range that only just reaches the corners leaves the far walls at a third
@@ -147,42 +392,118 @@ pub fn range(room: &Room) -> f32 {
     range.clamp(4.0, 8.0)
 }
 
-/// Hang a lamp in every room of each root that has just spawned near. A root
-/// that spawns again (a reload) loses its old lamps first.
+/// A spot's transform: at `at`, its `-Z` along `aim`.
+fn aimed(at: Vec3, aim: Vec3) -> Transform {
+    let up = if aim.y.abs() > 0.9 { Vec3::Z } else { Vec3::Y };
+    Transform::from_translation(at).looking_to(aim, up)
+}
+
+/// A spot light for `fixture`, unlit until [`rank_lights`] sets it.
+fn spot_light(fixture: &Fixture, cone: (f32, f32)) -> SpotLight {
+    SpotLight {
+        intensity: 0.0,
+        range: fixture.range,
+        radius: 0.05,
+        shadow_maps_enabled: false,
+        shadow_map_near_z: near_z(fixture.kind),
+        outer_angle: cone.0,
+        inner_angle: cone.1,
+        ..default()
+    }
+}
+
+/// A point light for `fixture`, unlit until [`rank_lights`] sets it.
+fn point_light(fixture: &Fixture) -> PointLight {
+    PointLight {
+        intensity: 0.0,
+        range: fixture.range,
+        radius: 0.05,
+        shadow_maps_enabled: false,
+        shadow_map_near_z: near_z(fixture.kind),
+        ..default()
+    }
+}
+
+/// Where a light's shadow starts: past the shade for a pendant.
+fn near_z(kind: FixtureKind) -> f32 {
+    if kind == FixtureKind::Pendant {
+        PENDANT_NEAR_Z
+    } else {
+        PointLight::DEFAULT_SHADOW_MAP_NEAR_Z
+    }
+}
+
+/// A flicker phase for a fixture at `at`, seconds, from its position.
+fn phase(at: Vec3) -> f32 {
+    let n = (at.x * 12.9898 + at.y * 78.233 + at.z * 37.719).sin() * 43_758.547;
+    n.fract().abs() * 10.0
+}
+
+/// Hang the lights of every root that has spawned near: one per fixture of
+/// its rooms, read from its cooked furniture (or its [`RoomFurniture`]) and
+/// its spaces. A root whose spaces change (a reload) loses its old lights
+/// first. A root whose cooked file has not loaded yet is tried again next
+/// frame.
+#[allow(clippy::type_complexity, reason = "a Bevy query names what it reads")]
 pub fn hang_lights(
     mut commands: Commands,
+    lamps: Res<Lamps>,
+    buildings: Option<Res<Assets<BakedBuildingAsset>>>,
     roots: Query<
-        (Entity, &AshlarSpaces, Option<&Children>),
-        (Added<AshlarSpaces>, Without<AshlarSpawnBeyond>),
+        (
+            Entity,
+            Ref<AshlarSpaces>,
+            Option<&AshlarBuilding>,
+            Option<&RoomFurniture>,
+            Option<&Children>,
+            Has<LightsHung>,
+        ),
+        Without<AshlarSpawnBeyond>,
     >,
     lights: Query<(), With<RoomLight>>,
 ) {
-    for (root, spaces, children) in &roots {
+    for (root, spaces, building, furniture, children, hung) in &roots {
+        if hung && !spaces.is_changed() {
+            continue;
+        }
+        let instances: &[CookedInstance] = if let Some(furniture) = furniture {
+            &furniture.0
+        } else if let Some(building) = building {
+            let Some(asset) = buildings
+                .as_ref()
+                .and_then(|assets| assets.get(&building.building))
+            else {
+                continue;
+            };
+            &asset.cooked().instances
+        } else {
+            &[]
+        };
         for child in children.into_iter().flatten() {
             if lights.contains(*child) {
                 commands.entity(*child).despawn();
             }
         }
-        for room in &spaces.rooms {
-            let at = light_point(room);
-            commands.spawn((
-                Name::new(format!("lamp {}", room.id)),
+        for fixture in fixtures(instances, &spaces) {
+            let room = spaces.rooms[fixture.room].clone();
+            let mut light = commands.spawn((
+                Name::new(format!("{:?} {}", fixture.kind, room.id)),
                 RoomLight {
                     root,
-                    room: room.clone(),
+                    room,
+                    fixture,
+                    phase: phase(fixture.at),
                 },
-                PointLight {
-                    intensity: LUMENS[0],
-                    range: range(room),
-                    radius: 0.05,
-                    shadow_maps_enabled: false,
-                    ..default()
-                },
-                Transform::from_translation(at),
+                aimed(fixture.at, fixture.aim),
                 Visibility::Hidden,
                 ChildOf(root),
             ));
+            match lamps.0.of(fixture.kind).cone {
+                Some(cone) => light.insert(spot_light(&fixture, cone)),
+                None => light.insert(point_light(&fixture)),
+            };
         }
+        commands.entity(root).insert(LightsHung);
     }
 }
 
@@ -259,85 +580,386 @@ pub fn night(hour: f32) -> f32 {
     ((0.05 - sun_elevation(hour)) / 0.15).clamp(0.0, 1.0)
 }
 
-/// Turn on the nearest lamps within reach, set their power for the hour, and
-/// give the camera's room its shadow.
+/// How far the camera moves, metres, or turns, radians, before the rooms it
+/// can see are worked out again.
+pub const SIGHT_MOVE: f32 = 0.25;
+/// See [`SIGHT_MOVE`].
+pub const SIGHT_TURN: f32 = 3.0 * std::f32::consts::PI / 180.0;
+
+/// The rooms of one building the camera can see through its open portals,
+/// from inside it or from outside through its windows and doors, kept until
+/// the camera moves [`SIGHT_MOVE`] or turns [`SIGHT_TURN`], or a door opens
+/// or shuts.
+#[derive(Debug, Default)]
+pub struct Sight {
+    root: Option<Entity>,
+    eye: Vec3,
+    forward: Vec3,
+    shut: Vec<bool>,
+    rooms: HashSet<String>,
+}
+
+impl Sight {
+    /// The rooms of `spaces`, under a root placed at `placed`, that a camera
+    /// at `camera` with `clip_from_view` sees.
+    fn rooms(
+        &mut self,
+        root: Entity,
+        (placed, spaces, shut): (&GlobalTransform, &AshlarSpaces, &[bool]),
+        camera: &GlobalTransform,
+        clip_from_view: Mat4,
+    ) -> &HashSet<String> {
+        let eye = camera.translation();
+        let forward = camera.forward().as_vec3();
+        let fresh = self.root == Some(root)
+            && self.eye.distance(eye) < SIGHT_MOVE
+            && self.forward.angle_between(forward) < SIGHT_TURN
+            && self.shut == shut;
+        if !fresh {
+            let world_from_local = Mat4::from(placed.affine());
+            let view_from_world = Mat4::from(camera.affine().inverse());
+            let clip_from_local = clip_from_view * view_from_world * world_from_local;
+            let cam_local = placed.affine().inverse().transform_point3(eye);
+            self.rooms = visible_rooms_with_shut(spaces, cam_local, &clip_from_local, shut);
+            self.root = Some(root);
+            self.eye = eye;
+            self.forward = forward;
+            self.shut = shut.to_vec();
+        }
+        &self.rooms
+    }
+}
+
+/// What [`rank_lights`] knows of one light.
+struct Ranked {
+    /// Metres from the camera to its room's box.
+    distance: f32,
+    /// Whether the camera stands in its room.
+    within: bool,
+    root: Entity,
+    /// Its room's floor, building frame.
+    floor: f64,
+    stair: bool,
+    /// Lumens and colour for the hour and the weather, flicker aside.
+    lumens: f32,
+    colour: [f32; 3],
+    /// Where it is in the world.
+    at: Vec3,
+}
+
+/// The flicker of a fire `t` seconds in, as a factor on its power.
+#[must_use]
+pub fn flicker(amplitude: f32, t: f32) -> f32 {
+    use std::f32::consts::TAU;
+    1.0 + amplitude * (0.6 * (TAU * 5.3 * t).sin() + 0.4 * (TAU * 8.9 * t + 1.7).sin())
+}
+
+/// The camera's projection: its own if it has one, the slice's otherwise.
+fn clip_from_view(projection: Option<&Projection>) -> Mat4 {
+    use bevy::camera::CameraProjection;
+    match projection {
+        Some(projection) => projection.get_clip_from_view(),
+        None => PerspectiveProjection {
+            fov: 65f32.to_radians(),
+            aspect_ratio: 1.6,
+            ..default()
+        }
+        .get_clip_from_view(),
+    }
+}
+
+/// Whether two lengths or angles differ by more than a rounding.
+fn differs(a: f32, b: f32) -> bool {
+    (a - b).abs() > 1e-4
+}
+
+/// Turn on the nearest lights within reach, as many of each kind as the
+/// budget allows, set their power and colour for the hour, the weather and
+/// the look, give shadows to the pendants of the camera's room and the rooms
+/// it sees, and cut the rest short of the camera's room.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::type_complexity,
+    clippy::implicit_hasher,
+    reason = "a Bevy system's parameters are its inputs, its `Local` its own; one pass over \
+              the lights"
+)]
 pub fn rank_lights(
+    mut commands: Commands,
     budget: Res<RoomLights>,
+    lamps: Res<Lamps>,
+    time: Res<Time>,
     day: Option<Res<DayCycle>>,
-    cameras: Query<&GlobalTransform, With<SliceCamera>>,
-    roots: Query<&GlobalTransform>,
-    mut lights: Query<(&RoomLight, &mut PointLight, &mut Visibility)>,
+    weather: Option<Res<Weather>>,
+    cameras: Query<(&GlobalTransform, Option<&Projection>), With<SliceCamera>>,
+    roots: Query<(
+        &GlobalTransform,
+        Option<&AshlarSpaces>,
+        Option<&AshlarShutPortals>,
+    )>,
+    mut lights: Query<(
+        Entity,
+        &RoomLight,
+        Option<&mut PointLight>,
+        Option<&mut SpotLight>,
+        &mut Visibility,
+    )>,
+    mut sights: Local<HashMap<Entity, Sight>>,
 ) {
-    let Some(eye) = cameras.iter().next().map(GlobalTransform::translation) else {
+    let Some((camera, projection)) = cameras.iter().next() else {
         return;
     };
+    let eye = camera.translation();
     let dark = night(day.map_or(12.0, |day| day.hour));
-    let lumens = LUMENS[0] + (LUMENS[1] - LUMENS[0]) * dark;
-    let [red, green, blue] =
-        std::array::from_fn(|k| COLOURS[0][k] + (COLOURS[1][k] - COLOURS[0][k]) * dark);
-    let colour = Color::linear_rgb(red, green, blue);
+    let storm = weather.map_or(0.0, |weather| weather.level.clamp(0.0, 1.0));
+    let look = lamps.0;
+    let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
 
-    let mut ranked: Vec<(f32, bool, Entity, f64, bool)> = Vec::new();
-    for (light, ..) in &lights {
-        let Ok(root) = roots.get(light.root) else {
-            ranked.push((f32::INFINITY, false, light.root, 0.0, false));
+    let mut ranked: Vec<Ranked> = Vec::new();
+    for (_, light, ..) in &lights {
+        let kind = light.fixture.kind;
+        let shine = look.of(kind);
+        let mut lumens = mix(shine.lumens[0], shine.lumens[1], dark);
+        let mut colour: [f32; 3] =
+            std::array::from_fn(|k| mix(shine.colour[0][k], shine.colour[1][k], dark));
+        if kind == FixtureKind::Window {
+            let (share, grey) = look.window_storm;
+            lumens *= mix(1.0, share, storm);
+            colour = std::array::from_fn(|k| mix(colour[k], grey[k], storm));
+        }
+        if !shine.on {
+            lumens = 0.0;
+        }
+        let Ok((root, ..)) = roots.get(light.root) else {
+            ranked.push(Ranked {
+                distance: f32::INFINITY,
+                within: false,
+                root: light.root,
+                floor: 0.0,
+                stair: false,
+                lumens: 0.0,
+                colour,
+                at: Vec3::ZERO,
+            });
             continue;
         };
         let p = local(root, &light.room, eye);
-        ranked.push((
-            to_box(&light.room, p),
-            inside(&light.room, p, 0.0),
-            light.root,
-            light.room.pose.translation.y,
-            light.room.id.contains("stair"),
-        ));
+        ranked.push(Ranked {
+            distance: to_box(&light.room, p),
+            within: inside(&light.room, p, 0.0),
+            root: light.root,
+            floor: light.room.pose.translation.y,
+            stair: light.room.id.contains("stair"),
+            lumens,
+            colour,
+            at: root.transform_point(light.fixture.at),
+        });
     }
     let mut order: Vec<usize> = (0..ranked.len()).collect();
-    order.sort_by(|&a, &b| ranked[a].0.total_cmp(&ranked[b].0));
+    order.sort_by(|&a, &b| ranked[a].distance.total_cmp(&ranked[b].distance));
+    let which: Vec<&RoomLight> = lights.iter().map(|(_, light, ..)| light).collect();
     // The camera's room, if it is in one: the nearest it is inside.
-    let within = order.iter().copied().find(|&index| ranked[index].1);
-    // A lamp has no shadow but the camera's, so it lights through floors and
-    // walls. Seen from inside a house, a lamp on another storey of it lights
-    // the walls of the room you stand in from above; it is left off, but for
-    // the stair's, which you look up and down the well at.
+    let within = order.iter().copied().find(|&index| ranked[index].within);
+    // The rooms of each building in reach the camera can see through open
+    // portals: from inside the camera's own, from outside through the
+    // windows and doors of the others.
+    let near: HashSet<Entity> = ranked
+        .iter()
+        .filter(|light| light.distance <= budget.reach)
+        .map(|light| light.root)
+        .collect();
+    sights.retain(|root, _| near.contains(root));
+    for &root in &near {
+        let Ok((placed, Some(spaces), shut)) = roots.get(root) else {
+            continue;
+        };
+        let shut = shut.map_or(&[][..], |shut| shut.0.as_slice());
+        sights.entry(root).or_default().rooms(
+            root,
+            (placed, spaces, shut),
+            camera,
+            clip_from_view(projection),
+        );
+    }
+    let sights = &*sights;
+    // A light without a shadow lights through floors and walls. A room the
+    // portals hide is dark, seen from inside its house or from the street.
+    // Inside a house, a lamp on another storey lights the walls of the room
+    // you stand in from above; it is left off, but for the stair's, which
+    // you look up and down the well at.
     let hidden = |index: usize| {
-        within.is_some_and(|room| {
-            let (.., root, floor, _) = ranked[room];
-            let (.., other, height, stair) = ranked[index];
-            other == root && (height - floor).abs() > 1.0 && !stair
-        })
+        let there = &ranked[index];
+        let unseen = sights
+            .get(&there.root)
+            .is_some_and(|sight| !sight.rooms.contains(&which[index].room.id));
+        unseen
+            || within.is_some_and(|room| {
+                let here = &ranked[room];
+                there.root == here.root && (there.floor - here.floor).abs() > 1.0 && !there.stair
+            })
     };
     let mut on = vec![false; ranked.len()];
     let mut drawn = 0;
+    let mut per_kind = [0_usize; 4];
     for &index in &order {
-        if drawn == budget.max || ranked[index].0 > budget.reach {
+        if drawn == budget.max || ranked[index].distance > budget.reach {
             break;
         }
-        if !hidden(index) {
-            on[index] = true;
-            drawn += 1;
+        let kind = which[index].fixture.kind;
+        let group = cap_group(kind);
+        if ranked[index].lumens < 1.0 || per_kind[group] >= budget.cap(kind) || hidden(index) {
+            continue;
+        }
+        on[index] = true;
+        per_kind[group] += 1;
+        drawn += 1;
+    }
+    // Shadows: the camera's room's pendant, then the pendants of the rooms
+    // of its house it sees, nearest first; from outside, the pendants of the
+    // rooms seen, nearest first. A spot costs one unit and a point light
+    // three.
+    let mut shadowed = vec![false; ranked.len()];
+    let mut range = which
+        .iter()
+        .map(|light| light.fixture.range)
+        .collect::<Vec<f32>>();
+    let mut units = budget.shadows;
+    let same_house =
+        |index: usize| within.is_none_or(|here| ranked[index].root == ranked[here].root);
+    let hanging = |index: usize| {
+        on[index]
+            && same_house(index)
+            && matches!(
+                which[index].fixture.kind,
+                FixtureKind::Pendant | FixtureKind::Lamp
+            )
+    };
+    let mine = |index: usize| {
+        within.is_some_and(|here| {
+            ranked[index].root == ranked[here].root && which[index].room.id == which[here].room.id
+        })
+    };
+    let first = order.iter().copied().filter(|&i| hanging(i) && mine(i));
+    let then = order.iter().copied().filter(|&i| hanging(i) && !mine(i));
+    for index in first.chain(then) {
+        let cost = if look.of(which[index].fixture.kind).cone.is_some() {
+            1
+        } else {
+            3
+        };
+        if cost <= units {
+            units -= cost;
+            shadowed[index] = true;
         }
     }
-    // The one shadowed light: the camera's room's.
-    let shadowed = within;
+    if let Some(here) = within {
+        // Every light of the camera's house that casts no shadow, whatever
+        // its kind, stops short of the camera's room, so it cannot light it
+        // through a wall. Under WebGL2, which has no shadows to give, that is
+        // every light of the rooms seen through its doors.
+        if let Ok((placed, ..)) = roots.get(ranked[here].root) {
+            let room = &which[here].room;
+            let mut dark = Vec::new();
+            for index in 0..ranked.len() {
+                if !on[index]
+                    || shadowed[index]
+                    || ranked[index].root != ranked[here].root
+                    || mine(index)
+                {
+                    continue;
+                }
+                let gap = to_box(room, local(placed, room, ranked[index].at));
+                if range[index] >= gap {
+                    range[index] = gap - 0.05;
+                    if range[index] < 0.5 {
+                        dark.push(index);
+                    }
+                }
+            }
+            for index in dark {
+                on[index] = false;
+            }
+        }
+    }
 
-    for (index, (_, mut point, mut visibility)) in lights.iter_mut().enumerate() {
+    let t = time.elapsed_secs();
+    for (index, (entity, light, point, spot, mut visibility)) in lights.iter_mut().enumerate() {
         let wanted = if on[index] {
             Visibility::Inherited
         } else {
             Visibility::Hidden
         };
         visibility.set_if_neq(wanted);
-        let shadows = budget.shadows && on[index] && shadowed == Some(index);
-        if point.shadow_maps_enabled != shadows
-            || (point.intensity - lumens).abs() > 1.0
-            || point.color != colour
-        {
-            point.shadow_maps_enabled = shadows;
-            point.intensity = lumens;
-            point.color = colour;
+        let fixture = &light.fixture;
+        let shine = look.of(fixture.kind);
+        // A look that turns a spot into a point, or back, swaps the light.
+        match (shine.cone, point.is_some(), spot.is_some()) {
+            (Some(cone), true, _) | (Some(cone), false, false) => {
+                commands
+                    .entity(entity)
+                    .remove::<PointLight>()
+                    .insert(spot_light(fixture, cone));
+                continue;
+            }
+            (None, _, true) | (None, false, false) => {
+                commands
+                    .entity(entity)
+                    .remove::<SpotLight>()
+                    .insert(point_light(fixture));
+                continue;
+            }
+            _ => {}
+        }
+        let [red, green, blue] = ranked[index].colour;
+        let colour = Color::linear_rgb(red, green, blue);
+        let lumens = ranked[index].lumens * flicker(shine.flicker, t + light.phase);
+        let shadows = shadowed[index];
+        let reach = range[index];
+        if let Some(mut point) = point {
+            if point.shadow_maps_enabled != shadows
+                || (point.intensity - lumens).abs() > 1.0
+                || point.color != colour
+                || differs(point.range, reach)
+            {
+                point.shadow_maps_enabled = shadows;
+                point.intensity = lumens;
+                point.color = colour;
+                point.range = reach;
+            }
+        } else if let Some(mut spot) = spot {
+            let (outer, inner) = shine.cone.unwrap_or((spot.outer_angle, spot.inner_angle));
+            if spot.shadow_maps_enabled != shadows
+                || (spot.intensity - lumens).abs() > 1.0
+                || spot.color != colour
+                || differs(spot.range, reach)
+                || differs(spot.outer_angle, outer)
+                || differs(spot.inner_angle, inner)
+            {
+                spot.shadow_maps_enabled = shadows;
+                spot.intensity = lumens;
+                spot.color = colour;
+                spot.range = reach;
+                spot.outer_angle = outer;
+                spot.inner_angle = inner;
+            }
         }
     }
+}
+
+/// Every room light's kind and the rooms it is in, for a test or a HUD: how
+/// many of each kind are drawn now.
+#[must_use]
+pub fn drawn_by_kind<'a>(
+    lights: impl Iterator<Item = (&'a RoomLight, &'a Visibility)>,
+) -> HashMap<FixtureKind, usize> {
+    let mut counts = HashMap::new();
+    for (light, visibility) in lights {
+        if *visibility != Visibility::Hidden {
+            *counts.entry(light.fixture.kind).or_insert(0) += 1;
+        }
+    }
+    counts
 }
 
 /// Ease the camera's exposure toward the indoor or the outdoor value; set it
@@ -351,6 +973,7 @@ pub fn adapt_exposure(
     mut commands: Commands,
     time: Res<Time>,
     day: Option<Res<DayCycle>>,
+    lamps: Res<Lamps>,
     mut indoors: ResMut<Indoors>,
     mut cameras: Query<(Entity, &GlobalTransform, Option<&mut Exposure>), With<SliceCamera>>,
     players: Query<&Player>,
@@ -371,7 +994,8 @@ pub fn adapt_exposure(
     indoors.set_if_neq(Indoors(now));
 
     let n = night(day.map_or(12.0, |day| day.hour));
-    let open = INDOOR_DAY_EV + (INDOOR_NIGHT_EV - INDOOR_DAY_EV) * n;
+    let [day_ev, night_ev] = lamps.0.open_ev;
+    let open = day_ev + (night_ev - day_ev) * n;
     let target = if now { OUTDOOR_EV - open } else { OUTDOOR_EV };
     let Some(mut exposure) = exposure else {
         commands

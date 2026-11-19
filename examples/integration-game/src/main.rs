@@ -21,23 +21,27 @@
 //! | `P` | Portal culling off and on |
 //! | `F` | Fly the camera free of the walker, `Space` and `C` up and down |
 //! | `F3` | The debug line |
+//! | `F4` | Step the look: plain, soft, heavy |
 //!
 //! `--webgl2-profile` draws with the browser's choices on a device held to
 //! WebGL2's limits, so a pipeline over them fails here as it would there.
-//! `--handheld` draws with `SurfaceQuality::HANDHELD`. `--tour <dir>` takes
-//! its 37 stills headless and exits; `--shot <name> --screenshot <path>` takes
-//! one of them, and `--screenshot <path>` with `--at X,Z`, `--yaw DEG`,
-//! `--pitch DEG`, `--lift M` (the camera above the eye), `--hour H`,
-//! `--storm 0|1` and `--doors open|shut` takes any. `--play-tour <dir>` takes
-//! the play layer's stills, with its HUD drawn, and exits. The slice's own
-//! stills run without the play layer.
+//! `--handheld` draws with `SurfaceQuality::HANDHELD`. `--look NAME` starts
+//! in that look, `soft` by default. `--tour <dir>` takes its 44 stills
+//! headless and exits, and `--shots a,b` takes only those of them; `--shot
+//! <name> --screenshot <path>` takes one, and `--screenshot <path>` with `--at
+//! X,Z`, `--yaw DEG`, `--pitch DEG`, `--lift M` (the camera above the eye),
+//! `--hour H`, `--storm 0|1` and `--doors open|shut` takes any. `--looks
+//! plain,soft,heavy` takes every still in each look into `<name>@<look>.png`
+//! and puts them side by side in `<name>.compare.png`. `--play-tour <dir>`
+//! takes the play layer's stills, with its HUD drawn, and exits. The slice's
+//! own stills run without the play layer.
 //!
 //! The play layer is one block in `main`, between `// play: begin` and
 //! `// play: end`. Delete it, `src/play/`, `pub mod play;` in `lib.rs`, and
 //! `tests/play.rs` and `tests/hud.rs`, and what is left is the bare slice.
 use ashlar_bevy::prelude::{AshlarPlugin, Bands, SurfaceQuality};
 use bevy::{asset::AssetMetaCheck, prelude::*};
-use integration_game::{ASSETS, Options, Profile, SlicePlugin, capture};
+use integration_game::{ASSETS, Options, Profile, SlicePlugin, capture, look};
 
 /// The options from the command line. An argument it does not know is
 /// ignored with a warning.
@@ -59,6 +63,21 @@ fn options() -> Options {
             "--screenshot" => options.screenshot = arguments.next().map(PathBuf::from),
             "--tour" => options.tour = arguments.next().map(PathBuf::from),
             "--play-tour" => options.play_tour = arguments.next().map(PathBuf::from),
+            "--look" => options.look = arguments.next(),
+            "--looks" | "--shots" => {
+                let names: Vec<String> = arguments
+                    .next()
+                    .unwrap_or_default()
+                    .split(',')
+                    .map(|name| name.trim().to_owned())
+                    .filter(|name| !name.is_empty())
+                    .collect();
+                if argument == "--looks" {
+                    options.looks = names;
+                } else {
+                    options.shots = names;
+                }
+            }
             "--shot" => {
                 let name = arguments.next().unwrap_or_default();
                 shot = Shot::named(&name);
@@ -232,7 +251,14 @@ fn main() {
         },
         SlicePlugin { profile, headless },
     ));
+    if let Some(name) = &options.look {
+        let mut looks = app.world_mut().resource_mut::<look::Looks>();
+        if !looks.select(name) {
+            warn!("no look called {name:?}; the looks are {:?}", looks.names());
+        }
+    }
     let captures = options.captures();
+    app.insert_resource(capture::Compares::new(options.compares()));
     // play: begin. The game on top, and its stills under `--play-tour`. The
     // slice's own stills run without it, so they draw what they always drew.
     // The crate documentation says what goes with this block when it goes.

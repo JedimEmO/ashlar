@@ -46,28 +46,30 @@ pub const HOUSE_DOORS: [[f32; 2]; 4] = [[14.0, 70.1], [55.0, 94.4], [56.0, 71.5]
 pub type View = (&'static str, [f32; 2], [f32; 2], u32);
 
 /// The views of the houses and of the green's cottage, by name: from inside
-/// each looking out of a window, from outside that window looking in, and a
-/// room of each kind.
-pub const HOUSE_VIEWS: [View; 19] = [
+/// each looking out of a window, from outside that window looking in, a room
+/// of each kind, a floor the morning sun falls on and a hearth.
+pub const HOUSE_VIEWS: [View; 21] = [
     ("baker-door", [14.0, 67.1], [14.0, 75.0], 0),
     ("baker-window-out", [10.28, 76.15], [9.08, 76.15], 0),
     ("baker-window-in", [5.08, 76.15], [9.8, 76.15], 0),
     ("baker-bath", [18.4, 73.5], [17.1, 71.9], 1),
-    ("stone-kitchen", [54.65, 99.8], [50.05, 98.9], 0),
-    ("stone-bedroom", [52.715, 101.2], [52.75, 104.1], 1),
-    ("stone-window-out", [50.73, 102.3], [49.53, 102.3], 0),
-    ("stone-window-in", [45.53, 102.3], [50.25, 102.3], 0),
-    ("stone-bath", [57.25, 97.9], [60.25, 97.1], 1),
-    ("stone-store", [57.25, 97.15], [60.45, 96.9], 0),
-    ("cottage-living", [55.875, 75.7], [52.875, 78.3], 0),
+    ("stone-kitchen", [57.15, 98.6], [60.15, 99.6], 0),
+    ("stone-bedroom", [53.85, 100.2], [52.85, 103.2], 1),
+    ("stone-window-out", [55.47, 102.725], [56.67, 102.725], 0),
+    ("stone-window-in", [60.67, 102.725], [55.95, 102.725], 0),
+    ("stone-bath", [50.45, 98.9], [51.05, 96.4], 1),
+    ("stone-store", [51.25, 98.0], [49.85, 96.6], 0),
+    ("cottage-living", [55.875, 76.9], [52.875, 78.3], 0),
     ("cottage-window-out", [56.0, 77.82], [56.0, 79.02], 0),
     ("cottage-window-in", [56.0, 83.02], [56.0, 77.7], 0),
-    ("brick-stair", [16.685, 48.65], [19.95, 47.8], 0),
-    ("brick-study", [15.03, 47.8], [11.45, 47.8], 1),
-    ("brick-window-out", [12.63, 44.7], [11.43, 44.7], 0),
-    ("brick-window-in", [7.43, 44.7], [12.85, 44.7], 0),
+    ("brick-stair", [12.6, 47.35], [12.6, 44.55], 0),
+    ("brick-study", [12.25, 48.45], [13.05, 50.45], 1),
+    ("brick-window-out", [12.63, 49.301], [11.43, 49.301], 0),
+    ("brick-window-in", [7.43, 49.301], [12.85, 49.301], 0),
     ("adobe-inside", [40.865, 87.942], [41.338, 86.414], 0),
     ("adobe-in-night", [42.52, 82.592], [41.338, 86.414], 0),
+    ("sun-patch", [12.4, 74.0], [11.3, 72.5], 0),
+    ("hearth", [55.75, 100.4], [55.75, 103.6], 0),
 ];
 
 /// The house view called `name`.

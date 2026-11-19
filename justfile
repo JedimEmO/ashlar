@@ -194,11 +194,18 @@ slice *args:
     cargo run --release -p integration-content
     cargo run --release -p integration-game -- {{args}}
 
-# The template game's nine tour stills into target/slice/tour, headless.
-[doc("The template game's nine tour stills into target/slice/tour, headless.")]
+# The template game's 44 tour stills into target/slice/tour, headless.
+[doc("The template game's 44 tour stills into target/slice/tour, headless.")]
 slice-tour *args:
     cargo run --release -p integration-content
     cargo run --release -p integration-game -- --tour target/slice/tour {{args}}
+
+# The tour in each look, plain, soft and heavy, into target/slice/looks:
+# `<still>@<look>.png` and the three side by side in `<still>.compare.png`.
+# `just slice-looks --shots stone-kitchen,green` takes only those.
+[doc("The template game's tour in each look, with side-by-side stills, into target/slice/looks.")]
+slice-looks *args:
+    cargo run --release -p integration-game -- --tour target/slice/looks --looks plain,soft,heavy {{args}}
 
 # The template game for the browser: the content step with its
 # block-compressed copy, then trunk into target/slice/dist with the assets

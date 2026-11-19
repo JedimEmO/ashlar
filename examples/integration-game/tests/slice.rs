@@ -4,29 +4,31 @@
 use std::sync::Arc;
 
 use ashlar_bevy::{
-    ashlar::{Axis, JointKind, Room, prop::PropCollider},
+    ashlar::{Axis, JointKind, prop::PropCollider},
     prelude::{
-        AshlarAtmosphere, AshlarBroken, AshlarCollider, AshlarColliders, AshlarJoint,
-        AshlarJointColliders, AshlarSkyMaterial, AshlarSpaces, AshlarSpawnBeyond, AshlarSpawned,
+        AshlarAtmosphere, AshlarBroken, AshlarCollider, AshlarColliders, AshlarFilm,
+        AshlarInteriorLight, AshlarJoint, AshlarJointColliders, AshlarSkyMaterial,
+        AshlarSpawnBeyond, AshlarSpawned, AtmosphereKeyLight,
     },
 };
 use bevy::{
-    camera::Exposure,
+    core_pipeline::tonemapping::Tonemapping,
     ecs::system::RunSystemOnce,
     light::{CascadeShadowConfig, GeneratedEnvironmentMapLight},
     math::DVec3,
     pbr::ScreenSpaceAmbientOcclusion,
     post_process::bloom::Bloom,
     prelude::*,
+    render::view::ColorGrading,
     time::TimeUpdateStrategy,
     transform::TransformPlugin,
 };
 use integration_game::{
-    Profile, SliceCamera,
+    Options, Profile, SliceCamera,
     colliders::{self, Collisions, Player},
     doors::{self, DoorInReach},
-    lights::{self, RoomLight},
-    sky::DayCycle,
+    look::{self, Look, Looks},
+    sky::{self, DayCycle, Weather},
     spawn_view,
     walk::Shape,
 };
@@ -34,6 +36,7 @@ use integration_game::{
 fn view(profile: Profile) -> (App, Entity) {
     let mut app = App::new();
     app.add_plugins(MinimalPlugins)
+        .insert_resource(profile)
         .init_resource::<Assets<Image>>()
         .init_resource::<Assets<Mesh>>()
         .init_resource::<Assets<AshlarSkyMaterial>>();
@@ -70,13 +73,6 @@ fn the_webgl2_profile_asks_for_nothing_webgl2_lacks() {
     assert!(!camera.contains::<bevy::camera::Hdr>());
     assert!(!camera.contains::<Bloom>());
     assert_eq!(camera.get::<Msaa>(), Some(&Msaa::Off));
-    // The room lights cast no shadow under WebGL2, even the one the camera
-    // stands in.
-    let shadows = lit(Profile::WebGl2, 30)
-        .iter()
-        .filter(|light| light.2)
-        .count();
-    assert_eq!(shadows, 0, "a room light casts shadows under WebGL2");
     let lights: Vec<usize> = app
         .world_mut()
         .query_filtered::<&CascadeShadowConfig, With<DirectionalLight>>()
@@ -91,18 +87,397 @@ fn the_webgl2_profile_asks_for_nothing_webgl2_lacks() {
     assert_eq!(count, 1, "WebGL2 draws one directional light");
     assert_eq!(lights, vec![1], "one cascade");
 
-    // The desktop's camera asks for both, so the test sees the difference.
-    let (mut app, camera) = view(Profile::Desktop);
+    // The desktop's camera asks for them, so the test sees the difference.
+    let (app, camera) = view(Profile::Desktop);
     let entity = app.world().entity(camera);
     assert!(entity.contains::<ScreenSpaceAmbientOcclusion>());
     assert!(entity.contains::<GeneratedEnvironmentMapLight>());
     assert!(entity.contains::<bevy::camera::Hdr>());
-    let count = app
-        .world_mut()
+    assert!(
+        entity.contains::<Bloom>(),
+        "soft blooms by day on a desktop"
+    );
+}
+
+/// How many directional lights `app` has.
+fn directional_lights(app: &mut App) -> usize {
+    app.world_mut()
         .query::<&DirectionalLight>()
         .iter(app.world())
-        .count();
-    assert_eq!(count, 2);
+        .count()
+}
+
+#[test]
+fn the_fill_light_is_gone() {
+    for profile in [Profile::Desktop, Profile::WebGl2] {
+        let (mut app, _) = view(profile);
+        assert_eq!(directional_lights(&mut app), 1, "{profile:?}: the sun only");
+        let fills = app
+            .world_mut()
+            .query::<&ashlar_bevy::prelude::AtmosphereFillLight>()
+            .iter(app.world())
+            .count();
+        assert_eq!(fills, 0, "{profile:?}");
+    }
+}
+
+/// The view for `profile` with the sky and the looks running, the day stopped
+/// at `hour` and the storm at `storm`.
+fn looking(profile: Profile, hour: f32, storm: bool) -> (App, Entity) {
+    let (mut app, camera) = view(profile);
+    app.insert_resource(TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_secs_f64(1.0 / 60.0),
+    ))
+    .init_resource::<ButtonInput<KeyCode>>()
+    .add_plugins((sky::plugin, look::plugin))
+    .insert_resource(DayCycle {
+        hour,
+        running: false,
+        ..DayCycle::default()
+    })
+    .insert_resource(Weather::settled(storm));
+    (app, camera)
+}
+
+fn tonemapping(app: &App, camera: Entity) -> Option<Tonemapping> {
+    app.world().get::<Tonemapping>(camera).copied()
+}
+
+#[test]
+fn the_soft_look_is_the_default() {
+    for profile in [Profile::Desktop, Profile::WebGl2] {
+        let (mut app, camera) = looking(profile, 12.0, false);
+        assert_eq!(app.world().resource::<Looks>().look().name, "soft");
+        assert_eq!(
+            tonemapping(&app, camera),
+            Some(Tonemapping::TonyMcMapface),
+            "{profile:?}: the camera is spawned soft"
+        );
+        app.update();
+        assert_eq!(
+            tonemapping(&app, camera),
+            Some(Tonemapping::TonyMcMapface),
+            "{profile:?}: frame 1"
+        );
+        assert_eq!(
+            app.world().get::<AshlarFilm>(camera),
+            Some(&Look::soft(profile).film)
+        );
+    }
+}
+
+#[test]
+fn f4_steps_through_the_looks_and_wraps() {
+    let (mut app, camera) = looking(Profile::Desktop, 12.0, false);
+    app.update();
+    for (name, tone, film) in [
+        (
+            "heavy",
+            Tonemapping::AgX,
+            Look::heavy(Profile::Desktop).film,
+        ),
+        ("plain", Tonemapping::AcesFitted, AshlarFilm::OFF),
+        (
+            "soft",
+            Tonemapping::TonyMcMapface,
+            Look::soft(Profile::Desktop).film,
+        ),
+    ] {
+        press(&mut app, KeyCode::F4);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .clear();
+        app.update();
+        assert_eq!(app.world().resource::<Looks>().look().name, name);
+        assert_eq!(tonemapping(&app, camera), Some(tone), "{name}");
+        assert_eq!(app.world().get::<AshlarFilm>(camera), Some(&film), "{name}");
+    }
+}
+
+/// Whether two grades are the same, field by field: `ColorGrading` has no
+/// `PartialEq`.
+fn same_grade(a: &ColorGrading, b: &ColorGrading) -> bool {
+    format!("{a:?}") == format!("{b:?}")
+}
+
+#[test]
+fn plain_keeps_today_s_tone() {
+    for profile in [Profile::Desktop, Profile::WebGl2] {
+        let plain = Look::plain(profile);
+        assert_eq!(plain.name, "plain");
+        assert_eq!(plain.tonemapping, Tonemapping::AcesFitted);
+        assert!(same_grade(&plain.grade, &ColorGrading::default()));
+        assert_eq!(plain.film, AshlarFilm::OFF);
+        assert!(plain.bloom[0].is_none(), "no bloom by day");
+        assert_eq!(plain.haze, [1.0; 3]);
+        assert_eq!(plain.interior_at(0.0, 0.0).bounce, [0.0; 3]);
+        // And the other two are not plain.
+        for other in [Look::soft(profile), Look::heavy(profile)] {
+            assert_ne!(other.tonemapping, plain.tonemapping);
+            assert!(!same_grade(&other.grade, &plain.grade), "{}", other.name);
+            assert_ne!(other.film, AshlarFilm::OFF, "{}", other.name);
+        }
+    }
+    // The grade on the camera follows: plain clears it.
+    let (mut app, camera) = looking(Profile::Desktop, 12.0, false);
+    app.world_mut().resource_mut::<Looks>().select("plain");
+    app.update();
+    let grade = app.world().get::<ColorGrading>(camera).expect("a grade");
+    assert!(same_grade(grade, &ColorGrading::default()));
+    assert!(!app.world().entity(camera).contains::<Bloom>());
+}
+
+#[test]
+fn every_look_on_webgl2_asks_for_nothing_the_profile_lacks() {
+    for name in ["plain", "soft", "heavy"] {
+        for hour in [12.0, 23.0] {
+            let (mut app, camera) = looking(Profile::WebGl2, hour, false);
+            assert!(app.world_mut().resource_mut::<Looks>().select(name));
+            for _ in 0..3 {
+                app.update();
+            }
+            let entity = app.world().entity(camera);
+            let at = format!("{name} at {hour}");
+            assert!(!entity.contains::<Bloom>(), "{at}");
+            assert!(!entity.contains::<bevy::camera::Hdr>(), "{at}");
+            assert!(!entity.contains::<ScreenSpaceAmbientOcclusion>(), "{at}");
+            assert!(
+                !entity.contains::<bevy::core_pipeline::prepass::DepthPrepass>(),
+                "{at}"
+            );
+            assert!(
+                !entity.contains::<bevy::core_pipeline::prepass::NormalPrepass>(),
+                "{at}"
+            );
+            assert_eq!(
+                tonemapping(&app, camera),
+                Some(
+                    Looks::for_profile(Profile::WebGl2)
+                        .all
+                        .iter()
+                        .find(|l| l.name == name)
+                        .map(|l| l.tonemapping)
+                        .expect("a look")
+                ),
+                "{at}"
+            );
+            assert_eq!(directional_lights(&mut app), 1, "{at}");
+        }
+    }
+    // On a desktop the night blooms in every look.
+    for name in ["plain", "soft", "heavy"] {
+        let (mut app, camera) = looking(Profile::Desktop, 23.0, false);
+        app.world_mut().resource_mut::<Looks>().select(name);
+        app.update();
+        assert!(app.world().entity(camera).contains::<Bloom>(), "{name}");
+    }
+}
+
+/// The sun's illuminance, whether it casts shadows, and the illuminance the
+/// sky alone would give it.
+fn sun(app: &mut App) -> (f32, bool, f32) {
+    let atmosphere = *app.world().resource::<AshlarAtmosphere>();
+    let wetness = app
+        .world()
+        .get_resource::<ashlar_bevy::prelude::AshlarWetness>()
+        .copied();
+    let (config, light) = app
+        .world_mut()
+        .query::<(&AtmosphereKeyLight, &DirectionalLight)>()
+        .single(app.world())
+        .map(|(c, l)| (*c, l.shadow_maps_enabled))
+        .expect("one sun");
+    (
+        config.fixed_illuminance.expect("the look sets the key"),
+        light,
+        atmosphere.key_illuminance(wetness),
+    )
+}
+
+#[test]
+fn a_storm_dims_the_sun_and_drops_its_shadow() {
+    let (mut app, _) = looking(Profile::Desktop, 12.0, true);
+    for _ in 0..3 {
+        app.update();
+    }
+    let (key, shadows, sky) = sun(&mut app);
+    assert!(key <= 0.15 * sky, "storm key {key} of {sky}");
+    assert!(!shadows, "a storm casts no sun shadow");
+
+    let (mut app, _) = looking(Profile::Desktop, 12.0, false);
+    for _ in 0..3 {
+        app.update();
+    }
+    let (key, shadows, sky) = sun(&mut app);
+    assert!((key - sky).abs() < 1.0, "dry key {key} of {sky}");
+    assert!(shadows);
+}
+
+#[test]
+fn windows_glow_by_night_only() {
+    let (mut app, _) = looking(Profile::Desktop, 12.0, false);
+    for _ in 0..3 {
+        app.update();
+    }
+    let noon = *app.world().resource::<AshlarInteriorLight>();
+    assert!(noon.window_glow.abs() < 1e-6, "{noon:?}");
+    app.world_mut().resource_mut::<DayCycle>().hour = 23.0;
+    // Past the quarter second between writes.
+    for _ in 0..20 {
+        app.update();
+    }
+    let night = *app.world().resource::<AshlarInteriorLight>();
+    assert!((night.window_glow - 1.0).abs() < 1e-6, "{night:?}");
+    let blue_over_red = |light: &AshlarInteriorLight| light.bounce[2] / light.bounce[0];
+    assert!(
+        blue_over_red(&night) < blue_over_red(&noon),
+        "the night's bounce is warmer: {night:?} against {noon:?}"
+    );
+    assert!(night.mapped_room_light > noon.mapped_room_light);
+}
+
+#[test]
+fn haze_thickens_with_the_look() {
+    let density = |look: &Look, storm: f32| sky::atmosphere_at(12.0, storm, look.haze).mist_density;
+    let looks = Looks::for_profile(Profile::Desktop);
+    let [plain, soft, heavy] = [0, 1, 2].map(|k| &looks.all[k]);
+    assert!(density(plain, 0.0) < density(soft, 0.0));
+    assert!(density(soft, 0.0) < density(heavy, 0.0));
+    for look in [plain, soft, heavy] {
+        assert!(density(look, 1.0) > density(look, 0.0), "{}", look.name);
+        // A full storm takes the look's storm gain, not its day's.
+        let storm = AshlarAtmosphere::overcast_storm().mist_density * look.haze[2];
+        assert!(
+            (density(look, 1.0) - storm).abs() < 1e-7,
+            "{}: {} against {storm}",
+            look.name,
+            density(look, 1.0)
+        );
+    }
+    // The sky's own mist under plain.
+    assert!((density(plain, 0.0) - AshlarAtmosphere::day().mist_density).abs() < 1e-7);
+    // And the running app writes the look's mist.
+    let (mut app, _) = looking(Profile::Desktop, 12.0, false);
+    app.world_mut().resource_mut::<Looks>().select("heavy");
+    app.update();
+    let written = app.world().resource::<AshlarAtmosphere>().mist_density;
+    assert!((written - density(heavy, 0.0)).abs() < 1e-7, "{written}");
+}
+
+#[test]
+fn the_tour_takes_each_shot_in_each_look() {
+    let options = Options {
+        tour: Some("tour".into()),
+        looks: vec!["plain".into(), "soft".into()],
+        ..Options::default()
+    };
+    let shots = integration_game::capture::tour();
+    let captures = options.captures();
+    assert_eq!(captures.len(), 2 * shots.len());
+    for (shot, path) in &captures {
+        let name = path.file_name().and_then(|n| n.to_str()).expect("a name");
+        let look = shot.look.as_deref().expect("a look");
+        assert!(
+            name.ends_with("@plain.png") || name.ends_with("@soft.png"),
+            "{name}"
+        );
+        assert_eq!(name, format!("{}@{look}.png", shot.name));
+    }
+    // Each shot's looks one after the other.
+    for pair in captures.chunks(2) {
+        assert_eq!(pair[0].0.name, pair[1].0.name);
+        assert_eq!(pair[0].0.look.as_deref(), Some("plain"));
+        assert_eq!(pair[1].0.look.as_deref(), Some("soft"));
+    }
+    let compares = options.compares();
+    assert_eq!(compares.len(), shots.len());
+    for (compare, shot) in compares.iter().zip(&shots) {
+        assert_eq!(
+            compare.path,
+            std::path::Path::new("tour").join(format!("{}.compare.png", shot.name))
+        );
+        assert_eq!(compare.stills.len(), 2);
+    }
+    // One look writes no compare, and no look is the plain tour.
+    let one = Options {
+        looks: vec!["soft".into()],
+        ..options.clone()
+    };
+    assert_eq!(one.compares(), Vec::new());
+    let none = Options {
+        looks: Vec::new(),
+        ..options
+    };
+    assert_eq!(none.captures().len(), shots.len());
+    assert!(none.captures().iter().all(|(shot, _)| shot.look.is_none()));
+}
+
+#[test]
+fn the_tour_names_every_shot_once_and_the_new_ones() {
+    let names: Vec<String> = integration_game::capture::tour()
+        .into_iter()
+        .map(|shot| shot.name)
+        .collect();
+    assert_eq!(names.len(), 44);
+    let mut unique = names.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), names.len(), "a name twice");
+    for name in [
+        "stone-kitchen-night",
+        "cottage-living-night",
+        "sun-patch",
+        "hearth-night",
+        "brick-stair-night",
+        "handover-58-day",
+        "handover-62-day",
+    ] {
+        assert!(names.iter().any(|n| n == name), "{name}");
+    }
+}
+
+#[test]
+fn side_by_side_puts_the_stills_left_to_right() {
+    use bevy::{
+        asset::RenderAssetUsages,
+        render::render_resource::{Extent3d, TextureDimension, TextureFormat},
+    };
+    let flat = |value: u8| {
+        Image::new_fill(
+            Extent3d {
+                width: 3,
+                height: 2,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            &[value, value, value, 255],
+            TextureFormat::Rgba8UnormSrgb,
+            RenderAssetUsages::default(),
+        )
+    };
+    let (a, b) = (flat(10), flat(200));
+    let joined = integration_game::capture::side_by_side(&[&a, &b]).expect("joined");
+    assert_eq!((joined.width(), joined.height()), (6, 2));
+    let data = joined.data.expect("data");
+    for y in 0..2 {
+        for x in 0..6 {
+            let wanted = if x < 3 { 10 } else { 200 };
+            assert_eq!(data[(y * 6 + x) * 4], wanted, "({x}, {y})");
+        }
+    }
+    let small = Image::new_fill(
+        Extent3d {
+            width: 2,
+            height: 2,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        &[0, 0, 0, 255],
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::default(),
+    );
+    assert!(integration_game::capture::side_by_side(&[&a, &small]).is_none());
 }
 
 fn hinge() -> JointKind {
@@ -424,220 +799,5 @@ fn the_walker_waits_for_ground_that_has_not_arrived() {
         app.world().get::<Transform>(entity).map(|t| t.translation),
         feet(&app).map(|f| f.0),
         "the player's transform is its feet"
-    );
-}
-
-/// An app with the room lights for `profile` and a clock at 60 Hz, the day
-/// stopped at `hour`, and a camera at `eye`.
-fn lighting(profile: Profile, hour: f32, eye: Vec3) -> (App, Entity) {
-    let mut app = App::new();
-    app.add_plugins((MinimalPlugins, TransformPlugin))
-        .insert_resource(TimeUpdateStrategy::ManualDuration(
-            std::time::Duration::from_secs_f64(1.0 / 60.0),
-        ))
-        .insert_resource(profile)
-        .insert_resource(DayCycle {
-            hour,
-            running: false,
-            ..DayCycle::default()
-        })
-        .add_plugins(lights::plugin);
-    let camera = app
-        .world_mut()
-        .spawn((SliceCamera, Transform::from_translation(eye)))
-        .id();
-    (app, camera)
-}
-
-/// A root at `at` holding one room 3 m by 2.6 m by 3 m from its origin.
-fn room_at(app: &mut App, id: &str, at: Vec3) -> Entity {
-    app.world_mut()
-        .spawn((
-            Transform::from_translation(at),
-            AshlarSpaces {
-                rooms: vec![Room::new(id, [3.0, 2.6, 3.0])],
-                portals: Vec::new(),
-            },
-        ))
-        .id()
-}
-
-/// `count` rooms in a row along `+X` every 2.5 m, the camera standing in the
-/// first; after two frames, each light's root's `x`, whether it is drawn and
-/// whether it casts shadows.
-fn lit(profile: Profile, count: usize) -> Vec<(f32, bool, bool)> {
-    let (mut app, _) = lighting(profile, 12.0, Vec3::new(1.5, 1.6, 1.5));
-    for index in 0..count {
-        #[expect(clippy::cast_precision_loss, reason = "a few rooms")]
-        let x = index as f32 * 2.5;
-        room_at(&mut app, &format!("room-{index}"), Vec3::new(x, 0.0, 0.0));
-    }
-    app.update();
-    app.update();
-    let mut lights: Vec<(f32, bool, bool)> = app
-        .world_mut()
-        .query::<(&RoomLight, &PointLight, &Visibility, &ChildOf)>()
-        .iter(app.world())
-        .map(|(_, point, visibility, parent)| {
-            let x = app
-                .world()
-                .get::<Transform>(parent.parent())
-                .map_or(f32::NAN, |t| t.translation.x);
-            (
-                x,
-                *visibility != Visibility::Hidden,
-                point.shadow_maps_enabled,
-            )
-        })
-        .collect();
-    lights.sort_by(|a, b| a.0.total_cmp(&b.0));
-    lights
-}
-
-#[test]
-fn room_lights_keep_to_their_budget() {
-    for (profile, drawn, shadowed) in [(Profile::Desktop, 16, 1), (Profile::WebGl2, 8, 0)] {
-        let lights = lit(profile, 30);
-        assert_eq!(lights.len(), 30, "{profile:?}: one light per room");
-        let on: Vec<f32> = lights.iter().filter(|l| l.1).map(|l| l.0).collect();
-        assert_eq!(on.len(), drawn, "{profile:?}: {on:?} drawn");
-        // The nearest are the ones drawn: the first `drawn` along the row.
-        let nearest: Vec<f32> = lights.iter().take(drawn).map(|l| l.0).collect();
-        assert_eq!(on, nearest, "{profile:?}");
-        let casting: Vec<f32> = lights.iter().filter(|l| l.2).map(|l| l.0).collect();
-        assert_eq!(
-            casting.len(),
-            shadowed,
-            "{profile:?}: {casting:?} cast shadows"
-        );
-        if shadowed == 1 {
-            assert_eq!(casting, vec![0.0], "the camera's own room casts");
-        }
-    }
-    // None past the reach: ten rooms 45 m off.
-    let (mut app, _) = lighting(Profile::Desktop, 12.0, Vec3::ZERO);
-    for index in 0..10 {
-        #[expect(clippy::cast_precision_loss, reason = "a few rooms")]
-        let z = 45.0 + index as f32 * 3.0;
-        room_at(&mut app, &format!("far-{index}"), Vec3::new(0.0, 0.0, z));
-    }
-    app.update();
-    app.update();
-    let drawn = app
-        .world_mut()
-        .query::<(&RoomLight, &Visibility)>()
-        .iter(app.world())
-        .filter(|(_, visibility)| **visibility != Visibility::Hidden)
-        .count();
-    assert_eq!(drawn, 0, "a room 45 m off is lit");
-}
-
-#[test]
-fn the_exposure_shifts_indoors_and_back() {
-    let outside = Vec3::new(-5.0, 1.6, 1.5);
-    let inside = Vec3::new(1.5, 1.6, 1.5);
-    for (hour, open) in [
-        (12.0, lights::INDOOR_DAY_EV),
-        (0.0, lights::INDOOR_NIGHT_EV),
-    ] {
-        let (mut app, camera) = lighting(Profile::Desktop, hour, outside);
-        room_at(&mut app, "hall", Vec3::ZERO);
-        let ev = |app: &App| app.world().get::<Exposure>(camera).map(|e| e.ev100);
-        for _ in 0..30 {
-            app.update();
-        }
-        assert_eq!(ev(&app), Some(lights::OUTDOOR_EV), "outside at {hour}");
-        app.world_mut()
-            .get_mut::<Transform>(camera)
-            .expect("the camera")
-            .translation = inside;
-        // Two seconds: four time constants.
-        for _ in 0..120 {
-            app.update();
-        }
-        let indoors = ev(&app).expect("an exposure");
-        let wanted = lights::OUTDOOR_EV - open;
-        assert!(
-            (indoors - wanted).abs() < 0.05,
-            "inside at {hour}: ev100 {indoors}, wanted {wanted}"
-        );
-        app.world_mut()
-            .get_mut::<Transform>(camera)
-            .expect("the camera")
-            .translation = outside;
-        for _ in 0..120 {
-            app.update();
-        }
-        let back = ev(&app).expect("an exposure");
-        assert!(
-            (back - lights::OUTDOOR_EV).abs() < 0.05,
-            "back outside at {hour}: ev100 {back}"
-        );
-    }
-}
-
-#[test]
-fn a_room_light_hangs_under_the_pendant_and_reaches_its_corners() {
-    let (mut app, _) = lighting(Profile::Desktop, 12.0, Vec3::new(1.5, 1.6, 1.5));
-    let root = room_at(&mut app, "hall", Vec3::new(10.0, 2.0, 0.0));
-    app.update();
-    app.update();
-    let (point, at) = app
-        .world_mut()
-        .query::<(&PointLight, &GlobalTransform, &ChildOf)>()
-        .iter(app.world())
-        .find(|(.., parent)| parent.parent() == root)
-        .map(|(point, at, _)| (*point, at.translation()))
-        .expect("a light under the root");
-    // The middle of the room's box, under the pendant hung 0.55 m under its
-    // 2.6 m ceiling, by the shade's depth.
-    #[expect(clippy::cast_possible_truncation, reason = "metres")]
-    let under = (2.6 - 0.55 - lights::UNDER_SHADE) as f32;
-    assert!(
-        at.distance(Vec3::new(11.5, 2.0 + under, 1.5)) < 1e-4,
-        "{at}"
-    );
-    assert!((4.0..=8.0).contains(&point.range), "{}", point.range);
-    // It reaches the room's far corners with room to spare.
-    assert!(point.range >= 1.3 * (1.5_f32.hypot(1.5)).hypot(under));
-}
-
-#[test]
-fn inside_a_house_its_other_storeys_lamps_stay_off_but_the_stairs() {
-    let (mut app, _) = lighting(Profile::Desktop, 12.0, Vec3::new(1.5, 1.6, 1.5));
-    let place = |y: f64, x: f64| ashlar_bevy::ashlar::Pose::at([x, y, 0.0]);
-    let rooms = vec![
-        Room::new("s0-hall", [3.0, 2.6, 3.0]).placed(place(0.0, 0.0)),
-        Room::new("s0-living", [3.0, 2.6, 3.0]).placed(place(0.0, 3.2)),
-        Room::new("s1-bed", [3.0, 2.6, 3.0]).placed(place(2.9, 0.0)),
-        Room::new("stair-1", [3.0, 2.6, 3.0]).placed(place(2.9, 3.2)),
-    ];
-    let house = app
-        .world_mut()
-        .spawn((
-            Transform::IDENTITY,
-            AshlarSpaces {
-                rooms,
-                portals: Vec::new(),
-            },
-        ))
-        .id();
-    // A neighbour's upper room, outside this house, stays lit.
-    room_at(&mut app, "next-door", Vec3::new(0.0, 2.9, 8.0));
-    app.update();
-    app.update();
-    let drawn: Vec<String> = app
-        .world_mut()
-        .query::<(&RoomLight, &Visibility)>()
-        .iter(app.world())
-        .filter(|(_, visibility)| **visibility != Visibility::Hidden)
-        .map(|(light, _)| light.room.id.clone())
-        .collect();
-    let mut drawn = drawn;
-    drawn.sort();
-    assert_eq!(
-        drawn,
-        ["next-door", "s0-hall", "s0-living", "stair-1"],
-        "{house}"
     );
 }

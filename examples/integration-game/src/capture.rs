@@ -4,12 +4,18 @@
 //! `--tour <dir>` takes the [`tour`] shots into `<dir>/<name>.png` and
 //! exits; `--shot <name> --screenshot <path>` takes one; and `--screenshot
 //! <path>` with `--at`, `--yaw`, `--pitch`, `--hour`, `--storm` and `--doors`
-//! takes any. Each shot moves the player, stops the day at its hour and sets
-//! the weather at once, then waits as the loading screen does (every chunk in
-//! range revealed, every root spawned, every worn map loaded) and for no
-//! pipeline to be compiling, then for 30 frames, and captures. A shot not
-//! ready after 6,000 frames fails the run.
+//! takes any. Each shot turns on its look, moves the player, stops the day at
+//! its hour and sets the weather at once, then waits as the loading screen
+//! does (every chunk in range revealed, every root spawned, every worn map
+//! loaded) and for no pipeline to be compiling, then for 30 frames, and
+//! captures. A shot not ready after 6,000 frames fails the run.
+//!
+//! `--looks plain,soft,heavy` takes each still once in each look, one still's
+//! looks after another, into `<name>@<look>.png`, and then writes
+//! `<name>.compare.png` with the looks side by side, left to right in the
+//! order given, each at full size.
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::{
         Arc,
@@ -19,10 +25,11 @@ use std::{
 
 use ashlar_bevy::prelude::AshlarJoint;
 use bevy::{
+    asset::RenderAssetUsages,
     prelude::*,
     render::{
         Render, RenderApp, RenderSystems,
-        render_resource::{PipelineCache, PipelineDescriptor},
+        render_resource::{Extent3d, PipelineCache, PipelineDescriptor, TextureDimension},
         view::screenshot::{Screenshot, ScreenshotCaptured, save_to_disk},
     },
 };
@@ -34,6 +41,7 @@ use crate::{
         BRIDGE, BRIDGE_DECK, COTTAGE_DOOR, GREEN, HOUSE_DOORS, KEEP_GATE, SPAWN, SPAWN_YAW,
         house_view,
     },
+    look::Looks,
     sky::{DayCycle, Weather},
 };
 
@@ -70,6 +78,8 @@ pub struct Shot {
     pub storm: bool,
     /// How the doors stand, or as the recipes left them.
     pub doors: Option<Doors>,
+    /// The look the still is taken in, by name, or the one on.
+    pub look: Option<String>,
 }
 
 /// The yaw that looks along world `(dx, dz)`.
@@ -92,6 +102,7 @@ impl Shot {
             hour: 10.0,
             storm: false,
             doors: None,
+            look: None,
         }
     }
 
@@ -129,7 +140,8 @@ pub fn at_view(name: &str, view: &str, hour: f32, base: &Shot) -> Shot {
 /// The stills of the tour, in the order it takes them: the slice's nine,
 /// then the houses' (the street, inside each house looking out, outside each
 /// looking in by day and by night, a room of each kind, the village by night,
-/// and the 60 m handover of a lit window).
+/// the 60 m handover of a lit window by night and by day, and rooms by their
+/// own light). 44 in all.
 #[must_use]
 pub fn tour() -> Vec<Shot> {
     let mut shots = slice_tour();
@@ -208,7 +220,37 @@ pub fn houses_tour() -> Vec<Shot> {
             ..base.clone()
         });
     }
+    // The same by day, when the far pane must not glow.
+    for metres in [58.0, 62.0] {
+        shots.push(Shot {
+            name: format!("handover-{metres:.0}-day"),
+            at: [HOUSE_DOORS[3][0], back - metres],
+            yaw: facing(0.0, 1.0),
+            pitch: 0.02,
+            hour: 14.0,
+            ..base.clone()
+        });
+    }
+    shots.extend(light_tour(&base));
     shots
+}
+
+/// The rooms by their own light: two rooms by night, a floor the morning
+/// sun falls on, a hearth, and the stair's light looked up at.
+fn light_tour(base: &Shot) -> Vec<Shot> {
+    vec![
+        at_view("stone-kitchen-night", "stone-kitchen", 22.5, base),
+        at_view("cottage-living-night", "cottage-living", 22.5, base),
+        Shot {
+            pitch: -0.35,
+            ..at_view("sun-patch", "sun-patch", 10.0, base)
+        },
+        at_view("hearth-night", "hearth", 21.0, base),
+        Shot {
+            pitch: 0.25,
+            ..at_view("brick-stair-night", "brick-stair", 22.5, base)
+        },
+    ]
 }
 
 /// The slice's own nine stills, in the order the tour takes them.
@@ -382,6 +424,116 @@ impl Captures {
     }
 }
 
+/// One side-by-side still: the stills, left to right, and its file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Compare {
+    /// Where the side-by-side still goes.
+    pub path: PathBuf,
+    /// The stills it puts side by side, left to right.
+    pub stills: Vec<PathBuf>,
+}
+
+/// The side-by-side stills to write, and the stills held for them until each
+/// has all of its own.
+#[derive(Resource, Debug, Default)]
+pub struct Compares {
+    plan: Vec<Compare>,
+    held: HashMap<PathBuf, Image>,
+}
+
+impl Compares {
+    /// Write each of `plan` once its stills are taken.
+    #[must_use]
+    pub fn new(plan: Vec<Compare>) -> Self {
+        Self {
+            plan,
+            held: HashMap::new(),
+        }
+    }
+
+    /// Hold `image`, the still taken into `path`, if a compare wants it, and
+    /// write every compare that now has all its stills.
+    fn hold(&mut self, path: &PathBuf, image: &Image) {
+        if !self
+            .plan
+            .iter()
+            .any(|compare| compare.stills.contains(path))
+        {
+            return;
+        }
+        self.held.insert(path.clone(), image.clone());
+        let (done, waiting): (Vec<Compare>, Vec<Compare>) = std::mem::take(&mut self.plan)
+            .into_iter()
+            .partition(|compare| {
+                compare
+                    .stills
+                    .iter()
+                    .all(|still| self.held.contains_key(still))
+            });
+        self.plan = waiting;
+        for compare in done {
+            let images: Vec<&Image> = compare
+                .stills
+                .iter()
+                .filter_map(|still| self.held.get(still))
+                .collect();
+            if let Some(Ok(joined)) = side_by_side(&images).map(Image::try_into_dynamic) {
+                match joined.to_rgb8().save(&compare.path) {
+                    Ok(()) => info!("compare saved to {}", compare.path.display()),
+                    Err(error) => error!("cannot save {}: {error}", compare.path.display()),
+                }
+            } else {
+                error!(
+                    "the stills of {} differ in size or format",
+                    compare.path.display()
+                );
+            }
+            for still in &compare.stills {
+                self.held.remove(still);
+            }
+        }
+    }
+}
+
+/// `images` side by side, left to right, each at full size: `None` when
+/// there are none, or they are not all one size and one four-byte format.
+#[must_use]
+pub fn side_by_side(images: &[&Image]) -> Option<Image> {
+    let first = images.first()?;
+    let format = first.texture_descriptor.format;
+    let (width, height) = (first.width() as usize, first.height() as usize);
+    let row = width * 4;
+    let mut rows: Vec<&[u8]> = Vec::with_capacity(images.len());
+    for image in images {
+        let data = image.data.as_deref()?;
+        if image.texture_descriptor.format != format
+            || image.width() as usize != width
+            || image.height() as usize != height
+            || data.len() != row * height
+        {
+            return None;
+        }
+        rows.push(data);
+    }
+    let mut joined = Vec::with_capacity(row * height * images.len());
+    for y in 0..height {
+        for data in &rows {
+            joined.extend_from_slice(&data[y * row..(y + 1) * row]);
+        }
+    }
+    Some(Image::new(
+        Extent3d {
+            width: u32::try_from(width * images.len()).ok()?,
+            height: first.height(),
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        joined,
+        format,
+        RenderAssetUsages::default(),
+    ))
+}
+
 /// Registers the captures and the render world's pipeline check.
 pub fn plugin(shots: Vec<(Shot, PathBuf)>) -> impl Fn(&mut App) {
     move |app: &mut App| {
@@ -413,6 +565,7 @@ fn capture(
     mut day: ResMut<DayCycle>,
     mut weather: ResMut<Weather>,
     mut doors: ResMut<DoorsHeld>,
+    mut looks: Option<ResMut<Looks>>,
     mut exit: MessageWriter<AppExit>,
 ) {
     if captures.taking {
@@ -432,6 +585,16 @@ fn capture(
             placed = true;
         }
         if !placed {
+            return;
+        }
+        // The look first: a new tonemapper compiles new pipelines, which the
+        // wait below sees.
+        if let (Some(name), Some(looks)) = (&shot.look, looks.as_mut())
+            && looks.look().name != name
+            && !looks.select(name)
+        {
+            error!("no look called {name:?}; the looks are {:?}", looks.names());
+            exit.write(AppExit::error());
             return;
         }
         *day = DayCycle {
@@ -477,8 +640,13 @@ fn capture(
     }
     if let Some(player) = players.iter().next() {
         info!(
-            "shot {}: feet {:.2}, after {} frames",
-            shot.name, player.walker.feet, captures.frames
+            "shot {}{}: feet {:.2}, after {} frames",
+            shot.name,
+            shot.look
+                .as_deref()
+                .map_or_else(String::new, |look| format!("@{look}")),
+            player.walker.feet,
+            captures.frames
         );
     }
     let screenshot = target.map_or_else(Screenshot::primary_window, |target| {
@@ -486,7 +654,14 @@ fn capture(
     });
     commands
         .spawn(screenshot)
-        .observe(save_to_disk(path))
+        .observe(save_to_disk(path.clone()))
+        .observe(
+            move |taken: On<ScreenshotCaptured>, compares: Option<ResMut<Compares>>| {
+                if let Some(mut compares) = compares {
+                    compares.hold(&path, &taken.image);
+                }
+            },
+        )
         .observe(
             |_: On<ScreenshotCaptured>, mut captures: ResMut<Captures>| {
                 captures.next += 1;

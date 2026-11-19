@@ -20,9 +20,12 @@
 use std::f32::consts::{PI, TAU};
 
 use ashlar_bevy::prelude::{AshlarAtmosphere, AshlarWetness, AshlarWind};
-use bevy::{post_process::bloom::Bloom, prelude::*};
+use bevy::prelude::*;
 
-use crate::{Profile, SliceCamera};
+use crate::{
+    lights::night,
+    look::{Looks, haze_gain},
+};
 
 /// The clock the sky runs on.
 #[derive(Resource, Clone, Copy, Debug, PartialEq)]
@@ -183,10 +186,7 @@ pub fn plugin(app: &mut App) {
         .insert_resource(AshlarWind::default())
         .add_systems(
             Update,
-            (
-                (keys, advance_day, advance_weather, write_atmosphere).chain(),
-                night_bloom,
-            ),
+            (keys, advance_day, advance_weather, write_atmosphere).chain(),
         );
 }
 
@@ -258,9 +258,11 @@ fn advance_weather(
     wind.set_if_neq(wind_at(t));
 }
 
-/// The atmosphere for this hour and this much storm.
+/// The atmosphere for this hour and this much storm, its mist thickened by
+/// a look's `haze` gains (by day, by night and in a full storm; see
+/// [`haze_gain`]). Gains of 1 leave the sky's own mist.
 #[must_use]
-pub fn atmosphere_at(hour: f32, storm: f32) -> AshlarAtmosphere {
+pub fn atmosphere_at(hour: f32, storm: f32, haze: [f32; 3]) -> AshlarAtmosphere {
     let (clear, overcast) = (AshlarAtmosphere::day(), AshlarAtmosphere::overcast_storm());
     let t = storm.clamp(0.0, 1.0);
     AshlarAtmosphere {
@@ -268,58 +270,22 @@ pub fn atmosphere_at(hour: f32, storm: f32) -> AshlarAtmosphere {
         sun_elevation: sun_elevation(hour),
         cloud_coverage: mix(clear.cloud_coverage, overcast.cloud_coverage, t),
         haze: mix(clear.haze, overcast.haze, t),
-        mist_density: mix(clear.mist_density, overcast.mist_density, t),
+        mist_density: mix(clear.mist_density, overcast.mist_density, t)
+            * haze_gain(haze, night(hour), t),
         star_intensity: 1.0,
     }
 }
 
-/// The ambient light by day on each profile. WebGL2 has no environment map,
-/// so the ambient carries the sky's share.
-fn ambient(profile: Profile) -> f32 {
-    match profile {
-        Profile::Desktop => 70.0,
-        Profile::WebGl2 => 560.0,
-    }
-}
-
-fn write_atmosphere(
+/// Write the atmosphere for the hour, the storm and the look's haze. The
+/// ambient light and the bloom are the look's (see [`crate::look`]).
+pub fn write_atmosphere(
     day: Res<DayCycle>,
     weather: Res<Weather>,
-    profile: Option<Res<Profile>>,
+    looks: Option<Res<Looks>>,
     mut atmosphere: ResMut<AshlarAtmosphere>,
-    ambient_light: Option<ResMut<GlobalAmbientLight>>,
 ) {
-    let wanted = atmosphere_at(day.hour, weather.level);
-    atmosphere.set_if_neq(wanted);
-    if let (Some(mut light), Some(profile)) = (ambient_light, profile) {
-        // From a tenth at night to all of it once the sun is 17° up.
-        let daylight = ((wanted.sun_elevation + 0.1) / 0.4).clamp(0.0, 1.0);
-        let brightness = ambient(*profile) * (0.1 + 0.9 * daylight * daylight);
-        if (light.brightness - brightness).abs() > 0.05 {
-            light.brightness = brightness;
-        }
-    }
-}
-
-/// Bloom by night on a desktop, which is what turns a lamp into a glow.
-/// WebGL2 has no HDR target to bloom from.
-fn night_bloom(
-    mut commands: Commands,
-    profile: Option<Res<Profile>>,
-    atmosphere: Res<AshlarAtmosphere>,
-    cameras: Query<(Entity, Has<Bloom>), With<SliceCamera>>,
-) {
-    if profile.as_deref() != Some(&Profile::Desktop) {
-        return;
-    }
-    let night = atmosphere.is_night();
-    for (camera, bloom) in &cameras {
-        if night && !bloom {
-            commands.entity(camera).insert(Bloom::NATURAL);
-        } else if !night && bloom {
-            commands.entity(camera).remove::<Bloom>();
-        }
-    }
+    let haze = looks.map_or([1.0; 3], |looks| looks.look().haze);
+    atmosphere.set_if_neq(atmosphere_at(day.hour, weather.level, haze));
 }
 
 #[cfg(test)]
@@ -334,7 +300,7 @@ mod tests {
         assert!(sun_elevation(6.0).abs() < 1e-6);
         assert!(sun_elevation(18.0).abs() < 1e-6);
         // East at dawn, south at noon, west at dusk.
-        let toward = |hour: f32| atmosphere_at(hour, 0.0).sun_direction();
+        let toward = |hour: f32| atmosphere_at(hour, 0.0, [1.0; 3]).sun_direction();
         assert!(toward(6.5).x > 0.9);
         assert!(toward(12.0).z < -0.5 && toward(12.0).x.abs() < 1e-4);
         assert!(toward(17.5).x < -0.9);

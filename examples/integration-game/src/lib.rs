@@ -18,6 +18,10 @@
 //! - [`doors`]: the fallback, `E` on the nearest door when nothing else owns
 //!   `E`.
 //! - [`sky`]: the day, counted, and the storm.
+//! - [`look`]: what the camera and the room lights do to the picture, three
+//!   looks that `F4` steps through.
+//! - [`lights`] and [`fixtures`]: the lamps, fires, candles and window light
+//!   of the rooms near the camera, and the indoor exposure.
 //! - [`hud`]: the loading screen and the debug line.
 //! - [`capture`]: stills, taken headless.
 //! - [`landmarks`]: the settlement's numbers the game needs.
@@ -35,14 +39,13 @@ use std::path::{Path, PathBuf};
 
 use ashlar_bevy::prelude::{
     AshlarAtmosphere, AshlarFailed, AshlarSkyMaterial, AshlarWorld, AtmosphereCamera,
-    AtmosphereFillLight, AtmosphereKeyLight, MapCopy, MaterialLibraryAsset, WorldAssetRetention,
-    WorldFarRing, WorldManifestAsset, WorldStreamOrigin, atmosphere_distance_fog, sky_dome_bundle,
+    AtmosphereKeyLight, MapCopy, MaterialLibraryAsset, WorldAssetRetention, WorldFarRing,
+    WorldManifestAsset, WorldStreamOrigin, atmosphere_distance_fog, sky_dome_bundle,
     sky_environment_light_from,
 };
 use bevy::{
     anti_alias::fxaa::Fxaa,
     camera::{Hdr, RenderTarget},
-    core_pipeline::tonemapping::Tonemapping,
     image::CompressedImageFormatSupport,
     light::CascadeShadowConfigBuilder,
     pbr::ScreenSpaceAmbientOcclusion,
@@ -52,9 +55,11 @@ use bevy::{
 pub mod capture;
 pub mod colliders;
 pub mod doors;
+pub mod fixtures;
 pub mod hud;
 pub mod landmarks;
 pub mod lights;
+pub mod look;
 pub mod play;
 pub mod sky;
 pub mod view;
@@ -64,8 +69,8 @@ pub mod walk;
 /// a browser or under `--webgl2-profile`.
 #[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Profile {
-    /// SSAO, an environment map, HDR with bloom at night, a key and a fill
-    /// light with three shadow cascades.
+    /// SSAO, an environment map, HDR with bloom, and a key light with three
+    /// shadow cascades.
     Desktop,
     /// What WebGL2 can draw: no SSAO, no environment map, no prepass, no HDR
     /// and one directional light with one cascade.
@@ -82,14 +87,22 @@ pub struct Options {
     pub handheld: bool,
     /// Capture one still here and exit.
     pub screenshot: Option<PathBuf>,
-    /// Capture the tour's 37 stills into this directory and exit.
+    /// Capture the tour's 44 stills into this directory and exit.
     pub tour: Option<PathBuf>,
+    /// Only the tour's stills with these names; every one when empty.
+    pub shots: Vec<String>,
     /// The still `screenshot` takes; the spawn by default.
     pub shot: Option<capture::Shot>,
     /// Capture the play layer's stills, HUD and all, into this directory and
     /// exit. The play block in `main.rs` takes them; [`Options::captures`]
     /// does not list them, so this crate names nothing in `play`.
     pub play_tour: Option<PathBuf>,
+    /// The look to start in, by name; `soft` when `None`.
+    pub look: Option<String>,
+    /// Take every still once in each of these looks, into
+    /// `<still>@<look>.png`, and with two or more, put each still's looks
+    /// side by side in `<still>.compare.png`.
+    pub looks: Vec<String>,
 }
 
 impl Options {
@@ -102,11 +115,51 @@ impl Options {
 
     /// The slice's own stills this run takes, each with its file. The play
     /// tour's are not among them; the play block in `main.rs` adds those.
+    ///
+    /// With [`Options::looks`], each still is taken once in each look, one
+    /// still's looks after another, into `<still>@<look>.png`.
     #[must_use]
     pub fn captures(&self) -> Vec<(capture::Shot, PathBuf)> {
+        let stills = self.stills();
+        if self.looks.is_empty() {
+            return stills;
+        }
+        stills
+            .into_iter()
+            .flat_map(|(shot, path)| {
+                self.looks.iter().map(move |look| {
+                    let shot = capture::Shot {
+                        look: Some(look.clone()),
+                        ..shot.clone()
+                    };
+                    (shot, in_look(&path, look))
+                })
+            })
+            .collect()
+    }
+
+    /// The side-by-side stills a run with two or more [`Options::looks`]
+    /// writes: one per still, its looks left to right in the order given.
+    #[must_use]
+    pub fn compares(&self) -> Vec<capture::Compare> {
+        if self.looks.len() < 2 {
+            return Vec::new();
+        }
+        self.stills()
+            .into_iter()
+            .map(|(_, path)| capture::Compare {
+                path: path.with_extension("compare.png"),
+                stills: self.looks.iter().map(|look| in_look(&path, look)).collect(),
+            })
+            .collect()
+    }
+
+    /// Each still with its file, before looks.
+    fn stills(&self) -> Vec<(capture::Shot, PathBuf)> {
         if let Some(directory) = &self.tour {
             return capture::tour()
                 .into_iter()
+                .filter(|shot| self.shots.is_empty() || self.shots.contains(&shot.name))
                 .map(|shot| {
                     let path = directory.join(format!("{}.png", shot.name));
                     (shot, path)
@@ -123,6 +176,14 @@ impl Options {
             })
             .collect()
     }
+}
+
+/// `path`'s file renamed `<stem>@<look>.png`.
+fn in_look(path: &Path, look: &str) -> PathBuf {
+    let stem = path
+        .file_stem()
+        .map_or_else(String::new, |stem| stem.to_string_lossy().into_owned());
+    path.with_file_name(format!("{stem}@{look}.png"))
 }
 
 /// The camera, on whichever entity draws the game.
@@ -144,6 +205,7 @@ impl Plugin for SlicePlugin {
         app.insert_resource(self.profile)
             .add_plugins((
                 sky::plugin,
+                look::plugin,
                 colliders::plugin,
                 view::plugin,
                 doors::plugin,
@@ -224,14 +286,16 @@ fn start(
     profile: Res<Profile>,
     support: Option<Res<CompressedImageFormatSupport>>,
     target: Option<Res<capture::RenderTo>>,
+    looks: Res<look::Looks>,
 ) {
-    let camera = spawn_view(
+    let camera = spawn_view_in(
         &mut commands,
         &mut images,
         &mut meshes,
         &mut sky,
         &atmosphere,
         *profile,
+        looks.look(),
     );
     if let Some(target) = target {
         commands
@@ -254,9 +318,8 @@ fn start(
     });
 }
 
-/// The camera, the sun and the sky for `profile`, spawned by
-/// [`SlicePlugin`]'s startup; public so a test can check what WebGL2 is asked
-/// for. Answers the camera.
+/// The camera, the sun and the sky for `profile` in the `soft` look; public
+/// so a test can check what WebGL2 is asked for. Answers the camera.
 pub fn spawn_view(
     commands: &mut Commands,
     images: &mut Assets<Image>,
@@ -265,10 +328,39 @@ pub fn spawn_view(
     atmosphere: &AshlarAtmosphere,
     profile: Profile,
 ) -> Entity {
+    let soft = look::Look::soft(profile);
+    spawn_view_in(commands, images, meshes, sky, atmosphere, profile, &soft)
+}
+
+/// The camera, the sun and the sky for `profile`, dressed in `look` so the
+/// first frame draws in it, spawned by [`SlicePlugin`]'s startup. Answers the
+/// camera.
+///
+/// There is one directional light, the sun or the moon. The slice used to
+/// add the atmosphere's sky fill, a second directional light with no shadow
+/// map; it lit every wall that faced away from the sun through the walls, at
+/// about eight times a room's lamp, which is what turned interior plaster
+/// blue. The sky's environment light, which the walls do keep out, carries
+/// its share instead ([`look::Look::ibl_gain`]).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "what the view is spawned into, and how it looks"
+)]
+pub fn spawn_view_in(
+    commands: &mut Commands,
+    images: &mut Assets<Image>,
+    meshes: &mut Assets<Mesh>,
+    sky: &mut Assets<AshlarSkyMaterial>,
+    atmosphere: &AshlarAtmosphere,
+    profile: Profile,
+    look: &look::Look,
+) -> Entity {
     commands.spawn(sky_dome_bundle(meshes, sky, atmosphere));
     let desktop = profile == Profile::Desktop;
+    let [r, g, b] = look.ambient.1;
     commands.insert_resource(GlobalAmbientLight {
-        brightness: if desktop { 70.0 } else { 560.0 },
+        brightness: look.ambient_at(atmosphere.sun_elevation),
+        color: Color::linear_rgb(r, g, b),
         ..default()
     });
     // The sun, and by night the moon. WebGL2 draws one directional light and
@@ -297,14 +389,6 @@ pub fn spawn_view(
         cascades.build(),
         Transform::default(),
     ));
-    if desktop {
-        commands.spawn((
-            Name::new("sky fill"),
-            AtmosphereFillLight::default(),
-            DirectionalLight::default(),
-            Transform::default(),
-        ));
-    }
     let mut camera = commands.spawn((
         Name::new("camera"),
         SliceCamera,
@@ -314,7 +398,9 @@ pub fn spawn_view(
             far: 1200.0,
             ..default()
         }),
-        Tonemapping::AcesFitted,
+        look.tonemapping,
+        look.grade.clone(),
+        look.film,
         Msaa::Off,
         Fxaa::default(),
         AtmosphereCamera::default(),
@@ -327,6 +413,10 @@ pub fn spawn_view(
             ScreenSpaceAmbientOcclusion::default(),
             sky_environment_light_from(images, atmosphere, None, None),
         ));
+    }
+    let night = atmosphere.is_night();
+    if let Some(bloom) = look.bloom[usize::from(night)].as_ref() {
+        camera.insert(bloom.clone());
     }
     camera.id()
 }

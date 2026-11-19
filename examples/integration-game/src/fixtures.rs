@@ -1,0 +1,260 @@
+//! What lights a building's rooms, read from its cooked furniture and its
+//! portals.
+//!
+//! A generated house is furnished from the household catalogue, and the cooked
+//! file keeps every placement by id: `<house>:furniture:<room>-<item>-<n>`.
+//! [`fixtures`] reads those ids and the building's [`AshlarSpaces`] and answers
+//! where each light goes and which way it points. A pendant is lit at its bulb,
+//! which is the part's origin. A hearth, a range and a candle are lit at their
+//! fire or flame, an offset in the part's frame. A room with no pendant gets a
+//! lamp under the middle of its ceiling, and a window, a portal with a room on
+//! one side and the outside on the other, gets a cone of daylight into its room.
+//!
+//! It is a pure function of its inputs, so a test can feed it a few made-up
+//! placements and rooms.
+use ashlar_bevy::{
+    ashlar::{CookedInstance, Room, glam::DVec3},
+    prelude::AshlarSpaces,
+};
+use bevy::prelude::*;
+
+use crate::lights::{FixtureKind, inside, light_point, range as lamp_range};
+
+/// One light of a room, in its building's frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fixture {
+    /// What it is.
+    pub kind: FixtureKind,
+    /// The room it lights, an index into [`AshlarSpaces::rooms`].
+    pub room: usize,
+    /// Where the light is, building frame.
+    pub at: Vec3,
+    /// The way a spot points, a unit vector, building frame.
+    pub aim: Vec3,
+    /// How far it reaches, metres.
+    pub range: f32,
+}
+
+/// The hearth's fire in the hearth part's frame: over the embers, under the
+/// pot's trivet, a little in front of the logs.
+pub const HEARTH_FIRE: [f32; 3] = [0.0, 0.30, 0.40];
+/// How far a hearth's light tips down from level, radians.
+pub const HEARTH_TIP: f32 = 0.15;
+/// How far a hearth's fire reaches, metres.
+pub const HEARTH_RANGE: f32 = 3.5;
+/// The range's fire in the range part's frame: just out of its fire door.
+pub const RANGE_FIRE: [f32; 3] = [-0.25, 0.42, 0.72];
+/// How far a range's fire reaches, metres.
+pub const RANGE_RANGE: f32 = 2.5;
+/// A candle's flame in the candle part's frame.
+pub const CANDLE_FLAME: [f32; 3] = [0.0, 0.283, 0.06];
+/// How far a candle reaches, metres.
+pub const CANDLE_RANGE: f32 = 2.0;
+/// How far a window's light stands inside its room, metres.
+pub const WINDOW_INSET: f32 = 0.20;
+/// How far a window's light tips down from level, radians.
+pub const WINDOW_TIP: f32 = 0.35;
+/// How far past its room's far wall a window's light may reach, metres.
+pub const WINDOW_SPARE: f32 = 0.15;
+/// How far a pendant reaches past the farthest corner of its room's floor:
+/// this times the way there, and [`PENDANT_SPARE`] more. Bevy fades a light
+/// to nothing at its range, by `(1 - (d / range)^4)^2`, so a range that only
+/// just reaches the corners leaves the walls near them at a third of their
+/// light; at 1.4 times they keep about four fifths.
+pub const PENDANT_REACH: f32 = 1.4;
+/// See [`PENDANT_REACH`], metres.
+pub const PENDANT_SPARE: f32 = 0.5;
+/// A lamp's reach as a share of [`lamp_range`]: it hangs in a room with no
+/// pendant and no shade, and lights it whole.
+pub const LAMP_REACH: f32 = 0.9;
+
+/// How far a light may stand outside a room's prism and still be in it,
+/// metres: a pendant's bulb hangs in the room, a fire stands in a breast set
+/// into the wall.
+const IN_ROOM: f32 = -0.05;
+
+/// The lights of a building: one per pendant, hearth, range and candle among
+/// `instances`, a lamp in every room of `spaces` that has no pendant, and one
+/// per window. A placement in no room is left out.
+#[must_use]
+pub fn fixtures(instances: &[CookedInstance], spaces: &AshlarSpaces) -> Vec<Fixture> {
+    let rooms = &spaces.rooms;
+    let mut out = Vec::new();
+    for instance in instances {
+        let id = instance.id.as_str();
+        let (kind, offset, ahead, tip) = if id.contains("pendant") {
+            (FixtureKind::Pendant, [0.0; 3], Vec3::NEG_Y, 0.0)
+        } else if id.contains("-hearth-") {
+            (FixtureKind::Hearth, HEARTH_FIRE, Vec3::Z, HEARTH_TIP)
+        } else if id.contains("-range-") {
+            (FixtureKind::Range, RANGE_FIRE, Vec3::Z, 0.0)
+        } else if id.contains("candle-on-") {
+            (FixtureKind::Candle, CANDLE_FLAME, Vec3::Z, 0.0)
+        } else {
+            continue;
+        };
+        let pose = instance.pose;
+        let at = pose
+            .transform_point(Vec3::from_array(offset).as_dvec3())
+            .as_vec3();
+        let Some(room) = room_of(rooms, at) else {
+            continue;
+        };
+        let aim = if kind == FixtureKind::Pendant {
+            Vec3::NEG_Y
+        } else {
+            let turned = (pose.rotation * ahead.as_dvec3()).as_vec3();
+            let flat = Vec3::new(turned.x, 0.0, turned.z).normalize_or(Vec3::Z);
+            (flat * tip.cos() - Vec3::Y * tip.sin()).normalize()
+        };
+        let range = match kind {
+            FixtureKind::Pendant => pendant_range(rooms, room, at),
+            FixtureKind::Hearth => HEARTH_RANGE,
+            FixtureKind::Range => RANGE_RANGE,
+            _ => CANDLE_RANGE,
+        };
+        out.push(Fixture {
+            kind,
+            room,
+            at,
+            aim,
+            range,
+        });
+    }
+    for (index, room) in rooms.iter().enumerate() {
+        let lit = out
+            .iter()
+            .any(|fixture| fixture.kind == FixtureKind::Pendant && fixture.room == index);
+        if !lit {
+            out.push(Fixture {
+                kind: FixtureKind::Lamp,
+                room: index,
+                at: light_point(room),
+                aim: Vec3::NEG_Y,
+                range: lamp_range(room) * LAMP_REACH,
+            });
+        }
+    }
+    out.extend(
+        spaces
+            .portals
+            .iter()
+            .filter_map(|portal| window(rooms, portal)),
+    );
+    out
+}
+
+/// `point`, building frame, in `room`'s own frame.
+fn in_room(room: &Room, point: Vec3) -> Vec3 {
+    room.pose
+        .inverse()
+        .transform_point(point.as_dvec3())
+        .as_vec3()
+}
+
+/// The room whose prism holds `point`, building frame, the first if several
+/// do.
+fn room_of(rooms: &[Room], point: Vec3) -> Option<usize> {
+    rooms
+        .iter()
+        .position(|room| inside(room, in_room(room, point), IN_ROOM))
+}
+
+/// The corners of `room`'s floor, building frame.
+fn floor_corners(room: &Room) -> Vec<Vec3> {
+    let ring: Vec<[f64; 2]> = if room.outline.len() >= 3 {
+        room.outline.clone()
+    } else {
+        let [x, _, z] = room.size;
+        vec![[0.0, 0.0], [x, 0.0], [x, z], [0.0, z]]
+    };
+    ring.iter()
+        .map(|&[x, z]| room.pose.transform_point(DVec3::new(x, 0.0, z)).as_vec3())
+        .collect()
+}
+
+/// A pendant's reach: [`PENDANT_REACH`] times the way from its bulb to the
+/// farthest corner of its room's floor and [`PENDANT_SPARE`] more, kept to
+/// 3..7 m, and short of the floor of any room under it, which it would light
+/// through its own floor.
+fn pendant_range(rooms: &[Room], room: usize, at: Vec3) -> f32 {
+    let farthest = floor_corners(&rooms[room])
+        .into_iter()
+        .map(|corner| corner.distance(at))
+        .fold(0.0, f32::max);
+    let mut range = (farthest * PENDANT_REACH + PENDANT_SPARE).clamp(3.0, 7.0);
+    #[expect(clippy::cast_possible_truncation, reason = "metres")]
+    let own_floor = rooms[room].pose.translation.y as f32;
+    for (index, below) in rooms.iter().enumerate() {
+        #[expect(clippy::cast_possible_truncation, reason = "metres")]
+        let floor = below.pose.translation.y as f32;
+        if index == room || floor >= own_floor - 0.5 {
+            continue;
+        }
+        let over = in_room(below, Vec3::new(at.x, floor + 1.0, at.z));
+        if inside(below, over, -0.5) {
+            range = range.min(at.y - floor - 0.05);
+        }
+    }
+    range
+}
+
+/// How far to look for a room either side of a portal, metres, in steps.
+const PROBES: [f32; 4] = [0.3, 0.6, 0.9, 1.2];
+
+/// The light of `portal` if it is a window: a room on one side, none on the
+/// other, and its sill over the room's floor.
+fn window(rooms: &[Room], portal: &ashlar_bevy::ashlar::Portal) -> Option<Fixture> {
+    let centre = portal
+        .corners
+        .iter()
+        .fold(DVec3::ZERO, |sum, corner| sum + *corner)
+        .as_vec3()
+        * 0.25;
+    let normal = portal.normal.as_vec3();
+    let flat = Vec3::new(normal.x, 0.0, normal.z);
+    if flat.length() < 0.7 {
+        return None;
+    }
+    let flat = flat.normalize();
+    let side = |sign: f32| {
+        PROBES
+            .iter()
+            .find_map(|&step| room_of(rooms, centre + flat * sign * step))
+    };
+    let (room, inward) = match (side(1.0), side(-1.0)) {
+        (Some(room), None) => (room, flat),
+        (None, Some(room)) => (room, -flat),
+        _ => return None,
+    };
+    let shape = &rooms[room];
+    #[expect(clippy::cast_possible_truncation, reason = "metres")]
+    let floor = shape.pose.translation.y as f32;
+    let sill = portal
+        .corners
+        .iter()
+        .map(|corner| corner.y)
+        .fold(f64::INFINITY, f64::min);
+    #[expect(clippy::cast_possible_truncation, reason = "metres")]
+    if (sill as f32) - floor <= 0.3 {
+        return None;
+    }
+    // Where the room starts behind the wall, then the light just inside it.
+    let mut enter = 0.0;
+    while enter < 2.0 && !inside(shape, in_room(shape, centre + inward * enter), 0.0) {
+        enter += 0.05;
+    }
+    let at = centre + inward * (enter + WINDOW_INSET);
+    let mut depth = 0.0;
+    while depth < 12.0 && inside(shape, in_room(shape, at + inward * (depth + 0.1)), 0.0) {
+        depth += 0.1;
+    }
+    let range = (depth + WINDOW_SPARE).clamp(2.0_f32.min(depth + 0.2), 7.0);
+    Some(Fixture {
+        kind: FixtureKind::Window,
+        room,
+        at,
+        aim: (inward * WINDOW_TIP.cos() - Vec3::Y * WINDOW_TIP.sin()).normalize(),
+        range,
+    })
+}
