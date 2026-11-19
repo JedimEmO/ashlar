@@ -41,4 +41,3 @@ probe --scene metropolis --phone --profile --label "profile_phone_metropolis"
 probe --scene keep-yard --profile --label "profile_keep-yard"
 probe --scene city-block --profile --label "profile_city-block"
 
-probe --scene metropolis --gpu-timer --label "gputimer_metropolis"

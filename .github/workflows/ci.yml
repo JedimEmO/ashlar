@@ -55,14 +55,16 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
-      # Every pipeline the plugin builds, written as the GLSL ES 3.00 a
-      # browser's WebGL2 compiles, and the bind group layouts held to WebGL2's
-      # limits. A shader that fails here fails only in a browser, where Bevy
-      # quits the app. The tests open wgpu's noop device, so they need no GPU;
-      # each feature set is its own run because the workspace build above
-      # turns `strands` on and the plain variant would go unchecked.
-      - name: WebGL2 shaders
-        run: just webgl2
+      # Every layout and pipeline the plugin builds, on wgpu's noop device held
+      # to the browser floor (`ashlar_bevy::browser::BROWSER_LIMITS`) and the
+      # features a browser can report, and each ashlar shader stage written as
+      # the WGSL wgpu's WebGPU backend sends a browser. A pipeline that fails
+      # here fails only in a browser, where Bevy quits the app. The noop device
+      # needs no GPU; each feature set is its own run because the workspace
+      # build above turns `strands` on and the plain variant would go
+      # unchecked.
+      - name: WebGPU limits
+        run: just webgpu
 
       # The workspace build above unifies every feature, so the configurations
       # a game actually compiles are never built by it: `ashlar-bevy` with no

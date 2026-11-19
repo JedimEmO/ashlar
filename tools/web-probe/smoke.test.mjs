@@ -6,43 +6,90 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { deflateSync } from "node:zlib";
-import { FLAT, catalogScenes, commonestShare, decodePng, failure, parse, serve, verdict } from "./smoke.mjs";
+import { FLAT, REFUSED, catalogScenes, chromeFlags, commonestShare, decodePng, failure, parse, serve, verdict } from "./smoke.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const recorded = (name) => JSON.parse(readFileSync(join(here, "fixtures", name), "utf8")).console;
+const repo = join(here, "../..");
+const fixture = (name) => JSON.parse(readFileSync(join(here, "fixtures", name), "utf8"));
+const recorded = (name) => fixture(name).console;
 
 const healthy = {
-  console: recorded("console-healthy.json"), started: true, firstDraw: true, lost: false, timedOut: false,
-  loaded: true, framesAfterLoad: 20, cooked: 1, maps: 12, flat: null, error: null,
+  console: recorded("console-healthy.json"), started: true, firstDraw: true, lost: null, timedOut: false,
+  loaded: true, framesAfterLoad: 20, submitsAfterLoad: 20, cooked: 1, maps: 12, flat: null, error: null,
 };
 
-test("a recorded healthy run passes, the browser's own favicon request included", () => {
-  assert.ok(healthy.console.some((line) => line.includes("/favicon.ico")));
+test("a recorded healthy WebGPU run passes, and so does the browser's own favicon request", () => {
+  assert.ok(healthy.console.some((line) => /AdapterInfo \{.*backend: BrowserWebGpu/.test(line)), "Bevy's adapter line names WebGPU");
+  assert.ok(healthy.console.some((line) => line.includes("ashlar: WebGPU adapter")), "the page check logged its adapter");
   assert.deepEqual(verdict(healthy, 20), []);
+  // A host without an icon answers the browser's own request with a 404.
+  const favicon = [...healthy.console, "[http 404] http://127.0.0.1:41000/favicon.ico"];
+  assert.deepEqual(verdict({ ...healthy, console: favicon }, 20), []);
 });
 
-test("the recorded run that quit on the WebGL2 shader fails for that and nothing else", () => {
-  const reasons = verdict({ ...healthy, console: recorded("console-quit.json") }, 20);
-  assert.equal(reasons.length, 1, reasons.join("\n"));
-  assert.match(reasons[0], /^the app quit: .*Quitting the application/);
+test("a recorded validation error fails for that and nothing else", () => {
+  const reasons = verdict({ ...healthy, console: recorded("console-webgpu-error.json") }, 20);
+  assert.ok(reasons.some((r) => /^a WebGPU validation error: \[error\] \[gpuerror\] /.test(r)), reasons.join("\n"));
+  const others = reasons.filter((r) => !/^(a WebGPU validation error|the app quit|the app panicked):/.test(r));
+  assert.deepEqual(others, [], "a reason other than the error and what it caused");
 });
 
-test("a panic, a page error, a refused download, a lost context and an unknown scene each fail", () => {
+test("a refused page passes only when refusal was asked for", () => {
+  const { console: lines, refusal } = fixture("console-refused.json");
+  assert.ok(lines.some((line) => failure(line) === REFUSED), "the fixture holds the page check's error");
+  const refused = { ...healthy, console: lines, started: false, firstDraw: false, loaded: false, framesAfterLoad: 0, cooked: 0, maps: 0, refusal };
+  assert.deepEqual(verdict(refused, 20, { refused: true }), []);
+  const unasked = verdict(refused, 20);
+  assert.ok(unasked.some((r) => r.startsWith(`${REFUSED}: `)), unasked.join("\n"));
+  assert.ok(unasked.includes("the app never started"));
+  // The refusal must name the adapter's own numbers.
+  const other = { ...refusal, adapter: { sampled: 48, storage: 8 } };
+  assert.match(verdict({ ...refused, refusal: other }, 20, { refused: true })[0], /does not name the adapter's 48 and 8/);
+  // A refused page whose app starts anyway, or that fetches the module after refusing, fails.
+  assert.deepEqual(verdict({ ...refused, started: true }, 20, { refused: true }), ["the app started although the page refused"]);
+  assert.deepEqual(verdict({ ...refused, refusal: { ...refusal, modulesAfter: 1 } }, 20, { refused: true }),
+    ["1 module download(s) started after the refusal"]);
+  assert.deepEqual(verdict({ ...refused, refusal: null }, 20, { refused: true }), ["the page showed no refusal within 30 s"]);
+  // A healthy run asked for as refused fails.
+  assert.ok(verdict(healthy, 20, { refused: true }).includes("the page showed no refusal within 30 s"));
+});
+
+test("both pages name the check", () => {
+  const check = "crates/ashlar-bevy/web/webgpu-check.mjs";
+  for (const [page, floors] of [["examples/integration-game/index.html", "full"], ["examples/web/index.html", "full handheld"]]) {
+    const html = readFileSync(join(repo, page), "utf8");
+    const link = html.match(/<link data-trunk rel="rust"[^>]*>/s)?.[0];
+    assert.ok(link, `${page} has a trunk rust link`);
+    const initializer = link.match(/data-initializer="([^"]+)"/)?.[1];
+    assert.ok(initializer, `${page}'s rust link has a data-initializer`);
+    assert.equal(join(dirname(join(repo, page)), initializer), join(repo, check), `${page}'s initializer is the page check`);
+    assert.match(html, new RegExp(`<meta name="ashlar-webgpu" content="${floors}"`), `${page} offers ${floors}`);
+  }
+});
+
+test("a panic, a page error, a refused download, a lost device and an unknown scene each fail", () => {
   assert.equal(failure("[error] panicked at src/lib.rs:1:1: boom"), "the app panicked");
   assert.equal(failure("[pageerror] RuntimeError: unreachable"), "an uncaught error");
   assert.equal(failure("[http 404] http://127.0.0.1/assets/buildings/x.ashlar.gz"), "a download was refused");
   assert.equal(failure("[http 404] http://127.0.0.1/favicon.ico.gz"), "a download was refused");
   assert.equal(failure("[http 404] http://127.0.0.1:41000/favicon.ico"), null);
   assert.equal(failure("[requestfailed] http://127.0.0.1/a net::ERR_FAILED"), "a request failed");
-  assert.equal(failure("[warning] WebGL: CONTEXT_LOST_WEBGL: loseContext: context lost"), "the WebGL context was lost");
+  assert.equal(failure("[error] [gpuerror] Validation Error: binding 3 has no layout entry"), "a WebGPU validation error");
+  assert.equal(failure("[error] panicked at bevy_render/src/renderer/mod.rs:286: Unable to find a GPU!"), "the app panicked");
+  assert.equal(failure("[log] Unable to find a GPU! Make sure you have installed required drivers!"), "Bevy found no WebGPU adapter");
+  assert.equal(failure("[pageerror] ashlar: no navigator.gpu"), REFUSED);
+  assert.equal(failure("[pageerror] Error: ashlar: below the floor"), REFUSED);
+  assert.equal(failure("[log] ashlar: WebGPU adapter nvidia lovelace"), null);
+  assert.equal(failure('[error] Failed to load module script: Expected a JavaScript-or-Wasm module script but the server responded with a MIME type of "application/octet-stream".'), "a script of the page did not load");
   assert.equal(failure('[log] WARN ashlar_web: unknown scene "bridge"; see --help for scene names'), "the demo did not know the scene");
   assert.equal(failure("[log] INFO ashlar_web: scene loaded"), null);
-  assert.deepEqual(verdict({ ...healthy, lost: true }, 20), ["the WebGL context was lost"]);
+  assert.deepEqual(verdict({ ...healthy, lost: "unknown: device lost" }, 20), ["the WebGPU device was lost: unknown: device lost"]);
 });
 
 test("an app that stops drawing after it loaded fails", () => {
   const reasons = verdict({ ...healthy, framesAfterLoad: 3 }, 20);
   assert.match(reasons[0], /drew 3 frames after loading, not 20/);
+  assert.deepEqual(verdict({ ...healthy, submitsAfterLoad: 0 }, 20), ["submitted no work to the GPU queue after loading: it stopped"]);
 });
 
 test("an app that never starts, never draws or never fetches its scene fails, and says which", () => {
@@ -50,7 +97,7 @@ test("an app that never starts, never draws or never fetches its scene fails, an
   assert.deepEqual(verdict({ ...idle, started: false, firstDraw: false }, 20), ["the app never started"]);
   assert.deepEqual(verdict({ ...idle, firstDraw: false }, 20), ["the app never drew"]);
   assert.deepEqual(verdict({ ...idle, cooked: 0, timedOut: true }, 20), [
-    "the scene's cooked file (.ashlar.gz) was never fetched",
+    "no cooked file (.ashlar or .ashlar.gz) was fetched",
     "the scene did not finish loading in time",
   ]);
   assert.deepEqual(verdict({ ...idle, maps: 0, timedOut: true }, 20), [
@@ -110,13 +157,31 @@ test("a screenshot decodes to its pixels, and a flat one reads as flat", () => {
   assert.ok(commonestShare(decodePng(png(black))) > FLAT);
 });
 
-test("options take scenes with an optional phone mode and refuse the rest", () => {
-  const o = parse(["--scenes", "stone-bridge, city-alley:phone", "--frames", "5", "--frame-timeout", "30"]);
-  assert.deepEqual(o.scenes, [{ name: "stone-bridge", phone: false }, { name: "city-alley", phone: true }]);
+test("options take scenes with optional phone and refused modes and refuse the rest", () => {
+  const o = parse(["--scenes", "stone-bridge:refused, city-alley:phone, interior:phone:refused", "--frames", "5", "--frame-timeout", "30"]);
+  assert.deepEqual(o.scenes, [
+    { name: "stone-bridge", phone: false, refused: true },
+    { name: "city-alley", phone: true, refused: false },
+    { name: "interior", phone: true, refused: true },
+  ]);
   assert.equal(o.frames, 5);
   assert.equal(o.frameTimeout, 30);
-  assert.equal(o.angle, "swiftshader");
+  assert.equal(o.angle, "vulkan");
+  assert.ok(o.dist.endsWith("target/web/dist"));
+  const slice = parse(["--app", "slice", "--angle", "swiftshader"]);
+  assert.deepEqual(slice.scenes, [{ name: "slice", phone: false, refused: false }]);
+  assert.ok(slice.dist.endsWith("target/slice/dist"));
+  assert.ok(chromeFlags("swiftshader").includes("--use-webgpu-adapter=swiftshader"));
+  assert.ok(chromeFlags("vulkan").includes("--enable-unsafe-webgpu"));
+  assert.throws(() => parse(["--angle", "gl"]), /vulkan or swiftshader/);
+  assert.throws(() => parse(["--app", "game"]), /demo or slice/);
   assert.throws(() => parse(["--scenes", "a:tablet"]), /bad scene/);
+  assert.throws(() => parse(["--scenes", "a:phone:phone"]), /bad scene/);
+  assert.deepEqual(parse(["--app", "slice", "--scenes", "slice:refused"]).scenes, [{ name: "slice", phone: false, refused: true }]);
+  assert.throws(() => parse(["--app", "slice", "--scenes", "stone-bridge"]), /takes no scene/);
+  assert.equal(o.flatCheck, false);
+  assert.equal(parse(["--flat-check", "on"]).flatCheck, true);
+  assert.throws(() => parse(["--flat-check", "yes"]), /on or off/);
   assert.throws(() => parse(["--frames", "0"]), /positive number/);
   assert.throws(() => parse(["--colour", "red"]), /unknown option/);
   assert.throws(() => parse(["--scenes", " , "]), /names no scene/);

@@ -8,6 +8,7 @@ import { dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import puppeteer from "puppeteer-core";
+import { chromeFlags } from "./smoke.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, "../..");
@@ -20,7 +21,8 @@ const usage = `node probe.mjs [options]
   --query STRING      more query parameters, e.g. "night=0&walk=1&lod=bands"
   --label NAME        the result's name (default derived from the options)
   --out DIR           where results go (default target/web-probe/results)
-  --angle BACKEND     gl (default, the real GPU), vulkan, swiftshader, default
+  --angle BACKEND     vulkan (default, the real GPU through Dawn's Vulkan
+                      backend) or swiftshader (Chrome's CPU WebGPU)
   --uncapped          no vsync and no frame-rate limit
   --window SECONDS    measurement window (default 5)
   --settle SECONDS    wait after loading before measuring (default 1)
@@ -30,21 +32,20 @@ const usage = `node probe.mjs [options]
   --phone             emulate a phone: 412x915, DPR 2.625, touch, mobile
   --dpr N             device pixel ratio (with --phone or alone)
   --profile           CPU profile over the window: self and inclusive top functions
-  --draws             count WebGL draw calls per frame (wraps the draw entry
-                      points, so frame times from this run are not the baseline)
-  --gpu-timer         time each frame's GL commands with EXT_disjoint_timer_query_webgl2
-  --webgpu            enable WebGPU in Chrome (the build must be --webgpu)
+  --draws             count draw calls per frame (wraps GPURenderPassEncoder's
+                      draw entry points, so frame times from this run are not
+                      the baseline)
   --headful           show the browser
 `;
 
 function parse(argv) {
   const o = {
     build: "names", scene: "metropolis", material: null, query: "", label: null,
-    out: join(repo, "target/web-probe/results"), angle: "gl", uncapped: false,
+    out: join(repo, "target/web-probe/results"), angle: "vulkan", uncapped: false,
     window: 5, settle: 1, quiet: 2000, timeout: 120, size: "1600x900", phone: false,
-    dpr: null, profile: false, draws: false, gpuTimer: false, webgpu: false, headful: false,
+    dpr: null, profile: false, draws: false, headful: false,
   };
-  const flags = { uncapped: 1, phone: 1, profile: 1, draws: 1, "gpu-timer": 1, webgpu: 1, headful: 1 };
+  const flags = { uncapped: 1, phone: 1, profile: 1, draws: 1, headful: 1 };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "-h" || a === "--help") { console.log(usage); process.exit(0); }
@@ -61,7 +62,7 @@ function parse(argv) {
 }
 
 const types = {
-  ".html": "text/html", ".js": "text/javascript", ".wasm": "application/wasm",
+  ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript", ".wasm": "application/wasm",
   ".css": "text/css", ".png": "image/png", ".ron": "text/plain", ".ktx2": "image/ktx2",
 };
 
@@ -88,40 +89,24 @@ function serve(root) {
 
 // Runs in the page before any of its own scripts. It times every
 // requestAnimationFrame callback (the demo's frame is one: winit drives Bevy
-// from the browser's animation frame), notes when the first draw call is made,
-// and, when asked, counts draw calls or times the GL work of each frame.
+// from the browser's animation frame), notes when the canvas gets its WebGPU
+// context and when the first queue submit is made, notes a lost device, and,
+// when asked, counts draw calls per frame.
 function instrument(opts) {
   const probe = {
     frames: [], recording: true, firstDraw: null, contextCreated: null, started: null,
-    lost: [], draws: 0, gpu: [], gpuError: null, drawCounts: [],
+    lost: [], draws: 0, drawCounts: [],
   };
   window.__probe = probe;
   addEventListener("TrunkApplicationStarted", () => { probe.started = performance.now(); });
   const raf = window.requestAnimationFrame.bind(window);
-  let gl = null;
-  let timer = null;
-  let pending = [];
   window.requestAnimationFrame = (callback) => raf((stamp) => {
     const start = performance.now();
-    let query = null;
-    if (opts.gpuTimer && gl && timer) {
-      // Collect finished queries first; a frame's result arrives a few
-      // frames later.
-      pending = pending.filter((q) => {
-        if (!gl.getQueryParameter(q, gl.QUERY_RESULT_AVAILABLE)) return true;
-        if (!gl.getParameter(timer.GPU_DISJOINT_EXT)) probe.gpu.push(gl.getQueryParameter(q, gl.QUERY_RESULT) / 1e6);
-        gl.deleteQuery(q);
-        return false;
-      });
-      query = gl.createQuery();
-      gl.beginQuery(timer.TIME_ELAPSED_EXT, query);
-    }
     probe.draws = 0;
     try {
       callback(stamp);
     } finally {
       const end = performance.now();
-      if (query) { gl.endQuery(timer.TIME_ELAPSED_EXT); pending.push(query); }
       if (probe.recording) {
         probe.frames.push([start, end - start]);
         if (opts.draws) probe.drawCounts.push(probe.draws);
@@ -131,40 +116,30 @@ function instrument(opts) {
   const getContext = HTMLCanvasElement.prototype.getContext;
   HTMLCanvasElement.prototype.getContext = function (kind, ...rest) {
     const context = getContext.call(this, kind, ...rest);
-    if (context && kind === "webgl2" && !probe.contextCreated && this.id === "ashlar") {
-      probe.contextCreated = performance.now();
-      gl = context;
-      this.addEventListener("webglcontextlost", () => probe.lost.push(performance.now()));
-      if (opts.gpuTimer) {
-        timer = gl.getExtension("EXT_disjoint_timer_query_webgl2");
-        if (!timer) probe.gpuError = "EXT_disjoint_timer_query_webgl2 unavailable";
-      }
-    }
     if (context && kind === "webgpu" && !probe.contextCreated) probe.contextCreated = performance.now();
     return context;
   };
-  const proto = WebGL2RenderingContext.prototype;
-  const entries = ["drawElements", "drawArrays", "drawElementsInstanced", "drawArraysInstanced", "drawRangeElements"];
-  const originals = Object.fromEntries(entries.map((name) => [name, proto[name]]));
-  for (const name of entries) {
-    const original = originals[name];
-    proto[name] = function (...args) {
-      if (probe.firstDraw === null) {
-        probe.firstDraw = performance.now();
-        // Without --draws only the first draw is wanted, so the entry points
-        // go back to the browser's own and cost nothing from here on.
-        if (!opts.draws) for (const n of entries) proto[n] = originals[n];
-      }
-      probe.draws++;
-      return original.apply(this, args);
-    };
-  }
-  if (navigator.gpu) {
-    const submit = GPUQueue.prototype.submit;
-    GPUQueue.prototype.submit = function (...args) {
-      if (probe.firstDraw === null) probe.firstDraw = performance.now();
-      return submit.apply(this, args);
-    };
+  if (!window.GPUAdapter) return;
+  const requestDevice = GPUAdapter.prototype.requestDevice;
+  GPUAdapter.prototype.requestDevice = async function (...args) {
+    const device = await requestDevice.apply(this, args);
+    device.lost.then(() => probe.lost.push(performance.now()));
+    return device;
+  };
+  const submit = GPUQueue.prototype.submit;
+  GPUQueue.prototype.submit = function (...args) {
+    if (probe.firstDraw === null) probe.firstDraw = performance.now();
+    return submit.apply(this, args);
+  };
+  if (opts.draws) {
+    const proto = GPURenderPassEncoder.prototype;
+    for (const name of ["draw", "drawIndexed", "drawIndirect", "drawIndexedIndirect"]) {
+      const original = proto[name];
+      proto[name] = function (...args) {
+        probe.draws++;
+        return original.apply(this, args);
+      };
+    }
   }
 }
 
@@ -222,18 +197,16 @@ async function main() {
     : { width: w, height: h, deviceScaleFactor: o.dpr ?? 1 };
   const label = o.label ?? [
     o.material ? `material-${o.material}` : o.scene, o.query.replace(/[&=]/g, "-") || null,
-    o.phone ? "phone" : null, o.angle, o.uncapped ? "uncapped" : "vsync", o.webgpu ? "webgpu" : null,
+    o.phone ? "phone" : null, o.angle, o.uncapped ? "uncapped" : "vsync",
   ].filter(Boolean).join("_");
 
   const server = await serve(www);
   const url = `http://127.0.0.1:${server.address().port}/?${params}`;
   const args = [
-    "--no-first-run", "--no-default-browser-check", "--ignore-gpu-blocklist", "--enable-gpu",
-    `--window-size=${viewport.width},${viewport.height}`,
+    "--no-first-run", "--no-default-browser-check",
+    `--window-size=${viewport.width},${viewport.height}`, ...chromeFlags(o.angle),
   ];
-  if (o.angle !== "default") args.push(`--use-angle=${o.angle}`);
   if (o.uncapped) args.push("--disable-gpu-vsync", "--disable-frame-rate-limit");
-  if (o.webgpu) args.push("--enable-unsafe-webgpu", "--enable-features=Vulkan,WebGPUDeveloperFeatures");
   const profileDir = mkdtempSync(join(tmpdir(), "web-probe-"));
   const browser = await puppeteer.launch({
     executablePath: "/usr/bin/google-chrome",
@@ -270,7 +243,7 @@ async function main() {
       if (response && response.status() >= 400) console_.push(`[http ${response.status()}] ${r.url()}`);
     });
     page.on("requestfailed", (r) => { inflight.delete(r); lastNet = Date.now(); console_.push(`[requestfailed] ${r.url()}`); });
-    await page.evaluateOnNewDocument(instrument, { draws: o.draws, gpuTimer: o.gpuTimer });
+    await page.evaluateOnNewDocument(instrument, { draws: o.draws });
     const cdp = await page.createCDPSession();
     await page.goto(url, { waitUntil: "domcontentloaded", timeout: o.timeout * 1000 });
     const navStart = await page.evaluate(() => performance.timeOrigin);
@@ -312,7 +285,7 @@ async function main() {
       await cdp.send("Profiler.enable");
       await cdp.send("Profiler.setSamplingInterval", { interval: 200 });
     }
-    await page.evaluate(() => { window.__probe.frames = []; window.__probe.drawCounts = []; window.__probe.gpu = []; });
+    await page.evaluate(() => { window.__probe.frames = []; window.__probe.drawCounts = []; });
     if (o.profile) await cdp.send("Profiler.start");
     await new Promise((r) => setTimeout(r, o.window * 1000));
     let profile = null;
@@ -320,7 +293,7 @@ async function main() {
     const window_ = await page.evaluate(() => {
       const p = window.__probe;
       p.recording = false;
-      return { frames: p.frames, draws: p.drawCounts, gpu: p.gpu, gpuError: p.gpuError, lost: p.lost };
+      return { frames: p.frames, draws: p.drawCounts, lost: p.lost };
     });
     const intervals = window_.frames.slice(1).map(([s], i) => s - window_.frames[i][0]);
     result.frames = {
@@ -330,21 +303,18 @@ async function main() {
       callbackMs: stats(window_.frames.map(([, d]) => d)),
     };
     if (o.draws) result.frames.drawsPerFrame = stats(window_.draws.filter((d) => d > 0));
-    if (o.gpuTimer) result.frames.gpuMs = window_.gpuError ? window_.gpuError : stats(window_.gpu);
-    result.contextLost = window_.lost.length > 0 || undefined;
+    result.deviceLost = window_.lost.length > 0 || undefined;
     // Bevy quits on an internal render error, and the page then stops
-    // drawing without a context loss.
+    // drawing without losing its device.
     result.appQuit = console_.some((line) => line.includes("Quitting the application")) || undefined;
-    result.page = await page.evaluate(() => {
+    result.page = await page.evaluate(async () => {
       const c = document.getElementById("ashlar");
-      const probe = document.createElement("canvas").getContext("webgl2");
-      const info = probe?.getExtension("WEBGL_debug_renderer_info");
+      const adapter = await navigator.gpu?.requestAdapter({ powerPreference: "high-performance" });
       return {
         devicePixelRatio: devicePixelRatio,
         canvas: c ? [c.width, c.height] : null,
         coarsePointer: matchMedia("(pointer: coarse)").matches,
-        renderer: info ? probe.getParameter(info.UNMASKED_RENDERER_WEBGL) : null,
-        webgpu: !!navigator.gpu,
+        renderer: adapter ? `${adapter.info.vendor} ${adapter.info.architecture}` : null,
       };
     });
     const shot = join(o.out, `${label}.png`);
@@ -364,8 +334,8 @@ async function main() {
   const f = result.frames ?? {};
   console.log(JSON.stringify({
     label, renderer: result.page?.renderer, canvas: result.page?.canvas, load: result.load,
-    interval: f.intervalMs, callback: f.callbackMs, draws: f.drawsPerFrame, gpu: f.gpuMs,
-    lost: result.contextLost, quit: result.appQuit, timedOut: result.timedOut,
+    interval: f.intervalMs, callback: f.callbackMs, draws: f.drawsPerFrame,
+    lost: result.deviceLost, quit: result.appQuit, timedOut: result.timedOut,
   }));
   if (o.profile && result.profile) {
     console.log("self:", result.profile.self.slice(0, 15).map((x) => `${x.share}% ${x.fn}`).join("\n  "));

@@ -31,8 +31,7 @@ and `sizes.txt` in each build holds the module's raw and gzipped sizes.
 | --- | --- |
 | *(none)* | wasm-opt at `-Oz` with the name section kept, so a CPU profile names Rust functions |
 | `--stock` | exactly the site's build, names stripped: the one to measure download size with |
-| `--webgpu` | adds `bevy/webgpu`, which replaces WebGL2 with WebGPU in that build |
-| `--patch FILE` | builds from a copy of the tree under `target/web-probe/tree/<name>` with `FILE` applied |
+| `--patch FILE` | builds from a copy of the tree under `target/web-probe/tree/<name>` with `FILE` applied; the page keeps the page check as its initializer |
 | `--content` | runs the content step again |
 
 ## Measuring a page
@@ -56,43 +55,51 @@ because a frame that long after the downloads is still decoding maps or compilin
 The frame numbers come from wrapping `requestAnimationFrame`, which is where winit runs Bevy's frame in a browser.
 `intervalMs` is the time between frames, which is what a visitor sees.
 `callbackMs` is the time spent inside the frame's callback,
-the main thread's share: the ECS, visibility, extraction, batching and the GL calls.
+the main thread's share: the ECS, visibility, extraction, batching and the WebGPU calls.
 Without `--uncapped` the interval sits on the display's refresh and says little.
 
 | Option | What it does |
 | --- | --- |
 | `--build` | the directory under `target/web-probe/www` to serve |
 | `--scene`, `--material`, `--query` | what the page opens on; the query takes the demo's own keys (`night`, `walk`, `lod`, `quality`, `storey`, `interior`) |
-| `--angle gl` | the default; ANGLE on OpenGL, which renders on the real GPU |
+| `--angle vulkan` | the default; Dawn's Vulkan backend on the real GPU, with `--enable-unsafe-webgpu` |
+| `--angle swiftshader` | Chrome's CPU WebGPU adapter, which is below the browser floor (16 sampled and 4 storage textures per stage) |
 | `--uncapped` | no vsync and no frame-rate limit |
 | `--phone` | 412 by 915 CSS pixels at a pixel ratio of 2.625, touch, a mobile user agent |
 | `--dpr`, `--size` | the pixel ratio and the viewport, alone or with `--phone` |
 | `--profile` | a V8 CPU profile over the window, summarised as self and inclusive time per function |
-| `--draws` | counts draw calls per frame; it wraps the GL entry points, which costs little but is not nothing |
-| `--gpu-timer` | times each frame's GL work with `EXT_disjoint_timer_query_webgl2` |
-| `--webgpu` | turns on WebGPU in Chrome, for a `--webgpu` build |
+| `--draws` | counts draw calls per frame; it wraps `GPURenderPassEncoder`'s draw entry points, which costs little but is not nothing |
 
 `baseline.sh <build>` runs the whole browser matrix of the baseline,
 and `node summarise.mjs <results-dir>` turns a results directory into Markdown tables,
-including each profile's share of the frame by part (extraction, culling, batching, the GL submit).
+including each profile's share of the frame by part (extraction, culling, batching, the submit).
 
 ## What headless Chrome gets wrong
 
 Some artefacts look like demo bugs and are not.
 
-- **ANGLE on Vulkan loses the context.**
-  Headless Chrome on Vulkan loses every WebGL context about 1.6 seconds in, even on a trivial page.
-  `--angle gl` is the default for that reason.
+- **Screenshots do not show a WebGPU canvas.**
+  Headless Chrome 157 here composites no WebGPU canvas into `page.screenshot()`:
+  on Vulkan the shot shows the page's background where the canvas is, and on SwiftShader a white box.
+  A canvas drawn into a 2D canvas with `drawImage` reads back empty too, inside the frame's task or after.
+  So a screenshot cannot tell a drawn frame from a blank one, and `smoke.mjs` counts queue submits instead;
+  its one-colour check is off unless `--flat-check on`.
+- **The first adapter request answers `null`.**
+  In a fresh headless profile the first `requestAdapter` on Vulkan finds nothing and the second finds the GPU.
+  The page check asks twice, which also warms Chrome up for Bevy's own request.
+- **The device stays.**
+  The WebGPU device on Dawn's Vulkan backend was not lost in a 12-second run of the template game,
+  so `vulkan` is the default and draws on the real GPU.
 - **Phone emulation draws at a pixel ratio of one.**
   The canvas is 412 by 915 however high the ratio, and egui looks three times too large.
   A phone's real fill cost cannot be measured here,
   and neither can its GPU, its thermal limit or its slower thread.
   What phone emulation does measure is the handheld tier's work on this machine's CPU and GPU:
   `(pointer: coarse)` matches, so the demo picks the handheld tier itself.
-- **No WebGPU adapter.**
-  `navigator.gpu` exists in headless Chrome, but `requestAdapter` finds no adapter
-  with ANGLE on OpenGL or on Vulkan, and Bevy panics with "Unable to find a GPU".
-  A `--webgpu` build cannot be measured headless on this machine.
+- **No WebGPU adapter without the flag.**
+  Without `--enable-unsafe-webgpu`, Chrome on this X11 desktop offers only a compatibility-mode adapter,
+  which wgpu does not take, and Bevy panics with "Unable to find a GPU".
+  `--angle vulkan` and `--angle swiftshader` both pass the flag.
 
 ## Budgets and the smoke test
 
@@ -115,13 +122,24 @@ and `just budgets-propose` rewrites the file from them.
 CARGO_BUILD_JOBS=3 taskset -c 9-11 just budgets --threads 3
 ```
 
-`smoke.mjs` opens the built demo in headless Chrome on SwiftShader and fails a scene that quits,
-panics, loses its context, fails a download, never fetches its scene, stops drawing or shows one flat colour.
-`node --test smoke.test.mjs` checks its verdicts against recorded consoles in `fixtures/`,
-its PNG reading and its server, without a browser.
+`smoke.mjs` opens a browser build in headless Chrome on WebGPU and fails a scene that quits,
+panics, raises a WebGPU validation error, loses its device, fails a download, never fetches its scene or stops drawing.
+A `:refused` scene must show the page check's refusal instead, with the adapter's numbers in it.
+`node --test smoke.test.mjs` checks its verdicts against recorded consoles in `fixtures/`
+(a healthy run, a validation error and a refusal), its PNG reading, its server,
+and that both pages name the page check, without a browser.
 
 ```sh
-node tools/web-probe/smoke.mjs --dist target/web/dist --assets target/web/assets
+node tools/web-probe/smoke.mjs --dist target/web/dist --assets target/web/assets --angle swiftshader --scenes interior:phone,stone-bridge:refused
+node tools/web-probe/smoke.mjs --app slice --dist target/slice/dist --angle vulkan
+```
+
+`shaders.mjs` compiles every ashlar shader stage the WebGPU limits test dumped in Chrome's own compiler,
+and fails on any compilation error; `just browser-check` runs it before the two builds.
+
+```sh
+ASHLAR_WGSL_DUMP=target/webgpu/wgsl cargo test -p ashlar-bevy --features strands --test webgpu_limits
+node tools/web-probe/shaders.mjs target/webgpu/wgsl
 ```
 
 ## The template's settlement

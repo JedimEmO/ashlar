@@ -84,7 +84,7 @@ configs:
     RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p ashlar-impostor
 
 # What CI runs.
-ci: fmt-check lint test webgl2 configs doc deny
+ci: fmt-check lint test webgpu configs doc deny
 
 # GPU-only checks, outside `ci`: compare emitted WGSL against the CPU
 # interpreter for every primitive IR op, the shipped graphs with live
@@ -111,30 +111,41 @@ conformance *args:
 # with `shader`, and baked lawns with only the `strands` game feature. Testing
 # them separately keeps tool features from masking a broken game build.
 # Cases run serially for the adapter-initialization reason above. The framing
-# test needs no GPU and runs in normal CI.
-#
-# Then the WebGL2 checks of `just webgl2`, on this machine's adapter rather
-# than wgpu's noop device.
+# test needs no GPU and runs in normal CI. Two of the default build's cases,
+# `..._held_to_the_browser_floor`, open this machine's adapter held to
+# `ashlar_bevy::browser::BROWSER_LIMITS` and the features a browser can report.
 [doc('GPU: render fixed studios offscreen and assert on the pixels.')]
 draw *args:
     cargo test -p ashlar-bevy --test draw -- --ignored --nocapture --test-threads 1 {{args}}
     cargo test -p ashlar-bevy --features shader --test draw -- --ignored --nocapture --test-threads 1 {{args}}
     cargo test -p ashlar-bevy --features strands --test draw -- --ignored --nocapture --test-threads 1 {{args}}
-    ASHLAR_WEB_LIMITS_ADAPTER=1 cargo test -p ashlar-bevy --test web_limits -- --include-ignored --nocapture --test-threads 1 {{args}}
-    ASHLAR_WEB_LIMITS_ADAPTER=1 cargo test -p ashlar-bevy --features strands --test web_limits -- --include-ignored --nocapture --test-threads 1 {{args}}
 
-# The WebGL2 checks: every pipeline the plugin builds, written through naga as
-# GLSL ES 3.00 the way a browser's WebGL2 gets it, plain and with the strand
-# wind shaders; the real bind group layouts against WebGL2's limits; and the
-# level counts the uniform carries in place of `textureNumLevels`. They open
-# Bevy's renderer on wgpu's noop device, which validates every layout, module
-# and pipeline and runs nothing, so they need no GPU and CI runs them.
-# `ASHLAR_WEB_LIMITS_ADAPTER=1` opens this machine's adapter instead, which is
-# what `just draw` does.
-[doc('Every ashlar pipeline written as WebGL2 GLSL, on a noop device: no GPU needed.')]
-webgl2 *args:
-    cargo test -p ashlar-bevy --test web_limits -- --include-ignored --test-threads 1 {{args}}
-    cargo test -p ashlar-bevy --features strands --test web_limits -- --include-ignored --test-threads 1 {{args}}
+# The browser floor: every ashlar pipeline on wgpu's noop device, held to
+# `ashlar_bevy::browser::BROWSER_LIMITS` and `FLOOR_FEATURES`, the handheld
+# frame to `HANDHELD_LIMITS` and `HANDHELD_FEATURES`, and each ashlar shader
+# stage written as the WGSL that wgpu's WebGPU backend sends a browser, plain
+# and with the strand wind shaders. The noop device validates every layout,
+# module and pipeline and runs nothing, so this needs no GPU and CI runs it.
+# Then no mention of the old GL path is left outside the changelog, the
+# roadmap's stage records and the decision records. `git grep` exits 1 when
+# nothing matches, 0 on a match and 128 when it cannot search; only 1 passes.
+[doc('Every ashlar pipeline held to the browser floor and written as WGSL, on a noop device: no GPU needed.')]
+webgpu *args:
+    cargo test -p ashlar-bevy --test webgpu_limits -- --test-threads 1 {{args}}
+    cargo test -p ashlar-bevy --features strands --test webgpu_limits -- --test-threads 1 {{args}}
+    git grep --untracked -n -i 'web[g]l' -- ':!CHANGELOG.md' ':!ROADMAP.md' ':!docs/adr/00[0-9][0-9]-*'; test $? -eq 1
+
+# The browser builds in headless Chrome on this machine's GPU: every ashlar
+# shader stage compiled by the browser's own compiler, then the template game
+# and two demo scenes drawn. It needs `npm install` in tools/web-probe once,
+# and `just slice-web` and `just site` first. Minutes of CPU and the GPU, so
+# neither CI nor the gate runs it.
+[doc('Headless Chrome on the GPU: every ashlar shader compiled by the browser, then the slice and the demo drawn.')]
+browser-check:
+    ASHLAR_WGSL_DUMP=target/webgpu/wgsl cargo test -p ashlar-bevy --features strands --test webgpu_limits -- --test-threads 1 every_ashlar_pipeline_validates_and_writes_wgsl
+    node tools/web-probe/shaders.mjs target/webgpu/wgsl
+    node tools/web-probe/smoke.mjs --app slice --dist target/slice/dist --angle vulkan
+    node tools/web-probe/smoke.mjs --dist target/web/dist --assets target/web/assets --angle vulkan --scenes stone-bridge,interior:phone
 
 # The scenes the web demo does not carry whose budgets `just budgets` also
 # holds: the villa and the world scenes. budgets.rs lists the same six.
@@ -185,11 +196,10 @@ spikes *args:
     target/release/budgets check --only native --native target/budgets/native.jsonl --all
 
 # The template game in a window over a fresh content step: the settlement,
-# streamed, walked on foot. `just slice --webgl2-profile` takes the browser's
-# render choices under WebGL2's device limits; `just slice --handheld` the
-# phone quality. The first run cooks cold, about a minute and a half on three
-# threads; later runs read the cache.
-[doc('The content step, then the template game in a window: `just slice --webgl2-profile`.')]
+# streamed, walked on foot. It draws the frame the browser build draws;
+# `just slice --handheld` the phone quality. The first run cooks cold, about a
+# minute and a half on three threads; later runs read the cache.
+[doc('The content step, then the template game in a window: `just slice --handheld`.')]
 slice *args:
     cargo run --release -p integration-content
     cargo run --release -p integration-game -- {{args}}
@@ -215,7 +225,8 @@ slice-web:
     cargo run --release -p integration-content --features bc
     cd examples/integration-game && CFLAGS="" CXXFLAGS="" BINARYEN_CORES="${CARGO_BUILD_JOBS:-4}" trunk build --release
 
-# Serve target/slice/dist; open http://localhost:8081/ in Chrome or Firefox.
+# Serve target/slice/dist; open http://localhost:8081/ in a browser with
+# WebGPU. WebGPU needs a secure context, so a LAN address needs HTTPS.
 [doc('Serve the browser build of the template game on port 8081.')]
 slice-serve port="8081":
     python3 -m http.server --directory target/slice/dist {{port}}
@@ -228,15 +239,17 @@ slice-check:
     cargo test --release -p integration-content -- --ignored --test-threads 1
     cargo test --release -p ashlar-web-probe --test slice_walk -- --ignored --test-threads 1
 
-# The built demo in headless Chrome on SwiftShader, no GPU needed: each scene
-# must load and keep drawing, and a "Quitting the application", a panic, a lost
-# context or a failed download fails it. Needs `npm install` in
-# tools/web-probe once, trunk's output in target/web/dist and the content
+# The built demo in headless Chrome on SwiftShader's WebGPU, no GPU needed:
+# each scene must load and keep drawing, and a "Quitting the application", a
+# panic, a WebGPU validation error, a lost device or a failed download fails
+# it. SwiftShader is below the browser floor, so the phone scene draws and
+# the full-tier scene must show the page check's refusal. Needs `npm install`
+# in tools/web-probe once, trunk's output in target/web/dist and the content
 # step's in target/web/assets (`just site` writes both).
-[doc('Headless Chrome on SwiftShader: the built demo must load and keep drawing.')]
+[doc("Headless Chrome on SwiftShader's WebGPU: the phone scene draws, the full tier is refused.")]
 web-smoke *args:
     node --test tools/web-probe/smoke.test.mjs
-    node tools/web-probe/smoke.mjs --dist target/web/dist --assets target/web/assets {{args}}
+    node tools/web-probe/smoke.mjs --dist target/web/dist --assets target/web/assets --angle swiftshader --scenes interior:phone,stone-bridge:refused {{args}}
 
 # The content step: bake every showcase scene to assets/buildings/<scene>.ashlar
 # at every level of detail, and export the material library beside them under

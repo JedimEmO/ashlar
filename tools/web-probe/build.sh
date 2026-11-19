@@ -6,7 +6,6 @@
 #   --stock        build exactly as the site does (wasm-opt -Oz, names stripped),
 #                  for measuring the download; the default keeps the function
 #                  names so a CPU profile can be read
-#   --webgpu       add bevy/webgpu, which replaces WebGL2 with WebGPU in the build
 #   --patch FILE   build from a copy of the tree with FILE applied (`patch -p1`),
 #                  under target/web-probe/tree/<name>; the repository is untouched
 #   --content      run the content step again even if target/web-probe/assets exists
@@ -24,16 +23,14 @@ export LC_ALL=C
 export TRUNK_SKIP_VERSION_CHECK=true
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-name="${1:?usage: build.sh <name> [--stock] [--webgpu] [--patch FILE] [--content]}"
+name="${1:?usage: build.sh <name> [--stock] [--patch FILE] [--content]}"
 shift
 stock=0
-webgpu=0
 content=0
 patch=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --stock) stock=1 ;;
-        --webgpu) webgpu=1 ;;
         --content) content=1 ;;
         --patch) shift; patch="$(realpath "${1:?--patch wants a file}")" ;;
         *) echo "unknown option $1" >&2; exit 2 ;;
@@ -95,11 +92,11 @@ rm -rf "$build" "$www"
 mkdir -p "$build"
 params=""
 [ "$stock" = 1 ] || params=' data-wasm-opt-params="--debuginfo"'
-features=""
-[ "$webgpu" = 1 ] && features=' data-cargo-features="bevy/webgpu"'
-# Trunk resolves `href` against the page's own directory.
+# Trunk resolves `href` and `data-initializer` against the page's own
+# directory, and the page is a copy in $build, so both are relative to it.
 manifest="$(realpath --relative-to="$build" "$source/examples/web/Cargo.toml")"
-link="<link data-trunk rel=\"rust\" href=\"$manifest\" data-bin=\"ashlar-web\" data-cargo-profile=\"web-release\" data-wasm-opt=\"z\"$params$features />"
+check="$(realpath --relative-to="$build" "$source/crates/ashlar-bevy/web/webgpu-check.mjs")"
+link="<link data-trunk rel=\"rust\" href=\"$manifest\" data-bin=\"ashlar-web\" data-cargo-profile=\"web-release\" data-wasm-opt=\"z\" data-initializer=\"$check\"$params />"
 grep -q 'data-trunk rel="rust"' "$source/examples/web/index.html"
 awk -v link="$link" '/data-trunk rel="rust"/ { print "    " link; next } { print }' \
     "$source/examples/web/index.html" > "$build/index.html"
@@ -113,7 +110,7 @@ ln -sfn "$assets" "$www/assets"
 
 wasm=$(ls "$www"/*.wasm)
 {
-    printf 'build: %s (stock=%s webgpu=%s patch=%s)\n' "$name" "$stock" "$webgpu" "${patch:-none}"
+    printf 'build: %s (stock=%s patch=%s)\n' "$name" "$stock" "${patch:-none}"
     printf 'trunk wall seconds: %.1f\n' "$(echo "$end - $start" | bc)"
     printf 'wasm raw bytes: %s\n' "$(wc -c < "$wasm")"
     printf 'wasm gzip-9 bytes: %s\n' "$(gzip -9 -c "$wasm" | wc -c)"

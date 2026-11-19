@@ -1,0 +1,17 @@
+{
+ "source": "smoke.mjs --app slice --angle swiftshader --scenes slice:refused, Chrome 157 headless on SwiftShader's WebGPU (16 sampled, 4 storage textures), 2026-11-19: the page check refusing the template game",
+ "console": [
+  "[warn] The `integrity` attribute is currently ignored for preload destinations that do not support subresource integrity. See https://crbug.com/981419 for more information",
+  "[pageerror] ashlar: below the floor: maxSampledTexturesPerShaderStage 16 < 24, maxStorageTexturesPerShaderStage 4 < 8\nrefuse (http://127.0.0.1:40741/35d9a0a74d46676c-webgpu-check.mjs:96:9)",
+  "[warn] The resource http://127.0.0.1:40741/integration-game-1570fb6835aef6de_bg.wasm was preloaded using link preload but not used within a few seconds from the window's load event. Please make sure it has an appropriate `as` value and it is preloaded intentionally."
+ ],
+ "refusal": {
+  "message": "This browser's WebGPU lets a shader read 16 textures and write 4, and this page needs 24 and 8.",
+  "adapter": {
+   "sampled": 16,
+   "storage": 4
+  },
+  "modulesBefore": 1,
+  "modulesAfter": 0
+ }
+}

@@ -3,8 +3,10 @@ name: Web
 # What the native CI job cannot see: what the web demo and the world scenes
 # ship and whether the demo still draws in a browser. The job builds the demo
 # as the site does, holds what it ships to tools/web-probe/budgets.ron, and
-# opens two scenes in headless Chrome on SwiftShader, Chrome's CPU renderer,
-# so it needs no GPU. It also checks that the template game compiles for the
+# opens two scenes in headless Chrome on SwiftShader's WebGPU, Chrome's CPU
+# renderer, so it needs no GPU. SwiftShader is below the browser floor: the
+# phone scene must draw, and the full-tier scene must show the page check's
+# refusal with SwiftShader's numbers in it. It also checks that the template game compiles for the
 # browser, holds what one chunk of its settlement spawns, and walks the
 # template's walker over the cooked settlement.
 #
@@ -134,12 +136,13 @@ jobs:
         run: cargo test --release -p ashlar-web-probe --test slice_walk -- --ignored --test-threads 1
 
       # Runs after a budget failure too: the assets it serves are there, and a
-      # demo that no longer draws is the worse news.
+      # demo that no longer draws is the worse news. `--angle swiftshader`
+      # makes smoke.mjs launch Chrome with SwiftShader's WebGPU adapter.
       - name: Smoke test in headless Chrome
         if: ${{ !cancelled() && steps.trunk.outcome == 'success' && hashFiles('target/web/assets/formats.ron') != '' }}
         run: |
           node --test tools/web-probe/smoke.test.mjs
-          node tools/web-probe/smoke.mjs --dist target/web/dist --assets target/web/assets --chrome "$(command -v google-chrome)"
+          node tools/web-probe/smoke.mjs --dist target/web/dist --assets target/web/assets --angle swiftshader --scenes interior:phone,stone-bridge:refused --chrome "$(command -v google-chrome)"
 
       - name: Keep the smoke test's screenshots and logs
         if: ${{ !cancelled() }}
