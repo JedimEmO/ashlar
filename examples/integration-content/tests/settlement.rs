@@ -12,6 +12,7 @@ use ashlar::{MaterialLibrary, Surface};
 use ashlar_content::{Content, MaterialOutput, TextureEncoding};
 use ashlar_showcase::hamlet::{BRIDGE_END, BRIDGE_WATER_DROP};
 use ashlar_world::{GeneratedWorld, StructurePad, generate_world, parse_manifest_ron};
+use integration_content::houses::{self, HOUSE_DOORS, SITES};
 use integration_content::settlement::{
     self, BRIDGE, BRIDGE_DECK, CHUNK_SIZE, COTTAGE_DOOR, COTTAGE_DOORSTEP, COTTAGE_PLOT,
     FAR_DISTANCE, GREEN, GREEN_DOOR, KEEP, KEEP_DOORSTEP, KEEP_GATE, KEEP_PAD, KEEP_PLOT,
@@ -164,6 +165,20 @@ fn the_doorsteps_are_where_the_plans_put_them() {
     let local = green_doorstep_local();
     let green = [GREEN[0] + local[0], GREEN[1] + local[1]];
     assert!(close(green, GREEN_DOOR), "{green:?}");
+    // Each house's doorstep is 1.2 m out from its street door, where its
+    // plan put the door.
+    for (house, door) in houses::houses()
+        .expect("the houses generate")
+        .iter()
+        .zip(HOUSE_DOORS)
+    {
+        let at = house.doorstep();
+        assert!(
+            close(at, door),
+            "{}: {at:?}, written {door:?}",
+            house.site.id
+        );
+    }
     // The keep's gate faces west: the doorstep is west of the keep.
     const { assert!(KEEP_GATE[0] < KEEP[0] - 2.0) };
 }
@@ -190,11 +205,18 @@ fn the_keep_stands_two_metres_above_its_natural_ground() {
 #[test]
 fn every_door_opens_onto_the_road_at_its_pad_height() {
     let world = world();
+    let houses = SITES
+        .iter()
+        .zip(HOUSE_DOORS)
+        .map(|(site, door)| (site.id, door, site.id));
     for (label, door, id) in [
         ("cottage", COTTAGE_DOOR, "cottage"),
         ("keep", KEEP_GATE, "keep"),
         ("green", GREEN_DOOR, "green"),
-    ] {
+    ]
+    .into_iter()
+    .chain(houses)
+    {
         let pad = placed(world, id)[1];
         let height = world.sample_height(door[0], door[1]);
         assert!(
@@ -323,6 +345,132 @@ fn terrain_level_zero_ends_before_a_far_chunk_begins() {
             faded < far_filter,
             "chunk {coords:?}: terrain level 0 fades out by {faded} m, past the far filter's {far_filter} m"
         );
+    }
+}
+
+/// The distance from `p` to the segment `a`–`b`.
+fn to_segment(p: DVec2, a: DVec2, b: DVec2) -> f64 {
+    let ab = b - a;
+    let t = if ab.length_squared() > 0.0 {
+        ((p - a).dot(ab) / ab.length_squared()).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    p.distance(a + ab * t)
+}
+
+/// Whether `p` is inside the ring.
+fn in_ring(p: DVec2, ring: &[DVec2]) -> bool {
+    let mut inside = false;
+    for (i, a) in ring.iter().enumerate() {
+        let b = ring[(i + 1) % ring.len()];
+        if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (b.x - a.x) * (p.y - a.y) / (b.y - a.y) {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+/// The least distance between two closed rings, zero where they overlap.
+fn between(a: &[DVec2], b: &[DVec2]) -> f64 {
+    if a.iter().any(|p| in_ring(*p, b)) || b.iter().any(|p| in_ring(*p, a)) {
+        return 0.0;
+    }
+    let edges = |ring: &[DVec2]| -> Vec<(DVec2, DVec2)> {
+        (0..ring.len())
+            .map(|i| (ring[i], ring[(i + 1) % ring.len()]))
+            .collect()
+    };
+    let mut least = f64::INFINITY;
+    for (a0, a1) in edges(a) {
+        for (b0, b1) in edges(b) {
+            least = least
+                .min(to_segment(a0, b0, b1))
+                .min(to_segment(a1, b0, b1))
+                .min(to_segment(b0, a0, a1))
+                .min(to_segment(b1, a0, a1));
+        }
+    }
+    least
+}
+
+/// A plan rectangle from `min` to `max`, placed by `plot`.
+fn placed_rect(plot: settlement::Plot, min: [f64; 2], max: [f64; 2]) -> Vec<DVec2> {
+    [
+        [min[0], min[1]],
+        [max[0], min[1]],
+        [max[0], max[1]],
+        [min[0], max[1]],
+    ]
+    .map(|[x, z]| DVec2::from(plot.plan_point(x, z)))
+    .to_vec()
+}
+
+#[test]
+fn the_houses_stand_clear_of_the_road_and_each_other() {
+    let spec = spec();
+    let rings: Vec<(&str, Vec<DVec2>)> = SITES
+        .iter()
+        .map(|site| {
+            let ring = houses::footprint(site).expect("a village house");
+            (site.id, ring.into_iter().map(DVec2::from).collect())
+        })
+        .collect();
+    // The other structures near the houses: the green's cottage, by its
+    // walls and its eaves' overhang of 0.4 m, its lamp, and the timber
+    // cottage with its porch.
+    let (x, z, turn, _) = integration_content::kit::COTTAGE;
+    let green_cottage = placed_rect(
+        settlement::Plot {
+            centre: [GREEN[0] + x, GREEN[1] + z],
+            yaw: turn,
+            offset: [0.0, 0.0],
+        },
+        [-0.4, 0.0],
+        [6.4, 5.0],
+    );
+    let lamp = vec![DVec2::from(GREEN); 3];
+    let timber = placed_rect(COTTAGE_PLOT, [-0.3, -2.2], [9.9, 7.3]);
+    let mut others: Vec<(&str, Vec<DVec2>)> = vec![
+        ("the green's cottage", green_cottage),
+        ("the green's lamp", lamp),
+        ("the timber cottage", timber),
+    ];
+    others.extend(rings.iter().cloned());
+
+    for (index, (id, ring)) in rings.iter().enumerate() {
+        for (other, theirs) in &others {
+            if other == id {
+                continue;
+            }
+            let gap = between(ring, theirs);
+            assert!(gap >= 4.0, "{id} stands {gap:.2} m from {other}");
+        }
+        // Every road but the house's own spur, which starts at its doorstep.
+        for road in &spec.roads {
+            if DVec2::from(road.points[0]).distance(DVec2::from(HOUSE_DOORS[index])) < 1e-9 {
+                continue;
+            }
+            let line: Vec<DVec2> = road.points.iter().copied().map(DVec2::from).collect();
+            let mut least = f64::INFINITY;
+            for pair in line.windows(2) {
+                for corner in ring {
+                    least = least.min(to_segment(*corner, pair[0], pair[1]));
+                }
+                for (i, a) in ring.iter().enumerate() {
+                    let b = ring[(i + 1) % ring.len()];
+                    least = least
+                        .min(to_segment(pair[0], *a, b))
+                        .min(to_segment(pair[1], *a, b));
+                }
+            }
+            let edge = least - road.width * 0.5;
+            assert!(
+                edge >= 3.0,
+                "{id} stands {edge:.2} m from the paved edge of the road through {:?}",
+                road.points[0]
+            );
+        }
     }
 }
 

@@ -54,6 +54,7 @@ pub mod colliders;
 pub mod doors;
 pub mod hud;
 pub mod landmarks;
+pub mod lights;
 pub mod play;
 pub mod sky;
 pub mod view;
@@ -81,7 +82,7 @@ pub struct Options {
     pub handheld: bool,
     /// Capture one still here and exit.
     pub screenshot: Option<PathBuf>,
-    /// Capture the nine tour stills into this directory and exit.
+    /// Capture the tour's 37 stills into this directory and exit.
     pub tour: Option<PathBuf>,
     /// The still `screenshot` takes; the spawn by default.
     pub shot: Option<capture::Shot>,
@@ -147,6 +148,7 @@ impl Plugin for SlicePlugin {
                 view::plugin,
                 doors::plugin,
                 hud::plugin(self.headless),
+                lights::plugin,
             ))
             .add_systems(Startup, start)
             .add_systems(Update, (spawn_world, report_failures));

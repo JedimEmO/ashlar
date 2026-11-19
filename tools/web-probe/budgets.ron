@@ -191,8 +191,8 @@
     // `slice-stats`: counts and bytes, as tight as the cooked figures.
     chunk_spawns: {
         "integration-settlement": (
-            near: (roots: 43, pieces: 396, joints: 10, materials: 35, terrain_bytes: 300722, file_bytes: 3095707),
-            far: (roots: 43, pieces: 152, joints: 10, materials: 35, terrain_bytes: 300722, file_bytes: 3095707),
+            near: (roots: 43, pieces: 688, joints: 10, materials: 50, terrain_bytes: 300722, file_bytes: 3767802),
+            far: (roots: 43, pieces: 227, joints: 10, materials: 50, terrain_bytes: 300722, file_bytes: 3767802),
         ),
     },
     // Native walk spikes on one workstation, from `just spikes`: plus

@@ -129,7 +129,7 @@ pub enum Act {
 pub struct Thing {
     /// Who it is.
     pub key: ThingKey,
-    /// The placement's state key: "<structure>@<x>,<z>/<instance>".
+    /// The placement's state key: `"<structure>@<x>,<z>/<instance>"`.
     pub state: String,
     /// What the label calls it.
     pub name: String,
@@ -326,7 +326,7 @@ pub struct Locks {
     pub unlocked: HashSet<String>,
 }
 
-/// State keys of placements whose element broke, with the element: "<state>/<element>".
+/// State keys of placements whose element broke, with the element: `"<state>/<element>"`.
 #[derive(Resource, Clone, Debug, Default)]
 pub struct Broken(pub HashSet<String>);
 

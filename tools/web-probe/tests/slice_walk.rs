@@ -1,6 +1,6 @@
 //! The template game's walker over the cooked settlement, with no window and
 //! no renderer: the walk from the spawn to the keep gate, the bridge, the
-//! cottage's door and stair, and the keep's gate.
+//! cottage's door and stair, the keep's gate, and the houses.
 //!
 //! The collision world is built from the cooked files as `colliders.rs` builds
 //! it in the game: every chunk's terrain and props, and every structure at its
@@ -8,10 +8,15 @@
 //! their `initial` position unless a test says otherwise. A walker steps at a
 //! sixtieth of a second, steered at the point of its route 2 m ahead.
 //!
+//! The houses are walked into as well: every room of every house, through
+//! every door and up every stair, steered at a point 0.8 m ahead so the
+//! walker keeps to doorways; their front doors shut and open, their walls
+//! and panes, and the green's adobe cottage.
+//!
 //! The walks are `#[ignore]`d and meant for a release build: they read the
 //! settlement `slice-stats` cooked under `target/budgets/slice/assets` when it
-//! is there, and cook their own under `target/web-probe/slice-walk/assets`
-//! when it is not. `just slice-check` runs them. The landmark test needs no
+//! is there and has the houses, and cook their own under
+//! `target/web-probe/slice-walk/assets` when it is not. `just slice-check` runs them. The landmark test needs no
 //! cook and runs with the rest of the suite.
 #![allow(
     clippy::unwrap_used,
@@ -32,8 +37,8 @@ use std::{
 
 use ashlar::{CookedBuilding, Pose, world::WorldManifest};
 use ashlar_content::Content;
-use bevy::math::{Affine3A, DVec3, Vec2, Vec3};
-use integration_content::{CookOptions, settlement};
+use bevy::math::{Affine3A, DVec2, DVec3, Vec2, Vec3};
+use integration_content::{CookOptions, houses, settlement};
 use integration_game::{
     landmarks,
     walk::{CollisionWorld, WalkInput, Walker, WalkerSettings},
@@ -42,8 +47,11 @@ use integration_game::{
 /// A sixtieth of a second, as the game steps.
 const DT: f32 = 1.0 / 60.0;
 
-/// How far ahead along its route the walker is steered, metres.
+/// How far ahead along its route the walker is steered on the road, metres.
 const LOOK_AHEAD: f32 = 2.0;
+
+/// How far ahead it is steered indoors, where a doorway is 0.85 m wide.
+const INDOOR_LOOK_AHEAD: f32 = 0.8;
 
 fn target() -> PathBuf {
     PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target"))
@@ -61,7 +69,11 @@ fn settlement() -> &'static Settlement {
     COOKED.get_or_init(|| {
         let shared = target().join("budgets/slice/assets");
         let manifest = Path::new(integration_content::WORLD_DIR).join("manifest.world.ron");
-        let root = if shared.join(&manifest).exists() {
+        // The shared cook is used only when it is the settlement as it is
+        // now, with its houses; an older one is cooked over.
+        let current = std::fs::read_to_string(shared.join(&manifest))
+            .is_ok_and(|text| text.contains("house-baker"));
+        let root = if current {
             shared
         } else {
             let own = target().join("web-probe/slice-walk/assets");
@@ -115,7 +127,8 @@ enum At {
     Open,
 }
 
-/// The joints a test sets: `(structure file stem, instance, joint, where)`.
+/// The joints a test sets: `(structure file stem, instance, joint, where)`;
+/// `"*"` for the instance or the joint names every one.
 type Joints<'a> = &'a [(&'a str, &'a str, &'a str, At)];
 
 /// The position of joint `index` of `cooked`, the structure at `path`.
@@ -123,7 +136,9 @@ fn position(cooked: &CookedBuilding, path: &str, index: usize, joints: Joints<'_
     let joint = &cooked.joints[index];
     let instance = &cooked.instances[joint.instance as usize].id;
     let set = joints.iter().find(|(stem, inst, id, _)| {
-        path.ends_with(&format!("/{stem}.ashlar")) && inst == instance && *id == joint.id
+        path.ends_with(&format!("/{stem}.ashlar"))
+            && (*inst == "*" || inst == instance)
+            && (*id == "*" || *id == joint.id)
     });
     match set.map(|(.., at)| *at) {
         Some(At::Shut) => 0.0,
@@ -234,8 +249,8 @@ impl Route {
     }
 
     /// Move `progress` to the nearest point of the route to `at` within the
-    /// next 10 m, and answer the point `LOOK_AHEAD` beyond it.
-    fn steer(&mut self, at: Vec2) -> Vec2 {
+    /// next 10 m, and answer the point `ahead` metres beyond it.
+    fn steer(&mut self, at: Vec2, ahead: f32) -> Vec2 {
         let mut best = (f32::INFINITY, self.progress);
         let mut start = 0.0;
         for pair in self.points.windows(2) {
@@ -251,7 +266,7 @@ impl Route {
             start += length;
         }
         self.progress = best.1;
-        self.along(self.progress + LOOK_AHEAD)
+        self.along(self.progress + ahead)
     }
 }
 
@@ -261,13 +276,14 @@ fn yaw_towards(from: Vec2, to: Vec2) -> f32 {
     (-d.x).atan2(-d.y)
 }
 
-/// Step `walker` along `route` until `done` holds or `seconds` pass,
-/// calling `each` after every step. Answers the steps taken.
+/// Step `walker` along `route`, steered at the point `ahead` metres on, until
+/// `done` holds or `seconds` pass, calling `each` after every step. Answers
+/// the steps taken.
 fn walk(
     world: &CollisionWorld,
     walker: &mut Walker,
     route: &mut Route,
-    (run, seconds): (bool, f32),
+    (run, seconds, ahead): (bool, f32, f32),
     mut done: impl FnMut(&Walker) -> bool,
     mut each: impl FnMut(&Walker),
 ) -> usize {
@@ -279,7 +295,7 @@ fn walk(
             return step;
         }
         let at = Vec2::new(walker.feet.x, walker.feet.z);
-        let goal = route.steer(at);
+        let goal = route.steer(at, ahead);
         // Short of a few centimetres the walker would circle its goal.
         let input = if at.distance(end) < 0.15 {
             WalkInput::default()
@@ -400,6 +416,16 @@ fn the_game_and_the_content_agree_on_their_landmarks() {
     );
     pair(landmarks::KEEP, settlement::KEEP, "KEEP");
     pair(landmarks::KEEP_GATE, settlement::KEEP_GATE, "KEEP_GATE");
+    for (game, content) in landmarks::HOUSE_DOORS.iter().zip(houses::HOUSE_DOORS) {
+        pair(*game, content, "HOUSE_DOORS");
+    }
+    assert_eq!(landmarks::HOUSE_VIEWS.len(), houses::VIEWS.len());
+    for (game, content) in landmarks::HOUSE_VIEWS.iter().zip(houses::VIEWS) {
+        assert_eq!(game.0, content.name);
+        pair(game.1, content.at, content.name);
+        pair(game.2, content.towards, content.name);
+        assert_eq!(game.3, content.storey, "{}", content.name);
+    }
 
     // The spawn faces along the walk's first leg.
     let facing = Vec2::new(-landmarks::SPAWN_YAW.sin(), -landmarks::SPAWN_YAW.cos());
@@ -446,7 +472,7 @@ fn the_walker_runs_from_the_spawn_to_the_keep_gate_on_its_feet() {
         &world,
         &mut walker,
         &mut route,
-        (true, 70.0),
+        (true, 70.0, LOOK_AHEAD),
         |walker| Vec2::new(walker.feet.x, walker.feet.z).distance(gate) < 2.0,
         |walker| {
             steps += 1;
@@ -513,7 +539,7 @@ fn the_walker_crosses_the_bridge_on_its_deck() {
         &world,
         &mut walker,
         &mut route,
-        (true, 20.0),
+        (true, 20.0, LOOK_AHEAD),
         |walker| Vec2::new(walker.feet.x, walker.feet.z).distance(east) < 0.5,
         |walker| {
             if !span(walker.feet) {
@@ -569,7 +595,7 @@ fn walk_in(joints: Joints<'_>, from: Vec2, towards: Vec2, seconds: f32) -> Walke
         &world,
         &mut walker,
         &mut route,
-        (false, seconds),
+        (false, seconds, LOOK_AHEAD),
         |_| false,
         |_| {},
     );
@@ -684,7 +710,7 @@ fn the_walker_climbs_the_cottage_stair() {
         &world,
         &mut walker,
         &mut route,
-        (false, 6.0),
+        (false, 6.0, LOOK_AHEAD),
         |_| false,
         |_| {},
     );
@@ -727,5 +753,498 @@ fn the_keep_gate_blocks_shut_and_passes_open() {
         open.feet.x > gate_x + 1.0,
         "open, the walker stopped at x = {:.2}, short of the gate at {gate_x:.2}",
         open.feet.x
+    );
+}
+
+// ---------------------------------------------------------------- the houses
+
+/// The four houses, generated and furnished as the content step builds them,
+/// for their plans: rooms, doors, stairs and the free floor in each room.
+fn house_plans() -> &'static [houses::House] {
+    static HOUSES: OnceLock<Vec<houses::House>> = OnceLock::new();
+    HOUSES.get_or_init(|| houses::houses().unwrap())
+}
+
+/// The cooked room of `cooked` placed at `pose` that `feet` stand in, by id.
+fn room_of(pose: &Pose, cooked: &CookedBuilding, feet: Vec3) -> Option<String> {
+    let local = pose
+        .inverse()
+        .transform_point((feet + Vec3::Y * 0.3).as_dvec3());
+    cooked
+        .rooms
+        .iter()
+        .find(|room| room.contains(local))
+        .map(|room| room.id.clone())
+}
+
+/// A point `metres` into `room` from the middle of `door`, on the room's
+/// floor, in the building's frame. The door's centre is on the room line;
+/// for a door between two rooms that is the middle of the partition.
+fn beside(
+    door: &ashlar::layout::DoorOutcome,
+    room: &str,
+    metres: f64,
+    report: &ashlar::layout::LayoutReport,
+) -> DVec3 {
+    let sign = if door.rooms[0].as_deref() == Some(room) {
+        1.0
+    } else {
+        -1.0
+    };
+    let floor = report
+        .rooms
+        .iter()
+        .find(|r| r.id == room)
+        .map_or(0.0, |r| r.floor);
+    DVec3::new(
+        door.at[0] + sign * door.normal[0] * metres,
+        floor,
+        door.at[1] + sign * door.normal[1] * metres,
+    )
+}
+
+/// The route through every room of `house`, building frame: from outside
+/// its street door in, depth first through every door and up every stair,
+/// to each room's approach points, and back out. A door is crossed by points
+/// 0.55 m either side of its middle; a stair by its foot, the two ends of its
+/// half landing and its head.
+#[allow(
+    clippy::items_after_statements,
+    reason = "the depth-first visit sits beside the lookups it closes over"
+)]
+fn house_route(house: &houses::House) -> Vec<DVec3> {
+    let report = &house.generated.report;
+    let street = house.street_door();
+    let entrance = street.rooms[0].clone().unwrap();
+    let approach = |room: &str| -> Vec<DVec3> {
+        house
+            .furnished
+            .rooms
+            .iter()
+            .find(|r| r.id == room)
+            .map(|r| r.approach.iter().map(|&p| DVec3::from(p)).collect())
+            .unwrap_or_default()
+    };
+    fn visit(
+        room: &str,
+        house: &houses::House,
+        approach: &dyn Fn(&str) -> Vec<DVec3>,
+        seen: &mut Vec<String>,
+        route: &mut Vec<DVec3>,
+    ) {
+        let report = &house.generated.report;
+        seen.push(room.to_owned());
+        let home = approach(room);
+        route.extend(home.iter().copied());
+        let back_home = |route: &mut Vec<DVec3>| route.extend(home.first().copied());
+        for door in &report.doors {
+            let [Some(a), Some(b)] = &door.rooms else {
+                continue;
+            };
+            let other = if a == room {
+                b
+            } else if b == room {
+                a
+            } else {
+                continue;
+            };
+            if seen.contains(other) {
+                continue;
+            }
+            route.push(beside(door, room, 0.55, report));
+            route.push(beside(door, other, 0.55, report));
+            visit(other, house, approach, seen, route);
+            route.push(beside(door, other, 0.55, report));
+            route.push(beside(door, room, 0.55, report));
+            back_home(route);
+        }
+        for link in &report.stair_links {
+            if link.lower != room || seen.contains(&link.upper) {
+                continue;
+            }
+            // Up the first flight to the landing, across it, and up the
+            // second flight to the head; the flights run along whichever
+            // axis the foot is farther from the landing on.
+            let along_z =
+                (link.landing.z - link.foot.z).abs() >= (link.landing.x - link.foot.x).abs();
+            let turn = |end: DVec3| {
+                if along_z {
+                    DVec3::new(end.x, link.landing.y, link.landing.z)
+                } else {
+                    DVec3::new(link.landing.x, link.landing.y, end.z)
+                }
+            };
+            let up = [link.foot, turn(link.foot), turn(link.head), link.head];
+            route.extend(up);
+            visit(&link.upper, house, approach, seen, route);
+            route.extend(up.iter().rev());
+            back_home(route);
+        }
+    }
+    let outside = beside(street, &entrance, -0.95, report);
+    let inside = beside(street, &entrance, 0.55, report);
+    let mut route = vec![outside, inside];
+    let mut seen = Vec::new();
+    visit(&entrance, house, &approach, &mut seen, &mut route);
+    route.extend([inside, outside]);
+    let doorstep = house.doorstep_plan();
+    route.push(DVec3::new(doorstep[0], 0.0, doorstep[1]));
+    around_leaves(house, &route)
+}
+
+/// `route` with a point added past the free end of every open leaf a leg
+/// would walk through. An open leaf stands square to its wall, its width
+/// into the room from its hinge, and a straight leg between two doors of a
+/// narrow hall can run into the street door standing open in it.
+fn around_leaves(house: &houses::House, route: &[DVec3]) -> Vec<DVec3> {
+    let report = &house.generated.report;
+    let leaves: Vec<(DVec2, DVec2, f64)> = report
+        .doors
+        .iter()
+        .filter_map(|door| {
+            let leaf = door.leaf.as_ref()?;
+            let sign = if door.rooms[0].as_deref() == Some(leaf.into.as_str()) {
+                1.0
+            } else {
+                -1.0
+            };
+            let floor = report
+                .rooms
+                .iter()
+                .find(|r| r.id == leaf.into)
+                .map_or(0.0, |r| r.floor);
+            let hinge = DVec2::from(leaf.hinge);
+            let into = DVec2::from(door.normal) * sign;
+            Some((hinge, into * door.width, floor))
+        })
+        .collect();
+    let segment_gap = |a: DVec2, b: DVec2, c: DVec2, d: DVec2| -> f64 {
+        let point = |p: DVec2, s: DVec2, e: DVec2| {
+            let se = e - s;
+            let t = ((p - s).dot(se) / se.length_squared().max(1e-12)).clamp(0.0, 1.0);
+            p.distance(s + se * t)
+        };
+        let cross = |o: DVec2, p: DVec2, q: DVec2| (p - o).perp_dot(q - o);
+        let crosses = cross(a, b, c).signum() != cross(a, b, d).signum()
+            && cross(c, d, a).signum() != cross(c, d, b).signum();
+        if crosses {
+            0.0
+        } else {
+            point(a, c, d)
+                .min(point(b, c, d))
+                .min(point(c, a, b))
+                .min(point(d, a, b))
+        }
+    };
+    let mut out = vec![route[0]];
+    for pair in route.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let (a2, b2) = (DVec2::new(a.x, a.z), DVec2::new(b.x, b.z));
+        for (hinge, leaf, floor) in &leaves {
+            if (a.y - floor).abs() > 1.0 || (b.y - floor).abs() > 1.0 {
+                continue;
+            }
+            if segment_gap(a2, b2, *hinge, *hinge + *leaf) < 0.35 {
+                let past = *hinge + *leaf + leaf.normalize() * 0.5;
+                out.push(DVec3::new(past.x, *floor, past.y));
+            }
+        }
+        out.push(b);
+    }
+    out
+}
+
+/// Walk `walker` through `points`, world `[x, z]`, leg by leg at a walk,
+/// steered 0.8 m ahead, each leg done within 0.25 m of its end or after 15 s;
+/// stop when `seconds` are spent. Answers whether every leg was finished.
+fn walk_legs(
+    world: &CollisionWorld,
+    walker: &mut Walker,
+    points: &[Vec2],
+    seconds: f32,
+    mut each: impl FnMut(&Walker),
+) -> bool {
+    let mut left = seconds;
+    for pair in points.windows(2) {
+        let end = pair[1];
+        let mut route = Route::new(vec![pair[0], end]);
+        let steps = walk(
+            world,
+            walker,
+            &mut route,
+            (false, 15.0_f32.min(left), INDOOR_LOOK_AHEAD),
+            |walker| Vec2::new(walker.feet.x, walker.feet.z).distance(end) < 0.25,
+            &mut each,
+        );
+        left -= steps as f32 * DT;
+        if Vec2::new(walker.feet.x, walker.feet.z).distance(end) >= 0.25 {
+            return false;
+        }
+        if left <= 0.0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Every joint of every house open.
+const HOUSES_OPEN: [(&str, &str, &str, At); 5] = [
+    ("house-baker", "*", "*", At::Open),
+    ("house-stone", "*", "*", At::Open),
+    ("house-cottage", "*", "*", At::Open),
+    ("house-brick", "*", "*", At::Open),
+    ("green", "*", "*", At::Open),
+];
+
+#[test]
+#[ignore = "cooks the settlement; run in release with `just slice-check`"]
+fn the_walker_enters_every_room_of_every_house() {
+    let world = world(&HOUSES_OPEN);
+    let snap = WalkerSettings::default().snap;
+    let mut failures = Vec::new();
+    for house in house_plans() {
+        let stem = house.site.id;
+        let (pose, cooked) = structure(stem);
+        let points: Vec<Vec2> = house_route(house)
+            .into_iter()
+            .map(|p| {
+                let w = pose.transform_point(p);
+                Vec2::new(w.x as f32, w.z as f32)
+            })
+            .collect();
+        let doorstep = *points.last().unwrap();
+        let mut walker = stand(&world, doorstep, points[0], 0.05);
+        // Settle on the doorstep.
+        for _ in 0..30 {
+            walker.step(&world, WalkInput::default(), DT, &WalkerSettings::default());
+        }
+        let mut stood: BTreeMap<String, (usize, usize)> = cooked
+            .rooms
+            .iter()
+            .map(|room| (room.id.clone(), (0, 0)))
+            .collect();
+        let (mut steps, mut grounded) = (0usize, 0usize);
+        let (mut previous, mut worst_drop, mut dropped_at) =
+            (None::<(Vec3, bool)>, 0.0f32, Vec3::ZERO);
+        let finished = walk_legs(&world, &mut walker, &points, 120.0, |walker| {
+            steps += 1;
+            grounded += usize::from(walker.grounded);
+            if let Some((feet, true)) = previous {
+                let drop = feet.y - walker.feet.y;
+                if drop > worst_drop {
+                    worst_drop = drop;
+                    dropped_at = walker.feet;
+                }
+            }
+            previous = Some((walker.feet, walker.grounded));
+            let here = room_of(&pose, cooked, walker.feet);
+            for (id, (run, best)) in &mut stood {
+                if here.as_deref() == Some(id.as_str()) {
+                    *run += 1;
+                    *best = (*best).max(*run);
+                } else {
+                    *run = 0;
+                }
+            }
+        });
+        let missed: Vec<&String> = stood
+            .iter()
+            .filter(|(_, (_, best))| *best < 10)
+            .map(|(id, _)| id)
+            .collect();
+        let share = grounded as f32 / steps.max(1) as f32;
+        let end = Vec2::new(walker.feet.x, walker.feet.z);
+        eprintln!(
+            "{stem}: {} legs in {:.1} s, finished {finished}, ended {:.2} m from the doorstep; \
+             grounded {:.1} %; worst drop {worst_drop:.3} m to {dropped_at}; rooms {:?}",
+            points.len() - 1,
+            steps as f32 * DT,
+            end.distance(doorstep),
+            share * 100.0,
+            stood
+                .iter()
+                .map(|(id, (_, best))| (id.as_str(), *best))
+                .collect::<Vec<_>>()
+        );
+        if !finished || end.distance(doorstep) > 0.5 {
+            failures.push(format!("{stem}: stuck at {} ({finished})", walker.feet));
+        }
+        if !missed.is_empty() {
+            failures.push(format!("{stem}: never stood in {missed:?}"));
+        }
+        if share < 0.95 {
+            failures.push(format!("{stem}: grounded on {:.1} %", share * 100.0));
+        }
+        if worst_drop > snap + 0.02 {
+            failures.push(format!("{stem}: dropped {worst_drop:.3} m to {dropped_at}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// The middle of `house`'s street door on its room line and the unit
+/// normal into the house, in the world.
+fn street_door_in_world(house: &houses::House) -> (Vec2, Vec2) {
+    let (pose, _) = structure(house.site.id);
+    let door = house.street_door();
+    let at = pose.transform_point(DVec3::new(door.at[0], 0.0, door.at[1]));
+    let n = pose.rotation * DVec3::new(door.normal[0], 0.0, door.normal[1]);
+    (
+        Vec2::new(at.x as f32, at.z as f32),
+        Vec2::new(n.x as f32, n.z as f32).normalize(),
+    )
+}
+
+#[test]
+#[ignore = "cooks the settlement; run in release with `just slice-check`"]
+fn every_house_front_door_stops_the_walker_shut() {
+    for house in house_plans() {
+        let stem = house.site.id;
+        let joint = house.street_door().id.as_str();
+        let (pose, cooked) = structure(stem);
+        let (door, inward) = street_door_in_world(house);
+        let from = flat(house.doorstep());
+        let to = door + inward * 3.0;
+        let shut = walk_in(&[(stem, "*", joint, At::Shut)], from, to, 8.0);
+        let open = walk_in(&[(stem, "*", joint, At::Open)], from, to, 8.0);
+        let depth = |walker: &Walker| (Vec2::new(walker.feet.x, walker.feet.z) - door).dot(inward);
+        let entrance = house.street_door().rooms[0].clone().unwrap();
+        eprintln!(
+            "{stem}: shut, {:.2} m past the room line; open, {:.2} m, in {:?}",
+            depth(&shut),
+            depth(&open),
+            room_of(&pose, cooked, open.feet)
+        );
+        // The leaf's outer face is 65 mm outside the room line.
+        assert!(
+            depth(&shut) <= -0.065 - 0.2,
+            "{stem}: shut, the walker reached {:.2} m past the room line",
+            depth(&shut)
+        );
+        assert_eq!(
+            room_of(&pose, cooked, open.feet).as_deref(),
+            Some(entrance.as_str()),
+            "{stem}: open, the walker ended at {}",
+            open.feet
+        );
+    }
+}
+
+#[test]
+#[ignore = "cooks the settlement; run in release with `just slice-check`"]
+fn house_walls_and_panes_hold_the_walker_in() {
+    let world = world(&HOUSES_OPEN);
+    let mut failures = Vec::new();
+    for house in house_plans() {
+        let stem = house.site.id;
+        let (pose, cooked) = structure(stem);
+        let [low, high] = house.spec.footprint.bounds();
+        for room in &house.furnished.rooms {
+            let Some(&start) = room.approach.first() else {
+                continue;
+            };
+            let start = DVec3::from(start);
+            // Toward the room's nearest window, through its pane; for a room
+            // with none, toward the nearest side of the footprint's bounds,
+            // which every room of these houses touches. Not toward the
+            // nearest wall as such: the hall's is the one with the open
+            // street door in it.
+            let report = &house.generated.report;
+            // Whether walking from `start` along `out` passes through one of
+            // the room's doors.
+            let through_door = |out: DVec3| {
+                report.doors.iter().any(|door| {
+                    door.rooms.iter().flatten().any(|r| r == &room.id) && {
+                        let at = DVec3::new(door.at[0], start.y, door.at[1]);
+                        let t = (at - start).dot(out).max(0.0);
+                        (start + out * t).distance(at) < 0.8
+                    }
+                })
+            };
+            let window = report
+                .windows
+                .iter()
+                .filter(|w| w.rooms[0].as_deref() == Some(room.id.as_str()))
+                .map(|w| DVec3::new(w.at[0], start.y, w.at[1]))
+                .min_by(|a, b| a.distance(start).total_cmp(&b.distance(start)));
+            let out = window.map_or_else(
+                || {
+                    let sides = [
+                        (start.x - low.x, DVec3::NEG_X),
+                        (high.x - start.x, DVec3::X),
+                        (start.z - low.y, DVec3::NEG_Z),
+                        (high.y - start.z, DVec3::Z),
+                    ];
+                    let mut sides = sides.to_vec();
+                    sides.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    sides
+                        .iter()
+                        .find(|side| !through_door(side.1))
+                        .unwrap_or(&sides[0])
+                        .1
+                },
+                |at| (at - start).normalize(),
+            );
+            let from = pose.transform_point(start);
+            let to = pose.transform_point(start + out * 8.0);
+            let from2 = Vec2::new(from.x as f32, from.z as f32);
+            let to2 = Vec2::new(to.x as f32, to.z as f32);
+            let mut walker = Walker::new(from.as_vec3() + Vec3::Y * 0.1, yaw_towards(from2, to2));
+            for _ in 0..20 {
+                walker.step(&world, WalkInput::default(), DT, &WalkerSettings::default());
+            }
+            let mut route = Route::new(vec![from2, to2]);
+            walk(
+                &world,
+                &mut walker,
+                &mut route,
+                (false, 3.0, INDOOR_LOOK_AHEAD),
+                |_| false,
+                |_| {},
+            );
+            let ended = room_of(&pose, cooked, walker.feet);
+            // A stair core's two rooms are one well: walking at a window
+            // across it can take the walker down the flight, and that is
+            // still inside the house.
+            let core = |id: &str| id.starts_with("stair-");
+            let held = ended.as_deref() == Some(room.id.as_str())
+                || (core(&room.id) && ended.as_deref().is_some_and(core));
+            if !held {
+                failures.push(format!(
+                    "{stem}/{}: walking {out} from {from} ended at {} in {ended:?}",
+                    room.id, walker.feet
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[test]
+#[ignore = "cooks the settlement; run in release with `just slice-check`"]
+fn the_adobe_cottage_lets_the_walker_in() {
+    let (pose, cooked) = structure("green");
+    let from = flat(settlement::GREEN_DOOR);
+    let facing = settlement::green_door_facing();
+    // Into the cottage is against the way its door faces.
+    let to = from - Vec2::new(facing[0] as f32, facing[1] as f32) * 4.0;
+    let shut = walk_in(&[("green", "cottage", "door", At::Shut)], from, to, 8.0);
+    let open = walk_in(&[("green", "cottage", "door", At::Open)], from, to, 8.0);
+    eprintln!(
+        "the adobe cottage: shut, the walker ended at {} in {:?}; open, at {} in {:?}",
+        shut.feet,
+        room_of(&pose, cooked, shut.feet),
+        open.feet,
+        room_of(&pose, cooked, open.feet)
+    );
+    assert_eq!(
+        room_of(&pose, cooked, shut.feet),
+        None,
+        "shut, the walker is inside"
+    );
+    assert_eq!(
+        room_of(&pose, cooked, open.feet).as_deref(),
+        Some(integration_content::kit::ROOM),
+        "open, the walker is outside"
     );
 }

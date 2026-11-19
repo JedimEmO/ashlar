@@ -290,7 +290,19 @@ fn highest_top(scene: &Scene, roof: &Roof, settings: &WalkerSettings) -> Option<
         x += SAMPLE;
     }
     tops.sort_by(|a, b| b.point.y.total_cmp(&a.point.y));
-    tops.into_iter().find(|top| reached(scene, top, settings))
+    let reach = settings.jump_height + settings.step_height;
+    tops.into_iter().find(|top| {
+        // To stand on the roof a walker's head must clear its lowest point
+        // by its own height. A ceiling lower than that over the top stops
+        // the jump first: a washstand upstairs is under its own ceiling,
+        // not beside the eave of the next slab.
+        let start = top.point + Vec3::Y * 0.05;
+        let capped = scene
+            .world
+            .cast_ray(start, Vec3::Y, reach + settings.height)
+            .is_some_and(|over| start.y + over.distance < low + settings.height);
+        !capped && reached(scene, top, settings)
+    })
 }
 
 #[test]

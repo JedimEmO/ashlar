@@ -450,6 +450,7 @@ dependencies = [
 name = "ashlar-surface"
 version = "0.1.0"
 dependencies = [
+ "ron",
  "serde",
  "thiserror 2.0.20",
 ]
@@ -3706,6 +3707,7 @@ dependencies = [
  "anyhow",
  "ashlar",
  "ashlar-content",
+ "ashlar-manifold",
  "ashlar-material",
  "ashlar-organic",
  "ashlar-showcase",

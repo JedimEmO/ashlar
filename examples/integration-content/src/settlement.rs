@@ -21,6 +21,8 @@ use ashlar_world::{
     WorldStructure, WorldTerrainConfig,
 };
 
+use crate::houses::{self, HOUSE_DOORS};
+
 /// The world's id, as its manifest carries it.
 pub const WORLD_ID: &str = "integration:settlement";
 /// The seed every chunk's ground and scatter grow from.
@@ -60,8 +62,8 @@ pub const KEEP_PAD: f64 = 4.55;
 pub const COTTAGE_DOOR: [f64; 2] = [83.5, 93.76];
 /// See [`COTTAGE_DOOR`]; the keep's gate, which faces west.
 pub const KEEP_GATE: [f64; 2] = [240.85, 67.31];
-/// See [`COTTAGE_DOOR`]; the green's door is the north-east cottage's, which
-/// faces the road.
+/// See [`COTTAGE_DOOR`]; the green's door is its cottage's, which faces the
+/// road.
 pub const GREEN_DOOR: [f64; 2] = [43.043, 86.313];
 
 /// The walk from the spawn to the keep gate along the road's centreline,
@@ -161,10 +163,10 @@ pub fn bridge_along(s: f64) -> [f64; 2] {
     ]
 }
 
-/// The green's door in the green's frame: cottage 1's door, 0.6 m out.
+/// The green's door in the green's frame: its cottage's door, 0.6 m out.
 #[must_use]
 pub fn green_doorstep_local() -> [f64; 2] {
-    let (x, z, turn, _) = crate::kit::COTTAGES[1];
+    let (x, z, turn, _) = crate::kit::COTTAGE;
     let (sin, cos) = turn.sin_cos();
     let (dx, dz) = (crate::kit::DOOR[0], crate::kit::DOOR[1] - 0.6);
     [x + dx * cos + dz * sin, z - dx * sin + dz * cos]
@@ -174,7 +176,7 @@ pub fn green_doorstep_local() -> [f64; 2] {
 /// cottage's `-Z` turned with it.
 #[must_use]
 pub fn green_door_facing() -> [f64; 2] {
-    let (_, _, turn, _) = crate::kit::COTTAGES[1];
+    let (_, _, turn, _) = crate::kit::COTTAGE;
     let (sin, cos) = turn.sin_cos();
     [-sin, -cos]
 }
@@ -280,11 +282,11 @@ pub fn spec() -> WorldSpec {
         .with_extra_pad(abutment(-BRIDGE_END - 1.4))
         .with_extra_pad(abutment(BRIDGE_END + 1.4));
 
-    // The green's cottages stand round its lamp from 10.4 m west to 10.2 m
-    // east and from 15 m south to 10.6 m north of it.
+    // The green's cottage stands north-east of its lamp, from 2.5 m to 9.7 m
+    // east of it and from 4 m to 10.6 m north.
     let green = WorldStructure::new("green", "green", GREEN, 0.0).with_pad(StructurePad {
-        center_offset_xz: [0.0, -2.2],
-        ..StructurePad::auto([12.0, 14.5], 5.0)
+        center_offset_xz: [4.5, 4.5],
+        ..StructurePad::auto([7.0, 7.0], 4.0)
     });
     let cottage = COTTAGE_PLOT
         .structure("cottage", "timber-cottage")
@@ -293,7 +295,7 @@ pub fn spec() -> WorldSpec {
         .structure("keep", "keep-yard")
         .with_pad(StructurePad::at_elevation([16.0, 14.0], KEEP_PAD, 8.0));
 
-    WorldSpec::new(WORLD_ID, SEED, CHUNK_SIZE, WorldBiome::RiverValley)
+    let spec = WorldSpec::new(WORLD_ID, SEED, CHUNK_SIZE, WorldBiome::RiverValley)
         .with_rect_chunks(CHUNKS_X, CHUNKS_Z)
         .with_stream_distances(LOAD_DISTANCE, UNLOAD_DISTANCE)
         .with_terrain_config(WorldTerrainConfig {
@@ -306,7 +308,16 @@ pub fn spec() -> WorldSpec {
             lod_distances: Some([65.0, 160.0]),
             ..WorldTerrainConfig::default()
         })
-        .with_river(river)
+        .with_river(river);
+    // The houses' spurs go first, so where one meets the road the road keeps
+    // its own grade.
+    let mut spec = spec;
+    for (site, door) in houses::SITES.iter().zip(HOUSE_DOORS) {
+        spec = spec.with_road(houses::spur(site, door));
+    }
+    // The houses' pads come after the green's, so where an apron of one
+    // reaches the other the house's level ground wins.
+    let mut spec = spec
         .with_road(west_road)
         .with_road(east_road)
         .with_road(cottage_spur)
@@ -314,79 +325,82 @@ pub fn spec() -> WorldSpec {
         .with_structure(bridge)
         .with_structure(green)
         .with_structure(cottage)
-        .with_structure(keep)
-        .with_archetype(WorldPropArchetype::tree(
-            "oak",
-            TreeSpec::broadleaf("settlement:oak", 103),
-        ))
-        .with_archetype(WorldPropArchetype::tree(
-            "birch",
-            TreeSpec::birch("settlement:birch", 61),
-        ))
-        .with_archetype(WorldPropArchetype::tree(
-            "shrub",
-            TreeSpec::shrub("settlement:shrub", 131),
-        ))
-        .with_archetype(WorldPropArchetype::tree(
-            "fern",
-            TreeSpec::fern("settlement:fern", 157),
-        ))
-        .with_archetype(WorldPropArchetype::littoral_reeds(
-            "reeds-a",
-            TreeSpec::reeds("settlement:reeds-a", 17),
-            0.22,
-        ))
-        .with_archetype(WorldPropArchetype::littoral_reeds(
-            "reeds-b",
-            TreeSpec::reeds("settlement:reeds-b", 43),
-            0.22,
-        ))
-        .with_archetype(
-            WorldPropArchetype::rock(
-                "bluff",
-                RockSpec::cliff("settlement:bluff", 181)
-                    .with_dimensions([12.5, 8.2, 5.2])
-                    .with_material("showcase:cliff-rock"),
-            )
-            .with_seating(2.8, 0.35, 0.0),
-        )
-        .with_archetype(WorldPropArchetype::rock(
-            "boulder",
-            RockSpec::mossy_erratic("settlement:boulder", 211).with_material("showcase:mossy-rock"),
-        ))
-        .with_archetype(WorldPropArchetype::deadwood(
-            "log",
-            DeadwoodSpec::fallen_log("settlement:log", 277),
-        ))
-        .with_hero_prop(WorldHeroProp::new(
-            "keep-bluff",
+        .with_structure(keep);
+    for site in &houses::SITES {
+        spec = spec.with_structure(houses::structure(site).expect("every site is a village house"));
+    }
+    spec.with_archetype(WorldPropArchetype::tree(
+        "oak",
+        TreeSpec::broadleaf("settlement:oak", 103),
+    ))
+    .with_archetype(WorldPropArchetype::tree(
+        "birch",
+        TreeSpec::birch("settlement:birch", 61),
+    ))
+    .with_archetype(WorldPropArchetype::tree(
+        "shrub",
+        TreeSpec::shrub("settlement:shrub", 131),
+    ))
+    .with_archetype(WorldPropArchetype::tree(
+        "fern",
+        TreeSpec::fern("settlement:fern", 157),
+    ))
+    .with_archetype(WorldPropArchetype::littoral_reeds(
+        "reeds-a",
+        TreeSpec::reeds("settlement:reeds-a", 17),
+        0.22,
+    ))
+    .with_archetype(WorldPropArchetype::littoral_reeds(
+        "reeds-b",
+        TreeSpec::reeds("settlement:reeds-b", 43),
+        0.22,
+    ))
+    .with_archetype(
+        WorldPropArchetype::rock(
             "bluff",
-            [272.0, 120.0],
-            0.3,
-            1.0,
-        ))
-        .with_scatter(
-            BiomeScatterRule::new("canopy", vec!["oak".into(), "birch".into()], 9.5, 10)
-                .with_occupancy(0.62)
-                .with_terrain_filter(1.8, 12.0, 26.0)
-                .with_scale_range(0.88, 1.18),
+            RockSpec::cliff("settlement:bluff", 181)
+                .with_dimensions([12.5, 8.2, 5.2])
+                .with_material("showcase:cliff-rock"),
         )
-        .with_scatter(
-            BiomeScatterRule::new("understory", vec!["shrub".into(), "fern".into()], 7.2, 12)
-                .with_occupancy(0.54)
-                .with_terrain_filter(1.6, 11.0, 30.0)
-                .with_scale_range(0.82, 1.16),
-        )
-        .with_scatter(
-            BiomeScatterRule::new("reeds", vec!["reeds-a".into(), "reeds-b".into()], 3.4, 16)
-                .with_occupancy(0.74)
-                .with_shoreline_band(-0.55, 1.35)
-                .with_scale_range(0.90, 1.15),
-        )
-        .with_scatter(
-            BiomeScatterRule::new("erratics", vec!["boulder".into(), "log".into()], 14.5, 4)
-                .with_occupancy(0.48)
-                .with_terrain_filter(1.6, 12.0, 32.0)
-                .with_scale_range(0.78, 1.08),
-        )
+        .with_seating(2.8, 0.35, 0.0),
+    )
+    .with_archetype(WorldPropArchetype::rock(
+        "boulder",
+        RockSpec::mossy_erratic("settlement:boulder", 211).with_material("showcase:mossy-rock"),
+    ))
+    .with_archetype(WorldPropArchetype::deadwood(
+        "log",
+        DeadwoodSpec::fallen_log("settlement:log", 277),
+    ))
+    .with_hero_prop(WorldHeroProp::new(
+        "keep-bluff",
+        "bluff",
+        [272.0, 120.0],
+        0.3,
+        1.0,
+    ))
+    .with_scatter(
+        BiomeScatterRule::new("canopy", vec!["oak".into(), "birch".into()], 9.5, 10)
+            .with_occupancy(0.62)
+            .with_terrain_filter(1.8, 12.0, 26.0)
+            .with_scale_range(0.88, 1.18),
+    )
+    .with_scatter(
+        BiomeScatterRule::new("understory", vec!["shrub".into(), "fern".into()], 7.2, 12)
+            .with_occupancy(0.54)
+            .with_terrain_filter(1.6, 11.0, 30.0)
+            .with_scale_range(0.82, 1.16),
+    )
+    .with_scatter(
+        BiomeScatterRule::new("reeds", vec!["reeds-a".into(), "reeds-b".into()], 3.4, 16)
+            .with_occupancy(0.74)
+            .with_shoreline_band(-0.55, 1.35)
+            .with_scale_range(0.90, 1.15),
+    )
+    .with_scatter(
+        BiomeScatterRule::new("erratics", vec!["boulder".into(), "log".into()], 14.5, 4)
+            .with_occupancy(0.48)
+            .with_terrain_filter(1.6, 12.0, 32.0)
+            .with_scale_range(0.78, 1.08),
+    )
 }

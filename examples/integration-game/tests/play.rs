@@ -676,6 +676,10 @@ fn lowest(app: &App, shards: &[Entity]) -> Vec<f32> {
 
 /// Strike the stacked crates twice, break them, and settle hand-made
 /// shards; answers the shards' rest poses.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one scene set up, struck and settled, in the order a player would"
+)]
 fn break_the_stack() -> Vec<Transform> {
     let mut app = app();
     ground(&mut app);

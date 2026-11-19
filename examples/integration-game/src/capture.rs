@@ -1,7 +1,7 @@
 //! Stills of the slice, taken without a window: how an agent or a test looks
 //! at it.
 //!
-//! `--tour <dir>` takes the nine [`tour`] shots into `<dir>/<name>.png` and
+//! `--tour <dir>` takes the [`tour`] shots into `<dir>/<name>.png` and
 //! exits; `--shot <name> --screenshot <path>` takes one; and `--screenshot
 //! <path>` with `--at`, `--yaw`, `--pitch`, `--hour`, `--storm` and `--doors`
 //! takes any. Each shot moves the player, stops the day at its hour and sets
@@ -30,7 +30,10 @@ use bevy::{
 use crate::{
     colliders::Player,
     hud::Loading,
-    landmarks::{BRIDGE, BRIDGE_DECK, COTTAGE_DOOR, GREEN, KEEP_GATE, SPAWN, SPAWN_YAW},
+    landmarks::{
+        BRIDGE, BRIDGE_DECK, COTTAGE_DOOR, GREEN, HOUSE_DOORS, KEEP_GATE, SPAWN, SPAWN_YAW,
+        house_view,
+    },
     sky::{DayCycle, Weather},
 };
 
@@ -99,17 +102,127 @@ impl Shot {
     }
 }
 
-/// The nine stills of the tour, in the order it takes them.
+/// A still taken at the house view called `view` (see
+/// [`HOUSE_VIEWS`](crate::landmarks::HOUSE_VIEWS)), named `name`, at `hour`,
+/// with every door open. Upstairs, the feet are put above the upper floor and
+/// fall onto it.
+///
+/// # Panics
+///
+/// No view has that name.
+#[must_use]
+pub fn at_view(name: &str, view: &str, hour: f32, base: &Shot) -> Shot {
+    let (_, at, towards, storey) =
+        house_view(view).unwrap_or_else(|| panic!("no house view {view}"));
+    Shot {
+        name: name.into(),
+        at,
+        yaw: facing(towards[0] - at[0], towards[1] - at[1]),
+        pitch: -0.06,
+        drop: if storey == 0 { 0.6 } else { 3.5 },
+        hour,
+        doors: Some(Doors::Open),
+        ..base.clone()
+    }
+}
+
+/// The stills of the tour, in the order it takes them: the slice's nine,
+/// then the houses' (the street, inside each house looking out, outside each
+/// looking in by day and by night, a room of each kind, the village by night,
+/// and the 60 m handover of a lit window).
 #[must_use]
 pub fn tour() -> Vec<Shot> {
+    let mut shots = slice_tour();
+    shots.extend(houses_tour());
+    shots
+}
+
+/// The houses' stills.
+#[must_use]
+pub fn houses_tour() -> Vec<Shot> {
+    let base = Shot::spawn();
+    let mut shots = vec![Shot {
+        // On the road west of the houses, looking east along it: the brick
+        // house on the right, the farmhouse on the left, the cottage and the
+        // stone house beyond the green.
+        name: "houses-street".into(),
+        at: [-2.0, 63.5],
+        yaw: facing(1.0, 0.02),
+        pitch: -0.02,
+        hour: 15.0,
+        ..base.clone()
+    }];
+    let door = HOUSE_DOORS[0];
+    shots.push(Shot {
+        name: "baker-door".into(),
+        at: [door[0], door[1] - 3.0],
+        yaw: facing(0.0, 1.0),
+        pitch: -0.05,
+        hour: 11.0,
+        doors: Some(Doors::Open),
+        ..base.clone()
+    });
+    for house in ["baker", "stone", "cottage", "brick"] {
+        let out = format!("{house}-window-out");
+        let inside = format!("{house}-window-in");
+        shots.push(at_view(&out, &out, 11.0, &base));
+        shots.push(at_view(&format!("{inside}-day"), &inside, 14.0, &base));
+        shots.push(at_view(&format!("{inside}-night"), &inside, 22.5, &base));
+    }
+    for (view, hour) in [
+        ("stone-kitchen", 10.0),
+        ("stone-bedroom", 10.0),
+        ("stone-bath", 10.0),
+        ("stone-store", 10.0),
+        ("cottage-living", 15.0),
+        ("brick-stair", 16.0),
+        ("brick-study", 10.0),
+        ("baker-bath", 10.0),
+        ("adobe-inside", 11.0),
+        ("adobe-in-night", 22.5),
+    ] {
+        shots.push(at_view(view, view, hour, &base));
+    }
+    // A room by its own lamp at night, from inside.
+    shots.push(at_view("stone-bedroom-night", "stone-bedroom", 22.5, &base));
+    shots.push(Shot {
+        // On the green south-west of its lamp, looking north-east across it.
+        name: "village-night".into(),
+        at: [GREEN[0] - 6.0, GREEN[1] - 8.0],
+        yaw: facing(1.0, 0.8),
+        pitch: 0.02,
+        hour: 23.0,
+        ..base.clone()
+    });
+    // South of the brick house's back wall, looking at it: its lit windows
+    // just inside the 60 m handover to the far pane, and just past it. The
+    // farmhouse stands behind it, hidden from the south.
+    let back = HOUSE_DOORS[3][1] - 1.2 - 8.1;
+    for metres in [58.0, 62.0] {
+        shots.push(Shot {
+            name: format!("handover-{metres:.0}"),
+            at: [HOUSE_DOORS[3][0], back - metres],
+            yaw: facing(0.0, 1.0),
+            pitch: 0.02,
+            hour: 22.5,
+            ..base.clone()
+        });
+    }
+    shots
+}
+
+/// The slice's own nine stills, in the order the tour takes them.
+#[must_use]
+pub fn slice_tour() -> Vec<Shot> {
     let spawn = Shot::spawn();
     let green = Shot {
         name: "green".into(),
-        // West of the green and a little south, looking east across it past
-        // the lamp: two of its cottages, and the timber cottage beyond.
-        at: [GREEN[0] - 18.0, GREEN[1] - 6.0],
-        yaw: facing(18.0, 6.0),
-        pitch: -0.1,
+        // South-west of the green, looking north-east across it past the
+        // lamp: its cottage, the stone house behind and the ochre cottage to
+        // the right.
+        at: [GREEN[0] - 8.0, GREEN[1] - 12.0],
+        yaw: facing(20.0, 15.0),
+        pitch: -0.06,
         hour: 15.0,
         ..spawn.clone()
     };

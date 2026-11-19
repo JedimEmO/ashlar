@@ -36,3 +36,42 @@ pub const COTTAGE_DOOR: [f32; 2] = [83.5, 93.76];
 pub const KEEP: [f32; 2] = [244.0, 72.0];
 /// The doorstep of the keep's gate, which faces west.
 pub const KEEP_GATE: [f32; 2] = [240.85, 67.31];
+
+/// Each house's doorstep, 1.2 m out from its street door, in the order
+/// `house-baker`, `house-stone`, `house-cottage`, `house-brick`.
+pub const HOUSE_DOORS: [[f32; 2]; 4] = [[14.0, 70.1], [55.0, 94.4], [56.0, 71.5], [16.0, 52.25]];
+
+/// A place the tour stands at in or by a house: its name, the feet, the
+/// point looked at, and the storey (0 on the ground floor, 1 upstairs).
+pub type View = (&'static str, [f32; 2], [f32; 2], u32);
+
+/// The views of the houses and of the green's cottage, by name: from inside
+/// each looking out of a window, from outside that window looking in, and a
+/// room of each kind.
+pub const HOUSE_VIEWS: [View; 19] = [
+    ("baker-door", [14.0, 67.1], [14.0, 75.0], 0),
+    ("baker-window-out", [10.28, 76.15], [9.08, 76.15], 0),
+    ("baker-window-in", [5.08, 76.15], [9.8, 76.15], 0),
+    ("baker-bath", [18.4, 73.5], [17.1, 71.9], 1),
+    ("stone-kitchen", [54.65, 99.8], [50.05, 98.9], 0),
+    ("stone-bedroom", [52.715, 101.2], [52.75, 104.1], 1),
+    ("stone-window-out", [50.73, 102.3], [49.53, 102.3], 0),
+    ("stone-window-in", [45.53, 102.3], [50.25, 102.3], 0),
+    ("stone-bath", [57.25, 97.9], [60.25, 97.1], 1),
+    ("stone-store", [57.25, 97.15], [60.45, 96.9], 0),
+    ("cottage-living", [55.875, 75.7], [52.875, 78.3], 0),
+    ("cottage-window-out", [56.0, 77.82], [56.0, 79.02], 0),
+    ("cottage-window-in", [56.0, 83.02], [56.0, 77.7], 0),
+    ("brick-stair", [16.685, 48.65], [19.95, 47.8], 0),
+    ("brick-study", [15.03, 47.8], [11.45, 47.8], 1),
+    ("brick-window-out", [12.63, 44.7], [11.43, 44.7], 0),
+    ("brick-window-in", [7.43, 44.7], [12.85, 44.7], 0),
+    ("adobe-inside", [40.865, 87.942], [41.338, 86.414], 0),
+    ("adobe-in-night", [42.52, 82.592], [41.338, 86.414], 0),
+];
+
+/// The house view called `name`.
+#[must_use]
+pub fn house_view(name: &str) -> Option<View> {
+    HOUSE_VIEWS.into_iter().find(|view| view.0 == name)
+}

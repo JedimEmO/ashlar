@@ -23,6 +23,7 @@ Nothing it loads is committed. The Rust in `examples/integration-content` is the
 The settlement is fifteen 64 m chunks of river valley.
 A cobbled road runs from the west edge through a hamlet, over a stone bridge and up to a keep on the east rise,
 with trees, shrubs, reeds and rocks scattered, and two tree species that end in impostors.
+Four generated houses stand off the road, each furnished by its rooms, and a hand-written adobe cottage stands on the green.
 You start on the road facing east.
 
 - A streamed `AshlarWorld`, held whole, with a far ring to 300 m, so the settlement is drawn from anywhere in it.
@@ -30,6 +31,8 @@ You start on the road facing east.
   It runs by default, starts and stops over a few frames, jumps 0.95 m and may step up one riser before it lands.
 - A camera that glides up a stair, dips on a landing and bobs a little at a stride.
 - Doors and gates on hinges and sliders, which `E` opens and shuts.
+- Four houses you can walk into, with leaves on their doors, windows you see through from both sides, and a lamp in every room near you.
+  The lamp is `src/lights.rs`: the nearest 16 rooms light up on a desktop and 8 under WebGL2, and the exposure opens a little when you step inside.
 - A play layer on top: a crosshair and a label that names what you look at, chests to search, three readable books,
   a locked keep and the key to it, crates and a wall that break, fatigue that jumps spend and rest restores, and a day count.
 - Portal culling on every building, with the HUD saying how many rooms it hides.
@@ -68,15 +71,18 @@ Switch `P` off at the cottage's front door to see what the culler hides.
 | --- | --- |
 | `--webgl2-profile` | Draw with the browser's choices on a device held to WebGL2's limits |
 | `--handheld` | `SurfaceQuality::HANDHELD`: no stochastic lattice, no parallax |
-| `--tour DIR` | Take nine stills into `DIR` and exit |
+| `--tour DIR` | Take the tour's 37 stills into `DIR` and exit |
 | `--play-tour DIR` | Take eight stills of the play layer, HUD drawn, into `DIR` and exit |
-| `--screenshot PATH` | Take one still and exit; `--shot NAME` picks one of the nine |
+| `--screenshot PATH` | Take one still and exit; `--shot NAME` picks one of the tour's |
 | `--at X,Z`, `--yaw DEG`, `--pitch DEG`, `--lift M`, `--hour H`, `--storm 0\|1`, `--doors open\|shut` | Take any still |
 
 `just slice --webgl2-profile` passes the options through.
 The stills are 1280 by 800, taken headless on a manual clock of a sixtieth of a second.
 Each waits for what the loading screen waits for, and then for 30 frames, and a still that is not ready after 6,000 frames fails the run.
-The nine are `spawn`, `green`, `cottage-door`, `cottage-inside`, `bridge`, `keep-gate`, `far-view`, `night` and `storm`.
+The tour is the slice's nine, `spawn`, `green`, `cottage-door`, `cottage-inside`, `bridge`, `keep-gate`, `far-view`, `night` and `storm`,
+and 28 of the houses (`capture::houses_tour`): `houses-street` and `baker-door`; for each house `<house>-window-out`, `-window-in-day` and `-window-in-night`;
+a room of each kind (`stone-kitchen`, `stone-bedroom`, `stone-bath`, `stone-store`, `cottage-living`, `brick-stair`, `brick-study`, `baker-bath`) and the adobe cottage inside and by night;
+`stone-bedroom-night` and `village-night`; and `handover-58` and `handover-62`, a lit window just inside the 60 m handover to the far pane and just past it.
 They run without the play layer, so they draw what the slice drew before it had one.
 The play tour's eight are `play-door`, `play-container`, `play-read`, `play-inventory`, `play-locked`, `play-broken`, `play-rest` and `play-night`.
 `just slice-tour` writes them into `target/slice/tour`.
@@ -107,6 +113,7 @@ Without a browser, `cargo check --target wasm32-unknown-unknown -p integration-g
 | `src/view.rs` | Camera feel: step smoothing, the landing dip, the bob and the strike's kick |
 | `src/doors.rs` | `E` on the nearest door, when the play layer is not there |
 | `src/sky.rs` | The day and the storm |
+| `src/lights.rs` | A light in every room near the camera, and the exposure that opens indoors |
 | `src/hud.rs` | The loading test, the loading screen and the debug line |
 | `src/play/` | The game on top: `target`, `things`, `items`, `texts`, `fatigue`, `rest`, `breaking`, `ui` and `stills` |
 | `src/capture.rs` | The stills |
@@ -122,6 +129,7 @@ Put its landmark numbers in `landmarks.rs`.
 The play layer is one block in `main.rs` and the `src/play/` directory.
 Keep it and write your own rows in `play/things.rs`, or delete it: remove `src/play/`, `pub mod play;` in `lib.rs`, the block between `// play: begin` and `// play: end`, and `tests/play.rs` and `tests/hud.rs`.
 What is left is the walk, with `E` on the nearest door.
+The room lights are one module and two lines in `lib.rs`, `pub mod lights;` and `lights::plugin`; copy it, replace it or delete both, since nothing else depends on it.
 Keep `walk.rs` if you have no physics engine, and drop it and build colliders from `AshlarColliders` and `AshlarJointColliders` if you have one.
 Run `cargo tree -e normal -p integration-game` against your copy; it should list neither `ashlar-manifold` nor `ashlar-material`.
 
@@ -131,5 +139,6 @@ It is a slice of a game, not a game.
 There is no sound, no saving, no health and no combat, and no swimming or crouching.
 The settlement has no loose items to pick up; what you carry comes out of containers.
 Shards from a broken crate fall and rest but do not collide with each other.
-The storm has no falling rain, and the interiors have no lights of their own, so the cottage's hall is dim.
+The storm has no falling rain.
+The room lights are shadowless but for the room you stand in on a desktop, so a lamp leaks a little through a partition, and a dark disc lies on the ceiling over the pendant you stand under.
 The walker wades the river and treats a cliff as a solid hull.

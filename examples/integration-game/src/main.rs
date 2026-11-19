@@ -25,7 +25,7 @@
 //! `--webgl2-profile` draws with the browser's choices on a device held to
 //! WebGL2's limits, so a pipeline over them fails here as it would there.
 //! `--handheld` draws with `SurfaceQuality::HANDHELD`. `--tour <dir>` takes
-//! nine stills headless and exits; `--shot <name> --screenshot <path>` takes
+//! its 37 stills headless and exits; `--shot <name> --screenshot <path>` takes
 //! one of them, and `--screenshot <path>` with `--at X,Z`, `--yaw DEG`,
 //! `--pitch DEG`, `--lift M` (the camera above the eye), `--hour H`,
 //! `--storm 0|1` and `--doors open|shut` takes any. `--play-tour <dir>` takes

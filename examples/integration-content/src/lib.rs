@@ -13,11 +13,13 @@
 //! # Ok::<(), anyhow::Error>(())
 //! ```
 //!
-//! The settlement mixes two sources of buildings, as a game would. The adobe
-//! green is the game's own, in [`kit`]. The keep yard, the timber cottage and
-//! the stone bridge come from `ashlar-showcase`, which stands in for a kit
-//! crate; so does its material library. [`settlement`] places them on a
-//! river valley and says where everything is.
+//! The settlement mixes three sources of buildings, as a game would. The
+//! adobe green is the game's own, authored by hand in [`kit`]. The keep yard,
+//! the timber cottage and the stone bridge come from `ashlar-showcase`, which
+//! stands in for a kit crate; so does its material library. The four houses
+//! in [`houses`] are generated from a seed and furnished by rule.
+//! [`settlement`] places them all on a river valley and says where everything
+//! is.
 //!
 //! [`cook`] runs the whole step. It generates the world, draws each prop only
 //! as far as it is worth drawing, bakes the two trees' impostors, resolves
@@ -35,6 +37,7 @@ use ashlar_content::{
 use ashlar_material::MaterialGraphLibrary;
 use ashlar_world::{GeneratedWorld, generate_world};
 
+pub mod houses;
 pub mod kit;
 pub mod settlement;
 
@@ -71,13 +74,23 @@ pub const IMPOSTOR: ImpostorSettings = ImpostorSettings {
 };
 
 /// The structures the settlement places, by the key its spec names:
-/// `"green"` ([`kit::village`]), `"timber-cottage"`, `"keep-yard"` and
-/// `"stone-bridge"`.
+/// `"green"` ([`kit::village`]), `"timber-cottage"`, `"keep-yard"`,
+/// `"stone-bridge"` and the four houses of [`houses::SITES`], each under its
+/// own id.
 ///
 /// # Errors
 ///
 /// A building that does not validate, by name.
 pub fn structures() -> Result<BTreeMap<String, Building>> {
+    structures_of(&houses::houses()?)
+}
+
+/// [`structures`], with the houses already generated.
+///
+/// # Errors
+///
+/// A building that does not validate, by name.
+pub fn structures_of(houses: &[houses::House]) -> Result<BTreeMap<String, Building>> {
     let mut map = BTreeMap::new();
     map.insert("green".to_owned(), kit::village().context("the green")?);
     map.insert(
@@ -92,8 +105,31 @@ pub fn structures() -> Result<BTreeMap<String, Building>> {
         "stone-bridge".to_owned(),
         ashlar_showcase::hamlet::stone_arch_bridge().context("the stone bridge")?,
     );
+    for house in houses {
+        map.insert(house.site.id.to_owned(), house.building.clone());
+    }
     Ok(map)
 }
+
+/// The props cooked into a structure's own file, by the structure's key: the
+/// ivy grown over two of the houses.
+///
+/// # Errors
+///
+/// A house that does not mesh, or ivy that does not grow.
+pub fn structure_props(houses: &[houses::House]) -> Result<BTreeMap<String, Vec<Placed>>> {
+    let mut map = BTreeMap::new();
+    for house in houses {
+        let props = house.props()?;
+        if !props.is_empty() {
+            map.insert(house.site.id.to_owned(), props);
+        }
+    }
+    Ok(map)
+}
+
+/// A prop posed in a structure's frame, at a scale.
+pub type Placed = (ashlar::prop::Prop, ashlar::Pose, f64);
 
 /// The graphs and definitions the settlement wears: the showcase's library,
 /// with the game's tuning of two of its materials.
@@ -307,11 +343,13 @@ pub fn cook(content: &Content, options: &CookOptions<'_>) -> Result<Cooked> {
         }
     }
 
-    let (keys, recipes): (Vec<String>, Vec<Building>) = structures()?.into_iter().unzip();
+    let houses = houses::houses()?;
+    let (keys, recipes): (Vec<String>, Vec<Building>) = structures_of(&houses)?.into_iter().unzip();
     let (flattened, grown) = flatten_overrides(&recipes, &definitions)?;
     let structures: BTreeMap<String, Building> = keys.into_iter().zip(flattened).collect();
+    let props = structure_props(&houses)?;
     let written = content
-        .write_world(WORLD_DIR, &world, &structures, &LodPolicy::ladder())
+        .write_world_with_props(WORLD_DIR, &world, &structures, &props, &LodPolicy::ladder())
         .context("cooking the world")?;
 
     let bound = bound_materials(content.root(), &manifest_files(&written), &grown)?;

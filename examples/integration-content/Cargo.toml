@@ -35,6 +35,9 @@ path = "src/main.rs"
 [dependencies]
 ashlar.workspace = true
 ashlar-content.workspace = true
+# Meshes a house to grow its ivy over; the content step links the kernel
+# already, through `ashlar-content`.
+ashlar-manifold.workspace = true
 ashlar-material.workspace = true
 ashlar-organic.workspace = true
 ashlar-showcase.workspace = true

@@ -4,13 +4,14 @@
 use std::sync::Arc;
 
 use ashlar_bevy::{
-    ashlar::{Axis, JointKind, prop::PropCollider},
+    ashlar::{Axis, JointKind, Room, prop::PropCollider},
     prelude::{
         AshlarAtmosphere, AshlarBroken, AshlarCollider, AshlarColliders, AshlarJoint,
-        AshlarJointColliders, AshlarSkyMaterial, AshlarSpawnBeyond, AshlarSpawned,
+        AshlarJointColliders, AshlarSkyMaterial, AshlarSpaces, AshlarSpawnBeyond, AshlarSpawned,
     },
 };
 use bevy::{
+    camera::Exposure,
     ecs::system::RunSystemOnce,
     light::{CascadeShadowConfig, GeneratedEnvironmentMapLight},
     math::DVec3,
@@ -24,6 +25,8 @@ use integration_game::{
     Profile, SliceCamera,
     colliders::{self, Collisions, Player},
     doors::{self, DoorInReach},
+    lights::{self, RoomLight},
+    sky::DayCycle,
     spawn_view,
     walk::Shape,
 };
@@ -67,6 +70,13 @@ fn the_webgl2_profile_asks_for_nothing_webgl2_lacks() {
     assert!(!camera.contains::<bevy::camera::Hdr>());
     assert!(!camera.contains::<Bloom>());
     assert_eq!(camera.get::<Msaa>(), Some(&Msaa::Off));
+    // The room lights cast no shadow under WebGL2, even the one the camera
+    // stands in.
+    let shadows = lit(Profile::WebGl2, 30)
+        .iter()
+        .filter(|light| light.2)
+        .count();
+    assert_eq!(shadows, 0, "a room light casts shadows under WebGL2");
     let lights: Vec<usize> = app
         .world_mut()
         .query_filtered::<&CascadeShadowConfig, With<DirectionalLight>>()
@@ -414,5 +424,220 @@ fn the_walker_waits_for_ground_that_has_not_arrived() {
         app.world().get::<Transform>(entity).map(|t| t.translation),
         feet(&app).map(|f| f.0),
         "the player's transform is its feet"
+    );
+}
+
+/// An app with the room lights for `profile` and a clock at 60 Hz, the day
+/// stopped at `hour`, and a camera at `eye`.
+fn lighting(profile: Profile, hour: f32, eye: Vec3) -> (App, Entity) {
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, TransformPlugin))
+        .insert_resource(TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_secs_f64(1.0 / 60.0),
+        ))
+        .insert_resource(profile)
+        .insert_resource(DayCycle {
+            hour,
+            running: false,
+            ..DayCycle::default()
+        })
+        .add_plugins(lights::plugin);
+    let camera = app
+        .world_mut()
+        .spawn((SliceCamera, Transform::from_translation(eye)))
+        .id();
+    (app, camera)
+}
+
+/// A root at `at` holding one room 3 m by 2.6 m by 3 m from its origin.
+fn room_at(app: &mut App, id: &str, at: Vec3) -> Entity {
+    app.world_mut()
+        .spawn((
+            Transform::from_translation(at),
+            AshlarSpaces {
+                rooms: vec![Room::new(id, [3.0, 2.6, 3.0])],
+                portals: Vec::new(),
+            },
+        ))
+        .id()
+}
+
+/// `count` rooms in a row along `+X` every 2.5 m, the camera standing in the
+/// first; after two frames, each light's root's `x`, whether it is drawn and
+/// whether it casts shadows.
+fn lit(profile: Profile, count: usize) -> Vec<(f32, bool, bool)> {
+    let (mut app, _) = lighting(profile, 12.0, Vec3::new(1.5, 1.6, 1.5));
+    for index in 0..count {
+        #[expect(clippy::cast_precision_loss, reason = "a few rooms")]
+        let x = index as f32 * 2.5;
+        room_at(&mut app, &format!("room-{index}"), Vec3::new(x, 0.0, 0.0));
+    }
+    app.update();
+    app.update();
+    let mut lights: Vec<(f32, bool, bool)> = app
+        .world_mut()
+        .query::<(&RoomLight, &PointLight, &Visibility, &ChildOf)>()
+        .iter(app.world())
+        .map(|(_, point, visibility, parent)| {
+            let x = app
+                .world()
+                .get::<Transform>(parent.parent())
+                .map_or(f32::NAN, |t| t.translation.x);
+            (
+                x,
+                *visibility != Visibility::Hidden,
+                point.shadow_maps_enabled,
+            )
+        })
+        .collect();
+    lights.sort_by(|a, b| a.0.total_cmp(&b.0));
+    lights
+}
+
+#[test]
+fn room_lights_keep_to_their_budget() {
+    for (profile, drawn, shadowed) in [(Profile::Desktop, 16, 1), (Profile::WebGl2, 8, 0)] {
+        let lights = lit(profile, 30);
+        assert_eq!(lights.len(), 30, "{profile:?}: one light per room");
+        let on: Vec<f32> = lights.iter().filter(|l| l.1).map(|l| l.0).collect();
+        assert_eq!(on.len(), drawn, "{profile:?}: {on:?} drawn");
+        // The nearest are the ones drawn: the first `drawn` along the row.
+        let nearest: Vec<f32> = lights.iter().take(drawn).map(|l| l.0).collect();
+        assert_eq!(on, nearest, "{profile:?}");
+        let casting: Vec<f32> = lights.iter().filter(|l| l.2).map(|l| l.0).collect();
+        assert_eq!(
+            casting.len(),
+            shadowed,
+            "{profile:?}: {casting:?} cast shadows"
+        );
+        if shadowed == 1 {
+            assert_eq!(casting, vec![0.0], "the camera's own room casts");
+        }
+    }
+    // None past the reach: ten rooms 45 m off.
+    let (mut app, _) = lighting(Profile::Desktop, 12.0, Vec3::ZERO);
+    for index in 0..10 {
+        #[expect(clippy::cast_precision_loss, reason = "a few rooms")]
+        let z = 45.0 + index as f32 * 3.0;
+        room_at(&mut app, &format!("far-{index}"), Vec3::new(0.0, 0.0, z));
+    }
+    app.update();
+    app.update();
+    let drawn = app
+        .world_mut()
+        .query::<(&RoomLight, &Visibility)>()
+        .iter(app.world())
+        .filter(|(_, visibility)| **visibility != Visibility::Hidden)
+        .count();
+    assert_eq!(drawn, 0, "a room 45 m off is lit");
+}
+
+#[test]
+fn the_exposure_shifts_indoors_and_back() {
+    let outside = Vec3::new(-5.0, 1.6, 1.5);
+    let inside = Vec3::new(1.5, 1.6, 1.5);
+    for (hour, open) in [
+        (12.0, lights::INDOOR_DAY_EV),
+        (0.0, lights::INDOOR_NIGHT_EV),
+    ] {
+        let (mut app, camera) = lighting(Profile::Desktop, hour, outside);
+        room_at(&mut app, "hall", Vec3::ZERO);
+        let ev = |app: &App| app.world().get::<Exposure>(camera).map(|e| e.ev100);
+        for _ in 0..30 {
+            app.update();
+        }
+        assert_eq!(ev(&app), Some(lights::OUTDOOR_EV), "outside at {hour}");
+        app.world_mut()
+            .get_mut::<Transform>(camera)
+            .expect("the camera")
+            .translation = inside;
+        // Two seconds: four time constants.
+        for _ in 0..120 {
+            app.update();
+        }
+        let indoors = ev(&app).expect("an exposure");
+        let wanted = lights::OUTDOOR_EV - open;
+        assert!(
+            (indoors - wanted).abs() < 0.05,
+            "inside at {hour}: ev100 {indoors}, wanted {wanted}"
+        );
+        app.world_mut()
+            .get_mut::<Transform>(camera)
+            .expect("the camera")
+            .translation = outside;
+        for _ in 0..120 {
+            app.update();
+        }
+        let back = ev(&app).expect("an exposure");
+        assert!(
+            (back - lights::OUTDOOR_EV).abs() < 0.05,
+            "back outside at {hour}: ev100 {back}"
+        );
+    }
+}
+
+#[test]
+fn a_room_light_hangs_under_the_pendant_and_reaches_its_corners() {
+    let (mut app, _) = lighting(Profile::Desktop, 12.0, Vec3::new(1.5, 1.6, 1.5));
+    let root = room_at(&mut app, "hall", Vec3::new(10.0, 2.0, 0.0));
+    app.update();
+    app.update();
+    let (point, at) = app
+        .world_mut()
+        .query::<(&PointLight, &GlobalTransform, &ChildOf)>()
+        .iter(app.world())
+        .find(|(.., parent)| parent.parent() == root)
+        .map(|(point, at, _)| (*point, at.translation()))
+        .expect("a light under the root");
+    // The middle of the room's box, under the pendant hung 0.55 m under its
+    // 2.6 m ceiling, by the shade's depth.
+    #[expect(clippy::cast_possible_truncation, reason = "metres")]
+    let under = (2.6 - 0.55 - lights::UNDER_SHADE) as f32;
+    assert!(
+        at.distance(Vec3::new(11.5, 2.0 + under, 1.5)) < 1e-4,
+        "{at}"
+    );
+    assert!((4.0..=8.0).contains(&point.range), "{}", point.range);
+    // It reaches the room's far corners with room to spare.
+    assert!(point.range >= 1.3 * (1.5_f32.hypot(1.5)).hypot(under));
+}
+
+#[test]
+fn inside_a_house_its_other_storeys_lamps_stay_off_but_the_stairs() {
+    let (mut app, _) = lighting(Profile::Desktop, 12.0, Vec3::new(1.5, 1.6, 1.5));
+    let place = |y: f64, x: f64| ashlar_bevy::ashlar::Pose::at([x, y, 0.0]);
+    let rooms = vec![
+        Room::new("s0-hall", [3.0, 2.6, 3.0]).placed(place(0.0, 0.0)),
+        Room::new("s0-living", [3.0, 2.6, 3.0]).placed(place(0.0, 3.2)),
+        Room::new("s1-bed", [3.0, 2.6, 3.0]).placed(place(2.9, 0.0)),
+        Room::new("stair-1", [3.0, 2.6, 3.0]).placed(place(2.9, 3.2)),
+    ];
+    let house = app
+        .world_mut()
+        .spawn((
+            Transform::IDENTITY,
+            AshlarSpaces {
+                rooms,
+                portals: Vec::new(),
+            },
+        ))
+        .id();
+    // A neighbour's upper room, outside this house, stays lit.
+    room_at(&mut app, "next-door", Vec3::new(0.0, 2.9, 8.0));
+    app.update();
+    app.update();
+    let drawn: Vec<String> = app
+        .world_mut()
+        .query::<(&RoomLight, &Visibility)>()
+        .iter(app.world())
+        .filter(|(_, visibility)| **visibility != Visibility::Hidden)
+        .map(|(light, _)| light.room.id.clone())
+        .collect();
+    let mut drawn = drawn;
+    drawn.sort();
+    assert_eq!(
+        drawn,
+        ["next-door", "s0-hall", "s0-living", "stair-1"],
+        "{house}"
     );
 }
