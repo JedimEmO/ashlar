@@ -12,6 +12,36 @@ been released yet, so this section is the whole story so far.
 
 ### Changed
 
+- **Air: haze, fire, smoke and dust** (2026-11-19, ADR 0016). Changes in behaviour first.
+  - `AshlarPlugin` adds `AshlarClockPlugin`, `AshlarHazePlugin` and `AshlarParticlesPlugin`. A game with no `AshlarHaze` and no `AshlarEmitter` draws as before.
+  - `AshlarFilm`'s grain hashes `AshlarClock::steps() % 1024` where the render world has the clock, and `FrameCount` where it has none, so a given frame shows a different grain pattern and a held still repeats it.
+  - In `examples/integration-game`: the sun's first cascade ends at 6 m where it ended at 16 m (three cascades to 150 m, a 2048 map), the fires flicker on `AshlarClock::seconds()`,
+    a showcase fireplace (a part ending `-hearth`) is a hearth fixture with its fire at `FIREPLACE_FIRE`, so the timber cottage's parlour and the keep's two hearths are lit,
+    `rank_lights`' hidden rule is `RoomSight::hides`, and a light carries `VolumetricLight` while it casts a shadow by night.
+    `Options` has fields `flicker`, `flicker_ceiling`, `time`, `air` (true by default), `cascades` and `size`; a struct literal must give them, and `..Default::default()` does.
+    `main` returns the app's `AppExit`, so a still that gives up exits non-zero.
+    `--flicker` starts in `plain` unless `--look` is given (`Options::start_look`), and `--handheld` also inserts `AshlarParticleBudget::HANDHELD` and takes the haze off the camera.
+  - The tour is 50 stills where it was 44.
+  - The four generated houses carry a chimney stack over each hearth and range, two pieces a level a house, so their cooked files and `budgets.ron` grew.
+  - Added:
+    - `ashlar-bevy`: `AshlarClock` (fixed 1/60 s steps from `Time<Virtual>`, at most four a frame, `hold`, `run`, `settle`) and `AshlarClockPlugin`.
+      `AshlarHaze` (`OFF`, `new`, `with_steps`, `with_reach`, `with_tint`, `to_bevy`), `AshlarHazeVolume` and `AshlarHazePlugin`: Bevy's volumetric fog in one box round the camera, the ambient term off, Bevy's whole-box attenuation divided back out and no jitter; the key light scatters while any camera has haze.
+      `AshlarEmitter`, `AshlarEffect`, `SpawnShape`, `ParticleSprite` (`Soft`, `Puff`, `Flame`, `Streak`), `ParticleBlend` (`Add`, `Alpha`), `ParticleLight`, `AshlarEmitterSlots`, `AshlarParticleBudget` (`FULL`, `HANDHELD`), `AshlarParticleWind`, `MAX_EMITTER_CAPACITY` and `AshlarParticlesPlugin`:
+      particles simulated in one compute pass with no readback, drawn lit and soft in the transparent phase on `Hdr` cameras, culled and sorted by `AshlarEffect::reach`, which leans the `bounds` sphere along the drift. `particles::sim` is the layout the GPU uses and a CPU mirror of its step.
+      No vertex layout, cooked format version or cache `FORMAT` changed.
+    - `integration-game`: `air` (`effects`, `emitter`, `preset`, `AirLook` with `PLAIN`, `SOFT` and `HEAVY`, `haze_for`), the haze by look, hour, storm and indoors, `AshlarParticleWind` from the storm,
+      the keep's smoke at `landmarks::KEEP_CHIMNEY`, the stills `beam`, `motes`, `hearth-fire`, `candle`, `chimney` and `chimney-storm`,
+      and the options `--flicker DIR`, `--flicker-ceiling N`, `--time DIR`, `--air on|off`, `--size WxH` and `--cascades`.
+    - `integration-content`: `houses::{Stack, stacks, with_stacks, breast_middle}` and the stack's sizes, and `settlement::KEEP_CHIMNEY`.
+    - `examples/web`: smoke from the timber cottage's two chimney pots on both tiers, and `AshlarParticleBudget::HANDHELD` on the handheld tier.
+    - `just slice-air`, `just slice-flicker` and `just air-cost`. `just draw` also runs `crates/ashlar-bevy/tests/air.rs`'s GPU cases, and `just browser-check` draws the timber cottage on both tiers.
+    - The tests: `crates/ashlar-bevy/tests/air.rs` (four headless, six on the GPU), unit tests in `clock`, `haze`, `particles` and `particles::sim`, `examples/integration-game/tests/air.rs`,
+      the stacks and the keep's chimney in `examples/integration-content`'s tests, `the_timber_cottage_smokes_from_both_pots` in `examples/web`, and `KEEP_CHIMNEY` in `the_game_and_the_content_agree_on_their_landmarks`.
+      `webgpu_limits.rs` holds Bevy's volumetric pipeline and the particle pipelines to the floor, writes compute stages, and writes Bevy's volumetric shader.
+  - Fixed: the shadow flicker in a sunlit room is about halved. Over five hours of the `sun-patch` view in `plain`, one frame of the day changed 926 pixels on average, against 1,744 with the old cascades,
+    and the round blobs at the glazing bars are gone. The slice's `--flicker` check counts in `plain` and holds `sun-patch` under 1,200 and `beam` under 850 (960 and 680 measured; the old cascades measure 2,079 and 1,013), and fails any pair that changes over 5,000 pixels as a step of the whole frame.
+  - Not fixed: dots along the sun patch's edges and a few blobs of sun in the shade still flicker, a still with a tree in its window differs between runs, the haze bands a little without jitter, and in `soft` the day's bloom steps the whole frame by about 3 % between two stills in most flicker runs, which is why the check counts in `plain`; its source is not found.
+  - [ADR 0016](docs/adr/0016-air.md), dated notes on ADRs 0014 and 0015, sections on haze, particles and the clock in the adapter and integration guides, the air's checks in the testing guide, and the browser floor's new pipelines in the roadmap.
 - **The browser is WebGPU** (2026-11-19, ADR 0015). WebGL2 is gone from the workspace, and the browser builds draw the desktop frame. Breaking changes first, each with what replaces it.
   - `ashlar_bevy::baked::Bands::Auto` and `Bands::abrupt_on` are removed, and `Bands::Crossfade` is the default. Compare with `bands == Bands::Abrupt`.
     A browser crossfades as a desktop does.

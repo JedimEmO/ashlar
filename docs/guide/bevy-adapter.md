@@ -344,10 +344,112 @@ The grain is `c * (1 + grain * (n - 0.5) * 2 * w)`, with `n` a hash of the pixel
 the vignette is `c * (1 - vignette * smoothstep(from, 1, r))`, with `r` the distance from the middle in pixels over the half-diagonal.
 Zero grain and zero vignette return the texel unchanged.
 The frame number is stamped in the render world, so the `AshlarFilm` a game wrote is the one it reads back.
+It is `AshlarClock::steps() % 1024` where the render world has the clock, which `AshlarPlugin` gives it, and Bevy's `FrameCount` where it has none,
+so a held still shows the same grain on every run.
 It binds one texture and one uniform, well within the browser floor, and its 32-byte uniform is a multiple of 16, as std140 lays a uniform block out.
 
 `AshlarAtmosphere::key_illuminance(wetness)` and `environment_illuminance(wetness)` return what `AtmospherePlugin` gives an `AtmosphereKeyLight` and an `AtmosphereCamera` with no `fixed_*` value.
 A game that wants a storm to take more of the sun sets `fixed_illuminance` from the first times its own factor, and the key keeps following the hour.
+
+## The clock, haze and particles
+
+`AshlarPlugin` adds three plugins for what moves in the air: `AshlarClockPlugin`, `AshlarHazePlugin` and `AshlarParticlesPlugin`.
+Each is harmless to add twice, and a game with no `AshlarHaze` and no `AshlarEmitter` pays for none of them.
+[ADR 0016](../adr/0016-air.md) has the reasons.
+
+### The clock
+
+`AshlarClock` is a resource that counts fixed steps of `STEP_SECONDS`, 1/60 s, taken from `Time<Virtual>` in `First`.
+A frame takes the whole steps its virtual time holds and carries the rest; a long frame takes at most `MAX_STEPS_PER_FRAME`, four, and drops the remainder,
+so a hitch slows the particles for a moment and never runs the next frame longer.
+A paused `Time<Virtual>` holds the clock, and `hold` and `run` stop and start it outright.
+`steps()` and `seconds()` read it; `seconds()` is `steps / 60` in `f64`, so a game's own flicker can follow it.
+
+`settle(n)` is how a still is taken.
+On the first frame the particle simulation can run, which is once its compute pipeline has compiled,
+the clock restarts at zero, every emitter is cleared, `n` steps run at once, and the clock holds.
+`is_settling()` says it is still waiting, and `settled_this_frame()` that it ran.
+Two runs that settle the same number of steps draw the same particles and the same grain, however long each took to load.
+
+### Haze
+
+`AshlarHaze` on a camera is Bevy 0.19's volumetric fog kept to one box round that camera:
+
+```rust
+commands.entity(camera).insert(
+    AshlarHaze::new(0.035, 0.9, 0.55, 10.0) // density a metre, scattering share, asymmetry, light gain
+        .with_steps(96)
+        .with_reach(24.0),
+);
+```
+
+`AshlarHazePlugin` keeps the camera's `VolumetricFog` and one `AshlarHazeVolume` entity with a `FogVolume` of twice the reach, moved to the camera in `PostUpdate` after transform propagation.
+`AshlarHaze::OFF`, a density of 0, or removing the component takes both away, so Bevy's pass and its per-frame bind group cost nothing.
+While any camera has haze on, every `AtmosphereKeyLight` carries `VolumetricLight`.
+The plugin marks the key lights it added, and takes the light away from those only, so a key light a game marked for its own fog keeps it.
+
+`to_bevy` is the mapping, public so a test can hold it.
+The volume's `scattering` is `density × scattering` and its `absorption` the rest of the density.
+`ambient_intensity` and `jitter` are 0, and `light_intensity` is `light × exp(density × reach × √3)`,
+which undoes Bevy's multiplying the scattered light by the box's whole extinction (`volumetric_fog.wgsl:311`).
+
+Light scatters only from a light that casts shadows and carries `VolumetricLight`; Bevy ignores every other.
+So a lamp in a shut room never glows through its wall, and an unshadowed fire never glows in the haze at all.
+A game marks its own shadowed lamps with `bevy::light::VolumetricLight`; the slice marks a lamp while it has a shadow and it is night.
+
+The pass draws after the transparent phase and before bloom, the tonemapper and the film.
+Haze is laid over glazing and over particles, unattenuated by either, and a bright beam blooms.
+`DistanceFog` is applied in the surface shaders before it, and the two add, so keep the box small and let distance fog carry the far mist.
+The ray runs in `steps` equal steps whatever its length, and with no jitter a long ray in few steps bands;
+the slice marches 96 steps indoors and 48 outdoors.
+Bevy's pass ignores which camera a volume belongs to, so keep one hazed camera at a time; two each draw both boxes.
+It needs an `Hdr` camera and a sun with a shadow map, which is why the web demo's handheld tier has no haze.
+
+### Particles
+
+An emitter is an entity:
+
+```rust
+commands.spawn((
+    AshlarEmitter::new(smoke, seed).with_distances(300.0, 320.0),
+    Transform::from_translation(chimney_top),
+));
+```
+
+`AshlarEffect` is plain data: a rate, a lifetime range, a spawn shape, a direction and spread, speeds, an acceleration, drag toward `wind × AshlarParticleWind`,
+turbulence, sizes and colours from birth to death, an emissive glow, fades, a sprite, a blend, a `ParticleLight`, a soft edge and bounds, the metres round the emitter its particles stay within in still air.
+`validate` refuses a ring over `MAX_EMITTER_CAPACITY` (4,096), a lifetime out of order, a NaN or a negative size, rate, soft edge or bounds, with the reason.
+A game keeps its presets as constants or functions; the library ships none.
+
+The emitter's `GlobalTransform` places the spawn shape, and its `InheritedVisibility` and `draw_distance` decide whether it is drawn, fading out over the last fifth.
+Within `sim_distance` of a camera it owns a ring of slots in the pool and is simulated whether or not it is drawn, so a plume looks right when it comes back into view.
+Past it, the emitter gives its slots back and prewarms when it returns.
+`rate` multiplies the effect's rate, and 0 stops births and lets the living run out.
+The ring is sized for the effect's own rate, so fold a lasting increase into `effect.rate`; above 1 a full ring overwrites its oldest particle.
+Changing anything but the ring's size takes effect on the next step; a new ring size gives the slots back and prewarms again.
+
+`AshlarParticleBudget` sets the pool, the emitters simulated at once, the births a step and the prewarm steps a frame.
+Insert it before the first frame, as `SurfaceQuality`; the pool is allocated once.
+`FULL` is 32,768 particles (1.5 MiB) and 256 emitters, and `HANDHELD` 4,096 and 64.
+Over budget the farthest emitters give back their slots, ties broken by seed and then by entity, so the choice does not depend on the order chunks streamed in.
+`AshlarEmitterSlots` on an emitter says where its ring is, how many it has born and how many steps it has run, a frame after it was admitted.
+
+Nothing is read back from the GPU.
+The main world counts each step's births from the rate and keeps the ring's cursor, and a birth only ever lands on a slot that is dead or about to die.
+Every random number is an integer hash of the seed and the birth number, so `particles::sim::step` on the CPU is a mirror of the compute shader, and a GPU test holds the two together.
+The pass runs once a frame in the `Render` schedule, one dispatch a step, under the diagnostic span `ashlar_particles_simulate`.
+
+Each emitter is one item in Bevy's transparent phase, sorted with the panes and the water.
+It is culled and sorted by `AshlarEffect::reach(position, rotation, wind)`, a sphere centred half way along the drift (`mean_velocity` over the longest life) with `bounds` plus half the drift as its radius, so a plume a gale lays downwind is drawn while its stack is out of view.
+`ParticleBlend::Add` adds light and needs no order; `Alpha` draws premultiplied, its ring oldest first or newest first by which side of its mean velocity the camera stands, not particle by particle.
+`ParticleSprite` is drawn in the shader with no texture: `Soft` a Gaussian disc, `Puff` a disc broken by noise, `Flame` a teardrop and `Streak` a thin streak, the last two stretched along the velocity.
+A quad under 1.5 px on screen is held at 1.5 px with its alpha cut by the square of the shortfall, so a far mote is a dim pixel and not a sparkle.
+`ParticleLight` lights a particle at its centre in the fragment stage: `sun` times the first directional light through its cascades, `lamps` times the clustered point and spot lights through their shadows, plus a constant `ambient`.
+`ParticleLight::UNLIT` and `emissive` make a flame glow by itself.
+`soft` fades a particle over that many metres into whatever stands behind it, through the depth prepass.
+
+Particles draw on `Hdr` cameras only; a camera without it gets none and one warning, since it tonemaps in the surface shader and an untonemapped particle beside it would glare.
+They do not collide, cast no shadow, and write no depth and no motion vectors.
 
 ## Joints and breakables
 

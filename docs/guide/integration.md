@@ -730,6 +730,51 @@ One thing to know about the pictures:
 `just slice-looks` takes the tour in all three, `<still>@<look>.png` and a `<still>.compare.png` with the three side by side, into `target/slice/looks`.
 `just slice-looks --shots stone-kitchen,green` takes only those.
 
+## Fire, smoke, dust and haze
+
+The library draws haze and simulates particles; the game decides where they are and what they look like.
+[The adapter guide](bevy-adapter.md#the-clock-haze-and-particles) has what each type does, and the template's `src/air.rs` is the worked example.
+
+An effect placed by hand is one entity:
+
+```rust
+commands.spawn((
+    AshlarEmitter::new(smoke(), 0x6b65_6570).with_distances(300.0, 320.0),
+    Transform::from_translation(Vec3::from_array(landmarks::KEEP_CHIMNEY)),
+));
+```
+
+`smoke()` here is the game's own `AshlarEffect`.
+The library ships no presets, because what a fire looks like is the game's art, and an effect is plain data a game keeps beside its looks.
+The template keeps six in `air::preset`: a hearth's flames and its sparks, a range's flames, a candle, chimney smoke and dust.
+The seed decides every random number, so give each emitter a seed from its name and not from the order things spawned in; the template hashes the placement's id.
+
+Most effects come from cooked data, the way the room lights do.
+`air::effects(instances, spaces)` is a pure function of a building's placements and rooms:
+a flame and sparks at each hearth, a flame at each range and candle, smoke at each `:chimney-` placement and 0.5 m over each `chimney_pot`, and dust filling each room with a window.
+It finds them by the ids the furnisher and the recipes already write, so the content step adds nothing for it,
+and the four generated houses carry a chimney stack over each hearth and range for the smoke to leave from.
+`air::emitter` turns an effect into an `AshlarEmitter` in a look, by night and in a storm.
+
+Where an emitter hangs decides when it goes.
+Fires and candles hang under near roots only, as the lights do; smoke hangs under every root, near and far, since a plume is seen from across the village.
+A chunk that leaves takes its emitters, and their slots, with it.
+A fire in a room the portals hide is hidden by the rule its light uses, and a candle burns by night only.
+Dust goes in the camera's room and the nearest room it sees in the same house, two at most, and none outdoors, so the pool goes where the camera is.
+
+Haze and dust are the look's: `Look::air` is an `AirLook`, and `plain` has neither, so it stays the baseline.
+`soft` hazes a room at 0.035 a metre by day and the street at 0.004, eases between them as the camera steps in or out, and thickens the outdoor haze in a storm.
+Only shadowed lights scatter, so by day the haze shows the sun's beams through windows and under trees,
+and by night the cones of the shadowed pendants; a fire glows by its flames and bloom and not in the haze.
+A storm turns `AshlarParticleWind` from 1.2 m/s to 6 m/s along the trees' wind, so smoke leans and tears, and from storm level 0.8 the sun has no shadow and no beams.
+
+Flames, sparks and smoke are the same in every look, because they are the world.
+The flames are unlit and glow by `emissive`; smoke is lit by the sun and the lamps with the sky's fill by day, and dust by the sun and the lamps alone, so it shows in a beam and not in the shade.
+
+`just slice-air` takes the air's six stills in all three looks into `target/slice/air`,
+and `just air-cost` times four shots with the air off and on.
+`--air off` takes the haze and every emitter away, for an A/B in a window too.
+
 ## Playing it
 
 The slice has a game on top of its walk, and it is separate: `src/play/`, one plugin, `PlayPlugin`.
@@ -833,6 +878,9 @@ and Bevy's SSAO and environment-map filter want 5 and 6 storage textures.
 `ashlar_bevy::browser::BROWSER_LIMITS` is the floor: WebGPU's guaranteed limits with 24 sampled and 8 storage textures per stage.
 Every pipeline the plugin builds fits it, and `just webgpu` holds that on wgpu's noop device.
 A camera without SSAO, with no normal prepass and no multisampling, such as the web demo's handheld tier, fits `HANDHELD_LIMITS`, the guaranteed limits unchanged.
+The haze and the particles are held there too: Bevy's volumetric pipeline on a hazed camera, the particle compute pipeline and every particle draw variant fit the floor,
+and the particle pipelines fit `HANDHELD_LIMITS`.
+A phone tier inserts `AshlarParticleBudget::HANDHELD`, an eighth of the pool, and draws no haze, since it has no sun shadow map for the haze to scatter.
 
 Limits are half of it. Bevy's bloom draws into an `Rg11b10Ufloat` texture and its SSAO filters a 32-bit float depth,
 so the full frame also needs the optional features `rg11b10ufloat-renderable` and `float32-filterable` (`FLOOR_FEATURES`), and the handheld one the first (`HANDHELD_FEATURES`).
@@ -899,7 +947,7 @@ The web demo's module is held under a ceiling in `tools/web-probe/budgets.ron`, 
 a game that ships the template to the browser has that choice to make.
 
 `just browser-check` compiles every ashlar shader stage in headless Chrome's own compiler on this machine's GPU,
-then draws the slice and two of the web demo's scenes there and reads the console; `docs/guide/testing.md` says how.
+then draws the slice, with its haze and particles, and three of the web demo's scenes there and reads the console; `docs/guide/testing.md` says how.
 It runs by hand, after `just slice-web` and `just site`.
 
 ## Doors under a physics engine

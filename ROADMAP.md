@@ -58,7 +58,9 @@ The handheld cameras fit `HANDHELD_LIMITS`, WebGPU's guaranteed limits unchanged
 `crates/ashlar-bevy/tests/webgpu_limits.rs` holds this on wgpu's noop device,
 held to those limits and to the features of the tier under test and no more.
 It checks every layout and pipeline the plugin builds for the slice's, the web demo's and a game's cameras,
-and writes every ashlar shader stage as the WGSL a browser receives.
+Bevy's volumetric pipeline on the slice's hazed camera, the particle compute pipeline and every particle draw variant among them,
+and writes every ashlar shader stage, and Bevy's volumetric shader, as the WGSL a browser receives.
+The particle pipelines also fit the handheld floor; the handheld tier draws no haze, since it has no sun shadow map.
 `just webgpu` runs it with and without `strands`, and CI runs `just webgpu`.
 A browser whose adapter offers less is shown a page that says so (`crates/ashlar-bevy/web/webgpu-check.mjs`),
 and the module is never started.
@@ -441,6 +443,28 @@ The slice's module is 42,920,330 bytes raw and 13,125,565 gzipped, with wasm-opt
 Tests: `crates/ashlar-bevy/tests/{webgpu_limits,draw,baked}.rs` and the lib tests of `browser` and `anti_tiling`, `examples/integration-game/tests/{lights,slice}.rs`, `examples/web`'s lib tests, and `node --test tools/web-probe/smoke.test.mjs` (12, over recorded consoles).
 The web demo's full tier, its handheld light and the smoke test's SwiftShader scenes have not run in a browser since the change.
 
+**Air ([ADR 0016](docs/adr/0016-air.md)).**
+`ashlar-bevy` has `AshlarClock`, fixed steps of 1/60 s from `Time<Virtual>` that a still settles and holds, so particles, grain and a game's flicker repeat.
+`AshlarHaze` on a camera is Bevy's volumetric fog in one box round it, with the ambient term off, Bevy's whole-box attenuation divided back out and no jitter;
+only lights that cast shadows and carry `VolumetricLight` scatter, and the key light carries it while any camera has haze.
+`AshlarEmitter` and `AshlarEffect` are particles simulated in one compute pass with no readback, a ring of slots per emitter in one pool,
+drawn as one transparent item per emitter on `Hdr` cameras, culled and sorted by a sphere leaned along its drift, lit at the centre by the key light's cascades and the clustered lamps' shadows, and faded into what stands behind them through the depth prepass.
+The film's grain follows the clock.
+The slice's first shadow cascade ends at 6 m, chosen by a flicker experiment over ten candidates, which halved the flicker the owner saw (a mean of 1,744 changed pixels a frame of day to 926).
+`examples/integration-game/src/air.rs` reads a building's cooked placements and rooms for its effects:
+flames and sparks at each hearth, the showcase fireplaces included, a flame at each range and candle, smoke at each chimney, the keep's by hand, and dust in the rooms the camera is in.
+Haze and dust are the look's, and `plain` has neither. The four generated houses have a chimney stack over each fire, and the web demo's timber cottage smokes from its two pots.
+The tour is 50 stills, six of them the air's.
+Measured on an RTX 4090 natively (`just air-cost`, 1280 by 800, `soft`, 300 frames, one run): the air adds 0.2 to 0.35 ms to a median frame of 6.6 to 7.8 ms, on a frame bound by the CPU.
+The haze and the simulation have no GPU time of their own; nothing was measured on a weaker GPU or in a browser.
+`just slice-flicker` counts in `plain` and measured 960 and 680 changed pixels on `sun-patch` and `beam` against ceilings of 1,200 and 850, where the old cascades measure 2,079 and 1,013; a pair that changes over 5,000 pixels fails it as a step of the whole frame.
+Tests: `crates/ashlar-bevy/tests/{air,webgpu_limits}.rs` and the lib tests of `clock`, `haze`, `particles` and `particles::sim`, `examples/integration-game/tests/{air,lights,slice}.rs`,
+`examples/integration-content/tests/{houses,settlement}.rs`, `examples/web`'s `the_timber_cottage_smokes_from_both_pots` and `tools/web-probe/tests/slice_walk.rs`.
+They hold the clock's steps and its settle, the haze's mapping to Bevy and its box following the camera, the ring never overwriting a living particle, births that do not depend on how frames split the steps,
+the allocator and the budget, the GPU's pool against its CPU mirror within 1e-3 m, dust bright in a beam and dark in the shade, a beam in haze with the shaded wall unchanged within 2 %,
+no lamp's haze through a wall, soft particles against a wall, the effects found in cooked placements, only shadowed lamps scattering, a stack over every fire through every roof, and the flicker under its ceiling.
+The GPU cases are `#[ignore]`d and run by `just draw`; the flicker check is `just slice-flicker`.
+
 **Budgets and CI.**
 `just budgets` runs the web content step cold, `scene-stats` for six world scenes and `slice-stats` for the template's settlement,
 and holds what they write to `tools/web-probe/budgets.ron`:
@@ -551,6 +575,12 @@ The acceptance test holds connectivity and depth, and nothing holds how a layout
 The furnishing and the finishes are Draft in the same way: tests hold that nothing stands through a wall, a swing or a corridor and that the rooms are connected,
 and the look of a room, its lamps and its palette were judged on stills.
 30 of 1,382 rooms over 192 houses lack a required piece, every one a bed.
+
+**The air's look (`examples/integration-game/src/air.rs`, [ADR 0016](docs/adr/0016-air.md)).**
+The tests hold where each effect stands, which lights scatter, that the GPU agrees with the CPU mirror and that no light crosses a wall in the haze.
+Nothing holds how it looks. The presets, the haze's densities and gains, the dust's count and brightness and the smoke's colour were tuned by an agent on stills, in a few rounds,
+and the owner has not seen them in a window or a browser.
+The dust shows more as specks lit by the day's pendant than as dust in the beam, the night's lamp cones band in `heavy`, and the sun's shaft shows the march's steps as fine striations.
 
 ### Known gaps
 
@@ -715,15 +745,16 @@ Performance and measurement:
   whether SSAO reads a meaningful normal on a cooked mesh was not checked.
 - `held_to_browser` keeps `TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES`, because Bevy picks SSAO's storage format from the adapter, so it does not catch a format a browser cannot store or filter; the noop test does.
 - Trunk's preload fetches the module before the page check runs, so a refused visitor may still download it.
-- The browser smoke test has run on the slice on Vulkan and on the slice's refusal on SwiftShader.
-  Its demo half (`interior:phone` and `stone-bridge:refused` on SwiftShader, which need `just site`) and the Web workflow (`.github/workflows/web.yml`) have never run end to end,
+- The browser smoke test has run on the slice on Vulkan and on the slice's refusal on SwiftShader, and on four demo scenes on Vulkan (`just browser-check`, 2026-11-19).
+  Its SwiftShader demo half (`interior:phone` and `stone-bridge:refused`) and the Web workflow (`.github/workflows/web.yml`) have never run end to end,
   here or on GitHub, and actionlint has not checked the workflows.
   Whether SwiftShader's WebGPU loads the phone scene within the test's 300 s on a hosted runner,
   and how long the content step takes on its four cores, are unknown.
   Headless Chrome 157 puts no WebGPU canvas into a screenshot, so the one-colour check is off by default and a run passes when its console is clean and the queue submits after loading:
   a build that draws every surface black passes. Reading the frame back through a `COPY_SRC` canvas texture would close it, and is not built.
-- `budgets.ron`'s `wasm` ceiling is still the GL build's figure (39,826,408 bytes raw): a ceiling above what the WebGPU demo needs.
-  `just site`, then `just budgets-propose --wasm target/web/dist`, tightens it; the slice's module was measured, the demo's was not.
+- `budgets.ron`'s `wasm` ceiling was set from the GL build (38,714,635 bytes raw, 12,622,663 gzipped).
+  The WebGPU demo's module with the particles, 35,481,022 bytes raw from `just site` on 2026-11-19, is 8.4 % under it, inside the 10 % margin,
+  so `just budgets-propose --wasm target/web/dist` kept it.
 - `just webgpu`'s grep gate exempts all of `ROADMAP.md` and every ADR, so a new ADR or a non-history section of the roadmap that points a reader at the GL path is not caught.
   Narrowing it needs a marker on the dated stage records.
 - The installed `ashlar` plugin skills outside this repository, which `ashlar:ashlar-game-setup` and `ashlar:ashlar-runtime` come from, still teach WebGL2 builds.
@@ -908,6 +939,28 @@ The slice:
 - The content step never deletes a directory it did not write, so a checkout that ran the template before it streamed a world keeps `buildings/village.ashlar`
   and about 3.5 MB of old material sets until `examples/integration-game/assets` is removed.
 
+Air ([ADR 0016](docs/adr/0016-air.md)):
+
+- The sun's shadow still flickers as the day turns: dots along a sun patch's edges, blobs of sun on a wall and at the foot of the walls in the shade, and now and then a whole edge at once.
+  `just slice-flicker` measures 960 and 680 changed pixels on `sun-patch` and `beam` in `plain` and holds 1,200 and 850, where the design aimed at 250.
+  The levers left are a finer shadow anchor than 16 m (the grid turns about the anchor), finding the gap the sun leaks through, and a temporal filter.
+- In `soft`, in 6 of 8 flicker runs, one pair of stills differs over most of the frame by about 3 %, 19,000 to 41,000 changed pixels, with every clock stopped, the air on or off and the film on or off.
+  It is bloom's: `plain` with the day bloom steps too, `soft` without it never did. Something above white in the frame changes between frames and the main world's inputs do not; the source is not found.
+  The check counts in `plain` to avoid it, so the step may show in play as a pulse of the whole picture by day in `soft` and `heavy`.
+- The environment map steps every 2.5 to 4 s as the quantised sun moves, a small change in reflections, and walking across a 16 m shadow anchor shifts the grid by under a texel in one frame. Neither was changed.
+- Without jitter the haze bands: the shaft shows the march's steps, and the night's lamp cones band in `heavy`. Indoors it marches 96 steps; a temporal filter would let the jitter on and the steps down.
+- Only shadowed lights scatter, so fires glow by their flames and bloom and not in the haze; a shadow unit on the camera's room's hearth by night would give it a glow, at about 1 ms.
+- The haze is laid over glazing and over particles unattenuated, since Bevy draws it after the transparent phase; with thin haze it does not show in the stills.
+- Particles draw on `Hdr` cameras only, are not sorted one by one, write no depth and no motion vectors, do not collide and cast no shadow. Under a temporal filter or depth of field they would need a velocity and a depth of their own.
+- A generated house's stack stands on its roof with no flue through the rooms above its fire, and the stone house's two stacks stand low on its hip near the eave.
+  The rule that two fires within 1.2 m share a stack is built and no house of the four exercises it.
+- No rain: particles do not collide, so rain would fall through roofs.
+- The houses' cost ceilings in `each_house_costs_what_the_design_allows` rose by two pieces a stack a level, which the per-level check allows, and the measured cost is 6 near and 4 far a house, so the total ceiling has margin the measurement does not need; a tighter figure needs the ignored release cook.
+- The haze and the particle simulation record no GPU time on their own: Bevy's volumetric pass has no span, and the particle span `ashlar_particles_simulate` is recorded before `RenderGraphSystems::Begin` clears the frame's spans, so it never reaches `DiagnosticsStore`.
+  The cure is to run the dispatches inside the render graph after `Begin`; the review found it and it is not done.
+  At 1280 by 800 the frame is bound by the CPU on an RTX 4090, so the A/B shows the cost only as noise; a weaker GPU and every browser are unmeasured.
+- Two stills of the tour with a tree in their window, `hearth-fire` and `candle`, differ between runs, because trees sway by Bevy's own time and not by `AshlarClock`.
+
 Glazing and houses:
 
 - A pane is blended and sorted by its own origin, so two panes seen one through the other can come out in the wrong order.
@@ -931,9 +984,7 @@ Glazing and houses:
   The bounce is one colour for every room at one hour, and a window's light is a cone and not a sky through the opening.
 - Three spot shadows were never measured together: no slice view has three shadowed pendants in sight, and the most was two, 1.7 ms over none in `brick-stair`.
   A spot shadow cost 0.8 to 1.0 ms in the harness. The desktop's 28 lights were not measured along a walk.
-- Grain and flicker depend on how many frames a still waited.
-  `AshlarFilm` hashes `FrameCount % 1024` and the lights read `Time`, so two runs of one still can differ.
-  The fix is a per-still clock that the capture zeroes when a still settles, and that the film and the lights read; it is not built.
+- Grain and the fires' flicker follow `AshlarClock`, which a still settles and holds ([ADR 0016](docs/adr/0016-air.md)), so they repeat; a tree in a still's view still sways by Bevy's own time.
 - The per-room damp base acts with no resource set, so it moved the rising damp of the keep's, the timber cottage's and the web demo's interiors too.
   Only the `village-houses` and `interior` previews were compared, and they came out the same pixel for pixel; the others were not.
   Gating it behind `AshlarInteriorLight` would mean re-measuring a root when the resource appears.
@@ -1318,6 +1369,37 @@ What a second pass would hold:
 - Frame times for the full tier and the handheld tier, and the CPU filter's time, in a real browser and on a phone.
 - Who sees the refusal: what Safari, Firefox and Android GPUs report.
 - A narrower grep gate, a normal vertex attribute or no normal prepass on cooked meshes, and the installed plugin skills.
+
+**The air pass, built 2026-11-19** and held by tests ([ADR 0016](docs/adr/0016-air.md); "Built and tested" above has what each piece does).
+It had no stage of its own: the owner asked for "particle effects (fire, smoke) as well as those kind of floaty dust particles that add nice cinematic feeling",
+said "we really should support volumetric light" and "I'd also really want computational particles", and had seen "some flickering light particles" in sunlit rooms in Chrome.
+
+What was built:
+
+- The flicker found first: shadow-map texels popping as the sun turns, which Bevy's filter made into round blobs. A flicker check, and a first cascade to 6 m chosen by it, halved it.
+  The review found the check blind in `soft` and failing at random; it now counts in `plain`, with a ceiling a shot, and reports a whole-frame step.
+  It also fixed a leaning plume culled by a sphere at its stack, an eviction order that followed hash order, `--handheld` keeping the haze, and the plugin taking a game's own `VolumetricLight` off its key light.
+- `AshlarClock`, `AshlarHaze` on Bevy's volumetric pass, and our own particles: one compute pass, no readback, a CPU mirror the GPU is tested against, lit and soft in the transparent phase.
+- The slice's fires, candles, smoke and dust from its cooked placements, haze by look, hour, storm and indoors, the shadowed pendants scattering by night, the showcase fireplaces lit, and six stills.
+- A chimney stack over each fire of the four generated houses, the keep's chimney top as a landmark, and the web demo's cottage smoking on both tiers.
+- The limits test over Bevy's volumetric pipeline and the particle pipelines on both floors, `just slice-air`, `just slice-flicker`, `just air-cost`, and the air's GPU cases in `just draw`.
+
+What was cut, and why:
+
+- A froxel pass of our own, density textures and fog volumes per room: Bevy's pass draws now and fits the floor.
+- A particle crate: none is vendored and the machine has no network; adding one is the owner's call.
+- Haze from unshadowed lights, which would carry a lamp through its wall; a fire glows by its flames and bloom.
+- Rain, collision, particle shadows and lights, ribbons, textured sprites, per-particle sorting and order-independent transparency.
+- A flue through the houses' upper storeys, which is a change to the layout solver with its own tests.
+- The haze's jitter, which flickers until a temporal filter resolves it.
+
+What a second pass would hold:
+
+- The owner's eye on the beam, the dust, a hearth by night and the village's smoke in a storm, in a window and in Chrome, and the frame rate in a browser.
+- The flicker under 250: a finer shadow anchor, the gap the sun leaks through into the shade, and the source of the day bloom's whole-frame step in `soft`.
+- A GPU time for the haze and the simulation, on a GPU weaker than an RTX 4090 and in a browser, and the particle dispatches moved into the render graph so their span reaches `DiagnosticsStore`.
+- With a temporal filter: the haze's jitter on and its steps halved, `ShadowFilteringMethod::Temporal`, and particles with a velocity and a depth of their own.
+- Dust that glitters in a beam rather than specks lit by a pendant, and a stone house whose stacks stand nearer its ridge.
 
 ---
 

@@ -2,6 +2,8 @@
 
 Status: accepted, 2026-11-19.
 
+Status note, 2026-11-19, [ADR 0016](0016-air.md): the haze and the particles it left room for are built, and the limits test holds Bevy's volumetric pass and the particle pipelines to both tiers.
+
 ## Context
 
 Until this record the browser builds ran on WebGL2, and the workspace kept two render paths to do it.

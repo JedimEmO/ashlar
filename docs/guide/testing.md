@@ -15,12 +15,13 @@ So the browser build has checks of its own, and the one CI runs needs no GPU.
 | --- | --- | --- |
 | `just ci` | formatting, clippy, the test suite, the browser floor, each configuration a game compiles, rustdoc, `cargo deny` | the `CI` workflow, on every push and pull request |
 | `just webgpu` | every layout and pipeline the plugin builds held to the browser floor, every ashlar shader stage written as WGSL, and no trace of the retired GL path left in the tree | the `CI` workflow, on wgpu's noop device |
-| `just browser-check` | every ashlar shader stage compiled by Chrome itself, then the slice and two demo scenes drawn in headless Chrome | a machine with a GPU, by hand |
+| `just browser-check` | every ashlar shader stage compiled by Chrome itself, then the slice with its haze and particles and three demo scenes drawn in headless Chrome | a machine with a GPU, by hand |
 | `just budgets` | what the web demo and the world scenes ship, and what one chunk of the template's settlement spawns, against `tools/web-probe/budgets.ron` | the `Web` workflow |
 | `just slice-check` | the template's content step and its walker, run over the cooked settlement | the `Web` workflow, in release |
 | `just spikes` | the frame-time spikes of walking the settlement, against the `native` section of `budgets.ron` | a machine with a GPU, never CI |
 | `just web-smoke` | the built demo, loaded in headless Chrome: the phone scene draws and the full tier is refused | the `Web` workflow, on SwiftShader's WebGPU |
-| `just draw` | fixed studios drawn offscreen, with assertions on the pixels, two of them on the real adapter held to the browser floor | a machine with a GPU |
+| `just draw` | fixed studios drawn offscreen, with assertions on the pixels, three of them on the real adapter held to the browser floor, and the particle simulation read back against its CPU mirror | a machine with a GPU |
+| `just slice-flicker` | the sun's shadow flicker in the slice's sunlit room, under a ceiling of changed pixels | a machine with a GPU, by hand |
 | `just conformance` | the WGSL bake against the CPU bake, texel for texel | a machine with a GPU |
 
 The tests behind `just draw` and `just conformance` are `#[ignore]`d,
@@ -39,7 +40,7 @@ WebGPU's guaranteed limits with 24 sampled and 8 storage textures per stage,
 and for the features each camera's tier needs and no others.
 It spawns the surfaces and cameras the slice, the web demo and a game draw,
 creates every layout and pipeline, and writes each ashlar shader stage through naga's WGSL writer as wgpu's WebGPU backend does:
-1,560 stages without `strands`.
+1,585 stages without `strands`, among them the particle compute and draw stages and Bevy's volumetric shader as the slice's hazed camera composes it.
 The handheld cameras run on a second device held to WebGPU's guaranteed limits unchanged, `HANDHELD_LIMITS`.
 Each device has its tier's features, `FLOOR_FEATURES` or `HANDHELD_FEATURES`, and nothing more, so a feature the page forgot to demand fails here and not in a browser.
 
@@ -76,7 +77,10 @@ just browser-check
 Its first two lines dump the stages, `ASHLAR_WGSL_DUMP=target/webgpu/wgsl`, and run `tools/web-probe/shaders.mjs` over them,
 which compiles each in headless Chrome on this machine's GPU and fails on any compilation error.
 Warnings are printed and pass.
-Then `smoke.mjs` draws the slice (`--app slice`) and the demo's `stone-bridge` and `interior` as a phone, on the GPU (`--angle vulkan`).
+Then `smoke.mjs` draws the slice (`--app slice`), whose camera has haze and whose village smokes,
+and the demo's `stone-bridge`, `interior` as a phone and `timber-cottage` on both tiers, on the GPU (`--angle vulkan`).
+Among the stages are Bevy's volumetric shader as the slice's camera composes it and the particle compute and draw shaders,
+so Chrome's compiler sees the air before a frame draws it.
 It needs the GPU and both Trunk builds, so neither CI nor the gate runs it.
 
 ## Budgets
@@ -246,7 +250,7 @@ the walk runs neither the game's day cycle nor its storm.
 
 ### Looking at it
 
-`just slice-tour` writes the tour's 44 1280 by 800 stills into `target/slice/tour`, headless, in the default look, `soft`,
+`just slice-tour` writes the tour's 50 1280 by 800 stills into `target/slice/tour`, headless, in the default look, `soft`,
 and `integration-game --shot NAME --screenshot PATH` takes one.
 `just slice-tour` runs without the play layer.
 
@@ -255,9 +259,44 @@ and `integration-game --shot NAME --screenshot PATH` takes one.
 `--shots a,b` narrows it to the stills named, which is what a round of tuning wants, about 30 seconds for ten stills after the build.
 `--look NAME` takes the plain tour in one look.
 A still turns on its look before it is placed and waits for the pipelines the new tonemapper needs.
-Grain and flicker depend on how many frames a still waited, so two runs of one still can differ in both.
+A still settles the particles for six seconds of `AshlarClock` once its pipelines are ready and holds the clock there,
+so its particles, its grain and its fires' flicker are the same on every run however long it waited.
+Trees still sway by Bevy's own time, so a still with a tree in it can differ between runs.
 `cargo run --release -p integration-game -- --play-tour DIR` writes the play layer's eight, with the HUD drawn.
 They are for a person or an agent looking at the settlement, and no test reads their pixels.
+
+### The air
+
+The haze, the fires, the smoke and the dust have four checks of their own, all on this machine's GPU and none in CI.
+
+`just slice-flicker` counts the sun's shadow flicker in the sunlit room.
+For `sun-patch` and `beam` it settles the shot, pauses `Time<Virtual>` and holds `AshlarClock`, so sway and every other clock stop,
+and takes five stills with the day moved one frame on and back between them.
+A pixel whose summed change over red, green and blue is over 30 counts, windows included,
+and the shot's count is the most any of the four neighbouring pairs changed.
+The run starts in `plain`, which `Options::start_look` gives a `--flicker` run unless `--look` says otherwise,
+because in `soft` the day's bloom steps the whole frame between two stills in most runs, and that is not the sun's flicker.
+A pair over `capture::FLICKER_STEP`, 5,000 pixels, is reported as a step of the whole frame and fails the run; it is never dropped.
+It writes `<shot>.flicker.png`, the difference times six, and `flicker.txt` into `target/slice/flicker`,
+and fails when a shot is over its ceiling in `capture::FLICKER_CEILINGS`, 1,200 pixels on `sun-patch` and 850 on `beam`, and 1,200 on any other; `--flicker-ceiling N` sets one for all.
+With three cascades and the first to 6 m it measured 960 on `sun-patch` and 680 on `beam` in `plain`, in eight runs.
+The old cascades, the first to 16 m, measured 2,079 and 1,013, and fail both.
+
+`just slice-air` takes the six air stills, `beam`, `motes`, `hearth-fire`, `candle`, `chimney` and `chimney-storm`, in each look into `target/slice/air`.
+Each settles the particles for six seconds first, so `beam` and `motes`, which have no tree in their windows, come out byte for byte the same on every run;
+`hearth-fire` and `candle` look through a window at a swaying tree and do not.
+They are for the eye: a beam in `soft` and `heavy` and none in `plain`, dust in the beam, a fire with sparks, a candle, and two plumes upright by day and leaning in the storm.
+
+`just air-cost` times four shots, `beam`, `hearth-fire`, `chimney` and `green`, for 300 frames each with the air off and then on,
+into `target/slice/air-cost/time.jsonl`: the median and 95th-percentile frame and each GPU span's median.
+Bevy's volumetric pass records no span, so the haze's cost is the difference between the two runs.
+At 1280 by 800 the frame is bound by the CPU on a desktop GPU; `just air-cost --size 2560x1600` draws it larger.
+
+`just draw` ends with `crates/ashlar-bevy/tests/air.rs`, six studios each with a dark box room, a window and a sun.
+`the_gpu_simulation_is_the_cpu_mirror` runs four effects 240 steps and reads the pool back against `particles::sim::step`: the same slots alive, positions within a millimetre, ages within 1e-5 s.
+The others hold dust brighter in the beam than in the shade, a beam in haze with the shaded wall unchanged within 2 %,
+no lamp's haze through a wall, no hard line where smoke meets a wall, and particles drawn on an adapter held to the browser floor.
+`ASHLAR_AIR_DUMP=<dir>` writes each capture as a PNG.
 
 ## Generated buildings
 

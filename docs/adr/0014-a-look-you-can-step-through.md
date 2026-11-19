@@ -6,6 +6,7 @@ Status note, 2026-11-19, [ADR 0015](0015-the-browser-is-webgpu.md): the browser 
 TAA's "not on WebGL2" no longer applies, and volumetric light needs no separate browser path.
 The room-light counts, the looks without bloom and the harness frame times under WebGL2 describe a build that no longer exists;
 every look blooms by night in the browser too.
+Status note, 2026-11-19, [ADR 0016](0016-air.md): the volumetric light this record cut is built on Bevy's own pass, the film's grain and the fires' flicker follow `AshlarClock`, and the slice's first cascade ends at 6 m.
 The record below is kept as it was written.
 
 ## Context
