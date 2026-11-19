@@ -273,7 +273,7 @@ and the GPU draw test `a_swinging_piece_turns_about_its_pivot_in_the_wind`.
 `examples/integration-content` cooks a settlement of fifteen 64 m chunks (`integration_content::cook`):
 a river valley with a river, a cobbled road, a hamlet, a stone bridge and a keep on the east rise,
 trees, shrubs, reeds and rocks scattered, and two tree species that end in impostors.
-Its structures are the game's own adobe green and the showcase's keep yard, timber cottage and stone bridge,
+Its structures are the game's own adobe green, four generated houses, and the showcase's keep yard, timber cottage and stone bridge,
 and it bakes only the materials the cooked files bind.
 `examples/integration-game` streams it with one `AshlarWorld` held whole and a far ring to 300 m, behind a loading screen,
 and walks it: a kinematic capsule (`walk.rs`, with no `App` in it) over the colliders the plugin spawns,
@@ -350,6 +350,43 @@ and the showcase beast meshing alone and closed at every 2 mm from 0.024 to 0.07
 The showcase keep carries two gargoyles fused into its parapet through the roof's merge group,
 and the carved keep bakes down the ladder with every level closed, the gargoyle whole at level 1 and gone at level 2.
 The bounds are held by sampling and not proved.
+
+**Glazing and houses you can walk into ([ADR 0013](docs/adr/0013-glazing-and-houses-you-can-enter.md)).**
+`GlazingProfile` (`ashlar-surface`, on `MaterialDefinition::glazing`) makes a window pane a premultiplied, one-sided blended surface
+that shows what is behind it from both sides, adds its own reflection and a glow past `glow_from`, and casts no shadow.
+`anti_tiling.wgsl` takes one runtime branch on it, with no shader def and no new binding, so a pane needs no `Hdr` and copies no frame.
+A definition refuses glazing together with stained glass, water, interior mapping, window lights, a splat, strands, transmission or a mask,
+and an opacity that is not above 0 and at most 0.6, each at its own path.
+`library:window-glass` is the library's pane, and the cooked file stays at version 4.
+From level 1 a glazed window's clear pane gives way to an opaque interior-mapped far twin in the far slot, so a house never looks into its dropped interior;
+`Floorplan` windows, the timber cottage and the keep take the same pattern.
+The portal culler tests an outlined room as a prism, so a camera in an L room's notch is outside it and a room seen through its window stays drawn.
+A `Floorplan` hangs a `DoorLeaf` on a hinge that closes the doorway's portal, boarded or panelled, with its iron,
+and dresses a window with glazing bars, an interior stool, curtains and shutters.
+It has a slot for each, a trim slot per room, refuses by path what would not fit, and a plan that asks for none builds the recipe it built before.
+`ashlar::furnish` is the vocabulary (`RoomKind`, `FurnitureItem` and its `Mount`s, the `Catalogue` trait, `hub` and `lamp_point`),
+and `layout::{rooms_of, furnish_rooms, with_furniture}` place a catalogue in a generated building's rooms by seed,
+keeping door swings, door approaches, the bands between doors and window stools and curtains clear, with a pendant over every hub.
+A `LotSpec` with a `HouseDress` hangs leaves on its doors, dresses its windows, adds a doorstep and picks a wall, floor, ceiling and trim per room by kind and seed;
+a window that missed its bay slides within it, a bay that takes none gets closed shutters, and `seeded_house` draws four sizes of village house.
+Over 192 such houses (four sizes, seeds 0 to 47), 86.1 % of the bays have a window and every other one is blind,
+and the dressed, furnished houses mesh with no coplanar overlap, unfiltered.
+The slice's four houses (`examples/integration-content/src/houses.rs`) are the showcase's `parametric::VILLAGE`, furnished from its household catalogue, with ivy on two,
+and the green keeps one hand-authored adobe cottage as the worked example of a building written to be entered.
+`examples/integration-game/src/lights.rs` hangs a `PointLight` in every room near the camera, ranks them by distance to the camera
+(16 drawn on a desktop with the camera's room shadowed, 8 under WebGL2 with no shadows), and eases the exposure while the camera is in a room.
+Measured on the workstation that wrote the budgets: the worst near chunk spawns 688 pieces and the worst far chunk 227;
+a house is 118 to 284 near pieces and 41 to 104 far, as cooked; under the WebGL2 profile eight shadowless room lights cost under 0.1 ms of a frame of about 2 ms,
+and on a desktop the one shadowed room light costs about 2.3 ms (RTX 4090, natively, one run each).
+Tests: `crates/ashlar-surface/tests/glazing.rs`, `crates/ashlar-bevy/tests/{glazing,portals,web_limits}.rs`,
+two GPU cases in `crates/ashlar-bevy/tests/draw.rs`, `crates/ashlar/tests/{floorplan_dress,furnish_vocabulary,furnish,houses}.rs`,
+`crates/ashlar-manifold/tests/{floorplan_dress,generated_buildings}.rs`, `examples/showcase/tests/{household,windows}.rs`,
+`examples/integration-content/tests/houses.rs`, `examples/integration-game/tests/slice.rs` and `tools/web-probe/tests/slice_walk.rs`.
+They hold the pane's pipeline state and its refusals, a red box seen through a pane at 0.485 of what it shows bare (0.474) and the sun reaching the floor through a pane 79 times as bright as under a roof,
+the leaf on its hinge and what the hinge may not meet, no furniture through a wall, a swing, a corridor or a window's stool and curtains, a rug under its table,
+the houses meshing clean with a walk to every room through the mesher's portals, each house's cost, the ceilings' proxies inside their houses,
+the lights' budget and the exposure's shift, and a walker entering every room of every house on its feet, with the shut front doors stopping it.
+The GPU cases are `#[ignore]`d and run by `just draw`; the walks and the cost test are `#[ignore]`d and run in release.
 
 **Budgets and CI.**
 `just budgets` runs the web content step cold, `scene-stats` for six world scenes and `slice-stats` for the template's settlement,
@@ -453,10 +490,13 @@ No terrain, organic or world scene is in the web demo; the integration template 
 Every generated building is connected and fights for depth nowhere, and the layout inside it is approximate.
 Rooms follow their weights roughly: a cut snaps to 5 cm and keeps clear of corners, the street door and the stair core,
 and 243 of the 4,628 rooms over 300 seeds hold more than one request because no cut was acceptable.
-About a fifth of the facade's bays get no window (2,376 of 10,853 over the same seeds), where the core backs onto a wall,
-where no cut avoided a bay, and where a mitre or a reflex corner shortens a run, so the window rhythm is even on most faces and not all.
+A window that misses its bay's run slides within it and a bay that still takes none is blind, so a dressed house shows a window or a shutter in every bay;
+the plain `seeded_spec` lots still lose 14.3 % of their bays to a wall without a window (250 of 1,749 over seeds 0 to 47, from 22.2 %).
 Adjacencies are wishes, there is one kind of stair core, and every storey shares the footprint.
 The acceptance test holds connectivity and depth, and nothing holds how a layout looks.
+The furnishing and the finishes are Draft in the same way: tests hold that nothing stands through a wall, a swing or a corridor and that the rooms are connected,
+and the look of a room, its lamps and its palette were judged on stills.
+30 of 1,382 rooms over 192 houses lack a required piece, every one a bed.
 
 ### Known gaps
 
@@ -512,8 +552,8 @@ Levels of detail:
   and a room behind a window is inside the shell and in its shadow.
   A stand-in drawn only inside a merged group or a cell has no piece to copy, so its placements cast as drawn.
 - A `Floorplan` wall still costs about four boxes per opening at level 2; no stand-in replaces it.
-- The `Floorplan` shut leaf wears the plan's trim slot, because a plan has no door slot,
-  so at level 1 the villa's front door reads as a deep shadow rather than a painted door.
+- The `Floorplan` shut leaf wears the plan's door slot, which defaults to its trim slot,
+  and the villa binds none, so at level 1 its front door still reads as a deep shadow rather than a painted door.
   The leaf starts by feature size, which matches the default ladder; a custom ladder has to match it.
 - A mesh two levels share keeps the nearer level's occlusion,
   so a far tower carries the contact shadow of what its near level drew.
@@ -778,7 +818,7 @@ The slice:
   Nothing in the settlement can be picked up from the world: what you carry comes out of containers, and there are no signposts.
 - Nobody has played the slice in a window.
   The jump's feel, the eye on the cottage's stair, `F3`, the look hint and a click on a panel row were not seen, and 13 px text was judged only on native 1280 by 800 stills, not in a browser at a device pixel ratio of 1.
-  The HUD's panels read dark over a sunlit wall, and the interiors are very dark at 11:00 and darker under the WebGL2 profile.
+  The HUD's panels read dark over a sunlit wall.
 - A shard rests on the support under its centre and does not touch another shard, so shards balanced on corners or lying over an intact neighbour are possible.
   The respawn's re-break and the lock's shutter are tested on hand-spawned roots and joints, not on a streamed near and far swap.
 - The play layer's state key is the root's position rounded to the metre, so one asset placed twice within a metre is one chest.
@@ -793,12 +833,57 @@ The slice:
 - The browser's pointer lock after a panel closes has not been tried.
 - The storm has no falling rain, because no rain material exists.
   Under a full overcast the sun's key light still casts hard dark shadows, which is `AtmospherePlugin`'s light and not the slice's.
-- The interiors have no lights of their own, so the cottage's hall is dim and blue by day.
-  Lamps are emissive only, and no point light is added at night.
 - The far keep is 80 pieces, near 192, and a far chunk draws each structure's own far levels.
   Merged far chunks (HLOD) are the lever if the far ring ever costs more than that.
 - The content step never deletes a directory it did not write, so a checkout that ran the template before it streamed a world keeps `buildings/village.ashlar`
   and about 3.5 MB of old material sets until `examples/integration-game/assets` is removed.
+
+Glazing and houses:
+
+- A pane is blended and sorted by its own origin, so two panes seen one through the other can come out in the wrong order.
+  The design put the error under 2 % of a pixel at 12 to 18 % opacity; it was seen once, in the timber cottage with no fault, and not measured by moving the camera.
+  A pane has no refraction, blur or coloured shadow, and it casts no shadow at all.
+- A pane in a storm has the fog correction built and held by the WebGL2 compile, and no picture of it was taken.
+  No browser has drawn the premultiplied pipeline; `just webgl2` compiles it to GLSL ES 3.00 on a noop device and on this machine's adapter.
+- A glazed definition added without `AntiTilingPlugin` (a game using `add_material` with no anti-tiled store) falls back to the standard material and draws opaque.
+  `AshlarPlugin` always adds the plugin.
+- Nothing holds the pane's smudge from the albedo map on a GPU: the text test holds the shader line, and the difference a draw test would see, about 0.03, is inside that test's lighting spread.
+- Shadowless room lights leak: a lamp lights the walls of the next room near the partition and, through the glass, the ground outside.
+  Only the camera's room casts shadows, and only on a desktop, where that one light costs about 2.3 ms of a frame because its cube map draws the house six times.
+  Smaller shadow maps, or shadows only from a room with a window toward the sun, would cut it; neither is built.
+- Under WebGL2 the lights are capped at 8, and the cap is a choice and not a limit: eight cost under 0.1 ms natively.
+  Rooms past the nearest eight are lit by their pendant's emissive and the pane's distance glow only.
+  Nothing was run in a browser.
+- The lamps were tuned against stills.
+  A dark disc lies on the ceiling over the pendant of the room the camera stands in, where the shade shadows the ceiling and nothing else lights that patch.
+  Plain plaster reads pale blue indoors on a desktop, from the sky's environment light under the indoor exposure; under WebGL2, which has none, it is warm.
+  A room seen from outside by day is dark, the hall through `baker-door` near black, and a brighter day lamp blew out the walls beside it from inside.
+- The stair room's light hangs over the well at the middle of the core's box, and its pendant hangs over the floor in front of the core's first door, so they are apart in that room only.
+- The pane's glow starts at 40 m and the far pane at 60 m; the handover was judged at night only, on stills that look at the corner house's back, not the farmhouse.
+  By day a window changes from the real dark room to a similar virtual one, and the far pane's virtual rooms are cells of one size.
+- A near chunk spawns 688 pieces, more than twice the 396 it was.
+  The stone and corner houses stay over the 220 near pieces aimed at per house (284 and 274): the stair's 20 standalone pieces, the glass, the leaves on joints and the mansard's caps and slabs.
+  Merged far chunks (HLOD) are the lever, and the frame time of a chunk of houses was measured in one room, not along a walk.
+- Furnishing approximates.
+  A door's swing is kept clear as a square of the leaf's width, not a quarter disc, and a corridor is the straight band between two doors' approach points, not the shortest path over the outline.
+  A window's keep-out is 0.14 m a side whether or not it is curtained, so a curtainless window loses 8 cm of wall each side.
+  The placer may stand a wall piece 0.15 m off a window wall when it finds no other place.
+- 30 rooms over 192 houses, every one a bedroom, cannot take a bed and report it in `missing`; the L house's third bedroom is 2.3 m wide.
+  Halls of the farmhouse and the corner house are strips across the front, 1.9 to 2.7 m deep, and read as passages.
+  The L house's ground storey still merges a request into another room in 16 of 48 seeds.
+- The shutter and curtain neighbour checks look along one wall run only.
+  A shutter beside a window across a partition junction, on the next run of the same facade, is not checked against it.
+  `hub`'s thin-ring fallback is not exercised by a test.
+- No eye-level interior render exists: the preview's orbit camera inside a room lands against a wall, and the preview draws every joint shut, so a leaf standing open is seen only in the slice's stills.
+- A generated house's ceiling has no collider of its own.
+  The slice's `slice_colliders` gives each ceiling but the stair's a hull; a game that lets its walker jump onto furniture upstairs must do the same, or a jump goes through the ceiling into the roof.
+  A `Floorplan`'s ceiling with no holes could carry the proxy itself, and does not.
+- The doorstep has no collider, because a proxy 2 cm proud and sunk 2 cm into the wall held the walker on the threshold.
+- `tools/web-probe/tests/slice_jump.rs` fails on `house-brick`: its `top_below` reads a washstand upstairs as a place to jump at the roof beside the house, 1.31 m over it.
+  A false positive; the test is `#[ignore]`d and `just slice-check` does not run it, and the fix is to cap the jump by what is over the top.
+- The showcase's `village-houses` scene draws the corner house hipped, and the slice gives it a mansard so the four houses differ.
+- A `Floorplan`'s clear pane and its far twin are the same box in two slots, so `examples/showcase/tests/coincident.rs` skips a pair of which one is level 0's alone and the other a stand-in.
+- The ivy on the two houses is sparse: 24 stem metres over a wall reads as young ivy.
 
 ---
 
@@ -807,7 +892,7 @@ The slice:
 Names in backticks below that the code does not have are proposals.
 Stage 2 is built, and its `JointSpec` became `Joint` with `JointKind`;
 `CookedJoint` and `AshlarJoint` exist as ADR 0008 describes.
-Stage 3's first pass is built as ADR 0010 describes; the names its second pass uses, such as `ashlar::furnish`, are proposals.
+Stage 3's first pass is built as ADR 0010 describes, and parts of its second pass as ADR 0013 describes (`ashlar::furnish` exists); the other names its second pass uses are proposals.
 Stage 4 is built as ADR 0011 describes.
 
 ### Stage 1 — Interactive Viewport Editor ("Ashlar Studio")
@@ -909,6 +994,7 @@ What was built:
 What was cut, and why:
 
 - Rule-based furnishing. Four packages were full without it, and a room that is connected and clear of depth faults was the criterion.
+  The houses pass built it (see below).
 - A hard "room program graph". Adjacencies are soft: kept where two rooms share a wall long enough for a door, and reported otherwise.
   A hard adjacency solver is a search problem, and the spanning tree already guarantees connectivity.
 - Stair routing. One U-switchback core is placed by the solver; L, straight and multiple cores are not.
@@ -918,6 +1004,7 @@ What was cut, and why:
 - Shed and flat roofs on footprints, and rebasing the old `Roof`, which keeps its four gaps.
 - Rewriting the city and sci-fi kits on the grammar. Only the corporate ring is.
 - Polygon rooms in the portal culler, which keeps using each room's box.
+  The houses pass changed containment (see below).
 
 What a second pass would hold:
 
@@ -925,6 +1012,7 @@ What a second pass would hold:
    a 0.9 m corridor kept clear between every pair of a room's doors, measured along the shortest path over the room outline;
    kit furniture from `showcase::furnishings`.
    Acceptance: no clearance box crosses a corridor or a wall, and every room of the street is furnished.
+   Built in part, 2026-11-19 (below); the street scene's buildings are not furnished by it.
 2. **Courtyards and setbacks in the solver**: holed footprints, and a footprint per storey with roofs over the terraces.
 3. **More stairs**: straight and L cores, a corridor spine for deep plans, a second core past about 600 m² a storey,
    and landing railings for L and U stairs, an open known gap.
@@ -932,8 +1020,52 @@ What a second pass would hold:
 5. **Rebase `Roof` on `FootprintRoof`** for rectangles, closing the old builder's gaps, and move the villa's hand roof to it.
 6. **Port the city storey loops** (`examples/showcase/src/city/storey.rs`) to the grammar.
 7. **Polygon rooms in the portal culler** (`crates/ashlar-bevy/src/portals.rs`): test the outline and not the box.
+   Built in part, 2026-11-19 (below): containment and portal sides use the outline; portals are not clipped against it.
 8. **Better layouts**: fewer merged rooms and fewer bays without a window, and a test that reads how a layout looks.
    "Known gaps" lists what the first pass leaves rough.
+   Built in part, 2026-11-19 (below): fewer bays without a window, and fewer slender rooms.
+
+**Second pass, in part: furnishing and dressing, built 2026-11-19** and held by tests
+([ADR 0013](docs/adr/0013-glazing-and-houses-you-can-enter.md); "Built and tested" above has what each piece does).
+It had no stage of its own: it came out of the owner walking the slice and finding the small houses closed and the windows not see-through.
+It completes parts of items 1, 7 and 8 above, and builds a good deal that the list did not name.
+
+What was built of the list:
+
+- Item 1: `ashlar::furnish` and `layout::furnish_rooms`, with wall, corner, centre, on-top and ceiling mounts, clearance boxes,
+  keep-outs for door swings, door approaches and corridors between doors, and a pendant in every room.
+  The kit furniture is the showcase's `Household` catalogue: the five pieces it had and thirteen new ones.
+  The acceptance test is `no_footprint_crosses_a_wall_a_swing_or_a_corridor` over the four sizes of house.
+  The street scene is not furnished by it.
+- Item 7: the culler's containment and portal sides read the room's outline.
+- Item 8: windows slide within their bay and a bay with none gets closed shutters, the core and the cuts are ranked to leave fewer small pieces,
+  `seeded_specs_lose_fewer_windows_than_at_head` and `slender_rooms_are_fewer_than_at_head` hold it,
+  and `every_bay_has_a_window_or_a_blind` holds the houses to 85 %.
+  A test that reads how a layout looks is not built.
+
+What was built beside it: glazing and far panes, `Floorplan` door leaves and window dress, room kinds, a finish palette per room, `HouseDress` and `seeded_house`,
+four generated houses and a hand-authored adobe cottage in the slice, room lights and an indoor exposure.
+
+What was cut, and why:
+
+- Refraction, blur and coloured shadows through a pane.
+  Blended glazing has none, and the stained-glass transmission path stays for stained glass.
+- Chimneys on generated roofs. A hearth or a range stands against a wall with its breast to the ceiling and no flue; a chimney through a merged roof is a roof change of its own.
+- Shadows from room lights other than the camera's room, and any on WebGL2.
+- Closing curtains and dimming lamps by the hour.
+- Room lights in `ashlar-bevy`. They live in the template, as the walker does.
+- The design's levers on piece counts (curtains and stools upstairs, one house's shutters), because merging the trim took out more than all of them,
+  and they would have taken away part of what the owner asked for.
+- Clipping portals against room outlines, and any stair, courtyard or setback work: items 2 to 6 are untouched.
+
+What a further pass would hold:
+
+- Merged far chunks (HLOD), if the worst near chunk's 688 pieces ever costs a frame; the stair's 20 standalone pieces and the mansard's caps and slabs are the next two levers on a house.
+- The desktop's shadowed room light at 2.3 ms: a smaller shadow map, shadows only from a room with a window toward the sun, or none.
+- The ceiling's dark disc under the pendant (a shade that casts no shadow needs a per-element shadow switch, which a recipe has not got, or a weak second fill light), the pale blue plaster indoors on a desktop, and dark rooms seen from outside by day.
+- The stair room's light and its pendant in one place.
+- A `Floorplan` ceiling that carries its own proxy when it has no holes, so a game need not add one.
+- A look at the rest: a game played in a window, a browser run of the glazed pipeline, a picture of a pane in the storm, and a measured sorting fault.
 
 ---
 

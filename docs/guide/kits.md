@@ -144,6 +144,31 @@ because the solver does not cut holed lots yet.
 `examples/showcase/tests/parametric.rs` holds that the street fights nothing, that every room can be walked to, that every level is closed and that it stays inside a triangle budget.
 [ADR 0010](../adr/0010-parametric-buildings-are-generators-over-the-recipe.md) says how the generator works, and what it leaves rough.
 
+## The village houses
+
+`village-houses` is four houses in a row, 16 m apart along `+X` with their street doors facing `-Z`, each generated, dressed and furnished: `parametric::village_houses`.
+They are `parametric::VILLAGE`, a farmhouse in lime-wash with green paint and shutters (seed 1), an L-shaped house in ashlar with an oxblood door (seed 5),
+an ochre cottage with blue paint and shutters (seed 2) and a corner house in brick with a black door (seed 6).
+Each is `seeded_house` with the dress `HouseDress::village()` and a palette bound by `village_spec`, then furnished by `furnished_house`.
+They have boarded street doors and panelled doors between rooms, barred windows with stools and curtains, far panes, blind bays, a doorstep and a finish per room, so the rooms differ in colour.
+
+The furniture is `examples/showcase/src/household.rs`, and it is the worked example of a `Catalogue`.
+`Household` offers the pieces the showcase already had, such as the bed, chest, table set and bookshelf, re-posed to the catalogue's origin (the middle of the back edge, front on `+Z`), and thirteen new ones:
+a pendant, a bench with pegs, a rug, a hearth and a range that stand to the ceiling, a dresser, a worktable, a wardrobe, a washstand, a tub, barrels, crates, a desk with a stool and a candle.
+Each item says its footprint, its mount, how much floor it keeps clear, the rooms it goes in and whether a room must have it, and `part` builds it per room with every element zoned to that room.
+`SLOTS` lists the ten material slots the pieces wear, so a game binds them once.
+Copy it and swap the pieces for your own; `furnish_rooms` neither knows nor cares what a bed looks like.
+
+`PageDown` in the preview cuts the row storey by storey, and `--hide-exterior` shows every room furnished by its use: a hall with a bench and a chest, a living room with a hearth and a table over a rug,
+a kitchen with a range and a worktable on flags, bedrooms with a bed off the door wall and a wardrobe, a bath with a tub, a store of crates and a study with a desk.
+The preview draws joints shut, so the inner leaves show shut and their standing open is not seen there.
+`examples/showcase/tests/household.rs` holds that every part fits its declared size, is interior and zoned, wears only the catalogue's slots, and that the four houses mesh with no coplanar overlap and lack no required piece.
+
+The timber cottage and the keep take the same glazing as the houses.
+Their panes are `showcase:leaded-glass` and `showcase:keep-window-glass`, clones of `library:window-glass`, with the far twins `showcase:cottage-glass` and `showcase:keep-glass` from level 1.
+`examples/showcase/tests/windows.rs` holds that a near pane is clear and a far one mapped, and that every pane is in a portal.
+[ADR 0013](../adr/0013-glazing-and-houses-you-can-enter.md) says how it is built, and what it leaves rough.
+
 ## The carved keep and its ivy
 
 `keep::carved()` is the stone keep with a gargoyle on the left corner leg of its front and back parapets.

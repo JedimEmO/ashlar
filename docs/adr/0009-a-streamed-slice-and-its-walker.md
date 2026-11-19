@@ -150,3 +150,16 @@ every template is resolved before the player can move.
 - `just budgets` needs `slice-stats`, and `tools/web-probe/budgets.ron` holds `chunk_spawns` and `native` sections.
 - The template's buildings are the showcase's keep yard, timber cottage and stone bridge and the game's own adobe green,
   so a developer copying the template swaps `ashlar-showcase` for their own kit crate.
+
+## Amendment, 2026-11-19: houses, lamps and a bigger chunk
+
+[ADR 0013](0013-glazing-and-houses-you-can-enter.md) changes what the settlement holds.
+
+- The green keeps one hand-authored adobe cottage, enterable, and the old second cottage is gone.
+  Four generated, furnished houses stand around it: `house-baker`, `house-stone`, `house-cottage` and `house-brick`.
+  `house-stone` stands at `[55, 100]`, in chunk `[1, 2]`, because the ground north of the green is 1.4 m higher.
+- The template spawns a `PointLight` per room near the camera and eases the exposure while the camera is in a room (`examples/integration-game/src/lights.rs`),
+  so "lamps are emissive only" no longer holds for the rooms near the camera.
+- The worst chunk spawns 688 near pieces and 227 far, from 396 and 152, with 50 materials and 3,767,802 file bytes.
+  `tools/web-probe/budgets.ron` holds those ceilings.
+- The tour is 37 stills and the walk tests enter every room of every house.

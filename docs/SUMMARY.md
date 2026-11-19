@@ -35,6 +35,7 @@
   - [0010 Parametric buildings](adr/0010-parametric-buildings-are-generators-over-the-recipe.md)
   - [0011 Sculpted solids and ivy](adr/0011-sculpted-solids-and-surface-grown-ivy.md)
   - [0012 A play layer on cooked ids](adr/0012-a-play-layer-that-names-things-by-cooked-ids.md)
+  - [0013 Glazing and houses you can enter](adr/0013-glazing-and-houses-you-can-enter.md)
 
 ---
 

@@ -193,6 +193,15 @@ Each of these is stated in full, with the check that enforces it, in
     tinted, and lead cames (metal in the graph) stay solid. The camera needs
     `Hdr`, or the pane goes black where the frame behind it is black
     (`library:stained-glass`).
+  - `glazing: Some(GlazingProfile { tint, opacity, reflectance, glow, glow_from })`
+    is a clear window pane: premultiplied blend, one-sided, no shadow, no `Hdr`
+    and no copy of the frame, so it draws under WebGL2. `opacity` is above 0 and
+    at most 0.6, and the pane's own base colour matters as much (the library's
+    is 0.3: a near-white pane at 12 per cent reads as frosted glass). It is
+    refused together with `stained_glass`, `water`, `interior_mapping`,
+    `window_lights`, `terrain_splat`, `strands`, transmission or a mask, at
+    `{path}.glazing`. Pair it with an interior-mapped far twin for the levels
+    that drop the room (`library:window-glass`).
   - `sheen: Some(SheenProfile { color, roughness })` is a Charlie lobe drawn
     after Bevy's lighting for directional, point and spot lights and the
     environment; the surface under it is dimmed by its albedo, `color` is

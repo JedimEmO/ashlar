@@ -486,6 +486,38 @@ discard in the prepass and the shadow pass as well as the main one and the
 emitter does not write those yet; a leaf is baked, into a `Graph` surface or
 into files.
 
+## Glazing: a pane you see through
+
+A cut-out has holes and a stained pane refracts, and neither is a clear window.
+A window is a surface that shows what is behind it, and a game wants that from the outside by day and from the inside, with no `Hdr` camera and no copy of the frame.
+[ADR 0013](https://github.com/JedimEmO/ashlar/blob/main/docs/adr/0013-glazing-and-houses-you-can-enter.md) is how a definition says so: a `glazing` profile.
+
+`GlazingProfile` has a `tint`, an `opacity` above 0 and at most 0.6, a `reflectance` (0.04 is glass, the range is `0..=0.2`), a `glow` and the distance `glow_from` it starts at, in `0..=1000` m.
+Each is checked at its own path, `{path}.glazing.opacity` and so on.
+The graph under it is ordinary: `library:window-glass` is a near-white smudge pattern, perlin at periods 8 to 16 with the parameter `smudge`, that sets roughness from 0.04 to 0.20 where it is smudged, on a 1.5 m tile.
+Its definition adds a tint of `[0.88, 0.93, 0.91]`, an opacity of 0.12, a reflectance of 0.04, a warm glow from 40 m, a metallic multiplier of 0 and a base colour of 0.3.
+
+The base colour is the number to leave alone.
+It multiplies the smudges, which keeps their contrast, and it sets how light the pane's own lit surface is.
+A near-white base on a pane of 12 per cent opacity is a light grey surface in full sun, and the room behind it cannot outshine that, so it reads as frosted glass.
+
+`ashlar-bevy` draws a glazed definition with `AlphaMode::Premultiplied`, one-sided and back-face culled even when the definition asks for two sides, with no metal and no puddles,
+and its pieces cast no shadow.
+The surface shader covers the view behind with the pane's own lit colour by `clamp(opacity * (1 + 0.6 * (1 - luma)), 0, 0.85)`,
+where the luma is the albedo map's alone, so the smudges are clearer or denser and the weathering on the surface does not change it.
+Past `glow_from` it adds the glow, fading in over 20 m, for what a lit room behind it gives off from that far.
+
+Glazing is refused at `{path}.glazing` together with `stained_glass`, `water`, `interior_mapping`, `window_lights`, `terrain_splat`, `strands`, `diffuse_transmission` above 0 or `Alpha::Mask`.
+A definition is either one of those surfaces or a clear pane.
+
+Choose between a glazed pane and interior mapping by whether anyone can see the room.
+A pane a player stands beside is glazing, and the room behind it is a real room that the portal culler keeps drawn.
+A pane on a distant tower has no room behind it, and interior mapping paints one for the price of a texture read.
+The two meet in a window's levels of detail: a clear pane at level 0, and an opaque interior-mapped far twin from level 1 (see the integration guide's "Windows and glass").
+
+A glazed pane is blended, so it sorts by its piece's origin and two panes seen one through the other can come out in the wrong order by a small share of a pixel.
+Water is the library's other blended surface, with its own alpha-blended tint, and a glazed definition cannot also be water.
+
 ## Anti-tiling: a repeat that does not show
 
 A baked set repeats every `tile_metres`, and a wall sixty metres long wears

@@ -65,6 +65,13 @@ surfaces before the assembly exists. Checks stop at the first failure.
 | `lot.footprint` | a hole, an exterior corner outside 60 to 300 degrees, `too small for its walls`, a storey with too little floor for its rooms | Chamfer a sharp corner; the solver does not take holes. |
 | `lot.storeys`, `lot.storeys[<s>]`, `lot.storeys[<s>].rooms[<id>]` | not 1 to 4 storeys, not exactly one entrance on the ground storey, a storey with no rooms or more than 32, a bad room id or weight | Room ids are letters, digits, `-` and `_`. |
 | `lot.storey_height`, `lot.street_edge`, `lot.core` | outside 2.9 to 4.0 m; an edge that does not exist or whose wall cannot take the street door; no place for the stair core | A longer street edge, or a bigger lot. |
+| `lot.openings.entrance`, `lot.openings.door` | a door is 0.6 to 1.6 m wide and 1.8 m high up to 0.1 m under the clear height | An `OpeningSizes` entry out of range. |
+| `lot.openings.window` | a window is 0.4 to 2.0 m wide, 0.4 m high or more, its sill 0.1 m up or more and its head 0.1 m under the clear height | `[width, height, sill]`. |
+| `lot.dress.inner_open` | an inner leaf stands 0 to 1.6 radians open | `HouseDress::inner_open`. |
+| `lot.dress.finishes.{walls,floors,ceilings,trims}[<k>].slot`, `.weight` | a blank slot name; a weight that is not finite and positive | A `Finish` with no slot or a zero weight. |
+| `storeys[<s>].doors[<id>].leaf.into` | the leaf swings into a room the door does not open onto | Name one of the two rooms the door joins, or leave `into` unset. |
+| `storeys[<s>].doors[<id>].leaf.open`, `.leaf.initial` | a leaf opens 0.3 to 1.75 radians; or the open leaf would meet the wall past its hinge jamb, with the limit in the reason; or the spawned position is past the open limit | Open less, hang it on the other `Hinge`, or move the door from the corner. A generated lot gives the piece up and retries before it refuses. |
+| `storeys[<s>].windows[<id>].dress.bars`, `.dress.shutters`, `.dress.curtains` | bars of 1 to 6 panes across and up, each pane at least 0.15 m; shutters in a partition or without half the window and 0.06 m of facade beside each jamb; curtains within 5 cm of the ceiling or without 0.13 m of wall beside each jamb | Drop that piece of dress from the window. A generated lot does it for you. |
 
 ## Sculpted solid paths
 

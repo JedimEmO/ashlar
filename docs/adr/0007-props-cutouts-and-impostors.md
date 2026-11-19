@@ -137,3 +137,11 @@ file and the renderer read one type.
   `ashlar-manifold` and `ashlar-material` as a tool-only crate.
 - ADR 0003's exclusion of transparency is narrowed: cut-out alpha and
   diffuse transmission are in, blending is still out.
+
+## Amendment, 2026-11-19: one blended surface
+
+"Blending is out of scope" has one exception.
+A `MaterialDefinition` with a `glazing` profile is drawn premultiplied and blended, casts no shadow and needs no `Hdr`,
+so a window shows what is behind it from both sides.
+Nothing else in a building blends: a cut-out keeps depth writes, shadows and the prepass, and foliage, fences and awnings stay masks.
+[ADR 0013](0013-glazing-and-houses-you-can-enter.md) has the reasons and what it costs.

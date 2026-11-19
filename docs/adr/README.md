@@ -22,3 +22,4 @@ They are what to read when something looks surprising and you want to know why.
 | [0010](0010-parametric-buildings-are-generators-over-the-recipe.md) | Parametric buildings are generators over the recipe: polygon footprints, skeleton roofs, a facade grammar and a room solver emit ordinary buildings |
 | [0011](0011-sculpted-solids-and-surface-grown-ivy.md) | A signed distance field is recipe data meshed by the kernel's level set, and ivy is grown over a meshed building and ships as a prop |
 | [0012](0012-a-play-layer-that-names-things-by-cooked-ids.md) | The template's play layer jumps, looks and uses things by the ids the cooked file already carries, and can be deleted whole |
+| [0013](0013-glazing-and-houses-you-can-enter.md) | A window is a premultiplied blended pane that shows what is behind it, a plan hangs leaves and dress, a placer furnishes rooms by rule, and the slice's houses are generated, lit and enterable |

@@ -663,12 +663,72 @@ The same spec gives the same recipe on one machine.
 Read `GeneratedBuilding::report` before you trust a layout.
 It lists each room's area against what its requests asked for, every door and window, the stair links,
 the windows no wall could take, the adjacencies that were not met and why a roof fell back to a hip.
-Room areas follow the weights roughly, adjacencies are wishes, and about a fifth of the facade's bays get no window;
+Room areas follow the weights roughly, adjacencies are wishes, and about 14 per cent of a plain lot's bays get no window;
 the solver promises a connected building with no faces fighting for depth, not a beautiful plan.
 
 `generate` refuses a lot with a hole, a storey of more than 32 rooms, a storey height outside 2.9 to 4.0 m and an exterior corner outside 60 to 300 degrees,
 at `lot.footprint`, `lot.storeys[{s}]`, `lot.storey_height` and `lot.street_edge`.
 `seeded_spec(seed)` draws lots of six kinds (`LotFamily::ALL`), which is how the showcase and the tests share them.
+
+#### A house you can walk into
+
+A plain lot builds bare rooms with open doorways, which is right for a city block and wrong for a house.
+Two more fields on the `LotSpec` ask for the rest.
+`openings` is an `OpeningSizes`: the street door's `[width, height]`, a door between rooms and a window's `[width, height, sill]`.
+`dress` is an `Option<HouseDress>`, and `None` is the plain lot.
+
+`HouseDress` hangs a leaf on the street door and on every door between two rooms (`leaves`, with `street_leaf` and `inner_leaf` a `LeafStyle`),
+and the inner leaves stand open at `inner_open` radians, except a bath's, which stays shut.
+Its `window` is a `WindowDress`: glazing bars, a stool inside, curtains in living rooms, bedrooms and studies, and shutters outside.
+`far_glass` gives every pane a far twin, `blind_bays` closes a bay that takes no window with shutters, `doorstep` lays a threshold stone,
+and `finishes` is a `Finishes` palette: for each of walls, floors, ceilings and trims, a list of `Finish`es that name a slot, the kinds of room it goes in and a weight.
+Each room draws its finishes from the lot's seed, and passes over a wall slot an earlier neighbour wears while its kind allows another.
+`HouseDress::village()` and `Finishes::village()` are the village's.
+
+`seeded_house(HouseSize, seed)` draws a lot of a village house: a `Cottage`, a `Farmhouse`, an `LHouse` or a `Corner`, with a street door on edge 0 and `HouseDress::village()`.
+It binds no materials. Slots a lot leaves out take the library's, and with a dress that is `library:window-glass` for `glass` and `library:glass` for `glass_far`;
+the rest of a palette's slots, the paints and plasters and floors its `Finishes` name, are yours to bind in `LotSpec::materials`.
+
+A window that misses its bay's run slides along it, up to 0.4 m, and keeps 0.5 m from every other window of the storey.
+A bay that still takes none is blind: `blind_bays` dresses it, and `LayoutReport::blind_bays` and `slid_windows` say which and by how much.
+The report also gives each room's `kind`, `ring`, `floor`, `height` and `slots`, and each door's size, normal and `LeafOutcome`, which is the hinge, the room it swings into and its limits.
+That is what a furnisher reads.
+
+A wall that cannot take a piece of dress gives that piece up and the plan is tried again: a leaf moves to the other jamb, or opens 0.15 rad less at a time, and is left out below 0.3 rad;
+a window loses its curtains, shutters or bars before it loses itself.
+An invalid dress is refused by path, at `lot.openings.*`, `lot.dress.inner_open` and `lot.dress.finishes.{walls,floors,ceilings,trims}[k].slot` and `.weight`.
+
+#### Furnishing the rooms
+
+`ashlar::furnish` is what a furnishing is made of, and `ashlar::layout` is the placer.
+A `Catalogue` offers `FurnitureItem`s, each a footprint box with a `Mount`: `Wall`, `Corner`, `Centre`, `OnTop(host)` or `Ceiling`, with a clearance, the room kinds it goes in, a weight and a count.
+It builds a part per placement, with every element zoned to its room, so the portal culler hides furniture with its room.
+Its origin is the middle of the back edge of the footprint at floor level and its front faces `+Z`.
+
+```rust
+use ashlar::layout::{furnish_rooms, generate, rooms_of, with_furniture};
+
+let generated = generate(&spec)?;
+let furnished = furnish_rooms(&rooms_of(&generated), &catalogue, "house:furniture:", spec.seed)?;
+let building = with_furniture(generated.building.clone(), &furnished)?;
+# Ok::<(), ashlar::ValidationError>(())
+```
+
+`rooms_of` reads the report into `FurnishRoom`s on wall faces, `furnish_rooms` places the catalogue's items room by room, and `with_furniture` adds the parts and instances and builds again.
+Bind the catalogue's slots on the lot first: `with_furniture` binds nothing, and a slot nobody names is a validation error.
+`parametric::furnished_house` in the showcase is these three lines with the showcase's `Household`, and `Household` is the worked catalogue: the five pieces the showcase already had and thirteen new ones, from a bed and a hearth to a candle on a chest.
+
+The placer keeps clear the square in front of each door, the square each leaf swings through, and a 0.9 m band between every two of a room's doors.
+A tall piece keeps off the floor in front of a window, and any piece taller than the sill keeps off the 0.15 m a stool and curtains take.
+Required items go in first, largest first, and the rest are drawn by weight until three draws fail; a rug is laid last, under the table.
+The pendant hangs over the room's `hub`, the point of its outline farthest from the walls, and every room but the stair has one.
+Each room draws from its own `SplitMix64` seeded by the seed and the room's id, so a seed gives one furnishing.
+A room that cannot take a required item lists it in `FurnishedRoom::missing` and the furnishing still succeeds, so check it.
+In the village, 30 of 1,382 rooms lack a piece, every one a bed.
+
+A catalogue's elements should not be standalone, so each placement joins its storey's union and its batches split by slot, side and zone; `Household` clears the flag for that reason.
+Standalone, each piece would be a draw of its own.
+`lamp_point(room)` is where the pendant's origin hangs, `LAMP_DROP` under the ceiling, for a game that wants a light there.
 
 ### Levels of detail
 
@@ -853,6 +913,35 @@ so `MeshedBuilding::colliders()` leaves it out and a walkability check through i
 A `Floorplan` door draws its own shut stand-in leaf from level 1,
 so a jointed leaf in a plan door wants `.lod_size(0.0)` to keep the two from drawing together.
 A joint on an instance, a joint on a joint, and props or sockets that follow one do not exist.
+
+#### Leaves and dress on a plan
+
+A `Floorplan` hangs that door for you.
+`DoorSpec::with_leaf(DoorLeaf)` puts a leaf in a doorway: boarded or panelled, hinged on the `Hinge::Auto` jamb, which is the one nearer the corner of the room it swings into, or on the left or right,
+shut at position zero and opening to a limit of up to 1.75 rad.
+
+```rust
+use ashlar::{DoorLeaf, DoorSpec, Hinge};
+let door = DoorSpec::new("front", [1.5, 0.0])
+    .size(0.9, 2.1)
+    .with_leaf(DoorLeaf::panelled().hinged(Hinge::Left).standing_open(1.2));
+```
+
+The leaf is the element `leaf_{idx}` of the wall part in the plan's door slot, with its ironmongery `leaf_iron_{idx}` in the metal slot, both on the hinge named by the door's id.
+That hinge closes the doorway's portal, and the leaf is level 0 only.
+Every slot a plan names must be bound, so a plan with leaves binds `metal`, and the door slot defaults to the trim slot.
+The open limit is refused at `storeys[{s}].doors[{id}].leaf.open` when the leaf would meet a wall that stands across the face beside its hinge,
+so a door near a corner takes a smaller limit or the other jamb; `.leaf.into` and `.leaf.initial` are checked the same way.
+
+`WindowSpec::dressed(WindowDress)` dresses a window.
+`bars` is `[across, up]` panes, `stool` a board inside under the opening, `curtains` two panels and a rod over the jambs, and `shutters` two board leaves standing open against the facade on an exterior wall.
+Bars are part of the frame's union and a union keeps its members whole to the opening's size, so a barred frame is level 0 only and a plain frame stands in from level 1.
+With `Floorplan::far_glass_slot` a glazed window's clear pane is level 0 only and a far twin in that slot stands in from level 1 until the opening closes.
+Curtains need 0.13 m of wall beside each jamb and a top at least 0.05 m under the clear height, shutters need half the window's width and 0.06 m of facade, and neighbours need room for both;
+each is refused at `storeys[{s}].windows[{id}].dress.curtains` or `.shutters`, or `.bars`.
+A room's own trim comes from `RoomSpec::with_trim`, which dresses its baseboard, cornice, door casings and stools in one slot.
+`Floorplan::{door_slot, shutter_slot, curtain_slot, metal_slot, far_glass_slot}` name the rest.
+A plan that asks for none of this builds the recipe it built before.
 
 ### Breakable elements
 

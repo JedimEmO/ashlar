@@ -619,6 +619,72 @@ so the doorway is passable the moment the leaf has moved out of it.
 A shut door shuts its portals, so the culler hides the rooms behind it.
 Joints start where `Joint::initial` puts them: the timber cottage's doors shut and the keep's gate leaves open.
 
+A door in a `Floorplan`, and every door a generated house's `HouseDress` gives a leaf, is a hinge with the door's id, a leaf and its iron on it, and a collider that moves with it.
+The hinge closes the doorway's portal while the leaf is shut, and the leaf swings into the room the plan names and stops short of the wall at the end of the run.
+The village's inner leaves spawn open at 1.45 rad, which is `HouseDress::inner_open`, and the street door and a bath's door spawn shut.
+The leaf is level 0 only; from level 1 an exterior door's shut stand-in takes the doorway, and a plan's `door_slot` gives it the leaf's paint.
+
+## Windows and glass
+
+A window you can see through is a material with a `glazing` profile.
+Bind `library:window-glass`, or a definition of your own that sets `glazing`, to the slot a pane wears,
+and the pane is drawn blended over whatever is behind it, from both sides, with a little reflection of its own and no shadow.
+It copies nothing of the frame and needs no `Hdr`, so it draws under the WebGL2 profile, where stained glass cannot.
+
+The profile has five fields.
+`tint` is the colour the pane passes, `opacity` the share of the view behind that the pane's own lit colour covers (above 0 and at most 0.6),
+`reflectance` the Fresnel reflectance at normal incidence, 0.04 for glass, and `glow` and `glow_from` a radiance the pane adds past that many metres.
+The pane's own colour matters as much as its opacity: a near-white base at 12 per cent read as frosted glass in full sun,
+so `library:window-glass` carries a base colour of 0.3 under its smudges (`ashlar_material::stdlib::WINDOW_GLASS_COLOUR`).
+A glazed definition cannot also be stained glass, water, interior mapped, window lit, a splat, strands, a mask or transmissive,
+and the validation error names `glazing` when it is.
+
+Level 1 drops a building's interior, and a clear pane there would look into an empty shell.
+So a glazed window needs a far twin.
+Call `Floorplan::far_glass_slot` and every glazed window of the plan gets a pane in that slot that stands in from level 1 until the opening closes;
+a generated lot asks for it with `HouseDress::far_glass`.
+Bind the slot to an interior-mapped definition, as the template binds `glass_far` to `showcase:house-glass-far`.
+The glow starts at `glow_from`, which is 40 m for the library's pane, so a window lit by a real lamp hands over to a glowing one before the far pane takes it at 60 m.
+
+Choose by who can reach the window.
+A pane a player can stand at is glazing, because the room behind it is a real room.
+A pane on a tower 200 m away has no room behind it and wants the interior mapping, which paints one.
+
+Three limits follow from it being a blended draw.
+Panes sort by their piece's origin, so two panes seen one through the other can come out in the wrong order by a small share of a pixel.
+There is no refraction and no blur, and a pane casts no shadow, so the sun reaches the floor through it.
+And a game that adds a material with `add_material` and no `AntiTilingPlugin` gets the standard material and an opaque pane;
+`AshlarPlugin` adds the plugin, so cooked buildings are fine.
+
+The room behind a pane has to be drawn.
+A window cutter publishes a portal, and the culler walks from the outdoors through it into the room, so a room seen through a window stays drawn.
+It tests a room with an outline as a prism and not as its box, so a camera standing in the notch of an L-shaped room is outside it.
+
+## Light indoors
+
+The sun's shadow and the sky's fill stop at a building's walls, so a room you stand in is lit by its own lamp or by nothing.
+`ashlar-bevy` has no lights, because what a lamp looks like and how many a frame can afford are a game's choices.
+The template's are in `examples/integration-game/src/lights.rs`; copy or replace the module, since nothing else in the slice depends on it.
+
+It hangs one `PointLight` in every room of every near root's `AshlarSpaces`.
+The light sits 0.55 m under `ashlar::furnish::lamp_point(room)`, which is where the furnisher's pendant hangs,
+so the shade shadows a patch of ceiling and not the room's walls.
+Its range is 1.4 times the way to the room's far corner and 0.5 m, kept between 4 and 8 m, because Bevy fades a light toward its range and a range that only just reaches the corners leaves the far walls at a third of their light.
+
+Each frame the lights are ranked by the camera's distance to their room's box, and the nearest `RoomLights::max` within `RoomLights::reach` (40 m) are drawn.
+`RoomLights::for_profile` gives 16 on a desktop and 8 under WebGL2, where each light is drawn into every fragment it reaches with no clustering to spare it.
+The room the camera stands in casts shadows on a desktop only, and nothing does under WebGL2.
+A lamp with no shadow lights through walls and floors, so while the camera is in a house the lamps on its other storeys are off, but for the stair's.
+
+Power follows the sun: 25,000 lm of warm white by day and 100,000 lm of amber by night, which is what makes a room glow through its panes.
+A sunlit facade takes thousands of lux and a room under its lamp a few hundred, so the exposure eases too.
+While the camera is in a room (a prism test with 0.1 m of hysteresis) `Exposure` eases over half a second to 1.5 EV under the outdoor value by day and 0.5 EV by night, and back up on stepping out.
+Those figures are starting values tuned against the slice's stills, not a photometric model.
+They leave a dark disc on the ceiling over the pendant of the room you stand in, where the shade shadows it, and they read plain plaster pale blue on a desktop (see the roadmap's known gaps).
+
+Measured once on an RTX 4090 at 1280 by 800 in the farmhouse's living room, eight shadowless room lights under the WebGL2 profile cost under 0.1 ms of a frame of about 2 ms,
+and on a desktop the lights themselves cost about 0.2 ms while the one shadowed room light costs about 2.3 ms, because its cube shadow map draws the house six times.
+
 ## Playing it
 
 The slice has a game on top of its walk, and it is separate: `src/play/`, one plugin, `PlayPlugin`.
@@ -692,7 +758,7 @@ A browser also starts audio only after a gesture.
 
 `DayCycle` runs a day in eight minutes from 10:00, and rewrites `AshlarAtmosphere` from the clock every frame.
 `T` pauses it, `[` and `]` move it an hour, and `N` jumps between noon and 23:00.
-The moon is the sun's mirror, and lamps are emissive only.
+The moon is the sun's mirror, and a lamp's own mesh is emissive; the point lights in the rooms are under "Light indoors" above.
 
 `R` brings a storm in over twenty seconds, and out again.
 The storm is the sky clouding over, the fog thickening, the wind rising and every surface wetting through `AshlarWetness`.
@@ -730,7 +796,9 @@ Three things in the game differ for the browser:
   A browser has no manifest directory, and a `.meta` file would be a request and a 404 for every asset,
   so the asset plugin never checks for one.
 - `Profile::WebGl2` asks for nothing WebGL2 lacks: no HDR, no SSAO, no prepass, no environment map,
-  one directional light with one cascade out to 50 m, `Msaa::Off` and FXAA.
+  one directional light with one cascade out to 50 m, up to eight shadowless room lights, `Msaa::Off` and FXAA.
+  A glazed pane needs none of the things it lacks: it is a premultiplied blend with no `Hdr` and no copy of the frame.
+  `just webgl2` writes that pipeline as GLSL ES 3.00; no browser has drawn it.
 - The compressed maps load when the adapter samples them, and a copy that fails to load falls back to the raw maps.
 
 A browser is a slow place to find out that a pipeline is over WebGL2's limits, so the template has four checks that are not a browser:
@@ -857,9 +925,13 @@ The template's settlement costs this, measured on the workstation that wrote the
 | Content step, cold, with `--features bc` on three threads | 76.3 s, peak 704 MB |
 | The same, replaying the cache | 3.3 s |
 | What it writes | 15 terrain chunks, 4 structures and 9 props: about 10.6 MB under `world/`; 46 bound materials; 79.0 MB of maps and impostor atlases across the raw and BC copies |
-| One chunk's spawn, the ceilings the budgets hold | near 399 pieces from 43 roots, far 152 pieces; 35 materials; 3.1 MB of files |
+| One chunk's spawn, the ceilings the budgets hold | near 688 pieces from 43 roots, far 227 pieces; 50 materials; 3.8 MB of files |
 | Walking the 246 m route from the spawn to the keep gate | 48.8 s at a run |
 | Worst frame hitch along that walk, natively (RTX 4090, Vulkan, 1280 by 800 offscreen) | 5.2 ms, with a 95th-percentile frame of 4.8 ms |
+
+The four houses roughly doubled the worst chunk: its ceilings were 396 near and 152 far pieces before them.
+A house is 118 to 284 near pieces and 41 to 104 far as cooked, and 0.56 to 1.12 MB.
+The first three rows were measured before the houses; a content step run after them wrote 32 files, 11.9 MB and 66 bound materials, in 72.8 s cold and 13.3 s warm.
 
 The chunk figures are what `slice-stats` counts, headless, and CI holds them.
 The hitch is one machine's, which is why `just spikes` is local.

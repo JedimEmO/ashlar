@@ -297,6 +297,22 @@ A streamed world puts it on every root of a far chunk, at its load distance less
 ([the worlds guide](worlds.md#the-far-ring)).
 The spawn reads the cached template by reference and clones only what it spawns, so a far root, which spawns less, clones less.
 
+## Glazed panes
+
+A surface whose definition has a `glazing` profile is built by `ashlar_surface_with_height` as a pane: `AlphaMode::Premultiplied`, `double_sided = false` with the default back-face cull even when the definition asks for two sides, `metallic = 0`,
+`reflectance = sqrt(F0 / 0.16)` (Bevy takes F0 as 0.16 times reflectance squared, so glass's 0.04 is a reflectance of 0.5), no puddles, and two more rows in `AntiTilingUniform`, `glazing` (the tint and opacity) and `glazing_glow` (the glow and `glow_from`), zero when there is no glazing.
+A glazed piece gets `NotShadowCaster`, as water and stained glass do, because Bevy draws a premultiplied material into the shadow map and nothing else lets the sun through.
+`anti_tiling.wgsl` takes one runtime branch on `glazing.w > 0`, with no shader def and no new binding.
+Its alpha is `clamp(opacity * (1 + 0.6 * (1 - luma)), 0, 0.85)`, where the luma is the albedo map's alone;
+the glow is added to the lit colour after Bevy's lighting and not through `emissive`, which Bevy multiplies by the pane's alpha;
+and under `DISTANCE_FOG` the shader fogs the pane itself before `main_pass_post_lighting_processing`, with the material's fog bit cleared for that call, so a camera that tonemaps in the shader fogs a linear colour.
+The WebGL2 test asks for `BLEND_PREMULTIPLIED_ALPHA`, so `just webgl2` compiles the pane's pipeline to GLSL ES 3.00; no browser has drawn it.
+Without `AntiTilingPlugin` a glazed definition falls back to the standard material and draws opaque, and `AshlarPlugin` always adds the plugin.
+
+The portal culler holds the room behind a pane.
+`LocalRoom` keeps a room's outline, so containment is the prism, and the portal side of an outlined room is found by probing along the portal's normal in 5 cm steps to 1.5 m,
+because the box's centre of an L-shaped room can lie across its own notch window.
+
 ## Joints and breakables
 
 Most of a spawned building's pieces hang straight under its root. Doors,

@@ -12,6 +12,47 @@ been released yet, so this section is the whole story so far.
 
 ### Changed
 
+- **Windows you can see through and houses you can walk into** (2026-11-19, ADR 0013). Breaking changes first, each with what replaces it.
+  - `MaterialDefinition` has a field `glazing: Option<GlazingProfile>`, skipped when `None`; a struct literal must give it, and `..Default::default()` does.
+    `AntiTilingUniform` has two more rows, `glazing` and `glazing_glow`.
+  - `LotSpec` has fields `openings: OpeningSizes` and `dress: Option<HouseDress>`, `RoomRequest` has `kind: Option<RoomKind>`,
+    `RoomOutcome` has `kind`, `ring`, `floor`, `height` and `slots`, `DoorOutcome` has `width`, `height`, `sill`, `normal` and `leaf`,
+    and `LayoutReport` has `blind_bays` and `slid_windows`, plus `StairLink::landing`. A struct literal of any must give them.
+  - The solver ranks the stair core by how few pieces too small for a room it leaves, retries a failed cut moved as little as gives both sides 1.8 m, and tries cuts that leave a side over three times as long as wide last.
+    A lot builds a different building from the same seed, with fewer bays bare (14.3 % of 1,749 over seeds 0 to 47, from 22.2 %) and slightly fewer slender rooms (14.9 %, from 15.2 %).
+    A lot with `dress: None` is otherwise unchanged.
+  - `library:window-glass` is a new graph, so the library has 81 and the WGSL stage count is 208.
+    `ashlar_material::stdlib::WINDOW_GLASS_COLOUR` is its base colour, 0.3.
+  - The slice's chunk ceilings moved: near pieces 396 to 688, far 152 to 227, materials 35 to 50 and file bytes 3,095,707 to 3,767,802.
+  - The cooked file stays at version 4 and the content cache's `FORMAT` at 12.
+  - Added:
+    - `GlazingProfile` in `ashlar-surface`, re-exported from `ashlar`: `tint`, `opacity` (above 0, at most 0.6), `reflectance`, `glow` and `glow_from`, each checked at its own path.
+      A glazed definition is drawn premultiplied, one-sided and with no shadow, needs no `Hdr`, and is refused together with stained glass, water, interior mapping, window lights, a splat, strands, transmission or a mask.
+      The surface shader takes one runtime branch on it, with no new binding and no shader def.
+    - The portal culler tests an outlined room as a prism and finds its portal side by probing, so a camera in an L room's notch is outside it and a room seen through its window stays drawn.
+    - In `ashlar`'s `Floorplan`: `DoorLeaf`, `Hinge` and `LeafStyle` with `DoorSpec::with_leaf`;
+      `WindowDress` (glazing bars, a stool, curtains, shutters) with `WindowSpec::dressed`;
+      `RoomSpec::with_trim`; and the slots `Floorplan::{door_slot, shutter_slot, curtain_slot, metal_slot, far_glass_slot}`.
+      A plan that asks for none of it builds what it built before.
+      A leaf hangs on a hinge that closes its doorway's portal, and its open limit is refused at `.leaf.open` where it would meet a wall.
+      With `far_glass_slot`, a window's clear pane takes `lod_size(0.0)` and an opaque far twin stands in from level 1.
+    - `ashlar::furnish`: `RoomKind`, `Mount`, `FurnitureItem`, the `Catalogue` trait, `FurnishRoom`, `RoomOpening`, `Placed`, `FurnishedRoom`, `Furnished`, `LAMP_DROP`, `hub` and `lamp_point`.
+      `ashlar::layout` adds `rooms_of`, `furnish_rooms` and `with_furniture`, which place a catalogue's items by seed and keep door swings, approaches, corridors between doors and windows' stools and curtains clear.
+    - `ashlar::layout`: `HouseDress` and `Finishes`, `OpeningSizes`, `HouseSize`, `seeded_house` and `cottage_facade`.
+      A dressed lot hangs leaves, dresses its windows, adds a doorstep, picks finishes per room, slides a window within its bay, and closes a bay that takes none with shutters.
+      The trim of a dressed lot joins its storey's merge group.
+    - `Content::write_world_with_props`, which cooks each structure's props into its own file; `write_world` calls it with none.
+    - The showcase's `Household` catalogue, its `library` keys for the village's paints, plasters, cloths and glass, `parametric::{VILLAGE, village_spec, furnished_house}`
+      and the `village-houses` scene: `just preview --scene village-houses`.
+    - In the slice, `examples/integration-content/src/houses.rs` (four generated houses with ivy on two, and the hand-authored adobe cottage in `kit.rs`),
+      `examples/integration-game/src/lights.rs` (`RoomLights`, a light in every room near the camera, and an exposure that eases while the camera is in a room),
+      and a tour of 37 stills.
+    - The tests: `crates/ashlar-surface/tests/glazing.rs`, `crates/ashlar-bevy/tests/glazing.rs`, `crates/ashlar/tests/{floorplan_dress,furnish_vocabulary,furnish,houses}.rs`,
+      `crates/ashlar-manifold/tests/floorplan_dress.rs`, `examples/showcase/tests/{household,windows}.rs`, `examples/integration-content/tests/houses.rs`,
+      and more in `layout.rs`, `portals.rs`, `draw.rs`, `web_limits.rs`, `generated_buildings.rs`, `slice.rs` and `slice_walk.rs`.
+  - Fixed: a pane of opacity 0 drew as an opaque white slab, and is refused now; furniture stood through a window's stool and curtains;
+    the generator's doorstep had a proxy that held a walker on the threshold; and a house's ceiling proxy reached outside a polygon room.
+  - [ADR 0013](docs/adr/0013-glazing-and-houses-you-can-enter.md), a section each in the integration, materials and recipes guides, the household catalogue in the kits guide, and the skill's notes on the new builders.
 - **A slice that feels like a game: jumping, a living camera, a crosshair and a play layer** (2026-11-19, ADR 0012).
   The change is in `examples/integration-game` and `tools/web-probe`; no library crate and no cooked file moves.
   Breaking changes first, each with what replaces it.

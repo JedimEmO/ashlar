@@ -226,8 +226,11 @@ placement belongs to the game that embeds the building.
   steel reads the facade's steel swatch (`Look::steel_point`); `Element::occlusion(Occlusion::new(ambient, sky))` makes
   the flat faces bake as dark as the facade they stand for, and an instance
   stand-in whose shadow is its storeys' says `.casting_shadow()`. `Floorplan` shuts an exterior door or
-  bare window with a stand-in leaf from level 1 until the opening closes. See
-  ADR 0006 and its amendments.
+  bare window with a stand-in leaf from level 1 until the opening closes. A glazed
+  window with `Floorplan::far_glass_slot` takes `lod_size(0.0)` on its clear pane
+  and an opaque twin stands in from level 1; a stand-in cannot both replace
+  something and have an `lod_size`, so the twin replaces nothing. See
+  ADR 0006 and its amendments, and ADR 0013.
 - Two elements must not put same-facing faces on one plane in two materials.
   Drawn as parts they fight for depth there, and merged the kernel gives each
   coplanar triangle to one operand and the choice is not ours, so slivers of
@@ -275,7 +278,8 @@ placement belongs to the game that embeds the building.
   moves with its joint, so `MeshedBuilding::colliders()` leaves it out and a
   walk through it treats the door as open. A jointed leaf in a `Floorplan`
   door wants `lod_size(0.0)`, since the plan's shut stand-in takes over from
-  level 1. Nested joints, joints on instances and props on a jointed part do
+  level 1; `DoorSpec::with_leaf(DoorLeaf)` hangs one for you, boarded or
+  panelled, on a hinge that closes the doorway's portal. Nested joints, joints on instances and props on a jointed part do
   not exist.
 - Breakables are fractured offline. `Element::fracture(Fracture::new(seed,
   cells, slot))` cuts the element into up to `cells` (2 to 32) Voronoi shards
@@ -290,7 +294,12 @@ placement belongs to the game that embeds the building.
   `RoomSpec::polygon` for the rest): exterior walls meet at 60 to 300 degrees,
   mitred unless square, partitions meet at right angles, and a room that is
   not a rectangle publishes a `Room` with an `outline`. A `Cutout` needs a
-  rectangular room above and below. Errors are at `storeys[s].rooms[r]` and
+  rectangular room above and below. A door takes a `DoorLeaf`, a window a
+  `WindowDress` (bars, a stool, curtains, shutters) through
+  `WindowSpec::dressed`, and a room its own trim slot through
+  `RoomSpec::with_trim`; the plan's `door_slot`, `shutter_slot`,
+  `curtain_slot`, `metal_slot` and `far_glass_slot` name the slots, and a
+  plan that names a slot must bind it. Errors are at `storeys[s].rooms[r]` and
   its neighbours. `Stair`, `Railing` and `Roof` build one `Part` each, with
   errors at `parts[<id>].<field>`; `Roof` takes a `[w, d]` rectangle only.
 - For a lot that is not a rectangle, reach for the generators, which emit
@@ -302,7 +311,16 @@ placement belongs to the game that embeds the building.
   `facade::instances`; `layout::generate(&LotSpec)` builds a whole building
   from a lot, a storey count and a room program. Read its `report`: room areas
   follow the weights roughly and adjacencies are wishes. It refuses holes, more
-  than 32 rooms to a storey and more than four storeys.
+  than 32 rooms to a storey and more than four storeys. A lot with `dress:
+  Some(HouseDress)` also hangs leaves, dresses its windows, closes a bay that
+  takes no window with shutters and picks a finish per room by kind;
+  `layout::seeded_house(HouseSize, seed)` draws a village house with
+  `HouseDress::village()`. To furnish it, implement `furnish::Catalogue`
+  (items with a `Mount`, one part per placement zoned to its room), then
+  `layout::{rooms_of, furnish_rooms, with_furniture}`; bind the catalogue's
+  slots on the lot first, and read each `FurnishedRoom::missing`. Keep a
+  catalogue's elements non-standalone so each piece joins its storey's merge
+  group.
 - Reach for `Geometry::sdf(field, edge)` when a solid is organic: a gargoyle, a
   boss, a root, a worn corbel. Hard-edged masonry stays boxes, extrusions and
   cuts, which are exact and far cheaper. `ashlar::sdf::Sdf` is `sphere`,

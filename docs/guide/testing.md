@@ -245,6 +245,45 @@ The rest of the stage's tests need no kernel except where they say so.
 and `examples/showcase/tests/villa_plan.rs` meshes the villa's plan with no pair filtered out.
 `examples/showcase/tests/parametric.rs` holds the street scene, and `corporate_grammar.rs` holds the tower's recipe bit for bit against the hand-written ring.
 
+## Glazing and houses
+
+A pane, a leaf and a furnished room are tested at four depths: the data, the shader's pipeline, the mesh and the walk.
+`crates/ashlar-surface/tests/glazing.rs` refuses each glazing field by path, refuses the profiles a pane cannot be drawn with, and holds that a library with no glazing serialises as it did.
+`crates/ashlar-bevy/tests/glazing.rs` holds a glazed definition premultiplied and unmasked, the reflectance conversion, no shadow, one glazing branch and no new binding in the WGSL, and that the pane's smudge reads the albedo map and nothing else.
+That last one reads the shader's text, since a draw test would see a difference of about 0.03, inside its lighting spread.
+`crates/ashlar-bevy/tests/web_limits.rs` adds a glazed surface and asks for `BLEND_PREMULTIPLIED_ALPHA`, so `just webgl2` writes the pane's pipeline as GLSL ES 3.00.
+`crates/ashlar-bevy/tests/portals.rs` holds the culler on L rooms: a camera in the notch is outside, and a room seen through a window stays drawn.
+
+Two GPU cases are in `crates/ashlar-bevy/tests/draw.rs` and are ignored, like every draw test, and `just draw` runs them.
+`a_glazed_pane_shows_what_is_behind_it_from_both_sides` puts a red box and a green box behind a pane and holds what comes through, and `a_glazed_pane_lets_the_sun_onto_the_floor` holds the pane's missing shadow:
+the floor is 79 times as bright as under a roof.
+Both go through the cooked spawn path, since Bevy draws a premultiplied material into the shadow map and only the plugin's `NotShadowCaster` lets the sun through.
+
+`crates/ashlar/tests/floorplan_dress.rs` holds the leaf on its hinge, the limit a wall refuses, the far pane and the bars, and that a plan with no dress builds the recipe it built before, by a hash of the RON.
+`crates/ashlar/tests/{furnish_vocabulary,furnish,houses}.rs` hold the vocabulary, the placer and the houses:
+no footprint crosses a wall, a swing, a corridor or a window's stool and curtains, every approach point is free floor, required items go in when the room is big enough, a rug lies under its table, a window slides within its bay and no further,
+every bay has a window or a blind, and a leaf swings away from the root.
+The furnishing tests build the keep-outs themselves from the report and do not trust the placer's own.
+`crates/ashlar-manifold/tests/floorplan_dress.rs` meshes a fully dressed plan, and `dressed_houses_mesh_clean_and_reach_every_room` in `generated_buildings.rs` meshes twelve seeds of each size, dressed and furnished, with `coplanar_overlaps()` unfiltered.
+`examples/showcase/tests/{household,windows}.rs` hold the catalogue's parts, the four houses and the cottage's and keep's panes.
+
+```sh
+cargo test --release -p ashlar-manifold --test generated_buildings -- --test-threads=1
+cargo test --release -p integration-content -- --include-ignored --test-threads=4
+cargo test --release -p ashlar-web-probe --test slice_walk -- --include-ignored --test-threads=1
+```
+
+The slice's own tests are in `examples/integration-content/tests/houses.rs` and `examples/integration-game/tests/slice.rs`.
+`each_house_costs_what_the_design_allows` cooks the four houses and holds each to 313 near pieces, 115 far, 8 joints, 60,000 triangles and 1.23 MB, a tenth over the worst house; it is `#[ignore]`d and wants a release build.
+`every_ceiling_proxy_stays_inside_its_house`, `no_near_pane_is_interior_mapped` and `the_ivy_conforms_to_its_houses` mesh the houses and are not ignored.
+`room_lights_keep_to_their_budget`, `the_exposure_shifts_indoors_and_back` and two more hold the lights, and the WebGL2 profile test asks that no room light casts a shadow there.
+`the_walker_enters_every_room_of_every_house` in `slice_walk.rs` walks the cooked houses, grounded on every step, through every room, with the library's doorstep; the shut front doors stop the walker.
+It is `#[ignore]`d with the other walks and runs in `just slice-check`.
+`tools/web-probe/tests/slice_jump.rs` still flags `house-brick`, a false positive on a washstand upstairs; it is `#[ignore]`d and `just slice-check` does not run it.
+
+The commands were run for the pass with every test passing except the one noted.
+Nobody has run the GPU cases in a browser, and the pictures were looked at once each: the cooked houses' stills in `--tour`, the cottage's in the preview.
+
 ## Sculpted solids and ivy
 
 A sculpt is tested in the domain, in the kernel and in the showcase, and ivy in its crate and over the showcase's buildings.

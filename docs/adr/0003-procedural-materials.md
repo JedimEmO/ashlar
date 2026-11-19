@@ -219,3 +219,11 @@ fits the pipeline above.
 
 Sorted alpha blending stays out, for the reason ADR 0007 gives: it is a
 renderer's problem, and a cut-out keeps depth writes, shadows and the prepass.
+
+## Amended 2026-11-19: a window may blend
+
+Sorted alpha blending is still not an `alpha` mode.
+`MaterialDefinition::glazing` is a separate profile for the surface of a building where blending is cheap enough, a window pane,
+and it is drawn premultiplied and casts no shadow.
+It is refused together with `Alpha::Mask`, and a graph still bakes to opaque maps; the pane's opacity comes from the profile, not from `PbrOutput::opacity`.
+See [ADR 0013](0013-glazing-and-houses-you-can-enter.md).

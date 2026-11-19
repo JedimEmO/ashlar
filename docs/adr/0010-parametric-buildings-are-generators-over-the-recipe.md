@@ -161,3 +161,24 @@ The solver may refuse up to a twentieth of the lots it is given, and the sweeps 
 - `ashlar::layout`, `facade`, `footprint`, `roof` and `skeleton` are new public modules with new validation paths: `footprint.*`, `facade.*`, `lot.*` and `parts[{id}]...`.
 - The showcase's `parametric-street` scene is the worked example:
   eight generated buildings on six kinds of lot, and a hand-written courtyard block under a roof with a hole.
+
+## Amendment, 2026-11-19: houses, dress and furnishing
+
+[ADR 0013](0013-glazing-and-houses-you-can-enter.md) takes up what this record left out.
+
+- Furnishing is in: `ashlar::furnish` is the vocabulary, and `layout::{rooms_of, furnish_rooms, with_furniture}` place a catalogue's items in a generated building's rooms.
+- `LotSpec` has `openings` (`OpeningSizes`) and `dress` (`HouseDress`), and `RoomRequest` has a `kind`.
+  A dressed lot hangs leaves on the street door and on the doors between rooms, dresses its windows, picks finishes per room by kind and seed, and adds a doorstep.
+  `dress: None` builds what it built, apart from the solver changes below, which every lot sees.
+- `LayoutReport` has `blind_bays` and `slid_windows`, `RoomOutcome` has `kind`, `ring`, `floor`, `height` and `slots`,
+  and `DoorOutcome` has `width`, `height`, `sill`, `normal` and `leaf`.
+- A window that missed its bay's run now slides up to 0.4 m within it, and a bay that still takes none gets two shut shutters and a sill.
+  Over 192 seeded houses 86.1 per cent of the bays have a window, and none has neither a window nor a blind.
+  The first pass left about a fifth of the bays bare, so "about a fifth" above is the first pass's figure.
+- The solver ranks a core by how few pieces too small for a room it leaves, retries a cut that fails moved as little as gives both sides 1.8 m,
+  and tries last the cuts that leave a side over three times as long as wide.
+  Seeds 0 to 47 had 14.3 per cent of their bays without a window against 22.2 per cent before, and 14.9 per cent of their rooms slender against 15.2.
+- `seeded_house` and `HouseSize` draw village houses with a cottage-scale facade (`cottage_facade`) and `HouseDress::village`.
+- A dressed window may open into the stair core beside a flight, with no stool, where an undressed lot drops it.
+- The trim of a dressed lot joins its storey's merge group.
+  The change is in `layout`, so a hand-written `Floorplan` and its budgets do not move.
