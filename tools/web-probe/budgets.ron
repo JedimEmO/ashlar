@@ -6,7 +6,7 @@
 #![enable(implicit_some)]
 (
     content_seconds: 551.0,
-    wasm: (raw: 39826408, gzip: 13041784),
+    wasm: (raw: 38714635, gzip: 12622663),
     assets_bytes: 231362284,
     gallery_raw: (disk: 51678910, gpu: 177244034),
     gallery_bc: (disk: 29793267, gpu: 42970418),
