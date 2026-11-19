@@ -15,10 +15,13 @@
 //! uniform, which is within WebGPU's floor; `tests/webgpu_limits.rs` writes
 //! it as WGSL.
 //!
-//! The grain is a hash of the pixel's cell and the frame number, with no noise
-//! texture, so a capture on a manual clock that takes the same number of frames
-//! draws the same grain.
-//! The frame number is stamped in the render world, so the component a game
+//! The grain is a hash of the pixel's cell and a frame number, with no noise
+//! texture. With [`AshlarClock`] in the app, which `AshlarPlugin` adds, the
+//! number is the clock's step, so a still that settles and holds the clock
+//! draws the same grain on every run, however many frames it waited. Without
+//! the clock it is Bevy's frame count, and a capture on a manual clock that
+//! takes the same number of frames draws the same grain.
+//! The number is stamped in the render world, so the component a game
 //! wrote is the component it reads back.
 //!
 //! [`AshlarPlugin`](crate::baked::AshlarPlugin) adds [`AshlarFilmPlugin`]. With
@@ -35,6 +38,8 @@ use bevy::{
     },
     shader::{Shader, ShaderRef},
 };
+
+use crate::clock::AshlarClock;
 
 /// The id `film.wgsl` is registered under: a random constant, as the sky's is.
 const FILM_SHADER: Uuid = Uuid::from_u128(0x5e1d_0c7a_92f3_4b68_a14e_7d3b_c8f2_0619);
@@ -151,11 +156,25 @@ fn film_frame(count: u32) -> f32 {
     (count % FRAME_PERIOD) as f32
 }
 
+/// The number the grain is hashed with: the step of [`AshlarClock`] when the
+/// render world has one, so a held still has the same grain on every run, and
+/// the frame count when it has none.
+fn grain_count(clock: Option<&AshlarClock>, count: Option<&FrameCount>) -> u32 {
+    match clock {
+        Some(clock) => u32::try_from(clock.steps() % u64::from(FRAME_PERIOD)).unwrap_or(0),
+        None => count.map_or(0, |count| count.0),
+    }
+}
+
 /// Stamps each extracted film with the frame it is drawn in, after the
 /// extract and before its uniform is written.
 #[allow(clippy::needless_pass_by_value, reason = "Bevy system parameters")]
-fn stamp_film_frames(count: Option<Res<FrameCount>>, mut films: Query<&mut AshlarFilm>) {
-    let frame = film_frame(count.map_or(0, |count| count.0));
+fn stamp_film_frames(
+    clock: Option<Res<AshlarClock>>,
+    count: Option<Res<FrameCount>>,
+    mut films: Query<&mut AshlarFilm>,
+) {
+    let frame = film_frame(grain_count(clock.as_deref(), count.as_deref()));
     for mut film in &mut films {
         film.frame = frame;
     }
@@ -211,6 +230,27 @@ mod tests {
         assert_eq!(film_frame(1023), 1023.0);
         assert_eq!(film_frame(1024), 0.0);
         assert_eq!(film_frame(u32::MAX), 1023.0);
+    }
+
+    #[test]
+    fn the_grain_follows_the_clock_when_there_is_one() {
+        assert_eq!(grain_count(None, Some(&FrameCount(77))), 77);
+        assert_eq!(grain_count(None, None), 0);
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+                std::time::Duration::from_millis(50),
+            ))
+            .add_plugins(crate::clock::AshlarClockPlugin);
+        app.world_mut().resource_mut::<AshlarClock>().settle(1030);
+        app.update();
+        let clock = *app.world().resource::<AshlarClock>();
+        assert_eq!(clock.steps(), 1030);
+        assert_eq!(
+            grain_count(Some(&clock), Some(&FrameCount(77))),
+            6,
+            "the clock's step wins over the frame count, wrapped at the period"
+        );
     }
 
     #[test]

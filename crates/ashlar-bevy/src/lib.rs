@@ -51,6 +51,15 @@
 //! content step, drawn as one camera-facing quad per instance. That module is
 //! game half and needs no feature at all.
 //!
+//! The air is game half too, and the plugin adds all of it. [`haze`] puts
+//! Bevy's volumetric fog round a camera that carries
+//! [`AshlarHaze`](prelude::AshlarHaze), so a shadowed light shows its beams.
+//! [`particles`] simulates fire, smoke and dust motes in a compute pass and
+//! draws them lit in the transparent phase; a game spawns an
+//! [`AshlarEmitter`](prelude::AshlarEmitter) wherever it wants one. Both, and
+//! the film's grain, move by [`AshlarClock`](prelude::AshlarClock), which a
+//! still can settle and hold so it draws the same on every run.
+//!
 //! The *graph* half is a tool half, behind four features that are all off by
 //! default. `runtime-bake` bakes a [`ashlar::Surface::Graph`] into `Image`
 //! assets when the material is created (the `runtime_bake` module); `gpu-bake`
@@ -176,12 +185,15 @@ pub mod baked;
 pub mod browser;
 #[cfg(feature = "strands")]
 pub mod cards;
+pub mod clock;
 pub mod environment;
 pub mod film;
 pub mod fracture;
+pub mod haze;
 pub mod impostor;
 pub mod joints;
 pub mod levels;
+pub mod particles;
 pub mod portals;
 pub mod world;
 
@@ -199,6 +211,7 @@ pub mod prelude {
         BakedBuildingAsset, Bands, MapCopy, MaterialLibraryAsset, level_range,
     };
     pub use crate::browser::{BROWSER_LIMITS, FLOOR_FEATURES, HANDHELD_FEATURES, HANDHELD_LIMITS};
+    pub use crate::clock::{AshlarClock, AshlarClockPlugin};
     pub use crate::environment::{
         AshlarAtmosphere, AshlarSkyDome, AshlarSkyMaterial, AtmosphereCamera, AtmosphereFillLight,
         AtmosphereKeyLight, AtmospherePlugin, DAY_ENVIRONMENT_INTENSITY,
@@ -208,6 +221,7 @@ pub mod prelude {
     };
     pub use crate::film::{AshlarFilm, AshlarFilmPlugin};
     pub use crate::fracture::{AshlarBreak, AshlarBreakables, AshlarBroken, AshlarShard};
+    pub use crate::haze::{AshlarHaze, AshlarHazePlugin, AshlarHazeVolume};
     pub use crate::impostor::{
         ImpostorMaterial, ImpostorPlugin, impostor_material, impostor_quad, load_impostor_images,
     };
@@ -216,6 +230,11 @@ pub mod prelude {
         AshlarJointPhysicsKind, AshlarJoints, AshlarNode, AshlarShutPortals,
     };
     pub use crate::levels::AshlarLevelHold;
+    pub use crate::particles::{
+        AshlarEffect, AshlarEmitter, AshlarEmitterSlots, AshlarParticleBudget, AshlarParticleWind,
+        AshlarParticlesPlugin, MAX_EMITTER_CAPACITY, ParticleBlend, ParticleLight, ParticleSprite,
+        SpawnShape,
+    };
     pub use crate::portals::{NoPortalCulling, PortalCullingPlugin};
     pub use crate::world::{
         AshlarChunkReady, AshlarChunkTerrain, AshlarFarChunk, AshlarLoadedChunks, AshlarWorld,

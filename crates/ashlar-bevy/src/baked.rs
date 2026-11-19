@@ -680,6 +680,11 @@ impl Plugin for AshlarPlugin {
         app.add_plugins(crate::environment::AtmospherePlugin);
         // Nothing runs until a camera carries an `AshlarFilm`.
         app.add_plugins(crate::film::AshlarFilmPlugin);
+        // The clock the particles, the grain and a game's flicker step by;
+        // haze on a camera that asks for it; particles from any emitter.
+        app.add_plugins(crate::clock::AshlarClockPlugin);
+        app.add_plugins(crate::haze::AshlarHazePlugin);
+        app.add_plugins(crate::particles::AshlarParticlesPlugin);
         app.add_plugins(crate::portals::PortalCullingPlugin);
         app.add_plugins(crate::world::WorldStreamingPlugin);
     }

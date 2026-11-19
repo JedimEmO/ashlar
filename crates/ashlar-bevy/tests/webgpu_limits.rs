@@ -39,6 +39,17 @@
 //! the workspace root. `just webgpu` runs the file with and
 //! without the strand wind shaders.
 //!
+//! The air is held there too. The slice's camera carries `AshlarHaze`, so
+//! Bevy's volumetric fog pipeline is made on the browser floor, and its stages
+//! are written beside ashlar's own: it is Bevy's shader, but it reaches the
+//! browser with the slice and nobody had compiled it in one. The sun and a
+//! shadowed spot carry `VolumetricLight`. An emitter of each particle blend,
+//! lit and unlit, stands in front of the cameras of both tiers, so the
+//! particle compute pipeline and every draw variant are validated on each
+//! device, the handheld tier with its own particle budget and no haze. Each
+//! tier's [`Frame`] then asks that the haze and the particle pipelines did
+//! compile, and that the handheld tier made no haze pipeline at all.
+//!
 //! [`the_page_check_demands_the_floor`] holds the page check to the same
 //! numbers and features, so the page refuses exactly the adapters these tests
 //! would, and [`the_frame_needs_every_floor_feature`] holds that each feature
@@ -57,7 +68,12 @@ use ashlar_bevy::{
         BROWSER_LIMITS, FLOOR_FEATURES, HANDHELD_FEATURES, HANDHELD_LIMITS, browser_features,
     },
     environment::{AshlarAtmosphere, AshlarSkyMaterial},
+    haze::AshlarHaze,
     impostor::{ImpostorExtension, ImpostorMaterial},
+    particles::{
+        AshlarEffect, AshlarEmitter, AshlarParticleBudget, ParticleBlend, ParticleLight,
+        render::{DRAW_LABEL, SIMULATE_LABEL},
+    },
 };
 use bevy::{
     anti_alias::fxaa::Fxaa,
@@ -473,6 +489,11 @@ fn browser_app(
     ashlar: impl Plugin,
 ) -> App {
     let mut app = App::new();
+    // The phone frame's particle pool, as the web demo inserts it beside the
+    // phone's surface quality.
+    if quality == SurfaceQuality::HANDHELD {
+        app.insert_resource(AshlarParticleBudget::HANDHELD);
+    }
     app.init_resource::<Refused>()
         .insert_resource(quality)
         .insert_resource(RenderErrorHandler(|error, main_world, _| {
@@ -745,6 +766,7 @@ fn camera<'w>(world: &'w mut World, name: &'static str, order: isize) -> EntityW
 /// multisampled, tonemapping in the mesh shader, distance fog, and the two
 /// tonemappers that read a lookup table, one with the film pass. The sun
 /// casts three cascades and the room lights cast shadows, as in the slice.
+#[expect(clippy::too_many_lines, reason = "one table of cameras and lights")]
 fn browser_cameras(world: &mut World) {
     let atmosphere = AshlarAtmosphere::default();
     let generated = {
@@ -773,6 +795,7 @@ fn browser_cameras(world: &mut World) {
         ashlar_bevy::environment::atmosphere_distance_fog(&atmosphere, None),
         Bloom::NATURAL,
         ashlar_bevy::film::AshlarFilm::new(0.02, 1.5, 0.2, 0.55),
+        AshlarHaze::new(0.02, 0.9, 0.5, 1.0),
     ));
     // What `examples/web/src/camera.rs` and `lighting.rs` give the full tier
     // by night.
@@ -828,6 +851,7 @@ fn browser_cameras(world: &mut World) {
         Tonemapping::AgX,
         solid,
     ));
+    // The sun and a shadowed lamp scatter in the slice's haze.
     world.spawn((
         DirectionalLight {
             shadow_maps_enabled: true,
@@ -840,6 +864,7 @@ fn browser_cameras(world: &mut World) {
             ..default()
         }
         .build(),
+        bevy::light::VolumetricLight,
         Transform::from_xyz(1.0, 2.0, 3.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
     world.spawn((
@@ -854,8 +879,51 @@ fn browser_cameras(world: &mut World) {
             shadow_maps_enabled: true,
             ..default()
         },
+        bevy::light::VolumetricLight,
         Transform::from_xyz(1.0, 1.0, 1.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
+    emitters(world);
+}
+
+/// One particle emitter of each blend, lit and unlit, in front of the
+/// cameras, so every draw variant is specialised on every camera that draws
+/// particles.
+fn emitters(world: &mut World) {
+    for (seed, blend, light) in [
+        (1, ParticleBlend::Add, ParticleLight::UNLIT),
+        (2, ParticleBlend::Alpha, ParticleLight::UNLIT),
+        (
+            3,
+            ParticleBlend::Add,
+            ParticleLight {
+                sun: 1.0,
+                lamps: 1.0,
+                ambient: LinearRgba::NONE,
+            },
+        ),
+        (
+            4,
+            ParticleBlend::Alpha,
+            ParticleLight {
+                sun: 1.0,
+                lamps: 1.0,
+                ambient: LinearRgba::gray(0.1),
+            },
+        ),
+    ] {
+        world.spawn((
+            AshlarEmitter::new(
+                AshlarEffect {
+                    blend,
+                    light,
+                    soft: 0.3,
+                    ..AshlarEffect::DEFAULT
+                },
+                seed,
+            ),
+            Transform::from_xyz(0.0, 0.0, 0.5),
+        ));
+    }
 }
 
 /// The web demo's handheld tier by night, as `examples/web/src/camera.rs` and
@@ -903,6 +971,8 @@ fn handheld_cameras(world: &mut World) {
         },
         Transform::from_xyz(0.0, 1.0, 1.0),
     ));
+    // Particles, and no haze: the phone has no sun shadow map for it.
+    emitters(world);
 }
 
 /// Every surface a browser build can draw, on every vertex layout it can be
@@ -1058,7 +1128,9 @@ struct Written {
 }
 
 /// The defs whose presence says which camera or pass a stage was drawn for.
-const MARKERS: [&str; 16] = [
+const MARKERS: [&str; 18] = [
+    "PARTICLE_LIT",
+    "PARTICLE_ALPHA",
     "ASHLAR_TERRAIN_SPLAT",
     "ASHLAR_SPLAT_WEIGHTS",
     "ASHLAR_COMPACT_VERTEX",
@@ -1120,20 +1192,50 @@ fn write_ashlar_stages(app: &App, dump: Option<&std::path::Path>, written: &mut 
         .flags;
     let mut stages = std::collections::BTreeMap::new();
     let cache = render.resource::<PipelineCache>();
+    // Ours, and Bevy's haze shader, which the browser receives with the
+    // slice's camera and which nobody had compiled in one before.
+    let ours = |path: &str| {
+        path.starts_with("ashlar/") || path.ends_with("volumetric_fog/volumetric_fog.wgsl")
+    };
     for pipeline in cache.pipelines() {
-        let PipelineDescriptor::RenderPipelineDescriptor(descriptor) = &pipeline.descriptor else {
-            continue;
+        let descriptor = match &pipeline.descriptor {
+            PipelineDescriptor::RenderPipelineDescriptor(descriptor) => descriptor,
+            PipelineDescriptor::ComputePipelineDescriptor(descriptor) => {
+                let path = path_of(descriptor.shader.id());
+                if !ours(&path) {
+                    continue;
+                }
+                if let CachedPipelineState::Err(error) = &pipeline.state {
+                    written
+                        .refused
+                        .push(format!("{path}: the pipeline failed: {error}"));
+                }
+                let own = shader_of(descriptor.shader.id())
+                    .map(|shader| shader.shader_defs.clone())
+                    .unwrap_or_default();
+                let key = Composed {
+                    path,
+                    stage: "compute",
+                    entry: descriptor.entry_point.as_ref().map(ToString::to_string),
+                    defs: descriptor
+                        .shader_defs
+                        .iter()
+                        .chain(&own)
+                        .map(|def| format!("{def:?}"))
+                        .collect(),
+                };
+                stages
+                    .entry(key)
+                    .or_insert((descriptor.shader.id(), descriptor.shader_defs.clone()));
+                continue;
+            }
         };
         let vertex = path_of(descriptor.vertex.shader.id());
         let fragment = descriptor
             .fragment
             .as_ref()
             .map(|fragment| path_of(fragment.shader.id()));
-        let ours = vertex.starts_with("ashlar/")
-            || fragment
-                .as_deref()
-                .is_some_and(|path| path.starts_with("ashlar/"));
-        if !ours {
+        if !ours(&vertex) && !fragment.as_deref().is_some_and(ours) {
             continue;
         }
         if let CachedPipelineState::Err(error) = &pipeline.state {
@@ -1266,10 +1368,21 @@ struct Frame {
     /// browser floor it must; on WebGPU's guaranteed limits it cannot, which
     /// is why the handheld tier's light is filtered on the CPU.
     filtered: bool,
+    /// The cameras that must draw Bevy's haze: each carries the pass in its
+    /// view, and a render pipeline labelled `"volumetric lighting pipeline"`
+    /// compiled. Empty means no such pipeline may exist on this device.
+    hazed: &'static [&'static str],
+    /// Whether the particle simulation's compute pipeline, and a particle
+    /// draw pipeline, compiled.
+    particles: bool,
 }
 
 impl Frame {
     /// What `app`'s frame lacks of this, one line each.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one check per thing a tier must draw"
+    )]
     fn missing(&self, app: &mut App) -> Vec<String> {
         use bevy::{
             pbr::{RenderViewLightProbes, SsaoPipelineId, generate::GeneratorPipelines},
@@ -1341,6 +1454,46 @@ impl Frame {
             ),
             (None, false) => {}
         }
+        let compiled = |label: &str| {
+            cache.pipelines().any(|pipeline| {
+                let named = match &pipeline.descriptor {
+                    PipelineDescriptor::RenderPipelineDescriptor(render) => render.label.as_deref(),
+                    PipelineDescriptor::ComputePipelineDescriptor(compute) => {
+                        compute.label.as_deref()
+                    }
+                };
+                named == Some(label) && matches!(pipeline.state, CachedPipelineState::Ok(_))
+            })
+        };
+        let hazy = cache.pipelines().any(|pipeline| {
+            matches!(
+                &pipeline.descriptor,
+                PipelineDescriptor::RenderPipelineDescriptor(render)
+                    if render.label.as_deref() == Some("volumetric lighting pipeline")
+            )
+        });
+        for name in self.hazed {
+            if !render
+                .entity(view_of(name))
+                .contains::<bevy::light::VolumetricFog>()
+            {
+                missing.push(format!("{name}: no haze in its view"));
+            }
+        }
+        if !self.hazed.is_empty() && !compiled("volumetric lighting pipeline") {
+            missing.push("Bevy's haze pipeline did not compile".to_owned());
+        }
+        if self.hazed.is_empty() && hazy {
+            missing.push("a haze pipeline was made on a tier that has no haze".to_owned());
+        }
+        if self.particles {
+            if !compiled(SIMULATE_LABEL) {
+                missing.push("the particle simulation's pipeline did not compile".to_owned());
+            }
+            if !compiled(DRAW_LABEL) {
+                missing.push("no particle draw pipeline compiled".to_owned());
+            }
+        }
         missing
     }
 }
@@ -1398,6 +1551,8 @@ fn every_ashlar_pipeline_validates_and_writes_wgsl() {
                     "headroom: motion vectors on the slice's camera",
                 ],
                 filtered: true,
+                hazed: &["the slice's camera"],
+                particles: true,
             },
         ),
         (
@@ -1413,6 +1568,8 @@ fn every_ashlar_pipeline_validates_and_writes_wgsl() {
                 ],
                 occluded: &[],
                 filtered: false,
+                hazed: &[],
+                particles: true,
             },
         ),
     ];
@@ -1472,12 +1629,25 @@ fn every_ashlar_pipeline_validates_and_writes_wgsl() {
         "ashlar/impostor.wgsl fragment",
         "ashlar/sky.wgsl fragment",
         "ashlar/film.wgsl fragment",
+        "ashlar/particles/simulate.wgsl compute",
+        "ashlar/particles/draw.wgsl vertex",
+        "ashlar/particles/draw.wgsl fragment DEPTH_PREPASS",
+        "ashlar/particles/draw.wgsl fragment PARTICLE_LIT",
+        "ashlar/particles/draw.wgsl fragment PARTICLE_ALPHA",
+        "ashlar/particles/draw.wgsl fragment MULTISAMPLED",
     ] {
         assert!(
             written.seen.contains(wanted),
             "no pipeline drew {wanted}, so the test checked less than it says"
         );
     }
+    assert!(
+        written
+            .seen
+            .iter()
+            .any(|seen| seen.ends_with("volumetric_fog/volumetric_fog.wgsl fragment")),
+        "no pipeline drew Bevy's haze, so the test checked less than it says"
+    );
     assert!(
         written.refused.is_empty(),
         "{} of {} stages do not validate or write as WGSL:\n{}",

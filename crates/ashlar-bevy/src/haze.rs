@@ -1,0 +1,545 @@
+//! Haze a camera sees light through: sunbeams through a window, a lamp's cone
+//! in a dusty room.
+//!
+//! Bevy 0.19 already draws this. Its volumetric fog marches each pixel's ray
+//! through a box of fog and samples a light's shadow map at every step, so a
+//! beam is bright where the light reaches and dark where something stands in
+//! its way. [`AshlarHaze`] on a camera is that pass kept to one box of `reach`
+//! round the camera, with the numbers a game thinks in: extinction a metre,
+//! the share of it that scatters, and a gain on the light.
+//!
+//! Light scatters in the haze only from lights that cast shadows and carry
+//! Bevy's `VolumetricLight`. That is Bevy's rule, and it is what keeps a lamp
+//! in a shut room from glowing through its wall: an unshadowed lamp never
+//! scatters at all. [`AshlarHazePlugin`] puts `VolumetricLight` on every
+//! [`AtmosphereKeyLight`] while any camera has haze on; a game marks its own
+//! shadowed lamps itself.
+//!
+//! Three of Bevy's defaults are changed, and they are why this wraps the pass
+//! rather than handing a game the components:
+//!
+//! - The ambient term is off. Bevy adds an unshadowed ambient glow along the
+//!   whole ray, the same indoors as out, which would light a shut room with
+//!   the sky.
+//! - Bevy multiplies the scattered light by the haze's extinction across the
+//!   whole box (`volumetric_fog.wgsl:311`), which takes 84 % of a beam in a
+//!   48 m box of indoor haze. [`AshlarHaze::to_bevy`] divides it back out
+//!   through the volume's `light_intensity`, so `light` 1 is the physical
+//!   amount.
+//! - The jitter is 0. Bevy jitters the ray's start with the frame number,
+//!   which a temporal filter would resolve and which, without one, flickers.
+//!   Until a camera has temporal antialiasing, a long ray in few steps may
+//!   band instead.
+//!
+//! What it does with the rest of the frame: the pass is drawn after the
+//! transparent phase and before bloom and tonemapping. So haze is laid over
+//! glazing and over particles, unattenuated by either, and a bright beam
+//! blooms. Distance fog is applied inside the surface shaders before it; the
+//! two add, which is why the box is kept small and distance fog carries the
+//! far mist.
+//!
+//! One camera at a time. Bevy's pass ignores which camera a fog volume was
+//! made for, so two hazed cameras each draw both boxes. A camera needs `Hdr`;
+//! a camera whose haze is off or removed loses the pass and its box, so it
+//! costs nothing.
+//!
+//! [`AshlarPlugin`](crate::baked::AshlarPlugin) adds [`AshlarHazePlugin`].
+
+use bevy::{
+    light::{FogVolume, VolumetricFog, VolumetricLight},
+    prelude::*,
+    transform::TransformSystems,
+};
+
+use crate::environment::AtmosphereKeyLight;
+
+/// Haze a camera sees light through: Bevy's volumetric fog, kept to one box
+/// of `reach` round the camera. Light scatters in it only from lights that
+/// cast shadows and carry `VolumetricLight`, so it shows the sun's beams
+/// through windows and trees and a shadowed lamp's cone, and carries no
+/// light through a wall. Draws on an `Hdr` camera; see the module docs for
+/// what it does with distance fog, glazing and bloom.
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+pub struct AshlarHaze {
+    /// Extinction per metre: the share of what is behind that a metre of haze takes away. 0 turns the pass off.
+    pub density: f32,
+    /// The share of `density` that scatters rather than absorbs, 0..=1.
+    pub scattering: f32,
+    /// Henyey-Greenstein asymmetry, -1..1: toward 1, beams brighter looking into the light.
+    pub asymmetry: f32,
+    /// A gain on the light scattered toward the camera; 1 is the physical amount.
+    /// Bevy's whole-volume attenuation (`volumetric_fog.wgsl:311`) is divided back out.
+    pub light: f32,
+    /// Linear tint of the scattered light.
+    pub tint: LinearRgba,
+    /// Ray-march steps per pixel.
+    pub steps: u32,
+    /// Half the edge of the box of haze round the camera, metres.
+    pub reach: f32,
+}
+
+impl AshlarHaze {
+    /// No haze: the pass and its box are removed.
+    pub const OFF: Self = Self::new(0.0, 0.0, 0.0, 0.0);
+
+    /// Haze with `steps` 32, `reach` 24 m and a white tint.
+    #[must_use]
+    pub const fn new(density: f32, scattering: f32, asymmetry: f32, light: f32) -> Self {
+        Self {
+            density,
+            scattering,
+            asymmetry,
+            light,
+            tint: LinearRgba::WHITE,
+            steps: 32,
+            reach: 24.0,
+        }
+    }
+
+    /// The same haze marched in `steps` steps.
+    #[must_use]
+    pub const fn with_steps(self, steps: u32) -> Self {
+        Self { steps, ..self }
+    }
+
+    /// The same haze in a box reaching `reach` metres from the camera.
+    #[must_use]
+    pub const fn with_reach(self, reach: f32) -> Self {
+        Self { reach, ..self }
+    }
+
+    /// The same haze with its scattered light tinted `tint`.
+    #[must_use]
+    pub const fn with_tint(self, tint: LinearRgba) -> Self {
+        Self { tint, ..self }
+    }
+
+    /// Whether this haze draws nothing: no density, no steps or no reach.
+    #[must_use]
+    pub fn is_off(&self) -> bool {
+        !(self.density > 0.0 && self.steps > 0 && self.reach > 0.0)
+    }
+
+    /// What Bevy is given for this haze: the camera's `VolumetricFog`
+    /// (`ambient_intensity` 0, `jitter` 0, `step_count`) and the box's
+    /// `FogVolume` (`density_factor` 1, `scattering = density × scattering`,
+    /// `absorption = density × (1 - scattering)`, `light_intensity = light ×
+    /// exp(density × reach × √3)`). Public so a test can hold the mapping.
+    #[must_use]
+    pub fn to_bevy(&self) -> (VolumetricFog, FogVolume) {
+        let density = self.density.max(0.0);
+        let share = self.scattering.clamp(0.0, 1.0);
+        let reach = self.reach.max(0.0);
+        // Bevy's box is the camera's `2 × reach` cube, so its bounding
+        // radius is the half-diagonal, `reach × √3`.
+        let undo = (density * reach * 3.0_f32.sqrt()).min(80.0).exp();
+        (
+            VolumetricFog {
+                ambient_color: Color::WHITE,
+                ambient_intensity: 0.0,
+                jitter: 0.0,
+                step_count: self.steps,
+            },
+            FogVolume {
+                fog_color: Color::WHITE,
+                density_factor: 1.0,
+                density_texture: None,
+                density_texture_offset: Vec3::ZERO,
+                absorption: density * (1.0 - share),
+                scattering: density * share,
+                scattering_asymmetry: self.asymmetry.clamp(-0.99, 0.99),
+                light_tint: Color::LinearRgba(self.tint),
+                light_intensity: self.light.max(0.0) * undo,
+            },
+        )
+    }
+}
+
+/// The fog volume kept for one camera's haze: a child of nothing, moved to
+/// the camera each frame in `PostUpdate` after transform propagation.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AshlarHazeVolume {
+    /// The camera whose haze this is.
+    pub camera: Entity,
+}
+
+/// On a camera whose `VolumetricFog` the plugin put there. `retiring` is set
+/// the frame its haze went off: the fog stays one more extract, with no box,
+/// so the render world clears the pass before the component goes.
+#[derive(Component, Clone, Copy, Debug, Default)]
+struct HazeFog {
+    retiring: bool,
+}
+
+/// Keeps each `AshlarHaze` camera's `VolumetricFog` and its one
+/// `AshlarHazeVolume`, removes both while the haze is off (so the pass and
+/// its per-frame bind group cost nothing), and puts `VolumetricLight` on every
+/// `AtmosphereKeyLight` while any camera has haze on. Added by `AshlarPlugin`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AshlarHazePlugin;
+
+/// Marks an app the haze plugin was already added to.
+#[derive(Resource, Default)]
+struct HazeAdded;
+
+impl Plugin for AshlarHazePlugin {
+    fn build(&self, app: &mut App) {
+        if app.world().contains_resource::<HazeAdded>() {
+            return;
+        }
+        app.init_resource::<HazeAdded>().add_systems(
+            PostUpdate,
+            (sync_haze, light_key_for_haze)
+                .chain()
+                .after(TransformSystems::Propagate),
+        );
+    }
+
+    fn is_unique(&self) -> bool {
+        false
+    }
+}
+
+/// Whether two `VolumetricFog`s draw the same.
+fn same_fog(a: &VolumetricFog, b: &VolumetricFog) -> bool {
+    a.ambient_color == b.ambient_color
+        && a.ambient_intensity.to_bits() == b.ambient_intensity.to_bits()
+        && a.jitter.to_bits() == b.jitter.to_bits()
+        && a.step_count == b.step_count
+}
+
+/// Whether two `FogVolume`s draw the same.
+fn same_volume(a: &FogVolume, b: &FogVolume) -> bool {
+    a.fog_color == b.fog_color
+        && a.density_factor.to_bits() == b.density_factor.to_bits()
+        && a.density_texture == b.density_texture
+        && a.absorption.to_bits() == b.absorption.to_bits()
+        && a.scattering.to_bits() == b.scattering.to_bits()
+        && a.scattering_asymmetry.to_bits() == b.scattering_asymmetry.to_bits()
+        && a.light_tint == b.light_tint
+        && a.light_intensity.to_bits() == b.light_intensity.to_bits()
+}
+
+/// The box round a camera at `at` reaching `reach`.
+fn box_at(at: Vec3, reach: f32) -> Transform {
+    Transform::from_translation(at).with_scale(Vec3::splat(2.0 * reach))
+}
+
+type HazeCameras<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static GlobalTransform,
+        Option<&'static AshlarHaze>,
+        Option<&'static mut HazeFog>,
+        Option<&'static VolumetricFog>,
+    ),
+    (
+        Or<(With<AshlarHaze>, With<HazeFog>)>,
+        Without<AshlarHazeVolume>,
+    ),
+>;
+
+type HazeVolumes<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static AshlarHazeVolume,
+        &'static mut Transform,
+        &'static mut GlobalTransform,
+        &'static mut FogVolume,
+    ),
+>;
+
+#[allow(clippy::needless_pass_by_value, reason = "Bevy system parameters")]
+fn sync_haze(mut commands: Commands, mut cameras: HazeCameras, mut volumes: HazeVolumes) {
+    let mut kept: Vec<Entity> = Vec::new();
+    for (volume, owner, mut transform, mut global, mut fog) in &mut volumes {
+        let on = cameras
+            .get(owner.camera)
+            .ok()
+            .and_then(|(_, at, haze, ..)| haze.filter(|haze| !haze.is_off()).map(|h| (at, h)));
+        let Some((at, haze)) = on else {
+            commands.entity(volume).despawn();
+            continue;
+        };
+        if kept.contains(&owner.camera) {
+            // A second box for one camera: only one is kept.
+            commands.entity(volume).despawn();
+            continue;
+        }
+        kept.push(owner.camera);
+        let placed = box_at(at.translation(), haze.reach);
+        if *transform != placed {
+            *transform = placed;
+            *global = GlobalTransform::from(placed);
+        }
+        let (_, wanted) = haze.to_bevy();
+        if !same_volume(&fog, &wanted) {
+            *fog = wanted;
+        }
+    }
+
+    for (camera, at, haze, fog_mark, fog) in &mut cameras {
+        if let Some(haze) = haze.filter(|haze| !haze.is_off()) {
+            let (wanted, volume) = haze.to_bevy();
+            if !fog.is_some_and(|fog| same_fog(fog, &wanted)) {
+                commands.entity(camera).insert(wanted);
+            }
+            match fog_mark {
+                Some(mut mark) => {
+                    if mark.retiring {
+                        mark.retiring = false;
+                    }
+                }
+                None => {
+                    commands.entity(camera).insert(HazeFog::default());
+                }
+            }
+            if !kept.contains(&camera) {
+                let placed = box_at(at.translation(), haze.reach);
+                commands.spawn((
+                    AshlarHazeVolume { camera },
+                    volume,
+                    placed,
+                    GlobalTransform::from(placed),
+                ));
+            }
+        } else if let Some(mut mark) = fog_mark {
+            if mark.retiring {
+                commands.entity(camera).remove::<(VolumetricFog, HazeFog)>();
+            } else {
+                mark.retiring = true;
+            }
+        }
+    }
+}
+
+/// On a key light whose `VolumetricLight` the plugin put there, so it takes
+/// away only its own and leaves one a game added.
+#[derive(Component, Clone, Copy, Debug, Default)]
+struct HazeKey;
+
+#[allow(clippy::needless_pass_by_value, reason = "Bevy system parameters")]
+fn light_key_for_haze(
+    mut commands: Commands,
+    hazes: Query<&AshlarHaze>,
+    keys: Query<(Entity, Has<VolumetricLight>, Has<HazeKey>), With<AtmosphereKeyLight>>,
+) {
+    let any = hazes.iter().any(|haze| !haze.is_off());
+    for (key, has, ours) in &keys {
+        if any && !has {
+            commands.entity(key).insert((VolumetricLight, HazeKey));
+        } else if !any && ours {
+            commands.entity(key).remove::<(VolumetricLight, HazeKey)>();
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::float_cmp,
+    reason = "fields carried as exactly the numbers written"
+)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn off_is_off_and_new_is_on() {
+        assert!(AshlarHaze::OFF.is_off());
+        let haze = AshlarHaze::new(0.02, 0.9, 0.5, 1.0);
+        assert!(!haze.is_off());
+        assert_eq!(
+            (haze.steps, haze.reach, haze.tint),
+            (32, 24.0, LinearRgba::WHITE)
+        );
+        assert!(haze.with_steps(0).is_off());
+        assert!(haze.with_reach(0.0).is_off());
+        let tinted = haze
+            .with_steps(48)
+            .with_reach(16.0)
+            .with_tint(LinearRgba::RED);
+        assert_eq!(
+            (tinted.steps, tinted.reach, tinted.tint),
+            (48, 16.0, LinearRgba::RED)
+        );
+        assert!(
+            AshlarHaze {
+                density: 0.0,
+                ..haze
+            }
+            .is_off()
+        );
+    }
+
+    #[test]
+    fn bevys_attenuation_is_divided_back_out() {
+        for haze in [
+            AshlarHaze::new(0.02, 0.9, 0.5, 1.0),
+            AshlarHaze::new(0.06, 0.5, 0.65, 2.5).with_reach(16.0),
+            AshlarHaze::new(0.004, 1.0, 0.55, 2.0).with_reach(40.0),
+        ] {
+            let (_, volume) = haze.to_bevy();
+            // Bevy's bounding radius for the box `sync_haze` places: the
+            // half-diagonal of a cube of edge `2 × reach`.
+            let half_diagonal = (Vec3::splat(2.0 * haze.reach) * 0.5).length();
+            let bevy =
+                (-volume.density_factor * half_diagonal * (volume.absorption + volume.scattering))
+                    .exp();
+            let light = volume.light_intensity * bevy;
+            assert!(
+                (light - haze.light).abs() < 1e-4 * haze.light,
+                "{haze:?}: {light} reaches the camera, not {}",
+                haze.light
+            );
+            assert!(
+                (volume.absorption + volume.scattering - haze.density).abs() < 1e-7,
+                "the extinction is the density"
+            );
+            assert!((volume.scattering - haze.density * haze.scattering).abs() < 1e-7);
+        }
+    }
+
+    #[test]
+    fn the_ambient_term_and_the_jitter_are_off() {
+        let (fog, volume) = AshlarHaze::new(0.05, 0.9, 0.5, 1.0)
+            .with_steps(48)
+            .to_bevy();
+        assert_eq!(fog.ambient_intensity, 0.0);
+        assert_eq!(fog.jitter, 0.0);
+        assert_eq!(fog.step_count, 48);
+        assert_eq!(volume.density_factor, 1.0);
+        assert!(volume.density_texture.is_none());
+    }
+
+    fn app() -> App {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, TransformPlugin))
+            .add_plugins(AshlarHazePlugin)
+            .add_plugins(AshlarHazePlugin);
+        app
+    }
+
+    fn volumes(app: &mut App) -> Vec<(AshlarHazeVolume, GlobalTransform)> {
+        let world = app.world_mut();
+        world
+            .query::<(&AshlarHazeVolume, &GlobalTransform)>()
+            .iter(world)
+            .map(|(volume, at)| (*volume, *at))
+            .collect()
+    }
+
+    #[test]
+    fn the_volume_follows_the_camera_and_goes_with_the_haze() {
+        let mut app = app();
+        let haze = AshlarHaze::new(0.02, 0.9, 0.5, 1.0).with_reach(10.0);
+        let camera = app
+            .world_mut()
+            .spawn((haze, Transform::from_xyz(1.0, 2.0, 3.0)))
+            .id();
+        app.update();
+        let boxes = volumes(&mut app);
+        assert_eq!(boxes.len(), 1, "one box for one camera");
+        assert_eq!(boxes[0].0.camera, camera);
+        assert_eq!(boxes[0].1.translation(), Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(boxes[0].1.scale(), Vec3::splat(20.0));
+        assert!(app.world().get::<VolumetricFog>(camera).is_some());
+
+        app.world_mut()
+            .entity_mut(camera)
+            .insert(Transform::from_xyz(-4.0, 0.5, 9.0));
+        app.update();
+        let boxes = volumes(&mut app);
+        assert_eq!(boxes.len(), 1);
+        assert_eq!(
+            boxes[0].1.translation(),
+            Vec3::new(-4.0, 0.5, 9.0),
+            "the box is at the camera in the frame it moved"
+        );
+
+        app.world_mut().entity_mut(camera).insert(AshlarHaze::OFF);
+        app.update();
+        assert!(volumes(&mut app).is_empty(), "no box while the haze is off");
+        app.update();
+        assert!(
+            app.world().get::<VolumetricFog>(camera).is_none(),
+            "and no pass, one frame after the box"
+        );
+
+        app.world_mut().entity_mut(camera).insert(haze);
+        app.update();
+        assert_eq!(volumes(&mut app).len(), 1);
+        assert!(app.world().get::<VolumetricFog>(camera).is_some());
+
+        app.world_mut().entity_mut(camera).despawn();
+        app.update();
+        assert!(volumes(&mut app).is_empty(), "the box goes with its camera");
+
+        // A camera a game gave its own fog keeps it.
+        let own = app.world_mut().spawn(VolumetricFog::default()).id();
+        app.update();
+        app.update();
+        assert!(app.world().get::<VolumetricFog>(own).is_some());
+    }
+
+    #[test]
+    fn the_key_light_scatters_only_while_a_camera_has_haze() {
+        let mut app = app();
+        let key = app
+            .world_mut()
+            .spawn((DirectionalLight::default(), AtmosphereKeyLight::default()))
+            .id();
+        let other = app.world_mut().spawn(DirectionalLight::default()).id();
+        app.update();
+        assert!(app.world().get::<VolumetricLight>(key).is_none());
+        let camera = app
+            .world_mut()
+            .spawn((AshlarHaze::new(0.02, 0.9, 0.5, 1.0), Transform::default()))
+            .id();
+        app.update();
+        assert!(app.world().get::<VolumetricLight>(key).is_some());
+        assert!(
+            app.world().get::<VolumetricLight>(other).is_none(),
+            "only the key light is marked"
+        );
+        app.world_mut().entity_mut(camera).insert(AshlarHaze::OFF);
+        app.update();
+        assert!(app.world().get::<VolumetricLight>(key).is_none());
+        app.world_mut()
+            .entity_mut(camera)
+            .insert(AshlarHaze::new(0.01, 0.9, 0.5, 1.0));
+        app.update();
+        assert!(app.world().get::<VolumetricLight>(key).is_some());
+        app.world_mut().entity_mut(camera).remove::<AshlarHaze>();
+        app.update();
+        assert!(app.world().get::<VolumetricLight>(key).is_none());
+
+        // A key light the game gave `VolumetricLight` itself keeps it.
+        let own = app
+            .world_mut()
+            .spawn((
+                DirectionalLight::default(),
+                AtmosphereKeyLight::default(),
+                VolumetricLight,
+            ))
+            .id();
+        app.update();
+        assert!(
+            app.world().get::<VolumetricLight>(own).is_some(),
+            "a game's own VolumetricLight stays while no camera has haze"
+        );
+        app.world_mut()
+            .entity_mut(camera)
+            .insert(AshlarHaze::new(0.01, 0.9, 0.5, 1.0));
+        app.update();
+        app.world_mut().entity_mut(camera).insert(AshlarHaze::OFF);
+        app.update();
+        assert!(
+            app.world().get::<VolumetricLight>(own).is_some(),
+            "and after"
+        );
+        assert!(app.world().get::<VolumetricLight>(key).is_none());
+    }
+}

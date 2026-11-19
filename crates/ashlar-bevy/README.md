@@ -181,6 +181,27 @@ and the sky's light that `AtmospherePlugin` would, for a game that sets
 [ADR 0014](https://github.com/JedimEmO/ashlar/blob/main/docs/adr/0014-a-look-you-can-step-through.md)
 has the design and what it costs.
 
+## Haze, particles and the clock
+
+`AshlarHaze` on an `Hdr` camera draws Bevy's volumetric fog in one box round
+it, so the sun's beams show through windows and under trees and a shadowed
+lamp's cone shows in a room. Only lights that cast shadows scatter, so no lamp
+glows through a wall. The ambient term and the jitter are off, and Bevy's
+whole-box attenuation is divided back out, so `light` 1 is the physical amount.
+
+An `AshlarEmitter` is an entity that makes particles from an `AshlarEffect`,
+plain data a game keeps as its own presets: fire, sparks, smoke, dust. They are
+simulated in one compute pass with nothing read back, and drawn lit by the sun
+and the lamps and faded into what stands behind them, on `Hdr` cameras.
+`AshlarParticleBudget` sizes the pool, `FULL` on a desktop and `HANDHELD` on a
+phone, and `AshlarParticleWind` is the wind they drift in.
+
+`AshlarClock` steps both, and the film's grain, in fixed steps of 1/60 s, and
+`AshlarClock::settle` makes a still draw the same particles on every run.
+`AshlarPlugin` adds all three, and a game with no haze and no emitter pays
+for none of them. [ADR 0016](https://github.com/JedimEmO/ashlar/blob/main/docs/adr/0016-air.md)
+has the design and what it costs.
+
 ## Without the plugin
 
 A game that meshes at runtime, or that wants its own spawn logic,
@@ -254,7 +275,9 @@ and `shader`. `just ci` runs the workspace, where the preview turns all four on.
 Everything here runs headless on `MinimalPlugins`, except the tests that need a
 device, which are `#[ignore]`d. `tests/conformance.rs` compares the GPU bake
 with the CPU bake and runs under `just conformance`. `tests/draw.rs` draws fixed
-studios and asserts on pixels; `just draw` runs it.
+studios and asserts on pixels; `just draw` runs it, and `tests/air.rs`, whose
+GPU cases read the particle pool back against its CPU mirror and draw haze and
+particles in a small room.
 `tests/webgpu_limits.rs` builds every pipeline the plugin makes on wgpu's noop
 device held to the browser floor, `browser::BROWSER_LIMITS`, and writes each of
 ashlar's shader stages as the WGSL a browser receives; `just webgpu` runs it with
