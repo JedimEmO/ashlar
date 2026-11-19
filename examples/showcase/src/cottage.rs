@@ -22,8 +22,8 @@ use std::f64::consts::{FRAC_PI_2, PI};
 use ashlar::glam::{DMat3, DQuat, DVec3};
 use ashlar::{
     Axis, Building, Collision, Cutout, DoorSpec, Element, Floorplan, Geometry, Instance, Joint,
-    MergeGroup, Part, Pose, Profile2D, Railing, RoomSpec, Spine3D, Stair, StoreyPlan, UvMode,
-    UvTransform, ValidationError, WindowSpec, ZoneId,
+    MergeGroup, Part, Pose, Profile2D, Railing, RoomSpec, Spine3D, Stair, StandIn, StoreyPlan,
+    UvMode, UvTransform, ValidationError, WindowSpec, ZoneId,
 };
 
 use crate::furnishings::{
@@ -700,7 +700,8 @@ pub fn building() -> Result<Building, ValidationError> {
         .material("sill", "showcase:trim-stone")
         .material("reveal", "showcase:lime-wash")
         .material("metal", "showcase:dark-metal")
-        .material("glass", "showcase:cottage-glass")
+        .material("glass", "showcase:leaded-glass")
+        .material("glass_far", "showcase:cottage-glass")
         .material("roof", "library:clay-roof-tiles")
         .material("linen", "showcase:linen")
         .material("book_red", "showcase:book-red")
@@ -1860,9 +1861,13 @@ fn build_windows(storey: usize) -> Result<Part, ValidationError> {
         // front, horns running 60 mm past the opening onto the jamb posts.
         joinery.push(sill(face, [u0 - 0.06, u1 + 0.06], v0));
 
+        // The pane's size as a level judges it: the middle of its three
+        // extents, which is the lesser of its width and height.
+        let pane_size = (u1 - u0 - 0.02).min(v1 - v0 - 0.02);
         glazing.push((
             op.id,
             face.block([u0 + 0.01, u1 - 0.01], [v0 + 0.01, v1 - 0.01], GLASS_W, 0.0),
+            pane_size,
         ));
     }
 
@@ -1880,13 +1885,26 @@ fn build_windows(storey: usize) -> Result<Part, ValidationError> {
     if let Some(frames) = Oak::union(frames) {
         part = part.element(oak_element("casement_frames", frames));
     }
-    for (id, glass) in glazing {
-        part = part.element(
-            Element::new(format!("glass_{id}"), glass, "glass")
-                .uv(UvMode::Box)
-                .collision(Collision::Bounds)
-                .standalone(),
-        );
+    // The clear pane is level 0's alone. From level 1 the same pane in slot
+    // `glass_far` stands in for it, interior mapped, because the rooms behind
+    // it are dropped there and clear glass would show an empty shell. The far
+    // pane ends where the clear pane used to, at its own size.
+    for (id, glass, pane_size) in glazing {
+        part = part
+            .element(
+                Element::new(format!("glass_{id}"), glass.clone(), "glass")
+                    .uv(UvMode::Box)
+                    .collision(Collision::Bounds)
+                    .standalone()
+                    .lod_size(0.0),
+            )
+            .element(
+                Element::new(format!("glass_far_{id}"), glass, "glass_far")
+                    .uv(UvMode::Box)
+                    .standalone()
+                    .stand_in(StandIn::from_size(0.0))
+                    .lod_size(pane_size),
+            );
     }
     part.build()
 }

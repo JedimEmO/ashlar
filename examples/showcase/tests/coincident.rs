@@ -13,7 +13,7 @@
 //! clash either: one material on one plane is invisible, merged or not.
 use std::collections::{BTreeMap, BTreeSet};
 
-use ashlar::{Building, GeometryMesher, Part, TriangleMesh};
+use ashlar::{Building, Element, GeometryMesher, Part, TriangleMesh};
 use ashlar_manifold::ManifoldMesher;
 use ashlar_showcase::{Scene, building};
 use glam::DVec3;
@@ -97,7 +97,7 @@ fn part_clashes(scene: &str, part: &Part) -> Vec<String> {
             for (right_index, right_faces) in elements.range((*left_index + 1)..) {
                 let left = &part.elements[*left_index];
                 let right = &part.elements[*right_index];
-                if left.material_slot == right.material_slot {
+                if left.material_slot == right.material_slot || never_together(left, right) {
                     continue;
                 }
                 let area: f64 = left_faces
@@ -124,6 +124,15 @@ fn part_clashes(scene: &str, part: &Part) -> Vec<String> {
         }
     }
     clashes
+}
+
+/// Whether two elements are never drawn at one level: one is level 0's alone
+/// and the other a stand-in, drawn from level 1. A clear window pane and the
+/// interior-mapped pane that takes its place far off are the same box in two
+/// slots, and never fight for depth.
+fn never_together(left: &Element, right: &Element) -> bool {
+    let near_only = |element: &Element| element.lod_size == Some(0.0) && element.stand_in.is_none();
+    (near_only(left) && right.stand_in.is_some()) || (near_only(right) && left.stand_in.is_some())
 }
 
 /// The axis-aligned body triangles of a mesh, each with the plane it lies in

@@ -9,10 +9,13 @@
 //! by hand, a [`Floorplan`] ring of four rooms round a 10 by 8 m court under a hipped
 //! [`FootprintRoof`] with a hole in it, because the solver does not cut holed lots yet.
 
+use crate::household::Household;
 use ashlar::footprint::Footprint;
+use ashlar::furnish::Furnished;
 use ashlar::glam::{DQuat, DVec3};
 use ashlar::layout::{
-    LayoutReport, LotSpec, RoomRequest, StairLink, StoreyProgram, generate, seeded_spec,
+    GeneratedBuilding, HouseSize, LayoutReport, LotSpec, RoomRequest, StairLink, StoreyProgram,
+    furnish_rooms, generate, rooms_of, seeded_house, seeded_spec, with_furniture,
 };
 use ashlar::roof::{FootprintRoof, RoofSpec};
 use ashlar::{
@@ -77,11 +80,7 @@ fn with_storeys(mut spec: LotSpec, storeys: usize) -> LotSpec {
         .unwrap_or_else(|| StoreyProgram {
             rooms: [("bed-1", 1.6), ("bed-2", 1.2), ("bath", 0.6)]
                 .into_iter()
-                .map(|(id, weight)| RoomRequest {
-                    id: id.into(),
-                    weight,
-                    entrance: false,
-                })
+                .map(|(id, weight)| RoomRequest::new(id, weight))
                 .collect(),
         });
     spec.storeys.truncate(1);
@@ -299,6 +298,7 @@ pub fn street() -> Result<Street, ValidationError> {
                 upper: format!("{name}/{}", link.upper),
                 foot: place.transform_point(link.foot),
                 head: place.transform_point(link.head),
+                landing: place.transform_point(link.landing),
             });
         }
         builder = add(builder, generated.building, &name, place, roof);
@@ -326,4 +326,202 @@ pub fn street() -> Result<Street, ValidationError> {
 /// As [`street`].
 pub fn building() -> Result<Building, ValidationError> {
     street().map(|street| street.building)
+}
+
+/// The four village houses, in the order `house-baker`, `house-stone`, `house-cottage` and
+/// `house-brick`: a gabled farmhouse in lime-wash with green paint and shutters, an L-shaped
+/// house in ashlar with an oxblood door, a cottage in ochre render with blue paint and
+/// shutters, and a corner house in brick with a black door.
+pub const VILLAGE: [(&str, HouseSize, u64); 4] = [
+    ("house-baker", HouseSize::Farmhouse, 1),
+    ("house-stone", HouseSize::LHouse, 5),
+    ("house-cottage", HouseSize::Cottage, 2),
+    ("house-brick", HouseSize::Corner, 6),
+];
+
+/// What a village house's slots are bound to: its facade, trim, door and shutter paint,
+/// roof, the cloth of its rugs and curtains, and what every house shares.
+fn village_palette(name: &str) -> Vec<(&'static str, &'static str)> {
+    let (facade, trim, door, roof, cloth, curtain) = match name {
+        "house-baker" => (
+            "showcase:lime-wash",
+            "showcase:paint-white",
+            "showcase:paint-green",
+            "library:clay-roof-tiles",
+            "showcase:rug-madder",
+            "showcase:linen",
+        ),
+        "house-stone" => (
+            "library:ashlar-blocks",
+            "showcase:dark-oak",
+            "showcase:paint-oxblood",
+            "showcase:clay-tiles-dark",
+            "showcase:rug-indigo",
+            "showcase:curtain-madder",
+        ),
+        "house-cottage" => (
+            "showcase:render-ochre",
+            "showcase:paint-white",
+            "showcase:paint-blue",
+            "library:clay-roof-tiles",
+            "showcase:rug-indigo",
+            "showcase:linen",
+        ),
+        _ => (
+            "library:brick",
+            "showcase:paint-white",
+            "showcase:paint-black",
+            "showcase:clay-tiles-dark",
+            "showcase:rug-madder",
+            "showcase:curtain-madder",
+        ),
+    };
+    // Shutters wear the door's paint where the house has open shutters; the closed ones on a
+    // blind bay of a house without them wear its trim, so a black door does not leave a
+    // black hole in the wall.
+    let shutter = if matches!(name, "house-baker" | "house-cottage") {
+        door
+    } else {
+        trim
+    };
+    vec![
+        ("facade", facade),
+        ("reveal", facade),
+        ("trim", trim),
+        ("door", door),
+        ("shutter", shutter),
+        ("roof", roof),
+        ("cloth", cloth),
+        ("curtain", curtain),
+        ("structure", "showcase:interior-plaster"),
+        ("sill", "showcase:trim-stone"),
+        ("dressing", "library:dressed-stone"),
+        ("metal", "showcase:forged-iron"),
+        ("stair", "library:wood-floor"),
+        ("glass", "library:window-glass"),
+        ("glass_far", "showcase:house-glass-far"),
+        ("plaster", "showcase:interior-plaster"),
+        ("floor", "library:wood-floor"),
+        ("ceiling", "showcase:interior-plaster"),
+        ("wall-lime", "showcase:interior-plaster"),
+        ("wall-ochre", "showcase:plaster-ochre"),
+        ("wall-sage", "showcase:plaster-sage"),
+        ("wall-blue", "showcase:plaster-blue"),
+        ("wall-rose", "showcase:plaster-rose"),
+        ("floor-boards", "library:wood-floor"),
+        ("floor-flags", "library:paving-slabs"),
+        ("floor-tiles", "library:ceramic-tile"),
+        ("ceiling-boards", "showcase:dark-oak"),
+        ("trim-oak", "showcase:dark-oak"),
+        ("trim-white", "showcase:paint-white"),
+        ("timber_frame", "showcase:dark-oak"),
+        ("linen", "showcase:linen"),
+        ("ceramic", "library:glazed-ceramic"),
+        ("lamp", "showcase:lamp-glow"),
+        ("embers", "showcase:embers"),
+        ("book_red", "showcase:book-red"),
+        ("book_blue", "showcase:book-blue"),
+        ("stone_plinth", "library:ashlar-blocks"),
+    ]
+}
+
+/// One village house's lot: [`seeded_house`] with its palette bound, its id the house's
+/// name, and shutters on the two houses whose paint is meant for them.
+#[must_use]
+pub fn village_spec(name: &str, size: HouseSize, seed: u64) -> LotSpec {
+    let mut spec = seeded_house(size, seed);
+    spec.id = name.into();
+    for (slot, key) in village_palette(name) {
+        spec.materials.insert(slot.into(), key.into());
+    }
+    if let Some(dress) = &mut spec.dress {
+        dress.window.shutters = matches!(name, "house-baker" | "house-cottage");
+    }
+    spec
+}
+
+/// A village house generated and furnished from the household catalogue.
+///
+/// # Errors
+///
+/// Whatever generation or furnishing refuses.
+pub fn furnished_house(
+    spec: &LotSpec,
+) -> Result<(GeneratedBuilding, Furnished, Building), ValidationError> {
+    let generated = generate(spec)?;
+    let furnished = furnish_rooms(
+        &rooms_of(&generated),
+        &Household,
+        &format!("{}:furniture:", spec.id),
+        spec.seed,
+    )?;
+    let building = with_furniture(generated.building.clone(), &furnished)?;
+    Ok((generated, furnished, building))
+}
+
+/// How far apart the village houses stand along the street.
+const VILLAGE_SPACING: f64 = 16.0;
+
+/// The four village houses in a row along `+X`, doors to the street on `-Z`, each furnished
+/// and wearing its own palette.
+///
+/// # Errors
+///
+/// Whatever generation or furnishing refuses.
+pub fn village_houses() -> Result<Building, ValidationError> {
+    let mut builder = Building::builder("showcase:village-houses").merged();
+    for (k, (name, size, seed)) in VILLAGE.into_iter().enumerate() {
+        let spec = village_spec(name, size, seed);
+        let (_, _, building) = furnished_house(&spec)?;
+        if k == 0 {
+            for (slot, key) in &spec.materials {
+                builder = builder.material(slot, key);
+            }
+        }
+        #[allow(clippy::cast_precision_loss, reason = "four houses")]
+        let place = Pose::at([k as f64 * VILLAGE_SPACING, 0.0, 0.0]);
+        builder = add_with_palette(builder, building, name, place, &spec.materials);
+    }
+    builder.build()
+}
+
+/// [`add`], with every instance bound to the house's own palette.
+fn add_with_palette(
+    builder: BuildingBuilder,
+    building: Building,
+    name: &str,
+    place: Pose,
+    palette: &std::collections::BTreeMap<String, String>,
+) -> BuildingBuilder {
+    let mut recipe = building.into_recipe();
+    let slots: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> = recipe
+        .parts
+        .iter()
+        .map(|part| {
+            let mut slots = std::collections::BTreeSet::new();
+            for element in &part.elements {
+                slots.insert(element.material_slot.clone());
+                slots.extend(element.cut_material_slot.clone());
+                if let Some(faces) = &element.face_slots {
+                    slots.extend(faces.declared_slots().map(str::to_owned));
+                }
+                for cutter in element.geometry.cutters() {
+                    slots.extend(cutter.cut_slot.clone());
+                }
+                if let Some(fracture) = &element.fracture {
+                    slots.insert(fracture.slot.clone());
+                }
+            }
+            (part.id.clone(), slots)
+        })
+        .collect();
+    for instance in &mut recipe.instances {
+        for (slot, key) in palette {
+            if slots[&instance.part].contains(slot) && !instance.materials.contains_key(slot) {
+                *instance = instance.clone().material(slot, key);
+            }
+        }
+    }
+    let building = recipe.build().expect("a built house rebuilds");
+    add(builder, building, name, place, None)
 }

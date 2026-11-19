@@ -377,7 +377,11 @@ fn builder() -> Result<BuildingBuilder, ValidationError> {
         .material("door", "showcase:dark-oak")
         .material("reveal", "library:ashlar-blocks")
         .material("metal", "showcase:dark-metal")
-        .material("glass", "showcase:keep-glass")
+        // Clear glass near, and from level 1, where the rooms behind are
+        // dropped, the interior-mapped pane it wore before.
+        .far_glass_slot("glass_far")
+        .material("glass", "showcase:keep-window-glass")
+        .material("glass_far", "showcase:keep-glass")
         .material("linen", "showcase:linen")
         .material("book_red", "showcase:book-red")
         .material("book_blue", "showcase:book-blue")

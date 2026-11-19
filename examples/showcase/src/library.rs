@@ -7,7 +7,7 @@
 //! content step (`ashlar_content::Content`, run by the `content` example) turns
 //! the same library into files.
 use ashlar::{
-    AnisotropyProfile, Bake, ClearcoatProfile, InteriorMapping, MaterialDefinition,
+    AnisotropyProfile, Bake, ClearcoatProfile, GlazingProfile, InteriorMapping, MaterialDefinition,
     MaterialLibrary, ParamValue, SheenProfile, SmartProfile, StainedGlassProfile,
     SubsurfaceProfile, Surface, TerrainSplat, WaterProfile,
 };
@@ -422,6 +422,7 @@ pub fn materials() -> MaterialLibrary {
     library
         .materials
         .insert("showcase:keep-glass".into(), keep_glass);
+    village_materials(&mut library);
     library.materials.insert(
         "showcase:river-water".into(),
         MaterialDefinition {
@@ -1057,6 +1058,142 @@ pub fn materials() -> MaterialLibrary {
         .insert("showcase:stained-glass".into(), stained_glass);
 
     library
+}
+
+/// A copy of `base` with its graph's parameter `name` set to `value`.
+fn with_param(
+    library: &MaterialLibrary,
+    base: &str,
+    name: &str,
+    value: ParamValue,
+) -> MaterialDefinition {
+    let mut definition = library.materials[base].clone();
+    if let Surface::Graph(bake) = &mut definition.surface {
+        bake.params.insert(name.into(), value);
+    }
+    definition
+}
+
+/// The village houses' materials: glass near and far, renders, paints, roof tiles, interior
+/// plasters, cloth and the lamps.
+///
+/// The paints and cloths each bake their graph once, near white, and take their colour from
+/// the definition's base colour, so five paints share one set of maps and three cloths
+/// another.
+#[allow(
+    clippy::too_many_lines,
+    reason = "the village's materials in one place"
+)]
+fn village_materials(library: &mut MaterialLibrary) {
+    let window = library.materials["library:window-glass"].clone();
+    for (key, tint, opacity, reflectance, glow) in [
+        (
+            "showcase:leaded-glass",
+            [0.84, 0.92, 0.86],
+            0.18,
+            0.045,
+            [1.3, 0.85, 0.45],
+        ),
+        (
+            "showcase:keep-window-glass",
+            [0.86, 0.90, 0.88],
+            0.16,
+            0.04,
+            [1.3, 0.85, 0.40],
+        ),
+    ] {
+        let mut glass = window.clone();
+        glass.glazing = Some(GlazingProfile {
+            tint,
+            opacity,
+            reflectance,
+            glow,
+            glow_from: 40.0,
+        });
+        library.materials.insert(key.into(), glass);
+    }
+    let mut far = library.materials["library:glass"].clone();
+    far.interior_mapping = Some(InteriorMapping {
+        room_size: [3.4, 2.7, 3.6],
+        emission: [4.6, 3.1, 1.6],
+        night_lit_fraction: 1.0,
+        glass_reflectance: 0.08,
+        blinds: 0.0,
+    });
+    library
+        .materials
+        .insert("showcase:house-glass-far".into(), far);
+
+    let mut ochre = library.materials["showcase:lime-wash"].clone();
+    ochre.base_color = [1.0, 0.80, 0.55];
+    library
+        .materials
+        .insert("showcase:render-ochre".into(), ochre);
+
+    let boards = with_param(
+        library,
+        "library:painted-boards",
+        "color",
+        ParamValue::Color([0.86, 0.86, 0.84]),
+    );
+    for (key, colour) in [
+        ("showcase:paint-white", [0.92, 0.90, 0.85]),
+        ("showcase:paint-green", [0.35, 0.50, 0.38]),
+        ("showcase:paint-blue", [0.36, 0.45, 0.62]),
+        ("showcase:paint-oxblood", [0.45, 0.16, 0.13]),
+        ("showcase:paint-black", [0.12, 0.12, 0.12]),
+    ] {
+        let mut paint = boards.clone();
+        paint.base_color = colour;
+        library.materials.insert(key.into(), paint);
+    }
+
+    let mut dark_tiles = library.materials["library:clay-roof-tiles"].clone();
+    dark_tiles.base_color = [0.72, 0.72, 0.72];
+    library
+        .materials
+        .insert("showcase:clay-tiles-dark".into(), dark_tiles);
+
+    for (key, colour) in [
+        ("showcase:plaster-ochre", [1.0, 0.86, 0.62]),
+        ("showcase:plaster-sage", [0.78, 0.86, 0.72]),
+        ("showcase:plaster-blue", [0.74, 0.82, 0.92]),
+        ("showcase:plaster-rose", [0.98, 0.80, 0.76]),
+    ] {
+        let mut plaster = library.materials["showcase:interior-plaster"].clone();
+        plaster.base_color = colour;
+        library.materials.insert(key.into(), plaster);
+    }
+
+    let mut cloth = with_param(
+        library,
+        "library:woven-banner",
+        "color",
+        ParamValue::Color([0.82, 0.80, 0.76]),
+    );
+    cloth.sheen = Some(SheenProfile {
+        color: [0.5, 0.46, 0.42],
+        roughness: 0.5,
+    });
+    for (key, colour) in [
+        ("showcase:rug-madder", [0.62, 0.22, 0.16]),
+        ("showcase:rug-indigo", [0.22, 0.28, 0.48]),
+        ("showcase:curtain-madder", [0.78, 0.38, 0.30]),
+    ] {
+        let mut weave = cloth.clone();
+        weave.base_color = colour;
+        library.materials.insert(key.into(), weave);
+    }
+
+    library.materials.insert(
+        "showcase:lamp-glow".into(),
+        MaterialDefinition {
+            base_color: [0.90, 0.85, 0.70],
+            roughness: 0.4,
+            emissive: [7.0, 4.6, 2.0],
+            ..MaterialDefinition::default()
+        },
+    );
 }
 
 /// Corporate customizations: a repeat that closes across 3.8 m storeys and

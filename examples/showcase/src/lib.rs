@@ -8,6 +8,7 @@ mod example;
 pub mod furnishings;
 pub mod hamlet;
 pub mod hero_gallery;
+pub mod household;
 pub mod interior;
 pub mod ivy;
 pub mod keep;
@@ -89,12 +90,14 @@ pub enum Scene {
     HeroGallery,
     /// Generated buildings on six kinds of lot along a street, and a courtyard block.
     ParametricStreet,
+    /// Four generated village houses, dressed and furnished, in a row.
+    VillageHouses,
 }
 
 impl Scene {
     /// Every scene: the name the preview and the content step use, the scene,
     /// and a heading for the gallery.
-    pub const ALL: [(&'static str, Self, &'static str); 28] = [
+    pub const ALL: [(&'static str, Self, &'static str); 29] = [
         ("basic", Self::Basic, "Primitive fixture"),
         ("facade", Self::Facade, "Facade bay"),
         ("entrance", Self::Entrance, "Service entrance"),
@@ -158,6 +161,11 @@ impl Scene {
             "parametric-street",
             Self::ParametricStreet,
             "Generated buildings on six kinds of lot",
+        ),
+        (
+            "village-houses",
+            Self::VillageHouses,
+            "Four generated village houses, furnished",
         ),
     ];
 
@@ -537,6 +545,7 @@ fn city_scene(scene: Scene) -> Result<Building, ValidationError> {
 }
 
 /// Build the selected content recipe without renderer or filesystem dependencies.
+#[allow(clippy::too_many_lines, reason = "routes every scene in one match")]
 pub fn building(scene: Scene) -> Result<Building, ValidationError> {
     match scene {
         Scene::Corporate => return corporate::building(4),
@@ -552,6 +561,7 @@ pub fn building(scene: Scene) -> Result<Building, ValidationError> {
         Scene::StoneBridge => return hamlet::stone_arch_bridge(),
         Scene::HeroGallery => return hero_gallery::building(),
         Scene::ParametricStreet => return parametric::building(),
+        Scene::VillageHouses => return parametric::village_houses(),
         Scene::Basic => return example::building(),
         Scene::ScifiKit => return scifi::kit_scene(),
         Scene::ScifiOutpost => return scifi::outpost(),
