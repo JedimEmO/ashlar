@@ -6,12 +6,21 @@
 //! cargo run --release -p integration-game
 //! ```
 //!
-//! `W A S D` or the arrows walk and `Shift` runs; a click captures the mouse
-//! and `Esc` lets it go. `E` opens or shuts the door in reach, `R` brings a
-//! storm in or out, `T` pauses the day, `[` and `]` move it an hour and `N`
-//! jumps between noon and night. `P` turns portal culling off and on, `F`
-//! flies the camera free of the walker (`Space` and `C` up and down) and `F3`
-//! hides the HUD.
+//! | Key | Does |
+//! | --- | --- |
+//! | `W` `A` `S` `D`, arrows | Run; hold `Shift` to walk; `Caps Lock` toggles always-walk |
+//! | `Space` | Jump |
+//! | Mouse | Look; a click captures it, `Esc` frees it; `-` and `=` change its speed |
+//! | `E` | Use what the crosshair is on: open, close, search, read, unlock |
+//! | Left click | Strike what the crosshair is on (a crate, the loose wall) |
+//! | `Tab` | What you carry |
+//! | `Z` (hold) | Rest; the day runs on an hour a second |
+//! | `B` | Head bob off and on |
+//! | `R` | Bring a storm in or out |
+//! | `T`, `[` `]`, `N` | Pause the day, move it an hour, jump between noon and night |
+//! | `P` | Portal culling off and on |
+//! | `F` | Fly the camera free of the walker, `Space` and `C` up and down |
+//! | `F3` | The debug line |
 //!
 //! `--webgl2-profile` draws with the browser's choices on a device held to
 //! WebGL2's limits, so a pipeline over them fails here as it would there.
@@ -19,7 +28,13 @@
 //! nine stills headless and exits; `--shot <name> --screenshot <path>` takes
 //! one of them, and `--screenshot <path>` with `--at X,Z`, `--yaw DEG`,
 //! `--pitch DEG`, `--lift M` (the camera above the eye), `--hour H`,
-//! `--storm 0|1` and `--doors open|shut` takes any.
+//! `--storm 0|1` and `--doors open|shut` takes any. `--play-tour <dir>` takes
+//! the play layer's stills, with its HUD drawn, and exits. The slice's own
+//! stills run without the play layer.
+//!
+//! The play layer is one block in `main`, between `// play: begin` and
+//! `// play: end`. Delete it, `src/play/`, `pub mod play;` in `lib.rs`, and
+//! `tests/play.rs` and `tests/hud.rs`, and what is left is the bare slice.
 use ashlar_bevy::prelude::{AshlarPlugin, Bands, SurfaceQuality};
 use bevy::{asset::AssetMetaCheck, prelude::*};
 use integration_game::{ASSETS, Options, Profile, SlicePlugin, capture};
@@ -43,6 +58,7 @@ fn options() -> Options {
             "--handheld" => options.handheld = true,
             "--screenshot" => options.screenshot = arguments.next().map(PathBuf::from),
             "--tour" => options.tour = arguments.next().map(PathBuf::from),
+            "--play-tour" => options.play_tour = arguments.next().map(PathBuf::from),
             "--shot" => {
                 let name = arguments.next().unwrap_or_default();
                 shot = Shot::named(&name);
@@ -217,8 +233,25 @@ fn main() {
         SlicePlugin { profile, headless },
     ));
     let captures = options.captures();
+    // play: begin. The game on top, and its stills under `--play-tour`. The
+    // slice's own stills run without it, so they draw what they always drew.
+    // The crate documentation says what goes with this block when it goes.
+    if !headless || options.play_tour.is_some() {
+        app.add_plugins(integration_game::play::PlayPlugin { hud: true });
+    }
+    let captures = match &options.play_tour {
+        Some(directory) => {
+            app.add_plugins(integration_game::play::stills::plugin);
+            integration_game::play::stills::captures(directory)
+        }
+        None => captures,
+    };
+    // play: end.
     if !captures.is_empty() {
         app.add_plugins(capture::plugin(captures));
+    } else if headless {
+        error!("nothing to capture; is the play block in `main.rs` gone?");
+        return;
     }
     app.run();
 }

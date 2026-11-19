@@ -8,7 +8,8 @@
 //! player can move. [`Loading`] says how far it has got, and the capture waits
 //! on the same test.
 //!
-//! The HUD is one line in the top left, written four times a second:
+//! The debug line is one line in the top left, written four times a second,
+//! and hidden until `F3` shows it:
 //!
 //! ```text
 //! x 41 z 63 | near 9 far 6 | pieces drawn 2,410 | rooms culled 6 | 10:24 | dry | 16.7 ms | E: open front-door
@@ -16,8 +17,8 @@
 //!
 //! "Pieces drawn" counts the pieces some view drew last frame; "rooms culled"
 //! counts the rooms of revealed chunks whose pieces the portal culler hid.
-//! `P` turns portal culling off and on, so the two can be compared; `F3` hides
-//! the line.
+//! `P` turns portal culling off and on, so the two can be compared; `F3`
+//! shows and hides the line.
 use std::{collections::HashSet, fmt::Write};
 
 use ashlar_bevy::{
@@ -284,6 +285,8 @@ fn spawn(mut commands: Commands) {
             left: Val::Px(12.0),
             ..default()
         },
+        // The game's own HUD is the default; `F3` shows this line.
+        Visibility::Hidden,
     ));
 }
 

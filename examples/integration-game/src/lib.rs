@@ -12,12 +12,20 @@
 //! - [`walk`]: the kinematic capsule and what it collides with, plain
 //!   arithmetic with no `App`, so a test can drive it over cooked files.
 //! - [`colliders`]: the walker in the ECS, fed from the colliders the plugin
-//!   spawns.
-//! - [`doors`]: `E` opens and shuts the door in reach.
-//! - [`sky`]: the day and the storm.
-//! - [`hud`]: the loading screen and the HUD.
+//!   spawns, and the keys and the mouse that move it.
+//! - [`view`]: camera feel, the eye gliding up a step, a landing's dip, a
+//!   restrained head bob and a strike's kick.
+//! - [`doors`]: the fallback, `E` on the nearest door when nothing else owns
+//!   `E`.
+//! - [`sky`]: the day, counted, and the storm.
+//! - [`hud`]: the loading screen and the debug line.
 //! - [`capture`]: stills, taken headless.
 //! - [`landmarks`]: the settlement's numbers the game needs.
+//! - [`play`]: the game on top, looking at things and using them, what you
+//!   carry, fatigue and rest, breaking, and its HUD. It is its own plugin,
+//!   [`play::PlayPlugin`], and can be deleted whole: the `play/` directory,
+//!   its `pub mod` line here, the play block in `main.rs`, and the two tests
+//!   that drive it, `tests/play.rs` and `tests/hud.rs`.
 //!
 //! The world is held whole and drawn to 300 m. Every structure and prop file
 //! is loaded from the start (`WorldAssetRetention::Everything`), and the far
@@ -46,7 +54,9 @@ pub mod colliders;
 pub mod doors;
 pub mod hud;
 pub mod landmarks;
+pub mod play;
 pub mod sky;
+pub mod view;
 pub mod walk;
 
 /// What the renderer may ask for: everything on a desktop, WebGL2's subset in
@@ -75,6 +85,10 @@ pub struct Options {
     pub tour: Option<PathBuf>,
     /// The still `screenshot` takes; the spawn by default.
     pub shot: Option<capture::Shot>,
+    /// Capture the play layer's stills, HUD and all, into this directory and
+    /// exit. The play block in `main.rs` takes them; [`Options::captures`]
+    /// does not list them, so this crate names nothing in `play`.
+    pub play_tour: Option<PathBuf>,
 }
 
 impl Options {
@@ -82,10 +96,11 @@ impl Options {
     /// window.
     #[must_use]
     pub fn headless(&self) -> bool {
-        self.screenshot.is_some() || self.tour.is_some()
+        self.screenshot.is_some() || self.tour.is_some() || self.play_tour.is_some()
     }
 
-    /// The stills this run takes, each with its file.
+    /// The slice's own stills this run takes, each with its file. The play
+    /// tour's are not among them; the play block in `main.rs` adds those.
     #[must_use]
     pub fn captures(&self) -> Vec<(capture::Shot, PathBuf)> {
         if let Some(directory) = &self.tour {
@@ -113,9 +128,9 @@ impl Options {
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct SliceCamera;
 
-/// The whole game on top of `DefaultPlugins` and `AshlarPlugin`: the world,
-/// the walker, the sky, the doors and the HUD. `main.rs` adds the host
-/// plugins and this.
+/// The slice on top of `DefaultPlugins` and `AshlarPlugin`: the world, the
+/// walker and its view, the sky, the doors and the debug HUD. `main.rs` adds
+/// the host plugins, this, and the play layer on top.
 pub struct SlicePlugin {
     /// What the renderer may ask for.
     pub profile: Profile,
@@ -129,6 +144,7 @@ impl Plugin for SlicePlugin {
             .add_plugins((
                 sky::plugin,
                 colliders::plugin,
+                view::plugin,
                 doors::plugin,
                 hud::plugin(self.headless),
             ))

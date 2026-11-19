@@ -33,6 +33,8 @@ pub struct DayCycle {
     pub minutes_per_day: f32,
     /// Whether the clock moves.
     pub running: bool,
+    /// The day it is, from 1.
+    pub day: u32,
 }
 
 impl Default for DayCycle {
@@ -41,26 +43,42 @@ impl Default for DayCycle {
             hour: 10.0,
             minutes_per_day: 8.0,
             running: true,
+            day: 1,
         }
     }
 }
 
 impl DayCycle {
-    /// Move the clock on by `seconds` of real time, if it is running.
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "an hour of the day is a few digits"
-    )]
+    /// Move the clock on by `seconds` of real time, if it is running, and
+    /// count a day each time it passes midnight.
     pub fn advance(&mut self, seconds: f32) {
         if self.running && self.minutes_per_day > 0.0 {
             let hours = f64::from(seconds) * 24.0 / (60.0 * f64::from(self.minutes_per_day));
-            self.hour = (f64::from(self.hour) + hours).rem_euclid(24.0) as f32;
+            self.turn(hours);
         }
     }
 
-    /// Move the clock by `hours`, wrapping round midnight.
+    /// Move the clock by `hours`, wrapping round midnight: a day more each
+    /// time it passes midnight going forward, a day less going back, and
+    /// never before day 1.
     pub fn shift(&mut self, hours: f32) {
-        self.hour = (self.hour + hours).rem_euclid(24.0);
+        self.turn(f64::from(hours));
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "an hour of the day is a few digits, and a day count a few more"
+    )]
+    fn turn(&mut self, hours: f64) {
+        let hour = f64::from(self.hour) + hours;
+        let days = (hour / 24.0).floor() as i64;
+        self.hour = hour.rem_euclid(24.0) as f32;
+        // `rem_euclid` can round up to 24 itself for a hair under midnight.
+        if self.hour >= 24.0 {
+            self.hour = 0.0;
+        }
+        let day = (i64::from(self.day) + days).clamp(1, i64::from(u32::MAX));
+        self.day = u32::try_from(day).unwrap_or(1);
     }
 }
 
@@ -341,6 +359,28 @@ mod tests {
         };
         paused.advance(60.0);
         assert!((paused.hour - 10.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn the_clock_counts_days_across_midnight() {
+        let mut day = DayCycle {
+            hour: 23.5,
+            ..DayCycle::default()
+        };
+        assert_eq!(day.day, 1);
+        // An hour of game time is 20 s of real time at eight minutes a day.
+        day.advance(20.0);
+        assert_eq!(day.day, 2);
+        assert!((day.hour - 0.5).abs() < 1e-4, "{}", day.hour);
+        day.shift(-1.0);
+        assert_eq!(day.day, 1);
+        assert!((day.hour - 23.5).abs() < 1e-4, "{}", day.hour);
+        day.shift(-24.0 * 3.0);
+        assert_eq!(day.day, 1, "never before the first day");
+        // Three midnights on.
+        day.shift(49.0);
+        assert_eq!(day.day, 4);
+        assert!((day.hour - 0.5).abs() < 1e-4, "{}", day.hour);
     }
 
     #[test]

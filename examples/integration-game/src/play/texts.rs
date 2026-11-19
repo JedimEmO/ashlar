@@ -1,0 +1,64 @@
+//! The books and notes on the slice's shelves.
+//!
+//! There are three, each a title and a short body. The warden's note is the
+//! one that matters: it says where the keep's key is.
+use super::TextId;
+
+/// A readable text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Text {
+    /// Its id.
+    pub id: TextId,
+    /// Its title, for the reading panel.
+    pub title: &'static str,
+    /// Its body.
+    pub body: &'static str,
+}
+
+/// Every text.
+pub const TEXTS: &[Text] = &[
+    Text {
+        id: "mill-ledger",
+        title: "Mill ledger, thaw",
+        body: "Third week of thaw. Wind on four days, none on the rest; \
+               the sails stood still from the sixth to the ninth.\n\n\
+               Ground for the cottage: two sacks of rye, one of barley.\n\
+               Ground for the keep: five sacks of rye, paid in salt.\n\
+               Owed by the bridge-warden: three sacks, since autumn. \
+               He says the river took his cart. The river takes a lot of carts.\n\n\
+               The upper stone is wearing thin on the east side. \
+               Ask the mason before the summer, not after.",
+    },
+    Text {
+        id: "wardens-note",
+        title: "A note, folded small",
+        body: "Bren,\n\n\
+               I am away to the market until the new moon. \
+               The keep stays locked; I have the gate key on me.\n\n\
+               The spare is in the chest upstairs, under the blanket, \
+               where nobody looks. If the yard needs seeing to, let yourself in, \
+               and lock it again behind you.\n\n\
+               Do not leave the postern on the latch. \
+               You did last time, and the goats were in the hall by morning.\n\n\
+               The warden",
+    },
+    Text {
+        id: "gate-orders",
+        title: "Standing orders",
+        body: "1. The gate is barred at dusk and opened at first light. \
+               Not before, whoever knocks.\n\n\
+               2. The postern is not to be left on the latch. \
+               It is locked, or it is watched.\n\n\
+               3. Crates in the yard are counted every seventh day. \
+               A broken crate is reported, with what was in it.\n\n\
+               4. The wall by the old breach is not to be climbed. \
+               It is loose, and it will not hold a grown man twice.\n\n\
+               5. The spare key does not leave the cottage.",
+    },
+];
+
+/// The text `id`.
+#[must_use]
+pub fn text(id: &str) -> Option<&'static Text> {
+    TEXTS.iter().find(|text| text.id == id)
+}

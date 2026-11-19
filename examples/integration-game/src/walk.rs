@@ -24,6 +24,20 @@
 //!   filled.
 //! - A sphere smaller than [`WalkerSettings::soft_sphere`] (a shrub, a fern)
 //!   does not block at all.
+//! - Speed carries from one step to the next. On the ground it moves toward
+//!   what the player asks for at [`WalkerSettings::ground_accel`] and slows at
+//!   [`WalkerSettings::ground_friction`]; in the air it steers at
+//!   [`WalkerSettings::air_accel`], which is too little to turn round. A
+//!   surface takes only the speed that goes into it.
+//! - A walker jumps [`WalkerSettings::jump_height`], and may step up one
+//!   riser before it lands. A jump pressed a little after leaving an edge
+//!   still leaves it, and one pressed a little before landing is kept for the
+//!   landing.
+//! - The feet stay inside the world's [`limits`](CollisionWorld::limits),
+//!   when it has them.
+//!
+//! [`CollisionWorld::cast_ray`] answers what a ray meets first, for a game
+//! that wants to know what the player looks at.
 //!
 //! There is no `App` in this module. It is plain arithmetic over `bevy::math`
 //! and the `ashlar` data the cooked files hold, so a test or a server can step
@@ -31,7 +45,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use ashlar_bevy::ashlar::{CookedBuilding, prop::PropCollider};
-use bevy::math::{Affine3A, DVec3, Mat3, Quat, Vec3};
+use bevy::math::{Affine3A, DVec3, Mat3, Quat, Vec2, Vec3};
 
 /// The walker's body and how it moves.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -60,6 +74,20 @@ pub struct WalkerSettings {
     pub max_substep: f32,
     /// A sphere collider smaller than this radius does not block, metres.
     pub soft_sphere: f32,
+    /// Metres the feet rise at the top of a standing jump on flat ground.
+    pub jump_height: f32,
+    /// Seconds after leaving the ground that a jump still leaves it.
+    pub coyote_time: f32,
+    /// Seconds a jump pressed in the air is kept for the landing.
+    pub jump_buffer: f32,
+    /// Metres a second squared toward the wish on the ground.
+    pub ground_accel: f32,
+    /// Metres a second squared toward a slower wish on the ground.
+    pub ground_friction: f32,
+    /// Metres a second squared toward the wish in the air.
+    pub air_accel: f32,
+    /// Risers a walker may step up between leaving the ground and landing.
+    pub air_steps: u8,
 }
 
 impl Default for WalkerSettings {
@@ -72,11 +100,26 @@ impl Default for WalkerSettings {
             run_speed: 5.0,
             step_height: 0.40,
             max_slope: 50f32.to_radians(),
-            gravity: 9.81,
+            gravity: 13.0,
             snap: 0.25,
             max_substep: 0.10,
             soft_sphere: 0.75,
+            jump_height: 0.95,
+            coyote_time: 0.12,
+            jump_buffer: 0.10,
+            ground_accel: 30.0,
+            ground_friction: 40.0,
+            air_accel: 3.0,
+            air_steps: 1,
         }
+    }
+}
+
+impl WalkerSettings {
+    /// √(2 · `gravity` · `jump_height`): the upward speed a jump leaves at.
+    #[must_use]
+    pub fn jump_speed(&self) -> f32 {
+        (2.0 * self.gravity * self.jump_height).max(0.0).sqrt()
     }
 }
 
@@ -123,6 +166,29 @@ impl Bounds {
 
     fn meets(self, other: Self) -> bool {
         self.min.cmple(other.max).all() && other.min.cmple(self.max).all()
+    }
+
+    /// Where the ray from `from` along `direction` enters the box, if it does
+    /// within `0..=max`: the slab test.
+    fn entry(self, from: Vec3, direction: Vec3, max: f32) -> Option<f32> {
+        let (mut near, mut far) = (0.0f32, max);
+        for axis in 0..3 {
+            let (origin, along) = (from[axis], direction[axis]);
+            let (low, high) = (self.min[axis], self.max[axis]);
+            if along.abs() < 1e-9 {
+                if origin < low || origin > high {
+                    return None;
+                }
+                continue;
+            }
+            let (a, b) = ((low - origin) / along, (high - origin) / along);
+            near = near.max(a.min(b));
+            far = far.min(a.max(b));
+            if near > far {
+                return None;
+            }
+        }
+        Some(near)
     }
 }
 
@@ -177,6 +243,8 @@ const MOST_CELLS: i64 = 64;
 /// A static shape and where it came from.
 #[derive(Debug)]
 struct Placed {
+    /// Who put it in.
+    owner: Owner,
     /// `(instance, element)` of a building proxy.
     element: Option<(String, String)>,
     shape: Shape,
@@ -231,7 +299,82 @@ pub struct CollisionWorld {
     large: Vec<usize>,
     owners: HashMap<Owner, Vec<usize>>,
     fields: Vec<Field>,
-    moving: Vec<(Shape, Bounds)>,
+    moving: Vec<(Shape, Bounds, Owner)>,
+    limits: Option<[Vec2; 2]>,
+}
+
+/// What a ray met first.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RayHit {
+    /// Metres from the ray's origin.
+    pub distance: f32,
+    /// Where, world metres.
+    pub point: Vec3,
+    /// The surface's outward direction there, from the shape toward the ray.
+    pub normal: Vec3,
+    /// Who put the shape in: a root's bits, a joint entity's bits for a moving
+    /// shape set with `set_moving_owned`, or a field's owner for terrain.
+    pub owner: Owner,
+    /// `(instance, element)` of a building proxy; `None` otherwise.
+    pub element: Option<(String, String)>,
+    /// What kind of thing it met.
+    pub kind: HitKind,
+}
+
+/// What kind of collider a ray met.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HitKind {
+    /// A static shape: a building proxy or a prop collider.
+    Static,
+    /// A moving shape: a joint's proxy this frame.
+    Moving,
+    /// A height field.
+    Terrain,
+}
+
+/// How close a ray's march must come to a shape to have met it, metres.
+const RAY_TOUCH: f32 = 0.001;
+
+/// The most advances a ray makes toward one shape before calling it a miss.
+const RAY_ADVANCES: usize = 48;
+
+/// How close a ray that has run out of advances must be to a shape to have
+/// met it, metres: a face grazed that closely is met for anything a ray here
+/// is for.
+const RAY_GRAZE: f32 = 0.01;
+
+/// The step a ray marches over terrain in before it bisects a crossing,
+/// metres.
+const RAY_TERRAIN_STEP: f32 = 0.05;
+
+/// The ray from `from` along unit `direction` against `shape`, from `start`
+/// to `max` metres along it: the distance and the outward normal where it
+/// meets the shape. Conservative advancement: a point's distance to a convex
+/// shape is the farthest the ray can go before meeting it, so it never steps
+/// through one.
+///
+/// A ray that grazes a face closes on it slowly, by a factor of one less the
+/// sine of its angle to the face each advance. When the advances run out that
+/// close, within [`RAY_GRAZE`], the face is met there.
+fn march(shape: &Shape, from: Vec3, direction: Vec3, start: f32, max: f32) -> Option<(f32, Vec3)> {
+    let mut t = start;
+    let mut last = None;
+    for _ in 0..RAY_ADVANCES {
+        let p = from + direction * t;
+        match shape.distance(p, p) {
+            None => return Some((t, -direction)),
+            Some((gap, normal)) if gap < RAY_TOUCH => return Some((t, normal)),
+            Some((gap, normal)) => {
+                last = Some((t, gap, normal));
+                t += gap;
+            }
+        }
+        if t > max {
+            return None;
+        }
+    }
+    last.filter(|&(_, gap, _)| gap < RAY_GRAZE)
+        .map(|(at, gap, normal)| (at + gap, normal))
 }
 
 #[allow(
@@ -283,6 +426,7 @@ impl CollisionWorld {
             }
         }
         self.shapes[index] = Some(Placed {
+            owner,
             element,
             shape,
             bounds,
@@ -495,12 +639,31 @@ impl CollisionWorld {
     }
 
     /// The moving shapes for this frame, replacing the last frame's.
+    /// `set_moving(shapes)` is [`set_moving_owned`](Self::set_moving_owned)
+    /// with owner 0.
     pub fn set_moving(&mut self, shapes: Vec<Shape>) {
+        self.set_moving_owned(shapes.into_iter().map(|shape| (0, shape)).collect());
+    }
+
+    /// This frame's moving shapes, each with the owner a ray reports,
+    /// replacing the last frame's.
+    pub fn set_moving_owned(&mut self, shapes: Vec<(Owner, Shape)>) {
         self.moving = shapes
             .into_iter()
-            .filter_map(|shape| Some((shape.bounds()?, shape)))
-            .map(|(bounds, shape)| (shape, bounds))
+            .filter_map(|(owner, shape)| Some((shape.bounds()?, shape, owner)))
+            .map(|(bounds, shape, owner)| (shape, bounds, owner))
             .collect();
+    }
+
+    /// The `[x, z]` box the walker's feet stay inside, less its radius.
+    pub fn set_limits(&mut self, limits: Option<[Vec2; 2]>) {
+        self.limits = limits;
+    }
+
+    /// See [`set_limits`](Self::set_limits).
+    #[must_use]
+    pub fn limits(&self) -> Option<[Vec2; 2]> {
+        self.limits
     }
 
     /// Every static shape, in no particular order.
@@ -510,7 +673,117 @@ impl CollisionWorld {
 
     /// This frame's moving shapes.
     pub fn moving(&self) -> impl Iterator<Item = &Shape> {
-        self.moving.iter().map(|(shape, _)| shape)
+        self.moving.iter().map(|(shape, ..)| shape)
+    }
+
+    /// The first shape or terrain the ray from `from` along unit `direction`
+    /// meets within `max` metres.
+    ///
+    /// Static and moving shapes are found by their boxes and met by
+    /// conservative advancement, to within a millimetre short of the surface.
+    /// Terrain is marched in 5 cm steps and the crossing bisected four times,
+    /// to about 3 mm. A ray that starts inside a shape meets it at once.
+    pub fn cast_ray(&self, from: Vec3, direction: Vec3, max: f32) -> Option<RayHit> {
+        let direction = direction.normalize_or_zero();
+        if direction == Vec3::ZERO || max.is_nan() || max <= 0.0 || !from.is_finite() {
+            return None;
+        }
+        let end = from + direction * max;
+        let segment = Bounds {
+            min: from.min(end),
+            max: from.max(end),
+        };
+        let mut best: Option<RayHit> = None;
+        let mut limit = max;
+        let mut meet = |shape: &Shape,
+                        bounds: Bounds,
+                        owner: Owner,
+                        element: Option<&(String, String)>,
+                        kind: HitKind,
+                        limit: &mut f32| {
+            let Some(start) = bounds.entry(from, direction, *limit) else {
+                return;
+            };
+            if let Some((distance, normal)) = march(shape, from, direction, start, *limit)
+                && distance <= *limit
+            {
+                *limit = distance;
+                best = Some(RayHit {
+                    distance,
+                    point: from + direction * distance,
+                    normal,
+                    owner,
+                    element: element.cloned(),
+                    kind,
+                });
+            }
+        };
+        for index in self.indices_near(segment) {
+            if let Some(placed) = self.shapes[index].as_ref() {
+                meet(
+                    &placed.shape,
+                    placed.bounds,
+                    placed.owner,
+                    placed.element.as_ref(),
+                    HitKind::Static,
+                    &mut limit,
+                );
+            }
+        }
+        for (shape, bounds, owner) in &self.moving {
+            meet(shape, *bounds, *owner, None, HitKind::Moving, &mut limit);
+        }
+        if let Some(terrain) = self.march_terrain(from, direction, limit) {
+            best = Some(terrain);
+        }
+        best
+    }
+
+    /// The ray against the height fields up to `max` metres.
+    fn march_terrain(&self, from: Vec3, direction: Vec3, max: f32) -> Option<RayHit> {
+        if self.fields.is_empty() {
+            return None;
+        }
+        let below = |t: f32| {
+            let p = from + direction * t;
+            self.ground_owned(p.x, p.z)
+                .is_some_and(|(height, ..)| p.y < height)
+        };
+        if below(0.0) {
+            return self.terrain_hit(from, direction, 0.0);
+        }
+        let mut t = 0.0;
+        while t < max {
+            let next = (t + RAY_TERRAIN_STEP).min(max);
+            if below(next) {
+                let (mut above, mut under) = (t, next);
+                for _ in 0..4 {
+                    let middle = f32::midpoint(above, under);
+                    if below(middle) {
+                        under = middle;
+                    } else {
+                        above = middle;
+                    }
+                }
+                return self.terrain_hit(from, direction, under);
+            }
+            t = next;
+        }
+        None
+    }
+
+    /// A ray's hit on terrain at `t` along it.
+    fn terrain_hit(&self, from: Vec3, direction: Vec3, t: f32) -> Option<RayHit> {
+        let point = from + direction * t;
+        let (_, normal, owner) = self.ground_owned(point.x, point.z)?;
+        Some(RayHit {
+            distance: t,
+            point,
+            normal,
+            owner,
+            element: None,
+            kind: HitKind::Terrain,
+        })
     }
 
     /// The highest terrain under `(x, z)`, or `None` where no field is loaded.
@@ -520,9 +793,19 @@ impl CollisionWorld {
 
     /// The highest terrain under `(x, z)` with its normal.
     fn ground(&self, x: f32, z: f32) -> Option<(f32, Vec3)> {
+        self.ground_owned(x, z)
+            .map(|(height, normal, _)| (height, normal))
+    }
+
+    /// The highest terrain under `(x, z)` with its normal and its owner.
+    fn ground_owned(&self, x: f32, z: f32) -> Option<(f32, Vec3, Owner)> {
         self.fields
             .iter()
-            .filter_map(|field| field.ground(x, z))
+            .filter_map(|field| {
+                field
+                    .ground(x, z)
+                    .map(|(height, normal)| (height, normal, field.owner))
+            })
             .max_by(|a, b| a.0.total_cmp(&b.0))
     }
 
@@ -548,8 +831,9 @@ impl CollisionWorld {
             .any(|placed| placed.bounds.meets(column))
     }
 
-    /// Every shape whose box meets `bounds`, static then moving.
-    fn near(&self, bounds: Bounds) -> Vec<&Shape> {
+    /// The static shapes filed under the cells `bounds` covers, and every
+    /// large one, each once.
+    fn indices_near(&self, bounds: Bounds) -> Vec<usize> {
         let (x0, z0) = (cell_of(bounds.min.x), cell_of(bounds.min.z));
         let (x1, z1) = (cell_of(bounds.max.x), cell_of(bounds.max.z));
         let mut indices: Vec<usize> = self.large.clone();
@@ -563,6 +847,11 @@ impl CollisionWorld {
         indices.sort_unstable();
         indices.dedup();
         indices
+    }
+
+    /// Every shape whose box meets `bounds`, static then moving.
+    fn near(&self, bounds: Bounds) -> Vec<&Shape> {
+        self.indices_near(bounds)
             .into_iter()
             .filter_map(|index| self.shapes[index].as_ref())
             .filter(|placed| placed.bounds.meets(bounds))
@@ -570,8 +859,8 @@ impl CollisionWorld {
             .chain(
                 self.moving
                     .iter()
-                    .filter(|(_, b)| b.meets(bounds))
-                    .map(|(shape, _)| shape),
+                    .filter(|(_, b, _)| b.meets(bounds))
+                    .map(|(shape, ..)| shape),
             )
             .collect()
     }
@@ -602,6 +891,49 @@ pub struct Walker {
     pub pitch: f32,
     /// Whether the last step ended standing on something.
     pub grounded: bool,
+    /// Seconds since the walker last stood on ground; zero while it stands,
+    /// and infinite before it has stood at all.
+    pub airborne: f32,
+    /// Seconds left on a jump press not yet spent.
+    pub jump_wanted: f32,
+    /// Whether this time off the ground began with a jump.
+    pub jumped: bool,
+    /// Risers still allowed to be stepped up before landing.
+    pub air_steps_left: u8,
+    /// What the last step did.
+    pub events: StepEvents,
+}
+
+/// What one step did that a camera or a game wants to know.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StepEvents {
+    /// Metres a step up a riser lifted the feet, less what the snap dropped them.
+    pub stepped: f32,
+    /// The downward speed, m/s, the walker came onto the ground at; `None` if it did not land.
+    pub landed: Option<f32>,
+    /// Whether a jump left the ground.
+    pub jumped: bool,
+}
+
+/// The fastest a walker falls, metres a second.
+const TERMINAL: f32 = 30.0;
+
+/// How much more than [`WalkerSettings::step_height`] a step up in the air
+/// may lift the feet, metres: the clearance a push-out leaves, and a little.
+/// On the ground the rounded foot also rides an edge a few centimetres over
+/// the lifted feet; in the air that would put the reach above jump plus step.
+const AIR_STEP_SLACK: f32 = 0.02;
+
+/// The point `most` along the segment from `from` to `to`, and `to` when that
+/// is nearer.
+fn move_towards(from: Vec3, to: Vec3, most: f32) -> Vec3 {
+    let gap = to - from;
+    let length = gap.length();
+    if length <= most || length < 1e-9 {
+        to
+    } else {
+        from + gap * (most / length)
+    }
 }
 
 /// How far within the radius a resting contact still counts, metres. A
@@ -629,7 +961,18 @@ impl Walker {
             yaw,
             pitch: 0.0,
             grounded: false,
+            // It has not stood yet, so it has no edge to jump from late.
+            airborne: f32::INFINITY,
+            jump_wanted: 0.0,
+            jumped: false,
+            air_steps_left: 0,
+            events: StepEvents::default(),
         }
+    }
+
+    /// Ask for a jump; kept for [`WalkerSettings::jump_buffer`] seconds.
+    pub fn press_jump(&mut self, settings: &WalkerSettings) {
+        self.jump_wanted = settings.jump_buffer;
     }
 
     /// The eye, [`WalkerSettings::eye`] above the feet.
@@ -657,20 +1000,29 @@ impl Walker {
 
     /// Advance by `dt` seconds (clamped to 0.05).
     ///
-    /// The step takes the wish velocity, falls under gravity while airborne,
-    /// and moves in substeps of at most [`WalkerSettings::max_substep`],
+    /// The step jumps if a press is waiting and the walker stands, or left
+    /// the ground under [`WalkerSettings::coyote_time`] ago without jumping.
+    /// It moves the horizontal speed toward the wish, on the ground at
+    /// [`WalkerSettings::ground_accel`] or [`WalkerSettings::ground_friction`]
+    /// and in the air at [`WalkerSettings::air_accel`], and falls under
+    /// gravity while airborne. Both are integrated exactly for a constant
+    /// acceleration, so a jump's arc is the same at any frame rate.
+    ///
+    /// It moves in substeps of at most [`WalkerSettings::max_substep`],
     /// horizontally then vertically. After each move the capsule is pushed
     /// out of what it went into, lifted onto terrain it sank under, and
-    /// stepped up a riser that stopped it. A walker that left the ground this
-    /// step without moving up is pulled down onto ground within
+    /// stepped up a riser that stopped it; in the air that step is allowed
+    /// [`WalkerSettings::air_steps`] times before landing. A walker that left
+    /// the ground this step without jumping is pulled down onto ground within
     /// [`WalkerSettings::snap`]. A walker with no terrain and nothing at all
     /// under it waits where it is: a chunk still streaming in never drops it
-    /// through the world.
+    /// through the world. [`Walker::events`] says what the step did.
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         clippy::cast_precision_loss,
-        reason = "a substep count is between one and eight"
+        clippy::too_many_lines,
+        reason = "a substep count is between one and eight; the step reads best whole"
     )]
     pub fn step(
         &mut self,
@@ -679,32 +1031,78 @@ impl Walker {
         dt: f32,
         settings: &WalkerSettings,
     ) {
+        self.events = StepEvents::default();
         let dt = dt.clamp(0.0, LONGEST_STEP);
         if dt <= 0.0 {
             return;
         }
         let was_grounded = self.grounded;
-        let wish = self.wish(input, settings);
-        if self.grounded {
-            self.velocity = wish;
-        } else {
-            let blend = (4.0 * dt).min(1.0);
-            let horizontal = Vec3::new(self.velocity.x, 0.0, self.velocity.z);
-            let next = horizontal + (wish - horizontal) * blend;
-            self.velocity = Vec3::new(
-                next.x,
-                (self.velocity.y - settings.gravity * dt).max(-30.0),
-                next.z,
-            );
+        if was_grounded {
+            self.airborne = 0.0;
+            self.jumped = false;
+            self.air_steps_left = settings.air_steps;
         }
+        // `airborne` is the time off the ground when this step starts, so a
+        // press is judged by when it was made, at any frame rate.
+        let mut on_ground = was_grounded;
+        if self.jump_wanted > 0.0
+            && (on_ground || (self.airborne <= settings.coyote_time && !self.jumped))
+        {
+            self.velocity.y = settings.jump_speed();
+            self.jumped = true;
+            self.jump_wanted = 0.0;
+            self.events.jumped = true;
+            on_ground = false;
+        }
+        if !was_grounded {
+            self.airborne += dt;
+        }
+
+        let wish = self.wish(input, settings);
+        let before = Vec3::new(self.velocity.x, 0.0, self.velocity.z);
+        let after = if on_ground {
+            let rate = if wish.length_squared() < before.length_squared() {
+                settings.ground_friction
+            } else {
+                settings.ground_accel
+            };
+            move_towards(before, wish, rate * dt)
+        } else if wish != Vec3::ZERO {
+            // A point on the segment is never faster than its faster end, so
+            // the air steers and never builds speed.
+            move_towards(before, wish, settings.air_accel * dt)
+        } else {
+            before
+        };
+        let vy0 = if on_ground { 0.0 } else { self.velocity.y };
+        let (mut vy1, mut rise) = if on_ground {
+            (0.0, 0.0)
+        } else {
+            let vy1 = (vy0 - settings.gravity * dt).max(-TERMINAL);
+            (vy1, f32::midpoint(vy0, vy1) * dt)
+        };
         if world.ground_at(self.feet.x, self.feet.z).is_none()
             && !world.anything_below(self.feet.x, self.feet.y, self.feet.z, WAIT_DEPTH)
         {
-            self.velocity.y = 0.0;
+            vy1 = 0.0;
+            rise = 0.0;
         }
+        self.velocity = Vec3::new(after.x, vy1, after.z);
+        // The mean of the speeds at either end: exact while the speed changes
+        // at a constant rate, so a stop takes the same distance at any rate.
+        let flat = (before + after) * (0.5 * dt);
+        let travel = Vec3::new(flat.x, rise, flat.z);
+        // The way a riser is stepped up: the way the player pushes, when that
+        // is forward of the move, since a wall the walker slides along has
+        // taken the push out of its speed.
+        let heading = if wish.dot(flat) > 0.0 {
+            wish.normalize_or_zero()
+        } else {
+            flat.normalize_or_zero()
+        };
 
         let walkable = settings.max_slope.cos();
-        let travel = self.velocity * dt;
+        let start = self.feet;
         let count = ((travel.length() / settings.max_substep).ceil() as usize).clamp(1, 8);
         let part = travel / count as f32;
         let mut grounded = false;
@@ -713,6 +1111,11 @@ impl Walker {
             self.move_horizontally(
                 world,
                 Vec3::new(part.x, 0.0, part.z),
+                heading,
+                // A walker that lands partway through a step is airborne
+                // for the rest of it, so it cannot land and step up again in
+                // one frame.
+                !on_ground,
                 settings,
                 &mut contacts,
             );
@@ -726,12 +1129,19 @@ impl Walker {
                     Walls::Along,
                     &mut contacts,
                 );
-                lift_onto_terrain(world, &mut self.feet, &mut self.velocity, &mut contacts);
+                lift_onto_terrain(
+                    world,
+                    &mut self.feet,
+                    &mut self.velocity,
+                    walkable,
+                    &mut contacts,
+                );
             }
-            grounded = contacts.iter().any(|normal| normal.y >= walkable);
+            // A jump's first substep still touches the floor through the skin.
+            grounded = contacts.iter().any(|normal| normal.y >= walkable) && self.velocity.y <= 0.0;
         }
 
-        if was_grounded && !grounded && self.velocity.y <= 0.0 {
+        if on_ground && !grounded && self.velocity.y <= 0.0 {
             let mut probe = self.feet - Vec3::Y * settings.snap;
             let mut velocity = self.velocity;
             let mut contacts = Vec::new();
@@ -743,8 +1153,9 @@ impl Walker {
                 Walls::Along,
                 &mut contacts,
             );
-            lift_onto_terrain(world, &mut probe, &mut velocity, &mut contacts);
+            lift_onto_terrain(world, &mut probe, &mut velocity, walkable, &mut contacts);
             if contacts.iter().any(|normal| normal.y >= walkable) {
+                self.events.stepped += probe.y - self.feet.y;
                 self.feet = probe;
                 self.velocity = velocity;
                 grounded = true;
@@ -753,18 +1164,62 @@ impl Walker {
         if grounded {
             self.velocity.y = 0.0;
         }
+        if let Some([min, max]) = world.limits() {
+            let low = min + Vec2::splat(settings.radius);
+            let high = max - Vec2::splat(settings.radius);
+            if self.feet.x < low.x {
+                self.feet.x = low.x;
+                self.velocity.x = self.velocity.x.max(0.0);
+            } else if self.feet.x > high.x {
+                self.feet.x = high.x;
+                self.velocity.x = self.velocity.x.min(0.0);
+            }
+            if self.feet.z < low.y {
+                self.feet.z = low.y;
+                self.velocity.z = self.velocity.z.max(0.0);
+            } else if self.feet.z > high.y {
+                self.feet.z = high.y;
+                self.velocity.z = self.velocity.z.min(0.0);
+            }
+        }
+        if !was_grounded && grounded {
+            // The speed at the moment of contact, from the height fallen this
+            // step, rather than the speed at the step's end.
+            let fallen = start.y - self.feet.y;
+            let speed = (vy0 * vy0 + 2.0 * settings.gravity * fallen)
+                .max(0.0)
+                .sqrt()
+                .min((-vy1).max(0.0));
+            self.events.landed = Some(speed);
+        }
+        // A press still waiting when the walker lands is spent on the next
+        // step, which starts on the ground; the landing step does not use up
+        // its time.
+        if !grounded {
+            self.jump_wanted = (self.jump_wanted - dt).max(0.0);
+        }
         self.grounded = grounded;
     }
 
-    /// One substep's horizontal move, with the step up a riser.
+    /// One substep's horizontal move, with the step up a riser along
+    /// `heading` (a unit vector, or zero for along the move). `airborne`
+    /// allows the step only while [`Walker::air_steps_left`] lasts, and uses
+    /// one up.
     fn move_horizontally(
         &mut self,
         world: &CollisionWorld,
         offset: Vec3,
+        heading: Vec3,
+        airborne: bool,
         settings: &WalkerSettings,
         contacts: &mut Vec<Vec3>,
     ) {
         let start = self.feet;
+        // A step up replaces the move the riser stopped, so it keeps the
+        // speed the riser took: a walker runs up a flight of steps, or over a
+        // ledge, without stumbling at each.
+        let start_velocity = self.velocity;
+        let walkable = settings.max_slope.cos();
         self.feet += offset;
         push_out(
             world,
@@ -774,14 +1229,33 @@ impl Walker {
             Walls::Across,
             contacts,
         );
-        lift_onto_terrain(world, &mut self.feet, &mut self.velocity, contacts);
+        // On the ground, a push out of a hull lifts the feet up a ramp, or the
+        // rounded foot over a nosing after a step; the eye smooths it as it
+        // smooths the step. Terrain's lift is not counted: it is the ground
+        // rolling, not a riser.
+        let pushed = if airborne {
+            0.0
+        } else {
+            (self.feet.y - start.y).max(0.0)
+        };
+        self.events.stepped += pushed;
+        lift_onto_terrain(
+            world,
+            &mut self.feet,
+            &mut self.velocity,
+            walkable,
+            contacts,
+        );
         let length = offset.length();
-        if length < 1e-6 {
+        if length < 1e-6 || (airborne && self.air_steps_left == 0) {
             return;
         }
-        let along = offset / length;
+        let along = if heading == Vec3::ZERO {
+            offset / length
+        } else {
+            heading
+        };
         let progress = (self.feet - start).dot(along);
-        let walkable = settings.max_slope.cos();
         let blocked = contacts.iter().any(|normal| normal.y < walkable);
         // Any move a wall took part of tries the step, not only one it all but
         // stopped. Sliding along a face keeps sin² of the angle from square,
@@ -812,7 +1286,7 @@ impl Walker {
             settings.radius * 0.5
         };
         let mut feet = lifted + along * length.max(over);
-        let mut velocity = self.velocity;
+        let mut velocity = start_velocity;
         let mut ignored = Vec::new();
         push_out(
             world,
@@ -837,17 +1311,22 @@ impl Walker {
                 Walls::Along,
                 &mut landed,
             );
-            lift_onto_terrain(world, &mut feet, &mut velocity, &mut landed);
+            lift_onto_terrain(world, &mut feet, &mut velocity, walkable, &mut landed);
             if landed.iter().any(|normal| normal.y >= walkable) {
                 break;
             }
         }
         let stepped = (feet - start).dot(along);
         let on_ground = landed.iter().any(|normal| normal.y >= walkable);
-        if on_ground && feet.y > start.y + 0.01 && stepped > progress + 1e-4 {
+        let within = !airborne || feet.y <= start.y + settings.step_height + AIR_STEP_SLACK;
+        if on_ground && within && feet.y > start.y + 0.01 && stepped > progress + 1e-4 {
+            self.events.stepped += feet.y - start.y - pushed;
             self.feet = feet;
             self.velocity = velocity;
             *contacts = landed;
+            if airborne {
+                self.air_steps_left = self.air_steps_left.saturating_sub(1);
+            }
         }
     }
 }
@@ -982,10 +1461,17 @@ fn least_way_out(shape: &Shape, a: Vec3, b: Vec3, radius: f32) -> (Vec3, f32) {
 
 /// Lift feet that sank under the terrain onto it, and note the terrain as a
 /// contact when they stand on it.
+///
+/// The lift takes only the speed the terrain stops. Walkable terrain stops a
+/// fall and nothing else, so a walker keeps its speed up a bank; sliding
+/// along the slope's normal would take a quarter of a run's speed up a 30°
+/// bank every step. Steeper terrain stops speed into it like a wall, and
+/// turns a fall into a slide down it, with no lift the walker did not have.
 fn lift_onto_terrain(
     world: &CollisionWorld,
     feet: &mut Vec3,
     velocity: &mut Vec3,
+    walkable: f32,
     contacts: &mut Vec<Vec3>,
 ) {
     let Some((ground, normal)) = world.ground(feet.x, feet.z) else {
@@ -993,7 +1479,17 @@ fn lift_onto_terrain(
     };
     if feet.y < ground {
         feet.y = ground;
-        slide(velocity, normal);
+        if normal.y >= walkable {
+            slide(velocity, Vec3::Y);
+        } else {
+            let rise = velocity.y;
+            slide(
+                velocity,
+                Vec3::new(normal.x, 0.0, normal.z).normalize_or_zero(),
+            );
+            slide(velocity, normal);
+            velocity.y = velocity.y.min(rise.max(0.0));
+        }
         contacts.push(normal);
     } else if feet.y < ground + SKIN {
         contacts.push(normal);
@@ -1833,5 +2329,688 @@ mod tests {
         assert_eq!(world.ground_at(0.0, 0.0), Some(0.0));
         world.remove(1);
         assert_eq!(world.ground_at(0.0, 0.0), None);
+    }
+
+    /// The frame rates every rate test runs at: 20, 60 and 144 Hz.
+    const RATES: [f32; 3] = [0.05, HZ, 1.0 / 144.0];
+
+    /// Steps in `seconds` at `dt`.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a test runs a few hundred steps"
+    )]
+    fn steps(seconds: f32, dt: f32) -> usize {
+        (seconds / dt).round() as usize
+    }
+
+    /// A walker that has settled on the ground at `feet`, facing `yaw`.
+    fn standing(world: &CollisionWorld, feet: Vec3, yaw: f32) -> Walker {
+        let mut walker = Walker::new(feet, yaw);
+        run(&mut walker, world, WalkInput::default(), 0.5, HZ, |_| {});
+        assert!(walker.grounded, "never stood at {}", walker.feet);
+        walker
+    }
+
+    const STILL: WalkInput = WalkInput {
+        forward: 0.0,
+        right: 0.0,
+        run: true,
+    };
+
+    const BACK: WalkInput = WalkInput {
+        forward: -1.0,
+        right: 0.0,
+        run: true,
+    };
+
+    #[test]
+    fn a_jump_rises_its_height_and_lands_on_time_at_any_rate() {
+        let settings = WalkerSettings::default();
+        let world = flat_world(0.0);
+        let (v0, g) = (settings.jump_speed(), settings.gravity);
+        let air = 2.0 * v0 / g;
+        assert!((air - 0.765).abs() < 0.001, "{air} s in the air");
+        for dt in RATES {
+            let mut walker = standing(&world, Vec3::new(0.0, 0.5, 0.0), 0.0);
+            let floor = walker.feet.y;
+            walker.press_jump(&settings);
+            let (mut highest, mut landed) = (0.0f32, None);
+            for step in 1..=steps(2.0, dt) {
+                walker.step(&world, WalkInput::default(), dt, &settings);
+                #[allow(clippy::cast_precision_loss, reason = "a step count under 300")]
+                let t = step as f32 * dt;
+                let rise = walker.feet.y - floor;
+                highest = highest.max(rise);
+                if walker.grounded {
+                    landed = Some(t);
+                    break;
+                }
+                let expected = v0 * t - 0.5 * g * t * t;
+                assert!(
+                    (rise - expected).abs() < 0.005,
+                    "at {dt} s a step, {t} s in: {rise} m against {expected} m"
+                );
+            }
+            assert!(
+                (highest - settings.jump_height).abs() < 0.01,
+                "rose {highest} m at {dt} s a step"
+            );
+            let landed = landed.unwrap_or_else(|| panic!("never landed at {dt} s a step"));
+            assert!(
+                (landed - air).abs() <= dt + 1e-4,
+                "landed at {landed} s, not {air} s, at {dt} s a step"
+            );
+        }
+    }
+
+    /// A 1 m box from x = −10 to 0 on a flat field.
+    fn table() -> CollisionWorld {
+        let mut world = flat_world(0.0);
+        world.add(
+            2,
+            cuboid(Vec3::new(-10.0, 0.0, -5.0), Vec3::new(0.0, 1.0, 5.0)),
+        );
+        world
+    }
+
+    /// A walker run off the east edge of [`table`], pressing jump `after`
+    /// seconds off the edge. Answers its vertical speed after each step of
+    /// the fall, from the step after the press.
+    fn run_off(dt: f32, after: f32) -> Vec<f32> {
+        let settings = WalkerSettings::default();
+        let world = table();
+        let mut walker = standing(&world, Vec3::new(-3.0, 1.2, 0.0), EAST);
+        for _ in 0..steps(2.0, dt) {
+            walker.step(&world, RUN, dt, &settings);
+            if !walker.grounded {
+                break;
+            }
+        }
+        assert!(walker.feet.y > 0.9, "fell early at {}", walker.feet);
+        for _ in 0..steps(after, dt) {
+            walker.step(&world, RUN, dt, &settings);
+        }
+        walker.press_jump(&settings);
+        let mut speeds = Vec::new();
+        for _ in 0..steps(2.0, dt) {
+            walker.step(&world, RUN, dt, &settings);
+            if walker.grounded {
+                break;
+            }
+            speeds.push(walker.velocity.y);
+        }
+        speeds
+    }
+
+    #[test]
+    fn no_jump_once_coyote_time_has_passed() {
+        let settings = WalkerSettings::default();
+        for dt in RATES {
+            let late = run_off(dt, 0.08);
+            assert!(
+                late.first().is_some_and(|&vy| vy > 4.0),
+                "a press 0.08 s off the edge did not jump at {dt} s a step: {late:?}"
+            );
+            let too_late = run_off(dt, 0.20);
+            assert!(
+                too_late.iter().all(|&vy| vy <= 0.0),
+                "a press 0.2 s off the edge jumped at {dt} s a step: {too_late:?}"
+            );
+
+            // A second press at the top of a jump does nothing, then or on
+            // landing.
+            let world = flat_world(0.0);
+            let mut walker = standing(&world, Vec3::new(0.0, 0.5, 0.0), 0.0);
+            walker.press_jump(&settings);
+            walker.step(&world, WalkInput::default(), dt, &settings);
+            assert!(walker.events.jumped);
+            let mut pressed = false;
+            let mut rose_again = false;
+            for _ in 0..steps(1.5, dt) {
+                let rising = walker.velocity.y > 0.0;
+                walker.step(&world, WalkInput::default(), dt, &settings);
+                if !pressed && rising && walker.velocity.y <= 0.0 {
+                    walker.press_jump(&settings);
+                    pressed = true;
+                } else if pressed && walker.velocity.y > 0.0 {
+                    rose_again = true;
+                }
+            }
+            assert!(pressed && !rose_again, "jumped twice at {dt} s a step");
+            assert!(walker.grounded);
+
+            // Nor does one pressed just after the jump left, inside the time
+            // a walk off an edge may still jump in.
+            let mut walker = standing(&world, Vec3::new(0.0, 0.5, 0.0), 0.0);
+            walker.press_jump(&settings);
+            walker.step(&world, WalkInput::default(), dt, &settings);
+            walker.press_jump(&settings);
+            let mut last = walker.velocity.y;
+            for _ in 0..steps(1.5, dt) {
+                walker.step(&world, WalkInput::default(), dt, &settings);
+                if walker.grounded {
+                    break;
+                }
+                assert!(
+                    walker.velocity.y < last,
+                    "a second press {dt} s after the jump jumped again"
+                );
+                last = walker.velocity.y;
+            }
+        }
+    }
+
+    #[test]
+    fn a_jump_pressed_just_before_landing_is_kept() {
+        let settings = WalkerSettings::default();
+        let world = flat_world(0.0);
+        let contact = (2.0 * 0.6 / settings.gravity).sqrt();
+        for dt in RATES {
+            for (lead, kept) in [(0.06, true), (0.2, false)] {
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    clippy::cast_precision_loss,
+                    reason = "a step count under 300"
+                )]
+                let (press, ahead) = {
+                    let press = ((contact - lead) / dt).round() as usize;
+                    (press, contact - press as f32 * dt)
+                };
+                assert!((ahead - lead).abs() <= dt / 2.0 + 1e-4);
+                let mut walker = Walker::new(Vec3::new(0.0, 0.6, 0.0), 0.0);
+                let mut jumped = false;
+                let mut since_landing = None;
+                for step in 0..steps(1.0, dt) {
+                    if step == press {
+                        walker.press_jump(&settings);
+                    }
+                    walker.step(&world, WalkInput::default(), dt, &settings);
+                    jumped |= walker.events.jumped;
+                    if walker.events.landed.is_some() && since_landing.is_none() {
+                        since_landing = Some(0);
+                    } else if let Some(count) = since_landing.as_mut() {
+                        *count += 1;
+                    }
+                    if since_landing.is_some_and(|count| count >= 2) {
+                        break;
+                    }
+                }
+                assert!(since_landing.is_some(), "never landed at {dt} s a step");
+                assert_eq!(
+                    jumped, kept,
+                    "a press {ahead} s before landing at {dt} s a step"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_jump_into_a_wall_or_a_ceiling_does_not_pass_it() {
+        let settings = WalkerSettings::default();
+        let mut wall = flat_world(0.0);
+        wall.add(
+            2,
+            cuboid(Vec3::new(4.925, 0.0, -5.0), Vec3::new(5.075, 3.0, 5.0)),
+        );
+        let mut ceiling = flat_world(0.0);
+        ceiling.add(
+            2,
+            cuboid(Vec3::new(-5.0, 2.2, -5.0), Vec3::new(5.0, 2.25, 5.0)),
+        );
+        for dt in RATES {
+            let mut walker = standing(&wall, Vec3::new(2.0, 0.5, 0.0), EAST);
+            let (mut farthest, mut time) = (f32::NEG_INFINITY, 0.0);
+            for _ in 0..steps(6.0, dt) {
+                if time % 0.8 < dt {
+                    walker.press_jump(&settings);
+                }
+                walker.step(&wall, RUN, dt, &settings);
+                time += dt;
+                farthest = farthest.max(walker.feet.x);
+            }
+            assert!(
+                farthest < 4.925,
+                "the axis reached x = {farthest} at {dt} s a step"
+            );
+            assert!(farthest > 4.5, "it never reached the wall: {farthest}");
+
+            let mut walker = standing(&ceiling, Vec3::new(0.0, 0.5, 0.0), EAST);
+            let (mut crown, mut time, mut jumps) = (f32::NEG_INFINITY, 0.0, 0);
+            for _ in 0..steps(3.0, dt) {
+                if time % 0.8 < dt {
+                    walker.press_jump(&settings);
+                }
+                walker.step(&ceiling, STILL, dt, &settings);
+                jumps += usize::from(walker.events.jumped);
+                time += dt;
+                crown = crown.max(walker.feet.y + settings.height);
+            }
+            assert!(jumps >= 3, "{jumps} jumps");
+            assert!(crown <= 2.21, "the crown reached {crown} at {dt} s a step");
+            assert!(
+                walker.grounded && walker.feet.y.abs() < 0.01,
+                "ended at {} at {dt} s a step",
+                walker.feet
+            );
+        }
+    }
+
+    /// A walker run east from x = −6 at a box from x = 0, jumping when its
+    /// feet pass `−at` (or at every step with `None`) for `seconds`. Answers
+    /// each step's feet and whether it stood.
+    fn jump_at(
+        world: &CollisionWorld,
+        at: Option<f32>,
+        dt: f32,
+        seconds: f32,
+        settings: &WalkerSettings,
+    ) -> Vec<(Vec3, bool)> {
+        let mut walker = standing(world, Vec3::new(-6.0, 0.5, 0.0), EAST);
+        let mut pressed = false;
+        let mut track = Vec::new();
+        for _ in 0..steps(seconds, dt) {
+            match at {
+                Some(at) if !pressed && walker.feet.x >= -at => {
+                    walker.press_jump(settings);
+                    pressed = true;
+                }
+                None => walker.press_jump(settings),
+                _ => {}
+            }
+            walker.step(world, RUN, dt, settings);
+            track.push((walker.feet, walker.grounded));
+        }
+        track
+    }
+
+    /// A box 3 m deep from x = 0, `top` high, on a flat field.
+    fn block(top: f32) -> CollisionWorld {
+        let mut world = flat_world(0.0);
+        world.add(
+            2,
+            cuboid(Vec3::new(0.0, 0.0, -5.0), Vec3::new(3.0, top, 5.0)),
+        );
+        world
+    }
+
+    #[test]
+    fn a_jump_reaches_one_step_above_its_height_and_no_more() {
+        let settings = WalkerSettings::default();
+        let reach = settings.jump_height + settings.step_height;
+        assert!((reach - 1.35).abs() < 1e-6);
+        let stood_on = |track: &[(Vec3, bool)], top: f32| {
+            track
+                .iter()
+                .any(|&(feet, grounded)| grounded && feet.x > 0.0 && (feet.y - top).abs() < 0.05)
+        };
+        let (low, high, wall) = (block(1.30), block(1.40), block(2.0));
+        for dt in RATES {
+            let track = jump_at(&low, Some(2.2), dt, 3.0, &settings);
+            assert!(
+                stood_on(&track, 1.30),
+                "never stood on 1.30 m at {dt} s a step; ended at {:?}",
+                track.last()
+            );
+            for tenths in 5..=35u8 {
+                let at = f32::from(tenths) / 10.0;
+                let track = jump_at(&high, Some(at), dt, 3.0, &settings);
+                assert!(
+                    !stood_on(&track, 1.40),
+                    "stood on 1.40 m jumping {at} m out at {dt} s a step"
+                );
+            }
+            let track = jump_at(&wall, None, dt, 10.0, &settings);
+            assert!(
+                track.iter().all(|&(feet, _)| feet.y < 1.6),
+                "climbed the 2 m box at {dt} s a step"
+            );
+        }
+
+        // A 0.9 m wall with two 0.4 m ledges stacked behind it, each set back
+        // 0.3 m: a jump that stepped up twice would land on the top one.
+        let mut stack = flat_world(0.0);
+        for (from, top) in [(0.0, 0.9), (0.3, 1.3), (0.6, 1.7)] {
+            stack.add(
+                2,
+                cuboid(Vec3::new(from, 0.0, -5.0), Vec3::new(6.0, top, 5.0)),
+            );
+        }
+        for dt in RATES {
+            for tenths in 3..=30u8 {
+                let at = f32::from(tenths) / 10.0;
+                let track = jump_at(&stack, Some(at), dt, 3.0, &settings);
+                let left = track
+                    .iter()
+                    .position(|&(feet, grounded)| !grounded && feet.y > 0.05);
+                let Some(left) = left else {
+                    continue;
+                };
+                let landed = track[left..].iter().find(|&&(_, grounded)| grounded);
+                if let Some(&(feet, _)) = landed {
+                    assert!(
+                        feet.y <= reach + 0.02,
+                        "one jump from {at} m out landed at {feet} at {dt} s a step"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_ground_takes_time_to_start_and_stop() {
+        let settings = WalkerSettings::default();
+        let world = flat_world(0.0);
+        let speed = |walker: &Walker| Vec3::new(walker.velocity.x, 0.0, walker.velocity.z).length();
+        for dt in RATES {
+            let mut walker = standing(&world, Vec3::new(-20.0, 0.5, 0.0), EAST);
+            for _ in 0..steps(0.1, dt) {
+                walker.step(&world, RUN, dt, &settings);
+            }
+            assert!(
+                (2.8..=3.2).contains(&speed(&walker)),
+                "{} m/s after 0.1 s at {dt} s a step",
+                speed(&walker)
+            );
+            for _ in 0..steps(0.1, dt) {
+                walker.step(&world, RUN, dt, &settings);
+            }
+            assert!(
+                (speed(&walker) - settings.run_speed).abs() < 1e-3,
+                "{} m/s after 0.2 s at {dt} s a step",
+                speed(&walker)
+            );
+            let from = walker.feet;
+            for _ in 0..steps(1.0, dt) {
+                walker.step(&world, WalkInput::default(), dt, &settings);
+            }
+            let stop = walker.feet.distance(from);
+            assert!(speed(&walker) < 1e-6);
+            assert!(
+                (0.26..=0.36).contains(&stop),
+                "stopped in {stop} m at {dt} s a step"
+            );
+        }
+    }
+
+    #[test]
+    fn the_air_steers_but_does_not_turn_round() {
+        let settings = WalkerSettings::default();
+        let world = flat_world(0.0);
+        for dt in RATES {
+            for input in [BACK, STILL] {
+                let mut walker = standing(&world, Vec3::new(-20.0, 0.5, 0.0), EAST);
+                run(&mut walker, &world, RUN, 0.5, dt, |_| {});
+                assert!((walker.velocity.x - settings.run_speed).abs() < 1e-3);
+                walker.press_jump(&settings);
+                let mut landing = None;
+                for _ in 0..steps(1.5, dt) {
+                    walker.step(&world, input, dt, &settings);
+                    if input == STILL && !walker.grounded {
+                        assert!(
+                            (walker.velocity.x - settings.run_speed).abs() < 1e-4
+                                && walker.velocity.z.abs() < 1e-4,
+                            "the air took speed with no input: {}",
+                            walker.velocity
+                        );
+                    }
+                    if walker.events.landed.is_some() {
+                        landing = Some(walker.velocity.x);
+                        break;
+                    }
+                }
+                let landing = landing.unwrap_or_else(|| panic!("never landed at {dt} s a step"));
+                assert!(
+                    landing >= 2.5,
+                    "landed at {landing} m/s east holding {input:?} at {dt} s a step"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_walker_keeps_its_speed_up_a_bank() {
+        let rise = 30f32.to_radians().tan();
+        let mut world = CollisionWorld::new();
+        #[allow(clippy::cast_precision_loss, reason = "a column index under 64")]
+        let ramp = field(DVec3::new(0.0, 0.0, -10.0), 41, 21, |col, _| {
+            col as f32 * rise
+        });
+        world.add_prop_collider(1, &ramp, Affine3A::IDENTITY, 0.75);
+        for dt in RATES {
+            let mut walker = Walker::new(Vec3::new(2.0, 2.0 * rise, 0.0), EAST);
+            let mut time = 0.0;
+            let mut last = walker.feet;
+            run(&mut walker, &world, RUN, 3.0, dt, |w| {
+                time += dt;
+                let speed = Vec3::new(w.feet.x - last.x, 0.0, w.feet.z - last.z).length() / dt;
+                last = w.feet;
+                if time > 1.0 {
+                    assert!(
+                        speed >= 4.5,
+                        "{speed} m/s up the bank at {time} s, {dt} s a step"
+                    );
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn a_step_reports_its_lift_and_a_landing_its_speed() {
+        let settings = WalkerSettings::default();
+        let mut world = flat_world(0.0);
+        world.add(
+            2,
+            cuboid(Vec3::new(0.0, 0.0, -5.0), Vec3::new(6.0, 0.18, 5.0)),
+        );
+        // The step up comes down on the first ground, which for a kerb met
+        // square is the rounded foot on the nosing a few centimetres short of
+        // the tread; the foot rides the rest over the next frames, as it
+        // rides a low edge. The events report the step and the ride, which
+        // come to the kerb.
+        for dt in RATES {
+            let mut walker = standing(&world, Vec3::new(-2.0, 0.5, 0.0), EAST);
+            let mut lifts = Vec::new();
+            run(&mut walker, &world, AHEAD, 2.0, dt, |w| {
+                lifts.push(w.events.stepped);
+            });
+            assert!((walker.feet.y - 0.18).abs() < 0.02, "{}", walker.feet);
+            let up: Vec<(usize, f32)> = lifts
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|(_, l)| l.abs() > 1e-4)
+                .collect();
+            let total: f32 = up.iter().map(|(_, l)| l).sum();
+            let step = up.iter().map(|&(_, l)| l).fold(0.0, f32::max);
+            let span = up.last().map_or(0, |l| l.0) - up.first().map_or(0, |l| l.0);
+            #[allow(clippy::cast_precision_loss, reason = "a step count under 300")]
+            let span = span as f32 * dt;
+            assert!(
+                (total - 0.18).abs() < 0.02
+                    && step >= 0.12
+                    && up.iter().all(|&(_, l)| l > 0.0)
+                    && span <= 0.15,
+                "lifts {up:?} at {dt} s a step"
+            );
+        }
+
+        let world = flat_world(0.0);
+        let expected = (2.0 * settings.gravity).sqrt();
+        for dt in RATES {
+            let mut walker = Walker::new(Vec3::new(0.0, 1.0, 0.0), 0.0);
+            let mut landings = Vec::new();
+            run(&mut walker, &world, WalkInput::default(), 1.0, dt, |w| {
+                landings.extend(w.events.landed);
+            });
+            assert!(
+                landings.len() == 1 && (landings[0] - expected).abs() < 0.1,
+                "landings {landings:?}, wanted {expected} m/s, at {dt} s a step"
+            );
+        }
+    }
+
+    #[test]
+    fn the_walker_stays_inside_its_limits() {
+        let settings = WalkerSettings::default();
+        let mut world = flat_world(0.0);
+        world.set_limits(Some([Vec2::splat(-10.0), Vec2::splat(10.0)]));
+        for dt in RATES {
+            let mut walker = standing(&world, Vec3::new(8.0, 0.5, 0.0), EAST);
+            let mut farthest = f32::NEG_INFINITY;
+            for _ in 0..steps(3.0, dt) {
+                walker.press_jump(&settings);
+                walker.step(&world, RUN, dt, &settings);
+                farthest = farthest.max(walker.feet.x);
+            }
+            assert!(
+                farthest <= 9.7 + 1e-4,
+                "the feet reached x = {farthest} at {dt} s a step"
+            );
+            run(&mut walker, &world, WalkInput::default(), 1.0, dt, |_| {});
+            assert!(walker.grounded && walker.feet.y.abs() < 0.01);
+        }
+    }
+
+    /// A box with its centre at `centre` and half extents `half`.
+    fn box_at(centre: Vec3, half: Vec3) -> Shape {
+        cuboid(centre - half, centre + half)
+    }
+
+    #[test]
+    fn a_ray_meets_what_is_on_its_axis_before_a_nearer_thing_beside_it() {
+        let mut world = flat_world(0.0);
+        world.add_element(
+            5,
+            Some(("crate-1".into(), "body".into())),
+            box_at(Vec3::new(0.0, 1.5, -2.0), Vec3::new(0.4, 0.4, 0.25)),
+        );
+        world.add_element(
+            6,
+            Some(("crate-2".into(), "body".into())),
+            box_at(Vec3::new(0.5, 1.5, -1.0), Vec3::new(0.2, 0.4, 0.25)),
+        );
+        let hit = world
+            .cast_ray(Vec3::new(0.0, 1.5, 0.0), Vec3::NEG_Z, 2.6)
+            .expect("the ray meets the crate on its axis");
+        assert!((hit.distance - 1.75).abs() <= 0.001, "{hit:?}");
+        assert!(hit.point.distance(Vec3::new(0.0, 1.5, -hit.distance)) < 1e-4);
+        assert!(hit.normal.distance(Vec3::Z) < 1e-3, "{hit:?}");
+        assert_eq!(hit.owner, 5);
+        assert_eq!(hit.element, Some(("crate-1".into(), "body".into())));
+        assert_eq!(hit.kind, HitKind::Static);
+        assert_eq!(
+            world.cast_ray(Vec3::new(0.0, 1.5, 0.0), Vec3::NEG_Z, 1.7),
+            None,
+            "the crate is past the ray's end"
+        );
+
+        // A box turned 30° about Y, met 3° off its face: the box's slab entry
+        // is off the face, and each advance closes only 5% of the gap. A
+        // crate on the ray behind the face must not be what it reports.
+        let turn = Quat::from_rotation_y(30f32.to_radians());
+        let centre = Vec3::new(10.0, 1.5, 10.0);
+        let half = Vec3::new(1.5, 0.5, 0.1);
+        let turned: Vec<Vec3> = corners(-half, half)
+            .into_iter()
+            .map(|corner| centre + turn * corner)
+            .collect();
+        let mut world = flat_world(0.0);
+        world.add_element(
+            8,
+            Some(("wall".into(), "leaf".into())),
+            Shape::Points(turned.into()),
+        );
+        let (along, out) = (turn * Vec3::X, turn * Vec3::Z);
+        let face = centre + out * half.z;
+        let graze = 3f32.to_radians();
+        let direction = -(along * graze.cos() + out * graze.sin());
+        let from = face - direction * 2.0;
+        let beyond = face + direction * 0.4;
+        world.add_element(
+            9,
+            Some(("crate-3".into(), "body".into())),
+            box_at(beyond, Vec3::splat(0.1)),
+        );
+        let hit = world
+            .cast_ray(from, direction, 2.6)
+            .expect("the ray meets the grazed face");
+        assert_eq!(hit.owner, 8, "{hit:?}");
+        // Short of the face by at most the graze's 1 cm over the angle's sine.
+        assert!(
+            hit.distance <= 2.0 + 1e-3 && hit.distance >= 2.0 - 0.01 / graze.sin(),
+            "{hit:?}"
+        );
+        assert!(hit.normal.distance(out) < 1e-2, "{hit:?}");
+    }
+
+    #[test]
+    fn a_ray_stops_at_a_moving_shape_and_at_terrain() {
+        let mut world = flat_world(0.0);
+        world.add(5, box_at(Vec3::new(0.0, 1.5, -2.0), Vec3::splat(0.4)));
+        world.set_moving_owned(vec![(
+            7,
+            box_at(Vec3::new(0.0, 1.0, -1.0), Vec3::new(0.5, 1.05, 0.025)),
+        )]);
+        let hit = world
+            .cast_ray(Vec3::new(0.0, 1.5, 0.0), Vec3::NEG_Z, 2.6)
+            .expect("the ray meets the leaf");
+        assert_eq!((hit.kind, hit.owner), (HitKind::Moving, 7), "{hit:?}");
+        assert!((hit.distance - 0.975).abs() <= 0.001, "{hit:?}");
+
+        let mut world = CollisionWorld::new();
+        #[allow(clippy::cast_precision_loss, reason = "a column index under 64")]
+        let rising = field(DVec3::new(-10.0, 0.0, -10.0), 21, 21, |col, row| {
+            0.3 * col as f32 + 0.1 * row as f32
+        });
+        world.add_prop_collider(9, &rising, Affine3A::IDENTITY, 0.75);
+        for (from, direction) in [
+            (Vec3::new(0.0, 6.0, 0.0), Vec3::NEG_Y),
+            (Vec3::new(-2.0, 5.0, 1.0), Vec3::new(1.0, -1.0, 0.3)),
+            (Vec3::new(3.0, 5.0, -2.0), Vec3::new(-0.2, -1.0, -0.5)),
+        ] {
+            let hit = world
+                .cast_ray(from, direction, 10.0)
+                .unwrap_or_else(|| panic!("the ray from {from} missed the field"));
+            assert_eq!((hit.kind, hit.owner), (HitKind::Terrain, 9));
+            let ground = world.ground_at(hit.point.x, hit.point.z).expect("a field");
+            assert!(
+                (hit.point.y - ground).abs() < 0.01,
+                "{hit:?} against ground at {ground}"
+            );
+            assert!(hit.normal.y > 0.9);
+        }
+    }
+
+    #[test]
+    fn a_walker_steps_up_a_kerb_met_at_an_angle_at_any_rate() {
+        // Speed now outlives a step, so a riser met at an angle takes the push
+        // into it out of the speed, and the move that follows runs almost
+        // along it. The step up still has to happen, at any frame rate, as
+        // `a_walker_steps_up_a_stair_and_not_a_ledge` has it happen at 60 Hz.
+        for rise in [0.18, 0.26, 0.35] {
+            let mut world = flat_world(0.0);
+            world.add(
+                2,
+                cuboid(Vec3::new(0.0, 0.0, -60.0), Vec3::new(30.0, rise, 60.0)),
+            );
+            for dt in RATES {
+                for degrees in [30.0f32, 45.0, 60.0] {
+                    for input in [AHEAD, RUN] {
+                        let yaw = EAST + degrees.to_radians();
+                        let mut walker = Walker::new(Vec3::new(-1.0, 0.0, 0.0), yaw);
+                        run(&mut walker, &world, input, 4.0, dt, |_| {});
+                        assert!(
+                            walker.feet.x > 0.0 && (walker.feet.y - rise).abs() < 0.02,
+                            "stopped at {} below a {rise} m kerb met at {degrees}°, run {}, {dt} s \
+                             a step",
+                            walker.feet,
+                            input.run
+                        );
+                    }
+                }
+            }
+        }
     }
 }

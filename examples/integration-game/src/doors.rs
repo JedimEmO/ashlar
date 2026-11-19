@@ -7,6 +7,10 @@
 //! swings it there; a shut door's proxies are moving shapes in
 //! [`Collisions`](crate::colliders::Collisions), so the doorway is passable
 //! the moment the leaf has moved out of it.
+//!
+//! This is the template's fallback. A game that owns `E` itself, as the play
+//! layer does by using what the crosshair is on, inserts [`UseKeyTaken`], and
+//! the nearest door is then left alone.
 use ashlar_bevy::prelude::AshlarJoint;
 use bevy::prelude::*;
 
@@ -14,6 +18,10 @@ use crate::SliceCamera;
 
 /// How far from the eye a door's pivot may be for `E` to reach it, metres.
 pub const REACH: f32 = 2.5;
+
+/// Present when something else owns `E`; [`use_doors`] then does not run.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UseKeyTaken;
 
 /// The door `E` would use now, for the HUD.
 #[derive(Resource, Clone, Debug, Default, PartialEq)]
@@ -30,10 +38,14 @@ pub struct Door {
     pub opens: bool,
 }
 
-/// Registers the door in reach and the key.
+/// Registers the door in reach and the key, unless [`UseKeyTaken`] is there.
 pub fn plugin(app: &mut App) {
-    app.init_resource::<DoorInReach>()
-        .add_systems(Update, use_doors.after(crate::colliders::drive_walker));
+    app.init_resource::<DoorInReach>().add_systems(
+        Update,
+        use_doors
+            .after(crate::colliders::drive_walker)
+            .run_if(not(resource_exists::<UseKeyTaken>)),
+    );
 }
 
 /// Find the nearest door in reach of the eye, and toggle it on `E`.

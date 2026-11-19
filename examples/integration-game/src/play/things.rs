@@ -1,0 +1,488 @@
+//! What a hit is: the table of the slice's named things, the rules that name
+//! the rest, and the resolver that turns a ray's hit into a [`Thing`].
+//!
+//! A structure is named by its asset's file stem, `timber-cottage`, and a
+//! thing in it by `(instance, element)` for a collider or `(instance, joint)`
+//! for a door. The [`TABLE`] names the slice's own things. Rules name the
+//! rest, so a generated house's doors and chests work with no row: a hinge or
+//! a slider is a door, a `chest_body` is a chest, and a breakable can be
+//! struck. A hit on terrain, a prop or anything else unnamed is no thing, but
+//! the ray still stopped there, so a wall hides what is behind it.
+//!
+//! State is keyed by placement, `"<structure>@<x>,<z>/<instance>"`, with the
+//! root's position rounded to the metre, so one asset placed twice keeps two
+//! of everything.
+use bevy::{ecs::system::SystemParam, prelude::*};
+
+use ashlar_bevy::prelude::{AshlarBreakables, AshlarBuilding, AshlarJoint};
+
+use super::{
+    Act, Containers, Inventory, ItemId, Locks, Stock, TextId, Thing, ThingKey,
+    breaking::STRIKES_DEFAULT,
+};
+use crate::walk::{HitKind, RayHit};
+
+/// One named thing: who it is, what it is called and what E does to it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Row {
+    /// The structure's asset file stem.
+    pub structure: &'static str,
+    /// The placement inside it.
+    pub instance: &'static str,
+    /// The element for a collider, the joint for a door.
+    pub part: &'static str,
+    /// What the label calls it.
+    pub name: &'static str,
+    /// What it is.
+    pub kind: RowKind,
+}
+
+/// What a named thing is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RowKind {
+    /// A door; `lock` names the item that opens it.
+    Door {
+        /// The key, if it is locked.
+        lock: Option<ItemId>,
+    },
+    /// A container with these contents.
+    Container(&'static [(ItemId, u32)]),
+    /// A book or note.
+    Read(TextId),
+    /// A breakable with no other use; how many strikes break it.
+    Break(u8),
+}
+
+/// A door with no lock.
+const DOOR: RowKind = RowKind::Door { lock: None };
+
+/// A door the keep's key opens.
+const KEEP_LOCK: RowKind = RowKind::Door {
+    lock: Some("keep-key"),
+};
+
+/// The slice's named things. What is not here is named by the rules in
+/// [`Resolver::thing`]: any hinge or slider is a door, any `chest_body` is a
+/// chest, and any breakable can be struck.
+pub const TABLE: &[Row] = &[
+    Row {
+        structure: "timber-cottage",
+        instance: "doors",
+        part: "front-door",
+        name: "Cottage door",
+        kind: DOOR,
+    },
+    Row {
+        structure: "timber-cottage",
+        instance: "doors",
+        part: "back-door",
+        name: "Back door",
+        kind: DOOR,
+    },
+    Row {
+        structure: "timber-cottage",
+        instance: "hall_chest",
+        part: CHEST,
+        name: "Hall chest",
+        kind: RowKind::Container(&[("candle", 2), ("twine", 1)]),
+    },
+    Row {
+        structure: "timber-cottage",
+        instance: "pantry_chest",
+        part: CHEST,
+        name: "Pantry chest",
+        kind: RowKind::Container(&[("bread", 2), ("apple", 3)]),
+    },
+    Row {
+        structure: "timber-cottage",
+        instance: "chamber_chest",
+        part: CHEST,
+        name: "Chamber chest",
+        kind: RowKind::Container(&[("keep-key", 1), ("coin", 7)]),
+    },
+    Row {
+        structure: "timber-cottage",
+        instance: "parlour_shelf",
+        part: "carcass",
+        name: "Parlour shelf",
+        kind: RowKind::Read("mill-ledger"),
+    },
+    Row {
+        structure: "timber-cottage",
+        instance: "landing_shelf",
+        part: "carcass",
+        name: "Landing shelf",
+        kind: RowKind::Read("wardens-note"),
+    },
+    Row {
+        structure: "keep-yard",
+        instance: "gate",
+        part: "leaf-west",
+        name: "Keep gate",
+        kind: KEEP_LOCK,
+    },
+    Row {
+        structure: "keep-yard",
+        instance: "gate",
+        part: "leaf-east",
+        name: "Keep gate",
+        kind: KEEP_LOCK,
+    },
+    Row {
+        structure: "keep-yard",
+        instance: "postern",
+        part: "leaf",
+        name: "Postern door",
+        kind: KEEP_LOCK,
+    },
+    Row {
+        structure: "keep-yard",
+        instance: "yard_gate",
+        part: "slide",
+        name: "Yard gate",
+        kind: DOOR,
+    },
+    Row {
+        structure: "keep-yard",
+        instance: "crate-1",
+        part: "body",
+        name: "Crate",
+        kind: RowKind::Container(&[("apple", 4)]),
+    },
+    Row {
+        structure: "keep-yard",
+        instance: "crate-2",
+        part: "body",
+        name: "Crate",
+        kind: RowKind::Container(&[("twine", 1), ("whetstone", 1)]),
+    },
+    Row {
+        structure: "keep-yard",
+        instance: "crate-3",
+        part: "body",
+        name: "Crate",
+        kind: RowKind::Container(&[("coin", 3)]),
+    },
+    Row {
+        structure: "keep-yard",
+        instance: "breach",
+        part: "wall",
+        name: "Loose wall",
+        kind: RowKind::Break(5),
+    },
+    Row {
+        structure: "keep-yard",
+        instance: "armoury_chest_a",
+        part: CHEST,
+        name: "Armoury chest",
+        kind: RowKind::Container(&[("whetstone", 2)]),
+    },
+    Row {
+        structure: "keep-yard",
+        instance: "armoury_chest_b",
+        part: CHEST,
+        name: "Armoury chest",
+        kind: RowKind::Container(&[]),
+    },
+    Row {
+        structure: "keep-yard",
+        instance: "chamber_chest",
+        part: CHEST,
+        name: "Warden's chest",
+        kind: RowKind::Container(&[("coin", 20), ("bread", 1)]),
+    },
+    Row {
+        structure: "keep-yard",
+        instance: "solar_shelf",
+        part: "carcass",
+        name: "Solar shelf",
+        kind: RowKind::Read("gate-orders"),
+    },
+];
+
+/// The element every storage chest's body is: the rule that makes any chest
+/// searchable with no row of its own.
+pub const CHEST: &str = "chest_body";
+
+/// What a container the table does not list may hold: it takes up to three
+/// picks of these, seeded by its state key.
+pub const LOOT: &[(ItemId, u32)] = &[
+    ("candle", 1),
+    ("twine", 1),
+    ("apple", 1),
+    ("bread", 1),
+    ("coin", 2),
+];
+
+/// The row for `key`, if the table names it.
+#[must_use]
+pub fn row(key: &ThingKey) -> Option<&'static Row> {
+    TABLE.iter().find(|row| {
+        row.structure == key.structure && row.instance == key.instance && row.part == key.part
+    })
+}
+
+/// How many strikes break `key`: its row's count, or [`STRIKES_DEFAULT`].
+#[must_use]
+pub fn strikes(key: &ThingKey) -> u8 {
+    match row(key).map(|row| row.kind) {
+        Some(RowKind::Break(count)) => count.max(1),
+        _ => STRIKES_DEFAULT,
+    }
+}
+
+/// The item that opens `key`'s lock, if it has one.
+#[must_use]
+pub fn lock(key: &ThingKey) -> Option<ItemId> {
+    match row(key).map(|row| row.kind) {
+        Some(RowKind::Door { lock }) => lock,
+        _ => None,
+    }
+}
+
+/// Where a root stands, for state keys.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Placement {
+    /// The structure's asset file stem, or the root's `Name`.
+    pub structure: String,
+    /// `"<structure>@<x>,<z>"`, the root's position rounded to whole metres.
+    pub at: String,
+}
+
+impl Placement {
+    /// The state key of `instance` in this placement.
+    #[must_use]
+    pub fn state(&self, instance: &str) -> String {
+        format!("{}/{instance}", self.at)
+    }
+}
+
+/// What names a root: its transform, its asset and its name.
+#[derive(SystemParam)]
+pub struct Placements<'w, 's> {
+    /// Every building root.
+    pub roots: Query<
+        'w,
+        's,
+        (
+            &'static GlobalTransform,
+            Option<&'static AshlarBuilding>,
+            Option<&'static Name>,
+        ),
+    >,
+    /// For a root's asset path.
+    pub server: Option<Res<'w, AssetServer>>,
+}
+
+impl Placements<'_, '_> {
+    /// Who `root` is and where it stands: the stem of its asset's path, or
+    /// its `Name` when it has no path, which is what tests use.
+    #[must_use]
+    pub fn of(&self, root: Entity) -> Option<Placement> {
+        let (transform, building, name) = self.roots.get(root).ok()?;
+        let from_path = building.and_then(|building| {
+            let path = self.server.as_ref()?.get_path(building.building.id())?;
+            let stem = path.path().file_stem()?.to_str()?;
+            // `timber-cottage.ashlar` has the stem `timber-cottage`; a double
+            // extension keeps only its first part.
+            Some(stem.split('.').next().unwrap_or(stem).to_owned())
+        });
+        let structure = from_path.or_else(|| name.map(|name| name.as_str().to_owned()))?;
+        Some(Placement {
+            at: placement_key(&structure, transform.translation()),
+            structure,
+        })
+    }
+}
+
+/// `"<structure>@<x>,<z>"`, with `x` and `z` rounded to whole metres.
+#[must_use]
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "a settlement's coordinates are a few hundred metres"
+)]
+pub fn placement_key(structure: &str, at: Vec3) -> String {
+    let (x, z) = (at.x.round() as i64, at.z.round() as i64);
+    format!("{structure}@{x},{z}")
+}
+
+/// What the resolver reads to name a hit: joints, roots, and the state that
+/// decides a door's lock and a chest's emptiness.
+#[derive(SystemParam)]
+pub struct Resolver<'w, 's> {
+    /// Every joint, with its parent root.
+    pub joints: Query<'w, 's, (&'static AshlarJoint, &'static ChildOf)>,
+    /// Who each root is.
+    pub placements: Placements<'w, 's>,
+    /// Each root's breakables.
+    pub breakables: Query<'w, 's, &'static AshlarBreakables>,
+    /// What is carried, for a lock's key.
+    pub inventory: Option<Res<'w, Inventory>>,
+    /// Which locks are open.
+    pub locks: Option<Res<'w, Locks>>,
+    /// What searched containers still hold.
+    pub containers: Option<Res<'w, Containers>>,
+}
+
+impl Resolver<'_, '_> {
+    /// The thing a hit met, with the entity `E` acts on: the joint for a door,
+    /// the root otherwise.
+    #[must_use]
+    pub fn thing(&self, hit: &RayHit) -> Option<(Thing, Entity)> {
+        let entity = Entity::try_from_bits(hit.owner)?;
+        match (hit.kind, hit.element.as_ref()) {
+            (HitKind::Moving, _) => self.door(entity).map(|thing| (thing, entity)),
+            (HitKind::Static, Some((instance, element))) => self
+                .static_thing(entity, instance, element)
+                .map(|thing| (thing, entity)),
+            _ => None,
+        }
+    }
+
+    /// A joint as a door, if it shuts.
+    fn door(&self, entity: Entity) -> Option<Thing> {
+        let (joint, parent) = self.joints.get(entity).ok()?;
+        if !joint.kind.shuts() {
+            return None;
+        }
+        let placement = self.placements.of(parent.parent())?;
+        let (instance, part) = joint.id.rsplit_once('/').unwrap_or(("", joint.id.as_str()));
+        let key = ThingKey {
+            structure: placement.structure.clone(),
+            instance: instance.to_owned(),
+            part: part.to_owned(),
+        };
+        let state = placement.state(instance);
+        let name = row(&key).map_or_else(|| door_name(part), |row| row.name.to_owned());
+        let unlocked = self
+            .locks
+            .as_ref()
+            .is_some_and(|locks| locks.unlocked.contains(&state));
+        #[allow(clippy::float_cmp, reason = "a shut target is exactly zero")]
+        let shut = joint.target == 0.0;
+        let act = match lock(&key) {
+            Some(item) if !unlocked => {
+                let carried = self
+                    .inventory
+                    .as_ref()
+                    .is_some_and(|inventory| inventory.0.count(item) > 0);
+                if carried { Act::Unlock } else { Act::Locked }
+            }
+            _ if shut => Act::Open,
+            _ => Act::Close,
+        };
+        Some(Thing {
+            key,
+            state,
+            name,
+            act: Some(act),
+            strike: false,
+            empty: false,
+        })
+    }
+
+    /// A building proxy as a thing, by the table and then the rules.
+    fn static_thing(&self, root: Entity, instance: &str, element: &str) -> Option<Thing> {
+        let placement = self.placements.of(root)?;
+        let key = ThingKey {
+            structure: placement.structure.clone(),
+            instance: instance.to_owned(),
+            part: element.to_owned(),
+        };
+        let state = placement.state(instance);
+        let strike = self
+            .breakables
+            .get(root)
+            .is_ok_and(|breakables| breakables.intact.contains(&format!("{instance}/{element}")));
+        let (name, act) = match row(&key).map(|row| (row.name, row.kind)) {
+            Some((_, RowKind::Door { .. })) => return None,
+            Some((name, RowKind::Container(_))) => (name.to_owned(), Some(Act::Search)),
+            Some((name, RowKind::Read(text))) => (name.to_owned(), Some(Act::Read(text))),
+            Some((name, RowKind::Break(_))) => (name.to_owned(), None),
+            None if element == CHEST => ("Chest".to_owned(), Some(Act::Search)),
+            None if strike => (humanize(instance), None),
+            None => {
+                debug!("nothing names {}/{instance}/{element}", placement.structure);
+                return None;
+            }
+        };
+        let empty = act == Some(Act::Search)
+            && self
+                .containers
+                .as_ref()
+                .and_then(|containers| containers.0.get(&state))
+                .map_or_else(|| contents(&state, &key).is_empty(), Stock::is_empty);
+        Some(Thing {
+            key,
+            state,
+            name,
+            act,
+            strike,
+            empty,
+        })
+    }
+}
+
+/// A door the table does not name: its joint's id when that says what it is,
+/// "Door" otherwise.
+fn door_name(part: &str) -> String {
+    if part.contains("door") || part.contains("gate") {
+        humanize(part)
+    } else {
+        "Door".to_owned()
+    }
+}
+
+/// What a container holds before its first search: its row's contents, or
+/// for a container the table does not list, up to three picks of [`LOOT`]
+/// seeded by its state key, so a given chest always holds the same things.
+#[must_use]
+pub fn contents(state: &str, key: &ThingKey) -> Stock {
+    let mut stock = Stock::default();
+    if let Some(row) = row(key) {
+        if let RowKind::Container(items) = row.kind {
+            for &(id, count) in items {
+                stock.add(id, count);
+            }
+        }
+        return stock;
+    }
+    let mut seed = fnv(state.as_bytes());
+    let picks = seed % 4;
+    for _ in 0..picks {
+        seed = fnv(&seed.to_le_bytes());
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "the remainder is less than the table's length"
+        )]
+        let (id, count) = LOOT[(seed % LOOT.len() as u64) as usize];
+        stock.add(id, count);
+    }
+    stock
+}
+
+/// An id as a name: `crate-2` is "Crate", `armoury_chest` is "Armoury chest".
+#[must_use]
+pub fn humanize(id: &str) -> String {
+    let words: Vec<&str> = id
+        .split(['-', '_', ' '])
+        .filter(|word| !word.is_empty() && !word.chars().all(|c| c.is_ascii_digit()))
+        .collect();
+    let mut name = words.join(" ");
+    if let Some(first) = name.get(..1) {
+        name.replace_range(..1, &first.to_uppercase());
+    }
+    name
+}
+
+/// FNV-1a, 64 bits: a hash that is the same on every build, unlike the
+/// standard library's.
+#[must_use]
+pub fn fnv(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}

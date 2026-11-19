@@ -11,9 +11,17 @@
 //!
 //! A game that has a physics engine reads the same components and builds the
 //! engine's colliders from them instead.
+//!
+//! The player runs by default and walks while `Shift` is held; `Caps Lock`
+//! keeps it walking. `Space` jumps. A game on top asks things of the walker
+//! through three resources and nothing else: [`WalkerGate`] freezes it or
+//! refuses a jump, [`MouseLook`] holds the mouse's speed and says whether the
+//! cursor is captured, and [`Walker::events`](crate::walk::Walker::events)
+//! says what the last step did. Once the world's manifest has loaded,
+//! [`fence`] keeps the feet inside the squares its chunks cover.
 use ashlar_bevy::prelude::{
     AshlarBroken, AshlarColliders, AshlarJoint, AshlarJointColliders, AshlarSpawnBeyond,
-    AshlarSpawned,
+    AshlarSpawned, AshlarWorld, WorldManifestAsset,
 };
 use bevy::{
     input::mouse::AccumulatedMouseMotion,
@@ -97,11 +105,68 @@ impl Player {
     }
 }
 
-/// Registers the collision world, the systems that fill it, and the player's
-/// movement.
+/// What the game asks of the walker. Absent or default, everything is allowed.
+#[derive(Resource, Clone, Copy, Debug, PartialEq)]
+pub struct WalkerGate {
+    /// A panel or a rest: no look, no movement, the cursor free.
+    pub frozen: bool,
+    /// Whether `Space` may jump.
+    pub jump: bool,
+}
+
+impl Default for WalkerGate {
+    fn default() -> Self {
+        Self {
+            frozen: false,
+            jump: true,
+        }
+    }
+}
+
+/// The mouse.
+#[derive(Resource, Clone, Copy, Debug, PartialEq)]
+pub struct MouseLook {
+    /// Radians a pixel; 0.0022.
+    pub sensitivity: f32,
+    /// Whether moving the mouse forward looks down.
+    pub invert_y: bool,
+    /// Whether the cursor was captured at the start of this frame, so the
+    /// click that captures it is not also a strike. Written only where there
+    /// is a window.
+    pub captured: bool,
+}
+
+impl Default for MouseLook {
+    fn default() -> Self {
+        Self {
+            sensitivity: 0.0022,
+            invert_y: false,
+            captured: false,
+        }
+    }
+}
+
+/// The slowest and fastest mouse look, radians a pixel.
+pub const SENSITIVITY: [f32; 2] = [0.0005, 0.01];
+
+/// What one press of `-` or `=` divides or multiplies the mouse's speed by.
+pub const SENSITIVITY_STEP: f32 = 1.1;
+
+/// How the player moves when nothing is held.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Gait {
+    /// Walk rather than run, as if `Shift` were held.
+    pub always_walk: bool,
+}
+
+/// Registers the collision world, the systems that fill it, the fence and
+/// the player's movement.
 pub fn plugin(app: &mut App) {
     app.init_resource::<Collisions>()
-        .add_systems(Update, drive_walker)
+        .init_resource::<WalkerGate>()
+        .init_resource::<MouseLook>()
+        .init_resource::<Gait>()
+        .add_systems(Update, (fence, drive_walker).chain())
         .add_systems(
             PostUpdate,
             (collect_roots, collect_joints)
@@ -169,11 +234,12 @@ pub fn collect_roots(
 pub const JOINT_REACH: f32 = 8.0;
 
 /// Place the proxies of every joint near the walker as this frame's moving
-/// shapes. A joint of a far root is skipped as its root is.
+/// shapes, each owned by its joint entity's bits so a ray can say which joint
+/// it met. A joint of a far root is skipped as its root is.
 pub fn collect_joints(
     mut collisions: ResMut<Collisions>,
     players: Query<&Player>,
-    joints: Query<(&GlobalTransform, &AshlarJointColliders, &ChildOf), With<AshlarJoint>>,
+    joints: Query<(Entity, &GlobalTransform, &AshlarJointColliders, &ChildOf), With<AshlarJoint>>,
     far: Query<(), With<AshlarSpawnBeyond>>,
 ) {
     let Some(player) = players.iter().next() else {
@@ -182,7 +248,7 @@ pub fn collect_joints(
     };
     let centre = player.walker.feet + Vec3::Y * (player.settings.height * 0.5);
     let mut moving = Vec::new();
-    for (transform, colliders, parent) in &joints {
+    for (entity, transform, colliders, parent) in &joints {
         if far.contains(parent.parent()) || transform.translation().distance(centre) > JOINT_REACH {
             continue;
         }
@@ -193,14 +259,61 @@ pub fn collect_joints(
                 .iter()
                 .map(|&p| at.transform_point3(p))
                 .collect();
-            moving.push(Shape::Points(points.into()));
+            moving.push((owner(entity), Shape::Points(points.into())));
         }
     }
-    collisions.0.set_moving(moving);
+    collisions.0.set_moving_owned(moving);
 }
 
-/// Mouse look, radians a pixel.
-const LOOK: f32 = 0.002;
+/// Set the collision world's limits from the loaded manifest, once: the box
+/// of every chunk's square, so a walker cannot run or jump off the edge of
+/// the world, where nothing lies below it and it would wait in the air.
+///
+/// The box is the chunks' bounds, not their union. That fences the
+/// settlement exactly, since its chunks fill a full rectangle. A world with a
+/// chunk missing from its rectangle, or an L-shaped one, leaves ground inside
+/// the fence with no terrain under it, and a jump there hangs in the air.
+pub fn fence(
+    mut collisions: ResMut<Collisions>,
+    worlds: Query<&AshlarWorld>,
+    manifests: Option<Res<Assets<WorldManifestAsset>>>,
+    mut done: Local<bool>,
+) {
+    if *done {
+        return;
+    }
+    let Some(manifests) = manifests else {
+        return;
+    };
+    let Some(manifest) = worlds
+        .iter()
+        .find_map(|world| manifests.get(&world.manifest))
+    else {
+        return;
+    };
+    let half = manifest.0.chunk_size * 0.5;
+    let squares = manifest.0.chunks.iter().map(|chunk| {
+        let [x, z] = chunk.center_xz;
+        ([x - half, z - half], [x + half, z + half])
+    });
+    let mut limits: Option<[Vec2; 2]> = None;
+    for (low, high) in squares {
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "a settlement a few hundred metres across fits an f32"
+        )]
+        let (low, high) = (
+            Vec2::new(low[0] as f32, low[1] as f32),
+            Vec2::new(high[0] as f32, high[1] as f32),
+        );
+        limits = Some(limits.map_or([low, high], |[min, max]| [min.min(low), max.max(high)]));
+    }
+    if let Some(limits) = limits {
+        info!("the walker is fenced inside {} to {}", limits[0], limits[1]);
+        collisions.0.set_limits(Some(limits));
+        *done = true;
+    }
+}
 
 /// The steepest the camera looks up or down, radians.
 const STEEPEST: f32 = 1.45;
@@ -208,10 +321,26 @@ const STEEPEST: f32 = 1.45;
 /// Metres a second the free camera flies, and with `Shift`.
 const FLIGHT: [f32; 2] = [8.0, 24.0];
 
+/// Grab the cursor for mouse look, or let it go.
+fn grab(cursor: &mut CursorOptions, grabbed: bool) {
+    if grabbed {
+        cursor.grab_mode = CursorGrabMode::Locked;
+        cursor.visible = false;
+    } else {
+        cursor.grab_mode = CursorGrabMode::None;
+        cursor.visible = true;
+    }
+}
+
 /// The keys, the mouse and the clock into a step of the walker, and the
 /// walker into the player's and the camera's transforms.
+///
+/// While [`WalkerGate::frozen`] holds, the walker steps with no input, so it
+/// slows to a stop, and the mouse neither looks nor captures. The cursor is
+/// let go once as the gate freezes and grabbed again as it thaws.
 #[allow(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "a Bevy system's parameters are its inputs"
 )]
 pub fn drive_walker(
@@ -220,27 +349,65 @@ pub fn drive_walker(
     buttons: Option<Res<ButtonInput<MouseButton>>>,
     motion: Option<Res<AccumulatedMouseMotion>>,
     collisions: Res<Collisions>,
+    gate: Option<Res<WalkerGate>>,
+    look: Option<ResMut<MouseLook>>,
+    gait: Option<ResMut<Gait>>,
     mut players: Query<(&mut Player, &mut Transform), Without<SliceCamera>>,
     mut cameras: Query<&mut Transform, With<SliceCamera>>,
     mut cursors: Query<&mut CursorOptions, With<PrimaryWindow>>,
+    mut was_frozen: Local<bool>,
 ) {
     let held = |key: KeyCode| keys.as_ref().is_some_and(|keys| keys.pressed(key));
     let pressed = |key: KeyCode| keys.as_ref().is_some_and(|keys| keys.just_pressed(key));
+    let gate = gate.as_deref().copied().unwrap_or_default();
+    let mut look = look;
+    let mut mouse = look.as_deref().copied().unwrap_or_default();
+    let (freezes, thaws) = (gate.frozen && !*was_frozen, !gate.frozen && *was_frozen);
+    *was_frozen = gate.frozen;
     let mut grabbed = false;
+    let mut window = false;
     for mut cursor in &mut cursors {
-        if buttons
-            .as_ref()
-            .is_some_and(|b| b.just_pressed(MouseButton::Left))
-        {
-            cursor.grab_mode = CursorGrabMode::Locked;
-            cursor.visible = false;
-        }
-        if pressed(KeyCode::Escape) {
-            cursor.grab_mode = CursorGrabMode::None;
-            cursor.visible = true;
+        window = true;
+        mouse.captured = cursor.grab_mode != CursorGrabMode::None;
+        if freezes {
+            grab(&mut cursor, false);
+        } else if thaws {
+            grab(&mut cursor, true);
+        } else if !gate.frozen {
+            if buttons
+                .as_ref()
+                .is_some_and(|b| b.just_pressed(MouseButton::Left))
+            {
+                grab(&mut cursor, true);
+            }
+            if pressed(KeyCode::Escape) {
+                grab(&mut cursor, false);
+            }
         }
         grabbed |= cursor.grab_mode != CursorGrabMode::None;
     }
+    if pressed(KeyCode::Minus) {
+        mouse.sensitivity /= SENSITIVITY_STEP;
+    }
+    if pressed(KeyCode::Equal) {
+        mouse.sensitivity *= SENSITIVITY_STEP;
+    }
+    mouse.sensitivity = mouse.sensitivity.clamp(SENSITIVITY[0], SENSITIVITY[1]);
+    if let Some(look) = look.as_mut() {
+        let captured = if window {
+            mouse.captured
+        } else {
+            look.captured
+        };
+        look.set_if_neq(MouseLook { captured, ..mouse });
+    }
+    let mut gait = gait;
+    if pressed(KeyCode::CapsLock)
+        && let Some(gait) = gait.as_mut()
+    {
+        gait.always_walk = !gait.always_walk;
+    }
+    let always_walk = gait.as_deref().is_some_and(|gait| gait.always_walk);
     let dt = time.delta_secs();
     for (mut player, mut transform) in &mut players {
         let player = &mut *player;
@@ -257,11 +424,14 @@ pub fn drive_walker(
             player.landing = None;
         }
         let mut input = WalkInput::default();
-        if player.controlled {
+        let shift = held(KeyCode::ShiftLeft) || held(KeyCode::ShiftRight);
+        if player.controlled && !gate.frozen {
             if grabbed && let Some(motion) = motion.as_ref() {
-                player.walker.yaw -= motion.delta.x * LOOK;
-                player.walker.pitch =
-                    (player.walker.pitch - motion.delta.y * LOOK).clamp(-STEEPEST, STEEPEST);
+                let up = if mouse.invert_y { -1.0 } else { 1.0 };
+                player.walker.yaw -= motion.delta.x * mouse.sensitivity;
+                player.walker.pitch = (player.walker.pitch
+                    - up * motion.delta.y * mouse.sensitivity)
+                    .clamp(-STEEPEST, STEEPEST);
             }
             let axis = |plus: [KeyCode; 2], minus: [KeyCode; 2]| {
                 f32::from(u8::from(plus.into_iter().any(held)))
@@ -276,11 +446,14 @@ pub fn drive_walker(
                     [KeyCode::KeyD, KeyCode::ArrowRight],
                     [KeyCode::KeyA, KeyCode::ArrowLeft],
                 ),
-                run: held(KeyCode::ShiftLeft) || held(KeyCode::ShiftRight),
+                run: !(shift || always_walk),
             };
             if pressed(KeyCode::KeyF) {
                 player.flying = !player.flying;
                 player.flight = player.walker.eye(&player.settings);
+            }
+            if !player.flying && gate.jump && pressed(KeyCode::Space) {
+                player.walker.press_jump(&player.settings);
             }
         }
         if player.flying {
@@ -288,7 +461,7 @@ pub fn drive_walker(
             let rise = f32::from(u8::from(held(KeyCode::Space)))
                 - f32::from(u8::from(held(KeyCode::KeyC)));
             let wish = turn * Vec3::new(input.right, 0.0, -input.forward) + Vec3::Y * rise;
-            let speed = FLIGHT[usize::from(input.run)];
+            let speed = FLIGHT[usize::from(shift)];
             player.flight += wish.normalize_or_zero() * speed * dt;
             input = WalkInput::default();
         }
