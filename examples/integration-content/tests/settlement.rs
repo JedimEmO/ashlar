@@ -1,9 +1,9 @@
 //! The settlement holds the numbers the game is built on: how far it streams,
 //! where its doors and its bridge stand, and that its road is walkable.
 //!
-//! Every test but the last generates the world and nothing else, so it needs
-//! no kernel run and no bake. The last cooks the whole content step and is
-//! ignored; run it in release.
+//! Every test but two generates the world and nothing else, so it needs no
+//! kernel run and no bake. The keep's chimney test meshes the keep yard. The
+//! last cooks the whole content step and is ignored; run it in release.
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
@@ -15,8 +15,9 @@ use ashlar_world::{GeneratedWorld, StructurePad, generate_world, parse_manifest_
 use integration_content::houses::{self, HOUSE_DOORS, SITES};
 use integration_content::settlement::{
     self, BRIDGE, BRIDGE_DECK, CHUNK_SIZE, COTTAGE_DOOR, COTTAGE_DOORSTEP, COTTAGE_PLOT,
-    FAR_DISTANCE, GREEN, GREEN_DOOR, KEEP, KEEP_DOORSTEP, KEEP_GATE, KEEP_PAD, KEEP_PLOT,
-    LOAD_DISTANCE, SPAWN, UNLOAD_DISTANCE, WALK, bridge_along, green_doorstep_local, spec,
+    FAR_DISTANCE, GREEN, GREEN_DOOR, KEEP, KEEP_CHIMNEY, KEEP_DOORSTEP, KEEP_GATE, KEEP_PAD,
+    KEEP_PLOT, LOAD_DISTANCE, SPAWN, UNLOAD_DISTANCE, WALK, bridge_along, green_doorstep_local,
+    spec,
 };
 use integration_content::{
     CookOptions, IMPOSTOR_TREES, ROCK_REACH, ROCKS, SMALL_PROPS, SMALL_REACH, TREE_REACH,
@@ -200,6 +201,59 @@ fn the_keep_stands_two_metres_above_its_natural_ground() {
         KEEP_PAD - ground
     );
     assert!((placed(world(), "keep")[1] - KEEP_PAD).abs() < 1e-9);
+}
+
+/// The game hangs the keep's smoke at [`KEEP_CHIMNEY`] without reading the
+/// keep, so the number has to be where the chimney is. A ray straight down
+/// through the middle of the chimney stack's proxy meets the top of the
+/// chimney; placed as the world places the keep, that is the constant.
+#[test]
+fn the_keeps_chimney_top_is_where_the_settlement_says() {
+    use ashlar::glam::{DQuat, DVec3};
+    use ashlar_manifold::{ManifoldMesher, mesh_building};
+
+    let yard = ashlar_showcase::yard::building().expect("the keep yard builds");
+    let meshed = mesh_building(&yard, &ManifoldMesher::default()).expect("the keep yard meshes");
+    let colliders = meshed.colliders();
+    let stack = colliders
+        .iter()
+        .find(|collider| collider.element == "chimney_stack")
+        .expect("the keep's chimney stack has a proxy");
+    let low = stack
+        .solid
+        .vertices
+        .iter()
+        .copied()
+        .fold(DVec3::INFINITY, DVec3::min);
+    let high = stack
+        .solid
+        .vertices
+        .iter()
+        .copied()
+        .fold(DVec3::NEG_INFINITY, DVec3::max);
+    let middle = 0.5 * (low + high);
+    let hit = meshed
+        .pick_ray(DVec3::new(middle.x, high.y + 10.0, middle.z), DVec3::NEG_Y)
+        .expect("the ray meets the keep");
+    assert!(
+        hit.picked.element.starts_with("chimney_"),
+        "the ray down the chimney meets {} first",
+        hit.picked.element
+    );
+    let keep = world()
+        .manifest
+        .chunks
+        .iter()
+        .flat_map(|chunk| &chunk.structures)
+        .find(|structure| structure.id == "keep")
+        .expect("the world places the keep");
+    let [x, y, z, w] = keep.rotation;
+    let top = DVec3::from(keep.translation) + DQuat::from_xyzw(x, y, z, w) * hit.point;
+    let off = top.distance(DVec3::from(KEEP_CHIMNEY));
+    assert!(
+        off < 0.05,
+        "the chimney's top is at {top:.3}, {off:.3} m from KEEP_CHIMNEY {KEEP_CHIMNEY:?}"
+    );
 }
 
 #[test]

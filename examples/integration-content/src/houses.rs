@@ -21,9 +21,10 @@ use anyhow::{Context, Result};
 use ashlar::furnish::Furnished;
 use ashlar::glam::DVec3;
 use ashlar::layout::{DoorOutcome, GeneratedBuilding, HouseSize, LotSpec};
+use ashlar::occlusion::OccluderBvh;
 use ashlar::prop::Prop;
 use ashlar::roof::RoofSpec;
-use ashlar::{Building, Pose};
+use ashlar::{Building, Element, Geometry, Instance, Part, Pose, UvMode};
 use ashlar_manifold::{ManifoldMesher, mesh_building};
 use ashlar_organic::{IvyHost, IvySpec, grow_ivy};
 use ashlar_showcase::parametric::{self, furnished_house, village_spec};
@@ -252,8 +253,11 @@ pub struct House {
     pub generated: GeneratedBuilding,
     /// What each room was given.
     pub furnished: Furnished,
-    /// The building with its furniture, which the content step cooks.
+    /// The building with its furniture and its chimney stacks, which the
+    /// content step cooks.
     pub building: Building,
+    /// The chimney stacks over its fires, in [`Self::building`] already.
+    pub stacks: Vec<Stack>,
     /// The plot that places it.
     pub plot: Plot,
 }
@@ -268,7 +272,10 @@ impl House {
         let spec = spec_of(site.id)?;
         let (generated, furnished, building) =
             furnished_house(&spec).with_context(|| format!("generating {}", site.id))?;
-        let building = slice_colliders(building)?;
+        let meshed = mesh_building(&generated.building, &ManifoldMesher::default())
+            .with_context(|| format!("meshing {} for its chimneys", site.id))?;
+        let stacks = stacks(site.id, &furnished, &OccluderBvh::from_meshed(&meshed))?;
+        let building = slice_colliders(with_stacks(building, &stacks)?)?;
         Ok(Self {
             site,
             plot: plot(&site)?,
@@ -276,6 +283,7 @@ impl House {
             generated,
             furnished,
             building,
+            stacks,
         })
     }
 
@@ -322,9 +330,11 @@ impl House {
     /// What [`Self::ivy`] grows, and over what: the spec and the meshed house
     /// as its host, or `None` for a house without ivy.
     ///
-    /// The roots are found by ray, as the showcase's `ivy::front_roots`
-    /// finds them, from 2 m outside the named face; see [`roots`]. Stems
-    /// reach 4.5 m, stop 0.3 m under the eaves, and spend 24 m in all.
+    /// The host is the house without its furniture and with its chimney
+    /// stacks, so ivy sees the stacks. The roots are found by ray, as the
+    /// showcase's `ivy::front_roots` finds them, from 2 m outside the named
+    /// face; see [`roots`]. Stems reach 4.5 m, stop 0.3 m under the eaves,
+    /// and spend 24 m in all.
     ///
     /// # Errors
     ///
@@ -333,7 +343,8 @@ impl House {
         if self.site.ivy == IvyPlan::None {
             return Ok(None);
         }
-        let meshed = mesh_building(&self.generated.building, &ManifoldMesher::default())
+        let stacked = with_stacks(self.generated.building.clone(), &self.stacks)?;
+        let meshed = mesh_building(&stacked, &ManifoldMesher::default())
             .with_context(|| format!("meshing {} for its ivy", self.site.id))?;
         let host = IvyHost::from_meshed(&meshed);
         let [low, high] = self.spec.footprint.bounds();
@@ -361,6 +372,156 @@ impl House {
             .into_iter()
             .collect())
     }
+}
+
+/// A chimney stack's side, metres: a square shaft.
+pub const STACK_SIDE: f64 = 0.55;
+/// A chimney cap's side and depth, metres: a slab over the shaft.
+pub const CAP: [f64; 2] = [0.70, 0.08];
+/// How far the cap's top stands over the roof's surface at the stack's
+/// middle, metres.
+pub const STACK_ABOVE_ROOF: f64 = 1.0;
+/// How far the foot of a stack goes into the roof under its middle, metres.
+pub const STACK_INTO_ROOF: f64 = 0.4;
+/// Two fires closer than this in plan share one stack, metres.
+pub const SHARED_FLUE: f64 = 1.2;
+
+/// One chimney stack on a house's roof, in the house's own frame.
+///
+/// A stack stands over each household hearth and range, from
+/// [`STACK_INTO_ROOF`] inside the roof to [`STACK_ABOVE_ROOF`] over it, and
+/// two fires within [`SHARED_FLUE`] of each other share one. It is honest
+/// from outside, where its smoke is seen. The flue through the storeys over
+/// the fire is not built, so a room upstairs over a hearth has no breast.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stack {
+    /// Its placement's id and its part's, `"{house}:chimney-{n}"`.
+    pub id: String,
+    /// The placements of the fires it serves.
+    pub fires: Vec<String>,
+    /// The middle of the cap's top face: the placement's origin, so smoke
+    /// starts there with no offset.
+    pub top: [f64; 3],
+    /// The roof's height under the stack's middle, cast down onto the house
+    /// without its stacks.
+    pub roof: f64,
+    /// The height of the shaft's foot.
+    pub foot: f64,
+}
+
+/// The middle of a fire's breast in its part's frame, `[x, z]`, for a
+/// household hearth or range; `None` for any other item. The breast stands
+/// on the wall at `z = 0` and reaches into the room along `+Z`.
+#[must_use]
+pub fn breast_middle(item: &str) -> Option<[f64; 2]> {
+    match item {
+        "hearth" => Some([0.0, 0.275]),
+        "range" => Some([0.0, 0.225]),
+        _ => None,
+    }
+}
+
+/// The stacks for `house`'s fires, over `roof`: the house meshed without
+/// furniture or stacks, in its own frame.
+///
+/// Each fire's stack stands over the middle of its breast; two fires within
+/// [`SHARED_FLUE`] share one over their midpoint. The roof's height comes from
+/// a ray cast straight down, and the foot goes [`STACK_INTO_ROOF`] under it,
+/// or deeper where the roof falls away under one of the shaft's corners, so
+/// no gap shows under the downhill face.
+///
+/// # Errors
+///
+/// A ray that meets no roof over a fire.
+pub fn stacks(house: &str, furnished: &Furnished, roof: &OccluderBvh) -> Result<Vec<Stack>> {
+    let mut fires: Vec<(Vec<String>, Vec<DVec3>)> = Vec::new();
+    for placed in furnished.rooms.iter().flat_map(|room| &room.placed) {
+        let Some([x, z]) = breast_middle(&placed.item) else {
+            continue;
+        };
+        let middle = placed.pose.transform_point(DVec3::new(x, 0.0, z));
+        let near = |at: &DVec3| (at.x - middle.x).hypot(at.z - middle.z) <= SHARED_FLUE;
+        match fires.iter_mut().find(|(_, ats)| ats.iter().all(near)) {
+            Some((ids, ats)) => {
+                ids.push(placed.instance.clone());
+                ats.push(middle);
+            }
+            None => fires.push((vec![placed.instance.clone()], vec![middle])),
+        }
+    }
+    let height = |x: f64, z: f64| -> Result<f64> {
+        const FROM: f32 = 60.0;
+        #[expect(clippy::cast_possible_truncation, reason = "a house's metres")]
+        let origin = ashlar::glam::Vec3::new(x as f32, FROM, z as f32);
+        let hit = roof
+            .closest_hit(origin, ashlar::glam::Vec3::NEG_Y, 2.0 * FROM)
+            .with_context(|| format!("{house}: no roof over [{x:.2}, {z:.2}]"))?;
+        Ok(f64::from(FROM - hit))
+    };
+    let half = 0.5 * STACK_SIDE;
+    let mut out = Vec::with_capacity(fires.len());
+    for (n, (ids, ats)) in fires.into_iter().enumerate() {
+        #[expect(clippy::cast_precision_loss, reason = "one fire or two")]
+        let middle = ats.iter().copied().sum::<DVec3>() / ats.len() as f64;
+        let over = height(middle.x, middle.z)?;
+        let mut lowest = over;
+        for (dx, dz) in [(-half, -half), (half, -half), (half, half), (-half, half)] {
+            lowest = lowest.min(height(middle.x + dx, middle.z + dz)?);
+        }
+        out.push(Stack {
+            id: format!("{house}:chimney-{n}"),
+            fires: ids,
+            top: [middle.x, over + STACK_ABOVE_ROOF, middle.z],
+            roof: over,
+            foot: (over - STACK_INTO_ROOF).min(lowest - 0.1),
+        });
+    }
+    Ok(out)
+}
+
+/// `building` with each of `stacks` added: a part and a placement each,
+/// named by its id, in the roof's merge group.
+///
+/// The shaft wears the house's `dressing` slot, the plinth's stone, and the
+/// cap its `sill` slot, the stone the window sills are cut from. The house's
+/// `trim` is paint or oak, and neither belongs on top of a flue. Both are
+/// kept at every level of detail, as the showcase
+/// villa keeps its chimney, because a stack stands on the skyline. In the
+/// roof's group the shaft is unioned with the roof, so the part of it inside
+/// the roof is cut away and the stack hides with the roof when a game cuts
+/// the storeys.
+///
+/// # Errors
+///
+/// The building does not rebuild.
+pub fn with_stacks(building: Building, stacks: &[Stack]) -> Result<Building> {
+    let mut recipe = building.into_recipe();
+    for stack in stacks {
+        let [cap_side, cap_depth] = CAP;
+        let depth = stack.top[1] - stack.foot;
+        let half = 0.5 * STACK_SIDE;
+        // The shaft runs up into the cap, so the union has no face where the
+        // two meet.
+        let shaft = Geometry::cuboid([STACK_SIDE, depth - 0.5 * cap_depth, STACK_SIDE])
+            .placed(Pose::at([-half, -depth, -half]));
+        let cap = Geometry::chamfered_cuboid([cap_side, cap_depth, cap_side], 0.01)
+            .placed(Pose::at([-0.5 * cap_side, -cap_depth, -0.5 * cap_side]));
+        let part = Part::builder(&stack.id)
+            .element(
+                Element::new("stack", shaft, "dressing")
+                    .uv(UvMode::Box)
+                    .far(),
+            )
+            .element(Element::new("cap", cap, "sill").uv(UvMode::Box).far())
+            .build()?;
+        recipe.parts.push(part);
+        recipe.instances.push(
+            Instance::new(&stack.id, &stack.id)
+                .placed(Pose::at(stack.top))
+                .group("roof"),
+        );
+    }
+    Ok(recipe.build()?)
 }
 
 /// `building` with the colliders the slice's walker needs added: every room's

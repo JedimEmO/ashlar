@@ -383,6 +383,190 @@ fn every_ceiling_proxy_stays_inside_its_house() {
     }
 }
 
+/// The stack placements of a house's building: each `:chimney-` placement's
+/// id and pose.
+fn stack_placements(building: &Building) -> Vec<(&str, ashlar::Pose)> {
+    building
+        .recipe()
+        .instances
+        .iter()
+        .filter(|instance| instance.id.contains(":chimney-"))
+        .map(|instance| (instance.id.as_str(), instance.pose))
+        .collect()
+}
+
+/// Plan distance between two points, `[x, z]` of each.
+fn plan_distance(a: DVec3, b: DVec3) -> f64 {
+    (a.x - b.x).hypot(a.z - b.z)
+}
+
+/// Every hearth and range has a stack over it, found the way a game finds it:
+/// a `:chimney-` placement in the cooked building, within 0.35 m in plan of
+/// the middle of the fire's breast. The breast is read from its own proxy,
+/// not from the rule that placed the stack. Two fires may share one stack
+/// within [`houses::SHARED_FLUE`], and then the stack says it serves both.
+#[test]
+fn every_fire_of_every_house_has_a_stack_over_it() {
+    let mut failures = Vec::new();
+    for house in built() {
+        let meshed = mesh_building(&house.building, &ManifoldMesher::default()).unwrap();
+        let stacks = stack_placements(&house.building);
+        assert!(!stacks.is_empty(), "{} has no stack", house.site.id);
+        let mut fires = 0;
+        for collider in meshed.colliders() {
+            let is_fire = collider.element == "breast"
+                && (collider.instance.contains("-hearth-")
+                    || collider.instance.contains("-range-"));
+            if !is_fire {
+                continue;
+            }
+            fires += 1;
+            let low = collider
+                .solid
+                .vertices
+                .iter()
+                .copied()
+                .fold(DVec3::INFINITY, DVec3::min);
+            let high = collider
+                .solid
+                .vertices
+                .iter()
+                .copied()
+                .fold(DVec3::NEG_INFINITY, DVec3::max);
+            let middle = 0.5 * (low + high);
+            let Some((id, distance)) = stacks
+                .iter()
+                .map(|(id, pose)| (*id, plan_distance(pose.translation, middle)))
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+            else {
+                continue;
+            };
+            let shared = house
+                .stacks
+                .iter()
+                .find(|stack| stack.id == id)
+                .is_some_and(|stack| {
+                    stack.fires.len() > 1 && stack.fires.contains(&collider.instance)
+                });
+            if !(distance <= 0.35 || (shared && distance <= houses::SHARED_FLUE)) {
+                failures.push(format!(
+                    "{}: {}'s nearest stack {id} is {distance:.2} m off",
+                    house.site.id, collider.instance
+                ));
+            }
+        }
+        // A living room's hearth and a kitchen's range in every house.
+        assert!(fires >= 2, "{}: {fires} fires", house.site.id);
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// Each stack stands through its roof and not into the house under it. Cast
+/// straight down onto the house meshed without its stacks, the roof under a
+/// stack's middle is a metre, give or take 0.15 m, under the cap's top, and
+/// the shaft's foot is at least 0.3 m under that surface. Under each of the
+/// shaft's corners the roof is above the foot too, so no gap shows under a
+/// downhill face, and the foot stays above the top of the walls, so it never
+/// reaches into a room.
+#[test]
+fn every_stack_stands_through_its_roof() {
+    let mut failures = Vec::new();
+    for house in built() {
+        let bare = mesh_building(&house.generated.building, &ManifoldMesher::default()).unwrap();
+        let roof_at = |x: f64, z: f64| {
+            bare.pick_ray(DVec3::new(x, 60.0, z), DVec3::NEG_Y)
+                .map(|hit| hit.point.y)
+        };
+        let eave = house
+            .building
+            .recipe()
+            .instances
+            .iter()
+            .find(|instance| instance.id == "roof")
+            .unwrap()
+            .pose
+            .translation
+            .y;
+        for (id, pose) in stack_placements(&house.building) {
+            let part = house.building.part(id).unwrap();
+            let shaft = part.elements.iter().find(|e| e.id == "stack").unwrap();
+            let [low, high] = shaft.geometry.bounds().unwrap();
+            let foot = pose.translation.y + low.y;
+            let top = pose.translation;
+            let Some(roof) = roof_at(top.x, top.z) else {
+                failures.push(format!("{id}: no roof under its middle"));
+                continue;
+            };
+            let under = top.y - roof;
+            if !(0.85..=1.15).contains(&under) {
+                failures.push(format!(
+                    "{id}: the roof is {under:.3} m under the cap's top"
+                ));
+            }
+            if roof - foot < 0.3 {
+                failures.push(format!(
+                    "{id}: the foot is {:.3} m under the roof",
+                    roof - foot
+                ));
+            }
+            for (x, z) in [
+                (low.x, low.z),
+                (high.x, low.z),
+                (high.x, high.z),
+                (low.x, high.z),
+            ] {
+                let corner = roof_at(top.x + x, top.z + z);
+                if corner.is_none_or(|y| y <= foot) {
+                    failures.push(format!(
+                        "{id}: the roof under [{x}, {z}] is {corner:?}, the foot {foot:.3}"
+                    ));
+                }
+            }
+            if foot <= eave {
+                failures.push(format!(
+                    "{id}: the foot {foot:.3} is under the eave at {eave:.3}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// The dressed and furnished houses with their stacks mesh with no coplanar
+/// overlap, unfiltered, as `ashlar-manifold`'s generated-building test holds
+/// for houses without stacks.
+#[test]
+fn the_houses_with_stacks_fight_nothing_for_depth() {
+    let mut wrong = Vec::new();
+    for house in built() {
+        assert!(!house.stacks.is_empty(), "{} has no stack", house.site.id);
+        let meshed = mesh_building(&house.building, &ManifoldMesher::default()).unwrap();
+        for overlap in meshed.coplanar_overlaps() {
+            wrong.push(format!(
+                "{}: {} ({}) and {} ({}) share {:.5} m^2 at {:.3}",
+                house.site.id,
+                overlap.first,
+                overlap.first_binding.material,
+                overlap.second,
+                overlap.second_binding.material,
+                overlap.area,
+                overlap.point
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// `building` without its chimney stacks, for weighing what they cost.
+fn without_stacks(building: &Building) -> Building {
+    let mut recipe = building.clone().into_recipe();
+    recipe
+        .instances
+        .retain(|instance| !instance.id.contains(":chimney-"));
+    recipe.parts.retain(|part| !part.id.contains(":chimney-"));
+    recipe.build().unwrap()
+}
+
 /// What one cooked house costs: pieces near and far, joints, level-0
 /// triangles and bytes.
 #[derive(Debug)]
@@ -429,13 +613,35 @@ fn each_house_costs_what_the_design_allows() {
     let ladder = LodPolicy::ladder();
     let mut over = Vec::new();
     for house in built() {
-        let path = format!("{}.ashlar", house.site.id);
-        let written = content
-            .write_building_with_props(&path, &house.building, &ladder, &house.props().unwrap())
-            .unwrap();
-        let cooked = CookedBuilding::read(&std::fs::read(root.join(&path)).unwrap()).unwrap();
-        let cost = cost(&cooked, written.bytes);
-        println!("{}: {cost:?}", house.site.id);
+        let cook = |name: &str, building: &Building| {
+            let path = format!("{name}.ashlar");
+            let written = content
+                .write_building_with_props(&path, building, &ladder, &house.props().unwrap())
+                .unwrap();
+            let cooked = CookedBuilding::read(&std::fs::read(root.join(&path)).unwrap()).unwrap();
+            let levels: Vec<usize> = (0..cooked.levels.len())
+                .map(|level| cooked.pieces(level).count())
+                .collect();
+            (cost(&cooked, written.bytes), levels)
+        };
+        let (cost, levels) = cook(house.site.id, &house.building);
+        let (bare, bare_levels) = cook(
+            &format!("{}-bare", house.site.id),
+            &without_stacks(&house.building),
+        );
+        println!("{}: {cost:?}, without its stacks {bare:?}", house.site.id);
+        // Each stack is a shaft and a cap, unioned with the roof, so it may
+        // add at most two pieces to any level.
+        let stacks = house.stacks.len();
+        assert_eq!(levels.len(), bare_levels.len());
+        for (level, (with, without)) in levels.iter().zip(&bare_levels).enumerate() {
+            assert!(
+                *with <= without + 2 * stacks,
+                "{}'s {stacks} stacks add {} pieces to level {level}",
+                house.site.id,
+                with.saturating_sub(*without)
+            );
+        }
         // The design's ceilings were 220 near, 55 far and 900 KB. The
         // generator merges each storey's trim into its batches (frames,
         // sills, stools, curtains, shutters, baseboards, casings, ceilings
@@ -445,9 +651,10 @@ fn each_house_costs_what_the_design_allows() {
         // frames that stand in from level 1, the stair's 20 pieces and the
         // roof's. The farmhouse measured 219 near and 67 far, the stone house
         // 284 and 92 and, with its ivy, 1.12 MB, the mansard brick house 274
-        // and 104. These ceilings are the worst of them and a tenth more.
-        if cost.near > 313
-            || cost.far > 115
+        // and 104. These ceilings are the worst of them and a tenth more,
+        // and then two pieces a level for each chimney stack.
+        if cost.near > 313 + 2 * stacks * levels.len()
+            || cost.far > 115 + 2 * stacks * levels.len()
             || cost.joints > 8
             || cost.triangles > 60_000
             || cost.bytes > 1_230_000

@@ -56,6 +56,11 @@ pub const COTTAGE: [f64; 2] = [86.0, 100.0];
 pub const KEEP: [f64; 2] = [244.0, 72.0];
 /// The keep yard's pad: the natural ground at [`KEEP`] plus 2.0 m, measured.
 pub const KEEP_PAD: f64 = 4.55;
+/// The top of the keep's chimney in the world: the middle of its cope's top,
+/// between the two flues, where its smoke leaves. Measured once from the
+/// meshed keep yard as the settlement places it, as [`BRIDGE_DECK`] is, so
+/// the game can hang smoke there without reading the keep.
+pub const KEEP_CHIMNEY: [f64; 3] = [249.3, 18.227, 66.26];
 
 /// The doorsteps: the world `[x, z]` 0.6 m out from the foot of the steps in
 /// front of each door, on the ground where the road ends.
