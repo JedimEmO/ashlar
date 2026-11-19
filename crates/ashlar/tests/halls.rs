@@ -4,6 +4,8 @@
 //! side is 2.4 m across and no more than 2.2 times as long as it is wide.
 #![allow(clippy::cast_precision_loss, reason = "seed and room counts are small")]
 
+use std::fmt::Write as _;
+
 use ashlar::layout::{GeneratedBuilding, HouseSize, generate, seeded_house};
 
 /// Least width across a hall's bounding box, in metres.
@@ -99,9 +101,10 @@ fn rooms_of_a_storey_share_their_coordinates_exactly() {
                 for pair in keys.windows(2) {
                     let ((s, a), (t, b)) = (pair[0], pair[1]);
                     if s == t && (b - a).abs() < 1e-6 {
-                        wrong.push_str(&format!(
-                            "{size:?} seed {seed} storey {s}: {a:?} and {b:?} on axis {axis}\n"
-                        ));
+                        let _ = writeln!(
+                            wrong,
+                            "{size:?} seed {seed} storey {s}: {a:?} and {b:?} on axis {axis}"
+                        );
                     }
                 }
             }
