@@ -359,13 +359,10 @@ pub fn materials() -> ashlar_surface::MaterialLibrary {
                                 strength: 0.3,
                                 roughness: 0.32,
                             }),
-                            // Over the whole atlas: a coat cannot follow the
-                            // gilt mask, so the gilt is metal and smooth in
-                            // the graph and the coat is thin everywhere.
-                            "library:book-cloth" => Some(ashlar_surface::ClearcoatProfile {
-                                strength: 0.15,
-                                roughness: 0.3,
-                            }),
+                            // `library:book-cloth` takes none: a coat cannot
+                            // follow the gilt or the hides over an atlas, and
+                            // a coat over cloth is a plastic cover. The gilt
+                            // is metal and smooth in the graph.
                             // Oiled, not varnished: a soft coat.
                             "library:joinery-oak" => Some(ashlar_surface::ClearcoatProfile {
                                 strength: 0.2,

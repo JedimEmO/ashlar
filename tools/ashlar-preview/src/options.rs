@@ -26,6 +26,11 @@ pub struct Options {
     /// `index.html` and a `manifest.tsv` of their triangles at each level.
     #[arg(long, conflicts_with_all = ["references", "recipe", "screenshot", "write_example", "scene"])]
     pub things: Option<PathBuf>,
+    /// Limit the things gallery to the sheets whose name holds one of these
+    /// comma-separated pieces (`bed`, `village-book-turn`): the stills only, with
+    /// no index and no manifest, for looking at one family while tuning it.
+    #[arg(long, value_delimiter = ',', requires = "things")]
+    pub things_only: Vec<String>,
     /// Limit the reference gallery to these comma-separated scenes.
     #[arg(long, value_delimiter = ',', requires = "references")]
     pub reference_scenes: Vec<String>,

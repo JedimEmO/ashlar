@@ -201,12 +201,29 @@ fn fit(extent: f64) -> f32 {
 /// # Errors
 ///
 /// What a family or a building refuses.
-#[allow(clippy::too_many_lines, reason = "four sheets of one family in order")]
 pub fn sheets() -> Result<Vec<Sheet>, ValidationError> {
+    sheets_of(&[])
+}
+
+/// The sheets of the families whose file name holds, or is held by, one of `only`
+/// (`bed`, `village-book-turn`); every family's when `only` is empty.
+///
+/// # Errors
+///
+/// What a family or a building refuses.
+#[allow(clippy::too_many_lines, reason = "four sheets of one family in order")]
+pub fn sheets_of(only: &[String]) -> Result<Vec<Sheet>, ValidationError> {
     let mut sheets = Vec::new();
     for family in families() {
         let id = family.id().to_owned();
         let name = file_name(&id);
+        if !only.is_empty()
+            && !only
+                .iter()
+                .any(|piece| name.contains(piece.as_str()) || piece.contains(name.as_str()))
+        {
+            continue;
+        }
         let request = ThingRequest::seeded(0);
         let thing = family.make(&request)?;
         let footprint = family.footprint(&request);

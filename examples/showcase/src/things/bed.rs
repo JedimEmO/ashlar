@@ -3,11 +3,16 @@
 //!
 //! The bedding is the point of these. The mattress and the pillows are cushions: a crown,
 //! a seam, ears pinched at a pillow's corners, button tufts in a mattress, a dent where a
-//! head lay. The sheet and the blanket are draped at cook time over what they fall on: the
-//! mattress, the rails and the boards. A made blanket is laid flat with the sheet turned
-//! down over its head; a slept-in one starts folded back across the bed and rucked, and
-//! falls in a heap toward the foot. All of it hangs inside the bed's footprint and out of
-//! its mattress and rails, measured on the cloth as made. The frame is joinery: rounded posts,
+//! head lay. A village bed's sheet and blanket are laid, not solved: placed on the mattress
+//! as the solver models it, over its sides and its foot, and stood off it by wrinkles that
+//! only ever add (ridges on the top, folds down the hang, a hem that wanders), because the
+//! solver hangs a stiff blanket off a bed as a flat plate. A made blanket has the sheet
+//! turned down over its head in a soft roll; a slept-in one was thrown back and lies askew
+//! in deeper ridges over a rucked sheet. The bunk's slept-in blanket and its curtain are
+//! draped by the solver. All of it hangs inside the bed's footprint and out of its mattress
+//! and rails, measured on the cloth as made. The frame is joinery: posts worn round at the
+//! head, rails, boards sawn to a low arch, a frame-and-panel headboard or turned finials,
+//! the post tops in end
 //! rails and boards, a frame-and-panel headboard or turned finials, the post tops in end
 //! grain.
 
@@ -48,7 +53,7 @@ const RAIL: f64 = 0.045;
 const RAIL_TOP: f64 = 0.36;
 /// How far a rail's outer face stands in from the posts': the sheet and a quilt hang in
 /// that room, side by side, inside the bed's footprint.
-const RAIL_IN: f64 = 0.045;
+const RAIL_IN: f64 = 0.06;
 /// Where the mattress lies: on the rails and the slats between them.
 const DECK: f64 = RAIL_TOP;
 /// The mattress's height.
@@ -194,7 +199,7 @@ impl BedShape {
 fn bed_posts(shape: &BedShape, segments: u32, detail: bool) -> Geometry {
     let (w, l, head) = (shape.width, shape.length, shape.head);
     let foot = shape.foot();
-    let r = 0.006;
+    let r = 0.012;
     let mut solids = Vec::new();
     let finial = shape.frame == "posted";
     for (x, z, top) in [
@@ -204,7 +209,23 @@ fn bed_posts(shape: &BedShape, segments: u32, detail: bool) -> Geometry {
         (w * 0.5 - POST, l - POST, foot),
     ] {
         let top = if finial && detail { top - 0.09 } else { top };
-        solids.push(rounded([x, 0.0, z], [x + POST, top, z + POST], r, segments));
+        if finial && detail {
+            solids.push(rounded([x, 0.0, z], [x + POST, top, z + POST], r, segments));
+        } else {
+            solids.push(rounded(
+                [x, 0.0, z],
+                [x + POST, top - 0.02, z + POST],
+                r,
+                segments,
+            ));
+            // The post's head: worn round, as a hand on it for years leaves it.
+            solids.push(rounded(
+                [x, top - 0.075, z],
+                [x + POST, top, z + POST],
+                0.03,
+                segments,
+            ));
+        }
         if finial && detail {
             // A turned finial: a neck, a ball and a button.
             let profile = vec![
@@ -234,7 +255,7 @@ fn bed_posts(shape: &BedShape, segments: u32, detail: bool) -> Geometry {
 fn bed_frame(shape: &BedShape, segments: u32, detail: bool) -> Geometry {
     let (w, l, head) = (shape.width, shape.length, shape.head);
     let foot = shape.foot();
-    let r = 0.006;
+    let r = 0.01;
     let mut solids = Vec::new();
     // Side rails, sunk into the posts.
     for x in [-w * 0.5 + RAIL_IN, w * 0.5 - RAIL_IN - RAIL] {
@@ -276,6 +297,15 @@ fn bed_frame(shape: &BedShape, segments: u32, detail: bool) -> Geometry {
                     segments,
                 ));
             }
+        } else if detail {
+            // One wide board, its top sawn to a low arch and every arris eased.
+            parts.push(arched_board(
+                [-w * 0.5 + POST - 0.01, w * 0.5 - POST + 0.01],
+                [y0, y1],
+                (0.045 + (y1 - y0) * 0.06).min(0.09),
+                z,
+                0.04,
+            ));
         } else {
             parts.push(rounded(
                 [-w * 0.5 + POST - 0.01, y0, z],
@@ -289,6 +319,24 @@ fn bed_frame(shape: &BedShape, segments: u32, detail: bool) -> Geometry {
     solids.extend(board(0.02, RAIL_TOP - 0.12, head - 0.06));
     solids.extend(board(l - POST + 0.02, RAIL_TOP - 0.12, foot - 0.04));
     Geometry::union_all(solids)
+}
+
+/// A board standing across the bed between `x`, from `y[0]` to a top that rises `rise` from
+/// its ends to `y[1]` at its middle, `thick` deep from `z`, its edges filleted.
+fn arched_board(x: [f64; 2], y: [f64; 2], rise: f64, z: f64, thick: f64) -> Geometry {
+    // Drawn in `[x, -y]` and stood up by a quarter turn about X, which takes the
+    // extrusion's depth to +Z.
+    let mut profile = vec![[x[0], -y[0]], [x[1], -y[0]]];
+    let steps = 14;
+    for k in 0..=steps {
+        let u = f64::from(k) / f64::from(steps);
+        // A flattened arch: most of the rise is taken near the ends, as a sawn bow is.
+        let lift = (1.0 - (2.0 * u - 1.0).powi(2)).powf(0.7);
+        profile.push([x[1] + (x[0] - x[1]) * u, -(y[1] - rise + rise * lift)]);
+    }
+    Geometry::extrude(profile, thick)
+        .with_cap_bevel(ashlar::CapBevel::fillet(0.008, 2))
+        .placed(Pose::at([0.0, 0.0, z]).rotated(DQuat::from_rotation_x(FRAC_PI_2)))
 }
 
 /// The mattress cushion, placed on the deck, and its seam path in the bed's frame.
@@ -390,50 +438,20 @@ fn mattress_collider(shape: &BedShape, grow: f64) -> Collider {
     }
 }
 
-/// What else the bedding falls on: the rails, the boards and the floor.
-fn frame_colliders(shape: &BedShape, grow: f64) -> Vec<Collider> {
+/// The two side rails as solids, grown by `grow`: the bedding hangs past them.
+fn rail_colliders(shape: &BedShape, grow: f64) -> Vec<Collider> {
     let (w, l) = (shape.width, shape.length);
-    let foot = shape.foot();
-    let mut colliders = Vec::new();
-    // A layer over the sheet falls on the rails grown by the sheet's thickness, so the two
-    // never rest on one plane.
-    for x in [
+    [
         -w * 0.5 + RAIL_IN + RAIL * 0.5,
         w * 0.5 - RAIL_IN - RAIL * 0.5,
-    ] {
-        colliders.push(Collider::RoundBox {
-            pose: Pose::at([x, RAIL_TOP - 0.08, l * 0.5]),
-            half: [RAIL * 0.5 + grow, 0.08 + grow, l * 0.5 - POST],
-            rounding: 0.006 + grow,
-        });
-    }
-    colliders.push(Collider::RoundBox {
-        pose: Pose::at([0.0, (RAIL_TOP + foot) * 0.5 - 0.06, l - POST * 0.5]),
-        half: [w * 0.5, (foot - RAIL_TOP) * 0.5 + 0.06, POST * 0.5],
-        rounding: 0.006,
-    });
-    colliders.push(Collider::RoundBox {
-        pose: Pose::at([0.0, shape.head * 0.5, POST * 0.5]),
-        half: [w * 0.5, shape.head * 0.5, POST * 0.5],
-        rounding: 0.006,
-    });
-    colliders.push(Collider::Plane {
-        point: [0.0, 0.0, 0.0],
-        normal: [0.0, 1.0, 0.0],
-    });
-    // The footprint's foot and head: cloth hangs inside them.
-    for (point, normal) in [
-        ([0.0, 0.0, l], [0.0, 0.0, -1.0]),
-        ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
-    ] {
-        colliders.push(Collider::Plane { point, normal });
-    }
-    // The sides have no wall. A sheet starts flat and wider than the bed, so a plane there
-    // would throw it, and a wall low enough that a falling flap's tip clears its top never
-    // reaches a hang: the bedding ends alongside the mattress. The rails stand far enough
-    // in that a sheet and a quilt hang side by side inside the footprint, and a drape that
-    // still passes a side is refused for the next one.
-    colliders
+    ]
+    .into_iter()
+    .map(|x| Collider::RoundBox {
+        pose: Pose::at([x, RAIL_TOP - 0.08, l * 0.5]),
+        half: [RAIL * 0.5 + grow, 0.08 + grow, l * 0.5 - POST],
+        rounding: 0.006 + grow,
+    })
+    .collect()
 }
 
 /// What a drape must keep to once solved, before a family takes it.
@@ -463,9 +481,8 @@ impl Fit {
     fn sheet(shape: &BedShape) -> Self {
         let mut solids = vec![(mattress_collider(shape, 0.0), -0.0005)];
         solids.extend(
-            frame_colliders(shape, 0.0)
+            rail_colliders(shape, 0.0)
                 .into_iter()
-                .take(2)
                 .map(|rail| (rail, -0.0005)),
         );
         Self {
@@ -581,235 +598,559 @@ fn fold_at(shape: &BedShape) -> f64 {
     z0 + 0.5
 }
 
-/// The sheet: a drape over the mattress. Made, it is laid straight and falls over the
-/// mattress's sides; slept in, it starts rucked, a quarter metre up and turned.
-fn sheet(shape: &BedShape) -> Result<Draped, ValidationError> {
-    let (half, z0, z1) = shape.mattress();
-    // Every start lies clear of the head and foot boards: a particle that starts inside a
-    // collider is thrown out of it and stretches the sheet.
-    let slept = shape.bedding == "slept-in";
-    let size = [half * 2.0 + 0.2, z1 - z0 - if slept { 0.24 } else { 0.012 }];
-    let top = DECK - 0.01 + MATTRESS;
-    let start = if slept {
-        // Turned a little, its near corner kept clear of the headboard as it swings.
-        Pose::at([-size[0] * 0.5 + 0.05, top + 0.12, z0 + 0.06])
-            .rotated(DQuat::from_rotation_y(-0.08))
-    } else {
-        Pose::at([-size[0] * 0.5, top + 0.02, z0 + 0.006])
-    };
-    let mut colliders = vec![mattress_collider(shape, 0.0)];
-    colliders.extend(frame_colliders(shape, 0.0));
-    let spec = ClothSpec {
-        size,
-        spacing: 0.08,
-        start,
-        colliders,
-        thickness: SHEET,
-        bend: 1e-3,
-        friction: 0.7,
-        rumple: slept.then_some(Rumple {
-            amplitude: 0.03,
-            wavelength: 0.3,
-        }),
-        steps: 260,
-        iterations: 14,
-        seed: shape.seed,
-        ..ClothSpec::default()
-    };
-    let quieter = |amplitude: f64| ClothSpec {
-        rumple: (amplitude > 0.0).then_some(Rumple {
-            amplitude,
-            wavelength: 0.3,
-        }),
-        steps: 320,
-        ..spec.clone()
-    };
-    let laid = Pose::at([-size[0] * 0.5, top + 0.02, z0 + 0.006]);
-    first_drape(
-        &Fit::sheet(shape),
-        vec![
-            spec.clone(),
-            quieter(0.015),
-            ClothSpec {
-                bend: spec.bend * 3.0,
-                ..quieter(0.015)
-            },
-            quieter(0.0),
-            ClothSpec {
-                start: laid,
-                rumple: Some(Rumple {
-                    amplitude: 0.01,
-                    wavelength: 0.3,
-                }),
-                ..quieter(0.0)
-            },
-            ClothSpec {
-                start: laid,
-                ..quieter(0.0)
-            },
-        ],
-    )
+/// A smooth step from 0 at `a` to 1 at `b`.
+fn smooth(a: f64, b: f64, x: f64) -> f64 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
-/// The blanket: made, laid flat from the turn-down to past the foot; slept in, folded back across the bed on a slant, rucked, falling toward the foot.
-fn blanket(shape: &BedShape) -> Result<Draped, ValidationError> {
-    // The longest overhang that hangs inside the footprint: a stiff wool blanket stands off
-    // the mattress's side as it falls, and how far is the drape's to say.
-    let mut last = None;
-    for overhang in [0.2, 0.12] {
-        match blanket_hanging(shape, overhang) {
-            Ok(draped) => return Ok(draped),
-            Err(error) => last = Some(error),
+/// One wrinkle on the top of a laid cloth: a low ridge, longer than it is wide.
+#[derive(Clone, Copy, Debug)]
+struct Ridge {
+    /// Its middle, across and along the bed.
+    at: [f64; 2],
+    /// The way it runs, a unit vector.
+    along: [f64; 2],
+    /// Half its length and half its width, metres.
+    reach: [f64; 2],
+    /// How high it stands, metres.
+    height: f64,
+}
+
+/// How a laid cloth stands off the mattress it lies on: ridges on its top, folds down its
+/// hang and a hem that is not level. Every layer of a made bed reads the same field, so a
+/// sheet turned down over a blanket lies in the blanket's wrinkles and never through them.
+#[derive(Clone, Debug)]
+struct Wrinkles {
+    ridges: Vec<Ridge>,
+    /// The deepest a fold of the hang stands out, metres.
+    fold: f64,
+    /// Per side, the two waves of the folds: `[wave number, phase]` each.
+    waves: [[[f64; 2]; 2]; 2],
+    /// Per side, how far a fold leans along the bed for each metre it hangs.
+    lean: [f64; 2],
+    /// Per side, the hem's two waves along the bed: `[wave number, phase]`.
+    hem: [[[f64; 2]; 2]; 2],
+    /// Where along the bed the field starts to die away to nothing at the foot, and where
+    /// it has.
+    foot: [f64; 2],
+    /// Where along the bed the ridges start to die away, and where they have.
+    until: [f64; 2],
+}
+
+/// The surface a made bed's cloth is laid on: the mattress as the solver models it, a box
+/// with rounded edges, and every point a given distance off it. A cloth laid by this is
+/// placed, not solved: it follows the mattress over its sides and its head and foot, and
+/// stands off it by its `lift` and by the wrinkles, which only ever add. The solver hangs a
+/// stiff blanket off a bed as a flat plate, and one turned down over itself as a wing past
+/// the bed's side; a placed one hangs in folds inside the footprint.
+#[derive(Clone, Debug)]
+struct Lay {
+    /// Half the flat of the mattress's top, across.
+    flat: f64,
+    /// The height of the middles of the rounds of its top edges.
+    y: f64,
+    /// Where the flat of its top starts and ends along the bed.
+    z: [f64; 2],
+    /// The round of its edges.
+    round: f64,
+    /// The top of the mattress as a solid, to measure a laid cloth against.
+    mattress: Collider,
+    wrinkles: Wrinkles,
+}
+
+/// One row of a laid cloth's grid.
+#[derive(Clone, Copy, Debug)]
+struct LaidRow {
+    /// Where along the bed, by the mattress's own surface.
+    along: f64,
+    /// How far its front stands off the mattress, before the wrinkles.
+    lift: f64,
+    /// Its place along the cloth at rest, metres.
+    rest: f64,
+    /// How much of the hem's wander this row takes, 0 to 1.
+    wander: f64,
+}
+
+/// What a [`Lay`] is drawn from: the mattress and how its cloth wrinkles.
+#[derive(Clone, Copy, Debug)]
+struct LaySpec {
+    /// Half the mattress's width.
+    half: f64,
+    /// Its top.
+    top: f64,
+    /// Its head and foot, along the bed.
+    ends: [f64; 2],
+    /// The round of its edges.
+    round: f64,
+    /// Where along the bed the wrinkles of the top start: the head edge of the cloth that
+    /// carries them.
+    from: f64,
+    /// Where the ridges' middles stop, and where along the bed the ridges start to die away
+    /// and have: a sheet's are gone before the blanket over it starts.
+    to: f64,
+    until: [f64; 2],
+    /// How many ridges the top carries, their least and greatest height, and their least
+    /// and greatest half width.
+    ridges: (u32, [f64; 2], [f64; 2]),
+    /// The deepest a fold of the hang may stand out.
+    room: f64,
+    seed: u64,
+}
+
+impl Lay {
+    /// A village bed's blanket's, and the turn-down's that lies on it. Made, the blanket
+    /// starts at the turn-down and is smoothed; slept in, it was thrown back a third of a
+    /// metre and lies in deeper ridges.
+    fn of(shape: &BedShape) -> Self {
+        let (half, z0, z1) = shape.mattress();
+        // What stands furthest off the mattress is the sheet turned down over the blanket;
+        // the folds get the room between that and the footprint's side.
+        let blanket = if shape.quilt { 0.012 } else { 0.008 };
+        let room = shape.width * 0.5 - half - (BLANKET_LIFT + blanket + TURN_GAP + TURN) - 0.003;
+        let slept = shape.bedding == "slept-in";
+        Self::new(&LaySpec {
+            half,
+            top: DECK - 0.01 + MATTRESS,
+            ends: [z0, z1],
+            round: 0.04,
+            from: blanket_head(shape),
+            to: z1 - 0.12,
+            until: [f64::MAX * 0.5, f64::MAX],
+            ridges: if slept {
+                (17, [0.014, 0.034], [0.07, 0.11])
+            } else {
+                (13, [0.008, 0.017], [0.04, 0.07])
+            },
+            room: room.clamp(0.0, 0.034),
+            seed: shape.seed,
+        })
+    }
+
+    /// A village bed's under sheet's: smooth when the bed is made, rucked where a sleeper
+    /// lay when it was slept in, and smooth again before the blanket starts.
+    fn of_sheet(shape: &BedShape) -> Self {
+        let (half, z0, z1) = shape.mattress();
+        let head = blanket_head(shape);
+        let slept = shape.bedding == "slept-in";
+        Self::new(&LaySpec {
+            half,
+            top: DECK - 0.01 + MATTRESS,
+            ends: [z0, z1],
+            round: 0.04,
+            from: z0 + 0.3,
+            to: head - 0.12,
+            until: [head - 0.2, head - 0.11],
+            ridges: if slept {
+                (10, [0.006, 0.013], [0.035, 0.055])
+            } else {
+                (0, [0.0, 0.0], [0.04, 0.04])
+            },
+            room: 0.0,
+            seed: shape.seed.wrapping_add(11),
+        })
+    }
+
+    fn new(spec: &LaySpec) -> Self {
+        let (half, [z0, z1], round, top, fold) =
+            (spec.half, spec.ends, spec.round, spec.top, spec.from);
+        let mut rng = ashlar_things::SplitMix64::new(spec.seed ^ 0x006c_6179_5f62_6564);
+        let flat = half - round;
+        let mut ridges = Vec::new();
+        // Long low ridges over the top, mostly across the bed, where the blanket was pulled
+        // straight; a few shorter ones by its head, where a hand smoothed it last.
+        let (count, heights, widths) = spec.ridges;
+        for k in 0..count {
+            let near_head = k * 3 < count;
+            let turn = rng.range(-0.55, 0.55) + if rng.unit() < 0.25 { FRAC_PI_2 } else { 0.0 };
+            ridges.push(Ridge {
+                at: [
+                    rng.range(-flat * 0.9, flat * 0.9),
+                    if near_head {
+                        rng.range(fold + 0.02, (fold + 0.3).min(spec.to))
+                    } else {
+                        rng.range((fold + 0.25).min(spec.to - 0.01), spec.to)
+                    },
+                ],
+                along: [turn.cos(), turn.sin()],
+                reach: [
+                    rng.range(0.22, 0.5) * if near_head { 0.7 } else { 1.0 },
+                    rng.range(widths[0], widths[1]),
+                ],
+                height: rng.range(heights[0], heights[1]),
+            });
+        }
+        let mut wave = |length: [f64; 2]| -> [f64; 2] {
+            [
+                2.0 * PI / rng.range(length[0], length[1]),
+                rng.range(0.0, 2.0 * PI),
+            ]
+        };
+        let waves = [
+            [wave([0.27, 0.36]), wave([0.44, 0.62])],
+            [wave([0.27, 0.36]), wave([0.44, 0.62])],
+        ];
+        let hem = [
+            [wave([0.7, 1.1]), wave([0.3, 0.45])],
+            [wave([0.7, 1.1]), wave([0.3, 0.45])],
+        ];
+        let lean = [rng.range(-0.35, 0.35), rng.range(-0.35, 0.35)];
+        Self {
+            flat,
+            y: top - round,
+            z: [z0 + round, z1 - round],
+            round,
+            mattress: Collider::RoundBox {
+                pose: Pose::at([0.0, top - 0.1, (z0 + z1) * 0.5]),
+                half: [half, 0.1, (z1 - z0) * 0.5],
+                rounding: round,
+            },
+            wrinkles: Wrinkles {
+                ridges,
+                fold: spec.room,
+                waves,
+                lean,
+                hem,
+                foot: [z1 - 0.2, z1 - 0.03],
+                until: spec.until,
+            },
         }
     }
-    Err(last.expect("an overhang was tried"))
+
+    /// How far past the flat of the top a cloth's rest place `s` is on the mattress's own
+    /// surface, how far round the edge it has turned, and how far it hangs below the round.
+    /// `radius` is the round the cloth itself takes, the mattress's and its lift.
+    fn over(past: f64, radius: f64) -> (f64, f64) {
+        let arc = radius * FRAC_PI_2;
+        if past <= 0.0 {
+            (0.0, 0.0)
+        } else if past < arc {
+            (past / radius, 0.0)
+        } else {
+            (FRAC_PI_2, past - arc)
+        }
+    }
+
+    /// How far the wrinkles stand the cloth off at a place on the mattress's surface:
+    /// `across` signed from the middle, `along` from the bed's head, both measured on the
+    /// mattress itself.
+    fn wrinkle(&self, across: f64, along: f64) -> f64 {
+        let w = &self.wrinkles;
+        let past = across.abs() - self.flat;
+        let arc = self.round * FRAC_PI_2;
+        // The ridges are gone before the edge: stood off round it, the cloth would have
+        // further to go than it is long.
+        let on_top = 1.0 - smooth(-0.13, -0.01, past);
+        let hanging = smooth(0.04, arc + 0.13, past);
+        let side = usize::from(across > 0.0);
+        let leant = along + w.lean[side] * past.max(0.0);
+        let [a, b] = w.waves[side];
+        let folds = 0.45 * (0.5 + 0.5 * (a[0] * leant + a[1]).sin())
+            + 0.55 * (0.5 + 0.5 * (b[0] * leant + b[1]).sin());
+        let mut d = w.fold * hanging * folds;
+        if on_top > 0.0 {
+            // Where two ridges cross the higher one shows, and the cloth is not heaped: a
+            // sum would stand it twice as steep there and stretch it.
+            let mut heaped = 0.0;
+            for ridge in &w.ridges {
+                let (x, z) = (across - ridge.at[0], along - ridge.at[1]);
+                let u = (x * ridge.along[0] + z * ridge.along[1]) / ridge.reach[0];
+                let v = (z * ridge.along[0] - x * ridge.along[1]) / ridge.reach[1];
+                heaped += (ridge.height * (-u * u - v * v).exp()).powi(4);
+            }
+            d += on_top * heaped.sqrt().sqrt() * (1.0 - smooth(w.until[0], w.until[1], along));
+        }
+        d * (1.0 - smooth(w.foot[0], w.foot[1], along))
+    }
+
+    /// How much longer or shorter than its middling length the hang is at `along`, as a
+    /// factor, on the side `across` is on.
+    fn hem(&self, across: f64, along: f64) -> f64 {
+        let [a, b] = self.wrinkles.hem[usize::from(across > 0.0)];
+        1.0 + 0.1 * (a[0] * along + a[1]).sin() + 0.07 * (b[0] * along + b[1]).sin()
+    }
+
+    /// The point of a cloth whose front stands `lift` off the mattress, at its rest place
+    /// `s` across (signed, from the middle) and `along` the bed on the mattress's flat, or
+    /// past its head or foot round the edge there.
+    fn point(&self, s: f64, along: f64, lift: f64) -> [f64; 3] {
+        let radius = self.round + lift;
+        let sign = if s < 0.0 { -1.0 } else { 1.0 };
+        let (alpha, drop) = Self::over(s.abs() - self.flat, radius);
+        let xc = s.clamp(-self.flat, self.flat);
+        let (beta, zc) = if along < self.z[0] {
+            ((along - self.z[0]) / radius, self.z[0])
+        } else if along > self.z[1] {
+            ((along - self.z[1]) / radius, self.z[1])
+        } else {
+            (0.0, along)
+        };
+        // The same place on the mattress's own surface, where the wrinkles are drawn.
+        let across = sign * (xc.abs() + alpha * self.round + drop);
+        let d = self.wrinkle(across, zc + beta * self.round * alpha.cos());
+        // Only the top goes round the head and the foot: the hang runs straight on past
+        // them, beside the rails, so the turn dies away round the side's edge.
+        let turned = beta * alpha.cos();
+        let n = [
+            sign * alpha.sin() * turned.cos(),
+            alpha.cos() * turned.cos(),
+            turned.sin(),
+        ];
+        let out = radius + d;
+        [
+            xc + n[0] * out,
+            self.y - drop + n[1] * out,
+            zc + n[2] * out + (along - zc) * (1.0 - alpha.cos()),
+        ]
+    }
+
+    /// A cloth laid on the mattress: `top` columns across the flat of the top, three round
+    /// each edge and `hang` metres down each side in `down` columns, the hem wandering by
+    /// `Lay::hem`; one row of points for each of `rows`. Its report is measured on the cloth
+    /// as laid: how far into the mattress its thickened solid goes, and how far its longest
+    /// edge is from its rest length.
+    fn cloth(
+        &self,
+        thickness: f64,
+        hang: f64,
+        [top, down]: [u32; 2],
+        rows: &[LaidRow],
+        wander: f64,
+    ) -> Draped {
+        // The columns by their rest places on the flat, round the edge and down the hang, as
+        // fractions the rows' own rounds are put to.
+        let mut columns: Vec<(f64, f64, f64)> = Vec::new();
+        for k in (1..=down).rev() {
+            columns.push((-1.0, 1.0, f64::from(k) / f64::from(down)));
+        }
+        for k in (1..=3).rev() {
+            columns.push((-1.0, f64::from(k) / 3.0, 0.0));
+        }
+        for k in 0..=top {
+            columns.push((2.0 * f64::from(k) / f64::from(top) - 1.0, 0.0, 0.0));
+        }
+        for k in 1..=3 {
+            columns.push((1.0, f64::from(k) / 3.0, 0.0));
+        }
+        for k in 1..=down {
+            columns.push((1.0, 1.0, f64::from(k) / f64::from(down)));
+        }
+        let mut points = Vec::with_capacity(columns.len() * rows.len());
+        let mut uvs = Vec::with_capacity(points.capacity());
+        for row in rows {
+            let arc = (self.round + row.lift) * FRAC_PI_2;
+            for &(flat, round, hung) in &columns {
+                let side = flat.signum();
+                // The hem wanders by the mattress's own measure along the bed.
+                let length = hang * self.hem(side, row.along.clamp(self.z[0], self.z[1]));
+                let s = flat * self.flat + side * (round * arc + hung * length);
+                // A free edge across the bed wanders too, a centimetre or so.
+                let along = row.along
+                    + row.wander
+                        * wander
+                        * ((s * 5.1 + self.wrinkles.waves[0][0][1]).sin() * 0.6
+                            + (s * 13.0 + self.wrinkles.waves[1][0][1]).sin() * 0.4);
+                points.push(self.point(s, along, row.lift));
+                uvs.push([
+                    s + self.flat + arc + hang * 1.2,
+                    row.rest + along - row.along,
+                ]);
+            }
+        }
+        let n = columns.len();
+        let mut stretch: f64 = 1.0;
+        for r in 0..rows.len() {
+            for c in 0..n {
+                let i = r * n + c;
+                for j in [
+                    (c + 1 < n).then_some(i + 1),
+                    (r + 1 < rows.len()).then_some(i + n),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    let made = DVec3::from_array(points[i]).distance(DVec3::from_array(points[j]));
+                    let rest = (uvs[i][0] - uvs[j][0]).hypot(uvs[i][1] - uvs[j][1]);
+                    stretch = stretch.max(made / rest.max(1e-9));
+                }
+            }
+        }
+        let mattress = &self.mattress;
+        let penetration = ashlar::grid::tessellate(
+            &points,
+            n,
+            &uvs,
+            &ashlar::GridBack::Thickness(thickness),
+            45.0,
+        )
+        .map_or(f64::INFINITY, |mesh| {
+            mesh.positions
+                .iter()
+                .map(|p| -outside(mattress, *p))
+                .fold(0.0, f64::max)
+        });
+        Draped {
+            columns: n,
+            rows: rows.len(),
+            points,
+            uvs,
+            thickness,
+            report: ashlar_cloth::DrapeReport {
+                penetration,
+                stretch,
+                closest: f64::INFINITY,
+                residual: 0.0,
+            },
+        }
+    }
 }
 
-/// The blanket hanging `overhang` past each side of the mattress.
-fn blanket_hanging(shape: &BedShape, overhang: f64) -> Result<Draped, ValidationError> {
-    let (half, _, z1) = shape.mattress();
+/// How far a made blanket's back stands off the mattress: the sheet lies in that room.
+const BLANKET_LIFT: f64 = 0.004;
+/// The thickness of the sheet's turn-down, doubled linen with its hem.
+const TURN: f64 = 0.004;
+/// The room between the blanket's face and the turn-down lying on it.
+const TURN_GAP: f64 = 0.001;
+/// How far a made blanket hangs below the round of the mattress's edge, at its middling.
+const HANG: f64 = 0.23;
+
+/// Rows of a laid cloth from `from` to `to` along the bed, about `step` apart, at one lift.
+fn laid_rows(from: f64, to: f64, step: f64, lift: f64) -> Vec<LaidRow> {
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a few dozen rows"
+    )]
+    let count = (((to - from) / step).ceil() as u32).max(1);
+    (0..=count)
+        .map(|k| {
+            let along = from + (to - from) * f64::from(k) / f64::from(count);
+            LaidRow {
+                along,
+                lift,
+                rest: along,
+                wander: 0.0,
+            }
+        })
+        .collect()
+}
+
+/// How many columns a laid cloth takes over the flat of a bed's top.
+fn laid_columns(lay: &Lay, step: f64) -> u32 {
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a few dozen columns"
+    )]
+    let count = (lay.flat * 2.0 / step).ceil() as u32;
+    // A wide bed's columns are wider, not more: the ridges run across them.
+    count.clamp(4, 22)
+}
+
+/// Where the blanket's head edge lies: at the turn-down on a made bed, a third of a metre
+/// further down a slept-in one.
+fn blanket_head(shape: &BedShape) -> f64 {
+    fold_at(shape)
+        + if shape.bedding == "slept-in" {
+            0.3
+        } else {
+            0.0
+        }
+}
+
+/// The under sheet, where it shows: from round the mattress's head to under the blanket,
+/// hanging a hand down each side.
+fn sheet(shape: &BedShape) -> Result<Draped, ValidationError> {
+    let lay = Lay::of_sheet(shape);
+    let lift = SHEET + 0.0008;
+    let radius = lay.round + lift;
     let slept = shape.bedding == "slept-in";
-    let (thickness, bend) = if shape.quilt {
-        (0.012, 6e-3)
-    } else {
-        (0.008, 4e-3)
-    };
-    let fold = fold_at(shape);
-    let turn = shape.turn;
-    let head = fold - turn;
-    // Made, its head edge lies where the sheet turns down over it; slept in, it starts a
-    // third of a metre down the bed, so the sheet shows above it.
-    let start_z = if slept { head + 0.35 } else { fold };
-    let size = [half * 2.0 + overhang * 2.0, z1 - 0.006 - start_z];
-    let top = DECK - 0.01 + MATTRESS + 0.004;
-    let mut colliders = vec![mattress_collider(shape, 0.004)];
-    colliders.extend(frame_colliders(shape, 0.003));
-    let (start, folds, rumple) = if slept {
-        // Thrown back toward the foot: its head half turned over on a slant, rucked.
-        let a = [0.0, size[1] * 0.38];
-        (
-            Pose::at([-size[0] * 0.5, top + 0.05, start_z]),
-            vec![Fold {
-                through: a,
-                direction: [1.0, 0.14],
-                gap: 0.03,
-            }],
-            Some(Rumple {
-                amplitude: 0.03,
-                wavelength: 0.35,
-            }),
-        )
-    } else {
-        // Laid flat, not turned down: a blanket folded over its own head holds the turned
-        // layer 2.5 cm off the one under it, so its sides stand out past the bed as a stiff
-        // wing four to six centimetres wide and never fall inside the footprint. The sheet
-        // turns down over the blanket's head instead, as a made bed's does.
-        (
-            Pose::at([-size[0] * 0.5, top + 0.02, start_z]),
-            Vec::new(),
-            Some(Rumple {
-                amplitude: 0.006,
-                wavelength: 0.3,
-            }),
-        )
-    };
-    let spec = ClothSpec {
-        size,
-        spacing: 0.05,
-        start,
-        folds,
-        colliders,
-        thickness,
-        bend,
-        friction: 0.6,
-        rumple,
-        steps: 240,
-        iterations: 16,
-        seed: shape.seed.wrapping_add(1),
-        ..ClothSpec::default()
-    };
-    let calmer = |amplitude: f64, steps: u32| ClothSpec {
-        rumple: (amplitude > 0.0).then_some(Rumple {
-            amplitude,
-            wavelength: 0.4,
-        }),
-        steps,
-        ..spec.clone()
-    };
-    let stiffer = |spec: ClothSpec| ClothSpec {
-        bend: spec.bend * 2.0,
-        folds: spec
-            .folds
-            .iter()
-            .map(|fold| Fold {
-                gap: fold.gap * 1.6,
-                ..*fold
-            })
-            .collect(),
-        ..spec
-    };
-    first_drape(
-        &Fit::blanket(shape),
-        vec![
-            spec.clone(),
-            calmer(0.02, 300),
-            stiffer(spec.clone()),
-            stiffer(calmer(0.0, 360)),
-            ClothSpec {
-                folds: Vec::new(),
-                ..calmer(0.02, 300)
-            },
-            ClothSpec {
-                folds: Vec::new(),
-                ..calmer(0.0, 300)
-            },
-        ],
-    )
+    let rows = laid_rows(
+        lay.z[0] - radius * 0.8,
+        blanket_head(shape) + 0.14,
+        if slept { 0.055 } else { 0.08 },
+        lift,
+    );
+    let draped = lay.cloth(SHEET, 0.1, [laid_columns(&lay, 0.055), 2], &rows, 0.0);
+    solid(draped, &Fit::sheet(shape)).map_err(|e| super::refused("sheet", e.to_string()))
 }
 
-/// The sheet turned down over the made blanket's head: a strip of it folded once, its crease
-/// on the blanket's head edge, lying on the blanket there. The turn state sets how deep.
-fn turnover(shape: &BedShape) -> Result<Draped, ValidationError> {
-    let (half, _, _) = shape.mattress();
-    let fold = fold_at(shape);
-    let top = DECK - 0.01 + MATTRESS;
-    let depth = shape.turn - 0.12;
-    let size = [half * 2.0 + 0.04, depth * 2.0 + 0.04];
-    // The blanket lies on the mattress grown 4 mm; the strip lies a millimetre over it.
+/// The blanket: from its head edge to round the mattress's foot, hanging in folds down each
+/// side to a hem that wanders. Slept in, its head edge was thrown back and lies askew.
+fn blanket(shape: &BedShape) -> Result<Draped, ValidationError> {
+    let lay = Lay::of(shape);
+    let thickness = if shape.quilt { 0.012 } else { 0.008 };
+    let lift = BLANKET_LIFT + thickness;
+    let radius = lay.round + lift;
+    let slept = shape.bedding == "slept-in";
+    let mut rows = laid_rows(blanket_head(shape), lay.z[1] + radius * 0.8, 0.055, lift);
+    if slept {
+        for (row, wander) in rows.iter_mut().zip([1.0, 0.7, 0.35]) {
+            row.wander = wander;
+        }
+    }
+    let draped = lay.cloth(
+        thickness,
+        HANG,
+        [laid_columns(&lay, 0.055), 5],
+        &rows,
+        if slept { 0.08 } else { 0.0 },
+    );
+    solid(draped, &Fit::blanket(shape)).map_err(|e| super::refused("blanket", e.to_string()))
+}
+
+/// The sheet turned down over a made blanket's head: it comes round the blanket's edge in
+/// a soft roll and lies on the blanket, in the blanket's own wrinkles, to a hem that wanders
+/// a little. The turn state sets how deep.
+fn laid_turnover(shape: &BedShape) -> Result<Draped, ValidationError> {
+    let lay = Lay::of(shape);
     let blanket = if shape.quilt { 0.012 } else { 0.008 };
-    let spec = ClothSpec {
-        size,
-        spacing: 0.06,
-        start: Pose::at([-size[0] * 0.5, top + 0.07, fold - depth]),
-        folds: vec![Fold {
-            through: [0.0, depth],
-            direction: [1.0, 0.0],
-            gap: 0.012,
-        }],
-        colliders: vec![mattress_collider(shape, 0.004 + blanket + 0.001)],
-        thickness: 0.002,
-        bend: 1e-3,
-        friction: 0.8,
-        steps: 200,
-        iterations: 14,
-        seed: shape.seed.wrapping_add(3),
-        ..ClothSpec::default()
-    };
-    first_drape(
+    let fold = fold_at(shape);
+    let depth = shape.turn - 0.12;
+    let upper = BLANKET_LIFT + blanket + TURN_GAP + TURN;
+    let lower = SHEET + 0.0015;
+    let roll = (upper - lower) * 0.5;
+    let middle = (upper + lower) * 0.5;
+    let crease = fold - 0.001;
+    let mut rows = Vec::new();
+    // Round the blanket's edge, from just short of underneath to the top.
+    let turns = [0.85, 0.68, 0.5, 0.3, 0.12];
+    for part in turns {
+        let angle = PI * part;
+        rows.push(LaidRow {
+            along: crease - roll * angle.sin(),
+            lift: middle + roll * angle.cos(),
+            rest: crease - roll * angle,
+            wander: 0.0,
+        });
+    }
+    let lying = laid_rows(crease, fold + depth, 0.065, upper);
+    let last = lying.len() - 1;
+    for (k, row) in lying.into_iter().enumerate() {
+        rows.push(LaidRow {
+            wander: match last - k {
+                0 => 1.0,
+                1 => 0.5,
+                _ => 0.0,
+            },
+            ..row
+        });
+    }
+    let draped = lay.cloth(
+        TURN,
+        HANG - 0.07,
+        [laid_columns(&lay, 0.055), 5],
+        &rows,
+        0.012,
+    );
+    solid(
+        draped,
         &Fit {
             solids: Vec::new(),
             ..Fit::sheet(shape)
         },
-        vec![
-            spec.clone(),
-            ClothSpec {
-                folds: Vec::new(),
-                size: [size[0], depth + 0.02],
-                start: Pose::at([-size[0] * 0.5, top + 0.07, fold]),
-                ..spec
-            },
-        ],
     )
+    .map_err(|e| super::refused("laid-turnover", e.to_string()))
 }
 
 /// The pillows: one or two side by side at the head, leaning on the headboard when made;
@@ -909,7 +1250,16 @@ impl Family for Bed {
         // The bedding lasts through level 1, coarsened by the ladder; level 2 draws a box.
         let bedding_size = tiers(class).1;
         let cloth = |element: Element| element.uv(UvMode::Intrinsic).lod_size(bedding_size);
-        let (mattress_solid, seam) = mattress(&shape, 0.04)?;
+        // Under a sheet the mattress shows only its sides, so its tufts and crown are drawn
+        // finely on a stripped bed alone.
+        let (mattress_solid, seam) = mattress(
+            &shape,
+            if shape.bedding == "stripped" {
+                0.04
+            } else {
+                0.09
+            },
+        )?;
         let mut part = Part::builder("village:bed")
             .element(
                 Element::new("bedframe", bed_frame(&shape, 2, true), "furniture")
@@ -918,8 +1268,10 @@ impl Family for Bed {
                     .lod_size(bedding_size),
             )
             .element(
+                // A post is a length of oak stood on end: its grain runs up it.
                 Element::new("posts", bed_posts(&shape, 2, true), "furniture")
                     .uv(UvMode::Box)
+                    .uv_transform(ashlar::UvTransform::IDENTITY.rotated(90.0))
                     .face_slots(FaceSlots::new().top("end_grain"))
                     .lod_size(bedding_size),
             )
@@ -928,7 +1280,7 @@ impl Family for Bed {
                 cloth(Element::new("piping", piping(&seam, 6), "mattress"))
                     .lod_size(tiers(class).0),
             );
-        let pillow_solids = pillows(&shape, 0.02)?;
+        let pillow_solids = pillows(&shape, 0.025)?;
         for (k, solid) in pillow_solids.into_iter().enumerate() {
             part = part.element(cloth(Element::new(format!("pillow-{k}"), solid, "pillow")));
         }
@@ -952,7 +1304,7 @@ impl Family for Bed {
                     class,
                 ));
             if shape.bedding == "made" {
-                let turned = turnover(&shape)?;
+                let turned = laid_turnover(&shape)?;
                 part = part.element(fine(
                     cloth(Element::new("sheet-turn", turned.geometry(), "sheet")),
                     class,
@@ -1065,7 +1417,7 @@ pub fn bed_solids(request: &ThingRequest) -> Result<Vec<Collider>, ValidationErr
     let params = Params::of(request, BED_PARAMS, family.id())?;
     let shape = BedShape::of(request, &params);
     let mut solids = vec![mattress_collider(&shape, 0.0)];
-    solids.extend(frame_colliders(&shape, 0.0).into_iter().take(2));
+    solids.extend(rail_colliders(&shape, 0.0));
     Ok(solids)
 }
 
@@ -1129,6 +1481,9 @@ const BUNK_STATES: &[StateSpec] = &[
         default: "open",
     },
 ];
+
+/// The thickness of a bunk's thermal blanket.
+const THERMAL: f64 = 0.004;
 
 /// The bunk's size: two metres long, 0.9 deep, and the pod's height.
 const BUNK: [f64; 3] = [2.0, 1.25, 0.9];
@@ -1383,64 +1738,92 @@ impl Family for Bunk {
             // Tucked into the tub: narrower than the bunk, so it falls over the mattress's
             // sides and not over the moulding.
             let blanket_size = [1.45, d - 0.1];
-            let spec = ClothSpec {
-                size: blanket_size,
-                spacing: 0.05,
-                start: if slept {
-                    Pose::at([mx0 + 0.02, top + 0.1, 0.12]).rotated(DQuat::from_rotation_y(-0.08))
-                } else {
-                    Pose::at([mx0 + 0.02, top + 0.02, 0.05])
-                },
-                folds: if slept {
-                    vec![Fold {
+            let blanket = if slept {
+                let spec = ClothSpec {
+                    size: blanket_size,
+                    spacing: 0.05,
+                    start: Pose::at([mx0 + 0.02, top + 0.1, 0.12])
+                        .rotated(DQuat::from_rotation_y(-0.08)),
+                    folds: vec![Fold {
                         through: [0.9, 0.0],
                         direction: [0.2, 1.0],
                         gap: 0.02,
-                    }]
-                } else {
-                    Vec::new()
-                },
-                colliders: colliders.clone(),
-                thickness: 0.003,
-                bend: 8e-3,
-                friction: 0.6,
-                rumple: Some(Rumple {
-                    amplitude: if slept { 0.035 } else { 0.015 },
-                    wavelength: 0.2,
-                }),
-                steps: 240,
-                iterations: 16,
-                seed: request.seed,
-                ..ClothSpec::default()
+                    }],
+                    colliders: colliders.clone(),
+                    thickness: 0.003,
+                    bend: 8e-3,
+                    friction: 0.6,
+                    rumple: Some(Rumple {
+                        amplitude: 0.035,
+                        wavelength: 0.2,
+                    }),
+                    steps: 240,
+                    iterations: 16,
+                    seed: request.seed,
+                    ..ClothSpec::default()
+                };
+                let calmer = |amplitude: f64| ClothSpec {
+                    rumple: (amplitude > 0.0).then_some(Rumple {
+                        amplitude,
+                        wavelength: 0.2,
+                    }),
+                    steps: 320,
+                    ..spec.clone()
+                };
+                first_drape(
+                    &Fit::open(),
+                    vec![
+                        spec.clone(),
+                        calmer(0.015),
+                        calmer(0.0),
+                        ClothSpec {
+                            folds: Vec::new(),
+                            ..calmer(0.01)
+                        },
+                        ClothSpec {
+                            folds: Vec::new(),
+                            start: Pose::at([mx0 + 0.02, top + 0.02, 0.05]),
+                            ..calmer(0.0)
+                        },
+                    ],
+                )?
+                .geometry()
+            } else {
+                // Made, it is laid as the village bed's is: placed on the mattress in its own
+                // creases, a thin foil-backed sheet that keeps every one, its edges over the
+                // mattress's sides to the tub's rim. The lay runs head to foot along its own
+                // Z, so it is turned a quarter to lie along the bunk.
+                let lay = Lay::new(&LaySpec {
+                    half: size[1] * 0.5,
+                    top,
+                    ends: [0.0, size[0]],
+                    round: 0.03,
+                    from: size[0] - 0.02 - blanket_size[0],
+                    to: size[0] - 0.12,
+                    until: [f64::MAX * 0.5, f64::MAX],
+                    ridges: (16, [0.006, 0.013], [0.022, 0.04]),
+                    room: 0.007,
+                    seed: request.seed,
+                });
+                let lift = 0.002 + THERMAL;
+                let mut rows = laid_rows(
+                    size[0] - 0.02 - blanket_size[0],
+                    lay.z[1] + (lay.round + lift) * 0.8,
+                    0.04,
+                    lift,
+                );
+                // Its head edge wanders: it was thrown back, not cut to a line.
+                rows[0].wander = 1.0;
+                rows[1].wander = 0.5;
+                let laid = lay.cloth(THERMAL, 0.028, [laid_columns(&lay, 0.04), 2], &rows, 0.012);
+                solid(laid, &Fit::open())?.geometry().placed(
+                    Pose::at([mx1, 0.0, (mz0 + mz1) * 0.5])
+                        .rotated(DQuat::from_rotation_y(-FRAC_PI_2)),
+                )
             };
-            let calmer = |amplitude: f64| ClothSpec {
-                rumple: (amplitude > 0.0).then_some(Rumple {
-                    amplitude,
-                    wavelength: 0.2,
-                }),
-                steps: 320,
-                ..spec.clone()
-            };
-            let blanket = first_drape(
-                &Fit::open(),
-                vec![
-                    spec.clone(),
-                    calmer(0.015),
-                    calmer(0.0),
-                    ClothSpec {
-                        folds: Vec::new(),
-                        ..calmer(0.01)
-                    },
-                    ClothSpec {
-                        folds: Vec::new(),
-                        start: Pose::at([mx0 + 0.02, top + 0.02, 0.05]),
-                        ..calmer(0.0)
-                    },
-                ],
-            )?;
             part = part
                 .element(fine(
-                    cloth(Element::new("blanket", blanket.geometry(), "thermal")),
+                    cloth(Element::new("blanket", blanket, "thermal")),
                     class,
                 ))
                 .element(super::middle(

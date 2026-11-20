@@ -163,8 +163,28 @@ pub fn run_things(gallery: ThingGallery, options: &Options) -> Result<()> {
         .as_ref()
         .context("the things gallery needs --things <DIR>")?;
     std::fs::create_dir_all(output).context("creating the things directory")?;
-    std::fs::write(output.join("manifest.tsv"), manifest(&gallery.ladders)?)?;
-    std::fs::write(output.join("index.html"), index(&gallery.sheets)?)?;
+    let mut gallery = gallery;
+    if options.things_only.is_empty() {
+        std::fs::write(output.join("manifest.tsv"), manifest(&gallery.ladders)?)?;
+        std::fs::write(output.join("index.html"), index(&gallery.sheets)?)?;
+    } else {
+        for sheet in &mut gallery.sheets {
+            let name = sheet.name.clone();
+            sheet.stills.retain(|still| {
+                let file = format!("{name}-{}", still.name);
+                options
+                    .things_only
+                    .iter()
+                    .any(|piece| file.contains(piece.as_str()))
+            });
+        }
+        gallery.sheets.retain(|sheet| !sheet.stills.is_empty());
+        anyhow::ensure!(
+            !gallery.sheets.is_empty(),
+            "no sheet of the things gallery is named like {:?}",
+            options.things_only
+        );
+    }
     let queue = prepare(&gallery, options)?;
     render(queue, output, options)
 }

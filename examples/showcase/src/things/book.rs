@@ -49,6 +49,9 @@ const BOARD_ROUND: f64 = 0.001;
 /// The gap between the page block and the inside of a board.
 const PAGE_GAP: f64 = 0.0003;
 
+/// How far a raised band stands proud of the spine.
+const BAND_PROUD: f64 = 0.0016;
+
 /// A cover's ground colours: the first eight cells of the atlas are cloth, the last eight
 /// leather.
 const CLOTH_CELLS: u32 = 8;
@@ -268,8 +271,8 @@ impl Shape {
                 self.height,
             ]
         } else {
-            // Raised bands stand a millimetre proud of the spine.
-            let deep = self.width + if self.bands > 0 { 0.0012 } else { 0.0 };
+            // Raised bands stand proud of the spine.
+            let deep = self.width + if self.bands > 0 { BAND_PROUD } else { 0.0 };
             if self.flat {
                 [self.height, self.thickness, deep]
             } else {
@@ -366,16 +369,31 @@ fn ground_map(cell: u32) -> UvTransform {
 /// The points of the cover's path, upright: back board at `-x` from the fore-edge (`z = 0`)
 /// round the spine (toward `+z`) to the front board's fore-edge, `arc` segments round the
 /// spine. The path runs down the middle of the boards.
-fn cover_path(shape: &Shape, arc: u32) -> Vec<[f64; 3]> {
+///
+/// With `groove`, each board dips a millimetre toward the pages just before the spine: the
+/// joint a cased book's cloth is pressed into, which is what tells a spine from its boards
+/// when both are one colour.
+fn cover_path(shape: &Shape, arc: u32, groove: bool) -> Vec<[f64; 3]> {
     let t = shape.board;
     let rs = shape.thickness * 0.5 - t * 0.5;
     // The spine bulges `b` past where a flat spine would stand.
     let b = rs * shape.round.max(0.25);
     let zc = shape.width - b - t * 0.5;
+    // The groove: 7 mm of board before the spine, sunk 1.1 mm at its middle.
+    let groove = groove && zc > 0.04 && rs > 0.004;
+    let (wide, deep) = (0.007, 0.0011);
     let mut path = vec![[-rs, 0.0, 0.0]];
+    if groove {
+        path.push([-rs, 0.0, zc - wide]);
+        path.push([-rs + deep, 0.0, zc - wide * 0.5]);
+    }
     for k in 0..=arc {
         let phi = PI * f64::from(k) / f64::from(arc);
         path.push([-rs * phi.cos(), 0.0, zc + b * phi.sin()]);
+    }
+    if groove {
+        path.push([rs - deep, 0.0, zc - wide * 0.5]);
+        path.push([rs, 0.0, zc - wide]);
     }
     path.push([rs, 0.0, 0.0]);
     path
@@ -389,11 +407,11 @@ fn length(path: &[[f64; 3]]) -> f64 {
 }
 
 /// The cover, upright: the board's rounded section swept along [`cover_path`].
-fn cover(shape: &Shape, arc: u32, corner_segments: u32) -> (Geometry, UvTransform) {
+fn cover(shape: &Shape, arc: u32, corner_segments: u32, groove: bool) -> (Geometry, UvTransform) {
     let t = shape.board;
     let r = BOARD_ROUND.min(t * 0.45);
     let section = rounded_rect([-t * 0.5, t * 0.5], [0.0, shape.height], r, corner_segments);
-    let path = cover_path(shape, arc);
+    let path = cover_path(shape, arc, groove);
     let map = cell_map(
         shape.cell,
         length(&path),
@@ -403,7 +421,7 @@ fn cover(shape: &Shape, arc: u32, corner_segments: u32) -> (Geometry, UvTransfor
     (Geometry::sweep(section, path), map)
 }
 
-/// Half-round bands across the spine, upright, sunk half a millimetre into the cover.
+/// Raised bands across the spine, upright, sunk half a millimetre into the cover.
 fn bands(shape: &Shape) -> Vec<Geometry> {
     let t = shape.board;
     let rs = shape.thickness * 0.5 - t * 0.5;
@@ -426,13 +444,14 @@ fn bands(shape: &Shape) -> Vec<Geometry> {
                 [-ax * phi.cos(), y, zc + bz * phi.sin()]
             })
             .collect();
-        let section: Vec<[f64; 2]> = (0..=3)
-            .map(|j| {
-                let a = -FRAC_PI_2 + PI * f64::from(j) / 3.0;
-                [radius * a.cos(), radius * a.sin()]
-            })
-            .chain([[-0.0005, radius], [-0.0005, -radius]])
-            .collect();
+        // A cord under the leather, worked down hard each side: flat on top with steep
+        // flanks, so each band shows a lit edge and a shadowed one and not a soft swelling.
+        let section = vec![
+            [-0.0005, -radius * 2.0],
+            [BAND_PROUD, -radius],
+            [BAND_PROUD, radius],
+            [-0.0005, radius * 2.0],
+        ];
         solids.push(Geometry::sweep(section, path));
     }
     solids
@@ -496,7 +515,7 @@ fn closed_book(shape: &Shape, class: &ThingClass) -> Vec<Element> {
     } else {
         (10, 2, 6)
     };
-    let (body, map) = cover(shape, arc, corners);
+    let (body, map) = cover(shape, arc, corners, !shape.row && shape.board >= BOARD);
     let mut body = union(std::iter::once(body).chain(bands(shape))).expect("a cover");
     if !shape.row && shape.bands == 0 {
         // Worn corners: what is left inside a slab whose head and tail corners at the
@@ -532,7 +551,7 @@ fn closed_book(shape: &Shape, class: &ThingClass) -> Vec<Element> {
     ));
     // Level 1: a lighter cover, no bands, a plainer block.
     let light = Shape { bands: 0, ..*shape };
-    let (body, map) = cover(&light, 4, 0);
+    let (body, map) = cover(&light, 4, 0, false);
     let (block, page_map) = pages(&light, 2);
     elements.push(middle(
         intrinsic("cover-light", laid(body), "book_cover").uv_transform(map),

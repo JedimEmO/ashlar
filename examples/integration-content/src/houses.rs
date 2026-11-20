@@ -478,8 +478,48 @@ fn dressed_house(spec: &LotSpec) -> Result<Dressed, ValidationError> {
         generated,
         furnished,
         placements,
-        things: applied.files,
+        things: applied
+            .files
+            .into_iter()
+            .map(indoors)
+            .collect::<Result<_, _>>()?,
         building: applied.building,
+    })
+}
+
+/// How much of the sky a loose thing in a house is baked as seeing.
+///
+/// A thing's file is cooked alone, under an open sky, and the surface shader
+/// lights a vertex by the sky it was baked seeing: a book cooked that way and
+/// laid on a desk indoors takes the whole sky's light under a roof, and its
+/// dark cloth comes out pastel beside the merged books on the shelf, which
+/// were baked in their room. Every loose thing of these houses stands in a
+/// room, so its file is baked as a room's furniture is.
+const INDOOR_SKY: f32 = 0.04;
+
+/// `file` with every element baked as standing indoors: [`INDOOR_SKY`] of the
+/// sky, its own crevices as the rays find them.
+fn indoors(file: ThingFile) -> Result<ThingFile, ValidationError> {
+    let ThingFile {
+        path,
+        building,
+        ladder,
+        shadows,
+        meta,
+    } = file;
+    let mut recipe = building.into_recipe();
+    for part in &mut recipe.parts {
+        for element in &mut part.elements {
+            let ambient = element.occlusion.map_or(1.0, |occlusion| occlusion.ambient);
+            element.occlusion = Some(ashlar::Occlusion::new(ambient, INDOOR_SKY));
+        }
+    }
+    Ok(ThingFile {
+        path,
+        building: recipe.build()?,
+        ladder,
+        shadows,
+        meta,
     })
 }
 

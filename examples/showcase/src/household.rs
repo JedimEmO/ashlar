@@ -31,12 +31,12 @@ use std::sync::OnceLock;
 use ashlar::furnish::{Catalogue, FurnishRoom, FurnitureItem, LAMP_DROP, Mount, RoomKind};
 use ashlar::glam::DQuat;
 use ashlar::{
-    Collision, Element, Geometry, Part, Pose, Shape, Socket, SocketSurface, UvMode,
+    Collision, Element, Geometry, Part, Pose, Shape, Socket, SocketSurface, UvMode, UvTransform,
     ValidationError, ZoneId,
 };
 use ashlar_things::{Family, ThingRequest, Value};
 
-use crate::furnishings::{bookshelf_carcass, refectory_table_set};
+use crate::furnishings::bookshelf_carcass;
 use crate::things::{bed::Bed, chest::Chest};
 
 /// The slots a household part wears.
@@ -244,11 +244,15 @@ impl Catalogue for Household {
             "bench-pegs" => bench_pegs(part_id, &zone),
             "chest" => chest(room_id, false)?,
             "bookshelf" => with_sockets(
-                reposed(furniture(bookshelf_carcass(part_id, room_id)?), PI, 0.36),
+                reposed(
+                    upright_grain(furniture(bookshelf_carcass(part_id, room_id)?)),
+                    PI,
+                    0.36,
+                ),
                 shelf_sockets(),
             ),
             "table-set" => with_sockets(
-                reposed(furniture(refectory_table_set(part_id, room_id)?), 0.0, 0.80),
+                reposed(table_set(part_id, &zone), 0.0, 0.80),
                 table_sockets(),
             ),
             "bed" => bed(room_id)?,
@@ -332,6 +336,18 @@ fn furniture(mut part: Part) -> Part {
     for element in &mut part.elements {
         if element.material_slot == "timber_frame" {
             "furniture".clone_into(&mut element.material_slot);
+        }
+    }
+    part
+}
+
+/// The part with its box-mapped wood turned a quarter, so the grain runs up it: a bookcase
+/// is mostly its two sides and its back, boards stood on end, and grain across them reads
+/// as planking laid sideways.
+fn upright_grain(mut part: Part) -> Part {
+    for element in &mut part.elements {
+        if element.material_slot == "furniture" {
+            element.uv_transform = UvTransform::IDENTITY.rotated(90.0);
         }
     }
     part
@@ -476,6 +492,104 @@ fn element(id: &str, geometry: Geometry, slot: &str, zone: &ZoneId) -> Element {
         .uv(UvMode::Box)
         .zone(zone.clone())
         .interior()
+}
+
+/// A box from `min` to `max` with every edge rounded by `radius` in two steps: for what a
+/// hand rests on, a table's top or a seat, where a chamfer still reads as a sawn box.
+fn eased(min: [f64; 3], max: [f64; 3], radius: f64) -> Geometry {
+    Geometry::rounded_box(
+        [max[0] - min[0], max[1] - min[1], max[2] - min[2]],
+        radius,
+        2,
+    )
+    .placed(Pose::at(min))
+}
+
+/// A board sawn to `outline`, drawn in `[z, y]`, `thick` along `+X` from `x`, its arrises
+/// chamfered by `bevel` (none at zero): a trestle's end, a bench's leg.
+fn sawn_across(outline: &[[f64; 2]], x: f64, thick: f64, bevel: f64) -> Geometry {
+    // The extrusion runs up its own Y; turn it so that runs along +X, the outline's first
+    // axis along +Z and its second along +Y.
+    let turn = DQuat::from_mat3(&ashlar::glam::DMat3::from_cols(
+        ashlar::glam::DVec3::Z,
+        ashlar::glam::DVec3::X,
+        ashlar::glam::DVec3::Y,
+    ));
+    let board = Geometry::extrude(outline.iter().copied(), thick);
+    if bevel > 0.0 {
+        board.with_cap_bevel(ashlar::CapBevel::chamfer(bevel))
+    } else {
+        board
+    }
+    .placed(Pose::at([x, 0.0, 0.0]).rotated(turn))
+}
+
+/// `outline` and its mirror in `z = 0`, as one closed outline: the half is drawn from the
+/// bottom middle out and up to the top middle, neither end on the axis.
+fn mirrored_outline(half: &[[f64; 2]]) -> Vec<[f64; 2]> {
+    half.iter()
+        .copied()
+        .chain(half.iter().rev().map(|p| [-p[0], p[1]]))
+        .collect()
+}
+
+/// A trestle table and its two benches, in the frame the cottage's refectory set is drawn
+/// in: the top's middle over the origin, 0.77 m up, a bench 0.66 m to each side.
+///
+/// The table is joinery, not boxes: a board top with its edges eased, two trestle ends sawn
+/// to a waist, and a stretcher through both held by a wedge each side. Each bench is a plank on two legs with a V sawn out of the foot.
+fn table_set(id: &str, zone: &ZoneId) -> Part {
+    // The boards are chamfered, not rounded: a living room's triangles are spent on its
+    // books, and a 14 mm chamfer under a lamp reads as an eased edge from a seat away.
+    let mut wood = vec![rounded([-0.95, 0.72, -0.44], [0.95, 0.77, 0.44], 0.014)];
+    let trestle = mirrored_outline(&[
+        [0.10, 0.0],
+        [0.34, 0.0],
+        [0.34, 0.06],
+        [0.21, 0.10],
+        [0.12, 0.22],
+        [0.105, 0.45],
+        [0.15, 0.59],
+        [0.30, 0.655],
+        [0.30, 0.722],
+    ]);
+    // The foot is relieved in the middle, so the end stands on two toes.
+    let trestle: Vec<[f64; 2]> = trestle
+        .into_iter()
+        .chain([[-0.07, 0.035], [0.07, 0.035]])
+        .collect();
+    for x in [-0.74, 0.67] {
+        wood.push(sawn_across(&trestle, x, 0.07, 0.008));
+    }
+    // The stretcher, through both ends and past them, and the wedges that draw it tight.
+    wood.push(boxed([-0.86, 0.24, -0.028], [0.86, 0.34, 0.028]));
+    for x in [-0.775, 0.74] {
+        wood.push(boxed([x, 0.205, -0.014], [x + 0.035, 0.375, 0.014]));
+    }
+    let leg = mirrored_outline(&[[0.05, 0.0], [0.125, 0.0], [0.105, 0.415]]);
+    let leg: Vec<[f64; 2]> = leg
+        .into_iter()
+        .chain([[-0.014, 0.1], [0.014, 0.1]])
+        .collect();
+    for bz in [-0.66, 0.66] {
+        wood.push(rounded(
+            [-0.84, 0.412, bz - 0.14],
+            [0.84, 0.46, bz + 0.14],
+            0.012,
+        ));
+        for x in [-0.66, 0.61] {
+            let sawn = sawn_across(&leg, x, 0.05, 0.0);
+            let pose = Pose::at([0.0, 0.0, bz]).compose(sawn.pose);
+            wood.push(sawn.placed(pose));
+        }
+    }
+    Part::builder(id)
+        .element(
+            element("woodwork", Geometry::union_all(wood), "furniture", zone)
+                .collision(Collision::Bounds),
+        )
+        .build()
+        .expect("the table set is valid")
 }
 
 /// A pendant: a canopy on the ceiling, a rod, a shade and a bulb. Its origin is the bulb,
@@ -673,16 +787,26 @@ fn range(id: &str, zone: &ZoneId, top: f64) -> Part {
 
 /// A kitchen dresser: a cupboard base, a rack of two shelves, plates and two jugs.
 fn dresser(id: &str, zone: &ZoneId) -> Part {
-    let wood = union([
-        rounded([-0.70, 0.0, 0.0], [0.70, 0.85, 0.50], 0.01),
+    let mut wood = vec![
+        // The cupboard on its plinth, under a worktop that oversails it.
+        rounded([-0.69, 0.0, 0.0], [0.69, 0.07, 0.475], 0.008),
+        rounded([-0.685, 0.06, 0.0], [0.685, 0.82, 0.485], 0.008),
+        eased([-0.70, 0.812, 0.0], [0.70, 0.85, 0.50], 0.01),
         boxed([-0.66, 0.85, 0.0], [0.66, 1.97, 0.03]),
-        boxed([-0.66, 0.85, 0.0], [-0.62, 1.97, 0.26]),
-        boxed([0.62, 0.85, 0.0], [0.66, 1.97, 0.26]),
-        boxed([-0.62, 1.25, 0.03], [0.62, 1.275, 0.255]),
-        boxed([-0.62, 1.62, 0.03], [0.62, 1.645, 0.255]),
-        rounded([-0.70, 1.97, -0.0], [0.70, 2.00, 0.29], 0.004),
-    ])
-    .subtract(boxed([-0.004, 0.08, 0.49], [0.004, 0.78, 0.52]));
+        rounded([-0.66, 0.84, 0.0], [-0.62, 1.975, 0.26], 0.006),
+        rounded([0.62, 0.84, 0.0], [0.66, 1.975, 0.26], 0.006),
+        rounded([-0.625, 1.25, 0.02], [0.625, 1.275, 0.255], 0.004),
+        rounded([-0.625, 1.62, 0.02], [0.625, 1.645, 0.255], 0.004),
+        rounded([-0.70, 1.96, -0.0], [0.70, 2.00, 0.29], 0.012),
+    ];
+    for (x0, x1) in [(-0.665, -0.004), (0.004, 0.665)] {
+        // A door proud of the carcass, its panel sunk with a bevelled margin.
+        let door = rounded([x0, 0.10, 0.47], [x1, 0.79, 0.497], 0.006);
+        let panel = Geometry::chamfered_cuboid([x1 - x0 - 0.16, 0.53, 0.03], 0.012)
+            .placed(Pose::at([x0 + 0.08, 0.18, 0.488]));
+        wood.push(door.subtract(panel));
+    }
+    let wood = union(wood);
     // Plates stood on their rims against the rack's back: turned, a foot ring, a well and a
     // rim, their faces to the room.
     let r = 0.105;
@@ -733,11 +857,18 @@ fn dresser(id: &str, zone: &ZoneId) -> Part {
 
 /// A worktable with bowls and a loaf on it.
 fn worktable(id: &str, zone: &ZoneId) -> Part {
-    let mut wood = vec![rounded([-0.60, 0.80, 0.0], [0.60, 0.85, 0.70], 0.008)];
+    let mut wood = vec![eased([-0.60, 0.80, 0.0], [0.60, 0.85, 0.70], 0.012)];
     for (x, z) in [(-0.55, 0.05), (0.49, 0.05), (-0.55, 0.59), (0.49, 0.59)] {
-        wood.push(boxed([x, 0.0, z], [x + 0.06, 0.80, z + 0.06]));
+        wood.push(rounded([x, 0.0, z], [x + 0.06, 0.805, z + 0.06], 0.008));
     }
-    wood.push(boxed([-0.55, 0.14, 0.30], [0.55, 0.18, 0.34]));
+    // Aprons under the top, set back from the legs' faces, and a low stretcher.
+    for z in [0.06, 0.615] {
+        wood.push(rounded([-0.52, 0.70, z], [0.52, 0.805, z + 0.025], 0.005));
+    }
+    for x in [-0.54, 0.515] {
+        wood.push(rounded([x, 0.70, 0.08], [x + 0.025, 0.805, 0.62], 0.005));
+    }
+    wood.push(rounded([-0.55, 0.14, 0.30], [0.55, 0.18, 0.34], 0.006));
     let bowl = |x: f64, z: f64, r: f64| {
         Geometry::revolve(
             [
@@ -768,20 +899,47 @@ fn worktable(id: &str, zone: &ZoneId) -> Part {
         .expect("the worktable is valid")
 }
 
-/// A two-door wardrobe on a plinth.
+/// A turned knob on a door or a drawer front at `at`, standing out toward `+Z`.
+fn knob(at: [f64; 3]) -> Geometry {
+    Geometry::revolve(
+        [
+            [0.0, 0.0],
+            [0.007, 0.0],
+            [0.006, 0.012],
+            [0.014, 0.018],
+            [0.015, 0.026],
+            [0.009, 0.033],
+            [0.0, 0.034],
+        ],
+        12,
+    )
+    .placed(Pose::at(at).rotated(DQuat::from_rotation_x(FRAC_PI_2)))
+}
+
+/// A two-door wardrobe on a plinth: a carcass under a stepped cornice, each door a frame
+/// round a fielded panel, standing proud of the carcass with a shadow line between them.
 fn wardrobe(id: &str, zone: &ZoneId) -> Part {
-    let wood = union([
-        boxed([-0.52, 0.0, 0.03], [0.52, 0.08, 0.55]),
-        rounded([-0.55, 0.08, 0.0], [0.55, 1.94, 0.58], 0.01),
-        rounded([-0.55, 1.94, 0.0], [0.55, 2.00, 0.60], 0.006),
-    ])
-    .subtract(boxed([-0.004, 0.16, 0.57], [0.004, 1.86, 0.60]));
-    let handles = union([
-        bar_z([-0.06, 1.05, 0.565], 0.011, 0.04),
-        bar_z([0.06, 1.05, 0.565], 0.011, 0.04),
-    ]);
+    let mut wood = vec![
+        rounded([-0.55, 0.0, 0.0], [0.55, 0.10, 0.58], 0.012),
+        rounded([-0.53, 0.09, 0.0], [0.53, 1.90, 0.555], 0.008),
+        rounded([-0.545, 1.88, 0.0], [0.545, 1.94, 0.58], 0.014),
+        rounded([-0.55, 1.93, 0.0], [0.55, 2.00, 0.60], 0.02),
+    ];
+    for (x0, x1) in [(-0.515, -0.004), (0.004, 0.515)] {
+        // The door, and its panel sunk into it with a bevelled margin.
+        let door = rounded([x0, 0.13, 0.54], [x1, 1.86, 0.576], 0.006);
+        let panel = Geometry::chamfered_cuboid([x1 - x0 - 0.16, 1.73 - 0.2, 0.03], 0.012)
+            .placed(Pose::at([x0 + 0.08, 0.23, 0.567]));
+        wood.push(door.subtract(panel));
+    }
+    let handles = union([knob([-0.035, 1.02, 0.574]), knob([0.035, 1.02, 0.574])]);
     Part::builder(id)
-        .element(element("carcass", wood, "furniture", zone).collision(Collision::Bounds))
+        .element(
+            // Its sides and doors are boards stood on end, so the grain runs up them.
+            element("carcass", union(wood), "furniture", zone)
+                .uv_transform(UvTransform::IDENTITY.rotated(90.0))
+                .collision(Collision::Bounds),
+        )
         .element(element("handles", handles, "metal", zone))
         .build()
         .expect("the wardrobe is valid")
@@ -904,20 +1062,29 @@ fn crates(id: &str, zone: &ZoneId) -> Part {
 
 /// A writing desk with a pedestal of drawers and a stool tucked under it.
 fn desk(id: &str, zone: &ZoneId) -> Part {
-    let wood = union([
-        rounded([-0.55, 0.72, 0.0], [0.55, 0.76, 0.60], 0.006),
-        rounded([0.18, 0.0, 0.02], [0.53, 0.72, 0.58], 0.008),
-        boxed([-0.53, 0.0, 0.03], [-0.48, 0.72, 0.08]),
-        boxed([-0.53, 0.0, 0.52], [-0.48, 0.72, 0.57]),
-        boxed([-0.48, 0.60, 0.04], [0.18, 0.66, 0.07]),
-    ])
-    .subtract(boxed([0.20, 0.25, 0.57], [0.51, 0.262, 0.60]))
-    .subtract(boxed([0.20, 0.48, 0.57], [0.51, 0.492, 0.60]));
-    let mut stool = vec![rounded([-0.32, 0.42, 0.24], [-0.02, 0.46, 0.54], 0.01)];
-    for (x, z) in [(-0.30, 0.26), (-0.07, 0.26), (-0.30, 0.49), (-0.07, 0.49)] {
-        stool.push(boxed([x, 0.0, z], [x + 0.03, 0.42, z + 0.03]));
+    let mut wood = vec![
+        eased([-0.55, 0.72, 0.0], [0.55, 0.76, 0.60], 0.01),
+        rounded([0.18, 0.0, 0.02], [0.53, 0.725, 0.572], 0.008),
+        rounded([-0.53, 0.0, 0.03], [-0.48, 0.725, 0.08], 0.007),
+        rounded([-0.53, 0.0, 0.52], [-0.48, 0.725, 0.57], 0.007),
+        // Aprons under the top between the legs and the pedestal.
+        rounded([-0.49, 0.62, 0.04], [0.19, 0.725, 0.062], 0.005),
+        rounded([-0.49, 0.62, 0.538], [0.19, 0.725, 0.56], 0.005),
+        rounded([-0.522, 0.62, 0.07], [-0.5, 0.725, 0.53], 0.005),
+    ];
+    // Three drawer fronts, proud of the pedestal with a shadow line between them.
+    for (y0, y1) in [(0.04, 0.25), (0.262, 0.48), (0.492, 0.70)] {
+        wood.push(rounded([0.2, y0, 0.56], [0.51, y1, 0.584], 0.006));
     }
-    let knobs = union([0.36, 0.60].map(|y| bar_z([0.355, y, 0.575], 0.012, 0.03)));
+    let wood = union(wood);
+    let mut stool = vec![eased([-0.32, 0.42, 0.24], [-0.02, 0.46, 0.54], 0.012)];
+    for (x, z) in [(-0.30, 0.26), (-0.07, 0.26), (-0.30, 0.49), (-0.07, 0.49)] {
+        stool.push(rounded([x, 0.0, z], [x + 0.03, 0.425, z + 0.03], 0.005));
+    }
+    for z in [0.27, 0.50] {
+        stool.push(rounded([-0.28, 0.2, z], [-0.06, 0.225, z + 0.012], 0.003));
+    }
+    let knobs = union([0.145, 0.37, 0.595].map(|y| knob([0.355, y, 0.582])));
     // Its top is the surface an open book and a stack are put on.
     Part::builder(id)
         .element(element("desk", wood, "furniture", zone).collision(Collision::Bounds))

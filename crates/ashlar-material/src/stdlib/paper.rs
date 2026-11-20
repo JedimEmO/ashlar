@@ -2,9 +2,10 @@
 
 use super::surfaces::{finish, m, p, remap};
 use crate::{
-    Channel, Input, MaterialGraph, MathOp, Param, PbrOutput,
+    Channel, Input, MaterialGraph, MathOp, Param, PbrOutput, WeaveOutput, WeavePattern,
     nodes::{
         Clamp, Colorize, Decompose, Invert, Levels, Math, Mix, Noise, Uv, Voronoi, VoronoiOutput,
+        Weave,
     },
 };
 
@@ -48,7 +49,7 @@ pub fn paper_block() -> MaterialGraph {
             "streak",
             m(Add, m(Mul, "leaves", 0.6), m(Mul, "groups", 0.4)),
         )
-        .node("gaps", Invert::new(ramp("streak", 0.2, 0.42)))
+        .node("gaps", Invert::new(ramp("streak", 0.26, 0.46)))
         .node("dust", Noise::perlin().period(4).octaves(3).seed(403))
         // One at both U edges, zero in the middle: continuous across the seam.
         .node(
@@ -90,11 +91,7 @@ pub fn paper_block() -> MaterialGraph {
             m(
                 Mul,
                 "paper",
-                m(
-                    Mul,
-                    remap("streak", 0.92, 1.04),
-                    Mix::new(1.0, 0.62, "gaps"),
-                ),
+                m(Mul, remap("streak", 0.8, 1.08), Mix::new(1.0, 0.5, "gaps")),
             ),
         )
         .node(
@@ -123,33 +120,34 @@ pub fn paper_block() -> MaterialGraph {
             .extra("yellowing", "yellowing")
             .extra("foxing", "foxing"),
         0.1,
-        0.0003,
+        0.0006,
     )
 }
 
 /// The sixteen grounds of [`book_cloth`]'s atlas, linear RGB, by cell.
 ///
-/// Cells 0 to 7 are cloth in madder, indigo, verdigris, ochre, oxblood,
-/// black, tan and slate; 8 to 15 are the same eight as leather, darker and
-/// browner. Any two differ by at least 9 in CIELAB, so no two covers on a
-/// shelf read as one colour.
+/// Cells 0 to 7 are cloth in madder, navy, bottle green, ochre, plum, black,
+/// tan buckram and slate; 8 to 15 are leather: russet, blue, green and tan
+/// calf, then four browns and a grey-black. They are the dull, dark colours
+/// of a shelf of old books, none brighter than the tan. Any two differ by at
+/// least 9 in CIELAB, so no two covers on a shelf read as one colour.
 pub const BOOK_CLOTH_GROUNDS: [[f32; 3]; 16] = [
-    [0.42, 0.07, 0.05],
-    [0.04, 0.07, 0.20],
-    [0.10, 0.26, 0.20],
-    [0.50, 0.30, 0.07],
-    [0.20, 0.03, 0.03],
-    [0.025, 0.024, 0.024],
-    [0.40, 0.25, 0.13],
-    [0.12, 0.14, 0.17],
-    [0.30, 0.06, 0.035],
-    [0.03, 0.045, 0.11],
-    [0.05, 0.14, 0.10],
-    [0.34, 0.18, 0.05],
-    [0.12, 0.022, 0.02],
-    [0.085, 0.05, 0.032],
-    [0.24, 0.12, 0.05],
-    [0.07, 0.075, 0.085],
+    [0.16, 0.026, 0.03],
+    [0.025, 0.04, 0.11],
+    [0.035, 0.10, 0.06],
+    [0.27, 0.15, 0.035],
+    [0.085, 0.016, 0.045],
+    [0.032, 0.032, 0.035],
+    [0.30, 0.21, 0.12],
+    [0.09, 0.115, 0.14],
+    [0.15, 0.05, 0.022],
+    [0.04, 0.05, 0.085],
+    [0.022, 0.055, 0.03],
+    [0.21, 0.10, 0.035],
+    [0.06, 0.014, 0.012],
+    [0.08, 0.045, 0.022],
+    [0.14, 0.085, 0.05],
+    [0.09, 0.082, 0.078],
 ];
 
 /// Cells across and up [`book_cloth`]'s atlas.
@@ -176,8 +174,14 @@ pub const BOOK_CLOTH_CELLS: u32 = 4;
 /// `leather` is the share of cells, counted from the last, whose ground is a
 /// pebbled hide rather than a cloth: a half by default, so cells 8 to 15.
 ///
-/// At a 512 bake a cell is 128 texels, so a cover reads as colour, bands,
-/// rules and a label; the grain is a fine noise, not a weave.
+/// At a 512 bake a cell is 128 texels, a texel about two millimetres of a
+/// quarto's cover. The cloth is a plain weave of two texels a thread, the
+/// coarsest thing that still reads as cloth and not as sacking, and the hide
+/// a grain of four-texel pebbles: both are drawn into the height at a third
+/// of a millimetre and into the roughness, because a cover with a flat
+/// normal and one roughness reads as moulded plastic at a metre. A cloth
+/// spine is sunned paler than its boards; a hide's rubbed edges go darker
+/// and glossier where a cloth's rub through to the board.
 ///
 /// Extras: `gilt`, `cell` (the index over sixteen, at a cell's middle).
 #[must_use]
@@ -204,6 +208,12 @@ pub fn book_cloth() -> MaterialGraph {
             width * 0.5 + 0.004,
         ))
     };
+    let cloth = Weave::new()
+        .x(256)
+        .y(256)
+        .width(0.82)
+        .pattern(WeavePattern::Plain)
+        .seed(423);
     // One where the layout index is exactly `k`.
     let layout_is = |k: f32| Clamp::new(m(Sub, 1.0, Math::unary(Abs, m(Sub, "layout", k))));
     let g = MaterialGraph::builder("library:book-cloth")
@@ -261,8 +271,8 @@ pub fn book_cloth() -> MaterialGraph {
                 layout_is(2.0),
                 m(
                     Max,
-                    m(Max, rule("lv", 0.14, 0.012), rule("lv", 0.17, 0.012)),
-                    m(Max, rule("lv", 0.83, 0.012), rule("lv", 0.86, 0.012)),
+                    m(Max, rule("lv", 0.13, 0.012), rule("lv", 0.18, 0.012)),
+                    m(Max, rule("lv", 0.82, 0.012), rule("lv", 0.87, 0.012)),
                 ),
             ),
         )
@@ -271,7 +281,7 @@ pub fn book_cloth() -> MaterialGraph {
             m(
                 Mul,
                 layout_is(3.0),
-                m(Max, rule("lv", 0.6, 0.012), rule("lv", 0.76, 0.012)),
+                m(Max, rule("lv", 0.595, 0.02), rule("lv", 0.765, 0.02)),
             ),
         )
         .node(
@@ -351,7 +361,10 @@ pub fn book_cloth() -> MaterialGraph {
                 ),
             )),
         )
-        .node("weave", Noise::perlin().period(256).octaves(1).seed(423))
+        // A plain weave, two texels a thread at a 512 bake, and each thread its
+        // own shade.
+        .node("weave", cloth.output(WeaveOutput::Height))
+        .node("thread", cloth.output(WeaveOutput::Id))
         .node(
             "pebbles",
             Voronoi::new()
@@ -360,24 +373,36 @@ pub fn book_cloth() -> MaterialGraph {
                 .seed(425)
                 .output(VoronoiOutput::Edge),
         )
+        // One on a pebble's crown, zero in the crease round it.
+        .node("pebble", ramp("pebbles", 0.0, 0.22))
         .node("mottle", Noise::perlin().period(16).octaves(3).seed(427))
+        .node("relief", Mix::new("weave", "pebble", "is_leather"))
         .node(
             "grain",
             Mix::new(
-                remap("weave", 0.93, 1.05),
-                remap("pebbles", 0.88, 1.04),
+                m(Mul, remap("weave", 0.74, 1.08), remap("thread", 0.9, 1.1)),
+                remap("pebble", 0.62, 1.06),
                 "is_leather",
             ),
+        )
+        // A cloth spine faces the room and fades; a hide's does not.
+        .node(
+            "sunned",
+            Mix::new(1.0, 1.22, m(Mul, "spine", Invert::new("is_leather"))),
         )
         .node(
             "covered",
             m(
                 Mul,
-                m(Mul, "ground", "grain"),
+                m(Mul, m(Mul, "ground", "grain"), "sunned"),
                 m(
                     Mul,
-                    remap("mottle", 0.92, 1.07),
-                    Mix::new(1.0, 0.78, "frame"),
+                    Mix::new(
+                        remap("mottle", 0.86, 1.12),
+                        remap("mottle", 0.7, 1.2),
+                        "is_leather",
+                    ),
+                    Mix::new(1.0, 0.7, "frame"),
                 ),
             ),
         )
@@ -391,22 +416,32 @@ pub fn book_cloth() -> MaterialGraph {
                 "banded",
                 m(
                     Mul,
-                    Input::color([0.24, 0.035, 0.025]),
-                    remap("mottle", 0.92, 1.07),
+                    Input::color([0.16, 0.02, 0.015]),
+                    remap("mottle", 0.88, 1.1),
                 ),
                 "label",
             ),
         )
         .node(
             "gilded",
-            Mix::new("labelled", Input::color([0.80, 0.58, 0.22]), "gilt"),
+            Mix::new("labelled", Input::color([0.84, 0.6, 0.22]), "gilt"),
+        )
+        // Rubbed, a cloth shows its grey board and a hide goes dark with
+        // handling.
+        .node(
+            "rubbed",
+            Mix::new(
+                Input::color([0.30, 0.27, 0.22]),
+                m(Mul, "gilded", 0.45),
+                "is_leather",
+            ),
         )
         .node(
             "albedo",
             Mix::new(
                 "gilded",
-                Input::color([0.30, 0.27, 0.22]),
-                m(Mul, "worn", 0.6),
+                "rubbed",
+                m(Mul, "worn", Mix::new(0.4, 0.6, "is_leather")),
             ),
         )
         .node(
@@ -415,24 +450,24 @@ pub fn book_cloth() -> MaterialGraph {
                 Add,
                 Mix::new(
                     Mix::new(
-                        remap("weave", 0.78, 0.86),
-                        remap("pebbles", 0.62, 0.48),
+                        remap("weave", 0.97, 0.84),
+                        remap("pebble", 0.7, 0.46),
                         "is_leather",
                     ),
-                    0.3,
+                    0.34,
                     "gilt",
                 ),
-                m(Mul, "worn", 0.1),
+                m(Mul, "worn", Mix::new(0.06, -0.2, "is_leather")),
             )),
         )
-        .node("metallic", m(Mul, "gilt", 0.85))
+        .node("metallic", m(Mul, "gilt", 0.6))
         .node(
             "height",
             Clamp::new(m(
                 Sub,
                 m(
                     Add,
-                    m(Add, 0.45, m(Mul, "grain", 0.1)),
+                    m(Add, 0.3, m(Mul, "relief", 0.2)),
                     m(Add, m(Mul, "raised", 0.3), m(Mul, "label", 0.03)),
                 ),
                 m(Add, m(Mul, "frame", 0.15), m(Mul, "gilt", 0.04)),
@@ -447,6 +482,6 @@ pub fn book_cloth() -> MaterialGraph {
             .extra("gilt", "gilt")
             .extra("cell", "cell"),
         1.0,
-        0.002,
+        0.003,
     )
 }

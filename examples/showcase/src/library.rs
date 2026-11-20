@@ -1404,9 +1404,10 @@ fn things_materials(library: &mut MaterialLibrary) {
     if let Surface::Graph(bake) = &mut bound.surface {
         bake.params.insert("leather".into(), ParamValue::Float(1.0));
     }
+    // A dressed hide has a little polish; more and it is a plastic folder.
     bound.clearcoat = Some(ClearcoatProfile {
-        strength: 0.28,
-        roughness: 0.3,
+        strength: 0.1,
+        roughness: 0.45,
     });
     library
         .materials

@@ -211,9 +211,11 @@ spikes *args:
 # Every reference family of things, close, in the preview's studio: four
 # turns, a raking light, twelve seeds, its states and its levels, with an
 # `index.html` over them and `manifest.tsv` with each family's triangles.
+# `just things-gallery --things-only village-bed-turn,book` takes only the
+# stills whose file name holds one of those pieces, and writes no index.
 [doc('Every reference family of things in the studio, into target/things-gallery.')]
-things-gallery:
-    cargo run --release -p ashlar-preview -- --things target/things-gallery
+things-gallery *args:
+    cargo run --release -p ashlar-preview -- --things target/things-gallery {{args}}
 
 # The template game in a window over a fresh content step: the settlement,
 # streamed, walked on foot. It draws the frame the browser build draws;

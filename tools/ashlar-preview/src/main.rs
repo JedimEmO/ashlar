@@ -244,10 +244,10 @@ fn compose(
 }
 
 /// The showcase's reference things, as the preview's things gallery draws them.
-fn things() -> Result<ashlar_preview::ThingGallery> {
+fn things(only: &[String]) -> Result<ashlar_preview::ThingGallery> {
     use ashlar_preview::{ThingLadder, ThingSheet, ThingStill};
     use showcase::things::gallery;
-    let sheets = gallery::sheets()?
+    let sheets = gallery::sheets_of(only)?
         .into_iter()
         .map(|sheet| ThingSheet {
             name: sheet.name,
@@ -268,7 +268,12 @@ fn things() -> Result<ashlar_preview::ThingGallery> {
                 .collect(),
         })
         .collect();
-    let ladders = gallery::ladders()?
+    let ladders = if only.is_empty() {
+        gallery::ladders()?
+    } else {
+        Vec::new()
+    };
+    let ladders = ladders
         .into_iter()
         .map(|ladder| ThingLadder {
             family: ladder.family,
@@ -289,7 +294,7 @@ fn main() -> Result<()> {
     let catalog = catalog();
     let options = Options::parse_for(&catalog);
     if options.things.is_some() {
-        return ashlar_preview::run_things(things()?, &options);
+        return ashlar_preview::run_things(things(&options.things_only)?, &options);
     }
     run(&catalog, options)
 }

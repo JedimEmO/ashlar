@@ -1430,7 +1430,8 @@ const JOINERY_RINGS: f32 = 80.0;
 /// (`library:joinery-oak`).
 ///
 /// Side grain runs along `U`: 96 late-wood lines across a one-metre repeat,
-/// about ten millimetres apart, bent by a slow sweep and a shorter lean,
+/// six to fifty millimetres apart by the year, bent by a slow sweep and a
+/// shorter lean,
 /// with fibre streaks, tonal streaks and medullary rays as short lenses
 /// along the grain. There is no board lattice, so a chest, a bed or a shelf
 /// reads as solid timber rather than as a floor laid on its side.
@@ -1476,7 +1477,19 @@ pub fn joinery_oak() -> MaterialGraph {
             "phase",
             m(
                 Add,
-                m(Mul, "v", JOINERY_LINES),
+                m(
+                    Add,
+                    m(Mul, "v", JOINERY_LINES),
+                    // Good years and bad: the lines stand from six to fifty
+                    // millimetres apart across the board. Ruled at one pitch
+                    // they read as corduroy on a wardrobe's side, and beat
+                    // against the screen's pixels at a few metres.
+                    m(
+                        Add,
+                        m(Mul, Math::unary(MathOp::Sin, m(Mul, "v", 7.0)), 1.0),
+                        m(Mul, Math::unary(MathOp::Sin, m(Mul, "v", 17.0)), 0.3),
+                    ),
+                ),
                 m(
                     Add,
                     m(Mul, m(Sub, "sweep", 0.5), 6.0),
@@ -1544,7 +1557,7 @@ pub fn joinery_oak() -> MaterialGraph {
             Mix::new(
                 m(
                     Mul,
-                    Mix::new(1.0, Input::color([0.42, 0.35, 0.28]), "late"),
+                    Mix::new(1.0, Input::color([0.56, 0.49, 0.41]), "late"),
                     m(
                         Mul,
                         m(
@@ -1571,7 +1584,7 @@ pub fn joinery_oak() -> MaterialGraph {
             "side_height",
             m(
                 Add,
-                m(Add, 0.55, m(Mul, "late", 0.04)),
+                m(Add, 0.55, m(Mul, "late", 0.028)),
                 m(Mul, "fibre", 0.02),
             ),
         )
