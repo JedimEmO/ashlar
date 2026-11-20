@@ -64,14 +64,21 @@ pub fn hearth_fireplace(id: &str, room: &str) -> Result<Part, ValidationError> {
             .standalone(),
         )
         .element(
-            Element::new("firebox_liner", soot_back, "metal")
-                .uv(UvMode::Box)
-                .zone(zone.clone())
-                .interior()
-                .standalone(),
+            Element::new(
+                "firebox_liner",
+                soot_back.union(crate::household::coal_lumps(
+                    [0.0, 0.195, 0.22],
+                    [0.64, 0.20],
+                )),
+                "metal",
+            )
+            .uv(UvMode::Box)
+            .zone(zone.clone())
+            .interior()
+            .standalone(),
         )
         .element(
-            Element::new("ember_bed", embers, "embers")
+            Element::new("ember_bed", embers, "coals")
                 .uv(UvMode::Box)
                 .zone(zone)
                 .interior()

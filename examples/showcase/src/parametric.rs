@@ -419,7 +419,7 @@ fn village_palette(name: &str) -> Vec<(&'static str, &'static str)> {
         ("ceramic", "showcase:earthenware"),
         ("shade", "showcase:lamp-shade"),
         ("lamp", "showcase:lamp-glow"),
-        ("embers", "showcase:embers"),
+        ("embers", "showcase:coals"),
         ("book_red", "showcase:book-red"),
         ("book_blue", "showcase:book-blue"),
         ("stone_plinth", "library:ashlar-blocks"),

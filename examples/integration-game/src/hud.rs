@@ -463,7 +463,9 @@ fn write_line(
     let mut drawn = 0;
     let mut culled = HashSet::new();
     for (piece, view, inherited, parent) in &pieces {
-        drawn += usize::from(view.get());
+        // A piece of a room the culler hid is still marked in view where a
+        // light's shadow needs it; it is drawn into a shadow map, not here.
+        drawn += usize::from(view.get() && inherited.get());
         let ZoneId::Room(room) = &piece.zone else {
             continue;
         };

@@ -386,6 +386,7 @@ fn builder() -> Result<BuildingBuilder, ValidationError> {
         .material("book_red", "showcase:book-red")
         .material("book_blue", "showcase:book-blue")
         .material("embers", "showcase:embers")
+        .material("coals", "showcase:coals")
         .material("banner", "library:woven-banner")
         .storey(ground)
         .storey(upper)

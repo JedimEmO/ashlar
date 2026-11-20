@@ -707,6 +707,7 @@ pub fn building() -> Result<Building, ValidationError> {
         .material("book_red", "showcase:book-red")
         .material("book_blue", "showcase:book-blue")
         .material("embers", "showcase:embers")
+        .material("coals", "showcase:coals")
         .storey(ground)
         .storey(upper)
         .into_builder()?

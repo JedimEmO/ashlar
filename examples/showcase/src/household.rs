@@ -504,9 +504,44 @@ fn hearth(id: &str, zone: &ZoneId, top: f64) -> Part {
             "embers",
             zone,
         ))
-        .element(clutter("pot", hearth_pot(), "metal", zone))
+        .element(clutter(
+            "pot",
+            hearth_pot().union(coal_lumps([0.0, 0.165, 0.31], [0.56, 0.26])),
+            "metal",
+            zone,
+        ))
         .build()
         .expect("the hearth is valid")
+}
+
+/// Burnt lumps lying on an ember bed whose top is centred at `at` and `size` across in X and
+/// Z: dark iron-black blocks, each turned and tipped its own way and sunk a centimetre into
+/// the bed, so the glow shows between them and the bed reads as coals and not as a slab.
+pub fn coal_lumps(at: [f64; 3], size: [f64; 2]) -> Geometry {
+    // Each lump: its place as a share of the bed either side of the middle, its edge in
+    // metres, and its turn and tip in radians.
+    const LUMPS: [(f64, f64, f64, f64, f64); 9] = [
+        (-0.84, -0.30, 0.070, 0.4, 0.25),
+        (-0.52, 0.42, 0.055, 1.1, -0.20),
+        (-0.28, -0.55, 0.080, 0.2, 0.15),
+        (-0.05, 0.20, 0.060, 0.9, 0.30),
+        (0.20, -0.25, 0.075, 1.4, -0.25),
+        (0.40, 0.50, 0.050, 0.6, 0.20),
+        (0.62, -0.48, 0.065, 0.1, -0.15),
+        (0.86, 0.15, 0.058, 1.2, 0.28),
+        (0.05, -0.70, 0.045, 0.8, 0.10),
+    ];
+    union(LUMPS.map(|(x, z, edge, turn, tip)| {
+        Geometry::cuboid([edge, edge * 0.7, edge * 0.85]).placed(
+            Pose::at([
+                at[0] + x * size[0] * 0.5 - edge * 0.5,
+                at[1] - 0.01,
+                at[2] + z * size[1] * 0.5 - edge * 0.4,
+            ])
+            .rotated(DQuat::from_rotation_y(turn))
+            .rotated(DQuat::from_rotation_x(tip)),
+        )
+    }))
 }
 
 /// An iron pot on a trivet over the hearth's logs, and a pair of tongs leaning on the breast

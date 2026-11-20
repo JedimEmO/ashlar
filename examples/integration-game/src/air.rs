@@ -396,15 +396,17 @@ const K1900: [f32; 3] = [1.0, 0.227, 0.0];
 /// At 1800 K.
 const K1800: [f32; 3] = [1.0, 0.209, 0.0];
 /// A flame's colour where it is born, hottest: a yellow orange.
-const FLAME_CORE: [f32; 3] = [1.0, 0.5, 0.04];
+const FLAME_CORE: [f32; 3] = [1.0, 0.36, 0.015];
 /// The flame's colour as it dies: a deep red.
 const EMBER_RED: [f32; 3] = [0.55, 0.035, 0.0];
 /// A flame's glow, cd/m² per unit of colour. Flames are alpha-blended, so
-/// a dozen of them deep is no brighter than one: added, with `soft`'s
-/// exposure open 1.6 stops in a room by night, the fire was white. `soft`
-/// and `heavy` still take most of the colour out of it, as their
-/// tonemappers do of anything bright.
-const HEARTH_GLOW: f32 = 320.0;
+/// a dozen of them deep is no brighter than one; added, the heart of the fire
+/// was a white blob. At 270 a flame is under white in every look by night:
+/// `soft` and `heavy` draw anything brighter pale, as their tonemappers do,
+/// and at 800 the flames there were cream. Dim, a thin flame is the colour
+/// of the wall behind it, so the hearth's are many and stand over one
+/// another until the fire has a body.
+const HEARTH_GLOW: f32 = 270.0;
 /// Smoke's colour, a brownish grey.
 const SMOKE: [f32; 3] = [0.17, 0.155, 0.14];
 /// Puffs a chimney makes a second when dry; twice as many in a full storm.
@@ -421,7 +423,7 @@ pub fn preset(kind: EffectKind, extent: Vec3) -> AshlarEffect {
     };
     match kind {
         EffectKind::HearthFlame => AshlarEffect {
-            rate: 110.0,
+            rate: 170.0,
             lifetime: [0.3, 0.6],
             prewarm: 1.0,
             // The flames crowd the middle of the bed.
@@ -433,7 +435,7 @@ pub fn preset(kind: EffectKind, extent: Vec3) -> AshlarEffect {
             speed: [0.3, 0.5],
             acceleration: Vec3::new(0.0, 1.2, 0.0),
             turbulence: [0.8, 0.08],
-            size: [0.14, 0.04],
+            size: [0.15, 0.05],
             size_jitter: 0.4,
             colour: [colour(FLAME_CORE, 1.0, 1.0), colour(EMBER_RED, 1.0, 0.8)],
             emissive: HEARTH_GLOW,

@@ -791,3 +791,80 @@ fn the_flicker_reads_the_clock() {
     assert!(app.world().resource::<Time>().elapsed_secs() > 0.6);
     assert_eq!(hearth()(&mut app).1, intensity);
 }
+
+/// The pixels of `on` brighter than `off` by more than 30 summed over red,
+/// green and blue, both PNG files of one size.
+fn brightened(on: &std::path::Path, off: &std::path::Path) -> usize {
+    use bevy::{
+        asset::RenderAssetUsages,
+        image::{CompressedImageFormats, ImageSampler, ImageType},
+    };
+    let load = |path: &std::path::Path| {
+        let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        Image::from_buffer(
+            &bytes,
+            ImageType::Extension("png"),
+            CompressedImageFormats::NONE,
+            true,
+            ImageSampler::default(),
+            RenderAssetUsages::default(),
+        )
+        .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    };
+    let (on, off) = (load(on), load(off));
+    let (a, b) = (on.data.expect("pixels"), off.data.expect("pixels"));
+    assert_eq!(a.len(), b.len(), "the stills are one size");
+    let sum = |c: &[u8; 4]| i32::from(c[0]) + i32::from(c[1]) + i32::from(c[2]);
+    a.as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<4>().0)
+        .filter(|(p, q)| sum(p) - sum(q) > 30)
+        .count()
+}
+
+/// No sun in the haze where there is no opening. Two views in the `sun-patch`
+/// room at 13:00 in `heavy`, turned to a wall with no window and down at the
+/// floor under it, taken with the air on and off: the haze may dim what is
+/// behind it and a mote may show, but nothing may brighten.
+///
+/// These are the views that leaked. Looking down hides a room beside this
+/// one, and while a hidden room cast no shadow the sun fell through it: a
+/// slab of beam over a third of the frame, 216,731 and 231,256 brightened
+/// pixels against 305 and 497 now. It runs the game itself, so it needs a
+/// GPU and the cooked slice (`cargo run --release -p integration-content`),
+/// and is slow unless built with `--release`.
+#[test]
+#[ignore = "runs the game on a GPU over the cooked slice"]
+fn no_sun_scatters_where_a_wall_has_no_opening() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let out = root.join("target/slice/leaks");
+    std::fs::create_dir_all(&out).expect("a directory for the stills");
+    for (yaw, pitch) in [("120", "-25"), ("100", "-45")] {
+        let still = |air: &str| {
+            let path = out.join(format!("wall-{yaw}-{air}.png"));
+            let _ = std::fs::remove_file(&path);
+            let status = std::process::Command::new(env!("CARGO_BIN_EXE_integration-game"))
+                .current_dir(&root)
+                .args(["--shot", "sun-patch", "--hour", "13", "--look", "heavy"])
+                .args(["--yaw", yaw, "--pitch", pitch, "--air", air])
+                .arg("--screenshot")
+                .arg(&path)
+                .status()
+                .expect("the game runs");
+            assert!(
+                status.success(),
+                "the still at yaw {yaw} with the air {air}"
+            );
+            path
+        };
+        let (on, off) = (still("on"), still("off"));
+        let count = brightened(&on, &off);
+        println!("yaw {yaw} pitch {pitch}: {count} pixels brighter with the air on");
+        assert!(
+            count < 3_000,
+            "the haze brightens {count} pixels of a wall with no opening at yaw {yaw}: \
+             light is coming through solid geometry"
+        );
+    }
+}

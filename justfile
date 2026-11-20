@@ -240,10 +240,14 @@ slice-air *args:
 # of a shot changes more pixels than the shot's ceiling
 # (`capture::FLICKER_CEILINGS`), or a pair steps the whole frame;
 # `--flicker-ceiling N` sets one ceiling for all, `--look soft` counts in soft.
+# Then the same in `soft` into target/slice/flicker-soft, under the same
+# ceilings: `soft` has bloom by day and the film pass, and a frame that loses
+# its bloom steps the whole picture, which is what this run is there to catch.
 [doc('Count the sun shadow flicker in the sunlit room and fail past the ceiling.')]
 slice-flicker *args:
     cargo run --release -p integration-content
     cargo run --release -p integration-game -- --flicker target/slice/flicker --shots sun-patch,beam {{args}}
+    cargo run --release -p integration-game -- --flicker target/slice/flicker-soft --shots sun-patch,beam --look soft
 
 # What the air costs: 300 frames of four shots with the haze and every
 # emitter taken away, then with them, into target/slice/air-cost/time.jsonl,

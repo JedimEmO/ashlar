@@ -203,6 +203,35 @@ pub const FOG_SHADER_PATCH: [&str; 2] = [
     }",
 ];
 
+/// A second line of the same shader the plugin replaces, and what it puts
+/// there: with the still dither on, a step of the sun's march is lit only
+/// where three taps of the shadow map, a texel and a half out at thirds of a
+/// turn, are all lit. Two pieces of a roof or a wall that meet without
+/// sharing an edge leave the odd texel of the shadow map open along their
+/// seam, and each such texel was a hair of beam through solid wall. A lit
+/// patch less than about three texels across in any direction cannot hold
+/// the three taps, so it scatters nothing; a window's beam loses a texel and
+/// a half at its edge, a centimetre in the near cascade.
+pub const FOG_SHADER_ERODE: [&str; 2] = [
+    "sample_shadow_map_hardware(light_local.xy, light_local.z, array_index);",
+    "sample_shadow_map_hardware(light_local.xy, light_local.z, array_index);
+                if (jitter_strength < 0.0) {
+                    let ashlar_texel = 1.5 / vec2<f32>(textureDimensions(
+                        bevy_pbr::mesh_view_bindings::directional_shadow_textures));
+                    local_light_attenuation = min(
+                        sample_shadow_map_hardware(
+                            light_local.xy + ashlar_texel * vec2<f32>(0.0, 1.0),
+                            light_local.z, array_index),
+                        min(
+                            sample_shadow_map_hardware(
+                                light_local.xy + ashlar_texel * vec2<f32>(0.866, -0.5),
+                                light_local.z, array_index),
+                            sample_shadow_map_hardware(
+                                light_local.xy + ashlar_texel * vec2<f32>(-0.866, -0.5),
+                                light_local.z, array_index)));
+                }",
+];
+
 /// Whether Bevy's fog shader has taken [`FOG_SHADER_PATCH`], or was found
 /// not to have the line.
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -327,8 +356,14 @@ fn patch_fog_shader(mut state: ResMut<FogShader>, shaders: Option<ResMut<Assets<
         return;
     };
     let patched = match &shader.source {
-        Source::Wgsl(text) if text.matches(FOG_SHADER_PATCH[0]).count() == 1 => {
-            Some(text.replace(FOG_SHADER_PATCH[0], FOG_SHADER_PATCH[1]))
+        Source::Wgsl(text)
+            if text.matches(FOG_SHADER_PATCH[0]).count() == 1
+                && text.matches(FOG_SHADER_ERODE[0]).count() == 1 =>
+        {
+            Some(
+                text.replace(FOG_SHADER_PATCH[0], FOG_SHADER_PATCH[1])
+                    .replace(FOG_SHADER_ERODE[0], FOG_SHADER_ERODE[1]),
+            )
         }
         _ => None,
     };
@@ -336,7 +371,7 @@ fn patch_fog_shader(mut state: ResMut<FogShader>, shaders: Option<ResMut<Assets<
         shader.source = Source::Wgsl(patched.into());
         *state = FogShader::Dithers;
     } else {
-        error!(
+        tracing::error!(
             "Bevy's volumetric fog shader is not the one ashlar's haze dither was written for: \
              the haze is drawn without it and will band"
         );
@@ -713,10 +748,14 @@ mod tests {
             Some(0.0)
         );
 
-        let bevys = format!("fn f() {{\n    {}\n}}\n", FOG_SHADER_PATCH[0]);
+        let bevys = format!(
+            "fn f() {{\n    {}\n    let a = {}\n}}\n",
+            FOG_SHADER_PATCH[0], FOG_SHADER_ERODE[0]
+        );
         let (jitter, text) = jitter_with(&bevys);
         assert_eq!(jitter, -DITHER, "a negative jitter is the still dither");
         assert!(text.contains(FOG_SHADER_PATCH[1]));
+        assert!(text.contains(FOG_SHADER_ERODE[1]));
         assert!(
             text.contains("interleaved_gradient_noise(position.xy, 0u)"),
             "the pattern is of the pixel alone"

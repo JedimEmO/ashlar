@@ -400,6 +400,19 @@ pub fn materials() -> MaterialLibrary {
             ..MaterialDefinition::default()
         },
     );
+    // A bed of coals: dark, with a red-orange glow that stays under white.
+    // A definition's `emissive` is drawn as written, whatever the camera's
+    // exposure, so at the lamps' 5.8 a hearth's bed was a flat white slab in
+    // every look. No graph, so no maps to bake.
+    library.materials.insert(
+        "showcase:coals".into(),
+        MaterialDefinition {
+            base_color: [0.05, 0.022, 0.016],
+            roughness: 0.9,
+            emissive: [0.42, 0.05, 0.003],
+            ..MaterialDefinition::default()
+        },
+    );
     let mut cottage_glass = library.materials["library:glass"].clone();
     cottage_glass.interior_mapping = Some(InteriorMapping {
         room_size: [3.6, 2.7, 3.8],

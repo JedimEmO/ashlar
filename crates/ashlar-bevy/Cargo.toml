@@ -85,7 +85,7 @@ ashlar-strands = { workspace = true, optional = true }
 # `ruzstd`, pure Rust and decode-only, so a game linking this crate gets no C
 # build; the encoder is the other side of the file and lives behind
 # `ashlar-material`'s own `zstd` feature, which this crate does not turn on.
-bevy = { workspace = true, features = ["std", "bevy_asset", "bevy_mesh", "bevy_render", "bevy_pbr", "bevy_image", "bevy_scene", "bevy_world_serialization", "ktx2", "zstd_rust"] }
+bevy = { workspace = true, features = ["std", "bevy_asset", "bevy_mesh", "bevy_render", "bevy_pbr", "bevy_post_process", "bevy_image", "bevy_scene", "bevy_world_serialization", "ktx2", "zstd_rust"] }
 anyhow.workspace = true
 ron.workspace = true
 image.workspace = true
