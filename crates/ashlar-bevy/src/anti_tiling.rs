@@ -2070,6 +2070,12 @@ fn lowest_y(global: &GlobalTransform, aabb: &Aabb) -> f32 {
 /// down; measured from the building's foot, a room on the first floor was
 /// three metres above any damp. It still counts toward the building's lowest
 /// point, which every other piece takes.
+///
+/// A loose thing's root ([`AshlarThing`](crate::things::AshlarThing)) in a
+/// room its parent building's spaces declare takes that room's floor for every
+/// piece, with its own overrides, so a loose cup and a merged plate on one
+/// table weather alike. Outdoors, or in a room the building does not declare,
+/// it is measured from its own pieces as any root is.
 #[allow(clippy::needless_pass_by_value, reason = "Bevy system parameters")]
 #[expect(
     clippy::type_complexity,
@@ -2086,12 +2092,15 @@ fn tag_bases(
             Option<Ref<crate::baked::AshlarSpaces>>,
             Has<NoHeightGradient>,
             Has<BaseMeasured>,
+            Option<(Ref<crate::things::AshlarThing>, &ChildOf)>,
         ),
         (
             With<crate::baked::AshlarBuilding>,
             With<crate::baked::AshlarSpawned>,
         ),
     >,
+    // The building a loose thing stands in, for its room's floor.
+    homes: Query<(&GlobalTransform, &crate::baked::AshlarSpaces)>,
     meshes: Query<(&GlobalTransform, Option<&Aabb>), With<Mesh3d>>,
     pieces: Query<
         (
@@ -2106,17 +2115,27 @@ fn tag_bases(
     >,
     nodes: Query<(&Children, Has<crate::fracture::AshlarShard>), With<crate::joints::AshlarNode>>,
 ) {
-    for (root, global, children, overrides, spaces, flat, measured) in &roots {
+    for (root, global, children, overrides, spaces, flat, measured, thing) in &roots {
         let ov_changed = overrides.as_ref().is_some_and(DetectChanges::is_changed);
         let spaces_changed = spaces.as_ref().is_some_and(DetectChanges::is_changed);
+        let thing_changed = thing.as_ref().is_some_and(|(thing, _)| thing.is_changed());
         if measured
             && !global.is_changed()
             && !children.is_changed()
             && !ov_changed
             && !spaces_changed
+            && !thing_changed
         {
             continue;
         }
+        // A loose thing in a room stands on that room's floor, in the
+        // building that holds the room.
+        let floor = thing.as_ref().and_then(|(thing, parent)| {
+            let room = thing.room.as_deref()?;
+            let (home, spaces) = homes.get(parent.parent()).ok()?;
+            let room = spaces.rooms.iter().find(|declared| declared.id == room)?;
+            Some(home.transform_point(room.pose.translation.as_vec3()).y)
+        });
         // The root's own pieces, then those of its joints and shards, each
         // with whether it counts toward the base.
         let walked: Vec<(Entity, bool)> =
@@ -2145,7 +2164,7 @@ fn tag_bases(
                 lowest = Some(lowest.map_or(y, |low| low.min(y)));
             }
         }
-        let base = lowest.unwrap_or_else(|| global.translation().y);
+        let base = floor.or(lowest).unwrap_or_else(|| global.translation().y);
         let tag = pack_instance_tag(Some(base), !flat, overrides.as_deref());
         let swaying = sway_tag(overrides.as_deref());
         // Each room's floor, as the tag of a piece that stands on it.

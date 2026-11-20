@@ -68,6 +68,13 @@
 //! doorway seen from room B, and room A is out of view from B because the
 //! door shut it.
 //!
+//! A loose thing ([`AshlarThing`]) is a root of its own under its building's
+//! root, and its file has no rooms. The culler files its pieces, and those of
+//! its joints, under the room [`AshlarThing::room`] names in the building, so
+//! a book on a table in a room out of view is hidden with the table, and is
+//! lent to the lights with it. It files them again when the thing's pieces
+//! arrive or go, or its room changes. A thing with no room is never hidden.
+//!
 //! # Cost
 //!
 //! A building's room graph (which portal joins which rooms, and the stairwell
@@ -91,6 +98,7 @@ use bevy::{
 };
 
 use crate::baked::{AshlarBuilding, AshlarPiece, AshlarSpaces, AshlarSpawned};
+use crate::things::AshlarThing;
 
 /// Maximum portal recursion hops (for example `Exterior -> foyer -> hall -> kitchen`).
 /// A room further along a chain of open doors than this is not drawn, which
@@ -688,8 +696,9 @@ struct RoomCulling {
     shut: Vec<bool>,
 }
 
-/// A filed piece, and the [`AshlarNode`](crate::joints::AshlarNode) it hangs
-/// under, if it does not hang under the root.
+/// A filed piece, and what it hangs under if it does not hang under the root:
+/// an [`AshlarNode`](crate::joints::AshlarNode), a loose thing's root, or a
+/// node under a loose thing's root.
 type Filed = (Entity, Option<Entity>);
 
 impl RoomCulling {
@@ -714,11 +723,16 @@ impl RoomCulling {
     /// File the room pieces among `children`, and among the children of the
     /// joint and shard entities among them, by slot, and forget the views so
     /// the next frame walks the graph for them.
+    ///
+    /// A loose thing among `children` is filed whole under its own room,
+    /// whatever zone its file gave its pieces: its root's pieces and those of
+    /// its joints. A thing with no room, or with one the spaces do not
+    /// declare, is filed nowhere and never culled.
     fn file(
         &mut self,
         spaces: &AshlarSpaces,
         children: Option<&Children>,
-        (filing, nodes): (&Query<&AshlarPiece, Allow<Disabled>>, &Nodes),
+        (filing, nodes, things): (&Query<&AshlarPiece, Allow<Disabled>>, &Nodes, &Things),
     ) {
         let by_id: BTreeMap<&str, usize> = spaces
             .rooms
@@ -750,15 +764,32 @@ impl RoomCulling {
                 self.pieces[room].push((child, node));
             }
         }
+        for &child in children.into_iter().flatten() {
+            let Ok((thing, below)) = things.get(child) else {
+                continue;
+            };
+            let Some(&room) = thing.room.as_deref().and_then(|room| by_id.get(room)) else {
+                continue;
+            };
+            for &piece in below.into_iter().flatten() {
+                if filing.contains(piece) {
+                    self.pieces[room].push((piece, Some(child)));
+                } else if let Ok((under, _, _)) = nodes.get(piece) {
+                    for held in under.iter().filter(|held| filing.contains(*held)) {
+                        self.pieces[room].push((held, Some(piece)));
+                    }
+                }
+            }
+        }
         self.views.clear();
     }
 
     /// Give every piece this has hidden back what propagation gave it.
-    fn show_all(&mut self, root: InheritedVisibility, pieces: &mut Pieces, nodes: &Nodes) {
+    fn show_all(&mut self, root: InheritedVisibility, pieces: &mut Pieces, parents: &Parents) {
         for slot in 0..self.hidden.len() {
             if self.hidden[slot] {
                 self.hidden[slot] = false;
-                restore(&self.pieces[slot], (root, nodes), pieces);
+                restore(&self.pieces[slot], (root, parents), pieces);
             }
         }
         self.views.clear();
@@ -769,7 +800,7 @@ impl RoomCulling {
     fn cull(
         &mut self,
         (views, shut): (Vec<(Vec3, Mat4)>, &[bool]),
-        (root, nodes): (InheritedVisibility, &Nodes),
+        (root, parents): (InheritedVisibility, &Parents),
         pieces: &mut Pieces,
     ) {
         if views != self.views || shut != self.shut.as_slice() {
@@ -784,7 +815,7 @@ impl RoomCulling {
             }
             for (slot, &seen) in slot_seen.iter().enumerate() {
                 if self.hidden[slot] && seen {
-                    restore(&self.pieces[slot], (root, nodes), pieces);
+                    restore(&self.pieces[slot], (root, parents), pieces);
                 }
                 self.hidden[slot] = !seen;
             }
@@ -811,10 +842,10 @@ impl RoomCulling {
 
     /// Give every hidden piece what propagation gave it, and keep it filed
     /// as hidden: the lights' check then takes it as a shadow caster.
-    fn lend(&self, root: InheritedVisibility, pieces: &mut Pieces, nodes: &Nodes) {
+    fn lend(&self, root: InheritedVisibility, pieces: &mut Pieces, parents: &Parents) {
         for (slot, &hidden) in self.hidden.iter().enumerate() {
             if hidden {
-                restore(&self.pieces[slot], (root, nodes), pieces);
+                restore(&self.pieces[slot], (root, parents), pieces);
             }
         }
     }
@@ -843,15 +874,32 @@ type Nodes<'w, 's> = Query<
     ),
 >;
 
+/// What a filed piece hangs under, when not the root: a joint or shard entity,
+/// a loose thing's root, or a joint under one.
+type Parents<'w, 's> =
+    Query<'w, 's, &'static InheritedVisibility, (Without<AshlarPiece>, Allow<Disabled>)>;
+
+/// The loose things under a building root, with their children.
+type Things<'w, 's> = Query<
+    'w,
+    's,
+    (&'static AshlarThing, Option<&'static Children>),
+    (Without<AshlarPiece>, Allow<Disabled>),
+>;
+
 /// Set each piece's [`InheritedVisibility`] to what Bevy's propagation would:
 /// its own [`Visibility`], or its parent's where it inherits. A piece hangs
-/// under the root or under a joint or shard entity, and has no children of
-/// its own.
-fn restore(entities: &[Filed], (root, nodes): (InheritedVisibility, &Nodes), pieces: &mut Pieces) {
+/// under the root, under a joint or shard entity, under a loose thing's root
+/// or under a joint of one, and has no children of its own.
+fn restore(
+    entities: &[Filed],
+    (root, parents): (InheritedVisibility, &Parents),
+    pieces: &mut Pieces,
+) {
     for &(entity, node) in entities {
         let parent = node
-            .and_then(|node| nodes.get(node).ok())
-            .map_or(root, |(_, inherited, _)| *inherited);
+            .and_then(|node| parents.get(node).ok())
+            .map_or(root, |inherited| *inherited);
         if let Ok((visibility, mut inherited)) = pieces.get_mut(entity) {
             let shown = match visibility {
                 Visibility::Visible => true,
@@ -886,9 +934,19 @@ fn cull_building_portals(
         (With<AshlarBuilding>, With<AshlarSpawned>),
     >,
     filing: Query<&AshlarPiece, Allow<Disabled>>,
-    nodes: Nodes,
+    (nodes, parents, things): (Nodes, Parents, Things),
+    moved: Query<
+        &ChildOf,
+        (
+            With<AshlarThing>,
+            Or<(Changed<Children>, Changed<AshlarThing>)>,
+        ),
+    >,
     mut pieces: Pieces,
 ) {
+    // Buildings a loose thing of which got its pieces, lost them, or moved
+    // to another room: each is filed again.
+    let refile: HashSet<Entity> = moved.iter().map(ChildOf::parent).collect();
     // Collect active culling cameras; if any active 3D camera opts out via
     // `NoPortalCulling`, every room is drawn.
     let mut active_cams: Vec<(Vec3, Mat4)> = Vec::new();
@@ -915,7 +973,7 @@ fn cull_building_portals(
             // Nothing to cull (a prop, or a cutaway with no doors); give back
             // whatever earlier spaces on this root had hidden.
             if let Some(mut state) = state {
-                state.show_all(*root_visibility, &mut pieces, &nodes);
+                state.show_all(*root_visibility, &mut pieces, &parents);
             }
             continue;
         }
@@ -924,22 +982,22 @@ fn cull_building_portals(
         let state = if let Some(state) = state {
             let state = state.into_inner();
             if spaces.is_changed() {
-                state.show_all(*root_visibility, &mut pieces, &nodes);
+                state.show_all(*root_visibility, &mut pieces, &parents);
                 *state = RoomCulling::new(&spaces);
-                state.file(&spaces, children.as_deref(), (&filing, &nodes));
-            } else if children.as_ref().is_some_and(Ref::is_changed) {
-                state.show_all(*root_visibility, &mut pieces, &nodes);
-                state.file(&spaces, children.as_deref(), (&filing, &nodes));
+                state.file(&spaces, children.as_deref(), (&filing, &nodes, &things));
+            } else if children.as_ref().is_some_and(Ref::is_changed) || refile.contains(&root) {
+                state.show_all(*root_visibility, &mut pieces, &parents);
+                state.file(&spaces, children.as_deref(), (&filing, &nodes, &things));
             }
             state
         } else {
             let mut state = RoomCulling::new(&spaces);
-            state.file(&spaces, children.as_deref(), (&filing, &nodes));
+            state.file(&spaces, children.as_deref(), (&filing, &nodes, &things));
             fresh.insert(state)
         };
 
         if any_uncullable_cam || building_opt_out {
-            state.show_all(*root_visibility, &mut pieces, &nodes);
+            state.show_all(*root_visibility, &mut pieces, &parents);
         } else {
             let world_from_local = b_tf.to_matrix();
             let local_from_world = world_from_local.inverse();
@@ -953,7 +1011,7 @@ fn cull_building_portals(
                     )
                 })
                 .collect();
-            state.cull((views, shut), (*root_visibility, &nodes), &mut pieces);
+            state.cull((views, shut), (*root_visibility, &parents), &mut pieces);
         }
         if let Some(state) = fresh {
             commands.entity(root).insert(state);
@@ -970,9 +1028,9 @@ type Culled<'w, 's> = Query<
 
 /// After the cameras' visibility check and before the lights': the pieces of
 /// hidden rooms read as propagation left them, so they cast shadows.
-fn lend_hidden_rooms_to_lights(buildings: Culled, nodes: Nodes, mut pieces: Pieces) {
+fn lend_hidden_rooms_to_lights(buildings: Culled, parents: Parents, mut pieces: Pieces) {
     for (root, state) in &buildings {
-        state.lend(*root, &mut pieces, &nodes);
+        state.lend(*root, &mut pieces, &parents);
     }
 }
 

@@ -124,6 +124,8 @@ ashlar-impostor = { path = "crates/ashlar-impostor", version = "0.1.0" }
 ashlar-organic = { path = "crates/ashlar-organic", version = "0.1.0" }
 ashlar-terrain = { path = "crates/ashlar-terrain", version = "0.1.0" }
 ashlar-world = { path = "crates/ashlar-world", version = "0.1.0" }
+ashlar-cloth = { path = "crates/ashlar-cloth", version = "0.1.0" }
+ashlar-things = { path = "crates/ashlar-things", version = "0.1.0" }
 # No `version`, unlike the others. Both are `publish = false`, and a version on
 # a path dependency is written into a packaged manifest, where crates.io then
 # cannot resolve it. Path-only dependencies are stripped at packaging time
@@ -172,6 +174,12 @@ opt-level = 3
 # on a lattice, cell by cell, then simplified level by level. Every crate whose
 # tests build a scene with rocks in it pays for that in a debug build.
 [profile.dev.package.ashlar-organic]
+opt-level = 3
+
+# `ashlar-cloth` drapes a sheet by relaxing every constraint of it a dozen
+# times a step for a few hundred steps: tens of millions of projections for a
+# blanket. Every debug test that builds a house with a bed in it runs one.
+[profile.dev.package.ashlar-cloth]
 opt-level = 3
 
 [workspace.lints.rust]

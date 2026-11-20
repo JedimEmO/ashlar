@@ -332,6 +332,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ashlar-cloth"
+version = "0.1.0"
+dependencies = [
+ "ashlar",
+ "glam",
+ "ron",
+ "serde",
+]
+
+[[package]]
 name = "ashlar-content"
 version = "0.1.0"
 dependencies = [
@@ -368,6 +378,7 @@ name = "ashlar-manifold"
 version = "0.1.0"
 dependencies = [
  "ashlar",
+ "ashlar-cloth",
  "glam",
  "manifold-csg",
  "ron",
@@ -426,11 +437,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "ashlar",
+ "ashlar-cloth",
  "ashlar-content",
  "ashlar-manifold",
  "ashlar-material",
  "ashlar-organic",
  "ashlar-terrain",
+ "ashlar-things",
  "ashlar-world",
  "glam",
  "ron",
@@ -458,6 +471,15 @@ dependencies = [
 
 [[package]]
 name = "ashlar-terrain"
+version = "0.1.0"
+dependencies = [
+ "ashlar",
+ "glam",
+ "serde",
+]
+
+[[package]]
+name = "ashlar-things"
 version = "0.1.0"
 dependencies = [
  "ashlar",
@@ -3713,6 +3735,7 @@ dependencies = [
  "ashlar-organic",
  "ashlar-showcase",
  "ashlar-terrain",
+ "ashlar-things",
  "ashlar-world",
  "ron",
 ]

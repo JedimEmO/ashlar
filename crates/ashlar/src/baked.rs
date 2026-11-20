@@ -49,7 +49,8 @@ use crate::container::{self, ContainerError, MeshTable};
 use crate::fracture::{ElementFracture, Shard};
 use crate::{
     Binding, Building, BuildingRecipe, ConvexSolid, ElementCollider, ElementMesh, GroupBatch,
-    MergedGroup, MeshedBuilding, Operand, PortalShape, Side, TriangleMesh, ValidationError,
+    MergedGroup, MeshedBuilding, Operand, PortalShape, Side, ThingMeta, TriangleMesh,
+    ValidationError,
 };
 
 /// The twelve bytes every baked building starts with, shaped as KTX2's and the
@@ -95,6 +96,12 @@ pub struct BakedBuilding {
     /// per part id, cut from level zero's geometry. Empty for a building that
     /// breaks nowhere.
     pub fractures: BTreeMap<String, Vec<ElementFracture>>,
+    /// What the building is when it is a thing; cooked into
+    /// [`CookedBuilding::thing`](crate::CookedBuilding::thing). Not in the full file.
+    thing: Option<ThingMeta>,
+    /// Whether each level casts shadows when cooked; every level does when `None`. Not in
+    /// the full file.
+    level_shadows: Option<Vec<bool>>,
 }
 
 /// Why a baked building could not be written or read.
@@ -104,7 +111,7 @@ pub enum BakedError {
     #[error("not a baked ashlar building")]
     Identifier,
     /// A version this reader does not read: [`BakedBuilding`] reads the full
-    /// file, version 1, and a cooked file, version 4, is a
+    /// file, version 1, and a cooked file, version 5, is a
     /// [`CookedBuilding`](crate::CookedBuilding), which reads no other.
     #[error("baked building version {0}; this reader reads version {VERSION}")]
     Version(u32),
@@ -142,7 +149,55 @@ impl BakedBuilding {
             part_colliders,
             part_portals,
             fractures: BTreeMap::new(),
+            thing: None,
+            level_shadows: None,
         }
+    }
+
+    /// Cook with this metadata as the file's
+    /// [`thing`](crate::CookedBuilding::thing): the file is then a thing a building may
+    /// place by reference. The full file does not carry it.
+    #[must_use]
+    pub fn with_thing(mut self, meta: ThingMeta) -> Self {
+        self.thing = Some(meta);
+        self
+    }
+
+    /// Cook each level with this shadow flag, level zero first; by default every level casts.
+    /// A thing's class says which of its levels cast: a cup casts at none. The full file does
+    /// not carry it.
+    ///
+    /// # Errors
+    ///
+    /// [`BakedError::Recipe`] at `shadows` when there is not one flag per level.
+    pub fn with_level_shadows(mut self, shadows: Vec<bool>) -> Result<Self, BakedError> {
+        if shadows.len() != self.levels.len() {
+            return Err(BakedError::Recipe(ValidationError {
+                path: "shadows".into(),
+                reason: format!(
+                    "one shadow flag a level: {} levels, {} flags",
+                    self.levels.len(),
+                    shadows.len()
+                ),
+            }));
+        }
+        self.level_shadows = Some(shadows);
+        Ok(self)
+    }
+
+    /// The metadata [`with_thing`](Self::with_thing) set.
+    #[must_use]
+    pub fn thing(&self) -> Option<&ThingMeta> {
+        self.thing.as_ref()
+    }
+
+    /// Whether level `index` casts shadows when cooked.
+    #[must_use]
+    pub fn level_casts(&self, index: usize) -> bool {
+        self.level_shadows
+            .as_ref()
+            .and_then(|shadows| shadows.get(index).copied())
+            .unwrap_or(true)
     }
 
     /// This building with the shards of its fracturable elements, per part
@@ -437,6 +492,8 @@ impl BakedBuilding {
             part_colliders,
             part_portals,
             fractures,
+            thing: None,
+            level_shadows: None,
         })
     }
 }

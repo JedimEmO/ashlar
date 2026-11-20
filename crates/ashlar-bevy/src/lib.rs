@@ -195,6 +195,7 @@ pub mod joints;
 pub mod levels;
 pub mod particles;
 pub mod portals;
+pub mod things;
 pub mod world;
 
 /// What a game names: the plugin, the components that ask for a cooked
@@ -236,6 +237,10 @@ pub mod prelude {
         SpawnShape,
     };
     pub use crate::portals::{NoPortalCulling, PortalCullingPlugin};
+    pub use crate::things::{
+        AshlarSystems, AshlarThing, AshlarThingReach, AshlarThingSockets, AshlarThingSpawned,
+        AshlarThings,
+    };
     pub use crate::world::{
         AshlarChunkReady, AshlarChunkTerrain, AshlarFarChunk, AshlarLoadedChunks, AshlarWorld,
         AshlarWorldAssets, AshlarWorldChunk, FAR_UNLOAD_FACTOR, WORLD_EXTENSION,

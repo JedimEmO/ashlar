@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::geometry::Scope;
 use crate::{
     Binding, BoundSlots, Collision, FaceOrigin, Fracture, Geometry, Joint, JointKind, Pose,
-    StandIn, UvMode, UvTransform, ValidationError, name, require,
+    SocketSurface, StandIn, ThingRef, UvMode, UvTransform, ValidationError, name, require,
 };
 
 /// Which side of the building's envelope an element's faces are seen from.
@@ -784,6 +784,9 @@ pub struct Socket {
     pub id: String,
     /// Position and orientation relative to the part origin.
     pub pose: Pose,
+    /// Where things can sit on it. Skipped when `None`, so a recipe written before reads unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<SocketSurface>,
 }
 
 impl Socket {
@@ -792,6 +795,17 @@ impl Socket {
         Self {
             id: id.into(),
             pose,
+            surface: None,
+        }
+    }
+
+    /// A socket things can sit on: `surface` lies in the socket's XZ plane, centred on its
+    /// origin, with +Y up out of it and +Z toward the front.
+    pub fn surface(id: impl Into<String>, pose: Pose, surface: SocketSurface) -> Self {
+        Self {
+            id: id.into(),
+            pose,
+            surface: Some(surface),
         }
     }
 }
@@ -838,6 +852,17 @@ impl Part {
         self.joints.iter().find(|joint| joint.id == id)
     }
 
+    /// Every material slot the part's elements wear, cut faces, face slots and shards
+    /// included: what a building placing it must bind.
+    #[must_use]
+    pub fn slots(&self) -> BTreeSet<&str> {
+        self.elements.iter().flat_map(Element::slots).collect()
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "validates elements, joints, sockets and mounts of one part"
+    )]
     fn validate(&self, path: &str) -> Result<(), ValidationError> {
         name(&self.id, &format!("{path}.id"))?;
         require(
@@ -924,6 +949,9 @@ impl Part {
             let path = format!("{path}.sockets[{}]", socket.id);
             unique(&mut socket_ids, &socket.id, &path)?;
             socket.pose.validate(&path)?;
+            if let Some(surface) = &socket.surface {
+                surface.validate(&format!("{path}.surface"))?;
+            }
         }
         let mut mount_ids = BTreeSet::new();
         for mount in &self.mounts {
@@ -1455,6 +1483,10 @@ pub struct BuildingRecipe {
     /// The same [`Binding`] an instance overrides with, so a palette may pin a
     /// graph parameter for every instance that does not say otherwise.
     pub materials: BTreeMap<String, Binding>,
+    /// Loose things placed by reference, each its own cooked file: see
+    /// [`crate::thing`]. Skipped when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub things: Vec<ThingRef>,
 }
 
 impl BuildingRecipe {
@@ -1520,6 +1552,7 @@ impl BuildingRecipe {
                 .collect(),
         };
         room_volumes(&self.rooms, &index.groups)?;
+        crate::thing::validate_things(&self.things, &self.rooms)?;
         let mut ids = BTreeSet::new();
         for (position, instance) in self.instances.iter().enumerate() {
             let path = format!("instances[{}]", instance.id);
@@ -1657,7 +1690,14 @@ impl Building {
             rooms: Vec::new(),
             mounts: Vec::new(),
             materials: BTreeMap::new(),
+            things: Vec::new(),
         })
+    }
+
+    /// The loose things this building places by reference, in the order placed.
+    #[must_use]
+    pub fn things(&self) -> &[ThingRef] {
+        &self.recipe.things
     }
 
     /// Read the validated recipe without invalidating its guarantees.
@@ -1933,6 +1973,12 @@ impl BuildingBuilder {
     /// `"instance:socket"` anchor).
     pub fn mount(mut self, mount: GltfMount) -> Self {
         self.0.mounts.push(mount);
+        self
+    }
+
+    /// Place a loose thing by reference to its own cooked file.
+    pub fn thing(mut self, thing: ThingRef) -> Self {
+        self.0.things.push(thing);
         self
     }
 

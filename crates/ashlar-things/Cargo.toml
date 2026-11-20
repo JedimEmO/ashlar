@@ -1,0 +1,21 @@
+[package]
+name = "ashlar-things"
+description = "Things for ashlar buildings: parametric prop families, stable ids, placement by rule, surface and hand, and how each placement is drawn. No Bevy, no IO, no kernel."
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/ashlar-things"
+readme = "README.md"
+keywords = ["procedural", "props", "placement", "geometry", "gamedev"]
+categories = ["game-development", "graphics"]
+
+[dependencies]
+ashlar.workspace = true
+glam.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true

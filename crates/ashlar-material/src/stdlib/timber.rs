@@ -1418,3 +1418,319 @@ pub fn beam_oak() -> MaterialGraph {
         )
         .into_graph()
 }
+
+/// Late-wood lines across [`joinery_oak`]'s repeat, along `V`.
+const JOINERY_LINES: f32 = 96.0;
+
+/// Growth rings across [`joinery_oak`]'s end grain, forty from its pith to
+/// the repeat's edge.
+const JOINERY_RINGS: f32 = 80.0;
+
+/// Oak for furniture: one continuous board with no joints
+/// (`library:joinery-oak`).
+///
+/// Side grain runs along `U`: 96 late-wood lines across a one-metre repeat,
+/// about ten millimetres apart, bent by a slow sweep and a shorter lean,
+/// with fibre streaks, tonal streaks and medullary rays as short lenses
+/// along the grain. There is no board lattice, so a chest, a bed or a shelf
+/// reads as solid timber rather than as a floor laid on its side.
+///
+/// `end_grain` turns the same graph to the end of a member: growth rings
+/// round one pith in the middle of the repeat, forty from the pith to the
+/// edge, wider and narrower by the year and bent off round, earlywood pores,
+/// rays fanning out from the pith and radial drying `checks` toward the
+/// outside. At the graph's own metre a ring is about twelve millimetres, a
+/// fast-grown oak; a definition for end faces lays the repeat smaller
+/// (`tile_scale`) for tighter rings. The rings of one repeat meet the next
+/// repeat's in a crease along the repeat's edge, which a post's end, a few
+/// centimetres across, rarely shows.
+///
+/// Extras: `rays`, `checks` and `rings` (the end grain's late-wood band).
+#[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one graph, in field dependency order"
+)]
+pub fn joinery_oak() -> MaterialGraph {
+    use MathOp::{Abs, Add, Atan2, Fract, Mul, Pow, Sqrt, Step, Sub};
+    let g = MaterialGraph::builder("library:joinery-oak")
+        .param(Param::color("color", [0.36, 0.22, 0.11]))
+        .param(Param::float("end_grain", 0.0).range(0.0, 1.0))
+        .param(Param::float("checks", 0.5).range(0.0, 1.0))
+        .node("u", Decompose::new(Uv::new(), Channel::R))
+        .node("v", Decompose::new(Uv::new(), Channel::G))
+        // Side grain.
+        // A slow sweep along the board and a shorter lean: enough that the
+        // lines wander and now and then arch, little enough that they stay a
+        // straight-grained board rather than contour lines.
+        .node(
+            "sweep",
+            Noise::perlin()
+                .periods(1, 4)
+                .octaves(2)
+                .persistence(0.5)
+                .seed(701),
+        )
+        .node("lean", Noise::perlin().periods(4, 16).octaves(2).seed(703))
+        .node(
+            "phase",
+            m(
+                Add,
+                m(Mul, "v", JOINERY_LINES),
+                m(
+                    Add,
+                    m(Mul, m(Sub, "sweep", 0.5), 6.0),
+                    m(Mul, m(Sub, "lean", 0.5), 1.5),
+                ),
+            ),
+        )
+        .node("line", Math::unary(Fract, "phase"))
+        .node(
+            "late_band",
+            m(
+                Mul,
+                Math::new(Pow, ramp("line", 0.5, 0.84), 1.6),
+                Invert::new(ramp("line", 0.86, 1.0)),
+            ),
+        )
+        .node("fade", Noise::perlin().periods(8, 8).octaves(2).seed(707))
+        .node(
+            "late",
+            m(Mul, "late_band", remap(ramp("fade", 0.25, 0.75), 0.4, 1.0)),
+        )
+        .node(
+            "fibre",
+            ramp(
+                Noise::perlin().periods(32, 256).octaves(1).seed(709),
+                0.2,
+                0.8,
+            ),
+        )
+        .node(
+            "streaks",
+            Noise::perlin().periods(4, 32).octaves(2).seed(711),
+        )
+        .node("mottle", Noise::perlin().periods(4, 4).octaves(3).seed(713))
+        .node(
+            "ray_cells",
+            Voronoi::new().periods(64, 256).seed(715).jitter(0.9),
+        )
+        .node(
+            "ray_id",
+            Voronoi::new()
+                .periods(64, 256)
+                .seed(715)
+                .jitter(0.9)
+                .output(VoronoiOutput::Cell),
+        )
+        .node(
+            "ray_zone",
+            Noise::perlin().periods(16, 8).octaves(2).seed(717),
+        )
+        .node(
+            "rays",
+            m(
+                Mul,
+                m(
+                    Mul,
+                    Invert::new(ramp("ray_cells", 0.08, 0.32)),
+                    Math::new(Step, 0.5, "ray_id"),
+                ),
+                ramp("ray_zone", 0.45, 0.65),
+            ),
+        )
+        .node(
+            "side_figure",
+            Mix::new(
+                m(
+                    Mul,
+                    Mix::new(1.0, Input::color([0.42, 0.35, 0.28]), "late"),
+                    m(
+                        Mul,
+                        m(
+                            Mul,
+                            remap("mottle", 0.84, 1.1),
+                            remap("streaks", 0.82, 1.14),
+                        ),
+                        remap("fibre", 0.9, 1.06),
+                    ),
+                ),
+                Input::color([1.4, 1.35, 1.3]),
+                m(Mul, "rays", 0.45),
+            ),
+        )
+        .node(
+            "side_rough",
+            m(
+                Add,
+                m(Sub, 0.62, m(Mul, "late", 0.05)),
+                m(Sub, m(Mul, "fibre", 0.05), m(Mul, "rays", 0.1)),
+            ),
+        )
+        .node(
+            "side_height",
+            m(
+                Add,
+                m(Add, 0.55, m(Mul, "late", 0.04)),
+                m(Mul, "fibre", 0.02),
+            ),
+        )
+        // End grain: one pith in the middle of the repeat. The distance from
+        // it is continuous across the repeat's edge; the angle is not, which
+        // is the crease.
+        .node("dx", m(Sub, "u", 0.5))
+        .node("dy", m(Sub, "v", 0.5))
+        .node(
+            "radius",
+            Math::unary(Sqrt, m(Add, m(Mul, "dx", "dx"), m(Mul, "dy", "dy"))),
+        )
+        .node("wobble", Noise::perlin().periods(8, 8).octaves(2).seed(721))
+        .node(
+            "ring",
+            Math::unary(
+                Fract,
+                m(
+                    Add,
+                    m(
+                        Add,
+                        m(Mul, "radius", JOINERY_RINGS),
+                        // Good years and bad: ring widths swing a sixth
+                        // either way over a few rings.
+                        m(Mul, Math::unary(MathOp::Sin, m(Mul, "radius", 6.0)), 0.35),
+                    ),
+                    m(Mul, m(Sub, "wobble", 0.5), 2.0),
+                ),
+            ),
+        )
+        .node(
+            "rings",
+            m(
+                Mul,
+                Math::new(Pow, ramp("ring", 0.55, 0.85), 1.4),
+                Invert::new(ramp("ring", 0.88, 1.0)),
+            ),
+        )
+        .node(
+            "pore_noise",
+            Noise::perlin().period(256).octaves(1).seed(723),
+        )
+        .node(
+            "pores",
+            m(
+                Mul,
+                ramp("pore_noise", 0.6, 0.8),
+                Invert::new(ramp("ring", 0.25, 0.5)),
+            ),
+        )
+        .node("angle", m(Atan2, "dy", "dx"))
+        .node(
+            "fan",
+            Invert::new(ramp(
+                Math::unary(
+                    Abs,
+                    m(
+                        Sub,
+                        Math::unary(Fract, m(Add, m(Mul, "angle", 90.0), m(Mul, "wobble", 0.6))),
+                        0.5,
+                    ),
+                ),
+                0.0,
+                0.08,
+            )),
+        )
+        .node("check_gate", Noise::perlin().period(4).octaves(2).seed(725))
+        .node(
+            "check_line",
+            Math::unary(
+                Abs,
+                m(
+                    Sub,
+                    Math::unary(
+                        Fract,
+                        m(
+                            Add,
+                            m(Mul, "angle", 7.0),
+                            m(Mul, m(Sub, "wobble", 0.5), 0.3),
+                        ),
+                    ),
+                    0.5,
+                ),
+            ),
+        )
+        .node(
+            "checks",
+            m(
+                Mul,
+                m(
+                    Mul,
+                    Invert::new(ramp("check_line", 0.0, 0.012)),
+                    ramp("radius", 0.25, 0.45),
+                ),
+                m(Mul, ramp("check_gate", 0.45, 0.65), p("checks")),
+            ),
+        )
+        .node(
+            "end_figure",
+            m(
+                Mul,
+                m(
+                    Mul,
+                    Mix::new(0.78, Input::color([0.36, 0.30, 0.23]), "rings"),
+                    remap("mottle", 0.86, 1.08),
+                ),
+                m(
+                    Mul,
+                    Mix::new(1.0, 0.7, "pores"),
+                    Mix::new(1.0, 1.25, m(Mul, "fan", 0.5)),
+                ),
+            ),
+        )
+        .node(
+            "end_rough",
+            m(
+                Add,
+                m(Add, 0.78, m(Mul, "pores", 0.08)),
+                m(Mul, "checks", 0.15),
+            ),
+        )
+        .node(
+            "end_height",
+            m(
+                Sub,
+                m(Add, 0.55, m(Mul, "rings", 0.05)),
+                m(Add, m(Mul, "pores", 0.08), m(Mul, "checks", 0.3)),
+            ),
+        )
+        .node(
+            "figure",
+            Mix::new("side_figure", "end_figure", p("end_grain")),
+        )
+        .node(
+            "color",
+            Mix::new(
+                m(Mul, p("color"), "figure"),
+                Input::color([0.012, 0.009, 0.007]),
+                m(Mul, "checks", p("end_grain")),
+            ),
+        )
+        .node(
+            "roughness",
+            Clamp::new(Mix::new("side_rough", "end_rough", p("end_grain"))),
+        )
+        .node(
+            "height",
+            Clamp::new(Mix::new("side_height", "end_height", p("end_grain"))),
+        );
+    finish(
+        g,
+        PbrOutput::new()
+            .base_color("color")
+            .roughness("roughness")
+            .metallic(0.0)
+            .extra("rays", "rays")
+            .extra("checks", "checks")
+            .extra("rings", "rings"),
+        1.0,
+        0.0015,
+    )
+}

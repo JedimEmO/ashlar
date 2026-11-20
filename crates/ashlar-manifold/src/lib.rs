@@ -530,6 +530,20 @@ impl ManifoldMesher {
                 origins.register_uv_field(&rev, IntrinsicUvField::from_revolve(&resolved));
                 rev
             }
+            Shape::Grid {
+                points,
+                columns,
+                uvs,
+                back,
+            } => {
+                let field = grid_field(points, *columns, uvs, back, path)?;
+                let result = surface_solid(&field, self.sharp_angle, "grid")
+                    .map_err(|reason| error(path, reason))?
+                    .as_original();
+                self.check_solid(&result, path)?;
+                origins.register_uv_field(&result, Some(field));
+                result
+            }
             Shape::Hull { points } => Manifold::hull_pts(points),
             Shape::Facets { .. } => {
                 return Err(error(
@@ -835,6 +849,22 @@ impl GeometryMesher for ManifoldMesher {
                 .map_err(|reason| error("geometry", reason))?;
             return self.direct_surface(mesh, geometry.pose, "loft");
         }
+        if let Shape::Grid {
+            points,
+            columns,
+            uvs,
+            back,
+        } = &geometry.shape
+        {
+            let field = grid_field(points, *columns, uvs, back, "geometry")?;
+            let IntrinsicUvField::Grid(grid) = &field else {
+                return Err(error("geometry", "grid has no surface of its own"));
+            };
+            let mesh = grid
+                .tessellate(self.sharp_angle)
+                .map_err(|reason| error("geometry", reason))?;
+            return self.direct_surface(mesh, geometry.pose, "grid");
+        }
         if let Shape::Facets { quads } = &geometry.shape {
             // Open by design, so the kernel never sees them and the closed
             // check the other direct surfaces take does not apply.
@@ -984,12 +1014,38 @@ fn surface_solid(
     sharp_angle: f64,
     what: &str,
 ) -> Result<Manifold, String> {
-    let IntrinsicUvField::Spine(surface) = field else {
-        return Err(format!("{what} has no surface of its own"));
+    let mesh = match field {
+        IntrinsicUvField::Spine(surface) => surface.tessellate(sharp_angle)?,
+        IntrinsicUvField::Grid(grid) => grid.tessellate(sharp_angle)?,
+        IntrinsicUvField::Revolve { .. } => {
+            return Err(format!("{what} has no surface of its own"));
+        }
     };
-    let mesh = surface.tessellate(sharp_angle)?;
     manifold_from_triangle_mesh(&mesh)
         .ok_or_else(|| format!("{what} surface is not a closed solid the kernel accepts"))
+}
+
+/// The UV field of a grid solid, refused by path when its front and back
+/// cross: the kernel would take such a mesh and every boolean on it would go
+/// wrong, so it is caught here instead.
+fn grid_field(
+    points: &[[f64; 3]],
+    columns: u32,
+    uvs: &[[f64; 2]],
+    back: &ashlar::GridBack,
+    path: &str,
+) -> Result<IntrinsicUvField, MeshError> {
+    let field = IntrinsicUvField::from_grid(points, columns as usize, uvs, back)
+        .map_err(|reason| error(path, reason))?;
+    if let IntrinsicUvField::Grid(grid) = &field
+        && grid.crossing().is_some()
+    {
+        return Err(error(
+            path,
+            "the grid's front and back cross; drape it with more bend stiffness or a larger fold gap",
+        ));
+    }
+    Ok(field)
 }
 
 fn signed_xz_area(ring: &[[f64; 2]]) -> f64 {
@@ -1234,7 +1290,12 @@ fn extract_solid(
         .enumerate()
         .map(|(index, &(source, uv_tag))| {
             let own = uv_tag
-                .filter(|&run| matches!(*uv_runs[run].0, IntrinsicUvField::Spine(_)))
+                .filter(|&run| {
+                    matches!(
+                        *uv_runs[run].0,
+                        IntrinsicUvField::Spine(_) | IntrinsicUvField::Grid(_)
+                    )
+                })
                 .map(|_| index);
             ((source, uv_tag), own)
         })

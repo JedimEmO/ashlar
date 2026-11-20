@@ -83,7 +83,7 @@ use std::{
 
 use ashlar::{
     Bake, BakedError, Binding, Building, LodPolicy, MaterialDefinition, MaterialLibrary, MeshError,
-    Surface, ValidationError,
+    Surface, ThingFile, ValidationError,
     collision_file::{self, CollisionFile, CollisionFileError},
     prop::{ImpostorRef, Prop, PropError, PropLevel},
 };
@@ -276,6 +276,19 @@ pub struct BuildingWritten {
     pub cached: bool,
 }
 
+/// What [`Content::write_things`] wrote for one thing file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThingWritten {
+    /// The file, relative to the root.
+    pub path: String,
+    /// Unique triangles per level, level zero first.
+    pub triangles: Vec<usize>,
+    /// Bytes of the cooked file.
+    pub bytes: usize,
+    /// Whether the cache had it.
+    pub cached: bool,
+}
+
 /// The grid [`Content::write_impostor`] bakes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ImpostorSettings {
@@ -399,7 +412,7 @@ impl Content {
         self
     }
 
-    /// Whether to write each building as the cooked version 4 file a game
+    /// Whether to write each building as the cooked version 5 file a game
     /// draws (`true`, the default) or the full version 1 intermediate file
     /// (`false`). The cache keeps the full file either way, so cooking again
     /// costs the cook and not a meshing.
@@ -1018,6 +1031,118 @@ impl Content {
             .collect())
     }
 
+    /// Cook every thing file of `files` and write it, up to [`jobs`](Self::jobs)
+    /// at once, answered in the order given.
+    ///
+    /// Each file is a building of one part cooked over its own ladder, each
+    /// level casting as its [`shadows`](ashlar::ThingFile::shadows) say, with
+    /// its [`meta`](ashlar::ThingFile::meta) as the cooked file's
+    /// [`thing`](ashlar::CookedBuilding::thing). A thing file is always
+    /// cooked, whatever [`cooked_buildings`](Self::cooked_buildings) says:
+    /// the metadata lives only in the cooked file. Many buildings name one
+    /// shared file, so a path given twice is cooked and written once and both
+    /// answers are the same. Cached by the recipe, the ladder, the shadows and
+    /// the metadata.
+    ///
+    /// # Errors
+    ///
+    /// [`ContentError::Building`] naming the path of the first file that
+    /// failed, or of a path given twice for two different things.
+    pub fn write_things(&self, files: &[ThingFile]) -> Result<Vec<ThingWritten>, ContentError> {
+        let mut first: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut distinct: Vec<usize> = Vec::new();
+        for (index, file) in files.iter().enumerate() {
+            if let Some(&at) = first.get(file.path.as_str()) {
+                let earlier = &files[distinct[at]];
+                if earlier.building != file.building
+                    || earlier.ladder != file.ladder
+                    || earlier.shadows != file.shadows
+                    || earlier.meta != file.meta
+                {
+                    return Err(ContentError::Building {
+                        path: file.path.clone(),
+                        source: Box::new(ContentError::Binding(ValidationError {
+                            path: format!("things[{index}]"),
+                            reason: format!(
+                                "two different things are written to {:?}; a shared file is one \
+                                 thing",
+                                file.path
+                            ),
+                        })),
+                    });
+                }
+            } else {
+                first.insert(&file.path, distinct.len());
+                distinct.push(index);
+            }
+        }
+        let jobs = self
+            .jobs
+            .get()
+            .min(self.threads.map_or(usize::MAX, NonZeroUsize::get));
+        let written = self.in_parallel(jobs, distinct.len(), |at| {
+            let file = &files[distinct[at]];
+            self.write_thing(file)
+                .map_err(|error| ContentError::Building {
+                    path: file.path.clone(),
+                    source: Box::new(error),
+                })
+        })?;
+        Ok(files
+            .iter()
+            .map(|file| written[first[file.path.as_str()]].clone())
+            .collect())
+    }
+
+    /// Cook and write one thing file, or replay it from the cache.
+    fn write_thing(&self, file: &ThingFile) -> Result<ThingWritten, ContentError> {
+        let mesher = ManifoldMesher::default();
+        let key = self
+            .cache
+            .as_ref()
+            .map(|_| {
+                let shadows: Vec<u8> = file.shadows.iter().map(|&s| u8::from(s)).collect();
+                Ok::<_, ContentError>(cache::Key::of(
+                    "thing",
+                    &[
+                        ron_pretty(file.building.recipe(), "a cache key")?.as_bytes(),
+                        ron_pretty(&file.ladder, "a cache key")?.as_bytes(),
+                        &shadows,
+                        ron_pretty(&file.meta, "a cache key")?.as_bytes(),
+                        format!("{mesher:?}").as_bytes(),
+                    ],
+                ))
+            })
+            .transpose()?;
+        let hit = key
+            .as_ref()
+            .zip(self.cache.as_ref())
+            .and_then(|(key, cache)| cache.building(key));
+        let (data, collision_bytes, triangles, cached) =
+            if let Some((data, collision_bytes, triangles)) = hit {
+                (data, collision_bytes, triangles, true)
+            } else {
+                let mut baked = ashlar_manifold::bake(&file.building, &file.ladder, &mesher)?
+                    .with_thing(file.meta.clone())
+                    .with_level_shadows(file.shadows.clone())?;
+                baked.cull_abutments();
+                let data = baked.write_cooked(&mikktspace_tangents)?;
+                let collision_bytes = CollisionFile::from_baked(&baked)?.write();
+                let triangles = baked.triangles();
+                if let Some((key, cache)) = key.as_ref().zip(self.cache.as_ref()) {
+                    cache.store_building(key, &data, &collision_bytes, &triangles)?;
+                }
+                (data, collision_bytes, triangles, false)
+            };
+        self.write_building_files(&file.path, &data, &collision_bytes)?;
+        Ok(ThingWritten {
+            path: file.path.clone(),
+            triangles,
+            bytes: data.len(),
+            cached,
+        })
+    }
+
     /// Bake `building` over `ladder`, add `props` to every level at the prop
     /// level drawn where that level starts (see
     /// [`BakedBuilding::with_props`](ashlar::BakedBuilding::with_props)), and
@@ -1219,7 +1344,7 @@ impl Content {
     }
 
     /// Cook `prop` and write it to `path`, relative to the root, as a cooked
-    /// version 4 `.ashlar` file.
+    /// version 5 `.ashlar` file.
     ///
     /// # Errors
     ///

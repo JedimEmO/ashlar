@@ -1334,6 +1334,10 @@ fn scatter_hash(ix: i64, iz: i64, seed: u64) -> f64 {
     ((h >> 11) as f64) * (1.0 / ((1_u64 << 53) as f64))
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "carries each part, group, room, mount, thing and instance of every building in turn"
+)]
 fn compose_world_buildings(
     world_id: &str,
     entries: Vec<(String, Building, Pose)>,
@@ -1366,6 +1370,7 @@ fn compose_world_buildings(
         rooms: Vec::new(),
         mounts: Vec::new(),
         materials: BTreeMap::new(),
+        things: Vec::new(),
     };
     let mut seen_parts = BTreeSet::new();
     let mut seen_groups = BTreeSet::new();
@@ -1427,6 +1432,14 @@ fn compose_world_buildings(
             };
             recipe.mounts.push(moved);
         }
+        // Loose things go with their building, named and roomed under its prefix as its
+        // rooms are, so a dressed house composed into a world keeps what is loose in it.
+        for mut thing in sub.things {
+            thing.id = format!("{prefix}/{}", thing.id);
+            thing.room = thing.room.map(|room| format!("{prefix}/{room}"));
+            thing.pose = world_pose.compose(thing.pose);
+            recipe.things.push(thing);
+        }
         for (mut inst, bindings) in sub.instances.into_iter().zip(per_inst_bindings) {
             inst.id = format!("{prefix}/{}", inst.id);
             inst.group = inst.group.map(|g| format!("{prefix}/{g}"));
@@ -1449,6 +1462,54 @@ fn compose_world_buildings(
 mod tests {
     use super::*;
     use ashlar::VertexData;
+
+    #[test]
+    fn a_composed_world_keeps_each_buildings_loose_things_under_its_prefix() {
+        let part = ashlar::Part::builder("box")
+            .element(ashlar::Element::new(
+                "box",
+                ashlar::Geometry::cuboid([1.0, 1.0, 1.0]),
+                "stone",
+            ))
+            .build()
+            .expect("the part builds");
+        let thing = ashlar::ThingRef::new(
+            "shelf/books#0",
+            "things/book.ashlar",
+            Pose::at([0.5, 1.0, 0.0]),
+            "book",
+            "small",
+            20.0,
+        );
+        let house = Building::builder("house")
+            .part(part)
+            .material("stone", "library:rubble")
+            .instance(ashlar::Instance::new("box", "box"))
+            .thing(thing.clone())
+            .build()
+            .expect("the house builds");
+        let at = Pose::at([10.0, 0.0, -4.0]).rotated(ashlar::glam::DQuat::from_rotation_y(0.5));
+        let world =
+            compose_world_buildings("world", vec![("a".into(), house, at)]).expect("composes");
+        let things = world.things();
+        assert_eq!(things.len(), 1, "the loose thing went missing");
+        assert_eq!(things[0].id, "a/shelf/books#0");
+        assert_eq!(things[0].asset, thing.asset);
+        assert_eq!(things[0].room, None);
+        let expected = at.compose(thing.pose);
+        assert!(
+            things[0]
+                .pose
+                .translation
+                .abs_diff_eq(expected.translation, 1e-12)
+        );
+        assert!(
+            things[0]
+                .pose
+                .rotation
+                .abs_diff_eq(expected.rotation, 1e-12)
+        );
+    }
 
     #[test]
     #[allow(

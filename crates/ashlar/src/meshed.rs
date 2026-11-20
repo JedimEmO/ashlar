@@ -679,6 +679,7 @@ impl MeshedBuilding {
             rooms: Vec::new(),
             mounts: Vec::new(),
             materials: BTreeMap::new(),
+            things: Vec::new(),
         };
         let mut parts = BTreeMap::new();
         append_props_into(&mut recipe, &mut [&mut parts], &|_| vec![distance], placed)?;

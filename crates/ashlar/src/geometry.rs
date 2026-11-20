@@ -301,6 +301,21 @@ impl CapBevel {
     }
 }
 
+/// How a [`Shape::Grid`] closes into a solid.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum GridBack {
+    /// The sheet thickened by this many metres behind its front, along the
+    /// front's vertex normals, and closed by a rim round its border: a cloth,
+    /// a page, a cover.
+    Thickness(f64),
+    /// A second grid of the same shape whose border points equal the front's
+    /// border points; the two faces meet at that seam: a pillow, a mattress.
+    /// Its cells face the other way, so its outward side is away from the
+    /// front.
+    Surface(Vec<[f64; 3]>),
+}
+
 /// Initial solid vocabulary; independent of building function and visual style.
 ///
 /// Non-exhaustive: a backend matches on it and must reject the operations it
@@ -427,6 +442,22 @@ pub enum Shape {
     Facets {
         /// Each quad's four corners, anticlockwise seen from its front.
         quads: Vec<[[f64; 3]; 4]>,
+    },
+    /// A closed solid made from a grid of points: a cloth, a page, a cover, a
+    /// cushion. See [`crate::grid`].
+    Grid {
+        /// The front surface, row-major: `rows * columns` points in this
+        /// expression's frame. The front faces along
+        /// `(p[r+1][c] - p[r][c]) x (p[r][c+1] - p[r][c])`.
+        points: Vec<[f64; 3]>,
+        /// Points per row, at least 2.
+        columns: u32,
+        /// Rest-space UV of each point, metres, one a point; empty derives
+        /// them from the polyline lengths of the first row and column.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        uvs: Vec<[f64; 2]>,
+        /// How the grid closes.
+        back: GridBack,
     },
     /// Subtract cutters in this expression's local frame. Cut faces use the
     /// enclosing element's cut slot when present, otherwise its main slot.
@@ -1059,6 +1090,68 @@ impl Geometry {
         })
     }
 
+    /// A grid solid. See [`Shape::Grid`] and [`crate::grid`].
+    ///
+    /// ```
+    /// use ashlar::{Geometry, GridBack};
+    /// // A 30 cm square of cloth, 2 mm thick, its front facing +Y.
+    /// let points = (0..4)
+    ///     .flat_map(|r| (0..4).map(move |c| [f64::from(c) * 0.1, 0.0, f64::from(r) * 0.1]))
+    ///     .collect();
+    /// Geometry::grid(points, 4, GridBack::Thickness(0.002)).check()?;
+    /// # Ok::<(), ashlar::ValidationError>(())
+    /// ```
+    pub fn grid(points: Vec<[f64; 3]>, columns: u32, back: GridBack) -> Self {
+        Self::new(Shape::Grid {
+            points,
+            columns,
+            uvs: Vec::new(),
+            back,
+        })
+    }
+
+    /// The same grid with rest-space UVs, metres, one a point. On any other
+    /// shape the result is refused by validation at `{path}.uvs`.
+    pub fn with_grid_uvs(mut self, uvs: Vec<[f64; 2]>) -> Self {
+        if let Shape::Grid { uvs: slot, .. } = &mut self.shape {
+            *slot = uvs;
+            return self;
+        }
+        Self {
+            shape: Shape::Grid {
+                points: Vec::new(),
+                columns: 0,
+                uvs,
+                back: GridBack::Thickness(0.0),
+            },
+            ..self
+        }
+    }
+
+    /// A box from the origin to `size` with every edge rounded by `radius` in
+    /// `segments` steps: an extrusion of [`Profile2D::rounded_rect`] with
+    /// [`CapBevel::fillet`]. A builder, not a shape, so a coarser level of
+    /// detail rounds it in fewer steps as it does any extrusion.
+    ///
+    /// The fillet over the top and bottom edges is nine tenths of the plan's
+    /// corner radius. At the full radius the fillet's inner outline pinches
+    /// each plan corner to a point, and the kernel leaves an edge there that
+    /// four triangles share.
+    ///
+    /// ```
+    /// use ashlar::Geometry;
+    /// Geometry::rounded_box([0.96, 0.49, 0.54], 0.003, 2).check()?;
+    /// # Ok::<(), ashlar::ValidationError>(())
+    /// ```
+    pub fn rounded_box(size: [f64; 3], radius: f64, segments: u32) -> Self {
+        let [x, y, z] = size;
+        Self::extrude_profile(
+            Profile2D::rounded_rect([x, z], radius, segments).translated([x * 0.5, z * 0.5]),
+            y,
+        )
+        .with_cap_bevel(CapBevel::fillet(radius * 0.9, segments))
+    }
+
     /// Describe a ball centred on the origin, as the hull of a point set.
     ///
     /// Unlike [`cuboid`](Self::cuboid), whose origin is its minimum corner, the
@@ -1251,6 +1344,16 @@ impl Geometry {
             // edge past the field's own bounds.
             Shape::Sdf { field, edge } => crate::sdf::mesh_bounds(field, *edge),
             Shape::Facets { quads } => boxed(quads.iter().flatten().map(|c| DVec3::from_array(*c))),
+            // A sheet's back stands at most its thickness from its front.
+            Shape::Grid { points, back, .. } => match back {
+                GridBack::Thickness(thickness) => {
+                    let [lo, hi] = boxed(points.iter().map(|p| DVec3::from_array(*p)))?;
+                    Some([lo - DVec3::splat(*thickness), hi + DVec3::splat(*thickness)])
+                }
+                GridBack::Surface(back) => {
+                    boxed(points.iter().chain(back).map(|p| DVec3::from_array(*p)))
+                }
+            },
             Shape::Difference { solid, .. } => solid.bounds(),
             Shape::Union { solids } => {
                 boxed(solids.iter().filter_map(Geometry::bounds).flat_map(corners))
@@ -1564,7 +1667,7 @@ impl Geometry {
     ///   inside `solid`. An array's copies all share the numbers of the one
     ///   authored solid.
     /// - The primitives (`Cuboid`, `ChamferedCuboid`, `Cylinder`, `Extrusion`,
-    ///   `Sweep`, `Loft`, `Revolve`, `Hull`, `Sdf`) hold nothing. A signed
+    ///   `Sweep`, `Loft`, `Revolve`, `Hull`, `Sdf`, `Grid`) hold nothing. A signed
     ///   distance field's own subtractions are inside the field, not cutters.
     ///
     /// This function *is* the definition of that numbering, so a backend that
@@ -1602,7 +1705,8 @@ impl Geometry {
             | Shape::Revolve { .. }
             | Shape::Hull { .. }
             | Shape::Sdf { .. }
-            | Shape::Facets { .. } => {}
+            | Shape::Facets { .. }
+            | Shape::Grid { .. } => {}
         }
     }
 
@@ -1702,6 +1806,12 @@ impl Geometry {
                 )?;
                 validate_facets(quads, path)
             }
+            Shape::Grid {
+                points,
+                columns,
+                uvs,
+                back,
+            } => crate::grid::validate(points, *columns, uvs, back, path),
             Shape::Difference { solid, cutters } => {
                 require(!cutters.is_empty(), path, "difference requires a cutter")?;
                 solid.validate(

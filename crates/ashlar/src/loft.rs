@@ -1025,6 +1025,9 @@ pub enum IntrinsicUvField {
         /// Total meridian perimeter in metres: the length one unit of V stands for.
         perimeter_metres: f64,
     },
+    /// A [`Shape::Grid`](crate::Shape::Grid): rest-space metres on the front
+    /// and the back, the border's arc length and the thickness on a rim.
+    Grid(crate::grid::GridUvField),
 }
 
 impl IntrinsicUvField {
@@ -1053,6 +1056,20 @@ impl IntrinsicUvField {
     /// folds or tangles between two stations.
     pub fn from_loft(stations: &[LoftStation], closed: bool) -> Result<Self, String> {
         loft_surface(stations, closed).map(|surface| Self::Spine(SpineUvField { surface }))
+    }
+
+    /// Build a grid UV field from `Grid` parameters.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error description if the grid is malformed.
+    pub fn from_grid(
+        points: &[[f64; 3]],
+        columns: usize,
+        uvs: &[[f64; 2]],
+        back: &crate::geometry::GridBack,
+    ) -> Result<Self, String> {
+        crate::grid::GridUvField::new(points, columns, uvs, back).map(Self::Grid)
     }
 
     /// Build a revolution UV field from `[radius, height]` vertices.
@@ -1088,6 +1105,7 @@ impl IntrinsicUvField {
     pub fn project_local_triangle(&self, local_pts: [DVec3; 3]) -> Option<[[f64; 2]; 3]> {
         match self {
             Self::Spine(field) => field.surface.project(local_pts),
+            Self::Grid(field) => field.project(local_pts),
             Self::Revolve {
                 profile,
                 meridian_t,

@@ -516,6 +516,30 @@ impl Geometry {
                 field: field.simplified(policy.min_feature)?,
                 edge: (*edge / policy.segment_scale.clamp(0.1, 1.0)).min(crate::sdf::MAX_SDF_EDGE),
             },
+            // Every second row and column at half the segments, every fourth
+            // at a quarter, borders kept: the same drape, coarser, so a level
+            // change does not move a fold.
+            Shape::Grid {
+                points,
+                columns,
+                uvs,
+                back,
+            } => {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "a step of one to ten"
+                )]
+                let step = (1.0 / policy.segment_scale.clamp(0.1, 1.0)).round() as usize;
+                let (points, columns, uvs, back) =
+                    crate::grid::subsampled(points, *columns as usize, uvs, back, step);
+                Shape::Grid {
+                    points,
+                    columns: u32::try_from(columns).ok()?,
+                    uvs,
+                    back,
+                }
+            }
             Shape::Difference { solid, cutters } => {
                 let solid = solid.simplified(policy)?;
                 let cutters: Vec<Self> = cutters

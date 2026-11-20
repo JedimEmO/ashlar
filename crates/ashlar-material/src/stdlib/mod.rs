@@ -90,7 +90,9 @@ mod layouts;
 mod metals;
 mod moss;
 mod organic;
+mod paper;
 mod patterns;
+mod polymers;
 mod reference_brick;
 mod reference_carpet;
 mod reference_cobblestone;
@@ -100,6 +102,7 @@ mod reference_support;
 mod render;
 mod scifi;
 mod surfaces;
+mod textiles;
 mod timber;
 mod utility;
 mod weathering;
@@ -120,7 +123,9 @@ pub use metals::{
 };
 pub use moss::moss;
 pub use organic::{basalt, bedrock, birch_bark, red_sandstone, snow, tree_bark};
+pub use paper::{BOOK_CLOTH_CELLS, BOOK_CLOTH_GROUNDS, book_cloth, paper_block};
 pub use patterns::{angular_gradient, cracks, radial_gradient, wood};
+pub use polymers::{STATUS_CELLS, STATUS_TILE, anodised_metal, moulded_polymer, status_strip};
 pub use reference_brick::brick;
 pub use reference_carpet::{SHOOTS_PER_CELL as CARPET_SHOOTS_PER_CELL, moss_carpet};
 pub use reference_cobblestone::cobblestone;
@@ -133,7 +138,8 @@ pub use surfaces::{
     ashlar_blocks, cast_cement, cut_limestone, dressed_stone, formed_concrete, paving_slabs,
     stone_cladding,
 };
-pub use timber::{beam_oak, board_lattice, painted_boards, timber, wood_floor};
+pub use textiles::{leather, linen_weave, ripstop, ticking, wool_twill};
+pub use timber::{beam_oak, board_lattice, joinery_oak, painted_boards, timber, wood_floor};
 pub use utility::{dark_recess, emissive_strip, glass, signage_ink, window_glass};
 pub use weathering::{dirt_dust, edge_wear, moisture, peeling_paint, rust, streaks};
 
@@ -245,6 +251,17 @@ pub fn graphs() -> MaterialGraphLibrary {
         woven_banner(),
         glazed_ceramic(),
         stained_glass(),
+        linen_weave(),
+        wool_twill(),
+        ticking(),
+        leather(),
+        ripstop(),
+        paper_block(),
+        book_cloth(),
+        joinery_oak(),
+        moulded_polymer(),
+        anodised_metal(),
+        status_strip(),
     ] {
         library.insert(graph);
     }
@@ -262,6 +279,8 @@ fn emissive(key: &str) -> [f32; 3] {
         "library:office-window" => [1.0, 0.8, 0.55],
         "library:shopfront" | "library:far-facade" => [1.0; 3],
         "library:stained-glass" => [1.6, 1.5, 1.4],
+        // A lit LED a look can read without blooming to white.
+        "library:status-strip" => [4.0; 3],
         _ => [0.0; 3],
     }
 }
@@ -335,11 +354,33 @@ pub fn materials() -> ashlar_surface::MaterialLibrary {
                                 strength: 0.94,
                                 roughness: 0.055,
                             }),
+                            // A dressed hide's wax.
+                            "library:leather" => Some(ashlar_surface::ClearcoatProfile {
+                                strength: 0.3,
+                                roughness: 0.32,
+                            }),
+                            // Over the whole atlas: a coat cannot follow the
+                            // gilt mask, so the gilt is metal and smooth in
+                            // the graph and the coat is thin everywhere.
+                            "library:book-cloth" => Some(ashlar_surface::ClearcoatProfile {
+                                strength: 0.15,
+                                roughness: 0.3,
+                            }),
+                            // Oiled, not varnished: a soft coat.
+                            "library:joinery-oak" => Some(ashlar_surface::ClearcoatProfile {
+                                strength: 0.2,
+                                roughness: 0.28,
+                            }),
                             _ => None,
                         },
                         anisotropy: match key.as_str() {
                             "library:brushed-steel" => Some(ashlar_surface::AnisotropyProfile {
                                 strength: 0.82,
+                                rotation: 0.0,
+                            }),
+                            // Brushed along U, as the graph's streaks run.
+                            "library:anodised-metal" => Some(ashlar_surface::AnisotropyProfile {
+                                strength: 0.7,
                                 rotation: 0.0,
                             }),
                             _ => None,
@@ -351,8 +392,37 @@ pub fn materials() -> ashlar_surface::MaterialLibrary {
                                 color: [0.30, 0.25, 0.16],
                                 roughness: 0.42,
                             }),
+                            // Linen: a soft warm white at the rim of a fold.
+                            "library:linen-weave" => Some(ashlar_surface::SheenProfile {
+                                color: [0.42, 0.40, 0.36],
+                                roughness: 0.5,
+                            }),
+                            // Wool's nap: strong and broad.
+                            "library:wool-twill" => Some(ashlar_surface::SheenProfile {
+                                color: [0.55, 0.50, 0.44],
+                                roughness: 0.6,
+                            }),
+                            "library:ticking" => Some(ashlar_surface::SheenProfile {
+                                color: [0.22, 0.21, 0.19],
+                                roughness: 0.45,
+                            }),
+                            // A synthetic's cool, tighter rim.
+                            "library:ripstop" => Some(ashlar_surface::SheenProfile {
+                                color: [0.30, 0.34, 0.40],
+                                roughness: 0.55,
+                            }),
                             _ => None,
                         },
+                        // Linen lets light through a fold, as the showcase's
+                        // old linen did.
+                        subsurface: (key == "library:linen-weave").then_some(
+                            ashlar_surface::SubsurfaceProfile {
+                                color: [1.06, 0.98, 0.84],
+                                strength: 0.32,
+                                distortion: 0.42,
+                                power: 3.8,
+                            },
+                        ),
                         stained_glass: match key.as_str() {
                             "library:stained-glass" => Some(ashlar_surface::StainedGlassProfile {
                                 transmission: 0.84,

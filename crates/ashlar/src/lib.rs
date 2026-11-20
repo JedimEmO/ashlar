@@ -101,6 +101,7 @@ pub mod footprint;
 pub mod fracture;
 pub mod furnish;
 mod geometry;
+pub mod grid;
 mod ground;
 pub mod impostor;
 pub mod joint;
@@ -120,6 +121,7 @@ pub mod sdf;
 pub mod skeleton;
 pub mod spine;
 pub mod sweep;
+pub mod thing;
 pub mod world;
 
 pub use arch::{Railing, Roof, RoofStyle, Stair, StairShape};
@@ -157,7 +159,7 @@ pub mod baked_file {
     pub use crate::cooked::COOKED_VERSION;
 }
 pub use geometry::{
-    Axis, CapBevel, Geometry, MAX_ARRAY_COUNT, MAX_HULL_POINTS, MirrorPlane, Pose, Shape,
+    Axis, CapBevel, Geometry, GridBack, MAX_ARRAY_COUNT, MAX_HULL_POINTS, MirrorPlane, Pose, Shape,
     resolve_extrusion, resolve_revolve, resolve_sweep,
 };
 pub use ground::{
@@ -186,5 +188,6 @@ pub use recipe::{
 pub use retriangulate::{cull_coplanar_abutments, earcut_polygon_2d, retriangulate_coplanar};
 pub use sdf::Sdf;
 pub use spine::Spine3D;
+pub use thing::{CookedSocket, SocketSurface, ThingFile, ThingLook, ThingMeta, ThingRef};
 
 pub(crate) use ashlar_surface::{name, require};

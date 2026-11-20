@@ -1691,7 +1691,9 @@ fn every_stage_of_a_compute_bake_emits_a_module_naga_takes() {
     // rise is a graph that grew a plane; either way, read the diff and move
     // the number deliberately.
     // 208 with `library:window-glass`, one outputs stage and no buffered plane.
-    assert_eq!(stages, 208, "the shipped library's stages");
+    // 230 with the eleven props' graphs, each an outputs stage and the one
+    // occlusion plane `finish` buffers.
+    assert_eq!(stages, 230, "the shipped library's stages");
 }
 
 #[test]

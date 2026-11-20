@@ -185,8 +185,8 @@ fn an_outlined_room_survives_the_cooked_file() {
     assert_eq!(cooked.rooms[0], l_room());
 
     // The version is the `u32` after the twelve identifying bytes.
-    assert_eq!(COOKED_VERSION, 4);
-    assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 4);
+    assert_eq!(COOKED_VERSION, 5);
+    assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 5);
     bytes[12..16].copy_from_slice(&3_u32.to_le_bytes());
     assert!(!CookedBuilding::is_cooked(&bytes));
     let error = CookedBuilding::read(&bytes).unwrap_err();

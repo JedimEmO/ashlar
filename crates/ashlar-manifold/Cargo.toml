@@ -27,6 +27,8 @@ manifold-csg.workspace = true
 
 [dev-dependencies]
 ron.workspace = true
+# The grid tests mesh a draped sheet and a cushion as the content step would.
+ashlar-cloth.workspace = true
 
 [lints]
 workspace = true

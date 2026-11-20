@@ -1,4 +1,4 @@
-//! A building cooked for a game to draw: version 4 of the building file.
+//! A building cooked for a game to draw: version 5 of the building file.
 //!
 //! [`BakedBuilding`] is the whole of what a content step knows about a
 //! building: the recipe it was made from, a mesh for every part at every level
@@ -28,7 +28,7 @@
 //!
 //! # The container
 //!
-//! The same twelve identifying bytes as version 1, the version `4`, a RON
+//! The same twelve identifying bytes as version 1, the version `5`, a RON
 //! manifest and a binary table. A table record is a kind byte (0 a mesh, 1 a
 //! hull), a `u32` length and the bytes.
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -45,8 +45,9 @@ use crate::cooked_mesh::{
 use crate::joint::{CLOSES_REACH, SWAY_MAX_ANGLE};
 use crate::prop::{ImpostorRef, Prop, PropCollider};
 use crate::{
-    Binding, BoundSlots, ConvexSolid, Joint, JointKind, Operand, PieceOrigin, PlacedGltfMount,
-    Pose, Room, Side, TriangleMesh, ValidationError, VertexData, baked::BakedBuilding,
+    Binding, BoundSlots, ConvexSolid, CookedSocket, Joint, JointKind, Operand, PieceOrigin,
+    PlacedGltfMount, Pose, Room, Side, ThingMeta, ThingRef, TriangleMesh, ValidationError,
+    VertexData, baked::BakedBuilding,
 };
 
 /// The version of the cooked building file, and the only one
@@ -56,8 +57,11 @@ use crate::{
 /// origin, so it is refused one. Version 4 adds a room's plan
 /// [`outline`](Room::outline): a version 3 reader would refuse a manifest that
 /// carries one with a RON error, and the bump turns that into a plain
-/// refusal by version.
-pub const COOKED_VERSION: u32 = 4;
+/// refusal by version. Version 5 adds [`things`](CookedBuilding::things),
+/// [`sockets`](CookedBuilding::sockets) and [`thing`](CookedBuilding::thing). A
+/// version 4 reader ignores fields it does not know, so it would draw a house
+/// without its loose things; the bump makes that a refusal.
+pub const COOKED_VERSION: u32 = 5;
 
 /// One placement: where a part stands and which palette its slots wear.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -303,6 +307,18 @@ pub struct CookedBuilding {
     /// One per fracturable element of a placed part.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fractures: Vec<CookedFracture>,
+    /// The building's loose things, as the recipe placed them: each a reference to its own
+    /// cooked file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub things: Vec<ThingRef>,
+    /// Every socket with a surface of every placed instance, building frame, in instance
+    /// order and then the part's socket order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sockets: Vec<CookedSocket>,
+    /// What the file is when it is a thing: set by
+    /// [`BakedBuilding::with_thing`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thing: Option<ThingMeta>,
     /// The meshes, decoded. Not part of the manifest: [`read`](Self::read)
     /// fills it from the table and a renderer takes it.
     #[serde(skip)]
@@ -563,7 +579,7 @@ impl CookedBuilding {
     }
 
     /// Whether `bytes` is a cooked building file this reader reads, from its
-    /// first sixteen bytes: the identifier and version 4.
+    /// first sixteen bytes: the identifier and version 5.
     #[must_use]
     pub fn is_cooked(bytes: &[u8]) -> bool {
         matches!(
@@ -578,7 +594,7 @@ impl CookedBuilding {
     /// # Errors
     ///
     /// Whatever the bytes cannot account for: the identifier, a version that is
-    /// not 4, a length past the end, a manifest that does not parse, a record
+    /// not 5, a length past the end, a manifest that does not parse, a record
     /// that does not decode, an index the manifest holds that names nothing, a
     /// jointed element with no joint on a placement of its part, or a shard
     /// with no volume.
@@ -720,6 +736,21 @@ impl CookedBuilding {
                     }
                 }
             }
+        }
+        crate::thing::validate_things(&self.things, &self.rooms)?;
+        for (index, socket) in self.sockets.iter().enumerate() {
+            if socket.instance as usize >= self.instances.len() {
+                return bad(format!(
+                    "socket {} names instance {}",
+                    socket.id, socket.instance
+                ));
+            }
+            socket
+                .surface
+                .validate(&format!("sockets[{index}].surface"))?;
+        }
+        if let Some(thing) = &self.thing {
+            thing.check("thing")?;
         }
         for hull in self.part_hulls.values().flatten() {
             if hull.hull as usize >= self.hulls.len() {
@@ -1593,7 +1624,7 @@ fn fitted_building_bounds(baked: &BakedBuilding) -> [DVec3; 2] {
 }
 
 impl BakedBuilding {
-    /// Write the building as a version 4 file: the cooked form a game draws.
+    /// Write the building as a version 5 file: the cooked form a game draws.
     /// See [`CookedBuilding`] for what it holds and what it leaves out.
     ///
     /// # Errors
@@ -1828,7 +1859,7 @@ impl BakedBuilding {
             }
             levels.push(CookedLevel {
                 until: level.until,
-                cast_shadows: true,
+                cast_shadows: self.level_casts(levels.len()),
                 parts,
                 groups,
                 impostor: None,
@@ -1869,6 +1900,23 @@ impl BakedBuilding {
             })
             .collect();
 
+        let mut sockets = Vec::new();
+        for (at, instance) in building.recipe().instances.iter().enumerate() {
+            let Some(part) = building.part(&instance.part) else {
+                continue;
+            };
+            for socket in &part.sockets {
+                if let Some(surface) = &socket.surface {
+                    sockets.push(CookedSocket {
+                        instance: at as u32,
+                        id: socket.id.clone(),
+                        pose: instance.pose.compose(socket.pose),
+                        surface: surface.clone(),
+                    });
+                }
+            }
+        }
+
         let cooked = CookedBuilding {
             id: building.recipe().id.clone(),
             bounds: fitted_building_bounds(self),
@@ -1884,6 +1932,9 @@ impl BakedBuilding {
             tables: BTreeMap::new(),
             joints,
             fractures,
+            things: building.things().to_vec(),
+            sockets,
+            thing: self.thing().cloned(),
             meshes: Vec::new(),
             hulls: Vec::new(),
         };
@@ -1892,7 +1943,7 @@ impl BakedBuilding {
 }
 
 impl Prop {
-    /// Write the prop as a cooked version 4 `.ashlar` file: quantised,
+    /// Write the prop as a cooked version 5 `.ashlar` file: quantised,
     /// `meshopt`-encoded meshes with tangents, colours, named vertex attributes,
     /// shadow flags, optional impostor level and root colliders, drawn by the
     /// same runtime path as a cooked building.
@@ -1978,6 +2029,9 @@ impl Prop {
             tables: self.tables.clone(),
             joints: Vec::new(),
             fractures: Vec::new(),
+            things: Vec::new(),
+            sockets: Vec::new(),
+            thing: None,
             meshes: Vec::new(),
             hulls: Vec::new(),
         };

@@ -1,7 +1,7 @@
 //! Cooked content as Bevy assets: the path a game ships.
 //!
 //! A content step cooks buildings and props to `.ashlar` files
-//! (`ashlar::CookedBuilding`, version 4) and materials to KTX2 maps beside a
+//! (`ashlar::CookedBuilding`, version 5) and materials to KTX2 maps beside a
 //! file-backed material library. [`AshlarPlugin`] teaches an app to load both
 //! through its [`AssetServer`] and to spawn what they describe:
 //!
@@ -16,7 +16,9 @@
 //!   [`VisibilityRange`] band — along with any [`AshlarImpostor`] and
 //!   [`AshlarGltfMount`] children, puts its collision shapes on the entity as
 //!   [`AshlarColliders`] and its rooms and portals as [`AshlarSpaces`], marks it
-//!   [`AshlarSpawned`] and sends [`AshlarBuildingSpawned`].
+//!   [`AshlarSpawned`] and sends [`AshlarBuildingSpawned`]. A building that
+//!   places loose things by reference spawns each as a child root of its own;
+//!   see [`things`](crate::things).
 //!
 //! No feature is needed for any of it. The featureless crate draws `Plain` and
 //! `Files` surfaces, which is what a content step writes; a library naming
@@ -147,7 +149,7 @@ pub const BUILDING_EXTENSION: &str = "ashlar";
 /// because a plain `.ron` belongs to whatever else a game reads as RON.
 pub const LIBRARY_EXTENSION: &str = "materials.ron";
 
-/// A cooked building or prop, as loaded from a version 4 `.ashlar` file.
+/// A cooked building or prop, as loaded from a version 5 `.ashlar` file.
 ///
 /// Its meshes have already been turned into render-world-only [`Mesh`]
 /// sub-assets (`building.ashlar#mesh3`) on the IO pool, so nothing but the
@@ -162,6 +164,11 @@ pub struct BakedBuildingAsset {
     /// The box around each cooked mesh, which the spawned pieces carry because
     /// a mesh held by the render world alone has no CPU copy to measure.
     bounds: Vec<Aabb>,
+    /// The cooked file of each loose thing, in the order of the file's
+    /// `things`. Dependencies, so a building is loaded with its things, and a
+    /// file six houses name is one asset.
+    #[dependency]
+    things: Vec<Handle<BakedBuildingAsset>>,
 }
 
 impl BakedBuildingAsset {
@@ -170,7 +177,7 @@ impl BakedBuildingAsset {
     ///
     /// # Errors
     ///
-    /// Returns an error if `bytes` is not a valid version 4 cooked `.ashlar`
+    /// Returns an error if `bytes` is not a valid version 5 cooked `.ashlar`
     /// container or if a mesh attribute cannot be uploaded.
     pub fn from_cooked_bytes(
         bytes: &[u8],
@@ -194,10 +201,31 @@ impl BakedBuildingAsset {
                 .map_err(boxed)?;
             meshes.push(load_context.add_labeled_asset(mesh_label(index), built));
         }
+        // A thing file is named by a path relative to the asset root, as a
+        // structure is, and resolved in the source the building came from.
+        let mut loaded: BTreeMap<String, Handle<Self>> = BTreeMap::new();
+        let things = cooked
+            .things
+            .iter()
+            .map(|thing| {
+                loaded
+                    .entry(thing.asset.clone())
+                    .or_insert_with(|| {
+                        let path = if thing.asset.contains("://") {
+                            AssetPath::from(thing.asset.clone())
+                        } else {
+                            in_source(&thing.asset, &source)
+                        };
+                        load_context.load(path)
+                    })
+                    .clone()
+            })
+            .collect();
         Ok(Self {
             cooked,
             meshes,
             bounds,
+            things,
         })
     }
 
@@ -228,6 +256,13 @@ impl BakedBuildingAsset {
     pub fn mesh_bounds(&self) -> &[Aabb] {
         &self.bounds
     }
+
+    /// The cooked file of each loose thing, in the order of
+    /// [`CookedBuilding::things`]. Two references to one file hold one handle.
+    #[must_use]
+    pub fn thing_handles(&self) -> &[Handle<BakedBuildingAsset>] {
+        &self.things
+    }
 }
 
 /// A material library, as loaded from a `.materials.ron` file.
@@ -241,7 +276,7 @@ impl BakedBuildingAsset {
 #[derive(Asset, TypePath, Clone, Debug)]
 pub struct MaterialLibraryAsset(pub MaterialLibrary);
 
-/// Loads [`BakedBuildingAsset`]s from version 4 cooked `.ashlar` files.
+/// Loads [`BakedBuildingAsset`]s from version 5 cooked `.ashlar` files.
 ///
 /// Every mesh is decoded on the IO pool into a labelled sub-asset that only the
 /// render world keeps.
@@ -486,6 +521,10 @@ pub struct AshlarPlugin {
     /// The render layer stand-ins cast their shadows on, or `None` to cast
     /// what is drawn. See [`AshlarShadowCaster`].
     pub stand_in_shadows: Option<usize>,
+    /// Multiplies every loose thing's level bands: 1.0 draws them as cooked,
+    /// 0.6 brings a book's 20 m in to 12 m on a phone. See
+    /// [`things`](crate::things).
+    pub thing_reach: f32,
 }
 
 impl Default for AshlarPlugin {
@@ -495,6 +534,7 @@ impl Default for AshlarPlugin {
             crossfade: 0.1,
             bands: Bands::Crossfade,
             stand_in_shadows: None,
+            thing_reach: 1.0,
         }
     }
 }
@@ -640,7 +680,9 @@ impl Plugin for AshlarPlugin {
             .insert_resource(AshlarShadows {
                 stand_in_layer: self.stand_in_shadows,
             })
+            .insert_resource(crate::things::AshlarThingReach(self.thing_reach))
             .add_message::<AshlarBuildingSpawned>()
+            .add_message::<crate::things::AshlarThingSpawned>()
             .add_message::<crate::joints::AshlarJointChanged>()
             .add_message::<crate::fracture::AshlarBreak>()
             .add_message::<crate::fracture::AshlarBroken>()
@@ -648,7 +690,7 @@ impl Plugin for AshlarPlugin {
                 Update,
                 (
                     reload_buildings,
-                    spawn_buildings,
+                    spawn_buildings.in_set(crate::things::AshlarSystems::Spawn),
                     crate::levels::hold_levels,
                 )
                     .chain(),
@@ -1015,6 +1057,10 @@ pub(crate) struct Spawn {
     joints: Vec<JointSpawn>,
     /// The shards of every breakable element, by `"<instance>/<element>"`.
     breakables: crate::fracture::Breakables,
+    /// One per loose thing, in the file's order.
+    things: Vec<crate::things::ThingSpawn>,
+    /// The sockets of a thing's file, which its root carries.
+    sockets: Option<crate::things::AshlarThingSockets>,
 }
 
 #[expect(
@@ -1028,7 +1074,12 @@ pub(crate) struct Spawn {
 pub(crate) fn spawn_buildings(
     mut commands: Commands,
     roots: Query<
-        (Entity, &AshlarBuilding, Option<&AshlarSpawnBeyond>),
+        (
+            Entity,
+            &AshlarBuilding,
+            Option<&AshlarSpawnBeyond>,
+            Has<crate::things::AshlarThing>,
+        ),
         (Without<AshlarSpawned>, Without<AshlarFailed>),
     >,
     buildings: Res<Assets<BakedBuildingAsset>>,
@@ -1041,12 +1092,34 @@ pub(crate) fn spawn_buildings(
     mut cache: ResMut<AshlarCache>,
     lod: Res<AshlarCrossfade>,
     shadows: Res<AshlarShadows>,
-    mut spawned: MessageWriter<AshlarBuildingSpawned>,
+    thing_reach: Res<crate::things::AshlarThingReach>,
+    (mut spawned, mut things_spawned): (
+        MessageWriter<AshlarBuildingSpawned>,
+        MessageWriter<crate::things::AshlarThingSpawned>,
+    ),
 ) {
     let cut = lod.bands == Bands::Abrupt;
-    for (entity, request, beyond) in &roots {
-        let drawn =
-            |range: Option<&VisibilityRange>| beyond.is_none_or(|beyond| beyond.keeps(range));
+    for (entity, request, beyond, is_thing) in &roots {
+        // A loose thing's own pieces draw over its file's bands times the
+        // reach; anything else as cooked.
+        let reach = if is_thing { thing_reach.0 } else { 1.0 };
+        let band = |range: &VisibilityRange| {
+            let range = if is_thing {
+                crate::things::scaled(range, reach)
+            } else {
+                range.clone()
+            };
+            if cut { abrupt(&range) } else { range }
+        };
+        let drawn = |range: Option<&VisibilityRange>| {
+            beyond.is_none_or(|beyond| {
+                beyond.keeps(
+                    range
+                        .map(|range| crate::things::scaled(range, reach))
+                        .as_ref(),
+                )
+            })
+        };
         for (id, what) in [
             (request.building.id().untyped(), "building"),
             (request.materials.id().untyped(), "material library"),
@@ -1093,6 +1166,7 @@ pub(crate) fn spawn_buildings(
                 let spawn: &Spawn = &template;
                 let mut joints = BTreeMap::new();
                 let mut nodes = Vec::with_capacity(spawn.joints.len());
+                let mut placed: Vec<(String, Entity)> = Vec::with_capacity(spawn.things.len());
                 let shut = crate::joints::shut_by(
                     spawn.spaces.portals.len(),
                     spawn.joints.iter().map(|(joint, _)| joint),
@@ -1138,7 +1212,7 @@ pub(crate) fn spawn_buildings(
                             child.insert(NotShadowCaster);
                         }
                         if let Some(range) = range {
-                            child.insert(if cut { abrupt(range) } else { range.clone() });
+                            child.insert(band(range));
                         }
                     }
                     if let Some(layer) = shadows.stand_in_layer {
@@ -1157,7 +1231,7 @@ pub(crate) fn spawn_buildings(
                             NotShadowCaster,
                         ));
                         if let Some(range) = range {
-                            child.insert(if cut { abrupt(range) } else { range.clone() });
+                            child.insert(band(range));
                         }
                     }
                     for (scene, transform, mount) in &spawn.mounts {
@@ -1166,6 +1240,27 @@ pub(crate) fn spawn_buildings(
                             *transform,
                             mount.clone(),
                         ));
+                    }
+                    // Each loose thing is a root of its own on its own file,
+                    // which spawns its pieces the next time this runs.
+                    for thing in &spawn.things {
+                        if beyond.is_some_and(|beyond| thing.reach * thing_reach.0 <= beyond.0) {
+                            continue;
+                        }
+                        let mut child = parent.spawn((
+                            AshlarBuilding {
+                                building: thing.building.clone(),
+                                materials: request.materials.clone(),
+                            },
+                            thing.transform,
+                            thing.thing.clone(),
+                            thing.look,
+                            Name::new(thing.thing.id.clone()),
+                        ));
+                        if let Some(beyond) = beyond {
+                            child.insert(*beyond);
+                        }
+                        placed.push((thing.thing.id.clone(), child.id()));
                     }
                 });
                 let breakables = crate::fracture::AshlarBreakables {
@@ -1180,7 +1275,21 @@ pub(crate) fn spawn_buildings(
                     breakables,
                     AshlarSpawned,
                 ));
+                if let Some(sockets) = &spawn.sockets {
+                    commands.entity(entity).insert(sockets.clone());
+                }
+                if !spawn.things.is_empty() {
+                    commands.entity(entity).insert(crate::things::AshlarThings(
+                        placed.iter().cloned().collect(),
+                    ));
+                }
                 spawned.write(AshlarBuildingSpawned { entity });
+                for (_, thing) in placed {
+                    things_spawned.write(crate::things::AshlarThingSpawned {
+                        building: entity,
+                        thing,
+                    });
+                }
             }
             Err(error) => {
                 let reason = format!("{error:#}");
@@ -1798,6 +1907,12 @@ fn resolve(
         .map(|at| joint_spawn(cooked, at))
         .collect();
     let breakables = breakables(asset, (library_id, library), cache, cx)?;
+    let things = cooked
+        .things
+        .iter()
+        .zip(&asset.things)
+        .map(|(reference, file)| crate::things::ThingSpawn::new(reference, file.clone()))
+        .collect();
     Ok(Spawn {
         pieces,
         shadow_casters,
@@ -1807,6 +1922,8 @@ fn resolve(
         spaces,
         joints,
         breakables,
+        things,
+        sockets: crate::things::sockets(cooked),
     })
 }
 
@@ -2033,6 +2150,8 @@ fn reload_buildings(
                 With<AshlarGltfMount>,
                 // Joint and shard entities, which take their pieces with them.
                 With<crate::joints::AshlarNode>,
+                // Loose things, which take their own pieces with them.
+                With<crate::things::AshlarThing>,
             )>,
             Allow<bevy::ecs::entity_disabling::Disabled>,
         ),
@@ -2069,6 +2188,8 @@ fn reload_buildings(
                 crate::joints::AshlarJoints,
                 crate::joints::AshlarShutPortals,
                 crate::fracture::AshlarBreakables,
+                crate::things::AshlarThings,
+                crate::things::AshlarThingSockets,
             )>();
         } else if failed
             && (buildings.loaded.contains(&building) || libraries.loaded.contains(&materials))
@@ -2147,6 +2268,7 @@ mod tests {
             },
             meshes: Vec::new(),
             bounds: Vec::new(),
+            things: Vec::new(),
         }
     }
 
