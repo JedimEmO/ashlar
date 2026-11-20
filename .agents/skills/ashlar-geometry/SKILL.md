@@ -397,6 +397,16 @@ placement belongs to the game that embeds the building.
   roll over about one cell. `drape` refuses a result deeper than a quarter
   thickness in a collider or stretched past 1.15, at `cloth`. A sheet that
   folds onto itself with no `Fold` is not kept apart.
+- The solver hangs a stiff blanket off a bed as a flat plate. The reference
+  bed lays its cloth instead (`Lay` in `examples/showcase/src/things/bed.rs`):
+  points placed a `lift` off the mattress's rounded box, plus ridges, folds
+  and a wandering hem that only ever add, then measured as a drape is. Copy
+  that for cloth that lies on something; keep `drape` for cloth that hangs
+  free, a curtain or a thrown blanket.
+- A loose thing's file is cooked alone, so it bakes as seeing the whole sky.
+  A game whose things stand indoors sets `Element::occlusion(Occlusion::new(1.0,
+  0.04))` on the file's elements before cooking, as the template's
+  `houses::indoors` does, or they come out washed pale under a roof.
 - `ashlar_cloth::cushion(&CushionSpec)` is a pillow or a mattress in closed
   form; it returns the grid and the seam path, and piping is a closed sweep of
   a small circle along it. Its bottom is crowned like its top, so it rests on

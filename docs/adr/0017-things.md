@@ -216,22 +216,27 @@ Measured on this workstation (an RTX 4090 over Vulkan) on 2026-11-20, one run ea
 
 ## What is approximated
 
-- The made bed has no tucked sheet. The made blanket is laid flat with its head edge at the turn-down line, and the sheet's turnover is a separate strip lying on it, which in the slice can read as a stiff white bolster.
-  A blanket folded over its own head stood 4 to 6 cm past the bed's side under every setting tried, so the design's footprint rule won over its turn-down.
-- The blanket hangs straight at its sides; the "three folds a side" the design asked for are not there.
-- A bed's cloth is measured as made and refused, never clamped afterwards.
-  The first build clamped every front point inside the footprint after the solver had finished, which put the blanket up to 12.5 mm inside the mattress, and its test only repeated what `drape` already refuses.
-  Now the rails stand 45 mm in from the posts, so the mattress is 43 mm inside the footprint and a sheet and a hanging quilt fit beside each other.
-  Front points past the side by up to 1 cm are pressed back to it, the thickened mesh is tessellated, and every vertex must lie inside the footprint and off the mattress and rails; a drape that fails is refused and the next setting tried.
-  Walls in the solver were tried and do not work for this bed: a side plane throws the sheet, and a slab high enough to touch the hang catches a falling flap's tip.
-- A slept-in bed is told from a made one by the turned sheet and the exposed bottom sheet, not by a heap: the solver has no self-contact without a fold.
-- Each drape tries a list of calmer settings in order until one stays within the solver's limits and does not cross itself.
-- Draped cloth is level 0's alone. Every second row of a turned-down blanket can cross itself at the crease, which the kernel refuses, so level 1 draws a slab in the blanket's colour.
+- A village bed's sheet and blanket are laid, not solved.
+  The solver hangs a stiff blanket off a bed as a flat plate with ruler-straight hems, and one folded over its own head stood 4 to 6 cm past the bed's side under every setting tried.
+  So the bed places its cloth on the mattress as the solver models it, a box with rounded edges: over the sides and the foot, and stood off it by wrinkles that only ever add.
+  The wrinkles are ridges on the top, folds down the hang up to 34 mm deep, and a hem that wanders by a few centimetres. They are drawn from the seed, not from any physics.
+  The made bed's turn-down is a strip of sheet that comes round the blanket's head edge in a roll 7 mm across and lies in the blanket's own wrinkles.
+  A slept-in blanket starts 30 cm further down with its head edge askew and ridges twice as high, over a sheet rucked where the sleeper lay.
+- A laid cloth is measured as made and refused, as a draped one was: every vertex of the thickened mesh must lie inside the footprint and off the mattress and the rails, and its longest edge within 1.15 of its rest length.
+  The rails stand 60 mm in from the posts, so the mattress is 58 mm inside the footprint; the folds get the room that leaves.
+  The first build clamped every front point inside the footprint after the solver had finished, which put the blanket up to 12.5 mm inside the mattress.
+- The solver still drapes the bunk's slept-in blanket and its curtain. Each drape tries a list of calmer settings in order until one stays within the solver's limits and does not cross itself.
+- Cloth is level 0's alone. Every second row of a wrinkled blanket can cross itself, which the kernel refuses, so level 1 draws a slab in the blanket's colour.
+- A loose thing's file is cooked alone under an open sky, and the surface shader lights a vertex by the sky it was baked seeing.
+  Indoors that washed every loose thing out: dark book cloth came out pastel and earthenware cream.
+  The template bakes its houses' loose things as seeing 4 % of the sky (`houses::INDOOR_SKY`, through `Element::occlusion`). That is the game's rule, since the library cannot know a thing stands indoors.
 - A merged thing draws at level 0 as far as the house's level 0 reaches, because it is part of the house's level-0 batches. Loose things change level by their class.
 - The open book's pages are sweeps of a curved outline, not grid shells, so a merged open book unions; they read as an open book at a metre and not as paper.
 - The table-settings rule's centrepiece, a jug and a bowl, slides along the middle line in 25 mm steps to the nearest free place, because at the middle the place settings' cups stand.
-- Fidelity that is still short: three folds a side on the blanket, the bed's square posts and flat boards, the stripped mattress as a slab, `scifi:bunk`'s blanket as a flat plate, `scifi:slate`'s static screen, and the desk stack's pastel covers.
-  Each needs a look in a render, and a longer hang falls on the rails and the floor.
+- Fidelity that is still short: the blanket's folds are shallow and regular beside a real one's, and nothing bunches at the foot or tucks under the mattress;
+  a book cover at the slice's 512 bake has a texel of two millimetres, so its weave is the coarsest that reads as cloth and its gilt is two rules a texel wide;
+  the furniture is chamfered boards, with one sawn trestle and two panelled doors, and no mouldings, dovetails or turned legs;
+  the stripped mattress is a slab, and `scifi:slate`'s screen is static.
 - Determinism across machines is not promised.
 
 ## What this does not do

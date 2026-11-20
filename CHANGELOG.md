@@ -44,7 +44,12 @@ been released yet, so this section is the whole story so far.
     - `tools/web-probe`: `things` and `thing_bytes` per chunk in `slice-stats` and `budgets.ron`, and the scenes `things-village` and `things-scifi` in `scene-stats` and the budgets. `just configs` checks and documents `ashlar-cloth` and `ashlar-things`.
     - The tests: `crates/ashlar/tests/{grid,things}.rs`, `crates/ashlar-cloth/tests/{drape,cushion}.rs`, `crates/ashlar-manifold/tests/grid.rs`, `crates/ashlar-things/tests/{arrange,dress,apply}.rs`, `crates/ashlar-content/tests/things.rs`,
       `crates/ashlar-material/tests/things.rs`, `crates/ashlar-bevy/tests/{things,instancing}.rs`, `examples/showcase/tests/things.rs` and `examples/integration-content/tests/things.rs`, and three more cases in `examples/integration-game/tests/play.rs`.
-  - Not done: the cottage's, the keep's and the hab pod's furniture are as they were, blankets hang without folds, household chests do not open, the stone house is 15 % over the design's 2.2 MB, and the earthenware's finer glaze and the oak on the table were not looked at in a render. The roadmap's known gaps list the rest.
+  - After a look at the stills: the village bed's sheet and blanket are laid on the mattress in seeded wrinkles and folds and no longer draped, with the sheet turned down in a roll; the bunk's made blanket the same.
+    Bed posts are worn round and the boards sawn to an arch. Book covers are darker, with a weave or a grain in the height and roughness, no clearcoat, crisp bands and a joint groove; `BOOK_CLOTH_GROUNDS` changed.
+    `library:joinery-oak`'s lines vary in pitch. The household's table is a trestle table, its wardrobe and dresser have panelled doors, and tall pieces run their grain upright.
+    The template bakes loose things as indoors (`houses::INDOOR_SKY`); cooked alone they took the whole sky's light under a roof, which is why loose books were pastel and cups cream.
+    `just things-gallery --things-only bed,book-turn` renders only the stills whose names hold a piece.
+  - Not done: the cottage's, the keep's and the hab pod's furniture are as they were, household chests do not open, and the stone house is 16 % over the design's 2.2 MB. The roadmap's known gaps list the rest.
   - [ADR 0017](docs/adr/0017-things.md), sections on things in the props, integration, adapter, recipes, materials, testing, preview and architecture guides, and both skills.
 - **Air: haze, fire, smoke and dust** (2026-11-19, ADR 0016). Changes in behaviour first.
   - `AshlarPlugin` adds `AshlarClockPlugin`, `AshlarHazePlugin` and `AshlarParticlesPlugin`. A game with no `AshlarHaze` and no `AshlarEmitter` draws as before.

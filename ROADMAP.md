@@ -995,14 +995,15 @@ Air ([ADR 0016](docs/adr/0016-air.md)):
 Things ([ADR 0017](docs/adr/0017-things.md)):
 
 - Nobody but the agents that built them has looked at the families. They were judged on 800 by 600 stills against the fidelity checklist in the design, and several items are short.
-- The made bed's blanket hangs straight at its sides with no folds and its edges are cut straight; the posts are square and the boards flat, and the stripped mattress reads as a slab.
-  The blanket is laid flat and not turned down over itself, because a folded one stood 4 to 6 cm past the bed's side under every setting. The sheet's turnover is a separate strip on it, which can read as a stiff white bolster; there is no tuck.
-  A drape's front is pressed back to the footprint by at most 1 cm, and the made cloth is then measured against the mattress and rails and refused if it fails; the solver has no walls, because a side plane throws the sheet and a slab high enough to touch the hang catches a falling flap.
-- A slept-in bed is told by its sheet, not by a heap: the solver has no self-contact without a fold. The slept-in blanket starts folded on a slant, because a diagonal fold crossed itself at every seed.
-- Each drape tries calmer settings in order until one passes the solver's limits; draped cloth is level 0's alone, and level 1 draws a slab.
-  The turned-down blanket ends still moving at 0.19 m/s. Cloth crossing itself was tried on the made blanket at three seeds and two small folded sheets; the bed family's own drapes are held by its test.
+- A village bed's cloth is laid on the mattress in seeded wrinkles, not solved: the solver hung a stiff blanket as a flat plate. Its folds are up to 34 mm deep in the 58 mm between the mattress and the footprint's side, which is shallow and regular beside a real blanket's.
+  Nothing bunches at the foot or tucks under the mattress, and the stripped mattress reads as a slab.
+  A laid cloth is measured against the mattress, the rails and the footprint and refused if it fails, and its ridges stop short of the mattress's edge, where they would stretch it.
+- A slept-in bed is told by its blanket thrown back askew over a rucked sheet, not by a heap.
+- The solver still drapes the bunk's slept-in blanket and its curtain, trying calmer settings in order until one passes its limits. Cloth is level 0's alone, and level 1 draws a slab.
+- A loose thing is baked as seeing the sky its file was cooked under. The template bakes its houses' loose things as indoors by a constant; a thing a player carries outdoors keeps that bake, and the library has no way to say a thing stands in a room.
 - One rule of the grid, that a thickened sheet's back takes its front's diagonal, has no test that fails without it.
-- Books have no joint groove at the spine and no headband, a page block's head shows no leaf lines, a thin book's spine band wraps onto its boards, and open pages are smooth.
+- Books have no headband, a thin book's spine band wraps onto its boards, open pages are smooth, and a shelf's `row` books have no joint groove. At the slice's 512 bake a cover's texel is two millimetres, so its weave is coarse and its gilt thin.
+- The household's furniture is chamfered boards with a sawn trestle and panelled doors: no mouldings, no turned legs, no visible joints.
   A `row` book with raised bands costs about 110 triangles a band, so the slice's shelf books have none.
 - `showcase:earthenware` is laid at a 0.12 m tile with finer crazing, which a test holds and nobody has looked at in a render; `showcase:pewter` has the old fault on the forged-iron graph.
   Tableware varies in size and instanced tint only.

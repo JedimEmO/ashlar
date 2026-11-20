@@ -320,7 +320,9 @@ A real family has more to keep, and the reference families show each rule:
   a lighter set at level 1 through a `StandIn` that replaces nothing, and a box or two from level 2.
   A replacing stand-in must be far and exterior, and a merged thing is interior, so it cannot take that route.
   An element on a joint is drawn at every level and coarsens with the ladder, because what moves cannot be a stand-in.
-- **Cloth is level 0's.** A draped blanket coarsened to every second row can cross itself at a fold, which the kernel refuses, so the bed draws a slab in its place from level 1.
+- **Cloth is level 0's.** A wrinkled blanket coarsened to every second row can cross itself, which the kernel refuses, so the bed draws a slab in its place from level 1.
+- **A loose thing indoors is baked as indoors.** Its file is cooked alone under an open sky, and a vertex is lit by the sky it was baked seeing, so a book on a desk would take the whole sky's light under a roof.
+  Give every element of the file `Element::occlusion(Occlusion::new(1.0, 0.04))` before cooking it, as the template's `houses::indoors` does.
   [Grids, cloth and cushions](recipes.md#grids-cloth-and-cushions) has the generators.
 
 `variants()` is how many meshes an instanced placement's seed folds into.

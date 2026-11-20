@@ -838,8 +838,8 @@ Each repeat is chosen so the 512 bake the template uses still shows the substanc
 | `library:leather` | 0.25 m | pebbled grain in 4 mm cells, creases, and `wear` burnishing crowns and rubbed patches darker and glossier; `oil` | clearcoat 0.3 |
 | `library:ripstop` | 0.32 m | a 5 mm grid of heavier threads over a fine ground; `metallic` for a foil-backed blanket | cool sheen |
 | `library:paper-block` | 0.1 m | leaves in 0.4 mm lines along U, dark where groups of leaves part, `age` yellowing the repeat's U edges, `foxing` spots | |
-| `library:book-cloth` | 1 m | a 4 by 4 atlas of sixteen covers, cloth or leather, each with a spine of none, blind bands, gilt rules or a label, a tooled frame and rubbed corners | clearcoat 0.15, no anti-tiling |
-| `library:joinery-oak` | 1 m | straight continuous grain with rays and no board lattice; `end_grain` draws rings round a pith, pores and radial checks for an end face | clearcoat 0.2, oiled |
+| `library:book-cloth` | 1 m | a 4 by 4 atlas of sixteen covers, cloth or leather, each with a spine of none, blind bands, gilt rules or a label, a tooled frame and rubbed corners; the cloth a plain weave and the hide a pebbled grain, both in the height and the roughness | no clearcoat, no anti-tiling |
+| `library:joinery-oak` | 1 m | straight continuous grain, its lines six to fifty millimetres apart by the year, with rays and no board lattice; `end_grain` draws rings round a pith, pores and radial checks for an end face | clearcoat 0.2, oiled |
 | `library:moulded-polymer` | 0.25 m | a 2 mm mould stipple, pale smooth `scuff` scratches, darker rougher `grime` | |
 | `library:anodised-metal` | 0.5 m | brushing along U and uneven dye | anisotropy 0.7 along U, metallic |
 | `library:status-strip` | 0.128 m | 16 by 16 cells of 6 mm lenses; the first `lit` columns glow in `color`, and `scatter` lights a share of the rest | emissive |
