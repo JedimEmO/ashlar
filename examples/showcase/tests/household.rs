@@ -105,7 +105,32 @@ fn every_catalogue_part_fits_its_declared_size_but_its_clutter() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    assert!(cluttered >= 9, "only {cluttered} clutter elements");
+    // What lies on the table, the desk, the chest, the bed and the dresser is placed by the
+    // things' dress rules now; the hearth's pot, the range's pan and the hat stay the
+    // pieces' own.
+    assert!(cluttered >= 3, "only {cluttered} clutter elements");
+}
+
+/// The table and the bookcase wear the furniture oak the bed and chest wear, not the frame's
+/// timber, which a house binds to its beams' board pattern: a table in it reads as a floor.
+#[test]
+fn the_table_and_bookcase_wear_the_furniture_oak() {
+    for item in ["table-set", "bookshelf", "dresser", "desk"] {
+        let part = Household
+            .part(item, &format!("test:{item}"), &room())
+            .expect("the piece builds");
+        for element in &part.elements {
+            assert_ne!(
+                element.material_slot, "timber_frame",
+                "{item}.{}",
+                element.id
+            );
+        }
+        assert!(
+            part.elements.iter().any(|e| e.material_slot == "furniture"),
+            "{item} wears no furniture oak"
+        );
+    }
 }
 
 /// The pendant's shade wears a slot of its own, which the village binds to a warm parchment

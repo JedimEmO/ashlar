@@ -130,9 +130,54 @@ fn part_clashes(scene: &str, part: &Part) -> Vec<String> {
 /// and the other a stand-in, drawn from level 1. A clear window pane and the
 /// interior-mapped pane that takes its place far off are the same box in two
 /// slots, and never fight for depth.
+///
+/// Generally: an element is drawn at the feature sizes past its stand-in's `from` and up to
+/// its level-of-detail size, so two elements whose ranges do not meet never fight. A
+/// thing's level-0 cover and its level-1 cover are such a pair.
 fn never_together(left: &Element, right: &Element) -> bool {
     let near_only = |element: &Element| element.lod_size == Some(0.0) && element.stand_in.is_none();
-    (near_only(left) && right.stand_in.is_some()) || (near_only(right) && left.stand_in.is_some())
+    if (near_only(left) && right.stand_in.is_some())
+        || (near_only(right) && left.stand_in.is_some())
+    {
+        return true;
+    }
+    // Drawn where `from < size <= until`; level 0 is size zero, drawn by an element with no
+    // stand-in.
+    let range = |element: &Element| {
+        let from = element
+            .stand_in
+            .as_ref()
+            .map_or(f64::NEG_INFINITY, |s| s.from);
+        let until = element.lod_size.unwrap_or(f64::INFINITY);
+        (from, until)
+    };
+    let ((a0, a1), (b0, b1)) = (range(left), range(right));
+    a0.max(b0) >= a1.min(b1)
+}
+
+/// The reference things: no family puts two materials on one plane, at four seeds and in
+/// each of its states.
+#[test]
+fn no_reference_thing_shares_a_plane_between_two_materials() {
+    use ashlar_things::ThingRequest;
+    let mut clashes = BTreeSet::new();
+    for family in ashlar_showcase::things::families() {
+        let mut requests: Vec<ThingRequest> = (0..4).map(ThingRequest::seeded).collect();
+        for spec in family.states() {
+            for value in spec.values {
+                requests.push(ThingRequest::seeded(1).with_state(spec.name, *value));
+            }
+        }
+        for request in requests {
+            let thing = family.make(&request).expect("the thing is made");
+            clashes.extend(part_clashes(family.id(), &thing.part));
+        }
+    }
+    assert!(
+        clashes.is_empty(),
+        "coincident faces between two materials:\n{}",
+        clashes.into_iter().collect::<Vec<_>>().join("\n")
+    );
 }
 
 /// The axis-aligned body triangles of a mesh, each with the plane it lies in

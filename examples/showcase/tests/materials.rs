@@ -79,6 +79,18 @@ fn every_definition_names_a_graph_the_library_holds() {
     }
 }
 
+/// The tableware's glaze crazes in cells of millimetres, not centimetres: the glazed-ceramic
+/// graph lays sixteen Voronoi cells across its tile, so a tile over 0.16 m makes cells over
+/// a centimetre, and a cup eight centimetres across reads as crazy paving.
+#[test]
+fn the_earthenware_glaze_crazes_finer_than_a_centimetre() {
+    let library = library::materials();
+    let earthenware = &library.materials["showcase:earthenware"];
+    let cell = earthenware.tile_metres[0] / 16.0;
+    assert!(cell < 0.01, "a crazing cell {cell} m across");
+    assert_eq!(earthenware.tile_metres[0], earthenware.tile_metres[1]);
+}
+
 /// The one graph the showcase ships that asks the world a question, and what it
 /// costs to ask it.
 ///

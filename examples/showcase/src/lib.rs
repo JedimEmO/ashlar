@@ -18,6 +18,7 @@ pub mod organic;
 pub mod parametric;
 pub mod scifi;
 pub mod sheet;
+pub mod things;
 pub mod villa;
 pub mod world;
 pub mod yard;
@@ -92,12 +93,18 @@ pub enum Scene {
     ParametricStreet,
     /// Four generated village houses, dressed and furnished, in a row.
     VillageHouses,
+    /// The reference village things in a room: beds made and slept in, an open chest, a
+    /// dressed bookcase, a desk and a laid table.
+    ThingsVillage,
+    /// The reference sci-fi things in a cabin: a sleep pod and a bunk, cargo cases, slates
+    /// and rows of cartridges.
+    ThingsScifi,
 }
 
 impl Scene {
     /// Every scene: the name the preview and the content step use, the scene,
     /// and a heading for the gallery.
-    pub const ALL: [(&'static str, Self, &'static str); 29] = [
+    pub const ALL: [(&'static str, Self, &'static str); 31] = [
         ("basic", Self::Basic, "Primitive fixture"),
         ("facade", Self::Facade, "Facade bay"),
         ("entrance", Self::Entrance, "Service entrance"),
@@ -166,6 +173,16 @@ impl Scene {
             "village-houses",
             Self::VillageHouses,
             "Four generated village houses, furnished",
+        ),
+        (
+            "things-village",
+            Self::ThingsVillage,
+            "Village things: beds, a chest, books and a laid table",
+        ),
+        (
+            "things-scifi",
+            Self::ThingsScifi,
+            "Sci-fi things: a pod, a bunk, cargo cases, slates and cartridges",
         ),
     ];
 
@@ -562,6 +579,8 @@ pub fn building(scene: Scene) -> Result<Building, ValidationError> {
         Scene::HeroGallery => return hero_gallery::building(),
         Scene::ParametricStreet => return parametric::building(),
         Scene::VillageHouses => return parametric::village_houses(),
+        Scene::ThingsVillage => return things::gallery::village_scene(),
+        Scene::ThingsScifi => return things::gallery::scifi_scene(),
         Scene::Basic => return example::building(),
         Scene::ScifiKit => return scifi::kit_scene(),
         Scene::ScifiOutpost => return scifi::outpost(),

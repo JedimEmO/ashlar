@@ -243,9 +243,54 @@ fn compose(
     Ok(meshed)
 }
 
+/// The showcase's reference things, as the preview's things gallery draws them.
+fn things() -> Result<ashlar_preview::ThingGallery> {
+    use ashlar_preview::{ThingLadder, ThingSheet, ThingStill};
+    use showcase::things::gallery;
+    let sheets = gallery::sheets()?
+        .into_iter()
+        .map(|sheet| ThingSheet {
+            name: sheet.name,
+            title: sheet.title,
+            family: sheet.family,
+            building: sheet.building,
+            stills: sheet
+                .stills
+                .into_iter()
+                .map(|still| ThingStill {
+                    name: still.name,
+                    yaw: still.yaw,
+                    pitch: still.pitch,
+                    distance: still.distance,
+                    raking: still.raking,
+                    wireframe: still.wireframe,
+                })
+                .collect(),
+        })
+        .collect();
+    let ladders = gallery::ladders()?
+        .into_iter()
+        .map(|ladder| ThingLadder {
+            family: ladder.family,
+            levels: ladder.levels,
+            default: ladder.default,
+            seeds: ladder.seeds,
+        })
+        .collect();
+    Ok(ashlar_preview::ThingGallery {
+        sheets,
+        ladders,
+        materials: showcase::library::materials(),
+        graphs: showcase::materials::graphs(),
+    })
+}
+
 fn main() -> Result<()> {
     let catalog = catalog();
     let options = Options::parse_for(&catalog);
+    if options.things.is_some() {
+        return ashlar_preview::run_things(things()?, &options);
+    }
     run(&catalog, options)
 }
 

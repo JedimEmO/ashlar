@@ -436,6 +436,7 @@ pub fn materials() -> MaterialLibrary {
         .materials
         .insert("showcase:keep-glass".into(), keep_glass);
     village_materials(&mut library);
+    things_materials(&mut library);
     library.materials.insert(
         "showcase:river-water".into(),
         MaterialDefinition {
@@ -1228,6 +1229,15 @@ fn village_materials(library: &mut MaterialLibrary) {
         bake.params
             .insert("crazing".into(), ParamValue::Float(0.25));
     }
+    // At the library's 0.35 m tile a crazing cell is two centimetres across, so a cup
+    // reads as crazy paving. A glaze crazes in cells of a few millimetres: a 0.12 m tile
+    // makes them about 7 mm, and lighter.
+    if let Surface::Graph(bake) = &mut earthenware.surface {
+        bake.params
+            .insert("crazing".into(), ParamValue::Float(0.15));
+    }
+    earthenware.tile_scale = Some(0.12 / earthenware.tile_metres[0]);
+    earthenware.tile_metres = [0.12, 0.12];
     earthenware.clearcoat = Some(ClearcoatProfile {
         strength: 0.6,
         roughness: 0.18,
@@ -1240,6 +1250,276 @@ fn village_materials(library: &mut MaterialLibrary) {
     library
         .materials
         .insert("showcase:earthenware".into(), earthenware);
+}
+
+/// The definitions the reference things wear, in the order
+/// `things_materials` adds them.
+pub const THINGS_MATERIALS: [&str; 19] = [
+    "showcase:furniture-oak",
+    "showcase:furniture-oak-inner",
+    "showcase:oak-end-grain",
+    "showcase:bedsheet",
+    "showcase:blanket-madder",
+    "showcase:blanket-indigo",
+    "showcase:mattress-ticking",
+    "showcase:book-cloth",
+    "showcase:book-leather",
+    "showcase:page-block",
+    "showcase:cargo-polymer",
+    "showcase:case-rubber",
+    "showcase:case-metal",
+    "showcase:status-green",
+    "showcase:status-red",
+    "showcase:thermal-blanket",
+    "showcase:pod-foam",
+    "showcase:slate-screen",
+    "showcase:pewter",
+];
+
+/// The atlas definitions among [`THINGS_MATERIALS`]: a cell is picked by the
+/// element's UV offset, so the anti-tiling lattice, which would mix cells,
+/// stays off.
+pub const THINGS_ATLASES: [&str; 3] = [
+    "showcase:book-cloth",
+    "showcase:book-leather",
+    "showcase:slate-screen",
+];
+
+/// The reference things' materials: furniture oak, bedding, books and the
+/// sci-fi kit's cases, each over a library graph.
+///
+/// Woven and grained surfaces are patterns, so their repeat is varied by the
+/// macro tint alone; the atlases and the end grain take no anti-tiling at
+/// all, because the lattice would mix cells or cut rings.
+#[allow(clippy::too_many_lines, reason = "the things' materials in one place")]
+fn things_materials(library: &mut MaterialLibrary) {
+    let quiet = |edge_wear: f32, cavity_grime: f32| SmartProfile {
+        edge_wear,
+        cavity_grime,
+        moss: 0.0,
+        rising_damp: 0.0,
+        tint_variation: 0.08,
+        micro_detail: 0.16,
+    };
+    let rescale = |def: &mut MaterialDefinition, metres: f32| {
+        def.tile_scale = Some(metres / def.tile_metres[0]);
+        def.tile_metres = [metres, metres];
+    };
+
+    // Oak aged dark under oil and soot, as a farmhouse's furniture is. Its
+    // edge wear is low: the smart profile lightens an arris toward grey,
+    // which on a dark oak reads as dust.
+    let mut oak = with_param(
+        library,
+        "library:joinery-oak",
+        "color",
+        ParamValue::Color([0.19, 0.11, 0.055]),
+    );
+    oak.anti_tiling = Some(ashlar::AntiTiling::macro_only());
+    oak.smart = Some(quiet(0.10, 0.38));
+    library
+        .materials
+        .insert("showcase:furniture-oak".into(), oak.clone());
+    // The inside of a chest: unoiled, darker, with no coat.
+    let mut inner = oak.clone();
+    inner.base_color = [0.62, 0.6, 0.58];
+    inner.clearcoat = None;
+    library
+        .materials
+        .insert("showcase:furniture-oak-inner".into(), inner);
+    // End grain at 0.4 m a repeat: rings of about five millimetres.
+    let mut end = oak;
+    if let Surface::Graph(bake) = &mut end.surface {
+        bake.params
+            .insert("end_grain".into(), ParamValue::Float(1.0));
+    }
+    rescale(&mut end, 0.4);
+    end.anti_tiling = None;
+    end.clearcoat = None;
+    end.smart = Some(quiet(0.0, 0.4));
+    library
+        .materials
+        .insert("showcase:oak-end-grain".into(), end);
+
+    let mut sheet = with_param(
+        library,
+        "library:linen-weave",
+        "color",
+        ParamValue::Color([0.82, 0.79, 0.71]),
+    );
+    sheet.anti_tiling = Some(ashlar::AntiTiling::macro_only());
+    sheet.smart = Some(quiet(0.0, 0.25));
+    library.materials.insert("showcase:bedsheet".into(), sheet);
+
+    for (key, ground, stripe) in [
+        (
+            "showcase:blanket-madder",
+            [0.30, 0.065, 0.04],
+            [0.62, 0.52, 0.34],
+        ),
+        (
+            "showcase:blanket-indigo",
+            [0.045, 0.07, 0.17],
+            [0.56, 0.50, 0.40],
+        ),
+    ] {
+        let mut blanket = with_param(
+            library,
+            "library:wool-twill",
+            "color",
+            ParamValue::Color(ground),
+        );
+        if let Surface::Graph(bake) = &mut blanket.surface {
+            bake.params
+                .insert("stripe_color".into(), ParamValue::Color(stripe));
+            bake.params.insert("stripes".into(), ParamValue::Float(1.0));
+        }
+        blanket.anti_tiling = Some(ashlar::AntiTiling::macro_only());
+        blanket.smart = Some(quiet(0.0, 0.3));
+        library.materials.insert(key.into(), blanket);
+    }
+
+    let mut ticking = library.materials["library:ticking"].clone();
+    ticking.anti_tiling = Some(ashlar::AntiTiling::macro_only());
+    ticking.smart = Some(quiet(0.0, 0.3));
+    library
+        .materials
+        .insert("showcase:mattress-ticking".into(), ticking.clone());
+    let mut foam = ticking;
+    if let Surface::Graph(bake) = &mut foam.surface {
+        bake.params
+            .insert("color".into(), ParamValue::Color([0.50, 0.53, 0.55]));
+        bake.params.insert("stripes".into(), ParamValue::Float(0.0));
+    }
+    library.materials.insert("showcase:pod-foam".into(), foam);
+
+    let mut cloth = library.materials["library:book-cloth"].clone();
+    cloth.anti_tiling = None;
+    cloth.smart = Some(quiet(0.0, 0.3));
+    library
+        .materials
+        .insert("showcase:book-cloth".into(), cloth.clone());
+    // Every cell a hide: a shelf of leather bindings.
+    let mut bound = cloth;
+    if let Surface::Graph(bake) = &mut bound.surface {
+        bake.params.insert("leather".into(), ParamValue::Float(1.0));
+    }
+    bound.clearcoat = Some(ClearcoatProfile {
+        strength: 0.28,
+        roughness: 0.3,
+    });
+    library
+        .materials
+        .insert("showcase:book-leather".into(), bound);
+
+    let mut pages = library.materials["library:paper-block"].clone();
+    pages.smart = Some(quiet(0.0, 0.35));
+    library
+        .materials
+        .insert("showcase:page-block".into(), pages);
+
+    for (key, colour, roughness, scuff, wear) in [
+        (
+            "showcase:cargo-polymer",
+            [0.17, 0.19, 0.14],
+            0.55,
+            0.5,
+            0.30,
+        ),
+        (
+            "showcase:case-rubber",
+            [0.035, 0.035, 0.037],
+            0.85,
+            0.3,
+            0.0,
+        ),
+    ] {
+        let mut polymer = with_param(
+            library,
+            "library:moulded-polymer",
+            "color",
+            ParamValue::Color(colour),
+        );
+        if let Surface::Graph(bake) = &mut polymer.surface {
+            bake.params
+                .insert("roughness".into(), ParamValue::Float(roughness));
+            bake.params.insert("scuff".into(), ParamValue::Float(scuff));
+        }
+        polymer.smart = Some(quiet(wear, 0.35));
+        library.materials.insert(key.into(), polymer);
+    }
+
+    // Edge wear on a metal brightens and smooths an arris: the dye worn
+    // through to the aluminium.
+    let mut metal = library.materials["library:anodised-metal"].clone();
+    metal.smart = Some(quiet(0.45, 0.25));
+    library
+        .materials
+        .insert("showcase:case-metal".into(), metal);
+
+    for (key, colour) in [
+        ("showcase:status-green", [0.2, 1.0, 0.35]),
+        ("showcase:status-red", [1.0, 0.12, 0.06]),
+    ] {
+        let mut status = with_param(
+            library,
+            "library:status-strip",
+            "color",
+            ParamValue::Color(colour),
+        );
+        if let Surface::Graph(bake) = &mut status.surface {
+            bake.params.insert("lit".into(), ParamValue::Float(16.0));
+        }
+        library.materials.insert(key.into(), status);
+    }
+    // A slate's screen: the strip's cells at four millimetres, two in five
+    // lit at random, in a cool cyan and dimmer than a status light.
+    let mut screen = with_param(
+        library,
+        "library:status-strip",
+        "color",
+        ParamValue::Color([0.3, 0.8, 1.0]),
+    );
+    if let Surface::Graph(bake) = &mut screen.surface {
+        bake.params.insert("lit".into(), ParamValue::Float(0.0));
+        bake.params
+            .insert("scatter".into(), ParamValue::Float(0.42));
+    }
+    rescale(&mut screen, 0.064);
+    screen.emissive = [2.5; 3];
+    screen.anti_tiling = None;
+    library
+        .materials
+        .insert("showcase:slate-screen".into(), screen);
+
+    let mut thermal = with_param(
+        library,
+        "library:ripstop",
+        "color",
+        ParamValue::Color([0.40, 0.42, 0.44]),
+    );
+    if let Surface::Graph(bake) = &mut thermal.surface {
+        bake.params
+            .insert("metallic".into(), ParamValue::Float(0.35));
+    }
+    thermal.anti_tiling = Some(ashlar::AntiTiling::macro_only());
+    library
+        .materials
+        .insert("showcase:thermal-blanket".into(), thermal);
+
+    // Pewter for a tankard: the forged iron, lighter and well polished.
+    let mut pewter = with_param(
+        library,
+        "library:forged-iron",
+        "tint",
+        ParamValue::Color([0.70, 0.70, 0.68]),
+    );
+    if let Surface::Graph(bake) = &mut pewter.surface {
+        bake.params.insert("polish".into(), ParamValue::Float(0.8));
+    }
+    rescale(&mut pewter, 0.5);
+    pewter.smart = Some(quiet(0.3, 0.3));
+    library.materials.insert("showcase:pewter".into(), pewter);
 }
 
 /// Corporate customizations: a repeat that closes across 3.8 m storeys and

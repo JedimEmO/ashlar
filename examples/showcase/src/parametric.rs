@@ -10,6 +10,7 @@
 //! [`FootprintRoof`] with a hole in it, because the solver does not cut holed lots yet.
 
 use crate::household::Household;
+use crate::things::{self, Style};
 use ashlar::footprint::Footprint;
 use ashlar::furnish::Furnished;
 use ashlar::glam::{DQuat, DVec3};
@@ -20,8 +21,9 @@ use ashlar::layout::{
 use ashlar::roof::{FootprintRoof, RoofSpec};
 use ashlar::{
     Building, BuildingBuilder, DoorSpec, Floorplan, Instance, MergeGroup, Pose, RoomSpec,
-    StoreyPlan, ValidationError, WindowSpec, ZoneId,
+    StoreyPlan, ThingMeta, ValidationError, WindowSpec, ZoneId,
 };
+use ashlar_things::{Disposition, Dressed, Dressing, Placement, apply, check, dress};
 
 /// How far apart the lots stand along the street.
 const SPACING: f64 = 30.0;
@@ -167,7 +169,15 @@ fn add(
         translation: place.transform_point(pose.translation),
         rotation: place.rotation * pose.rotation,
     };
+    // A merged thing's part is named by its room and variant, `thing:{room}:{digest}`, and
+    // two houses with a room of one name dress it with one variant: the house's name keeps
+    // the two apart, as its zones do.
+    let thing_part = |id: &str| {
+        id.strip_prefix("thing:")
+            .map_or_else(|| id.to_owned(), |rest| format!("thing:{name}/{rest}"))
+    };
     for mut part in recipe.parts {
+        part.id = thing_part(&part.id);
         for element in &mut part.elements {
             element.zone = prefixed_zone(&element.zone, name);
             if let Some(faces) = &mut element.face_slots {
@@ -188,6 +198,7 @@ fn add(
             instance = instance.material("roof", key);
         }
         instance.id = format!("{name}/{}", instance.id);
+        instance.part = thing_part(&instance.part);
         instance.group = instance.group.map(|g| format!("{name}/{g}"));
         instance.pose = placed(instance.pose);
         builder = builder.instance(instance);
@@ -384,7 +395,7 @@ fn village_palette(name: &str) -> Vec<(&'static str, &'static str)> {
     } else {
         trim
     };
-    vec![
+    let mut palette = vec![
         ("facade", facade),
         ("reveal", facade),
         ("trim", trim),
@@ -423,7 +434,15 @@ fn village_palette(name: &str) -> Vec<(&'static str, &'static str)> {
         ("book_red", "showcase:book-red"),
         ("book_blue", "showcase:book-blue"),
         ("stone_plinth", "library:ashlar-blocks"),
-    ]
+    ];
+    // The furniture's own oak and the things' materials; the trim keeps its dark oak, and
+    // the house's iron its forged iron.
+    for (slot, key) in things::BINDINGS {
+        if !palette.iter().any(|(bound, _)| *bound == slot) {
+            palette.push((slot, key));
+        }
+    }
+    palette
 }
 
 /// One village house's lot: [`seeded_house`] with its palette bound, its id the house's
@@ -460,20 +479,64 @@ pub fn furnished_house(
     Ok((generated, furnished, building))
 }
 
-/// How far apart the village houses stand along the street.
-const VILLAGE_SPACING: f64 = 16.0;
-
-/// The four village houses in a row along `+X`, doors to the street on `-Z`, each furnished
-/// and wearing its own palette.
+/// A village house generated, furnished from the household catalogue and dressed by the
+/// reference village rules, each placement merged or loose as `dispose` says, its loose
+/// things' files under `dir`.
+///
+/// Returns the generated house, its furnishing, the placements as dressed (before
+/// `dispose`) and what [`apply`] made of them: the building and the thing files.
 ///
 /// # Errors
 ///
-/// Whatever generation or furnishing refuses.
+/// Whatever generation, furnishing, dressing, the placements' check or `apply` refuses.
+pub fn dressed_house(
+    spec: &LotSpec,
+    dressing: &Dressing,
+    dispose: &dyn Fn(&Placement, &ThingMeta) -> Disposition,
+    dir: &str,
+) -> Result<(GeneratedBuilding, Furnished, Vec<Placement>, Dressed), ValidationError> {
+    let (generated, furnished, building) = furnished_house(spec)?;
+    let rooms = rooms_of(&generated);
+    let kit = things::kit(Style::Village);
+    let placements = dress(
+        &rooms,
+        &furnished,
+        &things::rules(Style::Village),
+        &kit,
+        dressing,
+    )?;
+    check(&placements, &kit, &building, &furnished.rooms)?;
+    let dressed = apply(building, &placements, &kit, &rooms, dir, dispose)?;
+    Ok((generated, furnished, placements, dressed))
+}
+
+/// The showcase's own dressing of a village house: fairly full and fairly tidy, seeded by
+/// the house.
+#[must_use]
+pub fn village_dressing(seed: u64) -> Dressing {
+    Dressing {
+        density: 0.8,
+        tidiness: 0.55,
+        seed,
+    }
+}
+
+/// How far apart the village houses stand along the street.
+const VILLAGE_SPACING: f64 = 16.0;
+
+/// The four village houses in a row along `+X`, doors to the street on `-Z`, each furnished,
+/// dressed with every thing merged, and wearing its own palette.
+///
+/// # Errors
+///
+/// Whatever generation, furnishing or dressing refuses.
 pub fn village_houses() -> Result<Building, ValidationError> {
     let mut builder = Building::builder("showcase:village-houses").merged();
     for (k, (name, size, seed)) in VILLAGE.into_iter().enumerate() {
         let spec = village_spec(name, size, seed);
-        let (_, _, building) = furnished_house(&spec)?;
+        let merged = |_: &Placement, _: &ThingMeta| Disposition::Merged;
+        let (_, _, _, dressed) = dressed_house(&spec, &village_dressing(seed), &merged, "things")?;
+        let building = dressed.building;
         if k == 0 {
             for (slot, key) in &spec.materials {
                 builder = builder.material(slot, key);

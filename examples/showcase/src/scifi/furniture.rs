@@ -8,7 +8,9 @@
 //! furnished, and `standalone()`, so a merged building keeps furniture out of
 //! its storey solids. Large pieces carry a `Bounds` proxy to walk round;
 //! stools and lights carry none.
-use ashlar::{Axis, Collision, Element, Geometry, Part, Pose, UvMode, ValidationError};
+use ashlar::{
+    Axis, Collision, Element, Geometry, Part, Pose, Socket, SocketSurface, UvMode, ValidationError,
+};
 use glam::DQuat;
 
 use super::{ROUND, SMALL, luminous, plate};
@@ -310,7 +312,22 @@ pub fn shelving() -> Result<Part, ValidationError> {
         plate([0.3, 0.2, 0.3], [0.35, 0.84, -0.15]),
         plate([0.6, 0.3, 0.4], [-0.72, 1.34, -0.2]),
     ]);
+    // The top shelf and the free end of the one under it are surfaces a row of cartridges
+    // stands on; the kit faces -Z, so each surface is turned to face it.
+    let facing = DQuat::from_rotation_y(std::f64::consts::PI);
     Part::builder("scifi:shelving")
+        .socket(Socket::surface(
+            "shelf-2",
+            Pose::at([0.32, 1.34, 0.0]).rotated(facing),
+            SocketSurface::new([0.76, 0.42])
+                .clear(0.45)
+                .holding(["book"]),
+        ))
+        .socket(Socket::surface(
+            "shelf-3",
+            Pose::at([-0.025, 1.84, 0.0]).rotated(facing),
+            SocketSurface::new([1.44, 0.42]).holding(["book"]),
+        ))
         .element(
             fitting("rack", Geometry::union_all([shelves, posts]), "rust")
                 .collision(Collision::Bounds),

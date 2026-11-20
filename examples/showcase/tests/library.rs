@@ -70,6 +70,46 @@ fn house_finishes_are_timber_roof_clay_and_smooth_interior_render() {
     assert!(floor.elements.iter().any(|e| e.material_slot == "floor"));
 }
 
+#[test]
+fn every_things_material_resolves_and_the_atlases_are_never_tiled_by_a_lattice() {
+    let definitions = library::materials();
+    let graphs = materials::graphs();
+    for key in library::THINGS_MATERIALS {
+        let definition = definitions
+            .materials
+            .get(key)
+            .unwrap_or_else(|| panic!("{key} is not defined"));
+        definition
+            .check(key)
+            .unwrap_or_else(|error| panic!("{error}"));
+        let graph = definition
+            .surface
+            .graph()
+            .unwrap_or_else(|| panic!("{key} is not over a graph"));
+        let params = definition.surface.params().cloned().unwrap_or_default();
+        graphs
+            .get(graph)
+            .unwrap_or_else(|| panic!("{key} names {graph}, which the library lacks"))
+            .with_params(&params)
+            .unwrap_or_else(|error| panic!("{key}: {error}"))
+            .build_in(&graphs)
+            .unwrap_or_else(|error| panic!("{key}: {error}"));
+    }
+    for key in library::THINGS_ATLASES {
+        assert!(
+            definitions.materials[key].anti_tiling.is_none(),
+            "{key} is an atlas, and a lattice would mix its cells"
+        );
+    }
+    // The end grain is the joinery oak turned to its end, not a graph of its own.
+    let end = &definitions.materials["showcase:oak-end-grain"];
+    assert_eq!(end.surface.graph(), Some("library:joinery-oak"));
+    assert_eq!(
+        end.surface.params().expect("params")["end_grain"],
+        ParamValue::Float(1.0)
+    );
+}
+
 /// Diagnostic: how many UV metres each element lays per world metre, by scene,
 /// element and material. Run with `--ignored --nocapture`.
 #[test]

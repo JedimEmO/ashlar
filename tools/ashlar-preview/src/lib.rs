@@ -25,11 +25,13 @@ mod panel;
 mod references;
 mod reload;
 mod studio;
+mod things;
 mod viewer;
 mod walk;
 
 pub use catalog::{Catalog, Scene};
 pub use options::Options;
+pub use things::{ThingGallery, ThingLadder, ThingSheet, ThingStill, run_things};
 
 use ashlar::MaterialLibrary;
 use ashlar_material::MaterialGraphLibrary;

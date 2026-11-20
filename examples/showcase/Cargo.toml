@@ -15,6 +15,10 @@ ashlar.workspace = true
 # two knows the other exists. The graphs are baked when a scene registers them,
 # so no encoder is needed here; the content step that writes files enables it.
 ashlar-material.workspace = true
+# The reference things: books, chests and beds made by families over the
+# things model, their cloth draped and their cushions shaped when they are made.
+ashlar-cloth.workspace = true
+ashlar-things.workspace = true
 ashlar-organic.workspace = true
 ashlar-terrain.workspace = true
 ashlar-world.workspace = true

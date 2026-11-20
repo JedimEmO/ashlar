@@ -887,7 +887,11 @@ mod tests {
         flate2::read::GzDecoder::new(gzipped.as_slice())
             .read_to_end(&mut bytes)
             .expect("a staged scene inflates");
-        let cooked = ashlar::CookedBuilding::read(&bytes).expect("a staged scene reads");
+        // A staging from before the cooked version moved is not this build's staging.
+        let cooked = match ashlar::CookedBuilding::read(&bytes) {
+            Err(ashlar::BakedError::Version(_)) => return None,
+            other => other.expect("a staged scene reads"),
+        };
         Some((plumes(&cooked.instances), cooked.instances))
     }
 

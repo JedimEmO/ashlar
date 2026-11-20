@@ -318,3 +318,16 @@ pub fn storage_chest(id: &str, room: &str) -> Result<Part, ValidationError> {
         )
         .build()
 }
+
+/// The bookcase's carcass alone: stiles, crown, back and four shelves (`1.42 m × 2.04 m ×
+/// 0.38 m`), its front toward `-Z`, with no books. The household stands its books on it by
+/// rule.
+///
+/// # Errors
+///
+/// Propagates [`ValidationError`] if part validation fails.
+pub fn bookshelf_carcass(id: &str, room: &str) -> Result<Part, ValidationError> {
+    let mut part = bookshelf(id, room)?;
+    part.elements.retain(|element| element.id == "carcass");
+    Ok(part)
+}

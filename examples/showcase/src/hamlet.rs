@@ -550,6 +550,7 @@ fn compose_buildings(
         rooms: Vec::new(),
         mounts: Vec::new(),
         materials: std::collections::BTreeMap::new(),
+        things: Vec::new(),
     };
     let mut seen_parts = BTreeSet::new();
     let mut seen_groups = BTreeSet::new();
@@ -597,6 +598,12 @@ fn compose_buildings(
             moved.group = room.group;
             moved.portals = room.portals;
             recipe.rooms.push(moved);
+        }
+        // Loose things go with their building; rooms keep their ids here, so theirs do too.
+        for mut thing in sub.things {
+            thing.id = format!("{prefix}/{}", thing.id);
+            thing.pose = world_pose.compose(thing.pose);
+            recipe.things.push(thing);
         }
         for (mut inst, bindings) in sub.instances.into_iter().zip(per_inst_bindings) {
             inst.id = format!("{prefix}/{}", inst.id);

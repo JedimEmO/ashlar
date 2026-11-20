@@ -21,6 +21,11 @@ pub struct Options {
     /// Render a windowless reference gallery, then exit. Defaults to every scene.
     #[arg(long, conflicts_with_all = ["recipe", "screenshot", "write_example", "materials", "graphs", "graphs_out", "bake", "wireframe", "clay", "max_storey", "hide_exterior", "frames", "scene", "yaw", "pitch", "zoom"])]
     pub references: Option<PathBuf>,
+    /// Render the things gallery into this directory, then exit: every family of
+    /// things the binary registers, close up in the reference studio, with an
+    /// `index.html` and a `manifest.tsv` of their triangles at each level.
+    #[arg(long, conflicts_with_all = ["references", "recipe", "screenshot", "write_example", "scene"])]
+    pub things: Option<PathBuf>,
     /// Limit the reference gallery to these comma-separated scenes.
     #[arg(long, value_delimiter = ',', requires = "references")]
     pub reference_scenes: Vec<String>,

@@ -12,12 +12,14 @@
 //! origin: it hangs from its bulb, [`LAMP_DROP`] under the ceiling, which is where a game's
 //! room light goes.
 //!
-//! A lived-in house has things lying about, so most pieces carry a little clutter of their
-//! own: a runner, a jug, bowls and a loaf on the table, books and a sheet on the desk, a
-//! folded blanket on the chest and across the foot of the bed, cups on the dresser, a pot on
-//! its trivet in the hearth and tongs against it, a pan on the range's rail and a hat on the
-//! last peg. It is geometry of the piece in a slot the piece already wears, in elements named
-//! `clutter-*`, so it costs no placement, and the furnishing of every room stays what it was.
+//! The bed, the chest and the books are the reference things' families
+//! ([`crate::things`]): an oak bed made up with a draped sheet and blanket, an oak chest bound
+//! in iron with its lid on a hinge. What lies on the furniture is placed by the things' dress
+//! rules, so the pieces a rule dresses carry the surfaces it puts things on: a shelf of the
+//! bookcase or the dresser, the table's top and a seat at each place round it, the desk's top,
+//! a fixed chest's lid. What no rule places is still the piece's own geometry, in elements
+//! named `clutter-*`: a pot on its trivet in the hearth and tongs against it, a pan on the
+//! range's rail and a hat on the last peg.
 //!
 //! The parts are [collated](ashlar::PartBuilder::collated), so a building that is not merged
 //! draws each placement as one piece per material. In a merged building, as a generated house
@@ -28,13 +30,27 @@ use std::sync::OnceLock;
 
 use ashlar::furnish::{Catalogue, FurnishRoom, FurnitureItem, LAMP_DROP, Mount, RoomKind};
 use ashlar::glam::DQuat;
-use ashlar::{Collision, Element, Geometry, Part, Pose, UvMode, ValidationError, ZoneId};
+use ashlar::{
+    Collision, Element, Geometry, Part, Pose, Shape, Socket, SocketSurface, UvMode,
+    ValidationError, ZoneId,
+};
+use ashlar_things::{Family, ThingRequest, Value};
 
-use crate::furnishings::{bookshelf, refectory_table_set, storage_chest, wooden_bed};
+use crate::furnishings::{bookshelf_carcass, refectory_table_set};
+use crate::things::{bed::Bed, chest::Chest};
 
 /// The slots a household part wears.
-pub const SLOTS: [&str; 11] = [
+pub const SLOTS: [&str; 20] = [
     "timber_frame",
+    "furniture",
+    "furniture_inner",
+    "end_grain",
+    "iron",
+    "mattress",
+    "sheet",
+    "pillow",
+    "blanket_madder",
+    "blanket_indigo",
     "metal",
     "linen",
     "cloth",
@@ -226,19 +242,16 @@ impl Catalogue for Household {
         let part = match item {
             "pendant" => pendant(part_id, &zone),
             "bench-pegs" => bench_pegs(part_id, &zone),
-            "chest" => with(
-                reposed(storage_chest(part_id, room_id)?, PI, 0.268),
-                chest_clutter(&zone),
+            "chest" => chest(room_id, false)?,
+            "bookshelf" => with_sockets(
+                reposed(furniture(bookshelf_carcass(part_id, room_id)?), PI, 0.36),
+                shelf_sockets(),
             ),
-            "bookshelf" => reposed(bookshelf(part_id, room_id)?, PI, 0.36),
-            "table-set" => with(
-                reposed(refectory_table_set(part_id, room_id)?, 0.0, 0.80),
-                table_clutter(&zone),
+            "table-set" => with_sockets(
+                reposed(furniture(refectory_table_set(part_id, room_id)?), 0.0, 0.80),
+                table_sockets(),
             ),
-            "bed" => with(
-                reposed(wooden_bed(part_id, room_id)?, 0.0, 0.0),
-                bed_clutter(&zone),
-            ),
+            "bed" => bed(room_id)?,
             "rug" => rug(part_id, &zone),
             "hearth" => hearth(part_id, &zone, tall),
             "range" => range(part_id, &zone, tall),
@@ -258,35 +271,154 @@ impl Catalogue for Household {
                 });
             }
         };
-        rebuilt(part, part_id)
+        rebuilt(part, part_id, &zone)
     }
 }
 
-/// The part again, collated, with every element interior.
-fn rebuilt(part: Part, id: &str) -> Result<Part, ValidationError> {
+/// The part again, collated, with every element interior and in the room, and its sockets
+/// and joints kept. Elements on a joint and grid cloth stay their own meshes; the rest union
+/// into the storey.
+fn rebuilt(part: Part, id: &str, zone: &ZoneId) -> Result<Part, ValidationError> {
     let mut builder = Part::builder(id).collated();
     for mut element in part.elements {
-        element.standalone = false;
+        element.standalone = element.joint.is_some() || has_grid(&element.geometry);
+        element.zone = zone.clone();
         builder = builder.element(element.interior());
+    }
+    for socket in part.sockets {
+        builder = builder.socket(socket);
+    }
+    for joint in part.joints {
+        builder = builder.joint(joint);
     }
     builder.build()
 }
 
+/// Whether any solid of `geometry` is a grid: draped cloth or a cushion.
+fn has_grid(geometry: &Geometry) -> bool {
+    match &geometry.shape {
+        Shape::Grid { .. } => true,
+        Shape::Difference { solid, .. }
+        | Shape::Array { solid, .. }
+        | Shape::Mirror { solid, .. }
+        | Shape::Deform { solid, .. } => has_grid(solid),
+        Shape::Union { solids } | Shape::Intersection { solids } => solids.iter().any(has_grid),
+        _ => false,
+    }
+}
+
 /// One of the showcase's furnishings turned a half turn or not about `+Y` and moved `back`
-/// along its depth, so its origin is its back edge's middle and its front faces `+Z`.
+/// along its depth, so its origin is its back edge's middle and its front faces `+Z`. Its
+/// sockets and joints move with it.
 fn reposed(mut part: Part, turn: f64, back: f64) -> Part {
     let shift = Pose::at([0.0, 0.0, back]).rotated(DQuat::from_rotation_y(turn));
     for element in &mut part.elements {
         let pose = element.geometry.pose;
         element.geometry = element.geometry.clone().placed(shift.compose(pose));
     }
+    for socket in &mut part.sockets {
+        socket.pose = shift.compose(socket.pose);
+    }
+    for joint in &mut part.joints {
+        joint.frame = shift.compose(joint.frame);
+    }
     part
 }
 
-/// The part with `extra` elements added.
-fn with(mut part: Part, extra: Vec<Element>) -> Part {
-    part.elements.extend(extra);
+/// A cottage piece in the household's furniture oak: the cottage draws its table and
+/// bookcase in the frame's timber, which in a house is the beams' and floor's board
+/// pattern, so a table there read as a floor. The bed and chest wear `furniture` already.
+fn furniture(mut part: Part) -> Part {
+    for element in &mut part.elements {
+        if element.material_slot == "timber_frame" {
+            "furniture".clone_into(&mut element.material_slot);
+        }
+    }
     part
+}
+
+/// The part with `sockets` added.
+fn with_sockets(mut part: Part, sockets: Vec<Socket>) -> Part {
+    part.sockets.extend(sockets);
+    part
+}
+
+/// A seed from a room's id, the same on every build: what tells one room's bed or chest from
+/// the next.
+fn room_seed(room: &str) -> u64 {
+    ashlar_things::fnv1a(room)
+}
+
+/// The household bed: a `village:bed` the catalogue's size, its frame and bedding drawn
+/// from the room, made up seven times in ten and slept in otherwise.
+fn bed(room: &str) -> Result<Part, ValidationError> {
+    let seed = room_seed(room);
+    let bedding = if seed % 10 < 7 { "made" } else { "slept-in" };
+    let request = ThingRequest::seeded(seed)
+        .with_param("width", Value::Float(1.52))
+        .with_param("length", Value::Float(2.06))
+        .with_param("head", Value::Float(1.06))
+        .with_param("pillows", Value::Int(2))
+        .with_state("bedding", bedding);
+    Ok(Bed::new().make(&request)?.part)
+}
+
+/// The household chest: a `village:chest` the catalogue's size, its lid on a hinge or, when
+/// `fixed`, fast with a surface on top.
+///
+/// # Errors
+///
+/// What the family refuses.
+pub fn chest(room: &str, fixed: bool) -> Result<Part, ValidationError> {
+    let request = ThingRequest::seeded(room_seed(room))
+        .with_param("width", Value::Float(0.96))
+        .with_param("depth", Value::Float(0.54))
+        .with_param("height", Value::Float(0.49))
+        .with_param("lid", Value::Choice("flat".into()))
+        .with_state("lid", if fixed { "fixed" } else { "hinged" });
+    Ok(Chest::new().make(&request)?.part)
+}
+
+/// The bookcase's four shelves as surfaces, after it is turned to face `+Z`: each from the
+/// back panel to the shelf's front edge, between the stiles, as high as the next shelf.
+fn shelf_sockets() -> Vec<Socket> {
+    let tops = [0.136, 0.596, 1.056, 1.516];
+    let ceilings = [0.56, 1.02, 1.48, 1.98];
+    tops.iter()
+        .zip(ceilings)
+        .enumerate()
+        .map(|(k, (&top, ceiling))| {
+            Socket::surface(
+                format!("shelf-{k}"),
+                Pose::at([0.0, top, 0.20]),
+                SocketSurface::new([1.22, 0.29])
+                    .clear(ceiling - top - 0.01)
+                    .holding(["book"]),
+            )
+        })
+        .collect()
+}
+
+/// The refectory table's top, and a seat at each place: three to a bench, at the board's
+/// edge, `+Z` into the table and `+X` to the sitter's left.
+fn table_sockets() -> Vec<Socket> {
+    let top = 0.77;
+    let mut sockets = vec![Socket::surface(
+        "top",
+        Pose::at([0.0, top, 0.80]),
+        SocketSurface::new([1.84, 0.84]),
+    )];
+    let mut n = 0;
+    for (z, turn) in [(0.36, 0.0), (1.24, PI)] {
+        for x in [-0.6, 0.0, 0.6] {
+            sockets.push(Socket::new(
+                format!("seat-{n}"),
+                Pose::at([x, top, z]).rotated(DQuat::from_rotation_y(turn)),
+            ));
+            n += 1;
+        }
+    }
+    sockets
 }
 
 /// A box of `size` standing on `[x, y, z]`, the middle of its base, turned `yaw` about `+Y`.
@@ -298,78 +430,9 @@ fn turned(size: [f64; 3], at: [f64; 3], yaw: f64, bevel: f64) -> Geometry {
     )
 }
 
-/// A bowl of rim radius `r` standing on `[x, y, z]`.
-fn bowl(at: [f64; 3], r: f64) -> Geometry {
-    Geometry::revolve(
-        [
-            [0.0, 0.0],
-            [r * 0.55, 0.0],
-            [r, r * 0.55],
-            [r * 0.9, r * 0.55],
-            [r * 0.48, r * 0.12],
-            [0.0, r * 0.12],
-        ],
-        18,
-    )
-    .placed(Pose::at(at))
-}
-
 /// A clutter element: `clutter-{id}` in `slot`, zoned to the room, box-mapped.
 fn clutter(id: &str, geometry: Geometry, slot: &str, zone: &ZoneId) -> Element {
     element(&format!("clutter-{id}"), geometry, slot, zone)
-}
-
-/// What lies on the refectory table, whose top is at 0.77 m: a linen runner a little off its
-/// line, a jug, two bowls and a loaf. Each is sunk a few millimetres into what it stands on,
-/// each to its own depth, so no two faces lie in one plane.
-fn table_clutter(zone: &ZoneId) -> Vec<Element> {
-    let top = 0.768;
-    vec![
-        clutter(
-            "runner",
-            turned([1.60, 0.006, 0.34], [0.0, top, 0.80], 0.08, 0.002),
-            "linen",
-            zone,
-        ),
-        clutter(
-            "jug",
-            post([0.62, top - 0.003, 0.58], 0.055, 0.15),
-            "ceramic",
-            zone,
-        ),
-        clutter(
-            "bowls",
-            bowl([-0.30, top + 0.005, 0.86], 0.13).union(bowl([0.12, top + 0.005, 0.74], 0.09)),
-            "ceramic",
-            zone,
-        ),
-        clutter(
-            "loaf",
-            turned([0.26, 0.10, 0.15], [-0.62, top - 0.002, 1.13], 0.4, 0.04),
-            "timber_frame",
-            zone,
-        ),
-    ]
-}
-
-/// A folded blanket off the middle of the chest's lid, at 0.48 m.
-fn chest_clutter(zone: &ZoneId) -> Vec<Element> {
-    vec![clutter(
-        "blanket",
-        turned([0.52, 0.06, 0.34], [0.14, 0.477, 0.27], 0.12, 0.012),
-        "cloth",
-        zone,
-    )]
-}
-
-/// A blanket across the foot of the bed, 0.12 m off its middle, on the mattress at 0.57 m.
-fn bed_clutter(zone: &ZoneId) -> Vec<Element> {
-    vec![clutter(
-        "blanket",
-        rounded([-0.50, 0.565, 1.30], [0.74, 0.60, 1.88], 0.012),
-        "cloth",
-        zone,
-    )]
 }
 
 /// A box from `min` to `max`.
@@ -460,7 +523,7 @@ fn bench_pegs(id: &str, zone: &ZoneId) -> Part {
     // A felt hat on the last peg, its crown over the peg's end and its brim to the wall.
     let hat = bar_z([0.42, 1.62, 0.035], 0.15, 0.012).union(bar_z([0.42, 1.62, 0.04], 0.085, 0.10));
     Part::builder(id)
-        .element(element("bench", wood, "timber_frame", zone).collision(Collision::Bounds))
+        .element(element("bench", wood, "furniture", zone).collision(Collision::Bounds))
         .element(element("pegs", pegs, "metal", zone))
         .element(element("coats", coats, "cloth", zone))
         .element(clutter("hat", hat, "cloth", zone))
@@ -497,7 +560,7 @@ fn hearth(id: &str, zone: &ZoneId, top: f64) -> Part {
     ]);
     Part::builder(id)
         .element(element("breast", stone, "stone_plinth", zone).collision(Collision::Bounds))
-        .element(element("mantel_and_logs", oak, "timber_frame", zone))
+        .element(element("mantel_and_logs", oak, "furniture", zone))
         .element(element(
             "embers",
             rounded([-0.30, 0.12, 0.16], [0.30, 0.165, 0.46], 0.01),
@@ -588,7 +651,7 @@ fn range(id: &str, zone: &ZoneId, top: f64) -> Part {
     Part::builder(id)
         .element(element("breast", stone, "stone_plinth", zone).collision(Collision::Bounds))
         .element(element("stove", iron, "metal", zone).collision(Collision::Bounds))
-        .element(element("shelf", shelf, "timber_frame", zone))
+        .element(element("shelf", shelf, "furniture", zone))
         .element(element("pots", pots, "ceramic", zone))
         .element(element(
             "fire",
@@ -620,11 +683,27 @@ fn dresser(id: &str, zone: &ZoneId) -> Part {
         rounded([-0.70, 1.97, -0.0], [0.70, 2.00, 0.29], 0.004),
     ])
     .subtract(boxed([-0.004, 0.08, 0.49], [0.004, 0.78, 0.52]));
+    // Plates stood on their rims against the rack's back: turned, a foot ring, a well and a
+    // rim, their faces to the room.
+    let r = 0.105;
+    let plate = Geometry::revolve(
+        vec![
+            [0.0, 0.0],
+            [r * 0.55, 0.0],
+            [r * 0.6, 0.004],
+            [r * 0.92, 0.014],
+            [r, 0.019],
+            [r * 0.96, 0.021],
+            [r * 0.6, 0.009],
+            [0.0, 0.009],
+        ],
+        24,
+    );
     let mut plates = Vec::new();
     for shelf in [1.275, 1.645] {
         for x in [-0.45, -0.17, 0.11, 0.39] {
             plates.push(
-                Geometry::cylinder(0.105, 0.014, 18).placed(
+                plate.clone().placed(
                     Pose::at([x + 0.04, shelf + 0.112, 0.045])
                         .rotated(DQuat::from_rotation_x(FRAC_PI_2)),
                 ),
@@ -637,15 +716,19 @@ fn dresser(id: &str, zone: &ZoneId) -> Part {
         bar_z([-0.08, 0.55, 0.49], 0.012, 0.03),
         bar_z([0.08, 0.55, 0.49], 0.012, 0.03),
     ]);
-    // Two cups on the lower shelf, in front of its plates.
-    let cups = union([(-0.30, 0.18), (0.27, 0.16)].map(|(x, z)| post([x, 1.273, z], 0.04, 0.08)));
-    Part::builder(id)
-        .element(element("cupboard", wood, "timber_frame", zone).collision(Collision::Bounds))
+    // Each rack shelf in front of its plates is a surface the cups are put on.
+    let mut part = Part::builder(id)
+        .element(element("cupboard", wood, "furniture", zone).collision(Collision::Bounds))
         .element(element("crockery", union(plates), "ceramic", zone))
-        .element(clutter("cups", cups, "ceramic", zone))
-        .element(element("handles", handles, "metal", zone))
-        .build()
-        .expect("the dresser is valid")
+        .element(element("handles", handles, "metal", zone));
+    for (k, (top, ceiling)) in [(1.275, 1.62), (1.645, 1.97)].into_iter().enumerate() {
+        part = part.socket(Socket::surface(
+            format!("shelf-{k}"),
+            Pose::at([0.0, top, 0.16]),
+            SocketSurface::new([1.2, 0.17]).clear(ceiling - top - 0.01),
+        ));
+    }
+    part.build().expect("the dresser is valid")
 }
 
 /// A worktable with bowls and a loaf on it.
@@ -672,7 +755,7 @@ fn worktable(id: &str, zone: &ZoneId) -> Part {
     let loaf = rounded([0.18, 0.85, 0.30], [0.46, 0.95, 0.46], 0.04);
     Part::builder(id)
         .element(
-            element("table", union(wood).union(loaf), "timber_frame", zone)
+            element("table", union(wood).union(loaf), "furniture", zone)
                 .collision(Collision::Bounds),
         )
         .element(element(
@@ -698,7 +781,7 @@ fn wardrobe(id: &str, zone: &ZoneId) -> Part {
         bar_z([0.06, 1.05, 0.565], 0.011, 0.04),
     ]);
     Part::builder(id)
-        .element(element("carcass", wood, "timber_frame", zone).collision(Collision::Bounds))
+        .element(element("carcass", wood, "furniture", zone).collision(Collision::Bounds))
         .element(element("handles", handles, "metal", zone))
         .build()
         .expect("the wardrobe is valid")
@@ -725,7 +808,7 @@ fn washstand(id: &str, zone: &ZoneId) -> Part {
     .placed(Pose::at([-0.08, 0.73, 0.25]));
     let jug = post([0.25, 0.73, 0.18], 0.055, 0.12);
     Part::builder(id)
-        .element(element("stand", union(wood), "timber_frame", zone).collision(Collision::Bounds))
+        .element(element("stand", union(wood), "furniture", zone).collision(Collision::Bounds))
         .element(element("basin_and_jug", basin.union(jug), "ceramic", zone))
         .build()
         .expect("the washstand is valid")
@@ -778,7 +861,7 @@ fn barrel(id: &str, zone: &ZoneId) -> Part {
         .placed(Pose::at([0.0, 0.0, 0.30]))
     };
     Part::builder(id)
-        .element(element("staves", staves, "timber_frame", zone).collision(Collision::Bounds))
+        .element(element("staves", staves, "furniture", zone).collision(Collision::Bounds))
         .element(element(
             "hoops",
             union([hoop(0.09), hoop(0.43), hoop(0.77)]),
@@ -813,8 +896,7 @@ fn crates(id: &str, zone: &ZoneId) -> Part {
     );
     Part::builder(id)
         .element(
-            element("crates", lower.union(upper), "timber_frame", zone)
-                .collision(Collision::Bounds),
+            element("crates", lower.union(upper), "furniture", zone).collision(Collision::Bounds),
         )
         .build()
         .expect("the crates are valid")
@@ -836,21 +918,15 @@ fn desk(id: &str, zone: &ZoneId) -> Part {
         stool.push(boxed([x, 0.0, z], [x + 0.03, 0.42, z + 0.03]));
     }
     let knobs = union([0.36, 0.60].map(|y| bar_z([0.355, y, 0.575], 0.012, 0.03)));
-    // Three books stacked askew, red, blue and red, and a sheet of paper beside them.
-    let book = |y: f64, yaw: f64| turned([0.22, 0.034, 0.16], [-0.30, y, 0.24], yaw, 0.003);
-    let red = book(0.758, 0.10).union(book(0.824, 0.22));
-    let blue = book(0.791, -0.12);
+    // Its top is the surface an open book and a stack are put on.
     Part::builder(id)
-        .element(element("desk", wood, "timber_frame", zone).collision(Collision::Bounds))
-        .element(element("stool", union(stool), "timber_frame", zone))
+        .element(element("desk", wood, "furniture", zone).collision(Collision::Bounds))
+        .element(element("stool", union(stool), "furniture", zone))
         .element(element("knobs", knobs, "metal", zone))
-        .element(clutter("books_red", red, "book_red", zone))
-        .element(clutter("books_blue", blue, "book_blue", zone))
-        .element(clutter(
-            "sheet",
-            turned([0.21, 0.004, 0.30], [0.12, 0.758, 0.32], -0.2, 0.001),
-            "linen",
-            zone,
+        .socket(Socket::surface(
+            "top",
+            Pose::at([0.0, 0.76, 0.30]),
+            SocketSurface::new([1.04, 0.54]),
         ))
         .build()
         .expect("the desk is valid")

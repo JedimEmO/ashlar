@@ -318,6 +318,19 @@ pub fn describe(key: &str) -> &'static str {
         "window-band" => "A band of lit windows.",
         "wood-floor" => "Wood floor boards after ambientCG WoodFloor043.",
         "woven-banner" => "Heavy heraldic twill banner cloth with raised metallic gold brocade.",
+        "anodised-metal" => "Anodised aluminium with a fine brushed grain and bright wear.",
+        "book-cloth" => "Bookbinding cloth in an atlas of sixteen dyes with gilt rules.",
+        "joinery-oak" => "Planed furniture oak with long grain and ringed end grain.",
+        "leather" => {
+            "Leather with a pebbled grain, creased in patches and burnished on its crowns."
+        }
+        "linen-weave" => "Plain-woven linen at two millimetres a thread.",
+        "moulded-polymer" => "Moulded polymer with a fine mould stipple, scuffed in patches.",
+        "paper-block" => "The cut edge of a block of leaves, striated and yellowed.",
+        "ripstop" => "Ripstop nylon with a five millimetre reinforcing grid.",
+        "status-strip" => "A strip of small status lights, some lit.",
+        "ticking" => "Striped mattress ticking over a low plain weave.",
+        "wool-twill" => "Woollen twill blanket cloth with a diagonal rib and woven stripes.",
         _ => "",
     }
 }

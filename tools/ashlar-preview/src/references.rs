@@ -82,13 +82,13 @@ fn within_budget(scene: &str, elapsed: Duration) -> Result<()> {
 /// above are chosen to show a building. One list rather than a fourth entry,
 /// because a run that asked for a grazing close-up does not also want the
 /// building shots at that distance.
-fn views(options: &Options) -> Result<Vec<(String, f32, f32)>> {
+fn views(options: &Options) -> Result<Vec<View>> {
     match options.reference_view.as_slice() {
         [] => Ok(VIEWS
             .iter()
-            .map(|(name, yaw, pitch)| ((*name).to_owned(), *yaw, *pitch))
+            .map(|(name, yaw, pitch)| View::at(name, *yaw, *pitch))
             .collect()),
-        [yaw, pitch] => Ok(vec![("custom".to_owned(), *yaw, *pitch)]),
+        [yaw, pitch] => Ok(vec![View::at("custom", *yaw, *pitch)]),
         other => anyhow::bail!(
             "--reference-view takes a yaw and a pitch in radians, as `yaw,pitch`; got {} values",
             other.len()
@@ -96,17 +96,47 @@ fn views(options: &Options) -> Result<Vec<(String, f32, f32)>> {
     }
 }
 
-struct Prepared {
-    name: String,
-    display: String,
+/// One picture of a scene: where the camera stands and how the scene is lit and drawn.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct View {
+    /// What the file is called after the scene: `{scene}-{name}.png`.
+    pub(crate) name: String,
+    pub(crate) yaw: f32,
+    pub(crate) pitch: f32,
+    /// Metres from the framed point; the scene's own distance when `None`.
+    pub(crate) distance: Option<f32>,
+    /// The key ten degrees off the main face and across it, to show weave and grain.
+    pub(crate) raking: bool,
+    /// Triangle edges drawn over the shading.
+    pub(crate) wireframe: bool,
+}
+
+impl View {
+    fn at(name: &str, yaw: f32, pitch: f32) -> Self {
+        Self {
+            name: name.to_owned(),
+            yaw,
+            pitch,
+            distance: None,
+            raking: false,
+            wireframe: false,
+        }
+    }
+}
+
+pub(crate) struct Prepared {
+    pub(crate) name: String,
+    pub(crate) display: String,
     /// What every view draws: a scene that depends on the eye is built from
     /// the eyes of all the views.
-    mesh: MeshedBuilding,
+    pub(crate) mesh: MeshedBuilding,
     /// Where the views look and stand, from the scene as built without an eye.
-    center: Center,
-    distance: f32,
-    definitions: crate::Definitions,
-    graphs: crate::Graphs,
+    pub(crate) center: Center,
+    pub(crate) distance: f32,
+    pub(crate) definitions: crate::Definitions,
+    pub(crate) graphs: crate::Graphs,
+    /// The pictures taken of it.
+    pub(crate) views: Vec<View>,
 }
 
 #[derive(Resource)]
@@ -116,7 +146,7 @@ struct Batch {
     target: Handle<Image>,
     current: String,
     distance: f32,
-    views: Vec<(String, f32, f32)>,
+    views: Vec<View>,
     view: usize,
     ready_frames: u32,
     pending: bool,
@@ -129,13 +159,22 @@ struct Batch {
 }
 
 pub(crate) fn run(catalog: &Catalog, options: &Options) -> Result<()> {
-    let started = Instant::now();
     let output = options.references.as_ref().expect("reference mode");
     std::fs::create_dir_all(output).context("creating reference directory")?;
     let views = views(options)?;
     let queue = prepare(catalog, options, &views)?;
     write_gallery(output, &queue, &views)?;
-    let count = queue.len() * views.len();
+    render(queue, output, options)
+}
+
+/// Render every view of every prepared scene into `output`, one PNG each.
+pub(crate) fn render(
+    queue: VecDeque<Prepared>,
+    output: &std::path::Path,
+    options: &Options,
+) -> Result<()> {
+    let started = Instant::now();
+    let count: usize = queue.iter().map(|prepared| prepared.views.len()).sum();
     let rig = crate::viewer::Rig::new(
         options.night,
         options.reference_key,
@@ -201,6 +240,13 @@ pub(crate) fn run(catalog: &Catalog, options: &Options) -> Result<()> {
             materials::wind::StrandPlugin,
         ))
         .add_plugins(ScheduleRunnerPlugin::run_loop(Duration::from_millis(1)))
+        // A view may ask for the triangles' edges; off unless it does.
+        .add_plugins(bevy::pbr::wireframe::WireframePlugin::default())
+        .insert_resource(bevy::pbr::wireframe::WireframeConfig {
+            global: false,
+            default_color: Color::BLACK,
+            ..default()
+        })
         .add_systems(Update, tick);
     let target = app
         .world_mut()
@@ -213,11 +259,11 @@ pub(crate) fn run(catalog: &Catalog, options: &Options) -> Result<()> {
         ));
     app.insert_resource(Batch {
         queue,
-        output: output.clone(),
+        output: output.to_path_buf(),
         target,
         current: String::new(),
         distance: 0.0,
-        views,
+        views: Vec::new(),
         view: 0,
         ready_frames: 0,
         pending: false,
@@ -237,11 +283,7 @@ pub(crate) fn run(catalog: &Catalog, options: &Options) -> Result<()> {
     Ok(())
 }
 
-fn prepare(
-    catalog: &Catalog,
-    options: &Options,
-    views: &[(String, f32, f32)],
-) -> Result<VecDeque<Prepared>> {
+fn prepare(catalog: &Catalog, options: &Options, views: &[View]) -> Result<VecDeque<Prepared>> {
     let scenes = if options.reference_scenes.is_empty() {
         catalog.scenes().iter().collect::<Vec<_>>()
     } else {
@@ -270,7 +312,7 @@ fn prepare(
         let mesh = if scene.depends_on_eye() {
             let eyes: Vec<DVec3> = views
                 .iter()
-                .map(|(_, yaw, pitch)| view_eye(&center, distance, *yaw, *pitch))
+                .map(|view| view_eye(&center, distance, view.yaw, view.pitch))
                 .collect();
             let mesh = scene.build_meshed_seen_from(&ManifoldMesher::default(), &eyes)?;
             bounds(&mesh)?;
@@ -300,6 +342,7 @@ fn prepare(
             distance,
             definitions,
             graphs: crate::Graphs(graphs),
+            views: views.to_vec(),
         });
     }
     Ok(queue)
@@ -313,6 +356,7 @@ fn next_scene(world: &mut World) -> Result<bool> {
     let mut batch = world.resource_mut::<Batch>();
     batch.current = prepared.name;
     batch.distance = prepared.distance;
+    batch.views = prepared.views;
     batch.view = 0;
     batch.ready_frames = 0;
     batch.advance = false;
@@ -412,18 +456,57 @@ fn view_eye(center: &Center, distance: f32, yaw: f32, pitch: f32) -> DVec3 {
         + center.origin
 }
 
-/// The camera's transform for the current view, in renderer coordinates.
-fn view_transform(world: &World) -> Transform {
+/// The current view.
+fn current_view(world: &World) -> View {
     let batch = world.resource::<Batch>();
-    let (_, yaw, pitch) = batch
+    batch
         .views
         .get(batch.view)
         .cloned()
-        .unwrap_or_else(|| ("front".to_owned(), -0.5, 0.25));
-    camera_transform(world.resource::<Center>(), batch.distance, yaw, pitch)
+        .unwrap_or_else(|| View::at("front", -0.5, 0.25))
+}
+
+/// The camera's transform for the current view, in renderer coordinates.
+fn view_transform(world: &World) -> Transform {
+    let view = current_view(world);
+    let distance = view.distance.unwrap_or(world.resource::<Batch>().distance);
+    camera_transform(world.resource::<Center>(), distance, view.yaw, view.pitch)
+}
+
+/// Where the key stands by default, as `viewer::setup` puts it.
+const KEY_FROM: Vec3 = Vec3::new(-10.0, 18.0, -14.0);
+
+/// Light the key for the current view: from its usual place, or raking ten degrees above
+/// the horizon from forty degrees to the camera's left, so relief across the faces the
+/// camera sees throws long shadows.
+fn light(world: &mut World) {
+    let view = current_view(world);
+    let from = if view.raking {
+        let elevation = 10_f32.to_radians();
+        let yaw = view.yaw + 40_f32.to_radians();
+        let level = Quat::from_rotation_y(yaw) * Vec3::NEG_Z;
+        (level * elevation.cos() + Vec3::Y * elevation.sin()) * 30.0
+    } else {
+        KEY_FROM
+    };
+    let keys = world
+        .query_filtered::<(Entity, &crate::viewer::RigRole), With<PreviewObject>>()
+        .iter(world)
+        .filter(|(_, role)| **role == crate::viewer::RigRole::Key)
+        .map(|(entity, _)| entity)
+        .collect::<Vec<_>>();
+    for key in keys {
+        world
+            .entity_mut(key)
+            .insert(Transform::from_translation(from).looking_at(Vec3::ZERO, Vec3::Y));
+    }
+    world
+        .resource_mut::<bevy::pbr::wireframe::WireframeConfig>()
+        .global = view.wireframe;
 }
 
 fn aim(world: &mut World) {
+    light(world);
     let transform = view_transform(world);
     let target = world.resource::<Batch>().target.clone();
     let cameras = world
@@ -540,7 +623,7 @@ fn step(world: &mut World) -> Result<()> {
     let view = batch
         .views
         .get(batch.view)
-        .map_or_else(|| "front".to_owned(), |(name, _, _)| name.clone());
+        .map_or_else(|| "front".to_owned(), |view| view.name.clone());
     let path = batch.output.join(format!("{}-{view}.png", batch.current));
     let target = batch.target.clone();
     world.spawn(Screenshot::image(target)).observe(
@@ -576,7 +659,7 @@ fn step(world: &mut World) -> Result<()> {
 fn write_gallery(
     output: &std::path::Path,
     scenes: &VecDeque<Prepared>,
-    views: &[(String, f32, f32)],
+    views: &[View],
 ) -> Result<()> {
     let mut html = String::from(
         "<!doctype html><meta charset='utf-8'><title>Building references</title><style>body{background:#151a21;color:#ddd;font:16px system-ui;margin:32px}section{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}img{width:100%}figure{margin:0}h2{margin-top:40px}a{color:inherit}</style><h1>Building references</h1><p>Fixed studio, 800×600, FXAA. By day: a sun, the sky that lights the model drawn as its backdrop, and a mid-grey ground, through an HDR camera (the preview's studio.rs). Front / rear / elevated. For visual inspection; there is no pixel baseline. Click any image for full resolution.</p>",
@@ -589,7 +672,13 @@ fn write_gallery(
         let distance = scene.distance;
         // What the views draw: every view of a scene draws the same build.
         let triangles = crate::viewer::unique_triangles(&scene.mesh);
-        for (view, yaw, pitch) in views {
+        for View {
+            name: view,
+            yaw,
+            pitch,
+            ..
+        } in views
+        {
             let file = format!("{}-{view}.png", scene.name);
             write!(
                 html,
