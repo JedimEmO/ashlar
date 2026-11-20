@@ -29,8 +29,14 @@
 
 use bevy::{
     asset::uuid::Uuid,
-    core_pipeline::fullscreen_material::{FullscreenMaterial, FullscreenMaterialPlugin},
+    core_pipeline::{
+        Core3dSystems,
+        fullscreen_material::{FullscreenMaterial, FullscreenMaterialPlugin},
+        tonemapping::tonemapping,
+    },
     diagnostic::FrameCount,
+    ecs::{schedule::ScheduleConfigs, system::BoxedSystem},
+    post_process::bloom::bloom,
     prelude::*,
     render::{
         Render, RenderApp, RenderSystems, extract_component::ExtractComponent,
@@ -104,6 +110,21 @@ impl AshlarFilm {
 impl FullscreenMaterial for AshlarFilm {
     fn fragment_shader() -> ShaderRef {
         film_shader_handle().into()
+    }
+
+    /// After bloom and before the tonemapper. Bevy's default orders a
+    /// full-screen material against the tonemapper only, and bloom is ordered
+    /// against the tonemapper only, so the two were free to be encoded either
+    /// way round. This pass reads the frame and writes it to the view's other
+    /// texture; bloom adds its halo to the texture it read. When this pass's
+    /// copy was submitted first, the halo went into the texture nothing reads
+    /// again, and the frame was drawn with no bloom at all: about one frame
+    /// in four, as a step of the whole picture.
+    fn schedule_configs(system: ScheduleConfigs<BoxedSystem>) -> ScheduleConfigs<BoxedSystem> {
+        system
+            .in_set(Core3dSystems::PostProcess)
+            .after(bloom)
+            .before(tonemapping)
     }
 }
 

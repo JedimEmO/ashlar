@@ -1172,6 +1172,19 @@ fn write_ashlar_stages(app: &App, dump: Option<&std::path::Path>, written: &mut 
         .iter()
         .map(|(id, shader)| (id, shader.clone()))
         .collect();
+    // Bevy's haze shader is the one ashlar's still dither was written for,
+    // and what is composed below is that shader with the dither in.
+    for (_, shader) in &shaders {
+        if shader.path.ends_with("volumetric_fog/volumetric_fog.wgsl") {
+            let bevy::shader::Source::Wgsl(text) = &shader.source else {
+                panic!("Bevy's haze shader is not WGSL");
+            };
+            assert!(
+                text.contains(ashlar_bevy::haze::FOG_SHADER_PATCH[1]),
+                "Bevy's haze shader did not take ashlar's dither: its jitter line changed"
+            );
+        }
+    }
     let shader_of = |id: AssetId<Shader>| {
         shaders
             .iter()

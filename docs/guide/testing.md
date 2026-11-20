@@ -275,8 +275,9 @@ and takes five stills with the day moved one frame on and back between them.
 A pixel whose summed change over red, green and blue is over 30 counts, windows included,
 and the shot's count is the most any of the four neighbouring pairs changed.
 The run starts in `plain`, which `Options::start_look` gives a `--flicker` run unless `--look` says otherwise,
-because in `soft` the day's bloom steps the whole frame between two stills in most runs, and that is not the sun's flicker.
+because the ceilings were measured there: haze lays light over the dots and lowers the count.
 A pair over `capture::FLICKER_STEP`, 5,000 pixels, is reported as a step of the whole frame and fails the run; it is never dropped.
+Such a step was bloom missing for a frame while the film pass was not ordered after it ([ADR 0016](../adr/0016-air.md)); `--look soft` runs clean now, 334 on `sun-patch` and 615 on `beam`.
 It writes `<shot>.flicker.png`, the difference times six, and `flicker.txt` into `target/slice/flicker`,
 and fails when a shot is over its ceiling in `capture::FLICKER_CEILINGS`, 1,200 pixels on `sun-patch` and 850 on `beam`, and 1,200 on any other; `--flicker-ceiling N` sets one for all.
 With three cascades and the first to 6 m it measured 960 on `sun-patch` and 680 on `beam` in `plain`, in eight runs.
@@ -285,7 +286,7 @@ The old cascades, the first to 16 m, measured 2,079 and 1,013, and fail both.
 `just slice-air` takes the six air stills, `beam`, `motes`, `hearth-fire`, `candle`, `chimney` and `chimney-storm`, in each look into `target/slice/air`.
 Each settles the particles for six seconds first, so `beam` and `motes`, which have no tree in their windows, come out byte for byte the same on every run;
 `hearth-fire` and `candle` look through a window at a swaying tree and do not.
-They are for the eye: a beam in `soft` and `heavy` and none in `plain`, dust in the beam, a fire with sparks, a candle, and two plumes upright by day and leaning in the storm.
+They are for the eye: a beam in `soft` and `heavy` and none in `plain`, with the view through its window clear, dust in the beam, a fire with sparks, a candle, and two plumes upright by day and leaning in the storm.
 
 `just air-cost` times four shots, `beam`, `hearth-fire`, `chimney` and `green`, for 300 frames each with the air off and then on,
 into `target/slice/air-cost/time.jsonl`: the median and 95th-percentile frame and each GPU span's median.

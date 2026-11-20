@@ -763,9 +763,11 @@ A fire in a room the portals hide is hidden by the rule its light uses, and a ca
 Dust goes in the camera's room and the nearest room it sees in the same house, two at most, and none outdoors, so the pool goes where the camera is.
 
 Haze and dust are the look's: `Look::air` is an `AirLook`, and `plain` has neither, so it stays the baseline.
-`soft` hazes a room at 0.035 a metre by day and the street at 0.004, eases between them as the camera steps in or out, and thickens the outdoor haze in a storm.
-Only shadowed lights scatter, so by day the haze shows the sun's beams through windows and under trees,
-and by night the cones of the shadowed pendants; a fire glows by its flames and bloom and not in the haze.
+`soft` hazes a house's rooms at 0.035 a metre by day, and the street not at all.
+The haze is in an `AshlarHazeBox` fitted to the rooms of the house the camera is in, or of the nearest house within 40 m while it is outdoors (`air::house_box`).
+A box round the camera would not do: sunlit air scatters along the whole of a ray, so it turned a window white from indoors and laid a veil over the village outdoors.
+Only shadowed lights scatter, so by day the haze shows the sun's beams through windows and doorways,
+and by night the cones of the shadowed pendants; a fire glows by its flames and bloom and not in the haze, and the template never marks one.
 A storm turns `AshlarParticleWind` from 1.2 m/s to 6 m/s along the trees' wind, so smoke leans and tears, and from storm level 0.8 the sun has no shadow and no beams.
 
 Flames, sparks and smoke are the same in every look, because they are the world.

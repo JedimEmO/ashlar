@@ -81,7 +81,14 @@ fn the_view_asks_for_the_desktop_frame() {
         integration_game::air::haze_for(&Look::soft().air, 0.0, 0.0, 0.0),
         "soft's street haze by day"
     );
-    assert!(!haze.is_off());
+    assert!(
+        haze.is_off(),
+        "the street has no haze: it is a house's, once the camera is near one"
+    );
+    assert!(
+        !integration_game::air::haze_for(&Look::soft().air, 0.0, 0.0, 1.0).is_off(),
+        "soft's haze in a house"
+    );
     assert_eq!(directional_lights(&mut app), 1, "the sun only");
     let cascades: Vec<Vec<f32>> = app
         .world_mut()

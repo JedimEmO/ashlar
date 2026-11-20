@@ -26,10 +26,16 @@
 //!   48 m box of indoor haze. [`AshlarHaze::to_bevy`] divides it back out
 //!   through the volume's `light_intensity`, so `light` 1 is the physical
 //!   amount.
-//! - The jitter is 0. Bevy jitters the ray's start with the frame number,
-//!   which a temporal filter would resolve and which, without one, flickers.
-//!   Until a camera has temporal antialiasing, a long ray in few steps may
-//!   band instead.
+//! - The ray's start is dithered by a pattern that holds still. Bevy jitters
+//!   it with the frame number, which a temporal filter would resolve and
+//!   which, without one, flickers; with no jitter at all a beam's edge is
+//!   counted in whole steps and shows as rings of bands. So the plugin edits
+//!   Bevy's fog shader once it has loaded ([`FOG_SHADER_PATCH`]): a negative
+//!   `VolumetricFog::jitter` offsets each pixel's ray by that share of one
+//!   of its own steps, by interleaved gradient noise of the pixel alone, the
+//!   same every frame. The bands become a fine fixed grain. A positive
+//!   jitter is still Bevy's. Should the shader's text ever differ, the edit
+//!   is not made, an error is logged, and the haze bands as before.
 //!
 //! What it does with the rest of the frame: the pass is drawn after the
 //! transparent phase and before bloom and tonemapping. So haze is laid over
@@ -37,6 +43,12 @@
 //! blooms. Distance fog is applied inside the surface shaders before it; the
 //! two add, which is why the box is kept small and distance fog carries the
 //! far mist.
+//!
+//! The box need not be round the camera. [`AshlarHazeBox`] on the camera
+//! puts the haze in a box of the game's choosing, a house's rooms say, and
+//! then only the air in that box scatters and dims: from indoors, the sunlit
+//! air outside a window is not laid over the view through it, and every step
+//! of the march is spent indoors.
 //!
 //! One camera at a time. Bevy's pass ignores which camera a fog volume was
 //! made for, so two hazed cameras each draw both boxes. A camera needs `Hdr`;
@@ -48,6 +60,7 @@
 use bevy::{
     light::{FogVolume, VolumetricFog, VolumetricLight},
     prelude::*,
+    shader::{Shader, Source},
     transform::TransformSystems,
 };
 
@@ -125,14 +138,24 @@ impl AshlarHaze {
     /// `FogVolume` (`density_factor` 1, `scattering = density × scattering`,
     /// `absorption = density × (1 - scattering)`, `light_intensity = light ×
     /// exp(density × reach × √3)`). Public so a test can hold the mapping.
+    /// The plugin then sets the jitter to `-`[`DITHER`] once Bevy's shader
+    /// takes it.
     #[must_use]
     pub fn to_bevy(&self) -> (VolumetricFog, FogVolume) {
-        let density = self.density.max(0.0);
-        let share = self.scattering.clamp(0.0, 1.0);
-        let reach = self.reach.max(0.0);
         // Bevy's box is the camera's `2 × reach` cube, so its bounding
         // radius is the half-diagonal, `reach × √3`.
-        let undo = (density * reach * 3.0_f32.sqrt()).min(80.0).exp();
+        self.to_bevy_in(self.reach.max(0.0) * 3.0_f32.sqrt())
+    }
+
+    /// [`to_bevy`](Self::to_bevy) for a box whose half-diagonal is
+    /// `bounding_radius` metres, as an [`AshlarHazeBox`]'s is half the length
+    /// of its scale: `light_intensity = light × exp(density ×
+    /// bounding_radius)`.
+    #[must_use]
+    pub fn to_bevy_in(&self, bounding_radius: f32) -> (VolumetricFog, FogVolume) {
+        let density = self.density.max(0.0);
+        let share = self.scattering.clamp(0.0, 1.0);
+        let undo = (density * bounding_radius.max(0.0)).min(80.0).exp();
         (
             VolumetricFog {
                 ambient_color: Color::WHITE,
@@ -155,8 +178,47 @@ impl AshlarHaze {
     }
 }
 
+/// On a camera with [`AshlarHaze`]: the box its haze is in, a unit cube
+/// placed, turned and scaled by this transform in the world, in place of the
+/// box of `reach` round the camera. The camera may stand inside it or look at
+/// it from outside. Only the air in the box scatters and dims, so a box
+/// fitted to a house keeps the sunlit street out of the view through its
+/// windows. Without it the haze is round the camera.
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+pub struct AshlarHazeBox(pub Transform);
+
+/// The share of one march step each pixel's ray is offset by, by a pattern
+/// that is the same every frame; see the module docs.
+pub const DITHER: f32 = 1.0;
+
+/// The line of Bevy 0.19.1's `volumetric_fog.wgsl` the plugin replaces, and
+/// what it puts there: a negative jitter is a share of the ray's own step by
+/// a pattern of the pixel alone. Public so a test can hold it against the
+/// shader Bevy ships.
+pub const FOG_SHADER_PATCH: [&str; 2] = [
+    "let jitter = interleaved_gradient_noise(position.xy, globals.frame_count) * jitter_strength;",
+    "var jitter = interleaved_gradient_noise(position.xy, globals.frame_count) * jitter_strength;
+    if (jitter_strength < 0.0) {
+        jitter = interleaved_gradient_noise(position.xy, 0u) * -jitter_strength * step_size_world;
+    }",
+];
+
+/// Whether Bevy's fog shader has taken [`FOG_SHADER_PATCH`], or was found
+/// not to have the line.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum FogShader {
+    /// Not loaded yet.
+    #[default]
+    Waiting,
+    /// Patched: a negative jitter holds still.
+    Dithers,
+    /// Its text was not what the patch replaces.
+    Unknown,
+}
+
 /// The fog volume kept for one camera's haze: a child of nothing, moved to
-/// the camera each frame in `PostUpdate` after transform propagation.
+/// the camera, or to its [`AshlarHazeBox`], each frame in `PostUpdate` after
+/// transform propagation.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AshlarHazeVolume {
     /// The camera whose haze this is.
@@ -187,12 +249,14 @@ impl Plugin for AshlarHazePlugin {
         if app.world().contains_resource::<HazeAdded>() {
             return;
         }
-        app.init_resource::<HazeAdded>().add_systems(
-            PostUpdate,
-            (sync_haze, light_key_for_haze)
-                .chain()
-                .after(TransformSystems::Propagate),
-        );
+        app.init_resource::<HazeAdded>()
+            .init_resource::<FogShader>()
+            .add_systems(
+                PostUpdate,
+                (patch_fog_shader, sync_haze, light_key_for_haze)
+                    .chain()
+                    .after(TransformSystems::Propagate),
+            );
     }
 
     fn is_unique(&self) -> bool {
@@ -225,6 +289,61 @@ fn box_at(at: Vec3, reach: f32) -> Transform {
     Transform::from_translation(at).with_scale(Vec3::splat(2.0 * reach))
 }
 
+/// Where a camera's haze is: its own box, or the one round it.
+fn box_of(at: &GlobalTransform, haze: &AshlarHaze, own: Option<&AshlarHazeBox>) -> Transform {
+    own.map_or_else(|| box_at(at.translation(), haze.reach), |own| own.0)
+}
+
+/// What Bevy is given for `haze` in the box `placed`, dithered when the
+/// shader takes it.
+fn bevy_for(
+    haze: &AshlarHaze,
+    placed: &Transform,
+    shader: FogShader,
+) -> (VolumetricFog, FogVolume) {
+    let (mut fog, volume) = haze.to_bevy_in(0.5 * placed.scale.length());
+    if shader == FogShader::Dithers {
+        fog.jitter = -DITHER;
+    }
+    (fog, volume)
+}
+
+/// Give Bevy's fog shader [`FOG_SHADER_PATCH`] once it has loaded.
+fn patch_fog_shader(mut state: ResMut<FogShader>, shaders: Option<ResMut<Assets<Shader>>>) {
+    if *state != FogShader::Waiting {
+        return;
+    }
+    let Some(mut shaders) = shaders else {
+        return;
+    };
+    let Some(id) = shaders
+        .iter()
+        .find(|(_, shader)| shader.path.ends_with("volumetric_fog/volumetric_fog.wgsl"))
+        .map(|(id, _)| id)
+    else {
+        return;
+    };
+    let Some(mut shader) = shaders.get_mut(id) else {
+        return;
+    };
+    let patched = match &shader.source {
+        Source::Wgsl(text) if text.matches(FOG_SHADER_PATCH[0]).count() == 1 => {
+            Some(text.replace(FOG_SHADER_PATCH[0], FOG_SHADER_PATCH[1]))
+        }
+        _ => None,
+    };
+    if let Some(patched) = patched {
+        shader.source = Source::Wgsl(patched.into());
+        *state = FogShader::Dithers;
+    } else {
+        error!(
+            "Bevy's volumetric fog shader is not the one ashlar's haze dither was written for: \
+             the haze is drawn without it and will band"
+        );
+        *state = FogShader::Unknown;
+    }
+}
+
 type HazeCameras<'w, 's> = Query<
     'w,
     's,
@@ -232,6 +351,7 @@ type HazeCameras<'w, 's> = Query<
         Entity,
         &'static GlobalTransform,
         Option<&'static AshlarHaze>,
+        Option<&'static AshlarHazeBox>,
         Option<&'static mut HazeFog>,
         Option<&'static VolumetricFog>,
     ),
@@ -254,14 +374,21 @@ type HazeVolumes<'w, 's> = Query<
 >;
 
 #[allow(clippy::needless_pass_by_value, reason = "Bevy system parameters")]
-fn sync_haze(mut commands: Commands, mut cameras: HazeCameras, mut volumes: HazeVolumes) {
+fn sync_haze(
+    mut commands: Commands,
+    shader: Res<FogShader>,
+    mut cameras: HazeCameras,
+    mut volumes: HazeVolumes,
+) {
     let mut kept: Vec<Entity> = Vec::new();
     for (volume, owner, mut transform, mut global, mut fog) in &mut volumes {
         let on = cameras
             .get(owner.camera)
             .ok()
-            .and_then(|(_, at, haze, ..)| haze.filter(|haze| !haze.is_off()).map(|h| (at, h)));
-        let Some((at, haze)) = on else {
+            .and_then(|(_, at, haze, own, ..)| {
+                haze.filter(|haze| !haze.is_off()).map(|h| (at, h, own))
+            });
+        let Some((at, haze, own)) = on else {
             commands.entity(volume).despawn();
             continue;
         };
@@ -271,20 +398,21 @@ fn sync_haze(mut commands: Commands, mut cameras: HazeCameras, mut volumes: Haze
             continue;
         }
         kept.push(owner.camera);
-        let placed = box_at(at.translation(), haze.reach);
+        let placed = box_of(at, haze, own);
         if *transform != placed {
             *transform = placed;
             *global = GlobalTransform::from(placed);
         }
-        let (_, wanted) = haze.to_bevy();
+        let (_, wanted) = bevy_for(haze, &placed, *shader);
         if !same_volume(&fog, &wanted) {
             *fog = wanted;
         }
     }
 
-    for (camera, at, haze, fog_mark, fog) in &mut cameras {
+    for (camera, at, haze, own, fog_mark, fog) in &mut cameras {
         if let Some(haze) = haze.filter(|haze| !haze.is_off()) {
-            let (wanted, volume) = haze.to_bevy();
+            let placed = box_of(at, haze, own);
+            let (wanted, volume) = bevy_for(haze, &placed, *shader);
             if !fog.is_some_and(|fog| same_fog(fog, &wanted)) {
                 commands.entity(camera).insert(wanted);
             }
@@ -299,7 +427,6 @@ fn sync_haze(mut commands: Commands, mut cameras: HazeCameras, mut volumes: Haze
                 }
             }
             if !kept.contains(&camera) {
-                let placed = box_at(at.translation(), haze.reach);
                 commands.spawn((
                     AshlarHazeVolume { camera },
                     volume,
@@ -482,6 +609,129 @@ mod tests {
         app.update();
         app.update();
         assert!(app.world().get::<VolumetricFog>(own).is_some());
+    }
+
+    #[test]
+    fn a_haze_box_holds_the_haze_where_the_game_puts_it() {
+        let mut app = app();
+        let haze = AshlarHaze::new(0.04, 0.9, 0.3, 2.0);
+        let house = Transform {
+            translation: Vec3::new(10.0, 3.0, -4.0),
+            rotation: Quat::from_rotation_y(0.7),
+            scale: Vec3::new(8.0, 5.0, 6.0),
+        };
+        let camera = app
+            .world_mut()
+            .spawn((
+                haze,
+                AshlarHazeBox(house),
+                Transform::from_xyz(50.0, 2.0, 3.0),
+            ))
+            .id();
+        app.update();
+        let boxes = volumes(&mut app);
+        assert_eq!(boxes.len(), 1);
+        let placed = boxes[0].1.compute_transform();
+        assert!(placed.translation.distance(house.translation) < 1e-4);
+        assert!(placed.scale.distance(house.scale) < 1e-4, "{placed:?}");
+        assert!(placed.rotation.angle_between(house.rotation) < 1e-2);
+        // Bevy's attenuation across this box, not the camera's, is undone.
+        let world = app.world_mut();
+        let volume = world
+            .query_filtered::<&FogVolume, With<AshlarHazeVolume>>()
+            .single(world)
+            .expect("one box")
+            .clone();
+        let radius = 0.5 * house.scale.length();
+        let light = volume.light_intensity * (-haze.density * radius).exp();
+        assert!((light - haze.light).abs() < 1e-4, "{light}");
+        assert_eq!(
+            haze.to_bevy().1.light_intensity,
+            haze.to_bevy_in(haze.reach * 3.0_f32.sqrt())
+                .1
+                .light_intensity
+        );
+
+        // The camera moves and the box stays; without it the haze is round
+        // the camera again.
+        app.world_mut()
+            .entity_mut(camera)
+            .insert(Transform::from_xyz(-9.0, 2.0, 3.0));
+        app.update();
+        let boxes = volumes(&mut app);
+        assert!(boxes[0].1.translation().distance(house.translation) < 1e-4);
+        app.world_mut().entity_mut(camera).remove::<AshlarHazeBox>();
+        app.update();
+        let boxes = volumes(&mut app);
+        assert_eq!(boxes.len(), 1);
+        assert_eq!(boxes[0].1.translation(), Vec3::new(-9.0, 2.0, 3.0));
+        assert_eq!(boxes[0].1.scale(), Vec3::splat(2.0 * haze.reach));
+    }
+
+    /// An app whose shaders hold one at Bevy's fog shader's path with `text`,
+    /// and a hazed camera; the camera's jitter after two frames.
+    fn jitter_with(text: &str) -> (f32, String) {
+        let mut app = app();
+        let mut shaders = Assets::<Shader>::default();
+        let id = shaders
+            .add(Shader::from_wgsl(
+                text.to_owned(),
+                "embedded://bevy_pbr/volumetric_fog/volumetric_fog.wgsl",
+            ))
+            .id();
+        app.insert_resource(shaders);
+        let camera = app
+            .world_mut()
+            .spawn((AshlarHaze::new(0.02, 0.9, 0.5, 1.0), Transform::default()))
+            .id();
+        app.update();
+        app.update();
+        let jitter = app
+            .world()
+            .get::<VolumetricFog>(camera)
+            .expect("the pass")
+            .jitter;
+        let shaders = app.world().resource::<Assets<Shader>>();
+        let Source::Wgsl(now) = &shaders.get(id).expect("the shader").source else {
+            panic!("not WGSL");
+        };
+        (jitter, now.to_string())
+    }
+
+    #[test]
+    fn the_ray_is_dithered_by_a_still_pattern_once_the_shader_takes_it() {
+        // No shaders at all, as under `MinimalPlugins`: no jitter.
+        let mut bare = app();
+        let camera = bare
+            .world_mut()
+            .spawn((AshlarHaze::new(0.02, 0.9, 0.5, 1.0), Transform::default()))
+            .id();
+        bare.update();
+        bare.update();
+        assert_eq!(
+            bare.world().get::<VolumetricFog>(camera).map(|f| f.jitter),
+            Some(0.0)
+        );
+
+        let bevys = format!("fn f() {{\n    {}\n}}\n", FOG_SHADER_PATCH[0]);
+        let (jitter, text) = jitter_with(&bevys);
+        assert_eq!(jitter, -DITHER, "a negative jitter is the still dither");
+        assert!(text.contains(FOG_SHADER_PATCH[1]));
+        assert!(
+            text.contains("interleaved_gradient_noise(position.xy, 0u)"),
+            "the pattern is of the pixel alone"
+        );
+        assert!(
+            text.contains("step_size_world"),
+            "a share of the ray's step"
+        );
+
+        // A shader that is not the one the edit was written for is left
+        // alone, and the haze is drawn with no jitter rather than Bevy's.
+        let other = "fn f() { let jitter = 0.0; }";
+        let (jitter, text) = jitter_with(other);
+        assert_eq!(jitter, 0.0);
+        assert_eq!(text, other);
     }
 
     #[test]

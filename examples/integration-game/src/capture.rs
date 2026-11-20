@@ -185,10 +185,11 @@ pub fn air_tour() -> Vec<Shot> {
         },
         Shot {
             // Turned toward the shaded wall beside the window the beam comes
-            // through, so the beam crosses the view in front of it.
+            // through and down along the shaft, so the beam crosses the view
+            // in front of the wall and the motes in it stand against shade.
             name: "motes".into(),
             yaw: patch.yaw + MOTES_TURN,
-            pitch: -0.12,
+            pitch: -0.22,
             ..patch
         },
         at_view("hearth-fire", "hearth", 21.0, &base),
@@ -204,7 +205,7 @@ pub fn air_tour() -> Vec<Shot> {
 
 /// How far the `motes` still turns from the `beam` still, radians, about
 /// `+Y`.
-pub const MOTES_TURN: f32 = 0.6;
+pub const MOTES_TURN: f32 = -0.3;
 
 /// A still named `name` from `view`'s feet looking at its point, standing
 /// on a floor at height `floor`, at `hour`, with every door open. The eye is
@@ -479,10 +480,9 @@ pub enum Mode {
     ///
     /// The check is counted in `plain` ([`crate::Options::start_look`]),
     /// where the ceilings were measured: `soft`'s haze lays light over the
-    /// shadow's dots and hides part of the flicker. And `soft` blooms by day,
-    /// which now and then steps the whole frame between two stills with
-    /// every clock stopped; `plain` with the same bloom does too, so what
-    /// changes is above white in the frame the bloom reads, not in `soft`.
+    /// shadow's dots and hides part of the flicker. A pair that steps the
+    /// whole frame with every clock stopped is a pass missing for a frame,
+    /// as bloom was while the film pass was not ordered after it.
     Flicker {
         /// The most changed pixels a pair may have; each shot's
         /// [`flicker_ceiling`] when `None`.

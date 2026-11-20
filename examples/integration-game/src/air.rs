@@ -22,29 +22,29 @@
 //! and motes are the look's ([`AirLook`]): `plain` has neither and stays the
 //! baseline. Flames, embers and smoke are the world, the same in every look.
 //!
-//! The haze eases between the look's indoor and outdoor density over
-//! [`ADAPT_SECONDS`] as the camera steps in or out, with the exposure.
+//! The haze is a house's, not the street's: it fills the box of the rooms
+//! of the house the camera is in, or of the nearest house while it is
+//! outdoors ([`house_box`], [`HAZE_HOUSE_RANGE`]). So a beam shows in a
+//! room, and through a doorway from the street, while the sunlit air of the
+//! street, which is all beam, is not laid as a veil over the village or over
+//! the view out of a window. The street's own mist is the distance fog's.
 use std::collections::{HashMap, HashSet};
 
 use ashlar_bevy::{
     ashlar::{CookedInstance, Room},
     prelude::{
-        AshlarBuilding, AshlarClock, AshlarEffect, AshlarEmitter, AshlarHaze, AshlarSpaces,
-        AshlarSpawnBeyond, BakedBuildingAsset, MAX_EMITTER_CAPACITY, ParticleBlend, ParticleLight,
-        ParticleSprite, SpawnShape, SurfaceQuality,
+        AshlarBuilding, AshlarClock, AshlarEffect, AshlarEmitter, AshlarHaze, AshlarHazeBox,
+        AshlarSpaces, AshlarSpawnBeyond, BakedBuildingAsset, MAX_EMITTER_CAPACITY, ParticleBlend,
+        ParticleLight, ParticleSprite, SpawnShape, SurfaceQuality,
     },
 };
 use bevy::prelude::*;
 
 use crate::{
     SliceCamera,
-    colliders::Player,
     fixtures::{fixtures, room_of},
     landmarks::KEEP_CHIMNEY,
-    lights::{
-        ADAPT_SECONDS, FixtureKind, Indoors, RoomFurniture, RoomSight, adapt_exposure, night,
-        rank_lights,
-    },
+    lights::{FixtureKind, RoomFurniture, RoomSight, adapt_exposure, night, rank_lights},
     look::{K4000, Looks},
     sky::{DayCycle, Weather},
 };
@@ -111,23 +111,39 @@ pub const POT_HEIGHT: f32 = 0.50;
 /// How far motes keep from a room's walls, floor and ceiling, metres.
 pub const MOTE_MARGIN: f32 = 0.2;
 /// Motes a cubic metre of room holds at a look's `motes` of 1.
-pub const MOTES_PER_CUBIC_METRE: f32 = 60.0;
-/// `soft`'s gain on the light the haze scatters by day.
-pub const LIGHT_DAY: f32 = 10.0;
+pub const MOTES_PER_CUBIC_METRE: f32 = 70.0;
+/// What the sun's light on a mote is multiplied by.
+pub const MOTE_SUN: f32 = 8.0;
+/// And a lamp's.
+pub const MOTE_LAMPS: f32 = 0.12;
+/// `soft`'s gain on the light the haze scatters by day. With the asymmetry
+/// of 0.25 a beam seen from the side shows, and a camera standing in it and
+/// looking at the window is not blinded; at 0.55 and a gain of 10 it was.
+pub const LIGHT_DAY: f32 = 5.5;
 /// And by night.
-pub const LIGHT_NIGHT: f32 = 0.3;
-/// Ray-march steps indoors: a beam's edge crosses few steps of a short ray,
-/// and with no jitter until a temporal filter, too few show as bands.
+pub const LIGHT_NIGHT: f32 = 0.12;
+/// Ray-march steps in a house: a beam's edge crosses few steps of a short
+/// ray, and the fewer they are the coarser the haze's dither grain.
 pub const STEPS_IN: u32 = 96;
-/// Half the edge of the box of haze round the camera, metres.
+/// Half the edge of the box of haze round the camera, metres, for a look
+/// with haze in the street; a house's haze is in the house's own box.
 pub const HAZE_REACH: f32 = 24.0;
+/// How far a house's box of haze stands out from its rooms, metres: the
+/// thickness of a wall, so a beam starts at the pane and not at the plaster.
+pub const HAZE_WALL: f32 = 0.3;
+/// How near the camera a house must be for its rooms to hold haze while the
+/// camera is outdoors, metres from its box.
+pub const HAZE_HOUSE_RANGE: f32 = 40.0;
 
 /// How a look draws the air.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AirLook {
-    /// Haze density per metre indoors, by day, by night and in a full storm.
+    /// Haze density per metre in a house's rooms, by day, by night and in a
+    /// full storm.
     pub haze_in: [f32; 3],
-    /// The same outdoors.
+    /// The same in a box round the camera where no house is near. Every look
+    /// has none: sunlit air scatters along the whole of every ray, so any
+    /// density that shows a shaft under a tree is a veil over the village.
     pub haze_out: [f32; 3],
     /// The share of the density that scatters.
     pub scattering: f32,
@@ -159,12 +175,12 @@ impl AirLook {
         motes: 0.0,
     };
 
-    /// Beams indoors, a trace of haze down the street, motes in the light.
+    /// Beams indoors and motes in the light.
     pub const SOFT: Self = Self {
         haze_in: [0.035, 0.02, 0.03],
-        haze_out: [0.004, 0.003, 0.012],
+        haze_out: [0.0; 3],
         scattering: 0.9,
-        asymmetry: 0.55,
+        asymmetry: 0.25,
         light: [LIGHT_DAY, LIGHT_NIGHT],
         tint: warm(0.5),
         steps: [STEPS_IN, 48],
@@ -174,9 +190,9 @@ impl AirLook {
     /// `soft` thicker: heavier beams and more dust.
     pub const HEAVY: Self = Self {
         haze_in: [0.06, 0.035, 0.05],
-        haze_out: [0.008, 0.006, 0.02],
+        haze_out: [0.0; 3],
         scattering: 0.9,
-        asymmetry: 0.65,
+        asymmetry: 0.3,
         light: [LIGHT_DAY * 1.25, LIGHT_NIGHT * 1.25],
         tint: warm(0.6),
         steps: [STEPS_IN, 48],
@@ -208,8 +224,8 @@ fn by_weather(density: [f32; 3], night: f32, storm: f32) -> f32 {
 }
 
 /// The camera's haze in `air` at a night factor of `night`, `storm` of the
-/// way into a storm, and `indoors` of the way from outdoors (0) to indoors
-/// (1). [`AshlarHaze::OFF`] where the look has none.
+/// way into a storm, and `indoors` of the way from the street's haze (0) to
+/// a house's (1). [`AshlarHaze::OFF`] where the look has none.
 #[must_use]
 pub fn haze_for(air: &AirLook, night: f32, storm: f32, indoors: f32) -> AshlarHaze {
     let density = mix(
@@ -380,9 +396,15 @@ const K1900: [f32; 3] = [1.0, 0.227, 0.0];
 /// At 1800 K.
 const K1800: [f32; 3] = [1.0, 0.209, 0.0];
 /// A flame's colour where it is born, hottest: a yellow orange.
-const FLAME_CORE: [f32; 3] = [1.0, 0.5, 0.12];
+const FLAME_CORE: [f32; 3] = [1.0, 0.5, 0.04];
 /// The flame's colour as it dies: a deep red.
 const EMBER_RED: [f32; 3] = [0.55, 0.035, 0.0];
+/// A flame's glow, cd/m² per unit of colour. Flames are alpha-blended, so
+/// a dozen of them deep is no brighter than one: added, with `soft`'s
+/// exposure open 1.6 stops in a room by night, the fire was white. `soft`
+/// and `heavy` still take most of the colour out of it, as their
+/// tonemappers do of anything bright.
+const HEARTH_GLOW: f32 = 320.0;
 /// Smoke's colour, a brownish grey.
 const SMOKE: [f32; 3] = [0.17, 0.155, 0.14];
 /// Puffs a chimney makes a second when dry; twice as many in a full storm.
@@ -399,25 +421,25 @@ pub fn preset(kind: EffectKind, extent: Vec3) -> AshlarEffect {
     };
     match kind {
         EffectKind::HearthFlame => AshlarEffect {
-            rate: 120.0,
-            lifetime: [0.25, 0.5],
+            rate: 110.0,
+            lifetime: [0.3, 0.6],
             prewarm: 1.0,
             // The flames crowd the middle of the bed.
             shape: SpawnShape::Box {
                 half: Vec3::new(extent.x * 0.35, 0.01, extent.z * 0.35),
             },
             direction: Vec3::Y,
-            spread: 0.25,
-            speed: [0.25, 0.4],
+            spread: 0.3,
+            speed: [0.3, 0.5],
             acceleration: Vec3::new(0.0, 1.2, 0.0),
-            turbulence: [0.6, 0.08],
-            size: [0.16, 0.05],
-            size_jitter: 0.3,
-            colour: [colour(FLAME_CORE, 1.0, 1.0), colour(EMBER_RED, 1.0, 1.0)],
-            emissive: 450.0,
-            fade: [0.2, 0.5],
+            turbulence: [0.8, 0.08],
+            size: [0.14, 0.04],
+            size_jitter: 0.4,
+            colour: [colour(FLAME_CORE, 1.0, 1.0), colour(EMBER_RED, 1.0, 0.8)],
+            emissive: HEARTH_GLOW,
+            fade: [0.1, 0.4],
             sprite: ParticleSprite::Flame,
-            blend: ParticleBlend::Add,
+            blend: ParticleBlend::Alpha,
             light: ParticleLight::UNLIT,
             soft: 0.04,
             bounds: 0.6,
@@ -460,11 +482,11 @@ pub fn preset(kind: EffectKind, extent: Vec3) -> AshlarEffect {
             turbulence: [0.3, 0.1],
             size: [0.08, 0.03],
             size_jitter: 0.3,
-            colour: [colour(FLAME_CORE, 1.0, 1.0), colour(EMBER_RED, 1.0, 1.0)],
-            emissive: 500.0,
-            fade: [0.15, 0.4],
+            colour: [colour(FLAME_CORE, 1.0, 1.0), colour(EMBER_RED, 1.0, 0.8)],
+            emissive: HEARTH_GLOW,
+            fade: [0.1, 0.4],
             sprite: ParticleSprite::Flame,
-            blend: ParticleBlend::Add,
+            blend: ParticleBlend::Alpha,
             light: ParticleLight::UNLIT,
             soft: 0.01,
             bounds: 0.4,
@@ -536,19 +558,22 @@ pub fn preset(kind: EffectKind, extent: Vec3) -> AshlarEffect {
                 speed: [0.0, 0.02],
                 drag: 0.5,
                 turbulence: [0.03, 0.5],
-                size: [0.004, 0.004],
-                size_jitter: 0.4,
+                size: [0.009, 0.009],
+                size_jitter: 0.5,
                 colour: [
-                    LinearRgba::new(0.4, 0.37, 0.33, 1.0),
-                    LinearRgba::new(0.4, 0.37, 0.33, 1.0),
+                    LinearRgba::new(0.5, 0.46, 0.4, 1.0),
+                    LinearRgba::new(0.5, 0.46, 0.4, 1.0),
                 ],
                 emissive: 0.0,
                 fade: [0.1, 0.1],
                 sprite: ParticleSprite::Soft,
                 blend: ParticleBlend::Add,
+                // A mote glints in the sun, far brighter than a wall would
+                // be, and is only a trace under a lamp: dust shows in the
+                // beam and is faint out of it.
                 light: ParticleLight {
-                    sun: 1.0,
-                    lamps: 1.0,
+                    sun: MOTE_SUN,
+                    lamps: MOTE_LAMPS,
                     ambient: LinearRgba::NONE,
                 },
                 soft: 0.0,
@@ -914,55 +939,112 @@ pub fn drive_effects(
     }
 }
 
-/// The camera's haze for the look, the hour, the storm and whether it is
-/// indoors, easing between the indoor and the outdoor density over
-/// [`ADAPT_SECONDS`]; at once while no player is controlled, as in a still.
+/// The box of a house's rooms in its own frame, centre and half-size: every
+/// room's box, and [`HAZE_WALL`] more each way. `None` for a house with no
+/// room.
+#[must_use]
+pub fn house_box(spaces: &AshlarSpaces) -> Option<(Vec3, Vec3)> {
+    let mut low = Vec3::splat(f32::INFINITY);
+    let mut high = Vec3::splat(f32::NEG_INFINITY);
+    for room in &spaces.rooms {
+        for corner in 0..8_u8 {
+            let pick = |bit: u8, axis: usize| {
+                if corner & bit == 0 {
+                    0.0
+                } else {
+                    room.size[axis]
+                }
+            };
+            let at = room
+                .pose
+                .transform_point(bevy::math::DVec3::new(pick(1, 0), pick(2, 1), pick(4, 2)))
+                .as_vec3();
+            low = low.min(at);
+            high = high.max(at);
+        }
+    }
+    (low.x <= high.x).then(|| {
+        (
+            (low + high) * 0.5,
+            (high - low) * 0.5 + Vec3::splat(HAZE_WALL),
+        )
+    })
+}
+
+/// How far `point`, in a box's own frame, is from the box of `half` about
+/// `centre`; 0 inside it.
+fn outside(point: Vec3, centre: Vec3, half: Vec3) -> f32 {
+    ((point - centre).abs() - half).max(Vec3::ZERO).length()
+}
+
+/// The camera's haze for the look, the hour and the storm, and the box it
+/// is in: the rooms of the house the camera stands in, or of the house
+/// nearest it within [`HAZE_HOUSE_RANGE`]. Where no house is that near the
+/// haze is the street's, round the camera, and every look's street has none.
 /// With the air off, or on the handheld tier (`SurfaceQuality::HANDHELD`),
 /// the camera has none.
-#[allow(clippy::too_many_arguments, reason = "a Bevy system's inputs")]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    reason = "a Bevy system's inputs"
+)]
 pub fn drive_haze(
     mut commands: Commands,
     (air, quality): (Res<AirOn>, Option<Res<SurfaceQuality>>),
-    time: Res<Time>,
     looks: Option<Res<Looks>>,
     day: Option<Res<DayCycle>>,
     weather: Option<Res<Weather>>,
-    indoors: Option<Res<Indoors>>,
-    players: Query<&Player>,
-    mut cameras: Query<(Entity, Option<&mut AshlarHaze>), With<SliceCamera>>,
-    mut inside: Local<Option<f32>>,
+    sight: Option<Res<RoomSight>>,
+    roots: Query<(Entity, &GlobalTransform, &AshlarSpaces)>,
+    mut cameras: Query<
+        (
+            Entity,
+            &GlobalTransform,
+            Option<&mut AshlarHaze>,
+            Option<&mut AshlarHazeBox>,
+        ),
+        With<SliceCamera>,
+    >,
 ) {
     let handheld = quality.is_some_and(|quality| *quality == SurfaceQuality::HANDHELD);
     if !air.0 || handheld {
-        for (camera, haze) in &mut cameras {
+        for (camera, _, haze, _) in &mut cameras {
             if haze.is_some() {
-                commands.entity(camera).remove::<AshlarHaze>();
+                commands
+                    .entity(camera)
+                    .remove::<(AshlarHaze, AshlarHazeBox)>();
             }
         }
         return;
     }
     let look = looks.map_or(AirLook::SOFT, |looks| looks.look().air);
     let (dark, storm) = hour_and_storm(day.as_deref(), weather.as_deref());
-    let target = if indoors.is_some_and(|indoors| indoors.0) {
-        1.0
-    } else {
-        0.0
-    };
-    let placed = players.iter().any(|player| !player.controlled);
-    let share = match *inside {
-        Some(share) if !placed => {
-            share + (target - share) * (1.0 - (-time.delta_secs() / ADAPT_SECONDS).exp())
-        }
-        _ => target,
-    };
-    let share = if (share - target).abs() < 1e-3 {
-        target
-    } else {
-        share
-    };
-    *inside = Some(share);
-    let wanted = haze_for(&look, dark, storm, share);
-    for (camera, haze) in &mut cameras {
+    let within = sight
+        .as_deref()
+        .and_then(|sight| sight.within.as_ref())
+        .map(|(root, ..)| *root);
+    for (camera, at, haze, placed) in &mut cameras {
+        let eye = at.translation();
+        // The house the camera is in, else the nearest in range.
+        let house = roots
+            .iter()
+            .filter_map(|(root, pose, spaces)| {
+                let (centre, half) = house_box(spaces)?;
+                let gap = outside(pose.affine().inverse().transform_point3(eye), centre, half);
+                let gap = if within == Some(root) { -1.0 } else { gap };
+                (gap <= HAZE_HOUSE_RANGE).then(|| {
+                    let frame = pose.compute_transform();
+                    let filled = Transform {
+                        translation: frame.transform_point(centre),
+                        rotation: frame.rotation,
+                        scale: half * 2.0,
+                    };
+                    (gap, root, filled)
+                })
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
+            .map(|(_, _, filled)| AshlarHazeBox(filled));
+        let wanted = haze_for(&look, dark, storm, if house.is_some() { 1.0 } else { 0.0 });
         match haze {
             Some(mut haze) => {
                 if *haze != wanted {
@@ -972,6 +1054,20 @@ pub fn drive_haze(
             None => {
                 commands.entity(camera).insert(wanted);
             }
+        }
+        match (house, placed) {
+            (Some(house), Some(mut placed)) => {
+                if *placed != house {
+                    *placed = house;
+                }
+            }
+            (Some(house), None) => {
+                commands.entity(camera).insert(house);
+            }
+            (None, Some(_)) => {
+                commands.entity(camera).remove::<AshlarHazeBox>();
+            }
+            (None, None) => {}
         }
     }
 }

@@ -377,13 +377,18 @@ Two runs that settle the same number of steps draw the same particles and the sa
 
 ```rust
 commands.entity(camera).insert(
-    AshlarHaze::new(0.035, 0.9, 0.55, 10.0) // density a metre, scattering share, asymmetry, light gain
+    AshlarHaze::new(0.035, 0.9, 0.25, 5.5) // density a metre, scattering share, asymmetry, light gain
         .with_steps(96)
         .with_reach(24.0),
 );
 ```
 
-`AshlarHazePlugin` keeps the camera's `VolumetricFog` and one `AshlarHazeVolume` entity with a `FogVolume` of twice the reach, moved to the camera in `PostUpdate` after transform propagation.
+`AshlarHazeBox(transform)` on the same camera puts the haze in a box of your choosing instead: a unit cube placed, turned and scaled by the transform, in the world.
+Use it indoors. Sunlit air scatters along the whole of a ray, so a box round a camera in a room lays the street's light over the view through every window,
+and outdoors it is a veil over everything. A box fitted to the house keeps the haze, and the march's steps, in its rooms.
+The slice fits it to the rooms of the house the camera is in or nearest, and has no haze in the street.
+
+`AshlarHazePlugin` keeps the camera's `VolumetricFog` and one `AshlarHazeVolume` entity with a `FogVolume` of twice the reach, moved to the camera, or to its `AshlarHazeBox`, in `PostUpdate` after transform propagation.
 `AshlarHaze::OFF`, a density of 0, or removing the component takes both away, so Bevy's pass and its per-frame bind group cost nothing.
 While any camera has haze on, every `AtmosphereKeyLight` carries `VolumetricLight`.
 The plugin marks the key lights it added, and takes the light away from those only, so a key light a game marked for its own fog keeps it.
@@ -392,16 +397,25 @@ The plugin marks the key lights it added, and takes the light away from those on
 The volume's `scattering` is `density × scattering` and its `absorption` the rest of the density.
 `ambient_intensity` and `jitter` are 0, and `light_intensity` is `light × exp(density × reach × √3)`,
 which undoes Bevy's multiplying the scattered light by the box's whole extinction (`volumetric_fog.wgsl:311`).
+`to_bevy_in(radius)` is the same for a box whose half-diagonal is `radius`, as an `AshlarHazeBox`'s is.
+
+The plugin then sets the jitter to `-DITHER`, which is not Bevy's jitter.
+It replaces one line of Bevy's fog shader when the shader has loaded (`haze::FOG_SHADER_PATCH`),
+so that a negative jitter offsets each pixel's ray by that share of one of its own steps, by a pattern of the pixel alone that is the same every frame.
+A beam's edge is otherwise counted in whole steps and shows as rings of bands; with the dither it is a fine grain that holds still.
+The edit is to the shader every `VolumetricFog` in the app uses, and a positive jitter there still does what Bevy's does.
+If Bevy's line is not the one the edit expects, the shader is left alone, an error is logged, and the haze is drawn with no jitter.
 
 Light scatters only from a light that casts shadows and carries `VolumetricLight`; Bevy ignores every other.
 So a lamp in a shut room never glows through its wall, and an unshadowed fire never glows in the haze at all.
-A game marks its own shadowed lamps with `bevy::light::VolumetricLight`; the slice marks a lamp while it has a shadow and it is night.
+A game marks its own shadowed lamps with `bevy::light::VolumetricLight`; the slice marks a pendant or a room lamp while it has a shadow and it is night.
+Do not mark a fire: close to a point light the haze is as bright as the light, and it draws over the flames as a white ball.
 
 The pass draws after the transparent phase and before bloom, the tonemapper and the film.
 Haze is laid over glazing and over particles, unattenuated by either, and a bright beam blooms.
 `DistanceFog` is applied in the surface shaders before it, and the two add, so keep the box small and let distance fog carry the far mist.
-The ray runs in `steps` equal steps whatever its length, and with no jitter a long ray in few steps bands;
-the slice marches 96 steps indoors and 48 outdoors.
+The ray runs in `steps` equal steps whatever its length, and the dither trades the bands of a long ray in few steps for grain;
+the slice marches 96 steps in a house's box.
 Bevy's pass ignores which camera a volume belongs to, so keep one hazed camera at a time; two each draw both boxes.
 It needs an `Hdr` camera and a sun with a shadow map, which is why the web demo's handheld tier has no haze.
 

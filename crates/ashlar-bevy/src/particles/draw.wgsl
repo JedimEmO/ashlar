@@ -174,6 +174,10 @@ fn vertex(
         fade *= share * share;
     }
 
+    // A particle at the lens would be a disc across the view: it fades out
+    // from 0.6 m to 0.2 m.
+    fade *= smoothstep(0.2, 0.6, centre_clip.w);
+
     let sprite = e.flags & 3u;
     let right_view = view.world_from_view[0].xyz;
     let up_view = view.world_from_view[1].xyz;

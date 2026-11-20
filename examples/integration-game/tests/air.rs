@@ -12,8 +12,8 @@ use std::collections::{HashMap, HashSet};
 use ashlar_bevy::{
     ashlar::{CookedInstance, Portal, Pose, Room, glam::DVec3},
     prelude::{
-        AshlarClock, AshlarClockPlugin, AshlarEmitter, AshlarHaze, AshlarParticleWind,
-        AshlarSpaces, AshlarSpawnBeyond, AshlarWind,
+        AshlarClock, AshlarClockPlugin, AshlarEmitter, AshlarHaze, AshlarHazeBox,
+        AshlarParticleWind, AshlarSpaces, AshlarSpawnBeyond, AshlarWind,
     },
 };
 use bevy::{
@@ -27,7 +27,7 @@ use integration_game::{
     },
     fixtures::{FIREPLACE_FIRE, HEARTH_TIP, fixtures},
     landmarks::KEEP_CHIMNEY,
-    lights::{self, FixtureKind, Indoors, RoomFurniture, RoomLight, RoomSight, flicker, night},
+    lights::{self, FixtureKind, RoomFurniture, RoomLight, RoomSight, flicker, night},
     look::{Look, Looks},
     sky::{self, DayCycle, PARTICLE_WIND, Weather, particle_wind_at},
 };
@@ -356,13 +356,20 @@ fn plain_has_no_haze_and_no_motes_and_every_look_has_the_same_fires() {
         for storm in [0.0, 1.0] {
             for indoors in [0.0, 1.0] {
                 assert!(haze_for(&plain.air, night, storm, indoors).is_off());
-                for look in &looks.all[1..] {
-                    assert!(
-                        !haze_for(&look.air, night, storm, indoors).is_off(),
-                        "{}",
-                        look.name
-                    );
-                }
+            }
+            // A house has haze in `soft` and `heavy`; the street has none in
+            // any look, or the sunlit air would veil the village.
+            for look in &looks.all[1..] {
+                assert!(
+                    !haze_for(&look.air, night, storm, 1.0).is_off(),
+                    "{}",
+                    look.name
+                );
+                assert!(
+                    haze_for(&look.air, night, storm, 0.0).is_off(),
+                    "{}",
+                    look.name
+                );
             }
         }
     }
@@ -391,66 +398,163 @@ fn plain_has_no_haze_and_no_motes_and_every_look_has_the_same_fires() {
     }
 }
 
-/// The camera's haze after a few frames with the camera in or out, in
-/// `look`, at `hour`, dry or in a storm.
-fn haze_on_camera(look: &str, hour: f32, storm: bool, inside: bool) -> Option<AshlarHaze> {
+/// The camera's haze and its box after a few frames, in `look`, at `hour`,
+/// dry or in a storm, with the camera `away` metres along `+X` from the
+/// middle of a house of [`two_rooms`] that stands at (10, 1, 20) turned a
+/// quarter turn, and `within` saying the camera is in it.
+fn haze_on_camera(
+    look: &str,
+    hour: f32,
+    storm: bool,
+    away: f32,
+    within: bool,
+) -> (Option<AshlarHaze>, Option<AshlarHazeBox>) {
     let mut app = airing(hour, storm);
     assert!(app.world_mut().resource_mut::<Looks>().select(look));
-    app.insert_resource(Indoors(inside));
+    let house = Transform::from_xyz(10.0, 1.0, 20.0)
+        .with_rotation(Quat::from_rotation_y(std::f32::consts::FRAC_PI_2));
+    let root = app
+        .world_mut()
+        .spawn((two_rooms(), house, GlobalTransform::from(house)))
+        .id();
+    if within {
+        app.insert_resource(RoomSight {
+            within: Some((root, "lit".into(), 0.0)),
+            ..RoomSight::default()
+        });
+    }
+    // The rooms span x 0 to 8.2, y 0 to 2.6, z 0 to 4 in the house's frame.
+    let eye = house.transform_point(Vec3::new(4.1 + away, 1.3, 2.0));
+    let at = Transform::from_translation(eye);
     let camera = app
         .world_mut()
-        .spawn((SliceCamera, Transform::default()))
+        .spawn((SliceCamera, at, GlobalTransform::from(at)))
         .id();
     run(&mut app, 3);
-    app.world().get::<AshlarHaze>(camera).copied()
+    (
+        app.world().get::<AshlarHaze>(camera).copied(),
+        app.world().get::<AshlarHazeBox>(camera).copied(),
+    )
 }
 
 #[test]
-fn the_haze_follows_indoors_night_and_storm() {
+#[expect(
+    clippy::too_many_lines,
+    reason = "one walk of the camera from house to house, by day, night and storm"
+)]
+fn the_haze_is_the_houses_and_follows_night_and_storm() {
+    let (centre, half) = air::house_box(&two_rooms()).expect("rooms");
+    assert!(
+        centre.distance(Vec3::new(4.1, 1.3, 2.0)) < 1e-4,
+        "{centre:?}"
+    );
+    let wall = Vec3::splat(air::HAZE_WALL);
+    assert!(
+        half.distance(Vec3::new(4.1, 1.3, 2.0) + wall) < 1e-4,
+        "{half:?}"
+    );
+    assert!(air::house_box(&AshlarSpaces::default()).is_none());
     for look in [Look::plain(), Look::soft(), Look::heavy()] {
         for hour in [12.0, 0.0] {
             for storm in [false, true] {
-                for inside in [false, true] {
-                    let on = haze_on_camera(look.name, hour, storm, inside)
-                        .unwrap_or_else(|| panic!("{} has a haze component", look.name));
+                // In the house, 10 m outside it, and too far for it.
+                for (away, within) in [
+                    (0.0, true),
+                    (14.1 + air::HAZE_WALL, false),
+                    (4.1 + air::HAZE_WALL + air::HAZE_HOUSE_RANGE + 1.0, false),
+                ] {
+                    let (on, placed) = haze_on_camera(look.name, hour, storm, away, within);
+                    let on = on.unwrap_or_else(|| panic!("{} has a haze component", look.name));
+                    let near = away < 20.0;
                     let wanted = haze_for(
                         &look.air,
                         night(hour),
                         if storm { 1.0 } else { 0.0 },
-                        if inside { 1.0 } else { 0.0 },
+                        if near { 1.0 } else { 0.0 },
                     );
-                    assert_eq!(
-                        on, wanted,
-                        "{} at {hour}, storm {storm}, in {inside}",
-                        look.name
+                    let case = format!("{} at {hour}, storm {storm}, {away} m", look.name);
+                    assert_eq!(on, wanted, "{case}");
+                    assert_eq!(on.is_off(), look.name == "plain" || !near, "{case}");
+                    let Some(AshlarHazeBox(placed)) = placed else {
+                        assert!(!near, "{case}: a house in range gives its box");
+                        continue;
+                    };
+                    assert!(near, "{case}: no box past the range");
+                    // The house's box, turned with the house: its long side
+                    // lies along world `-Z` after the quarter turn.
+                    assert!(
+                        placed.translation.distance(Vec3::new(12.0, 2.3, 15.9)) < 1e-3,
+                        "{case}: {placed:?}"
+                    );
+                    assert!(placed.scale.distance(half * 2.0) < 1e-4, "{case}");
+                    assert!(
+                        placed
+                            .rotation
+                            .angle_between(Quat::from_rotation_y(std::f32::consts::FRAC_PI_2))
+                            < 1e-2,
+                        "{case}"
                     );
                 }
             }
         }
     }
     let soft = Look::soft().air;
-    let at = |night: f32, storm: f32, inside: f32| haze_for(&soft, night, storm, inside);
-    // Indoors the haze is thicker than down the street, and marched finer.
-    assert!(at(0.0, 0.0, 1.0).density > 4.0 * at(0.0, 0.0, 0.0).density);
-    assert!(at(0.0, 0.0, 1.0).steps > at(0.0, 0.0, 0.0).steps);
-    // A storm thickens the street's haze; the night dims what it scatters,
-    // which by night is the lamps' and not the sun's.
-    assert!(at(0.0, 1.0, 0.0).density > 2.0 * at(0.0, 0.0, 0.0).density);
-    assert!(at(1.0, 0.0, 1.0).light < at(0.0, 0.0, 1.0).light);
+    let at = |night: f32, storm: f32| haze_for(&soft, night, storm, 1.0);
+    // The night dims what the haze scatters, which by night is the lamps'
+    // and not the sun's.
+    assert!(at(1.0, 0.0).light < at(0.0, 0.0).light);
     // `heavy` is thicker than `soft`.
     let heavy = Look::heavy().air;
-    assert!(haze_for(&heavy, 0.0, 0.0, 1.0).density > at(0.0, 0.0, 1.0).density);
-    // The air off takes the haze off the camera.
+    assert!(haze_for(&heavy, 0.0, 0.0, 1.0).density > at(0.0, 0.0).density);
+    // A camera in one house with another nearer its eye keeps its own.
     let mut app = airing(12.0, false);
+    let far = Transform::from_xyz(100.0, 0.0, 0.0);
+    let mine = app
+        .world_mut()
+        .spawn((two_rooms(), far, GlobalTransform::from(far)))
+        .id();
+    app.world_mut().spawn((
+        two_rooms(),
+        Transform::default(),
+        GlobalTransform::default(),
+    ));
+    app.insert_resource(RoomSight {
+        within: Some((mine, "lit".into(), 0.0)),
+        ..RoomSight::default()
+    });
     let camera = app
         .world_mut()
-        .spawn((SliceCamera, Transform::default()))
+        .spawn((
+            SliceCamera,
+            Transform::default(),
+            GlobalTransform::default(),
+        ))
+        .id();
+    run(&mut app, 3);
+    let placed = app.world().get::<AshlarHazeBox>(camera).expect("a box").0;
+    assert!(placed.translation.x > 100.0, "{placed:?}");
+    // The air off takes the haze off the camera.
+    let mut app = airing(12.0, false);
+    app.world_mut().spawn((
+        two_rooms(),
+        Transform::default(),
+        GlobalTransform::default(),
+    ));
+    let camera = app
+        .world_mut()
+        .spawn((
+            SliceCamera,
+            Transform::default(),
+            GlobalTransform::default(),
+        ))
         .id();
     run(&mut app, 2);
     assert!(app.world().get::<AshlarHaze>(camera).is_some());
+    assert!(app.world().get::<AshlarHazeBox>(camera).is_some());
     app.insert_resource(air::AirOn(false));
     run(&mut app, 2);
     assert!(app.world().get::<AshlarHaze>(camera).is_none());
+    assert!(app.world().get::<AshlarHazeBox>(camera).is_none());
     // So does the handheld tier, with the air on.
     app.insert_resource(air::AirOn(true));
     run(&mut app, 2);
@@ -574,9 +678,13 @@ fn only_shadowed_lights_scatter_in_haze() {
         lights.iter().any(|(_, shadows, _)| !*shadows),
         "and the rest do not"
     );
+    // A shadowed pendant or lamp scatters; a fire never does, shadowed or
+    // not: its haze would stand as a white ball in its own flames.
     for (kind, shadows, volumetric) in &lights {
-        assert_eq!(shadows, volumetric, "{kind:?} by night");
+        let lamp = matches!(kind, FixtureKind::Pendant | FixtureKind::Lamp);
+        assert_eq!(*shadows && lamp, *volumetric, "{kind:?} by night");
     }
+    assert!(lights.iter().any(|(_, _, volumetric)| *volumetric));
     // By day the sun's beams are the haze's, and no lamp scatters.
     let (mut app, _) = lit_room(12.0);
     run(&mut app, 4);

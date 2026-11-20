@@ -9,8 +9,8 @@
 //!
 //! - `plain`: the slice's old camera and lamp colours, with the faults fixed.
 //! - `soft`, the default: warm lamps in pools, rooms that fall off into
-//!   brown corners, a halo round what is bright, haze down the street and a
-//!   trace of grain.
+//!   brown corners, a halo round what is bright, mist down the street, haze
+//!   in the houses and a trace of grain.
 //! - `heavy`: `soft` pushed further, darker and hazier, on `AgX`.
 //!
 //! Every look draws the same world. What a surface looks like is content and

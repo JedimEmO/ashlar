@@ -910,8 +910,13 @@ pub fn rank_lights(
         // Haze scatters a light only while it casts a shadow, which keeps an
         // unshadowed lamp from glowing through a wall; Bevy needs both. And
         // only by night: by day the sun's beams are the haze's, and a lamp's
-        // cone filling the room would bury them.
-        let scatters = shadowed[index] && dark >= 0.5;
+        // cone filling the room would bury them. A fire never does: the haze
+        // a hand from a point light is as bright as the light, and a
+        // hearth's stands in its own flames, which it drew over as a white
+        // ball with the pot's legs dark in it.
+        let scatters = shadowed[index]
+            && dark >= 0.5
+            && matches!(light.fixture.kind, FixtureKind::Pendant | FixtureKind::Lamp);
         if scatters && !volumetric {
             commands.entity(entity).insert(VolumetricLight);
         } else if !scatters && volumetric {

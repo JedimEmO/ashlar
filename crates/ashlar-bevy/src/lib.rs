@@ -221,7 +221,7 @@ pub mod prelude {
     };
     pub use crate::film::{AshlarFilm, AshlarFilmPlugin};
     pub use crate::fracture::{AshlarBreak, AshlarBreakables, AshlarBroken, AshlarShard};
-    pub use crate::haze::{AshlarHaze, AshlarHazePlugin, AshlarHazeVolume};
+    pub use crate::haze::{AshlarHaze, AshlarHazeBox, AshlarHazePlugin, AshlarHazeVolume};
     pub use crate::impostor::{
         ImpostorMaterial, ImpostorPlugin, impostor_material, impostor_quad, load_impostor_images,
     };
