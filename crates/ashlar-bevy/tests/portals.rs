@@ -231,6 +231,66 @@ fn a_camera_in_a_long_room_sees_the_next_room_through_a_door_near_its_far_end() 
     assert_eq!(rooms_shown(&app, &fixture), set(&["hall", "gallery"]));
 }
 
+/// What the lights' visibility check would read of each piece: taken by a
+/// system in Bevy's own set for that check.
+#[derive(Resource, Default)]
+struct SeenByLights(Vec<(Entity, bool)>);
+
+fn read_as_a_light_would(
+    mut seen: ResMut<SeenByLights>,
+    pieces: Query<(Entity, &InheritedVisibility), With<AshlarPiece>>,
+) {
+    seen.0 = pieces.iter().map(|(e, v)| (e, v.get())).collect();
+}
+
+/// The sun came through the ceiling: a room no camera sees was left out of
+/// the shadow maps, so a storey above or the next room stopped shading the
+/// one the camera stood in. A hidden room is hidden from the cameras only.
+#[test]
+fn a_hidden_room_is_hidden_from_cameras_and_still_seen_by_lights() {
+    use bevy::camera::visibility::VisibilitySystems;
+    use bevy::light::SimulationLightSystems;
+
+    let mut app = app();
+    app.init_resource::<SeenByLights>().add_systems(
+        PostUpdate,
+        read_as_a_light_would
+            .in_set(SimulationLightSystems::CheckLightVisibility)
+            .after(VisibilitySystems::CheckVisibility),
+    );
+    let fixture = fixture(&mut app, spaces(true));
+    // Facing the hall's blank side wall: the gallery and the store are hidden.
+    look(
+        &mut app,
+        fixture.camera,
+        Vec3::new(2.0, 1.6, 9.0),
+        Vec3::new(-10.0, 1.6, 9.0),
+    );
+    frames(&mut app, 3);
+    assert_eq!(rooms_shown(&app, &fixture), set(&["hall"]));
+    let seen = &app.world().resource::<SeenByLights>().0;
+    assert_eq!(seen.len(), fixture.pieces.len());
+    assert!(
+        seen.iter().all(|(_, visible)| *visible),
+        "a light must see every piece, hidden rooms' too: {seen:?}"
+    );
+
+    // A piece the game hid itself stays hidden from the lights as well.
+    let store = fixture
+        .pieces
+        .iter()
+        .find(|(zone, _)| *zone == ZoneId::Room("store".into()))
+        .unwrap()
+        .1;
+    app.world_mut().entity_mut(store).insert(Visibility::Hidden);
+    frames(&mut app, 2);
+    let seen = &app.world().resource::<SeenByLights>().0;
+    for (entity, visible) in seen {
+        assert_eq!(*visible, *entity != store, "{entity:?}");
+    }
+    assert!(!shown(&app, store));
+}
+
 #[test]
 fn a_camera_in_a_room_sees_only_the_rooms_its_view_reaches_through_doors() {
     let mut app = app();

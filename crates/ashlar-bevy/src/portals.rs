@@ -36,6 +36,17 @@
 //! its own `Visibility` and its root's gave it, and a piece it stops hiding is
 //! given back exactly what propagation would have computed.
 //!
+//! A hidden room still casts shadows. A piece no camera can see may stand
+//! between a light and a room one can: the floor of the storey above, with
+//! the sun coming in at its window, or the wall of the next room. Left out of
+//! the shadow maps, it let that sun fall through the ceiling onto the walls
+//! below and into the haze as a shaft with no window behind it. So the pieces
+//! are hidden for the cameras' visibility check only. Bevy's lights check
+//! what they see after the cameras do, and between the two the culler gives
+//! each hidden piece its propagated value back, then hides it again once the
+//! lights have looked. At the end of the frame a hidden piece reads hidden,
+//! as before; its `ViewVisibility` is set where a light's shadow needs it.
+//!
 //! A view that opens a building up (a storey cut, a hidden exterior) shows
 //! rooms through walls and floors the culler takes to be solid, and the
 //! culler would hide them. Put [`NoPortalCulling`] on the camera, or on the
@@ -74,6 +85,7 @@ use bevy::{
         visibility::{InheritedVisibility, VisibilitySystems},
     },
     ecs::entity_disabling::Disabled,
+    light::SimulationLightSystems,
     math::{DVec3, Mat4, Vec2, Vec3, Vec4},
     prelude::*,
 };
@@ -781,6 +793,11 @@ impl RoomCulling {
         }
         // Every frame: propagation gives a hidden piece its value back
         // whenever the piece's or its root's `Visibility` changes.
+        self.hide(pieces);
+    }
+
+    /// Hide every piece of a room that is out of view.
+    fn hide(&self, pieces: &mut Pieces) {
         for (slot, &hidden) in self.hidden.iter().enumerate() {
             if hidden {
                 for &(piece, _) in &self.pieces[slot] {
@@ -788,6 +805,16 @@ impl RoomCulling {
                         inherited.set_if_neq(InheritedVisibility::HIDDEN);
                     }
                 }
+            }
+        }
+    }
+
+    /// Give every hidden piece what propagation gave it, and keep it filed
+    /// as hidden: the lights' check then takes it as a shadow caster.
+    fn lend(&self, root: InheritedVisibility, pieces: &mut Pieces, nodes: &Nodes) {
+        for (slot, &hidden) in self.hidden.iter().enumerate() {
+            if hidden {
+                restore(&self.pieces[slot], (root, nodes), pieces);
             }
         }
     }
@@ -934,6 +961,28 @@ fn cull_building_portals(
     }
 }
 
+type Culled<'w, 's> = Query<
+    'w,
+    's,
+    (&'static InheritedVisibility, &'static RoomCulling),
+    (With<AshlarBuilding>, Without<AshlarPiece>),
+>;
+
+/// After the cameras' visibility check and before the lights': the pieces of
+/// hidden rooms read as propagation left them, so they cast shadows.
+fn lend_hidden_rooms_to_lights(buildings: Culled, nodes: Nodes, mut pieces: Pieces) {
+    for (root, state) in &buildings {
+        state.lend(*root, &mut pieces, &nodes);
+    }
+}
+
+/// After the lights' check: hidden rooms read hidden again.
+fn hide_rooms_after_lights(buildings: Culled, mut pieces: Pieces) {
+    for (_, state) in &buildings {
+        state.hide(&mut pieces);
+    }
+}
+
 #[derive(Resource)]
 struct PortalCullingInstalled;
 
@@ -949,10 +998,16 @@ impl Plugin for PortalCullingPlugin {
         if !app.world().contains_resource::<PortalCullingInstalled>() {
             app.insert_resource(PortalCullingInstalled).add_systems(
                 PostUpdate,
-                cull_building_portals
-                    .after(bevy::transform::TransformSystems::Propagate)
-                    .after(VisibilitySystems::VisibilityPropagate)
-                    .before(VisibilitySystems::CheckVisibility),
+                (
+                    cull_building_portals
+                        .after(bevy::transform::TransformSystems::Propagate)
+                        .after(VisibilitySystems::VisibilityPropagate)
+                        .before(VisibilitySystems::CheckVisibility),
+                    lend_hidden_rooms_to_lights
+                        .after(VisibilitySystems::CheckVisibility)
+                        .before(SimulationLightSystems::CheckLightVisibility),
+                    hide_rooms_after_lights.after(SimulationLightSystems::CheckLightVisibility),
+                ),
             );
         }
     }

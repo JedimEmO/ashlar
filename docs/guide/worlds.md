@@ -178,7 +178,12 @@ and hides the pieces of rooms that no camera can see through a chain of portals.
 
 It hides through `InheritedVisibility`, between Bevy's visibility propagation and its per-view checks,
 and it never writes `Visibility`.
-So a piece the game hides stays hidden, and a game that wants to know what the culler hid reads `InheritedVisibility` or `ViewVisibility`.
+So a piece the game hides stays hidden, and a game that wants to know what the culler hid reads `InheritedVisibility`.
+
+A hidden room still casts shadows.
+The storey above and the room next door stand between the sun and the room the camera is in, and without them the sun falls through the ceiling.
+So the culler hides a room for the cameras' check only: it gives the pieces their propagated visibility back before Bevy's lights check what they see, and hides them again after.
+At the end of a frame a hidden piece reads hidden in `InheritedVisibility`, and its `ViewVisibility` is set where a shadow map needs it, so `ViewVisibility` no longer says what a camera drew.
 
 The culler takes walls and floors to be solid.
 A view that opens a building up, such as a storey cut or a hidden exterior, shows rooms the culler would hide,
