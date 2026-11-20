@@ -20,6 +20,10 @@ builder order does not matter; a node may read one added further down.
 | A scan reproduced | `brick` (`reference_brick.rs`), `cobblestone` (`reference_cobblestone.rs`) | One lattice for identity and geometry, wear from the relief. Their docs are in `docs/material-references/`. |
 | Geometry grown from the surface | `grass` (`reference_grass.rs`), `moss_carpet` (`reference_carpet.rs`) | Strand layers and the `StrandRelief` that keeps texture and blades one drawing. |
 | Something that reads the world | `examples/showcase/src/materials.rs` | The four compiled `showcase:*` graphs instance a library wall and add one runtime input. |
+| A woven cloth | `linen_weave`, `wool_twill`, `ticking`, `ripstop` (`textiles.rs`) | Threads on a lattice whose count divides the repeat, so a weave tiles; a slub or a stripe is a thread id, not a second noise. |
+| A hide or a coated finish | `leather` (`textiles.rs`), `moulded_polymer`, `anodised_metal` (`polymers.rs`) | Pebbled cells with wear on their crowns; stipple, scuff and grime; brushing along U with the lobe in the definition's `anisotropy`. |
+| An atlas of variants a family picks by UV offset | `book_cloth` (`paper.rs`), `status_strip` (`polymers.rs`) | Cells of a whole-repeat grid, each its own ground and layout; the definition takes no anti-tiling, which would mix cells. |
+| Something cut across the grain or the leaves | `joinery_oak` with `end_grain` (`timber.rs`), `paper_block` (`paper.rs`) | One graph, a parameter for the end face: rings round a pith, or leaf lines yellowing to the repeat's edge. |
 
 ## Idioms worth copying
 

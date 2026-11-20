@@ -12,6 +12,40 @@ been released yet, so this section is the whole story so far.
 
 ### Changed
 
+- **Things: books, chests, beds and cups you can stand a metre from** (2026-11-20, ADR 0017). Breaking changes first, each with what replaces it.
+  - `COOKED_VERSION` is 5. A version 4 `.ashlar` is refused with `BakedError::Version(4)`, in `ashlar` and as `AshlarFailed` in `ashlar-bevy`; cook it again. `ashlar-content`'s cache `FORMAT` is 13, so the step re-cooks rather than replay a version 4 file.
+  - `BuildingRecipe` has a field `things: Vec<ThingRef>` and `Socket` a field `surface: Option<SocketSurface>`, both skipped when empty, so a recipe that sets neither writes as before; a struct literal must give them.
+  - `IntrinsicUvField` has a variant `Grid`, and `Shape` a variant `Grid`; a `match` over either outside `ashlar` needs the arm.
+  - `ThingId::check` allows `[a-z0-9_.:#/-]`.
+  - In the showcase: the household's bed and chest are `village:bed` and `village:chest` at the catalogue's sizes and element ids, and the bookcase is a carcass with four `shelf-N` surfaces.
+    The table runner, jug, bowls and loaf, the desk's books, the chest's and the bed's blankets and the dresser's cups are no longer elements of the catalogue's parts; the rules place them.
+    Wooden furniture wears a slot `furniture`, the village palette binds every slot a thing wears, and a building that places the household must bind them too.
+    `village-houses` is dressed, and `Scene::ALL` has `things-village` and `things-scifi`.
+  - In the template: the four houses are dressed, so their cooked files, `budgets.ron` and the house and chunk ceilings grew (near pieces 688 to 884 a chunk, level-0 triangles to 144,500 and bytes to 2,850,000 a house, the stone house measuring 127,354 and 2.52 MB); `ROOM_TRIANGLES` is 40,000.
+    The tour is 53 stills. Every household chest has a candle on its lid, so it gets a fixed lid and books on it; `houses::FOOT_CHESTS` places a hinged chest at the foot of the stone house's first bed.
+  - Added:
+    - `ashlar`: `Shape::Grid`, `GridBack`, `Geometry::grid`, `with_grid_uvs` and `rounded_box`; `grid` (`tessellate`, `subsampled`, `rest_uvs`, `front_normals`, `crossing_triangles`, `GridUvField`, `MAX_GRID_POINTS`, `MIN_GRID_THICKNESS`, `MAX_GRID_THICKNESS`, `MIN_GRID_EDGE`);
+      `thing` (`ThingMeta`, `ThingLook`, `ThingRef`, `SocketSurface`, `CookedSocket`, `ThingFile`), `Socket::surface`, `BuildingBuilder::thing`, `Building::things`, `Part::slots`,
+      `CookedBuilding::{things, sockets, thing}`, `BakedBuilding::with_thing`, `with_level_shadows`, `thing` and `level_casts`.
+    - `ashlar-cloth`, a new crate: `drape` and `ClothSpec`, `Fold`, `Pin`, `Edge`, `Collider`, `Rumple`, `Draped`, `DrapeReport`; `cushion` and `CushionSpec`, `Dent`. Built at `opt-level = 3` in the dev profile.
+    - `ashlar-things`, a new crate: `Family`, `Kit`, `Thing`, `ThingRequest`, `ParamSpec`, `ParamRange`, `StateSpec`, `Value`, `REST`, `UPRIGHT`, `FLAT`; `ThingClass` and `ClassLevel`; `ThingId`, `SplitMix64`, `fnv1a`;
+      `Arrangement`, `SettingItem`, `Arranged` (with `look`), `Around`, `arrange`, `arrange_around` and the footprint helpers; `DressRule`, `Dressing`, `Placement` (with `look`, the unfolded draw that seeds an instanced look), `Source`, `SurfaceRequest`, `dress`, `on_surface`, `by_hand`, `Overrides`, `check`; `Disposition`, `Dressed`, `apply`.
+    - `ashlar-content`: `Content::write_things` and `ThingWritten`.
+    - `ashlar-material`: `library:linen-weave`, `wool-twill`, `ticking`, `leather`, `ripstop`, `paper-block`, `book-cloth`, `joinery-oak`, `moulded-polymer`, `anodised-metal` and `status-strip`, with definitions;
+      `stdlib::BOOK_CLOTH_GROUNDS`, `BOOK_CLOTH_CELLS`, `STATUS_CELLS` and `STATUS_TILE`. The library ships 92 graphs.
+    - `ashlar-bevy`: `AshlarThing`, `AshlarThings`, `AshlarThingSockets`, `AshlarThingSpawned`, `AshlarSystems::Spawn`, `AshlarThingReach`, `AshlarPlugin::thing_reach`, `things::overrides` and `things::scaled`, in the prelude.
+      The loader loads a building's thing files as dependencies, the spawner adds one child root per `ThingRef`, the portal culler files a thing under its room, and `tag_bases` measures it from its room's floor.
+      `cargo run -p ashlar-bevy --example things` cooks and loads three loose books.
+    - The showcase: `things` (`Style`, `kit`, `families`, `rules`, `BINDINGS` and eighteen families: `village:book`, `chest`, `bed`, `plate`, `bowl`, `cup`, `tankard`, `jug`, `knife`, `spoon`, `fork`; `scifi:slate`, `cartridge`, `cargo-case`, `bunk`, `tray`, `mug`, `spork`),
+      `parametric::{dressed_house, village_dressing}`, `household::chest`, `furnishings::bookshelf_carcass`, and nineteen `showcase:` definitions over the new graphs (`library::THINGS_MATERIALS`), among them `furniture-oak`, `bedsheet`, `blanket-madder`, `book-cloth` and `cargo-polymer`.
+    - `ashlar-preview --things DIR` and `just things-gallery`: every family at four turns, a raking still, twelve seeds, its states and its levels, with `index.html` and `manifest.tsv`.
+    - The template: `houses::{slice_disposition, fix_candle_chests, shelved_in_rows, foot_chests, THINGS_DIR}`, `cook` writing the thing files, `play::taking` (`TAKE`, `Taken`, `forget_taken`, `shut_lid`), `Act::Take`, the journal's text, and the stills `stone-bed`, `brick-desk` and `baker-table`.
+      `thing_reach` is 0.6 under `--handheld`.
+    - `tools/web-probe`: `things` and `thing_bytes` per chunk in `slice-stats` and `budgets.ron`, and the scenes `things-village` and `things-scifi` in `scene-stats` and the budgets. `just configs` checks and documents `ashlar-cloth` and `ashlar-things`.
+    - The tests: `crates/ashlar/tests/{grid,things}.rs`, `crates/ashlar-cloth/tests/{drape,cushion}.rs`, `crates/ashlar-manifold/tests/grid.rs`, `crates/ashlar-things/tests/{arrange,dress,apply}.rs`, `crates/ashlar-content/tests/things.rs`,
+      `crates/ashlar-material/tests/things.rs`, `crates/ashlar-bevy/tests/{things,instancing}.rs`, `examples/showcase/tests/things.rs` and `examples/integration-content/tests/things.rs`, and three more cases in `examples/integration-game/tests/play.rs`.
+  - Not done: the cottage's, the keep's and the hab pod's furniture are as they were, blankets hang without folds, household chests do not open, the stone house is 15 % over the design's 2.2 MB, and the earthenware's finer glaze and the oak on the table were not looked at in a render. The roadmap's known gaps list the rest.
+  - [ADR 0017](docs/adr/0017-things.md), sections on things in the props, integration, adapter, recipes, materials, testing, preview and architecture guides, and both skills.
 - **Air: haze, fire, smoke and dust** (2026-11-19, ADR 0016). Changes in behaviour first.
   - `AshlarPlugin` adds `AshlarClockPlugin`, `AshlarHazePlugin` and `AshlarParticlesPlugin`. A game with no `AshlarHaze` and no `AshlarEmitter` draws as before.
   - `AshlarFilm`'s grain hashes `AshlarClock::steps() % 1024` where the render world has the clock, and `FrameCount` where it has none, so a given frame shows a different grain pattern and a held still repeats it.

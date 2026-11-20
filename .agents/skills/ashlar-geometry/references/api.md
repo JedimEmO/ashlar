@@ -161,6 +161,14 @@ records a frame relative to the part origin. By convention the frame's +Z
 points outward from the part. Sockets are metadata until an instance attaches
 to one; the same type names a `GroundingSpec` entrance.
 
+`Socket` also has `surface: Option<SocketSurface>`, skipped in RON when `None`.
+`Socket::surface(id, pose, surface)` makes one things stand on.
+`SocketSurface::new([across, deep])`, `.clear(headroom)`, `.holding(kinds)`:
+a rectangle in the socket's XZ plane centred on its origin, +Y up, +Z front,
+an optional headroom, and the kinds it takes (empty takes anything). Validated
+at `parts[{p}].sockets[{s}].surface.size` and `.clear`. The cooked file lists
+every surfaced socket of every placed instance in `CookedBuilding::sockets`.
+
 An attachment is stored in the public field `instance.attach` as
 `Option<Attachment { socket, target, target_socket, facing }>`, where `facing`
 is `Opposed` (the attached part turns half a turn about the socket Y axis) or
@@ -249,6 +257,31 @@ is the editable, Serde-facing form; `SCHEMA_VERSION` is 1.
 
 `ashlar::sdf` also has `mesh_bounds(field, edge)`, `sample_count(bounds, edge)` and the limits
 `MIN_SDF_EDGE`, `MAX_SDF_EDGE`, `MAX_SDF_NODES` (256), `MAX_SDF_DEPTH` (32), `MAX_SDF_SAMPLES` and `MIN_SDF_RADIUS`.
+
+## Grid solids, cloth and cushions
+
+| Call | What it makes |
+| --- | --- |
+| `Geometry::grid(points: Vec<[f64; 3]>, columns: u32, back: GridBack)` | `Shape::Grid`: a closed solid from a row-major grid. |
+| `GridBack::Thickness(f64)`, `GridBack::Surface(Vec<[f64; 3]>)` | A sheet thickened behind its front, or a shell closed by a second grid on the same border. |
+| `.with_grid_uvs(uvs: Vec<[f64; 2]>)` | Rest-space UVs, one a point; on any other shape validation refuses it at `{path}.uvs`. |
+| `Geometry::rounded_box(size: [f64; 3], radius, segments)` | A box from the origin to `size`, every edge rounded; the caps' fillet is 0.9 of `radius`. |
+| `ashlar::grid::{tessellate, subsampled, rest_uvs, front_normals, crossing_triangles, GridUvField}` | The tessellation the backend and the UV field share, the ladder's subsampling, and the crossing test. |
+| `ashlar::grid::{MAX_GRID_POINTS, MIN_GRID_THICKNESS, MAX_GRID_THICKNESS, MIN_GRID_EDGE}` | 40,000 points; 0.5 mm; 0.1 m; 0.1 mm. Not re-exported at the root. |
+| `ashlar_cloth::drape(&ClothSpec) -> Result<Draped, ValidationError>` | A sheet of `size` at `spacing` (0.01 to 0.2 m, at most 20,000 particles) from `start`, with `folds`, `pins`, `colliders`, `thickness`, `stretch`, `bend`, `friction`, `rumple`, `gravity`, `steps` (of 1/120 s) and `iterations`. |
+| `Draped { columns, rows, points, uvs, thickness, report }`, `.geometry()` | The front surface as solved, and the thickened grid. `report` is `DrapeReport { penetration, stretch, closest, residual }`. |
+| `Pin::Edge { edge, along, to }`, `Pin::Point { at, to }`, `Edge::{Left, Right, Near, Far}` | A run of an edge laid along a segment (shorter gathers it), or one point. |
+| `Collider::{RoundBox, Capsule, Plane, Field}`, `Fold { through, direction, gap }`, `Rumple { amplitude, wavelength }` | What it falls on, a fold made before it falls, seeded bumps. |
+| `ashlar_cloth::cushion(&CushionSpec) -> Result<(Geometry, Vec<[f64; 3]>), ValidationError>` | A shell of `size`, `corner`, `height`, `edge`, `fullness`, `pinch`, `dents`, `tufts`, `tuft_depth`, `slump`, `resolution`, `wrinkle` and `seed`, and its seam path. The default is a 60 x 40 x 14 cm pillow. |
+
+## Things
+
+`ashlar::{ThingMeta, ThingLook, ThingRef, SocketSurface, CookedSocket, ThingFile}` are the data;
+`BuildingBuilder::thing(ThingRef)` lists a loose thing by reference and `Building::things()` reads them back.
+`ashlar_things` is the machinery: `Family` (`id`, `kind`, `class`, `params`, `states`, `variants`, `footprint`, `make`), `Thing { part, meta }`,
+`Kit::new().with(family).role("book", "village:book")`, `ThingClass::{furniture, small, tiny}`, `ThingRequest` (`seeded`, `with_param`, `with_state`, `key`, `stream`, `resolve`),
+`Arrangement::{Row, Stack, Settings, Single, Scatter}`, `dress`, `on_surface`, `by_hand`, `Overrides`, `check(placements, kit, building, rooms)` and
+`apply(building, placements, kit, rooms, dir, dispose) -> Dressed`, with `Disposition::{Merged, Instanced, Unique}`.
 
 ## Collision
 

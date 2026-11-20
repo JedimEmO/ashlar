@@ -13,8 +13,11 @@ Every stage keeps four rules.
 
 **The content step and the game stay apart.**
 
-- `ashlar`, `ashlar-surface`, `ashlar-organic`, `ashlar-terrain` and `ashlar-world`
+- `ashlar`, `ashlar-surface`, `ashlar-organic`, `ashlar-terrain`, `ashlar-world`,
+  `ashlar-cloth` and `ashlar-things`
   link no Bevy, do no file IO, and link no solid kernel.
+  `ashlar-bevy` depends on neither of the last two: a game reads its loose things through `ashlar`'s `ThingRef`, `ThingMeta` and `CookedSocket`,
+  and links no family, rule or cloth solver.
   They are not free of C++, though:
   `ashlar` depends on `meshopt`, whose build script compiles its C++ sources,
   so every crate above `ashlar`, a shipped game included, needs a C++ compiler,
@@ -71,9 +74,10 @@ Raising the floor is a decision with an ADR, never a test fix.
 **Determinism and validation.**
 
 - Recipes validate with path-addressed errors before any backend runs.
-- The generators (`ashlar-organic`, `ashlar-terrain`, `ashlar-world`, `ashlar-material`)
+- The generators (`ashlar-organic`, `ashlar-terrain`, `ashlar-world`, `ashlar-material`, `ashlar-cloth`, `ashlar-things`)
   give the same output for the same seed and spec on one machine.
-  Each of the first three has a test that generates twice and compares the cooked bytes.
+  Each of them but `ashlar-material` has a test that generates twice and compares the bytes.
+  The cloth solver's loop is `+ - * / sqrt` in `f64` in one fixed order with no threads, and a test reads its source to keep it so.
   Across machines it is not promised:
   `powf`, `sin_cos`, `atan` and `acos` come from the platform's maths library.
   A material graph's `Sin` and `Cos` are the exception;
@@ -255,7 +259,7 @@ each with its own library, and a map whose bytes equal an earlier one in the sam
 A part declares `Joint`s (hinge, slider, rotor, swing) and an element moves with one through `Element::on_joint`;
 position zero is the authored geometry, shut for a door, and `Joint::closes` names the portals it shuts there,
 resolved by the cook to the nearest placed portal within 2 m of the pivot.
-The cooked file is version 4 (version 3 added the joint frames, and 4 the room outlines of ADR 0010):
+The cooked file is version 5 (version 3 added the joint frames, 4 the room outlines of ADR 0010, and 5 the loose things of [ADR 0017](docs/adr/0017-things.md)):
 a jointed element's meshes are in its joint's frame,
 its proxy leaves the static set, and the file lists one `CookedJoint` per placement and joint.
 `ashlar-bevy` spawns an `AshlarJoint` entity per joint with its pieces under it and its colliders on it,
@@ -464,6 +468,33 @@ They hold the clock's steps and its settle, the haze's mapping to Bevy and its b
 the allocator and the budget, the GPU's pool against its CPU mirror within 1e-3 m, dust bright in a beam and dark in the shade, a beam in haze with the shaded wall unchanged within 2 %,
 no lamp's haze through a wall, soft particles against a wall, the effects found in cooked placements, only shadowed lamps scattering, a stack over every fire through every roof, and the flicker under its ceiling.
 The GPU cases are `#[ignore]`d and run by `just draw`; the flicker check is `just slice-flicker`.
+
+**Things ([ADR 0017](docs/adr/0017-things.md)).**
+A thing is a prop with a family, a stable id and a place.
+`Shape::Grid` (`ashlar::grid`) is a closed solid from a grid of points, a sheet thickened along its normals or a shell closed by a second grid on the same border,
+with rest-space UVs that survive a cut or a union and a ladder that keeps every second or fourth row and column; `Geometry::rounded_box` fillets every edge of a box.
+`ashlar-cloth` writes grids: `drape` is position-based dynamics in `f64` over round boxes, capsules, planes and fields, with pins, folds, layer contact, a crease floor and tethers,
+and `cushion` is a closed-form shell with a crown, ears, dents, button tufts and the seam path for piping.
+`ashlar-things` is the `Family` trait, `Kit`, `ThingClass` (`furniture`, `small`, `tiny`), path ids seeded per socket,
+arrangements (row, stack, settings, single, scatter), `dress` by rule over a furnishing, `on_surface`, `by_hand`, `Overrides`, `check` against door keep-outs and socket surfaces,
+and `apply`, which adds each placement merged into its room's group, instanced loose on a file shared by its variant, or unique loose, as the game's closure says.
+A socket can carry a `SocketSurface`, the cooked file is version 5 with `things`, `sockets` and `thing`, `Content::write_things` cooks thing files over their class's ladder, and the cache's `FORMAT` is 13.
+`ashlar-bevy` spawns each `ThingRef` as a child root of its own on the shared file, with `AshlarThing`, `AshlarThings`, `AshlarThingSockets`, `AshlarThingSpawned` in `AshlarSystems::Spawn` and `AshlarPlugin::thing_reach`,
+culls a thing with its room, tags it from its room's floor and skips it in the far ring past its reach.
+Eleven library graphs carry what is texture: linen, wool twill, ticking, leather, ripstop, a page block, a sixteen-cover book-cloth atlas, joinery oak with end grain, moulded polymer, anodised metal and a status strip.
+The showcase has eighteen reference families (`examples/showcase/src/things/`): village books, chests, beds, plates, bowls, cups, tankards, jugs, knives, spoons and forks,
+and sci-fi slates, cartridges, cargo cases, bunks, trays, mugs and sporks, with rules, two kits, the household catalogue rebuilt on them, the scenes `things-village` and `things-scifi`, and `ashlar-preview --things`.
+A request is folded to the family's variants before it is arranged, so a stack is packed at the size it is drawn, and `Placement::look` keeps the unfolded draw for the instanced look; `ashlar-world`'s composition carries a building's loose things under its prefix.
+The slice's four houses are dressed: shelf books and cutlery merged, books and tableware instanced loose, the study's open journal unique; the play layer takes a loose thing, reads the journal, opens a hinged chest's lid with its panel, and remembers what was taken across streaming in `Taken`.
+Measured on the workstation that wrote the budgets: a 1.6 by 2.2 m blanket drapes in 0.35 to 0.42 s in release, 200 roots of one thing file draw as one bin a mesh of 200 instances with or without per-root overrides,
+the worst room is 39,675 level-0 triangles (the brick house's living room, after merged requests were folded to variants) and the worst near chunk, measured before that fold, 803 pieces, 40 loose things and 267,152 bytes of thing files.
+Tests: `crates/ashlar/tests/{grid,things}.rs`, `crates/ashlar-cloth/tests/{drape,cushion}.rs`, `crates/ashlar-manifold/tests/grid.rs`, `crates/ashlar-things/tests/{arrange,dress,apply}.rs`,
+`crates/ashlar-content/tests/things.rs`, `crates/ashlar-material/tests/things.rs`, `crates/ashlar-bevy/tests/{things,instancing}.rs`, `examples/showcase/tests/things.rs`,
+`examples/integration-content/tests/things.rs` and `examples/integration-game/tests/play.rs`.
+They hold every refusal by path, closed and outward grids, drapes that neither go into a collider nor stretch past 1.15 nor cross themselves, a cushion as thick as asked,
+ids that stay put under unrelated changes, nothing on a floor or a door's approach, each family deterministic, closed at every level and under its class's ceilings,
+loose things spawned, shared, culled, tagged and skipped, a taken book that stays taken when its building spawns again, and each room's cost.
+The GPU case in `instancing.rs` and the room cost test are `#[ignore]`d, run by hand and by `just slice-check`.
 
 **Budgets and CI.**
 `just budgets` runs the web content step cold, `scene-stats` for six world scenes and `slice-stats` for the template's settlement,
@@ -914,9 +945,9 @@ The slice:
   A shrub or a fern, a sphere under 0.75 m, does not block, and the cottage's stair is one ramp hull and not a hull a tread.
   A walker wades the river and cannot crouch or swim.
 - The play layer has no sound, no saving and no health.
-  `view::Footfall` and `play::Say` are the seams for sound, the state a save would keep is six resources with no format behind them,
+  `view::Footfall` and `play::Say` are the seams for sound, the state a save would keep is seven resources with no format behind them,
   and `StepEvents::landed` carries the impact speed for fall damage.
-  Nothing in the settlement can be picked up from the world: what you carry comes out of containers, and there are no signposts.
+  The houses' loose books and tableware can be taken; nothing else in the settlement can be picked up from the world, and there are no signposts.
 - Nobody has played the slice in a window.
   The jump's feel, the eye on the cottage's stair, `F3`, the look hint and a click on a panel row were not seen, and 13 px text was judged only on native 1280 by 800 stills, not in a browser at a device pixel ratio of 1.
   The HUD's panels read dark over a sunlit wall.
@@ -960,6 +991,36 @@ Air ([ADR 0016](docs/adr/0016-air.md)):
   The cure is to run the dispatches inside the render graph after `Begin`; the review found it and it is not done.
   At 1280 by 800 the frame is bound by the CPU on an RTX 4090, so the A/B shows the cost only as noise; a weaker GPU and every browser are unmeasured.
 - Two stills of the tour with a tree in their window, `hearth-fire` and `candle`, differ between runs, because trees sway by Bevy's own time and not by `AshlarClock`.
+
+Things ([ADR 0017](docs/adr/0017-things.md)):
+
+- Nobody but the agents that built them has looked at the families. They were judged on 800 by 600 stills against the fidelity checklist in the design, and several items are short.
+- The made bed's blanket hangs straight at its sides with no folds and its edges are cut straight; the posts are square and the boards flat, and the stripped mattress reads as a slab.
+  The blanket is laid flat and not turned down over itself, because a folded one stood 4 to 6 cm past the bed's side under every setting. The sheet's turnover is a separate strip on it, which can read as a stiff white bolster; there is no tuck.
+  A drape's front is pressed back to the footprint by at most 1 cm, and the made cloth is then measured against the mattress and rails and refused if it fails; the solver has no walls, because a side plane throws the sheet and a slab high enough to touch the hang catches a falling flap.
+- A slept-in bed is told by its sheet, not by a heap: the solver has no self-contact without a fold. The slept-in blanket starts folded on a slant, because a diagonal fold crossed itself at every seed.
+- Each drape tries calmer settings in order until one passes the solver's limits; draped cloth is level 0's alone, and level 1 draws a slab.
+  The turned-down blanket ends still moving at 0.19 m/s. Cloth crossing itself was tried on the made blanket at three seeds and two small folded sheets; the bed family's own drapes are held by its test.
+- One rule of the grid, that a thickened sheet's back takes its front's diagonal, has no test that fails without it.
+- Books have no joint groove at the spine and no headband, a page block's head shows no leaf lines, a thin book's spine band wraps onto its boards, and open pages are smooth.
+  A `row` book with raised bands costs about 110 triangles a band, so the slice's shelf books have none.
+- `showcase:earthenware` is laid at a 0.12 m tile with finer crazing, which a test holds and nobody has looked at in a render; `showcase:pewter` has the old fault on the forged-iron graph.
+  Tableware varies in size and instanced tint only.
+- A lying shelf book's spine round is a third of what it was, and the dresser's plates are turned plates now; neither was looked at in a render.
+- `scifi:bunk`'s blanket is a flat plate, `scifi:slate`'s screen reads as static, and the desk stack's covers are the book atlas's pastels.
+- Leather's burnished edges are by patch, because the smart profile's edge wear lightens a dielectric's arris; `showcase:book-leather` differs from `book-cloth` in gloss and grain, not colour.
+  The anodised metal's brushed highlight and the cloths' sheen were not judged in the engine at close range.
+- `wool-twill`'s stripes repeat every 0.5 m, so a blanket is banded, not striped at its ends; the linen's hem and the ticking's tuft buttons are not drawn.
+- The chest (6,624 triangles) and the cargo case (3,860) are over the design's figures, under their class's ceiling. The cargo case has no draft taper.
+- The cottage's and the keep's furniture are still `furnishings.rs`'s boxes; rebuilt on the families they broke the cottage's, the keep's, the keep yard's and the carved keep's triangle budgets (the cottage at 142,600 against 40,000), which were left as they are.
+  The table, benches and bookcase carcass are remapped from `timber_frame` to `furniture` in the household, so the timber cottage and the keep keep their binding.
+- The hab pod is not rebuilt on `scifi:bunk` and not dressed.
+- Every household chest has a candle on its lid in the four slice houses, so none opens; the slice places one hinged chest by hand.
+- The stone house is 127,354 level-0 triangles and 2,521,854 bytes, 15 % over the design's 2.2 MB; the house ceiling in `houses.rs` is still 2.85 MB and 144,500 triangles, from before the fold. The owner moves the cap or the house loses triangles.
+- A far root still loads every file its things name, because they are dependencies of its building; the files are shared, so the cost is small today.
+- The frame-time comparison is between two builds hours apart, so it shows the things cost under 1 ms and not how much under. No browser frame time was taken with things in the houses.
+- An `AshlarLevelHold` on a building does not reach its loose things, a thing inside a loose thing is never culled by room, `AshlarThings` keeps an entity a game despawned, and changing `AshlarThingReach` does not rescale things already spawned.
+- The walk test reads the manifest's files and not thing files, so loose things' proxies are not in its world; they stand on furniture, above any step.
 
 Glazing and houses:
 
@@ -1400,6 +1461,35 @@ What a second pass would hold:
 - A GPU time for the haze and the simulation, on a GPU weaker than an RTX 4090 and in a browser, and the particle dispatches moved into the render graph so their span reaches `DiagnosticsStore`.
 - With a temporal filter: the haze's jitter on and its steps halved, `ShadowFilteringMethod::Temporal`, and particles with a velocity and a depth of their own.
 - Dust that glitters in a beam rather than specks lit by a pendant, and a stone house whose stacks stand nearer its ridge.
+
+**The things pass, built 2026-11-20** and held by tests ([ADR 0017](docs/adr/0017-things.md); "Built and tested" above has what each piece does).
+It had no stage of its own: the owner asked for "books, cutlery, chests, beds, cloths etc. - I want procedural libraries of these with high quality to make the world feel populated",
+with performance and "placement control from the game side", said "our props currently do not have the fidelity we need",
+and that whether a thing can be taken is the game's to decide and not the library's.
+
+What was built:
+
+- `Shape::Grid` and `Geometry::rounded_box` in `ashlar`, the cloth solver and the cushion shell in `ashlar-cloth`, and the solver's cost measured first: 0.35 to 0.42 s for a blanket in release.
+- `ashlar-things`: families, kits, classes, path ids, arrangements, rules, surface and hand placements, overrides, the keep-out check and the three dispositions.
+- Version 5 of the cooked file, `FORMAT` 13 and `Content::write_things`; loose things in `ashlar-bevy`, with the batching measured on the GPU.
+- Eleven library graphs for cloth, leather, paper, oak, polymer, metal and status lights.
+- Eighteen reference families in two styles, the household catalogue on them, two gallery scenes and `--things`.
+- The slice's houses dressed, taking and reading in the play layer, a hinged chest at a bed's foot, three new stills, and the budgets moved with reasons.
+
+What was cut, and why:
+
+- The cottage's and the keep's furniture on the families: it broke four triangle budgets, and raising them is a decision of its own.
+- The hab pod on `scifi:bunk`: cut for time.
+- Rugs, curtains, tablecloths and throws through the solver: the floorplan's curtains and the catalogue's rug would change shape and footprint.
+- Strand nap on wool and rugs, lettering on covers, impostors for things, physics between things and a save format.
+
+What a second pass would hold:
+
+- The owner's eye on the gallery and the three new stills, and the checklist's short items: blankets that fall in folds, a tucked sheet, a slept-in heap, books with a joint and a headband, tableware glaze at its own scale, now built and not looked at.
+- Wardrobes, chairs, stools, lamps, food, tools, sacks, barrels and crates on families, and rugs, curtains and tablecloths through the solver.
+- The cottage, the keep and the hab pod on the families, with their budgets moved on purpose; household chests that open; a sci-fi slice.
+- A per-key bake resolution in `Content`, things placed on floors by rule with the walk test extended to them, and a save over `Taken` and the rest.
+- The stone house under its 2.2 MB cap or the cap moved on purpose, a `--time` run of the same binary with and without the dressing, thing files loaded lazily for far roots, and the three fidelity fixes of the review (the earthenware's glaze, the furniture oak, the rounder shelf book) looked at in a render.
 
 ---
 

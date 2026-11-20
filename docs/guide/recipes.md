@@ -133,6 +133,24 @@ An attachment names an instance by ID. A building assembled out of another
 building's instances, as `corporate::block` is, has to rewrite attachment
 targets along with the IDs it renames.
 
+A socket can also be a place where things stand. `Socket::surface(id, pose,
+surface)` gives it a `SocketSurface`: a rectangle `size = [across, deep]` in the
+socket's XZ plane, centred on its origin, with `+Y` up out of it and `+Z` toward
+the front; an optional `clear`, the headroom to the shelf above; and `holds`, the
+kinds of thing it takes (`book`), empty for anything. Validation refuses a size
+or headroom that is not finite and positive, at
+`parts[{p}].sockets[{s}].surface.size` and `.clear`. The cooked file lists every
+socket with a surface of every placed instance in `CookedBuilding::sockets`, in
+building space, and a socket without one is cooked as before.
+[Things](props.md#things) is what places on them.
+
+`BuildingBuilder::thing(ThingRef)` lists a loose thing the building places by
+reference: an id, the thing's cooked file, a pose and the room it is in.
+`ashlar_things::apply` writes these for you; validation holds the id unique, the
+path relative with no `..`, the pose finite and the room declared, at
+`things[{id}]`. A recipe with no things and no surfaces writes byte for byte as
+it did before either existed.
+
 ## Collision proxies
 
 `Element::collision` declares what an element contributes to static collision:
@@ -1139,6 +1157,103 @@ The gargoyle takes `lod_size(0.6)`, so it is whole at level 1 and gone at level 
 - At some edges the level set keeps two vertices at one position where two thin sheets of a field touch.
   Every edge of the mesh is still used once each way, but a shading normal at that point averages two fans.
   It was seen on the gargoyle at 0.024, 0.030 and 0.072 m, where its wings meet its body, and not at 0.018 m.
+
+### Grids, cloth and cushions
+
+A blanket over a bed, a pillow and a page are soft, and none of the solids above makes them.
+A sweep has no sag, and a signed distance field meshes a pillow at one edge length everywhere, with triangles that do not follow its seam.
+`Shape::Grid` is a closed solid made from a grid of points, and two generators in `ashlar-cloth` write one.
+
+A grid is `rows * columns` points, row-major, and a `GridBack` that closes it:
+
+```rust
+use ashlar::{Geometry, GridBack};
+
+// A 3 by 3 sheet, 2 mm thick, its front facing +Y.
+let points = (0..3)
+    .flat_map(|row| (0..3).map(move |column| [0.1 * column as f64, 0.0, 0.1 * row as f64]))
+    .collect();
+let sheet = Geometry::grid(points, 3, GridBack::Thickness(0.002));
+```
+
+`GridBack::Thickness(metres)` pushes the sheet back along its vertex normals and closes it with a rim: a cloth, a page, a cover.
+`GridBack::Surface(points)` closes it with a second grid of the same shape whose border points equal the front's: a pillow, a mattress.
+The front faces the way `(p[r+1][c] - p[r][c]) x (p[r][c+1] - p[r][c])` points, so columns along `+X` and rows along `+Z` face `+Y`.
+Each cell is split along its shorter diagonal, so a fold's ridge follows the cloth, and a cell at a grid corner is split through the corner.
+
+A grid's UVs are rest-space metres: given with `with_grid_uvs`, or the polyline lengths of its first row and column.
+The back takes the front's, and the rim the border's arc length and the thickness.
+They survive a union or a cut, as a sweep's do, so a blanket's weave runs straight along the blanket however it falls.
+A coarser level keeps every `round(1 / segment_scale)`th row and column, the borders always and at least three a side, so a level change does not move a fold.
+
+Validation refuses, by path, fewer than two columns (three with a `Surface` back), a point count that is not whole rows,
+more than `ashlar::grid::MAX_GRID_POINTS` (40,000), a cell edge under 0.1 mm, a thickness outside 0.5 mm to 0.1 m,
+UVs of the wrong length, and a `Surface` back whose border does not meet the front's within 1e-9 m.
+A sheet thickened through itself, where a fold is tighter than its thickness, is refused by `ashlar-manifold`
+with "the grid's front and back cross; drape it with more bend stiffness or a larger fold gap".
+`ashlar::grid::crossing_triangles` finds it before the kernel does, on `ashlar::grid::tessellate`'s mesh.
+
+`Geometry::rounded_box(size, radius, segments)` is the other new builder: a box from the origin to `size` with every edge rounded,
+an extrusion of a rounded rectangle with filleted caps, for anything a hand would touch.
+Its caps' fillet is 0.9 of the radius, because at the full radius the fillet pinched each plan corner to a point.
+
+#### Draping cloth
+
+`ashlar_cloth::drape(&ClothSpec)` lays a flat sheet in the air and lets it fall, once, when the content step cooks:
+
+```rust
+use ashlar::Pose;
+use ashlar_cloth::{ClothSpec, Collider, drape};
+
+// A 60 cm cloth dropped on a 40 cm box with rounded edges.
+let cloth = drape(&ClothSpec {
+    size: [0.6, 0.6],
+    start: Pose::at([-0.3, 0.45, -0.3]),
+    colliders: vec![Collider::RoundBox {
+        pose: Pose::at([0.0, 0.2, 0.0]),
+        half: [0.2, 0.2, 0.2],
+        rounding: 0.02,
+    }],
+    steps: 60,
+    ..ClothSpec::default()
+})?;
+let geometry = cloth.geometry();
+```
+
+The sheet starts flat in its own XZ plane at `start`, falls under gravity in steps of 1/120 s, and comes back as a `Draped`:
+the front surface as a grid, its rest UVs, and a `DrapeReport` of how deep it went into a collider, how far it stretched, how close two layers came and how fast it was still moving.
+`geometry()` is the thickened `Shape::Grid`.
+
+It falls on a `RoundBox`, a `Capsule`, a `Plane` or any `Sdf` as a `Field`, which is the slowest.
+`Pin::Edge` holds a run of an edge along a segment, and a segment shorter than the run gathers it into pleats, as a curtain on a rail;
+`Pin::Point` holds one point.
+A `Fold` turns part of the flat sheet over before it falls, for a turned-down blanket.
+`bend` is how easily it folds (1e-3 linen, 4e-3 wool), `friction` how much a contact slows it, and a `Rumple` gives the flat sheet seeded bumps before it falls.
+
+The solver is position-based dynamics with XPBD compliance: a distance constraint along each grid edge, across both diagonals of each cell, and between particles two apart, which is what bends.
+Three rules keep a folded sheet from crossing itself when it is thickened.
+The two layers of a fold keep two thicknesses apart, particle to the other layer's nearest triangle;
+particles two apart never come closer than `max(2 x thickness, 0.3 x spacing)`, so a crease rounds over about one cell;
+and every free particle stays within its rest distance of the nearest pin, so a hung sheet does not sag past its length.
+A drape that ends deeper than a quarter of its thickness in a collider, or with an edge stretched past 1.15, is refused at `cloth`.
+
+The loop is `+ - * / sqrt` in `f64`, in one fixed order, with no threads, and a test reads its source to keep it so.
+The same spec gives the same bytes on one machine, and across machines it is not promised.
+A 1.6 by 2.2 m blanket at 5 cm, 1,485 particles over 240 steps of 12 passes, takes 0.35 to 0.42 s in release.
+`ashlar-cloth` is built at `opt-level = 3` in the dev profile too, so a debug test that drapes is not thirty times slower.
+
+What a drape does not do: a sheet that folds onto itself with no `Fold` keeps apart only by its crease rule, so a heaped blanket is out of reach;
+and a sheet that has not settled when its steps run out stays where it stopped. The reference bed does not clamp the result: it measures the cloth as made against the mattress and rails, allows a hem pressed back by at most 1 cm, and refuses a drape that fails so that the next, calmer setting is tried.
+
+#### Cushions
+
+`ashlar_cloth::cushion(&CushionSpec)` is closed form, with nothing simulated:
+a rounded plan, a crown from the seam to the middle, the bottom its mirror, `pinch` bowing the edges in so the corners stand out as ears,
+`dents` and button `tufts` pulled into the top, seeded wrinkles along the seam, and a `slump` that bends the whole shell, for a pillow against a headboard.
+`edge` is the height at the seam: 0 is a knife-edge pillow, near `height` a boxed mattress, and `fullness` runs from a lens at 0 to a slab with rounded sides at 1.
+It returns the shell as a grid with a `Surface` back, its plan centred on the origin and its bottom at `y = 0`, and the closed seam path, so piping is a closed sweep along it.
+The grid is fine at the seam and up to four times coarser over the crown, with a line through every tuft and dent.
+`CushionSpec::default()` is a 60 by 40 by 14 cm pillow at 2 cm, 672 triangles; a tufted 1.4 by 1.95 m mattress at 4 cm is 1,760.
 
 ## PBR materials and exposed cuts
 

@@ -38,6 +38,8 @@
   - [0013 Glazing and houses you can enter](adr/0013-glazing-and-houses-you-can-enter.md)
   - [0014 A look you can step through](adr/0014-a-look-you-can-step-through.md)
   - [0015 The browser is WebGPU](adr/0015-the-browser-is-webgpu.md)
+  - [0016 Air](adr/0016-air.md)
+  - [0017 Things](adr/0017-things.md)
 
 ---
 

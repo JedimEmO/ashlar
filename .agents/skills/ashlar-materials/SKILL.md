@@ -65,6 +65,21 @@ Paths below are relative to the repository root unless they start with
   [references/weathering.md](references/weathering.md). Instance the substrate
   and its exported masks; do not copy its recipe. The working brick and cobble
   moss wrappers are in `crates/ashlar-material/src/stdlib/reference_moss.rs`.
+- **Things a hand touches (cloth, leather, paper, furniture oak, polymer):**
+  eleven library graphs are made for props seen at a metre, in
+  `stdlib/textiles.rs` (`library:linen-weave`, `wool-twill`, `ticking`,
+  `leather`, `ripstop`), `stdlib/paper.rs` (`paper-block`, `book-cloth`, a 4 x 4
+  atlas of covers), `stdlib/timber.rs` (`joinery-oak`, whose `end_grain`
+  parameter draws an end face) and `stdlib/polymers.rs` (`moulded-polymer`,
+  `anodised-metal`, `status-strip`). Their repeats are chosen so a 512 bake
+  shows the substance at a metre (linen 0.25 m, two millimetres a thread).
+  Silhouette, folds, piping, hinges and rivets are geometry, not these graphs.
+  A tiling map has no geometry edge: stripes, a hem or yellowing "at the edge"
+  repeat with the tile, and an atlas's definition must take no anti-tiling.
+  `crates/ashlar-material/tests/things.rs` holds what each must show on its 512
+  bake, and `examples/showcase/src/library.rs` (`THINGS_MATERIALS`) binds the
+  showcase's nineteen definitions over them. `docs/guide/materials.md` has the
+  table and the atlas's cell mapping.
 
 For visual work, first inspect the supplied reference and current render. Name
 what needs changing: layout, relief, colour, roughness, coverage or fine texture.

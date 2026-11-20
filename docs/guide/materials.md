@@ -790,8 +790,8 @@ cladding, ashlar, dressed stone, plaster, the reference brick and cobblestone
 and their moss, four steels, timber, frame oak, roof and wall tile, pantiles,
 asphalt, rubble, grass, the city's facades, road and night surfaces, natural
 terrain stones, barks and snow, hero joinery, forged iron, brushed steel, glazed
-ceramic, stained glass and woven cloth, and a small utility set, fifty-six in
-all.
+ceramic, stained glass and woven cloth, the cloths, leather, paper, oak and
+polymers of things, and a small utility set, sixty-seven in all.
 The ground surfaces — `asphalt`, `road` and `paving-slabs` — take a `wet`
 parameter, rain through `weathering:moisture`, whose default of zero leaves
 the dry bake exactly as it was; `stained-concrete` is a storey of dark cast
@@ -822,6 +822,47 @@ and the timber-framed cottage sweeps every post, rail, brace and rafter along it
 with V scaled by the section's perimeter so it is metres too.
 Each member's sweep starts a hashed distance back along the grain and is cut off at the member,
 so two posts built alike do not show the same knot at the same height.
+
+Eleven are for things: the books, beds, chests and cases of [Things](props.md#things).
+They are library graphs and not a kit's, because a game wants leather and linen whether or not it wants our books.
+What a thing shows at a metre splits in two.
+Silhouette, bevels, folds, piping, hinges, rivets and handles are geometry, because they read in outline;
+weave, grain, end grain, stitches, stripes, page edges, title blocks and status lights are these graphs.
+Each repeat is chosen so the 512 bake the template uses still shows the substance at a metre.
+
+| Key | Repeat | What it draws | Its definition |
+| --- | --- | --- | --- |
+| `library:linen-weave` | 0.25 m | plain weave of 2 mm threads with seeded slubs, `soil` greying the gaps, and a `hem` stitch row 4 cm from `V = 0`, off by default | warm sheen, subsurface |
+| `library:wool-twill` | 0.5 m | 2/2 twill whose wales show in the relief, fuzz, a felted mottle, and `stripes`: two weft bands of `stripe_color` every repeat | strong broad sheen |
+| `library:ticking` | 0.5 m | woven stripes along U at a 15.6 mm pitch over a plain weave; `color`, `stripe` and `stripes` | mild sheen |
+| `library:leather` | 0.25 m | pebbled grain in 4 mm cells, creases, and `wear` burnishing crowns and rubbed patches darker and glossier; `oil` | clearcoat 0.3 |
+| `library:ripstop` | 0.32 m | a 5 mm grid of heavier threads over a fine ground; `metallic` for a foil-backed blanket | cool sheen |
+| `library:paper-block` | 0.1 m | leaves in 0.4 mm lines along U, dark where groups of leaves part, `age` yellowing the repeat's U edges, `foxing` spots | |
+| `library:book-cloth` | 1 m | a 4 by 4 atlas of sixteen covers, cloth or leather, each with a spine of none, blind bands, gilt rules or a label, a tooled frame and rubbed corners | clearcoat 0.15, no anti-tiling |
+| `library:joinery-oak` | 1 m | straight continuous grain with rays and no board lattice; `end_grain` draws rings round a pith, pores and radial checks for an end face | clearcoat 0.2, oiled |
+| `library:moulded-polymer` | 0.25 m | a 2 mm mould stipple, pale smooth `scuff` scratches, darker rougher `grime` | |
+| `library:anodised-metal` | 0.5 m | brushing along U and uneven dye | anisotropy 0.7 along U, metallic |
+| `library:status-strip` | 0.128 m | 16 by 16 cells of 6 mm lenses; the first `lit` columns glow in `color`, and `scatter` lights a share of the rest | emissive |
+
+The atlas is laid out so a family can map a whole cover into a cell.
+Cell `i` is column `i % 4` and row `i / 4` from the UV origin, so `uv_scale = 0.25 / developed cover size` and `uv_offset = [(i % 4) / 4, (i / 4) / 4]`.
+Inside a cell U runs back board, spine, front board, with the spine decoration on the middle quarter, and V runs up the cover.
+`stdlib::BOOK_CLOTH_GROUNDS` are the sixteen grounds and `BOOK_CLOTH_CELLS`, `STATUS_CELLS` and `STATUS_TILE` the layouts' sizes.
+Lattice anti-tiling would mix cells, so an atlas's definition takes none.
+
+A tiling map has no geometry edge, and three things follow from it.
+`wool-twill`'s stripes repeat every half metre, so a blanket is banded rather than striped only at its ends;
+the paper yellows at the repeat's edges, so a family that lays one repeat across a page block gets older outer leaves;
+and the linen's hem is a stitch row in every repeat, for an element of its own with `hem` on.
+Leather burnishes by patch and grain, not along its edges, because the smart profile's edge wear lightens a dielectric's arris, which is the wrong way for leather.
+An anodised edge worn to bright metal is the smart profile's on a metal, which `showcase:case-metal` sets.
+
+The showcase's nineteen definitions over them are `library::THINGS_MATERIALS`: `showcase:furniture-oak` and its darker inner twin, `oak-end-grain` laid at 0.4 m,
+`bedsheet`, two blankets, `mattress-ticking`, `book-cloth` and `book-leather`, `page-block`, the sci-fi cases' polymer, rubber and metal, two status strips, a slate's screen,
+a thermal blanket, pod foam and pewter.
+`crates/ashlar-material/tests/things.rs` holds what each graph must show on its 512 bake:
+the linen's thread period in both directions, the twill's diagonal, the ticking's stripe pitch, the paper's striation and its yellower edges,
+sixteen cells that differ pairwise by more than 6 in CIELAB, the status strip's lit cells, the oak's rings, and the anodised definition's anisotropy.
 
 `stdlib::materials()` hands out the other half: a `MaterialDefinition` for every
 finished surface, carrying its physical `tile_metres`, its default parameters and

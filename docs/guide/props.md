@@ -101,7 +101,7 @@ let written = content.write_prop("props/oak.ashlar", &tree)?;
 println!("{:?} triangles by level", written.triangles);
 ```
 
-That is `Prop::write_cooked`: the cooked building file, version 4, with the prop's levels as its levels,
+That is `Prop::write_cooked`: the cooked building file, version 5, with the prop's levels as its levels,
 its colliders as the file's root colliders, and its meshes quantised and coded with `meshopt` as a building's are.
 A game loads it exactly as it loads a building.
 A server reads its colliders with `CookedBuilding::read` and nothing but `ashlar`: no Bevy and no kernel.
@@ -250,3 +250,134 @@ A prop can carry named tables of numbers in `Prop::tables`, for data a game's
 shader reads once per prop rather than once per vertex: a tree's wind pivots,
 say, indexed by a small per-vertex attribute. ashlar checks that the values are
 finite and stores them in the file's manifest; what they mean is the game's.
+
+## Things
+
+A furnished room is empty until something stands on the furniture:
+books on the shelf, a blanket on the bed, plates on the table.
+A *thing* is a prop with a family, a stable id and a place.
+Unlike the props above, a thing is built as a building of one part,
+so it gets joints, sockets, collision proxies and the level-of-detail rule from the building path.
+A chest's lid is a hinge, and a shelf's surface is a socket other things stand on.
+
+The machinery is `ashlar-things`: families, classes, placement, ids and how each thing is drawn.
+The families themselves are content.
+The showcase has eighteen reference families in `examples/showcase/src/things/`, books, chests, beds and tableware in a village style and a sci-fi one,
+and they are there to show what a family looks like at a metre, not to be the only ones.
+A game writes its own.
+[ADR 0017](../adr/0017-things.md) has the reasoning; this section is how you use it.
+
+### Writing a family
+
+A family implements `ashlar_things::Family`: an id, the kind of thing it makes, its class, its parameters and states,
+how many mesh variants it has, its footprint, and `make`.
+The smallest one is a box the size of a cup:
+
+```rust
+use ashlar::{Element, Geometry, Part, Pose, ThingMeta, ValidationError};
+use ashlar_things::{Family, ParamSpec, StateSpec, Thing, ThingClass, ThingRequest};
+
+struct Cup(ThingClass);
+
+impl Family for Cup {
+    fn id(&self) -> &str { "example:cup" }
+    fn kind(&self) -> &str { "cup" }
+    fn class(&self) -> &ThingClass { &self.0 }
+    fn params(&self) -> &[ParamSpec] { &[] }
+    fn states(&self) -> &[StateSpec] { &[] }
+    fn variants(&self) -> u32 { 1 }
+    fn footprint(&self, _: &ThingRequest) -> [f64; 3] { [0.08, 0.1, 0.08] }
+    fn make(&self, request: &ThingRequest) -> Result<Thing, ValidationError> {
+        let [a, u, d] = self.footprint(request);
+        let body = Geometry::cuboid([a, u, d]).placed(Pose::at([-a / 2.0, 0.0, 0.0]));
+        Ok(Thing {
+            part: Part::builder("example:cup").element(Element::new("body", body, "clay")).build()?,
+            meta: ThingMeta { bounds: [[-a / 2.0, 0.0, 0.0], [a / 2.0, u, d]], ..ThingMeta::default() },
+        })
+    }
+}
+```
+
+Notice where the box is placed.
+A thing is made in the catalogue's frame: the origin at the middle of the back edge of its footprint, at its base, with its front toward `+Z`.
+Arrangements pack footprints, so `footprint` must be what `make` draws:
+the showcase's test holds every family's drawn bounds inside the footprint within a millimetre, and reaching it within 5 mm on both plan axes.
+
+A real family has more to keep, and the reference families show each rule:
+
+- **Parameters are drawn, not fixed.** `ThingRequest::resolve(specs, path)` returns every parameter as set or drawn from the request's seed within its `ParamRange`, each from its own stream,
+  so two seeds make two different things and setting one parameter changes no other.
+  Draw anything else from `ThingRequest::stream("what")`, never from a shared generator.
+- **States name what changes.** `state = open` for a book, `lid = hinged | fixed` for a chest, `bedding = made | slept-in | stripped` for a bed.
+  A thing that stands in a row and lies in a stack, as a book does, declares the state `REST` with `UPRIGHT` and `FLAT`.
+  A row asks for `upright` and a stack for `flat`, and arrangements never tip a thing; they only turn it about `+Y`.
+- **Sockets with surfaces hold other things.** `Socket::surface(id, pose, SocketSurface::new([across, deep]).clear(headroom))` is where a book can go on a chest's lid or a shelf.
+  A surface's `holds` lists *kinds* (`book`), because tags exist only once a thing is made; empty takes anything.
+  A table's place settings stand at sockets named `seat-0`, `seat-1` and so on, at the table's edge, `+Z` into the table and `+X` to the sitter's left.
+- **Elements carry no zone and are not interior.** `apply` sets both for the room the thing lands in.
+  It also keeps jointed elements and grid cloth standalone; a family need not.
+- **Levels belong to the family.** The reference families draw a detailed set of elements at level 0 only, with `Element::lod_size` just under the class's level-1 feature size,
+  a lighter set at level 1 through a `StandIn` that replaces nothing, and a box or two from level 2.
+  A replacing stand-in must be far and exterior, and a merged thing is interior, so it cannot take that route.
+  An element on a joint is drawn at every level and coarsens with the ladder, because what moves cannot be a stand-in.
+- **Cloth is level 0's.** A draped blanket coarsened to every second row can cross itself at a fold, which the kernel refuses, so the bed draws a slab in its place from level 1.
+  [Grids, cloth and cushions](recipes.md#grids-cloth-and-cushions) has the generators.
+
+`variants()` is how many meshes an instanced placement's seed folds into.
+A book has eight: every loose book in the world is one of eight files, and the rest of its variation is a tint, a wear and a seed per entity.
+A bed has one, because beds are merged or unique.
+
+### Classes
+
+A `ThingClass` is how a kind of thing is drawn: its levels, how far each reaches, whether it casts, and the most triangles one thing of the class may have at each level.
+It is cooked into the thing's file, so the runtime has no per-class logic.
+
+| Class | Levels end | Casts | Most triangles a level |
+| --- | --- | --- | --- |
+| `ThingClass::furniture()` | 15, 40, 60 m | every level | 14,000, 3,500, 400 |
+| `ThingClass::small()` | 3, 10, 20 m | none | 900, 150, 24 |
+| `ThingClass::tiny()` | 1.5, 6 m | none | 300, 40 |
+
+`ladder()` is the `LodPolicy` list and the shadow flag of each level, and `reach()` is where the last level ends.
+A book that casts nothing and is gone at 20 m keeps clutter out of the sun's cascades and the room lights' maps; the furniture under it still casts.
+
+### Placing things
+
+There are three ways to place a thing, and all three give `Placement`s:
+
+- `dress(rooms, furnished, rules, kit, dressing)` dresses a furnishing by rule.
+  A `DressRule` names a catalogue item (`bookshelf`), a socket or a socket prefix (`shelf-`), room kinds, an `Arrangement` and a chance.
+  `Dressing` holds the density, which scales every chance and every count's most, the tidiness, which scales every jitter, skew and lean, and the seed.
+  Nothing is put on a floor, and a thing that does not fit its surface or its headroom is left out, not shrunk.
+- `on_surface(building, &SurfaceRequest { .. }, kit)` puts an arrangement on one socket of one instance of any building, generated or written by hand.
+- `by_hand(id, family, request, pose, room)` puts one thing exactly where the game says.
+
+A rule names a *role*, and a `Kit` maps roles to families: `book` is `village:book` in a village kit and `scifi:slate` in a sci-fi one, so one rule dresses both.
+The arrangements are `Row` (books along a shelf, ending in a lean, with a lying stack in a gap), `Stack`, `Settings` (a place at each seat and a centrepiece),
+`Single` and `Scatter`. A later rule at the same socket keeps off what an earlier one put there, and every rule keeps off a candle the furnishing stood on the surface.
+
+The game edits the list before anything is made.
+`Overrides` removes, replaces and moves a placement by id; `Vec` has an inherent `remove`, so call it as `Overrides::remove(&mut placements, &id)`.
+Then `check(placements, kit, building, rooms)` refuses two ids alike, a family the kit lacks, a thing outside its host socket's surface or over its headroom,
+and a thing on a room's floor inside a door's approach, a swing or the band between two doors, each at `things[{id}]` and the field.
+
+A ruled placement's id is a path, `{host}/{socket}/{rule}#{k}`: `s1-bed-1-chest-0/lid-top/chest-top#0` is the first thing `chest-top` put on the lid of the first chest in `s1-bed-1`.
+The rule's random numbers at that socket are seeded by the dressing's seed and the path before `#`,
+so adding a thing at another socket, a rule for another host or a placement in another room renumbers nothing and moves nothing.
+A save can store the id, or `ThingId::hash64`, which is the same on every build.
+
+### Merged, instanced or unique
+
+`apply(building, placements, kit, rooms, dir, dispose)` makes each placement's thing once and adds it to the building the way `dispose` says.
+The library has no word for "takeable"; the closure sees each placement and its `ThingMeta` and answers a `Disposition`:
+
+- `Merged` adds the thing to its room's storey merge group as an instance whose id is the placement's id. It is the cheapest and it is static for good.
+- `Instanced` makes it a loose thing on a file shared by every placement of the same variant, at `{dir}/{family}/{digest}.ashlar` with the family's `:` written `-`.
+  Its look (tint, wear and a seed) comes from `Placement::look`, the unfolded draw, so a shelf of one variant is not one colour.
+  The request is folded to the variant before it is arranged, so a stack is packed at the size it is drawn; `by_hand` sets `look` to the request's own seed.
+- `Unique` makes it a loose thing on a file of its own.
+
+`Dressed::building` lists the loose things as `ThingRef`s, and `Dressed::files` holds each `ThingFile` once.
+A thing file binds each slot its part wears as the building binds it, so a slot the building does not bind is refused at `things[{id}].materials[{slot}]`.
+`Content::write_things` cooks them; [Dressing a house](integration.md#dressing-a-house-with-things) walks the template's content step,
+and [the adapter guide](bevy-adapter.md#loose-things) says what the game gets.

@@ -6,7 +6,7 @@ It is the path the two crates under `examples/integration-content` and
 `examples/integration-game` walk, so every step here has code you can run.
 Those crates are a settlement of fifteen chunks: a river valley, a hamlet, a bridge and a keep,
 with a first-person walker, a day and a storm.
-[The template's README](../../examples/integration-game/README.md) has the commands and the controls.
+[The template's README](https://github.com/JedimEmO/ashlar/blob/main/examples/integration-game/README.md) has the commands and the controls.
 
 ## The shape of it
 
@@ -242,6 +242,7 @@ What lands under the asset root:
 | `world/structures/<key>.ashlar`, `.collision` | A building at every level of detail, and its collision file |
 | `world/props/<key>.ashlar` | A prop at every level, the impostor last where it has one |
 | `world/impostors/<key>/albedo.ktx2`, `normal-depth.ktx2` | A tree's impostor atlas |
+| `world/things/<family>/<digest>.ashlar`, `.collision` | A loose thing, shared by every house that places that variant |
 | `materials/` and, with the features, `materials-bc/`, `materials-astc/` | The maps and a library for each copy |
 
 Two things in `settlement.rs` are worth copying as habits.
@@ -256,6 +257,80 @@ and the keep's pad is 4.55 m, the natural ground there plus 2.0 m.
 `the_bridge_stands_its_drop_above_the_river_and_meets_the_road_at_both_ends` and
 `the_keep_stands_two_metres_above_its_natural_ground` in `examples/integration-content/tests/settlement.rs` hold them.
 A doorstep is the same kind of number: `every_door_opens_onto_the_road_at_its_pad_height` holds the three doors' steps to paved ground.
+
+## Dressing a house with things
+
+A furnished house has beds, shelves and tables, and nothing on them.
+The content step puts the books, cups and blankets there, and it decides how each is drawn:
+merged into its room, where it costs nothing new and never moves,
+or loose, an entity of its own that the game can take, move or hide.
+That choice is the game's, so the library asks for it per placement.
+[Things](props.md#things) describes the pieces; here we follow the template's houses through them.
+
+`examples/integration-content/src/houses.rs` builds each house in six steps:
+
+```rust
+let generated = generate(spec)?;
+let rooms = rooms_of(&generated);
+let furnished = furnish_rooms(&rooms, &Household, &format!("{}:furniture:", spec.id), spec.seed)?;
+let building = with_furniture(generated.building.clone(), &furnished)?;
+
+let kit = things::kit(Style::Village);
+let rules = things::rules(Style::Village);
+let mut placements = dress(&rooms, &furnished, &rules, &kit, &village_dressing(spec.seed))?;
+placements.extend(foot_chests(&spec.id, &furnished));
+check(&placements, &kit, &building, &furnished.rooms)?;
+
+let dressed = apply(building, &placements, &kit, &rooms, THINGS_DIR, &slice_disposition)?;
+```
+
+The first four lines are the furnishing, unchanged: dressing never moves a piece of furniture, so every view, light and walk that reads where the furniture stands still holds.
+`dress` reads the furnishing and the rules and returns placements with stable ids; nothing in it touches a floor.
+`foot_chests` is the game's own hand placement, a hinged chest at the foot of the stone house's first bed through `by_hand`,
+and `check` holds it to the same rules as the ruled ones: no thing on a door's approach, a swing or the band between two doors.
+The real function also runs `fix_candle_chests` before dressing and `shelved_in_rows` after it, which are the next two paragraphs.
+
+`slice_disposition` is the decision, and it is the part a game rewrites:
+
+```rust
+pub fn slice_disposition(placement: &Placement, meta: &ThingMeta) -> Disposition {
+    let state = placement.request.state.get("state").map(String::as_str);
+    let on_shelf = placement.socket.as_deref().is_some_and(|socket| socket.starts_with("shelf-"));
+    match (meta.kind.as_str(), state) {
+        ("book", Some("open")) => Disposition::Unique,
+        ("book", _) if on_shelf => Disposition::Merged,
+        ("book" | "cup" | "bowl" | "plate" | "jug" | "tankard", _) => Disposition::Instanced,
+        _ => Disposition::Merged,
+    }
+}
+```
+
+Observe that it decides by what the thing is and where it stands, not by a flag the library keeps.
+The open journal on a study desk is unique, so the play layer can read it.
+Shelf books are merged, so a full bookcase, about eighty books, is a batch a material in its room and not eighty entities.
+Turning them loose is one line here, and costs those eighty entities.
+Other books and the tableware are instanced: every house that places the same variant of a cup names the same file, and Bevy draws them as one batch.
+Cutlery and anything else is merged.
+
+Two adjustments in the template are worth knowing about, because a game will meet both.
+Every household chest in the four houses has a candle on its lid, so `fix_candle_chests` swaps each for the chest family's fixed lid,
+which has a `lid-top` surface the `chest-top` rule stacks books on; a lid that opens would throw what stands on it.
+And at full detail, the two-bookcase living rooms were 55,000 to 71,500 level-0 triangles against a ceiling of 40,000,
+so `shelved_in_rows` asks every shelf book for the book family's `row` detail with no raised bands, about 164 triangles a book.
+
+`cook` collects every house's `ThingFile`s, flattens their material overrides with the houses' so they share definitions,
+and writes them with `Content::write_things` before the world.
+Many houses name one file, and a path given twice is cooked once.
+A thing file is always cooked, whatever `cooked_buildings` says, because a thing's metadata lives only in the cooked file,
+and it is cached by its recipe, ladder, shadows and metadata as a building is.
+
+`examples/integration-content/tests/things.rs` holds what the step decided:
+every loose thing stands in the room it names and every id is unique,
+shelf books are merged at row detail, the journal is unique and the cups instanced,
+and every chest with a candle is fixed while the foot chest opens.
+Its release test, run by `just slice-check`, holds each room to 40 loose things, 16 distinct loose files, 18 merged batches and 40,000 level-0 triangles, and counts a room's loose files as distinct (file, mesh, material) triples at level 0;
+the same test file holds that a stack rests on the one below within 2 mm,
+and cooks the four houses twice to the same bytes.
 
 ## The game
 
@@ -813,8 +888,9 @@ Each frame, after the walker has stepped and the view has moved, four sets run i
 - `aim` casts a ray from the camera to 2.6 m against the collision world and resolves what it hits into a `Thing`.
   It uses the collision proxies and not the render meshes, because pieces are merged per material slot and a mesh does not map to an element.
   A shut door is a moving shape, so it hides what is behind it.
-- `E` does what the `Thing` says: open or close a door, unlock it with the key, open a container's panel, read a text.
+- `E` does what the `Thing` says: open or close a door, unlock it with the key, open a container's panel, read a text, take a loose thing.
   The two leaves of a gate swing together, because they share a portal.
+  A chest whose lid is on a joint opens its lid with its panel, and `shut_lid` shuts it when the panel closes.
 - A left click strikes a breakable within 2 m.
   A crate takes two strikes and the loose wall five, and the last one writes `AshlarBreak`.
   The shards fly, bounce once and come to rest on what a ray down from their centre meets; they do not collide with each other.
@@ -827,13 +903,20 @@ A cooked file carries a structure's asset path, instance ids, element ids and jo
 That is all the layer reads.
 A structure is named by its asset's file stem, so `timber-cottage`, and a thing by `(instance, element)` or `(instance, joint)`.
 `TABLE` in `play/things.rs` names the slice's own, such as the cottage's hall chest and the keep gate, and gives each its use and its contents.
-Rules name the rest: any hinge or slider is a door, any `chest_body` is a chest, and any element the plugin reports as breakable can be struck.
+Rules name the rest: any hinge or slider is a door, but a joint called `lid` is the chest under it, any `chest_body` is a chest, and any element the plugin reports as breakable can be struck.
 So a door or a chest from your own recipes works with no row, and a row is only for a name, a lock, a book or fixed contents.
+
+A loose thing is named by its root, not by an element.
+A hit whose owner root carries `AshlarThing` is named by its kind;
+if the kind is in `TAKE` in `play/taking.rs` (a book, a cup, a bowl, a plate, a jug, a tankard) it can be taken, and one tagged `readable`, the open journal, is read instead.
+`E` despawns the thing's root, puts the item in the inventory and writes `"<structure>@<x>,<z>/<thing id>"` into `Taken`.
+When the house streams out and back, every thing is spawned again, and `forget_taken`, which runs after `AshlarSystems::Spawn`, despawns each one `Taken` holds before its pieces exist.
+That is the whole of "takeable": a table of kinds in the game, and the library's stable ids.
 
 State is keyed by placement, `"<structure>@<x>,<z>/<instance>"`, where the position is the root's, rounded to the metre.
 One structure placed twice keeps two chests.
 If you place one asset twice within a metre, the key cannot tell the two apart; that is the case for an `AshlarPlacement` in the library, which does not exist yet.
-What a game would save lives in six resources: `Inventory`, `Containers`, `Locks`, `Broken`, `Fatigue` and `DayCycle`.
+What a game would save lives in seven resources: `Inventory`, `Containers`, `Locks`, `Broken`, `Fatigue`, `DayCycle` and `Taken`.
 Nothing saves them.
 
 The keep starts locked.
@@ -1068,6 +1151,12 @@ The template's settlement costs this, measured on the workstation that wrote the
 The four houses roughly doubled the worst chunk: its ceilings were 396 near and 152 far pieces before them.
 A house is 118 to 284 near pieces and 41 to 104 far as cooked, and 0.56 to 1.12 MB.
 The first three rows were measured before the houses; a content step run after them wrote 32 files, 11.9 MB and 66 bound materials, in 72.8 s cold and 13.3 s warm.
+
+Dressing the houses with things grew them again.
+The worst near chunk spawns 803 pieces, 40 loose things and 267,152 bytes of thing files, and its ceilings are 884 pieces, 44 things and 293,868 bytes.
+A house is up to 127,354 level-0 triangles and 0.86 to 2.52 MB, the stone house the largest and 15 % over the 2.2 MB the design asked for, most of it beds with draped cloth and merged shelves of books.
+The step writes 15 loose thing files, 0.3 MB in all, and with `--features bc` ran in 233.9 s with the houses cold and 77 bound materials.
+The template's game times its rooms with `--time`; on the four room shots the frame was no slower than before the things, and that comparison cannot resolve less than a millisecond.
 
 The chunk figures are what `slice-stats` counts, headless, and CI holds them.
 The hitch is one machine's, which is why `just spikes` is local.

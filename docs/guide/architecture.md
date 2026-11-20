@@ -1,6 +1,6 @@
 # Architecture
 
-ashlar is eleven crates, and the first thing to know about them is which half each belongs to.
+ashlar is thirteen crates, and the first thing to know about them is which half each belongs to.
 The *content* half runs when content changes and writes files.
 The *game* half loads those files and draws them, and never links the content half.
 
@@ -8,13 +8,15 @@ The *game* half loads those files and draws them, and never links the content ha
 
 | Crate | What it is | Half |
 | --- | --- | --- |
-| `ashlar` | The domain: parts, curves, sweeps, lofts, deformers, signed distance fields, instances, sockets, slots, rooms, polygon footprints, skeleton roofs, facade grammars, a lot solver, terrain fitting, levels of detail, `WorldManifest`, and the `.ashlar` file | both |
+| `ashlar` | The domain: parts, curves, sweeps, lofts, deformers, signed distance fields, grid solids, instances, sockets and their surfaces, slots, rooms, polygon footprints, skeleton roofs, facade grammars, a lot solver, terrain fitting, levels of detail, `WorldManifest`, thing references and metadata, and the `.ashlar` file | both |
 | `ashlar-surface` | The material vocabulary both halves share: `MaterialDefinition`, `Surface`, `Binding`, multi-lobe PBR, terrain splat, water and weathering profiles | both |
 | `ashlar-strands` | Strand sets: placing, meshing and reading baked grass, fur and moss | game |
 | `ashlar-bevy` | The Bevy adapter: `AshlarPlugin`, unified 32-byte PBR surface shader, atmosphere, weather and world streaming for the game; tool features for authoring | game |
 | `ashlar-manifold` | The mesher and `CachedMesher`, over the native Manifold kernel, with its level set for sculpted solids | content |
-| `ashlar-material` | Material graphs, the default library of 53 surfaces, the bake and the KTX2 export | content |
+| `ashlar-material` | Material graphs, the default library of 92 graphs, the bake and the KTX2 export | content |
 | `ashlar-organic` | Deterministic rocks, cliffs, boulders, broadleaf trees, conifers, shrubs, deadwood, and ivy grown over a meshed building | content |
+| `ashlar-cloth` | Cloth draped once at cook time and cushions in closed form, both written as grid solids | content |
+| `ashlar-things` | Things: the `Family` trait, kits, classes, stable ids, arrangements, dressing by rule, placement by hand, and merged or loose dispositions | content |
 | `ashlar-terrain` | Heightfield terrain chunks with pad grading, rivers, roads, cliff skirts and splat weights | content |
 | `ashlar-world` | Multi-chunk world authoring, cross-chunk stitching, biome scatter and `WorldManifest` generation | content |
 | `ashlar-content` | The content step as a library: bake a game's buildings, props, materials and multi-chunk worlds to files | content |
@@ -27,6 +29,8 @@ ashlar-surface    nothing of ours
 ashlar-strands    nothing of ours
 ashlar            ashlar-surface
 ashlar-organic    ashlar
+ashlar-cloth      ashlar
+ashlar-things     ashlar
 ashlar-terrain    ashlar
 ashlar-world      ashlar, ashlar-organic, ashlar-terrain
 ashlar-manifold   ashlar
@@ -59,6 +63,12 @@ and rewrites the definition to name those files through `Surface::Files`.
 because a file cannot take a parameter at runtime.
 In the game, `AshlarPlugin` loads the `.ashlar` file and the `library.materials.ron` as assets
 and spawns every level with its distance band, the collision proxies and the rooms.
+
+Things take the same road with one step more.
+A content step dresses a furnished building through `ashlar-things`, which makes each thing from its family as a part,
+merges some into the building and lists the rest as references to thing files, and `Content::write_things` cooks those files.
+`AshlarPlugin` loads a building's thing files with it and spawns each reference as a root of its own.
+The cloth on a bed is solved by `ashlar-cloth` while the family makes the bed, and the recipe keeps only the points it ended at.
 
 The tool path is the same pipeline without the files.
 `ashlar-bevy`'s `runtime-bake` feature bakes a `Surface::Graph` into images when the material is registered,
@@ -134,3 +144,11 @@ A *fracturable* element is cut into *shards* by the content step,
 each the element less the outside of one Voronoi cell and each with a convex hull,
 so the faces a break exposes wear a slot of their own.
 At run time a break swaps the intact pieces for the shards, and no geometry is computed.
+
+**Thing, family, disposition.**
+A *thing* is a prop with a family, a stable id and a place: a book on a shelf, a cup on a table, a blanket on a bed.
+A *family* makes one kind of thing in one style from a seed and parameters, as a part of one building; a *kit* maps the roles rules name (`book`) to families (`village:book`).
+A thing's *disposition* is how the game's content step draws it:
+*merged* into its room's merge group, or *loose*, an entity of its own on a cooked file that is shared by every placement of its variant (*instanced*) or its alone (*unique*).
+A loose thing is a `ThingRef` in its building's cooked file, so the game reads it with `ashlar` and no thing crate.
+Whether a thing can be taken is never the library's word.

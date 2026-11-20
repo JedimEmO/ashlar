@@ -1,6 +1,6 @@
 ---
 name: ashlar-geometry
-description: Teaches how to author building geometry with the ashlar recipe API in this repository. Use when asked to author a part, add a building part, make a facade, door, window or roof, assemble a building, attach to a socket, add a collision proxy, fix a mesh that has a hole or is not closed, dress cut faces, choose a UV mode, fit a building to terrain, or add a showcase scene to the preview.
+description: Teaches how to author building geometry with the ashlar recipe API in this repository. Use when asked to author a part, add a building part, make a facade, door, window or roof, assemble a building, attach to a socket, add a collision proxy, fix a mesh that has a hole or is not closed, dress cut faces, choose a UV mode, fit a building to terrain, drape cloth or make a cushion, write a family of things (books, chests, beds, tableware) or a socket surface things stand on, or add a showcase scene to the preview.
 ---
 
 # Authoring building geometry with ashlar
@@ -29,8 +29,10 @@ error path.
   Y, for domes, pods and tanks), `extrude_profile` and `revolve_profile` (the
   same over a `Profile2D`), `sweep_curve` (a `Profile2D` swept along a
   `Spine3D`; `sweep`, `sweep_closed` and `sweep_tapered` take plain points),
-  `loft` (`LoftStation` cross-sections, each on its own pose), `hull` and
-  `sdf` (a signed distance field, for organic carving);
+  `loft` (`LoftStation` cross-sections, each on its own pose), `hull`,
+  `sdf` (a signed distance field, for organic carving), `grid` (a closed
+  solid from a grid of points: cloth, a page, a cushion) and the builder
+  `rounded_box` (every edge filleted);
   `subtract`, `union`, `intersect`, `arrayed`, `mirrored` and the deformers
   (`tapered`, `twisted`, `bent`, `sculpt_wobble`, or `deform` with any
   `Deformer`) wrap an existing tree in a new node. `CapBevel` chamfers or
@@ -370,6 +372,59 @@ placement belongs to the game that embeds the building.
   typed `GroundError`. Keep the spec beside the geometry it describes, with the
   footprint matching the authored slab; `crates/ashlar/tests/grounding.rs` is
   the worked example.
+
+## Grids, cloth, cushions and things
+
+- `Geometry::grid(points, columns, back)` is a closed solid from `rows *
+  columns` points, row-major. `GridBack::Thickness(m)` thickens a sheet back
+  along its normals (0.5 mm to 0.1 m) and closes it with a rim;
+  `GridBack::Surface(points)` closes it with a second grid whose border equals
+  the front's within 1e-9 m. Columns along +X and rows along +Z face +Y. UVs
+  are rest-space metres (`with_grid_uvs`, or the first row's and column's
+  polyline lengths) and survive a cut or a union. The ladder keeps every
+  `round(1 / segment_scale)`th row and column, borders always.
+- A sheet folded tighter than its thickness crosses itself, and the kernel
+  refuses it with "the grid's front and back cross; drape it with more bend
+  stiffness or a larger fold gap". Test a drape before the kernel does: run
+  `ashlar::grid::crossing_triangles(positions, indices)` over the mesh
+  `ashlar::grid::tessellate` makes; `Some((a, b))` names two triangles that
+  pass through each other.
+- Do not write grid points by hand for cloth. `ashlar_cloth::drape(&ClothSpec)`
+  drops a flat sheet onto `Collider`s (`RoundBox`, `Capsule`, `Plane`,
+  `Field(Sdf)`), held by `Pin`s and turned by `Fold`s, and `Draped::geometry()`
+  is the grid. Drape at 5 cm in release (about 0.4 s for a 1.6 by 2.2 m
+  blanket); give a turned-down fold a gap of 2 to 3 cm and expect its edge to
+  roll over about one cell. `drape` refuses a result deeper than a quarter
+  thickness in a collider or stretched past 1.15, at `cloth`. A sheet that
+  folds onto itself with no `Fold` is not kept apart.
+- `ashlar_cloth::cushion(&CushionSpec)` is a pillow or a mattress in closed
+  form; it returns the grid and the seam path, and piping is a closed sweep of
+  a small circle along it. Its bottom is crowned like its top, so it rests on
+  its lowest point: sink it a centimetre into what carries it.
+- Cloth draped over a level-0 mattress can cross itself when the ladder keeps
+  every second row. The reference bed draws its cloth at level 0 only
+  (`lod_size`) and a slab from level 1.
+- `Geometry::rounded_box(size, radius, segments)` is a box from the origin to
+  `size` with every edge rounded: use it for anything a hand would touch, since
+  a 45-degree `chamfered_cuboid` reads as a box at a metre.
+- A socket can carry a `SocketSurface` (`Socket::surface(id, pose,
+  SocketSurface::new([across, deep]).clear(headroom))`): where things stand, a
+  rectangle in the socket's XZ plane, +Y up, +Z to the front. `holds` lists
+  kinds, empty for anything. A table's place settings stand at sockets
+  `seat-0`, `seat-1` ..., at the edge, +Z into the table, +X to the sitter's
+  left.
+- A family of things (`ashlar_things::Family`) makes one part in the
+  catalogue's frame: origin at the middle of the footprint's back edge, at its
+  base, front +Z, elements with no zone and not interior (`apply` sets both),
+  bounds inside `footprint` within 1 mm and reaching it within 5 mm. Draw its
+  parameters with `ThingRequest::resolve` and every other random number from
+  `ThingRequest::stream`. Give a thing that both stands in rows and lies in
+  stacks the state `rest` = `upright` | `flat`. Keep its levels yourself: a
+  detailed set at level 0 with `lod_size` just under the class's level-1
+  feature size, a lighter set through a `StandIn` that replaces nothing, boxes
+  from level 2; an element on a joint is drawn at every level.
+  `examples/showcase/src/things/` holds eighteen worked families, and
+  `docs/guide/props.md#things` is the guide.
 
 ## Shipping it
 

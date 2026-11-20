@@ -134,3 +134,25 @@ A gallery picture is therefore not pixel-comparable with a `--screenshot` of the
 
 Screenshots and galleries work headless on a software renderer such as llvmpipe, just slowly.
 A driver that crashes compiling shaders can be worked around with `--serial-pipelines`.
+
+## Things, close up
+
+A book or a cup is a few centimetres of a scene, so a scene gallery cannot judge one.
+`--things DIR` draws every family of things the binary registers, alone and close, in the same studio, then exits:
+
+```sh
+just things-gallery
+```
+
+That is `cargo run --release -p ashlar-preview -- --things target/things-gallery`.
+For each family it writes `{family}-turn-0.png` to `-turn-270.png`, its default thing from four sides at 2.8 times its bounding radius and at least 0.4 m;
+`{family}-turn-raking.png`, with the key ten degrees above the horizon across the faces in view, to show weave, grain and page lines;
+`{family}-seeds.png`, twelve seeds on a grid; `{family}-states.png`, each state side by side, or three sizes for a family with no states;
+and `{family}-lods.png` and `{family}-lods-wire.png`, levels 0, 1 and 2 side by side at one distance.
+`index.html` groups them by family, and `manifest.tsv` holds each family's triangles at each level for its default thing and its worst seed, with its pieces and materials.
+The eighteen reference families take about four minutes, most of it meshing every family at twelve seeds for the manifest.
+
+The families come from `showcase::things::gallery`.
+A game's own families get the same pictures by building an `ashlar_preview::ThingGallery` of `ThingSheet`s and calling `ashlar_preview::run_things` from its own binary.
+The scenes `things-village` and `things-scifi` are the reference families in a room, every one merged, and the reference gallery draws them as any scene:
+`ashlar-preview --references DIR --reference-scenes things-village,things-scifi`.

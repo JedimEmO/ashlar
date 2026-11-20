@@ -297,6 +297,81 @@ A streamed world puts it on every root of a far chunk, at its load distance less
 ([the worlds guide](worlds.md#the-far-ring)).
 The spawn reads the cached template by reference and clones only what it spawns, so a far root, which spawns less, clones less.
 
+## Loose things
+
+A content step can leave a book, a cup or a chest out of a building's merged pieces and list it in the cooked file as an `ashlar::ThingRef`:
+an id, the thing's own cooked file, a pose, a room, a look, and the kind, class and tags copied from that file.
+The game decides what may be taken, moved or hidden; the adapter's job is to put each such thing in the world as an entity of its own, cheaply.
+[ADR 0017](../adr/0017-things.md) has the reasoning, and the module doc of `ashlar_bevy::things` is the contract in one page.
+
+**Loading.** `BakedBuildingAsset` holds a handle to every distinct file its `things` name, as a `#[dependency]`,
+qualified in the building's own asset source as glTF mounts are.
+So a building is `LoadedWithDependencies` only with its things, the world's retention keeps them while it keeps the building,
+and a file that six houses name is one asset.
+A thing file that fails to load fails only that thing's root, with `AshlarFailed`; the building spawns.
+
+**Spawning.** `spawn_buildings` runs in `AshlarSystems::Spawn`, in `Update`.
+For each reference it adds a child of the building's root carrying:
+
+- `AshlarBuilding` on the thing's file and the building's own library, so the child spawns its pieces, levels, joints and colliders the next time the system runs, from the template every placement of that file shares;
+- `Transform` from the pose, `Name` from the id, and `AshlarThing { id, kind, class, tags, room }`;
+- `AshlarInstanceOverrides` from the look: its tint, its wear, no wetness and the low three bits of its seed, packed into the pieces' `MeshTag`.
+
+The root gains `AshlarThings`, a map from id to entity, only when its file places things, and the system writes one `AshlarThingSpawned { building, thing }` per thing after `AshlarBuildingSpawned`.
+A thing's own root, once its file has spawned, carries `AshlarThingSockets`: the sockets with surfaces its file cooked, in the thing's frame, for a game that puts something on a chest's lid at run time.
+A building's own merged furniture keeps its sockets in `CookedBuilding::sockets`, which no component carries.
+
+**Batching.** Every placement of one variant names one file, so all of them draw from one mesh and one material.
+Bevy 0.19 bins an opaque item by its mesh asset, within a batch set of pipeline and material, and `MeshTag` is per instance, so the look does not split a bin.
+`tests/instancing.rs` holds it on the GPU with 200 roots of one two-element file: two bins of 200 with no overrides, the same two bins with an override on every root,
+and four bins of 100 when every other root binds a second library.
+It is `#[ignore]`d; run it with `cargo test -p ashlar-bevy --test instancing -- --ignored --test-threads 1`.
+It reads the bins through a camera with `NoIndirectDrawing`, which bins as a browser does, because Bevy's multi-draw bins have no public accessor.
+
+**Reach.** A thing's file carries the bands of its class, so a book changes level at 3 m and is gone at 20 m.
+`AshlarPlugin::thing_reach` multiplies every loose thing's bands; it is the resource `AshlarThingReach`, read when a thing spawns, so changing it does not rescale things already spawned.
+The template sets 0.6 under `--handheld`.
+A far-ring root (`AshlarSpawnBeyond`) skips every reference whose reach, so scaled, ends at or before its distance, and hands its distance on to the things it does spawn.
+
+**Culling and weathering.** The portal culler files every piece and joint node under a thing's root in its `AshlarThing::room` of the parent building,
+whatever zone the thing's own file gave them, and hides them and lends them to the lights exactly as it does the room's own pieces.
+It files the building again when a thing's children or its `AshlarThing` change, which is how pieces that arrive a frame after their root are picked up.
+A thing with no room, or a room the building does not declare, is never culled.
+`tag_bases` measures a thing's pieces from its room's floor, so a loose cup and a merged plate on one table weather alike; outdoors, a thing is measured from its own pieces.
+
+**Taking, moving and streaming.** A game takes a thing by despawning its root and moves one by changing its `Transform`, and its `AshlarThing::room` when it crosses into another room.
+Its colliders are on its own root, `AshlarColliders`, placed by its `GlobalTransform`, so they leave and move with it.
+A chunk that streams out despawns its buildings and their things, and when it streams back every thing is spawned again and `AshlarThingSpawned` sent again.
+A game remembers what it took by the thing's id and applies it in a system ordered after the set:
+
+```rust
+fn forget_taken(
+    mut commands: Commands,
+    mut spawned: MessageReader<AshlarThingSpawned>,
+    things: Query<&AshlarThing>,
+    taken: Res<Taken>,
+) {
+    for message in spawned.read() {
+        if things.get(message.thing).is_ok_and(|thing| taken.0.contains(&thing.id)) {
+            commands.entity(message.thing).despawn();
+        }
+    }
+}
+
+app.add_systems(Update, forget_taken.after(AshlarSystems::Spawn));
+```
+
+A thing despawned there never gets pieces, because its own file spawns the next time `spawn_buildings` runs.
+The template's `play::taking` is the same system keyed by the building's placement as well, since one house file stands in several places.
+To add a thing the content step did not cook, spawn an `AshlarBuilding` on a thing file yourself; nothing wraps it.
+
+What this does not cover: `AshlarLevelHold` on a building does not reach its things, which are roots of their own;
+a thing inside a loose thing, a book in a loose chest, spawns and is never culled by room;
+and `AshlarThings` keeps an entity a game despawned, so check it before use.
+`tests/things.rs` holds the rest headlessly: three references over two files, two buildings sharing a file's asset and uploads,
+a despawn in the message's frame, a respawn after a change, the far ring, `thing_reach`, the culler, the floor tag and a version 4 file refused.
+`cargo run -p ashlar-bevy --example things` cooks a shed with three loose books in code and logs each `AshlarThingSpawned`.
+
 ## Glazed panes
 
 A surface whose definition has a `glazing` profile is built by `ashlar_surface_with_height` as a pane: `AlphaMode::Premultiplied`, `double_sided = false` with the default back-face cull even when the definition asks for two sides, `metallic = 0`,
