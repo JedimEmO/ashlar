@@ -5,20 +5,24 @@
 //! thing in it by `(instance, element)` for a collider or `(instance, joint)`
 //! for a door. The [`TABLE`] names the slice's own things. Rules name the
 //! rest, so a generated house's doors and chests work with no row: a hinge or
-//! a slider is a door, a `chest_body` is a chest, and a breakable can be
-//! struck. A hit on terrain, a prop or anything else unnamed is no thing, but
-//! the ray still stopped there, so a wall hides what is behind it.
+//! a slider is a door, a hinge called [`LID`] is a chest's lid, a `chest_body`
+//! is a chest, and a breakable can be struck. A loose thing, a root carrying
+//! [`AshlarThing`], is named by its kind and taken by the rule in
+//! [`taking`](super::taking), or read when it is the open journal. A hit on
+//! terrain, a prop or anything else unnamed is no thing, but the ray still
+//! stopped there, so a wall hides what is behind it.
 //!
 //! State is keyed by placement, `"<structure>@<x>,<z>/<instance>"`, with the
 //! root's position rounded to the metre, so one asset placed twice keeps two
 //! of everything.
 use bevy::{ecs::system::SystemParam, prelude::*};
 
-use ashlar_bevy::prelude::{AshlarBreakables, AshlarBuilding, AshlarJoint};
+use ashlar_bevy::prelude::{AshlarBreakables, AshlarBuilding, AshlarJoint, AshlarThing};
 
 use super::{
     Act, Containers, Inventory, ItemId, Locks, Stock, TextId, Thing, ThingKey,
     breaking::STRIKES_DEFAULT,
+    taking::{taken_key, takes},
 };
 use crate::walk::{HitKind, RayHit};
 
@@ -204,6 +208,16 @@ pub const TABLE: &[Row] = &[
 /// searchable with no row of its own.
 pub const CHEST: &str = "chest_body";
 
+/// The joint every chest's lid is on: `E` on it opens the lid and searches
+/// the chest, on the state key of the body beneath it.
+pub const LID: &str = "lid";
+
+/// The tag a family gives a thing that can be read: the open journal.
+pub const READABLE: &str = "readable";
+
+/// What the open journal on a study desk reads.
+pub const JOURNAL: TextId = "open-journal";
+
 /// What a container the table does not list may hold: it takes up to three
 /// picks of these, seeded by its state key.
 pub const LOOT: &[(ItemId, u32)] = &[
@@ -322,6 +336,10 @@ pub struct Resolver<'w, 's> {
     pub locks: Option<Res<'w, Locks>>,
     /// What searched containers still hold.
     pub containers: Option<Res<'w, Containers>>,
+    /// Every loose thing's root, with its building.
+    pub things: Query<'w, 's, (&'static AshlarThing, &'static ChildOf)>,
+    /// Every transform, for a loose thing's key.
+    pub transforms: Query<'w, 's, (&'static Transform, Option<&'static ChildOf>)>,
 }
 
 impl Resolver<'_, '_> {
@@ -330,6 +348,9 @@ impl Resolver<'_, '_> {
     #[must_use]
     pub fn thing(&self, hit: &RayHit) -> Option<(Thing, Entity)> {
         let entity = Entity::try_from_bits(hit.owner)?;
+        if self.things.contains(entity) {
+            return self.loose(entity).map(|thing| (thing, entity));
+        }
         match (hit.kind, hit.element.as_ref()) {
             (HitKind::Moving, _) => self.door(entity).map(|thing| (thing, entity)),
             (HitKind::Static, Some((instance, element))) => self
@@ -339,7 +360,42 @@ impl Resolver<'_, '_> {
         }
     }
 
-    /// A joint as a door, if it shuts.
+    /// A loose thing's root as a thing: taken by its kind, or read when it
+    /// is readable. Its key is its building's placement and its own id.
+    fn loose(&self, root: Entity) -> Option<Thing> {
+        let (thing, parent) = self.things.get(root).ok()?;
+        let building = parent.parent();
+        let placement = self.placements.of(building)?;
+        let state = taken_key(building, &thing.id, &self.placements, &self.transforms)?;
+        let readable = thing.tags.iter().any(|tag| tag == READABLE);
+        let (name, act) = if readable {
+            ("Open journal".to_owned(), Some(Act::Read(JOURNAL)))
+        } else {
+            (humanize(&thing.kind), takes(&thing.kind).map(Act::Take))
+        };
+        Some(Thing {
+            key: ThingKey {
+                structure: placement.structure,
+                instance: thing.id.clone(),
+                part: thing.kind.clone(),
+            },
+            state,
+            name,
+            act,
+            strike: false,
+            empty: false,
+        })
+    }
+
+    /// Whether the container `key` at `state` is known to hold nothing.
+    fn empty(&self, state: &str, key: &ThingKey) -> bool {
+        self.containers
+            .as_ref()
+            .and_then(|containers| containers.0.get(state))
+            .map_or_else(|| contents(state, key).is_empty(), Stock::is_empty)
+    }
+
+    /// A joint as a door, if it shuts, or as a chest when it is a lid.
     fn door(&self, entity: Entity) -> Option<Thing> {
         let (joint, parent) = self.joints.get(entity).ok()?;
         if !joint.kind.shuts() {
@@ -347,6 +403,26 @@ impl Resolver<'_, '_> {
         }
         let placement = self.placements.of(parent.parent())?;
         let (instance, part) = joint.id.rsplit_once('/').unwrap_or(("", joint.id.as_str()));
+        if part == LID {
+            // The chest beneath: its body's key, so the lid and the body
+            // search one container.
+            let key = ThingKey {
+                structure: placement.structure.clone(),
+                instance: instance.to_owned(),
+                part: CHEST.to_owned(),
+            };
+            let state = placement.state(instance);
+            let name = row(&key).map_or_else(|| "Chest".to_owned(), |row| row.name.to_owned());
+            let empty = self.empty(&state, &key);
+            return Some(Thing {
+                key,
+                state,
+                name,
+                act: Some(Act::Search),
+                strike: false,
+                empty,
+            });
+        }
         let key = ThingKey {
             structure: placement.structure.clone(),
             instance: instance.to_owned(),
@@ -406,12 +482,7 @@ impl Resolver<'_, '_> {
                 return None;
             }
         };
-        let empty = act == Some(Act::Search)
-            && self
-                .containers
-                .as_ref()
-                .and_then(|containers| containers.0.get(&state))
-                .map_or_else(|| contents(&state, &key).is_empty(), Stock::is_empty);
+        let empty = act == Some(Act::Search) && self.empty(&state, &key);
         Some(Thing {
             key,
             state,

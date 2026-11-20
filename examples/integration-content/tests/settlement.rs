@@ -538,6 +538,49 @@ fn scratch_root() -> std::path::PathBuf {
     root
 }
 
+/// Every loose thing a structure of `cooked` names is a thing file the step
+/// wrote under `root`, binding only baked materials, and the houses name some.
+fn every_named_thing_is_written(root: &std::path::Path, cooked: &integration_content::Cooked) {
+    // Every loose thing a structure names is a thing file the step wrote,
+    // and the houses name some.
+    let written: std::collections::BTreeSet<&str> = cooked
+        .things
+        .iter()
+        .map(|thing| thing.path.as_str())
+        .collect();
+    assert_eq!(
+        written.len(),
+        cooked.things.len(),
+        "a thing file listed twice"
+    );
+    let mut named = 0;
+    for file in manifest_files(&cooked.world) {
+        let bytes = std::fs::read(root.join(&file)).expect("a structure is written");
+        let structure = ashlar::CookedBuilding::read(&bytes).expect("a structure reads");
+        for thing in &structure.things {
+            named += 1;
+            assert!(
+                written.contains(thing.asset.as_str()),
+                "{file} names {}, which the step did not write",
+                thing.asset
+            );
+        }
+    }
+    assert!(named > 40, "the houses name {named} loose things");
+    for path in &written {
+        let bytes = std::fs::read(root.join(path)).expect("a thing file is written");
+        let thing = ashlar::CookedBuilding::read(&bytes).expect("a thing file reads");
+        assert!(thing.thing.is_some(), "{path} is not a thing file");
+        for binding in &thing.bindings {
+            assert!(
+                cooked.bound.contains(&binding.material),
+                "{path} binds {}, which was not baked",
+                binding.material
+            );
+        }
+    }
+}
+
 #[test]
 #[ignore = "cooks the whole settlement; run in release"]
 fn the_content_step_writes_a_world_the_game_can_read() {
@@ -577,6 +620,8 @@ fn the_content_step_writes_a_world_the_game_can_read() {
             "{file} is named but not written"
         );
     }
+
+    every_named_thing_is_written(&root, &cooked);
 
     for key in IMPOSTOR_TREES {
         let path = root

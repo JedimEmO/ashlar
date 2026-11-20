@@ -30,8 +30,9 @@ use ashlar_content::{Content, flatten_overrides};
 use ashlar_showcase::{self as showcase, Scene, library};
 
 /// The scenes measured when none are named: the web demo's twelve, then the
-/// villa and the world scenes, which the demo does not carry.
-const DEFAULT_SCENES: [&str; 18] = [
+/// villa, the world scenes and the two rooms of things, which the demo does
+/// not carry.
+const DEFAULT_SCENES: [&str; 20] = [
     "hero-gallery",
     "metropolis",
     "keep-yard",
@@ -50,6 +51,8 @@ const DEFAULT_SCENES: [&str; 18] = [
     "river-kingdom",
     "grove",
     "alpine",
+    "things-village",
+    "things-scifi",
 ];
 
 /// Cook threads, bounded for this machine.

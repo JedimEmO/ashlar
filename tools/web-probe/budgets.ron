@@ -68,7 +68,7 @@
             ],
         ),
         "interior": (
-            cooked: (raw: 107514, gzip: 62919),
+            cooked: (raw: 107514, gzip: 62918),
             maps_raw: (disk: 6362125, gpu: 29989239),
             maps_bc: (disk: 4195452, gpu: 7498023),
             maps_astc: (disk: 4291025, gpu: 7498023),
@@ -178,6 +178,22 @@
                 (pieces: 1634, batches: 1434, materials: 47, meshes: 1433, triangles: 540188),
             ],
         ),
+        "things-scifi": (
+            cooked: (raw: 464561, gzip: 284510),
+            levels: [
+                (pieces: 315, batches: 91, materials: 19, meshes: 91, triangles: 54822),
+                (pieces: 11, batches: 11, materials: 4, meshes: 11, triangles: 229),
+                (pieces: 4, batches: 4, materials: 3, meshes: 4, triangles: 40),
+            ],
+        ),
+        "things-village": (
+            cooked: (raw: 981463, gzip: 719832),
+            levels: [
+                (pieces: 238, batches: 97, materials: 17, meshes: 97, triangles: 76629),
+                (pieces: 11, batches: 11, materials: 7, meshes: 11, triangles: 313),
+                (pieces: 5, batches: 5, materials: 4, meshes: 5, triangles: 88),
+            ],
+        ),
         "villa": (
             cooked: (raw: 1032859, gzip: 580016),
             levels: [
@@ -191,8 +207,8 @@
     // `slice-stats`: counts and bytes, as tight as the cooked figures.
     chunk_spawns: {
         "integration-settlement": (
-            near: (roots: 43, pieces: 688, joints: 10, materials: 50, terrain_bytes: 300722, file_bytes: 3767802),
-            far: (roots: 43, pieces: 224, joints: 10, materials: 50, terrain_bytes: 300722, file_bytes: 3767802),
+            near: (roots: 43, pieces: 884, joints: 10, materials: 63, terrain_bytes: 300722, file_bytes: 5829877, things: 44, thing_bytes: 468769),
+            far: (roots: 43, pieces: 224, joints: 10, materials: 63, terrain_bytes: 300722, file_bytes: 5829877, things: 0, thing_bytes: 468769),
         ),
     },
     // Native walk spikes on one workstation, from `just spikes`: plus

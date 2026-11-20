@@ -469,6 +469,13 @@ pub fn village() -> Result<Building> {
             .portal("window-west")
             .portal("window-east"),
         );
+    // The household's bed and chest are the showcase's things now, and wear
+    // their own slots: oak, iron, ticking, linen and wool.
+    for (slot, key) in ashlar_showcase::things::BINDINGS {
+        if !matches!(slot, "metal" | "ceramic" | "lamp") {
+            builder = builder.material(slot, key);
+        }
+    }
     let room = room();
     for (item, at, facing) in FURNITURE {
         let id = format!("cottage-{item}");

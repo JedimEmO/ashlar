@@ -13,10 +13,15 @@
 //! Each distinct file the manifest names is spawned twice: once as a near
 //! root, and once carrying `AshlarSpawnBeyond` at the load distance less the
 //! far ring's overhang, as a far chunk's roots carry it. Once both have
-//! spawned, the run counts the pieces (impostor quads included) and joints
-//! under each. A chunk's near work is the sum of its roots' near counts, the
-//! distinct materials its files bind, and the bytes of its terrain file and of
-//! its structure and prop files; its far work is the same with the far counts.
+//! spawned, and every loose thing a house places has spawned under it, the
+//! run counts the pieces (impostor quads and the things' pieces included),
+//! joints and loose thing roots under each. A chunk's near work is the sum of
+//! its roots' near counts, the distinct materials its files bind, and the
+//! bytes of its terrain file, of its structure and prop files and of the
+//! distinct thing files those name; its far work is the same with the far
+//! counts. A far root skips its things, but the loader reads their files as
+//! the building's dependencies all the same, so the thing bytes are the same
+//! near and far.
 //!
 //! `<dir>/chunks.ron` holds the worst of each figure over the chunks, which
 //! `budgets check --chunks` holds to `chunk_spawns` in `budgets.ron`. Every
@@ -41,6 +46,7 @@ use ashlar_bevy::{
         AshlarSpawned, MaterialLibraryAsset,
     },
     joints::AshlarJoint,
+    prelude::AshlarThing,
     world::WorldFarRing,
 };
 use ashlar_content::Content;
@@ -98,16 +104,19 @@ fn plain_library(bound: &BTreeSet<String>) -> MaterialLibrary {
 struct Spawned {
     pieces: u64,
     joints: u64,
+    /// Loose thing roots.
+    things: u64,
     /// Of the pieces, how many are impostor quads; printed, not held.
     impostors: u64,
 }
 
-/// One distinct cooked file: its bytes, the keys it binds, and what it
-/// spawns near and far.
+/// One distinct cooked file: its bytes, the keys it binds, the thing files it
+/// names, and what it spawns near and far.
 #[derive(Debug, Default)]
 struct File {
     bytes: u64,
     keys: BTreeSet<String>,
+    things: BTreeSet<String>,
     near: Spawned,
     far: Spawned,
 }
@@ -127,6 +136,9 @@ fn count_under(world: &World, root: Entity) -> Spawned {
         }
         if entity.contains::<AshlarJoint>() {
             counted.joints += 1;
+        }
+        if entity.contains::<AshlarThing>() {
+            counted.things += 1;
         }
         if let Some(children) = entity.get::<Children>() {
             pending.extend(children.iter());
@@ -185,9 +197,19 @@ fn spawn_counts(root: &Path, files: &mut BTreeMap<String, File>) -> Result<()> {
                 .map(|f| f.0.clone());
             bail!("{path} failed to spawn: {reason:?}");
         }
+        let things: Vec<EntityRef> = world
+            .iter_entities()
+            .filter(EntityRef::contains::<AshlarThing>)
+            .collect();
+        if let Some(failed) = things.iter().find(|thing| thing.contains::<AshlarFailed>()) {
+            let id = failed.get::<AshlarThing>().map(|thing| thing.id.clone());
+            let reason = failed.get::<AshlarFailed>().map(|f| f.0.clone());
+            bail!("the thing {id:?} failed to spawn: {reason:?}");
+        }
         if roots
             .iter()
             .all(|(_, _, entity)| world.entity(*entity).contains::<AshlarSpawned>())
+            && things.iter().all(EntityRef::contains::<AshlarSpawned>)
         {
             break;
         }
@@ -283,23 +305,46 @@ fn run() -> Result<()> {
                     .iter()
                     .map(|binding| binding.material.clone())
                     .collect(),
+                things: building
+                    .things
+                    .iter()
+                    .map(|thing| thing.asset.clone())
+                    .collect(),
                 ..File::default()
             },
         );
     }
+    // Each thing file's bytes and the keys it binds, which its chunk loads.
+    let mut thing_bytes: BTreeMap<String, (u64, BTreeSet<String>)> = BTreeMap::new();
+    for path in files.values().flat_map(|file| &file.things) {
+        let bytes = std::fs::read(assets.join(path)).with_context(|| format!("reading {path}"))?;
+        let thing = CookedBuilding::read(&bytes).with_context(|| format!("reading {path}"))?;
+        let keys = thing
+            .bindings
+            .iter()
+            .map(|binding| binding.material.clone())
+            .collect();
+        thing_bytes.insert(path.clone(), (bytes.len() as u64, keys));
+    }
     spawn_counts(&assets, &mut files)?;
-    eprintln!("file\tbytes\tnear pieces\tfar pieces\tfar impostors\tjoints");
+    eprintln!("file\tbytes\tnear pieces\tfar pieces\tfar impostors\tjoints\tthings");
     for (path, file) in &files {
         eprintln!(
-            "{path}\t{}\t{}\t{}\t{}\t{}",
-            file.bytes, file.near.pieces, file.far.pieces, file.far.impostors, file.near.joints
+            "{path}\t{}\t{}\t{}\t{}\t{}\t{}",
+            file.bytes,
+            file.near.pieces,
+            file.far.pieces,
+            file.far.impostors,
+            file.near.joints,
+            file.near.things
         );
     }
 
     let mut worst_near = ChunkWork::default();
     let mut worst_far = ChunkWork::default();
     eprintln!(
-        "chunk\tnear roots\tnear pieces\tfar pieces\tjoints\tmaterials\tterrain bytes\tfile bytes"
+        "chunk\tnear roots\tnear pieces\tfar pieces\tjoints\tmaterials\tterrain bytes\tfile bytes\
+         \tthings\tthing bytes"
     );
     for chunk in &cooked.world.manifest.chunks {
         let terrain = &files[&chunk.terrain_asset];
@@ -314,14 +359,23 @@ fn run() -> Result<()> {
         for path in &distinct {
             keys.extend(files[*path].keys.iter().cloned());
         }
-        let materials = with_splat_layers(&keys, &definitions).len() as u64;
         let file_bytes = distinct.iter().map(|path| files[*path].bytes).sum();
+        let thing_files: BTreeSet<&String> = distinct
+            .iter()
+            .flat_map(|path| &files[*path].things)
+            .collect();
+        let thing_file_bytes = thing_files.iter().map(|path| thing_bytes[*path].0).sum();
+        for path in &thing_files {
+            keys.extend(thing_bytes[*path].1.iter().cloned());
+        }
+        let materials = with_splat_layers(&keys, &definitions).len() as u64;
         let work = |pick: fn(&File) -> Spawned| {
             let mut sum = pick(terrain);
             for path in &placed {
                 let spawned = pick(&files[*path]);
                 sum.pieces += spawned.pieces;
                 sum.joints += spawned.joints;
+                sum.things += spawned.things;
             }
             ChunkWork {
                 roots: 1 + placed.len() as u64,
@@ -330,12 +384,14 @@ fn run() -> Result<()> {
                 materials,
                 terrain_bytes: terrain.bytes,
                 file_bytes,
+                things: sum.things,
+                thing_bytes: thing_file_bytes,
             }
         };
         let near = work(|file| file.near);
         let far = work(|file| file.far);
         eprintln!(
-            "{:?}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{:?}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             chunk.coords,
             near.roots,
             near.pieces,
@@ -343,7 +399,9 @@ fn run() -> Result<()> {
             near.joints,
             near.materials,
             near.terrain_bytes,
-            near.file_bytes
+            near.file_bytes,
+            near.things,
+            near.thing_bytes
         );
         worst_near = worst_near.max(near);
         worst_far = worst_far.max(far);

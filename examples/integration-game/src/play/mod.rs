@@ -1,16 +1,20 @@
 //! The play layer: what makes the slice a game rather than a walk.
 //!
 //! Look at a thing and a small label names it; press `E` to use it. Doors open
-//! and shut, chests are searched into what you carry, books are read off the
-//! shelves, one lock wants its key, crates and a loose wall break when struck,
-//! jumps spend fatigue and rest restores it while the sky turns over.
+//! and shut, chests open their lids and are searched into what you carry,
+//! books are read off the shelves, loose books and tableware are taken off
+//! tables, desks and chests, one lock wants its key, crates and a loose wall
+//! break when struck, jumps spend fatigue and rest restores it while the sky
+//! turns over.
 //!
 //! Everything here is named from ids the cooked files already carry: a
 //! structure by its asset's file stem, a thing by `(instance, element)` or
-//! `(instance, joint)`. A table names the slice's own things, and rules name
-//! the rest, so any hinge is a door and any `chest_body` is a chest with no row
-//! of its own. State is keyed by placement, `"<structure>@<x>,<z>/<instance>"`,
-//! so one structure placed twice keeps two of everything.
+//! `(instance, joint)`, and a loose thing by its own stable id. A table names
+//! the slice's own things, and rules name the rest, so any hinge is a door, a
+//! hinge called `lid` is a chest's lid, any `chest_body` is a chest with no row
+//! of its own, and a loose thing is taken by its kind. State is keyed by
+//! placement, `"<structure>@<x>,<z>/<instance>"`, so one structure placed twice
+//! keeps two of everything.
 //!
 //! The walker knows nothing of this. The play layer talks to it through
 //! [`WalkerGate`], [`MouseLook`](crate::colliders::MouseLook) and
@@ -19,9 +23,9 @@
 //! `tests/play.rs` and `tests/hud.rs`, which drive it. The slice still builds
 //! and walks, with `E` on the nearest door.
 //!
-//! The state a save would keep is six resources: [`Inventory`],
-//! [`Containers`], [`Locks`], [`Broken`], [`Fatigue`] and the
-//! [`DayCycle`](crate::sky::DayCycle).
+//! The state a save would keep is seven resources: [`Inventory`],
+//! [`Containers`], [`Locks`], [`Broken`], [`Fatigue`], the
+//! [`DayCycle`](crate::sky::DayCycle) and [`Taken`](taking::Taken).
 //!
 //! There is no sound. [`Say`] is written on every use, for an audio module to
 //! hang a sound on later.
@@ -36,6 +40,7 @@ pub mod fatigue;
 pub mod items;
 pub mod rest;
 pub mod stills;
+pub mod taking;
 pub mod target;
 pub mod texts;
 pub mod things;
@@ -75,6 +80,7 @@ impl Plugin for PlayPlugin {
                 fatigue::plugin,
                 rest::plugin,
                 breaking::plugin,
+                taking::plugin,
             ));
         if self.hud {
             app.add_plugins(ui::plugin);
@@ -122,6 +128,8 @@ pub enum Act {
     Search,
     /// A book or a note: open the reading panel.
     Read(TextId),
+    /// A loose thing that can be carried: take it as this item.
+    Take(ItemId),
 }
 
 /// A thing the crosshair can be on.
@@ -146,7 +154,8 @@ pub struct Thing {
 pub struct Aimed {
     /// What it is.
     pub thing: Thing,
-    /// The joint for a door, the building root otherwise.
+    /// The joint for a door or a lid, the loose thing's own root for a loose
+    /// thing, the building root otherwise.
     pub entity: Entity,
     /// Metres from the eye.
     pub distance: f32,
@@ -213,6 +222,42 @@ pub const ITEMS: &[Item] = &[
         id: "whetstone",
         name: "a whetstone",
         plural: "whetstones",
+        eat: 0.0,
+    },
+    Item {
+        id: "book",
+        name: "a worn book",
+        plural: "worn books",
+        eat: 0.0,
+    },
+    Item {
+        id: "cup",
+        name: "an earthenware cup",
+        plural: "earthenware cups",
+        eat: 0.0,
+    },
+    Item {
+        id: "bowl",
+        name: "an earthenware bowl",
+        plural: "earthenware bowls",
+        eat: 0.0,
+    },
+    Item {
+        id: "plate",
+        name: "an earthenware plate",
+        plural: "earthenware plates",
+        eat: 0.0,
+    },
+    Item {
+        id: "jug",
+        name: "a stoneware jug",
+        plural: "stoneware jugs",
+        eat: 0.0,
+    },
+    Item {
+        id: "tankard",
+        name: "a pewter tankard",
+        plural: "pewter tankards",
         eat: 0.0,
     },
     Item {

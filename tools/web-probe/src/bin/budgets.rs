@@ -77,15 +77,17 @@ use serde::{Deserialize, Serialize};
 /// The checked-in ceilings.
 const DEFAULT_BUDGETS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/budgets.ron");
 
-/// The scenes `scene-stats` cooks that the demo does not carry: the villa and
-/// the world scenes, terrain and props included.
-const SHOWCASE: [&str; 6] = [
+/// The scenes `scene-stats` cooks that the demo does not carry: the villa,
+/// the world scenes, terrain and props included, and the two rooms of things.
+const SHOWCASE: [&str; 8] = [
     "villa",
     "metropolis-large",
     "river-hamlet",
     "river-kingdom",
     "grove",
     "alpine",
+    "things-village",
+    "things-scifi",
 ];
 
 /// The file `run_content` leaves in an asset root while the content step
@@ -1717,11 +1719,15 @@ mod tests {
             materials: 30,
             terrain_bytes: 270_000,
             file_bytes: 2_800_000,
+            things: 120,
+            thing_bytes: 400_000,
         };
         ChunkSpawns {
             near,
             far: chunk_work::ChunkWork {
                 pieces: 140,
+                things: 0,
+                thing_bytes: 0,
                 ..near
             },
         }
@@ -1748,6 +1754,24 @@ mod tests {
         assert!(!passed);
         assert!(out.contains("far chunk pieces"), "{out}");
         assert!(!out.contains("near chunk pieces"), "{out}");
+
+        // The loose things a chunk spawns and the bytes of their files are
+        // held as the rest are.
+        for grow in [
+            |work: &mut chunk_work::ChunkWork| work.things += 1,
+            |work: &mut chunk_work::ChunkWork| work.thing_bytes += 1,
+        ] {
+            let mut grown = measured.clone();
+            grow(&mut grown.chunk_spawns.get_mut("settlement").unwrap().near);
+            let (out, passed) = report(&compare(&grown, &ceilings), false, 0.25);
+            assert!(!passed && out.contains("near chunk thing"), "{out}");
+        }
+        // A file written before things had either figure still reads, as none.
+        let old: chunk_work::ChunkWork = ron::from_str(
+            "(roots: 1, pieces: 2, joints: 0, materials: 3, terrain_bytes: 4, file_bytes: 5)",
+        )
+        .unwrap();
+        assert_eq!((old.things, old.thing_bytes), (0, 0));
 
         // A world whose chunks stopped spawning joints, and one not measured
         // at all, fail; a run with no chunk file checks none of them.

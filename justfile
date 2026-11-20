@@ -71,6 +71,8 @@ configs:
     cargo check -p integration-content --features astc --all-targets
     cargo check -p ashlar-impostor --all-targets
     cargo check -p ashlar-impostor --features zstd --all-targets
+    cargo check -p ashlar-cloth --all-targets
+    cargo check -p ashlar-things --all-targets
     RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p ashlar
     RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p ashlar-surface
     RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p ashlar-strands
@@ -82,6 +84,8 @@ configs:
     RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p ashlar-material
     RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p ashlar-content
     RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p ashlar-impostor
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p ashlar-cloth
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p ashlar-things
 
 # What CI runs.
 ci: fmt-check lint test webgpu configs doc deny
@@ -156,8 +160,9 @@ browser-check:
     node tools/web-probe/smoke.mjs --dist target/web/dist --assets target/web/assets --angle vulkan --scenes stone-bridge,interior:phone,timber-cottage,timber-cottage:phone
 
 # The scenes the web demo does not carry whose budgets `just budgets` also
-# holds: the villa and the world scenes. budgets.rs lists the same six.
-budget_world := "villa metropolis-large river-hamlet river-kingdom grove alpine"
+# holds: the villa, the world scenes and the two rooms of things. budgets.rs
+# lists the same eight.
+budget_world := "villa metropolis-large river-hamlet river-kingdom grove alpine things-village things-scifi"
 
 # Ceilings on what the web demo and the world scenes ship, from
 # tools/web-probe/budgets.ron: per scene and level the pieces, batches,
@@ -202,6 +207,13 @@ spikes *args:
     target/release/world-frames --scene integration-settlement --segments walk --label spikes-2 --out target/budgets/native.jsonl {{args}} > /dev/null
     target/release/world-frames --scene integration-settlement --segments walk --label spikes-3 --out target/budgets/native.jsonl {{args}} > /dev/null
     target/release/budgets check --only native --native target/budgets/native.jsonl --all
+
+# Every reference family of things, close, in the preview's studio: four
+# turns, a raking light, twelve seeds, its states and its levels, with an
+# `index.html` over them and `manifest.tsv` with each family's triangles.
+[doc('Every reference family of things in the studio, into target/things-gallery.')]
+things-gallery:
+    cargo run --release -p ashlar-preview -- --things target/things-gallery
 
 # The template game in a window over a fresh content step: the settlement,
 # streamed, walked on foot. It draws the frame the browser build draws;

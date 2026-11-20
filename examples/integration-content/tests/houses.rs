@@ -651,13 +651,19 @@ fn each_house_costs_what_the_design_allows() {
         // frames that stand in from level 1, the stair's 20 pieces and the
         // roof's. The farmhouse measured 219 near and 67 far, the stone house
         // 284 and 92 and, with its ivy, 1.12 MB, the mansard brick house 274
-        // and 104. These ceilings are the worst of them and a tenth more,
-        // and then two pieces a level for each chimney stack.
-        if cost.near > 313 + 2 * stacks * levels.len()
-            || cost.far > 115 + 2 * stacks * levels.len()
+        // and 104. Dressed with things, the stone house measured 342 near,
+        // 96 far, 7 joints (its foot chest's lid among them), 131,360
+        // level-0 triangles and 2.59 MB, and the brick house 103 far; most of
+        // the triangles are the beds' cloth and the merged books on the
+        // shelves. These ceilings are the worst of them and a tenth more, and
+        // then two pieces a level for each chimney stack. The things design
+        // asked for 2.2 MB a house beside 160,000 triangles, which a house at
+        // 20 bytes a triangle cannot meet; the bytes follow the triangles.
+        if cost.near > 376 + 2 * stacks * levels.len()
+            || cost.far > 113 + 2 * stacks * levels.len()
             || cost.joints > 8
-            || cost.triangles > 60_000
-            || cost.bytes > 1_230_000
+            || cost.triangles > 144_500
+            || cost.bytes > 2_850_000
         {
             over.push((house.site.id, cost));
         }
@@ -705,35 +711,71 @@ fn the_views_are_where_the_plans_put_them_and_clear_of_furniture() {
             );
         }
         // A view inside a house stands 0.3 m, the walker's radius, clear of
-        // every piece of furniture on its storey but the flat ones.
+        // every piece of furniture on its storey but the flat ones, and of
+        // every thing the game put on a floor by hand.
         let Some(house) = house else { continue };
         let floor = 2.9 * f64::from(view.storey);
+        let kit = ashlar_showcase::things::kit(ashlar_showcase::things::Style::Village);
+        let by_hand: Vec<(String, [[f64; 2]; 4], f64)> = house
+            .placements
+            .iter()
+            .filter(|placement| placement.host.is_none())
+            .map(|placement| {
+                let [across, _, deep] = kit
+                    .get(&placement.family)
+                    .expect("a family of the kit")
+                    .footprint(&placement.request);
+                let corner = |x: f64, z: f64| {
+                    let at = placement.pose.transform_point(DVec3::new(x, 0.0, z));
+                    [at.x, at.z]
+                };
+                let half = 0.5 * across;
+                (
+                    placement.id.as_str().to_owned(),
+                    [
+                        corner(-half, 0.0),
+                        corner(half, 0.0),
+                        corner(half, deep),
+                        corner(-half, deep),
+                    ],
+                    placement.pose.translation.y,
+                )
+            })
+            .collect();
         for room in &house.furnished.rooms {
-            for placed in &room.placed {
-                let height = placed.pose.translation.y;
-                if placed.item == "rug" || (height - floor).abs() > 1.0 {
+            let placed_here = room
+                .placed
+                .iter()
+                .filter(|placed| placed.item != "rug")
+                .map(|placed| {
+                    (
+                        format!("{}'s {}", room.id, placed.item),
+                        placed.footprint,
+                        placed.pose.translation.y,
+                    )
+                });
+            let hand_here = by_hand
+                .iter()
+                .filter(|(id, ..)| id.starts_with(&room.id))
+                .cloned();
+            for (what, footprint, height) in placed_here.chain(hand_here) {
+                if (height - floor).abs() > 1.0 {
                     continue;
                 }
-                let low = placed
-                    .footprint
+                let low = footprint
                     .iter()
                     .fold([f64::INFINITY; 2], |m, c| [m[0].min(c[0]), m[1].min(c[1])]);
-                let high = placed
-                    .footprint
-                    .iter()
-                    .fold([f64::NEG_INFINITY; 2], |m, c| {
-                        [m[0].max(c[0]), m[1].max(c[1])]
-                    });
+                let high = footprint.iter().fold([f64::NEG_INFINITY; 2], |m, c| {
+                    [m[0].max(c[0]), m[1].max(c[1])]
+                });
                 let [px, pz] = view.plan_at;
                 let gap = ((low[0] - px).max(px - high[0]).max(0.0))
                     .hypot((low[1] - pz).max(pz - high[1]).max(0.0));
                 assert!(
-                    gap >= 0.3 || placed.item == "pendant",
-                    "{}: {:.2} m from {}'s {}",
+                    gap >= 0.3 || what.ends_with(" pendant"),
+                    "{}: {:.2} m from {what}",
                     view.name,
                     gap,
-                    room.id,
-                    placed.item
                 );
             }
         }

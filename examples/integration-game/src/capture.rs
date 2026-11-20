@@ -158,7 +158,7 @@ pub fn at_view(name: &str, view: &str, hour: f32, base: &Shot) -> Shot {
 /// then the houses' (the street, inside each house looking out, outside each
 /// looking in by day and by night, a room of each kind, the village by night,
 /// the 60 m handover of a lit window by night and by day, and rooms by their
-/// own light), then the air's. 50 in all.
+/// own light, and three things up close), then the air's. 53 in all.
 #[must_use]
 pub fn tour() -> Vec<Shot> {
     let mut shots = slice_tour();
@@ -243,6 +243,14 @@ pub const CHIMNEY_FLOOR: f32 = 3.24;
 /// The stone house's upper floor, under [`CANDLE_VIEW`]'s feet.
 pub const CANDLE_FLOOR: f32 = 5.24;
 
+/// The close views of things and how far each looks down, radians: from a
+/// standing eye to a mattress, a desk and a table a metre or so away.
+pub const THING_VIEWS: [(&str, f32); 3] = [
+    ("stone-bed", -0.5),
+    ("brick-desk", -0.75),
+    ("baker-table", -0.5),
+];
+
 /// The houses' stills.
 #[must_use]
 pub fn houses_tour() -> Vec<Shot> {
@@ -288,6 +296,15 @@ pub fn houses_tour() -> Vec<Shot> {
         ("adobe-in-night", 22.5),
     ] {
         shots.push(at_view(view, view, hour, &base));
+    }
+    // The things up close, looking down at them as you would standing there:
+    // the pillows and the turned-down blanket a metre off, the open journal
+    // on the study desk, the settings on the baker's table.
+    for (view, pitch) in THING_VIEWS {
+        shots.push(Shot {
+            pitch,
+            ..at_view(view, view, 10.0, &base)
+        });
     }
     // A room by its own lamp at night, from inside.
     shots.push(at_view("stone-bedroom-night", "stone-bedroom", 22.5, &base));

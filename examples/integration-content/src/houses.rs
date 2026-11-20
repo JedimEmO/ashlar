@@ -4,8 +4,11 @@
 //! A house here is a [`seeded_house`](ashlar::layout::seeded_house) lot from
 //! the showcase's village ([`parametric::VILLAGE`]): its size, its seed and the
 //! slots its palette binds. [`House::new`] generates it, furnishes every room
-//! from the [`Household`](ashlar_showcase::household::Household) catalogue and
-//! builds it again with the furniture in. The lot's frame is the building's:
+//! from the [`Household`] catalogue,
+//! dresses the furniture with things by the showcase's village rules and
+//! builds it again with all of it in. [`slice_disposition`] decides which
+//! things are merged into the house and which are loose files of their own,
+//! which the game can take. The lot's frame is the building's:
 //! the street edge runs along `+X` from the origin, so the street door faces
 //! `-Z`, and a [`Plot`] turns and moves that frame onto the settlement.
 //!
@@ -18,17 +21,26 @@
 //! the rest of the settlement's landmarks are, so the game needs no generator
 //! to know them. A test holds each to what the generator builds.
 use anyhow::{Context, Result};
-use ashlar::furnish::Furnished;
+use ashlar::furnish::{FurnishRoom, Furnished};
 use ashlar::glam::DVec3;
-use ashlar::layout::{DoorOutcome, GeneratedBuilding, HouseSize, LotSpec};
+use ashlar::layout::{
+    DoorOutcome, GeneratedBuilding, HouseSize, LotSpec, furnish_rooms, generate, rooms_of,
+    with_furniture,
+};
 use ashlar::occlusion::OccluderBvh;
 use ashlar::prop::Prop;
 use ashlar::roof::RoofSpec;
-use ashlar::{Building, Element, Geometry, Instance, Part, Pose, UvMode};
+use ashlar::{
+    Building, Element, Geometry, Instance, Part, Pose, ThingFile, ThingMeta, UvMode,
+    ValidationError, ZoneId,
+};
 use ashlar_manifold::{ManifoldMesher, mesh_building};
 use ashlar_organic::{IvyHost, IvySpec, grow_ivy};
-use ashlar_showcase::parametric::{self, furnished_house, village_spec};
+use ashlar_showcase::household::{self, Household};
+use ashlar_showcase::parametric::{self, village_dressing, village_spec};
+use ashlar_showcase::things::{self, Style};
 use ashlar_terrain::PathSpline;
+use ashlar_things::{Disposition, Placement, ThingRequest, Value, apply, by_hand, check, dress};
 use ashlar_world::{StructurePad, WorldStructure};
 
 use crate::settlement::Plot;
@@ -253,8 +265,14 @@ pub struct House {
     pub generated: GeneratedBuilding,
     /// What each room was given.
     pub furnished: Furnished,
-    /// The building with its furniture and its chimney stacks, which the
-    /// content step cooks.
+    /// Every thing the rules put on the furniture, before
+    /// [`slice_disposition`] chose how each is drawn.
+    pub placements: Vec<Placement>,
+    /// The files of the loose things the building names, each once, under
+    /// [`THINGS_DIR`].
+    pub things: Vec<ThingFile>,
+    /// The building with its furniture, its merged things, its loose things
+    /// by reference and its chimney stacks, which the content step cooks.
     pub building: Building,
     /// The chimney stacks over its fires, in [`Self::building`] already.
     pub stacks: Vec<Stack>,
@@ -263,25 +281,31 @@ pub struct House {
 }
 
 impl House {
-    /// Generate and furnish the house at `site`.
+    /// Generate, furnish and dress the house at `site`.
     ///
     /// # Errors
     ///
-    /// No house has the site's id, or generation or furnishing refuses.
+    /// No house has the site's id, or generation, furnishing or dressing
+    /// refuses.
     pub fn new(site: Site) -> Result<Self> {
         let spec = spec_of(site.id)?;
-        let (generated, furnished, building) =
-            furnished_house(&spec).with_context(|| format!("generating {}", site.id))?;
-        let meshed = mesh_building(&generated.building, &ManifoldMesher::default())
+        let dressed = dressed_house(&spec).with_context(|| format!("generating {}", site.id))?;
+        let meshed = mesh_building(&dressed.generated.building, &ManifoldMesher::default())
             .with_context(|| format!("meshing {} for its chimneys", site.id))?;
-        let stacks = stacks(site.id, &furnished, &OccluderBvh::from_meshed(&meshed))?;
-        let building = slice_colliders(with_stacks(building, &stacks)?)?;
+        let stacks = stacks(
+            site.id,
+            &dressed.furnished,
+            &OccluderBvh::from_meshed(&meshed),
+        )?;
+        let building = slice_colliders(with_stacks(dressed.building, &stacks)?)?;
         Ok(Self {
             site,
             plot: plot(&site)?,
             spec,
-            generated,
-            furnished,
+            generated: dressed.generated,
+            furnished: dressed.furnished,
+            placements: dressed.placements,
+            things: dressed.things,
             building,
             stacks,
         })
@@ -372,6 +396,238 @@ impl House {
             .into_iter()
             .collect())
     }
+}
+
+/// Where the content step writes the houses' loose things, under the asset
+/// root: a directory a family and a file a variant, which every house that
+/// places that variant names.
+pub const THINGS_DIR: &str = "world/things";
+
+/// How the slice draws each thing the rules place.
+///
+/// The study desk's open journal is loose and unique, so the game can read
+/// it. Books on a shelf are merged, so a shelf of them is one batch a slot
+/// however many it holds. Every other book and the plates, bowls, cups, jugs
+/// and tankards are loose and instanced: one file a variant, shared by every
+/// house, and each one a root the game can take. Cutlery and anything else is
+/// merged.
+#[must_use]
+pub fn slice_disposition(placement: &Placement, meta: &ThingMeta) -> Disposition {
+    let state = placement.request.state.get("state").map(String::as_str);
+    let on_shelf = placement
+        .socket
+        .as_deref()
+        .is_some_and(|socket| socket.starts_with("shelf-"));
+    match (meta.kind.as_str(), state) {
+        ("book", Some("open")) => Disposition::Unique,
+        ("book", _) if on_shelf => Disposition::Merged,
+        ("book" | "cup" | "bowl" | "plate" | "jug" | "tankard", _) => Disposition::Instanced,
+        _ => Disposition::Merged,
+    }
+}
+
+/// A house generated, furnished and dressed, before its chimneys.
+struct Dressed {
+    generated: GeneratedBuilding,
+    furnished: Furnished,
+    placements: Vec<Placement>,
+    things: Vec<ThingFile>,
+    building: Building,
+}
+
+/// Generate `spec`, furnish it from the household catalogue, give every chest
+/// a candle stands on a fixed lid, dress it by the village rules and apply
+/// [`slice_disposition`].
+///
+/// This is [`parametric::dressed_house`] with one step added between the
+/// furnishing and the dressing: a lid that opens would throw the candle on
+/// it, and the catalogue cannot know which chest a candle will stand on when
+/// it makes the chest.
+fn dressed_house(spec: &LotSpec) -> Result<Dressed, ValidationError> {
+    let generated = generate(spec)?;
+    let rooms = rooms_of(&generated);
+    let mut furnished = furnish_rooms(
+        &rooms,
+        &Household,
+        &format!("{}:furniture:", spec.id),
+        spec.seed,
+    )?;
+    fix_candle_chests(&mut furnished)?;
+    let building = with_furniture(generated.building.clone(), &furnished)?;
+    let kit = things::kit(Style::Village);
+    let rules = things::rules(Style::Village);
+    let mut placements = dress(
+        &rooms,
+        &furnished,
+        &rules,
+        &kit,
+        &village_dressing(spec.seed),
+    )?;
+    shelved_in_rows(&mut placements);
+    placements.extend(foot_chests(&spec.id, &furnished));
+    check(&placements, &kit, &building, &furnished.rooms)?;
+    let applied = apply(
+        building,
+        &placements,
+        &kit,
+        &rooms,
+        THINGS_DIR,
+        &slice_disposition,
+    )?;
+    Ok(Dressed {
+        generated,
+        furnished,
+        placements,
+        things: applied.files,
+        building: applied.building,
+    })
+}
+
+/// Ask every book on a shelf for the book family's `row` detail, with no
+/// raised bands.
+///
+/// A shelf shows its books' spines and heads and nothing else, and a living
+/// room with two full bookcases holds a hundred of them or more; at full
+/// detail they alone are 45,000 triangles. A row book is 164. The family's
+/// raised bands cost about 110 triangles each on a row book, so a leather
+/// book with five is 724, and a shelf of them would put the room back over
+/// its ceiling: on a shelf a leather spine keeps its gilt rules, which are
+/// material, and loses its bands. The book keeps its size, so the
+/// arrangement the rules made still holds.
+pub fn shelved_in_rows(placements: &mut [Placement]) {
+    for placement in placements.iter_mut().filter(|placement| {
+        placement.family == "village:book"
+            && placement
+                .socket
+                .as_deref()
+                .is_some_and(|socket| socket.starts_with("shelf-"))
+    }) {
+        let params = &mut placement.request.params;
+        params.insert("detail".into(), Value::Choice("row".into()));
+        params.insert("bands".into(), Value::Int(0));
+    }
+}
+
+/// The beds that get a chest at their foot, by house and room: the game's
+/// own placement by hand, beside the rules.
+///
+/// Every household chest of the four houses has a candle on its lid, so every
+/// one is fixed, and a house would have no chest that opens. These are the
+/// ones that do: a hinged chest the game puts where it wants it, which is
+/// what a game does for the things its story needs.
+pub const FOOT_CHESTS: [(&str, &str); 1] = [("house-stone", "s1-bed-1")];
+
+/// The gap between a bed's foot board and the chest at its foot, metres.
+pub const FOOT_GAP: f64 = 0.04;
+
+/// The hand placements of [`FOOT_CHESTS`] in house `house`: a hinged village
+/// chest at the foot of the room's first bed, its back to the foot board and
+/// facing away from the bed, id `{room}-foot-chest`.
+#[must_use]
+pub fn foot_chests(house: &str, furnished: &Furnished) -> Vec<Placement> {
+    let mut out = Vec::new();
+    for (_, room) in FOOT_CHESTS.iter().filter(|(name, _)| *name == house) {
+        let Some(bed) = furnished
+            .rooms
+            .iter()
+            .filter(|each| each.id == *room)
+            .flat_map(|each| &each.placed)
+            .find(|placed| placed.item == "bed")
+        else {
+            continue;
+        };
+        // The household bed is 2.06 m long; its origin is the middle of its
+        // head board's back, and it faces +Z toward its foot.
+        let pose = bed.pose.compose(Pose::at([0.0, 0.0, 2.06 + FOOT_GAP]));
+        let request = ThingRequest::seeded(ashlar_things::fnv1a(&format!("{house}/{room}")))
+            .with_param("width", Value::Float(0.92))
+            .with_param("depth", Value::Float(0.46))
+            .with_param("height", Value::Float(0.46))
+            .with_param("iron", Value::Choice("bound".into()))
+            .with_state("lid", "hinged");
+        out.push(by_hand(
+            &format!("{room}-foot-chest"),
+            "village:chest",
+            request,
+            pose,
+            Some(room),
+        ));
+    }
+    out
+}
+
+/// Give every chest of `furnished` that a candle stands on a fixed lid with a
+/// surface on top, in place of its hinged one. Answers how many it changed.
+///
+/// A candle stands on a chest when its origin lies inside the chest's
+/// footprint in the same room. The chest keeps its part id, size and place,
+/// so nothing else in the room moves.
+///
+/// # Errors
+///
+/// The chest family refuses, or the part does not rebuild.
+pub fn fix_candle_chests(furnished: &mut Furnished) -> Result<usize, ValidationError> {
+    let mut fixed = Vec::new();
+    for room in &furnished.rooms {
+        for chest in room.placed.iter().filter(|placed| placed.item == "chest") {
+            let lit = room.placed.iter().any(|candle| {
+                candle.item == "candle-on-chest" && {
+                    let at = candle.pose.translation;
+                    inside(&chest.footprint, [at.x, at.z])
+                }
+            });
+            if lit {
+                fixed.push((room.id.clone(), chest.part.clone()));
+            }
+        }
+    }
+    for (room, id) in &fixed {
+        let part = rezoned(
+            household::chest(room, true)?,
+            id,
+            &ZoneId::Room(room.clone()),
+        )?;
+        if let Some(slot) = furnished.parts.iter_mut().find(|part| part.id == *id) {
+            *slot = part;
+        }
+    }
+    Ok(fixed.len())
+}
+
+/// `part` again as the catalogue gives it a room: named `id`, every element
+/// interior and in `zone`, standalone only on a joint, with its sockets and
+/// joints kept.
+fn rezoned(part: Part, id: &str, zone: &ZoneId) -> Result<Part, ValidationError> {
+    let mut builder = Part::builder(id).collated();
+    for mut element in part.elements {
+        element.standalone = element.joint.is_some();
+        element.zone = zone.clone();
+        builder = builder.element(element.interior());
+    }
+    for socket in part.sockets {
+        builder = builder.socket(socket);
+    }
+    for joint in part.joints {
+        builder = builder.joint(joint);
+    }
+    builder.build()
+}
+
+/// Whether `point` lies inside the convex quad `corners`, in either winding.
+fn inside(corners: &[[f64; 2]; 4], point: [f64; 2]) -> bool {
+    let sides: Vec<f64> = (0..4)
+        .map(|k| {
+            let [a, b] = [corners[k], corners[(k + 1) % 4]];
+            (b[0] - a[0]) * (point[1] - a[1]) - (b[1] - a[1]) * (point[0] - a[0])
+        })
+        .collect();
+    sides.iter().all(|side| *side >= 0.0) || sides.iter().all(|side| *side <= 0.0)
+}
+
+/// The rooms of a house as the furnisher and the dresser read them.
+#[must_use]
+pub fn rooms(house: &House) -> Vec<FurnishRoom> {
+    rooms_of(&house.generated)
 }
 
 /// A chimney stack's side, metres: a square shaft.
@@ -624,12 +880,17 @@ pub struct View {
 /// The views the tour takes of the houses and the green's cottage: from
 /// inside each looking out of a window, from 4 m outside that window looking
 /// in, a room of each kind, and last the floor under a window the morning sun
-/// comes through (`sun-patch`, the baker's hall, whose window faces south) and
-/// a living room's hearth from 3 m (`hearth`, the stone house). The world points are written down; a test
-/// holds them to the plans, and the game keeps a twin of each.
+/// comes through (`sun-patch`, the baker's hall, whose window faces south),
+/// a living room's hearth from 3 m (`hearth`, the stone house), and three
+/// close views of things: the stone house's first bed from a metre
+/// (`stone-bed`), the brick house's study desk with its open journal
+/// (`brick-desk`) and the baker's table laid for six (`baker-table`). The
+/// world points are written down; a test holds them to the plans, and the
+/// game keeps a twin of each.
 ///
-/// Every point inside stands clear of the furniture the seeds place.
-pub const VIEWS: [View; 21] = [
+/// Every point inside stands clear of the furniture the seeds place and the
+/// chests put by hand.
+pub const VIEWS: [View; 24] = [
     view(
         "baker-door",
         "house-baker",
@@ -818,6 +1079,33 @@ pub const VIEWS: [View; 21] = [
         0,
         [55.75, 100.4],
         [55.75, 103.6],
+    ),
+    view(
+        "stone-bed",
+        "house-stone",
+        [4.3, 6.2],
+        [3.0, 7.53],
+        1,
+        [53.55, 101.8],
+        [52.25, 103.13],
+    ),
+    view(
+        "brick-desk",
+        "house-brick",
+        [8.03, 1.45],
+        [8.03, 0.5],
+        1,
+        [12.82, 49.6],
+        [12.82, 50.55],
+    ),
+    view(
+        "baker-table",
+        "house-baker",
+        [4.0, 4.4],
+        [4.0, 5.85],
+        0,
+        [12.8, 75.7],
+        [12.8, 77.15],
     ),
 ];
 

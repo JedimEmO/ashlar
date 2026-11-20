@@ -63,8 +63,9 @@ pub type View = (&'static str, [f32; 2], [f32; 2], u32);
 
 /// The views of the houses and of the green's cottage, by name: from inside
 /// each looking out of a window, from outside that window looking in, a room
-/// of each kind, a floor the morning sun falls on and a hearth.
-pub const HOUSE_VIEWS: [View; 21] = [
+/// of each kind, a floor the morning sun falls on, a hearth, and three close
+/// views of things: a bed, a study desk and a laid table.
+pub const HOUSE_VIEWS: [View; 24] = [
     ("baker-door", [14.0, 67.1], [14.0, 75.0], 0),
     ("baker-window-out", [10.28, 76.15], [9.08, 76.15], 0),
     ("baker-window-in", [5.08, 76.15], [9.8, 76.15], 0),
@@ -86,6 +87,9 @@ pub const HOUSE_VIEWS: [View; 21] = [
     ("adobe-in-night", [42.52, 82.592], [41.338, 86.414], 0),
     ("sun-patch", [12.4, 74.0], [11.3, 72.5], 0),
     ("hearth", [55.75, 100.4], [55.75, 103.6], 0),
+    ("stone-bed", [53.55, 101.8], [52.25, 103.13], 1),
+    ("brick-desk", [12.82, 49.6], [12.82, 50.55], 1),
+    ("baker-table", [12.8, 75.7], [12.8, 77.15], 0),
 ];
 
 /// The house view called `name`.

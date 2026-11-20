@@ -105,6 +105,12 @@ fn main() -> Result<()> {
         megabytes(world.bytes)
     );
     println!(
+        "{} loose thing files under {}, {:.1} MB",
+        cooked.things.len(),
+        integration_content::houses::THINGS_DIR,
+        megabytes(cooked.things.iter().map(|thing| thing.bytes).sum())
+    );
+    println!(
         "{} bound materials into {}; maps and impostors {:.1} MB",
         cooked.bound.len(),
         directories.join(" and "),

@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 pub struct ChunkWork {
     /// `AshlarBuilding` roots: the terrain, each structure and each prop.
     pub roots: u64,
-    /// `AshlarPiece` entities under them, impostor quads included.
+    /// `AshlarPiece` entities under them, impostor quads and the loose
+    /// things' pieces included.
     pub pieces: u64,
     /// `AshlarJoint` entities under them.
     pub joints: u64,
@@ -23,6 +24,14 @@ pub struct ChunkWork {
     pub terrain_bytes: u64,
     /// Its structure and prop files, each distinct file once.
     pub file_bytes: u64,
+    /// Loose thing roots under its structures: books, cups and the rest the
+    /// houses place by reference. Missing in a file from before things, so
+    /// zero there.
+    #[serde(default)]
+    pub things: u64,
+    /// The loose things' files, each distinct file once.
+    #[serde(default)]
+    pub thing_bytes: u64,
 }
 
 impl ChunkWork {
@@ -37,11 +46,13 @@ impl ChunkWork {
             materials: self.materials.max(other.materials),
             terrain_bytes: self.terrain_bytes.max(other.terrain_bytes),
             file_bytes: self.file_bytes.max(other.file_bytes),
+            things: self.things.max(other.things),
+            thing_bytes: self.thing_bytes.max(other.thing_bytes),
         }
     }
 
     /// Every figure with its name, in the order the file has them.
-    pub fn fields_mut(&mut self) -> [(&'static str, &mut u64); 6] {
+    pub fn fields_mut(&mut self) -> [(&'static str, &mut u64); 8] {
         [
             ("roots", &mut self.roots),
             ("pieces", &mut self.pieces),
@@ -49,6 +60,8 @@ impl ChunkWork {
             ("materials", &mut self.materials),
             ("terrain bytes", &mut self.terrain_bytes),
             ("file bytes", &mut self.file_bytes),
+            ("things", &mut self.things),
+            ("thing bytes", &mut self.thing_bytes),
         ]
     }
 
@@ -56,13 +69,16 @@ impl ChunkWork {
     #[must_use]
     pub fn ron(&self) -> String {
         format!(
-            "(roots: {}, pieces: {}, joints: {}, materials: {}, terrain_bytes: {}, file_bytes: {})",
+            "(roots: {}, pieces: {}, joints: {}, materials: {}, terrain_bytes: {}, file_bytes: {}, \
+             things: {}, thing_bytes: {})",
             self.roots,
             self.pieces,
             self.joints,
             self.materials,
             self.terrain_bytes,
-            self.file_bytes
+            self.file_bytes,
+            self.things,
+            self.thing_bytes
         )
     }
 }

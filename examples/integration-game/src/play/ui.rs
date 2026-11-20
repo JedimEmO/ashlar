@@ -337,6 +337,7 @@ pub fn label_hints(aimed: &Aimed) -> Vec<(String, Color)> {
         Some(Act::Unlock) => lines.push(use_key("Unlock")),
         Some(Act::Search) => lines.push(use_key("Search")),
         Some(Act::Read(_)) => lines.push(use_key("Read")),
+        Some(Act::Take(_)) => lines.push(use_key("Take")),
         None => {}
     }
     if thing.strike && aimed.distance <= STRIKE_REACH {

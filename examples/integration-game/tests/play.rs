@@ -1,14 +1,14 @@
 //! The play layer headless, under `MinimalPlugins` and with no cooked files:
-//! what the crosshair picks, what `E` does to it, what is carried, fatigue
-//! and rest, the lock, breaking and the shards' settle, and the panel's
-//! freeze. Roots are named by `Name`, which stands in for an asset's stem.
+//! what the crosshair picks, what `E` does to it, what is carried, loose
+//! things taken and remembered, chest lids, fatigue and rest, the lock,
+//! breaking and the shards' settle, and the panel's freeze. Roots are named by `Name`, which stands in for an asset's stem.
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 use ashlar_bevy::{
     ashlar::{Axis, JointKind, prop::PropCollider},
     prelude::{
         AshlarBreak, AshlarBreakables, AshlarBroken, AshlarCollider, AshlarColliders, AshlarJoint,
-        AshlarJointColliders, AshlarShard, AshlarSpawned,
+        AshlarJointColliders, AshlarShard, AshlarSpawned, AshlarThing, AshlarThingSpawned,
     },
 };
 use bevy::{math::DVec3, prelude::*, time::TimeUpdateStrategy, transform::TransformPlugin};
@@ -19,6 +19,7 @@ use integration_game::{
         Act, Broken, Containers, Fatigue, Inventory, Locks, Panel, PanelAction, PanelKind,
         PlayPlugin, Resting, Say, Stock, Target, ThingKey,
         breaking::{STRIKE_COOLDOWN, Settling},
+        taking::Taken,
         things::contents,
     },
     sky::DayCycle,
@@ -1003,6 +1004,212 @@ fn a_panel_freezes_the_walker() {
     assert!(!app.world().resource::<WalkerGate>().frozen);
     hold(&mut app, KeyCode::KeyW, 30);
     assert!(feet(&app, walker).distance(before) > 0.5, "thawed");
+}
+
+/// A loose thing `id` of `kind` under `building`, its proxy a 20 cm box 2 m
+/// ahead at eye height, spawned as the plugin spawns one.
+fn loose(app: &mut App, building: Entity, id: &str, kind: &str, tags: &[&str]) -> Entity {
+    app.world_mut()
+        .spawn((
+            AshlarThing {
+                id: id.into(),
+                kind: kind.into(),
+                class: "small".into(),
+                tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
+                room: Some("s1-study".into()),
+            },
+            Name::new(id.to_owned()),
+            Transform::default(),
+            AshlarColliders {
+                parts: Arc::from(vec![proxy(
+                    "thing",
+                    "cover",
+                    Vec3::new(-0.1, 1.55, -2.1),
+                    Vec3::new(0.1, 1.75, -1.9),
+                )]),
+                root: Arc::from(Vec::new()),
+            },
+            AshlarSpawned,
+            ChildOf(building),
+        ))
+        .id()
+}
+
+#[test]
+fn a_loose_book_is_taken_and_stays_taken_when_its_building_spawns_again() {
+    let mut app = app();
+    ground(&mut app);
+    player(&mut app, [0.0, 0.0], 0.0);
+    let id = "s1-study-desk-0/top/desk-stack#1";
+    let house = root(&mut app, "house-brick", Vec::new());
+    let book = loose(&mut app, house, id, "book", &["paper"]);
+    run(&mut app, 3);
+    assert_eq!(
+        target(&app),
+        Some((
+            book,
+            "Book".to_owned(),
+            Some(Act::Take("book")),
+            false,
+            false
+        ))
+    );
+    tap(&mut app, KeyCode::KeyE);
+    run(&mut app, 2);
+    assert!(app.world().get_entity(book).is_err(), "the book is gone");
+    assert_eq!(
+        app.world().resource::<Inventory>().0,
+        Stock(vec![("book", 1)])
+    );
+    let key = format!("house-brick@0,0/{id}");
+    assert!(app.world().resource::<Taken>().0.contains(&key), "{key}");
+    assert!(said(&app).contains(&"Taken: a worn book.".to_owned()));
+    assert_eq!(target(&app), None, "its proxy left with it");
+
+    // The chunk streams out and back: the house and its things spawn again,
+    // and the plugin says so for each thing.
+    app.world_mut().entity_mut(house).despawn();
+    app.update();
+    let again = root(&mut app, "house-brick", Vec::new());
+    let book = loose(&mut app, again, id, "book", &["paper"]);
+    let cup = loose(
+        &mut app,
+        again,
+        "s0-living-table-set-0/seat-0/table-settings#1",
+        "cup",
+        &[],
+    );
+    for thing in [book, cup] {
+        app.world_mut().write_message(AshlarThingSpawned {
+            building: again,
+            thing,
+        });
+    }
+    app.update();
+    assert!(
+        app.world().get_entity(book).is_err(),
+        "the taken book came back"
+    );
+    assert!(app.world().get_entity(cup).is_ok(), "an untaken cup went");
+    run(&mut app, 2);
+    assert_eq!(
+        target(&app).map(|t| (t.0, t.1, t.2)),
+        Some((cup, "Cup".to_owned(), Some(Act::Take("cup"))))
+    );
+}
+
+#[test]
+fn the_open_journal_is_read_not_taken() {
+    let mut app = app();
+    ground(&mut app);
+    player(&mut app, [0.0, 0.0], 0.0);
+    let house = root(&mut app, "house-brick", Vec::new());
+    loose(
+        &mut app,
+        house,
+        "s1-study-desk-0/top/desk-book#0",
+        "book",
+        &["paper", "readable"],
+    );
+    run(&mut app, 3);
+    assert_eq!(
+        target(&app).map(|t| (t.1, t.2)),
+        Some(("Open journal".to_owned(), Some(Act::Read("open-journal"))))
+    );
+    tap(&mut app, KeyCode::KeyE);
+    assert_eq!(
+        app.world().resource::<Panel>().0,
+        Some(PanelKind::Read("open-journal"))
+    );
+    assert!(integration_game::play::texts::text("open-journal").is_some());
+    assert!(app.world().resource::<Inventory>().0.is_empty());
+}
+
+/// A chest lid `instance/lid` on a hinge at `at`, its proxy a slab from the
+/// hinge along local `+X` by `width` (a lid seen end on).
+fn lid(app: &mut App, parent: Entity, instance: &str, at: Vec3, width: f32) -> Entity {
+    app.world_mut()
+        .spawn((
+            AshlarJoint {
+                id: format!("{instance}/lid"),
+                kind: JointKind::Hinge {
+                    axis: Axis::X,
+                    limits: [0.0, 1.9],
+                },
+                rest: Transform::from_translation(at),
+                position: 0.0,
+                target: 0.0,
+                speed: 1.5,
+                driven: true,
+                closes: Vec::new(),
+            },
+            AshlarJointColliders(Arc::from(vec![proxy(
+                "lid",
+                "lid",
+                Vec3::new(0.0, -0.3, -0.05),
+                Vec3::new(width, 0.3, 0.05),
+            )])),
+            Transform::from_translation(at),
+            ChildOf(parent),
+        ))
+        .id()
+}
+
+#[test]
+fn a_chest_lid_opens_with_its_panel_and_shuts_when_it_closes() {
+    // On the lid: the chest is named and searched on its body's key.
+    let mut app = app();
+    ground(&mut app);
+    player(&mut app, [0.0, 0.0], 0.0);
+    let instance = "s1-bed-1-foot-chest";
+    let house = root(&mut app, "house-stone", Vec::new());
+    let on_lid = lid(&mut app, house, instance, Vec3::new(-0.4, 1.65, -2.0), 0.8);
+    run(&mut app, 3);
+    assert_eq!(
+        target(&app).map(|t| (t.0, t.1, t.2)),
+        Some((on_lid, "Chest".to_owned(), Some(Act::Search)))
+    );
+    tap(&mut app, KeyCode::KeyE);
+    let state = format!("house-stone@0,0/{instance}");
+    assert_eq!(
+        app.world().resource::<Panel>().0,
+        Some(PanelKind::Container {
+            state: state.clone(),
+            name: "Chest".to_owned()
+        })
+    );
+    let key = ThingKey {
+        structure: "house-stone".into(),
+        instance: instance.into(),
+        part: "chest_body".into(),
+    };
+    assert_eq!(container(&app, &state), Some(contents(&state, &key)));
+    assert!(
+        (joint_target(&app, on_lid) - 1.9).abs() < 1e-6,
+        "the lid opened"
+    );
+    tap(&mut app, KeyCode::Escape);
+    assert_eq!(app.world().resource::<Panel>().0, None);
+    assert!(joint_target(&app, on_lid).abs() < 1e-6, "the lid shut");
+
+    // On the body: the lid beside it opens with the panel all the same.
+    let mut app = crate::app();
+    ground(&mut app);
+    player(&mut app, [0.0, 0.0], 0.0);
+    let house = chest_ahead(&mut app, "house-stone", instance);
+    let aside = lid(&mut app, house, instance, Vec3::new(3.0, 1.0, 3.0), 0.8);
+    run(&mut app, 3);
+    assert_eq!(
+        target(&app).map(|t| (t.0, t.1, t.2)),
+        Some((house, "Chest".to_owned(), Some(Act::Search)))
+    );
+    tap(&mut app, KeyCode::KeyE);
+    assert!(
+        (joint_target(&app, aside) - 1.9).abs() < 1e-6,
+        "the lid opened"
+    );
+    tap(&mut app, KeyCode::KeyE);
+    assert!(joint_target(&app, aside).abs() < 1e-6, "the lid shut");
 }
 
 /// The lines of `source` that are code and name the play layer: a path into

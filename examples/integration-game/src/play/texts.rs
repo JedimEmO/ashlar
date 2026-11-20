@@ -1,7 +1,8 @@
 //! The books and notes on the slice's shelves.
 //!
-//! There are three, each a title and a short body. The warden's note is the
-//! one that matters: it says where the keep's key is.
+//! There are four, each a title and a short body. The warden's note is the
+//! one that matters: it says where the keep's key is. The journal lies open on
+//! the brick house's study desk.
 use super::TextId;
 
 /// A readable text.
@@ -54,6 +55,18 @@ pub const TEXTS: &[Text] = &[
                4. The wall by the old breach is not to be climbed. \
                It is loose, and it will not hold a grown man twice.\n\n\
                5. The spare key does not leave the cottage.",
+    },
+    Text {
+        id: "open-journal",
+        title: "A journal, left open",
+        body: "Rain since the fair. The roof over the back bedroom lets it in \
+               at the chimney again; a bowl under it, and another under that.\n\n\
+               Paid the baker for the month in eggs, which he took, and in \
+               opinions, which he did not.\n\n\
+               The stone-house people have a new chest at the foot of their bed, \
+               bound in iron, as if anyone here had anything worth the iron.\n\n\
+               Must write to my sister before the road closes. \
+               Must find the good pen first.",
     },
 ];
 

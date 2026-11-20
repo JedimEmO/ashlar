@@ -7,14 +7,16 @@
 //! that one thing, never of the nearest one.
 //!
 //! A door opens with every joint of its placement that shuts the same portal,
-//! so a gate's two leaves swing together.
+//! so a gate's two leaves swing together. A chest opens its lid as its panel
+//! opens, whether the crosshair is on the lid or on the body.
 use ashlar_bevy::prelude::AshlarJoint;
 use bevy::prelude::*;
 
 use super::{
     Act, Aimed, Containers, Locks, Panel, PanelAction, PanelKind, PlaySet, Resting, Say, Target,
     ThingKey,
-    things::{Placements, Resolver, contents, lock},
+    taking::{OpenLid, TakeThing},
+    things::{LID, Placements, Resolver, contents, lock},
 };
 use crate::{
     SliceCamera,
@@ -114,6 +116,8 @@ pub fn act(
     mut joints: Query<(Entity, &mut AshlarJoint, &ChildOf)>,
     mut say: MessageWriter<Say>,
     mut actions: MessageWriter<PanelAction>,
+    mut takes: MessageWriter<TakeThing>,
+    mut lid: ResMut<OpenLid>,
 ) {
     let pressed = |key: KeyCode| keys.as_ref().is_some_and(|keys| keys.just_pressed(key));
     if let Some(open) = &panel.0 {
@@ -161,8 +165,16 @@ pub fn act(
                 state: thing.state.clone(),
                 name: thing.name.clone(),
             });
+            lid.0 = open_lid(&mut joints, aimed.entity, &thing.key.instance);
         }
         Some(Act::Read(text)) => panel.0 = Some(PanelKind::Read(text)),
+        Some(Act::Take(item)) => {
+            takes.write(TakeThing {
+                root: aimed.entity,
+                key: thing.state.clone(),
+                item,
+            });
+        }
         None => {}
     }
 }
@@ -190,6 +202,24 @@ pub fn swing(joints: &mut Query<(Entity, &mut AshlarJoint, &ChildOf)>, entity: E
             joint.close();
         }
     }
+}
+
+/// Open the lid of the chest `instance` that `entity` is, or is the lid of,
+/// and answer the lid's joint; `None` for a chest with no lid.
+fn open_lid(
+    joints: &mut Query<(Entity, &mut AshlarJoint, &ChildOf)>,
+    entity: Entity,
+    instance: &str,
+) -> Option<Entity> {
+    let root = joints
+        .get(entity)
+        .map_or(entity, |(_, _, parent)| parent.parent());
+    let id = format!("{instance}/{LID}");
+    let (found, mut joint, _) = joints
+        .iter_mut()
+        .find(|(_, joint, parent)| parent.parent() == root && joint.id == id)?;
+    joint.open();
+    Some(found)
 }
 
 /// The placement part of a joint's `"<instance>/<joint>"` id.

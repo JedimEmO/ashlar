@@ -298,8 +298,16 @@ fn main() -> AppExit {
         app.insert_resource(cascades);
     }
     add_host_plugins(&mut app, headless, options.size);
-    app.add_plugins((AshlarPlugin::default(), SlicePlugin { headless }))
-        .insert_resource(integration_game::air::AirOn(options.air));
+    // A phone draws loose things to 0.6 of their reach: a cup goes at 12 m.
+    let thing_reach = if options.handheld { 0.6 } else { 1.0 };
+    app.add_plugins((
+        AshlarPlugin {
+            thing_reach,
+            ..AshlarPlugin::default()
+        },
+        SlicePlugin { headless },
+    ))
+    .insert_resource(integration_game::air::AirOn(options.air));
     if options.time.is_some() {
         app.add_plugins(bevy::render::diagnostic::RenderDiagnosticsPlugin);
     }

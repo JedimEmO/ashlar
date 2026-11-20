@@ -23,16 +23,18 @@
 //!
 //! [`cook`] runs the whole step. It generates the world, draws each prop only
 //! as far as it is worth drawing, bakes the two trees' impostors, resolves
-//! per-instance colours into materials of their own, cooks every chunk and
-//! building, and bakes only the materials the cooked files bind.
+//! per-instance colours into materials of their own, cooks the houses' loose
+//! things, every chunk and every building, and bakes only the materials the
+//! cooked files bind.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 use ashlar::prop::PropLevel;
-use ashlar::{AntiTiling, Building, CookedBuilding, LodPolicy, MaterialLibrary};
+use ashlar::{AntiTiling, Building, CookedBuilding, LodPolicy, MaterialLibrary, ThingFile};
 use ashlar_content::{
-    Content, ImpostorSettings, LIBRARY_FILE, MaterialOutput, WorldWritten, flatten_overrides,
+    Content, ImpostorSettings, LIBRARY_FILE, MaterialOutput, ThingWritten, WorldWritten,
+    flatten_overrides,
 };
 use ashlar_material::MaterialGraphLibrary;
 use ashlar_world::{GeneratedWorld, generate_world};
@@ -253,6 +255,9 @@ pub struct Cooked {
     /// The world: its manifest, rewritten to the cooked paths, and what it
     /// wrote.
     pub world: WorldWritten,
+    /// Every loose thing file the houses name, once each, in the order the
+    /// houses first name them.
+    pub things: Vec<ThingWritten>,
     /// Root-relative path of each written `library.materials.ron`, one per
     /// output.
     pub libraries: Vec<String>,
@@ -274,6 +279,16 @@ pub fn manifest_files(world: &WorldWritten) -> BTreeSet<String> {
         }
     }
     files
+}
+
+/// Every loose thing file `houses` name, in the order they name them. A file
+/// two houses name is listed twice; [`Content::write_things`] writes it once.
+#[must_use]
+pub fn thing_files(houses: &[houses::House]) -> Vec<ThingFile> {
+    houses
+        .iter()
+        .flat_map(|house| house.things.iter().cloned())
+        .collect()
 }
 
 /// Every material key the cooked `files` under `root` bind, and the splat
@@ -318,9 +333,10 @@ pub fn bound_materials(
 }
 
 /// The whole content step under `content`'s root: generate the world, shape
-/// its props, bake the impostors, flatten the overrides, cook the world and
-/// its structures with [`LodPolicy::ladder`], then bake the materials the
-/// cooked files bind into each of `options.outputs`.
+/// its props, bake the impostors, flatten the overrides, cook the houses'
+/// loose things into [`houses::THINGS_DIR`] over their classes' ladders, cook
+/// the world and its structures with [`LodPolicy::ladder`], then bake the
+/// materials the cooked files bind into each of `options.outputs`.
 ///
 /// Only bound materials are baked, so a material the showcase holds and the
 /// settlement never wears costs nothing.
@@ -347,15 +363,33 @@ pub fn cook(content: &Content, options: &CookOptions<'_>) -> Result<Cooked> {
     }
 
     let houses = houses::houses()?;
-    let (keys, recipes): (Vec<String>, Vec<Building>) = structures_of(&houses)?.into_iter().unzip();
-    let (flattened, grown) = flatten_overrides(&recipes, &definitions)?;
+    let (keys, mut recipes): (Vec<String>, Vec<Building>) =
+        structures_of(&houses)?.into_iter().unzip();
+    // The thing files bind the houses' palette, so they are flattened with
+    // the houses and share their definitions.
+    let things = thing_files(&houses);
+    recipes.extend(things.iter().map(|file| file.building.clone()));
+    let (mut flattened, grown) = flatten_overrides(&recipes, &definitions)?;
+    let thing_buildings = flattened.split_off(keys.len());
+    let things: Vec<ThingFile> = things
+        .into_iter()
+        .zip(thing_buildings)
+        .map(|(file, building)| ThingFile { building, ..file })
+        .collect();
+    let mut written_things = content
+        .write_things(&things)
+        .context("cooking the houses' things")?;
+    let mut seen = BTreeSet::new();
+    written_things.retain(|thing| seen.insert(thing.path.clone()));
     let structures: BTreeMap<String, Building> = keys.into_iter().zip(flattened).collect();
     let props = structure_props(&houses)?;
     let written = content
         .write_world_with_props(WORLD_DIR, &world, &structures, &props, &LodPolicy::ladder())
         .context("cooking the world")?;
 
-    let bound = bound_materials(content.root(), &manifest_files(&written), &grown)?;
+    let mut files = manifest_files(&written);
+    files.extend(seen);
+    let bound = bound_materials(content.root(), &files, &grown)?;
     let missing: Vec<&String> = bound
         .iter()
         .filter(|key| !grown.materials.contains_key(*key))
@@ -377,6 +411,7 @@ pub fn cook(content: &Content, options: &CookOptions<'_>) -> Result<Cooked> {
         .collect();
     Ok(Cooked {
         world: written,
+        things: written_things,
         libraries,
         bound,
         material_bytes,

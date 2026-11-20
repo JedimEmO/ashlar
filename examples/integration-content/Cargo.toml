@@ -42,6 +42,9 @@ ashlar-material.workspace = true
 ashlar-organic.workspace = true
 ashlar-showcase.workspace = true
 ashlar-terrain.workspace = true
+# Dresses the houses with books, tableware and the rest on the showcase's
+# reference families, and decides which are merged and which loose.
+ashlar-things.workspace = true
 ashlar-world.workspace = true
 anyhow.workspace = true
 
