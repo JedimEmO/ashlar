@@ -404,7 +404,9 @@ It replaces one line of Bevy's fog shader when the shader has loaded (`haze::FOG
 so that a negative jitter offsets each pixel's ray by that share of one of its own steps, by a pattern of the pixel alone that is the same every frame.
 A beam's edge is otherwise counted in whole steps and shows as rings of bands; with the dither it is a fine grain that holds still.
 The edit is to the shader every `VolumetricFog` in the app uses, and a positive jitter there still does what Bevy's does.
-If Bevy's line is not the one the edit expects, the shader is left alone, an error is logged, and the haze is drawn with no jitter.
+A second line is replaced with it (`haze::FOG_SHADER_ERODE`): with the dither on, a step of a directional light's march is lit only where three taps of the shadow map, a texel and a half out, are all lit.
+Pieces that meet without sharing an edge leave single texels of a shadow map open along the seam, and each is a hair of beam through a solid wall; a lit patch under about three texels across now scatters nothing.
+If either of Bevy's lines is not the one the edit expects, the shader is left alone, an error is logged, and the haze is drawn with no jitter.
 
 Light scatters only from a light that casts shadows and carries `VolumetricLight`; Bevy ignores every other.
 So a lamp in a shut room never glows through its wall, and an unshadowed fire never glows in the haze at all.

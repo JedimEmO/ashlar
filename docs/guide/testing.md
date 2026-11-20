@@ -277,7 +277,8 @@ and the shot's count is the most any of the four neighbouring pairs changed.
 The run starts in `plain`, which `Options::start_look` gives a `--flicker` run unless `--look` says otherwise,
 because the ceilings were measured there: haze lays light over the dots and lowers the count.
 A pair over `capture::FLICKER_STEP`, 5,000 pixels, is reported as a step of the whole frame and fails the run; it is never dropped.
-Such a step was bloom missing for a frame while the film pass was not ordered after it ([ADR 0016](../adr/0016-air.md)); `--look soft` runs clean now, 334 on `sun-patch` and 615 on `beam`.
+Such a step was bloom missing for a frame while the film pass was not ordered after it ([ADR 0016](../adr/0016-air.md)).
+So the recipe counts a second time in `soft`, into `target/slice/flicker-soft` under the same ceilings: about 570 on `sun-patch` and 630 on `beam`, and no step.
 It writes `<shot>.flicker.png`, the difference times six, and `flicker.txt` into `target/slice/flicker`,
 and fails when a shot is over its ceiling in `capture::FLICKER_CEILINGS`, 1,200 pixels on `sun-patch` and 850 on `beam`, and 1,200 on any other; `--flicker-ceiling N` sets one for all.
 With three cascades and the first to 6 m it measured 960 on `sun-patch` and 680 on `beam` in `plain`, in eight runs.
@@ -295,6 +296,10 @@ At 1280 by 800 the frame is bound by the CPU on a desktop GPU; `just air-cost --
 
 `just draw` ends with `crates/ashlar-bevy/tests/air.rs`, six studios each with a dark box room, a window and a sun.
 `the_gpu_simulation_is_the_cpu_mirror` runs four effects 240 steps and reads the pool back against `particles::sim::step`: the same slots alive, positions within a millimetre, ages within 1e-5 s.
+`no_sun_scatters_where_a_wall_has_no_opening` in `examples/integration-game/tests/air.rs` is ignored too, and runs the game itself:
+`cargo test --release -p integration-game --test air -- --ignored` takes two views of a wall with no window at 13:00 in `heavy`, with the air on and off, and fails if the haze brightens more than 3,000 pixels.
+It needs the cooked slice. It is the check for the sun coming through solid geometry, which it did while rooms the portal culler hid cast no shadow.
+
 The others hold dust brighter in the beam than in the shade, a beam in haze with the shaded wall unchanged within 2 %,
 no lamp's haze through a wall, no hard line where smoke meets a wall, and particles drawn on an adapter held to the browser floor.
 `ASHLAR_AIR_DUMP=<dir>` writes each capture as a PNG.
