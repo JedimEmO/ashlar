@@ -26,8 +26,8 @@
 //! fraction of a stop around the exposure the camera already has. It takes
 //! away only what it put there.
 //!
-//! The grain is a hash of the pixel's cell and a frame number, with no noise
-//! texture. With [`AshlarClock`] in the app, which `AshlarPlugin` adds, the
+//! The grain is value noise, hashes of a lattice and a frame number blended
+//! smoothly between them, with no noise texture, so it has no square cells. With [`AshlarClock`] in the app, which `AshlarPlugin` adds, the
 //! number is the clock's step, so a still that settles and holds the clock
 //! draws the same grain on every run, however many frames it waited. Without
 //! the clock it is Bevy's frame count, and a capture on a manual clock that
@@ -57,7 +57,7 @@
 //!     AshlarLens::TEMPORAL
 //!         .with_depth_of_field(AshlarDepthOfField::new(0.0025, 0.006))
 //!         .with_metering(metering),
-//!     AshlarFilm::new(0.02, 1.5, 0.2, 0.55).with_fringe(0.0008),
+//!     AshlarFilm::new(0.02, 1.5, 0.2, 0.55).with_fringe(0.0016),
 //! );
 //! # let _ = camera;
 //! ```
@@ -114,7 +114,8 @@ const FRAME_PERIOD: u32 = 1024;
 pub struct AshlarFilm {
     /// Grain amplitude as a share of each pixel's luminance (0.02 is a trace).
     pub grain: f32,
-    /// Grain cell size in pixels, 1.0 to 3.0.
+    /// How far apart the grain's lattice is, pixels, 1.0 to 3.0: about the
+    /// size of one grain.
     pub grain_size: f32,
     /// How much the corners darken: 0 none, 1 black.
     pub vignette: f32,
@@ -124,8 +125,9 @@ pub struct AshlarFilm {
     /// render world each frame; zero in the component a game holds.
     frame: f32,
     /// How far red and blue part at the frame's corners, as a share of the
-    /// half-diagonal (0.0008 is under a pixel at 1280×800). Zero at the
-    /// centre, growing with the square of the radius.
+    /// half-diagonal: 0.004 is 3 pixels at 1280×800. Zero inside half the
+    /// half-diagonal, which holds the middle half of the frame, and growing
+    /// with the square of the distance past it.
     pub fringe: f32,
     pad_b: f32,
     pad_c: f32,
@@ -135,9 +137,10 @@ impl AshlarFilm {
     /// No grain, no vignette and no fringe.
     pub const OFF: Self = Self::new(0.0, 1.0, 0.0, 1.0);
 
-    /// A film of `grain` (a share of luminance) in cells `grain_size` pixels
-    /// across, and a vignette that darkens the corners by `vignette`, starting
-    /// `vignette_from` of the way from the centre to a corner. No fringe.
+    /// A film of `grain` (a share of luminance) with grains about
+    /// `grain_size` pixels across, and a vignette that darkens the corners by
+    /// `vignette`, starting `vignette_from` of the way from the centre to a
+    /// corner. No fringe.
     #[must_use]
     pub const fn new(grain: f32, grain_size: f32, vignette: f32, vignette_from: f32) -> Self {
         Self {

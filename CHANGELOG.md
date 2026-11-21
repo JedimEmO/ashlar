@@ -12,6 +12,14 @@ been released yet, so this section is the whole story so far.
 
 ### Changed
 
+- **The lens's leftovers: stills that repeat, a fringe you can see, `heavy` with its colour** (2026-11-21, ADR 0018 amended). Breaking changes first, each with what replaces it.
+  - `AshlarFilm::fringe` is zero inside half the half-diagonal and grows with the square of the distance past it, not with the square of the radius from the centre; the value at the corners means what it did.
+  - `AshlarFilm`'s grain is value noise, hashes at a lattice `grain_size` pixels apart blended smoothly, not one hash per square cell; `grain` keeps its spread.
+  - In the template: `capture::compare_dirs` reports a `capture::Repeat` (pixels changed, most summed change) where it reported a count, and `--compare` fails past `capture::REPEAT_CEILING`, 400 pixels or a summed 24, not on any changed pixel.
+  - In the template: the capture moves `FrameCount` forward to the next whole `capture::FRAME_PHASE` (1024) on the frame after a shot is ready, where it set 0 on the ready frame. A count set back to 0 met the counts the world's pieces were written at, and Bevy's mesh preprocessing gave those pieces a stray previous transform; `just lens-repeat` passes.
+  - In the template: `soft`'s fringe is 0.0016 and `heavy`'s 0.004, 1.2 and 3 px at the corners at 1280 by 800. `heavy`'s grade is a post saturation of 0.95, 0.96 in every section, a contrast of 0.97, a lift of 0.004, temperature 0.025 and tint −0.02; its day mist is 1.6, its grain 0.030 at 1.5 px.
+  - Added, in the template: `capture::{Repeat, REPEAT_CEILING, repeat, FRAME_PHASE, next_phase}`.
+
 - **A lens: a temporal resolve, soft shadows, depth of field and a film after the tonemapper** (2026-11-21, ADR 0018). Breaking changes first, each with what replaces it.
   - `AshlarFilm` draws after the tonemapper, FXAA, SMAA and sharpening, not before the tonemapper, so its grain and vignette act on display-referred colour; the grain fades in the highlights by `1 - smoothstep(0.55, 1.0, luma)`. The same numbers draw about as before.
   - Every cooked surface draws both faces into shadow maps. A camera's own depth prepass still culls back faces.
@@ -30,7 +38,7 @@ been released yet, so this section is the whole story so far.
     - The template: `look::LensLook` on every `Look`, `look::{storm_softness, lens_for, SOFT_METERING, HEAVY_METERING}`, `lights::SoftLamps`, `LensParts` and `--lens`, `view::{aim_focus, FOCUS_REACH}`, the play layer's focus hold and its `play-focus` still,
       `--ghost` and `--compare` (any changed pixel, and a still only one run wrote), `capture::{changed, to_next_wrap}`, `capture::{lens_tour, ghost_tour, ghost, shade_count, RESOLVE_FRAMES, FLICKER_WARM, GHOST_THRESHOLD, GHOST_CEILINGS}`, and `just slice-lens`, `lens-ghost`, `lens-repeat` and `lens-cost`. `just draw` runs `tests/temporal.rs`.
   - Fixed: the cooked prepass wrote its world position only under a shader def Bevy never sets, so a motion vector from a cooked piece was not a number.
-  - Known short: `just lens-repeat` exits 1, since stills under the resolve still differ between runs; `SUN_PCSS_CALL_PATCH` replaces Bevy's own directional PCSS in every app with `AtmospherePlugin`.
+  - Known short: `SUN_PCSS_CALL_PATCH` replaces Bevy's own directional PCSS in every app with `AtmospherePlugin`.
   - Not built: metering in any look (built in the library, cut from the looks because it corrected the wrong way), Bokeh, motion blur, lens dirt and Bevy's effect stack. The handheld tier and the web demo are unchanged.
 
 - **Things: books, chests, beds and cups you can stand a metre from** (2026-11-20, ADR 0017). Breaking changes first, each with what replaces it.

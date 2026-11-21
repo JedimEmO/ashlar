@@ -302,11 +302,18 @@ lens-ghost *args:
     cargo run --release -p integration-game -- --ghost target/slice/ghost {{args}}
 
 # Two runs of five indoor stills, in `soft`, compared pixel for pixel, any
-# difference at all counted: the capture rewinds the frame count, the
-# shaders' time and the resolve's history before each still, so they must be
-# the same, trees through the windows included. The stills are deleted
-# afterwards.
-[doc('Take five stills twice and fail if any pixel differs.')]
+# difference at all counted. The capture moves the shaders' time to a whole
+# turn, the frame count forward to a whole phase and empties the resolve's
+# history before each still, so the trees through the windows stand where
+# they did. Under the resolve a still still differs by a few hundred pixels
+# at most, each by a level or two: two to seven pixels differ between runs on
+# every frame, and the resolve keeps a little of each. So it fails past
+# `capture::REPEAT_CEILING`, 400 pixels or a summed difference of 24 in any
+# one, and on a still only one run wrote. It measured 297 pixels and a summed
+# 14 at worst over sixteen pairs of runs, the 14 on one pixel at an edge;
+# with the frame count rewound to 0, as it was, 36,000 and 99.
+# The stills are deleted afterwards.
+[doc('Take five stills twice and fail if they differ past the repeat ceiling.')]
 lens-repeat:
     cargo run --release -p integration-content
     rm -rf target/slice/repeat

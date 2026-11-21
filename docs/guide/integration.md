@@ -795,12 +795,14 @@ A look is everything the camera and the lamps do to the picture, and the templat
 `plain` is the old tone with the faults fixed, and it is what to judge the others against.
 `soft` is `TonyMcMapface` with a slight warm grade, a halo round what is bright, a trace of grain, a vignette, haze that takes the far end of the village,
 and warm lamps in pools with a bounce of 4000 K by day and 2700 K by night.
-`heavy` is the same pushed further, on `AgX`.
+`heavy` is the same pushed further, on `AgX`: darker rooms, a thicker haze by night and in a storm, more grain and a fringe you can see at the corners.
+By day outdoors it keeps the street's colour and contrast, with a day mist thinner than `soft`'s.
+Its grade has one saturation for shadows, midtones and highlights, because Bevy draws the edge between sections that differ as a hard oval round a lamp's haze.
 A `Look` holds the tonemapper, the grade, the bloom for day and night, the `AshlarFilm`, the haze gains, `ibl_gain`, the ambient, the bounce, `mapped_room_light` and the `LampLook`.
 A game with its own look copies `look.rs`, writes its own `Look`s and keeps the systems that dress the camera and write `AshlarInteriorLight`.
 
 The grain and the vignette are `AshlarFilm`, a component on a camera that `AshlarPlugin` draws.
-`AshlarFilm::new(grain, grain_size, vignette, vignette_from)` takes the grain as a share of each pixel's value, its cell in pixels, and the vignette's darkening and the radius where it starts.
+`AshlarFilm::new(grain, grain_size, vignette, vignette_from)` takes the grain as a share of each pixel's value, the size of a grain in pixels, and the vignette's darkening and the radius where it starts.
 `AshlarFilm::OFF` does nothing, and leaving it on the camera costs one pass and keeps the render graph the same when a look changes.
 `with_fringe(f)` parts red and blue toward the corners; the pass runs after the tonemapper, so the numbers act on the picture as it is shown.
 
@@ -815,7 +817,7 @@ The grain and the vignette are `AshlarFilm`, a component on a camera that `Ashla
 | shadowed spot radius | hard (it hangs point lights) | 0.06 m | 0.09 m | hard |
 | `AshlarDepthOfField` | `OFF` | `new(0.0025, 0.006)` | `new(0.005, 0.012)` | `OFF` |
 | metering | none | none | none | none |
-| film fringe | 0 | 0.0008 | 0.0015 | the look's |
+| film fringe | 0 | 0.0016 | 0.004 | the look's |
 | bloom stretch | 1.0 | 1.0 | 1.25 | the look's |
 
 `dress_camera` inserts the lens, takes `Fxaa` off while the lens is temporal and puts it on otherwise, so the look and not `spawn_view_in` decides the antialiasing.

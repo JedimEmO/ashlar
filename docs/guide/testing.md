@@ -22,7 +22,7 @@ So the browser build has checks of its own, and the one CI runs needs no GPU.
 | `just web-smoke` | the built demo, loaded in headless Chrome: the phone scene draws and the full tier is refused | the `Web` workflow, on SwiftShader's WebGPU |
 | `just draw` | fixed studios drawn offscreen, with assertions on the pixels, three of them on the real adapter held to the browser floor, the particle simulation read back against its CPU mirror, and the lens's cases under TAA | a machine with a GPU |
 | `just slice-flicker` | the sun's shadow flicker in the slice's sunlit room over consecutive frames, under a ceiling of changed pixels and none where no sun can land | a machine with a GPU, by hand |
-| `just lens-ghost`, `just lens-repeat` | what the temporal resolve smears behind a door, a turn and the motes, and whether stills repeat to the pixel under it (they do not yet) | a machine with a GPU, by hand |
+| `just lens-ghost`, `just lens-repeat` | what the temporal resolve smears behind a door, a turn and the motes, and whether stills repeat under it, within a ceiling of a few hundred pixels | a machine with a GPU, by hand |
 | `just conformance` | the WGSL bake against the CPU bake, texel for texel | a machine with a GPU |
 
 The tests behind `just draw` and `just conformance` are `#[ignore]`d,
@@ -300,10 +300,13 @@ Each then stops every clock, resets the history a frame later, and takes the sam
 A pixel whose summed change is over `GHOST_THRESHOLD`, 60, counts, and `GHOST_CEILINGS` are 1,425, 2,865 and 260, the first measurements plus a quarter.
 What it measures is mostly the softness of an edge in motion against a settled one; a trail behind the leaf would add to it. It has not been shown to catch a trail, and the swaying trees were most of `ghost-door`'s count before the clock was held.
 
-`just lens-repeat` takes five indoor stills twice in `soft` and compares them with `--compare`, which fails on any changed pixel, whatever its size, or a still only one run wrote.
-The capture rewinds Bevy's `FrameCount` to 0, moves the virtual clock to the next whole turn of its wrap so the trees stand the same, and resets the history on the frame a shot is ready, and waits 64 frames before a temporal still,
-so the jitter, the haze's dither, the shadow rotation and SSAO's noise should be the same sequence every run.
-They are not yet: the recipe exits 1, with 0 to 36,000 changed pixels a still between runs, and with `--lens none` the stills repeat to within 15. The cause is not found ([ADR 0018](../adr/0018-a-lens.md)).
+`just lens-repeat` takes five indoor stills twice in `soft` and compares them with `--compare`.
+It fails on a still only one run wrote, or on one that differs past `capture::REPEAT_CEILING`: more than 400 changed pixels, or any pixel whose summed change is over 24.
+On the frame a shot is ready the capture moves the virtual clock to the next whole turn of its wrap, so the trees stand the same.
+On the frame after it moves Bevy's `FrameCount` forward to the next whole 1024 and resets the history, then waits 64 frames before a temporal still,
+so the jitter, the haze's dither, the shadow rotation and SSAO's noise run the same sequence every run.
+The count goes forward and never back to 0: Bevy's mesh preprocessing reads a piece's previous transform only on the frame whose count it was written at, and a count that comes round again hands the resolve stray motion vectors.
+Two runs still differ by a few hundred pixels at most, nearly all by one level, 297 pixels and a summed 14 on one edge pixel at worst over sixteen pairs; without the lens a still repeats exactly ([ADR 0018](../adr/0018-a-lens.md)).
 
 `just lens-cost` times `beam`, `hearth-fire`, `chimney`, `green` and `stone-kitchen-night` for 300 frames with `--lens none` and then with the parts named, `all` by default,
 into `target/slice/lens-cost/time.jsonl`, each line with the lens it drew. `just lens-cost temporal,shadows --size 2560x1600` times two parts at a larger size.

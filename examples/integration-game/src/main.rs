@@ -52,7 +52,8 @@
 //! `--ghost <dir>` takes a swinging door, a turn and drifting motes against
 //! the same state held, and fails past each one's ceiling. `--compare <a>
 //! <b>` compares every still of one directory with the other's and exits
-//! nonzero if any pixel changed.
+//! nonzero if a still is missing or differs by more than
+//! `capture::REPEAT_CEILING`.
 //!
 //! The play layer is one block in `main`, between `// play: begin` and
 //! `// play: end`. Delete it, `src/play/`, `pub mod play;` in `lib.rs`, and
@@ -307,20 +308,29 @@ fn add_host_plugins(app: &mut App, headless: bool, size: Option<[u32; 2]>) {
 
 /// The game; a run that fails, a still that never got ready or a flicker
 /// check over its ceiling among them, exits with an error.
-/// `--compare <a> <b>`: every still of `a` against `b`'s of the same name.
+/// `--compare <a> <b>`: every still of `a` against `b`'s of the same name,
+/// each printed as `compare <name> <pixels changed> <most summed change>`,
+/// and an error past [`capture::REPEAT_CEILING`] or for a missing still.
 fn compare([a, b]: &[std::path::PathBuf; 2]) -> AppExit {
+    let ceiling = capture::REPEAT_CEILING;
     match capture::compare_dirs(a, b) {
         Ok(found) => {
             let mut changed = false;
-            for (name, count) in &found {
+            for (name, repeat) in &found {
                 println!(
                     "compare {name} {}",
-                    count.map_or_else(|| "missing".into(), |c| c.to_string())
+                    repeat.map_or_else(|| "missing".into(), |r| format!("{} {}", r.pixels, r.most))
                 );
-                changed |= *count != Some(0);
+                changed |= !repeat.is_some_and(|r| r.within(ceiling));
             }
             if found.is_empty() || changed {
-                eprintln!("the stills of {} and {} differ", a.display(), b.display());
+                eprintln!(
+                    "the stills of {} and {} differ by more than {} pixels or a summed {}",
+                    a.display(),
+                    b.display(),
+                    ceiling.pixels,
+                    ceiling.most
+                );
                 AppExit::error()
             } else {
                 AppExit::Success

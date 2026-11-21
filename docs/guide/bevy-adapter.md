@@ -416,9 +416,12 @@ The root is measured again when its spaces change. This acts with no `AshlarInte
 Bevy's bloom, depth of field and auto exposure all run before the tonemapper, two of them through systems no other crate can name,
 so only a pass after the tonemapper is ordered after every one of them; a pass that races bloom loses the halo on some frames.
 The colour it reads is display-referred, 0 to 1, on an `Hdr` camera and on one without.
-The grain is `c * (1 + grain * (n - 0.5) * 2 * w)`, with `n` a hash of the pixel's cell and the frame and `w = 1 - smoothstep(0.55, 1.0, luma)`;
+The grain is `c * (1 + grain * (n - 0.5) * 2 * w)`, with `w = 1 - smoothstep(0.55, 1.0, luma)` and `n` value noise:
+hashes of the frame and a lattice `grain_size` pixels apart, blended by a smoothstep and spread back out by dividing by 0.743, so no grain has a square edge;
 the vignette is `c * (1 - vignette * smoothstep(from, 1, r))`, with `r` the distance from the middle in pixels over the half-diagonal.
-`with_fringe(f)` parts red and blue by `f` of the half-diagonal at the corners, red outward and blue inward, growing with `r²`; green stays put.
+`with_fringe(f)` parts red and blue by `f` of the half-diagonal at the corners, red outward and blue inward; green stays put.
+Inside half the half-diagonal, which holds the middle half of the frame, nothing parts, and past it the parting grows with the square of the distance.
+0.004 is 3 px at the corners at 1280 by 800, which shows along a window bar against the sky; 0.0016 is faint.
 Bevy's sampler for a `FullscreenMaterial` is nearest, so the fringe reads each channel bilinearly from four `textureLoad`s, only when `fringe > 0`.
 Zero grain, zero vignette and zero fringe return the texel unchanged.
 The frame number is stamped in the render world, so the `AshlarFilm` a game wrote is the one it reads back.
@@ -565,7 +568,7 @@ A clean render flickers where a shadow-map texel opens and shuts, and is sharper
 ```rust
 commands.entity(camera).insert((
     AshlarLens::TEMPORAL.with_depth_of_field(AshlarDepthOfField::new(0.0025, 0.006)),
-    AshlarFilm::new(0.022, 1.5, 0.18, 0.55).with_fringe(0.0008),
+    AshlarFilm::new(0.022, 1.5, 0.18, 0.55).with_fringe(0.0016),
 ));
 commands.entity(sun).insert(AshlarSoftShadow::sun(1.6));
 ```
@@ -583,8 +586,10 @@ Everything ashlar draws gives the resolve a true motion vector.
 A cooked piece's prepass places its previous position through Bevy's previous transform and sways or winds it at `time - delta_time`,
 both strand prepasses bend it by the previous clock, and the sky dome writes the motion of its direction alone, with no depth.
 A temporal camera changes the haze's dither and the particles' pass, as the two sections above say.
-A capture that wants stills to repeat rewinds Bevy's `FrameCount` and resets the history when its shot is ready,
+A capture that wants stills to repeat moves Bevy's `FrameCount` to a whole multiple of 64 and resets the history when its shot is ready,
 because the jitter, the haze's dither, the shadow rotation and SSAO's noise all follow the frame count; the template's `capture.rs` does.
+Move it forward, never back: Bevy's mesh preprocessing reads a piece's previous transform only on the frame whose count the piece was written at,
+so a count set back meets those counts again and gives the resolve stray motion vectors.
 
 TAA has no reactive mask, so something blended that moves on its own, a pane's reflection or water, can trail.
 The handheld tier should not have it: its sun casts no shadow map to flicker, and the motion-vector prepass is a second geometry pass a phone pays for.

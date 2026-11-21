@@ -5,14 +5,17 @@
 // display-referred, 0 to 1, on any camera.
 //
 // The fringe moves red outward and blue inward along the line from the centre,
-// by half of `fringe` of the half diagonal each at the corners and by the
-// square of the radius on the way there, so red and blue part by `fringe` at a
-// corner and not at all in the middle. The shift is under a pixel, and Bevy's
-// sampler for this pass is nearest, so red and blue are read bilinearly by hand
-// from four texels each.
+// by half of `fringe` of the half diagonal each at the corners, so red and blue
+// part by `fringe` there. Inside half the half diagonal, which holds the whole
+// middle half of the frame, they do not part at all; past it the parting grows
+// with the square of the distance, as a lens's lateral colour does toward the
+// edge of its field. The shift is a few pixels at most and rarely whole, and
+// Bevy's sampler for this pass is nearest, so red and blue are read bilinearly
+// by hand from four texels each.
 //
-// The grain is a hash of the pixel's cell and the frame number, no texture, so
-// a capture on a manual clock repeats. It is a share of each pixel's own value
+// The grain is value noise: hashes of a lattice `grain_size` pixels apart and
+// the frame number, blended smoothly, no texture, so a capture on a manual
+// clock repeats. It is a share of each pixel's own value
 // and fades out over the highlights, where film shows the least of it. The
 // vignette is a smoothstep from `vignette_from` of the half diagonal to the
 // corner, measured in pixels so it is round on any aspect.
@@ -79,19 +82,32 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
         let half_diagonal = max(length(half_size), 1.0);
         let from_centre = in.position.xy - half_size;
         let r = length(from_centre) / half_diagonal;
+        // 0 inside half the half diagonal, 1 at the corners.
+        let edge = clamp(2.0 * r - 1.0, 0.0, 1.0);
         // Half the parting each way, in pixels, along the radius.
-        let shift = from_centre * (0.5 * film.fringe * r);
+        let shift = from_centre * (0.5 * film.fringe * edge * edge / max(r, 1e-6));
         rgb.r = film_bilinear(in.position.xy + shift, size).r;
         rgb.b = film_bilinear(in.position.xy - shift, size).b;
     }
 
     if film.grain > 0.0 {
-        let cell = floor(in.position.xy / max(film.grain_size, 1.0));
-        let n = film_hash(vec3<u32>(
-            u32(max(cell.x, 0.0)),
-            u32(max(cell.y, 0.0)),
-            u32(max(film.frame, 0.0)),
-        ));
+        // Value noise: a hash at each corner of a lattice `grain_size` pixels
+        // apart, blended smoothly between them, so a grain has no square edge
+        // and a size that is not a whole number of pixels lays no grid of one-
+        // and two-pixel cells over the frame. Divided by 0.743, the share of
+        // its spread the blend keeps, so `grain` means what it did.
+        let at = in.position.xy / max(film.grain_size, 1.0) + vec2<f32>(1.0);
+        let cell = floor(at);
+        let t = at - cell;
+        let s = t * t * (vec2<f32>(3.0) - 2.0 * t);
+        let c = vec2<u32>(cell);
+        let frame = u32(max(film.frame, 0.0));
+        let n00 = film_hash(vec3<u32>(c.x, c.y, frame));
+        let n10 = film_hash(vec3<u32>(c.x + 1u, c.y, frame));
+        let n01 = film_hash(vec3<u32>(c.x, c.y + 1u, frame));
+        let n11 = film_hash(vec3<u32>(c.x + 1u, c.y + 1u, frame));
+        let blended = mix(mix(n00, n10, s.x), mix(n01, n11, s.x), s.y);
+        let n = 0.5 + (blended - 0.5) / 0.743;
         let luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
         // Display-referred, so white is 1.0 and nothing is brighter.
         let weight = 1.0 - smoothstep(0.55, 1.0, luma);

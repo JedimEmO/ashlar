@@ -11,7 +11,8 @@
 //! - `soft`, the default: warm lamps in pools, rooms that fall off into
 //!   brown corners, a halo round what is bright, mist down the street, haze
 //!   in the houses and a trace of grain.
-//! - `heavy`: `soft` pushed further, darker and hazier, on `AgX`.
+//! - `heavy`: `soft` pushed further on `AgX`: darker rooms and a thicker
+//!   haze by night, with the street's colour kept by day.
 //!
 //! Each look also carries a [`LensLook`]: the camera's temporal resolve and
 //! depth of field, how soft the sun's and the lamps' shadows are, and the
@@ -303,7 +304,7 @@ impl Look {
                 [0.92, 0.92, 0.94],
             ),
             bloom: [Some(bloom(0.08)), Some(bloom(0.16))],
-            film: AshlarFilm::new(0.022, 1.5, 0.18, 0.55).with_fringe(0.0008),
+            film: AshlarFilm::new(0.022, 1.5, 0.18, 0.55).with_fringe(0.0016),
             haze: [2.2, 1.5, 1.6],
             ibl_gain: 1.35,
             ambient: (60.0, [1.0, 0.96, 0.90]),
@@ -321,26 +322,34 @@ impl Look {
         }
     }
 
-    /// `soft` pushed further: `AgX`'s faded print, darker rooms, thicker haze,
-    /// more grain and a stronger vignette.
+    /// `soft` pushed further on `AgX`: darker rooms, a thicker haze by night
+    /// and in a storm, more grain, a stronger vignette and a fringe someone
+    /// can see at the corners.
+    ///
+    /// By day outdoors it keeps its colour and contrast. `AgX` greys a bright
+    /// scene, so the grade gives back what the old one took away; its
+    /// saturation is one number for shadows, midtones and highlights, because
+    /// sections that differ draw the edge between them as a hard oval round a
+    /// lamp's haze. The day's mist is thinner than `soft`'s; at 3.2 times the
+    /// sky's it turned the far view to fog.
     #[must_use]
     pub fn heavy() -> Self {
         Self {
             name: "heavy",
             tonemapping: Tonemapping::AgX,
             grade: grade(
-                0.03,
-                -0.022,
-                0.84,
+                0.025,
+                -0.02,
+                0.95,
                 -0.15,
-                0.005,
-                0.90,
-                0.94,
-                [0.85, 0.86, 0.86],
+                0.004,
+                0.97,
+                0.96,
+                [0.96, 0.96, 0.96],
             ),
             bloom: [Some(bloom(0.14)), Some(bloom(0.24))],
-            film: AshlarFilm::new(0.040, 2.0, 0.30, 0.45).with_fringe(0.0015),
-            haze: [3.2, 2.0, 2.0],
+            film: AshlarFilm::new(0.030, 1.5, 0.30, 0.45).with_fringe(0.004),
+            haze: [1.6, 2.0, 2.0],
             ibl_gain: 1.20,
             ambient: (50.0, [1.0, 0.93, 0.84]),
             bounce: [(24.0, K4000), (26.0, K2700)],

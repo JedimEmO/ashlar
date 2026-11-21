@@ -20,16 +20,20 @@
 //! clock, so fire, smoke, motes, grain and the fires' flicker are the same on
 //! every run.
 //!
-//! On the frame a shot is ready the capture also rewinds Bevy's
-//! `FrameCount` to 0, moves Bevy's virtual time on to the next whole turn of
-//! its wrap period ([`to_next_wrap`]) and resets the temporal resolve's
-//! history, and on a camera with a temporal resolve waits [`RESOLVE_FRAMES`]
-//! rather than [`SETTLE`]. The jitter, the haze's dither, the shadow
-//! filter's rotation and SSAO's noise all follow the frame count, and the
-//! trees' sway follows the shaders' wrapped time, so they run the same
-//! sequence before every still. `--compare <a> <b>` holds two runs to it,
-//! pixel for pixel. The clouds drift by the frames the day ran, which no
-//! rewind holds; an outdoor still with cloud in it may still differ.
+//! On the frame a shot is ready the capture also moves Bevy's virtual time on
+//! to the next whole turn of its wrap period ([`to_next_wrap`]). On the frame
+//! after, which is the first to draw at that time, it moves Bevy's
+//! `FrameCount` on to the next whole [`FRAME_PHASE`] ([`next_phase`]) and
+//! resets the temporal resolve's history, and on a camera with a temporal
+//! resolve waits [`RESOLVE_FRAMES`] rather than [`SETTLE`]. The jitter, the
+//! haze's dither, the shadow filter's rotation and SSAO's noise all follow
+//! the frame count, and the trees' sway follows the shaders' wrapped time, so
+//! they run the same sequence before every still. The count goes forward and
+//! never back to 0, because Bevy's mesh preprocessing reads a piece's
+//! previous transform only on the frame whose count it was written at.
+//! `--compare <a> <b>` holds two runs to [`REPEAT_CEILING`]. The clouds drift
+//! by the frames the day ran, which no rewind holds, so an outdoor still with
+//! cloud in it differs if its loading took another number of frames.
 //!
 //! Three other uses of the same shots, by [`Mode`]: `--flicker <dir>`
 //! counts the pixels that change between consecutive frames with the day
@@ -819,10 +823,76 @@ pub fn flicker(a: &Image, b: &Image) -> Option<(usize, Image)> {
 }
 
 /// The pixels of two stills whose colour differs at all: `None` unless both
-/// are one size and a four-byte format. What [`compare_dirs`] counts.
+/// are one size and a four-byte format.
 #[must_use]
 pub fn changed(a: &Image, b: &Image) -> Option<usize> {
     difference(a, b, 0).map(|(count, _)| count)
+}
+
+/// How two runs of one still differ: the pixels whose colour differs at all,
+/// and the most any pixel's summed |ΔRGB| moved. What [`compare_dirs`]
+/// reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Repeat {
+    /// Pixels whose colour differs at all.
+    pub pixels: usize,
+    /// The largest summed |ΔRGB| of any pixel, 0 to 765.
+    pub most: u32,
+}
+
+impl Repeat {
+    /// Whether this is within `ceiling` on both counts.
+    #[must_use]
+    pub fn within(&self, ceiling: Repeat) -> bool {
+        self.pixels <= ceiling.pixels && self.most <= ceiling.most
+    }
+}
+
+/// The most two runs of one still may differ by under the temporal resolve.
+///
+/// Measured on 2026-11-21 over sixteen pairs of runs of the five
+/// `lens-repeat` stills in `soft`: at most 297 pixels of the 1,024,000, the
+/// most in `focus-near`, while `cottage-living-night` and
+/// `stone-kitchen-night` came out within 2 pixels. Almost every changed pixel
+/// is off by one level; the largest summed difference was 14, on a single
+/// pixel at the edge of a table leg, and otherwise 5. The changed pixels are
+/// spread over the frame a few at a time; a frame-by-frame record shows 2 to
+/// 7 of them differ on every frame from the first, and the resolve keeps a
+/// little of each. Without the lens a still repeats exactly and its frames
+/// differ by at most one pixel. Before the frame count stopped going back to
+/// 0 the stills differed by up to 36,000 pixels and a summed 99, so this
+/// ceiling catches that with room. It is the worst measured plus about a
+/// third for the pixels, and 24 summed, 8 levels a channel, for the most.
+pub const REPEAT_CEILING: Repeat = Repeat {
+    pixels: 400,
+    most: 24,
+};
+
+/// How two stills differ, as [`Repeat`]: `None` unless both are one size and
+/// a four-byte format.
+#[must_use]
+pub fn repeat(a: &Image, b: &Image) -> Option<Repeat> {
+    let (first, second) = (a.data.as_deref()?, b.data.as_deref()?);
+    if a.texture_descriptor.size != b.texture_descriptor.size
+        || a.texture_descriptor.format != b.texture_descriptor.format
+        || first.len() != second.len()
+    {
+        return None;
+    }
+    let mut found = Repeat { pixels: 0, most: 0 };
+    for (p, q) in first
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(second.as_chunks::<4>().0)
+    {
+        let sum: u32 = (0..3).map(|k| u32::from(p[k].abs_diff(q[k]))).sum();
+        if sum > 0 {
+            found.pixels += 1;
+            found.most = found.most.max(sum);
+        }
+    }
+    Some(found)
 }
 
 /// The pixels of a moving frame whose summed |ΔRGB| against the same state
@@ -964,8 +1034,8 @@ pub struct Captures {
     settled: u32,
     /// A screenshot is on its way.
     taking: bool,
-    /// Whether the frame count has been rewound since the shot was ready.
-    rewound: bool,
+    /// How far the clocks have been moved since the shot was ready.
+    moved: Moved,
     /// A flicker check's or a ghost's frames, by number, as they come back.
     numbered: Vec<Option<Image>>,
     /// The count of `settled` a flicker check or a ghost started at.
@@ -989,7 +1059,7 @@ pub struct Captures {
 impl Captures {
     /// Forget a measurement in hand, to start it again.
     fn forget(&mut self) {
-        self.rewound = false;
+        self.moved = Moved::Not;
         self.numbered.clear();
         self.measure_from = None;
         self.held_at = None;
@@ -1006,7 +1076,7 @@ impl Captures {
             frames: 0,
             settled: 0,
             taking: false,
-            rewound: false,
+            moved: Moved::Not,
             numbered: Vec::new(),
             measure_from: None,
             held_at: None,
@@ -1030,6 +1100,18 @@ impl Captures {
         self.last = None;
         self.spans.clear();
     }
+}
+
+/// How far a capture has moved the clocks since its shot was ready.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Moved {
+    /// Not at all.
+    Not,
+    /// The shaders' clock is at a whole turn of its wrap.
+    Clock,
+    /// And, from the frame after, the frame count is at a whole phase and
+    /// the resolve's history was thrown away.
+    Phase,
 }
 
 /// One side-by-side still: the stills, left to right, and its file.
@@ -1190,11 +1272,32 @@ impl Rewind<'_, '_> {
         }
     }
 
-    /// Rewind the frame count to 0 and throw the resolve's history away.
+    /// Move the frame count on to the next whole [`FRAME_PHASE`] and throw
+    /// the resolve's history away.
     fn rewind(&mut self) {
-        self.frame_count.0 = 0;
+        self.frame_count.0 = next_phase(self.frame_count.0);
         self.reset();
     }
+}
+
+/// The period the frame count is moved on to a whole turn of before a still:
+/// a multiple of every pattern that follows Bevy's frame count, TAA's jitter
+/// (8), the haze's dither (8) and the interleaved-gradient and blue noise of
+/// the shadows, SSAO and the fog (64).
+pub const FRAME_PHASE: u32 = 1024;
+
+/// The first whole [`FRAME_PHASE`] after `count`, never `count` itself.
+///
+/// Forward and never back to 0: Bevy's mesh preprocessing takes a piece's
+/// previous transform only on a frame whose count equals the count the piece
+/// was last written at, so a count that comes round again reads a previous
+/// transform from a buffer that is gone, and the resolve takes a stray motion
+/// vector into its history.
+#[must_use]
+pub fn next_phase(count: u32) -> u32 {
+    (count / FRAME_PHASE)
+        .saturating_add(1)
+        .saturating_mul(FRAME_PHASE)
 }
 
 /// Move `time` on to the next whole turn of its wrap period, where the
@@ -1350,12 +1453,20 @@ fn capture(
         captures.settled = 1;
         return;
     }
-    if !captures.rewound {
-        // The first frame ready and settled: from here every frame-driven
-        // pattern runs the same sequence before every still.
-        rewind.rewind();
+    if captures.moved == Moved::Not {
+        // The first frame ready and settled: the shaders' clock moves on to a
+        // whole turn here, and the frame drawn now still reads the time from
+        // before the move, so the resolve starts on the next frame.
         to_next_wrap(&mut clocks.time);
-        captures.rewound = true;
+        captures.moved = Moved::Clock;
+        return;
+    }
+    if captures.moved == Moved::Clock {
+        // From here every frame-driven pattern runs the same sequence before
+        // every still: the frame count at a whole phase, the shaders' time at
+        // one frame past a whole turn, and the resolve's history empty.
+        rewind.rewind();
+        captures.moved = Moved::Phase;
         captures.settled = 0;
     }
     captures.settled += 1;
@@ -1717,14 +1828,14 @@ fn ghost_shot(
 }
 
 /// Every PNG in `a` or `b` against the one of the same name in the other,
-/// exactly: each name with the pixels whose colour differs at all, `None`
-/// where one of the two has no such file or the two differ in size. Sorted
-/// by name. A run that wrote fewer stills differs by the ones it left out.
+/// exactly: each name with how the two differ ([`Repeat`]), `None` where one
+/// of the two has no such file or the two differ in size. Sorted by name. A
+/// run that wrote fewer stills differs by the ones it left out.
 ///
 /// # Errors
 ///
 /// A directory or a file cannot be read.
-pub fn compare_dirs(a: &Path, b: &Path) -> Result<Vec<(String, Option<usize>)>, String> {
+pub fn compare_dirs(a: &Path, b: &Path) -> Result<Vec<(String, Option<Repeat>)>, String> {
     use bevy::image::{CompressedImageFormats, ImageSampler, ImageType};
     let load = |path: &Path| -> Result<Image, String> {
         let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -1758,7 +1869,7 @@ pub fn compare_dirs(a: &Path, b: &Path) -> Result<Vec<(String, Option<usize>)>, 
             continue;
         }
         let (first, second) = (load(&a.join(name))?, load(&b.join(name))?);
-        out.push((name.clone(), changed(&first, &second)));
+        out.push((name.clone(), repeat(&first, &second)));
     }
     Ok(out)
 }

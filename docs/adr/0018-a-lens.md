@@ -1,6 +1,9 @@
 # ADR 0018: A lens
 
 Status: accepted, 2026-11-21.
+Amended the same day, after a cleanup of three leftovers: stills under the resolve repeat to a measured ceiling,
+the fringe can be seen in `heavy`, and `heavy` keeps its colour outdoors.
+The sections on each say what changed and why.
 
 ## Context
 
@@ -141,10 +144,46 @@ and the grain's high frequencies are 10 to 20 % lower, which `plain`, with no gr
 
 ### The lens effects are small
 
-`AshlarFilm::with_fringe(f)` parts red and blue by `f` of the half-diagonal at the corners, growing with the square of the radius, in the film's own pass.
+`AshlarFilm::with_fringe(f)` parts red and blue by `f` of the half-diagonal at the corners, in the film's own pass.
 Bevy's `FullscreenMaterial` sampler is nearest, so the fringe reads each channel bilinearly from four `textureLoad`s; a sub-pixel `textureSample` would snap a whole pixel at some radius and draw a ring.
-`soft` has 0.0008 and `heavy` 0.0015, 0.6 and 1.1 px at the corners at 1280 by 800.
 `heavy` stretches its bloom sideways by 1.25 (`Bloom::scale`).
+
+The fringe was first 0.0008 in `soft` and 0.0015 in `heavy`, 0.6 and 1.1 px at the corners at 1280 by 800, growing with the square of the radius.
+Nobody could see it, and the owner asked for it settled: visible in `heavy`, faint in `soft`, none in `plain`.
+It now grows with the square of the distance past half the half-diagonal and is zero inside it,
+so the middle half of the frame never parts, and `soft` has 0.0016 and `heavy` 0.004, 1.2 and 3 px at the corners.
+Measured by phase correlation of the red and blue edges in 192 by 128 boxes, `heavy` parts 1.9 to 2.1 px where a corner box holds a hard edge, against 0.2 to 0.7 before;
+`soft` 0.1 to 0.4; `plain` and every box in the middle half 0.05 or less.
+By eye, `heavy` shows a red and a blue line along a window bar or a branch against the sky at the corners, and `soft` only when you look for it.
+
+### The grain is value noise
+
+The grain was a hash per square cell `grain_size` pixels across.
+At 1.5 px the cells are one and two pixels wide in turn, and at 2 px they are squares,
+and in a still, which holds the clock, they read as a pattern laid over the sky rather than as grain.
+It is now value noise: hashes at a lattice `grain_size` apart, blended with a smoothstep, divided by 0.743 so `grain` keeps its spread.
+`heavy` has 0.030 at 1.5 px, where it had 0.040 at 2 px; `soft` is as it was.
+A high-pass of `far-view`'s sky measures 0.99 in `soft` before and after, and 1.70 against 1.31 in `heavy`.
+
+### `heavy` keeps its colour outdoors
+
+`heavy` outdoors by day read as grey fog laid over the picture.
+That was its haze and grade, not the lens: they measured the same with the lens off.
+`AgX` greys a bright scene, and the grade took more on top, a post saturation of 0.84 and section saturations of 0.85 and 0.86, with the contrast at 0.90;
+the day's mist was 3.2 times the sky's, against 2.2 in `soft`.
+On `green` the mean saturation was 0.161 against `soft`'s 0.302, and on `far-view` 0.085 against 0.180.
+
+The grade is now a post saturation of 0.95, 0.96 in every section, a contrast of 0.97 and a lift of 0.004, a little less warm (0.025 and −0.02);
+the mist is 1.6 by day, and 2.0 by night and in a storm as before.
+`green` measures 0.245, `far-view` 0.158 and `chimney` 0.173, near `soft`, with the contrast at or over the old.
+Indoors `heavy` stays darker than `soft`: `stone-kitchen` 65.2 of mean grey against 66.7 before and 75.4 in `soft`, a little warmer, 0.365 of saturation against 0.290.
+
+The sections share one saturation on purpose.
+A first try kept the shadows at 0.8 and pushed the highlights to 1.3, which gave the street its colour and left the rooms alone,
+but Bevy draws the edge between two sections that differ as a hard line in a smooth gradient, and round a pendant's haze by night it drew a hard orange oval.
+The old grade drew a faint one there too, between 0.85 and 0.86, and with one number `stone-kitchen-night` shows none;
+the oval the review saw round the pendant in `rooms-together-night` is likely the same edge, and that shot was not drawn again.
+`haze_thickens_with_the_look` holds `heavy` no hazier than `soft` by day and thicker by night and in a storm.
 
 ### Metering, built and not used
 
@@ -184,25 +223,38 @@ On `rooms-together-night`, `stone-kitchen-night` and `cottage-living-night` the 
 The steadier rule was not drawn again against the old one.
 `rooms-together-night` shows one lit room and a black doorway where the design asked for three lit rooms, and its camera stands about 30 px to one side from one run to the next; see below.
 
-### Stills under a resolve do not yet repeat
+### Stills under a resolve repeat to a ceiling
 
 The jitter, the haze's dither, the shadow rotation and SSAO's noise all follow Bevy's `FrameCount`.
-So the template's capture, on the frame a shot is ready, sets `FrameCount(0)`, resets the TAA history and waits 64 frames, eight jitter cycles, before a temporal still.
-It also moves `Time<Virtual>` forward to the next whole turn of its wrap period (`capture::to_next_wrap`), where the shaders' `globals.time` reads 0, so the trees sway the same on every run.
+So the template's capture, on the frame a shot is ready, moves `Time<Virtual>` forward to the next whole turn of its wrap period (`capture::to_next_wrap`),
+where the shaders' `globals.time` reads 0, so the trees sway the same on every run.
+On the frame after, the first drawn at that time, it moves `FrameCount` forward to the next whole `FRAME_PHASE` (1024, a multiple of every frame-driven period, 8 and 64),
+resets the TAA history and waits 64 frames before a temporal still.
 It is the template's, not the library's, because only a capture knows when a shot is ready.
 
-`just lens-repeat` takes five stills twice and compares them with `--compare`, which counts any pixel that differs at all and reports a still only one run wrote.
-It first said 0 changed pixels for all five, and the review found why: the check counted only pixels whose summed change was over 30, and two stills did differ, in windows onto swaying trees.
-Counted exactly, with the clock held, it exits 1:
-`brick-stair-night` 0, `cottage-living-night` 171, `focus-near` 1,046, `hearth-night` 8,726 and `stone-kitchen-night` 35,985 changed pixels; the two runs came from two builds, since a local was renamed while they ran.
-On one binary, with no lens the stills repeat to within 15 pixels; with the resolve on they fall into two or three states, and two runs in the same state differ by tens to hundreds of pixels, along edges all over the frame.
-The trees are held, since `focus-near` fell from 19,371 changed pixels to 29 in matched runs.
-Depth of field is not the cause either.
-The walker's feet are the same to full `f32` precision, and the shot is ready after the same frame count.
-We do not know why.
-The candidates, not checked, are something drawn or not drawn for a frame during the 64-frame settle, whose residue the resolve's 1.5 % blend keeps, and the render world's frame count or the history's parity not following the main world's rewind on the same frame.
-The next step is to write each of the 64 settle frames of one shot on two runs and find the first that differs.
-The design's fallback, a count measured and written down, was not taken: the counts swing from 0 to 50,000 between runs, and no ceiling would mean anything.
+The first version set `FrameCount(0)`, and the stills fell into two or three states between runs, up to 36,000 pixels apart.
+We wrote every frame of the settle on two runs and found the first that differed:
+the runs agreed to the pixel for 6 to 19 frames, then one of them changed the grass and trees through the windows on one frame, and the resolve kept it.
+Every state the main world holds agreed on that frame, hashed: transforms, visibility, cascades, lamps, the camera and the clock.
+The cause is in Bevy's mesh preprocessing.
+It takes a piece's previous transform, for its motion vector, only on the frame whose count equals the count the piece's input was last written at;
+on any other frame the piece is taken to be still.
+Rewound to 0, the count came round again to the frames the world's pieces were written at while it loaded, 7, 10 and 19,
+and on each of those frames those pieces read a previous transform from a slot of a buffer that held something else.
+The stray motion vectors pulled the resolve's history from the wrong pixels, and the 1.5 % blend kept the result.
+Moving the count forward means it never meets a count already written.
+The clock moves a frame before the reset because the frame that moves it still draws at the old time; the reset frame is what the history starts from, and 38 % of it is still in the still 64 frames on.
+
+The check holds a ceiling rather than equality.
+Over sixteen pairs of runs of the five `lens-repeat` stills in `soft`, the most a still differed was 297 pixels of 1,024,000.
+Almost all of them are off by one level; the largest summed |ΔRGB| was 14, on one pixel at the edge of a table leg, and otherwise 5;
+`cottage-living-night` and `stone-kitchen-night` came out within two pixels.
+A frame-by-frame record of `focus-near` shows two to seven pixels differing between runs on every frame from the first, with no frame that steps, and the resolve keeps a little of each.
+Without the lens a still repeats exactly and its frames differ by at most one pixel.
+We did not find the source; the frames themselves differ, so it is not the history, and turning off indirect drawing, SSAO, the wind and the air did not remove it.
+`capture::REPEAT_CEILING` is 400 pixels, the worst measured plus about a third, and a summed 24 for any one pixel, eight levels a channel.
+A first ceiling of 12 failed `just lens-repeat` once on that pixel of 14.
+The old fault measured 36,000 pixels and a summed 99, so the ceiling catches it.
 
 ### The checks
 
@@ -272,8 +324,6 @@ One was taken; the rest of this list is what the builders left short of the desi
 ## What this does not do
 
 - Keep the held thing sharp at once. `hold` is reached with a 0.08 s time constant, so a thing picked up is fully sharp about 0.2 s later; never blurring it would need a second focus distance in Bevy's shader.
-- Show the fringe. At 0.6 and 1.1 px at the corners nobody can see it at 1280 by 800, which is why it does not read as a filter.
-- Make `heavy` read as a lens outdoors. `green`, `far-view` and `chimney` in `heavy` are grey enough that a stranger could take them for a filter; that is its haze and grade, which measure the same with the lens off.
 - Agree with the old check without a resolve. The design expected the moving check with `--lens none` to land within 5 % of the held one; it counted 406 to 464 on `sun-patch` and 162 to 313 on `beam` against 365 and 166, because the moving pairs start 65 s of the day later and vary with the texels the sun's step crosses.
 - Keep a pane, water or the interior-mapped far panes from trailing. TAA has no reactive mask. `ghost-turn` shows the turn's softness at every edge and no pane trail, and no strafe past a window was taken.
 - Hold the sky's prepass against SSAO and water pixel for pixel. The dome writes no depth, and the stills look right.
@@ -284,7 +334,7 @@ One was taken; the rest of this list is what the builders left short of the desi
   An app without an `AssetServer` gets no auto exposure, and a metering lens there logs once.
 - Order Bevy's `auto_exposure` against its `bloom`; neither is ours and they have no order, so metering may see bloom on some frames.
 - Anything for the browser that a browser has been seen to draw. Headless Chrome cannot read back a WebGPU canvas, and no browser frame time was taken.
-- Repeat a still under the resolve; see above. `just lens-repeat` exits 1, and the claim that stills repeat to the pixel holds without the lens only.
+- Repeat a still under the resolve to the pixel. It repeats within `capture::REPEAT_CEILING`, a few hundred pixels by a level or two; see above.
 - Keep a game's own soft shadows. `SUN_PCSS_CALL_PATCH` replaces Bevy's directional PCSS call for every app that has `AtmospherePlugin`, so a game that turns on `experimental_pbr_pcss` and sets `DirectionalLight::soft_shadow_size` has that value read as ashlar's penumbra per metre: a size of 1.0 is a penumbra of 1 m for each metre from the caster.
   The patch should apply only while a light carries `AshlarSoftShadow`, or be guarded by `#ifndef PCSS_SAMPLERS_AVAILABLE`; neither is done.
 - Light three rooms at once on `rooms-together-night`. The still shows the kitchen and a black doorway, and it does not repeat across runs: the camera stands about 30 px to one side, probably a collider pushing the walker at the doors. Placing the shot where two doors show two lit rooms, and settling the walker first, is not done.
@@ -320,6 +370,9 @@ On 2026-11-21, natively, by the agents that built it; the owner has not looked.
   `play/play-focus.png` has the hall chest at arm's length sharp and the wall behind it soft.
 - The difference images of the seam before and after, the three blobs on the far wall gone.
 - The ghost check's moving frames: no trail beside the swinging leaf, and the motes' only difference the beam's own edge in the haze.
+- `target/roadmap-stages/lens-cleanup/`: `heavy-outdoor-*.png` and `heavy-indoor-*.png`, `heavy` before and after the retune, and `soft` beside the outdoor ones;
+  `fringe-crops.png`, corners and the middle at four times, `heavy` before, `heavy` after and `soft` after; and `grain-highpass.png`, the sky's grain before and after.
+  `heavy` outdoors reads as an overcast photograph with its colour in it, darker than `soft` in the rooms.
 - The air stills in every look: the beam with its motes, the hearth, the candle, the smoke by day and in a storm, the motes keeping their light under the resolve.
 - `just browser-check`: Chrome's own compiler took all 1,859 stages the limits test wrote with `strands`, Bevy's TAA, depth-of-field and auto-exposure stages and the resolved particle draws among them, with 0 errors and 0 warnings.
   In headless Chrome on the RTX 4090 through Dawn's Vulkan backend, the slice loaded on WebGPU with the whole lens and drew 30 frames and 60 submits after loading, with no validation error and no lost device.

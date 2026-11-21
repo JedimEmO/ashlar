@@ -510,16 +510,19 @@ On a temporal camera particles are drawn after the resolve with the unjittered p
 Cooked pieces cast with both faces into shadow maps, which closed the seam along the top of the slice's window wall: the held check went from 813 to 365 on `sun-patch` and 691 to 166 on `beam`, the far wall from 448 and 527 to 0 and 2.
 `AshlarSoftShadow` on the sun is a penumbra of `size` metres a metre from its caster, the same across cascades, and on a spot Bevy's own PCSS made to work by a blocker search through `textureLoad`;
 four patches of Bevy's shadow shaders apply together or not at all, and take no sampler.
-`AshlarFilm` runs after the tonemapper, FXAA, SMAA and sharpening, and gains `fringe`.
-The slice's three looks are all temporal; `soft` and `heavy` have depth of field, soft lamps, a wider sun and a fringe, `heavy` a bloom stretched 1.25 sideways, and no look meters, because no reference met the tuning's targets.
+`AshlarFilm` runs after the tonemapper, FXAA, SMAA and sharpening, and gains `fringe`, zero in the middle half of the frame; its grain is value noise with no square cells.
+The slice's three looks are all temporal; `soft` and `heavy` have depth of field, soft lamps, a wider sun and a fringe (1.2 and 3 px at the corners at 1280 by 800), `heavy` a bloom stretched 1.25 sideways, and no look meters, because no reference met the tuning's targets.
+`heavy` keeps its colour outdoors by day, with one saturation for every section of its grade and a thinner day mist than `soft`'s.
 The handheld tier keeps FXAA and none of it, and the web demo is unchanged.
 The flicker check counts consecutive frames with the day running, with boxes where no sun may land: 54 to 88 changed pixels on `sun-patch` and 46 to 98 on `beam` in `plain`, under ceilings of 110 and 123.
-The capture rewinds `FrameCount` and the clock's wrap and resets the history when a shot is ready; `just lens-repeat` compares stills exactly and exits 1 today, since stills under the resolve still differ between runs (known gaps below).
+The capture moves the clock to a whole turn of its wrap when a shot is ready, and on the frame after moves `FrameCount` forward to a whole 1024 and resets the history;
+the count never goes back to 0, because Bevy's mesh preprocessing reads a piece's previous transform only on the frame whose count it was written at.
+`just lens-repeat` holds two runs of five stills within 400 changed pixels and a summed 24 for any one pixel; they measured 297 pixels and a summed 14 at worst over sixteen pairs of runs.
 Measured on an RTX 4090 natively (`just lens-cost`, five shots, 300 frames): the lens adds at most 0.21 ms to a median at 1280 by 800 and 0.26 ms at 2560 by 1600, TAA 0.10 to 0.13 ms of GPU time at the larger size, on a frame bound by the CPU.
 Tests: `crates/ashlar-bevy/tests/{lens,temporal,air,webgpu_limits}.rs` and the lib tests of `film`, `anti_tiling`, `wind`, `environment`, `soft_shadows` and `haze`, and `examples/integration-game/tests/{lens,slice,lights,air}.rs`.
 They hold what the lens inserts and puts back, the film after every pass that touches the colour, the blur at any field of view, the focus and the hold, the metering's bounds,
 both faces in a shadow view and not in a camera's prepass, motion vectors by the previous transform and time, the dome writing motion and no depth, the patches found once in Bevy's text,
-a door under TAA with no trail, a mote that keeps its light, the penumbra across a cascade bound, a closed room with no sun, the looks' lenses, the lamp rule with its easing, its hold and the camera's room left whole, the shade boxes, the ghost count, the exact compare and the rewind.
+a door under TAA with no trail, a mote that keeps its light, the penumbra across a cascade bound, a closed room with no sun, the looks' lenses, the lamp rule with its easing, its hold and the camera's room left whole, the shade boxes, the ghost count, the repeat ceiling and the capture's move to a whole phase.
 The GPU cases are `#[ignore]`d and run by `just draw`; `just slice-flicker`, `lens-ghost`, `lens-repeat`, `lens-cost` and `slice-lens` run the game.
 
 **Budgets and CI.**
@@ -1053,13 +1056,12 @@ A lens ([ADR 0018](docs/adr/0018-a-lens.md)):
 
 - No look meters. The metering was tuned and could not darken a bright window from a dark room by 0.3 stop without taking over 15 % of the green's grey, and it darkened the street toward a dark doorway; `AshlarMetering` is built, tested and unused.
 - The thing in hand is reached with a 0.08 s time constant, so it is fully sharp about 0.2 s after the hold appears, not at once.
-- The fringe cannot be seen at the looks' numbers, 0.6 and 1.1 px at the corners at 1280 by 800.
-- `heavy` outdoors is grey enough to read as a filter; its haze and grade, not the lens.
 - TAA has no reactive mask, so a pane, water or a far pane could trail; `ghost-turn` showed none, and no strafe past a window was taken. The sky's prepass was not held against SSAO and water pixel for pixel.
 - No GPU case draws a soft spot shadow or reads a strand's motion vector back. The sun's penumbra is tested on a sun ten times the real one's width.
 - A game that adds Bevy's `AutoExposurePlugin` after `AshlarPlugin` panics on Bevy's duplicate check; add it before or not at all. Leaving the plugin to the game, with a metering lens warning once and staying unmetered without it, would change the template and the guides.
-- `just lens-repeat` cannot pass. Stills under the resolve fall into two or three states between runs, 0 to 50,000 pixels apart on `stone-kitchen-night`, along edges all over the frame; with no lens they repeat to within 15 pixels. The trees and depth of field are not the cause, and the cause is not found:
-  the next step is to write each of the 64 settle frames of one shot on two runs and find the first that differs. The clouds drift by the frames the day ran, which no rewind holds, so an outdoor still may also differ.
+- Stills under the resolve repeat within a ceiling, not to the pixel: two to seven pixels differ between runs on every frame of the settle, and the resolve keeps a little of each, up to 297 pixels, nearly all by one level a channel. Without the lens they repeat exactly. The source is not found; it is not the history, indirect drawing, SSAO, the wind or the air.
+  The clouds drift by the frames the day ran, which no move holds, so an outdoor still differs if its loading took another number of frames.
+- The pendant in `rooms-together-night` had an oval ring in `heavy`; `stone-kitchen-night` shows the same pendant without one since the grade's sections share a saturation, and `rooms-together-night` was not drawn again.
 - `SUN_PCSS_CALL_PATCH` replaces Bevy's directional PCSS call in every app with `AtmospherePlugin`: a game that sets `DirectionalLight::soft_shadow_size` with `experimental_pbr_pcss` has it read as ashlar's penumbra per metre. Patching only while a light carries `AshlarSoftShadow` is the fix.
 - `lens-ghost` has not been shown to catch a trail: its one broken case raised aliasing, and the trees were most of `ghost-door`'s count before the clock was held. It was not run again after.
 - The cost of drawing both faces into shadow maps is unmeasured; the `--lens none` run has them too.
@@ -1560,9 +1562,9 @@ What a second pass would hold:
 
 - The owner's eye natively on `soft` and `heavy`, the refocus from a book to the street, and in Chrome on the motes in the beam, the frame rate and any flicker left.
 - Metering that reads the scripted exposure and not only the frame, or none.
-- A second focus distance for the thing in hand, a fringe someone can see or none, and `heavy` outdoors less grey.
+- A second focus distance for the thing in hand, and the owner's eye on the fringe and on `heavy` outdoors.
 - A strafe past a window for pane trails, the sky's prepass held against water and SSAO, a GPU case for a soft spot and for a strand's motion, and the sun's penumbra at its real width.
-- Why stills do not repeat under the resolve, so `lens-repeat` can pass; the ghost check broken once for a trail and run again; the cost of the second shadow face measured; and the PCSS patch applied only for a light with `AshlarSoftShadow`.
+- The few pixels a frame that still differ between runs under the resolve; the ghost check broken once for a trail and run again; the cost of the second shadow face measured; and the PCSS patch applied only for a light with `AshlarSoftShadow`.
 - A finer shadow anchor for the flicker that is left, and frame times in a browser and on a weaker GPU.
 
 ---

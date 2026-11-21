@@ -462,7 +462,13 @@ fn haze_thickens_with_the_look() {
     let looks = Looks::default();
     let [plain, soft, heavy] = [0, 1, 2].map(|k| &looks.all[k]);
     assert!(density(plain, 0.0) < density(soft, 0.0));
-    assert!(density(soft, 0.0) < density(heavy, 0.0));
+    assert!(density(plain, 0.0) < density(heavy, 0.0));
+    // `heavy` keeps its colour outdoors by day, so it is no hazier than
+    // `soft` there; by night and in a storm it is the thicker.
+    assert!(density(heavy, 0.0) <= density(soft, 0.0));
+    let at_night = |look: &Look| sky::atmosphere_at(23.0, 0.0, look.haze).mist_density;
+    assert!(at_night(soft) < at_night(heavy));
+    assert!(density(soft, 1.0) < density(heavy, 1.0));
     for look in [plain, soft, heavy] {
         assert!(density(look, 1.0) > density(look, 0.0), "{}", look.name);
         // A full storm takes the look's storm gain, not its day's.
@@ -1157,7 +1163,7 @@ fn the_ghost_check_counts_a_trail_and_not_a_held_frame() {
 /// still that only one of the two runs wrote, whichever run it was.
 #[test]
 fn the_compare_counts_every_changed_pixel_and_every_missing_still() {
-    use integration_game::capture::{changed, compare_dirs, flicker};
+    use integration_game::capture::{REPEAT_CEILING, Repeat, changed, compare_dirs, flicker};
     let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("compare-exact");
     let _ = std::fs::remove_dir_all(&root);
     let (a, b) = (root.join("a"), root.join("b"));
@@ -1175,7 +1181,7 @@ fn the_compare_counts_every_changed_pixel_and_every_missing_still() {
     };
     let still = flat(16, 8, 100);
     let mut nudged = still.clone();
-    // One level of red in one pixel, and ten of every channel in another:
+    // One level of red in one pixel, and nine of every channel in another:
     // under the flicker threshold of 30 summed, both.
     nudged.data.as_mut().expect("pixels")[4 * 5] += 1;
     paint(&mut nudged, [9, 3, 10, 4], 109);
@@ -1190,22 +1196,45 @@ fn the_compare_counts_every_changed_pixel_and_every_missing_still() {
     save(&still, b.join("only-b.png"));
     let found = compare_dirs(&a, &b).expect("both read");
     let _ = std::fs::remove_dir_all(&root);
+    let nudged = Repeat {
+        pixels: 2,
+        most: 27,
+    };
     assert_eq!(
         found,
         vec![
-            ("nudged.png".to_owned(), Some(2)),
+            ("nudged.png".to_owned(), Some(nudged)),
             ("only-a.png".to_owned(), None),
             ("only-b.png".to_owned(), None),
-            ("same.png".to_owned(), Some(0)),
+            ("same.png".to_owned(), Some(Repeat { pixels: 0, most: 0 })),
         ]
+    );
+    // Nine levels a channel is over the ceiling's most, whatever the count.
+    assert!(!nudged.within(REPEAT_CEILING));
+    assert!(
+        Repeat {
+            pixels: REPEAT_CEILING.pixels,
+            most: REPEAT_CEILING.most
+        }
+        .within(REPEAT_CEILING)
+    );
+    assert!(
+        !Repeat {
+            pixels: REPEAT_CEILING.pixels + 1,
+            most: 1
+        }
+        .within(REPEAT_CEILING)
     );
 }
 
-/// The frame a shot is ready on, the capture rewinds `FrameCount` to 0,
-/// moves the virtual clock on to the next turn of its wrap period, where the
-/// shaders' wrapped time is 0, and throws the temporal resolve's history
-/// away, once: every frame-driven pattern and every swaying tree then runs
-/// the same sequence before every still.
+/// The frame a shot is ready on, the capture moves the virtual clock on to
+/// the next turn of its wrap period, where the shaders' wrapped time is 0.
+/// On the frame after, it moves `FrameCount` forward to the next whole
+/// `FRAME_PHASE` and throws the temporal resolve's history away, once: every
+/// frame-driven pattern and every swaying tree then runs the same sequence
+/// before every still. The count never goes back, because Bevy's mesh
+/// preprocessing takes a piece's previous transform only on the frame whose
+/// count it was written at.
 #[test]
 fn the_capture_rewinds_the_frame_count_when_a_shot_is_ready() {
     use bevy::{anti_alias::taa::TemporalAntiAliasing, diagnostic::FrameCount};
@@ -1245,22 +1274,34 @@ fn the_capture_rewinds_the_frame_count_when_a_shot_is_ready() {
     app.world_mut().resource_mut::<Loading>().ready = true;
     let before = app.world().resource::<Time<Virtual>>().elapsed();
     app.update();
-    assert_eq!(count(&app), 0, "the ready frame rewinds");
+    assert_eq!(count(&app), 6, "the ready frame moves the clock only");
     let time = app.world().resource::<Time<Virtual>>();
     assert_eq!(
         time.elapsed_wrapped(),
         std::time::Duration::ZERO,
-        "and the shaders' time with it"
+        "the shaders' time is at a whole turn"
     );
     assert!(time.elapsed() > before, "forward, not back");
     let rewound_at = time.elapsed();
-    assert!(
+    let reset = |app: &App| {
         app.world()
             .get::<TemporalAntiAliasing>(camera)
             .expect("the resolve")
-            .reset,
-        "and throws the history away"
+            .reset
+    };
+    assert!(!reset(&app), "the history is kept until the frame after");
+    app.update();
+    assert_eq!(
+        count(&app),
+        capture::FRAME_PHASE,
+        "the frame after moves the count on to a whole phase, not back to 0"
     );
+    assert!(
+        app.world().resource::<Time<Virtual>>().elapsed_wrapped()
+            < std::time::Duration::from_secs(1),
+        "the first frame drawn after the turn"
+    );
+    assert!(reset(&app), "and throws the history away");
     app.world_mut()
         .get_mut::<TemporalAntiAliasing>(camera)
         .expect("the resolve")
@@ -1268,7 +1309,14 @@ fn the_capture_rewinds_the_frame_count_when_a_shot_is_ready() {
     for _ in 0..10 {
         app.update();
     }
-    assert_eq!(count(&app), 10, "once");
+    assert_eq!(count(&app), capture::FRAME_PHASE + 10, "once");
+    assert_eq!(capture::next_phase(0), capture::FRAME_PHASE);
+    assert_eq!(
+        capture::next_phase(capture::FRAME_PHASE),
+        2 * capture::FRAME_PHASE,
+        "never the count itself"
+    );
+    assert_eq!(capture::next_phase(capture::FRAME_PHASE + 7) % 64, 0);
     assert!(
         app.world()
             .resource::<Time<Virtual>>()

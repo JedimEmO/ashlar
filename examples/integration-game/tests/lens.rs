@@ -149,7 +149,7 @@ fn every_look_has_its_lens() {
     );
     assert_eq!(
         [plain.film.fringe, soft.film.fringe, heavy.film.fringe],
-        [0.0, 0.0008, 0.0015]
+        [0.0, 0.0016, 0.004]
     );
     assert_eq!(plain.film, AshlarFilm::OFF);
     assert_eq!(
