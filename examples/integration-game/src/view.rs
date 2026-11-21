@@ -21,13 +21,25 @@
 //! off, and its state forgotten, while the player is not controlled or is
 //! flying: the loading screen and every still see the plain eye.
 //!
+//! [`aim_focus`] then points the lens: its focus is what the crosshair's ray
+//! meets, and while the player is not in control, as in a still, focus and
+//! metering jump to where they are going instead of easing there.
+//!
 //! There is no sound. [`Footfall`] is written on every footfall, for an audio
 //! module to hang a step on later.
 use std::f32::consts::{E, PI, TAU};
 
+use ashlar_bevy::film::{AshlarFocus, AshlarLensSettle};
 use bevy::prelude::*;
 
-use crate::{SliceCamera, colliders::Player};
+use crate::{
+    SliceCamera,
+    colliders::{Collisions, Player},
+};
+
+/// How far the crosshair's focus ray reaches, metres; past it the lens
+/// focuses on the far distance.
+pub const FOCUS_REACH: f32 = 80.0;
 
 /// Seconds the eye takes to glide out of a step's lift, as a time constant.
 pub const STEP_SMOOTHING: f32 = 0.06;
@@ -127,7 +139,48 @@ pub fn plugin(app: &mut App) {
     app.init_resource::<ViewFeel>()
         .add_message::<Kick>()
         .add_message::<Footfall>()
-        .add_systems(Update, apply_view.after(crate::colliders::drive_walker));
+        .add_systems(
+            Update,
+            (apply_view, aim_focus)
+                .chain()
+                .after(crate::colliders::drive_walker),
+        );
+}
+
+/// Write [`AshlarFocus::distance`] from the crosshair's ray against
+/// [`Collisions`], shapes and terrain, [`FOCUS_REACH`] on a miss; and put
+/// [`AshlarLensSettle`] on the camera while no player is controlled or one is
+/// flying, so a still or a cut does not open on a focus still easing in.
+///
+/// What the player is using, and so holds in focus, is the play layer's to
+/// write in [`AshlarFocus::hold`]; with the play layer gone, the focus is the
+/// crosshair's.
+pub fn aim_focus(
+    mut commands: Commands,
+    collisions: Option<Res<Collisions>>,
+    players: Query<&Player>,
+    mut cameras: Query<
+        (Entity, &Transform, &mut AshlarFocus, Has<AshlarLensSettle>),
+        With<SliceCamera>,
+    >,
+) {
+    let settle = players
+        .iter()
+        .any(|player| !player.controlled || player.flying);
+    for (camera, eye, mut focus, settled) in &mut cameras {
+        let distance = collisions
+            .as_ref()
+            .and_then(|c| c.0.cast_ray(eye.translation, *eye.forward(), FOCUS_REACH))
+            .map_or(FOCUS_REACH, |hit| hit.distance);
+        if (focus.distance - distance).abs() > 1e-3 {
+            focus.distance = distance;
+        }
+        if settle && !settled {
+            commands.entity(camera).insert(AshlarLensSettle);
+        } else if !settle && settled {
+            commands.entity(camera).remove::<AshlarLensSettle>();
+        }
+    }
 }
 
 /// The landing dip `age` seconds after a landing that dips `size` metres:

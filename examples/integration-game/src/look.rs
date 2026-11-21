@@ -13,6 +13,12 @@
 //!   in the houses and a trace of grain.
 //! - `heavy`: `soft` pushed further, darker and hazier, on `AgX`.
 //!
+//! Each look also carries a [`LensLook`]: the camera's temporal resolve and
+//! depth of field, how soft the sun's and the lamps' shadows are, and the
+//! fringe and the bloom's stretch. No look meters; [`SOFT_METERING`] says
+//! why. On the handheld tier the lens
+//! is off and FXAA smooths the edges instead.
+//!
 //! Every look draws the same world. What a surface looks like is content and
 //! lives in `integration-content`; a look only changes how the camera sees it
 //! and how the lamps shine.
@@ -20,11 +26,16 @@
 //! The material uniforms are rewritten whenever [`AshlarInteriorLight`]
 //! changes, so the indoor light is written in 32nds of the night and of the
 //! storm and at most four times a second, as the weather is.
-use ashlar_bevy::prelude::{
-    AshlarAtmosphere, AshlarFilm, AshlarInteriorLight, AshlarWetness, AtmosphereCamera,
-    AtmosphereKeyLight,
+use ashlar_bevy::{
+    environment::AshlarSoftShadow,
+    film::{AshlarDepthOfField, AshlarLens, AshlarMetering},
+    prelude::{
+        AshlarAtmosphere, AshlarFilm, AshlarInteriorLight, AshlarWetness, AtmosphereCamera,
+        AtmosphereKeyLight, SurfaceQuality,
+    },
 };
 use bevy::{
+    anti_alias::fxaa::Fxaa,
     core_pipeline::tonemapping::Tonemapping,
     post_process::bloom::Bloom,
     prelude::*,
@@ -32,9 +43,9 @@ use bevy::{
 };
 
 use crate::{
-    SliceCamera,
+    LensParts, SliceCamera,
     air::AirLook,
-    lights::{LampLook, Lamps, night},
+    lights::{LampLook, Lamps, SoftLamps, night},
     sky::{self, DayCycle, Weather},
 };
 
@@ -78,6 +89,100 @@ pub struct Look {
     /// The haze the light shows in and the dust in it; see [`crate::air`].
     /// Fire and smoke are the world, the same in every look.
     pub air: AirLook,
+    /// What the look does with the lens and the shadows.
+    pub lens: LensLook,
+}
+
+/// The metering `soft` was built with and does not use.
+///
+/// The scripted exposure (see [`crate::lights`]) already puts a sunlit
+/// street and a room under its lamp near a mid grey, so a centre-weighted
+/// mean has little to correct, and what it corrects goes the wrong way. On
+/// the 2026-11-21 stills, with every reference tried from −2.5 to −4.0, a
+/// dark room toward a bright window got 0.17 to −0.06 of a stop on the
+/// window, never the third of a stop darker the metering is for, and the
+/// street toward a dark doorway got 0.8 to 0.9 of a stop darker, not
+/// brighter. Where the window began to darken, the green had lost 23 % of
+/// its grey. Put it back with `LensLook::SOFT.lens.with_metering`.
+pub const SOFT_METERING: AshlarMetering = AshlarMetering {
+    reference: -2.5,
+    share: 0.5,
+    darker: 1.0,
+    brighter: 0.5,
+    speed: [2.0, 1.0],
+};
+
+/// The metering `heavy` was built with and does not use; see
+/// [`SOFT_METERING`].
+pub const HEAVY_METERING: AshlarMetering = AshlarMetering {
+    reference: -2.7,
+    share: 0.35,
+    darker: 0.75,
+    brighter: 0.35,
+    speed: [2.0, 1.0],
+};
+
+/// What a look does with the lens and the shadows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LensLook {
+    /// The camera's lens. Its metering's reference is written from
+    /// [`LensLook::metering_reference`] by the hour.
+    pub lens: AshlarLens,
+    /// The sun's penumbra as a multiple of `SUN_PENUMBRA`; 0 is hard.
+    pub sun_softness: f32,
+    /// A shadowed spot's radius for its penumbra, metres; `None` is hard.
+    pub lamp_radius: Option<f32>,
+    /// `Bloom::scale.x`; 1 is round.
+    pub bloom_stretch: f32,
+    /// The metering's reference by day and by night: the mean log2
+    /// luminance, after the scripted exposure, that it leaves alone.
+    pub metering_reference: [f32; 2],
+}
+
+impl LensLook {
+    /// The temporal resolve, the real sun's penumbra, hard lamps, no depth of
+    /// field and no metering: the baseline of colour and lamps, without the
+    /// flicker.
+    pub const PLAIN: Self = Self {
+        lens: AshlarLens::TEMPORAL,
+        sun_softness: 1.0,
+        lamp_radius: None,
+        bloom_stretch: 1.0,
+        metering_reference: [0.0, 0.0],
+    };
+
+    /// A gentle depth of field, the sun a little softer than the real one,
+    /// and lamps with a shade's penumbra. No metering: see
+    /// [`SOFT_METERING`].
+    pub const SOFT: Self = Self {
+        lens: AshlarLens::TEMPORAL.with_depth_of_field(AshlarDepthOfField::new(0.0025, 0.006)),
+        sun_softness: 1.6,
+        lamp_radius: Some(0.06),
+        bloom_stretch: 1.0,
+        metering_reference: [-2.5, -5.0],
+    };
+
+    /// `soft` pushed: more blur, softer shadows and a bloom stretched
+    /// sideways. No metering: see [`HEAVY_METERING`].
+    pub const HEAVY: Self = Self {
+        lens: AshlarLens::TEMPORAL.with_depth_of_field(AshlarDepthOfField::new(0.005, 0.012)),
+        sun_softness: 2.2,
+        lamp_radius: Some(0.09),
+        bloom_stretch: 1.25,
+        metering_reference: [-2.7, -5.2],
+    };
+
+    /// The lens with its metering's reference, if it meters, blended to a
+    /// night factor of `night`.
+    #[must_use]
+    pub fn lens_at(&self, night: f32) -> AshlarLens {
+        let mut lens = self.lens;
+        if let Some(metering) = lens.metering.as_mut() {
+            let [day, dark] = self.metering_reference;
+            metering.reference = mix(day, dark, night.clamp(0.0, 1.0));
+        }
+        lens
+    }
 }
 
 impl std::fmt::Debug for Look {
@@ -172,6 +277,7 @@ impl Look {
             mapped_room_light: [0.2, 1.0],
             lamps: LampLook::PLAIN,
             air: AirLook::PLAIN,
+            lens: LensLook::PLAIN,
         }
     }
 
@@ -197,7 +303,7 @@ impl Look {
                 [0.92, 0.92, 0.94],
             ),
             bloom: [Some(bloom(0.08)), Some(bloom(0.16))],
-            film: AshlarFilm::new(0.022, 1.5, 0.18, 0.55),
+            film: AshlarFilm::new(0.022, 1.5, 0.18, 0.55).with_fringe(0.0008),
             haze: [2.2, 1.5, 1.6],
             ibl_gain: 1.35,
             ambient: (60.0, [1.0, 0.96, 0.90]),
@@ -211,6 +317,7 @@ impl Look {
                 ..LampLook::SOFT
             },
             air: AirLook::SOFT,
+            lens: LensLook::SOFT,
         }
     }
 
@@ -232,7 +339,7 @@ impl Look {
                 [0.85, 0.86, 0.86],
             ),
             bloom: [Some(bloom(0.14)), Some(bloom(0.24))],
-            film: AshlarFilm::new(0.040, 2.0, 0.30, 0.45),
+            film: AshlarFilm::new(0.040, 2.0, 0.30, 0.45).with_fringe(0.0015),
             haze: [3.2, 2.0, 2.0],
             ibl_gain: 1.20,
             ambient: (50.0, [1.0, 0.93, 0.84]),
@@ -243,6 +350,7 @@ impl Look {
                 ..LampLook::HEAVY
             },
             air: AirLook::HEAVY,
+            lens: LensLook::HEAVY,
         }
     }
 
@@ -296,6 +404,33 @@ pub fn storm_key(level: f32) -> f32 {
 /// The storm level from which the sun casts no shadow: the key is about a
 /// twentieth of a clear sun there, and the shadows going cannot be seen.
 pub const STORM_SHADOWLESS: f32 = 0.8;
+
+/// How much a storm `level` of the way in widens the sun's penumbra: 1 until
+/// 0.15, 6 at [`STORM_SHADOWLESS`]. The cloud spreads the sun before it hides
+/// it, so the shadow softens and then goes.
+#[must_use]
+pub fn storm_softness(level: f32) -> f32 {
+    1.0 + 5.0 * smoothstep(0.15, STORM_SHADOWLESS, level)
+}
+
+/// The lens and the film the camera wears in `look`: the look's, with the
+/// parts this run leaves out taken away, and on the handheld tier no lens and
+/// no soft shadows.
+#[must_use]
+pub fn lens_for(look: &Look, parts: LensParts, handheld: bool) -> (LensLook, AshlarFilm) {
+    let (mut lens, film) = parts.mask(&look.lens, look.film);
+    if handheld {
+        lens.lens = AshlarLens::OFF;
+        lens.sun_softness = 0.0;
+        lens.lamp_radius = None;
+    }
+    (lens, film)
+}
+
+/// Whether the app draws the handheld tier.
+fn is_handheld(quality: Option<&SurfaceQuality>) -> bool {
+    quality.is_some_and(|quality| *quality == SurfaceQuality::HANDHELD)
+}
 
 /// What the mist is multiplied by, from a look's `haze` gains, at a night
 /// factor of `night` and `storm` of the way into a storm.
@@ -359,13 +494,18 @@ impl Looks {
     }
 }
 
-/// What a camera was last dressed in: the look and whether it was night.
+/// What a camera was last dressed in: the look, whether it was night, the
+/// parts of the lens the run draws and the tier.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Dressed {
     /// The index of the look.
     pub look: usize,
     /// Whether the night's bloom is on.
     pub night: bool,
+    /// The parts of the lens drawn.
+    pub parts: LensParts,
+    /// Whether the app draws the handheld tier.
+    pub handheld: bool,
 }
 
 /// Registers the looks, `F4`, and the systems that write the look to the
@@ -398,43 +538,99 @@ fn hour_and_storm(day: Option<&DayCycle>, weather: Option<&Weather>) -> (f32, f3
     )
 }
 
-/// Put the look's tonemapper, grade, film and bloom on the camera when the
-/// look changes or night falls.
+/// When the lens's metering reference was last written, and in which 32nd of
+/// the night.
+#[derive(Default)]
+struct LensWrite {
+    step: Option<u8>,
+    since: f32,
+}
+
+/// Put the look's tonemapper, grade, film, bloom and lens on the camera when
+/// the look changes or night falls: the temporal resolve without FXAA, or
+/// FXAA without it. The metering's reference follows the night in 32nds, at
+/// most four times a second, as the indoor light does.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a Bevy system's parameters are its inputs"
+)]
 fn dress_camera(
     mut commands: Commands,
+    time: Res<Time>,
     looks: Res<Looks>,
     day: Option<Res<DayCycle>>,
+    parts: Option<Res<LensParts>>,
+    quality: Option<Res<SurfaceQuality>>,
     cameras: Query<(Entity, Option<&Dressed>), With<SliceCamera>>,
+    mut written: Local<LensWrite>,
 ) {
     let (hour, _) = hour_and_storm(day.as_deref(), None);
     let n = night(hour);
+    let parts = parts.map_or(LensParts::ALL, |parts| *parts);
     let wanted = Dressed {
         look: looks.current,
         night: n >= 0.5,
+        parts,
+        handheld: is_handheld(quality.as_deref()),
     };
     let look = looks.look();
+    let (lens, film) = lens_for(look, parts, wanted.handheld);
+    written.since += time.delta_secs();
+    let step = steps(n);
+    let lens_now = lens.lens_at(f32::from(step) / ROOM_STEPS);
+    let new_step = written.step != Some(step) && written.since >= sky::SHORTEST_WRITE;
     for (camera, dressed) in &cameras {
+        let mut camera = commands.entity(camera);
         if dressed == Some(&wanted) {
+            if new_step {
+                camera.insert(lens_now);
+                written.step = Some(step);
+                written.since = 0.0;
+            }
             continue;
         }
-        let mut camera = commands.entity(camera);
-        camera.insert((look.tonemapping, look.grade.clone(), look.film, wanted));
+        camera.insert((look.tonemapping, look.grade.clone(), film, wanted, lens_now));
+        written.step = Some(step);
+        written.since = 0.0;
+        if lens.lens.temporal {
+            camera.remove::<Fxaa>();
+        } else {
+            camera.insert(Fxaa::default());
+        }
         match look.bloom_at(n) {
-            Some(bloom) => camera.insert(bloom.clone()),
+            Some(bloom) => camera.insert(Bloom {
+                scale: Vec2::new(lens.bloom_stretch, 1.0),
+                ..bloom.clone()
+            }),
             None => camera.remove::<Bloom>(),
         };
     }
 }
 
-/// The sun through the storm and its shadow, the sky's light times the look's
-/// gain, and the outdoor ambient.
-#[allow(clippy::type_complexity, reason = "a Bevy query")]
+/// The sun through the storm, its shadow and how soft it is, the sky's light
+/// times the look's gain, and the outdoor ambient.
+///
+/// The sun's shadow is soft only under a temporal lens, whose resolve
+/// averages the soft shadow's rotated taps; without one they are noise. The
+/// size is written again only when it moves by more than 2 %.
+#[allow(
+    clippy::type_complexity,
+    clippy::too_many_arguments,
+    reason = "a Bevy system's parameters are its inputs"
+)]
 fn light_sky(
+    mut commands: Commands,
     looks: Res<Looks>,
+    (parts, quality): (Option<Res<LensParts>>, Option<Res<SurfaceQuality>>),
     weather: Option<Res<Weather>>,
     atmosphere: Option<Res<AshlarAtmosphere>>,
     wetness: Option<Res<AshlarWetness>>,
-    mut keys: Query<(&mut AtmosphereKeyLight, &mut DirectionalLight)>,
+    mut keys: Query<(
+        Entity,
+        &mut AtmosphereKeyLight,
+        &mut DirectionalLight,
+        Option<&AshlarSoftShadow>,
+    )>,
     mut cameras: Query<&mut AtmosphereCamera, With<SliceCamera>>,
     ambient: Option<ResMut<GlobalAmbientLight>>,
 ) {
@@ -446,7 +642,27 @@ fn light_sky(
     let (_, level) = hour_and_storm(None, weather.as_deref());
     let key = atmosphere.key_illuminance(wet) * storm_key(level);
     let shadows = level < STORM_SHADOWLESS;
-    for (mut config, mut light) in &mut keys {
+    let parts = parts.map_or(LensParts::ALL, |parts| *parts);
+    let (lens, _) = lens_for(look, parts, is_handheld(quality.as_deref()));
+    let softness = if lens.lens.temporal && lens.sun_softness > 0.0 && shadows {
+        lens.sun_softness * storm_softness(level)
+    } else {
+        0.0
+    };
+    for (entity, mut config, mut light, soft) in &mut keys {
+        match (softness > 0.0, soft) {
+            (true, Some(soft))
+                if (soft.size / AshlarSoftShadow::sun(softness).size - 1.0).abs() <= 0.02 => {}
+            (true, _) => {
+                commands
+                    .entity(entity)
+                    .insert(AshlarSoftShadow::sun(softness));
+            }
+            (false, Some(_)) => {
+                commands.entity(entity).remove::<AshlarSoftShadow>();
+            }
+            (false, None) => {}
+        }
         if config
             .fixed_illuminance
             .is_none_or(|lux| (lux - key).abs() > 0.5)
@@ -500,17 +716,29 @@ fn steps(x: f32) -> u8 {
 
 /// The indoor bounce and the far windows' glow, in 32nds of the night and
 /// the storm and at most four times a second, and the look's lamps.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a Bevy system's parameters are its inputs"
+)]
 fn light_rooms(
     time: Res<Time>,
     looks: Res<Looks>,
+    (parts, quality): (Option<Res<LensParts>>, Option<Res<SurfaceQuality>>),
     day: Option<Res<DayCycle>>,
     weather: Option<Res<Weather>>,
     mut interior: ResMut<AshlarInteriorLight>,
     mut lamps: ResMut<Lamps>,
+    soft: Option<ResMut<SoftLamps>>,
     mut written: Local<RoomWrite>,
 ) {
     let look = looks.look();
     lamps.set_if_neq(Lamps(look.lamps));
+    if let Some(mut soft) = soft {
+        let parts = parts.map_or(LensParts::ALL, |parts| *parts);
+        let (lens, _) = lens_for(look, parts, is_handheld(quality.as_deref()));
+        let radius = lens.lamp_radius.filter(|_| lens.lens.temporal);
+        soft.set_if_neq(SoftLamps(radius));
+    }
     let (hour, level) = hour_and_storm(day.as_deref(), weather.as_deref());
     written.since += time.delta_secs();
     let key = (looks.current, steps(night(hour)), steps(level));

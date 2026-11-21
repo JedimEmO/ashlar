@@ -18,6 +18,7 @@ use integration_game::{
     fixtures::{Fixture, WINDOW_INSET, fixtures},
     lights::{
         self, FixtureKind, LampLook, Lamps, PENDANT_NEAR_Z, RoomFurniture, RoomLight, RoomLights,
+        SoftLamps,
     },
     sky::DayCycle,
 };
@@ -229,9 +230,12 @@ fn room_lights_keep_to_their_budget() {
     let budget = RoomLights::default();
     for hour in [12.0, 23.0] {
         let (mut app, _) = lighting(hour, Vec3::new(1.2, 1.6, 1.5), Vec3::new(30.0, 1.6, 1.5));
-        // Thirty rooms in a row every 2.5 m, the camera in the first.
+        // Thirty rooms in a row every 3 m, the camera in the first. Each
+        // room's window looks into the room before it, which the camera also
+        // sees, so its light stops short of that room; 0.6 m apart leaves it
+        // more than the 0.5 m under which a cut light is turned off.
         for index in 0..30 {
-            let x = index as f32 * 2.5;
+            let x = index as f32 * 3.0;
             furnished_room(&mut app, &format!("room-{index}"), Vec3::new(x, 0.0, 0.0));
         }
         run(&mut app, 3);
@@ -315,8 +319,9 @@ fn the_exposure_shifts_indoors_and_back() {
                 .get_mut::<Transform>(camera)
                 .expect("the camera")
                 .translation = inside;
-            // Two seconds: four time constants.
-            run(&mut app, 120);
+            // Four and a half seconds: five of the slower time constant,
+            // stepping in.
+            run(&mut app, 270);
             let indoors = ev(&app).expect("an exposure");
             let wanted = lights::OUTDOOR_EV - open;
             assert!(
@@ -883,4 +888,204 @@ fn a_fireplace_lights_its_room_as_a_hearth() {
             .iter()
             .any(|l| l.kind == FixtureKind::Lamp && l.shadows)
     );
+}
+
+/// The metres from `p` to the box `min..max`, zero inside it.
+fn gap_to(p: Vec3, min: Vec3, max: Vec3) -> f32 {
+    (min - p).max(p - max).max(Vec3::ZERO).length()
+}
+
+/// The camera in `r0` of [`three_room_suite`] by night, looking through both
+/// doors into `r1` and `r2`, in `plain`, whose pendants are point lights:
+/// one shadow's worth, so only the camera's own pendant casts. The lamps of
+/// `r1` and `r2` light nothing of each other or of `r0`.
+///
+/// Before the rule took in every seen room, `r1`'s pendant, 2 m from `r2`
+/// and 4 m in range, lit `r2` through the wall between them.
+#[test]
+fn a_lamp_in_a_seen_room_stops_short_of_every_other_seen_room() {
+    let (mut app, _) = lighting(22.5, Vec3::new(1.0, 1.6, 2.0), Vec3::new(12.0, 1.6, 2.0));
+    app.insert_resource(Lamps(LampLook::PLAIN));
+    let spaces = three_room_suite();
+    let furniture = pendants(&spaces);
+    house(&mut app, Vec3::ZERO, spaces, furniture);
+    run(&mut app, 3);
+    let lights = lit(&mut app);
+    let boxes = [
+        ("r0", Vec3::new(0.0, 0.0, 0.0), Vec3::new(4.0, 3.0, 4.0)),
+        ("r1", Vec3::new(4.2, 0.0, 0.0), Vec3::new(8.2, 3.0, 4.0)),
+        ("r2", Vec3::new(8.4, 0.0, 0.0), Vec3::new(12.4, 3.0, 4.0)),
+    ];
+    let drawn: Vec<&Lit> = lights.iter().filter(|l| l.drawn).collect();
+    for room in ["r1", "r2"] {
+        assert!(
+            drawn.iter().any(|l| l.room == room && !l.shadows),
+            "{room}'s pendant is drawn, unshadowed: {lights:?}"
+        );
+    }
+    for light in drawn.iter().filter(|l| !l.shadows) {
+        for (room, min, max) in boxes {
+            if room == light.room {
+                continue;
+            }
+            let gap = gap_to(light.at, min, max);
+            assert!(
+                light.range < gap,
+                "{:?} in {} reaches {} m, past the {gap} m to the seen room {room}",
+                light.kind,
+                light.room,
+                light.range
+            );
+        }
+    }
+}
+
+/// A spot that casts its shadow is soft while the look gives its lamps a
+/// radius, as `soft` and `heavy` do under the temporal lens, and hard in
+/// `plain`, whose lamps have none. A spot with no shadow is never soft.
+#[test]
+fn a_shadowed_spot_is_soft_in_soft_and_hard_in_plain() {
+    use ashlar_bevy::environment::AshlarSoftShadow;
+    use integration_game::look::Look;
+    for look in [Look::soft(), Look::plain()] {
+        let (mut app, _) = lighting(22.5, Vec3::new(1.0, 1.6, 2.0), Vec3::new(12.0, 1.6, 2.0));
+        // Plain's lamps would be points; the soft lamps make spots of them,
+        // so the radius alone decides here.
+        app.insert_resource(Lamps(LampLook::SOFT))
+            .insert_resource(SoftLamps(look.lens.lamp_radius));
+        let spaces = three_room_suite();
+        let furniture = pendants(&spaces);
+        house(&mut app, Vec3::ZERO, spaces, furniture);
+        run(&mut app, 3);
+        let mut soft = app
+            .world_mut()
+            .query::<(&RoomLight, Option<&SpotLight>, Option<&AshlarSoftShadow>)>();
+        let found: Vec<(bool, Option<f32>)> = soft
+            .iter(app.world())
+            .filter_map(|(_, spot, soft)| {
+                spot.map(|spot| (spot.shadow_maps_enabled, soft.map(|soft| soft.size)))
+            })
+            .collect();
+        assert!(found.iter().any(|(shadows, _)| *shadows), "{found:?}");
+        for (shadows, size) in &found {
+            let wanted = if *shadows {
+                look.lens.lamp_radius
+            } else {
+                None
+            };
+            assert_eq!(*size, wanted, "{}: shadows {shadows}", look.name);
+        }
+    }
+    assert_eq!(Look::soft().lens.lamp_radius, Some(0.06));
+    assert_eq!(Look::plain().lens.lamp_radius, None);
+}
+
+/// Each light of `room`: its kind, whether it is drawn and its reach.
+fn lights_of(app: &mut App, room: &str) -> Vec<(FixtureKind, bool, f32)> {
+    lit(app)
+        .into_iter()
+        .filter(|l| l.room == room)
+        .map(|l| (l.kind, l.drawn, l.range))
+        .collect()
+}
+
+/// A candle in the camera's room `r0`, its flame 0.5 m from `r1`, which a
+/// cut short of `r1` would leave under half a metre and turn off. Turning
+/// from the front door to the door into `r1`, which brings `r1` and `r2`
+/// into view, and back again, changes none of `r0`'s lights on any frame:
+/// none goes on or off and no reach moves.
+#[test]
+fn turning_toward_a_door_changes_no_light_of_the_camera_s_room() {
+    let eye = Vec3::new(1.5, 1.6, 2.0);
+    let (mut app, camera) = lighting(22.5, eye, Vec3::new(-10.0, 1.6, 2.0));
+    let spaces = three_room_suite();
+    let mut furniture = pendants(&spaces);
+    furniture.push(placed("r0", "candle-on-chest", [3.7, 0.5, 1.94]));
+    house(&mut app, Vec3::ZERO, spaces, furniture);
+    run(&mut app, 3);
+    let away = lights_of(&mut app, "r0");
+    assert!(
+        away.iter()
+            .any(|&(kind, drawn, _)| kind == FixtureKind::Candle && drawn),
+        "the candle is lit: {away:?}"
+    );
+    let turn = |app: &mut App, towards: Vec3| {
+        *app.world_mut()
+            .get_mut::<Transform>(camera)
+            .expect("the camera") = Transform::from_translation(eye).looking_at(towards, Vec3::Y);
+    };
+    turn(&mut app, Vec3::new(12.0, 1.6, 2.0));
+    for frame in 0..120 {
+        run(&mut app, 1);
+        assert_eq!(
+            lights_of(&mut app, "r0"),
+            away,
+            "frame {frame} toward the door"
+        );
+    }
+    assert!(
+        lights_of(&mut app, "r1").iter().any(|&(_, drawn, _)| drawn),
+        "the turn brought r1 into view"
+    );
+    turn(&mut app, Vec3::new(-10.0, 1.6, 2.0));
+    for frame in 0..120 {
+        run(&mut app, 1);
+        assert_eq!(lights_of(&mut app, "r0"), away, "frame {frame} turned back");
+    }
+}
+
+/// A candle in `r1`, its flame 1 m from `r2`, and the door between them
+/// opened, which brings `r2` into view: the candle's reach eases down to its
+/// cut over a few frames rather than snapping to it. Shut again, `r2` still
+/// cuts it for [`lights::CUT_HOLD`], and then the reach eases back.
+#[test]
+fn a_cut_eases_in_and_holds_after_the_room_leaves_view() {
+    let (mut app, _) = lighting(22.5, Vec3::new(1.5, 1.6, 2.0), Vec3::new(12.0, 1.6, 2.0));
+    let spaces = three_room_suite();
+    let mut furniture = pendants(&spaces);
+    furniture.push(placed("r1", "candle-on-chest", [7.4, 0.5, 1.94]));
+    let root = house(&mut app, Vec3::ZERO, spaces, furniture);
+    let shut = |app: &mut App, shut: bool| {
+        app.world_mut()
+            .entity_mut(root)
+            .insert(AshlarShutPortals(vec![false, false, shut, false]));
+    };
+    let candle = |app: &mut App| {
+        let lights = lights_of(app, "r1");
+        lights
+            .iter()
+            .find(|(kind, ..)| *kind == FixtureKind::Candle)
+            .map(|&(_, drawn, reach)| {
+                assert!(drawn, "the candle is lit: {lights:?}");
+                reach
+            })
+            .expect("a candle in r1")
+    };
+    shut(&mut app, true);
+    run(&mut app, 3);
+    let whole = candle(&mut app);
+    assert!(
+        (whole - 2.0).abs() < 1e-3,
+        "uncut while r2 is hidden: {whole}"
+    );
+    shut(&mut app, false);
+    run(&mut app, 1);
+    let first = candle(&mut app);
+    assert!(
+        first < whole && first > 1.8,
+        "one frame on, eased, not snapped to the cut: {first}"
+    );
+    // Six time constants: within a fraction of a centimetre of 0.95.
+    run(&mut app, 90);
+    let cut = candle(&mut app);
+    assert!((cut - 0.95).abs() < 0.01, "cut short of r2: {cut}");
+    shut(&mut app, true);
+    #[expect(clippy::cast_sign_loss, reason = "a hold of a second")]
+    let frames = (lights::CUT_HOLD * 60.0).round() as usize;
+    run(&mut app, frames - 6);
+    let kept = candle(&mut app);
+    assert!((kept - cut).abs() < 0.01, "held while r2 left view: {kept}");
+    run(&mut app, 6 + 120);
+    let back = candle(&mut app);
+    assert!((back - whole).abs() < 0.01, "and eased back: {back}");
 }

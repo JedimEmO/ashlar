@@ -124,7 +124,7 @@ const KEEP_STEP: [f32; 2] = [241.75, 67.3];
 /// The play tour's shots, each with what it stages, in the order they are
 /// taken.
 #[must_use]
-#[allow(clippy::too_many_lines, reason = "eight shots, each a short literal")]
+#[allow(clippy::too_many_lines, reason = "nine shots, each a short literal")]
 pub fn stills() -> Vec<(Shot, Stage)> {
     let base = Shot {
         name: String::new(),
@@ -143,6 +143,7 @@ pub fn stills() -> Vec<(Shot, Stage)> {
     // In the yard, south-east of the crates and 3.2 m from them.
     let yard_eye = [CRATES[0] + 2.7, CRATES[1] - 1.7];
     let green_eye = [GREEN[0] - 10.0, GREEN[1] - 4.0];
+    let base_focus = base.clone();
     vec![
         (
             Shot {
@@ -262,6 +263,20 @@ pub fn stills() -> Vec<(Shot, Stage)> {
                 fatigue: 40.0,
                 ..Stage::PLAIN
             },
+        ),
+        (
+            Shot {
+                // The hall chest at arm's length, looked down at: the lens
+                // holds what the crosshair is on in focus, and the hall behind
+                // it goes soft in `soft` and `heavy`.
+                name: "play-focus".into(),
+                at: [HALL_CHEST[0], HALL_CHEST[1] - 0.95],
+                yaw: facing(0.0, 1.0),
+                pitch: -0.95,
+                drop: 0.6,
+                ..base_focus
+            },
+            Stage::PLAIN,
         ),
     ]
 }

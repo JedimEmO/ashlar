@@ -123,12 +123,16 @@ conformance *args:
 # mirror, motes in a beam, a window's beam in haze, a lamp's haze kept behind
 # its wall, soft particles against a wall, and the particles on a device held
 # to the browser floor. `ASHLAR_AIR_DUMP=<dir>` writes each capture as a PNG.
+# Then the lens's: a door swinging under the temporal resolve, a mote drawn
+# after it, the sun's penumbra across a cascade bound, and a closed room the
+# sun does not get into.
 [doc('GPU: render fixed studios offscreen and assert on the pixels.')]
 draw *args:
     cargo test -p ashlar-bevy --test draw -- --ignored --nocapture --test-threads 1 {{args}}
     cargo test -p ashlar-bevy --features shader --test draw -- --ignored --nocapture --test-threads 1 {{args}}
     cargo test -p ashlar-bevy --features strands --test draw -- --ignored --nocapture --test-threads 1 {{args}}
     cargo test -p ashlar-bevy --test air -- --ignored --nocapture --test-threads 1 {{args}}
+    cargo test -p ashlar-bevy --test temporal -- --ignored --nocapture --test-threads 1 {{args}}
 
 # The browser floor: every ashlar pipeline on wgpu's noop device, held to
 # `ashlar_bevy::browser::BROWSER_LIMITS` and `FLOOR_FEATURES`, the handheld
@@ -248,12 +252,14 @@ slice-air *args:
     cargo run --release -p integration-content
     cargo run --release -p integration-game -- --tour target/slice/air --shots beam,motes,hearth-fire,candle,chimney,chimney-storm --looks plain,soft,heavy {{args}}
 
-# The shadow flicker in the sunlit room: `sun-patch` and `beam` taken one
-# frame of the day apart with every other clock stopped, the changed pixels
-# counted into target/slice/flicker in the `plain` look. It fails when a pair
-# of a shot changes more pixels than the shot's ceiling
-# (`capture::FLICKER_CEILINGS`), or a pair steps the whole frame;
-# `--flicker-ceiling N` sets one ceiling for all, `--look soft` counts in soft.
+# The shadow flicker in the sunlit room: `sun-patch` and `beam` drawn on
+# consecutive frames with the day running and every other clock stopped, the
+# changed pixels counted into target/slice/flicker in the `plain` look. It
+# fails when a pair of a shot changes more pixels than the shot's ceiling
+# (`capture::FLICKER_CEILINGS`), changes any pixel where no sun can land
+# (`capture::SHADE_BOXES`), or steps the whole frame; `--flicker-ceiling N`
+# sets one ceiling for all, `--look soft` counts in soft, `--lens none` counts
+# the frame without the lens.
 # Then the same in `soft` into target/slice/flicker-soft, under the same
 # ceilings: `soft` has bloom by day and the film pass, and a frame that loses
 # its bloom steps the whole picture, which is what this run is there to catch.
@@ -274,6 +280,57 @@ air-cost *args:
     rm -f target/slice/air-cost/time.jsonl
     cargo run --release -p integration-game -- --time target/slice/air-cost --shots beam,hearth-fire,chimney,green --air off {{args}}
     cargo run --release -p integration-game -- --time target/slice/air-cost --shots beam,hearth-fire,chimney,green --air on {{args}}
+
+# The lens's stills and the ones that show it, in each look, into
+# target/slice/lens, with `<still>.compare.png` side by side: the table up
+# close and the street through a window for depth of field, a bright window
+# and a dark doorway for the metering, a half storm, three lit rooms by night,
+# the sunlit room, a lamp by night, the far view's corners for the fringe,
+# and the fires and the night for the bloom.
+[doc("The lens's stills in each look, side by side, into target/slice/lens.")]
+slice-lens *args:
+    cargo run --release -p integration-content
+    cargo run --release -p integration-game -- --tour target/slice/lens --shots focus-near,focus-far,exposure-window,exposure-doorway,overcast,rooms-together-night,beam,sun-patch,stone-kitchen-night,far-view,hearth-night,night,green,storm --looks plain,soft,heavy {{args}}
+
+# The ghost check into target/slice/ghost: the cottage door swinging open, the
+# green turned past at 90° a second, and the motes drifting in `soft`, each in
+# motion against the same state held and settled. It fails past each shot's
+# ceiling (`capture::GHOST_CEILINGS`).
+[doc('Count what a door, a turn and the motes smear under the temporal resolve.')]
+lens-ghost *args:
+    cargo run --release -p integration-content
+    cargo run --release -p integration-game -- --ghost target/slice/ghost {{args}}
+
+# Two runs of five indoor stills, in `soft`, compared pixel for pixel, any
+# difference at all counted: the capture rewinds the frame count, the
+# shaders' time and the resolve's history before each still, so they must be
+# the same, trees through the windows included. The stills are deleted
+# afterwards.
+[doc('Take five stills twice and fail if any pixel differs.')]
+lens-repeat:
+    cargo run --release -p integration-content
+    rm -rf target/slice/repeat
+    cargo run --release -p integration-game -- --tour target/slice/repeat/a --shots stone-kitchen-night,hearth-night,cottage-living-night,brick-stair-night,focus-near --look soft
+    cargo run --release -p integration-game -- --tour target/slice/repeat/b --shots stone-kitchen-night,hearth-night,cottage-living-night,brick-stair-night,focus-near --look soft
+    cargo run --release -p integration-game -- --compare target/slice/repeat/a target/slice/repeat/b
+    rm -rf target/slice/repeat
+
+# What the lens costs: 300 frames of five shots with no lens, then with the
+# parts named (all by default), into target/slice/lens-cost/time.jsonl, one
+# line a shot and run with the lens it drew. A first argument that is not a
+# flag names the parts: `just lens-cost temporal,shadows --size 2560x1600`
+# times two parts at a larger size, `just lens-cost --size 2560x1600` all.
+[doc('Time five shots with the lens off and on into target/slice/lens-cost/time.jsonl.')]
+lens-cost *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    set -- {{args}}
+    parts=all
+    if [ $# -gt 0 ] && [[ "$1" != -* ]]; then parts="$1"; shift; fi
+    cargo run --release -p integration-content
+    rm -f target/slice/lens-cost/time.jsonl
+    cargo run --release -p integration-game -- --time target/slice/lens-cost --shots beam,hearth-fire,chimney,green,stone-kitchen-night --lens none "$@"
+    cargo run --release -p integration-game -- --time target/slice/lens-cost --shots beam,hearth-fire,chimney,green,stone-kitchen-night --lens "$parts" "$@"
 
 # The template game for the browser: the content step with its
 # block-compressed copy, then trunk into target/slice/dist with the assets

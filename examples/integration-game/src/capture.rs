@@ -18,17 +18,28 @@
 //! Once a shot is ready the particles are settled: [`AshlarClock::settle`]
 //! clears every emitter, runs [`SETTLE_STEPS`] steps at once and holds the
 //! clock, so fire, smoke, motes, grain and the fires' flicker are the same on
-//! every run. Trees sway by Bevy's own time, so an outdoor still with trees in
-//! it is not.
+//! every run.
 //!
-//! Two other uses of the same shots, by [`Mode`]: `--flicker <dir>` takes
-//! each shot twice, one frame of the day apart with every other clock
-//! stopped, and counts the pixels that changed; `--time <dir>` times
-//! [`TIMED_FRAMES`] frames of each with the clock running.
+//! On the frame a shot is ready the capture also rewinds Bevy's
+//! `FrameCount` to 0, moves Bevy's virtual time on to the next whole turn of
+//! its wrap period ([`to_next_wrap`]) and resets the temporal resolve's
+//! history, and on a camera with a temporal resolve waits [`RESOLVE_FRAMES`]
+//! rather than [`SETTLE`]. The jitter, the haze's dither, the shadow
+//! filter's rotation and SSAO's noise all follow the frame count, and the
+//! trees' sway follows the shaders' wrapped time, so they run the same
+//! sequence before every still. `--compare <a> <b>` holds two runs to it,
+//! pixel for pixel. The clouds drift by the frames the day ran, which no
+//! rewind holds; an outdoor still with cloud in it may still differ.
+//!
+//! Three other uses of the same shots, by [`Mode`]: `--flicker <dir>`
+//! counts the pixels that change between consecutive frames with the day
+//! running and every other clock stopped; `--ghost <dir>` takes the
+//! [`ghost_tour`] in motion against the same state held; `--time <dir>`
+//! times [`TIMED_FRAMES`] frames of each with the clock running.
 use std::{
     collections::{BTreeMap, HashMap},
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -40,8 +51,10 @@ use ashlar_bevy::{
     prelude::{AshlarClock, AshlarJoint},
 };
 use bevy::{
+    anti_alias::taa::TemporalAntiAliasing,
     asset::RenderAssetUsages,
-    diagnostic::DiagnosticsStore,
+    diagnostic::{DiagnosticsStore, FrameCount},
+    ecs::system::SystemParam,
     platform::time::Instant,
     prelude::*,
     render::{
@@ -52,6 +65,7 @@ use bevy::{
 };
 
 use crate::{
+    SliceCamera,
     colliders::Player,
     hud::Loading,
     landmarks::{
@@ -93,6 +107,8 @@ pub struct Shot {
     pub hour: f32,
     /// The full storm, or dry.
     pub storm: bool,
+    /// Or this far into a storm, held there; it wins over `storm`.
+    pub storm_level: Option<f32>,
     /// How the doors stand, or as the recipes left them.
     pub doors: Option<Doors>,
     /// The look the still is taken in, by name, or the one on.
@@ -118,6 +134,7 @@ impl Shot {
             lift: 0.0,
             hour: 10.0,
             storm: false,
+            storm_level: None,
             doors: None,
             look: None,
         }
@@ -158,14 +175,135 @@ pub fn at_view(name: &str, view: &str, hour: f32, base: &Shot) -> Shot {
 /// then the houses' (the street, inside each house looking out, outside each
 /// looking in by day and by night, a room of each kind, the village by night,
 /// the 60 m handover of a lit window by night and by day, and rooms by their
-/// own light, and three things up close), then the air's. 53 in all.
+/// own light, and three things up close), then the air's, then the lens's.
+/// 59 in all.
 #[must_use]
 pub fn tour() -> Vec<Shot> {
     let mut shots = slice_tour();
     shots.extend(houses_tour());
     shots.extend(air_tour());
+    shots.extend(lens_tour());
     shots
 }
+
+/// The lens's stills: the table's things up close with the room behind and
+/// the street through a window with the reveal in front, for depth of field;
+/// a dark room toward a bright window and the street toward a dark doorway,
+/// for the metering; the green half way into a storm, for the sun's
+/// penumbra; and three lit rooms seen at once by night, for the lamps kept
+/// out of each other. The rest of the tour stands for the other effects:
+/// `beam` and `sun-patch` for the sun's penumbra, `stone-kitchen-night` for a
+/// lamp's, `far-view` for the fringe at the corners, `hearth-night` and
+/// `night` for the bloom.
+#[must_use]
+pub fn lens_tour() -> Vec<Shot> {
+    let base = Shot::spawn();
+    let door = HOUSE_DOORS[0];
+    let green = slice_tour()
+        .into_iter()
+        .find(|shot| shot.name == "green")
+        .unwrap_or_else(Shot::spawn);
+    vec![
+        Shot {
+            pitch: -0.4,
+            ..at_view("focus-near", "baker-table", 10.0, &base)
+        },
+        at_view("focus-far", "stone-window-out", 11.0, &base),
+        at_view("exposure-window", "cottage-window-out", 11.0, &base),
+        Shot {
+            name: "exposure-doorway".into(),
+            at: [door[0], door[1] - 3.0],
+            yaw: facing(0.0, 1.0),
+            pitch: -0.05,
+            hour: 14.0,
+            doors: Some(Doors::Open),
+            ..base.clone()
+        },
+        Shot {
+            name: "overcast".into(),
+            storm_level: Some(0.5),
+            ..green
+        },
+        rooms_together_night(&base),
+    ]
+}
+
+/// Three lit rooms of the stone house seen at once by night: from the west
+/// room, looking east into the kitchen under its pendant and through the
+/// open door on the left into the room beside it. No house view shows three.
+fn rooms_together_night(base: &Shot) -> Shot {
+    Shot {
+        name: "rooms-together-night".into(),
+        at: [52.0, 100.5],
+        yaw: facing(1.0, 0.0),
+        pitch: -0.05,
+        drop: 0.6,
+        hour: 22.5,
+        doors: Some(Doors::Open),
+        ..base.clone()
+    }
+}
+
+/// The ghost check's shots: the cottage door swinging open from its
+/// doorstep, the green turned past at 90° a second, and the motes in the
+/// sunbeam drifting in `soft`. See [`Mode::Ghost`].
+#[must_use]
+pub fn ghost_tour() -> Vec<Shot> {
+    let base = Shot::spawn();
+    let green = slice_tour()
+        .into_iter()
+        .find(|shot| shot.name == "green")
+        .unwrap_or_else(Shot::spawn);
+    let motes = air_tour()
+        .into_iter()
+        .find(|shot| shot.name == "motes")
+        .unwrap_or_else(Shot::spawn);
+    vec![
+        Shot {
+            name: "ghost-door".into(),
+            at: [COTTAGE_DOOR[0], COTTAGE_DOOR[1] - 2.0],
+            yaw: facing(0.0, 1.0),
+            pitch: -0.05,
+            hour: 11.0,
+            doors: Some(Doors::Shut),
+            ..base
+        },
+        Shot {
+            name: "ghost-turn".into(),
+            ..green
+        },
+        Shot {
+            name: "ghost-motes".into(),
+            look: Some("soft".into()),
+            ..motes
+        },
+    ]
+}
+
+/// What moves in a ghost shot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GhostMotion {
+    /// The door nearest the cottage's front door swings open on its drive.
+    Door,
+    /// The camera turns at [`GHOST_TURN`].
+    Turn,
+    /// The particles' clock runs.
+    Clock,
+}
+
+/// What moves in the ghost shot called `name`.
+fn ghost_motion(name: &str) -> GhostMotion {
+    if name.contains("door") {
+        GhostMotion::Door
+    } else if name.contains("turn") {
+        GhostMotion::Turn
+    } else {
+        GhostMotion::Clock
+    }
+}
+
+/// How fast `ghost-turn` turns, radians a second: 90° a second.
+pub const GHOST_TURN: f32 = std::f32::consts::FRAC_PI_2;
 
 /// The air's stills: the sun's beam through a window and the motes in it,
 /// a hearth's fire by night, a candle, and chimney smoke from the green by
@@ -482,24 +620,29 @@ pub enum Mode {
     /// A still each, into its path.
     #[default]
     Still,
-    /// Flicker pairs. Once the shot has settled, `Time<Virtual>` is paused,
-    /// so trees, water and every other clock stop, and [`FLICKER_STILLS`]
-    /// stills are taken [`SETTLE`] frames apart, the day moving on by exactly
-    /// one frame ([`frame_of_day`]) and back between them. Each neighbouring
-    /// pair's pixels whose summed |ΔRGB| is over [`FLICKER_THRESHOLD`] are
-    /// counted, windows included, and the most any pair changed is the
-    /// shot's, judged by [`judge_flicker`]. The worst pair's difference times
-    /// six is written to `<name>.flicker.png`, a line `flicker <name>
-    /// <pixels>` is printed and appended to `flicker.txt` beside it with
-    /// every pair's count, and the first two stills are kept as `<name>.png`
-    /// and `<name>.b.png`. The run fails if any shot is over its ceiling or
-    /// a pair stepped the whole frame.
+    /// Consecutive frames with the day running. Once the shot has settled,
+    /// `Time<Virtual>` is paused, so trees, water and every other clock stop,
+    /// and the day moves on by one frame ([`frame_of_day`]) every frame: for
+    /// [`FLICKER_WARM`] frames, and then for [`FLICKER_STILLS`] consecutive
+    /// frames that are taken. That is what the eye sees, and what a
+    /// temporal resolve is judged on: two stills held apart would each be
+    /// resolved and settled, and hide what the resolve lets through.
+    ///
+    /// Each neighbouring pair's pixels whose summed |ΔRGB| is over
+    /// [`FLICKER_THRESHOLD`] are counted, windows included, and the most any
+    /// pair changed is the shot's, judged by [`judge_flicker`]. A changed
+    /// pixel inside one of the shot's [`SHADE_BOXES`], where no sun can land,
+    /// fails it whatever the count. The worst pair's difference times six is
+    /// written to `<name>.flicker.png`, a line `flicker <name> <pixels>` is
+    /// printed and appended to `flicker.txt` beside it with every pair's
+    /// count and the shade's, and the first two frames are kept as
+    /// `<name>.png` and `<name>.b.png`.
     ///
     /// The check is counted in `plain` ([`crate::Options::start_look`]),
     /// where the ceilings were measured: `soft`'s haze lays light over the
     /// shadow's dots and hides part of the flicker. A pair that steps the
-    /// whole frame with every clock stopped is a pass missing for a frame,
-    /// as bloom was while the film pass was not ordered after it.
+    /// whole frame is a pass missing for a frame, as bloom was while the film
+    /// pass was not ordered after it.
     Flicker {
         /// The most changed pixels a pair may have; each shot's
         /// [`flicker_ceiling`] when `None`.
@@ -513,7 +656,77 @@ pub enum Mode {
         out: PathBuf,
         /// Whether the air was on, written into each line.
         air: bool,
+        /// The run's `--lens`, written into each line.
+        lens: String,
     },
+    /// A frame in motion against the same state held and settled. Once the
+    /// shot has settled, what it is about moves: the door swings open on its
+    /// drive, the camera turns at [`GHOST_TURN`], or the particles' clock
+    /// runs. The moving frame is taken when the door passes half open, a
+    /// quarter of a second into the turn, or half a second into the clock.
+    /// Then every clock is stopped where it is, the resolve's history is
+    /// reset, and [`RESOLVE_FRAMES`] later the held frame is taken. The
+    /// pixels whose summed |ΔRGB| is over [`GHOST_THRESHOLD`] are what the
+    /// motion smeared, judged against [`ghost_ceiling`]. The frames are
+    /// written to `<name>.png` and `<name>.held.png`, the difference to
+    /// `<name>.ghost.png`, and a line `ghost <name> <pixels>` to `ghost.txt`.
+    Ghost {
+        /// The most changed pixels a shot may have; each shot's
+        /// [`ghost_ceiling`] when `None`.
+        ceiling: Option<usize>,
+    },
+}
+
+/// Frames a camera with a temporal resolve settles for before a still: eight
+/// cycles of its eight-point jitter, enough for the history to converge.
+pub const RESOLVE_FRAMES: u32 = 64;
+
+/// Frames the day runs in a flicker check before the first counted frame, so
+/// a temporal resolve has the moving day in its history.
+pub const FLICKER_WARM: u32 = 64;
+
+/// Per checked shot, where no sun can land, in pixels at 1280 × 800:
+/// `[left, top, right, bottom)`. The far wall left of x = 300, below the left
+/// window, and the floor in front of it, clear of the window's glass. The sun
+/// comes in through the right-hand wall; a light leaking through a seam at
+/// the top of that wall landed here as three round blobs in a line.
+pub const SHADE_BOXES: [(&str, &[[u32; 4]]); 2] = [
+    ("beam", &[[110, 440, 300, 600], [0, 560, 300, 760]]),
+    ("sun-patch", &[[120, 290, 300, 440], [0, 400, 300, 600]]),
+];
+
+/// A pixel a ghost frame smeared: its summed |ΔRGB| against the held frame
+/// is over this, 20 of 255 a channel.
+pub const GHOST_THRESHOLD: u32 = 60;
+
+/// Each ghost shot's ceiling: its first passing measurement plus a quarter.
+/// Measured 2026-11-21 under the full lens in `soft`: the door 1,139 (then
+/// 1,099 and 1,099), the turn 2,290 (2,284, 2,289), the motes 208 (208,
+/// 208). A moving frame drawn with its history thrown away counts about
+/// 12,000, 6,300 and 2,800.
+pub const GHOST_CEILINGS: [(&str, usize); 3] = [
+    ("ghost-door", 1_425),
+    ("ghost-turn", 2_865),
+    ("ghost-motes", 260),
+];
+
+/// The ceiling of the ghost shot called `name`: its own in
+/// [`GHOST_CEILINGS`], otherwise none.
+#[must_use]
+pub fn ghost_ceiling(name: &str) -> usize {
+    GHOST_CEILINGS
+        .iter()
+        .find(|(shot, _)| *shot == name)
+        .map_or(usize::MAX, |(_, ceiling)| *ceiling)
+}
+
+/// The shade boxes of the shot called `name`, empty for a shot with none.
+#[must_use]
+pub fn shade_boxes(name: &str) -> &'static [[u32; 4]] {
+    SHADE_BOXES
+        .iter()
+        .find(|(shot, _)| *shot == name)
+        .map_or(&[], |(_, boxes)| boxes)
 }
 
 /// Steps the particles are settled for before a still: six seconds.
@@ -528,13 +741,18 @@ pub const FLICKER_THRESHOLD: u32 = 30;
 
 /// The most changed pixels a flicker pair of a shot with no ceiling of its
 /// own may have: the largest of [`FLICKER_CEILINGS`].
-pub const FLICKER_CEILING: usize = 1_200;
+pub const FLICKER_CEILING: usize = 123;
 
-/// Each checked shot's ceiling, counted in `plain` with the air on: what the
-/// chosen cascades measure plus a quarter, under what the old ones (3
-/// cascades, the first to 16 m) measure. `sun-patch`: 960 against 2,076.
-/// `beam`: 681 against 1,008.
-pub const FLICKER_CEILINGS: [(&str, usize); 2] = [("sun-patch", 1_200), ("beam", 850)];
+/// Each checked shot's ceiling, counted on consecutive frames in `plain`
+/// with the air and the lens on: the worst of eight runs plus a quarter.
+/// `sun-patch`: 88 (the others 54 to 86), against 406 to 464 with `--lens
+/// none` and 822 before the seam was closed. `beam`: 98 (the others 46 to
+/// 56), against 162 to 313 and 708. `soft` counted at most 28 on both.
+///
+/// The runs differ because the trees through the window sway on Bevy's
+/// clock until the check stops it, for however long the shot took to load,
+/// and their shadows pop differently from the far cascade's coarse texels.
+pub const FLICKER_CEILINGS: [(&str, usize); 2] = [("sun-patch", 110), ("beam", 123)];
 
 /// A flicker pair that changes more pixels than this did not catch the
 /// sun's shadow moving: the whole frame stepped between its stills. It is
@@ -560,6 +778,8 @@ pub enum FlickerFault {
     Step(usize),
     /// The most a pair changed is over the ceiling.
     Over(usize),
+    /// A pair changed this many pixels where no sun can land.
+    Shade(usize),
 }
 
 /// A shot's flicker from its pairs' counts: the most any pair changed, or
@@ -580,11 +800,7 @@ pub fn judge_flicker(counts: &[usize], ceiling: usize) -> Result<usize, FlickerF
     }
 }
 
-/// Frames a flicker pair waits with every clock stopped before still A.
-pub const FLICKER_WAIT: u32 = 30;
-
-/// The stills a flicker check takes of a shot, the day moving a frame on and
-/// back between them: four pairs.
+/// The consecutive frames a flicker check takes of a shot: four pairs.
 pub const FLICKER_STILLS: usize = 5;
 
 /// The hours one frame of a sixtieth of a second moves a day of
@@ -599,6 +815,55 @@ pub fn frame_of_day(minutes_per_day: f32) -> f32 {
 /// `None` unless both are one size and a four-byte format.
 #[must_use]
 pub fn flicker(a: &Image, b: &Image) -> Option<(usize, Image)> {
+    difference(a, b, FLICKER_THRESHOLD)
+}
+
+/// The pixels of two stills whose colour differs at all: `None` unless both
+/// are one size and a four-byte format. What [`compare_dirs`] counts.
+#[must_use]
+pub fn changed(a: &Image, b: &Image) -> Option<usize> {
+    difference(a, b, 0).map(|(count, _)| count)
+}
+
+/// The pixels of a moving frame whose summed |ΔRGB| against the same state
+/// held is over [`GHOST_THRESHOLD`], and the difference times six as a grey
+/// image: `None` unless both are one size and a four-byte format.
+#[must_use]
+pub fn ghost(moving: &Image, held: &Image) -> Option<(usize, Image)> {
+    difference(moving, held, GHOST_THRESHOLD)
+}
+
+/// The changed pixels inside `boxes` of a difference image [`flicker`] made:
+/// those whose grey is over [`FLICKER_THRESHOLD`] times six. A pixel in two
+/// boxes counts once.
+#[must_use]
+pub fn shade_count(difference: &Image, boxes: &[[u32; 4]]) -> usize {
+    let Some(data) = difference.data.as_deref() else {
+        return 0;
+    };
+    let (width, height) = (difference.width(), difference.height());
+    let mut count = 0;
+    for y in 0..height {
+        for x in 0..width {
+            let inside = boxes
+                .iter()
+                .any(|b| x >= b[0] && x < b[2] && y >= b[1] && y < b[3]);
+            let at = (y as usize * width as usize + x as usize) * 4;
+            if inside
+                && data
+                    .get(at)
+                    .is_some_and(|&grey| u32::from(grey) > FLICKER_THRESHOLD * 6)
+            {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+/// The pixels of two stills whose summed |ΔRGB| is over `threshold`, and the
+/// difference times six as a grey image.
+fn difference(a: &Image, b: &Image, threshold: u32) -> Option<(usize, Image)> {
     let (first, second) = (a.data.as_deref()?, b.data.as_deref()?);
     if a.texture_descriptor.size != b.texture_descriptor.size
         || a.texture_descriptor.format != b.texture_descriptor.format
@@ -616,7 +881,7 @@ pub fn flicker(a: &Image, b: &Image) -> Option<(usize, Image)> {
         .zip(second.as_chunks::<4>().0)
     {
         let sum: u32 = (0..3).map(|k| u32::from(p[k].abs_diff(q[k]))).sum();
-        if sum > FLICKER_THRESHOLD {
+        if sum > threshold {
             changed += 1;
         }
         let grey = u8::try_from((sum * 6).min(255)).unwrap_or(u8::MAX);
@@ -699,13 +964,21 @@ pub struct Captures {
     settled: u32,
     /// A screenshot is on its way.
     taking: bool,
-    /// A flicker pair's stills, as they come back.
-    held: Vec<Image>,
-    /// The frame count of `settled` when a flicker still was last taken or
-    /// its hour last moved.
-    still_at: u32,
+    /// Whether the frame count has been rewound since the shot was ready.
+    rewound: bool,
+    /// A flicker check's or a ghost's frames, by number, as they come back.
+    numbered: Vec<Option<Image>>,
+    /// The count of `settled` a flicker check or a ghost started at.
+    measure_from: Option<u32>,
+    /// The count of `settled` a ghost's resolve was reset at, the frame
+    /// after its motion was stopped.
+    held_at: Option<u32>,
+    /// The joint a ghost's door swings on.
+    joint: Option<Entity>,
     /// Each shot's flicker check, by name.
     flickers: Vec<(String, Result<usize, FlickerFault>)>,
+    /// Each ghost shot's name, count and ceiling.
+    ghosts: Vec<(String, usize, usize)>,
     /// A timing's frames, milliseconds, and when the last frame ended.
     timed: Vec<f64>,
     last: Option<Instant>,
@@ -714,6 +987,15 @@ pub struct Captures {
 }
 
 impl Captures {
+    /// Forget a measurement in hand, to start it again.
+    fn forget(&mut self) {
+        self.rewound = false;
+        self.numbered.clear();
+        self.measure_from = None;
+        self.held_at = None;
+        self.joint = None;
+    }
+
     /// Take `shots`, each into its path.
     #[must_use]
     pub fn new(shots: Vec<(Shot, PathBuf)>) -> Self {
@@ -724,9 +1006,13 @@ impl Captures {
             frames: 0,
             settled: 0,
             taking: false,
-            held: Vec::new(),
-            still_at: 0,
+            rewound: false,
+            numbered: Vec::new(),
+            measure_from: None,
+            held_at: None,
+            joint: None,
             flickers: Vec::new(),
+            ghosts: Vec::new(),
             timed: Vec::new(),
             last: None,
             spans: BTreeMap::new(),
@@ -738,7 +1024,7 @@ impl Captures {
         self.next += 1;
         self.placed = false;
         self.taking = false;
-        self.held.clear();
+        self.forget();
 
         self.timed.clear();
         self.last = None;
@@ -865,7 +1151,7 @@ pub fn plugin(shots: Vec<(Shot, PathBuf)>) -> impl Fn(&mut App) {
             .init_resource::<DoorsHeld>()
             .init_resource::<Mode>()
             .add_systems(Update, hold_doors)
-            .add_systems(Last, capture);
+            .add_systems(Last, capture.after(bevy::diagnostic::update_frame_count));
         if let Some(render) = app.get_sub_app_mut(RenderApp) {
             render
                 .insert_resource(ready)
@@ -875,11 +1161,54 @@ pub fn plugin(shots: Vec<(Shot, PathBuf)>) -> impl Fn(&mut App) {
 }
 
 /// The clocks a capture stops and starts.
-#[derive(bevy::ecs::system::SystemParam)]
+#[derive(SystemParam)]
 struct Clocks<'w> {
     clock: Option<ResMut<'w, AshlarClock>>,
     time: ResMut<'w, Time<Virtual>>,
     diagnostics: Option<Res<'w, DiagnosticsStore>>,
+}
+
+/// What a capture rewinds and moves: the frame count, the temporal
+/// resolve's history and the joints a ghost swings.
+#[derive(SystemParam)]
+struct Rewind<'w, 's> {
+    frame_count: ResMut<'w, FrameCount>,
+    resolves: Query<'w, 's, &'static mut TemporalAntiAliasing, With<SliceCamera>>,
+    joints: Query<'w, 's, (Entity, &'static mut AshlarJoint, &'static GlobalTransform)>,
+}
+
+impl Rewind<'_, '_> {
+    /// Whether the camera has a temporal resolve.
+    fn temporal(&self) -> bool {
+        !self.resolves.is_empty()
+    }
+
+    /// Throw the resolve's history away.
+    fn reset(&mut self) {
+        for mut resolve in &mut self.resolves {
+            resolve.reset = true;
+        }
+    }
+
+    /// Rewind the frame count to 0 and throw the resolve's history away.
+    fn rewind(&mut self) {
+        self.frame_count.0 = 0;
+        self.reset();
+    }
+}
+
+/// Move `time` on to the next whole turn of its wrap period, where the
+/// shaders' `globals.time` reads 0 again. The trees sway by it, and a shot is ready after however many frames its loading took, so
+/// without this a window onto a tree shows the tree somewhere else on every
+/// run. Forward, never back: a clock that ran backwards would hand anything
+/// that keeps a timestamp a negative interval.
+pub fn to_next_wrap(time: &mut Time<Virtual>) {
+    let period = time.wrap_period();
+    let turns = time.elapsed().as_nanos() / period.as_nanos() + 1;
+    let Ok(turns) = u32::try_from(turns) else {
+        return;
+    };
+    time.advance_to(period * turns);
 }
 
 #[allow(
@@ -901,22 +1230,31 @@ fn capture(
     mut exit: MessageWriter<AppExit>,
     mode: Res<Mode>,
     mut clocks: Clocks,
+    mut rewind: Rewind,
 ) {
     if captures.taking {
         return;
     }
     let Some((shot, path)) = captures.shots.get(captures.next).cloned() else {
-        if let Mode::Flicker { .. } = *mode {
-            let failed: Vec<&(String, Result<usize, FlickerFault>)> = captures
-                .flickers
-                .iter()
-                .filter(|(_, judged)| judged.is_err())
-                .collect();
+        let failed: Vec<&(String, Result<usize, FlickerFault>)> = captures
+            .flickers
+            .iter()
+            .filter(|(_, judged)| judged.is_err())
+            .collect();
+        let smeared: Vec<&(String, usize, usize)> = captures
+            .ghosts
+            .iter()
+            .filter(|(_, count, ceiling)| count > ceiling)
+            .collect();
+        if !failed.is_empty() || !smeared.is_empty() {
             if !failed.is_empty() {
                 error!("flicker check failed: {failed:?}");
-                exit.write(AppExit::error());
-                return;
             }
+            if !smeared.is_empty() {
+                error!("ghost check failed (name, pixels, ceiling): {smeared:?}");
+            }
+            exit.write(AppExit::error());
+            return;
         }
         exit.write(AppExit::Success);
         return;
@@ -948,14 +1286,29 @@ fn capture(
             running: false,
             ..*day
         };
-        *weather = Weather::settled(shot.storm);
+        *weather = match shot.storm_level {
+            Some(level) => {
+                let mut part = Weather::settled(level >= 0.5);
+                part.level = level;
+                part
+            }
+            None => Weather::settled(shot.storm),
+        };
         doors.0 = shot.doors;
         captures.placed = true;
         captures.frames = 0;
         captures.settled = 0;
+        captures.forget();
         return;
     }
     captures.frames += 1;
+    // A storm part of the way in is held there; the weather would otherwise
+    // go on coming in.
+    if let Some(level) = shot.storm_level
+        && (weather.level - level).abs() > 1e-4
+    {
+        weather.level = level;
+    }
     let standing = players
         .iter()
         .all(|player| player.landing.is_none() && player.walker.grounded);
@@ -971,13 +1324,16 @@ fn capture(
         return;
     }
     if !(loading.ready && standing && compiled) {
-        if captures.settled > 0 && !captures.held.is_empty() {
-            // A flicker pair interrupted: start it again at the shot's hour.
+        if captures.measure_from.is_some() {
+            // A measurement interrupted: start it again at the shot's hour.
             day.hour = shot.hour;
             clocks.time.unpause();
+            if shot.doors.is_some() {
+                doors.0 = shot.doors;
+            }
         }
         captures.settled = 0;
-        captures.held.clear();
+        captures.forget();
         return;
     }
     // Ready: settle the particles once, and count the frames after it ran.
@@ -994,8 +1350,21 @@ fn capture(
         captures.settled = 1;
         return;
     }
+    if !captures.rewound {
+        // The first frame ready and settled: from here every frame-driven
+        // pattern runs the same sequence before every still.
+        rewind.rewind();
+        to_next_wrap(&mut clocks.time);
+        captures.rewound = true;
+        captures.settled = 0;
+    }
     captures.settled += 1;
-    if captures.settled < SETTLE {
+    let wait = if rewind.temporal() {
+        RESOLVE_FRAMES
+    } else {
+        SETTLE
+    };
+    if captures.settled < wait {
         return;
     }
     if let Some(parent) = path.parent()
@@ -1007,7 +1376,7 @@ fn capture(
         Mode::Still => {}
         Mode::Flicker { ceiling } => {
             let ceiling = ceiling.unwrap_or_else(|| flicker_ceiling(&shot.name));
-            flicker_pair(
+            flicker_moving(
                 &mut commands,
                 &mut captures,
                 &mut day,
@@ -1017,8 +1386,20 @@ fn capture(
             );
             return;
         }
-        Mode::Time { out, air } => {
-            time_shot(&mut captures, &mut clocks, (&shot, out, *air));
+        Mode::Ghost { ceiling } => {
+            let ceiling = ceiling.unwrap_or_else(|| ghost_ceiling(&shot.name));
+            ghost_shot(
+                &mut commands,
+                &mut captures,
+                (&mut clocks, &mut rewind, &mut doors),
+                &mut players,
+                target.as_deref(),
+                (&shot, &path, ceiling),
+            );
+            return;
+        }
+        Mode::Time { out, air, lens } => {
+            time_shot(&mut captures, &mut clocks, (&shot, out, *air, lens));
             return;
         }
     }
@@ -1055,24 +1436,56 @@ fn capture(
 }
 
 /// A screenshot of the frame being drawn, whose image comes back into
-/// [`Captures::held`].
-fn screenshot_held(commands: &mut Commands, target: Option<&RenderTo>) -> Entity {
+/// [`Captures::numbered`] at `number`.
+fn screenshot_numbered(
+    commands: &mut Commands,
+    target: Option<&RenderTo>,
+    number: usize,
+) -> Entity {
     let screenshot = target.map_or_else(Screenshot::primary_window, |target| {
         Screenshot::image(target.0.clone())
     });
     commands
         .spawn(screenshot)
         .observe(
-            |taken: On<ScreenshotCaptured>, mut captures: ResMut<Captures>| {
-                captures.held.push(taken.image.clone());
-                captures.taking = false;
+            move |taken: On<ScreenshotCaptured>, mut captures: ResMut<Captures>| {
+                if let Some(slot) = captures.numbered.get_mut(number) {
+                    *slot = Some(taken.image.clone());
+                }
             },
         )
         .id()
 }
 
-/// One frame of a settled shot's flicker pairs; see [`Mode::Flicker`].
-fn flicker_pair(
+/// The name a measured shot is reported under: `<name>` or `<name>@<look>`.
+fn reported(shot: &Shot) -> String {
+    shot.look
+        .as_ref()
+        .map_or_else(|| shot.name.clone(), |look| format!("{}@{look}", shot.name))
+}
+
+/// Save `image` to `out`, saying so if it cannot.
+fn save(image: Image, out: &Path) {
+    if let Ok(image) = image.try_into_dynamic()
+        && let Err(error) = image.to_rgb8().save(out)
+    {
+        error!("cannot save {}: {error}", out.display());
+    }
+}
+
+/// Append `line` to the file `list`.
+fn append(list: &Path, line: &str) {
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(list)
+    {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+/// One frame of a settled shot's flicker check; see [`Mode::Flicker`].
+fn flicker_moving(
     commands: &mut Commands,
     captures: &mut Captures,
     day: &mut DayCycle,
@@ -1080,60 +1493,66 @@ fn flicker_pair(
     target: Option<&RenderTo>,
     (shot, path, ceiling): (&Shot, &PathBuf, usize),
 ) {
-    if captures.settled == SETTLE {
-        // Stop every clock, then let the frame draw with them stopped.
+    let Some(from) = captures.measure_from else {
+        // Stop every clock but the day's, which this moves by hand.
         clocks.time.pause();
         if let Some(clock) = clocks.clock.as_mut() {
             clock.hold();
         }
-        captures.still_at = captures.settled;
+        captures.measure_from = Some(captures.settled);
+        captures.numbered = vec![None; FLICKER_STILLS];
+        day.hour = shot.hour;
         return;
+    };
+    let frame = captures.settled - from;
+    #[expect(clippy::cast_possible_truncation, reason = "five frames")]
+    let last = FLICKER_WARM + FLICKER_STILLS as u32;
+    if frame <= last {
+        #[expect(clippy::cast_precision_loss, reason = "a few dozen frames")]
+        let moved = frame as f32 * frame_of_day(day.minutes_per_day);
+        day.hour = shot.hour + moved;
     }
-    let k = captures.held.len();
-    if k < FLICKER_STILLS {
-        // Still `k` is taken at the shot's hour when `k` is even and a frame
-        // of the day later when it is odd.
-        let hour = if k % 2 == 1 {
-            shot.hour + frame_of_day(day.minutes_per_day)
-        } else {
-            shot.hour
+    if frame > FLICKER_WARM && frame <= last {
+        let number = (frame - FLICKER_WARM - 1) as usize;
+        let still = screenshot_numbered(commands, target, number);
+        let save = match number {
+            0 => Some(path.clone()),
+            1 => Some(path.with_extension("b.png")),
+            _ => None,
         };
-        if day.hour.to_bits() != hour.to_bits() {
-            day.hour = hour;
-            captures.still_at = captures.settled;
-            return;
-        }
-        let wait = if k == 0 { FLICKER_WAIT } else { SETTLE };
-        if captures.settled - captures.still_at >= wait {
-            captures.taking = true;
-            captures.still_at = captures.settled;
-            let still = screenshot_held(commands, target);
-            let save = match k {
-                0 => Some(path.clone()),
-                1 => Some(path.with_extension("b.png")),
-                _ => None,
-            };
-            if let Some(save) = save {
-                commands.entity(still).observe(save_to_disk(save));
-            }
+        if let Some(save) = save {
+            commands.entity(still).observe(save_to_disk(save));
         }
         return;
     }
-    let name = shot
-        .look
-        .as_ref()
-        .map_or_else(|| shot.name.clone(), |look| format!("{}@{look}", shot.name));
-    let pairs: Vec<(usize, Image)> = captures
-        .held
+    if frame <= last || captures.numbered.iter().any(Option::is_none) {
+        return;
+    }
+    let name = reported(shot);
+    let frames: Vec<Image> = captures.numbered.drain(..).flatten().collect();
+    let pairs: Vec<(usize, Image)> = frames
         .windows(2)
         .filter_map(|pair| flicker(&pair[0], &pair[1]))
         .collect();
     let counts: Vec<usize> = pairs.iter().map(|(count, _)| *count).collect();
-    let judged = judge_flicker(&counts, ceiling);
+    // Shade boxes are in pixels at 1280 × 800; another size has none.
+    let boxes = match frames.first() {
+        Some(frame) if frame.width() == 1280 && frame.height() == 800 => shade_boxes(&shot.name),
+        _ => &[],
+    };
+    let shade = pairs
+        .iter()
+        .map(|(_, difference)| shade_count(difference, boxes))
+        .max()
+        .unwrap_or(0);
+    let judged = match judge_flicker(&counts, ceiling) {
+        Ok(_) if shade > 0 => Err(FlickerFault::Shade(shade)),
+        judged => judged,
+    };
     if let Some((count, difference)) = pairs.into_iter().max_by_key(|(count, _)| *count) {
         let line = format!("flicker {name} {count}");
         println!("{line}");
-        info!("{line}, of the pairs {counts:?}, ceiling {ceiling}");
+        info!("{line}, of the pairs {counts:?}, shade {shade}, ceiling {ceiling}");
         match judged {
             Err(FlickerFault::Step(_)) => error!(
                 "a flicker pair of {name} changed {count} pixels, over {FLICKER_STEP}: the \
@@ -1142,24 +1561,18 @@ fn flicker_pair(
             Err(FlickerFault::Over(_)) => {
                 error!("flicker {name} {count} is over its ceiling of {ceiling}");
             }
+            Err(FlickerFault::Shade(_)) => {
+                error!("flicker {name}: {shade} pixels changed where no sun can land");
+            }
             _ => {}
         }
-        let out = path.with_extension("flicker.png");
-        if let Ok(image) = difference.try_into_dynamic()
-            && let Err(error) = image.to_rgb8().save(&out)
-        {
-            error!("cannot save {}: {error}", out.display());
-        }
-        let list = path.with_file_name("flicker.txt");
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&list)
-        {
-            let _ = writeln!(file, "{line} {counts:?}");
-        }
+        save(difference, &path.with_extension("flicker.png"));
+        append(
+            &path.with_file_name("flicker.txt"),
+            &format!("{line} {counts:?} shade {shade}"),
+        );
     } else {
-        error!("the flicker stills of {name} differ in size or format");
+        error!("the flicker frames of {name} differ in size or format");
     }
     captures.flickers.push((name, judged));
     day.hour = shot.hour;
@@ -1167,11 +1580,194 @@ fn flicker_pair(
     captures.advance();
 }
 
+/// Whether a ghost shot's motion has gone far enough for its moving frame:
+/// the door half open, a quarter of a second of turn, or half a second of the
+/// clock. `frame` is frames since the motion started.
+fn ghost_moved(motion: GhostMotion, frame: u32, joint: Option<&AshlarJoint>) -> bool {
+    match motion {
+        GhostMotion::Door => joint.is_some_and(|joint| {
+            joint.limits().is_some_and(|[low, high]| {
+                let open = if low.abs() > high.abs() { low } else { high };
+                open.abs() > 0.0 && joint.position.abs() >= 0.5 * open.abs()
+            })
+        }),
+        GhostMotion::Turn => frame >= 15,
+        GhostMotion::Clock => frame >= 30,
+    }
+}
+
+/// The frames a ghost's motion may take to get there before the shot fails.
+const GHOST_GIVE_UP: u32 = 600;
+
+/// One frame of a settled ghost shot; see [`Mode::Ghost`].
+#[allow(clippy::too_many_lines, reason = "one ghost shot's whole course")]
+fn ghost_shot(
+    commands: &mut Commands,
+    captures: &mut Captures,
+    (clocks, rewind, doors): (&mut Clocks, &mut Rewind, &mut DoorsHeld),
+    players: &mut Query<&mut Player>,
+    target: Option<&RenderTo>,
+    (shot, path, ceiling): (&Shot, &PathBuf, usize),
+) {
+    let motion = ghost_motion(&shot.name);
+    let Some(from) = captures.measure_from else {
+        captures.measure_from = Some(captures.settled);
+        captures.numbered = vec![None; 2];
+        match motion {
+            GhostMotion::Door => {
+                // The joint nearest the cottage's front door swings open on
+                // its own drive.
+                let door = Vec3::new(COTTAGE_DOOR[0], 0.0, COTTAGE_DOOR[1]);
+                doors.0 = None;
+                let nearest = rewind
+                    .joints
+                    .iter()
+                    .filter(|(_, joint, _)| joint.limits().is_some())
+                    .min_by(|(_, _, a), (_, _, b)| {
+                        let flat = |p: Vec3| Vec3::new(p.x, 0.0, p.z).distance(door);
+                        flat(a.translation()).total_cmp(&flat(b.translation()))
+                    })
+                    .map(|(entity, ..)| entity);
+                captures.joint = nearest;
+                if let Some(Ok((_, mut joint, _))) = nearest.map(|e| rewind.joints.get_mut(e)) {
+                    joint.open();
+                }
+            }
+            GhostMotion::Clock => {
+                if let Some(clock) = clocks.clock.as_mut() {
+                    clock.run();
+                }
+            }
+            GhostMotion::Turn => {}
+        }
+        return;
+    };
+    let name = reported(shot);
+    let Some(held_at) = captures.held_at else {
+        let frame = captures.settled - from;
+        let joint = captures
+            .joint
+            .and_then(|entity| rewind.joints.get(entity).ok())
+            .map(|(_, joint, _)| joint.clone());
+        if frame > GHOST_GIVE_UP {
+            error!("ghost {name}: its motion did not get there in {GHOST_GIVE_UP} frames");
+            captures.ghosts.push((name, usize::MAX, ceiling));
+            clocks.time.unpause();
+            captures.advance();
+            return;
+        }
+        if !ghost_moved(motion, frame, joint.as_ref()) {
+            if motion == GhostMotion::Turn {
+                for mut player in players.iter_mut() {
+                    player.walker.yaw += GHOST_TURN / 60.0;
+                }
+            }
+            return;
+        }
+        // The moving frame, then everything held where it is.
+        let moving = screenshot_numbered(commands, target, 0);
+        commands.entity(moving).observe(save_to_disk(path.clone()));
+        clocks.time.pause();
+        if let Some(clock) = clocks.clock.as_mut() {
+            clock.hold();
+        }
+        if let Some(Ok((_, mut joint, _))) = captures.joint.map(|e| rewind.joints.get_mut(e)) {
+            let at = joint.position;
+            joint.target = at;
+        }
+        // The history is thrown away on the next frame: a reset written now
+        // would reach this frame's own render, and the moving frame would be
+        // drawn with none.
+        captures.held_at = Some(captures.settled + 1);
+        return;
+    };
+    if captures.settled == held_at {
+        rewind.reset();
+        return;
+    }
+    if captures.settled - held_at == RESOLVE_FRAMES {
+        let held = screenshot_numbered(commands, target, 1);
+        commands
+            .entity(held)
+            .observe(save_to_disk(path.with_extension("held.png")));
+        return;
+    }
+    if captures.settled - held_at < RESOLVE_FRAMES || captures.numbered.iter().any(Option::is_none)
+    {
+        return;
+    }
+    let frames: Vec<Image> = captures.numbered.drain(..).flatten().collect();
+    let count = if let Some((count, difference)) = ghost(&frames[0], &frames[1]) {
+        save(difference, &path.with_extension("ghost.png"));
+        count
+    } else {
+        error!("the ghost frames of {name} differ in size or format");
+        usize::MAX
+    };
+    let line = format!("ghost {name} {count}");
+    println!("{line}");
+    info!("{line}, ceiling {ceiling}");
+    if count > ceiling {
+        error!("ghost {name} {count} is over its ceiling of {ceiling}");
+    }
+    append(&path.with_file_name("ghost.txt"), &line);
+    captures.ghosts.push((name, count, ceiling));
+    clocks.time.unpause();
+    captures.advance();
+}
+
+/// Every PNG in `a` or `b` against the one of the same name in the other,
+/// exactly: each name with the pixels whose colour differs at all, `None`
+/// where one of the two has no such file or the two differ in size. Sorted
+/// by name. A run that wrote fewer stills differs by the ones it left out.
+///
+/// # Errors
+///
+/// A directory or a file cannot be read.
+pub fn compare_dirs(a: &Path, b: &Path) -> Result<Vec<(String, Option<usize>)>, String> {
+    use bevy::image::{CompressedImageFormats, ImageSampler, ImageType};
+    let load = |path: &Path| -> Result<Image, String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Image::from_buffer(
+            &bytes,
+            ImageType::Extension("png"),
+            CompressedImageFormats::NONE,
+            true,
+            ImageSampler::default(),
+            RenderAssetUsages::default(),
+        )
+        .map_err(|e| format!("{}: {e}", path.display()))
+    };
+    let pngs = |dir: &Path| -> Result<std::collections::BTreeSet<String>, String> {
+        Ok(std::fs::read_dir(dir)
+            .map_err(|e| format!("{}: {e}", dir.display()))?
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| {
+                Path::new(name)
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("png"))
+            })
+            .collect())
+    };
+    let (in_a, in_b) = (pngs(a)?, pngs(b)?);
+    let mut out = Vec::with_capacity(in_a.len().max(in_b.len()));
+    for name in in_a.union(&in_b) {
+        if !(in_a.contains(name) && in_b.contains(name)) {
+            out.push((name.clone(), None));
+            continue;
+        }
+        let (first, second) = (load(&a.join(name))?, load(&b.join(name))?);
+        out.push((name.clone(), changed(&first, &second)));
+    }
+    Ok(out)
+}
+
 /// One frame of a settled shot's timing; see [`Mode::Time`].
 fn time_shot(
     captures: &mut Captures,
     clocks: &mut Clocks,
-    (shot, out, air): (&Shot, &PathBuf, bool),
+    (shot, out, air, lens): (&Shot, &PathBuf, bool, &str),
 ) {
     let now = Instant::now();
     if captures.last.is_none() {
@@ -1216,8 +1812,8 @@ fn time_shot(
         })
         .collect();
     let line = format!(
-        "{{\"shot\":\"{}\",\"look\":\"{}\",\"air\":{air},\"frames\":{},\"median_ms\":{median:.3},\
-         \"p95_ms\":{p95:.3},\"gpu_ms\":{{{}}}}}",
+        "{{\"shot\":\"{}\",\"look\":\"{}\",\"air\":{air},\"lens\":\"{lens}\",\"frames\":{},\
+         \"median_ms\":{median:.3},\"p95_ms\":{p95:.3},\"gpu_ms\":{{{}}}}}",
         shot.name,
         shot.look.as_deref().unwrap_or(""),
         captures.timed.len(),

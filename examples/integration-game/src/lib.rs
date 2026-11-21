@@ -39,14 +39,14 @@
 //! spawned once before the loading screen goes and the player can move.
 use std::path::{Path, PathBuf};
 
+use ashlar_bevy::film::AshlarDepthOfField;
 use ashlar_bevy::prelude::{
-    AshlarAtmosphere, AshlarFailed, AshlarSkyMaterial, AshlarWorld, AtmosphereCamera,
+    AshlarAtmosphere, AshlarFailed, AshlarFilm, AshlarSkyMaterial, AshlarWorld, AtmosphereCamera,
     AtmosphereKeyLight, MapCopy, MaterialLibraryAsset, WorldAssetRetention, WorldFarRing,
     WorldManifestAsset, WorldStreamOrigin, atmosphere_distance_fog, sky_dome_bundle,
     sky_environment_light_from,
 };
 use bevy::{
-    anti_alias::fxaa::Fxaa,
     camera::{Hdr, RenderTarget},
     image::CompressedImageFormatSupport,
     light::CascadeShadowConfigBuilder,
@@ -108,6 +108,135 @@ pub struct Options {
     pub cascades: Option<Cascades>,
     /// The headless image's width and height; 1280 × 800 when `None`.
     pub size: Option<[u32; 2]>,
+    /// Which parts of the lens the run draws; [`LensParts::ALL`] by default.
+    pub lens: LensParts,
+    /// Take the [`capture::ghost_tour`] into this directory: each shot in
+    /// motion against the same state held and settled, and fail past its
+    /// ceiling. See [`capture::Mode::Ghost`].
+    pub ghost: Option<PathBuf>,
+    /// Compare every PNG of one directory with the one of the same name in
+    /// the other and exit, nonzero if any pixel changed.
+    pub compare: Option<[PathBuf; 2]>,
+}
+
+/// Which parts of the lens a run draws: `--lens all` (the default), `--lens
+/// none` (the frame of the air pass), or a list of `temporal`, `shadows`,
+/// `focus`, `metering`, `film`.
+///
+/// Soft shadows go with the temporal resolve: without it their rotated taps
+/// are noise. The haze's moving dither goes with it in the library.
+#[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools, reason = "one switch a part")]
+pub struct LensParts {
+    /// The temporal resolve.
+    pub temporal: bool,
+    /// The soft sun and lamp shadows.
+    pub shadows: bool,
+    /// Depth of field.
+    pub focus: bool,
+    /// The metering.
+    pub metering: bool,
+    /// The fringe and the bloom's stretch.
+    pub film: bool,
+}
+
+impl Default for LensParts {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
+impl LensParts {
+    /// Every part.
+    pub const ALL: Self = Self {
+        temporal: true,
+        shadows: true,
+        focus: true,
+        metering: true,
+        film: true,
+    };
+
+    /// None: the frame as the air pass left it.
+    pub const NONE: Self = Self {
+        temporal: false,
+        shadows: false,
+        focus: false,
+        metering: false,
+        film: false,
+    };
+
+    /// `all`, `none`, or a comma-separated list of the parts; `None` for a
+    /// name it does not know.
+    #[must_use]
+    pub fn parse(list: &str) -> Option<Self> {
+        match list.trim() {
+            "all" => return Some(Self::ALL),
+            "none" | "" => return Some(Self::NONE),
+            _ => {}
+        }
+        let mut parts = Self::NONE;
+        for name in list.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+            match name {
+                "temporal" => parts.temporal = true,
+                "shadows" => parts.shadows = true,
+                "focus" => parts.focus = true,
+                "metering" => parts.metering = true,
+                "film" => parts.film = true,
+                _ => return None,
+            }
+        }
+        Some(parts)
+    }
+
+    /// The name [`LensParts::parse`] reads back: `all`, `none` or the list.
+    #[must_use]
+    pub fn name(&self) -> String {
+        if *self == Self::ALL {
+            return "all".into();
+        }
+        let names: Vec<&str> = [
+            (self.temporal, "temporal"),
+            (self.shadows, "shadows"),
+            (self.focus, "focus"),
+            (self.metering, "metering"),
+            (self.film, "film"),
+        ]
+        .into_iter()
+        .filter_map(|(on, name)| on.then_some(name))
+        .collect();
+        if names.is_empty() {
+            "none".into()
+        } else {
+            names.join(",")
+        }
+    }
+
+    /// `look` with the parts this run leaves out taken away. Soft shadows go
+    /// with `temporal`; the film part is the fringe and the bloom's stretch,
+    /// and the grain and vignette stay.
+    #[must_use]
+    pub fn mask(&self, look: &look::LensLook, film: AshlarFilm) -> (look::LensLook, AshlarFilm) {
+        let mut look = *look;
+        let mut film = film;
+        if !self.temporal {
+            look.lens.temporal = false;
+        }
+        if !self.temporal || !self.shadows {
+            look.sun_softness = 0.0;
+            look.lamp_radius = None;
+        }
+        if !self.focus {
+            look.lens.depth_of_field = AshlarDepthOfField::OFF;
+        }
+        if !self.metering {
+            look.lens.metering = None;
+        }
+        if !self.film {
+            film.fringe = 0.0;
+            look.bloom_stretch = 1.0;
+        }
+        (look, film)
+    }
 }
 
 impl Default for Options {
@@ -128,6 +257,9 @@ impl Default for Options {
             air: true,
             cascades: None,
             size: None,
+            lens: LensParts::ALL,
+            ghost: None,
+            compare: None,
         }
     }
 }
@@ -142,6 +274,7 @@ impl Options {
             || self.play_tour.is_some()
             || self.flicker.is_some()
             || self.time.is_some()
+            || self.ghost.is_some()
     }
 
     /// The look the run starts in: [`Options::look`], or `plain` for a
@@ -164,10 +297,13 @@ impl Options {
             capture::Mode::Flicker {
                 ceiling: self.flicker_ceiling,
             }
+        } else if self.ghost.is_some() {
+            capture::Mode::Ghost { ceiling: None }
         } else if let Some(directory) = &self.time {
             capture::Mode::Time {
                 out: directory.join("time.jsonl"),
                 air: self.air,
+                lens: self.lens.name(),
             }
         } else {
             capture::Mode::Still
@@ -217,6 +353,16 @@ impl Options {
 
     /// Each still with its file, before looks.
     fn stills(&self) -> Vec<(capture::Shot, PathBuf)> {
+        if let Some(directory) = &self.ghost {
+            return capture::ghost_tour()
+                .into_iter()
+                .filter(|shot| self.shots.is_empty() || self.shots.contains(&shot.name))
+                .map(|shot| {
+                    let path = directory.join(format!("{}.png", shot.name));
+                    (shot, path)
+                })
+                .collect();
+        }
         let measured = self.flicker.as_ref().or(self.time.as_ref());
         if let (Some(directory), None, true, Some(shot)) =
             (measured, &self.tour, self.shots.is_empty(), &self.shot)
@@ -471,7 +617,9 @@ pub fn spawn_view(
 /// The frame is the same natively and in a browser: `Hdr`, SSAO with its
 /// depth and normal prepasses, the sky's environment light, a sun with
 /// `cascades` (see [`Cascades`]), and [`air::haze_for`]'s haze. It fits
-/// `ashlar_bevy::browser::BROWSER_LIMITS`.
+/// `ashlar_bevy::browser::BROWSER_LIMITS`. The antialiasing is the look's:
+/// the lens's temporal resolve, or FXAA on the handheld tier, put on by
+/// [`look`] before the first frame draws.
 ///
 /// There is one directional light, the sun or the moon. The slice used to
 /// add the atmosphere's sky fill, a second directional light with no shadow
@@ -522,7 +670,6 @@ pub fn spawn_view_in(
         look.grade.clone(),
         look.film,
         Msaa::Off,
-        Fxaa::default(),
         Hdr,
         ScreenSpaceAmbientOcclusion::default(),
         sky_environment_light_from(images, atmosphere, None, None),

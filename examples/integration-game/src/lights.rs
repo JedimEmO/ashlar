@@ -19,14 +19,24 @@
 //! or from the street; inside one, so are the lamps of its other storeys but
 //! the stair's. The pendants of the camera's room and then of the rooms it
 //! sees, nearest first, cast shadows, as many as [`RoomLights::shadows`]
-//! allows, and from outside the nearest seen rooms' pendants do. And while the camera is in a room, every light of its house
-//! that casts no shadow stops short of that room.
+//! allows, and from outside the nearest seen rooms' pendants do. And every
+//! light that casts no shadow stops short of every room the camera sees but
+//! its own, the camera's room among them, so two rooms seen at once do not
+//! light each other through the wall between them.
 //!
-//! A range cut to every partition is no way out: a bulb hangs 2.15 m over
-//! its floor and 1.2 to 1.8 m from the next room, so its own floor would lie
-//! past its range. Two rooms seen at once, both lit and neither shadowed,
-//! still light each other a little once the shadows are spent; that is the
-//! leak left.
+//! What the camera sees changes as it turns, so the cut is eased and held.
+//! A cut light's reach eases toward its cut with a time constant of
+//! [`CUT_SECONDS`], and a room the camera stops seeing still cuts for
+//! [`CUT_HOLD`]; a still being placed takes both at once. The lights of the
+//! camera's own room are never cut: turning on the spot changes none of
+//! them. The price is a leak: a candle by a partition lights a little of the
+//! room seen through the door beside it.
+//!
+//! That rule has a price. A bulb hangs 1.2 to 1.8 m from the next room, so a
+//! lamp cut short of a seen neighbour can leave its own room's far corner a
+//! little darker than its pool would make it; a lamp that would reach less
+//! than 0.5 m is turned off. A shadowed spot is soft under a temporal lens
+//! when the look gives its lamps a radius ([`SoftLamps`]).
 //!
 //! A sunlit facade takes 3,200 to 14,000 lux and a room under its lamp a few
 //! hundred, so one exposure for both leaves a room near black. While the
@@ -45,6 +55,7 @@ use ashlar_bevy::{
         CookedInstance, Room,
         furnish::{LAMP_DROP, lamp_point},
     },
+    environment::AshlarSoftShadow,
     portals::visible_rooms_with_shut,
     prelude::{
         AshlarBuilding, AshlarClock, AshlarShutPortals, AshlarSpaces, AshlarSpawnBeyond,
@@ -295,10 +306,17 @@ fn cap_group(kind: FixtureKind) -> usize {
     }
 }
 
+/// The radius a shadowed spot's penumbra has, metres, or `None` for a hard
+/// shadow. The look writes it: only under a temporal lens, whose resolve
+/// averages the soft shadow's taps.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq)]
+pub struct SoftLamps(pub Option<f32>);
+
 /// Bevy's default exposure, which the slice draws outdoors with.
 pub const OUTDOOR_EV: f32 = Exposure::EV100_BLENDER;
-/// The exposure's time constant, seconds.
-pub const ADAPT_SECONDS: f32 = 0.5;
+/// The exposure's time constants, seconds: stepping out into the light, and
+/// stepping into a room. An eye closes fast and opens slowly.
+pub const ADAPT_SECONDS: [f32; 2] = [0.35, 0.9];
 /// How far inside a room the camera must be to count as in it, and how far
 /// out to count as out again, so standing in a doorway does not flicker.
 pub const HYSTERESIS: f32 = 0.1;
@@ -371,6 +389,7 @@ pub fn plugin(app: &mut App) {
         .init_resource::<Lamps>()
         .init_resource::<Indoors>()
         .init_resource::<RoomSight>()
+        .init_resource::<SoftLamps>()
         .add_systems(
             PostUpdate,
             (hang_lights, (rank_lights, adapt_exposure))
@@ -646,6 +665,58 @@ impl Sight {
     }
 }
 
+/// How long a room the camera stops seeing still cuts the lights near it
+/// short, seconds, so a door at the edge of the view does not turn a lamp's
+/// reach up and down as the camera sways.
+pub const CUT_HOLD: f32 = 1.0;
+/// The time constant a cut light's reach eases by toward its cut, seconds.
+pub const CUT_SECONDS: f32 = 0.25;
+/// The reach under which a cut light is turned off, metres.
+pub const CUT_OFF: f32 = 0.5;
+
+/// The rooms [`rank_lights`] cuts lights short of, and each cut light's
+/// reach last frame.
+#[derive(Default)]
+pub struct Cuts {
+    /// Each root's rooms, with the time each was last seen.
+    held: HashMap<Entity, HashMap<String, f32>>,
+    /// Each cut light's eased reach, metres.
+    reach: HashMap<Entity, f32>,
+}
+
+impl Cuts {
+    /// Note the rooms seen `now` and forget the ones not seen for
+    /// [`CUT_HOLD`], or every one not seen now while a still is `placed`.
+    fn hold(
+        &mut self,
+        seen: &HashMap<Entity, HashSet<String>>,
+        near: &HashSet<Entity>,
+        now: f32,
+        placed: bool,
+    ) {
+        self.held.retain(|root, _| near.contains(root));
+        for (root, ids) in seen {
+            let rooms = self.held.entry(*root).or_default();
+            for id in ids {
+                rooms.insert(id.clone(), now);
+            }
+        }
+        for rooms in self.held.values_mut() {
+            rooms.retain(|_, last| {
+                let age = now - *last;
+                (0.0..=CUT_HOLD).contains(&age) && !(placed && age > 0.0)
+            });
+        }
+    }
+
+    /// Each root's rooms that cut.
+    fn rooms(&self) -> impl Iterator<Item = (Entity, HashSet<&String>)> + '_ {
+        self.held
+            .iter()
+            .map(|(root, rooms)| (*root, rooms.keys().collect()))
+    }
+}
+
 /// What [`rank_lights`] knows of one light.
 struct Ranked {
     /// Metres from the camera to its room's box.
@@ -691,7 +762,8 @@ fn differs(a: f32, b: f32) -> bool {
 /// Turn on the nearest lights within reach, as many of each kind as the
 /// budget allows, set their power and colour for the hour, the weather and
 /// the look, give shadows to the pendants of the camera's room and the rooms
-/// it sees, and cut the rest short of the camera's room.
+/// it sees, and cut the rest but the camera's room's short of every other
+/// room the camera sees or saw within [`CUT_HOLD`], eased.
 #[allow(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -702,7 +774,7 @@ fn differs(a: f32, b: f32) -> bool {
 )]
 pub fn rank_lights(
     mut commands: Commands,
-    budget: Res<RoomLights>,
+    (budget, soft_lamps): (Res<RoomLights>, Option<Res<SoftLamps>>),
     lamps: Res<Lamps>,
     (time, clock): (Res<Time>, Option<Res<AshlarClock>>),
     mut sight: ResMut<RoomSight>,
@@ -721,8 +793,10 @@ pub fn rank_lights(
         Option<&mut SpotLight>,
         &mut Visibility,
         Has<VolumetricLight>,
+        Option<&AshlarSoftShadow>,
     )>,
-    mut sights: Local<HashMap<Entity, Sight>>,
+    players: Query<&Player>,
+    (mut sights, mut cuts): (Local<HashMap<Entity, Sight>>, Local<Cuts>),
 ) {
     let Some((camera, projection)) = cameras.iter().next() else {
         sight.set_if_neq(RoomSight::default());
@@ -871,42 +945,94 @@ pub fn rank_lights(
             shadowed[index] = true;
         }
     }
+    // Every light that casts no shadow, whatever its kind, stops short of
+    // every room the camera sees but its own, the camera's room among them,
+    // so it cannot light one through a wall: the lights the shadow units did
+    // not reach. The camera's own room's lights are left whole, so turning
+    // in a room changes none of its lights.
+    let now = time.elapsed_secs();
+    let placing = players.iter().any(|player| !player.controlled);
+    cuts.hold(&sight.seen, &near, now, placing);
+    let mut seen: Vec<(Entity, &Room)> = Vec::new();
     if let Some(here) = within {
-        // Every light of the camera's house that casts no shadow, whatever
-        // its kind, stops short of the camera's room, so it cannot light it
-        // through a wall: the lights of the rooms seen through its doors that
-        // the shadow units did not reach.
-        if let Ok((placed, ..)) = roots.get(ranked[here].root) {
-            let room = &which[here].room;
-            let mut dark = Vec::new();
-            for index in 0..ranked.len() {
-                if !on[index]
-                    || shadowed[index]
-                    || ranked[index].root != ranked[here].root
-                    || mine(index)
-                {
-                    continue;
-                }
-                let gap = to_box(room, local(placed, room, ranked[index].at));
-                if range[index] >= gap {
-                    range[index] = gap - 0.05;
-                    if range[index] < 0.5 {
-                        dark.push(index);
-                    }
-                }
+        seen.push((ranked[here].root, &which[here].room));
+    }
+    for (root, ids) in cuts.rooms() {
+        let Ok((_, Some(spaces), _)) = roots.get(root) else {
+            continue;
+        };
+        seen.extend(
+            spaces
+                .rooms
+                .iter()
+                .filter(|room| ids.contains(&room.id))
+                .map(|room| (root, room)),
+        );
+    }
+    let entities: Vec<Entity> = lights.iter().map(|(entity, ..)| entity).collect();
+    let mut eased = HashMap::new();
+    for index in 0..ranked.len() {
+        if !on[index] || shadowed[index] || mine(index) {
+            continue;
+        }
+        let whole = range[index];
+        for &(root, room) in &seen {
+            if root == ranked[index].root && room.id == which[index].room.id {
+                continue;
             }
-            for index in dark {
-                on[index] = false;
+            let Ok((placed, ..)) = roots.get(root) else {
+                continue;
+            };
+            let gap = to_box(room, local(placed, room, ranked[index].at));
+            if range[index] >= gap {
+                range[index] = gap - 0.05;
             }
         }
+        // Eased toward the cut, either way, so a room coming into view
+        // through a door fades a lamp's reach in a quarter of a second
+        // rather than snapping it; at once for a light just turned on and
+        // while a still is placed.
+        let target = range[index];
+        let reach = match cuts.reach.get(&entities[index]) {
+            Some(&last) if !placing => {
+                let follow = 1.0 - (-time.delta_secs() / CUT_SECONDS).exp();
+                last + (target - last) * follow
+            }
+            _ => target,
+        };
+        eased.insert(entities[index], reach);
+        range[index] = reach.min(whole);
+        if reach < whole && range[index] < CUT_OFF {
+            on[index] = false;
+        }
     }
+    cuts.reach = eased;
 
     // The fires flicker on ashlar's clock, so a held still holds them.
     #[expect(clippy::cast_possible_truncation, reason = "seconds of play")]
     let t = clock.map_or_else(|| time.elapsed_secs(), |clock| clock.seconds() as f32);
-    for (index, (entity, light, point, spot, mut visibility, volumetric)) in
+    let lamp_radius = soft_lamps.and_then(|soft| soft.0);
+    for (index, (entity, light, point, spot, mut visibility, volumetric, soft)) in
         lights.iter_mut().enumerate()
     {
+        // A shadowed spot is soft while the look gives its lamps a radius.
+        let soft_wanted = lamp_radius.filter(|_| shadowed[index] && spot.is_some());
+        match (soft_wanted, soft) {
+            (Some(radius), Some(soft)) if differs(soft.size, radius) => {
+                commands
+                    .entity(entity)
+                    .insert(AshlarSoftShadow::lamp(radius));
+            }
+            (Some(radius), None) => {
+                commands
+                    .entity(entity)
+                    .insert(AshlarSoftShadow::lamp(radius));
+            }
+            (None, Some(_)) => {
+                commands.entity(entity).remove::<AshlarSoftShadow>();
+            }
+            _ => {}
+        }
         // Haze scatters a light only while it casts a shadow, which keeps an
         // unshadowed lamp from glowing through a wall; Bevy needs both. And
         // only by night: by day the sun's beams are the haze's, and a lamp's
@@ -1041,10 +1167,16 @@ pub fn adapt_exposure(
         return;
     };
     let placed = players.iter().any(|player| !player.controlled);
+    let [out_seconds, in_seconds] = ADAPT_SECONDS;
+    let seconds = if target > exposure.ev100 {
+        out_seconds
+    } else {
+        in_seconds
+    };
     let follow = if placed {
         1.0
     } else {
-        1.0 - (-time.delta_secs() / ADAPT_SECONDS).exp()
+        1.0 - (-time.delta_secs() / seconds).exp()
     };
     let ev = exposure.ev100 + (target - exposure.ev100) * follow;
     if (ev - exposure.ev100).abs() > 1e-5 {

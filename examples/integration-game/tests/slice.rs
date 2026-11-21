@@ -59,12 +59,87 @@ fn view() -> (App, Entity) {
     (app, camera)
 }
 
+/// [`view`] with the film plugin and its lens, the sky and the looks
+/// running at noon, `quality` on the app, after one frame.
+fn lensed(quality: Option<ashlar_bevy::prelude::SurfaceQuality>) -> (App, Entity) {
+    use bevy::render::sync_world::{SyncToRenderWorld, SyncWorldPlugin};
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, AssetPlugin::default(), SyncWorldPlugin))
+        .init_asset::<Image>()
+        .init_asset::<Mesh>()
+        .init_asset::<AshlarSkyMaterial>()
+        .register_required_components::<Camera, Msaa>()
+        .register_required_components::<Camera, SyncToRenderWorld>()
+        .add_plugins(ashlar_bevy::prelude::AshlarFilmPlugin);
+    if let Some(quality) = quality {
+        app.insert_resource(quality);
+    }
+    app.insert_resource(TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_secs_f64(1.0 / 60.0),
+    ))
+    .init_resource::<ButtonInput<KeyCode>>()
+    .add_plugins((sky::plugin, look::plugin))
+    .insert_resource(DayCycle {
+        hour: 12.0,
+        running: false,
+        ..DayCycle::default()
+    });
+    app.finish();
+    app.cleanup();
+    let camera = app
+        .world_mut()
+        .run_system_once(
+            move |mut commands: Commands,
+                  mut images: ResMut<Assets<Image>>,
+                  mut meshes: ResMut<Assets<Mesh>>,
+                  mut sky: ResMut<Assets<AshlarSkyMaterial>>| {
+                spawn_view(
+                    &mut commands,
+                    &mut images,
+                    &mut meshes,
+                    &mut sky,
+                    &AshlarAtmosphere::day(),
+                )
+            },
+        )
+        .expect("spawn the view");
+    for _ in 0..2 {
+        app.update();
+    }
+    (app, camera)
+}
+
 /// One frame natively and in a browser: the camera asks for `Hdr`, SSAO and
 /// its two prepasses, the sky's environment light, the day's bloom and the
 /// look's haze, and the sun has the measured cascades: three to 150 m, the
-/// first to 6 m.
+/// first to 6 m. The look puts the lens on before the first frame draws: the
+/// temporal resolve with motion vectors and the temporal shadow filter, the
+/// depth of field of `soft`, and no FXAA.
 #[test]
 fn the_view_asks_for_the_desktop_frame() {
+    use bevy::{
+        anti_alias::{fxaa::Fxaa, taa::TemporalAntiAliasing},
+        core_pipeline::prepass::MotionVectorPrepass,
+        light::ShadowFilteringMethod,
+        post_process::dof::DepthOfField,
+    };
+    let (lensed, lensed_camera) = lensed(None);
+    let entity = lensed.world().entity(lensed_camera);
+    let lens = entity
+        .get::<ashlar_bevy::film::AshlarLens>()
+        .expect("the look's lens");
+    assert!(lens.temporal);
+    assert_eq!(lens.depth_of_field, Look::soft().lens.lens.depth_of_field);
+    assert!(entity.contains::<TemporalAntiAliasing>());
+    assert!(entity.contains::<MotionVectorPrepass>());
+    assert_eq!(
+        entity.get::<ShadowFilteringMethod>(),
+        Some(&ShadowFilteringMethod::Temporal)
+    );
+    assert!(entity.contains::<DepthOfField>(), "soft's depth of field");
+    assert!(!entity.contains::<Fxaa>(), "the resolve smooths the edges");
+    assert_eq!(entity.get::<Msaa>(), Some(&Msaa::Off));
+
     let (mut app, camera) = view();
     let entity = app.world().entity(camera);
     assert!(entity.contains::<SliceCamera>());
@@ -122,6 +197,83 @@ fn directional_lights(app: &mut App) -> usize {
         .query::<&DirectionalLight>()
         .iter(app.world())
         .count()
+}
+
+/// The handheld tier keeps FXAA and draws no temporal resolve, depth of
+/// field, metering or soft shadow.
+#[test]
+fn the_handheld_view_keeps_fxaa_and_no_temporal_filter() {
+    use bevy::{
+        anti_alias::{fxaa::Fxaa, taa::TemporalAntiAliasing},
+        post_process::{auto_exposure::AutoExposure, dof::DepthOfField},
+    };
+    let (mut app, camera) = lensed(Some(ashlar_bevy::prelude::SurfaceQuality::HANDHELD));
+    let entity = app.world().entity(camera);
+    assert!(entity.contains::<Fxaa>());
+    assert!(!entity.contains::<TemporalAntiAliasing>());
+    assert!(!entity.contains::<DepthOfField>());
+    assert!(!entity.contains::<AutoExposure>());
+    assert_eq!(
+        entity.get::<ashlar_bevy::film::AshlarLens>(),
+        Some(&ashlar_bevy::film::AshlarLens::OFF)
+    );
+    let soft_suns = app
+        .world_mut()
+        .query_filtered::<(), (
+            With<DirectionalLight>,
+            With<ashlar_bevy::environment::AshlarSoftShadow>,
+        )>()
+        .iter(app.world())
+        .count();
+    assert_eq!(soft_suns, 0, "a hard sun on the handheld tier");
+}
+
+#[test]
+fn lens_parts_parse_and_mask() {
+    use integration_game::LensParts;
+    assert_eq!(LensParts::parse("all"), Some(LensParts::ALL));
+    assert_eq!(LensParts::parse("none"), Some(LensParts::NONE));
+    let some = LensParts::parse("temporal, focus").expect("two parts");
+    assert_eq!(
+        some,
+        LensParts {
+            temporal: true,
+            focus: true,
+            ..LensParts::NONE
+        }
+    );
+    assert_eq!(LensParts::parse("temporal,sharpening"), None);
+    for parts in [LensParts::ALL, LensParts::NONE, some] {
+        assert_eq!(LensParts::parse(&parts.name()), Some(parts));
+    }
+    let heavy = Look::heavy();
+    let (all, film) = LensParts::ALL.mask(&heavy.lens, heavy.film);
+    assert_eq!((all, film), (heavy.lens, heavy.film));
+    let (none, film) = LensParts::NONE.mask(&heavy.lens, heavy.film);
+    assert_eq!(none.lens, ashlar_bevy::film::AshlarLens::OFF);
+    assert_eq!(none.sun_softness, 0.0);
+    assert_eq!(none.lamp_radius, None);
+    assert_eq!(none.bloom_stretch, 1.0);
+    assert_eq!(film.fringe, 0.0);
+    assert_eq!(film.grain, heavy.film.grain, "the grain is the look's");
+    // Soft shadows go with the resolve.
+    let shadows_alone = LensParts {
+        shadows: true,
+        ..LensParts::NONE
+    };
+    assert_eq!(
+        shadows_alone.mask(&heavy.lens, heavy.film).0.sun_softness,
+        0.0
+    );
+    let (no_metering, _) = LensParts::parse("temporal,shadows,focus,film")
+        .expect("four parts")
+        .mask(&heavy.lens, heavy.film);
+    assert!(no_metering.lens.metering.is_none());
+    assert_eq!(
+        no_metering.lens.depth_of_field,
+        heavy.lens.lens.depth_of_field
+    );
+    assert_eq!(no_metering.sun_softness, heavy.lens.sun_softness);
 }
 
 #[test]
@@ -407,26 +559,30 @@ fn the_flicker_check_counts_in_plain_unless_told_otherwise() {
 #[test]
 fn the_flicker_check_fails_the_old_cascades_and_every_whole_frame_step() {
     use integration_game::capture::{FLICKER_STEP, FlickerFault, flicker_ceiling, judge_flicker};
-    // Counts in `plain`, the chosen cascades against the old (3, the first
-    // to 16 m), as the review measured them.
+    // Counts on consecutive frames in `plain`: the lens's worst of five
+    // runs passes; the frame without the lens, the held pairs before the seam
+    // was closed, and the old cascades (3, the first to 16 m) fail.
     let sun = flicker_ceiling("sun-patch");
     let beam = flicker_ceiling("beam");
-    assert_eq!(judge_flicker(&[960; 4], sun), Ok(960));
-    assert_eq!(
-        judge_flicker(&[2076; 4], sun),
-        Err(FlickerFault::Over(2076))
-    );
-    assert_eq!(judge_flicker(&[681; 4], beam), Ok(681));
-    assert_eq!(
-        judge_flicker(&[1008; 4], beam),
-        Err(FlickerFault::Over(1008))
-    );
-    // In `soft` the old cascades measured 610 on `sun-patch`: a ceiling that
-    // passes it holds nothing there.
-    assert!(
-        sun < 2076 && 610 < sun,
-        "the plain ceiling is between the cascades"
-    );
+    assert_eq!(judge_flicker(&[10, 88, 57, 21], sun), Ok(88));
+    assert_eq!(judge_flicker(&[14, 47, 56, 39], beam), Ok(56));
+    assert_eq!(judge_flicker(&[31, 41, 98, 42], beam), Ok(98));
+    for (counts, ceiling) in [
+        ([459, 464, 414, 406], sun),
+        ([822; 4], sun),
+        ([2076; 4], sun),
+        ([201, 313, 216, 162], beam),
+        ([708; 4], beam),
+        ([1008; 4], beam),
+    ] {
+        assert!(
+            matches!(judge_flicker(&counts, ceiling), Err(FlickerFault::Over(_))),
+            "{counts:?}"
+        );
+    }
+    // At most a quarter of the held check's 822 and 708, as the lens set out
+    // to reach.
+    assert!(sun <= 205 && beam <= 177, "{sun} {beam}");
     // A pair that steps the whole frame fails the shot; it is not dropped
     // for the least pair, which passed `[377, 377, 377, 20555]` before.
     assert!(FLICKER_STEP > sun && FLICKER_STEP < 10_936);
@@ -449,7 +605,7 @@ fn the_tour_names_every_shot_once_and_the_new_ones() {
         .into_iter()
         .map(|shot| shot.name)
         .collect();
-    assert_eq!(names.len(), 53);
+    assert_eq!(names.len(), 59);
     let mut unique = names.clone();
     unique.sort();
     unique.dedup();
@@ -471,9 +627,22 @@ fn the_tour_names_every_shot_once_and_the_new_ones() {
         "stone-bed",
         "brick-desk",
         "baker-table",
+        "focus-near",
+        "focus-far",
+        "exposure-window",
+        "exposure-doorway",
+        "overcast",
+        "rooms-together-night",
     ] {
         assert!(names.iter().any(|n| n == name), "{name}");
     }
+    let overcast = integration_game::capture::Shot::named("overcast").expect("overcast");
+    assert_eq!(overcast.storm_level, Some(0.5));
+    let ghosts: Vec<String> = integration_game::capture::ghost_tour()
+        .into_iter()
+        .map(|shot| shot.name)
+        .collect();
+    assert_eq!(ghosts, ["ghost-door", "ghost-turn", "ghost-motes"]);
 }
 
 #[test]
@@ -838,5 +1007,280 @@ fn the_walker_waits_for_ground_that_has_not_arrived() {
         app.world().get::<Transform>(entity).map(|t| t.translation),
         feet(&app).map(|f| f.0),
         "the player's transform is its feet"
+    );
+}
+
+/// A four-byte image `width` × `height`, every pixel `grey`.
+fn flat(width: u32, height: u32, grey: u8) -> Image {
+    use bevy::{
+        asset::RenderAssetUsages,
+        render::render_resource::{Extent3d, TextureDimension, TextureFormat},
+    };
+    Image::new(
+        Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        [grey, grey, grey, 255].repeat((width * height) as usize),
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::default(),
+    )
+}
+
+/// Paint the box `[left, top, right, bottom)` of `image` `grey`.
+fn paint(image: &mut Image, [left, top, right, bottom]: [u32; 4], grey: u8) {
+    let width = image.width();
+    let data = image.data.as_mut().expect("pixels");
+    for y in top..bottom {
+        for x in left..right {
+            let at = ((y * width + x) * 4) as usize;
+            data[at..at + 3].copy_from_slice(&[grey; 3]);
+        }
+    }
+}
+
+/// The seam the frame pass found lit three blobs in a line down the far
+/// wall: in the `beam` and `sun-patch` stills at 1280 × 800, 84, 189 and 252
+/// changed pixels at (235..250, 466..481), (139..158, 561..586) and (30..53,
+/// 703..735) for `beam`, and 80, 171 and 197 at (235..248, 308..323),
+/// (159..174, 401..423) and (85..101, 527..554) for `sun-patch`. The shade
+/// boxes hold every blob, and none of the window glass to their left or the
+/// sun patch on the floor, which may change.
+#[test]
+fn the_shade_boxes_catch_todays_seam() {
+    use integration_game::capture::{FlickerFault, flicker, shade_boxes, shade_count};
+    for (shot, blobs, window, patch) in [
+        (
+            "beam",
+            [
+                [235, 466, 250, 481],
+                [139, 561, 158, 586],
+                [30, 703, 53, 735],
+            ],
+            [0, 220, 100, 540],
+            [380, 760, 600, 800],
+        ),
+        (
+            "sun-patch",
+            [
+                [235, 308, 248, 323],
+                [159, 401, 174, 423],
+                [85, 527, 101, 554],
+            ],
+            [0, 100, 105, 380],
+            [370, 575, 700, 720],
+        ),
+    ] {
+        let boxes = shade_boxes(shot);
+        assert!(!boxes.is_empty(), "{shot} has shade boxes");
+        let before = flat(1280, 800, 40);
+        let mut after = flat(1280, 800, 40);
+        let mut wanted = 0;
+        for blob in blobs {
+            paint(&mut after, blob, 200);
+            wanted += ((blob[2] - blob[0]) * (blob[3] - blob[1])) as usize;
+        }
+        let (all, difference) = flicker(&before, &after).expect("one size");
+        assert_eq!(all, wanted);
+        assert_eq!(shade_count(&difference, boxes), wanted, "{shot}");
+        // The glass and the sun patch change and are not shade.
+        let mut lit = flat(1280, 800, 40);
+        paint(&mut lit, window, 200);
+        paint(&mut lit, patch, 200);
+        let (changed, difference) = flicker(&before, &lit).expect("one size");
+        assert!(changed > 10_000);
+        assert_eq!(
+            shade_count(&difference, boxes),
+            0,
+            "{shot}: window or patch in a box"
+        );
+    }
+    let _ = FlickerFault::Shade(1);
+}
+
+/// The same on the frame pass's evidence itself, where it is on disk:
+/// `target/roadmap-stages/lens/evidence/{beam,sun-patch}.flicker.png`, the
+/// difference images of the held flicker check before the seam was closed.
+/// Their far walls count 529 and 448 changed pixels left of x = 300; four of
+/// `beam`'s are on the left window's glass, which no box holds.
+#[test]
+#[ignore = "reads the lens pass's evidence under target/"]
+fn the_shade_boxes_catch_the_seam_in_the_evidence() {
+    use bevy::{
+        asset::RenderAssetUsages,
+        image::{CompressedImageFormats, ImageSampler, ImageType},
+    };
+    use integration_game::capture::{shade_boxes, shade_count};
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/roadmap-stages/lens/evidence");
+    for (shot, wanted) in [("beam", 525), ("sun-patch", 448)] {
+        let bytes = std::fs::read(root.join(format!("{shot}.flicker.png"))).expect("the evidence");
+        let image = Image::from_buffer(
+            &bytes,
+            ImageType::Extension("png"),
+            CompressedImageFormats::NONE,
+            true,
+            ImageSampler::default(),
+            RenderAssetUsages::default(),
+        )
+        .expect("a PNG");
+        assert_eq!(shade_count(&image, shade_boxes(shot)), wanted, "{shot}");
+    }
+}
+
+/// A moving frame that trails against the same state held counts the trail;
+/// a held frame against itself counts nothing, and a change under the ghost
+/// threshold is not a trail.
+#[test]
+fn the_ghost_check_counts_a_trail_and_not_a_held_frame() {
+    use integration_game::capture::{GHOST_THRESHOLD, ghost, ghost_ceiling};
+    let mut held = flat(64, 48, 30);
+    paint(&mut held, [20, 10, 30, 40], 220);
+    let mut moving = held.clone();
+    // A trail three pixels wide beside the edge, and a faint shimmer.
+    paint(&mut moving, [30, 10, 33, 40], 160);
+    let faint = u8::try_from(GHOST_THRESHOLD / 3 - 1).expect("a grey");
+    paint(&mut moving, [0, 0, 10, 10], 30 + faint);
+    let (count, _) = ghost(&moving, &held).expect("one size");
+    assert_eq!(count, 3 * 30);
+    assert_eq!(ghost(&held, &held).expect("one size").0, 0);
+    assert!(ghost(&held, &flat(32, 48, 0)).is_none());
+    for name in ["ghost-door", "ghost-turn", "ghost-motes"] {
+        assert!(ghost_ceiling(name) < usize::MAX, "{name} has a ceiling");
+    }
+}
+
+/// `--compare` counts a pixel whose colour differs at all, one level of one
+/// channel among them, which the flicker threshold would let through; and a
+/// still that only one of the two runs wrote, whichever run it was.
+#[test]
+fn the_compare_counts_every_changed_pixel_and_every_missing_still() {
+    use integration_game::capture::{changed, compare_dirs, flicker};
+    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("compare-exact");
+    let _ = std::fs::remove_dir_all(&root);
+    let (a, b) = (root.join("a"), root.join("b"));
+    for dir in [&a, &b] {
+        std::fs::create_dir_all(dir).expect("a directory");
+    }
+    let save = |image: &Image, path: std::path::PathBuf| {
+        image
+            .clone()
+            .try_into_dynamic()
+            .expect("an RGBA image")
+            .to_rgb8()
+            .save(path)
+            .expect("written");
+    };
+    let still = flat(16, 8, 100);
+    let mut nudged = still.clone();
+    // One level of red in one pixel, and ten of every channel in another:
+    // under the flicker threshold of 30 summed, both.
+    nudged.data.as_mut().expect("pixels")[4 * 5] += 1;
+    paint(&mut nudged, [9, 3, 10, 4], 109);
+    assert_eq!(flicker(&still, &nudged).expect("one size").0, 0);
+    assert_eq!(changed(&still, &nudged), Some(2));
+    assert_eq!(changed(&still, &still), Some(0));
+    save(&still, a.join("same.png"));
+    save(&still, b.join("same.png"));
+    save(&still, a.join("nudged.png"));
+    save(&nudged, b.join("nudged.png"));
+    save(&still, a.join("only-a.png"));
+    save(&still, b.join("only-b.png"));
+    let found = compare_dirs(&a, &b).expect("both read");
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(
+        found,
+        vec![
+            ("nudged.png".to_owned(), Some(2)),
+            ("only-a.png".to_owned(), None),
+            ("only-b.png".to_owned(), None),
+            ("same.png".to_owned(), Some(0)),
+        ]
+    );
+}
+
+/// The frame a shot is ready on, the capture rewinds `FrameCount` to 0,
+/// moves the virtual clock on to the next turn of its wrap period, where the
+/// shaders' wrapped time is 0, and throws the temporal resolve's history
+/// away, once: every frame-driven pattern and every swaying tree then runs
+/// the same sequence before every still.
+#[test]
+fn the_capture_rewinds_the_frame_count_when_a_shot_is_ready() {
+    use bevy::{anti_alias::taa::TemporalAntiAliasing, diagnostic::FrameCount};
+    use integration_game::{capture, hud::Loading};
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins)
+        .init_resource::<DayCycle>()
+        .init_resource::<Weather>()
+        .add_plugins(capture::plugin(vec![(
+            capture::Shot::spawn(),
+            "unused.png".into(),
+        )]));
+    app.world()
+        .resource::<capture::PipelinesReady>()
+        .0
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let player = app.world_mut().spawn(Player::at([0.0, 0.0], 0.0)).id();
+    let camera = app
+        .world_mut()
+        .spawn((SliceCamera, TemporalAntiAliasing { reset: false }))
+        .id();
+    app.insert_resource(Loading::default());
+    for _ in 0..5 {
+        app.update();
+    }
+    let count = |app: &App| app.world().resource::<FrameCount>().0;
+    assert_eq!(count(&app), 5, "nothing rewinds before the shot is ready");
+    // Placed: the player lands and the world is in.
+    {
+        let mut placed = app
+            .world_mut()
+            .get_mut::<Player>(player)
+            .expect("the player");
+        placed.landing = None;
+        placed.walker.grounded = true;
+    }
+    app.world_mut().resource_mut::<Loading>().ready = true;
+    let before = app.world().resource::<Time<Virtual>>().elapsed();
+    app.update();
+    assert_eq!(count(&app), 0, "the ready frame rewinds");
+    let time = app.world().resource::<Time<Virtual>>();
+    assert_eq!(
+        time.elapsed_wrapped(),
+        std::time::Duration::ZERO,
+        "and the shaders' time with it"
+    );
+    assert!(time.elapsed() > before, "forward, not back");
+    let rewound_at = time.elapsed();
+    assert!(
+        app.world()
+            .get::<TemporalAntiAliasing>(camera)
+            .expect("the resolve")
+            .reset,
+        "and throws the history away"
+    );
+    app.world_mut()
+        .get_mut::<TemporalAntiAliasing>(camera)
+        .expect("the resolve")
+        .reset = false;
+    for _ in 0..10 {
+        app.update();
+    }
+    assert_eq!(count(&app), 10, "once");
+    assert!(
+        app.world()
+            .resource::<Time<Virtual>>()
+            .elapsed()
+            .saturating_sub(rewound_at)
+            < std::time::Duration::from_secs(60),
+        "the clock is moved on once"
+    );
+    assert!(
+        !app.world()
+            .get::<TemporalAntiAliasing>(camera)
+            .expect("the resolve")
+            .reset
     );
 }

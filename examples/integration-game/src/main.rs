@@ -36,14 +36,23 @@
 //! own stills run without the play layer.
 //!
 //! Three measurements use the same shots, `--shots` or one placed by hand.
-//! `--flicker <dir>` takes each twice, one frame of the day apart with every
-//! other clock stopped, prints `flicker <name> <pixels>`, and fails past
-//! each shot's ceiling or `--flicker-ceiling N`; it starts in `plain`, where
-//! the ceilings were measured, unless `--look` says another. `--time <dir>`
-//! times 300 frames of each into `<dir>/time.jsonl`; `--size WxH` draws them at another size. `--air off`
-//! takes the haze and every emitter away, for an A/B of what they cost.
-//! `--cascades COUNT,FIRST[,MAP[,DEPTH_BIAS,NORMAL_BIAS]]` tries other sun
-//! shadow cascades.
+//! `--flicker <dir>` counts the pixels that change between consecutive
+//! frames with the day running and every other clock stopped, prints
+//! `flicker <name> <pixels>`, and fails past each shot's ceiling or
+//! `--flicker-ceiling N`, or on any change where no sun can land; it starts
+//! in `plain`, where the ceilings were measured, unless `--look` says
+//! another. `--time <dir>` times 300 frames of each into `<dir>/time.jsonl`;
+//! `--size WxH` draws them at another size. `--air off` takes the haze and
+//! every emitter away, for an A/B of what they cost. `--cascades
+//! COUNT,FIRST[,MAP[,DEPTH_BIAS,NORMAL_BIAS]]` tries other sun shadow
+//! cascades.
+//!
+//! `--lens all|none|temporal,shadows,focus,metering,film` draws only those
+//! parts of the lens, `all` by default; `none` is the frame before the lens.
+//! `--ghost <dir>` takes a swinging door, a turn and drifting motes against
+//! the same state held, and fails past each one's ceiling. `--compare <a>
+//! <b>` compares every still of one directory with the other's and exits
+//! nonzero if any pixel changed.
 //!
 //! The play layer is one block in `main`, between `// play: begin` and
 //! `// play: end`. Delete it, `src/play/`, `pub mod play;` in `lib.rs`, and
@@ -55,6 +64,7 @@ use integration_game::{ASSETS, Options, SlicePlugin, capture, look};
 /// The options from the command line. An argument it does not know is
 /// ignored with a warning.
 #[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_lines, reason = "one short arm an argument")]
 fn options() -> Options {
     use integration_game::capture::{Doors, Shot};
     use std::path::PathBuf;
@@ -79,6 +89,20 @@ fn options() -> Options {
             "--cascades" => options.cascades = cascades(arguments.next()).or(options.cascades),
             "--size" => options.size = size(arguments.next()).or(options.size),
             "--play-tour" => options.play_tour = arguments.next().map(PathBuf::from),
+            "--ghost" => options.ghost = arguments.next().map(PathBuf::from),
+            "--compare" => {
+                if let (Some(a), Some(b)) = (arguments.next(), arguments.next()) {
+                    options.compare = Some([PathBuf::from(a), PathBuf::from(b)]);
+                }
+            }
+            "--lens" => {
+                let list = arguments.next().unwrap_or_default();
+                if let Some(parts) = integration_game::LensParts::parse(&list) {
+                    options.lens = parts;
+                } else {
+                    warn!("no lens parts {list:?}; drawing them all");
+                }
+            }
             "--look" => options.look = arguments.next(),
             "--looks" | "--shots" => {
                 let names: Vec<String> = arguments
@@ -283,8 +307,37 @@ fn add_host_plugins(app: &mut App, headless: bool, size: Option<[u32; 2]>) {
 
 /// The game; a run that fails, a still that never got ready or a flicker
 /// check over its ceiling among them, exits with an error.
+/// `--compare <a> <b>`: every still of `a` against `b`'s of the same name.
+fn compare([a, b]: &[std::path::PathBuf; 2]) -> AppExit {
+    match capture::compare_dirs(a, b) {
+        Ok(found) => {
+            let mut changed = false;
+            for (name, count) in &found {
+                println!(
+                    "compare {name} {}",
+                    count.map_or_else(|| "missing".into(), |c| c.to_string())
+                );
+                changed |= *count != Some(0);
+            }
+            if found.is_empty() || changed {
+                eprintln!("the stills of {} and {} differ", a.display(), b.display());
+                AppExit::error()
+            } else {
+                AppExit::Success
+            }
+        }
+        Err(error) => {
+            eprintln!("cannot compare: {error}");
+            AppExit::error()
+        }
+    }
+}
+
 fn main() -> AppExit {
     let options = options();
+    if let Some(dirs) = &options.compare {
+        return compare(dirs);
+    }
     let headless = options.headless();
     let mut app = App::new();
     if options.handheld {
@@ -297,6 +350,7 @@ fn main() -> AppExit {
     if let Some(cascades) = options.cascades {
         app.insert_resource(cascades);
     }
+    app.insert_resource(options.lens);
     add_host_plugins(&mut app, headless, options.size);
     // A phone draws loose things to 0.6 of their reach: a cup goes at 12 m.
     let thing_reach = if options.handheld { 0.6 } else { 1.0 };

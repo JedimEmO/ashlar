@@ -9,7 +9,7 @@
 //! A door opens with every joint of its placement that shuts the same portal,
 //! so a gate's two leaves swing together. A chest opens its lid as its panel
 //! opens, whether the crosshair is on the lid or on the body.
-use ashlar_bevy::prelude::AshlarJoint;
+use ashlar_bevy::{film::AshlarFocus, prelude::AshlarJoint};
 use bevy::prelude::*;
 
 use super::{
@@ -71,9 +71,13 @@ pub fn shut_locked(
 
 /// Cast the crosshair's ray and write the [`Target`]: the thing it met
 /// first within [`USE_REACH`], or nothing. A flying camera aims at nothing.
+///
+/// The lens holds what is aimed at in focus: [`AshlarFocus::hold`] is its
+/// distance, so the thing about to be used is never drawn out of focus.
 pub fn aim(
     collisions: Res<Collisions>,
     cameras: Query<&Transform, With<SliceCamera>>,
+    mut focus: Query<&mut AshlarFocus, With<SliceCamera>>,
     players: Query<&Player>,
     resolver: Resolver,
     mut target: ResMut<Target>,
@@ -91,6 +95,16 @@ pub fn aim(
             point: hit.point,
         })
     });
+    let hold = aimed.as_ref().map(|aimed| aimed.distance);
+    for mut focus in &mut focus {
+        let moved = match (focus.hold, hold) {
+            (Some(a), Some(b)) => (a - b).abs() > 1e-3,
+            (a, b) => a.is_some() != b.is_some(),
+        };
+        if moved {
+            focus.hold = hold;
+        }
+    }
     target.set_if_neq(Target(aimed));
 }
 
