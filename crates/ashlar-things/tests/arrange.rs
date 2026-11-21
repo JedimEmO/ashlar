@@ -90,6 +90,7 @@ fn seats() -> Around {
             Pose::at([0.0, 0.0, -0.7]),
         ],
         taken: Vec::new(),
+        hooks: Vec::new(),
     }
 }
 
@@ -427,6 +428,7 @@ fn a_taken_spot_is_kept_clear() {
     let around = Around {
         seats: Vec::new(),
         taken: vec![candle],
+        hooks: Vec::new(),
     };
     let kit = common::kit();
     for seed in 0..20 {

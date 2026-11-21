@@ -14,8 +14,14 @@
 //!   of any building, and [`by_hand`] anywhere; all three give [`Placement`]s with stable
 //!   [`ThingId`]s;
 //! - the game edits that list through [`Overrides`] and [`check`]s it;
+//! - after the furniture is dressed, [`dress_floors`], [`dress_walls`] and [`dress_contents`]
+//!   stand things on free floor, hang them on free wall and fill what they placed, by rules
+//!   a [`Household`] selects, and [`walkable`] and [`overlaps`] say the room still works;
+//! - outside, [`dress_lot`] stands a yard's things on the ground of a [`Lot`], and
+//!   [`lay_run`] and [`build_run`] make its fence in a [`RunStyle`];
 //! - [`apply()`] makes each thing and adds it to the building merged, instanced loose or
-//!   unique loose, as the game's closure says, and hands back the thing files to cook.
+//!   unique loose, as the game's closure says, and hands back the thing files to cook;
+//!   [`apply_with`] bakes each loose file under its [`Exposure`] and writes its [`Twin`]s.
 //!
 //! ```
 //! use ashlar::{Element, Geometry, Part, Pose, SocketSurface, ThingMeta, ValidationError};
@@ -59,21 +65,39 @@
 mod apply;
 mod arrange;
 mod class;
+mod clearance;
 mod dress;
 mod family;
+mod floor;
+mod household;
 mod id;
+mod lot;
+mod run;
 
-pub use apply::{Disposition, Dressed, apply};
+pub use apply::{ApplyOptions, Disposition, Dressed, Exposure, Twin, apply, apply_with};
 pub use arrange::{
     Around, Arranged, Arrangement, SettingItem, arrange, arrange_around, fits, fits_within,
     footprint_corners, plan_quad, quads_overlap,
 };
 pub use class::{ClassLevel, ThingClass};
+pub use clearance::{outside_rooms, overlaps};
 pub use dress::{
     DressRule, Dressing, Overrides, Placement, Source, SurfaceRequest, by_hand, check, dress,
     on_surface,
 };
 pub use family::{
-    FLAT, Family, Kit, ParamRange, ParamSpec, REST, StateSpec, Thing, ThingRequest, UPRIGHT, Value,
+    FLAT, Family, HUNG, Kit, LEANING, ParamRange, ParamSpec, REST, StateSpec, Thing, ThingRequest,
+    UPRIGHT, Value,
 };
+pub use floor::{
+    Anchor, ContentRule, FloorPlan, FloorRule, Over, Side2, Span, WAY_RADIUS, WallRule,
+    dress_contents, dress_floors, dress_walls, floor_plan, walkable,
+};
+pub use household::{Household, Occupation, Ruled, When, select};
 pub use id::{SplitMix64, ThingId, fnv1a};
+pub use lot::{
+    Ground, Lot, LotDoor, Way, YardAnchor, YardRule, YardZone, along, boundary_run, dress_lot,
+};
+pub use run::{
+    Bay, Gate, GateKind, Opening, Run, RunSpec, RunStyle, Station, StationKind, build_run, lay_run,
+};

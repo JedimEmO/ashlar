@@ -63,16 +63,18 @@ impl ThingId {
         fnv1a(&self.0)
     }
 
-    /// Everything before the first `#`: the rule at its socket, without the count.
+    /// Everything before the last `#`: the rule at its socket, without the count. A thing on
+    /// a thing carries its host's id in its own (`…/kitchen-shelf#0/top-0/shelf-ware#2`), and
+    /// its prefix is its own rule's, not its host's.
     #[must_use]
     pub fn prefix(&self) -> &str {
         self.0
-            .split_once('#')
+            .rsplit_once('#')
             .map_or(self.0.as_str(), |(head, _)| head)
     }
 
     /// The random stream for a rule at a host socket: seeded by `seed` and this path's
-    /// prefix (everything before `#`), so nothing elsewhere changes it.
+    /// prefix (everything before the last `#`), so nothing elsewhere changes it.
     #[must_use]
     pub fn stream(&self, seed: u64) -> SplitMix64 {
         SplitMix64::new(seed ^ fnv1a(self.prefix()))

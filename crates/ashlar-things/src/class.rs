@@ -10,7 +10,7 @@ use ashlar::LodPolicy;
 /// How a kind of thing is drawn: its levels, how far, what casts, what it may cost.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ThingClass {
-    /// `furniture`, `small`, `tiny`, or a game's own.
+    /// `furniture`, `small`, `outdoor`, `tiny`, or a game's own.
     pub id: String,
     /// Level 0 first. The last level's `until` is the reach: nothing is drawn past it.
     pub levels: Vec<ClassLevel>,
@@ -75,6 +75,21 @@ impl ThingClass {
                 ClassLevel::new(3.0, 0.0, 1.0, false, 900),
                 ClassLevel::new(10.0, 0.003, 0.5, false, 150),
                 ClassLevel::new(20.0, 0.02, 0.25, false, 24),
+            ],
+        }
+    }
+
+    /// Things in the open: 6 m / 25 m / 50 m, casts at level 0 only, 900 / 150 / 24 triangles.
+    /// Feature sizes 0, 3 mm and 2 cm. A bucket in a yard is seen from the street and stands
+    /// in the sun, where a cup on a shelf is neither.
+    #[must_use]
+    pub fn outdoor() -> Self {
+        Self {
+            id: "outdoor".into(),
+            levels: vec![
+                ClassLevel::new(6.0, 0.0, 1.0, true, 900),
+                ClassLevel::new(25.0, 0.003, 0.5, false, 150),
+                ClassLevel::new(50.0, 0.02, 0.25, false, 24),
             ],
         }
     }

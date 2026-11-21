@@ -47,6 +47,16 @@ so the same spec gives the same bytes on one machine; across machines it is like
 A drape that ends inside a collider by more than a quarter of its thickness,
 or stretches an edge past 1.15 of its length, is refused at `cloth`.
 
+## Hang
+
+`hang` is `drape` for cloth that hangs: a cloak on a peg, a banner, a wall hanging, washing and an awning.
+A `HangSpec` gives the sheet's `size` and `spacing`, a `Weight` (`Linen`, `Wool`, `Canvas` or `Heavy`) and a `Hold`:
+`Rod`, a rod the near edge is gathered along; `Line`, pegs on a sagging line; `Frame`, two edges held along two segments; or `Hook`, one point held at a hook, with shoulders if it is a garment.
+It can hang in front of a wall, `behind`, and fall on `colliders`.
+It tries calmer settings in turn, `hang_ladder` being the list, and returns the first drape that does not stretch or cross itself.
+A rod gathered hard is refused for stretch on every rung: a `gather` of 0.6 on a 30 cm sheet was, and 0.85 or more is the safe side.
+Errors carry paths under `hang`: `hang.size`, `hang.spacing`, `hang.hold`, `hang.behind`, and the solver's own as `hang.cloth`.
+
 ## Cushion
 
 `cushion` is closed form.

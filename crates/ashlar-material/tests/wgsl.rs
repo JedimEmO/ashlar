@@ -1693,7 +1693,8 @@ fn every_stage_of_a_compute_bake_emits_a_module_naga_takes() {
     // 208 with `library:window-glass`, one outputs stage and no buffered plane.
     // 230 with the eleven props' graphs, each an outputs stage and the one
     // occlusion plane `finish` buffers.
-    assert_eq!(stages, 230, "the shipped library's stages");
+    // 246 with the eight Populate graphs, two stages each.
+    assert_eq!(stages, 246, "the shipped library's stages");
 }
 
 #[test]

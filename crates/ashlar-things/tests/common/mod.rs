@@ -521,3 +521,197 @@ pub fn houses() -> Vec<(String, House)> {
     }
     out
 }
+
+/// The states a populate prop rests in.
+const PROP_STATES: &[StateSpec] = &[StateSpec {
+    name: REST,
+    values: &[UPRIGHT, FLAT, ashlar_things::LEANING, ashlar_things::HUNG],
+    default: UPRIGHT,
+}];
+
+/// A box prop for the populate machinery: sizes drawn from the seed, lying on its side when
+/// asked `rest = flat`, a hook at the middle of its top when `hooked`, and the sockets
+/// `sockets` makes from its size.
+pub struct Prop {
+    pub id: &'static str,
+    pub kind: &'static str,
+    pub class: ThingClass,
+    pub size: [[f64; 2]; 3],
+    pub hooked: bool,
+    pub sockets: fn([f64; 3]) -> Vec<Socket>,
+}
+
+impl Prop {
+    fn new(id: &'static str, kind: &'static str, size: [[f64; 2]; 3]) -> Self {
+        Self {
+            id,
+            kind,
+            class: ThingClass::small(),
+            size,
+            hooked: false,
+            sockets: |_| Vec::new(),
+        }
+    }
+}
+
+impl Family for Prop {
+    fn id(&self) -> &str {
+        self.id
+    }
+    fn kind(&self) -> &str {
+        self.kind
+    }
+    fn class(&self) -> &ThingClass {
+        &self.class
+    }
+    fn params(&self) -> &[ParamSpec] {
+        &PROP_PARAMS
+    }
+    fn states(&self) -> &[StateSpec] {
+        PROP_STATES
+    }
+    fn variants(&self) -> u32 {
+        4
+    }
+    fn footprint(&self, request: &ThingRequest) -> [f64; 3] {
+        let mut rng = request.stream("size");
+        let [a, u, d] = self.size.map(|[lo, hi]| rng.range(lo, hi));
+        let scale = request
+            .params
+            .get("scale")
+            .and_then(ashlar_things::Value::float)
+            .unwrap_or(1.0);
+        let [a, u, d] = [a * scale, u * scale, d * scale];
+        if request.state_of(PROP_STATES, REST) == FLAT {
+            [u, a, d]
+        } else {
+            [a, u, d]
+        }
+    }
+    fn make(&self, request: &ThingRequest) -> Result<Thing, ValidationError> {
+        request.resolve(&PROP_PARAMS, self.id)?;
+        let [a, u, d] = self.footprint(request);
+        let mut part = Part::builder(self.id).element(Element::new(
+            "body",
+            Geometry::cuboid([a, u, d]).placed(Pose::at([-a * 0.5, 0.0, 0.0])),
+            "box",
+        ));
+        for socket in (self.sockets)([a, u, d]) {
+            part = part.socket(socket);
+        }
+        Ok(Thing {
+            part: part.build()?,
+            meta: ThingMeta {
+                bounds: [[-a * 0.5, 0.0, 0.0], [a * 0.5, u, d]],
+                state: request.state.clone(),
+                ..ThingMeta::default()
+            },
+        })
+    }
+    fn hook(&self, request: &ThingRequest) -> Option<[f64; 3]> {
+        let [_, u, d] = self.footprint(request);
+        self.hooked.then_some([0.0, u, d * 0.5])
+    }
+}
+
+/// The one param a prop reads: a scale on its size, so role params can be seen to arrive.
+static PROP_PARAMS: [ParamSpec; 1] = [ParamSpec {
+    name: "scale",
+    range: ashlar_things::ParamRange::Float([0.5, 2.0]),
+    doc: "scales the drawn size",
+}];
+
+/// The box kit with the populate props: sacks and crates to pile, brooms to lean, cloaks to
+/// hang, a peg rail with four pegs, a basket and a shelf to fill, loaves to fill them with.
+pub fn populate_kit() -> Kit {
+    kit()
+        .with(Prop::new(
+            "test:sack",
+            "sack",
+            [[0.40, 0.55], [0.30, 0.36], [0.55, 0.80]],
+        ))
+        .with(Prop::new(
+            "test:crate",
+            "crate",
+            [[0.50, 0.70], [0.35, 0.50], [0.40, 0.55]],
+        ))
+        .with(Prop::new(
+            "test:broom",
+            "broom",
+            [[0.20, 0.26], [1.20, 1.40], [0.06, 0.10]],
+        ))
+        .with(Prop {
+            hooked: true,
+            ..Prop::new(
+                "test:cloak",
+                "cloak",
+                [[0.40, 0.50], [0.80, 1.00], [0.06, 0.12]],
+            )
+        })
+        .with(Prop::new(
+            "test:loaf",
+            "loaf",
+            [[0.16, 0.22], [0.08, 0.11], [0.16, 0.22]],
+        ))
+        .with(Prop {
+            sockets: |[a, _, d]| {
+                (0..4)
+                    .map(|k| {
+                        Socket::new(
+                            format!("peg-{k}"),
+                            Pose::at([-a * 0.375 + a * 0.25 * f64::from(k), 0.12, d]),
+                        )
+                    })
+                    .collect()
+            },
+            ..Prop::new(
+                "test:peg-rail",
+                "peg-rail",
+                [[0.9, 1.1], [0.14, 0.16], [0.06, 0.08]],
+            )
+        })
+        .with(Prop {
+            sockets: |[a, u, d]| {
+                vec![Socket::surface(
+                    "inside",
+                    Pose::at([0.0, 0.02, d * 0.5]),
+                    SocketSurface::new([a - 0.04, d - 0.04]).clear(u - 0.03),
+                )]
+            },
+            ..Prop::new(
+                "test:basket",
+                "basket",
+                [[0.40, 0.50], [0.20, 0.26], [0.32, 0.40]],
+            )
+        })
+        .with(Prop {
+            sockets: |[a, u, d]| {
+                vec![Socket::surface(
+                    "top-0",
+                    Pose::at([0.0, u, d * 0.5]),
+                    SocketSurface::new([a - 0.02, d - 0.02]).clear(0.5),
+                )]
+            },
+            ..Prop::new(
+                "test:shelf",
+                "shelf",
+                [[0.9, 1.2], [0.03, 0.04], [0.5, 0.55]],
+            )
+        })
+        .with(Prop {
+            class: ThingClass::furniture(),
+            ..Prop::new(
+                "test:screen",
+                "screen",
+                [[1.0, 1.0], [1.8, 1.8], [0.1, 0.1]],
+            )
+        })
+        .role("sack", "test:sack")
+        .role("crate", "test:crate")
+        .role("broom", "test:broom")
+        .role("cloak", "test:cloak")
+        .role("loaf", "test:loaf")
+        .role("peg-rail", "test:peg-rail")
+        .role("basket", "test:basket")
+        .role("shelf", "test:shelf")
+}

@@ -322,3 +322,123 @@ fn a_surface_placement_names_its_things_by_the_request() {
     let error = on_surface(&house.building, &missing, &kit).expect_err("no shelf 9");
     assert_eq!(error.path, "surface[collection].socket");
 }
+
+#[test]
+fn an_id_with_one_hash_keeps_its_prefix() {
+    let id = ThingId::new("s1-bed-1-chest-0/lid-top/chest-top#3");
+    assert_eq!(id.prefix(), "s1-bed-1-chest-0/lid-top/chest-top");
+    assert_eq!(ThingId::new("hand/cup").prefix(), "hand/cup");
+    // Every id the dressing gives keeps the prefix it had when the split was at the first `#`.
+    for (name, house) in common::houses() {
+        for placement in dressed(&house, &common::rules(), 2) {
+            let first = placement
+                .id
+                .as_str()
+                .split_once('#')
+                .map_or(placement.id.as_str(), |(head, _)| head);
+            assert_eq!(placement.id.prefix(), first, "{name}");
+        }
+    }
+}
+
+#[test]
+fn a_nested_id_draws_from_its_own_stream() {
+    let host = ThingId::new("s0-kitchen/wall/kitchen-shelf#0");
+    let nested = ThingId::new("s0-kitchen/wall/kitchen-shelf#0/top-0/shelf-ware#2");
+    assert_eq!(
+        nested.prefix(),
+        "s0-kitchen/wall/kitchen-shelf#0/top-0/shelf-ware"
+    );
+    let draw = |id: &ThingId| id.stream(7).next_u64();
+    assert_ne!(draw(&nested), draw(&host));
+    assert_eq!(
+        draw(&nested),
+        ashlar_things::SplitMix64::new(7 ^ ashlar_things::fnv1a(nested.prefix())).next_u64()
+    );
+    // Two things of one rule on one host share the stream, as two books of one shelf do.
+    let sibling = ThingId::new("s0-kitchen/wall/kitchen-shelf#0/top-0/shelf-ware#0");
+    assert_eq!(draw(&nested), draw(&sibling));
+}
+
+#[test]
+fn check_accepts_a_thing_as_a_host() {
+    let kit = common::populate_kit();
+    let house = common::house(ashlar::layout::HouseSize::ALL[1], 7);
+    // A basket and a peg rail put down by hand outside, with loaves in the one and cloaks on
+    // the other.
+    let basket = by_hand(
+        "hand/basket",
+        "test:basket",
+        ThingRequest::seeded(1),
+        Pose::at([40.0, 0.0, 40.0]),
+        None,
+    );
+    let rail = by_hand(
+        "hand/rail",
+        "test:peg-rail",
+        ThingRequest::seeded(2),
+        Pose::at([45.0, 1.6, 40.0]).rotated(DQuat::from_rotation_y(0.4)),
+        None,
+    );
+    let rules = [
+        ashlar_things::ContentRule {
+            id: "loaves".into(),
+            kind: "basket".into(),
+            socket: "inside".into(),
+            rooms: Vec::new(),
+            arrangement: Arrangement::Fill {
+                roles: vec![("loaf".into(), 1.0)],
+                count: [2, 3],
+                heap: false,
+            },
+            chance: 1.0,
+        },
+        ashlar_things::ContentRule {
+            id: "cloaks".into(),
+            kind: "peg-rail".into(),
+            socket: "peg-".into(),
+            rooms: Vec::new(),
+            arrangement: Arrangement::Hang {
+                roles: vec![("cloak".into(), 1.0)],
+                hooks: "peg-".into(),
+                chance: 1.0,
+            },
+            chance: 1.0,
+        },
+    ];
+    let hosts = vec![basket, rail];
+    let contents =
+        ashlar_things::dress_contents(&hosts, &rules, &kit, &dressing(1)).expect("fills");
+    let loaves = contents.iter().filter(|p| p.family == "test:loaf").count();
+    let cloaks = contents.iter().filter(|p| p.family == "test:cloak").count();
+    assert!(
+        loaves >= 1 && cloaks == 4,
+        "{loaves} loaves, {cloaks} cloaks"
+    );
+    let mut all = hosts.clone();
+    all.extend(contents.iter().cloned());
+    check(&all, &kit, &house.building, &house.furnished.rooms).expect("things on things check");
+
+    // A loaf moved out of its basket, and a cloak off its peg, are refused at their sockets.
+    for family in ["test:loaf", "test:cloak"] {
+        let mut moved = all.clone();
+        let thing = moved
+            .iter_mut()
+            .find(|p| p.family == family)
+            .expect("one of them");
+        thing.pose.translation += DVec3::new(0.0, 0.0, 0.3);
+        let id = thing.id.clone();
+        let error =
+            check(&moved, &kit, &house.building, &house.furnished.rooms).expect_err("off its host");
+        assert_eq!(error.path, format!("things[{id}].socket"), "{family}");
+    }
+    // A host that is neither an instance nor a placement is refused at `.host`.
+    let error = check(&all[2..], &kit, &house.building, &house.furnished.rooms)
+        .expect_err("the hosts are gone");
+    assert_eq!(
+        error.path.rsplit('.').next(),
+        Some("host"),
+        "{}",
+        error.path
+    );
+}

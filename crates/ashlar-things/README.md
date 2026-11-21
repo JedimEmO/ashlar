@@ -35,6 +35,14 @@ that variant) or unique loose (a file of its own).
 - `check` refuses duplicates, unknown families, things on a door's approach and things off their
   socket's surface.
 - `apply` makes each thing once and adds it to the building.
+- `dress_floors`, `dress_walls` and `dress_contents` run after the furnisher: they stand things on
+  free floor, hang them on free wall and fill what they placed, by rules a `Household` selects.
+  `walkable`, `overlaps` and `outside_rooms` say the room still works.
+- `Arrangement` has `Row`, `Stack`, `Settings`, `Single` and `Scatter` for surfaces, and `Pile`,
+  `Lean`, `Hang` and `Fill` for sacks, tools, cloaks and baskets.
+- `dress_lot` stands a yard's things on the ground of a `Lot`, and `lay_run` and `build_run` lay a
+  fence, wall or railing in a `RunStyle`, raking up a slope or stepping down it.
+- `apply_with` bakes each loose file under an `Exposure` and writes its `Twin`s, a lantern's lit file.
 
 ## Ids
 

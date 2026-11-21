@@ -11,8 +11,8 @@ use ashlar::{
     Element, Geometry, GridBack, Part, Pose, Side, ThingLook, ThingMeta, ValidationError, ZoneId,
 };
 use ashlar_things::{
-    Disposition, Dressed, Dressing, Family, Kit, ParamSpec, Placement, StateSpec, Thing,
-    ThingClass, ThingRequest, apply, by_hand, dress,
+    ApplyOptions, Disposition, Dressed, Dressing, Exposure, Family, Kit, ParamSpec, Placement,
+    StateSpec, Thing, ThingClass, ThingRequest, Twin, apply, apply_with, by_hand, dress,
 };
 
 /// A cloth laid flat: a 3 x 3 grid thickened by 2 mm, and a box beside it.
@@ -411,4 +411,229 @@ fn a_slot_the_building_does_not_bind_is_refused_by_path() {
     )
     .expect_err("no binding for the cup's slot");
     assert_eq!(error.path, "things[a].materials[box]");
+}
+
+/// Two books of one request by hand in a room, `in` and `out`.
+fn two_books(house: &common::House) -> Vec<Placement> {
+    let room = house.rooms[0].id.clone();
+    ["in", "out"]
+        .into_iter()
+        .map(|id| {
+            by_hand(
+                id,
+                "test:book",
+                ThingRequest::seeded(3),
+                Pose::at([1.0, 1.0, 1.0]),
+                Some(&room),
+            )
+        })
+        .collect()
+}
+
+fn applied_with(
+    house: &common::House,
+    placements: &[Placement],
+    exposure: &dyn Fn(&Placement) -> Exposure,
+    twins: &dyn Fn(&Placement, &ThingMeta) -> Vec<Twin>,
+    dispose: &dyn Fn(&Placement, &ThingMeta) -> Disposition,
+) -> Result<Dressed, ValidationError> {
+    apply_with(
+        house.building.clone(),
+        placements,
+        &kit(),
+        &house.rooms,
+        &ApplyOptions {
+            dir: "",
+            exposure,
+            twins,
+        },
+        dispose,
+    )
+}
+
+#[test]
+fn an_indoor_and_an_open_placement_of_one_variant_name_two_files() {
+    let house = common::house(HouseSize::ALL[0], 1);
+    let placed = two_books(&house);
+    let exposure = |p: &Placement| {
+        if p.id.as_str() == "in" {
+            Exposure::indoors(0.04)
+        } else {
+            Exposure::OPEN
+        }
+    };
+    let dressed = applied_with(&house, &placed, &exposure, &|_, _| Vec::new(), &|_, _| {
+        Disposition::Instanced
+    })
+    .expect("applies");
+    let things = dressed.building.things();
+    assert_ne!(things[0].asset, things[1].asset);
+    assert_eq!(dressed.files.len(), 2);
+    // The indoor file sees 4 % of the sky on every element; the open one is as made.
+    let sky = |file: &ashlar::ThingFile| {
+        file.building.recipe().parts[0]
+            .elements
+            .iter()
+            .map(|e| e.occlusion.map(|o| o.sky))
+            .collect::<Vec<_>>()
+    };
+    assert!(sky(&dressed.files[0]).iter().all(|s| *s == Some(0.04)));
+    assert!(sky(&dressed.files[1]).iter().all(Option::is_none));
+    // Each placement the same twice names the same file.
+    let again = applied_with(&house, &placed, &exposure, &|_, _| Vec::new(), &|_, _| {
+        Disposition::Instanced
+    })
+    .expect("applies");
+    assert_eq!(again.building, dressed.building);
+}
+
+#[test]
+fn an_open_placement_keeps_applys_digest() {
+    let house = common::house(HouseSize::ALL[0], 1);
+    let placed = vec![two_books(&house).remove(1)];
+    let dressed = applied_with(
+        &house,
+        &placed,
+        &|_| Exposure::OPEN,
+        &|_, _| Vec::new(),
+        &|_, _| Disposition::Unique,
+    )
+    .expect("applies");
+    // The digest `the_digest_is_stable_across_runs` holds for the same request.
+    assert_eq!(
+        dressed.building.things()[0].asset,
+        "test-book/4f97d0f95a400500.ashlar"
+    );
+    let plain = apply(
+        house.building.clone(),
+        &placed,
+        &kit(),
+        &house.rooms,
+        "",
+        &|_, _| Disposition::Unique,
+    )
+    .expect("applies");
+    assert_eq!(plain.building, dressed.building);
+    assert_eq!(plain.files[0].path, dressed.files[0].path);
+}
+
+#[test]
+fn a_twin_is_written_beside_its_file_at_the_suffix_path() {
+    let house = common::house(HouseSize::ALL[0], 1);
+    let placed = two_books(&house);
+    let twins = |_: &Placement, meta: &ThingMeta| {
+        if meta.kind == "book" {
+            vec![Twin {
+                suffix: "open".into(),
+                state: std::collections::BTreeMap::from([("state".into(), "open".into())]),
+                exposure: None,
+            }]
+        } else {
+            Vec::new()
+        }
+    };
+    let dressed = applied_with(&house, &placed, &|_| Exposure::OPEN, &twins, &|_, _| {
+        Disposition::Instanced
+    })
+    .expect("applies");
+    // One file for the variant both books share, then its twin, each once.
+    let paths: Vec<&str> = dressed.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths.len(), 2, "{paths:?}");
+    let own = dressed.building.things()[0].asset.clone();
+    assert_eq!(paths[0], own);
+    assert_eq!(paths[1], own.replace(".ashlar", "@open.ashlar"));
+    assert_eq!(
+        dressed.files[1].meta.state.get("state").map(String::as_str),
+        Some("open")
+    );
+    assert!(!dressed.files[0].meta.state.contains_key("state"));
+    // The twin's thing is the request in its state: an open book is wider than it is tall.
+    let [lo, hi] = dressed.files[1].meta.bounds;
+    assert!(hi[0] - lo[0] > hi[1] - lo[1]);
+}
+
+#[test]
+fn a_merged_thing_on_a_loose_host_is_refused() {
+    let house = common::house(HouseSize::ALL[0], 1);
+    let room = house.rooms[0].id.clone();
+    let host = by_hand(
+        "hand/chest",
+        "test:chest",
+        ThingRequest::seeded(4),
+        Pose::at([1.0, 0.0, 1.0]),
+        Some(&room),
+    );
+    let on = Placement {
+        host: Some("hand/chest".into()),
+        socket: Some("inside".into()),
+        ..by_hand(
+            "hand/chest/inside/cup#0",
+            "test:cup",
+            ThingRequest::seeded(1),
+            Pose::at([1.0, 0.02, 1.2]),
+            Some(&room),
+        )
+    };
+    let placed = vec![host, on];
+    let loose_host = |p: &Placement, _: &ThingMeta| {
+        if p.host.is_some() {
+            Disposition::Merged
+        } else {
+            Disposition::Unique
+        }
+    };
+    let error = applied_with(
+        &house,
+        &placed,
+        &|_| Exposure::OPEN,
+        &|_, _| Vec::new(),
+        &loose_host,
+    )
+    .expect_err("the cup would hang in the air once the chest is taken");
+    assert_eq!(error.path, "things[hand/chest/inside/cup#0].host");
+    // Merged on a merged host, or loose on a loose one, is fine.
+    applied_with(
+        &house,
+        &placed,
+        &|_| Exposure::OPEN,
+        &|_, _| Vec::new(),
+        &|_, _| Disposition::Merged,
+    )
+    .expect("both merged");
+    applied_with(
+        &house,
+        &placed,
+        &|_| Exposure::OPEN,
+        &|_, _| Vec::new(),
+        &|_, _| Disposition::Instanced,
+    )
+    .expect("both loose");
+}
+
+#[test]
+fn an_exposure_class_is_cooked_into_the_files_ladder() {
+    let house = common::house(HouseSize::ALL[0], 1);
+    let placed = vec![two_books(&house).remove(1)];
+    let outdoors = Exposure {
+        sky: 1.0,
+        class: Some(ThingClass::outdoor()),
+    };
+    let dressed = applied_with(
+        &house,
+        &placed,
+        &|_| outdoors.clone(),
+        &|_, _| Vec::new(),
+        &|_, _| Disposition::Instanced,
+    )
+    .expect("applies");
+    let file = &dressed.files[0];
+    let (ladder, shadows) = ThingClass::outdoor().ladder();
+    assert_eq!(file.ladder, ladder);
+    assert_eq!(file.shadows, shadows);
+    assert_eq!(file.shadows, [true, false, false]);
+    assert_eq!(file.meta.class, "outdoor");
+    let thing = &dressed.building.things()[0];
+    assert_eq!((thing.class.as_str(), thing.reach), ("outdoor", 50.0));
+    // A class is part of the digest even under the open sky.
+    assert_ne!(thing.asset, "test-book/4f97d0f95a400500.ashlar");
 }

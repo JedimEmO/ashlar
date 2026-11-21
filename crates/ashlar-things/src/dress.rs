@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use ashlar::furnish::{FurnishRoom, Furnished, FurnishedRoom, Placed, RoomKind};
 use ashlar::glam::{DVec2, DVec3};
 use ashlar::{Building, Part, Pose, SocketSurface, ValidationError};
+
+use crate::arrange::Arranged;
 use serde::{Deserialize, Serialize};
 
 use crate::arrange::{
@@ -70,7 +72,9 @@ pub struct DressRule {
     pub id: String,
     /// The catalogue item it dresses (`bookshelf`), or `*` for any with the socket.
     pub host: String,
-    /// The socket, or a prefix ending in `-` for every `shelf-0`, `shelf-1` ...
+    /// The socket, or a prefix ending in `-` for every `shelf-0`, `shelf-1` ... For an
+    /// [`Arrangement::Hang`], the prefix of the host's hook sockets (`hook-` for `hook-0`),
+    /// which need no surface.
     pub socket: String,
     /// Room kinds; empty is any.
     pub rooms: Vec<RoomKind>,
@@ -172,6 +176,43 @@ pub fn dress(
                 let Some(part) = parts.get(placed.part.as_str()) else {
                     continue;
                 };
+                if is_hang(&rule.arrangement) {
+                    let hooks = hook_frames(
+                        part.sockets.iter().map(|s| (s.id.as_str(), s.pose)),
+                        &rule.socket,
+                    );
+                    if hooks.is_empty() {
+                        continue;
+                    }
+                    let host = short_host(placed);
+                    let prefix =
+                        ThingId::new(format!("{host}/{}/{}", hook_stem(&rule.socket), rule.id));
+                    let mut rng = prefix.stream(dressing.seed);
+                    if !rng.chance(rule.chance * dressing.density) {
+                        continue;
+                    }
+                    for (socket, item) in
+                        hung(&rule.arrangement, &hooks, kit, dressing.tidiness, &mut rng)?
+                    {
+                        let Some(family) = kit.get(&item.role) else {
+                            continue;
+                        };
+                        let id = ThingId::new(format!("{}#{}", prefix.as_str(), item.index));
+                        id.check(&format!("things[{id}].id"))?;
+                        placements.push(Placement {
+                            id,
+                            family: family.id().to_owned(),
+                            request: item.request,
+                            look: item.look,
+                            pose: placed.pose.compose(item.pose),
+                            room: Some(room.id.clone()),
+                            host: Some(placed.instance.clone()),
+                            socket: Some(socket),
+                            source: Source::Rule(rule.id.clone()),
+                        });
+                    }
+                    continue;
+                }
                 for socket in &part.sockets {
                     let Some(surface) = &socket.surface else {
                         continue;
@@ -190,6 +231,7 @@ pub fn dress(
                     let mut around = Around {
                         seats: seats(part, socket.pose, &rule.arrangement),
                         taken: taken.get(&key).cloned().unwrap_or_default(),
+                        hooks: Vec::new(),
                     };
                     around.taken.extend(standing_on(room, placed, world));
                     let arranged = arrange_around(
@@ -233,9 +275,66 @@ pub fn dress(
     Ok(placements)
 }
 
+/// Whether an arrangement hangs things from hooks rather than standing them on a surface.
+pub(crate) fn is_hang(arrangement: &Arrangement) -> bool {
+    matches!(arrangement, Arrangement::Hang { .. })
+}
+
+/// The hooks among `sockets` named `{prefix}{n}`, in order of `n`, in the frame the sockets
+/// are given in.
+pub(crate) fn hook_frames<'a>(
+    sockets: impl IntoIterator<Item = (&'a str, Pose)>,
+    prefix: &str,
+) -> Vec<(String, Pose)> {
+    let mut found: Vec<(u32, String, Pose)> = sockets
+        .into_iter()
+        .filter_map(|(id, pose)| {
+            let n = id.strip_prefix(prefix)?.parse::<u32>().ok()?;
+            Some((n, id.to_owned(), pose))
+        })
+        .collect();
+    found.sort_by_key(|(n, _, _)| *n);
+    found.into_iter().map(|(_, id, pose)| (id, pose)).collect()
+}
+
+/// A hook prefix as it stands in an id: `peg-` is `peg`.
+pub(crate) fn hook_stem(prefix: &str) -> &str {
+    let stem = prefix.trim_end_matches('-');
+    if stem.is_empty() { "hooks" } else { stem }
+}
+
+/// A hang arrangement over `hooks` (frames in the host's frame), each thing with the hook
+/// socket it hangs from.
+pub(crate) fn hung(
+    arrangement: &Arrangement,
+    hooks: &[(String, Pose)],
+    kit: &Kit,
+    tidiness: f64,
+    rng: &mut crate::id::SplitMix64,
+) -> Result<Vec<(String, Arranged)>, ValidationError> {
+    let around = Around {
+        hooks: hooks.iter().map(|(_, pose)| *pose).collect(),
+        ..Around::default()
+    };
+    // A hung thing is not kept to a surface: this one only stands in for the host's frame.
+    let frame = SocketSurface::new([1.0, 1.0]);
+    let arranged = arrange_around(arrangement, &frame, &around, kit, tidiness, rng)?;
+    Ok(arranged
+        .into_iter()
+        .filter_map(|item| {
+            let point = kit.get(&item.role)?.hook(&item.request)?;
+            let at = item.pose.transform_point(DVec3::from_array(point));
+            let (socket, _) = hooks
+                .iter()
+                .find(|(_, pose)| pose.translation.distance(at) < 1e-9)?;
+            Some((socket.clone(), item))
+        })
+        .collect())
+}
+
 /// Whether a rule's socket names this one: equal, or a prefix ending in `-` followed by
 /// something.
-fn socket_matches(rule: &str, socket: &str) -> bool {
+pub(crate) fn socket_matches(rule: &str, socket: &str) -> bool {
     if rule.ends_with('-') {
         socket.len() > rule.len() && socket.starts_with(rule)
     } else {
@@ -244,7 +343,7 @@ fn socket_matches(rule: &str, socket: &str) -> bool {
 }
 
 /// Whether a surface takes a thing of this kind.
-fn takes(surface: &SocketSurface, kind: &str) -> bool {
+pub(crate) fn takes(surface: &SocketSurface, kind: &str) -> bool {
     surface.holds.is_empty() || surface.holds.iter().any(|tag| tag == "any" || tag == kind)
 }
 
@@ -294,6 +393,47 @@ fn standing_on(room: &FurnishedRoom, host: &Placed, world: Pose) -> Vec<[[f64; 2
         .collect()
 }
 
+/// Where a host's socket is, building frame, and its surface (`None` for a hook): on an
+/// instance's part, or on a placed thing as its family makes it. `None` for a host that is
+/// neither; `Some(None)` for a host without the socket.
+#[allow(
+    clippy::option_option,
+    reason = "no host, and a host without the socket, are refused at different paths"
+)]
+fn host_socket(
+    host: &str,
+    socket: &str,
+    placements: &[Placement],
+    kit: &Kit,
+    building: &Building,
+) -> Option<Option<(Pose, Option<SocketSurface>)>> {
+    if let Some(instance) = building.instance(host) {
+        let found = building
+            .part(&instance.part)
+            .and_then(|part| part.sockets.iter().find(|s| s.id == socket))
+            .map(|s| (instance.pose.compose(s.pose), s.surface.clone()));
+        return Some(found);
+    }
+    let other = placements.iter().find(|p| p.id.as_str() == host)?;
+    let Some(family) = kit.get(&other.family) else {
+        return Some(None);
+    };
+    if let Some((_, pose, surface)) = family
+        .surfaces(&other.request)
+        .into_iter()
+        .find(|(id, _, _)| id == socket)
+    {
+        return Some(Some((other.pose.compose(pose), Some(surface))));
+    }
+    Some(
+        family
+            .make(&other.request)
+            .ok()
+            .and_then(|thing| thing.part.sockets.into_iter().find(|s| s.id == socket))
+            .map(|s| (other.pose.compose(s.pose), None)),
+    )
+}
+
 /// A surface placement a game asks for: an arrangement on one socket of one instance.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SurfaceRequest {
@@ -301,7 +441,8 @@ pub struct SurfaceRequest {
     pub id: String,
     /// The instance whose part has the socket.
     pub host: String,
-    /// A socket of that part with a surface.
+    /// A socket of that part with a surface, or for an [`Arrangement::Hang`] the prefix of
+    /// its hook sockets.
     pub socket: String,
     /// How the things sit.
     pub arrangement: Arrangement,
@@ -319,6 +460,10 @@ pub struct SurfaceRequest {
 /// At `surface[{id}].host`, an instance the building does not have; at
 /// `surface[{id}].socket`, a socket its part does not have or one with no surface; what
 /// [`arrange`](crate::arrange()) refuses; an id that does not [check](ThingId::check).
+#[allow(
+    clippy::too_many_lines,
+    reason = "a surface and a hang arm, each placing its things"
+)]
 pub fn on_surface(
     building: &Building,
     request: &SurfaceRequest,
@@ -337,6 +482,55 @@ pub fn on_surface(
             "the instance's part is missing".into(),
         )
     })?;
+    check_arrangement(&request.arrangement, kit, &format!("{path}.arrangement"))?;
+    if is_hang(&request.arrangement) {
+        let hooks = hook_frames(
+            part.sockets.iter().map(|s| (s.id.as_str(), s.pose)),
+            &request.socket,
+        );
+        if hooks.is_empty() {
+            return Err(refused(
+                &format!("{path}.socket"),
+                format!("the part has no hooks named {:?}{{n}}", request.socket),
+            ));
+        }
+        let prefix = ThingId::new(format!(
+            "{}/{}/{}",
+            request.host,
+            hook_stem(&request.socket),
+            request.id
+        ));
+        let mut rng = prefix.stream(request.seed);
+        let mut placements = Vec::new();
+        for (socket, item) in hung(
+            &request.arrangement,
+            &hooks,
+            kit,
+            request.tidiness,
+            &mut rng,
+        )? {
+            let Some(family) = kit.get(&item.role) else {
+                continue;
+            };
+            let pose = instance.pose.compose(item.pose);
+            let id = ThingId::new(format!("{}#{}", prefix.as_str(), item.index));
+            id.check(&format!("things[{id}].id"))?;
+            placements.push(Placement {
+                id,
+                family: family.id().to_owned(),
+                request: item.request,
+                look: item.look,
+                pose,
+                room: building
+                    .room_at(pose.translation)
+                    .map(|room| room.id.clone()),
+                host: Some(request.host.clone()),
+                socket: Some(socket),
+                source: Source::Surface(request.id.clone()),
+            });
+        }
+        return Ok(placements);
+    }
     let Some((socket, surface)) = part
         .sockets
         .iter()
@@ -348,7 +542,6 @@ pub fn on_surface(
             format!("the part has no socket {:?} with a surface", request.socket),
         ));
     };
-    check_arrangement(&request.arrangement, kit, &format!("{path}.arrangement"))?;
     let prefix = ThingId::new(format!(
         "{}/{}/{}",
         request.host, request.socket, request.id
@@ -358,6 +551,7 @@ pub fn on_surface(
     let around = Around {
         seats: seats(part, socket.pose, &request.arrangement),
         taken: Vec::new(),
+        hooks: Vec::new(),
     };
     let arranged = arrange_around(
         &request.arrangement,
@@ -483,18 +677,29 @@ impl Overrides for Vec<Placement> {
 
 /// Refuse what a placement list must not do: two ids alike (`things[{id}]`), a family the
 /// kit lacks, a thing standing on a room's floor inside a keep-out quad of its
-/// `FurnishedRoom` (door approach, swing or band), or outside its host socket's surface.
+/// `FurnishedRoom` (door approach, swing or band), outside its host socket's surface, or
+/// off its host's hook.
 ///
 /// `building` is the building the things go in, its furniture placed, so a host socket is
-/// found by instance and part; `rooms` are the furnishing's rooms, for their keep-out quads
-/// (empty for a building nobody furnished).
+/// found by instance and part. A host that is no instance may be another placement's id: a
+/// crock on a shelf the wall rules hung. Its socket is found through that placement's
+/// family, [`Family::surfaces`](crate::Family::surfaces) for a surface and the made part's
+/// sockets for a hook, at its pose. A hung thing is held to have its
+/// [`Family::hook`](crate::Family::hook) point on the hook's origin within 1 mm. `rooms` are
+/// the furnishing's rooms, for their keep-out quads (empty for a building nobody furnished);
+/// the keep-out check holds for every placement on a floor, whatever made it.
 ///
 /// # Errors
 ///
 /// At `things[{id}].id`, a malformed or repeated id; `.family`, a family the kit lacks;
 /// `.request`, a state or wear the family refuses; `.host` or `.socket`, a host or socket
-/// the building does not have, or a thing outside its socket's surface or over its
-/// headroom (1 mm slack); `.pose`, a thing on a room's floor in a kept-out quad.
+/// the building and the list do not have, a thing outside its socket's surface or over its
+/// headroom (1 mm slack), or one off its hook; `.pose`, a thing on a room's floor in a
+/// kept-out quad.
+#[allow(
+    clippy::too_many_lines,
+    reason = "checks every placement on its host, its hook and its floor"
+)]
 pub fn check(
     placements: &[Placement],
     kit: &Kit,
@@ -523,35 +728,46 @@ pub fn check(
         let footprint = family.footprint(&placement.request);
         match (&placement.host, &placement.socket) {
             (Some(host), Some(socket)) => {
-                let instance = building.instance(host).ok_or_else(|| {
-                    refused(
-                        &format!("{path}.host"),
-                        format!("the building has no instance {host:?}"),
-                    )
-                })?;
-                let found = building
-                    .part(&instance.part)
-                    .and_then(|part| part.sockets.iter().find(|s| &s.id == socket))
-                    .and_then(|s| s.surface.as_ref().map(|surface| (s.pose, surface)));
-                let Some((pose, surface)) = found else {
+                let Some(found) = host_socket(host, socket, placements, kit, building) else {
                     return Err(refused(
-                        &format!("{path}.socket"),
-                        format!("the host's part has no socket {socket:?} with a surface"),
+                        &format!("{path}.host"),
+                        format!("the building has no instance or thing {host:?}"),
                     ));
                 };
-                let local = instance
-                    .pose
-                    .compose(pose)
-                    .inverse()
-                    .compose(placement.pose);
-                if !fits_within(footprint, local, surface, SURFACE_SLACK) {
-                    return Err(refused(
-                        &format!("{path}.socket"),
-                        format!(
-                            "the thing stands outside the surface of {host}'s socket {socket} or \
-                             over its headroom"
-                        ),
-                    ));
+                match found {
+                    None => {
+                        return Err(refused(
+                            &format!("{path}.socket"),
+                            format!("the host has no socket {socket:?} with a surface or a hook"),
+                        ));
+                    }
+                    Some((world, Some(surface))) => {
+                        let local = world.inverse().compose(placement.pose);
+                        if !fits_within(footprint, local, &surface, SURFACE_SLACK) {
+                            return Err(refused(
+                                &format!("{path}.socket"),
+                                format!(
+                                    "the thing stands outside the surface of {host}'s socket \
+                                     {socket} or over its headroom"
+                                ),
+                            ));
+                        }
+                    }
+                    Some((world, None)) => {
+                        let hangs = family.hook(&placement.request).is_some_and(|point| {
+                            placement
+                                .pose
+                                .transform_point(DVec3::from_array(point))
+                                .distance(world.translation)
+                                <= SURFACE_SLACK
+                        });
+                        if !hangs {
+                            return Err(refused(
+                                &format!("{path}.socket"),
+                                format!("the thing does not hang from {host}'s hook {socket}"),
+                            ));
+                        }
+                    }
                 }
             }
             (None, None) => {}

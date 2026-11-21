@@ -1,7 +1,7 @@
 //! Semantic, serialisable 3D spine curves (`Spine3D`) for sweeps, lofts,
 //! cables, sagging catenary chains, banners, arches, and spiral ironwork.
 
-use std::f64::consts::TAU;
+use std::f64::consts::{PI, TAU};
 
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
@@ -149,6 +149,104 @@ impl Spine3D {
             turns,
             segments,
         }
+    }
+
+    /// A polyline through `corners` with every interior corner rounded by a circular arc of
+    /// `radius` in `segments` steps, tangent to both legs: a conduit, a bracket, a bail.
+    /// Returns [`Spine3D::Polyline`], so it serialises and hashes as any polyline does.
+    ///
+    /// A corner whose legs run on in one line is left as it is. Where two arcs share a leg
+    /// and each takes exactly half of it, they meet in one point.
+    ///
+    /// ```
+    /// use ashlar::Spine3D;
+    /// // A bracket: up a wall, then out from it, its elbow rounded at 2 cm.
+    /// let bracket = Spine3D::filleted([[0.0, 0.0, 0.0], [0.0, 0.2, 0.0], [0.0, 0.2, 0.15]], 0.02, 6)?;
+    /// assert_eq!(bracket.evaluate("bracket")?.len(), 2 + 7);
+    /// # Ok::<(), ashlar::ValidationError>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// At `spine.filleted`: fewer than two corners, a non-finite point, `radius <= 0`,
+    /// `segments == 0`, two corners closer than 1e-9, or an arc that needs more of a leg than
+    /// half its length (`spine.filleted[{k}]`, `k` the corner).
+    pub fn filleted(
+        corners: impl IntoIterator<Item = [f64; 3]>,
+        radius: f64,
+        segments: u32,
+    ) -> Result<Self, ValidationError> {
+        const PATH: &str = "spine.filleted";
+        let corners: Vec<DVec3> = corners.into_iter().map(DVec3::from_array).collect();
+        require(
+            corners.len() >= 2,
+            PATH,
+            "a filleted spine needs at least two corners",
+        )?;
+        require(
+            corners.iter().all(|p| p.is_finite()),
+            PATH,
+            "a filleted spine's corners must be finite",
+        )?;
+        require(
+            radius.is_finite() && radius > 0.0,
+            PATH,
+            "a fillet's radius must be finite and positive",
+        )?;
+        require(segments > 0, PATH, "a fillet needs at least one segment")?;
+        require(
+            corners
+                .windows(2)
+                .all(|pair| pair[0].distance(pair[1]) > 1e-9),
+            PATH,
+            "two corners of a filleted spine coincide",
+        )?;
+        let mut points: Vec<DVec3> = vec![corners[0]];
+        let push = |points: &mut Vec<DVec3>, p: DVec3| {
+            if points.last().is_none_or(|last| last.distance(p) > 1e-9) {
+                points.push(p);
+            }
+        };
+        for k in 1..corners.len() - 1 {
+            let at = corners[k];
+            let (back, on) = (corners[k - 1] - at, corners[k + 1] - at);
+            let (u, v) = (back.normalize(), on.normalize());
+            // The turn between the legs: zero where they run on in one line.
+            let turn = PI - u.dot(v).clamp(-1.0, 1.0).acos();
+            if turn < 1e-9 {
+                push(&mut points, at);
+                continue;
+            }
+            let path = format!("{PATH}[{k}]");
+            require(
+                turn < PI - 1e-9,
+                &path,
+                "a filleted spine doubles back on itself at this corner",
+            )?;
+            // The legs meet at `PI - turn`; the arc touches each `tangent` from the corner.
+            let tangent = radius * (turn * 0.5).tan();
+            require(
+                tangent <= back.length() * 0.5 + 1e-12 && tangent <= on.length() * 0.5 + 1e-12,
+                &path,
+                &format!(
+                    "a fillet of radius {radius} needs {tangent:.6} m of each leg, more than half \
+                     of one"
+                ),
+            )?;
+            let centre = at + (u + v).normalize() * (radius / (turn * 0.5).cos());
+            let (from, to) = (at + u * tangent - centre, at + v * tangent - centre);
+            let sin = turn.sin();
+            for step in 0..=segments {
+                let t = f64::from(step) / f64::from(segments);
+                // Slerp between the two radii: on the circle at every step.
+                let p = centre + (from * ((1.0 - t) * turn).sin() + to * (t * turn).sin()) / sin;
+                push(&mut points, p);
+            }
+        }
+        push(&mut points, corners[corners.len() - 1]);
+        Ok(Self::Polyline {
+            points: points.iter().map(DVec3::to_array).collect(),
+        })
     }
 
     /// Return a LOD-scaled copy with curve subdivision counts multiplied by

@@ -13,7 +13,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use ashlar::{Part, ThingMeta, ValidationError};
+use ashlar::{Part, Pose, SocketSurface, ThingMeta, ValidationError};
 use serde::{Deserialize, Serialize};
 
 use crate::class::ThingClass;
@@ -25,6 +25,11 @@ pub const REST: &str = "rest";
 pub const UPRIGHT: &str = "upright";
 /// [`REST`] for a thing lying in a stack: a book on its back board, spine toward +Z.
 pub const FLAT: &str = "flat";
+/// [`REST`] for a thing standing on one end, tipped against a wall by
+/// [`Arrangement::Lean`](crate::Arrangement::Lean).
+pub const LEANING: &str = "lean";
+/// [`REST`] for a thing hung from its hook.
+pub const HUNG: &str = "hung";
 
 /// A parameter value a family reads.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -343,6 +348,35 @@ pub trait Family: Send + Sync {
     ///
     /// A request the family refuses, by path, or a part that does not validate.
     fn make(&self, request: &ThingRequest) -> Result<Thing, ValidationError>;
+
+    /// Where the thing hangs from, in its own frame: a cloak's loop, a lantern's ring, a tool's
+    /// hole. `None` (the default) for a thing that does not hang.
+    /// [`Arrangement::Hang`](crate::Arrangement::Hang) puts this point on the hook socket's
+    /// origin.
+    fn hook(&self, request: &ThingRequest) -> Option<[f64; 3]> {
+        let _ = request;
+        None
+    }
+
+    /// The sockets with surfaces the made thing offers, in its own frame. The default makes the
+    /// thing and reads its part's sockets, and a thing that cannot be made offers none; a
+    /// family whose `make` is costly overrides it.
+    fn surfaces(&self, request: &ThingRequest) -> Vec<(String, Pose, SocketSurface)> {
+        self.make(request).map_or_else(
+            |_| Vec::new(),
+            |thing| {
+                thing
+                    .part
+                    .sockets
+                    .into_iter()
+                    .filter_map(|socket| {
+                        let surface = socket.surface?;
+                        Some((socket.id, socket.pose, surface))
+                    })
+                    .collect()
+            },
+        )
+    }
 }
 
 /// What a family makes. The part's origin is the middle of its footprint's back edge at its
@@ -364,6 +398,7 @@ pub struct Thing {
 pub struct Kit {
     families: BTreeMap<String, Arc<dyn Family>>,
     roles: BTreeMap<String, String>,
+    params: BTreeMap<String, BTreeMap<String, Value>>,
 }
 
 impl std::fmt::Debug for Kit {
@@ -371,6 +406,7 @@ impl std::fmt::Debug for Kit {
         f.debug_struct("Kit")
             .field("families", &self.families.keys().collect::<Vec<_>>())
             .field("roles", &self.roles)
+            .field("params", &self.params)
             .finish()
     }
 }
@@ -402,6 +438,25 @@ impl Kit {
     pub fn role(mut self, role: &str, family: &str) -> Self {
         self.roles.insert(role.to_owned(), family.to_owned());
         self
+    }
+
+    /// The kit with `params` set on every request it draws for `role` before the request's own
+    /// draws: `tool = axe` for the role `axe`, `ware = wood` for a poor household's `cup`. A
+    /// param the arrangement sets itself (none today) wins. Called again for one role, the
+    /// params merge, the later value of a name winning.
+    #[must_use]
+    pub fn role_params(mut self, role: &str, params: BTreeMap<String, Value>) -> Self {
+        self.params
+            .entry(role.to_owned())
+            .or_default()
+            .extend(params);
+        self
+    }
+
+    /// The params `role` is given, if any.
+    #[must_use]
+    pub fn params_of(&self, role: &str) -> Option<&BTreeMap<String, Value>> {
+        self.params.get(role)
     }
 
     /// A family by role, then by id.

@@ -3,6 +3,9 @@
 //! [`ashlar::Shape::Grid`], a closed solid made from a grid of points, so what
 //! the kernel, the cache key and the level-of-detail ladder see is plain data.
 //!
+//! [`hang()`] is a drape held by a rod, a line, a frame or a hook, with a ladder of calmer
+//! tries for a sheet that folds through itself.
+//!
 //! [`drape()`] relaxes a sheet of particles under gravity by position-based
 //! dynamics, once, when the content step cooks. [`cushion()`] is closed form: a
 //! rounded plan, a crown, a seam, pinched ears, dents and button tufts. Both
@@ -36,6 +39,8 @@
 
 pub mod cushion;
 pub mod drape;
+pub mod hang;
 
 pub use cushion::{CushionSpec, Dent, cushion};
 pub use drape::{ClothSpec, Collider, DrapeReport, Draped, Edge, Fold, Pin, Rumple, drape};
+pub use hang::{HangSpec, Hold, Weight, hang, hang_ladder};

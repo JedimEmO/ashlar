@@ -9,13 +9,19 @@
 //! Every pose keeps the thing's whole footprint box inside the surface and under its
 //! headroom; a thing that does not fit is left out, never shrunk.
 
+#![allow(
+    clippy::many_single_char_names,
+    clippy::similar_names,
+    reason = "plan points, corners and sizes, named as the drawings name them"
+)]
+
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
 
 use ashlar::glam::{DQuat, DVec2, DVec3};
 use ashlar::{Pose, SocketSurface, ValidationError};
 
-use crate::family::{FLAT, Family, Kit, REST, ThingRequest, UPRIGHT};
+use crate::family::{FLAT, Family, HUNG, Kit, LEANING, REST, ThingRequest, UPRIGHT};
 use crate::id::SplitMix64;
 
 /// How far a row's book may stand off the back edge, before tidiness.
@@ -42,6 +48,12 @@ const ROW_FAILURES: u32 = 3;
 const SCATTER_TRIES: u32 = 16;
 /// Slack in every fit test, metres.
 const EPS: f64 = 1e-6;
+/// How close in height a piled thing's base is to a top under it to rest on it, metres.
+const ON_TOP: f64 = 0.002;
+/// The gap between two cells of a fill's grid, metres.
+const FILL_GAP: f64 = 0.005;
+/// The most a thing in a fill turns off true, radians, before tidiness.
+const FILL_TURN: f64 = 0.3;
 
 /// How several things sit on one surface.
 #[derive(Clone, Debug, PartialEq)]
@@ -98,6 +110,61 @@ pub enum Arrangement {
         /// The least distance between two things' middles, metres.
         spacing: f64,
     },
+    /// Things stacked without physics: the bottom layer packed along the back edge with `gap`,
+    /// each layer above set on two below, centred over their join, kept only when at least
+    /// `support` of its footprint lies on what is under it. Largest first in each layer. Sacks,
+    /// crates, bales, barrels. Each is asked in [`FLAT`] where its family says how it rests.
+    Pile {
+        /// Roles and their weights.
+        roles: Vec<(String, f64)>,
+        /// `[fewest, most]` drawn.
+        count: [u32; 2],
+        /// The most layers, the bottom one included: 1 to 4.
+        layers: u32,
+        /// `0..=1`: the least share of a thing's footprint that rests on what is under it.
+        support: f64,
+        /// `[min, max]` metres between neighbours in a layer; at least 1 mm.
+        gap: [f64; 2],
+    },
+    /// Things stood on their foot end and tipped back against the surface's back edge (a wall)
+    /// by an angle in `angle` (radians from upright), side by side with `gap`. Each is asked in
+    /// `rest = lean` ([`LEANING`]); the top's back edge touches the back plane within 2 mm,
+    /// the foot lies inside the surface, and the top stays under `clear`. Ladders, brooms,
+    /// tools, planks.
+    Lean {
+        /// Roles and their weights.
+        roles: Vec<(String, f64)>,
+        /// `[fewest, most]` drawn.
+        count: [u32; 2],
+        /// `[min, max]` radians from upright, within `[0, 0.6]`.
+        angle: [f64; 2],
+        /// `[min, max]` metres between neighbours; at least 1 mm.
+        gap: [f64; 2],
+    },
+    /// One thing at each of the host's sockets named `{hooks}{n}`, with the chance `chance` each,
+    /// asked in `rest = hung` ([`HUNG`]) with its [`Family::hook`] point on the socket's origin,
+    /// its back to the socket's -Z. A family with no hook is left out. The hooks come in
+    /// [`Around::hooks`]; a hung thing hangs below its hook and is not kept to the surface.
+    Hang {
+        /// Roles and their weights.
+        roles: Vec<(String, f64)>,
+        /// The prefix of the hook sockets: `peg-` for `peg-0`, `peg-1`.
+        hooks: String,
+        /// `0..=1`: the chance each hook is used.
+        chance: f64,
+    },
+    /// Small things packed inside a container's surface on a jittered grid; `heap` adds a second
+    /// layer in the first's hollows up to the surface's `clear`. Loaves in a basket, bottles in a
+    /// crate, goods on a stall. The second layer rests on the tops of the first, at the
+    /// corners where four (or two, at the side) of the grid's cells meet.
+    Fill {
+        /// Roles and their weights.
+        roles: Vec<(String, f64)>,
+        /// `[fewest, most]` drawn.
+        count: [u32; 2],
+        /// Whether a second layer is heaped on the first.
+        heap: bool,
+    },
 }
 
 /// One item of a place setting: a role and where it goes from the seat, metres, `[x, z]`.
@@ -141,6 +208,9 @@ pub struct Around {
     /// Plan quads already taken on the surface (a candle, an earlier rule's things),
     /// `[x, z]` in the surface's frame.
     pub taken: Vec<[[f64; 2]; 4]>,
+    /// The host's hook frames for [`Arrangement::Hang`], in the surface's frame, in hook
+    /// order.
+    pub hooks: Vec<Pose>,
 }
 
 /// Arrange on `surface`. `tidiness` (`0..=1`) scales every jitter, skew and lean down.
@@ -212,6 +282,23 @@ pub fn arrange_around(
             count,
             spacing,
         } => out.scatter(kit, roles, *count, *spacing, rng),
+        Arrangement::Pile {
+            roles,
+            count,
+            layers,
+            support,
+            gap,
+        } => out.pile(kit, roles, *count, *layers, *support, *gap, rng),
+        Arrangement::Lean {
+            roles,
+            count,
+            angle,
+            gap,
+        } => out.lean(kit, roles, *count, *angle, *gap, rng),
+        Arrangement::Hang { roles, chance, .. } => {
+            out.hang(kit, roles, &around.hooks, *chance, rng);
+        }
+        Arrangement::Fill { roles, count, heap } => out.fill(kit, roles, *count, *heap, rng),
     }
     Ok(out
         .placed
@@ -237,7 +324,11 @@ pub(crate) fn roles(arrangement: &Arrangement) -> Vec<&str> {
             .map(|item| item.role.as_str())
             .chain(centre.iter().map(String::as_str))
             .collect(),
-        Arrangement::Scatter { roles, .. } => roles.iter().map(|(role, _)| role.as_str()).collect(),
+        Arrangement::Scatter { roles, .. }
+        | Arrangement::Pile { roles, .. }
+        | Arrangement::Lean { roles, .. }
+        | Arrangement::Hang { roles, .. }
+        | Arrangement::Fill { roles, .. } => roles.iter().map(|(role, _)| role.as_str()).collect(),
     }
 }
 
@@ -254,7 +345,11 @@ pub(crate) fn thinned(arrangement: &Arrangement, density: f64) -> Arrangement {
     };
     let mut thinned = arrangement.clone();
     match &mut thinned {
-        Arrangement::Stack { count, .. } | Arrangement::Scatter { count, .. } => {
+        Arrangement::Stack { count, .. }
+        | Arrangement::Scatter { count, .. }
+        | Arrangement::Pile { count, .. }
+        | Arrangement::Lean { count, .. }
+        | Arrangement::Fill { count, .. } => {
             *count = scale(*count);
         }
         _ => {}
@@ -278,6 +373,11 @@ pub(crate) fn check(
     }
     let share = |v: f64| v.is_finite() && (0.0..=1.0).contains(&v);
     let metres = |v: f64| v.is_finite() && v >= 0.0;
+    let gaps = |[lo, hi]: [f64; 2]| lo.is_finite() && hi.is_finite() && lo >= 0.001 && lo <= hi;
+    let weighted = |roles: &[(String, f64)]| {
+        roles.iter().all(|(_, weight)| metres(*weight))
+            && roles.iter().any(|(_, weight)| *weight > 0.0)
+    };
     let ok = match arrangement {
         Arrangement::Row {
             fill,
@@ -304,12 +404,40 @@ pub(crate) fn check(
             roles,
             count,
             spacing,
+        } => count[0] <= count[1] && metres(*spacing) && weighted(roles),
+        Arrangement::Pile {
+            roles,
+            count,
+            layers,
+            support,
+            gap,
         } => {
             count[0] <= count[1]
-                && metres(*spacing)
-                && roles.iter().all(|(_, weight)| metres(*weight))
-                && roles.iter().any(|(_, weight)| *weight > 0.0)
+                && (1..=4).contains(layers)
+                && share(*support)
+                && gaps(*gap)
+                && weighted(roles)
         }
+        Arrangement::Lean {
+            roles,
+            count,
+            angle,
+            gap,
+        } => {
+            count[0] <= count[1]
+                && angle
+                    .iter()
+                    .all(|a| a.is_finite() && (0.0..=0.6).contains(a))
+                && angle[0] <= angle[1]
+                && gaps(*gap)
+                && weighted(roles)
+        }
+        Arrangement::Hang {
+            roles,
+            hooks,
+            chance,
+        } => !hooks.trim().is_empty() && share(*chance) && weighted(roles),
+        Arrangement::Fill { roles, count, .. } => count[0] <= count[1] && weighted(roles),
     };
     if ok {
         Ok(())
@@ -317,7 +445,7 @@ pub(crate) fn check(
         Err(refused(
             path,
             format!(
-                "shares and chances are within 0..=1, counts run fewest to most, distances are finite and not negative: {arrangement:?}"
+                "shares and chances are within 0..=1, counts run fewest to most, distances are finite and not negative, a pile has 1 to 4 layers, a lean leans 0 to 0.6 radians, gaps are at least 1 mm and some role weighs more than nothing: {arrangement:?}"
             ),
         ))
     }
@@ -434,14 +562,17 @@ struct Packing<'a> {
 }
 
 impl Packing<'_> {
-    /// A request for `family`, in `state` and resting as `rest` if the family declares how
-    /// it rests, and the draw its look is seeded by.
+    /// A request for `family` playing `role`, with the params the kit gives the role, in
+    /// `state` and resting as `rest` if the family declares how it rests, and the draw its
+    /// look is seeded by.
     ///
     /// The request's seed is the draw folded to the family's variants. However the game
     /// later draws the thing, merged, instanced or unique, it draws this request, so the
     /// footprint packed here is the size of what is drawn: a book stacked on a variant of
     /// another rests on that variant's top, not on the top of a book nobody made.
     fn request(
+        kit: &Kit,
+        role: &str,
         family: &dyn Family,
         state: &BTreeMap<String, String>,
         rest: Option<&str>,
@@ -449,6 +580,9 @@ impl Packing<'_> {
     ) -> (ThingRequest, u64) {
         let draw = rng.next_u64();
         let mut request = ThingRequest::seeded(draw % u64::from(family.variants().max(1)));
+        if let Some(params) = kit.params_of(role) {
+            request.params.clone_from(params);
+        }
         request.state.clone_from(state);
         if let Some(rest) = rest
             && family.states().iter().any(|spec| spec.name == REST)
@@ -530,7 +664,8 @@ impl Packing<'_> {
                 let mut height = 0.0;
                 let mut widest: f64 = 0.0;
                 for _ in 0..count {
-                    let (request, look) = Self::request(family.as_ref(), &none, Some(FLAT), rng);
+                    let (request, look) =
+                        Self::request(kit, role, family.as_ref(), &none, Some(FLAT), rng);
                     let footprint = family.footprint(&request);
                     let pose = Pose::at([start + footprint[0] * 0.5, height, back]);
                     if start + footprint[0] > limit || !self.free(footprint, pose, height == 0.0) {
@@ -546,7 +681,8 @@ impl Packing<'_> {
                     continue;
                 }
             }
-            let (request, look) = Self::request(family.as_ref(), &none, Some(UPRIGHT), rng);
+            let (request, look) =
+                Self::request(kit, role, family.as_ref(), &none, Some(UPRIGHT), rng);
             let footprint = family.footprint(&request);
             let start = x + spacing;
             if start + footprint[0] > limit + EPS {
@@ -567,7 +703,8 @@ impl Packing<'_> {
         if let Some((neighbour, below)) = last
             && rng.chance(lean * self.mess)
         {
-            let (request, look) = Self::request(family.as_ref(), &none, Some(UPRIGHT), rng);
+            let (request, look) =
+                Self::request(kit, role, family.as_ref(), &none, Some(UPRIGHT), rng);
             let footprint = family.footprint(&request);
             let angle = rng.range(LEAN_ANGLE[0], LEAN_ANGLE[1]);
             let [across, up, _] = footprint;
@@ -613,7 +750,8 @@ impl Packing<'_> {
         let none = BTreeMap::new();
         let mut items: Vec<(ThingRequest, [f64; 3], u64)> = (0..count)
             .map(|_| {
-                let (request, look) = Self::request(family.as_ref(), &none, Some(FLAT), rng);
+                let (request, look) =
+                    Self::request(kit, role, family.as_ref(), &none, Some(FLAT), rng);
                 let footprint = family.footprint(&request);
                 (request, footprint, look)
             })
@@ -666,7 +804,7 @@ impl Packing<'_> {
         let Some(family) = kit.get(role).cloned() else {
             return;
         };
-        let (request, look) = Self::request(family.as_ref(), state, None, rng);
+        let (request, look) = Self::request(kit, role, family.as_ref(), state, None, rng);
         let footprint = family.footprint(&request);
         let yaw = rng.range(-turn, turn) * self.mess;
         let spots = self.spots(rng);
@@ -695,7 +833,8 @@ impl Packing<'_> {
                 let Some(family) = kit.get(&item.role).cloned() else {
                     continue;
                 };
-                let (request, look) = Self::request(family.as_ref(), &none, None, rng);
+                let (request, look) =
+                    Self::request(kit, &item.role, family.as_ref(), &none, None, rng);
                 let footprint = family.footprint(&request);
                 let jitter = rng.range(-SETTING_TURN, SETTING_TURN) * self.mess;
                 let at = seat.transform_point(DVec3::new(item.at[0], 0.0, item.at[1]));
@@ -716,7 +855,7 @@ impl Packing<'_> {
         let drawn: Vec<(&str, ThingRequest, [f64; 3], u64)> = pieces
             .iter()
             .map(|(role, family)| {
-                let (request, look) = Self::request(family.as_ref(), &none, None, rng);
+                let (request, look) = Self::request(kit, role, family.as_ref(), &none, None, rng);
                 let footprint = family.footprint(&request);
                 (*role, request, footprint, look)
             })
@@ -780,7 +919,7 @@ impl Packing<'_> {
             else {
                 continue;
             };
-            let (request, look) = Self::request(family.as_ref(), &none, None, rng);
+            let (request, look) = Self::request(kit, role, family.as_ref(), &none, None, rng);
             let footprint = family.footprint(&request);
             let found = (0..SCATTER_TRIES).find_map(|_| {
                 let middle = DVec2::new(rng.range(-w * 0.5, w * 0.5), rng.range(-d * 0.5, d * 0.5));
@@ -796,4 +935,323 @@ impl Packing<'_> {
             }
         }
     }
+
+    #[allow(clippy::too_many_arguments, reason = "the pile's own five numbers")]
+    fn pile(
+        &mut self,
+        kit: &Kit,
+        roles: &[(String, f64)],
+        count: [u32; 2],
+        layers: u32,
+        support: f64,
+        gap: [f64; 2],
+        rng: &mut SplitMix64,
+    ) {
+        let mut items = drawn(kit, roles, count, Some(FLAT), rng);
+        // Largest first: the bottom layer takes them, and each layer above the next.
+        items.sort_by(|a, b| {
+            (b.footprint[0] * b.footprint[2]).total_cmp(&(a.footprint[0] * a.footprint[2]))
+        });
+        let [w, d] = self.surface.size;
+        let back = -d * 0.5;
+        let mut items = items.into_iter().peekable();
+        // The layer below: each thing's plan rectangle and its top.
+        let mut below: Vec<([DVec2; 2], f64)> = Vec::new();
+        let mut x = -w * 0.5;
+        let mut failures = 0;
+        while let Some(item) = items.peek() {
+            let spacing = if below.is_empty() {
+                0.0
+            } else {
+                gap[0] + (gap[1] - gap[0]) * rng.unit() * self.mess
+            };
+            let [a, u, _] = item.footprint;
+            let start = x + spacing;
+            if start + a > w * 0.5 + EPS || failures >= ROW_FAILURES {
+                break;
+            }
+            let pose = Pose::at([start + a * 0.5, 0.0, back]);
+            x = start + a;
+            if !self.free(item.footprint, pose, true) {
+                failures += 1;
+                continue;
+            }
+            let Some(item) = items.next() else { break };
+            below.push((rect(item.footprint, pose), u));
+            self.put(&item.role, item.request, item.look, item.footprint, pose);
+        }
+        let mut left: Vec<Drawn> = items.collect();
+        for _ in 1..layers {
+            let mut layer: Vec<([DVec2; 2], f64)> = Vec::new();
+            for pair in below.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                // Centred over the join, resting on the higher of the two.
+                let join = f64::midpoint(a.0[1].x, b.0[0].x);
+                let height = a.1.max(b.1);
+                let found = left.iter().position(|item| {
+                    let pose = Pose::at([join, height, back]);
+                    let own = rect(item.footprint, pose);
+                    let area = (own[1] - own[0]).element_product();
+                    let resting: f64 = below
+                        .iter()
+                        .filter(|(_, top)| (top - height).abs() <= ON_TOP)
+                        .map(|(under, _)| overlap(&own, under))
+                        .sum();
+                    area > 0.0
+                        && resting >= support * area - EPS
+                        && fits(item.footprint, pose, self.surface)
+                        && !layer.iter().any(|(other, _)| overlap(&own, other) > EPS)
+                });
+                let Some(at) = found else { continue };
+                let item = left.remove(at);
+                let pose = Pose::at([join, height, back]);
+                layer.push((rect(item.footprint, pose), height + item.footprint[1]));
+                self.put(&item.role, item.request, item.look, item.footprint, pose);
+            }
+            if layer.len() < 2 {
+                break;
+            }
+            below = layer;
+        }
+    }
+
+    fn lean(
+        &mut self,
+        kit: &Kit,
+        roles: &[(String, f64)],
+        count: [u32; 2],
+        angle: [f64; 2],
+        gap: [f64; 2],
+        rng: &mut SplitMix64,
+    ) {
+        let [w, d] = self.surface.size;
+        let back = -d * 0.5;
+        let mut x = -w * 0.5;
+        for item in drawn(kit, roles, count, Some(LEANING), rng) {
+            let tilt = rng.range(angle[0], angle[1]);
+            let spacing = if self.placed.is_empty() {
+                0.0
+            } else {
+                gap[0] + (gap[1] - gap[0]) * rng.unit()
+            };
+            let [a, u, _] = item.footprint;
+            let start = x + spacing;
+            if start + a > w * 0.5 + EPS {
+                break;
+            }
+            x = start + a;
+            // Tipped back about its foot's back edge, which stands far enough out that the
+            // top's back edge meets the back plane.
+            let pose = Pose {
+                translation: DVec3::new(start + a * 0.5, 0.0, back + u * tilt.sin()),
+                rotation: DQuat::from_rotation_x(-tilt),
+            };
+            if self.free(item.footprint, pose, true) {
+                self.put(&item.role, item.request, item.look, item.footprint, pose);
+            }
+        }
+    }
+
+    fn hang(
+        &mut self,
+        kit: &Kit,
+        roles: &[(String, f64)],
+        hooks: &[Pose],
+        chance: f64,
+        rng: &mut SplitMix64,
+    ) {
+        let none = BTreeMap::new();
+        for hook in hooks {
+            // Every hook draws the same whether or not it is used, so a hook added at the end
+            // moves no other.
+            let used = rng.chance(chance);
+            let Some((role, family)) = pick(kit, roles, rng) else {
+                continue;
+            };
+            let (request, look) = Self::request(kit, role, family.as_ref(), &none, Some(HUNG), rng);
+            if !used {
+                continue;
+            }
+            let Some(point) = family.hook(&request) else {
+                continue;
+            };
+            let footprint = family.footprint(&request);
+            let pose = hook.compose(Pose::at((-DVec3::from_array(point)).to_array()));
+            self.put(role, request, look, footprint, pose);
+        }
+    }
+
+    fn fill(
+        &mut self,
+        kit: &Kit,
+        roles: &[(String, f64)],
+        count: [u32; 2],
+        heap: bool,
+        rng: &mut SplitMix64,
+    ) {
+        let mut items = drawn(kit, roles, count, None, rng);
+        items.sort_by(|a, b| {
+            (b.footprint[0] * b.footprint[2]).total_cmp(&(a.footprint[0] * a.footprint[2]))
+        });
+        let [w, d] = self.surface.size;
+        let cell = items
+            .iter()
+            .map(|item| item.footprint[0].max(item.footprint[2]))
+            .fold(0.0, f64::max)
+            + FILL_GAP;
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a container's width in cells, clamped"
+        )]
+        let cells = |length: f64| ((length / cell).floor().clamp(1.0, 64.0)) as usize;
+        let (columns, rows) = (cells(w), cells(d));
+        #[allow(clippy::cast_precision_loss, reason = "a count of cells under 64")]
+        let middle = |k: usize, n: usize| (k as f64 - (n as f64 - 1.0) * 0.5) * cell;
+        // The cells in an order drawn from the stream, so a few things do not all crowd the
+        // back corner.
+        let mut order: Vec<(usize, usize)> = (0..rows)
+            .flat_map(|r| (0..columns).map(move |c| (c, r)))
+            .collect();
+        for k in (1..order.len()).rev() {
+            let j = usize::try_from(rng.next_u64() % (k as u64 + 1)).unwrap_or(0);
+            order.swap(k, j);
+        }
+        let mut cells_used = order.into_iter();
+        let mut bottom: Vec<(DVec2, [DVec2; 4], f64)> = Vec::new();
+        let mut left = Vec::new();
+        for item in items {
+            let [a, u, deep] = item.footprint;
+            let slack = ((cell - FILL_GAP - a.max(deep)) * 0.5).max(0.0);
+            let jitter = DVec2::new(rng.range(-1.0, 1.0), rng.range(-1.0, 1.0)) * slack * self.mess;
+            let yaw = rng.range(-FILL_TURN, FILL_TURN) * self.mess;
+            let mut put = false;
+            for (c, r) in cells_used.by_ref() {
+                let at = DVec2::new(middle(c, columns), middle(r, rows));
+                let pose = [(at + jitter, yaw), (at, 0.0)]
+                    .into_iter()
+                    .map(|(p, turn)| centred(item.footprint, DVec3::new(p.x, 0.0, p.y), turn))
+                    .find(|pose| self.free(item.footprint, *pose, true));
+                if let Some(pose) = pose {
+                    bottom.push((at, plan_quad(item.footprint, pose), u));
+                    self.put(
+                        &item.role,
+                        item.request.clone(),
+                        item.look,
+                        item.footprint,
+                        pose,
+                    );
+                    put = true;
+                    break;
+                }
+            }
+            if !put {
+                left.push(item);
+            }
+        }
+        if !heap || left.is_empty() {
+            return;
+        }
+        // The hollows: where two cells side by side, or four, meet.
+        let mut hollows: Vec<DVec2> = Vec::new();
+        for (k, (a, _, _)) in bottom.iter().enumerate() {
+            for (b, _, _) in &bottom[k + 1..] {
+                if a.distance(*b) < cell * 1.5 {
+                    hollows.push((*a + *b) * 0.5);
+                }
+            }
+        }
+        let mut heaped: Vec<[DVec2; 4]> = Vec::new();
+        for item in left {
+            let found = hollows.iter().enumerate().find_map(|(k, at)| {
+                let probe = centred(item.footprint, DVec3::new(at.x, 0.0, at.y), 0.0);
+                let quad = plan_quad(item.footprint, probe);
+                let under: Vec<f64> = bottom
+                    .iter()
+                    .filter(|(_, below, _)| quads_overlap(&quad, below))
+                    .map(|(_, _, top)| *top)
+                    .collect();
+                if under.len() < 2 || heaped.iter().any(|other| quads_overlap(&quad, other)) {
+                    return None;
+                }
+                let height = under.iter().copied().fold(0.0, f64::max);
+                let pose = centred(item.footprint, DVec3::new(at.x, height, at.y), 0.0);
+                fits(item.footprint, pose, self.surface).then_some((k, pose, quad))
+            });
+            if let Some((k, pose, quad)) = found {
+                hollows.remove(k);
+                heaped.push(quad);
+                self.put(&item.role, item.request, item.look, item.footprint, pose);
+            }
+        }
+    }
+}
+
+/// One thing drawn for an arrangement, before it is put down.
+struct Drawn {
+    role: String,
+    request: ThingRequest,
+    look: u64,
+    footprint: [f64; 3],
+}
+
+/// A role by weight, and its family.
+fn pick<'r>(
+    kit: &Kit,
+    roles: &'r [(String, f64)],
+    rng: &mut SplitMix64,
+) -> Option<(&'r str, std::sync::Arc<dyn Family>)> {
+    let total: f64 = roles.iter().map(|(_, weight)| weight).sum();
+    let mut pick = rng.unit() * total;
+    let role = roles
+        .iter()
+        .find(|(_, weight)| {
+            pick -= weight;
+            pick < 0.0
+        })
+        .or(roles.last())
+        .map(|(role, _)| role.as_str())?;
+    kit.get(role).map(|family| (role, family.clone()))
+}
+
+/// Between `count[0]` and `count[1]` things, each a role by weight asked to rest as `rest`.
+fn drawn(
+    kit: &Kit,
+    roles: &[(String, f64)],
+    count: [u32; 2],
+    rest: Option<&str>,
+    rng: &mut SplitMix64,
+) -> Vec<Drawn> {
+    let none = BTreeMap::new();
+    (0..rng.between(count[0], count[1]))
+        .filter_map(|_| {
+            let (role, family) = pick(kit, roles, rng)?;
+            let (request, look) = Packing::request(kit, role, family.as_ref(), &none, rest, rng);
+            let footprint = family.footprint(&request);
+            Some(Drawn {
+                role: role.to_owned(),
+                request,
+                look,
+                footprint,
+            })
+        })
+        .collect()
+}
+
+/// The plan rectangle `[min, max]` of an unturned footprint at `pose`.
+fn rect(footprint: [f64; 3], pose: Pose) -> [DVec2; 2] {
+    let quad = plan_quad(footprint, pose);
+    let (lo, hi) = quad.iter().fold(
+        (DVec2::splat(f64::INFINITY), DVec2::splat(f64::NEG_INFINITY)),
+        |(lo, hi), p| (lo.min(*p), hi.max(*p)),
+    );
+    [lo, hi]
+}
+
+/// The area two rectangles share.
+fn overlap(a: &[DVec2; 2], b: &[DVec2; 2]) -> f64 {
+    let lo = a[0].max(b[0]);
+    let hi = a[1].min(b[1]);
+    let size = (hi - lo).max(DVec2::ZERO);
+    size.x * size.y
 }

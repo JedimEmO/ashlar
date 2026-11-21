@@ -84,6 +84,7 @@
 
 mod ceramics;
 mod city;
+mod display;
 mod ground;
 mod hero;
 mod layouts;
@@ -93,6 +94,7 @@ mod organic;
 mod paper;
 mod patterns;
 mod polymers;
+mod produce;
 mod reference_brick;
 mod reference_carpet;
 mod reference_cobblestone;
@@ -100,6 +102,7 @@ mod reference_grass;
 mod reference_moss;
 mod reference_support;
 mod render;
+mod rustic;
 mod scifi;
 mod surfaces;
 mod textiles;
@@ -112,6 +115,7 @@ pub use city::{
     FAR_FACADE_STEEL, curtain_wall, far_facade, holo_sign, interior_panelling, office_window, road,
     shopfront, stained_concrete, window_band,
 };
+pub use display::{CANVAS_CELLS, CANVAS_TILE, SCREEN_CELLS, SCREEN_TILE, painted_canvas, screen};
 pub use ground::{asphalt, bitumen_aggregate, rubble};
 pub use hero::{
     brushed_steel, forged_iron, glazed_ceramic, roof_scales, stained_glass, varnished_oak,
@@ -126,6 +130,7 @@ pub use organic::{basalt, bedrock, birch_bark, red_sandstone, snow, tree_bark};
 pub use paper::{BOOK_CLOTH_CELLS, BOOK_CLOTH_GROUNDS, book_cloth, paper_block};
 pub use patterns::{angular_gradient, cracks, radial_gradient, wood};
 pub use polymers::{STATUS_CELLS, STATUS_TILE, anodised_metal, moulded_polymer, status_strip};
+pub use produce::produce;
 pub use reference_brick::brick;
 pub use reference_carpet::{SHOOTS_PER_CELL as CARPET_SHOOTS_PER_CELL, moss_carpet};
 pub use reference_cobblestone::cobblestone;
@@ -133,6 +138,7 @@ pub use reference_grass::grass;
 pub use reference_moss::{brick_moss, cobblestone_moss};
 pub use reference_support::BRICK_TILE_METRES;
 pub use render::{damaged_plaster, lime_render, plaster};
+pub use rustic::{ROPE_TILE, WEATHERED_TILE, drystone, rope, straw, weathered_wood, wicker};
 pub use scifi::{adobe, desert_sand, hull_plating, tread_plate};
 pub use surfaces::{
     ashlar_blocks, cast_cement, cut_limestone, dressed_stone, formed_concrete, paving_slabs,
@@ -167,6 +173,10 @@ use crate::{
 /// # Ok::<(), ashlar_material::GraphError>(())
 /// ```
 #[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one graph after another, in the order the library lists them"
+)]
 pub fn graphs() -> MaterialGraphLibrary {
     let mut library = MaterialGraphLibrary::default();
     for graph in vec![
@@ -262,6 +272,14 @@ pub fn graphs() -> MaterialGraphLibrary {
         moulded_polymer(),
         anodised_metal(),
         status_strip(),
+        wicker(),
+        straw(),
+        weathered_wood(),
+        rope(),
+        drystone(),
+        produce(),
+        screen(),
+        painted_canvas(),
     ] {
         library.insert(graph);
     }
@@ -281,6 +299,8 @@ fn emissive(key: &str) -> [f32; 3] {
         "library:stained-glass" => [1.6, 1.5, 1.4],
         // A lit LED a look can read without blooming to white.
         "library:status-strip" => [4.0; 3],
+        // A lit display, as bright as the strip's lens at its middle.
+        "library:screen" => [3.0; 3],
         _ => [0.0; 3],
     }
 }
