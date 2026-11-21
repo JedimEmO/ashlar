@@ -1,9 +1,5 @@
 //! What one streamed chunk costs to spawn, as `slice-stats` writes it and
-//! `budgets` reads it. Both binaries include this file.
-#![allow(
-    dead_code,
-    reason = "each binary that includes this uses a different half of it"
-)]
+//! `budgets` reads it.
 use serde::{Deserialize, Serialize};
 
 /// The work a chunk's spawn creates: counts of what the cooked files say and

@@ -24,7 +24,7 @@ step() { printf '\n== %s\n' "$*"; }
 
 step "content: the demo's scenes and materials, into $stage/assets"
 # A deploy bakes and cooks everything again rather than replaying a cache,
-# on as many threads as cargo builds on. `just web-content` is the cached run.
+# on as many threads as cargo builds on.
 # It writes three copies of the maps: raw for any GPU, BC for desktop GPUs and
 # ASTC for phones, whose encoder is C++ the build compiles with the system's
 # compiler. The app picks one by what the browser's GPU samples.
@@ -87,4 +87,4 @@ touch "$site/.nojekyll"
 
 step "done"
 du -sh "$site"/* | sed 's/^/  /'
-echo "  serve it with: just site-serve"
+echo "  serve it with: just serve"

@@ -29,17 +29,14 @@
     reason = "a test over cooked files, where a failure is the test failing, in renderer \
               coordinates and small counts, with a triangle's corners named as geometry names them"
 )]
-use std::{
-    collections::BTreeMap,
-    num::NonZeroUsize,
-    path::{Path, PathBuf},
-    sync::OnceLock,
-};
+mod common;
 
-use ashlar::{CookedBuilding, Pose, world::WorldManifest};
-use ashlar_content::Content;
-use bevy::math::{Affine3A, DVec2, DVec3, Vec2, Vec3};
-use integration_content::{CookOptions, houses, settlement};
+use std::{collections::BTreeMap, sync::OnceLock};
+
+use ashlar::{CookedBuilding, Pose};
+use bevy::math::{DVec2, DVec3, Vec2, Vec3};
+use common::{affine, settlement};
+use integration_content::{houses, settlement};
 use integration_game::{
     landmarks,
     walk::{CollisionWorld, WalkInput, Walker, WalkerSettings},
@@ -53,82 +50,6 @@ const LOOK_AHEAD: f32 = 2.0;
 
 /// How far ahead it is steered indoors, where a doorway is 0.85 m wide.
 const INDOOR_LOOK_AHEAD: f32 = 0.8;
-
-fn target() -> PathBuf {
-    PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target"))
-}
-
-/// The cooked settlement: its asset root, its manifest and every file it
-/// names, read once.
-struct Settlement {
-    manifest: WorldManifest,
-    files: BTreeMap<String, CookedBuilding>,
-}
-
-fn settlement() -> &'static Settlement {
-    static COOKED: OnceLock<Settlement> = OnceLock::new();
-    COOKED.get_or_init(|| {
-        let shared = target().join("budgets/slice/assets");
-        let manifest = Path::new(integration_content::WORLD_DIR).join("manifest.world.ron");
-        // The shared cook is used only when it is the settlement as it is
-        // now, with its houses and their yards; an older one is cooked over.
-        let current = std::fs::read_to_string(shared.join(&manifest))
-            .is_ok_and(|text| text.contains("house-baker-yard"));
-        let root = if current {
-            shared
-        } else {
-            let own = target().join("web-probe/slice-walk/assets");
-            let content = Content::new(&own)
-                .threads(NonZeroUsize::new(3))
-                .cache(Some(target().join("budgets/slice-cache")));
-            integration_content::cook(
-                &content,
-                &CookOptions {
-                    outputs: &[],
-                    impostors: false,
-                },
-            )
-            .unwrap();
-            own
-        };
-        let text = std::fs::read_to_string(root.join(&manifest)).unwrap();
-        let manifest = ashlar_world::parse_manifest_ron(&text).unwrap();
-        let mut files = BTreeMap::new();
-        for chunk in &manifest.chunks {
-            let paths = std::iter::once(&chunk.terrain_asset).chain(
-                chunk
-                    .structures
-                    .iter()
-                    .chain(&chunk.props)
-                    .map(|p| &p.asset),
-            );
-            for path in paths {
-                files.entry(path.clone()).or_insert_with(|| {
-                    CookedBuilding::read(&std::fs::read(root.join(path)).unwrap()).unwrap()
-                });
-            }
-        }
-        // And every loose thing's file the structures name, each read once.
-        let things: Vec<String> = files
-            .values()
-            .flat_map(|cooked| cooked.things.iter().map(|thing| thing.asset.clone()))
-            .collect();
-        for path in things {
-            files.entry(path.clone()).or_insert_with(|| {
-                CookedBuilding::read(&std::fs::read(root.join(&path)).unwrap()).unwrap()
-            });
-        }
-        Settlement { manifest, files }
-    })
-}
-
-fn affine(pose: &Pose, scale: f64) -> Affine3A {
-    Affine3A::from_scale_rotation_translation(
-        Vec3::splat(scale as f32),
-        pose.rotation.as_quat(),
-        pose.translation.as_vec3(),
-    )
-}
 
 /// Where a test puts a joint: shut, at its `initial`, or at its open limit.
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -653,7 +653,7 @@ another: measured 2026-09-20 on the SOI cobblestone at 2048, its four files took
 time back can call `ktx2::write_with` over `export::maps(&set.maps)` on a thread
 per map; the bytes do not depend on the order.
 
-In this repository the showcase's writer is `examples/showcase/src/export.rs`,
+In this repository the showcase's writer is `examples/showcase/examples/export-materials.rs`,
 and `just materials` runs it into `assets/materials/`, which git ignores.
 
 `ashlar-content` is the writer a game uses.

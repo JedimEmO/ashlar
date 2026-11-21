@@ -1375,7 +1375,7 @@ in `examples/showcase/src/materials.rs`. A game that wants files rather than a
 bake at registration runs the content step, `ashlar_material::export`, over its
 definitions; it answers the texture sets, the strand sets and a library whose
 surfaces name those files with `baked_from` beside them. The showcase's writer
-is `examples/showcase/src/export.rs`:
+is `examples/showcase/examples/export-materials.rs`:
 
 ```sh
 just materials                  # every material, into the ignored assets/materials/

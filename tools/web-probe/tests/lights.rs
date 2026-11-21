@@ -12,12 +12,9 @@
     reason = "a test over cooked files, where a failure is the test failing, in renderer \
               coordinates"
 )]
-use std::{
-    collections::BTreeMap,
-    num::NonZeroUsize,
-    path::{Path, PathBuf},
-    sync::OnceLock,
-};
+mod common;
+
+use std::{collections::BTreeMap, sync::OnceLock};
 
 use ashlar::{
     CookedBuilding, Portal,
@@ -25,18 +22,12 @@ use ashlar::{
     glam::DVec3,
 };
 use ashlar_bevy::prelude::AshlarSpaces;
-use ashlar_content::Content;
 use ashlar_showcase::household::Household;
 use bevy::math::Vec3;
-use integration_content::CookOptions;
 use integration_game::{
     fixtures::{CANDLE_FLAME, HEARTH_FIRE, RANGE_FIRE, fixtures},
     lights::FixtureKind,
 };
-
-fn target() -> PathBuf {
-    PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target"))
-}
 
 /// The structures the rooms are lit in: the four houses and the green's cottage.
 const HOUSES: [&str; 5] = [
@@ -51,27 +42,7 @@ const HOUSES: [&str; 5] = [
 fn cooked() -> &'static BTreeMap<&'static str, CookedBuilding> {
     static COOKED: OnceLock<BTreeMap<&'static str, CookedBuilding>> = OnceLock::new();
     COOKED.get_or_init(|| {
-        let shared = target().join("budgets/slice/assets");
-        let manifest = Path::new(integration_content::WORLD_DIR).join("manifest.world.ron");
-        let current = std::fs::read_to_string(shared.join(&manifest))
-            .is_ok_and(|text| text.contains("house-baker"));
-        let root = if current {
-            shared
-        } else {
-            let own = target().join("web-probe/slice-lights/assets");
-            let content = Content::new(&own)
-                .threads(NonZeroUsize::new(3))
-                .cache(Some(target().join("budgets/slice-cache")));
-            integration_content::cook(
-                &content,
-                &CookOptions {
-                    outputs: &[],
-                    impostors: false,
-                },
-            )
-            .unwrap();
-            own
-        };
+        let root = common::cooked_root("house-baker", "web-probe/slice-lights/assets");
         HOUSES
             .into_iter()
             .map(|stem| {

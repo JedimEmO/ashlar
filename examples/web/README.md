@@ -24,7 +24,7 @@ only the materials those scenes wear, and the gallery's maps, into an asset root
 
 ```sh
 just site          # content step, wasm build, manual, API docs -> target/site
-just site-serve    # http://localhost:8080/demo/
+just serve         # http://localhost:8080/demo/
 ```
 
 Natively, over the files `just site` staged in `target/web/assets`:

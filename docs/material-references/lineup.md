@@ -38,11 +38,11 @@ graph declares its own `tile_metres` from the unit sizes it draws.
 
 | Material | Reference | Graph today |
 | --- | --- | --- |
-| Brick | [Bricks097](bricks097/README.md) | `benchmark:brick` |
-| Cobblestone | [SOI Cobblestone](soi-cobblestone/README.md) | `benchmark:soi-cobblestone` |
-| Grass | [Dense cut grass](grass/README.md) | `benchmark:grass` |
+| Brick | [Bricks097](bricks097/README.md) | `library:brick` |
+| Cobblestone | [SOI Cobblestone](soi-cobblestone/README.md) | `library:soi-cobblestone` |
+| Grass | [Dense cut grass](grass/README.md) | `library:grass` |
 
-The moss variants and `benchmark:moss-carpet` come along unchanged.
+The moss variants and `library:moss-carpet` come along unchanged.
 
 ### Core: what the current geometries need
 
@@ -121,7 +121,7 @@ offset, joint width and per-unit irregularity as parameters.
 
 | Part | Used by |
 | --- | --- |
-| Slab lattice: rectangular units in a bond, from `benchmark::rectangles` and the brick's single-lattice hashing | stone cladding, paving slabs, ashlar blocks, ceramic tile |
+| Slab lattice: rectangular units in a bond, from `stdlib::reference_support::rectangles` and the brick's single-lattice hashing | stone cladding, paving slabs, ashlar blocks, ceramic tile |
 | Board lattice: long units with staggered butt joints | wood floor, painted boards |
 | Lapped courses: units that overlap the course below, with a profile across each | clay roof tiles |
 | Corrugation: a profile along one axis, with fixing points | corrugated steel |

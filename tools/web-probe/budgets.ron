@@ -80,7 +80,7 @@
         ),
         "keep-yard": (
             cooked: (raw: 3144464, gzip: 2227654),
-            maps_raw: (disk: 16393953, gpu: 71897228),
+            maps_raw: (disk: 18057120, gpu: 71897228),
             maps_bc: (disk: 11222045, gpu: 17977010),
             maps_astc: (disk: 11588026, gpu: 17977010),
             levels: [
@@ -134,12 +134,12 @@
             ],
         ),
         "timber-cottage": (
-            cooked: (raw: 2620260, gzip: 1851170),
+            cooked: (raw: 2591021, gzip: 1829715),
             maps_raw: (disk: 18750173, gpu: 75741996),
             maps_bc: (disk: 11791302, gpu: 18938410),
             maps_astc: (disk: 12371231, gpu: 18938410),
             levels: [
-                (pieces: 263, batches: 258, materials: 46, meshes: 258, triangles: 115623),
+                (pieces: 263, batches: 258, materials: 46, meshes: 258, triangles: 112947),
                 (pieces: 63, batches: 60, materials: 11, meshes: 60, triangles: 8390),
                 (pieces: 37, batches: 33, materials: 9, meshes: 33, triangles: 4318),
             ],
@@ -169,13 +169,13 @@
         "river-hamlet": (
             cooked: (raw: 12375513, gzip: 7986351),
             levels: [
-                (pieces: 1352, batches: 1225, materials: 69, meshes: 1225, triangles: 433559),
+                (pieces: 1352, batches: 1225, materials: 69, meshes: 1225, triangles: 432248),
             ],
         ),
         "river-kingdom": (
             cooked: (raw: 22548110, gzip: 14454577),
             levels: [
-                (pieces: 2021, batches: 1748, materials: 80, meshes: 1747, triangles: 677506),
+                (pieces: 2021, batches: 1748, materials: 80, meshes: 1747, triangles: 676195),
             ],
         ),
         "things-scifi": (
@@ -207,8 +207,8 @@
     // `slice-stats`: counts and bytes, as tight as the cooked figures.
     chunk_spawns: {
         "integration-settlement": (
-            near: (roots: 43, pieces: 1091, joints: 24, materials: 85, terrain_bytes: 300722, file_bytes: 9818223, things: 57, thing_bytes: 669196),
-            far: (roots: 43, pieces: 248, joints: 24, materials: 85, terrain_bytes: 300722, file_bytes: 9818223, things: 0, thing_bytes: 669196),
+            near: (roots: 43, pieces: 1235, joints: 24, materials: 85, terrain_bytes: 300722, file_bytes: 11098279, things: 72, thing_bytes: 669196),
+            far: (roots: 43, pieces: 248, joints: 24, materials: 85, terrain_bytes: 300722, file_bytes: 11098279, things: 0, thing_bytes: 669196),
         ),
     },
     // Native walk spikes on one workstation, from `just spikes`: plus

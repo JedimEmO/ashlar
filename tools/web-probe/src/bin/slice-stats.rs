@@ -28,8 +28,6 @@
 //! figure counts what the files say and the plugin spawns, so a ceiling over
 //! it is tight: passing it means a chunk grew. The per-chunk table goes to
 //! stderr.
-#[path = "../chunk_work.rs"]
-mod chunk_work;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -50,12 +48,12 @@ use ashlar_bevy::{
     world::WorldFarRing,
 };
 use ashlar_content::Content;
+use ashlar_web_probe::chunk_work::{ChunkWork, ChunksFile};
 use bevy::{
     app::{TaskPoolOptions, TaskPoolPlugin},
     asset::AssetPlugin,
     prelude::*,
 };
-use chunk_work::{ChunkWork, ChunksFile};
 use integration_content::{
     CookOptions, cook, manifest_files,
     settlement::{FAR_DISTANCE, LOAD_DISTANCE},

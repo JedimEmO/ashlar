@@ -110,7 +110,7 @@ ashlar-content = { git = "https://github.com/JedimEmO/ashlar" } # the content st
 
 | Where | What |
 | --- | --- |
-| `crates/` | The eleven crates, each with a README and its own examples |
+| `crates/` | The thirteen crates, each with a README and its own examples |
 | `examples/showcase` | The kits and worlds: hero gallery, medieval keep, timber cottage, river kingdom, corporate, dark city, sci-fi frontier |
 | `examples/integration-content`, `examples/integration-game` | The split a game copies: a content crate and a game crate that walks a streamed settlement |
 | `examples/web` | The browser demo |

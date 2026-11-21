@@ -53,7 +53,12 @@
 //! the same state held, and fails past each one's ceiling. `--compare <a>
 //! <b>` compares every still of one directory with the other's and exits
 //! nonzero if a still is missing or differs by more than
-//! `capture::REPEAT_CEILING`.
+//! `capture::REPEAT_CEILING`. `--diff <accepted> <current>` is the same
+//! measure as a report: the stills that changed past that ceiling, most
+//! changed first, the missing and the new ones, and a contact sheet of the
+//! most changed, accepted beside new; `--pairs` writes each still beside its
+//! accepted one. It exits 0 whatever it finds. `just stills-diff` and `just
+//! look` run it. `--where a,b` prints where those shots stand, `X,Z` a line.
 //!
 //! The play layer is one block in `main`, between `// play: begin` and
 //! `// play: end`. Delete it, `src/play/`, `pub mod play;` in `lib.rs`, and
@@ -343,7 +348,198 @@ fn compare([a, b]: &[std::path::PathBuf; 2]) -> AppExit {
     }
 }
 
+/// `--diff <accepted> <current>`: every still of `current` against the
+/// accepted one of the same name, by [`capture::diff_stills`], as a report.
+/// It prints the stills that changed past [`capture::REPEAT_CEILING`], most
+/// changed first, then the missing and the new ones, and writes a contact
+/// sheet of the `--top N` (8) changed, each row the accepted still and the new
+/// one side by side at half size, to `--sheet PATH` (`<current>.diff.png`).
+/// `--pairs` also writes `<current>/<name>.before-after.png` at full size for
+/// every still both sets hold, and `--shots a,b` keeps only those. It is a
+/// report and not a check, so it exits 0 whatever it finds.
+#[cfg(not(target_arch = "wasm32"))]
+fn diff(arguments: &[String]) -> AppExit {
+    use std::path::PathBuf;
+
+    let (mut dirs, mut top, mut sheet, mut pairs, mut shots) =
+        (Vec::new(), 8_usize, None, false, Vec::new());
+    let mut arguments = arguments.iter();
+    while let Some(argument) = arguments.next() {
+        match argument.as_str() {
+            "--diff" => dirs.extend(arguments.by_ref().take(2).map(PathBuf::from)),
+            "--top" => top = arguments.next().and_then(|n| n.parse().ok()).unwrap_or(top),
+            "--sheet" => sheet = arguments.next().map(PathBuf::from),
+            "--pairs" => pairs = true,
+            "--shots" => {
+                shots = arguments
+                    .next()
+                    .map(|list| {
+                        list.split(',')
+                            .map(|name| name.trim().to_owned())
+                            .filter(|name| !name.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+            }
+            other => warn!("--diff ignores {other:?}"),
+        }
+    }
+    let [accepted, current] = <[PathBuf; 2]>::try_from(dirs).unwrap_or_else(|_| {
+        [
+            PathBuf::from("target/slice/accepted"),
+            PathBuf::from("target/slice/tour"),
+        ]
+    });
+    if !accepted.is_dir() {
+        println!(
+            "nothing is accepted in {}: `just stills-accept` takes the stills there",
+            accepted.display()
+        );
+        return AppExit::Success;
+    }
+    let found = match capture::diff_stills(&accepted, &current, &shots) {
+        Ok(found) => found,
+        Err(error) => {
+            println!("cannot compare: {error}");
+            return AppExit::Success;
+        }
+    };
+    let stem = |name: &str| name.strip_suffix(".png").unwrap_or(name).to_owned();
+    let ceiling = capture::REPEAT_CEILING;
+    println!(
+        "{} of {} stills changed past {} pixels or a summed {} ({} against {}):",
+        found.changed.len(),
+        found.changed.len() + found.same.len(),
+        ceiling.pixels,
+        ceiling.most,
+        current.display(),
+        accepted.display()
+    );
+    let mut faint_heading = false;
+    for (name, by) in &found.changed {
+        if capture::faint(by) && !faint_heading {
+            faint_heading = true;
+            println!(
+                "  past it by the count alone, no pixel moved more than a summed {}, as cloud, \
+                 smoke and the resolve's noise move them:",
+                ceiling.most
+            );
+        }
+        println!(
+            "  {:<28} {:>9} pixels, most {}",
+            stem(name),
+            by.pixels,
+            by.most
+        );
+    }
+    for (what, names) in [
+        ("missing, accepted but not taken", &found.missing),
+        ("new, taken but never accepted", &found.new),
+        ("at another size, not compared", &found.resized),
+    ] {
+        if !names.is_empty() {
+            let names: Vec<String> = names.iter().map(|name| stem(name)).collect();
+            println!("{what}: {}", names.join(", "));
+        }
+    }
+    write_sheets(&found, [&accepted, &current], top, sheet, pairs);
+    AppExit::Success
+}
+
+/// The contact sheet of `found`'s `top` changed stills, accepted beside new
+/// at half size, to `sheet` or `<current>.diff.png`, and with `pairs` each
+/// still beside its accepted one at full size in `current`.
+#[cfg(not(target_arch = "wasm32"))]
+fn write_sheets(
+    found: &capture::StillsDiff,
+    [accepted, current]: [&std::path::Path; 2],
+    top: usize,
+    sheet: Option<std::path::PathBuf>,
+    pairs: bool,
+) {
+    use std::path::Path;
+
+    let stem = |name: &str| name.strip_suffix(".png").unwrap_or(name).to_owned();
+    let load = |dir: &Path, name: &str| capture::load_still(&dir.join(name)).ok();
+    let rows: Vec<bevy::image::Image> = found
+        .changed
+        .iter()
+        .take(top)
+        .filter_map(|(name, _)| {
+            let (before, after) = (load(accepted, name)?, load(current, name)?);
+            capture::side_by_side(&[&capture::half(&before)?, &capture::half(&after)?])
+        })
+        .collect();
+    if !rows.is_empty() {
+        let path = sheet.unwrap_or_else(|| current.with_extension("diff.png"));
+        let refs: Vec<&bevy::image::Image> = rows.iter().collect();
+        match capture::stacked(&refs).map(|joined| capture::write_still(joined, &path)) {
+            Some(Ok(())) => println!(
+                "contact sheet of the top {}, accepted left and new right, in the order above: {}",
+                rows.len(),
+                path.display()
+            ),
+            Some(Err(error)) => println!("cannot write the contact sheet: {error}"),
+            None => println!("the changed stills differ in size; no contact sheet"),
+        }
+    }
+    if pairs {
+        let both = found
+            .changed
+            .iter()
+            .map(|(name, _)| name)
+            .chain(&found.same);
+        for name in both {
+            let path = current.join(format!("{}.before-after.png", stem(name)));
+            let written = load(accepted, name)
+                .zip(load(current, name))
+                .and_then(|(before, after)| capture::side_by_side(&[&before, &after]))
+                .map(|joined| capture::write_still(joined, &path));
+            match written {
+                Some(Ok(())) => println!("before | after: {}", path.display()),
+                Some(Err(error)) => println!("cannot write {}: {error}", path.display()),
+                None => println!("{} and its accepted still differ in size", stem(name)),
+            }
+        }
+        for name in &found.new {
+            println!(
+                "{}: nothing accepted to set it beside; {}",
+                stem(name),
+                current.join(name).display()
+            );
+        }
+    }
+}
+
+/// `--where a,b`: each tour shot's feet as `X,Z` in the world, a line each,
+/// for `just look` to ask the content step which houses to cook. A name the
+/// tour has no shot for fails.
+#[cfg(not(target_arch = "wasm32"))]
+fn shots_where(list: &str) -> AppExit {
+    let tour = capture::tour();
+    for name in list.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+        let Some(shot) = tour.iter().find(|shot| shot.name == name) else {
+            eprintln!("no tour shot is called {name:?}");
+            return AppExit::error();
+        };
+        println!("{},{}", shot.at[0], shot.at[1]);
+    }
+    AppExit::Success
+}
+
 fn main() -> AppExit {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let arguments: Vec<String> = std::env::args().skip(1).collect();
+        if arguments.iter().any(|argument| argument == "--diff") {
+            return diff(&arguments);
+        }
+        if let [flag, list] = arguments.as_slice()
+            && flag == "--where"
+        {
+            return shots_where(list);
+        }
+    }
     let options = options();
     if let Some(dirs) = &options.compare {
         return compare(dirs);

@@ -20,8 +20,8 @@
 //!
 //! The collision world is built as `slice_walk.rs` builds it, every chunk's
 //! terrain and props, every structure at its placement and every loose thing
-//! at its own, with joints at their `initial` position. The loader is a copy
-//! of that file's.
+//! at its own, with joints at their `initial` position, and both read the
+//! settlement through `tests/common`.
 //!
 //! It is `#[ignore]`d and meant for a release build: it reads the settlement
 //! `slice-stats` cooked under `target/budgets/slice/assets` when it is there,
@@ -35,97 +35,14 @@
     reason = "a test over cooked files, where a failure is the test failing, in renderer \
               coordinates"
 )]
-use std::{
-    collections::BTreeMap,
-    num::NonZeroUsize,
-    path::{Path, PathBuf},
-    sync::OnceLock,
-};
+mod common;
 
-use ashlar::{CookedBuilding, Pose, world::WorldManifest};
-use ashlar_content::Content;
-use bevy::math::{Affine3A, Vec3};
-use integration_content::CookOptions;
+use std::collections::BTreeMap;
+
+use ashlar::Pose;
+use bevy::math::Vec3;
+use common::{affine, settlement, stem};
 use integration_game::walk::{CollisionWorld, HitKind, RayHit, Shape, WalkerSettings};
-
-fn target() -> PathBuf {
-    PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target"))
-}
-
-/// The cooked settlement: its manifest and every file it names, read once.
-struct Settlement {
-    manifest: WorldManifest,
-    files: BTreeMap<String, CookedBuilding>,
-}
-
-fn settlement() -> &'static Settlement {
-    static COOKED: OnceLock<Settlement> = OnceLock::new();
-    COOKED.get_or_init(|| {
-        let shared = target().join("budgets/slice/assets");
-        let manifest = Path::new(integration_content::WORLD_DIR).join("manifest.world.ron");
-        let current = std::fs::read_to_string(shared.join(&manifest))
-            .is_ok_and(|text| text.contains("house-baker-yard"));
-        let root = if current {
-            shared
-        } else {
-            let own = target().join("web-probe/slice-walk/assets");
-            let content = Content::new(&own)
-                .threads(NonZeroUsize::new(3))
-                .cache(Some(target().join("budgets/slice-cache")));
-            integration_content::cook(
-                &content,
-                &CookOptions {
-                    outputs: &[],
-                    impostors: false,
-                },
-            )
-            .unwrap();
-            own
-        };
-        let text = std::fs::read_to_string(root.join(&manifest)).unwrap();
-        let manifest = ashlar_world::parse_manifest_ron(&text).unwrap();
-        let mut files = BTreeMap::new();
-        for chunk in &manifest.chunks {
-            let paths = std::iter::once(&chunk.terrain_asset).chain(
-                chunk
-                    .structures
-                    .iter()
-                    .chain(&chunk.props)
-                    .map(|p| &p.asset),
-            );
-            for path in paths {
-                files.entry(path.clone()).or_insert_with(|| {
-                    CookedBuilding::read(&std::fs::read(root.join(path)).unwrap()).unwrap()
-                });
-            }
-        }
-        // And every loose thing's file the structures name, each read once.
-        let things: Vec<String> = files
-            .values()
-            .flat_map(|cooked| cooked.things.iter().map(|thing| thing.asset.clone()))
-            .collect();
-        for path in things {
-            files.entry(path.clone()).or_insert_with(|| {
-                CookedBuilding::read(&std::fs::read(root.join(&path)).unwrap()).unwrap()
-            });
-        }
-        Settlement { manifest, files }
-    })
-}
-
-fn affine(pose: &Pose, scale: f64) -> Affine3A {
-    Affine3A::from_scale_rotation_translation(
-        Vec3::splat(scale as f32),
-        pose.rotation.as_quat(),
-        pose.translation.as_vec3(),
-    )
-}
-
-/// The file stem of a structure's asset path: `timber-cottage`.
-fn stem(path: &str) -> &str {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    name.strip_suffix(".ashlar").unwrap_or(name)
-}
 
 /// A roof proxy in the world: whose it is and its points.
 struct Roof {

@@ -1,7 +1,8 @@
 # Reference materials
 
-Three real materials, each with real maps to compare against, rebuilt as native
-Ashlar graphs. They are how the material engine is tested for fidelity: a graph
+Two real materials with real maps to compare against, SOI Cobblestone and
+Bricks097, rebuilt as native Ashlar graphs, and a grass graph reproduced from a
+picture. The two are how the material engine is tested for fidelity: a graph
 counts as close when its maps, laid beside the reference's, read as the same
 material made the same way.
 
@@ -11,7 +12,10 @@ material made the same way.
 | Dense cut grass | User-supplied BlenderKit studio preview | `library:grass`, [reference_grass.rs](../../crates/ashlar-material/src/stdlib/reference_grass.rs) | [grass/](grass/README.md) |
 | Bricks097 | An ambientCG photogrammetry scan (CC0) of an old worn brick wall, 2K maps | `library:brick`, [reference_brick.rs](../../crates/ashlar-material/src/stdlib/reference_brick.rs) | [bricks097/](bricks097/README.md) |
 
-These three set the bar for the whole default library. Every other textured
+The grass reference is a studio preview with no source maps, so the grass is
+judged by eye rather than map for map.
+
+The two benchmarks set the bar for the whole default library. Every other textured
 surface of the original lineup was reviewed against an ambientCG scan to the
 same standard; the lineup, the reference per surface, the parts they share and
 the kit surfaces added since are in [lineup.md](lineup.md).

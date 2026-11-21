@@ -56,8 +56,6 @@
 //! The cooked and map numbers are deterministic, so a ceiling over them is
 //! tight: passing one means the scene grew. The time is not, and its ceiling
 //! is generous for that reason.
-#[path = "../chunk_work.rs"]
-mod chunk_work;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -71,7 +69,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use ashlar::{CookedBuilding, MaterialLibrary, Surface};
 use ashlar_web::catalog;
-use chunk_work::{ChunkSpawns, ChunksFile};
+use ashlar_web_probe::chunk_work::{ChunkSpawns, ChunksFile};
 use serde::{Deserialize, Serialize};
 
 /// The checked-in ceilings.
@@ -1659,6 +1657,7 @@ fn main() -> ExitCode {
 )]
 mod tests {
     use super::*;
+    use ashlar_web_probe::chunk_work;
 
     fn keep() -> Scene {
         Scene {

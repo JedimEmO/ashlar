@@ -221,6 +221,29 @@ pub fn footprint(site: &Site) -> Result<Vec<[f64; 2]>> {
         .collect())
 }
 
+/// The house whose footprint holds the world point `[x, z]`, by site id, or
+/// `None` outside all four.
+#[must_use]
+pub fn house_at([x, z]: [f64; 2]) -> Option<&'static str> {
+    SITES
+        .iter()
+        .find(|site| {
+            footprint(site).is_ok_and(|ring| {
+                let mut inside = false;
+                for k in 0..ring.len() {
+                    let [a, b] = [ring[k], ring[(k + 1) % ring.len()]];
+                    if (a[1] > z) != (b[1] > z)
+                        && x < a[0] + (z - a[1]) / (b[1] - a[1]) * (b[0] - a[0])
+                    {
+                        inside = !inside;
+                    }
+                }
+                inside
+            })
+        })
+        .map(|site| site.id)
+}
+
 /// Half the footprint's bounds in the world, `[x, z]`, the house turned.
 ///
 /// # Errors

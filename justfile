@@ -9,14 +9,22 @@ check:
 
 # Run the whole test suite, and the content step's block-compressed and ASTC
 # copies, which no workspace member turns on.
-test:
+[doc("The whole test suite, and the content step's BC and ASTC copies.")]
+test: && test-features
     cargo test --workspace
+
+# The test runs `test` makes after the workspace's: the content step with
+# `bc` and with `astc`, and the material crate's ASTC test. The gate runs
+# them as a step of their own.
+[doc("The content step's BC and ASTC copies and the material crate's ASTC test.")]
+test-features:
     cargo test -p ashlar-content --features bc
     cargo test -p ashlar-content --features astc
     cargo test -p ashlar-material --features astc,zstd --test astc
 
 # Clippy with the workspace lint set, warnings fatal, and the web demo's
 # content step, which only its `content` feature builds.
+[doc("Clippy with warnings fatal, and the web demo's content step.")]
 lint:
     cargo clippy --workspace --all-targets -- -D warnings
     cargo clippy -p ashlar-web --features content --all-targets -- -D warnings
@@ -90,6 +98,111 @@ configs:
 # What CI runs.
 ci: fmt-check lint test webgpu configs doc deny
 
+# The gate a sprint ends on: every step below in turn, each one's output in
+# target/gate/<name>/<step>.log and its exit code and seconds in
+# target/gate/<name>/summary.log. Every step runs even after one fails, and
+# the gate fails if any did. More than `ci`: clippy with every feature, the
+# two wasm32 checks, the GPU draw and conformance tests, and the budgets
+# (proposed from a fresh run, which rewrites tools/web-probe/budgets.ron, then
+# checked). CARGO_BUILD_JOBS is 12 unless it is set, and every step runs on
+# cores 0 to 11 where `taskset` exists: this machine's CPU faults under full
+# load.
+#
+# `just gate <name> --since <rev>` skips the steps whose inputs did not
+# change since <rev>: what `git diff --name-only <rev>` and the untracked
+# files list. The rule is coarse, and it runs a step when in doubt:
+#
+# - anything under crates/, or Cargo.toml, Cargo.lock, the justfile,
+#   deny.toml, rustfmt.toml, rust-toolchain.toml, .cargo/ or .github/: every
+#   step;
+# - otherwise anything that is not documentation (examples/, tools/, a
+#   script): every step but `gpu`, the library's GPU draw and bake tests,
+#   which nothing outside crates/ feeds;
+# - only documentation (`*.md`, docs/, LICENSE-*): `fmt`, `doc` and
+#   `words`, the check for the retired GL path's name, since prose is what
+#   brings it back;
+# - nothing: no step.
+#
+# Untracked files count as changes, so a stray script in the tree makes every
+# step run; add it to .git/info/exclude to keep the docs tier. Without
+# `--since` every step runs.
+[doc('The sprint gate, every step logged into target/gate/<name>/: `just gate [name] [--since <rev>]`.')]
+gate *args:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    name=gate since=""
+    set -- {{args}}
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --since) since="${2:?gate: --since takes a revision}"; shift 2 ;;
+        -*) echo "gate: no flag $1 (--since <rev>)" >&2; exit 2 ;;
+        *) name="$1"; shift ;;
+      esac
+    done
+    out="target/gate/$name"
+    mkdir -p "$out"
+    : > "$out/summary.log"
+    export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-12}"
+    pin=()
+    if command -v taskset > /dev/null; then pin=(taskset -c 0-11); fi
+    steps=(fmt clippy clippy-all test test-features configs doc deny wasm wasm-game words webgpu gpu budgets-propose budgets)
+    run=" ${steps[*]} "
+    if [ -n "$since" ]; then
+      if ! git rev-parse --verify --quiet "$since^{commit}" > /dev/null; then
+        echo "gate: no revision $since" >&2; exit 2
+      fi
+      tier=none
+      while IFS= read -r path; do
+        [ -z "$path" ] && continue
+        case "$path" in
+          crates/*|Cargo.toml|Cargo.lock|justfile|deny.toml|rustfmt.toml|rust-toolchain.toml|.cargo/*|.github/*) tier=all; break ;;
+          *.md|docs/*|LICENSE-*) if [ "$tier" = none ]; then tier=docs; fi ;;
+          *) tier=examples ;;
+        esac
+      done < <({ git diff --name-only "$since" --; git ls-files --others --exclude-standard; } | sort -u)
+      case "$tier" in
+        none) run=" " ;;
+        docs) run=" fmt doc words " ;;
+        examples) run="${run/ gpu / }" ;;
+      esac
+      echo "since $since: $tier changed" >> "$out/summary.log"
+    fi
+    step() {
+      local step="$1"; shift
+      if [[ "$run" != *" $step "* ]]; then
+        echo "$step skipped" >> "$out/summary.log"
+        return
+      fi
+      local started=$SECONDS
+      "${pin[@]}" "$@" > "$out/$step.log" 2>&1
+      local code=$?
+      echo "$step exit $code in $(( SECONDS - started ))s" >> "$out/summary.log"
+      if [ "$code" -ne 0 ]; then failed+=("$step"); fi
+    }
+    failed=()
+    step fmt cargo fmt --all -- --check
+    step clippy cargo clippy --workspace --all-targets -- -D warnings
+    step clippy-all cargo clippy --workspace --all-targets --all-features -- -D warnings
+    step test cargo test --workspace --no-fail-fast -- --test-threads=8
+    step test-features just test-features
+    step configs just configs
+    step doc just doc
+    step deny cargo deny check
+    step wasm cargo check -p ashlar-web --target wasm32-unknown-unknown
+    step wasm-game cargo check -p integration-game --target wasm32-unknown-unknown
+    step words just words
+    step webgpu just webgpu
+    step gpu cargo test -p ashlar-bevy --features gpu-bake,shader,strands --no-fail-fast --test draw --test conformance -- --include-ignored --test-threads 1
+    step budgets-propose just budgets-propose
+    step budgets target/release/budgets check target/budgets/assets --showcase target/budgets/showcase/buildings --content target/release/examples/content --chunks target/budgets/slice/chunks.ron
+    if [ ${#failed[@]} -gt 0 ]; then
+      echo "failed: ${failed[*]}" >> "$out/summary.log"
+    else
+      echo "passed" >> "$out/summary.log"
+    fi
+    cat "$out/summary.log"
+    [ ${#failed[@]} -eq 0 ]
+
 # GPU-only checks, outside `ci`: compare emitted WGSL against the CPU
 # interpreter for every primitive IR op, the shipped graphs with live
 # parameters, and the bit-exact lattice hash. Bake comparisons also check
@@ -140,13 +253,19 @@ draw *args:
 # stage written as the WGSL that wgpu's WebGPU backend sends a browser, plain
 # and with the strand wind shaders. The noop device validates every layout,
 # module and pipeline and runs nothing, so this needs no GPU and CI runs it.
-# Then no mention of the old GL path is left outside the changelog, the
-# roadmap's stage records and the decision records. `git grep` exits 1 when
-# nothing matches, 0 on a match and 128 when it cannot search; only 1 passes.
+# Then `words`.
 [doc('Every ashlar pipeline held to the browser floor and written as WGSL, on a noop device: no GPU needed.')]
-webgpu *args:
+webgpu *args: && words
     cargo test -p ashlar-bevy --test webgpu_limits -- --test-threads 1 {{args}}
     cargo test -p ashlar-bevy --features strands --test webgpu_limits -- --test-threads 1 {{args}}
+
+# No mention of the old GL path is left outside the changelog, the roadmap's
+# stage records and the decision records, tracked or untracked. `git grep`
+# exits 1 when nothing matches, 0 on a match and 128 when it cannot search;
+# only 1 passes. `webgpu` ends on it, and the gate runs it as a step of its
+# own, the one a change to the documentation alone still gets.
+[doc("No mention of the retired GL path outside the changelog, the roadmap and the decision records.")]
+words:
     git grep --untracked -n -i 'web[g]l' -- ':!CHANGELOG.md' ':!ROADMAP.md' ':!docs/adr/00[0-9][0-9]-*'; test $? -eq 1
 
 # The browser builds in headless Chrome on this machine's GPU: every ashlar
@@ -230,27 +349,128 @@ slice *args:
     cargo run --release -p integration-content
     cargo run --release -p integration-game -- {{args}}
 
-# The template game's 50 tour stills into target/slice/tour, headless.
-[doc("The template game's 50 tour stills into target/slice/tour, headless.")]
+# The template game's stills, headless, after the content step, into
+# target/slice/<preset>. The first argument, if it is not a flag, picks the
+# preset; the rest go to the game, and a `--shots` or `--looks` given there
+# wins over the preset's.
+#
+# - `tour`, the default: every tour still in `soft`.
+# - `looks`: every still in plain, soft and heavy, as `<still>@<look>.png`,
+#   with the three side by side in `<still>.compare.png`.
+# - `air`: the sun's beam and the motes in it, a hearth and a candle by
+#   night, and the chimneys by day and in a storm, in each look. Each is
+#   taken after six settled seconds of particles, so a still with no tree in
+#   its window is the same on every run.
+# - `lens`: the table up close and the street through a window for depth of
+#   field, a bright window and a dark doorway for the metering, a half storm,
+#   three lit rooms by night, the sunlit room, a lamp by night, the far
+#   view's corners for the fringe, and the fires and the night for the
+#   bloom, in each look.
+#
+# `just slice-tour looks --shots stone-kitchen,green` takes two stills in
+# each look.
+[doc("The template game's stills after the content step: `just slice-tour [tour|looks|air|lens] [--shots a,b]`.")]
 slice-tour *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    set -- {{args}}
+    preset=tour
+    if [ $# -gt 0 ] && [[ "$1" != -* ]]; then preset="$1"; shift; fi
+    looks=(--looks plain,soft,heavy)
+    case "$preset" in
+      tour) extra=() ;;
+      looks) extra=("${looks[@]}") ;;
+      air) extra=(--shots beam,motes,hearth-fire,candle,chimney,chimney-storm "${looks[@]}") ;;
+      lens) extra=(--shots focus-near,focus-far,exposure-window,exposure-doorway,overcast,rooms-together-night,beam,sun-patch,stone-kitchen-night,far-view,hearth-night,night,green,storm "${looks[@]}") ;;
+      *) echo "slice-tour: no preset '$preset' (tour, looks, air, lens)" >&2; exit 2 ;;
+    esac
     cargo run --release -p integration-content
-    cargo run --release -p integration-game -- --tour target/slice/tour {{args}}
+    cargo run --release -p integration-game -- --tour "target/slice/$preset" "${extra[@]}" "$@"
 
-# The tour in each look, plain, soft and heavy, into target/slice/looks:
-# `<still>@<look>.png` and the three side by side in `<still>.compare.png`.
-# `just slice-looks --shots stone-kitchen,green` takes only those.
-[doc("The template game's tour in each look, with side-by-side stills, into target/slice/looks.")]
-slice-looks *args:
-    cargo run --release -p integration-game -- --tour target/slice/looks --looks plain,soft,heavy {{args}}
+# A few stills after a change, each beside its accepted one: the loop for
+# looking at a room while dressing it. `just look stone-kitchen,hearth`
+# builds the content step and the game, cooks again only the houses the
+# shots stand in when every shot stands in one (`integration-content
+# --only`, the same bytes the whole step writes), and the whole step
+# otherwise, takes the shots into target/slice/look, and writes
+# `<shot>.before-after.png` there against target/slice/accepted
+# (`just stills-accept`). Further arguments go to the game: `--look soft`.
+# The accepted stills are the tour's, in `soft`, so a shot in another look
+# sits beside a still in soft. The yard round a house is not cooked again
+# with it; `just slice-tour` cooks everything. It prints where the time went.
+[doc('A few stills after a change, each beside its accepted one: `just look stone-kitchen,hearth`.')]
+look shots *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    clock() { echo $(( $(date +%s%N) / 1000000 )); }
+    since() { local d=$(( $(clock) - $1 )); printf '%d.%d' $(( d / 1000 )) $(( d % 1000 / 100 )); }
+    for argument in {{args}}; do
+      if [ "$argument" = --looks ]; then
+        echo "look: no --looks; the stills would be named <shot>@<look>.png and none would be compared (--look picks one)" >&2
+        exit 2
+      fi
+    done
+    t0=$(clock)
+    cargo build --release -p integration-content -p integration-game
+    built=$(since "$t0"); t1=$(clock)
+    points=$(target/release/integration-game --where "{{shots}}")
+    at=()
+    while read -r point; do
+      if [ -n "$point" ]; then at+=(--at "$point"); fi
+    done <<< "$points"
+    target/release/integration-content "${at[@]}"
+    cooked=$(since "$t1"); t2=$(clock)
+    rm -rf target/slice/look
+    target/release/integration-game --tour target/slice/look --shots "{{shots}}" {{args}}
+    shot=$(since "$t2"); t3=$(clock)
+    target/release/integration-game --diff target/slice/accepted target/slice/look --shots "{{shots}}" --pairs --sheet target/slice/look.diff.png
+    echo "look: build ${built} s, content ${cooked} s, stills ${shot} s, sheets $(since "$t3") s, in all $(since "$t0") s"
 
-# The six air stills in each look into target/slice/air: the sun's beam and
-# the motes in it, a hearth and a candle by night, and the chimneys by day
-# and in a storm. Each is taken after six settled seconds of particles, so a
-# still with no tree in its window is the same on every run.
-[doc("The template game's air stills, beam, motes, fires and smoke, in each look, into target/slice/air.")]
-slice-air *args:
-    cargo run --release -p integration-content
-    cargo run --release -p integration-game -- --tour target/slice/air --shots beam,motes,hearth-fire,candle,chimney,chimney-storm --looks plain,soft,heavy {{args}}
+# Accept the stills in `from` (target/slice/tour) as the ones `just
+# stills-diff` and `just look` compare against: copied into
+# target/slice/accepted, which is under target/ and never in git. The set
+# there is replaced, not added to.
+[doc('Accept the tour in target/slice/tour as the stills later runs are compared with.')]
+stills-accept from="target/slice/tour":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ ! -d "{{from}}" ]; then echo "no stills in {{from}}; \`just slice-tour\` takes them" >&2; exit 1; fi
+    rm -rf target/slice/accepted
+    mkdir -p target/slice/accepted
+    find "{{from}}" -maxdepth 1 -name '*.png' ! -name '*.compare.png' ! -name '*.before-after.png' -exec cp {} target/slice/accepted/ \;
+    echo "accepted $(find target/slice/accepted -name '*.png' | wc -l) stills from {{from}} into target/slice/accepted"
+
+# The tour again, into a fresh target/slice/tour, against the accepted
+# stills: the ones that changed past `capture::REPEAT_CEILING`, the measure
+# `just lens-repeat` holds two runs to, most changed first, the missing and
+# the new ones, and target/slice/tour.diff.png with the most changed
+# accepted beside new, half size. `--top N` takes N into the sheet (8). An
+# outdoor still with cloud in it can differ by its loading's frames alone,
+# as the repeat check says. A report, not a gate: it fails only when a still
+# fails to render.
+[doc('Take the tour and list the stills that changed against the accepted ones, with a contact sheet.')]
+stills-diff *args:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    cargo run --release -p integration-content || exit $?
+    rm -rf target/slice/tour
+    status=0
+    cargo run --release -p integration-game -- --tour target/slice/tour || status=$?
+    cargo run --release -p integration-game -- --diff target/slice/accepted target/slice/tour {{args}}
+    if [ "$status" -ne 0 ]; then echo "stills-diff: the tour failed (exit $status); the stills after the one that failed were not taken" >&2; fi
+    exit "$status"
+
+# How full each room of the four houses, each yard, the common and each
+# street is, from the buildings the content step builds, with nothing
+# rendered: floor area, things on the floor a square metre, the share of
+# wall carrying something below 2 m, the longest empty run of wall, the
+# furniture surfaces holding something, loose and merged things, and
+# triangles and bytes, cooked through the content step's cache into
+# target/populated. `--only house-stone`, `--json`, `--no-cook`.
+# `examples/integration-content/tests/populated.rs` holds floors under it.
+[doc('How full each room and yard is, as a table: `just populated --only house-stone`.')]
+populated *args:
+    cargo run --release -p integration-content -- populated {{args}}
 
 # The shadow flicker in the sunlit room: `sun-patch` and `beam` drawn on
 # consecutive frames with the day running and every other clock stopped, the
@@ -269,28 +489,43 @@ slice-flicker *args:
     cargo run --release -p integration-game -- --flicker target/slice/flicker --shots sun-patch,beam {{args}}
     cargo run --release -p integration-game -- --flicker target/slice/flicker-soft --shots sun-patch,beam --look soft
 
-# What the air costs: 300 frames of four shots with the haze and every
-# emitter taken away, then with them, into target/slice/air-cost/time.jsonl,
-# one line a shot and run with the median and 95th-percentile frame and each
-# GPU span. `just air-cost --size 2560x1600` draws them larger, for when the
-# frame is bound by the CPU.
-[doc('Time four shots with the air off and on into target/slice/air-cost/time.jsonl.')]
-air-cost *args:
-    cargo run --release -p integration-content
-    rm -f target/slice/air-cost/time.jsonl
-    cargo run --release -p integration-game -- --time target/slice/air-cost --shots beam,hearth-fire,chimney,green --air off {{args}}
-    cargo run --release -p integration-game -- --time target/slice/air-cost --shots beam,hearth-fire,chimney,green --air on {{args}}
-
-# The lens's stills and the ones that show it, in each look, into
-# target/slice/lens, with `<still>.compare.png` side by side: the table up
-# close and the street through a window for depth of field, a bright window
-# and a dark doorway for the metering, a half storm, three lit rooms by night,
-# the sunlit room, a lamp by night, the far view's corners for the fringe,
-# and the fires and the night for the bloom.
-[doc("The lens's stills in each look, side by side, into target/slice/lens.")]
-slice-lens *args:
-    cargo run --release -p integration-content
-    cargo run --release -p integration-game -- --tour target/slice/lens --shots focus-near,focus-far,exposure-window,exposure-doorway,overcast,rooms-together-night,beam,sun-patch,stone-kitchen-night,far-view,hearth-night,night,green,storm --looks plain,soft,heavy {{args}}
+# What the air or the lens costs, natively, after the content step: 300
+# frames of each shot, one line a shot and run with the median and
+# 95th-percentile frame and each GPU span, into
+# target/slice/<air|lens>-cost/time.jsonl.
+#
+# - `air`: four shots with the haze and every emitter taken away, then with
+#   them.
+# - `lens`: five shots with no lens, then with the parts named, all by
+#   default. An argument after `lens` that is not a flag names them:
+#   `just slice-cost lens temporal,shadows`.
+#
+# The rest go to the game: `just slice-cost air --size 2560x1600` draws them
+# larger, for when the frame is bound by the CPU.
+[doc('Time shots with the air or the lens off and on: `just slice-cost air|lens [parts] [--size WxH]`.')]
+slice-cost which *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    set -- {{args}}
+    case "{{which}}" in
+      air)
+        cargo run --release -p integration-content
+        rm -f target/slice/air-cost/time.jsonl
+        shots=beam,hearth-fire,chimney,green
+        cargo run --release -p integration-game -- --time target/slice/air-cost --shots "$shots" --air off "$@"
+        cargo run --release -p integration-game -- --time target/slice/air-cost --shots "$shots" --air on "$@"
+        ;;
+      lens)
+        parts=all
+        if [ $# -gt 0 ] && [[ "$1" != -* ]]; then parts="$1"; shift; fi
+        cargo run --release -p integration-content
+        rm -f target/slice/lens-cost/time.jsonl
+        shots=beam,hearth-fire,chimney,green,stone-kitchen-night
+        cargo run --release -p integration-game -- --time target/slice/lens-cost --shots "$shots" --lens none "$@"
+        cargo run --release -p integration-game -- --time target/slice/lens-cost --shots "$shots" --lens "$parts" "$@"
+        ;;
+      *) echo "slice-cost: air or lens, not '{{which}}'" >&2; exit 2 ;;
+    esac
 
 # The ghost check into target/slice/ghost: the cottage door swinging open, the
 # green turned past at 90° a second, and the motes drifting in `soft`, each in
@@ -322,23 +557,6 @@ lens-repeat:
     cargo run --release -p integration-game -- --compare target/slice/repeat/a target/slice/repeat/b
     rm -rf target/slice/repeat
 
-# What the lens costs: 300 frames of five shots with no lens, then with the
-# parts named (all by default), into target/slice/lens-cost/time.jsonl, one
-# line a shot and run with the lens it drew. A first argument that is not a
-# flag names the parts: `just lens-cost temporal,shadows --size 2560x1600`
-# times two parts at a larger size, `just lens-cost --size 2560x1600` all.
-[doc('Time five shots with the lens off and on into target/slice/lens-cost/time.jsonl.')]
-lens-cost *args:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    set -- {{args}}
-    parts=all
-    if [ $# -gt 0 ] && [[ "$1" != -* ]]; then parts="$1"; shift; fi
-    cargo run --release -p integration-content
-    rm -f target/slice/lens-cost/time.jsonl
-    cargo run --release -p integration-game -- --time target/slice/lens-cost --shots beam,hearth-fire,chimney,green,stone-kitchen-night --lens none "$@"
-    cargo run --release -p integration-game -- --time target/slice/lens-cost --shots beam,hearth-fire,chimney,green,stone-kitchen-night --lens "$parts" "$@"
-
 # The template game for the browser: the content step with its
 # block-compressed copy, then trunk into target/slice/dist with the assets
 # beside the module. Needs `trunk` and the wasm32-unknown-unknown target.
@@ -347,11 +565,22 @@ slice-web:
     cargo run --release -p integration-content --features bc
     cd examples/integration-game && CFLAGS="" CXXFLAGS="" BINARYEN_CORES="${CARGO_BUILD_JOBS:-4}" trunk build --release
 
-# Serve target/slice/dist; open http://localhost:8081/ in a browser with
-# WebGPU. WebGPU needs a secure context, so a LAN address needs HTTPS.
-[doc('Serve the browser build of the template game on port 8081.')]
-slice-serve port="8081":
-    python3 -m http.server --directory target/slice/dist {{port}}
+# Serve a browser build locally: `site` (the default) serves target/site on
+# port 8080 as GitHub Pages would, the demo at /demo/; `slice` serves
+# target/slice/dist, the template game, on port 8081. A port after it
+# overrides: `just serve slice 9000`. WebGPU needs a secure context, so
+# localhost works and a LAN address needs HTTPS.
+[doc('Serve target/site (8080) or the template game, `slice` (8081): `just serve [site|slice] [port]`.')]
+serve which="site" port="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    case "{{which}}" in
+      site) dir=target/site; port=8080 ;;
+      slice) dir=target/slice/dist; port=8081 ;;
+      *) echo "serve: site or slice, not '{{which}}'" >&2; exit 2 ;;
+    esac
+    if [ -n "{{port}}" ]; then port="{{port}}"; fi
+    python3 -m http.server --directory "$dir" "$port"
 
 # The template's tests that cook the settlement, in release: the content
 # step's own written world, and the walker over the cooked files from the
@@ -360,6 +589,7 @@ slice-serve port="8081":
 slice-check:
     cargo test --release -p integration-content -- --ignored --test-threads 1
     cargo test --release -p ashlar-web-probe --test slice_walk -- --ignored --test-threads 1
+    cargo test --release -p ashlar-web-probe --test slice_jump -- --ignored --test-threads 1
 
 # The built demo in headless Chrome on SwiftShader's WebGPU, no GPU needed:
 # each scene must load and keep drawing, and a "Quitting the application", a
@@ -413,20 +643,6 @@ references *args:
 [doc('Build the project site into target/site: web demo, manual and API docs.')]
 site:
     examples/web/site/build.sh
-
-# Serve target/site locally, as GitHub Pages would: the demo is at /demo/.
-[doc('Serve target/site locally; the demo is at /demo/.')]
-site-serve port="8080":
-    python3 -m http.server --directory target/site {{port}}
-
-# The web demo's content step alone, into target/web/assets where `just web`
-# reads it: every scene, its maps raw and block-compressed, and the gallery.
-# The cache under target/web/content-cache belongs to one build of the step,
-# so a rerun with no code change takes seconds and any code change starts
-# over, since a cache key holds inputs and not code. `just web-content --threads 2`.
-[doc("The web demo's content step into target/web/assets, cached.")]
-web-content *args:
-    cargo run -j 4 --release -p ashlar-web --features content --example content -- target/web/assets {{args}}
 
 # The web demo natively, in a window, over the files `just site` staged.
 # `just web --scene city-alley --night`.

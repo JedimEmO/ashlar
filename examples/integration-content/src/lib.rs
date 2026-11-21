@@ -4,9 +4,9 @@
 //!
 //! ```no_run
 //! use ashlar_content::{Content, MaterialOutput, TextureEncoding};
-//! use integration_content::{ASSETS, CookOptions, cook};
+//! use integration_content::{ASSETS, CACHE, CookOptions, cook};
 //!
-//! let content = Content::new(ASSETS).resolution(Some(512));
+//! let content = Content::new(ASSETS).resolution(Some(512)).cache(Some(CACHE));
 //! let outputs = [MaterialOutput { directory: "materials", encoding: TextureEncoding::Raw }];
 //! let cooked = cook(&content, &CookOptions { outputs: &outputs, impostors: true })?;
 //! println!("{} chunks", cooked.world.chunks_written);
@@ -25,11 +25,16 @@
 //! as far as it is worth drawing, bakes the two trees' impostors, resolves
 //! per-instance colours into materials of their own, cooks the houses' loose
 //! things, every chunk and every building, and bakes only the materials the
-//! cooked files bind.
+//! cooked files bind. [`cook_only`] cooks a few structures again over what
+//! the whole step left, for a look at one house without the rest, and
+//! [`populated`] measures how full each room and yard is from the same
+//! buildings.
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroUsize;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use ashlar::prop::PropLevel;
 use ashlar::{AntiTiling, Building, CookedBuilding, LodPolicy, MaterialLibrary, ThingFile};
 use ashlar_content::{
@@ -42,12 +47,20 @@ use ashlar_world::{GeneratedWorld, generate_world};
 pub mod houses;
 pub mod kit;
 pub mod palette;
+pub mod populated;
 pub mod settlement;
 pub mod streets;
 pub mod yards;
 
 /// The game's asset root: `integration-game/assets` beside this crate.
 pub const ASSETS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../integration-game/assets");
+/// Where the content step keeps its bakes and meshings between runs: the
+/// workspace's target directory, which nothing ships. The population report
+/// cooks through it too, so a structure the step cooked is not cooked again.
+pub const CACHE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../target/integration-content/cache"
+);
 /// The world's directory under the asset root. The game loads
 /// `world/manifest.world.ron`.
 pub const WORLD_DIR: &str = "world";
@@ -129,19 +142,9 @@ impl Structures {
 /// A building that does not validate, by name.
 pub fn structures_of(houses: &[houses::House], world: &GeneratedWorld) -> Result<Structures> {
     let mut map = BTreeMap::new();
-    map.insert("green".to_owned(), kit::village().context("the green")?);
-    map.insert(
-        "timber-cottage".to_owned(),
-        ashlar_showcase::cottage::building().context("the timber cottage")?,
-    );
-    map.insert(
-        "keep-yard".to_owned(),
-        ashlar_showcase::yard::building().context("the keep yard")?,
-    );
-    map.insert(
-        "stone-bridge".to_owned(),
-        ashlar_showcase::hamlet::stone_arch_bridge().context("the stone bridge")?,
-    );
+    for id in FIXED {
+        map.insert(id.to_owned(), fixed(id)?);
+    }
     for house in houses {
         map.insert(house.site.id.to_owned(), house.building.clone());
     }
@@ -167,6 +170,25 @@ pub fn structures_of(houses: &[houses::House], world: &GeneratedWorld) -> Result
         yards,
         streets: built,
     })
+}
+
+/// The structures that are the same on every run, whatever the world: the
+/// green, which is the game's own, and the three the showcase's kit gives.
+pub const FIXED: [&str; 4] = ["green", "timber-cottage", "keep-yard", "stone-bridge"];
+
+/// The structure of [`FIXED`] called `id`.
+///
+/// # Errors
+///
+/// No such structure, or a building that does not validate.
+pub fn fixed(id: &str) -> Result<Building> {
+    match id {
+        "green" => kit::village().context("the green"),
+        "timber-cottage" => ashlar_showcase::cottage::building().context("the timber cottage"),
+        "keep-yard" => ashlar_showcase::yard::building().context("the keep yard"),
+        "stone-bridge" => ashlar_showcase::hamlet::stone_arch_bridge().context("the stone bridge"),
+        other => bail!("{other} is not one of the fixed structures {FIXED:?}"),
+    }
 }
 
 /// The props cooked into a structure's own file, by the structure's key: the
@@ -321,6 +343,84 @@ pub struct Cooked {
     /// Bytes written for the materials, every copy together, and for the
     /// impostors.
     pub material_bytes: usize,
+    /// How long each part of the step took, in the order it ran.
+    pub stages: Vec<(&'static str, Duration)>,
+}
+
+/// The time each part of a step took: [`Stages::lap`] closes the part that
+/// ran since the last lap.
+#[derive(Debug)]
+struct Stages {
+    last: Instant,
+    took: Vec<(&'static str, Duration)>,
+}
+
+impl Stages {
+    fn new() -> Self {
+        Self {
+            last: Instant::now(),
+            took: Vec::new(),
+        }
+    }
+
+    fn lap(&mut self, name: &'static str) {
+        let now = Instant::now();
+        self.took.push((name, now - self.last));
+        self.last = now;
+    }
+}
+
+/// The stages as one line: `houses 3.1 s, things 0.2 s, ...`.
+#[must_use]
+pub fn stages_line(stages: &[(&'static str, Duration)]) -> String {
+    stages
+        .iter()
+        .map(|(name, took)| format!("{name} {:.1} s", took.as_secs_f64()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Buildings and thing files with every per-instance override resolved into
+/// a definition of its own, as [`flatten_overrides`] does, and the library
+/// grown by those definitions.
+#[derive(Clone, Debug)]
+pub struct Flattened {
+    /// Every structure's building, by key.
+    pub structures: BTreeMap<String, Building>,
+    /// The loose thing files, in the order given.
+    pub things: Vec<ThingFile>,
+    /// `definitions` and the override definitions.
+    pub library: MaterialLibrary,
+}
+
+/// Flatten `structures` and `things` together over `definitions`. The thing
+/// files bind the houses' palette, so they are flattened with the houses and
+/// share their definitions. An override's key is a hash of its parameters,
+/// so flattening a few structures gives each the bytes the whole set gives
+/// it.
+///
+/// # Errors
+///
+/// A binding the library cannot resolve.
+pub fn flatten(
+    structures: BTreeMap<String, Building>,
+    things: Vec<ThingFile>,
+    definitions: &MaterialLibrary,
+) -> Result<Flattened> {
+    let (keys, mut recipes): (Vec<String>, Vec<Building>) = structures.into_iter().unzip();
+    recipes.extend(things.iter().map(|file| file.building.clone()));
+    let (mut flattened, library) = flatten_overrides(&recipes, definitions)?;
+    let thing_buildings = flattened.split_off(keys.len());
+    let things = things
+        .into_iter()
+        .zip(thing_buildings)
+        .map(|(file, building)| ThingFile { building, ..file })
+        .collect();
+    Ok(Flattened {
+        structures: keys.into_iter().zip(flattened).collect(),
+        things,
+        library,
+    })
 }
 
 /// Every file the manifest names, terrain, structures and props, once each.
@@ -396,6 +496,10 @@ pub fn bound_materials(
 /// Only bound materials are baked, so a material the showcase holds and the
 /// settlement never wears costs nothing.
 ///
+/// The structures are cooked into the cache [`COOK_JOBS`] at once before the
+/// world's writer comes to them, so `content` wants a cache. Without one each
+/// is cooked twice; [`cook_with`] says how many to cook at once, or none.
+///
 /// # Errors
 ///
 /// The first part of the step that fails: a world that does not generate, a
@@ -403,9 +507,27 @@ pub fn bound_materials(
 /// write. A bound key the library does not hold fails too, since the game
 /// would draw it in the missing-material colour.
 pub fn cook(content: &Content, options: &CookOptions<'_>) -> Result<Cooked> {
+    cook_with(content, options, Some(DEFAULT_JOBS))
+}
+
+/// [`cook`], with the structures cooked into the cache `precook` at once
+/// before the world's writer comes to them, or, with `None`, only by the
+/// writer, one at a time: the choice for a `content` without a cache, which
+/// would cook each twice.
+///
+/// # Errors
+///
+/// As [`cook`].
+pub fn cook_with(
+    content: &Content,
+    options: &CookOptions<'_>,
+    precook: Option<NonZeroUsize>,
+) -> Result<Cooked> {
+    let mut stages = Stages::new();
     let mut world = generate_world(&settlement::spec()).context("generating the settlement")?;
     shape_props(&mut world);
     let (graphs, definitions) = materials();
+    stages.lap("world");
     let mut material_bytes = 0;
     if options.impostors {
         add_impostors(content, &mut world, &graphs, &definitions)?;
@@ -415,34 +537,52 @@ pub fn cook(content: &Content, options: &CookOptions<'_>) -> Result<Cooked> {
                 material_bytes += usize::try_from(std::fs::metadata(root.join(map))?.len())?;
             }
         }
+        stages.lap("impostors");
     }
 
     let houses = houses::houses()?;
+    stages.lap("houses");
     let structures = structures_of(&houses, &world)?;
-    let (keys, mut recipes): (Vec<String>, Vec<Building>) =
-        structures.buildings.clone().into_iter().unzip();
-    // The thing files bind the houses' palette, so they are flattened with
-    // the houses and share their definitions.
+    stages.lap("yards and streets");
     let mut things = thing_files(&houses);
     things.extend(structures.thing_files());
-    recipes.extend(things.iter().map(|file| file.building.clone()));
-    let (mut flattened, grown) = flatten_overrides(&recipes, &definitions)?;
-    let thing_buildings = flattened.split_off(keys.len());
-    let things: Vec<ThingFile> = things
-        .into_iter()
-        .zip(thing_buildings)
-        .map(|(file, building)| ThingFile { building, ..file })
-        .collect();
+    let Flattened {
+        structures,
+        things,
+        library: grown,
+    } = flatten(structures.buildings, things, &definitions)?;
+    stages.lap("flatten");
     let mut written_things = content
         .write_things(&things)
         .context("cooking the houses' things")?;
     let mut seen = BTreeSet::new();
     written_things.retain(|thing| seen.insert(thing.path.clone()));
-    let structures: BTreeMap<String, Building> = keys.into_iter().zip(flattened).collect();
+    stages.lap("things");
     let props = structure_props(&houses)?;
+    stages.lap("ivy");
+    // The world's writer cooks its structures one at a time. Cooked here
+    // first, a few at once, each is in the cache when the writer comes to
+    // it, and the files it writes are the same.
+    if let Some(jobs) = precook {
+        let placed: BTreeSet<&str> = world
+            .manifest
+            .chunks
+            .iter()
+            .flat_map(|chunk| &chunk.structures)
+            .map(|structure| structure.asset.as_str())
+            .collect();
+        let first: BTreeMap<String, Building> = structures
+            .iter()
+            .filter(|(key, _)| placed.contains(key.as_str()))
+            .map(|(key, building)| (key.clone(), building.clone()))
+            .collect();
+        write_structures(content, &first, &props, jobs)?;
+        stages.lap("structures");
+    }
     let written = content
         .write_world_with_props(WORLD_DIR, &world, &structures, &props, &LodPolicy::ladder())
         .context("cooking the world")?;
+    stages.lap("world files");
 
     let mut files = manifest_files(&written);
     files.extend(seen);
@@ -461,6 +601,7 @@ pub fn cook(content: &Content, options: &CookOptions<'_>) -> Result<Cooked> {
         .write_materials_as(&graphs, &subset, options.outputs)
         .context("baking the bound materials")?;
     material_bytes += materials.iter().map(|written| written.bytes).sum::<usize>();
+    stages.lap("materials");
     let libraries = options
         .outputs
         .iter()
@@ -472,5 +613,353 @@ pub fn cook(content: &Content, options: &CookOptions<'_>) -> Result<Cooked> {
         libraries,
         bound,
         material_bytes,
+        stages: stages.took,
     })
+}
+
+/// Where the whole step writes the structure keyed `key`, under the asset
+/// root: `world/structures/<key>.ashlar`, with any character but a letter, a
+/// digit, `-` and `_` written as `_`, as `Content::write_world_with_props`
+/// names it.
+#[must_use]
+pub fn structure_path(key: &str) -> String {
+    let slug: String = key
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("{WORLD_DIR}/structures/{slug}.ashlar")
+}
+
+/// Every structure key the settlement places: [`FIXED`], the houses, the
+/// yards, the common and the streets.
+#[must_use]
+pub fn structure_keys() -> Vec<String> {
+    let mut keys: Vec<String> = FIXED.iter().map(|id| (*id).to_owned()).collect();
+    keys.extend(houses::SITES.iter().map(|site| site.id.to_owned()));
+    keys.extend(yards::LOTS.iter().map(|plan| plan.id.to_owned()));
+    keys.push(streets::COMMON.to_owned());
+    keys.extend(
+        streets::STREET_CHUNKS
+            .iter()
+            .map(|c| streets::street_id(*c)),
+    );
+    keys
+}
+
+/// A few structures built as the whole step builds them, with what they need
+/// and nothing else.
+#[derive(Clone, Debug, Default)]
+pub struct Selected {
+    /// Each structure's building, by key.
+    pub buildings: BTreeMap<String, Building>,
+    /// The loose thing files they name.
+    pub things: Vec<ThingFile>,
+    /// The props cooked into their files, by key.
+    pub props: BTreeMap<String, Vec<Placed>>,
+    /// The houses that were generated for them: each house asked for, the
+    /// house of each yard asked for, and every house for a street, whose
+    /// signposts read every yard.
+    pub houses: Vec<houses::House>,
+    /// The yards that were built.
+    pub yards: Vec<yards::Yard>,
+    /// The common and the streets that were built.
+    pub streets: Vec<streets::Built>,
+}
+
+/// Build the structures `ids` names as [`structures_of`] builds them, and
+/// only what they need: a house alone needs no world, a yard needs its own
+/// house, and a street needs every yard.
+///
+/// # Errors
+///
+/// A key [`structure_keys`] does not list, or a building that does not
+/// build.
+pub fn select(ids: &[String]) -> Result<Selected> {
+    let known = structure_keys();
+    for id in ids {
+        ensure!(
+            known.contains(id),
+            "no structure is called {id}; the structures are {}",
+            known.join(", ")
+        );
+    }
+    let street = |id: &str| {
+        streets::STREET_CHUNKS
+            .iter()
+            .copied()
+            .find(|chunk| streets::street_id(*chunk) == id)
+    };
+    let any_street = ids.iter().any(|id| street(id).is_some());
+    let wanted = |site: &str| {
+        any_street
+            || ids.iter().any(|id| {
+                id == site
+                    || yards::LOTS
+                        .iter()
+                        .any(|plan| plan.id == id && plan.house == site)
+            })
+    };
+    let built: Vec<houses::House> = houses::SITES
+        .into_iter()
+        .filter(|site| wanted(site.id))
+        .map(houses::House::new)
+        .collect::<Result<_>>()?;
+    let outdoors = ids
+        .iter()
+        .any(|id| !FIXED.contains(&id.as_str()) && houses::site(id).is_err());
+    let world = if outdoors {
+        Some(generate_world(&settlement::spec()).context("generating the settlement")?)
+    } else {
+        None
+    };
+    let every_yard = match (&world, any_street) {
+        (Some(world), true) => yards::yards(&built, world)?,
+        _ => Vec::new(),
+    };
+    let mut out = Selected::default();
+    for id in ids {
+        if FIXED.contains(&id.as_str()) {
+            out.buildings.insert(id.clone(), fixed(id)?);
+            continue;
+        }
+        if let Some(house) = built.iter().find(|house| house.site.id == id) {
+            out.buildings.insert(id.clone(), house.building.clone());
+            out.things.extend(house.things.iter().cloned());
+            let props = house.props()?;
+            if !props.is_empty() {
+                out.props.insert(id.clone(), props);
+            }
+            continue;
+        }
+        let world = world
+            .as_ref()
+            .context("a yard or a street without a world")?;
+        if let Some(plan) = yards::LOTS.iter().find(|plan| plan.id == id) {
+            let yard = match every_yard.iter().find(|yard| yard.plan.id == id) {
+                Some(yard) => yard.clone(),
+                None => yards::yard(plan, &built, world, yards::placed(world, plan.id)?)?,
+            };
+            out.buildings.insert(id.clone(), yard.building.clone());
+            out.things.extend(yard.things.iter().cloned());
+            out.yards.push(yard);
+            continue;
+        }
+        let each = if id == streets::COMMON {
+            streets::common(world, yards::placed(world, streets::COMMON)?).context("the common")?
+        } else {
+            let chunk = street(id).with_context(|| format!("no street {id}"))?;
+            streets::street(chunk, world, &every_yard, yards::placed(world, id)?)
+                .with_context(|| format!("the street of {id}"))?
+                .with_context(|| format!("{id} has nothing in it"))?
+        };
+        out.buildings.insert(id.clone(), each.building.clone());
+        out.things.extend(each.things.iter().cloned());
+        out.streets.push(each);
+    }
+    out.houses = built;
+    Ok(out)
+}
+
+/// How many structures cook at once when the cache does not hold them. A
+/// house's cook is one thread for 10 to 25 s, and a change to the dressing
+/// rules misses every house and yard, so one at a time took over a minute.
+/// Three is the step's thread budget.
+pub const COOK_JOBS: usize = 3;
+
+/// [`COOK_JOBS`], as the count [`write_structures`] takes.
+const DEFAULT_JOBS: NonZeroUsize = NonZeroUsize::new(COOK_JOBS).expect("three is not zero");
+
+/// How many structures cook at once on a budget of `threads`: [`COOK_JOBS`],
+/// or fewer when the budget is smaller, and one when it is zero. A cook runs
+/// on one thread, so three at once on a budget of one would be three
+/// threads.
+#[must_use]
+pub fn cook_jobs(threads: usize) -> NonZeroUsize {
+    NonZeroUsize::new(COOK_JOBS.min(threads)).unwrap_or(NonZeroUsize::MIN)
+}
+
+/// The stack each cooking thread gets, as `ashlar-content` gives its own: a
+/// cook recurses through the recipe's geometry and the kernel's calls.
+const COOK_STACK: usize = 16 << 20;
+
+/// Cook each of `structures` to [`structure_path`] over
+/// [`LodPolicy::ladder`], with the props `props` names cooked into its file,
+/// as `Content::write_world_with_props` cooks a world's structures, up to
+/// `jobs` at once ([`cook_jobs`]). Answers each file's path and bytes, in key
+/// order. The bytes are the same however many run at once.
+///
+/// # Errors
+///
+/// A structure that does not cook, by key.
+pub fn write_structures(
+    content: &Content,
+    structures: &BTreeMap<String, Building>,
+    props: &BTreeMap<String, Vec<Placed>>,
+    jobs: NonZeroUsize,
+) -> Result<Vec<(String, usize)>> {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let ladder = LodPolicy::ladder();
+    let work: Vec<(&String, &Building)> = structures.iter().collect();
+    let cook_one = |(key, building): (&String, &Building)| -> Result<(String, usize)> {
+        let path = structure_path(key);
+        let bytes = match props.get(key) {
+            Some(placed) if !placed.is_empty() => {
+                content.write_building_with_props(&path, building, &ladder, placed)
+            }
+            _ => content.write_building(&path, building, &ladder),
+        }
+        .with_context(|| format!("cooking {key}"))?
+        .bytes;
+        Ok((path, bytes))
+    };
+    let next = AtomicUsize::new(0);
+    let slots: Vec<Mutex<Option<Result<(String, usize)>>>> =
+        work.iter().map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|scope| -> Result<()> {
+        let mut workers = Vec::new();
+        for worker in 0..jobs.get().min(work.len()) {
+            let run = || {
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&item) = work.get(index) else {
+                        break;
+                    };
+                    let done = cook_one(item);
+                    if let Ok(mut slot) = slots[index].lock() {
+                        *slot = Some(done);
+                    }
+                }
+            };
+            workers.push(
+                std::thread::Builder::new()
+                    .name(format!("structure-cook-{worker}"))
+                    .stack_size(COOK_STACK)
+                    .spawn_scoped(scope, run)?,
+            );
+        }
+        for worker in workers {
+            if worker.join().is_err() {
+                bail!("a structure's cook panicked");
+            }
+        }
+        Ok(())
+    })?;
+    slots
+        .into_iter()
+        .map(|slot| {
+            slot.into_inner()
+                .ok()
+                .flatten()
+                .context("a structure was not cooked")?
+        })
+        .collect()
+}
+
+/// What [`cook_only`] wrote.
+#[derive(Debug)]
+pub struct CookedOnly {
+    /// Each structure's file, root-relative, and its bytes.
+    pub structures: Vec<(String, usize)>,
+    /// Every loose thing file they name, once each.
+    pub things: Vec<ThingWritten>,
+    /// How long each part took.
+    pub stages: Vec<(&'static str, Duration)>,
+}
+
+/// Cook the structures `ids` names again, over the files the whole step
+/// ([`cook`]) last wrote under `content`'s root: each structure's file and
+/// the loose thing files it names, as the whole step writes them, byte for
+/// byte. Nothing else is written, so the manifest, the terrain, the props,
+/// the materials and every other structure stay as the whole step left them.
+///
+/// That is right for the structure asked for and may leave another one
+/// stale: a yard is laid round its house's windows, and a street's signposts
+/// read every yard, so a change to a house's plan wants its yard cooked with
+/// it. A material the structures now bind that `outputs`' libraries do not
+/// hold fails the call, after the files are written; the whole step bakes
+/// it. The structures cook `jobs` at once ([`cook_jobs`]).
+///
+/// # Errors
+///
+/// A key [`structure_keys`] does not list, a structure the whole step has not
+/// cooked under this root, a building that does not build or cook, or a
+/// bound material the written libraries do not hold.
+pub fn cook_only(
+    content: &Content,
+    ids: &[String],
+    outputs: &[MaterialOutput<'_>],
+    jobs: NonZeroUsize,
+) -> Result<CookedOnly> {
+    let mut stages = Stages::new();
+    for id in ids {
+        let path = structure_path(id);
+        ensure!(
+            content.root().join(&path).exists(),
+            "{path} was never cooked under {}; run the whole step once first",
+            content.root().display()
+        );
+    }
+    let selected = select(ids)?;
+    stages.lap("build");
+    let (_, definitions) = materials();
+    let Flattened {
+        structures,
+        things,
+        library,
+    } = flatten(selected.buildings, selected.things, &definitions)?;
+    stages.lap("flatten");
+    let mut written_things = content
+        .write_things(&things)
+        .context("cooking the things")?;
+    let mut files = BTreeSet::new();
+    written_things.retain(|thing| files.insert(thing.path.clone()));
+    stages.lap("things");
+    let written = write_structures(content, &structures, &selected.props, jobs)?;
+    files.extend(written.iter().map(|(path, _)| path.clone()));
+    stages.lap("structures");
+    let bound = bound_materials(content.root(), &files, &library)?;
+    for output in outputs {
+        let path = content
+            .root()
+            .join(output.directory.trim_end_matches('/'))
+            .join(LIBRARY_FILE);
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        let missing: Vec<&String> = bound
+            .iter()
+            .filter(|key| !text.contains(&format!("\"{key}\"")))
+            .collect();
+        ensure!(
+            missing.is_empty(),
+            "{} holds none of {missing:?}, which the structures now bind; run the whole step",
+            path.display()
+        );
+    }
+    Ok(CookedOnly {
+        structures: written,
+        things: written_things,
+        stages: stages.took,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{COOK_JOBS, cook_jobs};
+
+    #[test]
+    fn no_more_structures_cook_at_once_than_there_are_threads() {
+        assert_eq!(cook_jobs(0).get(), 1);
+        assert_eq!(cook_jobs(1).get(), 1);
+        assert_eq!(cook_jobs(2).get(), 2);
+        assert_eq!(cook_jobs(COOK_JOBS).get(), COOK_JOBS);
+        assert_eq!(cook_jobs(12).get(), COOK_JOBS);
+    }
 }

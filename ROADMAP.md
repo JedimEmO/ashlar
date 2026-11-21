@@ -411,14 +411,14 @@ The slice spawns no fill light: the sun is `AshlarAtmosphere::key_illuminance` t
 `ashlar-bevy` has `AshlarInteriorLight`, a bounce added where the sky is shut out, with `window_glow` and `mapped_room_light` that let a far pane glow by night and not by day;
 it adds two rows to `AntiTilingUniform`, 688 bytes in all, no binding and no texture, and a game that does not insert it draws as before.
 An interior piece of a room takes its damp and gradient from that room's floor.
-`AshlarFilm` is one fullscreen pass for grain and a vignette, before the tonemapper, and `just webgl2` writes it and both lookup-table tonemappers as GLSL ES 3.00.
+`AshlarFilm` is one fullscreen pass for grain and a vignette, before the tonemapper, and `just webgl2` wrote it and both lookup-table tonemappers as GLSL ES 3.00 (the recipe went with the GL path).
 `fixtures.rs` reads the cooked furniture ids and the rooms: a pendant at its bulb, a hearth, a range, a candle and a cone of daylight at each window.
 `lights.rs` hangs them, up to 28 on a desktop with three shadow units and 8 under WebGL2 with none.
 In `soft` and `heavy` a pendant is a downward spot with its near plane inside the shade, so the ceiling's disc is gone.
 The rooms the camera cannot see are dark from inside a house and from the street, the nearest rooms seen cast shadows on a desktop, and every unshadowed light stops short of the camera's room.
 `integration-content`'s `palette::tune` warms and darkens the plaster, paints, cloths, boards and tiles, the household has clutter and a shade slot of its own, the keep has seven ivy roots,
 the generator gives a house a hall that is a room (125 of 144 over seeds 0 to 47), and each house stands 2 cm over its pad.
-The tour is 44 stills, `just slice-looks` takes it in each look, and `<still>.compare.png` puts the three side by side.
+The tour is 44 stills, `just slice-tour looks` takes it in each look, and `<still>.compare.png` puts the three side by side.
 The worst near chunk is 632 pieces against a ceiling of 688, and `budgets.ron` did not move.
 Tests: `examples/integration-game/tests/{lights,slice}.rs`, `tools/web-probe/tests/lights.rs`, `crates/ashlar/tests/halls.rs`, `crates/ashlar-bevy/tests/{draw,web_limits}.rs`, `examples/integration-content/tests/{houses,settlement}.rs` and the showcase's `household.rs` and `ivy.rs`.
 They hold the looks' keys and defaults, no look asking WebGL2 for what it lacks, no fill light, a storm that dims the sun, windows that glow by night only,
@@ -462,7 +462,7 @@ The slice's first shadow cascade ends at 6 m, chosen by a flicker experiment ove
 flames and sparks at each hearth, the showcase fireplaces included, a flame at each range and candle, smoke at each chimney, the keep's by hand, and dust in the rooms the camera is in.
 Haze and dust are the look's, and `plain` has neither. The four generated houses have a chimney stack over each fire, and the web demo's timber cottage smokes from its two pots.
 The tour is 50 stills, six of them the air's.
-Measured on an RTX 4090 natively (`just air-cost`, 1280 by 800, `soft`, 300 frames, one run): the air adds 0.2 to 0.35 ms to a median frame of 6.6 to 7.8 ms, on a frame bound by the CPU.
+Measured on an RTX 4090 natively (`just air-cost`, now `just slice-cost air`, 1280 by 800, `soft`, 300 frames, one run): the air adds 0.2 to 0.35 ms to a median frame of 6.6 to 7.8 ms, on a frame bound by the CPU.
 The haze and the simulation have no GPU time of their own; nothing was measured on a weaker GPU or in a browser.
 `just slice-flicker` counts in `plain` and measured 960 and 680 changed pixels on `sun-patch` and `beam` against ceilings of 1,200 and 850, where the old cascades measure 2,079 and 1,013; a pair that changes over 5,000 pixels fails it as a step of the whole frame.
 Tests: `crates/ashlar-bevy/tests/{air,webgpu_limits}.rs` and the lib tests of `clock`, `haze`, `particles` and `particles::sim`, `examples/integration-game/tests/{air,lights,slice}.rs`,
@@ -518,12 +518,12 @@ The flicker check counts consecutive frames with the day running, with boxes whe
 The capture moves the clock to a whole turn of its wrap when a shot is ready, and on the frame after moves `FrameCount` forward to a whole 1024 and resets the history;
 the count never goes back to 0, because Bevy's mesh preprocessing reads a piece's previous transform only on the frame whose count it was written at.
 `just lens-repeat` holds two runs of five stills within 400 changed pixels and a summed 24 for any one pixel; they measured 297 pixels and a summed 14 at worst over sixteen pairs of runs.
-Measured on an RTX 4090 natively (`just lens-cost`, five shots, 300 frames): the lens adds at most 0.21 ms to a median at 1280 by 800 and 0.26 ms at 2560 by 1600, TAA 0.10 to 0.13 ms of GPU time at the larger size, on a frame bound by the CPU.
+Measured on an RTX 4090 natively (`just lens-cost`, now `just slice-cost lens`, five shots, 300 frames): the lens adds at most 0.21 ms to a median at 1280 by 800 and 0.26 ms at 2560 by 1600, TAA 0.10 to 0.13 ms of GPU time at the larger size, on a frame bound by the CPU.
 Tests: `crates/ashlar-bevy/tests/{lens,temporal,air,webgpu_limits}.rs` and the lib tests of `film`, `anti_tiling`, `wind`, `environment`, `soft_shadows` and `haze`, and `examples/integration-game/tests/{lens,slice,lights,air}.rs`.
 They hold what the lens inserts and puts back, the film after every pass that touches the colour, the blur at any field of view, the focus and the hold, the metering's bounds,
 both faces in a shadow view and not in a camera's prepass, motion vectors by the previous transform and time, the dome writing motion and no depth, the patches found once in Bevy's text,
 a door under TAA with no trail, a mote that keeps its light, the penumbra across a cascade bound, a closed room with no sun, the looks' lenses, the lamp rule with its easing, its hold and the camera's room left whole, the shade boxes, the ghost count, the repeat ceiling and the capture's move to a whole phase.
-The GPU cases are `#[ignore]`d and run by `just draw`; `just slice-flicker`, `lens-ghost`, `lens-repeat`, `lens-cost` and `slice-lens` run the game.
+The GPU cases are `#[ignore]`d and run by `just draw`; `just slice-flicker`, `lens-ghost`, `lens-repeat`, `slice-cost lens` and `slice-tour lens` run the game.
 
 **Populate ([ADR 0019](docs/adr/0019-populate.md)).**
 Floors, walls and what stands in containers are dressed after the furnisher, which keeps its draws, ids and footprints (a record of 191 pieces holds it).
@@ -1478,7 +1478,7 @@ What was built:
 
 - The cause, found in the code and not in a missing effect: the sky gate shut Bevy's ambient and its occlusion out of every room, and a fill light of blue sky lit every wall that faced away from the sun.
   The slice spawns no fill light, and `AshlarInteriorLight` puts a soft bounce back where the sky is shut out.
-- Three looks, `plain`, `soft` and `heavy`, that `F4` steps through, with `--look`, `--looks` and `--shots`, and `just slice-looks` for the whole tour in each with the three side by side.
+- Three looks, `plain`, `soft` and `heavy`, that `F4` steps through, with `--look`, `--looks` and `--shots`, and `just slice-looks` (now `just slice-tour looks`) for the whole tour in each with the three side by side.
 - `AshlarFilm`, the far glow and the virtual room's light that follow the hour, the damp measured from each room's floor, and two accessors on `AshlarAtmosphere`.
 - Room lights from the cooked ids, shaped by the look, and kept in their rooms by rules.
 - The eight faults the stills showed: the ceiling disc, rooms near black from outside by day, pale blue plaster, light through partitions in part, halls that were strips,
@@ -1542,7 +1542,7 @@ What was built:
 - `AshlarClock`, `AshlarHaze` on Bevy's volumetric pass, and our own particles: one compute pass, no readback, a CPU mirror the GPU is tested against, lit and soft in the transparent phase.
 - The slice's fires, candles, smoke and dust from its cooked placements, haze by look, hour, storm and indoors, the shadowed pendants scattering by night, the showcase fireplaces lit, and six stills.
 - A chimney stack over each fire of the four generated houses, the keep's chimney top as a landmark, and the web demo's cottage smoking on both tiers.
-- The limits test over Bevy's volumetric pipeline and the particle pipelines on both floors, `just slice-air`, `just slice-flicker`, `just air-cost`, and the air's GPU cases in `just draw`.
+- The limits test over Bevy's volumetric pipeline and the particle pipelines on both floors, `just slice-air`, `just slice-flicker`, `just air-cost` (now `just slice-tour air` and `just slice-cost air`), and the air's GPU cases in `just draw`.
 
 What was cut, and why:
 
@@ -1600,7 +1600,7 @@ What was built:
 - `AshlarLens`: Bevy's TAA with the temporal shadow filter, true motion vectors for cooked pieces, strands and the sky, particles drawn after the resolve, and the haze's dither moving with its steps halved. The prepass bug it found, a world position written under a shader def Bevy never sets, is fixed.
 - Soft shadows by four patches of Bevy's shadow shaders: a sun penumbra in metres that is the same across cascades, and Bevy's own spot PCSS working without its feature's two samplers.
 - Depth of field sized as a share of the frame and focused on the crosshair's ray, with the play layer's hold; the film after the tonemapper with a fringe; `AshlarMetering`; the lamp rule over every seen room.
-- The template's `LensLook` per look, `--lens`, the moving flicker check with shade boxes, `just slice-lens`, `lens-ghost`, `lens-repeat` and `lens-cost`, the capture's rewind, and the lens's GPU cases in `just draw`.
+- The template's `LensLook` per look, `--lens`, the moving flicker check with shade boxes, `just slice-lens`, `lens-ghost`, `lens-repeat` and `lens-cost` (now `just slice-tour lens` and `just slice-cost lens`), the capture's rewind, and the lens's GPU cases in `just draw`.
 
 What was cut, and why:
 
@@ -1651,19 +1651,14 @@ What a second pass would hold:
 
 ## Before ending a sprint
 
-Run the verification gate in order.
-`--test-threads=1` keeps GPU tests and the heavy native and bake builds from contending.
+Run the gate:
 
 ```sh
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-just configs
-just doc
-cargo deny check
-cargo check --target wasm32-unknown-unknown -p ashlar-web
-cargo check --target wasm32-unknown-unknown -p integration-game
-cargo test --workspace -- --test-threads=1
-just webgpu
-just budgets
+just gate <sprint>
 ```
+
+It runs formatting, clippy with and without every feature, the test suite and its feature runs, each configuration a game compiles, rustdoc, `cargo deny`,
+the two wasm32 checks, the word check for the retired GL path, the browser floor, the GPU draw and conformance tests, and the budgets, in that order.
+Each step's log and the summary of exit codes and seconds go to `target/gate/<sprint>/`.
+Every step runs even after one fails, and the gate fails if any did.
+`just gate <sprint> --since <rev>` skips the steps a change since `<rev>` cannot reach; the recipe's comment gives the rule.

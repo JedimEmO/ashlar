@@ -7,5 +7,5 @@ target = "index.html"
 # in the repository.
 dist = "../../target/web/dist"
 # Relative, so the same build works at a domain's root, under a GitHub Pages
-# project path, and from `just site-serve`.
+# project path, and from `just serve`.
 public_url = "./"

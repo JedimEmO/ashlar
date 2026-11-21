@@ -1056,7 +1056,7 @@ fn paint(image: &mut Image, [left, top, right, bottom]: [u32; 4], grey: u8) {
 /// sun patch on the floor, which may change.
 #[test]
 fn the_shade_boxes_catch_todays_seam() {
-    use integration_game::capture::{FlickerFault, flicker, shade_boxes, shade_count};
+    use integration_game::capture::{flicker, shade_boxes, shade_count};
     for (shot, blobs, window, patch) in [
         (
             "beam",
@@ -1102,37 +1102,6 @@ fn the_shade_boxes_catch_todays_seam() {
             0,
             "{shot}: window or patch in a box"
         );
-    }
-    let _ = FlickerFault::Shade(1);
-}
-
-/// The same on the frame pass's evidence itself, where it is on disk:
-/// `target/roadmap-stages/lens/evidence/{beam,sun-patch}.flicker.png`, the
-/// difference images of the held flicker check before the seam was closed.
-/// Their far walls count 529 and 448 changed pixels left of x = 300; four of
-/// `beam`'s are on the left window's glass, which no box holds.
-#[test]
-#[ignore = "reads the lens pass's evidence under target/"]
-fn the_shade_boxes_catch_the_seam_in_the_evidence() {
-    use bevy::{
-        asset::RenderAssetUsages,
-        image::{CompressedImageFormats, ImageSampler, ImageType},
-    };
-    use integration_game::capture::{shade_boxes, shade_count};
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/roadmap-stages/lens/evidence");
-    for (shot, wanted) in [("beam", 525), ("sun-patch", 448)] {
-        let bytes = std::fs::read(root.join(format!("{shot}.flicker.png"))).expect("the evidence");
-        let image = Image::from_buffer(
-            &bytes,
-            ImageType::Extension("png"),
-            CompressedImageFormats::NONE,
-            true,
-            ImageSampler::default(),
-            RenderAssetUsages::default(),
-        )
-        .expect("a PNG");
-        assert_eq!(shade_count(&image, shade_boxes(shot)), wanted, "{shot}");
     }
 }
 

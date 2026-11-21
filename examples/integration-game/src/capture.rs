@@ -34,6 +34,9 @@
 //! `--compare <a> <b>` holds two runs to [`REPEAT_CEILING`]. The clouds drift
 //! by the frames the day ran, which no rewind holds, so an outdoor still with
 //! cloud in it differs if its loading took another number of frames.
+//! `--diff <accepted> <current>` reports by the same measure ([`diff_stills`])
+//! and writes the changed stills beside the accepted ones ([`half`],
+//! [`stacked`] and [`side_by_side`]).
 //!
 //! Three other uses of the same shots, by [`Mode`]: `--flicker <dir>`
 //! counts the pixels that change between consecutive frames with the day
@@ -1899,31 +1902,6 @@ fn ghost_shot(
 ///
 /// A directory or a file cannot be read.
 pub fn compare_dirs(a: &Path, b: &Path) -> Result<Vec<(String, Option<Repeat>)>, String> {
-    use bevy::image::{CompressedImageFormats, ImageSampler, ImageType};
-    let load = |path: &Path| -> Result<Image, String> {
-        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        Image::from_buffer(
-            &bytes,
-            ImageType::Extension("png"),
-            CompressedImageFormats::NONE,
-            true,
-            ImageSampler::default(),
-            RenderAssetUsages::default(),
-        )
-        .map_err(|e| format!("{}: {e}", path.display()))
-    };
-    let pngs = |dir: &Path| -> Result<std::collections::BTreeSet<String>, String> {
-        Ok(std::fs::read_dir(dir)
-            .map_err(|e| format!("{}: {e}", dir.display()))?
-            .filter_map(Result::ok)
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| {
-                Path::new(name)
-                    .extension()
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("png"))
-            })
-            .collect())
-    };
     let (in_a, in_b) = (pngs(a)?, pngs(b)?);
     let mut out = Vec::with_capacity(in_a.len().max(in_b.len()));
     for name in in_a.union(&in_b) {
@@ -1931,10 +1909,205 @@ pub fn compare_dirs(a: &Path, b: &Path) -> Result<Vec<(String, Option<Repeat>)>,
             out.push((name.clone(), None));
             continue;
         }
-        let (first, second) = (load(&a.join(name))?, load(&b.join(name))?);
+        let (first, second) = (load_still(&a.join(name))?, load_still(&b.join(name))?);
         out.push((name.clone(), repeat(&first, &second)));
     }
     Ok(out)
+}
+
+/// A still read back from its PNG, four bytes a pixel.
+///
+/// # Errors
+///
+/// The file cannot be read or is not an image.
+pub fn load_still(path: &Path) -> Result<Image, String> {
+    use bevy::image::{CompressedImageFormats, ImageSampler, ImageType};
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Image::from_buffer(
+        &bytes,
+        ImageType::Extension("png"),
+        CompressedImageFormats::NONE,
+        true,
+        ImageSampler::default(),
+        RenderAssetUsages::default(),
+    )
+    .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The names of the stills in `dir`: every PNG but a side-by-side one a run
+/// or a diff wrote (`*.compare.png`, `*.before-after.png`).
+fn pngs(dir: &Path) -> Result<std::collections::BTreeSet<String>, String> {
+    Ok(std::fs::read_dir(dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| {
+            Path::new(name)
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("png"))
+                && !name.ends_with(".compare.png")
+                && !name.ends_with(".before-after.png")
+        })
+        .collect())
+}
+
+/// How a set of stills differs from the set accepted before it, by file
+/// name: what [`diff_stills`] answers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StillsDiff {
+    /// The stills that differ past [`REPEAT_CEILING`], with how much: first
+    /// those with a pixel moved past its summed 24, then the [`faint`] ones,
+    /// each most changed pixels first.
+    pub changed: Vec<(String, Repeat)>,
+    /// The stills within it.
+    pub same: Vec<String>,
+    /// Accepted, and not in the new set.
+    pub missing: Vec<String>,
+    /// In the new set, and never accepted.
+    pub new: Vec<String>,
+    /// In both, at two sizes, so not compared.
+    pub resized: Vec<String>,
+}
+
+/// Every still of `current` against the one of the same name in
+/// `accepted`, by [`repeat`], the measure `--compare` holds two runs to:
+/// past [`REPEAT_CEILING`] a still has changed, within it the two are the
+/// same still taken twice. `only`, when not empty, keeps the stills whose
+/// names, less `.png`, it lists.
+///
+/// # Errors
+///
+/// A directory or a still cannot be read.
+pub fn diff_stills(accepted: &Path, current: &Path, only: &[String]) -> Result<StillsDiff, String> {
+    let kept = |names: std::collections::BTreeSet<String>| -> std::collections::BTreeSet<String> {
+        names
+            .into_iter()
+            .filter(|name| {
+                only.is_empty()
+                    || only
+                        .iter()
+                        .any(|shot| name.strip_suffix(".png") == Some(shot.as_str()))
+            })
+            .collect()
+    };
+    let (before, after) = (kept(pngs(accepted)?), kept(pngs(current)?));
+    let mut diff = StillsDiff {
+        missing: before.difference(&after).cloned().collect(),
+        new: after.difference(&before).cloned().collect(),
+        ..StillsDiff::default()
+    };
+    for name in before.intersection(&after) {
+        let (a, b) = (
+            load_still(&accepted.join(name))?,
+            load_still(&current.join(name))?,
+        );
+        match repeat(&a, &b) {
+            Some(found) if found.within(REPEAT_CEILING) => diff.same.push(name.clone()),
+            Some(found) => diff.changed.push((name.clone(), found)),
+            None => diff.resized.push(name.clone()),
+        }
+    }
+    diff.changed.sort_by(|(a, x), (b, y)| {
+        faint(x)
+            .cmp(&faint(y))
+            .then(y.pixels.cmp(&x.pixels))
+            .then(y.most.cmp(&x.most))
+            .then(a.cmp(b))
+    });
+    Ok(diff)
+}
+
+/// Whether a still changed past [`REPEAT_CEILING`] by its count of pixels
+/// alone, no pixel moving more than the ceiling's summed 24: what drifting
+/// cloud, smoke and the resolve's noise do to a whole tour taken again, where
+/// a thing moved or gone moves some pixel by far more. [`diff_stills`] puts
+/// these after the rest.
+#[must_use]
+pub fn faint(found: &Repeat) -> bool {
+    found.most <= REPEAT_CEILING.most
+}
+
+/// `image` at half its width and height, each pixel the mean of four: `None`
+/// unless it is four bytes a pixel.
+#[must_use]
+pub fn half(image: &Image) -> Option<Image> {
+    let data = image.data.as_deref()?;
+    let (width, height) = (image.width() as usize, image.height() as usize);
+    if data.len() != width * height * 4 || width < 2 || height < 2 {
+        return None;
+    }
+    let (w, h) = (width / 2, height / 2);
+    let mut out = Vec::with_capacity(w * h * 4);
+    for y in 0..h {
+        for x in 0..w {
+            for k in 0..4 {
+                let at = |dx: usize, dy: usize| {
+                    u32::from(data[((2 * y + dy) * width + 2 * x + dx) * 4 + k])
+                };
+                let mean = (at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1) + 2) / 4;
+                out.push(u8::try_from(mean).unwrap_or(u8::MAX));
+            }
+        }
+    }
+    Some(Image::new(
+        Extent3d {
+            width: u32::try_from(w).ok()?,
+            height: u32::try_from(h).ok()?,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        out,
+        image.texture_descriptor.format,
+        RenderAssetUsages::default(),
+    ))
+}
+
+/// `images` one above another, top to bottom: `None` when there are none,
+/// or they are not all one width and one four-byte format.
+#[must_use]
+pub fn stacked(images: &[&Image]) -> Option<Image> {
+    let first = images.first()?;
+    let format = first.texture_descriptor.format;
+    let width = first.width();
+    let mut joined = Vec::new();
+    let mut height = 0;
+    for image in images {
+        let data = image.data.as_deref()?;
+        if image.texture_descriptor.format != format
+            || image.width() != width
+            || data.len() != width as usize * image.height() as usize * 4
+        {
+            return None;
+        }
+        joined.extend_from_slice(data);
+        height += image.height();
+    }
+    Some(Image::new(
+        Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        joined,
+        format,
+        RenderAssetUsages::default(),
+    ))
+}
+
+/// Write `image` to `path` as an RGB PNG.
+///
+/// # Errors
+///
+/// The image is not four bytes a pixel or the file does not write.
+pub fn write_still(image: Image, path: &Path) -> Result<(), String> {
+    let image = image
+        .try_into_dynamic()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    image
+        .to_rgb8()
+        .save(path)
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// One frame of a settled shot's timing; see [`Mode::Time`].

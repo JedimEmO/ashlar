@@ -879,15 +879,15 @@ It puts `AshlarLensSettle` on the camera while no player is controlled or one is
 The play layer's `aim` writes `AshlarFocus::hold` with the distance to what the crosshair targets, so what you use is the sharpest thing in view; delete `src/play/` and the focus stays on the crosshair.
 
 `--lens` picks what a run draws: `all` (the default), `none` (the frame without any of it), or a list of `temporal`, `shadows`, `focus`, `metering` and `film`.
-`--lens none` is the A/B: `just lens-cost` times five shots with it and without it.
-`just slice-lens` takes the lens's own stills and the ones that show it in all three looks into `target/slice/lens`, with a `<still>.compare.png` for each:
+`--lens none` is the A/B: `just slice-cost lens` times five shots with it and without it.
+`just slice-tour lens` takes the lens's own stills and the ones that show it in all three looks into `target/slice/lens`, with a `<still>.compare.png` for each:
 `focus-near` and `focus-far` for depth of field, `exposure-window` and `exposure-doorway` for the exposure, `overcast` for a half storm, and `rooms-together-night` for the lamp rule.
 
 One thing to know about the pictures:
 `soft` lifts the night outdoors above `plain`, because `TonyMcMapface` keeps the darks that ACES Fitted crushes; it reads as moonlit, and `ambient` or the shadow lift is the knob if you want it black.
 
-`just slice-looks` takes the tour in all three, `<still>@<look>.png` and a `<still>.compare.png` with the three side by side, into `target/slice/looks`.
-`just slice-looks --shots stone-kitchen,green` takes only those.
+`just slice-tour looks` takes the tour in all three, `<still>@<look>.png` and a `<still>.compare.png` with the three side by side, into `target/slice/looks`.
+`just slice-tour looks --shots stone-kitchen,green` takes only those.
 
 ## Fire, smoke, dust and haze
 
@@ -932,8 +932,8 @@ A storm turns `AshlarParticleWind` from 1.2 m/s to 6 m/s along the trees' wind, 
 Flames, sparks and smoke are the same in every look, because they are the world.
 The flames are unlit and glow by `emissive`; smoke is lit by the sun and the lamps with the sky's fill by day, and dust by the sun and the lamps alone, so it shows in a beam and not in the shade.
 
-`just slice-air` takes the air's six stills in all three looks into `target/slice/air`,
-and `just air-cost` times four shots with the air off and on.
+`just slice-tour air` takes the air's six stills in all three looks into `target/slice/air`,
+and `just slice-cost air` times four shots with the air off and on.
 `--air off` takes the haze and every emitter away, for an A/B in a window too.
 
 ## Playing it
@@ -1076,7 +1076,7 @@ and offers that link, your address with `quality=handheld` set, when the full fl
 Copy the script with the page, and keep its `FLOOR` and `FEATURES` lines equal to the Rust constants; `the_page_check_demands_the_floor` holds the library's copy to them.
 
 WebGPU runs only in a secure context: a page over HTTPS, or from `localhost`.
-`just slice-serve` serves `target/slice/dist` on port 8081, and `http://localhost:8081/` works; a LAN address over plain HTTP does not.
+`just serve slice` serves `target/slice/dist` on port 8081, and `http://localhost:8081/` works; a LAN address over plain HTTP does not.
 Chrome on Linux under X11 with an NVIDIA GPU offers no WebGPU adapter without `chrome://flags/#enable-unsafe-webgpu`, or a Wayland session.
 
 `ashlar_bevy::browser::held_to_browser(BROWSER_LIMITS)` holds a native adapter to the floor and to the features a browser can report,

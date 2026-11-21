@@ -14,6 +14,7 @@ So the browser build has checks of its own, and the one CI runs needs no GPU.
 | Command | What it holds | Where it runs |
 | --- | --- | --- |
 | `just ci` | formatting, clippy, the test suite, the browser floor, each configuration a game compiles, rustdoc, `cargo deny` | the `CI` workflow, on every push and pull request |
+| `just gate [name] [--since REV]` | all of `ci`, clippy with every feature, the two wasm32 checks, the GPU draw and conformance tests and the budgets, each step logged and timed under `target/gate/<name>/`, every step run even after one fails; `--since` skips the steps whose inputs did not change, and a change to the documentation alone still gets formatting, rustdoc and the check for the retired GL path's name | a machine with a GPU, before a sprint ends |
 | `just webgpu` | every layout and pipeline the plugin builds held to the browser floor, every ashlar shader stage written as WGSL, and no trace of the retired GL path left in the tree | the `CI` workflow, on wgpu's noop device |
 | `just browser-check` | every ashlar shader stage compiled by Chrome itself, then the slice with its haze and particles and three demo scenes drawn in headless Chrome | a machine with a GPU, by hand |
 | `just budgets` | what the web demo and the world scenes ship, and what one chunk of the template's settlement spawns, against `tools/web-probe/budgets.ron` | the `Web` workflow |
@@ -251,13 +252,15 @@ the walk runs neither the game's day cycle nor its storm.
 
 ### Looking at it
 
-`just slice-tour` writes the tour's 50 1280 by 800 stills into `target/slice/tour`, headless, in the default look, `soft`,
+`just slice-tour` runs the content step and writes the tour's 69 1280 by 800 stills into `target/slice/tour`, headless, in the default look, `soft`,
 and `integration-game --shot NAME --screenshot PATH` takes one.
-`just slice-tour` runs without the play layer.
+`just slice-tour` runs without the play layer, and takes about a minute and a half once the content is cooked.
 
-`just slice-looks` takes the tour in `plain`, `soft` and `heavy` into `target/slice/looks`:
+A preset as its first argument takes another set into `target/slice/<preset>`.
+`just slice-tour looks` takes the tour in `plain`, `soft` and `heavy`:
 `<still>@<look>.png` for each, and `<still>.compare.png`, the three side by side left to right, 3840 by 800.
-`--shots a,b` narrows it to the stills named, which is what a round of tuning wants, about 30 seconds for ten stills after the build.
+`air` and `lens` take their own stills in each look, as the next section says.
+`--shots a,b` narrows any of them to the stills named, and wins over the preset's own list.
 `--look NAME` takes the plain tour in one look.
 A still turns on its look before it is placed and waits for the pipelines the new tonemapper needs.
 A still settles the particles for six seconds of `AshlarClock` once its pipelines are ready and holds the clock there,
@@ -265,6 +268,40 @@ so its particles, its grain and its fires' flicker are the same on every run how
 Trees still sway by Bevy's own time, so a still with a tree in it can differ between runs.
 `cargo run --release -p integration-game -- --play-tour DIR` writes the play layer's eight, with the HUD drawn.
 They are for a person or an agent looking at the settlement, and no test reads their pixels.
+
+### Iterating on looks
+
+Green tests say a room is walkable and within its budget.
+They do not say it reads as lived in, and a whole tour takes long enough that a bare room is found late.
+Three tools put that in front of you in seconds.
+
+`just populated` measures how full every room, yard, the common and each street is, with nothing rendered:
+floor area, things on the floor per square metre, the share of wall that carries something below 2 m,
+the longest empty run of wall, the furniture surfaces that hold something, loose and merged things, and triangles and bytes.
+The figures come from the houses the content step itself builds, so they cannot drift from what is cooked.
+`--only house-stone` measures one house in about two seconds, `--json` prints rows for a script, and `--no-cook` leaves out the two costs.
+`examples/integration-content/tests/populated.rs` holds a floor under each household's rooms of each kind, set at what they measured less a small margin, so a room that gets barer fails `cargo test`.
+
+`just look stone-kitchen,hearth` is the loop for one room.
+It builds the content step and the game, cooks again only the houses the shots stand in, takes the shots into `target/slice/look`,
+and writes `<shot>.before-after.png` beside each, the accepted still on the left.
+`--look heavy` and the other game flags pass through.
+With nothing to compile and the house in the content cache it takes about five seconds for one indoor shot.
+A change to the house's dressing costs its compile and its cook on top, about 25 seconds for the stone house,
+since a house's bake runs on one thread.
+A shot outdoors runs the whole content step, about 8 seconds warm.
+`integration-content --only house-stone` is the cook it uses, and writes the same bytes for that house as the whole step.
+It leaves every other file as the last whole step left it, the house's yard included, so `just slice-tour` before accepting anything.
+
+`just stills-accept` copies the tour in `target/slice/tour` to `target/slice/accepted`, which `just look` and `just stills-diff` compare against.
+It lives under `target/` and never in git.
+`just stills-diff` takes the whole tour again and compares each still with the accepted one by `capture::repeat`, the measure `just lens-repeat` holds two runs to.
+It lists the stills past `capture::REPEAT_CEILING`, the missing and the new ones,
+and writes `target/slice/tour.diff.png` with the most changed, accepted beside new at half size; `--top N` takes more.
+A tour taken again moves cloud, smoke and the resolve's noise, so about forty stills pass the ceiling's 400 pixels with nothing changed.
+No pixel in those moves more than the ceiling's summed 24, and the list puts them after the stills where one does.
+A moved or missing thing moves its pixels by far more, and leads.
+It is a report and not a gate: it fails only when a still fails to render.
 
 ### The air and the lens
 
@@ -292,7 +329,6 @@ It writes `<shot>.flicker.png`, the difference times six, and `flicker.txt` into
 Under the lens it measured 54 to 88 on `sun-patch` and 46 to 98 on `beam` in `plain` over nine runs, and at most 28 on each in `soft`, with no shade fault and no step.
 `--lens none` counts the frame without the lens: 406 to 464 and 162 to 313.
 The worst `beam` counts are a blob in a tree canopy through the window, since the trees sway by Bevy's own time until the check stops the clock.
-`the_shade_boxes_catch_the_seam_in_the_evidence`, ignored, counts the boxes on the difference images of 2026-11-20 under `target/roadmap-stages/lens/evidence`: 525 and 448.
 
 `just lens-ghost` counts what the temporal resolve smears, into `target/slice/ghost`.
 `ghost-door` swings the cottage door open on its drive and takes the frame as it passes half open, `ghost-turn` turns past the green at 90° a second for a quarter of a second, and `ghost-motes` lets the motes drift in `soft`.
@@ -308,19 +344,19 @@ so the jitter, the haze's dither, the shadow rotation and SSAO's noise run the s
 The count goes forward and never back to 0: Bevy's mesh preprocessing reads a piece's previous transform only on the frame whose count it was written at, and a count that comes round again hands the resolve stray motion vectors.
 Two runs still differ by a few hundred pixels at most, nearly all by one level, 297 pixels and a summed 14 on one edge pixel at worst over sixteen pairs; without the lens a still repeats exactly ([ADR 0018](../adr/0018-a-lens.md)).
 
-`just lens-cost` times `beam`, `hearth-fire`, `chimney`, `green` and `stone-kitchen-night` for 300 frames with `--lens none` and then with the parts named, `all` by default,
-into `target/slice/lens-cost/time.jsonl`, each line with the lens it drew. `just lens-cost temporal,shadows --size 2560x1600` times two parts at a larger size.
-`just slice-lens` takes the lens's stills in all three looks into `target/slice/lens`.
+`just slice-cost lens` times `beam`, `hearth-fire`, `chimney`, `green` and `stone-kitchen-night` for 300 frames with `--lens none` and then with the parts named, `all` by default,
+into `target/slice/lens-cost/time.jsonl`, each line with the lens it drew. `just slice-cost lens temporal,shadows --size 2560x1600` times two parts at a larger size.
+`just slice-tour lens` takes the lens's stills in all three looks into `target/slice/lens`.
 
-`just slice-air` takes the six air stills, `beam`, `motes`, `hearth-fire`, `candle`, `chimney` and `chimney-storm`, in each look into `target/slice/air`.
+`just slice-tour air` takes the six air stills, `beam`, `motes`, `hearth-fire`, `candle`, `chimney` and `chimney-storm`, in each look into `target/slice/air`.
 Each settles the particles for six seconds first, so `beam` and `motes`, which have no tree in their windows, come out byte for byte the same on every run;
 `hearth-fire` and `candle` look through a window at a swaying tree and do not.
 They are for the eye: a beam in `soft` and `heavy` and none in `plain`, with the view through its window clear, dust in the beam, a fire with sparks, a candle, and two plumes upright by day and leaning in the storm.
 
-`just air-cost` times four shots, `beam`, `hearth-fire`, `chimney` and `green`, for 300 frames each with the air off and then on,
+`just slice-cost air` times four shots, `beam`, `hearth-fire`, `chimney` and `green`, for 300 frames each with the air off and then on,
 into `target/slice/air-cost/time.jsonl`: the median and 95th-percentile frame and each GPU span's median.
 Bevy's volumetric pass records no span, so the haze's cost is the difference between the two runs.
-At 1280 by 800 the frame is bound by the CPU on a desktop GPU; `just air-cost --size 2560x1600` draws it larger.
+At 1280 by 800 the frame is bound by the CPU on a desktop GPU; `just slice-cost air --size 2560x1600` draws it larger.
 
 `just draw` ends with `crates/ashlar-bevy/tests/air.rs`, six studios each with a dark box room, a window and a sun.
 `the_gpu_simulation_is_the_cpu_mirror` runs four effects 240 steps and reads the pool back against `particles::sim::step`: the same slots alive, positions within a millimetre, ages within 1e-5 s.
@@ -410,7 +446,6 @@ The renderer's GPU cases, `#[ignore]`d and run by `just draw`, hold the bounce o
 It is `#[ignore]`d with the other walks and runs in `just slice-check`.
 `tools/web-probe/tests/slice_jump.rs` still flags `house-brick`, a false positive on a washstand upstairs; it is `#[ignore]`d and `just slice-check` does not run it.
 
-The commands were run for the pass with every test passing except the one noted.
 Nobody has run the GPU cases in a browser, and the pictures were looked at once each: the cooked houses' stills in `--tour`, the cottage's in the preview.
 
 ## Sculpted solids and ivy
@@ -436,7 +471,7 @@ cargo test -p ashlar-showcase --test carving --test ivy
 ```
 
 The showcase tests mesh a building with the kernel, so they are heavy; run them with `--test-threads=4` or fewer.
-These commands were run for the stage, with every test passing, and are not part of a gate beyond `cargo test --workspace`.
+They run in no gate beyond `cargo test --workspace`.
 
 ## Things
 

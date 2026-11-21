@@ -97,6 +97,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+`cargo run --example first_building -p ashlar-manifold` runs this code.
+
 Notice how little of this is geometry.
 The bay is one element: a box with a smaller box subtracted from it,
 and the cutter runs past both faces of the wall, so it makes an opening rather than a recess.

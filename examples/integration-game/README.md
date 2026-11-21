@@ -100,14 +100,15 @@ The last six are the air's: `beam`, the sun patch's shaft, `motes` across it, `h
 They run without the play layer, so they draw what the slice drew before it had one.
 Ten more, `capture::populate_tour`, are by day and show what lives in the settlement: `keep-yard-over`, `baker-back`, `between-houses`, `keep-inside`, `cottage-parlour`, `stone-yard`, `cottage-garden`, `green-common`, `stone-store-full` and `keep-armoury`.
 The play tour's eight are `play-door`, `play-container`, `play-read`, `play-inventory`, `play-locked`, `play-broken`, `play-rest` and `play-night`.
-`just slice-tour` writes them into `target/slice/tour`, and `just slice-looks` writes them in all three looks into `target/slice/looks`.
-`just slice-air` takes the air's six in all three looks, `just slice-flicker` the flicker check on `sun-patch` and `beam`, and `just air-cost` the timing with the air off and on.
+`just slice-tour` writes them into `target/slice/tour`, and `just slice-tour looks` writes them in all three looks into `target/slice/looks`.
+`just slice-tour air` takes the air's six in all three looks, `just slice-flicker` the flicker check on `sun-patch` and `beam`, and `just slice-cost air` the timing with the air off and on.
+`just look stone-kitchen` takes a few stills beside the accepted ones after a change, and `just stills-diff` the whole tour ([testing](../../docs/guide/testing.md#iterating-on-looks)).
 
 ## In the browser
 
 ```sh
 just slice-web
-just slice-serve
+just serve slice
 ```
 
 The first cooks the settlement with its block-compressed copy and runs `trunk build --release` into `target/slice/dist`.
