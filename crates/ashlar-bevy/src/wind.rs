@@ -695,13 +695,12 @@ fn vertex(vertex: AshlarStrandVertex) -> VertexOutput {
 /// has and bent by the same function. The locations are the prepass's own,
 /// which are not the main pass's for a single attribute.
 ///
-/// Motion vectors are written from the *bent* previous position as well, which
-/// is to say from the same position: a strand's local geometry does not change
-/// between frames, so the honest previous world position is the one the
-/// previous frame's clock would have bent it to, and reconstructing that needs
-/// a second clock nobody binds here. A lawn under a temporal filter therefore
-/// reports no motion where it has some, which is a smear on a blade and not on
-/// the scene.
+/// Motion vectors are written from the previous position: the previous
+/// transform, bent by the clock a frame earlier. A strand's local geometry
+/// does not change between frames, so that is where the previous frame drew
+/// it, and the globals carry `delta_time` beside `time` to get there. A lawn
+/// under a temporal filter then reports the motion it has, and its history is
+/// taken from where each blade was.
 const PREPASS_ENTRY: &str = "\
 struct AshlarStrandVertex {
     @builtin(instance_index) instance_index: u32,
@@ -756,7 +755,14 @@ fn vertex(vertex: AshlarStrandVertex) -> VertexOutput {
 #endif
 
 #ifdef MOTION_VECTOR_PREPASS
-    out.previous_world_position = world;
+    let previous = mesh_functions::mesh_position_local_to_world(
+        mesh_functions::get_previous_world_from_local(vertex.instance_index),
+        vec4<f32>(vertex.position, 1.0),
+    );
+    out.previous_world_position = vec4<f32>(
+        ashlar_bend(previous.xyz, vertex.wind, ashlar_globals.time - ashlar_globals.delta_time),
+        previous.w,
+    );
 #endif
 
 #ifdef VERTEX_OUTPUT_INSTANCE_INDEX
@@ -1003,7 +1009,18 @@ fn vertex(vertex: AshlarInstancedVertex) -> VertexOutput {
 #endif
 
 #ifdef MOTION_VECTOR_PREPASS
-    out.previous_world_position = world;
+    let previous = mesh_functions::mesh_position_local_to_world(
+        mesh_functions::get_previous_world_from_local(vertex.instance_index),
+        vec4<f32>(expanded.local_pos, 1.0),
+    );
+    out.previous_world_position = vec4<f32>(
+        ashlar_instanced_bend(
+            previous.xyz,
+            expanded.wind,
+            ashlar_globals.time - ashlar_globals.delta_time,
+        ),
+        previous.w,
+    );
 #endif
 
 #ifdef VERTEX_OUTPUT_INSTANCE_INDEX
@@ -1134,6 +1151,30 @@ mod tests {
             for j in (i + 1)..ids.len() {
                 assert_ne!(ids[i], ids[j]);
             }
+        }
+    }
+
+    #[test]
+    fn both_strand_prepasses_move_by_the_previous_transform_and_the_previous_time() {
+        for stage in [WindStage::Prepass, WindStage::InstancedPrepass] {
+            let source = wgsl(stage);
+            let motion = source
+                .split("#ifdef MOTION_VECTOR_PREPASS\n    let previous")
+                .nth(1)
+                .and_then(|rest| rest.split("#endif").next())
+                .unwrap_or_else(|| panic!("{stage:?}: a previous position under motion vectors"));
+            assert!(
+                motion.contains("get_previous_world_from_local(vertex.instance_index)"),
+                "{stage:?}: the previous transform"
+            );
+            assert!(
+                motion.contains("ashlar_globals.time - ashlar_globals.delta_time"),
+                "{stage:?}: the previous clock"
+            );
+            assert!(
+                !source.contains("previous_world_position = world"),
+                "{stage:?}: no strand reports itself as still"
+            );
         }
     }
 }

@@ -12,17 +12,22 @@
 //! its pipeline. Each planned step is one dispatch with its own uniform at a
 //! 256-byte offset.
 //!
-//! The draw is one `Transparent3d` item per emitter a view sees. Its pipeline
+//! The draw is one `Transparent3d` item per emitter a view sees, or, on a view
+//! with a temporal filter, one `AshlarResolved3d` item, drawn by a pass of
+//! its own after the resolve under the span [`RESOLVED_LABEL`]. Its pipeline
 //! is laid out as the camera's own mesh view layout in group 0, so the
 //! particles read the same lights, shadow maps and depth prepass the surfaces
 //! do, and the particle group in group 1: the pool and the emitter table,
 //! read-only in the vertex stage, and one 256-byte uniform per drawn emitter.
 
-use std::sync::atomic::Ordering;
+use std::{collections::HashMap, sync::atomic::Ordering};
 
 use bevy::{
     asset::uuid::Uuid,
-    core_pipeline::core_3d::{CORE_3D_DEPTH_FORMAT, Transparent3d, TransparentSortingInfo3d},
+    core_pipeline::{
+        Core3d, Core3dSystems,
+        core_3d::{CORE_3D_DEPTH_FORMAT, Transparent3d, TransparentSortingInfo3d},
+    },
     ecs::{
         query::ROQueryItem,
         system::{SystemParamItem, lifetimeless::SRes},
@@ -31,27 +36,29 @@ use bevy::{
     prelude::*,
     render::{
         GpuResourceAppExt, Render, RenderApp, RenderStartup, RenderSystems,
-        camera::ExtractedCamera,
+        camera::{ExtractedCamera, TemporalJitter},
         diagnostic::RecordDiagnostics,
         render_phase::{
-            AddRenderCommand, DrawFunctions, PhaseItem, PhaseItemExtraIndex, RenderCommand,
-            RenderCommandResult, SetItemPipeline, TrackedRenderPass, ViewSortedRenderPhases,
+            AddRenderCommand, CachedRenderPipelinePhaseItem, DrawFunctionId, DrawFunctions,
+            PhaseItem, PhaseItemExtraIndex, RenderCommand, RenderCommandResult, SetItemPipeline,
+            TrackedRenderPass, ViewSortedRenderPhases,
         },
         render_resource::{
             BindGroup, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries,
             BindingResource, BlendComponent, BlendFactor, BlendOperation, BlendState, Buffer,
             BufferBinding, BufferDescriptor, BufferUsages, CachedComputePipelineId,
-            CachedPipelineState, ColorTargetState, ColorWrites, CompareFunction,
-            ComputePassDescriptor, ComputePipelineDescriptor, DepthBiasState, DepthStencilState,
-            FragmentState, MultisampleState, PipelineCache, PrimitiveState,
-            RenderPipelineDescriptor, ShaderStages, ShaderType, SpecializedRenderPipeline,
-            SpecializedRenderPipelines, StencilState, VertexState,
+            CachedPipelineState, CachedRenderPipelineId, ColorTargetState, ColorWrites,
+            CompareFunction, ComputePassDescriptor, ComputePipelineDescriptor, DepthBiasState,
+            DepthStencilState, FragmentState, MultisampleState, PipelineCache, PrimitiveState,
+            RenderPassDescriptor, RenderPipelineDescriptor, ShaderStages, ShaderType,
+            SpecializedRenderPipeline, SpecializedRenderPipelines, StencilState, StoreOp,
+            VertexState,
             binding_types::{storage_buffer, storage_buffer_read_only, uniform_buffer},
             encase,
         },
-        renderer::{RenderContext, RenderDevice, RenderQueue},
+        renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
         sync_world::MainEntity,
-        view::ExtractedView,
+        view::{ExtractedView, RetainedViewEntity, ViewDepthTexture, ViewTarget},
     },
     shader::{Shader, ShaderDefVal},
 };
@@ -70,6 +77,131 @@ pub const SIMULATE_LABEL: &str = "ashlar_particles_simulate";
 
 /// The draw pipelines' label.
 pub const DRAW_LABEL: &str = "ashlar_particles_draw";
+
+/// The label of the pass that draws particles after the temporal resolve.
+pub const RESOLVED_LABEL: &str = "ashlar_particles_resolved";
+
+/// One emitter's draw on a view with a temporal filter: drawn by its own pass
+/// after the resolve, back to front as `Transparent3d` is.
+pub(crate) struct AshlarResolved3d {
+    /// The distance of the middle of its drift along the view, increasing
+    /// toward the camera, which it is sorted by.
+    pub distance: f32,
+    pub pipeline: CachedRenderPipelineId,
+    pub entity: (Entity, MainEntity),
+    pub draw_function: DrawFunctionId,
+    pub batch_range: std::ops::Range<u32>,
+    pub extra_index: PhaseItemExtraIndex,
+}
+
+impl PhaseItem for AshlarResolved3d {
+    fn entity(&self) -> Entity {
+        self.entity.0
+    }
+
+    fn main_entity(&self) -> MainEntity {
+        self.entity.1
+    }
+
+    fn draw_function(&self) -> DrawFunctionId {
+        self.draw_function
+    }
+
+    fn batch_range(&self) -> &std::ops::Range<u32> {
+        &self.batch_range
+    }
+
+    fn batch_range_mut(&mut self) -> &mut std::ops::Range<u32> {
+        &mut self.batch_range
+    }
+
+    fn extra_index(&self) -> PhaseItemExtraIndex {
+        self.extra_index.clone()
+    }
+
+    fn batch_range_and_extra_index_mut(
+        &mut self,
+    ) -> (&mut std::ops::Range<u32>, &mut PhaseItemExtraIndex) {
+        (&mut self.batch_range, &mut self.extra_index)
+    }
+}
+
+impl CachedRenderPipelinePhaseItem for AshlarResolved3d {
+    fn cached_pipeline(&self) -> CachedRenderPipelineId {
+        self.pipeline
+    }
+}
+
+/// Marks a render app the resolved pass was added to.
+#[derive(Resource, Default)]
+struct ResolvedPassAdded;
+
+/// The phase [`AshlarResolved3d`] is filed into: each temporal view's items,
+/// sorted back to front as they are queued, and drawn by
+/// [`draw_resolved_particles`].
+///
+/// A plain list rather than Bevy's `ViewSortedRenderPhases`, because its
+/// items are not meshes and need none of the batching a sorted phase brings,
+/// and its sort is one `sort_by` on a few dozen emitters.
+#[derive(Resource, Default)]
+pub(crate) struct ResolvedPhases {
+    views: HashMap<RetainedViewEntity, Vec<AshlarResolved3d>>,
+}
+
+impl ResolvedPhases {
+    /// The items filed for `view`, back to front.
+    pub(crate) fn items(&self, view: &RetainedViewEntity) -> &[AshlarResolved3d] {
+        self.views.get(view).map_or(&[], Vec::as_slice)
+    }
+}
+
+/// Draws each temporal view's resolved particles into its colour target,
+/// after the resolve and before the post-process chain, over the depth the
+/// prepass and the main pass left.
+fn draw_resolved_particles(
+    world: &World,
+    view: ViewQuery<(
+        &ExtractedCamera,
+        &ExtractedView,
+        &ViewTarget,
+        &ViewDepthTexture,
+    )>,
+    phases: Res<ResolvedPhases>,
+    mut ctx: RenderContext,
+) {
+    let view_entity = view.entity();
+    let (camera, extracted, target, depth) = view.into_inner();
+    let items = phases.items(&extracted.retained_view_entity);
+    if items.is_empty() {
+        return;
+    }
+    let diagnostics = ctx.diagnostic_recorder();
+    let diagnostics = diagnostics.as_deref();
+    let mut pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
+        label: Some(RESOLVED_LABEL),
+        color_attachments: &[Some(target.get_color_attachment())],
+        depth_stencil_attachment: Some(depth.get_attachment(StoreOp::Store)),
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    let span = diagnostics.pass_span(&mut pass, RESOLVED_LABEL);
+    if let Some(viewport) = camera.viewport.as_ref() {
+        pass.set_camera_viewport(viewport);
+    }
+    let draw_functions = world.resource::<DrawFunctions<AshlarResolved3d>>();
+    let mut draw_functions = draw_functions.write();
+    draw_functions.prepare(world);
+    for item in items {
+        let Some(draw) = draw_functions.get_mut(item.draw_function) else {
+            continue;
+        };
+        if let Err(error) = draw.draw(world, &mut pass, view_entity, item) {
+            tracing::error!("drawing the resolved particles: {error:?}");
+        }
+    }
+    span.end(&mut pass);
+}
 
 /// The ids the two shaders are registered under: random constants, as the
 /// film's is.
@@ -109,6 +241,24 @@ pub fn pool_buffer(render_world: &World) -> Option<Buffer> {
     render_world.get_resource::<ParticleBuffers>()?.pool.clone()
 }
 
+/// How many particle draws each view filed after the resolve this frame, for
+/// a test that holds where a temporal view's particles go. Not part of the
+/// API.
+#[doc(hidden)]
+#[must_use]
+pub fn resolved_draws(render_world: &World) -> Vec<(Entity, usize)> {
+    render_world
+        .get_resource::<ResolvedPhases>()
+        .map(|phases| {
+            phases
+                .views
+                .iter()
+                .map(|(view, items)| (view.main_entity.id(), items.len()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// The render world's flag the main world's planner waits on.
 #[derive(Resource, Clone)]
 struct ReadyFlag(SimulationReady);
@@ -139,6 +289,9 @@ pub(crate) struct ParticleDrawKey {
     view: MeshPipelineKey,
     alpha: bool,
     lit: bool,
+    /// Drawn after a temporal resolve: `ASHLAR_RESOLVED`, the unjittered
+    /// projection.
+    resolved: bool,
 }
 
 impl SpecializedRenderPipeline for ParticlePipelines {
@@ -150,6 +303,9 @@ impl SpecializedRenderPipeline for ParticlePipelines {
         let mut vertex_defs: Vec<ShaderDefVal> = Vec::new();
         if samples > 1 {
             vertex_defs.push("MULTISAMPLED".into());
+        }
+        if key.resolved {
+            vertex_defs.push("ASHLAR_RESOLVED".into());
         }
         let mut fragment_defs = vertex_defs.clone();
         fragment_defs.push("SHADOW_FILTER_METHOD_HARDWARE_2X2".into());
@@ -248,8 +404,11 @@ pub(crate) fn build(app: &mut App, ready: SimulationReady) {
         .insert_resource(ReadyFlag(ready))
         .init_resource::<ParticleBuffers>()
         .init_resource::<ParticleDrawList>()
+        .init_resource::<ResolvedPhases>()
+        .init_resource::<DrawFunctions<AshlarResolved3d>>()
         .init_gpu_resource::<SpecializedRenderPipelines<ParticlePipelines>>()
         .add_render_command::<Transparent3d, DrawParticleItem>()
+        .add_render_command::<AshlarResolved3d, DrawParticleItem>()
         .add_systems(
             RenderStartup,
             init_particle_pipelines.after(MeshPipelineSystems),
@@ -269,6 +428,21 @@ pub(crate) fn build(app: &mut App, ready: SimulationReady) {
 
 /// Registers the two shaders. Called from the plugin's `finish`.
 pub(crate) fn finish(app: &mut App) {
+    // In `finish`, after every plugin's `build`, so the pass lands in the
+    // `Core3d` schedule `Core3dPlugin` made and not in one it replaces. The
+    // sets order it after TAA without naming `bevy_anti_alias`.
+    // A plugin added twice is finished twice; the pass is added once.
+    if let Some(render_app) = app.get_sub_app_mut(RenderApp)
+        && !render_app.world().contains_resource::<ResolvedPassAdded>()
+    {
+        render_app.init_resource::<ResolvedPassAdded>();
+        render_app.add_systems(
+            Core3d,
+            draw_resolved_particles
+                .after(Core3dSystems::EarlyPostProcess)
+                .before(Core3dSystems::PostProcess),
+        );
+    }
     let Some(mut shaders) = app.world_mut().get_resource_mut::<Assets<Shader>>() else {
         return;
     };
@@ -336,10 +510,12 @@ fn init_particle_pipelines(
     });
 }
 
-/// Files one transparent item per emitter each `Hdr` view sees, and builds
-/// the uniform list the items point into.
+/// Files one item per emitter each `Hdr` view sees, into `Transparent3d`, or
+/// into [`ResolvedPhases`] on a view with a temporal filter, and builds the
+/// uniform list the items point into.
 #[allow(clippy::needless_pass_by_value, reason = "Bevy system parameters")]
 #[allow(clippy::too_many_arguments, reason = "one queue system's inputs")]
+#[allow(clippy::too_many_lines, reason = "one loop over views and draws")]
 fn queue_particles(
     frame: Option<Res<ParticleFrame>>,
     pipelines: Option<Res<ParticlePipelines>>,
@@ -347,31 +523,44 @@ fn queue_particles(
     mut specialized: ResMut<SpecializedRenderPipelines<ParticlePipelines>>,
     cache: Res<PipelineCache>,
     draw_functions: Res<DrawFunctions<Transparent3d>>,
+    resolved_functions: Res<DrawFunctions<AshlarResolved3d>>,
     mut phases: ResMut<ViewSortedRenderPhases<Transparent3d>>,
-    views: Query<(&ExtractedView, &ExtractedCamera)>,
+    mut resolved_phases: ResMut<ResolvedPhases>,
+    views: Query<(&ExtractedView, &ExtractedCamera, Has<TemporalJitter>)>,
     key_cache: Res<ViewKeyCache>,
     mut list: ResMut<ParticleDrawList>,
     mut warned: Local<bool>,
 ) {
     list.draws.clear();
+    resolved_phases.views.clear();
     let (Some(frame), Some(pipelines), Some(renderer)) = (frame, pipelines, renderer) else {
         return;
     };
     if frame.draws.is_empty() {
         return;
     }
-    let Some(draw_function) = draw_functions.read().get_id::<DrawParticleItem>() else {
+    let (Some(draw_function), Some(resolved_function)) = (
+        draw_functions.read().get_id::<DrawParticleItem>(),
+        resolved_functions.read().get_id::<DrawParticleItem>(),
+    ) else {
         return;
     };
-    for (view, camera) in &views {
-        let Some(phase) = phases.get_mut(&view.retained_view_entity) else {
-            continue;
-        };
+    for (view, camera, temporal) in &views {
         let Some(&view_key) = key_cache.get(&view.retained_view_entity) else {
             continue;
         };
+        let mut phase = if temporal {
+            None
+        } else {
+            let Some(phase) = phases.get_mut(&view.retained_view_entity) else {
+                continue;
+            };
+            Some(phase)
+        };
+        let mut resolved = Vec::new();
         let main = view.retained_view_entity.main_entity.id();
         let view_position = view.world_from_view.translation();
+        let rangefinder = view.rangefinder3d();
         for draw in &frame.draws {
             let Some(&(_, share)) = draw.cameras.iter().find(|(camera, _)| *camera == main) else {
                 continue;
@@ -393,6 +582,7 @@ fn queue_particles(
                     view: view_key,
                     alpha: draw.blend == ParticleBlend::Alpha,
                     lit: draw.lit,
+                    resolved: temporal,
                 },
             );
             let flip = draw.blend == ParticleBlend::Alpha
@@ -412,19 +602,39 @@ fn queue_particles(
                 pad_a: 0,
                 pad_b: 0,
             });
-            phase.add_transient(Transparent3d {
-                sorting_info: TransparentSortingInfo3d::Sorted {
-                    mesh_center: draw.middle,
-                    depth_bias: 0.0,
-                },
-                distance: 0.0,
-                pipeline,
-                entity: (renderer.0, MainEntity::from(draw.entity)),
-                draw_function,
-                batch_range: 0..1,
-                extra_index: PhaseItemExtraIndex::DynamicOffset(index),
-                indexed: false,
-            });
+            let entity = (renderer.0, MainEntity::from(draw.entity));
+            let extra_index = PhaseItemExtraIndex::DynamicOffset(index);
+            if let Some(phase) = phase.as_mut() {
+                phase.add_transient(Transparent3d {
+                    sorting_info: TransparentSortingInfo3d::Sorted {
+                        mesh_center: draw.middle,
+                        depth_bias: 0.0,
+                    },
+                    distance: 0.0,
+                    pipeline,
+                    entity,
+                    draw_function,
+                    batch_range: 0..1,
+                    extra_index,
+                    indexed: false,
+                });
+            } else {
+                resolved.push(AshlarResolved3d {
+                    distance: rangefinder.distance(&draw.middle),
+                    pipeline,
+                    entity,
+                    draw_function: resolved_function,
+                    batch_range: 0..1,
+                    extra_index,
+                });
+            }
+        }
+        if !resolved.is_empty() {
+            // Back to front: the distance grows toward the camera.
+            resolved.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+            resolved_phases
+                .views
+                .insert(view.retained_view_entity, resolved);
         }
     }
 }

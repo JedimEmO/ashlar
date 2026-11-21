@@ -10,7 +10,9 @@
 //! The GPU cases each open a small studio of their own: a dark box room four
 //! metres by three by four with one window slot, a sun through it, and an `Hdr`
 //! camera with a depth prepass. They are `#[ignore]`d, because they need a GPU,
-//! and `just draw` runs them.
+//! and `just draw` runs them. The two haze cases run again with the camera
+//! under Bevy's TAA, where the haze's dither moves with the frame and it marches
+//! half the steps, and must hold the same.
 #![allow(
     clippy::unwrap_used,
     reason = "fixtures built in the test, where a failure is the test failing"
@@ -927,20 +929,50 @@ const TEST_HAZE: AshlarHaze = AshlarHaze::new(0.0015, 1.0, 0.5, 60.0)
     .with_reach(8.0)
     .with_steps(64);
 
+/// Frames a temporal camera settles for before a capture: eight cycles of
+/// its jitter.
+const RESOLVE: u32 = 64;
+
+/// The studio's camera under Bevy's TAA, as a temporal lens makes it.
+fn temporal(studio: &mut AirStudio) {
+    let camera = studio.camera;
+    studio.world().entity_mut(camera).insert((
+        bevy::anti_alias::taa::TemporalAntiAliasing::default(),
+        bevy::render::camera::MipBias(0.0),
+        bevy::light::ShadowFilteringMethod::Temporal,
+    ));
+}
+
 #[test]
 #[ignore = "needs a GPU: just draw"]
 fn a_window_casts_a_beam_in_haze() {
+    beam_in_haze(false);
+}
+
+/// The same beam seen through a temporal filter, where the haze's dither
+/// moves with the frame and it marches half the steps.
+#[test]
+#[ignore = "needs a GPU: just draw"]
+fn a_window_casts_a_beam_in_haze_under_taa() {
+    beam_in_haze(true);
+}
+
+fn beam_in_haze(taa: bool) {
     let mut studio = AirStudio::open(WgpuSettings::default());
+    if taa {
+        temporal(&mut studio);
+    }
+    let settle = if taa { RESOLVE } else { 0 };
     let sun = {
         let world = studio.world();
         let mut lights = world.query_filtered::<Entity, With<DirectionalLight>>();
         lights.single(world).unwrap()
     };
     studio.world().entity_mut(sun).insert(VolumetricLight);
-    let off = studio.capture(4);
+    let off = studio.capture(4 + settle);
     let camera = studio.camera;
     studio.world().entity_mut(camera).insert(TEST_HAZE);
-    let on = studio.capture(6);
+    let on = studio.capture(6 + settle);
     let (beam, shade) = (
         AirStudio::pixel_of(THROUGH_BEAM),
         AirStudio::pixel_of(IN_SHADE),
@@ -961,7 +993,21 @@ fn a_window_casts_a_beam_in_haze() {
 #[test]
 #[ignore = "needs a GPU: just draw"]
 fn haze_carries_no_lamp_through_a_wall() {
+    no_lamp_through_a_wall(false);
+}
+
+#[test]
+#[ignore = "needs a GPU: just draw"]
+fn haze_carries_no_lamp_through_a_wall_under_taa() {
+    no_lamp_through_a_wall(true);
+}
+
+fn no_lamp_through_a_wall(taa: bool) {
     let mut studio = AirStudio::open(WgpuSettings::default());
+    if taa {
+        temporal(&mut studio);
+    }
+    let settle = if taa { RESOLVE } else { 0 };
     // A shut box beside the room, sharing its +X wall.
     let dark = studio
         .world()
@@ -997,14 +1043,32 @@ fn haze_carries_no_lamp_through_a_wall() {
         .id();
     let camera = studio.camera;
     studio.world().entity_mut(camera).insert(TEST_HAZE);
-    let lit = studio.capture(6);
+    let lit = studio.capture(6 + settle);
     studio.world().entity_mut(lamp).insert(Visibility::Hidden);
-    let unlit = studio.capture(6);
+    let unlit = studio.capture(6 + settle);
+    // Under TAA a hard edge, the window's or the sun patch's, is never quite
+    // still: each frame's jitter moves it under a pixel, and the resolve
+    // takes a tenth of that frame where its history is new. So a pixel at an
+    // edge of the unlit frame is left out there; the lamp would light the
+    // haze in a broad cone, nowhere near an edge alone.
+    let edge = |i: usize| {
+        let side = SIDE as usize;
+        let (x, y) = (i % side, i / side);
+        let here = unlit.codes[i];
+        (y.saturating_sub(1)..(y + 2).min(side)).any(|ny| {
+            (x.saturating_sub(1)..(x + 2).min(side)).any(|nx| {
+                let there = unlit.codes[ny * side + nx];
+                (0..3).any(|c| here[c].abs_diff(there[c]) > 8)
+            })
+        })
+    };
     let worst = lit
         .codes
         .iter()
         .zip(&unlit.codes)
-        .map(|(a, b)| (0..3).map(|c| a[c].abs_diff(b[c])).max().unwrap_or(0))
+        .enumerate()
+        .filter(|(i, _)| !taa || !edge(*i))
+        .map(|(_, (a, b))| (0..3).map(|c| a[c].abs_diff(b[c])).max().unwrap_or(0))
         .max()
         .unwrap_or(0);
     println!("the lamp behind the wall moves a pixel of the room by {worst} codes at most");

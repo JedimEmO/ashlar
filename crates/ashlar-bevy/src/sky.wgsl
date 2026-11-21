@@ -3,6 +3,12 @@
     mesh_view_bindings::view,
 }
 #import bevy_render::view::View
+#ifdef PREPASS_FRAGMENT
+#import bevy_pbr::prepass_io::FragmentOutput
+#ifdef MOTION_VECTOR_PREPASS
+#import bevy_pbr::prepass_bindings::previous_view_uniforms
+#endif
+#endif
 
 struct AshlarSkyUniform {
     // xyz = unit sun direction (world space), w = solar elevation (radians)
@@ -21,8 +27,12 @@ struct AshlarSkyUniform {
     clouds: vec4<f32>,
 };
 
+// The prepass reads nothing of the sky's, and a depth-only prepass binds an
+// empty material group.
+#ifndef PREPASS_PIPELINE
 @group(#{MATERIAL_BIND_GROUP}) @binding(0)
 var<uniform> sky: AshlarSkyUniform;
+#endif
 
 // The exposure the palette's colours are written for: Bevy's default camera,
 // EV100 9.7, which is `1 / (2^9.7 * 1.2)`. At that exposure a colour of the
@@ -57,6 +67,36 @@ fn vertex(in: Vertex) -> SkyVertexOutput {
     out.position = vec4<f32>(clip.xy, 0.0, clip.w);
     return out;
 }
+
+#ifdef PREPASS_PIPELINE
+// The dome in the prepass writes no depth, so SSAO and water still read an
+// infinite sky, but it writes how the sky moved: a direction has no position,
+// so its motion is the camera's turn alone, this frame's unjittered projection
+// of the direction against the previous frame's. A temporal filter then takes
+// the sky's history from where the sky was, not from where the dome's pixel
+// was. Its normal is zero, as the cleared target is. A depth-only prepass has
+// no fragment stage at all.
+#ifdef PREPASS_FRAGMENT
+@fragment
+fn fragment(in: SkyVertexOutput) -> FragmentOutput {
+    var out: FragmentOutput;
+#ifdef NORMAL_PREPASS
+    out.normal = vec4<f32>(0.0);
+#endif
+#ifdef MOTION_VECTOR_PREPASS
+    let dir = vec4<f32>(normalize(in.local_ray), 0.0);
+    let now = view.unjittered_clip_from_world * dir;
+    let before = previous_view_uniforms.clip_from_world * dir;
+    // A direction behind the previous frame's eye has no place on its screen;
+    // it is far outside the history whichever way it is clipped.
+    let before_w = select(-1e-4, 1e-4, before.w >= 0.0);
+    let before_safe = select(before_w, before.w, abs(before.w) > 1e-4);
+    out.motion_vector = (now.xy / now.w - before.xy / before_safe) * vec2<f32>(0.5, -0.5);
+#endif
+    return out;
+}
+#endif
+#else
 
 fn sky_grad2(cell: vec2<i32>) -> vec2<f32> {
     var n = u32(cell.x) * 1597334677u ^ u32(cell.y) * 3812015801u;
@@ -269,3 +309,4 @@ fn fragment(in: SkyVertexOutput) -> @location(0) vec4<f32> {
     let exposed = radiance * (view.exposure / SKY_AUTHORED_EXPOSURE);
     return vec4<f32>(max(exposed, vec3<f32>(0.0)), 1.0);
 }
+#endif

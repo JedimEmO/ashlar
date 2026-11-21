@@ -677,9 +677,9 @@ impl MaterialExtension for AntiTilingExtension {
         _pipeline: &bevy::pbr::MaterialExtensionPipeline,
         descriptor: &mut bevy::render::render_resource::RenderPipelineDescriptor,
         layout: &bevy::mesh::MeshVertexBufferLayoutRef,
-        _key: bevy::pbr::MaterialExtensionKey<Self>,
+        key: bevy::pbr::MaterialExtensionKey<Self>,
     ) -> Result<(), bevy::render::render_resource::SpecializedMeshPipelineError> {
-        specialize_surface(descriptor, layout, false)
+        specialize_surface(descriptor, layout, key.mesh_key, false)
     }
 }
 
@@ -696,10 +696,32 @@ impl MaterialExtension for TerrainSplatExtension {
         _pipeline: &bevy::pbr::MaterialExtensionPipeline,
         descriptor: &mut bevy::render::render_resource::RenderPipelineDescriptor,
         layout: &bevy::mesh::MeshVertexBufferLayoutRef,
-        _key: bevy::pbr::MaterialExtensionKey<Self>,
+        key: bevy::pbr::MaterialExtensionKey<Self>,
     ) -> Result<(), bevy::render::render_resource::SpecializedMeshPipelineError> {
-        specialize_surface(descriptor, layout, true)
+        specialize_surface(descriptor, layout, key.mesh_key, true)
     }
+}
+
+/// Whether `key` is a shadow map's: a depth-only prepass with a projection.
+///
+/// A cooked piece casts with both faces there. Its walls are separate slabs
+/// that meet without shared edges, and with back faces culled a line of
+/// shadow texels along such a joint opens and shuts as the sun moves; in the
+/// slice that line is three blobs of light down the wall opposite a window.
+/// The far face of a slab closes it. A camera's own prepass carries no
+/// projection in its key, so it keeps the material's culling: a single-sided
+/// piece seen from behind must not write depth its main pass then leaves
+/// unpainted. Glazing and water cast no shadow, so they are not drawn here.
+fn is_shadow_view(key: bevy::pbr::MeshPipelineKey) -> bool {
+    use bevy::pbr::MeshPipelineKey;
+    key.contains(MeshPipelineKey::DEPTH_PREPASS)
+        && !key.intersects(
+            MeshPipelineKey::NORMAL_PREPASS
+                | MeshPipelineKey::MOTION_VECTOR_PREPASS
+                | MeshPipelineKey::DEFERRED_PREPASS,
+        )
+        && key.intersection(MeshPipelineKey::VIEW_PROJECTION_RESERVED_BITS)
+            != MeshPipelineKey::VIEW_PROJECTION_NONSTANDARD
 }
 
 /// What both extensions ask of a pipeline, `terrain` being which of them asks.
@@ -711,11 +733,17 @@ impl MaterialExtension for TerrainSplatExtension {
 /// `ASHLAR_SPLAT_WEIGHTS`: a terrain material on a mesh without them draws
 /// its first layer alone, and a wall's material on a mesh that has them
 /// leaves them unread.
+///
+/// A shadow view draws both faces; see [`is_shadow_view`].
 fn specialize_surface(
     descriptor: &mut bevy::render::render_resource::RenderPipelineDescriptor,
     layout: &bevy::mesh::MeshVertexBufferLayoutRef,
+    key: bevy::pbr::MeshPipelineKey,
     terrain: bool,
 ) -> Result<(), bevy::render::render_resource::SpecializedMeshPipelineError> {
+    if is_shadow_view(key) {
+        descriptor.primitive.cull_mode = None;
+    }
     if terrain {
         push_shader_def(&mut descriptor.vertex.shader_defs, "ASHLAR_TERRAIN_SPLAT");
         if let Some(fragment) = descriptor.fragment.as_mut() {
@@ -4384,6 +4412,107 @@ mod tests {
             (base(roomless) - 2.0).abs() < 1e-3,
             "an interior piece in no room takes the building's foot: {}",
             base(roomless)
+        );
+    }
+
+    /// The cull mode a cooked piece's pipeline gets under `key`, from a
+    /// descriptor that starts with back faces culled as Bevy gives it.
+    fn cull_under(key: bevy::pbr::MeshPipelineKey) -> Option<bevy::render::render_resource::Face> {
+        use bevy::render::render_resource::{Face, RenderPipelineDescriptor};
+        let mut mesh = Mesh::new(
+            bevy::mesh::PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        );
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0f32; 3]; 3]);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0f32; 2]; 3]);
+        mesh.insert_attribute(
+            crate::ATTRIBUTE_ASHLAR_FRAME,
+            bevy::mesh::VertexAttributeValues::Snorm16x4(vec![[0; 4]; 3]),
+        );
+        mesh.insert_attribute(
+            crate::ATTRIBUTE_ASHLAR_SURFACE,
+            bevy::mesh::VertexAttributeValues::Unorm8x4(vec![[0; 4]; 3]),
+        );
+        let mut layouts = bevy::mesh::MeshVertexBufferLayouts::default();
+        let layout = mesh.get_mesh_vertex_buffer_layout(&mut layouts);
+        let mut descriptor = RenderPipelineDescriptor::default();
+        descriptor.primitive.cull_mode = Some(Face::Back);
+        if key.contains(bevy::pbr::MeshPipelineKey::DEPTH_PREPASS) {
+            descriptor
+                .vertex
+                .shader_defs
+                .push("PREPASS_PIPELINE".into());
+        }
+        specialize_surface(&mut descriptor, &layout, key, false).expect("the layout fits");
+        descriptor.primitive.cull_mode
+    }
+
+    #[test]
+    fn a_shadow_view_draws_both_faces_and_a_camera_prepass_with_normals_does_not() {
+        use bevy::pbr::MeshPipelineKey as Key;
+        use bevy::render::render_resource::Face;
+        let sun =
+            Key::DEPTH_PREPASS | Key::VIEW_PROJECTION_ORTHOGRAPHIC | Key::UNCLIPPED_DEPTH_ORTHO;
+        let spot = Key::DEPTH_PREPASS | Key::VIEW_PROJECTION_PERSPECTIVE;
+        assert_eq!(cull_under(sun), None, "the sun's cascades take both faces");
+        assert_eq!(cull_under(spot), None, "a spot's map takes both faces");
+        assert_eq!(
+            cull_under(sun | Key::MAY_DISCARD),
+            None,
+            "a masked caster takes both faces too"
+        );
+        let slice = Key::DEPTH_PREPASS | Key::NORMAL_PREPASS | Key::MOTION_VECTOR_PREPASS;
+        assert_eq!(
+            cull_under(slice),
+            Some(Face::Back),
+            "the slice's prepass culls"
+        );
+        assert_eq!(
+            cull_under(Key::DEPTH_PREPASS | Key::NORMAL_PREPASS),
+            Some(Face::Back)
+        );
+        assert_eq!(
+            cull_under(Key::DEPTH_PREPASS),
+            Some(Face::Back),
+            "a camera's depth-only prepass has no projection in its key and keeps culling"
+        );
+        assert_eq!(
+            cull_under(Key::NONE),
+            Some(Face::Back),
+            "the main pass culls"
+        );
+    }
+
+    #[test]
+    fn the_prepass_moves_by_the_previous_transform_and_the_previous_time() {
+        let prepass = WGSL
+            .split("#ifdef PREPASS_PIPELINE\n\n#ifdef ASHLAR_COMPACT_VERTEX")
+            .nth(1)
+            .and_then(|rest| rest.split("@fragment").next())
+            .expect("the compact prepass vertex");
+        let motion = prepass
+            .split("#ifdef MOTION_VECTOR_PREPASS")
+            .nth(1)
+            .and_then(|rest| {
+                rest.split("#endif\n\n#ifdef VERTEX_OUTPUT_INSTANCE_INDEX")
+                    .next()
+            })
+            .expect("the motion vector block");
+        assert!(
+            motion.contains("mesh_functions::get_previous_world_from_local(vertex.instance_index)"),
+            "the previous transform: {motion}"
+        );
+        assert!(
+            motion.contains("ashlar_globals.time - ashlar_globals.delta_time"),
+            "the previous clock: {motion}"
+        );
+        for path in ["ashlar_sway_angle(", "ashlar_vertex_wind(previous.xyz"] {
+            assert!(motion.contains(path), "the previous position takes {path}");
+        }
+        assert!(motion.contains("out.previous_world_position = previous;"));
+        assert!(
+            !prepass.contains("previous_world_position = world"),
+            "no cooked piece reports itself as still"
         );
     }
 }

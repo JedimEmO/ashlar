@@ -1,19 +1,30 @@
-//! Film grain and a vignette: one full-screen pass on a camera that asks for it.
+//! The camera's lens and film: grain, a vignette and a colour fringe in one
+//! full-screen pass, and the lens that turns on Bevy's temporal resolve, depth
+//! of field and metering.
 //!
 //! A clean render of a lit room is sharper and quieter than anything a lens and
 //! an emulsion make of it, and that reads as sterile before it reads as wrong.
 //! [`AshlarFilm`] on a camera takes a little of that away: a fine grain that is
-//! a share of each pixel's own value, and corners a little darker than the
-//! middle. Bevy 0.19 has a vignette of its own and no grain; this pass does
-//! both, so a camera that wants them pays for one pass and not two.
+//! a share of each pixel's own value, corners a little darker than the middle,
+//! and red and blue parting a little toward the corners. Bevy 0.19 has a
+//! vignette and a chromatic aberration of its own and no grain; this pass does
+//! all three, so a camera that wants them pays for one pass and not two.
 //!
 //! The pass is Bevy's [`FullscreenMaterial`], drawn in the post-process set
-//! before the tonemapper. On an HDR camera it reads the frame before it is
-//! tonemapped; on a camera without `Hdr`, which tonemaps in the mesh shader, it
-//! reads the tonemapped colour. Both effects multiply the colour, so the same
-//! numbers look about the same either way. It binds one texture and one
-//! uniform, which is within WebGPU's floor; `tests/webgpu_limits.rs` writes
-//! it as WGSL.
+//! after the tonemapper and after Bevy's FXAA, SMAA and sharpening. Bevy's
+//! bloom, depth of field and auto exposure all run before the tonemapper, and
+//! two of them are systems we cannot name, so a pass before the tonemapper
+//! could only be ordered against them by luck. After the tonemapper it comes
+//! after every one of them. The colour it reads is display-referred, 0 to 1,
+//! whether or not the camera is `Hdr`. It binds one texture and one uniform,
+//! which is within WebGPU's floor; `tests/webgpu_limits.rs` writes it as WGSL.
+//!
+//! [`AshlarLens`] is the rest of the lens. It is written by a look, and the
+//! plugin turns it into Bevy's components: `TemporalAntiAliasing` with the
+//! temporal shadow filter, `DepthOfField` in Gaussian mode focused by
+//! [`AshlarFocus`], and `AutoExposure` bounded by [`AshlarMetering`] to a
+//! fraction of a stop around the exposure the camera already has. It takes
+//! away only what it put there.
 //!
 //! The grain is a hash of the pixel's cell and a frame number, with no noise
 //! texture. With [`AshlarClock`] in the app, which `AshlarPlugin` adds, the
@@ -25,9 +36,42 @@
 //! wrote is the component it reads back.
 //!
 //! [`AshlarPlugin`](crate::baked::AshlarPlugin) adds [`AshlarFilmPlugin`]. With
-//! no camera carrying the component, nothing is drawn.
+//! no camera carrying the components, nothing is drawn.
+//!
+//! A camera with a temporal lens, gentle depth of field and metering, and a
+//! film with a trace of grain and fringe:
+//!
+//! ```
+//! use ashlar_bevy::film::{AshlarDepthOfField, AshlarFilm, AshlarLens, AshlarMetering};
+//! use bevy::prelude::*;
+//!
+//! let metering = AshlarMetering {
+//!     reference: -2.5,
+//!     share: 0.5,
+//!     darker: 1.0,
+//!     brighter: 0.5,
+//!     speed: [2.0, 1.0],
+//! };
+//! let camera = (
+//!     Camera3d::default(),
+//!     AshlarLens::TEMPORAL
+//!         .with_depth_of_field(AshlarDepthOfField::new(0.0025, 0.006))
+//!         .with_metering(metering),
+//!     AshlarFilm::new(0.02, 1.5, 0.2, 0.55).with_fringe(0.0008),
+//! );
+//! # let _ = camera;
+//! ```
+
+mod focus;
+mod lens;
+mod metering;
+
+pub use focus::{AshlarFocus, FARTHEST_FOCUS, FOCUS_SECONDS, HOLD_SECONDS, NEAREST_FOCUS};
+pub use lens::{AshlarDepthOfField, AshlarLens, AshlarLensSettle};
+pub use metering::AshlarMetering;
 
 use bevy::{
+    anti_alias::{contrast_adaptive_sharpening::cas, fxaa::fxaa, smaa::smaa},
     asset::uuid::Uuid,
     core_pipeline::{
         Core3dSystems,
@@ -36,7 +80,6 @@ use bevy::{
     },
     diagnostic::FrameCount,
     ecs::{schedule::ScheduleConfigs, system::BoxedSystem},
-    post_process::bloom::bloom,
     prelude::*,
     render::{
         Render, RenderApp, RenderSystems, extract_component::ExtractComponent,
@@ -61,9 +104,9 @@ pub const FILM_WGSL: &str = include_str!("film.wgsl");
 /// How many frames the grain runs through before it repeats.
 const FRAME_PERIOD: u32 = 1024;
 
-/// Film grain and a vignette: one full-screen pass on any camera that carries
-/// it, before tonemapping on an HDR camera and on the tonemapped colour on one
-/// without. Zero in both does nothing but cost the pass.
+/// Film grain, a vignette and a colour fringe: one full-screen pass on any
+/// camera that carries it, on the tonemapped colour. Zero in all three does
+/// nothing but cost the pass.
 ///
 /// The uniform is 32 bytes, a multiple of 16, as std140 lays a uniform block
 /// out.
@@ -80,18 +123,21 @@ pub struct AshlarFilm {
     /// The frame the grain is hashed with, `FrameCount % 1024`. Written in the
     /// render world each frame; zero in the component a game holds.
     frame: f32,
-    pad_a: f32,
+    /// How far red and blue part at the frame's corners, as a share of the
+    /// half-diagonal (0.0008 is under a pixel at 1280×800). Zero at the
+    /// centre, growing with the square of the radius.
+    pub fringe: f32,
     pad_b: f32,
     pad_c: f32,
 }
 
 impl AshlarFilm {
-    /// No grain and no vignette.
+    /// No grain, no vignette and no fringe.
     pub const OFF: Self = Self::new(0.0, 1.0, 0.0, 1.0);
 
     /// A film of `grain` (a share of luminance) in cells `grain_size` pixels
     /// across, and a vignette that darkens the corners by `vignette`, starting
-    /// `vignette_from` of the way from the centre to a corner.
+    /// `vignette_from` of the way from the centre to a corner. No fringe.
     #[must_use]
     pub const fn new(grain: f32, grain_size: f32, vignette: f32, vignette_from: f32) -> Self {
         Self {
@@ -100,10 +146,17 @@ impl AshlarFilm {
             vignette,
             vignette_from,
             frame: 0.0,
-            pad_a: 0.0,
+            fringe: 0.0,
             pad_b: 0.0,
             pad_c: 0.0,
         }
+    }
+
+    /// The same film with red and blue parting by `fringe` of the
+    /// half-diagonal at the corners.
+    #[must_use]
+    pub const fn with_fringe(self, fringe: f32) -> Self {
+        Self { fringe, ..self }
     }
 }
 
@@ -112,31 +165,42 @@ impl FullscreenMaterial for AshlarFilm {
         film_shader_handle().into()
     }
 
-    /// After bloom and before the tonemapper. Bevy's default orders a
-    /// full-screen material against the tonemapper only, and bloom is ordered
-    /// against the tonemapper only, so the two were free to be encoded either
-    /// way round. This pass reads the frame and writes it to the view's other
-    /// texture; bloom adds its halo to the texture it read. When this pass's
-    /// copy was submitted first, the halo went into the texture nothing reads
-    /// again, and the frame was drawn with no bloom at all: about one frame
-    /// in four, as a step of the whole picture.
+    /// After the tonemapper, FXAA, SMAA and sharpening, in the post-process
+    /// set, so after every pass that reads and writes the frame.
+    ///
+    /// Every post pass reads the view's current texture and writes the other.
+    /// Two passes with no order between them are free to be encoded either way
+    /// round, and the one encoded first has its work drawn over: the air pass
+    /// lost bloom about one frame in four that way, when this pass sat beside
+    /// it before the tonemapper. Bloom, depth of field, auto exposure and
+    /// Bevy's effect stack are all ordered before the tonemapper, two of them
+    /// through systems that are not public, so after the tonemapper is the one
+    /// place this pass can be ordered against all of them.
+    /// `tests/lens.rs` holds the order against every system in the set.
     fn schedule_configs(system: ScheduleConfigs<BoxedSystem>) -> ScheduleConfigs<BoxedSystem> {
         system
             .in_set(Core3dSystems::PostProcess)
-            .after(bloom)
-            .before(tonemapping)
+            .after(tonemapping)
+            .after(fxaa)
+            .after(smaa)
+            .after(cas)
     }
 }
 
-/// Registers `FullscreenMaterialPlugin::<AshlarFilm>`, the shader, and the frame counter.
+/// Registers the film pass and the lens: `FullscreenMaterialPlugin::<AshlarFilm>`,
+/// the shader, the frame counter, Bevy's `AutoExposurePlugin` when nobody has
+/// added it, the metering mask, and the systems that keep a camera's Bevy
+/// components in step with its [`AshlarLens`] and [`AshlarFocus`].
 ///
 /// Adding it twice, or beside a game that added the material plugin itself,
-/// is harmless.
+/// is harmless. A game that adds `AutoExposurePlugin` itself must add it before
+/// this plugin, since Bevy refuses a second one.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AshlarFilmPlugin;
 
 impl Plugin for AshlarFilmPlugin {
     fn build(&self, app: &mut App) {
+        lens::build(app);
         if app.is_plugin_added::<FullscreenMaterialPlugin<AshlarFilm>>() {
             return;
         }
@@ -151,8 +215,10 @@ impl Plugin for AshlarFilmPlugin {
     }
 
     /// The shader is inserted in `finish`, for the sky's reason: an app with
-    /// no `Assets<Shader>` has no renderer to need one.
+    /// no `Assets<Shader>` has no renderer to need one. The metering mask is
+    /// made there too, once an `Assets<Image>` exists.
     fn finish(&self, app: &mut App) {
+        metering::make_mask(app);
         let Some(mut shaders) = app.world_mut().get_resource_mut::<Assets<Shader>>() else {
             return;
         };
@@ -210,10 +276,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn off_is_zero_grain_and_zero_vignette() {
+    fn off_is_zero_grain_zero_vignette_and_no_fringe() {
         assert_eq!(AshlarFilm::OFF.grain, 0.0);
         assert_eq!(AshlarFilm::OFF.vignette, 0.0);
+        assert_eq!(AshlarFilm::OFF.fringe, 0.0);
         let film = AshlarFilm::new(0.02, 1.5, 0.2, 0.55);
+        assert_eq!(film.fringe, 0.0, "a new film has no fringe");
+        let fringed = film.with_fringe(0.0015);
+        assert_eq!(fringed.fringe, 0.0015);
+        assert_eq!(
+            AshlarFilm {
+                fringe: 0.0,
+                ..fringed
+            },
+            film,
+            "the fringe changes nothing else"
+        );
         assert_eq!(
             (
                 film.grain,
@@ -235,6 +313,7 @@ mod tests {
             "vignette: f32",
             "vignette_from: f32",
             "frame: f32",
+            "fringe: f32",
         ];
         let mut from = 0;
         for field in fields {

@@ -11,7 +11,8 @@
 //! [`AshlarAtmosphere`] resource and [`AtmospherePlugin`]:
 //! - **Real-time WGSL Sky Dome** ([`AshlarSkyDome`] + [`AshlarSkyMaterial`]):
 //!   rendered directly onto the reversed-Z far plane (`clip.z = 0.0`,
-//!   `depth_write_enabled = false`, no prepass or shadow-pass pollution), in
+//!   `depth_write_enabled = false` in every pass; in the prepass it writes
+//!   only the sky's motion, for a temporal filter, and it casts nothing), in
 //!   the scene's light, so it follows the camera's exposure as the lit
 //!   surfaces under it do (its palette is written for Bevy's default), with
 //!   Rayleigh + Henyey-Greenstein Mie scattering, limb-darkened solar/lunar
@@ -52,6 +53,13 @@ use bevy::{
 };
 
 use crate::anti_tiling::{AshlarWetness, AshlarWind};
+
+mod soft_shadows;
+
+pub use soft_shadows::{
+    AshlarSoftShadow, AshlarSoftShadowPlugin, SHADOW_BLOCKER_PATCH, SUN_PCSS_CALL_PATCH,
+    SUN_PCSS_FUNCTION_PATCH, SUN_PCSS_IMPORT_PATCH, SUN_PENUMBRA, SUN_SEARCH_METRES,
+};
 
 /// Edge resolution of each cubemap face, in texels.
 const CUBEMAP_SIDE: u32 = 64;
@@ -517,9 +525,19 @@ impl Material for AshlarSkyMaterial {
     }
 
     fn enable_prepass() -> bool {
-        // Never write into the depth or normal prepass so `WaterProfile`
-        // `prepass_depth` and `ScreenSpaceAmbientOcclusion` see infinite sky.
-        false
+        // The dome is in the prepass for its motion vectors alone: it writes
+        // no depth (see `specialize`), so `WaterProfile`'s `prepass_depth` and
+        // `ScreenSpaceAmbientOcclusion` still see an infinite sky, and a
+        // temporal filter takes the sky's history from where the sky was.
+        true
+    }
+
+    fn prepass_vertex_shader() -> ShaderRef {
+        sky_shader_handle().into()
+    }
+
+    fn prepass_fragment_shader() -> ShaderRef {
+        sky_shader_handle().into()
     }
 
     fn enable_shadows() -> bool {
@@ -532,12 +550,19 @@ impl Material for AshlarSkyMaterial {
         _layout: &MeshVertexBufferLayoutRef,
         _key: MaterialPipelineKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
-        descriptor.primitive.cull_mode = None;
-        if let Some(depth_stencil) = descriptor.depth_stencil.as_mut() {
-            depth_stencil.depth_write_enabled = Some(false);
-            depth_stencil.depth_compare = Some(CompareFunction::GreaterEqual);
-        }
+        specialize_dome(descriptor);
         Ok(())
+    }
+}
+
+/// Both faces, and no depth written in any pass the dome is drawn in, the
+/// prepass included: Bevy's prepass specializer calls the material's own
+/// `specialize` after its own, so this reaches the prepass pipeline too.
+fn specialize_dome(descriptor: &mut RenderPipelineDescriptor) {
+    descriptor.primitive.cull_mode = None;
+    if let Some(depth_stencil) = descriptor.depth_stencil.as_mut() {
+        depth_stencil.depth_write_enabled = Some(false);
+        depth_stencil.depth_compare = Some(CompareFunction::GreaterEqual);
     }
 }
 
@@ -867,7 +892,8 @@ impl Plugin for AtmospherePlugin {
         if !app.is_plugin_added::<MaterialPlugin<AshlarSkyMaterial>>() {
             app.add_plugins(MaterialPlugin::<AshlarSkyMaterial>::default());
         }
-        app.init_resource::<AtmosphereSyncState>()
+        app.add_plugins(AshlarSoftShadowPlugin)
+            .init_resource::<AtmosphereSyncState>()
             .add_systems(Update, sync_atmosphere)
             .add_systems(
                 PostUpdate,
@@ -1195,6 +1221,48 @@ mod tests {
             SKY_WGSL.contains("view.exposure / SKY_AUTHORED_EXPOSURE"),
             "the dome's radiance does not read the view's exposure"
         );
+    }
+
+    #[test]
+    fn the_dome_writes_motion_and_no_depth() {
+        use bevy::render::render_resource::{DepthStencilState, TextureFormat};
+        assert!(<AshlarSkyMaterial as Material>::enable_prepass());
+        assert!(!<AshlarSkyMaterial as Material>::enable_shadows());
+        let sky = |shader: ShaderRef| matches!(shader, ShaderRef::Handle(handle) if handle == sky_shader_handle());
+        assert!(sky(<AshlarSkyMaterial as Material>::prepass_vertex_shader()));
+        assert!(sky(
+            <AshlarSkyMaterial as Material>::prepass_fragment_shader()
+        ));
+        // The prepass descriptor as Bevy builds it: depth written, GreaterEqual.
+        let mut prepass = RenderPipelineDescriptor {
+            depth_stencil: Some(DepthStencilState {
+                format: TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(CompareFunction::GreaterEqual),
+                stencil: default(),
+                bias: default(),
+            }),
+            ..default()
+        };
+        specialize_dome(&mut prepass);
+        let depth = prepass
+            .depth_stencil
+            .expect("the prepass keeps its depth state");
+        assert_eq!(
+            depth.depth_write_enabled,
+            Some(false),
+            "the dome writes no depth"
+        );
+        assert_eq!(depth.depth_compare, Some(CompareFunction::GreaterEqual));
+        assert_eq!(prepass.primitive.cull_mode, None);
+        let fragment = SKY_WGSL
+            .split("#ifdef PREPASS_FRAGMENT\n@fragment")
+            .nth(1)
+            .and_then(|rest| rest.split("#else").next())
+            .expect("a prepass fragment");
+        assert!(fragment.contains("view.unjittered_clip_from_world * dir"));
+        assert!(fragment.contains("previous_view_uniforms.clip_from_world * dir"));
+        assert!(fragment.contains("out.motion_vector ="));
     }
 
     #[test]

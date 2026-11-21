@@ -214,13 +214,16 @@ pub mod prelude {
     pub use crate::browser::{BROWSER_LIMITS, FLOOR_FEATURES, HANDHELD_FEATURES, HANDHELD_LIMITS};
     pub use crate::clock::{AshlarClock, AshlarClockPlugin};
     pub use crate::environment::{
-        AshlarAtmosphere, AshlarSkyDome, AshlarSkyMaterial, AtmosphereCamera, AtmosphereFillLight,
-        AtmosphereKeyLight, AtmospherePlugin, DAY_ENVIRONMENT_INTENSITY,
-        NIGHT_ENVIRONMENT_INTENSITY, atmosphere_distance_fog, sky_dome_bundle,
+        AshlarAtmosphere, AshlarSkyDome, AshlarSkyMaterial, AshlarSoftShadow, AtmosphereCamera,
+        AtmosphereFillLight, AtmosphereKeyLight, AtmospherePlugin, DAY_ENVIRONMENT_INTENSITY,
+        NIGHT_ENVIRONMENT_INTENSITY, SUN_PENUMBRA, atmosphere_distance_fog, sky_dome_bundle,
         sky_environment_cubemap, sky_environment_cubemap_from, sky_environment_light,
         sky_environment_light_from,
     };
-    pub use crate::film::{AshlarFilm, AshlarFilmPlugin};
+    pub use crate::film::{
+        AshlarDepthOfField, AshlarFilm, AshlarFilmPlugin, AshlarFocus, AshlarLens,
+        AshlarLensSettle, AshlarMetering,
+    };
     pub use crate::fracture::{AshlarBreak, AshlarBreakables, AshlarBroken, AshlarShard};
     pub use crate::haze::{AshlarHaze, AshlarHazeBox, AshlarHazePlugin, AshlarHazeVolume};
     pub use crate::impostor::{

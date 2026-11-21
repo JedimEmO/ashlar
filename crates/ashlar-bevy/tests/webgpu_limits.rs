@@ -50,6 +50,16 @@
 //! tier's [`Frame`] then asks that the haze and the particle pipelines did
 //! compile, and that the handheld tier made no haze pipeline at all.
 //!
+//! The lens is held there as well. The slice's camera is what a temporal
+//! lens makes it: Bevy's TAA with its motion-vector prepass, the temporal
+//! shadow filter, Gaussian depth of field and auto exposure with a curve and
+//! a mask of its own, and no FXAA; a second slice camera is the handheld
+//! slice's, with FXAA and no temporal filter. The sun and the shadowed spot
+//! carry `AshlarSoftShadow`, so the shadow shaders are the patched ones, and
+//! the test asks that they are. Bevy's TAA, depth of field and auto exposure
+//! stages are written as WGSL beside ashlar's, and every particle draw is
+//! made both ways, drawn after the resolve and in the transparent phase.
+//!
 //! [`the_page_check_demands_the_floor`] holds the page check to the same
 //! numbers and features, so the page refuses exactly the adapters these tests
 //! would, and [`the_frame_needs_every_floor_feature`] holds that each feature
@@ -67,7 +77,7 @@ use ashlar_bevy::{
     browser::{
         BROWSER_LIMITS, FLOOR_FEATURES, HANDHELD_FEATURES, HANDHELD_LIMITS, browser_features,
     },
-    environment::{AshlarAtmosphere, AshlarSkyMaterial},
+    environment::{AshlarAtmosphere, AshlarSkyMaterial, AshlarSoftShadow},
     haze::AshlarHaze,
     impostor::{ImpostorExtension, ImpostorMaterial},
     particles::{
@@ -76,7 +86,7 @@ use ashlar_bevy::{
     },
 };
 use bevy::{
-    anti_alias::fxaa::Fxaa,
+    anti_alias::{fxaa::Fxaa, taa::TemporalAntiAliasing},
     app::{TaskPoolOptions, TaskPoolPlugin},
     asset::RenderAssetUsages,
     camera::{Hdr, RenderTarget},
@@ -85,12 +95,18 @@ use bevy::{
         tonemapping::Tonemapping,
     },
     light::EnvironmentMapLight,
+    light::ShadowFilteringMethod,
     mesh::{Indices, MeshVertexAttribute, PrimitiveTopology, VertexAttributeValues, VertexFormat},
     pbr::{MeshPipelineViewLayoutKey, MeshPipelineViewLayouts, ScreenSpaceAmbientOcclusion},
-    post_process::bloom::Bloom,
+    post_process::{
+        auto_exposure::{AutoExposure, AutoExposureCompensationCurve, AutoExposurePlugin},
+        bloom::Bloom,
+        dof::{DepthOfField, DepthOfFieldMode},
+    },
     prelude::*,
     render::{
         RenderApp, RenderPlugin,
+        camera::MipBias,
         error_handler::{RenderErrorHandler, RenderErrorPolicy},
         pipelined_rendering::PipelinedRenderingPlugin,
         render_resource::{
@@ -174,15 +190,16 @@ struct BrowserCamera {
 
 /// The cameras of the browser builds, with the floor each must fit.
 ///
-/// The slice's camera and the web demo's full tier bind the same view: an
-/// environment map, screen-space occlusion and the depth and normal prepasses
-/// it requires. That is 18 textures beside a surface, and Bevy's occlusion
-/// writes 5 storage textures and its environment-map filter 6, which is why the
-/// floor is above WebGPU's 16 and 4. The handheld tier drops the occlusion and
-/// fits the guaranteed limits exactly. The last two rows are not built yet and
-/// hold the headroom the next camera effects take: a motion-vector prepass is
-/// one texture more, and soft shadows are two view samplers more, which
-/// reaches the sampler limit of 16.
+/// The web demo's full tier binds an environment map, screen-space occlusion
+/// and the depth and normal prepasses it requires. That is 18 textures beside
+/// a surface, and Bevy's occlusion writes 5 storage textures and its
+/// environment-map filter 6, which is why the floor is above WebGPU's 16 and
+/// 4. The slice's camera adds distance fog and, under its temporal lens, the
+/// motion-vector prepass: 19 of 24. The handheld tier drops the occlusion and
+/// fits the guaranteed limits exactly. The last row is not built and holds
+/// headroom: Bevy's own soft shadows would bind two view samplers more, which
+/// reaches the sampler limit of 16. Ashlar's soft shadows read the shadow map
+/// with `textureLoad` and bind none.
 fn cameras() -> [BrowserCamera; 6] {
     let lit = MeshPipelineViewLayoutKey::ENVIRONMENT_MAP;
     let full = lit
@@ -192,7 +209,9 @@ fn cameras() -> [BrowserCamera; 6] {
     [
         BrowserCamera {
             name: "the slice",
-            key: full | MeshPipelineViewLayoutKey::DISTANCE_FOG,
+            key: full
+                | MeshPipelineViewLayoutKey::MOTION_VECTOR_PREPASS
+                | MeshPipelineViewLayoutKey::DISTANCE_FOG,
             extra_samplers: 0,
             storage: 6,
             floor: BROWSER_LIMITS,
@@ -219,15 +238,15 @@ fn cameras() -> [BrowserCamera; 6] {
             floor: BROWSER_LIMITS,
         },
         BrowserCamera {
-            name: "headroom: motion vectors on the slice",
-            key: full | MeshPipelineViewLayoutKey::MOTION_VECTOR_PREPASS,
+            name: "the slice without a temporal filter, handheld",
+            key: full | MeshPipelineViewLayoutKey::DISTANCE_FOG,
             extra_samplers: 0,
             storage: 6,
             floor: BROWSER_LIMITS,
         },
         BrowserCamera {
-            name: "headroom: soft shadows on the slice",
-            key: full,
+            name: "headroom: Bevy's experimental PCSS samplers, which ashlar does not use",
+            key: full | MeshPipelineViewLayoutKey::MOTION_VECTOR_PREPASS,
             extra_samplers: 2,
             storage: 6,
             floor: BROWSER_LIMITS,
@@ -523,6 +542,9 @@ fn browser_app(
                 .disable::<PipelinedRenderingPlugin>()
                 .disable::<bevy::log::LogPlugin>(),
         )
+        // What the lens meters with; ashlar's film plugin adds it only when
+        // nobody has.
+        .add_plugins(AutoExposurePlugin)
         .add_plugins(ashlar);
     app.finish();
     app.cleanup();
@@ -760,8 +782,8 @@ fn camera<'w>(world: &'w mut World, name: &'static str, order: isize) -> EntityW
     ))
 }
 
-/// The cameras of the browser floor: the slice's, the web demo's full tier,
-/// a motion-vector prepass for the headroom the floor keeps, and the view
+/// The cameras of the browser floor: the slice's under its temporal lens and
+/// the handheld slice's without, the web demo's full tier, and the view
 /// layouts a game can pick. Those are Bevy's default camera, which is
 /// multisampled, tonemapping in the mesh shader, distance fog, and the two
 /// tonemappers that read a lookup table, one with the film pass. The sun
@@ -783,20 +805,65 @@ fn browser_cameras(world: &mut World) {
     };
 
     // The slice: HDR, occlusion and the prepasses it requires, the generated
-    // environment light, fog, bloom and the film pass.
-    camera(world, "the slice's camera", 0).insert((
-        Hdr,
-        Msaa::Off,
-        Fxaa::default(),
-        ScreenSpaceAmbientOcclusion::default(),
-        DepthPrepass,
-        NormalPrepass,
-        generated.clone(),
-        ashlar_bevy::environment::atmosphere_distance_fog(&atmosphere, None),
-        Bloom::NATURAL,
-        ashlar_bevy::film::AshlarFilm::new(0.02, 1.5, 0.2, 0.55),
-        AshlarHaze::new(0.02, 0.9, 0.5, 1.0),
-    ));
+    // environment light, fog, bloom and the film pass, and what a temporal
+    // `AshlarLens` with depth of field and metering inserts, written with
+    // Bevy's own components. `the_lens_inserts_exactly_what_the_limits_test_holds`
+    // in `tests/lens.rs` holds the lens to this list (`LENS_INSERTS`), reading
+    // this block as text up to its first `));`.
+    let metering = {
+        let curve = AutoExposureCompensationCurve::from_curve(
+            bevy::math::cubic_splines::LinearSpline::new([
+                Vec2::new(-6.0, 0.5),
+                Vec2::new(-2.5, 0.0),
+                Vec2::new(2.0, -1.0),
+            ]),
+        )
+        .unwrap();
+        let curve = world
+            .resource_mut::<Assets<AutoExposureCompensationCurve>>()
+            .add(curve);
+        let mask = world.resource_mut::<Assets<Image>>().add(Image::new_fill(
+            bevy::render::render_resource::Extent3d {
+                width: 32,
+                height: 32,
+                depth_or_array_layers: 1,
+            },
+            bevy::render::render_resource::TextureDimension::D2,
+            &[255],
+            TextureFormat::R8Unorm,
+            RenderAssetUsages::RENDER_WORLD,
+        ));
+        AutoExposure {
+            range: -6.0..=2.0,
+            metering_mask: mask,
+            compensation_curve: curve,
+            ..default()
+        }
+    };
+    camera(world, "the slice's camera", 0)
+        .insert((
+            Hdr,
+            Msaa::Off,
+            TemporalAntiAliasing::default(),
+            MipBias(0.0),
+            ShadowFilteringMethod::Temporal,
+            ScreenSpaceAmbientOcclusion::default(),
+            DepthPrepass,
+            NormalPrepass,
+            MotionVectorPrepass,
+            DepthOfField {
+                mode: DepthOfFieldMode::Gaussian,
+                ..default()
+            },
+            metering,
+        ))
+        .insert((
+            generated.clone(),
+            ashlar_bevy::environment::atmosphere_distance_fog(&atmosphere, None),
+            Bloom::NATURAL,
+            ashlar_bevy::film::AshlarFilm::new(0.02, 1.5, 0.2, 0.55),
+            AshlarHaze::new(0.02, 0.9, 0.5, 1.0),
+        ));
     // What `examples/web/src/camera.rs` and `lighting.rs` give the full tier
     // by night.
     camera(world, "the web demo's full tier", 1).insert((
@@ -813,14 +880,19 @@ fn browser_cameras(world: &mut World) {
         },
         Bloom::NATURAL,
     ));
-    camera(world, "headroom: motion vectors on the slice's camera", 2).insert((
+    // The handheld slice: the slice's camera with no temporal filter, FXAA
+    // in its place.
+    camera(world, "the handheld slice's camera", 2).insert((
         Hdr,
         Msaa::Off,
+        Fxaa::default(),
         ScreenSpaceAmbientOcclusion::default(),
         DepthPrepass,
         NormalPrepass,
-        MotionVectorPrepass,
         generated,
+        ashlar_bevy::environment::atmosphere_distance_fog(&atmosphere, None),
+        Bloom::NATURAL,
+        ashlar_bevy::film::AshlarFilm::new(0.02, 1.5, 0.2, 0.55),
     ));
     // Bevy's default camera is multisampled.
     camera(world, "a game's default camera", 3).insert((Hdr, solid.clone()));
@@ -851,12 +923,14 @@ fn browser_cameras(world: &mut World) {
         Tonemapping::AgX,
         solid,
     ));
-    // The sun and a shadowed lamp scatter in the slice's haze.
+    // The sun and a shadowed lamp scatter in the slice's haze, and both cast
+    // soft shadows.
     world.spawn((
         DirectionalLight {
             shadow_maps_enabled: true,
             ..default()
         },
+        AshlarSoftShadow::SUN,
         bevy::light::CascadeShadowConfigBuilder {
             num_cascades: 3,
             maximum_distance: 150.0,
@@ -879,6 +953,7 @@ fn browser_cameras(world: &mut World) {
             shadow_maps_enabled: true,
             ..default()
         },
+        AshlarSoftShadow::lamp(0.06),
         bevy::light::VolumetricLight,
         Transform::from_xyz(1.0, 1.0, 1.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
@@ -1128,7 +1203,8 @@ struct Written {
 }
 
 /// The defs whose presence says which camera or pass a stage was drawn for.
-const MARKERS: [&str; 18] = [
+const MARKERS: [&str; 19] = [
+    "ASHLAR_RESOLVED",
     "PARTICLE_LIT",
     "PARTICLE_ALPHA",
     "ASHLAR_TERRAIN_SPLAT",
@@ -1174,6 +1250,7 @@ fn write_ashlar_stages(app: &App, dump: Option<&std::path::Path>, written: &mut 
         .collect();
     // Bevy's haze shader is the one ashlar's still dither was written for,
     // and what is composed below is that shader with the dither in.
+    let mut shadow_shaders = 0;
     for (_, shader) in &shaders {
         if shader.path.ends_with("volumetric_fog/volumetric_fog.wgsl") {
             let bevy::shader::Source::Wgsl(text) = &shader.source else {
@@ -1185,7 +1262,44 @@ fn write_ashlar_stages(app: &App, dump: Option<&std::path::Path>, written: &mut 
                 "Bevy's haze shader did not take ashlar's dither: its jitter line changed"
             );
         }
+        // And Bevy's two shadow shaders are the ones ashlar's soft shadows
+        // were written for, patched.
+        let text = || match &shader.source {
+            bevy::shader::Source::Wgsl(text) => text.to_string(),
+            _ => panic!("Bevy's shadow shaders are not WGSL"),
+        };
+        if shader.path.contains("bevy_pbr") && shader.path.ends_with("render/shadow_sampling.wgsl")
+        {
+            let text = text();
+            for [_, patched] in [
+                ashlar_bevy::environment::SHADOW_BLOCKER_PATCH,
+                ashlar_bevy::environment::SUN_PCSS_FUNCTION_PATCH,
+            ] {
+                assert!(
+                    text.contains(patched),
+                    "Bevy's shadow sampling did not take ashlar's soft shadows"
+                );
+            }
+            shadow_shaders += 1;
+        }
+        if shader.path.contains("bevy_pbr") && shader.path.ends_with("render/shadows.wgsl") {
+            let text = text();
+            for [_, patched] in [
+                ashlar_bevy::environment::SUN_PCSS_IMPORT_PATCH,
+                ashlar_bevy::environment::SUN_PCSS_CALL_PATCH,
+            ] {
+                assert!(
+                    text.contains(patched),
+                    "Bevy's shadows did not take ashlar's soft shadows"
+                );
+            }
+            shadow_shaders += 1;
+        }
     }
+    assert_eq!(
+        shadow_shaders, 2,
+        "Bevy's two shadow shaders were not found by their paths"
+    );
     let shader_of = |id: AssetId<Shader>| {
         shaders
             .iter()
@@ -1206,10 +1320,19 @@ fn write_ashlar_stages(app: &App, dump: Option<&std::path::Path>, written: &mut 
         .flags;
     let mut stages = std::collections::BTreeMap::new();
     let cache = render.resource::<PipelineCache>();
-    // Ours, and Bevy's haze shader, which the browser receives with the
-    // slice's camera and which nobody had compiled in one before.
+    // Ours, and Bevy's haze, temporal resolve, depth of field and metering
+    // shaders, which the browser receives with the slice's camera and which
+    // nobody had compiled in one before.
     let ours = |path: &str| {
-        path.starts_with("ashlar/") || path.ends_with("volumetric_fog/volumetric_fog.wgsl")
+        path.starts_with("ashlar/")
+            || [
+                "volumetric_fog/volumetric_fog.wgsl",
+                "taa/taa.wgsl",
+                "dof/dof.wgsl",
+                "auto_exposure/auto_exposure.wgsl",
+            ]
+            .iter()
+            .any(|bevys| path.ends_with(bevys))
     };
     for pipeline in cache.pipelines() {
         let descriptor = match &pipeline.descriptor {
@@ -1389,6 +1512,10 @@ struct Frame {
     /// Whether the particle simulation's compute pipeline, and a particle
     /// draw pipeline, compiled.
     particles: bool,
+    /// Whether the lens's pipelines compiled: TAA, both passes of depth of
+    /// field, both of auto exposure, and particle draws after the resolve.
+    /// False means none of them may exist on this device.
+    lens: bool,
 }
 
 impl Frame {
@@ -1508,6 +1635,64 @@ impl Frame {
                 missing.push("no particle draw pipeline compiled".to_owned());
             }
         }
+        // How many pipelines labelled `label` compiled, and how many exist.
+        let count = |label: &str| {
+            cache.pipelines().fold((0, 0), |(ok, all), pipeline| {
+                let named = match &pipeline.descriptor {
+                    PipelineDescriptor::RenderPipelineDescriptor(render) => render.label.as_deref(),
+                    PipelineDescriptor::ComputePipelineDescriptor(compute) => {
+                        compute.label.as_deref()
+                    }
+                };
+                if named == Some(label) {
+                    let done = matches!(pipeline.state, CachedPipelineState::Ok(_));
+                    (ok + usize::from(done), all + 1)
+                } else {
+                    (ok, all)
+                }
+            })
+        };
+        let resolved = |wanted: bool| {
+            cache.pipelines().any(|pipeline| {
+                matches!(
+                    &pipeline.descriptor,
+                    PipelineDescriptor::RenderPipelineDescriptor(render)
+                        if render.label.as_deref() == Some(DRAW_LABEL)
+                            && render.vertex.shader_defs.iter().any(
+                                |def| matches!(def, ShaderDefVal::Bool(name, _) if name == "ASHLAR_RESOLVED")
+                            ) == wanted
+                ) && matches!(pipeline.state, CachedPipelineState::Ok(_))
+            })
+        };
+        let lens = [
+            ("TAA's resolve", "taa_pipeline", 1),
+            ("depth of field's two passes", "depth of field pipeline", 2),
+            (
+                "auto exposure's two passes",
+                "luminance compute pipeline",
+                2,
+            ),
+        ];
+        for (what, label, passes) in lens {
+            let (ok, all) = count(label);
+            if self.lens && ok < passes {
+                missing.push(format!(
+                    "{what}: {ok} of {passes} pipelines compiled ({all} made)"
+                ));
+            }
+            if !self.lens && all > 0 {
+                missing.push(format!("{what} was made on a tier with no lens"));
+            }
+        }
+        if self.lens && !resolved(true) {
+            missing.push("no particle draw after the resolve compiled".to_owned());
+        }
+        if self.particles && !resolved(false) {
+            missing.push("no particle draw in the transparent phase compiled".to_owned());
+        }
+        if !self.lens && resolved(true) {
+            missing.push("a particle draw after the resolve on a tier with no lens".to_owned());
+        }
         missing
     }
 }
@@ -1557,16 +1742,17 @@ fn every_ashlar_pipeline_validates_and_writes_wgsl() {
                 lit: &[
                     "the slice's camera",
                     "the web demo's full tier",
-                    "headroom: motion vectors on the slice's camera",
+                    "the handheld slice's camera",
                 ],
                 occluded: &[
                     "the slice's camera",
                     "the web demo's full tier",
-                    "headroom: motion vectors on the slice's camera",
+                    "the handheld slice's camera",
                 ],
                 filtered: true,
                 hazed: &["the slice's camera"],
                 particles: true,
+                lens: true,
             },
         ),
         (
@@ -1584,6 +1770,7 @@ fn every_ashlar_pipeline_validates_and_writes_wgsl() {
                 filtered: false,
                 hazed: &[],
                 particles: true,
+                lens: false,
             },
         ),
     ];
@@ -1649,6 +1836,10 @@ fn every_ashlar_pipeline_validates_and_writes_wgsl() {
         "ashlar/particles/draw.wgsl fragment PARTICLE_LIT",
         "ashlar/particles/draw.wgsl fragment PARTICLE_ALPHA",
         "ashlar/particles/draw.wgsl fragment MULTISAMPLED",
+        "ashlar/particles/draw.wgsl vertex ASHLAR_RESOLVED",
+        "ashlar/anti_tiling.wgsl vertex MOTION_VECTOR_PREPASS",
+        "ashlar/sky.wgsl vertex PREPASS_PIPELINE",
+        "ashlar/sky.wgsl fragment MOTION_VECTOR_PREPASS",
     ] {
         assert!(
             written.seen.contains(wanted),
@@ -1662,6 +1853,16 @@ fn every_ashlar_pipeline_validates_and_writes_wgsl() {
             .any(|seen| seen.ends_with("volumetric_fog/volumetric_fog.wgsl fragment")),
         "no pipeline drew Bevy's haze, so the test checked less than it says"
     );
+    for bevys in [
+        "taa/taa.wgsl fragment",
+        "dof/dof.wgsl fragment",
+        "auto_exposure/auto_exposure.wgsl compute",
+    ] {
+        assert!(
+            written.seen.iter().any(|seen| seen.ends_with(bevys)),
+            "no pipeline drew Bevy's {bevys}, so the test checked less than it says"
+        );
+    }
     assert!(
         written.refused.is_empty(),
         "{} of {} stages do not validate or write as WGSL:\n{}",

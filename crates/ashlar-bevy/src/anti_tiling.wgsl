@@ -1357,9 +1357,11 @@ fn vertex(vertex: AshlarCompactVertex) -> VertexOutput {
     }
     out.position = position_world_to_clip(world.xyz);
 
-#ifdef VERTEX_OUTPUT_WORLD_POSITION
+    // The prepass output always has the world position, and the motion
+    // vector below is measured from it. No def of Bevy's guards it: under
+    // `VERTEX_OUTPUT_WORLD_POSITION`, which Bevy never sets, it was left at
+    // zero and every motion vector was not a number.
     out.world_position = world;
-#endif
 
 #ifdef UNCLIPPED_DEPTH_ORTHO_EMULATION
     out.unclipped_depth = out.position.z;
@@ -1382,7 +1384,38 @@ fn vertex(vertex: AshlarCompactVertex) -> VertexOutput {
 #endif
 
 #ifdef MOTION_VECTOR_PREPASS
-    out.previous_world_position = world;
+    // Where the vertex was a frame ago: the previous transform, and the sway
+    // or wind of the previous clock, `delta_time` earlier. A door on its
+    // joint, a swinging banner and a branch in the wind then report their own
+    // motion, and a temporal filter takes their history from where they were.
+    let previous_world_from_local = mesh_functions::get_previous_world_from_local(vertex.instance_index);
+    let previous_seconds = ashlar_globals.time - ashlar_globals.delta_time;
+    var previous = mesh_functions::mesh_position_local_to_world(
+        previous_world_from_local,
+        vec4<f32>(vertex.position, 1.0),
+    );
+    let previous_pivot = previous_world_from_local[3].xyz;
+    if sways {
+        let previous_sway = wind_weight * ashlar_sway_angle(
+            previous_pivot,
+            previous_world_from_local[2].xyz,
+            previous_seconds,
+        );
+        previous = vec4<f32>(
+            previous_pivot + ashlar_rotate(
+                previous.xyz - previous_pivot,
+                ashlar_sway_axis(previous_world_from_local),
+                previous_sway,
+            ),
+            previous.w,
+        );
+    } else {
+        previous = vec4<f32>(
+            ashlar_vertex_wind(previous.xyz, previous_pivot, wind_weight, previous_seconds),
+            previous.w,
+        );
+    }
+    out.previous_world_position = previous;
 #endif
 
 #ifdef VERTEX_OUTPUT_INSTANCE_INDEX

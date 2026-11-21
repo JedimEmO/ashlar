@@ -37,6 +37,17 @@
 //! an untonemapped particle beside it would glare. They write no depth and no
 //! motion vectors.
 //!
+//! On a camera with a temporal filter (Bevy's `TemporalJitter`, which TAA
+//! brings) the draw moves out of the transparent phase into a phase of its
+//! own, drawn after the resolve and before bloom and the tonemapper, with the
+//! unjittered projection. A filter that blends a pixel's history at 1.5 % a
+//! frame would otherwise erase a drifting mote and leave a trail behind an
+//! ember, and a particle has no motion vector to save it. The price is the
+//! order: such a particle is laid over the haze and over a pane in front of
+//! it, where in the transparent phase the pane and the haze were laid over
+//! the particle. It still fades into the depth prepass, which is jittered by
+//! half a pixel at most, too little to show on a soft sprite.
+//!
 //! [`AshlarPlugin`](crate::baked::AshlarPlugin) adds [`AshlarParticlesPlugin`].
 //! With no emitter, nothing is simulated or drawn.
 

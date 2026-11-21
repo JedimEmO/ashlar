@@ -119,6 +119,17 @@ fn unpack_colour(lo: u32, hi: u32) -> vec4<f32> {
     return vec4<f32>(unpack2x16float(lo), unpack2x16float(hi));
 }
 
+// The projection a particle is placed by. Under `ASHLAR_RESOLVED` it is drawn
+// after a temporal resolve, into a frame that is no longer jittered, so it
+// takes the unjittered projection and holds still on the resolved surfaces.
+fn particle_clip_from_world() -> mat4x4<f32> {
+#ifdef ASHLAR_RESOLVED
+    return view.unjittered_clip_from_world;
+#else
+    return view.clip_from_world;
+#endif
+}
+
 @vertex
 fn vertex(
     @builtin(vertex_index) vertex_index: u32,
@@ -166,7 +177,7 @@ fn vertex(
     let corner = corners[vertex_index % 6u];
 
     // A sub-pixel quad is held at a pixel and a half, dimmed instead.
-    let centre_clip = view.clip_from_world * vec4<f32>(p.position, 1.0);
+    let centre_clip = particle_clip_from_world() * vec4<f32>(p.position, 1.0);
     let pixels = size * view.clip_from_view[1][1] * view.viewport.w * 0.5 / max(centre_clip.w, 1.0e-4);
     if pixels < 1.5 {
         let share = max(pixels, 1.0e-4) / 1.5;
@@ -205,7 +216,7 @@ fn vertex(
         offset = (right_view * turned.x + up_view * turned.y) * (0.5 * size);
     }
 
-    out.position = view.clip_from_world * vec4<f32>(p.position + offset, 1.0);
+    out.position = particle_clip_from_world() * vec4<f32>(p.position + offset, 1.0);
     out.uv = corner;
     out.colour = vec4<f32>(colour.rgb, colour.a * fade * draw.alpha);
     out.centre = p.position;

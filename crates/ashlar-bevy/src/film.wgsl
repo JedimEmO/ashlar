@@ -1,9 +1,15 @@
-// Film grain and a vignette for `ashlar_bevy::film::AshlarFilm`.
+// Film grain, a vignette and a colour fringe for `ashlar_bevy::film::AshlarFilm`.
 //
 // One full-screen pass, Bevy's `FullscreenMaterial`: it reads the frame as
-// drawn so far and writes it back. On an HDR camera that is before the
-// tonemapper, on a camera without `Hdr` it is the tonemapped colour. Both
-// effects are multiplications of the colour, so they read the same either way.
+// drawn so far and writes it back, after the tonemapper, so the colour is
+// display-referred, 0 to 1, on any camera.
+//
+// The fringe moves red outward and blue inward along the line from the centre,
+// by half of `fringe` of the half diagonal each at the corners and by the
+// square of the radius on the way there, so red and blue part by `fringe` at a
+// corner and not at all in the middle. The shift is under a pixel, and Bevy's
+// sampler for this pass is nearest, so red and blue are read bilinearly by hand
+// from four texels each.
 //
 // The grain is a hash of the pixel's cell and the frame number, no texture, so
 // a capture on a manual clock repeats. It is a share of each pixel's own value
@@ -19,7 +25,7 @@ struct AshlarFilm {
     vignette: f32,
     vignette_from: f32,
     frame: f32,
-    pad_a: f32,
+    fringe: f32,
     pad_b: f32,
     pad_c: f32,
 };
@@ -43,13 +49,41 @@ fn film_hash(p: vec3<u32>) -> f32 {
     return f32(v.x >> 8u) / 16777216.0;
 }
 
+// The frame at a point in pixels, read bilinearly from the four texels around
+// it and clamped to the frame's edge.
+fn film_bilinear(at: vec2<f32>, size: vec2<i32>) -> vec4<f32> {
+    let p = at - vec2<f32>(0.5);
+    let base = floor(p);
+    let t = p - base;
+    let top = size - vec2<i32>(1);
+    let a = clamp(vec2<i32>(base), vec2<i32>(0), top);
+    let b = clamp(vec2<i32>(base) + vec2<i32>(1, 0), vec2<i32>(0), top);
+    let c = clamp(vec2<i32>(base) + vec2<i32>(0, 1), vec2<i32>(0), top);
+    let d = clamp(vec2<i32>(base) + vec2<i32>(1, 1), vec2<i32>(0), top);
+    let upper = mix(textureLoad(screen_texture, a, 0), textureLoad(screen_texture, b, 0), t.x);
+    let lower = mix(textureLoad(screen_texture, c, 0), textureLoad(screen_texture, d, 0), t.x);
+    return mix(upper, lower, t.y);
+}
+
 @fragment
 fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     let colour = textureSample(screen_texture, screen_sampler, in.uv);
-    if film.grain <= 0.0 && film.vignette <= 0.0 {
+    if film.grain <= 0.0 && film.vignette <= 0.0 && film.fringe <= 0.0 {
         return colour;
     }
     var rgb = colour.rgb;
+
+    if film.fringe > 0.0 {
+        let size = vec2<i32>(textureDimensions(screen_texture));
+        let half_size = vec2<f32>(size) * 0.5;
+        let half_diagonal = max(length(half_size), 1.0);
+        let from_centre = in.position.xy - half_size;
+        let r = length(from_centre) / half_diagonal;
+        // Half the parting each way, in pixels, along the radius.
+        let shift = from_centre * (0.5 * film.fringe * r);
+        rgb.r = film_bilinear(in.position.xy + shift, size).r;
+        rgb.b = film_bilinear(in.position.xy - shift, size).b;
+    }
 
     if film.grain > 0.0 {
         let cell = floor(in.position.xy / max(film.grain_size, 1.0));
@@ -59,7 +93,8 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
             u32(max(film.frame, 0.0)),
         ));
         let luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-        let weight = 1.0 - smoothstep(0.6, 1.2, luma);
+        // Display-referred, so white is 1.0 and nothing is brighter.
+        let weight = 1.0 - smoothstep(0.55, 1.0, luma);
         rgb = rgb * (1.0 + film.grain * (n - 0.5) * 2.0 * weight);
     }
 

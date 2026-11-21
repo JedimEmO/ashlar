@@ -34,8 +34,12 @@
 //!   `VolumetricFog::jitter` offsets each pixel's ray by that share of one
 //!   of its own steps, by interleaved gradient noise of the pixel alone, the
 //!   same every frame. The bands become a fine fixed grain. A positive
-//!   jitter is still Bevy's. Should the shader's text ever differ, the edit
-//!   is not made, an error is logged, and the haze bands as before.
+//!   jitter is still Bevy's. On a camera with a temporal filter (Bevy's
+//!   `TemporalJitter`) the plugin gives [`TEMPORAL_DITHER`] instead: the
+//!   pattern moves with the frame, eight offsets in step with the filter's
+//!   eight jitters, so the filter averages the grain away, and the march
+//!   takes half the steps it would. Should the shader's text ever differ,
+//!   the edit is not made, an error is logged, and the haze bands as before.
 //!
 //! What it does with the rest of the frame: the pass is drawn after the
 //! transparent phase and before bloom and tonemapping. So haze is laid over
@@ -60,6 +64,7 @@
 use bevy::{
     light::{FogVolume, VolumetricFog, VolumetricLight},
     prelude::*,
+    render::camera::TemporalJitter,
     shader::{Shader, Source},
     transform::TransformSystems,
 };
@@ -199,9 +204,19 @@ pub const FOG_SHADER_PATCH: [&str; 2] = [
     "let jitter = interleaved_gradient_noise(position.xy, globals.frame_count) * jitter_strength;",
     "var jitter = interleaved_gradient_noise(position.xy, globals.frame_count) * jitter_strength;
     if (jitter_strength < 0.0) {
-        jitter = interleaved_gradient_noise(position.xy, 0u) * -jitter_strength * step_size_world;
+        let ashlar_moving = jitter_strength <= -2.0;
+        let ashlar_share = select(-jitter_strength, -jitter_strength - 2.0, ashlar_moving);
+        jitter = interleaved_gradient_noise(
+            position.xy, select(0u, globals.frame_count % 8u, ashlar_moving))
+            * ashlar_share * step_size_world;
     }",
 ];
+
+/// The jitter the plugin gives a camera with a temporal filter: a value under
+/// -2 asks the patched shader for a dither of `-(jitter + 2)` of a step that
+/// moves with the frame, `frame_count % 8`, in step with TAA's 8-point jitter.
+/// The haze's steps are halved on such a camera.
+pub const TEMPORAL_DITHER: f32 = -(2.0 + DITHER);
 
 /// A second line of the same shader the plugin replaces, and what it puts
 /// there: with the still dither on, a step of the sun's march is lit only
@@ -325,14 +340,27 @@ fn box_of(at: &GlobalTransform, haze: &AshlarHaze, own: Option<&AshlarHazeBox>) 
 
 /// What Bevy is given for `haze` in the box `placed`, dithered when the
 /// shader takes it.
+///
+/// On a camera with a temporal filter, `temporal`, the dither moves with the
+/// frame and the march takes half the steps: the filter averages eight
+/// offsets of the ray's start, which is the same sampling as eight times the
+/// steps of one, so half of them is still more than the still dither had.
+/// A shader that did not take the patch has no moving dither to make up for
+/// the steps, so it keeps them all.
 fn bevy_for(
     haze: &AshlarHaze,
     placed: &Transform,
     shader: FogShader,
+    temporal: bool,
 ) -> (VolumetricFog, FogVolume) {
     let (mut fog, volume) = haze.to_bevy_in(0.5 * placed.scale.length());
     if shader == FogShader::Dithers {
-        fog.jitter = -DITHER;
+        if temporal {
+            fog.jitter = TEMPORAL_DITHER;
+            fog.step_count = haze.steps.div_ceil(2);
+        } else {
+            fog.jitter = -DITHER;
+        }
     }
     (fog, volume)
 }
@@ -389,6 +417,7 @@ type HazeCameras<'w, 's> = Query<
         Option<&'static AshlarHazeBox>,
         Option<&'static mut HazeFog>,
         Option<&'static VolumetricFog>,
+        Has<TemporalJitter>,
     ),
     (
         Or<(With<AshlarHaze>, With<HazeFog>)>,
@@ -420,10 +449,11 @@ fn sync_haze(
         let on = cameras
             .get(owner.camera)
             .ok()
-            .and_then(|(_, at, haze, own, ..)| {
-                haze.filter(|haze| !haze.is_off()).map(|h| (at, h, own))
+            .and_then(|(_, at, haze, own, _, _, temporal)| {
+                haze.filter(|haze| !haze.is_off())
+                    .map(|h| (at, h, own, temporal))
             });
-        let Some((at, haze, own)) = on else {
+        let Some((at, haze, own, temporal)) = on else {
             commands.entity(volume).despawn();
             continue;
         };
@@ -438,16 +468,16 @@ fn sync_haze(
             *transform = placed;
             *global = GlobalTransform::from(placed);
         }
-        let (_, wanted) = bevy_for(haze, &placed, *shader);
+        let (_, wanted) = bevy_for(haze, &placed, *shader, temporal);
         if !same_volume(&fog, &wanted) {
             *fog = wanted;
         }
     }
 
-    for (camera, at, haze, own, fog_mark, fog) in &mut cameras {
+    for (camera, at, haze, own, fog_mark, fog, temporal) in &mut cameras {
         if let Some(haze) = haze.filter(|haze| !haze.is_off()) {
             let placed = box_of(at, haze, own);
-            let (wanted, volume) = bevy_for(haze, &placed, *shader);
+            let (wanted, volume) = bevy_for(haze, &placed, *shader, temporal);
             if !fog.is_some_and(|fog| same_fog(fog, &wanted)) {
                 commands.entity(camera).insert(wanted);
             }
@@ -706,6 +736,12 @@ mod tests {
     /// An app whose shaders hold one at Bevy's fog shader's path with `text`,
     /// and a hazed camera; the camera's jitter after two frames.
     fn jitter_with(text: &str) -> (f32, String) {
+        let (fog, text) = fog_with(text, false);
+        (fog.jitter, text)
+    }
+
+    /// [`jitter_with`], the camera `temporal` or not, and its whole fog.
+    fn fog_with(text: &str, temporal: bool) -> (VolumetricFog, String) {
         let mut app = app();
         let mut shaders = Assets::<Shader>::default();
         let id = shaders
@@ -717,20 +753,45 @@ mod tests {
         app.insert_resource(shaders);
         let camera = app
             .world_mut()
-            .spawn((AshlarHaze::new(0.02, 0.9, 0.5, 1.0), Transform::default()))
+            .spawn((
+                AshlarHaze::new(0.02, 0.9, 0.5, 1.0).with_steps(96),
+                Transform::default(),
+            ))
             .id();
+        if temporal {
+            app.world_mut()
+                .entity_mut(camera)
+                .insert(TemporalJitter::default());
+        }
         app.update();
         app.update();
-        let jitter = app
-            .world()
-            .get::<VolumetricFog>(camera)
-            .expect("the pass")
-            .jitter;
+        let fog = *app.world().get::<VolumetricFog>(camera).expect("the pass");
         let shaders = app.world().resource::<Assets<Shader>>();
         let Source::Wgsl(now) = &shaders.get(id).expect("the shader").source else {
             panic!("not WGSL");
         };
-        (jitter, now.to_string())
+        (fog, now.to_string())
+    }
+
+    #[test]
+    fn a_temporal_camera_moves_its_dither_and_halves_its_steps() {
+        let bevys = format!(
+            "fn f() {{\n    {}\n    let a = {}\n}}\n",
+            FOG_SHADER_PATCH[0], FOG_SHADER_ERODE[0]
+        );
+        let (still, _) = fog_with(&bevys, false);
+        assert_eq!((still.jitter, still.step_count), (-DITHER, 96));
+        let (moving, text) = fog_with(&bevys, true);
+        assert_eq!(moving.jitter, TEMPORAL_DITHER, "a dither that moves");
+        const { assert!(TEMPORAL_DITHER <= -2.0 && -(TEMPORAL_DITHER + 2.0) == DITHER) };
+        assert_eq!(moving.step_count, 48, "half the steps");
+        assert!(
+            text.contains("globals.frame_count % 8u"),
+            "in step with TAA's eight"
+        );
+        // A shader that did not take the patch: no dither and every step.
+        let (unknown, _) = fog_with("fn f() { let jitter = 0.0; }", true);
+        assert_eq!((unknown.jitter, unknown.step_count), (0.0, 96));
     }
 
     #[test]
@@ -757,8 +818,12 @@ mod tests {
         assert!(text.contains(FOG_SHADER_PATCH[1]));
         assert!(text.contains(FOG_SHADER_ERODE[1]));
         assert!(
-            text.contains("interleaved_gradient_noise(position.xy, 0u)"),
-            "the pattern is of the pixel alone"
+            text.contains("select(0u, globals.frame_count % 8u, ashlar_moving)"),
+            "the pattern is of the pixel alone unless the camera asks for a moving one"
+        );
+        assert!(
+            text.contains("let ashlar_moving = jitter_strength <= -2.0;"),
+            "only a jitter under -2 moves"
         );
         assert!(
             text.contains("step_size_world"),
