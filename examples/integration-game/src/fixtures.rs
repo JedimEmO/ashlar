@@ -105,6 +105,12 @@ pub fn fixtures(instances: &[CookedInstance], spaces: &AshlarSpaces) -> Vec<Fixt
     let mut out = Vec::new();
     for instance in instances {
         let id = instance.id.as_str();
+        // A thing the rules stood on a piece is named by its path from the
+        // piece, `{piece}/{socket}/{rule}#{k}`: a kettle on the range or a
+        // jar on its shelf is not the range's fire.
+        if id.contains('/') {
+            continue;
+        }
         let (kind, offset, ahead, tip) = if id.contains("pendant") {
             (FixtureKind::Pendant, [0.0; 3], Vec3::NEG_Y, 0.0)
         } else if id.contains("-hearth-") {
@@ -390,5 +396,29 @@ mod tests {
             .find(|light| light.kind == FixtureKind::Hearth)
             .expect("the brazier is a hearth");
         assert!((brazier.at - Vec3::new(2.0, 0.98, 2.278)).length() < 1e-5);
+    }
+
+    #[test]
+    fn a_thing_on_a_range_or_a_hearth_is_not_its_fire() {
+        let room = Room::new("kitchen", [4.0, 3.0, 4.0]);
+        let spaces = AshlarSpaces {
+            rooms: vec![room],
+            ..AshlarSpaces::default()
+        };
+        let lights = fixtures(
+            &[
+                placed("s0-kitchen-range-0", [1.0, 0.0, 0.5]),
+                placed("s0-kitchen-range-0/top/range-kettle#0", [1.25, 0.84, 0.88]),
+                placed("s0-kitchen-range-0/shelf/range-jars#2", [1.2, 1.37, 1.0]),
+                placed("s0-living-hearth-0/hook/hearth-pot#0", [2.0, 0.8, 2.0]),
+            ],
+            &spaces,
+        );
+        let fires: Vec<&Fixture> = lights
+            .iter()
+            .filter(|light| matches!(light.kind, FixtureKind::Range | FixtureKind::Hearth))
+            .collect();
+        assert_eq!(fires.len(), 1, "{fires:?}");
+        assert_eq!(fires[0].kind, FixtureKind::Range);
     }
 }

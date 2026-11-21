@@ -861,6 +861,12 @@ fn range(id: &str, zone: &ZoneId, top: f64) -> Part {
             Pose::at([0.25, 0.84, 0.38]),
             SocketSurface::new([0.50, 0.50]).clear(0.46),
         ))
+        // The shelf over the alcove, the kitchen's mantel.
+        .socket(Socket::surface(
+            "shelf",
+            Pose::at([0.0, 1.37, 0.555]),
+            SocketSurface::new([1.30, 0.18]).clear(0.45),
+        ))
         .build()
         .expect("the range is valid")
 }
@@ -936,6 +942,12 @@ fn dresser(id: &str, zone: &ZoneId) -> Part {
         "counter",
         Pose::at([0.0, 0.85, 0.385]),
         SocketSurface::new([1.36, 0.21]).clear(0.38),
+    ))
+    // The cornice's top, where a household keeps what it rarely reaches for.
+    .socket(Socket::surface(
+        "top",
+        Pose::at([0.0, 2.0, 0.145]),
+        SocketSurface::new([1.3, 0.25]).clear(0.35),
     ))
     .build()
     .expect("the dresser is valid")

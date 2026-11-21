@@ -68,7 +68,7 @@ pub const PAINTS: [(&str, [f32; 3]); 5] = [
 pub const COLOURS: [(&str, [f32; 3]); 11] = [
     ("showcase:lime-wash", [0.88, 0.84, 0.74]),
     ("showcase:render-ochre", [0.84, 0.66, 0.44]),
-    ("showcase:linen", [0.84, 0.78, 0.66]),
+    ("showcase:linen", [0.76, 0.71, 0.60]),
     ("showcase:rug-madder", [0.46, 0.24, 0.19]),
     ("showcase:rug-indigo", [0.20, 0.23, 0.32]),
     ("showcase:curtain-madder", [0.60, 0.32, 0.24]),
@@ -80,6 +80,25 @@ pub const COLOURS: [(&str, [f32; 3]); 11] = [
     ("showcase:alpine-turf", [0.86, 0.84, 0.70]),
     ("showcase:interior-plaster", PLASTER),
 ];
+
+/// The stone the yards, the common and the street are built of where a
+/// thing wears dressed stone: the well's kerb, a gate's pillars, a stepping
+/// stone. The library's dressed stone is a pale ashlar, and in the open sun a
+/// well read near white; this is a darker, warmer field stone over the same
+/// surface.
+pub const FIELD_STONE: &str = "integration:field-stone";
+/// How [`FIELD_STONE`] tints the dressed stone it is cut from.
+pub const FIELD_STONE_TINT: [f32; 3] = [0.58, 0.54, 0.47];
+/// Weathered oak in the slice: browner than the library's silver-grey, so a
+/// post, a cart or a stall reads as wood in the sun and not as pale paint.
+/// `silver` turns brown wood grey on the ridges; `color` is the wood under it.
+pub const WEATHERED_SILVER: f32 = 0.25;
+/// See [`WEATHERED_SILVER`].
+pub const WEATHERED_COLOR: [f32; 3] = [0.15, 0.095, 0.05];
+/// How the weathered oak's definition tints its maps.
+pub const WEATHERED_TINT: [f32; 3] = [0.82, 0.76, 0.68];
+/// A market awning's ticking, cream and madder, deep enough to read in sun.
+pub const AWNING: [[f32; 3]; 2] = [[0.56, 0.49, 0.38], [0.40, 0.07, 0.04]];
 
 /// The glow of a lit window seen from afar, about 2500 K.
 pub const WINDOW_GLOW: [f32; 3] = [1.25, 0.55, 0.16];
@@ -158,6 +177,7 @@ pub fn tune(definitions: &mut MaterialLibrary) {
             .get_or_insert_with(SmartProfile::default)
             .cavity_grime = 0.45;
     }
+    weathered(materials);
     for key in GLAZED {
         if let Some(glazing) = materials.get_mut(key).and_then(|d| d.glazing.as_mut()) {
             glazing.glow = WINDOW_GLOW;
@@ -172,5 +192,33 @@ pub fn tune(definitions: &mut MaterialLibrary) {
                 *channel *= warmth;
             }
         }
+    }
+}
+
+/// The things left out of doors: weathered oak browner, the awning deeper,
+/// and [`FIELD_STONE`] cut from the dressed stone.
+fn weathered(materials: &mut std::collections::BTreeMap<String, MaterialDefinition>) {
+    let set = |definition: &mut MaterialDefinition, name: &str, value: ParamValue| {
+        if let Surface::Graph(bake) = &mut definition.surface {
+            bake.params.insert(name.into(), value);
+        }
+    };
+    let tint = |definition: &mut MaterialDefinition, by: [f32; 3]| {
+        for (channel, k) in definition.base_color.iter_mut().zip(by) {
+            *channel *= k;
+        }
+    };
+    if let Some(oak) = materials.get_mut("showcase:weathered-oak") {
+        set(oak, "silver", ParamValue::Float(WEATHERED_SILVER));
+        set(oak, "color", ParamValue::Color(WEATHERED_COLOR));
+        tint(oak, WEATHERED_TINT);
+    }
+    if let Some(awning) = materials.get_mut("showcase:awning") {
+        set(awning, "color", ParamValue::Color(AWNING[0]));
+        set(awning, "stripe", ParamValue::Color(AWNING[1]));
+    }
+    if let Some(mut stone) = materials.get("library:dressed-stone").cloned() {
+        tint(&mut stone, FIELD_STONE_TINT);
+        materials.insert(FIELD_STONE.into(), stone);
     }
 }

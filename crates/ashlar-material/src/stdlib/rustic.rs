@@ -971,8 +971,11 @@ const DRYSTONE_TILE: f32 = 1.0;
 /// (`library:drystone`).
 ///
 /// Courses are `course` metres high, taken to a whole count over the metre
-/// repeat, and each course holds stones two to three courses long, their
-/// joints shifted course by course and bent a little so no two are square.
+/// repeat, and wander up and down by waves that repeat with the tile, so a
+/// course meets itself across a seam. A course holds a quarter as many
+/// stones as there are courses, two at the default, about four courses long,
+/// their joints shifted course by course and bent and slanted so no two are
+/// square.
 /// Every stone is thinner than its course by its own amount and its corners
 /// are rounded and broken, so between the stones the wall shows deep dark
 /// voids and no mortar: `void` opens them further. `lichen` grows moss in the
@@ -989,6 +992,7 @@ const DRYSTONE_TILE: f32 = 1.0;
 )]
 pub fn drystone() -> MaterialGraph {
     use MathOp::{Add, Div, Floor, Fract, Max, Min, Mul, Pow, Sin, Sqrt, Sub};
+    use std::f32::consts::TAU;
     let corner = 0.025;
     // The textures below are combined into few named fields before any
     // parameter reads them: with every parameter live, a shader binds each
@@ -1076,31 +1080,47 @@ pub fn drystone() -> MaterialGraph {
             "rows",
             Math::unary(Floor, m(Add, m(Div, DRYSTONE_TILE, p("course")), 0.5)),
         )
-        .node(
-            "per_row",
-            Math::unary(Floor, m(Add, m(Mul, "rows", 0.4), 0.5)),
-        )
-        // Courses that wander up and down a little along the wall.
+        // Courses that wander up and down a little along the wall. Each wave
+        // is a whole number of periods over the repeat, in U and in V, so a
+        // course meets itself at the tile's edge: a wave that did not would
+        // climb across every metre and drop back at the next, which the wall
+        // shows as a zig-zag. The courses are half a course up, so the tile's
+        // edge runs through the stones and not along a joint.
         .node(
             "vr",
             m(
                 Add,
-                m(Mul, "v", "rows"),
+                m(Add, m(Mul, "v", "rows"), 0.5),
                 m(
                     Add,
-                    m(Mul, Math::unary(Sin, m(Add, m(Mul, "u", 2.0), "v")), 0.18),
+                    m(Mul, Math::unary(Sin, m(Mul, m(Add, "u", "v"), TAU)), 0.16),
                     m(
                         Mul,
-                        Math::unary(Sin, m(Sub, m(Mul, "u", 3.0), m(Mul, "v", 2.0))),
-                        0.1,
+                        Math::unary(Sin, m(Mul, m(Sub, m(Mul, "u", 2.0), "v"), TAU)),
+                        0.08,
                     ),
                 ),
             ),
         )
-        .node("row", modulo(Math::unary(Floor, "vr"), "rows"))
+        // A whole number, rounded: a remainder by three comes back a hair off
+        // it, and a hash of the row or the stone would tell the two apart
+        // across the tile's edge.
+        .node(
+            "row",
+            Math::unary(Floor, m(Add, modulo(Math::unary(Floor, "vr"), "rows"), 0.5)),
+        )
         .node("lv", Math::unary(Fract, "vr"))
-        // Head joints: shifted by the course, bent by one slow wave and
-        // slanted across the course, so a stone's ends are not square.
+        // Two stones to a course over the metre at the default course: long,
+        // flat field stones laid along the wall, their lengths varied by the
+        // bent and slanted head joints. Three to a course, or a count that
+        // varied by course, broke the repeat's seam in U.
+        .node(
+            "per_row",
+            Math::unary(Floor, m(Add, m(Mul, "rows", 0.25), 0.5)),
+        )
+        // Head joints: shifted by the course, bent by one wave over the
+        // repeat and slanted across the course, so a stone's ends are not
+        // square.
         .node(
             "w",
             m(
@@ -1110,7 +1130,7 @@ pub fn drystone() -> MaterialGraph {
                     Add,
                     m(
                         Mul,
-                        Math::unary(Sin, m(Add, "u", hash("row", 0.7131, 0.113))),
+                        Math::unary(Sin, m(Mul, m(Add, "u", hash("row", 0.7131, 0.113)), TAU)),
                         m(Add, 0.12, m(Mul, "lv", 0.08)),
                     ),
                     m(
@@ -1122,7 +1142,13 @@ pub fn drystone() -> MaterialGraph {
             ),
         )
         .node("lx", Math::unary(Fract, "w"))
-        .node("index", modulo(Math::unary(Floor, "w"), "per_row"))
+        .node(
+            "index",
+            Math::unary(
+                Floor,
+                m(Add, modulo(Math::unary(Floor, "w"), "per_row"), 0.5),
+            ),
+        )
         .node("stone", m(Add, m(Mul, "row", 7.0), "index"))
         .node("stone_id", hash("stone", 0.3713, 0.2271))
         // Each stone sits a little above its bed and stops short of the

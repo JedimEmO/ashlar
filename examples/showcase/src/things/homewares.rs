@@ -1614,7 +1614,9 @@ fn rug(params: &Params, request: &ThingRequest, size: [f64; 3]) -> Result<Made, 
     let light = merged(params);
     let curled = state(request, RUG_STATES, "corner") == "curled";
     let body = w - 2.0 * FRINGE;
-    let cell = if light { 0.12 } else { 0.06 };
+    // Set dressing's weave is a coarser grid: a rug lies under a table or at a bed's foot,
+    // seen from a standing height, and a room may have two.
+    let cell = if light { 0.2 } else { 0.06 };
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,

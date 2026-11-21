@@ -168,6 +168,60 @@ Over the design, and not settled:
 The flicker check counts 75 on `sun-patch` and 60 on `beam` in `plain`, against ceilings of 110 and 123.
 The family tests take longer: about 30 s more in a debug build, for the three drapes that solve on first use.
 
+## The tuning
+
+The owner judges the slice at arm's length, and the first stills after this pass showed rooms that had barely changed.
+A generated stone kitchen gained a shelf of crocks and two strings of herbs, and its walls, sills and floor read as before.
+The yards were lawns with a fence, the drystone wall read as a zig-zag, and the well, the stall and the cart were near white in the sun.
+
+Three causes kept the rooms bare, and the rules were only one of them.
+Every window kept 0.5 m of floor clear for anything, so a basket could not stand under a sill, and every room's windows took most of its free wall.
+A corner rule wanted a free square of 0.8 m, which no generated room had.
+And each rule dresses one strip a room, rolled at its chance times the household's density, so a room with three bare walls took three lucky rules.
+
+We changed the machinery for the first two.
+`dress_floors` lets a rule whose things all stand lower than the room's lowest sill, less 3 cm, use the floor under a window, and keeps every other rule off it as before.
+A corner is now as big as its rule's depth, from 0.3 m to 0.8 m.
+`Anchor::Under` lays a flat thing under a catalogue item, a rug under a table or at a bed's foot, clear of the door ways and the other furniture but not of its host.
+`dress_sills` stands crocks, jars and bottles on a window's stool, 32 mm over its sill, clear of the curtains at the jambs.
+The range has a `shelf` socket and the dresser a `top`, so the kitchen's mantel and the dresser's cornice hold things.
+
+The rules do the rest.
+A rule may be copied, `{id}-2` and on, each with its own stream, so a kitchen gets herbs on two walls; `parametric::populate` takes the last floor thing out again while a room fails `walkable`.
+The slice dresses three of its houses 0.15 fuller than their households' density, and a shelf in a living room, a bedroom or a hall holds a row of books where a kitchen's holds a row of crocks.
+A yard gained a water butt, crates and sacks along its back fence, and a bench, planters and a bucket under its windows; the smallholder's beds, hives and scarecrow are terraced into the slope at 25 cm of slack when no ground within 12 cm is left.
+Each house's spur has a bench, the baker's crates, barrel and flour sack, or the smallholder's cart beside it on the verge, and the green's spur a trough.
+
+The drystone graph's course waves were not periodic over its repeat, so each course climbed across a metre and dropped back at the next.
+They are whole waves now, the courses sit half a course off the seam, and a course has two long stones over the metre.
+In the slice, weathered oak is browner, the awning deeper, and things outdoors that wear dressed stone wear `integration:field-stone`, a darker tint of it.
+
+One bug showed in the first stills.
+The template lit every instance whose id contained `-range-` or `-hearth-` as that fire, so a kettle on the range and a jar on its shelf each grew a second fire in the air; a thing's id, which holds a `/`, is never a fixture now.
+
+What it costs, measured in the release cook:
+
+| House | Near / far / joints | Triangles | Bytes |
+| --- | --- | --- | --- |
+| baker | 321 / 71 / 7 | 111,500 | 2,658,610 |
+| stone | 424 / 96 / 7 | 175,463 | 4,099,352 |
+| cottage | 167 / 47 / 4 | 65,882 | 1,809,364 |
+| brick | 379 / 103 / 4 | 136,387 | 3,329,573 |
+
+The bytes bound before the triangles: a merged thing's triangle costs about 30 bytes, where a wall's costs 20.
+We were allowed a quarter over 3.3 MB, so the house ceiling is 4,125,000 bytes and 180,000 triangles.
+To fit, the stone house is dressed at its household's own density, a shelf's row book is 4 segments round its spine and not 5, a merged rug's weave is a 0.2 m grid, and the rules stand no chests.
+A room is held to 48,000 triangles, the most is the baker's living room at 42,224, and to 31 merged batches, where the stone kitchen draws 30.
+A yard is held to 1.3 MB and 50,000 triangles; the stone house's measured 1,245,102 and 48,030.
+`just spikes` measured the walk's p95 at 7.0 ms and its worst hitch at 7.8 ms, against 6.9 and 8.0 before the tuning.
+
+What the tuning did not reach:
+
+- The stone house reads only a little fuller than before. Its eight rooms hold the byte ceiling at its household's density, so its kitchen's range shelf and sills fill or stay bare on the household's rolls, and its bedrooms have a peg rail and a picture and little on the floor.
+- Instancing repeated merged clutter as parts of a file is still the lever; with it the stone house could be dressed as the others are.
+- The keep's guard room gained a log basket, a bucket and a tankard, and the timber cottage nothing. Both are dressed by hand, and their rooms read sparse.
+- A ceiling rack of drying herbs, pictures that vary by more than their frame, and a level 1 for the yard families that keeps their silhouette.
+
 ## What is approximated
 
 - A hanging cloth is solved once at cook time and sways only on a `swing` joint, as a whole and not as cloth.
@@ -198,7 +252,7 @@ The family tests take longer: about 30 s more in a debug build, for the three dr
 - `ashlar` gains `Spine3D::filleted`.
 - `ashlar-cloth` gains `hang`, `hang_ladder`, `HangSpec`, `Weight` and `Hold`.
 - `ashlar-things` gains `Arrangement::{Pile, Lean, Hang, Fill}`, `Around::hooks`, `Family::hook` and `Family::surfaces`, `Kit::role_params` and `Kit::params_of`, `LEANING` and `HUNG`.
-  It gains the steps `floor_plan`, `dress_floors`, `dress_walls`, `dress_contents` and `walkable` with `FloorRule`, `WallRule`, `ContentRule`, `Anchor`, `Over` and `WAY_RADIUS`, and the checks `overlaps` and `outside_rooms`.
+  It gains the steps `floor_plan`, `dress_floors`, `dress_walls`, `dress_sills`, `dress_contents` and `walkable` with `FloorRule`, `WallRule`, `SillRule`, `ContentRule`, `Anchor` (with `Under`), `Over`, `STOOL_TOP` and `WAY_RADIUS`, and the checks `overlaps` and `outside_rooms`.
   It gains `Household`, `Occupation`, `When`, `Ruled` and `select`, the yard's `Lot`, `Ground`, `YardRule` and `dress_lot`, the runs' `RunSpec`, `RunStyle`, `lay_run`, `build_run` and `boundary_run`, and `Exposure`, `Twin`, `ApplyOptions`, `apply_with` and `ThingClass::outdoor`.
   `Around` has a new public field, `Gate` carries `cross`, and `ThingId::prefix` splits at the last `#`; an id with one `#` keeps its stream, and all 641 in the four cooked houses have one.
   `check` accepts a placement as a host, and `walkable` takes the furnishing's parts.

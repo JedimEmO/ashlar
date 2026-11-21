@@ -709,3 +709,208 @@ fn ids_stay_put_when_a_rule_for_another_room_is_added() {
     }
     assert!(kept > 10 && added > 3, "{kept} kept, {added} added");
 }
+
+/// The populate kit with a rug and a crock.
+fn rug_kit() -> Kit {
+    common::populate_kit()
+        .with(common::Prop::new(
+            "test:rug",
+            "rug",
+            [[1.2, 1.5], [0.01, 0.02], [0.7, 0.9]],
+        ))
+        .with(common::Prop::new(
+            "test:crock",
+            "crock",
+            [[0.08, 0.12], [0.12, 0.2], [0.08, 0.12]],
+        ))
+        .role("rug", "test:rug")
+        .role("crock", "test:crock")
+}
+
+#[test]
+fn a_rug_lies_at_its_beds_foot_clear_of_the_ways_and_the_other_furniture() {
+    let kit = rug_kit();
+    let rule = FloorRule {
+        id: "bed-rug".into(),
+        rooms: vec![RoomKind::Bedroom],
+        anchor: Anchor::Under {
+            item: "bed".into(),
+            front: 1.0,
+        },
+        depth: 0.45,
+        arrangement: single("rug"),
+        chance: 1.0,
+    };
+    let mut laid = 0;
+    for (k, (name, house)) in common::houses().into_iter().enumerate() {
+        let rugs = dress_floors(
+            &house.rooms,
+            &house.furnished,
+            std::slice::from_ref(&rule),
+            &kit,
+            &dressing(k as u64),
+            &[],
+        )
+        .expect("lays the rugs");
+        for rug in &rugs {
+            let room = room(&house, rug);
+            let fr = house
+                .furnished
+                .rooms
+                .iter()
+                .find(|r| r.id == room.id)
+                .expect("furnished");
+            let q = quad(&kit, rug);
+            let [lo, hi] = heights(&kit, rug);
+            assert!(
+                (lo - room.floor).abs() < 1e-9 && hi - lo < 0.05,
+                "{name}: {} is not flat on the floor",
+                rug.id
+            );
+            let bed = fr
+                .placed
+                .iter()
+                .find(|p| p.item == "bed")
+                .expect("a rug's room has its bed");
+            assert!(
+                quads_overlap(&q, &bed.footprint.map(DVec2::from_array)),
+                "{name}: {} is not under its bed",
+                rug.id
+            );
+            // The other pieces on the floor; a pendant hangs from the ceiling.
+            for piece in fr
+                .placed
+                .iter()
+                .filter(|p| p.item != "bed" && (p.pose.translation.y - room.floor).abs() < 0.05)
+            {
+                assert!(
+                    !quads_overlap(&q, &piece.footprint.map(DVec2::from_array)),
+                    "{name}: {} lies under the {}",
+                    rug.id,
+                    piece.item
+                );
+            }
+            for keep_out in &fr.keep_out {
+                assert!(
+                    !quads_overlap(&q, &keep_out.map(DVec2::from_array)),
+                    "{name}: {} in a keep-out quad",
+                    rug.id
+                );
+            }
+            laid += 1;
+        }
+    }
+    assert!(laid > 0, "no rug was laid");
+}
+
+#[test]
+fn a_thing_lower_than_a_sill_may_stand_under_its_window() {
+    let kit = rug_kit();
+    let rule = FloorRule {
+        id: "baskets".into(),
+        rooms: Vec::new(),
+        anchor: Anchor::Wall { min: 0.4 },
+        depth: 0.45,
+        arrangement: Arrangement::Scatter {
+            roles: vec![("basket".into(), 1.0)],
+            count: [2, 4],
+            spacing: 0.45,
+        },
+        chance: 1.0,
+    };
+    let mut under = 0;
+    for (k, (name, house)) in common::houses().into_iter().enumerate() {
+        let baskets = dress_floors(
+            &house.rooms,
+            &house.furnished,
+            std::slice::from_ref(&rule),
+            &kit,
+            &dressing(k as u64),
+            &[],
+        )
+        .expect("stands the baskets");
+        for basket in &baskets {
+            let room = room(&house, basket);
+            let q = quad(&kit, basket);
+            let [_, top] = heights(&kit, basket);
+            for window in room.openings.iter().filter(|o| !o.door) {
+                let inward = DVec2::from_array(window.inward);
+                let along = DVec2::new(inward.y, -inward.x);
+                let middle = DVec2::from_array(window.at) + inward * 0.25;
+                let half = DVec2::new(window.width * 0.5, 0.25);
+                let front = [
+                    middle - along * half.x - inward * half.y,
+                    middle + along * half.x - inward * half.y,
+                    middle + along * half.x + inward * half.y,
+                    middle - along * half.x + inward * half.y,
+                ];
+                if quads_overlap(&q, &front) {
+                    assert!(
+                        top - room.floor <= window.sill - 0.03 + 1e-9,
+                        "{name}: {} reaches over the sill",
+                        basket.id
+                    );
+                    under += 1;
+                }
+            }
+        }
+    }
+    assert!(under > 0, "no basket stood under a window");
+}
+
+#[test]
+fn a_sills_things_stand_on_its_stool_inside_the_room_and_clear_of_the_jambs() {
+    use ashlar_things::{STOOL_TOP, SillRule, dress_sills};
+    let kit = rug_kit();
+    let rule = SillRule {
+        id: "sill".into(),
+        rooms: Vec::new(),
+        arrangement: Arrangement::Scatter {
+            roles: vec![("crock".into(), 1.0)],
+            count: [1, 3],
+            spacing: 0.13,
+        },
+        chance: 1.0,
+    };
+    let mut stood = 0;
+    for (k, (name, house)) in common::houses().into_iter().enumerate() {
+        let things = dress_sills(
+            &house.rooms,
+            std::slice::from_ref(&rule),
+            &kit,
+            &dressing(k as u64),
+        )
+        .expect("dresses the sills");
+        let again = dress_sills(
+            &house.rooms,
+            std::slice::from_ref(&rule),
+            &kit,
+            &dressing(k as u64),
+        )
+        .expect("dresses the sills");
+        assert_eq!(things, again, "{name}");
+        for thing in &things {
+            let room = room(&house, thing);
+            assert!(
+                thing.id.as_str().starts_with(&format!("{}/sill-", room.id)),
+                "{}",
+                thing.id
+            );
+            let [lo, _] = heights(&kit, thing);
+            let q = quad(&kit, thing);
+            let on = room.openings.iter().filter(|o| !o.door).any(|window| {
+                let inward = DVec2::from_array(window.inward);
+                let along = DVec2::new(inward.y, -inward.x);
+                (lo - (room.floor + window.sill + STOOL_TOP)).abs() < 1e-9
+                    && q.iter().all(|p| {
+                        let d = *p - DVec2::from_array(window.at);
+                        let (s, t) = (d.dot(along), d.dot(inward));
+                        s.abs() <= window.width * 0.5 - 0.15 + 1e-9 && t > 0.0 && t < 0.14
+                    })
+            });
+            assert!(on, "{name}: {} is not on a window's stool", thing.id);
+            stood += 1;
+        }
+    }
+    assert!(stood > 0, "no sill was dressed");
+}

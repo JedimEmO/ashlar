@@ -586,7 +586,7 @@ const U: f64 = UPPER_Y;
 /// The armoury: two weapon racks, shields, a chain. The solar: a banner, a picture,
 /// candlesticks on the mantel, a rug and a stool. The lord's chamber: a rug, a peg rail and a
 /// candlestick on a stool by the bed. Each stands in the keep's own frame.
-pub const KEEP_THINGS: [Hand; 25] = [
+pub const KEEP_THINGS: [Hand; 28] = [
     // The guard room.
     Hand::new(
         "guard-rack",
@@ -672,6 +672,33 @@ pub const KEEP_THINGS: [Hand; 25] = [
         ("size", Param::Choice("keg")),
         ("weathered", Param::Bool(false)),
     ]),
+    // Firewood between the hearth and the armoury door's way, a bucket by the
+    // barrels, and a tankard left on the barrel's head.
+    Hand::new(
+        "guard-logs",
+        "village:log-basket",
+        "guardroom",
+        [4.1, G, 3.97],
+        0.0,
+        29,
+    ),
+    Hand::new(
+        "guard-bucket",
+        "village:bucket",
+        "guardroom",
+        [1.62, G, 6.8],
+        180.0,
+        30,
+    ),
+    Hand::new(
+        "guard-tankard",
+        "village:tankard",
+        "guardroom",
+        [0.0; 3],
+        0.4,
+        31,
+    )
+    .on("guard-barrel", "top"),
     // The armoury.
     Hand::new(
         "armoury-rack-0",

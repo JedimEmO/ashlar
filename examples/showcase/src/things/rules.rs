@@ -23,7 +23,7 @@ use std::f64::consts::FRAC_PI_2;
 use ashlar::furnish::RoomKind;
 use ashlar_things::{
     Anchor, Arrangement, ContentRule, DressRule, FloorRule, Household, Kit, Occupation, Over,
-    ParamRange, Placement, Ruled, SettingItem, Side2, Value, WallRule, When, select,
+    ParamRange, Placement, Ruled, SettingItem, Side2, SillRule, Value, WallRule, When, select,
 };
 
 use super::Style;
@@ -77,6 +77,16 @@ fn single(role: &str, turn: f64) -> Arrangement {
         role: role.into(),
         state: BTreeMap::new(),
         turn,
+    }
+}
+
+/// A chest on the floor, its lid nailed shut and so a surface: an open chest stood against
+/// a wall read as a box with its lid up.
+fn shut_chest() -> Arrangement {
+    Arrangement::Single {
+        role: "chest".into(),
+        state: BTreeMap::from([("lid".to_owned(), "fixed".to_owned())]),
+        turn: 0.05,
     }
 }
 
@@ -165,6 +175,32 @@ fn always<R>(rule: R) -> Ruled<R> {
 /// `rule` when `when` holds.
 fn when<R>(rule: R, when: When) -> Ruled<R> {
     Ruled { rule, when }
+}
+
+/// Each rule of `ruled`, and after it the copies `again` asks for, `{id}-2`, `{id}-3`: a floor
+/// or wall rule dresses one strip of a room, so a room with three bare walls takes three rules
+/// to dress them. Each copy draws from its own stream, as any rule does.
+fn again<R: Clone>(
+    ruled: impl IntoIterator<Item = Ruled<R>>,
+    again: &[(&str, u32)],
+    id: fn(&mut R) -> &mut String,
+) -> Vec<Ruled<R>> {
+    let mut out = Vec::new();
+    for each in ruled {
+        let mut each = each;
+        let base = id(&mut each.rule).clone();
+        let copies = again
+            .iter()
+            .find(|(name, _)| *name == base)
+            .map_or(0, |(_, n)| *n);
+        out.push(each.clone());
+        for k in 0..copies {
+            let mut copy = each.clone();
+            *id(&mut copy.rule) = format!("{base}-{}", k + 2);
+            out.push(copy);
+        }
+    }
+    out
 }
 
 /// The surface rules for a household: [`rules()`] for the style, and for the village the
@@ -274,7 +310,7 @@ pub fn surface_rules(style: Style, household: &Household) -> Vec<DressRule> {
             "bench-pegs",
             "peg-",
             &[Hall],
-            hang(&[("cloak", 2.0), ("hat", 1.0)], "peg-", 0.7),
+            hang(&[("cloak", 1.0), ("hat", 1.0)], "peg-", 0.5),
             1.0,
         ),
         rule(
@@ -307,7 +343,52 @@ pub fn surface_rules(style: Style, household: &Household) -> Vec<DressRule> {
             "top",
             &[Kitchen, Store],
             single("jug", 0.5),
-            0.3,
+            0.5,
+        ),
+        // The shelf over the range is the kitchen's mantel: a row of jars, then the rest.
+        rule(
+            "range-jars",
+            "range",
+            "shelf",
+            &[Kitchen],
+            Arrangement::Row {
+                role: "jar".into(),
+                fill: [0.3, 0.5],
+                gap: [0.03, 0.08],
+                lean: 0.0,
+                lying: 0.0,
+            },
+            1.0,
+        ),
+        rule(
+            "range-shelf",
+            "range",
+            "shelf",
+            &[Kitchen],
+            scatter(
+                &[
+                    ("crock", 2.0),
+                    ("jar", 2.0),
+                    ("jug", 1.0),
+                    ("candlestick", 1.0),
+                    ("bottle", 1.0),
+                ],
+                [2, 4],
+                0.17,
+            ),
+            1.0,
+        ),
+        rule(
+            "dresser-top",
+            "dresser",
+            "top",
+            &[Kitchen],
+            scatter(
+                &[("crock", 2.0), ("basket", 1.0), ("jar", 1.0)],
+                [1, 3],
+                0.3,
+            ),
+            0.9,
         ),
     ];
     out.extend(select(&ruled, household));
@@ -321,7 +402,7 @@ pub fn surface_rules(style: Style, household: &Household) -> Vec<DressRule> {
     reason = "the village's floor rules, one table"
 )]
 pub fn floor_rules(style: Style, household: &Household) -> Vec<FloorRule> {
-    use RoomKind::{Bath, Bedroom, Hall, Kitchen, Living, Store};
+    use RoomKind::{Bath, Bedroom, Hall, Kitchen, Living, Store, Study};
     if style != Style::Village {
         return Vec::new();
     }
@@ -340,12 +421,59 @@ pub fn floor_rules(style: Style, household: &Household) -> Vec<FloorRule> {
         gap,
     };
     let angle = [0.15, 0.30];
-    // The weaver's wheel and baskets are what says who lives here: they go first, before
-    // the cupboard and the stools take the living room's wall. The kitchen's sacks stand
-    // against a free run of wall, not in a corner: a generated kitchen's corners are its
-    // range's, its dresser's and its doors'. The baker's flour stands upright along the
-    // kitchen's and the store's wall, where a pile lays a sack on its side and so fits one.
+    let under = |item: &str, front: f64| Anchor::Under {
+        item: item.into(),
+        front,
+    };
+    // Rugs go down first, so what stands on the floor later keeps off them. The weaver's wheel
+    // and baskets are what says who lives here: they go before the cupboard and the stools
+    // take the living room's wall. The kitchen's sacks stand against a free run of wall, not in
+    // a corner: a generated kitchen's corners are its range's, its dresser's and its doors'.
+    // The baker's flour stands upright along the kitchen's and the store's wall, where a pile
+    // lays a sack on its side and so fits one. A thing lower than the sills may stand under a
+    // window, so a basket or a sack takes the floor there that a cupboard may not.
     let ruled = [
+        when(
+            rule(
+                "table-rug",
+                &[Living, Kitchen],
+                under("table-set", 0.0),
+                0.35,
+                single("table-rug", 0.05),
+                1.0,
+            ),
+            wealth([0.3, 1.0]),
+        ),
+        when(
+            rule(
+                "bed-rug",
+                &[Bedroom],
+                under("bed", 1.0),
+                0.45,
+                single("bed-rug", 0.08),
+                1.0,
+            ),
+            wealth([0.3, 1.0]),
+        ),
+        when(
+            rule(
+                "desk-rug",
+                &[Study],
+                under("desk", 1.0),
+                0.5,
+                single("mat", 0.05),
+                1.0,
+            ),
+            wealth([0.4, 1.0]),
+        ),
+        always(rule(
+            "bath-mat",
+            &[Bath],
+            under("tub", 1.0),
+            0.4,
+            single("mat", 0.1),
+            0.6,
+        )),
         when(
             rule(
                 "weaver-wheel",
@@ -360,11 +488,11 @@ pub fn floor_rules(style: Style, household: &Household) -> Vec<FloorRule> {
         when(
             rule(
                 "weaver-baskets",
-                &[Living],
-                Anchor::Corner,
-                0.6,
-                scatter(&[("basket", 1.0)], [1, 3], 0.45),
-                0.8,
+                &[Living, Store],
+                wall(0.5),
+                0.5,
+                scatter(&[("basket", 1.0)], [2, 4], 0.42),
+                1.0,
             ),
             only(&["weaver"]),
         ),
@@ -382,7 +510,16 @@ pub fn floor_rules(style: Style, household: &Household) -> Vec<FloorRule> {
             beside("hearth", Side2::Right, 0.10),
             0.6,
             single("log-basket", 0.2),
-            0.9,
+            1.0,
+        )),
+        // Every fire has its firewood: the range's basket of logs beside it.
+        always(rule(
+            "range-logs",
+            &[Kitchen],
+            beside("range", Side2::Either, 0.06),
+            0.62,
+            single("log-basket", 0.2),
+            1.0,
         )),
         when(
             rule(
@@ -402,7 +539,7 @@ pub fn floor_rules(style: Style, household: &Household) -> Vec<FloorRule> {
                 wall(0.5),
                 0.6,
                 pile(&[("sack", 1.0)], [1, 3], 2),
-                0.6,
+                1.0,
             ),
             but(&["baker"]),
         ),
@@ -410,10 +547,10 @@ pub fn floor_rules(style: Style, household: &Household) -> Vec<FloorRule> {
             rule(
                 "kitchen-churn",
                 &[Kitchen],
-                wall(0.5),
+                wall(0.4),
                 0.45,
                 single("churn", 0.3),
-                0.5,
+                1.0,
             ),
             wealth([0.2, 1.0]),
         ),
@@ -423,7 +560,7 @@ pub fn floor_rules(style: Style, household: &Household) -> Vec<FloorRule> {
             wall(1.2),
             0.5,
             single("cupboard", 0.0),
-            0.6,
+            0.8,
         )),
         always(rule(
             "kitchen-stool",
@@ -431,27 +568,40 @@ pub fn floor_rules(style: Style, household: &Household) -> Vec<FloorRule> {
             beside("worktable", Side2::Either, 0.10),
             0.4,
             single("stool", 0.4),
-            0.7,
+            1.0,
         )),
         always(rule(
             "kitchen-floor",
             &[Kitchen],
-            wall(0.6),
+            wall(0.5),
             0.45,
             scatter(
-                &[("basket", 1.0), ("crock", 2.0), ("bucket", 1.0)],
-                [1, 3],
-                0.4,
+                &[
+                    ("basket", 2.0),
+                    ("crock", 2.0),
+                    ("jar", 1.0),
+                    ("bucket", 1.0),
+                ],
+                [2, 4],
+                0.36,
             ),
-            0.8,
+            1.0,
+        )),
+        always(rule(
+            "kitchen-keg",
+            &[Kitchen, Store],
+            wall(0.6),
+            0.6,
+            scatter(&[("keg", 2.0), ("barrel", 1.0)], [1, 2], 0.62),
+            0.7,
         )),
         always(rule(
             "corner-broom",
-            &[Kitchen, Hall],
+            &[Kitchen, Hall, Store],
             Anchor::Corner,
             0.3,
             lean(&[("broom", 1.0)], [1, 1], angle),
-            0.5,
+            1.0,
         )),
         always(rule(
             "living-stool",
@@ -459,7 +609,35 @@ pub fn floor_rules(style: Style, household: &Household) -> Vec<FloorRule> {
             beside("hearth", Side2::Either, 0.5),
             0.4,
             single("stool", 0.4),
-            0.6,
+            1.0,
+        )),
+        always(rule(
+            "living-basket",
+            &[Living],
+            wall(0.5),
+            0.5,
+            scatter(&[("basket", 2.0), ("log-basket", 1.0)], [1, 2], 0.5),
+            1.0,
+        )),
+        always(rule(
+            "window-bench",
+            &[Living, Hall],
+            wall(1.1),
+            0.45,
+            single("bench", 0.05),
+            1.0,
+        )),
+        always(rule(
+            "hall-basket",
+            &[Hall],
+            wall(0.45),
+            0.45,
+            scatter(
+                &[("basket", 1.0), ("bucket", 1.0), ("crate", 1.0)],
+                [1, 2],
+                0.45,
+            ),
+            1.0,
         )),
         always(rule(
             "store-sacks",
@@ -470,12 +648,24 @@ pub fn floor_rules(style: Style, household: &Household) -> Vec<FloorRule> {
             1.0,
         )),
         always(rule(
+            "store-crates",
+            &[Store],
+            wall(0.8),
+            0.65,
+            pile(&[("crate", 1.0)], [1, 3], 2),
+            1.0,
+        )),
+        always(rule(
             "store-crocks",
             &[Store],
-            wall(0.6),
+            wall(0.5),
             0.35,
-            scatter(&[("crock", 3.0), ("bottle", 1.0)], [2, 5], 0.2),
-            0.8,
+            scatter(
+                &[("crock", 3.0), ("jar", 2.0), ("bottle", 1.0)],
+                [2, 5],
+                0.2,
+            ),
+            1.0,
         )),
         when(
             rule(
@@ -493,7 +683,7 @@ pub fn floor_rules(style: Style, household: &Household) -> Vec<FloorRule> {
                     [2, 4],
                     angle,
                 ),
-                0.9,
+                1.0,
             ),
             only(&["smallholder"]),
         ),
@@ -513,7 +703,7 @@ pub fn floor_rules(style: Style, household: &Household) -> Vec<FloorRule> {
                     [2, 4],
                     angle,
                 ),
-                0.4,
+                0.6,
             ),
             but(&["smallholder"]),
         ),
@@ -523,7 +713,15 @@ pub fn floor_rules(style: Style, household: &Household) -> Vec<FloorRule> {
             wall(0.6),
             0.6,
             lean(&[("ladder", 1.0)], [1, 1], [0.15, 0.25]),
-            0.4,
+            0.8,
+        )),
+        always(rule(
+            "store-baskets",
+            &[Store],
+            wall(0.45),
+            0.45,
+            scatter(&[("basket", 2.0), ("bucket", 1.0)], [1, 3], 0.42),
+            1.0,
         )),
         always(rule(
             "bed-stool",
@@ -531,7 +729,15 @@ pub fn floor_rules(style: Style, household: &Household) -> Vec<FloorRule> {
             beside("bed", Side2::Either, 0.10),
             0.4,
             single("stool", 0.4),
-            0.5,
+            1.0,
+        )),
+        always(rule(
+            "bed-basket",
+            &[Bedroom, Bath],
+            wall(0.45),
+            0.45,
+            scatter(&[("basket", 1.0)], [1, 1], 0.45),
+            1.0,
         )),
         always(rule(
             "bath-bucket",
@@ -539,29 +745,95 @@ pub fn floor_rules(style: Style, household: &Household) -> Vec<FloorRule> {
             beside("tub", Side2::Either, 0.10),
             0.35,
             single("bucket", 0.4),
+            0.9,
+        )),
+        always(rule(
+            "bath-stool",
+            &[Bath],
+            wall(0.45),
+            0.4,
+            single("stool", 0.3),
+            1.0,
+        )),
+        always(rule(
+            "room-floor",
+            &[Living, Hall],
+            wall(0.5),
+            0.5,
+            scatter(
+                &[("basket", 2.0), ("keg", 1.0), ("log-basket", 1.0)],
+                [1, 2],
+                0.5,
+            ),
+            0.9,
+        )),
+        always(rule(
+            "study-chest",
+            &[Study],
+            wall(1.0),
+            0.55,
+            shut_chest(),
+            1.0,
+        )),
+        always(rule(
+            "study-books",
+            &[Study],
+            wall(0.4),
+            0.35,
+            Arrangement::Stack {
+                role: "book".into(),
+                count: [2, 5],
+                skew: 0.3,
+            },
             0.8,
         )),
         when(
             rule(
                 "untidy",
-                &[Kitchen, Hall, Store],
-                wall(0.6),
-                0.4,
+                &[Kitchen, Hall, Store, Living],
+                wall(0.5),
+                0.45,
                 scatter(
                     &[
                         ("basket", 1.0),
                         ("bucket", 1.0),
                         ("crock", 1.0),
                         ("sack", 1.0),
+                        ("crate", 1.0),
                     ],
-                    [1, 3],
+                    [2, 4],
                     0.4,
                 ),
-                0.7,
+                1.0,
+            ),
+            tidiness([0.0, 0.4]),
+        ),
+        when(
+            rule(
+                "untidy-pile",
+                &[Kitchen, Store, Bedroom],
+                wall(0.8),
+                0.6,
+                pile(&[("sack", 2.0), ("crate", 1.0)], [2, 4], 2),
+                1.0,
             ),
             tidiness([0.0, 0.4]),
         ),
     ];
+    let ruled = again(
+        ruled,
+        &[
+            ("kitchen-floor", 3),
+            ("living-basket", 2),
+            ("hall-basket", 2),
+            ("store-baskets", 2),
+            ("study-books", 1),
+            ("room-floor", 1),
+            ("store-sacks", 2),
+            ("untidy", 2),
+        ],
+        |rule: &mut FloorRule| &mut rule.id,
+    );
     select(&ruled, household)
 }
 
@@ -594,10 +866,19 @@ fn wall_rule(
 #[must_use]
 #[allow(clippy::too_many_lines, reason = "the village's wall rules, one table")]
 pub fn wall_rules(style: Style, household: &Household) -> Vec<WallRule> {
-    use RoomKind::{Bedroom, Hall, Kitchen, Living, Store, Study};
+    use RoomKind::{Bath, Bedroom, Hall, Kitchen, Living, Store, Study};
     if style != Style::Village {
         return Vec::new();
     }
+    let row = |role: &str, fill: [f64; 2], gap: [f64; 2]| Arrangement::Row {
+        role: role.into(),
+        fill,
+        gap,
+        lean: 0.0,
+        lying: 0.0,
+    };
+    // A rule dresses one span a room, so a second shelf or a second string of herbs is a rule
+    // of its own. The kitchen's go first: its wall is the scarcest.
     let ruled = [
         always(wall_rule(
             "kitchen-shelf",
@@ -607,7 +888,7 @@ pub fn wall_rules(style: Style, household: &Household) -> Vec<WallRule> {
             0.26,
             Over::Low(1.0),
             single("shelf", 0.0),
-            0.9,
+            0.95,
         )),
         always(wall_rule(
             "kitchen-rail",
@@ -617,7 +898,7 @@ pub fn wall_rules(style: Style, household: &Household) -> Vec<WallRule> {
             0.08,
             Over::Low(1.0),
             single("utensils", 0.0),
-            0.8,
+            0.7,
         )),
         always(wall_rule(
             "kitchen-hang",
@@ -626,8 +907,28 @@ pub fn wall_rules(style: Style, household: &Household) -> Vec<WallRule> {
             0.9,
             0.14,
             Over::Low(0.95),
-            scatter(&[("onions", 1.0), ("herbs", 1.0)], [2, 4], 0.22),
-            0.8,
+            scatter(&[("onions", 1.0), ("herbs", 2.0)], [2, 4], 0.2),
+            0.95,
+        )),
+        always(wall_rule(
+            "kitchen-shelf-2",
+            &[Kitchen, Store],
+            [1.40, 1.65],
+            0.6,
+            0.26,
+            Over::Low(1.0),
+            single("shelf", 0.0),
+            0.9,
+        )),
+        always(wall_rule(
+            "herbs-drying",
+            &[Kitchen, Store],
+            [1.10, 1.35],
+            0.9,
+            0.14,
+            Over::Low(0.95),
+            scatter(&[("herbs", 3.0), ("onions", 1.0)], [1, 3], 0.2),
+            0.9,
         )),
         when(
             wall_rule(
@@ -637,14 +938,8 @@ pub fn wall_rules(style: Style, household: &Household) -> Vec<WallRule> {
                 0.6,
                 0.06,
                 Over::Low(1.1),
-                Arrangement::Row {
-                    role: "picture".into(),
-                    fill: [0.2, 0.5],
-                    gap: [0.25, 0.5],
-                    lean: 0.0,
-                    lying: 0.0,
-                },
-                0.8,
+                row("picture", [0.2, 0.5], [0.25, 0.5]),
+                1.0,
             ),
             wealth([0.3, 1.0]),
         ),
@@ -657,33 +952,138 @@ pub fn wall_rules(style: Style, household: &Household) -> Vec<WallRule> {
                 0.08,
                 Over::Bare,
                 single("hanging", 0.0),
-                0.6,
+                0.85,
             ),
             wealth([0.5, 1.0]),
         ),
         always(wall_rule(
             "bed-pegs",
-            &[Bedroom, Hall],
+            &[Bedroom, Hall, Kitchen],
             [1.50, 1.60],
             0.5,
             0.12,
-            Over::Bare,
+            Over::Low(0.6),
             single("peg-rail", 0.0),
-            0.7,
+            1.0,
+        )),
+        always(wall_rule(
+            "living-shelf",
+            &[Living, Study],
+            [1.40, 1.60],
+            0.6,
+            0.24,
+            Over::Low(1.0),
+            single("shelf", 0.0),
+            0.9,
+        )),
+        always(wall_rule(
+            "room-shelf",
+            &[Bedroom, Hall, Bath],
+            [1.40, 1.60],
+            0.6,
+            0.24,
+            Over::Low(1.0),
+            single("shelf", 0.0),
+            0.8,
+        )),
+        when(
+            wall_rule(
+                "wall-picture-small",
+                &[Living, Hall, Bedroom, Study],
+                [1.30, 1.55],
+                0.6,
+                0.06,
+                Over::Low(1.1),
+                row("picture", [0.15, 0.4], [0.3, 0.6]),
+                0.8,
+            ),
+            wealth([0.5, 1.0]),
+        ),
+        when(
+            wall_rule(
+                "bed-hanging",
+                &[Bedroom, Hall],
+                [0.95, 1.15],
+                1.3,
+                0.08,
+                Over::Bare,
+                single("hanging", 0.0),
+                0.7,
+            ),
+            wealth([0.5, 1.0]),
+        ),
+        always(wall_rule(
+            "hall-pegs",
+            &[Hall, Bath],
+            [1.50, 1.60],
+            0.5,
+            0.12,
+            Over::Low(0.6),
+            single("peg-rail", 0.0),
+            0.8,
         )),
         when(
             wall_rule(
                 "store-rack",
-                &[Store],
+                &[Store, Kitchen],
                 [1.00, 1.10],
                 0.9,
                 0.20,
-                Over::Bare,
+                Over::Low(0.5),
                 single("tool-rack", 0.0),
-                0.7,
+                1.0,
             ),
-            only(&["smallholder", "weaver", "baker", "woodcutter"]),
+            but(&["clerk"]),
         ),
+    ];
+    let ruled = again(
+        ruled,
+        &[
+            ("herbs-drying", 1),
+            ("wall-picture", 1),
+            ("kitchen-shelf-2", 1),
+            ("living-shelf", 1),
+            ("bed-pegs", 1),
+        ],
+        |rule: &mut WallRule| &mut rule.id,
+    );
+    select(&ruled, household)
+}
+
+/// The sill rules for a household: what stands on the boards under the windows.
+#[must_use]
+pub fn sill_rules(style: Style, household: &Household) -> Vec<SillRule> {
+    use RoomKind::{Bath, Bedroom, Hall, Kitchen, Living, Store, Study};
+    if style != Style::Village {
+        return Vec::new();
+    }
+    let rule = |id: &str, rooms: &[RoomKind], arrangement, chance| SillRule {
+        id: id.into(),
+        rooms: rooms.to_vec(),
+        arrangement,
+        chance,
+    };
+    let ruled = [
+        always(rule(
+            "kitchen-sill",
+            &[Kitchen, Store],
+            scatter(
+                &[("crock", 2.0), ("jar", 2.0), ("bottle", 1.0)],
+                [1, 3],
+                0.13,
+            ),
+            1.0,
+        )),
+        always(rule(
+            "room-sill",
+            &[Living, Bedroom, Study, Hall, Bath],
+            scatter(
+                &[("jar", 1.0), ("crock", 1.0), ("bottle", 1.0)],
+                [1, 3],
+                0.15,
+            ),
+            0.6,
+        )),
     ];
     select(&ruled, household)
 }
@@ -695,6 +1095,7 @@ pub fn wall_rules(style: Style, household: &Household) -> Vec<WallRule> {
     reason = "the village's content rules, one table"
 )]
 pub fn content_rules(style: Style, household: &Household) -> Vec<ContentRule> {
+    use RoomKind::{Bath, Bedroom, Hall, Kitchen, Living, Store, Study};
     if style != Style::Village {
         return Vec::new();
     }
@@ -707,16 +1108,124 @@ pub fn content_rules(style: Style, household: &Household) -> Vec<ContentRule> {
         chance,
     };
     let ruled = [
+        // A shelf is a row of crocks along its back, then what else is kept there in front
+        // and between: a scatter alone leaves a long shelf with two pots on it.
+        always(ContentRule {
+            rooms: vec![Kitchen, Store],
+            ..rule(
+                "shelf-crocks",
+                "shelf",
+                "top-",
+                Arrangement::Row {
+                    role: "crock".into(),
+                    fill: [0.25, 0.5],
+                    gap: [0.03, 0.1],
+                    lean: 0.0,
+                    lying: 0.0,
+                },
+                0.95,
+            )
+        }),
+        always(ContentRule {
+            rooms: vec![Kitchen, Store, Living, Bedroom, Hall, Bath],
+            ..rule(
+                "shelf-ware",
+                "shelf",
+                "top-",
+                scatter(
+                    &[
+                        ("crock", 3.0),
+                        ("jar", 2.0),
+                        ("jug", 1.0),
+                        ("bowl", 1.0),
+                        ("bottle", 1.0),
+                    ],
+                    [1, 2],
+                    0.13,
+                ),
+                1.0,
+            )
+        }),
+        // Elsewhere a shelf holds books, and a jar or a bottle beside them: a row of books
+        // is a fifth of a row of crocks to draw.
+        always(ContentRule {
+            rooms: vec![Study, Living, Bedroom, Hall, Bath],
+            ..rule(
+                "shelf-row-books",
+                "shelf",
+                "top-",
+                Arrangement::Row {
+                    role: "book".into(),
+                    fill: [0.55, 0.9],
+                    gap: [0.0005, 0.004],
+                    lean: 0.5,
+                    lying: 0.2,
+                },
+                1.0,
+            )
+        }),
         always(rule(
-            "shelf-ware",
-            "shelf",
-            "top-",
+            "cupboard-top",
+            "cupboard",
+            "top",
             scatter(
-                &[("crock", 3.0), ("jug", 1.0), ("bowl", 1.0), ("bottle", 1.0)],
-                [2, 5],
-                0.14,
+                &[("basket", 1.0), ("crock", 2.0), ("jar", 1.0)],
+                [1, 2],
+                0.3,
             ),
-            0.95,
+            0.7,
+        )),
+        always(ContentRule {
+            rooms: vec![Bedroom, Bath],
+            ..rule(
+                "stool-top",
+                "stool",
+                "top",
+                scatter(
+                    &[("candlestick", 2.0), ("jug", 1.0), ("book", 1.0)],
+                    [1, 1],
+                    0.2,
+                ),
+                0.7,
+            )
+        }),
+        always(rule(
+            "chest-lid",
+            "chest",
+            "lid-top",
+            scatter(
+                &[
+                    ("basket", 1.0),
+                    ("book", 1.0),
+                    ("crock", 1.0),
+                    ("candlestick", 1.0),
+                ],
+                [1, 2],
+                0.3,
+            ),
+            0.8,
+        )),
+        always(rule(
+            "keg-top",
+            "barrel",
+            "top",
+            scatter(
+                &[("crock", 1.0), ("jar", 1.0), ("basket", 1.0)],
+                [1, 1],
+                0.2,
+            ),
+            0.5,
+        )),
+        always(rule(
+            "crate-top",
+            "crate",
+            "top",
+            scatter(
+                &[("crock", 1.0), ("jar", 1.0), ("basket", 1.0)],
+                [1, 2],
+                0.25,
+            ),
+            0.4,
         )),
         always(rule(
             "cupboard-ware",
@@ -780,7 +1289,7 @@ pub fn content_rules(style: Style, household: &Household) -> Vec<ContentRule> {
             "pegs-cloaks",
             "peg-rail",
             "peg-",
-            hang(&[("cloak", 2.0), ("hat", 1.0)], "peg-", 0.6),
+            hang(&[("cloak", 1.0), ("hat", 1.0)], "peg-", 0.5),
             1.0,
         )),
         always(rule(
@@ -850,8 +1359,27 @@ pub fn household_kit(style: Style, household: &Household) -> Kit {
     if poorer(0.6) {
         kit = kit.role_params("picture", set("frame", choice("dark")));
     }
+    // A crate the rules stand is one crate: a pile stacks them where it wants more.
+    let mut crate_params = set("stack", Value::Int(1));
     if poorer(0.4) {
-        kit = kit.role_params("crate", set("weathered", Value::Bool(true)));
+        crate_params.insert("weathered".into(), Value::Bool(true));
+    }
+    kit = kit.role_params("crate", crate_params);
+    // Rugs at the sizes the floor rules lay them: under a table, at a bed's foot, a mat.
+    let rug = |width: f64, depth: f64| {
+        BTreeMap::from([
+            ("width".to_owned(), Value::Float(width)),
+            ("depth".to_owned(), Value::Float(depth)),
+        ])
+    };
+    for (role, width, depth) in [
+        ("table-rug", 2.0, 1.4),
+        ("bed-rug", 1.5, 0.9),
+        ("mat", 1.2, 0.8),
+    ] {
+        kit = kit
+            .role(role, "village:rug")
+            .role_params(role, rug(width, depth));
     }
     kit
 }

@@ -80,6 +80,10 @@ const CEILING_GAP: f64 = 0.05;
 const WALK_GRID: f64 = 0.05;
 /// How deep a nesting of contents goes.
 const CONTENT_DEPTH: usize = 2;
+/// How far under a window's sill a floor thing's top keeps, metres: clear of the stool.
+const UNDER_SILL: f64 = 0.03;
+/// The smallest free corner a corner rule looks for, metres.
+const MIN_CORNER: f64 = 0.3;
 
 /// Where a floor rule stands its things.
 #[derive(Clone, Debug, PartialEq)]
@@ -99,6 +103,18 @@ pub enum Anchor {
         side: Side2,
         /// Metres off its footprint.
         gap: f64,
+    },
+    /// Flat on the floor under a placed catalogue item: a rug under a table or at a bed's foot.
+    /// The strip is the item's footprint grown by the rule's depth on every side, its middle
+    /// moved toward the item's front by `front` of half its depth: 0 centres it, 1 centres it
+    /// on the front edge. Only a thing lower than 5 cm is kept, and it keeps off the door
+    /// keep-outs and ways, the other furniture and rugs, and what earlier rules stood there,
+    /// but not off the item itself.
+    Under {
+        /// The catalogue item's id: `table-set`.
+        item: String,
+        /// `0..=1`: how far toward the item's front the strip's middle moves.
+        front: f64,
     },
 }
 
@@ -437,6 +453,23 @@ fn pieces(room: &FurnishRoom, furnished: &FurnishedRoom, parts: &[Part]) -> Vec<
         .collect()
 }
 
+/// The footprints of the pieces lying flat on `room`'s floor: the catalogue's rugs.
+fn flat_pieces(room: &FurnishRoom, furnished: &FurnishedRoom, parts: &[Part]) -> Vec<[DVec2; 4]> {
+    let parts: BTreeMap<&str, &Part> = parts.iter().map(|p| (p.id.as_str(), p)).collect();
+    furnished
+        .placed
+        .iter()
+        .filter(|placed| (placed.pose.translation.y - room.floor).abs() < ON_FLOOR)
+        .filter(|placed| {
+            parts
+                .get(placed.part.as_str())
+                .and_then(|part| part_top(part))
+                .is_some_and(|top| top < FLAT)
+        })
+        .map(|placed| placed.footprint.map(DVec2::from_array))
+        .collect()
+}
+
 /// The highest point of a part over its origin, from its elements' bounds.
 fn part_top(part: &Part) -> Option<f64> {
     part.elements
@@ -446,8 +479,36 @@ fn part_top(part: &Part) -> Option<f64> {
         .reduce(f64::max)
 }
 
-/// Every quad of `room`'s floor kept clear of floor things.
+/// Every quad of `room`'s floor kept clear of floor things, the floor before its windows
+/// included.
 fn blocked(room: &FurnishRoom, furnished: &FurnishedRoom, pieces: &[Piece]) -> Vec<[DVec2; 4]> {
+    let mut out = blocked_but_windows(furnished, pieces);
+    for window in room.openings.iter().filter(|o| !o.door) {
+        out.push(window_front(window, DRESS_DEPTH));
+        if window.sill < TALL_SILL {
+            out.push(window_front(window, WINDOW_DEPTH));
+        }
+    }
+    out
+}
+
+/// The door keep-outs and ways of `room`'s floor, as squares and quads.
+fn ways(furnished: &FurnishedRoom) -> Vec<[DVec2; 4]> {
+    let mut out: Vec<[DVec2; 4]> = furnished
+        .keep_out
+        .iter()
+        .map(|q| q.map(DVec2::from_array))
+        .collect();
+    for approach in &furnished.approach {
+        let at = DVec2::new(approach[0], approach[2]);
+        out.push(rect(at, DVec2::X, DVec2::splat(WAY_RADIUS)));
+    }
+    out
+}
+
+/// Every quad of `room`'s floor kept clear of floor things but the floor before its windows,
+/// which a thing lower than the sill may stand on.
+fn blocked_but_windows(furnished: &FurnishedRoom, pieces: &[Piece]) -> Vec<[DVec2; 4]> {
     let mut out: Vec<[DVec2; 4]> = Vec::new();
     for piece in pieces {
         out.push(grown(&piece.quad, PIECE_GAP));
@@ -464,17 +525,7 @@ fn blocked(room: &FurnishRoom, furnished: &FurnishedRoom, pieces: &[Piece]) -> V
             DVec2::new(width * 0.5 + PIECE_GAP, APRON * 0.5),
         ));
     }
-    out.extend(furnished.keep_out.iter().map(|q| q.map(DVec2::from_array)));
-    for approach in &furnished.approach {
-        let at = DVec2::new(approach[0], approach[2]);
-        out.push(rect(at, DVec2::X, DVec2::splat(WAY_RADIUS)));
-    }
-    for window in room.openings.iter().filter(|o| !o.door) {
-        out.push(window_front(window, DRESS_DEPTH));
-        if window.sill < TALL_SILL {
-            out.push(window_front(window, WINDOW_DEPTH));
-        }
-    }
+    out.extend(ways(furnished));
     out
 }
 
@@ -719,6 +770,43 @@ pub(crate) fn on_strip(
     Ok(kept)
 }
 
+/// The most any thing an arrangement may put down stands over its surface, metres: the
+/// tallest of its roles' variants as the kit asks for them, times its layers for a pile.
+fn tallest(arrangement: &Arrangement, kit: &Kit) -> f64 {
+    let (layers, rest) = match arrangement {
+        Arrangement::Pile { layers, .. } => (f64::from(*layers), Some(crate::family::FLAT)),
+        Arrangement::Stack { count, .. } => (f64::from(count[1]), Some(crate::family::FLAT)),
+        _ => (1.0, None),
+    };
+    crate::arrange::roles(arrangement)
+        .into_iter()
+        .filter_map(|role| {
+            let family = kit.get(role)?;
+            let tallest = (0..u64::from(family.variants().max(1)))
+                .map(|seed| {
+                    let mut request = crate::family::ThingRequest::seeded(seed);
+                    if let Some(params) = kit.params_of(role) {
+                        request.params.clone_from(params);
+                    }
+                    if let Some(rest) = rest
+                        && family
+                            .states()
+                            .iter()
+                            .any(|spec| spec.name == crate::family::REST)
+                    {
+                        request
+                            .state
+                            .insert(crate::family::REST.to_owned(), rest.to_owned());
+                    }
+                    family.footprint(&request)[1]
+                })
+                .fold(0.0, f64::max);
+            Some(tallest)
+        })
+        .fold(0.0, f64::max)
+        * layers
+}
+
 /// `items` in an order drawn from `rng`.
 pub(crate) fn shuffled<T>(mut items: Vec<T>, rng: &mut SplitMix64) -> Vec<T> {
     for k in (1..items.len()).rev() {
@@ -771,6 +859,9 @@ pub fn dress_floors(
             Anchor::Wall { min } => finite(*min),
             Anchor::Corner => true,
             Anchor::Beside { gap, item, .. } => finite(*gap) && !item.is_empty(),
+            Anchor::Under { item, front } => {
+                front.is_finite() && (0.0..=1.0).contains(front) && !item.is_empty()
+            }
         };
         if !(rule.depth.is_finite() && rule.depth > 0.0 && anchored) {
             return Err(refused(
@@ -815,8 +906,33 @@ pub fn dress_floors(
             }
             let ring: Vec<DVec2> = room.ring.iter().copied().map(DVec2::from_array).collect();
             let pieces = pieces(room, fr, &furnished.parts);
-            let mut blocked = blocked(room, fr, &pieces);
-            blocked.extend(taken.get(room.id.as_str()).into_iter().flatten().copied());
+            let earlier = taken.get(room.id.as_str()).into_iter().flatten().copied();
+            // A rule whose things all stand lower than the room's sills may stand them under a
+            // window; the others keep off the floor before it.
+            let sill = room
+                .openings
+                .iter()
+                .filter(|o| !o.door)
+                .map(|o| o.sill)
+                .fold(f64::INFINITY, f64::min);
+            let mut blocked = match &rule.anchor {
+                Anchor::Under { item, .. } => {
+                    let mut out = ways(fr);
+                    out.extend(
+                        pieces
+                            .iter()
+                            .filter(|piece| &piece.item != item)
+                            .map(|piece| grown(&piece.quad, PIECE_GAP)),
+                    );
+                    out.extend(flat_pieces(room, fr, &furnished.parts));
+                    out
+                }
+                _ if tallest(&rule.arrangement, kit) <= sill - UNDER_SILL => {
+                    blocked_but_windows(fr, &pieces)
+                }
+                _ => blocked(room, fr, &pieces),
+            };
+            blocked.extend(earlier);
             let surfaces: Vec<(Pose, SocketSurface)> = match &rule.anchor {
                 Anchor::Wall { min } => {
                     let spans = floor_spans(room, &blocked, rule.depth)
@@ -827,7 +943,8 @@ pub fn dress_floors(
                     shuffled(spans, &mut rng)
                 }
                 Anchor::Corner => {
-                    let corners = corners(room, &blocked, CORNER, rule.depth)
+                    let size = rule.depth.clamp(MIN_CORNER, CORNER);
+                    let corners = corners(room, &blocked, size, rule.depth)
                         .into_iter()
                         .map(|span| span.surface(None))
                         .collect();
@@ -861,7 +978,32 @@ pub fn dress_floors(
                     }
                     out
                 }
+                Anchor::Under { item, front } => pieces
+                    .iter()
+                    .filter(|p| &p.item == item)
+                    .map(|piece| {
+                        let centre = piece.quad.iter().sum::<DVec2>() * 0.25;
+                        let across = -piece.front.perp();
+                        let extent = |axis: DVec2| {
+                            piece
+                                .quad
+                                .iter()
+                                .map(|p| (*p - centre).dot(axis).abs())
+                                .fold(0.0, f64::max)
+                                * 2.0
+                        };
+                        let (width, deep) = (extent(across), extent(piece.front));
+                        let middle = centre + piece.front * (front * deep * 0.5);
+                        let frame = Pose {
+                            translation: DVec3::new(middle.x, room.floor, middle.y),
+                            rotation: facing(piece.front),
+                        };
+                        let size = [width + 2.0 * rule.depth, deep + 2.0 * rule.depth];
+                        (frame, SocketSurface::new(size))
+                    })
+                    .collect(),
             };
+            let flat_only = matches!(rule.anchor, Anchor::Under { .. });
             let windows: Vec<(&ashlar::furnish::RoomOpening, [DVec2; 4])> = room
                 .openings
                 .iter()
@@ -870,8 +1012,11 @@ pub fn dress_floors(
                 .collect();
             let floor = room.floor;
             let keep = |quad: &[DVec2; 4], heights: [f64; 2]| {
+                if flat_only {
+                    return heights[1] - floor < FLAT;
+                }
                 windows.iter().all(|(window, front)| {
-                    heights[1] - floor <= window.sill || !quads_overlap(quad, front)
+                    heights[1] - floor <= window.sill - UNDER_SILL || !quads_overlap(quad, front)
                 })
             };
             for (frame, surface) in surfaces {
@@ -913,6 +1058,129 @@ pub fn dress_floors(
                     placements.push(put.placement);
                 }
                 break;
+            }
+        }
+    }
+    Ok(placements)
+}
+
+/// A rule for the boards under a room's windows: a crock, a jug, a bottle on the sill.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SillRule {
+    /// Unique among the sill rules: `kitchen-sill`.
+    pub id: String,
+    /// Room kinds; empty is any but a stair.
+    pub rooms: Vec<RoomKind>,
+    /// How its things stand on the board.
+    pub arrangement: Arrangement,
+    /// The chance each window is dressed, before `density`.
+    pub chance: f64,
+}
+
+/// How far a window's stool stands over its sill, metres: a 30 mm board set 2 mm up.
+pub const STOOL_TOP: f64 = 0.032;
+/// How far in from the room line a sill thing keeps, metres: off the frame.
+const SILL_BACK: f64 = 0.015;
+/// How deep a stool's board is that a sill thing may stand on, metres from the room line: the
+/// board reaches 0.14 m in.
+const SILL_DEPTH: f64 = 0.12;
+/// How far in from each jamb a sill thing keeps, metres: clear of the curtains.
+const SILL_SIDE: f64 = 0.15;
+
+/// Dress the stools under the windows by rule: each window of a room a rule names is a
+/// surface on its stool, [`STOOL_TOP`] over the sill, 0.12 m deep from 15 mm in off the room
+/// line and as wide as the opening less 0.15 m at each jamb, clear of the curtains. A window is
+/// dressed at `rule.chance x density`; ids are `{room}/sill-{n}/{rule}#{k}`, `n` the window's
+/// place among the room's windows, with `room` named and no host. A later rule keeps off what
+/// an earlier one stood on the same sill.
+///
+/// The windows are taken to have a stool, as the village's houses' do; a room's
+/// [`FurnishRoom`] does not say.
+///
+/// # Errors
+///
+/// As `dress_floors`.
+pub fn dress_sills(
+    rooms: &[FurnishRoom],
+    rules: &[SillRule],
+    kit: &Kit,
+    dressing: &Dressing,
+) -> Result<Vec<Placement>, ValidationError> {
+    check_dressing(dressing)?;
+    check_rules(
+        rules
+            .iter()
+            .map(|r| (r.id.as_str(), r.chance, &r.arrangement)),
+        kit,
+        "rules",
+    )?;
+    let mut taken: BTreeMap<String, Vec<[[f64; 2]; 4]>> = BTreeMap::new();
+    let mut placements = Vec::new();
+    for rule in rules {
+        for room in rooms {
+            let kind = kind_of(room);
+            if kind == RoomKind::Stair || (!rule.rooms.is_empty() && !rule.rooms.contains(&kind)) {
+                continue;
+            }
+            let windows = room.openings.iter().filter(|o| !o.door);
+            for (n, window) in windows.enumerate() {
+                let width = window.width - 2.0 * SILL_SIDE;
+                if width < MIN_SPAN * 0.5 {
+                    continue;
+                }
+                let sill = format!("{}/sill-{n}", room.id);
+                let prefix = ThingId::new(format!("{sill}/{}", rule.id));
+                let mut rng = prefix.stream(dressing.seed);
+                if !rng.chance(rule.chance * dressing.density) {
+                    continue;
+                }
+                let inward = DVec2::from_array(window.inward).normalize_or(DVec2::Y);
+                let middle = DVec2::from_array(window.at) + inward * (SILL_BACK + SILL_DEPTH * 0.5);
+                let frame = Pose {
+                    translation: DVec3::new(
+                        middle.x,
+                        room.floor + window.sill + STOOL_TOP,
+                        middle.y,
+                    ),
+                    rotation: facing(inward),
+                };
+                let surface = SocketSurface::new([width, SILL_DEPTH])
+                    .clear((window.head - window.sill - STOOL_TOP - 0.05).max(0.05));
+                let around = Around {
+                    taken: taken.get(&sill).cloned().unwrap_or_default(),
+                    ..Around::default()
+                };
+                let arranged = arrange_around(
+                    &thinned(&rule.arrangement, dressing.density),
+                    &surface,
+                    &around,
+                    kit,
+                    dressing.tidiness,
+                    &mut rng,
+                )?;
+                for item in arranged {
+                    let Some(family) = kit.get(&item.role) else {
+                        continue;
+                    };
+                    taken.entry(sill.clone()).or_default().push(
+                        plan_quad(family.footprint(&item.request), item.pose).map(|p| p.to_array()),
+                    );
+                    let placement = Placement {
+                        id: ThingId::new(format!("{}#{}", prefix.as_str(), item.index)),
+                        family: family.id().to_owned(),
+                        request: item.request,
+                        look: item.look,
+                        pose: frame.compose(item.pose),
+                        room: Some(room.id.clone()),
+                        host: None,
+                        socket: None,
+                        source: Source::Rule(rule.id.clone()),
+                    };
+                    placement
+                        .id
+                        .check(&format!("things[{}].id", placement.id))?;
+                    placements.push(placement);
+                }
             }
         }
     }

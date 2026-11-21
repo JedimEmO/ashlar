@@ -12,6 +12,14 @@ been released yet, so this section is the whole story so far.
 
 ### Changed
 
+- **Populate tuning: rooms dressed on their floors, walls and sills, fuller yards, a laid drystone wall** (2026-11-21, ADR 0019, "The tuning"). Breaking changes first.
+  - `ashlar_things::Anchor` has a variant `Under { item, front }`; a `match` on it must take it.
+  - `dress_floors` stands a rule's things under a window when all of them are lower than the room's lowest sill less 3 cm, and sizes a corner to the rule's depth from 0.3 to 0.8 m, so floor placements move in every dressed room.
+  - Every house, yard and street file changes: the rules are copied, fuller, stand no chests, and add rugs, sills, a range shelf and a dresser top; a shelf's row book is lighter and a merged rug's weave coarser.
+  - The slice's ceilings moved to measured: a house to 180,000 triangles and 4,125,000 bytes, a room to 31 merged batches, a yard to 1.3 MB and 50,000 triangles.
+  - The template's fixtures skip any instance whose id holds a `/`, so a thing on a range or a hearth is no longer lit as its fire.
+  - Added: `dress_sills`, `SillRule` and `STOOL_TOP`; the household catalogue's range `shelf` and dresser `top` sockets; `things::rules::sill_rules`; the slice's `houses::FULLER`, `Site::fuller`, `yards::{TERRACE, under_window_rules}` and `palette::{FIELD_STONE, FIELD_STONE_TINT, WEATHERED_SILVER, WEATHERED_COLOR, WEATHERED_TINT, AWNING}`.
+  - `library:drystone`'s courses wave by whole periods over its repeat and sit half a course off its seam, with two stones to a course over the metre; the wall no longer reads as a zig-zag.
 - **Populate: more things, clutter, devices, fences and yards, and the rules that place them** (2026-11-21, ADR 0019). Breaking changes first, each with what replaces it.
   - `ThingId::prefix` splits at the last `#`, where it split at the first. An id with one `#` keeps its stream, and every id in the four cooked houses has one; an id nested in another now draws from its own rule's stream and not its host's.
   - `ashlar_things::Around` has a public field `hooks`. A struct literal gives it, or ends in `..Around::default()`.

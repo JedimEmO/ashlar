@@ -506,10 +506,11 @@ fn closed_book(shape: &Shape, class: &ThingClass) -> Vec<Element> {
         geometry.placed(pose)
     };
     let mut elements = Vec::new();
-    // Level 0: the detailed cover, bands and pages; a shelf row's book is lighter.
+    // Level 0: the detailed cover, bands and pages; a shelf row's book is lighter: only its
+    // spine and head show between its neighbours, and a house's shelves hold hundreds.
     // A banded spine spends its triangles on the bands, so its board is a little plainer.
     let (arc, corners, page_segments) = if shape.row {
-        (5, 1, 3)
+        (4, 0, 2)
     } else if shape.bands > 0 {
         (8, 1, 6)
     } else {

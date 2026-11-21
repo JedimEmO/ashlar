@@ -101,10 +101,15 @@ fn the_slice_draws_each_thing_as_it_decided() {
             let id = placement.id.as_str();
             let family = placement.family.as_str();
             let open = placement.request.state.get("state").map(String::as_str) == Some("open");
-            let shelf = placement
-                .socket
-                .as_deref()
-                .is_some_and(|socket| socket.starts_with("shelf-"));
+            // A bookcase's shelf, or a tier of a shelf the wall rules hung.
+            let shelf = placement.socket.as_deref().is_some_and(|socket| {
+                socket.starts_with("shelf-")
+                    || (socket.starts_with("top-")
+                        && placement
+                            .host
+                            .as_deref()
+                            .is_some_and(|host| host.contains("/wall/")))
+            });
             // A table, desk or worktable's top, by the host's catalogue item.
             let on_table = placement.socket.as_deref() == Some("top")
                 && placement.host.as_deref().is_some_and(|host| {
@@ -338,16 +343,19 @@ fn every_chest_with_a_candle_is_fixed_and_the_foot_chest_opens() {
 /// The most level-0 triangles one room may draw, merged and loose: 48,000,
 /// the populate design's, up from 40,000 for the set dressing on floors and
 /// walls. The brick house's living room, two full bookcases of row books, a
-/// hearth with its crane and pot, a table laid for six and a picture, is the
+/// hearth with its crane and pot, a table laid for six and a picture, was the
 /// most, at 44,223, with the catalogue's barrels, crates and candles asked
-/// at `detail = merged`.
+/// at `detail = merged`. Tuned, with lighter row books and a room dressed
+/// on its floor, walls and sills, the baker's living room is the most, at
+/// 42,224.
 const ROOM_TRIANGLES: usize = 48_000;
 
-/// The most merged batches one room may draw: 18 before this pass, now 24.
-/// The set dressing wears materials the furniture did not (stoneware,
-/// sacking, wicker, rope, painted canvas, herbs), and each is a batch of
-/// its own in the room's group; a room measured 19 to 24.
-const ROOM_BATCHES: usize = 24;
+/// The most merged batches one room may draw: 18 before the populate pass,
+/// 24 after it, and 31 after its tuning. The set dressing wears materials the
+/// furniture did not (stoneware, sacking, wicker, rope, painted canvas,
+/// herbs, a rug's wool), and each is a batch of its own in the room's group;
+/// tuned, rooms measured 15 to 30, the stone kitchen the most.
+const ROOM_BATCHES: usize = 31;
 
 /// What one room of a cooked house costs at level 0.
 #[derive(Debug, Default)]

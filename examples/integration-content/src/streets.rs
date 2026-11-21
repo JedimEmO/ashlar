@@ -151,6 +151,8 @@ fn applied(id: &str, placements: &[Placement], kit: &Kit) -> Result<(Building, V
     for (slot, key) in things::bindings() {
         builder = builder.material(slot, key);
     }
+    // Out of doors, dressed stone is the darker field stone.
+    builder = builder.material("dressed_stone", crate::palette::FIELD_STONE);
     // A building holds at least one instance, and the things are added to
     // one: a placeholder stands in until they are, and goes after.
     let placeholder = ashlar::Part::builder(PLACEHOLDER)
@@ -450,6 +452,116 @@ fn street_things(
             at,
             0.0,
         ));
+    }
+    out.extend(roadside(world, &parcels));
+    out
+}
+
+/// What the households keep by the road outside their yards, beside the
+/// foot of each house's spur: a bench to sit and watch the road from, the
+/// baker's crates, barrel and flour sack waiting to go in, the smallholder's
+/// handcart and sacks, and a trough by the green's spur. Each thing stands on
+/// the verge between the road and the yards, at the first of a few places
+/// along it that keeps off the road, the spurs, the yards and the trees.
+fn roadside(
+    world: &GeneratedWorld,
+    parcels: &[Vec<[f64; 2]>],
+) -> Vec<(String, &'static str, ThingRequest, [f64; 2], f64)> {
+    let road = settlement::west_road();
+    let off_road = |at: [f64; 2], reach: f64| {
+        let q = DVec2::from_array(nearest_on(&road.points, at));
+        q.distance(DVec2::from_array(at)) > 0.5 * road.width + 0.6 + reach
+    };
+    let mut out = Vec::new();
+    let seeded = |name: &str| ThingRequest::seeded(ashlar_things::fnv1a(&format!("street/{name}")));
+    let mut feet: Vec<(&str, &str, Vec<[f64; 2]>)> = houses::SITES
+        .iter()
+        .zip(houses::HOUSE_DOORS)
+        .map(|(site, door)| (site.id, site.household.0, houses::spur(site, door).points))
+        .collect();
+    feet.push(("green", "", settlement::green_spur().points));
+    for (house, occupation, spur) in feet {
+        let (Some(foot), Some(before)) = (spur.last(), spur.iter().rev().nth(1)) else {
+            continue;
+        };
+        let (foot, before) = (DVec2::from_array(*foot), DVec2::from_array(*before));
+        let inward = (before - foot).normalize_or(DVec2::Y);
+        let across = inward.perp();
+        let things: Vec<(&str, &'static str, ThingRequest, f64)> = match (house, occupation) {
+            ("green", _) => vec![("trough", "village:trough", seeded("trough"), 0.9)],
+            (_, "baker") => vec![
+                (
+                    "bench",
+                    "village:bench",
+                    seeded(&format!("{house}-bench")).with_param("length", Value::Float(1.4)),
+                    0.8,
+                ),
+                (
+                    "crates",
+                    "village:crate",
+                    seeded(&format!("{house}-crates")).with_param("stack", Value::Int(2)),
+                    0.5,
+                ),
+                (
+                    "barrel",
+                    "village:barrel",
+                    seeded(&format!("{house}-barrel")),
+                    0.4,
+                ),
+                (
+                    "sack",
+                    "village:sack",
+                    seeded(&format!("{house}-sack")),
+                    0.3,
+                ),
+            ],
+            (_, "smallholder") => vec![
+                (
+                    "cart",
+                    "village:handcart",
+                    seeded(&format!("{house}-cart")),
+                    1.4,
+                ),
+                (
+                    "sack",
+                    "village:sack",
+                    seeded(&format!("{house}-sack")),
+                    0.3,
+                ),
+            ],
+            _ => vec![(
+                "bench",
+                "village:bench",
+                seeded(&format!("{house}-bench")).with_param("length", Value::Float(1.4)),
+                0.8,
+            )],
+        };
+        // Alternate sides of the spur, out along the verge.
+        let mut taken: Vec<(DVec2, f64)> = Vec::new();
+        for (k, (name, family, request, reach)) in things.into_iter().enumerate() {
+            let side = if k % 2 == 0 { 1.0 } else { -1.0 };
+            let found = [2.2, 2.8, 3.4, 4.2, 5.0].iter().find_map(|along| {
+                [2.6, 3.0, 3.6].iter().find_map(|out| {
+                    let at = foot + across * (side * along) + inward * out;
+                    let at_a = at.to_array();
+                    (off_road(at_a, reach)
+                        && clear(world, at_a, reach + 0.3, parcels)
+                        && taken.iter().all(|(p, r)| p.distance(at) > r + reach + 0.2))
+                    .then_some(at)
+                })
+            });
+            let Some(at) = found else {
+                continue;
+            };
+            taken.push((at, reach));
+            out.push((
+                format!("{house}-{name}"),
+                family,
+                request,
+                at.to_array(),
+                facing(-inward),
+            ));
+        }
     }
     out
 }

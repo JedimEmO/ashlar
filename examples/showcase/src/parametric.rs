@@ -26,7 +26,7 @@ use ashlar::{
 };
 use ashlar_things::{
     Disposition, Dressed, Dressing, Placement, apply, check, dress, dress_contents, dress_floors,
-    dress_walls, outside_rooms, overlaps, walkable,
+    dress_sills, dress_walls, outside_rooms, overlaps, walkable,
 };
 
 /// How far apart the lots stand along the street.
@@ -830,7 +830,7 @@ pub fn populate(
         &kit,
         &dressing,
     )?;
-    let floors = dress_floors(
+    let mut floors = dress_floors(
         rooms,
         furnished,
         &rules::floor_rules(Style::Village, household),
@@ -838,6 +838,7 @@ pub fn populate(
         &dressing,
         &placements,
     )?;
+    walked_through(&mut floors, &placements, rooms, furnished, &kit);
     placements.extend(floors);
     let walls = dress_walls(
         rooms,
@@ -848,6 +849,13 @@ pub fn populate(
         &placements,
     )?;
     placements.extend(walls);
+    let sills = dress_sills(
+        rooms,
+        &rules::sill_rules(Style::Village, household),
+        &kit,
+        &dressing,
+    )?;
+    placements.extend(sills);
     let contents = dress_contents(
         &placements,
         &rules::content_rules(Style::Village, household),
@@ -856,6 +864,49 @@ pub fn populate(
     )?;
     placements.extend(contents);
     Ok(uncrowded(placements, rooms, &kit))
+}
+
+/// `floors` less the floor things that cut a room in two, the last stood first.
+///
+/// The floor rules each keep their things off the doors' ways, but not off each other's
+/// leavings: a sack along one wall and a basket along the other can close a narrow kitchen
+/// between them. So while a room fails [`walkable`] for a walker of [`WALKER`], the floor
+/// thing its rules stood there last is taken away again.
+fn walked_through(
+    floors: &mut Vec<Placement>,
+    already: &[Placement],
+    rooms: &[ashlar::furnish::FurnishRoom],
+    furnished: &Furnished,
+    kit: &ashlar_things::Kit,
+) {
+    for room in rooms {
+        let Some(furnished_room) = furnished.rooms.iter().find(|r| r.id == room.id) else {
+            continue;
+        };
+        loop {
+            let all: Vec<Placement> = already.iter().chain(floors.iter()).cloned().collect();
+            let ok = walkable(
+                room,
+                furnished_room,
+                &furnished.parts,
+                &all,
+                kit,
+                WALKER[0],
+                WALKER[1],
+            )
+            .is_ok();
+            if ok {
+                break;
+            }
+            let Some(last) = floors
+                .iter()
+                .rposition(|p| p.room.as_deref() == Some(room.id.as_str()))
+            else {
+                break;
+            };
+            floors.remove(last);
+        }
+    }
 }
 
 /// `placements` less every hung thing that passes into a wall or into a thing before it.

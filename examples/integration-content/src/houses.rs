@@ -85,6 +85,11 @@ pub struct Site {
     /// wealth and a tidiness, each `0..=1`. The rules that dress its rooms
     /// and its yard read it.
     pub household: (&'static str, f64, f64),
+    /// How much fuller than its household's density its rooms are dressed:
+    /// [`FULLER`], or none for the stone house, whose eight rooms reach the
+    /// house's ceiling in bytes at its household's own density (at 0.08 more
+    /// it measured 4,286,933 bytes against 4,125,000).
+    pub fuller: f64,
 }
 
 /// The four houses, in the order of the showcase's village. Two stand in
@@ -100,6 +105,7 @@ pub const SITES: [Site; 4] = [
         ivy: IvyPlan::None,
         spur: &[[14.0, 62.83]],
         household: ("baker", 0.6, 0.7),
+        fuller: FULLER,
     },
     Site {
         id: "house-stone",
@@ -108,6 +114,7 @@ pub const SITES: [Site; 4] = [
         ivy: IvyPlan::WestEnd { roots: 4 },
         spur: &[[50.5, 87.0], [45.6, 79.5]],
         household: ("weaver", 0.55, 0.5),
+        fuller: 0.0,
     },
     Site {
         id: "house-cottage",
@@ -116,6 +123,7 @@ pub const SITES: [Site; 4] = [
         ivy: IvyPlan::FrontCorners { per_corner: 2 },
         spur: &[[56.0, 60.0]],
         household: ("smallholder", 0.2, 0.25),
+        fuller: FULLER,
     },
     Site {
         id: "house-brick",
@@ -124,6 +132,7 @@ pub const SITES: [Site; 4] = [
         ivy: IvyPlan::None,
         spur: &[[16.0, 62.67]],
         household: ("clerk", 0.85, 0.9),
+        fuller: FULLER,
     },
 ];
 
@@ -446,7 +455,16 @@ pub fn slice_disposition(placement: &Placement, meta: &ThingMeta) -> Disposition
 #[must_use]
 pub fn is_loose(placement: &Placement, kind: &str) -> bool {
     let socket = placement.socket.as_deref();
-    let on_shelf = socket.is_some_and(|socket| socket.starts_with("shelf-"));
+    // A bookcase's shelves are `shelf-{n}`; a shelf the wall rules hung is a
+    // placement, `{room}/wall/{rule}#{k}`, with tiers `top-{n}`.
+    let on_shelf = socket.is_some_and(|socket| {
+        socket.starts_with("shelf-")
+            || (socket.starts_with("top-")
+                && placement
+                    .host
+                    .as_deref()
+                    .is_some_and(|host| host.contains("/wall/")))
+    });
     let on_table = socket == Some("top")
         && placement.host.as_deref().is_some_and(|host| {
             // A catalogue piece's instance is `{house}:furniture:{room}-{item}-{n}`.
@@ -475,8 +493,16 @@ pub fn is_loose(placement: &Placement, kind: &str) -> bool {
 #[must_use]
 pub fn household_of(site: &Site, spec: &LotSpec) -> ashlar_things::Household {
     let (occupation, wealth, tidiness) = site.household;
-    ashlar_things::Household::new(occupation, wealth, tidiness, spec.seed)
+    let mut household = ashlar_things::Household::new(occupation, wealth, tidiness, spec.seed);
+    household.density = (household.density + site.fuller).min(1.0);
+    household
 }
+
+/// How much fuller the slice's houses are dressed than a household drawn
+/// from a seed: the four are the rooms a player walks into, and at a drawn
+/// household's density about a quarter of every rule's rolls left a wall or
+/// a corner bare.
+pub const FULLER: f64 = 0.15;
 
 /// The walker the slice holds every room to: the game's walker's radius and
 /// step, as the showcase's populated houses are held.
@@ -528,7 +554,9 @@ fn dressed_house(
     let mut gone: std::collections::BTreeSet<String> = placements
         .iter()
         .filter(|placement| {
+            // A thing on a window's sill stands over the floor a view keeps.
             placement.host.is_none()
+                && !placement.id.as_str().contains("/sill-")
                 && (!overlaps(
                     &[feet.as_slice(), std::slice::from_ref(*placement)].concat(),
                     &kit,
@@ -730,10 +758,14 @@ pub const INDOOR_SKY: f32 = 0.04;
 pub fn shelved_in_rows(placements: &mut [Placement]) {
     for placement in placements.iter_mut().filter(|placement| {
         placement.family == "village:book"
-            && placement
-                .socket
-                .as_deref()
-                .is_some_and(|socket| socket.starts_with("shelf-"))
+            && placement.socket.as_deref().is_some_and(|socket| {
+                socket.starts_with("shelf-")
+                    || (socket.starts_with("top-")
+                        && placement
+                            .host
+                            .as_deref()
+                            .is_some_and(|host| host.contains("/wall/")))
+            })
     }) {
         let params = &mut placement.request.params;
         params.insert("detail".into(), Value::Choice("row".into()));

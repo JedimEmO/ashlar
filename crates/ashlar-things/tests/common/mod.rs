@@ -542,7 +542,7 @@ pub struct Prop {
 }
 
 impl Prop {
-    fn new(id: &'static str, kind: &'static str, size: [[f64; 2]; 3]) -> Self {
+    pub fn new(id: &'static str, kind: &'static str, size: [[f64; 2]; 3]) -> Self {
         Self {
             id,
             kind,

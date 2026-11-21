@@ -117,6 +117,10 @@ pub const REACH: f64 = 0.95 + 0.40 + 0.25;
 /// metre found a spot behind either. A thing stands 2 cm under its lowest
 /// corner, so no corner floats and its highest is at most 14 cm in.
 pub const SLACK: f64 = 0.12;
+/// The slack a growing household's beds, hives and scarecrow take when no
+/// ground within [`SLACK`] is left for them: the bed is terraced into the
+/// slope, its high side as much as this in the ground.
+pub const TERRACE: f64 = 0.25;
 /// How wide a yard's gate is: a pair of leaves as wide as the spur's
 /// paving and a little more, so the fence keeps off the cobbles either side.
 pub const GATE: f64 = 2.8;
@@ -155,12 +159,14 @@ pub struct Yard {
 /// The rules for a household's yard.
 ///
 /// Every yard has a woodpile against its back wall, the baker's three
-/// metres long, and a lantern by the street door. Most have a chopping
-/// block, a barrel and a bucket, tools leant on the back wall and a washing
-/// line. The smallholder keeps a handcart, bales, hives, a scarecrow and
-/// garden beds; the weaver garden beds and a full line; the baker sacks and
-/// a handcart; the clerk planters at the front; and a household of some
-/// means a bench by its door.
+/// metres long, a lantern by the street door and a water butt at the side
+/// of the house. Most have a chopping block, a barrel and a bucket, tools
+/// leant on the back wall, crates and sacks along the back fence and a
+/// washing line. The smallholder keeps a handcart, bales, hives, a trough, a
+/// scarecrow and garden beds; the weaver garden beds and a full line; the
+/// baker sacks and a handcart; the clerk planters at the front; and a
+/// household of some means a bench by its door. What a household grows goes
+/// first, so the block and the cart do not take its ground.
 #[must_use]
 #[allow(
     clippy::too_many_lines,
@@ -184,6 +190,14 @@ pub fn yard_rules(household: &Household) -> Vec<YardRule> {
     let weighted = |roles: &[(&str, f64)]| -> Vec<(String, f64)> {
         roles.iter().map(|(r, w)| ((*r).to_owned(), *w)).collect()
     };
+    let pile = |roles: &[(&str, f64)], count: [u32; 2]| Arrangement::Pile {
+        roles: weighted(roles),
+        count,
+        layers: 2,
+        support: 0.6,
+        gap: [0.02, 0.06],
+    };
+    let growing = is("smallholder") || is("weaver");
     let mut out = vec![
         rule(
             "woodpile",
@@ -202,22 +216,79 @@ pub fn yard_rules(household: &Household) -> Vec<YardRule> {
             1.0,
         ),
     ];
+    // What a household grows takes its ground first, before the block and
+    // the cart take the open middle of the yard.
+    if growing {
+        out.push(rule(
+            "garden-beds",
+            YardZone::Back,
+            YardAnchor::Boundary { min: 2.5 },
+            1.3,
+            Arrangement::Scatter {
+                roles: weighted(&[("garden-bed", 1.0)]),
+                count: [1, 3],
+                spacing: 0.5,
+            },
+            1.0,
+        ));
+    }
+    if is("smallholder") {
+        out.push(rule(
+            "scarecrow",
+            YardZone::Back,
+            YardAnchor::Open { clear: 1.0 },
+            1.4,
+            single("scarecrow"),
+            1.0,
+        ));
+        out.push(rule(
+            "hives",
+            YardZone::Any,
+            YardAnchor::Boundary { min: 1.5 },
+            0.7,
+            Arrangement::Scatter {
+                roles: weighted(&[("beehive", 1.0)]),
+                count: [2, 3],
+                spacing: 0.5,
+            },
+            1.0,
+        ));
+        out.push(rule(
+            "bales",
+            YardZone::Back,
+            YardAnchor::Boundary { min: 2.0 },
+            1.0,
+            pile(&[("bale", 1.0)], [3, 6]),
+            1.0,
+        ));
+        out.push(rule(
+            "trough",
+            YardZone::Any,
+            YardAnchor::Boundary { min: 1.6 },
+            0.7,
+            single("trough"),
+            1.0,
+        ));
+    }
     if is("baker") {
         out.push(rule(
             "sacks",
             YardZone::Back,
             YardAnchor::HouseWall { min: 1.2 },
             0.8,
-            Arrangement::Pile {
-                roles: weighted(&[("sack", 1.0)]),
-                count: [2, 5],
-                layers: 2,
-                support: 0.6,
-                gap: [0.02, 0.06],
-            },
+            pile(&[("sack", 1.0)], [2, 5]),
             1.0,
         ));
     }
+    // Rain off the roof: a butt under the eaves at the side of the house.
+    out.push(rule(
+        "water-butt",
+        YardZone::Side,
+        YardAnchor::HouseWall { min: 0.8 },
+        0.7,
+        single("barrel"),
+        1.0,
+    ));
     out.push(rule(
         "barrel-bucket",
         YardZone::Back,
@@ -228,7 +299,7 @@ pub fn yard_rules(household: &Household) -> Vec<YardRule> {
             count: [1, 2],
             spacing: 0.15,
         },
-        0.7,
+        1.0,
     ));
     out.push(rule(
         "tools",
@@ -246,7 +317,7 @@ pub fn yard_rules(household: &Household) -> Vec<YardRule> {
             angle: [0.15, 0.3],
             gap: [0.05, 0.15],
         },
-        0.6,
+        1.0,
     ));
     out.push(rule(
         "chopping-block",
@@ -254,7 +325,15 @@ pub fn yard_rules(household: &Household) -> Vec<YardRule> {
         YardAnchor::Open { clear: 0.8 },
         1.3,
         single("chopping-block"),
+        1.0,
+    ));
+    out.push(rule(
+        "crates",
+        YardZone::Back,
+        YardAnchor::Boundary { min: 1.2 },
         0.8,
+        pile(&[("crate", 2.0), ("sack", 1.0)], [2, 4]),
+        if is("clerk") { 0.4 } else { 1.0 },
     ));
     if is("smallholder") || is("baker") {
         out.push(rule(
@@ -266,43 +345,7 @@ pub fn yard_rules(household: &Household) -> Vec<YardRule> {
             1.0,
         ));
     }
-    if is("smallholder") {
-        out.push(rule(
-            "bales",
-            YardZone::Back,
-            YardAnchor::Boundary { min: 2.0 },
-            1.0,
-            Arrangement::Pile {
-                roles: weighted(&[("bale", 1.0)]),
-                count: [3, 6],
-                layers: 2,
-                support: 0.6,
-                gap: [0.02, 0.06],
-            },
-            1.0,
-        ));
-        out.push(rule(
-            "hives",
-            YardZone::Any,
-            YardAnchor::Boundary { min: 1.5 },
-            0.7,
-            Arrangement::Scatter {
-                roles: weighted(&[("beehive", 1.0)]),
-                count: [2, 3],
-                spacing: 0.5,
-            },
-            1.0,
-        ));
-        out.push(rule(
-            "scarecrow",
-            YardZone::Back,
-            YardAnchor::Open { clear: 1.0 },
-            1.4,
-            single("scarecrow"),
-            1.0,
-        ));
-    }
-    let washing = if is("weaver") { 1.0 } else { 0.5 };
+    let washing = if is("weaver") { 1.0 } else { 0.7 };
     out.push(rule(
         "washing",
         YardZone::Back,
@@ -311,23 +354,20 @@ pub fn yard_rules(household: &Household) -> Vec<YardRule> {
         single("washing-line"),
         washing,
     ));
-    let beds = if is("smallholder") || is("weaver") {
-        1.0
-    } else {
-        0.4
-    };
-    out.push(rule(
-        "garden-beds",
-        YardZone::Back,
-        YardAnchor::Boundary { min: 2.5 },
-        1.3,
-        Arrangement::Scatter {
-            roles: weighted(&[("garden-bed", 1.0)]),
-            count: [1, 2],
-            spacing: 0.5,
-        },
-        beds,
-    ));
+    if !growing {
+        out.push(rule(
+            "garden-beds",
+            YardZone::Back,
+            YardAnchor::Boundary { min: 2.5 },
+            1.3,
+            Arrangement::Scatter {
+                roles: weighted(&[("garden-bed", 1.0)]),
+                count: [1, 2],
+                spacing: 0.5,
+            },
+            0.6,
+        ));
+    }
     if is("clerk") {
         out.push(rule(
             "planters",
@@ -352,6 +392,57 @@ pub fn yard_rules(household: &Household) -> Vec<YardRule> {
             1.0,
         ));
     }
+    out
+}
+
+/// The rules a yard tries under the house's ground-floor windows once the
+/// others have stood: things lower than a sill, which the ground there takes
+/// where a woodpile or a cart may not. A bench by the back door, planters,
+/// a bucket and a basket.
+#[must_use]
+pub fn under_window_rules(household: &Household) -> Vec<YardRule> {
+    let single = |role: &str| Arrangement::Single {
+        role: role.into(),
+        state: std::collections::BTreeMap::new(),
+        turn: 0.0,
+    };
+    let rule = |id: &str, zone, depth, arrangement| YardRule {
+        id: id.into(),
+        zone,
+        anchor: YardAnchor::HouseWall { min: 0.6 },
+        depth,
+        arrangement,
+        chance: 1.0,
+    };
+    let mut out = Vec::new();
+    if household.wealth >= 0.3 {
+        out.push(rule("back-bench", YardZone::Back, 0.5, single("bench")));
+    }
+    out.push(rule(
+        "window-planters",
+        YardZone::Back,
+        0.4,
+        Arrangement::Scatter {
+            roles: vec![("planter".into(), 1.0)],
+            count: [1, 2],
+            spacing: 0.9,
+        },
+    ));
+    out.push(rule("side-planter", YardZone::Side, 0.4, single("planter")));
+    out.push(rule(
+        "back-clutter",
+        YardZone::Back,
+        0.5,
+        Arrangement::Scatter {
+            roles: vec![
+                ("bucket".into(), 1.0),
+                ("basket".into(), 1.0),
+                ("keg".into(), 1.0),
+            ],
+            count: [1, 3],
+            spacing: 0.45,
+        },
+    ));
     out
 }
 
@@ -991,6 +1082,8 @@ pub fn yard(plan: &LotPlan, houses: &[House], world: &GeneratedWorld, pose: Pose
     for (slot, key) in things::bindings() {
         builder = builder.material(slot, key);
     }
+    // Out of doors, dressed stone is the darker field stone.
+    builder = builder.material("dressed_stone", crate::palette::FIELD_STONE);
     for (spec, style) in &runs {
         let style = styles
             .iter()
@@ -1079,6 +1172,69 @@ pub fn yard(plan: &LotPlan, houses: &[House], world: &GeneratedWorld, pose: Pose
                         .with_context(|| format!("dressing {} under its windows", plan.id))?,
                 );
             }
+        }
+    }
+    // Under the windows, what stands lower than a sill: a bench, planters, a
+    // bucket and a basket.
+    if sill.is_finite() {
+        let mut under = lot.clone();
+        under.keep_out.drain(..windows);
+        under.keep_out.extend(
+            placements
+                .iter()
+                .filter_map(|p| houses::plan_quad(p, &kit))
+                .map(Vec::from),
+        );
+        placements.extend(
+            dress_lot(
+                &under,
+                &under_window_rules(&household),
+                &kit,
+                &dressing,
+                &ground,
+            )
+            .with_context(|| format!("dressing {} under its windows", plan.id))?,
+        );
+    }
+    // A growing household's beds, hives and scarecrow that found no ground
+    // within the slack are cut into the slope: a bed terraced into it, its
+    // high side up to a quarter metre in the ground.
+    let terraced = Ground {
+        height: &height,
+        slack: TERRACE,
+    };
+    for rule in yard_rules(&household)
+        .into_iter()
+        .filter(|rule| matches!(rule.id.as_str(), "garden-beds" | "scarecrow" | "hives"))
+    {
+        if has(&placements, &rule.id) {
+            continue;
+        }
+        let mut kept = lot.clone();
+        kept.keep_out.extend(
+            placements
+                .iter()
+                .filter_map(|p| houses::plan_quad(p, &kit))
+                .map(Vec::from),
+        );
+        for zone in [rule.zone, YardZone::Side, YardZone::Any] {
+            if has(&placements, &rule.id) {
+                break;
+            }
+            let anchor = if zone == rule.zone {
+                rule.anchor.clone()
+            } else {
+                YardAnchor::Open { clear: 0.6 }
+            };
+            let tried = YardRule {
+                zone,
+                anchor,
+                ..rule.clone()
+            };
+            placements.extend(
+                dress_lot(&kept, &[tried], &kit, &dressing, &terraced)
+                    .with_context(|| format!("terracing {}", plan.id))?,
+            );
         }
     }
     if let (Some(house), Some(symbol)) = (house, trade(&household.occupation)) {

@@ -1326,7 +1326,7 @@ impl RunStyle for Drystone {
                 cope.push(stone(at(bay, t, 0.0, head - 0.02), along, left, size, rng));
             }
         }
-        // Two through-stones a bay, standing out of both faces.
+        // Two through-stones a bay, low in the wall and a little proud of both faces.
         let mut through = Vec::new();
         for share in [0.3, 0.7] {
             let t = share + rng.range(-0.08, 0.08);
@@ -1340,10 +1340,12 @@ impl RunStyle for Drystone {
                 Course::Level { base, .. } => base,
             };
             through.push(stone(
-                at(bay, t, 0.0, base + top * 0.45),
+                at(bay, t, 0.0, base + top * 0.3),
                 along,
                 left,
-                [0.18, 0.12, 0.62],
+                // Out of each face by a few centimetres at the foot, flush toward the head:
+                // a stone a hand proud read as a dark box stuck in the wall.
+                [0.22, 0.10, 0.54],
                 rng,
             ));
         }

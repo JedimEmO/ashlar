@@ -90,8 +90,8 @@ pub use family::{
     UPRIGHT, Value,
 };
 pub use floor::{
-    Anchor, ContentRule, FloorPlan, FloorRule, Over, Side2, Span, WAY_RADIUS, WallRule,
-    dress_contents, dress_floors, dress_walls, floor_plan, walkable,
+    Anchor, ContentRule, FloorPlan, FloorRule, Over, STOOL_TOP, Side2, SillRule, Span, WAY_RADIUS,
+    WallRule, dress_contents, dress_floors, dress_sills, dress_walls, floor_plan, walkable,
 };
 pub use household::{Household, Occupation, Ruled, When, select};
 pub use id::{SplitMix64, ThingId, fnv1a};

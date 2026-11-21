@@ -669,12 +669,20 @@ fn each_house_costs_what_the_design_allows() {
         // catalogue's barrels, crates and candles are the families' at
         // `detail = merged`, since they union into the storey: the stone
         // house measured 391 near, 96 far, 7 joints, 154,623 triangles and
-        // 3,258,286 bytes.
+        // 3,258,286 bytes. The populate tuning dressed every room's free
+        // floor, wall and sills and raised the bytes by a quarter, the most
+        // it allowed: the stone house, eight rooms at its household's own
+        // density, measured 424 near, 96 far, 7 joints, 175,463 triangles and
+        // 4,099,352 bytes, the brick house 136,387 and 3,329,573. A set
+        // dressing triangle costs more bytes than a wall's, about 30, so the
+        // bytes bind first: 4,125,000 is the quarter over 3.3 MB the tuning
+        // was allowed, and the triangles' ceiling is the stone house's and a
+        // little.
         if cost.near > 460 + 2 * stacks * levels.len()
             || cost.far > 113 + 2 * stacks * levels.len()
             || cost.joints > 14
-            || cost.triangles > 175_000
-            || cost.bytes > 3_300_000
+            || cost.triangles > 180_000
+            || cost.bytes > 4_125_000
         {
             over.push((house.site.id, cost));
         }
