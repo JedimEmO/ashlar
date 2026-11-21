@@ -40,6 +40,7 @@
   - [0015 The browser is WebGPU](adr/0015-the-browser-is-webgpu.md)
   - [0016 Air](adr/0016-air.md)
   - [0017 Things](adr/0017-things.md)
+  - [0018 A lens](adr/0018-a-lens.md)
 
 ---
 

@@ -7,6 +7,9 @@ TAA's "not on WebGL2" no longer applies, and volumetric light needs no separate 
 The room-light counts, the looks without bloom and the harness frame times under WebGL2 describe a build that no longer exists;
 every look blooms by night in the browser too.
 Status note, 2026-11-19, [ADR 0016](0016-air.md): the volumetric light this record cut is built on Bevy's own pass, the film's grain and the fires' flicker follow `AshlarClock`, and the slice's first cascade ends at 6 m.
+Status note, 2026-11-21, [ADR 0018](0018-a-lens.md): TAA is no longer cut; every look of the slice's full tier draws through it, with soft sun and spot shadows and, in `soft` and `heavy`, depth of field.
+The film pass runs after the tonemapper, not before it, and gains a colour fringe.
+The rule for an unshadowed light now stops it short of every room the camera sees but its own, not only the camera's room.
 The record below is kept as it was written.
 
 ## Context

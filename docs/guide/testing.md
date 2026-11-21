@@ -20,8 +20,9 @@ So the browser build has checks of its own, and the one CI runs needs no GPU.
 | `just slice-check` | the template's content step and its walker, run over the cooked settlement | the `Web` workflow, in release |
 | `just spikes` | the frame-time spikes of walking the settlement, against the `native` section of `budgets.ron` | a machine with a GPU, never CI |
 | `just web-smoke` | the built demo, loaded in headless Chrome: the phone scene draws and the full tier is refused | the `Web` workflow, on SwiftShader's WebGPU |
-| `just draw` | fixed studios drawn offscreen, with assertions on the pixels, three of them on the real adapter held to the browser floor, and the particle simulation read back against its CPU mirror | a machine with a GPU |
-| `just slice-flicker` | the sun's shadow flicker in the slice's sunlit room, under a ceiling of changed pixels | a machine with a GPU, by hand |
+| `just draw` | fixed studios drawn offscreen, with assertions on the pixels, three of them on the real adapter held to the browser floor, the particle simulation read back against its CPU mirror, and the lens's cases under TAA | a machine with a GPU |
+| `just slice-flicker` | the sun's shadow flicker in the slice's sunlit room over consecutive frames, under a ceiling of changed pixels and none where no sun can land | a machine with a GPU, by hand |
+| `just lens-ghost`, `just lens-repeat` | what the temporal resolve smears behind a door, a turn and the motes, and whether stills repeat to the pixel under it (they do not yet) | a machine with a GPU, by hand |
 | `just conformance` | the WGSL bake against the CPU bake, texel for texel | a machine with a GPU |
 
 The tests behind `just draw` and `just conformance` are `#[ignore]`d,
@@ -265,24 +266,48 @@ Trees still sway by Bevy's own time, so a still with a tree in it can differ bet
 `cargo run --release -p integration-game -- --play-tour DIR` writes the play layer's eight, with the HUD drawn.
 They are for a person or an agent looking at the settlement, and no test reads their pixels.
 
-### The air
+### The air and the lens
 
-The haze, the fires, the smoke and the dust have four checks of their own, all on this machine's GPU and none in CI.
+The haze, the fires, the smoke, the dust and the camera's lens have checks of their own, all on this machine's GPU and none in CI.
 
-`just slice-flicker` counts the sun's shadow flicker in the sunlit room.
-For `sun-patch` and `beam` it settles the shot, pauses `Time<Virtual>` and holds `AshlarClock`, so sway and every other clock stop,
-and takes five stills with the day moved one frame on and back between them.
+`just slice-flicker` counts the sun's shadow flicker in the sunlit room, on consecutive frames as the eye sees it.
+For `sun-patch` and `beam` it settles the shot, pauses `Time<Virtual>` and holds `AshlarClock`, so sway and every other clock stop but the day.
+The day then moves one frame of the slice's day each frame, `capture::FLICKER_WARM` (64) frames to let the temporal resolve settle,
+and five consecutive frames are taken while it keeps moving.
+Two held stills would not do under a temporal filter: the filter's history is what the eye sees, and only frames drawn one after another carry it.
 A pixel whose summed change over red, green and blue is over 30 counts, windows included,
 and the shot's count is the most any of the four neighbouring pairs changed.
 The run starts in `plain`, which `Options::start_look` gives a `--flicker` run unless `--look` says otherwise,
 because the ceilings were measured there: haze lays light over the dots and lowers the count.
-A pair over `capture::FLICKER_STEP`, 5,000 pixels, is reported as a step of the whole frame and fails the run; it is never dropped.
-Such a step was bloom missing for a frame while the film pass was not ordered after it ([ADR 0016](../adr/0016-air.md)).
-So the recipe counts a second time in `soft`, into `target/slice/flicker-soft` under the same ceilings: about 570 on `sun-patch` and 630 on `beam`, and no step.
-It writes `<shot>.flicker.png`, the difference times six, and `flicker.txt` into `target/slice/flicker`,
-and fails when a shot is over its ceiling in `capture::FLICKER_CEILINGS`, 1,200 pixels on `sun-patch` and 850 on `beam`, and 1,200 on any other; `--flicker-ceiling N` sets one for all.
-With three cascades and the first to 6 m it measured 960 on `sun-patch` and 680 on `beam` in `plain`, in eight runs.
-The old cascades, the first to 16 m, measured 2,079 and 1,013, and fail both.
+
+Three things fail it.
+A shot over its ceiling in `capture::FLICKER_CEILINGS`, 110 pixels on `sun-patch` and 123 on `beam`, and 123 on any other; `--flicker-ceiling N` sets one for all.
+Any changed pixel in `capture::SHADE_BOXES`, the rectangles of each shot where no sun can land, reported as a shade fault of its own:
+the far wall left of the window and the floor before it, where the seam along the top of the window wall once threw three blobs ([ADR 0018](../adr/0018-a-lens.md)).
+And a pair over `capture::FLICKER_STEP`, 5,000 pixels, reported as a step of the whole frame and never dropped;
+such a step was bloom missing for a frame while the film pass was not ordered after it ([ADR 0016](../adr/0016-air.md)).
+So the recipe counts a second time in `soft`, into `target/slice/flicker-soft`, under the same ceilings.
+It writes `<shot>.flicker.png`, the difference times six, and `flicker.txt` into `target/slice/flicker`.
+
+Under the lens it measured 54 to 88 on `sun-patch` and 46 to 98 on `beam` in `plain` over nine runs, and at most 28 on each in `soft`, with no shade fault and no step.
+`--lens none` counts the frame without the lens: 406 to 464 and 162 to 313.
+The worst `beam` counts are a blob in a tree canopy through the window, since the trees sway by Bevy's own time until the check stops the clock.
+`the_shade_boxes_catch_the_seam_in_the_evidence`, ignored, counts the boxes on the difference images of 2026-11-20 under `target/roadmap-stages/lens/evidence`: 525 and 448.
+
+`just lens-ghost` counts what the temporal resolve smears, into `target/slice/ghost`.
+`ghost-door` swings the cottage door open on its drive and takes the frame as it passes half open, `ghost-turn` turns past the green at 90° a second for a quarter of a second, and `ghost-motes` lets the motes drift in `soft`.
+Each then stops every clock, resets the history a frame later, and takes the same state held after `RESOLVE_FRAMES` (64).
+A pixel whose summed change is over `GHOST_THRESHOLD`, 60, counts, and `GHOST_CEILINGS` are 1,425, 2,865 and 260, the first measurements plus a quarter.
+What it measures is mostly the softness of an edge in motion against a settled one; a trail behind the leaf would add to it. It has not been shown to catch a trail, and the swaying trees were most of `ghost-door`'s count before the clock was held.
+
+`just lens-repeat` takes five indoor stills twice in `soft` and compares them with `--compare`, which fails on any changed pixel, whatever its size, or a still only one run wrote.
+The capture rewinds Bevy's `FrameCount` to 0, moves the virtual clock to the next whole turn of its wrap so the trees stand the same, and resets the history on the frame a shot is ready, and waits 64 frames before a temporal still,
+so the jitter, the haze's dither, the shadow rotation and SSAO's noise should be the same sequence every run.
+They are not yet: the recipe exits 1, with 0 to 36,000 changed pixels a still between runs, and with `--lens none` the stills repeat to within 15. The cause is not found ([ADR 0018](../adr/0018-a-lens.md)).
+
+`just lens-cost` times `beam`, `hearth-fire`, `chimney`, `green` and `stone-kitchen-night` for 300 frames with `--lens none` and then with the parts named, `all` by default,
+into `target/slice/lens-cost/time.jsonl`, each line with the lens it drew. `just lens-cost temporal,shadows --size 2560x1600` times two parts at a larger size.
+`just slice-lens` takes the lens's stills in all three looks into `target/slice/lens`.
 
 `just slice-air` takes the six air stills, `beam`, `motes`, `hearth-fire`, `candle`, `chimney` and `chimney-storm`, in each look into `target/slice/air`.
 Each settles the particles for six seconds first, so `beam` and `motes`, which have no tree in their windows, come out byte for byte the same on every run;
@@ -302,7 +327,15 @@ It needs the cooked slice. It is the check for the sun coming through solid geom
 
 The others hold dust brighter in the beam than in the shade, a beam in haze with the shaded wall unchanged within 2 %,
 no lamp's haze through a wall, no hard line where smoke meets a wall, and particles drawn on an adapter held to the browser floor.
+Two of them run again under TAA: a window's beam in haze, and no lamp's haze through a wall, leaving out the pixels on a hard edge, which the jitter moves by up to 24 codes between two captures.
 `ASHLAR_AIR_DUMP=<dir>` writes each capture as a PNG.
+
+`just draw` then runs `crates/ashlar-bevy/tests/temporal.rs`, the lens's GPU cases.
+`a_door_swinging_under_taa_leaves_no_trail` turns a box on a hinge at 1.5 rad/s and holds the moving frame against the same angle held with the history reset, under a ceiling of 1,325 changed pixels; with a cooked piece's previous position taken as its current one it fails.
+`a_mote_drawn_after_the_resolve_keeps_its_light` holds the dust's added light under TAA to at least 0.8 of the same frame without; drawn in the transparent phase it keeps a third.
+`the_sun_penumbra_widens_with_distance_and_not_at_a_cascade_bound` reads a wall's shadow 1 m and 8 m from its foot and either side of the first cascade's bound, on a sun ten times wider than the real one, and fails on Bevy's own sun call.
+`a_closed_room_takes_no_sun_through_its_seams` lights no pixel inside a room of separate pieces with a one-faced lining, which Bevy's culled pieces let 32,188 pixels of sun into.
+Two cases of the same file run on the noop device in every `cargo test`: the particles of a temporal view are filed after the resolve, and each shadow patch finds its line once in Bevy's own shader text.
 
 ## Generated buildings
 

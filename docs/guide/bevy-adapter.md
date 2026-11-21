@@ -411,13 +411,16 @@ An interior piece of a room whose room the root's `AshlarSpaces` holds takes `gl
 A room on the first floor therefore has its damp at its own floor.
 The root is measured again when its spaces change. This acts with no `AshlarInteriorLight` set, on every scene whose roots carry spaces.
 
-`AshlarFilm` is a component on a camera: `grain`, `grain_size`, `vignette` and `vignette_from`, 32 bytes of uniform.
-`film.rs` draws it as Bevy's `FullscreenMaterial` in the post-process set, before the tonemapper.
-On an `Hdr` camera it reads the frame before it is tonemapped, and on one without, which tonemaps in the mesh shader, the tonemapped colour.
-Both effects multiply, so the same numbers look about the same on either.
-The grain is `c * (1 + grain * (n - 0.5) * 2 * w)`, with `n` a hash of the pixel's cell and the frame and `w` falling to zero in the highlights;
+`AshlarFilm` is a component on a camera: `grain`, `grain_size`, `vignette`, `vignette_from` and `fringe`, 32 bytes of uniform.
+`film.rs` draws it as Bevy's `FullscreenMaterial` in the post-process set, after `tonemapping`, `fxaa`, `smaa` and `cas`.
+Bevy's bloom, depth of field and auto exposure all run before the tonemapper, two of them through systems no other crate can name,
+so only a pass after the tonemapper is ordered after every one of them; a pass that races bloom loses the halo on some frames.
+The colour it reads is display-referred, 0 to 1, on an `Hdr` camera and on one without.
+The grain is `c * (1 + grain * (n - 0.5) * 2 * w)`, with `n` a hash of the pixel's cell and the frame and `w = 1 - smoothstep(0.55, 1.0, luma)`;
 the vignette is `c * (1 - vignette * smoothstep(from, 1, r))`, with `r` the distance from the middle in pixels over the half-diagonal.
-Zero grain and zero vignette return the texel unchanged.
+`with_fringe(f)` parts red and blue by `f` of the half-diagonal at the corners, red outward and blue inward, growing with `r²`; green stays put.
+Bevy's sampler for a `FullscreenMaterial` is nearest, so the fringe reads each channel bilinearly from four `textureLoad`s, only when `fringe > 0`.
+Zero grain, zero vignette and zero fringe return the texel unchanged.
 The frame number is stamped in the render world, so the `AshlarFilm` a game wrote is the one it reads back.
 It is `AshlarClock::steps() % 1024` where the render world has the clock, which `AshlarPlugin` gives it, and Bevy's `FrameCount` where it has none,
 so a held still shows the same grain on every run.
@@ -483,6 +486,11 @@ A second line is replaced with it (`haze::FOG_SHADER_ERODE`): with the dither on
 Pieces that meet without sharing an edge leave single texels of a shadow map open along the seam, and each is a hair of beam through a solid wall; a lit patch under about three texels across now scatters nothing.
 If either of Bevy's lines is not the one the edit expects, the shader is left alone, an error is logged, and the haze is drawn with no jitter.
 
+On a camera with a temporal filter (Bevy's `TemporalJitter`, which an `AshlarLens` with `temporal` brings) the plugin sets the jitter to `TEMPORAL_DITHER` instead.
+A jitter under −2 asks the edited line for a dither of `-(jitter + 2)` of a step that moves with `frame_count % 8`, in step with TAA's eight-point jitter,
+so the resolve averages the grain away. Such a camera also marches half its `steps`, rounded up.
+Both happen only once the edit has taken; an unknown fog shader gives no dither, and halving its steps would band it twice as hard.
+
 Light scatters only from a light that casts shadows and carries `VolumetricLight`; Bevy ignores every other.
 So a lamp in a shut room never glows through its wall, and an unshadowed fire never glows in the haze at all.
 A game marks its own shadowed lamps with `bevy::light::VolumetricLight`; the slice marks a pendant or a room lamp while it has a shadow and it is night.
@@ -492,7 +500,7 @@ The pass draws after the transparent phase and before bloom, the tonemapper and 
 Haze is laid over glazing and over particles, unattenuated by either, and a bright beam blooms.
 `DistanceFog` is applied in the surface shaders before it, and the two add, so keep the box small and let distance fog carry the far mist.
 The ray runs in `steps` equal steps whatever its length, and the dither trades the bands of a long ray in few steps for grain;
-the slice marches 96 steps in a house's box.
+the slice asks for 96 steps in a house's box, which its temporal camera marches as 48.
 Bevy's pass ignores which camera a volume belongs to, so keep one hazed camera at a time; two each draw both boxes.
 It needs an `Hdr` camera and a sun with a shadow map, which is why the web demo's handheld tier has no haze.
 
@@ -541,6 +549,91 @@ A quad under 1.5 px on screen is held at 1.5 px with its alpha cut by the square
 
 Particles draw on `Hdr` cameras only; a camera without it gets none and one warning, since it tonemaps in the surface shader and an untonemapped particle beside it would glare.
 They do not collide, cast no shadow, and write no depth and no motion vectors.
+
+On a camera with `TemporalJitter` the emitters leave the transparent phase for a phase of ashlar's own,
+drawn after Bevy's temporal resolve and before bloom and the tonemapper, with the unjittered projection, under the span `particles::render::RESOLVED_LABEL`.
+TAA blends a still pixel's history at 1.5 % a frame, so in the transparent phase it would erase a drifting mote and leave a trail behind an ember.
+The price is the order: such a particle is laid over the haze and over a pane in front of it, and depth of field blurs it by what stands behind it.
+
+## The lens and soft shadows
+
+A clean render flickers where a shadow-map texel opens and shuts, and is sharper everywhere than a camera would make it.
+`AshlarLens` on a camera turns on what Bevy has for both, and `AshlarSoftShadow` on a light gives it a penumbra.
+`AshlarFilmPlugin` registers the lens and `AtmospherePlugin` the soft shadows, and `AshlarPlugin` adds both.
+[ADR 0018](../adr/0018-a-lens.md) has the reasons.
+
+```rust
+commands.entity(camera).insert((
+    AshlarLens::TEMPORAL.with_depth_of_field(AshlarDepthOfField::new(0.0025, 0.006)),
+    AshlarFilm::new(0.022, 1.5, 0.18, 0.55).with_fringe(0.0008),
+));
+commands.entity(sun).insert(AshlarSoftShadow::sun(1.6));
+```
+
+### The temporal resolve
+
+With `temporal` the plugin inserts Bevy's `TemporalAntiAliasing`, which brings the depth and motion-vector prepasses and `TemporalJitter`,
+then `MipBias(0.0)`, `Msaa::Off` and `ShadowFilteringMethod::Temporal`.
+Take `Fxaa` or `Smaa` off the camera yourself; the lens warns once if it finds one and leaves it, since it is your component.
+What the lens changes it first remembers, and `AshlarLens::OFF` or removing the component puts it back:
+the shadow filter, `Msaa`, `MipBias`, the jitter, the prepasses, your own `DepthOfField` and `AutoExposure`, and `Hdr`.
+The history is reset when the resolve comes on. A change to depth of field or metering with the resolve left on keeps it, and writing the value the lens already has does nothing, so a look may write its lens every frame.
+
+Everything ashlar draws gives the resolve a true motion vector.
+A cooked piece's prepass places its previous position through Bevy's previous transform and sways or winds it at `time - delta_time`,
+both strand prepasses bend it by the previous clock, and the sky dome writes the motion of its direction alone, with no depth.
+A temporal camera changes the haze's dither and the particles' pass, as the two sections above say.
+A capture that wants stills to repeat rewinds Bevy's `FrameCount` and resets the history when its shot is ready,
+because the jitter, the haze's dither, the shadow rotation and SSAO's noise all follow the frame count; the template's `capture.rs` does.
+
+TAA has no reactive mask, so something blended that moves on its own, a pane's reflection or water, can trail.
+The handheld tier should not have it: its sun casts no shadow map to flicker, and the motion-vector prepass is a second geometry pass a phone pays for.
+On the browser floor the motion vectors are one more sampled texture, 19 of 24 on a cooked surface.
+
+### Depth of field and focus
+
+`AshlarDepthOfField::new(far_blur, most)` is Bevy's Gaussian depth of field sized as a share of the frame's height:
+`far_blur` is the blur at an infinite distance while focused at 2 m, and `most` the largest blur.
+`aperture_f_stops(fov, sensor_height)` turns that into Bevy's f-number for the camera's field of view, so the blur looks the same at any resolution and lens.
+`AshlarDepthOfField::OFF` inserts none.
+
+`AshlarLens` requires `AshlarFocus`, which the game writes each frame.
+`distance` is the metres to what the middle of the view meets, and the focus follows it with a time constant of `FOCUS_SECONDS`, 0.25 s.
+`hold` is the metres to what the player is using; it wins, and is followed with `HOLD_SECONDS`, 0.08 s, so the thing in hand is fully sharp about 0.2 s after it is picked up.
+The focus stays within `NEAREST_FOCUS` (0.35 m) and `FARTHEST_FOCUS` (400 m), which is also Bevy's `max_depth`.
+With `AshlarLensSettle` on the camera the focus and the metering jump to their targets each frame: put it there for a still, a cut or a teleport.
+Bevy's depth of field records no GPU span.
+
+### Metering
+
+`AshlarMetering` is Bevy's `AutoExposure` bounded around the exposure the camera already has.
+A frame whose mean log2 luminance is `reference` is left alone, and one brighter or darker is moved `share` of the way back, by at most `darker` or `brighter` stops,
+at `speed[0]` stops a second toward a brighter frame and `speed[1]` toward a darker one, over a histogram of −6 to 2 and a centre-weighted mask.
+Bevy reads the curve from an 8-bit table, so the offset is at most 0.03 of a stop darker than `offset(l)` says.
+`AshlarFilmPlugin` adds Bevy's `AutoExposurePlugin` when the app has an asset server and nobody added it.
+Bevy panics on a second one, so add your own before `AshlarPlugin` or not at all.
+
+The slice does not meter.
+Its exposure is scripted by where the camera stands, so a frame mean had little to correct, and what it corrected went the wrong way: a room toward a bright window came out brighter, and the street toward a dark doorway darker.
+
+### Soft shadows
+
+`AshlarSoftShadow { size }` goes on a light that casts a shadow.
+On a `DirectionalLight` `size` is the penumbra per metre between caster and receiver: `AshlarSoftShadow::SUN` is the real sun, `SUN_PENUMBRA` (0.0093, its 0.53°), and `sun(times)` widens it.
+On a `SpotLight` it is the radius the light leaves its shade by, `lamp(radius)`. A `PointLight` carrying it is warned about once and stays hard.
+
+Bevy has soft shadows behind `experimental_pbr_pcss`, and we do not use it.
+The feature binds two more samplers in every view, the last two of the sixteen a browser's fragment stage has,
+and its sun measures the gap between blocker and receiver in each cascade's own 0..1 depth, so one caster's penumbra jumps four or five times at a cascade bound.
+`AshlarSoftShadowPlugin` instead edits Bevy's `shadow_sampling.wgsl` and `shadows.wgsl` once they load, as the haze edits the fog shader.
+`SHADOW_BLOCKER_PATCH` gives the blocker search a branch that reads the map with `textureLoad`, which needs no sampler, and that alone makes Bevy's spot PCSS work.
+`SUN_PCSS_FUNCTION_PATCH`, `SUN_PCSS_IMPORT_PATCH` and `SUN_PCSS_CALL_PATCH` replace the sun's call with `ashlar_sun_pcss`, which measures the gap in metres through the cascade's depth range,
+searching `size × SUN_SEARCH_METRES` (8 m) round the receiver, so the penumbra is the same across cascades.
+All four apply or none does.
+The call patch replaces Bevy's directional PCSS call for every app with `AtmospherePlugin`, so `DirectionalLight::soft_shadow_size` is read as ashlar's penumbra per metre there, whether or not a light carries `AshlarSoftShadow`; leave Bevy's PCSS feature off. If Bevy's text is not what they expect, no shader is touched, one error is logged, and no size is written, so the shadow is what the camera's filter makes it.
+
+Both searches read eight taps turned by a pattern that changes every frame, which is noise without a temporal filter to average it.
+A soft shadow belongs to the light, so every camera sees it: put the component on only while the camera's lens is temporal, as the template does.
 
 ## Joints and breakables
 
@@ -725,8 +818,9 @@ renderer on wgpu's noop device, asked for the browser floor and the features
 the full frame needs (`FLOOR_FEATURES`), and a second device asked for
 WebGPU's guaranteed limits and `HANDHELD_FEATURES` for the handheld cameras. It checks the tables
 against the real bind group layouts, creates each camera's pipeline layout,
-and draws every surface a browser build can draw through the slice's camera,
-the web demo's two tiers, a camera that tonemaps in the shader, one with
+and draws every surface a browser build can draw through the slice's camera
+as a temporal lens makes it (TAA, depth of field, auto exposure, soft shadows),
+the slice's handheld camera with FXAA, the web demo's two tiers, a camera that tonemaps in the shader, one with
 `DistanceFog`, one on `TonyMcMapface` carrying `AshlarFilm`, one on `AgX`,
 and Bevy's multisampled default. wgpu-core validates each pipeline against the
 limits the device was asked for, so a pipeline over the floor fails here. It
@@ -736,6 +830,7 @@ the call wgpu's WebGPU backend makes before it hands the text to the browser.
 With `--features strands` it adds the strand wind and instanced strand
 materials. It asserts it saw the terrain, the compact vertex, the prepasses,
 SSAO, MSAA, the handheld quality, the impostor, the sky and the film, so an
-empty scene cannot pass. It needs naga's `wgsl-out`, a dev-dependency, and
+empty scene cannot pass, and that Bevy's fog and shadow shaders hold the lines
+ashlar's haze and soft shadows edit into them. It needs naga's `wgsl-out`, a dev-dependency, and
 `just webgpu` runs it with and without `strands`.
 

@@ -3,6 +3,9 @@
 Status: accepted, 2026-11-19.
 
 Status note, 2026-11-19, [ADR 0016](0016-air.md): the haze and the particles it left room for are built, and the limits test holds Bevy's volumetric pass and the particle pipelines to both tiers.
+Status note, 2026-11-21, [ADR 0018](0018-a-lens.md): the slice's camera has a motion-vector prepass, so a cooked surface samples 19 of 24 textures.
+Samplers stay at 14 of 16, because ashlar's soft shadows read the shadow map with `textureLoad` and take no sampler.
+The limits test's soft-shadow row is now "headroom: Bevy's experimental PCSS samplers, which ashlar does not use".
 
 ## Context
 
@@ -72,7 +75,7 @@ The handheld tier has no SSAO, so it does without `float32-filterable`.
 Making bloom conditional on the feature instead would let one tier draw differently on different adapters, which is the subset this record removes.
 24 leaves room for five more prepass textures; motion vectors for TAA would make 19.
 8 is what Chrome 157 gave the RTX 4090 here, and no more is needed.
-Samplers stay at WebGPU's 16, which no Chrome tier raises; the slice's surface uses 14, and PCSS would take the last two.
+Samplers stay at WebGPU's 16, which no Chrome tier raises; the slice's surface uses 14, and Bevy's PCSS feature would have taken the last two (amended 2026-11-21: ashlar's soft shadows take none, see ADR 0018).
 
 `crates/ashlar-bevy/tests/webgpu_limits.rs` holds every layout and pipeline the plugin builds to this floor,
 on wgpu's noop device asked for exactly the floor and the browser's features.

@@ -772,12 +772,16 @@ So `rank_lights` keeps a light in its room by rules:
 - The fixtures of a room the portals do not let the camera see are off, from inside a house and from the street.
 - Inside a house, the lamps of its other storeys are off, but for the stair's.
 - The pendants of the camera's room, then of the rooms it sees, nearest first, cast shadows, from outside too.
-- While the camera is in a room, every light of its house without a shadow stops short of that room and goes off under half a metre.
+- Every light without a shadow outside the camera's room stops 0.05 m short of every room the camera sees but its own, the camera's room among them, and goes off if that leaves it under half a metre.
+  The lights of the camera's own room are never cut, so turning in a room changes none of them. A cut eases with `lights::CUT_SECONDS` (0.25 s), and a room that leaves the view keeps cutting for `lights::CUT_HOLD` (1 s).
 
-Two rooms seen at once, both lit and neither shadowed, still light each other a little, and an unshadowed pendant upstairs still lights the walls of the room below through its ceiling.
+So two rooms seen at once do not light each other through their wall, except that a candle by a partition lights a little of the room seen through the door beside it, and a seen room's far corner can be darker than its lamp's own pool would make it.
+An unshadowed pendant upstairs still lights the walls of the room below through its ceiling, because a range short of that ceiling would leave its own floor out of range.
+On a temporal lens a shadowed spot is soft: `lights::SoftLamps` holds the look's lamp radius, and `rank_lights` puts `AshlarSoftShadow::lamp` on a spot while it casts.
 
 A sunlit facade takes thousands of lux and a room under its lamp a few hundred, so the exposure eases too.
-While the camera is in a room (a prism test with 0.1 m of hysteresis) `Exposure` eases over half a second down by the look's `LampLook::open_ev`, 2.0 EV by day and 1.6 by night in `soft`, and back up on stepping out.
+While the camera is in a room (a prism test with 0.1 m of hysteresis) `Exposure` eases down by the look's `LampLook::open_ev`, 2.0 EV by day and 1.6 by night in `soft`, and back up on stepping out.
+`lights::ADAPT_SECONDS` gives the time constants, 0.35 s stepping out into the light and 0.9 s stepping into a room.
 Those figures were tuned against stills; they are not a photometric model.
 
 Natively one spot shadow cost about 0.8 to 1.0 ms and two about 1.7 ms, in the harness at 1280 by 800; three at once were not measured,
@@ -798,6 +802,42 @@ A game with its own look copies `look.rs`, writes its own `Look`s and keeps the 
 The grain and the vignette are `AshlarFilm`, a component on a camera that `AshlarPlugin` draws.
 `AshlarFilm::new(grain, grain_size, vignette, vignette_from)` takes the grain as a share of each pixel's value, its cell in pixels, and the vignette's darkening and the radius where it starts.
 `AshlarFilm::OFF` does nothing, and leaving it on the camera costs one pass and keeps the render graph the same when a look changes.
+`with_fringe(f)` parts red and blue toward the corners; the pass runs after the tonemapper, so the numbers act on the picture as it is shown.
+
+### The lens in each look
+
+`Look::lens` is a `LensLook`: the camera's `AshlarLens`, the sun's softness as a multiple of `SUN_PENUMBRA`, a shadowed spot's radius, the bloom's sideways stretch, and a metering reference by day and by night.
+
+| | `plain` | `soft` | `heavy` | handheld |
+| --- | --- | --- | --- | --- |
+| temporal resolve | on | on | on | off, FXAA |
+| sun penumbra (× `SUN_PENUMBRA`) | 1.0 | 1.6 | 2.2 | hard |
+| shadowed spot radius | hard (it hangs point lights) | 0.06 m | 0.09 m | hard |
+| `AshlarDepthOfField` | `OFF` | `new(0.0025, 0.006)` | `new(0.005, 0.012)` | `OFF` |
+| metering | none | none | none | none |
+| film fringe | 0 | 0.0008 | 0.0015 | the look's |
+| bloom stretch | 1.0 | 1.0 | 1.25 | the look's |
+
+`dress_camera` inserts the lens, takes `Fxaa` off while the lens is temporal and puts it on otherwise, so the look and not `spawn_view_in` decides the antialiasing.
+`look::lens_for(look, parts, handheld)` is the lens a camera gets: the look's, less the parts the run leaves out, and on the handheld tier `AshlarLens::OFF` with hard shadows.
+`light_sky` puts `AshlarSoftShadow::sun` on the sun while the lens is temporal and the sun casts, widened in a storm by `storm_softness(level)`, `1 + 5 × smoothstep(0.15, 0.8, level)`, so six times at 0.8, where the shadow goes.
+A soft shadow is noise without the resolve, which is why it goes with `temporal`.
+
+No look meters.
+`look::SOFT_METERING` and `HEAVY_METERING` are what the metering was built with, and their docs have the stills it was tuned on.
+The scripted exposure already puts the street and a lit room near a mid grey, so a frame mean had little to correct and corrected the wrong way:
+toward a bright window from a dark room it brightened the window, and toward a dark doorway from the street it darkened it.
+To try it, write `LensLook::SOFT.lens.with_metering(SOFT_METERING)` into your look; `LensLook::lens_at` blends the reference by the night in 32nds, at most four times a second.
+
+Focus is the crosshair's.
+`view::aim_focus` casts the crosshair's ray against `Collisions`, shapes and terrain, to `FOCUS_REACH` (80 m), and writes `AshlarFocus::distance`, or 80 m on a miss.
+It puts `AshlarLensSettle` on the camera while no player is controlled or one is flying, so a still or a cut focuses at once.
+The play layer's `aim` writes `AshlarFocus::hold` with the distance to what the crosshair targets, so what you use is the sharpest thing in view; delete `src/play/` and the focus stays on the crosshair.
+
+`--lens` picks what a run draws: `all` (the default), `none` (the frame without any of it), or a list of `temporal`, `shadows`, `focus`, `metering` and `film`.
+`--lens none` is the A/B: `just lens-cost` times five shots with it and without it.
+`just slice-lens` takes the lens's own stills and the ones that show it in all three looks into `target/slice/lens`, with a `<still>.compare.png` for each:
+`focus-near` and `focus-far` for depth of field, `exposure-window` and `exposure-doorway` for the exposure, `overcast` for a half storm, and `rooms-together-night` for the lamp rule.
 
 One thing to know about the pictures:
 `soft` lifts the night outdoors above `plain`, because `TonyMcMapface` keeps the darks that ACES Fitted crushes; it reads as moonlit, and `ambient` or the shadow lift is the knob if you want it black.

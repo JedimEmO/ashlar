@@ -50,19 +50,21 @@ which we infer splits slabs too; it was not measured.
 The browser builds are WebGPU, and every pipeline the plugin and the two builds make fits `ashlar_bevy::browser::BROWSER_LIMITS`.
 That is WebGPU's guaranteed limits (`wgpu::Limits::defaults()`) with two raised:
 24 sampled textures and 8 storage textures per shader stage, against 16 and 4.
-The full frame needs them: a wall or terrain beside an environment map, SSAO and a depth and normal prepass
-samples 18 textures in its fragment stage, Bevy's SSAO wants 5 storage textures and its environment-map filter 6.
+The full frame needs them: a wall or terrain beside an environment map, SSAO and a depth, normal and motion-vector prepass
+samples 19 textures in its fragment stage, Bevy's SSAO wants 5 storage textures and its environment-map filter 6.
 The sum runs over every bind group of a pipeline:
 Bevy's view, the 6 textures `StandardMaterial` always declares, and the 4 an ashlar extension adds.
 Samplers stay at WebGPU's 16, which no browser raises.
-The slice's surface uses 14, and PCSS would take the last two.
+The slice's surface uses 14. Ashlar's soft shadows read the shadow map with `textureLoad` and take no sampler,
+which is why they are a patch of Bevy's shaders and not Bevy's `experimental_pbr_pcss`, whose two samplers would be the last two.
 Limits are not all it needs: Bevy's bloom wants the optional feature `rg11b10ufloat-renderable` and its SSAO `float32-filterable`, named by `FLOOR_FEATURES`.
 The handheld cameras fit `HANDHELD_LIMITS`, WebGPU's guaranteed limits unchanged, and `HANDHELD_FEATURES`, bloom's feature alone, so a WebGPU adapter that has it draws them.
 `crates/ashlar-bevy/tests/webgpu_limits.rs` holds this on wgpu's noop device,
 held to those limits and to the features of the tier under test and no more.
 It checks every layout and pipeline the plugin builds for the slice's, the web demo's and a game's cameras,
 Bevy's volumetric pipeline on the slice's hazed camera, the particle compute pipeline and every particle draw variant among them,
-and writes every ashlar shader stage, and Bevy's volumetric shader, as the WGSL a browser receives.
+and the slice camera's lens: TAA, both depth-of-field passes, both auto-exposure passes and the particles drawn after the resolve.
+It writes every ashlar shader stage, and Bevy's volumetric, TAA, depth-of-field and auto-exposure shaders, as the WGSL a browser receives.
 The particle pipelines also fit the handheld floor; the handheld tier draws no haze, since it has no sun shadow map.
 `just webgpu` runs it with and without `strands`, and CI runs `just webgpu`.
 A browser whose adapter offers less is shown a page that says so (`crates/ashlar-bevy/web/webgpu-check.mjs`),
@@ -424,6 +426,7 @@ the lights' budget, hidden rooms dark, no unshadowed light reaching the camera's
 The GPU cases are `#[ignore]`d and run by `just draw`.
 The look was tuned in five rounds of stills and the lights in three.
 Since [ADR 0015](docs/adr/0015-the-browser-is-webgpu.md): every look blooms in the browser too, the browser draws 28 room lights with three shadow units, and `just webgpu` writes the film pass and the tonemappers as WGSL.
+Since [ADR 0018](docs/adr/0018-a-lens.md): the film runs after the tonemapper, every look draws through TAA, and every unshadowed light outside the camera's room stops short of every room the camera sees but its own, eased and held.
 
 **The browser is WebGPU ([ADR 0015](docs/adr/0015-the-browser-is-webgpu.md)).**
 WebGL2 is gone from the workspace, and the slice and the web demo draw the desktop frame in a browser: `Hdr`, SSAO, the environment light, three cascades, shadowed room lights, bloom and the film pass.
@@ -468,6 +471,7 @@ They hold the clock's steps and its settle, the haze's mapping to Bevy and its b
 the allocator and the budget, the GPU's pool against its CPU mirror within 1e-3 m, dust bright in a beam and dark in the shade, a beam in haze with the shaded wall unchanged within 2 %,
 no lamp's haze through a wall, soft particles against a wall, the effects found in cooked placements, only shadowed lamps scattering, a stack over every fire through every roof, and the flicker under its ceiling.
 The GPU cases are `#[ignore]`d and run by `just draw`; the flicker check is `just slice-flicker`.
+Since [ADR 0018](docs/adr/0018-a-lens.md): on a temporal camera the haze's dither moves and its steps are halved, particles are drawn after the resolve, and the flicker check counts consecutive frames under ceilings of 110 and 123.
 
 **Things ([ADR 0017](docs/adr/0017-things.md)).**
 A thing is a prop with a family, a stable id and a place.
@@ -495,6 +499,28 @@ They hold every refusal by path, closed and outward grids, drapes that neither g
 ids that stay put under unrelated changes, nothing on a floor or a door's approach, each family deterministic, closed at every level and under its class's ceilings,
 loose things spawned, shared, culled, tagged and skipped, a taken book that stays taken when its building spawns again, and each room's cost.
 The GPU case in `instancing.rs` and the room cost test are `#[ignore]`d, run by hand and by `just slice-check`.
+
+**A lens ([ADR 0018](docs/adr/0018-a-lens.md)).**
+`AshlarLens` on a camera is Bevy's TAA with `MipBias(0.0)`, `Msaa::Off` and the temporal shadow filter, Bevy's Gaussian depth of field sized as a share of the frame by `AshlarDepthOfField`, and Bevy's auto exposure bounded by `AshlarMetering`;
+the plugin remembers what the camera had and puts it back when the lens lets go.
+`AshlarFocus` is written by the game, followed in 0.25 s and its `hold` in 0.08 s, and `AshlarLensSettle` makes focus and metering jump.
+The history is reset when the resolve comes on and not on a change to depth of field or metering.
+Every cooked piece, both strand prepasses and the sky dome write true motion vectors; a cooked piece's previous position is swayed or winded at the previous time.
+On a temporal camera particles are drawn after the resolve with the unjittered projection, and the haze's dither moves with the frame while its steps are halved.
+Cooked pieces cast with both faces into shadow maps, which closed the seam along the top of the slice's window wall: the held check went from 813 to 365 on `sun-patch` and 691 to 166 on `beam`, the far wall from 448 and 527 to 0 and 2.
+`AshlarSoftShadow` on the sun is a penumbra of `size` metres a metre from its caster, the same across cascades, and on a spot Bevy's own PCSS made to work by a blocker search through `textureLoad`;
+four patches of Bevy's shadow shaders apply together or not at all, and take no sampler.
+`AshlarFilm` runs after the tonemapper, FXAA, SMAA and sharpening, and gains `fringe`.
+The slice's three looks are all temporal; `soft` and `heavy` have depth of field, soft lamps, a wider sun and a fringe, `heavy` a bloom stretched 1.25 sideways, and no look meters, because no reference met the tuning's targets.
+The handheld tier keeps FXAA and none of it, and the web demo is unchanged.
+The flicker check counts consecutive frames with the day running, with boxes where no sun may land: 54 to 88 changed pixels on `sun-patch` and 46 to 98 on `beam` in `plain`, under ceilings of 110 and 123.
+The capture rewinds `FrameCount` and the clock's wrap and resets the history when a shot is ready; `just lens-repeat` compares stills exactly and exits 1 today, since stills under the resolve still differ between runs (known gaps below).
+Measured on an RTX 4090 natively (`just lens-cost`, five shots, 300 frames): the lens adds at most 0.21 ms to a median at 1280 by 800 and 0.26 ms at 2560 by 1600, TAA 0.10 to 0.13 ms of GPU time at the larger size, on a frame bound by the CPU.
+Tests: `crates/ashlar-bevy/tests/{lens,temporal,air,webgpu_limits}.rs` and the lib tests of `film`, `anti_tiling`, `wind`, `environment`, `soft_shadows` and `haze`, and `examples/integration-game/tests/{lens,slice,lights,air}.rs`.
+They hold what the lens inserts and puts back, the film after every pass that touches the colour, the blur at any field of view, the focus and the hold, the metering's bounds,
+both faces in a shadow view and not in a camera's prepass, motion vectors by the previous transform and time, the dome writing motion and no depth, the patches found once in Bevy's text,
+a door under TAA with no trail, a mote that keeps its light, the penumbra across a cascade bound, a closed room with no sun, the looks' lenses, the lamp rule with its easing, its hold and the camera's room left whole, the shade boxes, the ghost count, the exact compare and the rewind.
+The GPU cases are `#[ignore]`d and run by `just draw`; `just slice-flicker`, `lens-ghost`, `lens-repeat`, `lens-cost` and `slice-lens` run the game.
 
 **Budgets and CI.**
 `just budgets` runs the web content step cold, `scene-stats` for six world scenes and `slice-stats` for the template's settlement,
@@ -972,17 +998,17 @@ The slice:
 
 Air ([ADR 0016](docs/adr/0016-air.md)):
 
-- The sun's shadow still flickers as the day turns: dots along a sun patch's edges, blobs of sun on a wall and at the foot of the walls in the shade, and now and then a whole edge at once.
-  `just slice-flicker` measures 960 and 680 changed pixels on `sun-patch` and `beam` in `plain` and holds 1,200 and 850, where the design aimed at 250.
-  The levers left are a finer shadow anchor than 16 m (the grid turns about the anchor), finding the gap the sun leaks through, and a temporal filter.
+- The sun's shadow still flickers a little as the day turns, under the temporal resolve: `just slice-flicker` counts 54 to 88 changed pixels on `sun-patch` and 46 to 98 on `beam` in `plain` over consecutive frames ([ADR 0018](docs/adr/0018-a-lens.md)).
+  The worst `beam` counts are a blob in a tree canopy through the window, which sways by Bevy's own time until the check stops the clock. A finer shadow anchor than 16 m is the lever left.
 - In `soft`, in 6 of 8 flicker runs, one pair of stills differs over most of the frame by about 3 %, 19,000 to 41,000 changed pixels, with every clock stopped, the air on or off and the film on or off.
   It is bloom's: `plain` with the day bloom steps too, `soft` without it never did. Something above white in the frame changes between frames and the main world's inputs do not; the source is not found.
   The check counts in `plain` to avoid it, so the step may show in play as a pulse of the whole picture by day in `soft` and `heavy`.
 - The environment map steps every 2.5 to 4 s as the quantised sun moves, a small change in reflections, and walking across a 16 m shadow anchor shifts the grid by under a texel in one frame. Neither was changed.
-- Without jitter the haze bands: the shaft shows the march's steps, and the night's lamp cones band in `heavy`. Indoors it marches 96 steps; a temporal filter would let the jitter on and the steps down.
+- On a camera without a temporal filter the haze has a still dither and no jitter, so the shaft shows the march's steps and the night's lamp cones band in `heavy`; indoors it marches 96 steps. The slice's full tier is temporal and marches 48 with a moving dither.
 - Only shadowed lights scatter, so fires glow by their flames and bloom and not in the haze; a shadow unit on the camera's room's hearth by night would give it a glow, at about 1 ms.
 - The haze is laid over glazing and over particles unattenuated, since Bevy draws it after the transparent phase; with thin haze it does not show in the stills.
-- Particles draw on `Hdr` cameras only, are not sorted one by one, write no depth and no motion vectors, do not collide and cast no shadow. Under a temporal filter or depth of field they would need a velocity and a depth of their own.
+- Particles draw on `Hdr` cameras only, are not sorted one by one, write no depth and no motion vectors, do not collide and cast no shadow.
+  On a temporal camera they are drawn after the resolve, so they lie over the haze and over a pane in front of them, and depth of field blurs them by what stands behind them.
 - A generated house's stack stands on its roof with no flue through the rooms above its fire, and the stone house's two stacks stand low on its hip near the eave.
   The rule that two fires within 1.2 m share a stack is built and no house of the four exercises it.
 - No rain: particles do not collide, so rain would fall through roofs.
@@ -1023,6 +1049,25 @@ Things ([ADR 0017](docs/adr/0017-things.md)):
 - An `AshlarLevelHold` on a building does not reach its loose things, a thing inside a loose thing is never culled by room, `AshlarThings` keeps an entity a game despawned, and changing `AshlarThingReach` does not rescale things already spawned.
 - The walk test reads the manifest's files and not thing files, so loose things' proxies are not in its world; they stand on furniture, above any step.
 
+A lens ([ADR 0018](docs/adr/0018-a-lens.md)):
+
+- No look meters. The metering was tuned and could not darken a bright window from a dark room by 0.3 stop without taking over 15 % of the green's grey, and it darkened the street toward a dark doorway; `AshlarMetering` is built, tested and unused.
+- The thing in hand is reached with a 0.08 s time constant, so it is fully sharp about 0.2 s after the hold appears, not at once.
+- The fringe cannot be seen at the looks' numbers, 0.6 and 1.1 px at the corners at 1280 by 800.
+- `heavy` outdoors is grey enough to read as a filter; its haze and grade, not the lens.
+- TAA has no reactive mask, so a pane, water or a far pane could trail; `ghost-turn` showed none, and no strafe past a window was taken. The sky's prepass was not held against SSAO and water pixel for pixel.
+- No GPU case draws a soft spot shadow or reads a strand's motion vector back. The sun's penumbra is tested on a sun ten times the real one's width.
+- A game that adds Bevy's `AutoExposurePlugin` after `AshlarPlugin` panics on Bevy's duplicate check; add it before or not at all. Leaving the plugin to the game, with a metering lens warning once and staying unmetered without it, would change the template and the guides.
+- `just lens-repeat` cannot pass. Stills under the resolve fall into two or three states between runs, 0 to 50,000 pixels apart on `stone-kitchen-night`, along edges all over the frame; with no lens they repeat to within 15 pixels. The trees and depth of field are not the cause, and the cause is not found:
+  the next step is to write each of the 64 settle frames of one shot on two runs and find the first that differs. The clouds drift by the frames the day ran, which no rewind holds, so an outdoor still may also differ.
+- `SUN_PCSS_CALL_PATCH` replaces Bevy's directional PCSS call in every app with `AtmospherePlugin`: a game that sets `DirectionalLight::soft_shadow_size` with `experimental_pbr_pcss` has it read as ashlar's penumbra per metre. Patching only while a light carries `AshlarSoftShadow` is the fix.
+- `lens-ghost` has not been shown to catch a trail: its one broken case raised aliasing, and the trees were most of `ghost-door`'s count before the clock was held. It was not run again after.
+- The cost of drawing both faces into shadow maps is unmeasured; the `--lens none` run has them too.
+- `rooms-together-night` shows one lit room and a black doorway, not three lit rooms, and its camera stands about 30 px to one side from run to run, probably a collider pushing the walker.
+- A candle by a partition lights a little of the room seen through the door beside it, since the lights of the camera's own room are never cut.
+- Two `Rgba16Float` histories cost 16 MiB at 1280 by 800 and 66 MiB at 2560 by 1600, by arithmetic. Depth of field records no GPU span, and nothing was timed in a browser or on a weaker GPU.
+- The installed `ashlar-runtime` and `ashlar-game-setup` plugin skills do not know `AshlarLens` or `AshlarSoftShadow` yet.
+
 Glazing and houses:
 
 - A pane is blended and sorted by its own origin, so two panes seen one through the other can come out in the wrong order.
@@ -1034,7 +1079,7 @@ Glazing and houses:
   `AshlarPlugin` always adds the plugin.
 - Nothing holds the pane's smudge from the albedo map on a GPU: the text test holds the shader line, and the difference a draw test would see, about 0.03, is inside that test's lighting spread.
 - Shadowless room lights still leak a little, after the look pass's rules ([ADR 0014](docs/adr/0014-a-look-you-can-step-through.md)).
-  Two rooms seen at once, both lit and neither shadowed, light each other: every seen room past the third shadow, in the browser as natively.
+  Every unshadowed light stops 0.05 m short of every room the camera sees but its own ([ADR 0018](docs/adr/0018-a-lens.md)), so two rooms seen at once do not light each other through a wall; a seen room's far corner can be darker than its lamp's pool would make it.
   An unshadowed pendant upstairs lights the walls of the room below through its ceiling, because a range short of the lower ceiling would leave the bulb's own floor out of range.
   Bevy 0.19 cannot limit a light to certain meshes; `RenderLayers` on a light only filters views.
 - The browser draws the desktop's 28 room lights with three shadow units, and what they cost there is unmeasured.
@@ -1491,6 +1536,34 @@ What a second pass would hold:
 - The cottage, the keep and the hab pod on the families, with their budgets moved on purpose; household chests that open; a sci-fi slice.
 - A per-key bake resolution in `Content`, things placed on floors by rule with the walk test extended to them, and a save over `Taken` and the rest.
 - The stone house under its 2.2 MB cap or the cap moved on purpose, a `--time` run of the same binary with and without the dressing, thing files loaded lazily for far roots, and the three fidelity fixes of the review (the earthenware's glaze, the furniture oak, the rounder shelf book) looked at in a render.
+
+**The lens pass, built 2026-11-21** and held by tests ([ADR 0018](docs/adr/0018-a-lens.md); "Built and tested" above has what each piece does).
+It had no stage of its own: the owner asked for depth of field, soft shadows and lens effects, had said of the slice's look "sterile ... I want it a bit... fuzzier",
+and had seen "flickering light particles ... in sunlight beams" in Chrome.
+
+What was built:
+
+- The seam found first: three blobs on the far wall of the sunlit room were 75 % of `beam`'s flicker and 55 % of `sun-patch`'s, a line of shadow-map texels along the top of the window wall. Cooked pieces cast with both faces, and the blobs went.
+- `AshlarLens`: Bevy's TAA with the temporal shadow filter, true motion vectors for cooked pieces, strands and the sky, particles drawn after the resolve, and the haze's dither moving with its steps halved. The prepass bug it found, a world position written under a shader def Bevy never sets, is fixed.
+- Soft shadows by four patches of Bevy's shadow shaders: a sun penumbra in metres that is the same across cascades, and Bevy's own spot PCSS working without its feature's two samplers.
+- Depth of field sized as a share of the frame and focused on the crosshair's ray, with the play layer's hold; the film after the tonemapper with a fringe; `AshlarMetering`; the lamp rule over every seen room.
+- The template's `LensLook` per look, `--lens`, the moving flicker check with shade boxes, `just slice-lens`, `lens-ghost`, `lens-repeat` and `lens-cost`, the capture's rewind, and the lens's GPU cases in `just draw`.
+
+What was cut, and why:
+
+- Metering from every look: no reference met the targets, and it corrected a window and a doorway the wrong way.
+- Bokeh, motion blur, lens dirt, star glints, halation, Bevy's effect stack and sharpening: not asked for, or each a pass or a texture that reads as a filter.
+- Bevy's `experimental_pbr_pcss`, PCSS on point lights, particles with motion vectors, a temporal filter on the handheld tier, anything for the web demo, and upscaling.
+- The retune of the grain and vignette after the move: measured, they draw as before.
+
+What a second pass would hold:
+
+- The owner's eye natively on `soft` and `heavy`, the refocus from a book to the street, and in Chrome on the motes in the beam, the frame rate and any flicker left.
+- Metering that reads the scripted exposure and not only the frame, or none.
+- A second focus distance for the thing in hand, a fringe someone can see or none, and `heavy` outdoors less grey.
+- A strafe past a window for pane trails, the sky's prepass held against water and SSAO, a GPU case for a soft spot and for a strand's motion, and the sun's penumbra at its real width.
+- Why stills do not repeat under the resolve, so `lens-repeat` can pass; the ghost check broken once for a trail and run again; the cost of the second shadow face measured; and the PCSS patch applied only for a light with `AshlarSoftShadow`.
+- A finer shadow anchor for the flicker that is left, and frame times in a browser and on a weaker GPU.
 
 ---
 

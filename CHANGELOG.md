@@ -12,6 +12,27 @@ been released yet, so this section is the whole story so far.
 
 ### Changed
 
+- **A lens: a temporal resolve, soft shadows, depth of field and a film after the tonemapper** (2026-11-21, ADR 0018). Breaking changes first, each with what replaces it.
+  - `AshlarFilm` draws after the tonemapper, FXAA, SMAA and sharpening, not before the tonemapper, so its grain and vignette act on display-referred colour; the grain fades in the highlights by `1 - smoothstep(0.55, 1.0, luma)`. The same numbers draw about as before.
+  - Every cooked surface draws both faces into shadow maps. A camera's own depth prepass still culls back faces.
+  - `AshlarFilmPlugin`, which `AshlarPlugin` adds, adds Bevy's `AutoExposurePlugin` when the app has an asset server and nobody added it. Bevy panics on a second one, so a game adds its own before `AshlarPlugin` or not at all.
+  - `haze::FOG_SHADER_PATCH` replaces Bevy's jitter line with one that also reads a jitter under −2 as a dither that moves with the frame.
+  - `ashlar-bevy` names Bevy's `bevy_anti_alias` feature.
+  - In the template: every look of the full tier carries an `AshlarLens` and FXAA is the look's, on only where the lens is not temporal; `spawn_view_in` no longer inserts it.
+    The flicker check counts consecutive frames with the day running, `FLICKER_WAIT` is gone, `FLICKER_CEILINGS` are 110 on `sun-patch` and 123 on `beam`, and `SHADE_BOXES` fail any change where no sun can land.
+    The scripted exposure eases by `lights::ADAPT_SECONDS`, 0.35 s out into the light and 0.9 s into a room, and every unshadowed light outside the camera's room stops short of every room the camera sees but its own, eased by `lights::CUT_SECONDS` and held for `lights::CUT_HOLD` after a room leaves the view.
+    The tour is 59 stills.
+  - Added:
+    - `ashlar-bevy`: `film::{AshlarLens, AshlarDepthOfField, AshlarLensSettle, AshlarFocus, AshlarMetering, FOCUS_SECONDS, HOLD_SECONDS, NEAREST_FOCUS, FARTHEST_FOCUS}`, `AshlarFilm::fringe` and `with_fringe`;
+      `environment::{AshlarSoftShadow, AshlarSoftShadowPlugin, SUN_PENUMBRA, SUN_SEARCH_METRES, SHADOW_BLOCKER_PATCH, SUN_PCSS_IMPORT_PATCH, SUN_PCSS_CALL_PATCH, SUN_PCSS_FUNCTION_PATCH}`, added by `AtmospherePlugin`;
+      `haze::TEMPORAL_DITHER` and `particles::render::RESOLVED_LABEL`. The lens types, `AshlarSoftShadow` and `SUN_PENUMBRA` are in the prelude.
+    - `ashlar-bevy`: cooked pieces, strands and the sky dome write true motion vectors; on a camera with `TemporalJitter` particles draw after the resolve and the haze halves its steps under a moving dither.
+    - The template: `look::LensLook` on every `Look`, `look::{storm_softness, lens_for, SOFT_METERING, HEAVY_METERING}`, `lights::SoftLamps`, `LensParts` and `--lens`, `view::{aim_focus, FOCUS_REACH}`, the play layer's focus hold and its `play-focus` still,
+      `--ghost` and `--compare` (any changed pixel, and a still only one run wrote), `capture::{changed, to_next_wrap}`, `capture::{lens_tour, ghost_tour, ghost, shade_count, RESOLVE_FRAMES, FLICKER_WARM, GHOST_THRESHOLD, GHOST_CEILINGS}`, and `just slice-lens`, `lens-ghost`, `lens-repeat` and `lens-cost`. `just draw` runs `tests/temporal.rs`.
+  - Fixed: the cooked prepass wrote its world position only under a shader def Bevy never sets, so a motion vector from a cooked piece was not a number.
+  - Known short: `just lens-repeat` exits 1, since stills under the resolve still differ between runs; `SUN_PCSS_CALL_PATCH` replaces Bevy's own directional PCSS in every app with `AtmospherePlugin`.
+  - Not built: metering in any look (built in the library, cut from the looks because it corrected the wrong way), Bokeh, motion blur, lens dirt and Bevy's effect stack. The handheld tier and the web demo are unchanged.
+
 - **Things: books, chests, beds and cups you can stand a metre from** (2026-11-20, ADR 0017). Breaking changes first, each with what replaces it.
   - `COOKED_VERSION` is 5. A version 4 `.ashlar` is refused with `BakedError::Version(4)`, in `ashlar` and as `AshlarFailed` in `ashlar-bevy`; cook it again. `ashlar-content`'s cache `FORMAT` is 13, so the step re-cooks rather than replay a version 4 file.
   - `BuildingRecipe` has a field `things: Vec<ThingRef>` and `Socket` a field `surface: Option<SocketSurface>`, both skipped when empty, so a recipe that sets neither writes as before; a struct literal must give them.
