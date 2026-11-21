@@ -179,16 +179,79 @@ pub fn at_view(name: &str, view: &str, hour: f32, base: &Shot) -> Shot {
 /// then the houses' (the street, inside each house looking out, outside each
 /// looking in by day and by night, a room of each kind, the village by night,
 /// the 60 m handover of a lit window by night and by day, and rooms by their
-/// own light, and three things up close), then the air's, then the lens's.
-/// 59 in all.
+/// own light, and three things up close), then the air's, then the lens's,
+/// then the populated settlement's. 69 in all.
 #[must_use]
 pub fn tour() -> Vec<Shot> {
     let mut shots = slice_tour();
     shots.extend(houses_tour());
     shots.extend(air_tour());
     shots.extend(lens_tour());
+    shots.extend(populate_tour());
     shots
 }
+
+/// The stills of what lives in the settlement: its yards, its common, its
+/// stores and its keep, by day.
+///
+/// The first five are the views the settlement was judged empty from, before
+/// it had yards: the keep's yard from over its wall, behind the baker's
+/// house, between the houses, the keep's guard room and the timber cottage's
+/// parlour. Then the stone house's yard from its back wall, the cottage's
+/// garden from its north-east corner, the common from the south-west, the stone
+/// house's store looking down at its floor, and the keep's armoury. The
+/// stone house's yard and the cottage's garden are seen from inside their
+/// fences, where a shrub stood in front of the views the design asked for,
+/// from outside them.
+#[must_use]
+pub fn populate_tour() -> Vec<Shot> {
+    let base = Shot::spawn();
+    let shot = |name: &str, at: [f32; 2], yaw: f32, pitch: f32, lift: f32, hour: f32| Shot {
+        name: name.into(),
+        at,
+        yaw: yaw.to_radians(),
+        pitch: pitch.to_radians(),
+        lift,
+        hour,
+        ..base.clone()
+    };
+    let towards = |name: &str, at: [f32; 2], to: [f32; 2], hour: f32| Shot {
+        name: name.into(),
+        at,
+        yaw: facing(to[0] - at[0], to[1] - at[1]),
+        pitch: -0.08,
+        hour,
+        ..base.clone()
+    };
+    vec![
+        shot("keep-yard-over", [236.0, 60.0], -135.0, -12.0, 5.0, 14.0),
+        shot("baker-back", [14.0, 90.0], 0.0, -4.0, 0.0, 14.0),
+        shot("between-houses", [35.0, 70.0], -90.0, -3.0, 0.0, 14.0),
+        shot("keep-inside", [243.5, 69.5], -60.0, -10.0, 0.0, 11.0),
+        shot("cottage-parlour", [85.0, 101.0], 90.0, -10.0, 0.0, 11.0),
+        towards("stone-yard", [60.5, 108.6], [53.0, 103.0], 14.0),
+        towards("cottage-garden", [62.8, 82.6], [54.0, 79.5], 14.0),
+        towards(
+            "green-common",
+            [GREEN[0] - 10.0, GREEN[1] - 6.0],
+            [GREEN[0], GREEN[1] + 4.0],
+            15.0,
+        ),
+        Shot {
+            pitch: -0.3,
+            ..at_view("stone-store-full", "stone-store", 10.0, &base)
+        },
+        Shot {
+            doors: Some(Doors::Open),
+            ..towards("keep-armoury", KEEP_ARMOURY.0, KEEP_ARMOURY.1, 11.0)
+        },
+    ]
+}
+
+/// The keep's armoury, world `[x, z]`: the feet in its back corner by the
+/// chain, and the point looked at between its weapon racks and the shields on
+/// its front wall.
+pub const KEEP_ARMOURY: ([f32; 2], [f32; 2]) = ([249.55, 63.06], [244.35, 64.96]);
 
 /// The lens's stills: the table's things up close with the room behind and
 /// the street through a window with the reveal in front, for depth of field;

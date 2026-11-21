@@ -7,9 +7,12 @@
 //! where each light goes and which way it points. A pendant is lit at its bulb,
 //! which is the part's origin. A hearth, a range and a candle are lit at their
 //! fire or flame, an offset in the part's frame. A showcase fireplace, a part
-//! whose name ends `-hearth`, is a hearth too, lit over its ember bed. A room with no pendant gets a
-//! lamp under the middle of its ceiling, and a window, a portal with a room on
-//! one side and the outside on the other, gets a cone of daylight into its room.
+//! whose name ends `-hearth`, is a hearth too, lit over its ember bed, and so
+//! is a brazier in a room; a torch in its sconce is a candle that reaches
+//! further. A room with no pendant gets a lamp under the middle of its
+//! ceiling, and a window, a portal with a room on one side and the outside on
+//! the other, gets a cone of daylight into its room. Outside every room,
+//! [`street_lights`] lights the lamp posts and the braziers by night.
 //!
 //! It is a pure function of its inputs, so a test can feed it a few made-up
 //! placements and rooms.
@@ -54,6 +57,20 @@ pub const RANGE_RANGE: f32 = 2.5;
 pub const FIREPLACE_FIRE: [f32; 3] = [0.0, 0.25, 0.20];
 /// A candle's flame in the candle part's frame.
 pub const CANDLE_FLAME: [f32; 3] = [0.0, 0.283, 0.06];
+/// A torch's flame in its sconce's frame, over its pitched head.
+pub const TORCH_FLAME: [f32; 3] = [0.0, 0.66, 0.26];
+/// How far a torch reaches, metres.
+pub const TORCH_RANGE: f32 = 4.0;
+/// A brazier's fire in its frame: over the bed of coals in its bowl.
+pub const BRAZIER_FIRE: [f32; 3] = [0.0, 0.98, 0.278];
+/// How far a brazier in the open reaches, metres.
+pub const BRAZIER_RANGE: f32 = 6.0;
+/// A lamp post's lantern in its frame: under the end of its arm.
+pub const LAMP_POST_LANTERN: [f32; 3] = [0.0, 2.45, 0.65];
+/// How far a lamp post reaches, metres.
+pub const LAMP_POST_RANGE: f32 = 9.0;
+/// The room a street light stands in: none.
+pub const NO_ROOM: usize = usize::MAX;
 /// How far a candle reaches, metres.
 pub const CANDLE_RANGE: f32 = 2.0;
 /// How far a window's light stands inside its room, metres.
@@ -98,6 +115,10 @@ pub fn fixtures(instances: &[CookedInstance], spaces: &AshlarSpaces) -> Vec<Fixt
             (FixtureKind::Range, RANGE_FIRE, Vec3::Z, 0.0)
         } else if id.contains("candle-on-") {
             (FixtureKind::Candle, CANDLE_FLAME, Vec3::Z, 0.0)
+        } else if id.contains("-torch-") {
+            (FixtureKind::Candle, TORCH_FLAME, Vec3::Z, 0.0)
+        } else if id.contains("-brazier") {
+            (FixtureKind::Hearth, BRAZIER_FIRE, Vec3::Z, 0.0)
         } else {
             continue;
         };
@@ -119,6 +140,7 @@ pub fn fixtures(instances: &[CookedInstance], spaces: &AshlarSpaces) -> Vec<Fixt
             FixtureKind::Pendant => pendant_range(rooms, room, at),
             FixtureKind::Hearth => HEARTH_RANGE,
             FixtureKind::Range => RANGE_RANGE,
+            _ if id.contains("-torch-") => TORCH_RANGE,
             _ => CANDLE_RANGE,
         };
         out.push(Fixture {
@@ -150,6 +172,39 @@ pub fn fixtures(instances: &[CookedInstance], spaces: &AshlarSpaces) -> Vec<Fixt
             .filter_map(|portal| window(rooms, portal)),
     );
     out
+}
+
+/// The lights of a structure in the open: a [`FixtureKind::Street`] point
+/// light at each lamp post's lantern (an instance whose id holds
+/// `-lamp-post-`) and over each brazier's coals (`-brazier`) that stands in
+/// no room. They belong to no room, so their [`Fixture::room`] is
+/// [`NO_ROOM`], and they are lit by night only.
+#[must_use]
+pub fn street_lights(instances: &[CookedInstance]) -> Vec<Fixture> {
+    instances
+        .iter()
+        .filter_map(|instance| {
+            let id = instance.id.as_str();
+            let (offset, range) = if id.contains("-lamp-post-") {
+                (LAMP_POST_LANTERN, LAMP_POST_RANGE)
+            } else if id.contains("-brazier") {
+                (BRAZIER_FIRE, BRAZIER_RANGE)
+            } else {
+                return None;
+            };
+            let at = instance
+                .pose
+                .transform_point(Vec3::from_array(offset).as_dvec3())
+                .as_vec3();
+            Some(Fixture {
+                kind: FixtureKind::Street,
+                room: NO_ROOM,
+                at,
+                aim: Vec3::NEG_Y,
+                range,
+            })
+        })
+        .collect()
 }
 
 /// `point`, building frame, in `room`'s own frame.
@@ -266,4 +321,74 @@ fn window(rooms: &[Room], portal: &ashlar_bevy::ashlar::Portal) -> Option<Fixtur
         aim: (inward * WINDOW_TIP.cos() - Vec3::Y * WINDOW_TIP.sin()).normalize(),
         range,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use ashlar_bevy::ashlar::Pose;
+
+    use super::*;
+
+    fn placed(id: &str, at: [f64; 3]) -> CookedInstance {
+        CookedInstance {
+            id: id.into(),
+            part: id.into(),
+            pose: Pose::at(at),
+            storey: None,
+            palette: 0,
+            replaces: Vec::new(),
+            shadow: false,
+        }
+    }
+
+    #[test]
+    fn lamp_posts_are_street_lights_with_no_room() {
+        let lights = street_lights(&[
+            placed("street-0-1-lamp-post-0", [10.0, 0.0, 2.0]),
+            placed("street-0-1-signpost-green", [12.0, 0.0, 2.0]),
+            placed("yard-brazier", [0.0, 0.0, 0.0]),
+        ]);
+        assert_eq!(lights.len(), 2, "{lights:?}");
+        assert!(lights.iter().all(|light| light.kind == FixtureKind::Street));
+        assert!(lights.iter().all(|light| light.room == NO_ROOM));
+        let lamp = lights[0];
+        assert!(
+            (lamp.at - Vec3::new(10.0, 2.45, 2.65)).length() < 1e-5,
+            "{lamp:?}"
+        );
+        // And no room's fixtures take them.
+        let spaces = AshlarSpaces::default();
+        let indoors = fixtures(
+            &[placed("street-0-1-lamp-post-0", [10.0, 0.0, 2.0])],
+            &spaces,
+        );
+        assert_eq!(indoors.len(), 0, "{indoors:?}");
+    }
+
+    #[test]
+    fn braziers_light_as_hearths_and_torches_as_candles() {
+        let room = Room::new("guardroom", [4.0, 3.0, 4.0]);
+        let spaces = AshlarSpaces {
+            rooms: vec![room],
+            ..AshlarSpaces::default()
+        };
+        let lights = fixtures(
+            &[
+                placed("guard-torch-0", [1.0, 1.6, 0.0]),
+                placed("guard-brazier-0", [2.0, 0.0, 2.0]),
+            ],
+            &spaces,
+        );
+        let torch = lights
+            .iter()
+            .find(|light| light.kind == FixtureKind::Candle)
+            .expect("the torch is a candle");
+        assert!((torch.range - TORCH_RANGE).abs() < 1e-6);
+        assert!((torch.at - Vec3::new(1.0, 2.26, 0.26)).length() < 1e-5);
+        let brazier = lights
+            .iter()
+            .find(|light| light.kind == FixtureKind::Hearth)
+            .expect("the brazier is a hearth");
+        assert!((brazier.at - Vec3::new(2.0, 0.98, 2.278)).length() < 1e-5);
+    }
 }

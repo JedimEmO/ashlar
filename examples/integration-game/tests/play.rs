@@ -1265,3 +1265,240 @@ fn the_play_layer_is_named_only_in_its_block() {
         );
     }
 }
+
+#[test]
+fn a_gate_opens_and_is_named_gate() {
+    let mut app = app();
+    ground(&mut app);
+    player(&mut app, [-0.3, 0.0], 0.0);
+    let yard = root(&mut app, "house-baker-yard", Vec::new());
+    let a = joint(
+        &mut app,
+        yard,
+        "house-baker-yard-fence/gate-baker-0-a",
+        [-1.75, 1.75],
+        0.0,
+        Vec::new(),
+        Vec3::new(-1.0, 0.0, -2.0),
+        1.0,
+    );
+    let b = joint(
+        &mut app,
+        yard,
+        "house-baker-yard-fence/gate-baker-0-b",
+        [-1.75, 1.75],
+        0.0,
+        Vec::new(),
+        Vec3::new(1.0, 0.0, -2.0),
+        -1.0,
+    );
+    run(&mut app, 3);
+    assert_eq!(
+        target(&app).map(|t| (t.0, t.1, t.2)),
+        Some((a, "Gate".to_owned(), Some(Act::Open)))
+    );
+    tap(&mut app, KeyCode::KeyE);
+    run(&mut app, 2);
+    assert!(joint_target(&app, a).abs() > 1.0, "the leaf used opened");
+    assert!(joint_target(&app, b).abs() > 1.0, "its pair opened with it");
+    tap(&mut app, KeyCode::KeyE);
+    run(&mut app, 2);
+    assert!(joint_target(&app, a).abs() < 1e-6 && joint_target(&app, b).abs() < 1e-6);
+}
+
+#[test]
+fn the_well_fills_a_held_bucket() {
+    let mut app = app();
+    ground(&mut app);
+    player(&mut app, [-0.3, 0.0], 0.0);
+    let common = root(&mut app, "common", Vec::new());
+    let crank = joint(
+        &mut app,
+        common,
+        "common/well/crank",
+        [0.0, std::f64::consts::TAU],
+        0.0,
+        Vec::new(),
+        Vec3::new(-1.0, 0.0, -2.0),
+        1.0,
+    );
+    app.world_mut()
+        .resource_mut::<Inventory>()
+        .0
+        .add("bucket", 1);
+    run(&mut app, 3);
+    assert_eq!(
+        target(&app).map(|t| (t.1, t.2)),
+        Some(("Well".to_owned(), Some(Act::Open)))
+    );
+    tap(&mut app, KeyCode::KeyE);
+    let tau = std::f32::consts::TAU;
+    assert!(
+        (joint_target(&app, crank) - tau).abs() < 1e-4,
+        "wound round"
+    );
+    // The driver turns it a whole turn; here the test does.
+    app.world_mut()
+        .get_mut::<AshlarJoint>(crank)
+        .expect("the crank")
+        .position = tau;
+    run(&mut app, 2);
+    assert!(joint_target(&app, crank).abs() < 1e-6, "it runs back");
+    let inventory = &app.world().resource::<Inventory>().0;
+    assert_eq!(inventory.count("bucket"), 0);
+    assert_eq!(inventory.count("water"), 1);
+    assert!(said(&app).contains(&"You draw a bucket of water.".to_owned()));
+}
+
+#[test]
+fn the_notice_board_reads_its_notices() {
+    let mut app = app();
+    ground(&mut app);
+    player(&mut app, [0.0, 0.0], 0.0);
+    root(
+        &mut app,
+        "common",
+        vec![proxy(
+            "common/notice-board",
+            "posts",
+            Vec3::new(-0.6, 0.0, -2.1),
+            Vec3::new(0.6, 2.0, -1.9),
+        )],
+    );
+    run(&mut app, 3);
+    assert_eq!(
+        target(&app).map(|t| (t.1, t.2)),
+        Some(("Notice board".to_owned(), Some(Act::Read("notices"))))
+    );
+    tap(&mut app, KeyCode::KeyE);
+    assert_eq!(
+        app.world().resource::<Panel>().0,
+        Some(PanelKind::Read("notices"))
+    );
+    assert!(integration_game::play::texts::text("notices").is_some());
+}
+
+#[test]
+fn the_new_kinds_are_taken_by_their_items() {
+    use integration_game::play::{item, taking::takes};
+    for (kind, name) in [
+        ("loaf", "a loaf"),
+        ("cheese", "a cheese"),
+        ("bottle", "a bottle"),
+        ("crock", "a stoneware crock"),
+        ("kettle", "a copper kettle"),
+        ("bucket", "a wooden bucket"),
+        ("candlestick", "a pewter candlestick"),
+    ] {
+        let id = takes(kind).unwrap_or_else(|| panic!("a {kind} is not taken"));
+        assert_eq!(item(id).map(|item| item.name), Some(name), "{kind}");
+    }
+    // A lantern is lit where it stands, not carried.
+    assert_eq!(takes("lantern"), None);
+    let mut app = app();
+    ground(&mut app);
+    player(&mut app, [0.0, 0.0], 0.0);
+    let house = root(&mut app, "house-baker", Vec::new());
+    let loaf = loose(
+        &mut app,
+        house,
+        "s0-kitchen-worktable-0/top/worktable-cheese#0",
+        "loaf",
+        &["food"],
+    );
+    run(&mut app, 3);
+    assert_eq!(
+        target(&app).map(|t| (t.0, t.1, t.2)),
+        Some((loaf, "Loaf".to_owned(), Some(Act::Take("loaf"))))
+    );
+    tap(&mut app, KeyCode::KeyE);
+    run(&mut app, 2);
+    assert_eq!(app.world().resource::<Inventory>().0.count("loaf"), 1);
+    assert!(said(&app).contains(&"Taken: a loaf.".to_owned()));
+}
+
+#[test]
+fn a_crate_lid_is_searched_as_a_chest() {
+    let mut app = app();
+    ground(&mut app);
+    player(&mut app, [0.0, 0.0], 0.0);
+    let instance = "s0-store/floor/store-crate#0";
+    let house = root(&mut app, "house-stone", Vec::new());
+    let on_lid = lid(&mut app, house, instance, Vec3::new(-0.4, 1.65, -2.0), 0.8);
+    run(&mut app, 3);
+    assert_eq!(
+        target(&app).map(|t| (t.0, t.1, t.2)),
+        Some((on_lid, "Crate".to_owned(), Some(Act::Search)))
+    );
+    tap(&mut app, KeyCode::KeyE);
+    assert!(
+        (joint_target(&app, on_lid) - 1.9).abs() < 1e-6,
+        "the lid opened with the search"
+    );
+    assert!(matches!(
+        app.world().resource::<Panel>().0,
+        Some(PanelKind::Container { ref name, .. }) if name == "Crate"
+    ));
+}
+
+#[test]
+fn a_lantern_lights_and_swaps_to_its_lit_file() {
+    use ashlar_bevy::prelude::{AshlarBuilding, BakedBuildingAsset, MaterialLibraryAsset};
+    use integration_game::play::devices::{LanternLight, Lit, twin_path};
+    assert_eq!(
+        twin_path("world/things/village-lantern/0a1b.ashlar", true),
+        "world/things/village-lantern/0a1b@lit.ashlar"
+    );
+    assert_eq!(
+        twin_path("world/things/village-lantern/0a1b@lit.ashlar", false),
+        "world/things/village-lantern/0a1b.ashlar"
+    );
+    let mut app = app();
+    app.add_plugins(bevy::asset::AssetPlugin::default())
+        .init_asset::<BakedBuildingAsset>()
+        .init_asset::<MaterialLibraryAsset>();
+    ground(&mut app);
+    player(&mut app, [0.0, 0.0], 0.0);
+    let yard = root(&mut app, "house-baker-yard", Vec::new());
+    let id = "house-baker-yard/yard/lantern#0";
+    let lantern = loose(&mut app, yard, id, "lantern", &["light"]);
+    let server = app.world().resource::<AssetServer>().clone();
+    app.world_mut().entity_mut(lantern).insert(AshlarBuilding {
+        building: server.load("world/things/village-lantern/0a1b.ashlar"),
+        materials: server.load("materials/library.materials.ron"),
+    });
+    run(&mut app, 3);
+    assert_eq!(
+        target(&app).map(|t| (t.1, t.2)),
+        Some(("Lantern".to_owned(), None))
+    );
+    tap(&mut app, KeyCode::KeyE);
+    run(&mut app, 2);
+    assert!(
+        app.world().get_entity(lantern).is_err(),
+        "the unlit root went"
+    );
+    let key = format!("house-baker-yard@0,0/{id}");
+    assert!(app.world().resource::<Lit>().0.contains(&key), "{key}");
+    let mut roots = app
+        .world_mut()
+        .query::<(Entity, &AshlarThing, &AshlarBuilding, &ChildOf)>();
+    let (lit, thing, building, parent) = roots
+        .iter(app.world())
+        .find(|(_, thing, ..)| thing.id == id)
+        .map(|(e, t, b, p)| (e, t.clone(), b.building.clone(), p.parent()))
+        .expect("the lit lantern");
+    assert_eq!(parent, yard);
+    assert_eq!(thing.kind, "lantern");
+    let path = server.get_path(building.id()).expect("a path");
+    assert_eq!(
+        path.path().to_string_lossy(),
+        "world/things/village-lantern/0a1b@lit.ashlar"
+    );
+    let mut lights = app.world_mut().query::<(&LanternLight, &ChildOf)>();
+    assert!(
+        lights.iter(app.world()).any(|(_, of)| of.parent() == lit),
+        "no light at its flame"
+    );
+    assert!(said(&app).contains(&"You light the lantern.".to_owned()));
+}

@@ -43,6 +43,8 @@ pub mod houses;
 pub mod kit;
 pub mod palette;
 pub mod settlement;
+pub mod streets;
+pub mod yards;
 
 /// The game's asset root: `integration-game/assets` beside this crate.
 pub const ASSETS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../integration-game/assets");
@@ -78,22 +80,54 @@ pub const IMPOSTOR: ImpostorSettings = ImpostorSettings {
 
 /// The structures the settlement places, by the key its spec names:
 /// `"green"` ([`kit::village`]), `"timber-cottage"`, `"keep-yard"`,
-/// `"stone-bridge"` and the four houses of [`houses::SITES`], each under its
-/// own id.
+/// `"stone-bridge"`, the four houses of [`houses::SITES`] each under its own
+/// id, their yards and the timber cottage's ([`yards::LOTS`]), the common
+/// and each chunk's street ([`streets`]).
 ///
 /// # Errors
 ///
 /// A building that does not validate, by name.
 pub fn structures() -> Result<BTreeMap<String, Building>> {
-    structures_of(&houses::houses()?)
+    let world = generate_world(&settlement::spec()).context("generating the settlement")?;
+    Ok(structures_of(&houses::houses()?, &world)?.buildings)
 }
 
-/// [`structures`], with the houses already generated.
+/// What the settlement builds over its world: every structure's building,
+/// and the yards, the common and the streets as they were dressed.
+#[derive(Clone, Debug)]
+pub struct Structures {
+    /// Every structure's building, by the key the spec names.
+    pub buildings: BTreeMap<String, Building>,
+    /// The yards, in the order of [`yards::LOTS`].
+    pub yards: Vec<yards::Yard>,
+    /// The common, then each street.
+    pub streets: Vec<streets::Built>,
+}
+
+impl Structures {
+    /// Every loose thing file the yards, the common and the streets name.
+    #[must_use]
+    pub fn thing_files(&self) -> Vec<ThingFile> {
+        self.yards
+            .iter()
+            .flat_map(|yard| yard.things.iter().cloned())
+            .chain(
+                self.streets
+                    .iter()
+                    .flat_map(|built| built.things.iter().cloned()),
+            )
+            .collect()
+    }
+}
+
+/// [`structures`], with the houses already generated, over `world`: the
+/// yards, the common and the streets are built after it, on its ground, at
+/// the places it gave their structures.
 ///
 /// # Errors
 ///
 /// A building that does not validate, by name.
-pub fn structures_of(houses: &[houses::House]) -> Result<BTreeMap<String, Building>> {
+pub fn structures_of(houses: &[houses::House], world: &GeneratedWorld) -> Result<Structures> {
     let mut map = BTreeMap::new();
     map.insert("green".to_owned(), kit::village().context("the green")?);
     map.insert(
@@ -111,7 +145,28 @@ pub fn structures_of(houses: &[houses::House]) -> Result<BTreeMap<String, Buildi
     for house in houses {
         map.insert(house.site.id.to_owned(), house.building.clone());
     }
-    Ok(map)
+    let yards = yards::yards(houses, world)?;
+    for yard in &yards {
+        map.insert(yard.plan.id.to_owned(), yard.building.clone());
+    }
+    let mut built =
+        vec![streets::common(world, yards::placed(world, streets::COMMON)?).context("the common")?];
+    for chunk in streets::STREET_CHUNKS {
+        let id = streets::street_id(chunk);
+        if let Some(street) = streets::street(chunk, world, &yards, yards::placed(world, &id)?)
+            .with_context(|| format!("the street of {id}"))?
+        {
+            built.push(street);
+        }
+    }
+    for each in &built {
+        map.insert(each.id.clone(), each.building.clone());
+    }
+    Ok(Structures {
+        buildings: map,
+        yards,
+        streets: built,
+    })
 }
 
 /// The props cooked into a structure's own file, by the structure's key: the
@@ -255,8 +310,8 @@ pub struct Cooked {
     /// The world: its manifest, rewritten to the cooked paths, and what it
     /// wrote.
     pub world: WorldWritten,
-    /// Every loose thing file the houses name, once each, in the order the
-    /// houses first name them.
+    /// Every loose thing file the houses, the yards, the common and the
+    /// streets name, once each, in the order they first name them.
     pub things: Vec<ThingWritten>,
     /// Root-relative path of each written `library.materials.ron`, one per
     /// output.
@@ -363,11 +418,13 @@ pub fn cook(content: &Content, options: &CookOptions<'_>) -> Result<Cooked> {
     }
 
     let houses = houses::houses()?;
+    let structures = structures_of(&houses, &world)?;
     let (keys, mut recipes): (Vec<String>, Vec<Building>) =
-        structures_of(&houses)?.into_iter().unzip();
+        structures.buildings.clone().into_iter().unzip();
     // The thing files bind the houses' palette, so they are flattened with
     // the houses and share their definitions.
-    let things = thing_files(&houses);
+    let mut things = thing_files(&houses);
+    things.extend(structures.thing_files());
     recipes.extend(things.iter().map(|file| file.building.clone()));
     let (mut flattened, grown) = flatten_overrides(&recipes, &definitions)?;
     let thing_buildings = flattened.split_off(keys.len());

@@ -471,7 +471,7 @@ pub fn village() -> Result<Building> {
         );
     // The household's bed and chest are the showcase's things now, and wear
     // their own slots: oak, iron, ticking, linen and wool.
-    for (slot, key) in ashlar_showcase::things::BINDINGS {
+    for (slot, key) in ashlar_showcase::things::bindings() {
         if !matches!(slot, "metal" | "ceramic" | "lamp") {
             builder = builder.material(slot, key);
         }

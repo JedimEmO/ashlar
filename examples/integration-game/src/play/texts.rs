@@ -1,8 +1,9 @@
 //! The books and notes on the slice's shelves.
 //!
-//! There are four, each a title and a short body. The warden's note is the
+//! There are five, each a title and a short body. The warden's note is the
 //! one that matters: it says where the keep's key is. The journal lies open on
-//! the brick house's study desk.
+//! the brick house's study desk, and the notices are pinned to the board on
+//! the common.
 use super::TextId;
 
 /// A readable text.
@@ -67,6 +68,19 @@ pub const TEXTS: &[Text] = &[
                bound in iron, as if anyone here had anything worth the iron.\n\n\
                Must write to my sister before the road closes. \
                Must find the good pen first.",
+    },
+    Text {
+        id: "notices",
+        title: "Notices on the board",
+        body: "WANTED: a boy to mind geese, the miller's lane. Fed, and a bit at \
+               the month's end if the geese are all there at it.\n\n\
+               The bridge is to be closed for its stones to be seen to after the \
+               fair. Carts by the ford, and mind the ford.\n\n\
+               Lost: a grey shawl, hand-woven, between the well and the stone house. \
+               The weaver will know it, having made it.\n\n\
+               Loaves on the stall every morning but the seventh. \
+               What is left by noon goes to the keep.\n\n\
+               Whoever took the well's bucket: bring it back.",
     },
 ];
 

@@ -64,8 +64,10 @@ fn every_loose_thing_stands_in_the_room_it_names_and_ids_are_unique() {
                 p.x,
                 p.z
             );
+            // A thing on the floor stands on it, so its origin may be at
+            // the floor's height.
             assert!(
-                p.y > room.floor && p.y < room.floor + room.height,
+                p.y > room.floor - 1e-6 && p.y < room.floor + room.height,
                 "{at} stands at {:.2} m, not between {room_id}'s floor and ceiling",
                 p.y
             );
@@ -79,8 +81,13 @@ fn every_loose_thing_stands_in_the_room_it_names_and_ids_are_unique() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one walk over every thing of the slice"
+)]
 fn the_slice_draws_each_thing_as_it_decided() {
     let mut journals = 0;
+    let mut kinds: BTreeMap<(&str, &str), usize> = BTreeMap::new();
     for house in built() {
         let loose: BTreeMap<&str, &ashlar::ThingRef> = house
             .building
@@ -98,13 +105,50 @@ fn the_slice_draws_each_thing_as_it_decided() {
                 .socket
                 .as_deref()
                 .is_some_and(|socket| socket.starts_with("shelf-"));
+            // A table, desk or worktable's top, by the host's catalogue item.
+            let on_table = placement.socket.as_deref() == Some("top")
+                && placement.host.as_deref().is_some_and(|host| {
+                    ["-table-", "-desk-", "-worktable-"]
+                        .iter()
+                        .any(|item| host.contains(item))
+                });
             let expected = match family {
                 "village:book" if open => Disposition::Unique,
                 "village:book" if shelf => Disposition::Merged,
-                "village:book" | "village:cup" | "village:bowl" | "village:plate"
-                | "village:jug" | "village:tankard" => Disposition::Instanced,
+                "village:book"
+                | "village:cup"
+                | "village:bowl"
+                | "village:plate"
+                | "village:jug"
+                | "village:tankard"
+                | "village:bucket"
+                | "village:lantern"
+                | "village:candlestick" => Disposition::Instanced,
+                "village:kettle"
+                    if !placement
+                        .host
+                        .as_deref()
+                        .is_some_and(|host| host.contains("-range-")) =>
+                {
+                    Disposition::Instanced
+                }
+                "village:loaf" | "village:cheese" | "village:bottle" | "village:crock"
+                    if on_table =>
+                {
+                    Disposition::Instanced
+                }
                 _ => Disposition::Merged,
             };
+            *kinds
+                .entry((
+                    family,
+                    if expected == Disposition::Merged {
+                        "merged"
+                    } else {
+                        "loose"
+                    },
+                ))
+                .or_default() += 1;
             if family == "village:book" && shelf {
                 assert_eq!(
                     placement.request.params.get("detail"),
@@ -130,6 +174,26 @@ fn the_slice_draws_each_thing_as_it_decided() {
         }
     }
     assert!(journals >= 1, "no open journal is unique and loose");
+    println!("{kinds:#?}");
+    // The new kinds the play layer takes are loose somewhere in the four
+    // houses, and the set dressing is merged.
+    for family in ["village:cheese", "village:bucket"] {
+        assert!(
+            kinds.contains_key(&(family, "loose")),
+            "no loose {family}: {kinds:?}"
+        );
+    }
+    for family in [
+        "village:sack",
+        "village:picture",
+        "village:crock",
+        "village:kettle",
+    ] {
+        assert!(
+            kinds.contains_key(&(family, "merged")),
+            "no merged {family}: {kinds:?}"
+        );
+    }
 }
 
 #[test]
@@ -271,10 +335,19 @@ fn every_chest_with_a_candle_is_fixed_and_the_foot_chest_opens() {
     }
 }
 
-/// The most level-0 triangles one room may draw, merged and loose: the design's
-/// 40,000. The brick house's living room, two full bookcases of row books, a
-/// hearth and a table laid for six, is the most, at 39,675.
-const ROOM_TRIANGLES: usize = 40_000;
+/// The most level-0 triangles one room may draw, merged and loose: 48,000,
+/// the populate design's, up from 40,000 for the set dressing on floors and
+/// walls. The brick house's living room, two full bookcases of row books, a
+/// hearth with its crane and pot, a table laid for six and a picture, is the
+/// most, at 44,223, with the catalogue's barrels, crates and candles asked
+/// at `detail = merged`.
+const ROOM_TRIANGLES: usize = 48_000;
+
+/// The most merged batches one room may draw: 18 before this pass, now 24.
+/// The set dressing wears materials the furniture did not (stoneware,
+/// sacking, wicker, rope, painted canvas, herbs), and each is a batch of
+/// its own in the room's group; a room measured 19 to 24.
+const ROOM_BATCHES: usize = 24;
 
 /// What one room of a cooked house costs at level 0.
 #[derive(Debug, Default)]
@@ -385,7 +458,7 @@ fn each_room_costs_what_the_design_allows_and_cooks_the_same_twice() {
             );
             if cost.loose > 40
                 || cost.pairs.len() > 16
-                || cost.batches > 18
+                || cost.batches > ROOM_BATCHES
                 || cost.triangles > ROOM_TRIANGLES
             {
                 over.push(format!("{}/{room}: {cost:?}", house.site.id));
@@ -400,4 +473,154 @@ fn each_room_costs_what_the_design_allows_and_cooks_the_same_twice() {
         "over the design's ceilings:\n{}",
         over.join("\n")
     );
+}
+
+/// The yards, the common and the streets, built once over the world.
+fn outdoors() -> &'static integration_content::Structures {
+    static BUILT: OnceLock<integration_content::Structures> = OnceLock::new();
+    BUILT.get_or_init(|| {
+        let world = ashlar_world::generate_world(&integration_content::settlement::spec()).unwrap();
+        integration_content::structures_of(built(), &world).unwrap()
+    })
+}
+
+/// Every loose thing outdoors, as `(structure, its building, its files)`.
+fn outdoor_sets() -> Vec<(
+    String,
+    &'static ashlar::Building,
+    &'static [ashlar::ThingFile],
+)> {
+    let built = outdoors();
+    built
+        .yards
+        .iter()
+        .map(|yard| {
+            (
+                yard.plan.id.to_owned(),
+                &yard.building,
+                yard.things.as_slice(),
+            )
+        })
+        .chain(
+            built
+                .streets
+                .iter()
+                .map(|each| (each.id.clone(), &each.building, each.things.as_slice())),
+        )
+        .collect()
+}
+
+#[test]
+fn an_outdoor_loose_thing_is_baked_under_the_open_sky() {
+    let mut outside = 0;
+    for (id, building, files) in outdoor_sets() {
+        let by_path: BTreeMap<&str, &ashlar::ThingFile> = files
+            .iter()
+            .map(|file| (file.path.as_str(), file))
+            .collect();
+        for thing in building.things() {
+            let at = format!("{id}/{}", thing.id);
+            assert!(thing.room.is_none(), "{at} is outdoors and names a room");
+            assert_eq!(thing.class, "outdoor", "{at}");
+            let file = by_path[thing.asset.as_str()];
+            // The open sky: no element baked as standing indoors.
+            for part in &file.building.recipe().parts {
+                for element in &part.elements {
+                    let sky = element.occlusion.map_or(1.0, |occlusion| occlusion.sky);
+                    assert!(
+                        sky > 10.0 * houses::INDOOR_SKY,
+                        "{at}'s {} is baked under {sky} of the sky",
+                        element.id
+                    );
+                }
+            }
+            // The outdoor class casts at its first level, where a room's
+            // small things cast nothing.
+            assert!(file.shadows[0], "{at}'s file casts nothing up close");
+            outside += 1;
+        }
+    }
+    assert!(outside >= 4, "only {outside} loose things outdoors");
+    // Indoors, the same kinds are baked as a room's furniture is.
+    for house in built() {
+        for file in &house.things {
+            let sky: Vec<f32> = file
+                .building
+                .recipe()
+                .parts
+                .iter()
+                .flat_map(|part| &part.elements)
+                .map(|element| element.occlusion.map_or(1.0, |occlusion| occlusion.sky))
+                .collect();
+            assert!(
+                sky.iter().all(|s| *s <= houses::INDOOR_SKY + 1e-6),
+                "{} is baked under the open sky indoors: {sky:?}",
+                file.path
+            );
+        }
+    }
+}
+
+#[test]
+fn every_lantern_has_a_lit_twin() {
+    let mut lanterns = 0;
+    let mut sets: Vec<(&ashlar::Building, &[ashlar::ThingFile])> = built()
+        .iter()
+        .map(|house| (&house.building, house.things.as_slice()))
+        .collect();
+    sets.extend(
+        outdoor_sets()
+            .into_iter()
+            .map(|(_, building, files)| (building, files)),
+    );
+    for (building, files) in sets {
+        let paths: BTreeSet<&str> = files.iter().map(|file| file.path.as_str()).collect();
+        for thing in building
+            .things()
+            .iter()
+            .filter(|thing| thing.kind == "lantern")
+        {
+            let twin = thing.asset.replace(".ashlar", "@lit.ashlar");
+            assert!(paths.contains(twin.as_str()), "{} has no {twin}", thing.id);
+            let file = files.iter().find(|file| file.path == twin).unwrap();
+            // Lit, its panes wear the lamp's glow.
+            let lamp = file
+                .building
+                .recipe()
+                .parts
+                .iter()
+                .flat_map(|part| &part.elements)
+                .any(|element| element.material_slot == "lamp");
+            assert!(lamp, "{twin}'s panes are not lit");
+            lanterns += 1;
+        }
+    }
+    assert!(lanterns >= 3, "only {lanterns} loose lanterns");
+}
+
+#[test]
+fn a_room_keeps_to_forty_loose_things_and_sixteen_files() {
+    for house in built() {
+        let mut rooms: BTreeMap<&str, (usize, BTreeSet<&str>)> = BTreeMap::new();
+        for thing in house.building.things() {
+            let room = rooms
+                .entry(thing.room.as_deref().unwrap_or("-"))
+                .or_default();
+            room.0 += 1;
+            room.1.insert(thing.asset.as_str());
+        }
+        for (room, (loose, files)) in &rooms {
+            println!(
+                "{}/{room}: {loose} loose over {} files",
+                house.site.id,
+                files.len()
+            );
+            assert!(
+                *loose <= 40 && files.len() <= 16,
+                "{}/{room}: {loose} loose things over {} files",
+                house.site.id,
+                files.len()
+            );
+        }
+    }
 }

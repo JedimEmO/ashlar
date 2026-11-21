@@ -5,8 +5,9 @@
 //! thing in it by `(instance, element)` for a collider or `(instance, joint)`
 //! for a door. The [`TABLE`] names the slice's own things. Rules name the
 //! rest, so a generated house's doors and chests work with no row: a hinge or
-//! a slider is a door, a hinge called [`LID`] is a chest's lid, a `chest_body`
-//! is a chest, and a breakable can be struck. A loose thing, a root carrying
+//! a slider is a door, a yard's `gate-*` a gate, a hinge called [`LID`] is a
+//! chest's lid or a crate's, a `chest_body` is a chest, a notice board is
+//! read, the well's [`CRANK`] draws water, and a breakable can be struck. A loose thing, a root carrying
 //! [`AshlarThing`], is named by its kind and taken by the rule in
 //! [`taking`](super::taking), or read when it is the open journal. A hit on
 //! terrain, a prop or anything else unnamed is no thing, but the ray still
@@ -218,6 +219,18 @@ pub const READABLE: &str = "readable";
 /// What the open journal on a study desk reads.
 pub const JOURNAL: TextId = "open-journal";
 
+/// The kind of a loose lantern, which is lit rather than taken.
+pub const LANTERN: &str = "lantern";
+
+/// The joint a well's windlass turns on.
+pub const CRANK: &str = "crank";
+
+/// What a notice board's placement id holds, and what it reads.
+pub const NOTICE_BOARD: &str = "notice-board";
+
+/// The notices on the common's board.
+pub const NOTICES: TextId = "notices";
+
 /// What a container the table does not list may hold: it takes up to three
 /// picks of these, seeded by its state key.
 pub const LOOT: &[(ItemId, u32)] = &[
@@ -370,6 +383,9 @@ impl Resolver<'_, '_> {
         let readable = thing.tags.iter().any(|tag| tag == READABLE);
         let (name, act) = if readable {
             ("Open journal".to_owned(), Some(Act::Read(JOURNAL)))
+        } else if thing.kind == LANTERN {
+            // Lit or put out where it stands, by `devices`, not carried.
+            ("Lantern".to_owned(), None)
         } else {
             (humanize(&thing.kind), takes(&thing.kind).map(Act::Take))
         };
@@ -412,7 +428,16 @@ impl Resolver<'_, '_> {
                 part: CHEST.to_owned(),
             };
             let state = placement.state(instance);
-            let name = row(&key).map_or_else(|| "Chest".to_owned(), |row| row.name.to_owned());
+            let name = row(&key).map_or_else(
+                || {
+                    if instance.contains("crate") {
+                        "Crate".to_owned()
+                    } else {
+                        "Chest".to_owned()
+                    }
+                },
+                |row| row.name.to_owned(),
+            );
             let empty = self.empty(&state, &key);
             return Some(Thing {
                 key,
@@ -429,7 +454,7 @@ impl Resolver<'_, '_> {
             part: part.to_owned(),
         };
         let state = placement.state(instance);
-        let name = row(&key).map_or_else(|| door_name(part), |row| row.name.to_owned());
+        let name = row(&key).map_or_else(|| door_name(instance, part), |row| row.name.to_owned());
         let unlocked = self
             .locks
             .as_ref()
@@ -476,6 +501,9 @@ impl Resolver<'_, '_> {
             Some((name, RowKind::Read(text))) => (name.to_owned(), Some(Act::Read(text))),
             Some((name, RowKind::Break(_))) => (name.to_owned(), None),
             None if element == CHEST => ("Chest".to_owned(), Some(Act::Search)),
+            None if instance.contains(NOTICE_BOARD) => {
+                ("Notice board".to_owned(), Some(Act::Read(NOTICES)))
+            }
             None if strike => (humanize(instance), None),
             None => {
                 debug!("nothing names {}/{instance}/{element}", placement.structure);
@@ -494,10 +522,18 @@ impl Resolver<'_, '_> {
     }
 }
 
-/// A door the table does not name: its joint's id when that says what it is,
-/// "Door" otherwise.
-fn door_name(part: &str) -> String {
-    if part.contains("door") || part.contains("gate") {
+/// A door the table does not name, by its joint and its placement: a yard's
+/// `gate-*` is a gate, a cupboard's `door-left` and `door-right` a cupboard,
+/// the well's crank the well, and any other its joint's id when that says
+/// what it is, "Door" otherwise.
+fn door_name(instance: &str, part: &str) -> String {
+    if part.starts_with("gate-") {
+        "Gate".to_owned()
+    } else if instance.contains("cupboard") && part.starts_with("door-") {
+        "Cupboard".to_owned()
+    } else if part == CRANK {
+        "Well".to_owned()
+    } else if part.contains("door") || part.contains("gate") {
         humanize(part)
     } else {
         "Door".to_owned()

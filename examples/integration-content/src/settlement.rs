@@ -186,6 +186,80 @@ pub fn green_door_facing() -> [f64; 2] {
     [-sin, -cos]
 }
 
+/// The road west of the river: from the world's west edge onto the
+/// bridge, which it runs onto along its axis and ends 0.4 m under its deck,
+/// as the river kingdom's lanes do.
+#[must_use]
+pub fn west_road() -> PathSpline {
+    let lead = BRIDGE_END;
+    PathSpline::new(
+        vec![
+            [-32.0, 66.0],
+            [0.0, 64.0],
+            [24.0, 62.0],
+            [56.0, 60.0],
+            [80.0, 62.0],
+            [107.0, 64.0],
+            bridge_along(-lead - 3.5),
+            bridge_along(-lead - 1.0),
+            bridge_along(-lead + 0.4),
+        ],
+        3.75,
+        2.5,
+        "library:soi-cobblestone",
+    )
+}
+
+/// The timber cottage's spur, from its doorstep to the road.
+#[must_use]
+pub fn cottage_spur() -> PathSpline {
+    PathSpline::new(
+        vec![
+            COTTAGE_DOOR,
+            COTTAGE_PLOT.plan_point(COTTAGE_DOORSTEP[0], COTTAGE_DOORSTEP[1] - 2.5),
+            [83.0, 76.0],
+            [82.0, 62.4],
+        ],
+        2.4,
+        1.8,
+        "library:soi-cobblestone",
+    )
+}
+
+/// The green's spur, from its cottage's door to the road.
+#[must_use]
+pub fn green_spur() -> PathSpline {
+    let facing = green_door_facing();
+    PathSpline::new(
+        vec![
+            GREEN_DOOR,
+            [
+                GREEN_DOOR[0] + 3.0 * facing[0],
+                GREEN_DOOR[1] + 3.0 * facing[1],
+            ],
+            [GREEN[0] + 9.0, GREEN[1] - 10.0],
+            [GREEN[0] + 9.5, 60.8],
+        ],
+        2.4,
+        1.8,
+        "library:soi-cobblestone",
+    )
+}
+
+/// Every spur off the road: each house's, the timber cottage's and the
+/// green's.
+#[must_use]
+pub fn spurs() -> Vec<PathSpline> {
+    let mut out: Vec<PathSpline> = houses::SITES
+        .iter()
+        .zip(HOUSE_DOORS)
+        .map(|(site, door)| houses::spur(site, door))
+        .collect();
+    out.push(cottage_spur());
+    out.push(green_spur());
+    out
+}
+
 /// The settlement as a world spec: its ground, river, road, buildings and
 /// what grows on it.
 #[must_use]
@@ -211,25 +285,8 @@ pub fn spec() -> WorldSpec {
         "showcase:river-water",
     );
 
-    // The road. Each half runs onto the bridge along its axis and ends 0.4 m
-    // under its deck, as the river kingdom's lanes do.
+    let west_road = west_road();
     let lead = BRIDGE_END;
-    let west_road = PathSpline::new(
-        vec![
-            [-32.0, 66.0],
-            [0.0, 64.0],
-            [24.0, 62.0],
-            [56.0, 60.0],
-            [80.0, 62.0],
-            [107.0, 64.0],
-            bridge_along(-lead - 3.5),
-            bridge_along(-lead - 1.0),
-            bridge_along(-lead + 0.4),
-        ],
-        3.75,
-        2.5,
-        "library:soi-cobblestone",
-    );
     // East of the river the road climbs to the keep's gate, square to it for
     // its last six metres.
     let east_road = PathSpline::new(
@@ -249,32 +306,8 @@ pub fn spec() -> WorldSpec {
         "library:soi-cobblestone",
     );
     // A spur from the road to each door the player can reach.
-    let cottage_spur = PathSpline::new(
-        vec![
-            COTTAGE_DOOR,
-            COTTAGE_PLOT.plan_point(COTTAGE_DOORSTEP[0], COTTAGE_DOORSTEP[1] - 2.5),
-            [83.0, 76.0],
-            [82.0, 62.4],
-        ],
-        2.4,
-        1.8,
-        "library:soi-cobblestone",
-    );
-    let facing = green_door_facing();
-    let green_spur = PathSpline::new(
-        vec![
-            GREEN_DOOR,
-            [
-                GREEN_DOOR[0] + 3.0 * facing[0],
-                GREEN_DOOR[1] + 3.0 * facing[1],
-            ],
-            [GREEN[0] + 9.0, GREEN[1] - 10.0],
-            [GREEN[0] + 9.5, 60.8],
-        ],
-        2.4,
-        1.8,
-        "library:soi-cobblestone",
-    );
+    let cottage_spur = cottage_spur();
+    let green_spur = green_spur();
 
     // The bridge, with an embankment pad at each end that holds the road at
     // deck height for 2.6 m and grades down over 8 m. The banks here are
@@ -333,6 +366,15 @@ pub fn spec() -> WorldSpec {
         .with_structure(keep);
     for site in &houses::SITES {
         spec = spec.with_structure(houses::structure(site).expect("every site is a village house"));
+    }
+    // The yards, the common and the streets have no pad, so they change no
+    // ground and no scatter; they are built after the world, over it.
+    for lot in &crate::yards::LOTS {
+        spec = spec.with_structure(crate::yards::structure(lot).expect("every lot is a house's"));
+    }
+    spec = spec.with_structure(crate::streets::common_structure());
+    for chunk in crate::streets::STREET_CHUNKS {
+        spec = spec.with_structure(crate::streets::street_structure(chunk));
     }
     spec.with_archetype(WorldPropArchetype::tree(
         "oak",

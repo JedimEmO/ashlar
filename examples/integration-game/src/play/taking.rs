@@ -24,7 +24,8 @@ use bevy::prelude::*;
 use super::{Inventory, ItemId, Panel, PanelKind, PlaySet, Say, named, things::Placements};
 
 /// What each kind of loose thing is as an item, by its [`AshlarThing::kind`].
-/// A kind not here cannot be taken.
+/// A kind not here cannot be taken. A lantern is lit where it stands rather
+/// than carried ([`devices`](super::devices)).
 pub const TAKE: &[(&str, ItemId)] = &[
     ("book", "book"),
     ("cup", "cup"),
@@ -32,6 +33,13 @@ pub const TAKE: &[(&str, ItemId)] = &[
     ("plate", "plate"),
     ("jug", "jug"),
     ("tankard", "tankard"),
+    ("loaf", "loaf"),
+    ("cheese", "cheese"),
+    ("bottle", "bottle"),
+    ("crock", "crock"),
+    ("kettle", "kettle"),
+    ("bucket", "bucket"),
+    ("candlestick", "candlestick"),
 ];
 
 /// The item a loose thing of `kind` is, if it can be taken.

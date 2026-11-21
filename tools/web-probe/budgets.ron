@@ -7,10 +7,10 @@
 (
     content_seconds: 551.0,
     wasm: (raw: 38714635, gzip: 12622663),
-    assets_bytes: 231362284,
-    gallery_raw: (disk: 51678910, gpu: 177244034),
-    gallery_bc: (disk: 29793267, gpu: 42970418),
-    gallery_astc: (disk: 30451522, gpu: 52389868),
+    assets_bytes: 295330204,
+    gallery_raw: (disk: 59560767, gpu: 213769332),
+    gallery_bc: (disk: 34718632, gpu: 51815316),
+    gallery_astc: (disk: 35714563, gpu: 63253177),
     scenes: {
         "city-alley": (
             cooked: (raw: 1406111, gzip: 746826),
@@ -79,12 +79,12 @@
             ],
         ),
         "keep-yard": (
-            cooked: (raw: 1358762, gzip: 831397),
-            maps_raw: (disk: 9951922, gpu: 44214896),
-            maps_bc: (disk: 6948955, gpu: 11054912),
-            maps_astc: (disk: 7001913, gpu: 11054912),
+            cooked: (raw: 3144464, gzip: 2227654),
+            maps_raw: (disk: 16393953, gpu: 71897228),
+            maps_bc: (disk: 11222045, gpu: 17977010),
+            maps_astc: (disk: 11588026, gpu: 17977010),
             levels: [
-                (pieces: 184, batches: 159, materials: 19, meshes: 159, triangles: 44600),
+                (pieces: 244, batches: 219, materials: 43, meshes: 219, triangles: 121456),
                 (pieces: 77, batches: 61, materials: 11, meshes: 61, triangles: 15088),
                 (pieces: 40, batches: 27, materials: 9, meshes: 27, triangles: 3380),
             ],
@@ -101,23 +101,23 @@
             ],
         ),
         "scifi-colony": (
-            cooked: (raw: 2887278, gzip: 1861048),
-            maps_raw: (disk: 9913323, gpu: 49982047),
-            maps_bc: (disk: 6999394, gpu: 12208610),
-            maps_astc: (disk: 7086233, gpu: 14227022),
+            cooked: (raw: 3214813, gzip: 2078606),
+            maps_raw: (disk: 11441207, gpu: 66514545),
+            maps_bc: (disk: 8379129, gpu: 15958149),
+            maps_astc: (disk: 8445747, gpu: 20667777),
             levels: [
-                (pieces: 609, batches: 247, materials: 24, meshes: 240, triangles: 160009),
+                (pieces: 887, batches: 310, materials: 37, meshes: 303, triangles: 240493),
                 (pieces: 228, batches: 134, materials: 21, meshes: 127, triangles: 57541),
                 (pieces: 130, batches: 92, materials: 20, meshes: 85, triangles: 21666),
             ],
         ),
         "scifi-outpost": (
             cooked: (raw: 3364326, gzip: 2307378),
-            maps_raw: (disk: 8833400, gpu: 46521755),
-            maps_bc: (disk: 6317274, gpu: 11439508),
-            maps_astc: (disk: 6430969, gpu: 12785116),
+            maps_raw: (disk: 10351787, gpu: 60747395),
+            maps_bc: (disk: 7690748, gpu: 14804452),
+            maps_astc: (disk: 7782370, gpu: 17495668),
             levels: [
-                (pieces: 472, batches: 206, materials: 24, meshes: 202, triangles: 159784),
+                (pieces: 538, batches: 206, materials: 35, meshes: 202, triangles: 206928),
                 (pieces: 234, batches: 113, materials: 21, meshes: 108, triangles: 61754),
                 (pieces: 115, batches: 62, materials: 18, meshes: 58, triangles: 21679),
             ],
@@ -134,12 +134,12 @@
             ],
         ),
         "timber-cottage": (
-            cooked: (raw: 847943, gzip: 423863),
-            maps_raw: (disk: 10008026, gpu: 40370128),
-            maps_bc: (disk: 6409214, gpu: 10093512),
-            maps_astc: (disk: 6584756, gpu: 10093512),
+            cooked: (raw: 2620260, gzip: 1851170),
+            maps_raw: (disk: 18750173, gpu: 75741996),
+            maps_bc: (disk: 11791302, gpu: 18938410),
+            maps_astc: (disk: 12371231, gpu: 18938410),
             levels: [
-                (pieces: 205, batches: 200, materials: 17, meshes: 200, triangles: 34943),
+                (pieces: 263, batches: 258, materials: 46, meshes: 258, triangles: 115623),
                 (pieces: 63, batches: 60, materials: 11, meshes: 60, triangles: 8390),
                 (pieces: 37, batches: 33, materials: 9, meshes: 33, triangles: 4318),
             ],
@@ -167,21 +167,21 @@
             ],
         ),
         "river-hamlet": (
-            cooked: (raw: 9608497, gzip: 5910515),
+            cooked: (raw: 12375513, gzip: 7986351),
             levels: [
-                (pieces: 963, batches: 909, materials: 38, meshes: 909, triangles: 296224),
+                (pieces: 1352, batches: 1225, materials: 69, meshes: 1225, triangles: 433559),
             ],
         ),
         "river-kingdom": (
-            cooked: (raw: 19781377, gzip: 12382990),
+            cooked: (raw: 22548110, gzip: 14454577),
             levels: [
-                (pieces: 1634, batches: 1434, materials: 47, meshes: 1433, triangles: 540188),
+                (pieces: 2021, batches: 1748, materials: 80, meshes: 1747, triangles: 677506),
             ],
         ),
         "things-scifi": (
-            cooked: (raw: 464561, gzip: 316369),
+            cooked: (raw: 550758, gzip: 316369),
             levels: [
-                (pieces: 315, batches: 91, materials: 19, meshes: 91, triangles: 54822),
+                (pieces: 315, batches: 106, materials: 19, meshes: 106, triangles: 61119),
                 (pieces: 11, batches: 11, materials: 4, meshes: 11, triangles: 229),
                 (pieces: 4, batches: 4, materials: 3, meshes: 4, triangles: 40),
             ],
@@ -207,8 +207,8 @@
     // `slice-stats`: counts and bytes, as tight as the cooked figures.
     chunk_spawns: {
         "integration-settlement": (
-            near: (roots: 43, pieces: 884, joints: 10, materials: 63, terrain_bytes: 300722, file_bytes: 5829877, things: 44, thing_bytes: 466903),
-            far: (roots: 43, pieces: 224, joints: 10, materials: 63, terrain_bytes: 300722, file_bytes: 5829877, things: 0, thing_bytes: 466903),
+            near: (roots: 43, pieces: 1091, joints: 24, materials: 85, terrain_bytes: 300722, file_bytes: 9818223, things: 57, thing_bytes: 669196),
+            far: (roots: 43, pieces: 248, joints: 24, materials: 85, terrain_bytes: 300722, file_bytes: 9818223, things: 0, thing_bytes: 669196),
         ),
     },
     // Native walk spikes on one workstation, from `just spikes`: plus

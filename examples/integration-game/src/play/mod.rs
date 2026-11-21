@@ -2,10 +2,11 @@
 //!
 //! Look at a thing and a small label names it; press `E` to use it. Doors open
 //! and shut, chests open their lids and are searched into what you carry,
-//! books are read off the shelves, loose books and tableware are taken off
-//! tables, desks and chests, one lock wants its key, crates and a loose wall
-//! break when struck, jumps spend fatigue and rest restores it while the sky
-//! turns over.
+//! books are read off the shelves, loose books, tableware and food are taken
+//! off tables, desks and chests, a yard's gate opens, the well draws water, a
+//! lantern is lit, the common's notices are read, one lock wants its key,
+//! crates and a loose wall break when struck, jumps spend fatigue and rest
+//! restores it while the sky turns over.
 //!
 //! Everything here is named from ids the cooked files already carry: a
 //! structure by its asset's file stem, a thing by `(instance, element)` or
@@ -23,9 +24,10 @@
 //! `tests/play.rs` and `tests/hud.rs`, which drive it. The slice still builds
 //! and walks, with `E` on the nearest door.
 //!
-//! The state a save would keep is seven resources: [`Inventory`],
+//! The state a save would keep is eight resources: [`Inventory`],
 //! [`Containers`], [`Locks`], [`Broken`], [`Fatigue`], the
-//! [`DayCycle`](crate::sky::DayCycle) and [`Taken`](taking::Taken).
+//! [`DayCycle`](crate::sky::DayCycle), [`Taken`](taking::Taken) and
+//! [`Lit`](devices::Lit).
 //!
 //! There is no sound. [`Say`] is written on every use, for an audio module to
 //! hang a sound on later.
@@ -36,6 +38,7 @@ use bevy::prelude::*;
 use crate::{colliders::WalkerGate, doors::UseKeyTaken};
 
 pub mod breaking;
+pub mod devices;
 pub mod fatigue;
 pub mod items;
 pub mod rest;
@@ -81,6 +84,7 @@ impl Plugin for PlayPlugin {
                 rest::plugin,
                 breaking::plugin,
                 taking::plugin,
+                devices::plugin,
             ));
         if self.hud {
             app.add_plugins(ui::plugin);
@@ -258,6 +262,54 @@ pub const ITEMS: &[Item] = &[
         id: "tankard",
         name: "a pewter tankard",
         plural: "pewter tankards",
+        eat: 0.0,
+    },
+    Item {
+        id: "loaf",
+        name: "a loaf",
+        plural: "loaves",
+        eat: 30.0,
+    },
+    Item {
+        id: "cheese",
+        name: "a cheese",
+        plural: "cheeses",
+        eat: 20.0,
+    },
+    Item {
+        id: "bottle",
+        name: "a bottle",
+        plural: "bottles",
+        eat: 0.0,
+    },
+    Item {
+        id: "crock",
+        name: "a stoneware crock",
+        plural: "stoneware crocks",
+        eat: 0.0,
+    },
+    Item {
+        id: "kettle",
+        name: "a copper kettle",
+        plural: "copper kettles",
+        eat: 0.0,
+    },
+    Item {
+        id: "bucket",
+        name: "a wooden bucket",
+        plural: "wooden buckets",
+        eat: 0.0,
+    },
+    Item {
+        id: "water",
+        name: "a bucket of water",
+        plural: "buckets of water",
+        eat: 0.0,
+    },
+    Item {
+        id: "candlestick",
+        name: "a pewter candlestick",
+        plural: "pewter candlesticks",
         eat: 0.0,
     },
     Item {

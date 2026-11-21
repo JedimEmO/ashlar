@@ -4,9 +4,9 @@
 //! The library draws the haze and simulates the particles; this module says
 //! where they are and what they look like. [`effects`] reads a building's
 //! cooked placements and rooms, as [`fixtures`](crate::fixtures) does, and
-//! answers every effect it has: a flame and embers at each hearth, a flame at
-//! each range and candle, smoke at each chimney, and motes filling each room
-//! with a window. [`emitter`] turns one into an `AshlarEmitter` from the
+//! answers every effect it has: a flame and embers at each hearth and each
+//! brazier, a flame at each range, candle and torch, smoke at each chimney,
+//! and motes filling each room with a window. [`emitter`] turns one into an `AshlarEmitter` from the
 //! slice's own presets, in a look, by night and in a storm.
 //!
 //! Fires and candles hang under near roots only, as the room lights do; smoke
@@ -42,7 +42,7 @@ use bevy::prelude::*;
 
 use crate::{
     SliceCamera,
-    fixtures::{fixtures, room_of},
+    fixtures::{BRAZIER_FIRE, TORCH_FLAME, fixtures, room_of},
     landmarks::KEEP_CHIMNEY,
     lights::{FixtureKind, RoomFurniture, RoomSight, adapt_exposure, night, rank_lights},
     look::{K4000, Looks},
@@ -270,7 +270,8 @@ fn level(rotation: Quat, ahead: Vec3) -> Vec3 {
 /// flame at each range and candle, smoke from each `:chimney-` placement and
 /// each `chimney_pot` placement (its pose plus [`POT_HEIGHT`]), and motes
 /// filling each room that has a window, shrunk [`MOTE_MARGIN`] from its
-/// walls. A placement in no room makes no fire. A pure function, as
+/// walls. A placement in no room makes no fire but a brazier, which burns in
+/// the open. A pure function, as
 /// `fixtures` is.
 #[must_use]
 #[allow(
@@ -331,20 +332,32 @@ pub fn effects(instances: &[CookedInstance], spaces: &AshlarSpaces) -> Vec<Effec
                 )
             } else if id.contains("candle-on-") {
                 (&[EffectKind::CandleFlame], CANDLE_WICK, Vec3::ZERO, Vec3::Z)
+            } else if id.contains("-torch-") {
+                // A torch's pitched head burns as a candle's wick does, larger.
+                (&[EffectKind::CandleFlame], TORCH_FLAME, Vec3::ZERO, Vec3::Z)
+            } else if id.contains("-brazier") {
+                (
+                    &[EffectKind::HearthFlame, EffectKind::HearthEmbers],
+                    BRAZIER_FIRE,
+                    Vec3::new(0.3, 0.0, 0.3),
+                    Vec3::Z,
+                )
             } else {
                 continue;
             };
         let at = place(foot);
-        let Some(room) = room_of(rooms, at) else {
+        // A brazier in the open burns in no room, as a chimney smokes.
+        let room = room_of(rooms, at);
+        if room.is_none() && !id.contains("-brazier") {
             continue;
-        };
+        }
         // The bed's own axes: its width along the part's `X`.
         let aim = level(rotation, Vec3::Z);
         let front = level(rotation, ahead);
         for (index, kind) in kinds.iter().enumerate() {
             out.push(Effect {
                 kind: *kind,
-                room: Some(room),
+                room,
                 at,
                 aim: if *kind == EffectKind::HearthEmbers {
                     front

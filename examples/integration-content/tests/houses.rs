@@ -151,9 +151,10 @@ fn level_zero_bindings<'a>(
 #[test]
 fn no_near_pane_is_interior_mapped() {
     let (_, library) = materials();
-    let structures = structures_of(built()).unwrap();
+    let world = ashlar_world::generate_world(&integration_content::settlement::spec()).unwrap();
+    let structures = structures_of(built(), &world).unwrap();
     let mut panes = 0;
-    for (key, building) in &structures {
+    for (key, building) in &structures.buildings {
         if building.rooms().is_empty() {
             continue;
         }
@@ -659,11 +660,21 @@ fn each_house_costs_what_the_design_allows() {
         // then two pieces a level for each chimney stack. The things design
         // asked for 2.2 MB a house beside 160,000 triangles, which a house at
         // 20 bytes a triangle cannot meet; the bytes follow the triangles.
-        if cost.near > 376 + 2 * stacks * levels.len()
+        // Populated, each house carries its floors', walls' and contents'
+        // set dressing merged into its rooms (sacks, shelves of crocks,
+        // pictures, tools on a rack) and a cupboard's doors on hinges, so the
+        // populate design raised the ceilings on purpose: 460 near, 14
+        // joints, 175,000 level-0 triangles and 3.3 MB. The far ceiling
+        // stays, since set dressing goes with the house's level 1. The
+        // catalogue's barrels, crates and candles are the families' at
+        // `detail = merged`, since they union into the storey: the stone
+        // house measured 391 near, 96 far, 7 joints, 154,623 triangles and
+        // 3,258,286 bytes.
+        if cost.near > 460 + 2 * stacks * levels.len()
             || cost.far > 113 + 2 * stacks * levels.len()
-            || cost.joints > 8
-            || cost.triangles > 144_500
-            || cost.bytes > 2_850_000
+            || cost.joints > 14
+            || cost.triangles > 175_000
+            || cost.bytes > 3_300_000
         {
             over.push((house.site.id, cost));
         }
@@ -852,4 +863,103 @@ fn the_stair_core_has_a_floor_on_the_ground_storey() {
         assert!(probes > 40, "{}: {probes} probes", house.site.id);
     }
     assert!(missed.is_empty(), "no floor under\n{}", missed.join("\n"));
+}
+
+/// The ids of the rules that placed something in `house`: the part of a
+/// placement's id between its last `/` before the `#` and the `#`.
+fn rules_placed(house: &House) -> BTreeSet<String> {
+    house
+        .placements
+        .iter()
+        .filter_map(|placement| {
+            let (path, _) = placement.id.as_str().rsplit_once('#')?;
+            Some(path.rsplit('/').next()?.to_owned())
+        })
+        .collect()
+}
+
+#[test]
+fn each_site_dresses_as_its_household() {
+    let wooden = |house: &House| {
+        house.placements.iter().any(|placement| {
+            placement.family == "village:cup"
+                && placement.request.params.get("ware")
+                    == Some(&ashlar_things::Value::Choice("wood".into()))
+        })
+    };
+    for house in built() {
+        let (occupation, wealth, tidiness) = house.site.household;
+        assert_eq!(house.household.occupation, occupation, "{}", house.site.id);
+        assert!((house.household.wealth - wealth).abs() < 1e-12);
+        assert!((house.household.tidiness - tidiness).abs() < 1e-12);
+        let placed = rules_placed(house);
+        let at = format!("{} ({occupation}) placed by {placed:?}", house.site.id);
+        match occupation {
+            "weaver" => assert!(placed.contains("weaver-wheel"), "{at}"),
+            "smallholder" => {
+                assert!(wooden(house), "{at}: no wooden cup in a poor house");
+            }
+            "clerk" => {
+                assert!(placed.contains("wall-picture"), "{at}: no picture");
+                assert!(!wooden(house), "{at}: a wooden cup in a rich house");
+            }
+            "baker" => assert!(!wooden(house), "{at}"),
+            other => panic!("{} has no household rule for {other}", house.site.id),
+        }
+        // Every house is dressed past its furniture: on its floors or walls.
+        assert!(
+            house.placements.iter().any(|placement| {
+                let id = placement.id.as_str();
+                id.contains("/floor/") || id.contains("/wall/")
+            }),
+            "{at}: nothing on a floor or a wall"
+        );
+    }
+}
+
+#[test]
+fn every_room_is_walkable_with_its_things() {
+    // `House::new` refuses a house a room of which is cut in two; this holds
+    // it again from what the house kept, foot chests and all.
+    for house in built() {
+        let kit = ashlar_showcase::things::rules::household_kit(
+            ashlar_showcase::things::Style::Village,
+            &house.household,
+        );
+        let rooms = houses::rooms(house);
+        let mut walked = 0;
+        for room in &rooms {
+            let Some(furnished) = house.furnished.rooms.iter().find(|each| each.id == room.id)
+            else {
+                continue;
+            };
+            ashlar_things::walkable(
+                room,
+                furnished,
+                &house.furnished.parts,
+                &house.placements,
+                &kit,
+                houses::WALKER[0],
+                houses::WALKER[1],
+            )
+            .unwrap_or_else(|error| panic!("{}: {error}", house.site.id));
+            walked += 1;
+        }
+        assert!(walked >= 4, "{} walked {walked} rooms", house.site.id);
+    }
+}
+
+#[test]
+fn no_thing_passes_into_a_wall_or_another_thing() {
+    for house in built() {
+        let kit = ashlar_showcase::things::rules::household_kit(
+            ashlar_showcase::things::Style::Village,
+            &house.household,
+        );
+        let pairs = ashlar_things::overlaps(&house.placements, &kit, 0.002);
+        assert!(pairs.is_empty(), "{}: {pairs:?}", house.site.id);
+        let walled =
+            ashlar_things::outside_rooms(&house.placements, &houses::rooms(house), &kit, 0.005);
+        assert!(walled.is_empty(), "{}: {walled:?}", house.site.id);
+    }
 }

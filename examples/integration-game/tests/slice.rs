@@ -611,7 +611,7 @@ fn the_tour_names_every_shot_once_and_the_new_ones() {
         .into_iter()
         .map(|shot| shot.name)
         .collect();
-    assert_eq!(names.len(), 59);
+    assert_eq!(names.len(), 69);
     let mut unique = names.clone();
     unique.sort();
     unique.dedup();

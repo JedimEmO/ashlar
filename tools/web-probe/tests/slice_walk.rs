@@ -3,8 +3,9 @@
 //! cottage's door and stair, the keep's gate, and the houses.
 //!
 //! The collision world is built from the cooked files as `colliders.rs` builds
-//! it in the game: every chunk's terrain and props, and every structure at its
-//! placement, through `CollisionWorld::add_cooked`. Joints stand still at
+//! it in the game: every chunk's terrain and props, every structure at its
+//! placement and every loose thing at its own, through
+//! `CollisionWorld::add_cooked`. Joints stand still at
 //! their `initial` position unless a test says otherwise. A walker steps at a
 //! sixtieth of a second, steered at the point of its route 2 m ahead.
 //!
@@ -70,9 +71,9 @@ fn settlement() -> &'static Settlement {
         let shared = target().join("budgets/slice/assets");
         let manifest = Path::new(integration_content::WORLD_DIR).join("manifest.world.ron");
         // The shared cook is used only when it is the settlement as it is
-        // now, with its houses; an older one is cooked over.
+        // now, with its houses and their yards; an older one is cooked over.
         let current = std::fs::read_to_string(shared.join(&manifest))
-            .is_ok_and(|text| text.contains("house-baker"));
+            .is_ok_and(|text| text.contains("house-baker-yard"));
         let root = if current {
             shared
         } else {
@@ -106,6 +107,16 @@ fn settlement() -> &'static Settlement {
                     CookedBuilding::read(&std::fs::read(root.join(path)).unwrap()).unwrap()
                 });
             }
+        }
+        // And every loose thing's file the structures name, each read once.
+        let things: Vec<String> = files
+            .values()
+            .flat_map(|cooked| cooked.things.iter().map(|thing| thing.asset.clone()))
+            .collect();
+        for path in things {
+            files.entry(path.clone()).or_insert_with(|| {
+                CookedBuilding::read(&std::fs::read(root.join(&path)).unwrap()).unwrap()
+            });
         }
         Settlement { manifest, files }
     })
@@ -176,6 +187,18 @@ fn world(joints: Joints<'_>) -> CollisionWorld {
                 |index| position(cooked, &placed.asset, index, joints),
                 settings.soft_sphere,
             );
+            // Its loose things, each a root of its own as the game spawns it.
+            for thing in &cooked.things {
+                owner += 1;
+                let file = &settlement.files[&thing.asset];
+                world.add_cooked(
+                    owner,
+                    file,
+                    affine(&placed.pose().compose(thing.pose), placed.scale),
+                    |index| file.joints[index].initial,
+                    settings.soft_sphere,
+                );
+            }
         }
     }
     world
@@ -1255,4 +1278,146 @@ fn the_adobe_cottage_lets_the_walker_in() {
         Some(integration_content::kit::ROOM),
         "open, the walker is outside"
     );
+}
+
+/// Every yard gate in the world: the structure's stem, the joint ids of its
+/// leaves and the middle of the opening, between the leaves' hinges.
+fn gates() -> Vec<(String, Vec<String>, Vec2)> {
+    let settlement = settlement();
+    let mut out: BTreeMap<(String, String), (Vec<String>, Vec<Vec3>)> = BTreeMap::new();
+    for placed in settlement
+        .manifest
+        .chunks
+        .iter()
+        .flat_map(|chunk| &chunk.structures)
+    {
+        if !placed.asset.ends_with("-yard.ashlar") {
+            continue;
+        }
+        let stem = placed
+            .asset
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .trim_end_matches(".ashlar");
+        let cooked = &settlement.files[&placed.asset];
+        for (index, joint) in cooked.joints.iter().enumerate() {
+            let Some(name) = joint.id.strip_prefix("gate-") else {
+                continue;
+            };
+            // `gate-{id}`, or `gate-{id}-a` and `-b` for a pair of leaves.
+            let gate = name
+                .strip_suffix("-a")
+                .or_else(|| name.strip_suffix("-b"))
+                .unwrap_or(name);
+            let hinge = placed
+                .pose()
+                .transform_point(cooked.joint_pose(index, 0.0).translation)
+                .as_vec3();
+            let entry = out.entry((stem.to_owned(), gate.to_owned())).or_default();
+            entry.0.push(joint.id.clone());
+            entry.1.push(hinge);
+        }
+    }
+    out.into_iter()
+        .map(|((stem, _), (ids, hinges))| {
+            let middle = hinges.iter().copied().sum::<Vec3>() / hinges.len() as f32;
+            (stem, ids, Vec2::new(middle.x, middle.z))
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "cooks the settlement; run in release with `just slice-check`"]
+fn the_walker_reaches_every_gate_and_opens_it() {
+    let gates = gates();
+    assert!(gates.len() >= 4, "only {} yard gates", gates.len());
+    let mut failures = Vec::new();
+    for (stem, ids, middle) in &gates {
+        let house = stem.trim_end_matches("-yard");
+        let doorstep = flat(
+            house_plans()
+                .iter()
+                .find(|each| each.site.id == house)
+                .unwrap_or_else(|| panic!("no house for {stem}"))
+                .doorstep(),
+        );
+        // Out along the way through the gate, 3 m from its middle.
+        let out = (*middle - doorstep).normalize();
+        let from = *middle + out * 3.0;
+        let joints: Vec<(&str, &str, &str, At)> = ids
+            .iter()
+            .map(|id| (stem.as_str(), "*", id.as_str(), At::Shut))
+            .collect();
+        let shut = walk_in(&joints, from, doorstep, 8.0);
+        let shut_left = Vec2::new(shut.feet.x, shut.feet.z).distance(doorstep);
+        let open: Vec<(&str, &str, &str, At)> = ids
+            .iter()
+            .map(|id| (stem.as_str(), "*", id.as_str(), At::Open))
+            .collect();
+        let opened = walk_in(&open, from, doorstep, 12.0);
+        let open_left = Vec2::new(opened.feet.x, opened.feet.z).distance(doorstep);
+        eprintln!(
+            "{stem} {ids:?}: shut it stops {shut_left:.2} m from the doorstep, open {open_left:.2} m"
+        );
+        if shut_left < 1.0 {
+            failures.push(format!("{stem}: the shut gate let the walker through"));
+        }
+        if open_left > 0.5 {
+            failures.push(format!(
+                "{stem}: stuck {open_left:.2} m short with the gate open"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[test]
+#[ignore = "cooks the settlement; run in release with `just slice-check`"]
+fn the_walker_walks_the_common_and_round_the_well() {
+    use integration_content::streets::{NOTICE_BOARD, STALL, WELL};
+    let world = world(&[]);
+    let well = flat(WELL);
+    // From the green's spur by the stones, to the well's front, round it
+    // 1.7 m from its middle (inside the benches by the lamp, over the bucket
+    // by the well, which is lower than a step), to the stall's front and down
+    // to the notice board.
+    let mut points = vec![flat([
+        settlement::GREEN[0] + 8.0,
+        settlement::GREEN[1] - 4.0,
+    ])];
+    points.push(well + Vec2::new(0.0, -1.7));
+    for k in 0..=8 {
+        let a = std::f32::consts::TAU * k as f32 / 8.0 - std::f32::consts::FRAC_PI_2;
+        points.push(well + Vec2::new(a.cos(), a.sin()) * 1.7);
+    }
+    points.push(flat(STALL) + Vec2::new(0.0, -2.6));
+    // Back east past the well's far side to the spur, and down it.
+    points.push(flat([
+        settlement::GREEN[0] + 7.0,
+        settlement::GREEN[1] - 6.0,
+    ]));
+    points.push(flat(NOTICE_BOARD) + Vec2::new(1.5, -1.6));
+    let mut walker = stand(&world, points[0], points[1], 0.05);
+    for _ in 0..30 {
+        walker.step(&world, WalkInput::default(), DT, &WalkerSettings::default());
+    }
+    let mut grounded = (0usize, 0usize);
+    let finished = walk_legs(&world, &mut walker, &points, 90.0, |walker| {
+        grounded.0 += 1;
+        grounded.1 += usize::from(walker.grounded);
+    });
+    let share = grounded.1 as f32 / grounded.0.max(1) as f32;
+    eprintln!(
+        "the common: {} legs, finished {finished}, at {}, grounded {:.1} %",
+        points.len() - 1,
+        walker.feet,
+        share * 100.0
+    );
+    assert!(
+        finished,
+        "the walker stuck on the common at {}",
+        walker.feet
+    );
+    assert!(share > 0.95, "grounded on {:.1} %", share * 100.0);
 }

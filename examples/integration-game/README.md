@@ -75,7 +75,7 @@ Switch `P` off at the cottage's front door to see what the culler hides.
 | --- | --- |
 | `--handheld` | `SurfaceQuality::HANDHELD`: no stochastic lattice, no parallax, and `AshlarParticleBudget::HANDHELD` with no haze |
 | `--look NAME` | Start in a look, `soft` by default |
-| `--tour DIR` | Take the tour's 50 stills into `DIR` and exit |
+| `--tour DIR` | Take the tour's 69 stills into `DIR` and exit |
 | `--looks a,b,c` | With `--tour`, take each still in each look, and put them side by side in `<still>.compare.png` |
 | `--shots a,b` | With `--tour`, take only the stills named |
 | `--play-tour DIR` | Take eight stills of the play layer, HUD drawn, into `DIR` and exit |
@@ -98,6 +98,7 @@ a room of each kind (`stone-kitchen`, `stone-bedroom`, `stone-bath`, `stone-stor
 and `stone-kitchen-night`, `cottage-living-night`, `sun-patch`, `hearth-night` and `brick-stair-night`.
 The last six are the air's: `beam`, the sun patch's shaft, `motes` across it, `hearth-fire` and `candle` by night, and `chimney` and `chimney-storm` from south of the green.
 They run without the play layer, so they draw what the slice drew before it had one.
+Ten more, `capture::populate_tour`, are by day and show what lives in the settlement: `keep-yard-over`, `baker-back`, `between-houses`, `keep-inside`, `cottage-parlour`, `stone-yard`, `cottage-garden`, `green-common`, `stone-store-full` and `keep-armoury`.
 The play tour's eight are `play-door`, `play-container`, `play-read`, `play-inventory`, `play-locked`, `play-broken`, `play-rest` and `play-night`.
 `just slice-tour` writes them into `target/slice/tour`, and `just slice-looks` writes them in all three looks into `target/slice/looks`.
 `just slice-air` takes the air's six in all three looks, `just slice-flicker` the flicker check on `sun-patch` and `beam`, and `just air-cost` the timing with the air off and on.
@@ -141,7 +142,7 @@ Without opening a browser, `cargo check --target wasm32-unknown-unknown -p integ
 | `src/fixtures.rs` | Where each light goes, read from a building's cooked furniture ids and its rooms |
 | `src/air.rs` | The haze by look, hour and weather, and the fires, smoke and dust, read from the same ids and rooms |
 | `src/hud.rs` | The loading test, the loading screen and the debug line |
-| `src/play/` | The game on top: `target`, `things`, `items`, `texts`, `fatigue`, `rest`, `breaking`, `ui` and `stills` |
+| `src/play/` | The game on top: `target`, `things`, `devices`, `items`, `texts`, `fatigue`, `rest`, `breaking`, `ui` and `stills` |
 | `src/capture.rs` | The stills |
 | `src/landmarks.rs` | The settlement's numbers, as `f32` twins of `integration_content::settlement`; a test in `tools/web-probe` holds them equal |
 

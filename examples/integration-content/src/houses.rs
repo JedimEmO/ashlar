@@ -37,10 +37,13 @@ use ashlar::{
 use ashlar_manifold::{ManifoldMesher, mesh_building};
 use ashlar_organic::{IvyHost, IvySpec, grow_ivy};
 use ashlar_showcase::household::{self, Household};
-use ashlar_showcase::parametric::{self, village_dressing, village_spec};
-use ashlar_showcase::things::{self, Style};
+use ashlar_showcase::parametric::{self, village_spec};
+use ashlar_showcase::things::{Style, rules};
 use ashlar_terrain::PathSpline;
-use ashlar_things::{Disposition, Placement, ThingRequest, Value, apply, by_hand, check, dress};
+use ashlar_things::{
+    ApplyOptions, Disposition, Exposure, Kit, Placement, ThingClass, ThingRequest, Twin, Value,
+    apply_with, by_hand, check, outside_rooms, overlaps, walkable,
+};
 use ashlar_world::{StructurePad, WorldStructure};
 
 use crate::settlement::Plot;
@@ -78,6 +81,10 @@ pub struct Site {
     /// Where its spur runs after the 1.5 m straight out from its door, to a
     /// point on a road's centreline.
     pub spur: &'static [[f64; 2]],
+    /// Who lives there: an occupation of the showcase's `OCCUPATIONS`, a
+    /// wealth and a tidiness, each `0..=1`. The rules that dress its rooms
+    /// and its yard read it.
+    pub household: (&'static str, f64, f64),
 }
 
 /// The four houses, in the order of the showcase's village. Two stand in
@@ -92,6 +99,7 @@ pub const SITES: [Site; 4] = [
         yaw: 0.0,
         ivy: IvyPlan::None,
         spur: &[[14.0, 62.83]],
+        household: ("baker", 0.6, 0.7),
     },
     Site {
         id: "house-stone",
@@ -99,6 +107,7 @@ pub const SITES: [Site; 4] = [
         yaw: 0.0,
         ivy: IvyPlan::WestEnd { roots: 4 },
         spur: &[[50.5, 87.0], [45.6, 79.5]],
+        household: ("weaver", 0.55, 0.5),
     },
     Site {
         id: "house-cottage",
@@ -106,6 +115,7 @@ pub const SITES: [Site; 4] = [
         yaw: 0.0,
         ivy: IvyPlan::FrontCorners { per_corner: 2 },
         spur: &[[56.0, 60.0]],
+        household: ("smallholder", 0.2, 0.25),
     },
     Site {
         id: "house-brick",
@@ -113,6 +123,7 @@ pub const SITES: [Site; 4] = [
         yaw: std::f64::consts::PI,
         ivy: IvyPlan::None,
         spur: &[[16.0, 62.67]],
+        household: ("clerk", 0.85, 0.9),
     },
 ];
 
@@ -261,6 +272,8 @@ pub struct House {
     pub site: Site,
     /// The lot it was generated from.
     pub spec: LotSpec,
+    /// Who lives there, from [`Site::household`] and the lot's seed.
+    pub household: ashlar_things::Household,
     /// The generator's building and its report, before the furniture.
     pub generated: GeneratedBuilding,
     /// What each room was given.
@@ -289,7 +302,9 @@ impl House {
     /// refuses.
     pub fn new(site: Site) -> Result<Self> {
         let spec = spec_of(site.id)?;
-        let dressed = dressed_house(&spec).with_context(|| format!("generating {}", site.id))?;
+        let household = household_of(&site, &spec);
+        let dressed =
+            dressed_house(&spec, &household).with_context(|| format!("generating {}", site.id))?;
         let meshed = mesh_building(&dressed.generated.building, &ManifoldMesher::default())
             .with_context(|| format!("meshing {} for its chimneys", site.id))?;
         let stacks = stacks(
@@ -301,6 +316,7 @@ impl House {
         Ok(Self {
             site,
             plot: plot(&site)?,
+            household,
             spec,
             generated: dressed.generated,
             furnished: dressed.furnished,
@@ -407,24 +423,64 @@ pub const THINGS_DIR: &str = "world/things";
 ///
 /// The study desk's open journal is loose and unique, so the game can read
 /// it. Books on a shelf are merged, so a shelf of them is one batch a slot
-/// however many it holds. Every other book and the plates, bowls, cups, jugs
-/// and tankards are loose and instanced: one file a variant, shared by every
-/// house, and each one a root the game can take. Cutlery and anything else is
-/// merged.
+/// however many it holds. What the game acts on is loose and instanced: one
+/// file a variant, shared by every house, and each one a root the game can
+/// take. That is every other book, the plates, bowls, cups, jugs and
+/// tankards, the buckets, lanterns and candlesticks, a kettle off the range,
+/// and the loaves, cheeses, bottles and crocks laid on a table, a desk or a
+/// worktable. Everything else is set dressing nobody acts on, and
+/// is merged into its room: crocks on a shelf, sacks, pictures, tools on a
+/// rack.
 #[must_use]
 pub fn slice_disposition(placement: &Placement, meta: &ThingMeta) -> Disposition {
     let state = placement.request.state.get("state").map(String::as_str);
-    let on_shelf = placement
-        .socket
-        .as_deref()
-        .is_some_and(|socket| socket.starts_with("shelf-"));
     match (meta.kind.as_str(), state) {
         ("book", Some("open")) => Disposition::Unique,
-        ("book", _) if on_shelf => Disposition::Merged,
-        ("book" | "cup" | "bowl" | "plate" | "jug" | "tankard", _) => Disposition::Instanced,
+        (kind, _) if is_loose(placement, kind) => Disposition::Instanced,
         _ => Disposition::Merged,
     }
 }
+
+/// Whether the slice draws a thing of `kind` at `placement` loose, as
+/// [`slice_disposition`] says.
+#[must_use]
+pub fn is_loose(placement: &Placement, kind: &str) -> bool {
+    let socket = placement.socket.as_deref();
+    let on_shelf = socket.is_some_and(|socket| socket.starts_with("shelf-"));
+    let on_table = socket == Some("top")
+        && placement.host.as_deref().is_some_and(|host| {
+            // A catalogue piece's instance is `{house}:furniture:{room}-{item}-{n}`.
+            let item = host.rsplit_once('-').map_or(host, |(item, _)| item);
+            ["-table", "-desk", "-worktable"]
+                .iter()
+                .any(|end| item.ends_with(end))
+        });
+    match kind {
+        "book" => !on_shelf,
+        // A candlestick on a catalogue piece is the piece's own candle; one
+        // the rules stood on its own is the game's.
+        "cup" | "bowl" | "plate" | "jug" | "tankard" | "bucket" | "lantern" | "candlestick" => true,
+        // A kettle on the range is the range's: it draws as six pieces, and
+        // loose it took the stone kitchen past sixteen loose draws.
+        "kettle" => placement
+            .host
+            .as_deref()
+            .is_none_or(|host| !host.contains("-range-")),
+        "loaf" | "cheese" | "bottle" | "crock" => on_table,
+        _ => false,
+    }
+}
+
+/// The household that lives at `site`, seeded by its lot.
+#[must_use]
+pub fn household_of(site: &Site, spec: &LotSpec) -> ashlar_things::Household {
+    let (occupation, wealth, tidiness) = site.household;
+    ashlar_things::Household::new(occupation, wealth, tidiness, spec.seed)
+}
+
+/// The walker the slice holds every room to: the game's walker's radius and
+/// step, as the showcase's populated houses are held.
+pub const WALKER: [f64; 2] = parametric::WALKER;
 
 /// A house generated, furnished and dressed, before its chimneys.
 struct Dressed {
@@ -436,14 +492,21 @@ struct Dressed {
 }
 
 /// Generate `spec`, furnish it from the household catalogue, give every chest
-/// a candle stands on a fixed lid, dress it by the village rules and apply
+/// a candle stands on a fixed lid, populate it for `household` and apply
 /// [`slice_disposition`].
 ///
-/// This is [`parametric::dressed_house`] with one step added between the
-/// furnishing and the dressing: a lid that opens would throw the candle on
-/// it, and the catalogue cannot know which chest a candle will stand on when
-/// it makes the chest.
-fn dressed_house(spec: &LotSpec) -> Result<Dressed, ValidationError> {
+/// The steps are [`parametric::populate`]'s: the furniture's surfaces and
+/// hooks, the free floor, the free wall, then what those hold. One step comes
+/// between the furnishing and the dressing: a lid that opens would throw the
+/// candle on it, and the catalogue cannot know which chest a candle will
+/// stand on when it makes the chest. What is merged is asked for the lighter
+/// `detail = merged`. Every room is then held walkable by a walker of
+/// [`WALKER`], and no two things may pass into each other or into a wall, as
+/// the showcase's populated houses are held.
+fn dressed_house(
+    spec: &LotSpec,
+    household: &ashlar_things::Household,
+) -> Result<Dressed, ValidationError> {
     let generated = generate(spec)?;
     let rooms = rooms_of(&generated);
     let mut furnished = furnish_rooms(
@@ -454,74 +517,204 @@ fn dressed_house(spec: &LotSpec) -> Result<Dressed, ValidationError> {
     )?;
     fix_candle_chests(&mut furnished)?;
     let building = with_furniture(generated.building.clone(), &furnished)?;
-    let kit = things::kit(Style::Village);
-    let rules = things::rules(Style::Village);
-    let mut placements = dress(
-        &rooms,
-        &furnished,
-        &rules,
-        &kit,
-        &village_dressing(spec.seed),
-    )?;
+    let kit = rules::household_kit(Style::Village, household);
+    let mut placements = parametric::populate(&rooms, &furnished, household)?;
     shelved_in_rows(&mut placements);
-    placements.extend(foot_chests(&spec.id, &furnished));
+    let feet = foot_chests(&spec.id, &furnished);
+    // A floor thing the rules stood where the game puts its chest makes way
+    // for it: the chest is the story's, the stool beside the bed is not. So
+    // does one on a point the tour stands at, so a view keeps its walker's
+    // room. What stood on either goes with it.
+    let mut gone: std::collections::BTreeSet<String> = placements
+        .iter()
+        .filter(|placement| {
+            placement.host.is_none()
+                && (!overlaps(
+                    &[feet.as_slice(), std::slice::from_ref(*placement)].concat(),
+                    &kit,
+                    parametric::OVERLAP,
+                )
+                .is_empty()
+                    || on_a_view(&spec.id, placement, &kit))
+        })
+        .map(|placement| placement.id.as_str().to_owned())
+        .collect();
+    loop {
+        let more: Vec<String> = placements
+            .iter()
+            .filter(|placement| {
+                !gone.contains(placement.id.as_str())
+                    && placement
+                        .host
+                        .as_deref()
+                        .is_some_and(|host| gone.contains(host))
+            })
+            .map(|placement| placement.id.as_str().to_owned())
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        gone.extend(more);
+    }
+    placements.retain(|placement| !gone.contains(placement.id.as_str()));
+    placements.extend(feet);
+    rules::merged_detail(&mut placements, &kit, &|placement, kind| {
+        !is_loose(placement, kind)
+    });
     check(&placements, &kit, &building, &furnished.rooms)?;
-    let applied = apply(
+    held_clear(&rooms, &furnished, &placements, &kit)?;
+    let indoors = Exposure::indoors(INDOOR_SKY);
+    let outdoors = Exposure {
+        sky: 1.0,
+        class: Some(ThingClass::outdoor()),
+    };
+    let exposure = |placement: &Placement| {
+        if placement.room.is_some() {
+            indoors.clone()
+        } else {
+            outdoors.clone()
+        }
+    };
+    let applied = apply_with(
         building,
         &placements,
         &kit,
         &rooms,
-        THINGS_DIR,
+        &ApplyOptions {
+            dir: THINGS_DIR,
+            exposure: &exposure,
+            twins: &lit_twins,
+        },
         &slice_disposition,
     )?;
     Ok(Dressed {
         generated,
         furnished,
         placements,
-        things: applied
-            .files
-            .into_iter()
-            .map(indoors)
-            .collect::<Result<_, _>>()?,
+        things: applied.files,
         building: applied.building,
     })
 }
 
+/// How far a floor thing keeps from a point the tour stands at, metres: the
+/// walker's radius and 5 cm.
+pub const VIEW_CLEAR: f64 = 0.35;
+
+/// Whether `placement`, a thing on a floor of `house`, stands within
+/// [`VIEW_CLEAR`] of a [`VIEWS`] point on its storey.
+fn on_a_view(house: &str, placement: &Placement, kit: &Kit) -> bool {
+    let Some(quad) = plan_quad(placement, kit) else {
+        return false;
+    };
+    let storey = placement
+        .room
+        .as_deref()
+        .and_then(|room| room.strip_prefix('s'))
+        .and_then(|rest| rest.split('-').next())
+        .and_then(|n| n.parse::<u32>().ok());
+    VIEWS
+        .iter()
+        .filter(|view| view.house == house && Some(view.storey) == storey)
+        .any(|view| {
+            let low = quad
+                .iter()
+                .fold([f64::INFINITY; 2], |m, c| [m[0].min(c[0]), m[1].min(c[1])]);
+            let high = quad.iter().fold([f64::NEG_INFINITY; 2], |m, c| {
+                [m[0].max(c[0]), m[1].max(c[1])]
+            });
+            let [px, pz] = view.plan_at;
+            let gap = (low[0] - px)
+                .max(px - high[0])
+                .max(0.0)
+                .hypot((low[1] - pz).max(pz - high[1]).max(0.0));
+            gap < VIEW_CLEAR
+        })
+}
+
+/// The plan corners of `placement`'s footprint, in the building's frame.
+#[must_use]
+pub fn plan_quad(placement: &Placement, kit: &Kit) -> Option<[[f64; 2]; 4]> {
+    let [across, _, deep] = kit.get(&placement.family)?.footprint(&placement.request);
+    let corner = |x: f64, z: f64| {
+        let at = placement.pose.transform_point(DVec3::new(x, 0.0, z));
+        [at.x, at.z]
+    };
+    let half = 0.5 * across;
+    Some([
+        corner(-half, 0.0),
+        corner(half, 0.0),
+        corner(half, deep),
+        corner(-half, deep),
+    ])
+}
+
+/// Hold `placements` to the rooms: each room walkable by [`WALKER`], no two
+/// things more than [`parametric::OVERLAP`] into each other and none more
+/// than [`parametric::INTO_WALL`] into a wall.
+///
+/// # Errors
+///
+/// At `rooms[{id}].walk`, `things[{a}].overlaps` or `things[{id}].wall`.
+pub fn held_clear(
+    rooms: &[FurnishRoom],
+    furnished: &Furnished,
+    placements: &[Placement],
+    kit: &Kit,
+) -> Result<(), ValidationError> {
+    for room in rooms {
+        let Some(furnished_room) = furnished.rooms.iter().find(|each| each.id == room.id) else {
+            continue;
+        };
+        walkable(
+            room,
+            furnished_room,
+            &furnished.parts,
+            placements,
+            kit,
+            WALKER[0],
+            WALKER[1],
+        )?;
+    }
+    if let Some((a, b, depth)) = overlaps(placements, kit, parametric::OVERLAP).first() {
+        return Err(ValidationError {
+            path: format!("things[{a}].overlaps"),
+            reason: format!("{a} passes {depth:.4} m into {b}"),
+        });
+    }
+    if let Some((id, depth)) = outside_rooms(placements, rooms, kit, parametric::INTO_WALL).first()
+    {
+        return Err(ValidationError {
+            path: format!("things[{id}].wall"),
+            reason: format!("{id} passes {depth:.4} m into its room's wall"),
+        });
+    }
+    Ok(())
+}
+
+/// The twins a loose thing's file is written with: a lantern's `@lit` file,
+/// the same lantern with `lit = 1`, which the game swaps in when it is lit.
+#[must_use]
+pub fn lit_twins(_: &Placement, meta: &ThingMeta) -> Vec<Twin> {
+    if meta.kind == "lantern" {
+        vec![Twin {
+            suffix: "lit".into(),
+            state: [("lit".to_owned(), "1".to_owned())].into(),
+            exposure: None,
+        }]
+    } else {
+        Vec::new()
+    }
+}
+
 /// How much of the sky a loose thing in a house is baked as seeing.
 ///
-/// A thing's file is cooked alone, under an open sky, and the surface shader
-/// lights a vertex by the sky it was baked seeing: a book cooked that way and
-/// laid on a desk indoors takes the whole sky's light under a roof, and its
-/// dark cloth comes out pastel beside the merged books on the shelf, which
-/// were baked in their room. Every loose thing of these houses stands in a
-/// room, so its file is baked as a room's furniture is.
-const INDOOR_SKY: f32 = 0.04;
-
-/// `file` with every element baked as standing indoors: [`INDOOR_SKY`] of the
-/// sky, its own crevices as the rays find them.
-fn indoors(file: ThingFile) -> Result<ThingFile, ValidationError> {
-    let ThingFile {
-        path,
-        building,
-        ladder,
-        shadows,
-        meta,
-    } = file;
-    let mut recipe = building.into_recipe();
-    for part in &mut recipe.parts {
-        for element in &mut part.elements {
-            let ambient = element.occlusion.map_or(1.0, |occlusion| occlusion.ambient);
-            element.occlusion = Some(ashlar::Occlusion::new(ambient, INDOOR_SKY));
-        }
-    }
-    Ok(ThingFile {
-        path,
-        building: recipe.build()?,
-        ladder,
-        shadows,
-        meta,
-    })
-}
+/// A thing's file is cooked alone, and the surface shader lights a vertex by
+/// the sky it was baked seeing: a book cooked under the open sky and laid on
+/// a desk indoors takes the whole sky's light under a roof, and its dark
+/// cloth comes out pastel beside the merged books on the shelf, which were
+/// baked in their room. So a thing that stands in a room is baked as a
+/// room's furniture is, and one in the open under the whole sky.
+pub const INDOOR_SKY: f32 = 0.04;
 
 /// Ask every book on a shelf for the book family's `row` detail, with no
 /// raised bands.

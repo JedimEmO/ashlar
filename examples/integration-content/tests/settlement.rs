@@ -770,3 +770,30 @@ fn the_slice_palette_is_muted() {
     );
     assert!(plaster.smart.is_some_and(|s| s.rising_damp > 0.0));
 }
+
+#[test]
+fn every_structure_the_spec_names_is_built() {
+    let houses = houses::houses().expect("the houses generate");
+    let built = integration_content::structures_of(&houses, world()).expect("the structures build");
+    let spec = spec();
+    let named: BTreeSet<&str> = spec
+        .structures
+        .iter()
+        .map(|structure| structure.asset_key.as_str())
+        .collect();
+    let have: BTreeSet<&str> = built.buildings.keys().map(String::as_str).collect();
+    assert_eq!(
+        named, have,
+        "the spec names and the structures built differ"
+    );
+    // The yards, the common and the streets have no pad.
+    for structure in &spec.structures {
+        let added = structure.id.ends_with("-yard")
+            || structure.id == integration_content::streets::COMMON
+            || structure.id.starts_with("street-");
+        if added {
+            assert!(structure.pad.is_none(), "{} has a pad", structure.id);
+        }
+    }
+    assert!(have.len() >= 8 + 5 + 1 + 2, "{have:?}");
+}

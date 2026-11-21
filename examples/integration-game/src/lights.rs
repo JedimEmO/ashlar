@@ -67,7 +67,7 @@ use bevy::{camera::Exposure, light::VolumetricLight, prelude::*};
 use crate::{
     SliceCamera,
     colliders::Player,
-    fixtures::{Fixture, fixtures},
+    fixtures::{Fixture, fixtures, street_lights},
     sky::{DayCycle, Weather, sun_elevation},
 };
 
@@ -87,6 +87,8 @@ pub enum FixtureKind {
     Candle,
     /// Daylight through a window.
     Window,
+    /// A lamp post's lantern or a brazier in the open, lit by night.
+    Street,
 }
 
 /// How one kind of fixture shines in a look.
@@ -161,6 +163,8 @@ pub struct LampLook {
     pub candle: FixtureLook,
     /// Daylight through a window.
     pub window: FixtureLook,
+    /// A lamp post's lantern or a brazier in the open, by night.
+    pub street: FixtureLook,
     /// What a full storm leaves of the window light, and its colour then.
     pub window_storm: (f32, [f32; 3]),
     /// Stops the exposure opens indoors, by day and by night.
@@ -190,6 +194,7 @@ impl LampLook {
         range: OFF,
         candle: OFF,
         window: steady(kelvin::K5500, [30_000.0, 0.0], Some((1.05, 0.35))),
+        street: steady(kelvin::K2200, [0.0, 9_000.0], None),
         window_storm: (0.45, [0.85, 0.87, 0.95]),
         open_ev: [1.5, 0.5],
     };
@@ -203,6 +208,7 @@ impl LampLook {
         range: fire(kelvin::K1900, [7_000.0, 7_000.0], (1.40, 0.70), 0.10),
         candle: fire(kelvin::K1900, [0.0, 2_500.0], (1.45, 0.90), 0.06),
         window: steady(kelvin::K7500, [40_000.0, 0.0], Some((1.05, 0.35))),
+        street: fire(kelvin::K1900, [0.0, 9_000.0], (1.45, 0.90), 0.04),
         window_storm: (0.45, [0.85, 0.87, 0.95]),
         open_ev: [2.0, 1.0],
     };
@@ -216,6 +222,7 @@ impl LampLook {
         range: fire(kelvin::K1900, [8_000.0, 8_000.0], (1.40, 0.70), 0.10),
         candle: fire(kelvin::K1900, [0.0, 2_700.0], (1.45, 0.90), 0.06),
         window: steady(kelvin::K7500, [34_000.0, 0.0], Some((1.05, 0.35))),
+        street: fire(kelvin::K1800, [0.0, 8_000.0], (1.45, 0.90), 0.05),
         window_storm: (0.45, [0.85, 0.87, 0.95]),
         open_ev: [1.8, 0.8],
     };
@@ -230,6 +237,7 @@ impl LampLook {
             FixtureKind::Range => &self.range,
             FixtureKind::Candle => &self.candle,
             FixtureKind::Window => &self.window,
+            FixtureKind::Street => &self.street,
         }
     }
 }
@@ -259,6 +267,8 @@ pub struct RoomLights {
     pub candles: usize,
     /// The most windows.
     pub windows: usize,
+    /// The most lamp posts and braziers in the open, nearest the camera.
+    pub streets: usize,
     /// Metres from the camera to a room's box past which its lights are off.
     /// The far pane's glow starts here, so a window lit by a real light hands
     /// over to a glowing one.
@@ -269,7 +279,8 @@ pub struct RoomLights {
 
 impl Default for RoomLights {
     /// 28 lights to 40 m (12 lamps, 3 fires, 3 candles and 10 windows) and
-    /// three spot shadows, natively and in a browser.
+    /// three spot shadows, natively and in a browser; and beside them, by
+    /// night, the 6 street lights nearest the camera.
     fn default() -> Self {
         Self {
             max: 28,
@@ -277,6 +288,7 @@ impl Default for RoomLights {
             fires: 3,
             candles: 3,
             windows: 10,
+            streets: 6,
             reach: 40.0,
             shadows: 3,
         }
@@ -292,6 +304,7 @@ impl RoomLights {
             FixtureKind::Hearth | FixtureKind::Range => self.fires,
             FixtureKind::Candle => self.candles,
             FixtureKind::Window => self.windows,
+            FixtureKind::Street => self.streets,
         }
     }
 }
@@ -303,6 +316,7 @@ fn cap_group(kind: FixtureKind) -> usize {
         FixtureKind::Hearth | FixtureKind::Range => 1,
         FixtureKind::Candle => 2,
         FixtureKind::Window => 3,
+        FixtureKind::Street => 4,
     }
 }
 
@@ -395,7 +409,130 @@ pub fn plugin(app: &mut App) {
             (hang_lights, (rank_lights, adapt_exposure))
                 .chain()
                 .after(TransformSystems::Propagate),
+        )
+        .add_systems(
+            PostUpdate,
+            (hang_street_lights, light_streets)
+                .chain()
+                .after(TransformSystems::Propagate),
         );
+}
+
+/// A lamp post's or a brazier's light in the open, a child of its
+/// structure's root.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct StreetLight {
+    /// What it is and where, in the root's frame.
+    pub fixture: Fixture,
+    /// Its flicker's phase, seconds.
+    pub phase: f32,
+}
+
+/// On a structure root whose street lights are hung.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct StreetLightsHung;
+
+/// How far from the camera a street light may be drawn, metres.
+pub const STREET_REACH: f32 = 70.0;
+
+/// Hang a point light, unlit, at each of a spawned root's
+/// [`street_lights`], once its cooked file has loaded.
+#[allow(clippy::type_complexity, reason = "a Bevy query names what it reads")]
+pub fn hang_street_lights(
+    mut commands: Commands,
+    buildings: Option<Res<Assets<BakedBuildingAsset>>>,
+    roots: Query<
+        (Entity, &AshlarBuilding),
+        (Without<StreetLightsHung>, Without<AshlarSpawnBeyond>),
+    >,
+) {
+    let Some(buildings) = buildings else {
+        return;
+    };
+    for (root, building) in &roots {
+        let Some(asset) = buildings.get(&building.building) else {
+            continue;
+        };
+        for fixture in street_lights(&asset.cooked().instances) {
+            commands.spawn((
+                Name::new("Street light"),
+                StreetLight {
+                    fixture,
+                    phase: phase(fixture.at),
+                },
+                point_light(&fixture),
+                Transform::from_translation(fixture.at),
+                Visibility::Hidden,
+                ChildOf(root),
+            ));
+        }
+        commands.entity(root).insert(StreetLightsHung);
+    }
+}
+
+/// Light by night the [`RoomLights::streets`] street lights nearest the
+/// camera within [`STREET_REACH`], each as the look's
+/// [`LampLook::street`] says, and leave the rest off. By day they are all
+/// off.
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "a Bevy system's parameters are its inputs"
+)]
+pub fn light_streets(
+    budget: Res<RoomLights>,
+    lamps: Res<Lamps>,
+    time: Res<Time>,
+    day: Option<Res<DayCycle>>,
+    cameras: Query<&GlobalTransform, With<SliceCamera>>,
+    mut lights: Query<(
+        &StreetLight,
+        &GlobalTransform,
+        &mut PointLight,
+        &mut Visibility,
+    )>,
+) {
+    let shine = lamps.0.street;
+    let dark = night(day.map_or(12.0, |day| day.hour));
+    let lumens = shine.lumens[0] + (shine.lumens[1] - shine.lumens[0]) * dark;
+    let eye = cameras.iter().next().map(GlobalTransform::translation);
+    let mut ranked: Vec<(f32, usize)> = lights
+        .iter()
+        .enumerate()
+        .map(|(k, (_, at, _, _))| {
+            (
+                eye.map_or(f32::INFINITY, |eye| eye.distance(at.translation())),
+                k,
+            )
+        })
+        .collect();
+    ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let lit: HashSet<usize> = ranked
+        .iter()
+        .filter(|(distance, _)| *distance <= STREET_REACH)
+        .take(if shine.on && lumens >= 1.0 {
+            budget.streets
+        } else {
+            0
+        })
+        .map(|(_, k)| *k)
+        .collect();
+    let t = time.elapsed_secs();
+    for (k, (light, _, mut point, mut visibility)) in lights.iter_mut().enumerate() {
+        let on = lit.contains(&k);
+        let want = if on {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+        visibility.set_if_neq(want);
+        if on {
+            let colour = std::array::from_fn::<f32, 3, _>(|c| {
+                shine.colour[0][c] + (shine.colour[1][c] - shine.colour[0][c]) * dark
+            });
+            point.color = Color::linear_rgb(colour[0], colour[1], colour[2]);
+            point.intensity = lumens * flicker(shine.flicker, t + light.phase);
+        }
+    }
 }
 
 /// How far under a room's lamp point its lamp hangs where it has no pendant,

@@ -19,8 +19,9 @@
 //! stair would count only near the stair.
 //!
 //! The collision world is built as `slice_walk.rs` builds it, every chunk's
-//! terrain and props and every structure at its placement, with joints at
-//! their `initial` position. The loader is a copy of that file's.
+//! terrain and props, every structure at its placement and every loose thing
+//! at its own, with joints at their `initial` position. The loader is a copy
+//! of that file's.
 //!
 //! It is `#[ignore]`d and meant for a release build: it reads the settlement
 //! `slice-stats` cooked under `target/budgets/slice/assets` when it is there,
@@ -62,7 +63,9 @@ fn settlement() -> &'static Settlement {
     COOKED.get_or_init(|| {
         let shared = target().join("budgets/slice/assets");
         let manifest = Path::new(integration_content::WORLD_DIR).join("manifest.world.ron");
-        let root = if shared.join(&manifest).exists() {
+        let current = std::fs::read_to_string(shared.join(&manifest))
+            .is_ok_and(|text| text.contains("house-baker-yard"));
+        let root = if current {
             shared
         } else {
             let own = target().join("web-probe/slice-walk/assets");
@@ -95,6 +98,16 @@ fn settlement() -> &'static Settlement {
                     CookedBuilding::read(&std::fs::read(root.join(path)).unwrap()).unwrap()
                 });
             }
+        }
+        // And every loose thing's file the structures name, each read once.
+        let things: Vec<String> = files
+            .values()
+            .flat_map(|cooked| cooked.things.iter().map(|thing| thing.asset.clone()))
+            .collect();
+        for path in things {
+            files.entry(path.clone()).or_insert_with(|| {
+                CookedBuilding::read(&std::fs::read(root.join(&path)).unwrap()).unwrap()
+            });
         }
         Settlement { manifest, files }
     })
@@ -164,6 +177,20 @@ fn scene() -> Scene {
                 |index| cooked.joints[index].initial,
                 settings.soft_sphere,
             );
+            // Its loose things: a bucket or a lantern is something to stand
+            // on as much as a crate is.
+            for thing in &cooked.things {
+                owner += 1;
+                names.insert(owner, stem(&thing.asset).to_owned());
+                let file = &settlement.files[&thing.asset];
+                world.add_cooked(
+                    owner,
+                    file,
+                    affine(&placed.pose().compose(thing.pose), placed.scale),
+                    |index| file.joints[index].initial,
+                    settings.soft_sphere,
+                );
+            }
             for collider in cooked.colliders() {
                 if collider.instance.contains("roof") || collider.element.contains("roof") {
                     // A roof is no top to jump from: one reached only from
