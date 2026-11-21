@@ -1,5 +1,10 @@
 //! Furniture for the kit's interiors: bunks, tables, stools, consoles, lockers,
-//! shelving, a galley counter and a holo-table.
+//! shelving, a galley counter and a holo-table, and the hab pod's service panel,
+//! terminal, floor lights, slate and cable.
+//!
+//! The bunk, console, lockers, crate and the pod's devices are the reference
+//! things' sci-fi families, made once and turned to the kit's frame by
+//! `from_family`; the rest are drawn here.
 //!
 //! Every piece stands on its own origin at floor level, its footprint centred
 //! on it and its working face towards -Z, so a room places it by a pose on
@@ -11,6 +16,7 @@
 use ashlar::{
     Axis, Collision, Element, Geometry, Part, Pose, Socket, SocketSurface, UvMode, ValidationError,
 };
+use ashlar_things::{ThingRequest, Value};
 use glam::DQuat;
 
 use super::{ROUND, SMALL, luminous, plate};
@@ -20,67 +26,103 @@ fn fitting(id: &str, geometry: Geometry, slot: &str) -> Element {
     Element::new(id, geometry, slot).interior().standalone()
 }
 
-/// A bunk: a steel frame, a mattress and a folded blanket, a shelf over its
-/// head and a reading light. Two metres along X.
+/// The slots the reference things' sci-fi families wear that [`super::PALETTE`] does not
+/// bind, and what the kit binds them to: the keys the things' own bindings use.
+pub(crate) const FAMILY_PALETTE: [(&str, &str); 19] = [
+    ("case", "showcase:cargo-polymer"),
+    ("anodised", "showcase:case-metal"),
+    ("steel", "showcase:case-metal"),
+    ("rubber", "showcase:case-rubber"),
+    ("status_green", "showcase:status-green"),
+    ("status_red", "showcase:status-red"),
+    ("label", "library:signage-ink"),
+    ("lamp", "showcase:lamp-glow"),
+    ("screen", "showcase:slate-screen"),
+    ("screen_atlas", "showcase:screen-cyan"),
+    ("screen_off", "showcase:screen-off"),
+    ("void", "library:dark-recess"),
+    ("conduit", "showcase:conduit"),
+    ("glow", "showcase:core-glow"),
+    ("thermal", "showcase:thermal-blanket"),
+    ("foam", "showcase:pod-foam"),
+    ("curtain_dark", "showcase:case-rubber"),
+    ("hydro_water", "showcase:still-water"),
+    ("lettuce", "showcase:leaf"),
+];
+
+/// Which way a family's thing is turned to stand in the kit.
+#[derive(Clone, Copy)]
+enum Facing {
+    /// As the family makes it, front to +Z: the bunk, whose kit placements face it so.
+    AsMade,
+    /// Front to -Z, the kit's working face.
+    Kit,
+}
+
+/// A reference family's thing as a piece of kit furniture: made once a process, renamed
+/// `id`, centred on the origin and turned by `facing`, every element interior and
+/// standalone.
+fn from_family(
+    id: &str,
+    family: &str,
+    request: &ThingRequest,
+    facing: Facing,
+) -> Result<Part, ValidationError> {
+    let key = format!("scifi-kit:{id}:{}", request.key(family));
+    crate::things::shapes::memo(&key, || {
+        let maker = crate::things::families()
+            .into_iter()
+            .find(|candidate| candidate.id() == family)
+            .ok_or_else(|| ValidationError {
+                path: format!("parts[{id}]"),
+                reason: format!("no family {family}"),
+            })?;
+        let [_, _, d] = maker.footprint(request);
+        let mut part = maker.make(request)?.part;
+        let to_kit = match facing {
+            Facing::AsMade => Pose::at([0.0, 0.0, -d * 0.5]),
+            Facing::Kit => {
+                Pose::at([0.0, 0.0, d * 0.5]).rotated(DQuat::from_rotation_y(std::f64::consts::PI))
+            }
+        };
+        id.clone_into(&mut part.id);
+        for element in &mut part.elements {
+            let own = element.geometry.pose;
+            element.geometry = element.geometry.clone().placed(to_kit.compose(own));
+            *element = element.clone().interior().standalone();
+        }
+        for socket in &mut part.sockets {
+            socket.pose = to_kit.compose(socket.pose);
+        }
+        for joint in &mut part.joints {
+            joint.frame = to_kit.compose(joint.frame);
+        }
+        Ok(part)
+    })
+}
+
+/// A request at full detail with `params` set.
+fn full(params: &[(&str, Value)]) -> ThingRequest {
+    let mut request = ThingRequest::seeded(0).with_param("detail", Value::Choice("full".into()));
+    for (name, value) in params {
+        request = request.with_param(*name, value.clone());
+    }
+    request
+}
+
+/// A bunk: the reference `scifi:bunk`, an open moulded frame with a quilted foam mattress
+/// and a thermal blanket, its open side to +Z as the kit's placements face it.
 ///
 /// # Errors
 ///
-/// If the part does not validate.
+/// If the family refuses the request or the part does not validate.
 pub fn bunk() -> Result<Part, ValidationError> {
-    Part::builder("scifi:bunk")
-        .element(
-            fitting(
-                "frame",
-                Geometry::union_all([
-                    plate([2.0, 0.34, 0.9], [-1.0, 0.08, -0.45]),
-                    plate([0.08, 0.9, 0.9], [0.92, 0.0, -0.45]),
-                    plate([0.08, 0.6, 0.9], [-1.0, 0.0, -0.45]),
-                ]),
-                "trim",
-            )
-            .collision(Collision::Bounds),
-        )
-        .element(fitting(
-            "mattress",
-            plate([1.82, 0.14, 0.82], [-0.91, 0.42, -0.41]),
-            "cushion",
-        ))
-        .element(fitting(
-            "blanket",
-            plate([0.9, 0.05, 0.84], [-0.2, 0.555, -0.42]),
-            "hull",
-        ))
-        .element(fitting(
-            "pillow",
-            plate([0.3, 0.1, 0.55], [0.55, 0.56, -0.275]),
-            "cushion",
-        ))
-        .element(fitting(
-            "shelf",
-            plate([0.9, 0.05, 0.3], [0.0, 1.35, 0.13]),
-            "trim",
-        ))
-        .element(fitting(
-            "reading-light",
-            luminous([0.24, 0.05, 0.08], [0.55, 1.3, 0.3]),
-            "light",
-        ))
-        .element(fitting(
-            "shelf-supports",
-            Geometry::union_all([0.06, 0.78].map(|x| plate([0.065, 0.98, 0.08], [x, 0.4, 0.35]))),
-            "trim",
-        ))
-        .element(fitting(
-            "storage-fronts",
-            plate([0.76, 0.21, 0.05], [-0.83, 0.14, -0.49]).arrayed(2, Pose::at([0.86, 0.0, 0.0])),
-            "hull",
-        ))
-        .element(fitting(
-            "drawer-pulls",
-            plate([0.3, 0.045, 0.04], [-0.6, 0.25, -0.52]).arrayed(2, Pose::at([0.86, 0.0, 0.0])),
-            "trim",
-        ))
-        .build()
+    from_family(
+        "scifi:bunk",
+        "scifi:bunk",
+        &ThingRequest::seeded(0).with_param("shell", Value::Choice("open".into())),
+        Facing::AsMade,
+    )
 }
 
 /// A round table on a turned pedestal.
@@ -174,121 +216,46 @@ pub fn stool() -> Result<Part, ValidationError> {
         .build()
 }
 
-/// A console: a desk with an angled, glowing screen and a lit keyboard strip.
-/// 1.4 m wide, its operator stands at -Z.
+/// A console: the reference `scifi:console`, 1.4 m wide, its operator at -Z.
 ///
 /// # Errors
 ///
-/// If the part does not validate.
+/// If the family refuses the request or the part does not validate.
 pub fn console() -> Result<Part, ValidationError> {
-    let tilt = Pose::at([-0.62, 0.8, 0.12]).rotated(DQuat::from_rotation_x(-0.45));
-    Part::builder("scifi:console")
-        .element(
-            fitting(
-                "desk",
-                Geometry::union_all([
-                    plate([1.4, 0.76, 0.5], [-0.7, 0.0, -0.05]),
-                    plate([1.4, 0.06, 0.7], [-0.7, 0.76, -0.25]),
-                ]),
-                "hull",
-            )
-            .uv(UvMode::Box)
-            .collision(Collision::Bounds),
-        )
-        .element(fitting(
-            "screen-housing",
-            Geometry::chamfered_cuboid([1.24, 0.62, 0.08], 0.02).placed(tilt),
-            "trim",
-        ))
-        .element(fitting(
-            "screen",
-            Geometry::cuboid([1.12, 0.52, 0.02])
-                .placed(tilt.compose(Pose::at([0.06, 0.05, -0.015]))),
-            "dark",
-        ))
-        .element(fitting(
-            "keys",
-            Geometry::cuboid([0.07, 0.025, 0.055])
-                .placed(Pose::at([-0.45, 0.825, -0.22]))
-                .arrayed(10, Pose::at([0.09, 0.0, 0.0]))
-                .arrayed(2, Pose::at([0.0, 0.0, 0.08])),
-            "trim",
-        ))
-        .element(fitting(
-            "kick",
-            plate([1.3, 0.1, 0.04], [-0.65, 0.0, -0.1]),
-            "dark",
-        ))
-        .element(fitting(
-            "screen-readouts",
-            Geometry::union_all([
-                Geometry::cuboid([0.46, 0.025, 0.012])
-                    .placed(tilt.compose(Pose::at([0.12, 0.43, -0.028]))),
-                Geometry::cuboid([0.32, 0.025, 0.012])
-                    .placed(tilt.compose(Pose::at([0.12, 0.33, -0.028]))),
-                Geometry::cuboid([0.4, 0.025, 0.012])
-                    .placed(tilt.compose(Pose::at([0.12, 0.23, -0.028]))),
-                Geometry::cuboid([0.28, 0.3, 0.012])
-                    .placed(tilt.compose(Pose::at([0.78, 0.15, -0.028]))),
-            ]),
-            "neon",
-        ))
-        .element(fitting(
-            "desk-service-cover",
-            super::service_cover([-0.58, 0.18, -0.12], 1.16, 0.44),
-            "trim",
-        ))
-        .build()
+    from_family(
+        "scifi:console",
+        "scifi:console",
+        &full(&[("width", Value::Float(1.4))]),
+        Facing::Kit,
+    )
 }
 
-/// A bank of three tall lockers with vents and an indicator light on each.
-/// 1.5 m wide and 0.5 deep, doors towards -Z.
+/// A bank of three lockers: the reference `scifi:locker`, doors toward -Z and shut.
 ///
 /// # Errors
 ///
-/// If the part does not validate.
+/// If the family refuses the request or the part does not validate.
 pub fn lockers() -> Result<Part, ValidationError> {
-    let mut part = Part::builder("scifi:lockers").element(
-        fitting(
-            "cabinet",
-            Geometry::chamfered_cuboid([1.5, 2.0, 0.5], 0.03).placed(Pose::at([-0.75, 0.0, -0.25])),
-            "hull",
-        )
-        .uv(UvMode::Box)
-        .collision(Collision::Bounds),
-    );
-    for index in 0..3 {
-        let x = -0.72 + 0.49 * f64::from(index);
-        part = part
-            .element(fitting(
-                &format!("door-{index}"),
-                plate([0.45, 1.86, 0.03], [x, 0.07, -0.275]),
-                "trim",
-            ))
-            .element(fitting(
-                &format!("vent-{index}"),
-                plate([0.3, 0.12, 0.02], [x + 0.075, 1.6, -0.29]),
-                "dark",
-            ))
-            .element(fitting(
-                &format!("indicator-{index}"),
-                luminous([0.05, 0.05, 0.02], [x + 0.35, 1.1, -0.29]),
-                "light",
-            ));
-    }
-    part.element(fitting(
-        "pulls",
-        plate([0.035, 0.22, 0.045], [-0.38, 0.82, -0.32]).arrayed(3, Pose::at([0.49, 0.0, 0.0])),
-        "trim",
-    ))
-    .element(fitting(
-        "vent-louvres",
-        plate([0.28, 0.018, 0.025], [-0.635, 1.62, -0.305])
-            .arrayed(3, Pose::at([0.0, 0.035, 0.0]))
-            .arrayed(3, Pose::at([0.49, 0.0, 0.0])),
-        "trim",
-    ))
-    .build()
+    from_family(
+        "scifi:lockers",
+        "scifi:locker",
+        &full(&[("bays", Value::Int(3))]),
+        Facing::Kit,
+    )
+}
+
+/// The hab pod's lockers: the bank of three with one door standing open.
+///
+/// # Errors
+///
+/// If the family refuses the request or the part does not validate.
+pub fn pod_lockers() -> Result<Part, ValidationError> {
+    from_family(
+        "scifi:pod-lockers",
+        "scifi:locker",
+        &full(&[("bays", Value::Int(3))]).with_state("doors", "one-open"),
+        Facing::Kit,
+    )
 }
 
 /// Open shelving loaded with small crates. 1.6 m wide, 0.5 deep.
@@ -514,43 +481,105 @@ pub fn ceiling_light() -> Result<Part, ValidationError> {
         .build()
 }
 
-/// A storage crate small enough for a room: a plated box with a lit label.
+/// A storage crate small enough for a room: the reference `scifi:crate` at its largest,
+/// 0.8 by 0.6 by 0.6 m, lid on.
+///
+/// # Errors
+///
+/// If the family refuses the request or the part does not validate.
+pub fn crate_small() -> Result<Part, ValidationError> {
+    from_family(
+        "scifi:crate-small",
+        "scifi:crate",
+        &full(&[("size", Value::Float(1.0))]),
+        Facing::Kit,
+    )
+}
+
+/// A service panel for the pod's bulkhead: the reference `scifi:wall-panel`, 0.9 by 1.2 m
+/// with three conduits and its vent, its conduits to -Z and centred as every kit piece is.
+///
+/// # Errors
+///
+/// If the family refuses the request or the part does not validate.
+pub fn service_panel() -> Result<Part, ValidationError> {
+    from_family(
+        "scifi:service-panel",
+        "scifi:wall-panel",
+        &full(&[
+            ("width", Value::Float(0.9)),
+            ("height", Value::Float(1.2)),
+            ("conduits", Value::Int(3)),
+        ])
+        .with_state("vent", "1"),
+        Facing::Kit,
+    )
+}
+
+/// A terminal for a wall: the reference `scifi:terminal`, wall mounted, its screen to -Z.
+///
+/// # Errors
+///
+/// If the family refuses the request or the part does not validate.
+pub fn wall_terminal() -> Result<Part, ValidationError> {
+    from_family(
+        "scifi:wall-terminal",
+        "scifi:terminal",
+        &full(&[("mount", Value::Choice("wall".into()))]),
+        Facing::Kit,
+    )
+}
+
+/// A light strip let into a deck: the reference `scifi:floor-light`.
+///
+/// # Errors
+///
+/// If the family refuses the request or the part does not validate.
+pub fn floor_light() -> Result<Part, ValidationError> {
+    from_family(
+        "scifi:floor-light",
+        "scifi:floor-light",
+        &full(&[]),
+        Facing::Kit,
+    )
+}
+
+/// A slate to lie on a console: the reference `scifi:slate`.
+///
+/// # Errors
+///
+/// If the family refuses the request or the part does not validate.
+pub fn slate() -> Result<Part, ValidationError> {
+    from_family(
+        "scifi:pod-slate",
+        "scifi:slate",
+        &ThingRequest::seeded(3),
+        Facing::Kit,
+    )
+}
+
+/// A cable from `a` to `b` sagging `sag`, as one part: the hab pod's, from its service
+/// panel up to its ceiling.
 ///
 /// # Errors
 ///
 /// If the part does not validate.
-pub fn crate_small() -> Result<Part, ValidationError> {
-    Part::builder("scifi:crate-small")
+pub fn pod_cable() -> Result<Part, ValidationError> {
+    Part::builder("scifi:pod-cable")
         .element(
             fitting(
-                "body",
-                Geometry::chamfered_cuboid([0.8, 0.6, 0.6], 0.05)
-                    .placed(Pose::at([-0.4, 0.0, -0.3])),
-                "hull",
+                "cable",
+                crate::things::scifi_devices::cable(POD_CABLE[0], POD_CABLE[1], 0.22, 0.014),
+                "rubber",
             )
-            .uv(UvMode::Box)
-            .collision(Collision::Bounds),
+            .uv(UvMode::Intrinsic),
         )
-        .element(fitting(
-            "straps",
-            Geometry::union_all([
-                plate([0.08, 0.62, 0.62], [-0.28, -0.01, -0.31]),
-                plate([0.08, 0.62, 0.62], [0.2, -0.01, -0.31]),
-            ]),
-            "trim",
-        ))
-        .element(fitting(
-            "label",
-            luminous([0.3, 0.1, 0.02], [-0.15, 0.4, -0.32]),
-            "light",
-        ))
-        .element(fitting(
-            "lid",
-            plate([0.61, 0.04, 0.48], [-0.305, 0.575, -0.24]),
-            "trim",
-        ))
         .build()
 }
+
+/// Where the pod's cable runs from and to, in the pod's axis frame: out of the top of the
+/// service panel on the east bulkhead, up to the ceiling over the console.
+pub(crate) const POD_CABLE: [[f64; 3]; 2] = [[2.396, 0.23, -0.73], [1.7, 1.78, -0.5]];
 
 /// Every furniture part.
 ///
@@ -564,10 +593,16 @@ pub fn parts() -> Result<Vec<Part>, ValidationError> {
         stool()?,
         console()?,
         lockers()?,
+        pod_lockers()?,
         shelving()?,
         galley()?,
         holo_table()?,
         ceiling_light()?,
         crate_small()?,
+        service_panel()?,
+        wall_terminal()?,
+        floor_light()?,
+        slate()?,
+        pod_cable()?,
     ])
 }

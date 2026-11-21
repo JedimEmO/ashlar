@@ -3080,11 +3080,21 @@ fn place_pod(builder: BuildingBuilder, id: &str, ground: Pose, look: Look) -> Bu
         &["hatch", "lock-east", "lock-west"],
     ));
     let deck = POD_DECK;
+    // The bunk, galley, console and lockers stand where the kit's first cabin had them;
+    // the console and lockers turn to face the cabin, their backs to the hull. The service
+    // panel is on the east bulkhead south of its lock, the terminal on the west bulkhead
+    // over the bunk's head, and the floor lights mark the aisle.
     let furniture = [
         ("scifi:bunk", spot(-1.35, deck, 1.05, 180.0)),
         ("scifi:galley", spot(1.35, deck, 1.12, 180.0)),
-        ("scifi:console", spot(1.6, deck, -1.1, 0.0)),
-        ("scifi:lockers", spot(-1.65, deck, -1.1, 0.0)),
+        ("scifi:console", spot(1.6, deck, -1.1, 180.0)),
+        ("scifi:pod-lockers", spot(-1.65, deck, -1.1, 180.0)),
+        ("scifi:service-panel", spot(2.4, deck, -1.05, 90.0)),
+        ("scifi:wall-terminal", spot(-2.453, deck + 1.45, 1.0, 270.0)),
+        ("scifi:floor-light", spot(-0.9, deck, 0.42, 0.0)),
+        ("scifi:floor-light", spot(0.9, deck, -0.62, 0.0)),
+        ("scifi:pod-cable", Pose::default()),
+        ("scifi:pod-slate", pod_slate(spot(1.6, deck, -1.1, 180.0))),
     ];
     for (index, (part, local)) in furniture.into_iter().enumerate() {
         builder = furnish(
@@ -3097,6 +3107,18 @@ fn place_pod(builder: BuildingBuilder, id: &str, ground: Pose, look: Look) -> Bu
         );
     }
     builder
+}
+
+/// Where a slate lies on the console at `console`: on the console's `top`, a little to its
+/// left and turned off square.
+fn pod_slate(console: Pose) -> Pose {
+    let top = super::furniture::console()
+        .ok()
+        .and_then(|part| part.sockets.into_iter().find(|socket| socket.id == "top"))
+        .map_or_else(|| Pose::at([0.0, 0.79, 0.0]), |socket| socket.pose);
+    console
+        .compose(top)
+        .compose(Pose::at([0.25, 0.0, 0.0]).rotated(turn(14.0)))
 }
 
 /// Place a tube from the east bulkhead of a pod at `ground` (a pod's own

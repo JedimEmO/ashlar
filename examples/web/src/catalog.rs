@@ -331,6 +331,16 @@ pub fn describe(key: &str) -> &'static str {
         "status-strip" => "A strip of small status lights, some lit.",
         "ticking" => "Striped mattress ticking over a low plain weave.",
         "wool-twill" => "Woollen twill blanket cloth with a diagonal rib and woven stripes.",
+        "wicker" => "Round willow withies woven over stakes, each its own shade, peeled in places.",
+        "straw" => "Gold straw stems along the grain with dark gaps, loose, baled or coiled.",
+        "weathered-wood" => {
+            "Silvered timber worn to ridges and furrows, with open checks and lichen."
+        }
+        "rope" => "Laid three-strand rope, its strands twisting round at the lay.",
+        "drystone" => "Flat field stones in rough courses with deep dark voids and no mortar.",
+        "produce" => "A loaf's crust, a cheese's rind, onion skin, dried herbs or a leaf.",
+        "screen" => "Eight lit displays: text, a waveform, a map, a table and a warning.",
+        "painted-canvas" => "Eight small oil paintings under a cracked and yellowed varnish.",
         _ => "",
     }
 }

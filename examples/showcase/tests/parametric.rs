@@ -132,3 +132,246 @@ fn the_street_stays_within_its_triangle_budget() {
         "the street has {triangles} triangles at level 0, over its budget of {STREET_TRIANGLE_BUDGET}"
     );
 }
+
+/// A populated village house: its name, rooms, furnishing, building, household and
+/// placements.
+struct Populated {
+    name: String,
+    rooms: Vec<ashlar::furnish::FurnishRoom>,
+    furnished: ashlar::furnish::Furnished,
+    building: ashlar::Building,
+    household: ashlar_things::Household,
+    placements: Vec<ashlar_things::Placement>,
+}
+
+/// The four village houses, each populated for the household its seed draws, made once for
+/// every test here.
+fn populated() -> &'static [Populated] {
+    use ashlar_showcase::parametric::{
+        VILLAGE, furnished_house, populate, village_household, village_spec,
+    };
+    static HOUSES: std::sync::OnceLock<Vec<Populated>> = std::sync::OnceLock::new();
+    HOUSES.get_or_init(|| {
+        VILLAGE
+            .iter()
+            .map(|(name, size, seed)| {
+                let spec = village_spec(name, *size, *seed);
+                let household = village_household(&spec).expect("a household");
+                let (generated, furnished, building) =
+                    furnished_house(&spec).expect("the house furnishes");
+                let rooms = ashlar::layout::rooms_of(&generated);
+                let placements = populate(&rooms, &furnished, &household)
+                    .unwrap_or_else(|e| panic!("{name}: {}: {}", e.path, e.reason));
+                Populated {
+                    name: (*name).to_owned(),
+                    rooms,
+                    furnished,
+                    building,
+                    household,
+                    placements,
+                }
+            })
+            .collect()
+    })
+}
+
+/// The kit a populated house was dressed with.
+fn kit_of(house: &Populated) -> ashlar_things::Kit {
+    ashlar_showcase::things::rules::household_kit(
+        ashlar_showcase::things::Style::Village,
+        &house.household,
+    )
+}
+
+#[test]
+fn every_village_room_is_walkable_after_dressing() {
+    use ashlar_showcase::parametric::WALKER;
+    let mut wrong = Vec::new();
+    for house in populated() {
+        let kit = kit_of(house);
+        ashlar_things::check(
+            &house.placements,
+            &kit,
+            &house.building,
+            &house.furnished.rooms,
+        )
+        .unwrap_or_else(|e| panic!("{}: {}: {}", house.name, e.path, e.reason));
+        let mut walked = 0;
+        for room in &house.rooms {
+            let Some(furnished) = house.furnished.rooms.iter().find(|r| r.id == room.id) else {
+                continue;
+            };
+            walked += 1;
+            if let Err(e) = ashlar_things::walkable(
+                room,
+                furnished,
+                &house.furnished.parts,
+                &house.placements,
+                &kit,
+                WALKER[0],
+                WALKER[1],
+            ) {
+                wrong.push(format!("{}: {}: {}", house.name, e.path, e.reason));
+            }
+        }
+        println!(
+            "{} ({}, wealth {:.2}, tidiness {:.2}): {} things, {walked} rooms walkable",
+            house.name,
+            house.household.occupation,
+            house.household.wealth,
+            house.household.tidiness,
+            house.placements.len()
+        );
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn no_dressed_thing_overlaps_another_past_two_millimetres() {
+    use ashlar_showcase::parametric::OVERLAP;
+    let mut wrong = Vec::new();
+    for house in populated() {
+        let found = ashlar_things::overlaps(&house.placements, &kit_of(house), OVERLAP);
+        println!("{}: {} overlapping pairs", house.name, found.len());
+        for (a, b, depth) in found {
+            wrong.push(format!("{}: {a} and {b}, {depth:.4} m", house.name));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn no_dressed_thing_passes_into_a_wall_past_five_millimetres() {
+    use ashlar_showcase::parametric::INTO_WALL;
+    let mut wrong = Vec::new();
+    for house in populated() {
+        let found = ashlar_things::outside_rooms(
+            &house.placements,
+            &house.rooms,
+            &kit_of(house),
+            INTO_WALL,
+        );
+        println!("{}: {} things in a wall", house.name, found.len());
+        for (id, depth) in found {
+            wrong.push(format!("{}: {id}, {depth:.4} m", house.name));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn dressing_a_house_twice_gives_the_same_placements() {
+    use ashlar_showcase::parametric::{furnished_house, populate};
+    let house = &populated()[1];
+    let spec = ashlar_showcase::parametric::village_spec(
+        &house.name,
+        ashlar_showcase::parametric::VILLAGE[1].1,
+        ashlar_showcase::parametric::VILLAGE[1].2,
+    );
+    let (generated, furnished, _) = furnished_house(&spec).expect("the house furnishes");
+    let again = populate(
+        &ashlar::layout::rooms_of(&generated),
+        &furnished,
+        &house.household,
+    )
+    .expect("the house dresses");
+    assert!(again.len() > 40, "{} things", again.len());
+    assert_eq!(again, house.placements);
+}
+
+/// The weaver's living room has its spinning wheel and the smallholder's untidy rooms their
+/// clutter; the tidy clerk has neither, and the baker's kitchen corner has more flour sacks.
+/// Each household is set by hand on each of the four houses.
+#[test]
+fn a_households_occupation_shows_in_its_rooms() {
+    use ashlar_showcase::parametric::{VILLAGE, furnished_house, populate, village_spec};
+    use ashlar_things::{Household, Placement, Source};
+    let count = |placements: &[Placement], keep: &dyn Fn(&Placement) -> bool| {
+        placements.iter().filter(|p| keep(p)).count()
+    };
+    let rule = |name: &'static str| move |p: &Placement| p.source == Source::Rule(name.into());
+    let wheel = |p: &Placement| p.family == "village:spinning-wheel";
+    let mut totals = std::collections::BTreeMap::<(&str, &str), usize>::new();
+    for (name, size, seed) in VILLAGE {
+        let spec = village_spec(name, size, seed);
+        let (generated, furnished, _) = furnished_house(&spec).expect("the house furnishes");
+        let rooms = ashlar::layout::rooms_of(&generated);
+        for household in [
+            Household::new("weaver", 0.5, 0.5, seed),
+            Household::new("smallholder", 0.2, 0.3, seed),
+            Household::new("clerk", 0.8, 0.9, seed),
+            Household::new("baker", 0.6, 0.7, seed),
+        ] {
+            let placements = populate(&rooms, &furnished, &household)
+                .unwrap_or_else(|e| panic!("{name}: {}: {}", e.path, e.reason));
+            let occupation: &str = match household.occupation.as_str() {
+                "weaver" => "weaver",
+                "smallholder" => "smallholder",
+                "clerk" => "clerk",
+                _ => "baker",
+            };
+            *totals.entry((occupation, "wheel")).or_default() += count(&placements, &wheel);
+            *totals.entry((occupation, "untidy")).or_default() +=
+                count(&placements, &rule("untidy"));
+            *totals.entry((occupation, "sacks")).or_default() +=
+                count(&placements, &rule("kitchen-sacks"));
+        }
+    }
+    println!("{totals:?}");
+    // A rule's chance is scaled by the household's density, so a weaver's wheel stands in
+    // three living rooms in four, not every one.
+    assert!(
+        totals[&("weaver", "wheel")] >= 2,
+        "the weavers have no wheels"
+    );
+    assert_eq!(totals[&("clerk", "wheel")], 0, "a clerk has a wheel");
+    assert!(
+        totals[&("smallholder", "untidy")] >= 2,
+        "the smallholders are tidy"
+    );
+    assert_eq!(totals[&("clerk", "untidy")], 0, "a clerk is untidy");
+    assert_eq!(totals[&("baker", "untidy")], 0, "a baker is untidy");
+    assert!(
+        totals[&("baker", "sacks")] > totals[&("clerk", "sacks")],
+        "the bakers' kitchens have {} sacks, the clerks' {}",
+        totals[&("baker", "sacks")],
+        totals[&("clerk", "sacks")]
+    );
+}
+
+/// The four populated houses, every thing merged, mesh with no two faces of different
+/// materials fighting for depth.
+#[test]
+fn the_populated_village_houses_mesh_with_no_coplanar_overlap() {
+    use ashlar::ThingMeta;
+    use ashlar_things::{Disposition, Placement};
+    let merged = |_: &Placement, _: &ThingMeta| Disposition::Merged;
+    for house in populated() {
+        let kit = kit_of(house);
+        let mut placements = house.placements.clone();
+        ashlar_showcase::things::rules::merged_detail(&mut placements, &kit, &|_, _| true);
+        let dressed = ashlar_things::apply(
+            house.building.clone(),
+            &placements,
+            &kit,
+            &house.rooms,
+            "things",
+            &merged,
+        )
+        .unwrap_or_else(|e| panic!("{}: {}: {}", house.name, e.path, e.reason));
+        let meshed = mesh_building(&dressed.building, &ManifoldMesher::default())
+            .unwrap_or_else(|e| panic!("{}: {e}", house.name));
+        let overlaps: Vec<String> = meshed
+            .coplanar_overlaps()
+            .iter()
+            .filter(|o| !o.same_binding())
+            .map(|o| format!("{} and {} at {:.3}", o.first, o.second, o.point))
+            .collect();
+        assert!(
+            overlaps.is_empty(),
+            "{}:\n{}",
+            house.name,
+            overlaps.join("\n")
+        );
+    }
+}

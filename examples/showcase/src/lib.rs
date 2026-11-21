@@ -16,6 +16,10 @@ pub mod library;
 pub mod materials;
 pub mod organic;
 pub mod parametric;
+/// The populate gallery's scenes; declared here until `things/mod.rs` declares it as
+/// `things::scenes`.
+#[path = "things/scenes.rs"]
+pub mod scenes;
 pub mod scifi;
 pub mod sheet;
 pub mod things;
@@ -99,12 +103,21 @@ pub enum Scene {
     /// The reference sci-fi things in a cabin: a sleep pod and a bunk, cargo cases, slates
     /// and rows of cartridges.
     ThingsScifi,
+    /// A kitchen corner full of a kitchen's things: a range with a kettle, a dresser of ware,
+    /// a shelf of crocks, a worktable with a board, bread and cheese, sacks and a churn.
+    ThingsKitchen,
+    /// A yard on a 1:6 slope, a fence style along each side with a gate, and a yard's things.
+    ThingsYard,
+    /// A keep's guard room: weapon racks, shields, torches, a brazier and a long table.
+    ThingsKeep,
+    /// A hab cabin with every sci-fi family and a railing along its deck's edge.
+    ThingsHab,
 }
 
 impl Scene {
     /// Every scene: the name the preview and the content step use, the scene,
     /// and a heading for the gallery.
-    pub const ALL: [(&'static str, Self, &'static str); 31] = [
+    pub const ALL: [(&'static str, Self, &'static str); 35] = [
         ("basic", Self::Basic, "Primitive fixture"),
         ("facade", Self::Facade, "Facade bay"),
         ("entrance", Self::Entrance, "Service entrance"),
@@ -183,6 +196,26 @@ impl Scene {
             "things-scifi",
             Self::ThingsScifi,
             "Sci-fi things: a pod, a bunk, cargo cases, slates and cartridges",
+        ),
+        (
+            "things-kitchen",
+            Self::ThingsKitchen,
+            "Kitchen things: a range, a dresser, crocks, bread and sacks",
+        ),
+        (
+            "things-yard",
+            Self::ThingsYard,
+            "Yard things on a slope: four fences, a well, a woodpile and a cart",
+        ),
+        (
+            "things-keep",
+            Self::ThingsKeep,
+            "Keep things: racks, shields, torches, a brazier and a long table",
+        ),
+        (
+            "things-hab",
+            Self::ThingsHab,
+            "Hab things: every sci-fi family and a deck railing",
         ),
     ];
 
@@ -581,6 +614,10 @@ pub fn building(scene: Scene) -> Result<Building, ValidationError> {
         Scene::VillageHouses => return parametric::village_houses(),
         Scene::ThingsVillage => return things::gallery::village_scene(),
         Scene::ThingsScifi => return things::gallery::scifi_scene(),
+        Scene::ThingsKitchen => return scenes::things_kitchen(),
+        Scene::ThingsYard => return scenes::things_yard(),
+        Scene::ThingsKeep => return scenes::things_keep(),
+        Scene::ThingsHab => return scenes::things_hab(),
         Scene::Basic => return example::building(),
         Scene::ScifiKit => return scifi::kit_scene(),
         Scene::ScifiOutpost => return scifi::outpost(),

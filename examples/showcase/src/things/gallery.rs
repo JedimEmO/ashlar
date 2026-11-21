@@ -21,7 +21,7 @@ use std::sync::Arc;
 use ashlar::{Building, Instance, LodPolicy, Part, Pose, ValidationError};
 use ashlar_things::{Family, ThingRequest};
 
-use super::{BINDINGS, families};
+use super::{bindings, families};
 
 /// One picture of a sheet.
 #[derive(Clone, Debug, PartialEq)]
@@ -116,7 +116,7 @@ pub fn building(id: &str, things: Vec<(Part, Pose)>) -> Result<Building, Validat
             .instance(Instance::new(format!("thing-{k}"), &part.id).placed(pose))
             .part(part);
     }
-    for (slot, key) in BINDINGS {
+    for (slot, key) in bindings() {
         if slots.contains(slot) {
             builder = builder.material(slot, key);
         }
@@ -512,7 +512,7 @@ pub fn village_scene() -> Result<Building, ValidationError> {
             .instance(Instance::new(id, &part.id).placed(root.compose(pose)))
             .part(part);
     }
-    let mut palette: Vec<(&str, &str)> = BINDINGS.to_vec();
+    let mut palette: Vec<(&str, &str)> = bindings();
     palette.extend([
         ("floor", "library:wood-floor"),
         ("timber_frame", "showcase:furniture-oak"),
@@ -694,8 +694,11 @@ pub fn scifi_scene() -> Result<Building, ValidationError> {
             .instance(Instance::new(id, &part.id).placed(root.compose(pose)))
             .part(part);
     }
-    for (slot, key) in BINDINGS.iter().chain(crate::scifi::PALETTE.iter()) {
-        builder = builder.material(*slot, *key);
+    for (slot, key) in bindings()
+        .into_iter()
+        .chain(crate::scifi::PALETTE.iter().copied())
+    {
+        builder = builder.material(slot, key);
     }
     let building = builder.build()?;
     let kit = super::kit(super::Style::Scifi);

@@ -27,7 +27,8 @@ use ashlar::{
 };
 
 use crate::furnishings::{
-    bookshelf, hearth_fireplace, refectory_table_set, storage_chest, wooden_bed,
+    Hand, HandHeap, Param, bookcase_where, catalogue_piece, chest_where, hearth_fireplace,
+    table_where,
 };
 
 /// Ground finished floor elevation above grade.
@@ -647,16 +648,17 @@ pub fn building() -> Result<Building, ValidationError> {
     .zone(ZoneId::Room("landing".into()))
     .build()?;
 
-    // Interior furniture parts, tagged `.interior()` and bound to their room zones.
-    let hall_table = refectory_table_set("cottage:hall-table", "hall")?;
-    let hall_chest = storage_chest("cottage:hall-chest", "hall")?;
+    // Interior furniture: the household catalogue's pieces, interior and bound to their
+    // room zones, standing where the cottage's first furniture stood.
+    let hall_table = catalogue_piece("table-set", "cottage:hall-table", "hall")?;
+    let hall_chest = catalogue_piece("chest", "cottage:hall-chest", "hall")?;
     let parlour_hearth = hearth_fireplace("cottage:parlour-hearth", "parlour")?;
-    let parlour_shelf = bookshelf("cottage:parlour-shelf", "parlour")?;
-    let pantry_chest = storage_chest("cottage:pantry-chest", "pantry")?;
-    let landing_shelf = bookshelf("cottage:landing-shelf", "landing")?;
-    let chamber_bed = wooden_bed("cottage:chamber-bed", "chamber")?;
-    let chamber_chest = storage_chest("cottage:chamber-chest", "chamber")?;
-    let garret_shelf = bookshelf("cottage:garret-shelf", "garret")?;
+    let parlour_shelf = catalogue_piece("bookshelf", "cottage:parlour-shelf", "parlour")?;
+    let pantry_chest = catalogue_piece("chest", "cottage:pantry-chest", "pantry")?;
+    let landing_shelf = catalogue_piece("bookshelf", "cottage:landing-shelf", "landing")?;
+    let chamber_bed = catalogue_piece("bed", "cottage:chamber-bed", "chamber")?;
+    let chamber_chest = catalogue_piece("chest", "cottage:chamber-chest", "chamber")?;
+    let garret_shelf = catalogue_piece("bookshelf", "cottage:garret-shelf", "garret")?;
 
     let (sin, cos, tan) = pitch();
     let eave_y = EAVE_Y + (TILE_T + DECK_T) / cos - EAVES * tan;
@@ -708,6 +710,14 @@ pub fn building() -> Result<Building, ValidationError> {
         .material("book_blue", "showcase:book-blue")
         .material("embers", "showcase:embers")
         .material("coals", "showcase:coals")
+        .material("lamp", "showcase:lamp-glow");
+    // The things' own materials, where the cottage binds the slot to nothing of its own.
+    for (slot, key) in crate::things::bindings() {
+        if !COTTAGE_SLOTS.contains(&slot) {
+            builder = builder.material(slot, key);
+        }
+    }
+    let mut builder = builder
         .storey(ground)
         .storey(upper)
         .into_builder()?
@@ -818,13 +828,15 @@ pub fn building() -> Result<Building, ValidationError> {
         .part(hall_table)
         .instance(
             Instance::new("hall_table", "cottage:hall-table")
-                .placed(Pose::at([3.35, GROUND_Y, 3.05]).rotated(DQuat::from_rotation_y(FRAC_PI_2)))
+                .placed(table_where(
+                    Pose::at([3.35, GROUND_Y, 3.05]).rotated(DQuat::from_rotation_y(FRAC_PI_2)),
+                ))
                 .group("ground"),
         )
         .part(hall_chest)
         .instance(
             Instance::new("hall_chest", "cottage:hall-chest")
-                .placed(Pose::at([1.85, GROUND_Y, 6.55]))
+                .placed(chest_where(Pose::at([1.85, GROUND_Y, 6.55])))
                 .group("ground"),
         )
         .part(parlour_hearth)
@@ -838,20 +850,22 @@ pub fn building() -> Result<Building, ValidationError> {
         .part(parlour_shelf)
         .instance(
             Instance::new("parlour_shelf", "cottage:parlour-shelf")
-                .placed(Pose::at([6.35, GROUND_Y, 3.60]))
+                .placed(bookcase_where(Pose::at([6.35, GROUND_Y, 3.60])))
                 .group("ground"),
         )
         .part(pantry_chest)
         .instance(
             Instance::new("pantry_chest", "cottage:pantry-chest")
-                .placed(Pose::at([8.85, GROUND_Y, 4.75]).rotated(DQuat::from_rotation_y(FRAC_PI_2)))
+                .placed(chest_where(
+                    Pose::at([8.85, GROUND_Y, 4.75]).rotated(DQuat::from_rotation_y(FRAC_PI_2)),
+                ))
                 .group("ground"),
         )
         // Upper-floor interior furnishings
         .part(landing_shelf)
         .instance(
             Instance::new("landing_shelf", "cottage:landing-shelf")
-                .placed(Pose::at([3.55, UPPER_Y, 6.50]))
+                .placed(bookcase_where(Pose::at([3.55, UPPER_Y, 6.50])))
                 .group("upper"),
         )
         .part(chamber_bed)
@@ -865,17 +879,441 @@ pub fn building() -> Result<Building, ValidationError> {
         .part(chamber_chest)
         .instance(
             Instance::new("chamber_chest", "cottage:chamber-chest")
-                .placed(Pose::at([7.15, UPPER_Y, 3.74]))
+                .placed(chest_where(Pose::at([7.15, UPPER_Y, 3.74])))
                 .group("upper"),
         )
         .part(garret_shelf)
         .instance(
             Instance::new("garret_shelf", "cottage:garret-shelf")
-                .placed(Pose::at([6.10, UPPER_Y, 4.54]).rotated(DQuat::from_rotation_y(PI)))
+                .placed(bookcase_where(
+                    Pose::at([6.10, UPPER_Y, 4.54]).rotated(DQuat::from_rotation_y(PI)),
+                ))
                 .group("upper"),
         );
 
-    builder.build()
+    dressed(builder.build()?)
+}
+
+/// The slots the cottage binds to materials of its own; every other slot a thing wears takes
+/// the things' binding.
+const COTTAGE_SLOTS: [&str; 24] = [
+    "facade",
+    "structure",
+    "stone_plinth",
+    "chimney_brick",
+    "timber_frame",
+    "frame_oak",
+    "door",
+    "plaster",
+    "ceiling",
+    "wood_floor",
+    "stone_floor",
+    "trim",
+    "sill",
+    "reveal",
+    "metal",
+    "glass",
+    "glass_far",
+    "roof",
+    "linen",
+    "book_red",
+    "book_blue",
+    "embers",
+    "coals",
+    "lamp",
+];
+
+/// A square stool a candlestick stands on: its seat's top 0.42 m up, 0.32 m across.
+const STOOL: [(&str, Param); 3] = [
+    ("form", Param::Choice("square")),
+    ("height", Param::Float(0.42)),
+    ("seat", Param::Float(0.32)),
+];
+
+/// Ground floor, upper floor.
+const G: f64 = GROUND_Y;
+const U: f64 = UPPER_Y;
+
+/// What the cottage's rooms are dressed with by hand, room by room: a peg rail with a cloak
+/// and a bench under it, a basket and a broom in the hall; fire irons and a log basket by the
+/// parlour's hearth, candlesticks on its mantel, a picture, a stool and a rug; a shelf of
+/// crocks, a barrel with a cheese on its lid, a churn, onion strings and herbs in the pantry; a
+/// picture on the landing; a rug, a peg rail, a stool and a candlestick in the chamber; a
+/// spinning wheel, a crate and a basket in the garret. Each stands in its room's frame of the
+/// building, its back to the wall it names.
+pub const COTTAGE_THINGS: [Hand; 25] = [
+    // The hall: a peg rail and a bench under it on the back wall, east of the back door.
+    Hand::new(
+        "hall-pegs",
+        "village:peg-rail",
+        "hall",
+        [4.67, G + 1.6, 7.0],
+        180.0,
+        3,
+    ),
+    Hand::new(
+        "hall-bench",
+        "village:bench",
+        "hall",
+        [4.67, G, 7.0],
+        180.0,
+        4,
+    )
+    .params(&[("length", Param::Float(1.0))]),
+    Hand::new(
+        "hall-basket",
+        "village:basket",
+        "hall",
+        [2.75, G, 6.97],
+        190.0,
+        5,
+    ),
+    // The parlour: the hearth's irons and logs, two candlesticks on its mantel's ledge.
+    Hand::new(
+        "parlour-irons",
+        "village:fire-irons",
+        "parlour",
+        [9.56, G, 0.85],
+        -90.0,
+        6,
+    ),
+    Hand::new(
+        "parlour-logs",
+        "village:log-basket",
+        "parlour",
+        [9.58, G, 3.55],
+        -90.0,
+        7,
+    ),
+    Hand::new(
+        "parlour-candle-0",
+        "village:candlestick",
+        "parlour",
+        [9.01, G + 1.18, 1.55],
+        -90.0,
+        8,
+    ),
+    Hand::new(
+        "parlour-candle-1",
+        "village:candlestick",
+        "parlour",
+        [9.01, G + 1.18, 2.65],
+        -90.0,
+        9,
+    ),
+    Hand::new(
+        "parlour-picture",
+        "village:picture",
+        "parlour",
+        [8.6, G + 1.45, 4.13],
+        180.0,
+        10,
+    )
+    .params(&[("cell", Param::Int(1))]),
+    Hand::new(
+        "parlour-stool",
+        "village:stool",
+        "parlour",
+        [8.2, G, 3.3],
+        15.0,
+        11,
+    ),
+    Hand::new(
+        "parlour-rug",
+        "village:rug",
+        "parlour",
+        [7.55, G, 1.475],
+        0.0,
+        12,
+    )
+    .params(&[("width", Param::Float(1.8)), ("depth", Param::Float(1.25))]),
+    // The pantry: a shelf over a barrel on the back wall, a churn in the corner, herbs and
+    // onions hung up, a cheese on the barrel's lid.
+    Hand::new(
+        "pantry-shelf",
+        "village:shelf",
+        "pantry",
+        [6.1, G + 1.55, 7.0],
+        180.0,
+        13,
+    ),
+    Hand::new(
+        "pantry-barrel",
+        "village:barrel",
+        "pantry",
+        [6.35, G, 7.0],
+        180.0,
+        14,
+    )
+    .params(&[
+        ("size", Param::Choice("barrel")),
+        ("weathered", Param::Bool(false)),
+    ]),
+    Hand::new(
+        "pantry-cheese",
+        "village:cheese",
+        "pantry",
+        [0.0; 3],
+        180.0,
+        15,
+    )
+    .params(&[("diameter", Param::Float(0.22))])
+    .states(&[("cut", "wedge")])
+    .on("pantry-barrel", "top"),
+    Hand::new(
+        "pantry-churn",
+        "village:butter-churn",
+        "pantry",
+        [5.72, G, 7.0],
+        180.0,
+        16,
+    ),
+    Hand::new(
+        "pantry-herbs",
+        "village:herb-bundle",
+        "pantry",
+        [6.74, G + 1.3, 7.0],
+        180.0,
+        17,
+    ),
+    Hand::new(
+        "pantry-onions-0",
+        "village:onion-string",
+        "pantry",
+        [9.6, G + 1.25, 6.42],
+        -90.0,
+        18,
+    ),
+    Hand::new(
+        "pantry-onions-1",
+        "village:onion-string",
+        "pantry",
+        [9.6, G + 1.25, 6.66],
+        -90.0,
+        19,
+    ),
+    // The landing: a picture on the partition.
+    Hand::new(
+        "landing-picture",
+        "village:picture",
+        "landing",
+        [4.43, U + 1.5, 3.9],
+        -90.0,
+        20,
+    )
+    .params(&[("cell", Param::Int(4))]),
+    // The chamber: a rug, a peg rail on the partition, a stool by the bed with a candlestick.
+    Hand::new(
+        "chamber-rug",
+        "village:rug",
+        "chamber",
+        [6.5, U, 1.375],
+        0.0,
+        21,
+    )
+    .params(&[("width", Param::Float(1.8)), ("depth", Param::Float(1.25))]),
+    Hand::new(
+        "chamber-pegs",
+        "village:peg-rail",
+        "chamber",
+        [4.57, U + 1.6, 3.4],
+        90.0,
+        22,
+    ),
+    Hand::new(
+        "chamber-stool",
+        "village:stool",
+        "chamber",
+        [7.2, U, 2.98],
+        0.0,
+        23,
+    )
+    .params(&STOOL),
+    Hand::new(
+        "chamber-candle",
+        "village:candlestick",
+        "chamber",
+        [7.2, U + 0.421, 3.08],
+        0.0,
+        24,
+    ),
+    // The garret: a spinning wheel by the back wall, a crate, a basket.
+    Hand::new(
+        "garret-wheel",
+        "village:spinning-wheel",
+        "garret",
+        [5.3, U, 7.0],
+        180.0,
+        25,
+    ),
+    Hand::new(
+        "garret-crate",
+        "village:crate",
+        "garret",
+        [9.1, U, 7.0],
+        180.0,
+        26,
+    )
+    .params(&[
+        ("width", Param::Float(0.8)),
+        ("depth", Param::Float(0.6)),
+        ("height", Param::Float(0.5)),
+        ("stack", Param::Int(1)),
+    ]),
+    Hand::new(
+        "garret-basket",
+        "village:basket",
+        "garret",
+        [8.0, U, 4.62],
+        0.0,
+        27,
+    ),
+];
+
+/// What the cottage piles and leans by hand: sacks in two piles in the pantry, a broom in the
+/// hall's corner by the front door.
+pub const COTTAGE_HEAPS: [HandHeap; 3] = [
+    HandHeap {
+        id: "pantry-sacks-0",
+        room: "pantry",
+        roles: &[("sack", 1.0)],
+        count: [3, 3],
+        how: "pile",
+        at: [8.79, G, 6.7],
+        yaw: 180.0,
+        size: [1.6, 0.6],
+        seed: 31,
+    },
+    HandHeap {
+        id: "pantry-sacks-1",
+        room: "pantry",
+        roles: &[("sack", 1.0)],
+        count: [2, 3],
+        how: "pile",
+        at: [9.3, G, 5.72],
+        yaw: -90.0,
+        size: [0.9, 0.6],
+        seed: 32,
+    },
+    HandHeap {
+        id: "hall-broom",
+        room: "hall",
+        roles: &[("broom", 1.0)],
+        count: [1, 1],
+        how: "lean",
+        at: [5.15, G, 0.15],
+        yaw: 0.0,
+        size: [0.3, 0.3],
+        seed: 33,
+    },
+];
+
+/// The cottage's rooms as the things see them: plan rings (room lines), floors and the merge
+/// group each storey's things go in.
+#[must_use]
+pub fn rooms() -> Vec<ashlar::furnish::FurnishRoom> {
+    use ashlar::furnish::{FurnishRoom, RoomKind};
+    let room = |id: &str, kind, [x0, z0]: [f64; 2], [x1, z1]: [f64; 2], upper: bool| FurnishRoom {
+        id: id.into(),
+        kind,
+        group: Some(if upper { "upper" } else { "ground" }.into()),
+        ring: vec![[x0, z0], [x1, z0], [x1, z1], [x0, z1]],
+        floor: if upper { UPPER_Y } else { GROUND_Y },
+        height: if upper { UPPER_CLEAR } else { GROUND_CLEAR },
+        openings: Vec::new(),
+    };
+    vec![
+        room("hall", RoomKind::Hall, [0.0, 0.0], [5.4, D], false),
+        room("parlour", RoomKind::Living, [5.4, 0.0], [W, 4.2], false),
+        room("pantry", RoomKind::Store, [5.4, 4.2], [W, D], false),
+        room("landing", RoomKind::Hall, [0.0, 0.0], [4.5, D], true),
+        room("chamber", RoomKind::Bedroom, [4.5, 0.0], [W, 4.2], true),
+        room("garret", RoomKind::Store, [4.5, 4.2], [W, D], true),
+    ]
+}
+
+/// Every thing the cottage is dressed with, before it is merged: the hand table and heaps,
+/// books on the parlour's and the landing's shelves, the hall table laid, and what the things
+/// hold.
+///
+/// # Errors
+///
+/// What a family, an arrangement or a socket refuses.
+pub fn things(building: &Building) -> Result<Vec<ashlar_things::Placement>, ValidationError> {
+    use crate::things::{self, Style};
+    use ashlar_things::{Dressing, SurfaceRequest, dress_contents, on_surface};
+    let kit = things::kit(Style::Village);
+    let rules = things::rules(Style::Village);
+    let arrangement = |id: &str| {
+        rules
+            .iter()
+            .find(|rule| rule.id == id)
+            .map(|rule| rule.arrangement.clone())
+            .expect("a reference rule")
+    };
+    let mut placements = crate::furnishings::hand_placements(&COTTAGE_THINGS, &kit);
+    for heap in &COTTAGE_HEAPS {
+        placements.extend(heap.placements(&kit)?);
+    }
+    let mut seed = 50;
+    let mut surface = |host: &str, socket: &str, rule: &str| -> Result<Vec<_>, ValidationError> {
+        seed += 1;
+        on_surface(
+            building,
+            &SurfaceRequest {
+                id: rule.into(),
+                host: host.into(),
+                socket: socket.into(),
+                arrangement: arrangement(rule),
+                tidiness: 0.6,
+                seed,
+            },
+            &kit,
+        )
+    };
+    // Books on the shelves at eye height: a full bookcase is two hundred books, and the
+    // cottage's triangles are better spent on its rooms.
+    for (shelf, k) in [
+        ("parlour_shelf", 1),
+        ("parlour_shelf", 2),
+        ("landing_shelf", 2),
+    ] {
+        placements.extend(surface(shelf, &format!("shelf-{k}"), "shelf-books")?);
+    }
+    placements.extend(surface("hall_table", "top", "table-settings")?);
+    let household = ashlar_things::Household::new("weaver", 0.5, 0.55, 12);
+    let dressing = Dressing {
+        density: 1.0,
+        tidiness: 0.6,
+        seed: 12,
+    };
+    let contents = dress_contents(
+        &placements,
+        &things::rules::content_rules(Style::Village, &household),
+        &kit,
+        &dressing,
+    )?;
+    placements.extend(contents);
+    Ok(crate::parametric::uncrowded(placements, &rooms(), &kit))
+}
+
+/// The cottage with its things merged into it.
+fn dressed(building: Building) -> Result<Building, ValidationError> {
+    use crate::things::{self, Style};
+    use ashlar_things::{Disposition, Placement, apply, check};
+    let kit = things::kit(Style::Village);
+    let mut placements = things(&building)?;
+    // Held to the rooms as a furnisher would have left them: each door's swing and approach
+    // kept clear.
+    check(
+        &placements,
+        &kit,
+        &building,
+        &crate::parametric::hand_furnished(&building, &rooms()),
+    )?;
+    things::rules::merged_detail(&mut placements, &kit, &|_, _| true);
+    let merged = |_: &Placement, _: &ashlar::ThingMeta| Disposition::Merged;
+    Ok(apply(building, &placements, &kit, &rooms(), "things", &merged)?.building)
 }
 
 /// The rotation that lays a slope part's `+X` along the eave (`eave`) and its

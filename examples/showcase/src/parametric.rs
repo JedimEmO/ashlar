@@ -10,6 +10,7 @@
 //! [`FootprintRoof`] with a hole in it, because the solver does not cut holed lots yet.
 
 use crate::household::Household;
+use crate::things::rules::{self, OCCUPATIONS};
 use crate::things::{self, Style};
 use ashlar::footprint::Footprint;
 use ashlar::furnish::Furnished;
@@ -23,7 +24,10 @@ use ashlar::{
     Building, BuildingBuilder, DoorSpec, Floorplan, Instance, MergeGroup, Pose, RoomSpec,
     StoreyPlan, ThingMeta, ValidationError, WindowSpec, ZoneId,
 };
-use ashlar_things::{Disposition, Dressed, Dressing, Placement, apply, check, dress};
+use ashlar_things::{
+    Disposition, Dressed, Dressing, Placement, apply, check, dress, dress_contents, dress_floors,
+    dress_walls, outside_rooms, overlaps, walkable,
+};
 
 /// How far apart the lots stand along the street.
 const SPACING: f64 = 30.0;
@@ -437,7 +441,7 @@ fn village_palette(name: &str) -> Vec<(&'static str, &'static str)> {
     ];
     // The furniture's own oak and the things' materials; the trim keeps its dark oak, and
     // the house's iron its forged iron.
-    for (slot, key) in things::BINDINGS {
+    for (slot, key) in things::bindings() {
         if !palette.iter().any(|(bound, _)| *bound == slot) {
             palette.push((slot, key));
         }
@@ -510,6 +514,389 @@ pub fn dressed_house(
     Ok((generated, furnished, placements, dressed))
 }
 
+/// How wide a walker is, and the highest step it takes, metres: what [`walkable`] holds every
+/// populated room to.
+pub const WALKER: [f64; 2] = [0.30, 0.40];
+/// How far two dressed things may pass into each other, metres.
+pub const OVERLAP: f64 = 0.002;
+/// How far a dressed thing may pass into a room's wall, metres.
+pub const INTO_WALL: f64 = 0.005;
+
+/// How tall a portal is before it is a doorway that keeps floor clear, metres: a window is not.
+const DOOR_LEAF: f64 = 1.5;
+/// How far a door's approach reaches into its room, metres, as the furnisher keeps it.
+const DOOR_APPROACH: f64 = 0.9;
+
+/// The furnishing a hand-authored building's rooms would have been given, read back from the
+/// building: what [`check`] and [`walkable`] hold a hand dressing to.
+///
+/// A piece is each element of an instance a walker collides with, or the whole of a part with
+/// none, that fits within 5 cm of a room's ring, stands on its floor and rises more than 5 cm
+/// over it; its footprint is its bounds turned with the instance.
+/// A doorway is a portal cutter on a room's floor taller than `DOOR_LEAF`: on each side of it
+/// that lies in a room, the floor as deep as the doorway is wide, and at least
+/// `DOOR_APPROACH`, is kept out (an inward leaf's swing and the approach), and the point
+/// `DOOR_APPROACH` in from its middle is the room's approach point.
+#[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one thing, built part by part in order"
+)]
+pub fn hand_furnished(
+    building: &Building,
+    rooms: &[ashlar::furnish::FurnishRoom],
+) -> Vec<ashlar::furnish::FurnishedRoom> {
+    use ashlar::furnish::{FurnishedRoom, Placed};
+    use ashlar::glam::DVec2;
+    let rings: Vec<Vec<DVec2>> = rooms
+        .iter()
+        .map(|room| room.ring.iter().copied().map(DVec2::from_array).collect())
+        .collect();
+    let mut out: Vec<FurnishedRoom> = rooms
+        .iter()
+        .map(|room| FurnishedRoom {
+            id: room.id.clone(),
+            placed: Vec::new(),
+            keep_out: Vec::new(),
+            approach: Vec::new(),
+            missing: Vec::new(),
+        })
+        .collect();
+    let plan = |p: DVec3| DVec2::new(p.x, p.z);
+    for instance in &building.recipe().instances {
+        // A thing merged in is no piece of furniture.
+        let Some(part) = building
+            .part(&instance.part)
+            .filter(|part| !part.id.starts_with("thing:"))
+        else {
+            continue;
+        };
+        // The boxes of what stands still, in part space: each element a walker collides with,
+        // or, for a part with none, all of it. A porch's sides are two boxes, not one over the
+        // way through it.
+        let still = part
+            .elements
+            .iter()
+            .filter(|element| element.joint.is_none());
+        let solid: Vec<[DVec3; 2]> = still
+            .clone()
+            .filter(|element| element.collision != ashlar::Collision::None)
+            .filter_map(|element| element.geometry.bounds())
+            .collect();
+        let boxes = if solid.is_empty() {
+            still
+                .filter_map(|element| element.geometry.bounds())
+                .reduce(|[a, b], [c, d]| [a.min(c), b.max(d)])
+                .into_iter()
+                .collect()
+        } else {
+            solid
+        };
+        for [lo, hi] in boxes {
+            let footprint = [[lo.x, lo.z], [hi.x, lo.z], [hi.x, hi.z], [lo.x, hi.z]]
+                .map(|[x, z]| plan(instance.pose.transform_point(DVec3::new(x, lo.y, z))));
+            let (base, top) = (
+                instance.pose.translation.y + lo.y,
+                instance.pose.translation.y + hi.y,
+            );
+            let area = (hi.x - lo.x) * (hi.z - lo.z);
+            for ((room, ring), furnished) in rooms.iter().zip(&rings).zip(&mut out) {
+                let on_floor = (base - room.floor).abs() < 0.3 && top > room.floor + 0.05;
+                let within = footprint.iter().all(|p| in_ring(ring, *p, 0.05));
+                if on_floor && within && area < 0.5 * ring_area(ring) {
+                    furnished.placed.push(Placed {
+                        item: instance.part.clone(),
+                        room: room.id.clone(),
+                        instance: instance.id.clone(),
+                        part: instance.part.clone(),
+                        pose: instance.pose,
+                        footprint: footprint.map(|p| p.to_array()),
+                    });
+                }
+            }
+        }
+        // Each doorway: a portal's cutter standing on a room's floor and tall enough to walk
+        // through, kept clear on each side that lies in a room.
+        for element in &part.elements {
+            let mut cut = Vec::new();
+            portal_boxes(&element.geometry, instance.pose, &mut cut);
+            for corners in cut {
+                let (foot, head) = corners
+                    .iter()
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+                        (lo.min(p.y), hi.max(p.y))
+                    });
+                if head - foot < DOOR_LEAF {
+                    continue;
+                }
+                // The bottom face, in order round it: its long side is the doorway's width,
+                // its short one the wall's depth.
+                let quad = [0, 1, 5, 4].map(|k| plan(corners[k]));
+                let (first, second) = (quad[1] - quad[0], quad[3] - quad[0]);
+                let (along, across) = if first.length() >= second.length() {
+                    (first, second)
+                } else {
+                    (second, first)
+                };
+                let (width, deep) = (along.length(), across.length());
+                let (along, across) = (along.normalize_or(DVec2::X), across.normalize_or(DVec2::Y));
+                let middle = quad.iter().copied().sum::<DVec2>() * 0.25;
+                for ((room, ring), furnished) in rooms.iter().zip(&rings).zip(&mut out) {
+                    if (foot - room.floor).abs() > 0.3 {
+                        continue;
+                    }
+                    for side in [1.0, -1.0] {
+                        let normal = across * side;
+                        let face = middle + normal * (deep * 0.5);
+                        if !in_ring(ring, face + normal * 0.3, 0.0) {
+                            continue;
+                        }
+                        let reach = normal * width.max(DOOR_APPROACH);
+                        let half = along * (width * 0.5);
+                        furnished.keep_out.push(
+                            [
+                                face - half,
+                                face + half,
+                                face + half + reach,
+                                face - half + reach,
+                            ]
+                            .map(|p| p.to_array()),
+                        );
+                        let at = face + normal * DOOR_APPROACH;
+                        furnished.approach.push([at.x, room.floor, at.y]);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The eight corners of every portal cutter's box in `geometry`, posed by `frame`: the
+/// doorways and windows an element is cut by, in the building's frame.
+fn portal_boxes(geometry: &ashlar::Geometry, frame: Pose, out: &mut Vec<[DVec3; 8]>) {
+    let here = frame.compose(geometry.pose);
+    let corners = |cutter: &ashlar::Geometry| {
+        // A portal or a cut slot is valid only on a cutter in place, so the box is read off a
+        // bare copy.
+        let mut bare = cutter.clone();
+        (bare.portal, bare.cut_slot) = (None, None);
+        bare.bounds().map(|[lo, hi]| {
+            std::array::from_fn(|k| {
+                let pick = |bit: usize, a: f64, b: f64| if k & bit == 0 { a } else { b };
+                here.transform_point(DVec3::new(
+                    pick(1, lo.x, hi.x),
+                    pick(2, lo.y, hi.y),
+                    pick(4, lo.z, hi.z),
+                ))
+            })
+        })
+    };
+    match &geometry.shape {
+        ashlar::Shape::Difference { solid, cutters } => {
+            portal_boxes(solid, here, out);
+            out.extend(
+                cutters
+                    .iter()
+                    .filter(|cutter| cutter.portal.is_some())
+                    .filter_map(corners),
+            );
+        }
+        ashlar::Shape::Union { solids } | ashlar::Shape::Intersection { solids } => {
+            for solid in solids {
+                portal_boxes(solid, here, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether `p` lies in `ring`, or within `margin` of its edge.
+#[allow(
+    clippy::many_single_char_names,
+    reason = "a point, an edge's ends and its share, as drawn"
+)]
+fn in_ring(ring: &[ashlar::glam::DVec2], p: ashlar::glam::DVec2, margin: f64) -> bool {
+    let n = ring.len();
+    let mut inside = false;
+    let mut near = f64::INFINITY;
+    for k in 0..n {
+        let (a, b) = (ring[k], ring[(k + 1) % n]);
+        if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (b.x - a.x) * (p.y - a.y) / (b.y - a.y) {
+            inside = !inside;
+        }
+        let along = b - a;
+        let t = ((p - a).dot(along) / along.length_squared().max(1e-12)).clamp(0.0, 1.0);
+        near = near.min(p.distance(a + along * t));
+    }
+    inside || near <= margin
+}
+
+/// The area `ring` encloses.
+fn ring_area(ring: &[ashlar::glam::DVec2]) -> f64 {
+    let n = ring.len();
+    (0..n)
+        .map(|k| ring[k].perp_dot(ring[(k + 1) % n]))
+        .sum::<f64>()
+        .abs()
+        * 0.5
+}
+
+/// A village house's household, drawn from its lot's seed over [`OCCUPATIONS`].
+///
+/// # Errors
+///
+/// What [`ashlar_things::Household::draw`] refuses.
+pub fn village_household(spec: &LotSpec) -> Result<ashlar_things::Household, ValidationError> {
+    ashlar_things::Household::draw(spec.seed, &OCCUPATIONS)
+}
+
+/// A village house furnished from the household catalogue and populated for `household`: its
+/// furniture's surfaces and hooks dressed, then its free floor, its free wall and what those
+/// placed hold, by the reference rules for the household. Every placement `merged` says is
+/// merged is asked for `detail = merged`; `dispose` then says how each is drawn, and loose
+/// things' files go under `dir`.
+///
+/// The placements are checked as [`check`] does, every room is held [`walkable`] by a walker
+/// of [`WALKER`], and no two things pass into each other by more than [`OVERLAP`] nor into a
+/// wall by more than [`INTO_WALL`].
+///
+/// # Errors
+///
+/// Whatever generation, furnishing, a dressing step, the check or `apply` refuses; at
+/// `rooms[{id}].walk`, a room the things cut in two; at `things[{a}].overlaps` or
+/// `things[{id}].wall`, two things in each other or one in a wall.
+pub fn populated_house(
+    spec: &LotSpec,
+    household: &ashlar_things::Household,
+    merged: &dyn Fn(&Placement, &str) -> bool,
+    dispose: &dyn Fn(&Placement, &ThingMeta) -> Disposition,
+    dir: &str,
+) -> Result<(GeneratedBuilding, Furnished, Vec<Placement>, Dressed), ValidationError> {
+    let (generated, furnished, building) = furnished_house(spec)?;
+    let rooms = rooms_of(&generated);
+    let placements = populate(&rooms, &furnished, household)?;
+    let kit = rules::household_kit(Style::Village, household);
+    let mut placements = placements;
+    rules::merged_detail(&mut placements, &kit, merged);
+    check(&placements, &kit, &building, &furnished.rooms)?;
+    for room in &rooms {
+        let Some(furnished_room) = furnished.rooms.iter().find(|r| r.id == room.id) else {
+            continue;
+        };
+        walkable(
+            room,
+            furnished_room,
+            &furnished.parts,
+            &placements,
+            &kit,
+            WALKER[0],
+            WALKER[1],
+        )?;
+    }
+    if let Some((a, b, depth)) = overlaps(&placements, &kit, OVERLAP).first() {
+        return Err(ValidationError {
+            path: format!("things[{a}].overlaps"),
+            reason: format!("{a} passes {depth:.4} m into {b}"),
+        });
+    }
+    if let Some((id, depth)) = outside_rooms(&placements, &rooms, &kit, INTO_WALL).first() {
+        return Err(ValidationError {
+            path: format!("things[{id}].wall"),
+            reason: format!("{id} passes {depth:.4} m into its room's wall"),
+        });
+    }
+    let dressed = apply(building, &placements, &kit, &rooms, dir, dispose)?;
+    Ok((generated, furnished, placements, dressed))
+}
+
+/// Every placement of a furnished house populated for `household`, in the steps' order:
+/// surfaces, floors, walls, contents.
+///
+/// # Errors
+///
+/// What a dressing step refuses.
+pub fn populate(
+    rooms: &[ashlar::furnish::FurnishRoom],
+    furnished: &Furnished,
+    household: &ashlar_things::Household,
+) -> Result<Vec<Placement>, ValidationError> {
+    let kit = rules::household_kit(Style::Village, household);
+    let dressing = household.dressing();
+    let mut placements = dress(
+        rooms,
+        furnished,
+        &rules::surface_rules(Style::Village, household),
+        &kit,
+        &dressing,
+    )?;
+    let floors = dress_floors(
+        rooms,
+        furnished,
+        &rules::floor_rules(Style::Village, household),
+        &kit,
+        &dressing,
+        &placements,
+    )?;
+    placements.extend(floors);
+    let walls = dress_walls(
+        rooms,
+        furnished,
+        &rules::wall_rules(Style::Village, household),
+        &kit,
+        &dressing,
+        &placements,
+    )?;
+    placements.extend(walls);
+    let contents = dress_contents(
+        &placements,
+        &rules::content_rules(Style::Village, household),
+        &kit,
+        &dressing,
+    )?;
+    placements.extend(contents);
+    Ok(uncrowded(placements, rooms, &kit))
+}
+
+/// `placements` less every hung thing that passes into a wall or into a thing before it.
+///
+/// A hang puts a thing on every hook it draws and looks at nothing else, so two cloaks on
+/// pegs a hand apart hang in each other and a cloak on a rail's end peg in the room's side
+/// wall. They are left out, as every other arrangement leaves out a thing that does not fit;
+/// the one hung first keeps its peg.
+pub(crate) fn uncrowded(
+    placements: Vec<Placement>,
+    rooms: &[ashlar::furnish::FurnishRoom],
+    kit: &ashlar_things::Kit,
+) -> Vec<Placement> {
+    let hung = |placement: &Placement| {
+        placement.socket.is_some()
+            && kit
+                .get(&placement.family)
+                .is_some_and(|family| family.hook(&placement.request).is_some())
+    };
+    let mut kept = placements;
+    let walled: std::collections::BTreeSet<ashlar_things::ThingId> =
+        outside_rooms(&kept, rooms, kit, INTO_WALL)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+    kept.retain(|p| !(hung(p) && walled.contains(&p.id)));
+    loop {
+        let Some(later) = overlaps(&kept, kit, OVERLAP)
+            .into_iter()
+            .find_map(|(_, b, _)| {
+                kept.iter()
+                    .position(|p| p.id == b)
+                    .filter(|&at| hung(&kept[at]))
+            })
+        else {
+            return kept;
+        };
+        kept.remove(later);
+    }
+}
+
 /// The showcase's own dressing of a village house: fairly full and fairly tidy, seeded by
 /// the house.
 #[must_use]
@@ -525,7 +912,8 @@ pub fn village_dressing(seed: u64) -> Dressing {
 const VILLAGE_SPACING: f64 = 16.0;
 
 /// The four village houses in a row along `+X`, doors to the street on `-Z`, each furnished,
-/// dressed with every thing merged, and wearing its own palette.
+/// populated for a household drawn from its seed with every thing merged, and wearing its own
+/// palette.
 ///
 /// # Errors
 ///
@@ -535,7 +923,9 @@ pub fn village_houses() -> Result<Building, ValidationError> {
     for (k, (name, size, seed)) in VILLAGE.into_iter().enumerate() {
         let spec = village_spec(name, size, seed);
         let merged = |_: &Placement, _: &ThingMeta| Disposition::Merged;
-        let (_, _, _, dressed) = dressed_house(&spec, &village_dressing(seed), &merged, "things")?;
+        let household = village_household(&spec)?;
+        let (_, _, _, dressed) =
+            populated_house(&spec, &household, &|_, _| true, &merged, "things")?;
         let building = dressed.building;
         if k == 0 {
             for (slot, key) in &spec.materials {

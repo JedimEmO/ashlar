@@ -7,6 +7,10 @@
 //! - three oak crates, one stacked on another, that break into shell pieces,
 //! - a banner and a lantern on posts, swaying in the wind.
 //!
+//! - a working yard's things: a cresset brazier by the keep's gate, a woodpile against
+//!   the wall, a handcart by the mill, sacks and barrels at its door, a trough and hay
+//!   bales.
+//!
 //! The keep brings its own: gate leaves and a postern on hinges, and two
 //! banners on its front face. Everything that moves is authored at rest: the
 //! gate shut, the sails at their first angle, the leaves shut across their
@@ -21,6 +25,7 @@ use ashlar::{
     UvMode, ValidationError,
 };
 
+use crate::furnishings::{Hand, HandHeap, Param};
 use crate::keep;
 
 /// The windshaft's height above grade.
@@ -126,7 +131,118 @@ pub fn building() -> Result<Building, ValidationError> {
     for room in &mut recipe.rooms {
         room.pose = turn.compose(room.pose);
     }
-    recipe.build()
+    dressed(recipe.build()?)
+}
+
+/// What the yard is dressed with by hand, in the keep's frame: a cresset brazier by the keep's
+/// gate, a woodpile against the wall run, a handcart by the mill, barrels at the mill's door, a
+/// trough and hay bales.
+pub const YARD_THINGS: [Hand; 6] = [
+    Hand::new("yard-brazier", "keep:brazier", "", [4.3, 0.0, -1.5], 0.0, 3),
+    Hand::new(
+        "yard-woodpile",
+        "village:woodpile",
+        "",
+        [-11.0, 0.0, -7.22],
+        0.0,
+        4,
+    ),
+    Hand::new(
+        "yard-handcart",
+        "village:handcart",
+        "",
+        [-5.2, 0.0, 1.6],
+        70.0,
+        5,
+    ),
+    Hand::new(
+        "yard-barrel-0",
+        "village:barrel",
+        "",
+        [-6.6, 0.0, 0.45],
+        180.0,
+        6,
+    )
+    .params(&[
+        ("size", Param::Choice("barrel")),
+        ("weathered", Param::Bool(true)),
+    ]),
+    Hand::new(
+        "yard-barrel-1",
+        "village:barrel",
+        "",
+        [-6.0, 0.0, 0.2],
+        160.0,
+        7,
+    )
+    .params(&[
+        ("size", Param::Choice("keg")),
+        ("weathered", Param::Bool(true)),
+    ]),
+    Hand::new(
+        "yard-trough",
+        "village:trough",
+        "",
+        [2.6, 0.0, -4.4],
+        0.0,
+        8,
+    ),
+];
+
+/// What the yard piles by hand: sacks at the mill's door and hay bales by the wall.
+pub const YARD_HEAPS: [HandHeap; 2] = [
+    HandHeap {
+        id: "yard-sacks",
+        room: "",
+        roles: &[("sack", 1.0)],
+        count: [3, 4],
+        how: "pile",
+        at: [-9.4, 0.0, 0.25],
+        yaw: 180.0,
+        size: [1.6, 0.6],
+        seed: 41,
+    },
+    HandHeap {
+        id: "yard-bales",
+        room: "",
+        roles: &[("bale", 1.0)],
+        count: [3, 3],
+        how: "pile",
+        at: [-13.4, 0.0, -6.75],
+        yaw: 0.0,
+        size: [2.0, 1.0],
+        seed: 42,
+    },
+];
+
+/// Every thing the yard is dressed with, in the keep's frame: the hand table and heaps.
+///
+/// # Errors
+///
+/// What a family or an arrangement refuses.
+pub fn things() -> Result<Vec<ashlar_things::Placement>, ValidationError> {
+    use crate::things::{self, Style};
+    let kit = things::kit(Style::Village);
+    let mut placements = crate::furnishings::hand_placements(&YARD_THINGS, &kit);
+    for heap in &YARD_HEAPS {
+        placements.extend(heap.placements(&kit)?);
+    }
+    Ok(placements)
+}
+
+/// The yard with its things merged into it, turned with the keep.
+fn dressed(building: Building) -> Result<Building, ValidationError> {
+    use crate::things::{self, Style};
+    use ashlar_things::{Disposition, Placement, apply};
+    let kit = things::kit(Style::Village);
+    let turn = keep_pose();
+    let mut placements = things()?;
+    for placement in &mut placements {
+        placement.pose = turn.compose(placement.pose);
+    }
+    things::rules::merged_detail(&mut placements, &kit, &|_, _| true);
+    let merged = |_: &Placement, _: &ashlar::ThingMeta| Disposition::Merged;
+    Ok(apply(building, &placements, &kit, &[], "things", &merged)?.building)
 }
 
 /// A plain box from `min` to `max`.

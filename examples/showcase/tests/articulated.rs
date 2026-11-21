@@ -495,6 +495,10 @@ fn every_joint_of_the_keep_yard_cooks() {
         "yard_gate/slide",
         "banner_post/banner",
         "lantern_post/lantern",
+        // The populate pass dressed the keep: its three chests open on a lid hinge.
+        "armoury_chest_a/lid",
+        "armoury_chest_b/lid",
+        "chamber_chest/lid",
     ];
     expected.sort_unstable();
     assert_eq!(joints, expected);
@@ -537,7 +541,8 @@ fn the_keep_yard_stays_within_a_triangle_budget() {
         .map(|piece| piece.mesh.triangle_count())
         .sum();
     println!("keep yard: {drawn} triangles drawn at level zero");
-    // The keep draws about 39 300 and its budget is 45 000; the yard adds
-    // about 2 500 drawn, and its shards are drawn only once broken.
-    assert!(drawn < 46_000, "{drawn} triangles");
+    // The populate pass dressed the keep: it draws about 96 300 and its budget is 100 000.
+    // The yard adds about 15 100 drawn with its own things, and its shards are drawn only
+    // once broken. Measured 111 372.
+    assert!(drawn < 116_000, "{drawn} triangles");
 }

@@ -37,7 +37,7 @@ use ashlar::{
 };
 
 use crate::furnishings::{
-    bookshelf, hearth_fireplace, refectory_table_set, storage_chest, wooden_bed,
+    Hand, HandHeap, Param, bookcase_where, catalogue_piece, family_piece, hearth_fireplace,
 };
 
 /// Ground finished floor elevation above exterior grade.
@@ -192,7 +192,7 @@ const LIGHTS: [(&str, Face, f64); 7] = [
 ///
 /// Propagates any [`ValidationError`] if a part or assembly fails validation.
 pub fn building() -> Result<Building, ValidationError> {
-    builder()?.build()
+    dressed(builder()?.build()?)
 }
 
 /// The keep with a gargoyle on each of the parapet's two left corner legs,
@@ -217,7 +217,7 @@ pub fn carved() -> Result<Building, ValidationError> {
                 .group("roof"),
         );
     }
-    builder.build()
+    dressed(builder.build()?)
 }
 
 /// Where a gargoyle's spout foot sits on `face`'s parapet: the middle of the
@@ -336,14 +336,23 @@ fn builder() -> Result<BuildingBuilder, ValidationError> {
     .build()?;
 
     // Furnished guardroom, armoury, solar and lord's chamber.
-    let guard_table = refectory_table_set("keep:guard-table", "guardroom")?;
+    // The guard room's long table is a `village:trestle`; its forms, and every thing the
+    // rooms are dressed with, are placements (`KEEP_THINGS`).
+    let guard_table = family_piece(
+        "village:trestle",
+        &ashlar_things::ThingRequest::seeded(3)
+            .with_param("length", ashlar_things::Value::Float(2.4))
+            .with_param("width", ashlar_things::Value::Float(0.75)),
+        "keep:guard-table",
+        "guardroom",
+    )?;
     let guard_hearth = hearth_fireplace("keep:guard-hearth", "guardroom")?;
-    let armoury_chest_a = storage_chest("keep:armoury-chest-a", "armoury")?;
-    let armoury_chest_b = storage_chest("keep:armoury-chest-b", "armoury")?;
+    let armoury_chest_a = catalogue_piece("chest", "keep:armoury-chest-a", "armoury")?;
+    let armoury_chest_b = catalogue_piece("chest", "keep:armoury-chest-b", "armoury")?;
     let solar_hearth = hearth_fireplace("keep:solar-hearth", "solar")?;
-    let solar_shelf = bookshelf("keep:solar-shelf", "solar")?;
-    let chamber_bed = wooden_bed("keep:chamber-bed", "lord_chamber")?;
-    let chamber_chest = storage_chest("keep:chamber-chest", "lord_chamber")?;
+    let solar_shelf = catalogue_piece("bookshelf", "keep:solar-shelf", "solar")?;
+    let chamber_bed = catalogue_piece("bed", "keep:chamber-bed", "lord_chamber")?;
+    let chamber_chest = catalogue_piece("chest", "keep:chamber-chest", "lord_chamber")?;
 
     // The keep's limestone, darker in the plinth. The dressings are a warmer,
     // paler freestone with tooled faces and no joints of their own, because
@@ -388,6 +397,14 @@ fn builder() -> Result<BuildingBuilder, ValidationError> {
         .material("embers", "showcase:embers")
         .material("coals", "showcase:coals")
         .material("banner", "library:woven-banner")
+        .material("lamp", "showcase:lamp-glow");
+    // The things' own materials, where the keep binds the slot to nothing of its own.
+    for (slot, key) in crate::things::bindings() {
+        if !KEEP_SLOTS.contains(&slot) {
+            builder = builder.material(slot, key);
+        }
+    }
+    let mut builder = builder
         .storey(ground)
         .storey(upper)
         .into_builder()?
@@ -475,7 +492,9 @@ fn builder() -> Result<BuildingBuilder, ValidationError> {
         .part(guard_table)
         .instance(
             Instance::new("guard_table", "keep:guard-table")
-                .placed(Pose::at([2.75, GROUND_Y, 3.85]).rotated(DQuat::from_rotation_y(FRAC_PI_2)))
+                .placed(
+                    Pose::at([2.025, GROUND_Y, 3.85]).rotated(DQuat::from_rotation_y(FRAC_PI_2)),
+                )
                 .group("ground"),
         )
         .part(guard_hearth)
@@ -487,19 +506,13 @@ fn builder() -> Result<BuildingBuilder, ValidationError> {
         .part(armoury_chest_a)
         .instance(
             Instance::new("armoury_chest_a", "keep:armoury-chest-a")
-                .placed(
-                    Pose::at([W - 0.36, GROUND_Y, 0.90])
-                        .rotated(DQuat::from_rotation_y(-FRAC_PI_2)),
-                )
+                .placed(Pose::at([W, GROUND_Y, 0.90]).rotated(DQuat::from_rotation_y(-FRAC_PI_2)))
                 .group("ground"),
         )
         .part(armoury_chest_b)
         .instance(
             Instance::new("armoury_chest_b", "keep:armoury-chest-b")
-                .placed(
-                    Pose::at([W - 0.36, GROUND_Y, 3.40])
-                        .rotated(DQuat::from_rotation_y(-FRAC_PI_2)),
-                )
+                .placed(Pose::at([W, GROUND_Y, 3.40]).rotated(DQuat::from_rotation_y(-FRAC_PI_2)))
                 .group("ground"),
         )
         // Hall storey: solar and chamber furnishings.
@@ -512,23 +525,404 @@ fn builder() -> Result<BuildingBuilder, ValidationError> {
         .part(solar_shelf)
         .instance(
             Instance::new("solar_shelf", "keep:solar-shelf")
-                .placed(Pose::at([4.02, UPPER_Y, 2.0]).rotated(DQuat::from_rotation_y(FRAC_PI_2)))
+                .placed(bookcase_where(
+                    Pose::at([4.02, UPPER_Y, 2.0]).rotated(DQuat::from_rotation_y(FRAC_PI_2)),
+                ))
                 .group("upper"),
         )
         .part(chamber_bed)
         .instance(
             Instance::new("chamber_bed", "keep:chamber-bed")
                 .placed(
-                    Pose::at([W - 0.08, UPPER_Y, 3.40]).rotated(DQuat::from_rotation_y(-FRAC_PI_2)),
+                    // North of the solar door's approach.
+                    Pose::at([W - 0.08, UPPER_Y, 5.20]).rotated(DQuat::from_rotation_y(-FRAC_PI_2)),
                 )
                 .group("upper"),
         )
         .part(chamber_chest)
         .instance(
             Instance::new("chamber_chest", "keep:chamber-chest")
-                .placed(Pose::at([5.95, UPPER_Y, 0.40]))
+                .placed(Pose::at([5.95, UPPER_Y, 0.0]))
                 .group("upper"),
         ))
+}
+
+/// The slots the keep binds to materials of its own; every other slot a thing wears takes the
+/// things' binding.
+const KEEP_SLOTS: [&str; 25] = [
+    "facade",
+    "structure",
+    "timber_frame",
+    "plaster",
+    "ceiling",
+    "wood_floor",
+    "stone_floor",
+    "trim",
+    "door",
+    "reveal",
+    "metal",
+    "glass",
+    "glass_far",
+    "linen",
+    "book_red",
+    "book_blue",
+    "embers",
+    "coals",
+    "banner",
+    "lamp",
+    "stone_plinth",
+    "dressed",
+    "dressed_course",
+    "sill",
+    "roof",
+];
+
+/// Ground floor, hall storey.
+const G: f64 = GROUND_Y;
+const U: f64 = UPPER_Y;
+
+/// What the keep's rooms are dressed with by hand, room by room. The guard room: a weapon
+/// rack by the gate, two shields and two torches, the long table's two forms, two barrels.
+/// The armoury: two weapon racks, shields, a chain. The solar: a banner, a picture,
+/// candlesticks on the mantel, a rug and a stool. The lord's chamber: a rug, a peg rail and a
+/// candlestick on a stool by the bed. Each stands in the keep's own frame.
+pub const KEEP_THINGS: [Hand; 25] = [
+    // The guard room.
+    Hand::new(
+        "guard-rack",
+        "keep:weapon-rack",
+        "guardroom",
+        [3.87, G, 0.0],
+        0.0,
+        3,
+    )
+    .params(&[("width", Param::Float(1.0))]),
+    Hand::new(
+        "guard-shield-0",
+        "keep:shield",
+        "guardroom",
+        [4.39, G + 1.3, 1.4],
+        -90.0,
+        4,
+    ),
+    Hand::new(
+        "guard-shield-1",
+        "keep:shield",
+        "guardroom",
+        [4.39, G + 1.3, 2.2],
+        -90.0,
+        5,
+    ),
+    Hand::new(
+        "guard-torch-0",
+        "keep:torch-sconce",
+        "guardroom",
+        [3.2, G + 1.6, 6.8],
+        180.0,
+        6,
+    ),
+    Hand::new(
+        "guard-torch-1",
+        "keep:torch-sconce",
+        "guardroom",
+        [1.75, G + 1.6, 0.0],
+        0.0,
+        7,
+    ),
+    Hand::new(
+        "guard-form-0",
+        "village:bench",
+        "guardroom",
+        [1.695, G, 3.85],
+        90.0,
+        8,
+    )
+    .params(&[("length", Param::Float(1.8))]),
+    // West of the armoury door's approach.
+    Hand::new(
+        "guard-form-1",
+        "village:bench",
+        "guardroom",
+        [3.105, G, 3.85],
+        -90.0,
+        9,
+    )
+    .params(&[("length", Param::Float(1.8))]),
+    Hand::new(
+        "guard-barrel",
+        "village:barrel",
+        "guardroom",
+        [2.15, G, 6.8],
+        180.0,
+        10,
+    )
+    .params(&[
+        ("size", Param::Choice("barrel")),
+        ("weathered", Param::Bool(false)),
+    ]),
+    Hand::new(
+        "guard-keg",
+        "village:barrel",
+        "guardroom",
+        [2.9, G, 6.8],
+        180.0,
+        11,
+    )
+    .params(&[
+        ("size", Param::Choice("keg")),
+        ("weathered", Param::Bool(false)),
+    ]),
+    // The armoury.
+    Hand::new(
+        "armoury-rack-0",
+        "keep:weapon-rack",
+        "armoury",
+        [4.61, G, 1.5],
+        90.0,
+        12,
+    ),
+    Hand::new(
+        "armoury-rack-1",
+        "keep:weapon-rack",
+        "armoury",
+        [4.61, G, 5.0],
+        90.0,
+        13,
+    ),
+    Hand::new(
+        "armoury-shield-0",
+        "keep:shield",
+        "armoury",
+        [5.2, G + 1.4, 0.0],
+        0.0,
+        14,
+    ),
+    Hand::new(
+        "armoury-shield-1",
+        "keep:shield",
+        "armoury",
+        [6.7, G + 1.4, 0.0],
+        0.0,
+        15,
+    ),
+    Hand::new(
+        "armoury-chain-0",
+        "keep:chain",
+        "armoury",
+        [7.4, G + 1.8, 5.9],
+        -90.0,
+        16,
+    ),
+    // The solar.
+    Hand::new(
+        "solar-banner",
+        "village:wall-hanging",
+        "solar",
+        [3.85, U + 1.0, 0.0],
+        0.0,
+        18,
+    )
+    .params(&[("width", Param::Float(1.0)), ("drop", Param::Float(1.1))])
+    .states(&[("cloth", "banner")]),
+    Hand::new(
+        "solar-picture",
+        "village:picture",
+        "solar",
+        [1.75, U + 1.5, 6.8],
+        180.0,
+        19,
+    )
+    .params(&[("cell", Param::Int(5)), ("frame", Param::Choice("dark"))]),
+    Hand::new(
+        "solar-candle-0",
+        "village:candlestick",
+        "solar",
+        [3.91, U + 1.18, 5.1],
+        -90.0,
+        20,
+    ),
+    Hand::new(
+        "solar-candle-1",
+        "village:candlestick",
+        "solar",
+        [3.91, U + 1.18, 6.0],
+        -90.0,
+        21,
+    ),
+    // Between the stair well's railing and the door's approach.
+    Hand::new("solar-rug", "village:rug", "solar", [2.5, U, 2.8], 0.0, 22)
+        .params(&[("width", Param::Float(1.6)), ("depth", Param::Float(1.25))]),
+    Hand::new(
+        "solar-stool",
+        "village:stool",
+        "solar",
+        [2.9, U, 4.25],
+        20.0,
+        23,
+    ),
+    // The lord's chamber.
+    Hand::new(
+        "chamber-rug",
+        "village:rug",
+        "lord_chamber",
+        [6.0, U, 1.6],
+        0.0,
+        24,
+    )
+    .params(&[("width", Param::Float(1.6)), ("depth", Param::Float(1.1))]),
+    Hand::new(
+        "chamber-pegs",
+        "village:peg-rail",
+        "lord_chamber",
+        [4.61, U + 1.6, 5.3],
+        90.0,
+        25,
+    ),
+    Hand::new(
+        "chamber-stool",
+        "village:stool",
+        "lord_chamber",
+        [6.95, U, 4.0],
+        0.0,
+        26,
+    )
+    .params(&[
+        ("form", Param::Choice("square")),
+        ("height", Param::Float(0.42)),
+        ("seat", Param::Float(0.32)),
+    ]),
+    Hand::new(
+        "chamber-candle",
+        "village:candlestick",
+        "lord_chamber",
+        [6.95, U + 0.421, 4.1],
+        0.0,
+        27,
+    ),
+    Hand::new(
+        "chamber-cloak",
+        "village:cloak",
+        "lord_chamber",
+        [0.0; 3],
+        0.0,
+        28,
+    )
+    .on("chamber-pegs", "peg-1"),
+];
+
+/// What the keep piles by hand: sacks by the guard room's gate and grain in the armoury.
+pub const KEEP_HEAPS: [HandHeap; 2] = [
+    HandHeap {
+        id: "guard-sacks",
+        room: "guardroom",
+        roles: &[("sack", 1.0)],
+        count: [3, 4],
+        how: "pile",
+        at: [0.95, G, 0.32],
+        yaw: 0.0,
+        size: [1.5, 0.6],
+        seed: 41,
+    },
+    HandHeap {
+        id: "armoury-grain",
+        room: "armoury",
+        roles: &[("sack", 1.0)],
+        count: [2, 3],
+        how: "pile",
+        // West of the back door's approach.
+        at: [5.0, G, 6.5],
+        yaw: 180.0,
+        size: [0.8, 0.6],
+        seed: 42,
+    },
+];
+
+/// The keep's rooms as the things see them: plan rings, floors and storey groups.
+#[must_use]
+pub fn rooms() -> Vec<ashlar::furnish::FurnishRoom> {
+    use ashlar::furnish::{FurnishRoom, RoomKind};
+    let room = |id: &str, kind, x: [f64; 2], upper: bool| FurnishRoom {
+        id: id.into(),
+        kind,
+        group: Some(if upper { "upper" } else { "ground" }.into()),
+        ring: vec![[x[0], 0.0], [x[1], 0.0], [x[1], D], [x[0], D]],
+        floor: if upper { UPPER_Y } else { GROUND_Y },
+        height: if upper { UPPER_CLEAR } else { GROUND_CLEAR },
+        openings: Vec::new(),
+    };
+    vec![
+        room("guardroom", RoomKind::Hall, [0.0, 4.5], false),
+        room("armoury", RoomKind::Store, [4.5, W], false),
+        room("solar", RoomKind::Living, [0.0, 4.5], true),
+        room("lord_chamber", RoomKind::Bedroom, [4.5, W], true),
+    ]
+}
+
+/// Every thing the keep is dressed with, before it is merged: the hand table and heaps,
+/// a row of books on the solar's shelf, and tankards and bowls down the guard room's table.
+///
+/// # Errors
+///
+/// What a family, an arrangement or a socket refuses.
+pub fn things(building: &Building) -> Result<Vec<ashlar_things::Placement>, ValidationError> {
+    use crate::things::{self, Style};
+    use ashlar_things::{Arrangement, SurfaceRequest, on_surface};
+    let kit = things::kit(Style::Village);
+    let rules = things::rules(Style::Village);
+    let books = rules
+        .iter()
+        .find(|rule| rule.id == "shelf-books")
+        .map(|rule| rule.arrangement.clone())
+        .expect("the shelf-books rule");
+    let mut placements = crate::furnishings::hand_placements(&KEEP_THINGS, &kit);
+    for heap in &KEEP_HEAPS {
+        placements.extend(heap.placements(&kit)?);
+    }
+    let ask = |host: &str, socket: &str, id: &str, arrangement: Arrangement, seed| {
+        on_surface(
+            building,
+            &SurfaceRequest {
+                id: id.into(),
+                host: host.into(),
+                socket: socket.into(),
+                arrangement,
+                tidiness: 0.5,
+                seed,
+            },
+            &kit,
+        )
+    };
+    placements.extend(ask("solar_shelf", "shelf-2", "books", books, 62)?);
+    let ware = Arrangement::Scatter {
+        roles: vec![
+            ("tankard".into(), 3.0),
+            ("bowl".into(), 2.0),
+            ("jug".into(), 1.0),
+        ],
+        count: [6, 9],
+        spacing: 0.22,
+    };
+    placements.extend(ask("guard_table", "top", "ware", ware, 64)?);
+    Ok(crate::parametric::uncrowded(placements, &rooms(), &kit))
+}
+
+/// The keep with its things merged into it.
+fn dressed(building: Building) -> Result<Building, ValidationError> {
+    use crate::things::{self, Style};
+    use ashlar_things::{Disposition, Placement, apply, check};
+    let kit = things::kit(Style::Village);
+    let mut placements = things(&building)?;
+    // Held to the rooms as a furnisher would have left them: each door's swing and approach
+    // kept clear.
+    check(
+        &placements,
+        &kit,
+        &building,
+        &crate::parametric::hand_furnished(&building, &rooms()),
+    )?;
+    things::rules::merged_detail(&mut placements, &kit, &|_, _| true);
+    let merged = |_: &Placement, _: &ashlar::ThingMeta| Disposition::Merged;
+    Ok(apply(building, &placements, &kit, &rooms(), "things", &merged)?.building)
 }
 
 /// A chamfered block from `min` to `max`.

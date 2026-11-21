@@ -437,6 +437,7 @@ pub fn materials() -> MaterialLibrary {
         .insert("showcase:keep-glass".into(), keep_glass);
     village_materials(&mut library);
     things_materials(&mut library);
+    populate_materials(&mut library);
     library.materials.insert(
         "showcase:river-water".into(),
         MaterialDefinition {
@@ -1521,6 +1522,354 @@ fn things_materials(library: &mut MaterialLibrary) {
     rescale(&mut pewter, 0.5);
     pewter.smart = Some(quiet(0.3, 0.3));
     library.materials.insert("showcase:pewter".into(), pewter);
+}
+
+/// The definitions the populated settlement's things wear, in the order
+/// `populate_materials` adds them: sixteen over the yard's, kitchen's and
+/// walls' graphs, thirteen over graphs the library already had, and six flat
+/// colours with no maps.
+pub const POPULATE_MATERIALS: [&str; 35] = [
+    "showcase:weathered-oak",
+    "showcase:withy",
+    "showcase:wattle",
+    "showcase:straw",
+    "showcase:skep",
+    "showcase:hemp-rope",
+    "showcase:twine",
+    "showcase:drystone",
+    "showcase:crust",
+    "showcase:cheese-rind",
+    "showcase:onion-skin",
+    "showcase:dried-herb",
+    "showcase:leaf",
+    "showcase:screen-cyan",
+    "showcase:screen-off",
+    "showcase:painting",
+    "showcase:sacking",
+    "showcase:stoneware",
+    "showcase:bottle-glass",
+    "showcase:copper",
+    "showcase:cast-iron",
+    "showcase:cloak-wool",
+    "showcase:wall-hanging",
+    "showcase:awning",
+    "showcase:painted-board",
+    "showcase:picket-white",
+    "showcase:garden-soil",
+    "showcase:conduit",
+    "showcase:core-glow",
+    "showcase:tallow",
+    "showcase:cheese-paste",
+    "showcase:stew",
+    "showcase:still-water",
+    "showcase:torch-pitch",
+    "showcase:parchment",
+];
+
+/// The atlas definitions among [`POPULATE_MATERIALS`], which take no
+/// anti-tiling lattice.
+pub const POPULATE_ATLASES: [&str; 3] = [
+    "showcase:screen-cyan",
+    "showcase:screen-off",
+    "showcase:painting",
+];
+
+/// The populated settlement's materials: yard and barn surfaces, food,
+/// screens and paintings over the new graphs; sacking, glazes, metals, wool
+/// and paint over the old ones; and wax, cheese, stew, water, pitch and
+/// parchment as flat colours.
+///
+/// Things outdoors take a smart profile with moss and damp; things indoors a
+/// quiet one. Woven, laid and coursed surfaces are patterns, so their repeat
+/// is varied by the macro tint alone, and the atlases take no anti-tiling.
+#[allow(
+    clippy::too_many_lines,
+    reason = "the populated settlement's materials in one place"
+)]
+fn populate_materials(library: &mut MaterialLibrary) {
+    let quiet = |edge_wear: f32, cavity_grime: f32| SmartProfile {
+        edge_wear,
+        cavity_grime,
+        moss: 0.0,
+        rising_damp: 0.0,
+        tint_variation: 0.08,
+        micro_detail: 0.16,
+    };
+    let outdoor = |edge_wear: f32, cavity_grime: f32, moss: f32| SmartProfile {
+        edge_wear,
+        cavity_grime,
+        moss,
+        rising_damp: 0.2,
+        tint_variation: 0.12,
+        micro_detail: 0.22,
+    };
+    let rescale = |def: &mut MaterialDefinition, metres: f32| {
+        let scale = metres / def.tile_metres[0];
+        def.tile_scale = Some(scale);
+        def.tile_metres = [metres, def.tile_metres[1] * scale];
+    };
+    let set = |def: &mut MaterialDefinition, name: &str, value: ParamValue| {
+        if let Surface::Graph(bake) = &mut def.surface {
+            bake.params.insert(name.into(), value);
+        }
+    };
+    let insert = |library: &mut MaterialLibrary, key: &str, def: MaterialDefinition| {
+        library.materials.insert(key.into(), def);
+    };
+
+    // Over the new graphs.
+    let mut oak = library.materials["library:weathered-wood"].clone();
+    oak.anti_tiling = Some(ashlar::AntiTiling::macro_only());
+    oak.smart = Some(outdoor(0.22, 0.42, 0.10));
+    insert(library, "showcase:weathered-oak", oak);
+
+    let mut withy = library.materials["library:wicker"].clone();
+    withy.anti_tiling = Some(ashlar::AntiTiling::macro_only());
+    withy.smart = Some(quiet(0.0, 0.35));
+    insert(library, "showcase:withy", withy.clone());
+    // A hurdle's rods: the wattle weave laid at 0.6 m, so a rod is 15 to 19
+    // millimetres and the sails 15 cm apart.
+    let mut wattle = withy;
+    set(&mut wattle, "pattern", ParamValue::Float(2.0));
+    set(&mut wattle, "peel", ParamValue::Float(0.05));
+    rescale(&mut wattle, 0.6);
+    wattle.smart = Some(outdoor(0.0, 0.4, 0.12));
+    insert(library, "showcase:wattle", wattle);
+
+    let mut straw = library.materials["library:straw"].clone();
+    set(&mut straw, "form", ParamValue::Float(1.0));
+    straw.anti_tiling = Some(ashlar::AntiTiling::macro_only());
+    straw.smart = Some(quiet(0.0, 0.3));
+    insert(library, "showcase:straw", straw.clone());
+    let mut skep = straw;
+    set(&mut skep, "form", ParamValue::Float(2.0));
+    set(&mut skep, "weather", ParamValue::Float(0.35));
+    skep.smart = Some(outdoor(0.0, 0.35, 0.04));
+    insert(library, "showcase:skep", skep);
+
+    let mut rope = library.materials["library:rope"].clone();
+    rope.anti_tiling = None;
+    rope.smart = Some(quiet(0.0, 0.3));
+    insert(library, "showcase:hemp-rope", rope.clone());
+    // Twine: a tight lay and paler, hairier fibre.
+    let mut twine = rope;
+    set(&mut twine, "lay", ParamValue::Float(0.015));
+    set(&mut twine, "fuzz", ParamValue::Float(0.6));
+    set(&mut twine, "color", ParamValue::Color([0.55, 0.46, 0.31]));
+    insert(library, "showcase:twine", twine);
+
+    let mut drystone = library.materials["library:drystone"].clone();
+    drystone.anti_tiling = Some(ashlar::AntiTiling::macro_only());
+    drystone.smart = Some(outdoor(0.2, 0.45, 0.2));
+    insert(library, "showcase:drystone", drystone);
+
+    for (key, kind) in [
+        ("showcase:crust", 0.0),
+        ("showcase:cheese-rind", 1.0),
+        ("showcase:onion-skin", 2.0),
+        ("showcase:dried-herb", 3.0),
+        ("showcase:leaf", 4.0),
+    ] {
+        let mut food = library.materials["library:produce"].clone();
+        set(&mut food, "kind", ParamValue::Float(kind));
+        food.anti_tiling = Some(ashlar::AntiTiling::macro_only());
+        insert(library, key, food);
+    }
+
+    let mut screen = library.materials["library:screen"].clone();
+    screen.anti_tiling = None;
+    insert(library, "showcase:screen-cyan", screen.clone());
+    // A screen switched off: the glass and bezel, with nothing lit.
+    let mut off = screen;
+    set(&mut off, "glow", ParamValue::Float(0.0));
+    off.emissive = [0.0; 3];
+    insert(library, "showcase:screen-off", off);
+
+    let mut painting = library.materials["library:painted-canvas"].clone();
+    painting.anti_tiling = None;
+    painting.smart = Some(quiet(0.0, 0.25));
+    insert(library, "showcase:painting", painting);
+
+    // Over the graphs the library already had.
+    // Sacking: a coarse tan linen, soiled, with threads of about six
+    // millimetres.
+    let mut sacking = with_param(
+        library,
+        "library:linen-weave",
+        "color",
+        ParamValue::Color([0.40, 0.30, 0.17]),
+    );
+    set(&mut sacking, "soil", ParamValue::Float(0.6));
+    rescale(&mut sacking, 0.75);
+    sacking.subsurface = None;
+    sacking.anti_tiling = Some(ashlar::AntiTiling::macro_only());
+    sacking.smart = Some(quiet(0.0, 0.4));
+    insert(library, "showcase:sacking", sacking);
+
+    // A salt glaze: grey-brown, barely crazed, half matt.
+    let mut stoneware = with_param(
+        library,
+        "library:glazed-ceramic",
+        "color",
+        ParamValue::Color([0.30, 0.25, 0.18]),
+    );
+    set(&mut stoneware, "crazing", ParamValue::Float(0.05));
+    stoneware.tile_scale = Some(0.12 / stoneware.tile_metres[0]);
+    stoneware.tile_metres = [0.12, 0.12];
+    stoneware.clearcoat = Some(ClearcoatProfile {
+        strength: 0.4,
+        roughness: 0.3,
+    });
+    stoneware.smart = Some(quiet(0.2, 0.3));
+    insert(library, "showcase:stoneware", stoneware.clone());
+    // Bottle glass: a deep green, smooth under a strong coat.
+    let mut bottle = stoneware;
+    set(&mut bottle, "color", ParamValue::Color([0.02, 0.07, 0.03]));
+    set(&mut bottle, "crazing", ParamValue::Float(0.0));
+    bottle.clearcoat = Some(ClearcoatProfile {
+        strength: 0.9,
+        roughness: 0.04,
+    });
+    bottle.smart = Some(quiet(0.05, 0.2));
+    insert(library, "showcase:bottle-glass", bottle);
+
+    let mut copper = with_param(
+        library,
+        "library:forged-iron",
+        "tint",
+        ParamValue::Color([0.80, 0.46, 0.30]),
+    );
+    set(&mut copper, "polish", ParamValue::Float(0.35));
+    rescale(&mut copper, 0.5);
+    copper.smart = Some(quiet(0.35, 0.4));
+    insert(library, "showcase:copper", copper);
+    let mut cast = with_param(
+        library,
+        "library:forged-iron",
+        "tint",
+        ParamValue::Color([0.20, 0.20, 0.21]),
+    );
+    set(&mut cast, "polish", ParamValue::Float(0.2));
+    rescale(&mut cast, 0.5);
+    cast.smart = Some(quiet(0.4, 0.45));
+    insert(library, "showcase:cast-iron", cast);
+
+    let mut cloak = with_param(
+        library,
+        "library:wool-twill",
+        "color",
+        ParamValue::Color([0.10, 0.10, 0.065]),
+    );
+    set(&mut cloak, "stripes", ParamValue::Float(0.0));
+    cloak.double_sided = true;
+    cloak.anti_tiling = Some(ashlar::AntiTiling::macro_only());
+    cloak.smart = Some(quiet(0.0, 0.3));
+    insert(library, "showcase:cloak-wool", cloak);
+    let mut hanging = with_param(
+        library,
+        "library:wool-twill",
+        "color",
+        ParamValue::Color([0.28, 0.09, 0.045]),
+    );
+    set(
+        &mut hanging,
+        "stripe_color",
+        ParamValue::Color([0.55, 0.42, 0.16]),
+    );
+    set(&mut hanging, "stripes", ParamValue::Float(1.0));
+    hanging.double_sided = true;
+    hanging.anti_tiling = Some(ashlar::AntiTiling::macro_only());
+    hanging.smart = Some(quiet(0.0, 0.3));
+    insert(library, "showcase:wall-hanging", hanging);
+
+    // An awning: ticking at six times its size, so a stripe is nine
+    // centimetres, in cream and a faded red.
+    let mut awning = with_param(
+        library,
+        "library:ticking",
+        "color",
+        ParamValue::Color([0.70, 0.66, 0.55]),
+    );
+    set(&mut awning, "stripe", ParamValue::Color([0.36, 0.06, 0.04]));
+    rescale(&mut awning, 3.0);
+    awning.double_sided = true;
+    awning.anti_tiling = Some(ashlar::AntiTiling::macro_only());
+    awning.smart = Some(outdoor(0.0, 0.35, 0.0));
+    insert(library, "showcase:awning", awning);
+
+    let mut board = with_param(
+        library,
+        "library:painted-boards",
+        "color",
+        ParamValue::Color([0.22, 0.32, 0.25]),
+    );
+    board.anti_tiling = Some(ashlar::AntiTiling::macro_only());
+    board.smart = Some(outdoor(0.3, 0.35, 0.04));
+    insert(library, "showcase:painted-board", board.clone());
+    let mut picket = board;
+    set(&mut picket, "color", ParamValue::Color([0.78, 0.75, 0.66]));
+    set(&mut picket, "age", ParamValue::Float(0.55));
+    picket.smart = Some(outdoor(0.35, 0.4, 0.08));
+    insert(library, "showcase:picket-white", picket);
+
+    // Dug soil: the rubble's broken stone, taken to a dark brown and laid at
+    // 0.3 m, so the stones are crumbs of earth.
+    let mut soil = with_param(library, "library:rubble", "dust", ParamValue::Float(0.2));
+    soil.base_color = [0.42, 0.30, 0.20];
+    rescale(&mut soil, 0.3);
+    soil.anti_tiling = Some(ashlar::AntiTiling::default());
+    insert(library, "showcase:garden-soil", soil);
+
+    let mut conduit = with_param(
+        library,
+        "library:painted-metal",
+        "color",
+        ParamValue::Color([0.45, 0.42, 0.25]),
+    );
+    set(&mut conduit, "wear", ParamValue::Float(0.3));
+    conduit.smart = Some(quiet(0.3, 0.3));
+    insert(library, "showcase:conduit", conduit);
+
+    let mut glow = library.materials["library:emissive-strip"].clone();
+    glow.base_color = [0.55, 0.92, 1.0];
+    glow.emissive = [1.5, 4.0, 5.0];
+    insert(library, "showcase:core-glow", glow);
+
+    // Flat, with no graph and no maps.
+    let flat = |base_color: [f32; 3], roughness: f32| MaterialDefinition {
+        base_color,
+        roughness,
+        ..MaterialDefinition::default()
+    };
+    // Wax lets the light through, as a lit candle shows.
+    let mut tallow = flat([0.86, 0.80, 0.62], 0.55);
+    tallow.subsurface = Some(SubsurfaceProfile {
+        color: [1.0, 0.86, 0.62],
+        strength: 0.4,
+        distortion: 0.4,
+        power: 3.0,
+    });
+    insert(library, "showcase:tallow", tallow);
+    let mut paste = flat([0.74, 0.58, 0.28], 0.6);
+    paste.subsurface = Some(SubsurfaceProfile {
+        color: [1.0, 0.85, 0.5],
+        strength: 0.2,
+        distortion: 0.3,
+        power: 3.0,
+    });
+    insert(library, "showcase:cheese-paste", paste);
+    insert(library, "showcase:stew", flat([0.16, 0.07, 0.03], 0.25));
+    insert(
+        library,
+        "showcase:still-water",
+        flat([0.02, 0.03, 0.03], 0.05),
+    );
+    insert(
+        library,
+        "showcase:torch-pitch",
+        flat([0.03, 0.025, 0.02], 0.45),
+    );
+    insert(library, "showcase:parchment", flat([0.66, 0.56, 0.40], 0.8));
 }
 
 /// Corporate customizations: a repeat that closes across 3.8 m storeys and

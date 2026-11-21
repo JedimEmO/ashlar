@@ -110,6 +110,74 @@ fn every_things_material_resolves_and_the_atlases_are_never_tiled_by_a_lattice()
     );
 }
 
+#[test]
+fn every_populate_material_is_defined_and_bakes() {
+    use ashlar_material::bake::{BakeRequest, rasterise};
+    let definitions = library::materials();
+    let graphs = materials::graphs();
+    let mut keys: Vec<&str> = library::POPULATE_MATERIALS.to_vec();
+    keys.sort_unstable();
+    keys.dedup();
+    assert_eq!(
+        keys.len(),
+        library::POPULATE_MATERIALS.len(),
+        "a key is listed twice"
+    );
+    for key in library::POPULATE_MATERIALS {
+        let definition = definitions
+            .materials
+            .get(key)
+            .unwrap_or_else(|| panic!("{key} is not defined"));
+        definition
+            .check(key)
+            .unwrap_or_else(|error| panic!("{error}"));
+        let Some(graph) = definition.surface.graph() else {
+            // A flat colour: nothing to bake, and nothing to tile.
+            assert!(
+                definition.anti_tiling.is_none(),
+                "{key} is flat and needs no lattice"
+            );
+            continue;
+        };
+        let params = definition.surface.params().cloned().unwrap_or_default();
+        let graph = graphs
+            .get(graph)
+            .unwrap_or_else(|| panic!("{key} names {graph}, which the library lacks"));
+        graph
+            .with_params(&params)
+            .unwrap_or_else(|error| panic!("{key}: {error}"))
+            .build_in(&graphs)
+            .unwrap_or_else(|error| panic!("{key}: {error}"));
+        // The bake every definition makes when it is registered.
+        let ashlar::Surface::Graph(bake) = &definition.surface else {
+            panic!("{key} is over a graph but is not baked");
+        };
+        let (planes, _) = rasterise(&BakeRequest {
+            graph,
+            library: &graphs,
+            params: &params,
+            resolution: bake.resolution,
+            mips: false,
+            threads: std::num::NonZeroUsize::new(4),
+        })
+        .unwrap_or_else(|error| panic!("{key} does not bake: {error:?}"));
+        assert!(
+            planes.base_color.iter().flatten().all(|c| c.is_finite()),
+            "{key} bakes a colour that is not a number"
+        );
+    }
+    for key in library::POPULATE_ATLASES {
+        assert!(
+            definitions.materials[key].anti_tiling.is_none(),
+            "{key} is an atlas, and a lattice would mix its cells"
+        );
+    }
+    // A screen switched off is the same screen with nothing lit.
+    let off = &definitions.materials["showcase:screen-off"];
+    assert_eq!(off.emissive, [0.0; 3]);
+    assert_eq!(off.surface.graph(), Some("library:screen"));
+}
+
 /// Diagnostic: how many UV metres each element lays per world metre, by scene,
 /// element and material. Run with `--ignored --nocapture`.
 #[test]

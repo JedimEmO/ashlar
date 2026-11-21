@@ -1,6 +1,10 @@
 //! Tableware and cutlery: plates, bowls, cups, tankards and jugs in earthenware and pewter,
 //! knives, spoons and forks; and the sci-fi kit's tray, mug and spork.
 //!
+//! A poor house turns its plates, bowls and cups in wood: `ware = wood` puts the same shape
+//! in the `furniture_inner` slot. Left unset, `ware` is earthenware and draws nothing from
+//! the seed, so every request made before the choice existed makes the same piece.
+//!
 //! The breadth that rides on the same machinery. Each vessel is a revolve of a meridian
 //! drawn as a potter would: a foot ring, a well or a belly, a rolled rim, so the rim reads
 //! round at arm's length. Handles are sweeps of an oval section along a curve that leaves
@@ -20,7 +24,9 @@ use std::sync::Arc;
 
 use ashlar::glam::DQuat;
 use ashlar::{Axis, CapBevel, Collision, Element, Geometry, Part, Pose, UvMode, ValidationError};
-use ashlar_things::{Family, ParamRange, ParamSpec, StateSpec, Thing, ThingClass, ThingRequest};
+use ashlar_things::{
+    Family, ParamRange, ParamSpec, StateSpec, Thing, ThingClass, ThingRequest, Value,
+};
 
 use super::{Params, coarse, cube, fine, meta, middle};
 
@@ -96,6 +102,23 @@ const SIZE: &[ParamSpec] = &[ParamSpec {
     doc: "small to large within the piece's usual sizes",
 }];
 
+/// The plate's, bowl's and cup's parameters: their size, and whether they are turned in wood.
+const WARE_PARAMS: &[ParamSpec] = &[
+    ParamSpec {
+        name: "size",
+        range: ParamRange::Float([0.0, 1.0]),
+        doc: "small to large within the piece's usual sizes",
+    },
+    ParamSpec {
+        name: "ware",
+        range: ParamRange::Choice(&["earthenware", "wood"]),
+        doc: "glazed earthenware, or turned wood for a poor house; earthenware when unset",
+    },
+];
+
+/// What `ware` may be.
+const WARES: [&str; 2] = ["earthenware", "wood"];
+
 const NO_STATES: &[StateSpec] = &[];
 
 /// Segments round a vessel.
@@ -104,7 +127,32 @@ const ROUND: u32 = 28;
 impl Tableware {
     /// The piece's size share, `0..=1`.
     fn size(&self, request: &ThingRequest) -> f64 {
-        Params::lenient(request, SIZE, self.id()).float("size")
+        Params::lenient(&self.bare(request), SIZE, self.id()).float("size")
+    }
+
+    /// Whether the piece may be turned in wood: a plate, a bowl or a cup.
+    fn takes_ware(&self) -> bool {
+        matches!(self.ware, Ware::Plate | Ware::Bowl | Ware::Cup)
+    }
+
+    /// The request without `ware`, which is read apart from the drawn parameters so an
+    /// unset request stays earthenware and draws exactly what it always drew.
+    fn bare(&self, request: &ThingRequest) -> ThingRequest {
+        let mut bare = request.clone();
+        if self.takes_ware() {
+            bare.params.remove("ware");
+        }
+        bare
+    }
+
+    /// Whether the request asks for wood.
+    fn wooden(&self, request: &ThingRequest) -> bool {
+        self.takes_ware()
+            && request
+                .params
+                .get("ware")
+                .and_then(Value::choice)
+                .is_some_and(|ware| ware == "wood")
     }
 
     /// Radius and height of the body, and how far a handle reaches past it.
@@ -136,7 +184,10 @@ impl Tableware {
         }
     }
 
-    fn slot(&self) -> &'static str {
+    fn slot(&self, request: &ThingRequest) -> &'static str {
+        if self.wooden(request) {
+            return "furniture_inner";
+        }
         match self.ware {
             Ware::Tankard | Ware::Knife | Ware::Spoon | Ware::Fork => "pewter",
             Ware::Tray | Ware::Mug => "case",
@@ -237,7 +288,7 @@ impl Family for Tableware {
     }
 
     fn params(&self) -> &[ParamSpec] {
-        SIZE
+        if self.takes_ware() { WARE_PARAMS } else { SIZE }
     }
 
     fn states(&self) -> &[StateSpec] {
@@ -270,11 +321,20 @@ impl Family for Tableware {
         reason = "eleven pieces in one match, each setting its own stand-in"
     )]
     fn make(&self, request: &ThingRequest) -> Result<Thing, ValidationError> {
-        Params::of(request, SIZE, self.id())?;
+        if self.takes_ware()
+            && let Some(ware) = request.params.get("ware")
+            && !ware.choice().is_some_and(|name| WARES.contains(&name))
+        {
+            return Err(super::refused(
+                &format!("{}.params[ware]", self.id()),
+                format!("{ware:?} is not one of {WARES:?}"),
+            ));
+        }
+        Params::of(&self.bare(request), SIZE, self.id())?;
         let s = self.size(request);
         let (r, h, reach) = self.dims(s);
         let class = &self.class;
-        let slot = self.slot();
+        let slot = self.slot(request);
         let [a, u, d] = self.footprint(request);
         // A vessel's axis, its handle to +X.
         let (cx, cz) = (-reach * self.handle_out() * 0.5, d * 0.5);

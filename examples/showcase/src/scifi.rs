@@ -1612,6 +1612,10 @@ fn kit(id: &str, min: [f64; 2], max: [f64; 2]) -> Result<BuildingBuilder, Valida
     for (slot, key) in PALETTE {
         builder = builder.material(slot, key);
     }
+    // The furniture drawn by the reference things' families wears their slots.
+    for (slot, key) in furniture::FAMILY_PALETTE {
+        builder = builder.material(slot, key);
+    }
     // A hangar's sheeting has weathered, not rusted through; cushions are a
     // worn blue-grey, and the awnings a sun-faded red.
     Ok(builder

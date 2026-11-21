@@ -212,8 +212,9 @@ fn the_carved_keep_bakes_down_the_ladder_with_closed_solids() {
         .map(|level| drawn(&baked.level(level).expect("a level")))
         .collect();
     println!("carved keep levels: {drawn:?} triangles drawn");
-    // The plain keep is about 39,300.
-    assert!(drawn[0] < 56_000, "{drawn:?}");
+    // The populate pass dressed the keep: the plain keep is about 96,300 and the gargoyles add
+    // about 11,600. Measured 107,914.
+    assert!(drawn[0] < 112_000, "{drawn:?}");
     assert!(drawn.windows(2).all(|pair| pair[1] < pair[0]), "{drawn:?}");
 
     for (level, policy) in ladder.iter().enumerate() {

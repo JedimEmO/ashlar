@@ -12,22 +12,23 @@ use ashlar::{LodPolicy, TriangleMesh};
 use ashlar_manifold::{ManifoldMesher, bake, mesh_building};
 use ashlar_showcase::{Scene, building};
 
-/// Unique triangles the whole cottage may carry at full detail, interiors
-/// and furniture included: about a quarter over what it carries.
-const BUDGET: usize = 40_000;
+/// Unique triangles the whole cottage may carry at full detail, interiors,
+/// furniture and the things its rooms are dressed with included.
+const BUDGET: usize = 110_000;
 /// Triangles the far level of detail may carry, beyond 250 m: the shell,
 /// roof and chimney, and the posts, plates, braces and infill panels that
 /// keep the frame's pattern. About 15 % over what it carries.
 const FAR_BUDGET: usize = 4_200;
 
 /// Every undirected edge of an unwelded mesh appears exactly twice, in
-/// opposite directions, once its end points are quantised.
+/// opposite directions, once its end points are quantised to a micrometre, as
+/// the things' own tests quantise them.
 fn closed(mesh: &TriangleMesh) -> bool {
     let mut mesh = mesh.clone();
     mesh.unweld();
     let key = |p: DVec3| {
         #[expect(clippy::cast_possible_truncation, reason = "quantised micrometres")]
-        let q = |v: f64| (v * 1e5).round() as i64;
+        let q = |v: f64| (v * 1e6).round() as i64;
         [q(p.x), q(p.y), q(p.z)]
     };
     let mut edges: BTreeMap<([i64; 3], [i64; 3]), i32> = BTreeMap::new();
@@ -56,18 +57,18 @@ fn the_cottage_meshes_to_closed_elements_within_its_budget() {
     let mut unique = 0;
     let mut by_part: Vec<(usize, String)> = Vec::new();
     for (part, elements) in &meshed.parts {
+        // An element split into an outer and a cut batch, each open, is judged whole.
+        let mut whole: BTreeMap<&str, TriangleMesh> = BTreeMap::new();
         for element in elements {
             let count = element.mesh.triangle_count();
-            // A cut batch is half of a split element, and so open.
-            if !element.is_cut {
-                assert!(
-                    closed(&element.mesh),
-                    "{part}/{} is not a closed solid",
-                    element.id
-                );
-            }
+            let mesh = whole.entry(element.id.as_str()).or_default();
+            mesh.append(&element.mesh)
+                .expect("meshes of one element join");
             unique += count;
             by_part.push((count, format!("{part}/{}", element.id)));
+        }
+        for (id, mesh) in whole {
+            assert!(closed(&mesh), "{part}/{id} is not a closed solid");
         }
     }
     for group in &meshed.groups {
@@ -408,4 +409,45 @@ fn the_oak_grain_runs_along_every_member() {
             );
         }
     }
+}
+
+/// The cottage's play rows find what they name: each chest by its instance id with its body
+/// `chest_body` and its lid on the hinge `lid`, each bookcase by its id with its `carcass`,
+/// the bed and the table.
+#[test]
+fn the_cottage_keeps_its_named_instances() {
+    let cottage = building(Scene::TimberCottage).expect("the cottage builds");
+    let mut missing = Vec::new();
+    for (instance, element, joint) in [
+        ("hall_chest", "chest_body", Some("lid")),
+        ("pantry_chest", "chest_body", Some("lid")),
+        ("chamber_chest", "chest_body", Some("lid")),
+        ("parlour_shelf", "carcass", None),
+        ("landing_shelf", "carcass", None),
+        ("garret_shelf", "carcass", None),
+        ("chamber_bed", "bedframe", None),
+        ("hall_table", "woodwork", None),
+        ("parlour_hearth", "masonry", None),
+    ] {
+        let Some(found) = cottage.instance(instance) else {
+            missing.push(format!("no instance {instance}"));
+            continue;
+        };
+        let part = cottage.part(&found.part).expect("an instance's part");
+        if !part.elements.iter().any(|e| e.id == element) {
+            missing.push(format!(
+                "{instance} has no {element}: {:?}",
+                part.elements
+                    .iter()
+                    .map(|e| e.id.as_str())
+                    .collect::<Vec<_>>()
+            ));
+        }
+        if let Some(joint) = joint
+            && !part.joints.iter().any(|j| j.id == joint)
+        {
+            missing.push(format!("{instance} has no joint {joint}"));
+        }
+    }
+    assert!(missing.is_empty(), "{}", missing.join("\n"));
 }

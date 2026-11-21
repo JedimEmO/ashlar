@@ -22,19 +22,31 @@
     reason = "solids are laid out in x, y, z, w, h and d and their middles as sums halved, as the drawings are; a family's names are literals"
 )]
 
+pub mod armoury;
 pub mod bed;
 pub mod book;
 pub mod chest;
+pub mod fences;
 pub mod gallery;
+pub mod hearth;
+pub mod homewares;
+pub mod kitchen;
+pub mod outdoors;
 pub mod rules;
+pub mod scifi_devices;
+pub mod scifi_storage;
+pub mod shapes;
+pub mod street;
 pub mod tableware;
+pub mod tools;
+pub mod vessels;
 
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
 use std::sync::Arc;
 
 use ashlar::{Element, Geometry, Pose, StandIn, ThingMeta, UvMode, ValidationError};
-use ashlar_things::{Family, Kit, ParamSpec, ThingClass, ThingRequest, Value};
+use ashlar_things::{Family, Kit, ParamSpec, RunStyle, ThingClass, ThingRequest, Value};
 
 pub use rules::rules;
 
@@ -49,56 +61,196 @@ pub enum Style {
 
 /// Every reference family of a style, as a kit with the roles the rules name: `book`,
 /// `shelf-item`, `plate`, `bowl`, `cup`, `jug`, `tankard`, `knife`, `spoon`, `fork`, `chest`
-/// and `bed`.
+/// and `bed`, and the roles the populate rules name, from `crock` to `chain`.
+///
+/// A role may map to a family that is not built yet: the kit holds the name, and
+/// [`Kit::get`] answers `None` for it until the family is registered. Roles that share a
+/// family are told apart by [`Kit::role_params`]: `jar` is a crock of `form = jar`, `keg` a
+/// barrel of `size = keg`, `axe` the hand tool of `tool = axe`. The garden fork plays
+/// `garden-fork`, because `fork` is the table's.
 #[must_use]
 pub fn kit(style: Style) -> Kit {
     let mut kit = Kit::new();
     for family in families() {
-        if family.id().starts_with(style.prefix()) {
+        if style
+            .prefixes()
+            .iter()
+            .any(|prefix| family.id().starts_with(prefix))
+        {
             kit = kit.with_shared(family);
         }
     }
     let roles: &[(&str, &str)] = match style {
-        Style::Village => &[
-            ("book", "village:book"),
-            ("shelf-item", "village:book"),
-            ("chest", "village:chest"),
-            ("bed", "village:bed"),
-            ("plate", "village:plate"),
-            ("bowl", "village:bowl"),
-            ("cup", "village:cup"),
-            ("tankard", "village:tankard"),
-            ("jug", "village:jug"),
-            ("knife", "village:knife"),
-            ("spoon", "village:spoon"),
-            ("fork", "village:fork"),
-        ],
-        Style::Scifi => &[
-            ("book", "scifi:slate"),
-            ("shelf-item", "scifi:cartridge"),
-            ("chest", "scifi:cargo-case"),
-            ("bed", "scifi:bunk"),
-            ("plate", "scifi:tray"),
-            ("bowl", "scifi:tray"),
-            ("cup", "scifi:mug"),
-            ("tankard", "scifi:mug"),
-            ("jug", "scifi:mug"),
-            ("knife", "scifi:spork"),
-            ("spoon", "scifi:spork"),
-            ("fork", "scifi:spork"),
-        ],
+        Style::Village => &VILLAGE_ROLES,
+        Style::Scifi => &SCIFI_ROLES,
     };
     for (role, family) in roles {
         kit = kit.role(role, family);
     }
+    for (role, params) in role_params(style) {
+        kit = kit.role_params(role, params);
+    }
     kit
 }
 
+/// The village kit's roles and the families that play them.
+const VILLAGE_ROLES: [(&str, &str); 79] = [
+    ("book", "village:book"),
+    ("shelf-item", "village:book"),
+    ("chest", "village:chest"),
+    ("bed", "village:bed"),
+    ("plate", "village:plate"),
+    ("bowl", "village:bowl"),
+    ("cup", "village:cup"),
+    ("tankard", "village:tankard"),
+    ("jug", "village:jug"),
+    ("knife", "village:knife"),
+    ("spoon", "village:spoon"),
+    ("fork", "village:fork"),
+    // Vessels and containers.
+    ("crock", "village:crock"),
+    ("jar", "village:crock"),
+    ("bottle", "village:bottle"),
+    ("basket", "village:basket"),
+    ("sack", "village:sack"),
+    ("barrel", "village:barrel"),
+    ("keg", "village:barrel"),
+    ("bucket", "village:bucket"),
+    ("crate", "village:crate"),
+    // The kitchen.
+    ("board", "village:board"),
+    ("loaf", "village:loaf"),
+    ("cheese", "village:cheese"),
+    ("onions", "village:onion-string"),
+    ("herbs", "village:herb-bundle"),
+    ("utensils", "village:utensil-rail"),
+    ("churn", "village:butter-churn"),
+    // Homewares.
+    ("stool", "village:stool"),
+    ("bench", "village:bench"),
+    ("trestle", "village:trestle"),
+    ("shelf", "village:shelf"),
+    ("cupboard", "village:cupboard"),
+    ("ladder", "village:ladder"),
+    ("peg-rail", "village:peg-rail"),
+    ("picture", "village:picture"),
+    ("rug", "village:rug"),
+    ("hanging", "village:wall-hanging"),
+    ("cloak", "village:cloak"),
+    ("hat", "village:hat"),
+    ("spinning-wheel", "village:spinning-wheel"),
+    // Fire and light.
+    ("fire-irons", "village:fire-irons"),
+    ("kettle", "village:kettle"),
+    ("cauldron", "village:cauldron"),
+    ("log-basket", "village:log-basket"),
+    ("candlestick", "village:candlestick"),
+    ("lantern", "village:lantern"),
+    // The yard.
+    ("well", "village:well"),
+    ("trough", "village:trough"),
+    ("handcart", "village:handcart"),
+    ("woodpile", "village:woodpile"),
+    ("chopping-block", "village:chopping-block"),
+    ("bale", "village:hay-bale"),
+    ("beehive", "village:beehive"),
+    ("scarecrow", "village:scarecrow"),
+    ("garden-bed", "village:garden-bed"),
+    ("planter", "village:garden-bed"),
+    ("stepping-stone", "village:stepping-stone"),
+    // Tools.
+    ("axe", "village:hand-tool"),
+    ("hatchet", "village:hand-tool"),
+    ("saw", "village:hand-tool"),
+    ("sickle", "village:hand-tool"),
+    ("hammer", "village:hand-tool"),
+    ("spade", "village:hand-tool"),
+    ("garden-fork", "village:hand-tool"),
+    ("rake", "village:hand-tool"),
+    ("broom", "village:broom"),
+    ("tool-rack", "village:tool-rack"),
+    // The street.
+    ("signpost", "village:signpost"),
+    ("shop-sign", "village:shop-sign"),
+    ("stall", "village:market-stall"),
+    ("washing-line", "village:washing-line"),
+    ("lamp-post", "village:lamp-post"),
+    ("notice-board", "village:notice-board"),
+    // The keep.
+    ("weapon-rack", "keep:weapon-rack"),
+    ("shield", "keep:shield"),
+    ("brazier", "keep:brazier"),
+    ("torch", "keep:torch-sconce"),
+    ("chain", "keep:chain"),
+];
+
+/// The sci-fi kit's roles and the families that play them.
+const SCIFI_ROLES: [(&str, &str); 22] = [
+    ("book", "scifi:slate"),
+    ("shelf-item", "scifi:cartridge"),
+    ("chest", "scifi:cargo-case"),
+    ("bed", "scifi:bunk"),
+    ("plate", "scifi:tray"),
+    ("bowl", "scifi:tray"),
+    ("cup", "scifi:mug"),
+    ("tankard", "scifi:mug"),
+    ("jug", "scifi:mug"),
+    ("knife", "scifi:spork"),
+    ("spoon", "scifi:spork"),
+    ("fork", "scifi:spork"),
+    ("terminal", "scifi:terminal"),
+    ("console", "scifi:console"),
+    ("generator", "scifi:generator"),
+    ("service-panel", "scifi:wall-panel"),
+    ("floor-light", "scifi:floor-light"),
+    ("locker", "scifi:locker"),
+    ("rack", "scifi:cargo-rack"),
+    ("crate", "scifi:crate"),
+    ("hydro-tray", "scifi:hydro-tray"),
+    ("bottle", "scifi:mug"),
+];
+
+/// The params each role that shares a family is given.
+fn role_params(style: Style) -> Vec<(&'static str, BTreeMap<String, Value>)> {
+    if style != Style::Village {
+        return Vec::new();
+    }
+    let choice = |name: &str, value: &str| {
+        BTreeMap::from([(name.to_owned(), Value::Choice(value.to_owned()))])
+    };
+    let mut out = vec![
+        ("jar", choice("form", "jar")),
+        ("barrel", choice("size", "barrel")),
+        ("keg", choice("size", "keg")),
+        (
+            "planter",
+            BTreeMap::from([
+                ("length".to_owned(), Value::Float(0.8)),
+                ("width".to_owned(), Value::Float(0.3)),
+            ]),
+        ),
+    ];
+    for (role, tool) in [
+        ("axe", "axe"),
+        ("hatchet", "hatchet"),
+        ("saw", "saw"),
+        ("sickle", "sickle"),
+        ("hammer", "hammer"),
+        ("spade", "spade"),
+        ("garden-fork", "fork"),
+        ("rake", "rake"),
+    ] {
+        out.push((role, choice("tool", tool)));
+    }
+    out
+}
+
 impl Style {
-    fn prefix(self) -> &'static str {
+    /// The family ids a kit of the style takes: the keep's families are the village's.
+    fn prefixes(self) -> &'static [&'static str] {
         match self {
-            Self::Village => "village:",
-            Self::Scifi => "scifi:",
+            Self::Village => &["village:", "keep:"],
+            Self::Scifi => &["scifi:"],
         }
     }
 }
@@ -114,7 +266,49 @@ pub fn families() -> Vec<Arc<dyn Family>> {
     all.extend(chest::families());
     all.extend(bed::families());
     all.extend(tableware::families());
+    all.extend(vessels::families());
+    all.extend(kitchen::families());
+    all.extend(homewares::families());
+    all.extend(hearth::families());
+    all.extend(armoury::families());
+    all.extend(scifi_devices::families());
+    all.extend(scifi_storage::families());
+    all.extend(outdoors::families());
+    all.extend(tools::families());
+    all.extend(street::families());
     all.sort_by(|a, b| a.id().cmp(b.id()));
+    all
+}
+
+/// Every reference run style, both styles, ordered by id: the fences and the sci-fi railing.
+#[must_use]
+pub fn styles() -> Vec<Arc<dyn RunStyle>> {
+    let mut all = fences::styles();
+    all.extend(scifi_devices::styles());
+    all.sort_by(|a, b| a.id().cmp(b.id()));
+    all
+}
+
+/// What every slot a reference thing or run wears is bound to in the showcase's library:
+/// [`BINDINGS`], then each family file's own `SLOTS`. Each slot is named once.
+#[must_use]
+pub fn bindings() -> Vec<(&'static str, &'static str)> {
+    let mut all: Vec<(&'static str, &'static str)> = BINDINGS.to_vec();
+    for slots in [
+        vessels::SLOTS,
+        kitchen::SLOTS,
+        homewares::SLOTS,
+        hearth::SLOTS,
+        armoury::SLOTS,
+        scifi_devices::SLOTS,
+        scifi_storage::SLOTS,
+        outdoors::SLOTS,
+        tools::SLOTS,
+        street::SLOTS,
+        fences::SLOTS,
+    ] {
+        all.extend_from_slice(slots);
+    }
     all
 }
 

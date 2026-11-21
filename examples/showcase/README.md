@@ -16,6 +16,9 @@ what each kit is.
   The corporate tower's bays are placed by the facade grammar in `corporate::facade()`.
 - `src/household.rs` — the `Household` catalogue, eighteen pieces from a bed to a candle, and `parametric::village_houses`,
   the `village-houses` scene: four generated, dressed and furnished houses in a row.
+- `src/things/` — the reference families (84, in a village, a keep and a sci-fi style), the five run styles,
+  `rules` (the household's floor, wall, content and surface rules), `gallery` and the four scenes `things-kitchen`, `things-yard`, `things-keep` and `things-hab`.
+  `src/furnishings.rs` and `src/cottage.rs`, `keep.rs` and `yard.rs` dress the timber cottage, the keep and its yard by hand from tables.
 - `src/carving.rs`, `src/ivy.rs` — the keep's gargoyle, a signed distance field meshed by the kernel,
   and the ivy grown over the meshed keep; `keep::carved()` fuses two gargoyles into the parapet.
   The preview scene `ivy-keep` draws both.
@@ -47,5 +50,6 @@ meshes a `Floorplan` with no pair filtered out, and `tests/corporate_grammar.rs`
 tower's recipe bit for bit against the hand-written ring.
 `tests/carving.rs` holds the gargoyle closed, bored and fused into the parapet and the carved keep's ladder,
 and `tests/ivy.rs` grows ivy over the keep, the cottage, the villa and the bridge and holds it clear of the stone and out of every opening.
-`tests/household.rs` holds every catalogue part to its footprint and its room and the four village houses to no overlap and no missing piece,
-and `tests/windows.rs` holds the cottage's and the keep's panes clear near and mapped far, and each in a portal.
+`tests/household.rs` holds every catalogue part to its footprint and its room and the four village houses to no overlap and no missing piece.
+`tests/things*.rs` hold every family to twelve seeds, every state and every level, and each family file's own behaviour, `tests/populated.rs` the gallery scenes and the hand-dressed places, and `tests/things_outdoor.rs` that every fence style stops a walker between its posts and every gate leaf keeps its foot over the ground it swings across.
+And `tests/windows.rs` holds the cottage's and the keep's panes clear near and mapped far, and each in a portal.

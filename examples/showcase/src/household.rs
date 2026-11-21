@@ -12,21 +12,26 @@
 //! origin: it hangs from its bulb, [`LAMP_DROP`] under the ceiling, which is where a game's
 //! room light goes.
 //!
-//! The bed, the chest and the books are the reference things' families
-//! ([`crate::things`]): an oak bed made up with a draped sheet and blanket, an oak chest bound
-//! in iron with its lid on a hinge. What lies on the furniture is placed by the things' dress
-//! rules, so the pieces a rule dresses carry the surfaces it puts things on: a shelf of the
-//! bookcase or the dresser, the table's top and a seat at each place round it, the desk's top,
-//! a fixed chest's lid. What no rule places is still the piece's own geometry, in elements
-//! named `clutter-*`: a pot on its trivet in the hearth and tongs against it, a pan on the
-//! range's rail and a hat on the last peg.
+//! The bed, the chest, the barrels, the crates, the candles and the rug are the reference
+//! things' families ([`crate::things`]), made at the catalogue's sizes: an oak bed made up
+//! with a draped sheet and blanket, an oak chest bound in iron with its lid on a hinge, a
+//! seamed and hooped barrel, two boarded crates, a candle in a turned stick and a woven rug.
+//!
+//! What lies on the furniture is placed by the things' dress rules, so the pieces a rule
+//! dresses carry the surfaces it puts things on: a shelf of the bookcase or the dresser, the
+//! table's top and a seat at each place round it, the desk's top, a fixed chest's lid, the
+//! hearth's mantel, the range's plate, the worktable's top and the floor under it, the
+//! wardrobe's top, the washstand beside its basin and a barrel's lid. The hearth's crane and
+//! the bench's pegs are hooks a rule hangs things from (`hook-0`, `peg-0` to `peg-4`). What no
+//! rule places is still the piece's own geometry, in elements named `clutter-*`: tongs against
+//! the hearth and a pan on the range's rail.
 //!
 //! The parts are [collated](ashlar::PartBuilder::collated), so a building that is not merged
 //! draws each placement as one piece per material. In a merged building, as a generated house
 //! is, the pieces are unioned into their storey's group instead.
 
 use std::f64::consts::{FRAC_PI_2, PI};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use ashlar::furnish::{Catalogue, FurnishRoom, FurnitureItem, LAMP_DROP, Mount, RoomKind};
 use ashlar::glam::DQuat;
@@ -37,10 +42,10 @@ use ashlar::{
 use ashlar_things::{Family, ThingRequest, Value};
 
 use crate::furnishings::bookshelf_carcass;
-use crate::things::{bed::Bed, chest::Chest};
+use crate::things::{self, Style, bed::Bed, chest::Chest};
 
 /// The slots a household part wears.
-pub const SLOTS: [&str; 20] = [
+pub const SLOTS: [&str; 26] = [
     "timber_frame",
     "furniture",
     "furniture_inner",
@@ -61,6 +66,13 @@ pub const SLOTS: [&str; 20] = [
     "book_red",
     "book_blue",
     "stone_plinth",
+    // The families the barrels, crates, candles and the range's crock are made of.
+    "cast_iron",
+    "pewter",
+    "pitch",
+    "tallow",
+    "rope",
+    "stoneware",
 ];
 
 /// The showcase's household furniture as a [`Catalogue`].
@@ -256,7 +268,7 @@ impl Catalogue for Household {
                 table_sockets(),
             ),
             "bed" => bed(room_id)?,
-            "rug" => rug(part_id, &zone),
+            "rug" => rug(room_id)?,
             "hearth" => hearth(part_id, &zone, tall),
             "range" => range(part_id, &zone, tall),
             "dresser" => dresser(part_id, &zone),
@@ -264,10 +276,10 @@ impl Catalogue for Household {
             "wardrobe" => wardrobe(part_id, &zone),
             "washstand" | "bedroom-washstand" => washstand(part_id, &zone),
             "tub" => tub(part_id, &zone),
-            "barrels" => barrel(part_id, &zone),
-            "crates" => crates(part_id, &zone),
+            "barrels" => barrel(room_id)?,
+            "crates" => crates(room_id)?,
             "desk" => desk(part_id, &zone),
-            other if other.starts_with("candle-on-") => candle(part_id, &zone),
+            other if other.starts_with("candle-on-") => candle(room_id, &zone)?,
             other => {
                 return Err(ValidationError {
                     path: format!("furnish.items[{other}]"),
@@ -282,7 +294,7 @@ impl Catalogue for Household {
 /// The part again, collated, with every element interior and in the room, and its sockets
 /// and joints kept. Elements on a joint and grid cloth stay their own meshes; the rest union
 /// into the storey.
-fn rebuilt(part: Part, id: &str, zone: &ZoneId) -> Result<Part, ValidationError> {
+pub(crate) fn rebuilt(part: Part, id: &str, zone: &ZoneId) -> Result<Part, ValidationError> {
     let mut builder = Part::builder(id).collated();
     for mut element in part.elements {
         element.standalone = element.joint.is_some() || has_grid(&element.geometry);
@@ -435,15 +447,6 @@ fn table_sockets() -> Vec<Socket> {
         }
     }
     sockets
-}
-
-/// A box of `size` standing on `[x, y, z]`, the middle of its base, turned `yaw` about `+Y`.
-fn turned(size: [f64; 3], at: [f64; 3], yaw: f64, bevel: f64) -> Geometry {
-    Geometry::chamfered_cuboid(size, bevel).placed(
-        Pose::at(at)
-            .rotated(DQuat::from_rotation_y(yaw))
-            .compose(Pose::at([-size[0] * 0.5, 0.0, -size[2] * 0.5])),
-    )
 }
 
 /// A clutter element: `clutter-{id}` in `slot`, zoned to the room, box-mapped.
@@ -620,7 +623,12 @@ fn pendant(id: &str, zone: &ZoneId) -> Part {
         .expect("the pendant is valid")
 }
 
-/// A hall bench under a rail of coat pegs, with two coats hung on it.
+/// The bench's pegs, along its rail: where each stands across the rail.
+const BENCH_PEGS: [f64; 5] = [-0.48, -0.24, 0.0, 0.24, 0.48];
+
+/// A hall bench under a rail of five coat pegs. Each peg's top, short of its end, is a hook
+/// socket `peg-{k}`, `+Z` out of the wall, which the `pegs-garments` rule hangs cloaks and a
+/// hat from.
 fn bench_pegs(id: &str, zone: &ZoneId) -> Part {
     let wood = union([
         rounded([-0.60, 0.42, 0.04], [0.60, 0.465, 0.40], 0.008),
@@ -629,48 +637,100 @@ fn bench_pegs(id: &str, zone: &ZoneId) -> Part {
         boxed([-0.53, 0.30, 0.07], [0.53, 0.36, 0.10]),
         rounded([-0.60, 1.58, 0.0], [0.60, 1.75, 0.03], 0.006),
     ]);
-    let pegs = union([-0.42, -0.14, 0.14, 0.42].map(|x| bar_z([x, 1.665, 0.01], 0.012, 0.10)));
-    let coats = union([
-        rounded([-0.56, 0.98, 0.045], [-0.28, 1.70, 0.17], 0.04),
-        rounded([0.02, 1.04, 0.045], [0.27, 1.70, 0.16], 0.04),
-    ]);
-    // A felt hat on the last peg, its crown over the peg's end and its brim to the wall.
-    let hat = bar_z([0.42, 1.62, 0.035], 0.15, 0.012).union(bar_z([0.42, 1.62, 0.04], 0.085, 0.10));
-    Part::builder(id)
+    let pegs = union(BENCH_PEGS.map(|x| bar_z([x, 1.665, 0.01], 0.012, 0.10)));
+    let mut part = Part::builder(id)
         .element(element("bench", wood, "furniture", zone).collision(Collision::Bounds))
-        .element(element("pegs", pegs, "metal", zone))
-        .element(element("coats", coats, "cloth", zone))
-        .element(clutter("hat", hat, "cloth", zone))
-        .build()
-        .expect("the bench is valid")
+        .element(element("pegs", pegs, "metal", zone));
+    for (k, x) in BENCH_PEGS.into_iter().enumerate() {
+        part = part.socket(Socket::new(
+            format!("peg-{k}"),
+            Pose::at([x, 1.665 + 0.012, 0.10]),
+        ));
+    }
+    part.build().expect("the bench is valid")
 }
 
-/// A woven rug, a millimetre off the floor so nothing standing on it shares its plane. It is
-/// 1.70 x 1.10 m turned 0.09 rad, so it lies a little askew and still inside its 1.80 x 1.25 m
-/// footprint.
-fn rug(id: &str, zone: &ZoneId) -> Part {
-    Part::builder(id)
-        .element(element(
-            "rug",
-            turned([1.70, 0.012, 1.10], [0.0, 0.001, 0.625], 0.09, 0.004),
-            "cloth",
-            zone,
-        ))
-        .build()
-        .expect("the rug is valid")
+/// The reference family `id`, from the village kit.
+pub(crate) fn family(id: &str) -> Arc<dyn Family> {
+    static KIT: OnceLock<ashlar_things::Kit> = OnceLock::new();
+    KIT.get_or_init(|| things::kit(Style::Village))
+        .get(id)
+        .cloned()
+        .unwrap_or_else(|| panic!("the village kit has {id}"))
 }
 
-/// A stone hearth whose breast reaches `top`, with an oak mantel, logs and embers.
+/// The made part of `request` from the family `id`, its elements and sockets moved by
+/// `offset` so it stands where the catalogue item's footprint wants it.
+///
+/// A family that takes `detail = merged` is asked for it: a catalogue piece is unioned into its
+/// storey in a generated house, which is where the catalogue is used, so it is set dressing.
+fn made(id: &str, request: &ThingRequest, offset: [f64; 3]) -> Result<Part, ValidationError> {
+    let family = family(id);
+    let takes = family.params().iter().any(|spec| {
+        spec.name == "detail"
+            && matches!(spec.range, ashlar_things::ParamRange::Choice(names) if names.contains(&"merged"))
+    });
+    let mut request = request.clone();
+    if takes {
+        request
+            .params
+            .insert("detail".into(), Value::Choice("merged".into()));
+    }
+    let mut part = family.make(&request)?.part;
+    let shift = Pose::at(offset);
+    for element in &mut part.elements {
+        element.geometry = element
+            .geometry
+            .clone()
+            .placed(shift.compose(element.geometry.pose));
+    }
+    for socket in &mut part.sockets {
+        socket.pose = shift.compose(socket.pose);
+    }
+    for joint in &mut part.joints {
+        joint.frame = shift.compose(joint.frame);
+    }
+    Ok(part)
+}
+
+/// A woven rug, a `village:rug` the catalogue's 1.80 by 1.25 m, its pattern and its curled
+/// corner drawn from the room.
+fn rug(room: &str) -> Result<Part, ValidationError> {
+    let request = ThingRequest::seeded(room_seed(room))
+        .with_param("width", Value::Float(1.80))
+        .with_param("depth", Value::Float(1.25));
+    made("village:rug", &request, [0.0; 3])
+}
+
+/// Where the hearth's crane holds its pot: the hook at the end of its arm, over the fire.
+pub const CRANE_HOOK: [f64; 3] = [0.0, 0.83, 0.33];
+
+/// A stone hearth whose breast reaches `top`, with an oak mantel, logs and embers, and an
+/// iron crane on a post at the opening's side whose arm swings a pot over the fire.
+///
+/// The crane's hook is the socket `hook-0`, which the `hearth-pot` rule hangs a cauldron
+/// from, and the mantel's ledge in front of the breast is the surface `mantel`.
 fn hearth(id: &str, zone: &ZoneId, top: f64) -> Part {
     let stone = union([
         boxed([-0.80, 0.0, 0.0], [0.80, top, 0.55]),
         rounded([-0.80, 0.0, 0.50], [0.80, 0.10, 0.70], 0.01),
     ])
     .subtract(boxed([-0.45, 0.12, 0.08], [0.45, 0.86, 0.80]));
+    // The logs lie low on the dogs, so a pot on the crane clears them.
     let oak = union([
         rounded([-0.86, 0.95, 0.42], [0.86, 1.07, 0.68], 0.012),
         bar_x([-0.32, 0.19, 0.27], 0.06, 0.60),
-        bar_x([-0.26, 0.29, 0.33], 0.05, 0.50),
+        bar_x([-0.26, 0.24, 0.41], 0.045, 0.50),
+    ]);
+    let [hx, hy, hz] = CRANE_HOOK;
+    // The post stands in a socket on the hearth floor and a staple under the lintel; the arm
+    // runs out from it at the lintel, with a brace under it and an S-hook at its end.
+    let crane = union([
+        post([-0.40, 0.12, hz], 0.013, 0.735),
+        bar_x([-0.40, hy + 0.012, hz], 0.010, 0.40 + hx + 0.02),
+        Geometry::cylinder(0.008, 0.30, 8)
+            .placed(Pose::at([-0.40, hy - 0.24, hz]).rotated(DQuat::from_rotation_z(-0.92))),
+        post([hx, hy, hz], 0.005, 0.012),
     ]);
     Part::builder(id)
         .element(element("breast", stone, "stone_plinth", zone).collision(Collision::Bounds))
@@ -681,11 +741,19 @@ fn hearth(id: &str, zone: &ZoneId, top: f64) -> Part {
             "embers",
             zone,
         ))
-        .element(clutter(
-            "pot",
-            hearth_pot().union(coal_lumps([0.0, 0.165, 0.31], [0.56, 0.26])),
+        .element(element(
+            "coals",
+            coal_lumps([0.0, 0.165, 0.31], [0.56, 0.26]),
             "metal",
             zone,
+        ))
+        .element(element("crane", crane, "metal", zone))
+        .element(clutter("tongs", hearth_tongs(), "metal", zone))
+        .socket(Socket::new("hook-0", Pose::at(CRANE_HOOK)))
+        .socket(Socket::surface(
+            "mantel",
+            Pose::at([0.0, 1.07, 0.615]),
+            SocketSurface::new([1.64, 0.13]).clear(0.6),
         ))
         .build()
         .expect("the hearth is valid")
@@ -721,21 +789,9 @@ pub fn coal_lumps(at: [f64; 3], size: [f64; 2]) -> Geometry {
     }))
 }
 
-/// An iron pot on a trivet over the hearth's logs, and a pair of tongs leaning on the breast
-/// beside the opening, their foot on the slab.
-fn hearth_pot() -> Geometry {
-    let mut iron = vec![
-        post([0.0, 0.385, 0.36], 0.15, 0.015),
-        post([0.0, 0.395, 0.36], 0.12, 0.15),
-    ];
-    for k in 0..3 {
-        let a = f64::from(k) * 2.0 * PI / 3.0 + 0.3;
-        iron.push(post(
-            [0.13 * a.cos(), 0.115, 0.36 + 0.13 * a.sin()],
-            0.008,
-            0.28,
-        ));
-    }
+/// A pair of tongs leaning on the breast beside the opening, their foot on the slab.
+fn hearth_tongs() -> Geometry {
+    let mut iron = Vec::new();
     // Leaning back 0.136 rad, from the slab at z 0.66 to the breast's face at 0.55.
     let lean = DQuat::from_rotation_x(-0.136);
     for x in [0.645, 0.675] {
@@ -756,21 +812,40 @@ fn range(id: &str, zone: &ZoneId, top: f64) -> Part {
         rounded([-0.53, 0.80, 0.10], [0.53, 0.84, 0.66], 0.006),
         bar_x([-0.46, 0.70, 0.66], 0.010, 0.92),
     ])
-    .subtract(boxed([-0.40, 0.30, 0.585], [-0.10, 0.55, 0.70]));
+    .subtract(boxed([-0.40, 0.30, 0.45], [-0.10, 0.55, 0.70]));
     let shelf = rounded([-0.68, 1.32, 0.40], [0.68, 1.37, 0.66], 0.006);
-    let pots = union([
-        post([-0.24, 0.84, 0.36], 0.12, 0.16),
-        post([0.25, 0.84, 0.38], 0.09, 0.12),
-    ]);
-    Part::builder(id)
-        .element(element("breast", stone, "stone_plinth", zone).collision(Collision::Bounds))
+    // A lidded stew crock on the plate's left; its right is the surface `top` a kettle is put
+    // on.
+    let crock = ThingRequest::seeded(11)
+        .with_param("form", Value::Choice("crock".into()))
+        .with_param("size", Value::Float(0.1))
+        .with_param("girth", Value::Float(1.0))
+        .with_param("glaze", Value::Choice("upper".into()))
+        .with_state("lid", "on");
+    let depth = family("village:crock").footprint(&crock)[2];
+    let mut part = Part::builder(id);
+    if let Ok(pot) = made("village:crock", &crock, [-0.24, 0.84, 0.36 - depth * 0.5]) {
+        for element in pot.elements {
+            part = part.element(element);
+        }
+    }
+    part.element(element("breast", stone, "stone_plinth", zone).collision(Collision::Bounds))
         .element(element("stove", iron, "metal", zone).collision(Collision::Bounds))
         .element(element("shelf", shelf, "furniture", zone))
-        .element(element("pots", pots, "ceramic", zone))
         .element(element(
             "fire",
-            boxed([-0.39, 0.31, 0.59], [-0.11, 0.54, 0.60]),
+            boxed([-0.39, 0.301, 0.451], [-0.11, 0.54, 0.465]).union(rounded(
+                [-0.39, 0.301, 0.451],
+                [-0.11, 0.325, 0.58],
+                0.005,
+            )),
             "embers",
+            zone,
+        ))
+        .element(element(
+            "coals",
+            coal_lumps([-0.25, 0.325, 0.515], [0.24, 0.10]),
+            "metal",
             zone,
         ))
         .element(clutter(
@@ -781,11 +856,18 @@ fn range(id: &str, zone: &ZoneId, top: f64) -> Part {
             "metal",
             zone,
         ))
+        .socket(Socket::surface(
+            "top",
+            Pose::at([0.25, 0.84, 0.38]),
+            SocketSurface::new([0.50, 0.50]).clear(0.46),
+        ))
         .build()
         .expect("the range is valid")
 }
 
-/// A kitchen dresser: a cupboard base, a rack of two shelves, plates and two jugs.
+/// A kitchen dresser: a cupboard base, a rack of two shelves and plates on them. The rack's
+/// shelves are surfaces `shelf-0` and `shelf-1`, and the worktop in front of the rack is the
+/// surface `counter`.
 fn dresser(id: &str, zone: &ZoneId) -> Part {
     let mut wood = vec![
         // The cupboard on its plinth, under a worktop that oversails it.
@@ -834,8 +916,6 @@ fn dresser(id: &str, zone: &ZoneId) -> Part {
             );
         }
     }
-    plates.push(post([-0.40, 0.85, 0.30], 0.065, 0.18));
-    plates.push(post([0.42, 0.85, 0.28], 0.055, 0.14));
     let handles = union([
         bar_z([-0.08, 0.55, 0.49], 0.012, 0.03),
         bar_z([0.08, 0.55, 0.49], 0.012, 0.03),
@@ -852,10 +932,18 @@ fn dresser(id: &str, zone: &ZoneId) -> Part {
             SocketSurface::new([1.2, 0.17]).clear(ceiling - top - 0.01),
         ));
     }
-    part.build().expect("the dresser is valid")
+    part.socket(Socket::surface(
+        "counter",
+        Pose::at([0.0, 0.85, 0.385]),
+        SocketSurface::new([1.36, 0.21]).clear(0.38),
+    ))
+    .build()
+    .expect("the dresser is valid")
 }
 
-/// A worktable with bowls and a loaf on it.
+/// A worktable: a scrubbed top on four legs with aprons, and stretchers low along its sides,
+/// so the floor under it is free between them. Its top is the surface `top`, a board's place,
+/// and the floor under it the surface `under`, for baskets and crocks.
 fn worktable(id: &str, zone: &ZoneId) -> Part {
     let mut wood = vec![eased([-0.60, 0.80, 0.0], [0.60, 0.85, 0.70], 0.012)];
     for (x, z) in [(-0.55, 0.05), (0.49, 0.05), (-0.55, 0.59), (0.49, 0.59)] {
@@ -868,32 +956,20 @@ fn worktable(id: &str, zone: &ZoneId) -> Part {
     for x in [-0.54, 0.515] {
         wood.push(rounded([x, 0.70, 0.08], [x + 0.025, 0.805, 0.62], 0.005));
     }
-    wood.push(rounded([-0.55, 0.14, 0.30], [0.55, 0.18, 0.34], 0.006));
-    let bowl = |x: f64, z: f64, r: f64| {
-        Geometry::revolve(
-            [
-                [0.0, 0.0],
-                [r * 0.55, 0.0],
-                [r, r * 0.55],
-                [r * 0.9, r * 0.55],
-                [r * 0.48, r * 0.12],
-                [0.0, r * 0.12],
-            ],
-            18,
-        )
-        .placed(Pose::at([x, 0.85, z]))
-    };
-    let loaf = rounded([0.18, 0.85, 0.30], [0.46, 0.95, 0.46], 0.04);
+    for x in [-0.545, 0.495] {
+        wood.push(rounded([x, 0.14, 0.11], [x + 0.05, 0.18, 0.59], 0.006));
+    }
     Part::builder(id)
-        .element(
-            element("table", union(wood).union(loaf), "furniture", zone)
-                .collision(Collision::Bounds),
-        )
-        .element(element(
-            "bowls",
-            bowl(-0.32, 0.38, 0.15).union(bowl(-0.05, 0.22, 0.10)),
-            "ceramic",
-            zone,
+        .element(element("table", union(wood), "furniture", zone).collision(Collision::Bounds))
+        .socket(Socket::surface(
+            "top",
+            Pose::at([0.0, 0.85, 0.35]),
+            SocketSurface::new([1.14, 0.64]).clear(0.5),
+        ))
+        .socket(Socket::surface(
+            "under",
+            Pose::at([0.0, 0.0, 0.35]),
+            SocketSurface::new([0.96, 0.44]).clear(0.68),
         ))
         .build()
         .expect("the worktable is valid")
@@ -941,11 +1017,16 @@ fn wardrobe(id: &str, zone: &ZoneId) -> Part {
                 .collision(Collision::Bounds),
         )
         .element(element("handles", handles, "metal", zone))
+        .socket(Socket::surface(
+            "top",
+            Pose::at([0.0, 2.0, 0.30]),
+            SocketSurface::new([1.06, 0.56]).clear(0.45),
+        ))
         .build()
         .expect("the wardrobe is valid")
 }
 
-/// A washstand with a basin and a jug.
+/// A washstand with a basin; the top beside the basin is the surface `top`, a jug's place.
 fn washstand(id: &str, zone: &ZoneId) -> Part {
     let mut wood = vec![rounded([-0.40, 0.70, 0.0], [0.40, 0.73, 0.50], 0.006)];
     for (x, z) in [(-0.37, 0.02), (0.32, 0.02), (-0.37, 0.43), (0.32, 0.43)] {
@@ -964,10 +1045,14 @@ fn washstand(id: &str, zone: &ZoneId) -> Part {
         20,
     )
     .placed(Pose::at([-0.08, 0.73, 0.25]));
-    let jug = post([0.25, 0.73, 0.18], 0.055, 0.12);
     Part::builder(id)
         .element(element("stand", union(wood), "furniture", zone).collision(Collision::Bounds))
-        .element(element("basin_and_jug", basin.union(jug), "ceramic", zone))
+        .element(element("basin", basin, "ceramic", zone))
+        .socket(Socket::surface(
+            "top",
+            Pose::at([0.245, 0.73, 0.25]),
+            SocketSurface::new([0.27, 0.46]).clear(0.4),
+        ))
         .build()
         .expect("the washstand is valid")
 }
@@ -990,74 +1075,28 @@ fn tub(id: &str, zone: &ZoneId) -> Part {
         .expect("the tub is valid")
 }
 
-/// A barrel with three iron hoops.
-fn barrel(id: &str, zone: &ZoneId) -> Part {
-    let (r0, r1, h) = (0.245, 0.285, 0.90);
-    // The stave's radius at height y: a bulge from r0 at the ends to r1 at the middle.
-    let radius = |y: f64| {
-        let t = (y / h - 0.5) * 2.0;
-        r1 - (r1 - r0) * t * t
-    };
-    let mut profile = vec![[0.0, 0.0]];
-    for k in 0..=8 {
-        let y = h * f64::from(k) / 8.0;
-        profile.push([radius(y), y]);
-    }
-    profile.push([0.0, h]);
-    let staves = Geometry::revolve(profile, 20).placed(Pose::at([0.0, 0.0, 0.30]));
-    let hoop = |y: f64| {
-        let r = radius(y + 0.02);
-        Geometry::revolve(
-            [
-                [r - 0.012, y],
-                [r + 0.008, y],
-                [r + 0.008, y + 0.04],
-                [r - 0.012, y + 0.04],
-            ],
-            20,
-        )
-        .placed(Pose::at([0.0, 0.0, 0.30]))
-    };
-    Part::builder(id)
-        .element(element("staves", staves, "furniture", zone).collision(Collision::Bounds))
-        .element(element(
-            "hoops",
-            union([hoop(0.09), hoop(0.43), hoop(0.77)]),
-            "metal",
-            zone,
-        ))
-        .build()
-        .expect("the barrel is valid")
+/// The catalogue's barrel: a `village:barrel` of the barrel size, lidded, centred in the
+/// item's 0.60 m square, its staves seamed and its hoops on the bulge; its lid's top is the
+/// socket `top` a jug may stand on.
+fn barrel(room: &str) -> Result<Part, ValidationError> {
+    let request = ThingRequest::seeded(room_seed(room))
+        .with_param("size", Value::Choice("barrel".into()))
+        .with_param("weathered", Value::Bool(false))
+        .with_state("lid", "on");
+    let depth = family("village:barrel").footprint(&request)[2];
+    made("village:barrel", &request, [0.0, 0.0, (0.60 - depth) * 0.5])
 }
 
-/// Two crates, one on the other.
-fn crates(id: &str, zone: &ZoneId) -> Part {
-    let groove = |crate_box: Geometry, x: [f64; 2], y: f64, z: f64| {
-        crate_box.subtract(boxed([x[0], y, z - 0.01], [x[1], y + 0.012, z + 0.01]))
-    };
-    let lower = groove(
-        groove(
-            rounded([-0.40, 0.0, 0.0], [0.40, 0.38, 0.60], 0.012),
-            [-0.41, 0.41],
-            0.12,
-            0.60,
-        ),
-        [-0.41, 0.41],
-        0.25,
-        0.60,
-    );
-    let upper = groove(
-        rounded([-0.30, 0.38, 0.07], [0.27, 0.70, 0.52], 0.012),
-        [-0.31, 0.28],
-        0.53,
-        0.52,
-    );
-    Part::builder(id)
-        .element(
-            element("crates", lower.union(upper), "furniture", zone).collision(Collision::Bounds),
-        )
-        .build()
-        .expect("the crates are valid")
+/// The catalogue's crates: two `village:crate`s of one size, one on the other and turned a
+/// little, exactly the item's 0.80 by 0.70 by 0.60 m.
+fn crates(room: &str) -> Result<Part, ValidationError> {
+    let request = ThingRequest::seeded(room_seed(room))
+        .with_param("width", Value::Float(0.80))
+        .with_param("depth", Value::Float(0.60))
+        .with_param("height", Value::Float(0.35))
+        .with_param("stack", Value::Int(2))
+        .with_param("weathered", Value::Bool(false));
+    made("village:crate", &request, [0.0; 3])
 }
 
 /// A writing desk with a pedestal of drawers and a stool tucked under it.
@@ -1099,27 +1138,23 @@ fn desk(id: &str, zone: &ZoneId) -> Part {
         .expect("the desk is valid")
 }
 
-/// A candle in an iron holder, its flame in the lamp slot.
-fn candle(id: &str, zone: &ZoneId) -> Part {
-    let holder = union([
-        post([0.0, 0.0, 0.06], 0.055, 0.015),
-        post([0.0, 0.015, 0.06], 0.011, 0.09),
-        post([0.0, 0.105, 0.06], 0.03, 0.012),
-    ]);
-    Part::builder(id)
-        .element(element("holder", holder, "metal", zone))
-        .element(element(
-            "wax",
-            post([0.0, 0.117, 0.06], 0.018, 0.15),
-            "linen",
-            zone,
-        ))
-        .element(element(
-            "flame",
-            Geometry::ball(0.013, 5).placed(Pose::at([0.0, 0.283, 0.06])),
-            "lamp",
-            zone,
-        ))
-        .build()
-        .expect("the candle is valid")
+/// A candle in a `village:candlestick`, its flame in the lamp slot 15 mm over the wick, where
+/// the fixtures hang a candle's light.
+fn candle(room: &str, zone: &ZoneId) -> Result<Part, ValidationError> {
+    let stick = made(
+        "village:candlestick",
+        &ThingRequest::seeded(room_seed(room)),
+        [0.0; 3],
+    )?;
+    let flame = element(
+        "flame",
+        Geometry::ball(0.013, 5).placed(Pose::at([0.0, 0.283, 0.06])),
+        "lamp",
+        zone,
+    );
+    let mut builder = Part::builder(stick.id.clone()).element(flame);
+    for element in stick.elements {
+        builder = builder.element(element);
+    }
+    builder.build()
 }

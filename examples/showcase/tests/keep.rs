@@ -192,8 +192,8 @@ fn the_keep_stays_within_a_triangle_budget() {
         .map(|piece| piece.mesh.triangle_count())
         .sum();
     println!("stone keep: {drawn} triangles drawn");
-    // About 39 300 drawn at the time of writing: the budget catches growth.
-    assert!(drawn < 45_000, "{drawn} triangles");
+    // The keep and the things its rooms are dressed with: the budget catches growth.
+    assert!(drawn < 100_000, "{drawn} triangles");
 }
 
 #[test]
@@ -300,4 +300,48 @@ fn the_keep_bakes_down_the_ladder_with_closed_solids_at_every_level() {
             high - low
         );
     }
+}
+
+/// The keep's play rows find what they name: each chest by its instance id with its body
+/// `chest_body` and its lid on the hinge `lid`, the solar's bookcase with its `carcass`, the
+/// bed, and the guard room's table.
+#[test]
+fn the_keep_keeps_its_named_instances() {
+    let keep = building(Scene::StoneKeep).expect("the keep builds");
+    let mut missing = Vec::new();
+    for (instance, element, joint) in [
+        ("armoury_chest_a", "chest_body", Some("lid")),
+        ("armoury_chest_b", "chest_body", Some("lid")),
+        ("chamber_chest", "chest_body", Some("lid")),
+        ("solar_shelf", "carcass", None),
+        ("chamber_bed", "bedframe", None),
+        ("guard_hearth", "masonry", None),
+        ("solar_hearth", "masonry", None),
+    ] {
+        let Some(found) = keep.instance(instance) else {
+            missing.push(format!("no instance {instance}"));
+            continue;
+        };
+        let part = keep.part(&found.part).expect("an instance's part");
+        if !part.elements.iter().any(|e| e.id == element) {
+            missing.push(format!("{instance} has no {element}"));
+        }
+        if let Some(joint) = joint
+            && !part.joints.iter().any(|j| j.id == joint)
+        {
+            missing.push(format!("{instance} has no joint {joint}"));
+        }
+    }
+    let table = keep
+        .instance("guard_table")
+        .expect("the guard room's table");
+    assert!(
+        keep.part(&table.part)
+            .expect("the table's part")
+            .sockets
+            .iter()
+            .any(|s| s.id == "top"),
+        "the guard table is a trestle with a top"
+    );
+    assert!(missing.is_empty(), "{}", missing.join("\n"));
 }
