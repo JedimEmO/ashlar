@@ -382,6 +382,8 @@ sweep hours="12":
     before=$(du -sm . | cut -f1)
     minutes=$(( {{hours}} * 60 ))
     find incremental -mindepth 1 -maxdepth 1 -type d -mmin +"$minutes" -exec rm -rf {} + 2>/dev/null || true
+    # Cargo keeps one directory a package and build hash under build/, and never removes one.
+    find build -mindepth 2 -maxdepth 2 -type d -mmin +"$minutes" -exec rm -rf {} + 2>/dev/null || true
     find deps examples -maxdepth 1 -type f -perm -u+x ! -name '*.so' ! -name '*.rlib' ! -name '*.rmeta' ! -name '*.d' -size +20M -mmin +"$minutes" -delete 2>/dev/null || true
     after=$(du -sm . | cut -f1)
     echo "target/debug: ${before} MB -> ${after} MB"
