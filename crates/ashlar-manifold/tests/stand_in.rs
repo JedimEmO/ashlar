@@ -7,15 +7,13 @@
     reason = "fixtures built by hand; a tangent generator with the signature the cook asks for"
 )]
 
+mod common;
+
 use ashlar::{
     Building, Collision, CookedBuilding, Element, Geometry, Instance, LodPolicy, Part, Pose,
-    StandIn, TangentInput,
+    StandIn,
 };
 use ashlar_manifold::{ManifoldMesher, bake, mesh_building};
-
-fn tangents(input: &TangentInput<'_>) -> Result<Vec<[f32; 4]>, String> {
-    Ok(vec![[1.0, 0.0, 0.0, 1.0]; input.positions.len()])
-}
 
 /// Three storeys, each with a door panel that stands in from level 1, and a
 /// shell placed once that stands in for all three from level 2.
@@ -126,7 +124,8 @@ fn each_level_draws_either_the_storeys_or_their_stand_in() {
 #[test]
 fn the_cooked_file_names_what_a_stand_in_replaces() {
     let baked = bake(&tower(), &LodPolicy::ladder(), &ManifoldMesher::default()).unwrap();
-    let cooked = CookedBuilding::read(&baked.write_cooked(&tangents).unwrap()).unwrap();
+    let cooked =
+        CookedBuilding::read(&baked.write_cooked(&common::flat_tangents).unwrap()).unwrap();
     let shell = cooked.instances.iter().find(|i| i.id == "shell").unwrap();
     let replaced: Vec<&str> = shell
         .replaces
@@ -159,7 +158,8 @@ fn the_cooked_file_names_what_a_stand_in_replaces() {
         &ManifoldMesher::default(),
     )
     .unwrap();
-    let casting = CookedBuilding::read(&baked.write_cooked(&tangents).unwrap()).unwrap();
+    let casting =
+        CookedBuilding::read(&baked.write_cooked(&common::flat_tangents).unwrap()).unwrap();
     assert!(
         casting
             .instances
@@ -193,7 +193,7 @@ fn the_cooked_file_names_what_a_stand_in_replaces() {
         .unwrap();
     let bytes = bake(&plain, &LodPolicy::ladder(), &ManifoldMesher::default())
         .unwrap()
-        .write_cooked(&tangents)
+        .write_cooked(&common::flat_tangents)
         .unwrap();
     let text = String::from_utf8_lossy(&bytes);
     assert!(!text.contains("replaces") && !text.contains("shadow:"));
@@ -315,7 +315,7 @@ fn facets_in_a_merged_building_are_standalone() {
 
     let building = building(true).unwrap();
     let baked = bake(&building, &LodPolicy::ladder(), &ManifoldMesher::default()).unwrap();
-    baked.write_cooked(&tangents).unwrap();
+    baked.write_cooked(&common::flat_tangents).unwrap();
 
     let text = ron::to_string(building.recipe()).unwrap();
     assert!(text.contains("Facets"), "{text}");
@@ -372,7 +372,8 @@ fn an_occlusion_factor_scales_the_cooked_surface() {
             let back: ashlar::BuildingRecipe = ron::from_str(&text).unwrap();
             assert_eq!(back.build().unwrap(), building, "the occlusion round-trips");
             let baked = bake(&building, &LodPolicy::ladder(), &ManifoldMesher::default()).unwrap();
-            let cooked = CookedBuilding::read(&baked.write_cooked(&tangents).unwrap()).unwrap();
+            let cooked =
+                CookedBuilding::read(&baked.write_cooked(&common::flat_tangents).unwrap()).unwrap();
             cooked
                 .pieces(0)
                 .filter(|piece| piece.binding.material == "test:glass")

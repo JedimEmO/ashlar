@@ -5,6 +5,8 @@
     clippy::cast_precision_loss,
     reason = "triangle counts printed and compared as reals"
 )]
+mod common;
+
 use std::collections::BTreeMap;
 
 use ashlar::glam::DVec3;
@@ -19,35 +21,6 @@ const BUDGET: usize = 110_000;
 /// roof and chimney, and the posts, plates, braces and infill panels that
 /// keep the frame's pattern. About 15 % over what it carries.
 const FAR_BUDGET: usize = 4_200;
-
-/// Every undirected edge of an unwelded mesh appears exactly twice, in
-/// opposite directions, once its end points are quantised to a micrometre, as
-/// the things' own tests quantise them.
-fn closed(mesh: &TriangleMesh) -> bool {
-    let mut mesh = mesh.clone();
-    mesh.unweld();
-    let key = |p: DVec3| {
-        #[expect(clippy::cast_possible_truncation, reason = "quantised micrometres")]
-        let q = |v: f64| (v * 1e6).round() as i64;
-        [q(p.x), q(p.y), q(p.z)]
-    };
-    let mut edges: BTreeMap<([i64; 3], [i64; 3]), i32> = BTreeMap::new();
-    for corners in mesh.corners() {
-        let points = corners.map(|index| key(mesh.positions[index]));
-        for (a, b) in [(0, 1), (1, 2), (2, 0)] {
-            let (from, to) = (points[a], points[b]);
-            if from == to {
-                continue;
-            }
-            if from < to {
-                *edges.entry((from, to)).or_default() += 1;
-            } else {
-                *edges.entry((to, from)).or_default() -= 1;
-            }
-        }
-    }
-    edges.values().all(|count| *count == 0)
-}
 
 #[test]
 fn the_cottage_meshes_to_closed_elements_within_its_budget() {
@@ -68,7 +41,10 @@ fn the_cottage_meshes_to_closed_elements_within_its_budget() {
             by_part.push((count, format!("{part}/{}", element.id)));
         }
         for (id, mesh) in whole {
-            assert!(closed(&mesh), "{part}/{id} is not a closed solid");
+            assert!(
+                common::closed(&mesh, 1e6),
+                "{part}/{id} is not a closed solid"
+            );
         }
     }
     for group in &meshed.groups {

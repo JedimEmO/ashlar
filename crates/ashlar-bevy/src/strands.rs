@@ -1609,15 +1609,15 @@ mod tests {
         let key = |graph: &str, layer: &str, fields: u32, seed: f32| {
             StrandKey::new(graph, layer, fields, &values(seed))
         };
-        let one = key("benchmark:grass", "blades", STRAND_FIELDS, 0.5);
-        assert_eq!(one, key("benchmark:grass", "blades", STRAND_FIELDS, 0.5));
+        let one = key("library:grass", "blades", STRAND_FIELDS, 0.5);
+        assert_eq!(one, key("library:grass", "blades", STRAND_FIELDS, 0.5));
         // Each of the four is load-bearing, and a key that dropped any of them
         // would hand one lawn another's blades.
         for other in [
-            key("benchmark:moss", "blades", STRAND_FIELDS, 0.5),
-            key("benchmark:grass", "stems", STRAND_FIELDS, 0.5),
-            key("benchmark:grass", "blades", 256, 0.5),
-            key("benchmark:grass", "blades", STRAND_FIELDS, 0.25),
+            key("library:moss", "blades", STRAND_FIELDS, 0.5),
+            key("library:grass", "stems", STRAND_FIELDS, 0.5),
+            key("library:grass", "blades", 256, 0.5),
+            key("library:grass", "blades", STRAND_FIELDS, 0.25),
         ] {
             assert_ne!(one, other, "{other:?}");
         }
@@ -1625,9 +1625,9 @@ mod tests {
         // an empty map is its own key rather than a wildcard.
         assert_ne!(
             one,
-            StrandKey::new("benchmark:grass", "blades", STRAND_FIELDS, &BTreeMap::new())
+            StrandKey::new("library:grass", "blades", STRAND_FIELDS, &BTreeMap::new())
         );
-        assert_eq!(one.graph(), "benchmark:grass");
+        assert_eq!(one.graph(), "library:grass");
         assert_eq!(one.layer(), "blades");
         assert_eq!(one.field_resolution(), STRAND_FIELDS);
     }
@@ -1639,8 +1639,8 @@ mod tests {
         use std::hash::{BuildHasher, RandomState};
 
         let state = RandomState::new();
-        let one = StrandKey::new("benchmark:grass", "blades", STRAND_FIELDS, &values(0.5));
-        let same = StrandKey::new("benchmark:grass", "blades", STRAND_FIELDS, &values(0.5));
+        let one = StrandKey::new("library:grass", "blades", STRAND_FIELDS, &values(0.5));
+        let same = StrandKey::new("library:grass", "blades", STRAND_FIELDS, &values(0.5));
         assert_eq!(state.hash_one(&one), state.hash_one(&same));
 
         let mut cache: HashMap<StrandKey, &str> = HashMap::new();
@@ -1648,7 +1648,7 @@ mod tests {
         assert_eq!(cache.get(&same).copied(), Some("the lawn"));
         assert!(
             !cache.contains_key(&StrandKey::new(
-                "benchmark:grass",
+                "library:grass",
                 "blades",
                 STRAND_FIELDS,
                 &values(0.25)

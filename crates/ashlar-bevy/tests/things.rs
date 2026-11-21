@@ -12,6 +12,8 @@
     clippy::float_cmp,
     reason = "fixtures built in the test, and bands the plugin computes from the same literals"
 )]
+mod common;
+
 use std::{collections::BTreeMap, path::Path};
 
 use ashlar::{
@@ -36,6 +38,7 @@ use bevy::{
     mesh::{MeshTag, skinning::SkinnedMeshInverseBindposes},
     prelude::*,
 };
+use common::write;
 use tempfile::TempDir;
 
 const LIBRARY: &str = "materials/library.materials.ron";
@@ -213,12 +216,6 @@ fn library() -> MaterialLibrary {
             ("test:steel".to_owned(), plain([0.5, 0.5, 0.5])),
         ]),
     }
-}
-
-fn write(root: &Path, key: &str, bytes: &[u8]) {
-    let path = root.join(key);
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, bytes).unwrap();
 }
 
 fn cooked(building: &Building, untils: &[Option<f32>]) -> Vec<u8> {

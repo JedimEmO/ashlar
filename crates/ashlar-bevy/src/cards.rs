@@ -138,7 +138,7 @@ const CARD_TILT: f32 = 0.8;
 /// gather by.
 ///
 /// Sixteen, which is what a clump lattice a quarter as fine as the root lattice
-/// holds — the shape `benchmark:grass` authors by hand. A layer with no clumps
+/// holds — the shape `library:grass` authors by hand. A layer with no clumps
 /// has no tufts to find, so this is what decides how coarse the cell that
 /// stands in for one is.
 const CARD_STRANDS: u32 = 16;

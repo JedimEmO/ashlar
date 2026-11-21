@@ -7,6 +7,8 @@
     clippy::unwrap_used,
     reason = "fixtures built in the test, and cooked through the same crates the game path reads"
 )]
+mod common;
+
 use std::{collections::BTreeMap, path::Path};
 
 use ashlar::{
@@ -26,6 +28,7 @@ use ashlar_bevy::{
 use ashlar_manifold::{ManifoldMesher, mesh_building};
 use bevy::math::DVec3;
 use bevy::{asset::AssetPlugin, camera::visibility::VisibilityRange, prelude::*};
+use common::write;
 use tempfile::TempDir;
 
 // ------------------------------------------------------------------ fixtures
@@ -47,12 +50,6 @@ fn library() -> MaterialLibrary {
             ("test:bark".to_owned(), plain([0.3, 0.2, 0.1])),
         ]),
     }
-}
-
-fn write(root: &Path, key: &str, bytes: &[u8]) {
-    let path = root.join(key);
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, bytes).unwrap();
 }
 
 /// A unit quad lifted by `height`, so each level of a prop is its own mesh and

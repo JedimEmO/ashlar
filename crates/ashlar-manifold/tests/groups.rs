@@ -1,8 +1,8 @@
 //! Group meshing: unions of placed solids and per-operand provenance.
 
-use ashlar::{
-    FaceOrigin, Geometry, GeometryMesher, GroupMesh, MeshError, PlacedGeometry, Pose, TriangleMesh,
-};
+mod common;
+
+use ashlar::{FaceOrigin, Geometry, GeometryMesher, GroupMesh, MeshError, PlacedGeometry, Pose};
 use ashlar_manifold::ManifoldMesher;
 use glam::DVec3;
 
@@ -17,20 +17,6 @@ fn mesh_group(solids: &[(&Geometry, Pose)]) -> Result<GroupMesh, MeshError> {
     ManifoldMesher::default().mesh_group(&solids)
 }
 
-fn volume(mesh: &TriangleMesh) -> f64 {
-    mesh.triangles()
-        .map(|triangle| triangle[0].dot(triangle[1].cross(triangle[2])) / 6.0)
-        .sum()
-}
-
-fn triangle_area([a, b, c]: [DVec3; 3]) -> f64 {
-    (b - a).cross(c - a).length() * 0.5
-}
-
-fn area(mesh: &TriangleMesh) -> f64 {
-    mesh.triangles().map(triangle_area).sum()
-}
-
 fn centroid(triangle: [DVec3; 3]) -> DVec3 {
     (triangle[0] + triangle[1] + triangle[2]) / 3.0
 }
@@ -41,14 +27,14 @@ fn cubes_face_to_face_union_without_an_internal_wall() {
     let group = mesh_group(&[(&cube, Pose::default()), (&cube, Pose::at([1.0, 0.0, 0.0]))])
         .expect("a union of two cubes");
     assert!(
-        (volume(&group.mesh) - 2.0).abs() < 1e-9,
+        (common::volume(&group.mesh) - 2.0).abs() < 1e-9,
         "{}",
-        volume(&group.mesh)
+        common::volume(&group.mesh)
     );
     assert!(
-        (area(&group.mesh) - 10.0).abs() < 1e-9,
+        (common::area(&group.mesh) - 10.0).abs() < 1e-9,
         "{}",
-        area(&group.mesh)
+        common::area(&group.mesh)
     );
     for triangle in group.mesh.triangles() {
         assert!(
@@ -93,7 +79,7 @@ fn a_shared_parts_cutters_are_reported_per_operand() {
             }
             match source.origin {
                 FaceOrigin::Body => {}
-                FaceOrigin::Cutter(0) => total += triangle_area(triangle),
+                FaceOrigin::Cutter(0) => total += common::triangle_area(triangle),
                 other => panic!("unexpected origin {other:?}"),
             }
         }
@@ -113,9 +99,9 @@ fn a_gap_is_two_components_and_not_an_error() {
     ])
     .expect("a gap is not an error");
     assert!(
-        (volume(&group.mesh) - 2.0).abs() < 1e-6,
+        (common::volume(&group.mesh) - 2.0).abs() < 1e-6,
         "{}",
-        volume(&group.mesh)
+        common::volume(&group.mesh)
     );
 }
 

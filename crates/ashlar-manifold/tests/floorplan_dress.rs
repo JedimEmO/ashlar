@@ -9,10 +9,12 @@
               a count of hull vertices"
 )]
 
+mod common;
+
 use ashlar::glam::DVec3;
 use ashlar::{
     Building, CookedBuilding, Cutout, DoorLeaf, DoorSpec, Floorplan, LodPolicy, MeshedBuilding,
-    RoomSpec, StoreyPlan, TangentInput, WindowDress, WindowSpec,
+    RoomSpec, StoreyPlan, WindowDress, WindowSpec,
 };
 use ashlar_manifold::{ManifoldMesher, bake, mesh_building};
 
@@ -31,10 +33,6 @@ const SLOTS: [&str; 13] = [
     "curtain",
     "glass_far",
 ];
-
-fn tangents(input: &TangentInput<'_>) -> Result<Vec<[f32; 4]>, String> {
-    Ok(vec![[1.0, 0.0, 0.0, 1.0]; input.positions.len()])
-}
 
 fn rect(id: &str, min: [f64; 2], size: [f64; 2]) -> RoomSpec {
     RoomSpec::rect(id, min, size, "plaster", "floor", "ceiling")
@@ -242,7 +240,8 @@ fn the_door_proxy_moves_with_its_joint() {
         .build()
         .unwrap();
     let baked = bake(&building, &[], &ManifoldMesher::default()).unwrap();
-    let cooked = CookedBuilding::read(&baked.write_cooked(&tangents).unwrap()).unwrap();
+    let cooked =
+        CookedBuilding::read(&baked.write_cooked(&common::flat_tangents).unwrap()).unwrap();
     let joint = cooked
         .joints
         .iter()

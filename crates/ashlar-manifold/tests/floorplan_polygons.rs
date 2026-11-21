@@ -13,7 +13,7 @@
     reason = "ray and triangle algebra in its textbook letters"
 )]
 
-use std::collections::BTreeMap;
+mod common;
 
 use ashlar::glam::{DVec2, DVec3};
 use ashlar::{
@@ -249,35 +249,6 @@ fn all_triangles(meshed: &MeshedBuilding) -> Vec<[DVec3; 3]> {
         .collect()
 }
 
-/// Directed edges of a group's surface, over all its batches, with no
-/// reverse partner; vertices matched on a micrometre grid.
-fn open_edges(meshed: &MeshedBuilding, group: &str) -> usize {
-    let key = |p: DVec3| {
-        #[allow(
-            clippy::cast_possible_truncation,
-            reason = "metres on a micrometre grid"
-        )]
-        let q = |v: f64| (v * 1e6).round() as i64;
-        [q(p.x), q(p.y), q(p.z)]
-    };
-    let mut edges: BTreeMap<([i64; 3], [i64; 3]), i32> = BTreeMap::new();
-    for g in meshed.groups.iter().filter(|g| g.id == group) {
-        for batch in &g.batches {
-            for [a, b, c] in batch.mesh.triangles() {
-                for (u, v) in [(a, b), (b, c), (c, a)] {
-                    let (u, v) = (key(u), key(v));
-                    if u == v {
-                        continue;
-                    }
-                    *edges.entry((u, v)).or_default() += 1;
-                    *edges.entry((v, u)).or_default() -= 1;
-                }
-            }
-        }
-    }
-    edges.values().filter(|&&n| n != 0).count()
-}
-
 /// Distance along `dir` from `from` to the nearest triangle, if any.
 fn ray_hit(triangles: &[[DVec3; 3]], from: DVec3, dir: DVec3) -> Option<f64> {
     triangles
@@ -360,7 +331,13 @@ fn every_polygon_plan_closes_and_fights_nothing() {
                 "{name}: group {} is drawn",
                 group.id
             );
-            let open = open_edges(&meshed, &group.id);
+            let meshes = meshed
+                .groups
+                .iter()
+                .filter(|g| g.id == group.id)
+                .flat_map(|g| &g.batches)
+                .map(|batch| &batch.mesh);
+            let open = common::open_edges(meshes, 1e6);
             assert_eq!(open, 0, "{name}: group {} has {open} open edges", group.id);
         }
 

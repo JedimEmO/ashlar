@@ -5,16 +5,14 @@
     clippy::unnecessary_wraps,
     reason = "fixtures built by hand; a tangent generator with the signature the cook asks for"
 )]
+mod common;
+
 use ashlar::{
     Axis, Building, Collision, CookedBuilding, Element, Fracture, Geometry, Instance, Joint,
-    LodCell, LodPolicy, MergeGroup, Part, Pose, TangentInput,
+    LodCell, LodPolicy, MergeGroup, Part, Pose,
 };
 use ashlar_manifold::{ManifoldMesher, bake};
 use glam::DVec3;
-
-fn tangents(input: &TangentInput<'_>) -> Result<Vec<[f32; 4]>, String> {
-    Ok(vec![[1.0, 0.0, 0.0, 1.0]; input.positions.len()])
-}
 
 /// A 4 × 3 × 0.3 m wall with a 1.0 × 2.1 m doorway at x 1.5 to 2.5, and a
 /// 5 cm leaf filling the doorway's outer half, hinged on its west jamb to
@@ -160,7 +158,8 @@ fn a_cell_level_keeps_dynamic_elements_out_of_its_cells() {
     }
 
     // The cooked file draws the leaf at that level under its joint.
-    let cooked = CookedBuilding::read(&baked.write_cooked(&tangents).unwrap()).unwrap();
+    let cooked =
+        CookedBuilding::read(&baked.write_cooked(&common::flat_tangents).unwrap()).unwrap();
     let leaf = cooked
         .pieces(1)
         .find(|piece| {
@@ -245,7 +244,8 @@ fn a_cooked_door_swings_its_collider_with_it() {
         .build()
         .unwrap();
     let baked = bake(&building, &[], &ManifoldMesher::default()).unwrap();
-    let cooked = CookedBuilding::read(&baked.write_cooked(&tangents).unwrap()).unwrap();
+    let cooked =
+        CookedBuilding::read(&baked.write_cooked(&common::flat_tangents).unwrap()).unwrap();
     let joint = cooked.joint_of(0, "leaf").unwrap();
     assert_eq!(
         cooked.joints[joint].closes.len(),

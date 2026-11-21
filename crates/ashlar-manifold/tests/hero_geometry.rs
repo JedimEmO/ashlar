@@ -5,6 +5,8 @@
 //! `Bend`, `SculptWobble`), `Geometry::chain_along`, CSG-preserved `Intrinsic` /
 //! `TrimBand` UVs, `UvTransform`, `MeshedBuilding::pick_ray`, and `CachedMesher`.
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::f64::consts::FRAC_PI_2;
 
@@ -21,12 +23,6 @@ fn eval_unwelded(geometry: &Geometry) -> TriangleMesh {
     assert!(mesh.is_consistent());
     mesh.unweld();
     mesh
-}
-
-fn volume(mesh: &TriangleMesh) -> f64 {
-    mesh.triangles()
-        .map(|[a, b, c]| a.dot(b.cross(c)) / 6.0)
-        .sum()
 }
 
 fn assert_closed_manifold(mesh: &TriangleMesh) {
@@ -90,7 +86,7 @@ fn gothic_groin_vault_intersection_and_pointed_arch_profiles_are_closed_and_roun
 
     let mesh = eval_unwelded(&groin_shell);
     assert_closed_manifold(&mesh);
-    assert!(volume(&mesh) > 1.0);
+    assert!(common::volume(&mesh) > 1.0);
 
     // Full BuildingRecipe RON round-trip and LOD simplification check.
     let part = Part::builder("test:groin_vault")
@@ -125,7 +121,7 @@ fn cap_bevels_on_cylinders_and_concave_holed_extrusions_are_watertight() {
     let coin_mesh = eval_unwelded(&coin);
     assert_closed_manifold(&coin_mesh);
     let full_cyl_vol = std::f64::consts::PI * 0.6 * 0.6 * 0.25;
-    let coin_vol = volume(&coin_mesh);
+    let coin_vol = common::volume(&coin_mesh);
     assert!(
         coin_vol > full_cyl_vol * 0.85 && coin_vol < full_cyl_vol,
         "filleted cylinder volume {coin_vol} should be slightly less than {full_cyl_vol}"
@@ -146,7 +142,7 @@ fn cap_bevels_on_cylinders_and_concave_holed_extrusions_are_watertight() {
         Geometry::extrude_profile(l_slab, 0.4).with_cap_bevel(CapBevel::fillet(0.04, 3));
     let slab_mesh = eval_unwelded(&beveled_slab);
     assert_closed_manifold(&slab_mesh);
-    assert!(volume(&slab_mesh) > 1.5);
+    assert!(common::volume(&slab_mesh) > 1.5);
     assert!(
         slab_mesh.cut_faces().all(|c| !c),
         "cap bevel belongs to the primitive's own body, not a Difference cutter"
@@ -188,7 +184,7 @@ fn spatial_deformers_and_catenary_chain_links_produce_closed_manifolds() {
     for deformed in [&twisted, &bent, &tapered_hewn] {
         let m = eval_unwelded(deformed);
         assert_closed_manifold(&m);
-        assert!(volume(&m) > 0.05);
+        assert!(common::volume(&m) > 0.05);
     }
 
     let chain = Geometry::chain_along(
@@ -201,7 +197,7 @@ fn spatial_deformers_and_catenary_chain_links_produce_closed_manifolds() {
     .expect("valid catenary chain");
     let chain_mesh = eval_unwelded(&chain);
     assert_closed_manifold(&chain_mesh);
-    assert!(volume(&chain_mesh) > 0.001);
+    assert!(common::volume(&chain_mesh) > 0.001);
 }
 
 /// The intrinsic UV the welded `mesh` gives the surface point `point` on a

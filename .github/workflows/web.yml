@@ -97,10 +97,10 @@ jobs:
         run: examples/web/site/app.sh
 
       # The world scenes the demo does not carry, cooked as the preview cooks
-      # them, for the budget check below. The list is `budget_world` in the
-      # justfile.
+      # them, for the budget check below. The list is read from `budget_world`
+      # in the justfile, so it cannot drift from the scenes budgets.ron holds.
       - name: Cook the world scenes
-        run: target/release/scene-stats target/budgets/showcase villa metropolis-large river-hamlet river-kingdom grove alpine > /dev/null
+        run: target/release/scene-stats target/budgets/showcase $(just --evaluate budget_world) > /dev/null
 
       # The template's settlement through its own content step, and what its
       # worst near and far chunk spawn, counted headless: the chunk-spawn

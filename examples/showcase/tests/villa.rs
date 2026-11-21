@@ -6,6 +6,8 @@
     clippy::cast_precision_loss,
     reason = "test fixtures and vertex-average statistics"
 )]
+mod common;
+
 use ashlar::glam::DVec3;
 use ashlar::{Roof, RoofStyle, Side, Stair, ZoneId};
 use ashlar_manifold::{ManifoldMesher, mesh_building};
@@ -198,29 +200,10 @@ fn a_capsule_stands_on_the_stair_treads_not_a_riser_below_them() {
     }
 }
 
-/// Every edge of a closed mesh is used once in each direction, once its
-/// vertices are matched by position (normals and UVs split them at creases).
+/// The meshes of one solid close at a micrometre.
 fn assert_closed(name: &str, meshes: &[&ashlar::TriangleMesh]) {
-    use std::collections::BTreeMap;
-    let mut edges: BTreeMap<([i64; 3], [i64; 3]), i32> = BTreeMap::new();
-    for mesh in meshes {
-        let key = |i: usize| {
-            let p = mesh.positions[i] * 1e6;
-            [p.x.round() as i64, p.y.round() as i64, p.z.round() as i64]
-        };
-        for [a, b, c] in mesh.corners() {
-            for (u, v) in [(a, b), (b, c), (c, a)] {
-                let (ku, kv) = (key(u), key(v));
-                if ku == kv {
-                    continue;
-                }
-                *edges.entry((ku, kv)).or_insert(0) += 1;
-                *edges.entry((kv, ku)).or_insert(0) -= 1;
-            }
-        }
-    }
-    let open = edges.values().filter(|&&n| n != 0).count();
-    assert_eq!(open, 0, "{name}: {open} directed edges are not matched");
+    let open = common::open_edges(meshes.iter().copied(), 1e6);
+    assert_eq!(open, 0, "{name}: {open} edges are open");
 }
 
 /// One roof of each style, plus the styles whose walls change with the

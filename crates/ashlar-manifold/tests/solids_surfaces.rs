@@ -2,6 +2,8 @@
 //! whichever way a solid is meshed, and an error instead of a stand-in solid.
 #![allow(clippy::unwrap_used, reason = "test fixtures")]
 
+mod common;
+
 use std::collections::BTreeMap;
 
 use ashlar::glam::{DVec2, DVec3};
@@ -216,16 +218,6 @@ fn a_deform_refinement_over_the_budget_is_refused_before_it_runs() {
     );
 }
 
-/// The volume of a closed mesh.
-fn volume(mesh: &TriangleMesh) -> f64 {
-    mesh.corners()
-        .map(|corners| {
-            let [a, b, c] = corners.map(|i| mesh.positions[i]);
-            a.dot(b.cross(c)) / 6.0
-        })
-        .sum()
-}
-
 /// The signed area of a simple polygon, positive when counter-clockwise.
 fn signed_area(ring: &[[f64; 2]]) -> f64 {
     let n = ring.len();
@@ -291,7 +283,7 @@ fn a_cap_bevel_round_corners_tighter_than_its_inset_takes_off_the_whole_chamfer(
         let bevelled =
             Geometry::extrude_profile(outline, 0.2).with_cap_bevel(CapBevel::chamfer(0.03));
         let mesh = mesher.mesh(&bevelled).unwrap();
-        let removed = signed_area(&ring) * 0.2 - volume(&mesh);
+        let removed = signed_area(&ring) * 0.2 - common::volume(&mesh);
         let expected = chamfer_volume(&ring, 0.03);
         assert!(
             (removed - expected).abs() < 0.002 * expected,

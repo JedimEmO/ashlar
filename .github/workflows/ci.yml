@@ -49,11 +49,14 @@ jobs:
       - name: Format
         run: cargo fmt --all -- --check
 
+      # The recipes, so `just ci` is what this job runs: `lint` adds the web
+      # demo's `content` feature, and `test` the content step's block-compressed
+      # and ASTC copies, which the workspace build never turns on.
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: just lint
 
       - name: Test
-        run: cargo test --workspace
+        run: just test
 
       # Every layout and pipeline the plugin builds, on wgpu's noop device held
       # to the browser floor (`ashlar_bevy::browser::BROWSER_LIMITS`) and the
@@ -81,7 +84,7 @@ jobs:
       # Broken intra-doc links are the failure this catches; the crates are
       # published and the links are what a reader follows.
       - name: Docs
-        run: cargo doc --workspace --no-deps
+        run: just doc
         env:
           RUSTDOCFLAGS: -D warnings
 

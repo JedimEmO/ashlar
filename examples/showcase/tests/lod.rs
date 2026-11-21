@@ -6,39 +6,13 @@
     clippy::cast_precision_loss,
     reason = "test fixtures; a file size printed in megabytes"
 )]
-use std::collections::{BTreeMap, BTreeSet};
+mod common;
 
-use ashlar::{BakedBuilding, Building, LodPolicy, Shape, Side, TriangleMesh};
+use std::collections::BTreeSet;
+
+use ashlar::{BakedBuilding, Building, LodPolicy, Shape, Side};
 use ashlar_manifold::{ManifoldMesher, bake};
 use ashlar_showcase::{Scene, building};
-
-/// Every undirected edge of an unwelded mesh appears exactly twice, in
-/// opposite directions, once its end points are quantised.
-fn closed(mesh: &TriangleMesh) -> bool {
-    let mut mesh = mesh.clone();
-    mesh.unweld();
-    let key = |p: glam::DVec3| {
-        #[expect(clippy::cast_possible_truncation, reason = "quantised micrometres")]
-        let q = |v: f64| (v * 1e5).round() as i64;
-        [q(p.x), q(p.y), q(p.z)]
-    };
-    let mut edges: BTreeMap<([i64; 3], [i64; 3]), i32> = BTreeMap::new();
-    for corners in mesh.corners() {
-        let points = corners.map(|index| key(mesh.positions[index]));
-        for (a, b) in [(0, 1), (1, 2), (2, 0)] {
-            let (from, to) = (points[a], points[b]);
-            if from == to {
-                continue;
-            }
-            if from < to {
-                *edges.entry((from, to)).or_default() += 1;
-            } else {
-                *edges.entry((to, from)).or_default() -= 1;
-            }
-        }
-    }
-    edges.values().all(|count| *count == 0)
-}
 
 fn baked(scene: Scene) -> BakedBuilding {
     let building = building(scene).unwrap();
@@ -227,7 +201,7 @@ fn every_simplified_part_meshes_to_closed_solids() {
                         panic!("{scene:?}: {}/{}: {error}", part.id, element.id)
                     });
                     assert!(
-                        closed(&mesh),
+                        common::closed(&mesh, 1e5),
                         "{scene:?} at {policy:?}: {}/{} is not closed",
                         part.id,
                         element.id

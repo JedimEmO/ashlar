@@ -9,6 +9,8 @@
     clippy::unnecessary_wraps,
     reason = "fixtures built by hand, positions compared after an exact quantisation, one table of refusals, and a generator with the signature the cook asks for"
 )]
+mod common;
+
 use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_PI_2, PI};
 
@@ -16,14 +18,10 @@ use ashlar::fracture::{ElementFracture, Shard};
 use ashlar::{
     Axis, BakedBuilding, BakedError, BakedLevel, Building, BuildingRecipe, Collision, ConvexSolid,
     CookedBuilding, CookedJoint, Element, ElementCollider, ElementMesh, FaceSource, Fracture,
-    Geometry, Instance, Joint, JointKind, Part, PortalShape, Pose, Side, StandIn, TangentInput,
-    TriangleMesh, ZoneId,
+    Geometry, Instance, Joint, JointKind, Part, PortalShape, Pose, Side, StandIn, TriangleMesh,
+    ZoneId,
 };
 use glam::{DQuat, DVec3};
-
-fn tangents(input: &TangentInput<'_>) -> Result<Vec<[f32; 4]>, String> {
-    Ok(vec![[1.0, 0.0, 0.0, 1.0]; input.positions.len()])
-}
 
 /// A grid of `nx` by `ny` quads in the XY plane, `size` across, from `origin`,
 /// facing +Z, welded.
@@ -642,7 +640,8 @@ fn hung_door() -> (BakedBuilding, Pose) {
 #[test]
 fn a_jointed_element_cooks_about_its_pivot_and_stands_where_it_was_authored() {
     let (baked, pose) = hung_door();
-    let cooked = CookedBuilding::read(&baked.write_cooked(&tangents).unwrap()).unwrap();
+    let cooked =
+        CookedBuilding::read(&baked.write_cooked(&common::flat_tangents).unwrap()).unwrap();
     let elements = &cooked.levels[0].parts["fixture:door"];
     let leaf = elements
         .iter()
@@ -722,7 +721,8 @@ fn a_jointed_element_cooks_about_its_pivot_and_stands_where_it_was_authored() {
 #[test]
 fn a_jointed_proxy_leaves_the_static_set_for_its_joint() {
     let (baked, pose) = hung_door();
-    let cooked = CookedBuilding::read(&baked.write_cooked(&tangents).unwrap()).unwrap();
+    let cooked =
+        CookedBuilding::read(&baked.write_cooked(&common::flat_tangents).unwrap()).unwrap();
     let statics = cooked.colliders();
     assert_eq!(
         statics
@@ -842,7 +842,7 @@ fn a_joint_shuts_the_portal_nearest_its_pivot() {
     // doors were placed in.
     let cooked = CookedBuilding::read(
         &doors_in_a_wall(&[("east", 4.0), ("west", 1.0)])
-            .write_cooked(&tangents)
+            .write_cooked(&common::flat_tangents)
             .unwrap(),
     )
     .unwrap();
@@ -860,7 +860,7 @@ fn a_joint_shuts_the_portal_nearest_its_pivot() {
 
     // A door with no "door" portal within 2 m of its hinge.
     let error = doors_in_a_wall(&[("west", 1.0), ("stray", 9.5)])
-        .write_cooked(&tangents)
+        .write_cooked(&common::flat_tangents)
         .unwrap_err();
     let BakedError::Recipe(error) = error else {
         panic!("{error}");
@@ -934,7 +934,8 @@ fn a_swing_carries_its_lever_in_the_wind_weight() {
         groups: Vec::new(),
     };
     let baked = BakedBuilding::new(building, vec![level], BTreeMap::new(), BTreeMap::new());
-    let cooked = CookedBuilding::read(&baked.write_cooked(&tangents).unwrap()).unwrap();
+    let cooked =
+        CookedBuilding::read(&baked.write_cooked(&common::flat_tangents).unwrap()).unwrap();
     let mesh = |id: &str| {
         let element = cooked.levels[0].parts["fixture:post"]
             .iter()
@@ -1028,7 +1029,7 @@ fn leaf_before_a_wall(jointed: bool) -> CookedBuilding {
         groups: Vec::new(),
     };
     let baked = BakedBuilding::new(building, vec![level], BTreeMap::new(), BTreeMap::new());
-    CookedBuilding::read(&baked.write_cooked(&tangents).unwrap()).unwrap()
+    CookedBuilding::read(&baked.write_cooked(&common::flat_tangents).unwrap()).unwrap()
 }
 
 #[test]
@@ -1057,7 +1058,7 @@ fn a_jointed_element_casts_no_baked_occlusion() {
 #[test]
 fn a_version_two_file_is_refused() {
     let (baked, _) = hung_door();
-    let mut bytes = baked.write_cooked(&tangents).unwrap();
+    let mut bytes = baked.write_cooked(&common::flat_tangents).unwrap();
     assert!(CookedBuilding::is_cooked(&bytes));
     assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 5);
     bytes[12..16].copy_from_slice(&2_u32.to_le_bytes());
@@ -1157,7 +1158,7 @@ fn edited(bytes: &[u8], edit: impl FnOnce(&mut CookedBuilding)) -> Vec<u8> {
 #[test]
 fn joints_and_fractures_survive_the_cooked_file() {
     let baked = door_and_crate();
-    let bytes = baked.write_cooked(&tangents).unwrap();
+    let bytes = baked.write_cooked(&common::flat_tangents).unwrap();
     let cooked = CookedBuilding::read(&bytes).unwrap();
 
     assert_eq!(

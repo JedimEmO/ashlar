@@ -7,6 +7,8 @@
     clippy::float_cmp,
     reason = "fixtures built in the test, and bands the plugin computes from the same literals"
 )]
+mod common;
+
 use std::{collections::BTreeMap, path::Path};
 
 use ashlar::{
@@ -30,6 +32,7 @@ use bevy::{
     light::NotShadowCaster,
     prelude::*,
 };
+use common::{settle, write};
 use tempfile::TempDir;
 
 /// A bay: a wall with a doorway marked as a portal and a bounds proxy, and a
@@ -131,12 +134,6 @@ fn library() -> MaterialLibrary {
     }
 }
 
-fn write(root: &Path, key: &str, bytes: &[u8]) {
-    let path = root.join(key);
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, bytes).unwrap();
-}
-
 fn app(root: &Path) -> App {
     app_with(root, AshlarPlugin::default())
 }
@@ -166,20 +163,6 @@ fn spawn(app: &mut App, building: &str, library: &str) -> Entity {
             materials: server.load(library.to_owned()),
         })
         .id()
-}
-
-/// Run frames until every root is spawned or failed.
-fn settle(app: &mut App, roots: &[Entity]) {
-    for _ in 0..3000 {
-        app.update();
-        if roots.iter().all(|root| {
-            let entity = app.world().entity(*root);
-            entity.contains::<AshlarSpawned>() || entity.contains::<AshlarFailed>()
-        }) {
-            return;
-        }
-    }
-    panic!("the buildings never finished spawning");
 }
 
 /// What the renderer computed at spawn before the cooked file: Bevy's own

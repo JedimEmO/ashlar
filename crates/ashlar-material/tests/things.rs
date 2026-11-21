@@ -25,13 +25,15 @@
     reason = "r, g, b and x, y, z are the colour science's own names"
 )]
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 
 use ashlar_material::{
     MaterialGraph, ParamValue,
     bake::{BakeRequest, Planes, rasterise},
-    stdlib,
+    luminance, stdlib,
 };
 
 /// Texels per repeat: the resolution every library definition bakes at.
@@ -108,35 +110,6 @@ fn dominant_lag(plane: &[f32], along_u: bool, lags: std::ops::RangeInclusive<i64
         .collect();
     let best = scores.iter().map(|s| s.1).fold(f32::MIN, f32::max);
     scores.into_iter().find(|s| s.1 >= best - 0.02).unwrap()
-}
-
-fn luminance(rgb: [f32; 3]) -> f32 {
-    0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
-}
-
-/// CIELAB of a linear RGB colour, D65.
-fn lab(rgb: [f32; 3]) -> [f32; 3] {
-    let [r, g, b] = rgb;
-    let x = (0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.950_47;
-    let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    let z = (0.0193 * r + 0.1192 * g + 0.9505 * b) / 1.088_83;
-    let f = |t: f32| {
-        if t > 0.008_856 {
-            t.cbrt()
-        } else {
-            7.787 * t + 16.0 / 116.0
-        }
-    };
-    [
-        116.0 * f(y) - 16.0,
-        500.0 * (f(x) - f(y)),
-        200.0 * (f(y) - f(z)),
-    ]
-}
-
-fn delta_e(a: [f32; 3], b: [f32; 3]) -> f32 {
-    let (a, b) = (lab(a), lab(b));
-    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
 }
 
 /// The mean colour of the texels `x0..x1` by `y0..y1`.
@@ -310,7 +283,7 @@ fn book_cloth_has_sixteen_distinct_cells_whose_corners_are_their_own() {
         .collect();
     for i in 0..16 {
         for j in i + 1..16 {
-            let difference = delta_e(means[i], means[j]);
+            let difference = common::delta_e(means[i], means[j]);
             assert!(
                 difference > 6.0,
                 "cells {i} and {j} differ by only {difference} in CIELAB"
@@ -334,7 +307,7 @@ fn book_cloth_has_sixteen_distinct_cells_whose_corners_are_their_own() {
             let (xa, xb) = span(x0, cx);
             let (ya, yb) = span(y0, cy);
             let corner = mean_colour(&planes.base_color, xa, xb, ya, yb);
-            let own = delta_e(corner, *mean);
+            let own = common::delta_e(corner, *mean);
             assert!(
                 own < 6.0,
                 "cell {i}'s corner is {own} from the cell's own mean"
@@ -342,7 +315,7 @@ fn book_cloth_has_sixteen_distinct_cells_whose_corners_are_their_own() {
             for (j, other) in means.iter().enumerate() {
                 if j != i {
                     assert!(
-                        delta_e(corner, *other) > own,
+                        common::delta_e(corner, *other) > own,
                         "cell {i}'s corner reads as cell {j}"
                     );
                 }

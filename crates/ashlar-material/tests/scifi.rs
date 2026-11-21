@@ -9,7 +9,7 @@
 use ashlar_material::{
     MaterialGraph, ParamValue,
     bake::{BakeRequest, Planes, rasterise},
-    stdlib,
+    luminance, stdlib,
 };
 use std::num::NonZeroUsize;
 
@@ -38,10 +38,6 @@ fn median(values: &[f32]) -> f32 {
     sorted[sorted.len() / 2]
 }
 
-fn luminance(color: &[f32; 3]) -> f32 {
-    color[0] * 0.2126 + color[1] * 0.7152 + color[2] * 0.0722
-}
-
 #[test]
 fn hull_plating_wear_bares_metal_without_moving_the_relief() {
     let graph = stdlib::hull_plating();
@@ -66,8 +62,15 @@ fn hull_plating_seams_sit_below_the_panel_faces() {
     // A seam is a recess, not a line of paint: it is low, and grime makes it
     // darker than the faces round it.
     let seam = height.iter().position(|h| *h == lowest).unwrap();
-    let faces = median(&planes.base_color.iter().map(luminance).collect::<Vec<_>>());
-    assert!(luminance(&planes.base_color[seam]) < faces * 0.75);
+    let faces = median(
+        &planes
+            .base_color
+            .iter()
+            .copied()
+            .map(luminance)
+            .collect::<Vec<_>>(),
+    );
+    assert!(luminance(planes.base_color[seam]) < faces * 0.75);
 }
 
 #[test]
@@ -76,7 +79,13 @@ fn hull_plating_color_tints_the_paint() {
     let dark = bake(&graph, &[("color", ParamValue::Color([0.1, 0.1, 0.1]))]);
     let light = bake(&graph, &[("color", ParamValue::Color([0.7, 0.7, 0.7]))]);
     let mean = |planes: &Planes| {
-        planes.base_color.iter().map(luminance).sum::<f32>() / planes.base_color.len() as f32
+        planes
+            .base_color
+            .iter()
+            .copied()
+            .map(luminance)
+            .sum::<f32>()
+            / planes.base_color.len() as f32
     };
     assert!(mean(&light) > mean(&dark) * 2.0);
 }

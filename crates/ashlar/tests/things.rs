@@ -5,12 +5,14 @@
     clippy::unnecessary_wraps,
     reason = "fixtures built by hand, and a tangent generator with the signature the cook asks for"
 )]
+mod common;
+
 use std::collections::BTreeMap;
 
 use ashlar::{
     BakedBuilding, BakedError, BakedLevel, Building, BuildingRecipe, COOKED_VERSION,
     CookedBuilding, Element, ElementMesh, FaceSource, Geometry, Instance, LodPolicy, Part, Pose,
-    Room, Side, Socket, SocketSurface, TangentInput, ThingLook, ThingMeta, ThingRef, TriangleMesh,
+    Room, Side, Socket, SocketSurface, ThingLook, ThingMeta, ThingRef, TriangleMesh,
     ValidationError,
 };
 use glam::{DQuat, DVec3};
@@ -35,10 +37,6 @@ fn quad(size: f64) -> TriangleMesh {
     }
     mesh.weld(ashlar::WELD_TOLERANCE);
     mesh
-}
-
-fn tangents(input: &TangentInput<'_>) -> Result<Vec<[f32; 4]>, String> {
-    Ok(vec![[1.0, 0.0, 0.0, 1.0]; input.positions.len()])
 }
 
 /// A shelf part: a body, a `top` socket with a surface and a `back` socket without one.
@@ -356,7 +354,7 @@ fn cooked_version_5_round_trips_things_sockets_and_thing() {
         BTreeMap::new(),
     )
     .with_thing(meta());
-    let bytes = baked.write_cooked(&tangents).expect("cooks");
+    let bytes = baked.write_cooked(&common::flat_tangents).expect("cooks");
     assert_eq!(
         u32::from_le_bytes(bytes[12..16].try_into().expect("four bytes")),
         5
@@ -397,8 +395,8 @@ fn cooked_version_5_round_trips_things_sockets_and_thing() {
         BTreeMap::new(),
         BTreeMap::new(),
     );
-    let cooked =
-        CookedBuilding::read(&bare.write_cooked(&tangents).expect("cooks")).expect("reads");
+    let cooked = CookedBuilding::read(&bare.write_cooked(&common::flat_tangents).expect("cooks"))
+        .expect("reads");
     assert!(cooked.things.is_empty() && cooked.sockets.is_empty() && cooked.thing.is_none());
 }
 
@@ -410,7 +408,7 @@ fn a_version_4_file_is_refused_by_version() {
         BTreeMap::new(),
         BTreeMap::new(),
     );
-    let mut bytes = baked.write_cooked(&tangents).expect("cooks");
+    let mut bytes = baked.write_cooked(&common::flat_tangents).expect("cooks");
     bytes[12..16].copy_from_slice(&4_u32.to_le_bytes());
     assert!(!CookedBuilding::is_cooked(&bytes));
     let error = CookedBuilding::read(&bytes).expect_err("refused");
@@ -428,7 +426,8 @@ fn with_level_shadows_sets_each_levels_cast_shadows() {
         )
     };
     let cooked = |baked: BakedBuilding| {
-        CookedBuilding::read(&baked.write_cooked(&tangents).expect("cooks")).expect("reads")
+        CookedBuilding::read(&baked.write_cooked(&common::flat_tangents).expect("cooks"))
+            .expect("reads")
     };
     let casting: Vec<bool> = cooked(baked())
         .levels

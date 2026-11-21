@@ -8,6 +8,8 @@
     clippy::unnecessary_wraps,
     reason = "fixtures built by hand; a tangent generator with the signature the cook asks for"
 )]
+mod common;
+
 use std::collections::BTreeMap;
 
 use ashlar::impostor::ImpostorLayout;
@@ -15,7 +17,7 @@ use ashlar::prop::{ImpostorRef, Prop, PropLevel, PropPiece};
 use ashlar::{
     BakedBuilding, BakedLevel, Building, CookedBuilding, DoorSpec, Element, ElementMesh,
     FaceSource, Floorplan, Geometry, Instance, LodPolicy, MeshedBuilding, Part, Pose, RoomSpec,
-    Shape, Side, StoreyPlan, TangentInput, TriangleMesh, WindowSpec, ZoneId,
+    Shape, Side, StoreyPlan, TriangleMesh, WindowSpec, ZoneId,
 };
 use glam::DVec3;
 
@@ -971,10 +973,6 @@ fn floor(n: usize, size: f64) -> TriangleMesh {
     mesh
 }
 
-fn tangents(input: &TangentInput<'_>) -> Result<Vec<[f32; 4]>, String> {
-    Ok(vec![[1.0, 0.0, 0.0, 1.0]; input.positions.len()])
-}
-
 fn courtyard() -> Building {
     Building::builder("test:court")
         .part(
@@ -1068,7 +1066,7 @@ fn courtyard_levels(near: TriangleMesh, far: TriangleMesh) -> CookedBuilding {
         },
     ];
     let baked = BakedBuilding::new(courtyard(), levels, BTreeMap::new(), BTreeMap::new());
-    CookedBuilding::read(&baked.write_cooked(&tangents).unwrap()).unwrap()
+    CookedBuilding::read(&baked.write_cooked(&common::flat_tangents).unwrap()).unwrap()
 }
 
 /// The floor `mesh` cooked with nothing else in the building.
@@ -1083,7 +1081,7 @@ fn floor_alone(mesh: TriangleMesh) -> CookedBuilding {
         BTreeMap::new(),
         BTreeMap::new(),
     );
-    CookedBuilding::read(&alone.write_cooked(&tangents).unwrap()).unwrap()
+    CookedBuilding::read(&alone.write_cooked(&common::flat_tangents).unwrap()).unwrap()
 }
 
 #[test]

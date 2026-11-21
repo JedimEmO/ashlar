@@ -6,9 +6,10 @@
     clippy::float_cmp,
     reason = "fixtures built in the test, and volumes copied through the file"
 )]
+mod common;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
     sync::OnceLock,
 };
 
@@ -26,6 +27,7 @@ use ashlar_bevy::{
 };
 use ashlar_manifold::{ManifoldMesher, mesh_building};
 use bevy::{asset::AssetPlugin, ecs::entity_disabling::Disabled, prelude::*};
+use common::write;
 use tempfile::TempDir;
 
 /// The crate's edge, metres.
@@ -211,12 +213,6 @@ fn library() -> MaterialLibrary {
             ("test:plaster".to_owned(), plain([0.8, 0.8, 0.75])),
         ]),
     }
-}
-
-fn write(root: &Path, key: &str, bytes: &[u8]) {
-    let path = root.join(key);
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, bytes).unwrap();
 }
 
 fn root_transform() -> Transform {

@@ -3,9 +3,9 @@
 //! hold it to what a walkable building needs: every solid closed, the gate,
 //! back door and wall walk clear of collision proxies, the rooms clear of the
 //! exterior's proxies, and a triangle count that stays sane.
-use std::collections::BTreeMap;
+mod common;
 
-use ashlar::{ConvexSolid, GeometryMesher, LodPolicy, TriangleMesh};
+use ashlar::{ConvexSolid, GeometryMesher, LodPolicy};
 use ashlar_manifold::{ManifoldMesher, bake, mesh_building};
 use ashlar_showcase::{Scene, building};
 use glam::DVec3;
@@ -27,34 +27,6 @@ const EXTERIOR_PARTS: [&str; 10] = [
 
 /// Wall walk level: wall head (7.66 m) plus the 0.22 m deck.
 const WALK_Y: f64 = 7.88;
-
-/// Every undirected edge of an unwelded mesh appears exactly twice, in
-/// opposite directions, once its end points are quantised.
-fn closed(mesh: &TriangleMesh) -> bool {
-    let mut mesh = mesh.clone();
-    mesh.unweld();
-    let key = |p: DVec3| {
-        #[expect(clippy::cast_possible_truncation, reason = "quantised micrometres")]
-        let q = |v: f64| (v * 1e5).round() as i64;
-        [q(p.x), q(p.y), q(p.z)]
-    };
-    let mut edges: BTreeMap<([i64; 3], [i64; 3]), i32> = BTreeMap::new();
-    for corners in mesh.corners() {
-        let points = corners.map(|index| key(mesh.positions[index]));
-        for (a, b) in [(0, 1), (1, 2), (2, 0)] {
-            let (from, to) = (points[a], points[b]);
-            if from == to {
-                continue;
-            }
-            if from < to {
-                *edges.entry((from, to)).or_default() += 1;
-            } else {
-                *edges.entry((to, from)).or_default() -= 1;
-            }
-        }
-    }
-    edges.values().all(|count| *count == 0)
-}
 
 /// Whether `point` lies in the axis-aligned box round a proxy. A box is
 /// conservative for a hull, so a point outside it is outside the proxy.
@@ -82,7 +54,7 @@ fn every_exterior_solid_of_the_keep_is_closed() {
                 part.id,
                 element.id
             );
-            if !closed(&mesh) {
+            if !common::closed(&mesh, 1e5) {
                 open.push(format!("{}/{}", part.id, element.id));
             }
         }
@@ -230,7 +202,7 @@ fn the_keep_bakes_down_the_ladder_with_closed_solids_at_every_level() {
                     .mesh(&element.geometry)
                     .unwrap_or_else(|error| panic!("{}/{}: {error}", part.id, element.id));
                 assert!(
-                    closed(&mesh),
+                    common::closed(&mesh, 1e5),
                     "at {policy:?}: {}/{} is not closed",
                     part.id,
                     element.id

@@ -22,6 +22,10 @@ pub mod parametric;
 pub mod scenes;
 pub mod scifi;
 pub mod sheet;
+/// The integration tests' mesh checks, shared with the unit tests.
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod test_common;
 pub mod things;
 pub mod villa;
 pub mod world;

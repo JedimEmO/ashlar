@@ -6,17 +6,14 @@
     clippy::unnecessary_wraps,
     reason = "fixtures built by hand; a tangent generator with the signature the cook asks for"
 )]
+mod common;
+
 use ashlar::fracture::{ElementFracture, Shard};
 use ashlar::{
     Building, Collision, CookedBuilding, Element, Fracture, Geometry, Instance, Part, Pose,
-    TangentInput,
 };
 use ashlar_manifold::{ManifoldMesher, bake, fracture};
 use glam::DVec3;
-
-fn tangents(input: &TangentInput<'_>) -> Result<Vec<[f32; 4]>, String> {
-    Ok(vec![[1.0, 0.0, 0.0, 1.0]; input.positions.len()])
-}
 
 /// A 3 × 1.2 × 0.5 m stone section that breaks into twelve.
 fn wall() -> Building {
@@ -258,10 +255,10 @@ fn the_same_fracture_bakes_the_same_bytes() {
     for building in [wall(), crates()] {
         let first = bake(&building, &[], &mesher).unwrap();
         assert!(!first.fractures.is_empty(), "the bake carries the shards");
-        let first = first.write_cooked(&tangents).unwrap();
+        let first = first.write_cooked(&common::flat_tangents).unwrap();
         let second = bake(&building, &[], &mesher)
             .unwrap()
-            .write_cooked(&tangents)
+            .write_cooked(&common::flat_tangents)
             .unwrap();
         assert!(
             first == second,
@@ -275,7 +272,8 @@ fn the_same_fracture_bakes_the_same_bytes() {
 #[test]
 fn a_fractured_element_keeps_its_static_proxy() {
     let baked = bake(&wall(), &[], &ManifoldMesher::default()).unwrap();
-    let cooked = CookedBuilding::read(&baked.write_cooked(&tangents).unwrap()).unwrap();
+    let cooked =
+        CookedBuilding::read(&baked.write_cooked(&common::flat_tangents).unwrap()).unwrap();
     let colliders = cooked.colliders();
     assert!(
         colliders

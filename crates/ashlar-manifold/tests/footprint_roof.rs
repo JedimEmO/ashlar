@@ -3,7 +3,7 @@
 //! slope and meet at the hips; the decks are thick across the slope; a gable stands on its wall
 //! line.
 
-use std::collections::BTreeMap;
+mod common;
 
 use ashlar::footprint::Footprint;
 use ashlar::roof::FootprintRoof;
@@ -201,41 +201,13 @@ fn mesh(part: Part) -> MeshedBuilding {
     mesh_building(&building, &ManifoldMesher::default()).expect("meshes")
 }
 
-/// Every undirected edge of an unwelded mesh appears exactly twice, in opposite directions,
-/// once its end points are quantised to micrometres.
-fn closed(mesh: &TriangleMesh) -> bool {
-    let mut mesh = mesh.clone();
-    mesh.unweld();
-    let key = |p: DVec3| {
-        #[expect(clippy::cast_possible_truncation, reason = "quantised micrometres")]
-        let q = |v: f64| (v * 1e6).round() as i64;
-        [q(p.x), q(p.y), q(p.z)]
-    };
-    let mut edges: BTreeMap<([i64; 3], [i64; 3]), i32> = BTreeMap::new();
-    for corners in mesh.corners() {
-        let points = corners.map(|index| key(mesh.positions[index]));
-        for (a, b) in [(0, 1), (1, 2), (2, 0)] {
-            let (from, to) = (points[a], points[b]);
-            if from == to {
-                continue;
-            }
-            if from < to {
-                *edges.entry((from, to)).or_default() += 1;
-            } else {
-                *edges.entry((to, from)).or_default() -= 1;
-            }
-        }
-    }
-    edges.values().all(|count| *count == 0)
-}
-
 #[test]
 fn every_roof_closes_and_fights_nothing() {
     let mut faults = Vec::new();
     for (id, part) in roofs() {
         let meshed = mesh(part);
         for element in &meshed.parts[&id] {
-            if !closed(&element.mesh) {
+            if common::open_edges([&element.mesh], 1e6) > 0 {
                 faults.push(format!("{id}: {} is open", element.id));
             }
         }

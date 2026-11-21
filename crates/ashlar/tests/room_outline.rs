@@ -2,13 +2,15 @@
 //! validated by path, a box room reads and writes as it did, and the outline survives cooking.
 #![allow(clippy::unwrap_used, reason = "fixtures built by hand")]
 
+mod common;
+
 use std::collections::BTreeMap;
 
 use ashlar::glam::{DQuat, DVec3};
 use ashlar::{
     BakedBuilding, BakedError, BakedLevel, Building, COOKED_VERSION, CookedBuilding, Element,
     ElementCollider, ElementMesh, FaceSource, Geometry, Instance, Part, Pose, Room, Side,
-    TangentInput, TriangleMesh,
+    TriangleMesh,
 };
 
 /// An L in a 10 by 10 box: the notch is `x > 4, z > 4`.
@@ -121,11 +123,6 @@ fn a_box_room_serialises_as_before() {
     assert_eq!(ron::from_str::<Room>(&text).unwrap(), l_room());
 }
 
-#[allow(clippy::unnecessary_wraps, reason = "the signature the cook asks for")]
-fn tangents(input: &TangentInput<'_>) -> Result<Vec<[f32; 4]>, String> {
-    Ok(vec![[1.0, 0.0, 0.0, 1.0]; input.positions.len()])
-}
-
 /// The slab's top as two triangles, which is all the cook needs to have a mesh.
 fn top() -> TriangleMesh {
     let mut mesh = TriangleMesh::default();
@@ -178,7 +175,7 @@ fn an_outlined_room_survives_the_cooked_file() {
         )]),
         BTreeMap::new(),
     );
-    let mut bytes = baked.write_cooked(&tangents).unwrap();
+    let mut bytes = baked.write_cooked(&common::flat_tangents).unwrap();
     let cooked = CookedBuilding::read(&bytes).unwrap();
     assert_eq!(cooked.rooms.len(), 1);
     assert_eq!(cooked.rooms[0].outline, L.to_vec());

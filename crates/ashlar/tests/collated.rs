@@ -7,11 +7,13 @@
     clippy::unnecessary_wraps,
     reason = "fixtures built by hand, and a tangent generator with the signature the cook asks for"
 )]
+mod common;
+
 use std::collections::BTreeMap;
 
 use ashlar::{
     BakedBuilding, BakedLevel, Building, CookedBuilding, Element, ElementMesh, FaceSource,
-    Geometry, Instance, Part, Pose, Side, TangentInput, TriangleMesh, ZoneId,
+    Geometry, Instance, Part, Pose, Side, TriangleMesh, ZoneId,
 };
 use glam::DVec3;
 
@@ -36,10 +38,6 @@ fn grid(n: usize, size: f64, origin: DVec3) -> TriangleMesh {
     }
     mesh.weld(ashlar::WELD_TOLERANCE);
     mesh
-}
-
-fn tangents(input: &TangentInput<'_>) -> Result<Vec<[f32; 4]>, String> {
-    Ok(vec![[1.0, 0.0, 0.0, 1.0]; input.positions.len()])
 }
 
 /// A storey of two walls, a sill, a plinth, a lamp and a desk, placed twice,
@@ -146,7 +144,7 @@ fn cook(building: Building, levels: Vec<Vec<ElementMesh>>) -> Result<CookedBuild
         .collect();
     let baked = BakedBuilding::new(building, levels, BTreeMap::new(), BTreeMap::new());
     let bytes = baked
-        .write_cooked(&tangents)
+        .write_cooked(&common::flat_tangents)
         .map_err(|error| error.to_string())?;
     Ok(CookedBuilding::read(&bytes).unwrap())
 }

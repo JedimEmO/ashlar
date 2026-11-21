@@ -8,7 +8,9 @@
     clippy::float_cmp,
     reason = "fixtures built in the test, and values the code copies from the same literals"
 )]
-use std::{collections::BTreeMap, path::Path};
+mod common;
+
+use std::collections::BTreeMap;
 
 use ashlar::{
     BakedBuilding, BakedLevel, Building, Element, Geometry, GlazingProfile, Instance,
@@ -20,6 +22,7 @@ use ashlar_bevy::{
 };
 use ashlar_manifold::{ManifoldMesher, mesh_building};
 use bevy::{asset::AssetPlugin, light::NotShadowCaster, prelude::*};
+use common::write;
 use tempfile::TempDir;
 
 fn glazed(profile: GlazingProfile) -> MaterialDefinition {
@@ -142,12 +145,6 @@ fn cooked_window() -> Vec<u8> {
         Ok::<_, String>(vec![[1.0, 0.0, 0.0, 1.0]; input.positions.len()])
     })
     .unwrap()
-}
-
-fn write(root: &Path, key: &str, bytes: &[u8]) {
-    let path = root.join(key);
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, bytes).unwrap();
 }
 
 #[test]

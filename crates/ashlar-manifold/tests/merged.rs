@@ -1,25 +1,13 @@
 //! Merged buildings: unioned groups, per-face bindings and building-space UVs.
 
+mod common;
+
 use ashlar::{
     Axis, Building, Collision, Element, FaceOrigin, Geometry, GeometryMesher, Instance, MergeGroup,
     MeshError, Part, PieceOrigin, Pose, Side, TriangleMesh, UvMode,
 };
 use ashlar_manifold::{ManifoldMesher, mesh_building};
 use glam::DVec3;
-
-fn volume(mesh: &TriangleMesh) -> f64 {
-    mesh.triangles()
-        .map(|triangle| triangle[0].dot(triangle[1].cross(triangle[2])) / 6.0)
-        .sum()
-}
-
-fn triangle_area([a, b, c]: [DVec3; 3]) -> f64 {
-    (b - a).cross(c - a).length() * 0.5
-}
-
-fn area(mesh: &TriangleMesh) -> f64 {
-    mesh.triangles().map(triangle_area).sum()
-}
 
 /// The part every wall test places: a wall with one opening whose reveal wears
 /// its own slot, and a pane that stays its own mesh.
@@ -110,9 +98,17 @@ fn a_merged_building_has_one_group_and_keeps_its_standalone_elements() {
 fn the_group_is_one_solid() {
     let meshed = mesh_building(&wall(true), &ManifoldMesher::default()).expect("meshes");
     let group = &meshed.groups[0];
-    let total: f64 = group.batches.iter().map(|batch| volume(&batch.mesh)).sum();
+    let total: f64 = group
+        .batches
+        .iter()
+        .map(|batch| common::volume(&batch.mesh))
+        .sum();
     assert!((total - 9.0).abs() < 1e-9, "volume {total}");
-    let total_area: f64 = group.batches.iter().map(|batch| area(&batch.mesh)).sum();
+    let total_area: f64 = group
+        .batches
+        .iter()
+        .map(|batch| common::area(&batch.mesh))
+        .sum();
     assert!(
         (total_area - 72.6).abs() < 1e-6,
         "union area {total_area}, three shells less the two former joints"
@@ -503,7 +499,11 @@ fn a_liner_is_its_own_interior_batch_with_no_seam() {
     assert_eq!(group.batches[0].binding, group.batches[1].binding);
     assert_eq!(group.batches[0].side, Side::Exterior);
     assert_eq!(group.batches[1].side, Side::Interior);
-    let total: f64 = group.batches.iter().map(|batch| volume(&batch.mesh)).sum();
+    let total: f64 = group
+        .batches
+        .iter()
+        .map(|batch| common::volume(&batch.mesh))
+        .sum();
     assert!((total - 3.84).abs() < 1e-9, "volume {total}");
     for batch in &group.batches {
         for triangle in batch.mesh.triangles() {

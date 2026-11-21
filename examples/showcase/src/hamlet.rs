@@ -1085,36 +1085,7 @@ pub fn river_hamlet_parts() -> Result<(Building, Vec<(Prop, Pose, f64)>), Valida
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ashlar::{GeometryMesher, LodPolicy, TriangleMesh};
-    use std::collections::BTreeMap;
-
-    /// Every undirected edge of an unwelded mesh appears exactly twice, in
-    /// opposite directions, once its end points are quantised.
-    fn closed(mesh: &TriangleMesh) -> bool {
-        let mut mesh = mesh.clone();
-        mesh.unweld();
-        let key = |p: DVec3| {
-            #[expect(clippy::cast_possible_truncation, reason = "quantised micrometres")]
-            let q = |v: f64| (v * 1e5).round() as i64;
-            [q(p.x), q(p.y), q(p.z)]
-        };
-        let mut edges: BTreeMap<([i64; 3], [i64; 3]), i32> = BTreeMap::new();
-        for corners in mesh.corners() {
-            let points = corners.map(|index| key(mesh.positions[index]));
-            for (a, b) in [(0, 1), (1, 2), (2, 0)] {
-                let (from, to) = (points[a], points[b]);
-                if from == to {
-                    continue;
-                }
-                if from < to {
-                    *edges.entry((from, to)).or_default() += 1;
-                } else {
-                    *edges.entry((to, from)).or_default() -= 1;
-                }
-            }
-        }
-        edges.values().all(|count| *count == 0)
-    }
+    use ashlar::{GeometryMesher, LodPolicy};
 
     #[test]
     fn the_bridge_is_closed_and_coarser_at_every_level_of_detail() {
@@ -1132,7 +1103,11 @@ mod tests {
                     let mesh = mesher
                         .mesh(&element.geometry)
                         .unwrap_or_else(|error| panic!("{}: {error}", element.id));
-                    assert!(closed(&mesh), "{} at {policy:?} is not closed", element.id);
+                    assert!(
+                        crate::test_common::closed(&mesh, 1e5),
+                        "{} at {policy:?} is not closed",
+                        element.id
+                    );
                     total += mesh.triangle_count();
                 }
             }

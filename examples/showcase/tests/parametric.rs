@@ -6,7 +6,9 @@
     reason = "positions on a micrometre grid"
 )]
 
-use std::collections::{BTreeMap, BTreeSet};
+mod common;
+
+use std::collections::BTreeSet;
 
 use ashlar::layout::{RoomEnd, room_graph};
 use ashlar::roof::RoofSpec;
@@ -67,27 +69,6 @@ fn the_parametric_street_fights_nothing_and_reaches_every_room() {
     assert_eq!(street_doors, street.lots.len() + 1);
 }
 
-/// Every edge of a closed mesh is used once in each direction, once its vertices are matched by
-/// position.
-fn open_edges(mesh: &ashlar::TriangleMesh) -> usize {
-    let mut edges: BTreeMap<([i64; 3], [i64; 3]), i32> = BTreeMap::new();
-    let key = |i: usize| {
-        let p = mesh.positions[i] * 1e6;
-        [p.x.round() as i64, p.y.round() as i64, p.z.round() as i64]
-    };
-    for [a, b, c] in mesh.corners() {
-        for (u, v) in [(a, b), (b, c), (c, a)] {
-            let (ku, kv) = (key(u), key(v));
-            if ku == kv {
-                continue;
-            }
-            *edges.entry((ku, kv)).or_insert(0) += 1;
-            *edges.entry((kv, ku)).or_insert(0) -= 1;
-        }
-    }
-    edges.values().filter(|&&n| n != 0).count()
-}
-
 #[test]
 fn every_level_of_the_street_is_closed() {
     use ashlar::GeometryMesher;
@@ -103,7 +84,7 @@ fn every_level_of_the_street_is_closed() {
                 let mesh = mesher
                     .mesh(&element.geometry)
                     .unwrap_or_else(|error| panic!("{}/{}: {error}", part.id, element.id));
-                let open = open_edges(&mesh);
+                let open = common::open_edges([&mesh], 1e6);
                 assert_eq!(
                     open, 0,
                     "{}/{} at {policy:?}: {open} open edges",

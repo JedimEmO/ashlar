@@ -8,6 +8,8 @@
     reason = "test fixtures, where a failure is the test failing"
 )]
 
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use ashlar::{
@@ -126,12 +128,6 @@ fn components(mesh: &TriangleMesh) -> usize {
         .len()
 }
 
-fn volume(mesh: &TriangleMesh) -> f64 {
-    mesh.triangles()
-        .map(|triangle| triangle[0].dot(triangle[1].cross(triangle[2])) / 6.0)
-        .sum()
-}
-
 #[test]
 fn a_sculpted_sphere_is_a_two_manifold_of_the_right_volume() {
     let mesh = ManifoldMesher::default()
@@ -142,7 +138,7 @@ fn a_sculpted_sphere_is_a_two_manifold_of_the_right_volume() {
     // A field passed to the kernel unnegated meshes the lattice box less the
     // ball, about 0.15 m³, and that box's surface too.
     let expected = 4.0 / 3.0 * std::f64::consts::PI * 0.3_f64.powi(3);
-    let measured = volume(&mesh);
+    let measured = common::volume(&mesh);
     assert!(
         (measured - expected).abs() < 0.015 * expected,
         "volume {measured} against {expected}"
@@ -232,7 +228,7 @@ fn a_sculpt_cuts_a_block() {
     // with the wrong sign, whose block loses its lattice box less the ball:
     // 1.9 % off.
     let expected = 1.0 - 2.0 / 3.0 * std::f64::consts::PI * 0.3_f64.powi(3);
-    let measured = volume(&mesh);
+    let measured = common::volume(&mesh);
     assert!(
         (measured - expected).abs() < 0.005 * expected,
         "volume {measured} against {expected}"

@@ -5,7 +5,9 @@
 //! The loops over every family run the families on up to eight threads, each family's
 //! checks in the order they always ran, and gather every result before asserting, so the
 //! messages come out in family order whatever thread finished first.
-use std::collections::{BTreeMap, BTreeSet};
+mod common;
+
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use ashlar::{Building, LodPolicy, Pose};
@@ -92,44 +94,10 @@ fn alone(family: &dyn Family, request: &ThingRequest) -> Building {
         .unwrap_or_else(|error| panic!("{} {request:?}: {error}", family.id()))
 }
 
-/// Whether every element's triangles close: each directed edge between two positions
-/// (to a micrometre) has exactly one twin running the other way. An element split into an
-/// outer and a cut batch is judged whole.
+/// The elements of `building` whose triangles do not close.
 fn open_elements(building: &Building) -> Vec<String> {
     let meshed = mesh_building(building, &ManifoldMesher::default()).expect("the thing meshes");
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "positions within a metre or two"
-    )]
-    let key = |p: DVec3| [p.x, p.y, p.z].map(|v| (v * 1e6).round() as i64);
-    let mut open = Vec::new();
-    for (part, elements) in &meshed.parts {
-        let mut by_id: BTreeMap<&str, BTreeMap<([i64; 3], [i64; 3]), i32>> = BTreeMap::new();
-        for element in elements {
-            let edges = by_id.entry(element.id.as_str()).or_default();
-            let mesh = &element.mesh;
-            for corners in mesh.corners() {
-                let points = corners.map(|index| key(mesh.positions[index]));
-                for k in 0..3 {
-                    let (a, b) = (points[k], points[(k + 1) % 3]);
-                    if a == b {
-                        continue;
-                    }
-                    *edges.entry((a, b)).or_default() += 1;
-                }
-            }
-        }
-        for (id, edges) in by_id {
-            let unmatched = edges
-                .iter()
-                .filter(|((a, b), count)| edges.get(&(*b, *a)).copied().unwrap_or(0) != **count)
-                .count();
-            if unmatched > 0 {
-                open.push(format!("{part}/{id}: {unmatched} edges without a twin"));
-            }
-        }
-    }
-    open
+    common::open_elements(&meshed)
 }
 
 /// The triangles a building draws at `level`.

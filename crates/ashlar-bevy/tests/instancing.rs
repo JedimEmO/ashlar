@@ -23,6 +23,8 @@
     clippy::unwrap_used,
     reason = "fixtures built in the test, where a failure is the test failing"
 )]
+mod common;
+
 use std::{
     collections::{BTreeMap, HashSet},
     path::Path,
@@ -50,6 +52,7 @@ use bevy::{
     window::ExitCondition,
     winit::WinitPlugin,
 };
+use common::write;
 use tempfile::TempDir;
 
 const ROOTS: usize = 200;
@@ -113,12 +116,6 @@ fn library(cloth: [f32; 3]) -> MaterialLibrary {
             ("test:paper".to_owned(), plain([0.9, 0.85, 0.7])),
         ]),
     }
-}
-
-fn write(root: &Path, key: &str, bytes: &[u8]) {
-    let path = root.join(key);
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, bytes).unwrap();
 }
 
 fn fixture() -> TempDir {

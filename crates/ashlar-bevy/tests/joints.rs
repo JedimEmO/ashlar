@@ -9,7 +9,9 @@
     clippy::too_many_lines,
     reason = "fixtures built in the test, and positions the driver lands on exactly"
 )]
-use std::{collections::BTreeMap, path::Path, sync::OnceLock, time::Duration};
+mod common;
+
+use std::{collections::BTreeMap, sync::OnceLock, time::Duration};
 
 use ashlar::{
     Axis, BakedBuilding, BakedLevel, Building, Collision, CookedBuilding, Element, Geometry,
@@ -34,6 +36,7 @@ use bevy::{
     prelude::*,
     time::TimeUpdateStrategy,
 };
+use common::write;
 use tempfile::TempDir;
 
 const FRAME: f64 = 1.0 / 60.0;
@@ -277,12 +280,6 @@ fn library() -> MaterialLibrary {
             ("test:iron".to_owned(), plain([0.2, 0.2, 0.2])),
         ]),
     }
-}
-
-fn write(root: &Path, key: &str, bytes: &[u8]) {
-    let path = root.join(key);
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, bytes).unwrap();
 }
 
 /// Where the root stands: off the origin and turned.

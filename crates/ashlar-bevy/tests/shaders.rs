@@ -857,25 +857,6 @@ fn a_live_parameter_the_graph_declares_stays_live_without_a_target_saying_so() {
     assert_eq!(live["tint"], Exposure::Bake);
 }
 
-/// Print the generated text for reading. Not a case; run it with
-/// `cargo test -p ashlar-bevy --test shaders -- --ignored --nocapture print_the_strip`.
-#[test]
-#[ignore = "a printer, not a case"]
-fn print_the_strip() {
-    let material = strip().build().expect("builds");
-    let split = partition(&material, &Target::shader_for(&material), TEXELS).expect("a partition");
-    println!("{}", split.report());
-    for stage in [Stage::Fragment, Stage::Prepass] {
-        println!("==== {stage:?} ====");
-        println!(
-            "{}",
-            ashlar_material::wgsl::emit(&split, stage)
-                .expect("WGSL")
-                .module()
-        );
-    }
-}
-
 #[test]
 fn an_instance_override_of_a_live_parameter_is_one_pipeline_and_two_uniforms() {
     // The cheap half of a per-instance override, and the reason a compiled

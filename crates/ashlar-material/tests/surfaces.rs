@@ -392,10 +392,12 @@ fn band_mean(plane: &[f32], resolution: u32, from: f32, to: f32) -> f32 {
     sum / count as f32
 }
 
+/// The luminance of every texel of a plane.
 fn luminance(color: &[[f32; 3]]) -> Vec<f32> {
     color
         .iter()
-        .map(|[r, g, b]| 0.2126 * r + 0.7152 * g + 0.0722 * b)
+        .copied()
+        .map(ashlar_material::luminance)
         .collect()
 }
 

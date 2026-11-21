@@ -5174,7 +5174,7 @@ fn lawn_ground() -> ashlar::TriangleMesh {
 #[cfg(feature = "strands")]
 fn lawn_definition() -> MaterialDefinition {
     MaterialDefinition {
-        // The repeat `benchmark:grass` was drawn for. The set's roots are in UV
+        // The repeat `library:grass` was drawn for. The set's roots are in UV
         // over one repeat, so this is what turns them into metres of strip.
         tile_metres: [2.0, 2.0],
         strands: Some(

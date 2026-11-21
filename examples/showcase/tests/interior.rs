@@ -1,19 +1,13 @@
 //! The house's additive interior: the storey groups it merges into, the
 //! finishes and provenance it keeps, and the rooms and portals it publishes.
+mod common;
+
 use std::collections::BTreeSet;
 
-use ashlar::{Collision, FaceOrigin, MergedGroup, Room, Side, TriangleMesh};
+use ashlar::{Collision, FaceOrigin, MergedGroup, Room, Side};
 use ashlar_manifold::{ManifoldMesher, mesh_building};
 use ashlar_showcase::interior;
 use glam::{DVec2, DVec3};
-
-/// The signed volume a closed surface encloses, exactly as
-/// `crates/ashlar-manifold/tests/groups.rs` computes it.
-fn volume(mesh: &TriangleMesh) -> f64 {
-    mesh.triangles()
-        .map(|triangle| triangle[0].dot(triangle[1].cross(triangle[2])) / 6.0)
-        .sum()
-}
 
 #[test]
 fn the_house_builds_and_merges_into_three_groups() {
@@ -192,7 +186,11 @@ fn the_whole_house_is_closed_per_group() {
     let building = interior::building().expect("the house");
     let meshed = mesh_building(&building, &ManifoldMesher::default()).expect("meshed");
     for group in &meshed.groups {
-        let total: f64 = group.batches.iter().map(|batch| volume(&batch.mesh)).sum();
+        let total: f64 = group
+            .batches
+            .iter()
+            .map(|batch| common::volume(&batch.mesh))
+            .sum();
         assert!(total > 0.0, "{} encloses {total}, not a solid", group.id);
     }
 }

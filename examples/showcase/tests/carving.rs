@@ -6,6 +6,8 @@
     reason = "test fixtures: quantised micrometres"
 )]
 
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use ashlar::{GeometryMesher, LodPolicy, MeshedBuilding, Side, TriangleMesh};
@@ -65,34 +67,6 @@ fn assert_two_manifold(mesh: &TriangleMesh, what: &str) {
             "{what}: edge {a}->{b} has no single reverse"
         );
     }
-}
-
-/// Every undirected edge of an unwelded mesh appears exactly twice, in
-/// opposite directions, once its end points are quantised. The keep test's
-/// helper, copied.
-fn closed(mesh: &TriangleMesh) -> bool {
-    let mut mesh = mesh.clone();
-    mesh.unweld();
-    let key = |p: DVec3| {
-        let q = |v: f64| (v * 1e5).round() as i64;
-        [q(p.x), q(p.y), q(p.z)]
-    };
-    let mut edges: BTreeMap<([i64; 3], [i64; 3]), i32> = BTreeMap::new();
-    for corners in mesh.corners() {
-        let points = corners.map(|index| key(mesh.positions[index]));
-        for (a, b) in [(0, 1), (1, 2), (2, 0)] {
-            let (from, to) = (points[a], points[b]);
-            if from == to {
-                continue;
-            }
-            if from < to {
-                *edges.entry((from, to)).or_default() += 1;
-            } else {
-                *edges.entry((to, from)).or_default() -= 1;
-            }
-        }
-    }
-    edges.values().all(|count| *count == 0)
 }
 
 /// Connected components of the roof group's exterior surface, every batch
@@ -232,7 +206,7 @@ fn the_carved_keep_bakes_down_the_ladder_with_closed_solids() {
                     .mesh(&element.geometry)
                     .unwrap_or_else(|error| panic!("{}/{}: {error}", part.id, element.id));
                 assert!(
-                    closed(&mesh),
+                    common::closed(&mesh, 1e5),
                     "level {level}: {}/{} is not closed",
                     part.id,
                     element.id

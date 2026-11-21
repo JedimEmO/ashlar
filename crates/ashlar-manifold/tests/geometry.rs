@@ -1,4 +1,6 @@
 //! Solid geometry regression tests using measured surfaces and volumes.
+mod common;
+
 use ashlar::{
     Axis, Building, Element, FaceOrigin, Geometry, GeometryMesher, Instance, MirrorPlane, Part,
     Pose, TriangleMesh,
@@ -17,26 +19,8 @@ fn mesh(geometry: &Geometry) -> TriangleMesh {
     mesh
 }
 
-fn volume(mesh: &TriangleMesh) -> f64 {
-    mesh.positions
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .map(|t| t[0].dot(t[1].cross(t[2])) / 6.0)
-        .sum()
-}
-
 fn close(actual: f64, expected: f64) {
     assert!((actual - expected).abs() < 1e-7, "{actual} != {expected}");
-}
-
-fn area(mesh: &TriangleMesh) -> f64 {
-    mesh.corners()
-        .map(|corners| {
-            let [a, b, c] = corners.map(|i| mesh.positions[i]);
-            (b - a).cross(c - a).length() * 0.5
-        })
-        .sum()
 }
 
 fn cut_area(mesh: &TriangleMesh) -> f64 {
@@ -89,7 +73,7 @@ fn check_surface(mesh: &TriangleMesh) {
 #[test]
 fn box_has_outward_faces_and_correct_extent() {
     let mesh = mesh(&Geometry::cuboid([2.0, 3.0, 4.0]));
-    close(volume(&mesh), 24.0);
+    close(common::volume(&mesh), 24.0);
     assert_eq!(mesh.positions.len(), 36);
     check_surface(&mesh);
     assert_eq!(
@@ -106,7 +90,7 @@ fn box_has_outward_faces_and_correct_extent() {
 fn cylinder_is_y_up_with_smooth_sides_and_creased_caps() {
     let mesh = mesh(&Geometry::cylinder(2.0, 3.0, 32));
     close(
-        volume(&mesh),
+        common::volume(&mesh),
         32.0 * 2.0 * (std::f64::consts::TAU / 32.0).sin() * 3.0,
     );
     check_surface(&mesh);
@@ -132,7 +116,7 @@ fn concave_extrusion_preserves_xz_coordinates_in_both_windings() {
     ];
     for profile in [profile.clone(), profile.into_iter().rev().collect()] {
         let mesh = mesh(&Geometry::extrude(profile, 2.0));
-        close(volume(&mesh), 10.0);
+        close(common::volume(&mesh), 10.0);
         check_surface(&mesh);
         let min = mesh
             .positions
@@ -157,7 +141,7 @@ fn doorway_is_open_and_cut_reveals_are_present() {
         &Geometry::cuboid([4.0, 4.0, 0.5])
             .subtract(Geometry::cuboid([2.0, 3.0, 1.0]).placed(Pose::at([1.0, -0.1, -0.2]))),
     );
-    close(volume(&mesh), 8.0 - 2.0 * 2.9 * 0.5);
+    close(common::volume(&mesh), 8.0 - 2.0 * 2.9 * 0.5);
     check_surface(&mesh);
     // Every triangle's centroid is outside the removed doorway volume.
     for t in mesh.positions.as_chunks::<3>().0 {
@@ -178,8 +162,8 @@ fn nested_rotated_subtraction_preserves_operand_and_parent_frames() {
     let pose = Pose::at([20.0, -4.0, 11.0]).rotated(DQuat::from_rotation_y(0.73));
     let plain = mesh(&cut);
     let transformed = mesh(&cut.placed(pose));
-    close(volume(&plain), 52.0);
-    close(volume(&transformed), 52.0);
+    close(common::volume(&plain), 52.0);
+    close(common::volume(&transformed), 52.0);
     for p in &transformed.positions {
         let local = pose.rotation.inverse() * (*p - pose.translation);
         assert!(local.min_element() > -1e-7 && local.max_element() < 4.0 + 1e-7);
@@ -195,9 +179,9 @@ fn empty_and_disjoint_differences_have_defined_results() {
         [] as [glam::DVec3; 0]
     );
     close(
-        volume(&mesh(&base.subtract(
-            Geometry::cuboid([1.0; 3]).placed(Pose::at([3.0; 3])),
-        ))),
+        common::volume(&mesh(
+            &base.subtract(Geometry::cuboid([1.0; 3]).placed(Pose::at([3.0; 3]))),
+        )),
         1.0,
     );
 }
@@ -256,7 +240,7 @@ fn chamfers_remove_corners_but_preserve_box_dimensions() {
     let geometry = Geometry::chamfered_cuboid([2.0, 3.0, 4.0], 0.1);
     let output = mesh(&geometry);
     check_surface(&output);
-    assert!(volume(&output) < 24.0 && volume(&output) > 23.0);
+    assert!(common::volume(&output) < 24.0 && common::volume(&output) > 23.0);
     assert_eq!(
         output.positions.iter().copied().reduce(DVec3::min),
         Some(DVec3::ZERO)
@@ -347,13 +331,13 @@ fn a_union_fuses_overlapping_solids_into_one_closed_surface() {
     let left = Geometry::cuboid([2.0, 2.0, 2.0]);
     let right = Geometry::cuboid([2.0, 2.0, 2.0]).placed(Pose::at([1.0, 0.0, 0.0]));
     let output = mesh(&left.clone().union(right));
-    close(volume(&output), 12.0);
+    close(common::volume(&output), 12.0);
     check_surface(&output);
     let disjoint = mesh(&Geometry::union_all([
         left,
         Geometry::cuboid([1.0; 3]).placed(Pose::at([10.0, 0.0, 0.0])),
     ]));
-    close(volume(&disjoint), 9.0);
+    close(common::volume(&disjoint), 9.0);
     check_surface(&disjoint);
 }
 
@@ -361,7 +345,7 @@ fn a_union_fuses_overlapping_solids_into_one_closed_surface() {
 fn an_array_repeats_a_solid_along_a_translation_and_around_a_rotation() {
     let post = Geometry::cuboid([0.5, 3.0, 0.5]);
     let row = mesh(&post.clone().arrayed(4, Pose::at([2.0, 0.0, 0.0])));
-    close(volume(&row), 4.0 * 0.75);
+    close(common::volume(&row), 4.0 * 0.75);
     check_surface(&row);
     assert!(
         row.positions
@@ -376,16 +360,16 @@ fn an_array_repeats_a_solid_along_a_translation_and_around_a_rotation() {
             .placed(Pose::at([4.0, 0.0, 0.0]))
             .arrayed(6, Pose::default().rotated(DQuat::from_rotation_y(1.0))),
     );
-    close(volume(&ring), 6.0 * 0.75);
+    close(common::volume(&ring), 6.0 * 0.75);
     check_surface(&ring);
     // One copy is the solid itself, and copies that overlap merge rather than
     // leaving an interior wall.
     close(
-        volume(&mesh(&post.clone().arrayed(1, Pose::at([1.0; 3])))),
+        common::volume(&mesh(&post.clone().arrayed(1, Pose::at([1.0; 3])))),
         0.75,
     );
     close(
-        volume(&mesh(&post.arrayed(2, Pose::at([0.25, 0.0, 0.0])))),
+        common::volume(&mesh(&post.arrayed(2, Pose::at([0.25, 0.0, 0.0])))),
         1.125,
     );
 }
@@ -395,7 +379,7 @@ fn a_mirror_reflects_a_solid_and_leaves_its_faces_pointing_outward() {
     let wedge = Geometry::extrude([[0.0, 0.0], [3.0, 0.0], [3.0, 1.0]], 2.0);
     let plain = mesh(&wedge);
     let reflected = mesh(&wedge.clone().mirrored(MirrorPlane::new(Axis::X, 5.0)));
-    close(volume(&reflected), volume(&plain));
+    close(common::volume(&reflected), common::volume(&plain));
     check_surface(&reflected);
     for p in &reflected.positions {
         assert!(p.x >= 7.0 - 1e-9 && p.x <= 10.0 + 1e-9, "{p}");
@@ -405,7 +389,7 @@ fn a_mirror_reflects_a_solid_and_leaves_its_faces_pointing_outward() {
         wedge.clone(),
         wedge.mirrored(MirrorPlane::new(Axis::X, 3.0)),
     ]));
-    close(volume(&pair), 2.0 * volume(&plain));
+    close(common::volume(&pair), 2.0 * common::volume(&plain));
     check_surface(&pair);
 }
 
@@ -784,7 +768,7 @@ fn two_openings_in_one_wall_wear_two_reveals() {
         "the door reveal belongs to cutter zero"
     );
     // Two jambs two metres tall and a one-metre head, through a 0.3 wall.
-    close(area(&reveal.mesh), 1.5);
+    close(common::area(&reveal.mesh), 1.5);
 
     let sill = &batches[2];
     assert!(sill.is_cut);
@@ -796,7 +780,7 @@ fn two_openings_in_one_wall_wear_two_reveals() {
         "the window reveal belongs to cutter one"
     );
     // All four sides of a one-metre window, through a 0.3 wall.
-    close(area(&sill.mesh), 1.2);
+    close(common::area(&sill.mesh), 1.2);
 }
 
 #[test]

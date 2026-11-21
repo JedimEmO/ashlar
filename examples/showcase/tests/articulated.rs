@@ -3,12 +3,13 @@
 //! both, the sails turn clear of the ground and the buck, the banners never
 //! reach the wall, and the breakables break into closed shards that fill
 //! them. The cottage's doors are held to the same.
-use std::collections::BTreeMap;
+mod common;
+
 use std::sync::OnceLock;
 
 use ashlar::collision_file::CollisionFile;
 use ashlar::glam::{DQuat, DVec3};
-use ashlar::{CookedBuilding, InstanceCollider, JointKind, LodPolicy, TangentInput, TriangleMesh};
+use ashlar::{CookedBuilding, InstanceCollider, JointKind, LodPolicy, TangentInput};
 use ashlar_manifold::{ManifoldMesher, bake, mesh_building};
 use ashlar_showcase::{Scene, building, yard};
 
@@ -403,34 +404,6 @@ fn the_banners_never_reach_the_wall() {
     assert!(checked > 0);
 }
 
-/// Whether the triangles of `meshes` together close: every edge, once its
-/// end points are quantised to 10 µm, is used once each way.
-fn closed<'a>(meshes: impl IntoIterator<Item = &'a TriangleMesh>) -> bool {
-    let key = |p: DVec3| {
-        #[expect(clippy::cast_possible_truncation, reason = "quantised micrometres")]
-        let q = |v: f64| (v * 1e5).round() as i64;
-        [q(p.x), q(p.y), q(p.z)]
-    };
-    let mut edges: BTreeMap<([i64; 3], [i64; 3]), i32> = BTreeMap::new();
-    for mesh in meshes {
-        for corners in mesh.corners() {
-            let points = corners.map(|index| key(mesh.positions[index]));
-            for (a, b) in [(0, 1), (1, 2), (2, 0)] {
-                let (from, to) = (points[a], points[b]);
-                if from == to {
-                    continue;
-                }
-                if from < to {
-                    *edges.entry((from, to)).or_default() += 1;
-                } else {
-                    *edges.entry((to, from)).or_default() -= 1;
-                }
-            }
-        }
-    }
-    edges.values().all(|count| *count == 0)
-}
-
 #[test]
 fn the_yard_breakables_break_into_closed_shards_that_fill_them() {
     let recipe = building(Scene::KeepYard).expect("the yard builds");
@@ -464,7 +437,7 @@ fn the_yard_breakables_break_into_closed_shards_that_fill_them() {
         );
         for (index, shard) in fracture.shards.iter().enumerate() {
             assert!(
-                closed(shard.meshes.iter().map(|batch| &batch.mesh)),
+                common::open_edges(shard.meshes.iter().map(|batch| &batch.mesh), 1e5) == 0,
                 "{part}/{element} shard {index} is open"
             );
         }

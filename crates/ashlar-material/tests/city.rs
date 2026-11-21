@@ -11,7 +11,7 @@
 use ashlar_material::{
     MaterialGraph, ParamValue,
     bake::{BakeRequest, Planes, rasterise},
-    stdlib,
+    luminance, stdlib,
 };
 use std::num::NonZeroUsize;
 
@@ -36,10 +36,6 @@ fn float(value: f32) -> ParamValue {
     ParamValue::Float(value)
 }
 
-fn luminance(color: &[f32; 3]) -> f32 {
-    color[0] * 0.2126 + color[1] * 0.7152 + color[2] * 0.0722
-}
-
 /// The texel under a point `x` metres across and `y` metres along (or up) a
 /// repeat of `tile` metres.
 fn texel(tile: [f32; 2], x: f32, y: f32) -> usize {
@@ -50,7 +46,7 @@ fn texel(tile: [f32; 2], x: f32, y: f32) -> usize {
 
 fn lit_share(planes: &Planes) -> f32 {
     let emissive = planes.emissive.as_ref().unwrap();
-    emissive.iter().filter(|e| luminance(e) > 0.05).count() as f32 / emissive.len() as f32
+    emissive.iter().filter(|e| luminance(**e) > 0.05).count() as f32 / emissive.len() as f32
 }
 
 #[test]
@@ -82,7 +78,7 @@ fn curtain_wall_frames_stand_proud_on_the_storey_and_bay_grid() {
     assert!(height[texel(tile, 4.5, 3.8)] > glass + 0.4);
     // The spandrel over the slab is opaque, and a shade lighter than glass.
     let spandrel = planes.base_color[texel(tile, 4.5, 0.45)];
-    assert!(luminance(&spandrel) > luminance(&planes.base_color[texel(tile, 4.5, 2.0)]) * 0.9);
+    assert!(luminance(spandrel) > luminance(planes.base_color[texel(tile, 4.5, 2.0)]) * 0.9);
 }
 
 #[test]
@@ -123,7 +119,7 @@ fn window_band_sets_its_window_behind_a_projecting_sill() {
 }
 
 fn lit_share_of(emissive: &[[f32; 3]]) -> f32 {
-    emissive.iter().filter(|e| luminance(e) > 0.05).count() as f32 / emissive.len() as f32
+    emissive.iter().filter(|e| luminance(**e) > 0.05).count() as f32 / emissive.len() as f32
 }
 
 #[test]
@@ -131,14 +127,14 @@ fn road_markings_sit_on_the_lines_a_road_kit_expects() {
     let graph = stdlib::road();
     let fresh = bake(&graph, &[("wear", float(0.0))]);
     let tile = [12.0, 12.0];
-    let lane = luminance(&fresh.base_color[texel(tile, 3.0, 1.5)]);
+    let lane = luminance(fresh.base_color[texel(tile, 3.0, 1.5)]);
     // Edge lines 0.6 m in from each side, the centre line dashed 3 m on, 3 m
     // off from the start of the repeat.
     for (x, y) in [(0.6, 5.0), (11.4, 5.0), (6.0, 1.5), (6.0, 7.5)] {
-        let paint = luminance(&fresh.base_color[texel(tile, x, y)]);
+        let paint = luminance(fresh.base_color[texel(tile, x, y)]);
         assert!(paint > lane * 3.0, "({x}, {y}): {paint} against {lane}");
     }
-    let gap = luminance(&fresh.base_color[texel(tile, 6.0, 4.5)]);
+    let gap = luminance(fresh.base_color[texel(tile, 6.0, 4.5)]);
     assert!(gap < lane * 2.0, "{gap} against {lane}");
     // Wear takes paint away and puts none down.
     let worn = bake(&graph, &[("wear", float(1.0))]);
@@ -146,7 +142,7 @@ fn road_markings_sit_on_the_lines_a_road_kit_expects() {
         planes
             .base_color
             .iter()
-            .filter(|c| luminance(c) > 0.3)
+            .filter(|c| luminance(**c) > 0.3)
             .count()
     };
     assert!(

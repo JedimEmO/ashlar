@@ -4,45 +4,11 @@
     reason = "positions on a micrometre grid"
 )]
 
-use std::collections::BTreeMap;
+mod common;
 
 use ashlar_manifold::{ManifoldMesher, mesh_building};
 use ashlar_showcase::things::{self, Style};
 use ashlar_showcase::{Scene, building, scenes};
-
-/// The elements of a meshed building whose triangles do not close: each directed edge between
-/// two positions (to a micrometre) has one twin running the other way. An element split into an
-/// outer and a cut batch is judged whole.
-fn open_elements(meshed: &ashlar::MeshedBuilding) -> Vec<String> {
-    let key = |p: ashlar::glam::DVec3| [p.x, p.y, p.z].map(|v| (v * 1e6).round() as i64);
-    let mut open = Vec::new();
-    for (part, elements) in &meshed.parts {
-        let mut by_id: BTreeMap<&str, BTreeMap<([i64; 3], [i64; 3]), i32>> = BTreeMap::new();
-        for element in elements {
-            let edges = by_id.entry(element.id.as_str()).or_default();
-            let mesh = &element.mesh;
-            for corners in mesh.corners() {
-                let points = corners.map(|index| key(mesh.positions[index]));
-                for k in 0..3 {
-                    let (a, b) = (points[k], points[(k + 1) % 3]);
-                    if a != b {
-                        *edges.entry((a, b)).or_default() += 1;
-                    }
-                }
-            }
-        }
-        for (id, edges) in by_id {
-            let unmatched = edges
-                .iter()
-                .filter(|((a, b), count)| edges.get(&(*b, *a)).copied().unwrap_or(0) != **count)
-                .count();
-            if unmatched > 0 {
-                open.push(format!("{part}/{id}: {unmatched} edges without a twin"));
-            }
-        }
-    }
-    open
-}
 
 /// Each gallery scene's level-0 unique triangles may be this many: what it measured when it
 /// was written (22,656, 38,888, 20,500 and 32,960), and a tenth over.
@@ -70,7 +36,7 @@ fn each_gallery_scene_meshes_closed_within_its_budget() {
                 .sum::<usize>();
         }
         wrong.extend(
-            open_elements(&meshed)
+            common::open_elements(&meshed)
                 .into_iter()
                 .map(|open| format!("{name}: {open}")),
         );

@@ -1,5 +1,7 @@
 //! Hulls, balls and kernel-free bounds, meshed through the manifold backend.
 
+mod common;
+
 use ashlar::{Axis, Geometry, GeometryMesher, MirrorPlane, Pose, TriangleMesh};
 use ashlar_manifold::ManifoldMesher;
 use glam::{DQuat, DVec3};
@@ -12,12 +14,6 @@ fn mesh_bounds(mesh: &TriangleMesh) -> [DVec3; 2] {
         max = max.max(*point);
     }
     [min, max]
-}
-
-fn volume(mesh: &TriangleMesh) -> f64 {
-    mesh.triangles()
-        .map(|triangle| triangle[0].dot(triangle[1].cross(triangle[2])) / 6.0)
-        .sum()
 }
 
 /// At least eight varied expressions, so the bounds check is not one shape's
@@ -52,7 +48,7 @@ fn varied() -> Vec<Geometry> {
 fn a_ball_meshes_to_a_closed_solid_of_about_the_right_volume() {
     let ball = Geometry::ball(1.5, 8);
     let mesh = ManifoldMesher::default().mesh(&ball).expect("meshes");
-    let measured = volume(&mesh);
+    let measured = common::volume(&mesh);
     let expected = 4.0 / 3.0 * std::f64::consts::PI * 1.5_f64.powi(3);
     assert!(
         measured > expected * 0.9 && measured < expected,

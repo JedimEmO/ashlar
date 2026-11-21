@@ -651,33 +651,13 @@ mod tests {
     ) -> (BTreeMap<String, usize>, Vec<String>) {
         let meshed =
             mesh_building(&building(elements), &ManifoldMesher::default()).expect("meshes");
-        #[allow(clippy::cast_possible_truncation, reason = "positions within a metre")]
-        let key = |p: DVec3| [p.x, p.y, p.z].map(|v| (v * 1e6).round() as i64);
         let mut triangles = BTreeMap::new();
-        let mut open = Vec::new();
         for elements in meshed.parts.values() {
-            let mut edges: BTreeMap<&str, BTreeMap<([i64; 3], [i64; 3]), i32>> = BTreeMap::new();
             for element in elements {
                 *triangles.entry(element.id.clone()).or_default() += element.mesh.triangle_count();
-                let mine = edges.entry(element.id.as_str()).or_default();
-                for corners in element.mesh.corners() {
-                    let p = corners.map(|i| key(element.mesh.positions[i]));
-                    for k in 0..3 {
-                        if p[k] != p[(k + 1) % 3] {
-                            *mine.entry((p[k], p[(k + 1) % 3])).or_default() += 1;
-                        }
-                    }
-                }
-            }
-            for (id, edges) in edges {
-                if edges
-                    .iter()
-                    .any(|((a, b), n)| edges.get(&(*b, *a)).copied().unwrap_or(0) != *n)
-                {
-                    open.push(id.to_owned());
-                }
             }
         }
+        let open = crate::test_common::open_elements(&meshed);
         (triangles, open)
     }
 

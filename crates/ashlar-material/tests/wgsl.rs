@@ -1981,16 +1981,6 @@ fn a_tangent_space_normal_is_read_under_the_def_that_declares_a_tangent() {
     }
 }
 
-#[test]
-#[ignore = "prints the generated text for reading, rather than asserting about it"]
-fn print_the_library_brick() {
-    let library = shipped();
-    let material = library.build("library:brick").unwrap();
-    let split = partition(&material, &everything(&material), 512).unwrap();
-    println!("{}", split.report());
-    println!("{}", emit(&split, Stage::Prepass).unwrap().module());
-}
-
 // -------------------------------------------- the roughness widens with distance
 
 /// A wall with a bound normal map and a roughness, live or not, as the caller

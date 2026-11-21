@@ -1,34 +1,11 @@
 //! The sci-fi kit: every piece is a watertight solid, every scene builds, meshes
 //! and binds every slot it draws, and the scenes stay inside a triangle budget.
 #![allow(clippy::unwrap_used, reason = "test fixtures")]
-use std::collections::BTreeMap;
+mod common;
 
-use ashlar::{GeometryMesher, TriangleMesh};
+use ashlar::GeometryMesher;
 use ashlar_manifold::{ManifoldMesher, mesh_building};
 use ashlar_showcase::{Scene, building, library, scifi};
-
-/// Every undirected edge of an unwelded mesh, keyed by its quantised end
-/// points, appears exactly twice and in opposite directions.
-fn closed(mesh: &TriangleMesh) -> bool {
-    let key = |p: glam::DVec3| {
-        #[allow(clippy::cast_possible_truncation, reason = "quantised millimicrons")]
-        let q = |v: f64| (v * 1e6).round() as i64;
-        [q(p.x), q(p.y), q(p.z)]
-    };
-    let mut edges: BTreeMap<([i64; 3], [i64; 3]), i32> = BTreeMap::new();
-    for corners in mesh.corners() {
-        let points = corners.map(|index| key(mesh.positions[index]));
-        for (a, b) in [(0, 1), (1, 2), (2, 0)] {
-            let (from, to) = (points[a], points[b]);
-            if from < to {
-                *edges.entry((from, to)).or_default() += 1;
-            } else {
-                *edges.entry((to, from)).or_default() -= 1;
-            }
-        }
-    }
-    edges.values().all(|count| *count == 0)
-}
 
 #[test]
 fn every_piece_of_the_kit_is_a_closed_solid() {
@@ -45,7 +22,19 @@ fn every_piece_of_the_kit_is_a_closed_solid() {
                 part.id,
                 element.id
             );
-            assert!(closed(&mesh), "{}/{} is not closed", part.id, element.id);
+            assert!(
+                common::closed(&mesh, 1e6),
+                "{}/{} is not closed",
+                part.id,
+                element.id
+            );
+            assert_eq!(
+                common::degenerate_triangles(&mesh, 1e6),
+                0,
+                "{}/{} has triangles with two corners on one point",
+                part.id,
+                element.id
+            );
         }
     }
 }
