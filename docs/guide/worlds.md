@@ -98,6 +98,58 @@ That writes `chunks/terrain_<x>_<z>.ashlar` per chunk, one `props/<key>.ashlar` 
 one `structures/<key>.ashlar` per building, and `manifest.world.ron`,
 whose path comes back as `written.manifest_path`.
 
+## Yards and streets
+
+A building with a pad is built before the world, since the world grades the ground to it.
+A fence, a woodpile or a lamp post needs the opposite: it should stand on the ground the world made.
+So a structure may have no pad, and be built after `generate_world`, over `GeneratedWorld::sample_height`.
+
+### A structure with no pad
+
+Leave `with_pad` off a `WorldStructure` and the world only places it.
+It changes no terrain and no scatter, and the template holds that: `the_terrain_and_scatter_are_unchanged_by_the_yards` compares the world with and without the yards.
+The order of the content step is then: generate the world, place the structures, build the pad-less ones against the world, and cook them with the rest.
+`integration_content::structures_of(&houses, &world)` is that step in the template, and returns a `Structures` with every building and the yards and streets as they were dressed.
+`cook` calls it after `generate_world`.
+
+The structure's building is in its own frame, so ask the world where it was placed and sample through the pose:
+
+```rust
+let pose = yards::placed(&world, "house-baker-yard")?;
+let ground = yards::ground_of(&world, pose); // plan (x, z) -> height over the structure's origin
+```
+
+`ground_of` is a closure over `world.sample_height(wx, wz)` and the pose's translation.
+Hand it to `lay_run` for a fence and to `dress_lot` through `Ground { height, slack }` for the things in a yard.
+
+### What stands on a slope
+
+A lot can span a lot of height; the stone house's falls 2.46 m across it.
+A run follows the ground in one of two ways, by its style.
+A bay rakes, its rails and panels following the slope, up to the style's `max_grade`, and a bay steeper than that steps at the next post or inside the bay.
+The post-and-rail style rakes at every grade, because a rail is one straight member between two posts.
+A gate's two posts may stand at different heights, and each leaf hangs from its own post's ground, so a leaf neither floats nor digs in as it swings.
+
+A thing in a yard stands 2 cm under the lowest of its footprint's four corners, so no corner floats.
+A spot whose corners differ by more than the `slack` is skipped, and the slice's slack is 12 cm, which puts the high corner of a thing on the steepest spot 14 cm into the ground.
+Eight centimetres found no spot behind the baker's or the stone house, where the ground falls 10 to 15 cm a metre and is bumpy across.
+
+### Lots
+
+`yards::LOTS` has five `LotPlan`s: how far each parcel reaches past its house on each side, which style of fence runs along each side, and who keeps the yard.
+A lot is the house's bounds grown by its reach, each side then drawn in by quarter metres until it keeps `FENCE_TRUNK`, 0.8 m, from every scattered trunk, rock and log.
+Its keep-outs are the ground under every ground-floor window, every road and spur at its width and a metre, and every trunk within 2 m.
+Its gate is where the spur crosses the fence, 2.8 m wide, two leaves named `gate-{lot}-{n}-a` and `-b`.
+
+The yard rules come from the house's household, then fallbacks try again against the house wall, beside it, along the back fence and in any open ground.
+The smallholder's cottage holds fewer things than the others: its walls are mostly windows.
+
+### The common and the streets
+
+`common` is a structure on the green: a well with a bucket, a market stall with goods, two benches, a notice board and stepping stones from the green's spur to the well.
+Each chunk the road crosses gets `street-{cx}-{cz}`: lamp posts every 24 m on alternate sides, slid up to 8 m along the road until they keep off spurs, yards and trunks, and signposts at the spurs.
+Both are merged buildings with no level 1, so their things vanish past 60 m; a lamp post's light, by night, is the game's street light and does not vanish with it.
+
 ## Streaming it in the game
 
 `AshlarPlugin` adds `WorldStreamingPlugin`, so the game spawns an `AshlarWorld` and nothing else:

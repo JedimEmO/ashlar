@@ -195,6 +195,8 @@ Measured on this workstation (an RTX 4090 over Vulkan) on 2026-11-20, one run ea
   The house ceilings are 144,500 triangles and 2,850,000 bytes, set when the stone house measured 131,360 and 2.59 MB, and not lowered after the fold.
   The stone house is still 15 % over the design's 2.2 MB cap, because at about 20 bytes a triangle the design's two caps could not both hold.
   Either the cap moves or that house loses triangles; that is a decision for the owner and nobody has made it.
+  [ADR 0019](0019-populate.md) restates the question with its own numbers: the stone house is 154,623 triangles and 3,258,286 bytes, and the house ceilings are 175,000 and 3,300,000.
+  The 2.2 MB cap is still not met, and the decision is still the owner's.
 - **A chunk.** Measured before the review's fixes, so a little high: the worst near chunk of the settlement spawns 803 pieces (ceiling 884, from 688), 40 loose things (ceiling 44) and 267,152 bytes of thing files (ceiling 293,868).
   A far root still loads every file of its things, because they are dependencies of its building, which the shared files keep small.
   The settlement's files and materials grew with the beds, the merged shelves and the things' materials: 57 materials and 5,437,842 file bytes in the worst near chunk.
@@ -240,6 +242,9 @@ Measured on this workstation (an RTX 4090 over Vulkan) on 2026-11-20, one run ea
 - Determinism across machines is not promised.
 
 ## What this does not do
+
+The first pass's next pass is [ADR 0019](0019-populate.md), which built stools, benches, lamps, food, tools, sacks, barrels and crates on families, cloth that hangs through `ashlar_cloth::hang`, the cottage, the keep and the hab pod on families, and things on floors by rule; the list below is what stood open on the day this was accepted.
+It still leaves chairs, curtains and tablecloths undone.
 
 - Rugs, curtains, tablecloths and throws through the cloth solver; wardrobes, chairs, lamps, food, tools, sacks and barrels on families. Those are the next pass's.
 - Put the cottage's and the keep's beds, chests and shelves on the families (`furnishings.rs`).

@@ -404,9 +404,13 @@ placement belongs to the game that embeds the building.
   that for cloth that lies on something; keep `drape` for cloth that hangs
   free, a curtain or a thrown blanket.
 - A loose thing's file is cooked alone, so it bakes as seeing the whole sky.
-  A game whose things stand indoors sets `Element::occlusion(Occlusion::new(1.0,
-  0.04))` on the file's elements before cooking, as the template's
-  `houses::indoors` does, or they come out washed pale under a roof.
+  Say what it sees with `Exposure` through `apply_with`: `Exposure::indoors(0.04)`
+  for a thing in a room, `Exposure::OPEN` (or `class: Some(ThingClass::outdoor())`)
+  for one in the open. The exposure is in the file's digest, so one variant
+  indoors and outdoors is two files, and you set no occlusion on the elements
+  yourself; this replaces the `INDOOR_SKY` advice. `Twin` writes the same
+  request again at `{digest}@{suffix}.ashlar` in another state or exposure:
+  the template's lit lantern, and the file a carried thing would swap to.
 - `ashlar_cloth::cushion(&CushionSpec)` is a pillow or a mattress in closed
   form; it returns the grid and the seam path, and piping is a closed sweep of
   a small circle along it. Its bottom is crowned like its top, so it rests on
@@ -433,8 +437,49 @@ placement belongs to the game that embeds the building.
   detailed set at level 0 with `lod_size` just under the class's level-1
   feature size, a lighter set through a `StandIn` that replaces nothing, boxes
   from level 2; an element on a joint is drawn at every level.
-  `examples/showcase/src/things/` holds eighteen worked families, and
+  `examples/showcase/src/things/` holds 84 worked families, and
   `docs/guide/props.md#things` is the guide.
+- Hanging cloth is `ashlar_cloth::hang(&HangSpec)`, not `drape` with pins: a
+  `Weight`, a `Hold` (`Rod`, `Line`, `Frame`, `Hook`), an optional `behind`
+  wall, and the retry ladder of calmer settings (`hang_ladder` shows the
+  rungs). Keep a rod's `gather` at 0.85 or more or every rung is refused for
+  stretch. A refusal is at `hang`, with `hang.cloth` for the solver's own.
+- A bent member (a bracket, a bail, a conduit) is `Spine3D::filleted(corners,
+  radius, segments)`: a polyline with its corners rounded into arcs, refused at
+  `spine.filleted[{k}]` when an arc needs more than half a leg.
+- A family can say where something hangs from it (`Family::hook(&request)`,
+  a point in its frame) and what stands in or on it (`Family::surfaces`, named
+  sockets with a pose and a `SocketSurface`). A hook socket has no surface;
+  `Arrangement::Hang` takes the prefix, `peg-` for `peg-0`.
+- The arrangements beyond row, stack, settings, single and scatter are `Pile`
+  (a stack without physics, kept only where `support` of a thing rests on what
+  is under it), `Lean` (tipped against a back edge, asked `rest = lean`),
+  `Hang` (asked `rest = hung`) and `Fill` (small things packed inside a
+  surface, with an optional heaped second layer). A family that can lie, hang
+  or lean declares `rest` with `FLAT`, `LEANING` or `HUNG` and answers it.
+- Every family that is set dressing takes `detail = full | merged` as a param
+  read apart from the drawn ones: unset is `full`, and `merged` is lighter at
+  the same footprint (the showcase holds it to 60 % of the triangles).
+  `rules::merged_detail` asks for it on the placements a game calls merged.
+- Floors, walls and contents are dressed after the furnisher, by rules a
+  `Household` selects: `dress_floors` (`FloorRule` with an `Anchor`),
+  `dress_walls` (`WallRule`, a band with a base range and `Over`),
+  `dress_contents` (`ContentRule` by host kind and socket), then `walkable`,
+  `overlaps` and `outside_rooms` to hold the result. `Household::draw` picks an
+  `Occupation` by weight; a `When` on a `Ruled` row keeps it to occupations and
+  ranges of wealth and tidiness, and `Kit::role_params` gives a role
+  parameters. `docs/guide/props.md#populating-a-place` has them.
+- A fence, wall or railing is a run: `lay_run(&RunSpec, &ground)` makes
+  stations, bays and gates over the ground, and `build_run(&spec, &run,
+  &style)` draws them in a `RunStyle` (`post`, `bay`, `gate`, `max_grade`). A
+  bay rakes up to the style's grade and steps past it. A gate is a hinge named
+  `gate-{id}`, or `-a` and `-b`; hang each leaf from its own post's ground,
+  with `Gate::cross` for the slope across the opening. Give every bay a
+  collider, or a walker passes between the posts.
+- A yard is a `Lot` and `dress_lot(&lot, &yard_rules, &kit, &dressing,
+  &Ground { height, slack })`: a thing stands 2 cm under its lowest corner and
+  a spot whose corners differ by more than `slack` is skipped. Build it as a
+  structure with no pad, after the world, so it reads the graded ground.
 
 ## Shipping it
 

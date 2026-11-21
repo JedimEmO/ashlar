@@ -150,9 +150,10 @@ For each family it writes `{family}-turn-0.png` to `-turn-270.png`, its default 
 `{family}-seeds.png`, twelve seeds on a grid; `{family}-states.png`, each state side by side, or three sizes for a family with no states;
 and `{family}-lods.png` and `{family}-lods-wire.png`, levels 0, 1 and 2 side by side at one distance.
 `index.html` groups them by family, and `manifest.tsv` holds each family's triangles at each level for its default thing and its worst seed, with its pieces and materials.
-The eighteen reference families take about four minutes, most of it meshing every family at twelve seeds for the manifest.
+The stills of the 84 reference families took 252 s in release on one run.
 
 The families come from `showcase::things::gallery`.
 A game's own families get the same pictures by building an `ashlar_preview::ThingGallery` of `ThingSheet`s and calling `ashlar_preview::run_things` from its own binary.
-The scenes `things-village` and `things-scifi` are the reference families in a room, every one merged, and the reference gallery draws them as any scene:
-`ashlar-preview --references DIR --reference-scenes things-village,things-scifi`.
+The scenes `things-village` and `things-scifi` are the reference families in a room, every one merged, and `things-kitchen`, `things-yard`, `things-keep` and `things-hab` stand a kitchen, a yard on a 1:6 slope, a guard room and a sci-fi deck.
+The reference gallery draws them as any scene:
+`ashlar-preview --references DIR --reference-scenes things-village,things-scifi,things-kitchen,things-yard,things-keep,things-hab`.

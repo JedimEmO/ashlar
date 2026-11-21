@@ -486,8 +486,8 @@ A socket can carry a `SocketSurface`, the cooked file is version 5 with `things`
 `ashlar-bevy` spawns each `ThingRef` as a child root of its own on the shared file, with `AshlarThing`, `AshlarThings`, `AshlarThingSockets`, `AshlarThingSpawned` in `AshlarSystems::Spawn` and `AshlarPlugin::thing_reach`,
 culls a thing with its room, tags it from its room's floor and skips it in the far ring past its reach.
 Eleven library graphs carry what is texture: linen, wool twill, ticking, leather, ripstop, a page block, a sixteen-cover book-cloth atlas, joinery oak with end grain, moulded polymer, anodised metal and a status strip.
-The showcase has eighteen reference families (`examples/showcase/src/things/`): village books, chests, beds, plates, bowls, cups, tankards, jugs, knives, spoons and forks,
-and sci-fi slates, cartridges, cargo cases, bunks, trays, mugs and sporks, with rules, two kits, the household catalogue rebuilt on them, the scenes `things-village` and `things-scifi`, and `ashlar-preview --things`.
+The showcase's first eighteen reference families (`examples/showcase/src/things/`; the populate pass below makes them 84) were village books, chests, beds, plates, bowls, cups, tankards, jugs, knives, spoons and forks,
+and sci-fi slates, cartridges, cargo cases, bunks, trays, mugs and sporks; it also has rules, two kits, the household catalogue rebuilt on them, the scenes `things-village` and `things-scifi`, and `ashlar-preview --things`.
 A request is folded to the family's variants before it is arranged, so a stack is packed at the size it is drawn, and `Placement::look` keeps the unfolded draw for the instanced look; `ashlar-world`'s composition carries a building's loose things under its prefix.
 The slice's four houses are dressed: shelf books and cutlery merged, books and tableware instanced loose, the study's open journal unique; the play layer takes a loose thing, reads the journal, opens a hinged chest's lid with its panel, and remembers what was taken across streaming in `Taken`.
 Measured on the workstation that wrote the budgets: a 1.6 by 2.2 m blanket drapes in 0.35 to 0.42 s in release, 200 roots of one thing file draw as one bin a mesh of 200 instances with or without per-root overrides,
@@ -524,6 +524,31 @@ They hold what the lens inserts and puts back, the film after every pass that to
 both faces in a shadow view and not in a camera's prepass, motion vectors by the previous transform and time, the dome writing motion and no depth, the patches found once in Bevy's text,
 a door under TAA with no trail, a mote that keeps its light, the penumbra across a cascade bound, a closed room with no sun, the looks' lenses, the lamp rule with its easing, its hold and the camera's room left whole, the shade boxes, the ghost count, the repeat ceiling and the capture's move to a whole phase.
 The GPU cases are `#[ignore]`d and run by `just draw`; `just slice-flicker`, `lens-ghost`, `lens-repeat`, `lens-cost` and `slice-lens` run the game.
+
+**Populate ([ADR 0019](docs/adr/0019-populate.md)).**
+Floors, walls and what stands in containers are dressed after the furnisher, which keeps its draws, ids and footprints (a record of 191 pieces holds it).
+`ashlar-things` gains `dress_floors`, `dress_walls` and `dress_contents` over `FloorRule`, `WallRule` and `ContentRule`, with `floor_plan`, `walkable` (a flood with the game's walker), `overlaps` and `outside_rooms` to hold a room afterwards,
+the arrangements `Pile`, `Lean`, `Hang` and `Fill`, `Family::hook` and `Family::surfaces`, `Kit::role_params`, and `ThingId::prefix` at the last `#`.
+A `Household` (an occupation, a wealth and a tidiness) selects the rows by a `When`, and the showcase has seven occupations.
+`Lot`, `dress_lot` and `YardRule` stand a yard's things on graded ground, 2 cm under the lowest corner, and `RunSpec`, `lay_run`, `build_run` and `RunStyle` lay a fence, drystone wall or railing that rakes up a slope to its style's grade and steps past it, with gates that are hinges hung from their own post's ground.
+`Exposure`, `Twin`, `ApplyOptions` and `apply_with` bake a loose file under a sky and a class and write its twins, which took over what the template's `houses::indoors` did.
+`ashlar_cloth::hang` makes every cloak, banner, wall hanging, washing line and awning, with the bed's retry ladder, and `Spine3D::filleted` rounds a polyline's corners.
+The cooked file stays version 5 and the cache's `FORMAT` 13.
+Eight library graphs, `wicker`, `straw`, `weathered-wood`, `rope`, `drystone`, `produce`, `screen` and `painted-canvas`, are baked maps with no blend, cut-out or binding, and the showcase has 35 definitions and three atlases over them.
+The showcase has 84 families, 66 of them new, five run styles, rules by household and room, four gallery scenes (`things-kitchen`, `things-yard`, `things-keep`, `things-hab`), and the timber cottage, the keep, its yard and the hab pod dressed on families.
+The slice's four houses are dressed by their households, five lots are fenced, gated and dressed as structures with no pad, and the green has a `common` and the road its `street-{cx}-{cz}` lamp posts and signposts.
+The play layer opens a yard's gate, a cupboard and a crate's lid, draws a bucket of water from the well's crank, lights a lantern by swapping it for its `@lit` twin, reads notices and takes eight more kinds; street lights, torches and braziers light by night.
+The tour is 69 stills, and the walk and jump tests have the loose things in their world.
+Measured in release: the stone house is 154,623 level-0 triangles and 3,258,286 bytes (it was 125,804 and 2,554,783 before, and 199,451 and 3,932,448 before the catalogue's pieces were asked for `detail = merged`), the worst room 44,223 triangles and 24 merged batches,
+a yard up to 1,049,584 bytes, the cottage 104,728 unique level-0 triangles and the keep 95,910; the cook writes 42 loose thing files in 1.1 MB and binds 107 materials, 102.2 MB of maps and impostors, and takes 207 s cold and 7 s from the cache.
+`just spikes` measured a walk p95 of 7.0 ms against 9.7 and a worst hitch of 7.6 against 33.3, and `just slice-flicker` 75 on `sun-patch` and 60 on `beam` in `plain`, under 110 and 123.
+Tests: `crates/ashlar/tests/filleted.rs`, `crates/ashlar-cloth/tests/hang.rs`, `crates/ashlar-things/tests/{pile,floor,clearance,household,run,lot}.rs` and more cases in `apply`, `arrange` and `dress`, `crates/ashlar-material/tests/populate.rs`,
+`examples/showcase/tests/{things_household,things_outdoor,things_keep_scifi,populated,parametric,household,cottage,keep,library}.rs`, `examples/integration-content/tests/{yards,houses,things,settlement}.rs`,
+`tools/web-probe/tests/{slice_walk,slice_jump}.rs` and `examples/integration-game/tests/{play,slice}.rs`.
+They hold no piled thing overhanging, a lean touching its wall, every room walkable with its things, no two things or a wall past 2 mm and 5 mm, a household's trade showing in its rooms, ids that do not move, every fence style stopping a walker between its posts and every gate leaf keeping its foot over the ground it swings across,
+a yard thing on its ground, yards that change no terrain, each indoor and open file written apart, a lantern's twin, the hand-dressed places clear of their doors and furniture, and each family twice the same, closed at every level and under its class's ceilings.
+Each important test was checked by breaking the code it holds once.
+The GPU conformance of the eight graphs, `just conformance`, agreed with the interpreter within 1e-4 and the bake within one eight-bit code.
 
 **Budgets and CI.**
 `just budgets` runs the web content step cold, `scene-stats` for six world scenes and `slice-stats` for the template's settlement,
@@ -1029,7 +1054,6 @@ Things ([ADR 0017](docs/adr/0017-things.md)):
   A laid cloth is measured against the mattress, the rails and the footprint and refused if it fails, and its ridges stop short of the mattress's edge, where they would stretch it.
 - A slept-in bed is told by its blanket thrown back askew over a rucked sheet, not by a heap.
 - The solver still drapes the bunk's slept-in blanket and its curtain, trying calmer settings in order until one passes its limits. Cloth is level 0's alone, and level 1 draws a slab.
-- A loose thing is baked as seeing the sky its file was cooked under. The template bakes its houses' loose things as indoors by a constant; a thing a player carries outdoors keeps that bake, and the library has no way to say a thing stands in a room.
 - One rule of the grid, that a thickened sheet's back takes its front's diagonal, has no test that fails without it.
 - Books have no headband, a thin book's spine band wraps onto its boards, open pages are smooth, and a shelf's `row` books have no joint groove. At the slice's 512 bake a cover's texel is two millimetres, so its weave is coarse and its gilt thin.
 - The household's furniture is chamfered boards with a sawn trestle and panelled doors: no mouldings, no turned legs, no visible joints.
@@ -1042,15 +1066,11 @@ Things ([ADR 0017](docs/adr/0017-things.md)):
   The anodised metal's brushed highlight and the cloths' sheen were not judged in the engine at close range.
 - `wool-twill`'s stripes repeat every 0.5 m, so a blanket is banded, not striped at its ends; the linen's hem and the ticking's tuft buttons are not drawn.
 - The chest (6,624 triangles) and the cargo case (3,860) are over the design's figures, under their class's ceiling. The cargo case has no draft taper.
-- The cottage's and the keep's furniture are still `furnishings.rs`'s boxes; rebuilt on the families they broke the cottage's, the keep's, the keep yard's and the carved keep's triangle budgets (the cottage at 142,600 against 40,000), which were left as they are.
-  The table, benches and bookcase carcass are remapped from `timber_frame` to `furniture` in the household, so the timber cottage and the keep keep their binding.
-- The hab pod is not rebuilt on `scifi:bunk` and not dressed.
 - Every household chest has a candle on its lid in the four slice houses, so none opens; the slice places one hinged chest by hand.
-- The stone house is 127,354 level-0 triangles and 2,521,854 bytes, 15 % over the design's 2.2 MB; the house ceiling in `houses.rs` is still 2.85 MB and 144,500 triangles, from before the fold. The owner moves the cap or the house loses triangles.
+- The stone house is 154,623 level-0 triangles and 3,258,286 bytes, 48 % over the things design's 2.2 MB, under a ceiling in `houses.rs` of 3.3 MB and 175,000 triangles. The owner moves the 2.2 MB cap or the house loses triangles.
 - A far root still loads every file its things name, because they are dependencies of its building; the files are shared, so the cost is small today.
 - The frame-time comparison is between two builds hours apart, so it shows the things cost under 1 ms and not how much under. No browser frame time was taken with things in the houses.
 - An `AshlarLevelHold` on a building does not reach its loose things, a thing inside a loose thing is never culled by room, `AshlarThings` keeps an entity a game despawned, and changing `AshlarThingReach` does not rescale things already spawned.
-- The walk test reads the manifest's files and not thing files, so loose things' proxies are not in its world; they stand on furniture, above any step.
 
 A lens ([ADR 0018](docs/adr/0018-a-lens.md)):
 
@@ -1069,6 +1089,36 @@ A lens ([ADR 0018](docs/adr/0018-a-lens.md)):
 - A candle by a partition lights a little of the room seen through the door beside it, since the lights of the camera's own room are never cut.
 - Two `Rgba16Float` histories cost 16 MiB at 1280 by 800 and 66 MiB at 2560 by 1600, by arithmetic. Depth of field records no GPU span, and nothing was timed in a browser or on a weaker GPU.
 - The installed `ashlar-runtime` and `ashlar-game-setup` plugin skills do not know `AshlarLens` or `AshlarSoftShadow` yet.
+
+Populate ([ADR 0019](docs/adr/0019-populate.md)):
+
+- Budgets stand over the design's, and some are not settled.
+  The near chunk's `file_bytes` in `budgets.ron` is 10,534,812, which `just budgets-propose` wrote, against the design's 9,500,000, and it measured 9,577,101 before the catalogue's pieces were asked for `detail = merged`; `just budgets` was not run after, so nobody knows how far the lever lowered it.
+  A room may draw 24 merged batches where the design held 18, a yard is up to 1,049,584 bytes where it allowed 1.0 MB, and the stone house is over its 2.2 MB cap. The owner's call, and no ceiling should move without it.
+- Frame time was measured before the merged-detail lever and not after: the stone bedroom, brick study and cottage living room were 1.12, 1.46 and 1.59 ms slower than before, against 1.0 allowed, with the GPU's opaque pass unchanged, so the cost is the CPU's.
+  The before run was on c2e5ee7's binary over content cooked on 2026-11-19, not a387a29's. Nothing was timed in a browser, and nothing was tuned or captured on the handheld tier.
+- Merged set dressing is a piece for each thing in a room; the lever that would take the houses well under their old ceilings is instancing repeated merged clutter as parts of a file, and it is not built.
+- A yard has one way, the street spur, and each ground-floor door gets only its 1.2 m apron, so a woodpile, a handcart and a garden bed can close the ground between a back door and the gate, and no test floods a yard.
+- Where a lot's fence changes style at a corner the second run starts 0.25 m along its side, which leaves about 0.15 m of air between two posts. The stone house's lot changes three times.
+- The release walk test, `the_walker_reaches_every_gate_and_opens_it`, steers at the leaf and has no leg aimed at the fence beside it; `every_style_stops_a_walker_between_its_posts` holds the colliders in the normal suite, over level, raked and stepped ground.
+  It uses the yards' two-leaf gates only, and the timber cottage's yard has none, its front being open.
+- On a slope a gate's hinge axis is the ground's normal, so an open leaf leans with it, by 9.5 degrees at 1:6; the post-clearance test runs on level ground only.
+- A yard thing's high corner is buried by up to 14 cm at the slice's 12 cm slack. Eight centimetres found no spot behind the baker's or the stone house.
+- The hand-dressed places are held against their doors and the catalogue pieces, and not against everything: the keep yard's post mill stands on trestle feet with no collider, so a thing under its body is not seen, the yard is not flooded by `walkable`, and a crate on the foot of a stair is caught as standing in the stair and not as blocking its approach.
+- The catalogue's fit test allows the rebuilt worktable, washstands and barrels to fall short of their declared height by up to 0.11 m plus 2 cm, and the barrels 3 cm in plan; the clutter floor is 2 where it was 3.
+- A lit lantern has no flame in the air, because the air reads cooked instances and not loose roots; torches and braziers have theirs. `light_streets` has no test of its own and the street lights' pools are in no still.
+- The common and the streets are merged buildings with no level 1, so their things vanish past 60 m, and a lamp post far down the road is gone by day while its light by night is not.
+- `scifi:cargo-rack` and `scifi:hydro-tray` stand only in `things-hab`, because they do not fit the pod's cabin. `scenes.rs` is declared from `lib.rs` with `#[path]`, not from `things/mod.rs`. No place exercises the `stall-goods` rule.
+- Generated bedrooms, halls and baths gain one to four floor and wall things, since the furnisher leaves little free wall, and the smallholder's cottage yard has no scarecrow, garden bed or lantern. The baker's woodpile is 2.4 m, not 3 m.
+- Most outdoor families' level 1 is a few boxes, 12 to 700 triangles against the class's 3,500, so a well, a stall or a scarecrow at 15 to 40 m is a few boxes. Only the handcart's wheels last through it, and `just spikes`'s walk may show the change.
+- Short of the bar at arm's length, by the builders' own stills: the sack reads as a large bottle at a metre, standing or lying; the cloak is a cloth hung by its shoulders with no hood, since `HangSpec` has no fold; a crock's 16 sides and a hat's brim show on the silhouette;
+  the hydro tray's lettuces read as round heads; the washing is flat sheets with little drape; the garden bed's cabbages are capped by the bed's width; the wattle gate's infill wears grid UVs with its withies upright; the trough has no tooling in its geometry; and `showcase:crust`'s splits read as scratches.
+- A rod gathered hard, `gather` 0.6 on a 30 cm sheet, is refused for stretch on every rung of `hang`'s ladder; families keep it at 0.85 or more, and a pleat needs a pre-pleated start that `hang` does not make.
+- The `shuttle` symbol's ends are blunt. `village:cupboard` asked `doors = open` is drawn shut in the preview's stills, which was not looked into.
+- The scenes and materials were judged by the agents that built them on stills; the owner's eye is on none of the 84 families, the ten new tour shots, the night streets or the yards in a window or in Chrome.
+- The four new gallery scenes are not in the web picker, and the eight graphs have a gallery line each.
+- The family tests take about 30 s more in a debug build for the drapes that solve at first use, and a cold content cook takes 207 s.
+- The review's findings of the finished code were fixed except these gaps; `target/roadmap-stages/gate.sh populate` and `just webgpu` were not run after the fixes.
 
 Glazing and houses:
 
@@ -1566,6 +1616,35 @@ What a second pass would hold:
 - A strafe past a window for pane trails, the sky's prepass held against water and SSAO, a GPU case for a soft spot and for a strand's motion, and the sun's penumbra at its real width.
 - The few pixels a frame that still differ between runs under the resolve; the ghost check broken once for a trail and run again; the cost of the second shadow face measured; and the PCSS patch applied only for a light with `AshlarSoftShadow`.
 - A finer shadow anchor for the flicker that is left, and frame times in a browser and on a weaker GPU.
+
+**The populate pass, built 2026-11-21** and held by tests ([ADR 0019](docs/adr/0019-populate.md); "Built and tested" above has what each piece does).
+It had no stage of its own: the owner asked to "expand on our collection of things and geometry so that we can make our game a believable experience. i.e. feel naturally populated with things, clutter, devices, fences etc... you name it", and to skip phone devices.
+
+What was built:
+
+- The empty settlement found first: stills of the street, the yards, the keep and the rooms showed furniture and nothing else, and the machinery could not stand a thing on a floor, hang one on a wall or fill a basket.
+- Floors, walls and contents dressed after the furnisher by household rules, with piles, leans, hangs and fills, a walkable check and overlap checks, and cloth that hangs through one helper.
+- Runs and lots: five fence styles that rake or step over graded ground, gates that are hinges, and yards, a common and a street built as structures with no pad after the world.
+- Exposure and twins in place of the template's indoor constant, and a lit lantern as a swap of files.
+- 66 families, 84 in all, and eight library graphs with 35 definitions; the household catalogue, the timber cottage, the keep, its yard and the hab pod on families.
+- The slice's four houses dressed by household, five yards, the common and the streets, the play layer's gate, well, lantern, notice and take rows, street lights, ten more tour shots, and the budgets moved with reasons.
+- A review of the finished code, which found five failing tests, a clippy failure, fences a walker passed through, gates that floated on a slope, yard things floating up to 7 cm, and hand-dressed places checked against nothing; all are fixed.
+
+What was cut, and why:
+
+- Chairs, which a stool and a bench stand in for; curtains and tablecloths, which would move the place settings' surfaces every laid-table test reads; the loom, which the spinning wheel stands in for.
+- The armour stand, the stook, the kennel, grave markers and shrines, the sci-fi tool cart, antenna and dish, and the portcullis winch: one room each, or nothing in the slice to use them.
+- A terminal's text in the slice, since it has no sci-fi place; lettering, animals, bees, physics, a drop action and a save format.
+- A new web picker scene, handheld work, a shader bit for the sky, a new crate and a change to the cooked format.
+
+What a second pass would hold:
+
+- The owner's eye on the 84 families, the ten new tour shots, the yards and the night streets, in a window and in Chrome.
+- The budgets agreed or moved on purpose: the near chunk's bytes, the room's batches, a yard's bytes and the stone house's 2.2 MB, with `just budgets` and a frame-time run of one binary with and without the dressing, after the merged-detail lever.
+- Instanced merged clutter as parts of a file, and a level 1 that keeps the silhouette of the yard families.
+- A way from every door to a gate, a shared post at a style change, a leg of the release walk test aimed at a fence, and a flood over a yard.
+- A lantern's flame in the air, a test of `light_streets`, the cargo rack and the hydro tray in a pod that has room, and chairs, curtains and tablecloths.
+- A second look at the sack, the cloak, the crock's sides, the lettuces and the crust, which were short of the bar at arm's length.
 
 ---
 

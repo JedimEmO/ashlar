@@ -15,8 +15,8 @@ The *game* half loads those files and draws them, and never links the content ha
 | `ashlar-manifold` | The mesher and `CachedMesher`, over the native Manifold kernel, with its level set for sculpted solids | content |
 | `ashlar-material` | Material graphs, the default library of 92 graphs, the bake and the KTX2 export | content |
 | `ashlar-organic` | Deterministic rocks, cliffs, boulders, broadleaf trees, conifers, shrubs, deadwood, and ivy grown over a meshed building | content |
-| `ashlar-cloth` | Cloth draped once at cook time and cushions in closed form, both written as grid solids | content |
-| `ashlar-things` | Things: the `Family` trait, kits, classes, stable ids, arrangements, dressing by rule, placement by hand, and merged or loose dispositions | content |
+| `ashlar-cloth` | Cloth draped or hung once at cook time and cushions in closed form, both written as grid solids | content |
+| `ashlar-things` | Things: the `Family` trait, kits, classes, stable ids, arrangements, dressing of furniture, floors, walls, contents and yards by rule and household, fences laid over the ground, placement by hand, and merged or loose dispositions baked under an exposure | content |
 | `ashlar-terrain` | Heightfield terrain chunks with pad grading, rivers, roads, cliff skirts and splat weights | content |
 | `ashlar-world` | Multi-chunk world authoring, cross-chunk stitching, biome scatter and `WorldManifest` generation | content |
 | `ashlar-content` | The content step as a library: bake a game's buildings, props, materials and multi-chunk worlds to files | content |

@@ -267,39 +267,49 @@ or loose, an entity of its own that the game can take, move or hide.
 That choice is the game's, so the library asks for it per placement.
 [Things](props.md#things) describes the pieces; here we follow the template's houses through them.
 
-`examples/integration-content/src/houses.rs` builds each house in six steps:
+`examples/integration-content/src/houses.rs` builds each house in these steps, shown here without the error context:
 
 ```rust
 let generated = generate(spec)?;
 let rooms = rooms_of(&generated);
-let furnished = furnish_rooms(&rooms, &Household, &format!("{}:furniture:", spec.id), spec.seed)?;
+let mut furnished = furnish_rooms(&rooms, &Household, &format!("{}:furniture:", spec.id), spec.seed)?;
+fix_candle_chests(&mut furnished)?;
 let building = with_furniture(generated.building.clone(), &furnished)?;
 
-let kit = things::kit(Style::Village);
-let rules = things::rules(Style::Village);
-let mut placements = dress(&rooms, &furnished, &rules, &kit, &village_dressing(spec.seed))?;
+let household = household_of(&site, spec);
+let kit = rules::household_kit(Style::Village, &household);
+let mut placements = parametric::populate(&rooms, &furnished, &household)?;
 placements.extend(foot_chests(&spec.id, &furnished));
+rules::merged_detail(&mut placements, &kit, &|placement, kind| !is_loose(placement, kind));
 check(&placements, &kit, &building, &furnished.rooms)?;
+held_clear(&rooms, &furnished, &placements, &kit)?;
 
-let dressed = apply(building, &placements, &kit, &rooms, THINGS_DIR, &slice_disposition)?;
+let applied = apply_with(
+    building, &placements, &kit, &rooms,
+    &ApplyOptions { dir: THINGS_DIR, exposure: &exposure, twins: &lit_twins },
+    &slice_disposition,
+)?;
 ```
 
 The first four lines are the furnishing, unchanged: dressing never moves a piece of furniture, so every view, light and walk that reads where the furniture stands still holds.
-`dress` reads the furnishing and the rules and returns placements with stable ids; nothing in it touches a floor.
-`foot_chests` is the game's own hand placement, a hinged chest at the foot of the stone house's first bed through `by_hand`,
-and `check` holds it to the same rules as the ruled ones: no thing on a door's approach, a swing or the band between two doors.
-The real function also runs `fix_candle_chests` before dressing and `shelved_in_rows` after it, which are the next two paragraphs.
+`household_of` gives the house its occupation, wealth and tidiness, and `populate` runs the showcase's four steps: the surfaces of the furniture, then the free floor, the free wall and what stands in and on the things they placed.
+The rules and the kit follow the household, so the baker's house and the smallholder's cottage are dressed differently from one function.
+[Populating a place](props.md#populating-a-place) has the steps.
+`foot_chests` is the game's own hand placement, a hinged chest at the foot of the stone house's first bed through `by_hand`.
+A floor thing that stands where it goes, or within `VIEW_CLEAR` of a point the tour stands at, makes way for it, with whatever stood on it.
 
-`slice_disposition` is the decision, and it is the part a game rewrites:
+`check` holds the list to the rules, and `held_clear` is the template's own gate on top: every room walkable by the game's walker, no two things more than 2 mm into each other and none more than 5 mm into a wall.
+A house that fails any of them does not cook, and the error names the room or the two ids.
+
+`slice_disposition` is the decision, and it is the part a game rewrites.
+Its work is `is_loose`, which looks at what the thing is and where it stands:
 
 ```rust
 pub fn slice_disposition(placement: &Placement, meta: &ThingMeta) -> Disposition {
     let state = placement.request.state.get("state").map(String::as_str);
-    let on_shelf = placement.socket.as_deref().is_some_and(|socket| socket.starts_with("shelf-"));
     match (meta.kind.as_str(), state) {
         ("book", Some("open")) => Disposition::Unique,
-        ("book", _) if on_shelf => Disposition::Merged,
-        ("book" | "cup" | "bowl" | "plate" | "jug" | "tankard", _) => Disposition::Instanced,
+        (kind, _) if is_loose(placement, kind) => Disposition::Instanced,
         _ => Disposition::Merged,
     }
 }
@@ -307,20 +317,21 @@ pub fn slice_disposition(placement: &Placement, meta: &ThingMeta) -> Disposition
 
 Observe that it decides by what the thing is and where it stands, not by a flag the library keeps.
 The open journal on a study desk is unique, so the play layer can read it.
-Shelf books are merged, so a full bookcase, about eighty books, is a batch a material in its room and not eighty entities.
-Turning them loose is one line here, and costs those eighty entities.
-Other books and the tableware are instanced: every house that places the same variant of a cup names the same file, and Bevy draws them as one batch.
-Cutlery and anything else is merged.
+Books off a shelf, cups, bowls, plates, jugs, tankards, buckets, lanterns and candlesticks are instanced, and so are loaves, cheeses, bottles and crocks on a table, a desk or a worktable; a kettle is too, unless it stands on a range.
+Everything else is set dressing nobody acts on, and is merged into its room: shelf books, a shelf of crocks, sacks, pictures, tools on a rack.
+A full bookcase, about eighty books, is a batch a material in its room and not eighty entities.
+Every house that places the same variant of a cup names the same file, and Bevy draws them as one batch.
+Merged things are asked for `detail = merged` by `rules::merged_detail`, which is the lighter drawing of the same footprint.
 
 Two adjustments in the template are worth knowing about, because a game will meet both.
 Every household chest in the four houses has a candle on its lid, so `fix_candle_chests` swaps each for the chest family's fixed lid,
 which has a `lid-top` surface the `chest-top` rule stacks books on; a lid that opens would throw what stands on it.
-And at full detail, the two-bookcase living rooms were 55,000 to 71,500 level-0 triangles against a ceiling of 40,000,
-so `shelved_in_rows` asks every shelf book for the book family's `row` detail with no raised bands, about 164 triangles a book.
+And a shelf book is asked for the book family's `row` detail with no raised bands, about 164 triangles a book, by `shelved_in_rows`.
 
 `cook` collects every house's `ThingFile`s, flattens their material overrides with the houses' so they share definitions,
 and writes them with `Content::write_things` before the world.
 Many houses name one file, and a path given twice is cooked once.
+The yards, the common and the streets, which are built after the world, add theirs through `Structures::thing_files`, and a bucket in a yard is a file of its own under its exposure.
 A thing file is always cooked, whatever `cooked_buildings` says, because a thing's metadata lives only in the cooked file,
 and it is cached by its recipe, ladder, shadows and metadata as a building is.
 
@@ -328,9 +339,40 @@ and it is cached by its recipe, ladder, shadows and metadata as a building is.
 every loose thing stands in the room it names and every id is unique,
 shelf books are merged at row detail, the journal is unique and the cups instanced,
 and every chest with a candle is fixed while the foot chest opens.
-Its release test, run by `just slice-check`, holds each room to 40 loose things, 16 distinct loose files, 18 merged batches and 40,000 level-0 triangles, and counts a room's loose files as distinct (file, mesh, material) triples at level 0;
+Its release test, run by `just slice-check`, holds each room to 40 loose things, 16 distinct loose files, 24 merged batches and 48,000 level-0 triangles, and counts a room's loose files as distinct (file, mesh, material) triples at level 0;
 the same test file holds that a stack rests on the one below within 2 mm,
 and cooks the four houses twice to the same bytes.
+
+### Exposure and twins
+
+A loose file is cooked alone, so what sky it sees is a choice made when it is written.
+The template's closure gives a placement in a room `Exposure::indoors(INDOOR_SKY)`, 4 % of the sky, and a placement in no room `Exposure { sky: 1.0, class: Some(ThingClass::outdoor()) }`.
+The exposure is in the file's digest, so a bucket in a kitchen and the same bucket in a yard are two files, and the yard's is cooked over the outdoor class, which casts at level 0.
+A placement under `Exposure::OPEN` keeps the digest it always had.
+
+`twins` is the other closure.
+`lit_twins` answers one `Twin` for a lantern, suffix `lit` with the state `lit = 1`, so the content step writes `{digest}.ashlar` and `{digest}@lit.ashlar` side by side.
+The game lights a lantern by swapping the root for one on the other file, and the next section shows it.
+A game that lets a player drop a thing outside would ask for a twin the same way, with `exposure: Some(Exposure::OPEN)`, and swap to it when the thing leaves the room.
+The slice has no drop action, so it writes none.
+
+### Devices from a thing file
+
+A thing's joints are the ones the play layer already knows, which is why a yard's gates, a cupboard's doors and a crate's lid needed no new rule.
+A hinge that opens is a door, a hinge named `lid` is searched like a chest, and the template's `play/things.rs` gives a `gate-*` hinge the label "Gate", a cupboard's `door-left` and `door-right` "Cupboard" and a `lid` "Crate".
+The well's crank is a hinge named `crank`, and `play/devices.rs` lets it run back and fill a carried bucket once it has been wound a full turn.
+
+A lit lantern is the worked example of a game spawning a thing file the content step wrote.
+`light_lanterns` in `play/devices.rs` takes a lantern root on `{digest}.ashlar`, and on `E` replaces it with a root on `{digest}@lit.ashlar` at the same transform with the same `AshlarThing` and the same look.
+It hangs a `LanternLight` point light at the flame, `FLAME` in the lantern's frame, 4 m of range at 2,500 lm, and `Lit` remembers which lanterns are lit by the key `Taken` uses, so a lantern that streams out lit comes back lit.
+`twin_path` is the path arithmetic, and `relight_lanterns` is the system that puts a streamed-back lantern on its lit file.
+Nothing in `ashlar-bevy` knows a lantern from a book; the game chooses the file.
+
+A yard gate wider than one leaf hangs two, `gate-{id}-a` and `-b`, and closes no portal, so nothing pairs them by the portal they close.
+`pair_leaves` swings the other leaf with the one used.
+
+Street lights are the fixtures' business.
+A lamp post's lantern and every brazier in the open become a `FixtureKind::Street` light with no room, `street_lights(instances)` in `fixtures.rs`, and `light_streets` hangs the six nearest within 70 m, by night.
 
 ## The game
 

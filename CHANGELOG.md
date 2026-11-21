@@ -12,6 +12,38 @@ been released yet, so this section is the whole story so far.
 
 ### Changed
 
+- **Populate: more things, clutter, devices, fences and yards, and the rules that place them** (2026-11-21, ADR 0019). Breaking changes first, each with what replaces it.
+  - `ThingId::prefix` splits at the last `#`, where it split at the first. An id with one `#` keeps its stream, and every id in the four cooked houses has one; an id nested in another now draws from its own rule's stream and not its host's.
+  - `ashlar_things::Around` has a public field `hooks`. A struct literal gives it, or ends in `..Around::default()`.
+  - `apply` refuses a merged thing that stands on a loose one, at `things[{id}].host`, before it adds anything.
+  - `houses::indoors` is gone from the template. `apply_with` takes an `ApplyOptions` whose `exposure` closure answers `Exposure::indoors(INDOOR_SKY)` for a placement in a room and an open exposure over `ThingClass::outdoor()` for one in none. `apply` bakes under `Exposure::OPEN` and keeps its digests.
+  - The household catalogue's barrels, crates, candles and rug are the families' things at the catalogue's sizes, and its crane, firebox, crock and dresser counter are new geometry, so every house file changes. The furnisher's draws, ids and footprints do not (`the_furnisher_places_what_it_placed_before`).
+    `furnishings::{wooden_bed, storage_chest, refectory_table_set}` are gone and `bookshelf` is private; the cottage, the keep and the keep yard use the catalogue's pieces at their old instance ids.
+  - The template's `FixtureKind` has `Street`, `LampLook` has `street` and `RoomLights` has `streets`; a `match` on the kind and a struct literal of either must give them. `Scene` has four more variants, `ThingsKitchen`, `ThingsYard`, `ThingsKeep` and `ThingsHab`, and `Scene::ALL` is 35.
+  - The tour is 69 stills where it was 59, and `just slice-check` also walks the loose things.
+  - The ceilings moved on purpose: a house to 175,000 level-0 triangles, 460 near pieces, 14 joints and 3.3 MB from 144,500 and 2.85 MB; a room to 48,000 triangles and 24 merged batches from 40,000 and 18; the cottage to 110,000 triangles from 40,000, the keep to 100,000 from 45,000, a yard to 1.1 MB.
+    The near chunk's `file_bytes` in `budgets.ron` is 10,534,812, which `just budgets-propose` wrote and nobody has agreed to, and its materials are held at 85. The library ships 100 graphs where it shipped 92.
+  - Added:
+    - `ashlar`: `Spine3D::filleted(corners, radius, segments)`, a polyline with its corners rounded into arcs, refused at `spine.filleted`.
+    - `ashlar-cloth`: `hang`, `hang_ladder`, `HangSpec`, `Weight` and `Hold` (`Rod`, `Line`, `Frame`, `Hook`), with the bed's retry ladder moved in.
+    - `ashlar-things`: `Arrangement::{Pile, Lean, Hang, Fill}`, `Family::hook` and `Family::surfaces`, `Kit::role_params` and `Kit::params_of`, `LEANING` and `HUNG`, `ThingClass::outdoor`, and `check` that takes a placement as a host.
+      `floor_plan`, `dress_floors`, `dress_walls`, `dress_contents` and `walkable` with `FloorRule`, `WallRule`, `ContentRule`, `Anchor`, `Side2`, `Over`, `Span`, `FloorPlan` and `WAY_RADIUS`; `overlaps` and `outside_rooms`.
+      `Household`, `Occupation`, `When`, `Ruled` and `select`. `Lot`, `LotDoor`, `Way`, `Ground`, `YardRule`, `YardZone`, `YardAnchor`, `dress_lot`, `boundary_run` and `along`.
+      `RunSpec`, `Opening`, `GateKind`, `Station`, `StationKind`, `Bay`, `Gate`, `Run`, `RunStyle`, `lay_run` and `build_run`. `Exposure`, `Twin`, `ApplyOptions` and `apply_with`.
+    - `ashlar-material`: `library:wicker`, `straw`, `weathered-wood`, `rope`, `drystone`, `produce`, `screen` and `painted-canvas`, and `stdlib::{SCREEN_CELLS, CANVAS_CELLS, SCREEN_TILE, CANVAS_TILE, ROPE_TILE, WEATHERED_TILE}`. All are baked to maps, with no blend, cut-out or new binding.
+    - The showcase: 66 families in `things/{vessels,kitchen,homewares,hearth,armoury,scifi_devices,scifi_storage,outdoors,tools,street}.rs`, which makes 84, and the run styles `village:wattle`, `post-and-rail`, `picket`, `drystone` and `scifi:railing` (`things::styles`).
+      `things::bindings`, `things::rules::{OCCUPATIONS, surface_rules, floor_rules, wall_rules, content_rules, household_kit, merged_detail}`, `parametric::{populated_house, populate, village_household, hand_furnished}`,
+      the scenes `things-kitchen`, `things-yard`, `things-keep` and `things-hab`, 35 `showcase:` definitions and three atlases over the new graphs (`library::{POPULATE_MATERIALS, POPULATE_ATLASES}`), and a line for each graph in `examples/web/src/catalog.rs`.
+      The timber cottage, the keep, the keep yard and the hab pod are dressed on families: 25 hand things and 3 heaps in the cottage, 25 and 2 in the keep, a service panel, terminal and floor lights in the pod.
+    - The template: `Site::household`, `houses::{household_of, is_loose, held_clear, lit_twins, VIEW_CLEAR, WALKER}`, `yards` (five lots, `LOTS`, `yard`, `yards`), `streets` (the common and `street-{cx}-{cz}`), `Structures` and `structures_of`.
+      In the game: `play/devices.rs` (`Lit`, `LanternLight`, `wind_back`, `pair_leaves`, `light_lanterns`, `relight_lanterns`), `FixtureKind::Street` and `light_streets`, torches and braziers as fixtures, notices, and the items loaf, cheese, bottle, crock, kettle, bucket, water and candlestick.
+      A yard's gates are hinges `gate-{lot}-{n}-a` and `-b`; a cupboard's doors, a crate's `lid` and the well's `crank` are hinges the door rule already reads.
+    - The tests: `crates/ashlar/tests/filleted.rs`, `crates/ashlar-cloth/tests/hang.rs`, `crates/ashlar-things/tests/{pile,floor,clearance,household,run,lot}.rs`, `crates/ashlar-material/tests/populate.rs`,
+      `examples/showcase/tests/{things_household,things_outdoor,things_keep_scifi,populated}.rs`, `examples/integration-content/tests/yards.rs`, and legs added to the existing walk, house, room and play tests.
+  - After the review: six families' coplanar faces are a millimetre apart; every fence bay has a `Collision::Hull`; a gate leaf hangs from its own post's ground (`Gate::cross`); a yard thing stands 2 cm under its lowest corner; the hand-dressed places are checked against their doors and furniture;
+    a wall band stops under the ceiling; `shapes::fresh` makes both copies of a drape in the twice-the-same test; and the family loops take `THINGS_TEST_THREADS`, four by default.
+  - Not done: instancing repeated merged clutter, chairs, curtains and tablecloths, a way from a back door to a gate, a shared post where two fence styles meet, a lit lantern's flame in the air, and the budgets the roadmap's known gaps list. The house, room and chunk figures over the design's are measured in the ADR.
+  - [ADR 0019](docs/adr/0019-populate.md), sections on populating a place, yards and streets, the eight graphs and exposure in the props, worlds, materials and integration guides, the testing, preview and architecture guides, both skills and the crate READMEs.
 - **The lens's leftovers: stills that repeat, a fringe you can see, `heavy` with its colour** (2026-11-21, ADR 0018 amended). Breaking changes first, each with what replaces it.
   - `AshlarFilm::fringe` is zero inside half the half-diagonal and grows with the square of the distance past it, not with the square of the radius from the centre; the value at the corners means what it did.
   - `AshlarFilm`'s grain is value noise, hashes at a lattice `grain_size` pixels apart blended smoothly, not one hash per square cell; `grain` keeps its spread.

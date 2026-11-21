@@ -280,8 +280,13 @@ is the editable, Serde-facing form; `SCHEMA_VERSION` is 1.
 `BuildingBuilder::thing(ThingRef)` lists a loose thing by reference and `Building::things()` reads them back.
 `ashlar_things` is the machinery: `Family` (`id`, `kind`, `class`, `params`, `states`, `variants`, `footprint`, `make`), `Thing { part, meta }`,
 `Kit::new().with(family).role("book", "village:book")`, `ThingClass::{furniture, small, tiny}`, `ThingRequest` (`seeded`, `with_param`, `with_state`, `key`, `stream`, `resolve`),
-`Arrangement::{Row, Stack, Settings, Single, Scatter}`, `dress`, `on_surface`, `by_hand`, `Overrides`, `check(placements, kit, building, rooms)` and
+`Arrangement::{Row, Stack, Settings, Single, Scatter, Pile, Lean, Hang, Fill}`, `dress`, `on_surface`, `by_hand`, `Overrides`, `check(placements, kit, building, rooms)` and
 `apply(building, placements, kit, rooms, dir, dispose) -> Dressed`, with `Disposition::{Merged, Instanced, Unique}`.
+`Family::{hook, surfaces}`, `Kit::{role_params, params_of}` and the states `REST`, `UPRIGHT`, `FLAT`, `LEANING`, `HUNG` are how a family says what hangs from it and what stands on it.
+`dress_floors`, `dress_walls`, `dress_contents`, `floor_plan`, `walkable`, `overlaps` and `outside_rooms` dress and hold a room after the furnisher, by `FloorRule`, `WallRule` and `ContentRule`, which a `Household`, `Occupation`, `When`, `Ruled` and `select` choose between.
+`Lot`, `Ground`, `YardRule`, `dress_lot` and `along` dress a yard, and `RunSpec`, `lay_run`, `build_run`, `boundary_run` and the `RunStyle` trait lay a fence, wall or railing.
+`apply_with(building, placements, kit, rooms, &ApplyOptions { dir, exposure, twins }, dispose)` bakes each loose file under an `Exposure` and writes its `Twin`s; `apply` is it under `Exposure::OPEN`.
+`ashlar_cloth::{hang, hang_ladder, HangSpec, Weight, Hold}` hang a sheet, and `Spine3D::filleted(corners, radius, segments)` rounds a polyline's corners.
 
 ## Collision
 

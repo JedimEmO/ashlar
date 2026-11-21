@@ -451,19 +451,34 @@ the families in the showcase, the runtime headlessly and on the GPU, and the dre
 - `crates/ashlar-cloth/tests/cushion.rs` holds a cushion closed and not crossing itself, its seam path on its seam, its middle as thick as asked, a tuft and a dent as deep as asked, and the pillow and mattress under their triangle figures.
 - `crates/ashlar-manifold/tests/grid.rs` meshes a drape and a cushion as closed solids, cuts and unions them with the rest UVs kept, refuses a sheet that crosses itself, and rounds every edge of a `rounded_box`.
 - `crates/ashlar/tests/things.rs` validates thing references and socket surfaces by path, holds a recipe with neither to the bytes it wrote before, and round-trips version 5 and refuses version 4.
+- `crates/ashlar/tests/filleted.rs` holds a filleted spine tangent at its arcs and refuses a corner that needs more than half a leg.
+- `crates/ashlar-cloth/tests/hang.rs` holds each `Hold`, the retry ladder (a later rung answering where the first fails) and every refusal under `hang`.
 - `crates/ashlar-things/tests/{arrange,dress,apply}.rs` use box families and no kernel.
   `ids_stay_put_under_unrelated_changes` dresses twelve houses, then again with a rule for another host added first and a hand placement in another room, and compares 2,206 placements' ids, requests and poses.
   `check_refuses_a_thing_on_a_door_approach_a_swing_and_a_band` tries every keep-out quad of those houses.
   `an_instanced_thing_is_drawn_at_the_size_it_was_arranged_with` holds every rule-placed thing's drawn bounds to the footprint of its request within 1e-9, and fails if the fold to variants moves after the arrangement.
   `a_centrepiece_slides_along_the_middle_past_what_is_in_its_way` holds the table's jug and bowl.
+- `crates/ashlar-things/tests/{pile,floor,clearance,household,run,lot}.rs` hold the placement machinery of [Populating a place](props.md#populating-a-place), with box families and no kernel.
+  No piled thing overhangs what is under it, a lean touches its wall, `walkable` refuses a room that a thing cuts in two, a wall thing keeps off windows and stops under the ceiling,
+  an id nested in another draws from its own stream, a run rakes to its grade and steps past it, and a yard thing stands on its ground.
+  Each is checked by breaking the code once: the support rule, a lean 1 cm off its wall, `walkable` blind to obstacles, `ThingId::prefix` back at the first `#`.
+  `apply.rs` also holds that an indoor and an open placement make two files, that an exposure's class is cooked into the file's ladder, that a twin is written at its suffix path, and that a merged thing on a loose host is refused.
 - `crates/ashlar-content/tests/things.rs` writes each thing file once with its metadata, its levels' shadows and its collision file, and replays it from the cache.
 - `crates/ashlar-material/tests/things.rs` holds what each of the eleven graphs must show on its 512 bake, and bakes each twice to the same bytes.
+- `crates/ashlar-material/tests/populate.rs` does the same for the eight graphs of the places things stand in: each bakes the same twice and tiles across its seam in every selector setting, and compiles as a shader within eight images; withies read as rounds, straw runs along U, rope strands follow the lay, drystone voids are darker than its stones and the two atlases have eight distinct cells with a margin of their own.
 - `crates/ashlar-bevy/tests/things.rs` spawns, shares, despawns, respawns, skips, scales, culls and tags loose things headlessly, and refuses a version 4 thing file.
 - `examples/showcase/tests/things.rs` makes every family at twelve seeds and every state twice to the same part, meshes each closed at every level of its class under the class's ceilings,
   holds its footprint to its drawn bounds and its sockets on it, tells twelve books apart, holds a bed's cloth within the solver's limits, and, in `a_beds_cloth_as_made_keeps_out_of_the_mattress_the_rails_and_the_sheet`, the tessellated cloth of a made and a slept-in bed at five seeds out of the mattress, the rails and the sheet, and dresses the four village houses with no coplanar overlap and nothing on a floor.
+- `examples/showcase/tests/things_{household,outdoor,keep_scifi}.rs` hold each family file's own behaviour.
+  `things_outdoor.rs` runs every fence style over level, raked and stepped ground and holds that a bay stops a walker between its posts, that a gate leaf keeps its foot between 0 and 0.1 m over the ground it swings across, and that a picket keeps its pitch.
+  `populated.rs` meshes the four gallery scenes closed within budgets and holds that the hand-dressed cottage, keep and keep yard keep clear of doors and furniture.
+  `parametric.rs` holds every village room walkable after dressing, no two things past 2 mm into each other or past 5 mm into a wall, a household's occupation showing in its rooms, and the same placements twice.
+  `household.rs` holds `the_furnisher_places_what_it_placed_before` against a record of 191 pieces in `tests/data/furnished.txt`, which `RECORD_FURNISHED=1` rewrites.
 - `examples/showcase/tests/household.rs` holds that the table and the bookcase wear `furniture` and not `timber_frame`, and `tests/materials.rs` that the earthenware glaze crazes in cells under a centimetre.
 - `crates/ashlar-world`'s `a_composed_world_keeps_each_buildings_loose_things_under_its_prefix` holds that composition keeps loose things.
 - `examples/integration-content/tests/things.rs` holds the template's dispositions, rooms and chests, that every stacked thing rests on the one below within 2 mm with the largest at the bottom, that a laid table has its jug and bowl, and its `#[ignore]`d release test, which `just slice-check` runs, each room's cost and two cooks to the same bytes.
+- `examples/integration-content/tests/yards.rs` holds each yard the same twice, each lot fenced with a gate on its spur, no fence or thing on a road, a spur or a tree, every yard thing on its ground, and each yard dressed as its household; the terrain and scatter unchanged by the yards; and, `#[ignore]`d for release, each yard's cost.
+  `tools/web-probe/tests/slice_walk.rs` walks the settlement with every structure's loose things in its world, and reaches each gate and opens it.
 - `examples/integration-game/tests/play.rs` takes a loose book, respawns its building and finds it still gone, reads the journal, and opens a chest's lid with its panel.
 
 ```sh
@@ -476,7 +491,8 @@ cargo test -p ashlar-bevy --test things
 cargo test -p ashlar-showcase --test things
 ```
 
-The showcase's test meshes eighteen families at many seeds and levels, so run it with `--test-threads=4` or fewer.
+The showcase's test meshes 84 families at many seeds and levels, so run it with `--test-threads=4` or fewer.
+Each test's family loop runs on at most four threads of its own, or `THINGS_TEST_THREADS`, so the harness's threads times that is what the machine carries.
 
 `crates/ashlar-bevy/tests/instancing.rs` is the GPU case, `#[ignore]`d like `just draw`'s:
 200 roots of one thing file drawn offscreen, with the opaque phase's bins counted, plain, with an override on every root, and with every other root on a second library.

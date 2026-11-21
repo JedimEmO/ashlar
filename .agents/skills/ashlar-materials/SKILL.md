@@ -80,6 +80,19 @@ Paths below are relative to the repository root unless they start with
   bake, and `examples/showcase/src/library.rs` (`THINGS_MATERIALS`) binds the
   showcase's nineteen definitions over them. `docs/guide/materials.md` has the
   table and the atlas's cell mapping.
+- **Yards, kitchens, screens and walls:** eight more library graphs are made
+  for the places things stand in, in `stdlib/rustic.rs` (`library:wicker`,
+  `straw`, `weathered-wood`, `rope`, `drystone`), `stdlib/produce.rs`
+  (`produce`, whose `kind` is crust, rind, onion skin, dried herb or leaf) and
+  `stdlib/display.rs` (`screen` and `painted-canvas`, each an atlas of eight
+  cells, so their definitions take no anti-tiling). Selectors (`pattern`,
+  `form`, `finish`, `kind`) are floats that take whole numbers. Reuse a graph
+  under a new definition when only colour, scale or a selector changes; write
+  a new one when the structure changes. A shader may bind eight images, so a
+  graph keeps its parameter-read fields few (`each_new_graph_compiles_as_a_shader_with_every_parameter_live`
+  in `crates/ashlar-material/tests/populate.rs` holds it). Woven, laid and
+  coursed definitions take `AntiTiling::macro_only()`. The showcase's 35
+  definitions are `POPULATE_MATERIALS` in `examples/showcase/src/library.rs`.
 
 For visual work, first inspect the supplied reference and current render. Name
 what needs changing: layout, relief, colour, roughness, coverage or fine texture.

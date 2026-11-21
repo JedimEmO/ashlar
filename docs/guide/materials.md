@@ -791,7 +791,7 @@ and their moss, four steels, timber, frame oak, roof and wall tile, pantiles,
 asphalt, rubble, grass, the city's facades, road and night surfaces, natural
 terrain stones, barks and snow, hero joinery, forged iron, brushed steel, glazed
 ceramic, stained glass and woven cloth, the cloths, leather, paper, oak and
-polymers of things, and a small utility set, sixty-seven in all.
+polymers of things, the rustic, produce and display graphs of the places things stand in, and a small utility set.
 The ground surfaces — `asphalt`, `road` and `paving-slabs` — take a `wet`
 parameter, rain through `weathering:moisture`, whose default of zero leaves
 the dry bake exactly as it was; `stained-concrete` is a storey of dark cast
@@ -863,6 +863,38 @@ a thermal blanket, pod foam and pewter.
 `crates/ashlar-material/tests/things.rs` holds what each graph must show on its 512 bake:
 the linen's thread period in both directions, the twill's diagonal, the ticking's stripe pitch, the paper's striation and its yellower edges,
 sixteen cells that differ pairwise by more than 6 in CIELAB, the status strip's lit cells, the oak's rings, and the anodised definition's anisotropy.
+
+Eight more are for the places things stand in: yards, kitchens, screens and walls.
+Like the eleven they are baked maps, none blends, none is cut out and none adds a binding, so the browser's floor does not move.
+Every one has selector parameters that are floats taking whole numbers, and between two whole numbers they blend the two drawings.
+
+| Key | Repeat | What it draws |
+| --- | --- | --- |
+| `library:wicker` | 0.25 m | 32 round withies of 7.8 mm over stakes; `pattern` 0 stake and strand, 1 randed, 2 wattle; a withy behind a stake is shaded; `peel` spots the crowns |
+| `library:straw` | 0.5 m | 128 stems along U, each its own shade; `form` 0 loose, 1 baled, sheared every 3 cm, 2 coiled with a bramble binding; `weather` greys it |
+| `library:weathered-wood` | 1.0 by 0.25 m | 24 growth lines along U with raised ridges and dark furrows, checks, `silver` and `lichen`; `finish` 0 sawn, 1 riven, 2 split |
+| `library:rope` | 0.24 m by one turn | three laid strands at `lay` (0.015 to 0.08 m a turn, rounded to whole turns a repeat), twisted yarns, grooves and `fuzz` |
+| `library:drystone` | 1.0 m | coursed field stones, `course` 0.08 to 0.2 m in whole rows, wandering courses, four tones, dark voids with pinning stones, moss in the joints and `lichen` on the faces |
+| `library:produce` | 0.2 m | `kind` 0 crust, 1 rind, 2 onion skin, 3 dried herb, 4 fresh leaf; `color` tints, `dust` floors a crust with flour |
+| `library:screen` | 0.96 by 0.36 m | an emissive atlas of eight displays in 4 by 2 cells: log, waveform, map, table, schematic, warning, list and boot; `scan` for scanlines, `hue` and `glow`; the bezel never glows |
+| `library:painted-canvas` | 1.2 by 0.6 m | eight paintings in 4 by 2 cells: three landscapes, a harbour, a still life, a portrait silhouette, flowers and a winter night, under brushstrokes, canvas weave and craquelure; `varnish`, `age` |
+
+The rope's and the weathered wood's repeats are rectangular, and a rope's V is a sweep's normalised perimeter, so one repeat is once round whatever its girth.
+Map it with `UvMode::Intrinsic` on a sweep.
+Straw lays its stems along U, so a bale's faces and a thatch want U along the stems, and weathered wood wants U along the grain.
+
+The two atlases follow the book cloth's rule.
+A screen or a painting maps a whole face into cell `i` with `uv_scale` `[1/4, 1/2]` over its own size and `uv_offset` `[(i % 4) / 4, (i / 4) / 2]`, and V runs up the picture.
+Every cell keeps a margin of its own that is the same in every cell, so nothing of a neighbour reaches a cell, and an atlas's definition takes no anti-tiling.
+`stdlib::{SCREEN_CELLS, CANVAS_CELLS, SCREEN_TILE, CANVAS_TILE, ROPE_TILE, WEATHERED_TILE}` are the layouts' sizes.
+
+The showcase's definitions over them are `library::POPULATE_MATERIALS`, 35 keys, and `POPULATE_ATLASES`, `screen-cyan`, `screen-off` and `painting`.
+Woven, laid and coursed definitions take `AntiTiling::macro_only()`, the atlases and the rope take none, and the soil takes the full lattice.
+Their tile sizes are chosen for what they dress: `wattle` 0.6 m, `sacking` 0.75 m, `awning` 3 m, `copper` and `cast-iron` 0.5 m, `garden-soil` 0.3 m.
+A graph is worth reusing under a new definition when only the colour, the scale or a selector changes, as `showcase:twine` is `library:rope` paler and tighter.
+Reach for a new graph when the structure changes.
+`crates/ashlar-material/tests/populate.rs` holds each graph: it bakes the same twice, tiles across its seam, and shows what it should, withies that read as rounds in the height, straw along U, rope strands that follow the lay, drystone voids darker than its stones, five produce kinds that differ by at least ten in CIELAB, and wood that silvers with its parameter.
+Each also compiles as a shader with every parameter live, within the browser's eight bound images.
 
 `stdlib::materials()` hands out the other half: a `MaterialDefinition` for every
 finished surface, carrying its physical `tile_metres`, its default parameters and

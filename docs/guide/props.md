@@ -262,10 +262,10 @@ A chest's lid is a hinge, and a shelf's surface is a socket other things stand o
 
 The machinery is `ashlar-things`: families, classes, placement, ids and how each thing is drawn.
 The families themselves are content.
-The showcase has eighteen reference families in `examples/showcase/src/things/`, books, chests, beds and tableware in a village style and a sci-fi one,
-and they are there to show what a family looks like at a metre, not to be the only ones.
+The showcase has 84 reference families in `examples/showcase/src/things/`, in a village style, a keep style and a sci-fi one: books, chests, beds and tableware, then vessels, kitchen ware, homewares, fire and light, a keep's arms, devices, yard things and street furniture.
+They are there to show what a family looks like at a metre, not to be the only ones.
 A game writes its own.
-[ADR 0017](../adr/0017-things.md) has the reasoning; this section is how you use it.
+[ADR 0017](../adr/0017-things.md) and [ADR 0019](../adr/0019-populate.md) have the reasoning; this section and [Populating a place](#populating-a-place) are how you use it.
 
 ### Writing a family
 
@@ -322,7 +322,7 @@ A real family has more to keep, and the reference families show each rule:
   An element on a joint is drawn at every level and coarsens with the ladder, because what moves cannot be a stand-in.
 - **Cloth is level 0's.** A wrinkled blanket coarsened to every second row can cross itself, which the kernel refuses, so the bed draws a slab in its place from level 1.
 - **A loose thing indoors is baked as indoors.** Its file is cooked alone under an open sky, and a vertex is lit by the sky it was baked seeing, so a book on a desk would take the whole sky's light under a roof.
-  Give every element of the file `Element::occlusion(Occlusion::new(1.0, 0.04))` before cooking it, as the template's `houses::indoors` does.
+  Say so with an `Exposure` when you apply the placements; [Exposure and twins](#exposure-and-twins) has it, and you set no occlusion on the elements yourself.
   [Grids, cloth and cushions](recipes.md#grids-cloth-and-cushions) has the generators.
 
 `variants()` is how many meshes an instanced placement's seed folds into.
@@ -383,3 +383,147 @@ The library has no word for "takeable"; the closure sees each placement and its 
 A thing file binds each slot its part wears as the building binds it, so a slot the building does not bind is refused at `things[{id}].materials[{slot}]`.
 `Content::write_things` cooks them; [Dressing a house](integration.md#dressing-a-house-with-things) walks the template's content step,
 and [the adapter guide](bevy-adapter.md#loose-things) says what the game gets.
+
+## Populating a place
+
+Dressing a furnishing puts things on furniture.
+A room that looks lived in also has a sack in the corner, a cloak on a peg and a shelf of crocks on the wall,
+and a yard has a woodpile and a fence.
+`ashlar-things` has steps for each, and every one draws from a stream seeded by a path, so adding a rule moves nothing it does not touch.
+[ADR 0019](../adr/0019-populate.md) has the reasoning.
+
+### Floors, walls and contents
+
+Three steps run after the furnisher, in this order, each taking the placements the one before it made.
+`dress_floors(rooms, furnished, &floor_rules, &kit, &dressing, &already)` stands things on the floor that is left once furniture, door keep-outs and ways are taken away.
+`dress_walls` hangs things on a band of free wall, and `dress_contents(&placements, &content_rules, &kit, &dressing)` fills what they placed.
+`floor_plan` is the free floor they share, if you want to look at it.
+
+A floor rule names the rooms it applies to, where it stands, how deep a strip it needs and what to do there:
+
+```rust
+use ashlar::furnish::RoomKind;
+use ashlar_things::{Anchor, Arrangement, FloorRule};
+
+let sacks = FloorRule {
+    id: "kitchen-sacks".into(),
+    rooms: vec![RoomKind::Kitchen],
+    anchor: Anchor::Wall { min: 0.5 },
+    depth: 0.5,
+    arrangement: Arrangement::Pile {
+        roles: vec![("sack".into(), 1.0)],
+        count: [2, 4],
+        layers: 2,
+        support: 0.6,
+        gap: [0.01, 0.04],
+    },
+    chance: 0.8,
+};
+```
+
+Notice that the rule gives a role, `sack`, and not a family; the kit decides which family plays it, as it does for `dress`.
+Anchors are `Anchor::Wall`, a free run of wall at least `min` long, `Anchor::Corner`, and `Anchor::Beside`, the floor beside a catalogue item such as the hearth.
+A thing that does not fit the strip is left out and never shrunk.
+A piece of furniture is kept clear by 5 cm all round and 0.45 m in front, so the door of a cupboard opens; a rug is not kept clear at all.
+Ids are `{room}/floor/{rule}#{k}` and `{room}/wall/{rule}#{k}`, and a content thing's is `{host id}/{socket}/{rule}#{k}`.
+
+A wall rule has a `base` range for the height of its band, a `band` of headroom, and `Over`, which says whether it may hang over low furniture, a picture over a bed.
+The step lowers a band that would pass the ceiling so it stops 5 cm under it, and skips a room too low for the rule's lowest base.
+A content rule names the host's kind (`shelf`, `basket`, `peg-rail`), a socket or a prefix ending in `-`, and an arrangement.
+
+A room can still be wrecked by what the steps put in it, so check afterwards:
+
+- `walkable(room, furnished_room, parts, &placements, &kit, radius, step)` floods the room with a walker and refuses a floor that no longer joins its doors, at `rooms[{id}].walk`.
+  `radius` is 0.30 m for the slice's walker, and a piece lower than `step` is walked over.
+- `overlaps(&placements, &kit, tolerance)` lists pairs that pass into each other, and `outside_rooms(&placements, &rooms, &kit, tolerance)` lists things that pass into a wall.
+
+### Piles, leans, hangs and fills
+
+Four more arrangements work on any surface, a floor strip, a wall band or a socket:
+
+- `Arrangement::Pile` stacks without physics.
+  The bottom layer is packed along the back edge, each layer above sits on two below, and a thing is kept only where `support` of its footprint rests on what is under it.
+  Each thing is asked `rest = flat` where its family declares `rest`.
+- `Arrangement::Lean` tips things back against the surface's back edge by an angle in `angle`, each asked `rest = lean`.
+  The top touches the wall plane within 2 mm and the foot stays on the surface.
+- `Arrangement::Hang` puts one thing on each hook socket named `{hooks}{n}`, with `chance` for each, asked `rest = hung`.
+  A family says where it hangs by `Family::hook`; a family with no hook is left out.
+  A hook socket is a socket without a surface, and `Around::hooks` carries the host's hook frames into `arrange_around`.
+- `Arrangement::Fill` packs small things on a jittered grid inside a container's surface, with `heap` adding a second layer in the first's hollows.
+
+A family offers a place to others by `Family::surfaces`, which lists named sockets with a pose and a `SocketSurface`: a crate's `top` and `inside`, a shelf's `top-0` and `top-1`.
+Set `holds` on a surface to the kinds it takes, or leave it empty.
+`check` accepts a placement as a host, so a thing on a thing is checked against its host's surface or hook.
+
+### Cloth that hangs
+
+A cloak, a banner, a wall hanging, a washing line and an awning are one call, `ashlar_cloth::hang(&HangSpec { .. })`.
+The spec gives the sheet's `size`, its `spacing` between particles (0.03 to 0.06 m), a `Weight` (`Linen`, `Wool`, `Canvas`, `Heavy`) and a `Hold`:
+
+- `Hold::Rod` holds the near edge along a rod, and a `gather` below 1 pleats it;
+- `Hold::Line` pegs it at shares of its length along a line that sags;
+- `Hold::Frame` holds the near edge and the far edge along two segments, as an awning's;
+- `Hold::Hook` holds one point of the sheet at a hook, with optional shoulders level with it, which is a garment on a peg.
+
+`behind` is a wall the cloth hangs in front of, and `colliders` is anything else it falls on.
+`hang` tries calmer settings in order and returns the first drape that neither stretches past 1.15 nor crosses itself; `hang_ladder` gives the rungs, if you want to see which one passed.
+Keep `gather` at 0.85 or more, since a rod gathered much harder is refused for stretch on every rung.
+A refusal comes back at `hang`, with `hang.size`, `hang.spacing`, `hang.hold` and `hang.behind` for the field and `hang.cloth` for the solver's own.
+
+A bent member, a bracket or a bail, wants its corners rounded: `Spine3D::filleted(corners, radius, segments)` returns a spine that is a polyline with arcs at the corners, and refuses an arc that needs more than half a leg at `spine.filleted[{k}]`.
+
+### Households
+
+A household decides how full and how tidy a house is.
+`Household::draw(seed, &occupations)` picks an `Occupation` by weight and a wealth and a tidiness in its ranges, and `Household::new(occupation, wealth, tidiness, seed)` sets one by hand.
+`household.dressing()` is the `Dressing` it implies, with a density from the other two.
+
+A rule carries a `When` over occupations, wealth and tidiness, wrapped as `Ruled { rule, when }`, and `select(&rows, &household)` keeps the rows that hold.
+Two rows with one id and exclusive conditions are how a baker's kitchen differs from a smallholder's.
+A kit gives a role parameters with `Kit::role_params`, which is how a poor house's cups are wooden.
+
+The showcase's seven occupations, its rules and its kit by wealth are in `things::rules`: `OCCUPATIONS`, `surface_rules`, `floor_rules`, `wall_rules`, `content_rules`, `household_kit` and `merged_detail`.
+`parametric::populate(&rooms, &furnished, &household)` runs the steps in order and `parametric::populated_house` adds the checks above and refuses a house that fails them.
+Read them as a worked example; a game's own rules will differ.
+
+### Merged or loose
+
+Set dressing nobody acts on, a shelf of crocks or a sack, should merge into its room.
+`merged_detail(&mut placements, &kit, &merged)` asks every placement the closure calls merged for `detail = merged`, where its family takes that parameter.
+A family at `merged` is lighter at the same footprint, and the showcase's tests hold it to 60 % of the full thing's triangles.
+Leave the things a player acts on loose: a loaf, a bucket, a lantern.
+`apply` refuses a merged thing standing on a loose host, since a thing cannot be merged into something that moves.
+
+### Exposure and twins
+
+A loose file is cooked alone, so its light depends on the sky it is baked under.
+`apply_with(building, &placements, &kit, &rooms, &ApplyOptions { dir, exposure, twins }, &dispose)` takes a closure for each.
+`exposure` answers an `Exposure` for a placement: `Exposure::indoors(0.04)` for a thing in a room, and `Exposure::OPEN`, or an exposure with `class: Some(ThingClass::outdoor())`, for one in the open.
+The exposure is part of the file's digest, so a bucket indoors and the same bucket outdoors are two files.
+`apply` is `apply_with` under `Exposure::OPEN` with no twins, and keeps its digests.
+
+`twins` answers a list of `Twin`s for a placement: the same request in other states or another exposure, written at `{digest}@{suffix}.ashlar` beside the file.
+The template writes a lantern's twin with `lit = 1` in `lit_twins`, a closure that answers one `Twin` for a lantern and none for anything else.
+A game that lets a player carry a thing out of doors asks for an `open` twin the same way and swaps to it.
+
+### Yards, lots and runs
+
+A *run* is a fence, wall or railing laid along a path.
+`lay_run(&spec, &height)` takes a `RunSpec`, its path, bay length, openings and seed, and the ground as a closure from plan `(x, z)` to height.
+It returns a `Run` of stations, bays and gates, and `build_run(&spec, &run, &style)` draws it as one part, `run:{id}`, in a `RunStyle`.
+A style draws a post, a bay and a gate, and says its `max_grade`: a bay rakes up a slope to it and the style steps past it.
+Gate elements are named `gate-{opening id}`, and a gate up to 1.5 m wide is one leaf hinged at its start, a wider one two leaves named `-a` and `-b`.
+A `Gate` carries the ground's rise across its opening in `cross`, so a leaf can hang from its own post's ground.
+`boundary_run(&lot, id, bay, gate, seed)` makes a spec for a lot's boundary with a gate where a way crosses it.
+
+A *lot* is a house's parcel.
+A `Lot` has the parcel and the house outlines, the eaves, the doors with their facing, the ways that must stay open and the keep-outs.
+`dress_lot(&lot, &yard_rules, &kit, &dressing, &Ground { height, slack })` stands each `YardRule`'s things on it by zone (`Front`, `Back`, `Side`, `Any`) and anchor (`HouseWall`, `Boundary`, `Corner`, `Open`).
+Nothing stands on a way, in a door's 1.2 m apron, in a keep-out, in the house or past the parcel.
+A thing stands 2 cm under the lowest of its footprint's four corners, and a spot whose corners differ by more than `slack` is skipped.
+The ground under a window is the caller's, and goes in `keep_out`.
+`along(path, every, offset, phase)` gives poses along a path for things set in a line, such as stepping stones.
+[Worlds](worlds.md#yards-and-streets) has how the template builds a lot over the generated ground.
+
+The checks for a yard are the family tests' and the walk's: a fence must stop a walker between its posts, and a gate leaf must keep its foot over the ground it swings across.
+Both are in `examples/showcase/tests/things_outdoor.rs`, and a game that writes its own run style should copy them.
