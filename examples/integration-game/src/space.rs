@@ -13,7 +13,8 @@
 //! 22:00 to 06:00 is the night shift ([`night_shift`]): the strips fall to an
 //! eighth and turn amber, their lenses with them ([`dim_lenses`]), and the
 //! floor guides come on. The lights read it through
-//! [`crate::lights::night_at`].
+//! [`crate::lights::night_at`]. With a section's power off its strips',
+//! panels', grow bars' and lamps' lenses go dark ([`power_lenses`]).
 use ashlar_bevy::prelude::{
     AntiTilingMaterial, AshlarPlanet, AshlarSpace, AshlarSpaceSkyMaterial, MaterialLibraryAsset,
     space_dome_bundle, space_environment_light,
@@ -134,7 +135,167 @@ pub fn spawn_station_view(
 /// times [`PLANETSHINE_GAIN`], and the lenses of the strips and panels at
 /// the shift's colour; registered only in the station.
 pub fn plugin(app: &mut App) {
-    app.add_systems(Update, (hold_planetshine, dim_lenses));
+    app.add_systems(
+        Update,
+        (hold_planetshine, (power_lenses, dim_lenses).chain()),
+    );
+}
+
+/// Which of the pieces wearing a powered lens material lose its glow with
+/// their section's power.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wearers {
+    /// Every one.
+    All,
+    /// The section's own fittings, cooked into its file, such as the floor
+    /// lights round the reactor, and the hydroponic trays' grow strips. A
+    /// console or a terminal is a loose thing of its own wearing the same
+    /// glow, and its screen burns on backup.
+    Fittings,
+}
+
+/// The lens materials whose light goes out with their section's power
+/// ([`crate::lights::StationPower`]), and which of their wearers: the
+/// strips' and panels', the grow bars', the reading lamps', and the glow of
+/// the floor lights and the trays. A screen, a status lamp, a guide and the
+/// reactor's core are on their own supply and keep their glow.
+pub const POWERED_LENSES: [(&str, Wearers); 4] = [
+    (LENS_KEY, Wearers::All),
+    ("station:grow-light", Wearers::All),
+    ("station:lamp-warm", Wearers::All),
+    ("showcase:core-glow", Wearers::Fittings),
+];
+
+/// The loose things whose glow is a fitting's: [`Wearers::Fittings`].
+pub const FITTING_THINGS: [&str; 1] = ["scifi-hydro-tray"];
+
+/// What [`power_lenses`] remembers.
+#[derive(Default)]
+pub struct DarkLenses {
+    /// Each powered lens material, by its id: the handle it was found
+    /// under, once a piece wearing it is seen, its dark twin and which of
+    /// its wearers go dark.
+    twins: std::collections::HashMap<
+        AssetId<AntiTilingMaterial>,
+        (
+            Option<Handle<AntiTilingMaterial>>,
+            Handle<AntiTilingMaterial>,
+            Wearers,
+        ),
+    >,
+    /// Each dark twin's id and the lit lens it stands in for.
+    lit_of: std::collections::HashMap<AssetId<AntiTilingMaterial>, AssetId<AntiTilingMaterial>>,
+    /// Each lens piece's section file, the outermost cooked file over it,
+    /// and whether it goes dark with that section when its lens is worn by
+    /// [`Wearers::Fittings`].
+    files: std::collections::HashMap<Entity, (String, bool)>,
+    /// The power last applied.
+    power: Option<crate::lights::StationPower>,
+}
+
+/// A powered lens goes dark when its section's power is off: every piece
+/// wearing one of the [`POWERED_LENSES`] in a section without power wears
+/// a twin of it with no glow instead, and its own again when the power
+/// comes back. The lens materials are shared by every section, so it is
+/// the piece's material that changes, not the material. A loose thing is a
+/// root of its own under its section's, so a piece's section is the
+/// outermost cooked file over it.
+///
+/// It runs before [`dim_lenses`], which finds the same lenses by their
+/// authored glow and changes the strips' on the night shift.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    reason = "a Bevy system's parameters are its inputs"
+)]
+pub fn power_lenses(
+    power: Option<Res<crate::lights::StationPower>>,
+    libraries: Res<Assets<MaterialLibraryAsset>>,
+    mut surfaces: ResMut<Assets<AntiTilingMaterial>>,
+    mut pieces: ParamSet<(
+        Query<(Entity, &mut MeshMaterial3d<AntiTilingMaterial>)>,
+        Query<(), Added<MeshMaterial3d<AntiTilingMaterial>>>,
+    )>,
+    parents: Query<&ChildOf>,
+    buildings: Query<&ashlar_bevy::prelude::AshlarBuilding>,
+    mut lenses: Local<DarkLenses>,
+) {
+    let power = power.map_or_else(crate::lights::StationPower::default, |power| *power);
+    let glows: Vec<(LinearRgba, Wearers)> = POWERED_LENSES
+        .iter()
+        .filter_map(|(key, wearers)| {
+            libraries
+                .iter()
+                .find_map(|(_, library)| library.0.materials.get(*key))
+                .map(|lens| {
+                    let [r, g, b] = lens.emissive;
+                    (LinearRgba::rgb(r, g, b), *wearers)
+                })
+        })
+        .collect();
+    let found: Vec<(AssetId<AntiTilingMaterial>, AntiTilingMaterial, Wearers)> = surfaces
+        .iter()
+        .filter(|(id, _)| !lenses.twins.contains_key(id) && !lenses.lit_of.contains_key(id))
+        .filter_map(|(id, surface)| {
+            glows
+                .iter()
+                .find(|(glow, _)| *glow == surface.base.emissive)
+                .map(|(_, wearers)| (id, surface.clone(), *wearers))
+        })
+        .collect();
+    let new = !found.is_empty();
+    for (id, mut dark, wearers) in found {
+        dark.base.emissive = LinearRgba::BLACK;
+        let dark = surfaces.add(dark);
+        lenses.lit_of.insert(dark.id(), id);
+        lenses.twins.insert(id, (None, dark, wearers));
+    }
+    if !new && pieces.p1().is_empty() && lenses.power == Some(power) {
+        return;
+    }
+    lenses.power = Some(power);
+    for (entity, mut material) in &mut pieces.p0() {
+        let id = material.id();
+        let lit = lenses.lit_of.get(&id).copied().unwrap_or(id);
+        if !lenses.twins.contains_key(&lit) {
+            continue;
+        }
+        let (file, fitting) = lenses
+            .files
+            .entry(entity)
+            .or_insert_with(|| {
+                let files: Vec<String> = parents
+                    .iter_ancestors(entity)
+                    .filter_map(|ancestor| buildings.get(ancestor).ok())
+                    .filter_map(|building| building.building.path())
+                    .map(ToString::to_string)
+                    .collect();
+                let section = files.last().cloned().unwrap_or_default();
+                let fitting = files.len() <= 1
+                    || files
+                        .first()
+                        .is_some_and(|own| FITTING_THINGS.iter().any(|thing| own.contains(thing)));
+                (section, fitting)
+            })
+            .clone();
+        let Some((handle, dark, wearers)) = lenses.twins.get_mut(&lit) else {
+            continue;
+        };
+        if id == lit && handle.is_none() {
+            *handle = Some(material.0.clone());
+        }
+        let dims = *wearers == Wearers::All || fitting;
+        let wanted = if dims && !power.powers(&file) {
+            Some(dark.clone())
+        } else {
+            handle.clone()
+        };
+        if let Some(wanted) = wanted
+            && wanted.id() != id
+        {
+            material.0 = wanted;
+        }
+    }
 }
 
 /// The key of the material the station's strip and panel lenses wear.

@@ -508,14 +508,14 @@ pub fn pieces() -> Result<Vec<Part>, ValidationError> {
 }
 
 /// The racks' white powder coat, the troughs' black polymer, the grow
-/// bars' magenta-white, the service ceiling's grid, the hydroponics' clean
+/// bars' pink-white, the service ceiling's grid, the hydroponics' clean
 /// panels with a teal accent, and the tanks' pale polymer.
 #[must_use]
 pub fn materials() -> Vec<(String, MaterialDefinition)> {
     use ParamValue::{Color, Float};
     let mut grow = super::base().materials["library:emissive-strip"].clone();
-    grow.base_color = [1.0, 0.62, 0.92];
-    grow.emissive = [7.0, 3.6, 6.4];
+    grow.base_color = [1.0, 0.74, 0.92];
+    grow.emissive = [7.0, 5.0, 6.4];
     let mut grid = tuned(
         "library:deck-grating",
         &[

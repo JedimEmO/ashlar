@@ -483,8 +483,15 @@ fn room_kit(kit: &mut Kit) -> Result<()> {
     let panel = structure::light_panel("station:light-panel")?;
     for (id, at) in [
         ("head-1", [8.4, 3.6]),
-        ("stores-1", [11.8, 3.0]),
+        // Over the aisle in front of the racks, so the light falls on their
+        // shelves and not on the floor between them.
+        ("stores-1", [11.66, 3.55]),
+        ("stores-2", [12.55, 2.45]),
+        // The mess is 50 m², three cabins' floor: a row over the counter,
+        // the arch and the sideboard, and one over each table.
         ("mess-1", [4.0, -3.4]),
+        ("mess-4", [1.3, -3.7]),
+        ("mess-5", [6.9, -3.7]),
         ("mess-2", [2.0, -5.8]),
         ("mess-3", [5.6, -5.8]),
         ("galley-1", [11.2, -3.2]),
@@ -779,9 +786,12 @@ fn mess_kit(kit: &mut Kit) -> Result<()> {
     );
     kit.add(
         "light-guide-mess-2",
-        guide,
+        guide.clone(),
         Pose::at([8.4 - PARTITION * 0.5, 0.16, -5.1]).rotated(yaw(-FRAC_PI_2)),
     );
+    // And on the south wall between the tables, which the way in from the
+    // arch looks at.
+    kit.add("light-guide-mess-3", guide, Pose::at([3.8, 0.16, -7.2]));
     let west = Pose::at([0.0, 0.0, -4.4]).rotated(yaw(FRAC_PI_2));
     kit.add(
         "counter-mess-2",

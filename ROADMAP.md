@@ -679,9 +679,8 @@ The station ([ADR 0020](docs/adr/0020-a-station.md)):
   The frame holds, with `--time` at 0.70 ms over `stone-kitchen` in engineering against 1.0 allowed, and the walk's p95 at 7.2 ms against 9.7.
   Whether to keep it so, or to fold the loose things to two looks and merge the crates and cases nothing acts on, is the owner's call, and `LOOSE` in `tests/station.rs` follows the budget until it is made.
 - `just gate station --since 44a1615` and `just sweep` were not run: other agents shared the target directory, and the gate would have rewritten `budgets.ron` under them. `just stills-diff` over the settlement ran after the first wave only: 39 of 69 stills past the repeat ceiling against 40 before it, four newly past, which were read as noise and other work and not shown to be. It has not run since; every new path is behind `Place::Station`.
-- With the power off the strip lenses still glow white, because a lens is one material shared by every section and follows the night shift and not `StationPower`; `station-power-off` shows dark strips under lit lenses.
-  A lens key for each section, and `dim_lenses` reading the power, would close it.
-- A failing strip's light stutters and its lens does not, for the same reason.
+- A failing strip's light stutters and its lens does not, because a lens is one material shared by every strip.
+  The power is handled per piece: with it off, a section's lens pieces wear a dark twin of the material (`space::power_lenses`); the stutter could take the same swap and does not yet.
 - The cooked-station light tests, three of them ignored, read whatever cook is on disk and check only that four files exist, so after a content change with no re-cook they pass on the old files.
 - A load would put the breaker's lever and the power back on, since joint positions are not in the save list, and a save taken in the collar with the outer door open restores `Airlock::ready` with both doors shut and the player outside. No save exists, so nobody meets it.
 - The cycle panel, the bulkhead and the hatch have `panel` elements with no collision proxy, so `aim_panel` finds the button by its placement and a door's frame at hand height stands in for its panel. A proxy on those elements would remove both stand-ins.
@@ -879,7 +878,7 @@ A second pass would hold:
 
 - The owner's eye on the 26 stills in a window and in Chrome, and a decision on the station's budgets: keep them at the measurement, or fold the loose things to two looks and merge the crates and cases nothing acts on.
 - The gate over the station: `just gate station --since 44a1615`, `just sweep`, `just stills-diff` over the settlement, and a browser run of the station with `ASHLAR_PLACE=station`.
-- The lenses by section, so the power cuts the lens with the strip, and a collision proxy on the door and cycle panels.
+- A collision proxy on the door and cycle panels.
 - The cooked-station light tests cooking into their own directory, and a way to hold an airlock across a load.
 - A window to the west for the shuttle, a medbay of its own families, and a module grammar if a second station is wanted.
 - Instanced merged clutter, which would let the station and the houses both come under their ceilings.

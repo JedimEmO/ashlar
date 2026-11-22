@@ -26,8 +26,8 @@ use integration_game::{
     capture::SETTLE_STEPS,
     fixtures::{Fixture, STRIP_SPARE, cone_reach, fixtures, room_of},
     lights::{
-        self, FixtureKind, LampLook, RoomFurniture, RoomLight, RoomLights, StationPower, inside,
-        station,
+        self, FixtureKind, LampLook, RoomFurniture, RoomLight, RoomLights, StationPower,
+        cone_to_box, inside, station,
     },
     place::Place,
     sky::DayCycle,
@@ -424,7 +424,37 @@ fn cabin_and_hydro() -> (Vec<CookedInstance>, AshlarSpaces) {
     (instances, spaces)
 }
 
-/// A `light-glow-hydro-` part is a grow light: a magenta-white spot that
+/// A spot is cut short of a seen room only where its cone meets the room:
+/// the galley's panel, 2.8 m past the mess's box and 2.69 m over the deck,
+/// is 2.8 m from the box but meets it only at its cone's rim, 2.8 / sin 1.0
+/// m off with a cone of 1.0 rad, and nowhere above the deck with the
+/// panel's own. A spot whose cone takes in the box's nearest point is cut
+/// there, and one inside the box is cut to nothing.
+#[test]
+fn a_spot_is_cut_short_of_a_seen_room_only_where_its_cone_meets_it() {
+    let mess = Room::new("mess", [8.4, 2.8, 6.0]);
+    let panel = Vec3::new(11.2, 2.69, 2.0);
+    let down = Vec3::NEG_Y;
+    let wide = cone_to_box(&mess, panel, down, 1.0, 6.0);
+    let rim = 2.8 / 1.0_f32.sin();
+    assert!(wide > 2.8 + 0.4, "cut at {wide} m, the box's nearest point");
+    assert!(
+        (wide - rim).abs() < 0.05,
+        "cut at {wide} m, not the rim's {rim}"
+    );
+    let (outer, _) = station::PANEL.cone.expect("a panel is a spot");
+    assert!(
+        cone_to_box(&mess, panel, down, outer, 6.0).is_infinite(),
+        "the panel's own cone does not meet the mess above its deck"
+    );
+    let towards = Vec3::new(-1.0, -0.2, 0.0).normalize();
+    let near = cone_to_box(&mess, panel, towards, 0.5, 6.0);
+    assert!((near - 2.8).abs() < 1e-3, "aimed at it: {near}");
+    let inside_it = cone_to_box(&mess, Vec3::new(4.0, 2.69, 3.0), down, 0.8, 6.0);
+    assert!(inside_it.abs() < 1e-6, "inside the box: {inside_it}");
+}
+
+/// A `light-glow-hydro-` part is a grow light: a pink-white spot that
 /// reaches the deck, and that counts against the glows' cap. Any other glow
 /// is a screen's.
 #[test]
@@ -449,7 +479,11 @@ fn a_hydroponics_glow_is_a_grow_light_and_counts_as_a_glow() {
     );
     for look in [LampLook::PLAIN, LampLook::SOFT, LampLook::HEAVY] {
         let [red, green, blue] = look.of(FixtureKind::Grow).colour[0];
-        assert!(red > 0.95 && blue > 0.8 && green < 0.6, "magenta-white");
+        assert!(
+            red > 0.95 && blue > green && green < red,
+            "pink-white: red and blue over green"
+        );
+        assert!(green > 0.75, "green enough that a leaf reads green");
         assert!(
             look.of(FixtureKind::Grow).cone.is_some(),
             "a spot onto the tiers"

@@ -51,7 +51,10 @@
 //! eye opens further and the bounce turns the emergency light's red. One
 //! strip of the works' corridor fails now and then
 //! ([`station::FAULTY_STRIP`]), on the steps of `AshlarClock`, so a still
-//! holds it.
+//! holds it. In the station a spot is cut short of a seen room only where
+//! its cone meets it ([`cone_to_box`]), and one shadow goes first to the
+//! nearest ceiling panel of another room ahead of the camera, so a room seen
+//! through a hatch keeps the pool on its floor.
 //!
 //! The lights live here, not in `ashlar-bevy`: what a room's lamp looks like
 //! and how many a frame can afford are a game's choices. Copy or replace the
@@ -380,11 +383,15 @@ pub mod station {
         flicker: 0.0,
     };
     /// A ceiling panel, pointing down: a pool under it, not the whole room.
+    /// At 1.0 rad the cone washed a room evenly and left no pool; the
+    /// narrower cone gives up the light it threw on the walls, so it burns
+    /// a fifth brighter than a strip. By night it keeps about a strip's
+    /// light: at 900 lm a mess with nobody in it was black.
     pub const PANEL: FixtureLook = FixtureLook {
         on: true,
         colour: [[0.80, 0.89, 1.0], [1.0, 0.55, 0.22]],
-        lumens: [16_000.0, 900.0],
-        cone: Some((1.0, 0.45)),
+        lumens: [19_000.0, 1_800.0],
+        cone: Some((0.8, 0.4)),
         flicker: 0.0,
     };
     /// A cabin's reading lamp, about 2,700 K, in a tight cone, the same on
@@ -422,13 +429,15 @@ pub mod station {
         cone: Some((1.05, 0.35)),
         flicker: 0.0,
     };
-    /// A grow light: magenta-white, the red and blue a plant takes, in a cone
-    /// onto its rack's tiers. The plants keep their own day, so it is the
-    /// same on both shifts.
+    /// A grow light: a full-spectrum pink-white, the red and blue a plant
+    /// takes with green enough that its leaves read green, in a cone onto its
+    /// rack's tiers. At a green of 0.55 and 26,000 lm the leaves were dark
+    /// domes. The plants keep their own day, so it is the same on both
+    /// shifts.
     pub const GROW: FixtureLook = FixtureLook {
         on: true,
-        colour: [[1.0, 0.55, 0.9], [1.0, 0.55, 0.9]],
-        lumens: [26_000.0, 26_000.0],
+        colour: [[1.0, 0.84, 0.92], [1.0, 0.84, 0.92]],
+        lumens: [34_000.0, 34_000.0],
         cone: Some((1.1, 0.55)),
         flicker: 0.0,
     };
@@ -1070,14 +1079,82 @@ fn local(placed: &GlobalTransform, room: &Room, point: Vec3) -> Vec3 {
         .as_vec3()
 }
 
-/// Metres from `p`, in a room's own frame, to the room's box: zero inside.
-fn to_box(room: &Room, p: Vec3) -> f32 {
-    let size = Vec3::from_array(room.size.map(|s| {
+/// A world direction `way` in `room`'s own frame, the room standing in the
+/// root placed at `placed`.
+fn local_way(placed: &GlobalTransform, room: &Room, way: Vec3) -> Vec3 {
+    let in_root = placed.affine().inverse().transform_vector3(way);
+    (room.pose.rotation.inverse() * in_root.as_dvec3()).as_vec3()
+}
+
+/// A room's box, metres, in its own frame from the origin.
+fn box_size(room: &Room) -> Vec3 {
+    Vec3::from_array(room.size.map(|s| {
         #[expect(clippy::cast_possible_truncation, reason = "metres")]
         let s = s as f32;
         s
-    }));
+    }))
+}
+
+/// Metres from `p`, in a room's own frame, to the room's box: zero inside.
+fn to_box(room: &Room, p: Vec3) -> f32 {
+    let size = box_size(room);
     (Vec3::ZERO - p).max(p - size).max(Vec3::ZERO).length()
+}
+
+/// How many rays round a spot's rim [`cone_to_box`] casts.
+pub const RIM_SPOKES: u32 = 72;
+
+/// Metres from a spot at `p` aiming along `aim`, its cone `outer` radians
+/// wide, to the part of a room's box its cone takes in, all in the room's own
+/// frame, or infinity when its cone meets the box nowhere within `most`.
+///
+/// It is [`to_box`] when the box's nearest point is inside the cone. When
+/// it is not, the nearest point the cone takes in lies on the cone's rim,
+/// since the box and the cone are both convex, so it is the nearest of
+/// [`RIM_SPOKES`] rays down the rim. A box the rim grazes between two rays
+/// is missed, where a spot gives next to nothing.
+#[must_use]
+pub fn cone_to_box(room: &Room, p: Vec3, aim: Vec3, outer: f32, most: f32) -> f32 {
+    let size = box_size(room);
+    let aim = aim.normalize_or(Vec3::NEG_Y);
+    let nearest = p.clamp(Vec3::ZERO, size) - p;
+    if nearest.length() < 1e-4 || nearest.normalize().dot(aim) >= outer.cos() {
+        return nearest.length();
+    }
+    let across = aim.any_orthonormal_vector();
+    let up = aim.cross(across);
+    let mut gap = f32::INFINITY;
+    for spoke in 0..RIM_SPOKES {
+        #[expect(clippy::cast_precision_loss, reason = "a few spokes")]
+        let turn = std::f32::consts::TAU * spoke as f32 / RIM_SPOKES as f32;
+        let way = aim * outer.cos() + (across * turn.cos() + up * turn.sin()) * outer.sin();
+        if let Some(t) = ray_box(p, way, size)
+            && t <= most
+        {
+            gap = gap.min(t);
+        }
+    }
+    gap
+}
+
+/// Where a ray from `p` along `way` enters the box from the origin to
+/// `size`, metres along it, zero when `p` is inside, or `None` when it
+/// misses.
+fn ray_box(p: Vec3, way: Vec3, size: Vec3) -> Option<f32> {
+    let (mut near, mut far) = (0.0_f32, f32::INFINITY);
+    for axis in 0..3 {
+        let (from, along, to) = (p[axis], way[axis], size[axis]);
+        if along.abs() < 1e-6 {
+            if from < 0.0 || from > to {
+                return None;
+            }
+            continue;
+        }
+        let (low, high) = ((0.0 - from) / along, (to - from) / along);
+        near = near.max(low.min(high));
+        far = far.min(low.max(high));
+    }
+    (far >= near).then_some(near)
 }
 
 /// Whether `p`, in a room's own frame, is inside the room by `margin` (out
@@ -1502,9 +1579,29 @@ pub fn rank_lights(
             ranked[index].root == ranked[here].root && which[index].room.id == which[here].room.id
         })
     };
+    // In the station one unit goes first to the nearest ceiling panel of
+    // another room ahead of the camera: a panel without a shadow is cut short
+    // of the room the camera stands in, and of every room it sees, and the
+    // floor under it went black, as the galley's did through the serving
+    // hatch. A station room has panels and strips enough that its own pools
+    // keep the rest.
+    let forward = camera.forward();
+    let across = (place == Place::Station)
+        .then(|| {
+            order.iter().copied().find(|&i| {
+                hanging(i)
+                    && !mine(i)
+                    && which[i].fixture.kind == FixtureKind::Panel
+                    && forward.dot(ranked[i].at - eye) > 0.0
+            })
+        })
+        .flatten();
     let first = order.iter().copied().filter(|&i| hanging(i) && mine(i));
-    let then = order.iter().copied().filter(|&i| hanging(i) && !mine(i));
-    for index in first.chain(then) {
+    let then = order
+        .iter()
+        .copied()
+        .filter(|&i| hanging(i) && !mine(i) && Some(i) != across);
+    for index in across.into_iter().chain(first).chain(then) {
         let cost = if look.of_in(which[index].fixture.kind, place).cone.is_some() {
             1
         } else {
@@ -1546,6 +1643,21 @@ pub fn rank_lights(
             continue;
         }
         let whole = range[index];
+        // In the station a spot is cut short of a room only where its cone
+        // meets it: a galley's ceiling panel seen through the serving hatch
+        // lights its own floor, which a cut to the nearest point of the mess
+        // beyond the partition left black.
+        let fixture = &which[index].fixture;
+        let cone = look
+            .of_in(fixture.kind, place)
+            .cone
+            .filter(|_| place == Place::Station)
+            .map(|(outer, _)| outer);
+        let aim = roots
+            .get(ranked[index].root)
+            .map_or(fixture.aim, |(own, ..)| {
+                own.affine().transform_vector3(fixture.aim)
+            });
         for &(root, room) in &seen {
             if root == ranked[index].root && room.id == which[index].room.id {
                 continue;
@@ -1553,7 +1665,13 @@ pub fn rank_lights(
             let Ok((placed, ..)) = roots.get(root) else {
                 continue;
             };
-            let gap = to_box(room, local(placed, room, ranked[index].at));
+            let at = local(placed, room, ranked[index].at);
+            let gap = match cone {
+                Some(outer) => {
+                    cone_to_box(room, at, local_way(placed, room, aim), outer, range[index])
+                }
+                None => to_box(room, at),
+            };
             if range[index] >= gap {
                 range[index] = gap - 0.05;
             }

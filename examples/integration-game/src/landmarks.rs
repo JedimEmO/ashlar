@@ -276,10 +276,13 @@ pub mod station {
             10.0,
             Doors::Open,
         ),
+        // From inside the horseshoe, over the north-east console's screens,
+        // at the dish through the north-east viewport and the planet and the
+        // north wing through the north one.
         (
             "station-bridge-view",
-            [36.5, 2.0],
-            [40.0, 0.6, 3.0],
+            [33.4, 0.9],
+            [36.4, 1.29, 6.1],
             10.0,
             Doors::Recipe,
         ),

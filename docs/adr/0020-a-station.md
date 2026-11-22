@@ -83,7 +83,7 @@ a strip (`light-strip-`), a ceiling panel (`light-panel-`), a screen's glow (`li
 `FixtureKind::{Strip, Panel, Glow, Guide, Grow}` are the new kinds, and a viewport's light is planetshine.
 The ship's clock replaces the day: between 22:00 and 06:00 the strips fall to a fifth of their light and turn amber, and the guides come on.
 `R` brings no storm.
-A breaker on engineering's east wall cuts the power: strips, panels, grow lights and lamps go dark, the guides burn emergency red, and the exposure opens to meet it.
+A breaker on engineering's east wall cuts the power: strips, panels, grow lights and lamps go dark with their lenses, the guides burn emergency red, and the exposure opens to meet it.
 One strip in the works' corridor, `light-strip-corridor-4`, fails in a burst of three clock steps in fifty; the burst follows `AshlarClock` and nothing else, so a still and a flicker check hold it.
 
 ### Devices are joints and ids the play layer reads
@@ -133,14 +133,14 @@ The station's near chunk is well over what the design allowed, and the ceilings 
 
 | Figure (near chunk) | Design | Measured | Ceiling |
 | --- | --- | --- | --- |
-| pieces | 1,300 | 2,890 | 3,179 |
+| pieces | 1,300 | 2,909 | 3,179 |
 | joints | 40 | 83 | 92 |
 | materials | 70 | 77 | 85 |
 | loose things | 80 | 250 | 275 |
 | thing bytes | 1,000,000 | 2,585,318 | 2,843,850 |
-| file bytes | 14,500,000 | 5,137,295 | 5,651,025 |
+| file bytes | 14,500,000 | 5,149,510 | 5,651,025 |
 
-By file, the near pieces are the hab's 960, the works' 974, the dock's 541, the bridge's 280, the exterior's 93 and the hull's 42.
+By file, the near pieces are the hab's 964, the works' 974, the dock's 541, the bridge's 280, the exterior's 108 and the hull's 42.
 Most of them are the 250 loose things.
 The frame holds.
 `--time` over 300 frames on an RTX 4090, with the fixtures and haze drawn, put the station's corridor 0.44 ms under `stone-kitchen` at the median, the cabin 0.18 ms under, and engineering 0.70 ms over, against 1.0 ms allowed.
@@ -149,7 +149,7 @@ The native ceilings for the station are the settlement's, 33.3 and 9.7 ms, writt
 
 The rebuilt bunk moved the sci-fi scenes: `things-scifi` cooks 625,544 bytes where it cooked 550,758, and `scifi-outpost` draws 230 level-0 batches where it drew 206, because its habitats place `scifi:bunk`.
 
-Two flicker numbers are held at 150 in `plain`: `station-corridor` measures 116 and `station-viewport` 5.
+Two flicker numbers are held at 150 in `plain`: `station-corridor` measures 126 and `station-viewport` 5.
 The viewport counted 191 at first, and about 15 of those were the exterior's truss.
 The rest was one row of pixels, the solar wing's sunlit frame edge, a 14 cm beam that the resolve lit and dropped by turns.
 The beam is 24 cm now, the truss's battens and diagonals are level 0 only, and the exterior cooks with its own ladder whose level 0 ends at 30 m.
@@ -160,7 +160,8 @@ The beam is 24 cm now, the truss's battens and diagonals are level 0 only, and t
 - In the station the camera's clusters have a far plane of 48 m. With Bevy's default, a room whose only drawn light reaches less than 5 m is not lit by it, and the docking collar's one strip went black.
 - A viewport's light is a spot, not a sky through the opening.
 - The lumens are ten times the design's. The design's numbers read black beside the settlement's pendants at the same exposure.
-- A failing strip's lens does not stutter with its light, because the lens is one material shared by every strip, and with the power off the lenses still glow.
+- A failing strip's lens does not stutter with its light, because the lens is one material shared by every strip.
+  With the power off a section's lens pieces wear a dark twin of the material instead, so they go dark with their strips.
 - A console's screen is lit by a glow fixture, and no lamp changes colour at runtime.
 
 ## What this does not do
@@ -209,5 +210,5 @@ The review of the finished code found two blockers and three major faults, and t
 
 The minor findings fixed were a door ghost that opened leaves of another building, a cook compared at one thread count only, the station's three check recipes, the game's copies of three content positions, and two builders that built what they only asked about.
 
-Four are left, and are in the roadmap's gaps: the strip lenses still glow with the power off, the cooked-station light tests read whatever cook is on disk, a load would strand a player outside the airlock, and the door panels carry no collision proxy.
+Three are left, and are in the roadmap's gaps: the cooked-station light tests read whatever cook is on disk, a load would strand a player outside the airlock, and the door panels carry no collision proxy.
 The owner has one decision to make: the station carries 2.2 times the pieces and 3 times the loose things the design allowed, and either the budgets stand where they are or the loose things are folded to two looks and the crates and cases nothing acts on are merged.
