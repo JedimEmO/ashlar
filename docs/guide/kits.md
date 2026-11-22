@@ -67,6 +67,29 @@ belong to the shared parts; consoles, bunks, lockers and galleys carry their own
 `scifi::outpost_seeded` and `scifi::colony_seeded` select from a finite palette and shared utility
 packages. Fine collar sectors disappear at distance while the luminous accents remain.
 
+### The station kit
+
+The kit above is seen from outside, as a colony.
+The template's [station](integration.md#a-second-place-the-station) is the same side of the repository seen from inside, lit by its own fixtures, and its kit is `examples/showcase/src/scifi/station/`.
+It does not draw rooms.
+A section is a plain hand-written `Floorplan` of rooms, walls and open doorways, and the kit stands in it as parts the content step places.
+
+`structure.rs` holds what a corridor is made of: a rib every bay, with knees, a chamfered light bay where the wall meets the ceiling, a cable tray with a catenary loop, a pipe run with flanges and a valve, a handrail, a grating, a grille, a vent, a coloured band and a kick plate.
+`doors.rs` holds the bulkhead, a door or a fixed seal, its `bulkhead_back` for the room on the other side, the hatch and the arch frame.
+`viewport.rs` is a bezel lining every window the plan cuts, with a pane in `station:viewport-glass`, and `hull.rs` is the roof and belly plates that close a section.
+Then there is a module for each section's own pieces: `cabin`, `galley`, `hydro`, `engineering`, `dock`, `bridge` and `exterior`.
+Every piece wears a slot of `PALETTE`, 30 of them, so a section rebinds `band` or `glass` in its own building and the kit stays one.
+A piece that needs a slot outside it, as the hydroponic racks do, is in `pieces()` and not in `parts()`, which the kit's test binds from `PALETTE` alone.
+
+A sliding door is a part and not a plan feature.
+A bulkhead has two slider joints whose `closes` names a doorway's portal, and the cook resolves each to the nearest placed portal of that id within 2 m, so a part stood in a plain doorway shuts it.
+A bulkhead part carries its door's id, so a section that has two gets a part of each.
+The frame is 3.6 m wide, wider than a corridor is, and its housings stand in the corners of the rooms beside it; the plans leave room for them.
+The north side's pieces are authored with their wall at `+Z`, and a south side's is the same part turned half a turn about `Y`.
+
+The same side also has three families.
+`scifi:seat` is a console chair or a bench, `scifi:tool` a spanner, driver, meter or cutter that rests flat or hangs, and `scifi:bunk` is an open tube frame with two drawers, a head shelf and a privacy curtain through `ashlar_cloth::hang`.
+
 ## The dark city
 
 ![The metropolis by night](../images/metropolis-night.jpg)

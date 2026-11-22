@@ -42,6 +42,30 @@ You start on the road facing east.
 - A day that runs in 24 minutes, and a storm that comes in over twenty seconds.
 - A loading screen that holds until every file is in and every chunk in range is spawned.
 
+## The station
+
+```sh
+just station
+```
+
+The second place is a space station: four pressure sections in a line, a docking collar and an airlock at one end and an observation bridge at the other, under a sky of stars and a planet, with no ground and no weather.
+`integration-content -- --place station` cooks it under `assets/station/`, and `--place station` walks it.
+You start in the collar, facing the airlock, and a walk begins by cycling it.
+
+Nothing in it is lit by a sun: the rooms are lit by their strips, panels, glows, guides and lamps, which the game reads from instance ids.
+The ship's clock is the day, and from 22:00 to 06:00 the strips fall and turn amber.
+`R` does nothing here; there is no storm.
+
+- `E` on the airlock's panel cycles it: both doors shut for four seconds and then the far one opens.
+- Doors and hatches are sliders, and `E` opens and shuts them.
+- A breaker on engineering's east wall cuts the power to the hab and the works, and the guides burn red.
+- The bridge bulkhead is locked to `keycard-bridge`, which is in the engineer's locker in the first cabin.
+- A console opens a text: the dock log, the shift log, the hydroponics schedule, the orbital note or the galley menu.
+- Lockers open with the search panel, and a slate, cartridge, mug, tray, tool or fuse is taken as itself.
+
+`--tour DIR --place station` takes the station's 26 stills, `just station-tour` takes them in `soft`, and `just station-look station-cabin` retakes a few beside their accepted ones.
+The handheld tier runs the station and was not tuned for it.
+
 ## Controls
 
 | Key | Does |
@@ -74,8 +98,9 @@ Switch `P` off at the cottage's front door to see what the culler hides.
 | Option | Does |
 | --- | --- |
 | `--handheld` | `SurfaceQuality::HANDHELD`: no stochastic lattice, no parallax, and `AshlarParticleBudget::HANDHELD` with no haze |
+| `--place NAME` | Walk `settlement`, the default, or `station`; every other option applies to either |
 | `--look NAME` | Start in a look, `soft` by default |
-| `--tour DIR` | Take the tour's 69 stills into `DIR` and exit |
+| `--tour DIR` | Take the tour's 69 stills into `DIR` and exit; with `--place station`, the station's 26 |
 | `--looks a,b,c` | With `--tour`, take each still in each look, and put them side by side in `<still>.compare.png` |
 | `--shots a,b` | With `--tour`, take only the stills named |
 | `--play-tour DIR` | Take eight stills of the play layer, HUD drawn, into `DIR` and exit |
@@ -145,7 +170,10 @@ Without opening a browser, `cargo check --target wasm32-unknown-unknown -p integ
 | `src/hud.rs` | The loading test, the loading screen and the debug line |
 | `src/play/` | The game on top: `target`, `things`, `devices`, `items`, `texts`, `fatigue`, `rest`, `breaking`, `ui` and `stills` |
 | `src/capture.rs` | The stills |
-| `src/landmarks.rs` | The settlement's numbers, as `f32` twins of `integration_content::settlement`; a test in `tools/web-probe` holds them equal |
+| `src/landmarks.rs` | The settlement's numbers, and `landmarks::station`'s, as `f32` twins of `integration_content::settlement` and `integration_content::station`; tests in `tools/web-probe` hold them equal |
+| `src/place.rs` | `Place`: which manifest and maps, where the player starts and which tour; a browser build picks it from `ASHLAR_PLACE` |
+| `src/space.rs` | The station's sky, its fixed sun and environment light, and the night shift |
+| `play/station.rs` | The airlock, the breaker, the card lock, the lockers and the consoles |
 
 `just slice-check` runs the walker over the cooked settlement and `tools/web-probe/tests/slice_jump.rs`, which checks that no roof is within a jump of anything a walker can stand on, and [Testing and CI](../../docs/guide/testing.md#the-template-settlement) says what else holds it.
 

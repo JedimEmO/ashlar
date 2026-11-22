@@ -150,6 +150,22 @@ The smallholder's cottage holds fewer things than the others: its walls are most
 Each chunk the road crosses gets `street-{cx}-{cz}`: lamp posts every 24 m on alternate sides, slid up to 8 m along the road until they keep off spurs, yards and trunks, and signposts at the spurs.
 Both are merged buildings with no level 1, so their things vanish past 60 m; a lamp post's light, by night, is the game's street light and does not vanish with it.
 
+## A world whose ground is a hull
+
+A world needs a `terrain_asset` for each chunk, and the manifest does not care what it is.
+Any cooked file spawns as the chunk's terrain root, and a building will do.
+The template's station is a world of one chunk whose terrain is `station-hull`, the roof and belly plates over four pressure sections, and every section stands at the identity beside it.
+There is no height field, so there is nothing for `ground_at` to read.
+
+The walker's landing is the part that notices.
+`colliders::landing(world, feet, drop, deck)` takes the deck's height from the place, and where no terrain is loaded it puts the feet on the deck once a static shape stands in the column from 0.5 m under it to 5 cm over it.
+Until one does, a walker waits where it is, as it does for a chunk still streaming in.
+`Player::on_deck` spawns a player on a deck in the same way.
+
+Two things follow from the ground being kit.
+`Prop::check` refuses a level that draws neither pieces nor an impostor, so the hull must draw pieces, and its roof must carry a collider, since a `Floorplan` ceiling has none and a walker that jumps from furniture would go through it.
+[Shipping to a game](integration.md#a-second-place-the-station) has the rest.
+
 ## Streaming it in the game
 
 `AshlarPlugin` adds `WorldStreamingPlugin`, so the game spawns an `AshlarWorld` and nothing else:

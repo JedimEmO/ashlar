@@ -378,6 +378,32 @@ Two of them run again under TAA: a window's beam in haze, and no lamp's haze thr
 `a_closed_room_takes_no_sun_through_its_seams` lights no pixel inside a room of separate pieces with a one-faced lining, which Bevy's culled pieces let 32,188 pixels of sun into.
 Two cases of the same file run on the noop device in every `cargo test`: the particles of a temporal view are filed after the resolve, and each shadow patch finds its line once in Bevy's own shader text.
 
+## The station
+
+The template's second place, [the station](integration.md#a-second-place-the-station), has checks of its own, because a place with no ground and no sun fails differently.
+`integration-content` holds the content and `tools/web-probe` and `integration-game` hold what reads it.
+
+- **Sealed rays.** A room is sealed if rays cast from it hit something solid in every direction but through a viewport.
+  `tests/station.rs` casts 1,024 from each of the hab's seven rooms, and `tests/station_ends.rs` and `station_works.rs` do it again from the dock's, the bridge's and the works' rooms with every built section and the hull meshed together.
+  A gap at a junction or a hull cover that stops short shows up here.
+- **No way out.** `no_ceiling_and_no_viewport_lets_a_walker_out` holds that every room's hub and the corners of its ring have a proxy at roof height, that every outer viewport's reveal is solid, and that the gap a plan's window cut leaves round the liner is closed.
+- **Junctions.** `no_seal_is_left_between_two_built_sections` holds that a seal stands only where the neighbour is not built, and `the_airlocks_two_doors_close_two_different_portals` holds that the interlock has two portals to work with.
+- **Full rooms.** `STATION_FLOORS` in `tests/populated.rs` holds the 14 rooms to 85 % of what `just populated --place station` measured, in the houses' terms: things a square metre, the share of the wall that carries something, the surfaces dressed and the longest empty run.
+  The dock's collar and the works' corridor hold nothing by design, and are listed so a room cannot go unmeasured.
+- **The walk.** `tools/web-probe/tests/station_walk.rs` has four tests.
+  The first is in the normal suite and holds the game's landmarks and the airlock panel's and bulkhead's positions equal to the content's.
+  The ignored ones walk the collar to the bridge through every room with the airlock's interlock kept, hold every doorway shut against the walker and open for it, and hold the jump:
+  no top a walker can reach by any chain of jumps from the deck is above 1.25 m, nor above the step height outside every room.
+  `just slice-check` runs them after the settlement's.
+- **Cooks.** The release test in `tests/station.rs` cooks the station at one job and again at three, compares the bytes and holds the budgets.
+- **Shimmer.** `just station-flicker` counts the changed pixels in `station-corridor` and `station-viewport` in `plain`, and both are held at 150.
+  `just station-ghost` takes the hab bulkhead sliding open, and `just station-repeat` takes three stills twice and fails if they differ past the repeat ceiling.
+- **Budgets.** `just budgets` and `just budgets-propose` take both worlds' chunk files, and `just spikes` walks the station three times.
+  The station's chunk ceilings are the measurement plus a tenth, not the design's; [ADR 0020](../adr/0020-a-station.md) has the figures.
+
+The fixes after the first review show what these catch.
+A roof and a viewport's liner had no collider, so `station_jump` found a head above the ceiling; the same test found a 4 cm slot beside the liner that a capsule cannot use but a proxy should not leave open.
+
 ## Generated buildings
 
 The acceptance test of `ashlar::layout::generate` meshes each generated building and holds three things.
@@ -527,7 +553,7 @@ cargo test -p ashlar-bevy --test things
 cargo test -p ashlar-showcase --test things
 ```
 
-The showcase's test meshes 84 families at many seeds and levels, so run it with `--test-threads=4` or fewer.
+The showcase's test meshes 86 families at many seeds and levels, so run it with `--test-threads=4` or fewer.
 Each test's family loop runs on at most four threads of its own, or `THINGS_TEST_THREADS`, so the harness's threads times that is what the machine carries.
 
 `crates/ashlar-bevy/tests/instancing.rs` is the GPU case, `#[ignore]`d like `just draw`'s:

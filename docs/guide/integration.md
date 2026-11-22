@@ -1026,6 +1026,60 @@ A whole storm rewrites them sixteen times.
 The indoor light follows the same rule, in 32nds of the night and of the storm.
 The sun casts no shadow from storm level 0.8, where its key is about a twentieth of a clear sun.
 
+## A second place: the station
+
+The template walks two places.
+The settlement is a river valley under a day and a storm; the station is a deck of four pressure sections under a sky of stars, with no ground and no weather.
+A place is a content module and a switch, not a crate, so a game with two worlds copies the pattern and not a framework.
+
+```sh
+just station
+```
+
+That cooks the station with `integration-content -- --place station`, which writes under `assets/station/` and leaves the settlement alone, then opens the game with `--place station`.
+The tree is the settlement's, one level down: `station/world/manifest.world.ron`, `station/world/structures/<key>.ashlar`, `station/world/things/` for the loose files, and `station/materials`, `station/materials-bc` and `station/materials-astc` for the maps.
+`just station-tour` takes the station's 26 stills, and `just station-look station-cabin` retakes a few beside their accepted ones; the other recipes are in the justfile.
+A browser has no command line, so a browser build takes its place when it is compiled, from `ASHLAR_PLACE=station`; `cargo check --target wasm32-unknown-unknown -p integration-game` builds with it, and nobody has run that page.
+
+What differs between the places is small.
+`Place` in `src/place.rs` says where the manifest and the maps are, where the player starts and which stills the tour takes.
+The walker, the looks, the capture and the play layer are the same code, and every station path in them is behind `Place::Station`, so the settlement's stills do not change.
+
+### What the station needs from a world
+
+A manifest needs a `terrain_asset` for each chunk, and any cooked file will do.
+The station's is `station-hull`, a building of roof and belly plates that seals the sections and is the chunk's ground.
+The walker lands through a height field, and a hull has none, so `landing` puts the feet down on a deck once a static shape stands in the column from 0.5 m under it to 5 cm over it.
+`Place::spawn` gives the deck's height with the spawn, which is what asks for that landing.
+A hull also needs colliders of its own: a `Floorplan` gives a room a 2 cm ceiling with no proxy, so the hull's roof elements carry a `Collision::Bounds`, and so does a viewport's liner.
+Without them a chain of jumps from a counter puts the head above the ceiling, and `station_jump` in `tools/web-probe` is the test that finds it.
+
+### Lights from ids
+
+The station has no sun indoors and no ambient light, so everything a room shows is a fixture, read from instance ids as a house's lamps are:
+
+| Id starts | Fixture |
+| --- | --- |
+| `light-strip-` | A strip in a ceiling chamfer, tipped towards the room's centre line |
+| `light-panel-` | A ceiling panel pointing down |
+| `light-glow-` | A screen's or a console's glow |
+| `light-glow-hydro-` | A grow light over a rack |
+| `light-guide-` | A floor guide |
+| `light-lamp-` | A cabin's reading lamp |
+
+A viewport is a window, and gives planetshine.
+The ship's clock is the day: from 22:00 to 06:00 the strips fall to a fifth and turn amber, and the guides come on.
+A strip's range ends just past where its cone leaves its room, so it does not light the room next door, and Bevy fades a light to nothing at its range.
+In the station the camera's clusters have a fixed far plane of 48 m, because with Bevy's default a room whose only drawn light reaches under 5 m is not lit by it.
+
+### Devices
+
+A device is a joint or an id the play layer already reads, and `play/station.rs` adds three rules.
+`E` on the airlock's panel cycles it: it shuts the open door, holds both shut for four seconds with a pulsing beacon and a puff from each vent, then opens the other door, and no frame has both open.
+A breaker on engineering's wall is a hinge whose position is `StationPower`, and with it thrown the strips, panels, grow lights and lamps go dark and the guides burn red.
+The bridge bulkhead is locked to `keycard-bridge`, and a console named `console-{room}-{n}` opens a text.
+A sliding door needs nothing of the library: a kit part with slider joints whose `closes` names the doorway's portal, stood in a plain doorway.
+
 ## In the browser
 
 A game built for the browser runs on WebGPU, and it draws the frame it draws natively.

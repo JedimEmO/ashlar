@@ -280,7 +280,10 @@ placement belongs to the game that embeds the building.
   walk through it treats the door as open. A jointed leaf in a `Floorplan`
   door wants `lod_size(0.0)`, since the plan's shut stand-in takes over from
   level 1; `DoorSpec::with_leaf(DoorLeaf)` hangs one for you, boarded or
-  panelled, on a hinge that closes the doorway's portal. Nested joints, joints on instances and props on a jointed part do
+  panelled, on a hinge that closes the doorway's portal. A sliding door can
+  also be a kit part with slider joints that `closes` the portal, stood in a
+  plain doorway: the cook resolves it to the nearest placed portal of that id
+  within 2 m. Nested joints, joints on instances and props on a jointed part do
   not exist.
 - Breakables are fractured offline. `Element::fracture(Fracture::new(seed,
   cells, slot))` cuts the element into up to `cells` (2 to 32) Voronoi shards
@@ -319,7 +322,9 @@ placement belongs to the game that embeds the building.
   `HouseDress::village()`. To furnish it, implement `furnish::Catalogue`
   (items with a `Mount`, one part per placement zoned to its room), then
   `layout::{rooms_of, furnish_rooms, with_furniture}`; bind the catalogue's
-  slots on the lot first, and read each `FurnishedRoom::missing`. Keep a
+  slots on the lot first, and read each `FurnishedRoom::missing`. A
+  hand-written `Floorplan` gives the same rooms from `Floorplan::furnishing_rooms()`,
+  with each door's hinge read from the built leaf. Keep a
   catalogue's elements non-standalone so each piece joins its storey's merge
   group.
 - Reach for `Geometry::sdf(field, edge)` when a solid is organic: a gargoyle, a

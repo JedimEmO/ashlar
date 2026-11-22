@@ -42,6 +42,7 @@
   - [0017 Things](adr/0017-things.md)
   - [0018 A lens](adr/0018-a-lens.md)
   - [0019 Populate](adr/0019-populate.md)
+  - [0020 A station](adr/0020-a-station.md)
 
 ---
 

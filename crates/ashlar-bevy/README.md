@@ -203,6 +203,15 @@ phone, and `AshlarParticleWind` is the wind they drift in.
 for none of them. [ADR 0016](https://github.com/JedimEmO/ashlar/blob/main/docs/adr/0016-air.md)
 has the design and what it costs.
 
+## A sky in space
+
+`AshlarSpace` says what a place in space holds: a sun, a share of cells with a star, a galactic band and, optionally, an `AshlarPlanet` with oceans, land, ice, clouds,
+the lights of its night side and the rim of its atmosphere.
+`space_dome_bundle` spawns the dome that draws it with `AshlarSpaceSkyMaterial`, and `space_environment_light` gives the camera the light that sky makes.
+The shader reads no texture and has no time term, so stars do not twinkle and a still draws the same on every run.
+`AshlarPlugin` adds `AshlarSpacePlugin`, which writes the resource into every dome when it changes, and a scene that spawns no dome is unchanged.
+[ADR 0020](https://github.com/JedimEmO/ashlar/blob/main/docs/adr/0020-a-station.md) has the design.
+
 ## The lens and soft shadows
 
 `AshlarLens` on a camera is written by a look and turned into Bevy's own

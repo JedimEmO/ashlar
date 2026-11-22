@@ -16,7 +16,7 @@ what each kit is.
   The corporate tower's bays are placed by the facade grammar in `corporate::facade()`.
 - `src/household.rs` — the `Household` catalogue, eighteen pieces from a bed to a candle, and `parametric::village_houses`,
   the `village-houses` scene: four generated, dressed and furnished houses in a row.
-- `src/things/` — the reference families (84, in a village, a keep and a sci-fi style), the five run styles,
+- `src/things/` — the reference families (86, in a village, a keep and a sci-fi style), the five run styles,
   `rules` (the household's floor, wall, content and surface rules), `gallery` and the four scenes `things-kitchen`, `things-yard`, `things-keep` and `things-hab`.
   `src/furnishings.rs` and `src/cottage.rs`, `keep.rs` and `yard.rs` dress the timber cottage, the keep and its yard by hand from tables.
 - `src/carving.rs`, `src/ivy.rs` — the keep's gargoyle, a signed distance field meshed by the kernel,

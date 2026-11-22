@@ -115,6 +115,7 @@ This section points at them, then lists the work that is still draft and the gap
 | Things | [ADR 0017](docs/adr/0017-things.md), [Things](docs/guide/props.md#things), [`ashlar-things`](crates/ashlar-things/README.md), [`ashlar-cloth`](crates/ashlar-cloth/README.md) |
 | The lens | [ADR 0018](docs/adr/0018-a-lens.md), [The lens and soft shadows](docs/guide/bevy-adapter.md#the-lens-and-soft-shadows) |
 | Populate | [ADR 0019](docs/adr/0019-populate.md), [Populating a place](docs/guide/props.md#populating-a-place) |
+| The station | [ADR 0020](docs/adr/0020-a-station.md), [A second place: the station](docs/guide/integration.md#a-second-place-the-station), [A world whose ground is a hull](docs/guide/worlds.md#a-world-whose-ground-is-a-hull), [The station kit](docs/guide/kits.md#the-station-kit), [The station's tests](docs/guide/testing.md#the-station) |
 | Budgets and CI | [Testing and CI](docs/guide/testing.md) |
 
 ### Draft
@@ -212,6 +213,12 @@ The tests hold where each effect stands, which lights scatter, that the GPU agre
 Nothing holds how it looks. The presets, the haze's densities and gains, the dust's count and brightness and the smoke's colour were tuned by an agent on stills, in a few rounds,
 and the owner has not seen them in a window or a browser.
 The dust shows more as specks lit by the day's pendant than as dust in the beam, the night's lamp cones band in `heavy`, and the sun's shaft shows the march's steps as fine striations.
+
+**The space sky (`AshlarSpaceSkyMaterial`, [ADR 0020](docs/adr/0020-a-station.md)).**
+Five tests hold the uniform, the planet's checks and the environment light's energy, and one GPU case draws the dome and holds a lit limb against a dark one, the stars isolated and two draws equal; the browser floor holds it in both tiers on a noop device.
+Nobody has seen it in a browser.
+The planet is analytic: continents, mountains, clouds and night lights are noise in the shader, not a model of a world, and its colours were tuned by an agent on stills.
+The environment light is 64 texels a face on the CPU and leaves the stars out, and one planet in one fixed sun is all the station tried.
 
 ### Known gaps
 
@@ -654,7 +661,7 @@ Populate ([ADR 0019](docs/adr/0019-populate.md)):
 - The catalogue's fit test allows the rebuilt worktable, washstands and barrels to fall short of their declared height by up to 0.11 m plus 2 cm, and the barrels 3 cm in plan; the clutter floor is 2 where it was 3.
 - A lit lantern has no flame in the air, because the air reads cooked instances and not loose roots; torches and braziers have theirs. `light_streets` has no test of its own and the street lights' pools are in no still.
 - The common and the streets are merged buildings with no level 1, so their things vanish past 60 m, and a lamp post far down the road is gone by day while its light by night is not.
-- `scifi:cargo-rack` and `scifi:hydro-tray` stand only in `things-hab`, because they do not fit the pod's cabin. `scenes.rs` is declared from `lib.rs` with `#[path]`, not from `things/mod.rs`. No place exercises the `stall-goods` rule.
+- `scifi:cargo-rack` and `scifi:hydro-tray` stand in `things-hab` and in the station, and not in the hab pod, whose cabin they do not fit. `scenes.rs` is declared from `lib.rs` with `#[path]`, not from `things/mod.rs`. No place exercises the `stall-goods` rule.
 - The tuning dressed rooms on their floors, walls and sills and filled the yards, but the stone house holds the house's byte ceiling, 4,125,000, at its household's own density, so its rooms read only a little fuller than before; instancing repeated merged clutter is what would let it be dressed as the others are. The keep's guard room gained three things and the timber cottage none. The baker's woodpile is 2.4 m, not 3 m.
 - Most outdoor families' level 1 is a few boxes, 12 to 700 triangles against the class's 3,500, so a well, a stall or a scarecrow at 15 to 40 m is a few boxes. Only the handcart's wheels last through it, and `just spikes`'s walk may show the change.
 - Short of the bar at arm's length, by the builders' own stills: the sack reads as a large bottle at a metre, standing or lying; the cloak is a cloth hung by its shoulders with no hood, since `HangSpec` has no fold; a crock's 16 sides and a hat's brim show on the silhouette;
@@ -665,6 +672,28 @@ Populate ([ADR 0019](docs/adr/0019-populate.md)):
 - The four new gallery scenes are not in the web picker, and the eight graphs have a gallery line each.
 - The family tests take about 30 s more in a debug build for the drapes that solve at first use, and a cold content cook takes 207 s.
 - The review's findings of the finished code were fixed except these gaps; `target/roadmap-stages/gate.sh populate` and `just webgpu` were not run after the fixes.
+
+The station ([ADR 0020](docs/adr/0020-a-station.md)):
+
+- The station's near chunk is over the design's, and the ceilings in `budgets.ron` are the measurement plus a tenth: 3,179 pieces against 1,300, 92 joints against 40, 275 loose things against 80, 2,843,850 thing bytes against 1,000,000.
+  The frame holds, with `--time` at 0.70 ms over `stone-kitchen` in engineering against 1.0 allowed, and the walk's p95 at 7.2 ms against 9.7.
+  Whether to keep it so, or to fold the loose things to two looks and merge the crates and cases nothing acts on, is the owner's call, and `LOOSE` in `tests/station.rs` follows the budget until it is made.
+- `just gate station --since 44a1615` and `just sweep` were not run: other agents shared the target directory, and the gate would have rewritten `budgets.ron` under them. `just stills-diff` over the settlement ran after the first wave only: 39 of 69 stills past the repeat ceiling against 40 before it, four newly past, which were read as noise and other work and not shown to be. It has not run since; every new path is behind `Place::Station`.
+- With the power off the strip lenses still glow white, because a lens is one material shared by every section and follows the night shift and not `StationPower`; `station-power-off` shows dark strips under lit lenses.
+  A lens key for each section, and `dim_lenses` reading the power, would close it.
+- A failing strip's light stutters and its lens does not, for the same reason.
+- The cooked-station light tests, three of them ignored, read whatever cook is on disk and check only that four files exist, so after a content change with no re-cook they pass on the old files.
+- A load would put the breaker's lever and the power back on, since joint positions are not in the save list, and a save taken in the collar with the outer door open restores `Airlock::ready` with both doors shut and the player outside. No save exists, so nobody meets it.
+- The cycle panel, the bulkhead and the hatch have `panel` elements with no collision proxy, so `aim_panel` finds the button by its placement and a door's frame at hand height stands in for its panel. A proxy on those elements would remove both stand-ins.
+- Sci-fi lettering was cut again: wayfinding is a colour band for each section, hazard chevrons and pictograms, and a console's text is the reading panel. There is no medbay, no module grammar, no auto-opening door, no red alert and no status lamp that changes colour.
+- Instanced merged clutter is still the lever for the station's pieces, as it is for the houses.
+- The shuttle is seen from no viewport: the rooms look only north and east, and it lies off the collar's west wall. The cabin's viewport sees only the corner of a solar wing, and the radiators the bridge sees are their unlit faces.
+- The galley seen through the pass is dark on its floor in every look, and in `heavy` a fifth of its frame is under 0.02 in luma. The head measures 39 % wall and 3.67 m of empty wall.
+- Floor-line grime reads as metal skirting more than dirt: the panel's rising damp couples its height to its strength, and at a strength that reads it darkens most of the wall.
+- The corridor's stains are the graph's dots under a macro tone, and the corridor's middle bay in the works has no rib for 7.3 m.
+- The spawn's first view is a shut, dark door at 1.6 m, and `world-frames` draws the station without its fixtures and haze, so the spikes leave their cost out.
+- `scifi-outpost`'s 24 more batches are the rebuilt bunk's, traced by reading and not measured.
+- The stills were judged by the agents that built each part and the reviewer; the owner's eye is on none of the 26, and the browser has not drawn the station.
 
 Glazing and houses:
 
@@ -821,7 +850,7 @@ The things pass ([ADR 0017](docs/adr/0017-things.md)):
 
 - The owner's eye on the gallery and the three stills of the pass, and the checklist's short items: blankets that fall in folds, a tucked sheet, a slept-in heap, books with a joint and a headband, tableware glaze at its own scale, built and not looked at.
 - Wardrobes and chairs on families, and rugs, curtains and tablecloths through the solver.
-- Household chests that open, and a sci-fi slice.
+- Household chests that open.
 - A per-key bake resolution in `Content`, and a save over `Taken` and the rest.
 - A `--time` run of the same binary with and without the dressing, thing files loaded lazily for far roots, and the three fidelity fixes of the review (the earthenware's glaze, the furniture oak, the rounder shelf book) looked at in a render.
 
@@ -841,6 +870,19 @@ The populate pass ([ADR 0019](docs/adr/0019-populate.md)):
 - A way from every door to a gate, a shared post at a style change, a leg of the release walk test aimed at a fence, and a flood over a yard.
 - A lantern's flame in the air, a test of `light_streets`, the cargo rack and the hydro tray in a pod that has room, and chairs, curtains and tablecloths.
 - A second look at the sack, the cloak, the crock's sides, the lettuces and the crust, which were short of the bar at arm's length.
+
+The station pass ([ADR 0020](docs/adr/0020-a-station.md)):
+
+Built 2026-11-22: a second place in the template, `--place station`, with four sections of 14 rooms, a hull that is the chunk's ground and an exterior the viewports see; the space sky; four graphs; the sci-fi kit's lit rooms, and the families `scifi:seat`, `scifi:tool` and a rebuilt `scifi:bunk`; fixtures, a night shift, a breaker and a failing strip; the airlock, a card lock, lockers and consoles; 26 stills in three looks; and the walk, jump, sealed-room and floor tests.
+Cut, and each a sentence in the ADR: the medbay, a module grammar, zero-g, EVA, auto-opening doors, a red alert, lettering and crew, instanced merged clutter, and a station scene in the web demo.
+A second pass would hold:
+
+- The owner's eye on the 26 stills in a window and in Chrome, and a decision on the station's budgets: keep them at the measurement, or fold the loose things to two looks and merge the crates and cases nothing acts on.
+- The gate over the station: `just gate station --since 44a1615`, `just sweep`, `just stills-diff` over the settlement, and a browser run of the station with `ASHLAR_PLACE=station`.
+- The lenses by section, so the power cuts the lens with the strip, and a collision proxy on the door and cycle panels.
+- The cooked-station light tests cooking into their own directory, and a way to hold an airlock across a load.
+- A window to the west for the shuttle, a medbay of its own families, and a module grammar if a second station is wanted.
+- Instanced merged clutter, which would let the station and the houses both come under their ceilings.
 
 ---
 

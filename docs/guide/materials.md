@@ -896,6 +896,23 @@ Reach for a new graph when the structure changes.
 `crates/ashlar-material/tests/populate.rs` holds each graph: it bakes the same twice, tiles across its seam, and shows what it should, withies that read as rounds in the height, straw along U, rope strands that follow the lay, drystone voids darker than its stones, five produce kinds that differ by at least ten in CIELAB, and wood that silvers with its parameter.
 Each also compiles as a shader with every parameter live, within the browser's eight bound images.
 
+Four more are for a space station, in `crates/ashlar-material/src/stdlib/station.rs`.
+
+| Key | Repeat | What it draws |
+| --- | --- | --- |
+| `library:station-panel` | 2.4 by 2.8 m | Painted composite wall panels on one bay: a kick band to 0.15 m, lower panels, a rail groove in `accent`, upper panels, a louvred top band and an access hatch with two latches. Every vertical seam lies on a multiple of 0.6 m; `grime` gathers in the seams and rises off the kick band, `wear` bares the arrises |
+| `library:deck-grating` | 1.2 m | Bar grating over a dark sub-floor: 5 mm bars at a 30 mm pitch and 4 mm cross rods every 100 mm, in a 40 mm rail, with a height a parallax map reads as open; `void` scales the sub-floor, `wear` polishes the bar tops |
+| `library:hazard-paint` | 0.8 m times root two | 45 degree stripes of `color_a` and `color_b` a `stripe` wide, or `color_a` alone at `stripes` 0, chipped at the edges first and then down to steel where the traffic goes |
+| `library:viewport-glass` | one repeat | A pane for blending over space, greasy with prints under a haze, with a diagonal `streak` of the room's light; the emissive map is the streak and the prints, and zero on clean glass |
+
+The first three are baked maps like the rest.
+The panel's seams sit on the ribs, which stand every 2.4 m, so the repeat is a bay, and its kick band sits on the floor, so V runs up the wall from the deck.
+Its parameters only scale or threshold planes that are baked, so its shader twin binds at most eight images with every parameter live; a first version bound twelve and failed `just conformance`.
+The hazard paint's repeat holds a whole number of stripe pairs across its diagonal, so it tiles at any `stripe`, and exactly at the default 0.1 m.
+The glass is a glazed pane, with a `GlazingProfile` from `stdlib`, so [Glazing](#glazing-a-pane-you-see-through) applies to it.
+`crates/ashlar-material/tests/station.rs` holds each: it validates and bakes at 256, tiles across its repeat, and shows seams on 0.6 m multiples, a grime that darkens the floor line, a grating whose height has two modes, stripes alternating at their width and a glass that glows in its streak and its prints and not all over.
+The showcase's `station:` definitions over them, with the station's own paints, rubber and cable, are chained by `scifi::station::materials`.
+
 `stdlib::materials()` hands out the other half: a `MaterialDefinition` for every
 finished surface, carrying its physical `tile_metres`, its default parameters and
 a `Surface::Graph` at 512. A game merges the graphs into its own library with

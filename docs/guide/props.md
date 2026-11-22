@@ -262,7 +262,7 @@ A chest's lid is a hinge, and a shelf's surface is a socket other things stand o
 
 The machinery is `ashlar-things`: families, classes, placement, ids and how each thing is drawn.
 The families themselves are content.
-The showcase has 84 reference families in `examples/showcase/src/things/`, in a village style, a keep style and a sci-fi one: books, chests, beds and tableware, then vessels, kitchen ware, homewares, fire and light, a keep's arms, devices, yard things and street furniture.
+The showcase has 86 reference families in `examples/showcase/src/things/`, in a village style, a keep style and a sci-fi one: books, chests, beds and tableware, then vessels, kitchen ware, homewares, fire and light, a keep's arms, devices, yard things and street furniture, and a seat and a tool for the sci-fi style.
 They are there to show what a family looks like at a metre, not to be the only ones.
 A game writes its own.
 [ADR 0017](../adr/0017-things.md) and [ADR 0019](../adr/0019-populate.md) have the reasoning; this section and [Populating a place](#populating-a-place) are how you use it.
@@ -485,6 +485,11 @@ A kit gives a role parameters with `Kit::role_params`, which is how a poor house
 The showcase's seven occupations, its rules and its kit by wealth are in `things::rules`: `OCCUPATIONS`, `surface_rules`, `floor_rules`, `wall_rules`, `content_rules`, `household_kit` and `merged_detail`.
 `parametric::populate(&rooms, &furnished, &household)` runs the steps in order and `parametric::populated_house` adds the checks above and refuses a house that fails them.
 Read them as a worked example; a game's own rules will differ.
+
+A hand-written plan is dressed by the same steps.
+`Floorplan::furnishing_rooms()` gives its `FurnishRoom`s the way `rooms_of` gives a generated house's, with each door's hinge read from the built leaf, so the placers see the same rings and openings.
+The template's station does this for each of its sections, with a crew of `Household`s whose wealth is rank; its cabins are a hand table plus `on_surface` requests, and the dock's cargo racks are filled by `dress_contents`.
+Override a room's `kind` afterwards when its id does not say what it is for.
 
 ### Merged or loose
 
