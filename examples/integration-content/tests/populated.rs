@@ -16,6 +16,9 @@
 //! that leaves a room barer fails, and the floor comes down only with a
 //! reason in the commit. A household and kind with no floor here fails too,
 //! so a new room is measured before it is held.
+//!
+//! The station's rooms are held the same way, each by its section and room,
+//! since every room of the station is the only one of its kind.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -243,6 +246,221 @@ fn every_yard_is_as_full_as_it_was() {
         "yards barer than their floors:\n{}",
         bare.join("\n")
     );
+}
+
+/// The least each room of the station may hold, by section and room, as the
+/// houses' floors are set: things on the floor per square metre at 85 % of
+/// the measure, the wall's share less 5 points, the surfaces' share less 10
+/// and the longest empty run at most half a metre over the measure. Where a
+/// section's own test holds a room to a higher floor, this one is that floor
+/// too, so the two never disagree: hydroponics at 0.35 a square metre,
+/// engineering at 0.25 and the galley at 0.30.
+///
+/// A corridor is a way through, and `populated` leaves its wall unmeasured;
+/// its floor holds what stands on it and nothing else.
+struct StationFloor {
+    structure: &'static str,
+    room: &'static str,
+    per_m2: f64,
+    /// `None` for a corridor, whose wall is not measured.
+    wall: Option<f64>,
+    surfaces: f64,
+    /// `None` for a corridor.
+    empty: Option<f64>,
+}
+
+const fn station_floor(
+    (structure, room): (&'static str, &'static str),
+    per_m2: f64,
+    wall: f64,
+    surfaces: f64,
+    empty: f64,
+) -> StationFloor {
+    StationFloor {
+        structure,
+        room,
+        per_m2,
+        wall: Some(wall),
+        surfaces,
+        empty: Some(empty),
+    }
+}
+
+const fn station_corridor(
+    structure: &'static str,
+    room: &'static str,
+    per_m2: f64,
+) -> StationFloor {
+    StationFloor {
+        structure,
+        room,
+        per_m2,
+        wall: None,
+        surfaces: 0.0,
+        empty: None,
+    }
+}
+
+/// Measured on 2026-11-22 with every section dressed, per room: things per
+/// square metre, wall share, surfaces filled, longest empty run. The dock's
+/// collar and the works' corridor hold no things by design, a ring and a
+/// passage lined by the kit's ribs; their floor of 0.0 holds nothing and is
+/// listed only so that no room of the station goes unmeasured.
+const STATION_FLOORS: [StationFloor; 14] = [
+    // 0 things on 5.9 m².
+    station_corridor("station-dock", "collar", 0.0),
+    // 0.164, 70.7 %, none, 0.56 m.
+    station_floor(("station-dock", "airlock"), 0.13, 0.65, 0.0, 1.1),
+    // 0.355, 61.3 %, none, 3.38 m.
+    station_floor(("station-dock", "dock"), 0.30, 0.56, 0.0, 3.9),
+    // 0.095 on 31.5 m².
+    station_corridor("station-hab", "corridor", 0.08),
+    // 0.578, 77.3 %, 2 of 2, 1.38 m.
+    station_floor(("station-hab", "cabin-1"), 0.49, 0.72, 0.9, 1.9),
+    // 0.665, 76.8 %, 2 of 2, 1.30 m.
+    station_floor(("station-hab", "cabin-2"), 0.56, 0.71, 0.9, 1.8),
+    // 0.340, 39.1 %, 0 of 1, 3.67 m.
+    station_floor(("station-hab", "head"), 0.28, 0.34, 0.0, 4.2),
+    // 0.471, 63.7 %, none, 1.81 m.
+    station_floor(("station-hab", "stores"), 0.40, 0.58, 0.0, 2.3),
+    // 0.263, 57.8 %, 4 of 4, 2.81 m.
+    station_floor(("station-hab", "mess"), 0.22, 0.52, 0.9, 3.3),
+    // 0.323, 72.9 %, 2 of 3, 1.70 m; 0.30 a square metre is station_hab's.
+    station_floor(("station-hab", "galley"), 0.30, 0.67, 0.56, 2.2),
+    // 0 things on 30.2 m².
+    station_corridor("station-works", "corridor", 0.0),
+    // 0.356, 76.8 %, 4 of 4, 1.61 m; 0.35 a square metre is station_works'.
+    station_floor(("station-works", "hydro"), 0.35, 0.71, 0.9, 2.1),
+    // 0.254, 61.8 %, 1 of 1, 2.79 m; 0.25 a square metre is station_works'.
+    station_floor(("station-works", "engineering"), 0.25, 0.56, 0.9, 3.3),
+    // 0.075, 58.2 %, 6 of 7, 1.25 m.
+    station_floor(("station-bridge", "bridge"), 0.06, 0.53, 0.75, 1.8),
+];
+
+/// Every room of every built section of the station, measured.
+fn station_measured() -> Vec<Fill> {
+    integration_content::station::sections()
+        .expect("the station builds")
+        .iter()
+        .flat_map(populated::station)
+        .filter(|fill| fill.room != "-")
+        .collect()
+}
+
+/// Where `room` falls short of `held`, a line each.
+fn station_shortfalls(room: &Fill, held: &StationFloor) -> Vec<String> {
+    let at = format!("{}/{}", room.structure, room.room);
+    let mut bare = Vec::new();
+    let per_m2 = room.density().unwrap_or(0.0);
+    if per_m2 < held.per_m2 {
+        bare.push(format!(
+            "{at}: {per_m2:.3} things a square metre, under {}",
+            held.per_m2
+        ));
+    }
+    if let Some(wall) = held.wall {
+        let found = room.wall_share().unwrap_or(0.0);
+        if found < wall {
+            bare.push(format!(
+                "{at}: {:.1} % of its wall carries something, under {:.0} %",
+                found * 100.0,
+                wall * 100.0
+            ));
+        }
+    }
+    let surfaces = room.surface_share().unwrap_or(1.0);
+    if surfaces < held.surfaces {
+        bare.push(format!(
+            "{at}: {} of {} surfaces hold something, under {:.0} %",
+            room.filled,
+            room.surfaces,
+            held.surfaces * 100.0
+        ));
+    }
+    if let Some(empty) = held.empty
+        && room.longest_empty > empty
+    {
+        bare.push(format!(
+            "{at}: {:.2} m of wall in a row carries nothing, over {empty} m",
+            room.longest_empty
+        ));
+    }
+    bare
+}
+
+#[test]
+fn every_station_room_is_as_full_as_it_was() {
+    let rooms = station_measured();
+    println!("{}", populated::table(&rooms));
+    let mut bare = Vec::new();
+    for room in &rooms {
+        match STATION_FLOORS
+            .iter()
+            .find(|f| f.structure == room.structure && f.room == room.room)
+        {
+            Some(held) => bare.extend(station_shortfalls(room, held)),
+            None => bare.push(format!(
+                "{}/{}: no floor; measure it and add one",
+                room.structure, room.room
+            )),
+        }
+    }
+    for held in &STATION_FLOORS {
+        if !rooms
+            .iter()
+            .any(|room| room.structure == held.structure && room.room == held.room)
+        {
+            bare.push(format!(
+                "{}/{}: a floor, and no such room measured",
+                held.structure, held.room
+            ));
+        }
+    }
+    assert!(
+        bare.is_empty(),
+        "station rooms barer than their floors:\n{}",
+        bare.join("\n")
+    );
+}
+
+/// The floors bite: a cabin with its floor things and its wall gone, as a
+/// room left undressed would measure, falls short on every count, and a
+/// corridor is held only by what stands on it.
+#[test]
+fn a_bare_station_room_falls_short_of_its_floor() {
+    let held = STATION_FLOORS
+        .iter()
+        .find(|f| f.structure == "station-hab" && f.room == "cabin-1")
+        .expect("cabin-1 has a floor");
+    let bare = Fill {
+        structure: "station-hab".into(),
+        room: "cabin-1".into(),
+        kind: "bedroom".into(),
+        household: "engineer".into(),
+        area: 13.8,
+        floor_things: 0,
+        wall: 12.5,
+        covered: 0.0,
+        longest_empty: 6.0,
+        surfaces: 2,
+        filled: 0,
+        loose: 0,
+        merged: 0,
+        cost: None,
+    };
+    assert_eq!(station_shortfalls(&bare, held).len(), 4);
+    let corridor = STATION_FLOORS
+        .iter()
+        .find(|f| f.structure == "station-hab" && f.room == "corridor")
+        .expect("the hab corridor has a floor");
+    let empty_corridor = Fill {
+        room: "corridor".into(),
+        kind: "hall".into(),
+        wall: 0.0,
+        surfaces: 0,
+        ..bare
+    };
+    assert_eq!(station_shortfalls(&empty_corridor, corridor).len(), 1);
 }
 
 #[test]

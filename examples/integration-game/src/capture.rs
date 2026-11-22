@@ -329,11 +329,63 @@ fn rooms_together_night(base: &Shot) -> Shot {
     }
 }
 
-/// The ghost check's shots: the cottage door swinging open from its
-/// doorstep, the green turned past at 90° a second, and the motes in the
-/// sunbeam drifting in `soft`. See [`Mode::Ghost`].
+/// Every place's ghost shots: the settlement's, then the station's. A run
+/// takes only its own place's ([`ghost_tour_in`]); [`plugin`] drops the
+/// others. See [`Mode::Ghost`].
 #[must_use]
 pub fn ghost_tour() -> Vec<Shot> {
+    let mut shots = settlement_ghost_tour();
+    shots.extend(station_ghost_tour());
+    shots
+}
+
+/// The ghost shots taken in `place`.
+#[must_use]
+pub fn ghost_tour_in(place: crate::place::Place) -> Vec<Shot> {
+    match place {
+        crate::place::Place::Settlement => settlement_ghost_tour(),
+        crate::place::Place::Station => station_ghost_tour(),
+    }
+}
+
+/// The station's ghost shot: the hab's east bulkhead sliding open, both
+/// leaves on their drives, seen from where `station-bulkhead` stands, by
+/// day in `soft`. The bulkhead is the station's widest moving thing in
+/// front of a lit wall, as the cottage door is the settlement's.
+#[must_use]
+pub fn station_ghost_tour() -> Vec<Shot> {
+    let bulkhead = station_tour()
+        .into_iter()
+        .find(|shot| shot.name == "station-bulkhead")
+        .unwrap_or_else(|| Shot::spawn_in(crate::place::Place::Station));
+    vec![Shot {
+        name: STATION_GHOST_BULKHEAD.into(),
+        doors: Some(Doors::Shut),
+        look: Some("soft".into()),
+        ..bulkhead
+    }]
+}
+
+/// The name of the station's ghost shot.
+pub const STATION_GHOST_BULKHEAD: &str = "station-ghost-bulkhead";
+
+/// The ghost shots whose motion is a door, and the world `[x, z]` of the
+/// doorway whose joint swings or slides: the cottage's front door, and the
+/// hab's east bulkhead.
+pub const GHOST_DOORS: [(&str, [f32; 2]); 2] = [
+    ("ghost-door", COTTAGE_DOOR),
+    (STATION_GHOST_BULKHEAD, HAB_BULKHEAD),
+];
+
+/// World `[x, z]` of the hab's east bulkhead, `door-bulkhead-east`, on the
+/// line between the hab and the works.
+pub const HAB_BULKHEAD: [f32; 2] = [14.0, 0.0];
+
+/// The settlement's ghost shots: the cottage door swinging open from its
+/// doorstep, the green turned past at 90° a second, and the motes in the
+/// sunbeam drifting in `soft`.
+#[must_use]
+pub fn settlement_ghost_tour() -> Vec<Shot> {
     let base = Shot::spawn();
     let green = slice_tour()
         .into_iter()
@@ -366,10 +418,11 @@ pub fn ghost_tour() -> Vec<Shot> {
 }
 
 /// What moves in a ghost shot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum GhostMotion {
-    /// The door nearest the cottage's front door swings open on its drive.
-    Door,
+    /// The joint nearest this world `[x, z]` opens on its drive, with every
+    /// other leaf of the same doorway: one of [`GHOST_DOORS`].
+    Door([f32; 2]),
     /// The camera turns at [`GHOST_TURN`].
     Turn,
     /// The particles' clock runs.
@@ -378,8 +431,8 @@ enum GhostMotion {
 
 /// What moves in the ghost shot called `name`.
 fn ghost_motion(name: &str) -> GhostMotion {
-    if name.contains("door") {
-        GhostMotion::Door
+    if let Some((_, door)) = GHOST_DOORS.iter().find(|(shot, _)| *shot == name) {
+        GhostMotion::Door(*door)
     } else if name.contains("turn") {
         GhostMotion::Turn
     } else {
@@ -810,10 +863,15 @@ pub const GHOST_THRESHOLD: u32 = 60;
 /// 1,099 and 1,099), the turn 2,290 (2,284, 2,289), the motes 208 (208,
 /// 208). A moving frame drawn with its history thrown away counts about
 /// 12,000, 6,300 and 2,800.
-pub const GHOST_CEILINGS: [(&str, usize); 3] = [
+///
+/// The station's bulkhead is held to the cottage door's ceiling: two leaves
+/// sliding 0.85 m in front of a lit corridor smear no more than one door
+/// swinging in front of a lit street.
+pub const GHOST_CEILINGS: [(&str, usize); 4] = [
     ("ghost-door", 1_425),
     ("ghost-turn", 2_865),
     ("ghost-motes", 260),
+    (STATION_GHOST_BULKHEAD, 1_425),
 ];
 
 /// The ceiling of the ghost shot called `name`: its own in
@@ -846,7 +904,7 @@ pub const TIMED_FRAMES: usize = 300;
 pub const FLICKER_THRESHOLD: u32 = 30;
 
 /// The most changed pixels a flicker pair of a shot with no ceiling of its
-/// own may have: the largest of [`FLICKER_CEILINGS`].
+/// own may have: the largest of the settlement's [`FLICKER_CEILINGS`].
 pub const FLICKER_CEILING: usize = 123;
 
 /// Each checked shot's ceiling, counted on consecutive frames in `plain`
@@ -858,7 +916,21 @@ pub const FLICKER_CEILING: usize = 123;
 /// The runs differ because the trees through the window sway on Bevy's
 /// clock until the check stops it, for however long the shot took to load,
 /// and their shadows pop differently from the far cascade's coarse texels.
-pub const FLICKER_CEILINGS: [(&str, usize); 2] = [("sun-patch", 110), ("beam", 123)];
+///
+/// The station's sun never moves and no room sees it, so what changes in a
+/// station pair is what the temporal resolve lets through. Counted
+/// 2026-11-22, three runs alike: `station-corridor` 116 and
+/// `station-viewport` 5, both held at 150. The viewport counted 191 while
+/// the solar wing 48 m out had a 14 cm frame, one sunlit row the resolve
+/// lit and dropped by turns, and a lattice of a few centimetres on the
+/// truss beside it; the frame is 24 cm now, and the exterior's far level
+/// drops the lattice.
+pub const FLICKER_CEILINGS: [(&str, usize); 4] = [
+    ("sun-patch", 110),
+    ("beam", 123),
+    ("station-corridor", 150),
+    ("station-viewport", 150),
+];
 
 /// A flicker pair that changes more pixels than this did not catch the
 /// sun's shadow moving: the whole frame stepped between its stills. It is
@@ -1156,8 +1228,9 @@ pub struct Captures {
     /// The count of `settled` a ghost's resolve was reset at, the frame
     /// after its motion was stopped.
     held_at: Option<u32>,
-    /// The joint a ghost's door swings on.
-    joint: Option<Entity>,
+    /// The joints a ghost's door swings or slides on, the one its motion is
+    /// judged by first.
+    joints: Vec<Entity>,
     /// Each shot's flicker check, by name.
     flickers: Vec<(String, Result<usize, FlickerFault>)>,
     /// Each ghost shot's name, count and ceiling.
@@ -1176,7 +1249,7 @@ impl Captures {
         self.numbered.clear();
         self.measure_from = None;
         self.held_at = None;
-        self.joint = None;
+        self.joints.clear();
     }
 
     /// Take `shots`, each into its path.
@@ -1193,7 +1266,7 @@ impl Captures {
             numbered: Vec::new(),
             measure_from: None,
             held_at: None,
-            joint: None,
+            joints: Vec::new(),
             flickers: Vec::new(),
             ghosts: Vec::new(),
             timed: Vec::new(),
@@ -1337,15 +1410,153 @@ pub fn side_by_side(images: &[&Image]) -> Option<Image> {
     ))
 }
 
-/// Registers the captures and the render world's pipeline check.
+/// `shots` less the ghost shots of another place than `place`: a run of
+/// [`ghost_tour`] takes only [`ghost_tour_in`] its own place. Every other
+/// shot is kept, wherever it stands.
+#[must_use]
+pub fn in_place(shots: Vec<(Shot, PathBuf)>, place: crate::place::Place) -> Vec<(Shot, PathBuf)> {
+    let own: Vec<String> = ghost_tour_in(place)
+        .into_iter()
+        .map(|shot| shot.name)
+        .collect();
+    let foreign: Vec<String> = ghost_tour()
+        .into_iter()
+        .map(|shot| shot.name)
+        .filter(|name| !own.contains(name))
+        .collect();
+    shots
+        .into_iter()
+        .filter(|(shot, _)| !foreign.contains(&shot.name))
+        .collect()
+}
+
+/// The shots the station takes with the works' breaker thrown: the power to
+/// the works and the hab off, and the breaker's lever held at its limit.
+pub const POWER_OFF_SHOTS: [&str; 1] = ["station-power-off"];
+
+/// The breaker's joint, as the cooked file names it: the placement
+/// `breaker-works` and its hinge `breaker`.
+pub const BREAKER: &str = "breaker-works/breaker";
+
+/// How the station's power stands for the shot called `name`: off in the
+/// works and the hab for [`POWER_OFF_SHOTS`], on everywhere otherwise. Every
+/// station shot sets it, so a shot after the power-off one has its light
+/// back.
+#[must_use]
+pub fn station_power(name: &str) -> crate::lights::StationPower {
+    if POWER_OFF_SHOTS.contains(&name) {
+        crate::lights::StationPower {
+            works: false,
+            hab: false,
+        }
+    } else {
+        crate::lights::StationPower::default()
+    }
+}
+
+/// Whether the joint `id` is the works' breaker, with or without a path in
+/// front.
+#[must_use]
+pub fn is_breaker(id: &str) -> bool {
+    id == BREAKER || id.ends_with(&format!("/{BREAKER}"))
+}
+
+/// Where a station shot puts `joint` before it is taken, or `None` to leave
+/// it: the breaker at its open limit for [`POWER_OFF_SHOTS`] and at 0, on,
+/// for every other shot; with the recipe's doors (`shot.doors` `None`), a
+/// joint that closes a doorway at `recipe`, where it spawned. Lockers and
+/// lids close no doorway and are left as they stand.
+#[must_use]
+pub fn station_joint_at(shot: &Shot, joint: &AshlarJoint, recipe: Option<f32>) -> Option<f32> {
+    if is_breaker(&joint.id) {
+        let thrown = !station_power(&shot.name).works;
+        return Some(match (thrown, joint.limits()) {
+            (true, Some([low, high])) if low.abs() > high.abs() => low,
+            (true, Some([_, high])) => high,
+            _ => 0.0,
+        });
+    }
+    if shot.doors.is_none() && !joint.closes.is_empty() {
+        recipe
+    } else {
+        None
+    }
+}
+
+/// Where each joint stood when it spawned: as its recipe left it. A station
+/// shot whose doors are the recipe's puts every door back there, so it shows
+/// the same whichever shot came before it.
+#[derive(Resource, Clone, Debug, Default)]
+pub struct RecipeJoints(pub HashMap<Entity, f32>);
+
+/// Note each joint's position on the frame it spawns.
+pub fn note_recipe_joints(
+    mut recipe: ResMut<RecipeJoints>,
+    joints: Query<(Entity, &AshlarJoint), Added<AshlarJoint>>,
+) {
+    for (entity, joint) in &joints {
+        recipe.0.insert(entity, joint.position);
+    }
+}
+
+/// What a station shot sets before it is taken: the power, and the doors.
+#[derive(SystemParam)]
+struct StationShot<'w> {
+    place: Option<Res<'w, crate::place::Place>>,
+    power: Option<ResMut<'w, crate::lights::StationPower>>,
+    recipe: Res<'w, RecipeJoints>,
+}
+
+impl StationShot<'_> {
+    /// Set the power [`station_power`] says for `shot`, hold the breaker
+    /// where that power puts it, and with the recipe's doors put every
+    /// joint that closes a doorway back where it spawned. Nothing outside
+    /// the station.
+    fn stage(
+        &mut self,
+        shot: &Shot,
+        joints: &mut Query<(Entity, &'static mut AshlarJoint, &'static GlobalTransform)>,
+    ) {
+        if self.place.as_deref() != Some(&crate::place::Place::Station) {
+            return;
+        }
+        let power = station_power(&shot.name);
+        if let Some(now) = self.power.as_mut()
+            && **now != power
+        {
+            **now = power;
+        }
+        for (entity, mut joint, _) in joints.iter_mut() {
+            let wanted = station_joint_at(shot, &joint, self.recipe.0.get(&entity).copied());
+            if let Some(at) = wanted
+                && (joint.position.to_bits() != at.to_bits()
+                    || joint.target.to_bits() != at.to_bits())
+            {
+                joint.position = at;
+                joint.target = at;
+            }
+        }
+    }
+}
+
+/// Registers the captures and the render world's pipeline check. The
+/// place's resource is in the app by now, as [`crate::SlicePlugin`] put it
+/// there, and the shots of another place's ghost tour are dropped
+/// ([`in_place`]).
 pub fn plugin(shots: Vec<(Shot, PathBuf)>) -> impl Fn(&mut App) {
     move |app: &mut App| {
         let ready = PipelinesReady::default();
-        app.insert_resource(Captures::new(shots.clone()))
+        let place = app
+            .world()
+            .get_resource::<crate::place::Place>()
+            .copied()
+            .unwrap_or_default();
+        app.insert_resource(Captures::new(in_place(shots.clone(), place)))
             .insert_resource(ready.clone())
             .init_resource::<DoorsHeld>()
             .init_resource::<Mode>()
-            .add_systems(Update, hold_doors)
+            .init_resource::<RecipeJoints>()
+            .add_systems(Update, (note_recipe_joints, hold_doors).chain())
             .add_systems(Last, capture.after(bevy::diagnostic::update_frame_count));
         if let Some(render) = app.get_sub_app_mut(RenderApp) {
             render
@@ -1370,6 +1581,8 @@ struct Rewind<'w, 's> {
     frame_count: ResMut<'w, FrameCount>,
     resolves: Query<'w, 's, &'static mut TemporalAntiAliasing, With<SliceCamera>>,
     joints: Query<'w, 's, (Entity, &'static mut AshlarJoint, &'static GlobalTransform)>,
+    /// The building root each joint hangs under.
+    roots: Query<'w, 's, &'static ChildOf, With<AshlarJoint>>,
 }
 
 impl Rewind<'_, '_> {
@@ -1447,6 +1660,7 @@ fn capture(
     mode: Res<Mode>,
     mut clocks: Clocks,
     mut rewind: Rewind,
+    mut station: StationShot,
 ) {
     if captures.taking {
         return;
@@ -1511,6 +1725,7 @@ fn capture(
             None => Weather::settled(shot.storm),
         };
         doors.0 = shot.doors;
+        station.stage(&shot, &mut rewind.joints);
         captures.placed = true;
         captures.frames = 0;
         captures.settled = 0;
@@ -1809,7 +2024,7 @@ fn flicker_moving(
 /// clock. `frame` is frames since the motion started.
 fn ghost_moved(motion: GhostMotion, frame: u32, joint: Option<&AshlarJoint>) -> bool {
     match motion {
-        GhostMotion::Door => joint.is_some_and(|joint| {
+        GhostMotion::Door(_) => joint.is_some_and(|joint| {
             joint.limits().is_some_and(|[low, high]| {
                 let open = if low.abs() > high.abs() { low } else { high };
                 open.abs() > 0.0 && joint.position.abs() >= 0.5 * open.abs()
@@ -1818,6 +2033,77 @@ fn ghost_moved(motion: GhostMotion, frame: u32, joint: Option<&AshlarJoint>) -> 
         GhostMotion::Turn => frame >= 15,
         GhostMotion::Clock => frame >= 30,
     }
+}
+
+/// How far from the leaf nearest a ghost's doorway another leaf of the same
+/// doorway may stand, metres: a bulkhead's two leaves stand 0.82 m apart.
+pub const LEAF_REACH: f32 = 2.0;
+
+/// The leaves a door ghost opens, as indices into `joints` (each a joint's
+/// world position, its building's root and the joint): the one with limits
+/// nearest `at` on the plan first, then every other with limits under the
+/// same root that closes the same doorways within [`LEAF_REACH`] of it. A
+/// joint's `closes` indexes its own building's portals, so a neighbour's
+/// leaf with the same index is another doorway. A joint that closes no
+/// doorway, as the cottage's door in a recipe with no portal, brings no
+/// other leaf.
+#[must_use]
+pub fn door_leaves_of<R: PartialEq>(
+    joints: &[(Vec3, R, &AshlarJoint)],
+    at: [f32; 2],
+) -> Vec<usize> {
+    let door = Vec3::new(at[0], 0.0, at[1]);
+    let flat = |p: Vec3| Vec3::new(p.x, 0.0, p.z);
+    let Some(first) = joints
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, _, joint))| joint.limits().is_some())
+        .min_by(|(_, (a, ..)), (_, (b, ..))| {
+            flat(*a).distance(door).total_cmp(&flat(*b).distance(door))
+        })
+        .map(|(index, _)| index)
+    else {
+        return Vec::new();
+    };
+    let (near, root, leaf) = &joints[first];
+    let mut out = vec![first];
+    if leaf.closes.is_empty() {
+        return out;
+    }
+    out.extend(
+        joints
+            .iter()
+            .enumerate()
+            .filter(|&(index, (p, under, joint))| {
+                index != first
+                    && under == root
+                    && joint.limits().is_some()
+                    && joint.closes == leaf.closes
+                    && flat(*p).distance(flat(*near)) <= LEAF_REACH
+            })
+            .map(|(index, _)| index),
+    );
+    out
+}
+
+/// [`door_leaves_of`] over the world's joints, as entities.
+fn door_leaves(
+    joints: &Query<(Entity, &'static mut AshlarJoint, &'static GlobalTransform)>,
+    roots: &Query<&'static ChildOf, With<AshlarJoint>>,
+    at: [f32; 2],
+) -> Vec<Entity> {
+    let all: Vec<(Entity, Vec3, &AshlarJoint)> = joints
+        .iter()
+        .map(|(entity, joint, transform)| (entity, transform.translation(), joint))
+        .collect();
+    let placed: Vec<(Vec3, Option<Entity>, &AshlarJoint)> = all
+        .iter()
+        .map(|(entity, p, j)| (*p, roots.get(*entity).ok().map(ChildOf::parent), *j))
+        .collect();
+    door_leaves_of(&placed, at)
+        .into_iter()
+        .map(|index| all[index].0)
+        .collect()
 }
 
 /// The frames a ghost's motion may take to get there before the shot fails.
@@ -1838,23 +2124,15 @@ fn ghost_shot(
         captures.measure_from = Some(captures.settled);
         captures.numbered = vec![None; 2];
         match motion {
-            GhostMotion::Door => {
-                // The joint nearest the cottage's front door swings open on
-                // its own drive.
-                let door = Vec3::new(COTTAGE_DOOR[0], 0.0, COTTAGE_DOOR[1]);
+            GhostMotion::Door(at) => {
+                // The joint nearest the doorway opens on its own drive, and
+                // with it every other leaf of that doorway.
                 doors.0 = None;
-                let nearest = rewind
-                    .joints
-                    .iter()
-                    .filter(|(_, joint, _)| joint.limits().is_some())
-                    .min_by(|(_, _, a), (_, _, b)| {
-                        let flat = |p: Vec3| Vec3::new(p.x, 0.0, p.z).distance(door);
-                        flat(a.translation()).total_cmp(&flat(b.translation()))
-                    })
-                    .map(|(entity, ..)| entity);
-                captures.joint = nearest;
-                if let Some(Ok((_, mut joint, _))) = nearest.map(|e| rewind.joints.get_mut(e)) {
-                    joint.open();
+                captures.joints = door_leaves(&rewind.joints, &rewind.roots, at);
+                for &entity in &captures.joints {
+                    if let Ok((_, mut joint, _)) = rewind.joints.get_mut(entity) {
+                        joint.open();
+                    }
                 }
             }
             GhostMotion::Clock => {
@@ -1870,8 +2148,9 @@ fn ghost_shot(
     let Some(held_at) = captures.held_at else {
         let frame = captures.settled - from;
         let joint = captures
-            .joint
-            .and_then(|entity| rewind.joints.get(entity).ok())
+            .joints
+            .first()
+            .and_then(|&entity| rewind.joints.get(entity).ok())
             .map(|(_, joint, _)| joint.clone());
         if frame > GHOST_GIVE_UP {
             error!("ghost {name}: its motion did not get there in {GHOST_GIVE_UP} frames");
@@ -1895,9 +2174,11 @@ fn ghost_shot(
         if let Some(clock) = clocks.clock.as_mut() {
             clock.hold();
         }
-        if let Some(Ok((_, mut joint, _))) = captures.joint.map(|e| rewind.joints.get_mut(e)) {
-            let at = joint.position;
-            joint.target = at;
+        for &entity in &captures.joints {
+            if let Ok((_, mut joint, _)) = rewind.joints.get_mut(entity) {
+                let at = joint.position;
+                joint.target = at;
+            }
         }
         // The history is thrown away on the next frame: a reset written now
         // would reach this frame's own render, and the moving frame would be

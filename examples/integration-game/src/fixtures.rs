@@ -18,11 +18,19 @@
 //! are: `light-strip-{room}-{n}` a strip in a ceiling chamfer, lit at the
 //! part's origin and tipped [`STRIP_TIP`] from straight down towards the
 //! room's centre line; `light-panel-` a ceiling panel pointing down;
-//! `light-glow-` a screen's or a console's glow out of the part's `+Z`;
+//! `light-glow-` a screen's or a console's glow out of the part's `+Z`,
+//! but `light-glow-hydro-` a grow light over a rack ([`FixtureKind::Grow`]);
 //! `light-guide-` a floor guide; and `light-lamp-` a cabin's warm reading
 //! lamp on a wall, a [`FixtureKind::Lamp`] lit under its lens
 //! ([`LAMP_LENS`]) and tipped [`LAMP_TIP`] down from the part's `+Z`. A room
 //! with a strip or a panel gets no lamp of its own.
+//!
+//! A strip casts no shadow unless it is one of the few nearest the camera,
+//! so its reach ends [`STRIP_SPARE`] past where its cone leaves its room
+//! ([`cone_reach`]), and it does not light the room next door. Bevy fades a
+//! light to nothing at its reach, so a strip cut short gains back the light
+//! of the pool under it ([`Fixture::gain`]). A grow room's ceiling panels
+//! burn low ([`GROW_ROOM_PANELS`]), so the grow lights' magenta holds it.
 //!
 //! It is a pure function of its inputs, so a test can feed it a few made-up
 //! placements and rooms.
@@ -47,6 +55,13 @@ pub struct Fixture {
     pub aim: Vec3,
     /// How far it reaches, metres.
     pub range: f32,
+    /// Whether it is a station strip that fails now and then: the id of
+    /// [`station::FAULTY_STRIP`](crate::lights::station::FAULTY_STRIP),
+    /// which the lights hold to that strip's structure.
+    pub fault: bool,
+    /// What its light is multiplied by: 1, but for a strip whose reach its
+    /// room cuts short ([`cone_reach`]), which keeps the light of its pool.
+    pub gain: f32,
 }
 
 /// The hearth's fire in the hearth part's frame: over the embers, under the
@@ -106,6 +121,15 @@ pub const LAMP_REACH: f32 = 0.9;
 pub const STRIP_TIP: f32 = 0.5;
 /// The farthest a station strip or panel reaches, metres.
 pub const STRIP_RANGE: f32 = 6.0;
+/// How far past the farthest point of its room its cone takes in a strip
+/// reaches, metres ([`cone_reach`]).
+pub const STRIP_SPARE: f32 = 0.1;
+/// The most a strip whose reach is cut gains back ([`Fixture::gain`]).
+pub const STRIP_GAIN: f32 = 1.5;
+/// What a ceiling panel in a room with grow lights gives of its light.
+pub const GROW_ROOM_PANELS: f32 = 0.3;
+/// The id a hydroponics grow light starts with, a glow part over a rack.
+pub const GROW_PREFIX: &str = "light-glow-hydro-";
 /// How far out of its lens a strip's or a panel's light stands, metres.
 pub const LENS_CLEAR: f32 = 0.06;
 /// How far in front of its part's face a glow stands, metres.
@@ -184,7 +208,21 @@ pub fn fixtures(instances: &[CookedInstance], spaces: &AshlarSpaces) -> Vec<Fixt
             at,
             aim,
             range,
+            fault: false,
+            gain: 1.0,
         });
+    }
+    // A grow room's ceiling panels are its work lights, turned low, so the
+    // grow lights' magenta holds the room.
+    let grown: Vec<usize> = out
+        .iter()
+        .filter(|fixture| fixture.kind == FixtureKind::Grow)
+        .map(|fixture| fixture.room)
+        .collect();
+    for fixture in &mut out {
+        if fixture.kind == FixtureKind::Panel && grown.contains(&fixture.room) {
+            fixture.gain = GROW_ROOM_PANELS;
+        }
     }
     for (index, room) in rooms.iter().enumerate() {
         let lit = out.iter().any(|fixture| {
@@ -201,6 +239,8 @@ pub fn fixtures(instances: &[CookedInstance], spaces: &AshlarSpaces) -> Vec<Fixt
                 at: light_point(room),
                 aim: Vec3::NEG_Y,
                 range: lamp_range(room) * LAMP_REACH,
+                fault: false,
+                gain: 1.0,
             });
         }
     }
@@ -220,6 +260,7 @@ fn station_fixture(instance: &CookedInstance, rooms: &[Room]) -> Option<Fixture>
     let kind = [
         ("light-strip-", FixtureKind::Strip),
         ("light-panel-", FixtureKind::Panel),
+        (GROW_PREFIX, FixtureKind::Grow),
         ("light-glow-", FixtureKind::Glow),
         ("light-guide-", FixtureKind::Guide),
         ("light-lamp-", FixtureKind::Lamp),
@@ -229,7 +270,7 @@ fn station_fixture(instance: &CookedInstance, rooms: &[Room]) -> Option<Fixture>
     let pose = instance.pose;
     let ahead = (pose.rotation * DVec3::Z).as_vec3();
     let offset = match kind {
-        FixtureKind::Glow => ahead * GLOW_OUT,
+        FixtureKind::Glow | FixtureKind::Grow => ahead * GLOW_OUT,
         FixtureKind::Lamp => (pose.rotation * Vec3::from_array(LAMP_LENS).as_dvec3()).as_vec3(),
         _ => Vec3::ZERO,
     };
@@ -239,6 +280,10 @@ fn station_fixture(instance: &CookedInstance, rooms: &[Room]) -> Option<Fixture>
         FixtureKind::Strip => (
             strip_aim(&rooms[room], at),
             pendant_range(rooms, room, at).min(STRIP_RANGE),
+        ),
+        FixtureKind::Grow => (
+            ahead.normalize_or(Vec3::Z),
+            crate::lights::station::GROW_RANGE,
         ),
         FixtureKind::Panel => (Vec3::NEG_Y, pendant_range(rooms, room, at).min(STRIP_RANGE)),
         FixtureKind::Glow => (
@@ -260,14 +305,90 @@ fn station_fixture(instance: &CookedInstance, rooms: &[Room]) -> Option<Fixture>
         FixtureKind::Strip | FixtureKind::Panel => at + aim * LENS_CLEAR,
         _ => at,
     };
+    // A strip casts no shadow but for the few nearest the camera, so its
+    // reach ends where its cone leaves its room, and lights no room through
+    // a wall.
+    // Bevy fades a light to nothing at its range, so a reach cut to a small
+    // room would halve the light under the strip as well as at the walls:
+    // the strip gains back what its pool, where its axis leaves the room,
+    // had at the longest reach.
+    let (range, gain) = if kind == FixtureKind::Strip {
+        let outer = crate::lights::station::STRIP
+            .cone
+            .map_or(STRIP_TIP, |cone| cone.0);
+        let cut = range.min(cone_reach(&rooms[room], at, aim, outer) + STRIP_SPARE);
+        let pool = cone_reach(&rooms[room], at, aim, 0.0);
+        let gain = (fade(pool, STRIP_RANGE) / fade(pool, cut).max(1e-3)).clamp(1.0, STRIP_GAIN);
+        (cut, gain)
+    } else {
+        (range, 1.0)
+    };
     Some(Fixture {
         kind,
         room,
         at,
         aim,
         range,
+        fault: kind == FixtureKind::Strip && id == crate::lights::station::FAULTY_STRIP.1,
+        gain,
     })
 }
+
+/// What Bevy leaves of a light `d` metres away with its range `range`:
+/// `(1 - (d / range)^4)^2`, and none past it.
+#[must_use]
+pub fn fade(d: f32, range: f32) -> f32 {
+    let x = (d / range.max(1e-3)).clamp(0.0, 1.0);
+    let w = 1.0 - x.powi(4);
+    w * w
+}
+
+/// How far a light at `at` in `room`, building frame, reaches before it
+/// leaves the room's prism, the farthest of the rays within `outer` radians
+/// of `aim`. Rays are marched in [`REACH_STEP`]s, so the answer is long by
+/// at most a step. A ray from a light a little outside the prism, as a lens
+/// set in a chamfer is, counts once it enters it.
+#[must_use]
+pub fn cone_reach(room: &Room, at: Vec3, aim: Vec3, outer: f32) -> f32 {
+    let aim = aim.normalize_or(Vec3::NEG_Y);
+    let side = aim.any_orthonormal_vector();
+    let up = aim.cross(side);
+    let mut farthest: f32 = 0.0;
+    for ring in 0..=REACH_RINGS {
+        #[expect(clippy::cast_precision_loss, reason = "a few rings")]
+        let off = outer * ring as f32 / REACH_RINGS as f32;
+        let around = if ring == 0 { 1 } else { REACH_SPOKES };
+        for spoke in 0..around {
+            #[expect(clippy::cast_precision_loss, reason = "a few spokes")]
+            let turn = std::f32::consts::TAU * spoke as f32 / around as f32;
+            let way = aim * off.cos() + (side * turn.cos() + up * turn.sin()) * off.sin();
+            let within = |t: f32| inside(room, in_room(room, at + way * t), 0.0);
+            let mut t = 0.0;
+            while t < REACH_ENTER && !within(t) {
+                t += REACH_STEP;
+            }
+            if t >= REACH_ENTER {
+                continue;
+            }
+            while t < REACH_MOST && within(t) {
+                t += REACH_STEP;
+            }
+            farthest = farthest.max(t);
+        }
+    }
+    farthest
+}
+
+/// The step [`cone_reach`] marches its rays in, metres.
+pub const REACH_STEP: f32 = 0.02;
+/// The rings of rays [`cone_reach`] takes from the axis to the cone's edge.
+const REACH_RINGS: u32 = 6;
+/// The rays on each ring.
+const REACH_SPOKES: u32 = 24;
+/// The farthest [`cone_reach`] marches, metres.
+const REACH_MOST: f32 = 12.0;
+/// How far a ray may go before it enters the room and still count, metres.
+const REACH_ENTER: f32 = 0.3;
 
 /// Straight down, tipped [`STRIP_TIP`] towards the centre line of `room`,
 /// the line along its longer side through its middle. A strip on that line,
@@ -322,6 +443,8 @@ pub fn street_lights(instances: &[CookedInstance]) -> Vec<Fixture> {
                 at,
                 aim: Vec3::NEG_Y,
                 range,
+                fault: false,
+                gain: 1.0,
             })
         })
         .collect()
@@ -440,6 +563,8 @@ fn window(rooms: &[Room], portal: &ashlar_bevy::ashlar::Portal) -> Option<Fixtur
         at,
         aim: (inward * WINDOW_TIP.cos() - Vec3::Y * WINDOW_TIP.sin()).normalize(),
         range,
+        fault: false,
+        gain: 1.0,
     })
 }
 

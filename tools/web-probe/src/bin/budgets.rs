@@ -18,7 +18,8 @@
 //! budgets check|propose --only native --native FILE [--budgets FILE] [--write] ...
 //! ```
 //!
-//! `--chunks` is the `chunks.ron` that `slice-stats` wrote. Its figures are
+//! `--chunks` is a `chunks.ron` that `slice-stats` wrote, given once for each
+//! streamed world: the settlement's and the station's. Its figures are
 //! counts of what the cooked files say and the plugin spawns (roots, pieces,
 //! joints, distinct materials, file bytes), so their ceilings are as tight as
 //! the cooked figures'. `--native` is a file of `world-frames` lines; each
@@ -479,11 +480,12 @@ fn merge(
     if out.showcase.is_empty() {
         out.showcase.clone_from(&old.showcase);
     }
-    if out.chunk_spawns.is_empty() {
-        out.chunk_spawns.clone_from(&old.chunk_spawns);
+    // Per world: a run that measured one world keeps the other's ceilings.
+    for (world, spawns) in &old.chunk_spawns {
+        out.chunk_spawns.entry(world.clone()).or_insert(*spawns);
     }
-    if out.native.is_empty() {
-        out.native.clone_from(&old.native);
+    for (world, native) in &old.native {
+        out.native.entry(world.clone()).or_insert(*native);
     }
     let key = |r: &Row| (r.scene.clone(), r.quantity.clone());
     let before: BTreeMap<_, f64> = old.rows().iter().map(|r| (key(r), r.value)).collect();
@@ -1366,7 +1368,8 @@ struct Options {
     threads: usize,
     time_advisory: bool,
     wasm: Option<PathBuf>,
-    chunks: Option<PathBuf>,
+    /// One `chunks.ron` a world; `--chunks` given once for each.
+    chunks: Vec<PathBuf>,
     native: Option<PathBuf>,
     only: Option<Section>,
     all: bool,
@@ -1409,7 +1412,7 @@ fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Options> {
         threads: 3,
         time_advisory: false,
         wasm: None,
-        chunks: None,
+        chunks: Vec::new(),
         native: None,
         only: None,
         all: false,
@@ -1432,7 +1435,7 @@ fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Options> {
             "--content" => options.content = Some(value("--content")?.into()),
             "--threads" => options.threads = number("--threads", &value("--threads")?)?,
             "--wasm" => options.wasm = Some(value("--wasm")?.into()),
-            "--chunks" => options.chunks = Some(value("--chunks")?.into()),
+            "--chunks" => options.chunks.push(value("--chunks")?.into()),
             "--native" => options.native = Some(value("--native")?.into()),
             "--only" => options.only = Some(Section::parse(&value("--only")?)?),
             "--margin" => options.margin = number("--margin", &value("--margin")?)?,
@@ -1464,11 +1467,11 @@ fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Options> {
                 section.field()
             );
             let (wanted, other) = match section {
-                Section::ChunkSpawns => (&options.chunks, &options.native),
-                Section::Native => (&options.native, &options.chunks),
+                Section::ChunkSpawns => (!options.chunks.is_empty(), options.native.is_some()),
+                Section::Native => (options.native.is_some(), !options.chunks.is_empty()),
             };
             ensure!(
-                wanted.is_some() && other.is_none(),
+                wanted && !other,
                 "--only {} wants {} and nothing else to measure",
                 section.field(),
                 match section {
@@ -1510,8 +1513,16 @@ fn measure_all(options: &Options) -> Result<(Budgets, Option<f64>)> {
             options.wasm.as_deref(),
         )?;
     }
-    if let Some(path) = &options.chunks {
-        measured.chunk_spawns = read_chunks(path)?;
+    for path in &options.chunks {
+        for (world, spawns) in read_chunks(path)? {
+            ensure!(
+                measured
+                    .chunk_spawns
+                    .insert(world.clone(), spawns)
+                    .is_none(),
+                "two --chunks files measure {world}"
+            );
+        }
     }
     if let Some(path) = &options.native {
         let text = std::fs::read_to_string(path)
@@ -1621,7 +1632,7 @@ fn run() -> Result<bool> {
                 "world scenes not checked: pass --showcase with scene-stats' buildings/".to_owned(),
             );
         }
-        if options.chunks.is_none() && !ceilings.chunk_spawns.is_empty() {
+        if options.chunks.is_empty() && !ceilings.chunk_spawns.is_empty() {
             notes.push(
                 "chunk spawns not checked: pass --chunks with slice-stats' chunks.ron".to_owned(),
             );
@@ -2076,6 +2087,88 @@ mod tests {
     }
 
     #[test]
+    fn each_world_has_its_own_chunk_file_and_keeps_its_ceilings_when_the_other_is_measured() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/web-probe")
+            .join(format!("budgets-worlds-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |world: &str, pieces: u64| {
+            let mut spawns = settlement();
+            spawns.near.pieces = pieces;
+            let path = dir.join(format!("{world}.ron"));
+            let text = ChunksFile {
+                world: world.to_owned(),
+                chunks: 1,
+                near: spawns.near,
+                far: spawns.far,
+            }
+            .ron();
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let (a, b) = (file("settlement", 400), file("station", 900));
+        let options = parse(
+            ["check", "--only", "chunk_spawns", "--chunks"]
+                .into_iter()
+                .map(str::to_owned)
+                .chain([a.display().to_string(), "--chunks".to_owned()])
+                .chain([b.display().to_string()]),
+        )
+        .unwrap();
+        let (measured, _) = measure_all(&options).unwrap();
+        assert_eq!(
+            measured.chunk_spawns.keys().collect::<Vec<_>>(),
+            ["settlement", "station"]
+        );
+        assert_eq!(measured.chunk_spawns["station"].near.pieces, 900);
+        // The same world twice is refused.
+        let twice = parse(
+            ["check", "--only", "chunk_spawns", "--chunks"]
+                .into_iter()
+                .map(str::to_owned)
+                .chain([a.display().to_string(), "--chunks".to_owned()])
+                .chain([a.display().to_string()]),
+        )
+        .unwrap();
+        assert!(measure_all(&twice).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+
+        // A proposal from the settlement alone keeps the station's ceilings,
+        // and a check of both fails the one that grew.
+        let settlement_only = Budgets {
+            chunk_spawns: BTreeMap::from([(
+                "settlement".to_owned(),
+                measured.chunk_spawns["settlement"],
+            )]),
+            ..Budgets::default()
+        };
+        let (kept, moved) = propose_section(
+            &measured,
+            &settlement_only,
+            Section::ChunkSpawns,
+            (10.0, false),
+        );
+        assert_eq!(
+            kept.chunk_spawns["station"], measured.chunk_spawns["station"],
+            "{moved:?}"
+        );
+        let mut grown = measured.clone();
+        grown.chunk_spawns.get_mut("station").unwrap().near.pieces += 1;
+        let checked = compare(&grown, &kept);
+        assert!(
+            checked
+                .iter()
+                .any(|c| c.scene == "station" && c.verdict == Verdict::Over)
+        );
+        assert!(
+            checked
+                .iter()
+                .filter(|c| c.scene == "settlement")
+                .all(|c| !failed(c))
+        );
+    }
+
+    #[test]
     fn a_misspelt_field_is_refused() {
         let text = proposal(&measured().with_margin(10.0, 100.0), &provenance());
         assert!(ron::from_str::<Budgets>(&text).is_ok());
@@ -2104,12 +2197,16 @@ mod tests {
             );
         }
         assert!(budgets.assets_bytes.is_some());
-        // `slice-stats` names the settlement so, and CI checks it.
-        assert!(
-            budgets.chunk_spawns.contains_key("integration-settlement"),
-            "{:?}",
-            budgets.chunk_spawns.keys().collect::<Vec<_>>()
-        );
+        // `slice-stats` names the two places so, and CI checks both; `just
+        // spikes` walks both.
+        for world in ["integration-settlement", "integration-station"] {
+            assert!(
+                budgets.chunk_spawns.contains_key(world) && budgets.native.contains_key(world),
+                "{world}: chunks {:?}, native {:?}",
+                budgets.chunk_spawns.keys().collect::<Vec<_>>(),
+                budgets.native.keys().collect::<Vec<_>>()
+            );
+        }
         assert!(
             budgets.gallery_raw.is_some()
                 && budgets.gallery_bc.is_some()

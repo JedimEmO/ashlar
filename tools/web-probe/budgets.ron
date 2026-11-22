@@ -117,7 +117,7 @@
             maps_bc: (disk: 7690748, gpu: 14804452),
             maps_astc: (disk: 7782370, gpu: 17495668),
             levels: [
-                (pieces: 538, batches: 206, materials: 35, meshes: 202, triangles: 206928),
+                (pieces: 538, batches: 230, materials: 35, meshes: 226, triangles: 206928),
                 (pieces: 234, batches: 113, materials: 21, meshes: 108, triangles: 61754),
                 (pieces: 115, batches: 62, materials: 18, meshes: 58, triangles: 21679),
             ],
@@ -179,11 +179,11 @@
             ],
         ),
         "things-scifi": (
-            cooked: (raw: 550758, gzip: 316369),
+            cooked: (raw: 625544, gzip: 412038),
             levels: [
-                (pieces: 315, batches: 106, materials: 19, meshes: 106, triangles: 61119),
+                (pieces: 315, batches: 106, materials: 22, meshes: 106, triangles: 61119),
                 (pieces: 11, batches: 11, materials: 4, meshes: 11, triangles: 229),
-                (pieces: 4, batches: 4, materials: 3, meshes: 4, triangles: 40),
+                (pieces: 4, batches: 4, materials: 3, meshes: 4, triangles: 66),
             ],
         ),
         "things-village": (
@@ -210,10 +210,15 @@
             near: (roots: 43, pieces: 1235, joints: 24, materials: 85, terrain_bytes: 300722, file_bytes: 11098279, things: 72, thing_bytes: 669196),
             far: (roots: 43, pieces: 248, joints: 24, materials: 85, terrain_bytes: 300722, file_bytes: 11098279, things: 0, thing_bytes: 669196),
         ),
+        "integration-station": (
+            near: (roots: 7, pieces: 3179, joints: 92, materials: 85, terrain_bytes: 109203, file_bytes: 5651025, things: 275, thing_bytes: 2843850),
+            far: (roots: 7, pieces: 139, joints: 25, materials: 85, terrain_bytes: 109203, file_bytes: 5651025, things: 0, thing_bytes: 2843850),
+        ),
     },
     // Native walk spikes on one workstation, from `just spikes`: plus
     // 100%, the hitch at least 33.3 ms. CI does not check them.
     native: {
         "integration-settlement": (walk_worst_hitch_ms: 33.3, walk_p95_ms: 9.7),
+        "integration-station": (walk_worst_hitch_ms: 33.3, walk_p95_ms: 9.7),
     },
 )

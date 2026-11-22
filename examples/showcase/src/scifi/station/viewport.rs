@@ -8,7 +8,8 @@
 use std::f64::consts::FRAC_PI_2;
 
 use ashlar::{
-    Element, Geometry, MaterialDefinition, ParamValue, Part, Pose, Profile2D, ValidationError,
+    Collision, Element, Geometry, MaterialDefinition, ParamValue, Part, Pose, Profile2D,
+    ValidationError,
 };
 use glam::DQuat;
 
@@ -29,8 +30,12 @@ fn back_from(profile: Profile2D, z0: f64, z1: f64) -> Geometry {
 
 /// A viewport for an opening `size` across and up in a wall `wall` thick:
 /// a liner through the reveal, rounded inside to [`INNER_RADIUS`], a flange
-/// [`FLANGE`] wide round it on the room side, a dark gasket and the pane
-/// [`PANE_DEPTH`] in. The pane is its own piece, so it draws blended.
+/// `FLANGE` wide round it on the room side, a dark gasket and the pane
+/// [`PANE_DEPTH`] in. The pane is its own piece, so it draws blended. The
+/// liner and the flange carry box proxies, so a walker who jumps onto a low
+/// sill meets a solid opening and not the void past the pane: the liner's
+/// fills the reveal, and the flange's closes the few centimetres a plan's
+/// window cut leaves round the liner.
 ///
 /// # Errors
 ///
@@ -70,8 +75,16 @@ pub fn viewport(id: &str, size: [f64; 2], wall: f64) -> Result<Part, ValidationE
         -PANE_DEPTH - 0.006,
     );
     Part::builder(id)
-        .element(Element::new("liner", liner, "bezel").interior())
-        .element(Element::new("flange", flange, "bezel").interior())
+        .element(
+            Element::new("liner", liner, "bezel")
+                .interior()
+                .collision(Collision::Bounds),
+        )
+        .element(
+            Element::new("flange", flange, "bezel")
+                .interior()
+                .collision(Collision::Bounds),
+        )
         .element(Element::new("gasket", gasket, "seal").interior())
         .element(Element::new("pane", pane, "glass").interior().standalone())
         .build()

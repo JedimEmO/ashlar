@@ -44,6 +44,15 @@
 //! [`LampLook::open_ev`], by day and by night, as an eye adapts on stepping
 //! in, and back up on stepping out.
 //!
+//! In the station the look's [`LampLook::station_ev`] is the whole exposure,
+//! and its [`LampLook::station_bounce`] the light off the walls. A section
+//! whose power is off ([`StationPower`]) has its strips and panels dark and
+//! its guides red, and while the camera stands in it ([`StationDark`]) the
+//! eye opens further and the bounce turns the emergency light's red. One
+//! strip of the works' corridor fails now and then
+//! ([`station::FAULTY_STRIP`]), on the steps of `AshlarClock`, so a still
+//! holds it.
+//!
 //! The lights live here, not in `ashlar-bevy`: what a room's lamp looks like
 //! and how many a frame can afford are a game's choices. Copy or replace the
 //! module and [`fixtures`](crate::fixtures); the look writes [`Lamps`], and
@@ -62,7 +71,14 @@ use ashlar_bevy::{
         BakedBuildingAsset,
     },
 };
-use bevy::{camera::Exposure, light::VolumetricLight, prelude::*};
+use bevy::{
+    camera::Exposure,
+    light::{
+        VolumetricLight,
+        cluster::{ClusterConfig, ClusterFarZMode, ClusterZConfig},
+    },
+    prelude::*,
+};
 
 use crate::{
     SliceCamera,
@@ -99,6 +115,9 @@ pub enum FixtureKind {
     Glow,
     /// A station's floor guide and emergency light: dark on the day shift.
     Guide,
+    /// A grow light over a hydroponics rack, a `light-glow-hydro-` part: a
+    /// magenta-white spot onto the rack's tiers. It counts as a glow.
+    Grow,
 }
 
 /// How one kind of fixture shines in a look.
@@ -187,6 +206,8 @@ pub struct LampLook {
     pub glow: FixtureLook,
     /// A station's floor guide.
     pub guide: FixtureLook,
+    /// A hydroponics grow light.
+    pub grow: FixtureLook,
     /// A window in the station: the planet's light, the same at every hour.
     pub planetshine: FixtureLook,
     /// A station's warm lamp, a `light-lamp-` part: the one warm light in a
@@ -200,6 +221,12 @@ pub struct LampLook {
     /// cd/m², in the strips' colour of that shift. Low, so a room has the
     /// pools of its fixtures and dark between them, and lower by night.
     pub station_bounce: [f32; 2],
+    /// Further stops the exposure opens while the camera's section has no
+    /// power ([`StationDark`]): the eye adapts to the emergency light.
+    pub station_dark_ev: f32,
+    /// The bounce a station room keeps with its section's power off, cd/m²,
+    /// in the emergency light's red.
+    pub station_dark_bounce: f32,
 }
 
 impl LampLook {
@@ -232,13 +259,16 @@ impl LampLook {
         panel: station::PANEL,
         glow: station::GLOW,
         guide: station::GUIDE,
+        grow: station::GROW,
         planetshine: station::PLANETSHINE,
         accent: station::ACCENT,
         // Plain has no haze to lift its shadows and its tonemapper crushes
         // what is under a hundredth of white to black, so it opens the
         // furthest and keeps the most bounce: everything in it must read.
         station_ev: [3.2, 4.4],
-        station_bounce: [14.0, 5.0],
+        station_bounce: [16.0, 5.0],
+        station_dark_ev: 2.2,
+        station_dark_bounce: 8.0,
     };
 
     /// Pools of warm lamplight: a 2500 K pendant pointing down, fires that
@@ -257,10 +287,15 @@ impl LampLook {
         panel: station::PANEL,
         glow: station::GLOW,
         guide: station::GUIDE,
+        grow: station::GROW,
         planetshine: station::PLANETSHINE,
         accent: station::ACCENT,
+        // The bounce lifts the ceiling between the strips, which they do
+        // not light, out of the haze: at 7 it was a murk.
         station_ev: [2.0, 2.6],
-        station_bounce: [7.0, 2.2],
+        station_bounce: [13.0, 3.6],
+        station_dark_ev: 1.6,
+        station_dark_bounce: 4.5,
     };
 
     /// Soft pushed further: dimmer, redder lamps in narrower cones, and
@@ -279,12 +314,17 @@ impl LampLook {
         panel: station::PANEL,
         glow: station::GLOW,
         guide: station::GUIDE,
+        grow: station::GROW,
         planetshine: station::PLANETSHINE,
         accent: station::ACCENT,
         // A stop under soft, with less bounce: darker, and the pools of the
         // strips stand out further.
-        station_ev: [1.3, 1.9],
-        station_bounce: [4.5, 1.4],
+        // By night the eye opens further than soft's does: at 1.9 stops and
+        // a bounce of 1.4 a cabin's walls past the lamp's pool were black.
+        station_ev: [1.3, 2.5],
+        station_bounce: [8.0, 3.0],
+        station_dark_ev: 1.4,
+        station_dark_bounce: 3.0,
     };
 
     /// How `kind` shines.
@@ -302,6 +342,7 @@ impl LampLook {
             FixtureKind::Panel => &self.panel,
             FixtureKind::Glow => &self.glow,
             FixtureKind::Guide => &self.guide,
+            FixtureKind::Grow => &self.grow,
         }
     }
 
@@ -381,10 +422,56 @@ pub mod station {
         cone: Some((1.05, 0.35)),
         flicker: 0.0,
     };
+    /// A grow light: magenta-white, the red and blue a plant takes, in a cone
+    /// onto its rack's tiers. The plants keep their own day, so it is the
+    /// same on both shifts.
+    pub const GROW: FixtureLook = FixtureLook {
+        on: true,
+        colour: [[1.0, 0.55, 0.9], [1.0, 0.55, 0.9]],
+        lumens: [26_000.0, 26_000.0],
+        cone: Some((1.1, 0.55)),
+        flicker: 0.0,
+    };
+    /// How far a grow light reaches, metres: from under the service ceiling
+    /// to the deck in front of its rack.
+    pub const GROW_RANGE: f32 = 4.5;
     /// A guide with its section's power off: red, at every hour.
     pub const EMERGENCY: ([f32; 3], f32) = ([1.0, 0.08, 0.04], 800.0);
     /// How far a glow reaches, metres.
     pub const GLOW_RANGE: f32 = 1.5;
+
+    /// The station's one failing strip, a lived-in fault: the structure it
+    /// stands in and its id. It is the fourth strip of the works' corridor,
+    /// the second corridor on the walk.
+    pub const FAULTY_STRIP: (&str, &str) = ("station-works", "light-strip-corridor-4");
+    /// The share of the failing strip's light left in a drop-out.
+    pub const FAULT_DIM: f32 = 0.08;
+    /// How many steps of the clock a drop-out lasts: three sixtieths of a
+    /// second, a stutter and not a blink.
+    pub const FAULT_BURST: u64 = 3;
+    /// The share of bursts the failing strip drops out in.
+    pub const FAULT_SHARE: f64 = 0.02;
+    /// What the failing strip's bursts are counted from: chosen so the
+    /// step every still holds the clock at, `capture::SETTLE_STEPS`, is lit.
+    pub const FAULT_SALT: u64 = 3;
+
+    /// What the failing strip gives at `step` of `AshlarClock`, a factor on
+    /// its light: [`FAULT_DIM`] in one burst of [`FAULT_BURST`] steps in
+    /// fifty, chosen by a hash of the burst, and 1 otherwise. It follows the
+    /// clock and nothing else, so a held clock holds it, as a still, a
+    /// flicker check and a ghost hold theirs.
+    #[must_use]
+    pub fn fault(step: u64) -> f32 {
+        let mut x = (step / FAULT_BURST)
+            .wrapping_add(FAULT_SALT)
+            .wrapping_add(0x9e37_79b9_7f4a_7c15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^= x >> 31;
+        #[expect(clippy::cast_precision_loss, reason = "a hash to a share")]
+        let share = (x >> 11) as f64 / (1_u64 << 53) as f64;
+        if share < FAULT_SHARE { FAULT_DIM } else { 1.0 }
+    }
     /// How far a guide reaches, metres.
     pub const GUIDE_RANGE: f32 = 2.0;
 }
@@ -532,7 +619,7 @@ impl RoomLights {
             FixtureKind::Candle => self.candles,
             FixtureKind::Window => self.windows,
             FixtureKind::Street => self.streets,
-            FixtureKind::Glow => self.glows,
+            FixtureKind::Glow | FixtureKind::Grow => self.glows,
             FixtureKind::Guide => self.guides,
         }
     }
@@ -547,7 +634,7 @@ fn cap_group(kind: FixtureKind) -> usize {
         FixtureKind::Candle => 2,
         FixtureKind::Window => 3,
         FixtureKind::Street => 4,
-        FixtureKind::Glow => 5,
+        FixtureKind::Glow | FixtureKind::Grow => 5,
         FixtureKind::Guide => 6,
     }
 }
@@ -595,6 +682,12 @@ pub struct RoomFurniture(pub Vec<CookedInstance>);
 #[derive(Component, Clone, Copy, Debug)]
 pub struct LightsHung;
 
+/// Whether the camera stands in a station section with its power off, as
+/// [`adapt_exposure`] found it: the eye opens further, and the look's bounce
+/// is the emergency light's.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StationDark(pub bool);
+
 /// Whether the camera is inside a room now, with hysteresis.
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Indoors(pub bool);
@@ -637,6 +730,7 @@ pub fn plugin(app: &mut App) {
     app.init_resource::<RoomLights>()
         .init_resource::<Lamps>()
         .init_resource::<Indoors>()
+        .init_resource::<StationDark>()
         .init_resource::<RoomSight>()
         .init_resource::<SoftLamps>()
         .add_systems(
@@ -650,7 +744,53 @@ pub fn plugin(app: &mut App) {
             (hang_street_lights, light_streets)
                 .chain()
                 .after(TransformSystems::Propagate),
+        )
+        .add_systems(Update, station_clusters);
+}
+
+/// How deep the station camera's light clusters go, metres: past
+/// [`RoomLights::reach`], so every light drawn is in them.
+pub const STATION_CLUSTER_FAR: f32 = 48.0;
+
+/// The station camera's light clusters, to a fixed depth.
+///
+/// Bevy sizes the clusters by default to the farthest reach of the lights
+/// drawn, but never under the first slice's 5 m. In a small room with one
+/// light drawn, as the docking collar is, that reach can come to 5 m or
+/// less; the slices then have no depth between them, no fragment finds
+/// its cluster and the light lights nothing. A fixed far plane keeps them
+/// apart. The settlement keeps Bevy's default.
+pub fn station_clusters(
+    mut commands: Commands,
+    place: Option<Res<Place>>,
+    cameras: Query<(Entity, Option<&ClusterConfig>), With<SliceCamera>>,
+) {
+    if place.is_none_or(|place| *place != Place::Station) {
+        return;
+    }
+    for (camera, config) in &cameras {
+        let fixed = matches!(
+            config,
+            Some(ClusterConfig::FixedZ {
+                z_config: ClusterZConfig {
+                    far_z_mode: ClusterFarZMode::Constant(_),
+                    ..
+                },
+                ..
+            })
         );
+        if !fixed {
+            commands.entity(camera).insert(ClusterConfig::FixedZ {
+                total: 4096,
+                z_slices: 24,
+                z_config: ClusterZConfig {
+                    far_z_mode: ClusterFarZMode::Constant(STATION_CLUSTER_FAR),
+                    ..ClusterZConfig::default()
+                },
+                dynamic_resizing: true,
+            });
+        }
+    }
 }
 
 /// A lamp post's or a brazier's light in the open, a child of its
@@ -1150,8 +1290,8 @@ fn differs(a: f32, b: f32) -> bool {
 
 /// What `light` gives now, lumens and colour, flicker aside: its look's at
 /// the night factor `dark` and `storm` of the way into a storm, in `place`.
-/// A station light in a section with its power off is a dark strip or panel
-/// and a red guide.
+/// A station light in a section with its power off is dark, strip, panel,
+/// grow light and lamp alike, and a guide is red; a screen keeps its glow.
 fn shine_now(
     look: &LampLook,
     light: &RoomLight,
@@ -1162,7 +1302,7 @@ fn shine_now(
     let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
     let kind = light.fixture.kind;
     let shine = look.of_in(kind, place);
-    let mut lumens = mix(shine.lumens[0], shine.lumens[1], dark);
+    let mut lumens = mix(shine.lumens[0], shine.lumens[1], dark) * light.fixture.gain;
     let mut colour: [f32; 3] =
         std::array::from_fn(|k| mix(shine.colour[0][k], shine.colour[1][k], dark));
     if kind == FixtureKind::Window && place == Place::Settlement {
@@ -1175,7 +1315,9 @@ fn shine_now(
     }
     if place == Place::Station && !power.powers(&light.structure) {
         match kind {
-            FixtureKind::Strip | FixtureKind::Panel => lumens = 0.0,
+            FixtureKind::Strip | FixtureKind::Panel | FixtureKind::Grow | FixtureKind::Lamp => {
+                lumens = 0.0;
+            }
             FixtureKind::Guide => (colour, lumens) = station::EMERGENCY,
             _ => {}
         }
@@ -1438,7 +1580,24 @@ pub fn rank_lights(
 
     // The fires flicker on ashlar's clock, so a held still holds them.
     #[expect(clippy::cast_possible_truncation, reason = "seconds of play")]
-    let t = clock.map_or_else(|| time.elapsed_secs(), |clock| clock.seconds() as f32);
+    let t = clock
+        .as_ref()
+        .map_or_else(|| time.elapsed_secs(), |clock| clock.seconds() as f32);
+    // And the failing strip drops out on the same clock's steps.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "steps of play"
+    )]
+    let step = clock.as_ref().map_or_else(
+        || (time.elapsed_secs_f64() / f64::from(AshlarClock::STEP_SECONDS)) as u64,
+        |clock| clock.steps(),
+    );
+    let failing = |light: &RoomLight| {
+        place == Place::Station
+            && light.fixture.fault
+            && light.structure.contains(station::FAULTY_STRIP.0)
+    };
     let lamp_radius = soft_lamps.and_then(|soft| soft.0);
     for (index, (entity, light, point, spot, mut visibility, volumetric, soft)) in
         lights.iter_mut().enumerate()
@@ -1509,7 +1668,10 @@ pub fn rank_lights(
         }
         let [red, green, blue] = ranked[index].colour;
         let colour = Color::linear_rgb(red, green, blue);
-        let lumens = ranked[index].lumens * flicker(shine.flicker, t + light.phase);
+        let mut lumens = ranked[index].lumens * flicker(shine.flicker, t + light.phase);
+        if failing(light) {
+            lumens *= station::fault(step);
+        }
         let shadows = shadowed[index];
         let reach = range[index];
         if let Some(mut point) = point {
@@ -1563,6 +1725,7 @@ pub fn drawn_by_kind<'a>(
 /// fixed number of frames after it is placed.
 #[allow(
     clippy::too_many_arguments,
+    clippy::type_complexity,
     reason = "a Bevy system's parameters are its inputs"
 )]
 pub fn adapt_exposure(
@@ -1576,6 +1739,7 @@ pub fn adapt_exposure(
     roots: Query<&GlobalTransform>,
     lights: Query<&RoomLight>,
     place: Option<Res<Place>>,
+    (power, mut station_dark): (Option<Res<StationPower>>, ResMut<StationDark>),
 ) {
     let Some((camera, at, exposure)) = cameras.iter_mut().next() else {
         return;
@@ -1593,6 +1757,18 @@ pub fn adapt_exposure(
                 .is_ok_and(|root| inside(&light.room, local(root, &light.room, eye), margin))
         });
     indoors.set_if_neq(Indoors(now));
+    // The section the camera stands in, by the structure of a light of the
+    // room it is in, and whether that has power.
+    let dark = place == Place::Station
+        && power.as_deref().is_some_and(|power| {
+            lights.iter().any(|light| {
+                !power.powers(&light.structure)
+                    && roots
+                        .get(light.root)
+                        .is_ok_and(|root| inside(&light.room, local(root, &light.room, eye), 0.0))
+            })
+        });
+    station_dark.set_if_neq(StationDark(dark));
 
     let n = night_at(place, day.map_or(12.0, |day| day.hour));
     let [day_ev, night_ev] = match place {
@@ -1602,7 +1778,10 @@ pub fn adapt_exposure(
         // further; not so far that the night reads as the day.
         Place::Station => lamps.0.station_ev,
     };
-    let open = day_ev + (night_ev - day_ev) * n;
+    let mut open = day_ev + (night_ev - day_ev) * n;
+    if dark {
+        open += lamps.0.station_dark_ev;
+    }
     let target = if now { OUTDOOR_EV - open } else { OUTDOOR_EV };
     let Some(mut exposure) = exposure else {
         commands

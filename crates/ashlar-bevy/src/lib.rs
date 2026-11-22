@@ -60,6 +60,14 @@
 //! the film's grain, move by [`AshlarClock`](prelude::AshlarClock), which a
 //! still can settle and hold so it draws the same on every run.
 //!
+//! A place in space has [`space`], which is the atmosphere's counterpart: a
+//! dome of stars, a galactic band, a sun and an analytic planet, and the
+//! camera's environment light that sky gives. It takes no texture and has no
+//! time term, so stars do not twinkle and a still repeats. A game spawns
+//! [`space_dome_bundle`](prelude::space_dome_bundle) and
+//! [`space_environment_light`](prelude::space_environment_light) and the
+//! plugin does the rest; with no dome spawned, nothing draws.
+//!
 //! The *graph* half is a tool half, behind four features that are all off by
 //! default. `runtime-bake` bakes a [`ashlar::Surface::Graph`] into `Image`
 //! assets when the material is created (the `runtime_bake` module); `gpu-bake`

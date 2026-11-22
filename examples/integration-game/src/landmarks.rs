@@ -109,10 +109,10 @@ pub mod station {
     pub const DECK: f32 = 0.0;
     /// The rib pitch along the spine, metres.
     pub const BAY: f32 = 2.4;
-    /// World `[x, z]` where the player starts: at the west end of the hab
-    /// corridor.
-    pub const SPAWN: [f32; 2] = [0.9, 0.0];
-    /// Facing `+X`, east along the corridor.
+    /// World `[x, z]` where the player starts: in the docking collar, a step
+    /// in from the shuttle's hatch, so a walk begins by cycling the airlock.
+    pub const SPAWN: [f32; 2] = [-15.6, 0.0];
+    /// Facing `+X`, east along the spine at the airlock's outer door.
     pub const SPAWN_YAW: f32 = -std::f32::consts::FRAC_PI_2;
 
     /// How the doors stand for a still: as the content left them, all
@@ -304,10 +304,12 @@ pub mod station {
             10.0,
             Doors::Recipe,
         ),
+        // From the bridge's north viewport, north-west at the truss arm, its
+        // wing and the radiators over the planet.
         (
             "station-exterior",
-            [33.0, 4.3],
-            [22.0, 9.0, 6.0],
+            [33.0, 4.5],
+            [21.6, 3.5, 29.0],
             10.0,
             Doors::Recipe,
         ),

@@ -1,11 +1,16 @@
-//! What one chunk of the template's settlement costs to spawn, near and far,
-//! counted headless so the same files give the same numbers on every machine.
+//! What one chunk of one of the template's places costs to spawn, near and
+//! far, counted headless so the same files give the same numbers on every
+//! machine.
 //!
-//! `slice-stats <dir>`
+//! `slice-stats [--place settlement|station] <dir>`
 //!
-//! The run cooks the settlement with `integration_content::cook` into
-//! `<dir>/assets`, impostors on and no material copies, with its bakes and
-//! meshings cached under `target/budgets/slice-cache`. Then it opens an `App`
+//! The run cooks the place into `<dir>/assets` with no material copies, its
+//! bakes and meshings cached under `target/budgets/slice-cache`: the
+//! settlement, the default, with `integration_content::cook` and its
+//! impostors on, and the station with `integration_content::station::cook`.
+//! The settlement's figures go under `integration-settlement` and the
+//! station's, one chunk whose ground is its hull, under
+//! `integration-station`. Then it opens an `App`
 //! with `MinimalPlugins`, the asset server at `<dir>/assets` and
 //! `AshlarPlugin`, over a library in which every bound key is a plain colour,
 //! so no map is read.
@@ -59,8 +64,12 @@ use integration_content::{
     settlement::{FAR_DISTANCE, LOAD_DISTANCE},
 };
 
-/// The name `budgets.ron` holds the settlement's figures under.
-const WORLD: &str = "integration-settlement";
+/// The names `budgets.ron` holds the settlement's and the station's figures
+/// under.
+const SETTLEMENT: &str = "integration-settlement";
+const STATION: &str = "integration-station";
+
+const USAGE: &str = "usage: slice-stats [--place settlement|station] <dir>";
 
 /// Where the plain library is written, under the asset root.
 const PLAIN_LIBRARY: &str = "plain/library.materials.ron";
@@ -258,12 +267,27 @@ fn with_splat_layers(keys: &BTreeSet<String>, library: &MaterialLibrary) -> BTre
     reason = "the cook, the spawn and the per-chunk sums, in the order the run takes them"
 )]
 fn run() -> Result<()> {
+    let (mut place, mut dir) = (SETTLEMENT, None);
     let mut arguments = std::env::args().skip(1);
-    let dir = PathBuf::from(arguments.next().context("usage: slice-stats <dir>")?);
-    ensure!(arguments.next().is_none(), "usage: slice-stats <dir>");
+    while let Some(argument) = arguments.next() {
+        match argument.as_str() {
+            "--place" => {
+                place = match arguments.next().as_deref() {
+                    Some("settlement") => SETTLEMENT,
+                    Some("station") => STATION,
+                    other => bail!("--place wants settlement or station, not {other:?}\n{USAGE}"),
+                };
+            }
+            flag if flag.starts_with("--") => bail!("no option {flag}\n{USAGE}"),
+            path => {
+                ensure!(dir.is_none(), "one directory, not two\n{USAGE}");
+                dir = Some(PathBuf::from(path));
+            }
+        }
+    }
     // The asset server reads a relative root against the executable's
     // directory, not the working one.
-    let dir = std::path::absolute(&dir)?;
+    let dir = std::path::absolute(dir.context(USAGE)?)?;
     let assets = dir.join("assets");
     std::fs::create_dir_all(&assets)?;
 
@@ -272,16 +296,28 @@ fn run() -> Result<()> {
         .resolution(Some(512))
         .threads(NonZeroUsize::new(THREADS))
         .cache(Some(cache()));
-    let cooked = cook(
-        &content,
-        &CookOptions {
-            outputs: &[],
-            impostors: true,
-        },
-    )
-    .context("cooking the settlement")?;
+    let (cooked, (_, definitions)) = if place == STATION {
+        let jobs = NonZeroUsize::new(THREADS).context("no threads")?;
+        (
+            integration_content::station::cook(&content, &[], jobs)
+                .context("cooking the station")?,
+            integration_content::station::palette::materials(),
+        )
+    } else {
+        (
+            cook(
+                &content,
+                &CookOptions {
+                    outputs: &[],
+                    impostors: true,
+                },
+            )
+            .context("cooking the settlement")?,
+            integration_content::materials(),
+        )
+    };
     eprintln!(
-        "slice-stats: cooked {} chunks in {:.1} s",
+        "slice-stats: cooked {place}'s {} chunks in {:.1} s",
         cooked.world.manifest.chunks.len(),
         started.elapsed().as_secs_f64()
     );
@@ -289,7 +325,6 @@ fn run() -> Result<()> {
     std::fs::create_dir_all(plain.parent().context("a library path with no directory")?)?;
     std::fs::write(&plain, ron::to_string(&plain_library(&cooked.bound))?)?;
 
-    let (_, definitions) = integration_content::materials();
     let mut files = BTreeMap::new();
     for path in manifest_files(&cooked.world) {
         let bytes = std::fs::read(assets.join(&path)).with_context(|| format!("reading {path}"))?;
@@ -405,7 +440,7 @@ fn run() -> Result<()> {
         worst_far = worst_far.max(far);
     }
     let out = ChunksFile {
-        world: WORLD.to_owned(),
+        world: place.to_owned(),
         chunks: cooked.world.manifest.chunks.len() as u64,
         near: worst_near,
         far: worst_far,

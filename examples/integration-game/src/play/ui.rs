@@ -327,18 +327,14 @@ pub fn label_hints(aimed: &Aimed) -> Vec<(String, Color)> {
     let thing = &aimed.thing;
     let mut lines: Vec<Vec<(String, Color)>> = Vec::new();
     let use_key = |verb: &str| coloured(&format!("[E] {verb}"), DIM);
-    match thing.act {
-        Some(Act::Open) => lines.push(use_key("Open")),
-        Some(Act::Close) => lines.push(use_key("Close")),
-        Some(Act::Locked) => {
-            lines.push(vec![("Locked".to_owned(), WARN)]);
-            lines.push(use_key("Try"));
-        }
-        Some(Act::Unlock) => lines.push(use_key("Unlock")),
-        Some(Act::Search) => lines.push(use_key("Search")),
-        Some(Act::Read(_)) => lines.push(use_key("Read")),
-        Some(Act::Take(_)) => lines.push(use_key("Take")),
-        None => {}
+    if let Some((verb, keyed)) = super::station::hint(thing) {
+        lines.push(if keyed {
+            use_key(verb)
+        } else {
+            vec![(verb.to_owned(), DIM)]
+        });
+    } else {
+        lines.extend(act_hint(thing.act, use_key));
     }
     if thing.strike && aimed.distance <= STRIKE_REACH {
         lines.push(coloured("[LMB] Strike", DIM));
@@ -351,6 +347,23 @@ pub fn label_hints(aimed: &Aimed) -> Vec<(String, Color)> {
         parts.extend(line);
     }
     parts
+}
+
+/// The hint lines for what `E` does, `use_key` making an `[E] verb` line.
+fn act_hint(
+    act: Option<Act>,
+    use_key: impl Fn(&str) -> Vec<(String, Color)>,
+) -> Vec<Vec<(String, Color)>> {
+    match act {
+        Some(Act::Open) => vec![use_key("Open")],
+        Some(Act::Close) => vec![use_key("Close")],
+        Some(Act::Locked) => vec![vec![("Locked".to_owned(), WARN)], use_key("Try")],
+        Some(Act::Unlock) => vec![use_key("Unlock")],
+        Some(Act::Search) => vec![use_key("Search")],
+        Some(Act::Read(_)) => vec![use_key("Read")],
+        Some(Act::Take(_)) => vec![use_key("Take")],
+        None => Vec::new(),
+    }
 }
 
 /// "Day 2, 21:30": the day and the hour, to the minute it has reached.

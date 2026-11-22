@@ -11,6 +11,7 @@ use ashlar::{
     ValidationError,
 };
 use ashlar_cloth::{CushionSpec, Dent, cushion};
+use glam::DQuat;
 
 use super::{bevelled, boxed, rod_z, rounded, solid, tuned};
 
@@ -245,6 +246,104 @@ pub fn hooks(id: &str, count: u32) -> Result<Part, ValidationError> {
         .build()
 }
 
+/// The kit bag's body: across, up and how thick it is in the middle.
+pub const BAG: [f64; 3] = [0.36, 0.44, 0.16];
+
+/// A kit bag hung by its strap from the hook at `peg` (`[x, y]` on a rail
+/// of [`hooks`], in the same wall frame): a stuffed canvas body slumped
+/// against the wall, a flap over its mouth held by two straps with buckles,
+/// and the carrying strap looped over the hook. A jacket of two flat sheets
+/// read as a tarp; a bag's bulk and straps read at a glance.
+///
+/// # Errors
+///
+/// What the part or its cushion refuses.
+pub fn bag(id: &str, peg: [f64; 2]) -> Result<Part, ValidationError> {
+    let [w, h, t] = BAG;
+    let [x, hook] = peg;
+    let top = hook - 0.12;
+    let mid = top - h * 0.5;
+    // A cushion stood on its edge: its thickness out from the wall, its
+    // plan's depth down the wall.
+    let upright = |y: f64, z: f64| {
+        Pose::at([x, y, z]).rotated(DQuat::from_rotation_x(std::f64::consts::FRAC_PI_2))
+    };
+    let (body, _) = cushion(&CushionSpec {
+        size: [w, h],
+        corner: 0.06,
+        height: t,
+        edge: 0.07,
+        fullness: 0.55,
+        pinch: 0.25,
+        dents: vec![Dent {
+            at: [0.05, 0.1],
+            radius: 0.12,
+            depth: 0.025,
+        }],
+        resolution: 0.018,
+        wrinkle: 0.005,
+        seed: 11,
+        ..CushionSpec::default()
+    })?;
+    let (flap, _) = cushion(&CushionSpec {
+        size: [w - 0.03, 0.16],
+        corner: 0.04,
+        height: 0.018,
+        edge: 0.012,
+        fullness: 0.8,
+        pinch: 0.0,
+        resolution: 0.02,
+        wrinkle: 0.002,
+        seed: 12,
+        ..CushionSpec::default()
+    })?;
+    // The flap lies over the top of the body's face, where it is about as
+    // thick as its middle.
+    let face = 0.012 + t * 0.82;
+    let strap = Geometry::sweep(
+        super::circle(0.007, 8),
+        [
+            [x - w * 0.32, top - 0.03, 0.04],
+            [x - 0.02, hook + 0.035, 0.075],
+            [x + 0.02, hook + 0.035, 0.075],
+            [x + w * 0.32, top - 0.03, 0.04],
+        ],
+    );
+    let mut ties = Vec::new();
+    let mut buckles = Vec::new();
+    for side in [-1.0, 1.0] {
+        let bx = x + side * w * 0.22;
+        ties.push(boxed(
+            [bx - 0.016, top - 0.2, face - 0.004],
+            [bx + 0.016, top - 0.02, face + 0.022],
+        ));
+        buckles.push(bevelled(
+            [bx - 0.022, top - 0.17, face + 0.018],
+            [bx + 0.022, top - 0.135, face + 0.028],
+            0.003,
+        ));
+    }
+    Part::builder(id)
+        .element(
+            Element::new("body", body.placed(upright(mid, 0.012)), "cushion")
+                .uv(UvMode::Intrinsic)
+                .interior(),
+        )
+        .element(
+            Element::new(
+                "flap",
+                flap.placed(upright(top - 0.07, face - 0.012)),
+                "cushion",
+            )
+            .uv(UvMode::Intrinsic)
+            .interior(),
+        )
+        .element(Element::new("strap", strap, "cable-black").interior())
+        .element(Element::new("ties", Geometry::union_all(ties), "cable-black").interior())
+        .element(Element::new("buckles", Geometry::union_all(buckles), "rib").interior())
+        .build()
+}
+
 /// One of each fitting.
 ///
 /// # Errors
@@ -255,6 +354,7 @@ pub fn parts() -> Result<Vec<Part>, ValidationError> {
         fold_desk("station:fold-desk")?,
         shelf("station:shelf")?,
         hooks("station:hooks", 3)?,
+        bag("station:bag", [-0.1, HOOKS[0]])?,
     ])
 }
 

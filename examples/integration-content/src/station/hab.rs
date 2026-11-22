@@ -15,7 +15,7 @@ use ashlar::glam::DQuat;
 use ashlar::{
     BuildingBuilder, DoorSpec, Floorplan, Instance, Part, Pose, RoomSpec, StoreyPlan, WindowSpec,
 };
-use ashlar_showcase::scifi::station::{cabin, doors, structure, viewport};
+use ashlar_showcase::scifi::station::{cabin, doors, galley, structure, viewport};
 
 use super::Section;
 
@@ -105,17 +105,25 @@ const ROOMS: [Plan; 7] = [
 ];
 
 /// Every doorway: id, centre, width and height.
-pub const DOORS: [(&str, [f64; 2], f64, f64); 9] = [
+///
+/// The head is 2.25 m across, too narrow for a 1 m leaf to slide clear of a
+/// 1 m doorway, so its door is 0.8 m and stands west of the middle, its leaf
+/// sliding east into a housing inside the room.
+pub const DOORS: [(&str, [f64; 2], f64, f64); 8] = [
     ("bulkhead-west", [0.0, 0.0], 1.6, 2.2),
     ("bulkhead-east", [14.0, 0.0], 1.6, 2.2),
     ("cabin-1-door", [1.2, 1.2], 1.0, 2.1),
     ("cabin-2-door", [6.0, 1.2], 1.0, 2.1),
-    ("head-door", [8.4, 1.2], 1.0, 2.1),
+    ("head-door", [7.95, 1.2], 0.8, 2.1),
     ("stores-door", [10.8, 1.2], 1.2, 2.1),
     ("mess-arch", [3.6, -1.2], 1.8, 2.2),
     ("galley-door", [10.8, -1.2], 1.0, 2.1),
-    ("pass", [8.4, -3.2], 1.6, 2.1),
 ];
+
+/// The serving hatch from the galley to the mess: id, centre, width, height
+/// and sill. It is an opening over the galley's counter, not a doorway, so
+/// its sill clears the counter's upstand.
+pub const PASS: (&str, [f64; 2], [f64; 3]) = ("pass", [8.4, -3.2], [1.6, 1.0, 1.05]);
 
 /// Every viewport: id, centre, width, height and sill.
 pub const WINDOWS: [(&str, [f64; 2], [f64; 3]); 2] = [
@@ -137,7 +145,7 @@ pub fn plan() -> Floorplan {
     for (id, at, width, height) in DOORS {
         storey = storey.door(DoorSpec::new(id, at).size(width, height).with_casing(false));
     }
-    for (id, at, [width, height, sill]) in WINDOWS {
+    for (id, at, [width, height, sill]) in WINDOWS.into_iter().chain([PASS]) {
         storey = storey.window(
             WindowSpec::new(id, at)
                 .dimensions(width, height, sill)
@@ -381,7 +389,8 @@ fn corridor_walls(kit: &mut Kit) -> Result<()> {
 }
 
 /// The doors: the east bulkhead and its seal, the west back frame and its
-/// seal, cabin-1's hatch, and every other hatch fixed shut.
+/// seal, a sliding hatch into every room off the corridor and the mess's
+/// open arch.
 fn door_kit(kit: &mut Kit, west_built: bool, east_built: bool) -> Result<()> {
     let west = yaw(-FRAC_PI_2);
     let east = yaw(FRAC_PI_2);
@@ -417,60 +426,51 @@ fn door_kit(kit: &mut Kit, west_built: bool, east_built: bool) -> Result<()> {
         side,
         sliding,
     };
-    kit.add(
-        "door-cabin-1-door",
-        doors::hatch(
-            "station-hab:hatch-cabin-1",
-            "cabin-1-door",
-            half,
-            hatch(1.0, 1.1, 1.0, true),
-        )?,
-        Pose::at([1.2, 0.0, 1.2]),
-    );
+    // Every room's hatch slides into a housing on the room's side. The
+    // galley's is turned, so its room is to the south.
     for (id, at, spec, turned) in [
+        (
+            "cabin-1-door",
+            [1.2, 1.2],
+            hatch(1.0, 1.1, 1.0, true),
+            false,
+        ),
         (
             "cabin-2-door",
             [6.0, 1.2],
-            hatch(1.0, 1.1, -1.0, false),
+            hatch(1.0, 1.1, -1.0, true),
             false,
         ),
-        ("head-door", [8.4, 1.2], hatch(1.0, 0.55, 1.0, false), false),
+        ("head-door", [7.95, 1.2], hatch(0.8, 0.9, 1.0, true), false),
         (
             "stores-door",
             [10.8, 1.2],
-            hatch(1.2, 1.3, 1.0, false),
+            hatch(1.2, 1.3, 1.0, true),
             false,
         ),
         (
             "galley-door",
             [10.8, -1.2],
-            hatch(1.0, 1.1, 1.0, false),
+            hatch(1.0, 1.1, 1.0, true),
             true,
         ),
     ] {
-        let part = doors::hatch(&format!("station-hab:seal-{id}"), id, half, spec)?;
+        let room = id.trim_end_matches("-door");
+        let part = doors::hatch(&format!("station-hab:hatch-{room}"), id, half, spec)?;
         let pose = Pose::at([at[0], 0.0, at[1]]).rotated(yaw(if turned { PI } else { 0.0 }));
-        kit.add(format!("seal-{id}"), part, pose);
+        kit.add(format!("door-{id}"), part, pose);
     }
     kit.add(
         "arch-mess-arch",
         doors::arch_frame("station:arch-frame", 1.8, 2.2, half)?,
         Pose::at([3.6, 0.0, -1.2]).rotated(yaw(PI)),
     );
-    // The mess is bare until it is dressed, and the arch stands in the
-    // corridor's first view, so it is shut behind the arch as the other bare
-    // rooms' hatches are. Dressing the mess takes this out.
-    kit.add(
-        "seal-mess-arch",
-        doors::arch_seal("station:arch-seal", 1.8, 2.2, half)?,
-        Pose::at([3.6, 0.0, -1.2]).rotated(yaw(PI)),
-    );
     Ok(())
 }
 
-/// The rooms' fittings and lights: viewports, the cabin's rib, desk, shelf
-/// and hooks, a ceiling panel in every other room off the corridor, and the
-/// cabin's own lights.
+/// The rooms' fittings and lights: viewports, a ceiling panel in the head,
+/// the stores, the mess and the galley, each cabin's fittings and lights,
+/// and the service rooms' kit.
 fn room_kit(kit: &mut Kit) -> Result<()> {
     let view = viewport::viewport("station:viewport", [1.4, 0.8], super::hull::EXTERIOR_WALL)?;
     for (id, at, [_, height, sill]) in WINDOWS {
@@ -481,94 +481,428 @@ fn room_kit(kit: &mut Kit) -> Result<()> {
         );
     }
     let panel = structure::light_panel("station:light-panel")?;
-    for (room, at) in [
-        ("cabin-2", [5.4, 3.3]),
-        ("head", [8.4, 3.2]),
-        ("stores", [11.8, 3.2]),
-        ("mess", [4.2, -4.2]),
-        ("galley", [11.2, -3.2]),
+    for (id, at) in [
+        ("head-1", [8.4, 3.6]),
+        ("stores-1", [11.8, 3.0]),
+        ("mess-1", [4.0, -3.4]),
+        ("mess-2", [2.0, -5.8]),
+        ("mess-3", [5.6, -5.8]),
+        ("galley-1", [11.2, -3.2]),
     ] {
         kit.add(
-            format!("light-panel-{room}-1"),
+            format!("light-panel-{id}"),
             panel.clone(),
             Pose::at([at[0], CLEAR - 0.05, at[1]]),
         );
     }
-    // Cabin-1: a rib across it, the desk on its east wall, the shelf over
-    // it, the hooks by the door, a grille low on the south wall.
-    let east = 3.6 - PARTITION * 0.5;
-    let cabin_half = east * 0.5;
+    for cabin in &CABINS {
+        cabin_kit(kit, cabin)?;
+    }
+    galley_kit(kit)?;
+    mess_kit(kit)?;
+    head_kit(kit)?;
+    // A strip over the racks on the north wall, lighting their shelves.
     kit.add(
-        "rib-cabin-1",
-        structure::rib("station-hab:rib-cabin", cabin_half, CLEAR)?,
-        Pose::at([cabin_half, 0.0, 2.4]).rotated(yaw(FRAC_PI_2)),
-    );
-    let on_east = |z: f64| Pose::at([east, 0.0, z]).rotated(yaw(-FRAC_PI_2));
-    kit.add(
-        "desk-cabin-1",
-        cabin::fold_desk("station:fold-desk")?,
-        on_east(DESK_Z),
-    );
-    kit.add(
-        "light-glow-cabin-1-1",
-        structure::light_glow("station:light-glow")?,
-        on_east(DESK_Z).compose(Pose::at([0.0, cabin::DESK[2] + 0.5, 0.046])),
-    );
-    kit.add(
-        "shelf-cabin-1",
-        cabin::shelf("station:shelf")?,
-        on_east(DESK_Z),
-    );
-    // A jacket is 0.9 m of cloth, so its hooks go on the free run of the
-    // east wall between the desk and the locker.
-    kit.add(
-        "hooks-cabin-1",
-        cabin::hooks("station:hooks", 2)?,
-        on_east(HOOKS_Z),
-    );
-    kit.add(
-        "grille-cabin-1-1",
-        structure::grille("station:grille")?,
-        Pose::at([1.8, 0.0, 5.2]).rotated(yaw(PI)),
-    );
-    cabin_lights(kit, east)
-}
-
-/// Cabin-1's lights, each where it is seen from the door: a strip on the
-/// north wall over the viewport, a short one under the shelf over the desk,
-/// the engineer's warm reading lamp on the west wall over her pillow, clear
-/// of the bunk's head shelf, and a floor guide beside the bunk for the
-/// night.
-fn cabin_lights(kit: &mut Kit, east: f64) -> Result<()> {
-    let north = 5.2;
-    kit.add(
-        "light-strip-cabin-1-1",
+        "light-strip-stores-1",
         structure::light_strip("station:light-strip")?,
-        Pose::at([1.8, 2.45, north - 0.042]),
-    );
-    let [_, depth, top] = cabin::SHELF;
-    kit.add(
-        "light-strip-cabin-1-2",
-        structure::light_strip_of("station:light-strip-short", 0.6)?,
-        Pose::at([east - depth * 0.55, top - 0.025 - 0.035, DESK_Z]).rotated(yaw(FRAC_PI_2)),
+        Pose::at([11.65, 2.45, 5.2 - 0.042]),
     );
     kit.add(
-        "light-lamp-cabin-1-1",
-        structure::light_lamp("station:light-lamp")?,
-        Pose::at([0.0, 1.3, 4.62]).rotated(yaw(FRAC_PI_2)),
-    );
-    kit.add(
-        "light-guide-cabin-1-1",
-        structure::light_guide("station:light-guide")?,
-        Pose::at([1.12, 0.16, north]).rotated(yaw(PI)),
+        "tools-stores-1",
+        galley::tool_board("station-hab:tool-board", 1.6)?,
+        Pose::at([STORES_WEST, 0.0, 3.2]).rotated(yaw(FRAC_PI_2)),
     );
     Ok(())
 }
 
-/// The desk's middle along cabin-1's east wall.
+/// A cabin's walls and where its fittings go: its id, its west and east
+/// wall faces, whether the desk is on the east wall (the bunk on the west)
+/// and the middle of its viewport.
+pub struct Cabin {
+    /// The room's id.
+    pub id: &'static str,
+    /// The west wall's face.
+    pub west: f64,
+    /// The east wall's face.
+    pub east: f64,
+    /// Whether the desk is on the east wall and the bunk on the west.
+    pub desk_east: bool,
+    /// The middle of the viewport along the north wall.
+    pub view: f64,
+}
+
+impl Cabin {
+    /// The face of the wall the desk, shelf and hooks hang on.
+    #[must_use]
+    pub const fn desk_wall(&self) -> f64 {
+        if self.desk_east { self.east } else { self.west }
+    }
+
+    /// The face of the wall the bunk stands against.
+    #[must_use]
+    pub const fn bunk_wall(&self) -> f64 {
+        if self.desk_east { self.west } else { self.east }
+    }
+
+    /// `+1` when the room lies towards `+X` of the desk's wall, `-1` when
+    /// towards `-X`.
+    #[must_use]
+    pub const fn inward(&self) -> f64 {
+        if self.desk_east { -1.0 } else { 1.0 }
+    }
+
+    /// The turn that faces a piece on the desk's wall into the room.
+    const fn desk_turn(&self) -> f64 {
+        if self.desk_east {
+            -FRAC_PI_2
+        } else {
+            FRAC_PI_2
+        }
+    }
+}
+
+/// The two cabins: the engineer's, desk on the east wall, and the
+/// botanist's, its mirror, desk on the west wall.
+pub const CABINS: [Cabin; 2] = [
+    Cabin {
+        id: "cabin-1",
+        west: 0.0,
+        east: 3.6 - PARTITION * 0.5,
+        desk_east: true,
+        view: 1.8,
+    },
+    Cabin {
+        id: "cabin-2",
+        west: 3.6 + PARTITION * 0.5,
+        east: 7.2 - PARTITION * 0.5,
+        desk_east: false,
+        view: 5.4,
+    },
+];
+
+/// The stores' west wall face.
+pub const STORES_WEST: f64 = 9.6 + PARTITION * 0.5;
+
+/// A cabin's fittings and lights: a rib across it, the desk with its
+/// screen, the shelf over it and the hooks on its wall, a grille low under
+/// the viewport, and the lights each seen from the door: a strip over the
+/// viewport, a short one under the shelf over the desk, a warm reading lamp
+/// over the pillow clear of the bunk's head shelf, and a floor guide beside
+/// the bunk for the night.
+fn cabin_kit(kit: &mut Kit, cabin: &Cabin) -> Result<()> {
+    let id = cabin.id;
+    let half = (cabin.east - cabin.west) * 0.5;
+    kit.add(
+        format!("rib-{id}"),
+        structure::rib(&format!("station-hab:rib-{id}"), half, CLEAR)?,
+        Pose::at([cabin.west + half, 0.0, 2.4]).rotated(yaw(FRAC_PI_2)),
+    );
+    let wall = cabin.desk_wall();
+    let on_wall = |z: f64| Pose::at([wall, 0.0, z]).rotated(yaw(cabin.desk_turn()));
+    kit.add(
+        format!("desk-{id}"),
+        cabin::fold_desk("station:fold-desk")?,
+        on_wall(DESK_Z),
+    );
+    kit.add(
+        format!("light-glow-{id}-1"),
+        structure::light_glow("station:light-glow")?,
+        on_wall(DESK_Z).compose(Pose::at([0.0, cabin::DESK[2] + 0.5, 0.046])),
+    );
+    kit.add(
+        format!("shelf-{id}"),
+        cabin::shelf("station:shelf")?,
+        on_wall(DESK_Z),
+    );
+    // What hangs is 0.3 to 0.9 m of cloth or bag, so the hooks go on the free
+    // run of the desk's wall between the desk and the locker.
+    kit.add(
+        format!("hooks-{id}"),
+        cabin::hooks("station:hooks", 2)?,
+        on_wall(HOOKS_Z),
+    );
+    // A kit bag on the first hook; the second is free.
+    kit.add(
+        format!("bag-{id}"),
+        cabin::bag("station:bag", [-0.1, cabin::HOOKS[0]])?,
+        on_wall(HOOKS_Z),
+    );
+    let north = 5.2;
+    kit.add(
+        format!("grille-{id}-1"),
+        structure::grille("station:grille")?,
+        Pose::at([cabin.view, 0.0, north]).rotated(yaw(PI)),
+    );
+    kit.add(
+        format!("light-strip-{id}-1"),
+        structure::light_strip("station:light-strip")?,
+        Pose::at([cabin.view, 2.45, north - 0.042]),
+    );
+    let [_, depth, top] = cabin::SHELF;
+    kit.add(
+        format!("light-strip-{id}-2"),
+        structure::light_strip_of("station:light-strip-short", 0.6)?,
+        Pose::at([
+            wall + cabin.inward() * depth * 0.55,
+            top - 0.025 - 0.035,
+            DESK_Z,
+        ])
+        .rotated(yaw(FRAC_PI_2)),
+    );
+    let bunk = cabin.bunk_wall();
+    kit.add(
+        format!("light-lamp-{id}-1"),
+        structure::light_lamp("station:light-lamp")?,
+        Pose::at([bunk, 1.3, 4.62]).rotated(yaw(-cabin.desk_turn())),
+    );
+    kit.add(
+        format!("light-guide-{id}-1"),
+        structure::light_guide("station:light-guide")?,
+        Pose::at([bunk - cabin.inward() * 1.12, 0.16, north]).rotated(yaw(PI)),
+    );
+    Ok(())
+}
+
+/// The galley's south wall face.
+const GALLEY_SOUTH: f64 = -5.2;
+/// The galley's east wall face.
+const GALLEY_EAST: f64 = 14.0;
+/// The galley's west wall face, on the pass.
+const GALLEY_WEST: f64 = 8.4 + PARTITION * 0.5;
+/// The mess's north wall face.
+const MESS_NORTH: f64 = -1.2 - PARTITION * 0.5;
+
+/// Where the galley's long counter runs along its south wall: its middle,
+/// its length and the sink's offset along it.
+pub const GALLEY_COUNTER: [f64; 3] = [10.2, 3.3, -0.5];
+/// The dispenser counter's middle along the galley's east wall.
+pub const DISPENSER_Z: f64 = -2.95;
+
+/// The galley: the long counter with its sink under overhead lockers and a
+/// strip light, the oven stack beside it, the cold store and the dispenser
+/// counter on the east wall, and a counter under the pass.
+fn galley_kit(kit: &mut Kit) -> Result<()> {
+    let [middle, length, sink] = GALLEY_COUNTER;
+    let south = Pose::at([middle, 0.0, GALLEY_SOUTH]);
+    kit.add(
+        "counter-galley-1",
+        galley::counter("station-hab:counter-sink", length, Some(sink))?,
+        south,
+    );
+    kit.add(
+        "lockers-galley-1",
+        galley::lockers("station-hab:lockers-galley", length)?,
+        south,
+    );
+    kit.add(
+        "light-strip-galley-1",
+        structure::light_strip_of("station:light-strip-1200", 1.2)?,
+        Pose::at([middle, galley::LOCKER[0] - 0.055, GALLEY_SOUTH + 0.26]),
+    );
+    kit.add(
+        "oven-galley-1",
+        galley::oven("station:oven")?,
+        Pose::at([
+            middle + length * 0.5 + 0.05 + galley::OVEN[0] * 0.5,
+            0.0,
+            GALLEY_SOUTH,
+        ]),
+    );
+    let east = |z: f64| Pose::at([GALLEY_EAST, 0.0, z]).rotated(yaw(-FRAC_PI_2));
+    kit.add(
+        "cold-store-galley-1",
+        galley::cold_store("station:cold-store")?,
+        east(-4.35),
+    );
+    kit.add(
+        "counter-galley-2",
+        galley::counter("station-hab:counter-1200", 1.2, None)?,
+        east(DISPENSER_Z),
+    );
+    kit.add(
+        "dispenser-galley-1",
+        galley::dispenser("station:dispenser")?,
+        east(DISPENSER_Z - 0.3).compose(Pose::at([0.0, galley::COUNTER[0], 0.0])),
+    );
+    // A strip over the dispenser and the cold store on the east wall.
+    kit.add(
+        "light-strip-galley-2",
+        structure::light_strip("station:light-strip")?,
+        east(-3.6).compose(Pose::at([0.0, 2.45, 0.042])),
+    );
+    kit.add(
+        "counter-galley-3",
+        galley::counter("station-hab:counter-2000", 2.0, None)?,
+        Pose::at([GALLEY_WEST, 0.0, PASS.1[1]]).rotated(yaw(FRAC_PI_2)),
+    );
+    Ok(())
+}
+
+/// The mess's tables, against the south wall.
+pub const MESS_TABLES: [[f64; 2]; 2] = [[2.0, -6.29], [5.6, -6.29]];
+
+/// The mess: two tables against the south wall, a sideboard under lockers
+/// on the north wall east of the arch with a strip under them, and a
+/// counter on the west wall under the wall screen that shows the planet.
+fn mess_kit(kit: &mut Kit) -> Result<()> {
+    let table = galley::table("station-hab:mess-table", 1.8)?;
+    for (k, [x, z]) in MESS_TABLES.into_iter().enumerate() {
+        kit.add(
+            format!("table-mess-{}", k + 1),
+            table.clone(),
+            Pose::at([x, 0.0, z]).rotated(yaw(FRAC_PI_2)),
+        );
+    }
+    let north = Pose::at([6.25, 0.0, MESS_NORTH]).rotated(yaw(PI));
+    kit.add(
+        "counter-mess-1",
+        galley::counter("station-hab:counter-3000", 3.0, None)?,
+        north,
+    );
+    kit.add(
+        "lockers-mess-1",
+        galley::lockers("station-hab:lockers-mess", 3.0)?,
+        north,
+    );
+    kit.add(
+        "light-strip-mess-1",
+        structure::light_strip_of("station:light-strip-1200", 1.2)?,
+        north.compose(Pose::at([0.0, galley::LOCKER[0] - 0.055, 0.26])),
+    );
+    // Night guides low on the walls, on the west wall by the lockers and on
+    // the east wall under the pass.
+    let guide = structure::light_guide("station:light-guide")?;
+    kit.add(
+        "light-guide-mess-1",
+        guide.clone(),
+        Pose::at([0.0, 0.16, -2.98]).rotated(yaw(FRAC_PI_2)),
+    );
+    kit.add(
+        "light-guide-mess-2",
+        guide,
+        Pose::at([8.4 - PARTITION * 0.5, 0.16, -5.1]).rotated(yaw(-FRAC_PI_2)),
+    );
+    let west = Pose::at([0.0, 0.0, -4.4]).rotated(yaw(FRAC_PI_2));
+    kit.add(
+        "counter-mess-2",
+        galley::counter("station-hab:counter-2400", 2.4, None)?,
+        west,
+    );
+    kit.add(
+        "screen-mess-1",
+        galley::wall_screen("station:wall-screen", [1.2, 0.7])?,
+        west.compose(Pose::at([0.0, 1.3, 0.0])),
+    );
+    kit.add(
+        "light-glow-mess-1",
+        structure::light_glow("station:light-glow")?,
+        west.compose(Pose::at([0.0, 1.65, 0.05])),
+    );
+    Ok(())
+}
+
+/// The head: the wash unit on the east wall under a strip, the toilet on the
+/// north wall, and the first-aid cabinet and the towel rail on the west.
+fn head_kit(kit: &mut Kit) -> Result<()> {
+    let (west, east) = (7.2 + PARTITION * 0.5, 9.6 - PARTITION * 0.5);
+    let wash = Pose::at([east, 0.0, 3.2]).rotated(yaw(-FRAC_PI_2));
+    kit.add("wash-head-1", galley::wash_unit("station:wash-unit")?, wash);
+    kit.add(
+        "light-strip-head-1",
+        structure::light_strip_of("station:light-strip-short", 0.6)?,
+        wash.compose(Pose::at([0.0, 1.95, 0.07])),
+    );
+    kit.add(
+        "toilet-head-1",
+        galley::toilet("station:toilet")?,
+        Pose::at([8.4, 0.0, 5.2]).rotated(yaw(PI)),
+    );
+    let on_west = |z: f64| Pose::at([west, 0.0, z]).rotated(yaw(FRAC_PI_2));
+    kit.add(
+        "first-aid-head-1",
+        galley::first_aid("station:first-aid")?,
+        on_west(2.9),
+    );
+    kit.add(
+        "towels-head-1",
+        galley::towel_rail("station:towel-rail")?,
+        on_west(4.2),
+    );
+    Ok(())
+}
+
+/// The desk's middle along its cabin's wall.
 pub const DESK_Z: f64 = 3.1;
-/// The hooks' middle along cabin-1's east wall.
+/// The hooks' middle along their cabin's wall.
 pub const HOOKS_Z: f64 = 4.15;
+
+/// Whether `point` lies inside `ring`, by the crossings of a ray along `+X`.
+fn in_ring(ring: &[[f64; 2]], point: [f64; 2]) -> bool {
+    let mut inside = false;
+    for (k, a) in ring.iter().enumerate() {
+        let b = ring[(k + 1) % ring.len()];
+        if (a[1] > point[1]) != (b[1] > point[1]) {
+            let x = a[0] + (point[1] - a[1]) / (b[1] - a[1]) * (b[0] - a[0]);
+            if point[0] < x {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+/// A kick plate along the foot of every wall of every room, broken at its
+/// doorways. The deck's dirt and the scuffs of boots gather there, which a
+/// wall panel's own dirt, repeating with its panels, does not show.
+fn kick_plates(kit: &mut Kit, rooms: &[ashlar::furnish::FurnishRoom]) -> Result<()> {
+    let mut count = 0;
+    for room in rooms {
+        let ring = &room.ring;
+        for (k, a) in ring.iter().enumerate() {
+            let b = ring[(k + 1) % ring.len()];
+            let along = [b[0] - a[0], b[1] - a[1]];
+            let length = along[0].hypot(along[1]);
+            if length < 0.4 {
+                continue;
+            }
+            let dir = [along[0] / length, along[1] / length];
+            let mid = [f64::midpoint(a[0], b[0]), f64::midpoint(a[1], b[1])];
+            let mut normal = [-dir[1], dir[0]];
+            if !in_ring(ring, [mid[0] + normal[0] * 0.05, mid[1] + normal[1] * 0.05]) {
+                normal = [dir[1], -dir[0]];
+            }
+            // Each doorway on this wall, as a span along it.
+            let mut gaps: Vec<[f64; 2]> = room
+                .openings
+                .iter()
+                .filter(|o| o.door)
+                .filter_map(|o| {
+                    let off = [o.at[0] - a[0], o.at[1] - a[1]];
+                    let out = off[0] * normal[0] + off[1] * normal[1];
+                    let t = off[0] * dir[0] + off[1] * dir[1];
+                    (out.abs() < 0.2 && t > -0.1 && t < length + 0.1)
+                        .then_some([t - o.width * 0.5 - 0.05, t + o.width * 0.5 + 0.05])
+                })
+                .collect();
+            gaps.sort_by(|p, q| p[0].total_cmp(&q[0]));
+            for [from, to] in between([0.0, length], &gaps, 0.3) {
+                let size = to - from;
+                let t = f64::midpoint(from, to);
+                count += 1;
+                kit.add(
+                    format!("kick-{}-{count}", room.id),
+                    structure::kick(
+                        &format!("station-hab:kick-{}", (size * 1000.0).round()),
+                        size,
+                    )?,
+                    Pose::at([a[0] + dir[0] * t, room.floor, a[1] + dir[1] * t])
+                        .rotated(yaw(normal[0].atan2(normal[1]))),
+                );
+            }
+        }
+    }
+    Ok(())
+}
 
 /// The hab's shell with its kit and seals, before its things.
 ///
@@ -586,6 +920,7 @@ pub fn shell() -> Result<ashlar::Building> {
     corridor_walls(&mut kit)?;
     door_kit(&mut kit, west_built, east_built)?;
     room_kit(&mut kit)?;
+    kick_plates(&mut kit, &rooms()?)?;
     for (slot, key) in super::palette::bindings() {
         let builder = std::mem::replace(&mut kit.builder, ashlar::Building::builder("swap"));
         kit.builder = builder.material(slot, key);
@@ -595,15 +930,23 @@ pub fn shell() -> Result<ashlar::Building> {
 
 /// The hab's rooms as the furnisher reads them, each kind set by hand.
 ///
+/// The pass is left out of the mess's and the galley's openings. The hull
+/// rings every opening a room lists that is not a door as a viewport on the
+/// outside of its wall, and the pass is a hatch over a counter between two
+/// rooms, so it would hang a bezel in the galley.
+///
 /// # Errors
 ///
 /// What the plan refuses.
 pub fn rooms() -> Result<Vec<ashlar::furnish::FurnishRoom>> {
     let mut rooms = plan().furnishing_rooms()?;
+    let (_, [x, z], _) = PASS;
     for room in &mut rooms {
         if let Some(planned) = ROOMS.iter().find(|r| r.id == room.id) {
             room.kind = planned.kind;
         }
+        room.openings
+            .retain(|o| o.door || (o.at[0] - x).abs() > 0.2 || (o.at[1] - z).abs() > 0.2);
     }
     Ok(rooms)
 }

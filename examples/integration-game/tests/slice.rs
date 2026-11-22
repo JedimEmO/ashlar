@@ -644,7 +644,213 @@ fn the_tour_names_every_shot_once_and_the_new_ones() {
         .into_iter()
         .map(|shot| shot.name)
         .collect();
-    assert_eq!(ghosts, ["ghost-door", "ghost-turn", "ghost-motes"]);
+    assert_eq!(
+        ghosts,
+        [
+            "ghost-door",
+            "ghost-turn",
+            "ghost-motes",
+            "station-ghost-bulkhead"
+        ]
+    );
+}
+
+/// The station's two flicker shots have the design's ceiling of their own,
+/// 150: the corridor's measured 116 and the viewport's measured 5 pass it,
+/// and a pair one over it fails, as the settlement's do.
+#[test]
+fn the_station_s_flicker_shots_have_their_own_ceilings() {
+    use integration_game::capture::{
+        FLICKER_CEILING, FlickerFault, flicker_ceiling, judge_flicker, station_tour,
+    };
+    for (name, pairs, ceiling) in [
+        ("station-corridor", [15, 84, 116, 39], 150),
+        ("station-viewport", [0, 3, 5, 4], 150),
+    ] {
+        assert!(
+            station_tour().iter().any(|shot| shot.name == name),
+            "{name} is a station shot"
+        );
+        assert_eq!(flicker_ceiling(name), ceiling, "{name}");
+        let measured = pairs.into_iter().max().unwrap_or(0);
+        assert_eq!(judge_flicker(&pairs, ceiling), Ok(measured));
+        assert!(matches!(
+            judge_flicker(&[15, ceiling + 1, 40, 9], ceiling),
+            Err(FlickerFault::Over(_))
+        ));
+    }
+    // The settlement's default is its own, not the station's.
+    assert_eq!(flicker_ceiling("stone-kitchen"), FLICKER_CEILING);
+    assert_eq!(FLICKER_CEILING, 123);
+}
+
+/// The station's ghost shot is the hab's east bulkhead sliding open, seen
+/// from where `station-bulkhead` stands with the doors shut, under the
+/// cottage door's ceiling; a run takes only its own place's ghost shots.
+#[test]
+fn the_station_s_ghost_shot_is_its_bulkhead_and_only_the_station_takes_it() {
+    use integration_game::{
+        capture::{
+            STATION_GHOST_BULKHEAD, Shot, ghost_ceiling, ghost_tour, ghost_tour_in, in_place,
+            station_tour,
+        },
+        place::Place,
+    };
+    let station: Vec<Shot> = ghost_tour_in(Place::Station);
+    assert_eq!(station.len(), 1);
+    let ghost = &station[0];
+    assert_eq!(ghost.name, STATION_GHOST_BULKHEAD);
+    assert_eq!(ghost_ceiling(&ghost.name), ghost_ceiling("ghost-door"));
+    let bulkhead = station_tour()
+        .into_iter()
+        .find(|shot| shot.name == "station-bulkhead")
+        .expect("the bulkhead still");
+    assert_eq!(
+        (ghost.at, ghost.yaw, ghost.height),
+        (bulkhead.at, bulkhead.yaw, bulkhead.height)
+    );
+    assert_eq!(ghost.doors, Some(integration_game::capture::Doors::Shut));
+    assert_eq!(ghost.look.as_deref(), Some("soft"));
+    let settlement: Vec<String> = ghost_tour_in(Place::Settlement)
+        .into_iter()
+        .map(|shot| shot.name)
+        .collect();
+    assert_eq!(settlement, ["ghost-door", "ghost-turn", "ghost-motes"]);
+    let every: Vec<(Shot, std::path::PathBuf)> = ghost_tour()
+        .into_iter()
+        .chain(Shot::named("station-cabin"))
+        .map(|shot| {
+            let path = format!("{}.png", shot.name).into();
+            (shot, path)
+        })
+        .collect();
+    let names = |place| -> Vec<String> {
+        in_place(every.clone(), place)
+            .into_iter()
+            .map(|(shot, _)| shot.name)
+            .collect()
+    };
+    assert_eq!(
+        names(Place::Station),
+        [STATION_GHOST_BULKHEAD, "station-cabin"],
+        "the station drops the settlement's ghosts and keeps every still"
+    );
+    assert_eq!(
+        names(Place::Settlement),
+        ["ghost-door", "ghost-turn", "ghost-motes", "station-cabin"]
+    );
+}
+
+/// A door ghost opens the leaf nearest its doorway and every other leaf of
+/// its building that closes the same doorways near it: both of a bulkhead,
+/// not a hatch beside it, nor the far bulkhead of another doorway with the
+/// same portal index, nor a neighbouring building's leaf whose portal has
+/// the same index, and a lone hinge alone.
+#[test]
+fn a_door_ghost_opens_every_leaf_of_its_doorway() {
+    use integration_game::capture::{HAB_BULKHEAD, door_leaves_of};
+    let slider = || JointKind::Slider {
+        axis: Axis::X,
+        range: [0.0, 0.85],
+    };
+    let leaf = |id: &str, closes: Vec<usize>| AshlarJoint {
+        closes,
+        ..joint(id, slider())
+    };
+    let (a, b, hatch, far) = (
+        leaf("door-bulkhead-east/leaf-a", vec![3]),
+        leaf("door-bulkhead-east/leaf-b", vec![3]),
+        leaf("door-stores-door/leaf", vec![5]),
+        leaf("door-bulkhead-east/leaf-a", vec![3]),
+    );
+    let fixed = joint(
+        "light",
+        JointKind::Rotor {
+            axis: Axis::Y,
+            speed: 1.0,
+        },
+    );
+    let neighbour = leaf("door-hatch/leaf", vec![3]);
+    let joints = [
+        (Vec3::new(10.8, 1.0, 1.2), 0, &hatch),
+        (Vec3::new(14.0, 1.1, 0.41), 0, &b),
+        (Vec3::new(28.0, 1.1, -0.41), 0, &far),
+        (Vec3::new(14.0, 1.1, -0.41), 0, &a),
+        (Vec3::new(14.0, 2.6, 0.0), 0, &fixed),
+        (Vec3::new(14.6, 1.1, 1.2), 1, &neighbour),
+    ];
+    let mut found = door_leaves_of(&joints, HAB_BULKHEAD);
+    found.sort_unstable();
+    assert_eq!(found, [1, 3]);
+    let lone = joint("cottage/door", hinge());
+    assert_eq!(
+        door_leaves_of(&[(Vec3::ZERO, 0, &lone), (Vec3::X, 0, &lone)], [0.0, 0.0]),
+        [0],
+        "a joint that closes no doorway brings no other"
+    );
+    assert_eq!(
+        door_leaves_of(&[(Vec3::ZERO, 0, &fixed)], [0.0, 0.0]),
+        Vec::<usize>::new(),
+        "a rotor is no door"
+    );
+}
+
+/// The power-off shot throws the breaker and cuts the works and the hab;
+/// every other station shot has the power on and the breaker closed. A
+/// recipe shot puts a door back where it spawned and leaves a locker's
+/// hinge; a shot with its doors set leaves a door to the hold.
+#[test]
+fn a_station_shot_sets_the_power_and_the_recipe_s_doors() {
+    use integration_game::{
+        capture::{BREAKER, POWER_OFF_SHOTS, Shot, is_breaker, station_joint_at, station_power},
+        lights::StationPower,
+    };
+    assert_eq!(POWER_OFF_SHOTS, ["station-power-off"]);
+    let off = Shot::named("station-power-off").expect("the power-off still");
+    let cabin = Shot::named("station-cabin").expect("the cabin still");
+    let airlock = Shot::named("station-airlock").expect("the airlock still");
+    assert_eq!(
+        station_power(&off.name),
+        StationPower {
+            works: false,
+            hab: false
+        }
+    );
+    assert_eq!(station_power(&cabin.name), StationPower::default());
+    assert!(is_breaker(BREAKER) && is_breaker("station-works/breaker-works/breaker"));
+    assert!(!is_breaker("breaker-works/lid") && !is_breaker("my-breaker-works/breaker"));
+    let breaker = joint(
+        BREAKER,
+        JointKind::Hinge {
+            axis: Axis::X,
+            limits: [0.0, 1.2],
+        },
+    );
+    assert_eq!(station_joint_at(&off, &breaker, None), Some(1.2));
+    assert_eq!(station_joint_at(&cabin, &breaker, Some(1.2)), Some(0.0));
+    let door = AshlarJoint {
+        position: 0.85,
+        closes: vec![2],
+        ..joint(
+            "door-airlock-outer/leaf-a",
+            JointKind::Slider {
+                axis: Axis::X,
+                range: [0.0, 0.85],
+            },
+        )
+    };
+    assert_eq!(
+        airlock.doors, None,
+        "the airlock still takes the recipe's doors"
+    );
+    assert_eq!(station_joint_at(&airlock, &door, Some(0.0)), Some(0.0));
+    assert_eq!(
+        station_joint_at(&cabin, &door, Some(0.0)),
+        None,
+        "held open by its shot"
+    );
+    let locker = joint("cabin-1/locker/door-l", hinge());
+    assert_eq!(station_joint_at(&airlock, &locker, Some(0.0)), None);
 }
 
 #[test]

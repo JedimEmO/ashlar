@@ -56,6 +56,17 @@ pub const EXTERIOR: &str = "station-exterior";
 pub const DECK: f64 = 0.0;
 /// The rib pitch; doors stand in the middle of a bay.
 pub const BAY: f64 = 2.4;
+/// World `[x, z]` where the player starts: in the docking collar, a step in
+/// from the shuttle's hatch, so a walk begins by cycling the airlock. The
+/// game's `landmarks::station::SPAWN` is its twin.
+pub const SPAWN: [f64; 2] = [-15.6, 0.0];
+/// The way the player faces at the spawn, world `[x, z]`: east along the
+/// spine, at the airlock's outer door.
+pub const SPAWN_FACING: [f64; 2] = [1.0, 0.0];
+/// The spine from the spawn to the bridge, world `[x, z]`: down the middle
+/// of every section, through every bulkhead on the line `z = 0`, to the
+/// bridge's chart table, which stands on that line in front of the helm.
+pub const WALK: [[f64; 2]; 2] = [SPAWN, [30.2, 0.0]];
 /// The sky a station thing's file is baked as seeing: a room with a
 /// viewport or none, and fixtures for its light.
 pub const INDOOR_SKY: f32 = 0.02;
@@ -90,29 +101,31 @@ fn neighbours(id: &str) -> [Option<&'static str>; 2] {
     })
 }
 
-/// Which of the sections are built: a builder that answers `None` is not.
-fn built() -> Result<BTreeSet<&'static str>> {
-    let mut out = BTreeSet::new();
-    if dock::build()?.is_some() {
-        out.insert("station-dock");
+/// Which of the sections are built, from each module's `BUILT`, so asking
+/// builds nothing: a section's builder asks about its neighbours to choose its
+/// seals, and building them to answer would build each section several times
+/// a cook.
+fn built() -> BTreeSet<&'static str> {
+    let mut out = BTreeSet::from([hab::ID]);
+    for (key, is_built) in [
+        (dock::ID, dock::BUILT),
+        (works::ID, works::BUILT),
+        (bridge::ID, bridge::BUILT),
+    ] {
+        if is_built {
+            out.insert(key);
+        }
     }
-    out.insert("station-hab");
-    if works::build()?.is_some() {
-        out.insert("station-works");
-    }
-    if bridge::build()?.is_some() {
-        out.insert("station-bridge");
-    }
-    Ok(out)
+    out
 }
 
 /// Whether the section `id`'s neighbour on `side` (0 west, 1 east) is built.
 ///
 /// # Errors
 ///
-/// A neighbour's builder that refuses.
+/// None now; the `Result` stays so a section's builder keeps its `?`.
 pub fn neighbour_built(id: &str, side: usize) -> Result<bool> {
-    let built = built()?;
+    let built = built();
     Ok(neighbours(id)[side].is_some_and(|key| built.contains(key)))
 }
 
@@ -144,12 +157,16 @@ pub fn sections() -> Result<Vec<Section>> {
 ///
 /// As [`sections`], or a hull that does not build.
 pub fn structures() -> Result<BTreeMap<String, Building>> {
-    let sections = sections()?;
+    structures_of(&sections()?)
+}
+
+/// [`structures`] over sections already built.
+fn structures_of(sections: &[Section]) -> Result<BTreeMap<String, Building>> {
     let mut out: BTreeMap<String, Building> = sections
         .iter()
         .map(|section| (section.id.to_owned(), section.building.clone()))
         .collect();
-    out.insert(HULL.to_owned(), hull::build(&sections)?);
+    out.insert(HULL.to_owned(), hull::build(sections)?);
     if let Some(exterior) = exterior::build()? {
         out.insert(EXTERIOR.to_owned(), exterior);
     }
@@ -159,12 +176,15 @@ pub fn structures() -> Result<BTreeMap<String, Building>> {
 /// The keys [`structures`] answers, without building them.
 #[must_use]
 pub fn structure_keys() -> Vec<String> {
-    let mut keys: Vec<String> = built().map_or_else(
-        |_| vec!["station-hab".to_owned()],
-        |built| built.into_iter().map(str::to_owned).collect(),
-    );
+    // In the order `sections` answers them, west to east.
+    let built = built();
+    let mut keys: Vec<String> = SECTIONS
+        .iter()
+        .filter(|key| built.contains(*key))
+        .map(|key| (*key).to_owned())
+        .collect();
     keys.push(HULL.to_owned());
-    if exterior::build().is_ok_and(|built| built.is_some()) {
+    if exterior::BUILT {
         keys.push(EXTERIOR.to_owned());
     }
     keys
@@ -219,7 +239,7 @@ pub fn cook(
 ) -> Result<Cooked> {
     let started = std::time::Instant::now();
     let sections = sections()?;
-    let structures = structures()?;
+    let structures = structures_of(&sections)?;
     let built = started.elapsed();
     let Flattened {
         structures,
@@ -348,21 +368,43 @@ pub fn cook_sections(
     Ok((paths, written_things))
 }
 
-/// Cook each of `structures` to [`structure_path`], `jobs` at once.
+/// The ladder the structure keyed `key` is cooked with: the exterior's
+/// own, [`exterior::ladder`], and [`ashlar::LodPolicy::ladder`] for every
+/// other.
+#[must_use]
+pub fn ladder_of(key: &str) -> Vec<ashlar::LodPolicy> {
+    if key == EXTERIOR {
+        exterior::ladder()
+    } else {
+        ashlar::LodPolicy::ladder()
+    }
+}
+
+/// Cook each of `structures` to [`structure_path`], `jobs` at once, each
+/// with its [`ladder_of`].
 fn write(
     content: &Content,
     structures: &BTreeMap<String, Building>,
     jobs: NonZeroUsize,
 ) -> Result<Vec<(String, usize)>> {
-    let ladder = ashlar::LodPolicy::ladder();
-    let work: Vec<(String, Building)> = structures
-        .iter()
-        .map(|(key, building)| (structure_path(key), building.clone()))
-        .collect();
     let content = content.clone().jobs(jobs);
-    let written = content
-        .write_buildings(&work, &ladder)
-        .context("cooking the station")?;
+    let (outside, inside): (Vec<_>, Vec<_>) = structures
+        .iter()
+        .map(|(key, building)| (key, (structure_path(key), building.clone())))
+        .partition(|(key, _)| key.as_str() == EXTERIOR);
+    let mut written = Vec::new();
+    for (work, key) in [(inside, HULL), (outside, EXTERIOR)] {
+        let work: Vec<(String, Building)> = work.into_iter().map(|(_, job)| job).collect();
+        if work.is_empty() {
+            continue;
+        }
+        written.extend(
+            content
+                .write_buildings(&work, &ladder_of(key))
+                .context("cooking the station")?,
+        );
+    }
+    written.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(written
         .into_iter()
         .map(|(path, w)| (path, w.bytes))
@@ -396,7 +438,7 @@ pub fn cook_only(
         );
     }
     let sections = sections()?;
-    let mut structures = structures()?;
+    let mut structures = structures_of(&sections)?;
     structures.retain(|key, _| ids.contains(key));
     let Flattened {
         structures,

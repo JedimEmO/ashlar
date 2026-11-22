@@ -77,6 +77,26 @@ pub fn materials() -> (MaterialGraphLibrary, MaterialLibrary) {
         &[("color", ashlar::ParamValue::Color([0.05, 0.05, 0.055]))],
     );
     definitions.materials.insert("station:frame".into(), frame);
+    // Lockers, crates, cases and mugs in an olive enamel, scuffed and
+    // chipped and worn to the steel at every edge and handle, with dirt in
+    // the vents and seams.
+    let mut case = tuned(
+        &definitions,
+        "library:painted-metal",
+        &[
+            ("color", ashlar::ParamValue::Color([0.2, 0.23, 0.17])),
+            ("wear", ashlar::ParamValue::Float(0.62)),
+        ],
+    );
+    case.smart = Some(ashlar::SmartProfile {
+        edge_wear: 0.75,
+        cavity_grime: 0.6,
+        moss: 0.0,
+        rising_damp: 0.25,
+        tint_variation: 0.12,
+        micro_detail: 0.3,
+    });
+    definitions.materials.insert("station:case".into(), case);
     (graphs, definitions)
 }
 

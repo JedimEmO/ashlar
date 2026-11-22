@@ -28,6 +28,16 @@
 //! room, and through a doorway from the street, while the sunlit air of the
 //! street, which is all beam, is not laid as a veil over the village or over
 //! the view out of a window. The street's own mist is the distance fog's.
+//!
+//! The station has no sun, so its air is its own. A `vent-` part leaks
+//! steam out of its nozzle, which rises about 0.6 m and is gone in two
+//! seconds; a `mist-` part, a hydroponics mister, lets mist fall slow and
+//! cool over the racks under it. Motes hang only in a room with grow lights,
+//! lit by them: a station room's viewport lets in no beam, and dust on its
+//! dark metal read as stars. The haze is the look's
+//! [`AirLook::haze_station`], the same on both shifts, and shows only in the
+//! cones of the strips and panels that cast shadows, which are the
+//! camera's room's nearest.
 use std::collections::{HashMap, HashSet};
 
 use ashlar_bevy::{
@@ -65,6 +75,13 @@ pub enum EffectKind {
     ChimneySmoke,
     /// Dust hanging in a room's air.
     Motes,
+    /// Steam from a station vent's nozzle, out of the wall and up.
+    Steam,
+    /// Mist from a hydroponics mister, falling slow and spreading low.
+    Mist,
+    /// Dust and pollen in a grow room, lit by its grow lights and not by
+    /// the sun.
+    GrowMotes,
 }
 
 /// One effect of a building, in its building's frame.
@@ -109,6 +126,17 @@ pub const RANGE_DOOR_WIDTH: f32 = 0.24;
 pub const CANDLE_WICK: [f32; 3] = [0.0, 0.272, 0.06];
 /// How far over a chimney pot's origin its smoke leaves: the pot's height.
 pub const POT_HEIGHT: f32 = 0.50;
+/// Where a station vent's steam leaves, in its part's frame: the mouth of
+/// its nozzle, 0.17 m out of the wall.
+pub const VENT_NOZZLE: [f32; 3] = [0.0, 0.0, 0.17];
+/// Where a mister's mist leaves, in its part's frame: the tips of the
+/// nozzles under its bar.
+pub const MIST_BAR: [f32; 3] = [0.0, -0.062, 0.0];
+/// How long the row of a mister's nozzles is, metres.
+pub const MIST_LENGTH: f32 = 1.0;
+/// How high over a grow room's floor its motes hang, metres: under the
+/// grow lights, not in the void over the service ceiling.
+pub const GROW_MOTES_TOP: f32 = 2.6;
 /// How far motes keep from a room's walls, floor and ceiling, metres.
 pub const MOTE_MARGIN: f32 = 0.2;
 /// Motes a cubic metre of room holds at a look's `motes` of 1.
@@ -161,6 +189,10 @@ pub struct AirLook {
     pub steps: [u32; 2],
     /// What the motes' rate is multiplied by; 0 is none.
     pub motes: f32,
+    /// Haze density per metre in the station, the same on both shifts.
+    pub haze_station: f32,
+    /// The gain on the light the station's haze scatters.
+    pub light_station: f32,
 }
 
 impl AirLook {
@@ -174,6 +206,8 @@ impl AirLook {
         tint: [1.0; 3],
         steps: [32, 48],
         motes: 0.0,
+        haze_station: 0.0,
+        light_station: 0.0,
     };
 
     /// Beams indoors and motes in the light.
@@ -186,6 +220,8 @@ impl AirLook {
         tint: warm(0.5),
         steps: [STEPS_IN, 48],
         motes: 1.0,
+        haze_station: 0.010,
+        light_station: LIGHT_STATION,
     };
 
     /// `soft` thicker: heavier beams and more dust.
@@ -198,6 +234,8 @@ impl AirLook {
         tint: warm(0.6),
         steps: [STEPS_IN, 48],
         motes: 1.6,
+        haze_station: 0.018,
+        light_station: LIGHT_STATION,
     };
 }
 
@@ -249,25 +287,23 @@ pub fn haze_for(air: &AirLook, night: f32, storm: f32, indoors: f32) -> AshlarHa
         .with_tint(LinearRgba::rgb(r, g, b))
 }
 
-/// What the station's haze is of a look's day haze indoors: `soft`'s 0.035
-/// becomes 0.010 and `heavy`'s 0.06 becomes 0.017. No sun's beam stands in
-/// it, only the strips' cones, and at a house's density the cones filled a
-/// cabin with fog.
-pub const STATION_HAZE_SHARE: f32 = 0.29;
-
-/// The gain on the light the station's haze scatters, on either shift.
+/// The gain on the light the station's haze scatters, on either shift, in
+/// `soft` and `heavy`.
 pub const LIGHT_STATION: f32 = 0.25;
 
-/// The camera's haze in the station in `air`: thinner than a house's, the
-/// same on both shifts, lit by the strips that cast shadows.
+/// The camera's haze in the station in `air`: [`AirLook::haze_station`],
+/// thinner than a house's, the same on both shifts, lit by the strips and
+/// panels that cast shadows, which are the camera's room's nearest. No
+/// sun's beam stands in it, only the strips' cones, and at a house's
+/// density the cones filled a cabin with fog.
 #[must_use]
 pub fn station_haze(air: &AirLook) -> AshlarHaze {
-    let density = air.haze_in[0] * STATION_HAZE_SHARE;
+    let density = air.haze_station;
     if density <= 0.0 {
         return AshlarHaze::OFF;
     }
     let [r, g, b] = air.tint;
-    AshlarHaze::new(density, air.scattering, air.asymmetry, LIGHT_STATION)
+    AshlarHaze::new(density, air.scattering, air.asymmetry, air.light_station)
         .with_steps(air.steps[0])
         .with_reach(HAZE_REACH)
         .with_tint(LinearRgba::rgb(r, g, b))
@@ -326,6 +362,29 @@ pub fn effects(instances: &[CookedInstance], spaces: &AshlarSpaces) -> Vec<Effec
                 at: place([0.0, lift, 0.0]),
                 aim: Vec3::Z,
                 extent: Vec3::new(0.3, 0.0, 0.3),
+                seed: seed_of(id, 0),
+            });
+            continue;
+        }
+        // A station's steam vent and mister, by their ids' prefixes.
+        if let Some((kind, foot, extent)) = if id.starts_with("vent-") {
+            Some((EffectKind::Steam, VENT_NOZZLE, Vec3::new(0.04, 0.0, 0.04)))
+        } else if id.starts_with("mist-") {
+            Some((
+                EffectKind::Mist,
+                MIST_BAR,
+                Vec3::new(MIST_LENGTH, 0.0, 0.04),
+            ))
+        } else {
+            None
+        } {
+            let at = place(foot);
+            out.push(Effect {
+                kind,
+                room: room_of(rooms, at),
+                at,
+                aim: level(rotation, Vec3::Z),
+                extent,
                 seed: seed_of(id, 0),
             });
             continue;
@@ -395,25 +454,53 @@ pub fn effects(instances: &[CookedInstance], spaces: &AshlarSpaces) -> Vec<Effec
             });
         }
     }
-    let windowed: HashSet<usize> = fixtures(instances, spaces)
-        .into_iter()
-        .filter(|fixture| fixture.kind == FixtureKind::Window)
-        .map(|fixture| fixture.room)
+    // Motes in a house's room with a window, which the sun's beams show
+    // them in, and in a station's grow room alone, under its grow lights. A
+    // station room's viewport lets in no sun, and motes there read as stars
+    // on dark metal.
+    let lit = fixtures(instances, spaces);
+    let rooms_of = |kinds: &[FixtureKind]| -> HashSet<usize> {
+        lit.iter()
+            .filter(|fixture| kinds.contains(&fixture.kind))
+            .map(|fixture| fixture.room)
+            .collect()
+    };
+    let windowed = rooms_of(&[FixtureKind::Window]);
+    let station = rooms_of(&[
+        FixtureKind::Strip,
+        FixtureKind::Panel,
+        FixtureKind::Glow,
+        FixtureKind::Guide,
+        FixtureKind::Grow,
+    ]);
+    let grown = rooms_of(&[FixtureKind::Grow]);
+    let mut dusty: Vec<usize> = windowed
+        .difference(&station)
+        .chain(grown.iter())
+        .copied()
         .collect();
-    let mut windowed: Vec<usize> = windowed.into_iter().collect();
-    windowed.sort_unstable();
-    for index in windowed {
+    dusty.sort_unstable();
+    for index in dusty {
         let room = &rooms[index];
+        let grow = grown.contains(&index);
         #[expect(clippy::cast_possible_truncation, reason = "metres")]
         let size = Vec3::new(
             room.size[0] as f32,
-            room.size[1] as f32,
+            if grow {
+                (room.size[1] as f32).min(GROW_MOTES_TOP)
+            } else {
+                room.size[1] as f32
+            },
             room.size[2] as f32,
         );
         let extent = (size - Vec3::splat(2.0 * MOTE_MARGIN)).max(Vec3::splat(0.1));
         let rotation = room.pose.rotation.as_quat();
         out.push(Effect {
-            kind: EffectKind::Motes,
+            kind: if grow {
+                EffectKind::GrowMotes
+            } else {
+                EffectKind::Motes
+            },
             room: Some(index),
             at: room.pose.transform_point((size * 0.5).as_dvec3()).as_vec3(),
             aim: level(rotation, Vec3::Z),
@@ -451,6 +538,20 @@ const SMOKE: [f32; 3] = [0.17, 0.155, 0.14];
 const SMOKE_RATE: f32 = 6.0;
 /// The sky's fill on smoke by day, cd/m² per unit of colour.
 const SMOKE_FILL: f32 = 2000.0;
+/// Steam's colour, a cool white.
+const STEAM: [f32; 3] = [0.82, 0.85, 0.88];
+/// Mist's colour, cooler and greener than steam: water over plants.
+const MIST: [f32; 3] = [0.70, 0.82, 0.86];
+/// A station room's fill on steam and mist, cd/m² per unit of colour: the
+/// light off the walls round it, so a plume between the strips' pools does
+/// not go black.
+const STEAM_FILL: f32 = 9.0;
+/// Puffs a steam vent makes a second: a slow leak. The airlock's cycle
+/// raises its own puffs in the play layer.
+pub const STEAM_RATE: f32 = 14.0;
+/// What a grow light's light on a mote is multiplied by: a grow room's dust
+/// shows under its bars, as a house's shows in a sunbeam.
+pub const GROW_MOTE_LAMPS: f32 = 1.2;
 
 /// What `kind` makes, born over `extent`, before the look and the hour.
 #[must_use]
@@ -584,6 +685,80 @@ pub fn preset(kind: EffectKind, extent: Vec3) -> AshlarEffect {
             soft: 0.5,
             bounds: 12.0,
         },
+        EffectKind::Steam => AshlarEffect {
+            rate: STEAM_RATE,
+            lifetime: [1.2, 2.0],
+            prewarm: 2.0,
+            shape: SpawnShape::Point,
+            // Out of the nozzle, level, and buoyant: it slows in a hand and
+            // rises about 0.6 m before it is gone.
+            direction: Vec3::Z,
+            spread: 0.18,
+            speed: [0.7, 1.0],
+            acceleration: Vec3::new(0.0, 0.55, 0.0),
+            drag: 1.6,
+            wind: 0.0,
+            turbulence: [0.25, 0.3],
+            size: [0.05, 0.42],
+            size_jitter: 0.3,
+            colour: [colour(STEAM, 1.0, 0.55), colour(STEAM, 1.0, 0.0)],
+            emissive: 0.0,
+            fade: [0.06, 0.5],
+            sprite: ParticleSprite::Puff,
+            blend: ParticleBlend::Alpha,
+            light: ParticleLight {
+                sun: 0.0,
+                lamps: 1.0,
+                ambient: LinearRgba::rgb(STEAM_FILL, STEAM_FILL, STEAM_FILL),
+            },
+            soft: 0.15,
+            bounds: 1.2,
+            ..AshlarEffect::DEFAULT
+        },
+        EffectKind::Mist => AshlarEffect {
+            rate: 40.0,
+            lifetime: [4.0, 7.0],
+            prewarm: 7.0,
+            shape: SpawnShape::Box {
+                half: Vec3::new(extent.x * 0.5, 0.01, extent.z * 0.5),
+            },
+            // Down out of the nozzles, slow, and heavier than the air: it
+            // falls to the tiers and spreads over them.
+            direction: Vec3::NEG_Y,
+            spread: 0.5,
+            speed: [0.08, 0.18],
+            acceleration: Vec3::new(0.0, -0.06, 0.0),
+            drag: 0.9,
+            wind: 0.0,
+            turbulence: [0.06, 0.6],
+            size: [0.12, 0.9],
+            size_jitter: 0.35,
+            colour: [colour(MIST, 1.0, 0.4), colour(MIST, 1.0, 0.0)],
+            emissive: 0.0,
+            fade: [0.15, 0.5],
+            sprite: ParticleSprite::Puff,
+            blend: ParticleBlend::Alpha,
+            light: ParticleLight {
+                sun: 0.0,
+                lamps: 1.0,
+                ambient: LinearRgba::rgb(STEAM_FILL, STEAM_FILL, STEAM_FILL),
+            },
+            soft: 0.3,
+            bounds: 2.5,
+            ..AshlarEffect::DEFAULT
+        },
+        EffectKind::GrowMotes => AshlarEffect {
+            light: ParticleLight {
+                sun: 0.0,
+                lamps: GROW_MOTE_LAMPS,
+                ambient: LinearRgba::NONE,
+            },
+            colour: [
+                LinearRgba::new(0.42, 0.46, 0.36, 1.0),
+                LinearRgba::new(0.42, 0.46, 0.36, 1.0),
+            ],
+            ..preset(EffectKind::Motes, extent)
+        },
         EffectKind::Motes => {
             let volume = (extent.x * extent.y * extent.z).max(0.0);
             AshlarEffect {
@@ -648,7 +823,7 @@ pub fn emitter(effect: &Effect, look: &AirLook, night: f32, storm: f32) -> Ashla
             made.rate = SMOKE_RATE * (1.0 + storm.clamp(0.0, 1.0));
             (300.0, 320.0)
         }
-        EffectKind::Motes => {
+        EffectKind::Motes | EffectKind::GrowMotes => {
             // A large room holds fewer a cubic metre: one emitter's ring is
             // at most `MAX_EMITTER_CAPACITY` slots.
             #[expect(clippy::cast_precision_loss, reason = "a few thousand slots")]
@@ -836,7 +1011,7 @@ pub fn hang_effects(
         for effect in effects(instances, spaces) {
             let room = effect.room.map(|index| spaces.rooms[index].clone());
             match effect.kind {
-                EffectKind::Motes => {
+                EffectKind::Motes | EffectKind::GrowMotes => {
                     if !far && let Some(room) = room {
                         motes.push((room.id, effect));
                     }

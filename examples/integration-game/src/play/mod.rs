@@ -8,6 +8,11 @@
 //! crates and a loose wall break when struck, jumps spend fatigue and rest
 //! restores it while the sky turns over.
 //!
+//! In the station the same rules work its hatches and bulkheads, and
+//! [`station`] adds what a station has and a village does not: the airlock
+//! that cycles from its panel, the breaker, the bridge's card lock, the
+//! lockers that are searched, and the consoles that are read.
+//!
 //! Everything here is named from ids the cooked files already carry: a
 //! structure by its asset's file stem, a thing by `(instance, element)` or
 //! `(instance, joint)`, and a loose thing by its own stable id. A table names
@@ -27,7 +32,10 @@
 //! The state a save would keep is eight resources: [`Inventory`],
 //! [`Containers`], [`Locks`], [`Broken`], [`Fatigue`], the
 //! [`DayCycle`](crate::sky::DayCycle), [`Taken`](taking::Taken) and
-//! [`Lit`](devices::Lit).
+//! [`Lit`](devices::Lit). The station adds two: where its
+//! [`Airlock`](station::Airlock) stands, and the breaker's
+//! [`StationPower`](crate::lights::StationPower), which the lever's joint
+//! holds as well.
 //!
 //! There is no sound. [`Say`] is written on every use, for an audio module to
 //! hang a sound on later.
@@ -42,6 +50,7 @@ pub mod devices;
 pub mod fatigue;
 pub mod items;
 pub mod rest;
+pub mod station;
 pub mod stills;
 pub mod taking;
 pub mod target;
@@ -85,6 +94,7 @@ impl Plugin for PlayPlugin {
                 breaking::plugin,
                 taking::plugin,
                 devices::plugin,
+                station::plugin,
             ));
         if self.hud {
             app.add_plugins(ui::plugin);
@@ -316,6 +326,54 @@ pub const ITEMS: &[Item] = &[
         id: "keep-key",
         name: "the keep's iron key",
         plural: "iron keys to the keep",
+        eat: 0.0,
+    },
+    Item {
+        id: "keycard-bridge",
+        name: "the bridge keycard",
+        plural: "bridge keycards",
+        eat: 0.0,
+    },
+    Item {
+        id: "ration",
+        name: "a ration pack",
+        plural: "ration packs",
+        eat: 20.0,
+    },
+    Item {
+        id: "slate",
+        name: "a data slate",
+        plural: "data slates",
+        eat: 0.0,
+    },
+    Item {
+        id: "cartridge",
+        name: "a data cartridge",
+        plural: "data cartridges",
+        eat: 0.0,
+    },
+    Item {
+        id: "mug",
+        name: "a polymer mug",
+        plural: "polymer mugs",
+        eat: 0.0,
+    },
+    Item {
+        id: "tray",
+        name: "a meal tray",
+        plural: "meal trays",
+        eat: 0.0,
+    },
+    Item {
+        id: "tool",
+        name: "a hand tool",
+        plural: "hand tools",
+        eat: 0.0,
+    },
+    Item {
+        id: "fuse",
+        name: "a spare fuse",
+        plural: "spare fuses",
         eat: 0.0,
     },
 ];

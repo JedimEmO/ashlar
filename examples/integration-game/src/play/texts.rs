@@ -1,9 +1,14 @@
 //! The books and notes on the slice's shelves.
 //!
-//! There are five, each a title and a short body. The warden's note is the
-//! one that matters: it says where the keep's key is. The journal lies open on
-//! the brick house's study desk, and the notices are pinned to the board on
-//! the common.
+//! The settlement has five, each a title and a short body. The warden's note
+//! is the one that matters: it says where the keep's key is. The journal lies
+//! open on the brick house's study desk, and the notices are pinned to the
+//! board on the common.
+//!
+//! The station's five are on its consoles, one for each room that has one
+//! ([`station::console_text`](super::station::console_text)). The engineer's
+//! shift log is the one that matters there: it says the bridge card is in her
+//! cabin's locker.
 use super::TextId;
 
 /// A readable text.
@@ -81,6 +86,68 @@ pub const TEXTS: &[Text] = &[
                Loaves on the stall every morning but the seventh. \
                What is left by noon goes to the keep.\n\n\
                Whoever took the well's bucket: bring it back.",
+    },
+    Text {
+        id: "dock-log",
+        title: "Dock log",
+        body: "Berth 1: shuttle Kestrel, docked and sealed. Collar pressure \
+               holds at 101 kPa; outer seal checked at the change of shift.\n\n\
+               Cargo in: twelve crates of hydroponic medium, four of filters, \
+               one of coffee, which is not on the manifest and is not \
+               to be asked about.\n\n\
+               The inner airlock door drags on its track again. \
+               It closes; it closes slowly. Logged for engineering, third time.\n\n\
+               Next supply run in nineteen days. Suits back in the lockers \
+               after use, charged, or the dock master hears of it.",
+    },
+    Text {
+        id: "shift-log",
+        title: "Engineering, shift log",
+        body: "0600. Reactor steady at 62 percent. Coolant loop B a degree warm; \
+               the manifold valve by the south wall is stiff. Freed it.\n\n\
+               0940. Breaker for the works and the hab tested and reset. \
+               Emergency lights come up in under a second. Good.\n\n\
+               1310. Pilot asked for the bridge card back. It is in my locker, \
+               in my cabin, where it was last week and the week before. \
+               The locker in the corner by the desk. I am not walking it up.\n\n\
+               1500. Strip in the hab corridor, bay four, flickering. \
+               Not a fault in the strip. Looking at the feed.",
+    },
+    Text {
+        id: "hydro-schedule",
+        title: "Hydroponics, this week",
+        body: "Racks south: lettuce, day 14 of 28. Mist at 06, 12 and 18.\n\
+               Racks middle: herbs and dwarf beans. Pinch out the beans. \
+               Do not pinch out the herbs; they are not beans.\n\
+               Racks north: seedlings. Grow lights on 18 hours, off 6.\n\n\
+               Seed bench 2 is for seed. It is not for mugs.\n\n\
+               The mister on the north wall drips when the hab's air \
+               is cycled. That is condensation and not a leak, \
+               and I have checked twice.",
+    },
+    Text {
+        id: "orbital-note",
+        title: "Orbital note",
+        body: "Orbit: 412 by 418 km, inclination 51 degrees, period 92 minutes. \
+               Next station-keeping burn in six days, 0.4 metres a second, \
+               prograde.\n\n\
+               The terminator crosses the north viewports every 46 minutes. \
+               Night side city lights on the eastern continent; the storm \
+               over the southern ocean is in its third day.\n\n\
+               Shuttle Kestrel is cleared to undock on the pilot's word. \
+               Bridge stays locked when nobody is on it. \
+               The card stays with whoever has the watch.",
+    },
+    Text {
+        id: "galley-menu",
+        title: "Galley, this week",
+        body: "Breakfast: oats, reconstituted, with whatever the hydroponics \
+               can spare. Coffee, while the coffee lasts.\n\n\
+               Midday: bean stew. Lettuce on day 28, not before.\n\n\
+               Evening: the rations from the dock's last run, in rotation. \
+               Number four is not to be skipped. Everyone skips number four.\n\n\
+               Trays back on the pass. Mugs back in the galley, \
+               not on the seed bench.",
     },
 ];
 

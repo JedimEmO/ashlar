@@ -45,7 +45,7 @@ use bevy::{
 use crate::{
     LensParts, SliceCamera,
     air::AirLook,
-    lights::{LampLook, Lamps, SoftLamps, night_at},
+    lights::{LampLook, Lamps, SoftLamps, StationDark, night_at},
     place::Place,
     sky::{self, DayCycle, Weather},
 };
@@ -651,14 +651,19 @@ fn light_sky(
 /// all a station room gets past its fixtures' pools.
 pub const STATION_BOUNCE_TINT: [[f32; 3]; 2] = [[0.86, 0.93, 1.0], [1.0, 0.66, 0.36]];
 
+/// The colour of a station room's bounce with its section's power off: the
+/// emergency guides' red off the walls.
+pub const STATION_DARK_TINT: [f32; 3] = [1.0, 0.32, 0.26];
+
 /// The 32nds the indoor light is written in.
 pub const ROOM_STEPS: f32 = 32.0;
 
 /// When the indoor light was last written, and for what.
 #[derive(Default)]
 struct RoomWrite {
-    /// The look and the night and storm in 32nds.
-    key: Option<(usize, u8, u8)>,
+    /// The look, the night and storm in 32nds, and whether the camera's
+    /// station section has no power.
+    key: Option<(usize, u8, u8, bool)>,
     /// Seconds since.
     since: f32,
 }
@@ -688,7 +693,7 @@ fn light_rooms(
     mut lamps: ResMut<Lamps>,
     soft: Option<ResMut<SoftLamps>>,
     mut written: Local<RoomWrite>,
-    place: Option<Res<Place>>,
+    (place, dark): (Option<Res<Place>>, Option<Res<StationDark>>),
 ) {
     let place = place.map_or(Place::Settlement, |place| *place);
     let look = looks.look();
@@ -701,7 +706,13 @@ fn light_rooms(
     }
     let (hour, level) = hour_and_storm(day.as_deref(), weather.as_deref());
     written.since += time.delta_secs();
-    let key = (looks.current, steps(night_at(place, hour)), steps(level));
+    let dark = place == Place::Station && dark.is_some_and(|dark| dark.0);
+    let key = (
+        looks.current,
+        steps(night_at(place, hour)),
+        steps(level),
+        dark,
+    );
     let new_look = written.key.is_none_or(|(old, ..)| old != looks.current);
     if written.key == Some(key) || (!new_look && written.since < sky::SHORTEST_WRITE) {
         return;
@@ -716,6 +727,10 @@ fn light_rooms(
         light.bounce = std::array::from_fn(|k| {
             amount * mix(STATION_BOUNCE_TINT[0][k], STATION_BOUNCE_TINT[1][k], n)
         });
+        if dark {
+            let amount = look.lamps.station_dark_bounce;
+            light.bounce = STATION_DARK_TINT.map(|lane| amount * lane);
+        }
     }
     interior.set_if_neq(light);
 }

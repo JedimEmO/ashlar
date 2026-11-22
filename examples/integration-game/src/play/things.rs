@@ -16,6 +16,13 @@
 //! State is keyed by placement, `"<structure>@<x>,<z>/<instance>"`, with the
 //! root's position rounded to the metre, so one asset placed twice keeps two
 //! of everything.
+//!
+//! The station's structures, `station-*`, add a few rules
+//! ([`station`]): a `door-*` placement is a hatch or a
+//! bulkhead, and its frame at hand height works it as its panel does; an
+//! airlock door is refused, since its panel cycles it; the breaker's cabinet
+//! throws its lever; a loose `locker` is searched; a `console-*` is read; and
+//! a loose slate, mug or tray is taken as what it is in a station.
 use bevy::{ecs::system::SystemParam, prelude::*};
 
 use ashlar_bevy::prelude::{AshlarBreakables, AshlarBuilding, AshlarJoint, AshlarThing};
@@ -23,6 +30,10 @@ use ashlar_bevy::prelude::{AshlarBreakables, AshlarBuilding, AshlarJoint, Ashlar
 use super::{
     Act, Containers, Inventory, ItemId, Locks, Stock, TextId, Thing, ThingKey,
     breaking::STRIKES_DEFAULT,
+    station::{
+        self, AIRLOCK_PANEL, BREAKER, BREAKER_JOINT, HAND_HEIGHT, KEYCARD, LOCKER, console_text,
+        in_station,
+    },
     taking::{taken_key, takes},
 };
 use crate::walk::{HitKind, RayHit};
@@ -65,6 +76,14 @@ const DOOR: RowKind = RowKind::Door { lock: None };
 const KEEP_LOCK: RowKind = RowKind::Door {
     lock: Some("keep-key"),
 };
+
+/// The bridge's bulkhead, which the bridge card opens.
+const CARD_LOCK: RowKind = RowKind::Door {
+    lock: Some(KEYCARD),
+};
+
+/// What a suit locker in the dock holds.
+const SUIT_LOCKER: RowKind = RowKind::Container(&[("tool", 1)]);
 
 /// The slice's named things. What is not here is named by the rules in
 /// [`Resolver::thing`]: any hinge or slider is a door, any `chest_body` is a
@@ -203,6 +222,48 @@ pub const TABLE: &[Row] = &[
         name: "Solar shelf",
         kind: RowKind::Read("gate-orders"),
     },
+    Row {
+        structure: "station-works",
+        instance: "door-bulkhead-east",
+        part: "leaf-a",
+        name: "Bridge bulkhead",
+        kind: CARD_LOCK,
+    },
+    Row {
+        structure: "station-works",
+        instance: "door-bulkhead-east",
+        part: "leaf-b",
+        name: "Bridge bulkhead",
+        kind: CARD_LOCK,
+    },
+    Row {
+        structure: "station-hab",
+        instance: "cabin-1/locker",
+        part: LOCKER,
+        name: "Engineer's locker",
+        kind: RowKind::Container(&[(KEYCARD, 1), ("ration", 1), ("slate", 1)]),
+    },
+    Row {
+        structure: "station-dock",
+        instance: "airlock/lockers-n",
+        part: LOCKER,
+        name: "Suit locker",
+        kind: SUIT_LOCKER,
+    },
+    Row {
+        structure: "station-dock",
+        instance: "airlock/lockers-s",
+        part: LOCKER,
+        name: "Suit locker",
+        kind: SUIT_LOCKER,
+    },
+    Row {
+        structure: "station-dock",
+        instance: "dock/suits",
+        part: LOCKER,
+        name: "Suit locker",
+        kind: SUIT_LOCKER,
+    },
 ];
 
 /// The element every storage chest's body is: the rule that makes any chest
@@ -240,6 +301,29 @@ pub const LOOT: &[(ItemId, u32)] = &[
     ("bread", 1),
     ("coin", 2),
 ];
+
+/// What a station locker the table does not list may hold, as [`LOOT`].
+pub const STATION_LOOT: &[(ItemId, u32)] = &[
+    ("ration", 1),
+    ("cartridge", 1),
+    ("slate", 1),
+    ("fuse", 2),
+    ("mug", 1),
+];
+
+/// What a loose thing of a station's is as an item, by its kind: a slate or
+/// a cartridge is a `book` to the furnisher, a mug a `cup`, a tray a `plate`.
+#[must_use]
+pub fn station_takes(kind: &str, id: &str) -> Option<ItemId> {
+    match kind {
+        "book" if id.contains("cartridge") => Some("cartridge"),
+        "book" => Some("slate"),
+        "cup" => Some("mug"),
+        "plate" => Some("tray"),
+        "tool" => Some("tool"),
+        _ => None,
+    }
+}
 
 /// The row for `key`, if the table names it.
 #[must_use]
@@ -339,6 +423,8 @@ pub fn placement_key(structure: &str, at: Vec3) -> String {
 pub struct Resolver<'w, 's> {
     /// Every joint, with its parent root.
     pub joints: Query<'w, 's, (&'static AshlarJoint, &'static ChildOf)>,
+    /// Every joint by its entity, for a station door's panel.
+    pub joint_entities: Query<'w, 's, (Entity, &'static AshlarJoint, &'static ChildOf)>,
     /// Who each root is.
     pub placements: Placements<'w, 's>,
     /// Each root's breakables.
@@ -367,8 +453,11 @@ impl Resolver<'_, '_> {
         match (hit.kind, hit.element.as_ref()) {
             (HitKind::Moving, _) => self.door(entity).map(|thing| (thing, entity)),
             (HitKind::Static, Some((instance, element))) => self
-                .static_thing(entity, instance, element)
-                .map(|thing| (thing, entity)),
+                .station_static(entity, instance, element, hit.point)
+                .or_else(|| {
+                    self.static_thing(entity, instance, element)
+                        .map(|thing| (thing, entity))
+                }),
             _ => None,
         }
     }
@@ -381,8 +470,19 @@ impl Resolver<'_, '_> {
         let placement = self.placements.of(building)?;
         let state = taken_key(building, &thing.id, &self.placements, &self.transforms)?;
         let readable = thing.tags.iter().any(|tag| tag == READABLE);
+        let station = in_station(&placement.structure);
+        if station && thing.kind == LOCKER {
+            return Some(self.locker(&placement.structure, &thing.id, state));
+        }
         let (name, act) = if readable {
             ("Open journal".to_owned(), Some(Act::Read(JOURNAL)))
+        } else if let Some(text) = console_text(&thing.id) {
+            (humanize(&thing.kind), Some(Act::Read(text)))
+        } else if station {
+            (
+                humanize(&thing.kind),
+                station_takes(&thing.kind, &thing.id).map(Act::Take),
+            )
         } else if thing.kind == LANTERN {
             // Lit or put out where it stands, by `devices`, not carried.
             ("Lantern".to_owned(), None)
@@ -403,6 +503,77 @@ impl Resolver<'_, '_> {
         })
     }
 
+    /// A station locker bank as a container, searched on its own state key.
+    fn locker(&self, structure: &str, id: &str, state: String) -> Thing {
+        let key = ThingKey {
+            structure: structure.to_owned(),
+            instance: id.to_owned(),
+            part: LOCKER.to_owned(),
+        };
+        let name = row(&key).map_or_else(|| "Locker".to_owned(), |row| row.name.to_owned());
+        let empty = self.empty(&state, &key);
+        Thing {
+            key,
+            state,
+            name,
+            act: Some(Act::Search),
+            strike: false,
+            empty,
+        }
+    }
+
+    /// A static hit the station's rules name, with the entity `E` acts on:
+    /// the cycle panel, the breaker's lever by its cabinet, or a door by its
+    /// panel or its frame at hand height. `None` leaves it to the other
+    /// rules.
+    fn station_static(
+        &self,
+        root: Entity,
+        instance: &str,
+        element: &str,
+        point: Vec3,
+    ) -> Option<(Thing, Entity)> {
+        let placement = self.placements.of(root)?;
+        if !in_station(&placement.structure) {
+            return None;
+        }
+        if instance == AIRLOCK_PANEL {
+            return Some((station::panel_thing(&placement), root));
+        }
+        let joint = if instance == BREAKER {
+            format!("{BREAKER}/{BREAKER_JOINT}")
+        } else if instance.starts_with("door-") {
+            let deck = self
+                .placements
+                .roots
+                .get(root)
+                .map_or(0.0, |(at, ..)| at.translation().y);
+            let height = point.y - deck;
+            let at_hand = (HAND_HEIGHT[0]..=HAND_HEIGHT[1]).contains(&height);
+            if element != "panel" && !at_hand {
+                return None;
+            }
+            format!("{instance}/")
+        } else {
+            return None;
+        };
+        let found = self
+            .joint_entities
+            .iter()
+            .filter(|(_, each, parent)| {
+                parent.parent() == root
+                    && each.kind.shuts()
+                    && if joint.ends_with('/') {
+                        each.id.starts_with(&joint)
+                    } else {
+                        each.id == joint
+                    }
+            })
+            .min_by(|a, b| a.1.id.cmp(&b.1.id))
+            .map(|(entity, ..)| entity)?;
+        self.door(found).map(|thing| (thing, found))
+    }
+
     /// Whether the container `key` at `state` is known to hold nothing.
     fn empty(&self, state: &str, key: &ThingKey) -> bool {
         self.containers
@@ -416,6 +587,20 @@ impl Resolver<'_, '_> {
         let (joint, parent) = self.joints.get(entity).ok()?;
         if !joint.kind.shuts() {
             return None;
+        }
+        // A door of a loose locker: the locker it is part of.
+        if let Ok((thing, building)) = self.things.get(parent.parent())
+            && thing.kind == LOCKER
+        {
+            let placement = self.placements.of(building.parent())?;
+            let state = taken_key(
+                building.parent(),
+                &thing.id,
+                &self.placements,
+                &self.transforms,
+            )?;
+            return in_station(&placement.structure)
+                .then(|| self.locker(&placement.structure, &thing.id, state));
         }
         let placement = self.placements.of(parent.parent())?;
         let (instance, part) = joint.id.rsplit_once('/').unwrap_or(("", joint.id.as_str()));
@@ -454,24 +639,30 @@ impl Resolver<'_, '_> {
             part: part.to_owned(),
         };
         let state = placement.state(instance);
-        let name = row(&key).map_or_else(|| door_name(instance, part), |row| row.name.to_owned());
-        let unlocked = self
-            .locks
-            .as_ref()
-            .is_some_and(|locks| locks.unlocked.contains(&state));
+        let station = in_station(&placement.structure);
+        let name = row(&key).map_or_else(
+            || {
+                station
+                    .then(|| station::door_name(instance, part))
+                    .flatten()
+                    .map_or_else(|| door_name(instance, part), str::to_owned)
+            },
+            |row| row.name.to_owned(),
+        );
+        if station && station::airlock_door(&joint.id).is_some() {
+            // Its panel cycles it; `E` on the leaf is refused there.
+            return Some(Thing {
+                key,
+                state,
+                name,
+                act: None,
+                strike: false,
+                empty: false,
+            });
+        }
         #[allow(clippy::float_cmp, reason = "a shut target is exactly zero")]
         let shut = joint.target == 0.0;
-        let act = match lock(&key) {
-            Some(item) if !unlocked => {
-                let carried = self
-                    .inventory
-                    .as_ref()
-                    .is_some_and(|inventory| inventory.0.count(item) > 0);
-                if carried { Act::Unlock } else { Act::Locked }
-            }
-            _ if shut => Act::Open,
-            _ => Act::Close,
-        };
+        let act = self.door_act(&key, &state, shut);
         Some(Thing {
             key,
             state,
@@ -480,6 +671,34 @@ impl Resolver<'_, '_> {
             strike: false,
             empty: false,
         })
+    }
+
+    /// What `E` does to the door `key` at `state`: its lock first, then
+    /// open or shut.
+    fn door_act(&self, key: &ThingKey, state: &str, shut: bool) -> Act {
+        let unlocked = self
+            .locks
+            .as_ref()
+            .is_some_and(|locks| locks.unlocked.contains(state));
+        match lock(key) {
+            Some(item) if !unlocked => {
+                let carried = self
+                    .inventory
+                    .as_ref()
+                    .is_some_and(|inventory| inventory.0.count(item) > 0);
+                if !carried {
+                    Act::Locked
+                } else if item.starts_with("keycard-") {
+                    // A card reader opens for the card carried; the station
+                    // writes the lock open as `E` is pressed.
+                    if shut { Act::Open } else { Act::Close }
+                } else {
+                    Act::Unlock
+                }
+            }
+            _ if shut => Act::Open,
+            _ => Act::Close,
+        }
     }
 
     /// A building proxy as a thing, by the table and then the rules.
@@ -503,6 +722,9 @@ impl Resolver<'_, '_> {
             None if element == CHEST => ("Chest".to_owned(), Some(Act::Search)),
             None if instance.contains(NOTICE_BOARD) => {
                 ("Notice board".to_owned(), Some(Act::Read(NOTICES)))
+            }
+            None if console_text(instance).is_some() => {
+                ("Console".to_owned(), console_text(instance).map(Act::Read))
             }
             None if strike => (humanize(instance), None),
             None => {
@@ -554,6 +776,11 @@ pub fn contents(state: &str, key: &ThingKey) -> Stock {
         }
         return stock;
     }
+    let loot = if in_station(&key.structure) {
+        STATION_LOOT
+    } else {
+        LOOT
+    };
     let mut seed = fnv(state.as_bytes());
     let picks = seed % 4;
     for _ in 0..picks {
@@ -562,7 +789,7 @@ pub fn contents(state: &str, key: &ThingKey) -> Stock {
             clippy::cast_possible_truncation,
             reason = "the remainder is less than the table's length"
         )]
-        let (id, count) = LOOT[(seed % LOOT.len() as u64) as usize];
+        let (id, count) = loot[(seed % loot.len() as u64) as usize];
         stock.add(id, count);
     }
     stock

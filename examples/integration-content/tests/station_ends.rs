@@ -1,0 +1,340 @@
+//! The station's ends, the dock and the bridge: their rooms are walkable
+//! with nothing in anything else, sealed against the void with every built
+//! section standing round them, the airlock's doors shut two doorways, no
+//! seal is left between two built sections, no roof and no viewport lets a
+//! walker out, and the dock is as full as a
+//! store and the bridge's walls as lined as a study's.
+#![allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    reason = "ray counts"
+)]
+
+use std::collections::BTreeSet;
+
+use ashlar::glam::{DVec2, DVec3, Vec3};
+use ashlar::occlusion::OccluderBvh;
+use ashlar::{Building, CookedBuilding};
+use ashlar_manifold::{ManifoldMesher, mesh_building};
+use ashlar_things::{outside_rooms, overlaps, walkable};
+use integration_content::populated;
+use integration_content::station::{self, Section, bridge, crew, dock, hull};
+
+fn sections() -> Vec<Section> {
+    station::sections().expect("the station builds")
+}
+
+fn section(sections: &[Section], id: &str) -> Section {
+    sections
+        .iter()
+        .find(|section| section.id == id)
+        .unwrap_or_else(|| panic!("{id} is built"))
+        .clone()
+}
+
+#[test]
+fn the_ends_are_walkable_with_no_thing_in_another_or_in_a_wall() {
+    let built = sections();
+    let kit = crew::kit();
+    for id in [dock::ID, bridge::ID] {
+        let section = section(&built, id);
+        let furnished =
+            ashlar_showcase::parametric::hand_furnished(&section.building, &section.rooms);
+        let parts = section.building.recipe().parts.clone();
+        for (room, furnished_room) in section.rooms.iter().zip(&furnished) {
+            walkable(
+                room,
+                furnished_room,
+                &parts,
+                &section.placements,
+                &kit,
+                crew::WALKER[0],
+                crew::WALKER[1],
+            )
+            .unwrap_or_else(|error| panic!("{id}/{}: {error}", room.id));
+        }
+        let crossed = overlaps(
+            &section.placements,
+            &kit,
+            ashlar_showcase::parametric::OVERLAP,
+        );
+        assert_eq!(crossed, Vec::new(), "{id}: things in each other");
+        let walled = outside_rooms(
+            &section.placements,
+            &section.rooms,
+            &kit,
+            ashlar_showcase::parametric::INTO_WALL,
+        );
+        assert_eq!(walled, Vec::new(), "{id}: things in a wall");
+    }
+}
+
+/// `count` unit directions spread evenly over the sphere.
+fn fibonacci(count: usize) -> Vec<Vec3> {
+    let golden = std::f32::consts::PI * (3.0 - 5.0_f32.sqrt());
+    (0..count)
+        .map(|k| {
+            let y = 1.0 - 2.0 * (k as f32 + 0.5) / count as f32;
+            let r = (1.0 - y * y).sqrt();
+            let a = golden * k as f32;
+            Vec3::new(r * a.cos(), y, r * a.sin())
+        })
+        .collect()
+}
+
+/// Whether a ray from `hub` at 1.5 m along `dir` leaves `room` through one
+/// of its viewports: it crosses the wall's face inside the opening.
+fn through_a_viewport(room: &ashlar::furnish::FurnishRoom, hub: DVec2, dir: Vec3) -> bool {
+    room.openings.iter().filter(|o| !o.door).any(|o| {
+        let normal = DVec2::from_array(o.inward);
+        let flat = DVec2::new(f64::from(dir.x), f64::from(dir.z));
+        let toward = flat.dot(normal);
+        if toward >= 0.0 {
+            return false;
+        }
+        let at = DVec2::from_array(o.at);
+        let reach = (at - hub).dot(normal) / toward;
+        let crossing = hub + flat * reach;
+        let up = 1.5 + f64::from(dir.y) * reach;
+        let along = (crossing - at).dot(normal.perp()).abs();
+        along <= o.width * 0.5 + 0.02 && up >= o.sill - 0.02 && up <= o.head + 0.02
+    })
+}
+
+#[test]
+fn every_room_is_sealed_with_every_built_section_round_it() {
+    let built = sections();
+    let hull = station::hull::build(&built).expect("the hull builds");
+    let mesher = ManifoldMesher::default();
+    let buildings: Vec<&Building> = built
+        .iter()
+        .map(|section| &section.building)
+        .chain([&hull])
+        .collect();
+    let bvhs: Vec<OccluderBvh> = buildings
+        .into_iter()
+        .map(|building| {
+            OccluderBvh::from_meshed(&mesh_building(building, &mesher).expect("meshes"))
+        })
+        .collect();
+    let rays = fibonacci(1024);
+    let mut leaks = Vec::new();
+    let mut rooms = 0;
+    for section in &built {
+        for room in &section.rooms {
+            rooms += 1;
+            let hub = DVec2::from_array(ashlar::furnish::hub(&room.ring));
+            let origin = Vec3::new(hub.x as f32, (room.floor + 1.5) as f32, hub.y as f32);
+            let escaped = rays
+                .iter()
+                .filter(|dir| !bvhs.iter().any(|bvh| bvh.any_hit(origin, **dir, 40.0)))
+                .filter(|dir| !through_a_viewport(room, hub, **dir))
+                .count();
+            if escaped > 0 {
+                leaks.push(format!(
+                    "{}/{}: {escaped} of {} rays escape",
+                    section.id,
+                    room.id,
+                    rays.len()
+                ));
+            }
+        }
+    }
+    assert!(rooms >= 11, "{rooms} rooms");
+    assert!(leaks.is_empty(), "{leaks:#?}");
+}
+
+/// Whether one of `boxes` holds `point`.
+fn held(boxes: &[[DVec3; 2]], point: DVec3) -> bool {
+    boxes
+        .iter()
+        .any(|[min, max]| point.cmpge(*min).all() && point.cmple(*max).all())
+}
+
+#[test]
+fn no_ceiling_and_no_viewport_lets_a_walker_out() {
+    // A plan's ceiling is 2 cm with no proxy and a pane has none, so a
+    // walker who jumps from a bunk goes up through the roof, and one who
+    // jumps onto the bridge's 0.7 m sill walks out into space, unless the
+    // roof and the viewport's reveal are solid to it.
+    let built = sections();
+    let hull = station::hull::build(&built).expect("the hull builds");
+    let mesher = ManifoldMesher::default();
+    let boxes: Vec<[DVec3; 2]> = built
+        .iter()
+        .map(|section| &section.building)
+        .chain([&hull])
+        .flat_map(|building| {
+            mesh_building(building, &mesher)
+                .expect("meshes")
+                .colliders()
+        })
+        .filter_map(|collider| collider.solid.bounds())
+        .collect();
+    let mut open = Vec::new();
+    for section in &built {
+        for room in &section.rooms {
+            let hub = DVec2::from_array(ashlar::furnish::hub(&room.ring));
+            let up = room.floor + room.height + hull::CEILING + hull::PLATE * 0.5;
+            let points = room
+                .ring
+                .iter()
+                .map(|p| DVec2::from_array(*p).lerp(hub, 0.1))
+                .chain([hub]);
+            for p in points {
+                if !held(&boxes, DVec3::new(p.x, up, p.y)) {
+                    open.push(format!("{}/{}: no roof over {p}", section.id, room.id));
+                }
+            }
+        }
+        for opening in hull::openings(section) {
+            let at = DVec3::from_array(opening.at);
+            let out = DVec3::from_array(opening.normal);
+            let along = DVec3::Y.cross(out);
+            let [w, h] = opening.size;
+            for (u, v) in [
+                (0.0, 0.0),
+                (-0.4, -0.4),
+                (0.4, -0.4),
+                (-0.4, 0.4),
+                (0.4, 0.4),
+            ] {
+                let point = at - out * hull::EXTERIOR_WALL * 0.5 + along * u * w + DVec3::Y * v * h;
+                if !held(&boxes, point) {
+                    open.push(format!(
+                        "{}: the viewport's reveal is open at {point}",
+                        section.id
+                    ));
+                }
+            }
+            // A plan cuts its window a few centimetres wider than the liner;
+            // the room side of that gap is closed too.
+            let face = at - out * (hull::EXTERIOR_WALL + 0.02);
+            for (u, v) in [(0.5 * w + 0.02, 0.0), (0.0, -0.5 * h - 0.02)] {
+                let point = face + along * u + DVec3::Y * v;
+                if !held(&boxes, point) {
+                    open.push(format!("{}: the window cut is open at {point}", section.id));
+                }
+            }
+        }
+    }
+    assert!(open.is_empty(), "{open:#?}");
+}
+
+#[test]
+fn no_seal_is_left_between_two_built_sections() {
+    let built = sections();
+    let keys: BTreeSet<&str> = built.iter().map(|section| section.id).collect();
+    let seals = |section: &Section| -> Vec<String> {
+        section
+            .building
+            .recipe()
+            .instances
+            .iter()
+            .filter(|instance| instance.id.starts_with("seal-"))
+            .map(|instance| instance.id.clone())
+            .collect()
+    };
+    if keys.len() == station::SECTIONS.len() {
+        for section in &built {
+            assert_eq!(seals(section), Vec::<String>::new(), "{}", section.id);
+        }
+        return;
+    }
+    // Until every section is built, a seal stands only where a neighbour is
+    // missing: on a section's west doorway where the section to its west is
+    // not built, and on its east doorway likewise.
+    for section in &built {
+        let at = station::SECTIONS
+            .iter()
+            .position(|key| *key == section.id)
+            .expect("a section's key is listed");
+        let west = at
+            .checked_sub(1)
+            .is_some_and(|k| keys.contains(station::SECTIONS[k]));
+        let east = station::SECTIONS
+            .get(at + 1)
+            .is_some_and(|key| keys.contains(key));
+        for seal in seals(section) {
+            assert!(
+                !(west && seal == "seal-bulkhead-west"),
+                "{}: {seal} stands with its west neighbour built",
+                section.id
+            );
+            assert!(
+                !(east && seal == "seal-bulkhead-east"),
+                "{}: {seal} stands with its east neighbour built",
+                section.id
+            );
+        }
+    }
+    assert_eq!(seals(&section(&built, dock::ID)), Vec::<String>::new());
+    assert!(
+        !seals(&section(&built, station::hab::ID)).contains(&"seal-bulkhead-west".to_owned()),
+        "the dock is built, so the hab's west doorway is open"
+    );
+}
+
+#[test]
+fn the_airlocks_two_doors_close_two_different_portals() {
+    let dock = section(&sections(), dock::ID);
+    let meshed = mesh_building(&dock.building, &ManifoldMesher::default()).expect("meshes");
+    let bytes = ashlar::BakedBuilding::from_meshed(meshed)
+        .write_cooked(&ashlar_content::mikktspace_tangents)
+        .expect("the cook resolves every joint's portals");
+    let cooked = CookedBuilding::read(&bytes).expect("reads back");
+    let shuts = |door: &str| -> BTreeSet<String> {
+        let instance = cooked
+            .instances
+            .iter()
+            .position(|instance| instance.id == door)
+            .unwrap_or_else(|| panic!("no instance {door}"));
+        let joints: Vec<_> = cooked
+            .joints
+            .iter()
+            .filter(|joint| joint.instance as usize == instance)
+            .collect();
+        assert_eq!(joints.len(), 2, "{door} has two leaves");
+        joints
+            .iter()
+            .flat_map(|joint| joint.closes.iter())
+            .map(|portal| cooked.portals[*portal as usize].id.clone())
+            .collect()
+    };
+    let outer = shuts("door-airlock-outer");
+    let inner = shuts("door-airlock-inner");
+    assert_eq!(outer.len(), 1, "{outer:?}");
+    assert_eq!(inner.len(), 1, "{inner:?}");
+    assert!(
+        outer.iter().all(|id| id.contains("airlock-outer")),
+        "{outer:?}"
+    );
+    assert!(
+        inner.iter().all(|id| id.contains("airlock-inner")),
+        "{inner:?}"
+    );
+    assert!(outer.is_disjoint(&inner));
+}
+
+#[test]
+fn the_dock_is_full_and_the_bridge_lined() {
+    let built = sections();
+    let fills = populated::station(&section(&built, dock::ID));
+    let hall = fills.iter().find(|fill| fill.room == "dock").expect("dock");
+    let density = hall.density().unwrap_or(0.0);
+    assert!(
+        density >= 0.30,
+        "the dock: {density:.2} things a square metre"
+    );
+    let fills = populated::station(&section(&built, bridge::ID));
+    let room = fills
+        .iter()
+        .find(|fill| fill.room == "bridge")
+        .expect("bridge");
+    let share = room.wall_share().unwrap_or(0.0);
+    assert!(
+        share >= 0.5,
+        "the bridge: {:.0} % of the wall carries something",
+        share * 100.0
+    );
+}

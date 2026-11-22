@@ -17,6 +17,10 @@
 //! without `Z` held. Staging also hands the player back its controls, since
 //! the label and the view effects are off while the capture holds them.
 //! There is no window, so nothing is moved by them.
+//!
+//! The station's play tour is its own two stills, [`station_stills`]: the
+//! airlock held part-way through a cycle, and the dock's console read. Which
+//! tour a run takes is the place it walks.
 use std::path::{Path, PathBuf};
 
 use ashlar_bevy::prelude::{
@@ -26,13 +30,16 @@ use bevy::{ecs::system::SystemParam, prelude::*};
 
 use super::{
     Broken, Containers, Fatigue, Inventory, ItemId, Panel, PanelKind, PlaySet, Resting, Stock,
-    TextId, ThingKey, things,
+    TextId, ThingKey,
+    station::Airlock,
+    things,
     ui::{Line, Lines},
 };
 use crate::{
-    capture::{Doors, Shot},
+    capture::{Doors, Shot, looking_at},
     colliders::{MouseLook, Player},
-    landmarks::GREEN,
+    landmarks::{GREEN, station},
+    place::Place,
     sky::DayCycle,
 };
 
@@ -76,6 +83,8 @@ pub struct Stage {
     /// An element to break when the shot starts: structure, instance,
     /// element.
     pub broken: Option<(&'static str, &'static str, &'static str)>,
+    /// The station's airlock held this many seconds into a cycle.
+    pub airlock: Option<f32>,
 }
 
 impl Stage {
@@ -88,6 +97,7 @@ impl Stage {
         say: None,
         day: 1,
         broken: None,
+        airlock: None,
     };
 }
 
@@ -281,17 +291,102 @@ pub fn stills() -> Vec<(Shot, Stage)> {
     ]
 }
 
+/// The airlock's cycle panel, on its north wall by the inner door: world
+/// `[x, y, z]` of its button, from `integration_content::station::dock`.
+pub const AIRLOCK_PANEL: [f32; 3] = [-11.1, 1.4, 1.75];
+/// The dock console's middle at the north wall, `console-dock-1`.
+pub const DOCK_CONSOLE: [f32; 2] = [-8.5, 3.6];
+
+/// The station's play stills: the airlock part-way through its cycle, seen
+/// from beside its panel towards the outer door, the beacon and the vents;
+/// and the dock's console, its log open.
+#[must_use]
+pub fn station_stills() -> Vec<(Shot, Stage)> {
+    let base = Shot {
+        height: Some(station::DECK),
+        doors: None,
+        ..Shot::spawn_in(Place::Station)
+    };
+    let at = |name: &str, feet: [f32; 2], look: [f32; 3]| Shot {
+        height: Some(station::DECK),
+        doors: None,
+        ..looking_at(name, (feet, look), station::DECK, 10.0, &base)
+    };
+    vec![
+        (
+            at(
+                "station-airlock-cycling",
+                [AIRLOCK_PANEL[0] + 0.15, -0.55],
+                [-14.0, 1.75, 0.25],
+            ),
+            Stage {
+                // The cycle says its own line as it starts.
+                airlock: Some(1.0),
+                ..Stage::PLAIN
+            },
+        ),
+        (
+            at(
+                "station-console-read",
+                [DOCK_CONSOLE[0], DOCK_CONSOLE[1] - 1.3],
+                [DOCK_CONSOLE[0], 1.0, DOCK_CONSOLE[1]],
+            ),
+            Stage {
+                panel: StagedPanel::Read("dock-log"),
+                ..Stage::PLAIN
+            },
+        ),
+    ]
+}
+
+/// The play stills of `place`.
+#[must_use]
+pub fn stills_in(place: Place) -> Vec<(Shot, Stage)> {
+    match place {
+        Place::Settlement => stills(),
+        Place::Station => station_stills(),
+    }
+}
+
 /// The play tour's shots, in the order they are taken.
 #[must_use]
 pub fn tour() -> Vec<Shot> {
-    stills().into_iter().map(|(shot, _)| shot).collect()
+    tour_in(Place::Settlement)
 }
 
-/// The play tour's shots, each with its file in `directory`, as
-/// [`capture::plugin`](crate::capture::plugin) takes them.
+/// The play tour's shots in `place`, in the order they are taken.
+#[must_use]
+pub fn tour_in(place: Place) -> Vec<Shot> {
+    stills_in(place).into_iter().map(|(shot, _)| shot).collect()
+}
+
+/// The place this run walks, from its own `--place` argument: the play
+/// tour's list is made before the app is, so it cannot read [`Place`].
+fn run_place() -> Place {
+    let mut arguments = std::env::args().skip(1);
+    while let Some(argument) = arguments.next() {
+        if argument == "--place" {
+            return arguments
+                .next()
+                .and_then(|name| Place::parse(&name))
+                .unwrap_or_default();
+        }
+    }
+    Place::from_build()
+}
+
+/// The play tour's shots for the place this run walks, each with its file
+/// in `directory`, as [`capture::plugin`](crate::capture::plugin) takes
+/// them.
 #[must_use]
 pub fn captures(directory: &Path) -> Vec<(Shot, PathBuf)> {
-    tour()
+    captures_in(directory, run_place())
+}
+
+/// The play tour's shots in `place`, each with its file in `directory`.
+#[must_use]
+pub fn captures_in(directory: &Path, place: Place) -> Vec<(Shot, PathBuf)> {
+    tour_in(place)
         .into_iter()
         .map(|shot| {
             let path = directory.join(format!("{}.png", shot.name));
@@ -326,6 +421,15 @@ impl Default for Staging {
 }
 
 impl Staging {
+    /// Before the first placement of `place`'s play tour.
+    #[must_use]
+    pub fn of(place: Place) -> Self {
+        Self {
+            stills: stills_in(place),
+            ..Self::default()
+        }
+    }
+
     /// The still in hand.
     #[must_use]
     pub fn current(&self) -> Option<&(Shot, Stage)> {
@@ -337,7 +441,12 @@ impl Staging {
 /// is seen before the ground under it ends the landing, and the hold after
 /// the play layer has ticked and before the HUD shows.
 pub fn plugin(app: &mut App) {
-    app.init_resource::<Staging>()
+    let place = app
+        .world()
+        .get_resource::<Place>()
+        .copied()
+        .unwrap_or_default();
+    app.insert_resource(Staging::of(place))
         .init_resource::<Lines>()
         .add_systems(PreUpdate, next_still)
         .add_systems(
@@ -375,6 +484,7 @@ pub struct PlayState<'w> {
     day: ResMut<'w, DayCycle>,
     lines: ResMut<'w, Lines>,
     broken: ResMut<'w, Broken>,
+    airlock: Option<ResMut<'w, Airlock>>,
 }
 
 /// The spawned near roots, by their structure's stem, and their placement.
@@ -486,6 +596,11 @@ pub fn hold_still(
         value: stage.fatigue,
     });
     play.resting.set_if_neq(Resting(stage.resting));
+    if let Some(mut airlock) = play.airlock
+        && airlock.hold != stage.airlock
+    {
+        airlock.hold = stage.airlock;
+    }
     let day = DayCycle {
         hour: shot.hour,
         day: stage.day,

@@ -1694,7 +1694,9 @@ fn every_stage_of_a_compute_bake_emits_a_module_naga_takes() {
     // 230 with the eleven props' graphs, each an outputs stage and the one
     // occlusion plane `finish` buffers.
     // 246 with the eight Populate graphs, two stages each.
-    assert_eq!(stages, 246, "the shipped library's stages");
+    // 253 with the four station graphs: panel, deck grating, hazard paint and
+    // viewport glass.
+    assert_eq!(stages, 253, "the shipped library's stages");
 }
 
 #[test]

@@ -62,34 +62,59 @@ pub fn settlement() -> &'static Settlement {
     COOKED.get_or_init(|| {
         let root = cooked_root("house-baker-yard", "web-probe/slice-walk/assets");
         let manifest = Path::new(integration_content::WORLD_DIR).join("manifest.world.ron");
-        let text = std::fs::read_to_string(root.join(&manifest)).unwrap();
-        let manifest = ashlar_world::parse_manifest_ron(&text).unwrap();
-        let mut files = BTreeMap::new();
-        for chunk in &manifest.chunks {
-            let paths = std::iter::once(&chunk.terrain_asset).chain(
-                chunk
-                    .structures
-                    .iter()
-                    .chain(&chunk.props)
-                    .map(|p| &p.asset),
-            );
-            for path in paths {
-                files.entry(path.clone()).or_insert_with(|| {
-                    CookedBuilding::read(&std::fs::read(root.join(path)).unwrap()).unwrap()
-                });
-            }
-        }
-        // And every loose thing's file the structures name, each read once.
-        let things: Vec<String> = files
-            .values()
-            .flat_map(|cooked| cooked.things.iter().map(|thing| thing.asset.clone()))
-            .collect();
-        for path in things {
+        read_world(&root, &manifest)
+    })
+}
+
+/// The manifest at `manifest` under `root` and every file it names, its
+/// structures' loose things among them, each read once.
+fn read_world(root: &Path, manifest: &Path) -> Settlement {
+    let text = std::fs::read_to_string(root.join(manifest)).unwrap();
+    let manifest = ashlar_world::parse_manifest_ron(&text).unwrap();
+    let mut files = BTreeMap::new();
+    for chunk in &manifest.chunks {
+        let paths = std::iter::once(&chunk.terrain_asset).chain(
+            chunk
+                .structures
+                .iter()
+                .chain(&chunk.props)
+                .map(|p| &p.asset),
+        );
+        for path in paths {
             files.entry(path.clone()).or_insert_with(|| {
-                CookedBuilding::read(&std::fs::read(root.join(&path)).unwrap()).unwrap()
+                CookedBuilding::read(&std::fs::read(root.join(path)).unwrap()).unwrap()
             });
         }
-        Settlement { manifest, files }
+    }
+    let things: Vec<String> = files
+        .values()
+        .flat_map(|cooked| cooked.things.iter().map(|thing| thing.asset.clone()))
+        .collect();
+    for path in things {
+        files.entry(path.clone()).or_insert_with(|| {
+            CookedBuilding::read(&std::fs::read(root.join(&path)).unwrap()).unwrap()
+        });
+    }
+    Settlement { manifest, files }
+}
+
+/// The cooked station: its manifest and every file it names, read once.
+///
+/// The station is cooked afresh under `target/web-probe/station-walk/assets`
+/// on every run, with no maps and through the cache `slice-stats` shares, so
+/// a run after a change to a section cooks only that section. A station
+/// cooked earlier by someone else could be any wave's.
+pub fn station() -> &'static Settlement {
+    static COOKED: OnceLock<Settlement> = OnceLock::new();
+    COOKED.get_or_init(|| {
+        let root = target().join("web-probe/station-walk/assets");
+        let content = Content::new(&root)
+            .threads(NonZeroUsize::new(3))
+            .cache(Some(target().join("budgets/slice-cache")));
+        integration_content::station::cook(&content, &[], NonZeroUsize::new(3).unwrap()).unwrap();
+        let manifest =
+            Path::new(integration_content::station::WORLD_DIR).join(ashlar_content::WORLD_FILE);
+        read_world(&root, &manifest)
     })
 }
 

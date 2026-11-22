@@ -40,6 +40,10 @@ pub const RAIL: [f64; 2] = [0.95, 0.21];
 pub const BAND: [f64; 2] = [1.45, 1.55];
 /// How long a strip light's lens is.
 pub const STRIP: f64 = 1.5;
+/// How high a kick plate stands up its wall: under the 5 cm a piece must
+/// rise to count as furniture standing against a wall, so a room's measure
+/// of how full its walls are sees through it.
+pub const KICK: f64 = 0.048;
 
 /// A rib across a corridor `2 * half` wide between its wall faces and
 /// `height` clear: a pilaster up each wall, a beam under the ceiling and a
@@ -688,6 +692,28 @@ pub fn band(id: &str, length: f64) -> Result<Part, ValidationError> {
         .build()
 }
 
+/// A kick plate `length` long along a wall's foot, centred on `X` in the
+/// wall's frame: a painted strip [`KICK`] high standing 12 mm off the wall
+/// with its top edge bevelled, where boots, trolleys and mops wear the paint
+/// to the steel and the dirt of the deck gathers.
+///
+/// # Errors
+///
+/// What the part refuses.
+pub fn kick(id: &str, length: f64) -> Result<Part, ValidationError> {
+    let half = length * 0.5;
+    Part::builder(id)
+        .element(
+            Element::new(
+                "kick",
+                bevelled([-half, 0.0, 0.0], [half, KICK, 0.012], 0.003),
+                "rib",
+            )
+            .interior(),
+        )
+        .build()
+}
+
 /// One of each piece, at the hab's corridor sizes.
 ///
 /// # Errors
@@ -712,6 +738,7 @@ pub fn parts() -> Result<Vec<Part>, ValidationError> {
         grille("station:grille")?,
         vent("station:vent")?,
         band("station:band", 2.15)?,
+        kick("station:kick", 2.15)?,
     ])
 }
 
@@ -724,30 +751,28 @@ pub fn materials() -> Vec<(String, MaterialDefinition)> {
     let mut out = Vec::new();
     let mut put =
         |key: &str, definition: MaterialDefinition| out.push((key.to_owned(), definition));
-    put(
-        "station:panel-hab",
-        tuned(
-            "library:station-panel",
-            &[
-                ("color", Color([0.46, 0.45, 0.42])),
-                ("accent", Color([0.20, 0.22, 0.24])),
-                ("grime", Float(0.85)),
-                ("wear", Float(0.5)),
-            ],
-        ),
+    let mut hab = tuned(
+        "library:station-panel",
+        &[
+            ("color", Color([0.46, 0.45, 0.42])),
+            ("accent", Color([0.20, 0.22, 0.24])),
+            ("grime", Float(0.85)),
+            ("wear", Float(0.5)),
+        ],
     );
-    put(
-        "station:panel-cabin",
-        tuned(
-            "library:station-panel",
-            &[
-                ("color", Color([0.52, 0.50, 0.46])),
-                ("accent", Color([0.30, 0.22, 0.14])),
-                ("grime", Float(0.7)),
-                ("wear", Float(0.42)),
-            ],
-        ),
+    lived_in(&mut hab, 0.5);
+    put("station:panel-hab", hab);
+    let mut cabin = tuned(
+        "library:station-panel",
+        &[
+            ("color", Color([0.52, 0.50, 0.46])),
+            ("accent", Color([0.30, 0.22, 0.14])),
+            ("grime", Float(0.7)),
+            ("wear", Float(0.42)),
+        ],
     );
+    lived_in(&mut cabin, 0.3);
+    put("station:panel-cabin", cabin);
     // Painted, not bare: a ceiling of bare plate mirrors a room whose only
     // bright things are its own lamps, and reads black past them.
     put(
@@ -866,6 +891,31 @@ pub fn materials() -> Vec<(String, MaterialDefinition)> {
     screen.emissive = [1.2, 2.6, 3.2];
     put("station:screen", screen);
     out
+}
+
+/// Weather a wall panel `dirt` of the way to a corridor's worst.
+///
+/// The panel graph's own dirt repeats with its 2.4 m panels, so its stains
+/// come round as even dots of one size. Over it go grime gathered where the
+/// wall meets the deck and in every corner and seam the meshes make, rising
+/// in a ragged band from the deck, and dirt in broad patches metres across
+/// that no two panels share.
+fn lived_in(panel: &mut MaterialDefinition, dirt: f32) {
+    panel.smart = Some(ashlar::SmartProfile {
+        edge_wear: 0.2,
+        cavity_grime: 0.5 + 0.4 * dirt,
+        moss: 0.0,
+        rising_damp: 0.6 * dirt,
+        tint_variation: 0.1,
+        micro_detail: 0.25,
+    });
+    panel.anti_tiling = Some(ashlar::AntiTiling {
+        stochastic: false,
+        rotate: false,
+        cells_per_repeat: 2.0,
+        macro_metres: 5.0,
+        macro_strength: 0.08 + 0.25 * dirt,
+    });
 }
 
 /// The library's strip light, for a small lit lamp of another colour.

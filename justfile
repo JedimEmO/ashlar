@@ -194,7 +194,7 @@ gate *args:
     step webgpu just webgpu
     step gpu cargo test -p ashlar-bevy --features gpu-bake,shader,strands --no-fail-fast --test draw --test conformance -- --include-ignored --test-threads 1
     step budgets-propose just budgets-propose
-    step budgets target/release/budgets check target/budgets/assets --showcase target/budgets/showcase/buildings --content target/release/examples/content --chunks target/budgets/slice/chunks.ron
+    step budgets target/release/budgets check target/budgets/assets --showcase target/budgets/showcase/buildings --content target/release/examples/content --chunks target/budgets/slice/chunks.ron --chunks target/budgets/station/chunks.ron
     if [ ${#failed[@]} -gt 0 ]; then
       echo "failed: ${failed[*]}" >> "$out/summary.log"
     else
@@ -291,15 +291,16 @@ budget_world := "villa metropolis-large river-hamlet river-kingdom grove alpine 
 # tools/web-probe/budgets.ron: per scene and level the pieces, batches,
 # materials, meshes and triangles; the cooked file and the maps it binds; the
 # gallery's maps, everything the content step wrote, and its time; and what the
-# worst near and far chunk of the template's settlement spawn. It runs the
+# worst near and far chunk of each of the template's places spawn. It runs the
 # content step cold into target/budgets/assets, `scene-stats` for the world
-# scenes into target/budgets/showcase and `slice-stats` for the settlement into
-# target/budgets/slice, and fails with a table of what is over.
+# scenes into target/budgets/showcase, and `slice-stats` for the settlement
+# into target/budgets/slice and for the station into target/budgets/station,
+# and fails with a table of what is over.
 # `just budgets --wasm target/web/dist` also holds the module trunk built;
 # `--all` prints every figure. Threads default to three.
 [doc('Run the web content step, the world scenes and the slice and hold them to tools/web-probe/budgets.ron.')]
 budgets *args: _budgets-measure
-    target/release/budgets check target/budgets/assets --showcase target/budgets/showcase/buildings --content target/release/examples/content --chunks target/budgets/slice/chunks.ron {{args}}
+    target/release/budgets check target/budgets/assets --showcase target/budgets/showcase/buildings --content target/release/examples/content --chunks target/budgets/slice/chunks.ron --chunks target/budgets/station/chunks.ron {{args}}
 
 # Rewrite tools/web-probe/budgets.ron from a fresh run, when a change is meant
 # to cost more; the commit says why. A ceiling the run passed, or one more
@@ -307,28 +308,34 @@ budgets *args: _budgets-measure
 # plus the margin, and the rest are kept. `--rebase` rewrites every ceiling.
 [doc('Rewrite tools/web-probe/budgets.ron from a fresh run plus a margin.')]
 budgets-propose *args: _budgets-measure
-    target/release/budgets propose target/budgets/assets --showcase target/budgets/showcase/buildings --content target/release/examples/content --chunks target/budgets/slice/chunks.ron --write {{args}}
+    target/release/budgets propose target/budgets/assets --showcase target/budgets/showcase/buildings --content target/release/examples/content --chunks target/budgets/slice/chunks.ron --chunks target/budgets/station/chunks.ron --write {{args}}
 
 _budgets-measure:
     cargo build --release -p ashlar-web --features content --example content
     cargo build --release -p ashlar-web-probe --bin budgets --bin scene-stats --bin slice-stats
     target/release/scene-stats target/budgets/showcase {{budget_world}} > /dev/null
     target/release/slice-stats target/budgets/slice > /dev/null
+    target/release/slice-stats --place station target/budgets/station > /dev/null
 
-# The frame-time spikes of walking the template's settlement, natively, on
-# this machine's GPU: `world-frames` walks the camera from the spawn to the
-# keep gate at a run three times into target/budgets/native.jsonl (the first
-# cooks the settlement again, in seconds from the template's cache), and
-# `budgets` holds the median worst hitch and 95th-percentile frame to the
-# `native` section of budgets.ron. Milliseconds on one workstation, so CI
-# never runs it and holds the chunk-spawn counts instead.
-[doc('Walk the settlement natively three times and hold its frame-time spikes to budgets.ron.')]
+# The frame-time spikes of walking the template's two places, natively, on
+# this machine's GPU: `world-frames` walks the camera from the settlement's
+# spawn to the keep gate at a run three times, and from the station's collar
+# through the airlock, its doors forced open, to the bridge three times, into
+# target/budgets/native.jsonl (each place's first run cooks it again, in
+# seconds from the template's cache), and `budgets` holds each one's median
+# worst hitch and 95th-percentile frame to the `native` section of
+# budgets.ron. Milliseconds on one workstation, so CI never runs it and holds
+# the chunk-spawn counts instead.
+[doc('Walk the settlement and the station natively three times each and hold their frame-time spikes to budgets.ron.')]
 spikes *args:
     cargo build --release -p ashlar-web-probe --bin world-frames --bin budgets
     rm -f target/budgets/native.jsonl
     target/release/world-frames --scene integration-settlement --recook --segments walk --label spikes-1 --out target/budgets/native.jsonl {{args}} > /dev/null
     target/release/world-frames --scene integration-settlement --segments walk --label spikes-2 --out target/budgets/native.jsonl {{args}} > /dev/null
     target/release/world-frames --scene integration-settlement --segments walk --label spikes-3 --out target/budgets/native.jsonl {{args}} > /dev/null
+    target/release/world-frames --scene integration-station --recook --segments walk --label spikes-1 --out target/budgets/native.jsonl {{args}} > /dev/null
+    target/release/world-frames --scene integration-station --segments walk --label spikes-2 --out target/budgets/native.jsonl {{args}} > /dev/null
+    target/release/world-frames --scene integration-station --segments walk --label spikes-3 --out target/budgets/native.jsonl {{args}} > /dev/null
     target/release/budgets check --only native --native target/budgets/native.jsonl --all
 
 # Every reference family of things, close, in the preview's studio: four
@@ -622,6 +629,36 @@ lens-repeat:
     cargo run --release -p integration-game -- --compare target/slice/repeat/a target/slice/repeat/b
     rm -rf target/slice/repeat
 
+# The station's flicker check, as `slice-flicker` takes the settlement's:
+# `station-corridor` and `station-viewport` on consecutive frames in `plain`,
+# into target/slice/station/flicker. The station's sun never moves, so what
+# changes is what the temporal resolve lets through; it fails past each
+# shot's ceiling (`capture::FLICKER_CEILINGS`).
+[doc("Count what shimmers in the station's corridor and cabin viewport.")]
+station-flicker *args:
+    cargo run --release -p integration-content -- --place station
+    cargo run --release -p integration-game -- --place station --flicker target/slice/station/flicker --shots station-corridor,station-viewport {{args}}
+
+# The station's ghost check, as `lens-ghost` takes the settlement's: the
+# hab's east bulkhead sliding open against the same doorway held shut, into
+# target/slice/station/ghost, failing past `capture::GHOST_CEILINGS`.
+[doc("Count what the hab's bulkhead smears under the temporal resolve.")]
+station-ghost *args:
+    cargo run --release -p integration-content -- --place station
+    cargo run --release -p integration-game -- --place station --ghost target/slice/station/ghost {{args}}
+
+# The station's repeat check, as `lens-repeat` takes the settlement's: three
+# stills twice in `soft`, compared pixel for pixel, failing past
+# `capture::REPEAT_CEILING`. The stills are deleted afterwards.
+[doc('Take three station stills twice and fail if they differ past the repeat ceiling.')]
+station-repeat:
+    cargo run --release -p integration-content -- --place station
+    rm -rf target/slice/station/repeat
+    cargo run --release -p integration-game -- --place station --tour target/slice/station/repeat/a --shots station-corridor,station-cabin-night,station-viewport --look soft
+    cargo run --release -p integration-game -- --place station --tour target/slice/station/repeat/b --shots station-corridor,station-cabin-night,station-viewport --look soft
+    cargo run --release -p integration-game -- --compare target/slice/station/repeat/a target/slice/station/repeat/b
+    rm -rf target/slice/station/repeat
+
 # The template game for the browser: the content step with its
 # block-compressed copy, then trunk into target/slice/dist with the assets
 # beside the module. Needs `trunk` and the wasm32-unknown-unknown target.
@@ -647,14 +684,18 @@ serve which="site" port="":
     if [ -n "{{port}}" ]; then port="{{port}}"; fi
     python3 -m http.server --directory "$dir" "$port"
 
-# The template's tests that cook the settlement, in release: the content
-# step's own written world, and the walker over the cooked files from the
-# spawn to the keep gate, over the bridge, through the doors and up the stair.
-[doc("The template's ignored content and walk tests, in release.")]
+# The template's tests that cook its places, in release: the content step's
+# own written world and the station's cooks, the walker over the cooked
+# settlement from the spawn to the keep gate, over the bridge, through the
+# doors and up the stair, and over the cooked station from the collar
+# through every room to the bridge, every door and the airlock's interlock,
+# and the jump in both.
+[doc("The template's ignored content and walk tests, settlement and station, in release.")]
 slice-check:
     cargo test --release -p integration-content -- --ignored --test-threads 1
     cargo test --release -p ashlar-web-probe --test slice_walk -- --ignored --test-threads 1
     cargo test --release -p ashlar-web-probe --test slice_jump -- --ignored --test-threads 1
+    cargo test --release -p ashlar-web-probe --test station_walk -- --ignored --test-threads 1
 
 # The built demo in headless Chrome on SwiftShader's WebGPU, no GPU needed:
 # each scene must load and keep drawing, and a "Quitting the application", a

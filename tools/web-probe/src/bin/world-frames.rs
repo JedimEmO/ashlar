@@ -40,7 +40,10 @@
 //!   what the template game's loading screen waits for. Then it walks the
 //!   settlement's `WALK` from the spawn over the bridge to the keep gate at
 //!   5 m/s, eye height above the ground (above the deck on the bridge),
-//!   looking along the route, and waits for nothing.
+//!   looking along the route, and waits for nothing. For
+//!   `integration-station` the walk is the station's `WALK`, from the spawn
+//!   in the docking collar east through the airlock, the dock, the hab and
+//!   the works to the bridge, the eye 1.65 m over the deck.
 //!
 //! One JSON line per segment is appended to `--out`. Frame time is wall time
 //! between successive ends of the `Last` schedule. With pipelined rendering
@@ -72,6 +75,15 @@
 //! `target/integration-content/cache`. It streams as the template game
 //! streams it: every file held and a far ring to 300 m. Its ground is read
 //! from the terrain files' height fields.
+//!
+//! `integration-station` is the template's station, cooked by
+//! `integration_content::station::cook` into the same cache, its raw maps
+//! under `station/materials`, streamed as the settlement is. It is drawn
+//! under the station's space sky, sun and environment light in place of the
+//! atmosphere, and every door, the airlock's two among them, is forced open
+//! as it spawns, so the walk sees each room it passes. The game's fixtures
+//! and its haze are not drawn, as the settlement's lamps are not; the frame
+//! is the cooked files' cost and the sun's.
 //!
 //! A held view does not start until every terrain's splat layers are
 //! assembled; one that stays unassembled once everything else has arrived
@@ -109,7 +121,11 @@ use ashlar_bevy::{
     environment::{
         AshlarAtmosphere, AshlarSkyMaterial, AtmosphereCamera, AtmosphereKeyLight, sky_dome_bundle,
     },
-    prelude::{AshlarBuilding, AshlarPiece, AshlarPlugin},
+    joints::AshlarJoint,
+    prelude::{
+        AshlarBuilding, AshlarPiece, AshlarPlanet, AshlarPlugin, AshlarSpace,
+        AshlarSpaceSkyMaterial, space_dome_bundle, space_environment_light,
+    },
     world::{
         AshlarWorld, AshlarWorldAssets, AshlarWorldChunk, WorldAssetRetention, WorldFarRing,
         WorldStreamOrigin, WorldStreamingBudget,
@@ -140,8 +156,11 @@ use serde::{Deserialize, Serialize};
 /// The template's settlement, cooked by its own content step.
 const SETTLEMENT: &str = "integration-settlement";
 
+/// The template's station, cooked by its own content step.
+const STATION: &str = "integration-station";
+
 /// The scenes this knows, in the order `--scene all` would take them.
-const SCENES: [&str; 9] = [
+const SCENES: [&str; 10] = [
     "grove",
     "alpine",
     "canyon",
@@ -151,6 +170,7 @@ const SCENES: [&str; 9] = [
     "villa",
     "metropolis-large",
     SETTLEMENT,
+    STATION,
 ];
 
 /// Bake and cook threads, bounded for this machine.
@@ -633,6 +653,50 @@ fn cook_settlement(dir: &Path) -> Result<Cooked> {
     })
 }
 
+/// The station through the template's own content step. It has no height
+/// field; its ground is the deck, at the floor of an empty grid.
+fn cook_station(dir: &Path) -> Result<Cooked> {
+    use integration_content::station;
+    let started = Instant::now();
+    let content = Content::new(dir)
+        .resolution(Some(512))
+        .threads(THREADS)
+        .cache(Some(root().join("../integration-content/cache")));
+    eprintln!("{STATION}: cooking the station and its raw maps");
+    let cooked = station::cook(
+        &content,
+        &[MaterialOutput {
+            directory: station::MAPS_DIR,
+            encoding: TextureEncoding::Raw,
+        }],
+        THREADS.context("no threads")?,
+    )?;
+    let mut bounds = [[f64::INFINITY; 3], [f64::NEG_INFINITY; 3]];
+    for path in integration_content::manifest_files(&cooked.world) {
+        let file = dir.join(&path);
+        let building = CookedBuilding::read(&std::fs::read(&file)?)
+            .with_context(|| format!("reading {}", file.display()))?;
+        grow(&mut bounds, building.bounds, &Pose::default(), 1.0);
+    }
+    let mut ground = Ground::new(bounds);
+    #[expect(clippy::cast_possible_truncation, reason = "a height in metres")]
+    let deck = station::DECK as f32;
+    ground.floor = deck;
+    Ok(Cooked {
+        scene: STATION.to_owned(),
+        materials: cooked
+            .libraries
+            .first()
+            .cloned()
+            .context("the station wrote no material library")?,
+        world: Some(cooked.world.manifest_path.clone()),
+        spawns: Vec::new(),
+        bounds,
+        ground,
+        cook_s: started.elapsed().as_secs_f64(),
+    })
+}
+
 fn cooked(scene: &str, recook: bool) -> Result<(PathBuf, Cooked)> {
     let dir = root().join("world").join(scene);
     let record = dir.join("cooked.ron");
@@ -642,6 +706,8 @@ fn cooked(scene: &str, recook: bool) -> Result<(PathBuf, Cooked)> {
     std::fs::create_dir_all(&dir)?;
     let cooked = if scene == SETTLEMENT {
         cook_settlement(&dir)?
+    } else if scene == STATION {
+        cook_station(&dir)?
     } else {
         cook(scene, &dir)?
     };
@@ -718,10 +784,10 @@ impl CameraPath {
         let ground = cooked.ground.clone();
         let look = Vec3::new(x, ground.at(x, z) + 1.5, z);
         let radius = ((max[0] - min[0]).hypot(max[2] - min[2]) * 0.5) as f32;
-        let walk = if cooked.scene == SETTLEMENT {
-            settlement_walk(&ground)
-        } else {
-            Vec::new()
+        let walk = match cooked.scene.as_str() {
+            SETTLEMENT => settlement_walk(&ground),
+            STATION => station_walk(),
+            _ => Vec::new(),
         };
         Self {
             look,
@@ -855,6 +921,33 @@ fn settlement_walk(ground: &Ground) -> Vec<Vec3> {
         .collect()
 }
 
+/// The station's `WALK` at eye height over its deck, one point a metre.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "renderer coordinates, and a step count of at most a few hundred"
+)]
+fn station_walk() -> Vec<Vec3> {
+    use integration_content::station::{DECK, WALK};
+    let corners: Vec<Vec2> = WALK
+        .iter()
+        .map(|&[x, z]| Vec2::new(x as f32, z as f32))
+        .collect();
+    let mut points = Vec::new();
+    for pair in corners.windows(2) {
+        let steps = pair[0].distance(pair[1]).ceil().max(1.0);
+        for step in 0..steps as u32 {
+            #[expect(clippy::cast_precision_loss, reason = "a step count under a thousand")]
+            points.push(pair[0].lerp(pair[1], step as f32 / steps));
+        }
+    }
+    points.extend(corners.last());
+    points
+        .into_iter()
+        .map(|at| Vec3::new(at.x, DECK as f32 + WALK_EYE, at.y))
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // The run
 
@@ -948,8 +1041,9 @@ fn parse() -> Result<Args> {
         "frames must be positive"
     );
     ensure!(
-        args.scene == SETTLEMENT || !args.segments.contains(&Segment::Walk),
-        "the walk segment is the {SETTLEMENT} scene's"
+        [SETTLEMENT, STATION].contains(&args.scene.as_str())
+            || !args.segments.contains(&Segment::Walk),
+        "the walk segment is the {SETTLEMENT} and {STATION} scenes'"
     );
     Ok(args)
 }
@@ -1113,8 +1207,13 @@ fn run() -> Result<()> {
         );
     let first = args.segments.first().copied().unwrap_or(Segment::Near);
     let camera = path.view(first);
-    // The settlement streams as the template game streams it.
-    let settlement = args.scene == SETTLEMENT;
+    // The template's two places stream as the template game streams them.
+    let settlement = [SETTLEMENT, STATION].contains(&args.scene.as_str());
+    let station = args.scene == STATION;
+    if station {
+        app.add_systems(Startup, light_station_camera)
+            .add_systems(Update, open_doors);
+    }
     let retention = args.retention.unwrap_or(if settlement {
         WorldAssetRetention::Everything
     } else {
@@ -1126,7 +1225,7 @@ fn run() -> Result<()> {
         app.world_mut(),
         &dir,
         &cooked,
-        (args.only_terrain, retention, far),
+        (args.only_terrain, retention, far, station),
         camera,
         &target,
     )?;
@@ -1174,7 +1273,12 @@ fn spawn_scene(
     world: &mut World,
     dir: &Path,
     cooked: &Cooked,
-    (only_terrain, retention, far): (bool, WorldAssetRetention, Option<WorldFarRing>),
+    (only_terrain, retention, far, station): (
+        bool,
+        WorldAssetRetention,
+        Option<WorldFarRing>,
+        bool,
+    ),
     camera: Transform,
     target: &Handle<Image>,
 ) -> Result<()> {
@@ -1221,6 +1325,10 @@ fn spawn_scene(
             world.spawn((streamed, Transform::IDENTITY));
         }
     }
+    if station {
+        spawn_station_sky(world, camera, target);
+        return Ok(());
+    }
     let dome = |mut commands: Commands,
                 mut meshes: ResMut<Assets<Mesh>>,
                 mut skies: ResMut<Assets<AshlarSkyMaterial>>,
@@ -1258,6 +1366,91 @@ fn spawn_scene(
         camera,
     ));
     Ok(())
+}
+
+/// The station's sky as the template game draws it: the space dome, a sun
+/// of 1,500 lux low in the west with its shadows, no ambient, and the
+/// space's environment light on the camera in place of the atmosphere and
+/// its fog.
+fn spawn_station_sky(world: &mut World, camera: Transform, target: &Handle<Image>) {
+    let space = AshlarSpace {
+        sun: Vec3::new(-0.9, 0.3, -0.2).normalize(),
+        galaxy_pole: Vec3::new(0.3, 0.2, 0.93).normalize(),
+        planet: Some(AshlarPlanet {
+            centre: Vec3::new(0.0, -0.45, 0.89).normalize(),
+            ..AshlarPlanet::default()
+        }),
+        ..AshlarSpace::default()
+    };
+    let dome = {
+        let space = space.clone();
+        move |mut commands: Commands,
+              mut meshes: ResMut<Assets<Mesh>>,
+              mut skies: ResMut<Assets<AshlarSpaceSkyMaterial>>| {
+            commands.spawn(space_dome_bundle(&mut meshes, &mut skies, &space));
+        }
+    };
+    if let Err(error) = world.run_system_once(dome) {
+        eprintln!("world-frames: no space dome: {error}");
+    }
+    world.insert_resource(GlobalAmbientLight {
+        brightness: 0.0,
+        ..default()
+    });
+    world.spawn((
+        DirectionalLight {
+            illuminance: 1500.0,
+            shadow_maps_enabled: true,
+            ..default()
+        },
+        bevy::camera::visibility::RenderLayers::from_layers(&[0, 7]),
+        CascadeShadowConfigBuilder {
+            num_cascades: 3,
+            maximum_distance: 300.0,
+            ..default()
+        }
+        .build(),
+        Transform::default().looking_to(-space.sun, Vec3::Y),
+    ));
+    world.spawn((
+        Camera3d::default(),
+        RenderTarget::Image(target.clone().into()),
+        Projection::Perspective(PerspectiveProjection {
+            far: 4000.0,
+            ..default()
+        }),
+        WorldStreamOrigin,
+        camera,
+    ));
+    world.insert_resource(space);
+}
+
+/// The space's environment light on the camera, once the app's plugins have
+/// finished: Bevy's environment map generation registers what the light
+/// needs only then, and refuses a light spawned before it.
+fn light_station_camera(
+    mut commands: Commands,
+    mut images: ResMut<Assets<Image>>,
+    space: Res<AshlarSpace>,
+    cameras: Query<Entity, With<Camera3d>>,
+) {
+    for camera in &cameras {
+        commands
+            .entity(camera)
+            .insert(space_environment_light(&mut images, &space, None));
+    }
+}
+
+/// Every door of the station open as it spawns, the airlock's two among
+/// them, and standing there at once: the walk passes through each doorway,
+/// and a door still sliding would draw a room a frame late.
+fn open_doors(mut joints: Query<&mut AshlarJoint, Added<AshlarJoint>>) {
+    for mut joint in &mut joints {
+        if joint.id.starts_with("door-") {
+            joint.open();
+            joint.position = joint.target;
+        }
+    }
 }
 
 fn begin_frame(mut harness: ResMut<Harness>) {
