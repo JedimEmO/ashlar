@@ -460,6 +460,71 @@ stills-diff *args:
     if [ "$status" -ne 0 ]; then echo "stills-diff: the tour failed (exit $status); the stills after the one that failed were not taken" >&2; fi
     exit "$status"
 
+# The station in a window over a fresh content step: the template game's
+# second place, the one `--place station` picks in both steps. The content
+# step writes it under assets/station and leaves the settlement alone.
+[doc('The content step for the station, then the template game walking it: `just station --handheld`.')]
+station *args:
+    cargo run --release -p integration-content -- --place station
+    cargo run --release -p integration-game -- --place station {{args}}
+
+# The station's stills, headless, after its content step, into
+# target/slice/station/<preset>, as `slice-tour` takes the settlement's.
+# `tour`, the default, takes every station still in `soft`; `looks` takes
+# each in plain, soft and heavy, with the three side by side in
+# `<still>.compare.png`. A shot that stands in a section not built yet
+# never lands, so name the built ones with `--shots`:
+# `just station-tour looks --shots station-corridor,station-cabin`.
+[doc("The station's stills after its content step: `just station-tour [tour|looks] [--shots a,b]`.")]
+station-tour *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    set -- {{args}}
+    preset=tour
+    if [ $# -gt 0 ] && [[ "$1" != -* ]]; then preset="$1"; shift; fi
+    case "$preset" in
+      tour) extra=() ;;
+      looks) extra=(--looks plain,soft,heavy) ;;
+      *) echo "station-tour: no preset '$preset' (tour, looks)" >&2; exit 2 ;;
+    esac
+    cargo run --release -p integration-content -- --place station
+    cargo run --release -p integration-game -- --place station --tour "target/slice/station/$preset" "${extra[@]}" "$@"
+
+# A few station stills after a change, each beside its accepted one in
+# target/slice/station/accepted (`just station-accept`), as `look` does for
+# the settlement: into target/slice/station/look, with
+# `<shot>.before-after.png` there and the most changed in
+# target/slice/station/look.diff.png. The station is cooked whole; its cache
+# makes a run after a small change short.
+[doc('A few station stills after a change, each beside its accepted one: `just station-look station-cabin`.')]
+station-look shots *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    clock() { echo $(( $(date +%s%N) / 1000000 )); }
+    since() { local d=$(( $(clock) - $1 )); printf '%d.%d' $(( d / 1000 )) $(( d % 1000 / 100 )); }
+    t0=$(clock)
+    cargo build --release -p integration-content -p integration-game
+    target/release/integration-content --place station
+    cooked=$(since "$t0"); t1=$(clock)
+    rm -rf target/slice/station/look
+    target/release/integration-game --place station --tour target/slice/station/look --shots "{{shots}}" {{args}}
+    shot=$(since "$t1")
+    target/release/integration-game --diff target/slice/station/accepted target/slice/station/look --shots "{{shots}}" --pairs --sheet target/slice/station/look.diff.png
+    echo "station-look: build and content ${cooked} s, stills ${shot} s, in all $(since "$t0") s"
+
+# Accept the station's stills in `from` (target/slice/station/tour) as the
+# ones `just station-look` compares against, in
+# target/slice/station/accepted. The set there is replaced.
+[doc('Accept the station tour in target/slice/station/tour as the stills later runs are compared with.')]
+station-accept from="target/slice/station/tour":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ ! -d "{{from}}" ]; then echo "no stills in {{from}}; \`just station-tour\` takes them" >&2; exit 1; fi
+    rm -rf target/slice/station/accepted
+    mkdir -p target/slice/station/accepted
+    find "{{from}}" -maxdepth 1 -name '*.png' ! -name '*.compare.png' ! -name '*.before-after.png' -exec cp {} target/slice/station/accepted/ \;
+    echo "accepted $(find target/slice/station/accepted -name '*.png' | wc -l) stills from {{from}} into target/slice/station/accepted"
+
 # How full each room of the four houses, each yard, the common and each
 # street is, from the buildings the content step builds, with nothing
 # rendered: floor area, things on the floor a square metre, the share of

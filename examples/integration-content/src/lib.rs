@@ -49,6 +49,7 @@ pub mod kit;
 pub mod palette;
 pub mod populated;
 pub mod settlement;
+pub mod station;
 pub mod streets;
 pub mod yards;
 

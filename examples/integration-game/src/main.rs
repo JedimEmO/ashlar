@@ -25,6 +25,9 @@
 //!
 //! `--handheld` draws with `SurfaceQuality::HANDHELD`, the handheld particle
 //! pool and no haze. `--look NAME` starts in that look, `soft` by default.
+//! `--place station` walks the station the content step writes with
+//! `--place station`, and `--tour` then takes the station's stills; a
+//! browser build takes its place from `ASHLAR_PLACE` when it is compiled.
 //! `--tour <dir>` takes its 50 stills
 //! headless and exits, and `--shots a,b` takes only those of them; `--shot
 //! <name> --screenshot <path>` takes one, and `--screenshot <path>` with `--at
@@ -84,6 +87,14 @@ fn options() -> Options {
             |shot: &mut Option<Shot>| shot.get_or_insert_with(Shot::spawn).name = "custom".into();
         match argument.as_str() {
             "--handheld" => options.handheld = true,
+            "--place" => {
+                let name = arguments.next().unwrap_or_default();
+                if let Some(place) = integration_game::place::Place::parse(&name) {
+                    options.place = place;
+                } else {
+                    warn!("no place called {name:?}; walking the settlement");
+                }
+            }
             "--screenshot" => options.screenshot = arguments.next().map(PathBuf::from),
             "--tour" => options.tour = arguments.next().map(PathBuf::from),
             "--flicker" => options.flicker = arguments.next().map(PathBuf::from),
@@ -233,10 +244,14 @@ fn size(value: Option<String>) -> Option<[u32; 2]> {
     }
 }
 
-/// A browser has no command line.
+/// A browser has no command line: the place is the one the build was
+/// compiled for (`ASHLAR_PLACE`).
 #[cfg(target_arch = "wasm32")]
 fn options() -> Options {
-    Options::default()
+    Options {
+        place: integration_game::place::Place::from_build(),
+        ..Options::default()
+    }
 }
 
 /// The renderer: a headless capture compiles each pipeline before the frame
@@ -250,7 +265,12 @@ fn render_plugin(headless: bool) -> bevy::render::RenderPlugin {
 
 /// The window, or for a headless capture no window, a manual clock at 60 Hz
 /// and an image of `size` (1280 × 800) to draw into.
-fn add_host_plugins(app: &mut App, headless: bool, size: Option<[u32; 2]>) {
+fn add_host_plugins(
+    app: &mut App,
+    headless: bool,
+    size: Option<[u32; 2]>,
+    place: integration_game::place::Place,
+) {
     let assets = AssetPlugin {
         file_path: ASSETS.to_owned(),
         // A `.meta` file is a request per asset and a 404 per request over
@@ -294,7 +314,7 @@ fn add_host_plugins(app: &mut App, headless: bool, size: Option<[u32; 2]>) {
     let _ = (headless, size);
     let window = WindowPlugin {
         primary_window: Some(Window {
-            title: "ashlar — the settlement".into(),
+            title: place.title().into(),
             canvas: Some("#slice".into()),
             fit_canvas_to_parent: true,
             prevent_default_event_handling: true,
@@ -516,7 +536,10 @@ fn write_sheets(
 /// tour has no shot for fails.
 #[cfg(not(target_arch = "wasm32"))]
 fn shots_where(list: &str) -> AppExit {
-    let tour = capture::tour();
+    let tour: Vec<capture::Shot> = capture::tour()
+        .into_iter()
+        .chain(capture::station_tour())
+        .collect();
     for name in list.split(',').map(str::trim).filter(|n| !n.is_empty()) {
         let Some(shot) = tour.iter().find(|shot| shot.name == name) else {
             eprintln!("no tour shot is called {name:?}");
@@ -557,7 +580,7 @@ fn main() -> AppExit {
         app.insert_resource(cascades);
     }
     app.insert_resource(options.lens);
-    add_host_plugins(&mut app, headless, options.size);
+    add_host_plugins(&mut app, headless, options.size, options.place);
     // A phone draws loose things to 0.6 of their reach: a cup goes at 12 m.
     let thing_reach = if options.handheld { 0.6 } else { 1.0 };
     app.add_plugins((
@@ -565,7 +588,10 @@ fn main() -> AppExit {
             thing_reach,
             ..AshlarPlugin::default()
         },
-        SlicePlugin { headless },
+        SlicePlugin {
+            headless,
+            place: options.place,
+        },
     ))
     .insert_resource(integration_game::air::AirOn(options.air));
     if options.time.is_some() {

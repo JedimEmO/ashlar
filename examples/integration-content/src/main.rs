@@ -75,12 +75,14 @@ fn populated(arguments: impl Iterator<Item = String>) -> Result<()> {
 
     let (mut json, mut cook, mut threads) = (false, true, 3);
     let mut only: Vec<String> = Vec::new();
+    let mut place = "settlement".to_owned();
     let mut arguments = arguments;
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "--json" => json = true,
             "--no-cook" => cook = false,
             "--only" => only.extend(list(arguments.next())),
+            "--place" => place = arguments.next().context("--place takes a name")?,
             "--threads" => {
                 threads = arguments
                     .next()
@@ -88,10 +90,13 @@ fn populated(arguments: impl Iterator<Item = String>) -> Result<()> {
                     .context("--threads takes a count")?;
             }
             other => bail!(
-                "unknown argument {other:?}; the report takes --only, --json, --no-cook and \
-                 --threads"
+                "unknown argument {other:?}; the report takes --only, --json, --no-cook, \
+                 --threads and --place"
             ),
         }
+    }
+    if place == "station" {
+        return station_populated(&only, json, cook.then_some(threads));
     }
     if only.is_empty() {
         only = structure_keys()
@@ -124,6 +129,58 @@ fn populated(arguments: impl Iterator<Item = String>) -> Result<()> {
     Ok(())
 }
 
+/// `populated --place station`: each room of each built station section,
+/// measured from the sections the station's step builds, `--only` keeping
+/// the sections it names. With `cook` (threads) the sections are cooked
+/// into `target/populated/assets` as the houses are, through the step's
+/// cache, for the cost columns; `--no-cook` leaves them empty.
+fn station_populated(only: &[String], json: bool, cook: Option<usize>) -> Result<()> {
+    use integration_content::{populated, station};
+    let started = Instant::now();
+    let mut fills = Vec::new();
+    let mut sections = station::sections()?;
+    sections.retain(|section| only.is_empty() || only.iter().any(|id| id == section.id));
+    for section in &sections {
+        let rows = populated::station(section);
+        let whole = populated::Fill {
+            room: "-".into(),
+            kind: "section".into(),
+            household: "-".into(),
+            area: rows.iter().map(|row| row.area).sum(),
+            floor_things: rows.iter().map(|row| row.floor_things).sum(),
+            wall: rows.iter().map(|row| row.wall).sum(),
+            covered: rows.iter().map(|row| row.covered).sum(),
+            longest_empty: rows.iter().map(|r| r.longest_empty).fold(0.0, f64::max),
+            surfaces: rows.iter().map(|row| row.surfaces).sum(),
+            filled: rows.iter().map(|row| row.filled).sum(),
+            loose: rows.iter().map(|row| row.loose).sum(),
+            merged: rows.iter().map(|row| row.merged).sum(),
+            cost: None,
+            structure: section.id.to_owned(),
+        };
+        fills.extend(rows);
+        fills.push(whole);
+    }
+    if let Some(threads) = cook {
+        let content = Content::new(REPORT_ROOT)
+            .resolution(Some(512))
+            .threads(NonZeroUsize::new(threads))
+            .cache(Some(CACHE));
+        populated::station_costs(&content, &sections, &mut fills, cook_jobs(threads))?;
+    }
+    if json {
+        println!("{}", populated::json(&fills));
+    } else {
+        print!("{}", populated::table(&fills));
+    }
+    eprintln!(
+        "populated, station: {} rows in {:.1?}",
+        fills.len(),
+        started.elapsed()
+    );
+    Ok(())
+}
+
 /// A comma-separated list's entries, trimmed, the empty ones left out.
 fn list(value: Option<String>) -> Vec<String> {
     value
@@ -136,8 +193,12 @@ fn list(value: Option<String>) -> Vec<String> {
 }
 
 /// The step's own arguments: the structures `--only` and `--at` name, empty
-/// for the whole step, and the threads.
-fn step_arguments(mut arguments: impl Iterator<Item = String>) -> Result<(Vec<String>, usize)> {
+/// for the whole step, the threads, and the place, `settlement` unless
+/// `--place` names another.
+fn step_arguments(
+    mut arguments: impl Iterator<Item = String>,
+) -> Result<(Vec<String>, usize, String)> {
+    let mut place = "settlement".to_owned();
     let mut only: Vec<String> = Vec::new();
     let mut at_points: Vec<[f64; 2]> = Vec::new();
     // Three threads: the step is a background job on a developer's machine,
@@ -163,8 +224,11 @@ fn step_arguments(mut arguments: impl Iterator<Item = String>) -> Result<(Vec<St
                     .and_then(|n| n.parse().ok())
                     .context("--threads takes a count")?;
             }
+            "--place" => place = arguments.next().context("--place takes a name")?,
             other => {
-                bail!("unknown argument {other:?}; the step takes --only, --at and --threads")
+                bail!(
+                    "unknown argument {other:?}; the step takes --only, --at, --threads and --place"
+                )
             }
         }
     }
@@ -184,33 +248,40 @@ fn step_arguments(mut arguments: impl Iterator<Item = String>) -> Result<(Vec<St
             only.clear();
         }
     }
-    Ok((only, threads))
+    match place.as_str() {
+        "settlement" | "station" => Ok((only, threads, place)),
+        other => bail!("there is no place {other:?}; the places are settlement and station"),
+    }
 }
 
-fn main() -> Result<()> {
-    let mut arguments = std::env::args().skip(1).peekable();
-    if arguments.peek().map(String::as_str) == Some("populated") {
-        return populated(arguments.skip(1));
-    }
-    let (only, threads) = step_arguments(arguments)?;
-    let content = Content::new(ASSETS)
-        .resolution(Some(512))
-        .threads(NonZeroUsize::new(threads))
-        .cache(Some(CACHE));
+/// The copies of the maps a build writes, under `station/` for the station,
+/// and the directories of the copies it does not, which an earlier build
+/// with the feature may have left.
+fn map_outputs(station: bool) -> (Vec<MaterialOutput<'static>>, Vec<&'static str>) {
+    let maps = |directory: &'static str| -> &'static str {
+        if !station {
+            return directory;
+        }
+        match directory {
+            "materials" => "station/materials",
+            "materials-bc" => "station/materials-bc",
+            _ => "station/materials-astc",
+        }
+    };
     let mut outputs = vec![MaterialOutput {
-        directory: "materials",
+        directory: maps("materials"),
         encoding: TextureEncoding::Raw,
     }];
     let mut stale = Vec::new();
     for (wanted, directory, encoding) in [
         (
             cfg!(feature = "bc"),
-            "materials-bc",
+            maps("materials-bc"),
             TextureEncoding::BlockCompressed,
         ),
         (
             cfg!(feature = "astc"),
-            "materials-astc",
+            maps("materials-astc"),
             TextureEncoding::Astc,
         ),
     ] {
@@ -223,8 +294,76 @@ fn main() -> Result<()> {
             stale.push(directory);
         }
     }
+    (outputs, stale)
+}
+
+/// `--place station`: the station's whole step, or its `--only` structures
+/// again, under `station/`.
+fn station_step(
+    content: &Content,
+    only: &[String],
+    outputs: &[MaterialOutput<'_>],
+    stale: &[&str],
+    threads: usize,
+    started: Instant,
+) -> Result<()> {
+    use integration_content::station;
+    if !only.is_empty() {
+        let cooked = station::cook_only(content, only, outputs, cook_jobs(threads))?;
+        for (path, bytes) in &cooked.structures {
+            println!("{path}, {:.2} MB", megabytes(*bytes));
+        }
+        println!(
+            "station, only {}: {:.1?}",
+            only.join(","),
+            started.elapsed()
+        );
+        return Ok(());
+    }
+    for directory in stale {
+        let stale = Path::new(ASSETS).join(directory);
+        if stale.exists() {
+            std::fs::remove_dir_all(&stale)?;
+        }
+    }
+    let cooked = station::cook(content, outputs, cook_jobs(threads))?;
+    for structure in &cooked.world.manifest.chunks[0].structures {
+        println!("{}", structure.asset);
+    }
+    println!(
+        "{} structures, {:.1} MB; {} loose thing files, {:.2} MB; {} bound materials, {:.1} MB",
+        cooked.world.structures_written,
+        megabytes(cooked.world.bytes),
+        cooked.things.len(),
+        megabytes(cooked.things.iter().map(|thing| thing.bytes).sum()),
+        cooked.bound.len(),
+        megabytes(cooked.material_bytes)
+    );
+    println!(
+        "station step: {:.1?} ({})",
+        started.elapsed(),
+        stages_line(&cooked.stages)
+    );
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let mut arguments = std::env::args().skip(1).peekable();
+    if arguments.peek().map(String::as_str) == Some("populated") {
+        return populated(arguments.skip(1));
+    }
+    let (only, threads, place) = step_arguments(arguments)?;
+    let content = Content::new(ASSETS)
+        .resolution(Some(512))
+        .threads(NonZeroUsize::new(threads))
+        .cache(Some(CACHE));
+    let station = place == "station";
+    let (outputs, stale) = map_outputs(station);
 
     let started = Instant::now();
+    if station {
+        return station_step(&content, &only, &outputs, &stale, threads, started);
+    }
     if !only.is_empty() {
         let cooked = cook_only(&content, &only, &outputs, cook_jobs(threads))?;
         for (path, bytes) in &cooked.structures {

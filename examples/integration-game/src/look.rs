@@ -45,7 +45,8 @@ use bevy::{
 use crate::{
     LensParts, SliceCamera,
     air::AirLook,
-    lights::{LampLook, Lamps, SoftLamps, night},
+    lights::{LampLook, Lamps, SoftLamps, night_at},
+    place::Place,
     sky::{self, DayCycle, Weather},
 };
 
@@ -475,7 +476,16 @@ pub fn plugin(app: &mut App) {
         .init_resource::<AshlarInteriorLight>()
         .add_systems(
             Update,
-            (keys, (dress_camera, light_sky, light_rooms))
+            (
+                keys,
+                (
+                    dress_camera,
+                    light_sky.run_if(|place: Option<Res<Place>>| {
+                        place.is_none_or(|place| *place == Place::Settlement)
+                    }),
+                    light_rooms,
+                ),
+            )
                 .chain()
                 .after(sky::write_atmosphere),
         );
@@ -506,9 +516,10 @@ fn dress_camera(
     parts: Option<Res<LensParts>>,
     quality: Option<Res<SurfaceQuality>>,
     cameras: Query<(Entity, Option<&Dressed>), With<SliceCamera>>,
+    place: Option<Res<Place>>,
 ) {
     let (hour, _) = hour_and_storm(day.as_deref(), None);
-    let n = night(hour);
+    let n = night_at(place.map_or(Place::Settlement, |place| *place), hour);
     let parts = parts.map_or(LensParts::ALL, |parts| *parts);
     let wanted = Dressed {
         look: looks.current,
@@ -631,6 +642,15 @@ fn light_sky(
     }
 }
 
+/// The colour of a station room's bounce on the day shift and the night
+/// shift: the strips' cool white, then their amber.
+///
+/// The station does not keep the settlement's bounce, which stands in for
+/// daylight off a sunlit floor and filled its rooms evenly. A look's
+/// [`LampLook::station_bounce`](crate::lights::LampLook::station_bounce) is
+/// all a station room gets past its fixtures' pools.
+pub const STATION_BOUNCE_TINT: [[f32; 3]; 2] = [[0.86, 0.93, 1.0], [1.0, 0.66, 0.36]];
+
 /// The 32nds the indoor light is written in.
 pub const ROOM_STEPS: f32 = 32.0;
 
@@ -668,7 +688,9 @@ fn light_rooms(
     mut lamps: ResMut<Lamps>,
     soft: Option<ResMut<SoftLamps>>,
     mut written: Local<RoomWrite>,
+    place: Option<Res<Place>>,
 ) {
+    let place = place.map_or(Place::Settlement, |place| *place);
     let look = looks.look();
     lamps.set_if_neq(Lamps(look.lamps));
     if let Some(mut soft) = soft {
@@ -679,15 +701,23 @@ fn light_rooms(
     }
     let (hour, level) = hour_and_storm(day.as_deref(), weather.as_deref());
     written.since += time.delta_secs();
-    let key = (looks.current, steps(night(hour)), steps(level));
+    let key = (looks.current, steps(night_at(place, hour)), steps(level));
     let new_look = written.key.is_none_or(|(old, ..)| old != looks.current);
     if written.key == Some(key) || (!new_look && written.since < sky::SHORTEST_WRITE) {
         return;
     }
     written.key = Some(key);
     written.since = 0.0;
-    interior
-        .set_if_neq(look.interior_at(f32::from(key.1) / ROOM_STEPS, f32::from(key.2) / ROOM_STEPS));
+    let mut light = look.interior_at(f32::from(key.1) / ROOM_STEPS, f32::from(key.2) / ROOM_STEPS);
+    if place == Place::Station {
+        let n = f32::from(key.1) / ROOM_STEPS;
+        let [day, night] = look.lamps.station_bounce;
+        let amount = mix(day, night, n);
+        light.bounce = std::array::from_fn(|k| {
+            amount * mix(STATION_BOUNCE_TINT[0][k], STATION_BOUNCE_TINT[1][k], n)
+        });
+    }
+    interior.set_if_neq(light);
 }
 
 #[cfg(test)]

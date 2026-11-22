@@ -280,6 +280,7 @@ pub fn describe(key: &str) -> &'static str {
         "curtain-wall" => "Glazed curtain wall with mullions and lit floors.",
         "damaged-plaster" => "Plaster fallen away to the brick behind.",
         "dark-recess" => "The near-black of a deep opening.",
+        "deck-grating" => "Open steel bar grating over a dark sub-floor, sci-fi.",
         "desert-sand" => "Wind-rippled sand.",
         "dressed-stone" => "Tooled freestone with no joints, for mouldings, quoins and sills.",
         "emissive-strip" => "A lit strip light.",
@@ -287,8 +288,12 @@ pub fn describe(key: &str) -> &'static str {
         "formed-concrete" => "Board- and panel-formed concrete with tie holes.",
         "glass" => "Dark facade glazing for buildings with no modelled interior.",
         "window-glass" => "A clear pane you see through from both sides, with faint smudges.",
+        "viewport-glass" => {
+            "A station viewport's thick pane, greasy with prints and catching a streak of the room's light."
+        }
         "glazed-ceramic" => "Kiln-glazed ceramic with craquelure crazing under a glossy coat.",
         "grass" => "A lawn's surface; in the preview it grows blades too.",
+        "hazard-paint" => "Worn yellow-and-black hazard stripes over steel.",
         "holo-sign" => "A holographic sign's scanlines.",
         "hull-plating" => "Riveted hull plates in bands, sci-fi.",
         "interior-panelling" => "Lit interior wall panels, sci-fi.",
@@ -310,6 +315,7 @@ pub fn describe(key: &str) -> &'static str {
         "snow" => "Wind-drifted alpine snowpack with sculpted sastrugi ripples.",
         "stained-concrete" => "Concrete streaked and stained by weather.",
         "stained-glass" => "Cathedral jewel stained-glass panes set in dark pewter lead cames.",
+        "station-panel" => "Painted station wall panels with seams, fasteners and grime, sci-fi.",
         "steel" => "Bare brushed steel.",
         "stone-cladding" => "Stone cladding panels on a grid.",
         "tread-plate" => "Diamond tread plate.",

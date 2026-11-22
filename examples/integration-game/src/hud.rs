@@ -38,6 +38,7 @@ use crate::{
     colliders::Player,
     doors::DoorInReach,
     look::Looks,
+    place::Place,
     sky::{DayCycle, Weather},
 };
 
@@ -250,7 +251,8 @@ pub fn plugin(headless: bool) -> impl Fn(&mut App) {
     }
 }
 
-fn spawn(mut commands: Commands) {
+fn spawn(mut commands: Commands, place: Option<Res<Place>>) {
+    let place = place.map_or(Place::Settlement, |place| *place);
     commands.spawn((
         LoadingScreen,
         Node {
@@ -264,7 +266,7 @@ fn spawn(mut commands: Commands) {
         BackgroundColor(Color::srgb(0.047, 0.055, 0.071)),
         GlobalZIndex(10),
         children![(
-            Text::new("Loading the settlement"),
+            Text::new(format!("Loading the {}", place.name())),
             TextFont {
                 font_size: FontSize::Px(26.0),
                 ..default()
@@ -353,7 +355,9 @@ fn loading_screen(
     screens: Query<(Entity, &Children), With<LoadingScreen>>,
     mut texts: Query<&mut Text, Without<HudLine>>,
     mut players: Query<&mut Player>,
+    place: Option<Res<Place>>,
 ) {
+    let place = place.map_or(Place::Settlement, |place| *place);
     for (screen, children) in &screens {
         if loading.ready {
             commands.entity(screen).despawn();
@@ -365,8 +369,10 @@ fn loading_screen(
         for &child in children {
             if let Ok(mut text) = texts.get_mut(child) {
                 let line = format!(
-                    "Loading the settlement: {} of {} files",
-                    loading.loaded, loading.files
+                    "Loading the {}: {} of {} files",
+                    place.name(),
+                    loading.loaded,
+                    loading.files
                 );
                 if text.0 != line {
                     text.0 = line;

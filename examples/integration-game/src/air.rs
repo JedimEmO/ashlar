@@ -44,8 +44,9 @@ use crate::{
     SliceCamera,
     fixtures::{BRAZIER_FIRE, TORCH_FLAME, fixtures, room_of},
     landmarks::KEEP_CHIMNEY,
-    lights::{FixtureKind, RoomFurniture, RoomSight, adapt_exposure, night, rank_lights},
+    lights::{FixtureKind, RoomFurniture, RoomSight, adapt_exposure, night_at, rank_lights},
     look::{K4000, Looks},
+    place::Place,
     sky::{DayCycle, Weather},
 };
 
@@ -244,6 +245,30 @@ pub fn haze_for(air: &AirLook, night: f32, storm: f32, indoors: f32) -> AshlarHa
         } else {
             air.steps[1]
         })
+        .with_reach(HAZE_REACH)
+        .with_tint(LinearRgba::rgb(r, g, b))
+}
+
+/// What the station's haze is of a look's day haze indoors: `soft`'s 0.035
+/// becomes 0.010 and `heavy`'s 0.06 becomes 0.017. No sun's beam stands in
+/// it, only the strips' cones, and at a house's density the cones filled a
+/// cabin with fog.
+pub const STATION_HAZE_SHARE: f32 = 0.29;
+
+/// The gain on the light the station's haze scatters, on either shift.
+pub const LIGHT_STATION: f32 = 0.25;
+
+/// The camera's haze in the station in `air`: thinner than a house's, the
+/// same on both shifts, lit by the strips that cast shadows.
+#[must_use]
+pub fn station_haze(air: &AirLook) -> AshlarHaze {
+    let density = air.haze_in[0] * STATION_HAZE_SHARE;
+    if density <= 0.0 {
+        return AshlarHaze::OFF;
+    }
+    let [r, g, b] = air.tint;
+    AshlarHaze::new(density, air.scattering, air.asymmetry, LIGHT_STATION)
+        .with_steps(air.steps[0])
         .with_reach(HAZE_REACH)
         .with_tint(LinearRgba::rgb(r, g, b))
 }
@@ -702,11 +727,18 @@ pub fn plugin(app: &mut App) {
     );
 }
 
-/// The night factor and storm level now, noon and dry without a clock or
-/// weather.
-fn hour_and_storm(day: Option<&DayCycle>, weather: Option<&Weather>) -> (f32, f32) {
+/// The night factor and storm level now in `place`, noon and dry without a
+/// clock or weather.
+fn hour_and_storm(
+    day: Option<&DayCycle>,
+    weather: Option<&Weather>,
+    place: Option<&Place>,
+) -> (f32, f32) {
     (
-        night(day.map_or(12.0, |day| day.hour)),
+        night_at(
+            place.copied().unwrap_or_default(),
+            day.map_or(12.0, |day| day.hour),
+        ),
         weather.map_or(0.0, |weather| weather.level.clamp(0.0, 1.0)),
     )
 }
@@ -741,6 +773,7 @@ pub fn hang_effects(
     effects_now: Query<Entity, With<AirEffect>>,
     keep: Query<(), With<KeepSmoke>>,
     hung: Query<Entity, With<EffectsHung>>,
+    place: Option<Res<Place>>,
 ) {
     if !air.0 {
         for entity in &effects_now {
@@ -752,7 +785,9 @@ pub fn hang_effects(
         return;
     }
     let look = looks.map_or(AirLook::SOFT, |looks| looks.look().air);
-    if keep.is_empty() {
+    // The keep's smoke is the settlement's.
+    let settlement = place.is_none_or(|place| *place == Place::Settlement);
+    if settlement && keep.is_empty() {
         let effect = Effect {
             kind: EffectKind::ChimneySmoke,
             room: None,
@@ -931,9 +966,10 @@ pub fn drive_effects(
     weather: Option<Res<Weather>>,
     sight: Option<Res<RoomSight>>,
     mut effects: Query<(&AirEffect, &mut AshlarEmitter, &mut Visibility)>,
+    place: Option<Res<Place>>,
 ) {
     let look = looks.map_or(AirLook::SOFT, |looks| looks.look().air);
-    let (dark, storm) = hour_and_storm(day.as_deref(), weather.as_deref());
+    let (dark, storm) = hour_and_storm(day.as_deref(), weather.as_deref(), place.as_deref());
     // In 32nds, so a turning day does not rewrite the emitters every frame.
     let dark = (dark * 32.0).round() / 32.0;
     let storm = (storm * 32.0).round() / 32.0;
@@ -1020,6 +1056,7 @@ pub fn drive_haze(
         ),
         With<SliceCamera>,
     >,
+    place: Option<Res<Place>>,
 ) {
     let handheld = quality.is_some_and(|quality| *quality == SurfaceQuality::HANDHELD);
     if !air.0 || handheld {
@@ -1033,7 +1070,7 @@ pub fn drive_haze(
         return;
     }
     let look = looks.map_or(AirLook::SOFT, |looks| looks.look().air);
-    let (dark, storm) = hour_and_storm(day.as_deref(), weather.as_deref());
+    let (dark, storm) = hour_and_storm(day.as_deref(), weather.as_deref(), place.as_deref());
     let within = sight
         .as_deref()
         .and_then(|sight| sight.within.as_ref())
@@ -1059,7 +1096,11 @@ pub fn drive_haze(
             })
             .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
             .map(|(_, _, filled)| AshlarHazeBox(filled));
-        let wanted = haze_for(&look, dark, storm, if house.is_some() { 1.0 } else { 0.0 });
+        let wanted = if place.as_deref() == Some(&Place::Station) {
+            station_haze(&look)
+        } else {
+            haze_for(&look, dark, storm, if house.is_some() { 1.0 } else { 0.0 })
+        };
         match haze {
             Some(mut haze) => {
                 if *haze != wanted {

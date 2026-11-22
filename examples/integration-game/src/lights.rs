@@ -68,6 +68,7 @@ use crate::{
     SliceCamera,
     colliders::Player,
     fixtures::{Fixture, fixtures, street_lights},
+    place::Place,
     sky::{DayCycle, Weather, sun_elevation},
 };
 
@@ -89,6 +90,15 @@ pub enum FixtureKind {
     Window,
     /// A lamp post's lantern or a brazier in the open, lit by night.
     Street,
+    /// A station's light strip in a ceiling chamfer, tipped towards the
+    /// room's middle.
+    Strip,
+    /// A station's ceiling panel, pointing down.
+    Panel,
+    /// The glow of a screen or a console, out of its face.
+    Glow,
+    /// A station's floor guide and emergency light: dark on the day shift.
+    Guide,
 }
 
 /// How one kind of fixture shines in a look.
@@ -169,6 +179,27 @@ pub struct LampLook {
     pub window_storm: (f32, [f32; 3]),
     /// Stops the exposure opens indoors, by day and by night.
     pub open_ev: [f32; 2],
+    /// A station's light strip, by the day shift and the night shift.
+    pub strip: FixtureLook,
+    /// A station's ceiling panel.
+    pub panel: FixtureLook,
+    /// A screen's or a console's glow.
+    pub glow: FixtureLook,
+    /// A station's floor guide.
+    pub guide: FixtureLook,
+    /// A window in the station: the planet's light, the same at every hour.
+    pub planetshine: FixtureLook,
+    /// A station's warm lamp, a `light-lamp-` part: the one warm light in a
+    /// cabin, a reading lamp over a bunk.
+    pub accent: FixtureLook,
+    /// Stops the exposure opens in the station, on the day shift and the
+    /// night shift. The station is indoors throughout, so this is all the
+    /// look's exposure there.
+    pub station_ev: [f32; 2],
+    /// The bounce a station room keeps on the day shift and the night shift,
+    /// cd/m², in the strips' colour of that shift. Low, so a room has the
+    /// pools of its fixtures and dark between them, and lower by night.
+    pub station_bounce: [f32; 2],
 }
 
 impl LampLook {
@@ -197,6 +228,17 @@ impl LampLook {
         street: steady(kelvin::K2200, [0.0, 9_000.0], None),
         window_storm: (0.45, [0.85, 0.87, 0.95]),
         open_ev: [1.5, 0.5],
+        strip: station::STRIP,
+        panel: station::PANEL,
+        glow: station::GLOW,
+        guide: station::GUIDE,
+        planetshine: station::PLANETSHINE,
+        accent: station::ACCENT,
+        // Plain has no haze to lift its shadows and its tonemapper crushes
+        // what is under a hundredth of white to black, so it opens the
+        // furthest and keeps the most bounce: everything in it must read.
+        station_ev: [3.2, 4.4],
+        station_bounce: [14.0, 5.0],
     };
 
     /// Pools of warm lamplight: a 2500 K pendant pointing down, fires that
@@ -211,6 +253,14 @@ impl LampLook {
         street: fire(kelvin::K1900, [0.0, 9_000.0], (1.45, 0.90), 0.04),
         window_storm: (0.45, [0.85, 0.87, 0.95]),
         open_ev: [2.0, 1.0],
+        strip: station::STRIP,
+        panel: station::PANEL,
+        glow: station::GLOW,
+        guide: station::GUIDE,
+        planetshine: station::PLANETSHINE,
+        accent: station::ACCENT,
+        station_ev: [2.0, 2.6],
+        station_bounce: [7.0, 2.2],
     };
 
     /// Soft pushed further: dimmer, redder lamps in narrower cones, and
@@ -225,6 +275,16 @@ impl LampLook {
         street: fire(kelvin::K1800, [0.0, 8_000.0], (1.45, 0.90), 0.05),
         window_storm: (0.45, [0.85, 0.87, 0.95]),
         open_ev: [1.8, 0.8],
+        strip: station::STRIP,
+        panel: station::PANEL,
+        glow: station::GLOW,
+        guide: station::GUIDE,
+        planetshine: station::PLANETSHINE,
+        accent: station::ACCENT,
+        // A stop under soft, with less bounce: darker, and the pools of the
+        // strips stand out further.
+        station_ev: [1.3, 1.9],
+        station_bounce: [4.5, 1.4],
     };
 
     /// How `kind` shines.
@@ -238,6 +298,131 @@ impl LampLook {
             FixtureKind::Candle => &self.candle,
             FixtureKind::Window => &self.window,
             FixtureKind::Street => &self.street,
+            FixtureKind::Strip => &self.strip,
+            FixtureKind::Panel => &self.panel,
+            FixtureKind::Glow => &self.glow,
+            FixtureKind::Guide => &self.guide,
+        }
+    }
+
+    /// How `kind` shines in `place`: a window in the station is
+    /// [`LampLook::planetshine`], a lamp there is its warm
+    /// [`LampLook::accent`], and everything else as [`LampLook::of`].
+    #[must_use]
+    pub fn of_in(&self, kind: FixtureKind, place: Place) -> &FixtureLook {
+        match (place, kind) {
+            (Place::Station, FixtureKind::Window) => &self.planetshine,
+            (Place::Station, FixtureKind::Lamp) => &self.accent,
+            _ => self.of(kind),
+        }
+    }
+}
+
+/// How the station's fixtures shine before a look tunes them.
+///
+/// The strips are cool white on the day shift and fall to an eighth, amber,
+/// on the night shift; the ceiling panels of the rooms fall further, since
+/// their crew sleep; the guides are dark by day and amber by night; a
+/// viewport lets in the planet's blue at every hour, and a cabin's reading
+/// lamp is its one warm light. The settlement's looks carry these unchanged:
+/// nothing there is a strip.
+pub mod station {
+    use super::FixtureLook;
+
+    /// A strip: a spot 1.2 rad wide, 0.5 rad at full. Bluer than the 4,500 K
+    /// the lens is, so it still reads cool under `soft`'s warm grade.
+    pub const STRIP: FixtureLook = FixtureLook {
+        on: true,
+        colour: [[0.74, 0.86, 1.0], [1.0, 0.55, 0.22]],
+        lumens: [16_000.0, 2_000.0],
+        cone: Some((1.2, 0.5)),
+        flicker: 0.0,
+    };
+    /// A ceiling panel, pointing down: a pool under it, not the whole room.
+    pub const PANEL: FixtureLook = FixtureLook {
+        on: true,
+        colour: [[0.80, 0.89, 1.0], [1.0, 0.55, 0.22]],
+        lumens: [16_000.0, 900.0],
+        cone: Some((1.0, 0.45)),
+        flicker: 0.0,
+    };
+    /// A cabin's reading lamp, about 2,700 K, in a tight cone, the same on
+    /// both shifts: someone reads by it at any hour.
+    pub const ACCENT: FixtureLook = FixtureLook {
+        on: true,
+        colour: [[1.0, 0.64, 0.33], [1.0, 0.58, 0.28]],
+        lumens: [2_400.0, 1_600.0],
+        cone: Some((0.85, 0.35)),
+        flicker: 0.0,
+    };
+    /// How far a lamp reaches, metres.
+    pub const ACCENT_RANGE: f32 = 3.0;
+    /// A screen's cyan glow, a point light reaching 1.5 m.
+    pub const GLOW: FixtureLook = FixtureLook {
+        on: true,
+        colour: [[0.35, 0.85, 1.0], [0.35, 0.85, 1.0]],
+        lumens: [600.0, 600.0],
+        cone: None,
+        flicker: 0.0,
+    };
+    /// A floor guide: amber by night.
+    pub const GUIDE: FixtureLook = FixtureLook {
+        on: true,
+        colour: [[1.0, 0.55, 0.12], [1.0, 0.55, 0.12]],
+        lumens: [0.0, 400.0],
+        cone: None,
+        flicker: 0.0,
+    };
+    /// The planet's light through a viewport.
+    pub const PLANETSHINE: FixtureLook = FixtureLook {
+        on: true,
+        colour: [[0.70, 0.82, 1.0], [0.70, 0.82, 1.0]],
+        lumens: [4_000.0, 4_000.0],
+        cone: Some((1.05, 0.35)),
+        flicker: 0.0,
+    };
+    /// A guide with its section's power off: red, at every hour.
+    pub const EMERGENCY: ([f32; 3], f32) = ([1.0, 0.08, 0.04], 800.0);
+    /// How far a glow reaches, metres.
+    pub const GLOW_RANGE: f32 = 1.5;
+    /// How far a guide reaches, metres.
+    pub const GUIDE_RANGE: f32 = 2.0;
+}
+
+/// Which of the station's sections have power: the works and the hab. The
+/// play layer's breaker writes it; with a section's power off its strips and
+/// panels are dark and every guide in it burns red at
+/// [`station::EMERGENCY`].
+#[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StationPower {
+    /// The works: the corridor, hydroponics and engineering.
+    pub works: bool,
+    /// The hab: the corridor, the cabins, the head, the stores, the mess and
+    /// the galley.
+    pub hab: bool,
+}
+
+impl Default for StationPower {
+    fn default() -> Self {
+        Self {
+            works: true,
+            hab: true,
+        }
+    }
+}
+
+impl StationPower {
+    /// Whether the section a structure is cooked from has power, by the
+    /// structure's file: a file of `station-works` or `station-hab` asks
+    /// those, and any other has power.
+    #[must_use]
+    pub fn powers(&self, file: &str) -> bool {
+        if file.contains("station-works") {
+            self.works
+        } else if file.contains("station-hab") {
+            self.hab
+        } else {
+            true
         }
     }
 }
@@ -269,6 +454,10 @@ pub struct RoomLights {
     pub windows: usize,
     /// The most lamp posts and braziers in the open, nearest the camera.
     pub streets: usize,
+    /// The most screen and console glows.
+    pub glows: usize,
+    /// The most floor guides and emergency lights.
+    pub guides: usize,
     /// Metres from the camera to a room's box past which its lights are off.
     /// The far pane's glow starts here, so a window lit by a real light hands
     /// over to a glowing one.
@@ -289,6 +478,8 @@ impl Default for RoomLights {
             candles: 3,
             windows: 10,
             streets: 6,
+            glows: 6,
+            guides: 4,
             reach: 40.0,
             shadows: 3,
         }
@@ -296,27 +487,68 @@ impl Default for RoomLights {
 }
 
 impl RoomLights {
+    /// The station's budget: 28 lights, 12 strips and panels, 6 glows, 4
+    /// guides and 4 viewports' planetshine, and two spare, with three spot
+    /// shadows. On the handheld tier 8 with no shadows: 5 strips and panels
+    /// and one of each other kind.
+    #[must_use]
+    pub fn station(handheld: bool) -> Self {
+        if handheld {
+            Self {
+                max: 8,
+                lamps: 5,
+                glows: 1,
+                guides: 1,
+                windows: 1,
+                fires: 0,
+                candles: 0,
+                streets: 0,
+                shadows: 0,
+                ..Self::default()
+            }
+        } else {
+            Self {
+                max: 28,
+                lamps: 12,
+                glows: 6,
+                guides: 4,
+                windows: 4,
+                fires: 0,
+                candles: 0,
+                streets: 0,
+                ..Self::default()
+            }
+        }
+    }
+
     /// The cap on `kind`.
     #[must_use]
     pub fn cap(&self, kind: FixtureKind) -> usize {
         match kind {
-            FixtureKind::Pendant | FixtureKind::Lamp => self.lamps,
+            FixtureKind::Pendant | FixtureKind::Lamp | FixtureKind::Strip | FixtureKind::Panel => {
+                self.lamps
+            }
             FixtureKind::Hearth | FixtureKind::Range => self.fires,
             FixtureKind::Candle => self.candles,
             FixtureKind::Window => self.windows,
             FixtureKind::Street => self.streets,
+            FixtureKind::Glow => self.glows,
+            FixtureKind::Guide => self.guides,
         }
     }
 }
 
-/// The share of a cap `kind` draws from: pendants and lamps one, fires one.
+/// The share of a cap `kind` draws from: pendants, lamps, strips and panels
+/// one, fires one.
 fn cap_group(kind: FixtureKind) -> usize {
     match kind {
-        FixtureKind::Pendant | FixtureKind::Lamp => 0,
+        FixtureKind::Pendant | FixtureKind::Lamp | FixtureKind::Strip | FixtureKind::Panel => 0,
         FixtureKind::Hearth | FixtureKind::Range => 1,
         FixtureKind::Candle => 2,
         FixtureKind::Window => 3,
         FixtureKind::Street => 4,
+        FixtureKind::Glow => 5,
+        FixtureKind::Guide => 6,
     }
 }
 
@@ -349,6 +581,9 @@ pub struct RoomLight {
     pub fixture: Fixture,
     /// Its flicker's phase, seconds, so two fires do not flicker as one.
     pub phase: f32,
+    /// The cooked file of its root, empty for a root with none; the station's
+    /// power is per file ([`StationPower::powers`]).
+    pub structure: String,
 }
 
 /// On a building root: its furniture's placements, where they do not come
@@ -633,7 +868,9 @@ pub fn hang_lights(
         Without<AshlarSpawnBeyond>,
     >,
     lights: Query<(), With<RoomLight>>,
+    place: Option<Res<Place>>,
 ) {
+    let place = place.map_or(Place::Settlement, |place| *place);
     for (root, spaces, building, furniture, children, hung) in &roots {
         if hung && !spaces.is_changed() {
             continue;
@@ -656,6 +893,9 @@ pub fn hang_lights(
                 commands.entity(*child).despawn();
             }
         }
+        let structure = building
+            .and_then(|building| building.building.path())
+            .map_or_else(String::new, ToString::to_string);
         for fixture in fixtures(instances, &spaces) {
             let room = spaces.rooms[fixture.room].clone();
             let mut light = commands.spawn((
@@ -665,12 +905,13 @@ pub fn hang_lights(
                     room,
                     fixture,
                     phase: phase(fixture.at),
+                    structure: structure.clone(),
                 },
                 aimed(fixture.at, fixture.aim),
                 Visibility::Hidden,
                 ChildOf(root),
             ));
-            match lamps.0.of(fixture.kind).cone {
+            match lamps.0.of_in(fixture.kind, place).cone {
                 Some(cone) => light.insert(spot_light(&fixture, cone)),
                 None => light.insert(point_light(&fixture)),
             };
@@ -750,6 +991,17 @@ pub fn inside(room: &Room, p: Vec3, margin: f32) -> bool {
 #[must_use]
 pub fn night(hour: f32) -> f32 {
     ((0.05 - sun_elevation(hour)) / 0.15).clamp(0.0, 1.0)
+}
+
+/// The night factor in `place`: [`night`] in the settlement, and the night
+/// shift ([`crate::space::night_shift`]) in the station, whose clock is the
+/// ship's and not the sun's.
+#[must_use]
+pub fn night_at(place: Place, hour: f32) -> f32 {
+    match place {
+        Place::Settlement => night(hour),
+        Place::Station => crate::space::night_shift(hour),
+    }
 }
 
 /// How far the camera moves, metres, or turns, radians, before the rooms it
@@ -896,6 +1148,41 @@ fn differs(a: f32, b: f32) -> bool {
     (a - b).abs() > 1e-4
 }
 
+/// What `light` gives now, lumens and colour, flicker aside: its look's at
+/// the night factor `dark` and `storm` of the way into a storm, in `place`.
+/// A station light in a section with its power off is a dark strip or panel
+/// and a red guide.
+fn shine_now(
+    look: &LampLook,
+    light: &RoomLight,
+    (place, power): (Place, StationPower),
+    dark: f32,
+    storm: f32,
+) -> (f32, [f32; 3]) {
+    let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    let kind = light.fixture.kind;
+    let shine = look.of_in(kind, place);
+    let mut lumens = mix(shine.lumens[0], shine.lumens[1], dark);
+    let mut colour: [f32; 3] =
+        std::array::from_fn(|k| mix(shine.colour[0][k], shine.colour[1][k], dark));
+    if kind == FixtureKind::Window && place == Place::Settlement {
+        let (share, grey) = look.window_storm;
+        lumens *= mix(1.0, share, storm);
+        colour = std::array::from_fn(|k| mix(colour[k], grey[k], storm));
+    }
+    if !shine.on {
+        lumens = 0.0;
+    }
+    if place == Place::Station && !power.powers(&light.structure) {
+        match kind {
+            FixtureKind::Strip | FixtureKind::Panel => lumens = 0.0,
+            FixtureKind::Guide => (colour, lumens) = station::EMERGENCY,
+            _ => {}
+        }
+    }
+    (lumens, colour)
+}
+
 /// Turn on the nearest lights within reach, as many of each kind as the
 /// budget allows, set their power and colour for the hour, the weather and
 /// the look, give shadows to the pendants of the camera's room and the rooms
@@ -934,32 +1221,22 @@ pub fn rank_lights(
     )>,
     players: Query<&Player>,
     (mut sights, mut cuts): (Local<HashMap<Entity, Sight>>, Local<Cuts>),
+    (place, power): (Option<Res<Place>>, Option<Res<StationPower>>),
 ) {
     let Some((camera, projection)) = cameras.iter().next() else {
         sight.set_if_neq(RoomSight::default());
         return;
     };
+    let place = place.map_or(Place::Settlement, |place| *place);
+    let power = power.map_or_else(StationPower::default, |power| *power);
     let eye = camera.translation();
-    let dark = night(day.map_or(12.0, |day| day.hour));
+    let dark = night_at(place, day.map_or(12.0, |day| day.hour));
     let storm = weather.map_or(0.0, |weather| weather.level.clamp(0.0, 1.0));
     let look = lamps.0;
-    let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
 
     let mut ranked: Vec<Ranked> = Vec::new();
     for (_, light, ..) in &lights {
-        let kind = light.fixture.kind;
-        let shine = look.of(kind);
-        let mut lumens = mix(shine.lumens[0], shine.lumens[1], dark);
-        let mut colour: [f32; 3] =
-            std::array::from_fn(|k| mix(shine.colour[0][k], shine.colour[1][k], dark));
-        if kind == FixtureKind::Window {
-            let (share, grey) = look.window_storm;
-            lumens *= mix(1.0, share, storm);
-            colour = std::array::from_fn(|k| mix(colour[k], grey[k], storm));
-        }
-        if !shine.on {
-            lumens = 0.0;
-        }
+        let (lumens, colour) = shine_now(&look, light, (place, power), dark, storm);
         let Ok((root, ..)) = roots.get(light.root) else {
             ranked.push(Ranked {
                 distance: f32::INFINITY,
@@ -984,7 +1261,21 @@ pub fn rank_lights(
         });
     }
     let mut order: Vec<usize> = (0..ranked.len()).collect();
-    order.sort_by(|&a, &b| ranked[a].distance.total_cmp(&ranked[b].distance));
+    // By the way to each light's room. In the station, among the lights of
+    // one room, the camera's own among them, by the way to the light: the
+    // shadows go to the strips overhead and not to the far end of a
+    // corridor. A house's room has one lamp, and keeps its order.
+    order.sort_by(|&a, &b| {
+        let by_room = ranked[a].distance.total_cmp(&ranked[b].distance);
+        if place == Place::Station {
+            by_room.then(
+                eye.distance(ranked[a].at)
+                    .total_cmp(&eye.distance(ranked[b].at)),
+            )
+        } else {
+            by_room
+        }
+    });
     let which: Vec<&RoomLight> = lights.iter().map(|(_, light, ..)| light).collect();
     // The camera's room, if it is in one: the nearest it is inside.
     let within = order.iter().copied().find(|&index| ranked[index].within);
@@ -1030,7 +1321,7 @@ pub fn rank_lights(
     let hidden = |index: usize| sight.hides(ranked[index].root, &which[index].room);
     let mut on = vec![false; ranked.len()];
     let mut drawn = 0;
-    let mut per_kind = [0_usize; 4];
+    let mut per_kind = [0_usize; 7];
     for &index in &order {
         if drawn == budget.max || ranked[index].distance > budget.reach {
             break;
@@ -1061,7 +1352,7 @@ pub fn rank_lights(
             && same_house(index)
             && matches!(
                 which[index].fixture.kind,
-                FixtureKind::Pendant | FixtureKind::Lamp
+                FixtureKind::Pendant | FixtureKind::Lamp | FixtureKind::Strip | FixtureKind::Panel
             )
     };
     let mine = |index: usize| {
@@ -1072,7 +1363,7 @@ pub fn rank_lights(
     let first = order.iter().copied().filter(|&i| hanging(i) && mine(i));
     let then = order.iter().copied().filter(|&i| hanging(i) && !mine(i));
     for index in first.chain(then) {
-        let cost = if look.of(which[index].fixture.kind).cone.is_some() {
+        let cost = if look.of_in(which[index].fixture.kind, place).cone.is_some() {
             1
         } else {
             3
@@ -1178,8 +1469,13 @@ pub fn rank_lights(
         // hearth's stands in its own flames, which it drew over as a white
         // ball with the pot's legs dark in it.
         let scatters = shadowed[index]
-            && dark >= 0.5
-            && matches!(light.fixture.kind, FixtureKind::Pendant | FixtureKind::Lamp);
+            && match light.fixture.kind {
+                FixtureKind::Pendant | FixtureKind::Lamp => dark >= 0.5,
+                // The station's haze is lit by its strips on either shift:
+                // no sun's beams stand in it by day.
+                FixtureKind::Strip | FixtureKind::Panel => true,
+                _ => false,
+            };
         if scatters && !volumetric {
             commands.entity(entity).insert(VolumetricLight);
         } else if !scatters && volumetric {
@@ -1192,7 +1488,7 @@ pub fn rank_lights(
         };
         visibility.set_if_neq(wanted);
         let fixture = &light.fixture;
-        let shine = look.of(fixture.kind);
+        let shine = look.of_in(fixture.kind, place);
         // A look that turns a spot into a point, or back, swaps the light.
         match (shine.cone, point.is_some(), spot.is_some()) {
             (Some(cone), true, _) | (Some(cone), false, false) => {
@@ -1279,22 +1575,33 @@ pub fn adapt_exposure(
     players: Query<&Player>,
     roots: Query<&GlobalTransform>,
     lights: Query<&RoomLight>,
+    place: Option<Res<Place>>,
 ) {
     let Some((camera, at, exposure)) = cameras.iter_mut().next() else {
         return;
     };
+    let place = place.map_or(Place::Settlement, |place| *place);
     let eye = at.translation();
-    // In by the margin to come in, out by it to go out.
+    // In by the margin to come in, out by it to go out. The station is
+    // indoors throughout, its bulkhead collars that stand in no room among
+    // it.
     let margin = if indoors.0 { -HYSTERESIS } else { HYSTERESIS };
-    let now = lights.iter().any(|light| {
-        roots
-            .get(light.root)
-            .is_ok_and(|root| inside(&light.room, local(root, &light.room, eye), margin))
-    });
+    let now = place == Place::Station
+        || lights.iter().any(|light| {
+            roots
+                .get(light.root)
+                .is_ok_and(|root| inside(&light.room, local(root, &light.room, eye), margin))
+        });
     indoors.set_if_neq(Indoors(now));
 
-    let n = night(day.map_or(12.0, |day| day.hour));
-    let [day_ev, night_ev] = lamps.0.open_ev;
+    let n = night_at(place, day.map_or(12.0, |day| day.hour));
+    let [day_ev, night_ev] = match place {
+        Place::Settlement => lamps.0.open_ev,
+        // The night shift's strips are an eighth of the day's, where a
+        // house's lamps burn brighter by night, so the eye opens a little
+        // further; not so far that the night reads as the day.
+        Place::Station => lamps.0.station_ev,
+    };
     let open = day_ev + (night_ev - day_ev) * n;
     let target = if now { OUTDOOR_EV - open } else { OUTDOOR_EV };
     let Some(mut exposure) = exposure else {

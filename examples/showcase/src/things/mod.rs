@@ -34,7 +34,9 @@ pub mod kitchen;
 pub mod outdoors;
 pub mod rules;
 pub mod scifi_devices;
+pub mod scifi_seat;
 pub mod scifi_storage;
+pub mod scifi_tools;
 pub mod shapes;
 pub mod street;
 pub mod tableware;
@@ -185,7 +187,7 @@ const VILLAGE_ROLES: [(&str, &str); 79] = [
 ];
 
 /// The sci-fi kit's roles and the families that play them.
-const SCIFI_ROLES: [(&str, &str); 22] = [
+const SCIFI_ROLES: [(&str, &str); 24] = [
     ("book", "scifi:slate"),
     ("shelf-item", "scifi:cartridge"),
     ("chest", "scifi:cargo-case"),
@@ -208,6 +210,8 @@ const SCIFI_ROLES: [(&str, &str); 22] = [
     ("crate", "scifi:crate"),
     ("hydro-tray", "scifi:hydro-tray"),
     ("bottle", "scifi:mug"),
+    ("seat", "scifi:seat"),
+    ("tool", "scifi:tool"),
 ];
 
 /// The params each role that shares a family is given.
@@ -273,6 +277,8 @@ pub fn families() -> Vec<Arc<dyn Family>> {
     all.extend(armoury::families());
     all.extend(scifi_devices::families());
     all.extend(scifi_storage::families());
+    all.extend(scifi_seat::families());
+    all.extend(scifi_tools::families());
     all.extend(outdoors::families());
     all.extend(tools::families());
     all.extend(street::families());

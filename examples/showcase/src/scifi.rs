@@ -37,6 +37,7 @@ use glam::{DQuat, DVec3};
 
 pub mod furniture;
 pub mod habitat;
+pub mod station;
 pub use habitat::{Habitat, Look};
 
 /// Segments round a large lathe-turned body.

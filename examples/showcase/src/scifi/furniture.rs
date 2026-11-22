@@ -28,7 +28,7 @@ fn fitting(id: &str, geometry: Geometry, slot: &str) -> Element {
 
 /// The slots the reference things' sci-fi families wear that [`super::PALETTE`] does not
 /// bind, and what the kit binds them to: the keys the things' own bindings use.
-pub(crate) const FAMILY_PALETTE: [(&str, &str); 19] = [
+pub(crate) const FAMILY_PALETTE: [(&str, &str); 20] = [
     ("case", "showcase:cargo-polymer"),
     ("anodised", "showcase:case-metal"),
     ("steel", "showcase:case-metal"),
@@ -45,6 +45,7 @@ pub(crate) const FAMILY_PALETTE: [(&str, &str); 19] = [
     ("glow", "showcase:core-glow"),
     ("thermal", "showcase:thermal-blanket"),
     ("foam", "showcase:pod-foam"),
+    ("pillow", "showcase:bedsheet"),
     ("curtain_dark", "showcase:case-rubber"),
     ("hydro_water", "showcase:still-water"),
     ("lettuce", "showcase:leaf"),

@@ -97,3 +97,226 @@ pub const HOUSE_VIEWS: [View; 24] = [
 pub fn house_view(name: &str) -> Option<View> {
     HOUSE_VIEWS.into_iter().find(|view| view.0 == name)
 }
+
+/// The station's numbers, each the twin of one in
+/// `integration_content::station`.
+///
+/// The station frame is the world frame: metres, `+Y` up, `+X` east along
+/// the spine and `+Z` north, the finished deck at `y = 0`. One chunk, `[0,
+/// 0]`, covers it all.
+pub mod station {
+    /// The deck's height, metres.
+    pub const DECK: f32 = 0.0;
+    /// The rib pitch along the spine, metres.
+    pub const BAY: f32 = 2.4;
+    /// World `[x, z]` where the player starts: at the west end of the hab
+    /// corridor.
+    pub const SPAWN: [f32; 2] = [0.9, 0.0];
+    /// Facing `+X`, east along the corridor.
+    pub const SPAWN_YAW: f32 = -std::f32::consts::FRAC_PI_2;
+
+    /// How the doors stand for a still: as the content left them, all
+    /// shut, or all open.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Doors {
+        /// As the recipes left them.
+        Recipe,
+        /// Every leaf at zero.
+        Shut,
+        /// Every leaf at its open limit.
+        Open,
+    }
+
+    /// One still of the station's tour: its name, the feet's world `[x, z]`,
+    /// the point looked at, world `[x, y, z]`, the hour, and the doors.
+    pub type Shot = (&'static str, [f32; 2], [f32; 3], f32, Doors);
+
+    /// The station's stills, in the order the tour takes them. Hour 10 is
+    /// the day shift and 23 the night shift. The first eight are the hab
+    /// corridor and the engineer's cabin, the rest stand in rooms and
+    /// sections later waves build.
+    pub const SHOTS: [Shot; 26] = [
+        (
+            "station-corridor",
+            [0.9, 0.0],
+            [14.0, 1.4, 0.0],
+            10.0,
+            Doors::Recipe,
+        ),
+        (
+            "station-bulkhead",
+            [11.6, 0.3],
+            [14.0, 1.2, 0.0],
+            10.0,
+            Doors::Shut,
+        ),
+        (
+            "station-bulkhead-open",
+            [11.6, 0.3],
+            [14.0, 1.2, 0.0],
+            10.0,
+            Doors::Open,
+        ),
+        (
+            "station-cabin",
+            [1.2, 1.7],
+            [1.0, 1.0, 4.4],
+            10.0,
+            Doors::Open,
+        ),
+        (
+            "station-viewport",
+            [1.8, 4.3],
+            [1.8, 0.9, 7.0],
+            10.0,
+            Doors::Recipe,
+        ),
+        (
+            "station-cabin-desk",
+            [2.3, 2.5],
+            [3.4, 0.9, 3.1],
+            10.0,
+            Doors::Recipe,
+        ),
+        (
+            "station-corridor-night",
+            [0.9, 0.0],
+            [14.0, 1.4, 0.0],
+            23.0,
+            Doors::Recipe,
+        ),
+        (
+            "station-cabin-night",
+            [1.2, 1.7],
+            [1.0, 1.0, 4.4],
+            23.0,
+            Doors::Open,
+        ),
+        (
+            "station-cabin-2",
+            [6.0, 1.7],
+            [4.4, 1.0, 4.4],
+            10.0,
+            Doors::Open,
+        ),
+        (
+            "station-head",
+            [8.4, 1.7],
+            [8.4, 1.0, 5.0],
+            10.0,
+            Doors::Open,
+        ),
+        (
+            "station-stores",
+            [10.8, 1.7],
+            [13.4, 0.8, 4.6],
+            10.0,
+            Doors::Open,
+        ),
+        (
+            "station-mess",
+            [3.6, -1.6],
+            [2.0, 0.8, -6.5],
+            10.0,
+            Doors::Recipe,
+        ),
+        (
+            "station-galley",
+            [7.0, -3.2],
+            [12.5, 1.0, -3.6],
+            10.0,
+            Doors::Recipe,
+        ),
+        (
+            "station-mess-night",
+            [3.6, -1.6],
+            [2.0, 0.8, -6.5],
+            23.0,
+            Doors::Recipe,
+        ),
+        (
+            "station-works-corridor",
+            [14.9, 0.0],
+            [28.0, 1.4, 0.0],
+            10.0,
+            Doors::Open,
+        ),
+        (
+            "station-hydro",
+            [21.0, 1.7],
+            [16.0, 1.0, 7.0],
+            10.0,
+            Doors::Open,
+        ),
+        (
+            "station-hydro-view",
+            [21.0, 7.3],
+            [21.0, 0.8, 10.0],
+            10.0,
+            Doors::Recipe,
+        ),
+        (
+            "station-engineering",
+            [17.6, -1.7],
+            [21.0, 1.6, -5.2],
+            10.0,
+            Doors::Open,
+        ),
+        (
+            "station-reactor",
+            [23.5, -3.0],
+            [21.0, 1.8, -5.2],
+            23.0,
+            Doors::Open,
+        ),
+        (
+            "station-bridge",
+            [29.0, 0.0],
+            [38.0, 1.2, 0.0],
+            10.0,
+            Doors::Open,
+        ),
+        (
+            "station-bridge-view",
+            [36.5, 2.0],
+            [40.0, 0.6, 3.0],
+            10.0,
+            Doors::Recipe,
+        ),
+        (
+            "station-dock",
+            [-1.0, 0.0],
+            [-9.0, 1.0, -2.0],
+            10.0,
+            Doors::Open,
+        ),
+        (
+            "station-airlock",
+            [-11.0, 0.0],
+            [-14.0, 1.2, 0.0],
+            10.0,
+            Doors::Recipe,
+        ),
+        (
+            "station-collar",
+            [-14.5, 0.0],
+            [-17.0, 1.2, 0.0],
+            10.0,
+            Doors::Recipe,
+        ),
+        (
+            "station-exterior",
+            [33.0, 4.3],
+            [22.0, 9.0, 6.0],
+            10.0,
+            Doors::Recipe,
+        ),
+        (
+            "station-power-off",
+            [21.0, -1.8],
+            [21.0, 1.6, -5.2],
+            10.0,
+            Doors::Open,
+        ),
+    ];
+}

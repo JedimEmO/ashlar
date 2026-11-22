@@ -77,7 +77,7 @@ use crate::{
     hud::Loading,
     landmarks::{
         BRIDGE, BRIDGE_DECK, CANDLE_VIEW, CHIMNEY_VIEW, COTTAGE_DOOR, GREEN, HOUSE_DOORS,
-        KEEP_GATE, SPAWN, SPAWN_YAW, house_view,
+        KEEP_GATE, SPAWN, SPAWN_YAW, house_view, station,
     },
     look::Looks,
     sky::{DayCycle, Weather},
@@ -147,10 +147,25 @@ impl Shot {
         }
     }
 
-    /// The tour shot called `name`.
+    /// The tour shot called `name`, the settlement's or the station's.
     #[must_use]
     pub fn named(name: &str) -> Option<Self> {
-        tour().into_iter().find(|shot| shot.name == name)
+        tour()
+            .into_iter()
+            .chain(station_tour())
+            .find(|shot| shot.name == name)
+    }
+
+    /// A shot of `place`'s spawn at 10:00, on its deck where it has one.
+    #[must_use]
+    pub fn spawn_in(place: crate::place::Place) -> Self {
+        let (at, yaw, height) = place.spawn();
+        Self {
+            at,
+            yaw,
+            height,
+            ..Self::spawn()
+        }
     }
 }
 
@@ -655,6 +670,27 @@ pub fn slice_tour() -> Vec<Shot> {
     ]
 }
 
+/// The station's stills, [`station::SHOTS`] in that order: each from the
+/// walker's eye on the deck, looking at its point, at its hour, with its
+/// doors. `--place station --tour <dir>` takes them; [`tour`] does not list
+/// them, so the settlement's tour is unchanged.
+#[must_use]
+pub fn station_tour() -> Vec<Shot> {
+    let base = Shot::spawn();
+    station::SHOTS
+        .iter()
+        .map(|&(name, at, look, hour, doors)| Shot {
+            height: Some(station::DECK),
+            doors: match doors {
+                station::Doors::Recipe => None,
+                station::Doors::Shut => Some(Doors::Shut),
+                station::Doors::Open => Some(Doors::Open),
+            },
+            ..looking_at(name, (at, look), station::DECK, hour, &base)
+        })
+        .collect()
+}
+
 /// The image a headless app draws into, 1280 × 800.
 #[derive(Resource, Clone)]
 pub struct RenderTo(pub Handle<Image>);
@@ -1058,12 +1094,23 @@ fn median_and_p95(values: &mut [f64]) -> (f64, f64) {
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DoorsHeld(pub Option<Doors>);
 
-/// Put every hinge and slider where [`DoorsHeld`] says, at once.
-pub fn hold_doors(held: Res<DoorsHeld>, mut joints: Query<&mut AshlarJoint>) {
+/// Put every hinge and slider where [`DoorsHeld`] says, at once. In the
+/// station only a joint that closes a doorway is a door: a locker's hinge
+/// stands as its thing was asked, so a shot through an open hatch does not
+/// open every locker in the cabin too.
+pub fn hold_doors(
+    held: Res<DoorsHeld>,
+    mut joints: Query<&mut AshlarJoint>,
+    place: Option<Res<crate::place::Place>>,
+) {
     let Some(doors) = held.0 else {
         return;
     };
+    let station = place.is_some_and(|place| *place == crate::place::Place::Station);
     for mut joint in &mut joints {
+        if station && joint.closes.is_empty() {
+            continue;
+        }
         let Some([low, high]) = joint.limits() else {
             continue;
         };

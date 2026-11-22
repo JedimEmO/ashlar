@@ -685,3 +685,153 @@ pub fn json(fills: &[Fill]) -> String {
         .collect();
     format!("[\n{}\n]", rows.join(",\n"))
 }
+
+/// Each room of a station `section`, measured as a house's rooms are, with
+/// the kit's fittings standing in for furniture: what stands on the floor
+/// against a wall carries it, and a fitting with a surface (a desk, a shelf)
+/// counts among the surfaces. A corridor is a way through, so its row counts
+/// its floor and the things on it and leaves its wall unmeasured.
+#[must_use]
+pub fn station(section: &crate::station::Section) -> Vec<Fill> {
+    let kit = crate::station::crew::kit();
+    let parts: BTreeMap<&str, &ashlar::Part> = section
+        .building
+        .recipe()
+        .parts
+        .iter()
+        .map(|part| (part.id.as_str(), part))
+        .collect();
+    let filled: BTreeSet<(&str, &str)> = section
+        .placements
+        .iter()
+        .filter_map(|p| Some((p.host.as_deref()?, p.socket.as_deref()?)))
+        .collect();
+    let furnished = ashlar_showcase::parametric::hand_furnished(&section.building, &section.rooms);
+    let mut out = Vec::new();
+    for (room, placed) in section.rooms.iter().zip(&furnished) {
+        let placements: Vec<&Placement> = section
+            .placements
+            .iter()
+            .filter(|p| p.room.as_deref() == Some(room.id.as_str()))
+            .collect();
+        let mut quads: Vec<[[f64; 2]; 4]> = placed.placed.iter().map(|i| i.footprint).collect();
+        let (surfaces, full) = fitting_surfaces(section, room, &parts, &filled);
+        quads.extend(wall_things(&placements, &kit, room.floor));
+        let openings: Vec<([f64; 2], f64)> =
+            room.openings.iter().map(|o| (o.at, o.width)).collect();
+        let corridor = room.kind == ashlar::furnish::RoomKind::Hall;
+        let (wall, covered, longest_empty) = if corridor {
+            (0.0, 0.0, 0.0)
+        } else {
+            wall_cover(&room.ring, &openings, &quads)
+        };
+        let loose = section
+            .building
+            .things()
+            .iter()
+            .filter(|thing| thing.room.as_deref() == Some(room.id.as_str()))
+            .count();
+        let household = section
+            .crew
+            .iter()
+            .find(|(id, _)| *id == room.id)
+            .map_or_else(|| "-".to_owned(), |(_, h)| h.occupation.clone());
+        out.push(Fill {
+            structure: section.id.to_owned(),
+            room: room.id.clone(),
+            kind: format!("{:?}", room.kind).to_lowercase(),
+            household,
+            area: area(&room.ring),
+            floor_things: placements.iter().filter(|p| on_floor(p)).count(),
+            wall,
+            covered,
+            longest_empty,
+            surfaces,
+            filled: full,
+            loose,
+            merged: placements.len().saturating_sub(loose),
+            cost: None,
+        });
+    }
+    out
+}
+
+/// The surfaces of `section`'s fittings in `room`, and how many of them
+/// hold something: every socket with a surface on a kit part whose socket
+/// stands over the room's floor. A station's desk and shelf are on a wall
+/// and off the floor, so they are not among the furnisher's pieces that
+/// stand on it, and are counted here wherever they hang.
+fn fitting_surfaces(
+    section: &crate::station::Section,
+    room: &FurnishRoom,
+    parts: &BTreeMap<&str, &ashlar::Part>,
+    filled: &BTreeSet<(&str, &str)>,
+) -> (usize, usize) {
+    let (mut surfaces, mut full) = (0, 0);
+    for instance in &section.building.recipe().instances {
+        let Some(part) = parts.get(instance.part.as_str()) else {
+            continue;
+        };
+        if part.id.starts_with("thing:") {
+            continue;
+        }
+        for socket in part.sockets.iter().filter(|s| s.surface.is_some()) {
+            let at = instance.pose.compose(socket.pose).translation;
+            let above = at.y - room.floor;
+            if !(0.0..=room.height).contains(&above) || !in_ring(&room.ring, [at.x, at.z]) {
+                continue;
+            }
+            surfaces += 1;
+            if filled.contains(&(instance.id.as_str(), socket.id.as_str())) {
+                full += 1;
+            }
+        }
+    }
+    (surfaces, full)
+}
+
+/// Whether `point` lies inside `ring`, by the crossings of a ray along `+X`.
+fn in_ring(ring: &[[f64; 2]], point: [f64; 2]) -> bool {
+    let mut inside = false;
+    for (k, a) in ring.iter().enumerate() {
+        let b = ring[(k + 1) % ring.len()];
+        if (a[1] > point[1]) != (b[1] > point[1]) {
+            let x = a[0] + (point[1] - a[1]) / (b[1] - a[1]) * (b[0] - a[0]);
+            if point[0] < x {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+/// Cook the built station `sections` under `content`'s root as the station's
+/// step cooks them, and fill in each row of `fills` with its [`Cost`], the
+/// section's whole under its `-` row.
+///
+/// # Errors
+///
+/// A section that does not flatten or cook, or a written file that does not
+/// read back.
+pub fn station_costs(
+    content: &Content,
+    sections: &[crate::station::Section],
+    fills: &mut [Fill],
+    jobs: NonZeroUsize,
+) -> Result<()> {
+    let (paths, things) = crate::station::cook_sections(content, sections, jobs)?;
+    let written: BTreeMap<String, ThingWritten> = things
+        .into_iter()
+        .map(|thing| (thing.path.clone(), thing))
+        .collect();
+    for (key, path) in paths {
+        let bytes =
+            std::fs::read(content.root().join(&path)).with_context(|| format!("reading {path}"))?;
+        let cooked = CookedBuilding::read(&bytes).with_context(|| format!("reading {path}"))?;
+        let by_room = room_costs(&cooked, bytes.len(), &written);
+        for fill in fills.iter_mut().filter(|fill| fill.structure == key) {
+            fill.cost = by_room.get(fill.room.as_str()).copied();
+        }
+    }
+    Ok(())
+}

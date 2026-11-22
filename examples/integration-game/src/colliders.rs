@@ -78,6 +78,17 @@ impl Player {
         }
     }
 
+    /// A player who will stand on a deck at `height` at `[x, z]`, facing
+    /// `yaw`, once what the deck stands on has arrived: a place with no
+    /// ground under it, as the station's. See [`landing`].
+    #[must_use]
+    pub fn on_deck(at: [f32; 2], yaw: f32, height: f32) -> Self {
+        Self {
+            land_at: Some(height),
+            ..Self::at(at, yaw)
+        }
+    }
+
     /// Move the player to `[x, z]`, dropped from `drop` metres above the
     /// terrain once it is there, looking along `yaw` and `pitch`.
     pub fn place(&mut self, at: [f32; 2], yaw: f32, pitch: f32, drop: f32) {
@@ -315,6 +326,31 @@ pub fn fence(
     }
 }
 
+/// How far over a deck a static shape may stand and still be what the deck
+/// is, metres: a floor's top a hair above where the plan says.
+pub const DECK_ABOVE: f32 = 0.05;
+
+/// How far under a deck a static shape must reach for the feet to be put
+/// down on it, metres: a slab under the floor's finish.
+pub const DECK_BELOW: f32 = 0.5;
+
+/// Where feet at `feet` waiting to land are put: `drop` metres over the
+/// terrain under them, or the deck at `deck` if that is higher. Where no
+/// terrain is loaded and a deck is asked for, the deck itself, once a static
+/// shape stands in the column from [`DECK_BELOW`] under it to
+/// [`DECK_ABOVE`] over it; a world whose ground is a hull has no height
+/// field. `None` while nothing is there to land on.
+#[must_use]
+pub fn landing(world: &CollisionWorld, feet: Vec3, drop: f32, deck: Option<f32>) -> Option<f32> {
+    if let Some(ground) = world.ground_at(feet.x, feet.z) {
+        return Some(deck.map_or(ground + drop, |height| height.max(ground + drop)));
+    }
+    let height = deck?;
+    world
+        .anything_below(feet.x, height + DECK_ABOVE, feet.z, DECK_ABOVE + DECK_BELOW)
+        .then_some(height)
+}
+
 /// The steepest the camera looks up or down, radians.
 const STEEPEST: f32 = 1.45;
 
@@ -412,14 +448,10 @@ pub fn drive_walker(
     for (mut player, mut transform) in &mut players {
         let player = &mut *player;
         if let Some(drop) = player.landing
-            && let Some(ground) = collisions
-                .0
-                .ground_at(player.walker.feet.x, player.walker.feet.z)
+            && let Some(height) = landing(&collisions.0, player.walker.feet, drop, player.land_at)
         {
-            player.walker.feet.y = player
-                .land_at
-                .take()
-                .map_or(ground + drop, |height| height.max(ground + drop));
+            player.walker.feet.y = height;
+            player.land_at = None;
             player.walker.velocity = Vec3::ZERO;
             player.landing = None;
         }

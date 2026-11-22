@@ -20,7 +20,8 @@
 //! tears. It is one vector and is written every frame.
 //!
 //! Keys: `T` pauses and resumes the day, `[` and `]` move it an hour, `N`
-//! jumps between noon and 23:00, `R` brings the storm in or out.
+//! jumps between noon and 23:00, `R` brings the storm in or out. In the
+//! station the clock is the ship's and runs the same, and there is no storm.
 use std::f32::consts::{PI, TAU};
 
 use ashlar_bevy::prelude::{AshlarAtmosphere, AshlarParticleWind, AshlarWetness, AshlarWind};
@@ -229,6 +230,7 @@ fn keys(
     keys: Option<Res<ButtonInput<KeyCode>>>,
     mut day: ResMut<DayCycle>,
     mut weather: ResMut<Weather>,
+    place: Option<Res<crate::place::Place>>,
 ) {
     let Some(keys) = keys else {
         return;
@@ -249,7 +251,9 @@ fn keys(
             12.0
         };
     }
-    if keys.just_pressed(KeyCode::KeyR) {
+    // A station has no weather: `R` brings no storm in.
+    let outdoors = place.is_none_or(|place| *place == crate::place::Place::Settlement);
+    if outdoors && keys.just_pressed(KeyCode::KeyR) {
         weather.storm = !weather.storm;
     }
 }

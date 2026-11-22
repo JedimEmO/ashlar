@@ -41,10 +41,10 @@ use std::path::{Path, PathBuf};
 
 use ashlar_bevy::film::AshlarDepthOfField;
 use ashlar_bevy::prelude::{
-    AshlarAtmosphere, AshlarFailed, AshlarFilm, AshlarSkyMaterial, AshlarWorld, AtmosphereCamera,
-    AtmosphereKeyLight, MapCopy, MaterialLibraryAsset, WorldAssetRetention, WorldFarRing,
-    WorldManifestAsset, WorldStreamOrigin, atmosphere_distance_fog, sky_dome_bundle,
-    sky_environment_light_from,
+    AshlarAtmosphere, AshlarFailed, AshlarFilm, AshlarSkyMaterial, AshlarSpaceSkyMaterial,
+    AshlarWorld, AtmosphereCamera, AtmosphereKeyLight, MapCopy, MaterialLibraryAsset,
+    SurfaceQuality, WorldAssetRetention, WorldFarRing, WorldManifestAsset, WorldStreamOrigin,
+    atmosphere_distance_fog, sky_dome_bundle, sky_environment_light_from,
 };
 use bevy::{
     camera::{Hdr, RenderTarget},
@@ -63,10 +63,14 @@ pub mod hud;
 pub mod landmarks;
 pub mod lights;
 pub mod look;
+pub mod place;
 pub mod play;
 pub mod sky;
+pub mod space;
 pub mod view;
 pub mod walk;
+
+use place::Place;
 
 /// The options `main.rs` reads from the command line (natively) and nothing
 /// else.
@@ -117,6 +121,8 @@ pub struct Options {
     /// Compare every PNG of one directory with the one of the same name in
     /// the other and exit, nonzero if any pixel changed.
     pub compare: Option<[PathBuf; 2]>,
+    /// The place walked, and whose tour `--tour` takes.
+    pub place: Place,
 }
 
 /// Which parts of the lens a run draws: `--lens all` (the default), `--lens
@@ -251,6 +257,7 @@ impl Default for Options {
             lens: LensParts::ALL,
             ghost: None,
             compare: None,
+            place: Place::Settlement,
         }
     }
 }
@@ -362,7 +369,9 @@ impl Options {
             return vec![(shot.clone(), directory.join(format!("{}.png", shot.name)))];
         }
         if let Some(directory) = self.tour.as_ref().or(measured) {
-            return capture::tour()
+            return self
+                .place
+                .tour()
                 .into_iter()
                 .filter(|shot| self.shots.is_empty() || self.shots.contains(&shot.name))
                 .map(|shot| {
@@ -373,13 +382,21 @@ impl Options {
         }
         self.screenshot
             .iter()
-            .map(|path| {
-                (
-                    self.shot.clone().unwrap_or_else(capture::Shot::spawn),
-                    path.clone(),
-                )
-            })
+            .map(|path| (self.placed_shot(), path.clone()))
             .collect()
+    }
+
+    /// The shot `--screenshot` takes: [`Options::shot`], or the place's
+    /// spawn. A shot placed by hand in a place with a deck stands on it.
+    fn placed_shot(&self) -> capture::Shot {
+        let mut shot = self
+            .shot
+            .clone()
+            .unwrap_or_else(|| capture::Shot::spawn_in(self.place));
+        if shot.height.is_none() {
+            shot.height = self.place.spawn().2;
+        }
+        shot
     }
 }
 
@@ -461,10 +478,16 @@ pub struct SliceCamera;
 pub struct SlicePlugin {
     /// No window: no HUD or loading screen is drawn.
     pub headless: bool,
+    /// The place walked.
+    pub place: Place,
 }
 
 impl Plugin for SlicePlugin {
     fn build(&self, app: &mut App) {
+        app.insert_resource(self.place);
+        if self.place == Place::Station {
+            app.add_plugins(space::plugin);
+        }
         app.add_plugins((
             sky::plugin,
             look::plugin,
@@ -477,6 +500,12 @@ impl Plugin for SlicePlugin {
         ))
         .add_systems(Startup, start)
         .add_systems(Update, (spawn_world, report_failures));
+        if self.place == Place::Station {
+            let handheld =
+                app.world().get_resource::<SurfaceQuality>() == Some(&SurfaceQuality::HANDHELD);
+            app.insert_resource(lights::RoomLights::station(handheld))
+                .init_resource::<lights::StationPower>();
+        }
     }
 }
 
@@ -512,15 +541,16 @@ pub fn library(copy: MapCopy) -> &'static str {
     }
 }
 
-/// The copies that can be loaded. Natively a copy's library is there or not,
-/// and asking first keeps the asset server from logging a missing file; in a
-/// browser a request is the only way to know, so every copy counts and
-/// [`spawn_world`] falls back to the raw maps when the chosen one fails.
-fn shipped() -> Vec<MapCopy> {
+/// The copies of `place`'s maps that can be loaded. Natively a copy's
+/// library is there or not, and asking first keeps the asset server from
+/// logging a missing file; in a browser a request is the only way to know,
+/// so every copy counts and [`spawn_world`] falls back to the raw maps when
+/// the chosen one fails.
+fn shipped(place: Place) -> Vec<MapCopy> {
     [MapCopy::Raw, MapCopy::BlockCompressed, MapCopy::Astc]
         .into_iter()
         .filter(|&copy| {
-            cfg!(target_arch = "wasm32") || Path::new(ASSETS).join(library(copy)).exists()
+            cfg!(target_arch = "wasm32") || Path::new(ASSETS).join(place.library(copy)).exists()
         })
         .collect()
 }
@@ -542,30 +572,48 @@ pub struct Maps {
 fn start(
     mut commands: Commands,
     server: Res<AssetServer>,
-    mut images: ResMut<Assets<Image>>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut sky: ResMut<Assets<AshlarSkyMaterial>>,
+    (mut images, mut meshes): (ResMut<Assets<Image>>, ResMut<Assets<Mesh>>),
+    (mut sky, mut space): (
+        ResMut<Assets<AshlarSkyMaterial>>,
+        ResMut<Assets<AshlarSpaceSkyMaterial>>,
+    ),
     atmosphere: Res<AshlarAtmosphere>,
     support: Option<Res<CompressedImageFormatSupport>>,
     target: Option<Res<capture::RenderTo>>,
     looks: Res<look::Looks>,
     cascades: Option<Res<Cascades>>,
+    place: Option<Res<Place>>,
 ) {
-    let camera = spawn_view_in(
-        &mut commands,
-        &mut images,
-        &mut meshes,
-        &mut sky,
-        &atmosphere,
-        looks.look(),
-        cascades.map_or_else(Cascades::default, |cascades| *cascades),
-    );
+    let place = place.map_or(Place::Settlement, |place| *place);
+    let cascades = cascades.map_or_else(Cascades::default, |cascades| *cascades);
+    let (at, yaw, deck) = place.spawn();
+    let camera = match place {
+        Place::Settlement => spawn_view_in(
+            &mut commands,
+            &mut images,
+            &mut meshes,
+            &mut sky,
+            &atmosphere,
+            looks.look(),
+            cascades,
+        ),
+        Place::Station => space::spawn_station_view(
+            &mut commands,
+            (&mut images, &mut meshes, &mut space),
+            looks.look(),
+            cascades,
+            at,
+        ),
+    };
     if let Some(target) = target {
         commands
             .entity(camera)
             .insert(RenderTarget::Image(target.0.clone().into()));
     }
-    let mut player = colliders::Player::at(landmarks::SPAWN, landmarks::SPAWN_YAW);
+    let mut player = match deck {
+        Some(height) => colliders::Player::on_deck(at, yaw, height),
+        None => colliders::Player::at(at, yaw),
+    };
     player.controlled = false;
     commands.spawn((
         Name::new("player"),
@@ -573,7 +621,7 @@ fn start(
         WorldStreamOrigin,
         Transform::default(),
     ));
-    let path = library(MapCopy::best(support.as_deref(), &shipped()));
+    let path = place.library(MapCopy::best(support.as_deref(), &shipped(place)));
     info!("maps: {path}");
     commands.insert_resource(Maps {
         handle: server.load(path),
@@ -648,6 +696,25 @@ pub fn spawn_view_in(
         cascades.config(),
         Transform::default(),
     ));
+    let camera = spawn_camera(commands, look, atmosphere.is_night(), landmarks::SPAWN);
+    commands.entity(camera).insert((
+        sky_environment_light_from(images, atmosphere, None, None),
+        AtmosphereCamera::default(),
+        atmosphere_distance_fog(atmosphere, None),
+    ));
+    camera
+}
+
+/// The camera both places draw with, dressed in `look` by day or by
+/// `night`, over world `[x, z]` until the walker moves it: `Hdr`, SSAO, the
+/// look's tone, grade, film and bloom, and its haze. Its environment light is
+/// the place's. Answers the camera.
+pub fn spawn_camera(
+    commands: &mut Commands,
+    look: &look::Look,
+    night: bool,
+    at: [f32; 2],
+) -> Entity {
     let mut camera = commands.spawn((
         Name::new("camera"),
         SliceCamera,
@@ -663,12 +730,8 @@ pub fn spawn_view_in(
         Msaa::Off,
         Hdr,
         ScreenSpaceAmbientOcclusion::default(),
-        sky_environment_light_from(images, atmosphere, None, None),
-        AtmosphereCamera::default(),
-        atmosphere_distance_fog(atmosphere, None),
-        Transform::from_xyz(landmarks::SPAWN[0], 2.0, landmarks::SPAWN[1]),
+        Transform::from_xyz(at[0], 2.0, at[1]),
     ));
-    let night = atmosphere.is_night();
     if let Some(bloom) = look.bloom[usize::from(night)].as_ref() {
         camera.insert(bloom.clone());
     }
@@ -689,6 +752,7 @@ fn spawn_world(
     maps: Option<ResMut<Maps>>,
     worlds: Query<(), With<AshlarWorld>>,
     mut exit: MessageWriter<AppExit>,
+    place: Option<Res<Place>>,
 ) {
     let Some(mut maps) = maps else {
         return;
@@ -696,18 +760,18 @@ fn spawn_world(
     if !worlds.is_empty() {
         return;
     }
+    let place = place.map_or(Place::Settlement, |place| *place);
+    let raw = place.library(MapCopy::Raw);
     let state = server.load_state(&maps.handle);
     if state.is_failed() {
-        if maps.path == RAW_MAPS {
-            error!(
-                "{RAW_MAPS} did not load; run `cargo run --release -p integration-content` first"
-            );
+        if maps.path == raw {
+            error!("{raw} did not load; run `{}` first", content_command(place));
             exit.write(AppExit::error());
         } else {
-            info!("no {} copy of the maps; loading {RAW_MAPS}", maps.path);
+            info!("no {} copy of the maps; loading {raw}", maps.path);
             *maps = Maps {
-                handle: server.load(RAW_MAPS),
-                path: RAW_MAPS,
+                handle: server.load(raw),
+                path: raw,
             };
         }
         return;
@@ -715,9 +779,9 @@ fn spawn_world(
     if !state.is_loaded() {
         return;
     }
-    let manifest: Handle<WorldManifestAsset> = server.load(MANIFEST);
+    let manifest: Handle<WorldManifestAsset> = server.load(place.manifest());
     commands.spawn((
-        Name::new("settlement"),
+        Name::new(place.name()),
         AshlarWorld::new(manifest, maps.handle.clone())
             .with_retention(WorldAssetRetention::Everything)
             .with_far_ring(WorldFarRing::new(landmarks::FAR_DISTANCE)),
@@ -732,7 +796,9 @@ fn report_failures(
     failed: Query<(Entity, &AshlarFailed), Added<AshlarFailed>>,
     mut exit: MessageWriter<AppExit>,
     mut told: Local<bool>,
+    place: Option<Res<Place>>,
 ) {
+    let place = place.map_or(Place::Settlement, |place| *place);
     for (entity, failure) in &failed {
         warn!("{entity}: {}", failure.0);
     }
@@ -740,9 +806,19 @@ fn report_failures(
         if !*told && server.load_state(&world.manifest).is_failed() {
             *told = true;
             error!(
-                "{MANIFEST} did not load; run `cargo run --release -p integration-content` first"
+                "{} did not load; run `{}` first",
+                place.manifest(),
+                content_command(place)
             );
             exit.write(AppExit::error());
         }
+    }
+}
+
+/// The content step that writes `place`'s files.
+fn content_command(place: Place) -> &'static str {
+    match place {
+        Place::Settlement => "cargo run --release -p integration-content",
+        Place::Station => "cargo run --release -p integration-content -- --place station",
     }
 }

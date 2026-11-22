@@ -29,8 +29,8 @@ use std::sync::Arc;
 
 use ashlar::glam::{DQuat, DVec3};
 use ashlar::{
-    Collision, Element, FaceSlots, Geometry, Part, Pose, Socket, SocketSurface, UvMode,
-    ValidationError,
+    Axis, Collision, Element, FaceSlots, Geometry, MirrorPlane, Part, Pose, Socket, SocketSurface,
+    UvMode, ValidationError,
 };
 use ashlar_cloth::{
     ClothSpec, Collider, CushionSpec, Dent, Draped, Fold, Pin, Rumple, cushion, drape,
@@ -1435,7 +1435,7 @@ pub fn bed_half_width(request: &ThingRequest) -> Result<f64, ValidationError> {
 // --- sci-fi ---------------------------------------------------------------------------
 
 /// `scifi:bunk`: a moulded bunk, open or under a pod shell with a privacy curtain, a foam
-/// mattress quilted in diamonds, a thermal blanket and a flat pillow.
+/// mattress quilted in diamonds, a blanket and a pillow in a cotton case.
 pub struct Bunk {
     class: ThingClass,
 }
@@ -1480,13 +1480,28 @@ const BUNK_STATES: &[StateSpec] = &[
         values: &["open", "drawn"],
         default: "open",
     },
+    // Which end the pillow, the head shelf and the lamp are at, seen from
+    // the side you get in: a bunk against a wall has its head where the
+    // room wants it, and a turn alone cannot move it to the other end.
+    StateSpec {
+        name: "head",
+        values: &["right", "left"],
+        default: "right",
+    },
 ];
 
 /// The thickness of a bunk's thermal blanket.
 const THERMAL: f64 = 0.004;
 
-/// The bunk's size: two metres long, 0.9 deep, and the pod's height.
-const BUNK: [f64; 3] = [2.0, 1.25, 0.9];
+/// The bunk's size: 2.05 m long, 0.9 deep, and the open frame's height to its
+/// curtain rail.
+const BUNK: [f64; 3] = [2.05, 1.95, 0.9];
+/// The pod's height.
+const POD_HEIGHT: f64 = 1.25;
+/// The open frame's tube radius.
+const TUBE: f64 = 0.02;
+/// The open frame's curtain rail, above the deck's floor.
+const CURTAIN_RAIL: f64 = 1.88;
 /// The bunk's mattress deck.
 const BUNK_DECK: f64 = 0.42;
 
@@ -1515,8 +1530,14 @@ impl Family for Bunk {
         1
     }
 
-    fn footprint(&self, _: &ThingRequest) -> [f64; 3] {
-        BUNK
+    fn footprint(&self, request: &ThingRequest) -> [f64; 3] {
+        let pod = Params::of(request, BUNK_PARAMS, self.id())
+            .is_ok_and(|params| params.choice("shell") == "pod");
+        if pod {
+            [BUNK[0], POD_HEIGHT, BUNK[2]]
+        } else {
+            BUNK
+        }
     }
 
     #[allow(
@@ -1530,7 +1551,7 @@ impl Family for Bunk {
         let drawers = u32::try_from(params.int("drawers")).unwrap_or(0);
         let bedding = request.state.get("bedding").map_or("made", String::as_str);
         let drawn = request.state.get("curtain").is_some_and(|s| s == "drawn");
-        let [w, h, d] = BUNK;
+        let [w, h, d] = self.footprint(request);
         let r = 0.02;
         // The frame is one moulded solid whose pieces overlap and never share a face: a
         // tub the mattress sits in; open, a head end and a shelf on it; under a pod, a
@@ -1544,6 +1565,7 @@ impl Family for Bunk {
             ))
         };
         let mut solids = Vec::new();
+        let mut part_extras: Option<(Geometry, Option<Geometry>)> = None;
         if pod {
             let shell = rounded([-w * 0.5, 0.0, 0.0], [w * 0.5, h, d], r, 3)
                 .subtract(cube(
@@ -1570,28 +1592,26 @@ impl Family for Bunk {
                 2,
             ));
         } else {
-            solids.push(well(rounded(
-                [-w * 0.5, 0.0, 0.0],
-                [w * 0.5 - 0.03, BUNK_DECK, d],
-                r,
-                3,
-            )));
-            solids.push(rounded(
-                [w * 0.5 - 0.06, 0.0, 0.004],
-                [w * 0.5, 0.95, d - 0.004],
-                0.015,
-                3,
+            // Open: the deck the mattress lies on and a padded headboard,
+            // inside a frame of tube drawn below.
+            solids.push(cube(
+                [-w * 0.5 + 0.04, BUNK_DECK - 0.075, 0.04],
+                [w * 0.5 - 0.04, BUNK_DECK - 0.055, d - 0.04],
             ));
             solids.push(rounded(
-                [w * 0.5 - 0.5, 0.9, 0.01],
-                [w * 0.5 - 0.05, 0.94, 0.26],
-                0.01,
+                [w * 0.5 - 0.062, BUNK_DECK - 0.06, 0.05],
+                [w * 0.5 - 0.036, 0.98, d - 0.05],
+                0.012,
                 2,
             ));
         }
         let mut frame_solid = Geometry::union_all(solids);
         let mut pulls = Vec::new();
-        for k in 0..drawers {
+        if !pod {
+            let (tubes, boxes) = open_frame(w, h, d, drawers, &mut pulls);
+            part_extras = Some((tubes, boxes));
+        }
+        for k in (0..drawers).filter(|_| pod) {
             // A drawer front outlined by a 3 mm groove, and its pull.
             let x0 = -w * 0.5 + 0.12 + f64::from(k) * 0.9;
             let front = d;
@@ -1659,14 +1679,27 @@ impl Family for Bunk {
             (mz0 + mz1) * 0.5,
         ]));
         let top = BUNK_DECK - 0.055 + 0.12;
+        // A plump pillow in a cotton case, its ears pinched and its seam
+        // wrinkled; slept in, dented where a head lay.
+        let dents = if bedding == "slept-in" {
+            vec![Dent {
+                at: [0.0, 0.03],
+                radius: 0.12,
+                depth: 0.045,
+            }]
+        } else {
+            Vec::new()
+        };
         let (pillow, _) = cushion(&CushionSpec {
-            size: [0.34, 0.6],
-            corner: 0.04,
-            height: 0.08,
-            edge: 0.03,
-            fullness: 0.8,
-            pinch: 0.2,
-            resolution: 0.025,
+            size: [0.36, 0.6],
+            corner: 0.03,
+            height: 0.13,
+            edge: 0.0,
+            fullness: 0.45,
+            pinch: 0.5,
+            dents,
+            resolution: 0.02,
+            wrinkle: 0.004,
             seed: request.seed,
             ..CushionSpec::default()
         })?;
@@ -1690,12 +1723,46 @@ impl Family for Bunk {
                 class,
             ))
             .element(cloth(Element::new("mattress", foam, "foam")))
-            .element(cloth(Element::new("pillow", pillow, "foam")));
+            .element(cloth(Element::new("pillow", pillow, "pillow")));
         if let Some(pulls) = union(pulls) {
             part = part.element(fine(
                 Element::new("pulls", pulls, "anodised").uv(UvMode::Box),
                 class,
             ));
+        }
+        if let Some((tubes, boxes)) = part_extras {
+            part = part
+                .element(fine(
+                    Element::new("tubes", tubes, "anodised")
+                        .uv(UvMode::Box)
+                        .collision(Collision::Bounds),
+                    class,
+                ))
+                .element(fine(
+                    Element::new(
+                        "shelf",
+                        rounded(
+                            [w * 0.5 - 0.27, 1.0, 0.05],
+                            [w * 0.5 - 0.05, 1.025, d - 0.05],
+                            0.006,
+                            2,
+                        ),
+                        "case",
+                    )
+                    .uv(UvMode::Box),
+                    class,
+                ))
+                .socket(Socket::surface(
+                    "top",
+                    Pose::at([w * 0.5 - 0.16, 1.025, d * 0.5]),
+                    SocketSurface::new([0.18, d - 0.16]).clear(0.3),
+                ));
+            if let Some(boxes) = boxes {
+                part = part.element(fine(
+                    Element::new("drawers", boxes, "case").uv(UvMode::Box),
+                    class,
+                ));
+            }
         }
         let colliders = vec![
             Collider::RoundBox {
@@ -1739,23 +1806,49 @@ impl Family for Bunk {
             // sides and not over the moulding.
             let blanket_size = [1.45, d - 0.1];
             let blanket = if slept {
+                // The mattress stands 4 cm in from the bunk's sides, and a 5 cm
+                // cloth caught in that channel tears itself apart: the blanket
+                // falls on the mattress as if it filled the bunk side to side.
+                let mut colliders = colliders.clone();
+                colliders[0] = Collider::RoundBox {
+                    pose: Pose::at([(mx0 + mx1) * 0.5, (BUNK_DECK - 0.055 + top) * 0.5, d * 0.5]),
+                    half: [
+                        size[0] * 0.5 + 0.003,
+                        (top - BUNK_DECK + 0.055) * 0.5 + 0.003,
+                        d * 0.5 - 0.004,
+                    ],
+                    rounding: 0.03,
+                };
+                // Kicked off in the night, it lies over the hollows and the ridges
+                // of where someone lay: two soft lumps under it that are not drawn.
+                let lumps = [
+                    ([mx0 + 0.6, top + 0.03, d * 0.6], [0.32, 0.045, 0.13]),
+                    ([mx0 + 1.1, top + 0.02, d * 0.32], [0.16, 0.035, 0.1]),
+                ]
+                .map(|(at, half)| Collider::RoundBox {
+                    pose: Pose::at(at),
+                    half,
+                    rounding: 0.03,
+                });
+                colliders.extend(lumps);
                 let spec = ClothSpec {
                     size: blanket_size,
-                    spacing: 0.05,
-                    start: Pose::at([mx0 + 0.02, top + 0.1, 0.12])
-                        .rotated(DQuat::from_rotation_y(-0.08)),
+                    spacing: 0.035,
+                    start: Pose::at([mx0 + 0.02, top + 0.1, 0.05]),
+                    // Thrown back square across the bunk: a fold slanted across
+                    // the grid tore the drape at its crease for every seed.
                     folds: vec![Fold {
                         through: [0.9, 0.0],
-                        direction: [0.2, 1.0],
+                        direction: [0.0, 1.0],
                         gap: 0.02,
                     }],
-                    colliders: colliders.clone(),
+                    colliders,
                     thickness: 0.003,
                     bend: 8e-3,
                     friction: 0.6,
                     rumple: Some(Rumple {
-                        amplitude: 0.035,
-                        wavelength: 0.2,
+                        amplitude: 0.05,
+                        wavelength: 0.25,
                     }),
                     steps: 240,
                     iterations: 16,
@@ -1774,6 +1867,7 @@ impl Family for Bunk {
                     &Fit::open(),
                     vec![
                         spec.clone(),
+                        calmer(0.03),
                         calmer(0.015),
                         calmer(0.0),
                         ClothSpec {
@@ -1841,6 +1935,13 @@ impl Family for Bunk {
                     class,
                 ));
         }
+        if !pod {
+            part = part.element(cloth(Element::new(
+                "curtain",
+                open_curtain(w, d, drawn, request.seed)?.geometry(),
+                "curtain_dark",
+            )));
+        }
         if pod {
             // A curtain on a rail under the lip: gathered into a quarter of the opening when
             // open, along the whole rail when drawn.
@@ -1899,7 +2000,10 @@ impl Family for Bunk {
                 "stand-in",
                 Geometry::union_all([
                     cube([-w * 0.5, 0.0, 0.0], [w * 0.5 - 0.03, BUNK_DECK - 0.04, d]),
-                    cube([w * 0.5 - 0.06, 0.0, 0.0], [w * 0.5, 0.95, d]),
+                    cube(
+                        [w * 0.5 - 0.06, 0.0, 0.0],
+                        [w * 0.5, if pod { 0.95 } else { h }, d],
+                    ),
                 ]),
                 "case",
             )
@@ -1924,8 +2028,12 @@ impl Family for Bunk {
                 .clear(0.35)
                 .holding(["book", "cloth"]),
         ));
+        let mut part = part.build()?;
+        if request.state.get("head").is_some_and(|s| s == "left") {
+            head_left(&mut part);
+        }
         Ok(Thing {
-            part: part.build()?,
+            part,
             meta: meta(
                 self,
                 &["rest", "cloth"],
@@ -1935,4 +2043,122 @@ impl Family for Bunk {
             ),
         })
     }
+}
+
+/// The bunk made with its head at `-X`, on the left of someone facing it:
+/// every element mirrored through `X = 0` and every socket with it. Its
+/// footprint is symmetric about the plane, so nothing else moves.
+fn head_left(part: &mut Part) {
+    let plane = MirrorPlane::new(Axis::X, 0.0);
+    for element in &mut part.elements {
+        element.geometry = element.geometry.clone().mirrored(plane);
+    }
+    for socket in &mut part.sockets {
+        socket.pose.translation.x = -socket.pose.translation.x;
+    }
+}
+
+/// A tube from `a` to `b`, `TUBE` in radius.
+fn tube(a: [f64; 3], b: [f64; 3]) -> Geometry {
+    let (a, b) = (DVec3::from_array(a), DVec3::from_array(b));
+    let along = b - a;
+    Geometry::cylinder(TUBE, along.length(), 12).placed(
+        Pose::at(a.to_array()).rotated(DQuat::from_rotation_arc(DVec3::Y, along.normalize())),
+    )
+}
+
+/// The open bunk's frame of tube, `w` long, `h` high to its posts' tops and
+/// `d` deep: four posts, rails under the deck and along its sides, the head's
+/// cross rails and the curtain rail along the front; and, when `drawers` is
+/// more than none, the drawer boxes under the deck with their pulls in
+/// `pulls`.
+fn open_frame(
+    w: f64,
+    h: f64,
+    d: f64,
+    drawers: u32,
+    pulls: &mut Vec<Geometry>,
+) -> (Geometry, Option<Geometry>) {
+    let (x0, x1) = (-w * 0.5 + TUBE, w * 0.5 - TUBE);
+    let (z0, z1) = (TUBE, d - 0.035);
+    let mut tubes = Vec::new();
+    for x in [x0, x1] {
+        for z in [z0, z1] {
+            tubes.push(tube([x, 0.0, z], [x, h, z]));
+        }
+        for y in [0.3, BUNK_DECK + 0.09] {
+            tubes.push(tube([x, y, z0], [x, y, z1]));
+        }
+    }
+    for y in [0.65, 0.98] {
+        tubes.push(tube([x1, y, z0], [x1, y, z1]));
+    }
+    for z in [z0, z1] {
+        tubes.push(tube([x0, 0.3, z], [x1, 0.3, z]));
+    }
+    tubes.push(tube([x0, CURTAIN_RAIL, z1], [x1, CURTAIN_RAIL, z1]));
+    tubes.push(tube([x0, CURTAIN_RAIL, z0], [x0, CURTAIN_RAIL, z1]));
+    tubes.push(tube([x1, CURTAIN_RAIL, z0], [x1, CURTAIN_RAIL, z1]));
+    let mut boxes = Vec::new();
+    for k in 0..drawers.min(2) {
+        let a = -w * 0.5 + 0.08 + f64::from(k) * 0.9;
+        let front = d - 0.06;
+        let body = cube([a, 0.03, 0.08], [a + 0.84, 0.28, front]).subtract(Geometry::union_all([
+            cube(
+                [a + 0.03, 0.06, front - 0.004],
+                [a + 0.81, 0.063, front + 0.01],
+            ),
+            cube(
+                [a + 0.03, 0.247, front - 0.004],
+                [a + 0.81, 0.25, front + 0.01],
+            ),
+        ]));
+        boxes.push(body);
+        pulls.push(rounded(
+            [a + 0.32, 0.2, front - 0.002],
+            [a + 0.52, 0.218, front + 0.012],
+            0.004,
+            2,
+        ));
+    }
+    (Geometry::union_all(tubes), union(boxes))
+}
+
+/// The open bunk's privacy curtain on its rail along the front, drawn back to
+/// the head end, or drawn across the bunk.
+fn open_curtain(w: f64, d: f64, drawn: bool, seed: u64) -> Result<Draped, ValidationError> {
+    let key = format!("scifi:bunk|curtain|{drawn}|{}", seed % 4);
+    super::shapes::memo(&key, || {
+        let (from, to) = if drawn {
+            (-w * 0.5 + 0.06, w * 0.5 - 0.06)
+        } else {
+            (w * 0.5 - 0.62, w * 0.5 - 0.06)
+        };
+        // Pleated, the curtain stands about 2.5 cm either side of its rod;
+        // drawn across, it hangs flat.
+        let z = d - 0.03;
+        let gather = if drawn { 1.0 } else { 0.92 };
+        let spec = ashlar_cloth::HangSpec {
+            size: [
+                (to - from) / gather,
+                CURTAIN_RAIL - 0.02 - (BUNK_DECK + 0.12),
+            ],
+            spacing: 0.045,
+            thickness: 0.003,
+            weight: ashlar_cloth::Weight::Linen,
+            hold: ashlar_cloth::Hold::Rod {
+                from: [from, CURTAIN_RAIL - 0.02, z],
+                to: [to, CURTAIN_RAIL - 0.02, z],
+                gather,
+            },
+            behind: Some([[0.0, 0.0, d - 0.055], [0.0, 0.0, 1.0]]),
+            colliders: vec![Collider::Plane {
+                point: [0.0, 0.0, 0.0],
+                normal: [0.0, 1.0, 0.0],
+            }],
+            rumple: None,
+            seed: seed % 4,
+        };
+        ashlar_cloth::hang(&spec)
+    })
 }

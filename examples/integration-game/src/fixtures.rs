@@ -14,6 +14,16 @@
 //! the other, gets a cone of daylight into its room. Outside every room,
 //! [`street_lights`] lights the lamp posts and the braziers by night.
 //!
+//! A station's rooms are lit by kit parts whose instance ids say what they
+//! are: `light-strip-{room}-{n}` a strip in a ceiling chamfer, lit at the
+//! part's origin and tipped [`STRIP_TIP`] from straight down towards the
+//! room's centre line; `light-panel-` a ceiling panel pointing down;
+//! `light-glow-` a screen's or a console's glow out of the part's `+Z`;
+//! `light-guide-` a floor guide; and `light-lamp-` a cabin's warm reading
+//! lamp on a wall, a [`FixtureKind::Lamp`] lit under its lens
+//! ([`LAMP_LENS`]) and tipped [`LAMP_TIP`] down from the part's `+Z`. A room
+//! with a strip or a panel gets no lamp of its own.
+//!
 //! It is a pure function of its inputs, so a test can feed it a few made-up
 //! placements and rooms.
 use ashlar_bevy::{
@@ -91,6 +101,21 @@ pub const PENDANT_SPARE: f32 = 0.5;
 /// pendant and no shade, and lights it whole.
 pub const LAMP_REACH: f32 = 0.9;
 
+/// How far a station strip tips from straight down towards its room's
+/// centre line, radians.
+pub const STRIP_TIP: f32 = 0.5;
+/// The farthest a station strip or panel reaches, metres.
+pub const STRIP_RANGE: f32 = 6.0;
+/// How far out of its lens a strip's or a panel's light stands, metres.
+pub const LENS_CLEAR: f32 = 0.06;
+/// How far in front of its part's face a glow stands, metres.
+pub const GLOW_OUT: f32 = 0.05;
+/// Where a station reading lamp's light stands in its part's frame: under
+/// its lens, clear of the shade, the part's origin being on the wall.
+pub const LAMP_LENS: [f32; 3] = [0.0, -0.06, 0.105];
+/// How far a reading lamp tips down from the way its part faces, radians.
+pub const LAMP_TIP: f32 = 1.0;
+
 /// How far a light may stand outside a room's prism and still be in it,
 /// metres: a pendant's bulb hangs in the room, a fire stands in a breast set
 /// into the wall.
@@ -109,6 +134,10 @@ pub fn fixtures(instances: &[CookedInstance], spaces: &AshlarSpaces) -> Vec<Fixt
         // piece, `{piece}/{socket}/{rule}#{k}`: a kettle on the range or a
         // jar on its shelf is not the range's fire.
         if id.contains('/') {
+            continue;
+        }
+        if let Some(fixture) = station_fixture(instance, rooms) {
+            out.push(fixture);
             continue;
         }
         let (kind, offset, ahead, tip) = if id.contains("pendant") {
@@ -158,9 +187,13 @@ pub fn fixtures(instances: &[CookedInstance], spaces: &AshlarSpaces) -> Vec<Fixt
         });
     }
     for (index, room) in rooms.iter().enumerate() {
-        let lit = out
-            .iter()
-            .any(|fixture| fixture.kind == FixtureKind::Pendant && fixture.room == index);
+        let lit = out.iter().any(|fixture| {
+            fixture.room == index
+                && matches!(
+                    fixture.kind,
+                    FixtureKind::Pendant | FixtureKind::Strip | FixtureKind::Panel
+                )
+        });
         if !lit {
             out.push(Fixture {
                 kind: FixtureKind::Lamp,
@@ -178,6 +211,87 @@ pub fn fixtures(instances: &[CookedInstance], spaces: &AshlarSpaces) -> Vec<Fixt
             .filter_map(|portal| window(rooms, portal)),
     );
     out
+}
+
+/// The light of a station kit part, by its id (see the module docs), or
+/// `None` for anything else and for a part in no room.
+fn station_fixture(instance: &CookedInstance, rooms: &[Room]) -> Option<Fixture> {
+    let id = instance.id.as_str();
+    let kind = [
+        ("light-strip-", FixtureKind::Strip),
+        ("light-panel-", FixtureKind::Panel),
+        ("light-glow-", FixtureKind::Glow),
+        ("light-guide-", FixtureKind::Guide),
+        ("light-lamp-", FixtureKind::Lamp),
+    ]
+    .into_iter()
+    .find_map(|(prefix, kind)| id.contains(prefix).then_some(kind))?;
+    let pose = instance.pose;
+    let ahead = (pose.rotation * DVec3::Z).as_vec3();
+    let offset = match kind {
+        FixtureKind::Glow => ahead * GLOW_OUT,
+        FixtureKind::Lamp => (pose.rotation * Vec3::from_array(LAMP_LENS).as_dvec3()).as_vec3(),
+        _ => Vec3::ZERO,
+    };
+    let at = pose.transform_point(DVec3::ZERO).as_vec3() + offset;
+    let room = room_of(rooms, at)?;
+    let (aim, range) = match kind {
+        FixtureKind::Strip => (
+            strip_aim(&rooms[room], at),
+            pendant_range(rooms, room, at).min(STRIP_RANGE),
+        ),
+        FixtureKind::Panel => (Vec3::NEG_Y, pendant_range(rooms, room, at).min(STRIP_RANGE)),
+        FixtureKind::Glow => (
+            ahead.normalize_or(Vec3::Z),
+            crate::lights::station::GLOW_RANGE,
+        ),
+        FixtureKind::Lamp => {
+            let flat = Vec3::new(ahead.x, 0.0, ahead.z).normalize_or(Vec3::Z);
+            (
+                (flat * LAMP_TIP.cos() - Vec3::Y * LAMP_TIP.sin()).normalize(),
+                crate::lights::station::ACCENT_RANGE,
+            )
+        }
+        _ => (Vec3::NEG_Y, crate::lights::station::GUIDE_RANGE),
+    };
+    // A strip's or a panel's light stands a little out of its lens, so the
+    // lens and the bay round it cast no shadow of their own.
+    let at = match kind {
+        FixtureKind::Strip | FixtureKind::Panel => at + aim * LENS_CLEAR,
+        _ => at,
+    };
+    Some(Fixture {
+        kind,
+        room,
+        at,
+        aim,
+        range,
+    })
+}
+
+/// Straight down, tipped [`STRIP_TIP`] towards the centre line of `room`,
+/// the line along its longer side through its middle. A strip on that line,
+/// as one on a cabin's end wall is, tips along it towards the room's middle
+/// instead, so it lights the room and not the wall under it; one in the
+/// middle points straight down.
+fn strip_aim(room: &Room, at: Vec3) -> Vec3 {
+    let [x, _, z] = room.size;
+    let p = in_room(room, at);
+    #[expect(clippy::cast_possible_truncation, reason = "metres")]
+    let (across, along) = {
+        let to_x = Vec3::new((x * 0.5) as f32 - p.x, 0.0, 0.0);
+        let to_z = Vec3::new(0.0, 0.0, (z * 0.5) as f32 - p.z);
+        if x >= z { (to_z, to_x) } else { (to_x, to_z) }
+    };
+    let way = if across.length() >= 0.05 {
+        across
+    } else if along.length() >= 0.05 {
+        along
+    } else {
+        return Vec3::NEG_Y;
+    };
+    let towards = (room.pose.rotation * way.as_dvec3()).as_vec3().normalize();
+    (Vec3::NEG_Y * STRIP_TIP.cos() + towards * STRIP_TIP.sin()).normalize()
 }
 
 /// The lights of a structure in the open: a [`FixtureKind::Street`] point

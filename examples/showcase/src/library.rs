@@ -65,6 +65,7 @@ pub fn materials() -> MaterialLibrary {
         .materials
         .insert("showcase:interior-plaster".into(), smooth);
     library.materials.extend(corporate_materials().materials);
+    library.materials.extend(crate::scifi::station::materials());
     // A clipped hedge or a tree's crown: the lawn's surface without the
     // strands, which a crown seen from the street has no use for.
     let mut hedge = library.materials["library:grass"].clone();
