@@ -556,28 +556,6 @@ fn the_villa_coarse_levels_drop_detail_whole_and_keep_what_carries_weight() {
     }
 }
 
-/// Writes each ladder level's recipe as RON to `target/villa-levels`, for
-/// rendering a level with `ashlar-preview --recipe`.
-#[test]
-#[ignore = "writes files for a render; run by hand"]
-fn dump_villa_levels() {
-    let villa = building(Scene::Villa).expect("villa builds");
-    let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/villa-levels");
-    std::fs::create_dir_all(&out).expect("out dir");
-    for (index, policy) in ashlar::LodPolicy::ladder().iter().enumerate() {
-        let level = villa
-            .simplified(policy)
-            .expect("simplifies")
-            .expect("survives");
-        std::fs::write(
-            out.join(format!("villa-{index}.ron")),
-            ron::ser::to_string_pretty(level.recipe(), ron::ser::PrettyConfig::default())
-                .expect("serialises"),
-        )
-        .expect("writes");
-    }
-}
-
 #[test]
 fn every_simplified_villa_element_meshes_to_a_closed_solid() {
     use ashlar::GeometryMesher;

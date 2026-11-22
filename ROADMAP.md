@@ -1,7 +1,7 @@
 # Ashlar roadmap
 
 This document holds the rules every change to the `ashlar` workspace keeps,
-what the workspace can do today, and the stages planned next.
+where what is built is described, what is still draft or open, and the stages planned next.
 Read it alongside [`README.md`](README.md), [`docs/guide/architecture.md`](docs/guide/architecture.md)
 and the agent references in [`.agents/skills/`](.agents/skills).
 
@@ -89,487 +89,33 @@ Raising the floor is a decision with an ADR, never a test fix.
 
 ## What is built today
 
-The workspace splits into work that is built and has tests that check what it does,
-and draft work that runs and draws but is either thinly tested or known to be approximate.
-The list of known gaps closes the section.
+What each crate does, and how a game uses it, is in the crate READMEs and the guides;
+why it is built that way is in the [decision records](docs/adr/README.md),
+and the [changelog](CHANGELOG.md) has what each pass added and measured.
+This section points at them, then lists the work that is still draft and the gaps the reviews left open.
 
-### Built and tested
+### Where each part is described
 
-**Recipes and meshing (`ashlar`, `ashlar-manifold`).**
-Parts, elements, instances, sockets, slots, rooms and portals, merged groups,
-levels of detail and the cooked `.ashlar` file,
-meshed through the Manifold kernel with face provenance.
-On top of the boxes, cylinders, extrusions, revolves and hulls:
-
-- `Profile2D` cross-sections (rectangles, rounded rectangles, circles, ellipses,
-  regular polygons, stars, fluted circles, round, pointed and ogee arches,
-  polygons with per-corner chamfers and fillets, and Bézier and arc paths),
-  with `offset_by` and `hollow`, which refuse an offset that turns a contour inside out.
-- `Spine3D` paths: `Polyline`, `Arc3Pt`, `Catenary`, `QuadBezier`, `CubicBezier` and `Helix`.
-- Sweeps (`Geometry::sweep`, `sweep_closed`, `sweep_tapered`, `sweep_curve`, `sweep_curve_closed`,
-  and `sweep_section` for an outline drawn in part space)
-  framed by discrete parallel transport, with a correction that closes a non-planar loop.
-  Validation refuses turns of more than about 133 degrees,
-  a sweep that folds through a neighbouring station's plane,
-  a twisted mid-section that is not simple,
-  and a closed sweep that tapers or twists by less than whole turns.
-- Lofts (`Geometry::loft`, `loft_closed`) over `LoftStation`s.
-  Stations of different vertex counts keep every station's corners;
-  a loft that folds or tangles, or whose merged ring passes 1024 vertices, is refused.
-- `Shape::Intersection` (`Geometry::intersect`), on Manifold's floating-point boolean:
-  the result is guaranteed manifold, not exact.
-- `Shape::Deform` (`tapered`, `twisted`, `bent`, `sculpt_wobble`, or `deform` with any `Deformer`):
-  the kernel splits edges to a uniform length (`max_edge`, where `0.0` means no refinement),
-  then warps the solid.
-  A refinement whose lower-bound triangle count is over the mesher's budget is refused before it runs.
-- `CapBevel` chamfers and fillets on cylinders and extrusions.
-- `Geometry::chain_along`, `UvTransform`, and the `Intrinsic` and `TrimBand` UV modes,
-  with one UV parameterisation for a sweep or loft whether it is meshed alone, cut or merged.
-- `Floorplan`, `Stair`, `Railing` and `Roof` builders, validated by path.
-  A `Floorplan` takes simple-polygon rooms, and `Roof` takes a `[w, d]` rectangle;
-  parametric buildings, below, says what sits on top of them.
-- Coplanar retriangulation (deterministic flip order) and `cull_coplanar_abutments`.
-
-Levels of detail drop what is thin for the level, keep what is `far`,
-and keep an element authored with `Element::lod_size(metres)` whole until a level's feature size passes that size.
-A `Floorplan`'s exterior wall pieces and slab aprons are far, so its walls stay closed at every level,
-and an opening in a far or sized element closes at the level that drops its fill.
-Occlusion is baked per level: a mesh a nearer level cooked keeps that record,
-and a mesh new at a level is baked against what that level draws.
-Props follow the level: `BakedBuilding::with_props` gives each level the prop level drawn where it starts,
-and `MeshedBuilding::with_props_seen_from` gives each prop the level of its own distance from an eye.
-A `collated` part cooks each placement as one piece per material slot, cut, side and zone,
-with each member's occlusion baked as it would be alone.
-`crates/ashlar/tests/lod_ladder.rs` and `crates/ashlar/tests/collated.rs` hold these rules.
-
-A `StandIn` on an element or an instance starts it at a feature size, in place of what it replaces,
-so a far level can swap a tower's storeys for one shell.
-The two ranges meet at one number, so every level draws exactly one of them,
-and validation refuses a stand-in that could leave a level empty.
-`Geometry::facets` gives the shell its panes as one-sided quads, two triangles each,
-and `Element::occlusion` scales what the cooked writer bakes on them, so they bake as dark as recessed panes.
-`StandIn::casting_shadow` marks a stand-in whose shadow is its storeys'.
-A `Floorplan` door or bare window in an exterior wall is shut by a stand-in leaf from level 1 until the opening closes.
-`crates/ashlar/tests/stand_in.rs` and `crates/ashlar-manifold/tests/stand_in.rs` hold the ranges, the validation,
-the facets and the factors through a cook;
-`a_door_and_a_bare_window_are_shut_from_level_one_until_they_close` in `lod_ladder.rs` holds the leaf,
-and `the_tower_stands_in_with_few_pieces_the_same_outline_and_the_same_shade` in `examples/showcase/tests/city.rs`
-holds a cooked city tower's level 2 to level 1's outline and shade.
-
-**Materials (`ashlar-surface`, `ashlar-material`).**
-The graph engine, the bake, the KTX2 export and the default `library:*` surfaces,
-including the reference reproductions (`brick`, `soi-cobblestone`, `grass`, `moss-carpet`),
-natural surfaces (`basalt`, `red-sandstone`, `bedrock`, `snow`, `tree-bark`, `birch-bark`)
-and the hero surfaces (`varnished-oak`, `brushed-steel`, `forged-iron`, `glazed-ceramic`,
-`stained-glass`, `woven-banner`, `roof-scales`).
-The nodes `Splatter`, `CellUv`, `CellTilt`, `CellEdge`, `WoodGrain`, `AnisotropicStreak`
-and `HammeredMetal` run on the CPU interpreter and the WGSL emitter,
-and a GPU conformance case holds each against the CPU.
-Per-cell randomness depends on the cell ID and seed only, so it is the same at every resolution.
-
-A GPU bake (`GpuBaker`) draws the same cells as the CPU bake,
-and its maps match to within one 8-bit code.
-Its kernels pin every add, multiply and division against the driver's rewrites
-and compute the interpreter's own sine,
-so the per-cell hashes the library draws with land the same way on both.
-`the_gpu_bake_is_the_cpu_bake_within_the_conformance_budget` holds every shipped graph to that on a GPU,
-and `the_sine_and_cosine_are_bit_exact` holds the sine;
-both run under `just conformance` and were last run on one GPU, an RTX 4090.
-A GPU bake plans with `bake::device_plan`, which reads float and colour parameters from the kernels' uniform block,
-and `GpuBaker` keeps the pipelines it compiled, so a repeated bake, or one with a parameter moved, compiles nothing.
-`a_bake_with_a_parameter_moved_compiles_nothing_and_draws_the_cpu_bake` holds both halves of that on four library graphs.
-
-The masonry graphs are laid at real size, and `unit_materials_are_laid_at_real_size`
-in `examples/showcase/tests/materials.rs` holds each one's unit to its range.
-`library:ashlar-blocks` lays 0.175 to 0.325 m courses of 0.35 to 0.65 m blocks on a 2 m repeat,
-with every head joint lapped by at least 0.1 m;
-`library:brick` lays 87.5 mm courses on a 1.4 m repeat (`stdlib::BRICK_TILE_METRES`),
-and `library:roof-scales` 0.2 m slates on a 1.6 m one.
-
-Three surfaces cover the parts of a building that are not walling.
-`library:dressed-stone` is freestone with no joints of its own, for quoins, mouldings and sills,
-with a `perpends` parameter for long runs;
-`library:beam-oak` is frame oak with its grain along U on a 4 m by 0.5 m repeat;
-`library:pantiles` lays S-profile tiles in lapped courses.
-Their tests in `crates/ashlar-material/tests/surfaces.rs` hold the relief, the grain direction, the joints and a 256 bake.
-The showcase cottage sweeps each oak member along its own axis and maps it intrinsically,
-and `the_oak_grain_runs_along_every_member` in `examples/showcase/tests/cottage.rs` checks about 3,900 triangles of it.
-Leaf cards carry reflectance plus transmittance read off published leaf optics,
-and `crates/ashlar-material/tests/foliage.rs` holds every card within four fifths and five quarters of its target.
-
-**Rocks (`ashlar-organic`).**
-Boulders, river boulders, erratics, talus, crags and hoodoos are signed distance fields
-meshed on a lattice and simplified to a budget per level; columnar basalt is built from prisms.
-Every level is closed and consistently wound, and every piece reaches the ground.
-`generate_rock` refuses a spec with a number outside its documented range, NaN included.
-`every_level_of_every_rock_is_closed_consistently_wound_and_grounded` runs 41 specs,
-including the showcase's hamlet bluff and river boulders;
-`many_seeds_of_every_preset_are_closed` runs 32 seeds of each in release, where it takes about two and a half minutes,
-and `specs_out_of_range_are_refused` holds the validation.
-
-**The game half (`ashlar-bevy`).**
-`AshlarPlugin` loads cooked buildings and props, bands their levels of detail,
-and carries collision proxies, rooms and portals.
-It also adds:
-
-- `PortalCullingPlugin`, which hides the pieces of rooms no camera can see through `InheritedVisibility`
-  and never writes `Visibility`, so a game's own storey cut survives it.
-  `NoPortalCulling` turns it off on a camera or a building.
-  `crates/ashlar-bevy/tests/portals.rs` drives it with spawned pieces.
-- `WorldStreamingPlugin`, which streams the chunks of an `AshlarWorld`
-  by distance to the nearest point of each chunk's square,
-  at most `WorldStreamingBudget::chunks_per_frame` new chunks a frame, nearest first.
-  The unit tests in `crates/ashlar-bevy/src/world.rs` and the headless test in
-  `crates/ashlar-bevy/tests/cooked.rs` hold this rule.
-- The far ring and the reveal ([ADR 0009](docs/adr/0009-a-streamed-slice-and-its-walker.md)).
-  A `WorldFarRing` on an `AshlarWorld` spawns the chunks past the load distance far:
-  each root carries `AshlarSpawnBeyond`, so only the pieces drawn past `load - overhang` spawn.
-  A chunk changing between near and far keeps the self it is leaving until the other has `AshlarChunkReady`,
-  and a streamed chunk is hidden until its terrain root has spawned or failed.
-  `crates/ashlar-bevy/tests/far_ring.rs` holds a far root's pieces, the reveal over a 600-frame walk of a streamed world,
-  and the ring drawing past the unload distance; the unit tests in `world.rs` hold the hand-overs, the ring's budget and its release.
-- `PropCollider::height_at` and `normal_at`, the ground a `HeightField` draws,
-  read off the checkerboard triangle under the point.
-  Four unit tests in `crates/ashlar/src/prop.rs` hold the split,
-  and `crates/ashlar-terrain/tests/height_at.rs` compares 400 seeded points with level 0's own mesh, at most 1.8e-7 m apart.
-- `AshlarLevelHold`, opt-in on a root, which takes levels no camera can reach out of play.
-- The hand-over to a stand-in, and to a cell, which keeps a replaced piece drawn by its distance to the farthest piece
-  taking over plus one crossfade margin.
-  `a_stand_in_takes_over_its_placements_with_no_hole_and_no_pop` and `a_stand_in_in_a_cell_takes_over_with_no_hole`
-  in `crates/ashlar-bevy/tests/cooked.rs` sweep 1,600 eye positions through each.
-- `AshlarPlugin::stand_in_shadows`, which casts each stand-in marked `casting_shadow` alone,
-  at every distance, on a layer only the sun renders, as an `AshlarShadowCaster`.
-  `a_casting_stand_in_casts_for_what_it_replaces_on_its_own_layer` covers it with, without and inside a cell.
-
-`SurfaceQuality` compiles the stochastic lattice and parallax out of every surface and terrain pipeline in the app.
-`the_handheld_quality_draws_a_surface_without_its_lattice_and_parallax` in `crates/ashlar-bevy/tests/draw.rs`
-holds that `HANDHELD` draws what a material asking for neither draws.
-A streamed world keeps its prop files loaded for its life, and a structure's while a chunk placing it is near
-(`WorldAssetRetention`, `AshlarWorldAssets`), starting at most `WorldStreamingBudget::held_loads_per_frame` held loads a frame.
-
-**The content step (`ashlar-content`).**
-`Content` cooks buildings `jobs` at a time and bakes CPU material sets `jobs` at a time,
-sharing a `threads` budget that also caps `jobs`, and writes the same bytes whatever the count;
-`tests/pipeline.rs` compares one job with three, and `tests/thread_budget.rs` counts the process's threads.
-A cache keeps every bake and cook, keyed by its inputs and a format number.
-`write_materials_as` writes one bake in several copies, raw, block-compressed (BC7, BC5, BC6H with the `bc` feature)
-and ASTC 4x4 for phones (with the `astc` feature, emissive raw),
-each with its own library, and a map whose bytes equal an earlier one in the same slot is written once.
-`ashlar_bevy`'s `MapCopy::best` names the copy an adapter should load: BC, then ASTC, then raw.
-
-**Joints, sway and fracture ([ADR 0008](docs/adr/0008-joints-sway-and-fracture.md)).**
-A part declares `Joint`s (hinge, slider, rotor, swing) and an element moves with one through `Element::on_joint`;
-position zero is the authored geometry, shut for a door, and `Joint::closes` names the portals it shuts there,
-resolved by the cook to the nearest placed portal within 2 m of the pivot.
-The cooked file is version 5 (version 3 added the joint frames, 4 the room outlines of ADR 0010, and 5 the loose things of [ADR 0017](docs/adr/0017-things.md)):
-a jointed element's meshes are in its joint's frame,
-its proxy leaves the static set, and the file lists one `CookedJoint` per placement and joint.
-`ashlar-bevy` spawns an `AshlarJoint` entity per joint with its pieces under it and its colliders on it,
-drives hinges, sliders and rotors directly, shuts portals while a door is shut,
-and gives `AshlarJoint::physics()` for an Avian or Rapier joint with `driven = false`.
-A swing is flagged by `MeshTag` height code `0xffe` and swayed by the surface shader's vertex stage, scaled by the wind weight.
-`Element::fracture` cuts an element at bake time into seeded Voronoi shards,
-each the element less the half-spaces outside its cell, so the broken faces wear the fracture slot,
-cooked with a convex hull, a volume and a centroid; `AshlarBreak` swaps the intact pieces for them with no new mesh.
-The `.collision` file, version 2, carries each joint with its proxies at position zero.
-The `keep-yard` showcase scene holds it together: the keep's gate leaves and postern on hinges that block the gate shut,
-two swaying banners, a windmill whose sails clear the ground and the buck at every angle,
-a sliding yard gate, a lantern, three breakable crates and a breakable wall section;
-the cottage's doors are jointed with colliders and its porch lantern swings.
-Tests: `crates/ashlar/tests/{joints,fracture}.rs`, `crates/ashlar-manifold/tests/{joints,fracture}.rs`,
-`crates/ashlar-bevy/tests/{joints,fracture}.rs`, `examples/showcase/tests/articulated.rs`,
-and the GPU draw test `a_swinging_piece_turns_about_its_pivot_in_the_wind`.
-
-**The flagship slice ([ADR 0009](docs/adr/0009-a-streamed-slice-and-its-walker.md)).**
-`examples/integration-content` cooks a settlement of fifteen 64 m chunks (`integration_content::cook`):
-a river valley with a river, a cobbled road, a hamlet, a stone bridge and a keep on the east rise,
-trees, shrubs, reeds and rocks scattered, and two tree species that end in impostors.
-Its structures are the game's own adobe green, four generated houses, and the showcase's keep yard, timber cottage and stone bridge,
-and it bakes only the materials the cooked files bind.
-`examples/integration-game` streams it with one `AshlarWorld` held whole and a far ring to 300 m, behind a loading screen,
-and walks it: a kinematic capsule (`walk.rs`, with no `App` in it) over the colliders the plugin spawns,
-terrain height fields through `height_at`, bridge deck, floors and stairs, stopped by walls, trunks and shut doors,
-with `E` opening hinged doors and sliding gates, portal culling on every building, a day that runs in 24 minutes,
-and a storm that wets every surface in sixteenths.
-It links `ashlar-bevy` and `bevy` and no kernel, graph engine or physics engine.
-The walker is not library code: a game with an engine builds colliders from `AshlarColliders` and `AshlarJointColliders` and needs none of it.
-Tests: `examples/integration-content/tests/settlement.rs` (the doorsteps, the bridge deck over the water, the keep's pad,
-the walk on paved ground, the trees ending in impostors, the terrain's level 0 ending before a far chunk begins, and a release test that cooks and reads the world back),
-`examples/integration-game/src/walk.rs` and `tests/slice.rs`,
-`tools/web-probe/tests/slice_walk.rs` (the walker over the cooked settlement from the spawn to the keep gate, over the bridge, through both doors and up the stair),
-and `the_template_game_links_no_kernel_no_graph_engine_and_no_physics_engine` in `crates/ashlar-bevy/tests/boundary.rs`.
-The game builds for `wasm32` (`cargo check --target wasm32-unknown-unknown -p integration-game`, and a trunk build)
-and draws under `--webgl2-profile`.
-It has not been opened in a browser, and nothing reads the pixels of the 44 stills `--tour` writes.
-Since [ADR 0015](docs/adr/0015-the-browser-is-webgpu.md): the browser build is WebGPU and draws the desktop frame, and `--webgl2-profile` is gone.
-
-**The slice plays ([ADR 0012](docs/adr/0012-a-play-layer-that-names-things-by-cooked-ids.md)).**
-The walker runs by default and jumps 0.95 m under a gravity of 13 m/s², with coyote time, a press buffer, ground acceleration, air steering that cannot turn round
-and one airborne step-up, so its reach is 1.35 m, and a fence from the manifest keeps it on the ground.
-`view.rs` glides the eye up a step, dips it on a landing, bobs it and kicks it when a strike lands, and the eye stays under the capsule's crown.
-`CollisionWorld::cast_ray` finds what the crosshair is on against the collision proxies, doors included.
-`examples/integration-game/src/play/` is the game on top, one plugin and one block in `main.rs`, deletable whole:
-a label that names the thing and its key, `E` on what is looked at, chests and crates searched into an inventory, three readable books,
-a keep that starts locked with its key in the cottage's chamber chest, crates and a wall that break with shards that fall and settle,
-fatigue that jumps spend and `Z` rest restores while the day runs on, a day count, message lines and panels that free the mouse.
-Things are named from the ids the cooked file carries, through a table and rules, with state keyed by placement.
-Tests: `examples/integration-game/src/walk.rs` (the jump, the ground, the air, the step events, the fence, the ray) and `src/view.rs`,
-`tests/play.rs` (the crosshair, a shut door hiding what is behind it, searching, fatigue and rest, the lock, a break and its shards at any frame rate, the panel's freeze, and that nothing outside the play block names the layer),
-`tests/hud.rs` (the label, the clock and the play tour's staging), and `tools/web-probe/tests/slice_jump.rs` (no roof within a jump of anything a walker can stand on, `#[ignore]`d with the walks).
-`--play-tour DIR` writes eight stills of the HUD's states, each looked at once, and the HUD draws under `--webgl2-profile`.
-Nobody has played it in a window: the jump's feel, the eye on the cottage's stair, and a click on a panel row are judged by tests and stills alone.
-Since [ADR 0015](docs/adr/0015-the-browser-is-webgpu.md): there is no WebGL2 profile; the HUD draws in the one frame.
-
-**Parametric buildings ([ADR 0010](docs/adr/0010-parametric-buildings-are-generators-over-the-recipe.md)).**
-A lot polygon, a storey count and a list of rooms become an ordinary validated `Building`, with nothing new in the recipe.
-`Footprint` (`ashlar::footprint`) is a validated simple polygon with holes, offset per edge, chamfered, split by a line.
-`straight_skeleton` (`ashlar::skeleton`) is a brute-force kinetic wavefront over footprints of up to 256 vertices,
-and `FootprintRoof` (`ashlar::roof`) builds hips, gable ends on triangular hip ends, mansards with a curb and courtyard roofs from it,
-with each deck thick across the slope and a cap over every convex fold.
-`UvMode::Slope` lays tile courses level on every face, the same way up on front, back and hip-end slopes.
-`Floorplan` takes simple-polygon rooms: exterior walls meet at any corner from 60 to 300 degrees, mitred unless the corner is square,
-partitions meet at right angles, and a room that is not a rectangle has a `Room::outline`, so it is a prism and not its box.
-`FacadeGrammar` (`ashlar::facade`) fits named modules to an edge by length and places nothing itself,
-and the corporate tower's bays are placed through it with the recipe unchanged bit for bit.
-`ashlar::layout::generate` turns a `LotSpec` into a building: one stair core stacked through every storey, rooms cut from each storey,
-doors on a spanning tree from the street door, windows where the grammar puts bays, a plinth, string courses and a roof,
-with a `LayoutReport` of what it decided.
-The acceptance test meshes every generated building and requires no coplanar overlap, unfiltered,
-and a walk from the street door to every room across storeys through the portals the mesher found,
-with each stair's well open through the floor above and the ceiling below.
-It runs 48 seeds by default, and all 300 seeded lots of its ignored sweep built and passed in release;
-roofs alone were meshed for seeds 0 to 9,999 with none fighting.
-Tests: `crates/ashlar/tests/{footprint,skeleton,roof,facade,floorplan_polygons,layout,room_outline,uv_slope}.rs`,
-`crates/ashlar-manifold/tests/{footprint_roof,floorplan_polygons,generated_buildings,slope_uvs}.rs`,
-and `examples/showcase/tests/{parametric,villa_plan,corporate_grammar}.rs`.
-`the_villa_plan_fights_nothing_for_depth` is the first test to mesh a `Floorplan` with no pair filtered out,
-and it found 49 pairs in the untouched plan, which are fixed.
-The showcase's `parametric-street` scene holds eight generated buildings on six kinds of lot and a hand-written courtyard block under a roof with a hole.
-
-**Sculpted solids ([ADR 0011](docs/adr/0011-sculpted-solids-and-surface-grown-ivy.md)).**
-`Shape::Sdf` (`Geometry::sdf(field, edge)`) is a solid described as a signed distance field, negative inside and in metres.
-`ashlar::sdf::Sdf` has five primitives (sphere, ellipsoid, capsule, round cone, rounded box),
-smooth union, subtraction and intersection, a rigid pose, a mirror fold and value-noise displacement.
-It evaluates in pure Rust, so it validates by path with no kernel, and `ashlar-manifold` meshes its zero set with the kernel's level set,
-`Manifold::from_sdf_seq`, sequentially, so the same field gives the same triangles on one machine.
-A sculpt is a closed two-manifold solid like any primitive: it can be cut, used as a cutter, joined into a merge group and coarsened by the ladder.
-The ladder doubles and quadruples its edge and drops its fine displacement and thin members, and `lod_size` keeps a sculpt of small members whole.
-A sculpt comes out at about `5.3 * area / edge²` triangles, measured on a 1.15 m² gargoyle.
-`OccluderBvh::closest_hit_normal` answers the nearest hit with its face's normal.
-Tests: `crates/ashlar/tests/{sdf,occluder_hits}.rs`, `crates/ashlar-manifold/tests/sdf.rs` and `examples/showcase/tests/carving.rs`.
-They hold the sign and the zero set of every primitive, the field's bounds over thin ellipsoids under a wide blend and a displacement sampled metres past the box,
-a sphere's volume, a cut block's volume to 0.5 %, a cut, a cutter and a merge group, the ladder, determinism, the refusal of a field with no inside,
-and the showcase beast meshing alone and closed at every 2 mm from 0.024 to 0.072 m.
-The showcase keep carries two gargoyles fused into its parapet through the roof's merge group,
-and the carved keep bakes down the ladder with every level closed, the gargoyle whole at level 1 and gone at level 2.
-The bounds are held by sampling and not proved.
-
-**Glazing and houses you can walk into ([ADR 0013](docs/adr/0013-glazing-and-houses-you-can-enter.md)).**
-`GlazingProfile` (`ashlar-surface`, on `MaterialDefinition::glazing`) makes a window pane a premultiplied, one-sided blended surface
-that shows what is behind it from both sides, adds its own reflection and a glow past `glow_from`, and casts no shadow.
-`anti_tiling.wgsl` takes one runtime branch on it, with no shader def and no new binding, so a pane needs no `Hdr` and copies no frame.
-A definition refuses glazing together with stained glass, water, interior mapping, window lights, a splat, strands, transmission or a mask,
-and an opacity that is not above 0 and at most 0.6, each at its own path.
-`library:window-glass` is the library's pane, and the cooked file stays at version 4.
-From level 1 a glazed window's clear pane gives way to an opaque interior-mapped far twin in the far slot, so a house never looks into its dropped interior;
-`Floorplan` windows, the timber cottage and the keep take the same pattern.
-The portal culler tests an outlined room as a prism, so a camera in an L room's notch is outside it and a room seen through its window stays drawn.
-A `Floorplan` hangs a `DoorLeaf` on a hinge that closes the doorway's portal, boarded or panelled, with its iron,
-and dresses a window with glazing bars, an interior stool, curtains and shutters.
-It has a slot for each, a trim slot per room, refuses by path what would not fit, and a plan that asks for none builds the recipe it built before.
-`ashlar::furnish` is the vocabulary (`RoomKind`, `FurnitureItem` and its `Mount`s, the `Catalogue` trait, `hub` and `lamp_point`),
-and `layout::{rooms_of, furnish_rooms, with_furniture}` place a catalogue in a generated building's rooms by seed,
-keeping door swings, door approaches, the bands between doors and window stools and curtains clear, with a pendant over every hub.
-A `LotSpec` with a `HouseDress` hangs leaves on its doors, dresses its windows, adds a doorstep and picks a wall, floor, ceiling and trim per room by kind and seed;
-a window that missed its bay slides within it, a bay that takes none gets closed shutters, and `seeded_house` draws four sizes of village house.
-Over 192 such houses (four sizes, seeds 0 to 47), 86.1 % of the bays have a window and every other one is blind,
-and the dressed, furnished houses mesh with no coplanar overlap, unfiltered.
-The slice's four houses (`examples/integration-content/src/houses.rs`) are the showcase's `parametric::VILLAGE`, furnished from its household catalogue, with ivy on two,
-and the green keeps one hand-authored adobe cottage as the worked example of a building written to be entered.
-`examples/integration-game/src/lights.rs` first hung a `PointLight` in every room near the camera, ranked them by distance to the camera
-(16 drawn on a desktop with the camera's room shadowed, 8 under WebGL2 with no shadows), and eased the exposure while the camera is in a room;
-the look pass (below) replaced the lights with a fixture for each pendant, fire, candle and window.
-Measured on the workstation that wrote the budgets: the worst near chunk spawns 688 pieces and the worst far chunk 227;
-a house is 118 to 284 near pieces and 41 to 104 far, as cooked; under the WebGL2 profile eight shadowless room lights cost under 0.1 ms of a frame of about 2 ms,
-and on a desktop the one shadowed room light costs about 2.3 ms (RTX 4090, natively, one run each).
-Tests: `crates/ashlar-surface/tests/glazing.rs`, `crates/ashlar-bevy/tests/{glazing,portals,web_limits}.rs`,
-two GPU cases in `crates/ashlar-bevy/tests/draw.rs`, `crates/ashlar/tests/{floorplan_dress,furnish_vocabulary,furnish,houses}.rs`,
-`crates/ashlar-manifold/tests/{floorplan_dress,generated_buildings}.rs`, `examples/showcase/tests/{household,windows}.rs`,
-`examples/integration-content/tests/houses.rs`, `examples/integration-game/tests/slice.rs` and `tools/web-probe/tests/slice_walk.rs`.
-They hold the pane's pipeline state and its refusals, a red box seen through a pane at 0.485 of what it shows bare (0.474) and the sun reaching the floor through a pane 79 times as bright as under a roof,
-the leaf on its hinge and what the hinge may not meet, no furniture through a wall, a swing, a corridor or a window's stool and curtains, a rug under its table,
-the houses meshing clean with a walk to every room through the mesher's portals, each house's cost, the ceilings' proxies inside their houses,
-the lights' budget and the exposure's shift, and a walker entering every room of every house on its feet, with the shut front doors stopping it.
-The GPU cases are `#[ignore]`d and run by `just draw`; the walks and the cost test are `#[ignore]`d and run in release.
-Since [ADR 0015](docs/adr/0015-the-browser-is-webgpu.md): the browser draws the desktop's room lights and shadows, `web_limits.rs` is `webgpu_limits.rs`, and the WebGL2 counts above describe a build that no longer exists.
-
-**A look you can step through ([ADR 0014](docs/adr/0014-a-look-you-can-step-through.md)).**
-The slice has three looks in `examples/integration-game/src/look.rs`, stepped by `F4` and chosen by `--look`: `plain`, the old tone with the faults fixed, `soft`, the default, and `heavy`.
-`soft` is `TonyMcMapface`, a slight warm grade, a halo by day on a desktop, grain, a vignette and haze that takes the far end of the village, with warm lamps in pools.
-`heavy` is that on `AgX`, further. WebGL2 has the same looks without bloom.
-The slice spawns no fill light: the sun is `AshlarAtmosphere::key_illuminance` times a storm gain, its shadow goes off from storm level 0.8, and the sky's light is `environment_illuminance` times the look's `ibl_gain`.
-`ashlar-bevy` has `AshlarInteriorLight`, a bounce added where the sky is shut out, with `window_glow` and `mapped_room_light` that let a far pane glow by night and not by day;
-it adds two rows to `AntiTilingUniform`, 688 bytes in all, no binding and no texture, and a game that does not insert it draws as before.
-An interior piece of a room takes its damp and gradient from that room's floor.
-`AshlarFilm` is one fullscreen pass for grain and a vignette, before the tonemapper, and `just webgl2` wrote it and both lookup-table tonemappers as GLSL ES 3.00 (the recipe went with the GL path).
-`fixtures.rs` reads the cooked furniture ids and the rooms: a pendant at its bulb, a hearth, a range, a candle and a cone of daylight at each window.
-`lights.rs` hangs them, up to 28 on a desktop with three shadow units and 8 under WebGL2 with none.
-In `soft` and `heavy` a pendant is a downward spot with its near plane inside the shade, so the ceiling's disc is gone.
-The rooms the camera cannot see are dark from inside a house and from the street, the nearest rooms seen cast shadows on a desktop, and every unshadowed light stops short of the camera's room.
-`integration-content`'s `palette::tune` warms and darkens the plaster, paints, cloths, boards and tiles, the household has clutter and a shade slot of its own, the keep has seven ivy roots,
-the generator gives a house a hall that is a room (125 of 144 over seeds 0 to 47), and each house stands 2 cm over its pad.
-The tour is 44 stills, `just slice-tour looks` takes it in each look, and `<still>.compare.png` puts the three side by side.
-The worst near chunk is 632 pieces against a ceiling of 688, and `budgets.ron` did not move.
-Tests: `examples/integration-game/tests/{lights,slice}.rs`, `tools/web-probe/tests/lights.rs`, `crates/ashlar/tests/halls.rs`, `crates/ashlar-bevy/tests/{draw,web_limits}.rs`, `examples/integration-content/tests/{houses,settlement}.rs` and the showcase's `household.rs` and `ivy.rs`.
-They hold the looks' keys and defaults, no look asking WebGL2 for what it lacks, no fill light, a storm that dims the sun, windows that glow by night only,
-the lights' budget, hidden rooms dark, no unshadowed light reaching the camera's room through a wall, a bounce on a shut-in wall and none on an open one, the film's corners, and the halls.
-The GPU cases are `#[ignore]`d and run by `just draw`.
-The look was tuned in five rounds of stills and the lights in three.
-Since [ADR 0015](docs/adr/0015-the-browser-is-webgpu.md): every look blooms in the browser too, the browser draws 28 room lights with three shadow units, and `just webgpu` writes the film pass and the tonemappers as WGSL.
-Since [ADR 0018](docs/adr/0018-a-lens.md): the film runs after the tonemapper, every look draws through TAA, and every unshadowed light outside the camera's room stops short of every room the camera sees but its own, eased and held.
-
-**The browser is WebGPU ([ADR 0015](docs/adr/0015-the-browser-is-webgpu.md)).**
-WebGL2 is gone from the workspace, and the slice and the web demo draw the desktop frame in a browser: `Hdr`, SSAO, the environment light, three cascades, shadowed room lights, bloom and the film pass.
-`Profile`, `--webgl2-profile`, `Bands::Auto` and every `WEBGL2` branch are deleted, both apps name bevy's `webgpu` feature, and the shader asks each map for its level count with `textureNumLevels`.
-`ashlar_bevy::browser` holds the floor: `BROWSER_LIMITS` (24 sampled and 8 storage textures), `HANDHELD_LIMITS` (WebGPU's guaranteed 16 and 4),
-`FLOOR_FEATURES` and `HANDHELD_FEATURES` (`rg11b10ufloat-renderable` for bloom, and on the full tier `float32-filterable` for SSAO), `browser_features()`, `held_to_browser` and `prefiltered_environment_light`.
-The last filters a sky on the CPU into an `EnvironmentMapLight`, which is how the demo's handheld tier gets its light, since Bevy's own filter needs 6 storage textures.
-On a device without `TEXTURE_FORMAT_16BIT_NORM` the plugin narrows an arriving `R16Unorm` height map to `R16Float`, and a splat height stack that meets both formats narrows the rest.
-`crates/ashlar-bevy/web/webgpu-check.mjs` is a Trunk initializer that refuses a browser below the floor's limits or features, or without a secure context, WebGPU or an adapter, with a message on the page and before the module starts.
-Its handheld link keeps the visitor's query.
-`tests/webgpu_limits.rs` runs on wgpu's noop device with each tier's limits and features and no more:
-it validates every layout and pipeline, writes every ashlar stage as WGSL (1,560 without `strands`),
-holds the script's `FLOOR` and `FEATURES` lines to the Rust constants, takes each feature away in turn and expects the refusal,
-and checks that each camera's view has an environment map and an SSAO pipeline that compiled, with the filter's compute pipelines on the floor device and not the handheld one.
-`just webgpu` runs it with and without `strands` and then fails on any mention of the retired GL path outside the changelog, the roadmap's stage records and the decision records; CI runs it.
-`just browser-check` compiles every stage in Chrome's own compiler (`tools/web-probe/shaders.mjs`) and draws the slice and two demo scenes in headless Chrome on this machine's GPU, by hand.
-In headless Chrome 157 on the RTX 4090 the slice loaded on WebGPU with the BC maps, drew 121 frames and 242 submits after loading with no validation error and no lost device,
-and 1,687 stages compiled with no error and no warning (counted before the review's fixes).
-On SwiftShader's WebGPU, 16 and 4, the slice's page showed the refusal and the app never started.
-The slice's module is 42,920,330 bytes raw and 13,125,565 gzipped, with wasm-opt at `-Oz`.
-Tests: `crates/ashlar-bevy/tests/{webgpu_limits,draw,baked}.rs` and the lib tests of `browser` and `anti_tiling`, `examples/integration-game/tests/{lights,slice}.rs`, `examples/web`'s lib tests, and `node --test tools/web-probe/smoke.test.mjs` (12, over recorded consoles).
-The web demo's full tier, its handheld light and the smoke test's SwiftShader scenes have not run in a browser since the change.
-
-**Air ([ADR 0016](docs/adr/0016-air.md)).**
-`ashlar-bevy` has `AshlarClock`, fixed steps of 1/60 s from `Time<Virtual>` that a still settles and holds, so particles, grain and a game's flicker repeat.
-`AshlarHaze` on a camera is Bevy's volumetric fog in one box round it, with the ambient term off, Bevy's whole-box attenuation divided back out and no jitter;
-only lights that cast shadows and carry `VolumetricLight` scatter, and the key light carries it while any camera has haze.
-`AshlarEmitter` and `AshlarEffect` are particles simulated in one compute pass with no readback, a ring of slots per emitter in one pool,
-drawn as one transparent item per emitter on `Hdr` cameras, culled and sorted by a sphere leaned along its drift, lit at the centre by the key light's cascades and the clustered lamps' shadows, and faded into what stands behind them through the depth prepass.
-The film's grain follows the clock.
-The slice's first shadow cascade ends at 6 m, chosen by a flicker experiment over ten candidates, which halved the flicker the owner saw (a mean of 1,744 changed pixels a frame of day to 926).
-`examples/integration-game/src/air.rs` reads a building's cooked placements and rooms for its effects:
-flames and sparks at each hearth, the showcase fireplaces included, a flame at each range and candle, smoke at each chimney, the keep's by hand, and dust in the rooms the camera is in.
-Haze and dust are the look's, and `plain` has neither. The four generated houses have a chimney stack over each fire, and the web demo's timber cottage smokes from its two pots.
-The tour is 50 stills, six of them the air's.
-Measured on an RTX 4090 natively (`just air-cost`, now `just slice-cost air`, 1280 by 800, `soft`, 300 frames, one run): the air adds 0.2 to 0.35 ms to a median frame of 6.6 to 7.8 ms, on a frame bound by the CPU.
-The haze and the simulation have no GPU time of their own; nothing was measured on a weaker GPU or in a browser.
-`just slice-flicker` counts in `plain` and measured 960 and 680 changed pixels on `sun-patch` and `beam` against ceilings of 1,200 and 850, where the old cascades measure 2,079 and 1,013; a pair that changes over 5,000 pixels fails it as a step of the whole frame.
-Tests: `crates/ashlar-bevy/tests/{air,webgpu_limits}.rs` and the lib tests of `clock`, `haze`, `particles` and `particles::sim`, `examples/integration-game/tests/{air,lights,slice}.rs`,
-`examples/integration-content/tests/{houses,settlement}.rs`, `examples/web`'s `the_timber_cottage_smokes_from_both_pots` and `tools/web-probe/tests/slice_walk.rs`.
-They hold the clock's steps and its settle, the haze's mapping to Bevy and its box following the camera, the ring never overwriting a living particle, births that do not depend on how frames split the steps,
-the allocator and the budget, the GPU's pool against its CPU mirror within 1e-3 m, dust bright in a beam and dark in the shade, a beam in haze with the shaded wall unchanged within 2 %,
-no lamp's haze through a wall, soft particles against a wall, the effects found in cooked placements, only shadowed lamps scattering, a stack over every fire through every roof, and the flicker under its ceiling.
-The GPU cases are `#[ignore]`d and run by `just draw`; the flicker check is `just slice-flicker`.
-Since [ADR 0018](docs/adr/0018-a-lens.md): on a temporal camera the haze's dither moves and its steps are halved, particles are drawn after the resolve, and the flicker check counts consecutive frames under ceilings of 110 and 123.
-
-**Things ([ADR 0017](docs/adr/0017-things.md)).**
-A thing is a prop with a family, a stable id and a place.
-`Shape::Grid` (`ashlar::grid`) is a closed solid from a grid of points, a sheet thickened along its normals or a shell closed by a second grid on the same border,
-with rest-space UVs that survive a cut or a union and a ladder that keeps every second or fourth row and column; `Geometry::rounded_box` fillets every edge of a box.
-`ashlar-cloth` writes grids: `drape` is position-based dynamics in `f64` over round boxes, capsules, planes and fields, with pins, folds, layer contact, a crease floor and tethers,
-and `cushion` is a closed-form shell with a crown, ears, dents, button tufts and the seam path for piping.
-`ashlar-things` is the `Family` trait, `Kit`, `ThingClass` (`furniture`, `small`, `tiny`), path ids seeded per socket,
-arrangements (row, stack, settings, single, scatter), `dress` by rule over a furnishing, `on_surface`, `by_hand`, `Overrides`, `check` against door keep-outs and socket surfaces,
-and `apply`, which adds each placement merged into its room's group, instanced loose on a file shared by its variant, or unique loose, as the game's closure says.
-A socket can carry a `SocketSurface`, the cooked file is version 5 with `things`, `sockets` and `thing`, `Content::write_things` cooks thing files over their class's ladder, and the cache's `FORMAT` is 13.
-`ashlar-bevy` spawns each `ThingRef` as a child root of its own on the shared file, with `AshlarThing`, `AshlarThings`, `AshlarThingSockets`, `AshlarThingSpawned` in `AshlarSystems::Spawn` and `AshlarPlugin::thing_reach`,
-culls a thing with its room, tags it from its room's floor and skips it in the far ring past its reach.
-Eleven library graphs carry what is texture: linen, wool twill, ticking, leather, ripstop, a page block, a sixteen-cover book-cloth atlas, joinery oak with end grain, moulded polymer, anodised metal and a status strip.
-The showcase's first eighteen reference families (`examples/showcase/src/things/`; the populate pass below makes them 84) were village books, chests, beds, plates, bowls, cups, tankards, jugs, knives, spoons and forks,
-and sci-fi slates, cartridges, cargo cases, bunks, trays, mugs and sporks; it also has rules, two kits, the household catalogue rebuilt on them, the scenes `things-village` and `things-scifi`, and `ashlar-preview --things`.
-A request is folded to the family's variants before it is arranged, so a stack is packed at the size it is drawn, and `Placement::look` keeps the unfolded draw for the instanced look; `ashlar-world`'s composition carries a building's loose things under its prefix.
-The slice's four houses are dressed: shelf books and cutlery merged, books and tableware instanced loose, the study's open journal unique; the play layer takes a loose thing, reads the journal, opens a hinged chest's lid with its panel, and remembers what was taken across streaming in `Taken`.
-Measured on the workstation that wrote the budgets: a 1.6 by 2.2 m blanket drapes in 0.35 to 0.42 s in release, 200 roots of one thing file draw as one bin a mesh of 200 instances with or without per-root overrides,
-the worst room is 39,675 level-0 triangles (the brick house's living room, after merged requests were folded to variants) and the worst near chunk, measured before that fold, 803 pieces, 40 loose things and 267,152 bytes of thing files.
-Tests: `crates/ashlar/tests/{grid,things}.rs`, `crates/ashlar-cloth/tests/{drape,cushion}.rs`, `crates/ashlar-manifold/tests/grid.rs`, `crates/ashlar-things/tests/{arrange,dress,apply}.rs`,
-`crates/ashlar-content/tests/things.rs`, `crates/ashlar-material/tests/things.rs`, `crates/ashlar-bevy/tests/{things,instancing}.rs`, `examples/showcase/tests/things.rs`,
-`examples/integration-content/tests/things.rs` and `examples/integration-game/tests/play.rs`.
-They hold every refusal by path, closed and outward grids, drapes that neither go into a collider nor stretch past 1.15 nor cross themselves, a cushion as thick as asked,
-ids that stay put under unrelated changes, nothing on a floor or a door's approach, each family deterministic, closed at every level and under its class's ceilings,
-loose things spawned, shared, culled, tagged and skipped, a taken book that stays taken when its building spawns again, and each room's cost.
-The GPU case in `instancing.rs` and the room cost test are `#[ignore]`d, run by hand and by `just slice-check`.
-
-**A lens ([ADR 0018](docs/adr/0018-a-lens.md)).**
-`AshlarLens` on a camera is Bevy's TAA with `MipBias(0.0)`, `Msaa::Off` and the temporal shadow filter, Bevy's Gaussian depth of field sized as a share of the frame by `AshlarDepthOfField`, and Bevy's auto exposure bounded by `AshlarMetering`;
-the plugin remembers what the camera had and puts it back when the lens lets go.
-`AshlarFocus` is written by the game, followed in 0.25 s and its `hold` in 0.08 s, and `AshlarLensSettle` makes focus and metering jump.
-The history is reset when the resolve comes on and not on a change to depth of field or metering.
-Every cooked piece, both strand prepasses and the sky dome write true motion vectors; a cooked piece's previous position is swayed or winded at the previous time.
-On a temporal camera particles are drawn after the resolve with the unjittered projection, and the haze's dither moves with the frame while its steps are halved.
-Cooked pieces cast with both faces into shadow maps, which closed the seam along the top of the slice's window wall: the held check went from 813 to 365 on `sun-patch` and 691 to 166 on `beam`, the far wall from 448 and 527 to 0 and 2.
-`AshlarSoftShadow` on the sun is a penumbra of `size` metres a metre from its caster, the same across cascades, and on a spot Bevy's own PCSS made to work by a blocker search through `textureLoad`;
-four patches of Bevy's shadow shaders apply together or not at all, and take no sampler.
-`AshlarFilm` runs after the tonemapper, FXAA, SMAA and sharpening, and gains `fringe`, zero in the middle half of the frame; its grain is value noise with no square cells.
-The slice's three looks are all temporal; `soft` and `heavy` have depth of field, soft lamps, a wider sun and a fringe (1.2 and 3 px at the corners at 1280 by 800), `heavy` a bloom stretched 1.25 sideways, and no look meters, because no reference met the tuning's targets.
-`heavy` keeps its colour outdoors by day, with one saturation for every section of its grade and a thinner day mist than `soft`'s.
-The handheld tier keeps FXAA and none of it, and the web demo is unchanged.
-The flicker check counts consecutive frames with the day running, with boxes where no sun may land: 54 to 88 changed pixels on `sun-patch` and 46 to 98 on `beam` in `plain`, under ceilings of 110 and 123.
-The capture moves the clock to a whole turn of its wrap when a shot is ready, and on the frame after moves `FrameCount` forward to a whole 1024 and resets the history;
-the count never goes back to 0, because Bevy's mesh preprocessing reads a piece's previous transform only on the frame whose count it was written at.
-`just lens-repeat` holds two runs of five stills within 400 changed pixels and a summed 24 for any one pixel; they measured 297 pixels and a summed 14 at worst over sixteen pairs of runs.
-Measured on an RTX 4090 natively (`just lens-cost`, now `just slice-cost lens`, five shots, 300 frames): the lens adds at most 0.21 ms to a median at 1280 by 800 and 0.26 ms at 2560 by 1600, TAA 0.10 to 0.13 ms of GPU time at the larger size, on a frame bound by the CPU.
-Tests: `crates/ashlar-bevy/tests/{lens,temporal,air,webgpu_limits}.rs` and the lib tests of `film`, `anti_tiling`, `wind`, `environment`, `soft_shadows` and `haze`, and `examples/integration-game/tests/{lens,slice,lights,air}.rs`.
-They hold what the lens inserts and puts back, the film after every pass that touches the colour, the blur at any field of view, the focus and the hold, the metering's bounds,
-both faces in a shadow view and not in a camera's prepass, motion vectors by the previous transform and time, the dome writing motion and no depth, the patches found once in Bevy's text,
-a door under TAA with no trail, a mote that keeps its light, the penumbra across a cascade bound, a closed room with no sun, the looks' lenses, the lamp rule with its easing, its hold and the camera's room left whole, the shade boxes, the ghost count, the repeat ceiling and the capture's move to a whole phase.
-The GPU cases are `#[ignore]`d and run by `just draw`; `just slice-flicker`, `lens-ghost`, `lens-repeat`, `slice-cost lens` and `slice-tour lens` run the game.
-
-**Populate ([ADR 0019](docs/adr/0019-populate.md)).**
-Floors, walls and what stands in containers are dressed after the furnisher, which keeps its draws, ids and footprints (a record of 191 pieces holds it).
-`ashlar-things` gains `dress_floors`, `dress_walls` and `dress_contents` over `FloorRule`, `WallRule` and `ContentRule`, with `floor_plan`, `walkable` (a flood with the game's walker), `overlaps` and `outside_rooms` to hold a room afterwards,
-the arrangements `Pile`, `Lean`, `Hang` and `Fill`, `Family::hook` and `Family::surfaces`, `Kit::role_params`, and `ThingId::prefix` at the last `#`.
-A `Household` (an occupation, a wealth and a tidiness) selects the rows by a `When`, and the showcase has seven occupations.
-`Lot`, `dress_lot` and `YardRule` stand a yard's things on graded ground, 2 cm under the lowest corner, and `RunSpec`, `lay_run`, `build_run` and `RunStyle` lay a fence, drystone wall or railing that rakes up a slope to its style's grade and steps past it, with gates that are hinges hung from their own post's ground.
-`Exposure`, `Twin`, `ApplyOptions` and `apply_with` bake a loose file under a sky and a class and write its twins, which took over what the template's `houses::indoors` did.
-`ashlar_cloth::hang` makes every cloak, banner, wall hanging, washing line and awning, with the bed's retry ladder, and `Spine3D::filleted` rounds a polyline's corners.
-The cooked file stays version 5 and the cache's `FORMAT` 13.
-Eight library graphs, `wicker`, `straw`, `weathered-wood`, `rope`, `drystone`, `produce`, `screen` and `painted-canvas`, are baked maps with no blend, cut-out or binding, and the showcase has 35 definitions and three atlases over them.
-The showcase has 84 families, 66 of them new, five run styles, rules by household and room, four gallery scenes (`things-kitchen`, `things-yard`, `things-keep`, `things-hab`), and the timber cottage, the keep, its yard and the hab pod dressed on families.
-The slice's four houses are dressed by their households, five lots are fenced, gated and dressed as structures with no pad, and the green has a `common` and the road its `street-{cx}-{cz}` lamp posts and signposts.
-The play layer opens a yard's gate, a cupboard and a crate's lid, draws a bucket of water from the well's crank, lights a lantern by swapping it for its `@lit` twin, reads notices and takes eight more kinds; street lights, torches and braziers light by night.
-The tour is 69 stills, and the walk and jump tests have the loose things in their world.
-Measured in release: the stone house is 154,623 level-0 triangles and 3,258,286 bytes (it was 125,804 and 2,554,783 before, and 199,451 and 3,932,448 before the catalogue's pieces were asked for `detail = merged`), the worst room 44,223 triangles and 24 merged batches,
-a yard up to 1,049,584 bytes, the cottage 104,728 unique level-0 triangles and the keep 95,910; the cook writes 42 loose thing files in 1.1 MB and binds 107 materials, 102.2 MB of maps and impostors, and takes 207 s cold and 7 s from the cache.
-`just spikes` measured a walk p95 of 7.0 ms against 9.7 and a worst hitch of 7.6 against 33.3, and `just slice-flicker` 75 on `sun-patch` and 60 on `beam` in `plain`, under 110 and 123.
-Tests: `crates/ashlar/tests/filleted.rs`, `crates/ashlar-cloth/tests/hang.rs`, `crates/ashlar-things/tests/{pile,floor,clearance,household,run,lot}.rs` and more cases in `apply`, `arrange` and `dress`, `crates/ashlar-material/tests/populate.rs`,
-`examples/showcase/tests/{things_household,things_outdoor,things_keep_scifi,populated,parametric,household,cottage,keep,library}.rs`, `examples/integration-content/tests/{yards,houses,things,settlement}.rs`,
-`tools/web-probe/tests/{slice_walk,slice_jump}.rs` and `examples/integration-game/tests/{play,slice}.rs`.
-They hold no piled thing overhanging, a lean touching its wall, every room walkable with its things, no two things or a wall past 2 mm and 5 mm, a household's trade showing in its rooms, ids that do not move, every fence style stopping a walker between its posts and every gate leaf keeping its foot over the ground it swings across,
-a yard thing on its ground, yards that change no terrain, each indoor and open file written apart, a lantern's twin, the hand-dressed places clear of their doors and furniture, and each family twice the same, closed at every level and under its class's ceilings.
-Each important test was checked by breaking the code it holds once.
-The GPU conformance of the eight graphs, `just conformance`, agreed with the interpreter within 1e-4 and the bake within one eight-bit code.
-
-**Budgets and CI.**
-`just budgets` runs the web content step cold, `scene-stats` for six world scenes and `slice-stats` for the template's settlement,
-and holds what they write to `tools/web-probe/budgets.ron`:
-pieces, batches, materials, meshes and triangles per scene and level, cooked bytes, the maps each scene's pieces bind,
-the gallery's maps, the whole asset root and the step's time,
-and the roots, pieces, joints, materials and bytes that the worst near chunk and the worst far chunk of the settlement spawn,
-358 quantities in all.
-A missing copy, or a zero where a ceiling expects bytes, fails it.
-`just spikes` walks the settlement natively three times and holds the median worst hitch and 95th-percentile frame to a `native` section;
-it is local, because it is milliseconds on one workstation, and CI holds the counts instead.
-The browser-floor tests in `crates/ashlar-bevy/tests/webgpu_limits.rs` open wgpu's noop device held to `BROWSER_LIMITS`,
-which validates every layout, shader module and pipeline and runs nothing,
-so `just webgpu` holds every pipeline the plugin builds to the floor and writes it as WGSL with no GPU, and CI's WebGPU limits step runs it.
-`.github/workflows/web.yml` checks the template game for `wasm32`, builds the demo with trunk,
-checks the budgets with the time advisory, walks the template's walker over the cooked settlement,
-and runs `tools/web-probe/smoke.mjs`, which opens scenes in headless Chrome on SwiftShader's WebGPU,
-expects the phone scene to draw and the full-tier scene to be refused by the page check,
-and fails on a quit, a panic, a WebGPU validation error, a lost device, a failed download or a frame of one colour;
-its verdicts are unit tested against recorded consoles (`node --test tools/web-probe/smoke.test.mjs`).
-`docs/guide/testing.md` describes each check.
+| Part | Described in |
+| --- | --- |
+| Recipes, meshing and levels of detail (`ashlar`, `ashlar-manifold`) | [Recipes](docs/guide/recipes.md), [`ashlar`](crates/ashlar/README.md), [`ashlar-manifold`](crates/ashlar-manifold/README.md), ADRs [0001](docs/adr/0001-recipe-domain-and-backends.md), [0005](docs/adr/0005-merged-geometry-and-damage.md) and [0006](docs/adr/0006-baked-buildings-and-lod.md) |
+| Materials (`ashlar-surface`, `ashlar-material`) | [Materials](docs/guide/materials.md), [`ashlar-material`](crates/ashlar-material/README.md), [ADR 0003](docs/adr/0003-procedural-materials.md) |
+| Rocks, trees, terrain and worlds | [Worlds](docs/guide/worlds.md), [`ashlar-organic`](crates/ashlar-organic/README.md), [`ashlar-terrain`](crates/ashlar-terrain/README.md), [`ashlar-world`](crates/ashlar-world/README.md) |
+| The game half (`ashlar-bevy`) | [The Bevy adapter](docs/guide/bevy-adapter.md), [`ashlar-bevy`](crates/ashlar-bevy/README.md) |
+| The content step (`ashlar-content`) | [Integration](docs/guide/integration.md#the-content-step), [`ashlar-content`](crates/ashlar-content/README.md) |
+| Joints, sway and fracture | [ADR 0008](docs/adr/0008-joints-sway-and-fracture.md), [Joints and breakables](docs/guide/bevy-adapter.md#joints-and-breakables) |
+| The streamed slice and its walker | [ADR 0009](docs/adr/0009-a-streamed-slice-and-its-walker.md), [`integration-game`](examples/integration-game/README.md), [Walking on it](docs/guide/integration.md#walking-on-it-without-a-physics-engine) |
+| The play layer | [ADR 0012](docs/adr/0012-a-play-layer-that-names-things-by-cooked-ids.md), [Playing it](docs/guide/integration.md#playing-it) |
+| Parametric buildings | [ADR 0010](docs/adr/0010-parametric-buildings-are-generators-over-the-recipe.md), [Generated buildings](docs/guide/testing.md#generated-buildings) |
+| Sculpted solids and ivy | [ADR 0011](docs/adr/0011-sculpted-solids-and-surface-grown-ivy.md), [Grown over a building](docs/guide/props.md#grown-over-a-building) |
+| Glazing and houses you can enter | [ADR 0013](docs/adr/0013-glazing-and-houses-you-can-enter.md), [Windows and glass](docs/guide/integration.md#windows-and-glass), [Glazing and houses](docs/guide/testing.md#glazing-and-houses) |
+| The looks | [ADR 0014](docs/adr/0014-a-look-you-can-step-through.md), [Looks](docs/guide/integration.md#looks) |
+| The browser is WebGPU | [ADR 0015](docs/adr/0015-the-browser-is-webgpu.md), [The browser floor](docs/guide/testing.md#the-browser-floor) |
+| Air | [ADR 0016](docs/adr/0016-air.md), [The clock, haze and particles](docs/guide/bevy-adapter.md#the-clock-haze-and-particles) |
+| Things | [ADR 0017](docs/adr/0017-things.md), [Things](docs/guide/props.md#things), [`ashlar-things`](crates/ashlar-things/README.md), [`ashlar-cloth`](crates/ashlar-cloth/README.md) |
+| The lens | [ADR 0018](docs/adr/0018-a-lens.md), [The lens and soft shadows](docs/guide/bevy-adapter.md#the-lens-and-soft-shadows) |
+| Populate | [ADR 0019](docs/adr/0019-populate.md), [Populating a place](docs/guide/props.md#populating-a-place) |
+| Budgets and CI | [Testing and CI](docs/guide/testing.md) |
 
 ### Draft
 
@@ -1013,7 +559,7 @@ The slice:
   The settlement's five by three grid is full.
 - Running downhill, the eye sits up to about 0.1 m high until the flat, because a terrain lift is not reported as a step.
 - `slice_jump` looks one level down for what a walker can stand on, so a roof reachable from a high floor far from its stair is not seen.
-  It was not run after the last change to the ray, and `just slice-check` does not run it.
+  `just slice-check` runs it.
   The ray's cost, 10,000 casts in under 5 ms, was not measured.
 - The HUD's text is ASCII, because Bevy's default font has nothing else, and it sits on plates because bare text read badly over bright walls and a dusk sky.
 - The browser's pointer lock after a panel closes has not been tried.
@@ -1074,11 +620,10 @@ Things ([ADR 0017](docs/adr/0017-things.md)):
 
 A lens ([ADR 0018](docs/adr/0018-a-lens.md)):
 
-- No look meters. The metering was tuned and could not darken a bright window from a dark room by 0.3 stop without taking over 15 % of the green's grey, and it darkened the street toward a dark doorway; `AshlarMetering` is built, tested and unused.
+- The lens does not meter. Bevy's auto exposure bounded round the scripted exposure was tuned and could not darken a bright window from a dark room by 0.3 stop without taking over 15 % of the green's grey, and it darkened the street toward a dark doorway, so it was removed.
 - The thing in hand is reached with a 0.08 s time constant, so it is fully sharp about 0.2 s after the hold appears, not at once.
 - TAA has no reactive mask, so a pane, water or a far pane could trail; `ghost-turn` showed none, and no strafe past a window was taken. The sky's prepass was not held against SSAO and water pixel for pixel.
 - No GPU case draws a soft spot shadow or reads a strand's motion vector back. The sun's penumbra is tested on a sun ten times the real one's width.
-- A game that adds Bevy's `AutoExposurePlugin` after `AshlarPlugin` panics on Bevy's duplicate check; add it before or not at all. Leaving the plugin to the game, with a metering lens warning once and staying unmetered without it, would change the template and the guides.
 - Stills under the resolve repeat within a ceiling, not to the pixel: two to seven pixels differ between runs on every frame of the settle, and the resolve keeps a little of each, up to 297 pixels, nearly all by one level a channel. Without the lens they repeat exactly. The source is not found; it is not the history, indirect drawing, SSAO, the wind or the air.
   The clouds drift by the frames the day ran, which no move holds, so an outdoor still differs if its loading took another number of frames.
 - The pendant in `rooms-together-night` had an oval ring in `heavy`; `stone-kitchen-night` shows the same pendant without one since the grade's sections share a saturation, and `rooms-together-night` was not drawn again.
@@ -1174,8 +719,6 @@ Glazing and houses:
   The slice's `slice_colliders` gives each ceiling but the stair's a hull; a game that lets its walker jump onto furniture upstairs must do the same, or a jump goes through the ceiling into the roof.
   A `Floorplan`'s ceiling with no holes could carry the proxy itself, and does not.
 - The doorstep has no collider, because a proxy 2 cm proud and sunk 2 cm into the wall held the walker on the threshold.
-- `tools/web-probe/tests/slice_jump.rs` fails on `house-brick`: its `top_below` reads a washstand upstairs as a place to jump at the roof beside the house, 1.31 m over it.
-  A false positive; the test is `#[ignore]`d and `just slice-check` does not run it, and the fix is to cap the jump by what is over the top.
 - The showcase's `village-houses` scene draws the corner house hipped, and the slice gives it a mansard so the four houses differ.
 - A `Floorplan`'s clear pane and its far twin are the same box in two slots, so `examples/showcase/tests/coincident.rs` skips a pair of which one is level 0's alone and the other a stand-in.
 - The ivy on the two houses is sparse: 24 stem metres over a wall reads as young ivy.
@@ -1184,227 +727,46 @@ Glazing and houses:
 
 ## Staged roadmap
 
+Stages 2 to 5 are built, each with a decision record that says what was built, what it costs and what it does not do.
+What is left of each is its next pass, planned and not started, beside what "Known gaps" holds.
 Names in backticks below that the code does not have are proposals.
-Stage 2 is built, and its `JointSpec` became `Joint` with `JointKind`;
-`CookedJoint` and `AshlarJoint` exist as ADR 0008 describes.
-Stage 3's first pass is built as ADR 0010 describes, and parts of its second pass as ADR 0013 describes (`ashlar::furnish` exists); the other names its second pass uses are proposals.
-Stage 4 is built as ADR 0011 describes.
-
-### Stage 1 — Interactive Viewport Editor ("Ashlar Studio")
-
-**Deferred.** The editor is set aside for now; the stages after it do not depend on it.
-
-**Goal:** Turn `tools/ashlar-preview` (or a sibling `tools/ashlar-studio` crate)
-into a direct-manipulation 3D authoring studio backed by `BuildingRecipe` RON
-files, using the provenance and incremental meshing hooks already in `ashlar`
-and `ashlar-manifold`.
-
-- **Viewport picking & selection highlight:**
-  - Wire cursor rays into `MeshedBuilding::pick_ray` + `resolve_face` to select
-    an `Instance`, `Part`, `Element`, cutter opening, or `Socket`, with outline
-    or tint feedback in the viewport.
-- **3D manipulation gizmos & socket snapping:**
-  - Translate / rotate gizmos on `Instance` poses, live drag-and-snap onto
-    compatible `Socket` frames (`attach` / `attach_aligned`), and interactive
-    handles for `Profile2D` dimensions, `Spine3D` control points, cutter bounds,
-    and `Deformer` parameters.
-- **Live material slot & parameter inspector:**
-  - Click any face to inspect its resolved `(slot, Binding)` and rebind
-    `library:*` materials or tweak per-instance `Binding` overrides live through
-    `BakeCache` + `CachedMesher`.
-- **Undo/redo & lossless `.ron` round-trip:**
-  - Command stack over `BuildingRecipe` edits with `Ctrl+Z` / `Ctrl+Y`,
-    validation error callouts mapped from `ValidationError` paths, and clean
-    save/reload of `.recipe.ron` + `.materials.ron`.
-- **Acceptance criteria:**
-  - Editing a single part or moving an instance in a multi-part building
-    re-meshes only dirty parts via `CachedMesher` (`< 16 ms` for typical kit
-    parts), round-trips cleanly through `BuildingRecipe` RON, and adds zero
-    dependencies to `ashlar-bevy` default features.
-
----
+Stage 1, an editor that edits recipe files in the viewport, is deferred, and nothing after it depends on it.
 
 ### Stage 2 — Articulated Assemblies, Physics Joints & Destructible Assets
 
-**Built, 2026-11-18**, and held by tests ([ADR 0008](docs/adr/0008-joints-sway-and-fracture.md);
-"Built and tested" above has what each piece does).
-The acceptance scene is the web demo's `keep-yard`: an opening keep gate and postern, a turning windmill,
-swaying banners and lanterns, and three crates and a wall section that break into shards
-with no solid kernel in the game.
-
-What was built:
-
-- Joints on a part (`Joint::hinge`, `slider`, `rotor`, `swing`), moved by the elements that name them,
-  cooked in the joint's frame as cooked file version 3, and spawned as an `AshlarJoint` entity per placement and joint.
-- A driver in `ashlar-bevy` that opens and closes hinges and sliders, spins rotors,
-  shuts the portals a joint names, and steps aside for a physics engine with `driven = false`.
-- A swing mode in the vertex shader, flagged by `MeshTag` height code `0xffe` and scaled by the wind weight.
-- Offline fracture per element, with a convex hull, a volume and a centroid on each shard,
-  and `AshlarBreak` to swap the intact pieces for them.
-- A `.collision` file, version 2, that carries each joint with its proxies.
-
-What was cut, and why:
-
-- Joints on an `Instance` or a `Socket` attachment, and joints on joints.
-  Every moving thing in the showcase is an element of a part, and a part's joint serves every placement.
-  Props and glTF mounts on a jointed part, and instances attached to a moving element, do not follow it.
-- Fracture of a `Part` or a `MergedGroup`, and fracture through `Shape::Intersection`.
-  An intersection gives every operand's faces the body origin, so no cut slot could be tagged;
-  subtracting the outside of each cell's half-spaces can.
-- A dependency on Avian or Rapier.
-  `AshlarJoint::physics()` is plain data, and `docs/guide/integration.md` maps it, unrun, onto both.
-- A portcullis.
-  The keep's porch stands 0.44 m above the gate arch, so a portcullis has no room to rise;
-  the gate leaves meet "portcullis/door", and a sliding yard gate shows the slider.
-- Chains, multi-link pendulums and cloth.
-  A swing is one rigid piece or one bending sheet, drawn and not simulated.
-- A waterwheel. The windmill meets "waterwheel or windmill".
-
-The plan said articulated sub-trees must be kept from being flattened into static merge groups.
-Standalone elements were already outside every merge group;
-what flattened them was a concatenated cell level, which now keeps jointed and fracturable elements as parts.
-
-
----
+Built 2026-11-18 ([ADR 0008](docs/adr/0008-joints-sway-and-fracture.md)), with the web demo's `keep-yard` as its acceptance scene.
+Its open items are under "Joints, sway and fracture" in "Known gaps".
 
 ### Stage 3 — Parametric Architecture & Interior Layout Solver
 
-**First pass built, 2026-11-18**, and held by tests ([ADR 0010](docs/adr/0010-parametric-buildings-are-generators-over-the-recipe.md);
-"Built and tested" above has what each piece does).
-The acceptance criterion is met as the roadmap worded it: every generated building has zero `coplanar_overlaps`
-and portal connectivity from the exterior entrance to every room across storeys,
-checked on 48 seeded lots by default and 300 in an ignored sweep, read from the meshed building and not from the solver's intent.
-The acceptance scene is `just preview --scene parametric-street`.
+The first pass was built 2026-11-18 ([ADR 0010](docs/adr/0010-parametric-buildings-are-generators-over-the-recipe.md)),
+with `just preview --scene parametric-street` as its acceptance scene,
+and furnishing and dressing from its second pass 2026-11-19 ([ADR 0013](docs/adr/0013-glazing-and-houses-you-can-enter.md)).
 
-What was built:
+What the second pass holds:
 
-- Polygon footprints, a straight skeleton and roofs over them: hip, gable-ended, mansard and courtyard,
-  with decks thick across the slope and `UvMode::Slope` courses.
-- Polygon rooms in `Floorplan`, with exterior walls at any corner from 60 to 300 degrees and a plan outline on each `Room`;
-  the cooked file is version 4 for it.
-- A facade grammar that fits modules to an edge, and the corporate tower's ring rewritten on it.
-- A solver, `ashlar::layout::generate`, with one stair core stacked through every storey, rooms cut per storey,
-  doors on a spanning tree, windows from the grammar and a roof, and `seeded_spec` to draw lots of six kinds.
-
-What was cut, and why:
-
-- Rule-based furnishing. Four packages were full without it, and a room that is connected and clear of depth faults was the criterion.
-  The houses pass built it (see below).
-- A hard "room program graph". Adjacencies are soft: kept where two rooms share a wall long enough for a door, and reported otherwise.
-  A hard adjacency solver is a search problem, and the spanning tree already guarantees connectivity.
-- Stair routing. One U-switchback core is placed by the solver; L, straight and multiple cores are not.
-- Courtyard footprints in the solver. `FootprintRoof` and `Floorplan` take holes, and the street's courtyard block is written by hand.
-- Stretching a part-backed module. A `Pose` has no scale and a kit part is fixed geometry, so only stretch modules, such as a pier or a corner, take slack.
-- Partitions at arbitrary angles. They stay axis-aligned in the building's principal frame; exterior walls take any angle.
-- Shed and flat roofs on footprints, and rebasing the old `Roof`, which keeps its four gaps.
-- Rewriting the city and sci-fi kits on the grammar. Only the corporate ring is.
-- Polygon rooms in the portal culler, which keeps using each room's box.
-  The houses pass changed containment (see below).
-
-What a second pass would hold:
-
-1. **Furnishing rules** (`ashlar::furnish`): mount rules (along a wall, in a corner, at the room's centre, on a surface) with clearance boxes, placed by seed;
-   a 0.9 m corridor kept clear between every pair of a room's doors, measured along the shortest path over the room outline;
-   kit furniture from `showcase::furnishings`.
-   Acceptance: no clearance box crosses a corridor or a wall, and every room of the street is furnished.
-   Built in part, 2026-11-19 (below); the street scene's buildings are not furnished by it.
+1. **Furnishing rules** (`ashlar::furnish`), built for the generated houses; the street scene's buildings are not furnished by it.
 2. **Courtyards and setbacks in the solver**: holed footprints, and a footprint per storey with roofs over the terraces.
 3. **More stairs**: straight and L cores, a corridor spine for deep plans, a second core past about 600 m² a storey,
-   and landing railings for L and U stairs, an open known gap.
+   and landing railings for L and U stairs.
 4. **Hard adjacency**: a small search over cut orders that satisfies the program's adjacencies and stacks wet rooms.
 5. **Rebase `Roof` on `FootprintRoof`** for rectangles, closing the old builder's gaps, and move the villa's hand roof to it.
 6. **Port the city storey loops** (`examples/showcase/src/city/storey.rs`) to the grammar.
-7. **Polygon rooms in the portal culler** (`crates/ashlar-bevy/src/portals.rs`): test the outline and not the box.
-   Built in part, 2026-11-19 (below): containment and portal sides use the outline; portals are not clipped against it.
-8. **Better layouts**: fewer merged rooms and fewer bays without a window, and a test that reads how a layout looks.
-   "Known gaps" lists what the first pass leaves rough.
-   Built in part, 2026-11-19 (below): fewer bays without a window, and fewer slender rooms.
+7. **Polygon rooms in the portal culler** (`crates/ashlar-bevy/src/portals.rs`): containment and portal sides use the outline; portals are not clipped against it.
+8. **Better layouts**: fewer merged rooms, and a test that reads how a layout looks.
 
-**Second pass, in part: furnishing and dressing, built 2026-11-19** and held by tests
-([ADR 0013](docs/adr/0013-glazing-and-houses-you-can-enter.md); "Built and tested" above has what each piece does).
-It had no stage of its own: it came out of the owner walking the slice and finding the small houses closed and the windows not see-through.
-It completes parts of items 1, 7 and 8 above, and builds a good deal that the list did not name.
+What a pass after the houses would hold:
 
-What was built of the list:
-
-- Item 1: `ashlar::furnish` and `layout::furnish_rooms`, with wall, corner, centre, on-top and ceiling mounts, clearance boxes,
-  keep-outs for door swings, door approaches and corridors between doors, and a pendant in every room.
-  The kit furniture is the showcase's `Household` catalogue: the five pieces it had and thirteen new ones.
-  The acceptance test is `no_footprint_crosses_a_wall_a_swing_or_a_corridor` over the four sizes of house.
-  The street scene is not furnished by it.
-- Item 7: the culler's containment and portal sides read the room's outline.
-- Item 8: windows slide within their bay and a bay with none gets closed shutters, the core and the cuts are ranked to leave fewer small pieces,
-  `seeded_specs_lose_fewer_windows_than_at_head` and `slender_rooms_are_fewer_than_at_head` hold it,
-  and `every_bay_has_a_window_or_a_blind` holds the houses to 85 %.
-  A test that reads how a layout looks is not built.
-
-What was built beside it: glazing and far panes, `Floorplan` door leaves and window dress, room kinds, a finish palette per room, `HouseDress` and `seeded_house`,
-four generated houses and a hand-authored adobe cottage in the slice, room lights and an indoor exposure.
-
-What was cut, and why:
-
-- Refraction, blur and coloured shadows through a pane.
-  Blended glazing has none, and the stained-glass transmission path stays for stained glass.
-- Chimneys on generated roofs. A hearth or a range stands against a wall with its breast to the ceiling and no flue; a chimney through a merged roof is a roof change of its own.
-- Shadows from room lights other than the camera's room.
-- Closing curtains and dimming lamps by the hour.
-- Room lights in `ashlar-bevy`. They live in the template, as the walker does.
-- The design's levers on piece counts (curtains and stools upstairs, one house's shutters), because merging the trim took out more than all of them,
-  and they would have taken away part of what the owner asked for.
-- Clipping portals against room outlines, and any stair, courtyard or setback work: items 2 to 6 are untouched.
-
-What a further pass would hold:
-
-- Merged far chunks (HLOD), if the worst near chunk's 688 pieces ever costs a frame; the stair's 20 standalone pieces and the mansard's caps and slabs are the next two levers on a house.
+- Merged far chunks (HLOD), if the worst near chunk's pieces ever cost a frame; the stair's 20 standalone pieces and the mansard's caps and slabs are the next two levers on a house.
 - The desktop's shadowed room light at 2.3 ms: a smaller shadow map, shadows only from a room with a window toward the sun, or none.
 - The ceiling's dark disc under the pendant (a shade that casts no shadow needs a per-element shadow switch, which a recipe has not got, or a weak second fill light), the pale blue plaster indoors on a desktop, and dark rooms seen from outside by day.
 - The stair room's light and its pendant in one place.
 - A `Floorplan` ceiling that carries its own proxy when it has no holes, so a game need not add one.
 - A look at the rest: a game played in a window, a browser run of the glazed pipeline, a picture of a pane in the storm, and a measured sorting fault.
 
----
-
 ### Stage 4 — Surface-Growing Organics & Sculpted SDF Solids
 
-**Built, 2026-11-18**, and held by tests ([ADR 0011](docs/adr/0011-sculpted-solids-and-surface-grown-ivy.md);
-"Built and tested" and "Draft" above have what each piece does), with the ivy's look still unjudged.
-The acceptance scene is `just preview --scene ivy-keep`: the stone keep with a gargoyle on each of its front and back parapets and ivy grown over it.
-The stage's title said `ashlar-organic` 2.0, which was wrong twice.
-The crate is 0.1.0, and half the stage could not live in it: `ashlar-organic` links no kernel, so sculpted solids are described in `ashlar` and meshed in `ashlar-manifold`.
-
-The criteria are met as the roadmap worded them, and what each means in the tests is narrower than the words.
-Sculpted solids are closed two-manifold solids that take part in booleans, as solid and as cutter, in merge groups and in the ladder.
-Ivy conforms to the stone keep, the timber cottage, the villa and the stone bridge:
-no stem vertex within 4 mm of the host, no leaf vertex within 1.9 cm, and nothing in a portal's or a room's keep-out, measured by rays.
-"Without z-fighting" is that gap and not a pixel: no test reads a frame.
-
-What was built:
-
-- `Shape::Sdf` and `ashlar::sdf::Sdf`, meshed by the kernel's level set, coarsened by the ladder, validated by path.
-- `ashlar_organic::ivy`: `IvySpec`, `IvyHost`, `KeepOut`, `grow_ivy`, and `grow_stems` with the node types.
-- `OccluderBvh::closest_hit_normal`, which the walker steers by.
-- The showcase's gargoyle, a carved keep with two of them fused into the parapet, the keep's ivy and a darker evergreen leaf, and the `ivy-keep` scene.
-
-What was cut, and why:
-
-- Roots, moss cushions and barnacles. Ivy alone meets the criteria, moss already ships as strands, and the other two are a generator each with a look to find.
-- A pure-Rust isosurface mesher for solids. The rock mesher's levels can pinch after `meshopt` into edges four triangles share, which the kernel refuses,
-  and unsimplified marching tetrahedra make several times the triangles. The kernel's level set is manifold by construction and already linked where buildings are meshed.
-- Named presets for sea caves, statues and gnarled roots. The vocabulary can author them; only the gargoyle is authored.
-- The rocks. The cheap fix for their four-triangle edges is the kernel, which `ashlar-organic` may not link, and the crag's softness is a triangle budget.
-  The known gaps about the crag and the scree stand as written.
-- A web demo scene and a content-step file for the carved keep, which would move `tools/web-probe/budgets.ron`.
-- A lobed ivy leaf. The ivy wears the broadleaf sprig, recoloured.
-- A kernel-unioned tail block and a mouth round the gargoyle's spout. Both left slivers or a non-manifold edge at a 3 cm lattice.
-
-Where the build departed from the plan, and why:
-
-- A sculpt costs `5.3 * area / edge²` triangles, not the `1.15` the plan assumed, so the gargoyle is meshed at 0.028 m and not 0.018 m.
-- The plan's union bounds, its displacement bounds and its ellipsoid were too tight.
-  Review found the ellipsoid letting a blend of thin sheets go negative a metre past its box, and it was fixed with a test.
-- The level set left zero-area triangles at some edges, which a solid meshed alone refuses, so every sculpt is simplified at zero tolerance.
-- Review found the ivy failing its own criterion: the walker sank stems into the host at every inner corner, in the stone keep and the cottage, the villa and the bridge.
-  It was repaired, and each repair has a test in the crate.
+Built 2026-11-18 ([ADR 0011](docs/adr/0011-sculpted-solids-and-surface-grown-ivy.md)), with `just preview --scene ivy-keep` as its acceptance scene and the ivy's look still unjudged.
 
 What a second pass would hold:
 
@@ -1418,111 +780,28 @@ What a second pass would hold:
 7. **The carved keep in the web demo**, with its budgets, once its triangles are a decision.
 8. **Rock meshing in the content step** through the level set, which is a stage of its own and would close the crag's four-triangle edges.
 
----
-
 ### Stage 5 — Flagship Vertical Slice (`examples/integration-game`) & CI Budgets
 
-**Built, 2026-11-18**, and held by tests ([ADR 0009](docs/adr/0009-a-streamed-slice-and-its-walker.md);
-"Built and tested" above has what each piece does), except one run in a browser, which has not been done.
-The acceptance scene is `just slice`: a streamed settlement of fifteen chunks
-that a first-person walker crosses from the spawn, over the bridge and through the keep's gate,
-with doors that open, a day and a storm, and the ground under everything that stands on it.
+Built 2026-11-18 ([ADR 0009](docs/adr/0009-a-streamed-slice-and-its-walker.md)), with `just slice` as its acceptance scene.
+Six passes followed on the slice, each with no stage of its own, and each list below is what its next pass would hold.
 
-What was built:
+The slice:
 
-- A far ring in `ashlar-bevy` (`WorldFarRing`, `AshlarSpawnBeyond`), and chunks that are hidden until their terrain has spawned.
-- `PropCollider::height_at` and `normal_at` in `ashlar`.
-- The template as a streamed settlement: `integration-content` cooks it (`cook`, `settlement::spec`),
-  and `integration-game` streams it, walks it and draws its day and storm.
-  The walker is a kinematic capsule in the template, with a loading screen, a HUD, nine headless stills and a browser build.
-- A chunk-spawn gate: `slice-stats` counts the roots, pieces, joints, materials and bytes of the worst near and far chunk,
-  `budgets check --chunks` holds them in CI, and `just spikes` holds the frame spikes of a walk locally.
-- `tools/web-probe/tests/slice_walk.rs`, the walker over the cooked settlement, in the Web workflow,
-  and `cargo check --target wasm32-unknown-unknown -p integration-game` in it and in the sprint gate.
-
-What was cut, and why:
-
-- A physics engine.
-  `avian3d` 0.7.0 builds against Bevy 0.19, but ships no character controller, so a capsule would still be written on top of it,
-  and it would put a second physics tree into `cargo test --workspace`.
-  Every game with an engine builds its own colliders from `AshlarColliders`, so the walker stays in the template.
-- Merged far chunks (HLOD).
-  The far ring respawns the files a near chunk reads, and the far keep is 80 pieces against 192 near.
-- Distant impostors for buildings.
-  An impostor is a level of a prop, and a building cannot carry one;
-  the settlement's two tree species end in impostors, which is where the plan's "distant octahedral impostors" ended up.
-  They cover the upper hemisphere only.
-- Breaking things, falling rain, swimming, jumping and a phone tier in the slice.
-  The crates and the wall stay breakable, the storm is the sky and the surfaces, a walker wades, and `--handheld` still sets `SurfaceQuality::HANDHELD`.
-- Frame times in CI.
-  A hosted runner has no GPU and shared cores vary by more than the regressions worth catching,
-  so CI counts the work of a chunk spawn and a workstation measures the milliseconds.
-- A browser run in the gate.
-  `wasm32` compilation and `just webgpu` stand in for it there, and `just browser-check` runs the browser builds headless by hand.
-
-What a second pass would hold:
-
-- One run in a browser, recorded with the browser, the adapter and the console, and the decision on the 54 MB module.
+- One run in a browser, recorded with the browser, the adapter and the console, and the decision on the module's size.
 - Merged far chunks, or a per-frame piece budget in `spawn_buildings`, if a measured spike ever asks for either.
-  The worst hitch of the walk was 5.2 ms natively, so neither is needed now.
 - A `--storm-at` option on the walk, so the sixteen weather steps and the sky's re-bake are measured, and native ceilings from more than one machine.
-- A walker that jumps, swims, stands under the rim of its feet and climbs a stair a tread at a time,
-  and a rain material.
+- A walker that swims, stands under the rim of its feet and climbs a stair a tread at a time, and a rain material.
 - A physics engine's joints run against `AshlarJoint::physics()`, which is still unrun.
 
-**The look pass, built 2026-11-19** and held by tests ([ADR 0014](docs/adr/0014-a-look-you-can-step-through.md); "Built and tested" above has what each piece does).
-It had no stage of its own: the owner walked the slice after the houses and found it sterile, "like a fake doctor's office", indoors most of all, and asked for something fuzzier.
-We took that as a mood: hazy air, muted earthy colour, dim rooms with pools of warm lamplight.
-
-What was built:
-
-- The cause, found in the code and not in a missing effect: the sky gate shut Bevy's ambient and its occlusion out of every room, and a fill light of blue sky lit every wall that faced away from the sun.
-  The slice spawns no fill light, and `AshlarInteriorLight` puts a soft bounce back where the sky is shut out.
-- Three looks, `plain`, `soft` and `heavy`, that `F4` steps through, with `--look`, `--looks` and `--shots`, and `just slice-looks` (now `just slice-tour looks`) for the whole tour in each with the three side by side.
-- `AshlarFilm`, the far glow and the virtual room's light that follow the hour, the damp measured from each room's floor, and two accessors on `AshlarAtmosphere`.
-- Room lights from the cooked ids, shaped by the look, and kept in their rooms by rules.
-- The eight faults the stills showed: the ceiling disc, rooms near black from outside by day, pale blue plaster, light through partitions in part, halls that were strips,
-  a far pane that glowed by day, a stair light off its pendant, a storm with hard shadows, and boards that fought the grass at the stair's foot.
-- A palette that is warmer and darker, clutter on the household's pieces, a shade slot, earthenware and seven ivy roots on the keep.
-
-What was cut, and why:
-
-- PCSS, which is experimental and noisy without TAA, and TAA, which fights blended panes and the sway shader's motion vectors.
-- Volumetric fog and light shafts (1.5 to 3 ms on a desktop and WebGPU in a browser), contact shadows (a ray march per light), light cookies and area lights (bindings over the web budget), decals and auto exposure.
-- The gargoyle's sculpt, which is art direction on the signed distance field and not the look.
-- A cap on a pendant's range to its nearest partition, which cannot be built: a bulb hangs 2.15 m over its floor and 1.2 to 1.8 m from the next room.
-- New wall-mounted catalogue items, and moving the rug off the hub.
-
-What a second pass would hold:
+The look pass ([ADR 0014](docs/adr/0014-a-look-you-can-step-through.md)):
 
 - The owner's verdict on `soft`: the grade, the bounce, the haze and the night exposure are numbers tuned by eye, and `heavy` is a guess at "further".
 - The leak that is left: a shadow for every seen room on a desktop, and a way to keep an unshadowed pendant upstairs off the walls below.
-- A per-still clock, so a capture repeats its grain and its flicker.
 - A browser run of the lookup-table tonemappers, the film pass and the lights, a `just spikes` walk with the indoor light moving, and the module's growth against the commit before.
 - A bounce that takes each room's own colour, and a sky through the window and not a cone.
 - Gating the damp base behind the resource, or a still of the keep's upper room and a web-demo interior before and after.
-- The walks over the new plans: the reviewer ran the three house walks in `slice_walk.rs` against a cook whose freshness was not checked, and the rest of `slice_walk`, `slice_jump` and the two ignored content tests (`each_house_costs_what_the_design_allows`, the settlement cook) have not run on them.
-- The gargoyle.
 
-**The WebGPU pass, built 2026-11-19** and held by tests ([ADR 0015](docs/adr/0015-the-browser-is-webgpu.md); "Built and tested" above has what each piece does).
-It had no stage of its own: the owner asked to cut WebGL2 completely, for feature parity and a simpler setup, so that volumetric light, compute particles and camera effects have one path to land on.
-
-What was built:
-
-- One render path. `Profile`, `--webgl2-profile`, `Bands::Auto` and the GL branches are gone, and the browser draws the desktop frame.
-- `ashlar_bevy::browser`: the floor's limits and features, `held_to_browser`, and a CPU filter for the sky on a device that cannot run Bevy's compute pass.
-- A page check that refuses a browser below the floor before the module runs, a limits test on wgpu's noop device that holds each tier to exactly what it asks, and `just webgpu` with a gate against the old name.
-- `just browser-check` and a smoke test on WebGPU, with recorded consoles for a healthy run, a validation error and a refusal.
-- The review's four major findings, fixed: a missing feature let a browser through to a quit, nothing held the environment-map filter, the handheld tier had no image-based light, and a mixed `R16Float` and `R16Unorm` height stack lost a layer.
-
-What was cut, and why:
-
-- A WebGL2 fallback, which is keeping the subset.
-- Holding the browser to WebGPU's guaranteed 16 and 4, which means no SSAO and no generated environment map in a browser.
-- Making bloom conditional on the feature, which would let one tier draw differently on different adapters.
-- Dropping the module preload, a size pass on the module, and a browser step in the gate, which needs both Trunk builds and the GPU.
-
-What a second pass would hold:
+The WebGPU pass ([ADR 0015](docs/adr/0015-the-browser-is-webgpu.md)):
 
 - The demo half: `just site`, the SwiftShader smoke line, `just browser-check`'s two demo scenes and `just budgets-propose --wasm`, which tightens `budgets.ron`.
 - A smoke test that can tell a drawn frame from a black one.
@@ -1530,117 +809,33 @@ What a second pass would hold:
 - Who sees the refusal: what Safari, Firefox and Android GPUs report.
 - A narrower grep gate, a normal vertex attribute or no normal prepass on cooked meshes, and the installed plugin skills.
 
-**The air pass, built 2026-11-19** and held by tests ([ADR 0016](docs/adr/0016-air.md); "Built and tested" above has what each piece does).
-It had no stage of its own: the owner asked for "particle effects (fire, smoke) as well as those kind of floaty dust particles that add nice cinematic feeling",
-said "we really should support volumetric light" and "I'd also really want computational particles", and had seen "some flickering light particles" in sunlit rooms in Chrome.
-
-What was built:
-
-- The flicker found first: shadow-map texels popping as the sun turns, which Bevy's filter made into round blobs. A flicker check, and a first cascade to 6 m chosen by it, halved it.
-  The review found the check blind in `soft` and failing at random; it now counts in `plain`, with a ceiling a shot, and reports a whole-frame step.
-  It also fixed a leaning plume culled by a sphere at its stack, an eviction order that followed hash order, `--handheld` keeping the haze, and the plugin taking a game's own `VolumetricLight` off its key light.
-- `AshlarClock`, `AshlarHaze` on Bevy's volumetric pass, and our own particles: one compute pass, no readback, a CPU mirror the GPU is tested against, lit and soft in the transparent phase.
-- The slice's fires, candles, smoke and dust from its cooked placements, haze by look, hour, storm and indoors, the shadowed pendants scattering by night, the showcase fireplaces lit, and six stills.
-- A chimney stack over each fire of the four generated houses, the keep's chimney top as a landmark, and the web demo's cottage smoking on both tiers.
-- The limits test over Bevy's volumetric pipeline and the particle pipelines on both floors, `just slice-air`, `just slice-flicker`, `just air-cost` (now `just slice-tour air` and `just slice-cost air`), and the air's GPU cases in `just draw`.
-
-What was cut, and why:
-
-- A froxel pass of our own, density textures and fog volumes per room: Bevy's pass draws now and fits the floor.
-- A particle crate: none is vendored and the machine has no network; adding one is the owner's call.
-- Haze from unshadowed lights, which would carry a lamp through its wall; a fire glows by its flames and bloom.
-- Rain, collision, particle shadows and lights, ribbons, textured sprites, per-particle sorting and order-independent transparency.
-- A flue through the houses' upper storeys, which is a change to the layout solver with its own tests.
-- The haze's jitter, which flickers until a temporal filter resolves it.
-
-What a second pass would hold:
+The air pass ([ADR 0016](docs/adr/0016-air.md)):
 
 - The owner's eye on the beam, the dust, a hearth by night and the village's smoke in a storm, in a window and in Chrome, and the frame rate in a browser.
 - The flicker under 250: a finer shadow anchor, the gap the sun leaks through into the shade, and the source of the day bloom's whole-frame step in `soft`.
 - A GPU time for the haze and the simulation, on a GPU weaker than an RTX 4090 and in a browser, and the particle dispatches moved into the render graph so their span reaches `DiagnosticsStore`.
-- With a temporal filter: the haze's jitter on and its steps halved, `ShadowFilteringMethod::Temporal`, and particles with a velocity and a depth of their own.
+- Particles with a velocity and a depth of their own, for the temporal resolve.
 - Dust that glitters in a beam rather than specks lit by a pendant, and a stone house whose stacks stand nearer its ridge.
 
-**The things pass, built 2026-11-20** and held by tests ([ADR 0017](docs/adr/0017-things.md); "Built and tested" above has what each piece does).
-It had no stage of its own: the owner asked for "books, cutlery, chests, beds, cloths etc. - I want procedural libraries of these with high quality to make the world feel populated",
-with performance and "placement control from the game side", said "our props currently do not have the fidelity we need",
-and that whether a thing can be taken is the game's to decide and not the library's.
+The things pass ([ADR 0017](docs/adr/0017-things.md)):
 
-What was built:
+- The owner's eye on the gallery and the three stills of the pass, and the checklist's short items: blankets that fall in folds, a tucked sheet, a slept-in heap, books with a joint and a headband, tableware glaze at its own scale, built and not looked at.
+- Wardrobes and chairs on families, and rugs, curtains and tablecloths through the solver.
+- Household chests that open, and a sci-fi slice.
+- A per-key bake resolution in `Content`, and a save over `Taken` and the rest.
+- A `--time` run of the same binary with and without the dressing, thing files loaded lazily for far roots, and the three fidelity fixes of the review (the earthenware's glaze, the furniture oak, the rounder shelf book) looked at in a render.
 
-- `Shape::Grid` and `Geometry::rounded_box` in `ashlar`, the cloth solver and the cushion shell in `ashlar-cloth`, and the solver's cost measured first: 0.35 to 0.42 s for a blanket in release.
-- `ashlar-things`: families, kits, classes, path ids, arrangements, rules, surface and hand placements, overrides, the keep-out check and the three dispositions.
-- Version 5 of the cooked file, `FORMAT` 13 and `Content::write_things`; loose things in `ashlar-bevy`, with the batching measured on the GPU.
-- Eleven library graphs for cloth, leather, paper, oak, polymer, metal and status lights.
-- Eighteen reference families in two styles, the household catalogue on them, two gallery scenes and `--things`.
-- The slice's houses dressed, taking and reading in the play layer, a hinged chest at a bed's foot, three new stills, and the budgets moved with reasons.
-
-What was cut, and why:
-
-- The cottage's and the keep's furniture on the families: it broke four triangle budgets, and raising them is a decision of its own.
-- The hab pod on `scifi:bunk`: cut for time.
-- Rugs, curtains, tablecloths and throws through the solver: the floorplan's curtains and the catalogue's rug would change shape and footprint.
-- Strand nap on wool and rugs, lettering on covers, impostors for things, physics between things and a save format.
-
-What a second pass would hold:
-
-- The owner's eye on the gallery and the three new stills, and the checklist's short items: blankets that fall in folds, a tucked sheet, a slept-in heap, books with a joint and a headband, tableware glaze at its own scale, now built and not looked at.
-- Wardrobes, chairs, stools, lamps, food, tools, sacks, barrels and crates on families, and rugs, curtains and tablecloths through the solver.
-- The cottage, the keep and the hab pod on the families, with their budgets moved on purpose; household chests that open; a sci-fi slice.
-- A per-key bake resolution in `Content`, things placed on floors by rule with the walk test extended to them, and a save over `Taken` and the rest.
-- The stone house under its 2.2 MB cap or the cap moved on purpose, a `--time` run of the same binary with and without the dressing, thing files loaded lazily for far roots, and the three fidelity fixes of the review (the earthenware's glaze, the furniture oak, the rounder shelf book) looked at in a render.
-
-**The lens pass, built 2026-11-21** and held by tests ([ADR 0018](docs/adr/0018-a-lens.md); "Built and tested" above has what each piece does).
-It had no stage of its own: the owner asked for depth of field, soft shadows and lens effects, had said of the slice's look "sterile ... I want it a bit... fuzzier",
-and had seen "flickering light particles ... in sunlight beams" in Chrome.
-
-What was built:
-
-- The seam found first: three blobs on the far wall of the sunlit room were 75 % of `beam`'s flicker and 55 % of `sun-patch`'s, a line of shadow-map texels along the top of the window wall. Cooked pieces cast with both faces, and the blobs went.
-- `AshlarLens`: Bevy's TAA with the temporal shadow filter, true motion vectors for cooked pieces, strands and the sky, particles drawn after the resolve, and the haze's dither moving with its steps halved. The prepass bug it found, a world position written under a shader def Bevy never sets, is fixed.
-- Soft shadows by four patches of Bevy's shadow shaders: a sun penumbra in metres that is the same across cascades, and Bevy's own spot PCSS working without its feature's two samplers.
-- Depth of field sized as a share of the frame and focused on the crosshair's ray, with the play layer's hold; the film after the tonemapper with a fringe; `AshlarMetering`; the lamp rule over every seen room.
-- The template's `LensLook` per look, `--lens`, the moving flicker check with shade boxes, `just slice-lens`, `lens-ghost`, `lens-repeat` and `lens-cost` (now `just slice-tour lens` and `just slice-cost lens`), the capture's rewind, and the lens's GPU cases in `just draw`.
-
-What was cut, and why:
-
-- Metering from every look: no reference met the targets, and it corrected a window and a doorway the wrong way.
-- Bokeh, motion blur, lens dirt, star glints, halation, Bevy's effect stack and sharpening: not asked for, or each a pass or a texture that reads as a filter.
-- Bevy's `experimental_pbr_pcss`, PCSS on point lights, particles with motion vectors, a temporal filter on the handheld tier, anything for the web demo, and upscaling.
-- The retune of the grain and vignette after the move: measured, they draw as before.
-
-What a second pass would hold:
+The lens pass ([ADR 0018](docs/adr/0018-a-lens.md)):
 
 - The owner's eye natively on `soft` and `heavy`, the refocus from a book to the street, and in Chrome on the motes in the beam, the frame rate and any flicker left.
-- Metering that reads the scripted exposure and not only the frame, or none.
 - A second focus distance for the thing in hand, and the owner's eye on the fringe and on `heavy` outdoors.
 - A strafe past a window for pane trails, the sky's prepass held against water and SSAO, a GPU case for a soft spot and for a strand's motion, and the sun's penumbra at its real width.
 - The few pixels a frame that still differ between runs under the resolve; the ghost check broken once for a trail and run again; the cost of the second shadow face measured; and the PCSS patch applied only for a light with `AshlarSoftShadow`.
 - A finer shadow anchor for the flicker that is left, and frame times in a browser and on a weaker GPU.
 
-**The populate pass, built 2026-11-21** and held by tests ([ADR 0019](docs/adr/0019-populate.md); "Built and tested" above has what each piece does).
-It had no stage of its own: the owner asked to "expand on our collection of things and geometry so that we can make our game a believable experience. i.e. feel naturally populated with things, clutter, devices, fences etc... you name it", and to skip phone devices.
+The populate pass ([ADR 0019](docs/adr/0019-populate.md)):
 
-What was built:
-
-- The empty settlement found first: stills of the street, the yards, the keep and the rooms showed furniture and nothing else, and the machinery could not stand a thing on a floor, hang one on a wall or fill a basket.
-- Floors, walls and contents dressed after the furnisher by household rules, with piles, leans, hangs and fills, a walkable check and overlap checks, and cloth that hangs through one helper.
-- Runs and lots: five fence styles that rake or step over graded ground, gates that are hinges, and yards, a common and a street built as structures with no pad after the world.
-- Exposure and twins in place of the template's indoor constant, and a lit lantern as a swap of files.
-- 66 families, 84 in all, and eight library graphs with 35 definitions; the household catalogue, the timber cottage, the keep, its yard and the hab pod on families.
-- The slice's four houses dressed by household, five yards, the common and the streets, the play layer's gate, well, lantern, notice and take rows, street lights, ten more tour shots, and the budgets moved with reasons.
-- A review of the finished code, which found five failing tests, a clippy failure, fences a walker passed through, gates that floated on a slope, yard things floating up to 7 cm, and hand-dressed places checked against nothing; all are fixed.
-
-What was cut, and why:
-
-- Chairs, which a stool and a bench stand in for; curtains and tablecloths, which would move the place settings' surfaces every laid-table test reads; the loom, which the spinning wheel stands in for.
-- The armour stand, the stook, the kennel, grave markers and shrines, the sci-fi tool cart, antenna and dish, and the portcullis winch: one room each, or nothing in the slice to use them.
-- A terminal's text in the slice, since it has no sci-fi place; lettering, animals, bees, physics, a drop action and a save format.
-- A new web picker scene, handheld work, a shader bit for the sky, a new crate and a change to the cooked format.
-
-What a second pass would hold:
-
-- The owner's eye on the 84 families, the ten new tour shots, the yards and the night streets, in a window and in Chrome.
+- The owner's eye on the 84 families, the ten tour shots of the pass, the yards and the night streets, in a window and in Chrome.
 - The budgets agreed or moved on purpose: the near chunk's bytes, the room's batches, a yard's bytes and the stone house's 2.2 MB, with `just budgets` and a frame-time run of one binary with and without the dressing, after the merged-detail lever.
 - Instanced merged clutter as parts of a file, and a level 1 that keeps the silhouette of the yard families.
 - A way from every door to a gate, a shared post at a style change, a leg of the release walk test aimed at a fence, and a flood over a yard.

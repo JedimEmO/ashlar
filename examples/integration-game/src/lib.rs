@@ -121,7 +121,7 @@ pub struct Options {
 
 /// Which parts of the lens a run draws: `--lens all` (the default), `--lens
 /// none` (the frame of the air pass), or a list of `temporal`, `shadows`,
-/// `focus`, `metering`, `film`.
+/// `focus`, `film`.
 ///
 /// Soft shadows go with the temporal resolve: without it their rotated taps
 /// are noise. The haze's moving dither goes with it in the library.
@@ -134,8 +134,6 @@ pub struct LensParts {
     pub shadows: bool,
     /// Depth of field.
     pub focus: bool,
-    /// The metering.
-    pub metering: bool,
     /// The fringe and the bloom's stretch.
     pub film: bool,
 }
@@ -152,7 +150,6 @@ impl LensParts {
         temporal: true,
         shadows: true,
         focus: true,
-        metering: true,
         film: true,
     };
 
@@ -161,7 +158,6 @@ impl LensParts {
         temporal: false,
         shadows: false,
         focus: false,
-        metering: false,
         film: false,
     };
 
@@ -180,7 +176,6 @@ impl LensParts {
                 "temporal" => parts.temporal = true,
                 "shadows" => parts.shadows = true,
                 "focus" => parts.focus = true,
-                "metering" => parts.metering = true,
                 "film" => parts.film = true,
                 _ => return None,
             }
@@ -198,7 +193,6 @@ impl LensParts {
             (self.temporal, "temporal"),
             (self.shadows, "shadows"),
             (self.focus, "focus"),
-            (self.metering, "metering"),
             (self.film, "film"),
         ]
         .into_iter()
@@ -227,9 +221,6 @@ impl LensParts {
         }
         if !self.focus {
             look.lens.depth_of_field = AshlarDepthOfField::OFF;
-        }
-        if !self.metering {
-            look.lens.metering = None;
         }
         if !self.film {
             film.fringe = 0.0;

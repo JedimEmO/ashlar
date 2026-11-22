@@ -14,7 +14,7 @@ use std::{collections::HashSet, time::Duration};
 
 use ashlar_bevy::film::{
     AshlarDepthOfField, AshlarFilm, AshlarFilmPlugin, AshlarFocus, AshlarLens, AshlarLensSettle,
-    AshlarMetering, FARTHEST_FOCUS, FOCUS_SECONDS, HOLD_SECONDS, NEAREST_FOCUS,
+    FARTHEST_FOCUS, FOCUS_SECONDS, HOLD_SECONDS, NEAREST_FOCUS,
 };
 use bevy::{
     anti_alias::{
@@ -38,7 +38,6 @@ use bevy::{
     },
     light::ShadowFilteringMethod,
     post_process::{
-        auto_exposure::{AutoExposure, AutoExposureCompensationCurve},
         bloom::bloom,
         dof::{DepthOfField, DepthOfFieldMode, calculate_focal_length},
     },
@@ -54,15 +53,6 @@ use bevy::{
     time::TimeUpdateStrategy,
     window::ExitCondition,
     winit::WinitPlugin,
-};
-
-/// The metering `soft` starts from.
-const METERING: AshlarMetering = AshlarMetering {
-    reference: -2.5,
-    share: 0.5,
-    darker: 1.0,
-    brighter: 0.5,
-    speed: [2.0, 1.0],
 };
 
 /// One frame of a 60 Hz clock.
@@ -190,22 +180,16 @@ fn a_temporal_lens_asks_for_taa_motion_vectors_and_the_temporal_filter() {
 /// `tests/webgpu_limits.rs` builds the slice's camera on the browser floor
 /// with Bevy's own components, so it does not wait for this crate's lens; the
 /// test below holds that camera to this list. If one changes, change both.
-const LENS_INSERTS: [&str; 6] = [
+const LENS_INSERTS: [&str; 5] = [
     "TemporalAntiAliasing",
     "MipBias(0.0)",
     "Msaa::Off",
     "ShadowFilteringMethod::Temporal",
     "DepthOfField",
-    "AutoExposure",
 ];
 
 /// What `#[require]` brings with [`LENS_INSERTS`] on a camera without them.
-const LENS_REQUIRES: [&str; 4] = [
-    "TemporalJitter",
-    "DepthPrepass",
-    "MotionVectorPrepass",
-    "Hdr",
-];
+const LENS_REQUIRES: [&str; 3] = ["TemporalJitter", "DepthPrepass", "MotionVectorPrepass"];
 
 /// The components on `id`, by id.
 fn components(app: &App, id: Entity) -> HashSet<ComponentId> {
@@ -229,11 +213,9 @@ fn the_lens_inserts_exactly_what_the_limits_test_holds() {
     let id = camera(&mut app, 1.0);
     app.update();
     let before = components(&app, id);
-    app.world_mut().entity_mut(id).insert(
-        AshlarLens::TEMPORAL
-            .with_depth_of_field(AshlarDepthOfField::new(0.0025, 0.006))
-            .with_metering(METERING),
-    );
+    app.world_mut()
+        .entity_mut(id)
+        .insert(AshlarLens::TEMPORAL.with_depth_of_field(AshlarDepthOfField::new(0.0025, 0.006)));
     app.update();
     let added: HashSet<ComponentId> = components(&app, id).difference(&before).copied().collect();
     // The names in LENS_INSERTS and LENS_REQUIRES, as types. `Msaa` a camera
@@ -246,11 +228,9 @@ fn the_lens_inserts_exactly_what_the_limits_test_holds() {
             id_of::<ShadowFilteringMethod>(&app),
         ),
         ("DepthOfField", id_of::<DepthOfField>(&app)),
-        ("AutoExposure", id_of::<AutoExposure>(&app)),
         ("TemporalJitter", id_of::<TemporalJitter>(&app)),
         ("DepthPrepass", id_of::<DepthPrepass>(&app)),
         ("MotionVectorPrepass", id_of::<MotionVectorPrepass>(&app)),
-        ("Hdr", id_of::<Hdr>(&app)),
     ];
     let mut listed: Vec<&str> = LENS_INSERTS
         .iter()
@@ -279,9 +259,8 @@ fn the_lens_inserts_exactly_what_the_limits_test_holds() {
         "the lens put something on the camera nobody listed"
     );
 
-    // The slice's camera in the limits test is built with these: read from the
-    // start of `browser_cameras`, where its metering is made, to the end of
-    // the camera's insert.
+    // The slice's camera in the limits test is built with these: read from
+    // where `browser_cameras` spawns it to the end of the camera's insert.
     let source = include_str!("webgpu_limits.rs");
     let cameras = source
         .find("fn browser_cameras(")
@@ -295,9 +274,7 @@ fn the_lens_inserts_exactly_what_the_limits_test_holds() {
             .find("));")
             .expect("the camera's insert ends");
     let block = &source[start..end];
-    let made = &source[..end];
     for name in LENS_INSERTS {
-        let block = if name == "AutoExposure" { made } else { block };
         assert!(
             block.contains(name),
             "webgpu_limits.rs's slice camera does not hold `{name}`, which the lens inserts"
@@ -427,131 +404,6 @@ fn the_focus_follows_and_the_held_thing_wins() {
 }
 
 #[test]
-fn the_metering_is_bounded_and_bevy_takes_its_curve() {
-    let metering = METERING;
-    assert!(metering.offset(metering.reference).abs() < 1e-6);
-    assert!((metering.offset(metering.reference + 10.0) + metering.darker).abs() < 1e-6);
-    assert!((metering.offset(metering.reference - 10.0) - metering.brighter).abs() < 1e-6);
-    // Inside the bounds it goes `share` of the way back.
-    assert!((metering.offset(metering.reference + 1.0) + 0.5).abs() < 1e-6);
-    assert!((metering.offset(metering.reference - 0.5) - 0.25).abs() < 1e-6);
-    let mut last = f32::INFINITY;
-    for step in 0..=80 {
-        #[expect(clippy::cast_precision_loss, reason = "a step under 100")]
-        let l = -6.0 + step as f32 * 0.1;
-        let offset = metering.offset(l);
-        assert!(
-            offset <= last + 1e-6,
-            "the offset never grows with the light"
-        );
-        assert!((-metering.darker..=metering.brighter).contains(&offset));
-        last = offset;
-    }
-    assert!(metering.curve().is_ok());
-
-    let flat = AshlarMetering {
-        share: 0.0,
-        ..metering
-    };
-    for l in [-6.0, -2.5, 0.0, 2.0] {
-        assert!(flat.offset(l).abs() < f32::EPSILON);
-    }
-    assert!(flat.curve().is_ok());
-
-    // Bevy is given the curve and the mask.
-    let mut app = headless();
-    let id = camera(&mut app, 1.0);
-    app.world_mut()
-        .entity_mut(id)
-        .insert(AshlarLens::OFF.with_metering(metering));
-    app.update();
-    let exposure = app.world().get::<AutoExposure>(id).unwrap().clone();
-    assert_eq!(exposure.range, -6.0..=2.0);
-    assert_eq!(exposure.filter, 0.10..=0.90);
-    assert!(
-        app.world()
-            .resource::<Assets<AutoExposureCompensationCurve>>()
-            .contains(&exposure.compensation_curve)
-    );
-    assert_ne!(
-        exposure.compensation_curve,
-        Handle::default(),
-        "not Bevy's flat curve"
-    );
-    let mask = app
-        .world()
-        .resource::<Assets<Image>>()
-        .get(&exposure.metering_mask)
-        .expect("the centre-weighted mask");
-    assert_eq!(mask.texture_descriptor.size.width, 32);
-    assert!(app.world().entity(id).contains::<Hdr>());
-
-    // The curve is made again only when the metering changes.
-    app.world_mut()
-        .entity_mut(id)
-        .insert(AshlarLens::OFF.with_metering(metering));
-    app.update();
-    assert_eq!(
-        app.world()
-            .get::<AutoExposure>(id)
-            .unwrap()
-            .compensation_curve,
-        exposure.compensation_curve
-    );
-    let darker = AshlarMetering {
-        reference: -5.0,
-        ..metering
-    };
-    app.world_mut()
-        .entity_mut(id)
-        .insert(AshlarLens::OFF.with_metering(darker));
-    app.update();
-    assert_ne!(
-        app.world()
-            .get::<AutoExposure>(id)
-            .unwrap()
-            .compensation_curve,
-        exposure.compensation_curve
-    );
-
-    // Off takes it all away, `Hdr` too, which the camera did not have.
-    app.world_mut().entity_mut(id).insert(AshlarLens::OFF);
-    app.update();
-    assert!(!app.world().entity(id).contains::<AutoExposure>());
-    assert!(!app.world().entity(id).contains::<Hdr>());
-}
-
-#[test]
-fn a_settled_lens_meters_at_once() {
-    let mut app = headless();
-    let id = camera(&mut app, 1.0);
-    app.world_mut()
-        .entity_mut(id)
-        .insert(AshlarLens::TEMPORAL.with_metering(METERING));
-    app.update();
-    let speeds = |app: &App| {
-        let exposure = app.world().get::<AutoExposure>(id).unwrap();
-        (
-            exposure.speed_brighten,
-            exposure.speed_darken,
-            exposure.exponential_transition_distance,
-        )
-    };
-    assert_eq!(speeds(&app), (2.0, 1.0, 1.5), "the look's speeds");
-    app.world_mut().entity_mut(id).insert(AshlarLensSettle);
-    app.update();
-    let (brighten, darken, distance) = speeds(&app);
-    assert!(brighten >= 60.0 && darken >= 60.0, "{brighten} {darken}");
-    assert!(
-        (distance - 1.0).abs() < f32::EPSILON,
-        "at 60 Hz a step is the whole difference up to a stop"
-    );
-    app.world_mut().entity_mut(id).remove::<AshlarLensSettle>();
-    app.update();
-    assert_eq!(speeds(&app), (2.0, 1.0, 1.5), "the look's speeds again");
-}
-
-#[test]
 fn off_inserts_nothing() {
     let mut app = headless();
     let id = camera(&mut app, 1.0);
@@ -567,7 +419,6 @@ fn off_inserts_nothing() {
         entity.contains::<DepthPrepass>(),
         entity.contains::<MipBias>(),
         entity.contains::<DepthOfField>(),
-        entity.contains::<AutoExposure>(),
         entity.contains::<Hdr>(),
         entity.contains::<ShadowFilteringMethod>(),
     ] {

@@ -15,7 +15,7 @@ colour if either operand is a colour, else float.
 
 Every node lowers on both backends (CPU bake and WGSL shader) unless the table
 says otherwise. Every check listed is a build error by node path. Instruction counts quoted
-below are from the crate README, section "What a bake costs".
+below are from [What a bake costs](../../../../docs/guide/materials.md#what-a-bake-costs).
 
 ## Generators
 

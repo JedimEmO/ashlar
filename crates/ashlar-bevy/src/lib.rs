@@ -221,8 +221,7 @@ pub mod prelude {
         sky_environment_light_from,
     };
     pub use crate::film::{
-        AshlarDepthOfField, AshlarFilm, AshlarFilmPlugin, AshlarFocus, AshlarLens,
-        AshlarLensSettle, AshlarMetering,
+        AshlarDepthOfField, AshlarFilm, AshlarFilmPlugin, AshlarFocus, AshlarLens, AshlarLensSettle,
     };
     pub use crate::fracture::{AshlarBreak, AshlarBreakables, AshlarBroken, AshlarShard};
     pub use crate::haze::{AshlarHaze, AshlarHazeBox, AshlarHazePlugin, AshlarHazeVolume};

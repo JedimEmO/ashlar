@@ -211,7 +211,9 @@ When it fails, the message names the roof and the top, which means the content h
 What a walker can stand on is checked: a roof is not a top, a top needs the walker's height clear above it and no roof over it within a jump,
 and it needs a way on, terrain or another top within a jump below it.
 That last rule looks one level down, so a floor reached only by a long stair counts only near the stair.
-It is `#[ignore]`d and meant for a release build, and `just slice-check` does not run it yet:
+A top with a ceiling lower than the walker's height above it is not a place to jump from,
+so a washstand upstairs is not read as a way onto the roof beside the house.
+It is `#[ignore]`d with the walks and runs in `just slice-check`; alone, it is:
 
 ```sh
 cargo test --release -p ashlar-web-probe --test slice_jump -- --ignored --test-threads 1
@@ -443,8 +445,7 @@ The renderer's GPU cases, `#[ignore]`d and run by `just draw`, hold the bounce o
 `the_view_asks_for_the_desktop_frame` holds the camera the browser draws too: `Hdr`, SSAO, the prepasses, the generated environment map, bloom by day in `soft`, and three cascades to 150 m;
 `the_room_lights_are_the_desktop_budget` holds 28 room lights and three shadow units.
 `the_walker_enters_every_room_of_every_house` in `slice_walk.rs` walks the cooked houses, grounded on every step, through every room, with the library's doorstep; the shut front doors stop the walker.
-It is `#[ignore]`d with the other walks and runs in `just slice-check`.
-`tools/web-probe/tests/slice_jump.rs` still flags `house-brick`, a false positive on a washstand upstairs; it is `#[ignore]`d and `just slice-check` does not run it.
+It is `#[ignore]`d with the other walks and runs in `just slice-check`, as `tools/web-probe/tests/slice_jump.rs` does.
 
 Nobody has run the GPU cases in a browser, and the pictures were looked at once each: the cooked houses' stills in `--tour`, the cottage's in the preview.
 

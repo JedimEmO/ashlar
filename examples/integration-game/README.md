@@ -147,7 +147,7 @@ Without opening a browser, `cargo check --target wasm32-unknown-unknown -p integ
 | `src/capture.rs` | The stills |
 | `src/landmarks.rs` | The settlement's numbers, as `f32` twins of `integration_content::settlement`; a test in `tools/web-probe` holds them equal |
 
-`just slice-check` runs the walker over the cooked settlement, and `tools/web-probe/tests/slice_jump.rs` checks that no roof is within a jump of anything a walker can stand on, and [Testing and CI](../../docs/guide/testing.md#the-template-settlement) says what else holds it.
+`just slice-check` runs the walker over the cooked settlement and `tools/web-probe/tests/slice_jump.rs`, which checks that no roof is within a jump of anything a walker can stand on, and [Testing and CI](../../docs/guide/testing.md#the-template-settlement) says what else holds it.
 
 ## Copying it
 

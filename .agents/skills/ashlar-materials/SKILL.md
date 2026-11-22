@@ -65,34 +65,23 @@ Paths below are relative to the repository root unless they start with
   [references/weathering.md](references/weathering.md). Instance the substrate
   and its exported masks; do not copy its recipe. The working brick and cobble
   moss wrappers are in `crates/ashlar-material/src/stdlib/reference_moss.rs`.
-- **Things a hand touches (cloth, leather, paper, furniture oak, polymer):**
-  eleven library graphs are made for props seen at a metre, in
-  `stdlib/textiles.rs` (`library:linen-weave`, `wool-twill`, `ticking`,
-  `leather`, `ripstop`), `stdlib/paper.rs` (`paper-block`, `book-cloth`, a 4 x 4
-  atlas of covers), `stdlib/timber.rs` (`joinery-oak`, whose `end_grain`
-  parameter draws an end face) and `stdlib/polymers.rs` (`moulded-polymer`,
-  `anodised-metal`, `status-strip`). Their repeats are chosen so a 512 bake
-  shows the substance at a metre (linen 0.25 m, two millimetres a thread).
-  Silhouette, folds, piping, hinges and rivets are geometry, not these graphs.
-  A tiling map has no geometry edge: stripes, a hem or yellowing "at the edge"
-  repeat with the tile, and an atlas's definition must take no anti-tiling.
-  `crates/ashlar-material/tests/things.rs` holds what each must show on its 512
-  bake, and `examples/showcase/src/library.rs` (`THINGS_MATERIALS`) binds the
-  showcase's nineteen definitions over them. `docs/guide/materials.md` has the
-  table and the atlas's cell mapping.
-- **Yards, kitchens, screens and walls:** eight more library graphs are made
-  for the places things stand in, in `stdlib/rustic.rs` (`library:wicker`,
-  `straw`, `weathered-wood`, `rope`, `drystone`), `stdlib/produce.rs`
-  (`produce`, whose `kind` is crust, rind, onion skin, dried herb or leaf) and
-  `stdlib/display.rs` (`screen` and `painted-canvas`, each an atlas of eight
-  cells, so their definitions take no anti-tiling). Selectors (`pattern`,
-  `form`, `finish`, `kind`) are floats that take whole numbers. Reuse a graph
-  under a new definition when only colour, scale or a selector changes; write
-  a new one when the structure changes. A shader may bind eight images, so a
-  graph keeps its parameter-read fields few (`each_new_graph_compiles_as_a_shader_with_every_parameter_live`
-  in `crates/ashlar-material/tests/populate.rs` holds it). Woven, laid and
-  coursed definitions take `AntiTiling::macro_only()`. The showcase's 35
-  definitions are `POPULATE_MATERIALS` in `examples/showcase/src/library.rs`.
+- **Things a hand touches, and the places they stand in:** eleven graphs for
+  props seen at a metre (`stdlib/textiles.rs`, `paper.rs`, `timber.rs`,
+  `polymers.rs`) and eight for yards, kitchens, screens and walls
+  (`stdlib/rustic.rs`, `produce.rs`, `display.rs`). Each graph's key, repeat
+  and parameters, the atlases' cell mapping, and the showcase's
+  `THINGS_MATERIALS` and `POPULATE_MATERIALS` over them are in
+  [A standard library](../../../docs/guide/materials.md#a-standard-library).
+  The rules to carry while writing one: silhouette, folds, piping and hinges
+  are geometry, not graph; a tiling map has no geometry edge, so stripes, a hem
+  or yellowing "at the edge" repeat with the tile; an atlas's definition takes
+  no anti-tiling, and woven, laid and coursed ones take
+  `AntiTiling::macro_only()`; selectors are floats that take whole numbers;
+  reuse a graph under a new definition when only colour, scale or a selector
+  changes. A shader binds at most eight images, so keep the parameter-read
+  fields few: `each_new_graph_compiles_as_a_shader_with_every_parameter_live`
+  in `crates/ashlar-material/tests/populate.rs` holds it, and
+  `tests/things.rs` holds what each things graph shows on its 512 bake.
 
 For visual work, first inspect the supplied reference and current render. Name
 what needs changing: layout, relief, colour, roughness, coverage or fine texture.
@@ -137,12 +126,11 @@ of the composition the user has already accepted.
    not `no live inputs: bake this` on a graph delivered as a shader.
 
 5. **Iterate with the panel.** `just preview --scene sheet-<name> --graphs-out
-   /tmp/tuned.ron`, press `M`, click a specimen to select the graph behind it,
-   and drag. A live parameter of a compiled surface moves under the pointer;
-   anything else re-bakes on release. `S` writes the library to the
-   `--graphs-out` file; start the preview again with `--graphs /tmp/tuned.ron`
-   and it reloads that file within half a second of an edit. A file that fails
-   to parse or validate is reported and the last good library stays.
+   /tmp/tuned.ron`, press `M`, click a specimen and drag; `S` saves, and
+   `--graphs /tmp/tuned.ron` reloads that file on every edit.
+   [The preview's materials section](../../../docs/guide/preview.md#materials)
+   says what re-bakes and what moves live. A file that fails to parse or
+   validate is reported and the last good library stays.
 
 6. **Freeze the numbers.** Copy the tuned values back into the Rust builder,
    because the builder is the only source: nothing baked is committed, so there
@@ -488,24 +476,14 @@ clumps, and one 256² atlas pair per scatter however many walls wear it.
 
 ## Commands
 
+The sheet, the close-up and the panel are in the workflow above; one
+material's export, the reference comparison and the studio sphere are in
+[references/fidelity.md](references/fidelity.md#commands-and-files).
+
 ```sh
-# A sheet of one library material, three distances, baked beside compiled,
-# saving panel edits to a scratch file. M opens the panel, S saves.
-just preview --scene sheet-brick --graphs-out /tmp/tuned.ron
-# Reload the tuned file on every save, over the same scene.
-just preview --scene sheet-brick --graphs /tmp/tuned.ron
-# A two-metre patch up close.
-just preview --scene detail-brick
-
-# The content step: every material, or one, as KTX2 (and PNG) files under an
-# asset root. Prints ops, planes, time and height_range per set. Nothing it
-# writes is committed; `assets/materials/` is ignored.
+# The content step: every material as KTX2 files under assets/materials/,
+# which git ignores. Prints ops, planes, time and height_range per set.
 just materials
-cargo run --release -j 8 -p ashlar-showcase --example export-materials -- target/pass 2048 brick png
-
-# The same maps lit on the studio sphere, from that export's PNGs.
-cargo run --release -p ashlar-preview --example material-swatch -- \
-  library:brick target/pass/brick-sphere.png sphere target/pass
 
 # Point the preview at a library of your own.
 just preview --scene corporate-block --graphs path/to/graphs.ron --materials path/to/library.materials.ron

@@ -2,7 +2,7 @@
 
 Measurement for the web demo and the showcase scenes:
 a headless Chrome probe for the browser build,
-and native binaries that count what a scene draws, time its frames and time its material bakes.
+and native binaries that count what a scene draws and time its frames.
 It is a tool for planning performance work, not part of anything a game ships.
 
 Every number it writes lands under `target/web-probe/`, never in the repository.
@@ -69,10 +69,6 @@ Without `--uncapped` the interval sits on the display's refresh and says little.
 | `--dpr`, `--size` | the pixel ratio and the viewport, alone or with `--phone` |
 | `--profile` | a V8 CPU profile over the window, summarised as self and inclusive time per function |
 | `--draws` | counts draw calls per frame; it wraps `GPURenderPassEncoder`'s draw entry points, which costs little but is not nothing |
-
-`baseline.sh <build>` runs the whole browser matrix of the baseline,
-and `node summarise.mjs <results-dir>` turns a results directory into Markdown tables,
-including each profile's share of the frame by part (extraction, culling, batching, the submit).
 
 ## What headless Chrome gets wrong
 
@@ -164,15 +160,12 @@ Its walks are ignored by default; `just slice-check` runs them in release.
 
 ## Native numbers
 
-Three binaries count and time the same scenes without a browser,
-and a fourth times the scenes the web demo does not carry.
-`native.sh` runs the first two over the baseline's scenes.
+`scene-stats` counts the scenes without a browser,
+and `world-frames` times the scenes the web demo does not carry.
 
 ```sh
-CARGO_BUILD_JOBS=6 taskset -c 0-5 cargo build --release -p ashlar-web-probe
+CARGO_BUILD_JOBS=6 taskset -c 0-5 cargo build --release -p ashlar-web-probe --bin scene-stats
 taskset -c 0-5 target/release/scene-stats target/web-probe/native
-taskset -c 0-5 target/release/scene-frames --scene metropolis --night
-__GL_SHADER_DISK_CACHE=0 taskset -c 0-5 target/release/bake-cost 512
 ```
 
 `scene-stats` cooks each scene the way its content step does
@@ -183,35 +176,8 @@ Texture bytes are read from the web build's KTX2 headers where the material was 
 and estimated from its bake resolution where it was not; a column says which.
 With no scene named it does the web demo's twelve, the villa and the four world scenes and `metropolis-large`.
 
-`scene-frames` runs the web demo's own app natively and headless,
-at 1280 by 800 with no window and no UI,
-and starts timing once the demo's own screenshot capture says everything has loaded.
-It appends one JSON line per run to `target/web-probe/native/frames.jsonl`:
-the frame time, the entities and pieces spawned and streamed out, what this view draws by level,
-the distinct meshes and materials it draws, the texture memory,
-and Bevy's per-pass render diagnostics, which include the GPU's own triangle count for each pass.
-It only knows the web demo's twelve scenes, because those are the ones with a cooked file and exported maps.
-`--maps raw` or `--maps bc` loads that copy of the maps and never the other,
-so the two can be measured on one root; `auto`, the default, is what the demo picks for the adapter.
-Natively the demo draws with the full rig (three cascades, SSAO, FXAA, a fill light),
-so its numbers are not the browser's.
-
-The `trace` feature adds `bevy/trace_chrome`, which writes a Chrome trace of every system to the working directory;
-`python3 -I trace-split.py <trace.json>` turns it into milliseconds per frame by schedule and by system.
-It recompiles Bevy and costs about a tenth of the frame, so it is off by default.
-
-`bake-cost` bakes a handful of library graphs on the CPU and on the GPU,
-and compiles the GPU's kernels on their own with each arithmetic,
-so a GPU bake's time splits into compiling and running.
-The GPU bake runs twice on one baker: the baker keeps the pipelines it compiled,
-so the second compiles nothing and is the run alone.
-The compile columns plan the kernels as a GPU bake does (`bake::device_plan`),
-with float and colour parameters read from the uniform block rather than folded into the text.
-Set `__GL_SHADER_DISK_CACHE=0` on NVIDIA, or the driver's own cache hides the cold compile.
-
 ## World scenes
 
-`scene-frames` only knows the web demo's twelve scenes.
 The world scenes (`grove`, `alpine`, `canyon`, `timberline`, `river-hamlet`, `river-kingdom`),
 the `villa` and `metropolis-large` have no cooked file and no exported maps in the demo,
 so `world-frames` cooks them itself and runs them the way a game would.
@@ -219,8 +185,6 @@ so `world-frames` cooks them itself and runs them the way a game would.
 ```sh
 CARGO_BUILD_JOBS=6 taskset -c 0-5 cargo build --release -p ashlar-web-probe --bin world-frames
 taskset -c 0-5 target/release/world-frames --scene river-kingdom --label before
-CPUS=0-5 tools/web-probe/world.sh before
-python3 -I tools/web-probe/world-table.py target/web-probe/native/world-frames.jsonl before
 ```
 
 The first run of a scene cooks it under `target/web-probe/world/<scene>/`:
@@ -266,11 +230,10 @@ What an arrival starts can land many frames later, so the frame after it is not 
 For a fly, quote the max frame; the hitch says how much of it streaming explains.
 Bevy 0.19 does not time its shadow passes, so the GPU sum leaves them out.
 `--frames-log` writes every frame as a tab-separated line, the settling before each held view included,
-which is what finds a hitch and what loading cost;
-`trace-split.py <trace> <frames> <match>` then lists the systems behind it in a traced build.
+which is what finds a hitch and what loading cost.
 
-`--only-terrain` spawns the terrain alone, for timing the terrain shader;
-`world.sh` runs it at 2560 by 1440 from the near, across and far views.
+`--only-terrain` spawns the terrain alone, for timing the terrain shader,
+best at `--size 2560x1440` from the `near`, `across` and `far` views.
 `--still` stops the wind, `--chunks-per-frame` changes the streaming budget,
 and `--retention nothing|props|everything` sets which files the kingdom keeps loaded beyond its chunks.
 Every line also carries `p95_ms`, the segment's 95th-percentile frame, and `max_ms`.

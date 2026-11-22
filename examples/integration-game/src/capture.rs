@@ -259,7 +259,7 @@ pub const KEEP_ARMOURY: ([f32; 2], [f32; 2]) = ([249.55, 63.06], [244.35, 64.96]
 /// The lens's stills: the table's things up close with the room behind and
 /// the street through a window with the reveal in front, for depth of field;
 /// a dark room toward a bright window and the street toward a dark doorway,
-/// for the metering; the green half way into a storm, for the sun's
+/// for the scripted exposure; the green half way into a storm, for the sun's
 /// penumbra; and three lit rooms seen at once by night, for the lamps kept
 /// out of each other. The rest of the tour stands for the other effects:
 /// `beam` and `sun-patch` for the sun's penumbra, `stone-kitchen-night` for a

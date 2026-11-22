@@ -52,12 +52,12 @@
 //!
 //! The lens is held there as well. The slice's camera is what a temporal
 //! lens makes it: Bevy's TAA with its motion-vector prepass, the temporal
-//! shadow filter, Gaussian depth of field and auto exposure with a curve and
-//! a mask of its own, and no FXAA; a second slice camera is the handheld
+//! shadow filter and Gaussian depth of field, and no FXAA; a second slice
+//! camera is the handheld
 //! slice's, with FXAA and no temporal filter. The sun and the shadowed spot
 //! carry `AshlarSoftShadow`, so the shadow shaders are the patched ones, and
-//! the test asks that they are. Bevy's TAA, depth of field and auto exposure
-//! stages are written as WGSL beside ashlar's, and every particle draw is
+//! the test asks that they are. Bevy's TAA and depth of field stages are
+//! written as WGSL beside ashlar's, and every particle draw is
 //! made both ways, drawn after the resolve and in the transparent phase.
 //!
 //! [`the_page_check_demands_the_floor`] holds the page check to the same
@@ -99,7 +99,6 @@ use bevy::{
     mesh::{Indices, MeshVertexAttribute, PrimitiveTopology, VertexAttributeValues, VertexFormat},
     pbr::{MeshPipelineViewLayoutKey, MeshPipelineViewLayouts, ScreenSpaceAmbientOcclusion},
     post_process::{
-        auto_exposure::{AutoExposure, AutoExposureCompensationCurve, AutoExposurePlugin},
         bloom::Bloom,
         dof::{DepthOfField, DepthOfFieldMode},
     },
@@ -542,9 +541,6 @@ fn browser_app(
                 .disable::<PipelinedRenderingPlugin>()
                 .disable::<bevy::log::LogPlugin>(),
         )
-        // What the lens meters with; ashlar's film plugin adds it only when
-        // nobody has.
-        .add_plugins(AutoExposurePlugin)
         .add_plugins(ashlar);
     app.finish();
     app.cleanup();
@@ -806,40 +802,10 @@ fn browser_cameras(world: &mut World) {
 
     // The slice: HDR, occlusion and the prepasses it requires, the generated
     // environment light, fog, bloom and the film pass, and what a temporal
-    // `AshlarLens` with depth of field and metering inserts, written with
+    // `AshlarLens` with depth of field inserts, written with
     // Bevy's own components. `the_lens_inserts_exactly_what_the_limits_test_holds`
     // in `tests/lens.rs` holds the lens to this list (`LENS_INSERTS`), reading
     // this block as text up to its first `));`.
-    let metering = {
-        let curve = AutoExposureCompensationCurve::from_curve(
-            bevy::math::cubic_splines::LinearSpline::new([
-                Vec2::new(-6.0, 0.5),
-                Vec2::new(-2.5, 0.0),
-                Vec2::new(2.0, -1.0),
-            ]),
-        )
-        .unwrap();
-        let curve = world
-            .resource_mut::<Assets<AutoExposureCompensationCurve>>()
-            .add(curve);
-        let mask = world.resource_mut::<Assets<Image>>().add(Image::new_fill(
-            bevy::render::render_resource::Extent3d {
-                width: 32,
-                height: 32,
-                depth_or_array_layers: 1,
-            },
-            bevy::render::render_resource::TextureDimension::D2,
-            &[255],
-            TextureFormat::R8Unorm,
-            RenderAssetUsages::RENDER_WORLD,
-        ));
-        AutoExposure {
-            range: -6.0..=2.0,
-            metering_mask: mask,
-            compensation_curve: curve,
-            ..default()
-        }
-    };
     camera(world, "the slice's camera", 0)
         .insert((
             Hdr,
@@ -855,7 +821,6 @@ fn browser_cameras(world: &mut World) {
                 mode: DepthOfFieldMode::Gaussian,
                 ..default()
             },
-            metering,
         ))
         .insert((
             generated.clone(),
@@ -1320,8 +1285,7 @@ fn write_ashlar_stages(app: &App, dump: Option<&std::path::Path>, written: &mut 
         .flags;
     let mut stages = std::collections::BTreeMap::new();
     let cache = render.resource::<PipelineCache>();
-    // Ours, and Bevy's haze, temporal resolve, depth of field and metering
-    // shaders, which the browser receives with the slice's camera and which
+    // Ours, and Bevy's haze, temporal resolve and depth of field shaders, which the browser receives with the slice's camera and which
     // nobody had compiled in one before.
     let ours = |path: &str| {
         path.starts_with("ashlar/")
@@ -1329,7 +1293,6 @@ fn write_ashlar_stages(app: &App, dump: Option<&std::path::Path>, written: &mut 
                 "volumetric_fog/volumetric_fog.wgsl",
                 "taa/taa.wgsl",
                 "dof/dof.wgsl",
-                "auto_exposure/auto_exposure.wgsl",
             ]
             .iter()
             .any(|bevys| path.ends_with(bevys))
@@ -1513,7 +1476,7 @@ struct Frame {
     /// draw pipeline, compiled.
     particles: bool,
     /// Whether the lens's pipelines compiled: TAA, both passes of depth of
-    /// field, both of auto exposure, and particle draws after the resolve.
+    /// field, and particle draws after the resolve.
     /// False means none of them may exist on this device.
     lens: bool,
 }
@@ -1667,11 +1630,6 @@ impl Frame {
         let lens = [
             ("TAA's resolve", "taa_pipeline", 1),
             ("depth of field's two passes", "depth of field pipeline", 2),
-            (
-                "auto exposure's two passes",
-                "luminance compute pipeline",
-                2,
-            ),
         ];
         for (what, label, passes) in lens {
             let (ok, all) = count(label);
@@ -1853,11 +1811,7 @@ fn every_ashlar_pipeline_validates_and_writes_wgsl() {
             .any(|seen| seen.ends_with("volumetric_fog/volumetric_fog.wgsl fragment")),
         "no pipeline drew Bevy's haze, so the test checked less than it says"
     );
-    for bevys in [
-        "taa/taa.wgsl fragment",
-        "dof/dof.wgsl fragment",
-        "auto_exposure/auto_exposure.wgsl compute",
-    ] {
+    for bevys in ["taa/taa.wgsl fragment", "dof/dof.wgsl fragment"] {
         assert!(
             written.seen.iter().any(|seen| seen.ends_with(bevys)),
             "no pipeline drew Bevy's {bevys}, so the test checked less than it says"

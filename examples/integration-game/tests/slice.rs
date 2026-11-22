@@ -200,19 +200,18 @@ fn directional_lights(app: &mut App) -> usize {
 }
 
 /// The handheld tier keeps FXAA and draws no temporal resolve, depth of
-/// field, metering or soft shadow.
+/// field or soft shadow.
 #[test]
 fn the_handheld_view_keeps_fxaa_and_no_temporal_filter() {
     use bevy::{
         anti_alias::{fxaa::Fxaa, taa::TemporalAntiAliasing},
-        post_process::{auto_exposure::AutoExposure, dof::DepthOfField},
+        post_process::dof::DepthOfField,
     };
     let (mut app, camera) = lensed(Some(ashlar_bevy::prelude::SurfaceQuality::HANDHELD));
     let entity = app.world().entity(camera);
     assert!(entity.contains::<Fxaa>());
     assert!(!entity.contains::<TemporalAntiAliasing>());
     assert!(!entity.contains::<DepthOfField>());
-    assert!(!entity.contains::<AutoExposure>());
     assert_eq!(
         entity.get::<ashlar_bevy::film::AshlarLens>(),
         Some(&ashlar_bevy::film::AshlarLens::OFF)
@@ -265,15 +264,12 @@ fn lens_parts_parse_and_mask() {
         shadows_alone.mask(&heavy.lens, heavy.film).0.sun_softness,
         0.0
     );
-    let (no_metering, _) = LensParts::parse("temporal,shadows,focus,film")
-        .expect("four parts")
+    let (no_film, film) = LensParts::parse("temporal,shadows,focus")
+        .expect("three parts")
         .mask(&heavy.lens, heavy.film);
-    assert!(no_metering.lens.metering.is_none());
-    assert_eq!(
-        no_metering.lens.depth_of_field,
-        heavy.lens.lens.depth_of_field
-    );
-    assert_eq!(no_metering.sun_softness, heavy.lens.sun_softness);
+    assert_eq!(no_film.lens, heavy.lens.lens);
+    assert_eq!(no_film.sun_softness, heavy.lens.sun_softness);
+    assert_eq!(film.fringe, 0.0);
 }
 
 #[test]

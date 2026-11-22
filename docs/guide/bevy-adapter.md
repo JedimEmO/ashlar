@@ -579,8 +579,8 @@ With `temporal` the plugin inserts Bevy's `TemporalAntiAliasing`, which brings t
 then `MipBias(0.0)`, `Msaa::Off` and `ShadowFilteringMethod::Temporal`.
 Take `Fxaa` or `Smaa` off the camera yourself; the lens warns once if it finds one and leaves it, since it is your component.
 What the lens changes it first remembers, and `AshlarLens::OFF` or removing the component puts it back:
-the shadow filter, `Msaa`, `MipBias`, the jitter, the prepasses, your own `DepthOfField` and `AutoExposure`, and `Hdr`.
-The history is reset when the resolve comes on. A change to depth of field or metering with the resolve left on keeps it, and writing the value the lens already has does nothing, so a look may write its lens every frame.
+the shadow filter, `Msaa`, `MipBias`, the jitter, the prepasses and your own `DepthOfField`.
+The history is reset when the resolve comes on. A change to depth of field with the resolve left on keeps it, and writing the value the lens already has does nothing, so a look may write its lens every frame.
 
 Everything ashlar draws gives the resolve a true motion vector.
 A cooked piece's prepass places its previous position through Bevy's previous transform and sways or winds it at `time - delta_time`,
@@ -606,20 +606,16 @@ On the browser floor the motion vectors are one more sampled texture, 19 of 24 o
 `distance` is the metres to what the middle of the view meets, and the focus follows it with a time constant of `FOCUS_SECONDS`, 0.25 s.
 `hold` is the metres to what the player is using; it wins, and is followed with `HOLD_SECONDS`, 0.08 s, so the thing in hand is fully sharp about 0.2 s after it is picked up.
 The focus stays within `NEAREST_FOCUS` (0.35 m) and `FARTHEST_FOCUS` (400 m), which is also Bevy's `max_depth`.
-With `AshlarLensSettle` on the camera the focus and the metering jump to their targets each frame: put it there for a still, a cut or a teleport.
+With `AshlarLensSettle` on the camera the focus jumps to its target each frame: put it there for a still, a cut or a teleport.
 Bevy's depth of field records no GPU span.
 
-### Metering
+### Exposure
 
-`AshlarMetering` is Bevy's `AutoExposure` bounded around the exposure the camera already has.
-A frame whose mean log2 luminance is `reference` is left alone, and one brighter or darker is moved `share` of the way back, by at most `darker` or `brighter` stops,
-at `speed[0]` stops a second toward a brighter frame and `speed[1]` toward a darker one, over a histogram of −6 to 2 and a centre-weighted mask.
-Bevy reads the curve from an 8-bit table, so the offset is at most 0.03 of a stop darker than `offset(l)` says.
-`AshlarFilmPlugin` adds Bevy's `AutoExposurePlugin` when the app has an asset server and nobody added it.
-Bevy panics on a second one, so add your own before `AshlarPlugin` or not at all.
-
-The slice does not meter.
-Its exposure is scripted by where the camera stands, so a frame mean had little to correct, and what it corrected went the wrong way: a room toward a bright window came out brighter, and the street toward a dark doorway darker.
+The lens leaves the exposure alone.
+A game that wants Bevy's `AutoExposure` adds `AutoExposurePlugin` and the component itself.
+The slice scripts its exposure by where the camera stands instead,
+because a frame mean had little to correct there, and what it corrected went the wrong way:
+a room toward a bright window came out brighter, and the street toward a dark doorway darker.
 
 ### Soft shadows
 
@@ -824,7 +820,7 @@ the full frame needs (`FLOOR_FEATURES`), and a second device asked for
 WebGPU's guaranteed limits and `HANDHELD_FEATURES` for the handheld cameras. It checks the tables
 against the real bind group layouts, creates each camera's pipeline layout,
 and draws every surface a browser build can draw through the slice's camera
-as a temporal lens makes it (TAA, depth of field, auto exposure, soft shadows),
+as a temporal lens makes it (TAA, depth of field, soft shadows),
 the slice's handheld camera with FXAA, the web demo's two tiers, a camera that tonemaps in the shader, one with
 `DistanceFog`, one on `TonyMcMapface` carrying `AshlarFilm`, one on `AgX`,
 and Bevy's multisampled default. wgpu-core validates each pipeline against the

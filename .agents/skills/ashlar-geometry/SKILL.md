@@ -131,9 +131,8 @@ placement belongs to the game that embeds the building.
    duplicate name.
 7. Preview with `just preview --scene <name> --clay --wireframe`. Clay removes
    the materials so silhouettes and gaps read; wireframe shows the triangles a
-   cutter or a chamfer added. Drag left to orbit, right to pan, scroll to zoom.
-   `F` toggles wireframe, `P` toggles clay, `Home` resets framing, `Escape`
-   exits.
+   cutter or a chamfer added. The mouse and the keys are in
+   [the preview guide](../../../docs/guide/preview.md#moving-around).
 8. Check the mesh in a test. Mesh the building with
    `mesh_building(&building, &ManifoldMesher::default())`, sum
    `triangle_count()` over `meshed.parts`, and check closedness the way
@@ -546,14 +545,12 @@ just content 512 metropolis                        # bake a scene to assets/buil
 cargo run --example baked -p ashlar-bevy -- metropolis   # draw it as a game does, levels and all
 ```
 
-Use `--yaw`, `--pitch` and `--zoom` for reproducible captures, `--frames` to
-bound a run, and `--serial-pipelines` when a driver crashes compiling shaders.
-A custom `--recipe` without `--materials` renders in diagnostic colours.
-Restart the preview after editing a recipe or a material library; only a
-graph library read with `--graphs` reloads while it runs. The built-in scenes
-bring their materials with them as Rust, so they need no export. Every build
-needs a C++ compiler, for `meshopt`; the first mesher build compiles Manifold
-and also needs Git and CMake.
+`--frames` bounds a run. The other flags, what reloads and what needs a
+restart, and the diagnostic colours of a recipe with no `--materials` are in
+[Generate and preview](../../../docs/guide/recipes.md#generate-and-preview)
+and [the preview guide](../../../docs/guide/preview.md#screenshots-and-galleries).
+A first build needs a C++ compiler, Git and CMake; see
+[Native build prerequisite](../../../docs/guide/recipes.md#native-build-prerequisite).
 
 ## References
 

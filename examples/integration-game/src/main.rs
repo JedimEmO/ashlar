@@ -47,7 +47,7 @@
 //! COUNT,FIRST[,MAP[,DEPTH_BIAS,NORMAL_BIAS]]` tries other sun shadow
 //! cascades.
 //!
-//! `--lens all|none|temporal,shadows,focus,metering,film` draws only those
+//! `--lens all|none|temporal,shadows,focus,film` draws only those
 //! parts of the lens, `all` by default; `none` is the frame before the lens.
 //! `--ghost <dir>` takes a swinging door, a turn and drifting motes against
 //! the same state held, and fails past each one's ceiling. `--compare <a>

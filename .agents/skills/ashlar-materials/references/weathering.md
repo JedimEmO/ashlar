@@ -1,11 +1,14 @@
 # The standard library: weathering compounds and pattern recipes
 
-`ashlar_material::stdlib::graphs()` answers a `MaterialGraphLibrary` of ten
-graphs the crate ships: six weathering compounds keyed `weathering:<name>` and
-four pattern recipes keyed `patterns:<name>`. They are built in Rust in
-`crates/ashlar-material/src/stdlib/{weathering,patterns,moss}.rs`, and the doc
-comment on each builder is the truth about why every number is what it is; this
-page is the shape of the interface and the idioms for wiring one in.
+Beside the finished `library:*` surfaces, `ashlar_material::stdlib::graphs()`
+ships eight weathering compounds keyed `weathering:<name>` and four pattern
+recipes keyed `patterns:<name>`. They are built in Rust in
+`crates/ashlar-material/src/stdlib/{weathering,patterns,moss,metals}.rs`, and the doc
+comment on each builder is the truth about why every number is what it is.
+Each one's inputs, the channels it writes, its extra and its op counts are the
+table in [A standard library](../../../../docs/guide/materials.md#a-standard-library),
+which also describes `weathering:streaks` and `weathering:paint_film`; this
+page is each compound's parameters and the idioms for wiring one in.
 
 Merge them into a game's own library and name the keys from `Subgraph` nodes:
 
@@ -26,8 +29,8 @@ library.extend(&ashlar_material::stdlib::graphs())?;   // refuses a key collisio
   height, because a film of dust is microns on a wall whose relief is
   centimetres; reading `SurfaceOutput::Height` off it is a resolver error rather
   than a silent passthrough. The four channels `PbrOutput` binds unconditionally
-  are the exception the type forces — read the channels the table below lists
-  and nothing else.
+  are the exception the type forces — read the channels each compound below
+  lists and nothing else.
 - **It exports the mask it decided with** as an extra, read with
   `SurfaceOutput::Extra("name".to_owned())`. Layer on that rather than building
   a second mask that agrees with the first to within a texel.
@@ -38,7 +41,7 @@ library.extend(&ashlar_material::stdlib::graphs())?;   // refuses a key collisio
 - **A parameter cannot be a node field.** A filter radius, a noise seed, an
   octave count and a generator's period are fields, and nothing can wire a value
   into one, so those are documented constants in the builders rather than
-  parameters. If a number you want to turn is not in the tables here, it is a
+  parameters. If a number you want to turn is not listed here, it is a
   constant on purpose; change the *input* you feed the compound instead.
 
 ## Two conventions that run through all of them

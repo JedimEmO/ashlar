@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
 
-use ashlar::{Axis, JointKind, LodPolicy, Pose};
+use ashlar::{Axis, JointKind, Pose};
 use ashlar_manifold::{ManifoldMesher, mesh_building};
 use ashlar_showcase::things::{self, gallery};
 use ashlar_things::{Family, ThingRequest, Value};
@@ -519,86 +519,4 @@ fn a_size_share_pins_every_unset_dimension() {
     let drawn = bench.footprint(&ThingRequest::seeded(5));
     assert_ne!(drawn, bench.footprint(&at(0.0)));
     assert_eq!(drawn, bench.footprint(&ThingRequest::seeded(5)));
-}
-
-/// The triangles each household family draws at every level, at full and merged detail, for
-/// its default seed and the most it draws over twelve. Run with `--ignored --nocapture`; the
-/// report quotes it.
-#[test]
-#[ignore = "a table for the report, not a check"]
-fn triangle_table() {
-    let ids = [
-        "village:crock",
-        "village:bottle",
-        "village:basket",
-        "village:sack",
-        "village:barrel",
-        "village:bucket",
-        "village:crate",
-        "village:board",
-        "village:loaf",
-        "village:cheese",
-        "village:onion-string",
-        "village:herb-bundle",
-        "village:utensil-rail",
-        "village:butter-churn",
-        "village:stool",
-        "village:bench",
-        "village:trestle",
-        "village:shelf",
-        "village:cupboard",
-        "village:ladder",
-        "village:peg-rail",
-        "village:picture",
-        "village:rug",
-        "village:wall-hanging",
-        "village:cloak",
-        "village:hat",
-        "village:spinning-wheel",
-    ];
-    let count = |family: &dyn Family, request: &ThingRequest, level: &LodPolicy| -> usize {
-        let thing = family.make(request).expect("made");
-        let building =
-            gallery::building("test:thing", vec![(thing.part, Pose::default())]).expect("builds");
-        let Some(simplified) = building.simplified(level).expect("simplifies") else {
-            return 0;
-        };
-        mesh_building(&simplified, &ManifoldMesher::default())
-            .expect("meshes")
-            .pieces()
-            .map(|piece| piece.mesh.triangle_count())
-            .sum()
-    };
-    println!(
-        "| family | class | full L0 / L1 / L2 (seed 0) | merged L0 / L1 / L2 (seed 0) | full L0 worst of 12 | merged L0 worst of 12 |"
-    );
-    println!("| --- | --- | --- | --- | --- | --- |");
-    for id in ids {
-        let family = family(id);
-        let ladder = family.class().ladder().0;
-        let at = |detail: &str, seed: u64| {
-            ThingRequest::seeded(seed).with_param("detail", choice(detail))
-        };
-        let levels = |detail: &str| -> String {
-            ladder
-                .iter()
-                .map(|level| count(family.as_ref(), &at(detail, 0), level).to_string())
-                .collect::<Vec<_>>()
-                .join(" / ")
-        };
-        let worst = |detail: &str| -> usize {
-            (0..12)
-                .map(|seed| count(family.as_ref(), &at(detail, seed), &ladder[0]))
-                .max()
-                .unwrap_or(0)
-        };
-        println!(
-            "| `{id}` | {} | {} | {} | {} | {} |",
-            family.class().id,
-            levels("full"),
-            levels("merged"),
-            worst("full"),
-            worst("merged")
-        );
-    }
 }

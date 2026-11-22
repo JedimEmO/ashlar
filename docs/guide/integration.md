@@ -850,7 +850,7 @@ The grain and the vignette are `AshlarFilm`, a component on a camera that `Ashla
 
 ### The lens in each look
 
-`Look::lens` is a `LensLook`: the camera's `AshlarLens`, the sun's softness as a multiple of `SUN_PENUMBRA`, a shadowed spot's radius, the bloom's sideways stretch, and a metering reference by day and by night.
+`Look::lens` is a `LensLook`: the camera's `AshlarLens`, the sun's softness as a multiple of `SUN_PENUMBRA`, a shadowed spot's radius and the bloom's sideways stretch.
 
 | | `plain` | `soft` | `heavy` | handheld |
 | --- | --- | --- | --- | --- |
@@ -858,7 +858,6 @@ The grain and the vignette are `AshlarFilm`, a component on a camera that `Ashla
 | sun penumbra (× `SUN_PENUMBRA`) | 1.0 | 1.6 | 2.2 | hard |
 | shadowed spot radius | hard (it hangs point lights) | 0.06 m | 0.09 m | hard |
 | `AshlarDepthOfField` | `OFF` | `new(0.0025, 0.006)` | `new(0.005, 0.012)` | `OFF` |
-| metering | none | none | none | none |
 | film fringe | 0 | 0.0016 | 0.004 | the look's |
 | bloom stretch | 1.0 | 1.0 | 1.25 | the look's |
 
@@ -867,18 +866,12 @@ The grain and the vignette are `AshlarFilm`, a component on a camera that `Ashla
 `light_sky` puts `AshlarSoftShadow::sun` on the sun while the lens is temporal and the sun casts, widened in a storm by `storm_softness(level)`, `1 + 5 × smoothstep(0.15, 0.8, level)`, so six times at 0.8, where the shadow goes.
 A soft shadow is noise without the resolve, which is why it goes with `temporal`.
 
-No look meters.
-`look::SOFT_METERING` and `HEAVY_METERING` are what the metering was built with, and their docs have the stills it was tuned on.
-The scripted exposure already puts the street and a lit room near a mid grey, so a frame mean had little to correct and corrected the wrong way:
-toward a bright window from a dark room it brightened the window, and toward a dark doorway from the street it darkened it.
-To try it, write `LensLook::SOFT.lens.with_metering(SOFT_METERING)` into your look; `LensLook::lens_at` blends the reference by the night in 32nds, at most four times a second.
-
 Focus is the crosshair's.
 `view::aim_focus` casts the crosshair's ray against `Collisions`, shapes and terrain, to `FOCUS_REACH` (80 m), and writes `AshlarFocus::distance`, or 80 m on a miss.
 It puts `AshlarLensSettle` on the camera while no player is controlled or one is flying, so a still or a cut focuses at once.
 The play layer's `aim` writes `AshlarFocus::hold` with the distance to what the crosshair targets, so what you use is the sharpest thing in view; delete `src/play/` and the focus stays on the crosshair.
 
-`--lens` picks what a run draws: `all` (the default), `none` (the frame without any of it), or a list of `temporal`, `shadows`, `focus`, `metering` and `film`.
+`--lens` picks what a run draws: `all` (the default), `none` (the frame without any of it), or a list of `temporal`, `shadows`, `focus` and `film`.
 `--lens none` is the A/B: `just slice-cost lens` times five shots with it and without it.
 `just slice-tour lens` takes the lens's own stills and the ones that show it in all three looks into `target/slice/lens`, with a `<still>.compare.png` for each:
 `focus-near` and `focus-far` for depth of field, `exposure-window` and `exposure-doorway` for the exposure, `overcast` for a half storm, and `rooms-together-night` for the lamp rule.

@@ -1,22 +1,19 @@
-//! The camera's lens: Bevy's temporal resolve, depth of field and metering,
-//! switched by one component.
+//! The camera's lens: Bevy's temporal resolve and depth of field, switched by
+//! one component.
 //!
 //! A look writes [`AshlarLens`] and the plugin keeps the camera's Bevy
 //! components in step with it. What a camera had before the lens is
 //! remembered when the lens first changes it and put back when the lens lets
-//! go, so a game's own shadow filter, multisampling, depth of field or
-//! metering survive a lens that came and went.
+//! go, so a game's own shadow filter, multisampling or depth of field survive
+//! a lens that came and went.
 
 use bevy::{
     anti_alias::{fxaa::Fxaa, smaa::Smaa, taa::TemporalAntiAliasing},
-    camera::{Hdr, Projection},
+    camera::Projection,
     core_pipeline::prepass::{DepthPrepass, MotionVectorPrepass},
     ecs::query::QueryData,
     light::ShadowFilteringMethod,
-    post_process::{
-        auto_exposure::{AutoExposure, AutoExposureCompensationCurve, AutoExposurePlugin},
-        dof::{DepthOfField, DepthOfFieldMode, calculate_focal_length},
-    },
+    post_process::dof::{DepthOfField, DepthOfFieldMode, calculate_focal_length},
     prelude::*,
     render::camera::{MipBias, TemporalJitter},
     transform::TransformSystems,
@@ -24,10 +21,7 @@ use bevy::{
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::{
-    focus::{AshlarFocus, FARTHEST_FOCUS, eased},
-    metering::{AshlarMetering, MeteringMask},
-};
+use super::focus::{AshlarFocus, FARTHEST_FOCUS, eased};
 
 /// What a camera's lens does besides the film. Written by a look; the plugin
 /// turns it into Bevy's components, and takes away only what it put there.
@@ -43,8 +37,6 @@ pub struct AshlarLens {
     pub temporal: bool,
     /// Bevy's `DepthOfField` in Gaussian mode, or none.
     pub depth_of_field: AshlarDepthOfField,
-    /// Bevy's `AutoExposure`, bounded, or none.
-    pub metering: Option<AshlarMetering>,
 }
 
 impl AshlarLens {
@@ -52,7 +44,6 @@ impl AshlarLens {
     pub const OFF: Self = Self {
         temporal: false,
         depth_of_field: AshlarDepthOfField::OFF,
-        metering: None,
     };
 
     /// The temporal resolve alone.
@@ -66,15 +57,6 @@ impl AshlarLens {
     pub const fn with_depth_of_field(self, depth_of_field: AshlarDepthOfField) -> Self {
         Self {
             depth_of_field,
-            ..self
-        }
-    }
-
-    /// The same lens with `metering`.
-    #[must_use]
-    pub const fn with_metering(self, metering: AshlarMetering) -> Self {
-        Self {
-            metering: Some(metering),
             ..self
         }
     }
@@ -147,8 +129,8 @@ impl AshlarDepthOfField {
     }
 }
 
-/// While on a camera, focus and metering jump to their targets each frame:
-/// a still, a cut, a teleport.
+/// While on a camera, the focus jumps to its target each frame: a still, a
+/// cut, a teleport.
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct AshlarLensSettle;
 
@@ -160,15 +142,13 @@ struct LensTook {
     temporal: Option<TemporalTook>,
     /// Set while the lens's depth of field is on.
     depth_of_field: Option<DepthOfFieldTook>,
-    /// Set while the lens meters.
-    metering: Option<MeteringTook>,
     /// The lens these were last made for.
     applied: Option<AshlarLens>,
 }
 
 impl LensTook {
     fn is_empty(&self) -> bool {
-        self.temporal.is_none() && self.depth_of_field.is_none() && self.metering.is_none()
+        self.temporal.is_none() && self.depth_of_field.is_none()
     }
 }
 
@@ -189,15 +169,6 @@ struct DepthOfFieldTook {
     own: Option<DepthOfField>,
 }
 
-/// The camera's metering before the lens's, and the lens's curve.
-#[derive(Clone)]
-struct MeteringTook {
-    hdr: bool,
-    exposure: Option<AutoExposure>,
-    metering: AshlarMetering,
-    curve: Handle<AutoExposureCompensationCurve>,
-}
-
 /// The eased focal distance, `None` until the lens has focused.
 #[derive(Component, Clone, Copy, Debug, Default)]
 struct LensFocus(Option<f32>);
@@ -216,9 +187,6 @@ struct CameraParts {
     fxaa: Has<Fxaa>,
     smaa: Has<Smaa>,
     depth_of_field: Option<&'static DepthOfField>,
-    exposure: Option<&'static AutoExposure>,
-    hdr: Has<Hdr>,
-    settle: Has<AshlarLensSettle>,
     focus: Option<&'static AshlarFocus>,
     has_focus: Has<LensFocus>,
     projection: Option<&'static Projection>,
@@ -229,23 +197,15 @@ struct CameraParts {
 #[derive(Resource, Default)]
 struct LensRegistered;
 
-/// Adds Bevy's auto exposure, the mask, and the lens's systems, once.
+/// Adds the lens's systems, once.
 pub(super) fn build(app: &mut App) {
     if app.world().contains_resource::<LensRegistered>() {
         return;
     }
-    app.init_resource::<LensRegistered>()
-        .init_resource::<MeteringMask>();
-    // Bevy's plugin makes an asset type, so it wants the asset server; an
-    // app with none has no renderer to meter for.
-    if app.world().contains_resource::<AssetServer>()
-        && !app.is_plugin_added::<AutoExposurePlugin>()
-    {
-        app.add_plugins(AutoExposurePlugin);
-    }
+    app.init_resource::<LensRegistered>();
     app.add_systems(
         PostUpdate,
-        (sync_lens, follow_focus, settle_metering)
+        (sync_lens, follow_focus)
             .chain()
             .after(TransformSystems::Propagate),
     );
@@ -258,30 +218,21 @@ fn sync_lens(
     lenses: Query<(Ref<AshlarLens>, CameraParts)>,
     bare: Query<CameraParts, Without<AshlarLens>>,
     mut removed: RemovedComponents<AshlarLens>,
-    mut curves: Option<ResMut<Assets<AutoExposureCompensationCurve>>>,
-    mask: Option<Res<MeteringMask>>,
 ) {
-    let mask = mask.map(|mask| mask.0.clone()).unwrap_or_default();
     for (lens, parts) in &lenses {
         if lens.is_changed() {
-            apply(&mut commands, &lens, &parts, curves.as_deref_mut(), &mask);
+            apply(&mut commands, &lens, &parts);
         }
     }
     for entity in removed.read() {
         if let Ok(parts) = bare.get(entity) {
-            apply(&mut commands, &AshlarLens::OFF, &parts, None, &mask);
+            apply(&mut commands, &AshlarLens::OFF, &parts);
         }
     }
 }
 
 /// Makes `parts`'s camera draw `lens`.
-fn apply(
-    commands: &mut Commands,
-    lens: &AshlarLens,
-    parts: &CameraPartsItem,
-    curves: Option<&mut Assets<AutoExposureCompensationCurve>>,
-    mask: &Handle<Image>,
-) {
+fn apply(commands: &mut Commands, lens: &AshlarLens, parts: &CameraPartsItem) {
     // A lens written again with the same value is not a change: a look that
     // writes its lens every frame must not reset the history every frame.
     if parts.took.is_some_and(|took| took.applied == Some(*lens)) {
@@ -293,7 +244,6 @@ fn apply(
     };
     apply_temporal(&mut camera, lens, parts, &mut took);
     apply_depth_of_field(&mut camera, lens, parts, &mut took);
-    apply_metering(&mut camera, lens, parts, &mut took, curves, mask);
     if !parts.has_focus {
         camera.insert(LensFocus::default());
     }
@@ -398,67 +348,7 @@ fn apply_depth_of_field(
     }
 }
 
-/// Metering on, with a new curve if it changed, or off.
-fn apply_metering(
-    camera: &mut EntityCommands,
-    lens: &AshlarLens,
-    parts: &CameraPartsItem,
-    took: &mut LensTook,
-    curves: Option<&mut Assets<AutoExposureCompensationCurve>>,
-    mask: &Handle<Image>,
-) {
-    match (lens.metering, curves) {
-        (Some(metering), Some(curves)) => {
-            let curve = match &took.metering {
-                Some(before) if before.metering == metering => Some(before.curve.clone()),
-                _ => match metering.curve() {
-                    Ok(curve) => Some(curves.add(curve)),
-                    Err(error) => {
-                        warn_once(
-                            &WARNED_CURVE,
-                            &format!("an AshlarMetering's curve was refused by Bevy: {error}"),
-                        );
-                        None
-                    }
-                },
-            };
-            if let Some(curve) = curve {
-                let (hdr, exposure) = took.metering.as_ref().map_or_else(
-                    || (parts.hdr, parts.exposure.cloned()),
-                    |before| (before.hdr, before.exposure.clone()),
-                );
-                camera.insert(metering.auto_exposure(curve.clone(), mask.clone(), parts.settle));
-                took.metering = Some(MeteringTook {
-                    hdr,
-                    exposure,
-                    metering,
-                    curve,
-                });
-            }
-        }
-        (Some(_), None) => {
-            warn_once(
-                &WARNED_ASSETS,
-                "an AshlarLens meters in an app with no asset server; it is left unmetered",
-            );
-        }
-        (None, _) => {
-            if let Some(before) = took.metering.take() {
-                match before.exposure {
-                    Some(own) => camera.insert(own),
-                    None => camera.remove::<AutoExposure>(),
-                };
-                if !before.hdr {
-                    camera.remove::<Hdr>();
-                }
-            }
-        }
-    }
-}
-
 static WARNED_ANTI_ALIAS: AtomicBool = AtomicBool::new(false);
-static WARNED_CURVE: AtomicBool = AtomicBool::new(false);
-static WARNED_ASSETS: AtomicBool = AtomicBool::new(false);
 
 /// Logs `message` the first time `flag` is passed, and never again.
 fn warn_once(flag: &AtomicBool, message: &str) {
@@ -533,32 +423,6 @@ fn follow_focus(
         );
         if !same_depth_of_field(&depth_of_field, &wanted) {
             *depth_of_field = wanted;
-        }
-    }
-}
-
-/// Gives a metering camera its look's speeds, or Bevy's at once while it
-/// settles.
-fn settle_metering(
-    mut cameras: Query<(
-        &AshlarLens,
-        &LensTook,
-        &mut AutoExposure,
-        Has<AshlarLensSettle>,
-    )>,
-) {
-    for (lens, took, mut exposure, settle) in &mut cameras {
-        let (Some(metering), Some(_)) = (lens.metering, took.metering.as_ref()) else {
-            continue;
-        };
-        let (brighten, darken, distance) = metering.speeds(settle);
-        if exposure.speed_brighten.to_bits() != brighten.to_bits()
-            || exposure.speed_darken.to_bits() != darken.to_bits()
-            || exposure.exponential_transition_distance.to_bits() != distance.to_bits()
-        {
-            exposure.speed_brighten = brighten;
-            exposure.speed_darken = darken;
-            exposure.exponential_transition_distance = distance;
         }
     }
 }

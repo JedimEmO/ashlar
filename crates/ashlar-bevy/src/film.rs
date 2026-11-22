@@ -1,6 +1,6 @@
 //! The camera's lens and film: grain, a vignette and a colour fringe in one
-//! full-screen pass, and the lens that turns on Bevy's temporal resolve, depth
-//! of field and metering.
+//! full-screen pass, and the lens that turns on Bevy's temporal resolve and
+//! depth of field.
 //!
 //! A clean render of a lit room is sharper and quieter than anything a lens and
 //! an emulsion make of it, and that reads as sterile before it reads as wrong.
@@ -21,10 +21,8 @@
 //!
 //! [`AshlarLens`] is the rest of the lens. It is written by a look, and the
 //! plugin turns it into Bevy's components: `TemporalAntiAliasing` with the
-//! temporal shadow filter, `DepthOfField` in Gaussian mode focused by
-//! [`AshlarFocus`], and `AutoExposure` bounded by [`AshlarMetering`] to a
-//! fraction of a stop around the exposure the camera already has. It takes
-//! away only what it put there.
+//! temporal shadow filter, and `DepthOfField` in Gaussian mode focused by
+//! [`AshlarFocus`]. It takes away only what it put there.
 //!
 //! The grain is value noise, hashes of a lattice and a frame number blended
 //! smoothly between them, with no noise texture, so it has no square cells. With [`AshlarClock`] in the app, which `AshlarPlugin` adds, the
@@ -38,25 +36,16 @@
 //! [`AshlarPlugin`](crate::baked::AshlarPlugin) adds [`AshlarFilmPlugin`]. With
 //! no camera carrying the components, nothing is drawn.
 //!
-//! A camera with a temporal lens, gentle depth of field and metering, and a
-//! film with a trace of grain and fringe:
+//! A camera with a temporal lens and gentle depth of field, and a film with a
+//! trace of grain and fringe:
 //!
 //! ```
-//! use ashlar_bevy::film::{AshlarDepthOfField, AshlarFilm, AshlarLens, AshlarMetering};
+//! use ashlar_bevy::film::{AshlarDepthOfField, AshlarFilm, AshlarLens};
 //! use bevy::prelude::*;
 //!
-//! let metering = AshlarMetering {
-//!     reference: -2.5,
-//!     share: 0.5,
-//!     darker: 1.0,
-//!     brighter: 0.5,
-//!     speed: [2.0, 1.0],
-//! };
 //! let camera = (
 //!     Camera3d::default(),
-//!     AshlarLens::TEMPORAL
-//!         .with_depth_of_field(AshlarDepthOfField::new(0.0025, 0.006))
-//!         .with_metering(metering),
+//!     AshlarLens::TEMPORAL.with_depth_of_field(AshlarDepthOfField::new(0.0025, 0.006)),
 //!     AshlarFilm::new(0.02, 1.5, 0.2, 0.55).with_fringe(0.0016),
 //! );
 //! # let _ = camera;
@@ -64,11 +53,9 @@
 
 mod focus;
 mod lens;
-mod metering;
 
 pub use focus::{AshlarFocus, FARTHEST_FOCUS, FOCUS_SECONDS, HOLD_SECONDS, NEAREST_FOCUS};
 pub use lens::{AshlarDepthOfField, AshlarLens, AshlarLensSettle};
-pub use metering::AshlarMetering;
 
 use bevy::{
     anti_alias::{contrast_adaptive_sharpening::cas, fxaa::fxaa, smaa::smaa},
@@ -191,13 +178,11 @@ impl FullscreenMaterial for AshlarFilm {
 }
 
 /// Registers the film pass and the lens: `FullscreenMaterialPlugin::<AshlarFilm>`,
-/// the shader, the frame counter, Bevy's `AutoExposurePlugin` when nobody has
-/// added it, the metering mask, and the systems that keep a camera's Bevy
+/// the shader, the frame counter, and the systems that keep a camera's Bevy
 /// components in step with its [`AshlarLens`] and [`AshlarFocus`].
 ///
 /// Adding it twice, or beside a game that added the material plugin itself,
-/// is harmless. A game that adds `AutoExposurePlugin` itself must add it before
-/// this plugin, since Bevy refuses a second one.
+/// is harmless.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AshlarFilmPlugin;
 
@@ -218,10 +203,8 @@ impl Plugin for AshlarFilmPlugin {
     }
 
     /// The shader is inserted in `finish`, for the sky's reason: an app with
-    /// no `Assets<Shader>` has no renderer to need one. The metering mask is
-    /// made there too, once an `Assets<Image>` exists.
+    /// no `Assets<Shader>` has no renderer to need one.
     fn finish(&self, app: &mut App) {
-        metering::make_mask(app);
         let Some(mut shaders) = app.world_mut().get_resource_mut::<Assets<Shader>>() else {
             return;
         };

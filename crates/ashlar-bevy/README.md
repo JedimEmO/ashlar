@@ -208,8 +208,8 @@ has the design and what it costs.
 `AshlarLens` on a camera is written by a look and turned into Bevy's own
 components: `TemporalAntiAliasing` with the temporal shadow filter, Gaussian
 `DepthOfField` sized by `AshlarDepthOfField` as a share of the frame and focused
-by the `AshlarFocus` the game writes, and `AutoExposure` bounded by
-`AshlarMetering`. What it changes on the camera it puts back when it goes. On a
+by the `AshlarFocus` the game writes. What it changes on the camera it puts
+back when it goes. On a
 temporal camera every cooked piece, strand and the sky write true motion
 vectors, particles are drawn after the resolve, and the haze's dither moves
 with the frame.

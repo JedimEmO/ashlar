@@ -1,6 +1,6 @@
 //! The slice's lens, headless under `MinimalPlugins` with no cooked files:
-//! what each look asks of the lens, where the lens focuses, how a storm
-//! softens the sun, and how the metering's reference follows the night.
+//! what each look asks of the lens, where the lens focuses, and how a storm
+//! softens the sun.
 use std::time::Duration;
 
 use ashlar_bevy::{
@@ -85,7 +85,7 @@ fn looking(hour: f32, level: f32) -> (App, Entity) {
 }
 
 /// The table the looks are tuned to: temporal in every look, depth of field
-/// and metering only in `soft` and `heavy`, softer shadows and more fringe as
+/// only in `soft` and `heavy`, softer shadows and more fringe as
 /// the looks go on, and the bloom stretched only in `heavy`.
 #[test]
 fn every_look_has_its_lens() {
@@ -105,30 +105,6 @@ fn every_look_has_its_lens() {
     assert_eq!(
         heavy.lens.lens.depth_of_field,
         AshlarDepthOfField::new(0.005, 0.012)
-    );
-
-    // Metering is cut: no look meters, and the numbers it was built with
-    // are kept beside the looks.
-    for look in [&plain, &soft, &heavy] {
-        assert!(look.lens.lens.metering.is_none(), "{}", look.name);
-    }
-    let [soft_metering, heavy_metering] = [look::SOFT_METERING, look::HEAVY_METERING];
-    assert_eq!(
-        [
-            soft_metering.share,
-            soft_metering.darker,
-            soft_metering.brighter
-        ],
-        [0.5, 1.0, 0.5]
-    );
-    assert_eq!(soft_metering.speed, [2.0, 1.0]);
-    assert_eq!(
-        [
-            heavy_metering.share,
-            heavy_metering.darker,
-            heavy_metering.brighter
-        ],
-        [0.35, 0.75, 0.35]
     );
 
     assert_eq!(
@@ -160,12 +136,6 @@ fn every_look_has_its_lens() {
         ],
         [1.0, 1.0, 1.25]
     );
-    // The night's reference is darker than the day's.
-    for look in [&soft, &heavy] {
-        let [day, night] = look.lens.metering_reference;
-        assert!(night < day, "{}", look.name);
-    }
-
     // The handheld tier draws no lens and no soft shadows, whatever the look.
     for look in [&plain, &soft, &heavy] {
         let (lens, film) = look::lens_for(look, LensParts::ALL, true);
@@ -334,35 +304,4 @@ fn a_storm_softens_the_sun_before_it_drops_it() {
         app.update();
     }
     assert_eq!(sun_softness(&mut app), (None, true));
-}
-
-/// The metering's reference is the look's by day and its darker one by night,
-/// so the metering does not lift the night. No look meters now, so this puts
-/// `soft`'s cut metering back on `soft` to hold the mechanism.
-#[test]
-fn the_metering_reference_darkens_by_night() {
-    let reference = |hour: f32| {
-        let (mut app, camera) = looking(hour, 0.0);
-        {
-            let mut looks = app.world_mut().resource_mut::<look::Looks>();
-            let current = looks.current;
-            let soft = &mut looks.all[current];
-            soft.lens.lens = soft.lens.lens.with_metering(look::SOFT_METERING);
-        }
-        for _ in 0..3 {
-            app.update();
-        }
-        let lens = *app.world().get::<AshlarLens>(camera).expect("a lens");
-        lens.metering.expect("soft meters").reference
-    };
-    let [day, night] = LensLook::SOFT.metering_reference;
-    assert!((reference(12.0) - day).abs() < 1e-5);
-    assert!((reference(23.0) - night).abs() < 1e-5);
-    // Half way into the dusk, in 32nds.
-    let metered = LensLook {
-        lens: LensLook::SOFT.lens.with_metering(look::SOFT_METERING),
-        ..LensLook::SOFT
-    };
-    let middle = metered.lens_at(0.5).metering.expect("metered").reference;
-    assert!((middle - f32::midpoint(day, night)).abs() < 1e-5);
 }

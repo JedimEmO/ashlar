@@ -22,8 +22,8 @@
 //! flying: the loading screen and every still see the plain eye.
 //!
 //! [`aim_focus`] then points the lens: its focus is what the crosshair's ray
-//! meets, and while the player is not in control, as in a still, focus and
-//! metering jump to where they are going instead of easing there.
+//! meets, and while the player is not in control, as in a still, the focus
+//! jumps to where it is going instead of easing there.
 //!
 //! There is no sound. [`Footfall`] is written on every footfall, for an audio
 //! module to hang a step on later.
