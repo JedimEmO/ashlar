@@ -1142,6 +1142,18 @@ fn browser_surfaces(world: &mut World) {
                 &AshlarAtmosphere::default(),
             ));
     world.spawn((Mesh3d(meshes[2].clone()), MeshMaterial3d(sky)));
+    // The station's sky, which every camera of both tiers sees as it sees
+    // the atmosphere's.
+    let space = ashlar_bevy::space::AshlarSpace {
+        planet: Some(ashlar_bevy::space::AshlarPlanet::default()),
+        ..default()
+    };
+    let space = world
+        .resource_mut::<Assets<ashlar_bevy::space::AshlarSpaceSkyMaterial>>()
+        .add(ashlar_bevy::space::AshlarSpaceSkyMaterial::from_space(
+            &space,
+        ));
+    world.spawn((Mesh3d(meshes[2].clone()), MeshMaterial3d(space)));
     #[cfg(feature = "strands")]
     strand_surfaces(world);
 }
@@ -1751,6 +1763,10 @@ fn every_ashlar_pipeline_validates_and_writes_wgsl() {
             "on {device_name}, the frame draws less than it should:\n{}",
             unlit.join("\n")
         );
+        assert!(
+            draws_shader(&app, "ashlar/space.wgsl"),
+            "on {device_name}, no pipeline drew the space dome"
+        );
         write_ashlar_stages(&app, dump.as_deref(), &mut written);
     }
 
@@ -1798,6 +1814,9 @@ fn every_ashlar_pipeline_validates_and_writes_wgsl() {
         "ashlar/anti_tiling.wgsl vertex MOTION_VECTOR_PREPASS",
         "ashlar/sky.wgsl vertex PREPASS_PIPELINE",
         "ashlar/sky.wgsl fragment MOTION_VECTOR_PREPASS",
+        "ashlar/space.wgsl fragment",
+        "ashlar/space.wgsl vertex PREPASS_PIPELINE",
+        "ashlar/space.wgsl fragment MOTION_VECTOR_PREPASS",
     ] {
         assert!(
             written.seen.contains(wanted),
@@ -1824,6 +1843,29 @@ fn every_ashlar_pipeline_validates_and_writes_wgsl() {
         written.stages,
         written.refused.join("\n")
     );
+}
+
+/// Whether a render pipeline of `app` whose fragment stage runs the shader at
+/// `path` compiled.
+fn draws_shader(app: &App, path: &str) -> bool {
+    use bevy::render::render_resource::CachedPipelineState;
+
+    let shaders = app.world().resource::<Assets<Shader>>();
+    let render = app.sub_app(RenderApp).world();
+    render
+        .resource::<PipelineCache>()
+        .pipelines()
+        .any(|pipeline| {
+            let PipelineDescriptor::RenderPipelineDescriptor(descriptor) = &pipeline.descriptor
+            else {
+                return false;
+            };
+            descriptor.fragment.as_ref().is_some_and(|fragment| {
+                shaders
+                    .get(fragment.shader.id())
+                    .is_some_and(|shader| shader.path == path)
+            }) && matches!(pipeline.state, CachedPipelineState::Ok(_))
+        })
 }
 
 /// Ashlar's plugin and the strand wind's, which a game with strands adds

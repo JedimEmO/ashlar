@@ -720,6 +720,8 @@ impl Plugin for AshlarPlugin {
         // Every cooked surface draws through `AshlarSurfaceMaterial` (`AntiTilingPlugin`).
         app.add_plugins(crate::anti_tiling::AntiTilingPlugin);
         app.add_plugins(crate::environment::AtmospherePlugin);
+        // Nothing draws until a game spawns `space_dome_bundle`.
+        app.add_plugins(crate::space::AshlarSpacePlugin);
         // Nothing runs until a camera carries an `AshlarFilm`.
         app.add_plugins(crate::film::AshlarFilmPlugin);
         // The clock the particles, the grain and a game's flicker step by;

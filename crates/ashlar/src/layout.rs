@@ -54,6 +54,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use glam::{DQuat, DVec2, DVec3};
 use serde::{Deserialize, Serialize};
 
+pub(crate) use self::furnish::face_ring;
 pub use self::furnish::{furnish_rooms, rooms_of, with_furniture};
 pub use self::graph::{LinkKind, RoomEnd, RoomGraph, RoomLink, room_graph};
 pub use self::houses::{HouseSize, cottage_facade, seeded_house};
@@ -585,6 +586,9 @@ pub struct GeneratedBuilding {
     pub frame: Pose,
     /// What the solver decided.
     pub report: LayoutReport,
+    /// The plan the building was compiled from, in the building's frame, with the dress
+    /// that fitted.
+    pub plan: Floorplan,
 }
 
 fn refuse(path: impl Into<String>, reason: impl Into<String>) -> ValidationError {
@@ -1200,13 +1204,13 @@ pub fn generate(spec: &LotSpec) -> Result<GeneratedBuilding, ValidationError> {
     // A wall refuses dress it has no room for: a leaf that would meet the next wall, curtains
     // or shutters with no wall beside a jamb. Give up that piece and try again.
     let mut retries = 0;
-    let mut builder = loop {
+    let (mut builder, plan) = loop {
         let mut attempt = plan.clone();
         for storey in &storey_plans {
             attempt = attempt.storey(storey.clone());
         }
-        match attempt.into_builder() {
-            Ok(builder) => break builder,
+        match attempt.clone().into_builder() {
+            Ok(builder) => break (builder, attempt),
             Err(error)
                 if dress.is_some()
                     && retries < DRESS_RETRIES
@@ -1393,6 +1397,7 @@ pub fn generate(spec: &LotSpec) -> Result<GeneratedBuilding, ValidationError> {
         building,
         frame,
         report,
+        plan,
     })
 }
 

@@ -691,6 +691,12 @@ impl Studio {
     /// the definition's constants is exactly what the textured case must not be
     /// able to pass on.
     fn draw(&mut self) -> Frame {
+        Frame::of(&self.draw_image())
+    }
+
+    /// [`Studio::draw`]'s image, whatever its size: a case that draws into a
+    /// target of its own reads it whole.
+    fn draw_image(&mut self) -> Image {
         // What `App::run` does before its first frame and `App::update` does
         // not. `RenderPlugin` opens the adapter in `finish`, so without this
         // there is no `RenderDevice` in either world and the first update dies
@@ -738,7 +744,7 @@ impl Studio {
             .clone()
             .unwrap_or_else(|| panic!("no frame came back from the target in {frames} frames"));
         println!("  drew in {frames} frames");
-        Frame::of(&captured)
+        captured
     }
 
     /// Stop the case on the first thing wgpu refused; see [`Refused`].
@@ -4138,6 +4144,175 @@ fn atmosphere_sky_dome_shifts_between_midday_sunset_and_night_on_gpu() {
     assert!(
         (1.8..=2.2).contains(&stop),
         "a camera stopped down by one must halve the sky: day={day_sky} vs dim={dim_sky}"
+    );
+}
+
+/// The space dome's frame, wider than the studio's square, as a game's is.
+const SPACE_FRAME: [u32; 2] = [256, 160];
+
+/// The space dome drawn once into a [`SPACE_FRAME`] target at a 65° field,
+/// looking at the middle of a planet lit from `+X`, with nothing else in the
+/// scene: the frame's luma, row by row.
+fn space_frame() -> Vec<f32> {
+    use ashlar_bevy::space::{
+        AshlarPlanet, AshlarSpace, AshlarSpacePlugin, AshlarSpaceSkyMaterial, space_dome_bundle,
+    };
+
+    let space = AshlarSpace {
+        sun: Vec3::X,
+        planet: Some(AshlarPlanet {
+            centre: Vec3::NEG_Z,
+            ..AshlarPlanet::default()
+        }),
+        ..AshlarSpace::default()
+    };
+    let mut studio = Studio::open(Rig::motion());
+    let target =
+        studio
+            .app
+            .world_mut()
+            .resource_mut::<Assets<Image>>()
+            .add(Image::new_target_texture(
+                SPACE_FRAME[0],
+                SPACE_FRAME[1],
+                TextureFormat::Rgba8UnormSrgb,
+                None,
+            ));
+    studio
+        .app
+        .insert_resource(Target(target))
+        .add_plugins(AshlarSpacePlugin)
+        .add_systems(
+            PostStartup,
+            move |mut commands: Commands,
+                  mut meshes: ResMut<Assets<Mesh>>,
+                  mut skies: ResMut<Assets<AshlarSpaceSkyMaterial>>,
+                  mut cameras: Query<(&mut Transform, &mut Projection), With<Camera3d>>| {
+                for (mut transform, mut projection) in &mut cameras {
+                    *projection = Projection::Perspective(PerspectiveProjection {
+                        fov: 65f32.to_radians(),
+                        near: 0.1,
+                        ..default()
+                    });
+                    *transform = Transform::default().looking_to(Vec3::NEG_Z, Vec3::Y);
+                }
+                commands.spawn(space_dome_bundle(&mut meshes, &mut skies, &space));
+            },
+        );
+    let image = studio.draw_image();
+    let errors = studio.pipeline_errors();
+    assert!(
+        errors.is_empty(),
+        "space dome pipelines failed:\n{}",
+        errors.join("\n")
+    );
+    assert_eq!(
+        (image.width(), image.height()),
+        (SPACE_FRAME[0], SPACE_FRAME[1])
+    );
+    let data = image
+        .data
+        .as_ref()
+        .expect("a captured frame carries its bytes");
+    if let Some(directory) = std::env::var_os("ASHLAR_DRAW_STILLS") {
+        let directory = std::path::PathBuf::from(directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        image::RgbaImage::from_raw(SPACE_FRAME[0], SPACE_FRAME[1], data.clone())
+            .unwrap()
+            .save(directory.join("space-dome.png"))
+            .unwrap();
+    }
+    data.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|texel| {
+            luma([
+                linear_of(texel[0]),
+                linear_of(texel[1]),
+                linear_of(texel[2]),
+            ])
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "needs a GPU: `just draw`"]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "pixel coordinates in a frame 256 wide"
+)]
+fn the_space_dome_draws_stars_and_a_lit_planet() {
+    let lumas = space_frame();
+    assert_eq!(lumas, space_frame(), "two draws of the same sky differ");
+    let [width, height] = SPACE_FRAME.map(|side| side as usize);
+    let at = |x: usize, y: usize| lumas[y * width + x];
+    // The planet's disc: 0.48 rad round the middle of a 65° field.
+    let radius = 0.48_f32.tan() / 32.5_f32.to_radians().tan() * (height as f32) * 0.5;
+    let (cx, cy) = (width as f32 * 0.5, height as f32 * 0.5);
+    let off = |x: usize, y: usize| {
+        (
+            (x as f32 + 0.5 - cx) / radius,
+            (y as f32 + 0.5 - cy) / radius,
+        )
+    };
+    let mut planet = Vec::new();
+    let mut background = Vec::new();
+    let (mut lit, mut dark) = (Vec::new(), Vec::new());
+    for y in 0..height {
+        for x in 0..width {
+            let (u, v) = off(x, y);
+            let reach = u.hypot(v);
+            if reach < 0.9 {
+                planet.push(at(x, y));
+            } else if reach > 1.15 {
+                background.push(at(x, y));
+            }
+            if v.abs() < 0.3 && (0.55..0.85).contains(&u.abs()) {
+                if u > 0.0 {
+                    lit.push(at(x, y));
+                } else {
+                    dark.push(at(x, y));
+                }
+            }
+        }
+    }
+    let mean = |values: &[f32]| values.iter().sum::<f32>() / values.len().max(1) as f32;
+    let (planet, sky) = (mean(&planet), mean(&background));
+    let (lit, dark) = (mean(&lit), mean(&dark));
+    // A star pixel: over three times the background, and brighter than each
+    // of its eight neighbours.
+    let mut stars = 0;
+    for y in 1..height - 1 {
+        for x in 1..width - 1 {
+            let (u, v) = off(x, y);
+            let here = at(x, y);
+            if u.hypot(v) <= 1.15 || here <= 3.0 * sky {
+                continue;
+            }
+            let peak = (-1_isize..=1).all(|dy| {
+                (-1_isize..=1).all(|dx| {
+                    (dx == 0 && dy == 0)
+                        || at(x.wrapping_add_signed(dx), y.wrapping_add_signed(dy)) < here
+                })
+            });
+            stars += usize::from(peak);
+        }
+    }
+    println!(
+        "\nspace dome: planet {planet:.4}, background {sky:.5}, lit limb {lit:.4}, dark limb \
+         {dark:.4}, {stars} stars"
+    );
+    assert!(
+        planet >= 5.0 * sky,
+        "the planet {planet} does not stand out of the sky {sky}"
+    );
+    assert!(
+        stars >= 40,
+        "only {stars} isolated stars over three times the sky"
+    );
+    assert!(
+        dark < 0.3 * lit,
+        "the night limb {dark} is not under 0.3 of the day limb {lit}"
     );
 }
 

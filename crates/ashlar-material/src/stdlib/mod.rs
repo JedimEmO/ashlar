@@ -104,6 +104,7 @@ mod reference_support;
 mod render;
 mod rustic;
 mod scifi;
+mod station;
 mod surfaces;
 mod textiles;
 mod timber;
@@ -140,6 +141,10 @@ pub use reference_support::BRICK_TILE_METRES;
 pub use render::{damaged_plaster, lime_render, plaster};
 pub use rustic::{ROPE_TILE, WEATHERED_TILE, drystone, rope, straw, weathered_wood, wicker};
 pub use scifi::{adobe, desert_sand, hull_plating, tread_plate};
+pub use station::{
+    GRATING_TILE, HAZARD_TILE, PANEL_TILE, VIEWPORT_GLASS_TILE, deck_grating, hazard_paint,
+    station_panel, viewport_glass,
+};
 pub use surfaces::{
     ashlar_blocks, cast_cement, cut_limestone, dressed_stone, formed_concrete, paving_slabs,
     stone_cladding,
@@ -230,6 +235,10 @@ pub fn graphs() -> MaterialGraphLibrary {
         signage_ink(),
         hull_plating(),
         tread_plate(),
+        station_panel(),
+        deck_grating(),
+        hazard_paint(),
+        viewport_glass(),
         adobe(),
         desert_sand(),
         curtain_wall(),
@@ -330,11 +339,7 @@ pub fn materials() -> ashlar_surface::MaterialLibrary {
                         roughness: 1.0,
                         // A glazed pane is a dielectric whatever its map
                         // says; the renderer draws its metal as zero anyway.
-                        metallic: if key == "library:window-glass" {
-                            0.0
-                        } else {
-                            1.0
-                        },
+                        metallic: if is_pane(key) { 0.0 } else { 1.0 },
                         base_color: base_colour(key),
                         strands: match key.as_str() {
                             "library:grass" => Some(
@@ -449,19 +454,8 @@ pub fn materials() -> ashlar_surface::MaterialLibrary {
                             }),
                             _ => None,
                         },
-                        // The see-through pane of a building with rooms: a
-                        // dielectric drawn blended, glowing a lamp-lit room's
-                        // warmth from 40 m so a far pane takes over without a
-                        // jump in brightness.
-                        glazing: (key == "library:window-glass").then_some(
-                            ashlar_surface::GlazingProfile {
-                                tint: [0.88, 0.93, 0.91],
-                                opacity: 0.12,
-                                reflectance: 0.04,
-                                glow: [1.2, 0.8, 0.42],
-                                glow_from: 40.0,
-                            },
-                        ),
+                        // A see-through pane: a dielectric drawn blended.
+                        glazing: glazing(key),
                         // Four windows across and four up a repeat, which
                         // is how the graph lays them out.
                         window_lights: (key == "library:far-facade").then(|| {
@@ -487,10 +481,41 @@ pub const WINDOW_GLASS_COLOUR: [f32; 3] = [0.3, 0.3, 0.3];
 /// it is, but for the window glass. The pane's own colour covers an eighth of the view behind
 /// it; near white and lit by the sun, that reads as frosted glass from the street.
 fn base_colour(key: &str) -> [f32; 3] {
-    if key == "library:window-glass" {
+    if is_pane(key) {
         WINDOW_GLASS_COLOUR
     } else {
         [1.0; 3]
+    }
+}
+
+/// Whether `key` is a see-through pane the renderer draws blended.
+fn is_pane(key: &str) -> bool {
+    matches!(key, "library:window-glass" | "library:viewport-glass")
+}
+
+/// The glazing of the default definition of `key`, if it is a pane.
+///
+/// A building's window glows a lamp-lit room's warmth from 40 m, so a far
+/// pane takes over without a jump in brightness. A station viewport has
+/// space behind it and nothing to glow; its glass is a little thicker and
+/// greener at the edge.
+fn glazing(key: &str) -> Option<ashlar_surface::GlazingProfile> {
+    match key {
+        "library:window-glass" => Some(ashlar_surface::GlazingProfile {
+            tint: [0.88, 0.93, 0.91],
+            opacity: 0.12,
+            reflectance: 0.04,
+            glow: [1.2, 0.8, 0.42],
+            glow_from: 40.0,
+        }),
+        "library:viewport-glass" => Some(ashlar_surface::GlazingProfile {
+            tint: [0.8, 0.88, 0.87],
+            opacity: 0.1,
+            reflectance: 0.08,
+            glow: [0.0; 3],
+            glow_from: 40.0,
+        }),
+        _ => None,
     }
 }
 

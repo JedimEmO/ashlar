@@ -195,6 +195,7 @@ pub mod joints;
 pub mod levels;
 pub mod particles;
 pub mod portals;
+pub mod space;
 pub mod things;
 pub mod world;
 
@@ -239,6 +240,10 @@ pub mod prelude {
         SpawnShape,
     };
     pub use crate::portals::{NoPortalCulling, PortalCullingPlugin};
+    pub use crate::space::{
+        AshlarPlanet, AshlarSpace, AshlarSpaceDome, AshlarSpacePlugin, AshlarSpaceSkyMaterial,
+        AshlarSpaceUniform, space_dome_bundle, space_environment_cubemap, space_environment_light,
+    };
     pub use crate::things::{
         AshlarSystems, AshlarThing, AshlarThingReach, AshlarThingSockets, AshlarThingSpawned,
         AshlarThings,

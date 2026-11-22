@@ -77,6 +77,7 @@ mod walls;
 use self::dress::LeafPlan;
 use self::walls::{FaceEdge, WallEnds};
 use crate::footprint::{clean_ring, ring_area, ring_is_simple, rings_overlap};
+use crate::furnish::{FurnishRoom, RoomKind, RoomOpening};
 use crate::retriangulate::signed_area_2d;
 use crate::{
     Building, BuildingBuilder, CardinalFace, Collision, Element, FaceSlots, Geometry, Instance,
@@ -1083,6 +1084,104 @@ impl Floorplan {
     /// [`BuildingBuilder::build`].
     pub fn build(self) -> Result<Building, ValidationError> {
         self.into_builder()?.build()
+    }
+
+    /// Every room of every storey as the furnisher and the dressing steps
+    /// read it: the room's wall-face ring, counter-clockwise; its storey's
+    /// elevation and clear height; [`RoomKind::from_id`] of its id; its
+    /// storey's merge group; and every door and window on it as a
+    /// [`RoomOpening`] with its inward normal, sill and head. `swing` is the
+    /// hinge point of a [`DoorLeaf`] that swings into the room, and `None`
+    /// otherwise.
+    ///
+    /// These are the rings and openings [`layout::rooms_of`](crate::layout::rooms_of)
+    /// gives a generated house, so a hand-written plan is furnished and
+    /// dressed the way a generated one is. Override `kind` afterwards when an
+    /// id does not say what a room is for.
+    ///
+    /// # Errors
+    ///
+    /// What [`Self::build`] refuses, at the same paths, since the hinges are
+    /// read from the built leaves.
+    pub fn furnishing_rooms(&self) -> Result<Vec<FurnishRoom>, ValidationError> {
+        let building = self.clone().build()?;
+        let hinge = |door: &str| {
+            building.recipe().instances.iter().find_map(|instance| {
+                let joint = building.part(&instance.part)?.joint(door)?;
+                let at = instance.pose.transform_point(joint.frame.translation);
+                Some(DVec2::new(at.x, at.z))
+            })
+        };
+        let half = self.partition_wall_thickness * 0.5;
+        let mut rooms = Vec::new();
+        for storey in &self.storeys {
+            let rings: Vec<Vec<DVec2>> = storey
+                .rooms
+                .iter()
+                .map(|room| {
+                    let ring: Vec<DVec2> = room.polygon.iter().copied().map(DVec2::from).collect();
+                    if signed_area_2d(&ring) < 0.0 {
+                        ring.into_iter().rev().collect()
+                    } else {
+                        ring
+                    }
+                })
+                .collect();
+            for (i, room) in storey.rooms.iter().enumerate() {
+                let others: Vec<Vec<DVec2>> = (0..rings.len())
+                    .filter(|&j| j != i)
+                    .map(|j| rings[j].clone())
+                    .collect();
+                let face = crate::layout::face_ring(&rings[i], &others, half);
+                let mut openings = Vec::new();
+                for door in &storey.doors {
+                    let at = DVec2::from(door.at);
+                    let Some(inward) = inward_at(&rings[i], at) else {
+                        continue;
+                    };
+                    let shared = others.iter().any(|other| inward_at(other, at).is_some());
+                    let depth = if shared { half } else { 0.0 };
+                    let swing = door
+                        .leaf
+                        .as_ref()
+                        .and_then(|_| hinge(&door.id))
+                        .filter(|pivot| !shared || (*pivot - at).dot(inward) > 0.0);
+                    openings.push(RoomOpening {
+                        door: true,
+                        at: (at + inward * depth).to_array(),
+                        width: door.width,
+                        inward: inward.to_array(),
+                        sill: 0.0,
+                        head: door.height,
+                        swing: swing.map(|pivot| pivot.to_array()),
+                    });
+                }
+                for window in &storey.windows {
+                    let Some(inward) = inward_at(&rings[i], DVec2::from(window.at)) else {
+                        continue;
+                    };
+                    openings.push(RoomOpening {
+                        door: false,
+                        at: window.at,
+                        width: window.width,
+                        inward: inward.to_array(),
+                        sill: window.sill_height,
+                        head: window.sill_height + window.height,
+                        swing: None,
+                    });
+                }
+                rooms.push(FurnishRoom {
+                    id: room.id.clone(),
+                    kind: RoomKind::from_id(&room.id),
+                    group: Some(storey.id.clone()),
+                    ring: face.iter().map(DVec2::to_array).collect(),
+                    floor: storey.elevation,
+                    height: storey.clear_height,
+                    openings,
+                });
+            }
+        }
+        Ok(rooms)
     }
 
     /// The `z` of a wall's face away from its front room, and its thickness.
@@ -2738,6 +2837,19 @@ fn polygon_bounds(poly: &[[f64; 2]]) -> (DVec2, DVec2) {
 fn rect_of(poly: &[[f64; 2]]) -> [f64; 4] {
     let (min_pt, max_pt) = polygon_bounds(poly);
     [min_pt.x, min_pt.y, max_pt.x, max_pt.y]
+}
+
+/// The unit normal into a counter-clockwise `ring` at a point on one of its
+/// edges, or `None` when the point lies on none.
+fn inward_at(ring: &[DVec2], point: DVec2) -> Option<DVec2> {
+    let count = ring.len();
+    (0..count).find_map(|k| {
+        let (from, to) = (ring[k], ring[(k + 1) % count]);
+        let along = to - from;
+        let share = ((point - from).dot(along) / along.length_squared()).clamp(0.0, 1.0);
+        (point.distance(from + along * share) < 1e-6)
+            .then(|| DVec2::new(-along.y, along.x).normalize())
+    })
 }
 
 /// Whether two rectangles share an area, not just an edge or a corner.

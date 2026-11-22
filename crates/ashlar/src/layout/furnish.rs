@@ -61,9 +61,9 @@ fn fnv(text: &str) -> u64 {
 }
 
 /// A room's ring of wall faces from its room line: an edge shared with another room of the
-/// storey is a partition, and its face stands half a partition in; an exterior edge is the
-/// face already. Where one runs on from the other in a straight line, the face steps.
-fn face_ring(ring: &[DVec2], others: &[Vec<DVec2>]) -> Vec<DVec2> {
+/// storey is a partition, and its face stands `half` in, half the partition's thickness; an
+/// exterior edge is the face already. Where one runs on from the other in a straight line, the face steps.
+pub(crate) fn face_ring(ring: &[DVec2], others: &[Vec<DVec2>], half: f64) -> Vec<DVec2> {
     let n = ring.len();
     // Every edge split at any other room's corner lying on it.
     let mut points = Vec::new();
@@ -93,11 +93,7 @@ fn face_ring(ring: &[DVec2], others: &[Vec<DVec2>]) -> Vec<DVec2> {
                 let o = other.len();
                 (0..o).any(|j| segment_distance(middle, other[j], other[(j + 1) % o]) < 1e-6)
             });
-            (
-                a,
-                (b - a).normalize(),
-                if shared { PARTITION * 0.5 } else { 0.0 },
-            )
+            (a, (b - a).normalize(), if shared { half } else { 0.0 })
         })
         .collect();
     // Join pieces in line at one depth.
@@ -168,7 +164,7 @@ pub fn rooms_of(generated: &GeneratedBuilding) -> Vec<FurnishRoom> {
                 .filter(|(j, other)| *j != i && other.storey == room.storey)
                 .map(|(j, _)| rings[j].clone())
                 .collect();
-            let face = face_ring(&rings[i], &others);
+            let face = face_ring(&rings[i], &others, PARTITION * 0.5);
             let mut openings = Vec::new();
             for door in &report.doors {
                 let side = if door.rooms[0].as_deref() == Some(room.id.as_str()) {
