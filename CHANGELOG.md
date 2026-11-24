@@ -12,6 +12,16 @@ been released yet, so this section is the whole story so far.
 
 ### Changed
 
+- **Bevy 0.20** (2026-11-24, ADR 0021). Breaking changes first, each with what replaces it.
+  - `ashlar-bevy` is the Bevy 0.20 adapter, and the workspace's rust-version is 1.97.1. A game on Bevy 0.19 stays on the commit before this one.
+  - A camera that draws a stained pane needs `bevy::pbr::ScreenSpaceTransmission`, which Bevy 0.19 gave every `Camera3d`. `ashlar-bevy` logs once when a pane meets a camera without it.
+  - The shader text constants are WESL and renamed: `environment::SKY_WGSL` is `SKY_WESL`, `film::FILM_WGSL` is `FILM_WESL`, `space::SPACE_WGSL` is `SPACE_WESL` and the particles' `DRAW_WGSL` is `DRAW_WESL`. The shaders register as `ashlar/sky.wesl`, `ashlar/space.wesl`, `ashlar/film.wesl`, `ashlar/particles/draw.wesl`, `ashlar/anti_tiling.wesl`, `ashlar/impostor.wesl` and `ashlar/strand-wind/<stage>.wesl`; `ashlar/particles/simulate.wgsl` is unchanged.
+  - `ashlar_material::wgsl::Shader::module` is WESL: it opens with `import bevy_pbr::` and names its bind group `constants::MATERIAL_BIND_GROUP`. `core` and `standalone` are unchanged.
+  - `environment::SHADOW_BLOCKER_PATCH` is anchored on Bevy 0.20.1's `shadow_sampling.wesl`, and `haze::FOG_SHADER_ERODE` names `package::render::mesh_view_bindings`.
+  - `strands::GpuStrandRoot::words` is added; the roots are uploaded as eight `u32` each.
+  - The cooked building, world, material and impostor formats are unchanged.
+  - Measured on the release game against 0.19.1: all 95 tour stills within a mean of 0.99 of 255, and the frame 2 to 3 ms slower in the near views, unexplained.
+
 - **The station: a second place, a space station, in the template and the sci-fi kit's first lit rooms** (2026-11-22, ADR 0020). Breaking changes first, each with what replaces it.
   - `ashlar::layout::GeneratedBuilding` has a public field `plan: Floorplan`, the plan the building was compiled from. A struct literal gives it.
   - In the template's game, `Options` and `SlicePlugin` have a `place: Place`, and `Fixture` has `fault` and `gain`. `FixtureKind` has `Strip`, `Panel`, `Glow`, `Guide` and `Grow`, `LampLook` has `grow`, `station_dark_ev` and `station_dark_bounce`, `AirLook` has `haze_station` and `light_station`, `RoomLight` has `structure`, and `play::stills::Stage` has `airlock`. A `match` on the kind and a struct literal of any of these must give them.

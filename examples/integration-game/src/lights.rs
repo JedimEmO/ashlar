@@ -1108,7 +1108,7 @@ pub const RIM_SPOKES: u32 = 72;
 /// wide, to the part of a room's box its cone takes in, all in the room's own
 /// frame, or infinity when its cone meets the box nowhere within `most`.
 ///
-/// It is [`to_box`] when the box's nearest point is inside the cone. When
+/// It is `to_box` when the box's nearest point is inside the cone. When
 /// it is not, the nearest point the cone takes in lies on the cone's rim,
 /// since the box and the cone are both convex, so it is the nearest of
 /// [`RIM_SPOKES`] rays down the rim. A box the rim grazes between two rays
