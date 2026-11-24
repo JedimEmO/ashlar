@@ -3893,7 +3893,11 @@ name = "integration-game"
 version = "0.1.0"
 dependencies = [
  "ashlar-bevy",
+ "ashlar-people",
+ "ashlar-people-bevy",
+ "ashlar-people-cast",
  "bevy",
+ "serde_json",
 ]
 
 [[package]]

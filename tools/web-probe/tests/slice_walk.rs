@@ -345,6 +345,10 @@ fn the_game_and_the_content_agree_on_their_landmarks() {
     );
     pair(landmarks::SPAWN, settlement::SPAWN, "SPAWN");
     pair(landmarks::BRIDGE, settlement::BRIDGE, "BRIDGE");
+    // The road the settlement's people walk is the content step's walk along it.
+    for (index, point) in landmarks::ROAD.into_iter().enumerate() {
+        pair(point, settlement::WALK[index + 1], "ROAD");
+    }
     close(
         landmarks::BRIDGE_DECK,
         settlement::BRIDGE_DECK,

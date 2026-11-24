@@ -6,7 +6,7 @@
 use std::{fs, path::Path};
 
 use ashlar_people_bevy::{
-    PersonClips, PersonRig, ProceduralTestAnim,
+    PersonAnimation, PersonClips, PersonRig,
     anim::{ClipSet, Motion, Retarget, Take, retarget},
 };
 use bevy::prelude::*;
@@ -94,7 +94,7 @@ pub(crate) fn give_clips(
 /// Holds everyone to the clip the command line asked for.
 pub(crate) fn hold_override(
     chosen: Option<Res<ClipOverride>>,
-    mut people: Query<&mut ProceduralTestAnim>,
+    mut people: Query<&mut PersonAnimation>,
 ) {
     let Some(chosen) = chosen else {
         return;

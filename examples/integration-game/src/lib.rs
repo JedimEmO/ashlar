@@ -63,6 +63,8 @@ pub mod hud;
 pub mod landmarks;
 pub mod lights;
 pub mod look;
+#[cfg(all(feature = "people", not(target_arch = "wasm32")))]
+pub mod people;
 pub mod place;
 pub mod play;
 pub mod sky;
@@ -500,6 +502,10 @@ impl Plugin for SlicePlugin {
         ))
         .add_systems(Startup, start)
         .add_systems(Update, (spawn_world, report_failures));
+        #[cfg(all(feature = "people", not(target_arch = "wasm32")))]
+        if self.place == Place::Settlement {
+            app.add_plugins(people::plugin);
+        }
         if self.place == Place::Station {
             let handheld =
                 app.world().get_resource::<SurfaceQuality>() == Some(&SurfaceQuality::HANDHELD);

@@ -29,7 +29,7 @@ use ashlar_people::{
 };
 use ashlar_people_bevy::{
     AshlarPeoplePlugin, CharacterMaterialStores, CharacterRenderAssets, ClothMaterial, ClothWind,
-    ExpressionPreset, EyeMaterial, HairMaterial, ProceduralTestAnim, SkinMaterial,
+    ExpressionPreset, EyeMaterial, HairMaterial, PersonAnimation, SkinMaterial,
     StudioEnvironmentMap, spawn_equipped_character_styled,
 };
 use ashlar_people_gltf::{ExportExtras, export_glb_with_catalog};
@@ -524,7 +524,7 @@ fn rebuild_character(
                 &render_assets,
                 Transform::IDENTITY,
             );
-            commands.entity(spawned.root).insert(ProceduralTestAnim {
+            commands.entity(spawned.root).insert(PersonAnimation {
                 playing: state.anim_mode != AnimMode::Paused,
                 clip: (state.anim_mode == AnimMode::Walk).then(|| "walk".to_owned()),
                 time: 0.0,
@@ -626,7 +626,7 @@ fn handle_creator_ui(
     mut cloth_materials: ResMut<Assets<ClothMaterial>>,
     mut ibp: ResMut<Assets<bevy::mesh::skinning::SkinnedMeshInverseBindposes>>,
     mut cloth_wind: ResMut<ClothWind>,
-    mut anims: Query<&mut ProceduralTestAnim>,
+    mut anims: Query<&mut PersonAnimation>,
     mut cams: Query<&mut OrbitCamera>,
 ) {
     if pending.0.is_empty() {

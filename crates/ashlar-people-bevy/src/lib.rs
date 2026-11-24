@@ -23,12 +23,14 @@
               each one is to be checked and given its own reason, and until then the crate says so"
 )]
 mod texture;
+mod workshop;
 
 use std::collections::BTreeMap;
 
 /// Rigs, poses and clips, for a game that plays them on a spawned person.
 pub use ashlar_people_anim as anim;
 pub use texture::{TextureRole, TextureWrap, filtered_sampler, texture_image};
+pub use workshop::{PeopleDetail, PeopleStores, PeopleWorkshop};
 
 use ashlar_people::{BakedMesh, MaterialBinding, SocketId};
 use ashlar_people_skin::{HairTextureSet, MaterialSynthCatalog, RgbaImage, SkinTextureSet};
@@ -376,7 +378,7 @@ pub struct AshlarPerson {
 
 /// Procedural idle/breathing/blinking/walk animation component.
 #[derive(Component, Debug)]
-pub struct ProceduralTestAnim {
+pub struct PersonAnimation {
     /// Whether animation playback is active.
     pub playing: bool,
     /// Name of the clip to play from the person's [`PersonClips`]. `None`, or a name the
@@ -388,7 +390,7 @@ pub struct ProceduralTestAnim {
     pub expression: ExpressionPreset,
 }
 
-impl Default for ProceduralTestAnim {
+impl Default for PersonAnimation {
     fn default() -> Self {
         Self {
             playing: true,
@@ -727,7 +729,7 @@ pub fn spawn_equipped_character_styled(
             Name::new("AshlarPerson"),
             root_transform,
             Visibility::default(),
-            ProceduralTestAnim::default(),
+            PersonAnimation::default(),
         ))
         .id();
 
@@ -1525,7 +1527,7 @@ fn leak_known_bone_name(name: &str) -> &'static str {
 
 fn animate_procedural_characters(
     time: Res<Time>,
-    mut chars: Query<(&AshlarPerson, &mut ProceduralTestAnim, Option<&PersonClips>)>,
+    mut chars: Query<(&AshlarPerson, &mut PersonAnimation, Option<&PersonClips>)>,
     mut bones: Query<(&BoneRestPose, &mut Transform)>,
     mut mesh_morphs: Query<&mut MeshMorphWeights>,
 ) {

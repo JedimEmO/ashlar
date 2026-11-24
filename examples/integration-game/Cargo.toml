@@ -17,6 +17,10 @@ path = "src/lib.rs"
 
 [dependencies]
 ashlar-bevy.workspace = true
+ashlar-people = { workspace = true, optional = true }
+ashlar-people-bevy = { workspace = true, optional = true }
+ashlar-people-cast = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 # Bevy's `default` written out less the browser's GL backend, which
 # `default_platform` brings, and less 2D, the UI widgets, gamepads and audio,
 # which the slice does not use: in a browser it draws with WebGPU and nothing
@@ -40,6 +44,18 @@ bevy = { workspace = true, features = [
     "sysinfo_plugin",
     "webgpu",
 ] }
+
+# People in the settlement, made when the game starts. Off, and native only: every
+# other thing the game draws was cooked by the content step, and people are to be
+# cooked the same way. Until they are, the game without this feature still links
+# `ashlar-bevy` and `bevy` and nothing else.
+[features]
+people = [
+    "dep:ashlar-people",
+    "dep:ashlar-people-bevy",
+    "dep:ashlar-people-cast",
+    "dep:serde_json",
+]
 
 [lints]
 workspace = true
