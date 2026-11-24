@@ -154,6 +154,8 @@ fn spawn(
     let mut camera = commands.spawn((
         MainCamera,
         Camera3d::default(),
+        // A glazed pane reads the frame behind it. Since Bevy 0.20 a camera asks for that.
+        bevy::pbr::ScreenSpaceTransmission::default(),
         bevy::core_pipeline::tonemapping::Tonemapping::AcesFitted,
         // Bloom and the night rig want HDR; by day it costs nothing visible.
         bevy::camera::Hdr,

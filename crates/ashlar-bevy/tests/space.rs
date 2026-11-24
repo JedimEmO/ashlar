@@ -189,10 +189,15 @@ fn between<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
 fn the_space_dome_shares_the_sky_domes_vertex_and_prepass() {
     let sky = ashlar_bevy::environment::SKY_WESL;
     // In `sky.wesl` the shared stages run from the vertex input to the end
-    // of the prepass fragment, the line before the main fragment's `#else`.
+    // of the prepass fragment, the line before the first function the main
+    // pass alone has.
     let shared = format!(
         "struct Vertex {{{}",
-        between(sky, "struct Vertex {", "#else\n")
+        between(
+            sky,
+            "struct Vertex {",
+            "\n@if(!PREPASS_PIPELINE) fn sky_grad2"
+        )
     );
     let copied = between(SPACE_WESL, "// dome: begin\n", "// dome: end\n");
     assert!(

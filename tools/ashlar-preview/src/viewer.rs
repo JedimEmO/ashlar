@@ -1336,8 +1336,10 @@ pub(crate) fn setup(
         .spawn((
             PreviewObject,
             Camera3d::default(),
-            // A stained pane reads the frame behind it; without HDR Bevy divides by zero there.
+            // A stained pane reads the frame behind it; without HDR Bevy divides by zero there,
+            // and since Bevy 0.20 a camera has to ask for that frame.
             bevy::camera::Hdr,
+            bevy::pbr::ScreenSpaceTransmission::default(),
             bevy::core_pipeline::prepass::DepthPrepass,
             bevy::core_pipeline::tonemapping::Tonemapping::AcesFitted,
             Msaa::Off,

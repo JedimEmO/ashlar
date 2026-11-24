@@ -2644,6 +2644,8 @@ struct PaneWatch {
     pane: bool,
     /// The warning has been logged, and is not logged again.
     warned: bool,
+    /// The warning that a camera does not ask for the frame behind a pane has been logged.
+    warned_of_no_frame: bool,
 }
 
 /// Whether a stained pane is about to be drawn where Bevy loses it: there is
@@ -2655,7 +2657,7 @@ const fn pane_meets_tonemapping_camera(pane: bool, cameras_without_hdr: usize) -
 /// Logs once that a stained pane is drawn on a camera without
 /// [`Hdr`](bevy::camera::Hdr).
 ///
-/// Such a camera tonemaps in the mesh shader, and Bevy 0.19 then undoes the
+/// Such a camera tonemaps in the mesh shader, and Bevy then undoes the
 /// tonemapping of each texel it reads through a pane by `length(in) /
 /// length(out)`, zero over zero for a black one
 /// (`approximate_inverse_tone_mapping` in `bevy_core_pipeline`). The fragment
@@ -2671,6 +2673,7 @@ fn warn_of_panes_before_tonemapping(
     mut events: MessageReader<AssetEvent<AntiTilingMaterial>>,
     surfaces: Res<Assets<AntiTilingMaterial>>,
     cameras: Query<(), (With<Camera3d>, Without<bevy::camera::Hdr>)>,
+    opaque_cameras: Query<(), (With<Camera3d>, Without<bevy::pbr::ScreenSpaceTransmission>)>,
 ) {
     if watch.warned {
         events.clear();
@@ -2685,10 +2688,19 @@ fn warn_of_panes_before_tonemapping(
             watch.pane = true;
         }
     }
+    if watch.pane && !watch.warned_of_no_frame && !opaque_cameras.is_empty() {
+        watch.warned_of_no_frame = true;
+        tracing::warn!(
+            "ashlar: a stained-glass surface is drawn on a camera without \
+             `ScreenSpaceTransmission`. Since Bevy 0.20 a camera asks for the frame behind a \
+             pane, and without it the pane is drawn with nothing seen through it; add \
+             `bevy::pbr::ScreenSpaceTransmission` to the camera."
+        );
+    }
     if pane_meets_tonemapping_camera(watch.pane, cameras.iter().count()) {
         watch.warned = true;
         tracing::warn!(
-            "ashlar: a stained-glass surface is drawn on a camera without `Hdr`. Bevy 0.19 \
+            "ashlar: a stained-glass surface is drawn on a camera without `Hdr`. Bevy \
              draws such a pane black wherever the frame behind it is black; add \
              `bevy::camera::Hdr` to the camera."
         );
@@ -3101,7 +3113,7 @@ mod tests {
 
     #[test]
     fn the_shader_has_both_passes_and_the_bindings_the_extensions_declare() {
-        assert!(WGSL.contains("#ifdef PREPASS_PIPELINE"));
+        assert!(WGSL.contains("@if(PREPASS_PIPELINE"));
         assert_eq!(WGSL.matches("@fragment").count(), 3);
         // 100 is the uniform both share, 101 to 108 the wall's maps and
         // samplers, 109 to 113 the terrain's arrays and their sampler.
@@ -3161,7 +3173,7 @@ mod tests {
         );
         for name in names(SurfaceQuality::HANDHELD) {
             assert!(
-                WGSL.contains(&format!("#ifdef {name}")),
+                WGSL.contains(&format!("@if({name})")),
                 "the shader does not read {name}"
             );
         }
@@ -4488,17 +4500,13 @@ mod tests {
     #[test]
     fn the_prepass_moves_by_the_previous_transform_and_the_previous_time() {
         let prepass = WGSL
-            .split("#ifdef PREPASS_PIPELINE\n\n#ifdef ASHLAR_COMPACT_VERTEX")
+            .split("@if(PREPASS_PIPELINE && ASHLAR_COMPACT_VERTEX) @vertex")
             .nth(1)
             .and_then(|rest| rest.split("@fragment").next())
             .expect("the compact prepass vertex");
         let motion = prepass
-            .split("#ifdef MOTION_VECTOR_PREPASS")
-            .nth(1)
-            .and_then(|rest| {
-                rest.split("#endif\n\n#ifdef VERTEX_OUTPUT_INSTANCE_INDEX")
-                    .next()
-            })
+            .split_once("@if(MOTION_VECTOR_PREPASS)")
+            .and_then(|(_, rest)| rest.split("@if(VERTEX_OUTPUT_INSTANCE_INDEX)").next())
             .expect("the motion vector block");
         assert!(
             motion.contains("mesh_functions::get_previous_world_from_local(vertex.instance_index)"),

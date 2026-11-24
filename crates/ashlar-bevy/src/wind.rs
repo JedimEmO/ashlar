@@ -514,8 +514,6 @@ pub fn wgsl(stage: WindStage) -> String {
 
 /// The main pass's imports, and the clock where the main pass keeps it.
 const VERTEX_IMPORTS: &str = "\
-
-
 import bevy_pbr::{
     render::mesh_functions,
     render::view_transformations::position_world_to_clip,

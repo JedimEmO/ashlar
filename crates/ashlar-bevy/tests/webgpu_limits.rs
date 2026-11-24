@@ -132,10 +132,10 @@ const STANDARD_MATERIAL: u32 = 6;
 /// each of its six textures.
 const STANDARD_MATERIAL_SAMPLERS: u32 = 6;
 
-/// The textures Bevy 0.19's mesh view layouts declare for a camera.
+/// The textures Bevy 0.20's mesh view layouts declare for a camera.
 ///
-/// Three always: the point and directional shadow maps and the view
-/// transmission texture. The rest follow the camera, one flag at a time. A
+/// Two always: the point and directional shadow maps. The view transmission
+/// texture is a camera's choice since 0.20, as the rest are, one flag at a time. A
 /// table and not a call because the layouts want a device;
 /// [`the_real_layouts_fit_a_browser_device`] holds it against them.
 fn view_textures(key: MeshPipelineViewLayoutKey) -> u32 {
@@ -147,26 +147,28 @@ fn view_textures(key: MeshPipelineViewLayoutKey) -> u32 {
         (MeshPipelineViewLayoutKey::NORMAL_PREPASS, 1),
         (MeshPipelineViewLayoutKey::MOTION_VECTOR_PREPASS, 1),
         (MeshPipelineViewLayoutKey::DEFERRED_PREPASS, 1),
+        (MeshPipelineViewLayoutKey::VIEW_TRANSMISSION_TEXTURE, 1),
     ];
-    3 + each
+    2 + each
         .into_iter()
         .filter(|(flag, _)| key.contains(*flag))
         .map(|(_, textures)| textures)
         .sum::<u32>()
 }
 
-/// The samplers Bevy 0.19's mesh view layouts declare for a camera.
+/// The samplers Bevy 0.20's mesh view layouts declare for a camera.
 ///
-/// Three always: the comparison samplers of the two shadow maps and the
-/// transmission texture's. One more for an environment map and one for the
+/// Two always: the comparison samplers of the two shadow maps. One more for
+/// the transmission texture, one for an environment map and one for the
 /// lookup table of tonemapping in the mesh shader. Held against Bevy's layouts
 /// as [`view_textures`] is.
 fn view_samplers(key: MeshPipelineViewLayoutKey) -> u32 {
     let each = [
         (MeshPipelineViewLayoutKey::ENVIRONMENT_MAP, 1),
         (MeshPipelineViewLayoutKey::TONEMAP_IN_SHADER, 1),
+        (MeshPipelineViewLayoutKey::VIEW_TRANSMISSION_TEXTURE, 1),
     ];
-    3 + each
+    2 + each
         .into_iter()
         .filter(|(flag, _)| key.contains(*flag))
         .map(|(_, samplers)| samplers)

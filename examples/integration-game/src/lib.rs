@@ -719,6 +719,8 @@ pub fn spawn_camera(
         Name::new("camera"),
         SliceCamera,
         Camera3d::default(),
+        // A glazed pane reads the frame behind it. Since Bevy 0.20 a camera asks for that.
+        bevy::pbr::ScreenSpaceTransmission::default(),
         Projection::Perspective(PerspectiveProjection {
             fov: 65f32.to_radians(),
             far: 1200.0,

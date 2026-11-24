@@ -69,12 +69,9 @@ fn validate_every_flavour(split: &Partition, what: &str) {
     validate(compute.module(), &format!("{what}: the compute kernel"));
     // The wrapper is text the Bevy step assembles, so the only claim made about
     // it here is that it is the wrapper.
+    assert!(fragment.module().starts_with("import bevy_pbr::"), "{what}");
     assert!(
-        fragment.module().starts_with("#import bevy_pbr::"),
-        "{what}"
-    );
-    assert!(
-        fragment.module().contains("#{MATERIAL_BIND_GROUP}"),
+        fragment.module().contains("constants::MATERIAL_BIND_GROUP"),
         "{what}"
     );
     assert!(prepass.module().contains("prepass_alpha_discard"), "{what}");
@@ -1443,13 +1440,13 @@ fn the_prepass_reads_the_clock_from_the_group_the_prepass_binds_it_in() {
     let split = partition(&material, &everything(&material), RESOLUTION).unwrap();
 
     let fragment = emit(&split, Stage::Fragment).unwrap().module().to_owned();
-    assert!(fragment.contains("#import bevy_pbr::mesh_view_bindings::globals"));
+    assert!(fragment.contains("import bevy_pbr::render::mesh_view_bindings::globals;"));
     assert!(fragment.contains("globals.time"));
     assert!(!fragment.contains("@group(0) @binding(1)"));
 
     let prepass = emit(&split, Stage::Prepass).unwrap().module().to_owned();
     assert!(
-        prepass.contains("#import bevy_render::globals::Globals"),
+        prepass.contains("import bevy_render::globals::Globals;"),
         "{prepass}"
     );
     assert!(
@@ -1620,7 +1617,7 @@ fn the_compute_kernel_covers_the_square_and_names_its_ports() {
             .contains("@compute @workgroup_size(8, 8, 1)")
     );
     // It imports nothing, so what is validated is what ships.
-    assert!(!compute.module().contains("#import"));
+    assert!(!compute.module().contains("import bevy"));
     assert!(!compute.module().contains("#{"));
 }
 
@@ -1786,8 +1783,8 @@ fn a_fragment_reading_the_cut_flag_takes_it_from_the_second_uv_set() {
         let module = emit(&sawn, stage).unwrap().module().to_owned();
         assert!(
             module.contains(
-                "#ifdef VERTEX_UVS_B\n    let ashlar_cut = in.uv_b.x;\n#else\n    let \
-                 ashlar_cut = 0.0;\n#endif\n"
+                "    @if(VERTEX_UVS_B) let ashlar_cut = in.uv_b.x;\n    @else let ashlar_cut = \
+                 0.0;\n"
             ),
             "{stage:?}: {module}"
         );
@@ -1965,20 +1962,25 @@ fn a_tangent_space_normal_is_read_under_the_def_that_declares_a_tangent() {
             text.contains("in.world_tangent"),
             "a normal is bound, so the tangent is read somewhere:\n{text}"
         );
-        // Every line reading the tangent is inside a `#ifdef VERTEX_TANGENTS`
-        // that has not been closed yet.
-        let mut guarded = false;
+        // Every line reading the tangent is a statement guarded by
+        // `@if(VERTEX_TANGENTS)`, or sits in a block that is.
+        let mut depth = 0_i32;
+        let mut block: Option<i32> = None;
         for line in text.lines() {
             let trimmed = line.trim();
-            if trimmed == "#ifdef VERTEX_TANGENTS" {
-                guarded = true;
-            } else if trimmed == "#endif" || trimmed == "#else" {
-                guarded = trimmed == "#else" && guarded;
+            let opens_block = trimmed == "@if(VERTEX_TANGENTS) {";
+            if opens_block {
+                block = Some(depth);
             }
+            let guarded = block.is_some() || trimmed.starts_with("@if(VERTEX_TANGENTS)");
             assert!(
                 guarded || !line.contains("world_tangent"),
                 "{stage:?} reads a tangent outside the def that declares one:\n{text}"
             );
+            depth += line.matches('{').count() as i32 - line.matches('}').count() as i32;
+            if block.is_some_and(|opened| depth <= opened) && !opens_block {
+                block = None;
+            }
         }
     }
 }

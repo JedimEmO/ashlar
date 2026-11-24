@@ -1256,9 +1256,9 @@ mod tests {
         assert_eq!(depth.depth_compare, Some(CompareFunction::GreaterEqual));
         assert_eq!(prepass.primitive.cull_mode, None);
         let fragment = SKY_WESL
-            .split("#ifdef PREPASS_FRAGMENT\n@fragment")
+            .split("@if(PREPASS_PIPELINE && PREPASS_FRAGMENT) @fragment")
             .nth(1)
-            .and_then(|rest| rest.split("#else").next())
+            .and_then(|rest| rest.split("@if(!PREPASS_PIPELINE)").next())
             .expect("a prepass fragment");
         assert!(fragment.contains("view.unjittered_clip_from_world * dir"));
         assert!(fragment.contains("previous_view_uniforms.clip_from_world * dir"));

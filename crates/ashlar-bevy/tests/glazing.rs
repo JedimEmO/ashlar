@@ -231,10 +231,18 @@ fn the_wgsl_has_one_glazing_branch_and_no_new_binding() {
     let bindings: Vec<&str> = WGSL
         .lines()
         .filter(|line| line.contains("@binding("))
-        .map(|line| line.split(" var").next().unwrap().trim())
+        // A binding may carry an `@if` guard before its group.
+        .map(|line| {
+            let declared = line.split(" var").next().unwrap().trim();
+            declared
+                .find("@group(")
+                .map_or(declared, |at| &declared[at..])
+        })
         .collect();
     let mut expected = vec!["@group(0) @binding(1)".to_owned()];
-    expected.extend((100..=113).map(|b| format!("@group(#{{MATERIAL_BIND_GROUP}}) @binding({b})")));
+    expected.extend(
+        (100..=113).map(|b| format!("@group(constants::MATERIAL_BIND_GROUP) @binding({b})")),
+    );
     let mut found: Vec<String> = bindings.iter().map(ToString::to_string).collect();
     found.sort();
     expected.sort();
@@ -256,7 +264,7 @@ fn the_wgsl_has_one_glazing_branch_and_no_new_binding() {
     assert!(
         !WGSL
             .lines()
-            .any(|line| line.trim_start().starts_with("#ifdef") && line.contains("GLAZ")),
+            .any(|line| line.contains("@if(") && line.contains("GLAZ")),
         "glazing is a runtime branch, not a shader def"
     );
 }

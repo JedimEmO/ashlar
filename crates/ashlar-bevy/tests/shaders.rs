@@ -673,10 +673,10 @@ fn both_stages_are_registered_under_the_ids_specialize_will_look_up() {
             .shader(shader_id(key, stage))
             .unwrap_or_else(|| panic!("no shader registered for {stage:?}"));
         let source = format!("{:?}", shader.source);
-        // The Bevy module, not the core: these go through `naga_oil`, which is
+        // The Bevy module, not the core: these are compiled as WESL, which is
         // how every Bevy shader is loaded, and the imports are what let the
         // fragment call `pbr_input_from_standard_material`.
-        assert!(source.contains("#import bevy_pbr::"), "{stage:?}");
+        assert!(source.contains("import bevy_pbr::"), "{stage:?}");
         assert!(source.contains("MATERIAL_BIND_GROUP"), "{stage:?}");
         assert!(source.contains("fn fragment("), "{stage:?}");
     }
