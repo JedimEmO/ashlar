@@ -103,7 +103,7 @@ ashlar-bevy = { git = "https://github.com/JedimEmO/ashlar" }   # the game
 ashlar-content = { git = "https://github.com/JedimEmO/ashlar" } # the content step
 ```
 
-`ashlar-bevy` tracks one Bevy release at a time, and today that is 0.19.
+`ashlar-bevy` tracks one Bevy release at a time, and today that is 0.20.
 [Shipping to a game](docs/guide/integration.md) walks the whole path.
 
 ## Finding your way around

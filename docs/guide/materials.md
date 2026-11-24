@@ -344,9 +344,9 @@ turned inside out — nothing cut, the whole expression on the runtime side, and
 every plane's root named as a port of its own so a kernel can be written for it.
 
 Two texts come out of one emitter, and only one of them is a module `naga`
-parses. The Bevy-flavoured one opens with `#import bevy_pbr::…` and writes its
-bind group as `#{MATERIAL_BIND_GROUP}`; both are `naga_oil` preprocessor
-directives. The *core* — the block, the bindings, the helpers and the function —
+parses. The Bevy-flavoured one is WESL: it opens with `import bevy_pbr::…` and
+writes its bind group as `constants::MATERIAL_BIND_GROUP`, which Bevy resolves
+when it compiles the shader. The *core* — the block, the bindings, the helpers and the function —
 is the same generated code with a literal group and no imports, and it is what
 the crate's tests parse and validate at the `naga` version Bevy pins: every node
 of the vocabulary in isolation with a live parameter forcing it into the

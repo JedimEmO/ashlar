@@ -270,8 +270,8 @@ compiled material can read `CutFlag` and treat the faces a cutter made
 differently from the ones it did not. That attribute *is* Bevy's second UV set,
 and deliberately: a `MaterialExtension` draws through Bevy's own vertex stage
 into Bevy's own `VertexOutput`, which has no free location, and the alternative
-to repurposing a slot is emitting a vertex shader that reimplements `mesh.wgsl`
-and `prepass.wgsl` to carry one float. Vertex colour was the other free slot and
+to repurposing a slot is emitting a vertex shader that reimplements `mesh.wesl`
+and `prepass.wesl` to carry one float. Vertex colour was the other free slot and
 is worse, because `pbr_fragment` assigns it over the material's base colour
 rather than multiplying. A mesh with no cut face carries no attribute and costs
 no vertex bytes; the generated fragment reads zero where `VERTEX_UVS_B` is
@@ -454,7 +454,7 @@ Two runs that settle the same number of steps draw the same particles and the sa
 
 ### Haze
 
-`AshlarHaze` on a camera is Bevy 0.19's volumetric fog kept to one box round that camera:
+`AshlarHaze` on a camera is Bevy's volumetric fog kept to one box round that camera:
 
 ```rust
 commands.entity(camera).insert(
@@ -477,7 +477,7 @@ The plugin marks the key lights it added, and takes the light away from those on
 `to_bevy` is the mapping, public so a test can hold it.
 The volume's `scattering` is `density × scattering` and its `absorption` the rest of the density.
 `ambient_intensity` and `jitter` are 0, and `light_intensity` is `light × exp(density × reach × √3)`,
-which undoes Bevy's multiplying the scattered light by the box's whole extinction (`volumetric_fog.wgsl:311`).
+which undoes Bevy's multiplying the scattered light by the box's whole extinction (`light_attenuation` in `volumetric_fog.wesl`).
 `to_bevy_in(radius)` is the same for a box whose half-diagonal is `radius`, as an `AshlarHazeBox`'s is.
 
 The plugin then sets the jitter to `-DITHER`, which is not Bevy's jitter.
@@ -626,7 +626,7 @@ On a `SpotLight` it is the radius the light leaves its shade by, `lamp(radius)`.
 Bevy has soft shadows behind `experimental_pbr_pcss`, and we do not use it.
 The feature binds two more samplers in every view, the last two of the sixteen a browser's fragment stage has,
 and its sun measures the gap between blocker and receiver in each cascade's own 0..1 depth, so one caster's penumbra jumps four or five times at a cascade bound.
-`AshlarSoftShadowPlugin` instead edits Bevy's `shadow_sampling.wgsl` and `shadows.wgsl` once they load, as the haze edits the fog shader.
+`AshlarSoftShadowPlugin` instead edits Bevy's `shadow_sampling.wesl` and `shadows.wesl` once they load, as the haze edits the fog shader.
 `SHADOW_BLOCKER_PATCH` gives the blocker search a branch that reads the map with `textureLoad`, which needs no sampler, and that alone makes Bevy's spot PCSS work.
 `SUN_PCSS_FUNCTION_PATCH`, `SUN_PCSS_IMPORT_PATCH` and `SUN_PCSS_CALL_PATCH` replace the sun's call with `ashlar_sun_pcss`, which measures the gap in metres through the cascade's depth range,
 searching `size × SUN_SEARCH_METRES` (8 m) round the receiver, so the penumbra is the same across cascades.

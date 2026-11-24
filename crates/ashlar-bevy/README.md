@@ -86,11 +86,11 @@ from another tool leaves it `None`. See `create_material`.
 
 ## Bevy version
 
-One Bevy release at a time. This is the **Bevy 0.19** adapter.
+One Bevy release at a time. This is the **Bevy 0.20** adapter.
 
 | `ashlar-bevy` | Bevy |
 | --- | --- |
-| 0.1 | 0.19 |
+| 0.1 | 0.20 |
 
 ## Features
 

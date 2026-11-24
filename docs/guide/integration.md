@@ -52,10 +52,10 @@ The game is not:
 ```toml
 [dependencies]
 ashlar-bevy = { git = "https://github.com/JedimEmO/ashlar" }
-bevy = "0.19"
+bevy = "0.20"
 ```
 
-`ashlar-bevy` pairs with one Bevy release at a time, and this one is Bevy 0.19.
+`ashlar-bevy` pairs with one Bevy release at a time, and this one is Bevy 0.20.
 It re-exports `ashlar`, so the game needs no second dependency to name a `Room` or a `Portal`.
 
 The content crate needs what `ashlar-manifold` needs:
@@ -1258,6 +1258,9 @@ Every failure lands in `AshlarFailed` on the building's root entity, with the re
   a pane is drawn with Bevy's specular transmission,
   and on a camera that tonemaps in the mesh shader Bevy 0.19 draws it black wherever the frame behind it is black.
   Give the camera `Hdr`.
+- **A stained-glass window with nothing seen through it**, and a log line about a camera without `ScreenSpaceTransmission`:
+  a camera asks Bevy for the frame behind a pane.
+  Give the camera `bevy::pbr::ScreenSpaceTransmission`.
 
 ## What it costs
 
