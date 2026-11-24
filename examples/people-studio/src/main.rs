@@ -805,6 +805,19 @@ fn handle_creator_ui(
                 state.status_line = format!("Loaded hero & outfit: {}", preset.label());
                 needs_rebuild = true;
             }
+            UiAction::ApplyCast(seed, role) => {
+                let person = ashlar_people_cast::Person::cast(seed, role);
+                state.spec = person.spec;
+                state.hair_style = person.hair;
+                state.wardrobe = person.wardrobe;
+                apply_camera_preset(
+                    state.camera_preset,
+                    state.spec.phenotype.height_m,
+                    &mut cams,
+                );
+                state.status_line = format!("Cast {role:?} from seed {seed}");
+                needs_rebuild = true;
+            }
             UiAction::SavePreset => save_json_preset(&mut state),
             UiAction::LoadPreset => {
                 if load_json_preset(&mut state) {

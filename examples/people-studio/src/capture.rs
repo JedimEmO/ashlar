@@ -27,6 +27,8 @@ pub(crate) struct CaptureRequest {
     tab: Option<CreatorTab>,
     hide_ui: bool,
     walk: bool,
+    /// `--cast SEED:ROLE`: a person made by `ashlar-people-cast`.
+    cast: Option<(u64, ashlar_people_cast::Role)>,
     yaw: Option<f32>,
     zoom: Option<f32>,
     /// Entity names to hide, for finding which mesh draws a stray fragment.
@@ -67,6 +69,13 @@ impl CaptureRequest {
             }),
             hide_ui: args.iter().any(|a| a == "--hide-ui"),
             walk: args.iter().any(|a| a == "--walk"),
+            cast: value("--cast").and_then(|cast| {
+                let (seed, role) = cast.split_once(':')?;
+                let role = ashlar_people_cast::Role::ALL
+                    .into_iter()
+                    .find(|r| format!("{r:?}").eq_ignore_ascii_case(role))?;
+                Some((seed.parse().ok()?, role))
+            }),
             yaw: value("--yaw").and_then(|v| v.parse::<f32>().ok()),
             zoom: value("--zoom").and_then(|v| v.parse::<f32>().ok()),
             hide: value("--hide")
@@ -115,6 +124,9 @@ pub(crate) fn drive_capture(
         2 => {
             if let Some(hero) = request.hero {
                 pending.0.push(UiAction::ApplyHeroPreset(hero));
+            }
+            if let Some((seed, role)) = request.cast {
+                pending.0.push(UiAction::ApplyCast(seed, role));
             }
             if let Some(tab) = request.tab {
                 pending.0.push(UiAction::SelectTab(tab));

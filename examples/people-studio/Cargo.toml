@@ -34,6 +34,7 @@ bevy = { workspace = true, features = [
     "wayland",
 ] }
 ashlar-people-bevy.workspace = true
+ashlar-people-cast.workspace = true
 ashlar-people.workspace = true
 ashlar-people-wardrobe.workspace = true
 ashlar-people-gltf.workspace = true

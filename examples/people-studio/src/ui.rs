@@ -285,6 +285,8 @@ pub enum UiAction {
     Randomize,
     ResetSpec,
     ApplyHeroPreset(HeroPreset),
+    /// Stand a person made from a seed and a role in the studio.
+    ApplyCast(u64, ashlar_people_cast::Role),
     SavePreset,
     LoadPreset,
     ExportGlb,

@@ -468,6 +468,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ashlar-people-cast"
+version = "0.1.0"
+dependencies = [
+ "ashlar-people",
+ "ashlar-people-anim",
+ "ashlar-people-skin",
+ "ashlar-people-wardrobe",
+ "serde",
+]
+
+[[package]]
 name = "ashlar-people-gltf"
 version = "0.1.0"
 dependencies = [
@@ -5088,6 +5099,7 @@ version = "0.1.0"
 dependencies = [
  "ashlar-people",
  "ashlar-people-bevy",
+ "ashlar-people-cast",
  "ashlar-people-gltf",
  "ashlar-people-skin",
  "ashlar-people-wardrobe",

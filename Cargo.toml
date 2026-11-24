@@ -140,6 +140,7 @@ ashlar-people-wardrobe = { path = "crates/ashlar-people-wardrobe", version = "0.
 ashlar-people-anim = { path = "crates/ashlar-people-anim", version = "0.1.0" }
 ashlar-people-gltf = { path = "crates/ashlar-people-gltf", version = "0.1.0" }
 ashlar-people-bevy = { path = "crates/ashlar-people-bevy", version = "0.1.0" }
+ashlar-people-cast = { path = "crates/ashlar-people-cast", version = "0.1.0" }
 # No `version`, unlike the others. Both are `publish = false`, and a version on
 # a path dependency is written into a packaged manifest, where crates.io then
 # cannot resolve it. Path-only dependencies are stripped at packaging time

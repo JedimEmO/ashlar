@@ -1,0 +1,17 @@
+[package]
+name = "ashlar-people-cast"
+description = "People by the dozen for ashlar: a seed and a role give a body, a face, hair, clothes and a way of walking."
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ashlar-people.workspace = true
+ashlar-people-anim.workspace = true
+ashlar-people-skin.workspace = true
+ashlar-people-wardrobe.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true
