@@ -68,7 +68,7 @@ bevy = { workspace = true, features = [
 # a checkbox, a combo box and a hyperlink are one line each, and a panel of
 # them is the whole interface; its default features add clipboard, picking and
 # Bevy UI integration, none of which a panel over a 3D view needs.
-bevy_egui = { version = "0.42.0", default-features = false, features = [
+bevy_egui = { version = "0.43.1", default-features = false, features = [
     "render",
     "default_fonts",
     "open_url",

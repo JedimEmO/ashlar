@@ -7,7 +7,7 @@ members = ["crates/*", "examples/*", "tools/*"]
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.96"
+rust-version = "1.97.1"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/JedimEmO/ashlar"
 authors = ["Mathias Myrland <jedimemo@gmail.com>"]
@@ -17,11 +17,11 @@ authors = ["Mathias Myrland <jedimemo@gmail.com>"]
 # `default-features = false` here is what keeps the layering honest: a crate
 # below the render layer that wants `bevy_render` has to say so in its own
 # Cargo.toml, where the choice can be reviewed.
-bevy = { version = "0.19.1", default-features = false }
-# The exact glam bevy_math 0.19.1 depends on. `ashlar` has no Bevy, but its
+bevy = { version = "0.20.1", default-features = false }
+# The exact glam bevy_math 0.20.1 depends on. `ashlar` has no Bevy, but its
 # `DVec3` has to be the same type `bevy_math` re-exports, or every crate above
 # it converts at the boundary.
-glam = { version = "0.32.0", features = ["serde"] }
+glam = { version = "0.33.2", features = ["serde"] }
 
 serde = { version = "1.0.229", features = ["derive"] }
 ron = "0.12.2"
@@ -41,15 +41,15 @@ manifold-csg = { version = "0.4.1", default-features = false }
 # not need and which would otherwise re-exec the test binary per case.
 proptest = { version = "1.11.0", default-features = false, features = ["std"] }
 # Test-only. The KTX2 parser `bevy_image` already pins, used to read back the
-# files `ashlar-material` writes by hand; the version is Bevy 0.19.1's, so
+# files `ashlar-material` writes by hand; the version is Bevy 0.20.1's, so
 # `cargo deny`'s duplicate rule stays green.
 ktx2 = "0.5.0"
 # Test-only. Parses and validates the WGSL `ashlar-material` emits, so a shader
 # that would not compile is a test failure here rather than a black material in
-# the app. The version is the one Bevy 0.19.1's `bevy_render` already pins, so
+# the app. The version is the one Bevy 0.20.1's `bevy_render` already pins, so
 # `cargo deny`'s duplicate rule stays green; `wgsl-in` is the only front end
 # needed and every back end is left off.
-naga = { version = "29.0.4", default-features = false, features = ["wgsl-in"] }
+naga = { version = "30.0.2", default-features = false, features = ["wgsl-in"] }
 tempfile = "3.27.0"
 # The content step's cache keys: a hash of everything that decides an output.
 # Already in every tree that links Bevy.
@@ -61,12 +61,12 @@ blake3 = { version = "1.8.7", default-features = false, features = ["std"] }
 # is optional so that only the content steps that write assets compile it.
 # `default-features = false` drops the legacy-format decoder and the dictionary
 # builder, neither of which a level compressed on its own uses. The version is
-# the one Bevy 0.19.1's own `zstd_c` feature pins, so a game that turns that on
+# the one Bevy 0.20.1's own `zstd_c` feature pins, so a game that turns that on
 # gets no second copy and `cargo deny`'s duplicate rule stays green.
 zstd = { version = "0.13.3", default-features = false }
 # Pure-Rust Zstandard decoder for `.strands` v2 files on desktop and WebAssembly,
-# pinned to the exact version Bevy 0.19.1 already carries in its tree.
-ruzstd = "0.8.3"
+# pinned to the exact version Bevy 0.20.1 already carries in its tree.
+ruzstd = "0.9.1"
 # The diagnostic line a library is allowed to print. A crate a game links must
 # not write to its stderr behind the game's back, and this workspace does not
 # enable Bevy's `bevy_log` feature — so the macros `bevy::prelude` would have
@@ -74,7 +74,7 @@ ruzstd = "0.8.3"
 # the game's business: an app with no subscriber pays two atomic loads per call
 # site and prints nothing. `default-features = false` is what Bevy's own crates
 # ask for (`bevy_asset`, `bevy_ecs`), and the macros need nothing beyond it.
-# The version is the one Bevy 0.19.1 already pins, so `cargo deny`'s duplicate
+# The version is the one Bevy 0.20.1 already pins, so `cargo deny`'s duplicate
 # rule stays green.
 tracing = { version = "0.1.44", default-features = false }
 # Block compression for the KTX2 writer's BC7, BC5 and BC6H, behind
@@ -98,7 +98,7 @@ ctt-intel-texture-compressor = { version = "0.6.0", default-features = false, fe
 # threads within the content step's budget.
 ctt-astcenc = { version = "0.6.1", default-features = false }
 # The entropy coder of the cooked building file (version 2): the vertex and index
-# codecs and the cache and fetch reordering that makes them pay. Bevy 0.19.1
+# codecs and the cache and fetch reordering that makes them pay. Bevy 0.20.1
 # pins 0.6.2 for its meshlet path, so a game that turns that on shares the copy.
 # No Rust-side features: the optional one only regenerates the bindings.
 meshopt = { version = "0.6.2", default-features = false }
@@ -106,7 +106,7 @@ meshopt = { version = "0.6.2", default-features = false }
 # same algorithm and sign convention `Mesh::generate_tangents` applies, so a
 # baked tangent is the one the renderer used to compute. Only `ashlar-content`
 # takes it: the crate is named for Bevy, and `ashlar` and everything a server
-# links must not carry one. The version is Bevy 0.19.1's own. Licence
+# links must not carry one. The version is Bevy 0.20.1's own. Licence
 # `Zlib AND (MIT OR Apache-2.0)`, both on the allow list.
 bevy_mikktspace = "1.0.0"
 
