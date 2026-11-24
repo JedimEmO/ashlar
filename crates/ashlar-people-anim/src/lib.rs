@@ -1,14 +1,17 @@
-//! Animation clips for ashlar's people skeletons.
+//! Animation for ashlar's people.
 //!
-//! Every clip is generated for one fitted skeleton, so limb lengths, stance width and
-//! stride suit that body. A [`Rig`] measures the skeleton, a [`Gait`] describes how one
-//! person moves, and [`ClipKind::build`] samples a looping [`Clip`] of bone rotations.
+//! A [`Rig`] measures one person's skeleton. A [`Motion`] is a take from a motion model,
+//! read from the `.npz` archive the model writes, and [`retarget`] plays it on the rig
+//! and returns a [`Clip`]: poses at even intervals, for that body.
+//!
+//! Animation is generated, not written by hand. The model moves the body's large joints;
+//! [`stand`] holds what it leaves alone, a resting stance and the curl of the fingers.
 //!
 //! The crate knows nothing about a renderer. The Bevy adapter plays clips on live bones
 //! and the glTF exporter writes them as animations.
 //!
-//! Legs are solved with two-bone inverse kinematics against a foot path, so a foot that
-//! is on the ground stays where it was put down while the body travels over it.
+//! Legs are solved with two-bone inverse kinematics, so a foot goes where the take put
+//! it whatever the length of the leg.
 
 #![allow(
     clippy::cast_precision_loss,
@@ -20,10 +23,17 @@
 )]
 mod clip;
 mod gait;
+mod motion;
+mod npz;
 mod pose;
+mod retarget;
 mod rig;
+pub mod stand;
 
-pub use clip::{Clip, ClipKind, ClipSet};
+pub use clip::{Clip, ClipSet, FRAMES_PER_SECOND};
 pub use gait::Gait;
+pub use motion::{Frame, JOINTS, Joint, Motion, MotionError};
+pub use npz::NpzError;
 pub use pose::{LocalPose, Pose};
+pub use retarget::{Retarget, Take, retarget};
 pub use rig::{Limb, Rig, Side};

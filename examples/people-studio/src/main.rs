@@ -18,6 +18,7 @@
               each one is to be checked and given its own reason, and until then the crate says so"
 )]
 mod capture;
+mod motion;
 mod studio;
 mod ui;
 
@@ -267,17 +268,26 @@ fn main() {
         .init_resource::<PendingUiActions>()
         .add_observer(on_ui_click)
         .add_observer(ui::on_slider_track_click)
-        .add_systems(Startup, setup_scene)
+        .add_systems(Startup, (setup_scene, motion::load_takes))
         .add_systems(
             Update,
             (
-                (handle_controls, handle_creator_ui).chain(),
+                (
+                    handle_controls,
+                    handle_creator_ui,
+                    motion::give_clips,
+                    motion::hold_override,
+                )
+                    .chain(),
                 update_orbit_camera,
                 update_hud,
                 sync_creator_ui,
                 ui::tint_hovered_buttons,
             ),
         );
+    if let Some(clip) = motion::ClipOverride::from_args() {
+        app.insert_resource(clip);
+    }
     studio::configure(&mut app);
     app.sub_app_mut(RenderApp)
         .add_systems(RenderStartup, cap_mesh_slabs);
@@ -516,7 +526,7 @@ fn rebuild_character(
             );
             commands.entity(spawned.root).insert(ProceduralTestAnim {
                 playing: state.anim_mode != AnimMode::Paused,
-                idle_only: state.anim_mode != AnimMode::Walk,
+                clip: (state.anim_mode == AnimMode::Walk).then(|| "walk".to_owned()),
                 time: 0.0,
                 expression: state.expression,
             });
@@ -752,7 +762,7 @@ fn handle_creator_ui(
                 state.anim_mode = state.anim_mode.next();
                 for mut a in &mut anims {
                     a.playing = state.anim_mode != AnimMode::Paused;
-                    a.idle_only = state.anim_mode != AnimMode::Walk;
+                    a.clip = (state.anim_mode == AnimMode::Walk).then(|| "walk".to_owned());
                 }
             }
             UiAction::CycleExpression => {

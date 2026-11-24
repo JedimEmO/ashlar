@@ -1,0 +1,14 @@
+{
+  "name": "sprint",
+  "looped": true,
+  "window": [
+    0.95,
+    1.7
+  ],
+  "prompt": "A person sprints forward as fast as they can.",
+  "seed": 0,
+  "model": "ARDY-Core-RP-20FPS-Horizon40",
+  "source": "https://github.com/nv-tlabs/ardy",
+  "commit": "693f74d",
+  "generated": "2026-07-30"
+}

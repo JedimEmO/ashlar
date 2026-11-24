@@ -449,8 +449,10 @@ name = "ashlar-people-anim"
 version = "0.1.0"
 dependencies = [
  "ashlar-people",
+ "flate2",
  "glam",
  "serde",
+ "thiserror 2.0.20",
 ]
 
 [[package]]

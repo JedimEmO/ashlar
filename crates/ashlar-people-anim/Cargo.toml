@@ -1,15 +1,17 @@
 [package]
 name = "ashlar-people-anim"
-description = "Engine-agnostic animation clips for ashlar people skeletons: stand, walk, run and talk, with planted feet."
+description = "Animation for ashlar's people: takes from a motion model, retargeted onto a person's own skeleton."
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+flate2.workspace = true
 glam.workspace = true
 ashlar-people.workspace = true
 serde.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true

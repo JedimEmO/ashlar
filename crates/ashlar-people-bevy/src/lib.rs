@@ -22,14 +22,12 @@
     reason = "the people crates were written under a lint set that allowed numeric casts; \
               each one is to be checked and given its own reason, and until then the crate says so"
 )]
-mod stance;
 mod texture;
 
 use std::collections::BTreeMap;
 
 /// Rigs, poses and clips, for a game that plays them on a spawned person.
 pub use ashlar_people_anim as anim;
-pub use stance::{StanceRotation, relaxed_stance};
 pub use texture::{TextureRole, TextureWrap, filtered_sampler, texture_image};
 
 use ashlar_people::{BakedMesh, MaterialBinding, SocketId};
@@ -381,8 +379,9 @@ pub struct AshlarPerson {
 pub struct ProceduralTestAnim {
     /// Whether animation playback is active.
     pub playing: bool,
-    /// When true plays a gentle standing idle + breathing + blinks; when false plays walk cycle.
-    pub idle_only: bool,
+    /// Name of the clip to play from the person's [`PersonClips`]. `None`, or a name the
+    /// person has no clip for, stands at rest with breath and blinks.
+    pub clip: Option<String>,
     /// Accumulated animation phase in seconds.
     pub time: f32,
     /// Active full-face `ARKit` expression preset.
@@ -393,7 +392,7 @@ impl Default for ProceduralTestAnim {
     fn default() -> Self {
         Self {
             playing: true,
-            idle_only: true,
+            clip: None,
             time: 0.0,
             expression: ExpressionPreset::NaturalBlink,
         }
@@ -410,9 +409,24 @@ pub struct BoneRestPose {
     pub translation: Vec3,
     /// Rest rotation relative to parent bone.
     pub rotation: Quat,
-    /// This bone's share of the relaxed standing pose.
-    pub stance: StanceRotation,
+    /// Index of the bone in the person's skeleton, which is its index in a pose.
+    pub index: usize,
+    /// The bone's rotation when the person stands at rest.
+    pub relaxed: Quat,
+    /// How far the bone is moved when the person stands at rest. Zero but for the pelvis.
+    pub relaxed_offset: Vec3,
 }
+
+/// The measured skeleton of a spawned person, on the person's root entity.
+///
+/// A game retargets motion against it with [`anim::retarget`] and puts the clips in a
+/// [`PersonClips`] beside it.
+#[derive(Component, Clone, Debug)]
+pub struct PersonRig(pub anim::Rig);
+
+/// The clips a spawned person can play, on the person's root entity.
+#[derive(Component, Clone, Debug, Default)]
+pub struct PersonClips(pub anim::ClipSet);
 
 /// Handle bundle returned by spawn helpers.
 #[derive(Debug)]
@@ -720,7 +734,13 @@ pub fn spawn_equipped_character_styled(
     // Spawn joint entities in topological order.
     let mut joint_entities = Vec::with_capacity(bones.len());
     let mut bone_map = BTreeMap::new();
-    let stance = relaxed_stance(bones);
+    let rig = anim::Rig::new(&equipped.character.skeleton);
+    let relaxed = rig
+        .as_ref()
+        .map(|rig| anim::stand::relaxed(rig, &anim::Gait::default()));
+    if let Some(rig) = rig.clone() {
+        commands.entity(root).insert(PersonRig(rig));
+    }
     for (index, bone) in bones.iter().enumerate() {
         let local_tf = Transform {
             translation: bone.local_translation,
@@ -731,7 +751,15 @@ pub fn spawn_equipped_character_styled(
             name: leak_known_bone_name(&bone.name),
             translation: bone.local_translation,
             rotation: bone.local_rotation,
-            stance: stance.get(index).copied().unwrap_or_default(),
+            index,
+            relaxed: relaxed
+                .as_ref()
+                .and_then(|pose| pose.rotations.get(index).copied())
+                .unwrap_or(Quat::IDENTITY),
+            relaxed_offset: match (&rig, &relaxed) {
+                (Some(rig), Some(pose)) if rig.pelvis == index => pose.pelvis_offset,
+                _ => Vec3::ZERO,
+            },
         };
         let ent = commands
             .spawn((
@@ -1495,30 +1523,45 @@ fn leak_known_bone_name(name: &str) -> &'static str {
     }
 }
 
-#[allow(clippy::too_many_lines)]
 fn animate_procedural_characters(
     time: Res<Time>,
-    mut chars: Query<(&AshlarPerson, &mut ProceduralTestAnim)>,
+    mut chars: Query<(&AshlarPerson, &mut ProceduralTestAnim, Option<&PersonClips>)>,
     mut bones: Query<(&BoneRestPose, &mut Transform)>,
     mut mesh_morphs: Query<&mut MeshMorphWeights>,
 ) {
     let dt = time.delta_secs();
-    for (ch, mut anim) in &mut chars {
+    for (ch, mut anim, clips) in &mut chars {
         if anim.playing {
             anim.time += dt;
         }
         let t = anim.time;
         let breathe = (t * 1.35).sin();
-        let walk = if anim.idle_only { 0.0 } else { (t * 2.4).sin() };
+        // A clip, when the person has the one asked for, is the whole pose.
+        let pose = anim
+            .clip
+            .as_deref()
+            .and_then(|name| clips.and_then(|clips| clips.0.get(name)))
+            .map(|clip| clip.sample(t));
 
         for &bone_ent in ch.bone_entities.values() {
             let Ok((rest, mut tf)) = bones.get_mut(bone_ent) else {
                 continue;
             };
-            let stance = &rest.stance;
-            let rot = if anim.idle_only {
-                // Relaxed stance + breathing + subtle gaze micro-drift.
-                match rest.name {
+            let (rot, offset) = if let Some(pose) = &pose {
+                (
+                    pose.rotations
+                        .get(rest.index)
+                        .copied()
+                        .unwrap_or(Quat::IDENTITY),
+                    if rest.name == "pelvis" {
+                        pose.pelvis_offset
+                    } else {
+                        Vec3::ZERO
+                    },
+                )
+            } else {
+                // Standing at rest, with breath and a head that drifts.
+                let over = match rest.name {
                     "spine_01" => Quat::from_rotation_x(0.014 * breathe),
                     "spine_03" => Quat::from_rotation_x(0.018 * breathe),
                     "neck_01" => Quat::from_rotation_y(0.05 * (t * 0.55).sin()),
@@ -1527,39 +1570,11 @@ fn animate_procedural_characters(
                         Quat::from_rotation_y(0.09 * (t * 0.55).sin() + micro_saccade)
                             * Quat::from_rotation_x(0.025 * (t * 0.85).cos())
                     }
-                    "upperarm_r" => {
-                        stance.with_world_rotation(Quat::from_rotation_z(0.012 * breathe))
-                    }
-                    "upperarm_l" => {
-                        stance.with_world_rotation(Quat::from_rotation_z(-0.012 * breathe))
-                    }
-                    _ => stance.local,
-                }
-            } else {
-                match rest.name {
-                    "spine_01" => {
-                        Quat::from_rotation_x(0.02 * breathe) * Quat::from_rotation_y(0.05 * walk)
-                    }
-                    "spine_03" => {
-                        Quat::from_rotation_x(0.02 * breathe) * Quat::from_rotation_y(-0.07 * walk)
-                    }
-                    "head" => Quat::from_rotation_y(0.10 * (t * 0.7).sin()),
-                    "upperarm_r" => stance.with_world_rotation(Quat::from_rotation_x(0.30 * walk)),
-                    "upperarm_l" => stance.with_world_rotation(Quat::from_rotation_x(-0.30 * walk)),
-                    "lowerarm_r" => {
-                        stance.with_world_rotation(Quat::from_rotation_x(-0.10 - 0.14 * walk))
-                    }
-                    "lowerarm_l" => {
-                        stance.with_world_rotation(Quat::from_rotation_x(-0.10 + 0.14 * walk))
-                    }
-                    "thigh_l" => Quat::from_rotation_x(0.26 * walk),
-                    "calf_l" => Quat::from_rotation_x((-0.28 * walk).max(0.0)),
-                    "thigh_r" => Quat::from_rotation_x(-0.26 * walk),
-                    "calf_r" => Quat::from_rotation_x((0.28 * walk).max(0.0)),
-                    _ => stance.local,
-                }
+                    _ => Quat::IDENTITY,
+                };
+                (rest.relaxed * over, rest.relaxed_offset)
             };
-            tf.translation = rest.translation;
+            tf.translation = rest.translation + offset;
             tf.rotation = rest.rotation * rot;
         }
 
