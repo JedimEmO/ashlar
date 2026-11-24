@@ -20,7 +20,8 @@
 // vignette is a smoothstep from `vignette_from` of the half diagonal to the
 // corner, measured in pixels so it is round on any aspect.
 
-#import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput
+
+import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput;
 
 struct AshlarFilm {
     grain: f32,

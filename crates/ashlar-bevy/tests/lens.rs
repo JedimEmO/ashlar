@@ -461,6 +461,13 @@ fn noop_device(
         backend_options: wgpu::BackendOptions {
             noop: wgpu::NoopBackendOptions {
                 enable: true,
+                // wgpu 30 checks indirect draws against the adapter\'s storage
+                // alignment, and the noop adapter\'s own answer of 1 fails it.
+                limits: Some(wgpu::Limits {
+                    min_storage_buffer_offset_alignment: 256,
+                    min_uniform_buffer_offset_alignment: 256,
+                    ..wgpu::Limits::unlimited()
+                }),
                 ..Default::default()
             },
             ..default()

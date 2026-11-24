@@ -76,17 +76,17 @@ pub const DEFAULT_SUN_AZIMUTH: f32 = -2.191_045_8;
 /// Default hero sun elevation (radians above horizon, `~46.3°`), aligned with `(-10, 18, -14)`.
 pub const DEFAULT_SUN_ELEVATION: f32 = 0.808_005_3;
 
-/// Fixed UUID under which `sky.wgsl` is registered.
+/// Fixed UUID under which `sky.wesl` is registered.
 const SKY_SHADER_UUID: Uuid = Uuid::from_u128(0x7d4c_91e2_38a5_4b16_8f20_5c9e_1a74_63b8);
 
-/// Weak handle to the embedded `sky.wgsl` shader.
+/// Weak handle to the embedded `sky.wesl` shader.
 #[must_use]
 pub fn sky_shader_handle() -> Handle<Shader> {
     Handle::Uuid(SKY_SHADER_UUID, std::marker::PhantomData)
 }
 
 /// Embedded WGSL source for [`AshlarSkyMaterial`].
-pub const SKY_WGSL: &str = include_str!("sky.wgsl");
+pub const SKY_WESL: &str = include_str!("sky.wesl");
 
 /// Scene-wide atmosphere, solar/lunar position, cloud cover and valley mist.
 #[derive(Resource, Clone, Copy, Debug, PartialEq)]
@@ -407,7 +407,7 @@ impl SkyPalette {
     }
 
     /// Evaluate linear HDR sky/ground cubemap radiance along unit direction `dir`
-    /// so GGX water, puddle and metallic reflections match `sky.wgsl`.
+    /// so GGX water, puddle and metallic reflections match `sky.wesl`.
     fn cubemap_radiance(&self, dir: Vec3) -> [f32; 3] {
         let dir_xz = Vec2::new(dir.x, dir.z);
         let sun_xz = Vec2::new(self.sun_dir.x, self.sun_dir.z);
@@ -491,7 +491,7 @@ impl AshlarSkyUniform {
     }
 }
 
-/// Unlit reversed-Z far-plane procedural sky material backed by `sky.wgsl`.
+/// Unlit reversed-Z far-plane procedural sky material backed by `sky.wesl`.
 #[derive(Asset, AsBindGroup, Clone, Debug, Default, TypePath)]
 pub struct AshlarSkyMaterial {
     /// Atmospheric scattering, solar/lunar disc, starfield, and cloud state.
@@ -742,7 +742,7 @@ fn cubemap_cache_key(atmo: &AshlarAtmosphere, overcast: f32) -> (i32, i32, i32, 
     )
 }
 
-/// The clock the sky's stars twinkle by: `elapsed` where `sky.wgsl` draws stars,
+/// The clock the sky's stars twinkle by: `elapsed` where `sky.wesl` draws stars,
 /// and zero where it draws none, which is the only place it reads the clock.
 ///
 /// The thresholds are the shader's: stars only past a night of 0.01 and a star
@@ -881,7 +881,7 @@ fn sync_atmosphere(
     }
 }
 
-/// Plugin registering [`AshlarSkyMaterial`], `sky.wgsl`, and real-time synchronization
+/// Plugin registering [`AshlarSkyMaterial`], `sky.wesl`, and real-time synchronization
 /// from [`AshlarAtmosphere`] + [`AshlarWetness`] + [`AshlarWind`] to sky domes,
 /// directional lights, [`DistanceFog`], and HDR [`GeneratedEnvironmentMapLight`] cubemaps.
 #[derive(Default)]
@@ -914,7 +914,7 @@ impl Plugin for AtmospherePlugin {
         shaders
             .insert(
                 sky_shader_handle().id(),
-                Shader::from_wgsl(SKY_WGSL, "ashlar/sky.wgsl"),
+                Shader::from_wesl(SKY_WESL, "ashlar/sky.wesl"),
             )
             .unwrap_or_else(|error| panic!("registering ashlar sky shader: {error}"));
     }
@@ -1207,18 +1207,18 @@ mod tests {
     /// has to be Bevy's default or a default camera would draw another sky.
     #[test]
     fn the_dome_follows_exposure_from_bevys_default() {
-        let authored: f32 = SKY_WGSL
+        let authored: f32 = SKY_WESL
             .lines()
             .find_map(|line| line.strip_prefix("const SKY_AUTHORED_EXPOSURE: f32 = "))
             .and_then(|rest| rest.trim_end_matches(';').parse().ok())
-            .expect("sky.wgsl names the exposure its palette is written for");
+            .expect("sky.wesl names the exposure its palette is written for");
         let default = bevy::camera::Exposure::default().exposure();
         assert!(
             (authored / default - 1.0).abs() < 1e-3,
             "the palette is written for {authored}, Bevy's default camera exposes at {default}"
         );
         assert!(
-            SKY_WGSL.contains("view.exposure / SKY_AUTHORED_EXPOSURE"),
+            SKY_WESL.contains("view.exposure / SKY_AUTHORED_EXPOSURE"),
             "the dome's radiance does not read the view's exposure"
         );
     }
@@ -1255,7 +1255,7 @@ mod tests {
         );
         assert_eq!(depth.depth_compare, Some(CompareFunction::GreaterEqual));
         assert_eq!(prepass.primitive.cull_mode, None);
-        let fragment = SKY_WGSL
+        let fragment = SKY_WESL
             .split("#ifdef PREPASS_FRAGMENT\n@fragment")
             .nth(1)
             .and_then(|rest| rest.split("#else").next())
@@ -1321,7 +1321,7 @@ mod tests {
             app.world()
                 .resource::<Assets<Shader>>()
                 .contains(sky_shader_handle().id()),
-            "sky.wgsl must be registered under its UUID"
+            "sky.wesl must be registered under its UUID"
         );
 
         let (dome, key_entity, cam_entity) = {

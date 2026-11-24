@@ -630,7 +630,7 @@ fn ashlar_validate(@builtin(position) position: vec4<f32>) -> @location(0) vec4<
 /// assert_eq!(shader.bindings()[0].texture, 101);
 /// assert_eq!(shader.bindings()[0].sampler, 102);
 /// assert_eq!(shader.layout().size(), 16);
-/// assert!(shader.module().starts_with("#import bevy_pbr::"));
+/// assert!(shader.module().starts_with("import bevy_pbr::"));
 /// assert!(shader.core().contains("fn ashlar_surface("));
 /// # Ok::<(), ashlar_material::GraphError>(())
 /// ```
@@ -645,7 +645,7 @@ pub fn emit(partition: &Partition, stage: Stage) -> Result<Shader, GraphError> {
         &body,
         &layout,
         &bindings,
-        "#{MATERIAL_BIND_GROUP}",
+        "constants::MATERIAL_BIND_GROUP",
     ));
     module.push_str(&entry(stage, &body));
     Ok(Shader {
@@ -1966,25 +1966,25 @@ fn imports(stage: Stage, body: &Body) -> String {
     let mut text = String::new();
     match stage {
         Stage::Fragment => text.push_str(
-            "#import bevy_pbr::{\n    \
+            "import bevy_pbr::render::{\n    \
              pbr_fragment::pbr_input_from_standard_material,\n    \
              pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing, \
              calculate_tbn_mikktspace},\n    \
              pbr_types,\n    \
-             forward_io::{VertexOutput, FragmentOutput},\n}\n",
+             forward_io::{VertexOutput, FragmentOutput},\n};\n",
         ),
         Stage::Prepass => {
             text.push_str(
-                "#import bevy_pbr::{\n    \
-                 prepass_io::{VertexOutput, FragmentOutput},\n    \
-                 pbr_prepass_functions,\n    \
-                 pbr_bindings,\n    \
-                 pbr_types,\n    \
-                 pbr_functions,\n    \
-                 mesh_bindings::mesh,\n}\n",
+                "import bevy_pbr::{\n    \
+                 prepass::io::{VertexOutput, FragmentOutput},\n    \
+                 render::pbr_prepass_functions,\n    \
+                 render::pbr_bindings,\n    \
+                 render::pbr_types,\n    \
+                 render::pbr_functions,\n    \
+                 render::mesh_bindings::mesh,\n};\n",
             );
             text.push_str(
-                "#ifdef BINDLESS\n#import bevy_pbr::pbr_bindings::material_indices\n#endif\n",
+                "@if(BINDLESS) import bevy_pbr::render::pbr_bindings::material_indices;\n",
             );
         }
     }
@@ -1998,9 +1998,11 @@ fn imports(stage: Stage, body: &Body) -> String {
     // the pipeline layout".
     if body.uses.time {
         match stage {
-            Stage::Fragment => text.push_str("#import bevy_pbr::mesh_view_bindings::globals\n"),
+            Stage::Fragment => {
+                text.push_str("import bevy_pbr::render::mesh_view_bindings::globals;\n");
+            }
             Stage::Prepass => text.push_str(
-                "#import bevy_render::globals::Globals\n\n\
+                "import bevy_render::globals::Globals;\n\n\
                  @group(0) @binding(1) var<uniform> ashlar_globals: Globals;\n",
             ),
         }
@@ -2037,11 +2039,8 @@ fn clock(stage: Stage, body: &Body) -> &'static str {
 fn cut_flag(body: &Body) -> (&'static str, &'static str) {
     if body.uses.cut_flag {
         (
-            "#ifdef VERTEX_UVS_B\n    \
-             let ashlar_cut = in.uv_b.x;\n\
-             #else\n    \
-             let ashlar_cut = 0.0;\n\
-             #endif\n",
+            "    @if(VERTEX_UVS_B) let ashlar_cut = in.uv_b.x;\n    \
+             @else let ashlar_cut = 0.0;\n",
             "ashlar_cut",
         )
     } else {
@@ -2133,7 +2132,7 @@ fn fragment_entry(body: &Body) -> String {
             // what Bevy's own `pbr_fragment` does — a flat surface rather than
             // a pipeline that will not build.
             "normal" => Some(
-                "#ifdef VERTEX_TANGENTS\n    \
+                "    @if(VERTEX_TANGENTS) {\n    \
                  let ashlar_double_sided = (pbr_input.material.flags\n        \
                  & pbr_types::STANDARD_MATERIAL_FLAGS_DOUBLE_SIDED_BIT) != 0u;\n    \
                  var ashlar_normal_ts = surface.normal * vec3<f32>(1.0, -1.0, 1.0);\n    \
@@ -2141,9 +2140,9 @@ fn fragment_entry(body: &Body) -> String {
                  ashlar_normal_ts = -ashlar_normal_ts;\n    }\n    \
                  let tbn = calculate_tbn_mikktspace(pbr_input.world_normal, \
                  in.world_tangent);\n    \
-                 pbr_input.N = normalize(tbn * ashlar_normal_ts);\n\
-                 #endif"
-                    .to_owned(),
+                 pbr_input.N = normalize(tbn * ashlar_normal_ts);\n    \
+                 }"
+                .to_owned(),
             ),
             // `height` is baked and addressable and bound to no slot, exactly
             // as a baked surface's height map is.
@@ -2171,25 +2170,20 @@ fn fragment_entry(body: &Body) -> String {
 fn prepass_entry(body: &Body) -> String {
     let has_normal = body.ports.iter().any(|(port, _)| port == "normal");
     let mut text = String::from(
-        "\n#ifdef PREPASS_FRAGMENT\n@fragment\nfn fragment(in: VertexOutput, \
+        "\n@if(PREPASS_FRAGMENT)\n@fragment\nfn fragment(in: VertexOutput, \
          @builtin(front_facing) is_front: bool) -> FragmentOutput {\n    \
          pbr_prepass_functions::prepass_alpha_discard(in);\n    \
-         var out: FragmentOutput;\n\
-         #ifdef UNCLIPPED_DEPTH_ORTHO_EMULATION\n    \
-         out.frag_depth = in.unclipped_depth;\n\
-         #endif\n",
+         var out: FragmentOutput;\n    \
+         @if(UNCLIPPED_DEPTH_ORTHO_EMULATION) out.frag_depth = in.unclipped_depth;\n",
     );
     if has_normal {
         text.push_str(
-            "#ifdef NORMAL_PREPASS\n\
-             #ifdef BINDLESS\n    \
-             let ashlar_slot = mesh[in.instance_index].material_and_lightmap_bind_group_slot \
-             & 0xffffu;\n    \
-             let ashlar_material =\n        \
-             pbr_bindings::material_array[material_indices[ashlar_slot].material];\n\
-             #else\n    \
-             let ashlar_material = pbr_bindings::material;\n\
-             #endif\n    \
+            "    @if(NORMAL_PREPASS) {\n    \
+             @if(BINDLESS) let ashlar_slot = \
+             mesh[in.instance_index].material_and_lightmap_bind_group_slot & 0xffffu;\n    \
+             @if(BINDLESS) let ashlar_material =\n        \
+             pbr_bindings::material_array[material_indices[ashlar_slot].material];\n    \
+             @else let ashlar_material = pbr_bindings::material;\n    \
              let ashlar_uv = (ashlar_material.uv_transform * vec3<f32>(in.uv, 1.0)).xy;\n    \
              let ashlar_double_sided = (ashlar_material.flags\n        \
              & pbr_types::STANDARD_MATERIAL_FLAGS_DOUBLE_SIDED_BIT) != 0u;\n    \
@@ -2209,30 +2203,25 @@ fn prepass_entry(body: &Body) -> String {
         // geometric normal, which is what it would have written for a mesh with
         // no normal map at all.
         text.push_str(
-            "#ifdef VERTEX_TANGENTS\n    \
-             let tbn = pbr_functions::calculate_tbn_mikktspace(ashlar_world_normal, \
-             in.world_tangent);\n    \
-             var ashlar_normal_ts = surface.normal * vec3<f32>(1.0, -1.0, 1.0);\n    \
-             if ashlar_double_sided && !is_front {\n        \
+            "    @if(VERTEX_TANGENTS) let tbn = \
+             pbr_functions::calculate_tbn_mikktspace(ashlar_world_normal, in.world_tangent);\n    \
+             @if(VERTEX_TANGENTS) var ashlar_normal_ts = \
+             surface.normal * vec3<f32>(1.0, -1.0, 1.0);\n    \
+             @if(VERTEX_TANGENTS) if ashlar_double_sided && !is_front {\n        \
              ashlar_normal_ts = -ashlar_normal_ts;\n    }\n    \
-             let ashlar_normal = normalize(tbn * ashlar_normal_ts);\n\
-             #else\n    \
-             let ashlar_normal = ashlar_world_normal;\n\
-             #endif\n    \
-             out.normal = vec4<f32>(ashlar_normal * 0.5 + vec3<f32>(0.5), 1.0);\n\
-             #endif\n",
+             @if(VERTEX_TANGENTS) let ashlar_normal = normalize(tbn * ashlar_normal_ts);\n    \
+             @else let ashlar_normal = ashlar_world_normal;\n    \
+             out.normal = vec4<f32>(ashlar_normal * 0.5 + vec3<f32>(0.5), 1.0);\n    \
+             }\n",
         );
     }
     text.push_str(
-        "#ifdef MOTION_VECTOR_PREPASS\n    \
-         out.motion_vector =\n        \
+        "    @if(MOTION_VECTOR_PREPASS) out.motion_vector =\n        \
          pbr_prepass_functions::calculate_motion_vector(in.world_position, \
-         in.previous_world_position);\n\
-         #endif\n    \
+         in.previous_world_position);\n    \
          return out;\n}\n\
-         #else\n@fragment\nfn fragment(in: VertexOutput) {\n    \
-         pbr_prepass_functions::prepass_alpha_discard(in);\n}\n\
-         #endif\n",
+         @if(!PREPASS_FRAGMENT)\n@fragment\nfn fragment(in: VertexOutput) {\n    \
+         pbr_prepass_functions::prepass_alpha_discard(in);\n}\n",
     );
     text
 }

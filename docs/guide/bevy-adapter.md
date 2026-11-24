@@ -377,7 +377,7 @@ a despawn in the message's frame, a respawn after a change, the far ring, `thing
 A surface whose definition has a `glazing` profile is built by `ashlar_surface_with_height` as a pane: `AlphaMode::Premultiplied`, `double_sided = false` with the default back-face cull even when the definition asks for two sides, `metallic = 0`,
 `reflectance = sqrt(F0 / 0.16)` (Bevy takes F0 as 0.16 times reflectance squared, so glass's 0.04 is a reflectance of 0.5), no puddles, and two more rows in `AntiTilingUniform`, `glazing` (the tint and opacity) and `glazing_glow` (the glow and `glow_from`), zero when there is no glazing.
 A glazed piece gets `NotShadowCaster`, as water and stained glass do, because Bevy draws a premultiplied material into the shadow map and nothing else lets the sun through.
-`anti_tiling.wgsl` takes one runtime branch on `glazing.w > 0`, with no shader def and no new binding.
+`anti_tiling.wesl` takes one runtime branch on `glazing.w > 0`, with no shader def and no new binding.
 Its alpha is `clamp(opacity * (1 + 0.6 * (1 - luma)), 0, 0.85)`, where the luma is the albedo map's alone;
 the glow is added to the lit colour after Bevy's lighting and not through `emissive`, which Bevy multiplies by the pane's alpha;
 and under `DISTANCE_FOG` the shader fogs the pane itself before `main_pass_post_lighting_processing`, with the material's fog bit cleared for that call, so a camera that tonemaps in the shader fogs a linear colour.

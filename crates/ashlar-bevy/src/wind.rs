@@ -458,7 +458,7 @@ impl Plugin for StrandWindPlugin {
             shaders
                 .insert(
                     stage.id(),
-                    Shader::from_wgsl(wgsl(stage), format!("ashlar/strand-wind/{label}.wgsl")),
+                    Shader::from_wesl(wgsl(stage), format!("ashlar/strand-wind/{label}.wesl")),
                 )
                 .unwrap_or_else(|error| {
                     panic!("registering the strand wind {label} shader: {error}")
@@ -514,13 +514,14 @@ pub fn wgsl(stage: WindStage) -> String {
 
 /// The main pass's imports, and the clock where the main pass keeps it.
 const VERTEX_IMPORTS: &str = "\
-#import bevy_pbr::{
-    mesh_functions,
-    view_transformations::position_world_to_clip,
-    forward_io::VertexOutput,
-    mesh_view_bindings::globals,
-}
 
+
+import bevy_pbr::{
+    render::mesh_functions,
+    render::view_transformations::position_world_to_clip,
+    render::forward_io::VertexOutput,
+    render::mesh_view_bindings::globals,
+};
 ";
 
 /// The prepass's imports.
@@ -531,38 +532,32 @@ const VERTEX_IMPORTS: &str = "\
 /// `ashlar-material` says the same thing at more length; this is that fact
 /// again, for the vertex stage.
 const PREPASS_IMPORTS: &str = "\
-#import bevy_pbr::{
-    mesh_functions,
-    view_transformations::position_world_to_clip,
-    prepass_io::VertexOutput,
-}
-#import bevy_render::globals::Globals
+import bevy_pbr::{
+    render::mesh_functions,
+    render::view_transformations::position_world_to_clip,
+    prepass::io::VertexOutput,
+};
+import bevy_render::globals::Globals;
 
 @group(0) @binding(1) var<uniform> ashlar_globals: Globals;
 
 ";
 
 const INSTANCED_PREPASS_IMPORTS: &str = "\
-#import bevy_pbr::{
-    mesh_functions,
-    view_transformations::position_world_to_clip,
-    prepass_io::VertexOutput,
-}
-#ifdef PREPASS_FRAGMENT
-#import bevy_pbr::{
-    prepass_io::FragmentOutput,
-    pbr_bindings,
-    pbr_functions,
-    pbr_types,
-}
-#ifdef MOTION_VECTOR_PREPASS
-#import bevy_pbr::pbr_prepass_functions::calculate_motion_vector
-#endif
-#ifdef VISIBILITY_RANGE_DITHER
-#import bevy_pbr::pbr_functions::visibility_range_dither
-#endif
-#endif
-#import bevy_render::globals::Globals
+import bevy_pbr::{
+    render::mesh_functions,
+    render::view_transformations::position_world_to_clip,
+    prepass::io::VertexOutput,
+};
+@if(PREPASS_FRAGMENT) import bevy_pbr::{
+    prepass::io::FragmentOutput,
+    render::pbr_bindings,
+    render::pbr_functions,
+    render::pbr_types,
+};
+@if(PREPASS_FRAGMENT && MOTION_VECTOR_PREPASS) import bevy_pbr::render::pbr_prepass_functions::calculate_motion_vector;
+@if(PREPASS_FRAGMENT && VISIBILITY_RANGE_DITHER) import bevy_pbr::render::pbr_functions::visibility_range_dither;
+import bevy_render::globals::Globals;
 
 @group(0) @binding(1) var<uniform> ashlar_globals: Globals;
 
@@ -570,15 +565,15 @@ const INSTANCED_PREPASS_IMPORTS: &str = "\
 
 /// The uniform block, at the material bind group.
 ///
-/// `#{MATERIAL_BIND_GROUP}` is a `naga_oil` directive Bevy substitutes, and it
-/// is how a shader written by hand names the group an `AsBindGroup` derive put
-/// it in without hard-coding the number.
+/// `constants::MATERIAL_BIND_GROUP` is a constant Bevy supplies when it compiles
+/// the WESL, and it is how a shader written by hand names the group an
+/// `AsBindGroup` derive put it in without hard-coding the number.
 const UNIFORM: &str = "\
 struct AshlarWind {
     flow: vec4<f32>,
     gust: vec4<f32>,
 };
-@group(#{MATERIAL_BIND_GROUP}) @binding(100) var<uniform> ashlar_wind: AshlarWind;
+@group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> ashlar_wind: AshlarWind;
 
 ";
 
@@ -624,25 +619,17 @@ fn ashlar_bend(world: vec3<f32>, wind: vec3<f32>, seconds: f32) -> vec3<f32> {
 
 /// The main pass entry point.
 ///
-/// `bevy_pbr::mesh.wgsl`'s own vertex stage with two changes: the vertex struct
+/// `bevy_pbr`'s own `render/mesh.wesl` vertex stage with two changes: the vertex struct
 /// carries the wind attribute, and the world position is bent before it is
-/// projected. Every `#ifdef` here is one of Bevy's, copied so that a strand
+/// projected. Every `@if` here is one of Bevy's, copied so that a strand
 /// mesh that gains or loses an attribute still compiles.
 const VERTEX_ENTRY: &str = "\
 struct AshlarStrandVertex {
     @builtin(instance_index) instance_index: u32,
-#ifdef VERTEX_POSITIONS
-    @location(0) position: vec3<f32>,
-#endif
-#ifdef VERTEX_NORMALS
-    @location(1) normal: vec3<f32>,
-#endif
-#ifdef VERTEX_UVS_A
-    @location(2) uv: vec2<f32>,
-#endif
-#ifdef VERTEX_COLORS
-    @location(5) color: vec4<f32>,
-#endif
+    @if(VERTEX_POSITIONS) @location(0) position: vec3<f32>,
+    @if(VERTEX_NORMALS) @location(1) normal: vec3<f32>,
+    @if(VERTEX_UVS_A) @location(2) uv: vec2<f32>,
+    @if(VERTEX_COLORS) @location(5) color: vec4<f32>,
     @location(8) wind: vec3<f32>,
 };
 
@@ -651,39 +638,27 @@ fn vertex(vertex: AshlarStrandVertex) -> VertexOutput {
     var out: VertexOutput;
     let mesh_world_from_local = mesh_functions::get_world_from_local(vertex.instance_index);
 
-#ifdef VERTEX_NORMALS
-    out.world_normal = mesh_functions::mesh_normal_local_to_world(
+    @if(VERTEX_NORMALS) out.world_normal = mesh_functions::mesh_normal_local_to_world(
         vertex.normal,
         vertex.instance_index,
     );
-#endif
 
-#ifdef VERTEX_POSITIONS
-    var world = mesh_functions::mesh_position_local_to_world(
+    @if(VERTEX_POSITIONS) var world = mesh_functions::mesh_position_local_to_world(
         mesh_world_from_local,
         vec4<f32>(vertex.position, 1.0),
     );
-    world = vec4<f32>(ashlar_bend(world.xyz, vertex.wind, globals.time), world.w);
-    out.world_position = world;
-    out.position = position_world_to_clip(world.xyz);
-#endif
+    @if(VERTEX_POSITIONS) world = vec4<f32>(ashlar_bend(world.xyz, vertex.wind, globals.time), world.w);
+    @if(VERTEX_POSITIONS) out.world_position = world;
+    @if(VERTEX_POSITIONS) out.position = position_world_to_clip(world.xyz);
 
-#ifdef VERTEX_UVS_A
-    out.uv = vertex.uv;
-#endif
+    @if(VERTEX_UVS_A) out.uv = vertex.uv;
 
-#ifdef VERTEX_COLORS
-    out.color = vertex.color;
-#endif
+    @if(VERTEX_COLORS) out.color = vertex.color;
 
-#ifdef VERTEX_OUTPUT_INSTANCE_INDEX
-    out.instance_index = vertex.instance_index;
-#endif
+    @if(VERTEX_OUTPUT_INSTANCE_INDEX) out.instance_index = vertex.instance_index;
 
-#ifdef VISIBILITY_RANGE_DITHER
-    out.visibility_range_dither = mesh_functions::get_visibility_range_dither_level(
+    @if(VISIBILITY_RANGE_DITHER) out.visibility_range_dither = mesh_functions::get_visibility_range_dither_level(
         vertex.instance_index, mesh_world_from_local[3]);
-#endif
 
     return out;
 }
@@ -705,17 +680,9 @@ const PREPASS_ENTRY: &str = "\
 struct AshlarStrandVertex {
     @builtin(instance_index) instance_index: u32,
     @location(0) position: vec3<f32>,
-#ifdef VERTEX_UVS_A
-    @location(1) uv: vec2<f32>,
-#endif
-#ifdef NORMAL_PREPASS_OR_DEFERRED_PREPASS
-#ifdef VERTEX_NORMALS
-    @location(3) normal: vec3<f32>,
-#endif
-#endif
-#ifdef VERTEX_COLORS
-    @location(7) color: vec4<f32>,
-#endif
+    @if(VERTEX_UVS_A) @location(1) uv: vec2<f32>,
+    @if(NORMAL_PREPASS_OR_DEFERRED_PREPASS && VERTEX_NORMALS) @location(3) normal: vec3<f32>,
+    @if(VERTEX_COLORS) @location(7) color: vec4<f32>,
     @location(8) wind: vec3<f32>,
 };
 
@@ -732,47 +699,31 @@ fn vertex(vertex: AshlarStrandVertex) -> VertexOutput {
     out.world_position = world;
     out.position = position_world_to_clip(world.xyz);
 
-#ifdef UNCLIPPED_DEPTH_ORTHO_EMULATION
-    out.unclipped_depth = out.position.z;
-    out.position.z = min(out.position.z, 1.0);
-#endif
+    @if(UNCLIPPED_DEPTH_ORTHO_EMULATION) out.unclipped_depth = out.position.z;
+    @if(UNCLIPPED_DEPTH_ORTHO_EMULATION) out.position.z = min(out.position.z, 1.0);
 
-#ifdef VERTEX_UVS_A
-    out.uv = vertex.uv;
-#endif
+    @if(VERTEX_UVS_A) out.uv = vertex.uv;
 
-#ifdef NORMAL_PREPASS_OR_DEFERRED_PREPASS
-#ifdef VERTEX_NORMALS
-    out.world_normal = mesh_functions::mesh_normal_local_to_world(
+    @if(NORMAL_PREPASS_OR_DEFERRED_PREPASS && VERTEX_NORMALS) out.world_normal = mesh_functions::mesh_normal_local_to_world(
         vertex.normal,
         vertex.instance_index,
     );
-#endif
-#endif
 
-#ifdef VERTEX_COLORS
-    out.color = vertex.color;
-#endif
+    @if(VERTEX_COLORS) out.color = vertex.color;
 
-#ifdef MOTION_VECTOR_PREPASS
-    let previous = mesh_functions::mesh_position_local_to_world(
+    @if(MOTION_VECTOR_PREPASS) let previous = mesh_functions::mesh_position_local_to_world(
         mesh_functions::get_previous_world_from_local(vertex.instance_index),
         vec4<f32>(vertex.position, 1.0),
     );
-    out.previous_world_position = vec4<f32>(
+    @if(MOTION_VECTOR_PREPASS) out.previous_world_position = vec4<f32>(
         ashlar_bend(previous.xyz, vertex.wind, ashlar_globals.time - ashlar_globals.delta_time),
         previous.w,
     );
-#endif
 
-#ifdef VERTEX_OUTPUT_INSTANCE_INDEX
-    out.instance_index = vertex.instance_index;
-#endif
+    @if(VERTEX_OUTPUT_INSTANCE_INDEX) out.instance_index = vertex.instance_index;
 
-#ifdef VISIBILITY_RANGE_DITHER
-    out.visibility_range_dither = mesh_functions::get_visibility_range_dither_level(
+    @if(VISIBILITY_RANGE_DITHER) out.visibility_range_dither = mesh_functions::get_visibility_range_dither_level(
         vertex.instance_index, mesh_world_from_local[3]);
-#endif
 
     return out;
 }
@@ -789,8 +740,8 @@ struct AshlarStrandRoot {
     pos_len: vec4<u32>,
     dirs_colors: vec4<u32>,
 };
-@group(#{MATERIAL_BIND_GROUP}) @binding(100) var<uniform> ashlar_instanced: AshlarInstancedParams;
-@group(#{MATERIAL_BIND_GROUP}) @binding(101) var<storage, read> ashlar_strand_roots: array<AshlarStrandRoot>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> ashlar_instanced: AshlarInstancedParams;
+@group(constants::MATERIAL_BIND_GROUP) @binding(101) var<storage, read> ashlar_strand_roots: array<AshlarStrandRoot>;
 
 ";
 
@@ -928,39 +879,27 @@ fn vertex(vertex: AshlarInstancedVertex) -> VertexOutput {
     let expanded = ashlar_eval_strand(vertex.packed);
     let mesh_world_from_local = mesh_functions::get_world_from_local(vertex.instance_index);
 
-#ifdef VERTEX_NORMALS
-    out.world_normal = mesh_functions::mesh_normal_local_to_world(
+    @if(VERTEX_NORMALS) out.world_normal = mesh_functions::mesh_normal_local_to_world(
         expanded.local_normal,
         vertex.instance_index,
     );
-#endif
 
-#ifdef VERTEX_POSITIONS
-    var world = mesh_functions::mesh_position_local_to_world(
+    @if(VERTEX_POSITIONS) var world = mesh_functions::mesh_position_local_to_world(
         mesh_world_from_local,
         vec4<f32>(expanded.local_pos, 1.0),
     );
-    world = vec4<f32>(ashlar_instanced_bend(world.xyz, expanded.wind, globals.time), world.w);
-    out.world_position = world;
-    out.position = position_world_to_clip(world.xyz);
-#endif
+    @if(VERTEX_POSITIONS) world = vec4<f32>(ashlar_instanced_bend(world.xyz, expanded.wind, globals.time), world.w);
+    @if(VERTEX_POSITIONS) out.world_position = world;
+    @if(VERTEX_POSITIONS) out.position = position_world_to_clip(world.xyz);
 
-#ifdef VERTEX_UVS_A
-    out.uv = expanded.uv;
-#endif
+    @if(VERTEX_UVS_A) out.uv = expanded.uv;
 
-#ifdef VERTEX_COLORS
-    out.color = expanded.color;
-#endif
+    @if(VERTEX_COLORS) out.color = expanded.color;
 
-#ifdef VERTEX_OUTPUT_INSTANCE_INDEX
-    out.instance_index = vertex.instance_index;
-#endif
+    @if(VERTEX_OUTPUT_INSTANCE_INDEX) out.instance_index = vertex.instance_index;
 
-#ifdef VISIBILITY_RANGE_DITHER
-    out.visibility_range_dither = mesh_functions::get_visibility_range_dither_level(
+    @if(VISIBILITY_RANGE_DITHER) out.visibility_range_dither = mesh_functions::get_visibility_range_dither_level(
         vertex.instance_index, mesh_world_from_local[3]);
-#endif
 
     return out;
 }
@@ -986,34 +925,23 @@ fn vertex(vertex: AshlarInstancedVertex) -> VertexOutput {
     out.world_position = world;
     out.position = position_world_to_clip(world.xyz);
 
-#ifdef UNCLIPPED_DEPTH_ORTHO_EMULATION
-    out.unclipped_depth = out.position.z;
-    out.position.z = min(out.position.z, 1.0);
-#endif
+    @if(UNCLIPPED_DEPTH_ORTHO_EMULATION) out.unclipped_depth = out.position.z;
+    @if(UNCLIPPED_DEPTH_ORTHO_EMULATION) out.position.z = min(out.position.z, 1.0);
 
-#ifdef VERTEX_UVS_A
-    out.uv = expanded.uv;
-#endif
+    @if(VERTEX_UVS_A) out.uv = expanded.uv;
 
-#ifdef NORMAL_PREPASS_OR_DEFERRED_PREPASS
-#ifdef VERTEX_NORMALS
-    out.world_normal = mesh_functions::mesh_normal_local_to_world(
+    @if(NORMAL_PREPASS_OR_DEFERRED_PREPASS && VERTEX_NORMALS) out.world_normal = mesh_functions::mesh_normal_local_to_world(
         expanded.local_normal,
         vertex.instance_index,
     );
-#endif
-#endif
 
-#ifdef VERTEX_COLORS
-    out.color = expanded.color;
-#endif
+    @if(VERTEX_COLORS) out.color = expanded.color;
 
-#ifdef MOTION_VECTOR_PREPASS
-    let previous = mesh_functions::mesh_position_local_to_world(
+    @if(MOTION_VECTOR_PREPASS) let previous = mesh_functions::mesh_position_local_to_world(
         mesh_functions::get_previous_world_from_local(vertex.instance_index),
         vec4<f32>(expanded.local_pos, 1.0),
     );
-    out.previous_world_position = vec4<f32>(
+    @if(MOTION_VECTOR_PREPASS) out.previous_world_position = vec4<f32>(
         ashlar_instanced_bend(
             previous.xyz,
             expanded.wind,
@@ -1021,48 +949,32 @@ fn vertex(vertex: AshlarInstancedVertex) -> VertexOutput {
         ),
         previous.w,
     );
-#endif
 
-#ifdef VERTEX_OUTPUT_INSTANCE_INDEX
-    out.instance_index = vertex.instance_index;
-#endif
+    @if(VERTEX_OUTPUT_INSTANCE_INDEX) out.instance_index = vertex.instance_index;
 
-#ifdef VISIBILITY_RANGE_DITHER
-    out.visibility_range_dither = mesh_functions::get_visibility_range_dither_level(
+    @if(VISIBILITY_RANGE_DITHER) out.visibility_range_dither = mesh_functions::get_visibility_range_dither_level(
         vertex.instance_index, mesh_world_from_local[3]);
-#endif
 
     return out;
 }
 
-#ifdef PREPASS_FRAGMENT
-@fragment
+@if(PREPASS_FRAGMENT) @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
-#ifdef VISIBILITY_RANGE_DITHER
-    visibility_range_dither(in.position, in.visibility_range_dither);
-#endif
+    @if(VISIBILITY_RANGE_DITHER) visibility_range_dither(in.position, in.visibility_range_dither);
     var out: FragmentOutput;
-#ifdef UNCLIPPED_DEPTH_ORTHO_EMULATION
-    out.frag_depth = in.unclipped_depth;
-#endif
-#ifdef NORMAL_PREPASS
-    let material = pbr_bindings::material;
-    let double_sided = (material.flags & pbr_types::STANDARD_MATERIAL_FLAGS_DOUBLE_SIDED_BIT) != 0u;
-    var normal = pbr_functions::prepare_world_normal(in.world_normal, double_sided, is_front);
-    if (material.flags & pbr_types::STANDARD_MATERIAL_FLAGS_UNLIT_BIT) != 0u {
+    @if(UNCLIPPED_DEPTH_ORTHO_EMULATION) out.frag_depth = in.unclipped_depth;
+    @if(NORMAL_PREPASS) let material = pbr_bindings::material;
+    @if(NORMAL_PREPASS) let double_sided = (material.flags & pbr_types::STANDARD_MATERIAL_FLAGS_DOUBLE_SIDED_BIT) != 0u;
+    @if(NORMAL_PREPASS) var normal = pbr_functions::prepare_world_normal(in.world_normal, double_sided, is_front);
+    @if(NORMAL_PREPASS) if (material.flags & pbr_types::STANDARD_MATERIAL_FLAGS_UNLIT_BIT) != 0u {
         normal = in.world_normal;
     }
-    out.normal = vec4<f32>(normal * 0.5 + vec3<f32>(0.5), 1.0);
-#endif
-#ifdef MOTION_VECTOR_PREPASS
-    out.motion_vector = calculate_motion_vector(in.world_position, in.previous_world_position);
-#endif
+    @if(NORMAL_PREPASS) out.normal = vec4<f32>(normal * 0.5 + vec3<f32>(0.5), 1.0);
+    @if(MOTION_VECTOR_PREPASS) out.motion_vector = calculate_motion_vector(in.world_position, in.previous_world_position);
     return out;
 }
-#else
-@fragment
+@if(!PREPASS_FRAGMENT) @fragment
 fn fragment(in: VertexOutput) {}
-#endif
 ";
 
 #[cfg(test)]
@@ -1159,9 +1071,9 @@ mod tests {
         for stage in [WindStage::Prepass, WindStage::InstancedPrepass] {
             let source = wgsl(stage);
             let motion = source
-                .split("#ifdef MOTION_VECTOR_PREPASS\n    let previous")
+                .split("@if(MOTION_VECTOR_PREPASS) let previous")
                 .nth(1)
-                .and_then(|rest| rest.split("#endif").next())
+                .and_then(|rest| rest.split("@if(VERTEX_OUTPUT_INSTANCE_INDEX)").next())
                 .unwrap_or_else(|| panic!("{stage:?}: a previous position under motion vectors"));
             assert!(
                 motion.contains("get_previous_world_from_local(vertex.instance_index)"),

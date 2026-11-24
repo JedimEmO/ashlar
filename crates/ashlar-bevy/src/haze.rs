@@ -196,7 +196,7 @@ pub struct AshlarHazeBox(pub Transform);
 /// that is the same every frame; see the module docs.
 pub const DITHER: f32 = 1.0;
 
-/// The line of Bevy 0.19.1's `volumetric_fog.wgsl` the plugin replaces, and
+/// The line of Bevy 0.20.1's `volumetric_fog.wesl` the plugin replaces, and
 /// what it puts there: a negative jitter is a share of the ray's own step by
 /// a pattern of the pixel alone. Public so a test can hold it against the
 /// shader Bevy ships.
@@ -232,7 +232,7 @@ pub const FOG_SHADER_ERODE: [&str; 2] = [
     "sample_shadow_map_hardware(light_local.xy, light_local.z, array_index);
                 if (jitter_strength < 0.0) {
                     let ashlar_texel = 1.5 / vec2<f32>(textureDimensions(
-                        bevy_pbr::mesh_view_bindings::directional_shadow_textures));
+                        package::render::mesh_view_bindings::directional_shadow_textures));
                     local_light_attenuation = min(
                         sample_shadow_map_hardware(
                             light_local.xy + ashlar_texel * vec2<f32>(0.0, 1.0),
@@ -375,7 +375,7 @@ fn patch_fog_shader(mut state: ResMut<FogShader>, shaders: Option<ResMut<Assets<
     };
     let Some(id) = shaders
         .iter()
-        .find(|(_, shader)| shader.path.ends_with("volumetric_fog/volumetric_fog.wgsl"))
+        .find(|(_, shader)| shader.path.ends_with("volumetric_fog/volumetric_fog.wesl"))
         .map(|(id, _)| id)
     else {
         return;
@@ -384,7 +384,7 @@ fn patch_fog_shader(mut state: ResMut<FogShader>, shaders: Option<ResMut<Assets<
         return;
     };
     let patched = match &shader.source {
-        Source::Wgsl(text)
+        Source::Wesl(text)
             if text.matches(FOG_SHADER_PATCH[0]).count() == 1
                 && text.matches(FOG_SHADER_ERODE[0]).count() == 1 =>
         {
@@ -396,7 +396,7 @@ fn patch_fog_shader(mut state: ResMut<FogShader>, shaders: Option<ResMut<Assets<
         _ => None,
     };
     if let Some(patched) = patched {
-        shader.source = Source::Wgsl(patched.into());
+        shader.source = Source::Wesl(patched.into());
         *state = FogShader::Dithers;
     } else {
         tracing::error!(
@@ -745,9 +745,9 @@ mod tests {
         let mut app = app();
         let mut shaders = Assets::<Shader>::default();
         let id = shaders
-            .add(Shader::from_wgsl(
+            .add(Shader::from_wesl(
                 text.to_owned(),
-                "embedded://bevy_pbr/volumetric_fog/volumetric_fog.wgsl",
+                "embedded://bevy_pbr/volumetric_fog/volumetric_fog.wesl",
             ))
             .id();
         app.insert_resource(shaders);
@@ -767,7 +767,7 @@ mod tests {
         app.update();
         let fog = *app.world().get::<VolumetricFog>(camera).expect("the pass");
         let shaders = app.world().resource::<Assets<Shader>>();
-        let Source::Wgsl(now) = &shaders.get(id).expect("the shader").source else {
+        let Source::Wesl(now) = &shaders.get(id).expect("the shader").source else {
             panic!("not WGSL");
         };
         (fog, now.to_string())

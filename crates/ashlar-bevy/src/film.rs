@@ -77,7 +77,7 @@ use bevy::{
 
 use crate::clock::AshlarClock;
 
-/// The id `film.wgsl` is registered under: a random constant, as the sky's is.
+/// The id `film.wesl` is registered under: a random constant, as the sky's is.
 const FILM_SHADER: Uuid = Uuid::from_u128(0x5e1d_0c7a_92f3_4b68_a14e_7d3b_c8f2_0619);
 
 /// A weak handle to the film shader. The plugin's insert owns the asset.
@@ -86,7 +86,7 @@ fn film_shader_handle() -> Handle<Shader> {
 }
 
 /// The film pass's text.
-pub const FILM_WGSL: &str = include_str!("film.wgsl");
+pub const FILM_WESL: &str = include_str!("film.wesl");
 
 /// How many frames the grain runs through before it repeats.
 const FRAME_PERIOD: u32 = 1024;
@@ -215,7 +215,7 @@ impl Plugin for AshlarFilmPlugin {
         shaders
             .insert(
                 film_shader_handle().id(),
-                Shader::from_wgsl(FILM_WGSL, "ashlar/film.wgsl"),
+                Shader::from_wesl(FILM_WESL, "ashlar/film.wesl"),
             )
             .unwrap_or_else(|error| panic!("registering the film shader: {error}"));
     }
@@ -304,9 +304,9 @@ mod tests {
         ];
         let mut from = 0;
         for field in fields {
-            let at = FILM_WGSL[from..]
+            let at = FILM_WESL[from..]
                 .find(field)
-                .unwrap_or_else(|| panic!("film.wgsl has no `{field}` after the one before"));
+                .unwrap_or_else(|| panic!("film.wesl has no `{field}` after the one before"));
             from += at + field.len();
         }
     }

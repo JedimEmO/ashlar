@@ -6,7 +6,7 @@
 //! on a GPU.
 
 use ashlar_bevy::space::{
-    AshlarPlanet, AshlarSpace, AshlarSpaceUniform, SPACE_CUBEMAP_SIDE, SPACE_WGSL,
+    AshlarPlanet, AshlarSpace, AshlarSpaceUniform, SPACE_CUBEMAP_SIDE, SPACE_WESL,
     space_environment_cubemap,
 };
 use bevy::prelude::*;
@@ -187,20 +187,20 @@ fn between<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
 
 #[test]
 fn the_space_dome_shares_the_sky_domes_vertex_and_prepass() {
-    let sky = ashlar_bevy::environment::SKY_WGSL;
-    // In `sky.wgsl` the shared stages run from the vertex input to the end
+    let sky = ashlar_bevy::environment::SKY_WESL;
+    // In `sky.wesl` the shared stages run from the vertex input to the end
     // of the prepass fragment, the line before the main fragment's `#else`.
     let shared = format!(
         "struct Vertex {{{}",
         between(sky, "struct Vertex {", "#else\n")
     );
-    let copied = between(SPACE_WGSL, "// dome: begin\n", "// dome: end\n");
+    let copied = between(SPACE_WESL, "// dome: begin\n", "// dome: end\n");
     assert!(
         copied.contains("fn vertex(") && copied.contains("MOTION_VECTOR_PREPASS"),
-        "the dome block of space.wgsl lost its stages"
+        "the dome block of space.wesl lost its stages"
     );
     assert_eq!(
         copied, shared,
-        "space.wgsl's dome block has drifted from sky.wgsl's vertex and prepass"
+        "space.wesl's dome block has drifted from sky.wesl's vertex and prepass"
     );
 }

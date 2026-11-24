@@ -1310,7 +1310,7 @@ fn drawn_slabs(what: &str, studio: &mut Studio, merged: bool, library: MaterialL
 /// The brick slab drawn with anti-tiling on `rig`, masked or not, through the
 /// same assertions as the plain baked files.
 ///
-/// What this holds up is `anti_tiling.wgsl` meeting a driver in each pipeline
+/// What this holds up is `anti_tiling.wesl` meeting a driver in each pipeline
 /// it has an entry for: the colour pass on every camera, the prepass fragment
 /// that writes a normal and a motion vector, and, masked, the cut-out in the
 /// prepass with and without a colour target. A deferred camera draws the

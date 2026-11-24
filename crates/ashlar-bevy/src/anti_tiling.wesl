@@ -35,62 +35,42 @@
 // leaves four. The def is set by the material's type, so the bindings below
 // are the ones that type's bind group layout declares.
 
-#import bevy_pbr::mesh_view_bindings::view
-#import bevy_pbr::mesh_functions
-#import bevy_pbr::mesh_functions::{get_world_from_local, get_tag}
-#ifdef ASHLAR_COMPACT_VERTEX
-#import bevy_pbr::view_transformations::position_world_to_clip
-#endif
-#ifdef PREPASS_PIPELINE
-#import bevy_pbr::{
-    prepass_io::{VertexOutput, FragmentOutput},
-    pbr_bindings,
-    pbr_functions,
-    pbr_types,
-}
-#ifdef ASHLAR_COMPACT_VERTEX
-#import bevy_render::globals::Globals
-@group(0) @binding(1) var<uniform> ashlar_globals: Globals;
-#endif
-#ifdef MOTION_VECTOR_PREPASS
-#import bevy_pbr::pbr_prepass_functions::calculate_motion_vector
-#endif
-#else
-#import bevy_pbr::{
-    ambient,
-    clustered_forward as clustering,
-    forward_io::{VertexOutput, FragmentOutput},
-    lighting,
-    mesh_types,
-    mesh_view_bindings::{clustered_lights, globals, lights},
-    mesh_view_types,
-    pbr_bindings,
-    pbr_fragment::pbr_input_from_standard_material,
-    pbr_functions::{alpha_discard, apply_pbr_lighting, calculate_tbn_mikktspace, main_pass_post_lighting_processing},
-    pbr_types,
-    shadows,
-}
-#ifdef ENVIRONMENT_MAP
-#import bevy_pbr::environment_map
-#endif
-#ifdef CONTACT_SHADOWS
-#ifdef DEPTH_PREPASS
-#import bevy_pbr::mesh_view_bindings::contact_shadows_settings
-#import bevy_pbr::pbr_functions::calculate_contact_shadow
-#endif
-#endif
-#ifdef DEPTH_PREPASS
-#import bevy_pbr::prepass_utils
-#import bevy_pbr::view_transformations::depth_ndc_to_view_z
-#endif
-#ifdef DISTANCE_FOG
-#import bevy_pbr::mesh_view_bindings::fog
-#import bevy_pbr::pbr_functions::apply_fog
-#endif
-#endif
-#ifdef VISIBILITY_RANGE_DITHER
-#import bevy_pbr::pbr_functions::visibility_range_dither
-#endif
+import bevy_pbr::render::mesh_view_bindings::view;
+import bevy_pbr::render::mesh_functions;
+import bevy_pbr::render::mesh_functions::{get_world_from_local, get_tag};
+@if(ASHLAR_COMPACT_VERTEX) import bevy_pbr::render::view_transformations::position_world_to_clip;
+@if(PREPASS_PIPELINE) import bevy_pbr::{
+    prepass::io::{VertexOutput, FragmentOutput},
+    render::pbr_bindings,
+    render::pbr_functions,
+    render::pbr_types,
+};
+@if(PREPASS_PIPELINE && ASHLAR_COMPACT_VERTEX) import bevy_render::globals::Globals;
+@if(PREPASS_PIPELINE && MOTION_VECTOR_PREPASS) import bevy_pbr::render::pbr_prepass_functions::calculate_motion_vector;
+@if(!PREPASS_PIPELINE) import bevy_pbr::{
+    render::pbr_ambient as ambient,
+    render::clustered_forward as clustering,
+    render::forward_io::{VertexOutput, FragmentOutput},
+    render::pbr_lighting as lighting,
+    render::mesh_types,
+    render::mesh_view_bindings::{clustered_lights, globals, lights},
+    render::mesh_view_types,
+    render::pbr_bindings,
+    render::pbr_fragment::pbr_input_from_standard_material,
+    render::pbr_functions::{alpha_discard, apply_pbr_lighting, calculate_tbn_mikktspace, main_pass_post_lighting_processing},
+    render::pbr_types,
+    render::shadows,
+};
+@if(!PREPASS_PIPELINE && ENVIRONMENT_MAP) import bevy_pbr::light_probe::environment_map;
+@if(!PREPASS_PIPELINE && CONTACT_SHADOWS && DEPTH_PREPASS) import bevy_pbr::render::mesh_view_bindings::contact_shadows_settings;
+@if(!PREPASS_PIPELINE && CONTACT_SHADOWS && DEPTH_PREPASS) import bevy_pbr::render::pbr_functions::calculate_contact_shadow;
+@if(!PREPASS_PIPELINE && DEPTH_PREPASS) import bevy_pbr::prepass::utils as prepass_utils;
+@if(!PREPASS_PIPELINE && DEPTH_PREPASS) import bevy_pbr::render::view_transformations::depth_ndc_to_view_z;
+@if(!PREPASS_PIPELINE && DISTANCE_FOG) import bevy_pbr::render::mesh_view_bindings::fog;
+@if(!PREPASS_PIPELINE && DISTANCE_FOG) import bevy_pbr::render::pbr_functions::apply_fog;
+@if(VISIBILITY_RANGE_DITHER) import bevy_pbr::render::pbr_functions::visibility_range_dither;
+
+@if(PREPASS_PIPELINE && ASHLAR_COMPACT_VERTEX) @group(0) @binding(1) var<uniform> ashlar_globals: Globals;
 
 struct AshlarAntiTiling {
     // x: stochastic reads on, y: quarter turns on, z: lattice cells per
@@ -207,37 +187,28 @@ const ASHLAR_SCATTER_REACH: f32 = 0.08;
 const ASHLAR_SHEEN_FIT: vec4<f32> = vec4<f32>(-0.647, 0.307, 0.065, 1.366);
 const ASHLAR_SHEEN_MIN_ROUGHNESS: f32 = 0.2;
 
-@group(#{MATERIAL_BIND_GROUP}) @binding(100) var<uniform> ashlar_anti_tiling: AshlarAntiTiling;
-#ifdef ASHLAR_TERRAIN_SPLAT
-@group(#{MATERIAL_BIND_GROUP}) @binding(109) var ashlar_splat_base_texture: texture_2d_array<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(110) var ashlar_splat_sampler: sampler;
-@group(#{MATERIAL_BIND_GROUP}) @binding(111) var ashlar_splat_normal_texture: texture_2d_array<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(112) var ashlar_splat_orm_texture: texture_2d_array<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(113) var ashlar_splat_height_texture: texture_2d_array<f32>;
-#else
-@group(#{MATERIAL_BIND_GROUP}) @binding(101) var ashlar_base_color_texture: texture_2d<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(102) var ashlar_base_color_sampler: sampler;
-@group(#{MATERIAL_BIND_GROUP}) @binding(103) var ashlar_normal_texture: texture_2d<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(104) var ashlar_normal_sampler: sampler;
-@group(#{MATERIAL_BIND_GROUP}) @binding(105) var ashlar_orm_texture: texture_2d<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(106) var ashlar_orm_sampler: sampler;
-@group(#{MATERIAL_BIND_GROUP}) @binding(107) var ashlar_height_texture: texture_2d<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(108) var ashlar_height_sampler: sampler;
-#endif
+@group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> ashlar_anti_tiling: AshlarAntiTiling;
+@if(ASHLAR_TERRAIN_SPLAT) @group(constants::MATERIAL_BIND_GROUP) @binding(109) var ashlar_splat_base_texture: texture_2d_array<f32>;
+@if(ASHLAR_TERRAIN_SPLAT) @group(constants::MATERIAL_BIND_GROUP) @binding(110) var ashlar_splat_sampler: sampler;
+@if(ASHLAR_TERRAIN_SPLAT) @group(constants::MATERIAL_BIND_GROUP) @binding(111) var ashlar_splat_normal_texture: texture_2d_array<f32>;
+@if(ASHLAR_TERRAIN_SPLAT) @group(constants::MATERIAL_BIND_GROUP) @binding(112) var ashlar_splat_orm_texture: texture_2d_array<f32>;
+@if(ASHLAR_TERRAIN_SPLAT) @group(constants::MATERIAL_BIND_GROUP) @binding(113) var ashlar_splat_height_texture: texture_2d_array<f32>;
+@if(!ASHLAR_TERRAIN_SPLAT) @group(constants::MATERIAL_BIND_GROUP) @binding(101) var ashlar_base_color_texture: texture_2d<f32>;
+@if(!ASHLAR_TERRAIN_SPLAT) @group(constants::MATERIAL_BIND_GROUP) @binding(102) var ashlar_base_color_sampler: sampler;
+@if(!ASHLAR_TERRAIN_SPLAT) @group(constants::MATERIAL_BIND_GROUP) @binding(103) var ashlar_normal_texture: texture_2d<f32>;
+@if(!ASHLAR_TERRAIN_SPLAT) @group(constants::MATERIAL_BIND_GROUP) @binding(104) var ashlar_normal_sampler: sampler;
+@if(!ASHLAR_TERRAIN_SPLAT) @group(constants::MATERIAL_BIND_GROUP) @binding(105) var ashlar_orm_texture: texture_2d<f32>;
+@if(!ASHLAR_TERRAIN_SPLAT) @group(constants::MATERIAL_BIND_GROUP) @binding(106) var ashlar_orm_sampler: sampler;
+@if(!ASHLAR_TERRAIN_SPLAT) @group(constants::MATERIAL_BIND_GROUP) @binding(107) var ashlar_height_texture: texture_2d<f32>;
+@if(!ASHLAR_TERRAIN_SPLAT) @group(constants::MATERIAL_BIND_GROUP) @binding(108) var ashlar_height_sampler: sampler;
 
 // What the game's `SurfaceQuality` compiles in. Off, a material that asks for
 // the lattice or for parallax takes the plain read instead, and the code that
 // would have run is folded away as a constant branch.
-#ifdef ASHLAR_NO_LATTICE
-const ASHLAR_LATTICE: bool = false;
-#else
-const ASHLAR_LATTICE: bool = true;
-#endif
-#ifdef ASHLAR_NO_PARALLAX
-const ASHLAR_PARALLAX: bool = false;
-#else
-const ASHLAR_PARALLAX: bool = true;
-#endif
+@if(ASHLAR_NO_LATTICE) const ASHLAR_LATTICE: bool = false;
+@if(!ASHLAR_NO_LATTICE) const ASHLAR_LATTICE: bool = true;
+@if(ASHLAR_NO_PARALLAX) const ASHLAR_PARALLAX: bool = false;
+@if(!ASHLAR_NO_PARALLAX) const ASHLAR_PARALLAX: bool = true;
 
 // Whether a wall's maps are read through the lattice.
 fn ashlar_stochastic() -> bool {
@@ -257,7 +228,7 @@ fn ashlar_parallax_depth() -> f32 {
 // An integer hash of a lattice point in [0, 1); stable however far from the
 // origin, where a sine-based hash breaks down.
 fn ashlar_hash(p: vec2<i32>) -> f32 {
-    var h = bitcast<u32>(p.x) * 0x8da6b343u ^ bitcast<u32>(p.y) * 0xd8163841u;
+    var h = (bitcast<u32>(p.x) * 0x8da6b343u) ^ (bitcast<u32>(p.y) * 0xd8163841u);
     h = h ^ (h >> 13u);
     h = h * 0x27d4eb2du;
     h = h ^ (h >> 15u);
@@ -366,10 +337,9 @@ struct AshlarPomHit {
     cavity_depth: f32,
 };
 
-#ifndef ASHLAR_TERRAIN_SPLAT
 // One plain read at `uv` with the given gradients: what a map says with no
 // lattice, and each corner's read on it.
-fn ashlar_read_once(uv: vec2<f32>, ddx: vec2<f32>, ddy: vec2<f32>) -> AshlarRead {
+@if(!ASHLAR_TERRAIN_SPLAT) fn ashlar_read_once(uv: vec2<f32>, ddx: vec2<f32>, ddy: vec2<f32>) -> AshlarRead {
     var read: AshlarRead;
     read.base_color = vec4<f32>(1.0);
     read.normal = vec3<f32>(0.0, 0.0, 1.0);
@@ -411,7 +381,7 @@ fn ashlar_read_once(uv: vec2<f32>, ddx: vec2<f32>, ddy: vec2<f32>) -> AshlarRead
 // each corner's own offset would otherwise make the implicit derivatives
 // jump; they are scaled by the view's mip bias, which is what a
 // textureSampleBias would have added.
-fn ashlar_read(uv: vec2<f32>, uv_dx: vec2<f32>, uv_dy: vec2<f32>) -> AshlarRead {
+@if(!ASHLAR_TERRAIN_SPLAT) fn ashlar_read(uv: vec2<f32>, uv_dx: vec2<f32>, uv_dy: vec2<f32>) -> AshlarRead {
     let bias = exp2(view.mip_bias);
     let ddx = uv_dx * bias;
     let ddy = uv_dy * bias;
@@ -471,7 +441,7 @@ fn ashlar_read(uv: vec2<f32>, uv_dx: vec2<f32>, uv_dy: vec2<f32>) -> AshlarRead 
 // Sample the scalar height map (`0` = recessed joint, `1` = proud crown) through
 // the exact same single-sample or 3-corner stochastic lattice as `ashlar_read`,
 // using explicit `lod` so raymarching inside dynamic loops stays derivative-safe.
-fn ashlar_sample_height(uv: vec2<f32>, lod: f32) -> f32 {
+@if(!ASHLAR_TERRAIN_SPLAT) fn ashlar_sample_height(uv: vec2<f32>, lod: f32) -> f32 {
     if !ashlar_stochastic() {
         return textureSampleLevel(ashlar_height_texture, ashlar_height_sampler, uv, lod).r;
     }
@@ -497,7 +467,7 @@ fn ashlar_sample_height(uv: vec2<f32>, lod: f32) -> f32 {
 }
 
 // Adaptive 5..12-step Steep Parallax Occlusion Mapping + 1-step secant refinement.
-fn ashlar_pom_raymarch(
+@if(!ASHLAR_TERRAIN_SPLAT) fn ashlar_pom_raymarch(
     base_uv: vec2<f32>,
     total_delta_uv: vec2<f32>,
     steepness: f32,
@@ -531,17 +501,15 @@ fn ashlar_pom_raymarch(
     res.cavity_depth = clamp(curr_layer - w_sec * step_depth, 0.0, 1.0);
     return res;
 }
-#endif
 
-#ifdef ASHLAR_TERRAIN_SPLAT
-struct AshlarSplatRead {
+@if(ASHLAR_TERRAIN_SPLAT) struct AshlarSplatRead {
     base_color: vec3<f32>,
     normal: vec3<f32>,
     orm: vec3<f32>,
     height: f32,
-};
+}
 
-fn ashlar_read_splat_once(
+@if(ASHLAR_TERRAIN_SPLAT) fn ashlar_read_splat_once(
     layer: i32,
     flags: u32,
     uv: vec2<f32>,
@@ -611,7 +579,7 @@ fn ashlar_read_splat_once(
     return read;
 }
 
-fn ashlar_read_splat_uv(
+@if(ASHLAR_TERRAIN_SPLAT) fn ashlar_read_splat_uv(
     layer: i32,
     flags: u32,
     uv: vec2<f32>,
@@ -683,7 +651,7 @@ fn ashlar_read_splat_uv(
     return blended;
 }
 
-fn ashlar_sample_splat_height(layer: i32, flags: u32, uv: vec2<f32>, lod: f32) -> f32 {
+@if(ASHLAR_TERRAIN_SPLAT) fn ashlar_sample_splat_height(layer: i32, flags: u32, uv: vec2<f32>, lod: f32) -> f32 {
     let cells_per_repeat = ashlar_splat_cells();
     if cells_per_repeat <= 0.0 {
         return textureSampleLevel(ashlar_splat_height_texture, ashlar_splat_sampler, uv, layer, lod).r;
@@ -717,7 +685,7 @@ fn ashlar_sample_splat_height(layer: i32, flags: u32, uv: vec2<f32>, lod: f32) -
     return h;
 }
 
-fn ashlar_splat_pom_raymarch(
+@if(ASHLAR_TERRAIN_SPLAT) fn ashlar_splat_pom_raymarch(
     layer: i32,
     flags: u32,
     base_uv: vec2<f32>,
@@ -753,7 +721,6 @@ fn ashlar_splat_pom_raymarch(
     res.cavity_depth = clamp(curr_layer - w_sec * step_depth, 0.0, 1.0);
     return res;
 }
-#endif
 
 // The albedo and roughness factors of the slow variation at a world point.
 fn ashlar_variation(world: vec3<f32>) -> vec2<f32> {
@@ -927,8 +894,7 @@ fn ashlar_window_glazing(cell: vec2<f32>) -> u32 {
 // behind the face, so the line of sight meets it displaced from the fragment
 // across the face; the emissive map says where the glass is, and is read
 // again there. One on wall, where there is no glass to hide.
-#ifdef VERTEX_UVS_A
-fn ashlar_window_seen(world: vec3<f32>, uv: vec2<f32>, pbr_input: pbr_types::PbrInput) -> f32 {
+@if(VERTEX_UVS_A) fn ashlar_window_seen(world: vec3<f32>, uv: vec2<f32>, pbr_input: pbr_types::PbrInput) -> f32 {
     let depth = ashlar_anti_tiling.window_glazing[0].w;
     let fin = vec2<f32>(ashlar_anti_tiling.window_glazing[1].w, ashlar_anti_tiling.window_glazing[2].w);
     let blade = ashlar_anti_tiling.window_glazing[3].w;
@@ -977,7 +943,6 @@ fn ashlar_window_seen(world: vec3<f32>, uv: vec2<f32>, pbr_input: pbr_types::Pbr
     let lit_there = max(there.r, max(there.g, there.b));
     return clamp(lit_there / lit_here, 0.0, 1.0);
 }
-#endif
 
 struct AshlarTagInfo {
     base_y: f32,
@@ -1193,19 +1158,16 @@ fn ashlar_interior_mapping(
     return res;
 }
 
-#ifdef ASHLAR_COMPACT_VERTEX
-struct AshlarCompactVertex {
+@if(ASHLAR_COMPACT_VERTEX) struct AshlarCompactVertex {
     @builtin(instance_index) instance_index: u32,
     @location(0) position: vec3<f32>,
     @location(1) uv: vec2<f32>,
     @location(8) oct_frame: vec4<f32>,
     @location(9) surface: vec4<f32>,
-#ifdef ASHLAR_SPLAT_WEIGHTS
-    @location(10) splat: vec4<f32>,
-#endif
-};
+    @if(ASHLAR_SPLAT_WEIGHTS) @location(10) splat: vec4<f32>,
+}
 
-fn ashlar_oct_decode(oct: vec2<f32>) -> vec3<f32> {
+@if(ASHLAR_COMPACT_VERTEX) fn ashlar_oct_decode(oct: vec2<f32>) -> vec3<f32> {
     var xy = oct;
     let z = 1.0 - abs(xy.x) - abs(xy.y);
     if z < 0.0 {
@@ -1220,7 +1182,7 @@ fn ashlar_oct_decode(oct: vec2<f32>) -> vec3<f32> {
     return vec3<f32>(0.0, 1.0, 0.0);
 }
 
-fn ashlar_vertex_wind(world: vec3<f32>, origin: vec3<f32>, weight: f32, seconds: f32) -> vec3<f32> {
+@if(ASHLAR_COMPACT_VERTEX) fn ashlar_vertex_wind(world: vec3<f32>, origin: vec3<f32>, weight: f32, seconds: f32) -> vec3<f32> {
     let amp = ashlar_anti_tiling.wind.z;
     if weight <= 0.0 || amp <= 0.0 {
         return world;
@@ -1271,20 +1233,20 @@ fn ashlar_vertex_wind(world: vec3<f32>, origin: vec3<f32>, weight: f32, seconds:
 // code 0xffe, its mesh is cooked in the joint's frame, so the pivot is the
 // mesh origin and the rod it hangs from the mesh's +X, and the wind weight of
 // each vertex is the share of the swing's angle it turns by.
-const ASHLAR_SWAY_TAG: u32 = 0xffeu;
+@if(ASHLAR_COMPACT_VERTEX) const ASHLAR_SWAY_TAG: u32 = 0xffeu;
 // `ashlar::SWAY_MAX_ANGLE`: the angle at weight one under the default wind.
-const ASHLAR_SWAY_MAX: f32 = 0.35;
+@if(ASHLAR_COMPACT_VERTEX) const ASHLAR_SWAY_MAX: f32 = 0.35;
 // `AshlarWind::default().strength`, the wind that angle is reached in.
-const ASHLAR_SWAY_REFERENCE: f32 = 0.168;
+@if(ASHLAR_COMPACT_VERTEX) const ASHLAR_SWAY_REFERENCE: f32 = 0.168;
 
-fn ashlar_sways(tag: u32) -> bool {
+@if(ASHLAR_COMPACT_VERTEX) fn ashlar_sways(tag: u32) -> bool {
     return tag != 0xffffffffu && (tag & 0xfffu) == ASHLAR_SWAY_TAG;
 }
 
 // The swing's angle at weight one, about the rod, for a pivot at `pivot` whose
 // frame's +Z is `side` in world space. Negative turns the hem toward +Z, so a
 // wind along +Z pushes the hem downwind.
-fn ashlar_sway_angle(pivot: vec3<f32>, side: vec3<f32>, seconds: f32) -> f32 {
+@if(ASHLAR_COMPACT_VERTEX) fn ashlar_sway_angle(pivot: vec3<f32>, side: vec3<f32>, seconds: f32) -> f32 {
     let amp = ashlar_anti_tiling.wind.z;
     let dir_raw = ashlar_anti_tiling.wind.xy;
     let dir_len = length(dir_raw);
@@ -1313,24 +1275,21 @@ fn ashlar_sway_angle(pivot: vec3<f32>, side: vec3<f32>, seconds: f32) -> f32 {
 }
 
 // `v` turned by `angle` about the unit axis `k` (Rodrigues).
-fn ashlar_rotate(v: vec3<f32>, k: vec3<f32>, angle: f32) -> vec3<f32> {
+@if(ASHLAR_COMPACT_VERTEX) fn ashlar_rotate(v: vec3<f32>, k: vec3<f32>, angle: f32) -> vec3<f32> {
     let c = cos(angle);
     let s = sin(angle);
     return v * c + cross(k, v) * s + k * dot(k, v) * (1.0 - c);
 }
 
 // The rod a swaying piece turns about: its mesh's +X in world space.
-fn ashlar_sway_axis(world_from_local: mat4x4<f32>) -> vec3<f32> {
+@if(ASHLAR_COMPACT_VERTEX) fn ashlar_sway_axis(world_from_local: mat4x4<f32>) -> vec3<f32> {
     let x = world_from_local[0].xyz;
     let len = length(x);
     return select(vec3<f32>(1.0, 0.0, 0.0), x / max(len, 1e-6), len > 1e-6);
 }
-#endif
 
-#ifdef PREPASS_PIPELINE
 
-#ifdef ASHLAR_COMPACT_VERTEX
-@vertex
+@if(PREPASS_PIPELINE && ASHLAR_COMPACT_VERTEX) @vertex
 fn vertex(vertex: AshlarCompactVertex) -> VertexOutput {
     var out: VertexOutput;
     let mesh_world_from_local = mesh_functions::get_world_from_local(vertex.instance_index);
@@ -1363,39 +1322,30 @@ fn vertex(vertex: AshlarCompactVertex) -> VertexOutput {
     // zero and every motion vector was not a number.
     out.world_position = world;
 
-#ifdef UNCLIPPED_DEPTH_ORTHO_EMULATION
-    out.unclipped_depth = out.position.z;
-    out.position.z = min(out.position.z, 1.0);
-#endif
+    @if(UNCLIPPED_DEPTH_ORTHO_EMULATION) out.unclipped_depth = out.position.z;
+    @if(UNCLIPPED_DEPTH_ORTHO_EMULATION) out.position.z = min(out.position.z, 1.0);
 
-#ifdef VERTEX_UVS_A
-    out.uv = vertex.uv;
-#endif
+    @if(VERTEX_UVS_A) out.uv = vertex.uv;
 
-#ifdef NORMAL_PREPASS_OR_DEFERRED_PREPASS
-#ifdef VERTEX_NORMALS
-    let local_n = ashlar_oct_decode(vertex.oct_frame.xy);
-    out.world_normal = ashlar_rotate(
+    @if(NORMAL_PREPASS_OR_DEFERRED_PREPASS && VERTEX_NORMALS) let local_n = ashlar_oct_decode(vertex.oct_frame.xy);
+    @if(NORMAL_PREPASS_OR_DEFERRED_PREPASS && VERTEX_NORMALS) out.world_normal = ashlar_rotate(
         mesh_functions::mesh_normal_local_to_world(local_n, vertex.instance_index),
         sway_axis,
         sway,
     );
-#endif
-#endif
 
-#ifdef MOTION_VECTOR_PREPASS
     // Where the vertex was a frame ago: the previous transform, and the sway
     // or wind of the previous clock, `delta_time` earlier. A door on its
     // joint, a swinging banner and a branch in the wind then report their own
     // motion, and a temporal filter takes their history from where they were.
-    let previous_world_from_local = mesh_functions::get_previous_world_from_local(vertex.instance_index);
-    let previous_seconds = ashlar_globals.time - ashlar_globals.delta_time;
-    var previous = mesh_functions::mesh_position_local_to_world(
+    @if(MOTION_VECTOR_PREPASS) let previous_world_from_local = mesh_functions::get_previous_world_from_local(vertex.instance_index);
+    @if(MOTION_VECTOR_PREPASS) let previous_seconds = ashlar_globals.time - ashlar_globals.delta_time;
+    @if(MOTION_VECTOR_PREPASS) var previous = mesh_functions::mesh_position_local_to_world(
         previous_world_from_local,
         vec4<f32>(vertex.position, 1.0),
     );
-    let previous_pivot = previous_world_from_local[3].xyz;
-    if sways {
+    @if(MOTION_VECTOR_PREPASS) let previous_pivot = previous_world_from_local[3].xyz;
+    @if(MOTION_VECTOR_PREPASS) if sways {
         let previous_sway = wind_weight * ashlar_sway_angle(
             previous_pivot,
             previous_world_from_local[2].xyz,
@@ -1415,50 +1365,42 @@ fn vertex(vertex: AshlarCompactVertex) -> VertexOutput {
             previous.w,
         );
     }
-    out.previous_world_position = previous;
-#endif
+    @if(MOTION_VECTOR_PREPASS) out.previous_world_position = previous;
 
-#ifdef VERTEX_OUTPUT_INSTANCE_INDEX
-    out.instance_index = vertex.instance_index;
-#endif
+    @if(VERTEX_OUTPUT_INSTANCE_INDEX) out.instance_index = vertex.instance_index;
 
-#ifdef VISIBILITY_RANGE_DITHER
-    out.visibility_range_dither = mesh_functions::get_visibility_range_dither_level(
+    @if(VISIBILITY_RANGE_DITHER) out.visibility_range_dither = mesh_functions::get_visibility_range_dither_level(
         vertex.instance_index,
         mesh_world_from_local[3],
     );
-#endif
 
     return out;
 }
-#endif
 
 // Sample only base-colour alpha for mask cutouts, avoiding normal/ORM reads.
-fn ashlar_read_alpha(uv: vec2<f32>, uv_dx: vec2<f32>, uv_dy: vec2<f32>) -> f32 {
-#ifdef ASHLAR_TERRAIN_SPLAT
+@if(PREPASS_PIPELINE) fn ashlar_read_alpha(uv: vec2<f32>, uv_dx: vec2<f32>, uv_dy: vec2<f32>) -> f32 {
     // A terrain has no base colour map of its own to cut out with: its
     // layers are the arrays, and ground is solid.
-    return 1.0;
-#else
-    if ashlar_anti_tiling.maps.x < 0.5 {
+    @if(ASHLAR_TERRAIN_SPLAT) return 1.0;
+    @if(!ASHLAR_TERRAIN_SPLAT) if ashlar_anti_tiling.maps.x < 0.5 {
         return 1.0;
     }
-    let bias = exp2(view.mip_bias);
-    let ddx = uv_dx * bias;
-    let ddy = uv_dy * bias;
-    if !ashlar_stochastic() {
+    @if(!ASHLAR_TERRAIN_SPLAT) let bias = exp2(view.mip_bias);
+    @if(!ASHLAR_TERRAIN_SPLAT) let ddx = uv_dx * bias;
+    @if(!ASHLAR_TERRAIN_SPLAT) let ddy = uv_dy * bias;
+    @if(!ASHLAR_TERRAIN_SPLAT) if !ashlar_stochastic() {
         return textureSampleGrad(ashlar_base_color_texture, ashlar_base_color_sampler, uv, ddx, ddy).a;
     }
-    let cells = ashlar_lattice(uv * ashlar_anti_tiling.lattice.z);
-    let turns = ashlar_anti_tiling.lattice.y > 0.5;
-    var alpha = 0.0;
-    var weight = vec3<f32>(0.0);
-    for (var k = 0; k < 3; k++) {
+    @if(!ASHLAR_TERRAIN_SPLAT) let cells = ashlar_lattice(uv * ashlar_anti_tiling.lattice.z);
+    @if(!ASHLAR_TERRAIN_SPLAT) let turns = ashlar_anti_tiling.lattice.y > 0.5;
+    @if(!ASHLAR_TERRAIN_SPLAT) var alpha = 0.0;
+    @if(!ASHLAR_TERRAIN_SPLAT) var weight = vec3<f32>(0.0);
+    @if(!ASHLAR_TERRAIN_SPLAT) for (var k = 0; k < 3; k++) {
         let w = cells.weight[k];
         weight[k] = w * w * w;
     }
-    weight = weight / max(weight.x + weight.y + weight.z, 1e-5);
-    for (var k = 0; k < 3; k++) {
+    @if(!ASHLAR_TERRAIN_SPLAT) weight = weight / max(weight.x + weight.y + weight.z, 1e-5);
+    @if(!ASHLAR_TERRAIN_SPLAT) for (var k = 0; k < 3; k++) {
         let corner = cells.corner[k];
         var turn = 0u;
         if turns {
@@ -1474,71 +1416,46 @@ fn ashlar_read_alpha(uv: vec2<f32>, uv_dx: vec2<f32>, uv_dy: vec2<f32>) -> f32 {
         ).a;
         alpha += weight[k] * a;
     }
-    return alpha;
-#endif
+    @if(!ASHLAR_TERRAIN_SPLAT) return alpha;
 }
 
 // The cut-out of a mask; opaque surfaces never sample textures in the prepass.
-fn ashlar_discard(alpha: f32) {
-#ifdef MAY_DISCARD
-    let material = pbr_bindings::material;
-    let mode = material.flags & pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_RESERVED_BITS;
-    if mode == pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_MASK && alpha < material.alpha_cutoff {
+@if(PREPASS_PIPELINE) fn ashlar_discard(alpha: f32) {
+    @if(MAY_DISCARD) let material = pbr_bindings::material;
+    @if(MAY_DISCARD) let mode = material.flags & pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_RESERVED_BITS;
+    @if(MAY_DISCARD) if mode == pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_MASK && alpha < material.alpha_cutoff {
         discard;
     }
-#endif
 }
 
-#ifdef PREPASS_FRAGMENT
-@fragment
+@if(PREPASS_PIPELINE && PREPASS_FRAGMENT) @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
-#ifdef VISIBILITY_RANGE_DITHER
-    visibility_range_dither(in.position, in.visibility_range_dither);
-#endif
+    @if(VISIBILITY_RANGE_DITHER) visibility_range_dither(in.position, in.visibility_range_dither);
     let material = pbr_bindings::material;
-#ifdef MAY_DISCARD
-#ifdef VERTEX_UVS_A
-    let uv = (material.uv_transform * vec3<f32>(in.uv, 1.0)).xy;
-    let tex_alpha = ashlar_read_alpha(uv, dpdx(uv), dpdy(uv));
-#else
-    let tex_alpha = 1.0;
-#endif
-    ashlar_discard(material.base_color.a * tex_alpha);
-#endif
+    @if(MAY_DISCARD && VERTEX_UVS_A) let uv = (material.uv_transform * vec3<f32>(in.uv, 1.0)).xy;
+    @if(MAY_DISCARD && VERTEX_UVS_A) let tex_alpha = ashlar_read_alpha(uv, dpdx(uv), dpdy(uv));
+    @if(MAY_DISCARD && !VERTEX_UVS_A) let tex_alpha = 1.0;
+    @if(MAY_DISCARD) ashlar_discard(material.base_color.a * tex_alpha);
     var out: FragmentOutput;
-#ifdef UNCLIPPED_DEPTH_ORTHO_EMULATION
-    out.frag_depth = in.unclipped_depth;
-#endif
-#ifdef NORMAL_PREPASS
-    let double_sided = (material.flags & pbr_types::STANDARD_MATERIAL_FLAGS_DOUBLE_SIDED_BIT) != 0u;
-    var normal = pbr_functions::prepare_world_normal(in.world_normal, double_sided, is_front);
-    if (material.flags & pbr_types::STANDARD_MATERIAL_FLAGS_UNLIT_BIT) != 0u {
+    @if(UNCLIPPED_DEPTH_ORTHO_EMULATION) out.frag_depth = in.unclipped_depth;
+    @if(NORMAL_PREPASS) let double_sided = (material.flags & pbr_types::STANDARD_MATERIAL_FLAGS_DOUBLE_SIDED_BIT) != 0u;
+    @if(NORMAL_PREPASS) var normal = pbr_functions::prepare_world_normal(in.world_normal, double_sided, is_front);
+    @if(NORMAL_PREPASS) if (material.flags & pbr_types::STANDARD_MATERIAL_FLAGS_UNLIT_BIT) != 0u {
         normal = in.world_normal;
     }
-    out.normal = vec4<f32>(normal * 0.5 + vec3<f32>(0.5), 1.0);
-#endif
-#ifdef MOTION_VECTOR_PREPASS
-    out.motion_vector = calculate_motion_vector(in.world_position, in.previous_world_position);
-#endif
+    @if(NORMAL_PREPASS) out.normal = vec4<f32>(normal * 0.5 + vec3<f32>(0.5), 1.0);
+    @if(MOTION_VECTOR_PREPASS) out.motion_vector = calculate_motion_vector(in.world_position, in.previous_world_position);
     return out;
 }
-#else
-@fragment
+@if(PREPASS_PIPELINE && !PREPASS_FRAGMENT) @fragment
 fn fragment(in: VertexOutput) {
-#ifdef MAY_DISCARD
-#ifdef VERTEX_UVS_A
-    let material = pbr_bindings::material;
-    let uv = (material.uv_transform * vec3<f32>(in.uv, 1.0)).xy;
-    ashlar_discard(material.base_color.a * ashlar_read_alpha(uv, dpdx(uv), dpdy(uv)));
-#endif
-#endif
+    @if(MAY_DISCARD && VERTEX_UVS_A) let material = pbr_bindings::material;
+    @if(MAY_DISCARD && VERTEX_UVS_A) let uv = (material.uv_transform * vec3<f32>(in.uv, 1.0)).xy;
+    @if(MAY_DISCARD && VERTEX_UVS_A) ashlar_discard(material.base_color.a * ashlar_read_alpha(uv, dpdx(uv), dpdy(uv)));
 }
-#endif
 
-#else
 
-#ifdef ASHLAR_COMPACT_VERTEX
-@vertex
+@if(!PREPASS_PIPELINE && ASHLAR_COMPACT_VERTEX) @vertex
 fn vertex(vertex: AshlarCompactVertex) -> VertexOutput {
     var out: VertexOutput;
     let mesh_world_from_local = mesh_functions::get_world_from_local(vertex.instance_index);
@@ -1582,29 +1499,21 @@ fn vertex(vertex: AshlarCompactVertex) -> VertexOutput {
     out.world_position = world;
     out.position = position_world_to_clip(world.xyz);
     out.uv = vertex.uv;
-#ifdef ASHLAR_SPLAT_WEIGHTS
     // Pack `[local_ao, sky_visibility, signed_curvature, splat_rock]` in `out.color`
     // and `[splat_scree, splat_road]` in `out.uv_b`; `splat_turf = 1 - sum`.
-    out.color = vec4<f32>(vertex.surface.x, vertex.surface.y, vertex.surface.z, vertex.splat.y);
-#ifdef VERTEX_UVS_B
-    out.uv_b = vertex.splat.zw;
-#endif
-#else
+    @if(ASHLAR_SPLAT_WEIGHTS) out.color = vec4<f32>(vertex.surface.x, vertex.surface.y, vertex.surface.z, vertex.splat.y);
+    @if(ASHLAR_SPLAT_WEIGHTS && VERTEX_UVS_B) out.uv_b = vertex.splat.zw;
     // Pack `[local_ao, sky_visibility, signed_curvature, cut_flag]` through `out.color`.
-    out.color = vec4<f32>(vertex.surface.x, vertex.surface.y, vertex.surface.z, is_cut);
-#endif
+    @if(!ASHLAR_SPLAT_WEIGHTS) out.color = vec4<f32>(vertex.surface.x, vertex.surface.y, vertex.surface.z, is_cut);
     out.instance_index = vertex.instance_index;
 
-#ifdef VISIBILITY_RANGE_DITHER
-    out.visibility_range_dither = mesh_functions::get_visibility_range_dither_level(
+    @if(VISIBILITY_RANGE_DITHER) out.visibility_range_dither = mesh_functions::get_visibility_range_dither_level(
         vertex.instance_index,
         mesh_world_from_local[3],
     );
-#endif
 
     return out;
 }
-#endif
 
 // The lobes of this material, and whose they are.
 //
@@ -1627,7 +1536,7 @@ fn vertex(vertex: AshlarCompactVertex) -> VertexOutput {
 // The sheen's microfacet term, distribution times visibility: Estevez and
 // Kulla's "Charlie" distribution, `(2 + 1/a) sin^(1/a) / 2 pi`, and Neubelt
 // and Pettineo's visibility, `1 / 4 (l + v - l v)`.
-fn ashlar_sheen_lobe(ndotl: f32, ndotv: f32, ndoth: f32, roughness: f32) -> f32 {
+@if(!PREPASS_PIPELINE) fn ashlar_sheen_lobe(ndotl: f32, ndotv: f32, ndoth: f32, roughness: f32) -> f32 {
     let inv_alpha = 1.0 / (roughness * roughness);
     let sin2h = max(1.0 - ndoth * ndoth, 1e-5);
     let distribution = (2.0 + inv_alpha) * pow(sin2h, 0.5 * inv_alpha) * 0.15915494;
@@ -1642,7 +1551,7 @@ fn ashlar_sheen_lobe(ndotl: f32, ndotv: f32, ndoth: f32, roughness: f32) -> f32 
 // integrates the lobe and holds this to that). It passes one near grazing
 // and at low roughness, where the lobe alone would return more light than
 // arrives; the caller clamps it and scales the lobe down by the excess.
-fn ashlar_sheen_albedo_bound(ndotv: f32, roughness: f32) -> f32 {
+@if(!PREPASS_PIPELINE) fn ashlar_sheen_albedo_bound(ndotv: f32, roughness: f32) -> f32 {
     let inv_r = 1.0 / roughness;
     return exp(ASHLAR_SHEEN_FIT.x + ASHLAR_SHEEN_FIT.y * inv_r
         - ndotv * (ASHLAR_SHEEN_FIT.z + ASHLAR_SHEEN_FIT.w * inv_r));
@@ -1654,7 +1563,7 @@ fn ashlar_sheen_albedo_bound(ndotv: f32, roughness: f32) -> f32 {
 // shadow lookup Bevy lights the surface with (`point_light` and `spot_light`
 // in `bevy_pbr`'s `pbr_lighting.wgsl`), less two things: a light's texture
 // is not read and its contact shadow is not marched.
-fn ashlar_local_light(
+@if(!PREPASS_PIPELINE) fn ashlar_local_light(
     light_id: u32,
     is_spot: bool,
     world_position: vec4<f32>,
@@ -1696,62 +1605,52 @@ fn ashlar_local_light(
     return vec4<f32>(l_dir, arrives);
 }
 
-@fragment
+@if(!PREPASS_PIPELINE) @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
-#ifdef VISIBILITY_RANGE_DITHER
-    visibility_range_dither(in.position, in.visibility_range_dither);
-#endif
+    @if(VISIBILITY_RANGE_DITHER) visibility_range_dither(in.position, in.visibility_range_dither);
     var pbr_input = pbr_input_from_standard_material(in, is_front);
-#ifdef VERTEX_TANGENTS
     // On a mesh with tangents Bevy leaves the back of a double-sided face
     // for its normal map to turn toward the viewer, and the base has no map:
     // a read of this shader's normal map turns the normal itself below, and
     // a surface without one is turned here.
-    if (pbr_input.material.flags & pbr_types::STANDARD_MATERIAL_FLAGS_DOUBLE_SIDED_BIT) != 0u && !is_front {
+    @if(VERTEX_TANGENTS) if (pbr_input.material.flags & pbr_types::STANDARD_MATERIAL_FLAGS_DOUBLE_SIDED_BIT) != 0u && !is_front {
         pbr_input.N = -pbr_input.N;
     }
-#endif
-#ifdef ASHLAR_COMPACT_VERTEX
     // Restore base_color before `ashlar_read` because `in.color` carries
     // `[local_ao, sky_visibility, signed_curvature, cut_flag]`.
-    pbr_input.material.base_color = pbr_bindings::material.base_color;
-    let local_ao = in.color.x;
-    let sky_vis = in.color.y;
-    let signed_curv = in.color.z * 2.0 - 1.0;
+    @if(ASHLAR_COMPACT_VERTEX) pbr_input.material.base_color = pbr_bindings::material.base_color;
+    @if(ASHLAR_COMPACT_VERTEX) let local_ao = in.color.x;
+    @if(ASHLAR_COMPACT_VERTEX) let sky_vis = in.color.y;
+    @if(ASHLAR_COMPACT_VERTEX) let signed_curv = in.color.z * 2.0 - 1.0;
     // Two occlusions from the bake. The sky gate shuts the sky's diffuse and
     // specular light out of enclosed rooms (`sky_vis < 0.02 -> 0.03`) and
     // leaves outdoor walls (`sky_vis >= 0.22`) alone. The short-range one
     // says the same thing screen-space occlusion does, a crease is dark, so
     // the darker of the two is taken, as Bevy does for its own occlusion
     // map; their product would darken every crease twice.
-    let sky_gate = smoothstep(0.02, 0.22, sky_vis);
-    let ao_soft = mix(0.42, 1.0, local_ao);
+    @if(ASHLAR_COMPACT_VERTEX) let sky_gate = smoothstep(0.02, 0.22, sky_vis);
+    @if(ASHLAR_COMPACT_VERTEX) let ao_soft = mix(0.42, 1.0, local_ao);
     // What the gate lets through of the sky. The interior bounce below
     // divides it back out of the diffuse occlusion, so a room's bounce is
     // shaped by the same occlusion (SSAO, the bake's AO, the maps') and not
     // shut out with the sky.
-    let sky_through = mix(0.03, 1.0, sky_gate);
-    pbr_input.diffuse_occlusion = min(pbr_input.diffuse_occlusion, vec3<f32>(ao_soft))
+    @if(ASHLAR_COMPACT_VERTEX) let sky_through = mix(0.03, 1.0, sky_gate);
+    @if(ASHLAR_COMPACT_VERTEX) pbr_input.diffuse_occlusion = min(pbr_input.diffuse_occlusion, vec3<f32>(ao_soft))
         * sky_through;
-    pbr_input.specular_occlusion *= ao_soft * sky_gate * sky_gate;
-#else
-    let local_ao = 1.0;
-    let sky_vis = 1.0;
-    let sky_gate = 1.0;
-    let sky_through = 1.0;
-    let signed_curv = clamp(
+    @if(ASHLAR_COMPACT_VERTEX) pbr_input.specular_occlusion *= ao_soft * sky_gate * sky_gate;
+    @if(!ASHLAR_COMPACT_VERTEX) let local_ao = 1.0;
+    @if(!ASHLAR_COMPACT_VERTEX) let sky_vis = 1.0;
+    @if(!ASHLAR_COMPACT_VERTEX) let sky_gate = 1.0;
+    @if(!ASHLAR_COMPACT_VERTEX) let sky_through = 1.0;
+    @if(!ASHLAR_COMPACT_VERTEX) let signed_curv = clamp(
         (length(dpdx(pbr_input.world_normal)) + length(dpdy(pbr_input.world_normal))) * 0.6,
         0.0,
         0.5,
     );
-#endif
     let cam_dist = distance(view.world_position, in.world_position.xyz);
     let is_water = ashlar_anti_tiling.water_optics.w > 0.0;
-#ifdef ASHLAR_TERRAIN_SPLAT
-    let is_splat = ashlar_anti_tiling.splat_control.x > 0.5 && !is_water;
-#else
-    let is_splat = false;
-#endif
+    @if(ASHLAR_TERRAIN_SPLAT) let is_splat = ashlar_anti_tiling.splat_control.x > 0.5 && !is_water;
+    @if(!ASHLAR_TERRAIN_SPLAT) let is_splat = false;
     var splat_micro_detail = 0.0;
     var splat_sss_strength = ashlar_anti_tiling.surface_polish.w;
     var surface_height = 0.5;
@@ -1761,54 +1660,40 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // The albedo map's own texel, before the base colour, the weathering and
     // the weather touch it: a pane's smudges are read from it alone.
     var map_albedo = vec3<f32>(1.0);
-#ifdef ASHLAR_COMPACT_VERTEX
-#ifdef ASHLAR_SPLAT_WEIGHTS
-#ifdef VERTEX_UVS_B
-    let sw_rock = clamp(in.color.w, 0.0, 1.0);
-    let sw_scree = clamp(in.uv_b.x, 0.0, 1.0);
-    let sw_road = clamp(in.uv_b.y, 0.0, 1.0);
-    splat_weights = vec4<f32>(
+    @if(ASHLAR_COMPACT_VERTEX && ASHLAR_SPLAT_WEIGHTS && VERTEX_UVS_B) let sw_rock = clamp(in.color.w, 0.0, 1.0);
+    @if(ASHLAR_COMPACT_VERTEX && ASHLAR_SPLAT_WEIGHTS && VERTEX_UVS_B) let sw_scree = clamp(in.uv_b.x, 0.0, 1.0);
+    @if(ASHLAR_COMPACT_VERTEX && ASHLAR_SPLAT_WEIGHTS && VERTEX_UVS_B) let sw_road = clamp(in.uv_b.y, 0.0, 1.0);
+    @if(ASHLAR_COMPACT_VERTEX && ASHLAR_SPLAT_WEIGHTS && VERTEX_UVS_B) splat_weights = vec4<f32>(
         clamp(1.0 - sw_rock - sw_scree - sw_road, 0.0, 1.0),
         sw_rock,
         sw_scree,
         sw_road,
     );
-#endif
-#endif
-#else
-    if is_splat {
+    @if(!ASHLAR_COMPACT_VERTEX) if is_splat {
         pbr_input.material.base_color = pbr_bindings::material.base_color;
-#ifdef VERTEX_COLORS
-        let sw_clamped = clamp(in.color, vec4<f32>(0.0), vec4<f32>(1.0));
-        let sw_sum = sw_clamped.x + sw_clamped.y + sw_clamped.z + sw_clamped.w;
-        if sw_sum > 1e-5 {
+        @if(VERTEX_COLORS) let sw_clamped = clamp(in.color, vec4<f32>(0.0), vec4<f32>(1.0));
+        @if(VERTEX_COLORS) let sw_sum = sw_clamped.x + sw_clamped.y + sw_clamped.z + sw_clamped.w;
+        @if(VERTEX_COLORS) if sw_sum > 1e-5 {
             splat_weights = sw_clamped / sw_sum;
         }
-#endif
     }
-#endif
     let wp_dx = dpdx(in.world_position.xyz);
     let wp_dy = dpdy(in.world_position.xyz);
-#ifdef VERTEX_UVS_A
-    let raw_uv_dx = dpdx(in.uv);
-    let raw_uv_dy = dpdy(in.uv);
-#ifdef ASHLAR_TERRAIN_SPLAT
-    if is_splat {
-#ifdef VERTEX_TANGENTS
-        let tbn = calculate_tbn_mikktspace(pbr_input.world_normal, in.world_tangent);
-        let t_len = length(tbn[0]);
-        let b_len = length(tbn[1]);
-        let n_len = length(tbn[2]);
-        let has_tbn = t_len > 1e-5 && b_len > 1e-5 && n_len > 1e-5;
-        let t_dir = select(vec3<f32>(1.0, 0.0, 0.0), tbn[0] / max(t_len, 1e-5), has_tbn);
-        let b_dir = select(vec3<f32>(0.0, 0.0, 1.0), tbn[1] / max(b_len, 1e-5), has_tbn);
-        let n_dir = select(pbr_input.world_normal, tbn[2] / max(n_len, 1e-5), has_tbn);
-#else
-        let has_tbn = false;
-        let t_dir = vec3<f32>(1.0, 0.0, 0.0);
-        let b_dir = vec3<f32>(0.0, 0.0, 1.0);
-        let n_dir = pbr_input.world_normal;
-#endif
+    @if(VERTEX_UVS_A) let raw_uv_dx = dpdx(in.uv);
+    @if(VERTEX_UVS_A) let raw_uv_dy = dpdy(in.uv);
+    @if(VERTEX_UVS_A && ASHLAR_TERRAIN_SPLAT) if is_splat {
+        @if(VERTEX_TANGENTS) let tbn = calculate_tbn_mikktspace(pbr_input.world_normal, in.world_tangent);
+        @if(VERTEX_TANGENTS) let t_len = length(tbn[0]);
+        @if(VERTEX_TANGENTS) let b_len = length(tbn[1]);
+        @if(VERTEX_TANGENTS) let n_len = length(tbn[2]);
+        @if(VERTEX_TANGENTS) let has_tbn = t_len > 1e-5 && b_len > 1e-5 && n_len > 1e-5;
+        @if(VERTEX_TANGENTS) let t_dir = select(vec3<f32>(1.0, 0.0, 0.0), tbn[0] / max(t_len, 1e-5), has_tbn);
+        @if(VERTEX_TANGENTS) let b_dir = select(vec3<f32>(0.0, 0.0, 1.0), tbn[1] / max(b_len, 1e-5), has_tbn);
+        @if(VERTEX_TANGENTS) let n_dir = select(pbr_input.world_normal, tbn[2] / max(n_len, 1e-5), has_tbn);
+        @if(!VERTEX_TANGENTS) let has_tbn = false;
+        @if(!VERTEX_TANGENTS) let t_dir = vec3<f32>(1.0, 0.0, 0.0);
+        @if(!VERTEX_TANGENTS) let b_dir = vec3<f32>(0.0, 0.0, 1.0);
+        @if(!VERTEX_TANGENTS) let n_dir = pbr_input.world_normal;
         let double_sided = (pbr_input.material.flags & pbr_types::STANDARD_MATERIAL_FLAGS_DOUBLE_SIDED_BIT) != 0u;
         let view_to_frag = -pbr_input.V;
         let raw_steep = abs(dot(view_to_frag, n_dir));
@@ -1915,9 +1800,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
                 if double_sided && !is_front {
                     nt = -nt;
                 }
-#ifdef VERTEX_TANGENTS
-                wn = normalize(tbn * nt);
-#endif
+                @if(VERTEX_TANGENTS) wn = normalize(tbn * nt);
             }
 
             // Steep-slope world triplanar projection for rock (`k == 1`) so cliffs
@@ -2037,18 +1920,16 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             pbr_input.N = normalize(out_wn);
         }
     }
-#else
     // A wall, floor or prop: its own four maps, through the lattice.
-    {
+    @if(VERTEX_UVS_A && !ASHLAR_TERRAIN_SPLAT) {
         let base_uv = (pbr_input.material.uv_transform * vec3<f32>(in.uv, 1.0)).xy;
         let uv_dx = dpdx(base_uv);
         let uv_dy = dpdy(base_uv);
         var sample_uv = base_uv;
         var pom_cavity = 1.0;
         let parallax_depth = ashlar_parallax_depth();
-#ifdef VERTEX_TANGENTS
-        let tbn = calculate_tbn_mikktspace(pbr_input.world_normal, in.world_tangent);
-        if parallax_depth > 0.0 && !is_water && cam_dist < 13.5 {
+        @if(VERTEX_TANGENTS) let tbn = calculate_tbn_mikktspace(pbr_input.world_normal, in.world_tangent);
+        @if(VERTEX_TANGENTS) if parallax_depth > 0.0 && !is_water && cam_dist < 13.5 {
             let pom_fade = smoothstep(13.5, 3.0, cam_dist);
             let t_len = length(tbn[0]);
             let b_len = length(tbn[1]);
@@ -2083,7 +1964,6 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
                 }
             }
         }
-#endif
         let read = ashlar_read(sample_uv, uv_dx, uv_dy);
         if parallax_depth > 0.0 && ashlar_anti_tiling.weather_wetness.z > 0.005 {
             surface_height = ashlar_sample_height(sample_uv, 1.0);
@@ -2099,8 +1979,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         pbr_input.diffuse_occlusion *= read.orm.x * pom_cavity;
         pbr_input.material.perceptual_roughness *= read.orm.y;
         pbr_input.material.metallic *= read.orm.z;
-#ifdef VERTEX_TANGENTS
-        if ashlar_anti_tiling.maps.y > 0.5 {
+        @if(VERTEX_TANGENTS) if ashlar_anti_tiling.maps.y > 0.5 {
             let double_sided = (pbr_input.material.flags & pbr_types::STANDARD_MATERIAL_FLAGS_DOUBLE_SIDED_BIT) != 0u;
             var nt = read.normal;
             if double_sided && !is_front {
@@ -2108,30 +1987,24 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             }
             pbr_input.N = normalize(tbn * nt);
         }
-#endif
     }
-#endif
-#endif
     // The game's shade colour, outside the UV guard so a mesh without UVs takes it too.
     pbr_input.diffuse_occlusion *= ashlar_anti_tiling.shade.xyz;
-#ifdef VERTEX_OUTPUT_INSTANCE_INDEX
-    let origin_pos = get_world_from_local(in.instance_index)[3].xyz;
-    let tag_info = ashlar_unpack_tag(
+    @if(VERTEX_OUTPUT_INSTANCE_INDEX) let origin_pos = get_world_from_local(in.instance_index)[3].xyz;
+    @if(VERTEX_OUTPUT_INSTANCE_INDEX) let tag_info = ashlar_unpack_tag(
         get_tag(in.instance_index),
         origin_pos.y,
     );
-    let painted = ashlar_gradient_from_info(in.world_position.y, tag_info);
-#else
-    let origin_pos = vec3<f32>(0.0);
-    var tag_info: AshlarTagInfo;
-    tag_info.base_y = 0.0;
-    tag_info.has_gradient = true;
-    tag_info.tint = vec3<f32>(1.0);
-    tag_info.wetness = 0.0;
-    tag_info.wear = 0.0;
-    tag_info.seed = 0u;
-    let painted = vec3<f32>(1.0);
-#endif
+    @if(VERTEX_OUTPUT_INSTANCE_INDEX) let painted = ashlar_gradient_from_info(in.world_position.y, tag_info);
+    @if(!VERTEX_OUTPUT_INSTANCE_INDEX) let origin_pos = vec3<f32>(0.0);
+    @if(!VERTEX_OUTPUT_INSTANCE_INDEX) var tag_info: AshlarTagInfo;
+    @if(!VERTEX_OUTPUT_INSTANCE_INDEX) tag_info.base_y = 0.0;
+    @if(!VERTEX_OUTPUT_INSTANCE_INDEX) tag_info.has_gradient = true;
+    @if(!VERTEX_OUTPUT_INSTANCE_INDEX) tag_info.tint = vec3<f32>(1.0);
+    @if(!VERTEX_OUTPUT_INSTANCE_INDEX) tag_info.wetness = 0.0;
+    @if(!VERTEX_OUTPUT_INSTANCE_INDEX) tag_info.wear = 0.0;
+    @if(!VERTEX_OUTPUT_INSTANCE_INDEX) tag_info.seed = 0u;
+    @if(!VERTEX_OUTPUT_INSTANCE_INDEX) let painted = vec3<f32>(1.0);
     let variation = ashlar_variation(in.world_position.xyz + vec3<f32>(f32(tag_info.seed) * 19.3, 0.0, f32(tag_info.seed) * 31.7));
 
     // Per-instance curvature edge-wear & cavity grime + wetness modulation.
@@ -2224,10 +2097,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         }
     }
 
-#ifdef VERTEX_UVS_A
     // A window's emissive takes its glazing's colour, or none, by the cell
     // its UV falls in; see `WindowLights`.
-    if ashlar_anti_tiling.window_grid.x > 0.0 {
+    @if(VERTEX_UVS_A) if ashlar_anti_tiling.window_grid.x > 0.0 {
         let window_uv = (pbr_input.material.uv_transform * vec3<f32>(in.uv, 1.0)).xy;
         let cell = floor(window_uv * ashlar_anti_tiling.window_grid.xy);
         let glazing = ashlar_window_glazing(cell);
@@ -2241,7 +2113,6 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         pbr_input.material.perceptual_roughness =
             mix(0.9, pbr_input.material.perceptual_roughness, seen);
     }
-#endif
 
     if ashlar_anti_tiling.interior_room.z > 0.0 {
         let im = ashlar_interior_mapping(
@@ -2304,11 +2175,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // With tangents Bevy leaves the back face's normal to the normal map to
     // turn, and there is no map on the base for it to turn; without them it
     // has turned the normal already.
-#ifdef VERTEX_TANGENTS
-    if double_sided_mat && !is_front {
+    @if(VERTEX_TANGENTS) if double_sided_mat && !is_front {
         geom_n = -geom_n;
     }
-#endif
 
     // Porous blade/moss canopies self-shadow grazing rays rather than reflecting
     // like a flat `F0 = 0.04` dielectric sheet, keeping grassy hillsides velvety matte.
@@ -2390,11 +2259,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         let flow = ashlar_anti_tiling.water_waves.xy;
         let cross_f = vec2<f32>(-flow.y, flow.x);
         let t_water = globals.time * ashlar_anti_tiling.smart_extra.w + 2.35;
-#ifdef ASHLAR_COMPACT_VERTEX
-        let depth_frac = clamp(in.color.z, 0.0, 1.0);
-#else
-        let depth_frac = 0.65;
-#endif
+        @if(ASHLAR_COMPACT_VERTEX) let depth_frac = clamp(in.color.z, 0.0, 1.0);
+        @if(!ASHLAR_COMPACT_VERTEX) let depth_frac = 0.65;
         let obstacle_prox = clamp((0.86 - local_ao) * 2.2, 0.0, 1.0);
 
         let ndotv_flat = max(abs(dot(pbr_input.V, pbr_input.world_normal)), 0.18);
@@ -2403,9 +2269,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         var has_scene_depth = false;
         // Under a depth prepass the water reads how far the floor below it
         // stands; without one it keeps the vertex's depth fraction.
-#ifdef DEPTH_PREPASS
-        let bg_ndc_depth = prepass_utils::prepass_depth(in.position, 0u);
-        if bg_ndc_depth > 1e-5 {
+        @if(DEPTH_PREPASS) let bg_ndc_depth = prepass_utils::prepass_depth(in.position, 0u);
+        @if(DEPTH_PREPASS) if bg_ndc_depth > 1e-5 {
             let bg_view_z = depth_ndc_to_view_z(bg_ndc_depth);
             let water_view_z = depth_ndc_to_view_z(in.position.z);
             let view_dz = max(water_view_z - bg_view_z, 0.0);
@@ -2415,7 +2280,6 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             vert_depth_m = slant_m * max(abs(pbr_input.V.y), 0.16);
             has_scene_depth = true;
         }
-#endif
 
         let eff_depth_frac = select(
             depth_frac,
@@ -2598,30 +2462,24 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         pbr_input.material.diffuse_transmission *= glass_pane;
     }
 
-#ifdef STANDARD_MATERIAL_CLEARCOAT
     // The coat lies on the surface the mesh has, not on the relief under it:
     // varnish and glaze level themselves.
-    pbr_input.clearcoat_N = geom_n;
-    if is_water {
+    @if(STANDARD_MATERIAL_CLEARCOAT) pbr_input.clearcoat_N = geom_n;
+    @if(STANDARD_MATERIAL_CLEARCOAT) if is_water {
         pbr_input.material.clearcoat = 0.0;
     }
-#endif
 
-#ifdef STANDARD_MATERIAL_ANISOTROPY
     // Bevy's anisotropy, which it only fills in itself from an anisotropy
     // map: the direction the highlight stretches along is the mesh's tangent
     // turned by the material's rotation, in the plane of the shading normal.
-    {
+    @if(STANDARD_MATERIAL_ANISOTROPY) {
         let up_ref = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(pbr_input.N.y) > 0.9);
         let fallback_t = normalize(cross(up_ref, pbr_input.N));
-#ifdef VERTEX_TANGENTS
-        let tbn_a = calculate_tbn_mikktspace(geom_n, in.world_tangent);
-        let raw_t = tbn_a[0] - pbr_input.N * dot(tbn_a[0], pbr_input.N);
-        let rt_len = length(raw_t);
-        let base_t = select(fallback_t, raw_t / max(rt_len, 1e-5), rt_len > 1e-5);
-#else
-        let base_t = fallback_t;
-#endif
+        @if(VERTEX_TANGENTS) let tbn_a = calculate_tbn_mikktspace(geom_n, in.world_tangent);
+        @if(VERTEX_TANGENTS) let raw_t = tbn_a[0] - pbr_input.N * dot(tbn_a[0], pbr_input.N);
+        @if(VERTEX_TANGENTS) let rt_len = length(raw_t);
+        @if(VERTEX_TANGENTS) let base_t = select(fallback_t, raw_t / max(rt_len, 1e-5), rt_len > 1e-5);
+        @if(!VERTEX_TANGENTS) let base_t = fallback_t;
         let base_b = normalize(cross(pbr_input.N, base_t));
         let aniso_turn = pbr_bindings::material.anisotropy_rotation;
         let aniso_t = normalize(base_t * aniso_turn.x + base_b * aniso_turn.y);
@@ -2633,7 +2491,6 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         pbr_input.anisotropy_T = aniso_t;
         pbr_input.anisotropy_B = normalize(cross(pbr_input.N, aniso_t));
     }
-#endif
 
     // Glazing: a pane drawn blended over what is behind it, with
     // premultiplied alpha. Its own colour covers `glazing.w` of the view, more
@@ -2697,7 +2554,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // side is looked for on the near one and the sheet shadows the light it
     // should pass.
     pbr_input.world_normal = geom_n;
-    pbr_input.material.base_color = alpha_discard(pbr_input.material, pbr_input.material.base_color);
+    pbr_input.material.base_color = alpha_discard(pbr_input.material.flags, pbr_input.material.alpha_cutoff, pbr_input.material.base_color);
     var out: FragmentOutput;
     let is_lit_mat = (pbr_input.material.flags & pbr_types::STANDARD_MATERIAL_FLAGS_UNLIT_BIT) == 0u;
     if is_lit_mat {
@@ -2822,30 +2679,26 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             1.0,
             vec3<f32>(1.0),
         );
-#ifdef ENVIRONMENT_MAP
-        var probe: lighting::LightingInput;
-        probe.layers[lighting::LAYER_BASE].NdotV = 1.0;
-        probe.layers[lighting::LAYER_BASE].N = pbr_input.N;
-        probe.layers[lighting::LAYER_BASE].R = pbr_input.N;
-        probe.layers[lighting::LAYER_BASE].perceptual_roughness = 1.0;
-        probe.layers[lighting::LAYER_BASE].roughness = 1.0;
-        probe.P = pbr_input.world_position.xyz;
-        probe.V = pbr_input.V;
-        probe.diffuse_color = vec3<f32>(1.0);
-        probe.metallic = 0.0;
-        probe.F0_dielectric = vec3<f32>(0.0);
-        probe.F0_metallic = vec3<f32>(0.0);
-        probe.F_ab = vec2<f32>(0.0);
-#ifdef STANDARD_MATERIAL_CLEARCOAT
-        probe.clearcoat_strength = 0.0;
-        probe.layers[lighting::LAYER_CLEARCOAT].NdotV = 1.0;
-        probe.layers[lighting::LAYER_CLEARCOAT].N = pbr_input.N;
-        probe.layers[lighting::LAYER_CLEARCOAT].R = pbr_input.N;
-        probe.layers[lighting::LAYER_CLEARCOAT].perceptual_roughness = 1.0;
-        probe.layers[lighting::LAYER_CLEARCOAT].roughness = 1.0;
-#endif
-        sheen_environment += environment_map::environment_map_light(&probe, &sheen_ranges, false).diffuse;
-#endif
+        @if(ENVIRONMENT_MAP) var probe: lighting::LightingInput;
+        @if(ENVIRONMENT_MAP) probe.layers[lighting::LAYER_BASE].NdotV = 1.0;
+        @if(ENVIRONMENT_MAP) probe.layers[lighting::LAYER_BASE].N = pbr_input.N;
+        @if(ENVIRONMENT_MAP) probe.layers[lighting::LAYER_BASE].R = pbr_input.N;
+        @if(ENVIRONMENT_MAP) probe.layers[lighting::LAYER_BASE].perceptual_roughness = 1.0;
+        @if(ENVIRONMENT_MAP) probe.layers[lighting::LAYER_BASE].roughness = 1.0;
+        @if(ENVIRONMENT_MAP) probe.P = pbr_input.world_position.xyz;
+        @if(ENVIRONMENT_MAP) probe.V = pbr_input.V;
+        @if(ENVIRONMENT_MAP) probe.diffuse_color = vec3<f32>(1.0);
+        @if(ENVIRONMENT_MAP) probe.metallic = 0.0;
+        @if(ENVIRONMENT_MAP) probe.F0_dielectric = vec3<f32>(0.0);
+        @if(ENVIRONMENT_MAP) probe.F0_metallic = vec3<f32>(0.0);
+        @if(ENVIRONMENT_MAP) probe.F_ab = vec2<f32>(0.0);
+        @if(ENVIRONMENT_MAP && STANDARD_MATERIAL_CLEARCOAT) probe.clearcoat_strength = 0.0;
+        @if(ENVIRONMENT_MAP && STANDARD_MATERIAL_CLEARCOAT) probe.layers[lighting::LAYER_CLEARCOAT].NdotV = 1.0;
+        @if(ENVIRONMENT_MAP && STANDARD_MATERIAL_CLEARCOAT) probe.layers[lighting::LAYER_CLEARCOAT].N = pbr_input.N;
+        @if(ENVIRONMENT_MAP && STANDARD_MATERIAL_CLEARCOAT) probe.layers[lighting::LAYER_CLEARCOAT].R = pbr_input.N;
+        @if(ENVIRONMENT_MAP && STANDARD_MATERIAL_CLEARCOAT) probe.layers[lighting::LAYER_CLEARCOAT].perceptual_roughness = 1.0;
+        @if(ENVIRONMENT_MAP && STANDARD_MATERIAL_CLEARCOAT) probe.layers[lighting::LAYER_CLEARCOAT].roughness = 1.0;
+        @if(ENVIRONMENT_MAP) sheen_environment += environment_map::environment_map_light(&probe, &sheen_ranges, false).diffuse;
         sheen_light += sheen_environment * pbr_input.diffuse_occlusion * sheen_albedo;
         let sheen_cover = max(sheen_rgb.x, max(sheen_rgb.y, sheen_rgb.z)) * sheen_albedo;
         out.color = vec4<f32>(
@@ -2931,9 +2784,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
                         pbr_input.frag_coord.xy,
                     );
                 }
-#ifdef CONTACT_SHADOWS
-#ifdef DEPTH_PREPASS
-                if delta < 0.0 && recv_shadow && d_shadow > 0.0
+                @if(CONTACT_SHADOWS && DEPTH_PREPASS) if delta < 0.0 && recv_shadow && d_shadow > 0.0
                         && contact_shadows_settings.linear_steps > 0u
                         && ((*dlight).flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_CONTACT_SHADOWS_ENABLED_BIT) != 0u {
                     d_shadow *= calculate_contact_shadow(
@@ -2943,8 +2794,6 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
                         contact_shadows_settings.linear_steps,
                     );
                 }
-#endif
-#endif
                 moved += (*dlight).color.rgb * (d_shadow * delta) * select(vec3<f32>(1.0), tint, delta > 0.0);
             }
             out.color = vec4<f32>(
@@ -2983,7 +2832,6 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
                 + max(ashlar_anti_tiling.glazing_glow.rgb, vec3<f32>(0.0)) * (glow_t * glow_gain),
             out.color.a,
         );
-#ifdef DISTANCE_FOG
         // Bevy's fog mixes the colour toward the fog's at full strength, and
         // a premultiplied pane's colour is only its own share of the pixel:
         // the fog of the clear part is the fog of what is behind it, drawn
@@ -2991,8 +2839,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         // it adds, and the clear part's share of that is taken back. Done
         // here, before Bevy's processing tonemaps on a camera without `Hdr`,
         // with the material's fog turned off for that call.
-        let fog_bit = pbr_types::STANDARD_MATERIAL_FLAGS_FOG_ENABLED_BIT;
-        if (pbr_input.material.flags & fog_bit) != 0u {
+        @if(DISTANCE_FOG) let fog_bit = pbr_types::STANDARD_MATERIAL_FLAGS_FOG_ENABLED_BIT;
+        @if(DISTANCE_FOG) if (pbr_input.material.flags & fog_bit) != 0u {
             let fogged = apply_fog(
                 fog,
                 vec4<f32>(out.color.rgb, 1.0),
@@ -3013,10 +2861,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             );
             pbr_input.material.flags = pbr_input.material.flags & ~fog_bit;
         }
-#endif
     }
     out.color = main_pass_post_lighting_processing(pbr_input, out.color);
     return out;
 }
 
-#endif

@@ -14,7 +14,7 @@
 //!
 //! [`every_surface_variant_fits_the_browser_floor`] runs on tables. Its half of
 //! the sum that is ours it measures: the textures and samplers
-//! `anti_tiling.wgsl` declares in the material group once a variant's shader
+//! `anti_tiling.wesl` declares in the material group once a variant's shader
 //! defs have chosen its branches. Bevy's half it cannot measure, because
 //! `AsBindGroup::bind_group_layout_entries` and the view layouts both want a
 //! `RenderDevice`, so that half is the tables below, [`STANDARD_MATERIAL`],
@@ -279,34 +279,45 @@ fn variants() -> [Variant; 2] {
     ]
 }
 
-/// The bindings `wgsl` declares in the material group with `defs` set whose
+/// The bindings `wesl` declares in the material group with `defs` set whose
 /// type starts with `kind`.
 ///
-/// A reading of the module's own `#ifdef` lines and nothing more: the only
-/// directives the file uses around its bindings. A directive this does not
-/// know is a panic, because skipping one would count a branch that is not
-/// compiled, or miss one that is.
-fn declared(wgsl: &str, defs: &[&str], kind: &str) -> Vec<u32> {
-    let mut branches = vec![true];
+/// A reading of the `@if` each binding carries and nothing more: a condition
+/// is names joined by `&&`, each bare or negated, which is all the file uses
+/// around its bindings. A condition this does not know is a panic, because
+/// skipping one would count a binding that is not compiled, or miss one that is.
+fn declared(wesl: &str, defs: &[&str], kind: &str) -> Vec<u32> {
+    const GROUP: &str = "@group(constants::MATERIAL_BIND_GROUP)";
     let mut bindings = Vec::new();
-    for line in wgsl.lines() {
+    for line in wesl.lines() {
         let line = line.trim();
-        if let Some(name) = line.strip_prefix("#ifdef ") {
-            branches.push(defs.contains(&name.trim()));
-        } else if let Some(name) = line.strip_prefix("#ifndef ") {
-            branches.push(!defs.contains(&name.trim()));
-        } else if line == "#else" {
-            let top = branches.last_mut().expect("an #else inside an #ifdef");
-            *top = !*top;
-        } else if line == "#endif" {
-            branches.pop().expect("an #endif after an #ifdef");
-        } else if line.starts_with("#if") || line.starts_with("#else ") {
-            panic!("a directive this test cannot evaluate: {line}");
-        } else if branches.iter().all(|on| *on)
-            && line.starts_with("@group(#{MATERIAL_BIND_GROUP})")
-            && line.contains(&format!(": {kind}"))
-        {
-            let binding = line
+        let Some((before, after)) = line.split_once(GROUP) else {
+            continue;
+        };
+        if !after.contains(&format!(": {kind}")) {
+            continue;
+        }
+        let compiled = match before.trim() {
+            "" => true,
+            guard => {
+                let condition = guard
+                    .strip_prefix("@if(")
+                    .and_then(|rest| rest.strip_suffix(')'))
+                    .unwrap_or_else(|| panic!("a guard this test cannot evaluate: {line}"));
+                assert!(
+                    !condition.contains("||") && !condition.contains('('),
+                    "a condition this test cannot evaluate: {line}"
+                );
+                condition
+                    .split("&&")
+                    .all(|term| match term.trim().strip_prefix('!') {
+                        Some(name) => !defs.contains(&name.trim()),
+                        None => defs.contains(&term.trim()),
+                    })
+            }
+        };
+        if compiled {
+            let binding = after
                 .split_once("@binding(")
                 .and_then(|(_, rest)| rest.split_once(')'))
                 .and_then(|(number, _)| number.parse().ok())
@@ -314,7 +325,6 @@ fn declared(wgsl: &str, defs: &[&str], kind: &str) -> Vec<u32> {
             bindings.push(binding);
         }
     }
-    assert_eq!(branches, [true], "the shader's #ifdef lines do not balance");
     bindings
 }
 
@@ -470,6 +480,13 @@ fn browser_device(
         backend_options: wgpu::BackendOptions {
             noop: wgpu::NoopBackendOptions {
                 enable: true,
+                // wgpu 30 checks indirect draws against the adapter\'s storage
+                // alignment, and the noop adapter\'s own answer of 1 fails it.
+                limits: Some(wgpu::Limits {
+                    min_storage_buffer_offset_alignment: 256,
+                    min_uniform_buffer_offset_alignment: 256,
+                    ..wgpu::Limits::unlimited()
+                }),
                 ..Default::default()
             },
             ..default()
@@ -1234,8 +1251,8 @@ fn write_ashlar_stages(app: &App, dump: Option<&std::path::Path>, written: &mut 
     // and what is composed below is that shader with the dither in.
     let mut shadow_shaders = 0;
     for (_, shader) in &shaders {
-        if shader.path.ends_with("volumetric_fog/volumetric_fog.wgsl") {
-            let bevy::shader::Source::Wgsl(text) = &shader.source else {
+        if shader.path.ends_with("volumetric_fog/volumetric_fog.wesl") {
+            let bevy::shader::Source::Wesl(text) = &shader.source else {
                 panic!("Bevy's haze shader is not WGSL");
             };
             assert!(
@@ -1247,10 +1264,10 @@ fn write_ashlar_stages(app: &App, dump: Option<&std::path::Path>, written: &mut 
         // And Bevy's two shadow shaders are the ones ashlar's soft shadows
         // were written for, patched.
         let text = || match &shader.source {
-            bevy::shader::Source::Wgsl(text) => text.to_string(),
+            bevy::shader::Source::Wesl(text) => text.to_string(),
             _ => panic!("Bevy's shadow shaders are not WGSL"),
         };
-        if shader.path.contains("bevy_pbr") && shader.path.ends_with("render/shadow_sampling.wgsl")
+        if shader.path.contains("bevy_pbr") && shader.path.ends_with("render/shadow_sampling.wesl")
         {
             let text = text();
             for [_, patched] in [
@@ -1264,7 +1281,7 @@ fn write_ashlar_stages(app: &App, dump: Option<&std::path::Path>, written: &mut 
             }
             shadow_shaders += 1;
         }
-        if shader.path.contains("bevy_pbr") && shader.path.ends_with("render/shadows.wgsl") {
+        if shader.path.contains("bevy_pbr") && shader.path.ends_with("render/shadows.wesl") {
             let text = text();
             for [_, patched] in [
                 ashlar_bevy::environment::SUN_PCSS_IMPORT_PATCH,
@@ -1303,9 +1320,9 @@ fn write_ashlar_stages(app: &App, dump: Option<&std::path::Path>, written: &mut 
     let ours = |path: &str| {
         path.starts_with("ashlar/")
             || [
-                "volumetric_fog/volumetric_fog.wgsl",
-                "taa/taa.wgsl",
-                "dof/dof.wgsl",
+                "volumetric_fog/volumetric_fog.wesl",
+                "taa/taa.wesl",
+                "dof/dof.wesl",
             ]
             .iter()
             .any(|bevys| path.ends_with(bevys))
@@ -1768,9 +1785,16 @@ fn every_ashlar_pipeline_validates_and_writes_wgsl() {
             "on {device_name}, the frame draws less than it should:\n{}",
             unlit.join("\n")
         );
+        let failed = pipeline_errors(&app);
         assert!(
-            draws_shader(&app, "ashlar/space.wgsl"),
-            "on {device_name}, no pipeline drew the space dome"
+            failed.is_empty(),
+            "on {device_name}, pipelines failed to build:\n{}",
+            failed.join("\n")
+        );
+        assert!(
+            draws_shader(&app, "ashlar/space.wesl"),
+            "on {device_name}, no pipeline drew the space dome; pipelines in error:\n{}",
+            pipeline_errors(&app).join("\n")
         );
         write_ashlar_stages(&app, dump.as_deref(), &mut written);
     }
@@ -1781,9 +1805,9 @@ fn every_ashlar_pipeline_validates_and_writes_wgsl() {
     }
     #[cfg(feature = "strands")]
     for wanted in [
-        "ashlar/strand-wind/vertex.wgsl vertex",
-        "ashlar/strand-wind/prepass.wgsl vertex PREPASS_PIPELINE",
-        "ashlar/strand-wind/instanced-vertex.wgsl vertex",
+        "ashlar/strand-wind/vertex.wesl vertex",
+        "ashlar/strand-wind/prepass.wesl vertex PREPASS_PIPELINE",
+        "ashlar/strand-wind/instanced-vertex.wesl vertex",
     ] {
         assert!(
             written.seen.contains(wanted),
@@ -1791,37 +1815,37 @@ fn every_ashlar_pipeline_validates_and_writes_wgsl() {
         );
     }
     for wanted in [
-        "ashlar/anti_tiling.wgsl fragment DISTANCE_FOG",
-        "ashlar/anti_tiling.wgsl fragment ASHLAR_TERRAIN_SPLAT",
-        "ashlar/anti_tiling.wgsl fragment ASHLAR_SPLAT_WEIGHTS",
-        "ashlar/anti_tiling.wgsl vertex ASHLAR_COMPACT_VERTEX",
-        "ashlar/anti_tiling.wgsl fragment PREPASS_PIPELINE",
-        "ashlar/anti_tiling.wgsl fragment MULTISAMPLED",
-        "ashlar/anti_tiling.wgsl fragment TONEMAP_IN_SHADER",
-        "ashlar/anti_tiling.wgsl fragment DEPTH_PREPASS",
-        "ashlar/anti_tiling.wgsl fragment NORMAL_PREPASS",
-        "ashlar/anti_tiling.wgsl fragment MOTION_VECTOR_PREPASS",
-        "ashlar/anti_tiling.wgsl fragment SCREEN_SPACE_AMBIENT_OCCLUSION",
-        "ashlar/anti_tiling.wgsl fragment ASHLAR_NO_LATTICE",
-        "ashlar/anti_tiling.wgsl fragment BLEND_PREMULTIPLIED_ALPHA",
-        "ashlar/anti_tiling.wgsl fragment TONEMAP_METHOD_TONY_MC_MAPFACE",
-        "ashlar/anti_tiling.wgsl fragment TONEMAP_METHOD_AGX",
-        "ashlar/impostor.wgsl fragment",
-        "ashlar/sky.wgsl fragment",
-        "ashlar/film.wgsl fragment",
+        "ashlar/anti_tiling.wesl fragment DISTANCE_FOG",
+        "ashlar/anti_tiling.wesl fragment ASHLAR_TERRAIN_SPLAT",
+        "ashlar/anti_tiling.wesl fragment ASHLAR_SPLAT_WEIGHTS",
+        "ashlar/anti_tiling.wesl vertex ASHLAR_COMPACT_VERTEX",
+        "ashlar/anti_tiling.wesl fragment PREPASS_PIPELINE",
+        "ashlar/anti_tiling.wesl fragment MULTISAMPLED",
+        "ashlar/anti_tiling.wesl fragment TONEMAP_IN_SHADER",
+        "ashlar/anti_tiling.wesl fragment DEPTH_PREPASS",
+        "ashlar/anti_tiling.wesl fragment NORMAL_PREPASS",
+        "ashlar/anti_tiling.wesl fragment MOTION_VECTOR_PREPASS",
+        "ashlar/anti_tiling.wesl fragment SCREEN_SPACE_AMBIENT_OCCLUSION",
+        "ashlar/anti_tiling.wesl fragment ASHLAR_NO_LATTICE",
+        "ashlar/anti_tiling.wesl fragment BLEND_PREMULTIPLIED_ALPHA",
+        "ashlar/anti_tiling.wesl fragment TONEMAP_METHOD_TONY_MC_MAPFACE",
+        "ashlar/anti_tiling.wesl fragment TONEMAP_METHOD_AGX",
+        "ashlar/impostor.wesl fragment",
+        "ashlar/sky.wesl fragment",
+        "ashlar/film.wesl fragment",
         "ashlar/particles/simulate.wgsl compute",
-        "ashlar/particles/draw.wgsl vertex",
-        "ashlar/particles/draw.wgsl fragment DEPTH_PREPASS",
-        "ashlar/particles/draw.wgsl fragment PARTICLE_LIT",
-        "ashlar/particles/draw.wgsl fragment PARTICLE_ALPHA",
-        "ashlar/particles/draw.wgsl fragment MULTISAMPLED",
-        "ashlar/particles/draw.wgsl vertex ASHLAR_RESOLVED",
-        "ashlar/anti_tiling.wgsl vertex MOTION_VECTOR_PREPASS",
-        "ashlar/sky.wgsl vertex PREPASS_PIPELINE",
-        "ashlar/sky.wgsl fragment MOTION_VECTOR_PREPASS",
-        "ashlar/space.wgsl fragment",
-        "ashlar/space.wgsl vertex PREPASS_PIPELINE",
-        "ashlar/space.wgsl fragment MOTION_VECTOR_PREPASS",
+        "ashlar/particles/draw.wesl vertex",
+        "ashlar/particles/draw.wesl fragment DEPTH_PREPASS",
+        "ashlar/particles/draw.wesl fragment PARTICLE_LIT",
+        "ashlar/particles/draw.wesl fragment PARTICLE_ALPHA",
+        "ashlar/particles/draw.wesl fragment MULTISAMPLED",
+        "ashlar/particles/draw.wesl vertex ASHLAR_RESOLVED",
+        "ashlar/anti_tiling.wesl vertex MOTION_VECTOR_PREPASS",
+        "ashlar/sky.wesl vertex PREPASS_PIPELINE",
+        "ashlar/sky.wesl fragment MOTION_VECTOR_PREPASS",
+        "ashlar/space.wesl fragment",
+        "ashlar/space.wesl vertex PREPASS_PIPELINE",
+        "ashlar/space.wesl fragment MOTION_VECTOR_PREPASS",
     ] {
         assert!(
             written.seen.contains(wanted),
@@ -1832,10 +1856,10 @@ fn every_ashlar_pipeline_validates_and_writes_wgsl() {
         written
             .seen
             .iter()
-            .any(|seen| seen.ends_with("volumetric_fog/volumetric_fog.wgsl fragment")),
+            .any(|seen| seen.ends_with("volumetric_fog/volumetric_fog.wesl fragment")),
         "no pipeline drew Bevy's haze, so the test checked less than it says"
     );
-    for bevys in ["taa/taa.wgsl fragment", "dof/dof.wgsl fragment"] {
+    for bevys in ["taa/taa.wesl fragment", "dof/dof.wesl fragment"] {
         assert!(
             written.seen.iter().any(|seen| seen.ends_with(bevys)),
             "no pipeline drew Bevy's {bevys}, so the test checked less than it says"
@@ -1871,6 +1895,33 @@ fn draws_shader(app: &App, path: &str) -> bool {
                     .is_some_and(|shader| shader.path == path)
             }) && matches!(pipeline.state, CachedPipelineState::Ok(_))
         })
+}
+
+/// Every cached pipeline that failed, by label, with what the cache said of it.
+fn pipeline_errors(app: &App) -> Vec<String> {
+    use bevy::render::render_resource::CachedPipelineState;
+
+    let render = app.sub_app(RenderApp).world();
+    render
+        .resource::<PipelineCache>()
+        .pipelines()
+        .filter_map(|pipeline| match &pipeline.state {
+            CachedPipelineState::Err(error) => {
+                let label = match &pipeline.descriptor {
+                    PipelineDescriptor::RenderPipelineDescriptor(render) => render.label.clone(),
+                    PipelineDescriptor::ComputePipelineDescriptor(compute) => compute.label.clone(),
+                    PipelineDescriptor::MeshPipelineDescriptor(mesh) => mesh.label.clone(),
+                };
+                Some(format!(
+                    "{}: {error}",
+                    label.as_deref().unwrap_or("unlabelled")
+                ))
+            }
+            _ => None,
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 /// Ashlar's plugin and the strand wind's, which a game with strands adds

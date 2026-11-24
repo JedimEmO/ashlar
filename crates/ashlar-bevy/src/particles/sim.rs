@@ -46,7 +46,7 @@ pub struct Particle {
 }
 
 /// One emitter on the GPU, 192 bytes. The order is `simulate.wgsl`'s and
-/// `draw.wgsl`'s, and a test holds both.
+/// `draw.wesl`'s, and a test holds both.
 ///
 /// `cursor`, `spawn` and `birth_base` are one step's: the planner gives each
 /// step its own in the block table, and [`step`] reads them from here.
@@ -260,7 +260,7 @@ pub fn births(effect: &AshlarEffect, rate_scale: f32, carry: f32, dt: f32) -> (u
 }
 
 /// The hash every random number comes from, bit for bit the WGSL's
-/// (`pcg3d`, as `film.wgsl`'s): no sine anywhere, so the CPU and the GPU
+/// (`pcg3d`, as `film.wesl`'s): no sine anywhere, so the CPU and the GPU
 /// draw the same numbers.
 #[must_use]
 pub fn hash(seed: u32, birth: u32, salt: u32) -> u32 {
@@ -765,7 +765,7 @@ mod tests {
         ];
         for (shader, text) in [
             ("simulate.wgsl", SIMULATE_WGSL),
-            ("draw.wgsl", super::super::render::DRAW_WGSL),
+            ("draw.wesl", super::super::render::DRAW_WESL),
         ] {
             assert_eq!(struct_fields(text, "Particle"), particle, "{shader}");
             assert_eq!(struct_fields(text, "Emitter"), emitter, "{shader}");

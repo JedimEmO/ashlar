@@ -1,14 +1,11 @@
-#import bevy_pbr::{
-    mesh_functions,
-    mesh_view_bindings::view,
-}
-#import bevy_render::view::View
-#ifdef PREPASS_FRAGMENT
-#import bevy_pbr::prepass_io::FragmentOutput
-#ifdef MOTION_VECTOR_PREPASS
-#import bevy_pbr::prepass_bindings::previous_view_uniforms
-#endif
-#endif
+
+import bevy_pbr::{
+    render::mesh_functions,
+    render::mesh_view_bindings::view,
+};
+import bevy_render::view::View;
+@if(PREPASS_FRAGMENT) import bevy_pbr::prepass::io::FragmentOutput;
+@if(PREPASS_FRAGMENT && MOTION_VECTOR_PREPASS) import bevy_pbr::prepass::bindings::previous_view_uniforms;
 
 struct AshlarSkyUniform {
     // xyz = unit sun direction (world space), w = solar elevation (radians)
@@ -29,10 +26,8 @@ struct AshlarSkyUniform {
 
 // The prepass reads nothing of the sky's, and a depth-only prepass binds an
 // empty material group.
-#ifndef PREPASS_PIPELINE
-@group(#{MATERIAL_BIND_GROUP}) @binding(0)
+@if(!PREPASS_PIPELINE) @group(constants::MATERIAL_BIND_GROUP) @binding(0)
 var<uniform> sky: AshlarSkyUniform;
-#endif
 
 // The exposure the palette's colours are written for: Bevy's default camera,
 // EV100 9.7, which is `1 / (2^9.7 * 1.2)`. At that exposure a colour of the
@@ -68,7 +63,6 @@ fn vertex(in: Vertex) -> SkyVertexOutput {
     return out;
 }
 
-#ifdef PREPASS_PIPELINE
 // The dome in the prepass writes no depth, so SSAO and water still read an
 // infinite sky, but it writes how the sky moved: a direction has no position,
 // so its motion is the camera's turn alone, this frame's unjittered projection
@@ -76,37 +70,30 @@ fn vertex(in: Vertex) -> SkyVertexOutput {
 // the sky's history from where the sky was, not from where the dome's pixel
 // was. Its normal is zero, as the cleared target is. A depth-only prepass has
 // no fragment stage at all.
-#ifdef PREPASS_FRAGMENT
-@fragment
+@if(PREPASS_PIPELINE && PREPASS_FRAGMENT) @fragment
 fn fragment(in: SkyVertexOutput) -> FragmentOutput {
     var out: FragmentOutput;
-#ifdef NORMAL_PREPASS
-    out.normal = vec4<f32>(0.0);
-#endif
-#ifdef MOTION_VECTOR_PREPASS
-    let dir = vec4<f32>(normalize(in.local_ray), 0.0);
-    let now = view.unjittered_clip_from_world * dir;
-    let before = previous_view_uniforms.clip_from_world * dir;
+    @if(NORMAL_PREPASS) out.normal = vec4<f32>(0.0);
+    @if(MOTION_VECTOR_PREPASS) let dir = vec4<f32>(normalize(in.local_ray), 0.0);
+    @if(MOTION_VECTOR_PREPASS) let now = view.unjittered_clip_from_world * dir;
+    @if(MOTION_VECTOR_PREPASS) let before = previous_view_uniforms.clip_from_world * dir;
     // A direction behind the previous frame's eye has no place on its screen;
     // it is far outside the history whichever way it is clipped.
-    let before_w = select(-1e-4, 1e-4, before.w >= 0.0);
-    let before_safe = select(before_w, before.w, abs(before.w) > 1e-4);
-    out.motion_vector = (now.xy / now.w - before.xy / before_safe) * vec2<f32>(0.5, -0.5);
-#endif
+    @if(MOTION_VECTOR_PREPASS) let before_w = select(-1e-4, 1e-4, before.w >= 0.0);
+    @if(MOTION_VECTOR_PREPASS) let before_safe = select(before_w, before.w, abs(before.w) > 1e-4);
+    @if(MOTION_VECTOR_PREPASS) out.motion_vector = (now.xy / now.w - before.xy / before_safe) * vec2<f32>(0.5, -0.5);
     return out;
 }
-#endif
-#else
 
-fn sky_grad2(cell: vec2<i32>) -> vec2<f32> {
-    var n = u32(cell.x) * 1597334677u ^ u32(cell.y) * 3812015801u;
+@if(!PREPASS_PIPELINE) fn sky_grad2(cell: vec2<i32>) -> vec2<f32> {
+    var n = (u32(cell.x) * 1597334677u) ^ (u32(cell.y) * 3812015801u);
     n = (n ^ (n >> 15u)) * 2246822519u;
     n = n ^ (n >> 13u);
     let angle = f32(n & 65535u) * (6.2831853 / 65536.0);
     return vec2<f32>(cos(angle), sin(angle));
 }
 
-fn sky_noise2(p: vec2<f32>) -> f32 {
+@if(!PREPASS_PIPELINE) fn sky_noise2(p: vec2<f32>) -> f32 {
     let i0 = vec2<i32>(floor(p));
     let f = fract(p);
     // Quintic C2 Perlin curve eliminates every trace of grid-cell derivative creases.
@@ -118,7 +105,7 @@ fn sky_noise2(p: vec2<f32>) -> f32 {
     return mix(mix(g00, g10, u.x), mix(g01, g11, u.x), u.y) * 0.72 + 0.5;
 }
 
-fn sky_fbm_base(uv_in: vec2<f32>) -> f32 {
+@if(!PREPASS_PIPELINE) fn sky_fbm_base(uv_in: vec2<f32>) -> f32 {
     var uv = uv_in;
     var sum = 0.0;
     var amp = 0.52;
@@ -131,7 +118,7 @@ fn sky_fbm_base(uv_in: vec2<f32>) -> f32 {
     return sum;
 }
 
-fn sky_cloud_fbm(uv_in: vec2<f32>) -> f32 {
+@if(!PREPASS_PIPELINE) fn sky_cloud_fbm(uv_in: vec2<f32>) -> f32 {
     // Organic wind-sheared domain warp breaks residual isotropy into natural cumulus/cirrus wisps.
     let warp = vec2<f32>(
         sky_noise2(uv_in * 0.75 + vec2<f32>(4.1, 9.7)) - 0.5,
@@ -140,25 +127,25 @@ fn sky_cloud_fbm(uv_in: vec2<f32>) -> f32 {
     return sky_fbm_base(uv_in * 1.35 + warp * 0.85);
 }
 
-fn henyey_greenstein(cos_theta: f32, g: f32) -> f32 {
+@if(!PREPASS_PIPELINE) fn henyey_greenstein(cos_theta: f32, g: f32) -> f32 {
     let g2 = g * g;
     let denom = max(1.0 + g2 - 2.0 * g * cos_theta, 1e-4);
     return (1.0 - g2) / (12.5663706 * denom * sqrt(denom));
 }
 
-fn sky_hash33(p: vec3<f32>) -> vec3<f32> {
+@if(!PREPASS_PIPELINE) fn sky_hash33(p: vec3<f32>) -> vec3<f32> {
     let ip = vec3<i32>(p);
     var h = vec3<u32>(
-        u32(ip.x) * 1597334677u ^ u32(ip.y) * 3812015801u ^ u32(ip.z) * 2798796415u,
-        u32(ip.x) * 2246822519u ^ u32(ip.y) * 3266489917u ^ u32(ip.z) * 668265263u,
-        u32(ip.x) * 374761393u ^ u32(ip.y) * 1597334677u ^ u32(ip.z) * 2246822519u,
+        (u32(ip.x) * 1597334677u) ^ (u32(ip.y) * 3812015801u) ^ (u32(ip.z) * 2798796415u),
+        (u32(ip.x) * 2246822519u) ^ (u32(ip.y) * 3266489917u) ^ (u32(ip.z) * 668265263u),
+        (u32(ip.x) * 374761393u) ^ (u32(ip.y) * 1597334677u) ^ (u32(ip.z) * 2246822519u),
     );
     h = (h ^ (h >> vec3<u32>(15u))) * 2246822519u;
     h = h ^ (h >> vec3<u32>(13u));
     return vec3<f32>(h & vec3<u32>(65535u)) * (1.0 / 65535.0);
 }
 
-fn eval_starfield(dir: vec3<f32>, time_s: f32) -> vec3<f32> {
+@if(!PREPASS_PIPELINE) fn eval_starfield(dir: vec3<f32>, time_s: f32) -> vec3<f32> {
     let horizon_fade = smoothstep(0.03, 0.26, dir.y);
     if horizon_fade <= 0.001 {
         return vec3<f32>(0.0);
@@ -185,7 +172,7 @@ fn eval_starfield(dir: vec3<f32>, time_s: f32) -> vec3<f32> {
     return temp_tint * (spot * presence * horizon_fade * twinkle * 1.65);
 }
 
-@fragment
+@if(!PREPASS_PIPELINE) @fragment
 fn fragment(in: SkyVertexOutput) -> @location(0) vec4<f32> {
     let dir = normalize(in.local_ray);
     let sun_dir = normalize(sky.sun_dir.xyz);
@@ -309,4 +296,3 @@ fn fragment(in: SkyVertexOutput) -> @location(0) vec4<f32> {
     let exposed = radiance * (view.exposure / SKY_AUTHORED_EXPOSURE);
     return vec4<f32>(max(exposed, vec3<f32>(0.0)), 1.0);
 }
-#endif

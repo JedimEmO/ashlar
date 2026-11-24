@@ -1,16 +1,13 @@
-#import bevy_pbr::{
-    mesh_functions,
-    mesh_view_bindings::view,
-}
-#import bevy_render::view::View
-#ifdef PREPASS_FRAGMENT
-#import bevy_pbr::prepass_io::FragmentOutput
-#ifdef MOTION_VECTOR_PREPASS
-#import bevy_pbr::prepass_bindings::previous_view_uniforms
-#endif
-#endif
 
 // Ten rows, written by `AshlarSpaceUniform::from_space` in `space.rs`.
+import bevy_pbr::{
+    render::mesh_functions,
+    render::mesh_view_bindings::view,
+};
+import bevy_render::view::View;
+@if(PREPASS_FRAGMENT) import bevy_pbr::prepass::io::FragmentOutput;
+@if(PREPASS_FRAGMENT && MOTION_VECTOR_PREPASS) import bevy_pbr::prepass::bindings::previous_view_uniforms;
+
 struct AshlarSpaceUniform {
     // xyz = unit direction to the sun, w = its angular radius, rad
     sun: vec4<f32>,
@@ -35,10 +32,8 @@ struct AshlarSpaceUniform {
     planet_f: vec4<f32>,
 };
 
-#ifndef PREPASS_PIPELINE
-@group(#{MATERIAL_BIND_GROUP}) @binding(0)
+@if(!PREPASS_PIPELINE) @group(constants::MATERIAL_BIND_GROUP) @binding(0)
 var<uniform> space: AshlarSpaceUniform;
-#endif
 
 // dome: begin
 struct Vertex {
@@ -67,7 +62,6 @@ fn vertex(in: Vertex) -> SkyVertexOutput {
     return out;
 }
 
-#ifdef PREPASS_PIPELINE
 // The dome in the prepass writes no depth, so SSAO and water still read an
 // infinite sky, but it writes how the sky moved: a direction has no position,
 // so its motion is the camera's turn alone, this frame's unjittered projection
@@ -75,45 +69,38 @@ fn vertex(in: Vertex) -> SkyVertexOutput {
 // the sky's history from where the sky was, not from where the dome's pixel
 // was. Its normal is zero, as the cleared target is. A depth-only prepass has
 // no fragment stage at all.
-#ifdef PREPASS_FRAGMENT
-@fragment
+@if(PREPASS_PIPELINE && PREPASS_FRAGMENT) @fragment
 fn fragment(in: SkyVertexOutput) -> FragmentOutput {
     var out: FragmentOutput;
-#ifdef NORMAL_PREPASS
-    out.normal = vec4<f32>(0.0);
-#endif
-#ifdef MOTION_VECTOR_PREPASS
-    let dir = vec4<f32>(normalize(in.local_ray), 0.0);
-    let now = view.unjittered_clip_from_world * dir;
-    let before = previous_view_uniforms.clip_from_world * dir;
+    @if(NORMAL_PREPASS) out.normal = vec4<f32>(0.0);
+    @if(MOTION_VECTOR_PREPASS) let dir = vec4<f32>(normalize(in.local_ray), 0.0);
+    @if(MOTION_VECTOR_PREPASS) let now = view.unjittered_clip_from_world * dir;
+    @if(MOTION_VECTOR_PREPASS) let before = previous_view_uniforms.clip_from_world * dir;
     // A direction behind the previous frame's eye has no place on its screen;
     // it is far outside the history whichever way it is clipped.
-    let before_w = select(-1e-4, 1e-4, before.w >= 0.0);
-    let before_safe = select(before_w, before.w, abs(before.w) > 1e-4);
-    out.motion_vector = (now.xy / now.w - before.xy / before_safe) * vec2<f32>(0.5, -0.5);
-#endif
+    @if(MOTION_VECTOR_PREPASS) let before_w = select(-1e-4, 1e-4, before.w >= 0.0);
+    @if(MOTION_VECTOR_PREPASS) let before_safe = select(before_w, before.w, abs(before.w) > 1e-4);
+    @if(MOTION_VECTOR_PREPASS) out.motion_vector = (now.xy / now.w - before.xy / before_safe) * vec2<f32>(0.5, -0.5);
     return out;
 }
-#endif
 // dome: end
-#else
 
 // Star cells along a cube face's side.
-const CELLS: f32 = 260.0;
+@if(!PREPASS_PIPELINE) const CELLS: f32 = 260.0;
 
-fn pcg(v: u32) -> u32 {
+@if(!PREPASS_PIPELINE) fn pcg(v: u32) -> u32 {
     let state = v * 747796405u + 2891336453u;
     let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
     return (word >> 22u) ^ word;
 }
 
 // A hash in [0, 1).
-fn unit(h: u32) -> f32 {
+@if(!PREPASS_PIPELINE) fn unit(h: u32) -> f32 {
     return f32(h & 0x00ffffffu) * (1.0 / 16777216.0);
 }
 
 // The cube face a direction leaves through, and where on it, in [-1, 1].
-fn face_of(d: vec3<f32>) -> vec3<f32> {
+@if(!PREPASS_PIPELINE) fn face_of(d: vec3<f32>) -> vec3<f32> {
     let a = abs(d);
     if a.x >= a.y && a.x >= a.z {
         return vec3<f32>(select(1.0, 0.0, d.x > 0.0), d.z / a.x, d.y / a.x);
@@ -125,7 +112,7 @@ fn face_of(d: vec3<f32>) -> vec3<f32> {
 }
 
 // The direction, not unit, through `uv` of `face`; `face_of` undone.
-fn face_ray(face: u32, uv: vec2<f32>) -> vec3<f32> {
+@if(!PREPASS_PIPELINE) fn face_ray(face: u32, uv: vec2<f32>) -> vec3<f32> {
     let side = select(-1.0, 1.0, face % 2u == 0u);
     if face < 2u {
         return vec3<f32>(side, uv.y, uv.x);
@@ -137,7 +124,7 @@ fn face_ray(face: u32, uv: vec2<f32>) -> vec3<f32> {
 }
 
 // A star's colour from its temperature, cool red through white to blue.
-fn star_colour(t: f32) -> vec3<f32> {
+@if(!PREPASS_PIPELINE) fn star_colour(t: f32) -> vec3<f32> {
     let warm = vec3<f32>(1.0, 0.62, 0.36);
     let white = vec3<f32>(1.0, 0.95, 0.90);
     let cool = vec3<f32>(0.70, 0.80, 1.0);
@@ -145,13 +132,13 @@ fn star_colour(t: f32) -> vec3<f32> {
 }
 
 // The radians a pixel covers at the middle of the view.
-fn pixel_angle() -> f32 {
+@if(!PREPASS_PIPELINE) fn pixel_angle() -> f32 {
     return 2.0 / max(view.clip_from_view[1][1] * view.viewport.w, 1.0);
 }
 
 // Every star whose spot reaches `d`: the cell `d` falls in and its eight
 // neighbours on the same face. A spot is never under a pixel.
-fn starfield(d: vec3<f32>, seed: u32) -> vec3<f32> {
+@if(!PREPASS_PIPELINE) fn starfield(d: vec3<f32>, seed: u32) -> vec3<f32> {
     let share = space.stars.x;
     if share <= 0.0 {
         return vec3<f32>(0.0);
@@ -194,13 +181,13 @@ fn starfield(d: vec3<f32>, seed: u32) -> vec3<f32> {
     return sum * space.stars.y * spread;
 }
 
-fn lattice(p: vec3<i32>, seed: u32) -> f32 {
+@if(!PREPASS_PIPELINE) fn lattice(p: vec3<i32>, seed: u32) -> f32 {
     let h = pcg(u32(p.x) ^ pcg(u32(p.y) ^ pcg(u32(p.z) ^ seed)));
     return unit(h);
 }
 
 // Value noise in [0, 1], C2-smooth across its lattice.
-fn noise3(p: vec3<f32>, seed: u32) -> f32 {
+@if(!PREPASS_PIPELINE) fn noise3(p: vec3<f32>, seed: u32) -> f32 {
     let i = vec3<i32>(floor(p));
     let f = fract(p);
     let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
@@ -211,7 +198,7 @@ fn noise3(p: vec3<f32>, seed: u32) -> f32 {
     return mix(mix(x00, x10, u.y), mix(x01, x11, u.y), u.z);
 }
 
-fn fbm3(p_in: vec3<f32>, octaves: i32, seed: u32) -> f32 {
+@if(!PREPASS_PIPELINE) fn fbm3(p_in: vec3<f32>, octaves: i32, seed: u32) -> f32 {
     var p = p_in;
     var sum = 0.0;
     var amp = 0.5;
@@ -226,7 +213,7 @@ fn fbm3(p_in: vec3<f32>, octaves: i32, seed: u32) -> f32 {
 }
 
 // The galactic band: a great circle of faint light with dust lanes in it.
-fn galaxy_band(d: vec3<f32>, seed: u32) -> vec3<f32> {
+@if(!PREPASS_PIPELINE) fn galaxy_band(d: vec3<f32>, seed: u32) -> vec3<f32> {
     let strength = space.stars.z;
     if strength <= 0.0 {
         return vec3<f32>(0.0);
@@ -244,7 +231,7 @@ fn galaxy_band(d: vec3<f32>, seed: u32) -> vec3<f32> {
 }
 
 // The sun: a limb-darkened disc and the glare round it.
-fn sun_disc(d: vec3<f32>) -> vec3<f32> {
+@if(!PREPASS_PIPELINE) fn sun_disc(d: vec3<f32>) -> vec3<f32> {
     let sun = normalize(space.sun.xyz);
     let radius = space.sun.w;
     let c = dot(d, sun);
@@ -259,7 +246,7 @@ fn sun_disc(d: vec3<f32>) -> vec3<f32> {
 }
 
 // `v` turned by `angle` about the unit `axis`.
-fn turned(v: vec3<f32>, axis: vec3<f32>, angle: f32) -> vec3<f32> {
+@if(!PREPASS_PIPELINE) fn turned(v: vec3<f32>, axis: vec3<f32>, angle: f32) -> vec3<f32> {
     let c = cos(angle);
     let s = sin(angle);
     return v * c + cross(axis, v) * s + axis * dot(axis, v) * (1.0 - c);
@@ -267,7 +254,7 @@ fn turned(v: vec3<f32>, axis: vec3<f32>, angle: f32) -> vec3<f32> {
 
 // What the planet's surface sends at the unit normal `n` toward `-d`:
 // radiance, and how much of it is lit by the sun.
-fn planet_surface(n: vec3<f32>, d: vec3<f32>, seed: u32) -> vec4<f32> {
+@if(!PREPASS_PIPELINE) fn planet_surface(n: vec3<f32>, d: vec3<f32>, seed: u32) -> vec4<f32> {
     let sun = normalize(space.sun.xyz);
     let pole = normalize(space.planet_f.xyz);
     let luminance = space.planet_b.w;
@@ -314,7 +301,7 @@ fn planet_surface(n: vec3<f32>, d: vec3<f32>, seed: u32) -> vec4<f32> {
     return vec4<f32>(radiance, lit);
 }
 
-@fragment
+@if(!PREPASS_PIPELINE) @fragment
 fn fragment(in: SkyVertexOutput) -> @location(0) vec4<f32> {
     let d = normalize(in.local_ray);
     let seed = bitcast<u32>(space.stars.w);
@@ -346,4 +333,3 @@ fn fragment(in: SkyVertexOutput) -> @location(0) vec4<f32> {
     let exposed = radiance * view.exposure;
     return vec4<f32>(max(exposed, vec3<f32>(0.0)), 1.0);
 }
-#endif

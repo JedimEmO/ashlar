@@ -365,7 +365,7 @@ impl Plugin for ImpostorPlugin {
         shaders
             .insert(
                 shader_handle().id(),
-                Shader::from_wgsl(wgsl(), "ashlar/impostor.wgsl"),
+                Shader::from_wesl(wgsl(), "ashlar/impostor.wesl"),
             )
             .unwrap_or_else(|error| panic!("registering the impostor shader: {error}"));
     }
@@ -382,28 +382,20 @@ pub fn wgsl() -> String {
 }
 
 const IMPORTS: &str = "\
-#import bevy_pbr::{
-    mesh_functions,
-    mesh_view_bindings::view,
-    view_transformations::position_world_to_clip,
-}
-#ifdef PREPASS_PIPELINE
-#import bevy_pbr::prepass_io
-#ifdef MOTION_VECTOR_PREPASS
-#import bevy_pbr::pbr_prepass_functions::calculate_motion_vector
-#endif
-#else
-#import bevy_pbr::{
-    forward_io::{VertexOutput, FragmentOutput},
-    pbr_fragment::pbr_input_from_standard_material,
-    pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing},
-    pbr_types::STANDARD_MATERIAL_FLAGS_UNLIT_BIT,
-}
-#endif
-#ifdef VISIBILITY_RANGE_DITHER
-#import bevy_pbr::pbr_functions::visibility_range_dither
-#endif
-
+import bevy_pbr::{
+    render::mesh_functions,
+    render::mesh_view_bindings::view,
+    render::view_transformations::position_world_to_clip,
+};
+@if(PREPASS_PIPELINE) import bevy_pbr::prepass::io as prepass_io;
+@if(PREPASS_PIPELINE && MOTION_VECTOR_PREPASS) import bevy_pbr::render::pbr_prepass_functions::calculate_motion_vector;
+@if(!PREPASS_PIPELINE) import bevy_pbr::{
+    render::forward_io::{VertexOutput, FragmentOutput},
+    render::pbr_fragment::pbr_input_from_standard_material,
+    render::pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing},
+    render::pbr_types::STANDARD_MATERIAL_FLAGS_UNLIT_BIT,
+};
+@if(VISIBILITY_RANGE_DITHER) import bevy_pbr::render::pbr_functions::visibility_range_dither;
 ";
 
 /// The bindings, the mapping and the three-frame read, shared by every stage.
@@ -417,10 +409,10 @@ struct AshlarImpostor {
     sphere: vec4<f32>,
     shading: vec4<f32>,
 };
-@group(#{MATERIAL_BIND_GROUP}) @binding(100) var<uniform> ashlar_impostor: AshlarImpostor;
-@group(#{MATERIAL_BIND_GROUP}) @binding(101) var ashlar_impostor_albedo: texture_2d<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(102) var ashlar_impostor_sampler: sampler;
-@group(#{MATERIAL_BIND_GROUP}) @binding(103) var ashlar_impostor_normal_depth: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> ashlar_impostor: AshlarImpostor;
+@group(constants::MATERIAL_BIND_GROUP) @binding(101) var ashlar_impostor_albedo: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(102) var ashlar_impostor_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(103) var ashlar_impostor_normal_depth: texture_2d<f32>;
 
 const ASHLAR_IMPOSTOR_POLE: f32 = 0.999;
 const ASHLAR_IMPOSTOR_STEPS: u32 = 2u;
@@ -449,15 +441,9 @@ struct AshlarImpostorVarying {
     @location(3) @interpolate(flat) axis_y: vec3<f32>,
     @location(4) @interpolate(flat) axis_z: vec3<f32>,
     @location(5) @interpolate(flat) instance: u32,
-#ifdef VISIBILITY_RANGE_DITHER
-    @location(6) @interpolate(flat) dither: i32,
-#endif
-#ifdef MOTION_VECTOR_PREPASS
-    @location(7) previous: vec4<f32>,
-#endif
-#ifdef UNCLIPPED_DEPTH_ORTHO_EMULATION
-    @location(8) unclipped: f32,
-#endif
+    @if(VISIBILITY_RANGE_DITHER) @location(6) @interpolate(flat) dither: i32,
+    @if(MOTION_VECTOR_PREPASS) @location(7) previous: vec4<f32>,
+    @if(UNCLIPPED_DEPTH_ORTHO_EMULATION) @location(8) unclipped: f32,
 };
 
 fn ashlar_impostor_orthographic() -> bool {
@@ -672,24 +658,18 @@ fn vertex(vertex: AshlarImpostorVertex) -> AshlarImpostorVarying {
     out.axis_y = instance.rotation[1];
     out.axis_z = instance.rotation[2];
     out.instance = vertex.instance_index;
-#ifdef VISIBILITY_RANGE_DITHER
-    out.dither = mesh_functions::get_visibility_range_dither_level(
+    @if(VISIBILITY_RANGE_DITHER) out.dither = mesh_functions::get_visibility_range_dither_level(
         vertex.instance_index,
         world_from_local[3],
     );
-#endif
-#ifdef MOTION_VECTOR_PREPASS
     // The instance's own movement; the billboard's turn with the camera is
     // not reported.
-    let previous = ashlar_impostor_instance(
+    @if(MOTION_VECTOR_PREPASS) let previous = ashlar_impostor_instance(
         mesh_functions::get_previous_world_from_local(vertex.instance_index),
     );
-    out.previous = vec4(world + previous.centre - instance.centre, 1.0);
-#endif
-#ifdef UNCLIPPED_DEPTH_ORTHO_EMULATION
-    out.unclipped = out.clip.z;
-    out.clip.z = min(out.clip.z, 1.0);
-#endif
+    @if(MOTION_VECTOR_PREPASS) out.previous = vec4(world + previous.centre - instance.centre, 1.0);
+    @if(UNCLIPPED_DEPTH_ORTHO_EMULATION) out.unclipped = out.clip.z;
+    @if(UNCLIPPED_DEPTH_ORTHO_EMULATION) out.clip.z = min(out.clip.z, 1.0);
     return out;
 }
 
@@ -697,47 +677,30 @@ fn vertex(vertex: AshlarImpostorVertex) -> AshlarImpostorVarying {
 
 /// The two fragment stages, one per pass.
 const FRAGMENT: &str = "\
-#ifdef PREPASS_PIPELINE
-#ifdef PREPASS_FRAGMENT
-@fragment
+@if(PREPASS_PIPELINE && PREPASS_FRAGMENT) @fragment
 fn fragment(in: AshlarImpostorVarying) -> prepass_io::FragmentOutput {
-#ifdef VISIBILITY_RANGE_DITHER
-    visibility_range_dither(in.clip, in.dither);
-#endif
+    @if(VISIBILITY_RANGE_DITHER) visibility_range_dither(in.clip, in.dither);
     let seen = ashlar_impostor_read(in.world.xyz, ashlar_impostor_unpack(in));
     if seen.albedo.a < ashlar_impostor.shading.x {
         discard;
     }
     var out: prepass_io::FragmentOutput;
-#ifdef UNCLIPPED_DEPTH_ORTHO_EMULATION
-    out.frag_depth = in.unclipped;
-#endif
-#ifdef NORMAL_PREPASS
-    out.normal = vec4(seen.normal * 0.5 + vec3(0.5), 1.0);
-#endif
-#ifdef MOTION_VECTOR_PREPASS
-    out.motion_vector = calculate_motion_vector(in.world, in.previous);
-#endif
+    @if(UNCLIPPED_DEPTH_ORTHO_EMULATION) out.frag_depth = in.unclipped;
+    @if(NORMAL_PREPASS) out.normal = vec4(seen.normal * 0.5 + vec3(0.5), 1.0);
+    @if(MOTION_VECTOR_PREPASS) out.motion_vector = calculate_motion_vector(in.world, in.previous);
     return out;
 }
-#else
-@fragment
+@if(PREPASS_PIPELINE && !PREPASS_FRAGMENT) @fragment
 fn fragment(in: AshlarImpostorVarying) {
-#ifdef VISIBILITY_RANGE_DITHER
-    visibility_range_dither(in.clip, in.dither);
-#endif
+    @if(VISIBILITY_RANGE_DITHER) visibility_range_dither(in.clip, in.dither);
     let seen = ashlar_impostor_read(in.world.xyz, ashlar_impostor_unpack(in));
     if seen.albedo.a < ashlar_impostor.shading.x {
         discard;
     }
 }
-#endif
-#else
-@fragment
+@if(!PREPASS_PIPELINE) @fragment
 fn fragment(in: AshlarImpostorVarying) -> FragmentOutput {
-#ifdef VISIBILITY_RANGE_DITHER
-    visibility_range_dither(in.clip, in.dither);
-#endif
+    @if(VISIBILITY_RANGE_DITHER) visibility_range_dither(in.clip, in.dither);
     let seen = ashlar_impostor_read(in.world.xyz, ashlar_impostor_unpack(in));
     if seen.albedo.a < ashlar_impostor.shading.x {
         discard;
@@ -748,9 +711,7 @@ fn fragment(in: AshlarImpostorVarying) -> FragmentOutput {
     standard.position = in.clip;
     standard.world_position = in.world;
     standard.world_normal = seen.normal;
-#ifdef VERTEX_OUTPUT_INSTANCE_INDEX
-    standard.instance_index = in.instance;
-#endif
+    @if(VERTEX_OUTPUT_INSTANCE_INDEX) standard.instance_index = in.instance;
     var pbr_input = pbr_input_from_standard_material(standard, true);
     pbr_input.material.base_color = vec4(pbr_input.material.base_color.rgb * seen.albedo.rgb, 1.0);
     var out: FragmentOutput;
@@ -762,7 +723,6 @@ fn fragment(in: AshlarImpostorVarying) -> FragmentOutput {
     out.color = main_pass_post_lighting_processing(pbr_input, out.color);
     return out;
 }
-#endif
 ";
 
 #[cfg(test)]
@@ -824,7 +784,7 @@ mod tests {
         assert!(text.contains("ashlar_impostor_decode((frame + 0.5) * ashlar_impostor.grid.y)"));
         assert!(text.contains("ashlar_impostor_encode(toward) * frames - 0.5"));
         // Both passes and both stages are in the one module.
-        assert!(text.contains("#ifdef PREPASS_PIPELINE"));
+        assert!(text.contains("@if(PREPASS_PIPELINE)"));
         assert_eq!(text.matches("@fragment").count(), 3);
         assert_eq!(text.matches("@vertex").count(), 1);
     }

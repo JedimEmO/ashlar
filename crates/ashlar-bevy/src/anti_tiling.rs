@@ -243,7 +243,7 @@ fn shader_handle() -> Handle<Shader> {
 }
 
 /// The shader's text, both passes in one module.
-pub const WGSL: &str = include_str!("anti_tiling.wgsl");
+pub const WGSL: &str = include_str!("anti_tiling.wesl");
 
 /// How much of the macro variation's albedo strength goes to roughness, the
 /// other way: a patch darker by a tenth is rougher by a twentieth, which reads
@@ -2987,7 +2987,7 @@ impl Default for SurfaceQuality {
 
 /// The surface shader, compiled for `quality`.
 fn surface_shader(quality: SurfaceQuality) -> Shader {
-    let mut shader = Shader::from_wgsl(WGSL, "ashlar/anti_tiling.wgsl");
+    let mut shader = Shader::from_wesl(WGSL, "ashlar/anti_tiling.wesl");
     shader.shader_defs = quality.shader_defs();
     shader
 }

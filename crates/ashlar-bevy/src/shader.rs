@@ -553,9 +553,9 @@ pub fn register<'a>(
         shaders
             .insert(
                 shader_id(id, stage),
-                Shader::from_wgsl(
+                Shader::from_wesl(
                     text.module().to_owned(),
-                    format!("ashlar/{name}/{label}.wgsl"),
+                    format!("ashlar/{name}/{label}.wesl"),
                 ),
             )
             .map_err(|error| anyhow::anyhow!("{error}"))

@@ -80,21 +80,25 @@ impl AshlarSoftShadow {
     }
 }
 
-/// The directional blocker search in `bevy_pbr::shadow_sampling`, whose
+/// The directional blocker search in `bevy_pbr::render::shadow_sampling`, whose
 /// sampler-less branch found nothing, now reads the texel under the tap with
 /// `textureLoad`. Anchored on the lines before it that only the directional
 /// function has, because the cube map's search ends the same way.
 pub const SHADOW_BLOCKER_PATCH: [&str; 2] = [
-    "#endif  // NO_ARRAY_TEXTURES_SUPPORT
+    "        array_index,
+        0u,
+    );
     return select(vec2(0.0), vec2(sampled_depth, 1.0), sampled_depth >= depth);
 
-#else   // PCSS_SAMPLERS_AVAILABLE
+    } @else {
     return vec2(0.0);
-#endif  // PCSS_SAMPLERS_AVAILABLE",
-    "#endif  // NO_ARRAY_TEXTURES_SUPPORT
+    }",
+    "        array_index,
+        0u,
+    );
     return select(vec2(0.0), vec2(sampled_depth, 1.0), sampled_depth >= depth);
 
-#else   // PCSS_SAMPLERS_AVAILABLE
+    } @else {
     // ashlar: the texel under the tap, read without a sampler.
     let ashlar_size = vec2<i32>(textureDimensions(view_bindings::directional_shadow_textures));
     let ashlar_texel = clamp(
@@ -102,14 +106,13 @@ pub const SHADOW_BLOCKER_PATCH: [&str; 2] = [
         vec2<i32>(0),
         ashlar_size - vec2<i32>(1),
     );
-#ifdef NO_ARRAY_TEXTURES_SUPPORT
+    @if(NO_ARRAY_TEXTURES_SUPPORT)
     let ashlar_depth = textureLoad(view_bindings::directional_shadow_textures, ashlar_texel, 0);
-#else
+    @else
     let ashlar_depth = textureLoad(
         view_bindings::directional_shadow_textures, ashlar_texel, array_index, 0);
-#endif
     return select(vec2(0.0), vec2(ashlar_depth, 1.0), ashlar_depth >= depth);
-#endif  // PCSS_SAMPLERS_AVAILABLE",
+    }",
 ];
 
 /// `ashlar_sun_pcss` added to what `bevy_pbr::shadows` imports from
@@ -225,10 +228,10 @@ fn ashlar_sun_pcss(
 // NOTE: Due to the non-uniform control flow in `shadows::fetch_point_shadow`,",
 ];
 
-/// The pairs applied to `bevy_pbr`'s `render/shadow_sampling.wgsl`.
+/// The pairs applied to `bevy_pbr`'s `render/shadow_sampling.wesl`.
 const SAMPLING_PATCHES: [[&str; 2]; 2] = [SHADOW_BLOCKER_PATCH, SUN_PCSS_FUNCTION_PATCH];
 
-/// The pairs applied to `bevy_pbr`'s `render/shadows.wgsl`.
+/// The pairs applied to `bevy_pbr`'s `render/shadows.wesl`.
 const SHADOWS_PATCHES: [[&str; 2]; 2] = [SUN_PCSS_IMPORT_PATCH, SUN_PCSS_CALL_PATCH];
 
 /// Whether Bevy's shadow shaders have taken the patches.
@@ -336,12 +339,12 @@ fn patch_shadow_shaders(
             .map(|(id, _)| id)
     };
     let (Some(sampling_id), Some(shadows_id)) =
-        (find("shadow_sampling.wgsl"), find("shadows.wgsl"))
+        (find("shadow_sampling.wesl"), find("shadows.wesl"))
     else {
         return;
     };
     let text = |id| match shaders.get(id).map(|shader| &shader.source) {
-        Some(Source::Wgsl(text)) => Some(text.to_string()),
+        Some(Source::Wesl(text)) => Some(text.to_string()),
         _ => None,
     };
     let both = text(sampling_id)
@@ -357,7 +360,7 @@ fn patch_shadow_shaders(
     };
     for (id, text) in [(sampling_id, sampling), (shadows_id, shadows)] {
         if let Some(mut shader) = shaders.get_mut(id) {
-            shader.source = Source::Wgsl(text.into());
+            shader.source = Source::Wesl(text.into());
         }
     }
     *state = SoftShadowShader::Patched;
@@ -424,7 +427,7 @@ mod tests {
             SHADOW_BLOCKER_PATCH[0], SUN_PCSS_FUNCTION_PATCH[0]
         );
         let shadows = format!(
-            "#import x::{{\n{}\nfn d() {{\n{}\n}}\n",
+            "import x::{{\n{}\n}};\nfn d() {{\n{}\n}}\n",
             SUN_PCSS_IMPORT_PATCH[0], SUN_PCSS_CALL_PATCH[0]
         );
         (sampling, shadows)
@@ -455,9 +458,7 @@ mod tests {
             assert!(new_shadows.contains(replace));
         }
         assert!(new_sampling.contains("fn ashlar_sun_pcss("));
-        assert!(
-            !new_sampling.contains("#else   // PCSS_SAMPLERS_AVAILABLE\n    return vec2(0.0);")
-        );
+        assert!(!new_sampling.contains("} @else {\n    return vec2(0.0);"));
         // A line found twice is as unknown as a line not found.
         let twice = format!("{sampling}{}", SHADOW_BLOCKER_PATCH[0]);
         assert!(patch_both(&twice, &shadows).is_none());
@@ -473,15 +474,15 @@ mod tests {
             .add_plugins(AshlarSoftShadowPlugin);
         let mut assets = Assets::<Shader>::default();
         let a = assets
-            .add(Shader::from_wgsl(
+            .add(Shader::from_wesl(
                 sampling.to_owned(),
-                "embedded://bevy_pbr/render/shadow_sampling.wgsl",
+                "embedded://bevy_pbr/render/shadow_sampling.wesl",
             ))
             .id();
         let b = assets
-            .add(Shader::from_wgsl(
+            .add(Shader::from_wesl(
                 shadows.to_owned(),
-                "embedded://bevy_pbr/render/shadows.wgsl",
+                "embedded://bevy_pbr/render/shadows.wesl",
             ))
             .id();
         app.insert_resource(assets);
@@ -489,7 +490,7 @@ mod tests {
         app.update();
         let assets = app.world().resource::<Assets<Shader>>();
         let text = |id| match &assets.get(id).expect("the shader").source {
-            Source::Wgsl(text) => text.to_string(),
+            Source::Wesl(text) => text.to_string(),
             _ => panic!("not WGSL"),
         };
         (

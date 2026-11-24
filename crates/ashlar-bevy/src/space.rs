@@ -12,8 +12,8 @@
 //! The shader takes no texture and no time. Stars in vacuum do not twinkle,
 //! and a still must draw the same on every run. A star's spot is never smaller
 //! than most of a pixel, so the temporal resolve's jitter does not make it
-//! blink. The dome is drawn as the atmosphere's is, `space.wgsl` keeping a
-//! byte-equal copy of `sky.wgsl`'s vertex and prepass stages, so a temporal
+//! blink. The dome is drawn as the atmosphere's is, `space.wesl` keeping a
+//! byte-equal copy of `sky.wesl`'s vertex and prepass stages, so a temporal
 //! filter takes the stars' history from where they were.
 //!
 //! The environment light is evaluated on the CPU at 64 texels a face: the
@@ -36,17 +36,17 @@ use bevy::{
     shader::{Shader, ShaderRef},
 };
 
-/// Fixed UUID under which `space.wgsl` is registered.
+/// Fixed UUID under which `space.wesl` is registered.
 const SPACE_SHADER_UUID: Uuid = Uuid::from_u128(0x3b1e_7c55_9a02_4f6d_b8e4_06d2_51a9_c7f3);
 
-/// Weak handle to the embedded `space.wgsl` shader.
+/// Weak handle to the embedded `space.wesl` shader.
 #[must_use]
 pub fn space_shader_handle() -> Handle<Shader> {
     Handle::Uuid(SPACE_SHADER_UUID, std::marker::PhantomData)
 }
 
 /// Embedded WGSL source for [`AshlarSpaceSkyMaterial`].
-pub const SPACE_WGSL: &str = include_str!("space.wgsl");
+pub const SPACE_WESL: &str = include_str!("space.wesl");
 
 /// Edge resolution of each face of [`space_environment_cubemap`], in texels.
 pub const SPACE_CUBEMAP_SIDE: u32 = 64;
@@ -295,7 +295,7 @@ impl AshlarSpace {
     }
 }
 
-/// Ten `vec4` rows; the layout is documented in `space.wgsl`.
+/// Ten `vec4` rows; the layout is documented in `space.wesl`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType)]
 pub struct AshlarSpaceUniform {
     /// `xyz` the sun's direction, `w` its angular radius.
@@ -382,7 +382,7 @@ impl AshlarSpaceUniform {
     }
 }
 
-/// The space sky's material, backed by `space.wgsl`: one uniform, no texture
+/// The space sky's material, backed by `space.wesl`: one uniform, no texture
 /// and no sampler.
 #[derive(Asset, TypePath, AsBindGroup, Clone, Debug, Default)]
 pub struct AshlarSpaceSkyMaterial {
@@ -688,7 +688,7 @@ pub fn sync_space_dome(
     }
 }
 
-/// Registers [`AshlarSpaceSkyMaterial`], `space.wgsl` and
+/// Registers [`AshlarSpaceSkyMaterial`], `space.wesl` and
 /// [`sync_space_dome`]. `AshlarPlugin` adds it.
 #[derive(Default)]
 pub struct AshlarSpacePlugin;
@@ -712,7 +712,7 @@ impl Plugin for AshlarSpacePlugin {
         shaders
             .insert(
                 space_shader_handle().id(),
-                Shader::from_wgsl(SPACE_WGSL, "ashlar/space.wgsl"),
+                Shader::from_wesl(SPACE_WESL, "ashlar/space.wesl"),
             )
             .unwrap_or_else(|error| panic!("registering ashlar space shader: {error}"));
     }

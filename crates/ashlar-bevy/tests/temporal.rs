@@ -77,6 +77,13 @@ fn noop_device() -> bevy::render::settings::RenderCreation {
         backend_options: wgpu::BackendOptions {
             noop: wgpu::NoopBackendOptions {
                 enable: true,
+                // wgpu 30 checks indirect draws against the adapter\'s storage
+                // alignment, and the noop adapter\'s own answer of 1 fails it.
+                limits: Some(wgpu::Limits {
+                    min_storage_buffer_offset_alignment: 256,
+                    min_uniform_buffer_offset_alignment: 256,
+                    ..wgpu::Limits::unlimited()
+                }),
                 ..Default::default()
             },
             ..default()
@@ -265,15 +272,15 @@ fn every_patch_finds_its_line_once_in_bevys_shaders() {
     for _ in 0..20 {
         app.update();
         for (_, shader) in app.world().resource::<Assets<Shader>>().iter() {
-            let bevy::shader::Source::Wgsl(text) = &shader.source else {
+            let bevy::shader::Source::Wesl(text) = &shader.source else {
                 continue;
             };
             if !shader.path.contains("bevy_pbr") {
                 continue;
             }
-            if shader.path.ends_with("render/shadow_sampling.wgsl") {
+            if shader.path.ends_with("render/shadow_sampling.wesl") {
                 texts.0 = Some(text.to_string());
-            } else if shader.path.ends_with("render/shadows.wgsl") {
+            } else if shader.path.ends_with("render/shadows.wesl") {
                 texts.1 = Some(text.to_string());
             }
         }
@@ -286,12 +293,12 @@ fn every_patch_finds_its_line_once_in_bevys_shaders() {
     };
     for (name, text, patches) in [
         (
-            "shadow_sampling.wgsl",
+            "shadow_sampling.wesl",
             &sampling,
             [SHADOW_BLOCKER_PATCH, SUN_PCSS_FUNCTION_PATCH],
         ),
         (
-            "shadows.wgsl",
+            "shadows.wesl",
             &shadows,
             [SUN_PCSS_IMPORT_PATCH, SUN_PCSS_CALL_PATCH],
         ),

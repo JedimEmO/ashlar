@@ -15,28 +15,25 @@
 // The output is premultiplied: `PARTICLE_ALPHA` lays it over the frame, and
 // without it the alpha is zero and the pipeline adds it.
 
-#import bevy_pbr::mesh_view_bindings::{view, lights, clustered_lights}
-#import bevy_pbr::mesh_view_types::{
+
+import bevy_pbr::render::mesh_view_bindings::{view, lights, clustered_lights};
+import bevy_pbr::render::mesh_view_types::{
     DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT,
     POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT,
     POINT_LIGHT_FLAGS_SPOT_LIGHT_Y_NEGATIVE,
-}
-#import bevy_pbr::view_transformations::{position_world_to_view, depth_ndc_to_view_z}
-#ifdef PARTICLE_LIT
-#import bevy_pbr::shadow_sampling::{
+};
+import bevy_pbr::render::view_transformations::{position_world_to_view, depth_ndc_to_view_z};
+@if(PARTICLE_LIT) import bevy_pbr::render::shadow_sampling::{
     sample_shadow_map_hardware,
     sample_shadow_cubemap,
     sample_shadow_map,
     SPOT_SHADOW_TEXEL_SIZE
-}
-#import bevy_pbr::shadows::{get_cascade_index, world_to_directional_light_local}
-#import bevy_pbr::clustered_forward as clustering
-#import bevy_pbr::lighting::getDistanceAttenuation
-#import bevy_render::maths::orthonormalize
-#endif
-#ifdef DEPTH_PREPASS
-#import bevy_pbr::prepass_utils::prepass_depth
-#endif
+};
+@if(PARTICLE_LIT) import bevy_pbr::render::shadows::{get_cascade_index, world_to_directional_light_local};
+@if(PARTICLE_LIT) import bevy_pbr::render::clustered_forward as clustering;
+@if(PARTICLE_LIT) import bevy_pbr::render::pbr_lighting::getDistanceAttenuation;
+@if(PARTICLE_LIT) import bevy_render::maths::orthonormalize;
+@if(DEPTH_PREPASS) import bevy_pbr::prepass::utils::prepass_depth;
 
 struct Particle {
     position: vec3<f32>,
@@ -123,11 +120,8 @@ fn unpack_colour(lo: u32, hi: u32) -> vec4<f32> {
 // after a temporal resolve, into a frame that is no longer jittered, so it
 // takes the unjittered projection and holds still on the resolved surfaces.
 fn particle_clip_from_world() -> mat4x4<f32> {
-#ifdef ASHLAR_RESOLVED
-    return view.unjittered_clip_from_world;
-#else
-    return view.clip_from_world;
-#endif
+    @if(ASHLAR_RESOLVED) return view.unjittered_clip_from_world;
+    @if(!ASHLAR_RESOLVED) return view.clip_from_world;
 }
 
 @vertex
@@ -268,11 +262,10 @@ fn sprite_alpha(uv: vec2<f32>, sprite: u32, seed: u32) -> f32 {
     return exp(-4.0 * r * r) * (1.0 - smoothstep(0.85, 1.0, r));
 }
 
-#ifdef PARTICLE_LIT
 // `fetch_point_shadow_without_normal` and `fetch_spot_shadow_without_normal`
 // from Bevy 0.19.1's `volumetric_fog.wgsl` (lines 444-524), unchanged: a
 // particle has no normal, as a sample of haze has none.
-fn fetch_point_shadow_without_normal(light_id: u32, frag_position: vec4<f32>, frag_coord_xy: vec2<f32>) -> f32 {
+@if(PARTICLE_LIT) fn fetch_point_shadow_without_normal(light_id: u32, frag_position: vec4<f32>, frag_coord_xy: vec2<f32>) -> f32 {
     let light = &clustered_lights.data[light_id];
     let surface_to_light = (*light).position_radius.xyz - frag_position.xyz;
     let surface_to_light_abs = abs(surface_to_light);
@@ -288,7 +281,7 @@ fn fetch_point_shadow_without_normal(light_id: u32, frag_position: vec4<f32>, fr
     return sample_shadow_cubemap(frag_ls * flip_z, distance_to_light, depth, light_id, frag_coord_xy);
 }
 
-fn fetch_spot_shadow_without_normal(light_id: u32, frag_position: vec4<f32>, frag_coord_xy: vec2<f32>) -> f32 {
+@if(PARTICLE_LIT) fn fetch_spot_shadow_without_normal(light_id: u32, frag_position: vec4<f32>, frag_coord_xy: vec2<f32>) -> f32 {
     let light = &clustered_lights.data[light_id];
     let surface_to_light = (*light).position_radius.xyz - frag_position.xyz;
     var spot_dir = vec3<f32>((*light).light_custom_data.x, 0.0, (*light).light_custom_data.y);
@@ -317,7 +310,7 @@ fn fetch_spot_shadow_without_normal(light_id: u32, frag_position: vec4<f32>, fra
 
 // The illuminance at `centre` from the first directional light, through its
 // cascades when it has shadows.
-fn sun_light(centre: vec3<f32>) -> vec3<f32> {
+@if(PARTICLE_LIT) fn sun_light(centre: vec3<f32>) -> vec3<f32> {
     if lights.n_directional_lights == 0u {
         return vec3<f32>(0.0);
     }
@@ -343,7 +336,7 @@ fn sun_light(centre: vec3<f32>) -> vec3<f32> {
 
 // The illuminance at `centre` from the clustered point and spot lights of the
 // cluster `frag_coord` and `centre` fall in.
-fn lamp_light(centre: vec3<f32>, frag_coord: vec2<f32>) -> vec3<f32> {
+@if(PARTICLE_LIT) fn lamp_light(centre: vec3<f32>, frag_coord: vec2<f32>) -> vec3<f32> {
     let is_orthographic = view.clip_from_view[3].w == 1.0;
     let view_z = position_world_to_view(centre).z;
     let cluster_index = clustering::view_fragment_cluster_index(frag_coord, view_z, is_orthographic);
@@ -380,37 +373,29 @@ fn lamp_light(centre: vec3<f32>, frag_coord: vec2<f32>) -> vec3<f32> {
     }
     return total;
 }
-#endif
 
 @fragment
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     var alpha = in.colour.a * sprite_alpha(in.uv, in.ids.x, in.ids.y);
 
-#ifdef DEPTH_PREPASS
-    let soft = in.weights.w;
-    if soft > 0.0 {
+    @if(DEPTH_PREPASS) let soft = in.weights.w;
+    @if(DEPTH_PREPASS) if soft > 0.0 {
         let behind = prepass_depth(in.position, 0u);
         if behind > 0.0 {
             let gap = depth_ndc_to_view_z(in.position.z) - depth_ndc_to_view_z(behind);
             alpha *= clamp(gap / soft, 0.0, 1.0);
         }
     }
-#endif
 
     if alpha <= 0.0 {
         discard;
     }
 
     var light = in.ambient;
-#ifdef PARTICLE_LIT
-    light += (sun_light(in.centre) * in.weights.x
+    @if(PARTICLE_LIT) light += (sun_light(in.centre) * in.weights.x
         + lamp_light(in.centre, in.position.xy) * in.weights.y) / PI;
-#endif
     let rgb = in.colour.rgb * (light + vec3<f32>(in.weights.z)) * view.exposure;
 
-#ifdef PARTICLE_ALPHA
-    return vec4<f32>(rgb * alpha, alpha);
-#else
-    return vec4<f32>(rgb * alpha, 0.0);
-#endif
+    @if(PARTICLE_ALPHA) return vec4<f32>(rgb * alpha, alpha);
+    @if(!PARTICLE_ALPHA) return vec4<f32>(rgb * alpha, 0.0);
 }

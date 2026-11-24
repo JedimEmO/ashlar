@@ -3,7 +3,7 @@
 //!
 //! Nothing here is public beyond what the browser-floor test needs to find:
 //! the shader paths `ashlar/particles/simulate.wgsl` and
-//! `ashlar/particles/draw.wgsl`, and the compute pipeline's label,
+//! `ashlar/particles/draw.wesl`, and the compute pipeline's label,
 //! [`SIMULATE_LABEL`].
 //!
 //! The compute pass runs once a frame in the `Render` schedule, after the bind
@@ -70,7 +70,7 @@ use super::{
 use crate::clock::SimulationReady;
 
 /// The draw shader's text.
-pub const DRAW_WGSL: &str = include_str!("draw.wgsl");
+pub const DRAW_WESL: &str = include_str!("draw.wesl");
 
 /// The compute pipeline's label, and its diagnostic span's name.
 pub const SIMULATE_LABEL: &str = "ashlar_particles_simulate";
@@ -220,7 +220,7 @@ fn draw_shader() -> Handle<Shader> {
 /// ask for.
 const UNIFORM_STRIDE: u64 = 256;
 
-/// One drawn emitter for one view, as `draw.wgsl`'s `Draw` declares it.
+/// One drawn emitter for one view, as `draw.wesl`'s `Draw` declares it.
 #[derive(ShaderType, Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct DrawGpu {
     pub slot: u32,
@@ -454,13 +454,22 @@ pub(crate) fn finish(app: &mut App) {
             SIMULATE_WGSL,
             "ashlar/particles/simulate.wgsl",
         ),
-        (draw_shader(), DRAW_WGSL, "ashlar/particles/draw.wgsl"),
+        (draw_shader(), DRAW_WESL, "ashlar/particles/draw.wesl"),
     ] {
         if shaders.contains(handle.id()) {
             continue;
         }
         shaders
-            .insert(handle.id(), Shader::from_wgsl(text, path))
+            .insert(
+                handle.id(),
+                // The simulation has no imports and stays plain WGSL; the draw
+                // shader imports Bevy's view and lighting and is WESL.
+                if path.ends_with(".wesl") {
+                    Shader::from_wesl(text, path)
+                } else {
+                    Shader::from_wgsl(text, path)
+                },
+            )
             .unwrap_or_else(|error| panic!("registering {path}: {error}"));
     }
 }
@@ -951,7 +960,7 @@ mod tests {
     #[test]
     fn the_draw_uniform_is_laid_out_as_the_wgsl_declares_it() {
         assert_eq!(DrawGpu::min_size().get(), 32);
-        let body = &DRAW_WGSL[DRAW_WGSL.find("struct Draw {").unwrap()..];
+        let body = &DRAW_WESL[DRAW_WESL.find("struct Draw {").unwrap()..];
         let body = &body[..body.find('}').unwrap()];
         let fields: Vec<&str> = body
             .lines()
