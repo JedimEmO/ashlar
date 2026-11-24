@@ -58,7 +58,7 @@ use bevy::{
         },
         renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
         sync_world::MainEntity,
-        view::{ExtractedView, RetainedViewEntity, ViewDepthTexture, ViewTarget},
+        view::{ExtractedView, RetainedViewEntity, ViewDepthStencilTexture, ViewTarget},
     },
     shader::{Shader, ShaderDefVal},
 };
@@ -164,7 +164,7 @@ fn draw_resolved_particles(
         &ExtractedCamera,
         &ExtractedView,
         &ViewTarget,
-        &ViewDepthTexture,
+        &ViewDepthStencilTexture,
     )>,
     phases: Res<ResolvedPhases>,
     mut ctx: RenderContext,
@@ -343,6 +343,7 @@ impl SpecializedRenderPipeline for ParticlePipelines {
                 shader_defs: vertex_defs,
                 entry_point: Some("vertex".into()),
                 buffers: Vec::new(),
+                constants: Vec::new(),
             },
             primitive: PrimitiveState::default(),
             depth_stencil: Some(DepthStencilState {
@@ -366,6 +367,7 @@ impl SpecializedRenderPipeline for ParticlePipelines {
                     blend: Some(blend),
                     write_mask: ColorWrites::ALL,
                 })],
+                constants: Vec::new(),
             }),
             zero_initialize_workgroup_memory: false,
         }
@@ -499,6 +501,7 @@ fn init_particle_pipelines(
         shader: simulate_shader(),
         shader_defs: Vec::new(),
         entry_point: Some("simulate".into()),
+        constants: Vec::new(),
         zero_initialize_workgroup_memory: false,
     });
     commands.init_resource::<ParticleRenderer>();

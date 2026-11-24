@@ -41,7 +41,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+// Bevy 0.20's prelude brings in a `ContextExt` with a `with_context` of its own.
+// Importing anyhow's trait under that name shadows it, so `with_context` is anyhow's.
+use anyhow::{Context as ContextExt, Result, bail, ensure};
 use ashlar::{CookedBuilding, MaterialDefinition, MaterialLibrary, Surface};
 use ashlar_bevy::{
     baked::{

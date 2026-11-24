@@ -61,7 +61,9 @@ use std::{
     num::NonZeroUsize,
 };
 
-use anyhow::{Context, Result, bail, ensure};
+// Bevy 0.20's prelude brings in a `ContextExt` with a `with_context` of its own.
+// Importing anyhow's trait under that name shadows it, so `with_context` is anyhow's.
+use anyhow::{Context as ContextExt, Result, bail, ensure};
 use ashlar_material::{
     Material, MaterialGraphLibrary, ParamValue,
     bake::{PlaneFormat, encode_bound},
@@ -1013,7 +1015,7 @@ mod tests {
                 shader: untouched(),
                 shader_defs: defs
                     .iter()
-                    .map(|def| ShaderDefVal::Bool((*def).to_owned(), true))
+                    .map(|def| ShaderDefVal::Bool((*def).to_owned().into(), true))
                     .collect(),
                 ..default()
             }),

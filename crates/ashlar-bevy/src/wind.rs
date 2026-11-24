@@ -346,7 +346,7 @@ fn push_unique_def(defs: &mut Vec<bevy::shader::ShaderDefVal>, name: &str) {
         existing == name
     });
     if !exists {
-        defs.push(name.into());
+        defs.push(name.to_owned().into());
     }
 }
 

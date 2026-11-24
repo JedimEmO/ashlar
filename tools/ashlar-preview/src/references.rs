@@ -11,7 +11,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, ensure};
+// Bevy 0.20's prelude brings in a `ContextExt` with a `with_context` of its own.
+
+// Importing anyhow's trait under that name shadows it, so `with_context` is anyhow's.
+
+use anyhow::{Context as ContextExt, Result, ensure};
 use ashlar::{MeshedBuilding, glam::DVec3};
 use ashlar_bevy as materials;
 use ashlar_manifold::ManifoldMesher;

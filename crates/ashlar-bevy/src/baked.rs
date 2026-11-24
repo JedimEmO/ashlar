@@ -127,7 +127,9 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::{Context, Result};
+// Bevy 0.20's prelude brings in a `ContextExt` with a `with_context` of its own.
+// Importing anyhow's trait under that name shadows it, so `with_context` is anyhow's.
+use anyhow::{Context as ContextExt, Result};
 use ashlar::{CookedBuilding, CookedLevel, MaterialLibrary, prop::ImpostorRef};
 use bevy::{
     asset::{

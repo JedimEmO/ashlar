@@ -455,7 +455,7 @@ impl AirStudio {
             .to_matrix()
             .inverse();
         let projection =
-            Mat4::perspective_infinite_reverse_rh(std::f32::consts::FRAC_PI_2, 1.0, 0.1);
+            bevy::math::proj::perspective_infinite_reverse(std::f32::consts::FRAC_PI_2, 1.0, 0.1);
         let clip = projection * view * point.extend(1.0);
         let ndc = clip.truncate() / clip.w;
         #[expect(
@@ -568,7 +568,11 @@ impl AirStudio {
         device
             .poll(wgpu::PollType::wait_indefinitely())
             .expect("waiting for the readback");
-        let bytes = staging.slice(..).get_mapped_range().to_vec();
+        let bytes = staging
+            .slice(..)
+            .get_mapped_range()
+            .expect("the readback range is mapped")
+            .to_vec();
         staging.unmap();
         bytes
             .as_chunks::<48>()

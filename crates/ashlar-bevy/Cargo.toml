@@ -106,7 +106,7 @@ half = "2.4.1"
 # wgpu's noop backend, the version Bevy uses, so `tests/webgpu_limits.rs` opens
 # a device held to the browser floor that validates every layout, shader and
 # pipeline and runs none: the browser checks then need no GPU.
-wgpu = { version = "29.0.4", default-features = false, features = ["noop"] }
+wgpu = { version = "30.0.2", default-features = false, features = ["noop"] }
 # Named once, in the test that says the two crates above it share its values.
 ashlar-surface.workspace = true
 # The tests decode a real PNG through Bevy's own image loader to see the colour

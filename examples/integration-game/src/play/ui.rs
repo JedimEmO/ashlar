@@ -20,7 +20,11 @@
 //! The debug line is not here; it is `hud.rs`'s, behind `F3`.
 use std::fmt::Write;
 
-use bevy::{prelude::*, ui::UiTargetCamera};
+use bevy::{
+    picking::{hover::Hovered, pointer::PointerButton},
+    prelude::*,
+    ui::UiTargetCamera,
+};
 
 use super::{
     Act, Aimed, Containers, FATIGUE_MAX, Fatigue, Inventory, Panel, PanelAction, PanelKind,
@@ -222,7 +226,7 @@ pub fn plugin(app: &mut App) {
                 show_lines,
                 show_overlays,
                 show_panel,
-                click_rows,
+                light_rows,
             )
                 .chain()
                 .in_set(PlaySet::Show),
@@ -916,7 +920,9 @@ fn row(
         BackgroundColor(Color::NONE),
     ));
     if let Some(action) = action {
-        entity.insert((Button, RowAction(action)));
+        entity
+            .insert((Hovered::default(), RowAction(action)))
+            .observe(press_row);
     }
     entity.with_children(|cells| {
         cells.spawn(label(name, ROW_SIZE, TEXT));
@@ -1094,19 +1100,25 @@ fn show_panel(
     }
 }
 
-/// A row under the pointer is lit; a press writes its action.
-fn click_rows(
-    mut rows: Query<(&Interaction, &RowAction, &mut BackgroundColor), Changed<Interaction>>,
+/// A press on a row writes its action.
+fn press_row(
+    press: On<PointerPress>,
+    rows: Query<&RowAction>,
     mut actions: MessageWriter<PanelAction>,
 ) {
-    for (interaction, action, mut color) in &mut rows {
-        match interaction {
-            Interaction::Pressed => {
-                actions.write(action.0.clone());
-                color.0 = HOVER;
-            }
-            Interaction::Hovered => color.0 = HOVER,
-            Interaction::None => color.0 = Color::NONE,
-        }
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(action) = rows.get(press.entity) {
+        actions.write(action.0.clone());
+    }
+}
+
+/// A row under the pointer is lit.
+fn light_rows(
+    mut rows: Query<(&Hovered, &mut BackgroundColor), (With<RowAction>, Changed<Hovered>)>,
+) {
+    for (hovered, mut color) in &mut rows {
+        color.0 = if hovered.get() { HOVER } else { Color::NONE };
     }
 }

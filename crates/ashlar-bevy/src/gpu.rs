@@ -159,7 +159,11 @@ use std::{
     },
 };
 
-use anyhow::{Context, Result, bail, ensure};
+// Bevy 0.20's prelude brings in a `ContextExt` with a `with_context` of its own.
+
+// Importing anyhow's trait under that name shadows it, so `with_context` is anyhow's.
+
+use anyhow::{Context as ContextExt, Result, bail, ensure};
 use ashlar_material::{
     bake::{self, PlaneFormat, Planes},
     interp::Plane,
@@ -1179,7 +1183,10 @@ impl GpuBaker {
             .context("the readback map callback never ran")?
             .map_err(|error| anyhow::anyhow!("{error:?}"))
             .context("mapping a bake's readback buffer")?;
-        let view = slice.get_mapped_range();
+        let view = slice
+            .get_mapped_range()
+            .map_err(|error| anyhow::anyhow!("{error:?}"))
+            .context("reading a bake's mapped readback buffer")?;
         let bytes = view.to_vec();
         drop(view);
         readback.unmap();

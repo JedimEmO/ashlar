@@ -461,15 +461,17 @@ fn browser_device(
     features: WgpuFeatures,
 ) -> bevy::render::settings::RenderCreation {
     use bevy::render::{
-        renderer::{RenderAdapter, RenderAdapterInfo, RenderInstance, RenderQueue, WgpuWrapper},
+        renderer::{RenderAdapter, RenderAdapterInfo, RenderInstance, RenderQueue},
         settings::RenderResources,
     };
-    use std::sync::Arc;
 
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::NOOP,
         backend_options: wgpu::BackendOptions {
-            noop: wgpu::NoopBackendOptions { enable: true },
+            noop: wgpu::NoopBackendOptions {
+                enable: true,
+                ..Default::default()
+            },
             ..default()
         },
         ..wgpu::InstanceDescriptor::new_without_display_handle()
@@ -484,13 +486,13 @@ fn browser_device(
     }))
     .expect("the noop adapter takes a browser's limits");
     let info = adapter.get_info();
-    bevy::render::settings::RenderCreation::Manual(RenderResources(
+    bevy::render::settings::RenderCreation::Manual(Box::new(RenderResources(
         RenderDevice::from(device),
-        RenderQueue(Arc::new(WgpuWrapper::new(queue))),
-        RenderAdapterInfo(WgpuWrapper::new(info)),
-        RenderAdapter(Arc::new(WgpuWrapper::new(adapter))),
-        RenderInstance(Arc::new(WgpuWrapper::new(instance))),
-    ))
+        RenderQueue::new(queue),
+        RenderAdapterInfo::new(info),
+        RenderAdapter::new(adapter),
+        RenderInstance::new(instance),
+    )))
 }
 
 /// Bevy's renderer on [`browser_device`] at `limits` and `features`, with no
@@ -699,13 +701,16 @@ fn the_real_layouts_fit_a_browser_device() {
     reason = "the signature `ShaderCache::new` takes"
 )]
 fn keep_module(
-    _: &(),
+    _: &RenderDevice,
     source: ShaderCacheSource<'_>,
     _: &ValidateShader,
 ) -> Result<naga::Module, ShaderCacheError> {
+    // Bevy 0.20 composes with WESL and hands over the linked WGSL, so the module a
+    // browser would be given is that text parsed.
     match source {
-        ShaderCacheSource::Naga(module) => Ok(module),
-        _ => panic!("a WGSL shader composed to something other than a naga module"),
+        ShaderCacheSource::Wgsl(text) => Ok(naga::front::wgsl::parse_str(&text)
+            .unwrap_or_else(|error| panic!("composed WGSL does not parse: {error}"))),
+        ShaderCacheSource::SpirV(_) => panic!("a WGSL shader composed to SPIR-V"),
     }
 }
 
@@ -1217,7 +1222,7 @@ const MARKERS: [&str; 19] = [
     reason = "one pass over a pipeline cache: collect, compose, write, mark"
 )]
 fn write_ashlar_stages(app: &App, dump: Option<&std::path::Path>, written: &mut Written) {
-    use bevy::render::{render_resource::CachedPipelineState, renderer::RenderAdapter};
+    use bevy::render::render_resource::CachedPipelineState;
 
     let shaders: Vec<(AssetId<Shader>, Shader)> = app
         .world()
@@ -1291,10 +1296,6 @@ fn write_ashlar_stages(app: &App, dump: Option<&std::path::Path>, written: &mut 
 
     let render = app.sub_app(RenderApp).world();
     let device = render.resource::<RenderDevice>();
-    let downlevel = render
-        .resource::<RenderAdapter>()
-        .get_downlevel_capabilities()
-        .flags;
     let mut stages = std::collections::BTreeMap::new();
     let cache = render.resource::<PipelineCache>();
     // Ours, and Bevy's haze, temporal resolve and depth of field shaders, which the browser receives with the slice's camera and which
@@ -1312,6 +1313,8 @@ fn write_ashlar_stages(app: &App, dump: Option<&std::path::Path>, written: &mut 
     for pipeline in cache.pipelines() {
         let descriptor = match &pipeline.descriptor {
             PipelineDescriptor::RenderPipelineDescriptor(descriptor) => descriptor,
+            // Mesh shaders are not WebGPU, and ashlar queues none.
+            PipelineDescriptor::MeshPipelineDescriptor(_) => continue,
             PipelineDescriptor::ComputePipelineDescriptor(descriptor) => {
                 let path = path_of(descriptor.shader.id());
                 if !ours(&path) {
@@ -1390,8 +1393,8 @@ fn write_ashlar_stages(app: &App, dump: Option<&std::path::Path>, written: &mut 
         }
     }
 
-    let mut composer: ShaderCache<naga::Module, ()> =
-        ShaderCache::new((), device.features(), downlevel, keep_module);
+    let mut composer: ShaderCache<naga::Module, RenderDevice> =
+        ShaderCache::new(device.clone(), keep_module);
     let storage_buffers = ShaderDefVal::UInt(
         "AVAILABLE_STORAGE_BUFFER_BINDINGS".into(),
         device.limits().max_storage_buffers_per_shader_stage,
@@ -1577,6 +1580,7 @@ impl Frame {
                     PipelineDescriptor::ComputePipelineDescriptor(compute) => {
                         compute.label.as_deref()
                     }
+                    PipelineDescriptor::MeshPipelineDescriptor(mesh) => mesh.label.as_deref(),
                 };
                 named == Some(label) && matches!(pipeline.state, CachedPipelineState::Ok(_))
             })
@@ -1618,6 +1622,7 @@ impl Frame {
                     PipelineDescriptor::ComputePipelineDescriptor(compute) => {
                         compute.label.as_deref()
                     }
+                    PipelineDescriptor::MeshPipelineDescriptor(mesh) => mesh.label.as_deref(),
                 };
                 if named == Some(label) {
                     let done = matches!(pipeline.state, CachedPipelineState::Ok(_));
@@ -1921,7 +1926,7 @@ fn strand_surfaces(world: &mut World) {
     let roots = world
         .resource_mut::<Assets<bevy::render::storage::ShaderBuffer>>()
         .add(bevy::render::storage::ShaderBuffer::new(
-            &[0; 64],
+            vec![0_u8; 64],
             RenderAssetUsages::default(),
         ));
     let instanced = world

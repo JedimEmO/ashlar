@@ -48,7 +48,7 @@ use bevy::{
         pipelined_rendering::PipelinedRenderingPlugin,
         renderer::RenderDevice,
         settings::{WgpuFeatures, WgpuLimits},
-        sync_world::{SyncToRenderWorld, SyncWorldPlugin},
+        sync_world::SyncToRenderWorld,
     },
     time::TimeUpdateStrategy,
     window::ExitCondition,
@@ -61,14 +61,18 @@ const FRAME: Duration = Duration::from_micros(16_667);
 /// A headless app with the film plugin and a manual 60 Hz clock.
 fn headless() -> App {
     let mut app = App::new();
-    app.add_plugins((MinimalPlugins, AssetPlugin::default(), SyncWorldPlugin))
-        .init_asset::<Image>()
-        .insert_resource(TimeUpdateStrategy::ManualDuration(FRAME))
-        // What Bevy's camera plugin gives every camera, so a camera here is
-        // the camera a game has.
-        .register_required_components::<Camera, Msaa>()
-        .register_required_components::<Camera, SyncToRenderWorld>()
-        .add_plugins(AshlarFilmPlugin);
+    app.add_plugins((
+        MinimalPlugins,
+        AssetPlugin::default(),
+        bevy::extract::sync_world::SyncWorldPlugin::<RenderApp>::default(),
+    ))
+    .init_asset::<Image>()
+    .insert_resource(TimeUpdateStrategy::ManualDuration(FRAME))
+    // What Bevy's camera plugin gives every camera, so a camera here is
+    // the camera a game has.
+    .register_required_components::<Camera, Msaa>()
+    .register_required_components::<Camera, SyncToRenderWorld>()
+    .add_plugins(AshlarFilmPlugin);
     app.finish();
     app.cleanup();
     app
@@ -448,15 +452,17 @@ fn noop_device(
     features: WgpuFeatures,
 ) -> bevy::render::settings::RenderCreation {
     use bevy::render::{
-        renderer::{RenderAdapter, RenderAdapterInfo, RenderInstance, RenderQueue, WgpuWrapper},
+        renderer::{RenderAdapter, RenderAdapterInfo, RenderInstance, RenderQueue},
         settings::RenderResources,
     };
-    use std::sync::Arc;
 
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::NOOP,
         backend_options: wgpu::BackendOptions {
-            noop: wgpu::NoopBackendOptions { enable: true },
+            noop: wgpu::NoopBackendOptions {
+                enable: true,
+                ..Default::default()
+            },
             ..default()
         },
         ..wgpu::InstanceDescriptor::new_without_display_handle()
@@ -471,13 +477,13 @@ fn noop_device(
     }))
     .expect("the noop adapter takes a browser's limits");
     let info = adapter.get_info();
-    bevy::render::settings::RenderCreation::Manual(RenderResources(
+    bevy::render::settings::RenderCreation::Manual(Box::new(RenderResources(
         RenderDevice::from(device),
-        RenderQueue(Arc::new(WgpuWrapper::new(queue))),
-        RenderAdapterInfo(WgpuWrapper::new(info)),
-        RenderAdapter(Arc::new(WgpuWrapper::new(adapter))),
-        RenderInstance(Arc::new(WgpuWrapper::new(instance))),
-    ))
+        RenderQueue::new(queue),
+        RenderAdapterInfo::new(info),
+        RenderAdapter::new(adapter),
+        RenderInstance::new(instance),
+    )))
 }
 
 /// Every system that `system` (a system or set) is ordered before, through

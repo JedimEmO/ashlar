@@ -1,7 +1,11 @@
 //! The interactive orbit viewer, and the scene setup the gallery reuses.
 use std::collections::BTreeMap;
 
-use anyhow::{Context, Result, ensure};
+// Bevy 0.20's prelude brings in a `ContextExt` with a `with_context` of its own.
+
+// Importing anyhow's trait under that name shadows it, so `with_context` is anyhow's.
+
+use anyhow::{Context as ContextExt, Result, ensure};
 use ashlar::BuildingRecipe;
 use ashlar::MeshedBuilding;
 use ashlar_bevy as materials;
@@ -1217,7 +1221,7 @@ pub(crate) fn spawn_piece(
         PieceMaterial::AntiTiled(handle) => {
             entity.insert((
                 MeshMaterial3d(handle),
-                bevy::mesh::MeshTag(materials::anti_tiling::base_tag(0.0)),
+                bevy::mesh::MeshTag::new(materials::anti_tiling::base_tag(0.0)),
             ));
         }
         PieceMaterial::Shader(handle) => {

@@ -797,6 +797,7 @@ fn label_of(descriptor: &PipelineDescriptor) -> String {
     let label = match descriptor {
         PipelineDescriptor::RenderPipelineDescriptor(render) => render.label.clone(),
         PipelineDescriptor::ComputePipelineDescriptor(compute) => compute.label.clone(),
+        PipelineDescriptor::MeshPipelineDescriptor(mesh) => mesh.label.clone(),
     };
     label.map_or_else(
         || "an unlabelled pipeline".to_owned(),

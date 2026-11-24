@@ -62,15 +62,20 @@ fn view() -> (App, Entity) {
 /// [`view`] with the film plugin and its lens, the sky and the looks
 /// running at noon, `quality` on the app, after one frame.
 fn lensed(quality: Option<ashlar_bevy::prelude::SurfaceQuality>) -> (App, Entity) {
-    use bevy::render::sync_world::{SyncToRenderWorld, SyncWorldPlugin};
+    use bevy::extract::sync_world::SyncWorldPlugin;
+    use bevy::render::{RenderApp, sync_world::SyncToRenderWorld};
     let mut app = App::new();
-    app.add_plugins((MinimalPlugins, AssetPlugin::default(), SyncWorldPlugin))
-        .init_asset::<Image>()
-        .init_asset::<Mesh>()
-        .init_asset::<AshlarSkyMaterial>()
-        .register_required_components::<Camera, Msaa>()
-        .register_required_components::<Camera, SyncToRenderWorld>()
-        .add_plugins(ashlar_bevy::prelude::AshlarFilmPlugin);
+    app.add_plugins((
+        MinimalPlugins,
+        AssetPlugin::default(),
+        SyncWorldPlugin::<RenderApp>::default(),
+    ))
+    .init_asset::<Image>()
+    .init_asset::<Mesh>()
+    .init_asset::<AshlarSkyMaterial>()
+    .register_required_components::<Camera, Msaa>()
+    .register_required_components::<Camera, SyncToRenderWorld>()
+    .add_plugins(ashlar_bevy::prelude::AshlarFilmPlugin);
     if let Some(quality) = quality {
         app.insert_resource(quality);
     }

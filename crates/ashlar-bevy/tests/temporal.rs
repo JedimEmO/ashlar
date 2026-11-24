@@ -68,15 +68,17 @@ struct Refused(Vec<String>);
 /// executes nothing.
 fn noop_device() -> bevy::render::settings::RenderCreation {
     use bevy::render::{
-        renderer::{RenderAdapter, RenderAdapterInfo, RenderInstance, RenderQueue, WgpuWrapper},
+        renderer::{RenderAdapter, RenderAdapterInfo, RenderInstance, RenderQueue},
         settings::RenderResources,
     };
-    use std::sync::Arc;
 
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::NOOP,
         backend_options: wgpu::BackendOptions {
-            noop: wgpu::NoopBackendOptions { enable: true },
+            noop: wgpu::NoopBackendOptions {
+                enable: true,
+                ..Default::default()
+            },
             ..default()
         },
         ..wgpu::InstanceDescriptor::new_without_display_handle()
@@ -95,13 +97,13 @@ fn noop_device() -> bevy::render::settings::RenderCreation {
     }))
     .expect("the noop adapter takes the limits");
     let info = adapter.get_info();
-    bevy::render::settings::RenderCreation::Manual(RenderResources(
+    bevy::render::settings::RenderCreation::Manual(Box::new(RenderResources(
         RenderDevice::from(device),
-        RenderQueue(Arc::new(WgpuWrapper::new(queue))),
-        RenderAdapterInfo(WgpuWrapper::new(info)),
-        RenderAdapter(Arc::new(WgpuWrapper::new(adapter))),
-        RenderInstance(Arc::new(WgpuWrapper::new(instance))),
-    ))
+        RenderQueue::new(queue),
+        RenderAdapterInfo::new(info),
+        RenderAdapter::new(adapter),
+        RenderInstance::new(instance),
+    )))
 }
 
 /// Bevy on `render` with no window, `extra` added after `DefaultPlugins`.
@@ -484,7 +486,7 @@ impl Studio {
             .unwrap()
             .to_matrix()
             .inverse();
-        let projection = Mat4::perspective_infinite_reverse_rh(self.fov, 1.0, 0.1);
+        let projection = bevy::math::proj::perspective_infinite_reverse(self.fov, 1.0, 0.1);
         let clip = projection * view * point.extend(1.0);
         let ndc = clip.truncate() / clip.w;
         #[expect(clippy::cast_precision_loss, reason = "a frame a few hundred wide")]

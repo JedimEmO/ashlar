@@ -171,7 +171,11 @@ fn look(app: &mut App, camera: Entity, eye: Vec3, target: Vec3) {
     *entity.get_mut::<Transform>().unwrap() =
         Transform::from_translation(world_eye).looking_at(world_target, Vec3::Y);
     entity.get_mut::<Camera>().unwrap().computed.clip_from_view =
-        Mat4::perspective_infinite_reverse_rh(std::f32::consts::FRAC_PI_3, 16.0 / 9.0, 0.1);
+        bevy::math::proj::perspective_infinite_reverse(
+            std::f32::consts::FRAC_PI_3,
+            16.0 / 9.0,
+            0.1,
+        );
 }
 
 fn shown(app: &App, entity: Entity) -> bool {
@@ -531,9 +535,14 @@ fn l_room(id: &str) -> Room {
 /// The rooms one camera at `eye` looking at `target` sees, both in the
 /// building's frame, with a 60 degree, 16:9 perspective.
 fn seen_from(spaces: &AshlarSpaces, eye: Vec3, target: Vec3, shut: &[bool]) -> BTreeSet<String> {
-    let clip_from_local =
-        Mat4::perspective_infinite_reverse_rh(std::f32::consts::FRAC_PI_3, 16.0 / 9.0, 0.1)
-            * Mat4::look_at_rh(eye, target, Vec3::Y);
+    let clip_from_local = bevy::math::proj::perspective_infinite_reverse(
+        std::f32::consts::FRAC_PI_3,
+        16.0 / 9.0,
+        0.1,
+    ) * Transform::from_translation(eye)
+        .looking_at(target, Vec3::Y)
+        .to_matrix()
+        .inverse();
     ashlar_bevy::portals::visible_rooms_with_shut(spaces, eye, &clip_from_local, shut)
         .into_iter()
         .collect()

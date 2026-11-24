@@ -208,7 +208,9 @@
 
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+// Bevy 0.20's prelude brings in a `ContextExt` with a `with_context` of its own.
+// Importing anyhow's trait under that name shadows it, so `with_context` is anyhow's.
+use anyhow::{Context as ContextExt, Result};
 use bevy::{
     asset::{RenderAssetUsages, uuid::Uuid},
     camera::primitives::Aabb,
@@ -658,7 +660,7 @@ fn shader_def_present(defs: &[bevy::shader::ShaderDefVal], wanted: &str) -> bool
     })
 }
 
-fn push_shader_def(defs: &mut Vec<bevy::shader::ShaderDefVal>, name: &str) {
+fn push_shader_def(defs: &mut Vec<bevy::shader::ShaderDefVal>, name: &'static str) {
     if !shader_def_present(defs, name) {
         defs.push(name.into());
     }
@@ -2225,8 +2227,8 @@ fn tag_bases(
                 } else {
                     room_tag(piece).unwrap_or(tag)
                 };
-                if have.is_none_or(|t| t.0 != tag) {
-                    commands.entity(child).insert(MeshTag(tag));
+                if have.is_none_or(|t| t.value != tag) {
+                    commands.entity(child).insert(MeshTag::new(tag));
                 }
             }
         }
@@ -3142,7 +3144,7 @@ mod tests {
                 .map(|def| match def {
                     bevy::shader::ShaderDefVal::Bool(name, _)
                     | bevy::shader::ShaderDefVal::Int(name, _)
-                    | bevy::shader::ShaderDefVal::UInt(name, _) => name,
+                    | bevy::shader::ShaderDefVal::UInt(name, _) => name.into_owned(),
                 })
                 .collect()
         };
@@ -4395,7 +4397,7 @@ mod tests {
                 app.world()
                     .get::<MeshTag>(piece)
                     .unwrap_or_else(|| panic!("{piece} is tagged"))
-                    .0,
+                    .value,
             )
         };
         assert!(

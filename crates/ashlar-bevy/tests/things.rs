@@ -686,7 +686,11 @@ fn look(app: &mut App, camera: Entity, eye: Vec3, target: Vec3) {
     *entity.get_mut::<Transform>().unwrap() =
         Transform::from_translation(eye + ROOT).looking_at(target + ROOT, Vec3::Y);
     entity.get_mut::<Camera>().unwrap().computed.clip_from_view =
-        Mat4::perspective_infinite_reverse_rh(std::f32::consts::FRAC_PI_3, 16.0 / 9.0, 0.1);
+        bevy::math::proj::perspective_infinite_reverse(
+            std::f32::consts::FRAC_PI_3,
+            16.0 / 9.0,
+            0.1,
+        );
 }
 
 fn shown(app: &App, entity: Entity) -> bool {
@@ -800,7 +804,7 @@ fn a_things_pieces_are_tagged_from_its_rooms_floor() {
     let tags = |app: &mut App| -> Vec<u32> {
         pieces_of(app, cup)
             .iter()
-            .map(|piece| app.world().get::<MeshTag>(*piece).unwrap().0)
+            .map(|piece| app.world().get::<MeshTag>(*piece).unwrap().value)
             .collect()
     };
     // The room's floor is at the root's height: the room stands at y = 0 in

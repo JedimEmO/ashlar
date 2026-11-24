@@ -14,7 +14,9 @@
     clippy::cast_sign_loss,
     reason = "bounded mesh and image coordinates"
 )]
-use anyhow::{Context, Result, ensure};
+// Bevy 0.20's prelude brings in a `ContextExt` with a `with_context` of its own.
+// Importing anyhow's trait under that name shadows it, so `with_context` is anyhow's.
+use anyhow::{Context as ContextExt, Result, ensure};
 use bevy::{
     app::ScheduleRunnerPlugin,
     asset::RenderAssetUsages,

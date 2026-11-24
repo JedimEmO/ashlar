@@ -725,7 +725,9 @@ fn read_back(gpu: &Gpu, readback: &Buffer) -> Vec<[f32; 4]> {
         .recv()
         .expect("the map callback ran")
         .expect("the readback buffer mapped");
-    let view = slice.get_mapped_range();
+    let view = slice
+        .get_mapped_range()
+        .expect("the readback range is mapped");
     // Four bytes to a float, and four floats to a `vec4<f32>`.
     let values: Vec<[f32; 4]> = view
         .as_chunks::<4>()

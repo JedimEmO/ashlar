@@ -43,6 +43,7 @@ const STEPS_PER_SECOND: f64 = 60.0;
 /// game's flicker if it reads it. Fixed steps of `STEP_SECONDS`, taken from
 /// `Time<Virtual>`, so a paused game holds it, and a still can hold it.
 #[derive(Resource, ExtractResource, Clone, Copy, Debug, PartialEq)]
+#[extract_app(RenderApp)]
 pub struct AshlarClock {
     /// Steps taken since the app started, or since the last settle.
     steps: u64,

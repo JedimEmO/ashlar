@@ -1126,9 +1126,15 @@ mod tests {
     }
 
     fn perspective_clip(eye: Vec3, target: Vec3) -> Mat4 {
-        let proj =
-            Mat4::perspective_infinite_reverse_rh(std::f32::consts::FRAC_PI_3, 16.0 / 9.0, 0.1);
-        let view = Mat4::look_at_rh(eye, target, Vec3::Y);
+        let proj = bevy::math::proj::perspective_infinite_reverse(
+            std::f32::consts::FRAC_PI_3,
+            16.0 / 9.0,
+            0.1,
+        );
+        let view = Transform::from_translation(eye)
+            .looking_at(target, Vec3::Y)
+            .to_matrix()
+            .inverse();
         proj * view
     }
 

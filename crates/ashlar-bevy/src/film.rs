@@ -98,6 +98,7 @@ const FRAME_PERIOD: u32 = 1024;
 /// The uniform is 32 bytes, a multiple of 16, as std140 lays a uniform block
 /// out.
 #[derive(Component, ExtractComponent, Clone, Copy, Debug, PartialEq, ShaderType, Default)]
+#[extract_app(RenderApp)]
 pub struct AshlarFilm {
     /// Grain amplitude as a share of each pixel's luminance (0.02 is a trace).
     pub grain: f32,

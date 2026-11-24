@@ -568,7 +568,7 @@ fn a_merged_group_is_drawn_about_the_centre_of_its_bounds() {
         );
         let meshes = world.resource::<Assets<Mesh>>();
         let aabb =
-            bevy::camera::primitives::MeshAabb::compute_aabb(meshes.get(&mesh.0).unwrap()).unwrap();
+            bevy::camera::primitives::MeshAabb::get_aabb(meshes.get(&mesh.0).unwrap()).unwrap();
         assert!(
             Vec3::from(aabb.center).length() < 16.0,
             "the mesh is shifted to its pivot"
@@ -1185,10 +1185,10 @@ fn instance_overrides_pack_into_piece_mesh_tags_without_duplicating_materials() 
     let mut two_tags = 0;
     for (parent, tag) in tags.iter(world) {
         if parent.parent() == one {
-            assert_eq!(tag.0, expected_override_tag);
+            assert_eq!(tag.value, expected_override_tag);
             one_tags += 1;
         } else if parent.parent() == two {
-            assert_eq!(tag.0, expected_default_tag);
+            assert_eq!(tag.value, expected_default_tag);
             two_tags += 1;
         }
     }
@@ -1211,7 +1211,7 @@ fn instance_overrides_pack_into_piece_mesh_tags_without_duplicating_materials() 
     let mut tags = world.query::<(&ChildOf, &MeshTag)>();
     for (parent, tag) in tags.iter(world) {
         if parent.parent() == one {
-            assert_eq!(tag.0, expected_updated_tag);
+            assert_eq!(tag.value, expected_updated_tag);
         }
     }
 }

@@ -594,6 +594,7 @@ pub(crate) struct DrawEmitter {
 /// What the render world does with the particles this frame. Planned in the
 /// main world and extracted whole.
 #[derive(Resource, ExtractResource, Clone, Debug, Default, PartialEq)]
+#[extract_app(RenderApp)]
 pub(crate) struct ParticleFrame {
     /// Counts up each planned frame, so a frame is simulated once.
     pub generation: u64,
@@ -1415,14 +1416,18 @@ mod tests {
 
     /// A camera at `eye` looking at `target`, 50° high and as wide.
     fn looking(world: &mut World, eye: Vec3, target: Vec3) -> CameraInput {
-        let view = Mat4::look_at_rh(eye, target, Vec3::Y);
-        let clip = Mat4::perspective_infinite_reverse_rh(50_f32.to_radians(), 1.0, 0.1) * view;
+        let view = Transform::from_translation(eye)
+            .looking_at(target, Vec3::Y)
+            .to_matrix()
+            .inverse();
+        let clip =
+            bevy::math::proj::perspective_infinite_reverse(50_f32.to_radians(), 1.0, 0.1) * view;
         let backward = (eye - target).normalize();
         CameraInput {
             entity: world.spawn_empty().id(),
             position: eye,
             frustum: Some(Frustum(
-                bevy::math::primitives::ViewFrustum::from_clip_from_world_custom_far(
+                bevy::shape::ViewFrustum::from_clip_from_world_custom_far(
                     &clip, &eye, &backward, 200.0,
                 ),
             )),

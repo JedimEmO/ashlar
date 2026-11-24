@@ -592,7 +592,11 @@ fn look(app: &mut App, camera: Entity, eye: Vec3, target: Vec3) {
         Transform::from_translation(root.transform_point(eye))
             .looking_at(root.transform_point(target), Vec3::Y);
     entity.get_mut::<Camera>().unwrap().computed.clip_from_view =
-        Mat4::perspective_infinite_reverse_rh(std::f32::consts::FRAC_PI_3, 16.0 / 9.0, 0.1);
+        bevy::math::proj::perspective_infinite_reverse(
+            std::f32::consts::FRAC_PI_3,
+            16.0 / 9.0,
+            0.1,
+        );
 }
 
 fn shown(app: &App, entity: Entity) -> bool {
@@ -753,8 +757,9 @@ fn joint_pieces_are_tagged_held_and_reloaded_like_direct_ones() {
         .world_mut()
         .spawn((Camera3d::default(), Transform::IDENTITY))
         .id();
-    let tag =
-        |fixture: &Fixture, entity: Entity| fixture.app.world().get::<MeshTag>(entity).unwrap().0;
+    let tag = |fixture: &Fixture, entity: Entity| {
+        fixture.app.world().get::<MeshTag>(entity).unwrap().value
+    };
     fixture.frames(2);
     let [frame, panel, rod] =
         ["a/frame", "a/leaf_panel", "flag/rod"].map(|label| fixture.piece(label, 0));

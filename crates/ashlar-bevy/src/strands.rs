@@ -53,7 +53,9 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::{Context, Result};
+// Bevy 0.20's prelude brings in a `ContextExt` with a `with_context` of its own.
+// Importing anyhow's trait under that name shadows it, so `with_context` is anyhow's.
+use anyhow::{Context as ContextExt, Result};
 use ashlar_strands::{
     PlacedStrand, StrandProfile, StrandSet, StrandShape, SurfaceTriangles, file, mesh, place,
 };
@@ -148,6 +150,14 @@ pub struct GpuStrandRoot {
 }
 
 impl GpuStrandRoot {
+    /// The record as the eight words the shader reads. A storage buffer is built from
+    /// plain data, and two `UVec4`s have no padding to hide.
+    #[must_use]
+    pub fn words(self) -> [u32; 8] {
+        let (a, b) = (self.pos_len, self.dirs_colors);
+        [a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w]
+    }
+
     /// Pack one placed strand relative to `origin`, scaling linear RGB by
     /// `inv_color_scale` before gamma-2 (`sqrt`) compression.
     #[must_use]
@@ -1317,7 +1327,8 @@ fn chunked_instanced(
     if layer_roots.is_empty() {
         layer_roots.push(GpuStrandRoot::default());
     }
-    let roots = buffers.add(ShaderBuffer::from(layer_roots));
+    let words: Vec<[u32; 8]> = layer_roots.iter().map(|root| root.words()).collect();
+    let roots = buffers.add(ShaderBuffer::from(words));
     let roughness = mean(roughness_sum, placed.len());
     let weather = wind.uniform();
     let base_shape = set.shape();

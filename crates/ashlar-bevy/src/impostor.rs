@@ -800,7 +800,7 @@ mod tests {
     #[test]
     fn the_quad_bounds_the_sphere_and_names_its_corners_by_uv() {
         let mesh = impostor_quad(&layout());
-        let aabb = mesh.compute_aabb().expect("positions");
+        let aabb = mesh.get_aabb().expect("positions");
         assert_eq!(Vec3::from(aabb.min()), Vec3::new(-3.0, -0.5, -3.0));
         assert_eq!(Vec3::from(aabb.max()), Vec3::new(3.0, 5.5, 3.0));
         assert_eq!(mesh.indices().map(Indices::len), Some(6));

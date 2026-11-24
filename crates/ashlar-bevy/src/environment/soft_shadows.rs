@@ -53,6 +53,7 @@ pub const SUN_SEARCH_METRES: f32 = 8.0;
 /// filter. On a camera without one it is noisy; the slice puts it on only
 /// while its camera's lens is temporal.
 #[derive(Component, ExtractComponent, Clone, Copy, Debug, PartialEq)]
+#[extract_app(RenderApp)]
 pub struct AshlarSoftShadow {
     /// A directional light's penumbra per metre from its caster
     /// ([`SUN_PENUMBRA`] is the sun); a spot's radius in metres, the mouth
@@ -232,6 +233,7 @@ const SHADOWS_PATCHES: [[&str; 2]; 2] = [SUN_PCSS_IMPORT_PATCH, SUN_PCSS_CALL_PA
 
 /// Whether Bevy's shadow shaders have taken the patches.
 #[derive(Resource, ExtractResource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[extract_app(RenderApp)]
 enum SoftShadowShader {
     /// Not loaded yet.
     #[default]

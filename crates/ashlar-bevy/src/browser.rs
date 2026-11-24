@@ -466,7 +466,10 @@ mod tests {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::NOOP,
             backend_options: wgpu::BackendOptions {
-                noop: wgpu::NoopBackendOptions { enable: true },
+                noop: wgpu::NoopBackendOptions {
+                    enable: true,
+                    ..default()
+                },
                 ..default()
             },
             ..wgpu::InstanceDescriptor::new_without_display_handle()

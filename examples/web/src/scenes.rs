@@ -505,7 +505,7 @@ fn failed(roots: Query<&AshlarFailed, With<SceneRoot>>, mut status: ResMut<Statu
 /// material right after spawning the `AshlarPiece`, so this watches the
 /// material rather than the piece.
 fn record(
-    add: On<Add, MeshMaterial3d<AntiTilingMaterial>>,
+    add: On<Add<MeshMaterial3d<AntiTilingMaterial>>>,
     mut commands: Commands,
     pieces: Query<&MeshMaterial3d<AntiTilingMaterial>, (With<AshlarPiece>, Without<Kept>)>,
 ) {
@@ -526,7 +526,7 @@ pub(crate) struct KeptRange(pub VisibilityRange);
 /// spawning the piece, so this watches the range rather than the piece; a
 /// range the view puts back is the same range kept again.
 fn record_range(
-    add: On<Add, VisibilityRange>,
+    add: On<Add<VisibilityRange>>,
     mut commands: Commands,
     pieces: Query<&VisibilityRange, With<AshlarPiece>>,
 ) {

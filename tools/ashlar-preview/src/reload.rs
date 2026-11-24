@@ -18,7 +18,11 @@ use std::{
     time::{Instant, SystemTime},
 };
 
-use anyhow::{Context, Result};
+// Bevy 0.20's prelude brings in a `ContextExt` with a `with_context` of its own.
+
+// Importing anyhow's trait under that name shadows it, so `with_context` is anyhow's.
+
+use anyhow::{Context as ContextExt, Result};
 use ashlar_bevy as materials;
 use bevy::{prelude::*, time::Real};
 

@@ -185,7 +185,7 @@ pub(crate) fn toggle(
 /// the pointer travelled between them. A click that moved more than a few
 /// pixels was an orbit.
 pub(crate) fn picked(
-    click: On<Pointer<Click>>,
+    click: On<PointerClick>,
     keys: Query<&crate::viewer::SurfaceKey>,
     definitions: Res<crate::Definitions>,
     mut panel: ResMut<Panel>,
@@ -195,7 +195,7 @@ pub(crate) fn picked(
     // entity, and the second of them is no less a click than the first.
     let travelled = origin
         .0
-        .is_none_or(|from| from.distance(click.pointer_location.position) > 4.0);
+        .is_none_or(|from| from.distance(click.pointer.position) > 4.0);
     if travelled || !panel.open {
         return;
     }
@@ -246,8 +246,8 @@ pub(crate) fn graph_of(surface: &ashlar::Surface) -> Option<&str> {
 pub(crate) struct PressOrigin(Option<Vec2>);
 
 /// Remember where a press started.
-pub(crate) fn pressed(press: On<Pointer<Press>>, mut origin: ResMut<PressOrigin>) {
-    origin.0 = Some(press.pointer_location.position);
+pub(crate) fn pressed(press: On<PointerPress>, mut origin: ResMut<PressOrigin>) {
+    origin.0 = Some(press.pointer.position);
 }
 
 /// Spawn or respawn the panel when something about it changed.

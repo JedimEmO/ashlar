@@ -10,9 +10,10 @@ use ashlar_bevy::{
 };
 use bevy::{
     ecs::system::RunSystemOnce,
+    extract::sync_world::SyncWorldPlugin,
     post_process::dof::DepthOfField,
     prelude::*,
-    render::sync_world::{SyncToRenderWorld, SyncWorldPlugin},
+    render::{RenderApp, sync_world::SyncToRenderWorld},
     time::TimeUpdateStrategy,
 };
 use integration_game::{
@@ -31,14 +32,18 @@ const FRAME: Duration = Duration::from_micros(16_667);
 /// as `ashlar-bevy`'s own lens tests build one, still to be [`finished`].
 fn headless() -> App {
     let mut app = App::new();
-    app.add_plugins((MinimalPlugins, AssetPlugin::default(), SyncWorldPlugin))
-        .init_asset::<Image>()
-        .init_asset::<Mesh>()
-        .init_asset::<AshlarSkyMaterial>()
-        .insert_resource(TimeUpdateStrategy::ManualDuration(FRAME))
-        .register_required_components::<Camera, Msaa>()
-        .register_required_components::<Camera, SyncToRenderWorld>()
-        .add_plugins(AshlarFilmPlugin);
+    app.add_plugins((
+        MinimalPlugins,
+        AssetPlugin::default(),
+        SyncWorldPlugin::<RenderApp>::default(),
+    ))
+    .init_asset::<Image>()
+    .init_asset::<Mesh>()
+    .init_asset::<AshlarSkyMaterial>()
+    .insert_resource(TimeUpdateStrategy::ManualDuration(FRAME))
+    .register_required_components::<Camera, Msaa>()
+    .register_required_components::<Camera, SyncToRenderWorld>()
+    .add_plugins(AshlarFilmPlugin);
     app
 }
 

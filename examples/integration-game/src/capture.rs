@@ -764,7 +764,8 @@ fn note_pipelines(cache: Res<PipelineCache>, ready: Res<PipelinesReady>) {
             .pipelines()
             .nth(id)
             .is_some_and(|pipeline| match &pipeline.descriptor {
-                PipelineDescriptor::RenderPipelineDescriptor(_) => true,
+                PipelineDescriptor::RenderPipelineDescriptor(_)
+                | PipelineDescriptor::MeshPipelineDescriptor(_) => true,
                 PipelineDescriptor::ComputePipelineDescriptor(compute) => {
                     compute.label.as_deref() == Some(SIMULATE_LABEL)
                 }

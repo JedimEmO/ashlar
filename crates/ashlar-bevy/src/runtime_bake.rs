@@ -33,7 +33,11 @@ use std::{collections::HashMap, num::NonZeroUsize};
 #[cfg(feature = "strand-scatter")]
 use std::sync::Arc;
 
-use anyhow::{Context, Result, bail};
+// Bevy 0.20's prelude brings in a `ContextExt` with a `with_context` of its own.
+
+// Importing anyhow's trait under that name shadows it, so `with_context` is anyhow's.
+
+use anyhow::{Context as ContextExt, Result, bail};
 use ashlar_material::{
     MaterialGraph, MaterialGraphLibrary,
     bake::{BakeRequest, Encoded, PlaneFormat, TextureSet},
