@@ -109,6 +109,12 @@ meshopt = { version = "0.6.2", default-features = false }
 # links must not carry one. The version is Bevy 0.20.1's own. Licence
 # `Zlib AND (MIT OR Apache-2.0)`, both on the allow list.
 bevy_mikktspace = "1.0.0"
+# The people crates: recipes and wardrobes as JSON, the glTF writer and its
+# test-only reader, and the deflate the body pack's source archives use.
+serde_json = "1.0.154"
+flate2 = "1.1.11"
+gltf-json = { version = "1.4.1", features = ["names", "extras", "extensions", "KHR_materials_ior", "KHR_materials_transmission", "KHR_materials_volume", "KHR_materials_specular"] }
+gltf = { version = "1.4.1", default-features = false, features = ["names", "extras", "utils"] }
 
 # Internal crates. `path` is what the workspace builds against; `version` is
 # what a published crate records, and it keeps `cargo deny` from reading these
@@ -126,6 +132,14 @@ ashlar-terrain = { path = "crates/ashlar-terrain", version = "0.1.0" }
 ashlar-world = { path = "crates/ashlar-world", version = "0.1.0" }
 ashlar-cloth = { path = "crates/ashlar-cloth", version = "0.1.0" }
 ashlar-things = { path = "crates/ashlar-things", version = "0.1.0" }
+# People: a generated body, its skin, hair, wardrobe and animation, the glTF
+# exporter and the Bevy adapter that draws them.
+ashlar-people = { path = "crates/ashlar-people", version = "0.1.0" }
+ashlar-people-skin = { path = "crates/ashlar-people-skin", version = "0.1.0" }
+ashlar-people-wardrobe = { path = "crates/ashlar-people-wardrobe", version = "0.1.0" }
+ashlar-people-anim = { path = "crates/ashlar-people-anim", version = "0.1.0" }
+ashlar-people-gltf = { path = "crates/ashlar-people-gltf", version = "0.1.0" }
+ashlar-people-bevy = { path = "crates/ashlar-people-bevy", version = "0.1.0" }
 # No `version`, unlike the others. Both are `publish = false`, and a version on
 # a path dependency is written into a packaged manifest, where crates.io then
 # cannot resolve it. Path-only dependencies are stripped at packaging time
@@ -162,6 +176,24 @@ opt-level = 3
 # quarter of a million of each, and the preview and the tests do it per chunk
 # per level.
 [profile.dev.package.ashlar-strands]
+opt-level = 3
+
+# The people crates are the same argument again: a skin bake and a fabric
+# synthesis are per-texel loops over 1024 to 4096 px maps, the body is
+# subdivided and its garments fitted per vertex, and the adapter builds the mip
+# chains on the CPU when a person spawns. Unoptimised, the studio spent a
+# quarter of a minute dressing one person and then died of a segmentation fault
+# before its first frame; why was not looked into.
+[profile.dev.package.ashlar-people]
+opt-level = 3
+
+[profile.dev.package.ashlar-people-skin]
+opt-level = 3
+
+[profile.dev.package.ashlar-people-wardrobe]
+opt-level = 3
+
+[profile.dev.package.ashlar-people-bevy]
 opt-level = 3
 
 # `ashlar-impostor` once more: an impostor is every triangle of a prop

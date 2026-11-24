@@ -1,0 +1,210 @@
+//! Pure-Rust, zero-Bevy parametric humanoid core for ashlar's people.
+//!
+//! Responsibilities:
+//! - `.mhpack` binary parametric archive codec (pure-Rust `ruzstd` decoding,
+//!   BLAKE3 integrity verification, optional `zstd` encoding).
+//! - Declarative [`CharacterSpec`] (phenotype, appearance, rig & LOD profiles).
+//! - Fast CPU baking pipeline ([`generate_character`]) producing deformed rest
+//!   geometry, smooth normals, `MikkTSpace` tangents, landmark-fitted skeletons,
+//!   landmark-anchored equipment sockets, fitted capsule colliders, occluded-
+//!   body-region culling, and remapped `ARKit` runtime morph targets.
+
+#![allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap,
+    reason = "the people crates were written under a lint set that allowed numeric casts; \
+              each one is to be checked and given its own reason, and until then the crate says so"
+)]
+pub mod eval;
+mod figure;
+mod headwear;
+pub use headwear::HatOpening;
+pub mod mask;
+pub mod material;
+pub mod pack;
+pub mod spec;
+pub mod subdiv;
+pub mod synthetic;
+
+/// Hard upper bound matching Bevy's `bevy_pbr::render::skin::MAX_JOINTS`.
+pub const MAX_JOINTS: usize = 256;
+/// Hard upper bound matching Bevy's `bevy_mesh::morph::MAX_MORPH_WEIGHTS`.
+pub const MAX_MORPH_TARGETS: usize = 256;
+
+pub use eval::{
+    BakedMesh, BodyCollider, EvalError, EyeAnchor, FittedBone, FittedSkeleton, GeneratedCharacter,
+    RuntimeMorphTarget, SocketTable, SolvedSocket, compute_mikktspace_tangents,
+    compute_smooth_normals, crosses_uv_seam, generate_character, normalize_weights,
+    seam_density_bound,
+};
+pub use mask::{BodyRegion, BodyRegionMask, HairClipMode};
+pub use material::{MaterialBinding, MaterialParam, PbrFallback};
+pub use pack::{
+    AuxSubmeshTemplate, BoneTemplate, CanonicalMesh, ColliderTemplate, EyeTemplate, FrameRule,
+    LandmarkRule, MHPack, MorphCategory, MorphTargetDef, PackError, SocketId, SocketTemplate,
+    SparseDelta, decode_mhpack, encode_mhpack,
+};
+pub use spec::{
+    AdultBase, AppearanceSpec, BeardStyle, BodySculptSpec, CharacterSpec, FaceSculptSpec, LodLevel,
+    Phenotype, RigProfile,
+};
+pub use subdiv::{MorphSource, SubdividedCage, subdivide_catmull_clark};
+pub use synthetic::build_synthetic_pack;
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    #[test]
+    fn figure_controls_work_independently_on_packs_without_authored_targets() {
+        let pack = build_synthetic_pack();
+        let base = CharacterSpec::default();
+        let positions = |spec: &CharacterSpec| {
+            generate_character(&pack, spec, BodyRegionMask::NONE)
+                .expect("bake figure")
+                .deformed_canonical_positions
+        };
+        let neutral = positions(&base);
+        let setters: [fn(&mut BodySculptSpec, f32); 7] = [
+            |s, v| s.bust_volume = v,
+            |s, v| s.bust_lift = v,
+            |s, v| s.bust_spacing = v,
+            |s, v| s.bust_firmness = v,
+            |s, v| s.waist = v,
+            |s, v| s.seat = v,
+            |s, v| s.thigh = v,
+        ];
+        for set in setters {
+            let mut spec = base.clone();
+            set(&mut spec.body_sculpt, 1.);
+            let larger = positions(&spec);
+            set(&mut spec.body_sculpt, -1.);
+            let smaller = positions(&spec);
+            let mut peak = 0.0_f32;
+            for ((a, b), rest) in larger.iter().zip(&smaller).zip(&neutral) {
+                let delta = *a - *rest;
+                peak = peak.max(delta.length());
+                assert!((delta + *b - *rest).length() < 1e-5);
+                if rest.y > base.phenotype.height_m * 0.85
+                    || rest.y < base.phenotype.height_m * 0.24
+                {
+                    assert_eq!(a, rest);
+                }
+            }
+            assert!(peak > 0.001, "control did not move the mesh");
+        }
+    }
+
+    #[test]
+    fn authored_figure_target_replaces_only_its_own_fallback() {
+        let mut pack = build_synthetic_pack();
+        let mut spec = CharacterSpec::default();
+        let mut baseline = pack.mesh.positions.clone();
+        let mut actual = baseline.clone();
+        spec.body_sculpt.waist = 0.6;
+        figure::fit_missing_targets(&pack, &spec, &mut baseline);
+        pack.morphs.push(MorphTargetDef {
+            name: "figure.bust_volume_incr".into(),
+            category: MorphCategory::Identity,
+            scale: 0.02,
+            deltas: vec![SparseDelta {
+                vertex: 0,
+                d: [0, 0, i16::MAX],
+            }],
+        });
+        spec.body_sculpt.bust_volume = 0.8;
+        figure::fit_missing_targets(&pack, &spec, &mut actual);
+        assert_eq!(actual, baseline);
+        let fitted = generate_character(&pack, &spec, BodyRegionMask::NONE).expect("bake figure");
+        spec.body_sculpt.bust_volume = 0.;
+        let rest = generate_character(&pack, &spec, BodyRegionMask::NONE).expect("bake figure");
+        assert!(
+            fitted.deformed_canonical_positions[0].z - rest.deformed_canonical_positions[0].z
+                > 0.01
+        );
+    }
+
+    #[test]
+    fn mhpack_round_trip_uncompressed() {
+        let pack = build_synthetic_pack();
+        let bytes = encode_mhpack(&pack, false).expect("encode uncompressed");
+        let decoded = decode_mhpack(&bytes).expect("decode uncompressed");
+        assert_eq!(decoded.name, pack.name);
+        assert_eq!(decoded.mesh.positions.len(), pack.mesh.positions.len());
+        assert_eq!(decoded.mesh.quads.len(), pack.mesh.quads.len());
+        assert_eq!(decoded.morphs.len(), pack.morphs.len());
+        assert_eq!(decoded.bones.len(), pack.bones.len());
+        assert_eq!(decoded.sockets.len(), pack.sockets.len());
+        assert_eq!(decoded.colliders.len(), pack.colliders.len());
+    }
+
+    #[test]
+    fn body_region_culling_reduces_triangles_and_preserves_morphs() {
+        let pack = build_synthetic_pack();
+        let spec = CharacterSpec::default();
+        let full = generate_character(&pack, &spec, BodyRegionMask::NONE).expect("full");
+        let culled = generate_character(&pack, &spec, BodyRegionMask::TORSO).expect("culled");
+        assert!(culled.body_mesh.indices.len() < full.body_mesh.indices.len());
+        assert_eq!(
+            culled.body_mesh.morph_targets.len(),
+            full.body_mesh.morph_targets.len()
+        );
+        // Facial morphs survive torso culling intact.
+        let jaw = culled
+            .body_mesh
+            .morph_targets
+            .iter()
+            .find(|m| m.name == "jawOpen")
+            .expect("jawOpen target");
+        assert!(jaw.position_deltas.iter().any(|d| d.length() > 1e-4));
+    }
+
+    proptest! {
+        #[test]
+        fn random_characters_maintain_geometry_and_rig_invariants(seed in any::<u64>()) {
+            let pack = build_synthetic_pack();
+            let spec = CharacterSpec::random(seed);
+            let ch = generate_character(&pack, &spec, BodyRegionMask::NONE).expect("generate");
+
+            prop_assert!(ch.skeleton.bones.len() <= MAX_JOINTS);
+            prop_assert!(ch.body_mesh.morph_targets.len() <= MAX_MORPH_TARGETS);
+            prop_assert!(!ch.body_mesh.positions.is_empty());
+            prop_assert_eq!(ch.body_mesh.positions.len(), ch.body_mesh.normals.len());
+            prop_assert_eq!(ch.body_mesh.positions.len(), ch.body_mesh.tangents.len());
+
+            // All positions, normals, tangents finite & weights normalized.
+            for p in &ch.body_mesh.positions {
+                prop_assert!(p.is_finite());
+            }
+            for n in &ch.body_mesh.normals {
+                prop_assert!(n.is_finite());
+                prop_assert!((n.length() - 1.0).abs() < 1e-3);
+            }
+            for t in &ch.body_mesh.tangents {
+                prop_assert!(t.is_finite());
+            }
+            for w in &ch.body_mesh.joint_weights {
+                let sum: f32 = w.iter().sum();
+                prop_assert!((sum - 1.0).abs() < 1e-4);
+            }
+            // Inverse bind matrices invertible & finite.
+            for bone in &ch.skeleton.bones {
+                prop_assert!(bone.inverse_bind_matrix.is_finite());
+                prop_assert!(bone.inverse_bind_matrix.determinant().abs() > 1e-4);
+            }
+            // Grounded feet & target height within 1cm.
+            let mut min_y = f32::INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            for p in &ch.deformed_canonical_positions {
+                min_y = min_y.min(p.y);
+                max_y = max_y.max(p.y);
+            }
+            prop_assert!(min_y.abs() < 1e-3);
+            prop_assert!(((max_y - min_y) - spec.phenotype.height_m).abs() < 1e-2);
+        }
+    }
+}

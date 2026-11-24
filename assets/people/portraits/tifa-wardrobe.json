@@ -1,0 +1,30 @@
+{
+  "torso": "Dress",
+  "legs": "None",
+  "belt": "None",
+  "footwear": "LeatherBoots",
+  "boots": { "height_m": 0.23, "cuff_m": 0.014, "laced": true },
+  "cloak": "None",
+  "armor": "TrainingGloves",
+  "dress": {
+    "ease_m": 0.0038,
+    "bodice_drape": 0.82,
+    "neckline": "Square",
+    "front_drop_m": 0.114,
+    "back_drop_m": 0.12,
+    "strap_width_m": 0.039,
+    "midriff_m": 0.086,
+    "skirt_length_m": 0.335,
+    "flare_m": 0.055,
+    "fold_depth_m": 0.021
+  },
+  "dress_fabric": "cloth:linen",
+  "primary_dye": [0.88, 0.85, 0.77],
+  "secondary_dye": [0.048, 0.036, 0.028],
+  "cloak_dye": [0.075, 0.052, 0.036],
+  "leather_tint": [0.22, 0.043, 0.029],
+  "trim_color": [0.036, 0.032, 0.03],
+  "metal": "DarkIron",
+  "wear": 0.12,
+  "skirt_dye": [0.037, 0.033, 0.037]
+}

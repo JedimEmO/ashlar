@@ -1,0 +1,40 @@
+{
+  "torso": "Dress",
+  "legs": "None",
+  "belt": "None",
+  "footwear": "LeatherBoots",
+  "cloak": "RangerCloak",
+  "armor": "None",
+  "dress": {
+    "ease_m": 0.0055,
+    "bodice_drape": 0.92,
+    "neckline": "Plunge",
+    "front_drop_m": 0.166,
+    "sleeve_m": 0.119,
+    "back_drop_m": 0.115,
+    "strap_width_m": 0.043,
+    "skirt_length_m": 0.73,
+    "flare_m": 0.09,
+    "fold_depth_m": 0.025
+  },
+  "dress_fabric": "cloth:linen",
+  "primary_dye": [0.205, 0.19, 0.125],
+  "secondary_dye": [0.048, 0.036, 0.028],
+  "cloak_dye": [0.1, 0.098, 0.065],
+  "leather_tint": [0.1, 0.054, 0.028],
+  "trim_color": [0.27, 0.235, 0.153],
+  "metal": "GildedBronze",
+  "wear": 0.39,
+  "cape": {
+    "length_m": 0.44,
+    "hem_width": 1.2,
+    "fold_depth_m": 0.014,
+    "folds": 5
+  },
+  "hat": {
+    "brim_m": 0.119,
+    "crown_m": 0.174,
+    "bend_m": -0.051,
+    "felt": [0.095, 0.081, 0.051]
+  }
+}

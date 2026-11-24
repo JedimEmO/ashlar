@@ -1,0 +1,118 @@
+// Skin: soft, per-channel diffuse over a sharp two-lobe specular.
+//
+// All light comes through Bevy's `apply_pbr_lighting`, so every light type,
+// shadow, the environment map and the camera exposure apply to skin the way
+// they apply to everything else in the scene.
+
+import bevy_pbr::render::{
+    forward_io::{VertexOutput, FragmentOutput},
+    pbr_fragment::pbr_input_from_standard_material,
+    pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing},
+};
+
+struct SkinParams {
+    // x = melanin (0..1), y = scatter (0..1), z = vellus sheen (0..1), w = pore relief (0..1)
+    params: vec4<f32>,
+}
+
+@group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> skin_params: SkinParams;
+
+fn hash21(p: vec2<f32>) -> f32 {
+    var p3 = fract(vec3<f32>(p.x, p.y, p.x) * 0.1031);
+    p3 = p3 + dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+fn value_noise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let a = hash21(i);
+    let b = hash21(i + vec2<f32>(1.0, 0.0));
+    let c = hash21(i + vec2<f32>(0.0, 1.0));
+    let d = hash21(i + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+fn pore_height(uv: vec2<f32>) -> f32 {
+    return value_noise(uv * 900.0) * 0.6 + value_noise(uv * 2100.0) * 0.4;
+}
+
+@fragment
+fn fragment(
+    vertex_output: VertexOutput,
+    @builtin(front_facing) is_front: bool,
+) -> FragmentOutput {
+    var in = vertex_output;
+    var pbr_input = pbr_input_from_standard_material(in, is_front);
+
+    let melanin = clamp(skin_params.params.x, 0.0, 1.0);
+    let scatter = clamp(skin_params.params.y, 0.0, 1.0);
+    let sheen = skin_params.params.z;
+    let pore_relief = skin_params.params.w;
+
+        // The bake writes full roughness for scalp under hair. That skin is matte: no oil
+    // coat and little specular, so it reads as depth between locks and not as a
+    // shiny patch.
+    let under_hair = smoothstep(0.86, 0.98, pbr_input.material.perceptual_roughness);
+    pbr_input.material.clearcoat = pbr_input.material.clearcoat * (1.0 - under_hair);
+    pbr_input.material.reflectance = pbr_input.material.reflectance * (1.0 - 0.7 * under_hair);
+
+    // Baked roughness runs smoother than skin under a softbox, so it is lifted here.
+    pbr_input.material.perceptual_roughness =
+        clamp(pbr_input.material.perceptual_roughness * 0.75 + 0.18, 0.3, 0.95);
+
+    // Pores only break up the specular. They fade out before they would alias.
+    let uv_rate = length(fwidth(in.uv));
+    let detail_fade = clamp(1.0 - uv_rate * 900.0, 0.0, 1.0) * pore_relief;
+    var n_spec = pbr_input.N;
+    if detail_fade > 0.01 {
+        let eps = 1.0 / 2100.0;
+        let h0 = pore_height(in.uv);
+        let hx = pore_height(in.uv + vec2<f32>(eps, 0.0)) - h0;
+        let hy = pore_height(in.uv + vec2<f32>(0.0, eps)) - h0;
+        let t = normalize(in.world_tangent.xyz);
+        let b_raw = cross(pbr_input.N, t) * in.world_tangent.w;
+        let b = normalize(select(vec3<f32>(0.0, 1.0, 0.0), b_raw, dot(b_raw, b_raw) > 1e-6));
+        n_spec = normalize(pbr_input.N - (t * hx + b * hy) * (0.4 * detail_fade));
+        pbr_input.material.perceptual_roughness = clamp(
+            pbr_input.material.perceptual_roughness + (h0 - 0.5) * 0.10 * detail_fade,
+            0.2,
+            0.95,
+        );
+    }
+
+    // Specular and everything else, from the detailed normal.
+    var full_input = pbr_input;
+    full_input.N = n_spec;
+    full_input.clearcoat_N = n_spec;
+    let full = apply_pbr_lighting(full_input);
+
+    // Diffuse alone, once from the detailed normal and once from the smooth one.
+    // Red light travels furthest under the skin, so red sees the smoothest normal
+    // and blue keeps most of the surface detail.
+    var diffuse_input = pbr_input;
+    diffuse_input.material.reflectance = vec3<f32>(0.0);
+    diffuse_input.material.clearcoat = 0.0;
+    diffuse_input.N = n_spec;
+    let diffuse_sharp = apply_pbr_lighting(diffuse_input).rgb;
+    diffuse_input.N = normalize(mix(pbr_input.N, pbr_input.world_normal, 0.85));
+    let diffuse_soft = apply_pbr_lighting(diffuse_input).rgb;
+
+    let reach = scatter * (1.0 - 0.45 * melanin);
+    let keep_detail = vec3<f32>(1.0) - vec3<f32>(0.95, 0.62, 0.32) * reach;
+    let diffuse = mix(diffuse_soft, diffuse_sharp, keep_detail);
+    var color = full.rgb - diffuse_sharp + diffuse;
+
+    // Vellus hair catches light at grazing angles. Its brightness follows the light
+    // that reaches the skin, recovered from the diffuse result.
+    let albedo = max(pbr_input.material.base_color.rgb, vec3<f32>(0.02));
+    let irradiance = diffuse_soft / albedo;
+    let ndv = clamp(dot(pbr_input.N, pbr_input.V), 0.0, 1.0);
+    let fuzz = pow(1.0 - ndv, 4.0) * sheen * 0.05;
+    color = color + irradiance * vec3<f32>(1.0, 0.95, 0.9) * fuzz;
+
+    var out: FragmentOutput;
+    out.color = main_pass_post_lighting_processing(pbr_input, vec4<f32>(color, full.a));
+    return out;
+}

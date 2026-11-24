@@ -1,0 +1,71 @@
+{
+  "seed": 782,
+  "lod": "Lod0Hero",
+  "phenotype": {
+    "age": 23,
+    "height_m": 1.67,
+    "weight": -0.12,
+    "muscle": 0.3,
+    "shoulder_width": -0.11,
+    "hip_width": 0.27,
+    "ancestry": [
+      0.26,
+      0.03,
+      0.71
+    ],
+    "sex": 1.0,
+    "asymmetry": 0.08
+  },
+  "face": {
+    "chin_width": -0.48,
+    "cheek_height": 0.24,
+    "cupids_bow": 0.23,
+    "face_width": -0.14,
+    "jaw_width": -0.47,
+    "cheekbones": 0.22,
+    "cheek_fullness": 0.36,
+    "eye_size": 0.42,
+    "eye_tilt": 0.22,
+    "nose_width": -0.24,
+    "nose_length": -0.36,
+    "lip_fullness": 0.45,
+    "chin_height": -0.32,
+    "chin_prominence": 0.09,
+    "mouth_width": 0.17,
+    "nose_bridge": -0.14
+  },
+  "appearance": {
+    "melanin": 0.26,
+    "hemoglobin": 0.46,
+    "freckles": 0.0,
+    "eye_color": [
+      0.24,
+      0.095,
+      0.062
+    ],
+    "hair_color": [
+      0.035,
+      0.028,
+      0.025
+    ],
+    "skin_roughness": 0.4
+  },
+  "sculpt_overrides": {
+    "eyeBlinkLeft": 0.024,
+    "eyeBlinkRight": 0.027,
+    "eyeSquintLeft": 0.04,
+    "eyeSquintRight": 0.035,
+    "mouthClose": 0.035,
+    "mouthSmileLeft": 0.15,
+    "mouthSmileRight": 0.135
+  },
+  "body_sculpt": {
+    "bust_volume": 0.62,
+    "bust_lift": 0.24,
+    "bust_spacing": -0.18,
+    "bust_firmness": 0.31,
+    "waist": -0.62,
+    "seat": 0.34,
+    "thigh": 0.37
+  }
+}

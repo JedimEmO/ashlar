@@ -1,0 +1,56 @@
+{
+  "seed": 783,
+  "lod": "Lod0Hero",
+  "phenotype": {
+    "age": 34,
+    "height_m": 1.69,
+    "weight": 0.2,
+    "muscle": 0.22,
+    "shoulder_width": -0.04,
+    "hip_width": 0.39,
+    "ancestry": [
+      0.08,
+      0.86,
+      0.06
+    ],
+    "sex": 1.0,
+    "asymmetry": 0.14
+  },
+  "face": {
+    "jaw_width": 0.02,
+    "chin_height": -0.12,
+    "cheekbones": 0.4,
+    "cheek_fullness": 0.28,
+    "eye_size": 0.16,
+    "eye_tilt": 0.08,
+    "brow_ridge": -0.14,
+    "nose_width": 0.42,
+    "lip_fullness": 0.62,
+    "mouth_width": 0.19
+  },
+  "appearance": {
+    "melanin": 0.81,
+    "hemoglobin": 0.48,
+    "freckles": 0.05,
+    "eye_color": [
+      0.17,
+      0.085,
+      0.046
+    ],
+    "hair_color": [
+      0.073,
+      0.042,
+      0.031
+    ],
+    "skin_roughness": 0.4
+  },
+  "sculpt_overrides": {
+    "eyeBlinkLeft": 0.03,
+    "eyeBlinkRight": 0.033,
+    "eyeSquintLeft": 0.06,
+    "eyeSquintRight": 0.06,
+    "mouthSmileLeft": 0.15,
+    "mouthSmileRight": 0.13,
+    "mouthClose": 0.12
+  }
+}

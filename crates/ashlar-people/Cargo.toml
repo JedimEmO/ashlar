@@ -1,0 +1,27 @@
+[package]
+name = "ashlar-people"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# Enable Zstandard compression for writing `.mhpack` files (used by `ashlar-people-packer`).
+# Runtime decoding uses pure-Rust `ruzstd` with zero C dependencies.
+encode = ["dep:zstd"]
+
+[dependencies]
+bevy_mikktspace.workspace = true
+blake3.workspace = true
+glam.workspace = true
+ruzstd.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+zstd = { workspace = true, optional = true }
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,21 @@
+[package]
+name = "ashlar-people-gltf"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+glam.workspace = true
+gltf-json.workspace = true
+image.workspace = true
+ashlar-people.workspace = true
+ashlar-people-wardrobe.workspace = true
+ashlar-people-skin.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+gltf.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,962 @@
+//! Measured raglan jackets with a sewn waist, shaped sleeves, and a vented skirt.
+
+mod dress;
+pub use dress::{DressNeckline, DressPattern};
+
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
+
+use ashlar_people::{BakedMesh, BodyRegion, BodyRegionMask, MaterialBinding, MaterialParam};
+use glam::{FloatExt, Vec2, Vec3};
+use serde::{Deserialize, Serialize};
+
+use crate::garment::{TriangleSurface, transfer_triangle_weights};
+use crate::surface::RaySurface;
+use crate::tailor::Section;
+use crate::{BodyProfile, ClothSimData, ClothSimParams, TailoredOutput};
+use crate::{PanelMesh as Panels, PanelVertex as Point};
+
+/// Finish at the neck opening.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum CollarCut {
+    /// A narrow upright band, open at the throat.
+    Stand,
+    /// A folded collar with two points over the front panels.
+    TurnDown,
+    /// Narrow binding lying flat around the neckline.
+    Bound,
+}
+
+/// Construction of the front opening.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum ClosureCut {
+    /// Single row of fabric-covered buttons.
+    Buttons,
+    /// Horizontal padded toggles.
+    Toggles,
+    /// Short throat opening with crossed cord.
+    Laced,
+    /// Diagonal folded facing running from waist to opposite collar.
+    Wrap,
+}
+
+/// Dimensions in metres at 1.75 m stature. The cut scales with the wearer's height.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct JacketPattern {
+    /// Closure used on the front panels.
+    pub closure: ClosureCut,
+    /// Extra radius at the sleeve opening, in metres.
+    pub cuff_flare_m: f32,
+    /// Additional drape in the vertical folds near the skirt hem.
+    pub fold_depth_m: f32,
+    /// Radial wearing ease at the waist, chest, and upper arms.
+    pub ease_m: f32,
+    /// Fraction of the shoulder-to-wrist path covered by each sleeve, from 0.18 to 1.0.
+    pub sleeve_length: f32,
+    /// Shoulder padding above the arm.
+    pub padding_m: f32,
+    /// Distance from waist seam to hem at the back. Use zero for a waist-length jacket.
+    pub skirt_length_m: f32,
+    /// Additional width at the hem on each side.
+    pub flare_m: f32,
+    /// Depth of the center-back vent as a fraction of the skirt length.
+    pub vent_fraction: f32,
+    /// Collar construction.
+    pub collar: CollarCut,
+    /// Fabric response of the skirt below the waist seam.
+    pub cloth: ClothSimParams,
+}
+
+/// Depth of a skirt's hem pleats, as a multiple of the pattern's fold depth.
+const HEM_PLEAT_DEPTH: f32 = 3.2;
+
+impl Default for JacketPattern {
+    fn default() -> Self {
+        Self::traveler_coat()
+    }
+}
+
+impl JacketPattern {
+    /// Close padded jacket cut to the upper thigh.
+    pub const fn gambeson() -> Self {
+        Self {
+            closure: ClosureCut::Toggles,
+            cuff_flare_m: 0.,
+            fold_depth_m: 0.006,
+            ease_m: 0.015,
+            sleeve_length: 0.86,
+            padding_m: 0.008,
+            skirt_length_m: 0.25,
+            flare_m: 0.022,
+            vent_fraction: 0.28,
+            collar: CollarCut::Stand,
+            cloth: ClothSimParams::gambeson(),
+        }
+    }
+
+    /// Full sleeves and a flared walking skirt with a deep rear vent.
+    pub const fn traveler_coat() -> Self {
+        Self {
+            closure: ClosureCut::Buttons,
+            cuff_flare_m: 0.003,
+            fold_depth_m: 0.012,
+            ease_m: 0.020,
+            sleeve_length: 0.97,
+            padding_m: 0.002,
+            skirt_length_m: 0.48,
+            flare_m: 0.073,
+            vent_fraction: 0.52,
+            collar: CollarCut::TurnDown,
+            cloth: ClothSimParams::linen(),
+        }
+    }
+
+    /// Loose short-sleeved linen pullover with a bound neck and laced throat.
+    pub const fn tunic() -> Self {
+        Self {
+            closure: ClosureCut::Laced,
+            collar: CollarCut::Bound,
+            ease_m: 0.016,
+            sleeve_length: 0.39,
+            cuff_flare_m: 0.010,
+            skirt_length_m: 0.29,
+            flare_m: 0.032,
+            fold_depth_m: 0.009,
+            vent_fraction: 0.17,
+            padding_m: 0.,
+            ..Self::traveler_coat()
+        }
+    }
+
+    /// Fitted standing-collar doublet, with a short flared skirt at the hips.
+    pub const fn doublet() -> Self {
+        Self {
+            closure: ClosureCut::Buttons,
+            collar: CollarCut::Stand,
+            ease_m: 0.009,
+            sleeve_length: 0.88,
+            cuff_flare_m: 0.,
+            skirt_length_m: 0.185,
+            flare_m: 0.035,
+            fold_depth_m: 0.009,
+            vent_fraction: 0.36,
+            padding_m: 0.005,
+            ..Self::traveler_coat()
+        }
+    }
+
+    /// Calf-length robe with a crossed facing, bell sleeves and deep hem folds.
+    pub const fn robe() -> Self {
+        Self {
+            closure: ClosureCut::Wrap,
+            collar: CollarCut::Bound,
+            ease_m: 0.024,
+            sleeve_length: 0.94,
+            cuff_flare_m: 0.048,
+            skirt_length_m: 0.82,
+            flare_m: 0.124,
+            fold_depth_m: 0.024,
+            vent_fraction: 0.38,
+            padding_m: 0.,
+            ..Self::traveler_coat()
+        }
+    }
+
+    /// Cut and fit a jacket to the measured body. The facing trims the collar and front closure.
+    pub fn build(
+        self,
+        name: &str,
+        profile: &BodyProfile<'_>,
+        fabric: MaterialBinding,
+        facing: MaterialBinding,
+    ) -> TailoredOutput {
+        self.build_over(name, profile, fabric, facing, None)
+    }
+
+    /// Fit the skirt over a finished leg garment. Pass the registry's `legs` surface
+    /// to inherit its hip and thigh shape and skinning.
+    pub fn build_over(
+        self,
+        name: &str,
+        profile: &BodyProfile<'_>,
+        fabric: MaterialBinding,
+        facing: MaterialBinding,
+        legs: Option<&BakedMesh>,
+    ) -> TailoredOutput {
+        let cut = Cut::new(profile, self);
+        let mut upper = Panels::default();
+        let mut trim = Panels::default();
+        for front in [true, false] {
+            upper.grid(32, BODY_ROWS, !front, |u, v| cut.bodice(u, v, front));
+        }
+        let coverage = BodyRegionMask::TORSO
+            .with(BodyRegion::Neck)
+            .with(BodyRegion::Pelvis)
+            .union(BodyRegionMask::UPPER_ARMS)
+            .with(BodyRegion::ForearmL)
+            .with(BodyRegion::ForearmR)
+            .with(BodyRegion::WristL)
+            .with(BodyRegion::WristR);
+        let surface = FittingSkin::body(profile, coverage);
+        let chest = RaySurface::new(
+            profile,
+            BodyRegionMask::TORSO.union(BodyRegionMask::UPPER_ARMS),
+        );
+        let fit_upper = |pt: &mut Point| {
+            let level = if pt.p.x.abs() > 0.16 * profile.height {
+                1.0
+            } else {
+                ((pt.p.y - cut.waist) / (0.08 * cut.scale)).clamp(0.0, 1.0)
+            };
+            // At the raglan seam the nearest skin can belong to the inner arm.
+            // A front/back depth check keeps the panel outside the chest as well.
+            let near_pit = (1.0 - ((pt.p.y - cut.pit) / (0.125 * cut.scale)).abs()).clamp(0.0, 1.0);
+            let dz = pt.p.z - cut.neck.z;
+            if near_pit > 0.0
+                && pt.p.x.abs() > 0.055 * profile.height
+                && pt.p.x.abs() < 0.16 * profile.height
+                && dz.abs() > 0.012 * cut.scale
+            {
+                let direction = Vec3::Z * dz.signum();
+                let start = pt.p + direction * 0.16 * cut.scale;
+                if let Some(depth) = chest.radius(start, -direction, 0.22 * cut.scale) {
+                    pt.p += direction
+                        * ((0.16 * cut.scale - depth + cut.pattern.ease_m * cut.scale).max(0.0)
+                            * near_pit.sqrt());
+                }
+            }
+            let authored = (pt.joints, pt.weights);
+            surface.fit(pt, cut.pattern.ease_m * cut.scale * 0.75, level);
+            // The arm and ribs almost touch in bind pose. At the armhole, keep
+            // the continuous raglan weights across the bodice and sleeve seam.
+            let lateral = ((pt.p.x.abs() / profile.height - 0.047) / 0.045).clamp(0., 1.);
+            let shoulder = ((pt.p.y - cut.pit) / (0.090 * cut.scale) + 1.0).clamp(0., 1.);
+            let blend = lateral * shoulder;
+            if blend > 0.0 {
+                (pt.joints, pt.weights) = transfer_triangle_weights(
+                    [0, 1, 1],
+                    [1.0 - blend, blend, 0.0],
+                    &[pt.joints, authored.0],
+                    &[pt.weights, authored.1],
+                );
+            }
+        };
+        for pt in &mut upper.points {
+            fit_upper(pt);
+        }
+        cut.collar(&mut trim);
+        for pt in &mut trim.points {
+            fit_upper(pt);
+        }
+        for side in [-1.0, 1.0] {
+            let first = upper.points.len();
+            cut.sleeve(&mut upper, side);
+            for pt in &mut upper.points[first..] {
+                fit_upper(pt);
+            }
+            cut.cuff(&mut trim, &upper.points[first..], side);
+        }
+        let mut fasteners = Panels::default();
+        cut.closure(&mut trim, &mut fasteners, fit_upper);
+        let mut thread = facing.clone();
+        if let Some(MaterialParam::Color(color)) = facing.params.get("trim") {
+            thread.fallback.base_color = [color[0], color[1], color[2], 1.];
+            thread
+                .params
+                .insert("dye".into(), MaterialParam::Color(*color));
+            thread.params.remove("trim");
+        }
+        let skirt =
+            (self.skirt_length_m > 0.0).then(|| cut.skirt(name, fabric.clone(), legs, None));
+        let mut out = TailoredOutput {
+            meshes: vec![
+                upper.finish(format!("{name}_upper"), fabric),
+                trim.finish(format!("{name}_collar"), facing),
+            ],
+            cloth: Vec::new(),
+        };
+        if !fasteners.points.is_empty() {
+            out.meshes
+                .push(fasteners.finish(format!("{name}_fasteners"), thread));
+        }
+        if let Some((mesh, cloth)) = skirt {
+            out.meshes.push(mesh);
+            out.cloth.push(cloth);
+        }
+        out
+    }
+}
+
+const YOKE_ROWS: usize = 8;
+const BODY_ROWS: usize = 20;
+const PIT_ROW: usize = BODY_ROWS - YOKE_ROWS;
+const NECK_ANGLE: f32 = PI * 0.26;
+
+struct Cut<'a, 'b> {
+    profile: &'a BodyProfile<'b>,
+    pattern: JacketPattern,
+    scale: f32,
+    waist: f32,
+    pit: f32,
+    neck: Vec3,
+    sections: [Section; 4],
+    neck_width: f32,
+    neck_depth: f32,
+    spine: [u16; 4],
+}
+
+impl<'a, 'b> Cut<'a, 'b> {
+    fn new(profile: &'a BodyProfile<'b>, pattern: JacketPattern) -> Self {
+        let scale = profile.height / 1.75;
+        let neck = profile.bone_pos(&["neck_01", "neck"], Vec3::new(0.0, 0.83, 0.0));
+        let shoulder = profile.bone_pos(&["upperarm_l"], Vec3::new(0.12, 0.80, 0.0));
+        let (width, depth) =
+            profile
+                .region_bounds(BodyRegion::Neck.bit())
+                .map_or((0.068, 0.073), |(lo, hi)| {
+                    (
+                        ((hi.x - lo.x) * 0.44 / scale).clamp(0.059, 0.084),
+                        ((hi.z - lo.z) * 0.40 / scale).clamp(0.061, 0.085),
+                    )
+                });
+        let waist = profile.waist_y();
+        let pit = shoulder.y - 0.125 * scale;
+        let sections =
+            std::array::from_fn(|row| Section::measure(profile, waist.lerp(pit, row as f32 / 3.0)));
+        Self {
+            profile,
+            pattern,
+            scale,
+            waist,
+            pit,
+            sections,
+            neck,
+            neck_width: (width + 0.008) * scale,
+            neck_depth: (depth + 0.009) * scale,
+            spine: [
+                profile.bone(&["pelvis", "hips"]),
+                profile.bone(&["spine_01", "spine"]),
+                profile.bone(&["spine_02"]),
+                profile.bone(&["spine_03", "chest"]),
+            ],
+        }
+    }
+
+    fn neckline(&self, theta: f32) -> Vec3 {
+        let (s, c) = theta.sin_cos();
+        self.neck
+            + Vec3::new(
+                s * self.neck_width,
+                (-0.009
+                    - (if self.pattern.collar == CollarCut::Bound {
+                        0.055
+                    } else {
+                        0.031
+                    }) * c.max(0.0).powi(2))
+                    * self.scale,
+                c * self.neck_depth,
+            )
+    }
+
+    fn body_point(&self, p: Vec3) -> Point {
+        let blend = ((p.y - self.waist) / (self.pit - self.waist).max(0.05)).clamp(0.0, 1.0);
+        let spine = (1.0 - blend) * 0.35;
+        let pelvis = (1.0 - blend) * 0.65;
+        Point {
+            p,
+            joints: self.spine,
+            weights: [pelvis, spine, blend * (1.0 - blend), blend * blend],
+        }
+    }
+
+    fn bodice(&self, u: f32, v: f32, front: bool) -> Point {
+        let pit_v = PIT_ROW as f32 / BODY_ROWS as f32;
+        let t = ((v - pit_v) / (1.0 - pit_v)).clamp(0.0, 1.0);
+        let arc = (2.0 * u - 1.0) * FRAC_PI_2.lerp(NECK_ANGLE, t);
+        let theta = if front { arc } else { PI - arc };
+        let neck = self.neckline(theta);
+        let level = (v / pit_v).min(1.0) * 3.0;
+        let i = (level as usize).min(2);
+        let ease = self.scale * self.pattern.ease_m;
+        let lower = self.sections[i].point(theta, ease);
+        let upper = self.sections[i + 1].point(theta, ease);
+        let chest = lower.lerp(upper, level - i as f32);
+        self.body_point(chest.lerp(neck, t))
+    }
+
+    fn armhole(&self, side: f32, u: f32) -> Point {
+        // The first and last thirds are the matching edges of the two bodice panels.
+        let edge = f32::from(side > 0.0);
+        let pit_v = PIT_ROW as f32 / BODY_ROWS as f32;
+        if u <= 1.0 / 3.0 {
+            self.bodice(edge, pit_v.lerp(1.0, 3.0 * u), true)
+        } else if u >= 2.0 / 3.0 {
+            self.bodice(edge, 1.0_f32.lerp(pit_v, 3.0 * u - 2.0), false)
+        } else {
+            self.body_point(self.neckline(side * NECK_ANGLE.lerp(PI - NECK_ANGLE, 3.0 * u - 1.0)))
+        }
+    }
+
+    fn sleeve(&self, panels: &mut Panels, side: f32) {
+        let left = side > 0.0;
+        let names = if left {
+            ["upperarm_l", "lowerarm_l", "hand_l", "clavicle_l"]
+        } else {
+            ["upperarm_r", "lowerarm_r", "hand_r", "clavicle_r"]
+        };
+        let shoulder = self
+            .profile
+            .bone_pos(&names[..1], Vec3::new(0.12 * side, 0.80, 0.0));
+        let elbow_names = [names[1], if left { "forearm_l" } else { "forearm_r" }];
+        let elbow = self
+            .profile
+            .bone_pos(&elbow_names, Vec3::new(0.23 * side, 0.68, 0.0));
+        let wrist = self
+            .profile
+            .bone_pos(&names[2..3], Vec3::new(0.30 * side, 0.61, 0.09));
+        let joints = [&names[..1], &elbow_names, &names[2..3], &names[3..]]
+            .map(|aliases| self.profile.bone(aliases));
+        let mask = if left {
+            BodyRegion::ShoulderL
+                .bit()
+                .with(BodyRegion::UpperArmL)
+                .with(BodyRegion::ForearmL)
+                .with(BodyRegion::WristL)
+        } else {
+            BodyRegion::ShoulderR
+                .bit()
+                .with(BodyRegion::UpperArmR)
+                .with(BodyRegion::ForearmR)
+                .with(BodyRegion::WristR)
+        };
+        let skin = RaySurface::new(self.profile, mask);
+        let upper = (elbow - shoulder).normalize_or_zero();
+        let lower = (wrist - elbow).normalize_or_zero();
+        let rows = 24;
+        let cap_rows = 6;
+        panels.grid(3 * YOKE_ROWS, rows, side > 0.0, |u, v| {
+            let root = self.armhole(side, u);
+            if v == 0.0 {
+                return root;
+            }
+            let cap = (v * rows as f32 / cap_rows as f32).min(1.0);
+            let reach = self.pattern.sleeve_length.clamp(0.18, 1.0);
+            let run = ((v * rows as f32 - cap_rows as f32) / (rows - cap_rows) as f32).max(0.0);
+            let len = (elbow - shoulder).length();
+            let cuff_distance = (len + (wrist - elbow).length()) * reach;
+            let dist = (0.32 * len)
+                .min(cuff_distance * 0.7)
+                .lerp(cuff_distance, run);
+            let fore = ((dist - len) / (wrist - elbow).length().max(0.001)).clamp(0.0, 1.0);
+            let center = shoulder + upper * dist.min(len) + (wrist - elbow) * fore;
+            let elbow_mix = ((dist - len) / (0.11 * self.scale) + 0.5).clamp(0.0, 1.0);
+            let axis = upper.lerp(lower, elbow_mix).normalize_or_zero();
+            let up = (Vec3::Y - axis * axis.y).normalize_or_zero();
+            let forward = axis.cross(up) * side;
+            let (s, c) = (TAU * u).sin_cos();
+            let dir = forward * s - up * c;
+            let ease = self.pattern.ease_m * self.scale;
+            let base = (0.053_f32.lerp(0.031, run) + self.pattern.padding_m) * self.scale;
+            let radius = skin
+                .radius(center, dir, 0.14 * self.scale)
+                .unwrap_or(base)
+                .max(base);
+            let cuff =
+                ((run - 0.88) / 0.04).clamp(0.0, 1.0) * ((1.0 - run) / 0.024).clamp(0.0, 1.0);
+            let fold =
+                0.003 * self.scale * (run * PI * 15.0 + s * 1.8).cos() * elbow_mix * (1.0 - fore);
+            let flare = self.pattern.cuff_flare_m * self.scale * run.powi(2);
+            let shell = center + dir * (radius + ease + flare + fold + cuff * 0.003 * self.scale);
+            let mut p = root.p.lerp(shell, cap);
+            if cap < 1.0 {
+                // Crown allowance gives the shoulder a curved cap between the neck and arm rings.
+                p.y += (cap * PI).sin()
+                    * (0.024 + self.pattern.padding_m)
+                    * self.scale
+                    * (-c).max(0.0);
+                p.z += (cap * PI).sin() * s * 0.019 * self.scale;
+            }
+            let cap_skin = cap * cap * (3.0 - 2.0 * cap);
+            Point {
+                p,
+                joints: [self.spine[3], joints[3], joints[0], joints[1]],
+                weights: [
+                    1.0 - cap_skin,
+                    (1.0 - cap) * cap_skin,
+                    cap * cap_skin * (1.0 - elbow_mix),
+                    cap * cap_skin * elbow_mix,
+                ],
+            }
+        });
+    }
+
+    fn cuff(&self, trim: &mut Panels, sleeve: &[Point], side: f32) {
+        let cols = 3 * YOKE_ROWS;
+        let stride = cols + 1;
+        let end = &sleeve[sleeve.len() - stride..];
+        let start = &sleeve[sleeve.len() - 2 * stride..sleeve.len() - stride];
+        let center = end[..cols].iter().map(|pt| pt.p).sum::<Vec3>() / cols as f32;
+        // The last row returns into the sleeve opening, exposing the thickness of the facing.
+        trim.grid(cols, 3, side > 0.0, |u, v| {
+            let i = (u * cols as f32).round() as usize;
+            let radial = (end[i].p - center).normalize_or_zero();
+            let mut pt = if v == 0.0 { start[i] } else { end[i] };
+            let offset = if v < 0.6 {
+                0.002
+            } else if v < 0.9 {
+                0.004
+            } else {
+                -0.004
+            };
+            pt.p += radial * offset * self.scale;
+            pt
+        });
+    }
+
+    fn closure(&self, trim: &mut Panels, fasteners: &mut Panels, fit_upper: impl Fn(&mut Point)) {
+        let cut = self.pattern.closure;
+        let fitted = |u: f32, v: f32| {
+            let mut pt = self.bodice(u, v, true);
+            fit_upper(&mut pt);
+            pt
+        };
+        if cut == ClosureCut::Laced {
+            for side in [-1., 1.] {
+                trim.grid(3, 12, false, |u, v| {
+                    let mut pt = fitted(
+                        0.5 + side * (0.035 + 0.010 * u) * (0.3 + 0.7 * v),
+                        0.72 + 0.28 * v,
+                    );
+                    pt.p.z += 0.002 * self.scale;
+                    pt
+                });
+                for row in 0..3 {
+                    fasteners.grid(8, 2, true, |u, v| {
+                        let level = (row as f32 + u) / 3.;
+                        let mut pt = fitted(
+                            0.5 + side * (2. * u - 1.) * (0.013 + 0.022 * level),
+                            0.73 + 0.24 * level + 0.007 * v,
+                        );
+                        pt.p.z += (0.004 + 0.001 * (PI * u).sin()) * self.scale;
+                        pt
+                    });
+                }
+            }
+            return;
+        }
+        if self.pattern.collar == CollarCut::TurnDown {
+            // Folded pocket welts sit on the front panels immediately above the belt.
+            for side in [-1., 1.] {
+                trim.grid(12, 4, false, |u, v| {
+                    let mut pt =
+                        fitted(0.5 + side * (0.11 + 0.15 * u), 0.16 + 0.13 * u + 0.026 * v);
+                    pt.p.z += (0.003 + 0.002 * (PI * v).sin()) * self.scale;
+                    pt
+                });
+            }
+        }
+        let placket = |u: f32, v: f32| {
+            let wrap = cut == ClosureCut::Wrap;
+            let width = if wrap { 0.030 } else { 0.010 } * self.scale;
+            let half_span = self.sections[0]
+                .width
+                .lerp(self.neck_width, v.powi(4))
+                .max(0.02);
+            let center = if wrap { 0.71 - 0.49 * v } else { 0.5 };
+            let mut pt = fitted(center + (u - 0.5) * width / half_span, v);
+            pt.p.z += self.scale * (0.002 + 0.003 * (PI * u).sin());
+            pt
+        };
+        trim.grid(4, BODY_ROWS, false, placket);
+        if cut == ClosureCut::Wrap {
+            return;
+        }
+        for height in [0.18, 0.37, 0.56, 0.75, 0.92] {
+            let anchor = placket(0.52, height);
+            fasteners.grid(16, 4, true, |u, v| {
+                let (s, c) = (TAU * u).sin_cos();
+                let radius = 0.0065 * (v * FRAC_PI_2).cos().max(0.06);
+                let mut pt = anchor;
+                let width = if cut == ClosureCut::Toggles { 2.4 } else { 1.0 };
+                pt.p += Vec3::new(s * radius * width, c * radius, 0.001 + 0.007 * v) * self.scale;
+                pt
+            });
+        }
+    }
+
+    fn collar(&self, panels: &mut Panels) {
+        let turned = matches!(self.pattern.collar, CollarCut::TurnDown);
+        panels.grid(48, 4, false, |u, v| {
+            let gap = if turned { 0.09 + v * 0.52 } else { 0.09 };
+            let theta = gap + u * (TAU - 2.0 * gap);
+            let (s, c) = theta.sin_cos();
+            let base = self.neckline(theta);
+            let (out, rise) = if turned {
+                if v <= 0.25 {
+                    (0.001, v * 0.084)
+                } else {
+                    let fold = (v - 0.25) / 0.75;
+                    let tip = c.max(0.0).powi(5);
+                    (
+                        fold * (0.044 + 0.040 * tip - 0.018 * (-c).max(0.0)),
+                        0.021 - fold * (0.025 + 0.068 * tip + 0.025 * (-c).max(0.0)),
+                    )
+                }
+            } else if self.pattern.collar == CollarCut::Bound {
+                (0.011 * v, -0.007 * v + 0.003 * (v * PI).sin())
+            } else {
+                (0.004 * (v * PI).sin(), v * 0.035)
+            };
+            self.body_point(base + Vec3::new(s * out, rise, c * out) * self.scale)
+        });
+    }
+
+    fn waist_point(&self, theta: f32, surface: Option<&RaySurface>) -> Vec3 {
+        let section = &self.sections[0];
+        let mut p = section.point(theta, self.pattern.ease_m * self.scale);
+        if let Some(surface) = surface {
+            let center = Vec3::new(0., self.waist, section.center_z);
+            let dir = (p - center).normalize_or(Vec3::Z);
+            if let Some(hit) = surface.radius(center, dir, 0.35 * self.scale) {
+                p = center + dir * (hit + (self.pattern.ease_m + 0.004) * self.scale);
+            }
+        }
+        p
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn skirt(
+        &self,
+        name: &str,
+        material: MaterialBinding,
+        legs: Option<&BakedMesh>,
+        hip_surface: Option<&RaySurface>,
+    ) -> (BakedMesh, ClothSimData) {
+        const COLS: usize = 64;
+        const ROWS: usize = 18;
+        let mut panels = Panels::default();
+        let mut pins = Vec::new();
+        let mut stitches = Vec::new();
+        let mut prev = [0; COLS + 2];
+        let seat_depth = if hip_surface.is_some() { 0.21 } else { 0.15 };
+        let seat_y = self.waist - seat_depth * self.scale;
+        let mut seat = Section::from_regions(self.profile, seat_y, BodyRegionMask::UPPER_LEGS);
+        if hip_surface.is_some() {
+            // The fullest part of the seat moves with the body shape. Carry its
+            // width and depth down to the hem so the skirt cannot turn under it.
+            for depth in [0.13, 0.17, 0.25, 0.29] {
+                let ring = Section::from_regions(
+                    self.profile,
+                    self.waist - depth * self.scale,
+                    BodyRegionMask::UPPER_LEGS,
+                );
+                let back = (seat.center_z - seat.depth).min(ring.center_z - ring.depth);
+                let front = (seat.center_z + seat.depth).max(ring.center_z + ring.depth);
+                seat.width = seat.width.max(ring.width);
+                seat.center_z = f32::midpoint(front, back);
+                seat.depth = (front - back) * 0.5;
+            }
+        }
+        let uv_width = PI * (seat.width + seat.depth) / (0.52 * self.scale);
+        let vent_row =
+            ((1.0 - self.pattern.vent_fraction.clamp(0.0, 1.0)) * ROWS as f32).round() as usize;
+        let hip_fit = legs.and_then(|mesh| {
+            crate::band::BandFit::measure(
+                mesh,
+                seat_y - 0.07 * self.scale,
+                self.waist - 0.07 * self.scale,
+                COLS,
+                0.010 * self.scale,
+            )
+        });
+        let guide = legs.map_or_else(
+            || {
+                FittingSkin::body(
+                    self.profile,
+                    BodyRegionMask::UPPER_LEGS
+                        .with(BodyRegion::ShinL)
+                        .with(BodyRegion::ShinR),
+                )
+            },
+            FittingSkin::garment,
+        );
+        for row in 0..=ROWS {
+            let v = row as f32 / ROWS as f32;
+            let mut curr = [0; COLS + 2];
+            for col in 0..curr.len() {
+                // Both back panels use one particle per row until the vent opens.
+                if col == COLS / 2 + 1 && row <= vent_row {
+                    curr[col] = curr[COLS / 2];
+                    continue;
+                }
+                let column = if col > COLS / 2 { col - 1 } else { col };
+                let u = column as f32 / COLS as f32;
+                let side = if col <= COLS / 2 { 1.0 } else { -1.0 };
+                let vent =
+                    (row.saturating_sub(vent_row) as f32 / (ROWS - vent_row).max(1) as f32).powi(2);
+                let front = (TAU * u).cos().max(0.0);
+                let back = (-((TAU * u).cos())).max(0.0);
+                let opening = match self.pattern.closure {
+                    ClosureCut::Laced => 0.,
+                    ClosureCut::Wrap => -0.24 * (1. - v) - 0.07,
+                    _ => -0.10 * v * (1. - v) + 0.125 * v * v,
+                };
+                let lap = if self.pattern.closure == ClosureCut::Wrap {
+                    0.65 - 0.25 * v
+                } else {
+                    0.
+                };
+                let theta = TAU * u
+                    + front.powi(3) * lap
+                    + side * (opening * front.powi(6) - 0.060 * vent * back.powi(8));
+                let waist = self.waist_point(theta, hip_surface);
+                let dir = Vec3::new(theta.sin(), 0.0, theta.cos());
+                let hem = self.pattern.skirt_length_m * self.scale * (1.0 - 0.10 * front.powi(3));
+                let y = self.waist - v * hem;
+                // Pleats: rounded ridges between narrow valleys, uneven in width, that deepen
+                // towards the hem as the cloth falls away from the hips.
+                let wander = 0.5 * (3.0 * theta + 1.3).sin() + 0.3 * (5.0 * theta - 0.7 * v).sin();
+                let gather =
+                    HEM_PLEAT_DEPTH * ((4.5 * theta + wander + 0.3 * v).sin().abs() - 0.55);
+                let allowance = self.scale
+                    * (self.pattern.ease_m
+                        + v * self.pattern.flare_m
+                        + v.powf(1.4) * self.pattern.fold_depth_m * gather);
+                // Below the seat the hem hangs from hip width rather than tracing the thighs.
+                let mut hip = seat.point(theta, self.pattern.ease_m * self.scale);
+                if let Some(fit) = &hip_fit {
+                    hip = fit.enclose(hip, seat.center_z);
+                }
+                hip += dir * (allowance - self.pattern.ease_m * self.scale);
+                let blend = ((self.waist - y) / (self.waist - seat_y)).clamp(0.0, 1.0);
+                let mut position = waist.lerp(hip, blend * (2.0 - blend));
+                position.y = y;
+                if self.pattern.closure != ClosureCut::Laced {
+                    position += dir * front.powi(12) * 0.006 * self.scale * (PI * v).sin() * side;
+                }
+                let hip_depth = (self.waist - y) / self.scale;
+                if let Some(surface) = hip_surface.filter(|_| hip_depth < 0.30) {
+                    let center = Vec3::new(0., y, seat.center_z);
+                    let direction = (position - center).normalize_or(dir);
+                    if let Some(radius) = surface.radius(center, direction, 0.35 * self.scale) {
+                        let clearance = (radius + 0.016 * self.scale - position.distance(center))
+                            .max(0.)
+                            * (hip_depth / 0.055).min(1.);
+                        position +=
+                            direction * clearance * ((0.30 - hip_depth) / 0.06).clamp(0., 1.);
+                    }
+                }
+                let mut pt = self.body_point(position);
+                guide.fit(
+                    &mut pt,
+                    0.012 * self.scale,
+                    ((self.waist - y) / (0.14 * self.scale)).clamp(0.0, 1.0),
+                );
+                curr[col] =
+                    panels.vertex(pt, Vec2::new(u * uv_width, v * hem / (0.52 * self.scale)));
+                let pin = 0.17 + 0.83 * (1.0 - v).powi(3);
+                pins.push(if hip_surface.is_some() {
+                    pin.max(((0.30 - hip_depth) / 0.12).clamp(0., 1.))
+                } else {
+                    pin
+                });
+            }
+            if row > 0 {
+                let ring = curr.map(|i| panels.points[i as usize]);
+                for (col, &id) in curr.iter().enumerate() {
+                    let left = ring[col.saturating_sub(3)];
+                    let right = ring[(col + 3).min(curr.len() - 1)];
+                    let center = ring[col];
+                    let pt = &mut panels.points[id as usize];
+                    (pt.joints, pt.weights) = transfer_triangle_weights(
+                        [0, 1, 2],
+                        [0.25, 0.5, 0.25],
+                        &[left.joints, center.joints, right.joints],
+                        &[left.weights, center.weights, right.weights],
+                    );
+                }
+            }
+            if row > 0 {
+                for c in (0..=COLS).filter(|&c| c != COLS / 2) {
+                    panels.quad([prev[c], prev[c + 1], curr[c + 1], curr[c]], true);
+                }
+            }
+            if self.pattern.closure == ClosureCut::Laced {
+                stitches.push((curr[0], curr[COLS + 1]));
+            }
+            prev = curr;
+        }
+        let mesh = panels.finish(
+            format!("{name}_skirt"),
+            material.with_param("repeat_v", MaterialParam::Bool(true)),
+        );
+        let mut sim = ClothSimData::from_mesh(&mesh, pins, self.pattern.cloth);
+        // Two UVs at the front seam share one position on the sewn pullover.
+        for (a, b) in stitches {
+            sim.constraints.push(crate::DistanceConstraint {
+                a,
+                b,
+                rest_len: 0.,
+                stiffness: 1.,
+            });
+        }
+        (mesh, sim)
+    }
+}
+
+struct FittingSkin<'a> {
+    surface: TriangleSurface<'a>,
+    normals: &'a [Vec3],
+    joints: &'a [[u16; 4]],
+    weights: &'a [[f32; 4]],
+}
+
+impl<'a> FittingSkin<'a> {
+    fn body(profile: &'a BodyProfile<'_>, coverage: BodyRegionMask) -> Self {
+        let quads = profile
+            .canonical
+            .quads
+            .iter()
+            .zip(&profile.canonical.face_regions)
+            .filter(|(_, r)| coverage.contains(**r))
+            .map(|(&q, _)| q);
+        Self {
+            surface: TriangleSurface::new(profile.deformed, quads, 0.065 * profile.height / 1.75),
+            normals: &profile.def_normals,
+            joints: &profile.canonical.joint_indices,
+            weights: &profile.canonical.joint_weights,
+        }
+    }
+    fn garment(mesh: &'a BakedMesh) -> Self {
+        let tris = mesh
+            .indices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|&[a, b, c]| [a, b, c, c]);
+        Self {
+            surface: TriangleSurface::new(&mesh.positions, tris, 0.065),
+            normals: &mesh.normals,
+            joints: &mesh.joint_indices,
+            weights: &mesh.joint_weights,
+        }
+    }
+    fn fit(&self, pt: &mut Point, clearance: f32, amount: f32) {
+        if amount <= 0.0 {
+            return;
+        }
+        if let Some((tri, surface, bary)) = self.surface.nearest(pt.p) {
+            let normal = (0..3)
+                .map(|i| self.normals[tri[i]] * bary[i])
+                .sum::<Vec3>()
+                .normalize_or_zero();
+            pt.p += normal * ((clearance - (pt.p - surface).dot(normal)).max(0.0) * amount);
+            let (joints, weights) = transfer_triangle_weights(tri, bary, self.joints, self.weights);
+            (pt.joints, pt.weights) = if amount >= 1.0 {
+                (joints, weights)
+            } else {
+                transfer_triangle_weights(
+                    [0, 1, 1],
+                    [1.0 - amount, amount, 0.0],
+                    &[pt.joints, joints],
+                    &[pt.weights, weights],
+                )
+            };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ashlar_people::{CharacterSpec, build_synthetic_pack, generate_character};
+
+    #[test]
+    fn skirt_follows_the_size_and_rig_of_a_custom_underlayer() {
+        let pack = build_synthetic_pack();
+        let body = generate_character(&pack, &CharacterSpec::default(), BodyRegionMask::NONE)
+            .expect("body");
+        let profile = BodyProfile::build(
+            &pack.mesh,
+            &body.deformed_canonical_positions,
+            &body.skeleton,
+        );
+        let cloth = MaterialBinding::new("cloth:wool", ashlar_people::PbrFallback::default());
+        let cut = Cut::new(&profile, JacketPattern::traveler_coat());
+        let mut trousers =
+            crate::tailor::build_tailored_trousers("legs", &profile, false, false, cloth.clone());
+        let (standard, _) = cut.skirt("coat", cloth.clone(), Some(&trousers), None);
+        let driver = profile.bone(&["thigh_l"]);
+        for pt in &mut trousers.positions {
+            pt.x *= 1.40;
+        }
+        trousers.joint_indices.fill([driver, 0, 0, 0]);
+        trousers.joint_weights.fill([1.0, 0.0, 0.0, 0.0]);
+        let (wide, sim) = cut.skirt("coat", cloth, Some(&trousers), None);
+        let width = |mesh: &BakedMesh| mesh.positions.iter().map(|v| v.x).fold(0.0_f32, f32::max);
+        assert!(width(&wide) > width(&standard) + 0.02);
+        for (i, pt) in wide.positions.iter().enumerate() {
+            if pt.y < profile.waist_y() - 0.15 * cut.scale {
+                assert_eq!(sim.joint_indices[i][0], driver);
+                assert!(sim.joint_weights[i][0] > 0.999);
+            }
+        }
+    }
+
+    #[test]
+    fn waist_seam_follows_the_bodice_and_back_vent_starts_partway_down() {
+        let pack = build_synthetic_pack();
+        let body = generate_character(&pack, &CharacterSpec::default(), BodyRegionMask::NONE)
+            .expect("body");
+        let profile = BodyProfile::build(
+            &pack.mesh,
+            &body.deformed_canonical_positions,
+            &body.skeleton,
+        );
+        let fabric = MaterialBinding::new("cloth:wool", ashlar_people::PbrFallback::default());
+        let coat = JacketPattern::traveler_coat().build("coat", &profile, fabric.clone(), fabric);
+        let skirt = coat
+            .meshes
+            .iter()
+            .find(|m| m.name == "coat_skirt")
+            .expect("skirt");
+        let upper = coat
+            .meshes
+            .iter()
+            .find(|m| m.name == "coat_upper")
+            .expect("bodice");
+        let sim = &coat.cloth[0];
+        // Different transforms per bone expose differing weights at an otherwise coincident seam.
+        let pose = |mesh: &BakedMesh, i: usize| {
+            let shift = (0..4)
+                .map(|k| f32::from(mesh.joint_indices[i][k]).sin() * mesh.joint_weights[i][k])
+                .sum::<f32>();
+            mesh.positions[i] + Vec3::Y * shift
+        };
+        let center_back = skirt.uvs.iter().map(|uv| uv.x).fold(0.0_f32, f32::max) * 0.5;
+        let mut back_rows = Vec::new();
+        for (i, uv) in skirt.uvs.iter().enumerate() {
+            if uv.y == 0.0 {
+                assert!(sim.pin_weights[i] >= 0.999);
+                assert!(
+                    (0..upper.positions.len())
+                        .any(|j| upper.positions[j].distance(skirt.positions[i]) < 1e-5
+                            && pose(upper, j).distance(pose(skirt, i)) < 1e-5),
+                    "open waist at {i}"
+                );
+            }
+            if (uv.x - center_back).abs() < 1e-5 {
+                back_rows.push(uv.y);
+            }
+        }
+        // A sewn row has one particle on the center line. Below the vent it has two.
+        let rows: Vec<_> = back_rows
+            .chunk_by(|a, b| (a - b).abs() < 1e-6)
+            .map(<[f32]>::len)
+            .collect();
+        let split = rows.iter().position(|&n| n == 2).expect("vent");
+        assert!(split > 1 && split < rows.len() - 1);
+        assert!(rows[..split].iter().all(|&n| n == 1));
+        assert!(rows[split..].iter().all(|&n| n == 2));
+    }
+}
