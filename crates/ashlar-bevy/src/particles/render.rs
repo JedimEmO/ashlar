@@ -448,28 +448,25 @@ pub(crate) fn finish(app: &mut App) {
     let Some(mut shaders) = app.world_mut().get_resource_mut::<Assets<Shader>>() else {
         return;
     };
-    for (handle, text, path) in [
+    // The simulation has no imports and stays plain WGSL; the draw shader imports
+    // Bevy's view and lighting and is WESL.
+    for (handle, shader, path) in [
         (
             simulate_shader(),
-            SIMULATE_WGSL,
+            Shader::from_wgsl(SIMULATE_WGSL, "ashlar/particles/simulate.wgsl"),
             "ashlar/particles/simulate.wgsl",
         ),
-        (draw_shader(), DRAW_WESL, "ashlar/particles/draw.wesl"),
+        (
+            draw_shader(),
+            Shader::from_wesl(DRAW_WESL, "ashlar/particles/draw.wesl"),
+            "ashlar/particles/draw.wesl",
+        ),
     ] {
         if shaders.contains(handle.id()) {
             continue;
         }
         shaders
-            .insert(
-                handle.id(),
-                // The simulation has no imports and stays plain WGSL; the draw
-                // shader imports Bevy's view and lighting and is WESL.
-                if path.ends_with(".wesl") {
-                    Shader::from_wesl(text, path)
-                } else {
-                    Shader::from_wgsl(text, path)
-                },
-            )
+            .insert(handle.id(), shader)
             .unwrap_or_else(|error| panic!("registering {path}: {error}"));
     }
 }

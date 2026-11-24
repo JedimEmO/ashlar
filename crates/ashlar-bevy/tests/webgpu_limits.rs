@@ -715,7 +715,6 @@ fn the_real_layouts_fit_a_browser_device() {
 
 /// The composed module, kept as naga's IR rather than handed to a device.
 #[expect(
-    clippy::trivially_copy_pass_by_ref,
     clippy::unnecessary_wraps,
     reason = "the signature `ShaderCache::new` takes"
 )]

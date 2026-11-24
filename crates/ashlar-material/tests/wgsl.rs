@@ -1964,8 +1964,8 @@ fn a_tangent_space_normal_is_read_under_the_def_that_declares_a_tangent() {
         );
         // Every line reading the tangent is a statement guarded by
         // `@if(VERTEX_TANGENTS)`, or sits in a block that is.
-        let mut depth = 0_i32;
-        let mut block: Option<i32> = None;
+        let mut depth = 0_usize;
+        let mut block: Option<usize> = None;
         for line in text.lines() {
             let trimmed = line.trim();
             let opens_block = trimmed == "@if(VERTEX_TANGENTS) {";
@@ -1977,7 +1977,7 @@ fn a_tangent_space_normal_is_read_under_the_def_that_declares_a_tangent() {
                 guarded || !line.contains("world_tangent"),
                 "{stage:?} reads a tangent outside the def that declares one:\n{text}"
             );
-            depth += line.matches('{').count() as i32 - line.matches('}').count() as i32;
+            depth = (depth + line.matches('{').count()).saturating_sub(line.matches('}').count());
             if block.is_some_and(|opened| depth <= opened) && !opens_block {
                 block = None;
             }
