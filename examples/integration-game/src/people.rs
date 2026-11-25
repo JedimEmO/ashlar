@@ -39,8 +39,10 @@ const TURN: f32 = 1.2;
 const FADE: f32 = 0.45;
 
 /// The takes the people are given.
-const TAKES: [&str; 8] = [
+const TAKES: [&str; 10] = [
     "walk",
+    "stroll",
+    "walk-elegant",
     "idle",
     "talk",
     "listen",
@@ -53,11 +55,11 @@ const TAKES: [&str; 8] = [
 /// Who lives here: a seed, a role, and what they do all day. The seeds were picked for
 /// a street with some dyed cloth in it: madder, woad, moss and weld beside the undyed.
 const CAST: [(u64, Role, Day); 8] = [
-    (5, Role::Farmer, walks(0.02, 0.55, 0.0)),
-    (29, Role::Villager, walks(0.10, 0.80, 31.0)),
-    (13, Role::Merchant, walks(0.30, 0.95, 12.0)),
-    (41, Role::Traveller, walks(0.00, 1.00, 55.0)),
-    (14, Role::Guard, walks(0.45, 0.98, 70.0)),
+    (5, Role::Farmer, walks("stroll", 0.02, 0.55, 0.0)),
+    (29, Role::Villager, walks("walk-elegant", 0.10, 0.80, 31.0)),
+    (13, Role::Merchant, walks("walk", 0.30, 0.95, 12.0)),
+    (41, Role::Traveller, walks("walk", 0.00, 1.00, 55.0)),
+    (14, Role::Guard, walks("stroll", 0.45, 0.98, 70.0)),
     // Three on the green, on the grass before the well: two in talk and one who watches them.
     (
         36,
@@ -84,8 +86,13 @@ const CAST: [(u64, Role, Day); 8] = [
     ),
 ];
 
-const fn walks(from: f32, to: f32, start: f32) -> Day {
-    Day::Walks { from, to, start }
+const fn walks(gait: &'static str, from: f32, to: f32, start: f32) -> Day {
+    Day::Walks {
+        gait,
+        from,
+        to,
+        start,
+    }
 }
 
 const fn stands(at: [f32; 2], facing: [f32; 2], acts: &'static [&'static str]) -> Day {
@@ -97,7 +104,13 @@ const fn stands(at: [f32; 2], facing: [f32; 2], acts: &'static [&'static str]) -
 enum Day {
     /// Walks the road between two points, each a share of its length, to and fro.
     /// `start` shifts their day, in seconds, so they are not all in step.
-    Walks { from: f32, to: f32, start: f32 },
+    /// `gait` is the clip they walk in.
+    Walks {
+        gait: &'static str,
+        from: f32,
+        to: f32,
+        start: f32,
+    },
     /// Stands at a place, facing a direction given as `[x, z]`, and goes through `acts`,
     /// a list of clips, one after another and round again.
     Stands {
@@ -247,7 +260,9 @@ fn give_clips(
                 clips.insert(clip);
             }
         }
-        resident.pace = clips.get("walk").map_or(0.0, |clip| clip.speed);
+        if let Day::Walks { gait, .. } = resident.day {
+            resident.pace = clips.get(gait).map_or(0.0, |clip| clip.speed);
+        }
         if let Day::Stands { acts, .. } = resident.day {
             resident.lengths = acts
                 .iter()
@@ -323,7 +338,12 @@ fn moment(resident: &Resident, seconds: f32) -> Moment {
                 leaving,
             }
         }
-        Day::Walks { from, to, start } => {
+        Day::Walks {
+            gait,
+            from,
+            to,
+            start,
+        } => {
             let length = road_length();
             let (near, far) = (from * length, to * length);
             let pace = resident.pace.max(0.1);
@@ -350,7 +370,7 @@ fn moment(resident: &Resident, seconds: f32) -> Moment {
                 Moment {
                     at: centre + right * KEEP_RIGHT,
                     facing: heading,
-                    clip: "walk",
+                    clip: gait,
                     into,
                     leaving,
                 }
@@ -359,7 +379,7 @@ fn moment(resident: &Resident, seconds: f32) -> Moment {
                 let stood = into - leg;
                 let turned = (stood / TURN).clamp(0.0, 1.0);
                 let angle = turned * turned * (3.0 - 2.0 * turned) * std::f32::consts::PI;
-                let leaving = (stood < FADE).then(|| ("walk", into, stood / FADE));
+                let leaving = (stood < FADE).then(|| (gait, into, stood / FADE));
                 Moment {
                     at: centre + right * KEEP_RIGHT * (1.0 - 2.0 * turned),
                     facing: Vec2::from_angle(angle).rotate(heading),
@@ -428,7 +448,7 @@ mod tests {
 
     fn walker() -> Resident {
         Resident {
-            day: walks(0.0, 1.0, 0.0),
+            day: walks("walk", 0.0, 1.0, 0.0),
             pace: 1.25,
             lengths: Vec::new(),
         }
@@ -528,10 +548,15 @@ mod tests {
     #[test]
     fn every_act_in_the_cast_is_a_take_the_game_loads() {
         for (seed, _, day) in CAST {
-            if let Day::Stands { acts, .. } = day {
-                for act in acts {
-                    assert!(TAKES.contains(act), "person {seed} has no take for `{act}`");
-                }
+            let acts = match day {
+                Day::Stands { acts, .. } => acts.to_vec(),
+                Day::Walks { gait, .. } => vec![gait, "idle"],
+            };
+            for act in acts {
+                assert!(
+                    TAKES.contains(&act),
+                    "person {seed} has no take for `{act}`"
+                );
             }
         }
     }

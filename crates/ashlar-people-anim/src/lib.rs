@@ -23,6 +23,7 @@
 )]
 mod clip;
 mod gait;
+mod loops;
 mod motion;
 mod npz;
 mod pose;
@@ -32,6 +33,7 @@ pub mod stand;
 
 pub use clip::{Clip, ClipSet, FRAMES_PER_SECOND};
 pub use gait::Gait;
+pub use loops::{LoopWindow, find_loop};
 pub use motion::{Frame, JOINTS, Joint, Motion, MotionError};
 pub use npz::NpzError;
 pub use pose::{LocalPose, Pose};

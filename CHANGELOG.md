@@ -15,7 +15,7 @@ been released yet, so this section is the whole story so far.
 - **People** (2026-11-25, ADR 0022). Nothing existing changes.
   - Eight crates: `ashlar-people`, `ashlar-people-skin`, `ashlar-people-wardrobe`, `ashlar-people-anim`, `ashlar-people-cast`, `ashlar-people-gltf`, `ashlar-people-bevy` and the tool `ashlar-people-packer`, with `examples/people-studio` to look at one person. `ashlar-bevy` does not depend on them.
   - `ashlar_people_cast::Person::cast(seed, role)` makes a farmer, villager, merchant, guard, traveller or elder: body, face, hair, dyed clothes and gait.
-  - `ashlar_people_anim` reads an ARDY take from its `.npz` and retargets it onto a person's own rig, with the legs solved again by IK. Ten takes are in `assets/people/motion`, each with a sidecar of its prompt, seed and model.
+  - `ashlar_people_anim` reads an ARDY take from its `.npz` and retargets it onto a person's own rig, with the legs solved again by IK, and `find_loop` finds the stretch of a take that repeats. Twelve takes are in `assets/people/motion`, each with a sidecar of its prompt, seed and model.
   - `ashlar_people_bevy::PeopleWorkshop` makes and spawns a person in one call, at `PeopleDetail::PORTRAIT` or `STREET`. `PersonAnimation` plays a named clip and fades out of the one in `leaving`.
   - The template game has a `people` feature, off and native only: eight people in the settlement, five on the road and three on the green. `just people` runs it. Eight cost 4 to 5 ms a frame on a desktop GPU.
   - The body pack is not committed. `ashlar-people-packer pack-anny` builds `assets/people/canonical.mhpack`.

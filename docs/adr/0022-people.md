@@ -75,10 +75,15 @@ Its checkpoints are under the NVIDIA Open Model Agreement; the model card says t
 "ready for commercial or non-commercial use" and names game animation as an intended use.
 We read the model card. We read the licence only in summary, and it should be read in full before a release.
 
-Ten takes are in: `walk`, `jog`, `sprint` and `idle` from July,
-and `talk`, `listen`, `look`, `wave`, `arms-crossed` and `hands-on-hips`, made on 2026-11-25.
-The six were picked from forty, four samples of ten prompts.
-The walking prompts of that batch all stop and start, and none was kept.
+Twelve takes are in: `walk`, `jog`, `sprint` and `idle` from July,
+and `talk`, `listen`, `look`, `wave`, `arms-crossed`, `hands-on-hips`, `stroll` and `walk-elegant`, made on 2026-11-25.
+The eight were picked from forty, four samples of ten prompts.
+
+A walking take stops and starts, so the clip is one cycle cut from its steady part.
+`find_loop` searches every start and length for the pair of ends that match best,
+in pose, in velocity and in steadiness, above a least speed.
+Without the least speed, the best loop of a walk that pauses is the pause.
+The prompt for an old person's walk gave nothing above 0.35 m/s that loops, and was not kept.
 
 ### A person is a seed and a role
 
@@ -141,7 +146,7 @@ A street person is now about 20 MiB.
 - **Loading is longer.** A person's maps are baked as the game starts, one person a frame.
 - **Lint debt.** Each moved crate opens with an allowance for numeric casts, with a reason. The rest of the workspace has none.
 - **A model we do not control.** New motion needs ARDY, its checkpoints and a large GPU. The takes we keep do not.
-- **4.6 MB of binary takes in the repository,** and more with every motion added.
+- **5.2 MB of binary takes in the repository,** and more with every motion added.
 
 ## What is still short
 
@@ -149,8 +154,8 @@ A street person is now about 20 MiB.
   and the game should load it as it loads a building. That removes the feature, the run-time bake and most of the draws.
 - People walk only where the ground is known, within about 100 m of the player; further off they are hidden.
 - They do not collide with the player, open doors, go indoors or cross the bridge.
-- The walk is one take for everyone. A person's `Gait` shapes how they stand at rest; no clip reads it yet.
-- The take's foot contacts are not used, and a loop's window is set by hand in the sidecar.
+- There are three walks, given to a person by hand. A person's `Gait` shapes how they stand at rest; no clip reads it yet.
+- The take's foot contacts are not used. A loop's window is found by `find_loop` and copied into the sidecar by hand.
 - The hands read as open paddles in some poses.
 - Nothing in the gate runs the `people` feature: its tests and lints were run by hand.
 - The file format is still called `.mhpack`.
