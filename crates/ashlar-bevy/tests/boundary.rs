@@ -107,6 +107,12 @@ fn the_template_game_links_no_kernel_no_graph_engine_and_no_physics_engine() {
         "ashlar-material",
         "ashlar-content",
         "ashlar-showcase",
+        // The people are cooked too: the game loads a `.person` and links what
+        // draws it, not what makes it.
+        "ashlar-people-bake",
+        "ashlar-people-skin",
+        "ashlar-people-wardrobe",
+        "ashlar-people-cast",
         "avian3d",
         "bevy_rapier3d",
         "rapier3d",

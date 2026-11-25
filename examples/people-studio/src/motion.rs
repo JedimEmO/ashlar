@@ -5,7 +5,7 @@
 
 use std::{fs, path::Path};
 
-use ashlar_people_bevy::{
+use ashlar_people_bake::{
     PersonAnimation, PersonClips, PersonRig,
     anim::{ClipSet, Motion, Retarget, Take, retarget},
 };

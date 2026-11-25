@@ -33,7 +33,7 @@ bevy = { workspace = true, features = [
     "x11",
     "wayland",
 ] }
-ashlar-people-bevy.workspace = true
+ashlar-people-bake.workspace = true
 ashlar-people-cast.workspace = true
 ashlar-people.workspace = true
 ashlar-people-wardrobe.workspace = true

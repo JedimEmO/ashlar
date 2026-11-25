@@ -3,9 +3,10 @@
 //! `integration-content` cooks the settlement into `assets/`: fifteen chunks
 //! of river valley, a hamlet, a bridge and a keep. This crate draws it with
 //! one `AshlarWorld`, puts a first-person walker on the ground, and runs a day
-//! and a storm over it. It links `ashlar-bevy` with no features and `bevy`,
-//! and nothing else: no geometry kernel, no material graph engine and no
-//! physics engine.
+//! and a storm over it. It links `ashlar-bevy` with no features, `bevy`, and
+//! `ashlar-people-bevy` for the people the content step cooked, and nothing
+//! else: no geometry kernel, no material graph engine, no physics engine and
+//! none of the crates that make a person.
 //!
 //! The pieces, each its own module:
 //!
@@ -63,7 +64,6 @@ pub mod hud;
 pub mod landmarks;
 pub mod lights;
 pub mod look;
-#[cfg(all(feature = "people", not(target_arch = "wasm32")))]
 pub mod people;
 pub mod place;
 pub mod play;
@@ -502,7 +502,6 @@ impl Plugin for SlicePlugin {
         ))
         .add_systems(Startup, start)
         .add_systems(Update, (spawn_world, report_failures));
-        #[cfg(all(feature = "people", not(target_arch = "wasm32")))]
         if self.place == Place::Settlement {
             app.add_plugins(people::plugin);
         }

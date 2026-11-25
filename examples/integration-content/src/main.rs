@@ -424,6 +424,23 @@ fn main() -> Result<()> {
         directories.join(" and "),
         megabytes(cooked.material_bytes)
     );
+    let people_started = Instant::now();
+    let people = integration_content::people::cook(
+        Path::new(ASSETS),
+        Path::new(integration_content::people::SOURCE),
+        threads,
+    )?;
+    match &people.skipped {
+        Some(why) => println!("no people: {why}"),
+        None => println!(
+            "{} people cooked and {} kept under {}, {:.1} MB, {:.1?}",
+            people.written.len(),
+            people.kept,
+            integration_content::people::PEOPLE_DIR,
+            megabytes(people.bytes),
+            people_started.elapsed()
+        ),
+    }
     println!(
         "content step: {:.1?} ({})",
         started.elapsed(),

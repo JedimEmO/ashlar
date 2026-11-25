@@ -1,5 +1,6 @@
 [package]
 name = "ashlar-people-bevy"
+description = "The Bevy adapter for ashlar's people: loads a cooked person, draws them and plays their clips."
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -15,12 +16,11 @@ bevy = { workspace = true, features = [
     "bevy_shader",
     "bevy_color",
     "bevy_core_pipeline",
+    "bevy_log",
 ] }
-glam.workspace = true
 ashlar-people.workspace = true
 ashlar-people-anim.workspace = true
-ashlar-people-wardrobe.workspace = true
-ashlar-people-skin.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true

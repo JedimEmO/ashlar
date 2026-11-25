@@ -347,15 +347,6 @@ spikes *args:
 things-gallery *args:
     cargo run --release -p ashlar-preview -- --things target/things-gallery {{args}}
 
-# The settlement with people in it: a few who walk the road and a few on the green.
-# They are made when the game starts, from `assets/people`, which needs the body
-# pack `ashlar-people-packer pack-anny` builds. Native only, and off in the gate:
-# people are to be cooked by the content step as everything else is.
-[doc('The template game with people in the settlement (needs assets/people/canonical.mhpack).')]
-people *args:
-    cargo run --release -p integration-content
-    cargo run --release -p integration-game --features people -- {{args}}
-
 # The template game in a window over a fresh content step: the settlement,
 # streamed, walked on foot. It draws the frame the browser build draws;
 # `just slice --handheld` the phone quality. The first run cooks cold, about a

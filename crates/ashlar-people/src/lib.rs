@@ -17,6 +17,7 @@
     reason = "the people crates were written under a lint set that allowed numeric casts; \
               each one is to be checked and given its own reason, and until then the crate says so"
 )]
+pub mod cooked;
 pub mod eval;
 mod figure;
 mod headwear;

@@ -6,6 +6,7 @@
 //! fabric catalogue, and [`PeopleWorkshop::spawn`] makes one person and spawns them.
 
 use ashlar_people::{CharacterSpec, EvalError, MHPack};
+use ashlar_people_bevy::PeopleStores;
 use ashlar_people_skin::{
     CanonicalSkinCache, HairStyle, MaterialSynthCatalog, PortraitMeshes, generate_beard_card_atlas,
     generate_beard_texture, generate_eye_texture, generate_eyebrow_texture,
@@ -13,11 +14,11 @@ use ashlar_people_skin::{
     generate_skin_textures_cached,
 };
 use ashlar_people_wardrobe::{EquipmentLoadout, EquipmentRegistry, WardrobeSpec};
-use bevy::{ecs::system::SystemParam, mesh::skinning::SkinnedMeshInverseBindposes, prelude::*};
+use bevy::prelude::*;
 
 use crate::{
-    CharacterMaterialStores, CharacterRenderAssets, ClothMaterial, EyeMaterial, HairMaterial,
-    SkinMaterial, SpawnedCharacter, spawn_equipped_character_styled,
+    CharacterMaterialStores, CharacterRenderAssets, SpawnedCharacter,
+    spawn_equipped_character_styled,
 };
 
 /// How large a person's maps are baked.
@@ -170,31 +171,16 @@ impl PeopleWorkshop {
     }
 }
 
-/// Every asset store a person's meshes, maps and materials go into, as one system parameter.
-#[derive(SystemParam)]
-pub struct PeopleStores<'w> {
-    meshes: ResMut<'w, Assets<Mesh>>,
-    images: ResMut<'w, Assets<Image>>,
-    standard: ResMut<'w, Assets<StandardMaterial>>,
-    skin: ResMut<'w, Assets<SkinMaterial>>,
-    hair: ResMut<'w, Assets<HairMaterial>>,
-    eye: ResMut<'w, Assets<EyeMaterial>>,
-    cloth: ResMut<'w, Assets<ClothMaterial>>,
-    inverse_bindposes: ResMut<'w, Assets<SkinnedMeshInverseBindposes>>,
-}
-
-impl PeopleStores<'_> {
-    /// The stores, borrowed for one [`PeopleWorkshop::spawn`].
-    pub fn stores(&mut self) -> CharacterMaterialStores<'_> {
-        CharacterMaterialStores {
-            meshes: &mut self.meshes,
-            images: &mut self.images,
-            standard: &mut self.standard,
-            skin: &mut self.skin,
-            hair: &mut self.hair,
-            eye: &mut self.eye,
-            cloth: &mut self.cloth,
-            inverse_bindposes: &mut self.inverse_bindposes,
-        }
+/// The stores, borrowed for one [`PeopleWorkshop::spawn`].
+pub fn stores_of<'a>(stores: &'a mut PeopleStores<'_>) -> CharacterMaterialStores<'a> {
+    CharacterMaterialStores {
+        meshes: &mut stores.meshes,
+        images: &mut stores.images,
+        standard: &mut stores.standard,
+        skin: &mut stores.skin,
+        hair: &mut stores.hair,
+        eye: &mut stores.eye,
+        cloth: &mut stores.cloth,
+        inverse_bindposes: &mut stores.inverse_bindposes,
     }
 }

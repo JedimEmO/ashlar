@@ -1,22 +1,19 @@
 //! People in the settlement: a few who walk the road and a few who stand on the green.
 //!
-//! This module is behind the crate's `people` feature and is native only. It makes each
-//! person when the game starts, from a seed and a role, which is not how the rest of the
-//! template works: everything else the game draws was cooked by the content step. People
-//! are to be cooked the same way, and until they are this stays a feature that is off.
+//! The content step cooks each person to a `.person` file, and this module loads the
+//! files and gives each person a day. A person whose file is not there, because the
+//! content step had no body pack to make people from, is left out and logged once.
 //!
 //! Where a person is and what they are doing is a function of [`AshlarClock`] alone, so
 //! a still taken at one moment shows the same street every time it is taken.
 
-use std::{f32::consts::TAU, fs, path::Path};
+use std::f32::consts::TAU;
 
 use ashlar_bevy::prelude::AshlarClock;
 use ashlar_people_bevy::{
-    AshlarPeoplePlugin, Leaving, PeopleDetail, PeopleStores, PeopleWorkshop, PersonAnimation,
-    PersonClips, PersonRig,
-    anim::{ClipSet, Motion, Retarget, Take, retarget},
+    AshlarPeoplePlugin, Leaving, PersonAnimation, PersonClips, PersonFailed, PersonFile,
+    PersonSpawned,
 };
-use ashlar_people_cast::{Person, Role};
 use bevy::prelude::*;
 
 use crate::{
@@ -24,9 +21,6 @@ use crate::{
     hud::{self, Loading},
     landmarks,
 };
-
-/// Where the body pack and the takes are: the workspace's `assets/people`.
-const PEOPLE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/people");
 
 /// How far to the right of the road's centreline a person walks, metres.
 const KEEP_RIGHT: f32 = 1.05;
@@ -38,32 +32,16 @@ const TURN: f32 = 1.2;
 /// Seconds over which a person changes from one clip to the next.
 const FADE: f32 = 0.45;
 
-/// The takes the people are given.
-const TAKES: [&str; 10] = [
-    "walk",
-    "stroll",
-    "walk-elegant",
-    "idle",
-    "talk",
-    "listen",
-    "look",
-    "wave",
-    "arms-crossed",
-    "hands-on-hips",
-];
-
-/// Who lives here: a seed, a role, and what they do all day. The seeds were picked for
-/// a street with some dyed cloth in it: madder, woad, moss and weld beside the undyed.
-const CAST: [(u64, Role, Day); 8] = [
-    (5, Role::Farmer, walks("stroll", 0.02, 0.55, 0.0)),
-    (29, Role::Villager, walks("walk-elegant", 0.10, 0.80, 31.0)),
-    (13, Role::Merchant, walks("walk", 0.30, 0.95, 12.0)),
-    (41, Role::Traveller, walks("walk", 0.00, 1.00, 55.0)),
-    (14, Role::Guard, walks("stroll", 0.45, 0.98, 70.0)),
-    // Three on the green, on the grass before the well: two in talk and one who watches them.
+/// Who lives here: the name of their cooked file and what they do all day.
+pub const CAST: [(&str, Day); 8] = [
+    ("road-farmer", walks("stroll", 0.02, 0.55, 0.0)),
+    ("road-villager", walks("walk-elegant", 0.10, 0.80, 31.0)),
+    ("road-merchant", walks("walk", 0.30, 0.95, 12.0)),
+    ("road-traveller", walks("walk", 0.00, 1.00, 55.0)),
+    ("road-guard", walks("stroll", 0.45, 0.98, 70.0)),
+    // Three on the green, on the grass before the well: two in talk and one who watches.
     (
-        36,
-        Role::Villager,
+        "green-villager",
         stands(
             [32.5, 76.1],
             [0.9, 0.6],
@@ -71,8 +49,7 @@ const CAST: [(u64, Role, Day); 8] = [
         ),
     ),
     (
-        2,
-        Role::Elder,
+        "green-elder",
         stands(
             [34.2, 76.4],
             [-0.8, 0.3],
@@ -80,8 +57,7 @@ const CAST: [(u64, Role, Day); 8] = [
         ),
     ),
     (
-        88,
-        Role::Farmer,
+        "green-farmer",
         stands([33.4, 77.2], [0.0, -1.0], &["arms-crossed", "look", "idle"]),
     ),
 ];
@@ -101,21 +77,27 @@ const fn stands(at: [f32; 2], facing: [f32; 2], acts: &'static [&'static str]) -
 
 /// What a person does.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Day {
+pub enum Day {
     /// Walks the road between two points, each a share of its length, to and fro.
     /// `start` shifts their day, in seconds, so they are not all in step.
-    /// `gait` is the clip they walk in.
     Walks {
+        /// The clip they walk in.
         gait: &'static str,
+        /// Where the walk starts, as a share of the road's length.
         from: f32,
+        /// Where it turns back.
         to: f32,
+        /// How far into their day they are when the clock starts, in seconds.
         start: f32,
     },
     /// Stands at a place, facing a direction given as `[x, z]`, and goes through `acts`,
     /// a list of clips, one after another and round again.
     Stands {
+        /// Where, as `[x, z]`.
         at: [f32; 2],
+        /// Which way they face.
         facing: [f32; 2],
+        /// The clips they go through.
         acts: &'static [&'static str],
     },
 }
@@ -143,23 +125,31 @@ struct Moment {
     leaving: Option<(&'static str, f32, f32)>,
 }
 
-/// The people still to be made, the takes they will be given, and whether all are made.
-#[derive(Resource, Default)]
-struct Casting {
-    waiting: Vec<(u64, Role, Day)>,
-    takes: Vec<(Take, Motion)>,
-    done: bool,
+impl Day {
+    /// The clips this day plays, which the person's file has to hold.
+    #[must_use]
+    pub fn clips(&self) -> Vec<&'static str> {
+        match self {
+            Self::Stands { acts, .. } => acts.to_vec(),
+            Self::Walks { gait, .. } => vec![gait, "idle"],
+        }
+    }
+}
+
+/// The game's path to a person's cooked file, relative to its assets.
+#[must_use]
+pub fn asset_path(name: &str) -> String {
+    format!("people/{name}.person")
 }
 
 /// Adds the settlement's people.
 pub fn plugin(app: &mut App) {
     app.add_plugins(AshlarPeoplePlugin)
-        .add_systems(Startup, open_workshop)
+        .add_systems(Startup, call_people)
         .add_systems(
             Update,
             (
-                make_people,
-                give_clips,
+                learn_clips,
                 hold_loading
                     .after(hud::check_loading)
                     .before(crate::colliders::drive_walker),
@@ -168,114 +158,54 @@ pub fn plugin(app: &mut App) {
         );
 }
 
-/// Reads the body pack and the takes. With either missing there are no people, and the
-/// log says which.
-fn open_workshop(mut commands: Commands) {
-    let dir = Path::new(PEOPLE_DIR);
-    let mut casting = Casting {
-        done: true,
-        ..default()
-    };
-    let pack = fs::read(dir.join("canonical.mhpack"))
-        .map_err(|error| error.to_string())
-        .and_then(|bytes| ashlar_people::decode_mhpack(&bytes).map_err(|error| error.to_string()));
-    match pack {
-        Ok(pack) => {
-            commands.insert_resource(PeopleWorkshop::new(pack, PeopleDetail::STREET));
-            casting.waiting = CAST.into_iter().rev().collect();
-            casting.done = false;
-        }
-        Err(error) => {
-            warn!("no people: {PEOPLE_DIR}/canonical.mhpack did not read: {error}");
-        }
-    }
-    for name in TAKES {
-        let take = fs::read_to_string(dir.join(format!("motion/{name}.json")))
-            .map_err(|error| error.to_string())
-            .and_then(|text| serde_json::from_str::<Take>(&text).map_err(|e| e.to_string()));
-        let motion = fs::read(dir.join(format!("motion/{name}.npz")))
-            .map_err(|error| error.to_string())
-            .and_then(|bytes| Motion::from_npz(&bytes).map_err(|error| error.to_string()));
-        match (take, motion) {
-            (Ok(take), Ok(motion)) => casting.takes.push((take, motion)),
-            (Err(error), _) | (_, Err(error)) => warn!("the take `{name}` did not read: {error}"),
-        }
-    }
-    commands.insert_resource(casting);
-}
-
-/// Makes one person a frame, so the loading screen keeps drawing while they are made.
-fn make_people(
-    mut commands: Commands,
-    mut casting: ResMut<Casting>,
-    workshop: Option<Res<PeopleWorkshop>>,
-    mut stores: PeopleStores,
-) {
-    let Some(workshop) = workshop else {
-        return;
-    };
-    let Some((seed, role, day)) = casting.waiting.pop() else {
-        casting.done = true;
-        return;
-    };
-    let person = Person::cast(seed, role);
-    // Out of sight until the first frame of their day puts them somewhere.
-    let hidden = Transform::from_xyz(0.0, -1000.0, 0.0);
-    match workshop.spawn(
-        &mut commands,
-        &mut stores.stores(),
-        &person.spec,
-        person.hair,
-        &person.wardrobe,
-        hidden,
-    ) {
-        Ok(spawned) => {
-            commands.entity(spawned.root).insert((
-                Name::new(format!("person-{seed}")),
-                Resident {
-                    day,
-                    pace: 0.0,
-                    lengths: Vec::new(),
-                },
-                PersonAnimation {
-                    playing: false,
-                    ..default()
-                },
-            ));
-        }
-        Err(error) => warn!("person {seed} was not made: {error}"),
+/// Asks for every person's file. Each stays out of sight until their day places them.
+fn call_people(mut commands: Commands, assets: Res<AssetServer>) {
+    for (name, day) in CAST {
+        commands.spawn((
+            Name::new(name),
+            PersonFile(assets.load(asset_path(name))),
+            Transform::from_xyz(0.0, -1000.0, 0.0),
+            Visibility::Hidden,
+            Resident {
+                day,
+                pace: 0.0,
+                lengths: Vec::new(),
+            },
+        ));
     }
 }
 
-/// Gives a new person each take, retargeted onto their own skeleton, and notes their pace.
-fn give_clips(
-    mut commands: Commands,
-    casting: Res<Casting>,
-    mut people: Query<(Entity, &PersonRig, &mut Resident), Added<PersonRig>>,
-) {
-    for (person, rig, mut resident) in &mut people {
-        let mut clips = ClipSet::default();
-        for (take, motion) in &casting.takes {
-            if let Some(clip) = retarget(motion, &rig.0, &Retarget::from(take)) {
-                clips.insert(clip);
+/// Notes, of a person just spawned, how fast their walk travels and how long each of
+/// their acts lasts. Both are their own: a clip is retargeted onto one skeleton.
+fn learn_clips(mut people: Query<(&PersonClips, &mut Resident), Added<PersonClips>>) {
+    for (clips, mut resident) in &mut people {
+        match resident.day {
+            Day::Walks { gait, .. } => {
+                resident.pace = clips.0.get(gait).map_or(0.0, |clip| clip.speed);
+            }
+            Day::Stands { acts, .. } => {
+                resident.lengths = acts
+                    .iter()
+                    .map(|act| clips.0.get(act).map_or(4.0, |clip| clip.duration))
+                    .collect();
             }
         }
-        if let Day::Walks { gait, .. } = resident.day {
-            resident.pace = clips.get(gait).map_or(0.0, |clip| clip.speed);
-        }
-        if let Day::Stands { acts, .. } = resident.day {
-            resident.lengths = acts
-                .iter()
-                .map(|act| clips.get(act).map_or(4.0, |clip| clip.duration))
-                .collect();
-        }
-        commands.entity(person).insert(PersonClips(clips));
     }
 }
 
 /// The loading screen waits for the people as it waits for the chunks.
-fn hold_loading(casting: Res<Casting>, mut loading: ResMut<Loading>) {
-    if loading.ready && !casting.done {
+fn hold_loading(
+    waiting: Query<
+        (),
+        (
+            With<Resident>,
+            Without<PersonSpawned>,
+            Without<PersonFailed>,
+        ),
+    >,
+    mut loading: ResMut<Loading>,
+) {
+    if loading.ready && !waiting.is_empty() {
         loading.ready = false;
     }
 }
@@ -397,12 +327,15 @@ fn live(
     time: Res<Time>,
     clock: Option<Res<AshlarClock>>,
     ground: Option<Res<Collisions>>,
-    mut people: Query<(
-        &Resident,
-        &mut Transform,
-        &mut PersonAnimation,
-        &mut Visibility,
-    )>,
+    mut people: Query<
+        (
+            &Resident,
+            &mut Transform,
+            &mut PersonAnimation,
+            &mut Visibility,
+        ),
+        With<PersonSpawned>,
+    >,
 ) {
     #[allow(
         clippy::cast_possible_truncation,
@@ -546,18 +479,11 @@ mod tests {
     }
 
     #[test]
-    fn every_act_in_the_cast_is_a_take_the_game_loads() {
-        for (seed, _, day) in CAST {
-            let acts = match day {
-                Day::Stands { acts, .. } => acts.to_vec(),
-                Day::Walks { gait, .. } => vec![gait, "idle"],
-            };
-            for act in acts {
-                assert!(
-                    TAKES.contains(&act),
-                    "person {seed} has no take for `{act}`"
-                );
-            }
-        }
+    fn every_person_has_a_file_of_their_own() {
+        let mut names: Vec<&str> = CAST.iter().map(|(name, _)| *name).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), CAST.len());
+        assert_eq!(asset_path("road-farmer"), "people/road-farmer.person");
     }
 }

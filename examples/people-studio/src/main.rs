@@ -27,9 +27,9 @@ use std::{fs, io};
 use ashlar_people::{
     BakedMesh, CharacterSpec, LodLevel, MHPack, build_synthetic_pack, decode_mhpack,
 };
-use ashlar_people_bevy::{
-    AshlarPeoplePlugin, CharacterMaterialStores, CharacterRenderAssets, ClothMaterial, ClothWind,
-    ExpressionPreset, EyeMaterial, HairMaterial, PersonAnimation, SkinMaterial,
+use ashlar_people_bake::{
+    AshlarPeopleWorkshopPlugin, CharacterMaterialStores, CharacterRenderAssets, ClothMaterial,
+    ClothWind, ExpressionPreset, EyeMaterial, HairMaterial, PersonAnimation, SkinMaterial,
     StudioEnvironmentMap, spawn_equipped_character_styled,
 };
 use ashlar_people_gltf::{ExportExtras, export_glb_with_catalog};
@@ -264,7 +264,7 @@ fn main() {
             ..default()
         }));
     }
-    app.add_plugins(AshlarPeoplePlugin)
+    app.add_plugins(AshlarPeopleWorkshopPlugin)
         .init_resource::<PendingUiActions>()
         .add_observer(on_ui_click)
         .add_observer(ui::on_slider_track_click)

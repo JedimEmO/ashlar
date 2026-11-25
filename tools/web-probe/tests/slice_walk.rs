@@ -345,6 +345,26 @@ fn the_game_and_the_content_agree_on_their_landmarks() {
     );
     pair(landmarks::SPAWN, settlement::SPAWN, "SPAWN");
     pair(landmarks::BRIDGE, settlement::BRIDGE, "BRIDGE");
+    // The people the game gives a day to are the people the content step cooks, and
+    // each one's file holds every clip their day plays.
+    let cooked = integration_content::people::VILLAGERS;
+    assert_eq!(integration_game::people::CAST.len(), cooked.len());
+    for (name, day) in integration_game::people::CAST {
+        let villager = cooked
+            .iter()
+            .find(|villager| villager.name == name)
+            .unwrap_or_else(|| panic!("the content step cooks no `{name}`"));
+        assert_eq!(
+            integration_game::people::asset_path(name),
+            integration_content::people::asset_path(name)
+        );
+        for clip in day.clips() {
+            assert!(
+                villager.takes.contains(&clip),
+                "`{name}` plays `{clip}` and is cooked without it"
+            );
+        }
+    }
     // The road the settlement's people walk is the content step's walk along it.
     for (index, point) in landmarks::ROAD.into_iter().enumerate() {
         pair(point, settlement::WALK[index + 1], "ROAD");

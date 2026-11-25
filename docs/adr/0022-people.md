@@ -1,6 +1,6 @@
 # ADR 0022: People
 
-Status: accepted, 2026-11-25. The game's side of it is a first step, and the record says where it stops.
+Status: accepted, 2026-11-25.
 
 ## Context
 
@@ -20,23 +20,26 @@ Its walk was a set of sines over bone angles, which is the thing we were told no
 
 ### The crates
 
-Eight members joined the workspace. Their history was not carried over.
+Nine members joined the workspace. Their history was not carried over.
 
 | Crate | What it holds |
 | --- | --- |
-| `ashlar-people` | The body pack, the phenotype, the fitted skeleton and the baked mesh |
+| `ashlar-people` | The body pack, the phenotype, the fitted skeleton, the baked mesh, and the cooked person's file |
 | `ashlar-people-skin` | Skin, eye, lash, brow, hair and beard maps and meshes, and the fabric synthesiser |
 | `ashlar-people-wardrobe` | Garments tailored to a body, folds, footwear and the cloth simulation |
 | `ashlar-people-anim` | The rig, poses, clips, and retargeting a take onto a rig |
 | `ashlar-people-cast` | A person from a seed and a role |
 | `ashlar-people-gltf` | Export to glTF |
-| `ashlar-people-bevy` | The Bevy adapter: materials, spawning, the animation component |
+| `ashlar-people-bake` | A recipe to a spawned person or to a cooked file; the cloth simulation's systems |
+| `ashlar-people-bevy` | What a game links: the four materials, the `.person` loader, the spawn and the animation |
 | `ashlar-people-packer` | The tool that builds the body pack from upstream data |
 
 `examples/people-studio` is the viewer they came with.
 
 None of them uses the solid kernel or the material graph, and `ashlar-bevy` does not depend on them.
 A game that wants buildings and no people links nothing new.
+A game that wants people links `ashlar-people-bevy`, which depends on the core and the animation crate
+and on none of the crates that make a person.
 
 ### The body pack is built, not committed
 
@@ -93,19 +96,39 @@ The body stays inside what people span, hair greys with age,
 and cloth is dyed from ten colours a village could own.
 The same seed and role give the same person.
 
-### In the slice, behind a feature
+### A person is cooked, and the game loads the file
 
-With the `people` feature, the template game makes eight people as it loads:
-five walk the hamlet's road to and fro, keeping right,
+Making a person takes the body pack, the skin bake, the tailor and a retarget.
+The content step does all of it and writes a `.person` file:
+a skeleton, meshes, maps with their mips, materials, and the clips that person plays.
+The file is a header and a Zstandard frame of the `postcard` encoding of one struct.
+Reading it needs no C library.
+
+Cooking does not repeat how a person is put together.
+It runs the same spawn the studio uses into an empty world and reads the result back,
+entity by entity and asset by asset.
+A test holds that no value a part sets on its material is lost on the way:
+it compares the debug print of every material made with the one read back.
+
+In the game, an entity with a `PersonFile` gets the person spawned under it when the file has loaded.
+Simulated cloth cannot be cooked, and the cook refuses it by name.
+
+### In the slice
+
+The template game has eight people:
+five walk the hamlet's road to and fro, keeping right, each on one of three walks,
 and three stand on the green and go through a list of clips.
-`just people` runs it.
+The content step cooks them in under three seconds, and keeps a file whose pack, takes, seed and role have not changed.
 
 Where a person is, and which clip they are in, is a function of `AshlarClock` alone.
 A still taken at one moment shows the same street each time, which the tour depends on.
 A change of clip fades over 0.45 s.
 The loading screen waits for the people as it waits for chunks.
 
+Without the body pack the content step cooks nobody and says why, and the game runs with an empty street.
+
 The road they walk is a landmark, held equal to the content step's by the test that holds the others.
+The same test holds that the game's cast is the content step's, and that each file has every clip its day plays.
 
 ## What was measured
 
@@ -139,25 +162,26 @@ A street person is now about 20 MiB.
 ## What it costs
 
 - **Half a millisecond and 20 MiB a person, on a desktop GPU.** Eight is affordable there. Thirty is not, and a phone is out of the question.
-- **The feature is off, and native only.** The game makes its people at run time,
-  from the pack and the takes on disk. Everything else it draws was cooked by the content step,
-  and the game without the feature still links `ashlar-bevy` and `bevy` and nothing else.
-  The browser build has no people.
-- **Loading is longer.** A person's maps are baked as the game starts, one person a frame.
+- **The game links a third crate.** It linked `ashlar-bevy` and `bevy`. It now links `ashlar-people-bevy` too.
+  The boundary test forbids it the crates that make a person.
+- **67 MB of people on disk, 7 to 11 MB each.** The maps are plain RGBA with mips: 24 to 36 MB a person once read.
+  That is too much for the browser build, where nothing has measured it yet.
+- **The cooked file's key does not see code.** A change to how people are made needs the `people` directory deleted.
 - **Lint debt.** Each moved crate opens with an allowance for numeric casts, with a reason. The rest of the workspace has none.
+- **A person needs a pack the repository does not hold.** A checkout without `assets/people/canonical.mhpack` has no people, in the game or in the gate.
 - **A model we do not control.** New motion needs ARDY, its checkpoints and a large GPU. The takes we keep do not.
 - **5.2 MB of binary takes in the repository,** and more with every motion added.
 
 ## What is still short
 
-- **Cooked people.** The content step should bake a person to a file, with merged meshes and levels of detail,
-  and the game should load it as it loads a building. That removes the feature, the run-time bake and most of the draws.
+- **Lighter people.** Maps in a GPU format, merged meshes and levels of detail.
+  The cook is the place for all three, and none is done.
+- The browser build compiles with people and has not been opened with them.
 - People walk only where the ground is known, within about 100 m of the player; further off they are hidden.
 - They do not collide with the player, open doors, go indoors or cross the bridge.
 - There are three walks, given to a person by hand. A person's `Gait` shapes how they stand at rest; no clip reads it yet.
 - The take's foot contacts are not used. A loop's window is found by `find_loop` and copied into the sidecar by hand.
 - The hands read as open paddles in some poses.
-- Nothing in the gate runs the `people` feature: its tests and lints were run by hand.
 - The file format is still called `.mhpack`.
 
 ## Alternatives

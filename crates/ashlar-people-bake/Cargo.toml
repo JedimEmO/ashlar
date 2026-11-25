@@ -1,0 +1,29 @@
+[package]
+name = "ashlar-people-bake"
+description = "Makes ashlar's people: a recipe to a spawned person, or to a cooked file a game loads."
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+bevy = { workspace = true, features = [
+    "bevy_asset",
+    "bevy_pbr",
+    "bevy_render",
+    "bevy_mesh",
+    "bevy_image",
+    "bevy_shader",
+    "bevy_color",
+    "bevy_core_pipeline",
+] }
+glam.workspace = true
+ashlar-people = { workspace = true, features = ["encode"] }
+ashlar-people-bevy.workspace = true
+thiserror.workspace = true
+ashlar-people-anim.workspace = true
+ashlar-people-wardrobe.workspace = true
+ashlar-people-skin.workspace = true
+
+[lints]
+workspace = true
