@@ -186,6 +186,16 @@ What is left points at the shadow cascades, which reach 150 m and take every per
 and at skinning, where each of a person's parts carries its own copy of the skeleton's joints.
 Neither has been measured apart.
 
+The shadows answered to a cut. A person more than 45 m from the player casts none, and casts again within 40 m.
+That gave back 2.3 ms inside the cottage, where everyone is far, 0.7 ms at `spawn`, and nothing on the green, where they are near:
+
+| Shot | Without people | With eight |
+| --- | --- | --- |
+| `spawn` | 14.81 ms | 18.55 |
+| `green` | 15.91 | 19.57 |
+| `cottage-inside` | 15.53 | 17.23 |
+| `far-view` | 8.94 | 9.72 |
+
 ### What the browser refused
 
 Chrome's compiler takes a derivative only in uniform control flow, and the native one does not mind.

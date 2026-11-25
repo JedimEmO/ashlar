@@ -14,7 +14,7 @@ use ashlar_people_bevy::{
     AshlarPeoplePlugin, Leaving, PersonAnimation, PersonClips, PersonFailed, PersonFile,
     PersonSpawned,
 };
-use bevy::prelude::*;
+use bevy::{light::NotShadowCaster, prelude::*};
 
 use crate::{
     colliders::{Bystanders, Collisions, Player},
@@ -40,6 +40,12 @@ const NOTICE_FAR: f32 = 3.2;
 const HEAD_TURN: f32 = 1.05;
 /// How far it tips up or down, radians.
 const HEAD_TIP: f32 = 0.35;
+/// Past this many metres from the player a person casts no shadow. The sun's cascades
+/// reach 150 m, and at this distance a person's shadow is a few texels of them.
+const SHADOW_FAR: f32 = 45.0;
+/// And within this many they cast one again. The gap keeps a person at the edge from
+/// changing every frame.
+const SHADOW_NEAR: f32 = 40.0;
 /// The height of a person's eyes above their feet, near enough, metres.
 const EYES: f32 = 1.55;
 
@@ -124,7 +130,13 @@ struct Resident {
     pace: f32,
     /// How long each of a stander's acts lasts on their own skeleton, in seconds.
     lengths: Vec<f32>,
+    /// Whether they are far enough off that their shadow has been taken away.
+    shadowless: bool,
 }
+
+/// On a part whose shadow was taken away for distance, so it can be given back.
+#[derive(Component, Clone, Copy, Debug)]
+struct ShadowTaken;
 
 /// What a person is doing at one moment.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -169,6 +181,7 @@ pub fn plugin(app: &mut App) {
                     .after(hud::check_loading)
                     .before(crate::colliders::drive_walker),
                 live.after(crate::colliders::drive_walker),
+                far_shadows.after(live),
             ),
         );
 }
@@ -185,6 +198,7 @@ fn call_people(mut commands: Commands, assets: Res<AssetServer>) {
                 day,
                 pace: 0.0,
                 lengths: Vec::new(),
+                shadowless: false,
             },
         ));
     }
@@ -337,6 +351,45 @@ fn moment(resident: &Resident, seconds: f32) -> Moment {
     }
 }
 
+/// Takes the shadow from a person far from the player and gives it back when they are
+/// near again. A part the cook left without a shadow is not touched.
+fn far_shadows(
+    mut commands: Commands,
+    players: Query<&Player>,
+    mut people: Query<(Entity, &Transform, &mut Resident), With<PersonSpawned>>,
+    children: Query<&Children>,
+    parts: Query<(Has<NotShadowCaster>, Has<ShadowTaken>), With<Mesh3d>>,
+) {
+    let Some(player) = players.iter().next() else {
+        return;
+    };
+    for (person, transform, mut resident) in &mut people {
+        let distance = transform.translation.distance(player.walker.feet);
+        let far = if resident.shadowless {
+            distance > SHADOW_NEAR
+        } else {
+            distance > SHADOW_FAR
+        };
+        if far == resident.shadowless {
+            continue;
+        }
+        resident.shadowless = far;
+        for part in children.iter_descendants(person) {
+            match parts.get(part) {
+                Ok((false, _)) if far => {
+                    commands.entity(part).insert((NotShadowCaster, ShadowTaken));
+                }
+                Ok((_, true)) if !far => {
+                    commands
+                        .entity(part)
+                        .remove::<(NotShadowCaster, ShadowTaken)>();
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 /// How a person at `feet`, facing by `facing`, turns their head towards `eyes`: to
 /// their left and downward, in radians. Nothing when the eyes are far off or behind.
 fn look(feet: Vec3, facing: Quat, eyes: Vec3) -> Vec2 {
@@ -442,6 +495,7 @@ mod tests {
             day: walks("walk", 0.0, 1.0, 0.0),
             pace: 1.25,
             lengths: Vec::new(),
+            shadowless: false,
         }
     }
 
@@ -517,6 +571,7 @@ mod tests {
             day: stands([1.0, 2.0], [0.0, 1.0], &["talk", "listen", "look"]),
             pace: 0.0,
             lengths: vec![4.0, 6.0, 5.0],
+            shadowless: false,
         };
         let talking = moment(&resident, 2.0);
         assert_eq!(
