@@ -26,12 +26,15 @@
               each one is to be checked and given its own reason, and until then the crate says so"
 )]
 mod cooked;
+mod village;
 
 use std::collections::BTreeMap;
 
 use ashlar_people::SocketId;
 /// Rigs, poses and clips, for a game that plays them on a spawned person.
 pub use ashlar_people_anim as anim;
+/// Places, routines and a day planned ahead: what a game's people do, and where.
+pub use ashlar_people_life as life;
 use bevy::{
     asset::embedded_asset,
     light::NotShadowCaster,
@@ -45,6 +48,7 @@ pub use cooked::{
     PeopleStores, PersonAsset, PersonFailed, PersonFile, PersonLoadError, PersonLoader,
     PersonSpawned, clip_of, cooked_clip, spawn_cooked, standard_of,
 };
+pub use village::{VILLAGE_EXTENSION, VillageAsset, VillageLoadError, VillageLoader};
 
 /// Extended PBR material pairing Bevy's [`StandardMaterial`] with our native
 /// WESL soft-diffuse, two-lobe-specular skin shader.
@@ -143,6 +147,8 @@ impl Plugin for AshlarPeoplePlugin {
         embedded_asset!(app, "cloth_sheen.wesl");
         app.init_asset::<PersonAsset>()
             .init_asset_loader::<PersonLoader>()
+            .init_asset::<VillageAsset>()
+            .init_asset_loader::<VillageLoader>()
             .add_plugins((
                 MaterialPlugin::<SkinMaterial>::default(),
                 MaterialPlugin::<HairMaterial>::default(),

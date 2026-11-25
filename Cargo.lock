@@ -477,7 +477,9 @@ version = "0.1.0"
 dependencies = [
  "ashlar-people",
  "ashlar-people-anim",
+ "ashlar-people-life",
  "bevy",
+ "ron",
  "thiserror 2.0.20",
 ]
 
@@ -503,6 +505,16 @@ dependencies = [
  "gltf",
  "gltf-json",
  "image",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "ashlar-people-life"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "ron",
+ "serde",
  "thiserror 2.0.20",
 ]
 

@@ -1,0 +1,364 @@
+use glam::Vec2;
+
+use super::*;
+use crate::village::Activity::{
+    Away, Browse, Chat, Chop, DrawWater, Eat, Guard, Hoe, Housework, Rest, Sell, Sit, Sleep,
+    Stretch, Sweep, Watch, Weed,
+};
+
+fn spot(at: [f32; 2], facing: [f32; 2], doing: &[Activity]) -> Spot {
+    Spot {
+        at,
+        facing,
+        doing: doing.to_vec(),
+    }
+}
+
+fn home(name: &str, node: u16, door: [f32; 2]) -> Place {
+    Place {
+        name: name.to_owned(),
+        node,
+        spots: vec![
+            spot(door, [0.0, 1.0], &[Sleep, Eat, Housework]),
+            spot(
+                [door[0] + 1.5, door[1] - 1.0],
+                [0.0, -1.0],
+                &[Sweep, Weed, Chop],
+            ),
+        ],
+    }
+}
+
+fn resident(name: &str, calling: &str, home: u16, work: &[u16], routine: Routine) -> Resident {
+    Resident {
+        name: name.to_owned(),
+        calling: calling.to_owned(),
+        home,
+        work: work.to_vec(),
+        pace: 1.2,
+        seed: u64::from(home) * 77 + 5,
+        routine,
+    }
+}
+
+/// A street running east with four houses on it, a well and a green north of it, a field
+/// to the south, a stall, a post at the east end, and the road out to the west.
+fn hamlet() -> Village {
+    Village {
+        seconds_per_hour: 60.0,
+        nodes: vec![
+            [-20.0, 0.0],
+            [0.0, 0.0],
+            [20.0, 0.0],
+            [40.0, 0.0],
+            [60.0, 0.0],
+            [20.0, 15.0],
+            [20.0, -18.0],
+        ],
+        ways: vec![[0, 1], [1, 2], [2, 3], [3, 4], [2, 5], [2, 6]],
+        places: vec![
+            home("the first house", 1, [0.0, 4.0]),
+            home("the second house", 1, [3.0, -4.0]),
+            home("the third house", 3, [40.0, 4.0]),
+            home("the fourth house", 3, [43.0, -4.0]),
+            Place {
+                name: "the well".to_owned(),
+                node: 5,
+                spots: vec![
+                    spot([19.0, 16.0], [1.0, 0.0], &[DrawWater]),
+                    spot([21.0, 16.0], [-1.0, 0.0], &[DrawWater]),
+                ],
+            },
+            Place {
+                name: "the green".to_owned(),
+                node: 5,
+                spots: vec![
+                    spot([24.0, 20.0], [1.0, 0.0], &[Chat, Rest, Watch]),
+                    spot([25.6, 20.0], [-1.0, 0.0], &[Chat, Rest, Watch]),
+                    spot([24.8, 21.4], [0.0, -1.0], &[Chat, Rest, Watch]),
+                    spot([28.0, 23.0], [0.0, -1.0], &[Sit]),
+                    spot([29.0, 23.0], [0.0, -1.0], &[Sit]),
+                ],
+            },
+            Place {
+                name: "the field".to_owned(),
+                node: 6,
+                spots: vec![
+                    spot([18.0, -22.0], [1.0, 0.0], &[Hoe, Weed, Stretch]),
+                    spot([24.0, -24.0], [-1.0, 0.0], &[Hoe, Weed, Stretch]),
+                ],
+            },
+            Place {
+                name: "the stall".to_owned(),
+                node: 2,
+                spots: vec![
+                    spot([22.0, 3.5], [0.0, -1.0], &[Sell, Sweep, Stretch]),
+                    spot([21.4, 2.0], [0.0, 1.0], &[Browse]),
+                    spot([22.8, 2.0], [0.0, 1.0], &[Browse]),
+                ],
+            },
+            Place {
+                name: "the east post".to_owned(),
+                node: 4,
+                spots: vec![spot([60.0, 1.5], [1.0, 0.0], &[Guard, Watch])],
+            },
+            Place {
+                name: "the road west".to_owned(),
+                node: 0,
+                spots: vec![spot([-20.0, 0.5], [1.0, 0.0], &[Away])],
+            },
+        ],
+        residents: vec![
+            resident("farmer", "farmer", 0, &[6], Routine::farmer()),
+            resident("villager", "villager", 1, &[], Routine::villager()),
+            resident("merchant", "merchant", 2, &[7], Routine::merchant()),
+            resident("guard", "guard", 3, &[8], Routine::guard()),
+            resident("elder", "elder", 1, &[], Routine::elder()),
+            resident("traveller", "traveller", 9, &[], Routine::traveller()),
+        ],
+    }
+}
+
+fn life() -> Life {
+    Life::new(hamlet()).expect("the hamlet is sound")
+}
+
+#[test]
+fn a_day_runs_from_waking_to_waking_without_a_gap_and_ends_where_it_began() {
+    let mut life = life();
+    for resident in 0..life.village().residents.len() {
+        for day in 1..=4 {
+            let noon = life.time_of(day, 12.0);
+            let plan = life.plan_at(resident, noon);
+            let first = plan.steps.first().expect("a day has steps");
+            let last = plan.steps.last().expect("a day has steps");
+            assert!(
+                (last.end - first.start - 24.0 * 60.0).abs() < 1e-6,
+                "a day is a day long"
+            );
+            for pair in plan.steps.windows(2) {
+                assert!((pair[0].end - pair[1].start).abs() < 1e-9, "no gap");
+                assert!(pair[0].end >= pair[0].start, "no step runs backwards");
+            }
+            let home = life.village().residents[resident].home;
+            assert_eq!(first.place(), home);
+            assert_eq!(last.place(), home);
+            assert!(matches!(last.doing(), Sleep | Away), "{:?}", last.doing());
+        }
+    }
+}
+
+#[test]
+fn nobody_jumps_and_nobody_walks_faster_than_their_pace() {
+    let mut life = life();
+    for resident in 0..life.village().residents.len() {
+        let pace = life.village().residents[resident].pace;
+        let mut before: Option<Moment> = None;
+        let mut time = life.time_of(1, 0.0);
+        let end = life.time_of(4, 0.0);
+        while time < end {
+            let now = life.moment(resident, time);
+            if let Some(before) = before {
+                let moved = now.at.distance(before.at);
+                assert!(
+                    moved <= pace * 0.25 * 1.05 + 1e-3,
+                    "{} moved {moved} m in a quarter second at {}",
+                    life.village().residents[resident].name,
+                    clock(life.hour_at(time)),
+                );
+                if now.seen && before.seen {
+                    let turned = before.facing.angle_to(now.facing).abs();
+                    assert!(
+                        turned < 1.3,
+                        "{} turned {turned} rad in a quarter second at {}: {before:?} then {now:?}",
+                        life.village().residents[resident].name,
+                        clock(life.hour_at(time)),
+                    );
+                }
+            }
+            before = Some(now);
+            time += 0.25;
+        }
+    }
+}
+
+#[test]
+fn the_same_village_gives_the_same_days_whoever_is_asked_first() {
+    let (mut one, mut other) = (life(), life());
+    let time = one.time_of(3, 15.0);
+    let people = one.village().residents.len();
+    let forwards: Vec<_> = (0..people).map(|r| one.plan_at(r, time)).collect();
+    let mut backwards: Vec<_> = (0..people).rev().map(|r| other.plan_at(r, time)).collect();
+    backwards.reverse();
+    assert_eq!(forwards, backwards);
+    // And a moment can be asked for out of order.
+    let late = one.moment(0, time + 5000.0);
+    let _ = one.moment(0, time - 5000.0);
+    assert_eq!(one.moment(0, time + 5000.0), late);
+}
+
+#[test]
+fn no_two_people_are_seen_standing_on_one_spot() {
+    let mut life = life();
+    let people = life.village().residents.len();
+    let mut time = life.time_of(1, 0.0);
+    let end = life.time_of(6, 0.0);
+    while time < end {
+        let standing: Vec<(usize, Moment)> = (0..people)
+            .map(|resident| (resident, life.moment(resident, time)))
+            .filter(|(_, moment)| moment.seen && moment.doing != Activity::Walk)
+            .collect();
+        for (at, (one, a)) in standing.iter().enumerate() {
+            for (other, b) in &standing[at + 1..] {
+                assert!(
+                    a.at.distance(b.at) > 0.5,
+                    "{one} and {other} share a spot at {}",
+                    clock(life.hour_at(time))
+                );
+            }
+        }
+        time += 7.0;
+    }
+}
+
+#[test]
+fn a_farmer_eats_and_no_two_days_are_the_same() {
+    let mut life = life();
+    let farmer = 0;
+    let mut days = Vec::new();
+    for day in 1..=5 {
+        let plan = life.plan_at(farmer, life.time_of(day, 12.0));
+        let meals = plan.steps.iter().filter(|step| step.doing() == Eat).count();
+        // A long spell in the field can run past the hour for one meal, never both.
+        assert!((1..=2).contains(&meals), "a farmer eats: {meals}");
+        days.push(life.diary(farmer, life.time_of(day, 12.0)));
+    }
+    days.dedup();
+    assert_eq!(days.len(), 5, "five days, each its own");
+}
+
+#[test]
+fn people_who_meet_face_one_another_and_take_turns() {
+    let mut life = life();
+    let people = life.village().residents.len();
+    let mut met = 0;
+    let mut time = life.time_of(1, 0.0);
+    let end = life.time_of(8, 0.0);
+    while time < end {
+        let company: Vec<Moment> = (0..people)
+            .map(|resident| life.moment(resident, time))
+            .filter(|moment| moment.voice != Voice::Alone)
+            .collect();
+        for moment in &company {
+            let others: Vec<&Moment> = company
+                .iter()
+                .filter(|other| other.place == moment.place && other.at != moment.at)
+                .collect();
+            assert!(!others.is_empty(), "company is more than one");
+            let speaking = company
+                .iter()
+                .filter(|m| m.place == moment.place && m.voice == Voice::Speaking)
+                .count();
+            assert_eq!(speaking, 1, "one speaks at a time");
+            let settled = |m: &Moment| m.into > 2.0 * TURN && m.left > 2.0 * TURN;
+            if settled(moment) && others.iter().all(|other| settled(other)) {
+                let centre = others.iter().map(|other| other.at).sum::<Vec2>()
+                    / f32::from(u8::try_from(others.len()).unwrap_or(u8::MAX));
+                let towards = (centre - moment.at).normalize();
+                assert!(moment.facing.dot(towards) > 0.99, "they face the others");
+            }
+            met += 1;
+        }
+        time += 11.0;
+    }
+    assert!(met > 20, "in a week people meet: {met}");
+}
+
+#[test]
+fn a_traveller_is_away_by_night_and_about_by_day() {
+    let mut life = life();
+    let traveller = 5;
+    let night = life.moment(traveller, life.time_of(2, 2.0));
+    assert_eq!((night.doing, night.seen), (Away, false));
+    let seen = (0..200)
+        .filter(|&minute| {
+            let time = life.time_of(2, 9.0) + f64::from(minute) * 2.5;
+            life.moment(traveller, time).seen
+        })
+        .count();
+    assert!(seen > 150, "a traveller is in the village by day: {seen}");
+}
+
+#[test]
+fn a_day_reads_as_a_diary() {
+    let mut life = life();
+    let time = life.time_of(1, 12.0);
+    let diary = life.diary(0, time);
+    assert!(
+        diary[0].starts_with("05:15 about the house at the first house"),
+        "{diary:?}"
+    );
+    assert!(
+        diary
+            .iter()
+            .any(|line| line.contains("hoeing at the field")),
+        "{diary:?}"
+    );
+    assert!(diary.last().is_some_and(|line| line.contains("asleep")));
+    assert_eq!(clock(6.5), "06:30");
+    assert_eq!(clock(23.999), "23:59");
+    let about = life.about(0, life.time_of(1, 2.0));
+    assert_eq!(about, "asleep at the first house");
+}
+
+#[test]
+fn a_village_that_does_not_hold_together_is_refused() {
+    let mut cut = hamlet();
+    cut.ways.retain(|way| *way != [2, 6]);
+    assert!(matches!(Life::new(cut), Err(VillageError::NoWay { .. })));
+
+    let mut homeless = hamlet();
+    homeless.residents[0].home = 4;
+    assert!(matches!(
+        Life::new(homeless),
+        Err(VillageError::Resident(_))
+    ));
+
+    let mut nowhere = hamlet();
+    nowhere.places[4].spots.clear();
+    assert_eq!(
+        Life::new(nowhere).err(),
+        Some(VillageError::Empty("the well".to_owned()))
+    );
+
+    let mut lost = hamlet();
+    lost.residents[2].work = vec![40];
+    assert!(matches!(
+        Life::new(lost),
+        Err(VillageError::Index {
+            kind: "place",
+            index: 40,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn a_village_is_written_and_read_as_text() {
+    let village = hamlet();
+    let text = ron::ser::to_string(&village).expect("it writes");
+    let read: Village = ron::from_str(&text).expect("it reads");
+    assert_eq!(read, village);
+}
+
+#[test]
+#[ignore = "prints a day of everybody's, to read"]
+fn print_a_day() {
+    let mut life = life();
+    for resident in 0..life.village().residents.len() {
+        println!("== {}", life.village().residents[resident].name);
+        for line in life.diary(resident, life.time_of(2, 12.0)) {
+            println!("  {line}");
+        }
+    }
+}
