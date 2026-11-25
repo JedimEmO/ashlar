@@ -210,27 +210,31 @@ pub fn tour() -> Vec<Shot> {
     shots
 }
 
-/// The stills of the settlement's people: the three in talk on the green, a walker
-/// on the road from a few steps behind, and the road with whoever is on it.
+/// The stills of the settlement's people: the stall and the green in the morning, the
+/// watchman coming in along the road, and the clerk on the path up to the green.
 ///
-/// The people are where the clock has them when a still is taken, which is the same
+/// The people are where their day has them at the hour of a still, which is the same
 /// place each time. Without the body pack the content step cooks nobody, and these
 /// are stills of an empty green and an empty road.
 #[must_use]
 pub fn people_tour() -> Vec<Shot> {
     let base = Shot::spawn();
-    let shot = |name: &str, at: [f32; 2], yaw: f32, hour: f32| Shot {
+    let towards = |name: &str, at: [f32; 2], to: [f32; 2], hour: f32| Shot {
         name: name.into(),
         at,
-        yaw: yaw.to_radians(),
+        yaw: facing(to[0] - at[0], to[1] - at[1]),
         pitch: (-4.0_f32).to_radians(),
         hour,
         ..base.clone()
     };
     vec![
-        shot("people-green", [33.4, 73.0], 180.0, 15.0),
-        shot("people-road", [4.5, 62.6], -115.0, 16.0),
-        shot("people-street", [44.0, 60.6], -90.0, 15.0),
+        // Twenty past nine: the stall has its keeper and two who look it over, and the
+        // elder has a bench.
+        towards("people-green", [37.5, 77.5], [30.0, 85.0], 9.3),
+        // Just after eleven the watchman comes in off the west road.
+        towards("people-road", [10.5, 63.0], [5.0, 65.3], 11.05),
+        // Half past four: the clerk on the path up to the green.
+        towards("people-street", [45.6, 61.4], [44.3, 66.0], 16.5),
     ]
 }
 

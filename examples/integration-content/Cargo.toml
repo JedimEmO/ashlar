@@ -45,6 +45,8 @@ ashlar-organic.workspace = true
 ashlar-people.workspace = true
 ashlar-people-bake.workspace = true
 ashlar-people-cast.workspace = true
+ashlar-people-life.workspace = true
+ron.workspace = true
 blake3.workspace = true
 serde_json.workspace = true
 ashlar-showcase.workspace = true
@@ -56,8 +58,6 @@ ashlar-world.workspace = true
 anyhow.workspace = true
 
 [dev-dependencies]
-# The cooked world's test reads the written material library back.
-ron.workspace = true
 
 [lints]
 workspace = true

@@ -684,6 +684,20 @@ impl CollisionWorld {
     /// Terrain is marched in 5 cm steps and the crossing bisected four times,
     /// to about 3 mm. A ray that starts inside a shape meets it at once.
     pub fn cast_ray(&self, from: Vec3, direction: Vec3, max: f32) -> Option<RayHit> {
+        self.cast(from, direction, max, true)
+    }
+
+    /// The floor under `(x, z)` near the height `near`: the top of whatever stands still
+    /// there, a slab or a step or the ground, found from 1.2 m above `near` down to
+    /// 0.4 m below it. Moving shapes are passed through, so a person can ask for the
+    /// floor under their own feet.
+    pub fn floor_near(&self, x: f32, z: f32, near: f32) -> Option<f32> {
+        let from = Vec3::new(x, near + 1.2, z);
+        self.cast(from, Vec3::NEG_Y, 1.6, false)
+            .map(|hit| hit.point.y)
+    }
+
+    fn cast(&self, from: Vec3, direction: Vec3, max: f32, moving: bool) -> Option<RayHit> {
         let direction = direction.normalize_or_zero();
         if direction == Vec3::ZERO || max.is_nan() || max <= 0.0 || !from.is_finite() {
             return None;
@@ -730,8 +744,10 @@ impl CollisionWorld {
                 );
             }
         }
-        for (shape, bounds, owner) in &self.moving {
-            meet(shape, *bounds, *owner, None, HitKind::Moving, &mut limit);
+        if moving {
+            for (shape, bounds, owner) in &self.moving {
+                meet(shape, *bounds, *owner, None, HitKind::Moving, &mut limit);
+            }
         }
         if let Some(terrain) = self.march_terrain(from, direction, limit) {
             best = Some(terrain);

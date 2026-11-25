@@ -345,30 +345,6 @@ fn the_game_and_the_content_agree_on_their_landmarks() {
     );
     pair(landmarks::SPAWN, settlement::SPAWN, "SPAWN");
     pair(landmarks::BRIDGE, settlement::BRIDGE, "BRIDGE");
-    // The people the game gives a day to are the people the content step cooks, and
-    // each one's file holds every clip their day plays.
-    let cooked = integration_content::people::VILLAGERS;
-    assert_eq!(integration_game::people::CAST.len(), cooked.len());
-    for (name, day) in integration_game::people::CAST {
-        let villager = cooked
-            .iter()
-            .find(|villager| villager.name == name)
-            .unwrap_or_else(|| panic!("the content step cooks no `{name}`"));
-        assert_eq!(
-            integration_game::people::asset_path(name),
-            integration_content::people::asset_path(name)
-        );
-        for clip in day.clips() {
-            assert!(
-                villager.takes.contains(&clip),
-                "`{name}` plays `{clip}` and is cooked without it"
-            );
-        }
-    }
-    // The road the settlement's people walk is the content step's walk along it.
-    for (index, point) in landmarks::ROAD.into_iter().enumerate() {
-        pair(point, settlement::WALK[index + 1], "ROAD");
-    }
     close(
         landmarks::BRIDGE_DECK,
         settlement::BRIDGE_DECK,
@@ -423,6 +399,42 @@ fn the_game_and_the_content_agree_on_their_landmarks() {
         f64::from(spec.stream_unload_distance),
         "the spec's unload distance",
     );
+}
+
+/// The game looks for the village and its people where the content step writes them,
+/// and whatever a person does, the last clip the game would put them in is one every
+/// villager is cooked with.
+#[test]
+fn the_game_and_the_content_agree_on_their_people() {
+    assert_eq!(
+        integration_game::people::VILLAGE,
+        integration_content::village::VILLAGE_FILE
+    );
+    for villager in integration_content::people::VILLAGERS {
+        assert_eq!(
+            integration_game::people::asset_path(villager.name),
+            integration_content::people::asset_path(villager.name)
+        );
+    }
+    let village = integration_content::village::village(|_| 1.2);
+    for resident in &village.residents {
+        for task in &resident.routine.tasks {
+            for voice in [
+                ashlar_people_life::Voice::Alone,
+                ashlar_people_life::Voice::Speaking,
+                ashlar_people_life::Voice::Listening,
+            ] {
+                let last = integration_game::people::clips_for(task.doing, voice)
+                    .last()
+                    .expect("never empty");
+                assert!(
+                    integration_content::people::STANDING.contains(last),
+                    "`{}` falls back on `{last}`, which nobody is cooked with",
+                    resident.name
+                );
+            }
+        }
+    }
 }
 
 #[test]

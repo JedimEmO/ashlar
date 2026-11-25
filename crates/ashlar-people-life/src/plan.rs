@@ -8,7 +8,7 @@
 //! The plan is a function of the village, the person and the number of the day. Nothing
 //! that happens in play changes it.
 
-use std::{collections::HashMap, rc::Rc};
+use std::{collections::HashMap, sync::Arc};
 
 use glam::Vec2;
 
@@ -139,7 +139,7 @@ struct Choice {
 /// Every plan made so far, and what it takes to make another.
 pub(crate) struct Planner {
     pub(crate) ways: Ways,
-    plans: HashMap<(usize, i64), Rc<Plan>>,
+    plans: HashMap<(usize, i64), Arc<Plan>>,
 }
 
 impl Planner {
@@ -156,12 +156,12 @@ impl Planner {
     }
 
     /// The plan of `resident` for their day number `day`.
-    pub(crate) fn plan(&mut self, village: &Village, resident: usize, day: i64) -> Rc<Plan> {
+    pub(crate) fn plan(&mut self, village: &Village, resident: usize, day: i64) -> Arc<Plan> {
         if let Some(plan) = self.plans.get(&(resident, day)) {
-            return Rc::clone(plan);
+            return Arc::clone(plan);
         }
-        let plan = Rc::new(self.make(village, resident, day));
-        self.plans.insert((resident, day), Rc::clone(&plan));
+        let plan = Arc::new(self.make(village, resident, day));
+        self.plans.insert((resident, day), Arc::clone(&plan));
         plan
     }
 
@@ -223,7 +223,8 @@ impl Planner {
     fn walk_between(&self, village: &Village, from: (u16, u16), to: (u16, u16), lane: f32) -> Walk {
         let end = |(place, spot): (u16, u16)| {
             let place = &village.places[usize::from(place)];
-            (Vec2::from(place.spots[usize::from(spot)].at), place.node)
+            let spot = &place.spots[usize::from(spot)];
+            (Vec2::from(spot.at), spot.node.unwrap_or(place.node))
         };
         self.ways.walk(end(from), end(to), lane)
     }

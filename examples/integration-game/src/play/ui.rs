@@ -366,6 +366,7 @@ fn act_hint(
         Some(Act::Search) => vec![use_key("Search")],
         Some(Act::Read(_)) => vec![use_key("Read")],
         Some(Act::Take(_)) => vec![use_key("Take")],
+        Some(Act::Ask) => vec![use_key("Ask")],
         None => Vec::new(),
     }
 }

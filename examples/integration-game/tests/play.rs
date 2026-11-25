@@ -1502,3 +1502,39 @@ fn a_lantern_lights_and_swaps_to_its_lit_file() {
     );
     assert!(said(&app).contains(&"You light the lantern.".to_owned()));
 }
+
+#[test]
+fn a_person_under_the_crosshair_is_asked_what_they_are_about() {
+    use integration_game::{colliders::Bystanders, people::Resident, walk::Shape};
+    let mut app = app();
+    ground(&mut app);
+    player(&mut app, [0.0, 0.0], 0.0);
+    let mut resident = Resident::new(0, "smallholder".to_owned());
+    resident.about = "hoeing at the field".to_owned();
+    resident.then = Some("the well".to_owned());
+    let person = app
+        .world_mut()
+        .spawn((Name::new("road-farmer"), resident, Transform::default()))
+        .id();
+    // The people's own system is not in this app: their capsule is put by hand, a
+    // metre and a half ahead.
+    app.insert_resource(Bystanders(vec![(
+        person.to_bits(),
+        Shape::Round {
+            a: Vec3::new(0.0, 0.36, -1.5),
+            b: Vec3::new(0.0, 1.45, -1.5),
+            radius: 0.26,
+        },
+    )]));
+    run(&mut app, 3);
+    let (entity, name, act, ..) = target(&app).expect("the person is under the crosshair");
+    assert_eq!(
+        (entity, name.as_str(), act),
+        (person, "Smallholder", Some(Act::Ask))
+    );
+    tap(&mut app, KeyCode::KeyE);
+    assert_eq!(
+        said(&app),
+        ["The smallholder is hoeing at the field. The well next."]
+    );
+}

@@ -7,11 +7,7 @@ use crate::village::Activity::{
 };
 
 fn spot(at: [f32; 2], facing: [f32; 2], doing: &[Activity]) -> Spot {
-    Spot {
-        at,
-        facing,
-        doing: doing.to_vec(),
-    }
+    Spot::new(at, facing, doing)
 }
 
 fn home(name: &str, node: u16, door: [f32; 2]) -> Place {
@@ -56,6 +52,7 @@ fn hamlet() -> Village {
             [20.0, -18.0],
         ],
         ways: vec![[0, 1], [1, 2], [2, 3], [3, 4], [2, 5], [2, 6]],
+        narrows: Vec::new(),
         places: vec![
             home("the first house", 1, [0.0, 4.0]),
             home("the second house", 1, [3.0, -4.0]),
@@ -309,6 +306,15 @@ fn a_day_reads_as_a_diary() {
     assert_eq!(clock(23.999), "23:59");
     let about = life.about(0, life.time_of(1, 2.0));
     assert_eq!(about, "asleep at the first house");
+    // Asleep before the day has begun, a farmer's next place is in the next plan: none
+    // is named. At the well in the morning, the field is.
+    let start = life.time_of(1, 5.25);
+    let at_the_well = (0..2000)
+        .map(|second| start + f64::from(second))
+        .find(|&time| life.moment(0, time).doing == DrawWater)
+        .expect("a farmer draws water in the morning");
+    let then = life.then(0, at_the_well).expect("the day goes on");
+    assert_eq!(life.village().places[usize::from(then)].name, "the field");
 }
 
 #[test]

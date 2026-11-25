@@ -144,6 +144,8 @@ pub enum Act {
     Read(TextId),
     /// A loose thing that can be carried: take it as this item.
     Take(ItemId),
+    /// A person: ask what they are about.
+    Ask,
 }
 
 /// A thing the crosshair can be on.

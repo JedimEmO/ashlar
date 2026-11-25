@@ -13,6 +13,8 @@ const HEADING_REACH: f32 = 0.45;
 #[derive(Clone, Debug)]
 pub(crate) struct Ways {
     nodes: Vec<Vec2>,
+    /// Whether a walker goes straight over each node.
+    narrow: Vec<bool>,
     /// `next[a * n + b]`: the node after `a` on the way to `b`, or `u16::MAX` for none.
     next: Vec<u16>,
 }
@@ -63,7 +65,17 @@ impl Ways {
                 }
             }
         }
-        Ok(Self { nodes, next })
+        let mut narrow = vec![false; n];
+        for &node in &village.narrows {
+            if let Some(narrow) = narrow.get_mut(usize::from(node)) {
+                *narrow = true;
+            }
+        }
+        Ok(Self {
+            nodes,
+            narrow,
+            next,
+        })
     }
 
     /// Whether `to` can be reached from `from`.
@@ -73,32 +85,38 @@ impl Ways {
 
     /// The walk from a spot at one node to a spot at another, keeping `aside` metres to the right.
     pub(crate) fn walk(&self, from: (Vec2, u16), to: (Vec2, u16), aside: f32) -> Walk {
-        let mut line = vec![from.0];
+        // Each point of the line, and how far to its right the walker keeps there.
+        let mut line = vec![(from.0, 0.0)];
         if from.1 != to.1 && self.joined(from.1, to.1) {
             let n = self.nodes.len();
             let mut node = from.1;
-            line.push(self.nodes[usize::from(node)]);
-            while node != to.1 {
+            loop {
+                let keep = if self.narrow[usize::from(node)] {
+                    0.0
+                } else {
+                    aside
+                };
+                line.push((self.nodes[usize::from(node)], keep));
+                if node == to.1 {
+                    break;
+                }
                 node = self.next[usize::from(node) * n + usize::from(to.1)];
-                line.push(self.nodes[usize::from(node)]);
             }
         }
-        line.push(to.0);
+        line.push((to.0, 0.0));
         // A spot can lie past its node on the way: the walk would go to the node and
-        // double back. The node is left out, and the walk goes straight to the next.
-        while line.len() > 2 && doubles_back(line[0], line[1], line[2]) {
+        // double back. The node is left out, and the walk goes straight to the next. A
+        // narrow node is never left out: it is a gate or a door, and has to be gone through.
+        while line.len() > 2 && line[1].1 > 0.0 && doubles_back(line[0].0, line[1].0, line[2].0) {
             line.remove(1);
         }
-        while line.len() > 2
-            && doubles_back(
-                line[line.len() - 1],
-                line[line.len() - 2],
-                line[line.len() - 3],
-            )
-        {
+        while line.len() > 2 && line[line.len() - 2].1 > 0.0 && {
+            let last = line.len() - 1;
+            doubles_back(line[last].0, line[last - 1].0, line[last - 2].0)
+        } {
             line.remove(line.len() - 2);
         }
-        Walk::along(&keep_right(&line, aside))
+        Walk::along(&keep_right(&line))
     }
 }
 
@@ -115,35 +133,36 @@ fn doubles_back(a: Vec2, b: Vec2, c: Vec2) -> bool {
     (b - a).normalize_or_zero().dot((c - b).normalize_or_zero()) < -0.2
 }
 
-/// `line` with every point but its ends moved `aside` metres to the right of the way it
-/// is walked. The ends are where a person stands, and stay.
-fn keep_right(line: &[Vec2], aside: f32) -> Vec<Vec2> {
+/// `line` with each point moved to the right of the way it is walked by the metres
+/// that go with it. The ends are where a person stands, and stay.
+fn keep_right(line: &[(Vec2, f32)]) -> Vec<Vec2> {
     let right = |a: Vec2, b: Vec2| {
         let along = (b - a).normalize_or_zero();
         // The right of a heading `(x, z)` seen from above is `(-z, x)`.
         Vec2::new(-along.y, along.x)
     };
     let mut out = Vec::with_capacity(line.len());
-    for (at, &point) in line.iter().enumerate() {
+    for (at, &(point, keep)) in line.iter().enumerate() {
         if at == 0 || at + 1 == line.len() {
             out.push(point);
             continue;
         }
-        let before = right(line[at - 1], point);
-        let after = right(point, line[at + 1]);
-        // Next to an end the aside follows the way alone, not the step off it to a spot.
+        let before = right(line[at - 1].0, point);
+        let after = right(point, line[at + 1].0);
+        // Next to an end the walker keeps right of the way alone, not of the step off it
+        // to a spot.
         let side = if at == 1 && at + 2 < line.len() {
             after
         } else if at + 2 == line.len() && at > 1 {
             before
         } else {
             // The mitre: the point both lanes pass through. Round a hairpin it runs
-            // away, so it is held to twice the aside.
+            // away, so it is held to twice the lane.
             let sum = before + after;
             let reach = (1.0 + before.dot(after)).max(0.5);
             sum / reach
         };
-        out.push(point + side * aside);
+        out.push(point + side * keep);
     }
     out.dedup_by(|a, b| a.distance(*b) < 1e-3);
     out
@@ -234,6 +253,7 @@ mod tests {
                 [50.0, 50.0],
             ],
             ways: vec![[0, 1], [1, 2], [2, 3]],
+            narrows: Vec::new(),
             places: Vec::new(),
             residents: Vec::new(),
         }
@@ -260,6 +280,16 @@ mod tests {
         let midway = walk.at(6.0);
         assert!((midway.y - 1.0).abs() < 0.05, "{midway}");
         assert!(walk.heading(6.0).x > 0.99);
+
+        let mut gated = square();
+        gated.narrows = vec![1];
+        let ways = Ways::of(&gated).expect("the ways are sound");
+        let through = ways.walk((from, 0), (to, 2), 1.0);
+        assert!(
+            through.points().contains(&Vec2::new(10.0, 0.0)),
+            "a narrow node is gone straight over: {:?}",
+            through.points()
+        );
     }
 
     #[test]

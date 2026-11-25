@@ -51,6 +51,8 @@ path = "src/bin/slice-stats.rs"
 # asks for Bevy's default set.
 [dev-dependencies]
 integration-game = { path = "../../examples/integration-game" }
+# The landmark test holds the game's clips against the village's routines.
+ashlar-people-life.workspace = true
 
 [lints]
 workspace = true

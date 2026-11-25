@@ -50,6 +50,12 @@ pub const WELL: [f64; 2] = [GREEN[0] - 4.0, GREEN[1] - 3.0];
 pub const STALL: [f64; 2] = [GREEN[0] - 7.0, GREEN[1] + 4.0];
 /// See [`WELL`].
 pub const NOTICE_BOARD: [f64; 2] = [43.0, 64.5];
+/// The field's rows, each the world `z` of the middle of its beds, south to north.
+pub const FIELD_ROWS: [f64; 3] = [72.1, 74.5, 76.9];
+/// The world `x` of the middle of each bed of a row, west to east.
+pub const FIELD_BEDS: [f64; 3] = [70.4, 73.0, 75.6];
+/// A bed of the field: its length along the row and its width, metres.
+pub const FIELD_BED: [f64; 2] = [2.4, 1.0];
 
 /// What the common and the streets are, as the content step cooks them.
 #[derive(Clone, Debug)]
@@ -454,6 +460,41 @@ fn street_things(
         ));
     }
     out.extend(roadside(world, &parcels));
+    out.extend(field(world, &parcels));
+    out
+}
+
+/// The smallholder's field, east of the yard: three rows of three beds running east,
+/// with a strip to walk between the rows, and a scarecrow at its east end. A bed that
+/// would stand on a trunk is left out.
+fn field(
+    world: &GeneratedWorld,
+    parcels: &[Vec<[f64; 2]>],
+) -> Vec<(String, &'static str, ThingRequest, [f64; 2], f64)> {
+    let mut out = Vec::new();
+    for (row, z) in FIELD_ROWS.into_iter().enumerate() {
+        for (bed, x) in FIELD_BEDS.into_iter().enumerate() {
+            let at = [x, z];
+            if !clear(world, at, 1.3, parcels) {
+                continue;
+            }
+            let name = format!("field-bed-{row}-{bed}");
+            let request = ThingRequest::seeded(ashlar_things::fnv1a(&format!("street/{name}")))
+                .with_param("length", Value::Float(FIELD_BED[0]))
+                .with_param("width", Value::Float(FIELD_BED[1]));
+            out.push((name, "village:garden-bed", request, at, 0.0));
+        }
+    }
+    let scarecrow = [FIELD_BEDS[2] + 2.6, FIELD_ROWS[1]];
+    if clear(world, scarecrow, 0.6, parcels) {
+        out.push((
+            "field-scarecrow".into(),
+            "village:scarecrow",
+            ThingRequest::seeded(ashlar_things::fnv1a("street/field-scarecrow")),
+            scarecrow,
+            facing(DVec2::new(-1.0, 0.0)),
+        ));
+    }
     out
 }
 

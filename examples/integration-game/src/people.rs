@@ -1,34 +1,35 @@
-//! People in the settlement: a few who walk the road and a few who stand on the green.
+//! People in the settlement, and what they do all day.
 //!
-//! The content step cooks each person to a `.person` file, and this module loads the
-//! files and gives each person a day. A person whose file is not there, because the
-//! content step had no body pack to make people from, is left out and logged once.
+//! The content step cooks each person to a `.person` file and writes the village they
+//! live in: its places, the ways between them, and each person's home, work and routine.
+//! This module loads both. `ashlar_people_bevy::life` plans every person's day ahead
+//! from the village, and each frame a person is put where their plan has them at the
+//! hour the sky's clock shows, in the clip that goes with what they are doing.
 //!
-//! Where a person is and what they are doing is a function of [`AshlarClock`] alone, so
-//! a still taken at one moment shows the same street every time it is taken.
+//! So where a person is, is a function of the day and the hour. The clock can be moved
+//! an hour and everybody is where they would have been, and a still taken at one hour
+//! shows the same street every time. The one thing that is not in the plan is the
+//! player: a walker stops for a player who stands in their way, and makes the time up.
+//!
+//! Without the files, because the content step had no body pack to make people from,
+//! the street is empty and the game says so once.
 
 use std::f32::consts::TAU;
 
-use ashlar_bevy::prelude::{AshlarClock, MapCopy};
+use ashlar_bevy::prelude::{AshlarClock, AshlarJoint, MapCopy};
 use ashlar_people_bevy::{
     AshlarPeoplePlugin, Leaving, PersonAnimation, PersonClips, PersonFailed, PersonFile,
-    PersonSpawned,
+    PersonSpawned, VillageAsset,
+    life::{Activity, Life, Moment, SAY, Voice},
 };
 use bevy::{image::CompressedImageFormatSupport, light::NotShadowCaster, prelude::*};
 
 use crate::{
     colliders::{Bystanders, Collisions, Player},
     hud::{self, Loading},
-    landmarks,
+    sky::DayCycle,
     walk::Shape,
 };
-
-/// How far to the right of the road's centreline a person walks, metres.
-const KEEP_RIGHT: f32 = 1.05;
-/// Seconds a person stands at each end of their walk before turning back.
-const PAUSE: f32 = 9.0;
-/// Seconds over which a person turns round at the end of their walk.
-const TURN: f32 = 1.2;
 
 /// How wide a person is to the walker: the radius of the capsule that stands for them.
 const GIRTH: f32 = 0.26;
@@ -52,113 +53,37 @@ const EYES: f32 = 1.55;
 /// Seconds over which a person changes from one clip to the next.
 const FADE: f32 = 0.45;
 
-/// Who lives here: the name of their cooked file and what they do all day.
-pub const CAST: [(&str, Day); 8] = [
-    ("road-farmer", walks("stroll", 0.02, 0.55, 0.0)),
-    ("road-villager", walks("walk-elegant", 0.10, 0.80, 31.0)),
-    ("road-merchant", walks("walk", 0.30, 0.95, 12.0)),
-    ("road-traveller", walks("walk", 0.00, 1.00, 55.0)),
-    ("road-guard", walks("stroll", 0.45, 0.98, 70.0)),
-    // Three on the green, on the grass before the well: two in talk and one who watches.
-    (
-        "green-villager",
-        stands(
-            [32.5, 76.1],
-            [0.9, 0.6],
-            &["talk", "listen", "hands-on-hips", "talk", "look"],
-        ),
-    ),
-    (
-        "green-elder",
-        stands(
-            [34.2, 76.4],
-            [-0.8, 0.3],
-            &["listen", "talk", "idle", "listen", "wave"],
-        ),
-    ),
-    (
-        "green-farmer",
-        stands([33.4, 77.2], [0.0, -1.0], &["arms-crossed", "look", "idle"]),
-    ),
-];
+/// A walker stops for a player this near the ground just ahead of them, metres.
+const WAY_CLEAR: f32 = 0.85;
+/// How far ahead of their feet that ground is.
+const WAY_AHEAD: f32 = 0.7;
+/// How much faster than their pace a walker who is behind their day walks.
+const HURRY: f32 = 0.15;
+/// How many seconds of a stay a person who is behind gives up each second.
+const CUT_SHORT: f32 = 3.0;
 
-const fn walks(gait: &'static str, from: f32, to: f32, start: f32) -> Day {
-    Day::Walks {
-        gait,
-        from,
-        to,
-        start,
-    }
-}
+/// The village's file, relative to the game's assets.
+pub const VILLAGE: &str = "people/hamlet.village.ron";
 
-const fn stands(at: [f32; 2], facing: [f32; 2], acts: &'static [&'static str]) -> Day {
-    Day::Stands { at, facing, acts }
-}
-
-/// What a person does.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Day {
-    /// Walks the road between two points, each a share of its length, to and fro.
-    /// `start` shifts their day, in seconds, so they are not all in step.
-    Walks {
-        /// The clip they walk in.
-        gait: &'static str,
-        /// Where the walk starts, as a share of the road's length.
-        from: f32,
-        /// Where it turns back.
-        to: f32,
-        /// How far into their day they are when the clock starts, in seconds.
-        start: f32,
-    },
-    /// Stands at a place, facing a direction given as `[x, z]`, and goes through `acts`,
-    /// a list of clips, one after another and round again.
-    Stands {
-        /// Where, as `[x, z]`.
-        at: [f32; 2],
-        /// Which way they face.
-        facing: [f32; 2],
-        /// The clips they go through.
-        acts: &'static [&'static str],
-    },
-}
-
-/// A person of the settlement, on their root entity.
-#[derive(Component, Clone, Debug)]
-struct Resident {
-    day: Day,
-    /// Metres a second their walk clip covers, once they have one.
-    pace: f32,
-    /// How long each of a stander's acts lasts on their own skeleton, in seconds.
-    lengths: Vec<f32>,
-    /// Whether they are far enough off that their shadow has been taken away.
-    shadowless: bool,
-}
-
-/// On a part whose shadow was taken away for distance, so it can be given back.
-#[derive(Component, Clone, Copy, Debug)]
-struct ShadowTaken;
-
-/// What a person is doing at one moment.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Moment {
-    at: Vec2,
-    facing: Vec2,
-    clip: &'static str,
-    /// Seconds into the clip.
-    into: f32,
-    /// The clip they are changing out of: its name, the time into it and how far the
-    /// change has gone, 0 to 1.
-    leaving: Option<(&'static str, f32, f32)>,
-}
-
-impl Day {
-    /// The clips this day plays, which the person's file has to hold.
-    #[must_use]
-    pub fn clips(&self) -> Vec<&'static str> {
-        match self {
-            Self::Stands { acts, .. } => acts.to_vec(),
-            Self::Walks { gait, .. } => vec![gait, "idle"],
-        }
+/// The clips a person can be in for what they are doing, the likeliest first. A person
+/// plays the first they were cooked with, and stands idle when they have none.
+#[must_use]
+pub const fn clips_for(doing: Activity, voice: Voice) -> &'static [&'static str] {
+    match (doing, voice) {
+        (Activity::Chat | Activity::Sell | Activity::Browse, Voice::Speaking) => &["talk"],
+        (Activity::Chat | Activity::Sell | Activity::Browse, Voice::Listening) => &["listen"],
+        (Activity::Sell, Voice::Alone) => &["hands-on-hips", "idle"],
+        (Activity::Chat | Activity::Browse | Activity::Watch, _) => &["look", "idle"],
+        (Activity::Rest | Activity::Guard, _) => &["arms-crossed", "idle"],
+        (Activity::DrawWater, _) => &["draw-water", "hands-on-hips"],
+        (Activity::Hoe, _) => &["hoe", "hands-on-hips"],
+        (Activity::Weed, _) => &["weed", "look"],
+        (Activity::Sweep, _) => &["sweep", "look"],
+        (Activity::Chop, _) => &["chop", "hands-on-hips"],
+        (Activity::Hammer, _) => &["hammer", "hands-on-hips"],
+        (Activity::Stretch, _) => &["stretch", "hands-on-hips"],
+        (Activity::Sit, _) => &["sit", "arms-crossed", "idle"],
+        _ => &["idle"],
     }
 }
 
@@ -180,68 +105,199 @@ pub fn bc_asset_path(name: &str) -> String {
 #[derive(Component, Clone, Copy, Debug)]
 struct BlockCompressedCopy;
 
+/// The village and the days of its people.
+#[derive(Resource, Default)]
+pub struct Hamlet {
+    file: Option<Handle<VillageAsset>>,
+    /// The village's life, once its file has loaded and checked.
+    pub life: Option<Life>,
+    /// Whether the file was looked for and found wanting, so nobody is waited for.
+    empty: bool,
+}
+
+impl Hamlet {
+    /// Seconds since the first midnight at the hour the sky's clock shows.
+    #[must_use]
+    pub fn now(&self, day: &DayCycle) -> Option<f64> {
+        self.life
+            .as_ref()
+            .map(|life| life.time_of(day.day, day.hour))
+    }
+}
+
+/// A person of the settlement, on their root entity.
+#[derive(Component, Clone, Debug)]
+pub struct Resident {
+    /// Which of the village's residents they are.
+    pub index: usize,
+    /// The clip they walk in, once they have been spawned: the one that travels.
+    gait: Option<String>,
+    /// Seconds they are behind their day, for having stopped for the player.
+    behind: f32,
+    /// How far they have gone from walking to standing still in the player's way, 0 to 1.
+    stopped: f32,
+    /// Whether they are far enough off that their shadow has been taken away.
+    shadowless: bool,
+    /// What they are, in a word: "smallholder".
+    pub calling: String,
+    /// What they are about, in words, for whoever asks.
+    pub about: String,
+    /// Where they go next, in words, when they go anywhere.
+    pub then: Option<String>,
+}
+
+impl Resident {
+    /// The village's resident number `index`, a `calling` by trade, with no clips yet and
+    /// nothing known of their day.
+    #[must_use]
+    pub const fn new(index: usize, calling: String) -> Self {
+        Self {
+            index,
+            gait: None,
+            behind: 0.0,
+            stopped: 0.0,
+            shadowless: false,
+            calling,
+            about: String::new(),
+            then: None,
+        }
+    }
+
+    /// What is said of them to a player who asks: "The smallholder is hoeing at the
+    /// field. The well next."
+    #[must_use]
+    pub fn said(&self) -> String {
+        let mut said = format!("The {} is {}.", self.calling, self.about);
+        if let Some(then) = &self.then {
+            let mut then = then.clone();
+            if let Some(first) = then.get_mut(..1) {
+                first.make_ascii_uppercase();
+            }
+            said.push_str(&format!(" {then} next."));
+        }
+        said
+    }
+
+    /// What a label calls them: "Smallholder".
+    #[must_use]
+    pub fn title(&self) -> String {
+        let mut title = self.calling.clone();
+        if let Some(first) = title.get_mut(..1) {
+            first.make_ascii_uppercase();
+        }
+        title
+    }
+}
+
+/// On a part whose shadow was taken away for distance, so it can be given back.
+#[derive(Component, Clone, Copy, Debug)]
+struct ShadowTaken;
+
 /// Adds the settlement's people.
 pub fn plugin(app: &mut App) {
     app.add_plugins(AshlarPeoplePlugin)
         .init_resource::<Bystanders>()
-        .add_systems(Startup, call_people)
+        .init_resource::<Hamlet>()
+        .add_systems(Startup, call_village)
         .add_systems(
             Update,
             (
+                call_people,
                 fall_back_to_plain,
-                learn_clips,
+                learn_gait,
                 hold_loading
                     .after(hud::check_loading)
                     .before(crate::colliders::drive_walker),
                 live.after(crate::colliders::drive_walker),
                 far_shadows.after(live),
+                hold_doors.after(live),
             ),
         );
 }
 
-/// Asks for every person's file. Each stays out of sight until their day places them.
+/// Asks for the village's file. Natively the file is there or not, and asking first
+/// keeps the asset server from logging a missing one; in a browser a request is the
+/// only way to know.
+fn call_village(mut hamlet: ResMut<Hamlet>, assets: Res<AssetServer>) {
+    if cfg!(not(target_arch = "wasm32"))
+        && !std::path::Path::new(crate::ASSETS).join(VILLAGE).exists()
+    {
+        info!("people: none; the content step wrote no {VILLAGE}");
+        hamlet.empty = true;
+        return;
+    }
+    hamlet.file = Some(assets.load(VILLAGE));
+}
+
+/// Once the village has loaded, plans its life and asks for every resident's file. Each
+/// person stays out of sight until their day places them.
 ///
 /// An adapter that samples BC gets the copy with BC7 maps, a quarter the size on disk
-/// and on the GPU. Natively the copy is there or not, and asking first keeps the asset
-/// server from logging a missing file; in a browser a request is the only way to know.
+/// and on the GPU, where the content step wrote one.
 fn call_people(
     mut commands: Commands,
+    mut hamlet: ResMut<Hamlet>,
+    villages: Res<Assets<VillageAsset>>,
     assets: Res<AssetServer>,
     support: Option<Res<CompressedImageFormatSupport>>,
 ) {
+    if hamlet.life.is_some() || hamlet.empty {
+        return;
+    }
+    let Some(file) = hamlet.file.clone() else {
+        return;
+    };
+    let Some(village) = villages.get(&file) else {
+        if assets.load_state(&file).is_failed() {
+            warn!("people: none; {VILLAGE} did not load");
+            hamlet.empty = true;
+        }
+        return;
+    };
+    let life = match Life::new(village.0.clone()) {
+        Ok(life) => life,
+        Err(error) => {
+            warn!("people: none; {VILLAGE}: {error}");
+            hamlet.empty = true;
+            return;
+        }
+    };
+    let (names, callings): (Vec<String>, Vec<String>) = life
+        .village()
+        .residents
+        .iter()
+        .map(|resident| (resident.name.clone(), resident.calling.clone()))
+        .unzip();
     let compressed = MapCopy::BlockCompressed.samplable(support.as_deref())
         && (cfg!(target_arch = "wasm32")
-            || CAST.iter().all(|(name, _)| {
+            || names.iter().all(|name| {
                 std::path::Path::new(crate::ASSETS)
                     .join(bc_asset_path(name))
                     .exists()
             }));
     info!(
-        "people: {}",
+        "people: {} from {}",
+        names.len(),
         if compressed { "people-bc" } else { "people" }
     );
-    for (name, day) in CAST {
+    for (index, (name, calling)) in names.into_iter().zip(callings).enumerate() {
         let path = if compressed {
-            bc_asset_path(name)
+            bc_asset_path(&name)
         } else {
-            asset_path(name)
+            asset_path(&name)
         };
         let mut person = commands.spawn((
             Name::new(name),
             PersonFile(assets.load(path)),
             Transform::from_xyz(0.0, -1000.0, 0.0),
             Visibility::Hidden,
-            Resident {
-                day,
-                pace: 0.0,
-                lengths: Vec::new(),
-                shadowless: false,
-            },
+            Resident::new(index, calling),
         ));
         if compressed {
             person.insert(BlockCompressedCopy);
         }
     }
+    hamlet.life = Some(life);
 }
 
 /// Asks for the plain file of a person whose block-compressed one did not load.
@@ -258,26 +314,23 @@ fn fall_back_to_plain(
     }
 }
 
-/// Notes, of a person just spawned, how fast their walk travels and how long each of
-/// their acts lasts. Both are their own: a clip is retargeted onto one skeleton.
-fn learn_clips(mut people: Query<(&PersonClips, &mut Resident), Added<PersonClips>>) {
+/// Notes, of a person just spawned, which of their clips is their walk: the one that
+/// travels.
+fn learn_gait(mut people: Query<(&PersonClips, &mut Resident), Added<PersonClips>>) {
     for (clips, mut resident) in &mut people {
-        match resident.day {
-            Day::Walks { gait, .. } => {
-                resident.pace = clips.0.get(gait).map_or(0.0, |clip| clip.speed);
-            }
-            Day::Stands { acts, .. } => {
-                resident.lengths = acts
-                    .iter()
-                    .map(|act| clips.0.get(act).map_or(4.0, |clip| clip.duration))
-                    .collect();
-            }
-        }
+        resident.gait = clips
+            .0
+            .clips()
+            .iter()
+            .filter(|clip| clip.looped && clip.speed > 0.2)
+            .map(|clip| clip.name.clone())
+            .next();
     }
 }
 
-/// The loading screen waits for the people as it waits for the chunks.
+/// The loading screen waits for the village and its people as it waits for the chunks.
 fn hold_loading(
+    hamlet: Res<Hamlet>,
     waiting: Query<
         (),
         (
@@ -288,120 +341,9 @@ fn hold_loading(
     >,
     mut loading: ResMut<Loading>,
 ) {
-    if loading.ready && !waiting.is_empty() {
+    let village = hamlet.life.is_none() && !hamlet.empty;
+    if loading.ready && (village || !waiting.is_empty()) {
         loading.ready = false;
-    }
-}
-
-/// A point `distance` metres along the road and the direction the road runs there.
-fn along_road(distance: f32) -> (Vec2, Vec2) {
-    let road = landmarks::ROAD.map(Vec2::from_array);
-    let mut left = distance.max(0.0);
-    for pair in road.windows(2) {
-        let span = pair[1] - pair[0];
-        let length = span.length();
-        if left <= length || pair[1] == road[road.len() - 1] {
-            let direction = span / length.max(1e-3);
-            return (pair[0] + direction * left.min(length), direction);
-        }
-        left -= length;
-    }
-    (road[0], Vec2::X)
-}
-
-/// The length of the road, metres.
-fn road_length() -> f32 {
-    landmarks::ROAD
-        .windows(2)
-        .map(|pair| Vec2::from_array(pair[0]).distance(Vec2::from_array(pair[1])))
-        .sum()
-}
-
-/// What a person is doing at `seconds`.
-fn moment(resident: &Resident, seconds: f32) -> Moment {
-    match resident.day {
-        Day::Stands { at, facing, acts } => {
-            let at = Vec2::from_array(at);
-            let facing = Vec2::from_array(facing).normalize_or(Vec2::X);
-            let round: f32 = resident.lengths.iter().sum();
-            if acts.is_empty() || resident.lengths.len() != acts.len() || round <= 0.0 {
-                return Moment {
-                    at,
-                    facing,
-                    clip: "idle",
-                    into: seconds,
-                    leaving: None,
-                };
-            }
-            let mut into = seconds.rem_euclid(round);
-            let mut act = 0;
-            while into >= resident.lengths[act] && act + 1 < acts.len() {
-                into -= resident.lengths[act];
-                act += 1;
-            }
-            // The act before this one runs on past its end while this one comes in.
-            let before = (act + acts.len() - 1) % acts.len();
-            let leaving = (into < FADE && acts.len() > 1)
-                .then(|| (acts[before], resident.lengths[before] + into, into / FADE));
-            Moment {
-                at,
-                facing,
-                clip: acts[act],
-                into,
-                leaving,
-            }
-        }
-        Day::Walks {
-            gait,
-            from,
-            to,
-            start,
-        } => {
-            let length = road_length();
-            let (near, far) = (from * length, to * length);
-            let pace = resident.pace.max(0.1);
-            let leg = (far - near) / pace;
-            let day = 2.0 * (leg + PAUSE);
-            let now = (seconds + start).rem_euclid(day);
-            // Out along the road, a pause, back along it, a pause.
-            let (out, into) = if now < leg + PAUSE {
-                (true, now)
-            } else {
-                (false, now - leg - PAUSE)
-            };
-            let walked = (into * pace).min(far - near);
-            let along = if out { near + walked } else { far - walked };
-            let (centre, mut heading) = along_road(along);
-            if !out {
-                heading = -heading;
-            }
-            // The right of a heading `(x, z)` seen from above is `(-z, x)`.
-            let right = Vec2::new(-heading.y, heading.x);
-            if into < leg {
-                // Setting off, the stand they held at the far end goes out.
-                let leaving = (into < FADE).then(|| ("idle", PAUSE + into, into / FADE));
-                Moment {
-                    at: centre + right * KEEP_RIGHT,
-                    facing: heading,
-                    clip: gait,
-                    into,
-                    leaving,
-                }
-            } else {
-                // Arrived: they turn round where they stand, to face the way back.
-                let stood = into - leg;
-                let turned = (stood / TURN).clamp(0.0, 1.0);
-                let angle = turned * turned * (3.0 - 2.0 * turned) * std::f32::consts::PI;
-                let leaving = (stood < FADE).then(|| (gait, into, stood / FADE));
-                Moment {
-                    at: centre + right * KEEP_RIGHT * (1.0 - 2.0 * turned),
-                    facing: Vec2::from_angle(angle).rotate(heading),
-                    clip: "idle",
-                    into: stood,
-                    leaving,
-                }
-            }
-        }
     }
 }
 
@@ -466,17 +408,96 @@ fn look(feet: Vec3, facing: Quat, eyes: Vec3) -> Vec2 {
     ) * weight
 }
 
+/// On a door or a gate a person has opened, so it is shut after them and one the player
+/// left open is not.
+#[derive(Component, Clone, Copy, Debug)]
+struct HeldOpen;
+
+/// A door or a gate opens for a person who walks up to within this many metres of its
+/// pivot.
+const DOOR_OPENS: f32 = 2.3;
+/// And is shut again when nobody is within this many.
+const DOOR_SHUTS: f32 = 3.0;
+
+/// Opens the doors and gates people walk up to, and shuts them after them.
+fn hold_doors(
+    mut commands: Commands,
+    people: Query<(&Transform, &Visibility, &PersonAnimation), With<Resident>>,
+    mut joints: Query<(Entity, &mut AshlarJoint, &GlobalTransform, Has<HeldOpen>)>,
+) {
+    let about: Vec<Vec3> = people
+        .iter()
+        .filter(|(_, visibility, _)| **visibility != Visibility::Hidden)
+        .map(|(transform, ..)| transform.translation)
+        .collect();
+    for (entity, mut joint, at, held) in &mut joints {
+        // A door shuts a doorway, and a gate says what it is. A chest's lid and a
+        // shutter are hinges too, and nobody opens those in passing.
+        let name = joint
+            .id
+            .rsplit_once('/')
+            .map_or(joint.id.as_str(), |(_, name)| name);
+        if !joint.kind.shuts() || (joint.closes.is_empty() && !name.starts_with("gate")) {
+            continue;
+        }
+        let pivot = at.translation();
+        let nearest = about
+            .iter()
+            .filter(|feet| (feet.y - pivot.y).abs() < 3.0)
+            .map(|feet| feet.xz().distance(pivot.xz()))
+            .fold(f32::INFINITY, f32::min);
+        #[allow(clippy::float_cmp, reason = "a shut target is exactly zero")]
+        let shut = joint.target == 0.0;
+        if shut && nearest < DOOR_OPENS {
+            joint.open();
+            commands.entity(entity).insert(HeldOpen);
+        } else if held && nearest > DOOR_SHUTS {
+            joint.close();
+            commands.entity(entity).remove::<HeldOpen>();
+        }
+    }
+}
+
+/// The first of `wanted` the person has a clip for, or `idle`.
+fn first_held(clips: &PersonClips, wanted: &[&'static str]) -> &'static str {
+    wanted
+        .iter()
+        .copied()
+        .find(|name| clips.0.get(name).is_some())
+        .unwrap_or("idle")
+}
+
+/// The clip a person is in at a moment of their day: their walk, or the first clip they
+/// have for what they are doing.
+fn clip_at(moment: &Moment, clips: &PersonClips, gait: Option<&str>) -> String {
+    if moment.doing == Activity::Walk {
+        return gait.unwrap_or("idle").to_owned();
+    }
+    first_held(clips, clips_for(moment.doing, moment.voice)).to_owned()
+}
+
+/// Whether the player stands in the way of a walker at `at` heading by `heading`.
+fn in_the_way(at: Vec2, heading: Vec2, player: Vec3) -> bool {
+    let ahead = at + heading * WAY_AHEAD;
+    Vec2::new(player.x, player.z).distance(ahead) < WAY_CLEAR
+}
+
 /// Puts every person where their day has them and in the clip that goes with it.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one pass over a person: their moment, their place, their clip and what it fades from"
+)]
 fn live(
-    time: Res<Time>,
-    clock: Option<Res<AshlarClock>>,
+    (time, clock, day): (Res<Time>, Option<Res<AshlarClock>>, Option<Res<DayCycle>>),
     ground: Option<Res<Collisions>>,
     players: Query<&Player>,
+    mut hamlet: ResMut<Hamlet>,
     mut bystanders: ResMut<Bystanders>,
     mut people: Query<
         (
             Entity,
-            &Resident,
+            &mut Resident,
+            &PersonClips,
             &mut Transform,
             &mut PersonAnimation,
             &mut Visibility,
@@ -484,39 +505,66 @@ fn live(
         With<PersonSpawned>,
     >,
 ) {
+    bystanders.0.clear();
+    let Some(day) = day else {
+        return;
+    };
+    let Some(now) = hamlet.now(&day) else {
+        return;
+    };
+    let Some(life) = hamlet.life.as_mut() else {
+        return;
+    };
+    // A stander's clip runs on the particles' clock, which a still settles to the same
+    // step each time, and which runs on when the day is stopped.
     #[allow(
         clippy::cast_possible_truncation,
         reason = "seconds of play fit an f32"
     )]
     let seconds = clock.map_or_else(|| time.elapsed_secs(), |clock| clock.seconds() as f32);
-    let eyes = players
-        .iter()
-        .next()
-        .map(|player| player.walker.feet + Vec3::Y * player.settings.height);
-    bystanders.0.clear();
-    for (person, resident, mut transform, mut animation, mut visibility) in &mut people {
-        let Moment {
-            at,
-            facing,
-            clip,
-            into,
-            leaving,
-        } = moment(resident, seconds);
-        // The ground is known only near the player. Further off a person is not drawn.
-        let height = ground
-            .as_ref()
-            .and_then(|world| world.0.ground_at(at.x, at.y));
+    // A day that is stopped, or that a key has just moved, is not one to catch up in.
+    let passing = if day.running { time.delta_secs() } else { 0.0 };
+    let player = players.iter().next();
+    let eyes = player.map(|player| player.walker.feet + Vec3::Y * player.settings.height);
+    for (person, mut resident, clips, mut transform, mut animation, mut visibility) in &mut people {
+        let mine = now - f64::from(resident.behind);
+        let moment = life.moment(resident.index, mine);
+        let walking = moment.doing == Activity::Walk;
+        let blocked = walking
+            && player
+                .is_some_and(|player| in_the_way(moment.at, moment.facing, player.walker.feet));
+        if blocked {
+            // Their own time stands still, and so do they.
+            resident.behind += passing;
+        } else if resident.behind > 0.0 {
+            let gain = if walking { HURRY } else { CUT_SHORT };
+            resident.behind = (resident.behind - gain * passing).max(0.0);
+        }
+        let toward = if blocked { 1.0 } else { 0.0 };
+        let step = time.delta_secs() / FADE;
+        resident.stopped += (toward - resident.stopped).clamp(-step, step);
+
+        // The ground is known only near the player. Further off a person is not drawn,
+        // and nor is one who is indoors or away.
+        // They stand on the floor where there is one: a doorstep, a porch, a hall.
+        let height = ground.as_ref().filter(|_| moment.seen).and_then(|world| {
+            let (x, z) = (moment.at.x, moment.at.y);
+            let earth = world.0.ground_at(x, z)?;
+            // One who sits is on the seat, and the seat is not the floor.
+            if moment.doing == Activity::Sit {
+                return Some(earth);
+            }
+            Some(world.0.floor_near(x, z, earth).unwrap_or(earth))
+        });
         let Some(height) = height else {
             visibility.set_if_neq(Visibility::Hidden);
             continue;
         };
         visibility.set_if_neq(Visibility::Inherited);
-        transform.translation = Vec3::new(at.x, height, at.y);
+        transform.translation = Vec3::new(moment.at.x, height, moment.at.y);
         // A person faces `+Z` in their own space.
-        transform.rotation = Quat::from_rotation_y(facing.x.atan2(facing.y).rem_euclid(TAU));
-        if animation.clip.as_deref() != Some(clip) {
-            animation.clip = Some(clip.to_owned());
-        }
+        transform.rotation =
+            Quat::from_rotation_y(moment.facing.x.atan2(moment.facing.y).rem_euclid(TAU));
         animation.look = eyes.map_or(Vec2::ZERO, |eyes| {
             look(transform.translation, transform.rotation, eyes)
         });
@@ -530,13 +578,94 @@ fn live(
                 radius: GIRTH,
             },
         ));
+
+        let gait = resident.gait.clone();
+        let clip = clip_at(&moment, clips, gait.as_deref());
+        // A walk is as far into its clip as the walker is into their walk, so the feet
+        // hold the ground; anything else runs on the clock.
+        let into = if walking { moment.into } else { seconds };
+        let mut leaving = None;
+        if moment.into < FADE
+            && let Some((before, lasted)) = moment.before
+        {
+            // The step before runs on past its end while this one comes in.
+            let old = if before == Activity::Walk {
+                gait.clone().unwrap_or_else(|| "idle".to_owned())
+            } else {
+                first_held(clips, clips_for(before, Voice::Alone)).to_owned()
+            };
+            let time = if before == Activity::Walk {
+                lasted + moment.into
+            } else {
+                seconds
+            };
+            leaving = Some(Leaving {
+                clip: old,
+                time,
+                progress: moment.into / FADE,
+            });
+        } else if moment.voice != Voice::Alone {
+            // In company the turn to speak passes from one to another.
+            #[allow(clippy::cast_possible_truncation, reason = "seconds into a turn")]
+            let said = mine.rem_euclid(SAY) as f32;
+            if said < FADE {
+                let before = life.moment(resident.index, mine - f64::from(said) - 0.01);
+                let old = clip_at(&before, clips, gait.as_deref());
+                if old != clip {
+                    leaving = Some(Leaving {
+                        clip: old,
+                        time: seconds,
+                        progress: said / FADE,
+                    });
+                }
+            }
+        }
+        let (clip, into, leaving) = if resident.stopped > 0.0 && walking {
+            // Stopped for the player: the stand comes in over the walk, and goes out
+            // again when the way is clear.
+            if blocked || resident.stopped >= 1.0 {
+                (
+                    "idle".to_owned(),
+                    seconds,
+                    (resident.stopped < 1.0).then(|| Leaving {
+                        clip,
+                        time: into,
+                        progress: resident.stopped,
+                    }),
+                )
+            } else {
+                (
+                    clip,
+                    into,
+                    Some(Leaving {
+                        clip: "idle".to_owned(),
+                        time: seconds,
+                        progress: 1.0 - resident.stopped,
+                    }),
+                )
+            }
+        } else {
+            (clip, into, leaving)
+        };
+        if animation.clip.as_deref() != Some(clip.as_str()) {
+            animation.clip = Some(clip);
+        }
         animation.playing = false;
         animation.time = into;
-        animation.leaving = leaving.map(|(clip, time, progress)| Leaving {
-            clip: clip.to_owned(),
-            time,
-            progress,
-        });
+        animation.leaving = leaving;
+
+        let about = life.about(resident.index, mine);
+        if resident.about != about {
+            resident.about = about;
+            let home = life.village().residents[resident.index].home;
+            resident.then = life.then(resident.index, mine).map(|place| {
+                if place == home {
+                    "home".to_owned()
+                } else {
+                    life.village().places[usize::from(place)].name.clone()
+                }
+            });
+        }
     }
 }
 
@@ -544,142 +673,67 @@ fn live(
 mod tests {
     use super::*;
 
-    fn walker() -> Resident {
-        Resident {
-            day: walks("walk", 0.0, 1.0, 0.0),
-            pace: 1.25,
-            lengths: Vec::new(),
-            shadowless: false,
+    #[test]
+    fn a_person_looks_at_a_player_before_them_and_not_at_one_behind() {
+        let feet = Vec3::ZERO;
+        let facing = Quat::IDENTITY;
+        let before = look(feet, facing, Vec3::new(0.6, EYES, 1.5));
+        assert!(before.x > 0.2, "to their left: {before}");
+        let behind = look(feet, facing, Vec3::new(0.0, EYES, -1.5));
+        assert!(
+            behind.length() < 1e-3,
+            "nobody turns their head right round"
+        );
+        let far = look(feet, facing, Vec3::new(0.0, EYES, 9.0));
+        assert_eq!(far, Vec2::ZERO);
+    }
+
+    #[test]
+    fn a_walker_stops_for_a_player_ahead_and_not_for_one_beside_or_behind() {
+        let (at, heading) = (Vec2::new(10.0, 5.0), Vec2::X);
+        assert!(in_the_way(at, heading, Vec3::new(11.0, 0.0, 5.0)));
+        assert!(!in_the_way(at, heading, Vec3::new(10.0, 0.0, 6.6)));
+        assert!(!in_the_way(at, heading, Vec3::new(8.8, 0.0, 5.0)));
+    }
+
+    #[test]
+    fn everything_a_person_does_has_a_clip_to_fall_back_on_that_everybody_has() {
+        let everybody = [
+            "idle",
+            "talk",
+            "listen",
+            "look",
+            "arms-crossed",
+            "hands-on-hips",
+            "wave",
+        ];
+        for doing in [
+            Activity::Idle,
+            Activity::Chat,
+            Activity::Watch,
+            Activity::Rest,
+            Activity::DrawWater,
+            Activity::Hoe,
+            Activity::Weed,
+            Activity::Sweep,
+            Activity::Chop,
+            Activity::Sell,
+            Activity::Browse,
+            Activity::Guard,
+            Activity::Sit,
+            Activity::Stretch,
+            Activity::Hammer,
+        ] {
+            for voice in [Voice::Alone, Voice::Speaking, Voice::Listening] {
+                let last = clips_for(doing, voice).last().expect("never empty");
+                assert!(everybody.contains(last), "{doing:?} ends on {last}");
+            }
         }
     }
 
     #[test]
-    fn the_road_is_measured_along_its_spans() {
-        let (start, heading) = along_road(0.0);
-        assert_eq!(start, Vec2::from_array(landmarks::ROAD[0]));
-        assert!(heading.x > 0.9, "the road runs east");
-        let (end, _) = along_road(road_length());
-        let last = Vec2::from_array(landmarks::ROAD[landmarks::ROAD.len() - 1]);
-        assert!(end.distance(last) < 1e-3);
-        let (beyond, _) = along_road(road_length() + 50.0);
-        assert!(beyond.distance(last) < 1e-3, "the road ends where it ends");
-    }
-
-    #[test]
-    fn a_walker_keeps_to_the_right_both_ways() {
-        let resident = walker();
-        let leg = road_length() / resident.pace;
-        let out = moment(&resident, 10.0);
-        assert_eq!(out.clip, "walk");
-        assert!(out.facing.x > 0.9);
-        let (centre, _) = along_road(10.0 * resident.pace);
-        // Heading east, the right is south, which is `+Z`.
-        assert!(
-            out.at.y > centre.y + 0.9,
-            "eastbound walks south of the centreline"
-        );
-        let back = moment(&resident, leg + PAUSE + 10.0);
-        assert_eq!(back.clip, "walk");
-        assert!(back.facing.x < -0.9);
-        let (centre, _) = along_road(road_length() - 10.0 * resident.pace);
-        assert!(back.at.y < centre.y - 0.9, "westbound walks north of it");
-    }
-
-    #[test]
-    fn a_walker_covers_ground_at_the_pace_of_their_clip() {
-        let resident = walker();
-        let (a, b) = (moment(&resident, 20.0).at, moment(&resident, 21.0).at);
-        assert!(
-            (a.distance(b) - resident.pace).abs() < 0.02,
-            "moved {}",
-            a.distance(b)
-        );
-    }
-
-    #[test]
-    fn a_walker_stands_and_turns_at_the_end_and_the_day_repeats() {
-        let resident = walker();
-        let leg = road_length() / resident.pace;
-        let arrived = moment(&resident, leg + 0.01);
-        assert_eq!(arrived.clip, "idle");
-        assert!(
-            arrived.into < 0.1 && arrived.facing.x > 0.9,
-            "just arrived, still facing east"
-        );
-        let (old, _, progress) = arrived
-            .leaving
-            .expect("the walk goes out as the stand comes in");
-        assert_eq!(old, "walk");
-        assert!(progress < 0.1);
-        let turned = moment(&resident, leg + PAUSE - 0.5);
-        assert_eq!(turned.clip, "idle");
-        assert_eq!(turned.leaving, None);
-        assert!(turned.facing.x < -0.9, "turned to face the way back");
-        let day = 2.0 * (leg + PAUSE);
-        assert_eq!(moment(&resident, 7.0), moment(&resident, 7.0 + day));
-    }
-
-    #[test]
-    fn a_stander_goes_through_their_acts_and_round_again() {
-        let resident = Resident {
-            day: stands([1.0, 2.0], [0.0, 1.0], &["talk", "listen", "look"]),
-            pace: 0.0,
-            lengths: vec![4.0, 6.0, 5.0],
-            shadowless: false,
-        };
-        let talking = moment(&resident, 2.0);
-        assert_eq!(
-            (talking.clip, talking.into, talking.leaving),
-            ("talk", 2.0, None)
-        );
-        let listening = moment(&resident, 4.1);
-        assert_eq!(listening.clip, "listen");
-        let (old, time, progress) = listening.leaving.expect("the talk goes out");
-        assert_eq!(old, "talk");
-        assert!((time - 4.1).abs() < 1e-4, "the talk runs on past its end");
-        assert!((progress - 0.1 / FADE).abs() < 1e-3);
-        assert_eq!(moment(&resident, 12.0).clip, "look");
-        // Round again, and the first act comes in over the last.
-        let again = moment(&resident, 15.2);
-        assert_eq!(again.clip, "talk");
-        assert_eq!(again.leaving.map(|(old, ..)| old), Some("look"));
-    }
-
-    #[test]
-    fn a_person_looks_at_eyes_that_are_near_and_in_front_and_at_no_others() {
-        let feet = Vec3::new(10.0, 2.0, 5.0);
-        // Facing `+Z`, eyes level, a metre and a half ahead and to the left.
-        let ahead = look(feet, Quat::IDENTITY, feet + Vec3::new(1.0, EYES, 1.2));
-        assert!(ahead.x > 0.5, "the head turns left: {ahead}");
-        assert!(ahead.y.abs() < 0.05, "and stays level: {ahead}");
-        let below = look(feet, Quat::IDENTITY, feet + Vec3::new(0.0, EYES - 0.6, 1.2));
-        assert!(
-            below.y > 0.2,
-            "eyes lower than theirs tip the head down: {below}"
-        );
-        let far = look(feet, Quat::IDENTITY, feet + Vec3::new(0.0, EYES, 6.0));
-        assert_eq!(far, Vec2::ZERO);
-        let behind = look(feet, Quat::IDENTITY, feet + Vec3::new(0.2, EYES, -1.5));
-        assert_eq!(behind, Vec2::ZERO);
-        // Turned about, what was behind is ahead.
-        let turned = Quat::from_rotation_y(std::f32::consts::PI);
-        let now_ahead = look(feet, turned, feet + Vec3::new(0.0, EYES, -1.5));
-        assert!(now_ahead.x.abs() < 0.05 && now_ahead.y.abs() < 0.05);
-        // The look comes on by degrees with distance.
-        let coming = look(feet, Quat::IDENTITY, feet + Vec3::new(1.5, EYES, 2.0));
-        let closer = look(feet, Quat::IDENTITY, feet + Vec3::new(1.2, EYES, 1.6));
-        assert!(
-            coming.x > 0.0 && closer.x > coming.x,
-            "{coming} then {closer}"
-        );
-    }
-
-    #[test]
-    fn every_person_has_a_file_of_their_own() {
-        let mut names: Vec<&str> = CAST.iter().map(|(name, _)| *name).collect();
-        names.sort_unstable();
-        names.dedup();
-        assert_eq!(names.len(), CAST.len());
+    fn the_paths_to_a_persons_two_files_differ_only_in_their_directory() {
         assert_eq!(asset_path("road-farmer"), "people/road-farmer.person");
+        assert_eq!(bc_asset_path("road-farmer"), "people-bc/road-farmer.person");
     }
 }

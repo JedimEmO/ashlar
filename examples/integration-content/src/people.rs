@@ -40,54 +40,75 @@ pub struct Villager {
     pub seed: u64,
     /// Their role.
     pub role: Role,
-    /// The takes they are given as clips.
-    pub takes: &'static [&'static str],
+    /// The take they walk in.
+    pub gait: &'static str,
+    /// Takes of their own, beside the walk and the ones everybody has.
+    pub work: &'static [&'static str],
 }
+
+/// The takes every villager is given: what a person does standing, in talk or out of it.
+pub const STANDING: [&str; 7] = [
+    "idle",
+    "talk",
+    "listen",
+    "look",
+    "arms-crossed",
+    "hands-on-hips",
+    "wave",
+];
+
+/// The takes of work and of rest, which everybody is given too: anybody can be sent to
+/// the well, and anybody can sit down.
+pub const WORK: [&str; 8] = [
+    "draw-water",
+    "sweep",
+    "hoe",
+    "weed",
+    "chop",
+    "hammer",
+    "stretch",
+    "sit",
+];
 
 /// Who lives in the settlement. The seeds were picked for a street with some dyed cloth
 /// in it: madder, woad, moss and weld beside the undyed.
 pub const VILLAGERS: [Villager; 8] = [
-    villager("road-farmer", 5, Role::Farmer, &["stroll", "idle"]),
-    villager(
-        "road-villager",
-        29,
-        Role::Villager,
-        &["walk-elegant", "idle"],
-    ),
-    villager("road-merchant", 13, Role::Merchant, &["walk", "idle"]),
-    villager("road-traveller", 41, Role::Traveller, &["walk", "idle"]),
-    villager("road-guard", 14, Role::Guard, &["stroll", "idle"]),
-    villager(
-        "green-villager",
-        36,
-        Role::Villager,
-        &["talk", "listen", "hands-on-hips", "look"],
-    ),
-    villager(
-        "green-elder",
-        2,
-        Role::Elder,
-        &["listen", "talk", "idle", "wave"],
-    ),
-    villager(
-        "green-farmer",
-        88,
-        Role::Farmer,
-        &["arms-crossed", "look", "idle"],
-    ),
+    villager("road-farmer", 5, Role::Farmer, "stroll", &[]),
+    villager("road-villager", 29, Role::Villager, "walk-elegant", &[]),
+    villager("road-merchant", 13, Role::Merchant, "walk", &[]),
+    villager("road-traveller", 41, Role::Traveller, "walk", &[]),
+    villager("road-guard", 14, Role::Guard, "stroll", &[]),
+    villager("green-villager", 36, Role::Villager, "walk-elegant", &[]),
+    villager("green-elder", 2, Role::Elder, "stroll", &[]),
+    villager("green-farmer", 88, Role::Farmer, "walk", &[]),
 ];
 
 const fn villager(
     name: &'static str,
     seed: u64,
     role: Role,
-    takes: &'static [&'static str],
+    gait: &'static str,
+    work: &'static [&'static str],
 ) -> Villager {
     Villager {
         name,
         seed,
         role,
-        takes,
+        gait,
+        work,
+    }
+}
+
+impl Villager {
+    /// Every take the villager is given as a clip: their walk, the ones everybody has
+    /// and any of their own.
+    #[must_use]
+    pub fn takes(&self) -> Vec<&'static str> {
+        let mut takes = vec![self.gait];
+        takes.extend(STANDING);
+        takes.extend(WORK);
+        takes.extend(self.work);
+        takes
     }
 }
 
@@ -112,7 +133,8 @@ pub fn asset_path(name: &str) -> String {
     format!("{PEOPLE_DIR}/{name}.{COOKED_EXTENSION}")
 }
 
-/// Cooks every villager into `assets`, reading the pack and the takes from `source`.
+/// Cooks every villager into `assets`, reading the pack and the takes from `source`, and
+/// writes the village they live in beside them.
 ///
 /// With the `bc` feature every person is written twice: as baked under [`PEOPLE_DIR`], and
 /// with BC7 maps under [`PEOPLE_BC_DIR`], a quarter the size on disk and on the GPU.
@@ -126,6 +148,44 @@ pub fn asset_path(name: &str) -> String {
 /// When a take does not read, a person does not cook or a file does not write. A missing
 /// body pack is not an error: the result says so in `skipped`.
 pub fn cook(assets: &Path, source: &Path, threads: usize) -> Result<CookedPeople> {
+    let cooked = cook_files(assets, source, threads)?;
+    if cooked.skipped.is_none() {
+        write_village(assets)?;
+    }
+    Ok(cooked)
+}
+
+/// Writes the village's file: the hamlet, with every villager walking at the speed their
+/// own walk travels at, read from their cooked file.
+fn write_village(assets: &Path) -> Result<()> {
+    let mut paces = Vec::new();
+    for villager in &VILLAGERS {
+        let file = assets.join(asset_path(villager.name));
+        let bytes = fs::read(&file).with_context(|| file.display().to_string())?;
+        let person = ashlar_people::cooked::CookedPerson::from_bytes(&bytes)
+            .with_context(|| file.display().to_string())?;
+        let gait = person
+            .clips
+            .iter()
+            .find(|clip| clip.name == villager.gait)
+            .with_context(|| format!("{} has no clip `{}`", villager.name, villager.gait))?;
+        paces.push((villager.name, gait.speed));
+    }
+    let village = crate::village::village(|name| {
+        paces
+            .iter()
+            .find(|(known, _)| *known == name)
+            .map_or(1.2, |(_, pace)| *pace)
+    });
+    // Checked here, so a village that does not hold together stops the step and not the game.
+    ashlar_people_life::Life::new(village.clone()).context("the hamlet's village")?;
+    let text = ron::ser::to_string_pretty(&village, ron::ser::PrettyConfig::default())
+        .context("the village did not write")?;
+    fs::write(assets.join(crate::village::VILLAGE_FILE), text)?;
+    Ok(())
+}
+
+fn cook_files(assets: &Path, source: &Path, threads: usize) -> Result<CookedPeople> {
     let pack_path = source.join("canonical.bodypack");
     let Ok(pack_bytes) = fs::read(&pack_path) else {
         return Ok(CookedPeople {
@@ -153,7 +213,7 @@ pub fn cook(assets: &Path, source: &Path, threads: usize) -> Result<CookedPeople
             .update(blake3::hash(&pack_bytes).as_bytes())
             .update(format!("{} {:?} {detail:?}", villager.seed, villager.role).as_bytes());
         for (name, _, _, hash) in &takes {
-            if villager.takes.contains(name) {
+            if villager.takes().contains(name) {
                 hasher.update(name.as_bytes()).update(hash.as_bytes());
             }
         }
@@ -195,7 +255,7 @@ pub fn cook(assets: &Path, source: &Path, threads: usize) -> Result<CookedPeople
         let person = Person::cast(villager.seed, villager.role);
         let given: Vec<(Retarget, &Motion)> = takes
             .iter()
-            .filter(|(name, ..)| villager.takes.contains(name))
+            .filter(|(name, ..)| villager.takes().contains(name))
             .map(|(_, how, motion, _)| (how.clone(), motion))
             .collect();
         let cooked = workshop
@@ -236,10 +296,7 @@ type ReadTake = (&'static str, Retarget, Motion, blake3::Hash);
 
 /// Reads every take a villager is given, each once.
 fn read_takes(source: &Path) -> Result<Vec<ReadTake>> {
-    let mut names: Vec<&str> = VILLAGERS
-        .iter()
-        .flat_map(|v| v.takes.iter().copied())
-        .collect();
+    let mut names: Vec<&str> = VILLAGERS.iter().flat_map(Villager::takes).collect();
     names.sort_unstable();
     names.dedup();
     let mut takes = Vec::new();
@@ -290,14 +347,18 @@ mod tests {
         names.dedup();
         assert_eq!(names.len(), VILLAGERS.len());
         for villager in &VILLAGERS {
-            assert!(!villager.takes.is_empty(), "{} has no clips", villager.name);
+            assert!(
+                villager.takes().contains(&"idle"),
+                "{} cannot stand",
+                villager.name
+            );
         }
     }
 
     #[test]
     fn every_take_a_villager_is_given_is_in_the_repository() {
         for villager in &VILLAGERS {
-            for take in villager.takes {
+            for take in villager.takes() {
                 for extension in ["npz", "json"] {
                     let path = Path::new(SOURCE).join(format!("motion/{take}.{extension}"));
                     assert!(path.exists(), "{} wants {}", villager.name, path.display());

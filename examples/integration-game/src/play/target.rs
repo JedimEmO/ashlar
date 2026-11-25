@@ -21,6 +21,7 @@ use super::{
 use crate::{
     SliceCamera,
     colliders::{Collisions, MouseLook, Player},
+    people::Resident,
 };
 
 /// How far from the eye a thing can be used, metres: a door leaf from the
@@ -132,6 +133,7 @@ pub fn act(
     mut actions: MessageWriter<PanelAction>,
     mut takes: MessageWriter<TakeThing>,
     mut lid: ResMut<OpenLid>,
+    residents: Query<&Resident>,
 ) {
     let pressed = |key: KeyCode| keys.as_ref().is_some_and(|keys| keys.just_pressed(key));
     if let Some(open) = &panel.0 {
@@ -188,6 +190,11 @@ pub fn act(
                 key: thing.state.clone(),
                 item,
             });
+        }
+        Some(Act::Ask) => {
+            if let Ok(resident) = residents.get(aimed.entity) {
+                say.write(Say(resident.said()));
+            }
         }
         None => {}
     }

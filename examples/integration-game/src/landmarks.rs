@@ -20,15 +20,6 @@ pub const FAR_DISTANCE: f32 = 300.0;
 pub const SPAWN: [f32; 2] = [-4.0, 64.0];
 /// Facing `+X`, east along the road: a yaw of zero looks along `-Z`.
 pub const SPAWN_YAW: f32 = -std::f32::consts::FRAC_PI_2;
-/// The centreline of the road through the hamlet, west to east, from the spawn's side to
-/// the foot of the bridge: the content step's walk along it, as `[x, z]`.
-pub const ROAD: [[f32; 2]; 5] = [
-    [0.0, 64.0],
-    [24.0, 62.0],
-    [56.0, 60.0],
-    [80.0, 62.0],
-    [107.0, 64.0],
-];
 /// The middle of the bridge.
 pub const BRIDGE: [f32; 2] = [128.0, 64.0];
 /// The bridge deck's height, metres.

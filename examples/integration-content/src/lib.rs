@@ -52,6 +52,7 @@ pub mod populated;
 pub mod settlement;
 pub mod station;
 pub mod streets;
+pub mod village;
 pub mod yards;
 
 /// The game's asset root: `integration-game/assets` beside this crate.

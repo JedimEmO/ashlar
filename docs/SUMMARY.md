@@ -45,6 +45,7 @@
   - [0020 A station](adr/0020-a-station.md)
   - [0021 Bevy 0.20](adr/0021-bevy-0-20.md)
   - [0022 People](adr/0022-people.md)
+  - [0023 What people do all day](adr/0023-what-people-do-all-day.md)
 
 ---
 

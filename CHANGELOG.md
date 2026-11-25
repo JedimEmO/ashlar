@@ -12,6 +12,12 @@ been released yet, so this section is the whole story so far.
 
 ### Added
 
+- **What people do all day** (2026-11-25, ADR 0023).
+  - `ashlar-people-life`: a `Village` of places, ways and residents with a `Routine` each, and `Life`, which plans a resident's day ahead and reads it back at any time with `moment`. The plan depends on the village, the resident and the day's number alone, so the clock can jump and a still repeats. `ashlar-people-bevy` re-exports it as `life` and loads a `.village.ron` file as a `VillageAsset`.
+  - The template's content step writes `people/hamlet.village.ron`, and the game plans from it: people draw water, keep and look over the stall, work the field, sweep, split wood, sit on the benches, talk on the green and go home through their own doors, which open for them. `integration-content diary [DAY] [--at HOUR]` prints everybody's day.
+  - A person under the crosshair can be asked what they are about with `E`: the play layer's `Act::Ask`, answered from their plan.
+  - Eight more takes in `assets/people/motion`: `sweep`, `hoe`, `weed`, `chop`, `hammer`, `draw-water`, `stretch` and `sit`. Every villager is cooked with all twenty.
+  - Changed: the game's `people::CAST` and `people::Day` are gone, and `landmarks::ROAD` with them. The three stills of the people are taken at other hours and places, and show other things.
 - **People** (2026-11-25, ADR 0022). Nothing existing changes.
   - Nine crates: `ashlar-people`, `ashlar-people-skin`, `ashlar-people-wardrobe`, `ashlar-people-anim`, `ashlar-people-cast`, `ashlar-people-gltf`, `ashlar-people-bake`, `ashlar-people-bevy` and the tool `ashlar-people-packer`, with `examples/people-studio` to look at one person. `ashlar-bevy` does not depend on them.
   - `ashlar_people_cast::Person::cast(seed, role)` makes a farmer, villager, merchant, guard, traveller or elder: body, face, hair, dyed clothes and gait.

@@ -1,0 +1,15 @@
+{
+  "name": "stretch",
+  "looped": true,
+  "window": [
+    0.0,
+    9.9
+  ],
+  "prompt": "A person stretches their back and arms.",
+  "seed": 0,
+  "sample": 0,
+  "model": "ARDY-Core-RP-20FPS-Horizon40",
+  "source": "https://github.com/nv-tlabs/ardy",
+  "commit": "693f74d",
+  "generated": "2026-11-25"
+}

@@ -36,6 +36,9 @@
 //! whole step when one stands in none. `--threads N` bakes and cooks on N
 //! threads in place of three, so `--threads 1` cooks one structure at a time.
 //!
+//! `integration-content diary [DAY] [--at HOUR]` prints what the village's people do
+//! on a day, or where each of them is at an hour, from the village's file.
+//!
 //! `integration-content populated` writes nothing into the game's assets: it
 //! prints how full each room and yard is, what `just populated` shows (see
 //! `populated` below).
@@ -347,6 +350,55 @@ fn station_step(
     Ok(())
 }
 
+/// `integration-content diary [DAY] [--at HOUR]`: what the village's people do on a day,
+/// read from the village's file as the game reads it. With `--at`, where each of them is
+/// at that hour and what they are about.
+fn diary(mut arguments: impl Iterator<Item = String>) -> Result<()> {
+    use ashlar_people_life::{Life, Village};
+    let mut day = 1_u32;
+    let mut at = None;
+    while let Some(argument) = arguments.next() {
+        if argument == "--at" {
+            at = Some(
+                arguments
+                    .next()
+                    .and_then(|hour| hour.parse::<f32>().ok())
+                    .context("--at takes an hour")?,
+            );
+        } else {
+            day = argument.parse().context("the day is a number, from 1")?;
+        }
+    }
+    let file = Path::new(ASSETS).join(integration_content::village::VILLAGE_FILE);
+    let text = std::fs::read_to_string(&file)
+        .with_context(|| format!("{}; run the content step first", file.display()))?;
+    let village: Village = ron::from_str(&text).context("the village's file")?;
+    let mut life = Life::new(village)?;
+    for resident in 0..life.village().residents.len() {
+        let who = life.village().residents[resident].clone();
+        if let Some(hour) = at {
+            let time = life.time_of(day, hour);
+            let moment = life.moment(resident, time);
+            println!(
+                "{:<16} {:<12} [{:6.1}, {:6.1}] {}{}",
+                who.name,
+                who.calling,
+                moment.at.x,
+                moment.at.y,
+                life.about(resident, time),
+                if moment.seen { "" } else { " (unseen)" }
+            );
+        } else {
+            println!("{} the {}, day {day}", who.name, who.calling);
+            // Their day starts when they wake, so noon is in it.
+            for line in life.diary(resident, life.time_of(day, 12.0)) {
+                println!("  {line}");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Cooks the settlement's people and says what was written.
 fn cook_people(threads: usize) -> Result<()> {
     let people_started = Instant::now();
@@ -380,6 +432,9 @@ fn main() -> Result<()> {
     let mut arguments = std::env::args().skip(1).peekable();
     if arguments.peek().map(String::as_str) == Some("populated") {
         return populated(arguments.skip(1));
+    }
+    if arguments.peek().map(String::as_str) == Some("diary") {
+        return diary(arguments.skip(1));
     }
     let (only, threads, place) = step_arguments(arguments)?;
     let content = Content::new(ASSETS)

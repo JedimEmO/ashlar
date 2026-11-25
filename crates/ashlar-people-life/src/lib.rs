@@ -24,7 +24,7 @@ mod routines;
 mod village;
 mod ways;
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use glam::Vec2;
 
@@ -131,7 +131,7 @@ impl Life {
     }
 
     /// The plan `resident` is in at `time`.
-    pub fn plan_at(&mut self, resident: usize, time: f64) -> Rc<Plan> {
+    pub fn plan_at(&mut self, resident: usize, time: f64) -> Arc<Plan> {
         let day = day_of(&self.village, &self.village.residents[resident], time);
         // A long play does not keep every day it has been through.
         self.planner.forget(day - 2..=day + 2);
@@ -281,6 +281,22 @@ impl Life {
                 }
             })
             .collect()
+    }
+
+    /// The place `resident` goes to after what they are doing at `time`, if they are
+    /// staying somewhere and go somewhere else before their day's end. One who is on
+    /// their way already has nowhere next: where they are going is what they are about.
+    pub fn then(&mut self, resident: usize, time: f64) -> Option<u16> {
+        let plan = self.plan_at(resident, time);
+        let (number, step) = plan.step_at(time);
+        if matches!(step.kind, StepKind::Go { .. }) {
+            return None;
+        }
+        plan.steps[number + 1..]
+            .iter()
+            .find(|after| matches!(after.kind, StepKind::Go { .. }))
+            .map(Step::place)
+            .filter(|&place| place != step.place())
     }
 
     /// What `resident` is about at `time`, in a few words: "drawing water at the well".

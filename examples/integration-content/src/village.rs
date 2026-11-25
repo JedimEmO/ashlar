@@ -1,0 +1,418 @@
+//! The hamlet as its people know it: where they live, where they work, and the ways
+//! between.
+//!
+//! The content step writes this as `people/hamlet.village.ron`, and the game plans its
+//! people's days from the file. Every number here comes from the settlement: a door is
+//! a house's doorstep, a way is a spur, the well is the common's well.
+//!
+//! A person's pace is the speed their walk travels at on their own legs, which is known
+//! only once they are cooked. [`village`] takes it from the caller.
+
+use ashlar_people_life::{
+    Activity::{
+        Away, Browse, Chat, Chop, DrawWater, Eat, Guard, Hammer, Hoe, Housework, Rest, Sell, Sit,
+        Sleep, Stretch, Sweep, Watch, Weed,
+    },
+    Place, Resident, Routine, Spot, Village,
+};
+
+use crate::{houses, people::VILLAGERS, settlement, streets};
+
+/// The village's file, under the game's assets.
+pub const VILLAGE_FILE: &str = "people/hamlet.village.ron";
+
+/// Seconds of play an hour of the settlement's day takes: a day runs in 24 minutes.
+pub const SECONDS_PER_HOUR: f32 = 60.0;
+
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "the settlement is a few hundred metres across, which an f32 holds to the millimetre"
+)]
+const fn single([x, z]: [f64; 2]) -> [f32; 2] {
+    [x as f32, z as f32]
+}
+
+/// The points the ways run between. The first eleven are the road, west to east; the
+/// rest are the spurs to the doors, the green and the field.
+pub const NODES: [[f32; 2]; 40] = [
+    [-14.0, 64.9],    // 0: the road west of the hamlet
+    [0.0, 64.0],      // 1
+    [14.0, 62.83],    // 2: the foot of the baker's path
+    [16.0, 62.67],    // 3: the foot of the clerk's path
+    [24.0, 62.0],     // 4
+    [45.5, 60.8],     // 5: the foot of the green's path
+    [56.0, 60.0],     // 6: the foot of the smallholder's path
+    [70.0, 61.2],     // 7: the foot of the field's path
+    [82.0, 62.4],     // 8: the foot of the woodcutter's path
+    [107.0, 64.0],    // 9
+    [115.5, 64.0],    // 10: the foot of the bridge
+    [14.0, 68.6],     // 11: the baker's gate
+    [16.0, 53.75],    // 12: the clerk's gate
+    [56.0, 70.0],     // 13: the smallholder's gate
+    [45.0, 72.0],     // 14: the green's path
+    [43.93, 83.45],   // 15: before the green's cottage
+    [44.5, 79.2],     // 16: where the weaver's path and the stones leave the green's
+    [50.5, 87.0],     // 17: the weaver's path
+    [55.0, 92.9],     // 18: the weaver's gate
+    [83.0, 76.0],     // 19: the woodcutter's path
+    [83.5, 91.26],    // 20: before the woodcutter's door
+    [32.0, 77.5],     // 21: before the well
+    [42.7, 78.7],     // 22: the east end of the stepping stones
+    [29.0, 84.1],     // 23: before the stall
+    [29.5, 78.4],     // 24: round the well
+    [36.0, 79.2],     // 25: before the benches
+    [26.6, 84.6],     // 26: round the stall
+    [26.6, 87.4],     // 27: behind the stall
+    [68.0, 69.5],     // 28: the field's corner
+    [37.4, 77.4],     // 29: the grass where people stand and talk
+    [80.4, 93.0],     // 30: the woodcutter's yard
+    [43.6, 62.6],     // 31: before the notice board
+    [14.0, 70.1],     // 32: the baker's doorstep
+    [55.0, 94.4],     // 33: the weaver's doorstep
+    [56.0, 71.5],     // 34: the smallholder's doorstep
+    [16.0, 52.25],    // 35: the clerk's doorstep
+    [43.043, 86.313], // 36: the doorstep of the cottage on the green
+    [83.5, 93.76],    // 37: the foot of the woodcutter's porch
+    [68.3, 73.3],     // 38: the west end of the strip between the field's first two rows
+    [68.3, 75.7],     // 39: and of the strip between the last two
+];
+
+/// The nodes a walker goes straight over: the four gates and the six doorsteps.
+pub const NARROWS: [u16; 10] = [11, 12, 13, 18, 32, 33, 34, 35, 36, 37];
+
+/// How far inside its door a house's people stand to be indoors, from the doorstep, metres:
+/// the 1.2 m the doorstep stands out, and a stride and a half past the wall.
+pub const INDOORS: f32 = 2.7;
+
+/// The ways between the nodes.
+pub const WAYS: [[u16; 2]; 39] = [
+    [0, 1],
+    [1, 2],
+    [2, 3],
+    [3, 4],
+    [4, 5],
+    [5, 6],
+    [6, 7],
+    [7, 8],
+    [8, 9],
+    [9, 10],
+    [2, 11],
+    [3, 12],
+    [6, 13],
+    [5, 14],
+    [14, 16],
+    [16, 15],
+    [16, 17],
+    [17, 18],
+    [8, 19],
+    [19, 20],
+    [16, 22],
+    [22, 25],
+    [25, 21],
+    [21, 24],
+    [24, 23],
+    [23, 26],
+    [26, 27],
+    [7, 28],
+    [25, 29],
+    [20, 30],
+    [5, 31],
+    [11, 32],
+    [18, 33],
+    [13, 34],
+    [12, 35],
+    [15, 36],
+    [20, 37],
+    [28, 38],
+    [38, 39],
+];
+
+/// What each villager is to the village: their name in [`VILLAGERS`], their calling, the
+/// place they live at and the places they work at, by name.
+const HOUSEHOLDS: [(&str, &str, &str, &[&str]); 8] = [
+    (
+        "road-merchant",
+        "stallkeeper",
+        "the baker's house",
+        &["the stall"],
+    ),
+    (
+        "road-farmer",
+        "smallholder",
+        "the smallholding",
+        &["the field"],
+    ),
+    (
+        "green-farmer",
+        "woodcutter",
+        "the woodcutter's cottage",
+        &["the woodcutter's cottage"],
+    ),
+    (
+        "road-guard",
+        "watchman",
+        "the clerk's house",
+        &["the bridge", "the west road"],
+    ),
+    ("road-villager", "clerk", "the clerk's house", &[]),
+    ("green-villager", "weaver", "the weaver's house", &[]),
+    ("green-elder", "elder", "the cottage on the green", &[]),
+    ("road-traveller", "traveller", "the road west", &[]),
+];
+
+fn routine(calling: &str) -> Routine {
+    match calling {
+        "stallkeeper" => Routine::merchant(),
+        "smallholder" => Routine::farmer(),
+        "woodcutter" => Routine::wright(),
+        "watchman" => Routine::guard(),
+        "elder" => Routine::elder(),
+        "traveller" => Routine::traveller(),
+        _ => Routine::villager(),
+    }
+}
+
+/// A house. Its people are indoors a few steps past the door, which they come to over
+/// the doorstep, `step`, and so through the door; beside the door is a spot for the work
+/// of the doorstep. `faces` is the way the door faces, out of the house.
+fn house(name: &str, step: u16, faces: [f32; 2], beside: [f32; 2]) -> Place {
+    let door = NODES[usize::from(step)];
+    let indoors = [door[0] - faces[0] * INDOORS, door[1] - faces[1] * INDOORS];
+    Place {
+        name: name.to_owned(),
+        node: step,
+        spots: vec![
+            Spot::new(indoors, [-faces[0], -faces[1]], &[Sleep, Eat, Housework]),
+            Spot::new(beside, faces, &[Sweep, Stretch]),
+        ],
+    }
+}
+
+/// The six houses, in the order of their doorsteps among the nodes.
+fn homes() -> Vec<Place> {
+    let [baker, weaver, smallholder, clerk] = houses::HOUSE_DOORS.map(single);
+    let green_door = single(settlement::GREEN_DOOR);
+    let green_faces = single(settlement::green_door_facing());
+    let cottage_door = single(settlement::COTTAGE_DOOR);
+    let south = [0.0, -1.0];
+    let north = [0.0, 1.0];
+    let mut woodcutter = house(
+        "the woodcutter's cottage",
+        37,
+        south,
+        [cottage_door[0] + 1.6, cottage_door[1] - 0.4],
+    );
+    // The porch is deeper than a doorstep: its foot is 2.74 m from the wall.
+    woodcutter.spots[0].at = [cottage_door[0], cottage_door[1] + 4.3];
+    // The yard west of the porch, where the wood is split and things mended.
+    woodcutter.spots.extend([
+        Spot::new([79.6, 94.4], [1.0, 0.0], &[Chop, Stretch]).by(30),
+        Spot::new([79.2, 92.2], north, &[Hammer]).by(30),
+    ]);
+    vec![
+        house(
+            "the baker's house",
+            32,
+            south,
+            [baker[0] + 1.5, baker[1] - 0.3],
+        ),
+        house(
+            "the weaver's house",
+            33,
+            south,
+            [weaver[0] - 1.5, weaver[1] - 0.2],
+        ),
+        house(
+            "the smallholding",
+            34,
+            south,
+            [smallholder[0] + 1.5, smallholder[1] - 0.3],
+        ),
+        house(
+            "the clerk's house",
+            35,
+            north,
+            [clerk[0] - 1.5, clerk[1] + 0.3],
+        ),
+        house(
+            "the cottage on the green",
+            36,
+            green_faces,
+            [green_door[0] + 1.3, green_door[1] - 1.1],
+        ),
+        woodcutter,
+    ]
+}
+
+/// The places, in the order the village's file holds them.
+#[must_use]
+pub fn places() -> Vec<Place> {
+    let well = single(streets::WELL);
+    let stall = single(streets::STALL);
+    let board = single(streets::NOTICE_BOARD);
+    let green = single(settlement::GREEN);
+    let south = [0.0, -1.0];
+    let north = [0.0, 1.0];
+    let beds = streets::FIELD_BEDS.map(|x| single([x, 0.0])[0]);
+    let rows = streets::FIELD_ROWS.map(|z| single([0.0, z])[1]);
+    let strips = [
+        f32::midpoint(rows[0], rows[1]),
+        f32::midpoint(rows[1], rows[2]),
+    ];
+    let mut places = homes();
+    places.extend([
+        Place {
+            name: "the well".to_owned(),
+            node: 21,
+            // The well faces the road, and its crank is drawn from the front.
+            spots: vec![Spot::new([well[0], well[1] - 1.25], north, &[DrawWater])],
+        },
+        Place {
+            name: "the green".to_owned(),
+            node: 29,
+            spots: vec![
+                // Three on the grass south of the benches, turned in on one another.
+                Spot::new([36.6, 76.4], [1.0, 0.2], &[Chat, Rest, Watch]),
+                Spot::new([38.3, 76.6], [-1.0, 0.2], &[Chat, Rest, Watch]),
+                Spot::new([37.5, 77.9], [0.0, -1.0], &[Chat, Rest, Watch]),
+                // The benches either side of the lamp face the road.
+                Spot::new([green[0] - 2.2, green[1] - 1.05], south, &[Sit]).by(25),
+                Spot::new([green[0] + 2.2, green[1] - 1.05], south, &[Sit]).by(25),
+            ],
+        },
+        Place {
+            name: "the stall".to_owned(),
+            node: 23,
+            spots: vec![
+                // Its goods face the road. The keeper stands behind them.
+                Spot::new([stall[0], stall[1] + 1.3], south, &[Sell, Sweep, Stretch]).by(27),
+                Spot::new([stall[0] - 0.7, stall[1] - 1.5], north, &[Browse]),
+                Spot::new([stall[0] + 0.8, stall[1] - 1.6], north, &[Browse]),
+            ],
+        },
+        Place {
+            name: "the field".to_owned(),
+            node: 38,
+            // On the strips between the rows, each facing a bed.
+            spots: vec![
+                Spot::new([beds[0], strips[0]], south, &[Hoe, Weed, Stretch]),
+                Spot::new([beds[1] + 0.4, strips[0]], north, &[Hoe, Weed, Stretch]),
+                Spot::new([beds[1] - 0.6, strips[1]], north, &[Hoe, Weed, Stretch]).by(39),
+            ],
+        },
+        Place {
+            name: "the notice board".to_owned(),
+            node: 31,
+            spots: vec![Spot::new([board[0], board[1] - 1.2], north, &[Watch])],
+        },
+        Place {
+            name: "the bridge".to_owned(),
+            node: 10,
+            spots: vec![Spot::new([113.6, 65.7], [1.0, 0.0], &[Guard, Watch])],
+        },
+        Place {
+            name: "the west road".to_owned(),
+            node: 1,
+            spots: vec![Spot::new([1.5, 65.9], [-1.0, 0.0], &[Guard, Watch])],
+        },
+        Place {
+            name: "the road west".to_owned(),
+            node: 0,
+            spots: vec![Spot::new([-14.0, 65.4], [1.0, 0.0], &[Away])],
+        },
+    ]);
+    places
+}
+
+/// The hamlet, with each villager walking at the pace `pace_of` gives for their name.
+///
+/// # Panics
+///
+/// When a household names a villager or a place that is not there: both lists are in
+/// this crate, and a test holds them together.
+#[must_use]
+pub fn village(pace_of: impl Fn(&str) -> f32) -> Village {
+    let places = places();
+    let place = |name: &str| {
+        let at = places
+            .iter()
+            .position(|place| place.name == name)
+            .unwrap_or_else(|| panic!("no place is called {name}"));
+        u16::try_from(at).expect("a handful of places")
+    };
+    let residents = HOUSEHOLDS
+        .iter()
+        .map(|&(name, calling, home, work)| {
+            let villager = VILLAGERS
+                .iter()
+                .find(|villager| villager.name == name)
+                .unwrap_or_else(|| panic!("no villager is called {name}"));
+            Resident {
+                name: name.to_owned(),
+                calling: calling.to_owned(),
+                home: place(home),
+                work: work.iter().map(|work| place(work)).collect(),
+                pace: pace_of(name),
+                seed: villager.seed,
+                routine: routine(calling),
+            }
+        })
+        .collect();
+    Village {
+        seconds_per_hour: SECONDS_PER_HOUR,
+        nodes: NODES.to_vec(),
+        ways: WAYS.to_vec(),
+        narrows: NARROWS.to_vec(),
+        places,
+        residents,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ashlar_people_life::Life;
+
+    use super::*;
+
+    #[test]
+    fn the_hamlet_holds_together_and_everybody_in_it_has_a_day() {
+        let mut life = Life::new(village(|_| 1.2)).expect("the hamlet is sound");
+        assert_eq!(life.village().residents.len(), VILLAGERS.len());
+        for resident in 0..VILLAGERS.len() {
+            let noon = life.time_of(2, 12.0);
+            let diary = life.diary(resident, noon);
+            assert!(diary.len() >= 4, "{diary:?}");
+        }
+    }
+
+    #[test]
+    fn the_smallholder_works_the_field_and_the_stallkeeper_keeps_the_stall() {
+        let mut life = Life::new(village(|_| 1.2)).expect("the hamlet is sound");
+        let named = |life: &Life, name: &str| {
+            life.village()
+                .residents
+                .iter()
+                .position(|resident| resident.name == name)
+                .expect("they live here")
+        };
+        let (smallholder, keeper) = (named(&life, "road-farmer"), named(&life, "road-merchant"));
+        let noon = life.time_of(3, 12.0);
+        let field = life.diary(smallholder, noon).join("\n");
+        assert!(field.contains("hoeing at the field"), "{field}");
+        let stall = life.diary(keeper, noon).join("\n");
+        assert!(stall.contains("keeping the stall at the stall"), "{stall}");
+    }
+
+    #[test]
+    #[ignore = "prints a day of everybody's, to read"]
+    fn print_a_day() {
+        let mut life = Life::new(village(|_| 1.2)).expect("the hamlet is sound");
+        for resident in 0..VILLAGERS.len() {
+            let about = &life.village().residents[resident];
+            println!("== {} the {}", about.name, about.calling);
+            for line in life.diary(resident, life.time_of(2, 12.0)) {
+                println!("  {line}");
+            }
+        }
+    }
+}

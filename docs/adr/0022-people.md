@@ -1,6 +1,6 @@
 # ADR 0022: People
 
-Status: accepted, 2026-11-25.
+Status: accepted, 2026-11-25. What the people of the slice do, under "In the slice", is replaced by ADR 0023.
 
 ## Context
 

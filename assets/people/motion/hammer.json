@@ -1,0 +1,15 @@
+{
+  "name": "hammer",
+  "looped": true,
+  "window": [
+    0.2,
+    9.8
+  ],
+  "prompt": "A person hammers a nail with a hammer.",
+  "seed": 0,
+  "sample": 1,
+  "model": "ARDY-Core-RP-20FPS-Horizon40",
+  "source": "https://github.com/nv-tlabs/ardy",
+  "commit": "693f74d",
+  "generated": "2026-11-25"
+}

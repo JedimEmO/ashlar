@@ -98,6 +98,30 @@ pub struct Spot {
     pub facing: [f32; 2],
     /// What can be done at it. Never empty.
     pub doing: Vec<Activity>,
+    /// The node it is come to and left by, where that is not the place's: the far side
+    /// of a stall, say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<u16>,
+}
+
+impl Spot {
+    /// A spot at `at`, facing by `facing`, where `doing` can be done.
+    #[must_use]
+    pub fn new(at: [f32; 2], facing: [f32; 2], doing: &[Activity]) -> Self {
+        Self {
+            at,
+            facing,
+            doing: doing.to_vec(),
+            node: None,
+        }
+    }
+
+    /// The same spot, come to and left by `node`.
+    #[must_use]
+    pub const fn by(mut self, node: u16) -> Self {
+        self.node = Some(node);
+        self
+    }
 }
 
 /// Somewhere a person goes.
@@ -236,6 +260,10 @@ pub struct Village {
     pub nodes: Vec<[f32; 2]>,
     /// The ways: pairs of nodes a person can walk between, either way.
     pub ways: Vec<[u16; 2]>,
+    /// The nodes a walker goes straight over and does not keep right at: a gate, a
+    /// doorstep.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub narrows: Vec<u16>,
     /// The places.
     pub places: Vec<Place>,
     /// The people.
@@ -297,6 +325,14 @@ pub(crate) fn check(village: &Village) -> Result<(), VillageError> {
             "the village has more nodes or places than are counted".to_owned(),
         ));
     }
+    for &narrow in &village.narrows {
+        index(
+            "the narrows".to_owned(),
+            "node",
+            usize::from(narrow),
+            village.nodes.len(),
+        )?;
+    }
     for place in &village.places {
         index(
             place.name.clone(),
@@ -304,6 +340,16 @@ pub(crate) fn check(village: &Village) -> Result<(), VillageError> {
             usize::from(place.node),
             village.nodes.len(),
         )?;
+        for spot in &place.spots {
+            if let Some(node) = spot.node {
+                index(
+                    place.name.clone(),
+                    "node",
+                    usize::from(node),
+                    village.nodes.len(),
+                )?;
+            }
+        }
         if place.spots.is_empty()
             || place.spots.len() > usize::from(u16::MAX)
             || place.spots.iter().any(|spot| spot.doing.is_empty())

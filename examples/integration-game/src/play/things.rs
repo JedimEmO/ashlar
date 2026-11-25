@@ -36,7 +36,10 @@ use super::{
     },
     taking::{taken_key, takes},
 };
-use crate::walk::{HitKind, RayHit};
+use crate::{
+    people::Resident,
+    walk::{HitKind, RayHit},
+};
 
 /// One named thing: who it is, what it is called and what E does to it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -439,6 +442,8 @@ pub struct Resolver<'w, 's> {
     pub things: Query<'w, 's, (&'static AshlarThing, &'static ChildOf)>,
     /// Every transform, for a loose thing's key.
     pub transforms: Query<'w, 's, (&'static Transform, Option<&'static ChildOf>)>,
+    /// The settlement's people.
+    pub residents: Query<'w, 's, (&'static Name, &'static Resident)>,
 }
 
 impl Resolver<'_, '_> {
@@ -449,6 +454,22 @@ impl Resolver<'_, '_> {
         let entity = Entity::try_from_bits(hit.owner)?;
         if self.things.contains(entity) {
             return self.loose(entity).map(|thing| (thing, entity));
+        }
+        if let Ok((name, resident)) = self.residents.get(entity) {
+            // A person is nobody's thing: their key is their own name.
+            let thing = Thing {
+                key: ThingKey {
+                    structure: "people".to_owned(),
+                    instance: name.to_string(),
+                    part: resident.calling.clone(),
+                },
+                state: format!("people/{name}"),
+                name: resident.title(),
+                act: Some(Act::Ask),
+                strike: false,
+                empty: false,
+            };
+            return Some((thing, entity));
         }
         match (hit.kind, hit.element.as_ref()) {
             (HitKind::Moving, _) => self.door(entity).map(|thing| (thing, entity)),
