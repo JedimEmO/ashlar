@@ -50,16 +50,17 @@ const TAKES: [&str; 8] = [
     "hands-on-hips",
 ];
 
-/// Who lives here: a seed, a role, and what they do all day.
+/// Who lives here: a seed, a role, and what they do all day. The seeds were picked for
+/// a street with some dyed cloth in it: madder, woad, moss and weld beside the undyed.
 const CAST: [(u64, Role, Day); 8] = [
-    (11, Role::Farmer, walks(0.02, 0.55, 0.0)),
-    (23, Role::Villager, walks(0.10, 0.80, 31.0)),
-    (37, Role::Merchant, walks(0.30, 0.95, 12.0)),
+    (5, Role::Farmer, walks(0.02, 0.55, 0.0)),
+    (29, Role::Villager, walks(0.10, 0.80, 31.0)),
+    (13, Role::Merchant, walks(0.30, 0.95, 12.0)),
     (41, Role::Traveller, walks(0.00, 1.00, 55.0)),
-    (59, Role::Guard, walks(0.45, 0.98, 70.0)),
+    (14, Role::Guard, walks(0.45, 0.98, 70.0)),
     // Three on the green, on the grass before the well: two in talk and one who watches them.
     (
-        64,
+        36,
         Role::Villager,
         stands(
             [32.5, 76.1],
@@ -68,7 +69,7 @@ const CAST: [(u64, Role, Day); 8] = [
         ),
     ),
     (
-        72,
+        2,
         Role::Elder,
         stands(
             [34.2, 76.4],

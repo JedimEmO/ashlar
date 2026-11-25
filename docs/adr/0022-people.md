@@ -124,9 +124,16 @@ A person is about 90,000 triangles in some 18 skinned meshes: 19,000 in the body
 Each mesh is a draw in the prepass, the main pass and every shadow cascade it falls in.
 With shadows off altogether the eight cost 3.6 ms; hidden, 1.3 ms.
 
+Video memory was the other cost.
+The game peaks at 2,074 MiB without people. With the first cut's eight it peaked at 3,587.
+Garment maps at 256 pixels in place of 1,024 brought that to 2,829,
+and keeping only the two blink shapes of the face's 52 brought it to 2,230.
+The shapes were the larger half: each is a table over every vertex of the body.
+A street person is now about 20 MiB.
+
 ## What it costs
 
-- **Half a millisecond a person, on a desktop GPU.** Eight is affordable there. Thirty is not, and a phone is out of the question.
+- **Half a millisecond and 20 MiB a person, on a desktop GPU.** Eight is affordable there. Thirty is not, and a phone is out of the question.
 - **The feature is off, and native only.** The game makes its people at run time,
   from the pack and the takes on disk. Everything else it draws was cooked by the content step,
   and the game without the feature still links `ashlar-bevy` and `bevy` and nothing else.

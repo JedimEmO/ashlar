@@ -499,6 +499,7 @@ fn rebuild_character(
                 skin_textures: Some(&skin_tex),
                 soft_hair_edges: true,
                 simulate_cloth: true,
+                garment_map_size: 1024,
                 standard_materials_only: false,
                 eye_texture: Some(&eye_tex),
                 eye_mesh: portrait.eyes.as_ref(),

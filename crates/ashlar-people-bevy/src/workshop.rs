@@ -31,6 +31,11 @@ pub struct PeopleDetail {
     pub hair: u32,
     /// Side of the hair-card and beard-card atlases.
     pub cards: u32,
+    /// Side of each garment's maps.
+    pub garments: u32,
+    /// Whether the face keeps all its expression shapes or only the two that blink.
+    /// The shapes are a table of every vertex of the body for each one.
+    pub expressions: bool,
     /// Whether skirts and cloaks are simulated each frame or only skinned.
     pub cloth: bool,
     /// Whether the small parts cast shadows. See [`crate::ThinShadows`].
@@ -44,6 +49,8 @@ impl PeopleDetail {
         eye: 1024,
         hair: 512,
         cards: 1024,
+        garments: 1024,
+        expressions: true,
         cloth: true,
         small_shadows: true,
     };
@@ -53,6 +60,8 @@ impl PeopleDetail {
         eye: 256,
         hair: 256,
         cards: 512,
+        garments: 256,
+        expressions: false,
         cloth: false,
         small_shadows: false,
     };
@@ -94,12 +103,19 @@ impl PeopleWorkshop {
         wardrobe: &WardrobeSpec,
         transform: Transform,
     ) -> Result<SpawnedCharacter, EvalError> {
-        let equipped = self.wardrobe.assemble_wardrobe(
+        let mut equipped = self.wardrobe.assemble_wardrobe(
             &self.pack,
             spec,
             wardrobe,
             &EquipmentLoadout::default(),
         )?;
+        if !self.detail.expressions {
+            equipped
+                .character
+                .body_mesh
+                .morph_targets
+                .retain(|shape| shape.name.starts_with("eyeBlink"));
+        }
         let look = &spec.appearance;
         let detail = self.detail;
         let skin = generate_skin_textures_cached(
@@ -126,6 +142,7 @@ impl PeopleWorkshop {
             skin_textures: Some(&skin),
             soft_hair_edges: true,
             simulate_cloth: detail.cloth,
+            garment_map_size: detail.garments,
             standard_materials_only: false,
             eye_texture: Some(&eye),
             eye_mesh: portrait.eyes.as_ref(),

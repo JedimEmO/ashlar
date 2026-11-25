@@ -553,6 +553,9 @@ pub struct CharacterRenderAssets<'a> {
     /// The result is noise that temporal anti-aliasing resolves into soft strands, so set
     /// this only for a camera with `TemporalAntiAliasing`.
     pub soft_hair_edges: bool,
+    /// Side of each garment's maps in pixels. Zero means 1024. A garment's weave tiles,
+    /// so a smaller map loses thread detail up close and nothing else.
+    pub garment_map_size: u32,
     /// Simulate skirts and cloaks on the CPU each frame. Without it they are skinned to
     /// the body like any other garment, which costs nothing per frame.
     pub simulate_cloth: bool,
@@ -1433,7 +1436,11 @@ pub fn spawn_equipped_character_styled(
         let mesh_h = stores.meshes.add(bmesh);
 
         // Synthesize Ashlar-keyed 512px PBR maps (albedo + normal + ORM + cloth sheen).
-        let (std_mat, sheen) = bake_equipment(&eq.material, 1024, stores.images);
+        let garment_size = match render_assets.garment_map_size {
+            0 => 1024,
+            size => size,
+        };
+        let (std_mat, sheen) = bake_equipment(&eq.material, garment_size, stores.images);
         let ent = if sheen > 0.05 && !render_assets.standard_materials_only {
             let cloth_mat_h = stores.cloth.add(ExtendedMaterial {
                 base: std_mat,
