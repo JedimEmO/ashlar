@@ -37,6 +37,21 @@ pub enum StepKind {
         /// The spot of it.
         spot: u16,
     },
+    /// Out of the plan: held by something in play where they were taken, as they were.
+    /// A plan never has this step; only what [`Life::take`](crate::Life::take) puts in
+    /// place of one does.
+    Held {
+        /// Where they stand, world `[x, z]`.
+        at: Vec2,
+        /// Which way they face.
+        facing: Vec2,
+        /// What they are doing: what they were at when taken, or standing about.
+        doing: Activity,
+        /// The place they were at, or on their way to.
+        place: u16,
+        /// The spot of it they stand at, if they stand at one.
+        spot: Option<u16>,
+    },
 }
 
 /// One step of a plan: what, and from when to when, in seconds since the first midnight.
@@ -55,7 +70,7 @@ impl Step {
     #[must_use]
     pub const fn doing(&self) -> Activity {
         match self.kind {
-            StepKind::Stay { doing, .. } => doing,
+            StepKind::Stay { doing, .. } | StepKind::Held { doing, .. } => doing,
             StepKind::Go { .. } => Activity::Walk,
         }
     }
@@ -64,7 +79,9 @@ impl Step {
     #[must_use]
     pub const fn place(&self) -> u16 {
         match self.kind {
-            StepKind::Stay { place, .. } | StepKind::Go { place, .. } => place,
+            StepKind::Stay { place, .. }
+            | StepKind::Go { place, .. }
+            | StepKind::Held { place, .. } => place,
         }
     }
 

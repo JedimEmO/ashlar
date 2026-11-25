@@ -562,3 +562,150 @@ fn one_who_can_hurry_runs_home_and_walks_back_out() {
         .expect("they come out again");
     assert!((out.pace - pace).abs() < 1e-3, "{}", out.pace);
 }
+
+/// Walks `resident` on from `time` to `until` a quarter second at a time, and holds that
+/// they never jump or turn faster than a person can; then, if `plan` is given, that once
+/// they agree with it they stay with it. Returns the moment at `until` and when they
+/// first agreed.
+fn walk_on(
+    life: &mut Life,
+    resident: usize,
+    (time, until): (f64, f64),
+    mut plan: Option<&mut Life>,
+) -> (Moment, Option<f64>) {
+    let pace = life.village().residents[resident].pace;
+    let mut before = life.moment(resident, time);
+    let mut agreed = None;
+    let mut time = time;
+    while time < until {
+        time += 0.25;
+        let now = life.moment(resident, time);
+        assert!(
+            now.at.distance(before.at) <= pace * 0.25 * 1.05 + 1e-3,
+            "a jump at {}: {before:?} then {now:?}",
+            clock(life.hour_at(time))
+        );
+        if now.seen && before.seen {
+            let turned = before.facing.angle_to(now.facing).abs();
+            assert!(
+                turned < 1.3,
+                "a turn of {turned} rad at {}",
+                clock(life.hour_at(time))
+            );
+        }
+        before = now;
+        if let Some(plan) = plan.as_deref_mut() {
+            let planned = plan.moment(resident, time);
+            if agreed.is_none() && now.at == planned.at && now.doing == planned.doing && now.seen {
+                agreed = Some(time);
+            }
+            if let Some(since) = agreed
+                && time > since + f64::from(TURN)
+            {
+                assert_eq!(now.at, planned.at, "back in their day, they stay in it");
+                assert_eq!(now.doing, planned.doing);
+            }
+        }
+    }
+    (before, agreed)
+}
+
+#[test]
+fn one_taken_stays_where_they_stood_and_given_back_walks_into_their_day() {
+    let mut life = life();
+    let farmer = 0;
+    let start = life.time_of(2, 8.0);
+    let taken = (0..4000)
+        .map(|second| start + f64::from(second))
+        .find(|&time| {
+            let moment = life.moment(farmer, time);
+            moment.doing == Hoe && moment.into > 5.0 && moment.left > 5.0
+        })
+        .expect("a farmer hoes in the morning");
+    let was = life.moment(farmer, taken);
+    life.take(farmer, taken);
+    assert!(life.taken(farmer) && !life.sent_home(farmer));
+    // Held, they are where they were and as they were, whatever the clock does.
+    for later in [0.0, 1.0, 60.0, 5000.0] {
+        let held = life.moment(farmer, taken + later);
+        assert_eq!((held.at, held.facing), (was.at, was.facing));
+        assert_eq!((held.doing, held.seen), (Hoe, true));
+    }
+    // Neither a storm nor its passing moves one who is held.
+    life.send_home(farmer, taken + 10.0);
+    life.call_back(farmer, taken + 20.0);
+    assert!(life.taken(farmer));
+
+    // Given back, they walk without a jump to what their plan has them at, and from then
+    // on are exactly where it says.
+    let given = taken + 600.0;
+    life.give_back(farmer, given, None);
+    assert!(!life.taken(farmer));
+    walk_on(&mut life, farmer, (taken, given), None);
+    let mut untouched = self::life();
+    let (_, agreed) = walk_on(
+        &mut life,
+        farmer,
+        (given, given + 3000.0),
+        Some(&mut untouched),
+    );
+    assert!(agreed.is_some(), "they got back into their day");
+}
+
+#[test]
+fn one_taken_while_walking_stands_and_one_put_elsewhere_walks_back_from_there() {
+    let mut life = life();
+    let farmer = 0;
+    let start = life.time_of(2, 5.0);
+    let walking = (0..4000)
+        .map(|second| start + f64::from(second))
+        .find(|&time| {
+            let moment = life.moment(farmer, time);
+            moment.doing == Activity::Walk && moment.into > 3.0 && moment.left > 4.0
+        })
+        .expect("a farmer walks to work");
+    let was = life.moment(farmer, walking);
+    let a_little_before = life.moment(farmer, walking - 1.0);
+    life.take(farmer, walking);
+    // Up to the moment they were taken they went as they were going.
+    let then = life.moment(farmer, walking - 1.0);
+    assert!(then.at.distance(a_little_before.at) < 1e-4);
+    assert_eq!(then.doing, Activity::Walk);
+    let held = life.moment(farmer, walking + 30.0);
+    assert_eq!((held.at, held.facing), (was.at, was.facing));
+    assert_eq!(held.doing, Activity::Idle, "one held from a walk stands");
+
+    // Something in play walked them eight metres off and turned them round.
+    let given = walking + 120.0;
+    let put = was.at + Vec2::new(6.0, 5.3);
+    let facing = -was.facing;
+    life.give_back(farmer, given, Some((put, facing)));
+    let back = life.moment(farmer, given);
+    assert_eq!((back.at, back.facing), (put, facing));
+    assert!(back.seen);
+    let mut untouched = self::life();
+    let (_, agreed) = walk_on(
+        &mut life,
+        farmer,
+        (given, given + 3000.0),
+        Some(&mut untouched),
+    );
+    assert!(agreed.is_some(), "they got back into their day");
+}
+
+#[test]
+fn one_taken_while_asleep_is_given_back_indoors_and_stays_in() {
+    let mut life = life();
+    let elder = 4;
+    let night = life.time_of(2, 2.0);
+    let asleep = life.moment(elder, night);
+    life.take(elder, night);
+    life.give_back(elder, night + 50.0, None);
+    let later = life.moment(elder, night + 60.0);
+    assert_eq!((later.at, later.seen), (asleep.at, false));
+    let mut untouched = self::life();
+    assert_eq!(
+        life.moment(elder, night + 600.0),
+        untouched.moment(elder, night + 600.0)
+    );
+}
