@@ -13,7 +13,7 @@ use ashlar_people_life::{
         Away, Browse, Chat, Chop, DrawWater, Eat, Guard, Hammer, Hoe, Housework, Rest, Sell, Sit,
         Sleep, Stretch, Sweep, Watch, Weed,
     },
-    Place, Resident, Routine, Spot, Village,
+    Place, Resident, Routine, Spot, Tool, Village,
 };
 
 use crate::{houses, people::VILLAGERS, settlement, streets};
@@ -172,10 +172,18 @@ fn routine(calling: &str) -> Routine {
     }
 }
 
+/// The tool called `name` among the street's, for the work `doing`.
+fn tool(doing: ashlar_people_life::Activity, name: &str) -> Tool {
+    Tool {
+        doing,
+        thing: streets::tool_id(name),
+    }
+}
+
 /// A house. Its people are indoors a few steps past the door, which they come to over
 /// the doorstep, `step`, and so through the door; beside the door is a spot for the work
 /// of the doorstep. `faces` is the way the door faces, out of the house.
-fn house(name: &str, step: u16, faces: [f32; 2], beside: [f32; 2]) -> Place {
+fn house(name: &str, step: u16, faces: [f32; 2], beside: [f32; 2], broom: &str) -> Place {
     let door = NODES[usize::from(step)];
     let indoors = [door[0] - faces[0] * INDOORS, door[1] - faces[1] * INDOORS];
     Place {
@@ -185,6 +193,7 @@ fn house(name: &str, step: u16, faces: [f32; 2], beside: [f32; 2]) -> Place {
             Spot::new(indoors, [-faces[0], -faces[1]], &[Sleep, Eat, Housework]),
             Spot::new(beside, faces, &[Sweep, Stretch]),
         ],
+        tools: vec![tool(Sweep, broom)],
     }
 }
 
@@ -201,6 +210,7 @@ fn homes() -> Vec<Place> {
         37,
         south,
         [cottage_door[0] + 1.6, cottage_door[1] - 0.4],
+        "carried-broom-woodcutter",
     );
     // The porch is deeper than a doorstep: its foot is 2.74 m from the wall.
     woodcutter.spots[0].at = [cottage_door[0], cottage_door[1] + 4.3];
@@ -209,36 +219,44 @@ fn homes() -> Vec<Place> {
         Spot::new([79.6, 94.4], [1.0, 0.0], &[Chop, Stretch]).by(30),
         Spot::new([79.2, 92.2], north, &[Hammer]).by(30),
     ]);
+    woodcutter
+        .tools
+        .extend([tool(Chop, "carried-axe"), tool(Hammer, "carried-hammer")]);
     vec![
         house(
             "the baker's house",
             32,
             south,
             [baker[0] + 1.5, baker[1] - 0.3],
+            "carried-broom-baker",
         ),
         house(
             "the weaver's house",
             33,
             south,
             [weaver[0] - 1.5, weaver[1] - 0.2],
+            "carried-broom-weaver",
         ),
         house(
             "the smallholding",
             34,
             south,
             [smallholder[0] + 1.5, smallholder[1] - 0.3],
+            "carried-broom-smallholder",
         ),
         house(
             "the clerk's house",
             35,
             north,
             [clerk[0] - 1.5, clerk[1] + 0.3],
+            "carried-broom-clerk",
         ),
         house(
             "the cottage on the green",
             36,
             green_faces,
             [green_door[0] + 1.3, green_door[1] - 1.1],
+            "carried-broom-green",
         ),
         woodcutter,
     ]
@@ -266,6 +284,7 @@ pub fn places() -> Vec<Place> {
             node: 21,
             // The well faces the road, and its crank is drawn from the front.
             spots: vec![Spot::new([well[0], well[1] - 1.25], north, &[DrawWater])],
+            tools: Vec::new(),
         },
         Place {
             name: "the green".to_owned(),
@@ -279,6 +298,7 @@ pub fn places() -> Vec<Place> {
                 Spot::new([green[0] - 2.2, green[1] - 1.05], south, &[Sit]).by(25),
                 Spot::new([green[0] + 2.2, green[1] - 1.05], south, &[Sit]).by(25),
             ],
+            tools: Vec::new(),
         },
         Place {
             name: "the stall".to_owned(),
@@ -289,6 +309,7 @@ pub fn places() -> Vec<Place> {
                 Spot::new([stall[0] - 0.7, stall[1] - 1.5], north, &[Browse]),
                 Spot::new([stall[0] + 0.8, stall[1] - 1.6], north, &[Browse]),
             ],
+            tools: vec![tool(Sweep, "carried-broom-stall")],
         },
         Place {
             name: "the field".to_owned(),
@@ -299,26 +320,31 @@ pub fn places() -> Vec<Place> {
                 Spot::new([beds[1] + 0.4, strips[0]], north, &[Hoe, Weed, Stretch]),
                 Spot::new([beds[1] - 0.6, strips[1]], north, &[Hoe, Weed, Stretch]).by(39),
             ],
+            tools: vec![tool(Hoe, "carried-rake")],
         },
         Place {
             name: "the notice board".to_owned(),
             node: 31,
             spots: vec![Spot::new([board[0], board[1] - 1.2], north, &[Watch])],
+            tools: Vec::new(),
         },
         Place {
             name: "the bridge".to_owned(),
             node: 10,
             spots: vec![Spot::new([113.6, 65.7], [1.0, 0.0], &[Guard, Watch])],
+            tools: Vec::new(),
         },
         Place {
             name: "the west road".to_owned(),
             node: 1,
             spots: vec![Spot::new([1.5, 65.9], [-1.0, 0.0], &[Guard, Watch])],
+            tools: Vec::new(),
         },
         Place {
             name: "the road west".to_owned(),
             node: 0,
             spots: vec![Spot::new([-14.0, 65.4], [1.0, 0.0], &[Away])],
+            tools: Vec::new(),
         },
     ]);
     places

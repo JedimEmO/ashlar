@@ -50,6 +50,120 @@ pub const WELL: [f64; 2] = [GREEN[0] - 4.0, GREEN[1] - 3.0];
 pub const STALL: [f64; 2] = [GREEN[0] - 7.0, GREEN[1] + 4.0];
 /// See [`WELL`].
 pub const NOTICE_BOARD: [f64; 2] = [43.0, 64.5];
+/// What the id of a tool somebody takes up for their work holds. Such a tool is drawn
+/// loose, so the game can put it in a hand.
+pub const CARRIED: &str = "carried-";
+
+/// A tool that lies where it is used until somebody takes it up: its name, its family,
+/// which tool of the family, and where it lies as world `[x, z]` and a yaw.
+pub type Tool = (
+    &'static str,
+    &'static str,
+    Option<&'static str>,
+    [f64; 2],
+    f64,
+);
+
+/// The tools of the hamlet's work: a rake at the field, a broom by each door and behind
+/// the stall, and an axe and a hammer in the woodcutter's yard.
+pub const TOOLS: [Tool; 10] = [
+    (
+        "carried-rake",
+        "village:hand-tool",
+        Some("rake"),
+        [68.9, 74.6],
+        0.3,
+    ),
+    (
+        "carried-broom-stall",
+        "village:broom",
+        None,
+        [STALL[0] + 1.5, STALL[1] + 1.3],
+        0.2,
+    ),
+    (
+        "carried-broom-baker",
+        "village:broom",
+        None,
+        [16.4, 70.5],
+        1.2,
+    ),
+    (
+        "carried-broom-weaver",
+        "village:broom",
+        None,
+        [52.6, 94.7],
+        1.9,
+    ),
+    (
+        "carried-broom-smallholder",
+        "village:broom",
+        None,
+        [58.4, 71.7],
+        1.3,
+    ),
+    (
+        "carried-broom-clerk",
+        "village:broom",
+        None,
+        [13.6, 52.0],
+        1.7,
+    ),
+    (
+        "carried-broom-green",
+        "village:broom",
+        None,
+        [45.3, 84.7],
+        0.9,
+    ),
+    (
+        "carried-broom-woodcutter",
+        "village:broom",
+        None,
+        [86.0, 93.5],
+        1.4,
+    ),
+    (
+        "carried-axe",
+        "village:hand-tool",
+        Some("axe"),
+        [80.1, 95.3],
+        0.4,
+    ),
+    (
+        "carried-hammer",
+        "village:hand-tool",
+        Some("hammer"),
+        [78.6, 92.9],
+        2.2,
+    ),
+];
+
+/// The block the woodcutter splits on, before where he stands.
+pub const CHOPPING_BLOCK: [f64; 2] = [80.55, 94.4];
+
+/// The chunk a point of the world is in.
+fn chunk_of(at: [f64; 2]) -> [i32; 2] {
+    let size = settlement::CHUNK_SIZE;
+    #[expect(clippy::cast_possible_truncation, reason = "a chunk's index")]
+    let chunk = at.map(|v| (v / size + 0.5).floor() as i32);
+    chunk
+}
+
+/// The id the game knows the tool called `name` by: its street's id, and its name.
+///
+/// # Panics
+///
+/// When no tool is called `name`; the list is this module's.
+#[must_use]
+pub fn tool_id(name: &str) -> String {
+    let (_, _, _, at, _) = TOOLS
+        .iter()
+        .find(|tool| tool.0 == name)
+        .unwrap_or_else(|| panic!("no tool is called {name}"));
+    format!("{}-{name}", street_id(chunk_of(*at)))
+}
+
 /// The field's rows, each the world `z` of the middle of its beds, south to north.
 pub const FIELD_ROWS: [f64; 3] = [72.1, 74.5, 76.9];
 /// The world `x` of the middle of each bed of a row, west to east.
@@ -461,6 +575,23 @@ fn street_things(
     }
     out.extend(roadside(world, &parcels));
     out.extend(field(world, &parcels));
+    // The tools lie flat where they are used, whatever else stands there: a tool is
+    // small, and somebody is about to pick it up.
+    for (name, family, tool, at, yaw) in TOOLS {
+        let mut request = ThingRequest::seeded(ashlar_things::fnv1a(&format!("street/{name}")))
+            .with_state("rest", "flat");
+        if let Some(tool) = tool {
+            request = request.with_param("tool", Value::Choice(tool.into()));
+        }
+        out.push((name.into(), family, request, at, yaw));
+    }
+    out.push((
+        "chopping-block".into(),
+        "village:chopping-block",
+        ThingRequest::seeded(ashlar_things::fnv1a("street/chopping-block")),
+        CHOPPING_BLOCK,
+        0.0,
+    ));
     out
 }
 

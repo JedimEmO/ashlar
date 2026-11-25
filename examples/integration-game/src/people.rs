@@ -16,10 +16,10 @@
 
 use std::f32::consts::TAU;
 
-use ashlar_bevy::prelude::{AshlarClock, AshlarJoint, MapCopy};
+use ashlar_bevy::prelude::{AshlarClock, AshlarJoint, AshlarThing, MapCopy};
 use ashlar_people_bevy::{
-    AshlarPeoplePlugin, Leaving, PersonAnimation, PersonClips, PersonFailed, PersonFile,
-    PersonSpawned, VillageAsset,
+    AnimatePeople, AshlarPeoplePlugin, AshlarPerson, Leaving, PersonAnimation, PersonClips,
+    PersonFailed, PersonFile, PersonSpawned, SocketId, VillageAsset,
     life::{Activity, Life, Moment, SAY, Voice},
 };
 use bevy::{image::CompressedImageFormatSupport, light::NotShadowCaster, prelude::*};
@@ -144,6 +144,8 @@ pub struct Resident {
     pub about: String,
     /// Where they go next, in words, when they go anywhere.
     pub then: Option<String>,
+    /// What they are doing where they can be seen, and at which place.
+    doing: Option<(Activity, u16)>,
 }
 
 impl Resident {
@@ -160,6 +162,7 @@ impl Resident {
             calling,
             about: String::new(),
             then: None,
+            doing: None,
         }
     }
 
@@ -211,6 +214,7 @@ pub fn plugin(app: &mut App) {
                 live.after(crate::colliders::drive_walker),
                 far_shadows.after(live),
                 hold_doors.after(live),
+                carry_tools.after(live).after(AnimatePeople),
             ),
         );
 }
@@ -408,6 +412,141 @@ fn look(feet: Vec3, facing: Quat, eyes: Vec3) -> Vec2 {
     ) * weight
 }
 
+/// On a tool in somebody's hand: where it lay, in its building's frame.
+#[derive(Component, Clone, Copy, Debug)]
+struct Lay(Transform);
+
+/// Where on a tool it is held, in the tool's own frame, and whether it takes two hands.
+///
+/// A tool lies flat in its file: its handle along `x` with the head at `+x`, the middle
+/// of its length at the origin, and the handle's line `z` metres in from the origin's
+/// edge, where `z` is half the head's width.
+fn held_at(thing: &str) -> (Vec3, bool) {
+    if thing.contains("broom") {
+        (Vec3::new(0.05, 0.015, 0.12), true)
+    } else if thing.contains("rake") {
+        (Vec3::new(0.1, 0.015, 0.25), true)
+    } else if thing.contains("axe") {
+        (Vec3::new(-0.05, 0.015, 0.06), true)
+    } else {
+        (Vec3::new(-0.08, 0.015, 0.05), false)
+    }
+}
+
+/// A tool in the hands, in the world. A tool that takes two hands runs through both:
+/// its handle is the line from the left hand to the right, the head past the right. One
+/// that takes one hand sits as the right hand's grip is turned.
+fn in_hands(thing: &str, right: &GlobalTransform, left: Vec3) -> Transform {
+    let (held, both) = held_at(thing);
+    let rotation = if both {
+        let along = (right.translation() - left).normalize_or(Vec3::X);
+        // Its flat side keeps as near to up as the handle allows.
+        let up = (Vec3::Y - along * along.y).normalize_or(Vec3::Z);
+        Quat::from_mat3(&Mat3::from_cols(along, up, along.cross(up)))
+    } else {
+        right.rotation()
+    };
+    Transform {
+        translation: right.translation() - rotation * held,
+        rotation,
+        scale: Vec3::ONE,
+    }
+}
+
+/// Puts the tool of a person's work in their right hand while they are at it, and back
+/// where it lay when they are done.
+///
+/// A place's tool is one thing in the world, which lies there. Whoever is doing its work
+/// has it; a second person at the same work goes without.
+fn carry_tools(
+    mut commands: Commands,
+    hamlet: Res<Hamlet>,
+    people: Query<(&Resident, &AshlarPerson, &Visibility), With<PersonSpawned>>,
+    mut world: ParamSet<(
+        TransformHelper,
+        Query<(Entity, &AshlarThing, &mut Transform, &ChildOf, Option<&Lay>)>,
+    )>,
+) {
+    let Some(life) = hamlet.life.as_ref() else {
+        return;
+    };
+    let mut held: Vec<(&str, [Entity; 2])> = Vec::new();
+    for (resident, person, visibility) in &people {
+        let Some((doing, place)) = resident.doing else {
+            continue;
+        };
+        if *visibility == Visibility::Hidden {
+            continue;
+        }
+        let (Some(right), Some(left)) = (
+            person.socket_entities.get(&SocketId::HandGripR),
+            person.socket_entities.get(&SocketId::HandGripL),
+        ) else {
+            continue;
+        };
+        let tool = life.village().places[usize::from(place)]
+            .tools
+            .iter()
+            .find(|tool| tool.doing == doing);
+        if let Some(tool) = tool
+            && !held.iter().any(|(thing, _)| *thing == tool.thing)
+        {
+            held.push((&tool.thing, [*right, *left]));
+        }
+    }
+    // Which tools there are, then where each hand is, then the tools moved: the hands
+    // are read from every transform, the tools' among them.
+    let tools: Vec<(Entity, Entity, Option<[Entity; 2]>, bool)> = world
+        .p1()
+        .iter()
+        .filter(|(_, thing, ..)| thing.id.contains("carried-"))
+        .map(|(entity, thing, _, parent, lay)| {
+            let hand = held
+                .iter()
+                .find(|(id, _)| *id == thing.id)
+                .map(|(_, hands)| *hands);
+            (entity, parent.parent(), hand, lay.is_some())
+        })
+        .collect();
+    let mut moved: Vec<(Entity, GlobalTransform, Vec3, GlobalTransform)> = Vec::new();
+    for &(entity, building, hands, _) in &tools {
+        let Some([right, left]) = hands else {
+            continue;
+        };
+        let helper = world.p0();
+        let (Ok(right), Ok(left), Ok(building)) = (
+            helper.compute_global_transform(right),
+            helper.compute_global_transform(left),
+            helper.compute_global_transform(building),
+        ) else {
+            continue;
+        };
+        moved.push((entity, right, left.translation(), building));
+    }
+    let mut things = world.p1();
+    for (entity, _, hand, lying) in tools {
+        let Ok((_, thing, mut transform, _, lay)) = things.get_mut(entity) else {
+            continue;
+        };
+        if hand.is_none() {
+            if let Some(lay) = lay {
+                *transform = lay.0;
+                commands.entity(entity).remove::<Lay>();
+            }
+            continue;
+        }
+        let Some((_, right, left, building)) = moved.iter().find(|(tool, ..)| *tool == entity)
+        else {
+            continue;
+        };
+        if !lying {
+            commands.entity(entity).insert(Lay(*transform));
+        }
+        let world = GlobalTransform::from(in_hands(&thing.id, right, *left));
+        *transform = world.reparented_to(building);
+    }
+}
+
 /// On a door or a gate a person has opened, so it is shut after them and one the player
 /// left open is not.
 #[derive(Component, Clone, Copy, Debug)]
@@ -558,8 +697,15 @@ fn live(
         });
         let Some(height) = height else {
             visibility.set_if_neq(Visibility::Hidden);
+            resident.doing = None;
             continue;
         };
+        // One who has stopped for the player has not put their tool down, and one who
+        // is walking has not taken one up.
+        let doing = (!walking).then_some((moment.doing, moment.place));
+        if resident.doing != doing {
+            resident.doing = doing;
+        }
         visibility.set_if_neq(Visibility::Inherited);
         transform.translation = Vec3::new(moment.at.x, height, moment.at.y);
         // A person faces `+Z` in their own space.
@@ -729,6 +875,32 @@ mod tests {
                 assert!(everybody.contains(last), "{doing:?} ends on {last}");
             }
         }
+    }
+
+    #[test]
+    fn a_tool_for_two_hands_runs_through_both_with_its_head_past_the_right() {
+        let right = GlobalTransform::from_xyz(0.3, 1.0, 0.2);
+        let left = Vec3::new(-0.1, 1.3, 0.1);
+        let broom = in_hands("street-0-1-carried-broom-clerk", &right, left);
+        let (held, _) = held_at("carried-broom");
+        // The point it is held at is in the right hand.
+        let grip = broom.transform_point(held);
+        assert!(grip.distance(right.translation()) < 1e-4);
+        // The left hand is on the handle's line, on the side away from the head.
+        let handle = broom.rotation * Vec3::X;
+        let to_left = left - right.translation();
+        assert!(
+            to_left.cross(handle).length() < 1e-4,
+            "the left hand is off the handle"
+        );
+        assert!(to_left.dot(handle) < 0.0, "the head is past the right hand");
+
+        // A hammer takes one hand, and turns as the hand does.
+        let turned = GlobalTransform::from(
+            Transform::from_xyz(0.0, 1.0, 0.0).with_rotation(Quat::from_rotation_y(1.0)),
+        );
+        let hammer = in_hands("street-1-1-carried-hammer", &turned, left);
+        assert!(hammer.rotation.angle_between(Quat::from_rotation_y(1.0)) < 1e-4);
     }
 
     #[test]

@@ -95,6 +95,15 @@ Each starts and ends standing, so the whole take loops: a spell of work, a pause
 Every villager is cooked with all twenty takes, so any routine can be given to anybody.
 The game maps what a person is doing to a list of clips, the likeliest first, and each list ends on one everybody has.
 
+### Tools
+
+A place can have tools: a rake at the field, a broom by each door and behind the stall, an axe and a hammer in the woodcutter's yard.
+Each is a thing of the kit, laid flat where it is used by the content step and drawn loose, so the game can move it.
+While somebody does the work a tool is for, the game puts it in their hands, and back where it lay when they stop.
+A tool for two hands runs through both: its handle is the line from the left hand to the right, with the head past the right.
+The takes were made with no tool in them, and the line through the hands is where the model put the handle it imagined.
+Two people at one work share one tool, and the second goes without.
+
 ### Asking
 
 A person under the crosshair is a thing the play layer knows: its label is their calling, and `E` asks.
@@ -128,7 +137,9 @@ Who is in each shot has changed, so the rows do not compare one for one with the
 
 ## What is still short
 
-- Nobody holds a broom, a hoe or an axe.
+- A tool is in the hands the moment its work starts and back on the ground the moment it ends. Nobody bends to pick it up.
+- The hands do not close on a handle; the fingers hold the curl they always have.
+- There is no hoe in the kit. The smallholder hoes with a hay rake.
 - The field stands on a knoll, and the beds at its edge are half in the slope.
 - People are indoors by vanishing a few steps inside the door. A player in the hall sees it.
 - A person sits where the bench is, but walks to it through the bench's end.

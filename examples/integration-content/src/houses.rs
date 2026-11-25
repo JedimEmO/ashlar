@@ -477,6 +477,10 @@ pub fn slice_disposition(placement: &Placement, meta: &ThingMeta) -> Disposition
 /// [`slice_disposition`] says.
 #[must_use]
 pub fn is_loose(placement: &Placement, kind: &str) -> bool {
+    // A tool somebody takes up for their work is moved by the game, so it is its own.
+    if placement.id.0.contains(crate::streets::CARRIED) {
+        return true;
+    }
     let socket = placement.socket.as_deref();
     // A bookcase's shelves are `shelf-{n}`; a shelf the wall rules hung is a
     // placement, `{room}/wall/{rule}#{k}`, with tiers `top-{n}`.

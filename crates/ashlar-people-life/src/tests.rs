@@ -22,6 +22,7 @@ fn home(name: &str, node: u16, door: [f32; 2]) -> Place {
                 &[Sweep, Weed, Chop],
             ),
         ],
+        tools: Vec::new(),
     }
 }
 
@@ -65,6 +66,7 @@ fn hamlet() -> Village {
                     spot([19.0, 16.0], [1.0, 0.0], &[DrawWater]),
                     spot([21.0, 16.0], [-1.0, 0.0], &[DrawWater]),
                 ],
+                tools: Vec::new(),
             },
             Place {
                 name: "the green".to_owned(),
@@ -76,6 +78,7 @@ fn hamlet() -> Village {
                     spot([28.0, 23.0], [0.0, -1.0], &[Sit]),
                     spot([29.0, 23.0], [0.0, -1.0], &[Sit]),
                 ],
+                tools: Vec::new(),
             },
             Place {
                 name: "the field".to_owned(),
@@ -84,6 +87,7 @@ fn hamlet() -> Village {
                     spot([18.0, -22.0], [1.0, 0.0], &[Hoe, Weed, Stretch]),
                     spot([24.0, -24.0], [-1.0, 0.0], &[Hoe, Weed, Stretch]),
                 ],
+                tools: Vec::new(),
             },
             Place {
                 name: "the stall".to_owned(),
@@ -93,16 +97,19 @@ fn hamlet() -> Village {
                     spot([21.4, 2.0], [0.0, 1.0], &[Browse]),
                     spot([22.8, 2.0], [0.0, 1.0], &[Browse]),
                 ],
+                tools: Vec::new(),
             },
             Place {
                 name: "the east post".to_owned(),
                 node: 4,
                 spots: vec![spot([60.0, 1.5], [1.0, 0.0], &[Guard, Watch])],
+                tools: Vec::new(),
             },
             Place {
                 name: "the road west".to_owned(),
                 node: 0,
                 spots: vec![spot([-20.0, 0.5], [1.0, 0.0], &[Away])],
+                tools: Vec::new(),
             },
         ],
         residents: vec![

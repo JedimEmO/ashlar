@@ -133,6 +133,18 @@ pub struct Place {
     pub node: u16,
     /// Where people stand at it.
     pub spots: Vec<Spot>,
+    /// The tools that lie at it, for the work done there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<Tool>,
+}
+
+/// A tool that lies at a place until somebody takes it up for their work.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tool {
+    /// The work it is for.
+    pub doing: Activity,
+    /// What the game knows the tool by.
+    pub thing: String,
 }
 
 impl Place {

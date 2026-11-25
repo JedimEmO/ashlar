@@ -30,7 +30,9 @@ use glam::Vec2;
 
 pub use plan::{Plan, Step, StepKind};
 use plan::{Planner, day_of, scramble};
-pub use village::{Activity, Place, Resident, Routine, Spot, Task, Village, VillageError, Where};
+pub use village::{
+    Activity, Place, Resident, Routine, Spot, Task, Tool, Village, VillageError, Where,
+};
 use ways::Ways;
 pub use ways::{KEEP_RIGHT, Walk};
 

@@ -30,7 +30,8 @@ mod village;
 
 use std::collections::BTreeMap;
 
-use ashlar_people::SocketId;
+/// Where on a person a thing is held or hung: a hand's grip, a hip, the back.
+pub use ashlar_people::SocketId;
 /// Rigs, poses and clips, for a game that plays them on a spawned person.
 pub use ashlar_people_anim as anim;
 /// Places, routines and a day planned ahead: what a game's people do, and where.
