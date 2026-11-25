@@ -178,7 +178,7 @@ before, the page said only that a module was invalid.
   That is too much for the browser build, where nothing has measured it yet.
 - **The cooked file's key does not see code.** A change to how people are made needs the `people` directory deleted.
 - **Lint debt.** Each moved crate opens with an allowance for numeric casts, with a reason. The rest of the workspace has none.
-- **A person needs a pack the repository does not hold.** A checkout without `assets/people/canonical.mhpack` has no people, in the game or in the gate.
+- **A person needs a pack the repository does not hold.** A checkout without `assets/people/canonical.bodypack` has no people, in the game or in the gate.
 - **A model we do not control.** New motion needs ARDY, its checkpoints and a large GPU. The takes we keep do not.
 - **5.2 MB of binary takes in the repository,** and more with every motion added.
 
@@ -195,7 +195,7 @@ before, the page said only that a module was invalid.
 - There are three walks, given to a person by hand. A person's `Gait` shapes how they stand at rest; no clip reads it yet.
 - The take's foot contacts are not used. A loop's window is found by `find_loop` and copied into the sidecar by hand.
 - The hands read as open paddles in some poses.
-- The file format is still called `.mhpack`.
+- The body pack's file is `canonical.bodypack` and its type `BodyPack`, but its first four bytes are still `MHPK`, so packs built before the rename read.
 
 ## Alternatives
 

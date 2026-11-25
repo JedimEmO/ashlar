@@ -1,12 +1,12 @@
-//! Offline compiler for `.mhpack` canonical parametric humanoid bundles.
+//! Offline compiler for `.bodypack` canonical parametric humanoid bundles.
 //!
 //! Supports:
 //! - `pack-anny`: Compiles upstream Apache-2.0 `naver/anny` + CC0 `MakeHuman`
 //!   `hm08` (`base.obj`, 53-bone `rig.game_engine.json` + `weights.game_engine.json`,
 //!   macro phenotype cube, sculpt targets, and all 54 CC0 `faceunits01` `ARKit`
-//!   facial expressions) into a single compact zstd-compressed `.mhpack`.
+//!   facial expressions) into a single compact zstd-compressed `.bodypack`.
 //! - `pack-synthetic`: Compiles the built-in procedural humanoid fixture.
-//! - `inspect`: Verifies BLAKE3 integrity and prints `.mhpack` statistics.
+//! - `inspect`: Verifies BLAKE3 integrity and prints `.bodypack` statistics.
 
 #![allow(
     clippy::cast_precision_loss,
@@ -28,9 +28,9 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use ashlar_people::{
-    AuxSubmeshTemplate, BodyRegion, BoneTemplate, CanonicalMesh, ColliderTemplate, EyeTemplate,
-    FrameRule, LandmarkRule, MHPack, MorphCategory, MorphTargetDef, SocketId, SocketTemplate,
-    build_synthetic_pack, decode_mhpack, encode_mhpack, normalize_weights,
+    AuxSubmeshTemplate, BodyPack, BodyRegion, BoneTemplate, CanonicalMesh, ColliderTemplate,
+    EyeTemplate, FrameRule, LandmarkRule, MorphCategory, MorphTargetDef, SocketId, SocketTemplate,
+    build_synthetic_pack, decode_body_pack, encode_body_pack, normalize_weights,
 };
 use clap::{Parser, Subcommand};
 use flate2::read::GzDecoder;
@@ -40,7 +40,7 @@ use serde::Deserialize;
 #[derive(Parser)]
 #[command(
     name = "ashlar-people-packer",
-    about = "Compile and inspect .mhpack humanoid packs"
+    about = "Compile and inspect .bodypack humanoid packs"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -51,9 +51,9 @@ struct Cli {
 enum Command {
     /// Render front, side and back fitting views from an assembled wardrobe.
     Review(review::ReviewArgs),
-    /// Pack the built-in procedural synthetic humanoid fixture into a compressed `.mhpack`.
+    /// Pack the built-in procedural synthetic humanoid fixture into a compressed `.bodypack`.
     PackSynthetic {
-        /// Output `.mhpack` path.
+        /// Output `.bodypack` path.
         #[arg(short, long)]
         out: PathBuf,
     },
@@ -62,13 +62,13 @@ enum Command {
         /// Root directory of a cloned `naver/anny` repository (containing `src/anny/data/`).
         #[arg(long)]
         anny_dir: PathBuf,
-        /// Output `.mhpack` path.
+        /// Output `.bodypack` path.
         #[arg(short, long)]
         out: PathBuf,
     },
-    /// Inspect an existing `.mhpack` archive and verify its BLAKE3 integrity.
+    /// Inspect an existing `.bodypack` archive and verify its BLAKE3 integrity.
     Inspect {
-        /// Path to `.mhpack` file.
+        /// Path to `.bodypack` file.
         path: PathBuf,
     },
     /// Write a character's baked skin, eye and brow maps as PNG files for inspection.
@@ -78,8 +78,8 @@ enum Command {
         /// Output directory.
         #[arg(short, long, default_value = "out/textures")]
         out_dir: PathBuf,
-        /// Path to the `.mhpack` file.
-        #[arg(long, default_value = "assets/people/canonical.mhpack")]
+        /// Path to the `.bodypack` file.
+        #[arg(long, default_value = "assets/people/canonical.bodypack")]
         pack: PathBuf,
         /// Edge length of the skin maps in texels.
         #[arg(long, default_value_t = 2048)]
@@ -87,8 +87,8 @@ enum Command {
     },
     /// Render offline look-dev portraits & full-body outfit showcases (`out/lookdev_*.png`).
     Lookdev {
-        /// Path to `.mhpack` file (defaults to `assets/people/canonical.mhpack`).
-        #[arg(default_value = "assets/people/canonical.mhpack")]
+        /// Path to `.bodypack` file (defaults to `assets/people/canonical.bodypack`).
+        #[arg(default_value = "assets/people/canonical.bodypack")]
         pack: PathBuf,
         /// Output directory for rendered PNG portraits.
         #[arg(short, long, default_value = "out")]
@@ -134,7 +134,7 @@ fn main() -> Result<()> {
         }
         Command::Inspect { path } => {
             let bytes = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-            let pack = decode_mhpack(&bytes)?;
+            let pack = decode_body_pack(&bytes)?;
             println!("Pack:       {}", pack.name);
             println!("License:    {}", pack.license);
             println!("Size:       {} bytes (compressed)", bytes.len());
@@ -167,8 +167,8 @@ fn main() -> Result<()> {
 #[allow(clippy::too_many_lines)]
 fn run_lookdev(pack: &Path, out_dir: &Path, outfits_only: bool) -> Result<()> {
     let bytes = fs::read(pack).with_context(|| format!("reading {}", pack.display()))?;
-    let mhpack = decode_mhpack(&bytes)?;
-    let cache = ashlar_people_skin::CanonicalSkinCache::build(&mhpack.mesh, 2048);
+    let body_pack = decode_body_pack(&bytes)?;
+    let cache = ashlar_people_skin::CanonicalSkinCache::build(&body_pack.mesh, 2048);
 
     // 1. Kliff-inspired rugged mercenary (Crimson Desert archetype)
     let mut kliff = ashlar_people::CharacterSpec {
@@ -379,7 +379,7 @@ fn run_lookdev(pack: &Path, out_dir: &Path, outfits_only: bool) -> Result<()> {
 
     if !outfits_only {
         lookdev::render_lookdev_portrait(
-            &mhpack,
+            &body_pack,
             &cache,
             &kliff,
             ashlar_people_skin::HairStyle::ShortCrop,
@@ -387,7 +387,7 @@ fn run_lookdev(pack: &Path, out_dir: &Path, outfits_only: bool) -> Result<()> {
             &out_dir.join("lookdev_kliff.png"),
         )?;
         lookdev::render_lookdev_portrait(
-            &mhpack,
+            &body_pack,
             &cache,
             &gale,
             ashlar_people_skin::HairStyle::CenterPart,
@@ -395,7 +395,7 @@ fn run_lookdev(pack: &Path, out_dir: &Path, outfits_only: bool) -> Result<()> {
             &out_dir.join("lookdev_gale.png"),
         )?;
         lookdev::render_lookdev_portrait(
-            &mhpack,
+            &body_pack,
             &cache,
             &shart,
             ashlar_people_skin::HairStyle::LongWaves,
@@ -403,7 +403,7 @@ fn run_lookdev(pack: &Path, out_dir: &Path, outfits_only: bool) -> Result<()> {
             &out_dir.join("lookdev_shadowheart.png"),
         )?;
         lookdev::render_lookdev_portrait(
-            &mhpack,
+            &body_pack,
             &cache,
             &gale,
             ashlar_people_skin::HairStyle::CenterPart,
@@ -411,7 +411,7 @@ fn run_lookdev(pack: &Path, out_dir: &Path, outfits_only: bool) -> Result<()> {
             &out_dir.join("lookdev_gale_profile.png"),
         )?;
         lookdev::render_lookdev_portrait(
-            &mhpack,
+            &body_pack,
             &cache,
             &shart,
             ashlar_people_skin::HairStyle::LongWaves,
@@ -419,7 +419,7 @@ fn run_lookdev(pack: &Path, out_dir: &Path, outfits_only: bool) -> Result<()> {
             &out_dir.join("lookdev_shadowheart_profile.png"),
         )?;
         lookdev::render_lookdev_portrait(
-            &mhpack,
+            &body_pack,
             &cache,
             &gale,
             ashlar_people_skin::HairStyle::CenterPart,
@@ -431,7 +431,7 @@ fn run_lookdev(pack: &Path, out_dir: &Path, outfits_only: bool) -> Result<()> {
     // Full-body, bust, back, and LIVE ANIMATED Idle / Walk look-dev showcases!
     let breeze = Vec3::new(1.2, 0.0, -2.4);
     lookdev::render_lookdev_wardrobe(
-        &mhpack,
+        &body_pack,
         &cache,
         &kliff,
         &ashlar_people_wardrobe::OutfitPreset::Ranger.build(),
@@ -443,7 +443,7 @@ fn run_lookdev(pack: &Path, out_dir: &Path, outfits_only: bool) -> Result<()> {
         &out_dir.join("lookdev_outfit_ranger.png"),
     )?;
     lookdev::render_lookdev_wardrobe(
-        &mhpack,
+        &body_pack,
         &cache,
         &kliff,
         &ashlar_people_wardrobe::OutfitPreset::Ranger.build(),
@@ -455,7 +455,7 @@ fn run_lookdev(pack: &Path, out_dir: &Path, outfits_only: bool) -> Result<()> {
         &out_dir.join("lookdev_outfit_ranger_back.png"),
     )?;
     lookdev::render_lookdev_wardrobe(
-        &mhpack,
+        &body_pack,
         &cache,
         &shart,
         &ashlar_people_wardrobe::OutfitPreset::Paladin.build(),
@@ -467,7 +467,7 @@ fn run_lookdev(pack: &Path, out_dir: &Path, outfits_only: bool) -> Result<()> {
         &out_dir.join("lookdev_outfit_paladin.png"),
     )?;
     lookdev::render_lookdev_wardrobe(
-        &mhpack,
+        &body_pack,
         &cache,
         &shart,
         &ashlar_people_wardrobe::OutfitPreset::Paladin.build(),
@@ -479,7 +479,7 @@ fn run_lookdev(pack: &Path, out_dir: &Path, outfits_only: bool) -> Result<()> {
         &out_dir.join("lookdev_outfit_paladin_bust.png"),
     )?;
     lookdev::render_lookdev_wardrobe(
-        &mhpack,
+        &body_pack,
         &cache,
         &gale,
         &ashlar_people_wardrobe::OutfitPreset::Scholar.build(),
@@ -497,8 +497,8 @@ fn run_lookdev(pack: &Path, out_dir: &Path, outfits_only: bool) -> Result<()> {
     Ok(())
 }
 
-fn write_pack(pack: &MHPack, out: &Path) -> Result<()> {
-    let bytes = encode_mhpack(pack, true)?;
+fn write_pack(pack: &BodyPack, out: &Path) -> Result<()> {
+    let bytes = encode_body_pack(pack, true)?;
     if let Some(parent) = out.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -519,7 +519,7 @@ fn write_pack(pack: &MHPack, out: &Path) -> Result<()> {
 }
 
 #[allow(clippy::too_many_lines)]
-fn compile_anny(anny_dir: &Path) -> Result<MHPack> {
+fn compile_anny(anny_dir: &Path) -> Result<BodyPack> {
     let data_dir = anny_dir.join("src/anny/data");
     let mpfb = data_dir.join("mpfb2");
     let base_obj_path = mpfb.join("3dobjs/base.obj");
@@ -1048,7 +1048,7 @@ fn compile_anny(anny_dir: &Path) -> Result<MHPack> {
         &mut morphs,
     )?;
 
-    Ok(MHPack {
+    Ok(BodyPack {
         name: "makehuman-hm08-anny-v1".into(),
         license: "CC0-1.0 AND Apache-2.0".into(),
         mesh: CanonicalMesh {
@@ -1594,7 +1594,7 @@ fn dump_textures(character: &Path, out_dir: &Path, pack: &Path, size: u32) -> Re
     };
 
     let bytes = fs::read(pack).with_context(|| format!("reading {}", pack.display()))?;
-    let pack = decode_mhpack(&bytes)?;
+    let pack = decode_body_pack(&bytes)?;
     let spec: ashlar_people::CharacterSpec = serde_json::from_str(
         &fs::read_to_string(character)
             .with_context(|| format!("reading {}", character.display()))?,

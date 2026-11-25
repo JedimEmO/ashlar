@@ -5,7 +5,7 @@
 //! shared between people, the body pack, the skin bake's cache, the wardrobe and the
 //! fabric catalogue, and [`PeopleWorkshop::spawn`] makes one person and spawns them.
 
-use ashlar_people::{CharacterSpec, EvalError, MHPack};
+use ashlar_people::{BodyPack, CharacterSpec, EvalError};
 use ashlar_people_bevy::PeopleStores;
 use ashlar_people_skin::{
     CanonicalSkinCache, HairStyle, MaterialSynthCatalog, PortraitMeshes, generate_beard_card_atlas,
@@ -71,7 +71,7 @@ impl PeopleDetail {
 /// What is shared between every person a game makes.
 #[derive(Resource)]
 pub struct PeopleWorkshop {
-    pack: MHPack,
+    pack: BodyPack,
     skin_cache: CanonicalSkinCache,
     wardrobe: EquipmentRegistry,
     fabrics: MaterialSynthCatalog,
@@ -81,7 +81,7 @@ pub struct PeopleWorkshop {
 impl PeopleWorkshop {
     /// Sets up a workshop over a body pack. Building the skin cache takes a moment.
     #[must_use]
-    pub fn new(pack: MHPack, detail: PeopleDetail) -> Self {
+    pub fn new(pack: BodyPack, detail: PeopleDetail) -> Self {
         Self {
             skin_cache: CanonicalSkinCache::build(&pack.mesh, detail.skin),
             pack,

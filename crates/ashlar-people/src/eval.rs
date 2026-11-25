@@ -11,7 +11,7 @@ use crate::{
     MAX_JOINTS, MAX_MORPH_TARGETS,
     mask::BodyRegionMask,
     material::{MaterialBinding, MaterialParam, PbrFallback},
-    pack::{AuxSubmeshTemplate, EyeTemplate, MHPack, MorphCategory, SocketId},
+    pack::{AuxSubmeshTemplate, BodyPack, EyeTemplate, MorphCategory, SocketId},
     spec::{CharacterSpec, LodLevel},
     subdiv::{MorphSource, subdivide_catmull_clark},
 };
@@ -185,7 +185,7 @@ pub struct EyeAnchor {
     pub bone: u16,
 }
 
-/// Output of baking a [`CharacterSpec`] against an [`MHPack`].
+/// Output of baking a [`CharacterSpec`] against an [`BodyPack`].
 #[derive(Clone, Debug)]
 pub struct GeneratedCharacter {
     /// Input specification.
@@ -243,7 +243,7 @@ const NEUTRAL_EYE_SIZE: f32 = 0.3;
 /// Bake a [`CharacterSpec`] against `pack`, culling faces matching `hidden_regions`.
 #[allow(clippy::too_many_lines)]
 pub fn generate_character(
-    pack: &MHPack,
+    pack: &BodyPack,
     spec: &CharacterSpec,
     hidden_regions: BodyRegionMask,
 ) -> Result<GeneratedCharacter, EvalError> {
@@ -915,7 +915,7 @@ fn normalize_height_and_ground(
     scale
 }
 
-fn fit_skeleton(pack: &MHPack, deformed: &[Vec3]) -> FittedSkeleton {
+fn fit_skeleton(pack: &BodyPack, deformed: &[Vec3]) -> FittedSkeleton {
     let mut world_heads = Vec::with_capacity(pack.bones.len());
     let mut world_tails = Vec::with_capacity(pack.bones.len());
     for bone in &pack.bones {
@@ -945,7 +945,7 @@ fn fit_skeleton(pack: &MHPack, deformed: &[Vec3]) -> FittedSkeleton {
     FittedSkeleton { bones }
 }
 
-fn fit_sockets(pack: &MHPack, deformed: &[Vec3], skeleton: &FittedSkeleton) -> SocketTable {
+fn fit_sockets(pack: &BodyPack, deformed: &[Vec3], skeleton: &FittedSkeleton) -> SocketTable {
     let mut sockets = BTreeMap::new();
     for tpl in &pack.sockets {
         let Some(parent_bone) = skeleton.bones.get(tpl.parent_bone as usize) else {
@@ -991,7 +991,11 @@ fn fit_sockets(pack: &MHPack, deformed: &[Vec3], skeleton: &FittedSkeleton) -> S
     SocketTable { sockets }
 }
 
-fn fit_colliders(pack: &MHPack, deformed: &[Vec3], skeleton: &FittedSkeleton) -> Vec<BodyCollider> {
+fn fit_colliders(
+    pack: &BodyPack,
+    deformed: &[Vec3],
+    skeleton: &FittedSkeleton,
+) -> Vec<BodyCollider> {
     let mut out = Vec::with_capacity(pack.colliders.len());
     for tpl in &pack.colliders {
         let Some(bone) = skeleton.bones.get(tpl.bone as usize) else {

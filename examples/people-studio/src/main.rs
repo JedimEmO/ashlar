@@ -1,6 +1,6 @@
 //! Interactive Bevy 0.20 Character Creator Studio for ashlar's people.
 //!
-//! Loads `assets/people/canonical.mhpack` from the workspace root. The status line
+//! Loads `assets/people/canonical.bodypack` from the workspace root. The status line
 //! identifies the loaded pack or explains the fallback to the synthetic body.
 //!
 //! Controls:
@@ -25,7 +25,7 @@ mod ui;
 use std::{fs, io};
 
 use ashlar_people::{
-    BakedMesh, CharacterSpec, LodLevel, MHPack, build_synthetic_pack, decode_mhpack,
+    BakedMesh, BodyPack, CharacterSpec, LodLevel, build_synthetic_pack, decode_body_pack,
 };
 use ashlar_people_bake::{
     AshlarPeopleWorkshopPlugin, CharacterMaterialStores, CharacterRenderAssets, ClothMaterial,
@@ -144,7 +144,7 @@ impl WindMode {
 #[derive(Resource)]
 #[allow(clippy::struct_excessive_bools)]
 pub(crate) struct ViewerState {
-    pack: MHPack,
+    pack: BodyPack,
     skin_cache: CanonicalSkinCache,
     equipment_registry: EquipmentRegistry,
     material_catalog: MaterialSynthCatalog,
@@ -317,10 +317,10 @@ fn on_ui_click(
     }
 }
 
-fn load_best_pack() -> (MHPack, String) {
-    let path = "assets/people/canonical.mhpack";
+fn load_best_pack() -> (BodyPack, String) {
+    let path = "assets/people/canonical.bodypack";
     let result = fs::read(path).and_then(|bytes| {
-        decode_mhpack(&bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+        decode_body_pack(&bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
     });
     match result {
         Ok(pack) => {

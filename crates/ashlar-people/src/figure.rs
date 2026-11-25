@@ -1,6 +1,6 @@
 //! Regional fitting for packs which predate the authored figure morphs.
 
-use crate::{BodyRegionMask, CharacterSpec, MHPack, MorphCategory};
+use crate::{BodyPack, BodyRegionMask, CharacterSpec, MorphCategory};
 use glam::Vec3;
 
 pub(crate) fn target_name(control: &str, value: f32) -> String {
@@ -10,7 +10,7 @@ pub(crate) fn target_name(control: &str, value: f32) -> String {
     )
 }
 
-pub(crate) fn fit_missing_targets(pack: &MHPack, spec: &CharacterSpec, positions: &mut [Vec3]) {
+pub(crate) fn fit_missing_targets(pack: &BodyPack, spec: &CharacterSpec, positions: &mut [Vec3]) {
     let values = spec.body_sculpt.controls().map(|(name, value)| {
         if !value.is_finite() || value == 0. {
             return 0.;

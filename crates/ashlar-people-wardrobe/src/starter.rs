@@ -10,7 +10,7 @@
 use std::f32::consts::{FRAC_PI_2, TAU};
 
 use ashlar_people::{
-    BodyRegion, BodyRegionMask, CanonicalMesh, HairClipMode, MHPack, MaterialBinding,
+    BodyPack, BodyRegion, BodyRegionMask, CanonicalMesh, HairClipMode, MaterialBinding,
     MaterialParam, PbrFallback, SocketId, compute_smooth_normals,
 };
 use glam::{Quat, Vec2, Vec3};
@@ -23,7 +23,7 @@ use crate::{
 
 /// Build a conforming linen tunic with clean tailored collar, sleeve cuffs,
 /// and waist hem, bound via tangent-frame barycentrics.
-pub fn starter_tunic(pack: &MHPack) -> ConformingGarment {
+pub fn starter_tunic(pack: &BodyPack) -> ConformingGarment {
     let (pos, uvs, idx) = extract_tailored_shell(&pack.mesh, 0.515, 0.820, 0.30, 0.008, true);
     let mat = MaterialBinding::new(
         "cloth:linen_tunic",
@@ -56,7 +56,7 @@ pub fn starter_tunic(pack: &MHPack) -> ConformingGarment {
 }
 
 /// Build conforming wool trousers with clean waistband and ankle cuffs.
-pub fn starter_trousers(pack: &MHPack) -> ConformingGarment {
+pub fn starter_trousers(pack: &BodyPack) -> ConformingGarment {
     let regions = BodyRegionMask::UPPER_LEGS.union(BodyRegionMask::LOWER_LEGS);
     let (pos, uvs, idx) = extract_tailored_shell(&pack.mesh, 0.065, 0.545, 0.28, 0.007, false);
     let mat = MaterialBinding::new(

@@ -7,7 +7,7 @@ license.workspace = true
 
 [features]
 default = []
-# Enable Zstandard compression for writing `.mhpack` files (used by `ashlar-people-packer`).
+# Enable Zstandard compression for writing `.bodypack` files (used by `ashlar-people-packer`).
 # Runtime decoding uses pure-Rust `ruzstd` with zero C dependencies.
 encode = ["dep:zstd"]
 

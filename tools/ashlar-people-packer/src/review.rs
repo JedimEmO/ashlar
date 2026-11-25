@@ -1,7 +1,7 @@
 use std::{fs, path::PathBuf, time::Instant};
 
 use anyhow::{Context, Result};
-use ashlar_people::{AdultBase, CharacterSpec, LodLevel, decode_mhpack};
+use ashlar_people::{AdultBase, CharacterSpec, LodLevel, decode_body_pack};
 use ashlar_people_packer::lookdev::{
     LookdevFraming, LookdevPose, ReviewShading, ReviewView, render_review_sheet,
 };
@@ -53,7 +53,7 @@ enum Groom {
 
 #[derive(Args)]
 pub struct ReviewArgs {
-    #[arg(long, default_value = "assets/people/canonical.mhpack")]
+    #[arg(long, default_value = "assets/people/canonical.bodypack")]
     pack: PathBuf,
     #[arg(long, value_enum, default_value = "paladin")]
     outfit: Outfit,
@@ -95,7 +95,7 @@ pub struct ReviewArgs {
 
 pub fn run(args: ReviewArgs) -> Result<()> {
     let bytes = fs::read(&args.pack).with_context(|| format!("reading {}", args.pack.display()))?;
-    let pack = decode_mhpack(&bytes)?;
+    let pack = decode_body_pack(&bytes)?;
     let mut spec = CharacterSpec {
         lod: LodLevel::Lod0Hero,
         ..Default::default()

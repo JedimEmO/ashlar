@@ -70,8 +70,8 @@ pub use wardrobe::{
 };
 
 use ashlar_people::{
-    BakedMesh, BodyRegionMask, CharacterSpec, EvalError, GeneratedCharacter, HairClipMode, MHPack,
-    generate_character,
+    BakedMesh, BodyPack, BodyRegionMask, CharacterSpec, EvalError, GeneratedCharacter,
+    HairClipMode, generate_character,
 };
 
 /// Declarative loadout of conforming garments, rigid plate armour, and rigid
@@ -139,7 +139,7 @@ pub struct EquippedCharacter {
 
 /// Generate a character and fit every item in `loadout` in one deterministic pass.
 pub fn assemble_equipped_character(
-    pack: &MHPack,
+    pack: &BodyPack,
     spec: &CharacterSpec,
     loadout: &EquipmentLoadout,
 ) -> Result<EquippedCharacter, EvalError> {
@@ -203,11 +203,13 @@ mod tests {
 
     use super::*;
 
-    fn canonical_pack() -> Option<MHPack> {
+    fn canonical_pack() -> Option<BodyPack> {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../assets/people/canonical.mhpack");
+            .join("../../assets/people/canonical.bodypack");
         match std::fs::read(path) {
-            Ok(bytes) => Some(ashlar_people::decode_mhpack(&bytes).expect("decode canonical pack")),
+            Ok(bytes) => {
+                Some(ashlar_people::decode_body_pack(&bytes).expect("decode canonical pack"))
+            }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
             Err(err) => panic!("reading canonical pack: {err}"),
         }

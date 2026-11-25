@@ -15,5 +15,5 @@
 
 # The body pack, built from the upstream MakeHuman data by `ashlar-people-packer pack-anny`,
 # and the clone it is built from.
-/assets/people/*.mhpack
+/assets/people/*.bodypack
 /assets/people/upstream/

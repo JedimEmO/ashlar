@@ -9,7 +9,7 @@
 use std::path::Path;
 
 use anyhow::{Result, ensure};
-use ashlar_people::{BakedMesh, CharacterSpec, FittedSkeleton, LodLevel, MHPack};
+use ashlar_people::{BakedMesh, BodyPack, CharacterSpec, FittedSkeleton, LodLevel};
 use ashlar_people_skin::{
     CanonicalSkinCache, HairStyle, MaterialSynthCatalog, PbrTextureSet, PortraitMeshes, RgbaImage,
     generate_beard_card_atlas, generate_beard_texture, generate_eye_texture,
@@ -78,7 +78,7 @@ struct AlphaSample {
 
 /// Render the standard portrait preset to a PNG.
 pub fn render_lookdev_portrait(
-    pack: &MHPack,
+    pack: &BodyPack,
     skin_cache: &CanonicalSkinCache,
     spec: &CharacterSpec,
     hair_style: HairStyle,
@@ -185,7 +185,7 @@ fn apply_skin_to_mesh(mesh: &mut BakedMesh, skin_mats: &[Mat4]) {
 )]
 /// Render a standard built-in outfit to a PNG.
 pub fn render_lookdev_wardrobe(
-    pack: &MHPack,
+    pack: &BodyPack,
     skin_cache: &CanonicalSkinCache,
     spec: &CharacterSpec,
     wardrobe: &WardrobeSpec,
@@ -273,7 +273,7 @@ impl Default for ReviewView {
     clippy::many_single_char_names
 )]
 pub fn render_review_view(
-    pack: &MHPack,
+    pack: &BodyPack,
     skin_cache: &CanonicalSkinCache,
     mut equipped: EquippedCharacter,
     mat_catalog: &MaterialSynthCatalog,
@@ -1346,7 +1346,7 @@ fn to_srgb_u8(v: f32) -> u8 {
 
 /// Render a fitting sheet in front, side and rear order with a common crop and pose.
 pub fn render_review_sheet(
-    pack: &MHPack,
+    pack: &BodyPack,
     skin_cache: &CanonicalSkinCache,
     equipped: &EquippedCharacter,
     catalog: &MaterialSynthCatalog,
@@ -1372,7 +1372,7 @@ pub fn render_review_sheet(
 
 /// Export the fitting model in bind pose with its fitted facial details, groom and wardrobe materials.
 pub fn export_review_glb(
-    pack: &MHPack,
+    pack: &BodyPack,
     cache: &CanonicalSkinCache,
     equipped: &EquippedCharacter,
     catalog: &MaterialSynthCatalog,

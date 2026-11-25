@@ -15,7 +15,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use ashlar_people::{cooked::COOKED_EXTENSION, decode_mhpack};
+use ashlar_people::{cooked::COOKED_EXTENSION, decode_body_pack};
 use ashlar_people_bake::{
     PeopleDetail, PeopleWorkshop,
     anim::{Motion, Retarget, Take},
@@ -118,7 +118,7 @@ pub fn asset_path(name: &str) -> String {
 /// When a take does not read, a person does not cook or a file does not write. A missing
 /// body pack is not an error: the result says so in `skipped`.
 pub fn cook(assets: &Path, source: &Path, threads: usize) -> Result<CookedPeople> {
-    let pack_path = source.join("canonical.mhpack");
+    let pack_path = source.join("canonical.bodypack");
     let Ok(pack_bytes) = fs::read(&pack_path) else {
         return Ok(CookedPeople {
             skipped: Some(format!(
@@ -184,7 +184,7 @@ pub fn cook(assets: &Path, source: &Path, threads: usize) -> Result<CookedPeople
         return Ok(result);
     }
 
-    let pack = decode_mhpack(&pack_bytes).context("the body pack did not decode")?;
+    let pack = decode_body_pack(&pack_bytes).context("the body pack did not decode")?;
     let workshop = PeopleWorkshop::new(pack, detail);
     let cook_one = |villager: &Villager| -> Result<Vec<u8>> {
         let person = Person::cast(villager.seed, villager.role);

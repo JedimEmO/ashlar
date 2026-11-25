@@ -1,7 +1,7 @@
 //! Pure-Rust, zero-Bevy parametric humanoid core for ashlar's people.
 //!
 //! Responsibilities:
-//! - `.mhpack` binary parametric archive codec (pure-Rust `ruzstd` decoding,
+//! - `.bodypack` binary parametric archive codec (pure-Rust `ruzstd` decoding,
 //!   BLAKE3 integrity verification, optional `zstd` encoding).
 //! - Declarative [`CharacterSpec`] (phenotype, appearance, rig & LOD profiles).
 //! - Fast CPU baking pipeline ([`generate_character`]) producing deformed rest
@@ -43,9 +43,9 @@ pub use eval::{
 pub use mask::{BodyRegion, BodyRegionMask, HairClipMode};
 pub use material::{MaterialBinding, MaterialParam, PbrFallback};
 pub use pack::{
-    AuxSubmeshTemplate, BoneTemplate, CanonicalMesh, ColliderTemplate, EyeTemplate, FrameRule,
-    LandmarkRule, MHPack, MorphCategory, MorphTargetDef, PackError, SocketId, SocketTemplate,
-    SparseDelta, decode_mhpack, encode_mhpack,
+    AuxSubmeshTemplate, BodyPack, BoneTemplate, CanonicalMesh, ColliderTemplate, EyeTemplate,
+    FrameRule, LandmarkRule, MorphCategory, MorphTargetDef, PackError, SocketId, SocketTemplate,
+    SparseDelta, decode_body_pack, encode_body_pack,
 };
 pub use spec::{
     AdultBase, AppearanceSpec, BeardStyle, BodySculptSpec, CharacterSpec, FaceSculptSpec, LodLevel,
@@ -130,10 +130,10 @@ mod tests {
     }
 
     #[test]
-    fn mhpack_round_trip_uncompressed() {
+    fn body_pack_round_trip_uncompressed() {
         let pack = build_synthetic_pack();
-        let bytes = encode_mhpack(&pack, false).expect("encode uncompressed");
-        let decoded = decode_mhpack(&bytes).expect("decode uncompressed");
+        let bytes = encode_body_pack(&pack, false).expect("encode uncompressed");
+        let decoded = decode_body_pack(&bytes).expect("decode uncompressed");
         assert_eq!(decoded.name, pack.name);
         assert_eq!(decoded.mesh.positions.len(), pack.mesh.positions.len());
         assert_eq!(decoded.mesh.quads.len(), pack.mesh.quads.len());

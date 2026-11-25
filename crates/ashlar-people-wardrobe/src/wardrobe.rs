@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use ashlar_people::{
-    BakedMesh, BodyRegion, BodyRegionMask, CharacterSpec, EvalError, HairClipMode, MHPack,
+    BakedMesh, BodyPack, BodyRegion, BodyRegionMask, CharacterSpec, EvalError, HairClipMode,
     MaterialBinding, generate_character,
 };
 use serde::{Deserialize, Serialize};
@@ -978,7 +978,7 @@ impl EquipmentRegistry {
     #[allow(clippy::too_many_lines)]
     pub fn assemble_wardrobe(
         &self,
-        pack: &MHPack,
+        pack: &BodyPack,
         spec: &CharacterSpec,
         wardrobe: &WardrobeSpec,
         extra_loadout: &EquipmentLoadout,
@@ -1148,7 +1148,7 @@ fn fold_fitted_cloth(
 /// Convenience helper assembling a character with `wardrobe` using the default
 /// built-in [`EquipmentRegistry`].
 pub fn assemble_wardrobe(
-    pack: &MHPack,
+    pack: &BodyPack,
     spec: &CharacterSpec,
     wardrobe: &WardrobeSpec,
     extra_loadout: &EquipmentLoadout,

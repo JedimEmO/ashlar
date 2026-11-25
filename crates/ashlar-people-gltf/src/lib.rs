@@ -1035,13 +1035,13 @@ mod tests {
     #[test]
     fn canonical_hm08_lod0_full_textured_glb_round_trip() {
         let pack_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../assets/people/canonical.mhpack");
+            .join("../../assets/people/canonical.bodypack");
         let bytes = match std::fs::read(&pack_path) {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
             Err(err) => panic!("reading {}: {err}", pack_path.display()),
         };
-        let pack = ashlar_people::decode_mhpack(&bytes).expect("decode canonical.mhpack");
+        let pack = ashlar_people::decode_body_pack(&bytes).expect("decode canonical.bodypack");
         let mut spec = CharacterSpec::random(7);
         spec.lod = ashlar_people::LodLevel::Lod0Hero;
         let loadout = EquipmentLoadout {

@@ -16,7 +16,7 @@ use glam::{Vec2, Vec3};
 use crate::{
     mask::BodyRegion,
     pack::{
-        BoneTemplate, CanonicalMesh, ColliderTemplate, FrameRule, LandmarkRule, MHPack,
+        BodyPack, BoneTemplate, CanonicalMesh, ColliderTemplate, FrameRule, LandmarkRule,
         MorphCategory, MorphTargetDef, SocketId, SocketTemplate,
     },
 };
@@ -201,9 +201,9 @@ fn ring_vertices(range: (u32, u32)) -> Vec<u32> {
     (range.0..(range.0 + range.1)).collect()
 }
 
-/// Build the deterministic synthetic humanoid [`MHPack`] (`~1.75m` neutral adult).
+/// Build the deterministic synthetic humanoid [`BodyPack`] (`~1.75m` neutral adult).
 #[allow(clippy::too_many_lines)]
-pub fn build_synthetic_pack() -> MHPack {
+pub fn build_synthetic_pack() -> BodyPack {
     let mut b = MeshBuilder::new();
 
     // ------------------------------------------------------------------------
@@ -1207,7 +1207,7 @@ pub fn build_synthetic_pack() -> MHPack {
         },
     ];
 
-    MHPack {
+    BodyPack {
         name: "synthetic-humanoid-v1".into(),
         license: "MIT OR Apache-2.0".into(),
         mesh: CanonicalMesh {

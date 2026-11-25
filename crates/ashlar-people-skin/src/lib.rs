@@ -143,9 +143,11 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     fn hair_and_beard_meshes_have_finite_attributes_and_nonempty_alpha() {
         let pack_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../assets/people/canonical.mhpack");
+            .join("../../assets/people/canonical.bodypack");
         let pack = match std::fs::read(&pack_path) {
-            Ok(bytes) => ashlar_people::decode_mhpack(&bytes).expect("decode canonical.mhpack"),
+            Ok(bytes) => {
+                ashlar_people::decode_body_pack(&bytes).expect("decode canonical.bodypack")
+            }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => build_synthetic_pack(),
             Err(err) => panic!("reading {}: {err}", pack_path.display()),
         };

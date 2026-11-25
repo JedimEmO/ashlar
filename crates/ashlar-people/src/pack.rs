@@ -1,4 +1,4 @@
-//! Compact binary `.mhpack` format for canonical parametric humanoids.
+//! Compact binary `.bodypack` format for canonical parametric humanoids.
 //!
 //! Layout:
 //! - Magic: `b"MHPK"` (4 bytes)
@@ -19,37 +19,37 @@ use thiserror::Error;
 
 use crate::mask::BodyRegion;
 
-/// File magic header for `.mhpack` archives.
-pub const MHPACK_MAGIC: [u8; 4] = *b"MHPK";
-/// Current `.mhpack` binary format version.
-pub const MHPACK_VERSION: u32 = 2;
+/// File magic header for `.bodypack` archives.
+pub const BODY_PACK_MAGIC: [u8; 4] = *b"MHPK";
+/// Current `.bodypack` binary format version.
+pub const BODY_PACK_VERSION: u32 = 2;
 
-/// Errors returned when decoding or encoding a `.mhpack` archive.
+/// Errors returned when decoding or encoding a `.bodypack` archive.
 #[derive(Debug, Error)]
 pub enum PackError {
     /// Header magic did not match `MHPK`.
-    #[error("invalid .mhpack magic header")]
+    #[error("invalid .bodypack magic header")]
     InvalidMagic,
     /// Format version is unsupported.
-    #[error("unsupported .mhpack version {0} (expected {MHPACK_VERSION})")]
+    #[error("unsupported .bodypack version {0} (expected {BODY_PACK_VERSION})")]
     UnsupportedVersion(u32),
     /// Unknown compression mode tag.
-    #[error("unsupported .mhpack compression tag {0}")]
+    #[error("unsupported .bodypack compression tag {0}")]
     UnsupportedCompression(u8),
     /// Stored BLAKE3 digest did not match decoded payload.
-    #[error("corrupted .mhpack payload: BLAKE3 checksum mismatch")]
+    #[error("corrupted .bodypack payload: BLAKE3 checksum mismatch")]
     ChecksumMismatch,
     /// Decompression failed.
-    #[error("failed to decompress .mhpack payload: {0}")]
+    #[error("failed to decompress .bodypack payload: {0}")]
     Decompress(String),
     /// Truncated or invalid binary stream.
-    #[error("malformed .mhpack payload: {0}")]
+    #[error("malformed .bodypack payload: {0}")]
     Malformed(String),
 }
 
-/// Complete canonical parametric humanoid core loaded from a `.mhpack`.
+/// Complete canonical parametric humanoid core loaded from a `.bodypack`.
 #[derive(Clone, Debug)]
-pub struct MHPack {
+pub struct BodyPack {
     /// Human-readable pack identifier (e.g. `"makehuman-hm08-anny"` or `"synthetic-v1"`).
     pub name: String,
     /// License metadata string (e.g. `"CC0-1.0 AND Apache-2.0"`).
@@ -369,14 +369,14 @@ pub struct ColliderTemplate {
 }
 
 // ============================================================================
-// Binary Serialization (`.mhpack` v1)
+// Binary Serialization (`.bodypack` v1)
 // ============================================================================
 
-/// Encode an [`MHPack`] into deterministic `.mhpack` binary bytes.
+/// Encode an [`BodyPack`] into deterministic `.bodypack` binary bytes.
 ///
 /// Pass `compress = true` (requires the `encode` feature) to Zstandard-compress
-/// the payload; otherwise writes an uncompressed `.mhpack` readable anywhere.
-pub fn encode_mhpack(pack: &MHPack, compress: bool) -> Result<Vec<u8>, PackError> {
+/// the payload; otherwise writes an uncompressed `.bodypack` readable anywhere.
+pub fn encode_body_pack(pack: &BodyPack, compress: bool) -> Result<Vec<u8>, PackError> {
     let raw = serialize_payload(pack);
     let digest = blake3::hash(&raw);
 
@@ -396,8 +396,8 @@ pub fn encode_mhpack(pack: &MHPack, compress: bool) -> Result<Vec<u8>, PackError
     };
 
     let mut out = Vec::with_capacity(4 + 4 + 1 + 32 + 4 + body.len());
-    out.extend_from_slice(&MHPACK_MAGIC);
-    out.extend_from_slice(&MHPACK_VERSION.to_le_bytes());
+    out.extend_from_slice(&BODY_PACK_MAGIC);
+    out.extend_from_slice(&BODY_PACK_VERSION.to_le_bytes());
     out.push(comp_tag);
     out.extend_from_slice(digest.as_bytes());
     out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
@@ -405,16 +405,16 @@ pub fn encode_mhpack(pack: &MHPack, compress: bool) -> Result<Vec<u8>, PackError
     Ok(out)
 }
 
-/// Decode and integrity-check a `.mhpack` binary archive (pure Rust).
-pub fn decode_mhpack(bytes: &[u8]) -> Result<MHPack, PackError> {
+/// Decode and integrity-check a `.bodypack` binary archive (pure Rust).
+pub fn decode_body_pack(bytes: &[u8]) -> Result<BodyPack, PackError> {
     if bytes.len() < 45 {
         return Err(PackError::Malformed("file shorter than header".into()));
     }
-    if bytes[0..4] != MHPACK_MAGIC {
+    if bytes[0..4] != BODY_PACK_MAGIC {
         return Err(PackError::InvalidMagic);
     }
     let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-    if version != MHPACK_VERSION {
+    if version != BODY_PACK_VERSION {
         return Err(PackError::UnsupportedVersion(version));
     }
     let comp_tag = bytes[8];
@@ -471,7 +471,7 @@ fn write_landmark(buf: &mut Vec<u8>, rule: &LandmarkRule) {
     write_vec3(buf, rule.offset);
 }
 
-fn serialize_payload(pack: &MHPack) -> Vec<u8> {
+fn serialize_payload(pack: &BodyPack) -> Vec<u8> {
     let mut b = Vec::new();
     write_str(&mut b, &pack.name);
     write_str(&mut b, &pack.license);
@@ -652,7 +652,7 @@ impl<'a> Reader<'a> {
 }
 
 #[allow(clippy::too_many_lines)]
-fn deserialize_payload(raw: &[u8]) -> Result<MHPack, PackError> {
+fn deserialize_payload(raw: &[u8]) -> Result<BodyPack, PackError> {
     let mut r = Reader::new(raw);
     let name = r.string()?;
     let license = r.string()?;
@@ -808,7 +808,7 @@ fn deserialize_payload(raw: &[u8]) -> Result<MHPack, PackError> {
         });
     }
 
-    Ok(MHPack {
+    Ok(BodyPack {
         name,
         license,
         mesh: CanonicalMesh {
