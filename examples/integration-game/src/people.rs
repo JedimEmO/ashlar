@@ -9,12 +9,12 @@
 
 use std::f32::consts::TAU;
 
-use ashlar_bevy::prelude::AshlarClock;
+use ashlar_bevy::prelude::{AshlarClock, MapCopy};
 use ashlar_people_bevy::{
     AshlarPeoplePlugin, Leaving, PersonAnimation, PersonClips, PersonFailed, PersonFile,
     PersonSpawned,
 };
-use bevy::{light::NotShadowCaster, prelude::*};
+use bevy::{image::CompressedImageFormatSupport, light::NotShadowCaster, prelude::*};
 
 use crate::{
     colliders::{Bystanders, Collisions, Player},
@@ -168,6 +168,18 @@ pub fn asset_path(name: &str) -> String {
     format!("people/{name}.person")
 }
 
+/// The path to the copy of a person's file whose maps are BC7, where the content step
+/// was built with `bc` and wrote one.
+#[must_use]
+pub fn bc_asset_path(name: &str) -> String {
+    format!("people-bc/{name}.person")
+}
+
+/// On a person whose file was asked for with block-compressed maps. If that file does
+/// not load, [`fall_back_to_plain`] asks for the plain one.
+#[derive(Component, Clone, Copy, Debug)]
+struct BlockCompressedCopy;
+
 /// Adds the settlement's people.
 pub fn plugin(app: &mut App) {
     app.add_plugins(AshlarPeoplePlugin)
@@ -176,6 +188,7 @@ pub fn plugin(app: &mut App) {
         .add_systems(
             Update,
             (
+                fall_back_to_plain,
                 learn_clips,
                 hold_loading
                     .after(hud::check_loading)
@@ -187,11 +200,35 @@ pub fn plugin(app: &mut App) {
 }
 
 /// Asks for every person's file. Each stays out of sight until their day places them.
-fn call_people(mut commands: Commands, assets: Res<AssetServer>) {
+///
+/// An adapter that samples BC gets the copy with BC7 maps, a quarter the size on disk
+/// and on the GPU. Natively the copy is there or not, and asking first keeps the asset
+/// server from logging a missing file; in a browser a request is the only way to know.
+fn call_people(
+    mut commands: Commands,
+    assets: Res<AssetServer>,
+    support: Option<Res<CompressedImageFormatSupport>>,
+) {
+    let compressed = MapCopy::BlockCompressed.samplable(support.as_deref())
+        && (cfg!(target_arch = "wasm32")
+            || CAST.iter().all(|(name, _)| {
+                std::path::Path::new(crate::ASSETS)
+                    .join(bc_asset_path(name))
+                    .exists()
+            }));
+    info!(
+        "people: {}",
+        if compressed { "people-bc" } else { "people" }
+    );
     for (name, day) in CAST {
-        commands.spawn((
+        let path = if compressed {
+            bc_asset_path(name)
+        } else {
+            asset_path(name)
+        };
+        let mut person = commands.spawn((
             Name::new(name),
-            PersonFile(assets.load(asset_path(name))),
+            PersonFile(assets.load(path)),
             Transform::from_xyz(0.0, -1000.0, 0.0),
             Visibility::Hidden,
             Resident {
@@ -201,6 +238,23 @@ fn call_people(mut commands: Commands, assets: Res<AssetServer>) {
                 shadowless: false,
             },
         ));
+        if compressed {
+            person.insert(BlockCompressedCopy);
+        }
+    }
+}
+
+/// Asks for the plain file of a person whose block-compressed one did not load.
+fn fall_back_to_plain(
+    mut commands: Commands,
+    failed: Query<(Entity, &Name), (With<PersonFailed>, With<BlockCompressedCopy>)>,
+    assets: Res<AssetServer>,
+) {
+    for (entity, name) in &failed {
+        commands
+            .entity(entity)
+            .remove::<(PersonFailed, BlockCompressedCopy)>()
+            .insert(PersonFile(assets.load(asset_path(name.as_str()))));
     }
 }
 

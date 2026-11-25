@@ -25,6 +25,9 @@ use ashlar_people_cast::{Person, Role};
 /// Where the people's files go, under the game's assets.
 pub const PEOPLE_DIR: &str = "people";
 
+/// Where the copy with block-compressed maps goes, when the step is built with `bc`.
+pub const PEOPLE_BC_DIR: &str = "people-bc";
+
 /// Where the body pack and the takes are: the workspace's `assets/people`.
 pub const SOURCE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/people");
 
@@ -97,6 +100,8 @@ pub struct CookedPeople {
     pub kept: usize,
     /// The bytes of every person's file, written or kept.
     pub bytes: usize,
+    /// The bytes of every person's block-compressed file, written or kept; none without `bc`.
+    pub bc_bytes: usize,
     /// Why no people were cooked, when none were.
     pub skipped: Option<String>,
 }
@@ -109,7 +114,10 @@ pub fn asset_path(name: &str) -> String {
 
 /// Cooks every villager into `assets`, reading the pack and the takes from `source`.
 ///
-/// A person whose file is there and was cooked from the same pack, takes, seed, role and
+/// With the `bc` feature every person is written twice: as baked under [`PEOPLE_DIR`], and
+/// with BC7 maps under [`PEOPLE_BC_DIR`], a quarter the size on disk and on the GPU.
+///
+/// A person whose files are there and were cooked from the same pack, takes, seed, role and
 /// detail is left alone. The key does not know about a change to the code that makes
 /// people; delete the `people` directory after one.
 ///
@@ -130,28 +138,13 @@ pub fn cook(assets: &Path, source: &Path, threads: usize) -> Result<CookedPeople
     };
     let directory = assets.join(PEOPLE_DIR);
     fs::create_dir_all(&directory)?;
+    let bc_directory = cfg!(feature = "bc").then(|| assets.join(PEOPLE_BC_DIR));
+    if let Some(bc_directory) = &bc_directory {
+        fs::create_dir_all(bc_directory)?;
+    }
     let detail = PeopleDetail::STREET;
 
-    let mut names: Vec<&str> = VILLAGERS
-        .iter()
-        .flat_map(|v| v.takes.iter().copied())
-        .collect();
-    names.sort_unstable();
-    names.dedup();
-    let mut takes = Vec::new();
-    for name in names {
-        let sidecar = fs::read(source.join(format!("motion/{name}.json")))
-            .with_context(|| format!("the sidecar of the take `{name}`"))?;
-        let npz = fs::read(source.join(format!("motion/{name}.npz")))
-            .with_context(|| format!("the take `{name}`"))?;
-        let take: Take = serde_json::from_slice(&sidecar)
-            .with_context(|| format!("the sidecar of the take `{name}`"))?;
-        let motion =
-            Motion::from_npz(&npz).with_context(|| format!("the take `{name}` did not read"))?;
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(&sidecar).update(&npz);
-        takes.push((name, Retarget::from(&take), motion, hasher.finalize()));
-    }
+    let takes = read_takes(source)?;
 
     let key_of = |villager: &Villager| {
         let mut hasher = blake3::Hasher::new();
@@ -172,12 +165,24 @@ pub fn cook(assets: &Path, source: &Path, threads: usize) -> Result<CookedPeople
     for villager in &VILLAGERS {
         let file = directory.join(format!("{}.{COOKED_EXTENSION}", villager.name));
         let key_file = directory.join(format!("{}.key", villager.name));
+        let bc_file = bc_directory
+            .as_ref()
+            .map(|bc| bc.join(format!("{}.{COOKED_EXTENSION}", villager.name)));
         let key = key_of(villager);
-        if file.exists() && fs::read_to_string(&key_file).is_ok_and(|found| found == key) {
+        let size = |file: &Path| -> Result<usize> {
+            Ok(usize::try_from(fs::metadata(file)?.len()).unwrap_or(usize::MAX))
+        };
+        if file.exists()
+            && bc_file.as_ref().is_none_or(|bc| bc.exists())
+            && fs::read_to_string(&key_file).is_ok_and(|found| found == key)
+        {
             result.kept += 1;
-            result.bytes += usize::try_from(fs::metadata(&file)?.len()).unwrap_or(usize::MAX);
+            result.bytes += size(&file)?;
+            if let Some(bc_file) = &bc_file {
+                result.bc_bytes += size(bc_file)?;
+            }
         } else {
-            stale.push((*villager, file, key_file, key));
+            stale.push((*villager, file, bc_file, key_file, key));
         }
     }
     if stale.is_empty() {
@@ -186,7 +191,7 @@ pub fn cook(assets: &Path, source: &Path, threads: usize) -> Result<CookedPeople
 
     let pack = decode_body_pack(&pack_bytes).context("the body pack did not decode")?;
     let workshop = PeopleWorkshop::new(pack, detail);
-    let cook_one = |villager: &Villager| -> Result<Vec<u8>> {
+    let cook_one = |villager: &Villager| -> Result<(Vec<u8>, Option<Vec<u8>>)> {
         let person = Person::cast(villager.seed, villager.role);
         let given: Vec<(Retarget, &Motion)> = takes
             .iter()
@@ -196,9 +201,10 @@ pub fn cook(assets: &Path, source: &Path, threads: usize) -> Result<CookedPeople
         let cooked = workshop
             .cook(&person.spec, person.hair, &person.wardrobe, &given)
             .with_context(|| format!("the villager `{}`", villager.name))?;
-        Ok(cooked.to_bytes()?)
+        Ok((cooked.to_bytes()?, block_compressed_bytes(&cooked)?))
     };
-    let mut cooked: Vec<Option<Result<Vec<u8>>>> = stale.iter().map(|_| None).collect();
+    let mut cooked: Vec<Option<Result<(Vec<u8>, Option<Vec<u8>>)>>> =
+        stale.iter().map(|_| None).collect();
     let per_thread = stale.len().div_ceil(threads.max(1));
     std::thread::scope(|scope| {
         for (people, slots) in stale.chunks(per_thread).zip(cooked.chunks_mut(per_thread)) {
@@ -210,14 +216,67 @@ pub fn cook(assets: &Path, source: &Path, threads: usize) -> Result<CookedPeople
             });
         }
     });
-    for ((_, file, key_file, key), bytes) in stale.into_iter().zip(cooked) {
-        let bytes = bytes.context("a cooking thread stopped early")??;
+    for ((_, file, bc_file, key_file, key), bytes) in stale.into_iter().zip(cooked) {
+        let (bytes, bc_bytes) = bytes.context("a cooking thread stopped early")??;
         fs::write(&file, &bytes)?;
+        if let (Some(bc_file), Some(bc_bytes)) = (bc_file, bc_bytes) {
+            fs::write(bc_file, &bc_bytes)?;
+            result.bc_bytes += bc_bytes.len();
+        }
         fs::write(&key_file, key)?;
         result.bytes += bytes.len();
         result.written.push(file);
     }
     Ok(result)
+}
+
+/// A take as the cook wants it: its name, how it is retargeted, its motion, and a hash of
+/// the two files it was read from.
+type ReadTake = (&'static str, Retarget, Motion, blake3::Hash);
+
+/// Reads every take a villager is given, each once.
+fn read_takes(source: &Path) -> Result<Vec<ReadTake>> {
+    let mut names: Vec<&str> = VILLAGERS
+        .iter()
+        .flat_map(|v| v.takes.iter().copied())
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    let mut takes = Vec::new();
+    for name in names {
+        let sidecar = fs::read(source.join(format!("motion/{name}.json")))
+            .with_context(|| format!("the sidecar of the take `{name}`"))?;
+        let npz = fs::read(source.join(format!("motion/{name}.npz")))
+            .with_context(|| format!("the take `{name}`"))?;
+        let take: Take = serde_json::from_slice(&sidecar)
+            .with_context(|| format!("the sidecar of the take `{name}`"))?;
+        let motion =
+            Motion::from_npz(&npz).with_context(|| format!("the take `{name}` did not read"))?;
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&sidecar).update(&npz);
+        takes.push((name, Retarget::from(&take), motion, hasher.finalize()));
+    }
+    Ok(takes)
+}
+
+/// The person's file with BC7 maps, in a build that has the encoder.
+#[cfg(feature = "bc")]
+fn block_compressed_bytes(cooked: &ashlar_people::cooked::CookedPerson) -> Result<Option<Vec<u8>>> {
+    Ok(Some(
+        ashlar_people_bake::block_compressed(cooked).to_bytes()?,
+    ))
+}
+
+/// No encoder in this build, so no second copy.
+#[cfg(not(feature = "bc"))]
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "the same signature as the build with the encoder, where writing can fail"
+)]
+fn block_compressed_bytes(
+    _cooked: &ashlar_people::cooked::CookedPerson,
+) -> Result<Option<Vec<u8>>> {
+    Ok(None)
 }
 
 #[cfg(test)]

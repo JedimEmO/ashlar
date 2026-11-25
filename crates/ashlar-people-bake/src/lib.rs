@@ -22,6 +22,8 @@
     reason = "the people crates were written under a lint set that allowed numeric casts; \
               each one is to be checked and given its own reason, and until then the crate says so"
 )]
+#[cfg(feature = "bc")]
+mod compress;
 mod cook;
 mod texture;
 mod workshop;
@@ -29,6 +31,8 @@ mod workshop;
 use std::collections::BTreeMap;
 
 pub use ashlar_people_bevy::*;
+#[cfg(feature = "bc")]
+pub use compress::block_compressed;
 pub use cook::{CookError, capture, near_only};
 pub use texture::{TextureRole, TextureWrap, filtered_sampler, texture_image};
 pub use workshop::{PeopleDetail, PeopleWorkshop, stores_of};

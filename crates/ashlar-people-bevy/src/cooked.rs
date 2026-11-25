@@ -11,7 +11,8 @@ use ashlar_people::{
     SocketId,
     cooked::{
         COOKED_EXTENSION, CookedAlpha, CookedAttach, CookedClip, CookedError, CookedImage,
-        CookedMaterial, CookedMesh, CookedPerson, CookedStandard, MaterialKind, PartRole,
+        CookedMaterial, CookedMesh, CookedPerson, CookedStandard, MapEncoding, MaterialKind,
+        PartRole,
     },
 };
 use ashlar_people_anim::{Clip, ClipSet, Pose};
@@ -389,7 +390,19 @@ pub fn cooked_clip(clip: &Clip) -> CookedClip {
 }
 
 fn image_of(cooked: &CookedImage) -> Image {
-    let first = (cooked.width as usize * cooked.height as usize * 4).min(cooked.data.len());
+    let format = match (cooked.encoding, cooked.srgb) {
+        (MapEncoding::Rgba8, true) => TextureFormat::Rgba8UnormSrgb,
+        (MapEncoding::Rgba8, false) => TextureFormat::Rgba8Unorm,
+        (MapEncoding::Bc7, true) => TextureFormat::Bc7RgbaUnormSrgb,
+        (MapEncoding::Bc7, false) => TextureFormat::Bc7RgbaUnorm,
+    };
+    // `Image::new` wants the first level alone and checks its length; the levels after
+    // it go in with the count.
+    let (width, height) = cooked.level_size(0);
+    let first = cooked
+        .encoding
+        .level_bytes(width, height)
+        .min(cooked.data.len());
     let mut image = Image::new(
         Extent3d {
             width: cooked.width,
@@ -398,11 +411,7 @@ fn image_of(cooked: &CookedImage) -> Image {
         },
         TextureDimension::D2,
         cooked.data[..first].to_vec(),
-        if cooked.srgb {
-            TextureFormat::Rgba8UnormSrgb
-        } else {
-            TextureFormat::Rgba8Unorm
-        },
+        format,
         RenderAssetUsages::RENDER_WORLD,
     );
     image.texture_descriptor.mip_level_count = cooked.mip_levels.max(1);

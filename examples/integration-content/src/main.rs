@@ -347,6 +347,35 @@ fn station_step(
     Ok(())
 }
 
+/// Cooks the settlement's people and says what was written.
+fn cook_people(threads: usize) -> Result<()> {
+    let people_started = Instant::now();
+    let people = integration_content::people::cook(
+        Path::new(ASSETS),
+        Path::new(integration_content::people::SOURCE),
+        threads,
+    )?;
+    match &people.skipped {
+        Some(why) => println!("no people: {why}"),
+        None => println!(
+            "{} people cooked and {} kept under {}, {:.1} MB, {:.1?}",
+            people.written.len(),
+            people.kept,
+            integration_content::people::PEOPLE_DIR,
+            megabytes(people.bytes),
+            people_started.elapsed()
+        ),
+    }
+    if people.bc_bytes > 0 {
+        println!(
+            "and with BC7 maps under {}, {:.1} MB",
+            integration_content::people::PEOPLE_BC_DIR,
+            megabytes(people.bc_bytes)
+        );
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let mut arguments = std::env::args().skip(1).peekable();
     if arguments.peek().map(String::as_str) == Some("populated") {
@@ -424,23 +453,7 @@ fn main() -> Result<()> {
         directories.join(" and "),
         megabytes(cooked.material_bytes)
     );
-    let people_started = Instant::now();
-    let people = integration_content::people::cook(
-        Path::new(ASSETS),
-        Path::new(integration_content::people::SOURCE),
-        threads,
-    )?;
-    match &people.skipped {
-        Some(why) => println!("no people: {why}"),
-        None => println!(
-            "{} people cooked and {} kept under {}, {:.1} MB, {:.1?}",
-            people.written.len(),
-            people.kept,
-            integration_content::people::PEOPLE_DIR,
-            megabytes(people.bytes),
-            people_started.elapsed()
-        ),
-    }
+    cook_people(threads)?;
     println!(
         "content step: {:.1?} ({})",
         started.elapsed(),

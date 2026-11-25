@@ -12,7 +12,7 @@ publish = false
 # `ashlar-content`; `astc` compiles ARM's astcenc, which is C++.
 [features]
 default = []
-bc = ["ashlar-content/bc"]
+bc = ["ashlar-content/bc", "ashlar-people-bake/bc"]
 astc = ["ashlar-content/astc"]
 
 # The library is the content step as functions, so a tool or a test can cook

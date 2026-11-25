@@ -18,7 +18,7 @@ use crate::SocketId;
 /// The first four bytes of a cooked person.
 pub const COOKED_MAGIC: [u8; 4] = *b"APRS";
 /// The version of the layout. A file of another version is refused.
-pub const COOKED_VERSION: u32 = 2;
+pub const COOKED_VERSION: u32 = 3;
 /// The extension a cooked person is written under.
 pub const COOKED_EXTENSION: &str = "person";
 
@@ -52,6 +52,18 @@ pub enum CookedError {
         index: usize,
         /// How many there are.
         len: usize,
+    },
+    /// A map does not hold the bytes its size, levels and encoding come to.
+    #[error(
+        "map {image} of the cooked person holds {found} bytes, and its levels come to {expected}"
+    )]
+    Map {
+        /// Which image.
+        image: usize,
+        /// The bytes it holds.
+        found: usize,
+        /// The bytes its levels come to.
+        expected: usize,
     },
 }
 
@@ -194,6 +206,48 @@ pub struct CookedMorph {
     pub normals: Vec<[f32; 3]>,
 }
 
+/// How a map's texels are held.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MapEncoding {
+    /// Four bytes a texel: red, green, blue and alpha. Every adapter samples it.
+    #[default]
+    Rgba8,
+    /// BC7, sixteen bytes a block of four by four texels, which is a byte a texel.
+    /// Desktop adapters sample it; phones do not.
+    Bc7,
+}
+
+impl MapEncoding {
+    /// The bytes of one level `width` by `height` texels.
+    #[must_use]
+    pub const fn level_bytes(self, width: u32, height: u32) -> usize {
+        match self {
+            Self::Rgba8 => width as usize * height as usize * 4,
+            Self::Bc7 => width.div_ceil(4) as usize * height.div_ceil(4) as usize * 16,
+        }
+    }
+}
+
+impl CookedImage {
+    /// The size of level `level` in texels; a side stops halving at one.
+    #[must_use]
+    pub fn level_size(&self, level: u32) -> (u32, u32) {
+        let side = |side: u32| side.checked_shr(level).unwrap_or(0).max(1);
+        (side(self.width), side(self.height))
+    }
+
+    /// The bytes `data` holds when every level is there.
+    #[must_use]
+    pub fn expected_bytes(&self) -> usize {
+        (0..self.mip_levels.max(1))
+            .map(|level| {
+                let (width, height) = self.level_size(level);
+                self.encoding.level_bytes(width, height)
+            })
+            .sum()
+    }
+}
+
 /// A map with its mips and how it is sampled.
 #[allow(
     clippy::struct_excessive_bools,
@@ -209,7 +263,9 @@ pub struct CookedImage {
     pub srgb: bool,
     /// How many levels `data` holds, the first included.
     pub mip_levels: u32,
-    /// Four bytes a pixel, level after level.
+    /// How `data` holds its texels.
+    pub encoding: MapEncoding,
+    /// The texels in `encoding`, level after level.
     pub data: Vec<u8>,
     /// Whether it repeats along `u`.
     pub repeat_u: bool,
@@ -418,6 +474,16 @@ impl CookedPerson {
                 index("image", texture as usize, self.images.len())?;
             }
         }
+        for (image, map) in self.images.iter().enumerate() {
+            let expected = map.expected_bytes();
+            if map.data.len() != expected {
+                return Err(CookedError::Map {
+                    image,
+                    found: map.data.len(),
+                    expected,
+                });
+            }
+        }
         Ok(())
     }
 
@@ -560,6 +626,7 @@ mod tests {
                 height: 2,
                 srgb: true,
                 mip_levels: 2,
+                encoding: MapEncoding::Rgba8,
                 data: vec![128; 20],
                 repeat_u: true,
                 repeat_v: false,
@@ -612,6 +679,27 @@ mod tests {
             CookedPerson::from_bytes(b"nope, not at all"),
             Err(CookedError::NotAPerson)
         ));
+    }
+
+    #[test]
+    fn a_map_short_of_its_levels_is_refused() {
+        let mut person = person();
+        person.images[0].data.pop();
+        assert!(matches!(
+            person.check(),
+            Err(CookedError::Map {
+                image: 0,
+                found: 19,
+                expected: 20
+            })
+        ));
+    }
+
+    #[test]
+    fn a_block_compressed_level_is_a_byte_a_texel_and_never_under_a_block() {
+        assert_eq!(MapEncoding::Bc7.level_bytes(256, 256), 256 * 256);
+        assert_eq!(MapEncoding::Bc7.level_bytes(2, 1), 16);
+        assert_eq!(MapEncoding::Rgba8.level_bytes(2, 1), 8);
     }
 
     #[test]

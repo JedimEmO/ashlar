@@ -466,6 +466,7 @@ dependencies = [
  "ashlar-people-skin",
  "ashlar-people-wardrobe",
  "bevy",
+ "ctt-intel-texture-compressor",
  "glam",
  "thiserror 2.0.20",
 ]

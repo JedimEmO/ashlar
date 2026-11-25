@@ -196,6 +196,25 @@ That gave back 2.3 ms inside the cottage, where everyone is far, 0.7 ms at `spaw
 | `cottage-inside` | 15.53 | 17.23 |
 | `far-view` | 8.94 | 9.72 |
 
+### Maps in BC7
+
+A map as baked is four bytes a texel, and a street person has 37 to 47 of them: 31 MB once read.
+Built with `bc`, the content step writes every person a second time under `people-bc`, with each map as BC7.
+That is a byte a texel, 7.7 MB a person, on disk and on the GPU.
+The game asks for that copy where the adapter samples BC and the files are there, and for the plain one otherwise;
+in a browser, where it cannot look first, a copy that does not load is asked for again plain.
+
+The game's video memory with eight people fell from about 1,200 MiB to about 940.
+Without people the same run read between 910 and 1,060, so the eight now sit inside what that reading can tell apart.
+The frame did not change: the maps were never what a person costs to draw.
+The three stills of the people differ from the plain copy's by a mean of 0.02 of 255, and by 28 at the worst pixel.
+
+On disk the gain is small, 67 MB to 54.
+Zstandard already packed the plain maps well, and BC7 does not pack further.
+Six of a person's seven megabytes are now their meshes.
+
+Encoding the eight takes 12 s on this machine, once; a person whose key has not changed is kept.
+
 ### What the browser refused
 
 Chrome's compiler takes a derivative only in uniform control flow, and the native one does not mind.
@@ -209,8 +228,10 @@ before, the page said only that a module was invalid.
 - **Half a millisecond and 20 MiB a person, on a desktop GPU.** Eight is affordable there. Thirty is not, and a phone is out of the question.
 - **The game links a third crate.** It linked `ashlar-bevy` and `bevy`. It now links `ashlar-people-bevy` too.
   The boundary test forbids it the crates that make a person.
-- **67 MB of people on disk, 7 to 11 MB each.** The maps are plain RGBA with mips: 24 to 36 MB a person once read.
-  That is too much for the browser build, where nothing has measured it yet.
+- **54 MB of people on disk with BC7 maps, 67 without, and both copies when the step is built with `bc`.**
+  Most of a person's file is now meshes, which are written plain.
+  Nothing has measured the browser build's download.
+- **No ASTC copy.** A phone gets the plain maps, four times the memory.
 - **The cooked file's key does not see code.** A change to how people are made needs the `people` directory deleted.
 - **Lint debt.** Each moved crate opens with an allowance for numeric casts, with a reason. The rest of the workspace has none.
 - **A person needs a pack the repository does not hold.** A checkout without `assets/people/canonical.bodypack` has no people, in the game or in the gate.
@@ -219,8 +240,8 @@ before, the page said only that a module was invalid.
 
 ## What is still short
 
-- **Lighter people.** Maps in a GPU format, merged meshes and levels of detail.
-  The cook is the place for all three, and none is done.
+- **Lighter people.** Merged meshes, levels of detail and a mesh codec.
+  The cook is the place for all three, and none is done. The maps are done, for adapters that sample BC.
 - The browser build draws with people in headless Chrome: no validation error, and frames after loading.
   Nobody has looked at it, since this machine's Chrome puts no WebGPU canvas in a screenshot, and nothing has timed it.
 - People walk only where the ground is known, within about 100 m of the player; further off they are hidden.

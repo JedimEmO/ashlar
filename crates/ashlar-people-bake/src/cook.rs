@@ -13,8 +13,8 @@ use ashlar_people::{
     CharacterSpec, EvalError,
     cooked::{
         CookedAlpha, CookedAttach, CookedBone, CookedImage, CookedMaterial, CookedMesh,
-        CookedMorph, CookedPart, CookedPerson, CookedSocket, CookedStandard, MaterialKind,
-        PartRole,
+        CookedMorph, CookedPart, CookedPerson, CookedSocket, CookedStandard, MapEncoding,
+        MaterialKind, PartRole,
     },
 };
 use ashlar_people_anim::{Motion, Retarget, retarget};
@@ -555,6 +555,7 @@ fn cooked_image(part: &str, image: &Image) -> Result<CookedImage, CookError> {
         height: image.texture_descriptor.size.height,
         srgb,
         mip_levels: image.texture_descriptor.mip_level_count,
+        encoding: MapEncoding::Rgba8,
         data,
         repeat_u,
         repeat_v,

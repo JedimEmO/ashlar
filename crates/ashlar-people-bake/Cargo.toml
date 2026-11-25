@@ -6,7 +6,14 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+# `bc` adds `block_compressed`, which turns a cooked person's maps into BC7. Off by
+# default for the encoder's sake, as in `ashlar-material`.
+[features]
+default = []
+bc = ["dep:ctt-intel-texture-compressor"]
+
 [dependencies]
+ctt-intel-texture-compressor = { workspace = true, optional = true }
 bevy = { workspace = true, features = [
     "bevy_asset",
     "bevy_pbr",
