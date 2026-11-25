@@ -27,7 +27,7 @@ use bevy::{image::CompressedImageFormatSupport, light::NotShadowCaster, prelude:
 use crate::{
     colliders::{Bystanders, Collisions, Player},
     hud::{self, Loading},
-    sky::DayCycle,
+    sky::{DayCycle, Weather},
     walk::Shape,
 };
 
@@ -61,6 +61,13 @@ const WAY_AHEAD: f32 = 0.7;
 const HURRY: f32 = 0.15;
 /// How many seconds of a stay a person who is behind gives up each second.
 const CUT_SHORT: f32 = 3.0;
+
+/// People go in when the storm is this far in.
+const STORM_IN: f32 = 0.4;
+/// And come out again when it has fallen to this.
+const STORM_OUT: f32 = 0.15;
+/// Who stays out in it: somebody has to stand the watch.
+const OUT_IN_ALL_WEATHERS: &str = "watchman";
 
 /// The village's file, relative to the game's assets.
 pub const VILLAGE: &str = "people/hamlet.village.ron";
@@ -114,6 +121,8 @@ pub struct Hamlet {
     pub life: Option<Life>,
     /// Whether the file was looked for and found wanting, so nobody is waited for.
     empty: bool,
+    /// Whether a storm has people indoors.
+    storm: bool,
 }
 
 impl Hamlet {
@@ -691,7 +700,12 @@ fn in_the_way(at: Vec2, heading: Vec2, player: Vec3) -> bool {
     reason = "one pass over a person: their moment, their place, their clip and what it fades from"
 )]
 fn live(
-    (time, clock, day): (Res<Time>, Option<Res<AshlarClock>>, Option<Res<DayCycle>>),
+    (time, clock, day, weather): (
+        Res<Time>,
+        Option<Res<AshlarClock>>,
+        Option<Res<DayCycle>>,
+        Option<Res<Weather>>,
+    ),
     ground: Option<Res<Collisions>>,
     players: Query<&Player>,
     mut hamlet: ResMut<Hamlet>,
@@ -715,6 +729,15 @@ fn live(
     let Some(now) = hamlet.now(&day) else {
         return;
     };
+    // A storm sends people home, and they come out when it has passed. Between the two
+    // levels nothing changes, so a storm that wavers does not have them in and out.
+    let level = weather.map_or(0.0, |weather| weather.level);
+    if level >= STORM_IN {
+        hamlet.storm = true;
+    } else if level <= STORM_OUT {
+        hamlet.storm = false;
+    }
+    let storm = hamlet.storm;
     let Some(life) = hamlet.life.as_mut() else {
         return;
     };
@@ -731,6 +754,12 @@ fn live(
     let eyes = player.map(|player| player.walker.feet + Vec3::Y * player.settings.height);
     for (person, mut resident, clips, mut transform, mut animation, mut visibility) in &mut people {
         let mine = now - f64::from(resident.behind);
+        let sent = life.sent_home(resident.index);
+        if storm && !sent && resident.calling != OUT_IN_ALL_WEATHERS {
+            life.send_home(resident.index, mine);
+        } else if !storm && sent {
+            life.call_back(resident.index, mine);
+        }
         let moment = life.moment(resident.index, mine);
         let walking = moment.doing == Activity::Walk;
         let blocked = walking

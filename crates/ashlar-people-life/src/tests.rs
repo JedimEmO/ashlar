@@ -426,3 +426,97 @@ fn the_lamps_are_seen_to_at_dusk_and_at_dawn_every_one_and_on_time() {
         .expect("it was seen to yesterday");
     assert!(began < life.time_of(3, 0.0) && life.hour_at(began) > 15.0);
 }
+
+#[test]
+fn one_sent_home_walks_there_stays_in_and_walks_back_into_their_day() {
+    let mut life = life();
+    let farmer = 0;
+    // Somewhere in the morning the farmer is at work in the field, in plain sight.
+    let start = life.time_of(2, 8.0);
+    let sent = (0..4000)
+        .map(|second| start + f64::from(second))
+        .find(|&time| {
+            let moment = life.moment(farmer, time);
+            moment.doing == Hoe && moment.into > 5.0 && moment.left > 5.0
+        })
+        .expect("a farmer hoes in the morning");
+    life.send_home(farmer, sent);
+    assert!(life.sent_home(farmer));
+    // They walk home without a jump, and are indoors when they get there.
+    let home = life.village().residents[farmer].home;
+    let pace = life.village().residents[farmer].pace;
+    let mut before = life.moment(farmer, sent);
+    let mut time = sent;
+    let called = sent + 400.0;
+    while time < called {
+        time += 0.25;
+        let now = life.moment(farmer, time);
+        assert!(
+            now.at.distance(before.at) <= pace * 0.25 * 1.05 + 1e-3,
+            "a jump on the way home"
+        );
+        before = now;
+    }
+    assert_eq!(
+        (before.place, before.seen),
+        (home, false),
+        "home and indoors"
+    );
+    assert_eq!(before.doing, Housework);
+
+    // Called back, they walk out to what their plan has them at, and from then on they
+    // are exactly where their plan says.
+    life.call_back(farmer, called);
+    assert!(!life.sent_home(farmer));
+    let mut untouched = self::life();
+    let mut agreed = None;
+    while time < called + 3000.0 {
+        time += 0.25;
+        let now = life.moment(farmer, time);
+        assert!(
+            now.at.distance(before.at) <= pace * 0.25 * 1.05 + 1e-3,
+            "a jump on the way back at {}",
+            clock(life.hour_at(time))
+        );
+        before = now;
+        let planned = untouched.moment(farmer, time);
+        if agreed.is_none() && now.at == planned.at && now.doing == planned.doing && now.seen {
+            agreed = Some(time);
+        }
+        if let Some(since) = agreed
+            && time > since + f64::from(TURN)
+        {
+            assert_eq!(now.at, planned.at, "back in their day, they stay in it");
+            assert_eq!(now.doing, planned.doing);
+        }
+    }
+    assert!(agreed.is_some(), "they got back into their day");
+}
+
+#[test]
+fn one_sent_home_while_walking_finishes_the_walk_and_one_at_home_stays() {
+    let mut life = life();
+    let farmer = 0;
+    let start = life.time_of(2, 5.0);
+    let walking = (0..4000)
+        .map(|second| start + f64::from(second))
+        .find(|&time| {
+            let moment = life.moment(farmer, time);
+            moment.doing == Activity::Walk && moment.left > 4.0
+        })
+        .expect("a farmer walks to work");
+    let heading_for = life.moment(farmer, walking).place;
+    life.send_home(farmer, walking);
+    let next = life.moment(farmer, walking + 2.0);
+    assert_eq!((next.doing, next.place), (Activity::Walk, heading_for));
+
+    // Asleep at night, being sent home changes nothing, and nor does being called back.
+    let elder = 4;
+    let night = life.time_of(2, 2.0);
+    let asleep = life.moment(elder, night);
+    life.send_home(elder, night);
+    assert_eq!(life.moment(elder, night + 1.0).at, asleep.at);
+    life.call_back(elder, night + 50.0);
+    let later = life.moment(elder, night + 60.0);
+    assert_eq!((later.at, later.seen), (asleep.at, false));
+}

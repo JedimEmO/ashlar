@@ -120,6 +120,20 @@ A street lamp the watchman sees to casts its light from when his hand goes up to
 On the first day he sets out at a quarter to four and reaches the fifth lamp at about twenty to seven, a little after dark.
 A lamp nobody sees to is lit by the hour, as all of them were.
 
+### The one thing that sets a plan aside
+
+A storm is brought in by the player, with a key, at any moment. No plan can know it.
+So `Life` has one way out of a plan: `send_home` and `call_back`.
+One sent home finishes the walk they are on, or stops what they are at, walks home and stays in.
+Called back, they walk out to the next thing their plan has them at, timed to be there for it, and are in their plan again from there.
+A test holds that they do not jump on the way, and that once back they are exactly where the plan says.
+
+The game sends everybody home when the storm is two fifths in and calls them back when it has fallen to 0.15.
+The watchman stays out. Somebody has to.
+
+This is state, the only state `Life` keeps, and it is the cost named below made concrete:
+every reaction that lasts needs something like it.
+
 ### Asking
 
 A person under the crosshair is a thing the play layer knows: its label is their calling, and `E` asks.
@@ -142,7 +156,7 @@ Who is in each shot has changed, so the rows do not compare one for one with the
 ## What it costs
 
 - **Nothing that happens changes a day.** Block a farmer's way for an hour and they catch up; they do not go hungry, and the stall does not go unkept.
-  Rain does not send anybody indoors. A reaction that lasts has to be built as an exception to the plan.
+  A reaction that lasts has to be built as an exception to the plan, as the storm was.
 - **A walk across the hamlet is an hour or two of the clock.** The day runs in 24 minutes and people walk at walking pace.
   Tasks are long to match, two or three hours of the clock, and a meal can be missed by a spell of work that runs over.
 - **The ways are drawn by hand.** 38 nodes and 37 ways for one hamlet, and the planner does not know a fence from a field.
@@ -162,6 +176,7 @@ Who is in each shot has changed, so the rows do not compare one for one with the
 - A lamp's glass glows by the hour whether the watchman has been or not; only the light it casts waits for him, and in most looks that light is faint.
 - The dawn round takes the lamps nearest first, and leaves the one behind him to last: it burns until ten.
 - Nobody is out at night; the watchman goes to bed.
+- People walk home from a storm at their walking pace. Nobody runs.
 - The keep is 240 m away, three hours' walk, and nobody goes there.
 
 ## Alternatives

@@ -254,7 +254,13 @@ impl Planner {
             .unwrap_or(0.0)
     }
 
-    fn walk_between(&self, village: &Village, from: (u16, u16), to: (u16, u16), lane: f32) -> Walk {
+    pub(crate) fn walk_between(
+        &self,
+        village: &Village,
+        from: (u16, u16),
+        to: (u16, u16),
+        lane: f32,
+    ) -> Walk {
         let end = |(place, spot): (u16, u16)| {
             let place = &village.places[usize::from(place)];
             let spot = &place.spots[usize::from(spot)];

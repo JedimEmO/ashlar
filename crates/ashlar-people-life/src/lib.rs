@@ -24,7 +24,7 @@ mod routines;
 mod village;
 mod ways;
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use glam::Vec2;
 
@@ -79,10 +79,20 @@ pub struct Moment {
     pub walked: f32,
 }
 
+/// A stretch of somebody's day that something in play has put in place of their plan:
+/// sent home, and called back out.
+struct Detour {
+    /// What they do in it, step by step, as a plan is.
+    plan: Arc<Plan>,
+    /// Whether they are still to be called back: the last step has no end yet.
+    open: bool,
+}
+
 /// A village and the days of its people.
 pub struct Life {
     village: Village,
     planner: Planner,
+    detours: HashMap<usize, Detour>,
 }
 
 impl Life {
@@ -106,6 +116,7 @@ impl Life {
         Ok(Self {
             village,
             planner: Planner::new(ways),
+            detours: HashMap::new(),
         })
     }
 
@@ -140,9 +151,191 @@ impl Life {
         self.planner.plan(&self.village, resident, day)
     }
 
+    /// The steps `resident` is in at `time`: their plan, or what has been put in its place.
+    fn steps_at(&mut self, resident: usize, time: f64) -> Arc<Plan> {
+        if let Some(detour) = self.detours.get(&resident) {
+            let (first, last) = (
+                &detour.plan.steps[0],
+                &detour.plan.steps[detour.plan.steps.len() - 1],
+            );
+            if time >= first.start && time < last.end {
+                return Arc::clone(&detour.plan);
+            }
+            if !detour.open && time >= last.end {
+                // They are back in their day, and the detour is over.
+                self.detours.remove(&resident);
+            }
+        }
+        self.plan_at(resident, time)
+    }
+
+    /// Whether `resident` has been sent home and not yet called back.
+    #[must_use]
+    pub fn sent_home(&self, resident: usize) -> bool {
+        self.detours
+            .get(&resident)
+            .is_some_and(|detour| detour.open)
+    }
+
+    /// Sends `resident` home at `time`, whatever their plan says, to stay indoors until
+    /// [`call_back`](Self::call_back). One who is walking finishes the walk they are on
+    /// first; one who is at something stops it there.
+    ///
+    /// This is the one thing that sets a plan aside. It is for what a plan cannot know:
+    /// a storm the player brought in.
+    pub fn send_home(&mut self, resident: usize, time: f64) {
+        if self.detours.contains_key(&resident) {
+            return;
+        }
+        let plan = self.plan_at(resident, time);
+        let (_, step) = plan.step_at(time);
+        let about = &self.village.residents[resident];
+        let (pace, home) = (f64::from(about.pace), (about.home, 0_u16));
+        let indoors = if self.village.places[usize::from(home.0)].offers(Activity::Sleep) {
+            Activity::Housework
+        } else {
+            Activity::Away
+        };
+        let mut steps = Vec::new();
+        let mut now = time;
+        let from = match &step.kind {
+            StepKind::Stay { place, spot, .. } => {
+                // What they were at, and a moment more of it to turn for home in. One
+                // already indoors needs none.
+                if (*place, *spot) != home {
+                    now = time + f64::from(TURN);
+                }
+                steps.push(Step {
+                    start: step.start.min(time),
+                    end: now,
+                    kind: step.kind.clone(),
+                });
+                (*place, *spot)
+            }
+            StepKind::Go { place, spot, .. } => {
+                steps.push(step.clone());
+                now = step.end;
+                (*place, *spot)
+            }
+        };
+        if from != home {
+            let walk = self
+                .planner
+                .walk_between(&self.village, from, home, KEEP_RIGHT);
+            let seconds = f64::from(walk.length()) / pace;
+            steps.push(Step {
+                start: now,
+                end: now + seconds,
+                kind: StepKind::Go {
+                    walk,
+                    place: home.0,
+                    spot: home.1,
+                },
+            });
+            now += seconds;
+        }
+        steps.push(Step {
+            start: now,
+            end: f64::INFINITY,
+            kind: StepKind::Stay {
+                place: home.0,
+                spot: home.1,
+                doing: indoors,
+            },
+        });
+        self.detours.insert(
+            resident,
+            Detour {
+                plan: Arc::new(Plan { steps }),
+                open: true,
+            },
+        );
+    }
+
+    /// Calls `resident` back out at `time`: they walk from home to where their plan has
+    /// them, in time to be at something it has them at, and are in their day again from
+    /// there. One whose plan has them at home stays in.
+    pub fn call_back(&mut self, resident: usize, time: f64) {
+        let Some(detour) = self.detours.get(&resident).filter(|detour| detour.open) else {
+            return;
+        };
+        let mut steps = detour.plan.steps.clone();
+        let Some(indoors) = steps.pop() else {
+            return;
+        };
+        // They may still be on their way home. They get there first.
+        let leave = time.max(indoors.start);
+        let about = &self.village.residents[resident];
+        let (pace, home) = (f64::from(about.pace), (about.home, 0_u16));
+        let day = f64::from(self.village.seconds_per_hour) * 24.0;
+        // Today's plan, and tomorrow's for one called back as their day ends.
+        let today = self.plan_at(resident, leave);
+        let tomorrow = self.plan_at(resident, today.steps[today.steps.len() - 1].end + 1.0);
+        let (first, _) = today.step_at(leave);
+        let mut rejoined = false;
+        for stay in today.steps[first..].iter().chain(&tomorrow.steps) {
+            let StepKind::Stay { place, spot, .. } = stay.kind else {
+                continue;
+            };
+            if stay.end <= leave || stay.start > leave + day {
+                continue;
+            }
+            if (place, spot) == home {
+                // Their plan has them indoors: they are, and are in it again.
+                let back = leave.max(stay.start);
+                steps.push(Step {
+                    end: back,
+                    ..indoors.clone()
+                });
+                rejoined = true;
+                break;
+            }
+            let walk = self
+                .planner
+                .walk_between(&self.village, home, (place, spot), KEEP_RIGHT);
+            let seconds = f64::from(walk.length()) / pace;
+            // They set out so as to be there when it begins, or now if it has begun.
+            let depart = leave.max(stay.start - seconds);
+            let arrive = depart + seconds;
+            if arrive + 20.0 > stay.end {
+                continue;
+            }
+            steps.push(Step {
+                end: depart,
+                ..indoors.clone()
+            });
+            steps.push(Step {
+                start: depart,
+                end: arrive,
+                kind: StepKind::Go { walk, place, spot },
+            });
+            steps.push(Step {
+                start: arrive,
+                end: stay.end,
+                kind: stay.kind.clone(),
+            });
+            rejoined = true;
+            break;
+        }
+        if !rejoined {
+            // Nothing to go back out to: they are in their day again from here.
+            steps.push(Step {
+                end: leave,
+                ..indoors
+            });
+        }
+        self.detours.insert(
+            resident,
+            Detour {
+                plan: Arc::new(Plan { steps }),
+                open: false,
+            },
+        );
+    }
+
     /// What `resident` is doing at `time`, in seconds since the first midnight.
     pub fn moment(&mut self, resident: usize, time: f64) -> Moment {
-        let plan = self.plan_at(resident, time);
+        let plan = self.steps_at(resident, time);
         let (number, step) = plan.step_at(time);
         #[allow(clippy::cast_possible_truncation, reason = "seconds into a step")]
         let into = (time - step.start).max(0.0) as f32;
@@ -225,7 +418,7 @@ impl Life {
         let mut centre = Vec2::ZERO;
         let mut together = f64::INFINITY;
         for other in (0..self.village.residents.len()).filter(|&other| other != resident) {
-            let plan = self.plan_at(other, time);
+            let plan = self.steps_at(other, time);
             let (_, step) = plan.step_at(time);
             if let StepKind::Stay {
                 place: theirs,
