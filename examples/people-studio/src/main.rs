@@ -498,6 +498,7 @@ fn rebuild_character(
             let render_assets = CharacterRenderAssets {
                 skin_textures: Some(&skin_tex),
                 soft_hair_edges: true,
+                simulate_cloth: true,
                 standard_materials_only: false,
                 eye_texture: Some(&eye_tex),
                 eye_mesh: portrait.eyes.as_ref(),

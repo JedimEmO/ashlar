@@ -182,6 +182,7 @@ impl Plugin for AshlarPeoplePlugin {
                 Update,
                 (
                     animate_procedural_characters,
+                    thin_shadows,
                     step_simulated_cloth.after(animate_procedural_characters),
                 ),
             );
@@ -464,6 +465,49 @@ pub struct SimulatedCloth {
     pub state: ClothSimState,
 }
 
+/// On a person's root: only the body, the hair's volume and the garments cast shadows.
+///
+/// Lashes, brows, eyes, teeth, hair cards, buttons, buckles and laces are then left out
+/// of every shadow pass. At a few metres their shadows cannot be told from none, and
+/// they are most of a person's draws and, with the hair cards, a third of the triangles.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct ThinShadows;
+
+/// The parts of a person whose shadows [`ThinShadows`] drops, by a word in their name.
+const SHADOWLESS: [&str; 13] = [
+    "eyes",
+    "eyelashes",
+    "tear",
+    "eyebrows",
+    "teeth",
+    "tongue",
+    "cards",
+    "fasteners",
+    "buckle",
+    "laces",
+    "binding",
+    "stud",
+    "band",
+];
+
+fn thin_shadows(
+    mut commands: Commands,
+    people: Query<Entity, Added<ThinShadows>>,
+    children: Query<&Children>,
+    parts: Query<&Name, With<Mesh3d>>,
+) {
+    for person in &people {
+        for part in children.iter_descendants(person) {
+            let Ok(name) = parts.get(part) else {
+                continue;
+            };
+            if SHADOWLESS.iter().any(|word| name.as_str().contains(word)) {
+                commands.entity(part).insert(NotShadowCaster);
+            }
+        }
+    }
+}
+
 /// Mutable Bevy asset stores bundled for [`spawn_equipped_character_styled`].
 pub struct CharacterMaterialStores<'a> {
     /// Mesh asset store.
@@ -495,6 +539,9 @@ pub struct CharacterRenderAssets<'a> {
     /// The result is noise that temporal anti-aliasing resolves into soft strands, so set
     /// this only for a camera with `TemporalAntiAliasing`.
     pub soft_hair_edges: bool,
+    /// Simulate skirts and cloaks on the CPU each frame. Without it they are skinned to
+    /// the body like any other garment, which costs nothing per frame.
+    pub simulate_cloth: bool,
     /// Use only [`StandardMaterial`] and leave the skin, hair, eye and cloth stores untouched.
     pub standard_materials_only: bool,
     /// Procedural eye iris/sclera texture.
@@ -700,6 +747,7 @@ pub fn spawn_equipped_character(
         equipped,
         &CharacterRenderAssets {
             standard_materials_only: true,
+            simulate_cloth: true,
             ..default()
         },
         root_transform,
@@ -1349,7 +1397,7 @@ pub fn spawn_equipped_character_styled(
         let cloth_opt = equipped
             .simulated_cloth
             .iter()
-            .find(|c| c.mesh_name == eq.name)
+            .find(|c| render_assets.simulate_cloth && c.mesh_name == eq.name)
             .cloned();
 
         let (bmesh, sim_bundle) = if let Some(cloth_data) = cloth_opt {
@@ -1527,14 +1575,24 @@ fn leak_known_bone_name(name: &str) -> &'static str {
 
 fn animate_procedural_characters(
     time: Res<Time>,
-    mut chars: Query<(&AshlarPerson, &mut PersonAnimation, Option<&PersonClips>)>,
+    mut chars: Query<(
+        &AshlarPerson,
+        &mut PersonAnimation,
+        Option<&PersonClips>,
+        Option<&InheritedVisibility>,
+    )>,
     mut bones: Query<(&BoneRestPose, &mut Transform)>,
     mut mesh_morphs: Query<&mut MeshMorphWeights>,
 ) {
     let dt = time.delta_secs();
-    for (ch, mut anim, clips) in &mut chars {
+    for (ch, mut anim, clips, shown) in &mut chars {
         if anim.playing {
             anim.time += dt;
+        }
+        // A person nobody can see keeps the pose they had: moving fifty bones marks
+        // fifty transforms and every skin under them as changed.
+        if shown.is_some_and(|shown| !shown.get()) {
+            continue;
         }
         let t = anim.time;
         let breathe = (t * 1.35).sin();
@@ -1834,7 +1892,10 @@ mod tests {
                         &mut commands,
                         &mut stores,
                         &equipped,
-                        &CharacterRenderAssets::default(),
+                        &CharacterRenderAssets {
+                            simulate_cloth: true,
+                            ..default()
+                        },
                         Transform::IDENTITY,
                     );
                 },

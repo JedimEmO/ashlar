@@ -31,6 +31,10 @@ pub struct PeopleDetail {
     pub hair: u32,
     /// Side of the hair-card and beard-card atlases.
     pub cards: u32,
+    /// Whether skirts and cloaks are simulated each frame or only skinned.
+    pub cloth: bool,
+    /// Whether the small parts cast shadows. See [`crate::ThinShadows`].
+    pub small_shadows: bool,
 }
 
 impl PeopleDetail {
@@ -40,6 +44,8 @@ impl PeopleDetail {
         eye: 1024,
         hair: 512,
         cards: 1024,
+        cloth: true,
+        small_shadows: true,
     };
     /// For people met in a street, a few metres off.
     pub const STREET: Self = Self {
@@ -47,6 +53,8 @@ impl PeopleDetail {
         eye: 256,
         hair: 256,
         cards: 512,
+        cloth: false,
+        small_shadows: false,
     };
 }
 
@@ -117,6 +125,7 @@ impl PeopleWorkshop {
         let assets = CharacterRenderAssets {
             skin_textures: Some(&skin),
             soft_hair_edges: true,
+            simulate_cloth: detail.cloth,
             standard_materials_only: false,
             eye_texture: Some(&eye),
             eye_mesh: portrait.eyes.as_ref(),
@@ -135,9 +144,12 @@ impl PeopleWorkshop {
             beard_cards_mesh: portrait.beard_cards.as_ref(),
             material_catalog: Some(&self.fabrics),
         };
-        Ok(spawn_equipped_character_styled(
-            commands, stores, &equipped, &assets, transform,
-        ))
+        let spawned =
+            spawn_equipped_character_styled(commands, stores, &equipped, &assets, transform);
+        if !detail.small_shadows {
+            commands.entity(spawned.root).insert(crate::ThinShadows);
+        }
+        Ok(spawned)
     }
 }
 
