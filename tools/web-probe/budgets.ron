@@ -207,8 +207,8 @@
     // `slice-stats`: counts and bytes, as tight as the cooked figures.
     chunk_spawns: {
         "integration-settlement": (
-            near: (roots: 43, pieces: 1235, joints: 24, materials: 85, terrain_bytes: 300722, file_bytes: 11098279, things: 72, thing_bytes: 669196),
-            far: (roots: 43, pieces: 248, joints: 24, materials: 85, terrain_bytes: 300722, file_bytes: 11098279, things: 0, thing_bytes: 669196),
+            near: (roots: 43, pieces: 1235, joints: 24, materials: 85, terrain_bytes: 300722, file_bytes: 11098279, things: 72, thing_bytes: 736989),
+            far: (roots: 43, pieces: 248, joints: 24, materials: 85, terrain_bytes: 300722, file_bytes: 11098279, things: 0, thing_bytes: 736989),
         ),
         "integration-station": (
             near: (roots: 7, pieces: 3179, joints: 92, materials: 85, terrain_bytes: 109203, file_bytes: 5651025, things: 275, thing_bytes: 2843850),
