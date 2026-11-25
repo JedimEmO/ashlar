@@ -111,7 +111,7 @@ fn the_station_tour_is_named_for_the_station_and_stands_on_its_deck() {
 
 /// Every shot of the settlement's tour, by name, as it stood before the
 /// station came: the station adds none to it and moves none.
-const SETTLEMENT_SHOTS: [&str; 69] = [
+const SETTLEMENT_SHOTS: [&str; 72] = [
     "spawn",
     "green",
     "cottage-door",
@@ -181,6 +181,9 @@ const SETTLEMENT_SHOTS: [&str; 69] = [
     "green-common",
     "stone-store-full",
     "keep-armoury",
+    "people-green",
+    "people-road",
+    "people-street",
 ];
 
 #[test]
