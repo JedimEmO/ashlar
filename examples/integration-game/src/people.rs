@@ -232,15 +232,15 @@ impl Resident {
     /// field. The well next."
     #[must_use]
     pub fn said(&self) -> String {
-        let mut said = format!("The {} is {}.", self.calling, self.about);
-        if let Some(then) = &self.then {
-            let mut then = then.clone();
-            if let Some(first) = then.get_mut(..1) {
-                first.make_ascii_uppercase();
-            }
-            said.push_str(&format!(" {then} next."));
+        let about = format!("The {} is {}.", self.calling, self.about);
+        let Some(then) = &self.then else {
+            return about;
+        };
+        let mut then = then.clone();
+        if let Some(first) = then.get_mut(..1) {
+            first.make_ascii_uppercase();
         }
-        said
+        format!("{about} {then} next.")
     }
 
     /// What a label calls them: "Smallholder".
