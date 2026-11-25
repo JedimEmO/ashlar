@@ -97,6 +97,7 @@ fn stats(path: &Path) -> Result<(), String> {
             let mut covers = BodyRegionMask::NONE;
             let mut hair = HairClipMode::Full;
             let mut worn = 0;
+            let mut worn_parts = 0;
             let mut disk = body_bytes.len();
             for garment in &recipe.garments {
                 let garment_bytes = read(&beside.join(garment))?;
@@ -106,6 +107,7 @@ fn stats(path: &Path) -> Result<(), String> {
                 covers = covers.union(garment.covers);
                 hair = hair.combine(garment.hair);
                 worn += triangles(&garment.drawn, |_| true);
+                worn_parts += garment.drawn.parts.len();
             }
             let cut = body
                 .drawn
@@ -116,14 +118,16 @@ fn stats(path: &Path) -> Result<(), String> {
                     _ => None,
                 })
                 .min();
-            let drawn = triangles(&body.drawn, |part| match part.shown {
+            let shown = |part: &CookedPart| match part.shown {
                 Shown::Always => true,
                 Shown::Uncovered(regions) => covers.0 & regions.0 != regions.0,
                 Shown::Hair(clip) => Some(clip) == cut,
-            });
+            };
+            let drawn = triangles(&body.drawn, shown);
+            let parts = body.drawn.parts.iter().filter(|part| shown(part)).count() + worn_parts;
             println!(
-                "{name}: {} and {} garments, {:.2} MB on disk with them; {} triangles drawn, \
-                 {drawn} of the body and {worn} worn",
+                "{name}: {} and {} garments, {:.2} MB on disk with them; {parts} parts and {} \
+                 triangles drawn, {drawn} of the body and {worn} worn",
                 recipe.body,
                 recipe.garments.len(),
                 megabytes(disk),

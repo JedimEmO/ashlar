@@ -190,6 +190,7 @@ impl Villager {
 
     /// Their clothes with the watch's cloak over them. Only the cloak of it is worn: the
     /// colours that make it the watch's are also the trim and the wear of what is under it.
+    /// Everybody on one body wears the cloak cut over the coat of the one whose body it is.
     fn watch_cloak(&self) -> WardrobeSpec {
         WardrobeSpec {
             cloak_dye: WATCH_CLOAK,
@@ -310,9 +311,10 @@ fn body_file(owner: &str) -> String {
 }
 
 /// The name of a garment's file: the body it fits, its slot, and the start of a hash of
-/// its bytes, so one garment cut twice for one body is one file.
-fn garment_file(body: &str, garment: &CookedGarment, bytes: &[u8]) -> String {
-    let hash = blake3::hash(bytes).to_hex();
+/// the wardrobe it was cut in. The name says nothing of the detail it was cooked at, so a
+/// recipe names the same files in a directory cooked closer up.
+fn garment_file(body: &str, garment: &CookedGarment, cut_in: &WardrobeSpec) -> String {
+    let hash = blake3::hash(format!("{cut_in:?}").as_bytes()).to_hex();
     format!("{body}.{}.{}.{GARMENT_EXTENSION}", garment.slot, &hash[..8])
 }
 
@@ -419,7 +421,7 @@ fn cook_files(assets: &Path, source: &Path, threads: usize) -> Result<CookedPeop
                     body.role,
                     villager.seed,
                     villager.role,
-                    villager.on_watch().then(|| villager.watch_cloak()),
+                    villager.on_watch().then(|| body.watch_cloak()),
                     villager.wardrobe(),
                 )
                 .as_bytes(),
@@ -510,43 +512,53 @@ fn cook_files(assets: &Path, source: &Path, threads: usize) -> Result<CookedPeop
                 Job::Clothes(villager) => {
                     let body = villager.body_of();
                     let spec = Person::cast(body.seed, body.role).spec;
-                    let cook = |wardrobe: &WardrobeSpec| -> Result<Vec<CookedGarment>> {
-                        workshop
-                            .cook_garments(&spec, wardrobe)
-                            .with_context(|| format!("the clothes of `{}`", villager.name))
-                    };
-                    let mut outfits = vec![(villager.name.to_owned(), cook(&villager.wardrobe())?)];
-                    if villager.on_watch() {
-                        let mut storm: Vec<CookedGarment> = cook(&villager.cloaked())?
+                    // Each garment with the wardrobe it was cut in, which names its file.
+                    let cook = |wardrobe: WardrobeSpec,
+                                keep: &dyn Fn(&CookedGarment) -> bool|
+                     -> Result<Vec<(CookedGarment, WardrobeSpec)>> {
+                        Ok(workshop
+                            .cook_garments(&spec, &wardrobe)
+                            .with_context(|| format!("the clothes of `{}`", villager.name))?
                             .into_iter()
-                            .filter(|garment| garment.slot != "cloak")
-                            .collect();
-                        storm.extend(
-                            cook(&villager.watch_cloak())?
-                                .into_iter()
-                                .filter(|garment| garment.slot == "cloak"),
-                        );
+                            .filter(|garment| keep(garment))
+                            .map(|garment| (garment, wardrobe.clone()))
+                            .collect())
+                    };
+                    let mut outfits = vec![(
+                        villager.name.to_owned(),
+                        cook(villager.wardrobe(), &|_| true)?,
+                    )];
+                    if villager.on_watch() {
+                        // Their clothes as cut under a cloak, and the watch's cloak, cut once
+                        // for the body over the coat of the one whose body it is.
+                        let mut storm = cook(villager.cloaked(), &|g| g.slot != "cloak")?;
+                        storm.extend(cook(body.watch_cloak(), &|g| g.slot == "cloak")?);
                         outfits.push((format!("{}{STORM}", villager.name), storm));
                     }
                     let mut files: Vec<File> = Vec::new();
+                    let mut cut: Vec<(CookedGarment, String)> = Vec::new();
                     let mut fits = None;
                     for (name, garments) in outfits {
                         let mut recipe = PersonRecipe {
                             body: body_file(body.name),
                             garments: Vec::new(),
                         };
-                        for garment in garments {
+                        for (garment, cut_in) in garments {
                             if fits.is_some_and(|fits| fits != garment.fits) {
                                 bail!("the clothes of `{}` fit two bodies", villager.name);
                             }
                             fits = Some(garment.fits);
-                            let bytes = garment.to_bytes()?;
-                            let file = garment_file(body.name, &garment, &bytes);
-                            recipe.garments.push(file.clone());
-                            if files.iter().all(|(known, ..)| *known != file) {
-                                let bc = block_compressed_garment(&garment)?;
-                                files.push((file, bytes, bc));
+                            // A garment cut the same under a cloak and without one is one file.
+                            if let Some((_, file)) = cut.iter().find(|(known, _)| *known == garment)
+                            {
+                                recipe.garments.push(file.clone());
+                                continue;
                             }
+                            let file = garment_file(body.name, &garment, &cut_in);
+                            recipe.garments.push(file.clone());
+                            let bc = block_compressed_garment(&garment)?;
+                            files.push((file.clone(), garment.to_bytes()?, bc));
+                            cut.push((garment, file));
                         }
                         let bytes = recipe.to_bytes()?;
                         files.push((
