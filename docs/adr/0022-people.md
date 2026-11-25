@@ -166,10 +166,25 @@ A street person is now about 20 MiB.
 A cooked part can carry a distance past which it is not drawn.
 At street detail the lashes, brows, tear line and the mouth's inside stop at 12 m,
 buttons, buckles and laces at 22 m, and the hair cards at 30 m, where the hair's volume under them reads the same.
-That takes a far person from about 18 draws to 10 and from 90,000 triangles to 60,000.
+That takes a far person from about 18 draws to about 10 and from about 90,000 triangles to about 60,000.
 It saved 0.6 ms of the frame at `spawn` and nothing we could measure in the other three shots.
-So the draws of the small parts are not where a person's half millisecond goes, and we do not yet know where it does:
-eight people cost 1.3 ms when none of them is drawn.
+So the draws of the small parts are not where a person's half millisecond goes.
+
+One binary, timed with all eight files, with one and with none, says what is known:
+
+| People | `spawn` | `far-view` |
+| --- | --- | --- |
+| none | 14.59 ms | 8.40 |
+| one, on the green | 15.04 | 8.34 |
+| eight | 19.44 | 9.41 |
+
+The plugin with nobody to draw costs nothing.
+A person costs about 0.5 ms at `spawn`, and about 0.13 ms when hidden altogether, as all eight are in `far-view`.
+Being out of the picture saves little: inside the cottage, where the walls hide all eight, they cost 4 ms of the frame.
+With every shadow of theirs off, an earlier measurement gave back 2.8 ms of eight people's 6.3.
+What is left points at the shadow cascades, which reach 150 m and take every person in range,
+and at skinning, where each of a person's parts carries its own copy of the skeleton's joints.
+Neither has been measured apart.
 
 ### What the browser refused
 
