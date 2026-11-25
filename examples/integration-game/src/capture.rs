@@ -228,7 +228,7 @@ pub fn people_tour() -> Vec<Shot> {
         ..base.clone()
     };
     vec![
-        shot("people-green", [33.4, 73.8], 180.0, 15.0),
+        shot("people-green", [33.4, 73.0], 180.0, 15.0),
         shot("people-road", [4.5, 62.6], -115.0, 16.0),
         shot("people-street", [44.0, 60.6], -90.0, 15.0),
     ]

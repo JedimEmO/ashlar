@@ -244,6 +244,11 @@ pub fn collect_roots(
 /// frame, metres.
 pub const JOINT_REACH: f32 = 8.0;
 
+/// Moving shapes another module adds to each frame's, such as the people in the street:
+/// each with the owner a ray reports. [`collect_joints`] puts them in with the joints'.
+#[derive(Resource, Default)]
+pub struct Bystanders(pub Vec<(Owner, Shape)>);
+
 /// Place the proxies of every joint near the walker as this frame's moving
 /// shapes, each owned by its joint entity's bits so a ray can say which joint
 /// it met. A joint of a far root is skipped as its root is.
@@ -252,6 +257,7 @@ pub fn collect_joints(
     players: Query<&Player>,
     joints: Query<(Entity, &GlobalTransform, &AshlarJointColliders, &ChildOf), With<AshlarJoint>>,
     far: Query<(), With<AshlarSpawnBeyond>>,
+    bystanders: Option<Res<Bystanders>>,
 ) {
     let Some(player) = players.iter().next() else {
         collisions.0.set_moving(Vec::new());
@@ -272,6 +278,9 @@ pub fn collect_joints(
                 .collect();
             moving.push((owner(entity), Shape::Points(points.into())));
         }
+    }
+    if let Some(bystanders) = bystanders {
+        moving.extend(bystanders.0.iter().cloned());
     }
     collisions.0.set_moving_owned(moving);
 }

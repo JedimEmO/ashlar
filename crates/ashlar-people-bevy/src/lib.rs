@@ -236,6 +236,9 @@ pub struct PersonAnimation {
     pub time: f32,
     /// The clip being left, while the person changes from one to another.
     pub leaving: Option<Leaving>,
+    /// How far the head is turned from where the clip has it, to look at something:
+    /// to the person's left and downward, in radians. The neck takes two fifths of it.
+    pub look: Vec2,
     /// Active full-face `ARKit` expression preset.
     pub expression: ExpressionPreset,
 }
@@ -258,6 +261,7 @@ impl Default for PersonAnimation {
             clip: None,
             time: 0.0,
             leaving: None,
+            look: Vec2::ZERO,
             expression: ExpressionPreset::NaturalBlink,
         }
     }
@@ -443,8 +447,21 @@ pub(crate) fn animate_people(
                 };
                 (rest.relaxed * over, rest.relaxed_offset)
             };
+            // A look is turned in the parent's frame, which for a person upright is the
+            // world's: left about the vertical, down about the axis through the ears.
+            let share = match rest.name {
+                "neck_01" => 0.4,
+                "head" => 0.6,
+                _ => 0.0,
+            };
+            let look = if share > 0.0 && anim.look != Vec2::ZERO {
+                Quat::from_rotation_y(anim.look.x * share)
+                    * Quat::from_rotation_x(anim.look.y * share)
+            } else {
+                Quat::IDENTITY
+            };
             tf.translation = rest.translation + offset;
-            tf.rotation = rest.rotation * rot;
+            tf.rotation = look * rest.rotation * rot;
         }
 
         // Natural periodic blink every ~3.4s + expressive full-face ARKit preset.

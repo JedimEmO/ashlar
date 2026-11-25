@@ -123,6 +123,7 @@ The content step cooks them in under three seconds, and keeps a file whose pack,
 Where a person is, and which clip they are in, is a function of `AshlarClock` alone.
 A still taken at one moment shows the same street each time, which the tour depends on.
 A change of clip fades over 0.45 s.
+A person within two metres turns their head to the player, and is a capsule the walker cannot pass.
 The loading screen waits for the people as it waits for chunks.
 Three of the tour's 72 stills are of them, and two takes of each differ by a mean of 0.02 of 255.
 
@@ -179,7 +180,9 @@ A street person is now about 20 MiB.
   The cook is the place for all three, and none is done.
 - The browser build compiles with people and has not been opened with them.
 - People walk only where the ground is known, within about 100 m of the player; further off they are hidden.
-- They do not collide with the player, open doors, go indoors or cross the bridge.
+- A person keeps to their day whatever the player does. The player cannot walk through them,
+  but a walker walks through a player who stands in the road.
+- They do not open doors, go indoors or cross the bridge.
 - There are three walks, given to a person by hand. A person's `Gait` shapes how they stand at rest; no clip reads it yet.
 - The take's foot contacts are not used. A loop's window is found by `find_loop` and copied into the sidecar by hand.
 - The hands read as open paddles in some poses.

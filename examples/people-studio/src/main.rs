@@ -531,6 +531,7 @@ fn rebuild_character(
                 clip: (state.anim_mode == AnimMode::Walk).then(|| "walk".to_owned()),
                 time: 0.0,
                 leaving: None,
+                look: Vec2::ZERO,
                 expression: state.expression,
             });
 

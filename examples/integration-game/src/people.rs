@@ -17,9 +17,10 @@ use ashlar_people_bevy::{
 use bevy::prelude::*;
 
 use crate::{
-    colliders::Collisions,
+    colliders::{Bystanders, Collisions, Player},
     hud::{self, Loading},
     landmarks,
+    walk::Shape,
 };
 
 /// How far to the right of the road's centreline a person walks, metres.
@@ -28,6 +29,19 @@ const KEEP_RIGHT: f32 = 1.05;
 const PAUSE: f32 = 9.0;
 /// Seconds over which a person turns round at the end of their walk.
 const TURN: f32 = 1.2;
+
+/// How wide a person is to the walker: the radius of the capsule that stands for them.
+const GIRTH: f32 = 0.26;
+/// Within this many metres a person looks at the player.
+const NOTICE_NEAR: f32 = 2.0;
+/// Beyond this many they do not. In between, the look comes on by degrees.
+const NOTICE_FAR: f32 = 3.2;
+/// How far a head turns to either side, radians.
+const HEAD_TURN: f32 = 1.05;
+/// How far it tips up or down, radians.
+const HEAD_TIP: f32 = 0.35;
+/// The height of a person's eyes above their feet, near enough, metres.
+const EYES: f32 = 1.55;
 
 /// Seconds over which a person changes from one clip to the next.
 const FADE: f32 = 0.45;
@@ -145,6 +159,7 @@ pub fn asset_path(name: &str) -> String {
 /// Adds the settlement's people.
 pub fn plugin(app: &mut App) {
     app.add_plugins(AshlarPeoplePlugin)
+        .init_resource::<Bystanders>()
         .add_systems(Startup, call_people)
         .add_systems(
             Update,
@@ -322,13 +337,38 @@ fn moment(resident: &Resident, seconds: f32) -> Moment {
     }
 }
 
+/// How a person at `feet`, facing by `facing`, turns their head towards `eyes`: to
+/// their left and downward, in radians. Nothing when the eyes are far off or behind.
+fn look(feet: Vec3, facing: Quat, eyes: Vec3) -> Vec2 {
+    let to = facing.inverse() * (eyes - (feet + Vec3::Y * EYES));
+    let distance = to.length();
+    if distance < 0.2 {
+        return Vec2::ZERO;
+    }
+    let near = ((NOTICE_FAR - distance) / (NOTICE_FAR - NOTICE_NEAR)).clamp(0.0, 1.0);
+    // A person faces `+Z`, and their left is `+X`.
+    let aside = to.x.atan2(to.z);
+    // Past what a neck turns, the look lets go by degrees and is gone at a right angle
+    // and a little.
+    let reach = ((1.75 - aside.abs()) / (1.75 - HEAD_TURN)).clamp(0.0, 1.0);
+    let weight = near * near * (3.0 - 2.0 * near) * reach;
+    let down = -(to.y / distance).asin();
+    Vec2::new(
+        aside.clamp(-HEAD_TURN, HEAD_TURN),
+        down.clamp(-HEAD_TIP, HEAD_TIP),
+    ) * weight
+}
+
 /// Puts every person where their day has them and in the clip that goes with it.
 fn live(
     time: Res<Time>,
     clock: Option<Res<AshlarClock>>,
     ground: Option<Res<Collisions>>,
+    players: Query<&Player>,
+    mut bystanders: ResMut<Bystanders>,
     mut people: Query<
         (
+            Entity,
             &Resident,
             &mut Transform,
             &mut PersonAnimation,
@@ -342,7 +382,12 @@ fn live(
         reason = "seconds of play fit an f32"
     )]
     let seconds = clock.map_or_else(|| time.elapsed_secs(), |clock| clock.seconds() as f32);
-    for (resident, mut transform, mut animation, mut visibility) in &mut people {
+    let eyes = players
+        .iter()
+        .next()
+        .map(|player| player.walker.feet + Vec3::Y * player.settings.height);
+    bystanders.0.clear();
+    for (person, resident, mut transform, mut animation, mut visibility) in &mut people {
         let Moment {
             at,
             facing,
@@ -365,6 +410,19 @@ fn live(
         if animation.clip.as_deref() != Some(clip) {
             animation.clip = Some(clip.to_owned());
         }
+        animation.look = eyes.map_or(Vec2::ZERO, |eyes| {
+            look(transform.translation, transform.rotation, eyes)
+        });
+        // To the walker a person is a capsule from the shins to the shoulders.
+        let feet = transform.translation;
+        bystanders.0.push((
+            person.to_bits(),
+            Shape::Round {
+                a: feet + Vec3::Y * (GIRTH + 0.1),
+                b: feet + Vec3::Y * 1.45,
+                radius: GIRTH,
+            },
+        ));
         animation.playing = false;
         animation.time = into;
         animation.leaving = leaving.map(|(clip, time, progress)| Leaving {
@@ -476,6 +534,35 @@ mod tests {
         let again = moment(&resident, 15.2);
         assert_eq!(again.clip, "talk");
         assert_eq!(again.leaving.map(|(old, ..)| old), Some("look"));
+    }
+
+    #[test]
+    fn a_person_looks_at_eyes_that_are_near_and_in_front_and_at_no_others() {
+        let feet = Vec3::new(10.0, 2.0, 5.0);
+        // Facing `+Z`, eyes level, a metre and a half ahead and to the left.
+        let ahead = look(feet, Quat::IDENTITY, feet + Vec3::new(1.0, EYES, 1.2));
+        assert!(ahead.x > 0.5, "the head turns left: {ahead}");
+        assert!(ahead.y.abs() < 0.05, "and stays level: {ahead}");
+        let below = look(feet, Quat::IDENTITY, feet + Vec3::new(0.0, EYES - 0.6, 1.2));
+        assert!(
+            below.y > 0.2,
+            "eyes lower than theirs tip the head down: {below}"
+        );
+        let far = look(feet, Quat::IDENTITY, feet + Vec3::new(0.0, EYES, 6.0));
+        assert_eq!(far, Vec2::ZERO);
+        let behind = look(feet, Quat::IDENTITY, feet + Vec3::new(0.2, EYES, -1.5));
+        assert_eq!(behind, Vec2::ZERO);
+        // Turned about, what was behind is ahead.
+        let turned = Quat::from_rotation_y(std::f32::consts::PI);
+        let now_ahead = look(feet, turned, feet + Vec3::new(0.0, EYES, -1.5));
+        assert!(now_ahead.x.abs() < 0.05 && now_ahead.y.abs() < 0.05);
+        // The look comes on by degrees with distance.
+        let coming = look(feet, Quat::IDENTITY, feet + Vec3::new(1.5, EYES, 2.0));
+        let closer = look(feet, Quat::IDENTITY, feet + Vec3::new(1.2, EYES, 1.6));
+        assert!(
+            coming.x > 0.0 && closer.x > coming.x,
+            "{coming} then {closer}"
+        );
     }
 
     #[test]
