@@ -18,7 +18,7 @@ been released yet, so this section is the whole story so far.
   - `ashlar_people_anim` reads an ARDY take from its `.npz` and retargets it onto a person's own rig, with the legs solved again by IK, and `find_loop` finds the stretch of a take that repeats. Twelve takes are in `assets/people/motion`, each with a sidecar of its prompt, seed and model.
   - `ashlar_people_bake::PeopleWorkshop` makes a person at `PeopleDetail::PORTRAIT` or `STREET`: `spawn` into a world, or `cook` to an `ashlar_people::cooked::CookedPerson`, which `to_bytes` writes as a `.person` file.
   - `ashlar_people_bevy` is what a game links: `AshlarPeoplePlugin`, `PersonFile` to spawn a cooked person when its file loads, and `PersonAnimation`, which plays a named clip and fades out of the one in `leaving`.
-  - The template's content step cooks eight villagers into `people/`, and the game loads them: five on the road and three on the green. The game links `ashlar-people-bevy` beside `ashlar-bevy` and `bevy`. Eight cost 4 to 5 ms a frame on a desktop GPU.
+  - The template's content step cooks eight villagers into `people/`, and the game loads them: five on the road and three on the green. The game links `ashlar-people-bevy` beside `ashlar-bevy` and `bevy`. Eight cost 4 to 5 ms a frame on a desktop GPU. The tour has three stills of them, `people-green`, `people-road` and `people-street`, and is 72 stills.
   - The body pack is not committed. `ashlar-people-packer pack-anny` builds `assets/people/canonical.mhpack`, and without it no people are cooked.
 
 ### Changed

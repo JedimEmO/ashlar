@@ -198,7 +198,7 @@ pub fn at_view(name: &str, view: &str, hour: f32, base: &Shot) -> Shot {
 /// looking in by day and by night, a room of each kind, the village by night,
 /// the 60 m handover of a lit window by night and by day, and rooms by their
 /// own light, and three things up close), then the air's, then the lens's,
-/// then the populated settlement's. 69 in all.
+/// then the populated settlement's, then the people's. 72 in all.
 #[must_use]
 pub fn tour() -> Vec<Shot> {
     let mut shots = slice_tour();
@@ -206,7 +206,32 @@ pub fn tour() -> Vec<Shot> {
     shots.extend(air_tour());
     shots.extend(lens_tour());
     shots.extend(populate_tour());
+    shots.extend(people_tour());
     shots
+}
+
+/// The stills of the settlement's people: the three in talk on the green, a walker
+/// on the road from a few steps behind, and the road with whoever is on it.
+///
+/// The people are where the clock has them when a still is taken, which is the same
+/// place each time. Without the body pack the content step cooks nobody, and these
+/// are stills of an empty green and an empty road.
+#[must_use]
+pub fn people_tour() -> Vec<Shot> {
+    let base = Shot::spawn();
+    let shot = |name: &str, at: [f32; 2], yaw: f32, hour: f32| Shot {
+        name: name.into(),
+        at,
+        yaw: yaw.to_radians(),
+        pitch: (-4.0_f32).to_radians(),
+        hour,
+        ..base.clone()
+    };
+    vec![
+        shot("people-green", [33.4, 73.8], 180.0, 15.0),
+        shot("people-road", [4.5, 62.6], -115.0, 16.0),
+        shot("people-street", [44.0, 60.6], -90.0, 15.0),
+    ]
 }
 
 /// The stills of what lives in the settlement: its yards, its common, its

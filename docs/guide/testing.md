@@ -254,7 +254,7 @@ the walk runs neither the game's day cycle nor its storm.
 
 ### Looking at it
 
-`just slice-tour` runs the content step and writes the tour's 69 1280 by 800 stills into `target/slice/tour`, headless, in the default look, `soft`,
+`just slice-tour` runs the content step and writes the tour's 72 1280 by 800 stills into `target/slice/tour`, headless, in the default look, `soft`,
 and `integration-game --shot NAME --screenshot PATH` takes one.
 `just slice-tour` runs without the play layer, and takes about a minute and a half once the content is cooked.
 
