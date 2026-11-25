@@ -66,7 +66,7 @@ pub use tailor::{BodyProfile, BootPattern, CapePattern, CloakCut, TailoredOutput
 pub use wardrobe::{
     ArmorStyle, BeltStyle, CloakStyle, EquipmentBuildContext, EquipmentPartBuilder,
     EquipmentRegistry, EquipmentSlot, FittingSurfaces, FootwearStyle, LegStyle, MetalKind,
-    OutfitPreset, TorsoStyle, WardrobeSpec, assemble_wardrobe,
+    OutfitPreset, TorsoStyle, WardrobeSpec, WornSlot, assemble_wardrobe,
 };
 
 use ashlar_people::{
@@ -125,6 +125,11 @@ pub struct EquippedCharacter {
     /// Fitted conforming garments and rigid plate armour (all skinned to
     /// `character.skeleton`).
     pub skinned_equipment: Vec<BakedMesh>,
+    /// The slot of the wardrobe that made each of `skinned_equipment`, or `None` for one
+    /// from an [`EquipmentLoadout`].
+    pub equipment_slots: Vec<Option<EquipmentSlot>>,
+    /// What each slot of the wardrobe put on, inner slots first.
+    pub worn: Vec<WornSlot>,
     /// Live XPBD cloth simulation metadata for draped cloaks, skirts, and tabards
     /// (each entry matches a mesh in `skinned_equipment` by `mesh_name`).
     pub simulated_cloth: Vec<ClothSimData>,
@@ -188,6 +193,8 @@ pub fn assemble_equipped_character(
 
     Ok(EquippedCharacter {
         character,
+        equipment_slots: vec![None; skinned_equipment.len()],
+        worn: Vec::new(),
         skinned_equipment,
         simulated_cloth: Vec::new(),
         cloth_colliders: Vec::new(),
@@ -446,6 +453,18 @@ mod tests {
             let equipped = assemble_wardrobe(&pack, &spec, &wardrobe, &EquipmentLoadout::default())
                 .expect("assemble wardrobe");
             assert!(!equipped.skinned_equipment.is_empty());
+            // Every piece is known by the slot that made it, and the slots between them
+            // hide what the wardrobe hides.
+            assert_eq!(
+                equipped.equipment_slots.len(),
+                equipped.skinned_equipment.len()
+            );
+            assert!(equipped.equipment_slots.iter().all(Option::is_some));
+            let covered = equipped
+                .worn
+                .iter()
+                .fold(BodyRegionMask::NONE, |mask, worn| mask.union(worn.covers));
+            assert_eq!(covered, equipped.character.hidden_regions, "{preset:?}");
             assert!(
                 !equipped.simulated_cloth.is_empty(),
                 "{preset:?} should have simulated cloth panels"

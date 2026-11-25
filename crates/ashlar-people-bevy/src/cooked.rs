@@ -1,32 +1,30 @@
-//! Loading and spawning a cooked person.
+//! Loading cooked people: a recipe, the body it names and the garments.
 //!
-//! A content step writes a person to a `.person` file. Put a [`PersonFile`] on an entity
-//! with a transform, and when the file has loaded the person is spawned under it:
-//! skeleton, parts, materials and clips. The entity then carries [`AshlarPerson`],
-//! [`PersonClips`] and a [`PersonAnimation`] to drive.
-
-use std::collections::BTreeMap;
+//! A content step writes a person as a `.person` recipe naming a `.body` and the
+//! `.garment` files they wear, all in one directory. Each loads as an asset of its own.
+//! A body's or a garment's meshes, maps and materials are labelled assets of its file, so
+//! everybody who loads the same file holds the same handles, and the GPU holds them once.
+//!
+//! What is done with them, the spawn and the dressing, is in [`crate::dress`].
 
 use ashlar_people::{
-    SocketId,
+    BodyRegionMask, HairClipMode,
     cooked::{
-        COOKED_EXTENSION, CookedAlpha, CookedAttach, CookedClip, CookedError, CookedImage,
-        CookedMaterial, CookedMesh, CookedPerson, CookedStandard, MapEncoding, MaterialKind,
-        PartRole,
+        BODY_EXTENSION, CookedAlpha, CookedBody, CookedBone, CookedClip, CookedDrawn, CookedError,
+        CookedGarment, CookedImage, CookedMaterial, CookedMesh, CookedPart, CookedSocket,
+        CookedStandard, GARMENT_EXTENSION, MapEncoding, MaterialKind, PERSON_EXTENSION,
+        PersonRecipe,
     },
 };
 use ashlar_people_anim::{Clip, ClipSet, Pose};
 use bevy::{
-    asset::{AssetLoader, LoadContext, RenderAssetUsages, io::Reader},
-    camera::visibility::VisibilityRange,
+    asset::{AssetLoader, LoadContext, ParseAssetPathError, RenderAssetUsages, io::Reader},
     ecs::system::SystemParam,
     image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor},
-    light::NotShadowCaster,
     math::Affine2,
     mesh::{
-        Indices, PrimitiveTopology, VertexAttributeValues,
-        morph::{MeshMorphWeights, MorphAttributes},
-        skinning::{SkinnedMesh, SkinnedMeshInverseBindposes},
+        Indices, PrimitiveTopology, VertexAttributeValues, morph::MorphAttributes,
+        skinning::SkinnedMeshInverseBindposes,
     },
     pbr::ExtendedMaterial,
     prelude::*,
@@ -34,16 +32,126 @@ use bevy::{
 };
 
 use crate::{
-    AshlarPerson, BoneRestPose, ClothExtension, ClothMaterial, EyeExtension, EyeMaterial,
-    HairExtension, HairMaterial, PersonAnimation, PersonClips, SkinExtension, SkinMaterial,
-    known_bone_name,
+    ClothExtension, ClothMaterial, EyeExtension, EyeMaterial, HairExtension, HairMaterial,
+    SkinExtension, SkinMaterial,
 };
 
-/// A cooked person as a Bevy asset.
-#[derive(Asset, TypePath, Debug)]
-pub struct PersonAsset(pub CookedPerson);
+/// A person's recipe as a Bevy asset: their body, and the garments they wear.
+///
+/// Both are loaded with it, from beside its file. A game that dresses somebody otherwise
+/// puts another recipe's `garments` in their [`crate::Outfit`].
+#[derive(Asset, TypePath, Debug, Clone)]
+pub struct PersonAsset {
+    /// The body.
+    #[dependency]
+    pub body: Handle<BodyAsset>,
+    /// The garments, in the order they are put on.
+    #[dependency]
+    pub garments: Vec<Handle<GarmentAsset>>,
+}
 
-/// Reads `.person` files.
+/// A cooked body as a Bevy asset, its meshes, maps and materials loaded as labelled assets.
+#[derive(Asset, TypePath, Debug)]
+pub struct BodyAsset {
+    pub(crate) bones: Vec<CookedBone>,
+    pub(crate) sockets: Vec<CookedSocket>,
+    pub(crate) parts: Vec<Drawable>,
+    pub(crate) inverse_bindposes: Handle<SkinnedMeshInverseBindposes>,
+    pub(crate) morph_names: Vec<String>,
+    pub(crate) clips: ClipSet,
+    fit: u64,
+}
+
+impl BodyAsset {
+    /// The clips the body plays.
+    #[must_use]
+    pub const fn clips(&self) -> &ClipSet {
+        &self.clips
+    }
+
+    /// What a garment cut for this body carries: see [`CookedBody::fit`].
+    #[must_use]
+    pub const fn fit(&self) -> u64 {
+        self.fit
+    }
+
+    /// How many bones the skeleton has.
+    #[must_use]
+    pub const fn bones(&self) -> usize {
+        self.bones.len()
+    }
+}
+
+/// A cooked garment as a Bevy asset, its meshes, maps and materials loaded as labelled
+/// assets.
+#[derive(Asset, TypePath, Debug)]
+pub struct GarmentAsset {
+    slot: String,
+    fits: u64,
+    covers: BodyRegionMask,
+    hair: HairClipMode,
+    pub(crate) parts: Vec<Drawable>,
+}
+
+impl GarmentAsset {
+    /// The slot it was cut for, such as `cloak`.
+    #[must_use]
+    pub fn slot(&self) -> &str {
+        &self.slot
+    }
+
+    /// The [`BodyAsset::fit`] of the body it was cut for.
+    #[must_use]
+    pub const fn fits(&self) -> u64 {
+        self.fits
+    }
+
+    /// The regions of the body's skin it hides.
+    #[must_use]
+    pub const fn covers(&self) -> BodyRegionMask {
+        self.covers
+    }
+
+    /// How it clips the hair under it.
+    #[must_use]
+    pub const fn hair(&self) -> HairClipMode {
+        self.hair
+    }
+}
+
+/// One part, with the handles it is drawn with.
+#[derive(Debug, Clone)]
+pub(crate) struct Drawable {
+    pub(crate) part: CookedPart,
+    pub(crate) mesh: Handle<Mesh>,
+    pub(crate) material: AnyMaterial,
+}
+
+/// A handle to one of the people's materials, whichever shader it is.
+#[derive(Debug, Clone)]
+pub(crate) enum AnyMaterial {
+    Standard(Handle<StandardMaterial>),
+    Skin(Handle<SkinMaterial>),
+    Hair(Handle<HairMaterial>),
+    Eye(Handle<EyeMaterial>),
+    Cloth(Handle<ClothMaterial>),
+}
+
+/// Why a cooked person's file did not load.
+#[derive(Debug, thiserror::Error)]
+pub enum PersonLoadError {
+    /// The file could not be read.
+    #[error("the file did not read: {0}")]
+    Io(#[from] std::io::Error),
+    /// The file is not a cooked file this reader takes.
+    #[error(transparent)]
+    Cooked(#[from] CookedError),
+    /// A recipe names a file by a path the asset server does not take.
+    #[error("the recipe names a file by a path the asset server does not take: {0}")]
+    Path(#[from] ParseAssetPathError),
+}
+
+/// Reads `.person` recipes, and asks for the body and the garments each names.
 #[derive(Default, TypePath)]
 pub struct PersonLoader;
 
@@ -56,41 +164,141 @@ impl AssetLoader for PersonLoader {
         &self,
         reader: &mut dyn Reader,
         _settings: &(),
-        _context: &mut LoadContext<'_>,
+        context: &mut LoadContext<'_>,
     ) -> Result<PersonAsset, PersonLoadError> {
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes).await?;
-        Ok(PersonAsset(CookedPerson::from_bytes(&bytes)?))
+        let recipe = PersonRecipe::from_bytes(&bytes)?;
+        let body = context.path().resolve_embed_str(&recipe.body)?;
+        let mut garments = Vec::with_capacity(recipe.garments.len());
+        for garment in &recipe.garments {
+            let path = context.path().resolve_embed_str(garment)?;
+            garments.push(context.load(path));
+        }
+        Ok(PersonAsset {
+            body: context.load(body),
+            garments,
+        })
     }
 
     fn extensions(&self) -> &[&str] {
-        &[COOKED_EXTENSION]
+        &[PERSON_EXTENSION]
     }
 }
 
-/// Why a `.person` file did not load.
-#[derive(Debug, thiserror::Error)]
-pub enum PersonLoadError {
-    /// The file could not be read.
-    #[error("the person's file did not read: {0}")]
-    Io(#[from] std::io::Error),
-    /// The file is not a cooked person this reader takes.
-    #[error(transparent)]
-    Cooked(#[from] CookedError),
+/// Reads `.body` files.
+#[derive(Default, TypePath)]
+pub struct BodyLoader;
+
+impl AssetLoader for BodyLoader {
+    type Asset = BodyAsset;
+    type Settings = ();
+    type Error = PersonLoadError;
+
+    async fn load(
+        &self,
+        reader: &mut dyn Reader,
+        _settings: &(),
+        context: &mut LoadContext<'_>,
+    ) -> Result<BodyAsset, PersonLoadError> {
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).await?;
+        let body = CookedBody::from_bytes(&bytes)?;
+        let fit = body.fit();
+        let inverse_bindposes = context.add_labeled_asset(
+            "inverse_bindposes",
+            SkinnedMeshInverseBindposes::from(
+                body.inverse_bindposes
+                    .iter()
+                    .map(Mat4::from_cols_array)
+                    .collect::<Vec<_>>(),
+            ),
+        );
+        let mut clips = ClipSet::default();
+        for clip in body.clips.iter().filter_map(clip_of) {
+            clips.insert(clip);
+        }
+        Ok(BodyAsset {
+            parts: drawables(body.drawn, context),
+            bones: body.bones,
+            sockets: body.sockets,
+            inverse_bindposes,
+            morph_names: body.morph_names,
+            clips,
+            fit,
+        })
+    }
+
+    fn extensions(&self) -> &[&str] {
+        &[BODY_EXTENSION]
+    }
 }
 
-/// A person to spawn from a cooked file, on an entity with a transform.
-#[derive(Component, Clone, Debug)]
-#[require(Transform, Visibility)]
-pub struct PersonFile(pub Handle<PersonAsset>);
+/// Reads `.garment` files.
+#[derive(Default, TypePath)]
+pub struct GarmentLoader;
 
-/// On a [`PersonFile`] entity once its person has been spawned under it.
-#[derive(Component, Clone, Copy, Debug, Default)]
-pub struct PersonSpawned;
+impl AssetLoader for GarmentLoader {
+    type Asset = GarmentAsset;
+    type Settings = ();
+    type Error = PersonLoadError;
 
-/// On a [`PersonFile`] entity whose file did not load.
-#[derive(Component, Clone, Copy, Debug, Default)]
-pub struct PersonFailed;
+    async fn load(
+        &self,
+        reader: &mut dyn Reader,
+        _settings: &(),
+        context: &mut LoadContext<'_>,
+    ) -> Result<GarmentAsset, PersonLoadError> {
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).await?;
+        let garment = CookedGarment::from_bytes(&bytes)?;
+        Ok(GarmentAsset {
+            parts: drawables(garment.drawn, context),
+            slot: garment.slot,
+            fits: garment.fits,
+            covers: garment.covers,
+            hair: garment.hair,
+        })
+    }
+
+    fn extensions(&self) -> &[&str] {
+        &[GARMENT_EXTENSION]
+    }
+}
+
+/// The parts of `drawn`, each with its mesh and material added to the load as labelled
+/// assets: `image3`, `material1`, `mesh0`.
+fn drawables(drawn: CookedDrawn, context: &mut LoadContext<'_>) -> Vec<Drawable> {
+    let images: Vec<Handle<Image>> = drawn
+        .images
+        .iter()
+        .enumerate()
+        .map(|(index, image)| context.add_labeled_asset(format!("image{index}"), image_of(image)))
+        .collect();
+    let materials: Vec<AnyMaterial> = drawn
+        .materials
+        .iter()
+        .enumerate()
+        .map(|(index, material)| {
+            material_of(material, &images, &format!("material{index}"), context)
+        })
+        .collect();
+    let meshes: Vec<Handle<Mesh>> = drawn
+        .meshes
+        .iter()
+        .enumerate()
+        .map(|(index, mesh)| context.add_labeled_asset(format!("mesh{index}"), mesh_of(mesh)))
+        .collect();
+    drawn
+        .parts
+        .into_iter()
+        .map(|part| Drawable {
+            mesh: meshes[part.mesh as usize].clone(),
+            material: materials[part.material as usize].clone(),
+            part,
+        })
+        .collect()
+}
 
 /// Every asset store a person's meshes, maps and materials go into, as one system parameter.
 #[derive(SystemParam)]
@@ -111,245 +319,6 @@ pub struct PeopleStores<'w> {
     pub cloth: ResMut<'w, Assets<ClothMaterial>>,
     /// Inverse bind poses.
     pub inverse_bindposes: ResMut<'w, Assets<SkinnedMeshInverseBindposes>>,
-}
-
-/// Spawns each [`PersonFile`] whose file has loaded, and marks the ones whose file failed.
-pub(crate) fn spawn_loaded_people(
-    mut commands: Commands,
-    waiting: Query<(Entity, &PersonFile), (Without<PersonSpawned>, Without<PersonFailed>)>,
-    people: Res<Assets<PersonAsset>>,
-    server: Res<AssetServer>,
-    mut stores: PeopleStores,
-) {
-    for (entity, file) in &waiting {
-        if let Some(person) = people.get(&file.0) {
-            spawn_cooked(&mut commands, &mut stores, &person.0, entity);
-            commands.entity(entity).insert(PersonSpawned);
-        } else if server.load_state(&file.0).is_failed() {
-            warn!("a person's file did not load: {:?}", file.0.path());
-            commands.entity(entity).insert(PersonFailed);
-        }
-    }
-}
-
-/// A handle to one of the people's materials, whichever shader it is.
-enum AnyMaterial {
-    Standard(Handle<StandardMaterial>),
-    Skin(Handle<SkinMaterial>),
-    Hair(Handle<HairMaterial>),
-    Eye(Handle<EyeMaterial>),
-    Cloth(Handle<ClothMaterial>),
-}
-
-/// Spawns a cooked person as children of `root`, and puts [`AshlarPerson`],
-/// [`PersonClips`] and a [`PersonAnimation`] on `root`.
-///
-/// `person` must have passed [`CookedPerson::check`], which reading it from a file does.
-pub fn spawn_cooked(
-    commands: &mut Commands,
-    stores: &mut PeopleStores,
-    person: &CookedPerson,
-    root: Entity,
-) {
-    let images: Vec<Handle<Image>> = person
-        .images
-        .iter()
-        .map(|image| stores.images.add(image_of(image)))
-        .collect();
-    let materials: Vec<AnyMaterial> = person
-        .materials
-        .iter()
-        .map(|material| material_of(material, &images, stores))
-        .collect();
-    let meshes: Vec<Handle<Mesh>> = person
-        .meshes
-        .iter()
-        .map(|mesh| stores.meshes.add(mesh_of(mesh)))
-        .collect();
-    let inverse_bindposes = stores
-        .inverse_bindposes
-        .add(SkinnedMeshInverseBindposes::from(
-            person
-                .inverse_bindposes
-                .iter()
-                .map(Mat4::from_cols_array)
-                .collect::<Vec<_>>(),
-        ));
-
-    let (joints, bone_entities) = spawn_bones(commands, person, root);
-    let socket_entities = spawn_sockets(commands, person, &joints);
-    let drawn = Drawn {
-        meshes: &meshes,
-        materials: &materials,
-        inverse_bindposes: &inverse_bindposes,
-        joints: &joints,
-    };
-    let (body_entity, eyelash_entity) = spawn_parts(commands, person, root, &drawn);
-
-    let mut clips = ClipSet::default();
-    for clip in person.clips.iter().filter_map(clip_of) {
-        clips.insert(clip);
-    }
-    let mut root = commands.entity(root);
-    root.insert((PersonClips(clips), PersonAnimation::default()));
-    if let Some(body_entity) = body_entity {
-        root.insert(AshlarPerson {
-            bone_entities,
-            socket_entities,
-            body_entity,
-            eyelash_entity,
-            morph_names: person.morph_names.clone(),
-        });
-    }
-}
-
-/// The skeleton, as children of `root`: the bones in order, and each by its name.
-fn spawn_bones(
-    commands: &mut Commands,
-    person: &CookedPerson,
-    root: Entity,
-) -> (Vec<Entity>, BTreeMap<String, Entity>) {
-    let mut joints = Vec::with_capacity(person.bones.len());
-    let mut bone_entities = BTreeMap::new();
-    for (index, bone) in person.bones.iter().enumerate() {
-        let translation = Vec3::from_array(bone.translation);
-        let rotation = Quat::from_array(bone.rotation);
-        let entity = commands
-            .spawn((
-                Name::new(bone.name.clone()),
-                Transform {
-                    translation,
-                    rotation,
-                    scale: Vec3::ONE,
-                },
-                Visibility::default(),
-                BoneRestPose {
-                    name: known_bone_name(&bone.name),
-                    translation,
-                    rotation,
-                    index,
-                    relaxed: Quat::from_array(bone.relaxed),
-                    relaxed_offset: Vec3::from_array(bone.relaxed_offset),
-                },
-            ))
-            .id();
-        let parent = bone
-            .parent
-            .and_then(|parent| joints.get(usize::from(parent)).copied())
-            .unwrap_or(root);
-        commands.entity(parent).add_child(entity);
-        bone_entities.insert(bone.name.clone(), entity);
-        joints.push(entity);
-    }
-    (joints, bone_entities)
-}
-
-fn spawn_sockets(
-    commands: &mut Commands,
-    person: &CookedPerson,
-    joints: &[Entity],
-) -> BTreeMap<SocketId, Entity> {
-    let mut socket_entities = BTreeMap::new();
-    for socket in &person.sockets {
-        let entity = commands
-            .spawn((
-                Name::new(socket.id.node_name()),
-                Transform {
-                    translation: Vec3::from_array(socket.translation),
-                    rotation: Quat::from_array(socket.rotation),
-                    scale: Vec3::ONE,
-                },
-                Visibility::default(),
-            ))
-            .id();
-        commands
-            .entity(joints[usize::from(socket.bone)])
-            .add_child(entity);
-        socket_entities.insert(socket.id, entity);
-    }
-    socket_entities
-}
-
-/// What the parts are drawn with and skinned to.
-struct Drawn<'a> {
-    meshes: &'a [Handle<Mesh>],
-    materials: &'a [AnyMaterial],
-    inverse_bindposes: &'a Handle<SkinnedMeshInverseBindposes>,
-    joints: &'a [Entity],
-}
-
-/// The parts, and which of them are the body and the lashes.
-fn spawn_parts(
-    commands: &mut Commands,
-    person: &CookedPerson,
-    root: Entity,
-    drawn: &Drawn,
-) -> (Option<Entity>, Option<Entity>) {
-    let Drawn {
-        meshes,
-        materials,
-        inverse_bindposes,
-        joints,
-    } = *drawn;
-    let mut body_entity = None;
-    let mut eyelash_entity = None;
-    for part in &person.parts {
-        let mut entity = commands.spawn((
-            Name::new(part.name.clone()),
-            Mesh3d(meshes[part.mesh as usize].clone()),
-        ));
-        match &materials[part.material as usize] {
-            AnyMaterial::Standard(handle) => entity.insert(MeshMaterial3d(handle.clone())),
-            AnyMaterial::Skin(handle) => entity.insert(MeshMaterial3d(handle.clone())),
-            AnyMaterial::Hair(handle) => entity.insert(MeshMaterial3d(handle.clone())),
-            AnyMaterial::Eye(handle) => entity.insert(MeshMaterial3d(handle.clone())),
-            AnyMaterial::Cloth(handle) => entity.insert(MeshMaterial3d(handle.clone())),
-        };
-        if !part.casts_shadows {
-            entity.insert(NotShadowCaster);
-        }
-        if let Some(distance) = part.visible_to {
-            entity.insert(VisibilityRange::abrupt(0.0, distance));
-        }
-        if part.morph_weights > 0 {
-            entity.insert(MeshMorphWeights::Value {
-                weights: vec![0.0; usize::from(part.morph_weights)],
-            });
-        }
-        let parent = match part.attach {
-            CookedAttach::Skin => {
-                entity.insert((
-                    Transform::IDENTITY,
-                    SkinnedMesh {
-                        inverse_bindposes: inverse_bindposes.clone(),
-                        joints: joints.to_vec(),
-                    },
-                ));
-                root
-            }
-            CookedAttach::Bone {
-                bone,
-                translation,
-                rotation,
-                scale,
-            } => {
-                entity.insert(Transform {
-                    translation: Vec3::from_array(translation),
-                    rotation: Quat::from_array(rotation),
-                    scale: Vec3::from_array(scale),
-                });
-                joints[usize::from(bone)]
-            }
-        };
-        let entity = entity.id();
-        commands.entity(parent).add_child(entity);
-        match part.role {
-            PartRole::Body => body_entity = Some(entity),
-            PartRole::Lashes => eyelash_entity = Some(entity),
-            PartRole::Other => {}
-        }
-    }
-    (body_entity, eyelash_entity)
 }
 
 /// A cooked clip as one the animation samples, or `None` for a clip with no poses.
@@ -559,37 +528,49 @@ pub fn standard_of(cooked: &CookedStandard, images: &[Handle<Image>]) -> Standar
 fn material_of(
     cooked: &CookedMaterial,
     images: &[Handle<Image>],
-    stores: &mut PeopleStores,
+    label: &str,
+    context: &mut LoadContext<'_>,
 ) -> AnyMaterial {
     let base = standard_of(&cooked.base, images);
+    let label = label.to_owned();
     match cooked.kind {
-        MaterialKind::Standard => AnyMaterial::Standard(stores.standard.add(base)),
-        MaterialKind::Skin { params } => AnyMaterial::Skin(stores.skin.add(ExtendedMaterial {
-            base,
-            extension: SkinExtension {
-                params: Vec4::from_array(params),
+        MaterialKind::Standard => AnyMaterial::Standard(context.add_labeled_asset(label, base)),
+        MaterialKind::Skin { params } => AnyMaterial::Skin(context.add_labeled_asset(
+            label,
+            ExtendedMaterial {
+                base,
+                extension: SkinExtension {
+                    params: Vec4::from_array(params),
+                },
             },
-        })),
-        MaterialKind::Hair { params, tint } => {
-            AnyMaterial::Hair(stores.hair.add(ExtendedMaterial {
+        )),
+        MaterialKind::Hair { params, tint } => AnyMaterial::Hair(context.add_labeled_asset(
+            label,
+            ExtendedMaterial {
                 base,
                 extension: HairExtension {
                     params: Vec4::from_array(params),
                     tint: Vec4::from_array(tint),
                 },
-            }))
-        }
-        MaterialKind::Eye { params } => AnyMaterial::Eye(stores.eye.add(ExtendedMaterial {
-            base,
-            extension: EyeExtension {
-                params: Vec4::from_array(params),
             },
-        })),
-        MaterialKind::Cloth { params } => AnyMaterial::Cloth(stores.cloth.add(ExtendedMaterial {
-            base,
-            extension: ClothExtension {
-                params: Vec4::from_array(params),
+        )),
+        MaterialKind::Eye { params } => AnyMaterial::Eye(context.add_labeled_asset(
+            label,
+            ExtendedMaterial {
+                base,
+                extension: EyeExtension {
+                    params: Vec4::from_array(params),
+                },
             },
-        })),
+        )),
+        MaterialKind::Cloth { params } => AnyMaterial::Cloth(context.add_labeled_asset(
+            label,
+            ExtendedMaterial {
+                base,
+                extension: ClothExtension {
+                    params: Vec4::from_array(params),
+                },
+            },
+        )),
     }
 }

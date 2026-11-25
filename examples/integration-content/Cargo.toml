@@ -46,6 +46,7 @@ ashlar-people.workspace = true
 ashlar-people-bake.workspace = true
 ashlar-people-cast.workspace = true
 ashlar-people-life.workspace = true
+ashlar-people-wardrobe.workspace = true
 ron.workspace = true
 blake3.workspace = true
 serde_json.workspace = true

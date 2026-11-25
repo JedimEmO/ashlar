@@ -411,7 +411,7 @@ fn cook_people(threads: usize, lamps: &[[f64; 2]]) -> Result<()> {
     match &people.skipped {
         Some(why) => println!("no people: {why}"),
         None => println!(
-            "{} people cooked and {} kept under {}, {:.1} MB, {:.1?}",
+            "people: {} files written and {} bodies and wardrobes kept under {}, {:.1} MB, {:.1?}",
             people.written.len(),
             people.kept,
             integration_content::people::PEOPLE_DIR,

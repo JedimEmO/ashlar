@@ -1,50 +1,78 @@
-//! A cooked person: the file a content step writes and a game loads.
+//! A cooked person: the files a content step writes and a game loads.
 //!
 //! Making a person takes the body pack, the skin bake, the tailor and a take retargeted
-//! onto their skeleton. A game should need none of that. A [`CookedPerson`] is what is
-//! left when the making is done: a skeleton, meshes, maps, materials and clips, as plain
-//! data with no reference to how they were made.
+//! onto their skeleton. A game should need none of that. What is left when the making is
+//! done is plain data in three kinds of file, with no reference to how it was made:
 //!
-//! The file is a header and a Zstandard frame of the `postcard` encoding of the struct.
-//! Reading it needs no C library; writing it needs the `encode` feature.
+//! - a [`CookedBody`], `.body`: a skeleton, the skin cut into pieces by region, the face,
+//!   eyes and hair, their meshes, maps and materials, and the clips retargeted onto it;
+//! - a [`CookedGarment`], `.garment`: what one slot of a wardrobe puts on one body, which
+//!   regions of the skin it covers and how it clips the hair;
+//! - a [`PersonRecipe`], `.person`: which body and which garments, by file name.
+//!
+//! Two people on one body load one `.body`, and a garment worn by both is one `.garment`.
+//! A recipe names files beside it and says nothing of the detail they were cooked at, so
+//! the same recipe in a directory cooked closer up is the same person, closer up.
+//!
+//! Each file is a header, four bytes of magic and a little-endian version, and a
+//! Zstandard frame of the `postcard` encoding of the struct. Reading one needs no C
+//! library; writing one needs the `encode` feature.
 
 use std::io::Read;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 
-use crate::SocketId;
+use crate::{BodyRegionMask, HairClipMode, SocketId};
 
-/// The first four bytes of a cooked person.
-pub const COOKED_MAGIC: [u8; 4] = *b"APRS";
-/// The version of the layout. A file of another version is refused.
-pub const COOKED_VERSION: u32 = 3;
-/// The extension a cooked person is written under.
-pub const COOKED_EXTENSION: &str = "person";
+mod body;
+mod garment;
+mod person;
 
-/// Why a cooked person was not read or written.
+pub use body::{BODY_EXTENSION, BODY_MAGIC, BODY_VERSION, CookedBody};
+pub use garment::{CookedGarment, GARMENT_EXTENSION, GARMENT_MAGIC, GARMENT_VERSION};
+pub use person::{PERSON_EXTENSION, PERSON_MAGIC, PERSON_VERSION, PersonRecipe};
+
+/// Why a cooked file was not read or written.
 #[derive(Debug, Error)]
 pub enum CookedError {
-    /// The file is shorter than its header or does not start with [`COOKED_MAGIC`].
-    #[error("not a cooked person")]
-    NotAPerson,
+    /// The file is shorter than its header or does not start with the magic of its kind.
+    #[error("not a cooked {what}")]
+    Magic {
+        /// The kind of file that was expected: `person`, `body` or `garment`.
+        what: &'static str,
+    },
     /// The file was written by another version of this crate.
-    #[error("cooked person version {found}, and this reader takes {COOKED_VERSION}")]
+    #[error("cooked {what} version {found}, and this reader takes {expected}")]
     Version {
+        /// The kind of file.
+        what: &'static str,
         /// The version the file names.
         found: u32,
+        /// The version this reader takes.
+        expected: u32,
     },
     /// The Zstandard frame did not decode.
-    #[error("the cooked person did not decompress: {0}")]
-    Decompress(String),
-    /// The bytes inside the frame are not a [`CookedPerson`].
-    #[error("the cooked person did not decode: {0}")]
-    Decode(String),
-    /// The person did not encode.
-    #[error("the person did not encode: {0}")]
+    #[error("the cooked {what} did not decompress: {why}")]
+    Decompress {
+        /// The kind of file.
+        what: &'static str,
+        /// What the decoder said.
+        why: String,
+    },
+    /// The bytes inside the frame are not the struct of their kind.
+    #[error("the cooked {what} did not decode: {why}")]
+    Decode {
+        /// The kind of file.
+        what: &'static str,
+        /// What the decoder said.
+        why: String,
+    },
+    /// The struct did not encode.
+    #[error("the cooked file did not encode: {0}")]
     Encode(String),
     /// An index in the file points past the end of the list it indexes.
-    #[error("the cooked person names {what} {index} of {len}")]
+    #[error("the cooked file names {what} {index} of {len}")]
     Index {
         /// What kind of thing is indexed.
         what: &'static str,
@@ -55,7 +83,7 @@ pub enum CookedError {
     },
     /// A map does not hold the bytes its size, levels and encoding come to.
     #[error(
-        "map {image} of the cooked person holds {found} bytes, and its levels come to {expected}"
+        "map {image} of the cooked file holds {found} bytes, and its levels come to {expected}"
     )]
     Map {
         /// Which image.
@@ -65,19 +93,73 @@ pub enum CookedError {
         /// The bytes its levels come to.
         expected: usize,
     },
+    /// A recipe names no body, or a file by a path that leaves its directory.
+    #[error("the recipe names `{0}`, which is not a file beside it")]
+    Name(String),
 }
 
-/// A person, ready to spawn.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct CookedPerson {
-    /// The skeleton, parents before children.
-    pub bones: Vec<CookedBone>,
-    /// One inverse bind matrix a bone, column-major. Every bone is a joint of the skin,
-    /// in the bones' order.
-    pub inverse_bindposes: Vec<[f32; 16]>,
-    /// Places on the skeleton where a game can attach things.
-    pub sockets: Vec<CookedSocket>,
-    /// What is drawn.
+/// Reads the struct a cooked file of kind `what` holds.
+fn read<T: DeserializeOwned>(
+    bytes: &[u8],
+    magic: [u8; 4],
+    version: u32,
+    what: &'static str,
+) -> Result<T, CookedError> {
+    let (found_magic, rest) = bytes
+        .split_at_checked(4)
+        .ok_or(CookedError::Magic { what })?;
+    if found_magic != magic {
+        return Err(CookedError::Magic { what });
+    }
+    let (found, frame) = rest
+        .split_at_checked(4)
+        .ok_or(CookedError::Magic { what })?;
+    let found = u32::from_le_bytes([found[0], found[1], found[2], found[3]]);
+    if found != version {
+        return Err(CookedError::Version {
+            what,
+            found,
+            expected: version,
+        });
+    }
+    let mut stream = ruzstd::decoding::StreamingDecoder::new(frame).map_err(|error| {
+        CookedError::Decompress {
+            what,
+            why: format!("{error:?}"),
+        }
+    })?;
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .map_err(|error| CookedError::Decompress {
+            what,
+            why: error.to_string(),
+        })?;
+    postcard::from_bytes(&raw).map_err(|error| CookedError::Decode {
+        what,
+        why: error.to_string(),
+    })
+}
+
+/// Writes `value` as the bytes of a cooked file with this magic and version.
+#[cfg(feature = "encode")]
+fn write<T: Serialize>(value: &T, magic: [u8; 4], version: u32) -> Result<Vec<u8>, CookedError> {
+    let raw =
+        postcard::to_allocvec(value).map_err(|error| CookedError::Encode(error.to_string()))?;
+    let frame =
+        zstd::bulk::compress(&raw, 9).map_err(|error| CookedError::Encode(error.to_string()))?;
+    let mut bytes = Vec::with_capacity(8 + frame.len());
+    bytes.extend_from_slice(&magic);
+    bytes.extend_from_slice(&version.to_le_bytes());
+    bytes.extend_from_slice(&frame);
+    Ok(bytes)
+}
+
+/// What is drawn, and what it is drawn with: the part of a body or a garment that is
+/// meshes, materials and maps.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CookedDrawn {
+    /// The parts.
     pub parts: Vec<CookedPart>,
     /// The meshes the parts name.
     pub meshes: Vec<CookedMesh>,
@@ -85,10 +167,163 @@ pub struct CookedPerson {
     pub materials: Vec<CookedMaterial>,
     /// The maps the materials name.
     pub images: Vec<CookedImage>,
-    /// The names of the body's morph targets, in order.
-    pub morph_names: Vec<String>,
-    /// The clips the person can play, retargeted onto this skeleton.
-    pub clips: Vec<CookedClip>,
+}
+
+impl CookedDrawn {
+    /// Checks that every index points at something, a bone among `bones` for a part hung
+    /// from one, and that every map holds the bytes its levels come to.
+    ///
+    /// # Errors
+    ///
+    /// [`CookedError::Index`] or [`CookedError::Map`] naming the first that does not.
+    pub fn check(&self, bones: usize) -> Result<(), CookedError> {
+        for part in &self.parts {
+            index("mesh", part.mesh as usize, self.meshes.len())?;
+            index("material", part.material as usize, self.materials.len())?;
+            if let CookedAttach::Bone { bone, .. } = part.attach {
+                index("bone", usize::from(bone), bones)?;
+            }
+        }
+        for material in &self.materials {
+            let base = &material.base;
+            for texture in [
+                base.base_color_texture,
+                base.emissive_texture,
+                base.metallic_roughness_texture,
+                base.normal_map_texture,
+                base.occlusion_texture,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                index("image", texture as usize, self.images.len())?;
+            }
+        }
+        for (image, map) in self.images.iter().enumerate() {
+            let expected = map.expected_bytes();
+            if map.data.len() != expected {
+                return Err(CookedError::Map {
+                    image,
+                    found: map.data.len(),
+                    expected,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes in the parts of `other`, with what they are drawn with, and returns the
+    /// index of the first of them. A map or a material equal to one already here is
+    /// not held twice.
+    pub fn append(&mut self, other: Self) -> usize {
+        let first = self.parts.len();
+        let images: Vec<u32> = other
+            .images
+            .into_iter()
+            .map(|image| place(&mut self.images, image))
+            .collect();
+        let materials: Vec<u32> = other
+            .materials
+            .into_iter()
+            .map(|mut material| {
+                let base = &mut material.base;
+                for texture in [
+                    &mut base.base_color_texture,
+                    &mut base.emissive_texture,
+                    &mut base.metallic_roughness_texture,
+                    &mut base.normal_map_texture,
+                    &mut base.occlusion_texture,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    *texture = images[*texture as usize];
+                }
+                place(&mut self.materials, material)
+            })
+            .collect();
+        let meshes = count(self.meshes.len());
+        self.meshes.extend(other.meshes);
+        for mut part in other.parts {
+            part.mesh += meshes;
+            part.material = materials[part.material as usize];
+            self.parts.push(part);
+        }
+        first
+    }
+
+    /// The parts `keep` chooses, with only the meshes, materials and maps they use.
+    #[must_use]
+    pub fn only(&self, keep: impl Fn(&CookedPart) -> bool) -> Self {
+        let mut out = Self::default();
+        let mut meshes = Vec::new();
+        let mut materials = Vec::new();
+        let mut images = Vec::new();
+        let at = |seen: &mut Vec<(u32, u32)>, old: u32, len: usize| {
+            if let Some((_, new)) = seen.iter().find(|(was, _)| *was == old) {
+                (*new, false)
+            } else {
+                let new = count(len);
+                seen.push((old, new));
+                (new, true)
+            }
+        };
+        for part in self.parts.iter().filter(|part| keep(part)) {
+            let mut part = part.clone();
+            let (mesh, new) = at(&mut meshes, part.mesh, out.meshes.len());
+            if new {
+                out.meshes.push(self.meshes[part.mesh as usize].clone());
+            }
+            part.mesh = mesh;
+            let (material, new) = at(&mut materials, part.material, out.materials.len());
+            if new {
+                let mut cooked = self.materials[part.material as usize].clone();
+                let base = &mut cooked.base;
+                for texture in [
+                    &mut base.base_color_texture,
+                    &mut base.emissive_texture,
+                    &mut base.metallic_roughness_texture,
+                    &mut base.normal_map_texture,
+                    &mut base.occlusion_texture,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    let (image, new) = at(&mut images, *texture, out.images.len());
+                    if new {
+                        out.images.push(self.images[*texture as usize].clone());
+                    }
+                    *texture = image;
+                }
+                out.materials.push(cooked);
+            }
+            part.material = material;
+            out.parts.push(part);
+        }
+        out
+    }
+}
+
+/// The index of `item` in `list`, pushed there if it is not there yet.
+fn place<T: PartialEq>(list: &mut Vec<T>, item: T) -> u32 {
+    if let Some(at) = list.iter().position(|held| *held == item) {
+        count(at)
+    } else {
+        list.push(item);
+        count(list.len() - 1)
+    }
+}
+
+fn count(len: usize) -> u32 {
+    u32::try_from(len).unwrap_or(u32::MAX)
+}
+
+fn index(what: &'static str, index: usize, len: usize) -> Result<(), CookedError> {
+    if index < len {
+        Ok(())
+    } else {
+        Err(CookedError::Index { what, index, len })
+    }
 }
 
 /// One bone of a cooked skeleton.
@@ -141,6 +376,21 @@ pub struct CookedPart {
     pub morph_weights: u16,
     /// What the animation needs to know it by.
     pub role: PartRole,
+    /// When it is drawn, by what the person wears.
+    pub shown: Shown,
+}
+
+/// When a part is drawn, by what the person wears.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Shown {
+    /// Always: a garment, the face, the eyes.
+    #[default]
+    Always,
+    /// A piece of the body's skin, drawn unless what is worn covers every region in it.
+    Uncovered(BodyRegionMask),
+    /// Hair cut for headgear that clips it this way, drawn when what is worn clips the
+    /// hair this way, or when it is the nearest cut there is.
+    Hair(HairClipMode),
 }
 
 /// How a part follows the skeleton.
@@ -422,118 +672,6 @@ pub struct CookedClip {
     pub pelvis_offsets: Vec<[f32; 3]>,
 }
 
-impl CookedPerson {
-    /// Checks that every index in the person points at something.
-    ///
-    /// # Errors
-    ///
-    /// [`CookedError::Index`] naming the first that does not.
-    pub fn check(&self) -> Result<(), CookedError> {
-        let index = |what, index: usize, len: usize| {
-            if index < len {
-                Ok(())
-            } else {
-                Err(CookedError::Index { what, index, len })
-            }
-        };
-        let bones = self.bones.len();
-        for bone in &self.bones {
-            if let Some(parent) = bone.parent {
-                index("bone", usize::from(parent), bones)?;
-            }
-        }
-        if self.inverse_bindposes.len() != bones {
-            return Err(CookedError::Index {
-                what: "inverse bind pose",
-                index: self.inverse_bindposes.len(),
-                len: bones,
-            });
-        }
-        for socket in &self.sockets {
-            index("bone", usize::from(socket.bone), bones)?;
-        }
-        for part in &self.parts {
-            index("mesh", part.mesh as usize, self.meshes.len())?;
-            index("material", part.material as usize, self.materials.len())?;
-            if let CookedAttach::Bone { bone, .. } = part.attach {
-                index("bone", usize::from(bone), bones)?;
-            }
-        }
-        for material in &self.materials {
-            let base = &material.base;
-            for texture in [
-                base.base_color_texture,
-                base.emissive_texture,
-                base.metallic_roughness_texture,
-                base.normal_map_texture,
-                base.occlusion_texture,
-            ]
-            .into_iter()
-            .flatten()
-            {
-                index("image", texture as usize, self.images.len())?;
-            }
-        }
-        for (image, map) in self.images.iter().enumerate() {
-            let expected = map.expected_bytes();
-            if map.data.len() != expected {
-                return Err(CookedError::Map {
-                    image,
-                    found: map.data.len(),
-                    expected,
-                });
-            }
-        }
-        Ok(())
-    }
-
-    /// Reads a cooked person from the bytes of its file.
-    ///
-    /// # Errors
-    ///
-    /// A [`CookedError`] when the bytes are not a cooked person of this version, or when
-    /// an index in it points at nothing.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, CookedError> {
-        let (magic, rest) = bytes.split_at_checked(4).ok_or(CookedError::NotAPerson)?;
-        if magic != COOKED_MAGIC {
-            return Err(CookedError::NotAPerson);
-        }
-        let (version, frame) = rest.split_at_checked(4).ok_or(CookedError::NotAPerson)?;
-        let found = u32::from_le_bytes([version[0], version[1], version[2], version[3]]);
-        if found != COOKED_VERSION {
-            return Err(CookedError::Version { found });
-        }
-        let mut stream = ruzstd::decoding::StreamingDecoder::new(frame)
-            .map_err(|error| CookedError::Decompress(format!("{error:?}")))?;
-        let mut raw = Vec::new();
-        stream
-            .read_to_end(&mut raw)
-            .map_err(|error| CookedError::Decompress(error.to_string()))?;
-        let person: Self =
-            postcard::from_bytes(&raw).map_err(|error| CookedError::Decode(error.to_string()))?;
-        person.check()?;
-        Ok(person)
-    }
-
-    /// Writes the person as the bytes of its file.
-    ///
-    /// # Errors
-    ///
-    /// [`CookedError::Encode`] when the person does not encode or compress.
-    #[cfg(feature = "encode")]
-    pub fn to_bytes(&self) -> Result<Vec<u8>, CookedError> {
-        let raw =
-            postcard::to_allocvec(self).map_err(|error| CookedError::Encode(error.to_string()))?;
-        let frame = zstd::bulk::compress(&raw, 9)
-            .map_err(|error| CookedError::Encode(error.to_string()))?;
-        let mut bytes = Vec::with_capacity(8 + frame.len());
-        bytes.extend_from_slice(&COOKED_MAGIC);
-        bytes.extend_from_slice(&COOKED_VERSION.to_le_bytes());
-        bytes.extend_from_slice(&frame);
-        Ok(bytes)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -572,28 +710,8 @@ mod tests {
         }
     }
 
-    fn person() -> CookedPerson {
-        CookedPerson {
-            bones: vec![
-                CookedBone {
-                    name: "pelvis".into(),
-                    parent: None,
-                    translation: [0.0, 1.0, 0.0],
-                    rotation: [0.0, 0.0, 0.0, 1.0],
-                    relaxed: [0.0, 0.0, 0.0, 1.0],
-                    relaxed_offset: [0.0; 3],
-                },
-                CookedBone {
-                    name: "head".into(),
-                    parent: Some(0),
-                    translation: [0.0, 0.6, 0.0],
-                    rotation: [0.0, 0.0, 0.0, 1.0],
-                    relaxed: [0.0, 0.0, 0.0, 1.0],
-                    relaxed_offset: [0.0; 3],
-                },
-            ],
-            inverse_bindposes: vec![[0.0; 16]; 2],
-            sockets: Vec::new(),
+    fn drawn() -> CookedDrawn {
+        CookedDrawn {
             parts: vec![CookedPart {
                 name: "human_body".into(),
                 mesh: 0,
@@ -603,6 +721,7 @@ mod tests {
                 visible_to: None,
                 morph_weights: 1,
                 role: PartRole::Body,
+                shown: Shown::Always,
             }],
             meshes: vec![CookedMesh {
                 positions: vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
@@ -633,6 +752,32 @@ mod tests {
                 filtered: true,
                 anisotropy: 8,
             }],
+        }
+    }
+
+    fn body() -> CookedBody {
+        CookedBody {
+            bones: vec![
+                CookedBone {
+                    name: "pelvis".into(),
+                    parent: None,
+                    translation: [0.0, 1.0, 0.0],
+                    rotation: [0.0, 0.0, 0.0, 1.0],
+                    relaxed: [0.0, 0.0, 0.0, 1.0],
+                    relaxed_offset: [0.0; 3],
+                },
+                CookedBone {
+                    name: "head".into(),
+                    parent: Some(0),
+                    translation: [0.0, 0.6, 0.0],
+                    rotation: [0.0, 0.0, 0.0, 1.0],
+                    relaxed: [0.0, 0.0, 0.0, 1.0],
+                    relaxed_offset: [0.0; 3],
+                },
+            ],
+            inverse_bindposes: vec![[0.0; 16]; 2],
+            sockets: Vec::new(),
+            drawn: drawn(),
             morph_names: vec!["eyeBlinkLeft".into()],
             clips: vec![CookedClip {
                 name: "idle".into(),
@@ -646,47 +791,120 @@ mod tests {
         }
     }
 
+    fn garment() -> CookedGarment {
+        let mut drawn = drawn();
+        drawn.parts[0].name = "wool_trousers".into();
+        drawn.parts[0].attach = CookedAttach::Bone {
+            bone: 1,
+            translation: [0.0; 3],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: [1.0; 3],
+        };
+        CookedGarment {
+            slot: "legs".into(),
+            fits: body().fit(),
+            bones: 2,
+            covers: BodyRegionMask::UPPER_LEGS,
+            hair: HairClipMode::Full,
+            drawn,
+        }
+    }
+
     #[cfg(feature = "encode")]
     #[test]
-    fn a_person_written_is_the_person_read() {
-        let person = person();
-        let bytes = person.to_bytes().expect("it encodes");
-        assert_eq!(bytes[..4], COOKED_MAGIC);
+    fn each_kind_of_file_written_is_the_one_read() {
+        let body = body();
+        let bytes = body.to_bytes().expect("it encodes");
+        assert_eq!(bytes[..4], BODY_MAGIC);
+        assert_eq!(CookedBody::from_bytes(&bytes).expect("it decodes"), body);
+        let garment = garment();
+        let bytes = garment.to_bytes().expect("it encodes");
+        assert_eq!(bytes[..4], GARMENT_MAGIC);
         assert_eq!(
-            CookedPerson::from_bytes(&bytes).expect("it decodes"),
-            person
+            CookedGarment::from_bytes(&bytes).expect("it decodes"),
+            garment
+        );
+        let recipe = PersonRecipe {
+            body: "watch.body".into(),
+            garments: vec!["watch.legs.0a1b.garment".into()],
+        };
+        let bytes = recipe.to_bytes().expect("it encodes");
+        assert_eq!(bytes[..4], PERSON_MAGIC);
+        assert_eq!(
+            PersonRecipe::from_bytes(&bytes).expect("it decodes"),
+            recipe
         );
     }
 
     #[cfg(feature = "encode")]
     #[test]
-    fn another_version_is_refused_by_its_number() {
-        let mut bytes = person().to_bytes().expect("it encodes");
+    fn another_version_or_another_kind_is_refused_by_name() {
+        let mut bytes = body().to_bytes().expect("it encodes");
+        assert!(matches!(
+            CookedGarment::from_bytes(&bytes),
+            Err(CookedError::Magic { what: "garment" })
+        ));
         bytes[4] = 9;
         assert!(matches!(
-            CookedPerson::from_bytes(&bytes),
-            Err(CookedError::Version { found: 9 })
+            CookedBody::from_bytes(&bytes),
+            Err(CookedError::Version {
+                what: "body",
+                found: 9,
+                expected: BODY_VERSION
+            })
+        ));
+        // A person as the monolithic file had it, version 3, is refused by its number.
+        let mut old = PersonRecipe::default().to_bytes().expect("it encodes");
+        old[4..8].copy_from_slice(&3_u32.to_le_bytes());
+        assert!(matches!(
+            PersonRecipe::from_bytes(&old),
+            Err(CookedError::Version { found: 3, .. })
         ));
     }
 
     #[test]
-    fn bytes_that_are_not_a_person_are_refused() {
+    fn bytes_that_are_not_a_cooked_file_are_refused() {
         assert!(matches!(
-            CookedPerson::from_bytes(b"APR"),
-            Err(CookedError::NotAPerson)
+            PersonRecipe::from_bytes(b"APR"),
+            Err(CookedError::Magic { what: "person" })
         ));
         assert!(matches!(
-            CookedPerson::from_bytes(b"nope, not at all"),
-            Err(CookedError::NotAPerson)
+            CookedBody::from_bytes(b"nope, not at all"),
+            Err(CookedError::Magic { what: "body" })
         ));
+    }
+
+    #[test]
+    fn a_recipe_names_only_files_beside_it() {
+        for name in [
+            "",
+            "/etc/passwd",
+            "../people/a.body",
+            "a//b.body",
+            "a\\b.body",
+        ] {
+            let recipe = PersonRecipe {
+                body: name.into(),
+                garments: Vec::new(),
+            };
+            assert!(
+                matches!(recipe.check(), Err(CookedError::Name(_))),
+                "{name:?}"
+            );
+        }
+        let recipe = PersonRecipe {
+            body: "watch.body".into(),
+            garments: vec!["watch/cloak.garment".into()],
+        };
+        recipe.check().expect("a file beside it, and one under it");
     }
 
     #[test]
     fn a_map_short_of_its_levels_is_refused() {
-        let mut person = person();
-        person.images[0].data.pop();
+        let mut body = body();
+        body.drawn.images[0].data.pop();
         assert!(matches!(
-            person.check(),
+            body.check(),
             Err(CookedError::Map {
                 image: 0,
                 found: 19,
@@ -704,21 +922,62 @@ mod tests {
 
     #[test]
     fn an_index_that_points_at_nothing_is_named() {
-        let mut person = person();
-        person.parts[0].material = 3;
+        let mut body = body();
+        body.drawn.parts[0].material = 3;
         assert!(matches!(
-            person.check(),
+            body.check(),
             Err(CookedError::Index {
                 what: "material",
                 index: 3,
                 len: 1
             })
         ));
-        let mut person = self::person();
-        person.materials[0].base.base_color_texture = Some(7);
+        let mut body = self::body();
+        body.drawn.materials[0].base.base_color_texture = Some(7);
         assert!(matches!(
-            person.check(),
+            body.check(),
             Err(CookedError::Index { what: "image", .. })
         ));
+        let mut garment = garment();
+        garment.bones = 1;
+        assert!(matches!(
+            garment.check(),
+            Err(CookedError::Index { what: "bone", .. })
+        ));
+    }
+
+    #[test]
+    fn a_body_fits_what_was_cut_for_its_skeleton_and_nothing_else() {
+        let body = body();
+        assert_eq!(garment().fits, body.fit());
+        let mut taller = body.clone();
+        taller.bones[1].translation[1] += 0.01;
+        assert_ne!(taller.fit(), body.fit());
+        let mut other_clips = body.clone();
+        other_clips.clips.clear();
+        other_clips.drawn.parts.clear();
+        assert_eq!(other_clips.fit(), body.fit(), "only the skeleton counts");
+    }
+
+    #[test]
+    fn appended_parts_share_the_maps_and_materials_already_held() {
+        let mut held = drawn();
+        let first = held.append(drawn());
+        assert_eq!(first, 1);
+        assert_eq!(held.parts.len(), 2);
+        assert_eq!(held.meshes.len(), 2);
+        assert_eq!(held.materials.len(), 1, "an equal material is held once");
+        assert_eq!(held.images.len(), 1, "and an equal map");
+        assert_eq!(held.parts[1].mesh, 1);
+        assert_eq!(held.parts[1].material, 0);
+        held.check(0).expect("every index points at something");
+        let only = held.only(|part| part.mesh == 1);
+        assert_eq!(only.parts.len(), 1);
+        assert_eq!(only.parts[0].mesh, 0);
+        assert_eq!(
+            (only.meshes.len(), only.materials.len(), only.images.len()),
+            (1, 1, 1)
+        );
+        only.check(0).expect("every index points at something");
     }
 }

@@ -9,7 +9,7 @@ use thiserror::Error;
 
 use crate::{
     MAX_JOINTS, MAX_MORPH_TARGETS,
-    mask::BodyRegionMask,
+    mask::{BodyRegion, BodyRegionMask},
     material::{MaterialBinding, MaterialParam, PbrFallback},
     pack::{AuxSubmeshTemplate, BodyPack, EyeTemplate, MorphCategory, SocketId},
     spec::{CharacterSpec, LodLevel},
@@ -194,6 +194,8 @@ pub struct GeneratedCharacter {
     pub deformed_canonical_positions: Vec<Vec3>,
     /// Final culled, optionally subdivided, triangulated skin mesh.
     pub body_mesh: BakedMesh,
+    /// The region of each triangle of `body_mesh`, in the order of its indices.
+    pub body_regions: Vec<BodyRegion>,
     /// Auxiliary anatomical meshes (e.g. teeth, tongue) deformed with the body.
     pub aux_meshes: Vec<BakedMesh>,
     /// Solved left & right eyeball anchors (`[left, right]`) if defined by the pack.
@@ -315,34 +317,43 @@ pub fn generate_character(
         }
     }
 
-    let (work_positions, work_uvs, work_joint_ids, work_joint_wts, work_quads, morph_sources) =
-        if spec.lod == LodLevel::Lod0Hero && !surviving_quads.is_empty() {
-            let sub = subdivide_catmull_clark(
-                &deformed,
-                &cm.uvs,
-                &cm.joint_indices,
-                &cm.joint_weights,
-                &surviving_quads,
-                &surviving_regions,
-            );
-            (
-                sub.positions,
-                sub.uvs,
-                sub.joint_indices,
-                sub.joint_weights,
-                sub.quads,
-                Some(sub.morph_sources),
-            )
-        } else {
-            (
-                deformed.clone(),
-                cm.uvs.clone(),
-                cm.joint_indices.clone(),
-                cm.joint_weights.clone(),
-                surviving_quads,
-                None,
-            )
-        };
+    let (
+        work_positions,
+        work_uvs,
+        work_joint_ids,
+        work_joint_wts,
+        work_quads,
+        work_regions,
+        morph_sources,
+    ) = if spec.lod == LodLevel::Lod0Hero && !surviving_quads.is_empty() {
+        let sub = subdivide_catmull_clark(
+            &deformed,
+            &cm.uvs,
+            &cm.joint_indices,
+            &cm.joint_weights,
+            &surviving_quads,
+            &surviving_regions,
+        );
+        (
+            sub.positions,
+            sub.uvs,
+            sub.joint_indices,
+            sub.joint_weights,
+            sub.quads,
+            sub.face_regions,
+            Some(sub.morph_sources),
+        )
+    } else {
+        (
+            deformed.clone(),
+            cm.uvs.clone(),
+            cm.joint_indices.clone(),
+            cm.joint_weights.clone(),
+            surviving_quads,
+            surviving_regions,
+            None,
+        )
+    };
 
     // 6. Compact active vertices & triangulate quads.
     let mut old_to_new: Vec<Option<u32>> = vec![None; work_positions.len()];
@@ -367,14 +378,17 @@ pub fn generate_character(
         new_idx
     };
 
-    for &quad in &work_quads {
+    let mut body_regions = Vec::with_capacity(work_quads.len() * 2);
+    for (&quad, &region) in work_quads.iter().zip(&work_regions) {
         let a = map_vert(quad[0]);
         let b = map_vert(quad[1]);
         let c = map_vert(quad[2]);
         indices.extend_from_slice(&[a, b, c]);
+        body_regions.push(region);
         if quad[2] != quad[3] {
             let d = map_vert(quad[3]);
             indices.extend_from_slice(&[a, c, d]);
+            body_regions.push(region);
         }
     }
 
@@ -538,6 +552,7 @@ pub fn generate_character(
         spec: spec.clone(),
         deformed_canonical_positions: deformed,
         body_mesh,
+        body_regions,
         aux_meshes,
         eyes,
         skeleton,

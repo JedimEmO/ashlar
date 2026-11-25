@@ -1,84 +1,145 @@
-//! Prints what a cooked person holds and what each kind of thing weighs.
+//! Prints what cooked files hold and what each kind of thing weighs.
 //!
 //! ```text
-//! cargo run --release -p ashlar-people-bake --example person_stats -- some.person
+//! cargo run --release -p ashlar-people-bake --example person_stats -- people/road-guard.person
+//! cargo run --release -p ashlar-people-bake --example person_stats -- people/road-guard.body
 //! ```
+//!
+//! A `.person` is counted as the person is drawn: their body and every garment they wear,
+//! with the skin under the garments and the cuts of hair not worn left out.
 
-use std::{env, fs, process::ExitCode};
+use std::{env, fs, path::Path, process::ExitCode};
 
-use ashlar_people::cooked::CookedPerson;
+use ashlar_people::{
+    BodyRegionMask, HairClipMode,
+    cooked::{CookedBody, CookedDrawn, CookedGarment, CookedPart, PersonRecipe, Shown},
+};
 
 fn megabytes(bytes: usize) -> f64 {
     f64::from(u32::try_from(bytes / 1000).unwrap_or(u32::MAX)) / 1e3
 }
 
+fn triangles(drawn: &CookedDrawn, keep: impl Fn(&CookedPart) -> bool) -> usize {
+    drawn
+        .parts
+        .iter()
+        .filter(|part| keep(part))
+        .map(|part| drawn.meshes[part.mesh as usize].indices.len() / 3)
+        .sum()
+}
+
+fn weigh(drawn: &CookedDrawn) {
+    let mesh_bytes: usize = drawn
+        .meshes
+        .iter()
+        .map(|mesh| {
+            mesh.positions.len() * 12
+                + mesh.normals.len() * 12
+                + mesh.tangents.len() * 16
+                + mesh.uvs.len() * 8
+                + mesh.joint_indices.len() * 8
+                + mesh.joint_weights.len() * 16
+                + mesh.indices.len() * 4
+                + mesh
+                    .morphs
+                    .iter()
+                    .map(|m| m.positions.len() * 24)
+                    .sum::<usize>()
+        })
+        .sum();
+    let image_bytes: usize = drawn.images.iter().map(|image| image.data.len()).sum();
+    let mut sizes: Vec<u32> = drawn.images.iter().map(|image| image.width).collect();
+    sizes.sort_unstable();
+    println!(
+        "  {} parts, {} triangles; in memory: meshes {:.2} MB, {} maps {:.2} MB (sides {sizes:?})",
+        drawn.parts.len(),
+        triangles(drawn, |_| true),
+        megabytes(mesh_bytes),
+        drawn.images.len(),
+        megabytes(image_bytes),
+    );
+}
+
+fn read(path: &Path) -> Result<Vec<u8>, String> {
+    fs::read(path).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+fn stats(path: &Path) -> Result<(), String> {
+    let bytes = read(path)?;
+    let name = path.display();
+    match path.extension().and_then(|e| e.to_str()) {
+        Some("body") => {
+            let body = CookedBody::from_bytes(&bytes).map_err(|e| format!("{name}: {e}"))?;
+            println!(
+                "{name}: {:.2} MB on disk; {} bones, {} clips",
+                megabytes(bytes.len()),
+                body.bones.len(),
+                body.clips.len()
+            );
+            weigh(&body.drawn);
+        }
+        Some("garment") => {
+            let garment = CookedGarment::from_bytes(&bytes).map_err(|e| format!("{name}: {e}"))?;
+            println!(
+                "{name}: {:.2} MB on disk; the {}, covering {:#x}, hair {:?}",
+                megabytes(bytes.len()),
+                garment.slot,
+                garment.covers.0,
+                garment.hair
+            );
+            weigh(&garment.drawn);
+        }
+        _ => {
+            let recipe = PersonRecipe::from_bytes(&bytes).map_err(|e| format!("{name}: {e}"))?;
+            let beside = path.parent().unwrap_or(Path::new("."));
+            let body_bytes = read(&beside.join(&recipe.body))?;
+            let body = CookedBody::from_bytes(&body_bytes).map_err(|e| format!("{e}"))?;
+            let mut covers = BodyRegionMask::NONE;
+            let mut hair = HairClipMode::Full;
+            let mut worn = 0;
+            let mut disk = body_bytes.len();
+            for garment in &recipe.garments {
+                let garment_bytes = read(&beside.join(garment))?;
+                disk += garment_bytes.len();
+                let garment =
+                    CookedGarment::from_bytes(&garment_bytes).map_err(|e| format!("{e}"))?;
+                covers = covers.union(garment.covers);
+                hair = hair.combine(garment.hair);
+                worn += triangles(&garment.drawn, |_| true);
+            }
+            let cut = body
+                .drawn
+                .parts
+                .iter()
+                .filter_map(|part| match part.shown {
+                    Shown::Hair(clip) if clip >= hair => Some(clip),
+                    _ => None,
+                })
+                .min();
+            let drawn = triangles(&body.drawn, |part| match part.shown {
+                Shown::Always => true,
+                Shown::Uncovered(regions) => covers.0 & regions.0 != regions.0,
+                Shown::Hair(clip) => Some(clip) == cut,
+            });
+            println!(
+                "{name}: {} and {} garments, {:.2} MB on disk with them; {} triangles drawn, \
+                 {drawn} of the body and {worn} worn",
+                recipe.body,
+                recipe.garments.len(),
+                megabytes(disk),
+                drawn + worn
+            );
+        }
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     for path in env::args().skip(1) {
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                eprintln!("{path}: {error}");
-                return ExitCode::FAILURE;
-            }
-        };
-        let person = match CookedPerson::from_bytes(&bytes) {
-            Ok(person) => person,
-            Err(error) => {
-                eprintln!("{path}: {error}");
-                return ExitCode::FAILURE;
-            }
-        };
-        let triangles: usize = person
-            .parts
-            .iter()
-            .map(|part| person.meshes[part.mesh as usize].indices.len() / 3)
-            .sum();
-        let mesh_bytes: usize = person
-            .meshes
-            .iter()
-            .map(|mesh| {
-                mesh.positions.len() * 12
-                    + mesh.normals.len() * 12
-                    + mesh.tangents.len() * 16
-                    + mesh.uvs.len() * 8
-                    + mesh.joint_indices.len() * 8
-                    + mesh.joint_weights.len() * 16
-                    + mesh.indices.len() * 4
-                    + mesh
-                        .morphs
-                        .iter()
-                        .map(|m| m.positions.len() * 24)
-                        .sum::<usize>()
-            })
-            .sum();
-        let image_bytes: usize = person.images.iter().map(|image| image.data.len()).sum();
-        let clip_bytes: usize = person
-            .clips
-            .iter()
-            .map(|clip| clip.rotations.len() * 16 + clip.pelvis_offsets.len() * 12)
-            .sum();
-        println!(
-            "{path}: {:.2} MB on disk; {} parts, {} triangles, {} bones",
-            megabytes(bytes.len()),
-            person.parts.len(),
-            triangles,
-            person.bones.len()
-        );
-        println!(
-            "  in memory: meshes {:.2} MB, {} maps {:.2} MB, {} clips {:.2} MB",
-            megabytes(mesh_bytes),
-            person.images.len(),
-            megabytes(image_bytes),
-            person.clips.len(),
-            megabytes(clip_bytes)
-        );
-        let mut sizes: Vec<String> = person
-            .images
-            .iter()
-            .map(|image| format!("{}", image.width))
-            .collect();
-        sizes.sort();
-        println!("  map sides: {}", sizes.join(" "));
+        if let Err(error) = stats(Path::new(&path)) {
+            eprintln!("{error}");
+            return ExitCode::FAILURE;
+        }
     }
     ExitCode::SUCCESS
 }

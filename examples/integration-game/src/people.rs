@@ -1,13 +1,14 @@
 //! People in the settlement, and what they do all day.
 //!
-//! The content step cooks each person to a `.person` file and writes the village they
-//! live in: its places, the ways between them, and each person's home, work and routine.
+//! The content step cooks each person to a `.person` recipe, a `.body` and the `.garment`
+//! files they wear, and writes the village they live in: its places, the ways between
+//! them, and each person's home, work and routine.
 //! This module loads both. `ashlar-people-life-bevy` plans every person's day ahead from
 //! the village, and each frame puts a person where their plan has them at the hour the
 //! sky's clock shows, in the clip that goes with what they are doing.
 //!
 //! What is this game's, and is here: which files are loaded, a storm that sends people
-//! home, the street lamps the watchman sees to, how high the ground is under a person,
+//! home and puts a cloak on the watch, the street lamps the watchman sees to, how high the ground is under a person,
 //! the player as somebody people stop for and look at, a person's capsule for the
 //! walker, a person far off casting no shadow, and what a person says when asked.
 //!
@@ -16,7 +17,8 @@
 
 use ashlar_bevy::prelude::{AshlarBuilding, AshlarThing, MapCopy};
 use ashlar_people_bevy::{
-    AshlarPeoplePlugin, DrivePeople, PersonFailed, PersonFile, PersonSpawned,
+    AshlarPeoplePlugin, Dressing, DrivePeople, Outfit, PersonAsset, PersonFailed, PersonFile,
+    PersonSpawned,
 };
 use ashlar_people_life_bevy::{
     CarryToolsPlugin, Footing, Grip, LifeClock, LifePlugin, LifeSettings, OpenDoorsPlugin,
@@ -69,18 +71,29 @@ pub fn settings() -> LifeSettings {
     }
 }
 
-/// The game's path to a person's cooked file, relative to its assets.
+/// The game's path to a person's cooked recipe, relative to its assets.
 #[must_use]
 pub fn asset_path(name: &str) -> String {
     format!("people/{name}.person")
 }
 
-/// The path to the copy of a person's file whose maps are BC7, where the content step
-/// was built with `bc` and wrote one.
+/// The path to the copy of a person's recipe whose body and garments have BC7 maps, where
+/// the content step was built with `bc` and wrote one.
 #[must_use]
 pub fn bc_asset_path(name: &str) -> String {
     format!("people-bc/{name}.person")
 }
+
+/// What the name of a person's recipe for a storm ends in, after their own name.
+pub const STORM: &str = "@storm";
+
+/// On somebody who stays out in a storm and has clothes for it: their recipe for one.
+#[derive(Component, Clone, Debug)]
+struct StormClothes(Handle<PersonAsset>);
+
+/// Whether everybody with clothes for a storm wears what the weather asks.
+#[derive(Resource, Clone, Copy, Debug, Default)]
+struct DressedForWeather(bool);
 
 /// On a person whose file was asked for with block-compressed maps. If that file does
 /// not load, [`fall_back_to_plain`] asks for the plain one.
@@ -178,6 +191,7 @@ pub fn plugin(app: &mut App) {
     .init_resource::<Bystanders>()
     .init_resource::<Hamlet>()
     .init_resource::<LampsTended>()
+    .init_resource::<DressedForWeather>()
     .add_systems(Startup, call_village)
     .add_systems(
         Update,
@@ -189,7 +203,7 @@ pub fn plugin(app: &mut App) {
             hold_loading
                 .after(hud::check_loading)
                 .before(crate::colliders::drive_walker),
-            (keep_time, notice_the_player, weather)
+            (keep_time, notice_the_player, weather, dress_for_weather)
                 .chain()
                 .after(crate::colliders::drive_walker)
                 .before(DrivePeople::Write),
@@ -270,6 +284,10 @@ fn call_people(
         } else {
             asset_path(&name)
         };
+        let storm = format!("{}{STORM}.person", path.trim_end_matches(".person"));
+        let has_storm_clothes = stays_out(&calling)
+            && (cfg!(target_arch = "wasm32")
+                || std::path::Path::new(crate::ASSETS).join(&storm).exists());
         let mut person = commands.spawn((
             Name::new(name),
             PersonFile(assets.load(path)),
@@ -280,6 +298,9 @@ fn call_people(
         ));
         if compressed {
             person.insert(BlockCompressedCopy);
+        }
+        if has_storm_clothes {
+            person.insert(StormClothes(assets.load(storm)));
         }
     }
     village.0 = Some(life);
@@ -292,14 +313,24 @@ fn fall_back_to_plain(
     assets: Res<AssetServer>,
 ) {
     for (entity, name) in &failed {
-        commands
-            .entity(entity)
+        let mut person = commands.entity(entity);
+        person
             .remove::<(PersonFailed, BlockCompressedCopy)>()
             .insert(PersonFile(assets.load(asset_path(name.as_str()))));
+        if !cfg!(target_arch = "wasm32")
+            && std::path::Path::new(crate::ASSETS)
+                .join(asset_path(&format!("{name}{STORM}")))
+                .exists()
+        {
+            person.insert(StormClothes(
+                assets.load(asset_path(&format!("{name}{STORM}"))),
+            ));
+        }
     }
 }
 
-/// The loading screen waits for the village and its people as it waits for the chunks.
+/// The loading screen waits for the village and its people as it waits for the chunks,
+/// and for the watch to be dressed for the weather.
 fn hold_loading(
     hamlet: Res<Hamlet>,
     village: Res<VillageLife>,
@@ -311,10 +342,13 @@ fn hold_loading(
             Without<PersonFailed>,
         ),
     >,
+    dressing: Query<(), (With<Villager>, With<Dressing>)>,
+    dressed: Res<DressedForWeather>,
     mut loading: ResMut<Loading>,
 ) {
     let planning = village.0.is_none() && !hamlet.empty;
-    if loading.ready && (planning || !waiting.is_empty()) {
+    let changing = !dressing.is_empty() || !dressed.0;
+    if loading.ready && (planning || !waiting.is_empty() || changing) {
         loading.ready = false;
     }
 }
@@ -375,6 +409,41 @@ fn weather(
     }
 }
 
+/// Those who stay out in a storm put on the watch's cloak while it lasts, and take it
+/// off when it has passed: their outfit is their storm recipe's garments, or their own.
+/// The garments under the cloak that are the same in both stay on.
+fn dress_for_weather(
+    hamlet: Res<Hamlet>,
+    recipes: Res<Assets<PersonAsset>>,
+    server: Res<AssetServer>,
+    mut people: Query<(&PersonFile, &StormClothes, &mut Outfit), With<PersonSpawned>>,
+    waiting: Query<
+        (),
+        (
+            With<StormClothes>,
+            Without<PersonSpawned>,
+            Without<PersonFailed>,
+        ),
+    >,
+    mut dressed: ResMut<DressedForWeather>,
+) {
+    let mut all = waiting.is_empty();
+    for (file, storm, mut outfit) in &mut people {
+        let wanted = if hamlet.storm { &storm.0 } else { &file.0 };
+        let Some(recipe) = recipes.get(wanted) else {
+            // A storm recipe that did not load leaves them as they are.
+            all &= server.load_state(wanted).is_failed();
+            continue;
+        };
+        if outfit.0 != recipe.garments {
+            outfit.0.clone_from(&recipe.garments);
+        }
+    }
+    if dressed.0 != all {
+        dressed.0 = all;
+    }
+}
+
 /// To the walker a person in sight is a capsule from the shins to the shoulders.
 fn stand_in_the_way(
     mut bystanders: ResMut<Bystanders>,
@@ -402,21 +471,23 @@ fn stand_in_the_way(
 fn far_shadows(
     mut commands: Commands,
     players: Query<&Player>,
-    mut people: Query<(Entity, &Transform, &mut FarShadow), With<PersonSpawned>>,
+    mut people: Query<(Entity, &Transform, &mut FarShadow, Ref<Children>), With<PersonSpawned>>,
     children: Query<&Children>,
     parts: Query<(Has<NotShadowCaster>, Has<ShadowTaken>), With<Mesh3d>>,
 ) {
     let Some(player) = players.iter().next() else {
         return;
     };
-    for (person, transform, mut shadow) in &mut people {
+    for (person, transform, mut shadow, parts_of) in &mut people {
         let distance = transform.translation.distance(player.walker.feet);
         let far = if shadow.0 {
             distance > SHADOW_NEAR
         } else {
             distance > SHADOW_FAR
         };
-        if far == shadow.0 {
+        // A garment put on far off casts a shadow until it is taken like the rest.
+        let redressed = far && parts_of.is_changed();
+        if far == shadow.0 && !redressed {
             continue;
         }
         shadow.0 = far;
@@ -589,6 +660,10 @@ mod tests {
     fn the_paths_to_a_persons_two_files_differ_only_in_their_directory() {
         assert_eq!(asset_path("road-farmer"), "people/road-farmer.person");
         assert_eq!(bc_asset_path("road-farmer"), "people-bc/road-farmer.person");
+        assert_eq!(
+            asset_path(&format!("night-guard{STORM}")),
+            "people/night-guard@storm.person"
+        );
     }
 
     #[test]

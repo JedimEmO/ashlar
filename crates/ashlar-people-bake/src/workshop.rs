@@ -5,15 +5,17 @@
 //! shared between people, the body pack, the skin bake's cache, the wardrobe and the
 //! fabric catalogue, and [`PeopleWorkshop::spawn`] makes one person and spawns them.
 
-use ashlar_people::{BodyPack, CharacterSpec, EvalError};
+use ashlar_people::{BodyPack, CharacterSpec, EvalError, HairClipMode};
 use ashlar_people_bevy::PeopleStores;
 use ashlar_people_skin::{
-    CanonicalSkinCache, HairStyle, MaterialSynthCatalog, PortraitMeshes, generate_beard_card_atlas,
-    generate_beard_texture, generate_eye_texture, generate_eyebrow_texture,
-    generate_eyelash_texture, generate_hair_card_atlas, generate_hair_textures,
-    generate_skin_textures_cached,
+    CanonicalSkinCache, HairStyle, HairTextureSet, MaterialSynthCatalog, PortraitMeshes, RgbaImage,
+    SkinTextureSet, generate_beard_card_atlas, generate_beard_texture, generate_eye_texture,
+    generate_eyebrow_texture, generate_eyelash_texture, generate_hair_card_atlas,
+    generate_hair_textures, generate_skin_textures_cached,
 };
-use ashlar_people_wardrobe::{EquipmentLoadout, EquipmentRegistry, WardrobeSpec};
+use ashlar_people_wardrobe::{
+    EquipmentLoadout, EquipmentRegistry, EquippedCharacter, WardrobeSpec,
+};
 use bevy::prelude::*;
 
 use crate::{
@@ -119,6 +121,23 @@ impl PeopleWorkshop {
         wardrobe: &WardrobeSpec,
         transform: Transform,
     ) -> Result<SpawnedCharacter, EvalError> {
+        let equipped = self.dress(spec, wardrobe)?;
+        let maps = self.maps(&equipped);
+        let head = Head {
+            maps: &maps,
+            hair,
+            clip: equipped.hair_clip_mode,
+        };
+        Ok(self.spawn_dressed(commands, stores, &equipped, Some(&head), transform))
+    }
+
+    /// The body `spec` describes, fitted with `wardrobe`, with as many of the face's
+    /// shapes as the detail keeps.
+    pub(crate) fn dress(
+        &self,
+        spec: &CharacterSpec,
+        wardrobe: &WardrobeSpec,
+    ) -> Result<EquippedCharacter, EvalError> {
         let mut equipped = self.wardrobe.assemble_wardrobe(
             &self.pack,
             spec,
@@ -132,58 +151,107 @@ impl PeopleWorkshop {
                 .morph_targets
                 .retain(|shape| shape.name.starts_with("eyeBlink"));
         }
+        Ok(equipped)
+    }
+
+    /// The strictest way the slots `wardrobe` fills clip the hair: the cut of hair a body
+    /// needs to wear it.
+    ///
+    /// # Errors
+    ///
+    /// [`EvalError::UnknownEquipmentRecipe`] for a slot whose recipe is not registered.
+    pub fn hair_clip_mode(&self, wardrobe: &WardrobeSpec) -> Result<HairClipMode, EvalError> {
+        self.wardrobe.hair_clip_mode(wardrobe)
+    }
+
+    /// The maps of a person's skin, eyes and hair, at the workshop's detail.
+    pub(crate) fn maps(&self, equipped: &EquippedCharacter) -> PersonMaps {
+        let spec = &equipped.character.spec;
         let look = &spec.appearance;
         let detail = self.detail;
-        let skin = generate_skin_textures_cached(
-            &self.skin_cache,
-            look,
-            equipped.character.eyes,
-            spec.phenotype.age,
-            spec.seed,
-        );
-        let eye = generate_eye_texture(look, detail.eye);
-        let lashes = generate_eyelash_texture(look, detail.hair);
-        let brows = generate_eyebrow_texture(look, detail.hair);
-        let hair_maps = generate_hair_textures(look, detail.hair);
-        let beard = generate_beard_texture(look, detail.hair);
-        let hair_cards = generate_hair_card_atlas(look, detail.cards);
-        let beard_cards = generate_beard_card_atlas(look, detail.cards);
-        let portrait = PortraitMeshes::build(
-            &equipped.character,
-            &self.pack.mesh,
-            hair,
-            equipped.hair_clip_mode,
-        );
+        PersonMaps {
+            skin: generate_skin_textures_cached(
+                &self.skin_cache,
+                look,
+                equipped.character.eyes,
+                spec.phenotype.age,
+                spec.seed,
+            ),
+            eye: generate_eye_texture(look, detail.eye),
+            lashes: generate_eyelash_texture(look, detail.hair),
+            brows: generate_eyebrow_texture(look, detail.hair),
+            hair: generate_hair_textures(look, detail.hair),
+            beard: generate_beard_texture(look, detail.hair),
+            hair_cards: generate_hair_card_atlas(look, detail.cards),
+            beard_cards: generate_beard_card_atlas(look, detail.cards),
+        }
+    }
+
+    /// Spawns a dressed body. With no `head` the body is drawn plain and has no face,
+    /// eyes or hair: what is wanted of it then is what it wears.
+    pub(crate) fn spawn_dressed(
+        &self,
+        commands: &mut Commands,
+        stores: &mut CharacterMaterialStores<'_>,
+        equipped: &EquippedCharacter,
+        head: Option<&Head<'_>>,
+        transform: Transform,
+    ) -> SpawnedCharacter {
+        let detail = self.detail;
+        let portrait = head.map(|head| {
+            PortraitMeshes::build(&equipped.character, &self.pack.mesh, head.hair, head.clip)
+        });
+        let maps = head.map(|head| head.maps);
         let assets = CharacterRenderAssets {
-            skin_textures: Some(&skin),
+            skin_textures: maps.map(|maps| &maps.skin),
             soft_hair_edges: true,
             simulate_cloth: detail.cloth,
             garment_map_size: detail.garments,
             standard_materials_only: false,
-            eye_texture: Some(&eye),
-            eye_mesh: portrait.eyes.as_ref(),
-            eyelash_texture: Some(&lashes),
-            eyelash_mesh: portrait.lashes.as_ref(),
-            tear_meniscus_mesh: portrait.tears.as_ref(),
-            eyebrow_texture: Some(&brows),
-            eyebrow_mesh: Some(&portrait.brows),
-            hair_textures: Some(&hair_maps),
-            hair_mesh: portrait.hair.as_ref(),
-            hair_card_textures: Some(&hair_cards),
-            hair_cards_mesh: portrait.hair_cards.as_ref(),
-            beard_textures: Some(&beard),
-            beard_mesh: portrait.beard.as_ref(),
-            beard_card_textures: Some(&beard_cards),
-            beard_cards_mesh: portrait.beard_cards.as_ref(),
+            eye_texture: maps.map(|maps| &maps.eye),
+            eye_mesh: portrait.as_ref().and_then(|p| p.eyes.as_ref()),
+            eyelash_texture: maps.map(|maps| &maps.lashes),
+            eyelash_mesh: portrait.as_ref().and_then(|p| p.lashes.as_ref()),
+            tear_meniscus_mesh: portrait.as_ref().and_then(|p| p.tears.as_ref()),
+            eyebrow_texture: maps.map(|maps| &maps.brows),
+            eyebrow_mesh: portrait.as_ref().map(|p| &p.brows),
+            hair_textures: maps.map(|maps| &maps.hair),
+            hair_mesh: portrait.as_ref().and_then(|p| p.hair.as_ref()),
+            hair_card_textures: maps.map(|maps| &maps.hair_cards),
+            hair_cards_mesh: portrait.as_ref().and_then(|p| p.hair_cards.as_ref()),
+            beard_textures: maps.map(|maps| &maps.beard),
+            beard_mesh: portrait.as_ref().and_then(|p| p.beard.as_ref()),
+            beard_card_textures: maps.map(|maps| &maps.beard_cards),
+            beard_cards_mesh: portrait.as_ref().and_then(|p| p.beard_cards.as_ref()),
             material_catalog: Some(&self.fabrics),
         };
         let spawned =
-            spawn_equipped_character_styled(commands, stores, &equipped, &assets, transform);
+            spawn_equipped_character_styled(commands, stores, equipped, &assets, transform);
         if !detail.small_shadows {
             commands.entity(spawned.root).insert(crate::ThinShadows);
         }
-        Ok(spawned)
+        spawned
     }
+}
+
+/// The maps of one person's skin, eyes and hair.
+pub(crate) struct PersonMaps {
+    skin: SkinTextureSet,
+    eye: RgbaImage,
+    lashes: RgbaImage,
+    brows: RgbaImage,
+    hair: HairTextureSet,
+    beard: HairTextureSet,
+    hair_cards: HairTextureSet,
+    beard_cards: HairTextureSet,
+}
+
+/// What is wanted of a person's head when they are spawned: their maps, their hair and
+/// how it is clipped.
+pub(crate) struct Head<'a> {
+    pub(crate) maps: &'a PersonMaps,
+    pub(crate) hair: HairStyle,
+    pub(crate) clip: HairClipMode,
 }
 
 /// The stores, borrowed for one [`PeopleWorkshop::spawn`].

@@ -1,8 +1,12 @@
-//! The Bevy adapter for ashlar's people: what a game links to draw and animate them.
+//! The Bevy adapter for ashlar's people: what a game links to draw, dress and animate them.
 //!
-//! A person reaches a game as a cooked `.person` file. Put a [`PersonFile`] on an entity
-//! and [`AshlarPeoplePlugin`] spawns the person under it when the file has loaded:
-//! a skeleton, skinned parts, and four materials over Bevy's standard one.
+//! A person reaches a game as cooked files: a `.person` recipe naming a `.body` and the
+//! `.garment` files they wear. Put a [`PersonFile`] on an entity and
+//! [`AshlarPeoplePlugin`] spawns the person under it when the files have loaded: a
+//! skeleton, skinned parts, and four materials over Bevy's standard one. What they wear is
+//! their [`Outfit`], which a game can change at any time; the [`dress`] module has how.
+//! People on one body share its meshes, maps and materials, and a garment worn by several
+//! is held once.
 //!
 //! - [`SkinMaterial`] (`skin_sss.wesl`): per-channel soft diffuse, shadowed back-lighting,
 //!   a two-lobe specular and close-up pores.
@@ -30,6 +34,7 @@
               each one is to be checked and given its own reason, and until then the crate says so"
 )]
 mod cooked;
+pub mod dress;
 pub mod drive;
 
 use std::collections::BTreeMap;
@@ -48,8 +53,11 @@ use bevy::{
     shader::ShaderRef,
 };
 pub use cooked::{
-    PeopleStores, PersonAsset, PersonFailed, PersonFile, PersonLoadError, PersonLoader,
-    PersonSpawned, clip_of, cooked_clip, spawn_cooked, standard_of,
+    BodyAsset, BodyLoader, GarmentAsset, GarmentLoader, PeopleStores, PersonAsset, PersonLoadError,
+    PersonLoader, clip_of, cooked_clip, standard_of,
+};
+pub use dress::{
+    DressPlugin, Dressing, Outfit, PersonBody, PersonFailed, PersonFile, PersonSpawned,
 };
 pub use drive::{Claim, Claims, DrivePeople, DrivePlugin, LookAt, Motion, PersonDrive, head_turn};
 
@@ -136,8 +144,9 @@ impl MaterialExtension for ClothExtension {
 #[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct AnimatePeople;
 
-/// Registers the people's materials and shaders, the `.person` loader, and the systems
-/// that spawn a loaded person, apply their [`PersonDrive`] and pose them.
+/// Registers the people's materials and shaders, the loaders of `.person`, `.body` and
+/// `.garment` files, and the systems that spawn a loaded person, dress them, apply their
+/// [`PersonDrive`] and pose them.
 #[derive(Default)]
 pub struct AshlarPeoplePlugin;
 
@@ -148,23 +157,15 @@ impl Plugin for AshlarPeoplePlugin {
         embedded_asset!(app, "hair_prepass.wesl");
         embedded_asset!(app, "eye_wet.wesl");
         embedded_asset!(app, "cloth_sheen.wesl");
-        app.init_asset::<PersonAsset>()
-            .init_asset_loader::<PersonLoader>()
-            .add_plugins((
-                DrivePlugin,
-                MaterialPlugin::<SkinMaterial>::default(),
-                MaterialPlugin::<HairMaterial>::default(),
-                MaterialPlugin::<EyeMaterial>::default(),
-                MaterialPlugin::<ClothMaterial>::default(),
-            ))
-            .add_systems(
-                Update,
-                (
-                    cooked::spawn_loaded_people,
-                    animate_people.in_set(AnimatePeople),
-                    thin_shadows,
-                ),
-            );
+        app.add_plugins((
+            DressPlugin,
+            DrivePlugin,
+            MaterialPlugin::<SkinMaterial>::default(),
+            MaterialPlugin::<HairMaterial>::default(),
+            MaterialPlugin::<EyeMaterial>::default(),
+            MaterialPlugin::<ClothMaterial>::default(),
+        ))
+        .add_systems(Update, (animate_people.in_set(AnimatePeople), thin_shadows));
     }
 }
 

@@ -1,19 +1,19 @@
-//! A cooked person's maps, block compressed.
+//! A cooked body's or garment's maps, block compressed.
 //!
 //! A map as baked is four bytes a texel. BC7 is one, on disk and on the GPU, and every
-//! desktop adapter samples it. The cook writes the plain person first and this makes the
-//! second copy from it, so the two differ in their maps and in nothing else.
+//! desktop adapter samples it. The cook writes the plain files first and this makes the
+//! second copy from them, so the two differ in their maps and in nothing else.
 
-use ashlar_people::cooked::{CookedImage, CookedPerson, MapEncoding};
+use ashlar_people::cooked::{CookedDrawn, CookedImage, MapEncoding};
 use ctt_intel_texture_compressor::{RgbaSurface, bc7};
 
-/// `person` with every map it can hold as BC7 held so.
+/// `drawn` with every map it can hold as BC7 held so.
 ///
 /// A map whose first level is not a multiple of four on both sides stays as it was: an
 /// adapter refuses a block-compressed texture of such a size.
 #[must_use]
-pub fn block_compressed(person: &CookedPerson) -> CookedPerson {
-    let mut out = person.clone();
+pub fn block_compressed(drawn: &CookedDrawn) -> CookedDrawn {
+    let mut out = drawn.clone();
     for image in &mut out.images {
         if let Some(compressed) = bc7_of(image) {
             *image = compressed;

@@ -747,22 +747,47 @@ impl WardrobeSpec {
     /// Compute safe [`BodyRegionMask`] occlusion so hidden skin is culled without
     /// ever opening visible holes near collars, cuffs, or ankles.
     pub fn combined_occlusion_mask(&self) -> BodyRegionMask {
-        let mut mask = BodyRegionMask::NONE;
-        if !matches!(self.torso, TorsoStyle::None | TorsoStyle::Dress) {
-            mask = mask.union(BodyRegion::Abdomen.bit().with(BodyRegion::LowerBack));
-        }
-        if self.legs != LegStyle::None {
-            mask = mask.union(BodyRegion::Pelvis.bit());
-            mask = mask.union(BodyRegionMask::UPPER_LEGS);
-            if self.footwear.has_shaft() {
-                mask = mask.union(BodyRegionMask::LOWER_LEGS);
-            }
-        }
-        if self.footwear.has_shaft() {
-            mask = mask.union(BodyRegion::Feet.bit());
-        }
-        mask
+        [
+            EquipmentSlot::Torso,
+            EquipmentSlot::Legs,
+            EquipmentSlot::Footwear,
+        ]
+        .into_iter()
+        .fold(BodyRegionMask::NONE, |mask, slot| {
+            mask.union(self.covered_by(slot))
+        })
     }
+
+    /// The part of [`Self::combined_occlusion_mask`] that `slot` hides. Trousers worn
+    /// into shafted boots hide the shins, which they are cut to meet.
+    pub fn covered_by(&self, slot: EquipmentSlot) -> BodyRegionMask {
+        match slot {
+            EquipmentSlot::Torso if !matches!(self.torso, TorsoStyle::None | TorsoStyle::Dress) => {
+                BodyRegion::Abdomen.bit().with(BodyRegion::LowerBack)
+            }
+            EquipmentSlot::Legs if self.legs != LegStyle::None => {
+                let mask = BodyRegionMask::UPPER_LEGS.with(BodyRegion::Pelvis);
+                if self.footwear.has_shaft() {
+                    mask.union(BodyRegionMask::LOWER_LEGS)
+                } else {
+                    mask
+                }
+            }
+            EquipmentSlot::Footwear if self.footwear.has_shaft() => BodyRegion::Feet.bit(),
+            _ => BodyRegionMask::NONE,
+        }
+    }
+}
+
+/// What one slot of a wardrobe put on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WornSlot {
+    /// The slot.
+    pub slot: EquipmentSlot,
+    /// The regions of the body it hides.
+    pub covers: BodyRegionMask,
+    /// How it clips the hair.
+    pub hair: HairClipMode,
 }
 
 /// Read-only context passed to every [`EquipmentPartBuilder`] during wardrobe assembly.
@@ -988,6 +1013,7 @@ impl EquipmentRegistry {
             .union(extra_loadout.combined_occlusion_mask());
         let mut hair_clip_mode = extra_loadout.combined_hair_clip_mode();
         let mut layers = Vec::with_capacity(LAYER_ORDER.len());
+        let mut worn = Vec::with_capacity(LAYER_ORDER.len());
         for slot in LAYER_ORDER {
             let Some(key) = wardrobe.recipe_key(slot) else {
                 continue;
@@ -999,7 +1025,13 @@ impl EquipmentRegistry {
                 }
             })?;
             hair_clip_mode = hair_clip_mode.combine(builder.hair_mode());
-            occlusion = occlusion.union(builder.covered_regions_for(wardrobe));
+            let covers = builder.covered_regions_for(wardrobe);
+            occlusion = occlusion.union(covers);
+            worn.push(WornSlot {
+                slot,
+                covers: covers.union(wardrobe.covered_by(slot)),
+                hair: builder.hair_mode(),
+            });
             layers.push((slot, builder));
         }
         let character = generate_character(pack, spec, occlusion)?;
@@ -1069,6 +1101,10 @@ impl EquipmentRegistry {
             }
         }
 
+        let mut equipment_slots: Vec<Option<EquipmentSlot>> =
+            mesh_slots.iter().copied().map(Some).collect();
+        equipment_slots.resize(skinned_equipment.len(), None);
+
         fold_fitted_cloth(
             &mut skinned_equipment,
             &mesh_slots,
@@ -1088,11 +1124,35 @@ impl EquipmentRegistry {
         Ok(EquippedCharacter {
             character,
             skinned_equipment,
+            equipment_slots,
+            worn,
             simulated_cloth,
             cloth_colliders,
             rigid_attachments,
             hair_clip_mode,
         })
+    }
+
+    /// The strictest way the slots `wardrobe` fills clip the hair, without fitting anything.
+    ///
+    /// # Errors
+    ///
+    /// [`EvalError::UnknownEquipmentRecipe`] for a slot whose recipe is not registered.
+    pub fn hair_clip_mode(&self, wardrobe: &WardrobeSpec) -> Result<HairClipMode, EvalError> {
+        let mut mode = HairClipMode::Full;
+        for slot in LAYER_ORDER {
+            let Some(key) = wardrobe.recipe_key(slot) else {
+                continue;
+            };
+            let builder = self.builders.get(&(slot, key.to_owned())).ok_or_else(|| {
+                EvalError::UnknownEquipmentRecipe {
+                    slot: format!("{slot:?}"),
+                    key: key.to_owned(),
+                }
+            })?;
+            mode = mode.combine(builder.hair_mode());
+        }
+        Ok(mode)
     }
 }
 

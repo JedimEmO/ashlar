@@ -1,26 +1,42 @@
-//! The settlement's people, cooked: a file a person, for the game to load.
+//! The settlement's people, cooked: a body, the garments and a recipe a person, for the
+//! game to load.
 //!
-//! A person is made from a seed and a role by `ashlar-people-cast`, dressed and baked by
-//! `ashlar-people-bake` at street detail, and given the takes they will play, each
-//! retargeted onto their own skeleton. What the game gets is a `.person` file and no
-//! part of how it was made.
+//! A person is made from a seed and a role by `ashlar-people-cast`, and baked by
+//! `ashlar-people-bake` at street detail in two halves. Their body, bare, with the takes
+//! they will play retargeted onto its skeleton, is a `.body`. What they wear is a
+//! `.garment` a slot, cut for that body. A `.person` recipe names the two. What the game
+//! gets is the files and no part of how they were made.
+//!
+//! The watch are brothers, and the night watchman has the day watchman's body: one file
+//! for the two of them, each in clothes of his own. Those who stand the watch have a
+//! second recipe, `@storm`, which is their clothes with the watch's cloak over them; the
+//! cloak is cut once for the body they share, and the game puts it on them in a storm.
 //!
 //! Making a person needs the body pack, which is built from upstream data by
 //! `ashlar-people-packer pack-anny` and is not in the repository. Without it the step
 //! cooks no people and says so, and the game runs with an empty street.
 
 use std::{
+    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result};
-use ashlar_people::{cooked::COOKED_EXTENSION, decode_body_pack};
+use anyhow::{Context, Result, bail};
+use ashlar_people::{
+    HairClipMode,
+    cooked::{
+        BODY_EXTENSION, BODY_VERSION, CookedBody, CookedGarment, GARMENT_EXTENSION,
+        GARMENT_VERSION, PERSON_EXTENSION, PERSON_VERSION, PersonRecipe,
+    },
+    decode_body_pack,
+};
 use ashlar_people_bake::{
     PeopleDetail, PeopleWorkshop,
     anim::{Motion, Retarget, Take},
 };
 use ashlar_people_cast::{Person, Role};
+use ashlar_people_wardrobe::{CloakStyle, MetalKind, WardrobeSpec};
 
 /// Where the people's files go, under the game's assets.
 pub const PEOPLE_DIR: &str = "people";
@@ -31,10 +47,13 @@ pub const PEOPLE_BC_DIR: &str = "people-bc";
 /// Where the body pack and the takes are: the workspace's `assets/people`.
 pub const SOURCE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/people");
 
+/// How the name of a person's storm recipe ends, after their own name.
+pub const STORM: &str = "@storm";
+
 /// One of the settlement's people.
 #[derive(Clone, Copy, Debug)]
 pub struct Villager {
-    /// The name of their file, and what the game knows them by.
+    /// The name of their recipe, and what the game knows them by.
     pub name: &'static str,
     /// The seed they are cast from.
     pub seed: u64,
@@ -44,6 +63,8 @@ pub struct Villager {
     pub gait: &'static str,
     /// Takes of their own, beside the walk and the ones everybody has.
     pub work: &'static [&'static str],
+    /// The villager whose body they have: their own name, or a brother's.
+    pub body: &'static str,
 }
 
 /// The takes every villager is given: what a person does standing, in talk or out of it.
@@ -87,7 +108,7 @@ pub const VILLAGERS: [Villager; 11] = [
     villager("green-farmer", 88, Role::Farmer, "walk", &[]),
     villager("road-baker", 7, Role::Villager, "walk", &[]),
     villager("field-hand", 52, Role::Farmer, "stroll", &[]),
-    villager("night-guard", 23, Role::Guard, "walk", &[]),
+    villager("night-guard", 23, Role::Guard, "walk", &[]).on("road-guard"),
 ];
 
 const fn villager(
@@ -103,10 +124,22 @@ const fn villager(
         role,
         gait,
         work,
+        body: name,
     }
 }
 
+/// The colours of the watch's cloak: a dark green wool, a brass trim and dark iron.
+const WATCH_CLOAK: [f32; 3] = [0.030, 0.052, 0.040];
+const WATCH_TRIM: [f32; 3] = [0.40, 0.31, 0.15];
+const WATCH_WEAR: f32 = 0.3;
+
 impl Villager {
+    /// The same villager on the body of `body`, another villager.
+    #[must_use]
+    pub const fn on(self, body: &'static str) -> Self {
+        Self { body, ..self }
+    }
+
     /// Every take the villager is given as a clip: their walk, the ones everybody has
     /// and any of their own.
     #[must_use]
@@ -120,6 +153,66 @@ impl Villager {
         takes.extend(self.work);
         takes
     }
+
+    /// Whether the villager stands the watch, and so has clothes for a storm.
+    #[must_use]
+    pub fn on_watch(&self) -> bool {
+        self.role == Role::Guard
+    }
+
+    /// The villager whose body this one has.
+    ///
+    /// # Panics
+    ///
+    /// When no villager has that name: the list is in this crate and a test holds it
+    /// together.
+    #[must_use]
+    pub fn body_of(&self) -> &'static Self {
+        VILLAGERS
+            .iter()
+            .find(|villager| villager.name == self.body)
+            .unwrap_or_else(|| panic!("no villager is called {}", self.body))
+    }
+
+    /// What they wear, by the day and in a storm when they stand the watch.
+    #[must_use]
+    pub fn wardrobe(&self) -> WardrobeSpec {
+        Person::cast(self.seed, self.role).wardrobe
+    }
+
+    /// Their clothes with a cloak over them, the cloak in their own colours.
+    fn cloaked(&self) -> WardrobeSpec {
+        WardrobeSpec {
+            cloak: CloakStyle::RangerCloak,
+            ..self.wardrobe()
+        }
+    }
+
+    /// Their clothes with the watch's cloak over them. Only the cloak of it is worn: the
+    /// colours that make it the watch's are also the trim and the wear of what is under it.
+    fn watch_cloak(&self) -> WardrobeSpec {
+        WardrobeSpec {
+            cloak_dye: WATCH_CLOAK,
+            trim_color: WATCH_TRIM,
+            wear: WATCH_WEAR,
+            metal: MetalKind::DarkIron,
+            ..self.cloaked()
+        }
+    }
+}
+
+/// A body and everybody who has it.
+fn bodies() -> Vec<(&'static Villager, Vec<&'static Villager>)> {
+    let mut bodies: Vec<(&Villager, Vec<&Villager>)> = Vec::new();
+    for villager in &VILLAGERS {
+        let body = villager.body_of();
+        if let Some((_, on)) = bodies.iter_mut().find(|(known, _)| known.name == body.name) {
+            on.push(villager);
+        } else {
+            bodies.push((body, vec![villager]));
+        }
+    }
+    bodies
 }
 
 /// What a run of [`cook`] did.
@@ -127,31 +220,33 @@ impl Villager {
 pub struct CookedPeople {
     /// The files written this run.
     pub written: Vec<PathBuf>,
-    /// How many files were already there with the same key and were left alone.
+    /// How many bodies and people's clothes were already there with the same key and
+    /// were left alone.
     pub kept: usize,
-    /// The bytes of every person's file, written or kept.
+    /// The bytes of every file of the people, written or kept, each counted once.
     pub bytes: usize,
-    /// The bytes of every person's block-compressed file, written or kept; none without `bc`.
+    /// The bytes of every block-compressed file, written or kept; none without `bc`.
     pub bc_bytes: usize,
     /// Why no people were cooked, when none were.
     pub skipped: Option<String>,
 }
 
-/// The game's path to a villager's file, relative to its assets.
+/// The game's path to a villager's recipe, relative to its assets.
 #[must_use]
 pub fn asset_path(name: &str) -> String {
-    format!("{PEOPLE_DIR}/{name}.{COOKED_EXTENSION}")
+    format!("{PEOPLE_DIR}/{name}.{PERSON_EXTENSION}")
 }
 
 /// Cooks every villager into `assets`, reading the pack and the takes from `source`, and
 /// writes the village they live in beside them, with the street's lamps at `lamps`.
 ///
-/// With the `bc` feature every person is written twice: as baked under [`PEOPLE_DIR`], and
-/// with BC7 maps under [`PEOPLE_BC_DIR`], a quarter the size on disk and on the GPU.
+/// With the `bc` feature every body and garment is written twice: as baked under
+/// [`PEOPLE_DIR`], and with BC7 maps under [`PEOPLE_BC_DIR`], a quarter the size on disk
+/// and on the GPU. The recipes are the same in both.
 ///
-/// A person whose files are there and were cooked from the same pack, takes, seed, role and
-/// detail is left alone. The key does not know about a change to the code that makes
-/// people; delete the `people` directory after one.
+/// A body whose files are there and were cooked from the same pack, takes, seed, role and
+/// detail is left alone, and so are a villager's clothes. The keys do not know about a
+/// change to the code that makes people; delete the `people` directory after one.
 ///
 /// # Errors
 ///
@@ -171,17 +266,15 @@ pub fn cook(
 }
 
 /// Writes the village's file: the hamlet, with every villager walking and running at the
-/// speeds their own takes travel at, read from their cooked file.
+/// speeds their own takes travel at on their body, read from its cooked file.
 fn write_village(assets: &Path, lamps: &[[f64; 2]]) -> Result<()> {
     let mut paces = Vec::new();
     for villager in &VILLAGERS {
-        let file = assets.join(asset_path(villager.name));
+        let file = assets.join(PEOPLE_DIR).join(body_file(villager.body));
         let bytes = fs::read(&file).with_context(|| file.display().to_string())?;
-        let person = ashlar_people::cooked::CookedPerson::from_bytes(&bytes)
-            .with_context(|| file.display().to_string())?;
+        let body = CookedBody::from_bytes(&bytes).with_context(|| file.display().to_string())?;
         let speed_of = |take: &str| {
-            person
-                .clips
+            body.clips
                 .iter()
                 .find(|clip| clip.name == take)
                 .map(|clip| clip.speed)
@@ -211,6 +304,47 @@ fn write_village(assets: &Path, lamps: &[[f64; 2]]) -> Result<()> {
     Ok(())
 }
 
+/// The name of the file of the body `owner` has.
+fn body_file(owner: &str) -> String {
+    format!("{owner}.{BODY_EXTENSION}")
+}
+
+/// The name of a garment's file: the body it fits, its slot, and the start of a hash of
+/// its bytes, so one garment cut twice for one body is one file.
+fn garment_file(body: &str, garment: &CookedGarment, bytes: &[u8]) -> String {
+    let hash = blake3::hash(bytes).to_hex();
+    format!("{body}.{}.{}.{GARMENT_EXTENSION}", garment.slot, &hash[..8])
+}
+
+/// One file to write: its name, its bytes, and its bytes with BC7 maps when there are
+/// such.
+type File = (String, Vec<u8>, Option<Vec<u8>>);
+
+/// What cooking one body or one villager's clothes comes to.
+enum Cooked {
+    Body {
+        owner: &'static str,
+        fit: u64,
+        file: File,
+    },
+    Clothes {
+        villager: &'static Villager,
+        fits: u64,
+        files: Vec<File>,
+    },
+}
+
+/// Something to cook: a body and who has it, or a villager's clothes.
+#[derive(Clone, Copy)]
+enum Job<'a> {
+    Body(&'static Villager, &'a [&'static Villager]),
+    Clothes(&'static Villager),
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "one pass over the keys, the cook and the files"
+)]
 fn cook_files(assets: &Path, source: &Path, threads: usize) -> Result<CookedPeople> {
     let pack_path = source.join("canonical.bodypack");
     let Ok(pack_bytes) = fs::read(&pack_path) else {
@@ -229,91 +363,310 @@ fn cook_files(assets: &Path, source: &Path, threads: usize) -> Result<CookedPeop
         fs::create_dir_all(bc_directory)?;
     }
     let detail = PeopleDetail::STREET;
-
     let takes = read_takes(source)?;
+    let pack_hash = blake3::hash(&pack_bytes);
+    let versions = format!("{BODY_VERSION} {GARMENT_VERSION} {PERSON_VERSION}");
 
-    let key_of = |villager: &Villager| {
+    let bodies = bodies();
+    let body_takes = |on: &[&Villager]| -> Vec<&'static str> {
+        let mut names: Vec<&str> = on.iter().flat_map(|villager| villager.takes()).collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+    };
+    let hair_clips =
+        |workshop: Option<&PeopleWorkshop>, on: &[&Villager]| -> Result<Vec<HairClipMode>> {
+            let mut clips = vec![HairClipMode::Full];
+            if let Some(workshop) = workshop {
+                for villager in on {
+                    clips.push(workshop.hair_clip_mode(&villager.wardrobe())?);
+                    if villager.on_watch() {
+                        clips.push(workshop.hair_clip_mode(&villager.cloaked())?);
+                    }
+                }
+            }
+            clips.sort_unstable();
+            clips.dedup();
+            Ok(clips)
+        };
+    let body_key = |owner: &Villager, on: &[&Villager]| {
         let mut hasher = blake3::Hasher::new();
         hasher
-            .update(&ashlar_people::cooked::COOKED_VERSION.to_le_bytes())
-            .update(blake3::hash(&pack_bytes).as_bytes())
-            .update(format!("{} {:?} {detail:?}", villager.seed, villager.role).as_bytes());
+            .update(versions.as_bytes())
+            .update(pack_hash.as_bytes())
+            .update(format!("{} {:?} {detail:?}", owner.seed, owner.role).as_bytes());
+        // The hair is cut for the hats of everybody on the body.
+        for villager in on {
+            hasher.update(format!("{:?}", villager.wardrobe().hat).as_bytes());
+        }
         for (name, _, _, hash) in &takes {
-            if villager.takes().contains(name) {
+            if body_takes(on).contains(name) {
                 hasher.update(name.as_bytes()).update(hash.as_bytes());
             }
         }
         hasher.finalize().to_hex().to_string()
     };
+    let clothes_key = |villager: &Villager| {
+        let body = villager.body_of();
+        let mut hasher = blake3::Hasher::new();
+        hasher
+            .update(versions.as_bytes())
+            .update(pack_hash.as_bytes())
+            .update(
+                format!(
+                    "{} {:?} {} {:?} {detail:?} {:?} {:?}",
+                    body.seed,
+                    body.role,
+                    villager.seed,
+                    villager.role,
+                    villager.on_watch().then(|| villager.watch_cloak()),
+                    villager.wardrobe(),
+                )
+                .as_bytes(),
+            );
+        hasher.finalize().to_hex().to_string()
+    };
+    let size = |file: &Path| -> Result<usize> {
+        Ok(usize::try_from(fs::metadata(file)?.len()).unwrap_or(usize::MAX))
+    };
+    let there = |name: &str| {
+        directory.join(name).exists()
+            && bc_directory
+                .as_ref()
+                .is_none_or(|bc| bc.join(name).exists())
+    };
+    let recipes_of = |villager: &Villager| {
+        let mut names = vec![format!("{}.{PERSON_EXTENSION}", villager.name)];
+        if villager.on_watch() {
+            names.push(format!("{}{STORM}.{PERSON_EXTENSION}", villager.name));
+        }
+        names
+    };
+    // The garments a villager's recipes name, when every recipe is there and reads.
+    let worn_by = |villager: &Villager| -> Option<Vec<String>> {
+        let mut worn = Vec::new();
+        for recipe in recipes_of(villager) {
+            let bytes = fs::read(directory.join(recipe)).ok()?;
+            worn.extend(PersonRecipe::from_bytes(&bytes).ok()?.garments);
+        }
+        Some(worn)
+    };
 
     let mut result = CookedPeople::default();
-    let mut stale = Vec::new();
-    for villager in &VILLAGERS {
-        let file = directory.join(format!("{}.{COOKED_EXTENSION}", villager.name));
-        let key_file = directory.join(format!("{}.key", villager.name));
-        let bc_file = bc_directory
-            .as_ref()
-            .map(|bc| bc.join(format!("{}.{COOKED_EXTENSION}", villager.name)));
-        let key = key_of(villager);
-        let size = |file: &Path| -> Result<usize> {
-            Ok(usize::try_from(fs::metadata(file)?.len()).unwrap_or(usize::MAX))
-        };
-        if file.exists()
-            && bc_file.as_ref().is_none_or(|bc| bc.exists())
-            && fs::read_to_string(&key_file).is_ok_and(|found| found == key)
+    let mut jobs = Vec::new();
+    for (owner, on) in &bodies {
+        let name = body_file(owner.name);
+        let key_file = directory.join(format!("{name}.key"));
+        if there(&name)
+            && fs::read_to_string(&key_file).is_ok_and(|found| found == body_key(owner, on))
         {
             result.kept += 1;
-            result.bytes += size(&file)?;
-            if let Some(bc_file) = &bc_file {
-                result.bc_bytes += size(bc_file)?;
-            }
         } else {
-            stale.push((*villager, file, bc_file, key_file, key));
+            jobs.push(Job::Body(owner, on.as_slice()));
         }
     }
-    if stale.is_empty() {
-        return Ok(result);
+    for villager in &VILLAGERS {
+        let key_file = directory.join(format!("{}.key", villager.name));
+        let kept = fs::read_to_string(&key_file).is_ok_and(|found| found == clothes_key(villager))
+            && recipes_of(villager)
+                .iter()
+                .all(|recipe| directory.join(recipe).exists())
+            && worn_by(villager).is_some_and(|worn| worn.iter().all(|garment| there(garment)));
+        if kept {
+            result.kept += 1;
+        } else {
+            jobs.push(Job::Clothes(villager));
+        }
     }
 
-    let pack = decode_body_pack(&pack_bytes).context("the body pack did not decode")?;
-    let workshop = PeopleWorkshop::new(pack, detail);
-    let cook_one = |villager: &Villager| -> Result<(Vec<u8>, Option<Vec<u8>>)> {
-        let person = Person::cast(villager.seed, villager.role);
-        let given: Vec<(Retarget, &Motion)> = takes
-            .iter()
-            .filter(|(name, ..)| villager.takes().contains(name))
-            .map(|(_, how, motion, _)| (how.clone(), motion))
-            .collect();
-        let cooked = workshop
-            .cook(&person.spec, person.hair, &person.wardrobe, &given)
-            .with_context(|| format!("the villager `{}`", villager.name))?;
-        Ok((cooked.to_bytes()?, block_compressed_bytes(&cooked)?))
-    };
-    let mut cooked: Vec<Option<Result<(Vec<u8>, Option<Vec<u8>>)>>> =
-        stale.iter().map(|_| None).collect();
-    let per_thread = stale.len().div_ceil(threads.max(1));
-    std::thread::scope(|scope| {
-        for (people, slots) in stale.chunks(per_thread).zip(cooked.chunks_mut(per_thread)) {
-            let cook_one = &cook_one;
-            scope.spawn(move || {
-                for ((villager, ..), slot) in people.iter().zip(slots) {
-                    *slot = Some(cook_one(villager));
+    if !jobs.is_empty() {
+        let pack = decode_body_pack(&pack_bytes).context("the body pack did not decode")?;
+        let workshop = PeopleWorkshop::new(pack, detail);
+        let cook_one = |job: Job| -> Result<Cooked> {
+            match job {
+                Job::Body(owner, on) => {
+                    let person = Person::cast(owner.seed, owner.role);
+                    let wanted = body_takes(on);
+                    let given: Vec<(Retarget, &Motion)> = takes
+                        .iter()
+                        .filter(|(name, ..)| wanted.contains(name))
+                        .map(|(_, how, motion, _)| (how.clone(), motion))
+                        .collect();
+                    let body = workshop
+                        .cook_body(
+                            &person.spec,
+                            person.hair,
+                            &hair_clips(Some(&workshop), on)?,
+                            &given,
+                        )
+                        .with_context(|| format!("the body of `{}`", owner.name))?;
+                    let bc = block_compressed_body(&body)?;
+                    Ok(Cooked::Body {
+                        owner: owner.name,
+                        fit: body.fit(),
+                        file: (body_file(owner.name), body.to_bytes()?, bc),
+                    })
                 }
-            });
+                Job::Clothes(villager) => {
+                    let body = villager.body_of();
+                    let spec = Person::cast(body.seed, body.role).spec;
+                    let cook = |wardrobe: &WardrobeSpec| -> Result<Vec<CookedGarment>> {
+                        workshop
+                            .cook_garments(&spec, wardrobe)
+                            .with_context(|| format!("the clothes of `{}`", villager.name))
+                    };
+                    let mut outfits = vec![(villager.name.to_owned(), cook(&villager.wardrobe())?)];
+                    if villager.on_watch() {
+                        let mut storm: Vec<CookedGarment> = cook(&villager.cloaked())?
+                            .into_iter()
+                            .filter(|garment| garment.slot != "cloak")
+                            .collect();
+                        storm.extend(
+                            cook(&villager.watch_cloak())?
+                                .into_iter()
+                                .filter(|garment| garment.slot == "cloak"),
+                        );
+                        outfits.push((format!("{}{STORM}", villager.name), storm));
+                    }
+                    let mut files: Vec<File> = Vec::new();
+                    let mut fits = None;
+                    for (name, garments) in outfits {
+                        let mut recipe = PersonRecipe {
+                            body: body_file(body.name),
+                            garments: Vec::new(),
+                        };
+                        for garment in garments {
+                            if fits.is_some_and(|fits| fits != garment.fits) {
+                                bail!("the clothes of `{}` fit two bodies", villager.name);
+                            }
+                            fits = Some(garment.fits);
+                            let bytes = garment.to_bytes()?;
+                            let file = garment_file(body.name, &garment, &bytes);
+                            recipe.garments.push(file.clone());
+                            if files.iter().all(|(known, ..)| *known != file) {
+                                let bc = block_compressed_garment(&garment)?;
+                                files.push((file, bytes, bc));
+                            }
+                        }
+                        let bytes = recipe.to_bytes()?;
+                        files.push((
+                            format!("{name}.{PERSON_EXTENSION}"),
+                            bytes.clone(),
+                            bc_directory.is_some().then_some(bytes),
+                        ));
+                    }
+                    Ok(Cooked::Clothes {
+                        villager,
+                        fits: fits.unwrap_or_default(),
+                        files,
+                    })
+                }
+            }
+        };
+        let mut cooked: Vec<Option<Result<Cooked>>> = jobs.iter().map(|_| None).collect();
+        let per_thread = jobs.len().div_ceil(threads.max(1));
+        std::thread::scope(|scope| {
+            for (jobs, slots) in jobs.chunks(per_thread).zip(cooked.chunks_mut(per_thread)) {
+                let cook_one = &cook_one;
+                scope.spawn(move || {
+                    for (job, slot) in jobs.iter().zip(slots) {
+                        *slot = Some(cook_one(*job));
+                    }
+                });
+            }
+        });
+        let mut fits_of = std::collections::BTreeMap::new();
+        let mut clothes = Vec::new();
+        for cooked in cooked {
+            match cooked.context("a cooking thread stopped early")?? {
+                Cooked::Body { owner, fit, file } => {
+                    write_file(&directory, bc_directory.as_deref(), &file, &mut result)?;
+                    let key = bodies
+                        .iter()
+                        .find(|(known, _)| known.name == owner)
+                        .map(|(owner, on)| body_key(owner, on))
+                        .unwrap_or_default();
+                    fs::write(directory.join(format!("{}.key", file.0)), key)?;
+                    fits_of.insert(owner, fit);
+                }
+                Cooked::Clothes {
+                    villager,
+                    fits,
+                    files,
+                } => clothes.push((villager, fits, files)),
+            }
         }
-    });
-    for ((_, file, bc_file, key_file, key), bytes) in stale.into_iter().zip(cooked) {
-        let (bytes, bc_bytes) = bytes.context("a cooking thread stopped early")??;
-        fs::write(&file, &bytes)?;
-        if let (Some(bc_file), Some(bc_bytes)) = (bc_file, bc_bytes) {
-            fs::write(bc_file, &bc_bytes)?;
-            result.bc_bytes += bc_bytes.len();
+        for (villager, fits, files) in clothes {
+            let fit = if let Some(fit) = fits_of.get(villager.body) {
+                *fit
+            } else {
+                let file = directory.join(body_file(villager.body));
+                CookedBody::from_bytes(&fs::read(&file)?)
+                    .with_context(|| file.display().to_string())?
+                    .fit()
+            };
+            if fit != fits {
+                bail!(
+                    "the clothes of `{}` were cut for another body than `{}`",
+                    villager.name,
+                    villager.body
+                );
+            }
+            for file in &files {
+                write_file(&directory, bc_directory.as_deref(), file, &mut result)?;
+            }
+            fs::write(
+                directory.join(format!("{}.key", villager.name)),
+                clothes_key(villager),
+            )?;
         }
-        fs::write(&key_file, key)?;
-        result.bytes += bytes.len();
-        result.written.push(file);
+    }
+
+    // Every file the recipes name, each counted once, and none that no recipe names.
+    let mut named = BTreeSet::new();
+    for villager in &VILLAGERS {
+        named.extend(recipes_of(villager));
+        named.insert(body_file(villager.body));
+        named.extend(worn_by(villager).context("a recipe did not read back")?);
+    }
+    for name in &named {
+        result.bytes += size(&directory.join(name))?;
+        if let Some(bc) = &bc_directory {
+            result.bc_bytes += size(&bc.join(name))?;
+        }
+    }
+    for directory in std::iter::once(&directory).chain(bc_directory.as_ref()) {
+        for entry in fs::read_dir(directory)? {
+            let path = entry?.path();
+            let stale = path
+                .extension()
+                .is_some_and(|extension| extension == GARMENT_EXTENSION)
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| !named.contains(name));
+            if stale {
+                fs::remove_file(&path)?;
+            }
+        }
     }
     Ok(result)
+}
+
+/// Writes a file under the people's directory, and its block-compressed copy beside it.
+fn write_file(
+    directory: &Path,
+    bc_directory: Option<&Path>,
+    (name, bytes, bc): &File,
+    result: &mut CookedPeople,
+) -> Result<()> {
+    let file = directory.join(name);
+    fs::write(&file, bytes)?;
+    if let (Some(bc_directory), Some(bc)) = (bc_directory, bc) {
+        fs::write(bc_directory.join(name), bc)?;
+    }
+    result.written.push(file);
+    Ok(())
 }
 
 /// A take as the cook wants it: its name, how it is retargeted, its motion, and a hash of
@@ -342,11 +695,29 @@ fn read_takes(source: &Path) -> Result<Vec<ReadTake>> {
     Ok(takes)
 }
 
-/// The person's file with BC7 maps, in a build that has the encoder.
+/// The body's file with BC7 maps, in a build that has the encoder.
 #[cfg(feature = "bc")]
-fn block_compressed_bytes(cooked: &ashlar_people::cooked::CookedPerson) -> Result<Option<Vec<u8>>> {
+fn block_compressed_body(body: &CookedBody) -> Result<Option<Vec<u8>>> {
+    let drawn = ashlar_people_bake::block_compressed(&body.drawn);
     Ok(Some(
-        ashlar_people_bake::block_compressed(cooked).to_bytes()?,
+        CookedBody {
+            drawn,
+            ..body.clone()
+        }
+        .to_bytes()?,
+    ))
+}
+
+/// The garment's file with BC7 maps, in a build that has the encoder.
+#[cfg(feature = "bc")]
+fn block_compressed_garment(garment: &CookedGarment) -> Result<Option<Vec<u8>>> {
+    let drawn = ashlar_people_bake::block_compressed(&garment.drawn);
+    Ok(Some(
+        CookedGarment {
+            drawn,
+            ..garment.clone()
+        }
+        .to_bytes()?,
     ))
 }
 
@@ -356,15 +727,46 @@ fn block_compressed_bytes(cooked: &ashlar_people::cooked::CookedPerson) -> Resul
     clippy::unnecessary_wraps,
     reason = "the same signature as the build with the encoder, where writing can fail"
 )]
-fn block_compressed_bytes(
-    _cooked: &ashlar_people::cooked::CookedPerson,
-) -> Result<Option<Vec<u8>>> {
+fn block_compressed_body(_body: &CookedBody) -> Result<Option<Vec<u8>>> {
+    Ok(None)
+}
+
+/// No encoder in this build, so no second copy.
+#[cfg(not(feature = "bc"))]
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "the same signature as the build with the encoder, where writing can fail"
+)]
+fn block_compressed_garment(_garment: &CookedGarment) -> Result<Option<Vec<u8>>> {
     Ok(None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn everybody_has_a_body_and_the_watch_share_one() {
+        for villager in &VILLAGERS {
+            assert_eq!(
+                villager.body_of().body,
+                villager.body_of().name,
+                "a body of their own"
+            );
+        }
+        let shared: Vec<_> = bodies()
+            .into_iter()
+            .filter(|(_, on)| on.len() > 1)
+            .map(|(owner, on)| (owner.name, on.iter().map(|v| v.name).collect::<Vec<_>>()))
+            .collect();
+        assert_eq!(shared, [("road-guard", vec!["road-guard", "night-guard"])]);
+        for (_, on) in bodies() {
+            assert!(
+                on.iter()
+                    .all(|villager| villager.on_watch() == on[0].on_watch())
+            );
+        }
+    }
 
     #[test]
     fn every_villager_has_a_name_of_their_own_and_a_stand_to_fall_back_on() {

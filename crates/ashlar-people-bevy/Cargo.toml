@@ -22,5 +22,8 @@ ashlar-people.workspace = true
 ashlar-people-anim.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+ashlar-people = { workspace = true, features = ["encode"] }
+
 [lints]
 workspace = true
