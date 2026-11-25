@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 glam.workspace = true
+ashlar-people-nav.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 

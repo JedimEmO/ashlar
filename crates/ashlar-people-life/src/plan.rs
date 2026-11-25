@@ -12,10 +12,9 @@ use std::{collections::HashMap, sync::Arc};
 
 use glam::Vec2;
 
-use crate::{
-    village::{Activity, Resident, Village, Where},
-    ways::{KEEP_RIGHT, Walk, Ways},
-};
+use ashlar_people_nav::{End, KEEP_RIGHT, Navigator, Walk};
+
+use crate::village::{Activity, Resident, Village, Where};
 
 /// What one step of a plan is.
 #[derive(Clone, Debug, PartialEq)]
@@ -144,14 +143,14 @@ struct Choice {
 
 /// Every plan made so far, and what it takes to make another.
 pub(crate) struct Planner {
-    pub(crate) ways: Ways,
+    pub(crate) navigator: Box<dyn Navigator>,
     plans: HashMap<(usize, i64), Arc<Plan>>,
 }
 
 impl Planner {
-    pub(crate) fn new(ways: Ways) -> Self {
+    pub(crate) fn new(navigator: Box<dyn Navigator>) -> Self {
         Self {
-            ways,
+            navigator,
             plans: HashMap::new(),
         }
     }
@@ -261,12 +260,8 @@ impl Planner {
         to: (u16, u16),
         lane: f32,
     ) -> Walk {
-        let end = |(place, spot): (u16, u16)| {
-            let place = &village.places[usize::from(place)];
-            let spot = &place.spots[usize::from(spot)];
-            (Vec2::from(spot.at), spot.node.unwrap_or(place.node))
-        };
-        self.ways.walk(end(from), end(to), lane)
+        self.navigator
+            .walk(end(village, from), end(village, to), lane)
     }
 
     #[allow(
@@ -603,6 +598,13 @@ impl Planner {
         stay(&mut steps, now, end.max(now), home, night);
         Plan { steps }
     }
+}
+
+/// The end of a walk at a spot of a place: where it is, and the node it is reached by.
+pub(crate) fn end(village: &Village, (place, spot): (u16, u16)) -> End {
+    let place = &village.places[usize::from(place)];
+    let spot = &place.spots[usize::from(spot)];
+    End::by(Vec2::from(spot.at), spot.node.unwrap_or(place.node))
 }
 
 /// Adds a stay to `steps`, or lengthens the last when it is the same thing at the same spot.

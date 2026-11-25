@@ -16,25 +16,28 @@
 //! planned for another. The game can lay what it likes on top: a look, a greeting, a
 //! step aside.
 //!
+//! The ways between places are found by a [`nav::Navigator`]. [`Life::new`] uses the
+//! village's own ways, drawn by hand; [`Life::with_navigator`] takes another.
+//!
 //! The crate knows nothing about a renderer, and has no clips: [`Activity`] names what
 //! a person is doing, and the game picks the motion for it.
 
 mod plan;
 mod routines;
 mod village;
-mod ways;
 
 use std::{collections::HashMap, sync::Arc};
 
+/// How people find their way: the [`nav::Navigator`] a plan's walks come from.
+pub use ashlar_people_nav as nav;
+use ashlar_people_nav::{End, Navigator, Ways, WaysError};
+pub use ashlar_people_nav::{KEEP_RIGHT, Walk};
 use glam::Vec2;
-
 pub use plan::{Plan, Step, StepKind};
 use plan::{Planner, day_of, scramble};
 pub use village::{
     Activity, Place, Resident, Routine, Spot, Task, Tool, Village, VillageError, Where,
 };
-use ways::Ways;
-pub use ways::{KEEP_RIGHT, Walk};
 
 /// The longest a person takes to turn where they stand, seconds: to the way a spot
 /// faces when they reach it, to the way they will walk before they leave it, and to
@@ -100,16 +103,50 @@ pub struct Life {
 
 impl Life {
     /// Takes a village, and checks it: every index points at something, every place has
-    /// somewhere to stand, and every place can be walked to from every other.
+    /// somewhere to stand, and every place can be walked to from every other. Its people
+    /// find their way by the village's own ways.
     ///
     /// # Errors
     ///
     /// A [`VillageError`] naming the first thing wrong.
     pub fn new(village: Village) -> Result<Self, VillageError> {
         village::check(&village)?;
-        let ways = Ways::of(&village)?;
+        let ways =
+            Ways::new(&village.nodes, &village.ways, &village.narrows).map_err(
+                |error| match error {
+                    WaysError::Node { way, node, len } => VillageError::Index {
+                        what: format!("way {way}"),
+                        kind: "node",
+                        index: node,
+                        len,
+                    },
+                    WaysError::TooMany(_) => VillageError::Resident(error.to_string()),
+                },
+            )?;
+        Self::checked(village, Box::new(ways))
+    }
+
+    /// Takes a village whose people find their way by `navigator`, and checks it as
+    /// [`new`](Self::new) does. The village's own nodes and ways are not used, but a
+    /// place's node is still checked to be one of them, and is handed to the navigator
+    /// with each walk.
+    ///
+    /// # Errors
+    ///
+    /// A [`VillageError`] naming the first thing wrong.
+    pub fn with_navigator(
+        village: Village,
+        navigator: Box<dyn Navigator>,
+    ) -> Result<Self, VillageError> {
+        village::check(&village)?;
+        Self::checked(village, navigator)
+    }
+
+    /// Checks that every place can be walked to from every other.
+    fn checked(village: Village, navigator: Box<dyn Navigator>) -> Result<Self, VillageError> {
+        let end = |place: &Place| End::by(Vec2::from(place.spots[0].at), place.node);
         for pair in village.places.windows(2) {
-            if !ways.joined(pair[0].node, pair[1].node) {
+            if !navigator.joined(end(&pair[0]), end(&pair[1])) {
                 return Err(VillageError::NoWay {
                     from: pair[0].name.clone(),
                     to: pair[1].name.clone(),
@@ -118,7 +155,7 @@ impl Life {
         }
         Ok(Self {
             village,
-            planner: Planner::new(ways),
+            planner: Planner::new(navigator),
             detours: HashMap::new(),
         })
     }

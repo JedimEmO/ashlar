@@ -1,17 +1,33 @@
-//! The ways between places, and a walk along them.
+//! Ways drawn by hand between nodes, and the shortest walk along them.
 
 use glam::Vec2;
 
-use crate::village::{Village, VillageError};
+use crate::{End, Navigator, Walk};
 
-/// How far to the right of a way's line a person walks, metres.
-pub const KEEP_RIGHT: f32 = 0.9;
-/// Half the stretch over which a walker's heading is taken, metres. It rounds the corners.
-const HEADING_REACH: f32 = 0.45;
+/// What is wrong with a graph of ways.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum WaysError {
+    /// A way names a node that is not there.
+    #[error("way {way} names node {node}, and there are {len}")]
+    Node {
+        /// The number of the way.
+        way: usize,
+        /// The node it names.
+        node: usize,
+        /// How many nodes there are.
+        len: usize,
+    },
+    /// There are more nodes than a `u16` counts.
+    #[error("{0} nodes are more than are counted")]
+    TooMany(usize),
+}
 
-/// The shortest way between every two nodes.
+/// A graph of ways between nodes, with the shortest way between every two worked out.
+///
+/// Building it is Floyd–Warshall: cubic in the nodes, which is nothing for the forty
+/// of a hamlet and too much for a city's thousands.
 #[derive(Clone, Debug)]
-pub(crate) struct Ways {
+pub struct Ways {
     nodes: Vec<Vec2>,
     /// Whether a walker goes straight over each node.
     narrow: Vec<bool>,
@@ -20,9 +36,19 @@ pub(crate) struct Ways {
 }
 
 impl Ways {
-    /// Works out the shortest ways of `village`.
-    pub(crate) fn of(village: &Village) -> Result<Self, VillageError> {
-        let nodes: Vec<Vec2> = village.nodes.iter().copied().map(Vec2::from).collect();
+    /// Works out the shortest ways over `nodes`, world `[x, z]`, joined in pairs by
+    /// `ways`, either way. A walker goes straight over the nodes in `narrows`, and keeps
+    /// to the right at the others; a narrow that names no node is ignored.
+    ///
+    /// # Errors
+    ///
+    /// [`WaysError`] when a way names a node that is not there, or there are more nodes
+    /// than a `u16` counts.
+    pub fn new(nodes: &[[f32; 2]], ways: &[[u16; 2]], narrows: &[u16]) -> Result<Self, WaysError> {
+        if nodes.len() > usize::from(u16::MAX) {
+            return Err(WaysError::TooMany(nodes.len()));
+        }
+        let nodes: Vec<Vec2> = nodes.iter().copied().map(Vec2::from).collect();
         let n = nodes.len();
         let mut length = vec![f32::INFINITY; n * n];
         let mut next = vec![u16::MAX; n * n];
@@ -30,14 +56,13 @@ impl Ways {
             length[node * n + node] = 0.0;
             next[node * n + node] = index(node);
         }
-        for (way, &[a, b]) in village.ways.iter().enumerate() {
+        for (way, &[a, b]) in ways.iter().enumerate() {
             let (a, b) = (usize::from(a), usize::from(b));
             for end in [a, b] {
                 if end >= n {
-                    return Err(VillageError::Index {
-                        what: format!("way {way}"),
-                        kind: "node",
-                        index: end,
+                    return Err(WaysError::Node {
+                        way,
+                        node: end,
                         len: n,
                     });
                 }
@@ -66,7 +91,7 @@ impl Ways {
             }
         }
         let mut narrow = vec![false; n];
-        for &node in &village.narrows {
+        for &node in narrows {
             if let Some(narrow) = narrow.get_mut(usize::from(node)) {
                 *narrow = true;
             }
@@ -78,18 +103,44 @@ impl Ways {
         })
     }
 
-    /// Whether `to` can be reached from `from`.
-    pub(crate) fn joined(&self, from: u16, to: u16) -> bool {
-        self.next[usize::from(from) * self.nodes.len() + usize::from(to)] != u16::MAX
+    /// Whether node `to` can be reached from node `from`.
+    #[must_use]
+    pub fn nodes_joined(&self, from: u16, to: u16) -> bool {
+        self.next
+            .get(usize::from(from) * self.nodes.len() + usize::from(to))
+            .is_some_and(|&next| next != u16::MAX)
     }
 
-    /// The walk from a spot at one node to a spot at another, keeping `aside` metres to the right.
-    pub(crate) fn walk(&self, from: (Vec2, u16), to: (Vec2, u16), aside: f32) -> Walk {
+    /// The node nearest `at`, or `None` when there are no nodes.
+    #[must_use]
+    pub fn nearest(&self, at: Vec2) -> Option<u16> {
+        (0..self.nodes.len())
+            .min_by(|&a, &b| {
+                self.nodes[a]
+                    .distance_squared(at)
+                    .total_cmp(&self.nodes[b].distance_squared(at))
+            })
+            .map(index)
+    }
+
+    /// The node an end is reached by: its own, or the nearest.
+    fn node_of(&self, end: End) -> Option<u16> {
+        end.node
+            .filter(|&node| usize::from(node) < self.nodes.len())
+            .or_else(|| self.nearest(end.at))
+    }
+
+    /// The walk from a spot at one node to a spot at another, keeping `aside` metres to
+    /// the right.
+    fn walk_between(&self, from: (Vec2, Option<u16>), to: (Vec2, Option<u16>), aside: f32) -> Walk {
         // Each point of the line, and how far to its right the walker keeps there.
         let mut line = vec![(from.0, 0.0)];
-        if from.1 != to.1 && self.joined(from.1, to.1) {
+        if let (Some(start), Some(end)) = (from.1, to.1)
+            && start != end
+            && self.nodes_joined(start, end)
+        {
             let n = self.nodes.len();
-            let mut node = from.1;
+            let mut node = start;
             loop {
                 let keep = if self.narrow[usize::from(node)] {
                     0.0
@@ -97,10 +148,10 @@ impl Ways {
                     aside
                 };
                 line.push((self.nodes[usize::from(node)], keep));
-                if node == to.1 {
+                if node == end {
                     break;
                 }
-                node = self.next[usize::from(node) * n + usize::from(to.1)];
+                node = self.next[usize::from(node) * n + usize::from(end)];
             }
         }
         line.push((to.0, 0.0));
@@ -120,9 +171,26 @@ impl Ways {
     }
 }
 
+impl Navigator for Ways {
+    fn walk(&self, from: End, to: End, lane: f32) -> Walk {
+        self.walk_between(
+            (from.at, self.node_of(from)),
+            (to.at, self.node_of(to)),
+            lane,
+        )
+    }
+
+    fn joined(&self, from: End, to: End) -> bool {
+        match (self.node_of(from), self.node_of(to)) {
+            (Some(from), Some(to)) => self.nodes_joined(from, to),
+            _ => false,
+        }
+    }
+}
+
 #[allow(
     clippy::cast_possible_truncation,
-    reason = "a village's nodes are counted in a u16, and checked to be when it is read"
+    reason = "the nodes are counted in a u16, and checked to be when the ways are built"
 )]
 const fn index(node: usize) -> u16 {
     node as u16
@@ -168,112 +236,42 @@ fn keep_right(line: &[(Vec2, f32)]) -> Vec<Vec2> {
     out
 }
 
-/// A line walked from one end to the other.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Walk {
-    points: Vec<Vec2>,
-    /// How far along the walk each point is.
-    reached: Vec<f32>,
-}
-
-impl Walk {
-    fn along(points: &[Vec2]) -> Self {
-        let mut reached = Vec::with_capacity(points.len());
-        let mut so_far = 0.0;
-        for (at, point) in points.iter().enumerate() {
-            if at > 0 {
-                so_far += point.distance(points[at - 1]);
-            }
-            reached.push(so_far);
-        }
-        Self {
-            points: points.to_vec(),
-            reached,
-        }
-    }
-
-    /// How long the walk is, metres.
-    #[must_use]
-    pub fn length(&self) -> f32 {
-        self.reached.last().copied().unwrap_or(0.0)
-    }
-
-    /// The points the walk goes through, world `[x, z]`.
-    #[must_use]
-    pub fn points(&self) -> &[Vec2] {
-        &self.points
-    }
-
-    /// Where a walker is after `metres`.
-    #[must_use]
-    pub fn at(&self, metres: f32) -> Vec2 {
-        let metres = metres.clamp(0.0, self.length());
-        let after = self
-            .reached
-            .partition_point(|&reached| reached < metres)
-            .clamp(1, self.points.len().max(2) - 1);
-        let Some(&to) = self.points.get(after) else {
-            return self.points.first().copied().unwrap_or(Vec2::ZERO);
-        };
-        let from = self.points[after - 1];
-        let span = self.reached[after] - self.reached[after - 1];
-        if span <= 1e-6 {
-            return to;
-        }
-        from.lerp(to, (metres - self.reached[after - 1]) / span)
-    }
-
-    /// Which way a walker faces after `metres`: along the walk, and round a corner by
-    /// degrees.
-    #[must_use]
-    pub fn heading(&self, metres: f32) -> Vec2 {
-        let ahead = self.at(metres + HEADING_REACH);
-        let behind = self.at(metres - HEADING_REACH);
-        let chord = ahead - behind;
-        if chord.length() > 0.2 {
-            return chord.normalize();
-        }
-        // On a hairpin the chord closes up: the way just ahead is the heading.
-        (self.at(metres + 0.05) - self.at(metres)).normalize_or(Vec2::X)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn square() -> Village {
-        Village {
-            seconds_per_hour: 60.0,
-            nodes: vec![
-                [0.0, 0.0],
-                [10.0, 0.0],
-                [10.0, 10.0],
-                [0.0, 10.0],
-                [50.0, 50.0],
-            ],
-            ways: vec![[0, 1], [1, 2], [2, 3]],
-            narrows: Vec::new(),
-            places: Vec::new(),
-            residents: Vec::new(),
-        }
+    const NODES: [[f32; 2]; 5] = [
+        [0.0, 0.0],
+        [10.0, 0.0],
+        [10.0, 10.0],
+        [0.0, 10.0],
+        [50.0, 50.0],
+    ];
+    const WAYS: [[u16; 2]; 3] = [[0, 1], [1, 2], [2, 3]];
+
+    fn square(narrows: &[u16]) -> Ways {
+        Ways::new(&NODES, &WAYS, narrows).expect("the ways are sound")
     }
 
     #[test]
     fn the_way_taken_is_the_shortest_one_there_is() {
-        let ways = Ways::of(&square()).expect("the ways are sound");
-        let walk = ways.walk((Vec2::new(0.0, 0.0), 0), (Vec2::new(0.0, 10.0), 3), 0.0);
+        let ways = square(&[]);
+        let walk = ways.walk(
+            End::by(Vec2::new(0.0, 0.0), 0),
+            End::by(Vec2::new(0.0, 10.0), 3),
+            0.0,
+        );
         // Three sides of the square: there is no way straight across.
         assert!((walk.length() - 30.0).abs() < 1e-3, "{}", walk.length());
-        assert!(!ways.joined(0, 4), "the fifth node is on no way");
+        assert!(!ways.nodes_joined(0, 4), "the fifth node is on no way");
     }
 
     #[test]
     fn a_walker_keeps_to_the_right_of_the_way_and_ends_on_the_spot() {
-        let ways = Ways::of(&square()).expect("the ways are sound");
+        let ways = square(&[]);
         let from = Vec2::new(-1.0, 0.0);
         let to = Vec2::new(10.0, 12.0);
-        let walk = ways.walk((from, 0), (to, 2), 1.0);
+        let walk = ways.walk(End::by(from, 0), End::by(to, 2), 1.0);
         assert_eq!(walk.at(0.0), from);
         assert_eq!(walk.at(walk.length()), to);
         // Heading east along the first way, the right is `+Z`.
@@ -281,10 +279,8 @@ mod tests {
         assert!((midway.y - 1.0).abs() < 0.05, "{midway}");
         assert!(walk.heading(6.0).x > 0.99);
 
-        let mut gated = square();
-        gated.narrows = vec![1];
-        let ways = Ways::of(&gated).expect("the ways are sound");
-        let through = ways.walk((from, 0), (to, 2), 1.0);
+        let gated = square(&[1]);
+        let through = gated.walk(End::by(from, 0), End::by(to, 2), 1.0);
         assert!(
             through.points().contains(&Vec2::new(10.0, 0.0)),
             "a narrow node is gone straight over: {:?}",
@@ -293,29 +289,27 @@ mod tests {
     }
 
     #[test]
-    fn a_corner_is_turned_by_degrees() {
-        let walk = Walk::along(&[Vec2::ZERO, Vec2::new(10.0, 0.0), Vec2::new(10.0, 10.0)]);
-        let before = walk.heading(9.0);
-        let on = walk.heading(10.0);
-        let after = walk.heading(11.0);
-        assert!(before.x > 0.99 && after.y > 0.99);
-        assert!(
-            on.x > 0.5 && on.y > 0.5,
-            "half way round at the corner: {on}"
-        );
+    fn an_end_with_no_node_is_reached_by_the_nearest() {
+        let ways = square(&[]);
+        let from = Vec2::new(1.0, -1.0);
+        let named = ways.walk(End::by(from, 0), End::by(Vec2::new(0.0, 10.0), 3), 0.0);
+        let nearest = ways.walk(End::at(from), End::at(Vec2::new(0.0, 10.0)), 0.0);
+        assert_eq!(named, nearest);
+        assert!(ways.joined(End::at(from), End::at(Vec2::new(0.0, 10.0))));
+        assert!(!ways.joined(End::at(from), End::at(Vec2::new(49.0, 50.0))));
     }
 
     #[test]
     fn a_way_to_a_node_that_is_not_there_is_refused() {
-        let mut village = square();
-        village.ways.push([0, 9]);
-        assert!(matches!(
-            Ways::of(&village),
-            Err(VillageError::Index {
-                kind: "node",
-                index: 9,
-                ..
+        let mut ways = WAYS.to_vec();
+        ways.push([0, 9]);
+        assert_eq!(
+            Ways::new(&NODES, &ways, &[]).err(),
+            Some(WaysError::Node {
+                way: 3,
+                node: 9,
+                len: 5
             })
-        ));
+        );
     }
 }
