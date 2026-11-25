@@ -2239,6 +2239,30 @@ mod tests {
     }
 
     #[test]
+    fn a_person_in_the_way_stops_the_walker_at_arms_length() {
+        // The capsule the people module stands for a person: shins to shoulders.
+        let girth = 0.26;
+        let person = |z: f32| Shape::Round {
+            a: Vec3::new(0.0, girth + 0.1, z),
+            b: Vec3::new(0.0, 1.45, z),
+            radius: girth,
+        };
+        let mut world = flat_world(0.0);
+        world.set_moving_owned(vec![(7, person(3.0))]);
+        let mut walker = Walker::new(Vec3::new(0.0, 0.0, 0.0), SOUTH);
+        run(&mut walker, &world, AHEAD, 5.0, HZ, |_| {});
+        let gap = 3.0 - walker.feet.z;
+        assert!(
+            (gap - (girth + 0.3)).abs() < 0.02,
+            "stopped {gap} m from the middle of them"
+        );
+        // And with nobody there, walks on.
+        world.set_moving_owned(Vec::new());
+        run(&mut walker, &world, AHEAD, 2.0, HZ, |_| {});
+        assert!(walker.feet.z > 4.0, "stopped at {}", walker.feet);
+    }
+
+    #[test]
     fn small_round_props_do_not_block_and_trunks_do() {
         let settings = WalkerSettings::default();
         let mut world = flat_world(0.0);
