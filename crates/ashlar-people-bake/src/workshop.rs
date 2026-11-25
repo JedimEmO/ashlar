@@ -22,6 +22,10 @@ use crate::{
 };
 
 /// How large a person's maps are baked.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each is a saving that can be taken or left without the others"
+)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PeopleDetail {
     /// Side of the skin maps in pixels. One cache is built at this size for everyone.
@@ -41,6 +45,9 @@ pub struct PeopleDetail {
     pub cloth: bool,
     /// Whether the small parts cast shadows. See [`crate::ThinShadows`].
     pub small_shadows: bool,
+    /// Whether a cooked person's small parts and hair cards are drawn only near.
+    /// See [`crate::near_only`].
+    pub near_parts: bool,
 }
 
 impl PeopleDetail {
@@ -54,6 +61,7 @@ impl PeopleDetail {
         expressions: true,
         cloth: true,
         small_shadows: true,
+        near_parts: false,
     };
     /// For people met in a street, a few metres off.
     pub const STREET: Self = Self {
@@ -65,6 +73,7 @@ impl PeopleDetail {
         expressions: false,
         cloth: false,
         small_shadows: false,
+        near_parts: true,
     };
 }
 
@@ -89,6 +98,12 @@ impl PeopleWorkshop {
             fabrics: MaterialSynthCatalog::with_builtins(),
             detail,
         }
+    }
+
+    /// The detail people are made at.
+    #[must_use]
+    pub const fn detail(&self) -> PeopleDetail {
+        self.detail
     }
 
     /// Makes the person a recipe describes and spawns them at `transform`.

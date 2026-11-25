@@ -18,7 +18,7 @@ use crate::SocketId;
 /// The first four bytes of a cooked person.
 pub const COOKED_MAGIC: [u8; 4] = *b"APRS";
 /// The version of the layout. A file of another version is refused.
-pub const COOKED_VERSION: u32 = 1;
+pub const COOKED_VERSION: u32 = 2;
 /// The extension a cooked person is written under.
 pub const COOKED_EXTENSION: &str = "person";
 
@@ -122,6 +122,9 @@ pub struct CookedPart {
     pub attach: CookedAttach,
     /// Whether it casts a shadow.
     pub casts_shadows: bool,
+    /// The distance from the camera, in metres, past which it is not drawn. `None` for
+    /// a part drawn at any distance.
+    pub visible_to: Option<f32>,
     /// How many morph weights it carries. Zero for a part with no morph targets.
     pub morph_weights: u16,
     /// What the animation needs to know it by.
@@ -531,6 +534,7 @@ mod tests {
                 material: 0,
                 attach: CookedAttach::Skin,
                 casts_shadows: true,
+                visible_to: None,
                 morph_weights: 1,
                 role: PartRole::Body,
             }],

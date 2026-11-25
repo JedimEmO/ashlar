@@ -17,6 +17,7 @@ use ashlar_people::{
 use ashlar_people_anim::{Clip, ClipSet, Pose};
 use bevy::{
     asset::{AssetLoader, LoadContext, RenderAssetUsages, io::Reader},
+    camera::visibility::VisibilityRange,
     ecs::system::SystemParam,
     image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor},
     light::NotShadowCaster,
@@ -305,6 +306,9 @@ fn spawn_parts(
         };
         if !part.casts_shadows {
             entity.insert(NotShadowCaster);
+        }
+        if let Some(distance) = part.visible_to {
+            entity.insert(VisibilityRange::abrupt(0.0, distance));
         }
         if part.morph_weights > 0 {
             entity.insert(MeshMorphWeights::Value {

@@ -29,7 +29,7 @@ mod workshop;
 use std::collections::BTreeMap;
 
 pub use ashlar_people_bevy::*;
-pub use cook::{CookError, capture};
+pub use cook::{CookError, capture, near_only};
 pub use texture::{TextureRole, TextureWrap, filtered_sampler, texture_image};
 pub use workshop::{PeopleDetail, PeopleWorkshop, stores_of};
 

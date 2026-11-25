@@ -161,6 +161,16 @@ and keeping only the two blink shapes of the face's 52 brought it to 2,230.
 The shapes were the larger half: each is a table over every vertex of the body.
 A street person is now about 20 MiB.
 
+### Small parts are drawn only near
+
+A cooked part can carry a distance past which it is not drawn.
+At street detail the lashes, brows, tear line and the mouth's inside stop at 12 m,
+buttons, buckles and laces at 22 m, and the hair cards at 30 m, where the hair's volume under them reads the same.
+That takes a far person from about 18 draws to 10 and from 90,000 triangles to 60,000.
+It saved 0.6 ms of the frame at `spawn` and nothing we could measure in the other three shots.
+So the draws of the small parts are not where a person's half millisecond goes, and we do not yet know where it does:
+eight people cost 1.3 ms when none of them is drawn.
+
 ### What the browser refused
 
 Chrome's compiler takes a derivative only in uniform control flow, and the native one does not mind.

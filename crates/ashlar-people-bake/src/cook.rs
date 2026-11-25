@@ -81,6 +81,11 @@ impl PeopleWorkshop {
     ) -> Result<CookedPerson, CookError> {
         let (world, spawned) = self.make(spec, hair, wardrobe)?;
         let mut cooked = capture(&world, &spawned)?;
+        if self.detail().near_parts {
+            for part in &mut cooked.parts {
+                part.visible_to = near_only(&part.name);
+            }
+        }
         if let Some(rig) = world.get::<PersonRig>(spawned.root) {
             for (how, motion) in takes {
                 if let Some(clip) = retarget(motion, &rig.0, how) {
@@ -142,6 +147,26 @@ impl PeopleWorkshop {
         world.insert_resource(inverse_bindposes);
 
         Ok((world, spawned))
+    }
+}
+
+/// How far off a part of that name is still worth a draw, in metres, or `None` for a
+/// part that is drawn at any distance.
+///
+/// Lashes, brows, the tear line and the mouth's inside are a few pixels at ten metres.
+/// Buttons, buckles and laces last a little longer. Hair cards are a third of a
+/// person's triangles, and past thirty metres the hair's volume under them reads the same.
+#[must_use]
+pub fn near_only(name: &str) -> Option<f32> {
+    let any = |words: &[&str]| words.iter().any(|word| name.contains(word));
+    if any(&["eyelashes", "tear", "eyebrows", "teeth", "tongue"]) {
+        Some(12.0)
+    } else if any(&["fasteners", "buckle", "laces", "binding", "stud", "band"]) {
+        Some(22.0)
+    } else if any(&["cards"]) {
+        Some(30.0)
+    } else {
+        None
     }
 }
 
@@ -250,6 +275,7 @@ pub fn capture(world: &World, spawned: &SpawnedCharacter) -> Result<CookedPerson
             material,
             attach,
             casts_shadows,
+            visible_to: None,
             morph_weights,
         });
     }
@@ -651,6 +677,12 @@ mod tests {
         ));
         let mesh = &person.meshes[body.mesh as usize];
         assert_eq!(mesh.joint_indices.len(), mesh.positions.len());
+        assert_eq!(near_only("human_eyelashes"), Some(12.0));
+        assert_eq!(near_only("human_hair_cards"), Some(30.0));
+        for part in &person.parts {
+            assert_eq!(part.visible_to, near_only(&part.name), "{}", part.name);
+        }
+        assert_eq!(body.visible_to, None, "and the body at any distance");
         assert!(
             person.parts.iter().any(|part| !part.casts_shadows),
             "street detail leaves the small parts out of the shadow passes"
