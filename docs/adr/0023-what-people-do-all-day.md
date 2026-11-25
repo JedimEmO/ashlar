@@ -89,10 +89,10 @@ which a still settles to the same step each time and which runs on when the day 
 
 ### Motion for work
 
-Eight more takes came from ARDY, each one sample of four: `sweep`, `hoe`, `weed`, `chop`, `hammer`, `draw-water`, `stretch` and `sit`.
+Nine more takes came from ARDY, each one sample of four: `sweep`, `hoe`, `weed`, `chop`, `hammer`, `draw-water`, `stretch`, `sit` and `tend-lamp`.
 Each starts and ends standing, so the whole take loops: a spell of work, a pause, and again.
 `draw-water` was asked for as turning a crank; pulling a rope gave takes that stood still or did not loop.
-Every villager is cooked with all twenty takes, so any routine can be given to anybody.
+Every villager is cooked with their own walk and the sixteen takes that are not walks, so any routine can be given to anybody.
 The game maps what a person is doing to a list of clips, the likeliest first, and each list ends on one everybody has.
 
 ### Tools
@@ -103,6 +103,22 @@ While somebody does the work a tool is for, the game puts it in their hands, and
 A tool for two hands runs through both: its handle is the line from the left hand to the right, with the head past the right.
 The takes were made with no tool in them, and the line through the hands is where the model put the handle it imagined.
 Two people at one work share one tool, and the second goes without.
+
+### Rounds, and what must be done
+
+Two things a list of tasks could not say were added to it.
+
+A task can be a round: every one of a person's places of work that takes it, one after another, the nearest next.
+The watchman has one at each end of the day, round the street's five lamps.
+The content step gives the village each lamp as a place, where the built street put the post.
+
+A task can be one that must be done. Nothing else is begun that would run past the hour it has to be started by,
+and once it is open it is done before anything else. Meals are such tasks now, and so are the lamp rounds.
+Before this a spell of work could run past a meal, and sometimes did.
+
+A street lamp the watchman sees to casts its light from when his hand goes up to it in the evening until he comes back at dawn.
+On the first day he sets out at a quarter to four and reaches the fifth lamp at about twenty to seven, a little after dark.
+A lamp nobody sees to is lit by the hour, as all of them were.
 
 ### Asking
 
@@ -131,7 +147,7 @@ Who is in each shot has changed, so the rows do not compare one for one with the
   Tasks are long to match, two or three hours of the clock, and a meal can be missed by a spell of work that runs over.
 - **The ways are drawn by hand.** 38 nodes and 37 ways for one hamlet, and the planner does not know a fence from a field.
   A way through a hedge is a way.
-- **3.7 MB more of binary takes** in the repository, 8.8 MB now, and every person's file grew by about a megabyte for the clips.
+- **4 MB more of binary takes** in the repository, 9.2 MB now, and every person's file grew by about a megabyte for the clips.
 - **A fourth crate in what a game links,** though only through `ashlar-people-bevy`, which re-exports it as `life`.
 - **People walk through each other.** Each has a lane of their own on a way, and that is all.
 
@@ -143,7 +159,9 @@ Who is in each shot has changed, so the rows do not compare one for one with the
 - The field stands on a knoll, and the beds at its edge are half in the slope.
 - People are indoors by vanishing a few steps inside the door. A player in the hall sees it.
 - A person sits where the bench is, but walks to it through the bench's end.
-- Nobody is out at night but the lamps; the watchman goes to bed.
+- A lamp's glass glows by the hour whether the watchman has been or not; only the light it casts waits for him, and in most looks that light is faint.
+- The dawn round takes the lamps nearest first, and leaves the one behind him to last: it burns until ten.
+- Nobody is out at night; the watchman goes to bed.
 - The keep is 240 m away, three hours' walk, and nobody goes there.
 
 ## Alternatives

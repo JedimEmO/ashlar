@@ -816,6 +816,9 @@ pub struct StreetLight {
 #[derive(Component, Clone, Copy, Debug)]
 pub struct StreetLightsHung;
 
+/// A street light within this many metres of a lamp somebody sees to is that lamp.
+pub const TENDED_WITHIN: f32 = 1.5;
+
 /// How far from the camera a street light may be drawn, metres.
 pub const STREET_REACH: f32 = 70.0;
 
@@ -867,6 +870,7 @@ pub fn light_streets(
     lamps: Res<Lamps>,
     time: Res<Time>,
     day: Option<Res<DayCycle>>,
+    tended: Option<Res<crate::people::LampsTended>>,
     cameras: Query<&GlobalTransform, With<SliceCamera>>,
     mut lights: Query<(
         &StreetLight,
@@ -876,12 +880,30 @@ pub fn light_streets(
     )>,
 ) {
     let shine = lamps.0.street;
-    let dark = night(day.map_or(12.0, |day| day.hour));
-    let lumens = shine.lumens[0] + (shine.lumens[1] - shine.lumens[0]) * dark;
+    let by_the_hour = night(day.map_or(12.0, |day| day.hour));
+    // A lamp somebody sees to is as dark as night when they have lit it and off when
+    // they have put it out, whatever the hour. Any other is lit by the hour.
+    let darks: Vec<f32> = lights
+        .iter()
+        .map(|(_, at, _, _)| {
+            let at = at.translation().xz();
+            tended
+                .as_ref()
+                .and_then(|tended| {
+                    tended
+                        .0
+                        .iter()
+                        .find(|(post, _)| post.distance(at) < TENDED_WITHIN)
+                })
+                .map_or(by_the_hour, |(_, lit)| if *lit { 1.0 } else { 0.0 })
+        })
+        .collect();
+    let lumens_at = |dark: f32| shine.lumens[0] + (shine.lumens[1] - shine.lumens[0]) * dark;
     let eye = cameras.iter().next().map(GlobalTransform::translation);
     let mut ranked: Vec<(f32, usize)> = lights
         .iter()
         .enumerate()
+        .filter(|(k, _)| shine.on && lumens_at(darks[*k]) >= 1.0)
         .map(|(k, (_, at, _, _))| {
             (
                 eye.map_or(f32::INFINITY, |eye| eye.distance(at.translation())),
@@ -893,16 +915,14 @@ pub fn light_streets(
     let lit: HashSet<usize> = ranked
         .iter()
         .filter(|(distance, _)| *distance <= STREET_REACH)
-        .take(if shine.on && lumens >= 1.0 {
-            budget.streets
-        } else {
-            0
-        })
+        .take(budget.streets)
         .map(|(_, k)| *k)
         .collect();
     let t = time.elapsed_secs();
     for (k, (light, _, mut point, mut visibility)) in lights.iter_mut().enumerate() {
         let on = lit.contains(&k);
+        let dark = darks[k];
+        let lumens = lumens_at(dark);
         let want = if on {
             Visibility::Inherited
         } else {

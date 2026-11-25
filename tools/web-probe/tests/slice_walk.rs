@@ -416,7 +416,7 @@ fn the_game_and_the_content_agree_on_their_people() {
             integration_content::people::asset_path(villager.name)
         );
     }
-    let village = integration_content::village::village(|_| 1.2);
+    let village = integration_content::village::village(|_| 1.2, &[[16.2, 65.5]]);
     for resident in &village.residents {
         for task in &resident.routine.tasks {
             for voice in [

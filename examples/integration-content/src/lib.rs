@@ -348,6 +348,8 @@ pub struct Cooked {
     pub material_bytes: usize,
     /// How long each part of the step took, in the order it ran.
     pub stages: Vec<(&'static str, Duration)>,
+    /// Where the street's lamp posts stand, world `[x, z]`.
+    pub lamps: Vec<[f64; 2]>,
 }
 
 /// The time each part of a step took: [`Stages::lap`] closes the part that
@@ -546,6 +548,7 @@ pub fn cook_with(
     let houses = houses::houses()?;
     stages.lap("houses");
     let structures = structures_of(&houses, &world)?;
+    let lamps = streets::lamp_posts(&structures.streets);
     stages.lap("yards and streets");
     let mut things = thing_files(&houses);
     things.extend(structures.thing_files());
@@ -617,6 +620,7 @@ pub fn cook_with(
         bound,
         material_bytes,
         stages: stages.took,
+        lamps,
     })
 }
 

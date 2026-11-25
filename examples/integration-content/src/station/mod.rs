@@ -302,6 +302,7 @@ pub fn cook(
             ("station", built),
             ("cook", started.elapsed().saturating_sub(built)),
         ],
+        lamps: Vec::new(),
     })
 }
 

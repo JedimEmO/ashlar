@@ -11,10 +11,12 @@
 use ashlar_people_life::{
     Activity::{
         Away, Browse, Chat, Chop, DrawWater, Eat, Guard, Hammer, Hoe, Housework, Rest, Sell, Sit,
-        Sleep, Stretch, Sweep, Watch, Weed,
+        Sleep, Stretch, Sweep, TendLamp, Watch, Weed,
     },
     Place, Resident, Routine, Spot, Tool, Village,
 };
+
+use ashlar::glam::Vec2;
 
 use crate::{houses, people::VILLAGERS, settlement, streets};
 
@@ -350,15 +352,70 @@ pub fn places() -> Vec<Place> {
     places
 }
 
-/// The hamlet, with each villager walking at the pace `pace_of` gives for their name.
+/// The street's lamps as places: each a node on the road where it passes the lamp, and a
+/// spot at the lamp's foot on the road's side of it, facing it. Named west to east.
+fn lamp_places(
+    lamps: &[[f32; 2]],
+    nodes: &mut Vec<[f32; 2]>,
+    ways: &mut Vec<[u16; 2]>,
+) -> Vec<Place> {
+    const NAMES: [&str; 8] = [
+        "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth",
+    ];
+    let mut lamps = lamps.to_vec();
+    lamps.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    let mut out = Vec::new();
+    for (lamp, name) in lamps.into_iter().zip(NAMES) {
+        // The road is the first eleven nodes, in a line. The lamp's node is the nearest
+        // point of it, and joins the two ends of the stretch it is on.
+        let post = Vec2::from(lamp);
+        let nearest = (0..10_u16)
+            .map(|at| {
+                let (a, b) = (
+                    Vec2::from(NODES[usize::from(at)]),
+                    Vec2::from(NODES[usize::from(at) + 1]),
+                );
+                let along = ((post - a).dot(b - a) / (b - a).length_squared()).clamp(0.0, 1.0);
+                (at, a.lerp(b, along))
+            })
+            .min_by(|a, b| a.1.distance(post).total_cmp(&b.1.distance(post)));
+        let Some((stretch, on_road)) = nearest else {
+            continue;
+        };
+        let Ok(node) = u16::try_from(nodes.len()) else {
+            continue;
+        };
+        nodes.push(on_road.to_array());
+        ways.extend([[stretch, node], [node, stretch + 1]]);
+        let towards = (post - on_road).normalize_or(Vec2::Y);
+        out.push(Place {
+            name: format!("the {name} lamp"),
+            node,
+            spots: vec![Spot::new(
+                (post - towards * 0.7).to_array(),
+                towards.to_array(),
+                &[TendLamp],
+            )],
+            tools: Vec::new(),
+        });
+    }
+    out
+}
+
+/// The hamlet, with each villager walking at the pace `pace_of` gives for their name, and
+/// the street's lamps at `lamps`, world `[x, z]`, for the watchman to see to.
 ///
 /// # Panics
 ///
 /// When a household names a villager or a place that is not there: both lists are in
 /// this crate, and a test holds them together.
 #[must_use]
-pub fn village(pace_of: impl Fn(&str) -> f32) -> Village {
-    let places = places();
+pub fn village(pace_of: impl Fn(&str) -> f32, lamps: &[[f32; 2]]) -> Village {
+    let mut places = places();
+    let (mut nodes, mut ways) = (NODES.to_vec(), WAYS.to_vec());
+    let lit = lamp_places(lamps, &mut nodes, &mut ways);
+    let lamp_names: Vec<String> = lit.iter().map(|lamp| lamp.name.clone()).collect();
+    places.extend(lit);
     let place = |name: &str| {
         let at = places
             .iter()
@@ -377,7 +434,18 @@ pub fn village(pace_of: impl Fn(&str) -> f32) -> Village {
                 name: name.to_owned(),
                 calling: calling.to_owned(),
                 home: place(home),
-                work: work.iter().map(|work| place(work)).collect(),
+                work: work
+                    .iter()
+                    .copied()
+                    // The lamps are the watchman's, as many as the street has.
+                    .chain(
+                        lamp_names
+                            .iter()
+                            .map(String::as_str)
+                            .filter(|_| calling == "watchman"),
+                    )
+                    .map(place)
+                    .collect(),
                 pace: pace_of(name),
                 seed: villager.seed,
                 routine: routine(calling),
@@ -386,8 +454,8 @@ pub fn village(pace_of: impl Fn(&str) -> f32) -> Village {
         .collect();
     Village {
         seconds_per_hour: SECONDS_PER_HOUR,
-        nodes: NODES.to_vec(),
-        ways: WAYS.to_vec(),
+        nodes,
+        ways,
         narrows: NARROWS.to_vec(),
         places,
         residents,
@@ -400,9 +468,12 @@ mod tests {
 
     use super::*;
 
+    /// Two lamps, about where the street's first two stand.
+    const LAMPS: [[f32; 2]; 2] = [[16.2, 65.5], [37.7, 58.3]];
+
     #[test]
     fn the_hamlet_holds_together_and_everybody_in_it_has_a_day() {
-        let mut life = Life::new(village(|_| 1.2)).expect("the hamlet is sound");
+        let mut life = Life::new(village(|_| 1.2, &LAMPS)).expect("the hamlet is sound");
         assert_eq!(life.village().residents.len(), VILLAGERS.len());
         for resident in 0..VILLAGERS.len() {
             let noon = life.time_of(2, 12.0);
@@ -413,7 +484,7 @@ mod tests {
 
     #[test]
     fn the_smallholder_works_the_field_and_the_stallkeeper_keeps_the_stall() {
-        let mut life = Life::new(village(|_| 1.2)).expect("the hamlet is sound");
+        let mut life = Life::new(village(|_| 1.2, &LAMPS)).expect("the hamlet is sound");
         let named = |life: &Life, name: &str| {
             life.village()
                 .residents
@@ -427,12 +498,23 @@ mod tests {
         assert!(field.contains("hoeing at the field"), "{field}");
         let stall = life.diary(keeper, noon).join("\n");
         assert!(stall.contains("keeping the stall at the stall"), "{stall}");
+        let watchman = named(&life, "road-guard");
+        let lamps = life.diary(watchman, noon).join("\n");
+        for lamp in ["the first lamp", "the second lamp"] {
+            assert_eq!(
+                lamps
+                    .matches(&format!("seeing to the lamp at {lamp}"))
+                    .count(),
+                2,
+                "{lamp} is seen to at dawn and at dusk:\n{lamps}"
+            );
+        }
     }
 
     #[test]
     #[ignore = "prints a day of everybody's, to read"]
     fn print_a_day() {
-        let mut life = Life::new(village(|_| 1.2)).expect("the hamlet is sound");
+        let mut life = Life::new(village(|_| 1.2, &LAMPS)).expect("the hamlet is sound");
         for resident in 0..VILLAGERS.len() {
             let about = &life.village().residents[resident];
             println!("== {} the {}", about.name, about.calling);

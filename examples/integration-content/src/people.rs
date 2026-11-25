@@ -59,7 +59,8 @@ pub const STANDING: [&str; 7] = [
 
 /// The takes of work and of rest, which everybody is given too: anybody can be sent to
 /// the well, and anybody can sit down.
-pub const WORK: [&str; 8] = [
+pub const WORK: [&str; 9] = [
+    "tend-lamp",
     "draw-water",
     "sweep",
     "hoe",
@@ -134,7 +135,7 @@ pub fn asset_path(name: &str) -> String {
 }
 
 /// Cooks every villager into `assets`, reading the pack and the takes from `source`, and
-/// writes the village they live in beside them.
+/// writes the village they live in beside them, with the street's lamps at `lamps`.
 ///
 /// With the `bc` feature every person is written twice: as baked under [`PEOPLE_DIR`], and
 /// with BC7 maps under [`PEOPLE_BC_DIR`], a quarter the size on disk and on the GPU.
@@ -147,17 +148,22 @@ pub fn asset_path(name: &str) -> String {
 ///
 /// When a take does not read, a person does not cook or a file does not write. A missing
 /// body pack is not an error: the result says so in `skipped`.
-pub fn cook(assets: &Path, source: &Path, threads: usize) -> Result<CookedPeople> {
+pub fn cook(
+    assets: &Path,
+    source: &Path,
+    threads: usize,
+    lamps: &[[f64; 2]],
+) -> Result<CookedPeople> {
     let cooked = cook_files(assets, source, threads)?;
     if cooked.skipped.is_none() {
-        write_village(assets)?;
+        write_village(assets, lamps)?;
     }
     Ok(cooked)
 }
 
 /// Writes the village's file: the hamlet, with every villager walking at the speed their
 /// own walk travels at, read from their cooked file.
-fn write_village(assets: &Path) -> Result<()> {
+fn write_village(assets: &Path, lamps: &[[f64; 2]]) -> Result<()> {
     let mut paces = Vec::new();
     for villager in &VILLAGERS {
         let file = assets.join(asset_path(villager.name));
@@ -171,12 +177,20 @@ fn write_village(assets: &Path) -> Result<()> {
             .with_context(|| format!("{} has no clip `{}`", villager.name, villager.gait))?;
         paces.push((villager.name, gait.speed));
     }
-    let village = crate::village::village(|name| {
-        paces
-            .iter()
-            .find(|(known, _)| *known == name)
-            .map_or(1.2, |(_, pace)| *pace)
-    });
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "the settlement is a few hundred metres across"
+    )]
+    let lamps: Vec<[f32; 2]> = lamps.iter().map(|lamp| lamp.map(|v| v as f32)).collect();
+    let village = crate::village::village(
+        |name| {
+            paces
+                .iter()
+                .find(|(known, _)| *known == name)
+                .map_or(1.2, |(_, pace)| *pace)
+        },
+        &lamps,
+    );
     // Checked here, so a village that does not hold together stops the step and not the game.
     ashlar_people_life::Life::new(village.clone()).context("the hamlet's village")?;
     let text = ron::ser::to_string_pretty(&village, ron::ser::PrettyConfig::default())
@@ -371,7 +385,7 @@ mod tests {
     fn without_the_body_pack_no_people_are_cooked_and_the_step_says_why() {
         let nowhere = std::env::temp_dir().join("ashlar-no-such-people-source");
         let assets = std::env::temp_dir().join("ashlar-no-such-people-assets");
-        let cooked = cook(&assets, &nowhere, 1).expect("a missing pack is not an error");
+        let cooked = cook(&assets, &nowhere, 1, &[]).expect("a missing pack is not an error");
         assert_eq!(cooked.written, Vec::<PathBuf>::new());
         assert!(cooked.skipped.is_some_and(|why| why.contains("pack-anny")));
     }

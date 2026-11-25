@@ -126,13 +126,19 @@ pub(crate) fn scramble(value: u64) -> u64 {
     Dice(value).next()
 }
 
-/// Something the planner could have a person do next.
-struct Choice {
-    task: usize,
+/// One stop of something the planner could have a person do: the walk there, the spot,
+/// and how long they stay.
+struct Leg {
+    walk: Walk,
     place: u16,
     spot: u16,
-    walk: Walk,
     seconds: f64,
+}
+
+/// Something the planner could have a person do next: one stop, or a round of them.
+struct Choice {
+    task: usize,
+    legs: Vec<Leg>,
     weight: f32,
 }
 
@@ -220,6 +226,34 @@ impl Planner {
         false
     }
 
+    /// Metres from a spot to where `task` is done: the resident's home, or the nearest
+    /// of the places it can be done at. Nothing for a task done anywhere.
+    fn way_to(
+        &self,
+        village: &Village,
+        task: &crate::village::Task,
+        resident: &Resident,
+        from: (u16, u16),
+        lane: f32,
+    ) -> f64 {
+        let to: Vec<u16> = match task.at {
+            Where::Home => vec![resident.home],
+            Where::Work | Where::Round => resident.work.clone(),
+            Where::Anywhere => Vec::new(),
+        };
+        to.into_iter()
+            .filter_map(|place| {
+                let spots = &village.places[usize::from(place)].spots;
+                let spot = spots.iter().position(|s| s.doing.contains(&task.doing))?;
+                let walk = self.walk_between(village, from, (place, place_index(spot)), lane);
+                Some(f64::from(walk.length()))
+            })
+            .fold(None, |least: Option<f64>, metres| {
+                Some(least.map_or(metres, |least| least.min(metres)))
+            })
+            .unwrap_or(0.0)
+    }
+
     fn walk_between(&self, village: &Village, from: (u16, u16), to: (u16, u16), lane: f32) -> Walk {
         let end = |(place, spot): (u16, u16)| {
             let place = &village.places[usize::from(place)];
@@ -291,14 +325,80 @@ impl Planner {
                 reason = "an hour of the day, under 24"
             )]
             let hour_now = ((now / hour).rem_euclid(24.0)) as f32;
+            let open = |number: usize| {
+                let task = &resident.routine.tasks[number];
+                task.times == 0 || done[number] < task.times
+            };
+            // What has to be done later today, and the latest it can be begun. Nothing
+            // picked now may run past that.
+            let coming: Vec<(usize, f64, f64)> = resident
+                .routine
+                .tasks
+                .iter()
+                .enumerate()
+                .filter(|(number, task)| task.must && open(*number) && !task.open_at(hour_now))
+                .map(|(number, task)| {
+                    let opens = now + f64::from((task.from - hour_now).rem_euclid(24.0)) * hour;
+                    // It is begun by the hour it closes, and early enough to be done by bed.
+                    let closes = (opens
+                        + f64::from((task.until - task.from).rem_euclid(24.0)) * hour)
+                        .min(bed - f64::from(task.minutes[0]) * minute - 30.0);
+                    (number, opens, closes)
+                })
+                .filter(|&(_, opens, _)| opens < bed)
+                .collect();
             let mut choices: Vec<Choice> = Vec::new();
             for (number, task) in resident.routine.tasks.iter().enumerate() {
-                if !task.open_at(hour_now) || (task.times > 0 && done[number] >= task.times) {
+                if !task.open_at(hour_now) || !open(number) {
+                    continue;
+                }
+                let shortest = f64::from(task.minutes[0]) * minute;
+                let longest = f64::from(task.minutes[1]) * minute;
+                if task.at == Where::Round {
+                    // Every place of their work that takes it, the nearest next.
+                    let mut left: Vec<(u16, u16)> = resident
+                        .work
+                        .iter()
+                        .filter_map(|&place| {
+                            let spots = &village.places[usize::from(place)].spots;
+                            let spot = spots.iter().position(|s| s.doing.contains(&task.doing))?;
+                            Some((place, place_index(spot)))
+                        })
+                        .collect();
+                    let seconds = shortest + (longest - shortest) * f64::from(share);
+                    let mut legs = Vec::new();
+                    let (mut from, mut spent) = (here, 0.0);
+                    while !left.is_empty() {
+                        let (nearest, walk) = left
+                            .iter()
+                            .map(|&to| self.walk_between(village, from, to, lane))
+                            .enumerate()
+                            .min_by(|a, b| a.1.length().total_cmp(&b.1.length()))
+                            .expect("there is a place left");
+                        let to = left.swap_remove(nearest);
+                        spent += f64::from(walk.length()) / pace + seconds;
+                        legs.push(Leg {
+                            walk,
+                            place: to.0,
+                            spot: to.1,
+                            seconds,
+                        });
+                        from = to;
+                    }
+                    let back =
+                        f64::from(self.walk_between(village, from, home, lane).length()) / pace;
+                    if !legs.is_empty() && now + spent + back <= bed {
+                        choices.push(Choice {
+                            task: number,
+                            legs,
+                            weight: task.weight,
+                        });
+                    }
                     continue;
                 }
                 let places: Vec<u16> = match task.at {
                     Where::Home => vec![resident.home],
-                    Where::Work => resident.work.clone(),
+                    Where::Work | Where::Round => resident.work.clone(),
                     Where::Anywhere => (0..village.places.len()).map(place_index).collect(),
                 };
                 let before = choices.len();
@@ -317,12 +417,24 @@ impl Planner {
                         let there = f64::from(walk.length()) / pace;
                         let back =
                             f64::from(self.walk_between(village, to, home, lane).length()) / pace;
-                        let shortest = f64::from(task.minutes[0]) * minute;
-                        let room = bed - now - there - back;
+                        let mut room = bed - now - there - back;
+                        if !task.must {
+                            // And they are away again in time for what has to be done.
+                            for &(due, _, closes) in &coming {
+                                let on = self.way_to(
+                                    village,
+                                    &resident.routine.tasks[due],
+                                    resident,
+                                    to,
+                                    lane,
+                                ) / pace;
+                                room = room.min(closes - on - now - there);
+                            }
+                        }
                         if room < shortest {
                             continue;
                         }
-                        let longest = (f64::from(task.minutes[1]) * minute).min(room);
+                        let longest = longest.min(room);
                         let seconds = shortest + (longest - shortest) * f64::from(share);
                         let arrive = now + there;
                         if !task.doing.unseen()
@@ -352,10 +464,12 @@ impl Planner {
                         };
                         choices.push(Choice {
                             task: number,
-                            place: to.0,
-                            spot: to.1,
-                            walk,
-                            seconds,
+                            legs: vec![Leg {
+                                walk,
+                                place: to.0,
+                                spot: to.1,
+                                seconds,
+                            }],
                             weight: task.weight * again * variety * near * drawn,
                         });
                     }
@@ -367,11 +481,30 @@ impl Planner {
                     choice.weight /= spots;
                 }
             }
+            // What has to be done is done before anything else that is open.
+            if choices
+                .iter()
+                .any(|choice| resident.routine.tasks[choice.task].must)
+            {
+                choices.retain(|choice| resident.routine.tasks[choice.task].must);
+            }
             let total: f32 = choices.iter().map(|choice| choice.weight).sum();
             if choices.is_empty() || total <= 0.0 {
-                // Nothing is open this hour. They wait at home for one that is, if there
-                // is the time left to go and wait.
-                let wait = 15.0 * minute;
+                // Nothing is open this hour, or nothing fits before what has to be done.
+                let soon = coming
+                    .iter()
+                    .map(|&(_, opens, _)| opens - now)
+                    .fold(f64::INFINITY, f64::min);
+                if soon <= 60.0 * minute && here != home {
+                    // It is not worth going home for: they stand where they are.
+                    let wait = soon.clamp(1.0, 15.0 * minute);
+                    stay(&mut steps, now, now + wait, here, Activity::Idle);
+                    now += wait;
+                    last = None;
+                    continue;
+                }
+                // They wait at home, if there is the time left to go and wait.
+                let wait = soon.clamp(1.0, 15.0 * minute);
                 let back = if here == home {
                     None
                 } else {
@@ -411,29 +544,26 @@ impl Planner {
                 draw -= choice.weight;
             }
             let choice = choices.swap_remove(picked);
-            let to = (choice.place, choice.spot);
-            if to != here {
-                let seconds = f64::from(choice.walk.length()) / pace;
-                steps.push(Step {
-                    start: now,
-                    end: now + seconds,
-                    kind: StepKind::Go {
-                        walk: choice.walk,
-                        place: to.0,
-                        spot: to.1,
-                    },
-                });
-                now += seconds;
+            let doing = resident.routine.tasks[choice.task].doing;
+            for leg in choice.legs {
+                let to = (leg.place, leg.spot);
+                if to != here {
+                    let seconds = f64::from(leg.walk.length()) / pace;
+                    steps.push(Step {
+                        start: now,
+                        end: now + seconds,
+                        kind: StepKind::Go {
+                            walk: leg.walk,
+                            place: to.0,
+                            spot: to.1,
+                        },
+                    });
+                    now += seconds;
+                }
+                stay(&mut steps, now, now + leg.seconds, to, doing);
+                now += leg.seconds;
+                here = to;
             }
-            stay(
-                &mut steps,
-                now,
-                now + choice.seconds,
-                to,
-                resident.routine.tasks[choice.task].doing,
-            );
-            now += choice.seconds;
-            here = to;
             done[choice.task] = done[choice.task].saturating_add(1);
             last = Some(choice.task);
         }

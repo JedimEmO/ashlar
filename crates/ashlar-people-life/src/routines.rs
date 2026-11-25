@@ -8,10 +8,10 @@
 use crate::village::{
     Activity::{
         Browse, Chat, Chop, DrawWater, Eat, Guard, Hammer, Hoe, Housework, Rest, Sell, Sit,
-        Stretch, Sweep, Watch, Weed,
+        Stretch, Sweep, TendLamp, Watch, Weed,
     },
     Routine, Task,
-    Where::{Anywhere, Home, Work},
+    Where::{Anywhere, Home, Round, Work},
 };
 
 impl Routine {
@@ -28,18 +28,14 @@ impl Routine {
                 Task::new(Hoe, Work, [5.5, 11.5], [90.0, 180.0]).weight(5.0),
                 Task::new(Weed, Work, [6.0, 17.5], [70.0, 140.0]).weight(3.0),
                 Task::new(Stretch, Work, [8.0, 17.0], [6.0, 10.0]).weight(0.6),
-                Task::new(Eat, Home, [11.5, 13.0], [40.0, 70.0])
-                    .weight(40.0)
-                    .times(1),
+                Task::new(Eat, Home, [11.5, 13.0], [40.0, 70.0]).must(),
                 Task::new(Hoe, Work, [13.0, 17.0], [90.0, 180.0]).weight(4.0),
                 Task::new(Chop, Home, [15.0, 18.5], [60.0, 110.0])
                     .weight(2.0)
                     .times(1),
                 Task::new(Chat, Anywhere, [17.0, 20.0], [60.0, 150.0]).weight(5.0),
                 Task::new(Rest, Anywhere, [17.0, 20.0], [30.0, 60.0]).weight(1.5),
-                Task::new(Eat, Home, [18.5, 20.5], [40.0, 70.0])
-                    .weight(30.0)
-                    .times(1),
+                Task::new(Eat, Home, [18.5, 20.5], [40.0, 70.0]).must(),
             ],
         }
     }
@@ -65,16 +61,12 @@ impl Routine {
                     .times(2),
                 Task::new(Housework, Home, [8.0, 17.0], [60.0, 120.0]).weight(2.0),
                 Task::new(Chat, Anywhere, [9.0, 20.5], [60.0, 150.0]).weight(3.0),
-                Task::new(Eat, Home, [12.0, 13.5], [40.0, 70.0])
-                    .weight(40.0)
-                    .times(1),
+                Task::new(Eat, Home, [12.0, 13.5], [40.0, 70.0]).must(),
                 Task::new(Sit, Anywhere, [13.0, 20.0], [90.0, 200.0]).weight(1.5),
                 Task::new(DrawWater, Anywhere, [16.0, 18.5], [20.0, 35.0])
                     .weight(2.0)
                     .times(1),
-                Task::new(Eat, Home, [18.5, 20.5], [40.0, 70.0])
-                    .weight(30.0)
-                    .times(1),
+                Task::new(Eat, Home, [18.5, 20.5], [40.0, 70.0]).must(),
             ],
         }
     }
@@ -90,37 +82,33 @@ impl Routine {
                     .weight(3.0)
                     .times(1),
                 Task::new(Sell, Work, [7.5, 12.5], [150.0, 300.0]).weight(20.0),
-                Task::new(Eat, Home, [12.5, 13.5], [40.0, 70.0])
-                    .weight(40.0)
-                    .times(1),
+                Task::new(Eat, Home, [12.5, 13.5], [40.0, 70.0]).must(),
                 Task::new(Sell, Work, [13.0, 18.0], [150.0, 300.0]).weight(20.0),
                 Task::new(Stretch, Work, [9.0, 17.5], [6.0, 10.0]).weight(1.0),
                 Task::new(Chat, Anywhere, [18.0, 21.0], [60.0, 150.0]).weight(4.0),
-                Task::new(Eat, Home, [19.0, 21.0], [40.0, 70.0])
-                    .weight(30.0)
-                    .times(1),
+                Task::new(Eat, Home, [19.0, 21.0], [40.0, 70.0]).must(),
             ],
         }
     }
 
-    /// Stands the posts by day, with a look in at the green between them.
+    /// Stands the posts by day, with a look in at the green between them, and sees to
+    /// the lamps at either end of it.
     #[must_use]
     pub fn guard() -> Self {
         Self {
             wake: 5.75,
             bed: 22.5,
             tasks: vec![
+                // Out with the lamps at first light, and round to light them before dark.
+                Task::new(TendLamp, Round, [5.9, 6.4], [6.0, 9.0]).must(),
+                Task::new(TendLamp, Round, [15.5, 16.0], [6.0, 9.0]).must(),
                 Task::new(Guard, Work, [6.0, 22.0], [120.0, 240.0]).weight(10.0),
                 Task::new(Watch, Anywhere, [6.0, 22.0], [20.0, 40.0]).weight(3.0),
-                Task::new(Eat, Home, [12.0, 13.5], [40.0, 70.0])
-                    .weight(40.0)
-                    .times(1),
+                Task::new(Eat, Home, [12.0, 13.5], [40.0, 70.0]).must(),
                 Task::new(Chat, Anywhere, [16.0, 21.0], [60.0, 150.0])
                     .weight(1.5)
                     .times(2),
-                Task::new(Eat, Home, [19.0, 20.5], [40.0, 70.0])
-                    .weight(30.0)
-                    .times(1),
+                Task::new(Eat, Home, [19.0, 20.5], [40.0, 70.0]).must(),
             ],
         }
     }
@@ -138,15 +126,11 @@ impl Routine {
                 Task::new(Weed, Home, [9.0, 11.5], [70.0, 140.0])
                     .weight(2.0)
                     .times(1),
-                Task::new(Eat, Home, [12.0, 13.5], [40.0, 70.0])
-                    .weight(40.0)
-                    .times(1),
+                Task::new(Eat, Home, [12.0, 13.5], [40.0, 70.0]).must(),
                 Task::new(Housework, Home, [13.5, 15.0], [60.0, 120.0])
                     .weight(8.0)
                     .times(1),
-                Task::new(Eat, Home, [17.5, 19.0], [40.0, 70.0])
-                    .weight(30.0)
-                    .times(1),
+                Task::new(Eat, Home, [17.5, 19.0], [40.0, 70.0]).must(),
             ],
         }
     }
@@ -185,15 +169,11 @@ impl Routine {
                     .times(1),
                 Task::new(Hammer, Work, [6.5, 12.0], [80.0, 160.0]).weight(6.0),
                 Task::new(Chop, Work, [7.0, 17.0], [60.0, 110.0]).weight(3.0),
-                Task::new(Eat, Home, [12.0, 13.5], [40.0, 70.0])
-                    .weight(40.0)
-                    .times(1),
+                Task::new(Eat, Home, [12.0, 13.5], [40.0, 70.0]).must(),
                 Task::new(Hammer, Work, [13.0, 17.5], [80.0, 160.0]).weight(5.0),
                 Task::new(Stretch, Work, [8.0, 17.0], [6.0, 10.0]).weight(0.6),
                 Task::new(Chat, Anywhere, [17.0, 21.0], [60.0, 150.0]).weight(5.0),
-                Task::new(Eat, Home, [18.5, 20.5], [40.0, 70.0])
-                    .weight(30.0)
-                    .times(1),
+                Task::new(Eat, Home, [18.5, 20.5], [40.0, 70.0]).must(),
             ],
         }
     }

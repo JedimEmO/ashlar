@@ -301,6 +301,30 @@ impl Life {
             .filter(|&place| place != step.place())
     }
 
+    /// The last time `resident` was doing `doing` at `place`, begun at or before `time`:
+    /// when it began and when it ended, or will. Today, or the day before.
+    pub fn last_did(
+        &mut self,
+        resident: usize,
+        time: f64,
+        doing: Activity,
+        place: u16,
+    ) -> Option<(f64, f64)> {
+        let day = f64::from(self.village.seconds_per_hour) * 24.0;
+        [time, time - day].into_iter().find_map(|within| {
+            self.plan_at(resident, within)
+                .steps
+                .iter()
+                .rev()
+                .find(|step| {
+                    step.start <= time
+                        && matches!(step.kind, StepKind::Stay { place: at, doing: did, .. }
+                            if at == place && did == doing)
+                })
+                .map(|step| (step.start, step.end))
+        })
+    }
+
     /// What `resident` is about at `time`, in a few words: "drawing water at the well".
     pub fn about(&mut self, resident: usize, time: f64) -> String {
         let moment = self.moment(resident, time);

@@ -3,7 +3,7 @@ use glam::Vec2;
 use super::*;
 use crate::village::Activity::{
     Away, Browse, Chat, Chop, DrawWater, Eat, Guard, Hoe, Housework, Rest, Sell, Sit, Sleep,
-    Stretch, Sweep, Watch, Weed,
+    Stretch, Sweep, TendLamp, Watch, Weed,
 };
 
 fn spot(at: [f32; 2], facing: [f32; 2], doing: &[Activity]) -> Spot {
@@ -106,6 +106,18 @@ fn hamlet() -> Village {
                 tools: Vec::new(),
             },
             Place {
+                name: "the west lamp".to_owned(),
+                node: 1,
+                spots: vec![spot([1.0, 2.0], [0.0, 1.0], &[TendLamp])],
+                tools: Vec::new(),
+            },
+            Place {
+                name: "the east lamp".to_owned(),
+                node: 3,
+                spots: vec![spot([41.0, 2.0], [0.0, 1.0], &[TendLamp])],
+                tools: Vec::new(),
+            },
+            Place {
                 name: "the road west".to_owned(),
                 node: 0,
                 spots: vec![spot([-20.0, 0.5], [1.0, 0.0], &[Away])],
@@ -116,9 +128,9 @@ fn hamlet() -> Village {
             resident("farmer", "farmer", 0, &[6], Routine::farmer()),
             resident("villager", "villager", 1, &[], Routine::villager()),
             resident("merchant", "merchant", 2, &[7], Routine::merchant()),
-            resident("guard", "guard", 3, &[8], Routine::guard()),
+            resident("guard", "guard", 3, &[8, 9, 10], Routine::guard()),
             resident("elder", "elder", 1, &[], Routine::elder()),
-            resident("traveller", "traveller", 9, &[], Routine::traveller()),
+            resident("traveller", "traveller", 11, &[], Routine::traveller()),
         ],
     }
 }
@@ -226,15 +238,14 @@ fn no_two_people_are_seen_standing_on_one_spot() {
 }
 
 #[test]
-fn a_farmer_eats_and_no_two_days_are_the_same() {
+fn nobody_misses_a_meal_and_no_two_days_are_the_same() {
     let mut life = life();
     let farmer = 0;
     let mut days = Vec::new();
     for day in 1..=5 {
         let plan = life.plan_at(farmer, life.time_of(day, 12.0));
         let meals = plan.steps.iter().filter(|step| step.doing() == Eat).count();
-        // A long spell in the field can run past the hour for one meal, never both.
-        assert!((1..=2).contains(&meals), "a farmer eats: {meals}");
+        assert_eq!(meals, 2, "a farmer eats at noon and in the evening");
         days.push(life.diary(farmer, life.time_of(day, 12.0)));
     }
     days.dedup();
@@ -374,4 +385,44 @@ fn print_a_day() {
             println!("  {line}");
         }
     }
+}
+
+#[test]
+fn the_lamps_are_seen_to_at_dusk_and_at_dawn_every_one_and_on_time() {
+    let mut life = life();
+    let guard = 3;
+    let lamps: Vec<u16> = [9, 10].to_vec();
+    for day in 1..=5 {
+        let plan = life.plan_at(guard, life.time_of(day, 12.0));
+        for (from, until) in [(5.9, 6.4), (15.5, 16.0)] {
+            // The round begins in its hour and takes in every lamp, one after another.
+            let round: Vec<&Step> = plan
+                .steps
+                .iter()
+                .filter(|step| {
+                    let hour = life.hour_at(step.start);
+                    step.doing() == TendLamp && hour >= from && hour < until + 3.0
+                })
+                .collect();
+            let mut seen: Vec<u16> = round.iter().map(|step| step.place()).collect();
+            seen.sort_unstable();
+            assert_eq!(seen, lamps, "day {day}, the round of {from}");
+            let begun = life.hour_at(round[0].start);
+            // He sets off within the hour; the walk to the first lamp is after that.
+            assert!(begun < until + 1.5, "day {day}: the first lamp at {begun}");
+        }
+    }
+    // A lamp seen to in the evening is known to have been.
+    let evening = life.time_of(2, 22.0);
+    let (began, ended) = life
+        .last_did(guard, evening, TendLamp, 9)
+        .expect("it was seen to today");
+    assert!(life.hour_at(began) > 15.0, "{}", clock(life.hour_at(began)));
+    assert!(ended > began && ended < evening);
+    // And before dawn the last time was the evening before.
+    let small_hours = life.time_of(3, 3.0);
+    let (began, _) = life
+        .last_did(guard, small_hours, TendLamp, 9)
+        .expect("it was seen to yesterday");
+    assert!(began < life.time_of(3, 0.0) && life.hour_at(began) > 15.0);
 }

@@ -400,12 +400,13 @@ fn diary(mut arguments: impl Iterator<Item = String>) -> Result<()> {
 }
 
 /// Cooks the settlement's people and says what was written.
-fn cook_people(threads: usize) -> Result<()> {
+fn cook_people(threads: usize, lamps: &[[f64; 2]]) -> Result<()> {
     let people_started = Instant::now();
     let people = integration_content::people::cook(
         Path::new(ASSETS),
         Path::new(integration_content::people::SOURCE),
         threads,
+        lamps,
     )?;
     match &people.skipped {
         Some(why) => println!("no people: {why}"),
@@ -508,7 +509,7 @@ fn main() -> Result<()> {
         directories.join(" and "),
         megabytes(cooked.material_bytes)
     );
-    cook_people(threads)?;
+    cook_people(threads, &cooked.lamps)?;
     println!(
         "content step: {:.1?} ({})",
         started.elapsed(),

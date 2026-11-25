@@ -46,6 +46,8 @@ pub enum Activity {
     Stretch,
     /// Hammering at a bench or a fence.
     Hammer,
+    /// Seeing to a lamp: lighting it at dusk, putting it out at dawn.
+    TendLamp,
 }
 
 impl Activity {
@@ -85,6 +87,7 @@ impl Activity {
             Self::Sit => "sitting",
             Self::Stretch => "stretching",
             Self::Hammer => "hammering",
+            Self::TendLamp => "seeing to the lamp",
         }
     }
 }
@@ -164,6 +167,9 @@ pub enum Where {
     Work,
     /// At any place that offers the activity.
     Anywhere,
+    /// At every one of the person's places of work that offers it, one after another,
+    /// the nearest next: a round.
+    Round,
 }
 
 /// Something a routine has a person do.
@@ -183,6 +189,10 @@ pub struct Task {
     pub weight: f32,
     /// The most times it is done in one day, or zero for any number.
     pub times: u8,
+    /// Whether it has to be done: nothing else is begun that would run past the hour it
+    /// has to be started by, and once it is open it is done before anything else.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub must: bool,
 }
 
 impl Task {
@@ -197,6 +207,7 @@ impl Task {
             minutes,
             weight: 1.0,
             times: 0,
+            must: false,
         }
     }
 
@@ -211,6 +222,14 @@ impl Task {
     #[must_use]
     pub const fn times(mut self, times: u8) -> Self {
         self.times = times;
+        self
+    }
+
+    /// The same task, once a day and not to be missed.
+    #[must_use]
+    pub const fn must(mut self) -> Self {
+        self.must = true;
+        self.times = 1;
         self
     }
 

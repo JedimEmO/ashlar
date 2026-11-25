@@ -211,7 +211,7 @@ pub fn tour() -> Vec<Shot> {
 }
 
 /// The stills of the settlement's people: the stall and the green in the morning, the
-/// watchman coming in along the road, and the clerk on the path up to the green.
+/// watchman on the road in the afternoon, and the smallholder at work in the field.
 ///
 /// The people are where their day has them at the hour of a still, which is the same
 /// place each time. Without the body pack the content step cooks nobody, and these
@@ -228,13 +228,13 @@ pub fn people_tour() -> Vec<Shot> {
         ..base.clone()
     };
     vec![
-        // Twenty past nine: the stall has its keeper and two who look it over, and the
-        // elder has a bench.
+        // Twenty past nine: the keeper sweeps behind the stall with two who look it
+        // over before it, and the elder has a bench.
         towards("people-green", [37.5, 77.5], [30.0, 85.0], 9.3),
-        // Just after eleven the watchman comes in off the west road.
-        towards("people-road", [10.5, 63.0], [5.0, 65.3], 11.05),
-        // Half past four: the clerk on the path up to the green.
-        towards("people-street", [45.6, 61.4], [44.3, 66.0], 16.5),
+        // Half past four: the watchman on his way along the road to the second lamp.
+        towards("people-road", [12.5, 62.8], [6.9, 64.3], 16.5),
+        // Twenty past nine again, at the field: the smallholder with the rake.
+        towards("people-street", [70.6, 70.2], [73.4, 73.3], 9.3),
     ]
 }
 

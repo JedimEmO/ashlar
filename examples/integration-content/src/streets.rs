@@ -142,6 +142,24 @@ pub const TOOLS: [Tool; 10] = [
 /// The block the woodcutter splits on, before where he stands.
 pub const CHOPPING_BLOCK: [f64; 2] = [80.55, 94.4];
 
+/// Where the street's lamp posts stand in the world, from the streets as they were built.
+#[must_use]
+pub fn lamp_posts(built: &[Built]) -> Vec<[f64; 2]> {
+    built
+        .iter()
+        .flat_map(|street| {
+            street
+                .placements
+                .iter()
+                .filter(|placement| placement.id.0.contains("-lamp-post-"))
+                .map(|placement| {
+                    let at = placement.pose.translation;
+                    yards::to_world(street.pose, [at.x, at.z])
+                })
+        })
+        .collect()
+}
+
 /// The chunk a point of the world is in.
 fn chunk_of(at: [f64; 2]) -> [i32; 2] {
     let size = settlement::CHUNK_SIZE;

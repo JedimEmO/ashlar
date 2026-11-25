@@ -82,6 +82,7 @@ pub const fn clips_for(doing: Activity, voice: Voice) -> &'static [&'static str]
         (Activity::Chop, _) => &["chop", "hands-on-hips"],
         (Activity::Hammer, _) => &["hammer", "hands-on-hips"],
         (Activity::Stretch, _) => &["stretch", "hands-on-hips"],
+        (Activity::TendLamp, _) => &["tend-lamp", "look"],
         (Activity::Sit, _) => &["sit", "arms-crossed", "idle"],
         _ => &["idle"],
     }
@@ -122,6 +123,67 @@ impl Hamlet {
         self.life
             .as_ref()
             .map(|life| life.time_of(day.day, day.hour))
+    }
+}
+
+/// The street lamps somebody sees to, each where it stands as world `[x, z]` and whether
+/// it is lit: seen to last in the evening, and not since.
+///
+/// A lamp nobody has seen to yet is not here, and is lit by the hour as every lamp was
+/// before anybody lived here.
+#[derive(Resource, Clone, Debug, Default, PartialEq)]
+pub struct LampsTended(pub Vec<(Vec2, bool)>);
+
+/// Seconds from somebody's coming to a lamp to its being lit or put out.
+const LAMP_REACHED: f64 = 2.5;
+
+/// How far a lamp's post stands from the spot it is seen to from, metres.
+const LAMP_REACH: f32 = 0.7;
+
+/// Works out which lamps are lit from when each was last seen to.
+fn tend_lamps(
+    day: Option<Res<DayCycle>>,
+    mut hamlet: ResMut<Hamlet>,
+    mut tended: ResMut<LampsTended>,
+) {
+    let (Some(day), Some(life)) = (day, hamlet.life.as_mut()) else {
+        return;
+    };
+    let now = life.time_of(day.day, day.hour);
+    let mut lamps = Vec::new();
+    for place in 0..life.village().places.len() {
+        let Some(spot) = life.village().places[place]
+            .spots
+            .iter()
+            .find(|spot| spot.doing.contains(&Activity::TendLamp))
+            .cloned()
+        else {
+            continue;
+        };
+        let Ok(place) = u16::try_from(place) else {
+            continue;
+        };
+        // Whoever has the lamp among their work sees to it.
+        let keepers: Vec<usize> = (0..life.village().residents.len())
+            .filter(|&resident| life.village().residents[resident].work.contains(&place))
+            .collect();
+        let mut last: Option<f64> = None;
+        for keeper in keepers {
+            if let Some((began, _)) = life.last_did(keeper, now, Activity::TendLamp, place) {
+                last = Some(last.map_or(began, |last| last.max(began)));
+            }
+        }
+        if let Some(began) = last {
+            let post = Vec2::from(spot.at) + Vec2::from(spot.facing) * LAMP_REACH;
+            // Seen to in the evening it is lit, and in the morning put out; and it
+            // changes when the hand has had the time to get up to it.
+            let evening = life.hour_at(began) >= 12.0;
+            let reached = now >= began + LAMP_REACHED;
+            lamps.push((post, evening == reached));
+        }
+    }
+    if tended.0 != lamps {
+        tended.0 = lamps;
     }
 }
 
@@ -201,6 +263,7 @@ pub fn plugin(app: &mut App) {
     app.add_plugins(AshlarPeoplePlugin)
         .init_resource::<Bystanders>()
         .init_resource::<Hamlet>()
+        .init_resource::<LampsTended>()
         .add_systems(Startup, call_village)
         .add_systems(
             Update,
@@ -208,6 +271,7 @@ pub fn plugin(app: &mut App) {
                 call_people,
                 fall_back_to_plain,
                 learn_gait,
+                tend_lamps.before(crate::lights::light_streets),
                 hold_loading
                     .after(hud::check_loading)
                     .before(crate::colliders::drive_walker),
