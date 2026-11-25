@@ -16,6 +16,10 @@
 //!
 //! [`PersonAnimation`] names the clip a person is in and the time into it. The crate
 //! that makes people, `ashlar-people-bake`, is not a dependency of this one.
+//!
+//! What a person does is somebody else's to decide. A driver writes a [`PersonDrive`]
+//! on the person's root each frame, and [`DrivePlugin`] puts them there and in that
+//! clip; [`Claims`] says which driver has them. The [`drive`] module has the whole of it.
 
 #![allow(
     clippy::cast_precision_loss,
@@ -26,6 +30,7 @@
               each one is to be checked and given its own reason, and until then the crate says so"
 )]
 mod cooked;
+pub mod drive;
 mod village;
 
 use std::collections::BTreeMap;
@@ -49,6 +54,7 @@ pub use cooked::{
     PeopleStores, PersonAsset, PersonFailed, PersonFile, PersonLoadError, PersonLoader,
     PersonSpawned, clip_of, cooked_clip, spawn_cooked, standard_of,
 };
+pub use drive::{Claim, Claims, DrivePeople, DrivePlugin, LookAt, Motion, PersonDrive, head_turn};
 pub use village::{VILLAGE_EXTENSION, VillageAsset, VillageLoadError, VillageLoader};
 
 /// Extended PBR material pairing Bevy's [`StandardMaterial`] with our native
@@ -135,7 +141,7 @@ impl MaterialExtension for ClothExtension {
 pub struct AnimatePeople;
 
 /// Registers the people's materials and shaders, the `.person` loader, and the systems
-/// that spawn a loaded person and pose them.
+/// that spawn a loaded person, apply their [`PersonDrive`] and pose them.
 #[derive(Default)]
 pub struct AshlarPeoplePlugin;
 
@@ -151,6 +157,7 @@ impl Plugin for AshlarPeoplePlugin {
             .init_asset::<VillageAsset>()
             .init_asset_loader::<VillageLoader>()
             .add_plugins((
+                DrivePlugin,
                 MaterialPlugin::<SkinMaterial>::default(),
                 MaterialPlugin::<HairMaterial>::default(),
                 MaterialPlugin::<EyeMaterial>::default(),
