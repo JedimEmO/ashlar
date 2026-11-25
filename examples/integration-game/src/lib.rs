@@ -3,10 +3,11 @@
 //! `integration-content` cooks the settlement into `assets/`: fifteen chunks
 //! of river valley, a hamlet, a bridge and a keep. This crate draws it with
 //! one `AshlarWorld`, puts a first-person walker on the ground, and runs a day
-//! and a storm over it. It links `ashlar-bevy` with no features, `bevy`, and
-//! `ashlar-people-bevy` for the people the content step cooked, and nothing
-//! else: no geometry kernel, no material graph engine, no physics engine and
-//! none of the crates that make a person.
+//! and a storm over it. It links `ashlar-bevy` with no features, `bevy`,
+//! `ashlar-people-bevy` for the people the content step cooked and
+//! `ashlar-people-life-bevy` for their days, and nothing else: no geometry
+//! kernel, no material graph engine, no physics engine and none of the crates
+//! that make a person.
 //!
 //! The pieces, each its own module:
 //!

@@ -477,9 +477,7 @@ version = "0.1.0"
 dependencies = [
  "ashlar-people",
  "ashlar-people-anim",
- "ashlar-people-life",
  "bevy",
- "ron",
  "thiserror 2.0.20",
 ]
 
@@ -516,6 +514,18 @@ dependencies = [
  "glam",
  "ron",
  "serde",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "ashlar-people-life-bevy"
+version = "0.1.0"
+dependencies = [
+ "ashlar-bevy",
+ "ashlar-people-bevy",
+ "ashlar-people-life",
+ "bevy",
+ "ron",
  "thiserror 2.0.20",
 ]
 
@@ -3957,6 +3967,7 @@ version = "0.1.0"
 dependencies = [
  "ashlar-bevy",
  "ashlar-people-bevy",
+ "ashlar-people-life-bevy",
  "bevy",
 ]
 

@@ -434,7 +434,7 @@ fn the_game_and_the_content_agree_on_their_people() {
                 ashlar_people_life::Voice::Speaking,
                 ashlar_people_life::Voice::Listening,
             ] {
-                let last = integration_game::people::clips_for(task.doing, voice)
+                let last = (integration_game::people::settings().clips)(task.doing, voice)
                     .last()
                     .expect("never empty");
                 assert!(

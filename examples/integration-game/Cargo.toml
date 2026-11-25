@@ -20,6 +20,8 @@ ashlar-bevy.workspace = true
 # Loads, draws and animates the people the content step cooked. It links none
 # of the crates that make them.
 ashlar-people-bevy.workspace = true
+# Their days: the village's file, and each person driven by the plan of their day.
+ashlar-people-life-bevy.workspace = true
 # Bevy's `default` written out less the browser's GL backend, which
 # `default_platform` brings, and less 2D, the UI widgets, gamepads and audio,
 # which the slice does not use: in a browser it draws with WebGPU and nothing

@@ -1505,11 +1505,12 @@ fn a_lantern_lights_and_swaps_to_its_lit_file() {
 
 #[test]
 fn a_person_under_the_crosshair_is_asked_what_they_are_about() {
-    use integration_game::{colliders::Bystanders, people::Resident, walk::Shape};
+    use ashlar_people_life_bevy::Villager;
+    use integration_game::{colliders::Bystanders, walk::Shape};
     let mut app = app();
     ground(&mut app);
     player(&mut app, [0.0, 0.0], 0.0);
-    let mut resident = Resident::new(0, "smallholder".to_owned());
+    let mut resident = Villager::new(0, "smallholder".to_owned());
     resident.about = "hoeing at the field".to_owned();
     resident.then = Some("the well".to_owned());
     let person = app

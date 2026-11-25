@@ -11,7 +11,7 @@ pub const VILLAGE_EXTENSION: &str = "village.ron";
 
 /// A village as the content step wrote it: places, ways and residents.
 ///
-/// The game makes an `ashlar_people_bevy::life::Life` from it, which checks it and plans
+/// The game makes a [`Life`](ashlar_people_life::Life) of it, which checks it and plans
 /// its people's days.
 #[derive(Asset, TypePath, Clone, Debug)]
 pub struct VillageAsset(pub Village);

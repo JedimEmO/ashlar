@@ -1,0 +1,20 @@
+[package]
+name = "ashlar-people-life-bevy"
+description = "The Bevy side of ashlar's planned days: loads a village, drives its people from their plans, and lets them open doors and carry tools."
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+bevy = { workspace = true, features = ["bevy_asset", "bevy_log"] }
+# The clock a still settles, a door's joint and a loose thing; no geometry kernel
+# and no material graph come with it.
+ashlar-bevy.workspace = true
+ashlar-people-bevy.workspace = true
+ashlar-people-life.workspace = true
+ron.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

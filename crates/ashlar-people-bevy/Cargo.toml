@@ -20,8 +20,6 @@ bevy = { workspace = true, features = [
 ] }
 ashlar-people.workspace = true
 ashlar-people-anim.workspace = true
-ashlar-people-life.workspace = true
-ron.workspace = true
 thiserror.workspace = true
 
 [lints]

@@ -36,8 +36,10 @@ use super::{
     },
     taking::{taken_key, takes},
 };
+use ashlar_people_life_bevy::Villager;
+
 use crate::{
-    people::Resident,
+    people,
     walk::{HitKind, RayHit},
 };
 
@@ -443,7 +445,7 @@ pub struct Resolver<'w, 's> {
     /// Every transform, for a loose thing's key.
     pub transforms: Query<'w, 's, (&'static Transform, Option<&'static ChildOf>)>,
     /// The settlement's people.
-    pub residents: Query<'w, 's, (&'static Name, &'static Resident)>,
+    pub residents: Query<'w, 's, (&'static Name, &'static Villager)>,
 }
 
 impl Resolver<'_, '_> {
@@ -464,7 +466,7 @@ impl Resolver<'_, '_> {
                     part: resident.calling.clone(),
                 },
                 state: format!("people/{name}"),
-                name: resident.title(),
+                name: people::title(resident),
                 act: Some(Act::Ask),
                 strike: false,
                 empty: false,
