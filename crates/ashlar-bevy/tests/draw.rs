@@ -942,6 +942,9 @@ fn aim(
 ) {
     let mut camera = commands.spawn((
         Camera3d::default(),
+        // Bevy 0.19 gave every camera the frame behind a pane; 0.20 gives it to a
+        // camera that asks, and the stained glass cases need it.
+        bevy::pbr::ScreenSpaceTransmission::default(),
         Camera {
             clear_color: ClearColorConfig::Custom(clear()),
             ..default()

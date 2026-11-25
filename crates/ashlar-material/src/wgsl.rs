@@ -2172,7 +2172,7 @@ fn prepass_entry(body: &Body) -> String {
     let mut text = String::from(
         "\n@if(PREPASS_FRAGMENT)\n@fragment\nfn fragment(in: VertexOutput, \
          @builtin(front_facing) is_front: bool) -> FragmentOutput {\n    \
-         pbr_prepass_functions::prepass_alpha_discard(in);\n    \
+         pbr_prepass_functions::prepass_sample_color_and_alpha_discard(in);\n    \
          var out: FragmentOutput;\n    \
          @if(UNCLIPPED_DEPTH_ORTHO_EMULATION) out.frag_depth = in.unclipped_depth;\n",
     );
@@ -2221,7 +2221,7 @@ fn prepass_entry(body: &Body) -> String {
          in.previous_world_position);\n    \
          return out;\n}\n\
          @if(!PREPASS_FRAGMENT)\n@fragment\nfn fragment(in: VertexOutput) {\n    \
-         pbr_prepass_functions::prepass_alpha_discard(in);\n}\n",
+         pbr_prepass_functions::prepass_sample_color_and_alpha_discard(in);\n}\n",
     );
     text
 }

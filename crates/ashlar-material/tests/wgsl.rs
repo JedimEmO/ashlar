@@ -74,7 +74,12 @@ fn validate_every_flavour(split: &Partition, what: &str) {
         fragment.module().contains("constants::MATERIAL_BIND_GROUP"),
         "{what}"
     );
-    assert!(prepass.module().contains("prepass_alpha_discard"), "{what}");
+    assert!(
+        prepass
+            .module()
+            .contains("prepass_sample_color_and_alpha_discard"),
+        "{what}"
+    );
 }
 
 /// Every parameter the graph declares, live.

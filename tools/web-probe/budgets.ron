@@ -147,7 +147,7 @@
     },
     showcase: {
         "alpine": (
-            cooked: (raw: 6102667, gzip: 4057569),
+            cooked: (raw: 6102645, gzip: 4057342),
             levels: [
                 (pieces: 162, batches: 149, materials: 24, meshes: 149, triangles: 157259),
             ],
@@ -195,7 +195,7 @@
             ],
         ),
         "villa": (
-            cooked: (raw: 1032859, gzip: 580016),
+            cooked: (raw: 1032834, gzip: 579826),
             levels: [
                 (pieces: 135, batches: 121, materials: 17, meshes: 121, triangles: 35227),
                 (pieces: 40, batches: 28, materials: 15, meshes: 28, triangles: 8705),
