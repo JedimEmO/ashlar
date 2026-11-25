@@ -1,0 +1,15 @@
+{
+  "name": "listen",
+  "looped": true,
+  "window": [
+    0.5,
+    9.5
+  ],
+  "prompt": "A person stands and nods while listening.",
+  "seed": 0,
+  "sample": 0,
+  "model": "ARDY-Core-RP-20FPS-Horizon40",
+  "source": "https://github.com/nv-tlabs/ardy",
+  "commit": "693f74d",
+  "generated": "2026-11-25"
+}

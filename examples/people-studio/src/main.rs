@@ -529,6 +529,7 @@ fn rebuild_character(
                 playing: state.anim_mode != AnimMode::Paused,
                 clip: (state.anim_mode == AnimMode::Walk).then(|| "walk".to_owned()),
                 time: 0.0,
+                leaving: None,
                 expression: state.expression,
             });
 

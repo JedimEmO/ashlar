@@ -387,8 +387,21 @@ pub struct PersonAnimation {
     pub clip: Option<String>,
     /// Accumulated animation phase in seconds.
     pub time: f32,
+    /// The clip being left, while the person changes from one to another.
+    pub leaving: Option<Leaving>,
     /// Active full-face `ARKit` expression preset.
     pub expression: ExpressionPreset,
+}
+
+/// A clip a person is changing out of.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Leaving {
+    /// Its name in the person's [`PersonClips`].
+    pub clip: String,
+    /// The time into it, in seconds. It is the caller's to move on.
+    pub time: f32,
+    /// How far the change has gone: 0 is all the old clip, 1 all the new.
+    pub progress: f32,
 }
 
 impl Default for PersonAnimation {
@@ -397,6 +410,7 @@ impl Default for PersonAnimation {
             playing: true,
             clip: None,
             time: 0.0,
+            leaving: None,
             expression: ExpressionPreset::NaturalBlink,
         }
     }
@@ -1601,7 +1615,18 @@ fn animate_procedural_characters(
             .clip
             .as_deref()
             .and_then(|name| clips.and_then(|clips| clips.0.get(name)))
-            .map(|clip| clip.sample(t));
+            .map(|clip| clip.sample(t))
+            .map(|pose| {
+                let old = anim.leaving.as_ref().and_then(|leaving| {
+                    let clip = clips?.0.get(&leaving.clip)?;
+                    Some((clip.sample(leaving.time), leaving.progress.clamp(0.0, 1.0)))
+                });
+                match old {
+                    // Eased, so the change neither starts nor ends with a jerk.
+                    Some((old, x)) => old.blend(&pose, x * x * (3.0 - 2.0 * x)),
+                    None => pose,
+                }
+            });
 
         for &bone_ent in ch.bone_entities.values() {
             let Ok((rest, mut tf)) = bones.get_mut(bone_ent) else {

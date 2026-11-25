@@ -12,8 +12,8 @@ use std::{f32::consts::TAU, fs, path::Path};
 
 use ashlar_bevy::prelude::AshlarClock;
 use ashlar_people_bevy::{
-    AshlarPeoplePlugin, PeopleDetail, PeopleStores, PeopleWorkshop, PersonAnimation, PersonClips,
-    PersonRig,
+    AshlarPeoplePlugin, Leaving, PeopleDetail, PeopleStores, PeopleWorkshop, PersonAnimation,
+    PersonClips, PersonRig,
     anim::{ClipSet, Motion, Retarget, Take, retarget},
 };
 use ashlar_people_cast::{Person, Role};
@@ -35,78 +35,61 @@ const PAUSE: f32 = 9.0;
 /// Seconds over which a person turns round at the end of their walk.
 const TURN: f32 = 1.2;
 
+/// Seconds over which a person changes from one clip to the next.
+const FADE: f32 = 0.45;
+
+/// The takes the people are given.
+const TAKES: [&str; 8] = [
+    "walk",
+    "idle",
+    "talk",
+    "listen",
+    "look",
+    "wave",
+    "arms-crossed",
+    "hands-on-hips",
+];
+
 /// Who lives here: a seed, a role, and what they do all day.
 const CAST: [(u64, Role, Day); 8] = [
-    (
-        11,
-        Role::Farmer,
-        Day::Walks {
-            from: 0.02,
-            to: 0.55,
-            start: 0.0,
-        },
-    ),
-    (
-        23,
-        Role::Villager,
-        Day::Walks {
-            from: 0.10,
-            to: 0.80,
-            start: 31.0,
-        },
-    ),
-    (
-        37,
-        Role::Merchant,
-        Day::Walks {
-            from: 0.30,
-            to: 0.95,
-            start: 12.0,
-        },
-    ),
-    (
-        41,
-        Role::Traveller,
-        Day::Walks {
-            from: 0.00,
-            to: 1.00,
-            start: 55.0,
-        },
-    ),
-    (
-        59,
-        Role::Guard,
-        Day::Walks {
-            from: 0.45,
-            to: 0.98,
-            start: 70.0,
-        },
-    ),
+    (11, Role::Farmer, walks(0.02, 0.55, 0.0)),
+    (23, Role::Villager, walks(0.10, 0.80, 31.0)),
+    (37, Role::Merchant, walks(0.30, 0.95, 12.0)),
+    (41, Role::Traveller, walks(0.00, 1.00, 55.0)),
+    (59, Role::Guard, walks(0.45, 0.98, 70.0)),
+    // Three on the green, on the grass before the well: two in talk and one who watches them.
     (
         64,
         Role::Villager,
-        Day::Stands {
-            at: [33.2, 80.2],
-            facing: [-1.2, -1.2],
-        },
+        stands(
+            [32.5, 76.1],
+            [0.9, 0.6],
+            &["talk", "listen", "hands-on-hips", "talk", "look"],
+        ),
     ),
     (
         72,
         Role::Elder,
-        Day::Stands {
-            at: [31.2, 80.6],
-            facing: [2.0, -0.4],
-        },
+        stands(
+            [34.2, 76.4],
+            [-0.8, 0.3],
+            &["listen", "talk", "idle", "listen", "wave"],
+        ),
     ),
     (
         88,
         Role::Farmer,
-        Day::Stands {
-            at: [30.4, 84.6],
-            facing: [-1.4, 1.4],
-        },
+        stands([33.4, 77.2], [0.0, -1.0], &["arms-crossed", "look", "idle"]),
     ),
 ];
+
+const fn walks(from: f32, to: f32, start: f32) -> Day {
+    Day::Walks { from, to, start }
+}
+
+const fn stands(at: [f32; 2], facing: [f32; 2], acts: &'static [&'static str]) -> Day {
+    Day::Stands { at, facing, acts }
+}
 
 /// What a person does.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -114,16 +97,36 @@ enum Day {
     /// Walks the road between two points, each a share of its length, to and fro.
     /// `start` shifts their day, in seconds, so they are not all in step.
     Walks { from: f32, to: f32, start: f32 },
-    /// Stands at a place, facing a direction given as `[x, z]`.
-    Stands { at: [f32; 2], facing: [f32; 2] },
+    /// Stands at a place, facing a direction given as `[x, z]`, and goes through `acts`,
+    /// a list of clips, one after another and round again.
+    Stands {
+        at: [f32; 2],
+        facing: [f32; 2],
+        acts: &'static [&'static str],
+    },
 }
 
 /// A person of the settlement, on their root entity.
-#[derive(Component, Clone, Copy, Debug)]
+#[derive(Component, Clone, Debug)]
 struct Resident {
     day: Day,
     /// Metres a second their walk clip covers, once they have one.
     pace: f32,
+    /// How long each of a stander's acts lasts on their own skeleton, in seconds.
+    lengths: Vec<f32>,
+}
+
+/// What a person is doing at one moment.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Moment {
+    at: Vec2,
+    facing: Vec2,
+    clip: &'static str,
+    /// Seconds into the clip.
+    into: f32,
+    /// The clip they are changing out of: its name, the time into it and how far the
+    /// change has gone, 0 to 1.
+    leaving: Option<(&'static str, f32, f32)>,
 }
 
 /// The people still to be made, the takes they will be given, and whether all are made.
@@ -172,7 +175,7 @@ fn open_workshop(mut commands: Commands) {
             warn!("no people: {PEOPLE_DIR}/canonical.mhpack did not read: {error}");
         }
     }
-    for name in ["walk", "idle"] {
+    for name in TAKES {
         let take = fs::read_to_string(dir.join(format!("motion/{name}.json")))
             .map_err(|error| error.to_string())
             .and_then(|text| serde_json::from_str::<Take>(&text).map_err(|e| e.to_string()));
@@ -215,7 +218,11 @@ fn make_people(
         Ok(spawned) => {
             commands.entity(spawned.root).insert((
                 Name::new(format!("person-{seed}")),
-                Resident { day, pace: 0.0 },
+                Resident {
+                    day,
+                    pace: 0.0,
+                    lengths: Vec::new(),
+                },
                 PersonAnimation {
                     playing: false,
                     ..default()
@@ -240,6 +247,12 @@ fn give_clips(
             }
         }
         resident.pace = clips.get("walk").map_or(0.0, |clip| clip.speed);
+        if let Day::Stands { acts, .. } = resident.day {
+            resident.lengths = acts
+                .iter()
+                .map(|act| clips.get(act).map_or(4.0, |clip| clip.duration))
+                .collect();
+        }
         commands.entity(person).insert(PersonClips(clips));
     }
 }
@@ -275,16 +288,40 @@ fn road_length() -> f32 {
         .sum()
 }
 
-/// Where a person is at `seconds`, which way they face, and the clip they are in with
-/// the time into it.
-fn moment(resident: &Resident, seconds: f32) -> (Vec2, Vec2, &'static str, f32) {
+/// What a person is doing at `seconds`.
+fn moment(resident: &Resident, seconds: f32) -> Moment {
     match resident.day {
-        Day::Stands { at, facing } => (
-            Vec2::from_array(at),
-            Vec2::from_array(facing).normalize_or(Vec2::X),
-            "idle",
-            seconds,
-        ),
+        Day::Stands { at, facing, acts } => {
+            let at = Vec2::from_array(at);
+            let facing = Vec2::from_array(facing).normalize_or(Vec2::X);
+            let round: f32 = resident.lengths.iter().sum();
+            if acts.is_empty() || resident.lengths.len() != acts.len() || round <= 0.0 {
+                return Moment {
+                    at,
+                    facing,
+                    clip: "idle",
+                    into: seconds,
+                    leaving: None,
+                };
+            }
+            let mut into = seconds.rem_euclid(round);
+            let mut act = 0;
+            while into >= resident.lengths[act] && act + 1 < acts.len() {
+                into -= resident.lengths[act];
+                act += 1;
+            }
+            // The act before this one runs on past its end while this one comes in.
+            let before = (act + acts.len() - 1) % acts.len();
+            let leaving = (into < FADE && acts.len() > 1)
+                .then(|| (acts[before], resident.lengths[before] + into, into / FADE));
+            Moment {
+                at,
+                facing,
+                clip: acts[act],
+                into,
+                leaving,
+            }
+        }
         Day::Walks { from, to, start } => {
             let length = road_length();
             let (near, far) = (from * length, to * length);
@@ -299,22 +336,36 @@ fn moment(resident: &Resident, seconds: f32) -> (Vec2, Vec2, &'static str, f32) 
                 (false, now - leg - PAUSE)
             };
             let walked = (into * pace).min(far - near);
-            let at = if out { near + walked } else { far - walked };
-            let (centre, mut heading) = along_road(at);
+            let along = if out { near + walked } else { far - walked };
+            let (centre, mut heading) = along_road(along);
             if !out {
                 heading = -heading;
             }
             // The right of a heading `(x, z)` seen from above is `(-z, x)`.
             let right = Vec2::new(-heading.y, heading.x);
             if into < leg {
-                (centre + right * KEEP_RIGHT, heading, "walk", into)
+                // Setting off, the stand they held at the far end goes out.
+                let leaving = (into < FADE).then(|| ("idle", PAUSE + into, into / FADE));
+                Moment {
+                    at: centre + right * KEEP_RIGHT,
+                    facing: heading,
+                    clip: "walk",
+                    into,
+                    leaving,
+                }
             } else {
                 // Arrived: they turn round where they stand, to face the way back.
-                let turned = ((into - leg) / TURN).clamp(0.0, 1.0);
+                let stood = into - leg;
+                let turned = (stood / TURN).clamp(0.0, 1.0);
                 let angle = turned * turned * (3.0 - 2.0 * turned) * std::f32::consts::PI;
-                let facing = Vec2::from_angle(angle).rotate(heading);
-                let side = right * KEEP_RIGHT * (1.0 - 2.0 * turned);
-                (centre + side, facing, "idle", into - leg)
+                let leaving = (stood < FADE).then(|| ("walk", into, stood / FADE));
+                Moment {
+                    at: centre + right * KEEP_RIGHT * (1.0 - 2.0 * turned),
+                    facing: Vec2::from_angle(angle).rotate(heading),
+                    clip: "idle",
+                    into: stood,
+                    leaving,
+                }
             }
         }
     }
@@ -338,7 +389,13 @@ fn live(
     )]
     let seconds = clock.map_or_else(|| time.elapsed_secs(), |clock| clock.seconds() as f32);
     for (resident, mut transform, mut animation, mut visibility) in &mut people {
-        let (at, facing, clip, into) = moment(resident, seconds);
+        let Moment {
+            at,
+            facing,
+            clip,
+            into,
+            leaving,
+        } = moment(resident, seconds);
         // The ground is known only near the player. Further off a person is not drawn.
         let height = ground
             .as_ref()
@@ -356,6 +413,11 @@ fn live(
         }
         animation.playing = false;
         animation.time = into;
+        animation.leaving = leaving.map(|(clip, time, progress)| Leaving {
+            clip: clip.to_owned(),
+            time,
+            progress,
+        });
     }
 }
 
@@ -365,12 +427,9 @@ mod tests {
 
     fn walker() -> Resident {
         Resident {
-            day: Day::Walks {
-                from: 0.0,
-                to: 1.0,
-                start: 0.0,
-            },
+            day: walks(0.0, 1.0, 0.0),
             pace: 1.25,
+            lengths: Vec::new(),
         }
     }
 
@@ -390,27 +449,26 @@ mod tests {
     fn a_walker_keeps_to_the_right_both_ways() {
         let resident = walker();
         let leg = road_length() / resident.pace;
-        let (out, heading, clip, _) = moment(&resident, 10.0);
-        assert_eq!(clip, "walk");
-        assert!(heading.x > 0.9);
+        let out = moment(&resident, 10.0);
+        assert_eq!(out.clip, "walk");
+        assert!(out.facing.x > 0.9);
         let (centre, _) = along_road(10.0 * resident.pace);
         // Heading east, the right is south, which is `+Z`.
         assert!(
-            out.y > centre.y + 0.9,
+            out.at.y > centre.y + 0.9,
             "eastbound walks south of the centreline"
         );
-        let (back, heading, clip, _) = moment(&resident, leg + PAUSE + 10.0);
-        assert_eq!(clip, "walk");
-        assert!(heading.x < -0.9);
+        let back = moment(&resident, leg + PAUSE + 10.0);
+        assert_eq!(back.clip, "walk");
+        assert!(back.facing.x < -0.9);
         let (centre, _) = along_road(road_length() - 10.0 * resident.pace);
-        assert!(back.y < centre.y - 0.9, "westbound walks north of it");
+        assert!(back.at.y < centre.y - 0.9, "westbound walks north of it");
     }
 
     #[test]
     fn a_walker_covers_ground_at_the_pace_of_their_clip() {
         let resident = walker();
-        let (a, ..) = moment(&resident, 20.0);
-        let (b, ..) = moment(&resident, 21.0);
+        let (a, b) = (moment(&resident, 20.0).at, moment(&resident, 21.0).at);
         assert!(
             (a.distance(b) - resident.pace).abs() < 0.02,
             "moved {}",
@@ -422,16 +480,58 @@ mod tests {
     fn a_walker_stands_and_turns_at_the_end_and_the_day_repeats() {
         let resident = walker();
         let leg = road_length() / resident.pace;
-        let (_, before, clip, into) = moment(&resident, leg + 0.01);
-        assert_eq!(clip, "idle");
+        let arrived = moment(&resident, leg + 0.01);
+        assert_eq!(arrived.clip, "idle");
         assert!(
-            into < 0.1 && before.x > 0.9,
+            arrived.into < 0.1 && arrived.facing.x > 0.9,
             "just arrived, still facing east"
         );
-        let (_, after, clip, _) = moment(&resident, leg + PAUSE - 0.5);
-        assert_eq!(clip, "idle");
-        assert!(after.x < -0.9, "turned to face the way back");
+        let (old, _, progress) = arrived
+            .leaving
+            .expect("the walk goes out as the stand comes in");
+        assert_eq!(old, "walk");
+        assert!(progress < 0.1);
+        let turned = moment(&resident, leg + PAUSE - 0.5);
+        assert_eq!(turned.clip, "idle");
+        assert_eq!(turned.leaving, None);
+        assert!(turned.facing.x < -0.9, "turned to face the way back");
         let day = 2.0 * (leg + PAUSE);
         assert_eq!(moment(&resident, 7.0), moment(&resident, 7.0 + day));
+    }
+
+    #[test]
+    fn a_stander_goes_through_their_acts_and_round_again() {
+        let resident = Resident {
+            day: stands([1.0, 2.0], [0.0, 1.0], &["talk", "listen", "look"]),
+            pace: 0.0,
+            lengths: vec![4.0, 6.0, 5.0],
+        };
+        let talking = moment(&resident, 2.0);
+        assert_eq!(
+            (talking.clip, talking.into, talking.leaving),
+            ("talk", 2.0, None)
+        );
+        let listening = moment(&resident, 4.1);
+        assert_eq!(listening.clip, "listen");
+        let (old, time, progress) = listening.leaving.expect("the talk goes out");
+        assert_eq!(old, "talk");
+        assert!((time - 4.1).abs() < 1e-4, "the talk runs on past its end");
+        assert!((progress - 0.1 / FADE).abs() < 1e-3);
+        assert_eq!(moment(&resident, 12.0).clip, "look");
+        // Round again, and the first act comes in over the last.
+        let again = moment(&resident, 15.2);
+        assert_eq!(again.clip, "talk");
+        assert_eq!(again.leaving.map(|(old, ..)| old), Some("look"));
+    }
+
+    #[test]
+    fn every_act_in_the_cast_is_a_take_the_game_loads() {
+        for (seed, _, day) in CAST {
+            if let Day::Stands { acts, .. } = day {
+                for act in acts {
+                    assert!(TAKES.contains(act), "person {seed} has no take for `{act}`");
+                }
+            }
+        }
     }
 }

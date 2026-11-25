@@ -1,0 +1,15 @@
+{
+  "name": "wave",
+  "looped": false,
+  "window": [
+    0.0,
+    4.0
+  ],
+  "prompt": "A person waves with their right hand.",
+  "seed": 0,
+  "sample": 2,
+  "model": "ARDY-Core-RP-20FPS-Horizon40",
+  "source": "https://github.com/nv-tlabs/ardy",
+  "commit": "693f74d",
+  "generated": "2026-11-25"
+}

@@ -49,6 +49,9 @@ pub struct Take {
     pub prompt: String,
     /// The seed it was given.
     pub seed: u64,
+    /// Which of the samples drawn from that seed in one batch this is.
+    #[serde(default)]
+    pub sample: u32,
     /// The model's name.
     pub model: String,
     /// Where the model's code is published.
