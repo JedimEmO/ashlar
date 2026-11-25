@@ -161,6 +161,14 @@ and keeping only the two blink shapes of the face's 52 brought it to 2,230.
 The shapes were the larger half: each is a table over every vertex of the body.
 A street person is now about 20 MiB.
 
+### What the browser refused
+
+Chrome's compiler takes a derivative only in uniform control flow, and the native one does not mind.
+The hair shader took one inside the branch for masked cards, and its pipeline did not build in the browser.
+The derivative is now taken before the branch.
+The probe, `smoke.mjs`, logs a refused shader's own compilation errors with the lines they point at;
+before, the page said only that a module was invalid.
+
 ## What it costs
 
 - **Half a millisecond and 20 MiB a person, on a desktop GPU.** Eight is affordable there. Thirty is not, and a phone is out of the question.
@@ -178,7 +186,8 @@ A street person is now about 20 MiB.
 
 - **Lighter people.** Maps in a GPU format, merged meshes and levels of detail.
   The cook is the place for all three, and none is done.
-- The browser build compiles with people and has not been opened with them.
+- The browser build draws with people in headless Chrome: no validation error, and frames after loading.
+  Nobody has looked at it, since this machine's Chrome puts no WebGPU canvas in a screenshot, and nothing has timed it.
 - People walk only where the ground is known, within about 100 m of the player; further off they are hidden.
 - A person keeps to their day whatever the player does. The player cannot walk through them,
   but a walker walks through a player who stands in the road.

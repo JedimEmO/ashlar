@@ -69,13 +69,13 @@ fn fragment(
     // Opaque hair shells never set a mask and are left whole.
     let masked = (pbr_input.material.flags & pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_RESERVED_BITS)
         == pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_MASK;
+    // The hash measures how fast the coordinate changes across the pixel. A browser
+    // takes such a derivative only outside a branch, so it is taken here for every
+    // fragment and used by the masked ones.
+    let hashed = hashed_threshold(vertex_output.uv, globals.frame_count);
     if masked {
-        let threshold = select(
-            pbr_input.material.alpha_cutoff,
-            hashed_threshold(vertex_output.uv, globals.frame_count),
-            hair_tint.tint.w > 0.5,
-        );
         let soft = hair_tint.tint.w > 0.5;
+        let threshold = select(pbr_input.material.alpha_cutoff, hashed, soft);
         let alpha = pbr_input.material.base_color.a * select(1.0, tip_fade(vertex_output.uv.y), soft);
         if alpha < threshold {
             discard;

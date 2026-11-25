@@ -325,6 +325,7 @@ export function serve(dist, assets) {
 // how a WebGPU validation failure arrives. wgpu sets the device's own
 // `onuncapturederror` after this listener, so this one hears an error first
 // and logs it as `[gpuerror] <message>`, in order with what the app logs next.
+// A shader module's compilation errors are logged as `[shadererror]`.
 export function instrument() {
   const probe = { frames: 0, submits: 0, started: null, firstDraw: null, lost: null };
   window.__smoke = probe;
@@ -340,6 +341,24 @@ export function instrument() {
       console.error(`[gpuerror] ${event.error?.message ?? event.error}`);
     });
     return device;
+  };
+  // A shader the browser refuses reaches the app only as "invalid due to a previous
+  // error". The compiler's own words are asked for here, and logged with the lines
+  // of the source they point at.
+  const createShaderModule = GPUDevice.prototype.createShaderModule;
+  GPUDevice.prototype.createShaderModule = function (descriptor) {
+    const module = createShaderModule.call(this, descriptor);
+    probe.modules = (probe.modules || 0) + 1;
+    module.getCompilationInfo().then((info) => {
+      if (probe.modules === 1 || info.messages.length) console.warn(`[shaderprobe] module ${probe.modules}: ${info.messages.length} messages`);
+      const lines = String(descriptor?.code ?? "").split("\n");
+      for (const message of info.messages) {
+        if (message.type === "info") continue;
+        const at = lines.slice(Math.max(0, message.lineNum - 3), message.lineNum + 1).join(" | ");
+        console.warn(`[shadererror] ${message.lineNum}:${message.linePos} ${message.message} :: ${at}`);
+      }
+    });
+    return module;
   };
   const submit = GPUQueue.prototype.submit;
   GPUQueue.prototype.submit = function (...args) {
