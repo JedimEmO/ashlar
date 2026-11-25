@@ -1,6 +1,7 @@
 # ADR 0023: What people do all day
 
 Status: accepted, 2026-11-25. Where the Bevy side lives, and what the game lays on top, is amended by ADR 0024.
+Where a person's clips are, and the night watchman's face, are amended by ADR 0025.
 
 ## Context
 
@@ -65,6 +66,7 @@ None of that is planned. It is read from who is there.
 The content step writes `people/hamlet.village.ron` beside the people's files.
 Every number in it comes from the settlement: a door is a house's doorstep, a way is a spur, the well is the common's well.
 A person's pace is the speed their own walk travels at, read from their cooked file, so feet and ground agree.
+Since ADR 0025 the clips are in the file of the person's body.
 The step checks the village before it writes it: every index points at something, and every place can be walked to.
 
 The game reads the file and plans from it. It has no list of people of its own any more.
@@ -150,6 +152,7 @@ A walk says how fast it is walked by how long its step lasts, so `Moment` has a 
 A baker in the baker's house, a farmhand at the smallholding, and a night watchman who lodges with the weaver.
 The night watchman's routine is the first that sleeps by day: up at half past five in the afternoon, on watch at the bridge and the west road from seven, a meal at midnight, and in bed at seven.
 Before him nobody was out once the watchman had gone to bed.
+Since ADR 0025 he is the watchman's brother, with the watchman's body and face, and a walk of his own.
 
 This is state, the only state `Life` keeps, and it is the cost named below made concrete:
 every reaction that lasts needs something like it.
@@ -186,6 +189,7 @@ The people's files grew from 78 MB to 106 MB for the three, and 64 MB to 87 MB w
 - **The ways are drawn by hand.** 38 nodes and 37 ways for one hamlet, and the planner does not know a fence from a field.
   A way through a hedge is a way.
 - **4 MB more of binary takes** in the repository, 9.2 MB now, and every person's file grew by about a megabyte for the clips.
+  Since ADR 0025 the clips are in the body's file, once for everybody on that body.
 - **Each street lamp is a thing of its own.** Five more roots, each with its own pieces and draws, where the street's posts were merged into one mesh.
   A lamp changes by being spawned again, so it is gone for the frames its other file takes to come in the first time.
 - **A fourth crate in what a game links.** It came through `ashlar-people-bevy`, which re-exported it as `life`.

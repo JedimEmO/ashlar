@@ -47,6 +47,7 @@
   - [0022 People](adr/0022-people.md)
   - [0023 What people do all day](adr/0023-what-people-do-all-day.md)
   - [0024 People are driven](adr/0024-people-are-driven.md)
+  - [0025 Bodies and what they wear](adr/0025-bodies-and-what-they-wear.md)
 
 ---
 
