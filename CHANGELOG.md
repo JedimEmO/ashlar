@@ -36,6 +36,20 @@ been released yet, so this section is the whole story so far.
 
 ### Changed
 
+- **People are driven, and a plan is one driver** (2026-11-25, ADR 0024). Breaking changes first, each with what replaces it.
+  - `ashlar_people_bevy::life` is gone, and `ashlar-people-bevy` no longer depends on `ashlar-people-life`. Name `ashlar_people_life` itself, or `ashlar_people_life_bevy::life`.
+  - `VillageAsset`, `VillageLoader`, `VillageLoadError` and `VILLAGE_EXTENSION` moved from `ashlar-people-bevy` to `ashlar-people-life-bevy`, and `AshlarPeoplePlugin` no longer registers them; `LifePlugin` does. The village file is unchanged.
+  - `Walk` and `KEEP_RIGHT` live in `ashlar-people-nav`; `ashlar_people_life` re-exports both, and the crate as `nav`. `Walk::along` is public.
+  - `ashlar_people_life::StepKind` has a third variant, `Held`, which only a taken resident's steps have. A `match` on it needs an arm.
+  - In the template game, `people::Resident` is `ashlar_people_life_bevy::Villager`, and `said` and `title` are the functions `people::said` and `people::title`. `people::clips_for` is `ashlar_people_life_bevy::clips_for`, which `people::settings()` names. `Hamlet::now` and `Hamlet::life` are gone; the life is the `VillageLife` resource.
+  - Added: `ashlar_people_bevy::PersonDrive`, which any driver writes each frame, with `Motion`, `LookAt`, `head_turn`, the `DrivePeople` sets and `DrivePlugin`, which `AshlarPeoplePlugin` adds. A `Motion::Travel` clip is timed by the metres walked.
+  - Added: `ashlar_people_bevy::Claims`, which says which driver has a person.
+  - Added: `ashlar-people-nav`, with the `Navigator` trait, `End`, `Walk` and `Ways`, the hand-drawn graph moved out of `ashlar-people-life`. `Life::with_navigator` plans over another navigator.
+  - Added: `Life::take`, `Life::taken` and `Life::give_back`, which take a resident out of their plan and put them back into it from wherever they were left.
+  - Added: `ashlar-people-life-bevy`: `LifePlugin`, which drives every `Villager` from their plan, with `LifeSettings`, `LifeClock`, `Presence`, the `Footing` trait and `FlatGround`; `OpenDoorsPlugin`; and `CarryToolsPlugin` with `Grip` and `in_hands`.
+  - The template game's `people.rs` is 618 lines where it was 1113: what is left is the game's own files, storm, lamps, ground, player, capsules and shadows.
+  - Measured: ten release stills, each taken twice before and after. Seven differ by a mean of 0.0001 of 255 or less. The two storm stills on the road differ by 0.019 and 0.013, where two runs of one build differed by up to 4.6 and 6.2. The storm on the green differs by 0.02, where two runs of one build did not differ.
+
 - **Bevy 0.20** (2026-11-24, ADR 0021). Breaking changes first, each with what replaces it.
   - `ashlar-bevy` is the Bevy 0.20 adapter, and the workspace's rust-version is 1.97.1. A game on Bevy 0.19 stays on the commit before this one.
   - A camera that draws a stained pane needs `bevy::pbr::ScreenSpaceTransmission`, which Bevy 0.19 gave every `Camera3d`. `ashlar-bevy` logs once when a pane meets a camera without it.

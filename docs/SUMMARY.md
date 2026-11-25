@@ -46,6 +46,7 @@
   - [0021 Bevy 0.20](adr/0021-bevy-0-20.md)
   - [0022 People](adr/0022-people.md)
   - [0023 What people do all day](adr/0023-what-people-do-all-day.md)
+  - [0024 People are driven](adr/0024-people-are-driven.md)
 
 ---
 

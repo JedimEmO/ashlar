@@ -1,6 +1,6 @@
 # ADR 0023: What people do all day
 
-Status: accepted, 2026-11-25.
+Status: accepted, 2026-11-25. Where the Bevy side lives, and what the game lays on top, is amended by ADR 0024.
 
 ## Context
 
@@ -75,6 +75,7 @@ three rows of three beds from the kit's garden bed, a strip to walk between the 
 ### What the game lays on top
 
 The plan knows nothing of the player. The game adds what does:
+(ADR 0024 moved the first three to `ashlar-people-life-bevy`; the game says only how high the floor is.)
 
 - A walker stops for a player who stands in their way. Their own time stands still, and they make it up after:
   they walk 15% faster, and give up three seconds of a stay for each second they are behind.
@@ -94,6 +95,7 @@ Each starts and ends standing, so the whole take loops: a spell of work, a pause
 `draw-water` was asked for as turning a crank; pulling a rope gave takes that stood still or did not loop.
 Every villager is cooked with their own walk, the `jog` and the sixteen takes that do not travel, so any routine can be given to anybody.
 The game maps what a person is doing to a list of clips, the likeliest first, and each list ends on one everybody has.
+Since ADR 0024 the list is `ashlar_people_life_bevy::clips_for`, which a game can replace.
 
 ### Tools
 
@@ -130,6 +132,7 @@ A lamp nobody sees to is lit by the hour, as all of them were.
 
 A storm is brought in by the player, with a key, at any moment. No plan can know it.
 So `Life` has one way out of a plan: `send_home` and `call_back`.
+ADR 0024 added a general one, `take` and `give_back`, and built `call_back` on the same way back into a plan.
 One sent home finishes the walk they are on, or stops what they are at, walks home and stays in.
 Called back, they walk out to the next thing their plan has them at, timed to be there for it, and are in their plan again from there.
 A test holds that they do not jump on the way, and that once back they are exactly where the plan says.
@@ -185,7 +188,8 @@ The people's files grew from 78 MB to 106 MB for the three, and 64 MB to 87 MB w
 - **4 MB more of binary takes** in the repository, 9.2 MB now, and every person's file grew by about a megabyte for the clips.
 - **Each street lamp is a thing of its own.** Five more roots, each with its own pieces and draws, where the street's posts were merged into one mesh.
   A lamp changes by being spawned again, so it is gone for the frames its other file takes to come in the first time.
-- **A fourth crate in what a game links,** though only through `ashlar-people-bevy`, which re-exports it as `life`.
+- **A fourth crate in what a game links.** It came through `ashlar-people-bevy`, which re-exported it as `life`.
+  Since ADR 0024 it comes through `ashlar-people-life-bevy`, and only to a game that wants planned days.
 - **People walk through each other.** Each has a lane of their own on a way, and that is all.
 
 ## What is still short
