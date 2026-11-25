@@ -18,6 +18,9 @@ been released yet, so this section is the whole story so far.
   - People take up the tools of their work: a rake at the field, brooms by the doors and the stall, an axe and a hammer in the woodcutter's yard. A `Place` of a village has `tools`, each a loose thing the game puts in the worker's hands. `ashlar_people_bevy` re-exports `SocketId`.
   - A routine's task can be a round (`Where::Round`: every place of work that takes it, nearest next) and can be one that must be done (`Task::must`). Meals are, and so is the watchman's round of the street's lamps at dusk and dawn; a lamp he sees to casts its light from when he lights it. `Life::last_did` says when somebody last did a thing at a place.
   - A storm sends people home and they come back out when it passes: `Life::send_home` and `Life::call_back`, the one way a plan is set aside. The watchman stays out.
+  - A street lamp's glass is dark until the watchman lights it: the template cooks each street lamp as a loose thing with an `@out` twin of the kit's unlit post, and the game swaps the file. A round is walked in the order that walks least.
+  - People run home from a storm. `Resident::hurry` is a second pace, `Moment::pace` says how fast a walker goes, and every villager is cooked with the `jog` take. The elder walks.
+  - Three more residents, eleven in all: a baker, a farmhand and a night watchman on `Routine::night_watch`, who sleeps by day.
   - A person under the crosshair can be asked what they are about with `E`: the play layer's `Act::Ask`, answered from their plan.
   - Nine more takes in `assets/people/motion`: `sweep`, `hoe`, `weed`, `chop`, `hammer`, `draw-water`, `stretch`, `sit` and `tend-lamp`. Every villager is cooked with their walk and the other sixteen.
   - Changed: the game's `people::CAST` and `people::Day` are gone, and `landmarks::ROAD` with them. The three stills of the people are taken at other hours and places, and show other things.

@@ -481,6 +481,10 @@ pub fn is_loose(placement: &Placement, kind: &str) -> bool {
     if placement.id.0.contains(crate::streets::CARRIED) {
         return true;
     }
+    // A street lamp is lit and put out by whoever sees to it, each on its own.
+    if placement.id.0.contains(crate::streets::LAMP_POST) {
+        return true;
+    }
     let socket = placement.socket.as_deref();
     // A bookcase's shelves are `shelf-{n}`; a shelf the wall rules hung is a
     // placement, `{room}/wall/{rule}#{k}`, with tiers `top-{n}`.
@@ -747,17 +751,22 @@ pub fn held_clear(
 }
 
 /// The twins a loose thing's file is written with: a lantern's `@lit` file,
-/// the same lantern with `lit = 1`, which the game swaps in when it is lit.
+/// the same lantern with `lit = 1`, which the game swaps in when it is lit,
+/// and a street lamp's `@out` file, the same post with its lantern dark.
 #[must_use]
 pub fn lit_twins(_: &Placement, meta: &ThingMeta) -> Vec<Twin> {
-    if meta.kind == "lantern" {
-        vec![Twin {
+    match meta.kind.as_str() {
+        "lantern" => vec![Twin {
             suffix: "lit".into(),
             state: [("lit".to_owned(), "1".to_owned())].into(),
             exposure: None,
-        }]
-    } else {
-        Vec::new()
+        }],
+        "lamp-post" => vec![Twin {
+            suffix: crate::streets::LAMP_OUT.into(),
+            state: [("lit".to_owned(), "off".to_owned())].into(),
+            exposure: None,
+        }],
+        _ => Vec::new(),
     }
 }
 

@@ -416,7 +416,17 @@ fn the_game_and_the_content_agree_on_their_people() {
             integration_content::people::asset_path(villager.name)
         );
     }
-    let village = integration_content::village::village(|_| 1.2, &[[16.2, 65.5]]);
+    let village = integration_content::village::village(|_| [1.2, 2.6], &[[16.2, 65.5]]);
+    // The clip the game runs people in is the take they are all cooked with, and the
+    // game's name for a dark street lamp's file is the one the content step writes.
+    assert_eq!(
+        integration_game::people::RUN,
+        integration_content::people::RUN
+    );
+    assert_eq!(
+        integration_game::people::LAMP_OUT,
+        format!("@{}.ashlar", integration_content::streets::LAMP_OUT)
+    );
     for resident in &village.residents {
         for task in &resident.routine.tasks {
             for voice in [

@@ -276,6 +276,10 @@ pub struct Resident {
     pub work: Vec<u16>,
     /// How fast they walk, metres a second.
     pub pace: f32,
+    /// How fast they go when they hurry, metres a second: home, out of the rain. One with
+    /// none, or none faster than their walk, walks.
+    #[serde(default)]
+    pub hurry: f32,
     /// What makes their days differ from another's with the same routine.
     pub seed: u64,
     /// What their days are made of.

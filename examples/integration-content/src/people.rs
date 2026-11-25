@@ -71,9 +71,12 @@ pub const WORK: [&str; 9] = [
     "sit",
 ];
 
+/// The take everybody runs in, when it rains.
+pub const RUN: &str = "jog";
+
 /// Who lives in the settlement. The seeds were picked for a street with some dyed cloth
 /// in it: madder, woad, moss and weld beside the undyed.
-pub const VILLAGERS: [Villager; 8] = [
+pub const VILLAGERS: [Villager; 11] = [
     villager("road-farmer", 5, Role::Farmer, "stroll", &[]),
     villager("road-villager", 29, Role::Villager, "walk-elegant", &[]),
     villager("road-merchant", 13, Role::Merchant, "walk", &[]),
@@ -82,6 +85,9 @@ pub const VILLAGERS: [Villager; 8] = [
     villager("green-villager", 36, Role::Villager, "walk-elegant", &[]),
     villager("green-elder", 2, Role::Elder, "stroll", &[]),
     villager("green-farmer", 88, Role::Farmer, "walk", &[]),
+    villager("road-baker", 7, Role::Villager, "walk", &[]),
+    villager("field-hand", 52, Role::Farmer, "stroll", &[]),
+    villager("night-guard", 23, Role::Guard, "walk", &[]),
 ];
 
 const fn villager(
@@ -106,6 +112,9 @@ impl Villager {
     #[must_use]
     pub fn takes(&self) -> Vec<&'static str> {
         let mut takes = vec![self.gait];
+        if self.gait != RUN {
+            takes.push(RUN);
+        }
         takes.extend(STANDING);
         takes.extend(WORK);
         takes.extend(self.work);
@@ -161,8 +170,8 @@ pub fn cook(
     Ok(cooked)
 }
 
-/// Writes the village's file: the hamlet, with every villager walking at the speed their
-/// own walk travels at, read from their cooked file.
+/// Writes the village's file: the hamlet, with every villager walking and running at the
+/// speeds their own takes travel at, read from their cooked file.
 fn write_village(assets: &Path, lamps: &[[f64; 2]]) -> Result<()> {
     let mut paces = Vec::new();
     for villager in &VILLAGERS {
@@ -170,12 +179,15 @@ fn write_village(assets: &Path, lamps: &[[f64; 2]]) -> Result<()> {
         let bytes = fs::read(&file).with_context(|| file.display().to_string())?;
         let person = ashlar_people::cooked::CookedPerson::from_bytes(&bytes)
             .with_context(|| file.display().to_string())?;
-        let gait = person
-            .clips
-            .iter()
-            .find(|clip| clip.name == villager.gait)
-            .with_context(|| format!("{} has no clip `{}`", villager.name, villager.gait))?;
-        paces.push((villager.name, gait.speed));
+        let speed_of = |take: &str| {
+            person
+                .clips
+                .iter()
+                .find(|clip| clip.name == take)
+                .map(|clip| clip.speed)
+                .with_context(|| format!("{} has no clip `{take}`", villager.name))
+        };
+        paces.push((villager.name, [speed_of(villager.gait)?, speed_of(RUN)?]));
     }
     #[allow(
         clippy::cast_possible_truncation,
@@ -187,7 +199,7 @@ fn write_village(assets: &Path, lamps: &[[f64; 2]]) -> Result<()> {
             paces
                 .iter()
                 .find(|(known, _)| *known == name)
-                .map_or(1.2, |(_, pace)| *pace)
+                .map_or([1.2, 0.0], |(_, pace)| *pace)
         },
         &lamps,
     );

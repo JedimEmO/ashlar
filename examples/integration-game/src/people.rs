@@ -16,7 +16,7 @@
 
 use std::f32::consts::TAU;
 
-use ashlar_bevy::prelude::{AshlarClock, AshlarJoint, AshlarThing, MapCopy};
+use ashlar_bevy::prelude::{AshlarBuilding, AshlarClock, AshlarJoint, AshlarThing, MapCopy};
 use ashlar_people_bevy::{
     AnimatePeople, AshlarPeoplePlugin, AshlarPerson, Leaving, PersonAnimation, PersonClips,
     PersonFailed, PersonFile, PersonSpawned, SocketId, VillageAsset,
@@ -68,6 +68,11 @@ const STORM_IN: f32 = 0.4;
 const STORM_OUT: f32 = 0.15;
 /// Who stays out in it: somebody has to stand the watch.
 const OUT_IN_ALL_WEATHERS: &str = "watchman";
+
+/// Whether somebody of this `calling` stays out in a storm: the watch, by day and by night.
+fn stays_out(calling: &str) -> bool {
+    calling.ends_with(OUT_IN_ALL_WEATHERS)
+}
 
 /// The village's file, relative to the game's assets.
 pub const VILLAGE: &str = "people/hamlet.village.ron";
@@ -196,6 +201,90 @@ fn tend_lamps(
     }
 }
 
+/// What a street lamp post is, as its file's metadata names it.
+const LAMP_POST: &str = "lamp-post";
+
+/// How a street lamp's dark file ends; its lit one ends without the `@out`.
+pub const LAMP_OUT: &str = "@out.ashlar";
+
+/// A lamp post's file with its lantern dark, or lit.
+fn lamp_file(path: &str, out: bool) -> String {
+    let lit = path.replace(LAMP_OUT, ".ashlar");
+    if out {
+        lit.replace(".ashlar", LAMP_OUT)
+    } else {
+        lit
+    }
+}
+
+/// Puts a street lamp on its dark file while the one who sees to it has put it out, and
+/// back on its lit one when they have lit it. A lamp nobody sees to stays as it was cooked.
+///
+/// The post is spawned again on the other file, as a lantern the player lights is.
+#[allow(
+    clippy::type_complexity,
+    clippy::needless_pass_by_value,
+    reason = "a Bevy system's parameters are its inputs"
+)]
+fn shutter_lamps(
+    tended: Res<LampsTended>,
+    server: Option<Res<AssetServer>>,
+    posts: Query<(
+        Entity,
+        &AshlarBuilding,
+        &Transform,
+        &AshlarThing,
+        &ChildOf,
+        Option<&ashlar_bevy::anti_tiling::AshlarInstanceOverrides>,
+    )>,
+    roots: Query<&GlobalTransform>,
+    mut commands: Commands,
+) {
+    let Some(server) = server else {
+        return;
+    };
+    for (entity, building, transform, thing, parent, look) in &posts {
+        if thing.kind != LAMP_POST {
+            continue;
+        }
+        // Where it stands comes from its structure's root: a post spawned this frame
+        // has no place in the world of its own yet.
+        let Ok(root) = roots.get(parent.parent()) else {
+            continue;
+        };
+        let at = root.transform_point(transform.translation).xz();
+        let Some((_, lit)) = tended
+            .0
+            .iter()
+            .find(|(post, _)| post.distance(at) < crate::lights::TENDED_WITHIN)
+        else {
+            continue;
+        };
+        let Some(path) = server.get_path(building.building.id()) else {
+            continue;
+        };
+        let path = path.path().to_string_lossy().into_owned();
+        let want = lamp_file(&path, !lit);
+        if want == path {
+            continue;
+        }
+        let mut post = commands.spawn((
+            AshlarBuilding {
+                building: server.load(want),
+                materials: building.materials.clone(),
+            },
+            *transform,
+            thing.clone(),
+            Name::new(thing.id.clone()),
+            ChildOf(parent.parent()),
+        ));
+        if let Some(look) = look {
+            post.insert(*look);
+        }
+        commands.entity(entity).despawn();
+    }
+}
+
 /// A person of the settlement, on their root entity.
 #[derive(Component, Clone, Debug)]
 pub struct Resident {
@@ -203,6 +292,8 @@ pub struct Resident {
     pub index: usize,
     /// The clip they walk in, once they have been spawned: the one that travels.
     gait: Option<String>,
+    /// The clip they run in, if they have one.
+    run: Option<String>,
     /// Seconds they are behind their day, for having stopped for the player.
     behind: f32,
     /// How far they have gone from walking to standing still in the player's way, 0 to 1.
@@ -227,6 +318,7 @@ impl Resident {
         Self {
             index,
             gait: None,
+            run: None,
             behind: 0.0,
             stopped: 0.0,
             shadowless: false,
@@ -281,6 +373,7 @@ pub fn plugin(app: &mut App) {
                 fall_back_to_plain,
                 learn_gait,
                 tend_lamps.before(crate::lights::light_streets),
+                shutter_lamps.after(tend_lamps),
                 hold_loading
                     .after(hud::check_loading)
                     .before(crate::colliders::drive_walker),
@@ -391,17 +484,27 @@ fn fall_back_to_plain(
     }
 }
 
-/// Notes, of a person just spawned, which of their clips is their walk: the one that
-/// travels.
+/// The clip a person runs in.
+pub const RUN: &str = "jog";
+
+/// How much faster than their walk somebody goes before they are running.
+const RUNNING: f32 = 1.25;
+
+/// Notes, of a person just spawned, which of their clips is their walk, the one that
+/// travels, and whether they have one to run in.
 fn learn_gait(mut people: Query<(&PersonClips, &mut Resident), Added<PersonClips>>) {
     for (clips, mut resident) in &mut people {
-        resident.gait = clips
-            .0
-            .clips()
-            .iter()
-            .filter(|clip| clip.looped && clip.speed > 0.2)
-            .map(|clip| clip.name.clone())
-            .next();
+        let travels = |name: &str| {
+            clips
+                .0
+                .clips()
+                .iter()
+                .find(|clip| clip.looped && clip.speed > 0.2 && (clip.name == RUN) == (name == RUN))
+                .map(|clip| clip.name.clone())
+        };
+        resident.run = travels(RUN);
+        // One whose only clip that travels is the run walks in it.
+        resident.gait = travels("").or_else(|| resident.run.clone());
     }
 }
 
@@ -755,7 +858,7 @@ fn live(
     for (person, mut resident, clips, mut transform, mut animation, mut visibility) in &mut people {
         let mine = now - f64::from(resident.behind);
         let sent = life.sent_home(resident.index);
-        if storm && !sent && resident.calling != OUT_IN_ALL_WEATHERS {
+        if storm && !sent && !stays_out(&resident.calling) {
             life.send_home(resident.index, mine);
         } else if !storm && sent {
             life.call_back(resident.index, mine);
@@ -818,7 +921,13 @@ fn live(
             },
         ));
 
-        let gait = resident.gait.clone();
+        // One going faster than they walk is running, if they have a clip for it.
+        let running = moment.pace > life.village().residents[resident.index].pace * RUNNING;
+        let gait = if running {
+            resident.run.clone().or_else(|| resident.gait.clone())
+        } else {
+            resident.gait.clone()
+        };
         let clip = clip_at(&moment, clips, gait.as_deref());
         // A walk is as far into its clip as the walker is into their walk, so the feet
         // hold the ground; anything else runs on the clock.

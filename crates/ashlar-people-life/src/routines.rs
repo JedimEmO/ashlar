@@ -113,6 +113,24 @@ impl Routine {
         }
     }
 
+    /// Sleeps by day and stands watch from dusk to first light, with a meal at midnight.
+    #[must_use]
+    pub fn night_watch() -> Self {
+        Self {
+            wake: 17.5,
+            bed: 7.0,
+            tasks: vec![
+                Task::new(Eat, Home, [18.0, 19.0], [40.0, 70.0]).must(),
+                Task::new(Chat, Anywhere, [19.0, 21.0], [60.0, 120.0])
+                    .weight(2.0)
+                    .times(1),
+                Task::new(Guard, Work, [19.0, 6.0], [100.0, 200.0]).weight(10.0),
+                Task::new(Watch, Anywhere, [19.0, 6.0], [20.0, 40.0]).weight(4.0),
+                Task::new(Eat, Home, [0.0, 1.0], [40.0, 70.0]).must(),
+            ],
+        }
+    }
+
     /// Up late, out to a seat in the sun, and home early.
     #[must_use]
     pub fn elder() -> Self {

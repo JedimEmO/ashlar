@@ -840,7 +840,7 @@ pub fn hang_street_lights(
         let Some(asset) = buildings.get(&building.building) else {
             continue;
         };
-        for fixture in street_lights(&asset.cooked().instances) {
+        for fixture in street_lights(&asset.cooked().instances, &asset.cooked().things) {
             commands.spawn((
                 Name::new("Street light"),
                 StreetLight {

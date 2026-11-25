@@ -361,7 +361,7 @@ impl Planner {
                 let shortest = f64::from(task.minutes[0]) * minute;
                 let longest = f64::from(task.minutes[1]) * minute;
                 if task.at == Where::Round {
-                    // Every place of their work that takes it, the nearest next.
+                    // Every place of their work that takes it, in the order that walks least.
                     let mut left: Vec<(u16, u16)> = resident
                         .work
                         .iter()
@@ -374,14 +374,22 @@ impl Planner {
                     let seconds = shortest + (longest - shortest) * f64::from(share);
                     let mut legs = Vec::new();
                     let (mut from, mut spent) = (here, 0.0);
-                    while !left.is_empty() {
-                        let (nearest, walk) = left
-                            .iter()
-                            .map(|&to| self.walk_between(village, from, to, lane))
-                            .enumerate()
-                            .min_by(|a, b| a.1.length().total_cmp(&b.1.length()))
-                            .expect("there is a place left");
-                        let to = left.swap_remove(nearest);
+                    let first: Vec<f32> = left
+                        .iter()
+                        .map(|&to| self.walk_between(village, here, to, lane).length())
+                        .collect();
+                    let between: Vec<Vec<f32>> = left
+                        .iter()
+                        .map(|&a| {
+                            left.iter()
+                                .map(|&b| self.walk_between(village, a, b, lane).length())
+                                .collect()
+                        })
+                        .collect();
+                    let order = shortest_round(&first, &between);
+                    left = order.iter().map(|&k| left[k]).collect();
+                    for to in left {
+                        let walk = self.walk_between(village, from, to, lane);
                         spent += f64::from(walk.length()) / pace + seconds;
                         legs.push(Leg {
                             walk,
@@ -647,4 +655,58 @@ pub(crate) fn day_of(village: &Village, resident: &Resident, time: f64) -> i64 {
     #[allow(clippy::cast_possible_truncation, reason = "a count of days")]
     let day = ((time / hour - f64::from(resident.routine.wake)) / 24.0).floor() as i64;
     day
+}
+
+/// The most places a round is ordered exactly for; past it the nearest is taken next.
+const ROUND_EXACT: usize = 7;
+
+/// The order to visit every place in that walks least: `first[k]` is the way from where
+/// one stands to place `k`, and `between[a][b]` the way from `a` to `b`.
+///
+/// Taking the nearest next starts a round in its middle when one lives beside it, and
+/// leaves the far end for last. Up to [`ROUND_EXACT`] places every order is tried.
+fn shortest_round(first: &[f32], between: &[Vec<f32>]) -> Vec<usize> {
+    fn walk(
+        order: &mut Vec<usize>,
+        length: f32,
+        first: &[f32],
+        between: &[Vec<f32>],
+        best: &mut (f32, Vec<usize>),
+    ) {
+        if length >= best.0 {
+            return;
+        }
+        if order.len() == first.len() {
+            *best = (length, order.clone());
+            return;
+        }
+        for to in 0..first.len() {
+            if order.contains(&to) {
+                continue;
+            }
+            let step = order.last().map_or(first[to], |&from| between[from][to]);
+            order.push(to);
+            walk(order, length + step, first, between, best);
+            order.pop();
+        }
+    }
+    let count = first.len();
+    if count > ROUND_EXACT {
+        let mut left: Vec<usize> = (0..count).collect();
+        let mut order = Vec::with_capacity(count);
+        let mut from: Option<usize> = None;
+        while !left.is_empty() {
+            let way = |to: usize| from.map_or(first[to], |from| between[from][to]);
+            let nearest = (0..left.len())
+                .min_by(|&a, &b| way(left[a]).total_cmp(&way(left[b])))
+                .expect("there is a place left");
+            let to = left.swap_remove(nearest);
+            order.push(to);
+            from = Some(to);
+        }
+        return order;
+    }
+    let mut best = (f32::INFINITY, Vec::new());
+    walk(&mut Vec::new(), 0.0, first, between, &mut best);
+    best.1
 }

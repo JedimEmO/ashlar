@@ -35,7 +35,7 @@
 //! It is a pure function of its inputs, so a test can feed it a few made-up
 //! placements and rooms.
 use ashlar_bevy::{
-    ashlar::{CookedInstance, Room, glam::DVec3},
+    ashlar::{CookedInstance, Room, ThingRef, glam::DVec3},
     prelude::AshlarSpaces,
 };
 use bevy::prelude::*;
@@ -419,13 +419,15 @@ fn strip_aim(room: &Room, at: Vec3) -> Vec3 {
 /// light at each lamp post's lantern (an instance whose id holds
 /// `-lamp-post-`) and over each brazier's coals (`-brazier`) that stands in
 /// no room. They belong to no room, so their [`Fixture::room`] is
-/// [`NO_ROOM`], and they are lit by night only.
+/// [`NO_ROOM`], and they are lit by night only. A lamp post that is a loose
+/// thing of the structure, in `things`, has its light as a merged one has.
 #[must_use]
-pub fn street_lights(instances: &[CookedInstance]) -> Vec<Fixture> {
+pub fn street_lights(instances: &[CookedInstance], things: &[ThingRef]) -> Vec<Fixture> {
     instances
         .iter()
-        .filter_map(|instance| {
-            let id = instance.id.as_str();
+        .map(|instance| (instance.id.as_str(), instance.pose))
+        .chain(things.iter().map(|thing| (thing.id.as_str(), thing.pose)))
+        .filter_map(|(id, pose)| {
             let (offset, range) = if id.contains("-lamp-post-") {
                 (LAMP_POST_LANTERN, LAMP_POST_RANGE)
             } else if id.contains("-brazier") {
@@ -433,8 +435,7 @@ pub fn street_lights(instances: &[CookedInstance]) -> Vec<Fixture> {
             } else {
                 return None;
             };
-            let at = instance
-                .pose
+            let at = pose
                 .transform_point(Vec3::from_array(offset).as_dvec3())
                 .as_vec3();
             Some(Fixture {
@@ -588,11 +589,14 @@ mod tests {
 
     #[test]
     fn lamp_posts_are_street_lights_with_no_room() {
-        let lights = street_lights(&[
-            placed("street-0-1-lamp-post-0", [10.0, 0.0, 2.0]),
-            placed("street-0-1-signpost-green", [12.0, 0.0, 2.0]),
-            placed("yard-brazier", [0.0, 0.0, 0.0]),
-        ]);
+        let lights = street_lights(
+            &[
+                placed("street-0-1-lamp-post-0", [10.0, 0.0, 2.0]),
+                placed("street-0-1-signpost-green", [12.0, 0.0, 2.0]),
+                placed("yard-brazier", [0.0, 0.0, 0.0]),
+            ],
+            &[],
+        );
         assert_eq!(lights.len(), 2, "{lights:?}");
         assert!(lights.iter().all(|light| light.kind == FixtureKind::Street));
         assert!(lights.iter().all(|light| light.room == NO_ROOM));

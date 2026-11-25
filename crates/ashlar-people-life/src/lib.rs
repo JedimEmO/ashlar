@@ -77,6 +77,9 @@ pub struct Moment {
     pub voice: Voice,
     /// Metres walked since the step began, for one who is walking.
     pub walked: f32,
+    /// How fast they are going, metres a second, for one who is walking: their pace, or
+    /// their hurry.
+    pub pace: f32,
 }
 
 /// A stretch of somebody's day that something in play has put in place of their plan:
@@ -190,7 +193,8 @@ impl Life {
         let plan = self.plan_at(resident, time);
         let (_, step) = plan.step_at(time);
         let about = &self.village.residents[resident];
-        let (pace, home) = (f64::from(about.pace), (about.home, 0_u16));
+        // Home is where one hurries to.
+        let (pace, home) = (f64::from(about.pace.max(about.hurry)), (about.home, 0_u16));
         let indoors = if self.village.places[usize::from(home.0)].offers(Activity::Sleep) {
             Activity::Housework
         } else {
@@ -343,9 +347,14 @@ impl Life {
         let before = number
             .checked_sub(1)
             .map(|before| (plan.steps[before].doing(), plan.steps[before].seconds()));
-        let pace = self.village.residents[resident].pace;
         match &step.kind {
             StepKind::Go { walk, place, .. } => {
+                // A walk says how fast it is walked by how long it is given.
+                let pace = if step.seconds() > 0.0 {
+                    walk.length() / step.seconds()
+                } else {
+                    self.village.residents[resident].pace
+                };
                 let walked = (into * pace).min(walk.length());
                 Moment {
                     at: walk.at(walked),
@@ -358,6 +367,7 @@ impl Life {
                     place: *place,
                     voice: Voice::Alone,
                     walked,
+                    pace,
                 }
             }
             StepKind::Stay { place, spot, doing } => {
@@ -405,6 +415,7 @@ impl Life {
                     place: *place,
                     voice,
                     walked: 0.0,
+                    pace: 0.0,
                 }
             }
         }

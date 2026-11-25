@@ -33,6 +33,7 @@ fn resident(name: &str, calling: &str, home: u16, work: &[u16], routine: Routine
         home,
         work: work.to_vec(),
         pace: 1.2,
+        hurry: 0.0,
         seed: u64::from(home) * 77 + 5,
         routine,
     }
@@ -519,4 +520,45 @@ fn one_sent_home_while_walking_finishes_the_walk_and_one_at_home_stays() {
     life.call_back(elder, night + 50.0);
     let later = life.moment(elder, night + 60.0);
     assert_eq!((later.at, later.seen), (asleep.at, false));
+}
+
+#[test]
+fn one_who_can_hurry_runs_home_and_walks_back_out() {
+    let mut village = hamlet();
+    let farmer = 0;
+    let pace = village.residents[farmer].pace;
+    village.residents[farmer].hurry = 3.0;
+    let mut life = Life::new(village).expect("the hamlet is sound");
+    let start = life.time_of(2, 8.0);
+    let sent = (0..4000)
+        .map(|second| start + f64::from(second))
+        .find(|&time| {
+            let moment = life.moment(farmer, time);
+            moment.doing == Hoe && moment.into > 5.0 && moment.left > 5.0
+        })
+        .expect("a farmer hoes in the morning");
+    life.send_home(farmer, sent);
+    // On the way home they go at their hurry, and no faster.
+    let mut before = life.moment(farmer, sent);
+    let mut ran = false;
+    let mut time = sent;
+    while before.seen {
+        time += 0.25;
+        let now = life.moment(farmer, time);
+        assert!(now.at.distance(before.at) <= 3.0 * 0.25 * 1.05 + 1e-3);
+        if now.doing == Activity::Walk {
+            assert!((now.pace - 3.0).abs() < 1e-3, "{}", now.pace);
+            ran = true;
+        }
+        before = now;
+    }
+    assert!(ran, "they went home");
+    // Called back, they walk.
+    life.call_back(farmer, time + 30.0);
+    let out = (0..4000)
+        .map(|second| time + 30.0 + f64::from(second))
+        .map(|time| life.moment(farmer, time))
+        .find(|moment| moment.doing == Activity::Walk)
+        .expect("they come out again");
+    assert!((out.pace - pace).abs() < 1e-3, "{}", out.pace);
 }

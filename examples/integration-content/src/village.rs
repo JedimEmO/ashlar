@@ -131,7 +131,7 @@ pub const WAYS: [[u16; 2]; 39] = [
 
 /// What each villager is to the village: their name in [`VILLAGERS`], their calling, the
 /// place they live at and the places they work at, by name.
-const HOUSEHOLDS: [(&str, &str, &str, &[&str]); 8] = [
+const HOUSEHOLDS: [(&str, &str, &str, &[&str]); 11] = [
     (
         "road-merchant",
         "stallkeeper",
@@ -160,12 +160,21 @@ const HOUSEHOLDS: [(&str, &str, &str, &[&str]); 8] = [
     ("green-villager", "weaver", "the weaver's house", &[]),
     ("green-elder", "elder", "the cottage on the green", &[]),
     ("road-traveller", "traveller", "the road west", &[]),
+    ("road-baker", "baker", "the baker's house", &[]),
+    ("field-hand", "farmhand", "the smallholding", &["the field"]),
+    (
+        "night-guard",
+        "night watchman",
+        "the weaver's house",
+        &["the bridge", "the west road"],
+    ),
 ];
 
 fn routine(calling: &str) -> Routine {
     match calling {
         "stallkeeper" => Routine::merchant(),
-        "smallholder" => Routine::farmer(),
+        "smallholder" | "farmhand" => Routine::farmer(),
+        "night watchman" => Routine::night_watch(),
         "woodcutter" => Routine::wright(),
         "watchman" => Routine::guard(),
         "elder" => Routine::elder(),
@@ -402,15 +411,18 @@ fn lamp_places(
     out
 }
 
-/// The hamlet, with each villager walking at the pace `pace_of` gives for their name, and
-/// the street's lamps at `lamps`, world `[x, z]`, for the watchman to see to.
+/// Who does not run, whatever falls from the sky.
+const UNHURRIED: [&str; 1] = ["elder"];
+
+/// The hamlet, with each villager walking and hurrying at the paces `pace_of` gives for
+/// their name, and the street's lamps at `lamps`, world `[x, z]`, for the watchman to see to.
 ///
 /// # Panics
 ///
 /// When a household names a villager or a place that is not there: both lists are in
 /// this crate, and a test holds them together.
 #[must_use]
-pub fn village(pace_of: impl Fn(&str) -> f32, lamps: &[[f32; 2]]) -> Village {
+pub fn village(pace_of: impl Fn(&str) -> [f32; 2], lamps: &[[f32; 2]]) -> Village {
     let mut places = places();
     let (mut nodes, mut ways) = (NODES.to_vec(), WAYS.to_vec());
     let lit = lamp_places(lamps, &mut nodes, &mut ways);
@@ -446,7 +458,12 @@ pub fn village(pace_of: impl Fn(&str) -> f32, lamps: &[[f32; 2]]) -> Village {
                     )
                     .map(place)
                     .collect(),
-                pace: pace_of(name),
+                pace: pace_of(name)[0],
+                hurry: if UNHURRIED.contains(&calling) {
+                    0.0
+                } else {
+                    pace_of(name)[1]
+                },
                 seed: villager.seed,
                 routine: routine(calling),
             }
@@ -473,7 +490,7 @@ mod tests {
 
     #[test]
     fn the_hamlet_holds_together_and_everybody_in_it_has_a_day() {
-        let mut life = Life::new(village(|_| 1.2, &LAMPS)).expect("the hamlet is sound");
+        let mut life = Life::new(village(|_| [1.2, 2.6], &LAMPS)).expect("the hamlet is sound");
         assert_eq!(life.village().residents.len(), VILLAGERS.len());
         for resident in 0..VILLAGERS.len() {
             let noon = life.time_of(2, 12.0);
@@ -484,7 +501,7 @@ mod tests {
 
     #[test]
     fn the_smallholder_works_the_field_and_the_stallkeeper_keeps_the_stall() {
-        let mut life = Life::new(village(|_| 1.2, &LAMPS)).expect("the hamlet is sound");
+        let mut life = Life::new(village(|_| [1.2, 2.6], &LAMPS)).expect("the hamlet is sound");
         let named = |life: &Life, name: &str| {
             life.village()
                 .residents
@@ -514,7 +531,7 @@ mod tests {
     #[test]
     #[ignore = "prints a day of everybody's, to read"]
     fn print_a_day() {
-        let mut life = Life::new(village(|_| 1.2, &LAMPS)).expect("the hamlet is sound");
+        let mut life = Life::new(village(|_| [1.2, 2.6], &LAMPS)).expect("the hamlet is sound");
         for resident in 0..VILLAGERS.len() {
             let about = &life.village().residents[resident];
             println!("== {} the {}", about.name, about.calling);

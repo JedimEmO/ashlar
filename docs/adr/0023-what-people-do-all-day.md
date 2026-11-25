@@ -4,7 +4,7 @@ Status: accepted, 2026-11-25.
 
 ## Context
 
-The settlement had eight people (ADR 0022).
+The settlement had eight people (ADR 0022). It has eleven now; three came with this record.
 Five walked the road to and fro and three stood on the green, and that was all any of them did, at any hour.
 The owner asked for a living world: people with tasks and business, "kind of like a good version" of the engine
 that gave a well-known game's townsfolk needs and let them sort it out among themselves.
@@ -92,7 +92,7 @@ which a still settles to the same step each time and which runs on when the day 
 Nine more takes came from ARDY, each one sample of four: `sweep`, `hoe`, `weed`, `chop`, `hammer`, `draw-water`, `stretch`, `sit` and `tend-lamp`.
 Each starts and ends standing, so the whole take loops: a spell of work, a pause, and again.
 `draw-water` was asked for as turning a crank; pulling a rope gave takes that stood still or did not loop.
-Every villager is cooked with their own walk and the sixteen takes that are not walks, so any routine can be given to anybody.
+Every villager is cooked with their own walk, the `jog` and the sixteen takes that do not travel, so any routine can be given to anybody.
 The game maps what a person is doing to a list of clips, the likeliest first, and each list ends on one everybody has.
 
 ### Tools
@@ -108,7 +108,9 @@ Two people at one work share one tool, and the second goes without.
 
 Two things a list of tasks could not say were added to it.
 
-A task can be a round: every one of a person's places of work that takes it, one after another, the nearest next.
+A task can be a round: every one of a person's places of work that takes it, one after another, in the order that walks least.
+Up to seven places every order is tried; past that the nearest is taken next.
+Nearest next alone sent the watchman, who lives beside the second lamp, out from the middle of the street at dawn, and left the first lamp burning until ten.
 The watchman has one at each end of the day, round the street's five lamps.
 The content step gives the village each lamp as a place, where the built street put the post.
 
@@ -116,8 +118,12 @@ A task can be one that must be done. Nothing else is begun that would run past t
 and once it is open it is done before anything else. Meals are such tasks now, and so are the lamp rounds.
 Before this a spell of work could run past a meal, and sometimes did.
 
-A street lamp the watchman sees to casts its light from when his hand goes up to it in the evening until he comes back at dawn.
-On the first day he sets out at a quarter to four and reaches the fifth lamp at about twenty to seven, a little after dark.
+A street lamp the watchman sees to casts its light from when his hand goes up to it in the evening until he comes back at dawn,
+and its glass is dark while it is out.
+The kit's lamp post has a lit and an unlit state. The content step cooks each street lamp as a loose thing of its street,
+with the unlit post as a second file beside it, and the game spawns the post again on the other file, as it does a lantern the player lights.
+On the first day he sets out at about half past three and reaches the fifth lamp at half past six, as it gets dark.
+At dawn he sets out before six and has the fifth out a little after nine.
 A lamp nobody sees to is lit by the hour, as all of them were.
 
 ### The one thing that sets a plan aside
@@ -129,7 +135,18 @@ Called back, they walk out to the next thing their plan has them at, timed to be
 A test holds that they do not jump on the way, and that once back they are exactly where the plan says.
 
 The game sends everybody home when the storm is two fifths in and calls them back when it has fallen to 0.15.
-The watchman stays out. Somebody has to.
+The watch stays out, by day and by night. Somebody has to.
+
+One sent home hurries. A resident has a second pace, `hurry`, and the walk home is made at it.
+Everybody is cooked with the `jog` take as well as their walk, and their hurry is the speed that take travels at on their own legs,
+between 2.3 and 2.9 m/s. The elder has none, and walks. Called back, everybody walks.
+A walk says how fast it is walked by how long its step lasts, so `Moment` has a `pace`, and the game runs the `jog` clip when it is well over the walker's own.
+
+### Who was added
+
+A baker in the baker's house, a farmhand at the smallholding, and a night watchman who lodges with the weaver.
+The night watchman's routine is the first that sleeps by day: up at half past five in the afternoon, on watch at the bridge and the west road from seven, a meal at midnight, and in bed at seven.
+Before him nobody was out once the watchman had gone to bed.
 
 This is state, the only state `Life` keeps, and it is the cost named below made concrete:
 every reaction that lasts needs something like it.
@@ -153,6 +170,10 @@ The same four shots as ADR 0022, eight people, release build, the day running:
 That is what eight people cost before they had days. Planning and reading the plans back does not show in the frame.
 Who is in each shot has changed, so the rows do not compare one for one with the earlier table.
 
+With eleven the same run gave 18.47, 17.43, 17.38 and 9.65 ms.
+Three of the four are no slower than with eight, which says the run-to-run spread is as large as what three people cost, and no more than that.
+The people's files grew from 78 MB to 106 MB for the three, and 64 MB to 87 MB with BC7 maps.
+
 ## What it costs
 
 - **Nothing that happens changes a day.** Block a farmer's way for an hour and they catch up; they do not go hungry, and the stall does not go unkept.
@@ -162,6 +183,8 @@ Who is in each shot has changed, so the rows do not compare one for one with the
 - **The ways are drawn by hand.** 38 nodes and 37 ways for one hamlet, and the planner does not know a fence from a field.
   A way through a hedge is a way.
 - **4 MB more of binary takes** in the repository, 9.2 MB now, and every person's file grew by about a megabyte for the clips.
+- **Each street lamp is a thing of its own.** Five more roots, each with its own pieces and draws, where the street's posts were merged into one mesh.
+  A lamp changes by being spawned again, so it is gone for the frames its other file takes to come in the first time.
 - **A fourth crate in what a game links,** though only through `ashlar-people-bevy`, which re-exports it as `life`.
 - **People walk through each other.** Each has a lane of their own on a way, and that is all.
 
@@ -173,10 +196,10 @@ Who is in each shot has changed, so the rows do not compare one for one with the
 - The field stands on a knoll, and the beds at its edge are half in the slope.
 - People are indoors by vanishing a few steps inside the door. A player in the hall sees it.
 - A person sits where the bench is, but walks to it through the bench's end.
-- A lamp's glass glows by the hour whether the watchman has been or not; only the light it casts waits for him, and in most looks that light is faint.
-- The dawn round takes the lamps nearest first, and leaves the one behind him to last: it burns until ten.
-- Nobody is out at night; the watchman goes to bed.
-- People walk home from a storm at their walking pace. Nobody runs.
+- The lamp on the green is part of the common's building and nobody sees to it. It glows at every hour.
+- One man is out at night, and he carries no light.
+- Somebody already on a walk when the storm comes finishes it at a walk, and only then runs.
+- The baker bakes nothing: there is no oven to work at. Their day is the house, the well and the stall.
 - The keep is 240 m away, three hours' walk, and nobody goes there.
 
 ## Alternatives
