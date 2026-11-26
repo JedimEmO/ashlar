@@ -1,6 +1,7 @@
 # ADR 0025: A person is a body and what they wear
 
 Status: accepted, 2026-11-26. What a body holds, where the face and the hair are, and the watch as twins, are amended by ADR 0026.
+The versions of the three files, and the far mesh under "What is still short", are amended by ADR 0027.
 
 ## Context
 
@@ -37,6 +38,7 @@ They live in `ashlar_people::cooked`.
 
 Since ADR 0026 a `.body` is version 2 and holds neither the head nor the hair,
 a `.head` holds them, and a `.person` is version 5 and names a head as well.
+Since ADR 0027 a `.body` is version 3 and a `.garment` version 2, each with its pieces for further off.
 
 The `.person` kept its name and magic, because it is still what a game asks for to get a person.
 Its version went from 3 to 4, and a file of the old kind is refused by its number.
@@ -207,7 +209,7 @@ The frame did not get slower; three runs of one build differ by as much as befor
 - **No hood.** The wardrobe has no hood or coif, so `TuckedUnderHood` has never been cut; such a garment would show no hair at all, not a tucked one.
 - **No plates in the slice.** The cut-in-company rule has not been seen on armour in the game.
 - **A change of body.** `PersonBody` is read once, at spawn.
-- **The far mesh and levels of detail.** A body in pieces is the start of it: the pieces of a far person could be merged with what they wear. Not done.
+- **The far mesh and levels of detail.** A body in pieces is the start of it: the pieces of a far person could be merged with what they wear. ADR 0027 does that, with the skin a region at a time.
 - **A cook for a close-up.** The names allow it; nothing writes one.
 
 ## Alternatives

@@ -1,6 +1,6 @@
 # ADR 0026: A head of one's own
 
-Status: accepted, 2026-11-26.
+Status: accepted, 2026-11-26. The versions of the files, the stale file and the night watchman's eyes are amended by ADR 0027.
 
 ## Context
 
@@ -38,6 +38,7 @@ A recipe names a body, a head and the garments.
 | `.person` | `APRS` | 5 | `PersonRecipe` | the body's, the head's and the garments' files |
 
 A body of version 1, which held its head, and a recipe of version 4, which named none, are refused by their numbers.
+Since ADR 0027 a `.body` is version 3, a `.head` version 2 and a `.garment` version 2, each with its pieces for further off; the `.person` is unchanged.
 A head carries `fits`, the fit of the body it was cut for, as a garment does,
 and is put on nobody else; the person is spawned without it and the game is warned.
 On the Bevy side the head is a `HeadAsset`, read by `HeadLoader`,
@@ -129,6 +130,7 @@ The crease under his chin in that pose is there on his own body too.
 Against a still of him cooked on a body of his own, from the same place, the face and the hair are his.
 His stubble is not: it is painted in the skin's maps, which are the day watchman's.
 His eyes read white in the low sun on his own body as on the shared one.
+ADR 0027 found why: the sky mirrored in the eye washed the iris out, his brother's as much as his own head-on, and the reflection is held lower.
 
 | | Before | After |
 | --- | --- | --- |
@@ -182,7 +184,7 @@ and the two people in a colouring not their body's have a skin material of their
 - **A cook for a close-up.** The head would carry all 52 shapes; at 48 bytes a vertex a shape, the 4,739 vertices of a head's skin come to 11.8 MB a head on the GPU, by arithmetic and not measured.
 - **Stubble on a shared body.** It would need the skin's maps per person, or stubble as geometry.
 - **A change of head.** `PersonHead` is read once, at spawn.
-- **A stale file.** The content step leaves a body nobody has any more where it was; only garments are swept.
+- **A stale file.** The content step leaves a body nobody has any more where it was; only garments are swept. (Since ADR 0027 it sweeps every file of the people's it wrote and no recipe names.)
 
 ## Alternatives
 

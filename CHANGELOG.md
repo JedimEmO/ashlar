@@ -36,6 +36,20 @@ been released yet, so this section is the whole story so far.
 
 ### Changed
 
+- **A crowd** (2026-11-26, ADR 0027). Breaking changes first, each with what replaces it.
+  - A `.body` is version 3, a `.head` version 2 and a `.garment` version 2: each holds `distant`, its pieces for further off, `ashlar_people::cooked::CookedDistant`. Files of the old versions are refused; run the content step again. A `.person` is unchanged.
+  - `PeopleDetail` has `distant`, whether a cook writes those pieces: `STREET` does, `PORTRAIT` does not. A struct literal must give it.
+  - A spawned part's `VisibilityRange` is the library's: `LevelsPlugin`, which `AshlarPeoplePlugin` adds, gives every part of a person the range of its levels, capped by the part's own `visible_to`. A game that set ranges on a person's parts loses them.
+  - `PersonPart` is on every drawn part of a person, with its triangles and its `PartLevels`.
+  - Added: levels of detail by size on screen. `PeopleLevels` (the sizes, in pixels of a person 1.7 m tall, and how often each level is posed), `PeopleView` (the camera they are seen from), `PersonLevel` on each person, `LevelDistances` (the metres for the camera this frame), `Posed`, the `LevelPeople` set and `DistantMaterial`. Past street detail a person is one merged mesh of the pieces their outfit shows, posed every second or fourth frame with no face; out of view and not near they are not posed; past the shadow size they cast none.
+  - Added: presence by distance. `PersonNear` spawns a person from their recipe's path only while they are seen and near the camera, with `PresenceSettings`, `PresencePlugin` and the `PresencePeople` set; away, they hold nothing, and they come back in what they wore.
+  - `ashlar-people-life-bevy` writes where an unspawned villager is, which way they face and whether they are seen.
+  - `ashlar_people_bake` has `DISTANT_LEVELS`, `DistantLevel` and `drawn_far`, and the cook writes the pieces with `meshopt`'s simplifier. `person_stats` prints a recipe's mid and far meshes.
+  - The eye shader holds the mirror image round the eye at 0.08 of its strength, where it was 0.3, so an iris in the shade of its socket reads under an open sky. Every near eye in the stills changes by a few pixels.
+  - The template game marks its camera `PeopleView`, spawns its residents with `PersonNear` within 90 m, and has lost `far_shadows`. A watchman's storm recipe is held only while he is spawned. `--crowd N`, `--model NAME@X,Z,FACING[,rest]`, `--levels street|mid|far` and `--near METRES` are added, and `--time` writes the people's meshes, casters and triangles, the worst frame and how many people came in.
+  - The template's content step removes every people's file it wrote that no recipe names, and its keys see the levels' settings.
+  - Measured with `--crowd`: 200 people in the view over the green and the road take 24.0 ms a frame where they took 36.3, 100 take 20.0 where they took 28.5, and their meshes drawn go from 2,333 to 352 and their triangles from 12.2 million to 2.9 million. With everybody forced to street detail the 200 take 37.4 ms. `AnimatePeople` takes 0.24 ms for 199 where it took 0.72. People near are drawn as before but for their eyes. The files come to 105.4 MB plain and 87.3 MB with BC7 maps, where they were 102.3 and 84.5.
+
 - **A head of one's own** (2026-11-26, ADR 0026). Breaking changes first, each with what replaces it.
   - A `.person` is version 5 and names a head: `PersonRecipe::head`. A `.body` is version 2 and holds the skeleton, the skin below the neck in pieces and the clips; the head, the face's shapes and the hair are gone from it. Files of the old versions are refused; run the content step again.
   - Added: `CookedHead` (`.head`, magic `APHD`, `HEAD_MAGIC`, `HEAD_VERSION`, `HEAD_EXTENSION`), the skin of the head and the neck with the face's shapes, the eyes, lashes, brows, teeth, tongue, beard and the hair cut for each headgear, and the body it fits. Its skin's material names no maps; it is the person's colouring, drawn over the body's maps on all their skin.

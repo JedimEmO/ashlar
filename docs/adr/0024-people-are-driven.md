@@ -1,6 +1,6 @@
 # ADR 0024: People are driven, and a plan is one driver
 
-Status: accepted, 2026-11-25.
+Status: accepted, 2026-11-25. A far person's shadow, which the game kept, is the library's since ADR 0027.
 
 ## Context
 
@@ -110,6 +110,7 @@ The template's `people.rs` went from 1113 lines to 618, most of it the game's ow
 which files it loads and the BC7 fallback, the storm and who stays out in it,
 the street lamps the watchman sees to, the ground under a person, the player as somebody to stop for,
 a person's capsule for the walker, a far person casting no shadow, and what a person says when asked.
+Since ADR 0027 the shadow is the library's levels of detail, and the game's cut is gone.
 
 ## What was checked
 

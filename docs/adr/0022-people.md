@@ -2,6 +2,7 @@
 
 Status: accepted, 2026-11-25. What the people of the slice do, under "In the slice", is replaced by ADR 0023.
 How a person is cooked and loaded, as one `.person` file, is amended by ADR 0025 and ADR 0026.
+What a person far off costs, the shadow cut and lighter people under "What is still short", are amended by ADR 0027.
 
 ## Context
 
@@ -172,6 +173,7 @@ A cooked part can carry a distance past which it is not drawn.
 At street detail the lashes, brows, tear line and the mouth's inside stop at 12 m,
 buttons, buckles and laces at 22 m, and the hair cards at 30 m, where the hair's volume under them reads the same.
 That takes a far person from about 18 draws to about 10 and from about 90,000 triangles to about 60,000.
+Since ADR 0027 a person past about 10 m is one merged mesh, and these distances only matter nearer than that.
 It saved 0.6 ms of the frame at `spawn` and nothing we could measure in the other three shots.
 So the draws of the small parts are not where a person's half millisecond goes.
 
@@ -192,6 +194,7 @@ and at skinning, where each of a person's parts carries its own copy of the skel
 Neither has been measured apart.
 
 The shadows answered to a cut. A person more than 45 m from the player casts none, and casts again within 40 m.
+(Since ADR 0027 the cut is the library's, by a person's size on screen, and the game's is gone.)
 That gave back 2.3 ms inside the cottage, where everyone is far, 0.7 ms at `spawn`, and nothing on the green, where they are near:
 
 | Shot | Without people | With eight |
@@ -247,7 +250,8 @@ before, the page said only that a module was invalid.
 ## What is still short
 
 - **Lighter people.** Merged meshes, levels of detail and a mesh codec.
-  The cook is the place for all three, and none is done. The maps are done, for adapters that sample BC.
+  The cook is the place for all three. The maps are done, for adapters that sample BC.
+  ADR 0027 gives a person a mid and a far level, each one merged mesh; the mesh codec is not done.
 - The browser build draws with people in headless Chrome: no validation error, and frames after loading.
   Nobody has looked at it, since this machine's Chrome puts no WebGPU canvas in a screenshot, and nothing has timed it.
 - People walk only where the ground is known, within about 100 m of the player; further off they are hidden.
