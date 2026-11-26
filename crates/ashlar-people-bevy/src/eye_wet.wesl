@@ -59,10 +59,12 @@ fn fragment(
         key_light = shadows::fetch_directional_shadow(0u, in.world_position, n, view_z, in.position.xy);
     }
     let open_sky = mix(0.2, 1.0, key_light);
-    // The studio's light panels are far brighter than the iris. Mirrored at full strength
-    // from the side they sit on, they wash the whole eye out to a pale disc, so the
-    // room's reflection is held well under the catchlight drawn below.
-    let room_reflection = 0.3;
+    // The studio's light panels, and outdoors the open sky, are far brighter than an iris
+    // in the shade of its socket. Mirrored at full strength they wash the whole eye out to
+    // a pale disc with no iris in it, so the room's reflection is held well under the
+    // catchlight drawn below. At three tenths a watchman's eyes read white head-on under
+    // a noon sky.
+    let room_reflection = 0.08;
     pbr_input.specular_occlusion = pbr_input.specular_occlusion * mix(1.0, lid_shade, 0.5) * open_sky * room_reflection;
         var lit = apply_pbr_lighting(pbr_input);
 
