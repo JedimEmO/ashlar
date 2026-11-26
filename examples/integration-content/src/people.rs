@@ -8,10 +8,11 @@
 //! slot, cut for that body. A `.person` recipe names them. What the game gets is the
 //! files and no part of how they were made.
 //!
-//! The night watchman has the day watchman's body: one file for the two of them, each
-//! with a head of his own and in clothes of his own. Those who stand the watch have a
-//! second recipe, `@storm`, which is their clothes with the watch's cloak over them; the
-//! cloak is cut once for the body they share, and the game puts it on them in a storm.
+//! The night watchman has the day watchman's body, and the farmhand the woodcutter's: one
+//! file for each pair, each of them with a head of his own and in clothes of his own.
+//! Those who stand the watch have a second recipe, `@storm`, which is their clothes with
+//! the watch's cloak over them; the cloak is cut once for the body they share, and the
+//! game puts it on them in a storm.
 //!
 //! Making a person needs the body pack, which is built from upstream data by
 //! `ashlar-people-packer pack-anny` and is not in the repository. Without it the step
@@ -109,7 +110,7 @@ pub const VILLAGERS: [Villager; 11] = [
     villager("green-elder", 2, Role::Elder, "stroll", &[]),
     villager("green-farmer", 88, Role::Farmer, "walk", &[]),
     villager("road-baker", 7, Role::Villager, "walk", &[]),
-    villager("field-hand", 52, Role::Farmer, "stroll", &[]),
+    villager("field-hand", 52, Role::Farmer, "stroll", &[]).on("green-farmer"),
     villager("night-guard", 23, Role::Guard, "walk", &[]).on("road-guard"),
 ];
 
@@ -845,7 +846,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn everybody_has_a_body_and_the_watch_share_one() {
+    fn everybody_has_a_body_and_two_pairs_share_one() {
         for villager in &VILLAGERS {
             assert_eq!(
                 villager.body_of().body,
@@ -858,7 +859,13 @@ mod tests {
             .filter(|(_, on)| on.len() > 1)
             .map(|(owner, on)| (owner.name, on.iter().map(|v| v.name).collect::<Vec<_>>()))
             .collect();
-        assert_eq!(shared, [("road-guard", vec!["road-guard", "night-guard"])]);
+        assert_eq!(
+            shared,
+            [
+                ("road-guard", vec!["road-guard", "night-guard"]),
+                ("green-farmer", vec!["green-farmer", "field-hand"]),
+            ]
+        );
         for (_, on) in bodies() {
             assert!(
                 on.iter()
