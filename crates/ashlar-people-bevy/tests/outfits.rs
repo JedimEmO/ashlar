@@ -23,9 +23,10 @@ use ashlar_people::{
     },
 };
 use ashlar_people_bevy::{
-    AshlarPerson, ClothMaterial, DressPlugin, Dressing, DrivePlugin, EyeMaterial, GarmentAsset,
-    HairMaterial, Outfit, PeopleView, PersonAnimation, PersonAsset, PersonDrive, PersonFile,
-    PersonNear, PersonPart, PersonSpawned, PresencePlugin, PresenceSettings, SkinMaterial,
+    AshlarPerson, CloseUp, ClothMaterial, DressPlugin, Dressing, DrivePlugin, EyeMaterial,
+    GarmentAsset, HairMaterial, HeadAsset, Outfit, PeopleView, PersonAnimation, PersonAsset,
+    PersonDrive, PersonFile, PersonNear, PersonPart, PersonSpawned, PresencePlugin,
+    PresenceSettings, SkinMaterial,
 };
 use bevy::{
     ecs::relationship::RelationshipTarget, mesh::skinning::SkinnedMeshInverseBindposes, prelude::*,
@@ -723,6 +724,76 @@ fn a_head_cut_for_another_body_is_not_put_on() {
     let world = app.world();
     let animated = world.get::<AshlarPerson>(person).expect("a person");
     assert_eq!(animated.body_entity, person, "no face to drive");
+    let _ = std::fs::remove_dir_all(assets);
+}
+
+#[test]
+fn a_close_up_head_is_put_on_and_taken_off_and_nothing_else_of_the_person_changes() {
+    let assets = write_people("close-up");
+    let mut app = app(&assets);
+    let server = app.world().resource::<AssetServer>().clone();
+    let person = app
+        .world_mut()
+        .spawn(PersonFile(server.load("people/day-watch.person")))
+        .id();
+    run_until(&mut app, |world| spawned(world, &[person]));
+    let before = parts(app.world_mut(), person);
+    let face = |world: &mut World| {
+        parts(world, person)
+            .into_iter()
+            .find(|(name, hidden, _)| name == "human_head" && !hidden)
+            .map(|(_, _, mesh)| mesh)
+    };
+    let own = face(app.world_mut()).expect("a face");
+
+    // Another head cut for the body, for a close-up: once it loads it is the one drawn,
+    // with its face's shapes driven, and the body and the clothes are as they were.
+    app.world_mut()
+        .entity_mut(person)
+        .insert(CloseUp(server.load("people/night-watch.head")));
+    run_until(&mut app, |world| {
+        face(world).is_some_and(|mesh| mesh != own)
+    });
+    let now = parts(app.world_mut(), person);
+    for name in ["human_body", "trousers_piece", "coat_piece"] {
+        let pick = |parts: &[(String, bool, AssetId<Mesh>)]| {
+            parts
+                .iter()
+                .filter(|(part, ..)| part == name)
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(pick(&before), pick(&now), "{name}");
+    }
+    assert_eq!(shown(&now, "human_head"), 1, "one head");
+    assert_eq!(shown(&now, "human_hair"), 1, "one cut of hair");
+    let world = app.world();
+    let animated = world.get::<AshlarPerson>(person).expect("a person");
+    assert_ne!(animated.body_entity, person);
+    assert!(
+        world
+            .get::<Mesh3d>(animated.body_entity)
+            .is_some_and(|mesh| mesh.0.id() != own),
+        "the face driven is the close-up's"
+    );
+    assert_eq!(loaded::<HeadAsset>(world), 2);
+
+    // Taken off, their own is back, and the close-up's head is let go.
+    app.world_mut().entity_mut(person).remove::<CloseUp>();
+    run_until(&mut app, |world| {
+        face(world) == Some(own) && loaded::<HeadAsset>(world) == 1
+    });
+    assert_eq!(parts(app.world_mut(), person), before);
+
+    // One cut for another body is not put on.
+    app.world_mut()
+        .entity_mut(person)
+        .insert(CloseUp(server.load("people/misfit.head")));
+    run_until(&mut app, |world| loaded::<HeadAsset>(world) == 2);
+    for _ in 0..5 {
+        app.update();
+    }
+    assert_eq!(face(app.world_mut()), Some(own));
     let _ = std::fs::remove_dir_all(assets);
 }
 

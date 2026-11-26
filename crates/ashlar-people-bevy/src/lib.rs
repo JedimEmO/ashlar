@@ -67,8 +67,8 @@ pub use cooked::{
 };
 pub use distant::DistantMaterial;
 pub use dress::{
-    DressPlugin, Dressing, Outfit, PersonBody, PersonFailed, PersonFile, PersonHead, PersonPart,
-    PersonSpawned,
+    CloseUp, DressPlugin, Dressing, Outfit, PersonBody, PersonFailed, PersonFile, PersonHead,
+    PersonPart, PersonSpawned,
 };
 pub use drive::{Claim, Claims, DrivePeople, DrivePlugin, LookAt, Motion, PersonDrive, head_turn};
 pub use levels::{
@@ -272,6 +272,29 @@ pub struct PersonAnimation {
     pub expression: ExpressionPreset,
 }
 
+/// Weights of a person's face's shapes by name, laid over their [`ExpressionPreset`], on
+/// the person's root.
+///
+/// Each weight is added to what the preset gives that shape, blinks included, and held
+/// to 1. A driver that has a face of its own in mind, a scene's expression or a mouth
+/// that moves with a line, writes it here each frame. Only the shapes the person's head
+/// was cooked with move: at street detail that is the two that blink. Past street detail
+/// no shape moves.
+#[derive(Component, Clone, Debug, Default, PartialEq)]
+pub struct PersonFace(pub Vec<(String, f32)>);
+
+impl PersonFace {
+    /// The weight laid on the shape called `name`.
+    #[must_use]
+    pub fn weight(&self, name: &str) -> f32 {
+        self.0
+            .iter()
+            .filter(|(shape, _)| shape == name)
+            .map(|(_, weight)| *weight)
+            .sum()
+    }
+}
+
 /// A clip a person is changing out of.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Leaving {
@@ -406,7 +429,9 @@ pub fn known_bone_name(name: &str) -> &'static str {
 
 #[allow(
     clippy::type_complexity,
-    reason = "a Bevy system's query is what it reads of a person"
+    clippy::too_many_lines,
+    reason = "a Bevy system's query is what it reads of a person; one pass over a person's \
+              bones and shapes"
 )]
 pub(crate) fn animate_people(
     time: Res<Time>,
@@ -417,12 +442,13 @@ pub(crate) fn animate_people(
         Option<&InheritedVisibility>,
         Option<&Posed>,
         Option<&PersonLevel>,
+        Option<&PersonFace>,
     )>,
     mut bones: Query<(&BoneRestPose, &mut Transform)>,
     mut mesh_morphs: Query<&mut MeshMorphWeights>,
 ) {
     let dt = time.delta_secs();
-    for (ch, mut anim, clips, shown, posed, level) in &mut chars {
+    for (ch, mut anim, clips, shown, posed, level, face) in &mut chars {
         if anim.playing {
             anim.time += dt;
         }
@@ -514,15 +540,19 @@ pub(crate) fn animate_people(
         };
         let pulse = 0.55 + 0.45 * (t * 2.2).sin();
 
-        let blink_l = eval_preset_weight(anim.expression, "eyeBlinkLeft", pulse, blink_w);
-        let blink_r = eval_preset_weight(anim.expression, "eyeBlinkRight", pulse, blink_w);
+        let weight = |name: &str| {
+            let laid = face.map_or(0.0, |face| face.weight(name));
+            (eval_preset_weight(anim.expression, name, pulse, blink_w) + laid).clamp(0.0, 1.0)
+        };
+        let blink_l = weight("eyeBlinkLeft");
+        let blink_r = weight("eyeBlinkRight");
 
         if let Ok(mut mmw) = mesh_morphs.get_mut(ch.body_entity)
             && let MeshMorphWeights::Value { weights } = mmw.as_mut()
         {
             for (i, w) in weights.iter_mut().enumerate() {
                 let name = ch.morph_names.get(i).map_or("", String::as_str);
-                *w = eval_preset_weight(anim.expression, name, pulse, blink_w);
+                *w = weight(name);
             }
         }
 
@@ -578,5 +608,65 @@ fn eval_preset_weight(preset: ExpressionPreset, target: &str, pulse: f32, blink_
             "eyeBlinkLeft" | "eyeBlinkRight" => 1.0,
             _ => 0.0,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bevy::ecs::system::RunSystemOnce;
+
+    use super::*;
+
+    #[test]
+    fn a_face_laid_over_the_preset_moves_the_shapes_it_names_and_no_others() {
+        let mut world = World::new();
+        world.insert_resource(Time::<()>::default());
+        let face = world
+            .spawn(MeshMorphWeights::Value {
+                weights: vec![0.0; 3],
+            })
+            .id();
+        world.spawn((
+            AshlarPerson {
+                bone_entities: BTreeMap::new(),
+                socket_entities: BTreeMap::new(),
+                body_entity: face,
+                eyelash_entity: None,
+                morph_names: vec![
+                    "eyeBlinkLeft".into(),
+                    "jawOpen".into(),
+                    "browInnerUp".into(),
+                ],
+            },
+            PersonAnimation {
+                playing: false,
+                // Between two blinks.
+                time: 1.0,
+                ..default()
+            },
+            PersonFace(vec![
+                ("jawOpen".into(), 0.4),
+                ("jawOpen".into(), 0.2),
+                ("eyeBlinkLeft".into(), 1.5),
+                ("mouthSmileLeft".into(), 1.0),
+            ]),
+        ));
+        world
+            .run_system_once(animate_people)
+            .expect("the system runs");
+        let MeshMorphWeights::Value { weights } =
+            world.get::<MeshMorphWeights>(face).expect("weights")
+        else {
+            panic!("weights by value");
+        };
+        assert!((weights[0] - 1.0).abs() < 1e-6, "held to one");
+        assert!(
+            (weights[1] - 0.6).abs() < 1e-6,
+            "two weights on one shape add"
+        );
+        assert!(
+            weights[2].abs() < 1e-6,
+            "a shape it does not name is the preset's"
+        );
     }
 }

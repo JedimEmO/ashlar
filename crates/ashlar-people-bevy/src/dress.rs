@@ -73,7 +73,7 @@ impl Plugin for DressPlugin {
             .init_resource::<MergedMeshes>()
             .add_systems(
                 Update,
-                (read_recipes, spawn_bodies, dress_people)
+                (read_recipes, spawn_bodies, dress_people, swap_heads)
                     .chain()
                     .before(AnimatePeople),
             );
@@ -100,6 +100,20 @@ pub struct PersonBody(pub Handle<BodyAsset>);
 #[derive(Component, Clone, Debug)]
 #[require(Transform, Visibility)]
 pub struct PersonHead(pub Handle<HeadAsset>);
+
+/// A head a person is drawn with in place of their [`PersonHead`] while this is on them:
+/// one cooked for close-ups, with more of the face's shapes and finer maps.
+///
+/// Put it on a spawned person and their head is changed for this one once it has loaded,
+/// with nothing else of them touched; take it off and they have their own again. Putting
+/// it on with a handle just asked for is what loads it, and taking it off drops it, so a
+/// head held for a close-up is held only while one is wanted. It must be cut for the
+/// person's body, as their own head is, or it is not put on and the game is warned.
+///
+/// A head with no pieces for further off is drawn at street detail only; past it the
+/// person is drawn from their own head's pieces.
+#[derive(Component, Clone, Debug)]
+pub struct CloseUp(pub Handle<HeadAsset>);
 
 /// The skin materials made for people whose colouring is not their body's: one for each
 /// body's skin and colouring, so two people of one colouring on one body share it.
@@ -189,6 +203,13 @@ pub(crate) struct Wearing {
     /// What the person's merged meshes are merged from, but their outfit.
     body: AssetId<BodyAsset>,
     head: Option<AssetId<HeadAsset>>,
+    /// The head drawn: their own, or a [`CloseUp`]'s.
+    drawn_head: Option<AssetId<HeadAsset>>,
+    /// The entities of the head drawn, and whether each is skinned under the root rather
+    /// than hung from a bone.
+    head_parts: Vec<(Entity, bool)>,
+    /// What the skin of the head is drawn in.
+    head_skin: Option<AnyMaterial>,
     /// What the colours of the body's skin past street detail are multiplied by: the
     /// person's colouring over the body's own.
     tint: Vec3,
@@ -200,6 +221,12 @@ impl Wearing {
     pub(crate) fn everything(&self) -> impl Iterator<Item = Entity> + '_ {
         self.spawned
             .iter()
+            .chain(
+                self.head_parts
+                    .iter()
+                    .filter(|(_, skinned)| *skinned)
+                    .map(|(entity, _)| entity),
+            )
             .chain(self.worn.iter().flat_map(|(_, entities)| entities))
             .copied()
     }
@@ -718,27 +745,26 @@ fn spawn_body(
             material,
         );
     }
-    if let Some((head, _)) = head {
-        for (part, mesh, triangles) in &head.skin {
-            let material = skin.as_ref().or_else(|| {
-                body.parts
-                    .iter()
-                    .find(|drawable| matches!(drawable.part.shown, Shown::Uncovered(_)))
-                    .map(|drawable| &drawable.material)
-            });
-            if let Some(material) = material {
-                spawn(commands, part, mesh, *triangles, material);
-            }
-        }
-        for drawable in &head.parts {
-            spawn(
-                commands,
-                &drawable.part,
-                &drawable.mesh,
-                drawable.triangles,
-                &drawable.material,
-            );
-        }
+    let head_skin = skin.clone().or_else(|| {
+        body.parts
+            .iter()
+            .find(|drawable| matches!(drawable.part.shown, Shown::Uncovered(_)))
+            .map(|drawable| drawable.material.clone())
+    });
+    let drawn = head.map(|(head, _)| {
+        spawn_head(
+            commands,
+            head,
+            head_skin.as_ref(),
+            root,
+            (&joints, &body.inverse_bindposes),
+            leveled,
+        )
+    });
+    if let Some(drawn) = &drawn {
+        face = drawn.face.or(face);
+        eyelash_entity = drawn.lashes.or(eyelash_entity);
+        shown.extend(drawn.shown.iter().copied());
     }
     let levels = leveled.then(|| {
         let levels = spawn_levels(commands, body, &joints, &distant, root);
@@ -770,7 +796,174 @@ fn spawn_body(
         levels,
         body: body_id,
         head: head.map(|(_, id)| id),
+        drawn_head: head.map(|(_, id)| id),
+        head_parts: drawn.map(|drawn| drawn.parts).unwrap_or_default(),
+        head_skin,
         tint: Vec3::ONE,
+    }
+}
+
+/// A head's entities, as [`spawn_head`] spawned them.
+struct DrawnHead {
+    /// Each entity, and whether it is skinned under the root.
+    parts: Vec<(Entity, bool)>,
+    /// The skin that carries the face's shapes.
+    face: Option<Entity>,
+    /// The lashes.
+    lashes: Option<Entity>,
+    /// The cuts of hair, and when each is shown.
+    shown: Vec<(Entity, Shown)>,
+}
+
+/// Spawns `head` on a person under `root`: its skin drawn in `skin`, and its face's parts
+/// and hair in their own materials.
+fn spawn_head(
+    commands: &mut Commands,
+    head: &HeadAsset,
+    skin: Option<&AnyMaterial>,
+    root: Entity,
+    (joints, inverse_bindposes): (&[Entity], &Handle<SkinnedMeshInverseBindposes>),
+    leveled: bool,
+) -> DrawnHead {
+    let mut drawn = DrawnHead {
+        parts: Vec::new(),
+        face: None,
+        lashes: None,
+        shown: Vec::new(),
+    };
+    let skins = head.skin.iter().filter_map(|(part, mesh, triangles)| {
+        skin.map(|material| (part, mesh, *triangles, material))
+    });
+    let parts = head.parts.iter().map(|drawable| {
+        (
+            &drawable.part,
+            &drawable.mesh,
+            drawable.triangles,
+            &drawable.material,
+        )
+    });
+    for (part, mesh, triangles, material) in skins.chain(parts) {
+        let entity = spawn_part(
+            commands,
+            (part, mesh, triangles),
+            material,
+            root,
+            joints,
+            inverse_bindposes,
+            leveled,
+        );
+        match part.role {
+            PartRole::Body => drawn.face = Some(entity),
+            PartRole::Lashes => drawn.lashes = Some(entity),
+            PartRole::Other => {}
+        }
+        if part.shown != Shown::Always {
+            drawn.shown.push((entity, part.shown));
+        }
+        drawn
+            .parts
+            .push((entity, part.attach == CookedAttach::Skin));
+    }
+    drawn
+}
+
+/// What `worn` covers of the body and the cut of hair it asks for, of the garments that
+/// fit `fit`.
+fn covered_by(
+    worn: impl Iterator<Item = AssetId<GarmentAsset>>,
+    garments: &Assets<GarmentAsset>,
+    fit: u64,
+) -> (BodyRegionMask, HairClipMode) {
+    let mut covers = BodyRegionMask::NONE;
+    let mut hair = HairClipMode::Full;
+    for garment in worn.filter_map(|id| garments.get(id)) {
+        if garment.fits() == fit {
+            covers = covers.union(garment.covers());
+            hair = hair.combine(garment.hair());
+        }
+    }
+    (covers, hair)
+}
+
+/// Changes the head each spawned person is drawn with to the one their [`CloseUp`] asks
+/// for, once it has loaded, and back to their own once it is taken off.
+pub(crate) fn swap_heads(
+    mut commands: Commands,
+    mut people: Query<
+        (Entity, &mut Wearing, &mut AshlarPerson, Option<&CloseUp>),
+        With<PersonSpawned>,
+    >,
+    heads: Res<Assets<HeadAsset>>,
+    garments: Res<Assets<GarmentAsset>>,
+    mut refused: Local<Vec<AssetId<HeadAsset>>>,
+) {
+    for (root, mut wearing, mut person, close) in &mut people {
+        let close = close.map(|close| close.0.id()).filter(|id| {
+            let Some(head) = heads.get(*id) else {
+                return false;
+            };
+            let fits = head.fits() == wearing.fit;
+            if !fits && !refused.contains(id) {
+                warn!("a close-up head cut for another body was not put on");
+                refused.push(*id);
+            }
+            fits
+        });
+        let wanted = close.or(wearing.head);
+        if wanted == wearing.drawn_head {
+            continue;
+        }
+        let Some(head) = wanted.and_then(|id| heads.get(id)) else {
+            continue;
+        };
+        let old: Vec<Entity> = wearing
+            .head_parts
+            .drain(..)
+            .map(|(entity, _)| entity)
+            .collect();
+        for entity in &old {
+            commands.entity(*entity).try_despawn();
+        }
+        wearing.shown.retain(|(entity, _)| !old.contains(entity));
+        let drawn = spawn_head(
+            &mut commands,
+            head,
+            wearing.head_skin.as_ref(),
+            root,
+            (&wearing.joints, &wearing.inverse_bindposes),
+            wearing.levels.is_some(),
+        );
+        let (covers, hair) = covered_by(
+            wearing.worn.iter().map(|(id, _)| *id),
+            &garments,
+            wearing.fit,
+        );
+        let cut = hair_cut(
+            wearing
+                .shown
+                .iter()
+                .chain(&drawn.shown)
+                .filter_map(|(_, shown)| match shown {
+                    Shown::Hair(clip) => Some(*clip),
+                    _ => None,
+                }),
+            hair,
+        );
+        for &(entity, shown) in &drawn.shown {
+            commands
+                .entity(entity)
+                .insert(if shows(shown, covers, cut) {
+                    Visibility::Inherited
+                } else {
+                    Visibility::Hidden
+                });
+        }
+        person.body_entity = drawn.face.unwrap_or(root);
+        person.eyelash_entity = drawn.lashes;
+        person.morph_names.clone_from(&head.morph_names);
+        wearing.shown.extend(drawn.shown.iter().copied());
+        wearing.head_parts = drawn.parts;
+        wearing.drawn_head = wanted;
     }
 }
 
