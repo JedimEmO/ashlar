@@ -86,7 +86,8 @@ impl AssetLoader for SceneLoader {
     ) -> Result<SceneAsset, SceneLoadError> {
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes).await?;
-        let script: Script = ron::de::from_bytes(&bytes)?;
+        let text = String::from_utf8_lossy(&bytes);
+        let script = Script::from_ron(&text)?;
         script.check()?;
         Ok(SceneAsset(script))
     }
@@ -292,7 +293,8 @@ impl ScenePlay {
     }
 
     /// Puts the clock at `seconds` and stops it there, for a still. The moment is the
-    /// script's at that time, whatever was played before it.
+    /// script's at that time, whatever was played before it. At or past the scene's
+    /// length it ends, and everybody is let go.
     pub const fn hold_at(&mut self, seconds: f32) {
         self.clock = seconds;
         self.paused = true;

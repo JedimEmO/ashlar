@@ -111,6 +111,9 @@ pub struct Actor {
     pub gait: Option<String>,
     /// Every clip they have, by name.
     pub clips: BTreeMap<String, ClipFacts>,
+    /// How high their eyes are above their feet, metres: what a look at them and a shot
+    /// of them aim at. [`EYES`](crate::EYES) is near enough for a grown person.
+    pub eyes: f32,
 }
 
 /// A line walked through points, and a heading along it that rounds the corners.

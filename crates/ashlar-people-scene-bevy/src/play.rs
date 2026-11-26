@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 
 use ashlar_people_bevy::{
-    Claims, CloseUp, Leaving, LookAt, Motion, PersonClips, PersonDrive, PersonFace, PersonFailed,
+    AshlarPerson, Claims, CloseUp, Leaving, LookAt, Motion, PersonClips, PersonDrive, PersonFace,
+    PersonFailed,
 };
 use ashlar_people_scene::{
     self as scene, Actor, ActorState, ClipFacts, Gaze, Script, Staged, Start,
@@ -66,9 +67,36 @@ fn start_of(drive: &PersonDrive) -> Start {
     }
 }
 
-/// Somebody as a scene casts them: how they stand, their walk and their clips. Their walk
-/// is the slowest of their looped clips that travel.
-fn actor_of(drive: &PersonDrive, clips: &PersonClips) -> Actor {
+/// How far above the bone of the head a person's eyes are, metres.
+const EYES_ABOVE_HEAD: f32 = 0.09;
+
+/// How high `person`'s eyes are above their feet: their head's bone, as they stand, and a
+/// little above it. A person with no skeleton has the scene's own guess.
+fn eyes_of(person: Entity, bodies: &Query<&AshlarPerson>, places: &Query<&GlobalTransform>) -> f32 {
+    let Ok(body) = bodies.get(person) else {
+        return scene::EYES;
+    };
+    let head = body
+        .bone_entities
+        .iter()
+        .find(|(name, _)| ashlar_people_bevy::known_bone_name(name) == "head")
+        .and_then(|(_, bone)| places.get(*bone).ok());
+    match (head, places.get(person)) {
+        (Some(head), Ok(root)) => {
+            let above = head.translation().y - root.translation().y + EYES_ABOVE_HEAD;
+            if (1.0..2.2).contains(&above) {
+                above
+            } else {
+                scene::EYES
+            }
+        }
+        _ => scene::EYES,
+    }
+}
+
+/// Somebody as a scene casts them: how they stand, their walk, their clips and how high
+/// their eyes are. Their walk is the slowest of their looped clips that travel.
+fn actor_of(drive: &PersonDrive, clips: &PersonClips, eyes: f32) -> Actor {
     let gait = clips
         .0
         .clips()
@@ -94,6 +122,7 @@ fn actor_of(drive: &PersonDrive, clips: &PersonClips) -> Actor {
                 )
             })
             .collect(),
+        eyes,
     }
 }
 
@@ -154,6 +183,7 @@ pub(crate) fn start_scenes<S: SceneStage>(
     server: Res<AssetServer>,
     mut plays: Query<(Entity, &mut ScenePlay)>,
     mut people: People,
+    (bodies, places): (Query<&AshlarPerson>, Query<&GlobalTransform>),
     mut events: MessageWriter<SceneEvent>,
     mut commands: Commands,
 ) {
@@ -213,7 +243,10 @@ pub(crate) fn start_scenes<S: SceneStage>(
             }
             match clips {
                 Some(clips) => {
-                    cast.insert(role.name.clone(), (person, actor_of(&drive, clips)));
+                    let eyes =
+                        person.map_or(scene::EYES, |person| eyes_of(person, &bodies, &places));
+                    debug!("a scene casts {} with their eyes {eyes:.2} m up", role.name);
+                    cast.insert(role.name.clone(), (person, actor_of(&drive, clips, eyes)));
                 }
                 None if given_up => {
                     if !role.optional {
@@ -427,7 +460,7 @@ pub(crate) fn play_scenes<S: SceneStage>(
             say(Happening::Cue(cue.clone()));
         }
         playing.heard = play.clock;
-        if play.clock >= playing.staged.length() && !play.paused {
+        if play.clock >= playing.staged.length() {
             let_go(playing, &play.claim, &mut people, &mut commands);
             say(Happening::Ended);
             play.phase = Phase::Over;

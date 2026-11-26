@@ -350,6 +350,14 @@ pub enum ScriptError {
 }
 
 impl Script {
+    /// Reads a script from RON, where a value that may be left out can be written without
+    /// `Some`: `Play(clip: "wave", for: 2.0)`.
+    pub fn from_ron(text: &str) -> Result<Self, ron::error::SpannedError> {
+        ron::Options::default()
+            .with_default_extension(ron::extensions::Extensions::IMPLICIT_SOME)
+            .from_str(text)
+    }
+
     /// Checks that everything the tracks and the shots name is there.
     pub fn check(&self) -> Result<(), ScriptError> {
         let mut names = Vec::new();

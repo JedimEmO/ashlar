@@ -65,7 +65,7 @@ const BRIDGE: &str = r#"(
 )"#;
 
 fn script() -> Script {
-    ron::from_str(BRIDGE).expect("the bridge scene reads")
+    Script::from_ron(BRIDGE).expect("the bridge scene reads")
 }
 
 const WALK_SPEED: f32 = 1.3;
@@ -103,6 +103,7 @@ fn actor(at: Vec3, facing: Vec2, motion: Motion) -> Actor {
         },
         gait: Some("walk".to_owned()),
         clips: clips(),
+        eyes: crate::EYES,
     }
 }
 
@@ -395,7 +396,7 @@ fn a_role_lost_partway_ends_there_and_the_others_carry_on_as_planned_up_to_it() 
 
 #[test]
 fn tracks_that_wait_for_each_other_are_refused() {
-    let script: Script = ron::from_str(
+    let script = Script::from_ron(
         r#"(
             roles: [(name: "a"), (name: "b")],
             tracks: {
@@ -427,7 +428,7 @@ fn a_look_and_a_face_come_on_by_degrees_and_a_line_moves_the_mouth() {
             staged.moment(*t, &OpenStage, 1.6).actors["day"]
                 .face
                 .iter()
-                .any(|(name, weight)| name == "jawOpen" && *weight > 0.05)
+                .any(|(name, weight)| name == "jawOpen" && *weight > 0.03)
         })
         .count();
     assert!(talking > 10, "{talking}");
@@ -470,4 +471,33 @@ fn a_look_and_a_face_come_on_by_degrees_and_a_line_moves_the_mouth() {
         panic!("waving");
     };
     assert_eq!(clip, "wave");
+}
+
+#[test]
+fn somebody_can_turn_to_face_one_who_is_waiting_for_them() {
+    let script = Script::from_ron(
+        r#"(
+            roles: [(name: "a"), (name: "b")],
+            marks: {"far": (at: (5.0, 0.0))},
+            tracks: {
+                "a": [Wait(Reached("b", "said")), Face(Role("b"))],
+                "b": [Walk(to: "far"), Face(Role("a")), Say(line: "Over here.", for: 1.0), Point("said")],
+            },
+        )"#,
+    )
+    .expect("reads");
+    let mut cast = BTreeMap::new();
+    cast.insert(
+        "a".to_owned(),
+        actor(Vec3::new(0.0, 0.0, 3.0), Vec2::Y, Motion::Rest),
+    );
+    cast.insert("b".to_owned(), actor(Vec3::ZERO, Vec2::X, Motion::Rest));
+    let staged = Staged::plan(&script, &cast, &BTreeMap::new(), &OpenStage).expect("it plans");
+    let end = staged.moment(staged.length(), &OpenStage, 1.6);
+    let towards = |from: &str, to: &str| {
+        let (one, other) = (&end.actors[from], &end.actors[to]);
+        let way = Vec2::new(other.at.x - one.at.x, other.at.z - one.at.z).normalize();
+        one.facing.angle_to(way).abs()
+    };
+    assert!(towards("a", "b") < 1e-3 && towards("b", "a") < 1e-3);
 }

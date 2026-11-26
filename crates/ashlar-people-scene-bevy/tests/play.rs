@@ -189,7 +189,7 @@ fn stage() -> Stage {
             Projection::Perspective(PerspectiveProjection::default()),
         ))
         .id();
-    let script: Script = ron::from_str(SCENE).expect("the scene reads");
+    let script = Script::from_ron(SCENE).expect("the scene reads");
     let script = app
         .world_mut()
         .resource_mut::<Assets<SceneAsset>>()
@@ -287,7 +287,7 @@ fn a_scene_takes_its_people_plays_through_and_gives_them_back_where_it_leaves_th
                     .app
                     .world()
                     .get::<PersonFace>(stage.day)
-                    .is_some_and(|face| face.weight("jawOpen") > 0.05),
+                    .is_some_and(|face| face.weight("jawOpen") > 0.03),
             );
         }
         if was_playing && !playing {

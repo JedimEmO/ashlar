@@ -3,13 +3,15 @@
 //!
 //! The mouth is not lip sync. It opens and closes on syllables drawn from the line's text,
 //! about four a second, in a few shapes: open, rounded, wide and closed. It reads as
-//! somebody talking from a few metres and not as the words.
+//! somebody talking from a few metres and not as the words. The jaw opens a fifth of the
+//! way at most: the teeth have no shapes of their own and do not drop with it, and the
+//! skin under the chin folds as `jawOpen` grows.
 
 use crate::script::Expression;
 
 /// The shapes an expression or a line moves. A head cooked for close-ups keeps these and
 /// no others; a person whose head has none of them shows nothing.
-pub const FACE_SHAPES: [&str; 29] = [
+pub const FACE_SHAPES: [&str; 26] = [
     "eyeBlinkLeft",
     "eyeBlinkRight",
     "eyeSquintLeft",
@@ -23,10 +25,7 @@ pub const FACE_SHAPES: [&str; 29] = [
     "browOuterUpRight",
     "cheekSquintLeft",
     "cheekSquintRight",
-    "noseSneerLeft",
-    "noseSneerRight",
     "jawOpen",
-    "mouthClose",
     "mouthFunnel",
     "mouthPucker",
     "mouthSmileLeft",
@@ -154,15 +153,15 @@ pub fn mouth(seed: u64, into: f32, lasts: f32) -> Vec<(String, f32)> {
     let amount = bump * ends;
     let kind = draw(seed, index * 3 + 1);
     let set: &[(&'static str, f32)] = if kind < 0.4 {
-        &[("jawOpen", 0.32), ("mouthLowerDown*", 0.15)]
+        &[("jawOpen", 0.2), ("mouthLowerDown*", 0.25)]
     } else if kind < 0.6 {
         &[
-            ("jawOpen", 0.18),
+            ("jawOpen", 0.12),
             ("mouthFunnel", 0.35),
             ("mouthPucker", 0.2),
         ]
     } else if kind < 0.85 {
-        &[("jawOpen", 0.16), ("mouthStretch*", 0.25)]
+        &[("jawOpen", 0.1), ("mouthStretch*", 0.25)]
     } else {
         &[("jawOpen", 0.03), ("mouthPress*", 0.35)]
     };
@@ -188,7 +187,7 @@ mod tests {
         let samples: Vec<f32> = (1..300_i16).map(|i| jaw(f32::from(i) * 0.01)).collect();
         let most = samples.iter().copied().fold(0.0, f32::max);
         let shut = samples.iter().filter(|w| **w < 0.02).count();
-        assert!(most > 0.15 && most <= 0.33, "{most}");
+        assert!(most > 0.1 && most <= 0.21, "{most}");
         assert!(shut > 10, "the mouth closes between syllables: {shut}");
         assert_eq!(mouth(seed, 1.3, 3.0), mouth(seed, 1.3, 3.0));
     }

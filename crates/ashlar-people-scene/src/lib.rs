@@ -7,7 +7,7 @@
 //! ```
 //! use ashlar_people_scene::Script;
 //!
-//! let script: Script = ron::from_str(r#"(
+//! let script = Script::from_ron(r#"(
 //!     roles: [(name: "day"), (name: "night")],
 //!     marks: {
 //!         "post": (at: (113.6, 65.7), facing: Some(90.0)),

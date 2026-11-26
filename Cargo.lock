@@ -3974,6 +3974,7 @@ dependencies = [
  "ashlar-people-bake",
  "ashlar-people-cast",
  "ashlar-people-life",
+ "ashlar-people-scene",
  "ashlar-people-wardrobe",
  "ashlar-showcase",
  "ashlar-terrain",
@@ -3991,7 +3992,9 @@ dependencies = [
  "ashlar-bevy",
  "ashlar-people-bevy",
  "ashlar-people-life-bevy",
+ "ashlar-people-scene-bevy",
  "bevy",
+ "ron",
 ]
 
 [[package]]

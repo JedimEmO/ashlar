@@ -36,14 +36,18 @@ const CENTRE: f32 = 0.08;
 /// `progress` of the way through its move, eased.
 pub(crate) fn frame(
     shot: &Shot,
-    poses: &BTreeMap<&str, (Vec3, Vec2)>,
+    poses: &BTreeMap<&str, (Vec3, Vec2, f32)>,
     mark_point: &dyn Fn(&str, f32) -> Option<Vec3>,
     aspect: f32,
     progress: f32,
     (index, into): (usize, f32),
 ) -> Option<View> {
     let fov = shot.fov.clamp(5.0, 120.0).to_radians();
-    let eyes = |role: &str| poses.get(role).map(|(feet, _)| *feet + Vec3::Y * EYES);
+    let eyes = |role: &str| {
+        poses
+            .get(role)
+            .map(|(feet, _, eyes)| *feet + Vec3::Y * *eyes)
+    };
     let flat = |v: Vec2| Vec3::new(v.x, 0.0, v.y);
     let (eye, target) = match &shot.frame {
         Frame::Fixed { from, lift, look } => {
@@ -56,7 +60,7 @@ pub(crate) fn frame(
             (eye, target)
         }
         Frame::CloseUp { on, side, distance } => {
-            let (_, facing) = poses.get(on.as_str())?;
+            let (_, facing, _) = poses.get(on.as_str())?;
             let head = eyes(on)?;
             // Turning anticlockwise in `[x, z]` turns from `+Z` to `-X`, a person's right.
             let towards = Vec2::from_angle(-side.to_radians()).rotate(*facing);
@@ -79,7 +83,7 @@ pub(crate) fn frame(
             };
             let middle = (one + other) * 0.5 - Vec3::Y * (CENTRE + 0.25);
             let wide = (fov * 0.5).tan() * aspect.max(0.3);
-            let distance = ((apart * 0.5 + 0.7) / wide).max(2.0);
+            let distance = ((apart * 0.5 + 1.0) / wide).max(2.2);
             // A little round towards `a`'s side of the middle, so the two do not stand
             // flat to the lens.
             let off = turn(out, -along, 0.12);
@@ -95,7 +99,7 @@ pub(crate) fn frame(
                 Side::Left => -right,
             };
             (
-                over - flat(ahead) * 0.75 + flat(aside) * 0.36 + Vec3::Y * 0.1,
+                over - flat(ahead) * 0.95 + flat(aside) * 0.5 + Vec3::Y * 0.06,
                 face - Vec3::Y * CENTRE,
             )
         }

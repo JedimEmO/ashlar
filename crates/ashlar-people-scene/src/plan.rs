@@ -214,9 +214,10 @@ struct Track {
     seen: Vec<(f32, bool)>,
     looks: Vec<(f32, LookTo)>,
     faces: Vec<(f32, Option<Expression>)>,
-    lines: Vec<(f32, f32, u64)>,
+    lines: Vec<(f32, f32, u64, String)>,
     points: BTreeMap<String, f32>,
     base: f32,
+    eyes: f32,
     lost: Option<f32>,
     end: f32,
 }
@@ -439,6 +440,7 @@ impl Staged {
                     lines: Vec::new(),
                     points: BTreeMap::new(),
                     base: 0.0,
+                    eyes: actor.map_or(EYES, |actor| actor.eyes),
                     lost: lost.get(&role.name).copied(),
                     end: 0.0,
                 },
@@ -547,7 +549,7 @@ impl Staged {
                     Beat::Face(Target::Role(other)) => {
                         match cursors.iter().position(|c| c.name == *other) {
                             Some(j) if cursors[j].actor.is_none() => Some(None),
-                            Some(j) if cursors[j].done || cursors[j].t >= t => {
+                            Some(j) if cursors[j].done || still_until(&cursors, j) >= t => {
                                 Some(Some(pose_of(&cursors[j], t).0))
                             }
                             _ => None,
@@ -721,6 +723,19 @@ impl Staged {
         self.tracks.get(role)?.points.get(point).copied()
     }
 
+    /// The lines being said at `t`: who says each and what it is, in the order of the
+    /// roles' names.
+    pub fn said(&self, t: f32) -> impl Iterator<Item = (&str, &str)> {
+        self.tracks.iter().flat_map(move |(role, track)| {
+            track
+                .lines
+                .iter()
+                .filter(move |(start, lasts, ..)| t >= *start && t < start + lasts)
+                .filter(move |_| track.lost.is_none_or(|lost| t < lost))
+                .map(move |(.., line)| (role.as_str(), line.as_str()))
+        })
+    }
+
     /// The cues after `from` and up to `to`, in order.
     pub fn cues(&self, from: f32, to: f32) -> impl Iterator<Item = &(f32, Cue)> {
         self.cues
@@ -742,14 +757,14 @@ impl Staged {
         let t = t.max(0.0);
         let height = |track: &Track, at: Vec2| stage.ground(at).unwrap_or(track.base);
         // Where each is and which way they face, before anything that looks at them.
-        let poses: BTreeMap<&str, (Vec3, Vec2)> = self
+        let poses: BTreeMap<&str, (Vec3, Vec2, f32)> = self
             .tracks
             .iter()
             .map(|(name, track)| {
                 let (at, facing) = track.pose(t);
                 (
                     name.as_str(),
-                    (Vec3::new(at.x, height(track, at), at.y), facing),
+                    (Vec3::new(at.x, height(track, at), at.y), facing, track.eyes),
                 )
             })
             .collect();
@@ -760,15 +775,15 @@ impl Staged {
             })
         };
         let view = self.view(t, &poses, &mark_point, aspect);
-        let point_of = |look: &LookTo, own: (Vec3, Vec2)| -> Vec3 {
-            let ahead = own.0 + Vec3::new(own.1.x, 0.0, own.1.y) * 4.0 + Vec3::Y * EYES;
+        let point_of = |look: &LookTo, own: (Vec3, Vec2, f32)| -> Vec3 {
+            let ahead = own.0 + Vec3::new(own.1.x, 0.0, own.1.y) * 4.0 + Vec3::Y * own.2;
             match look {
                 LookTo::Start(gaze) => gaze.at,
                 LookTo::Ahead => ahead,
                 LookTo::At(Target::Mark(mark)) => mark_point(mark, EYES).unwrap_or(ahead),
                 LookTo::At(Target::Role(role)) => poses
                     .get(role.as_str())
-                    .map_or(ahead, |(feet, _)| *feet + Vec3::Y * EYES),
+                    .map_or(ahead, |(feet, _, eyes)| *feet + Vec3::Y * *eyes),
                 LookTo::At(Target::Camera) => view.as_ref().map_or(ahead, |view| view.eye),
             }
         };
@@ -848,7 +863,7 @@ impl Staged {
                 *weights.entry(name).or_default() += weight * (1.0 - share);
             }
         }
-        for &(start, lasts, seed) in &track.lines {
+        for &(start, lasts, seed, _) in &track.lines {
             if t > start && t < start + lasts {
                 for (name, weight) in face::mouth(seed, t - start, lasts) {
                     *weights.entry(name).or_default() += weight;
@@ -866,7 +881,7 @@ impl Staged {
     fn view(
         &self,
         t: f32,
-        poses: &BTreeMap<&str, (Vec3, Vec2)>,
+        poses: &BTreeMap<&str, (Vec3, Vec2, f32)>,
         mark_point: &dyn Fn(&str, f32) -> Option<Vec3>,
         aspect: f32,
     ) -> Option<View> {
@@ -898,6 +913,22 @@ fn pose_of(cursor: &Cursor<'_>, t: f32) -> (Vec2, Vec2) {
     } else {
         cursor.track.pose(t)
     }
+}
+
+/// How far a track has its person where they are: as far as it has got, or, while it
+/// waits for another to reach a point, as far as that other has got, since the point
+/// comes no earlier.
+fn still_until(cursors: &[Cursor<'_>], at: usize) -> f32 {
+    let cursor = &cursors[at];
+    if let Some(Beat::Wait(Until::Reached(role, point))) = cursor.beats.get(cursor.next)
+        && let Some(other) = cursors.iter().find(|other| other.name == *role)
+        && other.actor.is_some()
+        && !other.track.points.contains_key(point)
+        && other.track.lost.is_none()
+    {
+        return cursor.t.max(other.t);
+    }
+    cursor.t
 }
 
 /// When something that lasts `until` from `t` ends, if the other tracks have got far
@@ -1059,7 +1090,10 @@ fn step(
                     lasts: *lasts,
                 },
             );
-            cursor.track.lines.push((t, *lasts, face::seed_of(line)));
+            cursor
+                .track
+                .lines
+                .push((t, *lasts, face::seed_of(line), line.clone()));
             let kind = Kind::Stand {
                 at: cursor.at,
                 facing: cursor.facing,
