@@ -37,8 +37,8 @@ pub const MAX_MORPH_TARGETS: usize = 256;
 pub use eval::{
     BakedMesh, BodyCollider, EvalError, EyeAnchor, FittedBone, FittedSkeleton, GeneratedCharacter,
     RuntimeMorphTarget, SocketTable, SolvedSocket, compute_mikktspace_tangents,
-    compute_smooth_normals, crosses_uv_seam, generate_character, normalize_weights,
-    seam_density_bound,
+    compute_smooth_normals, crosses_uv_seam, generate_character, generate_character_with_head,
+    normalize_weights, seam_density_bound,
 };
 pub use mask::{BodyRegion, BodyRegionMask, HairClipMode};
 pub use material::{MaterialBinding, MaterialParam, PbrFallback};
@@ -127,6 +127,54 @@ mod tests {
             fitted.deformed_canonical_positions[0].z - rest.deformed_canonical_positions[0].z
                 > 0.01
         );
+    }
+
+    #[test]
+    fn another_persons_head_moves_the_head_and_neck_and_nothing_of_the_body() {
+        let pack = build_synthetic_pack();
+        let body = CharacterSpec::default();
+        let mut head = CharacterSpec::random(7);
+        head.phenotype.sex = -0.9;
+        head.phenotype.weight = 0.8;
+        let plain = generate_character(&pack, &body, BodyRegionMask::NONE).expect("the body");
+        let own = generate_character_with_head(&pack, &body, &body, BodyRegionMask::NONE)
+            .expect("the body with its own head");
+        assert_eq!(
+            own.deformed_canonical_positions,
+            plain.deformed_canonical_positions
+        );
+        let theirs = generate_character_with_head(&pack, &body, &head, BodyRegionMask::NONE)
+            .expect("the body with another head");
+        for (a, b) in plain.skeleton.bones.iter().zip(&theirs.skeleton.bones) {
+            assert_eq!(a.world_position, b.world_position, "{}", a.name);
+        }
+        assert_eq!(theirs.spec.appearance, head.appearance);
+        assert_eq!(theirs.spec.phenotype.height_m, body.phenotype.height_m);
+        let mut in_head = vec![false; pack.mesh.positions.len()];
+        let mut on_body = in_head.clone();
+        for (quad, region) in pack.mesh.quads.iter().zip(&pack.mesh.face_regions) {
+            for &vertex in quad {
+                if BodyRegionMask::HEAD_AND_NECK.contains(*region) {
+                    in_head[vertex as usize] = true;
+                } else {
+                    on_body[vertex as usize] = true;
+                }
+            }
+        }
+        let mut moved = 0.0_f32;
+        for (vertex, (a, b)) in plain
+            .deformed_canonical_positions
+            .iter()
+            .zip(&theirs.deformed_canonical_positions)
+            .enumerate()
+        {
+            if on_body[vertex] {
+                assert_eq!(a, b, "vertex {vertex} of the body or the neck's edge moved");
+            } else if in_head[vertex] {
+                moved = moved.max(a.distance(*b));
+            }
+        }
+        assert!(moved > 0.002, "the head moved only {moved} m");
     }
 
     #[test]

@@ -242,32 +242,53 @@ const TEETH_RECESS_M: f32 = 0.002;
 /// Share of `face.eye_size_incr` applied when `FaceSculptSpec::eye_size` is 0.
 const NEUTRAL_EYE_SIZE: f32 = 0.3;
 
+/// How far up the neck past the first ring of vertices from where it meets the shoulders,
+/// in metres, another person's head leaves the body's neck as it is, so the edge and the
+/// normals along it are the body's.
+const NECK_HELD_M: f32 = 0.015;
+
+/// How far up the neck another person's head has its own shape whole: about the line of
+/// the jaw at the front and the base of the skull behind.
+const NECK_FREE_M: f32 = 0.07;
+
 /// Bake a [`CharacterSpec`] against `pack`, culling faces matching `hidden_regions`.
-#[allow(clippy::too_many_lines)]
 pub fn generate_character(
     pack: &BodyPack,
     spec: &CharacterSpec,
     hidden_regions: BodyRegionMask,
 ) -> Result<GeneratedCharacter, EvalError> {
-    let cm = &pack.mesh;
-    let v_count = cm.positions.len();
-    if cm.uvs.len() != v_count
-        || cm.joint_indices.len() != v_count
-        || cm.joint_weights.len() != v_count
-    {
-        return Err(EvalError::InvalidCanonicalMesh(
-            "vertex attribute arrays have unequal lengths".into(),
-        ));
-    }
-    if cm.quads.len() != cm.face_regions.len() {
-        return Err(EvalError::InvalidCanonicalMesh(
-            "quad count does not match face_regions count".into(),
-        ));
-    }
-    if pack.bones.len() > MAX_JOINTS {
-        return Err(EvalError::TooManyBones(pack.bones.len()));
-    }
+    generate(pack, spec, None, hidden_regions)
+}
 
+/// Bake the body `body` describes with the head of the person `head` describes on it.
+///
+/// The head and the neck, [`BodyRegionMask::HEAD_AND_NECK`], are the shape `head` gives
+/// them at the body's height, with the teeth, the tongue and the eyes in it, set where the
+/// body's head is. Down the neck that shape gives way to the body's, which it is wholly
+/// where the neck meets the shoulders: the vertices there, and the normals and tangents
+/// of the skin along that edge, are the body's own. The rest of the body, the skeleton,
+/// the sockets and the colliders are what [`generate_character`] makes of `body`, so
+/// anything cut for that body fits.
+///
+/// The result's `spec` is `head`'s, at the body's height and with its rig and detail,
+/// so the maps made from it are the head's person's.
+///
+/// # Errors
+///
+/// As [`generate_character`].
+pub fn generate_character_with_head(
+    pack: &BodyPack,
+    body: &CharacterSpec,
+    head: &CharacterSpec,
+    hidden_regions: BodyRegionMask,
+) -> Result<GeneratedCharacter, EvalError> {
+    generate(pack, body, Some(head), hidden_regions)
+}
+
+/// The rest positions `spec` gives the pack's vertices, standing on the ground at its
+/// height, and the scale that height took.
+fn deform(pack: &BodyPack, spec: &CharacterSpec) -> (Vec<Vec3>, f32) {
+    let cm = &pack.mesh;
     // 1. Evaluate identity morphs (plus explicit resting sculpt_overrides) into deformed positions.
     let mut deformed = cm.positions.clone();
     let weights = resolve_identity_weights(spec);
@@ -297,11 +318,173 @@ pub fn generate_character(
         normalize_height_and_ground(&mut deformed, &cm.quads, spec.phenotype.height_m);
 
     crate::figure::fit_missing_targets(pack, spec, &mut deformed);
+    (deformed, height_scale)
+}
 
-    // 4. Solve landmark-driven skeleton, sockets, colliders, and eye anchors.
+/// Puts the head and neck `theirs` gives the pack's vertices onto `deformed`, with their
+/// head where `deformed` has its own, giving way down the neck to `deformed` as it is.
+/// Returns how much of each vertex is the head's, as [`head_reach`] has it.
+fn put_head(pack: &BodyPack, deformed: &mut [Vec3], theirs: &CharacterSpec) -> Vec<f32> {
+    let (shape, _) = deform(pack, theirs);
+    let shift = pack
+        .bones
+        .iter()
+        .find(|bone| bone.name == "head")
+        .map_or(Vec3::ZERO, |bone| {
+            bone.head.evaluate(&shape) - bone.head.evaluate(deformed)
+        });
+    let reach = head_reach(pack, deformed);
+    for ((position, theirs), reach) in deformed.iter_mut().zip(&shape).zip(&reach) {
+        if *reach > 0.0 {
+            *position += (*theirs - shift - *position) * *reach;
+        }
+    }
+    reach
+}
+
+/// How much each of the pack's vertices is the head's: 0 on the body, along the edge where
+/// the neck meets it and on the ring next to that, rising to 1 by [`NECK_FREE_M`] up the
+/// neck, measured over the skin. A vertex on no face of the skin, a tooth or an eye, is
+/// as much the head's as the nearest that is.
+fn head_reach(pack: &BodyPack, positions: &[Vec3]) -> Vec<f32> {
+    use std::{cmp::Reverse, collections::BinaryHeap};
+
+    let cm = &pack.mesh;
+    let count = positions.len();
+    let mut in_head = vec![false; count];
+    let mut on_body = vec![false; count];
+    let mut edges: Vec<Vec<u32>> = vec![Vec::new(); count];
+    for (quad, region) in cm.quads.iter().zip(&cm.face_regions) {
+        let head = BodyRegionMask::HEAD_AND_NECK.contains(*region);
+        let corners: &[u32] = if quad[2] == quad[3] {
+            &quad[..3]
+        } else {
+            &quad[..]
+        };
+        for (at, &vertex) in corners.iter().enumerate() {
+            let Some(slot) = in_head.get_mut(vertex as usize) else {
+                continue;
+            };
+            if head {
+                *slot = true;
+                let next = corners[(at + 1) % corners.len()];
+                if (next as usize) < count {
+                    edges[vertex as usize].push(next);
+                    edges[next as usize].push(vertex);
+                }
+            } else {
+                on_body[vertex as usize] = true;
+            }
+        }
+    }
+
+    // Distances over the head's skin from the edge it shares with the body and the ring of
+    // vertices next to it, which stay where they are: the normals along the edge are
+    // made of the faces on either side of it.
+    let mut distance = vec![f32::INFINITY; count];
+    let mut queue = BinaryHeap::new();
+    for vertex in 0..count {
+        if in_head[vertex] && on_body[vertex] {
+            for &held in std::iter::once(&(vertex as u32)).chain(&edges[vertex]) {
+                if distance[held as usize] > 0.0 {
+                    distance[held as usize] = 0.0;
+                    queue.push(Reverse((0_u32, held)));
+                }
+            }
+        }
+    }
+    while let Some(Reverse((bits, vertex))) = queue.pop() {
+        let here = f32::from_bits(bits);
+        if here > distance[vertex as usize] {
+            continue;
+        }
+        for &next in &edges[vertex as usize] {
+            let there = here + positions[vertex as usize].distance(positions[next as usize]);
+            if there < distance[next as usize] {
+                distance[next as usize] = there;
+                queue.push(Reverse((there.to_bits(), next)));
+            }
+        }
+    }
+    let mut reach: Vec<f32> = (0..count)
+        .map(|vertex| {
+            if !in_head[vertex] || on_body[vertex] {
+                return 0.0;
+            }
+            let t =
+                ((distance[vertex] - NECK_HELD_M) / (NECK_FREE_M - NECK_HELD_M)).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        })
+        .collect();
+
+    // The teeth, the tongue and the eyes follow the skin nearest them.
+    let skin: Vec<usize> = (0..count)
+        .filter(|&vertex| in_head[vertex] || on_body[vertex])
+        .collect();
+    for vertex in 0..count {
+        if in_head[vertex] || on_body[vertex] {
+            continue;
+        }
+        let here = positions[vertex];
+        if let Some(&nearest) = skin.iter().min_by(|&&a, &&b| {
+            positions[a]
+                .distance_squared(here)
+                .total_cmp(&positions[b].distance_squared(here))
+        }) {
+            reach[vertex] = reach[nearest];
+        }
+    }
+    reach
+}
+
+#[allow(clippy::too_many_lines)]
+fn generate(
+    pack: &BodyPack,
+    spec: &CharacterSpec,
+    head: Option<&CharacterSpec>,
+    hidden_regions: BodyRegionMask,
+) -> Result<GeneratedCharacter, EvalError> {
+    let cm = &pack.mesh;
+    let v_count = cm.positions.len();
+    if cm.uvs.len() != v_count
+        || cm.joint_indices.len() != v_count
+        || cm.joint_weights.len() != v_count
+    {
+        return Err(EvalError::InvalidCanonicalMesh(
+            "vertex attribute arrays have unequal lengths".into(),
+        ));
+    }
+    if cm.quads.len() != cm.face_regions.len() {
+        return Err(EvalError::InvalidCanonicalMesh(
+            "quad count does not match face_regions count".into(),
+        ));
+    }
+    if pack.bones.len() > MAX_JOINTS {
+        return Err(EvalError::TooManyBones(pack.bones.len()));
+    }
+
+    // 1 to 3. Identity morphs, asymmetry, height and the figure's own fit.
+    let (mut deformed, height_scale) = deform(pack, spec);
+
+    // 4. Solve landmark-driven skeleton, sockets, colliders, and eye anchors. The skeleton
+    //    is the body's, whoever's head it carries; the eyes are where the head has them.
     let skeleton = fit_skeleton(pack, &deformed);
     let sockets = fit_sockets(pack, &deformed, &skeleton);
     let colliders = fit_colliders(pack, &deformed, &skeleton);
+    // With another's head, the body as it is and how much of each vertex is the head's.
+    let mut kept = None;
+    let spec = &match head {
+        Some(head) if head != spec => {
+            let mut theirs = head.clone();
+            theirs.phenotype.height_m = spec.phenotype.height_m;
+            theirs.rig = spec.rig;
+            theirs.lod = spec.lod;
+            let reach = put_head(pack, &mut deformed, &theirs);
+            kept = Some((reach, generate(pack, spec, None, hidden_regions)?));
+            theirs
+        }
+        _ => spec.clone(),
+    };
     let eyes = pack
         .eyes
         .as_ref()
@@ -423,7 +606,39 @@ pub fn generate_character(
         }
     }
 
-    let tangents = compute_mikktspace_tangents(&new_positions, &normals, &new_uvs, &indices);
+    let mut tangents = compute_mikktspace_tangents(&new_positions, &normals, &new_uvs, &indices);
+
+    // Where another's head leaves the body as it is, the skin is the body's in every
+    // respect: MikkTSpace weighs more than the faces round a vertex, so its tangents are
+    // taken from the body as it is, and its normals with them.
+    if let Some((reach, plain)) = &kept {
+        let key = |p: Vec3, uv: Vec2| [p.x, p.y, p.z, uv.x, uv.y].map(f32::to_bits);
+        let body = &plain.body_mesh;
+        let mut as_it_is = std::collections::HashMap::new();
+        for (vertex, (&p, &uv)) in body.positions.iter().zip(&body.uvs).enumerate() {
+            as_it_is
+                .entry(key(p, uv))
+                .or_insert((body.normals[vertex], body.tangents[vertex]));
+        }
+        let held_at = |canonical: u32| reach.get(canonical as usize).is_some_and(|r| *r == 0.0);
+        for (vertex, &work) in new_to_old.iter().enumerate() {
+            let is_held = match &morph_sources {
+                None => held_at(work),
+                Some(sources) => match sources[work as usize] {
+                    MorphSource::Vertex(v) => held_at(v),
+                    MorphSource::Edge(a, b) => held_at(a) && held_at(b),
+                    MorphSource::Face(q) => q.iter().all(|&v| held_at(v)),
+                },
+            };
+            if let Some(&(normal, tangent)) = is_held
+                .then(|| as_it_is.get(&key(new_positions[vertex], new_uvs[vertex])))
+                .flatten()
+            {
+                normals[vertex] = normal;
+                tangents[vertex] = tangent;
+            }
+        }
+    }
 
     // 8. Transfer runtime Expression & Corrective morph targets onto surviving/subdivided vertices.
     let mut morph_targets = Vec::new();

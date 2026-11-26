@@ -125,6 +125,14 @@ impl BodyRegionMask {
         Self(BodyRegion::Pelvis.bit().0 | BodyRegion::ThighL.bit().0 | BodyRegion::ThighR.bit().0);
     /// Lower legs (shins).
     pub const LOWER_LEGS: Self = Self(BodyRegion::ShinL.bit().0 | BodyRegion::ShinR.bit().0);
+    /// The head and the neck: the scalp, the face, the ears and the neck, which is a
+    /// person's own on a body others share.
+    pub const HEAD_AND_NECK: Self = Self(
+        BodyRegion::Scalp.bit().0
+            | BodyRegion::Face.bit().0
+            | BodyRegion::Ears.bit().0
+            | BodyRegion::Neck.bit().0,
+    );
 
     /// Combine two masks (bitwise OR).
     #[must_use]
