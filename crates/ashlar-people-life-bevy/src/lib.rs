@@ -12,6 +12,10 @@
 //! stops for anybody in [`Presence`] who stands in their way, and catches up after,
 //! and a head turns to the eyes in it.
 //!
+//! A villager who is not spawned, because the game spawns people only near
+//! ([`PersonNear`](ashlar_people_bevy::PersonNear)), has where they are, which way they
+//! face and whether they are seen written all the same, and nothing else.
+//!
 //! A villager something else has [claimed](ashlar_people_bevy::Claims) is taken out of
 //! their plan where they stand, with [`Life::take`], and given back to it when the
 //! claim is released, with [`Life::give_back`]. They walk from where they were left to
@@ -167,7 +171,11 @@ impl<F: Footing> Plugin for LifePlugin<F> {
             .insert_resource(self.settings.clone())
             .add_systems(
                 Update,
-                (drive::learn_gait, drive::drive_villagers::<F>)
+                (
+                    drive::learn_gait,
+                    drive::drive_villagers::<F>,
+                    drive::place_away::<F>,
+                )
                     .chain()
                     .in_set(ashlar_people_bevy::DrivePeople::Write),
             );

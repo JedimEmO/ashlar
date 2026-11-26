@@ -11,10 +11,10 @@
 use ashlar_people::{
     BodyRegionMask, HairClipMode,
     cooked::{
-        BODY_EXTENSION, CookedAlpha, CookedBody, CookedBone, CookedClip, CookedDrawn, CookedError,
-        CookedGarment, CookedHead, CookedImage, CookedMaterial, CookedMesh, CookedPart,
-        CookedSocket, CookedStandard, GARMENT_EXTENSION, HEAD_EXTENSION, MapEncoding, MaterialKind,
-        PERSON_EXTENSION, PersonRecipe, Shown,
+        BODY_EXTENSION, CookedAlpha, CookedBody, CookedBone, CookedClip, CookedDistant,
+        CookedDrawn, CookedError, CookedGarment, CookedHead, CookedImage, CookedMaterial,
+        CookedMesh, CookedPart, CookedSocket, CookedStandard, GARMENT_EXTENSION, HEAD_EXTENSION,
+        MapEncoding, MaterialKind, PERSON_EXTENSION, PersonRecipe, Shown,
     },
 };
 use ashlar_people_anim::{Clip, ClipSet, Pose};
@@ -63,6 +63,11 @@ pub struct BodyAsset {
     pub(crate) inverse_bindposes: Handle<SkinnedMeshInverseBindposes>,
     pub(crate) clips: ClipSet,
     fit: u64,
+    /// The skin below the neck past street detail, a piece a region.
+    pub(crate) distant: Vec<CookedDistant>,
+    /// The base colour of the body's own skin, linear, which its pieces past street
+    /// detail are coloured in.
+    pub(crate) skin_base: Vec3,
 }
 
 impl BodyAsset {
@@ -96,10 +101,12 @@ pub struct HeadAsset {
     pub(crate) morph_names: Vec<String>,
     /// The face's parts and the hair, each with its own material.
     pub(crate) parts: Vec<Drawable>,
-    /// The skin of the head and the neck, with no material.
-    pub(crate) skin: Vec<(CookedPart, Handle<Mesh>)>,
+    /// The skin of the head and the neck, with no material, and its triangles.
+    pub(crate) skin: Vec<(CookedPart, Handle<Mesh>, u32)>,
     /// The person's colouring, which their skin is drawn in.
     pub(crate) tone: Option<SkinTone>,
+    /// The head past street detail.
+    pub(crate) distant: Vec<CookedDistant>,
 }
 
 impl HeadAsset {
@@ -127,6 +134,8 @@ pub struct GarmentAsset {
     covers: BodyRegionMask,
     hair: HairClipMode,
     pub(crate) parts: Vec<Drawable>,
+    /// The garment past street detail.
+    pub(crate) distant: Vec<CookedDistant>,
 }
 
 impl GarmentAsset {
@@ -161,6 +170,9 @@ pub(crate) struct Drawable {
     pub(crate) part: CookedPart,
     pub(crate) mesh: Handle<Mesh>,
     pub(crate) material: AnyMaterial,
+    /// The mesh's triangles, which are not to be read from the mesh once it is on the
+    /// GPU.
+    pub(crate) triangles: u32,
 }
 
 /// A handle to one of the people's materials, whichever shader it is.
@@ -256,6 +268,16 @@ impl AssetLoader for BodyLoader {
         for clip in body.clips.iter().filter_map(clip_of) {
             clips.insert(clip);
         }
+        let skin_base = body
+            .drawn
+            .parts
+            .iter()
+            .find(|part| matches!(part.shown, Shown::Uncovered(_)))
+            .and_then(|part| body.drawn.materials.get(part.material as usize))
+            .map_or(Vec3::ONE, |material| {
+                let [r, g, b, _] = material.base.base_color;
+                Vec3::new(r, g, b)
+            });
         Ok(BodyAsset {
             parts: drawables(body.drawn, context),
             bones: body.bones,
@@ -263,6 +285,8 @@ impl AssetLoader for BodyLoader {
             inverse_bindposes,
             clips,
             fit,
+            distant: body.distant,
+            skin_base,
         })
     }
 
@@ -302,11 +326,16 @@ impl AssetLoader for HeadLoader {
                 params: Vec4::from_array(params),
             })
         });
-        let meshes: Vec<Handle<Mesh>> = skin
+        let meshes: Vec<(Handle<Mesh>, u32)> = skin
             .meshes
             .iter()
             .enumerate()
-            .map(|(index, mesh)| context.add_labeled_asset(format!("skin{index}"), mesh_of(mesh)))
+            .map(|(index, mesh)| {
+                (
+                    context.add_labeled_asset(format!("skin{index}"), mesh_of(mesh)),
+                    triangles(mesh),
+                )
+            })
             .collect();
         Ok(HeadAsset {
             fits: head.fits,
@@ -316,11 +345,12 @@ impl AssetLoader for HeadLoader {
                 .parts
                 .into_iter()
                 .map(|part| {
-                    let mesh = meshes[part.mesh as usize].clone();
-                    (part, mesh)
+                    let (mesh, triangles) = meshes[part.mesh as usize].clone();
+                    (part, mesh, triangles)
                 })
                 .collect(),
             tone,
+            distant: head.distant,
         })
     }
 
@@ -353,6 +383,7 @@ impl AssetLoader for GarmentLoader {
             fits: garment.fits,
             covers: garment.covers,
             hair: garment.hair,
+            distant: garment.distant,
         })
     }
 
@@ -378,21 +409,35 @@ fn drawables(drawn: CookedDrawn, context: &mut LoadContext<'_>) -> Vec<Drawable>
             material_of(material, &images, &format!("material{index}"), context)
         })
         .collect();
-    let meshes: Vec<Handle<Mesh>> = drawn
+    let meshes: Vec<(Handle<Mesh>, u32)> = drawn
         .meshes
         .iter()
         .enumerate()
-        .map(|(index, mesh)| context.add_labeled_asset(format!("mesh{index}"), mesh_of(mesh)))
+        .map(|(index, mesh)| {
+            (
+                context.add_labeled_asset(format!("mesh{index}"), mesh_of(mesh)),
+                triangles(mesh),
+            )
+        })
         .collect();
     drawn
         .parts
         .into_iter()
-        .map(|part| Drawable {
-            mesh: meshes[part.mesh as usize].clone(),
-            material: materials[part.material as usize].clone(),
-            part,
+        .map(|part| {
+            let (mesh, triangles) = meshes[part.mesh as usize].clone();
+            Drawable {
+                mesh,
+                material: materials[part.material as usize].clone(),
+                triangles,
+                part,
+            }
         })
         .collect()
+}
+
+/// How many triangles a cooked mesh has.
+fn triangles(mesh: &CookedMesh) -> u32 {
+    u32::try_from(mesh.indices.len() / 3).unwrap_or(u32::MAX)
 }
 
 /// Every asset store a person's meshes, maps and materials go into, as one system parameter.

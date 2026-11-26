@@ -2,13 +2,15 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{CookedDrawn, CookedError, read};
+use super::{CookedDistant, CookedDrawn, CookedError, check_distant, read};
 use crate::{BodyRegionMask, HairClipMode};
 
 /// The first four bytes of a cooked garment.
 pub const GARMENT_MAGIC: [u8; 4] = *b"APGM";
 /// The version of the layout. A file of another version is refused.
-pub const GARMENT_VERSION: u32 = 1;
+///
+/// Up to version 1 a garment had no pieces for further off.
+pub const GARMENT_VERSION: u32 = 2;
 /// The extension a cooked garment is written under.
 pub const GARMENT_EXTENSION: &str = "garment";
 
@@ -32,6 +34,8 @@ pub struct CookedGarment {
     pub hair: HairClipMode,
     /// Its parts, skinned to the body's skeleton or hung from one of its bones.
     pub drawn: CookedDrawn,
+    /// It as drawn further off. Empty for a garment cooked to be drawn only near.
+    pub distant: Vec<CookedDistant>,
 }
 
 impl CookedGarment {
@@ -41,6 +45,7 @@ impl CookedGarment {
     ///
     /// [`CookedError::Index`] or [`CookedError::Map`] naming the first that does not.
     pub fn check(&self) -> Result<(), CookedError> {
+        check_distant(&self.distant, usize::from(self.bones))?;
         self.drawn.check(usize::from(self.bones))
     }
 

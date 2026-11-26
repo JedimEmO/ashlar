@@ -25,6 +25,7 @@ bevy = { workspace = true, features = [
     "bevy_core_pipeline",
 ] }
 glam.workspace = true
+meshopt.workspace = true
 ashlar-people = { workspace = true, features = ["encode"] }
 ashlar-people-bevy.workspace = true
 thiserror.workspace = true

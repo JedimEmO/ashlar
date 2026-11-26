@@ -332,6 +332,67 @@ fn index(what: &'static str, index: usize, len: usize) -> Result<(), CookedError
     }
 }
 
+/// A piece of a person drawn past street detail: what one or more parts of a body, a
+/// head or a garment come to further off, fewer triangles coloured at their vertices.
+///
+/// A person far off is drawn as one mesh of every piece they have that what they wear
+/// shows, merged when they are spawned or change their clothes, in one material for
+/// everybody. A piece holds a mesh for each level past street detail, nearest first, all
+/// skinned to the body's joints, a part that hung from a bone included.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CookedDistant {
+    /// When it is drawn, by what the person wears, as the parts it stands for are. A
+    /// piece of the skin stands for one region of it.
+    pub shown: Shown,
+    /// Whether it is the body's skin, coloured from the body's maps, and so drawn in the
+    /// person's colouring as the skin near is. A head's skin is coloured from its own
+    /// person's maps and is not.
+    pub skin: bool,
+    /// The piece at each level, nearest first. Each mesh has positions, normals, linear
+    /// colours and the joints and their weights, and no texture coordinates.
+    pub levels: Vec<CookedMesh>,
+}
+
+impl CookedDistant {
+    /// Checks that every level's indices point at its vertices and its joints at the
+    /// body's `bones`, and that every vertex has what the others have.
+    ///
+    /// # Errors
+    ///
+    /// [`CookedError::Index`] naming the first that does not.
+    pub fn check(&self, bones: usize) -> Result<(), CookedError> {
+        for mesh in &self.levels {
+            let vertices = mesh.positions.len();
+            for len in [
+                mesh.normals.len(),
+                mesh.colors.len(),
+                mesh.joint_indices.len(),
+                mesh.joint_weights.len(),
+            ] {
+                if len != vertices {
+                    return Err(CookedError::Index {
+                        what: "distant vertex",
+                        index: len,
+                        len: vertices,
+                    });
+                }
+            }
+            if let Some(&vertex) = mesh.indices.iter().max() {
+                index("distant vertex", vertex as usize, vertices)?;
+            }
+            if let Some(&joint) = mesh.joint_indices.iter().flatten().max() {
+                index("bone", usize::from(joint), bones)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Checks every piece of `distant` against `bones`.
+fn check_distant(distant: &[CookedDistant], bones: usize) -> Result<(), CookedError> {
+    distant.iter().try_for_each(|piece| piece.check(bones))
+}
+
 /// One bone of a cooked skeleton.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CookedBone {
@@ -762,6 +823,22 @@ mod tests {
         }
     }
 
+    fn distant() -> CookedDistant {
+        CookedDistant {
+            shown: Shown::Uncovered(BodyRegionMask::UPPER_LEGS),
+            skin: true,
+            levels: vec![CookedMesh {
+                positions: vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                normals: vec![[0.0, 0.0, 1.0]; 3],
+                colors: vec![[0.5, 0.4, 0.3, 1.0]; 3],
+                joint_indices: vec![[1, 0, 0, 0]; 3],
+                joint_weights: vec![[1.0, 0.0, 0.0, 0.0]; 3],
+                indices: vec![0, 1, 2],
+                ..CookedMesh::default()
+            }],
+        }
+    }
+
     fn body() -> CookedBody {
         CookedBody {
             bones: vec![
@@ -794,6 +871,7 @@ mod tests {
                 rotations: vec![[0.0, 0.0, 0.0, 1.0]; 4],
                 pelvis_offsets: vec![[0.0; 3]; 2],
             }],
+            distant: vec![distant()],
         }
     }
 
@@ -813,6 +891,7 @@ mod tests {
             covers: BodyRegionMask::UPPER_LEGS,
             hair: HairClipMode::Full,
             drawn,
+            distant: vec![distant()],
         }
     }
 
@@ -822,6 +901,7 @@ mod tests {
             bones: 2,
             morph_names: vec!["eyeBlinkLeft".into()],
             drawn: drawn(),
+            distant: vec![distant()],
         }
     }
 
@@ -978,6 +1058,21 @@ mod tests {
         assert!(matches!(
             head.check(),
             Err(CookedError::Index { what: "mesh", .. })
+        ));
+        let mut body = self::body();
+        body.distant[0].levels[0].joint_indices[2] = [7, 0, 0, 0];
+        assert!(matches!(
+            body.check(),
+            Err(CookedError::Index { what: "bone", .. })
+        ));
+        let mut garment = self::garment();
+        garment.distant[0].levels[0].colors.pop();
+        assert!(matches!(
+            garment.check(),
+            Err(CookedError::Index {
+                what: "distant vertex",
+                ..
+            })
         ));
     }
 

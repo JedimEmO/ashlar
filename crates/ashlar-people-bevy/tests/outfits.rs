@@ -7,22 +7,29 @@
 //! garment two people wear is held once, and a change of clothes adds and removes only the
 //! clothes, never leaving a frame with neither the old nor the new, and never touching the
 //! skeleton or the clip.
+//!
+//! Past street detail a person is one mesh a level, which two people alike share and a
+//! change of clothes changes; and a person spawned only near comes and goes with their
+//! distance, holding nothing while away and coming back in what they wore.
 
 use std::path::{Path, PathBuf};
 
 use ashlar_people::{
     BodyRegion, BodyRegionMask, HairClipMode,
     cooked::{
-        CookedAlpha, CookedAttach, CookedBody, CookedBone, CookedClip, CookedDrawn, CookedGarment,
-        CookedHead, CookedImage, CookedMaterial, CookedMesh, CookedPart, CookedStandard,
-        MapEncoding, MaterialKind, PartRole, PersonRecipe, Shown,
+        CookedAlpha, CookedAttach, CookedBody, CookedBone, CookedClip, CookedDistant, CookedDrawn,
+        CookedGarment, CookedHead, CookedImage, CookedMaterial, CookedMesh, CookedPart,
+        CookedStandard, MapEncoding, MaterialKind, PartRole, PersonRecipe, Shown,
     },
 };
 use ashlar_people_bevy::{
-    AshlarPerson, ClothMaterial, DressPlugin, Dressing, EyeMaterial, GarmentAsset, HairMaterial,
-    Outfit, PersonAnimation, PersonAsset, PersonFile, PersonSpawned, SkinMaterial,
+    AshlarPerson, ClothMaterial, DressPlugin, Dressing, DrivePlugin, EyeMaterial, GarmentAsset,
+    HairMaterial, Outfit, PeopleView, PersonAnimation, PersonAsset, PersonDrive, PersonFile,
+    PersonNear, PersonPart, PersonSpawned, PresencePlugin, PresenceSettings, SkinMaterial,
 };
-use bevy::{mesh::skinning::SkinnedMeshInverseBindposes, prelude::*};
+use bevy::{
+    ecs::relationship::RelationshipTarget, mesh::skinning::SkinnedMeshInverseBindposes, prelude::*,
+};
 
 fn standard(texture: Option<u32>) -> CookedStandard {
     CookedStandard {
@@ -68,6 +75,19 @@ fn triangle(x: f32, bone: u16) -> CookedMesh {
         joint_weights: vec![[1.0, 0.0, 0.0, 0.0]; 3],
         indices: vec![0, 1, 2],
         ..CookedMesh::default()
+    }
+}
+
+/// A piece past street detail: a triangle at `x` on `bone` at each of the two levels, in a
+/// grey of `shade`.
+fn far(shown: Shown, skin: bool, x: f32, bone: u16, shade: f32) -> CookedDistant {
+    let mut mesh = triangle(x, bone);
+    mesh.uvs.clear();
+    mesh.colors = vec![[shade, shade, shade, 1.0]; 3];
+    CookedDistant {
+        shown,
+        skin,
+        levels: vec![mesh.clone(), mesh],
     }
 }
 
@@ -146,6 +166,10 @@ fn body() -> CookedBody {
             rotations: vec![[0.0, 0.0, 0.0, 1.0]; 4],
             pelvis_offsets: vec![[0.0; 3]; 2],
         }],
+        distant: vec![
+            far(Shown::Uncovered(rest), true, 0.0, 0, 0.5),
+            far(Shown::Uncovered(legs), true, 0.2, 0, 0.5),
+        ],
     }
 }
 
@@ -207,6 +231,17 @@ fn head(fits: u64, tone: [f32; 4], skin: [f32; 4], hair: u8) -> CookedHead {
             ],
             images: vec![map(hair)],
         },
+        distant: vec![
+            far(
+                Shown::Uncovered(BodyRegionMask::HEAD_AND_NECK),
+                false,
+                0.0,
+                1,
+                tone[0],
+            ),
+            far(Shown::Hair(HairClipMode::Full), false, 0.4, 1, 0.1),
+            far(Shown::Hair(HairClipMode::UnderBrim), false, 0.6, 1, 0.1),
+        ],
     }
 }
 
@@ -229,6 +264,7 @@ fn garment(slot: &str, fits: u64, covers: BodyRegionMask, hair: HairClipMode) ->
             }],
             images: vec![map(u8::try_from(slot.len()).unwrap_or(1))],
         },
+        distant: vec![far(Shown::Always, false, 1.0, 0, 0.3)],
     }
 }
 
@@ -341,7 +377,7 @@ fn app(assets: &Path) -> App {
 }
 
 /// Runs the app until `done` holds, and fails after a few seconds of frames.
-fn run_until(app: &mut App, done: impl Fn(&mut World) -> bool) {
+fn run_until(app: &mut App, mut done: impl FnMut(&mut World) -> bool) {
     for _ in 0..2000 {
         app.update();
         if done(app.world_mut()) {
@@ -688,4 +724,271 @@ fn a_head_cut_for_another_body_is_not_put_on() {
     let animated = world.get::<AshlarPerson>(person).expect("a person");
     assert_eq!(animated.body_entity, person, "no face to drive");
     let _ = std::fs::remove_dir_all(assets);
+}
+
+/// The mesh of `person`'s level `name`, `far:mid`, `far:far` or `far:faint`, and its
+/// triangles, once they are dressed.
+fn level_of(world: &mut World, person: Entity, name: &str) -> Option<(AssetId<Mesh>, u32)> {
+    let mut pending = vec![person];
+    while let Some(entity) = pending.pop() {
+        if let Some(children) = world.get::<Children>(entity) {
+            pending.extend(children.iter());
+        }
+        if world
+            .get::<Name>(entity)
+            .is_some_and(|found| found.as_str() == name)
+        {
+            let mesh = world.get::<Mesh3d>(entity)?.0.id();
+            let part = world.get::<PersonPart>(entity)?;
+            return Some((mesh, part.triangles));
+        }
+    }
+    None
+}
+
+#[test]
+fn past_street_detail_a_person_is_one_mesh_and_two_alike_share_it() {
+    let assets = write_people("far-share");
+    let mut app = app(&assets);
+    let server = app.world().resource::<AssetServer>().clone();
+    let day = app
+        .world_mut()
+        .spawn(PersonFile(server.load("people/day-watch.person")))
+        .id();
+    let night = app
+        .world_mut()
+        .spawn(PersonFile(server.load("people/night-watch.person")))
+        .id();
+    let relief = app
+        .world_mut()
+        .spawn(PersonFile(server.load("people/night-watch.person")))
+        .id();
+    run_until(&mut app, |world| spawned(world, &[day, night, relief]));
+    app.update();
+    let world = app.world_mut();
+    let (day_mid, day_triangles) = level_of(world, day, "far:mid").expect("a mid level");
+    let (night_mid, _) = level_of(world, night, "far:mid").expect("a mid level");
+    let (relief_mid, _) = level_of(world, relief, "far:mid").expect("a mid level");
+    assert_eq!(
+        night_mid, relief_mid,
+        "one body, one head, one outfit: one mesh"
+    );
+    assert_ne!(day_mid, night_mid, "another head is another mesh");
+    // The skin not under the trousers, the head, the hair as it is uncut, the trousers
+    // and the coat: five pieces of a triangle each.
+    assert_eq!(day_triangles, 5);
+    let (far, _) = level_of(world, day, "far:far").expect("a far level");
+    let (faint, _) = level_of(world, day, "far:faint").expect("a far level with no shadow");
+    assert_eq!(far, faint, "the far level's two entities draw one mesh");
+    assert!(
+        world.resource::<Assets<StandardMaterial>>().iter().count() == 1,
+        "everybody past street detail is drawn in one material"
+    );
+    let _ = std::fs::remove_dir_all(assets);
+}
+
+#[test]
+fn a_change_of_clothes_is_seen_from_far_off_too() {
+    let assets = write_people("far-swap");
+    let mut app = app(&assets);
+    let server = app.world().resource::<AssetServer>().clone();
+    let person = app
+        .world_mut()
+        .spawn(PersonFile(server.load("people/day-watch.person")))
+        .id();
+    run_until(&mut app, |world| spawned(world, &[person]));
+    app.update();
+    let (before, triangles) = level_of(app.world_mut(), person, "far:mid").expect("a mid level");
+    assert_eq!(triangles, 5);
+    // The coat off, a hat and a cloak on: the hair is cut for the hat, and there is one
+    // garment more.
+    let outfit = {
+        let recipes = app.world().resource::<Assets<PersonAsset>>();
+        let day = recipes
+            .iter()
+            .next()
+            .map(|(_, recipe)| recipe.garments.clone())
+            .expect("the recipe");
+        Outfit(vec![
+            day[0].clone(),
+            server.load::<GarmentAsset>("people/watch.hat.garment"),
+            server.load::<GarmentAsset>("people/watch.cloak.garment"),
+        ])
+    };
+    app.world_mut().entity_mut(person).insert(outfit);
+    run_until(&mut app, |world| {
+        world.get::<Dressing>(person).is_none()
+            && level_of(world, person, "far:mid").is_some_and(|(mesh, _)| mesh != before)
+    });
+    let (hatted, triangles) = level_of(app.world_mut(), person, "far:mid").expect("a mid level");
+    assert_eq!(
+        triangles, 6,
+        "skin, head, hair under the hat, trousers, hat, cloak"
+    );
+    // The trousers off: the skin under them is drawn far off as it is near.
+    app.world_mut()
+        .entity_mut(person)
+        .get_mut::<Outfit>()
+        .expect("an outfit")
+        .0
+        .remove(0);
+    run_until(&mut app, |world| {
+        level_of(world, person, "far:mid")
+            .is_some_and(|(mesh, triangles)| mesh != hatted && triangles == 6)
+            && shown(&parts(world, person), "human_body_hips") == 1
+    });
+    let _ = std::fs::remove_dir_all(assets);
+}
+
+/// The app, with people spawned only near, seen from the origin.
+fn app_near(assets: &Path) -> App {
+    let mut app = app(assets);
+    app.add_plugins((DrivePlugin, PresencePlugin));
+    app.world_mut()
+        .spawn((PeopleView, GlobalTransform::IDENTITY, Transform::IDENTITY));
+    app
+}
+
+/// Somebody driven to stand at `x` metres along the ground, spawned only near.
+fn standing(app: &mut App, recipe: &str, x: f32) -> Entity {
+    app.world_mut()
+        .spawn((
+            PersonNear::new(recipe.to_owned()),
+            PersonDrive {
+                at: Vec3::new(x, 0.0, 0.0),
+                seen: true,
+                ..default()
+            },
+        ))
+        .id()
+}
+
+fn move_to(app: &mut App, person: Entity, x: f32) {
+    app.world_mut()
+        .get_mut::<PersonDrive>(person)
+        .expect("driven")
+        .at
+        .x = x;
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "a person who comes and goes, watched frame by frame"
+)]
+fn a_person_comes_when_near_goes_when_far_and_holds_nothing_while_away() {
+    let assets = write_people("near");
+    let mut app = app_near(&assets);
+    let person = standing(&mut app, "people/day-watch.person", 200.0);
+    for _ in 0..30 {
+        app.update();
+    }
+    let world = app.world_mut();
+    assert!(
+        world.get::<PersonFile>(person).is_none(),
+        "far: not asked for"
+    );
+    assert_eq!(loaded::<Mesh>(world), 0, "and nothing of theirs is held");
+    assert!(!world.get::<PersonNear>(person).expect("near").is_near());
+
+    // Between the two distances one who is away stays away.
+    move_to(&mut app, person, 85.0);
+    for _ in 0..10 {
+        app.update();
+    }
+    assert!(app.world().get::<PersonFile>(person).is_none());
+
+    // Within it they come, and are dressed.
+    move_to(&mut app, person, 10.0);
+    run_until(&mut app, |world| spawned(world, &[person]));
+    assert!(loaded::<Mesh>(app.world()) > 0);
+    // A hat on, in play.
+    let hat = server_of(&app).load::<GarmentAsset>("people/watch.hat.garment");
+    app.world_mut()
+        .get_mut::<Outfit>(person)
+        .expect("an outfit")
+        .0
+        .push(hat);
+    run_until(&mut app, |world| {
+        shown(&parts(world, person), "hat_piece") == 1 && world.get::<Dressing>(person).is_none()
+    });
+
+    // Between the two distances one who is near stays.
+    move_to(&mut app, person, 85.0);
+    for _ in 0..10 {
+        app.update();
+    }
+    assert!(app.world().get::<PersonSpawned>(person).is_some());
+
+    // Past it they go, and everything of theirs goes with them.
+    move_to(&mut app, person, 120.0);
+    run_until(&mut app, |world| {
+        world.get::<PersonSpawned>(person).is_none() && loaded::<Mesh>(world) == 0
+    });
+    let world = app.world_mut();
+    assert!(world.get::<PersonFile>(person).is_none());
+    assert!(world.get::<AshlarPerson>(person).is_none());
+    assert!(parts(world, person).is_empty(), "no part is left");
+    assert!(
+        world
+            .get::<Children>(person)
+            .is_none_or(RelationshipTarget::is_empty),
+        "no bone is left"
+    );
+    assert!(
+        world.get::<PersonDrive>(person).is_some(),
+        "the drive is the driver's"
+    );
+
+    // Back near, they are in their hat again.
+    move_to(&mut app, person, 5.0);
+    run_until(&mut app, |world| {
+        spawned(world, &[person]) && shown(&parts(world, person), "hat_piece") == 1
+    });
+    let _ = std::fs::remove_dir_all(assets);
+}
+
+#[test]
+fn one_not_seen_for_a_while_goes_and_a_crowd_comes_a_few_a_frame() {
+    let assets = write_people("crowd");
+    let mut app = app_near(&assets);
+    app.insert_resource(PresenceSettings {
+        unseen_for: 0.0,
+        per_frame: 2,
+        ..PresenceSettings::default()
+    });
+    let crowd: Vec<Entity> = (0..6)
+        .map(|index| {
+            #[allow(clippy::cast_precision_loss, reason = "six people")]
+            let x = 4.0 + index as f32;
+            standing(&mut app, "people/night-watch.person", x)
+        })
+        .collect();
+    let mut most = 0;
+    let mut before = 0;
+    run_until(&mut app, |world| {
+        let now = crowd
+            .iter()
+            .filter(|person| world.get::<PersonSpawned>(**person).is_some())
+            .count();
+        most = most.max(now - before);
+        before = now;
+        now == crowd.len()
+    });
+    assert!(most <= 2, "{most} came in one frame");
+
+    // Indoors, they go.
+    app.world_mut()
+        .get_mut::<PersonDrive>(crowd[0])
+        .expect("driven")
+        .seen = false;
+    run_until(&mut app, |world| {
+        world.get::<PersonSpawned>(crowd[0]).is_none()
+    });
+    assert!(app.world().get::<PersonSpawned>(crowd[1]).is_some());
+    let _ = std::fs::remove_dir_all(assets);
+}
+
+fn server_of(app: &App) -> AssetServer {
+    app.world().resource::<AssetServer>().clone()
 }

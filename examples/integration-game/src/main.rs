@@ -45,7 +45,12 @@
 //! `--flicker-ceiling N`, or on any change where no sun can land; it starts
 //! in `plain`, where the ceilings were measured, unless `--look` says
 //! another. `--time <dir>` times 300 frames of each into `<dir>/time.jsonl`;
-//! `--size WxH` draws them at another size. `--air off` takes the haze and
+//! `--size WxH` draws them at another size, and `--crowd N` stands N more
+//! people on the green and along the road to time a crowd. `--model
+//! NAME@X,Z,FACING` stands one more, a resident's recipe, where it says, and
+//! `--levels street|mid|far` draws everybody at that level of detail.
+//! `--near METRES` spawns people within that many metres of the camera, 90 by
+//! default, to watch them come and go. `--air off` takes the haze and
 //! every emitter away, for an A/B of what they cost. `--cascades
 //! COUNT,FIRST[,MAP[,DEPTH_BIAS,NORMAL_BIAS]]` tries other sun shadow
 //! cascades.
@@ -102,6 +107,24 @@ fn options() -> Options {
                 options.flicker_ceiling = arguments.next().and_then(|v| v.parse().ok());
             }
             "--time" => options.time = arguments.next().map(PathBuf::from),
+            "--crowd" => {
+                options.crowd = arguments.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+            }
+            "--model" => {
+                options.model = arguments
+                    .next()
+                    .and_then(|text| integration_game::crowd::Model::parse(&text));
+            }
+            "--near" => options.near = number(arguments.next()),
+            "--levels" => {
+                use ashlar_people_bevy::PersonLevel;
+                options.levels = match arguments.next().as_deref() {
+                    Some("street") => Some(PersonLevel::Street),
+                    Some("mid") => Some(PersonLevel::Mid),
+                    Some("far") => Some(PersonLevel::Far),
+                    _ => None,
+                };
+            }
             "--air" => options.air = arguments.next().as_deref() != Some("off"),
             "--cascades" => options.cascades = cascades(arguments.next()).or(options.cascades),
             "--size" => options.size = size(arguments.next()).or(options.size),
@@ -595,7 +618,20 @@ fn main() -> AppExit {
     ))
     .insert_resource(integration_game::air::AirOn(options.air));
     if options.time.is_some() {
-        app.add_plugins(bevy::render::diagnostic::RenderDiagnosticsPlugin);
+        app.add_plugins(bevy::render::diagnostic::RenderDiagnosticsPlugin)
+            .init_resource::<integration_game::people::PeopleDrawn>();
+    }
+    if options.crowd > 0 {
+        app.insert_resource(integration_game::people::Crowd(options.crowd));
+    }
+    if let Some(model) = options.model.clone() {
+        app.insert_resource(model);
+    }
+    if let Some(near) = options.near {
+        app.insert_resource(integration_game::people::near(near));
+    }
+    if let Some(level) = options.levels {
+        app.insert_resource(integration_game::people::only_at(level));
     }
     if let Some(name) = options.start_look() {
         let mut looks = app.world_mut().resource_mut::<look::Looks>();

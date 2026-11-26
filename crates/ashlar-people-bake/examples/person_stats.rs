@@ -17,7 +17,10 @@ use std::{env, fs, path::Path, process::ExitCode};
 
 use ashlar_people::{
     BodyRegionMask, HairClipMode,
-    cooked::{CookedBody, CookedDrawn, CookedGarment, CookedHead, CookedPart, PersonRecipe, Shown},
+    cooked::{
+        CookedBody, CookedDistant, CookedDrawn, CookedGarment, CookedHead, CookedPart,
+        PersonRecipe, Shown,
+    },
 };
 
 fn megabytes(bytes: usize) -> f64 {
@@ -140,6 +143,8 @@ fn stats(path: &Path) -> Result<(), String> {
             let mut worn = 0;
             let mut worn_parts = 0;
             let mut disk = body_bytes.len() + head_bytes.len();
+            let mut distant: Vec<CookedDistant> = body.distant.clone();
+            distant.extend(head.distant.iter().cloned());
             for garment in &recipe.garments {
                 let garment_bytes = read(&beside.join(garment))?;
                 disk += garment_bytes.len();
@@ -149,6 +154,7 @@ fn stats(path: &Path) -> Result<(), String> {
                 hair = hair.combine(garment.hair);
                 worn += triangles(&garment.drawn, |_| true);
                 worn_parts += garment.drawn.parts.len();
+                distant.extend(garment.distant);
             }
             let cut = head
                 .drawn
@@ -178,9 +184,33 @@ fn stats(path: &Path) -> Result<(), String> {
                 megabytes(disk),
                 drawn + headed + worn
             );
+            print_distant(&distant, covers, cut);
         }
     }
     Ok(())
+}
+
+/// What a recipe's mid and far meshes come to: the pieces its outfit shows, merged.
+fn print_distant(distant: &[CookedDistant], covers: BodyRegionMask, cut: Option<HairClipMode>) {
+    let shown_far = |piece: &&CookedDistant| match piece.shown {
+        Shown::Always => true,
+        Shown::Uncovered(regions) => covers.0 & regions.0 != regions.0,
+        Shown::Hair(clip) => Some(clip) == cut,
+    };
+    for (level, name) in ["mid", "far"].into_iter().enumerate() {
+        let (triangles, vertices) = distant
+            .iter()
+            .filter(shown_far)
+            .filter_map(|piece| piece.levels.get(level))
+            .fold((0, 0), |(t, v), mesh| {
+                (t + mesh.indices.len() / 3, v + mesh.positions.len())
+            });
+        println!(
+            "  {name} level: one mesh of {triangles} triangles and {vertices} vertices, \
+             merged from {} pieces",
+            distant.iter().filter(shown_far).count()
+        );
+    }
 }
 
 fn main() -> ExitCode {

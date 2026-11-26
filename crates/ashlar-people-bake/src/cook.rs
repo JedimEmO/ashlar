@@ -46,8 +46,13 @@ use bevy::{
 use thiserror::Error;
 
 use crate::{
-    CharacterMaterialStores, PeopleWorkshop, SimulatedCloth, SpawnedCharacter, workshop::Head,
+    CharacterMaterialStores, PeopleWorkshop, SimulatedCloth, SpawnedCharacter,
+    distant::{hair_as_cards, part_pieces, skin_pieces},
+    workshop::Head,
 };
+
+/// Every region of the skin.
+const ALL_REGIONS: u32 = (1 << 24) - 1;
 
 /// Why a person was not cooked.
 #[derive(Debug, Error)]
@@ -120,6 +125,14 @@ impl PeopleWorkshop {
         };
         let (world, spawned) = self.make(&equipped, Some(&head));
         let mut body = capture(&world, &spawned)?;
+        if self.detail().distant {
+            body.distant = skin_pieces(
+                &body.drawn,
+                &body.inverse_bindposes,
+                &equipped.character.body_regions,
+                BodyRegionMask(ALL_REGIONS & !BodyRegionMask::HEAD_AND_NECK.0),
+            );
+        }
         cut_skin(&mut body.drawn, &equipped.character.body_regions)?;
         body.drawn = body
             .drawn
@@ -164,8 +177,28 @@ impl PeopleWorkshop {
         };
         let (world, spawned) = self.make(&equipped, Some(&cut));
         let mut whole = capture(&world, &spawned)?;
+        let distant = self.detail().distant;
+        let ibp = whole.inverse_bindposes.clone();
+        // The head's maps are its person's own, so its skin is coloured as theirs already
+        // and is not drawn in their colouring again.
+        let mut far = if distant {
+            skin_pieces(
+                &whole.drawn,
+                &ibp,
+                &equipped.character.body_regions,
+                BodyRegionMask::HEAD_AND_NECK,
+            )
+        } else {
+            Vec::new()
+        };
+        for piece in &mut far {
+            piece.skin = false;
+        }
         cut_skin(&mut whole.drawn, &equipped.character.body_regions)?;
         mark_hair(&mut whole.drawn, HairClipMode::Full);
+        if distant {
+            far.extend(part_pieces(&whole.drawn, &ibp, |_| true, false));
+        }
         let tint = skin_tint(&body.appearance, &head.appearance);
         for part in &whole.drawn.parts {
             if part.name == HEAD_PIECE {
@@ -196,9 +229,13 @@ impl PeopleWorkshop {
                 .drawn
                 .only(|part| HAIR_PARTS.contains(&part.name.as_str()));
             mark_hair(&mut cut, clip);
+            if distant {
+                far.extend(part_pieces(&cut, &ibp, |_| true, false));
+            }
             drawn.append(cut);
         }
         self.near_parts(&mut drawn);
+        hair_as_cards(&mut far, &drawn);
 
         let morph_names = world
             .get::<AshlarPerson>(spawned.root)
@@ -209,6 +246,7 @@ impl PeopleWorkshop {
             bones: u16::try_from(whole.bones.len()).unwrap_or(u16::MAX),
             morph_names,
             drawn,
+            distant: far,
         })
     }
 
@@ -234,12 +272,16 @@ impl PeopleWorkshop {
         let bones = u16::try_from(dressed.bones.len()).unwrap_or(u16::MAX);
         let mut garments = Vec::new();
         for worn in &equipped.worn {
-            let drawn = dressed
-                .drawn
-                .only(|part| slots.get(part.name.as_str()) == Some(&worn.slot));
+            let ours = |part: &CookedPart| slots.get(part.name.as_str()) == Some(&worn.slot);
+            let drawn = dressed.drawn.only(ours);
             if drawn.parts.is_empty() {
                 continue;
             }
+            let distant = if self.detail().distant {
+                part_pieces(&dressed.drawn, &dressed.inverse_bindposes, ours, true)
+            } else {
+                Vec::new()
+            };
             garments.push(CookedGarment {
                 slot: format!("{:?}", worn.slot).to_lowercase(),
                 fits,
@@ -247,6 +289,7 @@ impl PeopleWorkshop {
                 covers: worn.covers,
                 hair: worn.hair,
                 drawn,
+                distant,
             });
         }
         Ok(garments)
@@ -394,7 +437,7 @@ fn cut_skin(drawn: &mut CookedDrawn, regions: &[BodyRegion]) -> Result<(), CookE
     let cut_off = SKIN_PIECES
         .iter()
         .fold(BodyRegionMask::NONE, |all, (_, mask)| all.union(*mask));
-    let proper = BodyRegionMask(((1 << 24) - 1) & !cut_off.0);
+    let proper = BodyRegionMask(ALL_REGIONS & !cut_off.0);
     let mut cuts: Vec<(String, BodyRegionMask)> = SKIN_PIECES
         .iter()
         .map(|(name, mask)| ((*name).to_owned(), *mask))
@@ -660,6 +703,7 @@ pub fn capture(world: &World, spawned: &SpawnedCharacter) -> Result<CookedBody, 
         sockets,
         drawn: capture.person,
         clips: Vec::new(),
+        distant: Vec::new(),
     })
 }
 

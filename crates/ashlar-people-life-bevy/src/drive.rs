@@ -355,6 +355,37 @@ pub(crate) fn drive_villagers<F: Footing>(
     }
 }
 
+/// Writes where each villager who is not spawned is, which way they face and whether they
+/// are seen, from their plan, so a game that spawns people only near knows where they are.
+/// Nothing else of their drive is written until they are spawned.
+pub(crate) fn place_away<F: Footing>(
+    day: Res<LifeClock>,
+    ground: Option<Res<F>>,
+    mut village: ResMut<VillageLife>,
+    mut people: Query<(&Villager, &Claims, &mut PersonDrive), Without<PersonSpawned>>,
+) {
+    let Some((today, hour)) = day.now else {
+        return;
+    };
+    let Some(life) = village.0.as_mut() else {
+        return;
+    };
+    let now = life.time_of(today, hour);
+    for (villager, claims, mut drive) in &mut people {
+        if !claims.drives(LIFE) {
+            continue;
+        }
+        let moment = life.moment(villager.index, villager.time(now));
+        let height = ground
+            .as_ref()
+            .filter(|_| moment.seen)
+            .and_then(|ground| ground.height(moment.at, moment.doing));
+        drive.seen = height.is_some();
+        drive.at = Vec3::new(moment.at.x, height.unwrap_or(drive.at.y), moment.at.y);
+        drive.facing = moment.facing;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

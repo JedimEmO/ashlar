@@ -24,6 +24,12 @@
 //! What a person does is somebody else's to decide. A driver writes a [`PersonDrive`]
 //! on the person's root each frame, and [`DrivePlugin`] puts them there and in that
 //! clip; [`Claims`] says which driver has them. The [`drive`] module has the whole of it.
+//!
+//! A person costs what their size on screen deserves. Past street detail they are one
+//! mesh merged from the pieces their outfit shows, posed less often, and out of the
+//! camera's view they are not posed; the [`levels`] module has how. A world can hold many
+//! more people than are spawned: a [`PersonNear`] is spawned only while near the camera,
+//! and holds nothing while away; the [`presence`] module has how.
 
 #![allow(
     clippy::cast_precision_loss,
@@ -34,8 +40,11 @@
               each one is to be checked and given its own reason, and until then the crate says so"
 )]
 mod cooked;
+mod distant;
 pub mod dress;
 pub mod drive;
+pub mod levels;
+pub mod presence;
 
 use std::collections::BTreeMap;
 
@@ -56,10 +65,17 @@ pub use cooked::{
     BodyAsset, BodyLoader, GarmentAsset, GarmentLoader, HeadAsset, HeadLoader, PeopleStores,
     PersonAsset, PersonLoadError, PersonLoader, clip_of, cooked_clip, standard_of,
 };
+pub use distant::DistantMaterial;
 pub use dress::{
-    DressPlugin, Dressing, Outfit, PersonBody, PersonFailed, PersonFile, PersonHead, PersonSpawned,
+    DressPlugin, Dressing, Outfit, PersonBody, PersonFailed, PersonFile, PersonHead, PersonPart,
+    PersonSpawned,
 };
 pub use drive::{Claim, Claims, DrivePeople, DrivePlugin, LookAt, Motion, PersonDrive, head_turn};
+pub use levels::{
+    LevelDistances, LevelPeople, LevelsPlugin, PartLevels, PeopleLevels, PeopleView, PersonLevel,
+    Posed,
+};
+pub use presence::{PersonNear, PresencePeople, PresencePlugin, PresenceSettings};
 
 /// Extended PBR material pairing Bevy's [`StandardMaterial`] with our native
 /// WESL soft-diffuse, two-lobe-specular skin shader.
@@ -144,9 +160,10 @@ impl MaterialExtension for ClothExtension {
 #[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct AnimatePeople;
 
-/// Registers the people's materials and shaders, the loaders of `.person`, `.body` and
-/// `.garment` files, and the systems that spawn a loaded person, dress them, apply their
-/// [`PersonDrive`] and pose them.
+/// Registers the people's materials and shaders, the loaders of `.person`, `.body`,
+/// `.head` and `.garment` files, and the systems that spawn a loaded person, dress them,
+/// apply their [`PersonDrive`], give them their level of detail, spawn and take away the
+/// ones [`PersonNear`], and pose them.
 #[derive(Default)]
 pub struct AshlarPeoplePlugin;
 
@@ -160,6 +177,8 @@ impl Plugin for AshlarPeoplePlugin {
         app.add_plugins((
             DressPlugin,
             DrivePlugin,
+            LevelsPlugin,
+            PresencePlugin,
             MaterialPlugin::<SkinMaterial>::default(),
             MaterialPlugin::<HairMaterial>::default(),
             MaterialPlugin::<EyeMaterial>::default(),
@@ -385,6 +404,10 @@ pub fn known_bone_name(name: &str) -> &'static str {
     }
 }
 
+#[allow(
+    clippy::type_complexity,
+    reason = "a Bevy system's query is what it reads of a person"
+)]
 pub(crate) fn animate_people(
     time: Res<Time>,
     mut chars: Query<(
@@ -392,20 +415,25 @@ pub(crate) fn animate_people(
         &mut PersonAnimation,
         Option<&PersonClips>,
         Option<&InheritedVisibility>,
+        Option<&Posed>,
+        Option<&PersonLevel>,
     )>,
     mut bones: Query<(&BoneRestPose, &mut Transform)>,
     mut mesh_morphs: Query<&mut MeshMorphWeights>,
 ) {
     let dt = time.delta_secs();
-    for (ch, mut anim, clips, shown) in &mut chars {
+    for (ch, mut anim, clips, shown, posed, level) in &mut chars {
         if anim.playing {
             anim.time += dt;
         }
         // A person nobody can see keeps the pose they had: moving fifty bones marks
-        // fifty transforms and every skin under them as changed.
-        if shown.is_some_and(|shown| !shown.get()) {
+        // fifty transforms and every skin under them as changed. So does one the levels
+        // leave out this frame, being far off or out of the camera's view.
+        if shown.is_some_and(|shown| !shown.get()) || posed.is_some_and(|posed| !posed.0) {
             continue;
         }
+        // Past street detail nobody sees a face: no look, no blink and no shapes.
+        let near = level.is_none_or(|level| *level == PersonLevel::Street);
         let t = anim.time;
         let breathe = (t * 1.35).sin();
         // A clip, when the person has the one asked for, is the whole pose.
@@ -464,7 +492,7 @@ pub(crate) fn animate_people(
                 "head" => 0.6,
                 _ => 0.0,
             };
-            let look = if share > 0.0 && anim.look != Vec2::ZERO {
+            let look = if near && share > 0.0 && anim.look != Vec2::ZERO {
                 Quat::from_rotation_y(anim.look.x * share)
                     * Quat::from_rotation_x(anim.look.y * share)
             } else {
@@ -474,6 +502,9 @@ pub(crate) fn animate_people(
             tf.rotation = look * rest.rotation * rot;
         }
 
+        if !near {
+            continue;
+        }
         // Natural periodic blink every ~3.4s + expressive full-face ARKit preset.
         let blink_phase = t % 3.4;
         let blink_w = if blink_phase < 0.16 {

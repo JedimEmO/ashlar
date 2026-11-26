@@ -25,6 +25,7 @@
 #[cfg(feature = "bc")]
 mod compress;
 mod cook;
+mod distant;
 mod texture;
 mod workshop;
 
@@ -34,6 +35,7 @@ pub use ashlar_people_bevy::*;
 #[cfg(feature = "bc")]
 pub use compress::block_compressed;
 pub use cook::{CookError, capture, near_only};
+pub use distant::{DISTANT_LEVELS, DistantLevel, drawn_far};
 pub use texture::{TextureRole, TextureWrap, filtered_sampler, texture_image};
 pub use workshop::{PeopleDetail, PeopleWorkshop, stores_of};
 

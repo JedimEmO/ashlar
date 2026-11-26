@@ -1268,6 +1268,8 @@ pub struct Captures {
     /// A timing's frames, milliseconds, and when the last frame ended.
     timed: Vec<f64>,
     last: Option<Instant>,
+    /// How many people had been spawned when the timing began.
+    came: usize,
     /// A timing's GPU spans, milliseconds a frame, by path.
     spans: BTreeMap<String, Vec<f64>>,
 }
@@ -1301,6 +1303,7 @@ impl Captures {
             ghosts: Vec::new(),
             timed: Vec::new(),
             last: None,
+            came: 0,
             spans: BTreeMap::new(),
         }
     }
@@ -1602,6 +1605,7 @@ struct Clocks<'w> {
     clock: Option<ResMut<'w, AshlarClock>>,
     time: ResMut<'w, Time<Virtual>>,
     diagnostics: Option<Res<'w, DiagnosticsStore>>,
+    people: Option<Res<'w, crate::people::PeopleDrawn>>,
 }
 
 /// What a capture rewinds and moves: the frame count, the temporal
@@ -2481,6 +2485,7 @@ fn time_shot(
             clock.run();
         }
         captures.last = Some(now);
+        captures.came = clocks.people.as_deref().map_or(0, |drawn| drawn.came);
         return;
     }
     if let Some(last) = captures.last.replace(now) {
@@ -2516,9 +2521,21 @@ fn time_shot(
             format!("\"{span}\":{median:.4}")
         })
         .collect();
+    let worst = captures.timed.iter().copied().fold(0.0, f64::max);
+    let people = clocks.people.as_deref().map_or_else(String::new, |drawn| {
+        format!(
+            ",\"people\":{},\"people_meshes\":{},\"people_casters\":{},\"people_triangles\":{},\
+             \"people_came\":{}",
+            drawn.people,
+            drawn.meshes,
+            drawn.casters,
+            drawn.triangles,
+            drawn.came - captures.came
+        )
+    });
     let line = format!(
         "{{\"shot\":\"{}\",\"look\":\"{}\",\"air\":{air},\"lens\":\"{lens}\",\"frames\":{},\
-         \"median_ms\":{median:.3},\"p95_ms\":{p95:.3},\"gpu_ms\":{{{}}}}}",
+         \"median_ms\":{median:.3},\"p95_ms\":{p95:.3},\"worst_ms\":{worst:.3}{people},\"gpu_ms\":{{{}}}}}",
         shot.name,
         shot.look.as_deref().unwrap_or(""),
         captures.timed.len(),

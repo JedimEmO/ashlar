@@ -32,7 +32,6 @@ use ashlar_people::{
     cooked::{CookedAttach, CookedPart, PartRole, Shown},
 };
 use bevy::{
-    camera::visibility::VisibilityRange,
     light::NotShadowCaster,
     mesh::{
         morph::MeshMorphWeights,
@@ -47,7 +46,9 @@ use crate::{
         AnyMaterial, BodyAsset, BodyLoader, Drawable, GarmentAsset, GarmentLoader, HeadAsset,
         HeadLoader, PersonAsset, PersonLoader, SkinTone,
     },
+    distant::{DistantMaterial, Merged, MergedKey, MergedMeshes, merged, shows},
     known_bone_name,
+    levels::{PartLevels, PersonLevel},
 };
 
 /// Registers the loaders of `.person`, `.body`, `.head` and `.garment` files and the
@@ -69,6 +70,7 @@ impl Plugin for DressPlugin {
             .init_asset_loader::<HeadLoader>()
             .init_asset_loader::<GarmentLoader>()
             .init_resource::<SkinTones>()
+            .init_resource::<MergedMeshes>()
             .add_systems(
                 Update,
                 (read_recipes, spawn_bodies, dress_people)
@@ -104,12 +106,46 @@ pub struct PersonHead(pub Handle<HeadAsset>);
 #[derive(Resource, Default)]
 pub(crate) struct SkinTones(HashMap<(AssetId<SkinMaterial>, [u32; 8]), Handle<SkinMaterial>>);
 
+/// The stores a person's merged meshes go to, and the material they are drawn in, made
+/// the first time anybody is spawned.
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct DistantStores<'w, 's> {
+    meshes: ResMut<'w, Assets<Mesh>>,
+    merged: ResMut<'w, MergedMeshes>,
+    standard: ResMut<'w, Assets<StandardMaterial>>,
+    material: Option<ResMut<'w, DistantMaterial>>,
+    made: Local<'s, Option<Handle<StandardMaterial>>>,
+}
+
+impl DistantStores<'_, '_> {
+    /// The material everybody past street detail is drawn in.
+    fn material(&mut self) -> Handle<StandardMaterial> {
+        if let Some(material) = &self.material {
+            return material.0.clone();
+        }
+        self.made
+            .get_or_insert_with(|| self.standard.add(DistantMaterial::material()))
+            .clone()
+    }
+}
+
 /// What a person wears, in the order it is put on. A [`PersonFile`] puts its recipe's
 /// garments here, and a game changes it to dress them otherwise.
 ///
 /// A garment cut for another body is not put on, and the game is warned once.
 #[derive(Component, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Outfit(pub Vec<Handle<GarmentAsset>>);
+
+/// On every drawn part of a spawned person: their skin's pieces, their head's parts, what
+/// they wear.
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+pub struct PersonPart {
+    /// How many triangles its mesh has. A mesh on the GPU cannot be read back to count
+    /// them.
+    pub triangles: u32,
+    /// Which levels it is drawn at; [`crate::levels`] gives it the range they come to.
+    pub levels: PartLevels,
+}
 
 /// On a person once they have been spawned.
 #[derive(Component, Clone, Copy, Debug, Default)]
@@ -126,7 +162,7 @@ pub struct Dressing;
 
 /// The recipe whose body and outfit an entity was given.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct FromRecipe(AssetId<PersonAsset>);
+pub(crate) struct FromRecipe(pub(crate) AssetId<PersonAsset>);
 
 /// What a spawned person is wearing, and the entities of their body that show or hide
 /// with it.
@@ -143,20 +179,58 @@ pub(crate) struct Wearing {
     /// The outfit as it was last put on: each garment, and the entities it spawned,
     /// none for one that was refused.
     worn: Vec<(AssetId<GarmentAsset>, Vec<Entity>)>,
+    /// What was spawned under the root with the body: the skeleton's roots, the skinned
+    /// parts and the merged meshes. Taking the person away despawns these and what they
+    /// wear, and nothing the game put there.
+    pub(crate) spawned: Vec<Entity>,
+    /// The meshes of the mid level, the far level, and the far level with no shadow, when
+    /// the person has pieces for them.
+    levels: Option<[Entity; 3]>,
+    /// What the person's merged meshes are merged from, but their outfit.
+    body: AssetId<BodyAsset>,
+    head: Option<AssetId<HeadAsset>>,
+    /// What the colours of the body's skin past street detail are multiplied by: the
+    /// person's colouring over the body's own.
+    tint: Vec3,
+}
+
+impl Wearing {
+    /// Everything spawned for the person: what [`Wearing::spawned`] holds and every
+    /// garment's parts.
+    pub(crate) fn everything(&self) -> impl Iterator<Item = Entity> + '_ {
+        self.spawned
+            .iter()
+            .chain(self.worn.iter().flat_map(|(_, entities)| entities))
+            .copied()
+    }
+}
+
+/// What putting on clothes needs beside the person: the stores the merged meshes go to,
+/// their body and their head.
+pub(crate) struct Merging<'a> {
+    pub(crate) meshes: &'a mut Assets<Mesh>,
+    pub(crate) merged: &'a mut MergedMeshes,
+    pub(crate) bodies: &'a Assets<BodyAsset>,
+    pub(crate) heads: &'a Assets<HeadAsset>,
 }
 
 /// Gives each entity whose [`PersonFile`] has loaded the recipe's body and outfit, and
 /// marks the ones whose recipe failed.
 pub(crate) fn read_recipes(
     mut commands: Commands,
-    people: Query<
-        (Entity, &PersonFile, Option<&FromRecipe>),
+    mut people: Query<
+        (
+            Entity,
+            &PersonFile,
+            Option<&FromRecipe>,
+            Option<&mut crate::presence::PersonNear>,
+        ),
         (Without<PersonSpawned>, Without<PersonFailed>),
     >,
     recipes: Res<Assets<PersonAsset>>,
     server: Res<AssetServer>,
 ) {
-    for (entity, file, from) in &people {
+    for (entity, file, from, near) in &mut people {
         match from {
             Some(from) if from.0 == file.0.id() => continue,
             // Another recipe than the one read: what that one gave is not this person.
@@ -169,10 +243,15 @@ pub(crate) fn read_recipes(
             None => {}
         }
         if let Some(recipe) = recipes.get(&file.0) {
+            // One coming back near comes back in what they wore when they went.
+            let outfit = near.and_then(|mut near| near.take_outfit()).map_or_else(
+                || recipe.garments.clone(),
+                |paths| paths.into_iter().map(|path| server.load(path)).collect(),
+            );
             commands.entity(entity).insert((
                 PersonBody(recipe.body.clone()),
                 PersonHead(recipe.head.clone()),
-                Outfit(recipe.garments.clone()),
+                Outfit(outfit),
                 FromRecipe(file.0.id()),
             ));
         } else if server.load_state(&file.0).is_failed() {
@@ -212,7 +291,13 @@ fn settled(
 pub(crate) fn spawn_bodies(
     mut commands: Commands,
     people: Query<
-        (Entity, &PersonBody, Option<&PersonHead>, Option<&Outfit>),
+        (
+            Entity,
+            &PersonBody,
+            Option<&PersonHead>,
+            Option<&Outfit>,
+            Has<crate::presence::PersonNear>,
+        ),
         (Without<PersonSpawned>, Without<PersonFailed>),
     >,
     bodies: Res<Assets<BodyAsset>>,
@@ -221,9 +306,13 @@ pub(crate) fn spawn_bodies(
     mut skins: ResMut<Assets<SkinMaterial>>,
     mut tones: ResMut<SkinTones>,
     server: Res<AssetServer>,
+    mut distant: DistantStores,
+    presence: Option<Res<crate::presence::PresenceSettings>>,
 ) {
-    for (entity, body, head, outfit) in &people {
+    let mut budget = crate::presence::SpawnBudget::of(presence.as_deref());
+    for (entity, body, head, outfit, near) in &people {
         let outfit = outfit.map_or(&[][..], |outfit| &outfit.0[..]);
+        let head_id = head.map(|head| head.0.id());
         let Some(asset) = bodies.get(&body.0) else {
             if server.load_state(&body.0).is_failed() {
                 warn!("a person's body did not load: {:?}", body.0.path());
@@ -252,6 +341,9 @@ pub(crate) fn spawn_bodies(
             }
             (false, false) => {}
             (true, false) => {
+                if !budget.take(near) {
+                    continue;
+                }
                 let head = head.filter(|head| {
                     let fits = head.fits() == asset.fit();
                     if !fits {
@@ -259,11 +351,39 @@ pub(crate) fn spawn_bodies(
                     }
                     fits
                 });
-                let skin = head
-                    .and_then(|head| head.tone)
-                    .and_then(|tone| skin_in(asset, tone, &mut skins, &mut tones));
-                let mut wearing = spawn_body(&mut commands, asset, head, skin, entity);
-                put_on(&mut commands, &mut wearing, outfit, &garments, entity);
+                let tone = head.and_then(|head| head.tone);
+                let skin = tone.and_then(|tone| skin_in(asset, tone, &mut skins, &mut tones));
+                let material = distant.material();
+                let mut wearing = spawn_body(
+                    &mut commands,
+                    (asset, body.0.id()),
+                    head.zip(head_id),
+                    skin,
+                    material,
+                    entity,
+                );
+                if let Some(tone) = tone {
+                    let own = asset.skin_base.max(Vec3::splat(1e-4));
+                    wearing.tint = Vec3::new(
+                        tone.base_color.red,
+                        tone.base_color.green,
+                        tone.base_color.blue,
+                    ) / own;
+                }
+                let DistantStores { meshes, merged, .. } = &mut distant;
+                put_on(
+                    &mut commands,
+                    &mut wearing,
+                    outfit,
+                    &garments,
+                    entity,
+                    &mut Merging {
+                        meshes,
+                        merged,
+                        bodies: &bodies,
+                        heads: &heads,
+                    },
+                );
                 commands.entity(entity).insert((wearing, PersonSpawned));
             }
         }
@@ -323,6 +443,8 @@ pub(crate) fn dress_people(
     mut people: Query<(Entity, &Outfit, &mut Wearing, Has<Dressing>), With<PersonSpawned>>,
     garments: Res<Assets<GarmentAsset>>,
     server: Res<AssetServer>,
+    (bodies, heads): (Res<Assets<BodyAsset>>, Res<Assets<HeadAsset>>),
+    (mut meshes, mut merged): (ResMut<Assets<Mesh>>, ResMut<MergedMeshes>),
 ) {
     for (entity, outfit, mut wearing, dressing) in &mut people {
         let same = outfit.0.len() == wearing.worn.len()
@@ -343,7 +465,19 @@ pub(crate) fn dress_people(
             }
             continue;
         }
-        put_on(&mut commands, &mut wearing, &outfit.0, &garments, entity);
+        put_on(
+            &mut commands,
+            &mut wearing,
+            &outfit.0,
+            &garments,
+            entity,
+            &mut Merging {
+                meshes: &mut meshes,
+                merged: &mut merged,
+                bodies: &bodies,
+                heads: &heads,
+            },
+        );
         if dressing {
             commands.entity(entity).remove::<Dressing>();
         }
@@ -359,6 +493,7 @@ fn put_on(
     outfit: &[Handle<GarmentAsset>],
     garments: &Assets<GarmentAsset>,
     person: Entity,
+    merging: &mut Merging<'_>,
 ) {
     let mut before = std::mem::take(&mut wearing.worn);
     let mut covers = BodyRegionMask::NONE;
@@ -381,12 +516,12 @@ fn put_on(
                 .map(|drawable: &Drawable| {
                     spawn_part(
                         commands,
-                        &drawable.part,
-                        &drawable.mesh,
+                        (&drawable.part, &drawable.mesh, drawable.triangles),
                         &drawable.material,
                         person,
                         &wearing.joints,
                         &wearing.inverse_bindposes,
+                        wearing.levels.is_some(),
                     )
                 })
                 .collect(),
@@ -418,17 +553,94 @@ fn put_on(
         hair,
     );
     for &(entity, shown) in &wearing.shown {
-        let visible = match shown {
-            Shown::Always => true,
-            Shown::Uncovered(regions) => covers.0 & regions.0 != regions.0,
-            Shown::Hair(clip) => Some(clip) == cut,
-        };
-        commands.entity(entity).insert(if visible {
-            Visibility::Inherited
-        } else {
-            Visibility::Hidden
-        });
+        commands
+            .entity(entity)
+            .insert(if shows(shown, covers, cut) {
+                Visibility::Inherited
+            } else {
+                Visibility::Hidden
+            });
     }
+    if let Some(levels) = wearing.levels {
+        let worn: Vec<AssetId<GarmentAsset>> = outfit
+            .iter()
+            .map(Handle::id)
+            .filter(|id| {
+                garments
+                    .get(*id)
+                    .is_some_and(|garment| garment.fits() == wearing.fit)
+            })
+            .collect();
+        let made = merge(wearing, &worn, garments, covers, cut, merging);
+        let kinds = [PartLevels::Mid, PartLevels::Far, PartLevels::Faint];
+        for (entity, levels) in levels.into_iter().zip(kinds) {
+            let (mesh, triangles) = &made[usize::from(levels != PartLevels::Mid)];
+            let mut entity = commands.entity(entity);
+            match mesh {
+                Some(mesh) => {
+                    entity.insert((
+                        Mesh3d(mesh.clone()),
+                        PersonPart {
+                            triangles: *triangles,
+                            levels,
+                        },
+                    ));
+                }
+                None => {
+                    entity.remove::<(Mesh3d, PersonPart)>();
+                }
+            }
+        }
+    }
+}
+
+/// The merged meshes of a person wearing `worn`, which fit them, with what that covers
+/// and the cut of hair it asks for: made, or the ones somebody else in the same body,
+/// head and outfit already has.
+fn merge(
+    wearing: &Wearing,
+    worn: &[AssetId<GarmentAsset>],
+    garments: &Assets<GarmentAsset>,
+    covers: BodyRegionMask,
+    cut: Option<HairClipMode>,
+    merging: &mut Merging<'_>,
+) -> Merged {
+    let key = MergedKey {
+        body: wearing.body.untyped(),
+        head: wearing.head.map(AssetId::untyped),
+        garments: worn.iter().map(|id| id.untyped()).collect(),
+    };
+    if let Some(held) = merging.merged.get(&key) {
+        return held;
+    }
+    let body = merging.bodies.get(wearing.body);
+    let head = wearing.head.and_then(|head| merging.heads.get(head));
+    let pieces = || {
+        let body = body
+            .into_iter()
+            .flat_map(|body| &body.distant)
+            .map(|piece| (piece, if piece.skin { wearing.tint } else { Vec3::ONE }));
+        let head = head
+            .into_iter()
+            .flat_map(|head| &head.distant)
+            .map(|piece| (piece, Vec3::ONE));
+        let clothes = worn
+            .iter()
+            .filter_map(|id| garments.get(*id))
+            .flat_map(|garment| &garment.distant)
+            .map(|piece| (piece, Vec3::ONE));
+        body.chain(head)
+            .chain(clothes)
+            .filter(|(piece, _)| shows(piece.shown, covers, cut))
+    };
+    let mut made = Merged::default();
+    for (level, slot) in made.iter_mut().enumerate() {
+        if let Some((mesh, triangles)) = merged(pieces(), level) {
+            *slot = (Some(merging.meshes.add(mesh)), triangles);
+        }
+    }
+    merging.merged.keep(key, &made);
+    made
 }
 
 /// Which of the cuts of hair a body has to draw when what is worn clips the hair as
@@ -442,28 +654,44 @@ fn hair_cut(
 
 /// Spawns a body and its head under `root` and puts [`AshlarPerson`], [`PersonClips`] and
 /// a [`PersonAnimation`] on it. Every piece of skin is drawn in `skin`, when there is one.
+/// When the body, and the head if there is one, have pieces past street detail, the
+/// meshes of the mid and the far level are spawned too, drawn in `distant`, and are given
+/// what they draw when the person is dressed.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one pass over the body's parts and the head's, which share what they note"
+)]
 fn spawn_body(
     commands: &mut Commands,
-    body: &BodyAsset,
-    head: Option<&HeadAsset>,
+    (body, body_id): (&BodyAsset, AssetId<BodyAsset>),
+    head: Option<(&HeadAsset, AssetId<HeadAsset>)>,
     skin: Option<Handle<SkinMaterial>>,
+    distant: Handle<StandardMaterial>,
     root: Entity,
 ) -> Wearing {
     let (joints, bone_entities) = spawn_bones(commands, body, root);
     let socket_entities = spawn_sockets(commands, body, &joints);
+    let leveled = !body.distant.is_empty() && head.is_none_or(|(head, _)| !head.distant.is_empty());
+    let mut spawned: Vec<Entity> = body
+        .bones
+        .iter()
+        .zip(&joints)
+        .filter(|(bone, _)| bone.parent.is_none())
+        .map(|(_, joint)| *joint)
+        .collect();
     let skin = skin.map(AnyMaterial::Skin);
     let mut face = None;
     let mut eyelash_entity = None;
     let mut shown = Vec::new();
-    let mut spawn = |commands: &mut Commands, part: &CookedPart, mesh, material| {
+    let mut spawn = |commands: &mut Commands, part: &CookedPart, mesh, triangles, material| {
         let entity = spawn_part(
             commands,
-            part,
-            mesh,
+            (part, mesh, triangles),
             material,
             root,
             &joints,
             &body.inverse_bindposes,
+            leveled,
         );
         match part.role {
             PartRole::Body => face = Some(entity),
@@ -473,16 +701,25 @@ fn spawn_body(
         if part.shown != Shown::Always {
             shown.push((entity, part.shown));
         }
+        if part.attach == CookedAttach::Skin {
+            spawned.push(entity);
+        }
     };
     for drawable in &body.parts {
         let material = match (&drawable.part.shown, &skin) {
             (Shown::Uncovered(_), Some(skin)) => skin,
             _ => &drawable.material,
         };
-        spawn(commands, &drawable.part, &drawable.mesh, material);
+        spawn(
+            commands,
+            &drawable.part,
+            &drawable.mesh,
+            drawable.triangles,
+            material,
+        );
     }
-    if let Some(head) = head {
-        for (part, mesh) in &head.skin {
+    if let Some((head, _)) = head {
+        for (part, mesh, triangles) in &head.skin {
             let material = skin.as_ref().or_else(|| {
                 body.parts
                     .iter()
@@ -490,24 +727,36 @@ fn spawn_body(
                     .map(|drawable| &drawable.material)
             });
             if let Some(material) = material {
-                spawn(commands, part, mesh, material);
+                spawn(commands, part, mesh, *triangles, material);
             }
         }
         for drawable in &head.parts {
-            spawn(commands, &drawable.part, &drawable.mesh, &drawable.material);
+            spawn(
+                commands,
+                &drawable.part,
+                &drawable.mesh,
+                drawable.triangles,
+                &drawable.material,
+            );
         }
     }
+    let levels = leveled.then(|| {
+        let levels = spawn_levels(commands, body, &joints, &distant, root);
+        spawned.extend(levels);
+        levels
+    });
     let mut person = commands.entity(root);
     person.insert((
         PersonClips(body.clips.clone()),
         PersonAnimation::default(),
+        PersonLevel::default(),
         AshlarPerson {
             bone_entities,
             socket_entities,
             body_entity: face.unwrap_or(root),
             eyelash_entity,
             morph_names: head
-                .map(|head| head.morph_names.clone())
+                .map(|(head, _)| head.morph_names.clone())
                 .unwrap_or_default(),
         },
     ));
@@ -517,7 +766,42 @@ fn spawn_body(
         fit: body.fit(),
         shown,
         worn: Vec::new(),
+        spawned,
+        levels,
+        body: body_id,
+        head: head.map(|(_, id)| id),
+        tint: Vec3::ONE,
     }
+}
+
+/// The meshes of the mid level, the far level and the far level with no shadow, under
+/// `root`, skinned to `joints` and drawn in `distant`, with nothing to draw until the
+/// person is dressed.
+fn spawn_levels(
+    commands: &mut Commands,
+    body: &BodyAsset,
+    joints: &[Entity],
+    distant: &Handle<StandardMaterial>,
+    root: Entity,
+) -> [Entity; 3] {
+    ["far:mid", "far:far", "far:faint"].map(|name| {
+        let mut entity = commands.spawn((
+            Name::new(name),
+            Transform::IDENTITY,
+            Visibility::default(),
+            MeshMaterial3d(distant.clone()),
+            SkinnedMesh {
+                inverse_bindposes: body.inverse_bindposes.clone(),
+                joints: joints.to_vec(),
+            },
+        ));
+        if name == "far:faint" {
+            entity.insert(NotShadowCaster);
+        }
+        let entity = entity.id();
+        commands.entity(root).add_child(entity);
+        entity
+    })
 }
 
 /// The skeleton, as children of `root`: the bones in order, and each by its name.
@@ -589,16 +873,39 @@ fn spawn_sockets(
 
 /// Spawns one part of a body, a head or a garment, drawn in `material`: skinned under
 /// `root`, or hung from its bone.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the part, what it is drawn in and what it is skinned to"
+)]
 fn spawn_part(
     commands: &mut Commands,
-    part: &CookedPart,
-    mesh: &Handle<Mesh>,
+    (part, mesh, triangles): (&CookedPart, &Handle<Mesh>, u32),
     material: &AnyMaterial,
     root: Entity,
     joints: &[Entity],
     inverse_bindposes: &Handle<SkinnedMeshInverseBindposes>,
+    leveled: bool,
 ) -> Entity {
-    let mut entity = commands.spawn((Name::new(part.name.clone()), Mesh3d(mesh.clone())));
+    // The hair's cards are drawn over the merged mesh at the mid level, whose hair is
+    // only its volume.
+    let to = if !leveled {
+        PersonLevel::Far
+    } else if part.name.contains("cards") {
+        PersonLevel::Mid
+    } else {
+        PersonLevel::Street
+    };
+    let mut entity = commands.spawn((
+        Name::new(part.name.clone()),
+        Mesh3d(mesh.clone()),
+        PersonPart {
+            triangles,
+            levels: PartLevels::Near {
+                to,
+                reach: part.visible_to,
+            },
+        },
+    ));
     match material {
         AnyMaterial::Standard(handle) => entity.insert(MeshMaterial3d(handle.clone())),
         AnyMaterial::Skin(handle) => entity.insert(MeshMaterial3d(handle.clone())),
@@ -608,9 +915,6 @@ fn spawn_part(
     };
     if !part.casts_shadows {
         entity.insert(NotShadowCaster);
-    }
-    if let Some(distance) = part.visible_to {
-        entity.insert(VisibilityRange::abrupt(0.0, distance));
     }
     if part.morph_weights > 0 {
         entity.insert(MeshMorphWeights::Value {

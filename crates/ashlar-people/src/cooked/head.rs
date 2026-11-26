@@ -2,12 +2,14 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{CookedDrawn, CookedError, read};
+use super::{CookedDistant, CookedDrawn, CookedError, check_distant, read};
 
 /// The first four bytes of a cooked head.
 pub const HEAD_MAGIC: [u8; 4] = *b"APHD";
 /// The version of the layout. A file of another version is refused.
-pub const HEAD_VERSION: u32 = 1;
+///
+/// Up to version 1 a head had no pieces for further off.
+pub const HEAD_VERSION: u32 = 2;
 /// The extension a cooked head is written under.
 pub const HEAD_EXTENSION: &str = "head";
 
@@ -31,6 +33,9 @@ pub struct CookedHead {
     pub morph_names: Vec<String>,
     /// The skin of the head and the neck, the face's parts and the hair.
     pub drawn: CookedDrawn,
+    /// The head as drawn further off: its skin a piece a region, its face and its hair
+    /// cut for each headgear. Empty for a head cooked to be drawn only near.
+    pub distant: Vec<CookedDistant>,
 }
 
 impl CookedHead {
@@ -40,6 +45,7 @@ impl CookedHead {
     ///
     /// [`CookedError::Index`] or [`CookedError::Map`] naming the first that does not.
     pub fn check(&self) -> Result<(), CookedError> {
+        check_distant(&self.distant, usize::from(self.bones))?;
         self.drawn.check(usize::from(self.bones))
     }
 

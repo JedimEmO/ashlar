@@ -59,6 +59,7 @@ use bevy::{
 pub mod air;
 pub mod capture;
 pub mod colliders;
+pub mod crowd;
 pub mod doors;
 pub mod fixtures;
 pub mod hud;
@@ -126,6 +127,17 @@ pub struct Options {
     pub compare: Option<[PathBuf; 2]>,
     /// The place walked, and whose tour `--tour` takes.
     pub place: Place,
+    /// How many people `--crowd N` stands on the green and along the road beside the
+    /// hamlet's own, to measure a crowd; none by default.
+    pub crowd: usize,
+    /// `--model NAME@X,Z,FACING`: one more person, standing, to look at.
+    pub model: Option<crowd::Model>,
+    /// `--levels street|mid|far`: every person drawn at that level whatever their
+    /// distance, to look at one; by their size on screen when `None`.
+    pub levels: Option<ashlar_people_bevy::PersonLevel>,
+    /// `--near METRES`: people are spawned within that many metres of the camera and
+    /// taken away ten metres further, to watch them come and go; 90 by default.
+    pub near: Option<f32>,
 }
 
 /// Which parts of the lens a run draws: `--lens all` (the default), `--lens
@@ -261,6 +273,10 @@ impl Default for Options {
             ghost: None,
             compare: None,
             place: Place::Settlement,
+            crowd: 0,
+            model: None,
+            levels: None,
+            near: None,
         }
     }
 }
@@ -471,8 +487,10 @@ impl Default for Cascades {
     }
 }
 
-/// The camera, on whichever entity draws the game.
+/// The camera, on whichever entity draws the game. People are seen from it, and their
+/// levels of detail are worked out for it.
 #[derive(Component, Clone, Copy, Debug, Default)]
+#[require(ashlar_people_bevy::PeopleView)]
 pub struct SliceCamera;
 
 /// The slice on top of `DefaultPlugins` and `AshlarPlugin`: the world, the

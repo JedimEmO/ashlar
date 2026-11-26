@@ -10,15 +10,16 @@
 //! What is this game's, and is here: which files are loaded, a storm that sends people
 //! home and puts a cloak on the watch, the street lamps the watchman sees to, how high the ground is under a person,
 //! the player as somebody people stop for and look at, a person's capsule for the
-//! walker, a person far off casting no shadow, and what a person says when asked.
+//! walker, and what a person says when asked. How much a person far off costs, their
+//! shadow included, is the library's levels of detail.
 //!
 //! Without the files, because the content step had no body pack to make people from,
 //! the street is empty and the game says so once.
 
 use ashlar_bevy::prelude::{AshlarBuilding, AshlarThing, MapCopy};
 use ashlar_people_bevy::{
-    AshlarPeoplePlugin, Dressing, DrivePeople, Outfit, PersonAsset, PersonFailed, PersonFile,
-    PersonSpawned,
+    AshlarPeoplePlugin, Dressing, DrivePeople, Outfit, PeopleLevels, PersonAsset, PersonDrive,
+    PersonFailed, PersonFile, PersonLevel, PersonNear, PersonPart, PersonSpawned, PresenceSettings,
 };
 use ashlar_people_life_bevy::{
     CarryToolsPlugin, Footing, Grip, LifeClock, LifePlugin, LifeSettings, OpenDoorsPlugin,
@@ -27,8 +28,10 @@ use ashlar_people_life_bevy::{
 };
 use bevy::{image::CompressedImageFormatSupport, light::NotShadowCaster, prelude::*};
 
+pub use crate::crowd::Crowd;
 use crate::{
     colliders::{Bystanders, Collisions, Player},
+    crowd,
     hud::{self, Loading},
     sky::{DayCycle, Weather},
     walk::Shape,
@@ -36,12 +39,13 @@ use crate::{
 
 /// How wide a person is to the walker: the radius of the capsule that stands for them.
 const GIRTH: f32 = 0.26;
-/// Past this many metres from the player a person casts no shadow. The sun's cascades
-/// reach 150 m, and at this distance a person's shadow is a few texels of them.
-const SHADOW_FAR: f32 = 45.0;
-/// And within this many they cast one again. The gap keeps a person at the edge from
-/// changing every frame.
-const SHADOW_NEAR: f32 = 40.0;
+/// A person is spawned within this many metres of the camera, and taken away ten metres
+/// further: the ground under them is known within about a hundred, and nobody is shown
+/// further off.
+const NEAR: f32 = 90.0;
+/// A person indoors this many seconds is taken away, and spawned again when they come
+/// out, which takes a few frames.
+const UNSEEN_FOR: f32 = 30.0;
 
 /// People go in when the storm is this far in.
 const STORM_IN: f32 = 0.4;
@@ -87,9 +91,19 @@ pub fn bc_asset_path(name: &str) -> String {
 /// What the name of a person's recipe for a storm ends in, after their own name.
 pub const STORM: &str = "@storm";
 
-/// On somebody who stays out in a storm and has clothes for it: their recipe for one.
+/// On somebody who stays out in a storm and has clothes for it: the path of their recipe
+/// for one, and the recipe while they are spawned. A watchman far off holds nothing.
 #[derive(Component, Clone, Debug)]
-struct StormClothes(Handle<PersonAsset>);
+struct StormClothes {
+    path: String,
+    recipe: Option<Handle<PersonAsset>>,
+}
+
+impl StormClothes {
+    fn at(path: String) -> Self {
+        Self { path, recipe: None }
+    }
+}
 
 /// Whether everybody with clothes for a storm wears what the weather asks.
 #[derive(Resource, Clone, Copy, Debug, Default)]
@@ -168,16 +182,11 @@ fn held_at(thing: &str) -> Grip {
     Grip { at, both_hands }
 }
 
-/// Whether a person is far enough off that their shadow has been taken away.
-#[derive(Component, Clone, Copy, Debug, Default)]
-struct FarShadow(bool);
-
-/// On a part whose shadow was taken away for distance, so it can be given back.
-#[derive(Component, Clone, Copy, Debug)]
-struct ShadowTaken;
-
 /// Adds the settlement's people.
 pub fn plugin(app: &mut App) {
+    if !app.world().contains_resource::<PresenceSettings>() {
+        app.insert_resource(near(NEAR));
+    }
     app.add_plugins((
         AshlarPeoplePlugin,
         LifePlugin::<Collisions>::new(settings()),
@@ -207,8 +216,13 @@ pub fn plugin(app: &mut App) {
                 .chain()
                 .after(crate::colliders::drive_walker)
                 .before(DrivePeople::Write),
-            (stand_in_the_way, far_shadows).after(DrivePeople::Apply),
+            crowd::drive_crowd.in_set(DrivePeople::Write),
+            stand_in_the_way.after(DrivePeople::Apply),
         ),
+    );
+    app.add_systems(
+        PostUpdate,
+        count_people.after(bevy::camera::visibility::VisibilitySystems::CheckVisibility),
     );
 }
 
@@ -238,6 +252,7 @@ fn call_people(
     villages: Res<Assets<VillageAsset>>,
     assets: Res<AssetServer>,
     support: Option<Res<CompressedImageFormatSupport>>,
+    (crowd, model): (Option<Res<Crowd>>, Option<Res<crowd::Model>>),
 ) {
     if village.0.is_some() || hamlet.empty {
         return;
@@ -278,29 +293,50 @@ fn call_people(
         names.len(),
         if compressed { "people-bc" } else { "people" }
     );
-    for (index, (name, calling)) in names.into_iter().zip(callings).enumerate() {
-        let path = if compressed {
-            bc_asset_path(&name)
+    let path_of = |name: &str| {
+        if compressed {
+            bc_asset_path(name)
         } else {
-            asset_path(&name)
-        };
+            asset_path(name)
+        }
+    };
+    // The crowd, when there is one, is the residents' recipes again, taken in turn; and a
+    // model, when there is one, a resident's recipe again where it was asked for.
+    let extras = (0..crowd.map_or(0, |crowd| crowd.0))
+        .map(|index| (names[index % names.len()].clone(), crowd::place(index)))
+        .chain(model.map(|model| (model.name.clone(), model.extra())));
+    for (name, extra) in extras {
+        let name = &name;
+        let mut person = commands.spawn((
+            Name::new(name.clone()),
+            PersonNear::new(path_of(name)),
+            Transform::from_xyz(0.0, -1000.0, 0.0),
+            Visibility::Hidden,
+            extra,
+            PersonDrive::default(),
+        ));
+        if compressed {
+            person.insert(BlockCompressedCopy);
+        }
+    }
+    for (index, (name, calling)) in names.into_iter().zip(callings).enumerate() {
+        let path = path_of(&name);
         let storm = format!("{}{STORM}.person", path.trim_end_matches(".person"));
         let has_storm_clothes = stays_out(&calling)
             && (cfg!(target_arch = "wasm32")
                 || std::path::Path::new(crate::ASSETS).join(&storm).exists());
         let mut person = commands.spawn((
             Name::new(name),
-            PersonFile(assets.load(path)),
+            PersonNear::new(path),
             Transform::from_xyz(0.0, -1000.0, 0.0),
             Visibility::Hidden,
             Villager::new(index, calling),
-            FarShadow::default(),
         ));
         if compressed {
             person.insert(BlockCompressedCopy);
         }
         if has_storm_clothes {
-            person.insert(StormClothes(assets.load(storm)));
+            person.insert(StormClothes::at(storm));
         }
     }
     village.0 = Some(life);
@@ -309,22 +345,21 @@ fn call_people(
 /// Asks for the plain file of a person whose block-compressed one did not load.
 fn fall_back_to_plain(
     mut commands: Commands,
-    failed: Query<(Entity, &Name), (With<PersonFailed>, With<BlockCompressedCopy>)>,
-    assets: Res<AssetServer>,
+    mut failed: Query<
+        (Entity, &Name, &mut PersonNear),
+        (With<PersonFailed>, With<BlockCompressedCopy>),
+    >,
 ) {
-    for (entity, name) in &failed {
+    for (entity, name, mut near) in &mut failed {
+        near.recipe = asset_path(name.as_str()).into();
         let mut person = commands.entity(entity);
-        person
-            .remove::<(PersonFailed, BlockCompressedCopy)>()
-            .insert(PersonFile(assets.load(asset_path(name.as_str()))));
+        person.remove::<(PersonFailed, PersonFile, BlockCompressedCopy)>();
         if !cfg!(target_arch = "wasm32")
             && std::path::Path::new(crate::ASSETS)
                 .join(asset_path(&format!("{name}{STORM}")))
                 .exists()
         {
-            person.insert(StormClothes(
-                assets.load(asset_path(&format!("{name}{STORM}"))),
-            ));
+            person.insert(StormClothes::at(asset_path(&format!("{name}{STORM}"))));
         }
     }
 }
@@ -334,21 +369,16 @@ fn fall_back_to_plain(
 fn hold_loading(
     hamlet: Res<Hamlet>,
     village: Res<VillageLife>,
-    waiting: Query<
-        (),
-        (
-            With<Villager>,
-            Without<PersonSpawned>,
-            Without<PersonFailed>,
-        ),
-    >,
+    waiting: Query<&PersonNear, (Without<PersonSpawned>, Without<PersonFailed>)>,
     dressing: Query<(), (With<Villager>, With<Dressing>)>,
     dressed: Res<DressedForWeather>,
     mut loading: ResMut<Loading>,
 ) {
     let planning = village.0.is_none() && !hamlet.empty;
     let changing = !dressing.is_empty() || !dressed.0;
-    if loading.ready && (planning || !waiting.is_empty() || changing) {
+    // Those near are waited for; those far off are not spawned at all.
+    let coming = waiting.iter().any(PersonNear::is_near);
+    if loading.ready && (planning || coming || changing) {
         loading.ready = false;
     }
 }
@@ -379,14 +409,15 @@ fn notice_the_player(players: Query<&Player>, mut presence: ResMut<Presence>) {
     }
 }
 
-/// A storm sends people home, and they come out when it has passed. Between the two
+/// A storm sends people home, and they come out when it has passed; those far off and not
+/// spawned as well, so they are where the storm would have them when they come near. Between the two
 /// levels nothing changes, so a storm that wavers does not have them in and out.
 fn weather(
     weather: Option<Res<Weather>>,
     clock: Res<LifeClock>,
     mut hamlet: ResMut<Hamlet>,
     mut village: ResMut<VillageLife>,
-    people: Query<&Villager, With<PersonSpawned>>,
+    people: Query<&Villager>,
 ) {
     let (Some((day, hour)), Some(life)) = (clock.now, village.0.as_mut()) else {
         return;
@@ -416,20 +447,35 @@ fn dress_for_weather(
     hamlet: Res<Hamlet>,
     recipes: Res<Assets<PersonAsset>>,
     server: Res<AssetServer>,
-    mut people: Query<(&PersonFile, &StormClothes, &mut Outfit), With<PersonSpawned>>,
-    waiting: Query<
-        (),
-        (
-            With<StormClothes>,
-            Without<PersonSpawned>,
-            Without<PersonFailed>,
-        ),
-    >,
+    mut people: Query<(
+        &PersonNear,
+        Option<&PersonFile>,
+        &mut StormClothes,
+        Option<&mut Outfit>,
+        Has<PersonSpawned>,
+        Has<PersonFailed>,
+    )>,
     mut dressed: ResMut<DressedForWeather>,
 ) {
-    let mut all = waiting.is_empty();
-    for (file, storm, mut outfit) in &mut people {
-        let wanted = if hamlet.storm { &storm.0 } else { &file.0 };
+    let mut all = true;
+    for (near, file, mut storm, outfit, spawned, failed) in &mut people {
+        // The storm recipe is held while they are spawned, and not while they are away.
+        if !spawned {
+            if storm.recipe.is_some() {
+                storm.recipe = None;
+            }
+            all &= !near.is_near() || failed;
+            continue;
+        }
+        let path = storm.path.clone();
+        let recipe = storm
+            .recipe
+            .get_or_insert_with(|| server.load(path))
+            .clone();
+        let (Some(file), Some(mut outfit)) = (file, outfit) else {
+            continue;
+        };
+        let wanted = if hamlet.storm { &recipe } else { &file.0 };
         let Some(recipe) = recipes.get(wanted) else {
             // A storm recipe that did not load leaves them as they are.
             all &= server.load_state(wanted).is_failed();
@@ -442,6 +488,104 @@ fn dress_for_weather(
     if dressed.0 != all {
         dressed.0 = all;
     }
+}
+
+/// People spawned within `within` metres of the camera and taken away ten metres further.
+#[must_use]
+pub fn near(within: f32) -> PresenceSettings {
+    PresenceSettings {
+        within,
+        beyond: within + 10.0,
+        unseen_for: UNSEEN_FOR,
+        ..PresenceSettings::default()
+    }
+}
+
+/// Levels that draw everybody at `level` whatever their distance, for a look at one.
+#[must_use]
+pub fn only_at(level: PersonLevel) -> PeopleLevels {
+    // A person a pixel high is past every end; one ever so many pixels high is short of it.
+    let (near, far) = (1.0, 1.0e9);
+    let made = PeopleLevels::default();
+    match level {
+        PersonLevel::Street => PeopleLevels {
+            street: near,
+            mid: near,
+            ..made
+        },
+        PersonLevel::Mid => PeopleLevels {
+            street: far,
+            mid: near,
+            ..made
+        },
+        PersonLevel::Far => PeopleLevels {
+            street: far,
+            mid: far,
+            ..made
+        },
+    }
+}
+
+/// What the people drew lately, for a run that times them: counted every
+/// [`PeopleDrawn::EVERY`] frames, so the count costs the frame next to nothing.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PeopleDrawn {
+    /// People spawned.
+    pub people: usize,
+    /// Their meshes visible to some view, the camera's or a shadow's: each is a draw in
+    /// the prepass and the main pass when the camera sees it, and one in each shadow
+    /// cascade it falls in.
+    pub meshes: usize,
+    /// How many of those cast a shadow.
+    pub casters: usize,
+    /// The triangles of those meshes.
+    pub triangles: usize,
+    /// How many people have been spawned since the run began, coming back near included.
+    pub came: usize,
+    /// Frames since the last count.
+    frames: u32,
+}
+
+impl PeopleDrawn {
+    /// How many frames apart the counts are.
+    pub const EVERY: u32 = 30;
+}
+
+/// Counts what the people draw, when a run times them and asked for the count.
+fn count_people(
+    drawn: Option<ResMut<PeopleDrawn>>,
+    came: Query<(), Added<PersonSpawned>>,
+    people: Query<Entity, With<PersonSpawned>>,
+    children: Query<&Children>,
+    parts: Query<(&PersonPart, &ViewVisibility, Has<NotShadowCaster>)>,
+) {
+    let Some(mut drawn) = drawn else {
+        return;
+    };
+    drawn.came += came.iter().count();
+    drawn.frames += 1;
+    if drawn.frames < PeopleDrawn::EVERY {
+        return;
+    }
+    let mut count = PeopleDrawn {
+        came: drawn.came,
+        ..PeopleDrawn::default()
+    };
+    for person in &people {
+        count.people += 1;
+        for part in children.iter_descendants(person) {
+            let Ok((drawn, seen, shadowless)) = parts.get(part) else {
+                continue;
+            };
+            if !seen.get() {
+                continue;
+            }
+            count.meshes += 1;
+            count.casters += usize::from(!shadowless);
+            count.triangles += drawn.triangles as usize;
+        }
+    }
+    *drawn = count;
 }
 
 /// To the walker a person in sight is a capsule from the shins to the shoulders.
@@ -463,47 +607,6 @@ fn stand_in_the_way(
                 radius: GIRTH,
             },
         ));
-    }
-}
-
-/// Takes the shadow from a person far from the player and gives it back when they are
-/// near again. A part the cook left without a shadow is not touched.
-fn far_shadows(
-    mut commands: Commands,
-    players: Query<&Player>,
-    mut people: Query<(Entity, &Transform, &mut FarShadow, Ref<Children>), With<PersonSpawned>>,
-    children: Query<&Children>,
-    parts: Query<(Has<NotShadowCaster>, Has<ShadowTaken>), With<Mesh3d>>,
-) {
-    let Some(player) = players.iter().next() else {
-        return;
-    };
-    for (person, transform, mut shadow, parts_of) in &mut people {
-        let distance = transform.translation.distance(player.walker.feet);
-        let far = if shadow.0 {
-            distance > SHADOW_NEAR
-        } else {
-            distance > SHADOW_FAR
-        };
-        // A garment put on far off casts a shadow until it is taken like the rest.
-        let redressed = far && parts_of.is_changed();
-        if far == shadow.0 && !redressed {
-            continue;
-        }
-        shadow.0 = far;
-        for part in children.iter_descendants(person) {
-            match parts.get(part) {
-                Ok((false, _)) if far => {
-                    commands.entity(part).insert((NotShadowCaster, ShadowTaken));
-                }
-                Ok((_, true)) if !far => {
-                    commands
-                        .entity(part)
-                        .remove::<(NotShadowCaster, ShadowTaken)>();
-                }
-                _ => {}
-            }
-        }
     }
 }
 

@@ -2,14 +2,18 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{CookedBone, CookedClip, CookedDrawn, CookedError, CookedSocket, index, read};
+use super::{
+    CookedBone, CookedClip, CookedDistant, CookedDrawn, CookedError, CookedSocket, check_distant,
+    index, read,
+};
 
 /// The first four bytes of a cooked body.
 pub const BODY_MAGIC: [u8; 4] = *b"APBD";
 /// The version of the layout. A file of another version is refused.
 ///
-/// Up to version 1 a body held its head, its face's shapes and its hair.
-pub const BODY_VERSION: u32 = 2;
+/// Up to version 1 a body held its head, its face's shapes and its hair; up to version 2
+/// it had no pieces for further off.
+pub const BODY_VERSION: u32 = 3;
 /// The extension a cooked body is written under.
 pub const BODY_EXTENSION: &str = "body";
 
@@ -34,6 +38,9 @@ pub struct CookedBody {
     pub drawn: CookedDrawn,
     /// The clips the body can play, retargeted onto this skeleton.
     pub clips: Vec<CookedClip>,
+    /// The skin below the neck as drawn further off, a piece a region. Empty for a body
+    /// cooked to be drawn only near.
+    pub distant: Vec<CookedDistant>,
 }
 
 impl CookedBody {
@@ -59,6 +66,7 @@ impl CookedBody {
         for socket in &self.sockets {
             index("bone", usize::from(socket.bone), bones)?;
         }
+        check_distant(&self.distant, bones)?;
         self.drawn.check(bones)
     }
 

@@ -53,6 +53,9 @@ pub struct PeopleDetail {
     /// Whether a cooked person's small parts and hair cards are drawn only near.
     /// See [`crate::near_only`].
     pub near_parts: bool,
+    /// Whether each file holds the pieces a person is drawn with past street detail, at
+    /// the mid and the far level. See [`crate::DISTANT_LEVELS`].
+    pub distant: bool,
 }
 
 impl PeopleDetail {
@@ -67,6 +70,7 @@ impl PeopleDetail {
         cloth: true,
         small_shadows: true,
         near_parts: false,
+        distant: false,
     };
     /// For people met in a street, a few metres off.
     pub const STREET: Self = Self {
@@ -79,6 +83,7 @@ impl PeopleDetail {
         cloth: false,
         small_shadows: false,
         near_parts: true,
+        distant: true,
     };
 }
 

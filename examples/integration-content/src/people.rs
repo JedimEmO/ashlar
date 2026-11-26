@@ -396,7 +396,12 @@ fn cook_files(assets: &Path, source: &Path, threads: usize) -> Result<CookedPeop
     let detail = PeopleDetail::STREET;
     let takes = read_takes(source)?;
     let pack_hash = blake3::hash(&pack_bytes);
-    let versions = format!("{BODY_VERSION} {HEAD_VERSION} {GARMENT_VERSION} {PERSON_VERSION}");
+    // The levels past street detail are in every key, so a change to how far they are cut
+    // down cooks everybody again.
+    let versions = format!(
+        "{BODY_VERSION} {HEAD_VERSION} {GARMENT_VERSION} {PERSON_VERSION} {:?}",
+        ashlar_people_bake::DISTANT_LEVELS
+    );
 
     let bodies = bodies();
     let body_takes = |on: &[&Villager]| -> Vec<&'static str> {
@@ -716,18 +721,40 @@ fn cook_files(assets: &Path, source: &Path, threads: usize) -> Result<CookedPeop
         for entry in fs::read_dir(directory)? {
             let path = entry?.path();
             let stale = path
-                .extension()
-                .is_some_and(|extension| extension == GARMENT_EXTENSION)
-                && path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| !named.contains(name));
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| stale(name, &named));
             if stale {
                 fs::remove_file(&path)?;
             }
         }
     }
     Ok(result)
+}
+
+/// Whether `name` is a file of the people's this step wrote and no recipe names any more:
+/// a body, a head, a garment or a recipe nobody has, or the key of one; or the key of the
+/// clothes of somebody who no longer lives here.
+fn stale(name: &str, named: &BTreeSet<String>) -> bool {
+    let cooked = [
+        BODY_EXTENSION,
+        HEAD_EXTENSION,
+        GARMENT_EXTENSION,
+        PERSON_EXTENSION,
+    ];
+    let of_kind = |name: &str| {
+        Path::new(name)
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| cooked.contains(&extension))
+    };
+    if let Some(keyed) = name.strip_suffix(".key") {
+        if of_kind(keyed) {
+            return !named.contains(keyed);
+        }
+        return !VILLAGERS.iter().any(|villager| villager.name == keyed);
+    }
+    of_kind(name) && !named.contains(name)
 }
 
 /// Writes a file under the people's directory, and its block-compressed copy beside it.
@@ -899,6 +926,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_file_no_recipe_names_is_stale_and_so_is_its_key() {
+        let named: BTreeSet<String> = ["road-guard.body", "night-guard.head", "night-guard.person"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert!(
+            stale("night-guard.body", &named),
+            "he moved to his brother's"
+        );
+        assert!(stale("night-guard.body.key", &named));
+        assert!(!stale("road-guard.body", &named));
+        assert!(!stale("road-guard.body.key", &named));
+        assert!(!stale("night-guard.head.key", &named));
+        assert!(!stale("night-guard.key", &named), "his clothes' key");
+        assert!(stale("nobody.key", &named));
+        assert!(stale("road-guard.torso.0a1b2c3d.garment", &named));
+        assert!(!stale("hamlet.village.ron", &named), "not a person's");
     }
 
     #[test]
