@@ -50,6 +50,7 @@
   - [0025 Bodies and what they wear](adr/0025-bodies-and-what-they-wear.md)
   - [0026 A head of one's own](adr/0026-a-head-of-ones-own.md)
   - [0027 A crowd](adr/0027-a-crowd.md)
+  - [0028 Staged scenes](adr/0028-staged-scenes.md)
 
 ---
 

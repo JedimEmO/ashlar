@@ -1,6 +1,7 @@
 # ADR 0024: People are driven, and a plan is one driver
 
 Status: accepted, 2026-11-25. A far person's shadow, which the game kept, is the library's since ADR 0027.
+Since ADR 0028 a staged scene claims people, and the planned day fades out of the clip it is handed a person in.
 
 ## Context
 
@@ -156,11 +157,11 @@ The storm's rule, the doors and the tools were moved as they were, and the tests
 
 ## What is still short
 
-- Nothing claims anybody yet. The storm still goes through `send_home`, inside the plan, because the plan has to know where home is and when to come back out.
+- Nothing claims anybody yet. The storm still goes through `send_home`, inside the plan, because the plan has to know where home is and when to come back out. (Since ADR 0028 a staged scene claims its people; the storm still does not.)
 - A villager taken while sent home is no longer sent home when given back. They walk back into their plan, and the storm sends them home again only once they are in it.
 - The ground and a person's capsule for the walker stay in the game. A second game writes its own.
 - `Footing` belongs to the planned day, and is asked what a person is doing in its words, because a seat is not the floor. A driver of another model asks the game for the ground in its own way.
-- There is no cutscene sequencer. The headless test is the only driver besides the plan.
+- There is no cutscene sequencer. The headless test is the only driver besides the plan. (ADR 0028 adds one, `ashlar-people-scene`.)
 
 ## Alternatives
 

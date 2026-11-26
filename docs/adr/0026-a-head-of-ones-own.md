@@ -1,6 +1,7 @@
 # ADR 0026: A head of one's own
 
 Status: accepted, 2026-11-26. The versions of the files, the stale file and the night watchman's eyes are amended by ADR 0027.
+The open mouth, the cook for a close-up and the change of head are amended by ADR 0028.
 
 ## Context
 
@@ -180,10 +181,10 @@ and the two people in a colouring not their body's have a skin material of their
 
 ## What is still short
 
-- **An open mouth.** At street detail the face keeps only the two blink shapes, so no still shows teeth against another head's lips. The cook sets every shape to zero at the edge, and the shapes are the body's own, scaled to its height.
-- **A cook for a close-up.** The head would carry all 52 shapes; at 48 bytes a vertex a shape, the 4,739 vertices of a head's skin come to 11.8 MB a head on the GPU, by arithmetic and not measured.
+- **An open mouth.** At street detail the face keeps only the two blink shapes, so no still shows teeth against another head's lips. The cook sets every shape to zero at the edge, and the shapes are the body's own, scaled to its height. (ADR 0028 looked: the teeth do not drop with the jaw, and the skin under the chin folds.)
+- **A cook for a close-up.** The head would carry all 52 shapes; at 48 bytes a vertex a shape, the 4,739 vertices of a head's skin come to 11.8 MB a head on the GPU, by arithmetic and not measured. (ADR 0028 cooks one: by the same estimate the 50 shapes more are 11.4 MB, and it keeps 26.)
 - **Stubble on a shared body.** It would need the skin's maps per person, or stubble as geometry.
-- **A change of head.** `PersonHead` is read once, at spawn.
+- **A change of head.** `PersonHead` is read once, at spawn. (Since ADR 0028 `CloseUp` draws a person with another head while it is on them.)
 - **A stale file.** The content step leaves a body nobody has any more where it was; only garments are swept. (Since ADR 0027 it sweeps every file of the people's it wrote and no recipe names.)
 
 ## Alternatives

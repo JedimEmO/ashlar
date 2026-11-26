@@ -1,6 +1,6 @@
 # ADR 0027: A crowd
 
-Status: accepted, 2026-11-26.
+Status: accepted, 2026-11-26. The cook for close-ups is amended by ADR 0028.
 
 ## Context
 
@@ -247,7 +247,7 @@ a seam is welded and a back face is not, and a map is read in linear light and b
 - **Phones and the browser.** Nothing here needs what WebGL2 lacks, and the dithered fade is Bevy's own, but neither was timed.
 - **A mesh codec.** The pieces and the parts are written plain.
 - **Cards far off.** The hair's cards end where the mid level does.
-- **A cook for close-ups.** `PORTRAIT` writes no pieces, and nothing cooks it yet.
+- **A cook for close-ups.** `PORTRAIT` writes no pieces, and nothing cooks it yet. (Since ADR 0028 the template cooks three heads at `PeopleDetail::CLOSE_UP`, which writes none either.)
 - **The skin's region under a low neckline.** A garment that covers a region drops all of its skin past street detail; one cut low would show the inside of the body, and we did not find one in the slice.
 
 ## Alternatives

@@ -210,7 +210,7 @@ The frame did not get slower; three runs of one build differ by as much as befor
 - **No plates in the slice.** The cut-in-company rule has not been seen on armour in the game.
 - **A change of body.** `PersonBody` is read once, at spawn.
 - **The far mesh and levels of detail.** A body in pieces is the start of it: the pieces of a far person could be merged with what they wear. ADR 0027 does that, with the skin a region at a time.
-- **A cook for a close-up.** The names allow it; nothing writes one.
+- **A cook for a close-up.** The names allow it; nothing writes one. (Since ADR 0028 the template cooks heads alone for close-ups, into `people/close/`, and a scene puts them on with `CloseUp`; the recipe is not cooked again.)
 
 ## Alternatives
 
