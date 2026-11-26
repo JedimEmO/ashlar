@@ -61,6 +61,9 @@ pub struct Villager {
     stopped: f32,
     /// Whether they are out of their plan for somebody's claim.
     taken: bool,
+    /// The clip they were in when they were given back, the time into it then, and the
+    /// clock's seconds then: what their first clip of the plan comes in over.
+    handed: Option<(String, f32, f32)>,
 }
 
 impl Villager {
@@ -79,6 +82,7 @@ impl Villager {
             behind: 0.0,
             stopped: 0.0,
             taken: false,
+            handed: None,
         }
     }
 
@@ -202,6 +206,20 @@ pub(crate) fn drive_villagers<F: Footing>(
             let left = drive.seen.then(|| (drive.at.xz(), drive.facing));
             life.give_back(index, mine, left);
             villager.taken = false;
+            // And whatever had them left them in a clip, which their day's comes in over.
+            villager.handed = match &drive.motion {
+                Motion::Rest => None,
+                Motion::Play { clip, time } => Some((clip.clone(), *time, seconds)),
+                Motion::Travel { clip, metres } => {
+                    let speed = clips.0.get(clip).map_or(0.0, |clip| clip.speed);
+                    let time = if speed > 1e-3 {
+                        metres / speed
+                    } else {
+                        *metres
+                    };
+                    Some((clip.clone(), time, seconds))
+                }
+            };
         }
         let moment = life.moment(index, mine);
         let walking = moment.doing == Activity::Walk;
@@ -334,6 +352,25 @@ pub(crate) fn drive_villagers<F: Footing>(
             }
         } else {
             Motion::Play { clip, time: into }
+        };
+        // Given back, they leave the clip they were handed in over a fade, unless their day
+        // has them in it.
+        let leaving = match villager.handed.take() {
+            Some((clip, time, since)) if seconds - since < fade => {
+                let into = seconds - since;
+                let ours = match &motion {
+                    Motion::Travel { clip, .. } | Motion::Play { clip, .. } => Some(clip),
+                    Motion::Rest => None,
+                };
+                let handed = (ours != Some(&clip)).then(|| Leaving {
+                    clip: clip.clone(),
+                    time: time + into,
+                    progress: into / fade,
+                });
+                villager.handed = Some((clip, time, since));
+                handed.or(leaving)
+            }
+            _ => leaving,
         };
         if drive.motion != motion {
             drive.motion = motion;

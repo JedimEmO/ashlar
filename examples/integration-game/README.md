@@ -86,6 +86,8 @@ The handheld tier runs the station and was not tuned for it.
 | `F` | Fly the camera free of the walker; `Space` and `C` go up and down |
 | `F3` | Show the debug line |
 | `F4` | Step the look: `plain`, `soft`, `heavy` |
+| `G` | Play the watch changing at the bridge; it also plays by itself as the clock passes 17:36 |
+| `Enter` | Skip the scene that plays |
 
 Look at a door, a chest or a shelf and a label under the crosshair says what it is and which key uses it.
 A jump spends fatigue and a walker with too little left is too winded to jump; stand, walk or hold `Z` to get it back.
@@ -111,6 +113,10 @@ Switch `P` off at the cottage's front door to see what the culler hides.
 | `--time DIR` | Time 300 frames of each shot into `DIR/time.jsonl` |
 | `--size WxH` | Draw the stills and the timing at another size |
 | `--cascades COUNT,FIRST[,MAP[,DEPTH,NORMAL]]` | Try other sun shadow cascades |
+| `--scene NAME` | Play a staged scene as the game starts; a still of it is taken at its hour unless `--at` or `--hour` place it |
+| `--scene-at SECONDS` | Hold the scene at that time, for `--screenshot` or `--time` |
+| `--scene-after SECONDS` | Wait that long before playing it |
+| `--no-close-ups` | Play it with everybody's own head |
 
 `just slice --handheld` passes the options through.
 The stills are 1280 by 800, taken headless on a manual clock of a sixtieth of a second.
@@ -168,6 +174,7 @@ Without opening a browser, `cargo check --target wasm32-unknown-unknown -p integ
 | `src/fixtures.rs` | Where each light goes, read from a building's cooked furniture ids and its rooms |
 | `src/air.rs` | The haze by look, hour and weather, and the fires, smoke and dust, read from the same ids and rooms |
 | `src/hud.rs` | The loading test, the loading screen and the debug line |
+| `src/scenes.rs` | The staged scenes: who plays which role, when one plays, the ground under it, and its lines on screen |
 | `src/play/` | The game on top: `target`, `things`, `devices`, `items`, `texts`, `fatigue`, `rest`, `breaking`, `ui` and `stills` |
 | `src/capture.rs` | The stills |
 | `src/landmarks.rs` | The settlement's numbers, and `landmarks::station`'s, as `f32` twins of `integration_content::settlement` and `integration_content::station`; tests in `tools/web-probe` hold them equal |

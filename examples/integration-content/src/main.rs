@@ -426,6 +426,17 @@ fn cook_people(threads: usize, lamps: &[[f64; 2]]) -> Result<()> {
             megabytes(people.bc_bytes)
         );
     }
+    if let Some(seconds) = people.close_workshop {
+        println!("the workshop for close-ups took {seconds:.1} s to set up");
+    }
+    for (name, plain, bc, seconds) in &people.close_ups {
+        println!(
+            "close-up head {name}: {:.2} MB, {:.2} MB with BC7 maps{}",
+            megabytes(*plain),
+            megabytes(*bc),
+            seconds.map_or_else(|| ", kept".to_owned(), |s| format!(", cooked in {s:.1} s"))
+        );
+    }
     Ok(())
 }
 

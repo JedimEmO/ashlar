@@ -1,0 +1,122 @@
+// The watch changes at the bridge at dusk. The day watchman hands his post to the night
+// watchman, the elder comes down the bank to look on and has her say, and the day
+// watchman goes home.
+//
+// Marks are world [x, z]; facings are degrees about the vertical, 0 facing +Z and 90 +X.
+//
+// Everybody stands with their hands on their hips while they wait: the `idle` take looks
+// round over the left shoulder, and `listen` scratches the head.
+(
+    roles: [
+        (name: "day", enter: Some("post"), within: 3.0),
+        (name: "night", enter: Some("road"), within: 12.0),
+        (name: "elder", optional: true, enter: Some("bank"), within: 10.0),
+    ],
+    marks: {
+        // The watch's post at the foot of the bridge, facing across the road.
+        "post": (at: (113.6, 65.7), facing: Some(0.0)),
+        // Where the night watchman stops to take it over, beside it.
+        "relief": (at: (112.4, 64.7)),
+        // Up the road, where he comes from, and where the day watchman goes.
+        "road": (at: (99.0, 63.9)),
+        "near": (at: (106.5, 64.2)),
+        // He steps off the post behind it, clear of the night watchman, and goes.
+        "off": (at: (112.6, 66.6)),
+        "away": (at: (106.4, 65.0)),
+        // The elder comes down from the bank above the road, and goes back up it.
+        "bank": (at: (104.5, 71.0)),
+        "beside": (at: (110.4, 67.3)),
+        "aside": (at: (107.0, 68.6)),
+        // Where the cameras stand.
+        "ramp": (at: (119.0, 63.2)),
+        "verge": (at: (102.5, 62.6)),
+    },
+    tracks: {
+        "day": [
+            Walk(to: "post"),
+            Stand("arms-crossed"),
+            Wait(Reached("night", "near")),
+            Look(Some(Role("night"))),
+            Wait(Reached("night", "here")),
+            Stand("hands-on-hips"),
+            Face(Role("night")),
+            Point("speaking"),
+            Say(line: "Quiet on the road today. One carter at noon, and nobody since.", for: 4.2),
+            Point("told"),
+            Wait(Reached("night", "answered")),
+            Look(Some(Role("elder"))),
+            Wait(Reached("elder", "said")),
+            Look(Some(Role("night"))),
+            Expression(Some(Smile)),
+            Say(line: "She tells us that every night.", for: 2.6),
+            Point("laughed"),
+            Play(clip: "wave"),
+            Point("waved"),
+            Look(None),
+            Expression(None),
+            Walk(to: "off"),
+            Point("stepped"),
+            Walk(to: "away"),
+            Point("gone"),
+        ],
+        "night": [
+            Walk(to: "near"),
+            Point("near"),
+            Walk(to: "relief"),
+            Point("here"),
+            Face(Role("day")),
+            Look(Some(Role("day"))),
+            Wait(Reached("day", "told")),
+            Say(line: "Then I'll have a quiet night of it.", for: 2.8),
+            Point("answered"),
+            Look(Some(Role("elder"))),
+            Wait(Reached("elder", "said")),
+            Look(Some(Role("day"))),
+            Wait(Reached("day", "stepped")),
+            Look(None),
+            Walk(to: "post"),
+            Look(Some(Role("day"))),
+            Expression(Some(Stern)),
+            Point("posted"),
+        ],
+        "elder": [
+            Wait(Reached("night", "near")),
+            Walk(to: "beside"),
+            Face(Role("night")),
+            Look(Some(Role("day"))),
+            Stand("arms-crossed"),
+            Wait(Reached("night", "answered")),
+            Look(Some(Role("night"))),
+            Expression(Some(Worried)),
+            Say(line: "Mind the east lamp tonight. It gutters in the wind.", for: 3.4),
+            Point("said"),
+            Expression(None),
+            Look(Some(Role("day"))),
+            Wait(Reached("day", "stepped")),
+            Wait(For(2.5)),
+            Look(None),
+            Walk(to: "aside"),
+            Face(Role("night")),
+            Look(Some(Role("night"))),
+        ],
+    },
+    settings: (stand: "hands-on-hips"),
+    camera: [
+        // From the bridge: the day watchman at his post, the night watchman coming up the road.
+        (frame: Fixed(from: "ramp", lift: 1.9, look: Role("night")), fov: 42.0, lasts: Reached("night", "near")),
+        // The two of them as he arrives and they turn to each other.
+        (frame: TwoShot(a: "night", b: "day", side: Right), fov: 34.0, lasts: Reached("day", "speaking")),
+        // Over the night watchman's shoulder onto the day watchman as he hands over.
+        (frame: OverShoulder(of: "night", onto: "day", side: Right), fov: 32.0, lasts: Reached("day", "told")),
+        // And back over the day watchman's onto the night watchman's answer.
+        (frame: OverShoulder(of: "day", onto: "night", side: Left), fov: 32.0, lasts: Reached("night", "answered")),
+        // The elder, worried for the lamp.
+        (frame: CloseUp(on: "elder", side: 20.0, distance: 0.95), fov: 26.0, lasts: Reached("elder", "said"), move: Push(0.15)),
+        // The day watchman, smiling at that.
+        (frame: CloseUp(on: "day", side: -20.0, distance: 0.95), fov: 28.0, lasts: Reached("day", "laughed")),
+        // He waves and goes home up the road, and the night watchman takes the post.
+        (frame: Fixed(from: "verge", lift: 1.6, look: Role("day")), fov: 34.0, lasts: Reached("night", "posted")),
+        // The night watchman on his own, watching him go.
+        (frame: CloseUp(on: "night", side: -35.0, distance: 1.05), fov: 26.0, lasts: Reached("day", "gone"), move: Push(0.12)),
+    ],
+)

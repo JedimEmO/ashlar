@@ -72,6 +72,16 @@ impl PeopleDetail {
         near_parts: false,
         distant: false,
     };
+    /// For a head cooked for close-ups beside a person cooked at [`Self::STREET`]: the
+    /// face keeps its shapes and the eyes and the hair have portrait maps, while the skin
+    /// is drawn with the street body's maps, so its own are baked no larger than the
+    /// street's. A head cooked at it has no pieces for further off and is drawn near only.
+    pub const CLOSE_UP: Self = Self {
+        skin: 1024,
+        garments: 256,
+        cloth: false,
+        ..Self::PORTRAIT
+    };
     /// For people met in a street, a few metres off.
     pub const STREET: Self = Self {
         skin: 1024,
@@ -95,6 +105,7 @@ pub struct PeopleWorkshop {
     wardrobe: EquipmentRegistry,
     fabrics: MaterialSynthCatalog,
     detail: PeopleDetail,
+    shapes: Option<Vec<String>>,
 }
 
 impl PeopleWorkshop {
@@ -107,7 +118,17 @@ impl PeopleWorkshop {
             wardrobe: EquipmentRegistry::with_builtins(),
             fabrics: MaterialSynthCatalog::with_builtins(),
             detail,
+            shapes: None,
         }
+    }
+
+    /// Keeps only the face's shapes named in `shapes` where the detail keeps the face's
+    /// shapes at all, and the two that blink in any case: what a game's expressions move,
+    /// and no more.
+    #[must_use]
+    pub fn keeping_shapes(mut self, shapes: &[&str]) -> Self {
+        self.shapes = Some(shapes.iter().map(|&shape| shape.to_owned()).collect());
+        self
     }
 
     /// The detail people are made at.
@@ -175,12 +196,18 @@ impl PeopleWorkshop {
 
     /// Drops the face's shapes the detail does not keep.
     fn keep_expressions(&self, character: &mut GeneratedCharacter) {
-        if !self.detail.expressions {
-            character
-                .body_mesh
-                .morph_targets
-                .retain(|shape| shape.name.starts_with("eyeBlink"));
-        }
+        let kept = |name: &str| {
+            name.starts_with("eyeBlink")
+                || (self.detail.expressions
+                    && self
+                        .shapes
+                        .as_ref()
+                        .is_none_or(|shapes| shapes.iter().any(|shape| shape == name)))
+        };
+        character
+            .body_mesh
+            .morph_targets
+            .retain(|shape| kept(&shape.name));
     }
 
     /// The strictest way the slots `wardrobe` fills clip the hair: the cut of hair a body

@@ -189,6 +189,7 @@ pub fn plugin(app: &mut App) {
     }
     app.add_plugins((
         AshlarPeoplePlugin,
+        crate::scenes::plugin,
         LifePlugin::<Collisions>::new(settings()),
         OpenDoorsPlugin::default(),
         CarryToolsPlugin { grip: held_at },

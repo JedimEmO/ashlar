@@ -22,6 +22,8 @@
 //! | `F` | Fly the camera free of the walker, `Space` and `C` up and down |
 //! | `F3` | The debug line |
 //! | `F4` | Step the look: plain, soft, heavy |
+//! | `G` | Play the watch changing at the bridge |
+//! | `Enter` | Skip the scene that plays |
 //!
 //! `--handheld` draws with `SurfaceQuality::HANDHELD`, the handheld particle
 //! pool and no haze. `--look NAME` starts in that look, `soft` by default.
@@ -50,7 +52,11 @@
 //! NAME@X,Z,FACING` stands one more, a resident's recipe, where it says, and
 //! `--levels street|mid|far` draws everybody at that level of detail.
 //! `--near METRES` spawns people within that many metres of the camera, 90 by
-//! default, to watch them come and go. `--air off` takes the haze and
+//! default, to watch them come and go. `--scene NAME` plays a staged scene as the
+//! game starts, `--scene-at SECONDS` holds it at that time for a still, and
+//! `--no-close-ups` plays it with everybody's own head, and `--scene-after SECONDS`
+//! waits that long before playing it; a still of a scene is taken at its hour unless
+//! `--at` or `--hour` place it. `--air off` takes the haze and
 //! every emitter away, for an A/B of what they cost. `--cascades
 //! COUNT,FIRST[,MAP[,DEPTH_BIAS,NORMAL_BIAS]]` tries other sun shadow
 //! cascades.
@@ -80,7 +86,10 @@ use integration_game::{ASSETS, Options, SlicePlugin, capture, look};
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::too_many_lines, reason = "one short arm an argument")]
 fn options() -> Options {
-    use integration_game::capture::{Doors, Shot};
+    use integration_game::{
+        capture::{Doors, Shot},
+        scenes::SceneAsked,
+    };
     use std::path::PathBuf;
 
     let mut options = Options::default();
@@ -116,6 +125,20 @@ fn options() -> Options {
                     .and_then(|text| integration_game::crowd::Model::parse(&text));
             }
             "--near" => options.near = number(arguments.next()),
+            "--scene" | "--scene-at" | "--scene-after" | "--no-close-ups" => {
+                let asked = options.scene.get_or_insert_with(|| SceneAsked {
+                    name: "watch".to_owned(),
+                    at: None,
+                    close_ups: true,
+                    after: None,
+                });
+                match argument.as_str() {
+                    "--scene" => asked.name = arguments.next().unwrap_or_default(),
+                    "--scene-at" => asked.at = number(arguments.next()),
+                    "--scene-after" => asked.after = number(arguments.next()),
+                    _ => asked.close_ups = false,
+                }
+            }
             "--levels" => {
                 use ashlar_people_bevy::PersonLevel;
                 options.levels = match arguments.next().as_deref() {
@@ -208,6 +231,20 @@ fn options() -> Options {
                 }
             }
             other => warn!("unknown argument {other:?}"),
+        }
+    }
+    // A still of a scene, unless it is placed by hand, is taken at the scene's hour with
+    // the player standing out of everybody's way; the scene has the camera.
+    if let Some(staging) = options
+        .scene
+        .as_ref()
+        .and_then(|asked| integration_game::scenes::staging(&asked.name))
+    {
+        let shot = shot.get_or_insert_with(Shot::spawn);
+        if shot.name == "spawn" {
+            shot.name = staging.name.into();
+            shot.at = staging.stand;
+            shot.hour = staging.hour;
         }
     }
     options.shot = shot;
@@ -629,6 +666,9 @@ fn main() -> AppExit {
     }
     if let Some(near) = options.near {
         app.insert_resource(integration_game::people::near(near));
+    }
+    if let Some(scene) = options.scene.clone() {
+        app.insert_resource(scene);
     }
     if let Some(level) = options.levels {
         app.insert_resource(integration_game::people::only_at(level));

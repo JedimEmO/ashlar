@@ -69,6 +69,7 @@ pub mod look;
 pub mod people;
 pub mod place;
 pub mod play;
+pub mod scenes;
 pub mod sky;
 pub mod space;
 pub mod view;
@@ -138,6 +139,9 @@ pub struct Options {
     /// `--near METRES`: people are spawned within that many metres of the camera and
     /// taken away ten metres further, to watch them come and go; 90 by default.
     pub near: Option<f32>,
+    /// `--scene NAME`: a scene played as the game starts, `--scene-at SECONDS` held at
+    /// that time, and `--no-close-ups` with everybody's own head.
+    pub scene: Option<crate::scenes::SceneAsked>,
 }
 
 /// Which parts of the lens a run draws: `--lens all` (the default), `--lens
@@ -277,6 +281,7 @@ impl Default for Options {
             model: None,
             levels: None,
             near: None,
+            scene: None,
         }
     }
 }

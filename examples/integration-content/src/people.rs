@@ -50,6 +50,20 @@ pub const PEOPLE_BC_DIR: &str = "people-bc";
 /// Where the body pack and the takes are: the workspace's `assets/people`.
 pub const SOURCE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/people");
 
+/// Where the heads cooked for close-ups go, under the people's directory: a head each, by
+/// the same name as the person's own.
+pub const CLOSE_DIR: &str = "close";
+
+/// The villagers who have a head cooked for close-ups: the three in the scene at the
+/// bridge.
+pub const CLOSE_UPS: [&str; 3] = ["road-guard", "night-guard", "green-elder"];
+
+/// The scenes the game plays, as written in the repository, copied under its assets.
+pub const SCENES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/scenes");
+
+/// Where the scenes go, under the game's assets.
+pub const SCENES_DIR: &str = "scenes";
+
 /// How the name of a person's storm recipe ends, after their own name.
 pub const STORM: &str = "@storm";
 
@@ -235,7 +249,7 @@ fn bodies() -> Vec<(&'static Villager, Vec<&'static Villager>)> {
 }
 
 /// What a run of [`cook`] did.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct CookedPeople {
     /// The files written this run.
     pub written: Vec<PathBuf>,
@@ -248,6 +262,11 @@ pub struct CookedPeople {
     pub bc_bytes: usize,
     /// Why no people were cooked, when none were.
     pub skipped: Option<String>,
+    /// The heads cooked for close-ups: who, their bytes plain and with BC7 maps, and the
+    /// seconds the cook of each took, none for one kept.
+    pub close_ups: Vec<(&'static str, usize, usize, Option<f32>)>,
+    /// Seconds setting up the workshop for close-ups took, when one was needed.
+    pub close_workshop: Option<f32>,
 }
 
 /// The game's path to a villager's recipe, relative to its assets.
@@ -277,11 +296,169 @@ pub fn cook(
     threads: usize,
     lamps: &[[f64; 2]],
 ) -> Result<CookedPeople> {
-    let cooked = cook_files(assets, source, threads)?;
+    let mut cooked = cook_files(assets, source, threads)?;
     if cooked.skipped.is_none() {
         write_village(assets, lamps)?;
+        cook_close_ups(assets, source, threads, &mut cooked)?;
     }
+    write_scenes(assets)?;
     Ok(cooked)
+}
+
+/// Copies every scene the repository has into the game's assets, each checked first.
+fn write_scenes(assets: &Path) -> Result<()> {
+    let directory = assets.join(SCENES_DIR);
+    fs::create_dir_all(&directory)?;
+    for entry in fs::read_dir(SCENES)? {
+        let path = entry?.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".scene.ron") {
+            continue;
+        }
+        let text = fs::read_to_string(&path).with_context(|| path.display().to_string())?;
+        let script = ashlar_people_scene::Script::from_ron(&text)
+            .with_context(|| format!("the scene {name}"))?;
+        script
+            .check()
+            .with_context(|| format!("the scene {name}"))?;
+        fs::write(directory.join(name), text)?;
+    }
+    Ok(())
+}
+
+/// Cooks the heads of [`CLOSE_UPS`] at [`PeopleDetail::CLOSE_UP`] into [`CLOSE_DIR`],
+/// keeping the face's shapes a scene moves and no others, and leaves alone any whose key
+/// is the same.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one pass over the keys, the cook, the files and the sweep"
+)]
+fn cook_close_ups(
+    assets: &Path,
+    source: &Path,
+    threads: usize,
+    cooked: &mut CookedPeople,
+) -> Result<()> {
+    let detail = PeopleDetail::CLOSE_UP;
+    let shapes = ashlar_people_scene::face::FACE_SHAPES;
+    let directory = assets.join(PEOPLE_DIR).join(CLOSE_DIR);
+    let bc_directory = cfg!(feature = "bc").then(|| assets.join(PEOPLE_BC_DIR).join(CLOSE_DIR));
+    for directory in std::iter::once(&directory).chain(bc_directory.as_ref()) {
+        fs::create_dir_all(directory)?;
+    }
+    let pack_bytes = fs::read(source.join("canonical.bodypack"))?;
+    let pack_hash = blake3::hash(&pack_bytes);
+    let key_of = |villager: &Villager| {
+        let body = villager.body_of();
+        blake3::Hasher::new()
+            .update(format!("{HEAD_VERSION} {:?}", ashlar_people_bake::DISTANT_LEVELS).as_bytes())
+            .update(pack_hash.as_bytes())
+            .update(
+                format!(
+                    "{} {:?} {} {:?} {detail:?} {shapes:?} {:?} {:?}",
+                    body.seed,
+                    body.role,
+                    villager.seed,
+                    villager.role,
+                    villager.wardrobe().hat,
+                    villager.on_watch().then(|| villager.cloaked().hat),
+                )
+                .as_bytes(),
+            )
+            .finalize()
+            .to_hex()
+            .to_string()
+    };
+    let wanted: Vec<&'static Villager> = CLOSE_UPS
+        .iter()
+        .filter_map(|name| VILLAGERS.iter().find(|villager| villager.name == *name))
+        .collect();
+    let file_of = |villager: &Villager| head_file(villager.name);
+    let there = |villager: &Villager| {
+        let name = file_of(villager);
+        directory.join(&name).exists()
+            && bc_directory
+                .as_ref()
+                .is_none_or(|bc| bc.join(&name).exists())
+            && fs::read_to_string(directory.join(format!("{name}.key")))
+                .is_ok_and(|key| key == key_of(villager))
+    };
+    let jobs: Vec<&'static Villager> = wanted.iter().copied().filter(|v| !there(v)).collect();
+    let mut seconds = std::collections::BTreeMap::new();
+    if !jobs.is_empty() {
+        let started = std::time::Instant::now();
+        let pack = decode_body_pack(&pack_bytes).context("the body pack did not decode")?;
+        let workshop = PeopleWorkshop::new(pack, detail).keeping_shapes(&shapes);
+        cooked.close_workshop = Some(started.elapsed().as_secs_f32());
+        let cook_one = |villager: &'static Villager| -> Result<(File, f32)> {
+            let started = std::time::Instant::now();
+            let body = Person::cast(villager.body_of().seed, villager.body_of().role);
+            let person = Person::cast(villager.seed, villager.role);
+            let head = workshop
+                .cook_head(
+                    &body.spec,
+                    &person.spec,
+                    person.hair,
+                    &villager.hair_clips(&workshop)?,
+                )
+                .with_context(|| format!("the close-up head of `{}`", villager.name))?;
+            let bc = block_compressed_head(&head)?;
+            Ok((
+                (file_of(villager), head.to_bytes()?, bc),
+                started.elapsed().as_secs_f32(),
+            ))
+        };
+        let mut done: Vec<Option<Result<(File, f32)>>> = jobs.iter().map(|_| None).collect();
+        let per_thread = jobs.len().div_ceil(threads.max(1));
+        std::thread::scope(|scope| {
+            for (jobs, slots) in jobs.chunks(per_thread).zip(done.chunks_mut(per_thread)) {
+                let cook_one = &cook_one;
+                scope.spawn(move || {
+                    for (job, slot) in jobs.iter().zip(slots) {
+                        *slot = Some(cook_one(job));
+                    }
+                });
+            }
+        });
+        for (villager, done) in jobs.iter().zip(done) {
+            let (file, took) = done.context("a cooking thread stopped early")??;
+            fs::write(directory.join(&file.0), &file.1)?;
+            if let (Some(bc_directory), Some(bc)) = (&bc_directory, &file.2) {
+                fs::write(bc_directory.join(&file.0), bc)?;
+            }
+            fs::write(directory.join(format!("{}.key", file.0)), key_of(villager))?;
+            cooked.written.push(directory.join(&file.0));
+            seconds.insert(villager.name, took);
+        }
+    }
+    // A head for close-ups of somebody no longer on the list is not kept.
+    for directory in std::iter::once(&directory).chain(bc_directory.as_ref()) {
+        for entry in fs::read_dir(directory)? {
+            let path = entry?.path();
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            let head = name.strip_suffix(".key").unwrap_or(name);
+            if !wanted.iter().any(|villager| file_of(villager) == head) {
+                fs::remove_file(&path)?;
+            }
+        }
+    }
+    let size =
+        |file: &Path| usize::try_from(fs::metadata(file).map_or(0, |m| m.len())).unwrap_or(0);
+    for villager in wanted {
+        let name = file_of(villager);
+        cooked.close_ups.push((
+            villager.name,
+            size(&directory.join(&name)),
+            bc_directory.as_ref().map_or(0, |bc| size(&bc.join(&name))),
+            seconds.get(villager.name).copied(),
+        ));
+    }
+    Ok(())
 }
 
 /// Writes the village's file: the hamlet, with every villager walking and running at the

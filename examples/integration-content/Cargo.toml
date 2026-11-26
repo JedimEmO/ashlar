@@ -46,6 +46,9 @@ ashlar-people.workspace = true
 ashlar-people-bake.workspace = true
 ashlar-people-cast.workspace = true
 ashlar-people-life.workspace = true
+# The scenes' scripts, checked before they are written for the game, and the face's
+# shapes a scene moves, which are all a head cooked for close-ups keeps.
+ashlar-people-scene.workspace = true
 ashlar-people-wardrobe.workspace = true
 ron.workspace = true
 blake3.workspace = true
