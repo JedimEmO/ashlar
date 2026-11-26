@@ -230,7 +230,12 @@ impl Plugin for LevelsPlugin {
             .init_resource::<LevelDistances>()
             .configure_sets(
                 Update,
-                LevelPeople.after(DrivePeople::Apply).before(AnimatePeople),
+                // After the dressing, so a part is given its range in the frame it is
+                // spawned, and never in the frame a change of clothes despawns it.
+                LevelPeople
+                    .after(DrivePeople::Apply)
+                    .after(crate::dress::swap_heads)
+                    .before(AnimatePeople),
             )
             .add_systems(
                 Update,
@@ -288,7 +293,7 @@ fn range_parts(
         }
         let range = distances.range(part.levels);
         if had != Some(&range) {
-            commands.entity(entity).insert(range);
+            commands.entity(entity).try_insert(range);
         }
     }
 }
@@ -354,7 +359,7 @@ fn place_people(
                 level.set_if_neq(now);
             }
             None => {
-                commands.entity(entity).insert(now);
+                commands.entity(entity).try_insert(now);
             }
         }
         match posed {
@@ -362,7 +367,7 @@ fn place_people(
                 posed.set_if_neq(pose);
             }
             None => {
-                commands.entity(entity).insert(pose);
+                commands.entity(entity).try_insert(pose);
             }
         }
     }

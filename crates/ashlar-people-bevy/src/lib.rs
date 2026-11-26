@@ -391,7 +391,7 @@ pub(crate) fn thin_shadows(
                 continue;
             };
             if !casts_thin_shadow(name.as_str()) {
-                commands.entity(part).insert(NotShadowCaster);
+                commands.entity(part).try_insert(NotShadowCaster);
             }
         }
     }

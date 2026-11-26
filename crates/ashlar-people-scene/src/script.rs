@@ -155,7 +155,7 @@ pub enum Beat {
         #[serde(default, rename = "for")]
         lasts: Option<f32>,
     },
-    /// Says a line: the talking clip, the mouth moving and a [`Cue::Line`] for the game
+    /// Says a line: the talking clip, the mouth moving and a [`Cue::Line`](crate::Cue::Line) for the game
     /// to show or play.
     Say {
         /// What is said.
