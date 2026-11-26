@@ -3,16 +3,21 @@
 //! ```text
 //! cargo run --release -p ashlar-people-bake --example person_stats -- people/road-guard.person
 //! cargo run --release -p ashlar-people-bake --example person_stats -- people/road-guard.body
+//! cargo run --release -p ashlar-people-bake --example person_stats -- people/night-guard.head
 //! ```
 //!
-//! A `.person` is counted as the person is drawn: their body and every garment they wear,
-//! with the skin under the garments and the cuts of hair not worn left out.
+//! A `.person` is counted as the person is drawn: their body, their head and every garment
+//! they wear, with the skin under the garments and the cuts of hair not worn left out.
+//!
+//! What a file weighs on the GPU is estimated as Bevy uploads it: each vertex's position,
+//! normal, tangent, texture coordinate, joints and weights, four bytes an index, 48 bytes
+//! a vertex for each morph target, and the maps with their levels as they are held.
 
 use std::{env, fs, path::Path, process::ExitCode};
 
 use ashlar_people::{
     BodyRegionMask, HairClipMode,
-    cooked::{CookedBody, CookedDrawn, CookedGarment, CookedPart, PersonRecipe, Shown},
+    cooked::{CookedBody, CookedDrawn, CookedGarment, CookedHead, CookedPart, PersonRecipe, Shown},
 };
 
 fn megabytes(bytes: usize) -> f64 {
@@ -28,7 +33,29 @@ fn triangles(drawn: &CookedDrawn, keep: impl Fn(&CookedPart) -> bool) -> usize {
         .sum()
 }
 
+/// What `drawn` takes on the GPU: its meshes, and its maps.
+fn on_gpu(drawn: &CookedDrawn) -> (usize, usize) {
+    let meshes = drawn
+        .meshes
+        .iter()
+        .map(|mesh| {
+            mesh.positions.len() * 12
+                + mesh.normals.len() * 12
+                + mesh.tangents.len() * 16
+                + mesh.uvs.len() * 8
+                + mesh.colors.len() * 16
+                + mesh.joint_indices.len() * 8
+                + mesh.joint_weights.len() * 16
+                + mesh.indices.len() * 4
+                + mesh.morphs.len() * mesh.positions.len() * 48
+        })
+        .sum();
+    let maps = drawn.images.iter().map(|image| image.data.len()).sum();
+    (meshes, maps)
+}
+
 fn weigh(drawn: &CookedDrawn) {
+    let (gpu_meshes, gpu_maps) = on_gpu(drawn);
     let mesh_bytes: usize = drawn
         .meshes
         .iter()
@@ -51,12 +78,15 @@ fn weigh(drawn: &CookedDrawn) {
     let mut sizes: Vec<u32> = drawn.images.iter().map(|image| image.width).collect();
     sizes.sort_unstable();
     println!(
-        "  {} parts, {} triangles; in memory: meshes {:.2} MB, {} maps {:.2} MB (sides {sizes:?})",
+        "  {} parts, {} triangles; in memory: meshes {:.2} MB, {} maps {:.2} MB (sides {sizes:?}); \
+         on the GPU about {:.2} MB of meshes and {:.2} MB of maps",
         drawn.parts.len(),
         triangles(drawn, |_| true),
         megabytes(mesh_bytes),
         drawn.images.len(),
         megabytes(image_bytes),
+        megabytes(gpu_meshes),
+        megabytes(gpu_maps),
     );
 }
 
@@ -78,6 +108,15 @@ fn stats(path: &Path) -> Result<(), String> {
             );
             weigh(&body.drawn);
         }
+        Some("head") => {
+            let head = CookedHead::from_bytes(&bytes).map_err(|e| format!("{name}: {e}"))?;
+            println!(
+                "{name}: {:.2} MB on disk; {} face shapes",
+                megabytes(bytes.len()),
+                head.morph_names.len()
+            );
+            weigh(&head.drawn);
+        }
         Some("garment") => {
             let garment = CookedGarment::from_bytes(&bytes).map_err(|e| format!("{name}: {e}"))?;
             println!(
@@ -94,11 +133,13 @@ fn stats(path: &Path) -> Result<(), String> {
             let beside = path.parent().unwrap_or(Path::new("."));
             let body_bytes = read(&beside.join(&recipe.body))?;
             let body = CookedBody::from_bytes(&body_bytes).map_err(|e| format!("{e}"))?;
+            let head_bytes = read(&beside.join(&recipe.head))?;
+            let head = CookedHead::from_bytes(&head_bytes).map_err(|e| format!("{e}"))?;
             let mut covers = BodyRegionMask::NONE;
             let mut hair = HairClipMode::Full;
             let mut worn = 0;
             let mut worn_parts = 0;
-            let mut disk = body_bytes.len();
+            let mut disk = body_bytes.len() + head_bytes.len();
             for garment in &recipe.garments {
                 let garment_bytes = read(&beside.join(garment))?;
                 disk += garment_bytes.len();
@@ -109,7 +150,7 @@ fn stats(path: &Path) -> Result<(), String> {
                 worn += triangles(&garment.drawn, |_| true);
                 worn_parts += garment.drawn.parts.len();
             }
-            let cut = body
+            let cut = head
                 .drawn
                 .parts
                 .iter()
@@ -124,14 +165,18 @@ fn stats(path: &Path) -> Result<(), String> {
                 Shown::Hair(clip) => Some(clip) == cut,
             };
             let drawn = triangles(&body.drawn, shown);
-            let parts = body.drawn.parts.iter().filter(|part| shown(part)).count() + worn_parts;
+            let headed = triangles(&head.drawn, shown);
+            let parts = body.drawn.parts.iter().filter(|part| shown(part)).count()
+                + head.drawn.parts.iter().filter(|part| shown(part)).count()
+                + worn_parts;
             println!(
-                "{name}: {} and {} garments, {:.2} MB on disk with them; {parts} parts and {} \
-                 triangles drawn, {drawn} of the body and {worn} worn",
+                "{name}: {}, {} and {} garments, {:.2} MB on disk with them; {parts} parts and \
+                 {} triangles drawn, {drawn} of the body, {headed} of the head and {worn} worn",
                 recipe.body,
+                recipe.head,
                 recipe.garments.len(),
                 megabytes(disk),
-                drawn + worn
+                drawn + headed + worn
             );
         }
     }

@@ -7,18 +7,20 @@
 //! person is spawned is a change to the cooked files with no second place to make it.
 //!
 //! A body is cooked bare, so nothing is cut from its skin, and the skin is then cut into
-//! pieces by region for a game to hide what a garment covers. Garments are cooked on the
-//! same body, dressed in the whole wardrobe so each is cut in the company it will be
-//! worn in, and read back a slot at a time.
+//! pieces by region for a game to hide what a garment covers. The head and the neck are
+//! one of those pieces, and go to the head with the face's parts and the hair; a head is
+//! cooked for each person on a body, with that person's head put on it. Garments are
+//! cooked on the same body, dressed in the whole wardrobe so each is cut in the company
+//! it will be worn in, and read back a slot at a time.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ashlar_people::{
-    BodyRegion, BodyRegionMask, CharacterSpec, EvalError, HairClipMode,
+    AppearanceSpec, BodyRegion, BodyRegionMask, CharacterSpec, EvalError, HairClipMode,
     cooked::{
-        CookedAlpha, CookedAttach, CookedBody, CookedBone, CookedDrawn, CookedGarment, CookedImage,
-        CookedMaterial, CookedMesh, CookedMorph, CookedPart, CookedSocket, CookedStandard,
-        MapEncoding, MaterialKind, PartRole, Shown,
+        CookedAlpha, CookedAttach, CookedBody, CookedBone, CookedDrawn, CookedGarment, CookedHead,
+        CookedImage, CookedMaterial, CookedMesh, CookedMorph, CookedPart, CookedSocket,
+        CookedStandard, MapEncoding, MaterialKind, PartRole, Shown,
     },
 };
 use ashlar_people_anim::{Motion, Retarget, retarget};
@@ -73,11 +75,16 @@ fn refuse(part: impl Into<String>, why: impl Into<String>) -> CookError {
 /// The names of the parts that are the hair, cut one way for each way headgear clips it.
 const HAIR_PARTS: [&str; 2] = ["human_hair", "human_hair_cards"];
 
+/// The name of the piece of skin that is the head and the neck, which carries the face's
+/// shapes and goes to the head.
+const HEAD_PIECE: &str = "human_head";
+
 /// The pieces the skin of a cooked body is cut into, each named by what it is called and
-/// the regions in it. Each is a set of regions a garment of the wardrobe hides together;
-/// the rest of the skin, the head, the neck, the chest and the hands among it, is one
-/// piece more, the body proper, which carries the face's shapes.
-const SKIN_PIECES: [(&str, BodyRegionMask); 5] = [
+/// the regions in it. The first is the head and the neck. The others are each a set of
+/// regions a garment of the wardrobe hides together; the rest of the skin, the chest and
+/// the hands among it, is one piece more, the body proper.
+const SKIN_PIECES: [(&str, BodyRegionMask); 6] = [
+    (HEAD_PIECE, BodyRegionMask::HEAD_AND_NECK),
     (
         "human_body_waist",
         BodyRegionMask(BodyRegion::Abdomen.bit().0 | BodyRegion::LowerBack.bit().0),
@@ -92,9 +99,9 @@ const SKIN_PIECES: [(&str, BodyRegionMask); 5] = [
 ];
 
 impl PeopleWorkshop {
-    /// Makes the body a recipe describes, bare, and returns it cooked: its skin cut into
-    /// pieces by region, its hair cut once for each of `clips` and once uncut, and each
-    /// take retargeted onto its skeleton as a clip.
+    /// Makes the body a recipe describes, bare, and returns it cooked: its skin below the
+    /// neck cut into pieces by region, and each take retargeted onto its skeleton as a
+    /// clip. Its head is cooked by [`Self::cook_head`].
     ///
     /// # Errors
     ///
@@ -102,38 +109,21 @@ impl PeopleWorkshop {
     pub fn cook_body(
         &self,
         spec: &CharacterSpec,
-        hair: HairStyle,
-        clips: &[HairClipMode],
         takes: &[(Retarget, &Motion)],
     ) -> Result<CookedBody, CookError> {
         let equipped = self.dress(spec, &bare())?;
         let maps = self.maps(&equipped);
-        let mut head = Head {
+        let head = Head {
             maps: &maps,
-            hair,
+            hair: HairStyle::Bald,
             clip: HairClipMode::Full,
         };
         let (world, spawned) = self.make(&equipped, Some(&head));
         let mut body = capture(&world, &spawned)?;
         cut_skin(&mut body.drawn, &equipped.character.body_regions)?;
-        mark_hair(&mut body.drawn, HairClipMode::Full);
-
-        let mut clips = clips.to_vec();
-        clips.sort_unstable();
-        clips.dedup();
-        for clip in clips {
-            if clip == HairClipMode::Full {
-                continue;
-            }
-            head.clip = clip;
-            let (world, spawned) = self.make(&equipped, Some(&head));
-            let mut cut = capture(&world, &spawned)?
-                .drawn
-                .only(|part| HAIR_PARTS.contains(&part.name.as_str()));
-            mark_hair(&mut cut, clip);
-            body.drawn.append(cut);
-        }
-
+        body.drawn = body
+            .drawn
+            .only(|part| matches!(part.shown, Shown::Uncovered(_)) && part.name != HEAD_PIECE);
         self.near_parts(&mut body.drawn);
         if let Some(rig) = world.get::<PersonRig>(spawned.root) {
             for (how, motion) in takes {
@@ -143,6 +133,83 @@ impl PeopleWorkshop {
             }
         }
         Ok(body)
+    }
+
+    /// Makes the head of the person `head` describes on the body `body` describes, and
+    /// returns it cooked: the skin of the head and the neck with the face's shapes, the
+    /// eyes, the lashes, the brows, the teeth and the beard, and the hair `hair` uncut and
+    /// cut once for each of `clips`. It fits the body [`Self::cook_body`] makes of `body`.
+    ///
+    /// With `head` the same as `body` it is that body's own head. With another person it
+    /// is theirs, put where the body's head is and giving way down the neck to the body's
+    /// own, as [`ashlar_people::generate_character_with_head`] puts it. The skin is drawn
+    /// with the body's maps, in the colour of `head`'s skin over the colour of `body`'s.
+    ///
+    /// # Errors
+    ///
+    /// A [`CookError`] when the recipe does not evaluate.
+    pub fn cook_head(
+        &self,
+        body: &CharacterSpec,
+        head: &CharacterSpec,
+        hair: HairStyle,
+        clips: &[HairClipMode],
+    ) -> Result<CookedHead, CookError> {
+        let equipped = self.bare_with_head(body, head, &bare())?;
+        let maps = self.maps(&equipped);
+        let mut cut = Head {
+            maps: &maps,
+            hair,
+            clip: HairClipMode::Full,
+        };
+        let (world, spawned) = self.make(&equipped, Some(&cut));
+        let mut whole = capture(&world, &spawned)?;
+        cut_skin(&mut whole.drawn, &equipped.character.body_regions)?;
+        mark_hair(&mut whole.drawn, HairClipMode::Full);
+        let tint = skin_tint(&body.appearance, &head.appearance);
+        for part in &whole.drawn.parts {
+            if part.name == HEAD_PIECE {
+                let skin = &mut whole.drawn.materials[part.material as usize].base;
+                skin.base_color = tint;
+                skin.base_color_texture = None;
+                skin.emissive_texture = None;
+                skin.metallic_roughness_texture = None;
+                skin.normal_map_texture = None;
+                skin.occlusion_texture = None;
+            }
+        }
+        let mut drawn = whole.drawn.only(|part| match part.shown {
+            Shown::Uncovered(_) => part.name == HEAD_PIECE,
+            _ => true,
+        });
+
+        let mut clips = clips.to_vec();
+        clips.sort_unstable();
+        clips.dedup();
+        for clip in clips {
+            if clip == HairClipMode::Full {
+                continue;
+            }
+            cut.clip = clip;
+            let (world, spawned) = self.make(&equipped, Some(&cut));
+            let mut cut = capture(&world, &spawned)?
+                .drawn
+                .only(|part| HAIR_PARTS.contains(&part.name.as_str()));
+            mark_hair(&mut cut, clip);
+            drawn.append(cut);
+        }
+        self.near_parts(&mut drawn);
+
+        let morph_names = world
+            .get::<AshlarPerson>(spawned.root)
+            .map(|person| person.morph_names.clone())
+            .unwrap_or_default();
+        Ok(CookedHead {
+            fits: whole.fit(),
+            bones: u16::try_from(whole.bones.len()).unwrap_or(u16::MAX),
+            morph_names,
+            drawn,
+        })
     }
 
     /// Makes what `wardrobe` puts on the body `spec` describes and returns it cooked, a
@@ -291,12 +358,19 @@ fn mark_hair(drawn: &mut CookedDrawn, clip: HairClipMode) {
     }
 }
 
+/// How the colour of `head`'s skin is drawn over maps baked for `body`'s: the one's
+/// albedo over the other's, a channel at a time, which is one for a person's own body.
+fn skin_tint(body: &AppearanceSpec, head: &AppearanceSpec) -> [f32; 4] {
+    let (body, head) = (body.skin_albedo_linear(), head.skin_albedo_linear());
+    [head[0] / body[0], head[1] / body[1], head[2] / body[2], 1.0]
+}
+
 /// Cuts the skin among `drawn` into [`SKIN_PIECES`] and the body proper. `regions` is the
 /// region of each of the skin's triangles. A piece with no triangles is left out.
 ///
 /// The pieces share the skin's material, and each vertex keeps the normal and tangent it
-/// had in the whole skin, so there is no seam where two meet. Only the body proper keeps
-/// the face's shapes.
+/// had in the whole skin, so there is no seam where two meet. Only the head keeps the
+/// face's shapes, and they do not move it where it meets the body, which has none.
 fn cut_skin(drawn: &mut CookedDrawn, regions: &[BodyRegion]) -> Result<(), CookError> {
     let Some(at) = drawn
         .parts
@@ -321,14 +395,25 @@ fn cut_skin(drawn: &mut CookedDrawn, regions: &[BodyRegion]) -> Result<(), CookE
         .iter()
         .fold(BodyRegionMask::NONE, |all, (_, mask)| all.union(*mask));
     let proper = BodyRegionMask(((1 << 24) - 1) & !cut_off.0);
-    let mut cuts = vec![(skin.name.clone(), proper)];
-    cuts.extend(
-        SKIN_PIECES
-            .iter()
-            .map(|(name, mask)| ((*name).to_owned(), *mask)),
-    );
+    let mut cuts: Vec<(String, BodyRegionMask)> = SKIN_PIECES
+        .iter()
+        .map(|(name, mask)| ((*name).to_owned(), *mask))
+        .collect();
+    cuts.insert(1, (skin.name.clone(), proper));
+    // Where the head meets the body: the positions of the body's vertices.
+    let key = |position: [f32; 3]| position.map(f32::to_bits);
+    let body_edge: HashSet<[u32; 3]> = whole
+        .indices
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .zip(regions)
+        .filter(|(_, region)| !BodyRegionMask::HEAD_AND_NECK.contains(**region))
+        .flat_map(|(triangle, _)| triangle.iter())
+        .map(|&vertex| key(whole.positions[vertex as usize]))
+        .collect();
     let mut pieces = Vec::new();
-    for (index, (name, mask)) in cuts.into_iter().enumerate() {
+    for (name, mask) in cuts {
         let triangles: Vec<[u32; 3]> = whole
             .indices
             .as_chunks::<3>()
@@ -341,12 +426,21 @@ fn cut_skin(drawn: &mut CookedDrawn, regions: &[BodyRegion]) -> Result<(), CookE
         if triangles.is_empty() {
             continue;
         }
-        let proper = index == 0;
-        let mesh = piece_of(&whole, &triangles, proper);
+        let head = name == HEAD_PIECE;
+        let mut mesh = piece_of(&whole, &triangles, head);
         let mut part = skin.clone();
         part.name = name;
         part.shown = Shown::Uncovered(mask);
-        if !proper {
+        if head {
+            for (vertex, position) in mesh.positions.iter().enumerate() {
+                if body_edge.contains(&key(*position)) {
+                    for morph in &mut mesh.morphs {
+                        morph.positions[vertex] = [0.0; 3];
+                        morph.normals[vertex] = [0.0; 3];
+                    }
+                }
+            }
+        } else {
             part.role = PartRole::Other;
             part.morph_weights = 0;
         }
@@ -565,7 +659,6 @@ pub fn capture(world: &World, spawned: &SpawnedCharacter) -> Result<CookedBody, 
         inverse_bindposes,
         sockets,
         drawn: capture.person,
-        morph_names: person.morph_names.clone(),
         clips: Vec::new(),
     })
 }
@@ -903,6 +996,7 @@ mod tests {
     };
     use ashlar_people_bevy::standard_of;
     use ashlar_people_wardrobe::{CloakStyle, OutfitPreset};
+    use std::collections::HashMap;
 
     use super::*;
     use crate::PeopleDetail;
@@ -919,10 +1013,25 @@ mod tests {
         PeopleWorkshop::new(build_synthetic_pack(), detail)
     }
 
-    fn body(clips: &[HairClipMode]) -> CookedBody {
+    fn body() -> CookedBody {
         workshop()
-            .cook_body(&CharacterSpec::default(), HairStyle::default(), clips, &[])
+            .cook_body(&CharacterSpec::default(), &[])
             .expect("the default body cooks")
+    }
+
+    fn head(of: &CharacterSpec, clips: &[HairClipMode]) -> CookedHead {
+        workshop()
+            .cook_head(&CharacterSpec::default(), of, HairStyle::default(), clips)
+            .expect("the head cooks")
+    }
+
+    /// Somebody else, whose head is not the default body's.
+    fn stranger() -> CharacterSpec {
+        let mut spec = CharacterSpec::random(7);
+        spec.phenotype.sex = -0.9;
+        spec.phenotype.weight = 0.8;
+        spec.appearance.melanin = 0.7;
+        spec
     }
 
     fn garments(wardrobe: &WardrobeSpec) -> Vec<CookedGarment> {
@@ -935,35 +1044,51 @@ mod tests {
         drawn.meshes[part.mesh as usize].indices.len() / 3
     }
 
-    #[test]
-    fn a_cooked_body_has_its_whole_skin_in_pieces_and_its_hair_cut_each_way() {
-        let body = body(&[HairClipMode::UnderBrim, HairClipMode::Full]);
-        body.check().expect("every index points at something");
-        assert!(body.bones.len() > 20, "{} bones", body.bones.len());
-        assert_eq!(body.inverse_bindposes.len(), body.bones.len());
-        let drawn = &body.drawn;
-        let proper: Vec<&CookedPart> = drawn
-            .parts
-            .iter()
-            .filter(|part| part.role == PartRole::Body)
-            .collect();
-        assert_eq!(proper.len(), 1, "one piece carries the face's shapes");
-        assert_eq!(proper[0].name, "human_body");
-        assert!(matches!(
-            drawn.materials[proper[0].material as usize].kind,
-            MaterialKind::Skin { .. }
-        ));
-        let skin: Vec<&CookedPart> = drawn
+    fn skin(drawn: &CookedDrawn) -> Vec<&CookedPart> {
+        drawn
             .parts
             .iter()
             .filter(|part| matches!(part.shown, Shown::Uncovered(_)))
-            .collect();
+            .collect()
+    }
+
+    #[test]
+    fn a_body_and_its_head_hold_the_whole_skin_in_pieces_and_the_head_the_rest() {
+        let body = body();
+        body.check().expect("every index points at something");
+        assert!(body.bones.len() > 20, "{} bones", body.bones.len());
+        assert_eq!(body.inverse_bindposes.len(), body.bones.len());
+        let pieces = skin(&body.drawn);
         assert_eq!(
-            skin.len(),
-            1 + SKIN_PIECES.len(),
-            "the synthetic body has every region"
+            pieces.len(),
+            body.drawn.parts.len(),
+            "a body is its skin and nothing else"
         );
-        assert!(skin.iter().all(|part| part.material == proper[0].material));
+        assert_eq!(
+            pieces.len(),
+            SKIN_PIECES.len(),
+            "five pieces and the proper"
+        );
+        assert!(pieces.iter().all(|part| part.role == PartRole::Other
+            && part.morph_weights == 0
+            && part.material == pieces[0].material));
+        assert!(matches!(
+            body.drawn.materials[pieces[0].material as usize].kind,
+            MaterialKind::Skin { .. }
+        ));
+
+        let head = head(&CharacterSpec::default(), &[HairClipMode::UnderBrim]);
+        head.check().expect("every index points at something");
+        assert_eq!(head.fits, body.fit());
+        let face = skin(&head.drawn);
+        assert_eq!(face.len(), 1);
+        assert_eq!(face[0].name, HEAD_PIECE);
+        assert_eq!(
+            face[0].role,
+            PartRole::Body,
+            "the head carries the face's shapes"
+        );
+        assert_eq!(usize::from(face[0].morph_weights), head.morph_names.len());
         let whole = generate_character(
             &build_synthetic_pack(),
             &CharacterSpec::default(),
@@ -971,19 +1096,16 @@ mod tests {
         )
         .expect("the bare body");
         assert_eq!(
-            skin.iter()
-                .map(|part| triangles(drawn, part))
-                .sum::<usize>(),
+            pieces
+                .iter()
+                .map(|part| triangles(&body.drawn, part))
+                .sum::<usize>()
+                + triangles(&head.drawn, face[0]),
             whole.body_mesh.indices.len() / 3,
             "every triangle of the skin is in one piece"
         );
-        for piece in skin.iter().filter(|part| part.role != PartRole::Body) {
-            let mesh = &drawn.meshes[piece.mesh as usize];
-            assert!(mesh.morphs.is_empty(), "{}", piece.name);
-            assert_eq!(piece.morph_weights, 0);
-            assert_eq!(mesh.joint_indices.len(), mesh.positions.len());
-        }
-        let cuts: Vec<HairClipMode> = drawn
+        let cuts: Vec<HairClipMode> = head
+            .drawn
             .parts
             .iter()
             .filter_map(|part| match part.shown {
@@ -993,20 +1115,89 @@ mod tests {
             .collect();
         assert!(cuts.contains(&HairClipMode::Full), "{cuts:?}");
         assert!(cuts.contains(&HairClipMode::UnderBrim), "{cuts:?}");
-        for part in &drawn.parts {
+        for part in body.drawn.parts.iter().chain(&head.drawn.parts) {
             assert_eq!(part.visible_to, near_only(&part.name), "{}", part.name);
         }
         assert!(
-            drawn.parts.iter().any(|part| !part.casts_shadows),
+            head.drawn.parts.iter().any(|part| !part.casts_shadows),
             "street detail leaves the small parts out of the shadow passes"
         );
+    }
+
+    #[test]
+    fn a_head_is_drawn_with_the_bodys_maps_in_its_own_colouring() {
+        let body = body();
+        let skin_of = |drawn: &CookedDrawn| {
+            let part = skin(drawn)[0].clone();
+            drawn.materials[part.material as usize].clone()
+        };
+        let own = skin_of(&head(&CharacterSpec::default(), &[]).drawn);
+        let theirs = skin_of(&head(&stranger(), &[]).drawn);
+        let body_skin = skin_of(&body.drawn);
+        for material in [&own, &theirs] {
+            assert_eq!(material.base.base_color_texture, None, "no maps of its own");
+            assert_eq!(material.base.normal_map_texture, None);
+            assert_eq!(material.base.metallic_roughness_texture, None);
+        }
+        // The body's own head is in the body's colouring, so its owner keeps their material.
+        assert_eq!(own.base.base_color, body_skin.base.base_color);
+        assert_eq!(own.kind, body_skin.kind);
+        // A darker person's skin is drawn darker over the same maps.
+        assert!(
+            theirs.base.base_color[0] < 0.9,
+            "{:?}",
+            theirs.base.base_color
+        );
+        let MaterialKind::Skin { params } = theirs.kind else {
+            panic!("a skin material");
+        };
+        assert!((params[0] - 0.7).abs() < 1e-6, "the head's melanin");
+    }
+
+    #[test]
+    fn another_persons_head_fits_the_body_and_meets_its_neck_without_a_seam() {
+        let body = body();
+        let mine = head(&CharacterSpec::default(), &[]);
+        let theirs = head(&stranger(), &[]);
+        assert_eq!(theirs.fits, body.fit());
+        let piece =
+            |head: &CookedHead| head.drawn.meshes[skin(&head.drawn)[0].mesh as usize].clone();
+        let (mine, theirs) = (piece(&mine), piece(&theirs));
+        assert_eq!(mine.positions.len(), theirs.positions.len());
+        assert_ne!(mine.positions, theirs.positions, "a face of their own");
+        // Where the head meets the body, its vertices are the body's in every respect.
+        let key = |position: [f32; 3], uv: [f32; 2]| {
+            [position[0], position[1], position[2], uv[0], uv[1]].map(f32::to_bits)
+        };
+        let mut edge = HashMap::new();
+        for part in skin(&body.drawn) {
+            let mesh = &body.drawn.meshes[part.mesh as usize];
+            for (vertex, position) in mesh.positions.iter().enumerate() {
+                edge.insert(
+                    key(*position, mesh.uvs[vertex]),
+                    (mesh.normals[vertex], mesh.tangents[vertex]),
+                );
+            }
+        }
+        let mut met = 0;
+        for (vertex, position) in theirs.positions.iter().enumerate() {
+            if let Some((normal, tangent)) = edge.get(&key(*position, theirs.uvs[vertex])) {
+                met += 1;
+                assert_eq!(theirs.normals[vertex], *normal);
+                assert_eq!(theirs.tangents[vertex], *tangent);
+                for morph in &theirs.morphs {
+                    assert_eq!(morph.positions[vertex], [0.0; 3], "{}", morph.name);
+                }
+            }
+        }
+        assert!(met >= 8, "the head meets the body at {met} vertices");
     }
 
     #[test]
     fn a_wardrobe_cooks_to_a_garment_a_slot_that_fits_the_body_and_covers_what_it_did() {
         let wardrobe = OutfitPreset::Gambeson.build();
         let garments = garments(&wardrobe);
-        let fit = body(&[]).fit();
+        let fit = body().fit();
         let slots: Vec<&str> = garments.iter().map(|g| g.slot.as_str()).collect();
         assert_eq!(slots, ["legs", "torso", "footwear", "belt"]);
         let mut covered = BodyRegionMask::NONE;
@@ -1064,9 +1255,12 @@ mod tests {
 
     #[test]
     fn cooked_files_survive_being_written() {
-        let body = body(&[]);
+        let body = body();
         let bytes = body.to_bytes().expect("it encodes");
         assert_eq!(CookedBody::from_bytes(&bytes).expect("it decodes"), body);
+        let head = head(&stranger(), &[]);
+        let bytes = head.to_bytes().expect("it encodes");
+        assert_eq!(CookedHead::from_bytes(&bytes).expect("it decodes"), head);
         for garment in garments(&OutfitPreset::Commoner.build()) {
             let bytes = garment.to_bytes().expect("it encodes");
             assert_eq!(

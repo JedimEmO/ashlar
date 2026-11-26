@@ -4,13 +4,17 @@
 //! onto their skeleton. A game should need none of that. What is left when the making is
 //! done is plain data in three kinds of file, with no reference to how it was made:
 //!
-//! - a [`CookedBody`], `.body`: a skeleton, the skin cut into pieces by region, the face,
-//!   eyes and hair, their meshes, maps and materials, and the clips retargeted onto it;
+//! - a [`CookedBody`], `.body`: a skeleton, the skin below the neck cut into pieces by
+//!   region, its maps and material, and the clips retargeted onto it;
+//! - a [`CookedHead`], `.head`: one person's head and neck on that body, with the face's
+//!   shapes, the eyes, the teeth, the beard and the hair, and the person's colouring;
 //! - a [`CookedGarment`], `.garment`: what one slot of a wardrobe puts on one body, which
 //!   regions of the skin it covers and how it clips the hair;
-//! - a [`PersonRecipe`], `.person`: which body and which garments, by file name.
+//! - a [`PersonRecipe`], `.person`: which body, which head and which garments, by file
+//!   name.
 //!
-//! Two people on one body load one `.body`, and a garment worn by both is one `.garment`.
+//! Two people on one body load one `.body` and a `.head` each, and a garment worn by both
+//! is one `.garment`.
 //! A recipe names files beside it and says nothing of the detail they were cooked at, so
 //! the same recipe in a directory cooked closer up is the same person, closer up.
 //!
@@ -27,10 +31,12 @@ use crate::{BodyRegionMask, HairClipMode, SocketId};
 
 mod body;
 mod garment;
+mod head;
 mod person;
 
 pub use body::{BODY_EXTENSION, BODY_MAGIC, BODY_VERSION, CookedBody};
 pub use garment::{CookedGarment, GARMENT_EXTENSION, GARMENT_MAGIC, GARMENT_VERSION};
+pub use head::{CookedHead, HEAD_EXTENSION, HEAD_MAGIC, HEAD_VERSION};
 pub use person::{PERSON_EXTENSION, PERSON_MAGIC, PERSON_VERSION, PersonRecipe};
 
 /// Why a cooked file was not read or written.
@@ -39,7 +45,7 @@ pub enum CookedError {
     /// The file is shorter than its header or does not start with the magic of its kind.
     #[error("not a cooked {what}")]
     Magic {
-        /// The kind of file that was expected: `person`, `body` or `garment`.
+        /// The kind of file that was expected: `person`, `body`, `head` or `garment`.
         what: &'static str,
     },
     /// The file was written by another version of this crate.
@@ -93,7 +99,7 @@ pub enum CookedError {
         /// The bytes its levels come to.
         expected: usize,
     },
-    /// A recipe names no body, or a file by a path that leaves its directory.
+    /// A recipe names no body or no head, or a file by a path that leaves its directory.
     #[error("the recipe names `{0}`, which is not a file beside it")]
     Name(String),
 }
@@ -414,7 +420,8 @@ pub enum CookedAttach {
 /// The parts the animation drives by more than the skeleton.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PartRole {
-    /// The body, whose morph weights are the face's expression.
+    /// The skin that carries the face's shapes, whose morph weights are its expression:
+    /// the head's.
     Body,
     /// The lashes, whose two morph weights follow the lids.
     Lashes,
@@ -778,7 +785,6 @@ mod tests {
             inverse_bindposes: vec![[0.0; 16]; 2],
             sockets: Vec::new(),
             drawn: drawn(),
-            morph_names: vec!["eyeBlinkLeft".into()],
             clips: vec![CookedClip {
                 name: "idle".into(),
                 duration: 1.0,
@@ -810,6 +816,15 @@ mod tests {
         }
     }
 
+    fn head() -> CookedHead {
+        CookedHead {
+            fits: body().fit(),
+            bones: 2,
+            morph_names: vec!["eyeBlinkLeft".into()],
+            drawn: drawn(),
+        }
+    }
+
     #[cfg(feature = "encode")]
     #[test]
     fn each_kind_of_file_written_is_the_one_read() {
@@ -817,6 +832,10 @@ mod tests {
         let bytes = body.to_bytes().expect("it encodes");
         assert_eq!(bytes[..4], BODY_MAGIC);
         assert_eq!(CookedBody::from_bytes(&bytes).expect("it decodes"), body);
+        let head = head();
+        let bytes = head.to_bytes().expect("it encodes");
+        assert_eq!(bytes[..4], HEAD_MAGIC);
+        assert_eq!(CookedHead::from_bytes(&bytes).expect("it decodes"), head);
         let garment = garment();
         let bytes = garment.to_bytes().expect("it encodes");
         assert_eq!(bytes[..4], GARMENT_MAGIC);
@@ -826,6 +845,7 @@ mod tests {
         );
         let recipe = PersonRecipe {
             body: "watch.body".into(),
+            head: "night-watch.head".into(),
             garments: vec!["watch.legs.0a1b.garment".into()],
         };
         let bytes = recipe.to_bytes().expect("it encodes");
@@ -853,13 +873,20 @@ mod tests {
                 expected: BODY_VERSION
             })
         ));
-        // A person as the monolithic file had it, version 3, is refused by its number.
-        let mut old = PersonRecipe::default().to_bytes().expect("it encodes");
-        old[4..8].copy_from_slice(&3_u32.to_le_bytes());
         assert!(matches!(
-            PersonRecipe::from_bytes(&old),
-            Err(CookedError::Version { found: 3, .. })
+            CookedHead::from_bytes(&bytes),
+            Err(CookedError::Magic { what: "head" })
         ));
+        // A person as the monolithic file had it, version 3, and a recipe with no head,
+        // version 4, are refused by their numbers.
+        for version in [3_u32, 4] {
+            let mut old = PersonRecipe::default().to_bytes().expect("it encodes");
+            old[4..8].copy_from_slice(&version.to_le_bytes());
+            assert!(matches!(
+                PersonRecipe::from_bytes(&old),
+                Err(CookedError::Version { found, .. }) if found == version
+            ));
+        }
     }
 
     #[test]
@@ -884,7 +911,8 @@ mod tests {
             "a\\b.body",
         ] {
             let recipe = PersonRecipe {
-                body: name.into(),
+                body: "watch.body".into(),
+                head: name.into(),
                 garments: Vec::new(),
             };
             assert!(
@@ -894,9 +922,10 @@ mod tests {
         }
         let recipe = PersonRecipe {
             body: "watch.body".into(),
+            head: "night-watch.head".into(),
             garments: vec!["watch/cloak.garment".into()],
         };
-        recipe.check().expect("a file beside it, and one under it");
+        recipe.check().expect("files beside it, and one under it");
     }
 
     #[test]
@@ -943,6 +972,12 @@ mod tests {
         assert!(matches!(
             garment.check(),
             Err(CookedError::Index { what: "bone", .. })
+        ));
+        let mut head = head();
+        head.drawn.parts[0].mesh = 2;
+        assert!(matches!(
+            head.check(),
+            Err(CookedError::Index { what: "mesh", .. })
         ));
     }
 

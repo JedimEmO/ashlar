@@ -1,12 +1,12 @@
 //! The Bevy adapter for ashlar's people: what a game links to draw, dress and animate them.
 //!
-//! A person reaches a game as cooked files: a `.person` recipe naming a `.body` and the
-//! `.garment` files they wear. Put a [`PersonFile`] on an entity and
+//! A person reaches a game as cooked files: a `.person` recipe naming a `.body`, a
+//! `.head` and the `.garment` files they wear. Put a [`PersonFile`] on an entity and
 //! [`AshlarPeoplePlugin`] spawns the person under it when the files have loaded: a
 //! skeleton, skinned parts, and four materials over Bevy's standard one. What they wear is
 //! their [`Outfit`], which a game can change at any time; the [`dress`] module has how.
-//! People on one body share its meshes, maps and materials, and a garment worn by several
-//! is held once.
+//! People on one body share its meshes, maps and materials, each with a head of their
+//! own, and a garment worn by several is held once.
 //!
 //! - [`SkinMaterial`] (`skin_sss.wesl`): per-channel soft diffuse, shadowed back-lighting,
 //!   a two-lobe specular and close-up pores.
@@ -53,11 +53,11 @@ use bevy::{
     shader::ShaderRef,
 };
 pub use cooked::{
-    BodyAsset, BodyLoader, GarmentAsset, GarmentLoader, PeopleStores, PersonAsset, PersonLoadError,
-    PersonLoader, clip_of, cooked_clip, standard_of,
+    BodyAsset, BodyLoader, GarmentAsset, GarmentLoader, HeadAsset, HeadLoader, PeopleStores,
+    PersonAsset, PersonLoadError, PersonLoader, clip_of, cooked_clip, standard_of,
 };
 pub use dress::{
-    DressPlugin, Dressing, Outfit, PersonBody, PersonFailed, PersonFile, PersonSpawned,
+    DressPlugin, Dressing, Outfit, PersonBody, PersonFailed, PersonFile, PersonHead, PersonSpawned,
 };
 pub use drive::{Claim, Claims, DrivePeople, DrivePlugin, LookAt, Motion, PersonDrive, head_turn};
 
@@ -225,7 +225,8 @@ pub struct AshlarPerson {
     pub bone_entities: BTreeMap<String, Entity>,
     /// Mapping from canonical [`SocketId`] → Bevy socket anchor [`Entity`].
     pub socket_entities: BTreeMap<SocketId, Entity>,
-    /// Primary skinned body [`Entity`] (carries [`MeshMorphWeights`] directly).
+    /// The skin that carries the face's shapes, the head's, with its [`MeshMorphWeights`].
+    /// On a person spawned with no head it is the root, which has none.
     pub body_entity: Entity,
     /// Optional 3D eyelash [`Entity`] whose `eyeBlinkLeft/Right` morphs sync with the body.
     pub eyelash_entity: Option<Entity>,

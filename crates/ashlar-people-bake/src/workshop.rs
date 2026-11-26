@@ -5,7 +5,10 @@
 //! shared between people, the body pack, the skin bake's cache, the wardrobe and the
 //! fabric catalogue, and [`PeopleWorkshop::spawn`] makes one person and spawns them.
 
-use ashlar_people::{BodyPack, CharacterSpec, EvalError, HairClipMode};
+use ashlar_people::{
+    BodyPack, BodyRegionMask, CharacterSpec, EvalError, GeneratedCharacter, HairClipMode,
+    generate_character_with_head,
+};
 use ashlar_people_bevy::PeopleStores;
 use ashlar_people_skin::{
     CanonicalSkinCache, HairStyle, HairTextureSet, MaterialSynthCatalog, PortraitMeshes, RgbaImage,
@@ -144,14 +147,35 @@ impl PeopleWorkshop {
             wardrobe,
             &EquipmentLoadout::default(),
         )?;
+        self.keep_expressions(&mut equipped.character);
+        Ok(equipped)
+    }
+
+    /// The body `body` describes, bare, with the head of the person `head` describes on
+    /// it, as [`ashlar_people::generate_character_with_head`] puts it there.
+    pub(crate) fn bare_with_head(
+        &self,
+        body: &CharacterSpec,
+        head: &CharacterSpec,
+        bare: &WardrobeSpec,
+    ) -> Result<EquippedCharacter, EvalError> {
+        let mut equipped = self.dress(body, bare)?;
+        if head != body {
+            equipped.character =
+                generate_character_with_head(&self.pack, body, head, BodyRegionMask::NONE)?;
+            self.keep_expressions(&mut equipped.character);
+        }
+        Ok(equipped)
+    }
+
+    /// Drops the face's shapes the detail does not keep.
+    fn keep_expressions(&self, character: &mut GeneratedCharacter) {
         if !self.detail.expressions {
-            equipped
-                .character
+            character
                 .body_mesh
                 .morph_targets
                 .retain(|shape| shape.name.starts_with("eyeBlink"));
         }
-        Ok(equipped)
     }
 
     /// The strictest way the slots `wardrobe` fills clip the hair: the cut of hair a body

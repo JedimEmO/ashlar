@@ -1,4 +1,4 @@
-//! A person's recipe: which body, and what they wear.
+//! A person's recipe: which body, which head, and what they wear.
 
 use serde::{Deserialize, Serialize};
 
@@ -8,12 +8,13 @@ use super::{CookedError, read};
 pub const PERSON_MAGIC: [u8; 4] = *b"APRS";
 /// The version of the layout. A file of another version is refused.
 ///
-/// Up to version 3 a `.person` held the whole person, body and clothes baked together.
-pub const PERSON_VERSION: u32 = 4;
+/// Up to version 3 a `.person` held the whole person, body and clothes baked together,
+/// and in version 4 it named no head.
+pub const PERSON_VERSION: u32 = 5;
 /// The extension a person's recipe is written under.
 pub const PERSON_EXTENSION: &str = "person";
 
-/// A person: a body, and the garments they wear over it.
+/// A person: a body, their head on it, and the garments they wear over it.
 ///
 /// Each is named by its file, relative to the directory the recipe is in. Nothing in it
 /// says how closely the files were cooked, so one recipe serves every detail a content
@@ -22,6 +23,8 @@ pub const PERSON_EXTENSION: &str = "person";
 pub struct PersonRecipe {
     /// The body's file, such as `road-guard.body`.
     pub body: String,
+    /// The head's file, such as `night-guard.head`, cut for that body.
+    pub head: String,
     /// The garments' files, in the order they are put on.
     pub garments: Vec<String>,
 }
@@ -33,7 +36,7 @@ impl PersonRecipe {
     ///
     /// [`CookedError::Name`] naming the first that is not.
     pub fn check(&self) -> Result<(), CookedError> {
-        for name in std::iter::once(&self.body).chain(&self.garments) {
+        for name in [&self.body, &self.head].into_iter().chain(&self.garments) {
             let leaves = name.is_empty()
                 || name.starts_with('/')
                 || name.contains(['\\', '#', ':'])

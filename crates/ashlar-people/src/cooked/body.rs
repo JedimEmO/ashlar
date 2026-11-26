@@ -7,16 +7,20 @@ use super::{CookedBone, CookedClip, CookedDrawn, CookedError, CookedSocket, inde
 /// The first four bytes of a cooked body.
 pub const BODY_MAGIC: [u8; 4] = *b"APBD";
 /// The version of the layout. A file of another version is refused.
-pub const BODY_VERSION: u32 = 1;
+///
+/// Up to version 1 a body held its head, its face's shapes and its hair.
+pub const BODY_VERSION: u32 = 2;
 /// The extension a cooked body is written under.
 pub const BODY_EXTENSION: &str = "body";
 
-/// A body, ready to spawn and to dress.
+/// A body, ready to spawn and to dress: everything of a person but their head and what
+/// they wear.
 ///
-/// Its skin is cut into pieces by region, each a part whose [`super::Shown`] names the
-/// regions in it, so the pieces under a garment are not drawn. Its hair is there once
-/// for each way a garment cooked for it clips hair. Its clips are retargeted onto its
-/// skeleton, so everybody on one body walks alike.
+/// Its skin below the neck is cut into pieces by region, each a part whose
+/// [`super::Shown`] names the regions in it, so the pieces under a garment are not drawn.
+/// The head and the neck are a [`super::CookedHead`] of their own, one for each person on
+/// the body. Its clips are retargeted onto its skeleton, so everybody on one body walks
+/// alike.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CookedBody {
     /// The skeleton, parents before children.
@@ -26,10 +30,8 @@ pub struct CookedBody {
     pub inverse_bindposes: Vec<[f32; 16]>,
     /// Places on the skeleton where a game can attach things.
     pub sockets: Vec<CookedSocket>,
-    /// The skin, the face, the eyes and the hair.
+    /// The skin below the neck, its maps and its material.
     pub drawn: CookedDrawn,
-    /// The names of the body's morph targets, in order.
-    pub morph_names: Vec<String>,
     /// The clips the body can play, retargeted onto this skeleton.
     pub clips: Vec<CookedClip>,
 }

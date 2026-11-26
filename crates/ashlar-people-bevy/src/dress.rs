@@ -1,13 +1,19 @@
 //! Spawning a cooked person, and dressing them.
 //!
 //! Put a [`PersonFile`] on an entity with a transform. When its recipe has loaded the
-//! entity is given the recipe's [`PersonBody`] and [`Outfit`], and when the body and
-//! every garment of the outfit have loaded the person is spawned under it: skeleton,
-//! skin, face, hair and clothes. The entity then carries [`AshlarPerson`],
-//! [`PersonClips`] and a [`PersonAnimation`] to drive, and [`PersonSpawned`].
+//! entity is given the recipe's [`PersonBody`], [`PersonHead`] and [`Outfit`], and when
+//! the body, the head and every garment of the outfit have loaded the person is spawned
+//! under it: skeleton, skin, face, hair and clothes. The entity then carries
+//! [`AshlarPerson`], [`PersonClips`] and a [`PersonAnimation`] to drive, and
+//! [`PersonSpawned`].
 //!
-//! A game that has a body and garments of its own, and no recipe, puts a [`PersonBody`]
-//! and an [`Outfit`] on the entity itself.
+//! A game that has a body, a head and garments of its own, and no recipe, puts a
+//! [`PersonBody`], a [`PersonHead`] and an [`Outfit`] on the entity itself.
+//!
+//! Everybody on one body shares its skin and its maps. Their head is their own: the skin
+//! of the head and the neck, the face, the hair, and their colouring, which their whole
+//! skin is drawn in over the body's maps. Two people of one colouring on one body share
+//! one material for it.
 //!
 //! What somebody wears is their [`Outfit`], and it can change at any time. The garments
 //! taken off are despawned and the ones put on are spawned beside the rest; nothing else
@@ -16,14 +22,14 @@
 //!
 //! The skin under what is worn is not drawn. A body's skin is cooked in pieces by region,
 //! and a piece is hidden while the garments worn cover every region in it. The hair is
-//! cooked once for each way the garments cooked for that body clip it, and the cut the
-//! outfit asks for is the one drawn.
+//! cooked with the head, once for each way the garments its person wears clip it, and the
+//! cut the outfit asks for is the one drawn.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use ashlar_people::{
     BodyRegionMask, HairClipMode, SocketId,
-    cooked::{CookedAttach, PartRole, Shown},
+    cooked::{CookedAttach, CookedPart, PartRole, Shown},
 };
 use bevy::{
     camera::visibility::VisibilityRange,
@@ -36,18 +42,19 @@ use bevy::{
 };
 
 use crate::{
-    AnimatePeople, AshlarPerson, BoneRestPose, PersonAnimation, PersonClips,
+    AnimatePeople, AshlarPerson, BoneRestPose, PersonAnimation, PersonClips, SkinMaterial,
     cooked::{
-        AnyMaterial, BodyAsset, BodyLoader, Drawable, GarmentAsset, GarmentLoader, PersonAsset,
-        PersonLoader,
+        AnyMaterial, BodyAsset, BodyLoader, Drawable, GarmentAsset, GarmentLoader, HeadAsset,
+        HeadLoader, PersonAsset, PersonLoader, SkinTone,
     },
     known_bone_name,
 };
 
-/// Registers the loaders of `.person`, `.body` and `.garment` files and the systems that
-/// spawn and dress people, in `Update` before [`AnimatePeople`]. [`crate::AshlarPeoplePlugin`]
-/// adds it; alone it is for an app that draws nothing, and the asset stores of the people's
-/// four materials, meshes, maps and inverse bind poses must be there.
+/// Registers the loaders of `.person`, `.body`, `.head` and `.garment` files and the
+/// systems that spawn and dress people, in `Update` before [`AnimatePeople`].
+/// [`crate::AshlarPeoplePlugin`] adds it; alone it is for an app that draws nothing, and
+/// the asset stores of the people's four materials, meshes, maps and inverse bind poses
+/// must be there.
 #[derive(Default)]
 pub struct DressPlugin;
 
@@ -55,10 +62,13 @@ impl Plugin for DressPlugin {
     fn build(&self, app: &mut App) {
         app.init_asset::<PersonAsset>()
             .init_asset::<BodyAsset>()
+            .init_asset::<HeadAsset>()
             .init_asset::<GarmentAsset>()
             .init_asset_loader::<PersonLoader>()
             .init_asset_loader::<BodyLoader>()
+            .init_asset_loader::<HeadLoader>()
             .init_asset_loader::<GarmentLoader>()
+            .init_resource::<SkinTones>()
             .add_systems(
                 Update,
                 (read_recipes, spawn_bodies, dress_people)
@@ -79,6 +89,20 @@ pub struct PersonFile(pub Handle<PersonAsset>);
 #[derive(Component, Clone, Debug)]
 #[require(Transform, Visibility)]
 pub struct PersonBody(pub Handle<BodyAsset>);
+
+/// The head a person is spawned with, cut for their [`PersonBody`]. A [`PersonFile`] puts
+/// its recipe's here.
+///
+/// A person with none is spawned without a head, and one cut for another body is not put
+/// on, and the game is warned. Like the body, it is read once, at spawn.
+#[derive(Component, Clone, Debug)]
+#[require(Transform, Visibility)]
+pub struct PersonHead(pub Handle<HeadAsset>);
+
+/// The skin materials made for people whose colouring is not their body's: one for each
+/// body's skin and colouring, so two people of one colouring on one body share it.
+#[derive(Resource, Default)]
+pub(crate) struct SkinTones(HashMap<(AssetId<SkinMaterial>, [u32; 8]), Handle<SkinMaterial>>);
 
 /// What a person wears, in the order it is put on. A [`PersonFile`] puts its recipe's
 /// garments here, and a game changes it to dress them otherwise.
@@ -139,7 +163,7 @@ pub(crate) fn read_recipes(
             Some(_) => {
                 commands
                     .entity(entity)
-                    .remove::<(PersonBody, Outfit, FromRecipe)>();
+                    .remove::<(PersonBody, PersonHead, Outfit, FromRecipe)>();
                 continue;
             }
             None => {}
@@ -147,6 +171,7 @@ pub(crate) fn read_recipes(
         if let Some(recipe) = recipes.get(&file.0) {
             commands.entity(entity).insert((
                 PersonBody(recipe.body.clone()),
+                PersonHead(recipe.head.clone()),
                 Outfit(recipe.garments.clone()),
                 FromRecipe(file.0.id()),
             ));
@@ -178,19 +203,26 @@ fn settled(
     (ready, failed)
 }
 
-/// Spawns each person whose body and outfit have loaded, and marks the ones whose body or
-/// a garment of their first outfit failed.
+/// Spawns each person whose body, head and outfit have loaded, and marks the ones whose
+/// body, head or a garment of their first outfit failed.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a system: the stores a spawn reads and the one it may add a material to"
+)]
 pub(crate) fn spawn_bodies(
     mut commands: Commands,
     people: Query<
-        (Entity, &PersonBody, Option<&Outfit>),
+        (Entity, &PersonBody, Option<&PersonHead>, Option<&Outfit>),
         (Without<PersonSpawned>, Without<PersonFailed>),
     >,
     bodies: Res<Assets<BodyAsset>>,
+    heads: Res<Assets<HeadAsset>>,
     garments: Res<Assets<GarmentAsset>>,
+    mut skins: ResMut<Assets<SkinMaterial>>,
+    mut tones: ResMut<SkinTones>,
     server: Res<AssetServer>,
 ) {
-    for (entity, body, outfit) in &people {
+    for (entity, body, head, outfit) in &people {
         let outfit = outfit.map_or(&[][..], |outfit| &outfit.0[..]);
         let Some(asset) = bodies.get(&body.0) else {
             if server.load_state(&body.0).is_failed() {
@@ -199,6 +231,20 @@ pub(crate) fn spawn_bodies(
             }
             continue;
         };
+        let head = match head {
+            None => None,
+            Some(head) => {
+                if let Some(head) = heads.get(&head.0) {
+                    Some(head)
+                } else {
+                    if server.load_state(&head.0).is_failed() {
+                        warn!("a person's head did not load: {:?}", head.0.path());
+                        commands.entity(entity).insert(PersonFailed);
+                    }
+                    continue;
+                }
+            }
+        };
         match settled(outfit, &garments, &server) {
             (_, true) => {
                 warn!("a garment of a person's first outfit did not load");
@@ -206,12 +252,68 @@ pub(crate) fn spawn_bodies(
             }
             (false, false) => {}
             (true, false) => {
-                let mut wearing = spawn_body(&mut commands, asset, entity);
+                let head = head.filter(|head| {
+                    let fits = head.fits() == asset.fit();
+                    if !fits {
+                        warn!("a head cut for another body was not put on");
+                    }
+                    fits
+                });
+                let skin = head
+                    .and_then(|head| head.tone)
+                    .and_then(|tone| skin_in(asset, tone, &mut skins, &mut tones));
+                let mut wearing = spawn_body(&mut commands, asset, head, skin, entity);
                 put_on(&mut commands, &mut wearing, outfit, &garments, entity);
                 commands.entity(entity).insert((wearing, PersonSpawned));
             }
         }
     }
+}
+
+/// The body's skin material in `tone`: the body's own when it is already that, or one
+/// made for it, shared by everybody on the body in that colouring. `None` when the body
+/// has no skin of the people's skin material.
+fn skin_in(
+    body: &BodyAsset,
+    tone: SkinTone,
+    skins: &mut Assets<SkinMaterial>,
+    tones: &mut SkinTones,
+) -> Option<Handle<SkinMaterial>> {
+    let own = body.parts.iter().find_map(|drawable| {
+        match (&drawable.part.shown, &drawable.material) {
+            (Shown::Uncovered(_), AnyMaterial::Skin(handle)) => Some(handle.clone()),
+            _ => None,
+        }
+    })?;
+    let material = skins.get(&own)?;
+    if material.base.base_color.to_linear() == tone.base_color
+        && material.extension.params == tone.params
+    {
+        return Some(own);
+    }
+    let key = (
+        own.id(),
+        [
+            tone.base_color.red,
+            tone.base_color.green,
+            tone.base_color.blue,
+            tone.base_color.alpha,
+            tone.params.x,
+            tone.params.y,
+            tone.params.z,
+            tone.params.w,
+        ]
+        .map(f32::to_bits),
+    );
+    if let Some(handle) = tones.0.get(&key) {
+        return Some(handle.clone());
+    }
+    let mut theirs = material.clone();
+    theirs.base.base_color = Color::LinearRgba(tone.base_color);
+    theirs.extension.params = tone.params;
+    let handle = skins.add(theirs);
+    tones.0.insert(key, handle.clone());
+    Some(handle)
 }
 
 /// Puts on each spawned person the outfit they were given since they were last dressed,
@@ -276,10 +378,12 @@ fn put_on(
             Some(garment) if garment.fits() == wearing.fit => garment
                 .parts
                 .iter()
-                .map(|drawable| {
+                .map(|drawable: &Drawable| {
                     spawn_part(
                         commands,
-                        drawable,
+                        &drawable.part,
+                        &drawable.mesh,
+                        &drawable.material,
                         person,
                         &wearing.joints,
                         &wearing.inverse_bindposes,
@@ -336,36 +440,77 @@ fn hair_cut(
     cuts.filter(|cut| *cut >= wanted).min()
 }
 
-/// Spawns a body under `root` and puts [`AshlarPerson`], [`PersonClips`] and a
-/// [`PersonAnimation`] on it.
-fn spawn_body(commands: &mut Commands, body: &BodyAsset, root: Entity) -> Wearing {
+/// Spawns a body and its head under `root` and puts [`AshlarPerson`], [`PersonClips`] and
+/// a [`PersonAnimation`] on it. Every piece of skin is drawn in `skin`, when there is one.
+fn spawn_body(
+    commands: &mut Commands,
+    body: &BodyAsset,
+    head: Option<&HeadAsset>,
+    skin: Option<Handle<SkinMaterial>>,
+    root: Entity,
+) -> Wearing {
     let (joints, bone_entities) = spawn_bones(commands, body, root);
     let socket_entities = spawn_sockets(commands, body, &joints);
-    let mut body_entity = None;
+    let skin = skin.map(AnyMaterial::Skin);
+    let mut face = None;
     let mut eyelash_entity = None;
     let mut shown = Vec::new();
-    for drawable in &body.parts {
-        let entity = spawn_part(commands, drawable, root, &joints, &body.inverse_bindposes);
-        match drawable.part.role {
-            PartRole::Body => body_entity = Some(entity),
+    let mut spawn = |commands: &mut Commands, part: &CookedPart, mesh, material| {
+        let entity = spawn_part(
+            commands,
+            part,
+            mesh,
+            material,
+            root,
+            &joints,
+            &body.inverse_bindposes,
+        );
+        match part.role {
+            PartRole::Body => face = Some(entity),
             PartRole::Lashes => eyelash_entity = Some(entity),
             PartRole::Other => {}
         }
-        if drawable.part.shown != Shown::Always {
-            shown.push((entity, drawable.part.shown));
+        if part.shown != Shown::Always {
+            shown.push((entity, part.shown));
+        }
+    };
+    for drawable in &body.parts {
+        let material = match (&drawable.part.shown, &skin) {
+            (Shown::Uncovered(_), Some(skin)) => skin,
+            _ => &drawable.material,
+        };
+        spawn(commands, &drawable.part, &drawable.mesh, material);
+    }
+    if let Some(head) = head {
+        for (part, mesh) in &head.skin {
+            let material = skin.as_ref().or_else(|| {
+                body.parts
+                    .iter()
+                    .find(|drawable| matches!(drawable.part.shown, Shown::Uncovered(_)))
+                    .map(|drawable| &drawable.material)
+            });
+            if let Some(material) = material {
+                spawn(commands, part, mesh, material);
+            }
+        }
+        for drawable in &head.parts {
+            spawn(commands, &drawable.part, &drawable.mesh, &drawable.material);
         }
     }
     let mut person = commands.entity(root);
-    person.insert((PersonClips(body.clips.clone()), PersonAnimation::default()));
-    if let Some(body_entity) = body_entity {
-        person.insert(AshlarPerson {
+    person.insert((
+        PersonClips(body.clips.clone()),
+        PersonAnimation::default(),
+        AshlarPerson {
             bone_entities,
             socket_entities,
-            body_entity,
+            body_entity: face.unwrap_or(root),
             eyelash_entity,
-            morph_names: body.morph_names.clone(),
-        });
-    }
+            morph_names: head
+                .map(|head| head.morph_names.clone())
+                .unwrap_or_default(),
+        },
+    ));
     Wearing {
         joints,
         inverse_bindposes: body.inverse_bindposes.clone(),
@@ -442,17 +587,19 @@ fn spawn_sockets(
     socket_entities
 }
 
-/// Spawns one part of a body or a garment: skinned under `root`, or hung from its bone.
+/// Spawns one part of a body, a head or a garment, drawn in `material`: skinned under
+/// `root`, or hung from its bone.
 fn spawn_part(
     commands: &mut Commands,
-    drawable: &Drawable,
+    part: &CookedPart,
+    mesh: &Handle<Mesh>,
+    material: &AnyMaterial,
     root: Entity,
     joints: &[Entity],
     inverse_bindposes: &Handle<SkinnedMeshInverseBindposes>,
 ) -> Entity {
-    let part = &drawable.part;
-    let mut entity = commands.spawn((Name::new(part.name.clone()), Mesh3d(drawable.mesh.clone())));
-    match &drawable.material {
+    let mut entity = commands.spawn((Name::new(part.name.clone()), Mesh3d(mesh.clone())));
+    match material {
         AnyMaterial::Standard(handle) => entity.insert(MeshMaterial3d(handle.clone())),
         AnyMaterial::Skin(handle) => entity.insert(MeshMaterial3d(handle.clone())),
         AnyMaterial::Hair(handle) => entity.insert(MeshMaterial3d(handle.clone())),

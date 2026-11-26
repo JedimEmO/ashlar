@@ -1,11 +1,12 @@
-//! People on one body, dressed differently and changing clothes, in a headless app that
-//! loads their files from disk as a game does.
+//! People on one body, each with a head of their own, dressed differently and changing
+//! clothes, in a headless app that loads their files from disk as a game does.
 //!
-//! The body and garments here are a few triangles each, written by the test. What is
-//! held is what a game is promised: two people on one body hold one set of its meshes,
-//! maps and materials, a garment two people wear is held once, and a change of clothes
-//! adds and removes only the clothes, never leaving a frame with neither the old nor the
-//! new, and never touching the skeleton or the clip.
+//! The body, the heads and the garments here are a few triangles each, written by the
+//! test. What is held is what a game is promised: two people on one body hold one set of
+//! its meshes, maps and materials and a head each, a head two people have is held once, a
+//! garment two people wear is held once, and a change of clothes adds and removes only the
+//! clothes, never leaving a frame with neither the old nor the new, and never touching the
+//! skeleton or the clip.
 
 use std::path::{Path, PathBuf};
 
@@ -13,8 +14,8 @@ use ashlar_people::{
     BodyRegion, BodyRegionMask, HairClipMode,
     cooked::{
         CookedAlpha, CookedAttach, CookedBody, CookedBone, CookedClip, CookedDrawn, CookedGarment,
-        CookedImage, CookedMaterial, CookedMesh, CookedPart, CookedStandard, MapEncoding,
-        MaterialKind, PartRole, PersonRecipe, Shown,
+        CookedHead, CookedImage, CookedMaterial, CookedMesh, CookedPart, CookedStandard,
+        MapEncoding, MaterialKind, PartRole, PersonRecipe, Shown,
     },
 };
 use ashlar_people_bevy::{
@@ -99,8 +100,10 @@ fn map(texel: u8) -> CookedImage {
     }
 }
 
-/// A body of two bones: its skin in two pieces, the legs one of them, and its hair cut
-/// uncut and under a brim.
+/// The skin's values on a body whose own colouring is `skin`.
+const BODY_SKIN: [f32; 4] = [0.3, 0.8, 0.6, 1.0];
+
+/// A body of two bones, its skin below the neck in two pieces, the legs one of them.
 fn body() -> CookedBody {
     let bone = |name: &str, parent| CookedBone {
         name: name.to_owned(),
@@ -111,14 +114,14 @@ fn body() -> CookedBody {
         relaxed_offset: [0.0; 3],
     };
     let legs = BodyRegionMask::UPPER_LEGS;
-    let rest = BodyRegionMask(((1 << 24) - 1) & !legs.0);
+    let rest = BodyRegionMask(((1 << 24) - 1) & !legs.0 & !BodyRegionMask::HEAD_AND_NECK.0);
     CookedBody {
         bones: vec![bone("pelvis", None), bone("head", Some(0))],
         inverse_bindposes: vec![Mat4::IDENTITY.to_cols_array(); 2],
         sockets: Vec::new(),
         drawn: CookedDrawn {
             parts: vec![
-                part("human_body", 0, 0, PartRole::Body, Shown::Uncovered(rest)),
+                part("human_body", 0, 0, PartRole::Other, Shown::Uncovered(rest)),
                 part(
                     "human_body_hips",
                     1,
@@ -126,45 +129,14 @@ fn body() -> CookedBody {
                     PartRole::Other,
                     Shown::Uncovered(legs),
                 ),
-                part(
-                    "human_hair",
-                    2,
-                    1,
-                    PartRole::Other,
-                    Shown::Hair(HairClipMode::Full),
-                ),
-                part(
-                    "human_hair",
-                    3,
-                    1,
-                    PartRole::Other,
-                    Shown::Hair(HairClipMode::UnderBrim),
-                ),
             ],
-            meshes: vec![
-                triangle(0.0, 1),
-                triangle(0.2, 0),
-                triangle(0.4, 1),
-                triangle(0.6, 1),
-            ],
-            materials: vec![
-                CookedMaterial {
-                    kind: MaterialKind::Skin {
-                        params: [0.3, 0.8, 0.6, 1.0],
-                    },
-                    base: standard(Some(0)),
-                },
-                CookedMaterial {
-                    kind: MaterialKind::Hair {
-                        params: [0.8; 4],
-                        tint: [0.1, 0.05, 0.02, 1.0],
-                    },
-                    base: standard(Some(1)),
-                },
-            ],
-            images: vec![map(180), map(40)],
+            meshes: vec![triangle(0.0, 0), triangle(0.2, 0)],
+            materials: vec![CookedMaterial {
+                kind: MaterialKind::Skin { params: BODY_SKIN },
+                base: standard(Some(0)),
+            }],
+            images: vec![map(180)],
         },
-        morph_names: Vec::new(),
         clips: vec![CookedClip {
             name: "idle".into(),
             duration: 1.0,
@@ -174,6 +146,67 @@ fn body() -> CookedBody {
             rotations: vec![[0.0, 0.0, 0.0, 1.0]; 4],
             pelvis_offsets: vec![[0.0; 3]; 2],
         }],
+    }
+}
+
+/// A head for `fits` in the colouring `tone` with the skin's values `skin`: its skin, which
+/// has no map, its face's one shape, and its hair cut uncut and under a brim in a colour
+/// of its own, `hair`.
+fn head(fits: u64, tone: [f32; 4], skin: [f32; 4], hair: u8) -> CookedHead {
+    let mut face = part(
+        "human_head",
+        0,
+        0,
+        PartRole::Body,
+        Shown::Uncovered(BodyRegionMask::HEAD_AND_NECK),
+    );
+    face.morph_weights = 1;
+    let mut skin_mesh = triangle(0.0, 1);
+    skin_mesh.morphs = vec![ashlar_people::cooked::CookedMorph {
+        name: "eyeBlinkLeft".into(),
+        positions: vec![[0.0, 0.01, 0.0]; 3],
+        normals: vec![[0.0; 3]; 3],
+    }];
+    let mut base = standard(None);
+    base.base_color = tone;
+    CookedHead {
+        fits,
+        bones: 2,
+        morph_names: vec!["eyeBlinkLeft".into()],
+        drawn: CookedDrawn {
+            parts: vec![
+                face,
+                part(
+                    "human_hair",
+                    1,
+                    1,
+                    PartRole::Other,
+                    Shown::Hair(HairClipMode::Full),
+                ),
+                part(
+                    "human_hair",
+                    2,
+                    1,
+                    PartRole::Other,
+                    Shown::Hair(HairClipMode::UnderBrim),
+                ),
+            ],
+            meshes: vec![skin_mesh, triangle(0.4, 1), triangle(0.6, 1)],
+            materials: vec![
+                CookedMaterial {
+                    kind: MaterialKind::Skin { params: skin },
+                    base,
+                },
+                CookedMaterial {
+                    kind: MaterialKind::Hair {
+                        params: [0.8; 4],
+                        tint: [0.1, 0.05, 0.02, 1.0],
+                    },
+                    base: standard(Some(0)),
+                },
+            ],
+            images: vec![map(hair)],
+        },
     }
 }
 
@@ -199,7 +232,8 @@ fn garment(slot: &str, fits: u64, covers: BodyRegionMask, hair: HairClipMode) ->
     }
 }
 
-/// A directory of the test's own, with a body, its garments and two recipes in it.
+/// A directory of the test's own, with a body, two heads, its garments and two recipes in
+/// it: the day watch with the body's own head, the night watch with a darker one.
 fn write_people(test: &str) -> PathBuf {
     let directory = std::env::temp_dir().join(format!(
         "ashlar-people-outfits-{test}-{}",
@@ -213,6 +247,24 @@ fn write_people(test: &str) -> PathBuf {
         std::fs::write(people.join(name), bytes).expect("the file writes");
     };
     write("watch.body", body.to_bytes().expect("it encodes"));
+    write(
+        "day-watch.head",
+        head(fit, [1.0; 4], BODY_SKIN, 40)
+            .to_bytes()
+            .expect("it encodes"),
+    );
+    write(
+        "misfit.head",
+        head(fit ^ 1, [1.0; 4], BODY_SKIN, 40)
+            .to_bytes()
+            .expect("it encodes"),
+    );
+    write(
+        "night-watch.head",
+        head(fit, [0.6, 0.5, 0.45, 1.0], [0.7, 0.8, 0.6, 1.0], 90)
+            .to_bytes()
+            .expect("it encodes"),
+    );
     let garments = [
         (
             "trousers",
@@ -238,8 +290,9 @@ fn write_people(test: &str) -> PathBuf {
                 .expect("it encodes"),
         );
     }
-    let recipe = |garments: &[&str]| PersonRecipe {
+    let recipe = |head: &str, garments: &[&str]| PersonRecipe {
         body: "watch.body".into(),
+        head: format!("{head}.head"),
         garments: garments
             .iter()
             .map(|slot| format!("watch.{slot}.garment"))
@@ -247,13 +300,21 @@ fn write_people(test: &str) -> PathBuf {
     };
     write(
         "day-watch.person",
-        recipe(&["trousers", "coat"])
+        recipe("day-watch", &["trousers", "coat"])
+            .to_bytes()
+            .expect("it encodes"),
+    );
+    write(
+        "misfit.person",
+        recipe("misfit", &["trousers"])
             .to_bytes()
             .expect("it encodes"),
     );
     write(
         "night-watch.person",
-        recipe(&["trousers", "hat"]).to_bytes().expect("it encodes"),
+        recipe("night-watch", &["trousers", "hat"])
+            .to_bytes()
+            .expect("it encodes"),
     );
     directory
 }
@@ -335,8 +396,33 @@ fn spawned(world: &mut World, people: &[Entity]) -> bool {
         .all(|person| world.get::<PersonSpawned>(*person).is_some())
 }
 
+/// The skin material of the part of `person` called `name`.
+fn skin_of(world: &mut World, person: Entity, name: &str) -> AssetId<SkinMaterial> {
+    let mut pending = vec![person];
+    while let Some(entity) = pending.pop() {
+        if let Some(children) = world.get::<Children>(entity) {
+            pending.extend(children.iter());
+        }
+        if world
+            .get::<Name>(entity)
+            .is_some_and(|found| found.as_str() == name)
+        {
+            return world
+                .get::<MeshMaterial3d<SkinMaterial>>(entity)
+                .expect("drawn in skin")
+                .0
+                .id();
+        }
+    }
+    panic!("{name} is not there");
+}
+
 #[test]
-fn two_people_on_one_body_hold_its_assets_once_and_a_garment_they_both_wear_once() {
+#[allow(
+    clippy::too_many_lines,
+    reason = "three people, and everything they share and do not"
+)]
+fn people_on_one_body_hold_it_once_a_head_each_and_a_garment_they_both_wear_once() {
     let assets = write_people("share");
     let mut app = app(&assets);
     let server = app.world().resource::<AssetServer>().clone();
@@ -348,17 +434,25 @@ fn two_people_on_one_body_hold_its_assets_once_and_a_garment_they_both_wear_once
         .world_mut()
         .spawn(PersonFile(server.load("people/night-watch.person")))
         .id();
-    run_until(&mut app, |world| spawned(world, &[day, night]));
+    let relief = app
+        .world_mut()
+        .spawn(PersonFile(server.load("people/night-watch.person")))
+        .id();
+    run_until(&mut app, |world| spawned(world, &[day, night, relief]));
     let world = app.world_mut();
 
-    // The body's four meshes, and one each for the trousers, the coat and the hat.
-    assert_eq!(loaded::<Mesh>(world), 4 + 3);
-    // The body's two maps, and one a garment.
-    assert_eq!(loaded::<Image>(world), 2 + 3);
-    assert_eq!(loaded::<SkinMaterial>(world), 1);
-    assert_eq!(loaded::<HairMaterial>(world), 1);
+    // The body's two meshes, three a head for two heads, and one each for the trousers,
+    // the coat and the hat.
+    assert_eq!(loaded::<Mesh>(world), 2 + 3 + 3 + 3);
+    // The body's map, a head's hair, and one a garment.
+    assert_eq!(loaded::<Image>(world), 1 + 2 + 3);
+    assert_eq!(loaded::<SkinMaterial>(world), 1, "the heads' skin has none");
+    assert_eq!(loaded::<HairMaterial>(world), 2);
     assert_eq!(loaded::<ClothMaterial>(world), 3);
     assert_eq!(loaded::<SkinnedMeshInverseBindposes>(world), 1);
+    // The night watch's colouring is one material more, over the body's map, for both
+    // who have it.
+    assert_eq!(world.resource::<Assets<SkinMaterial>>().len(), 2);
 
     let (day_parts, night_parts) = (parts(world, day), parts(world, night));
     let mesh_of = |parts: &[(String, bool, AssetId<Mesh>)], name: &str| {
@@ -375,19 +469,54 @@ fn two_people_on_one_body_hold_its_assets_once_and_a_garment_they_both_wear_once
             "{name} is one mesh for both"
         );
     }
+    assert_ne!(
+        mesh_of(&day_parts, "human_head"),
+        mesh_of(&night_parts, "human_head"),
+        "a head each"
+    );
+    assert_eq!(
+        mesh_of(&night_parts, "human_head"),
+        mesh_of(&parts(world, relief), "human_head"),
+        "one head for two who have it"
+    );
+
+    // The day watch is in the body's own colouring, and the night watch in his own, over
+    // the same map, on his head and on the body's skin alike.
+    let body_skin = skin_of(world, day, "human_body");
+    assert_eq!(skin_of(world, day, "human_head"), body_skin);
+    let night_skin = skin_of(world, night, "human_body");
+    assert_ne!(night_skin, body_skin);
+    assert_eq!(skin_of(world, night, "human_head"), night_skin);
+    assert_eq!(skin_of(world, relief, "human_body_hips"), night_skin);
+    let skins = world.resource::<Assets<SkinMaterial>>();
+    let (body_skin, night_skin) = (
+        skins.get(body_skin).expect("the body's skin"),
+        skins.get(night_skin).expect("the night watch's skin"),
+    );
+    assert_eq!(
+        night_skin.base.base_color_texture,
+        body_skin.base.base_color_texture
+    );
+    assert_eq!(
+        night_skin.base.base_color.to_linear(),
+        LinearRgba::new(0.6, 0.5, 0.45, 1.0)
+    );
+    assert_eq!(night_skin.extension.params.x, 0.7);
+
     // Under the trousers the hips are hidden, and under the hat the hair is cut for it.
     assert_eq!(shown(&day_parts, "human_body_hips"), 0);
     assert_eq!(shown(&day_parts, "human_body"), 1);
+    assert_eq!(shown(&day_parts, "human_head"), 1);
     assert_eq!(shown(&day_parts, "human_hair"), 1);
     assert_eq!(shown(&night_parts, "human_hair"), 1);
-    let hair = |parts: &[(String, bool, AssetId<Mesh>)]| {
-        parts
-            .iter()
-            .find(|(part, hidden, _)| part == "human_hair" && !hidden)
-            .map(|(_, _, mesh)| *mesh)
-    };
-    assert_ne!(hair(&day_parts), hair(&night_parts), "two cuts of one hair");
-    assert!(world.get::<AshlarPerson>(day).is_some());
+    let person = world.get::<AshlarPerson>(night).expect("a person");
+    assert_eq!(person.morph_names, ["eyeBlinkLeft"]);
+    let face = person.body_entity;
+    assert_eq!(
+        world.get::<Name>(face).map(Name::as_str),
+        Some("human_head"),
+        "the face's shapes are the head's"
+    );
     let _ = std::fs::remove_dir_all(assets);
 }
 
@@ -534,5 +663,29 @@ fn a_garment_cut_for_another_body_is_not_put_on() {
     let now = parts(app.world_mut(), person);
     assert_eq!(shown(&now, "misfit_piece"), 0);
     assert_eq!(shown(&now, "coat_piece"), 1, "the rest is worn as it was");
+    let _ = std::fs::remove_dir_all(assets);
+}
+
+#[test]
+fn a_head_cut_for_another_body_is_not_put_on() {
+    let assets = write_people("misfit-head");
+    let mut app = app(&assets);
+    let server = app.world().resource::<AssetServer>().clone();
+    let person = app
+        .world_mut()
+        .spawn(PersonFile(server.load("people/misfit.person")))
+        .id();
+    run_until(&mut app, |world| spawned(world, &[person]));
+    let now = parts(app.world_mut(), person);
+    assert_eq!(shown(&now, "human_head"), 0);
+    assert_eq!(shown(&now, "human_hair"), 0);
+    assert_eq!(
+        shown(&now, "human_body"),
+        1,
+        "the body is spawned without it"
+    );
+    let world = app.world();
+    let animated = world.get::<AshlarPerson>(person).expect("a person");
+    assert_eq!(animated.body_entity, person, "no face to drive");
     let _ = std::fs::remove_dir_all(assets);
 }

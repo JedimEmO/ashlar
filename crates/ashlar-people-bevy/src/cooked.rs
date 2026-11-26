@@ -1,9 +1,10 @@
-//! Loading cooked people: a recipe, the body it names and the garments.
+//! Loading cooked people: a recipe, the body and the head it names and the garments.
 //!
-//! A content step writes a person as a `.person` recipe naming a `.body` and the
-//! `.garment` files they wear, all in one directory. Each loads as an asset of its own.
-//! A body's or a garment's meshes, maps and materials are labelled assets of its file, so
-//! everybody who loads the same file holds the same handles, and the GPU holds them once.
+//! A content step writes a person as a `.person` recipe naming a `.body`, a `.head` and
+//! the `.garment` files they wear, all in one directory. Each loads as an asset of its
+//! own. A body's, a head's or a garment's meshes, maps and materials are labelled assets
+//! of its file, so everybody who loads the same file holds the same handles, and the GPU
+//! holds them once.
 //!
 //! What is done with them, the spawn and the dressing, is in [`crate::dress`].
 
@@ -11,9 +12,9 @@ use ashlar_people::{
     BodyRegionMask, HairClipMode,
     cooked::{
         BODY_EXTENSION, CookedAlpha, CookedBody, CookedBone, CookedClip, CookedDrawn, CookedError,
-        CookedGarment, CookedImage, CookedMaterial, CookedMesh, CookedPart, CookedSocket,
-        CookedStandard, GARMENT_EXTENSION, MapEncoding, MaterialKind, PERSON_EXTENSION,
-        PersonRecipe,
+        CookedGarment, CookedHead, CookedImage, CookedMaterial, CookedMesh, CookedPart,
+        CookedSocket, CookedStandard, GARMENT_EXTENSION, HEAD_EXTENSION, MapEncoding, MaterialKind,
+        PERSON_EXTENSION, PersonRecipe, Shown,
     },
 };
 use ashlar_people_anim::{Clip, ClipSet, Pose};
@@ -36,15 +37,18 @@ use crate::{
     SkinExtension, SkinMaterial,
 };
 
-/// A person's recipe as a Bevy asset: their body, and the garments they wear.
+/// A person's recipe as a Bevy asset: their body, their head, and the garments they wear.
 ///
-/// Both are loaded with it, from beside its file. A game that dresses somebody otherwise
+/// All are loaded with it, from beside its file. A game that dresses somebody otherwise
 /// puts another recipe's `garments` in their [`crate::Outfit`].
 #[derive(Asset, TypePath, Debug, Clone)]
 pub struct PersonAsset {
     /// The body.
     #[dependency]
     pub body: Handle<BodyAsset>,
+    /// The head, cut for that body.
+    #[dependency]
+    pub head: Handle<HeadAsset>,
     /// The garments, in the order they are put on.
     #[dependency]
     pub garments: Vec<Handle<GarmentAsset>>,
@@ -57,7 +61,6 @@ pub struct BodyAsset {
     pub(crate) sockets: Vec<CookedSocket>,
     pub(crate) parts: Vec<Drawable>,
     pub(crate) inverse_bindposes: Handle<SkinnedMeshInverseBindposes>,
-    pub(crate) morph_names: Vec<String>,
     pub(crate) clips: ClipSet,
     fit: u64,
 }
@@ -80,6 +83,39 @@ impl BodyAsset {
     pub const fn bones(&self) -> usize {
         self.bones.len()
     }
+}
+
+/// A cooked head as a Bevy asset, its meshes, maps and materials loaded as labelled
+/// assets.
+///
+/// Its skin has no maps of its own: it is drawn with the body's, in the person's colouring,
+/// and so is the rest of their skin.
+#[derive(Asset, TypePath, Debug)]
+pub struct HeadAsset {
+    fits: u64,
+    pub(crate) morph_names: Vec<String>,
+    /// The face's parts and the hair, each with its own material.
+    pub(crate) parts: Vec<Drawable>,
+    /// The skin of the head and the neck, with no material.
+    pub(crate) skin: Vec<(CookedPart, Handle<Mesh>)>,
+    /// The person's colouring, which their skin is drawn in.
+    pub(crate) tone: Option<SkinTone>,
+}
+
+impl HeadAsset {
+    /// The [`BodyAsset::fit`] of the body it was cut for.
+    #[must_use]
+    pub const fn fits(&self) -> u64 {
+        self.fits
+    }
+}
+
+/// What a person's skin is drawn in over the body's maps: the base colour the maps are
+/// multiplied by, and the skin shader's values.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SkinTone {
+    pub(crate) base_color: LinearRgba,
+    pub(crate) params: Vec4,
 }
 
 /// A cooked garment as a Bevy asset, its meshes, maps and materials loaded as labelled
@@ -170,6 +206,7 @@ impl AssetLoader for PersonLoader {
         reader.read_to_end(&mut bytes).await?;
         let recipe = PersonRecipe::from_bytes(&bytes)?;
         let body = context.path().resolve_embed_str(&recipe.body)?;
+        let head = context.path().resolve_embed_str(&recipe.head)?;
         let mut garments = Vec::with_capacity(recipe.garments.len());
         for garment in &recipe.garments {
             let path = context.path().resolve_embed_str(garment)?;
@@ -177,6 +214,7 @@ impl AssetLoader for PersonLoader {
         }
         Ok(PersonAsset {
             body: context.load(body),
+            head: context.load(head),
             garments,
         })
     }
@@ -223,7 +261,6 @@ impl AssetLoader for BodyLoader {
             bones: body.bones,
             sockets: body.sockets,
             inverse_bindposes,
-            morph_names: body.morph_names,
             clips,
             fit,
         })
@@ -231,6 +268,64 @@ impl AssetLoader for BodyLoader {
 
     fn extensions(&self) -> &[&str] {
         &[BODY_EXTENSION]
+    }
+}
+
+/// Reads `.head` files.
+#[derive(Default, TypePath)]
+pub struct HeadLoader;
+
+impl AssetLoader for HeadLoader {
+    type Asset = HeadAsset;
+    type Settings = ();
+    type Error = PersonLoadError;
+
+    async fn load(
+        &self,
+        reader: &mut dyn Reader,
+        _settings: &(),
+        context: &mut LoadContext<'_>,
+    ) -> Result<HeadAsset, PersonLoadError> {
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).await?;
+        let head = CookedHead::from_bytes(&bytes)?;
+        let is_skin = |part: &CookedPart| matches!(part.shown, Shown::Uncovered(_));
+        let skin = head.drawn.only(is_skin);
+        let tone = skin.parts.first().and_then(|part| {
+            let material = skin.materials.get(part.material as usize)?;
+            let MaterialKind::Skin { params } = material.kind else {
+                return None;
+            };
+            let [r, g, b, a] = material.base.base_color;
+            Some(SkinTone {
+                base_color: LinearRgba::new(r, g, b, a),
+                params: Vec4::from_array(params),
+            })
+        });
+        let meshes: Vec<Handle<Mesh>> = skin
+            .meshes
+            .iter()
+            .enumerate()
+            .map(|(index, mesh)| context.add_labeled_asset(format!("skin{index}"), mesh_of(mesh)))
+            .collect();
+        Ok(HeadAsset {
+            fits: head.fits,
+            morph_names: head.morph_names,
+            parts: drawables(head.drawn.only(|part| !is_skin(part)), context),
+            skin: skin
+                .parts
+                .into_iter()
+                .map(|part| {
+                    let mesh = meshes[part.mesh as usize].clone();
+                    (part, mesh)
+                })
+                .collect(),
+            tone,
+        })
+    }
+
+    fn extensions(&self) -> &[&str] {
+        &[HEAD_EXTENSION]
     }
 }
 

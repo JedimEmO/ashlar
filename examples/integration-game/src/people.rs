@@ -1,8 +1,8 @@
 //! People in the settlement, and what they do all day.
 //!
-//! The content step cooks each person to a `.person` recipe, a `.body` and the `.garment`
-//! files they wear, and writes the village they live in: its places, the ways between
-//! them, and each person's home, work and routine.
+//! The content step cooks each person to a `.person` recipe, a `.body`, their `.head` and
+//! the `.garment` files they wear, and writes the village they live in: its places, the
+//! ways between them, and each person's home, work and routine.
 //! This module loads both. `ashlar-people-life-bevy` plans every person's day ahead from
 //! the village, and each frame puts a person where their plan has them at the hour the
 //! sky's clock shows, in the clip that goes with what they are doing.
@@ -77,7 +77,7 @@ pub fn asset_path(name: &str) -> String {
     format!("people/{name}.person")
 }
 
-/// The path to the copy of a person's recipe whose body and garments have BC7 maps, where
+/// The path to the copy of a person's recipe whose body, head and garments have BC7 maps, where
 /// the content step was built with `bc` and wrote one.
 #[must_use]
 pub fn bc_asset_path(name: &str) -> String {
