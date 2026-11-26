@@ -1,0 +1,18 @@
+[package]
+name = "ashlar-people-scene"
+description = "Staged scenes for ashlar's people: a script of roles, marks, beats and shots, planned ahead and read back at any moment."
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+glam.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+ron.workspace = true
+
+[lints]
+workspace = true

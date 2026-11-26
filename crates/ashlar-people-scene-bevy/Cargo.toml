@@ -1,0 +1,20 @@
+[package]
+name = "ashlar-people-scene-bevy"
+description = "The Bevy side of ashlar's staged scenes: loads a scene, takes its people over by claims, plays it on them and frames the camera."
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+bevy = { workspace = true, features = ["bevy_asset", "bevy_camera", "bevy_log"] }
+ashlar-people-bevy.workspace = true
+ashlar-people-scene.workspace = true
+ron.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+ron.workspace = true
+
+[lints]
+workspace = true

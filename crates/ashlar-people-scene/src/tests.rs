@@ -1,0 +1,473 @@
+use std::collections::BTreeMap;
+
+use glam::{Vec2, Vec3};
+
+use crate::{Actor, ClipFacts, Cue, Gaze, Motion, OpenStage, Script, StageError, Staged, Start};
+
+/// Three people at a bridge: the day watchman at his post, the night watchman walking up
+/// to take it over, and an elder who walks up behind and says something.
+const BRIDGE: &str = r#"(
+    roles: [
+        (name: "day"),
+        (name: "night", enter: Some("road")),
+        (name: "elder", optional: true),
+    ],
+    marks: {
+        "post": (at: (0.0, 0.0), facing: Some(90.0)),
+        "beside": (at: (1.2, 0.8)),
+        "road": (at: (-30.0, 0.0)),
+        "aside": (at: (-2.0, 2.5)),
+        "away": (at: (-8.0, 0.0)),
+        "cam": (at: (3.0, -4.0)),
+    },
+    tracks: {
+        "day": [
+            Stand("arms-crossed"),
+            Wait(Reached("night", "here")),
+            Face(Role("night")),
+            Look(Some(Role("night"))),
+            Say(line: "Quiet on the road.", for: 2.5),
+            Point("said"),
+            Wait(Reached("night", "answered")),
+            Expression(Some(Smile)),
+            Play(clip: "wave"),
+            Look(None),
+            Walk(to: "away"),
+            Point("gone"),
+        ],
+        "night": [
+            Walk(to: "beside"),
+            Point("here"),
+            Face(Role("day")),
+            Look(Some(Role("day"))),
+            Wait(Reached("day", "said")),
+            Say(line: "It will be.", for: 2.0),
+            Point("answered"),
+            Wait(Reached("day", "gone")),
+            Walk(to: "post"),
+        ],
+        "elder": [
+            Walk(to: "aside"),
+            Face(Role("day")),
+            Look(Some(Role("night"))),
+            Wait(Reached("night", "answered")),
+            Say(line: "Mind the lamps.", for: 2.0),
+            Cue("bell"),
+        ],
+    },
+    camera: [
+        (frame: Fixed(from: "cam", look: Role("day")), fov: 40.0, lasts: Reached("night", "here")),
+        (frame: TwoShot(a: "day", b: "night"), fov: 35.0, lasts: Reached("day", "said")),
+        (frame: OverShoulder(of: "day", onto: "night"), fov: 30.0, lasts: Reached("night", "answered")),
+        (frame: CloseUp(on: "elder"), fov: 25.0, lasts: For(2.0), move: Push(0.2)),
+        (frame: Fixed(from: "cam", look: Role("night")), lasts: Reached("day", "gone")),
+    ],
+)"#;
+
+fn script() -> Script {
+    ron::from_str(BRIDGE).expect("the bridge scene reads")
+}
+
+const WALK_SPEED: f32 = 1.3;
+
+fn clips() -> BTreeMap<String, ClipFacts> {
+    let mut clips = BTreeMap::new();
+    for (name, duration, speed, looped) in [
+        ("idle", 4.0, 0.0, true),
+        ("walk", 1.1, WALK_SPEED, true),
+        ("talk", 3.0, 0.0, true),
+        ("listen", 3.0, 0.0, true),
+        ("arms-crossed", 5.0, 0.0, true),
+        ("wave", 2.4, 0.0, false),
+    ] {
+        clips.insert(
+            name.to_owned(),
+            ClipFacts {
+                duration,
+                speed,
+                looped,
+            },
+        );
+    }
+    clips
+}
+
+fn actor(at: Vec3, facing: Vec2, motion: Motion) -> Actor {
+    Actor {
+        start: Start {
+            at,
+            facing,
+            seen: true,
+            motion,
+            look: None,
+        },
+        gait: Some("walk".to_owned()),
+        clips: clips(),
+    }
+}
+
+fn cast(with_elder: bool) -> BTreeMap<String, Actor> {
+    let mut cast = BTreeMap::new();
+    cast.insert(
+        "day".to_owned(),
+        actor(
+            Vec3::ZERO,
+            Vec2::X,
+            Motion::Play {
+                clip: "idle".to_owned(),
+                time: 1.7,
+            },
+        ),
+    );
+    cast.insert(
+        "night".to_owned(),
+        actor(
+            Vec3::new(-6.0, 0.0, 0.5),
+            Vec2::X,
+            Motion::Travel {
+                clip: "walk".to_owned(),
+                metres: 12.0,
+            },
+        ),
+    );
+    if with_elder {
+        cast.insert(
+            "elder".to_owned(),
+            actor(
+                Vec3::new(-4.0, 0.0, 6.0),
+                Vec2::NEG_Y,
+                Motion::Play {
+                    clip: "idle".to_owned(),
+                    time: 0.0,
+                },
+            ),
+        );
+    }
+    cast
+}
+
+fn plan(cast: &BTreeMap<String, Actor>, lost: &BTreeMap<String, f32>) -> Staged {
+    Staged::plan(&script(), cast, lost, &OpenStage).expect("the scene plans")
+}
+
+#[test]
+fn waits_hold_a_role_until_another_reaches_their_point() {
+    let staged = plan(&cast(true), &BTreeMap::new());
+    let here = staged
+        .point("night", "here")
+        .expect("the night watchman arrives");
+    // From six metres off he walks to the mark beside the post at his walk's own speed.
+    let walk = Vec2::new(-6.0, 0.5).distance(Vec2::new(1.2, 0.8));
+    assert!((here - walk / WALK_SPEED).abs() < 1e-3, "{here}");
+    let said = staged
+        .point("day", "said")
+        .expect("the day watchman speaks");
+    // The day watchman waits for him, turns to him and speaks for two and a half seconds.
+    assert!(said > here + 2.5 && said < here + 2.5 + 1.5, "{said}");
+    let answered = staged.point("night", "answered").expect("he answers");
+    assert!((answered - (said + 2.0)).abs() < 1e-3);
+    let gone = staged
+        .point("day", "gone")
+        .expect("the day watchman leaves");
+    assert!(gone > answered + 2.4, "the wave plays once through first");
+    assert!(
+        staged.length() > gone,
+        "the night watchman walks to the post last"
+    );
+
+    // The lines come as cues, each when it is said, the elder's with the night watchman's
+    // answer since she waits for it too.
+    let lines: Vec<(f32, String)> = staged
+        .cues(-1.0, staged.length())
+        .filter_map(|(at, cue)| match cue {
+            Cue::Line { role, .. } => Some((*at, role.clone())),
+            _ => None,
+        })
+        .collect();
+    let roles: Vec<&str> = lines.iter().map(|(_, role)| role.as_str()).collect();
+    assert_eq!(roles, ["day", "night", "elder"]);
+    assert!((lines[2].0 - answered).abs() < 1e-3);
+    let shots: Vec<usize> = staged.shots().map(|(_, _, index)| index).collect();
+    assert_eq!(shots, [0, 1, 2, 3, 4]);
+}
+
+#[test]
+fn a_moment_is_the_same_however_and_whenever_it_is_asked_for() {
+    let cast = cast(true);
+    let one = plan(&cast, &BTreeMap::new());
+    let two = plan(&cast, &BTreeMap::new());
+    let times = [7.3, 0.0, 12.25, 3.1, 7.3, 30.0, 0.5];
+    let first: Vec<_> = times
+        .iter()
+        .map(|t| one.moment(*t, &OpenStage, 16.0 / 9.0))
+        .collect();
+    let backwards: Vec<_> = times
+        .iter()
+        .rev()
+        .map(|t| two.moment(*t, &OpenStage, 16.0 / 9.0))
+        .collect();
+    for (a, b) in first.iter().zip(backwards.iter().rev()) {
+        assert_eq!(a, b);
+    }
+}
+
+#[test]
+fn the_scene_starts_where_people_stand_and_nobody_jumps_or_spins() {
+    let cast = cast(true);
+    let staged = plan(&cast, &BTreeMap::new());
+    let start = staged.moment(0.0, &OpenStage, 1.6);
+    for (name, actor) in &cast {
+        let state = &start.actors[name];
+        assert!(
+            state.at.distance(actor.start.at) < 1e-5,
+            "{name} at {}",
+            state.at
+        );
+        assert!(
+            state.facing.angle_to(actor.start.facing).abs() < 1e-4,
+            "{name}"
+        );
+    }
+    // The day watchman goes from his idle into standing with his arms crossed, over a fade.
+    let day = &start.actors["day"];
+    assert_eq!(
+        day.leaving.as_ref().map(|leaving| leaving.clip.as_str()),
+        Some("idle")
+    );
+    assert!(
+        day.leaving
+            .as_ref()
+            .is_some_and(|leaving| (leaving.time - 1.7).abs() < 1e-4)
+    );
+    // The night watchman walks on in the same walk, as far into it as he was.
+    let Motion::Travel { clip, metres } = &start.actors["night"].motion else {
+        panic!("still walking");
+    };
+    assert_eq!((clip.as_str(), *metres), ("walk", 12.0));
+
+    let step = 1.0 / 60.0;
+    let mut before = start;
+    let mut t = 0.0;
+    while t < staged.length() + 1.0 {
+        t += step;
+        let now = staged.moment(t, &OpenStage, 1.6);
+        for (name, state) in &now.actors {
+            let was = &before.actors[name];
+            let moved = state.at.distance(was.at);
+            assert!(
+                moved <= WALK_SPEED * step * 1.05 + 1e-4,
+                "{name} jumped {moved} m at {t}"
+            );
+            let turned = state.facing.angle_to(was.facing).abs();
+            assert!(
+                turned <= 4.0 * step + 1e-4,
+                "{name} turned {turned} rad in a frame at {t}"
+            );
+            if let Some(leaving) = &state.leaving {
+                assert!((0.0..1.0).contains(&leaving.progress));
+            }
+        }
+        before = now;
+    }
+}
+
+#[test]
+fn skipped_to_the_end_everybody_is_where_the_script_leaves_them() {
+    let staged = plan(&cast(true), &BTreeMap::new());
+    let end = staged.moment(staged.length(), &OpenStage, 1.6);
+    assert!(end.actors["day"].at.distance(Vec3::new(-8.0, 0.0, 0.0)) < 1e-4);
+    let night = &end.actors["night"];
+    assert!(night.at.distance(Vec3::ZERO) < 1e-4);
+    assert!(
+        night.facing.distance(Vec2::X) < 1e-3,
+        "turned to the post's way: {}",
+        night.facing
+    );
+    assert!(end.actors["elder"].at.distance(Vec3::new(-2.0, 0.0, 2.5)) < 1e-4);
+    // Long after, nothing moves.
+    let later = staged.moment(staged.length() + 60.0, &OpenStage, 1.6);
+    for (name, state) in &later.actors {
+        assert!(state.at.distance(end.actors[name].at) < 1e-5);
+    }
+}
+
+#[test]
+fn somebody_far_off_or_out_of_sight_is_put_at_their_entrance() {
+    let mut cast = cast(true);
+    let night = cast.get_mut("night").expect("cast");
+    night.start.at = Vec3::new(80.0, 0.0, 40.0);
+    let staged = plan(&cast, &BTreeMap::new());
+    let start = staged.moment(0.0, &OpenStage, 1.6);
+    assert!(
+        start.actors["night"]
+            .at
+            .distance(Vec3::new(-30.0, 0.0, 0.0))
+            < 1e-5
+    );
+    assert!(start.actors["night"].seen);
+    let here = staged.point("night", "here").expect("he arrives");
+    assert!(here > 31.0 / WALK_SPEED, "from the road: {here}");
+
+    // Indoors and unseen is the same.
+    let mut cast = self::cast(true);
+    let night = cast.get_mut("night").expect("cast");
+    night.start.seen = false;
+    let staged = plan(&cast, &BTreeMap::new());
+    assert!(
+        staged.moment(0.0, &OpenStage, 1.6).actors["night"]
+            .at
+            .distance(Vec3::new(-30.0, 0.0, 0.0))
+            < 1e-5
+    );
+}
+
+#[test]
+fn a_missing_optional_role_is_left_out_and_nobody_waits_for_them() {
+    let with = plan(&cast(true), &BTreeMap::new());
+    let without = plan(&cast(false), &BTreeMap::new());
+    assert!(without.roles().all(|role| role != "elder"));
+    assert_eq!(with.point("day", "gone"), without.point("day", "gone"));
+    // The close-up on the elder frames as the shot before it did.
+    let (start, end, _) = without
+        .shots()
+        .find(|(_, _, index)| *index == 3)
+        .expect("the shot keeps its time");
+    let middle = f32::midpoint(start, end);
+    let view = without
+        .moment(middle, &OpenStage, 1.6)
+        .camera
+        .expect("a camera");
+    let before = without
+        .moment(start - 0.01, &OpenStage, 1.6)
+        .camera
+        .expect("a camera");
+    assert!(view.fov > 29f32.to_radians() && view.fov < 31f32.to_radians());
+    assert!(
+        view.eye.distance(before.eye) < 0.2,
+        "still over the shoulder"
+    );
+
+    // A role that is not optional has to be cast.
+    let mut cast = cast(true);
+    cast.remove("day");
+    assert_eq!(
+        Staged::plan(&script(), &cast, &BTreeMap::new(), &OpenStage).err(),
+        Some(StageError::Uncast("day".to_owned()))
+    );
+}
+
+#[test]
+fn a_role_lost_partway_ends_there_and_the_others_carry_on_as_planned_up_to_it() {
+    let cast = cast(true);
+    let whole = plan(&cast, &BTreeMap::new());
+    let lost_at = whole.point("night", "here").expect("he arrives") + 1.0;
+    let mut lost = BTreeMap::new();
+    lost.insert("night".to_owned(), lost_at);
+    let cut = plan(&cast, &lost);
+    // Up to the loss everybody is where they were.
+    for t in [0.0, 1.0, lost_at - 0.5, lost_at] {
+        let (a, b) = (
+            whole.moment(t, &OpenStage, 1.6),
+            cut.moment(t, &OpenStage, 1.6),
+        );
+        for role in ["day", "elder"] {
+            assert!(
+                a.actors[role].at.distance(b.actors[role].at) < 1e-5,
+                "{role} {t}"
+            );
+        }
+    }
+    // He never answers, so whoever waits for his answer goes on from when he was lost,
+    // or from when they came to wait, if that was later.
+    assert_eq!(cut.point("night", "answered"), None);
+    let said = cut.point("day", "said").expect("the day watchman speaks");
+    let elder = cut
+        .cues(-1.0, cut.length())
+        .find_map(|(at, cue)| match cue {
+            Cue::Line { role, .. } if role == "elder" => Some(*at),
+            _ => None,
+        })
+        .expect("the elder speaks");
+    assert!(elder <= lost_at + 1e-3, "{elder} {lost_at}");
+    assert!(cut.point("day", "gone").is_some_and(|gone| gone > said));
+    assert!(cut.length() < whole.length());
+}
+
+#[test]
+fn tracks_that_wait_for_each_other_are_refused() {
+    let script: Script = ron::from_str(
+        r#"(
+            roles: [(name: "a"), (name: "b")],
+            tracks: {
+                "a": [Wait(Reached("b", "go")), Point("go")],
+                "b": [Wait(Reached("a", "go")), Point("go")],
+            },
+        )"#,
+    )
+    .expect("reads");
+    let mut cast = BTreeMap::new();
+    for name in ["a", "b"] {
+        cast.insert(name.to_owned(), actor(Vec3::ZERO, Vec2::Y, Motion::Rest));
+    }
+    assert!(matches!(
+        Staged::plan(&script, &cast, &BTreeMap::new(), &OpenStage),
+        Err(StageError::Stuck(_))
+    ));
+}
+
+#[test]
+fn a_look_and_a_face_come_on_by_degrees_and_a_line_moves_the_mouth() {
+    let staged = plan(&cast(true), &BTreeMap::new());
+    let here = staged.point("night", "here").expect("he arrives");
+    let said = staged.point("day", "said").expect("said");
+    // While he says his line the day watchman's mouth moves, and not once it is said.
+    let talking = (0..50_i16)
+        .map(|i| said - 2.5 + 0.05 * f32::from(i))
+        .filter(|t| {
+            staged.moment(*t, &OpenStage, 1.6).actors["day"]
+                .face
+                .iter()
+                .any(|(name, weight)| name == "jawOpen" && *weight > 0.05)
+        })
+        .count();
+    assert!(talking > 10, "{talking}");
+    let after = staged.moment(said + 0.3, &OpenStage, 1.6);
+    assert!(
+        after.actors["day"]
+            .face
+            .iter()
+            .all(|(name, _)| name != "jawOpen")
+    );
+    // The look at the night watchman comes on from straight ahead.
+    let aside = |t: f32| {
+        let moment = staged.moment(t, &OpenStage, 1.6);
+        let day = &moment.actors["day"];
+        day.look.map_or(0.0, |gaze: Gaze| {
+            let to = Vec2::new(gaze.at.x - day.at.x, gaze.at.z - day.at.z);
+            day.facing.angle_to(to).abs()
+        })
+    };
+    let night_at = staged.moment(here, &OpenStage, 1.6).actors["night"].at;
+    assert!(night_at.distance(Vec3::new(1.2, 0.0, 0.8)) < 1e-3);
+    // He looks along the look's way to the night watchman as he turns to him, so
+    // nothing jumps: the look's point moves from ahead of him to the other's eyes.
+    let mut was = aside(here);
+    for i in 1..60_i16 {
+        let now = aside(here + f32::from(i) / 60.0);
+        assert!((now - was).abs() < 0.2, "the look jumps at {i}");
+        was = now;
+    }
+    // He waves, smiling, once the answer is in.
+    let answered = staged.point("night", "answered").expect("answered");
+    let moment = staged.moment(answered + 1.0, &OpenStage, 1.6);
+    let smile = moment.actors["day"]
+        .face
+        .iter()
+        .find(|(name, _)| name == "mouthSmileLeft")
+        .map_or(0.0, |(_, weight)| *weight);
+    assert!((smile - 0.45).abs() < 1e-3, "{smile}");
+    let Motion::Play { clip, .. } = &moment.actors["day"].motion else {
+        panic!("waving");
+    };
+    assert_eq!(clip, "wave");
+}

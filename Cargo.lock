@@ -556,6 +556,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "ashlar-people-scene"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "ron",
+ "serde",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "ashlar-people-scene-bevy"
+version = "0.1.0"
+dependencies = [
+ "ashlar-people-bevy",
+ "ashlar-people-scene",
+ "bevy",
+ "ron",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "ashlar-people-skin"
 version = "0.1.0"
 dependencies = [

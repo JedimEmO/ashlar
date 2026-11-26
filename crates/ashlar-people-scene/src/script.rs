@@ -1,0 +1,433 @@
+//! A scene as it is written: roles, marks, a track of beats for each role and a track of
+//! shots for the camera.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+/// A staged scene, as written.
+///
+/// Each role has a track of [`Beat`]s, played one after another, and the camera has a
+/// track of [`Shot`]s. A beat that takes time ends before the next one starts; a beat
+/// that takes none, a look, an expression, a cue, changes what holds from then on.
+/// Tracks meet at points: a role says `Point("arrived")` and another waits for it with
+/// `Wait(Reached("night", "arrived"))`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Script {
+    /// Who is in it.
+    pub roles: Vec<Role>,
+    /// Named places on the ground, world `[x, z]`.
+    #[serde(default)]
+    pub marks: BTreeMap<String, Mark>,
+    /// What each role does, by the role's name.
+    #[serde(default)]
+    pub tracks: BTreeMap<String, Vec<Beat>>,
+    /// The camera's shots, one after another. With none the scene leaves the camera to the
+    /// game.
+    #[serde(default)]
+    pub camera: Vec<Shot>,
+    /// How beats are played.
+    #[serde(default)]
+    pub settings: Settings,
+}
+
+/// One part in a scene.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Role {
+    /// What the tracks and the shots call them.
+    pub name: String,
+    /// Whether the scene plays without them: when nobody is cast, or when something
+    /// stronger takes them during it. A role that is not optional stops the scene when
+    /// it is taken.
+    #[serde(default)]
+    pub optional: bool,
+    /// A mark the person is put at when the scene starts, if they are further than
+    /// [`Role::within`] from where their track first goes or cannot be seen: somebody
+    /// indoors or across the village walks in from here. It should be out of the first
+    /// shot.
+    #[serde(default)]
+    pub enter: Option<String>,
+    /// How far from their first mark somebody may stand and still walk there from where
+    /// they are, metres.
+    #[serde(default = "Role::default_within")]
+    pub within: f32,
+}
+
+impl Role {
+    const fn default_within() -> f32 {
+        25.0
+    }
+}
+
+/// A named place on the ground.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Mark {
+    /// Where it is, world `[x, z]`.
+    pub at: [f32; 2],
+    /// The way somebody on it faces, in degrees about the vertical: 0 faces `+Z` and 90
+    /// faces `+X`. Somebody who walks to a mark with a facing turns to it when they arrive.
+    #[serde(default)]
+    pub facing: Option<f32>,
+}
+
+/// Something to face or look at.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Target {
+    /// A mark, at the height of a person's eyes.
+    Mark(String),
+    /// A role's eyes.
+    Role(String),
+    /// The camera. A role cannot turn to face it, only look at it.
+    Camera,
+}
+
+/// How a walk finds its way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Way {
+    /// In a straight line.
+    #[default]
+    Straight,
+    /// By the way the game's [`Stage`](crate::Stage) finds.
+    Found,
+}
+
+/// How long something lasts.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Until {
+    /// This many seconds.
+    For(f32),
+    /// Until the scene's clock reads this many seconds.
+    At(f32),
+    /// Until a role reaches a point of their track: the role's name and the point's.
+    Reached(String, String),
+}
+
+/// A face, as weights of the head's shapes.
+///
+/// The named ones are a few weights of the 52 `ARKit` shapes held still. A person cooked
+/// at street detail has only the two that blink, and shows none of them.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum Expression {
+    /// A small smile.
+    Smile,
+    /// A wide smile.
+    Grin,
+    /// Brows down and the mouth pressed.
+    Stern,
+    /// Brows drawn up in the middle.
+    Worried,
+    /// Brows up and the eyes wide.
+    Surprised,
+    /// The corners of the mouth down.
+    Sad,
+    /// Shapes by name, each with its weight from 0 to 1.
+    Shapes(Vec<(String, f32)>),
+}
+
+/// One thing a role does.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum Beat {
+    /// Walks to a mark in the role's own walk, turning to the mark's facing if it has one.
+    Walk {
+        /// The mark.
+        to: String,
+        /// How the way there is found.
+        #[serde(default)]
+        way: Way,
+        /// Another clip that travels to walk in, a run, in place of the role's walk.
+        #[serde(default)]
+        gait: Option<String>,
+    },
+    /// Puts the role at a mark at once, facing the mark's way if it has one: a cut.
+    Place {
+        /// The mark.
+        at: String,
+    },
+    /// Turns where they stand to face something.
+    Face(Target),
+    /// Plays a clip, for so many seconds or once through.
+    Play {
+        /// The clip's name.
+        clip: String,
+        /// Seconds; once through when `None`.
+        #[serde(default, rename = "for")]
+        lasts: Option<f32>,
+    },
+    /// Says a line: the talking clip, the mouth moving and a [`Cue::Line`] for the game
+    /// to show or play.
+    Say {
+        /// What is said.
+        line: String,
+        /// Seconds it takes.
+        #[serde(rename = "for")]
+        lasts: f32,
+        /// Another clip than [`Settings::talk`] to say it in.
+        #[serde(default)]
+        clip: Option<String>,
+    },
+    /// The clip the role stands in from now on while they wait or turn.
+    Stand(String),
+    /// Stands, in the clip they stand in, until something.
+    Wait(Until),
+    /// Turns the head to something, or back to the front.
+    Look(Option<Target>),
+    /// Puts on a face, or takes it off.
+    Expression(Option<Expression>),
+    /// Names this moment of the track, for other tracks and shots to wait for.
+    Point(String),
+    /// Sends the game a cue by name.
+    Cue(String),
+    /// Shows the role.
+    Show,
+    /// Hides the role.
+    Hide,
+}
+
+/// Which side of a line between two people a camera stands on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Side {
+    /// To the left.
+    #[default]
+    Left,
+    /// To the right.
+    Right,
+}
+
+/// Where a shot's camera stands and what it looks at, worked out each moment from
+/// where the people are.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum Frame {
+    /// From a mark, so high, looking at something.
+    Fixed {
+        /// The mark it stands at.
+        from: String,
+        /// How high above the ground there, metres.
+        #[serde(default = "Frame::default_lift")]
+        lift: f32,
+        /// What it looks at.
+        look: Target,
+    },
+    /// A face filling the frame.
+    CloseUp {
+        /// Whose.
+        on: String,
+        /// How far round from straight in front the camera is, degrees: positive to
+        /// their left.
+        #[serde(default)]
+        side: f32,
+        /// How far from their eyes, metres.
+        #[serde(default = "Frame::default_close")]
+        distance: f32,
+    },
+    /// Two people side on, both in the frame.
+    TwoShot {
+        /// One.
+        a: String,
+        /// The other.
+        b: String,
+        /// Which side of the line from `a` to `b` the camera is on.
+        #[serde(default)]
+        side: Side,
+    },
+    /// Over one person's shoulder onto the face of another.
+    OverShoulder {
+        /// Whose shoulder.
+        of: String,
+        /// Whose face.
+        onto: String,
+        /// Which shoulder.
+        #[serde(default)]
+        side: Side,
+    },
+}
+
+impl Frame {
+    const fn default_lift() -> f32 {
+        1.6
+    }
+
+    const fn default_close() -> f32 {
+        0.9
+    }
+
+    /// The roles the frame is set on.
+    pub fn roles(&self) -> Vec<&str> {
+        match self {
+            Self::Fixed {
+                look: Target::Role(role),
+                ..
+            } => vec![role.as_str()],
+            Self::Fixed { .. } => Vec::new(),
+            Self::CloseUp { on, .. } => vec![on.as_str()],
+            Self::TwoShot { a, b, .. } => vec![a.as_str(), b.as_str()],
+            Self::OverShoulder { of, onto, .. } => vec![of.as_str(), onto.as_str()],
+        }
+    }
+}
+
+/// How a camera moves during a shot, eased in and out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum Move {
+    /// It stays where the frame puts it.
+    #[default]
+    Still,
+    /// It moves this many metres towards what it looks at.
+    Push(f32),
+    /// It turns this many degrees about the vertical, to the right.
+    Pan(f32),
+    /// It rises this many metres.
+    Rise(f32),
+}
+
+/// One shot of the camera.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Shot {
+    /// Where the camera is and what it looks at.
+    pub frame: Frame,
+    /// Its vertical field of view, degrees.
+    #[serde(default = "Shot::default_fov")]
+    pub fov: f32,
+    /// How long it lasts.
+    pub lasts: Until,
+    /// How it moves.
+    #[serde(default, rename = "move")]
+    pub motion: Move,
+}
+
+impl Shot {
+    const fn default_fov() -> f32 {
+        40.0
+    }
+}
+
+/// How the beats of a scene are played.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// Seconds over which one clip gives way to the next.
+    pub fade: f32,
+    /// Seconds over which a look moves from one thing to another.
+    pub look_fade: f32,
+    /// Seconds over which one face gives way to another.
+    pub face_fade: f32,
+    /// The clip a role stands in until a [`Beat::Stand`] says otherwise.
+    pub stand: String,
+    /// The clip a line is said in.
+    pub talk: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            fade: 0.45,
+            look_fade: 0.5,
+            face_fade: 0.4,
+            stand: "idle".to_owned(),
+            talk: "talk".to_owned(),
+        }
+    }
+}
+
+/// What is wrong with a script.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ScriptError {
+    /// A track, a shot or a wait names a role that is not in the script.
+    #[error("no role is called `{0}`")]
+    Role(String),
+    /// A beat or a shot names a mark that is not in the script.
+    #[error("no mark is called `{0}`")]
+    Mark(String),
+    /// A wait is for a point the role's track does not have.
+    #[error("`{0}` has no point `{1}`")]
+    Point(String, String),
+    /// Two roles have one name.
+    #[error("two roles are called `{0}`")]
+    Twice(String),
+}
+
+impl Script {
+    /// Checks that everything the tracks and the shots name is there.
+    pub fn check(&self) -> Result<(), ScriptError> {
+        let mut names = Vec::new();
+        for role in &self.roles {
+            if names.contains(&role.name.as_str()) {
+                return Err(ScriptError::Twice(role.name.clone()));
+            }
+            names.push(role.name.as_str());
+            if let Some(enter) = &role.enter {
+                self.mark(enter)?;
+            }
+        }
+        let role = |name: &str| {
+            if names.contains(&name) {
+                Ok(())
+            } else {
+                Err(ScriptError::Role(name.to_owned()))
+            }
+        };
+        let target = |target: &Target| match target {
+            Target::Mark(mark) => self.mark(mark).map(|_| ()),
+            Target::Role(name) => role(name),
+            Target::Camera => Ok(()),
+        };
+        let until = |until: &Until| match until {
+            Until::Reached(name, point) => {
+                role(name)?;
+                let has = self.tracks.get(name).is_some_and(|beats| {
+                    beats
+                        .iter()
+                        .any(|beat| matches!(beat, Beat::Point(found) if found == point))
+                });
+                if has {
+                    Ok(())
+                } else {
+                    Err(ScriptError::Point(name.clone(), point.clone()))
+                }
+            }
+            _ => Ok(()),
+        };
+        for (name, beats) in &self.tracks {
+            role(name)?;
+            for beat in beats {
+                match beat {
+                    Beat::Walk { to, .. } => self.mark(to).map(|_| ())?,
+                    Beat::Place { at } => self.mark(at).map(|_| ())?,
+                    Beat::Face(on) | Beat::Look(Some(on)) => target(on)?,
+                    Beat::Wait(on) => until(on)?,
+                    _ => {}
+                }
+            }
+        }
+        for shot in &self.camera {
+            match &shot.frame {
+                Frame::Fixed { from, look, .. } => {
+                    self.mark(from)?;
+                    target(look)?;
+                }
+                frame => {
+                    for name in frame.roles() {
+                        role(name)?;
+                    }
+                }
+            }
+            until(&shot.lasts)?;
+        }
+        Ok(())
+    }
+
+    /// The mark called `name`.
+    pub fn mark(&self, name: &str) -> Result<&Mark, ScriptError> {
+        self.marks
+            .get(name)
+            .ok_or_else(|| ScriptError::Mark(name.to_owned()))
+    }
+
+    /// The role called `name`.
+    pub fn role(&self, name: &str) -> Option<&Role> {
+        self.roles.iter().find(|role| role.name == name)
+    }
+}
