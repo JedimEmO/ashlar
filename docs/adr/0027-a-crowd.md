@@ -244,7 +244,7 @@ a seam is welded and a back face is not, and a map is read in linear light and b
 
 - **A billboard past the far level.** The far mesh is 3,100 to 4,600 triangles, more than a person 20 pixels high needs; the borders the pieces keep still hold most of them. An impostor was not tried.
 - **Fewer influences.** Each vertex keeps four joints.
-- **Phones and the browser.** Nothing here needs what WebGL2 lacks, and the dithered fade is Bevy's own, but neither was timed.
+- **The browser.** It is WebGPU and draws the desktop frame (ADR 0015), so the levels and the dithered fade are the same there. They were not timed in a browser, nor on the web demo's handheld tier.
 - **A mesh codec.** The pieces and the parts are written plain.
 - **Cards far off.** The hair's cards end where the mid level does.
 - **A cook for close-ups.** `PORTRAIT` writes no pieces, and nothing cooks it yet. (Since ADR 0028 the template cooks three heads at `PeopleDetail::CLOSE_UP`, which writes none either.)
