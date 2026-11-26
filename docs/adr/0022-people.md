@@ -1,7 +1,7 @@
 # ADR 0022: People
 
 Status: accepted, 2026-11-25. What the people of the slice do, under "In the slice", is replaced by ADR 0023.
-How a person is cooked and loaded, as one `.person` file, is amended by ADR 0025.
+How a person is cooked and loaded, as one `.person` file, is amended by ADR 0025 and ADR 0026.
 
 ## Context
 
@@ -114,8 +114,9 @@ it compares the debug print of every material made with the one read back.
 In the game, an entity with a `PersonFile` gets the person spawned under it when the file has loaded.
 Simulated cloth cannot be cooked, and the cook refuses it by name.
 
-Since ADR 0025 a person is three kinds of file in this layout: a `.body`, a `.garment` for each slot of their clothes,
+Since ADR 0025 a person is several files in this layout: a `.body`, a `.garment` for each slot of their clothes,
 and a `.person` that is only a recipe naming them. The skin is no longer cut under the clothes; it is cooked whole, in pieces the game hides.
+Since ADR 0026 the head and the neck, the face, the hair and the colouring are a `.head` of the person's own, which the recipe names too.
 
 ### In the slice
 
@@ -204,7 +205,7 @@ That gave back 2.3 ms inside the cottage, where everyone is far, 0.7 ms at `spaw
 
 A map as baked is four bytes a texel, and a street person has 37 to 47 of them: 31 MB once read.
 Built with `bc`, the content step writes every person a second time under `people-bc`, with each map as BC7.
-(Since ADR 0025, every body and garment, and the recipes beside them.)
+(Since ADR 0025, every body and garment, and the recipes beside them; since ADR 0026, every head too.)
 That is a byte a texel, 7.7 MB a person, on disk and on the GPU.
 The game asks for that copy where the adapter samples BC and the files are there, and for the plain one otherwise;
 in a browser, where it cannot look first, a copy that does not load is asked for again plain.

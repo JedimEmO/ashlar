@@ -36,6 +36,17 @@ been released yet, so this section is the whole story so far.
 
 ### Changed
 
+- **A head of one's own** (2026-11-26, ADR 0026). Breaking changes first, each with what replaces it.
+  - A `.person` is version 5 and names a head: `PersonRecipe::head`. A `.body` is version 2 and holds the skeleton, the skin below the neck in pieces and the clips; the head, the face's shapes and the hair are gone from it. Files of the old versions are refused; run the content step again.
+  - Added: `CookedHead` (`.head`, magic `APHD`, `HEAD_MAGIC`, `HEAD_VERSION`, `HEAD_EXTENSION`), the skin of the head and the neck with the face's shapes, the eyes, lashes, brows, teeth, tongue, beard and the hair cut for each headgear, and the body it fits. Its skin's material names no maps; it is the person's colouring, drawn over the body's maps on all their skin.
+  - `CookedBody::morph_names` is `CookedHead::morph_names`.
+  - `PeopleWorkshop::cook_body(spec, takes)` takes no hair and no clips. Added: `PeopleWorkshop::cook_head(body, head, hair, clips)`, a head for a body, the body's own or another person's.
+  - Added: `ashlar_people::generate_character_with_head`, a body baked with another person's head and neck on it, giving way to the body's down the neck, with the body's skeleton; and `BodyRegionMask::HEAD_AND_NECK`.
+  - `ashlar_people_bevy::PersonAsset` has a `head`. Added: `HeadAsset`, `HeadLoader` and `PersonHead`, which `PersonFile` gives a person from their recipe. A head cut for another body is not put on. A person whose colouring is not their body's has a skin material of their own, shared by everybody on that body in that colouring.
+  - `AshlarPerson::body_entity` is the head's skin, which carries the face's shapes, or the root for a person with no head.
+  - The template's content step cooks nine bodies and eleven heads for eleven people. The night watchman has his own face, hair and colouring on the day watchman's body, and the farmhand has the woodcutter's body and a head of his own. `person_stats` reads `.head` files and estimates what a file takes on the GPU.
+  - Measured: everybody else is drawn to the pixel as before, but for the woodcutter, a step later on the path in one still because the farmhand walks on his legs. A person draws one part more. One more person on a body already loaded costs a head, 1.71 MB on disk with BC7. The files come to 102.3 MB plain and 84.5 MB with BC7 maps. The frame is about 0.3 ms slower where people are in view.
+
 - **A person is a body and what they wear** (2026-11-26, ADR 0025). Breaking changes first, each with what replaces it.
   - A `.person` is a recipe, version 4, `ashlar_people::cooked::PersonRecipe`: a `.body` and the `.garment` files worn over it, named relative to the recipe. A version 3 file, the whole person baked together, is refused; run the content step again.
   - `CookedPerson` is gone. `CookedBody` (`.body`, magic `APBD`) holds the skeleton, the skin in pieces, the face, eyes, hair and clips; `CookedGarment` (`.garment`, magic `APGM`) holds what one slot puts on one body. Both keep their parts in a `CookedDrawn`, and each part has a `Shown`. `COOKED_MAGIC`, `COOKED_VERSION` and `COOKED_EXTENSION` are `PERSON_MAGIC`, `PERSON_VERSION` and `PERSON_EXTENSION`, beside `BODY_*` and `GARMENT_*`. `CookedError::NotAPerson` is `CookedError::Magic { what }`, and the other variants name the kind of file.

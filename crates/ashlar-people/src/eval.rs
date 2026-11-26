@@ -609,8 +609,8 @@ fn generate(
     let mut tangents = compute_mikktspace_tangents(&new_positions, &normals, &new_uvs, &indices);
 
     // Where another's head leaves the body as it is, the skin is the body's in every
-    // respect: MikkTSpace weighs more than the faces round a vertex, so its tangents are
-    // taken from the body as it is, and its normals with them.
+    // respect: its normals and tangents are taken from the body as it is, so they do not
+    // hang on how MikkTSpace weighs the faces round a vertex.
     if let Some((reach, plain)) = &kept {
         let key = |p: Vec3, uv: Vec2| [p.x, p.y, p.z, uv.x, uv.y].map(f32::to_bits);
         let body = &plain.body_mesh;

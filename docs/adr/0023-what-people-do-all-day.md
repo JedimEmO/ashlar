@@ -1,7 +1,7 @@
 # ADR 0023: What people do all day
 
 Status: accepted, 2026-11-25. Where the Bevy side lives, and what the game lays on top, is amended by ADR 0024.
-Where a person's clips are, and the night watchman's face, are amended by ADR 0025.
+Where a person's clips are, and the night watchman's face, are amended by ADR 0025, and his face again by ADR 0026.
 
 ## Context
 
@@ -153,6 +153,7 @@ A baker in the baker's house, a farmhand at the smallholding, and a night watchm
 The night watchman's routine is the first that sleeps by day: up at half past five in the afternoon, on watch at the bridge and the west road from seven, a meal at midnight, and in bed at seven.
 Before him nobody was out once the watchman had gone to bed.
 Since ADR 0025 he is the watchman's brother, with the watchman's body and face, and a walk of his own.
+Since ADR 0026 he has his own face, hair and colouring again on that body, and the farmhand has the woodcutter's body and a head of his own.
 
 This is state, the only state `Life` keeps, and it is the cost named below made concrete:
 every reaction that lasts needs something like it.

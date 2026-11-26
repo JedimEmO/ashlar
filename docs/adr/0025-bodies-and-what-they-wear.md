@@ -1,6 +1,6 @@
 # ADR 0025: A person is a body and what they wear
 
-Status: accepted, 2026-11-26.
+Status: accepted, 2026-11-26. What a body holds, where the face and the hair are, and the watch as twins, are amended by ADR 0026.
 
 ## Context
 
@@ -34,6 +34,9 @@ They live in `ashlar_people::cooked`.
 | `.body` | `APBD` | 1 | `CookedBody` | bones, inverse bind poses, sockets, the skin in pieces, face, eyes, hair, morph names, clips |
 | `.garment` | `APGM` | 1 | `CookedGarment` | slot, the body it fits, the regions it covers, how it clips hair, its parts |
 | `.person` | `APRS` | 4 | `PersonRecipe` | the body's file and the garments' files, relative to the recipe |
+
+Since ADR 0026 a `.body` is version 2 and holds neither the head nor the hair,
+a `.head` holds them, and a `.person` is version 5 and names a head as well.
 
 The `.person` kept its name and magic, because it is still what a game asks for to get a person.
 Its version went from 3 to 4, and a file of the old kind is refused by its number.
@@ -88,6 +91,7 @@ The body proper is the head, the neck, the chest, the upper back, the forearms a
 The other five are what a slot of the wardrobe hides together: the waist, the hips and thighs, the shins, the feet and the upper arms.
 A piece is hidden while the garments worn cover every region in it.
 Each vertex keeps the normal and tangent it had in the whole skin, so no seam shows where two pieces meet.
+Since ADR 0026 the head and the neck are a seventh piece, which goes to the person's `.head` with the face's shapes.
 
 A garment's `covers` is its slot's share of what the wardrobe hid before:
 `WardrobeSpec::covered_by` splits `combined_occlusion_mask` by slot, and the trousers worn into shafted boots hide the shins they are cut to meet.
@@ -122,6 +126,7 @@ The body is cooked with its hair uncut and once more for each way the garments c
 which the content step works out with `PeopleWorkshop::hair_clip_mode`.
 The outfit draws the cut its garments ask for, or the nearest that clips more, or no hair.
 A farmer whose straw hat comes off has their hair back.
+Since ADR 0026 the hair, and its cuts, are in the head, cut for what that person wears.
 
 ### Clips are the body's
 
@@ -133,6 +138,7 @@ A body has the takes of everybody on it: the watch's body has the day watchman's
 The watch are brothers.
 The night watchman has the day watchman's body, face and hair included, and clothes of his own, a darker gambeson than his brother's red one.
 The content step cooks ten bodies for eleven people.
+Since ADR 0026 each watchman has a head of his own on the body, and the farmhand has the woodcutter's body.
 
 Those who stand the watch have a second recipe, `road-guard@storm.person` and `night-guard@storm.person`.
 The watch's cloak is one dark green wool, cut once for their body over the day watchman's coat, and is one file the two of them share.
@@ -197,7 +203,7 @@ The frame did not get slower; three runs of one build differ by as much as befor
 
 ## What is still short
 
-- **A face of one's own on a shared body.** The face is identity shapes of the same mesh that the body's shapes move, the skeleton is fitted to both, and the skin's maps are baked for the whole. A head of its own needs the identity shapes split into the head's and the body's, the neck's edge held still by both, the skeleton fitted from the body's alone, and maps that agree at the neck. Until then a shared body is a pair of twins, as the watch are.
+- **A face of one's own on a shared body.** The face is identity shapes of the same mesh that the body's shapes move, the skeleton is fitted to both, and the skin's maps are baked for the whole. A head of its own needs the identity shapes split into the head's and the body's, the neck's edge held still by both, the skeleton fitted from the body's alone, and maps that agree at the neck. Until then a shared body is a pair of twins, as the watch are. ADR 0026 gives a person a head of their own on the body, a cheaper way than this one.
 - **No hood.** The wardrobe has no hood or coif, so `TuckedUnderHood` has never been cut; such a garment would show no hair at all, not a tucked one.
 - **No plates in the slice.** The cut-in-company rule has not been seen on armour in the game.
 - **A change of body.** `PersonBody` is read once, at spawn.

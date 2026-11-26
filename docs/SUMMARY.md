@@ -48,6 +48,7 @@
   - [0023 What people do all day](adr/0023-what-people-do-all-day.md)
   - [0024 People are driven](adr/0024-people-are-driven.md)
   - [0025 Bodies and what they wear](adr/0025-bodies-and-what-they-wear.md)
+  - [0026 A head of one's own](adr/0026-a-head-of-ones-own.md)
 
 ---
 
