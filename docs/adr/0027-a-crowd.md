@@ -1,6 +1,7 @@
 # ADR 0027: A crowd
 
 Status: accepted, 2026-11-26. The cook for close-ups is amended by ADR 0028, and the eyes by ADR 0028 on 2026-11-27.
+Amended 2026-11-27 by ADR 0029: one just come into view, or spawned, is posed the frame they are drawn, whatever their level.
 
 ## Context
 

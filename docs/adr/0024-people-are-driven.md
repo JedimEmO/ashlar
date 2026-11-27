@@ -2,6 +2,8 @@
 
 Status: accepted, 2026-11-25. A far person's shadow, which the game kept, is the library's since ADR 0027.
 Since ADR 0028 a staged scene claims people, and the planned day fades out of the clip it is handed a person in.
+Amended 2026-11-27 by ADR 0029: the driver fades out of the clip the step before ended in, a step is gone over at 2 m/s,
+and a walk joins its way where the way comes nearest its spot.
 
 ## Context
 

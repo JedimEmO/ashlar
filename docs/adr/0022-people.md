@@ -3,6 +3,7 @@
 Status: accepted, 2026-11-25. What the people of the slice do, under "In the slice", is replaced by ADR 0023.
 How a person is cooked and loaded, as one `.person` file, is amended by ADR 0025 and ADR 0026.
 What a person far off costs, the shadow cut and lighter people under "What is still short", are amended by ADR 0027.
+Amended 2026-11-27 by ADR 0029: feet and ground agree only on average; a foot that is down is held there by IK.
 
 ## Context
 

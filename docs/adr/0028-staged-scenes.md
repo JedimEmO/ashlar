@@ -3,6 +3,7 @@
 Status: accepted, 2026-11-26.
 Amended 2026-11-27: the teeth drop with the jaw, the chin no longer creases, the eyes read in any light,
 the mouth opens further and reads dark inside, a head for close-ups has a colour map of its own, and the robe's neckline is whole.
+Amended 2026-11-27 by ADR 0029: the feet of a scene's people are held to the ground like everybody's.
 
 ## Context
 

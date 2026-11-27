@@ -12,6 +12,17 @@ been released yet, so this section is the whole story so far.
 
 ### Added
 
+- **Feet on the ground, and the frames between** (2026-11-27, ADR 0029).
+  - `ashlar_people_anim::feet`: `Contacts` says which feet each pose of a clip has down, and `FootLock` holds a foot that is down where it was put down with two-bone leg IK, letting it go when its clip lifts it or the body has moved 30 cm or turned 0.6 rad from it. `foot`, `slide` and `world` measure it. `Rig::from_cooked` measures a cooked skeleton. The examples `foot_slide` and `feet_trace` measure the slide on cooked bodies.
+  - `ashlar_people_bevy` holds the feet of everybody at street detail: `PersonFeet` and `PersonRig` are put on a person spawned, and `BodyFeet` is a body's rig and contacts. A planted foot slid up to 16 cm in a step and 30 to 90 cm as a walk started, stopped or broke into a run; held, a centimetre at most.
+  - `Unposed` and `AnimatePlugin`. A driven person is hidden the frame they are spawned and posed the first frame they are drawn, as is one just come into view; the dressing runs after `DrivePeople::Apply`.
+  - A skin that becomes visible is given its own joints as the frame before's, so a garment put on, a head for a close-up or a person come into view is not drawn dark for a frame under the temporal resolve.
+  - `drive::STEP_RATE`: a person driven up or down a step goes over it at 2 m/s.
+  - `ashlar_people_life_bevy`: a villager fades out of the clip the step before ended in, a walk held where it stopped, and out of the clip they were last in when it changes with nothing planned.
+  - `ashlar_people_life::Life::send_home`: one walking finishes their walk and turns for home where it ends.
+  - `ashlar_people_nav`: a walk from a spot past its node joins the way where it comes nearest the spot, and does not cut across to the next node.
+  - The template's content step marks the two nodes beside the well narrow; the game's footing for people looks through a bench; and `--film <dir>` films a shot frame by frame with a log of every person, with `--film-for`, `--film-every`, `--film-step`, `--film-follow`, `--film-dolly`, `--film-storm`, `--film-player`, `--film-feet` and `--storm-level`.
+  - Changed: walks to and from spots past their nodes are other lines, so where people stand at an hour differs.
 - **Staged scenes** (2026-11-26, ADR 0028). Nothing existing breaks.
   - `ashlar-people-scene`, with no Bevy: a `Script` of roles, marks, a track of `Beat`s a role and a track of `Shot`s, read from RON with `Script::from_ron` and checked with `Script::check`. `Staged::plan` plans it from the people cast as each stood when it began, the game's `Stage` and the roles lost; `Staged::moment` reads every role's drive, look and face and the camera's `View` back at any time; `cues`, `said`, `point` and `shots` say what happens when. `face::mouth` moves a mouth with a line, which is not lip sync, and `face::FACE_SHAPES` names the 26 shapes a scene moves.
   - `ashlar-people-scene-bevy`: `ScenePlugin<S: SceneStage>`, `SceneAsset` and its loader for `.scene.ron`, and `ScenePlay`, which waits for its cast, claims them as `"scene"` at 100, writes their `PersonDrive` and `PersonFace`, and lets them go where it leaves them; `pause`, `resume`, `skip`, `stop` and `hold_at`. `SceneEvent` says what happens. `SceneView` is the camera the scene wants, and `SceneCamera` on a camera has the scene drive it. A stronger claim on an optional role loses that role and the scene goes on; on any other it stops.

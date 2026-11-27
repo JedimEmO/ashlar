@@ -2,6 +2,7 @@
 
 Status: accepted, 2026-11-25. Where the Bevy side lives, and what the game lays on top, is amended by ADR 0024.
 Where a person's clips are, and the night watchman's face, are amended by ADR 0025, and his face again by ADR 0026.
+Amended 2026-11-27 by ADR 0029: one sent home mid-walk turns where the walk ends, and the two nodes beside the well have no lanes.
 
 ## Context
 

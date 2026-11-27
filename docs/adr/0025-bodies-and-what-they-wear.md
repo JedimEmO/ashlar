@@ -2,6 +2,8 @@
 
 Status: accepted, 2026-11-26. What a body holds, where the face and the hair are, and the watch as twins, are amended by ADR 0026.
 The versions of the three files, and the far mesh under "What is still short", are amended by ADR 0027.
+Amended 2026-11-27 by ADR 0029: a person spawned is not drawn until their driver has posed them,
+and a garment put on is drawn in its own colours in its first frame.
 
 ## Context
 
