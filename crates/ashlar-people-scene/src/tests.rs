@@ -501,3 +501,50 @@ fn somebody_can_turn_to_face_one_who_is_waiting_for_them() {
     };
     assert!(towards("a", "b") < 1e-3 && towards("b", "a") < 1e-3);
 }
+
+#[test]
+fn a_clip_played_once_plays_through_once_and_fades_into_what_comes_after() {
+    let staged = plan(&cast(true), &BTreeMap::new());
+    let state = |t: f32| {
+        staged
+            .moment(t, &OpenStage, 16.0 / 9.0)
+            .actors
+            .remove("day")
+            .expect("the day watchman is in it")
+    };
+    let step = 1.0 / 60.0;
+    let times: Vec<f32> = std::iter::successors(Some(0.0_f32), |t| Some(t + step))
+        .take_while(|t| *t < staged.length())
+        .collect();
+    let waving: Vec<(f32, f32)> = times
+        .iter()
+        .filter_map(|&t| match state(t).motion {
+            Motion::Play { clip, time } if clip == "wave" => Some((t, time)),
+            _ => None,
+        })
+        .collect();
+    let (&(began, first), &(ended, last)) = (
+        waving.first().expect("he waves"),
+        waving.last().expect("he waves"),
+    );
+    assert!(first < step, "the wave starts at its start, at {first}");
+    assert!(
+        (ended - began - 2.4).abs() < 2.0 * step && (last - 2.4).abs() < 2.0 * step,
+        "it plays once through on the clock, from {began} to {ended}, to {last} into it"
+    );
+    // What comes after comes in over the wave held at its end, and the fade runs out.
+    let after = state(ended + step);
+    let leaving = after.leaving.expect("the wave is faded out of");
+    assert_eq!(leaving.clip, "wave");
+    assert!(leaving.time >= 2.4 - 1e-3, "{}", leaving.time);
+    assert!(leaving.progress < 0.1, "{}", leaving.progress);
+    assert!(
+        !matches!(&after.motion, Motion::Play { clip, .. } if clip == "wave"),
+        "{:?}",
+        after.motion
+    );
+    assert!(
+        state(ended + 1.0).leaving.is_none(),
+        "a second on the fade is done"
+    );
+}
