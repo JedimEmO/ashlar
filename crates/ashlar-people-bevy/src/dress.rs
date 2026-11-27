@@ -74,8 +74,12 @@ impl Plugin for DressPlugin {
             .init_resource::<MergedMeshes>()
             .add_systems(
                 Update,
+                // After the drives are applied, so a person spawned is posed in the frame
+                // after by what their driver writes then, and never by a drive written
+                // before they had clips.
                 (read_recipes, spawn_bodies, dress_people, swap_heads)
                     .chain()
+                    .after(crate::DrivePeople::Apply)
                     .before(AnimatePeople),
             );
     }
@@ -330,6 +334,7 @@ pub(crate) fn spawn_bodies(
             Option<&PersonHead>,
             Option<&Outfit>,
             Has<crate::presence::PersonNear>,
+            Has<crate::PersonDrive>,
         ),
         (Without<PersonSpawned>, Without<PersonFailed>),
     >,
@@ -344,7 +349,7 @@ pub(crate) fn spawn_bodies(
     presence: Option<Res<crate::presence::PresenceSettings>>,
 ) {
     let mut budget = crate::presence::SpawnBudget::of(presence.as_deref());
-    for (entity, body, head, outfit, near) in &people {
+    for (entity, body, head, outfit, near, driven) in &people {
         let outfit = outfit.map_or(&[][..], |outfit| &outfit.0[..]);
         let head_id = head.map(|head| head.0.id());
         let Some(asset) = bodies.get(&body.0) else {
@@ -422,7 +427,14 @@ pub(crate) fn spawn_bodies(
                         heads: &heads,
                     },
                 );
-                commands.entity(entity).insert((wearing, PersonSpawned));
+                commands
+                    .entity(entity)
+                    .insert((wearing, PersonSpawned, crate::Unposed));
+                if driven {
+                    // Their driver writes them in their clip in the frame after; until
+                    // then they are not drawn, and not drawn standing in no clip at all.
+                    commands.entity(entity).insert(Visibility::Hidden);
+                }
             }
         }
     }

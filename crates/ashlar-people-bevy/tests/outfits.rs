@@ -23,10 +23,10 @@ use ashlar_people::{
     },
 };
 use ashlar_people_bevy::{
-    AshlarPerson, CloseUp, ClothMaterial, DressPlugin, Dressing, DrivePlugin, EyeMaterial,
-    GarmentAsset, HairMaterial, HeadAsset, Outfit, PeopleView, PersonAnimation, PersonAsset,
-    PersonDrive, PersonFile, PersonNear, PersonPart, PersonSpawned, PresencePlugin,
-    PresenceSettings, SkinMaterial,
+    AnimatePlugin, AshlarPerson, CloseUp, ClothMaterial, DressPlugin, Dressing, DrivePlugin,
+    EyeMaterial, GarmentAsset, HairMaterial, HeadAsset, Outfit, PeopleView, PersonAnimation,
+    PersonAsset, PersonDrive, PersonFile, PersonNear, PersonPart, PersonSpawned, PresencePlugin,
+    PresenceSettings, SkinMaterial, Unposed,
 };
 use bevy::{
     ecs::relationship::RelationshipTarget, mesh::skinning::SkinnedMeshInverseBindposes, prelude::*,
@@ -1139,4 +1139,43 @@ fn one_not_seen_for_a_while_goes_and_a_crowd_comes_a_few_a_frame() {
 
 fn server_of(app: &App) -> AssetServer {
     app.world().resource::<AssetServer>().clone()
+}
+
+#[test]
+fn a_driven_person_is_not_drawn_until_their_driver_has_posed_them() {
+    let assets = write_people("first-frame");
+    let mut app = app_near(&assets);
+    app.add_plugins(AnimatePlugin);
+    let person = standing(&mut app, "people/day-watch.person", 5.0);
+    run_until(&mut app, |world| spawned(world, &[person]));
+    // The frame they are spawned their drive has not been applied with their clips: they
+    // are hidden, and wait to be posed.
+    let world = app.world();
+    assert_eq!(world.get::<Visibility>(person), Some(&Visibility::Hidden));
+    assert!(world.get::<Unposed>(person).is_some());
+    // The frame after they are shown, and posed whatever their level says.
+    app.update();
+    let world = app.world();
+    assert_eq!(
+        world.get::<Visibility>(person),
+        Some(&Visibility::Inherited)
+    );
+    assert!(
+        world.get::<Unposed>(person).is_none(),
+        "posed when first drawn"
+    );
+    // Hidden by their driver, they are posed afresh when they are drawn again.
+    app.world_mut()
+        .get_mut::<PersonDrive>(person)
+        .expect("driven")
+        .seen = false;
+    app.update();
+    assert!(app.world().get::<Unposed>(person).is_some());
+    app.world_mut()
+        .get_mut::<PersonDrive>(person)
+        .expect("driven")
+        .seen = true;
+    app.update();
+    assert!(app.world().get::<Unposed>(person).is_none());
+    let _ = std::fs::remove_dir_all(assets);
 }

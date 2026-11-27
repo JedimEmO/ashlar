@@ -184,7 +184,21 @@ impl Plugin for AshlarPeoplePlugin {
             MaterialPlugin::<EyeMaterial>::default(),
             MaterialPlugin::<ClothMaterial>::default(),
         ))
-        .add_systems(Update, (animate_people.in_set(AnimatePeople), thin_shadows));
+        .add_plugins(AnimatePlugin)
+        .add_systems(Update, thin_shadows);
+    }
+}
+
+/// Poses each spawned person from their [`PersonAnimation`] in [`AnimatePeople`]:
+/// their clip and the one they are leaving, their feet held to the ground, their look,
+/// their blinks and their face. [`AshlarPeoplePlugin`] adds it; a test or a tool without
+/// a renderer can add it alone.
+#[derive(Default)]
+pub struct AnimatePlugin;
+
+impl Plugin for AnimatePlugin {
+    fn build(&self, app: &mut App) {
+        app.add_systems(Update, animate_people.in_set(AnimatePeople));
     }
 }
 
@@ -341,6 +355,12 @@ pub struct BoneRestPose {
     pub relaxed_offset: Vec3,
 }
 
+/// On a person not posed since they were spawned or last hidden: they are posed the
+/// first frame they are drawn, whatever their level of detail says, so nobody is drawn
+/// in their bones' rest or in a pose from before they were hidden.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct Unposed;
+
 /// The measured skeleton of a spawned person, on the person's root entity.
 ///
 /// A game retargets motion against it with [`anim::retarget`] and puts the clips in a
@@ -472,9 +492,11 @@ pub fn known_bone_name(name: &str) -> &'static str {
 )]
 pub(crate) fn animate_people(
     time: Res<Time>,
+    mut commands: Commands,
     mut chars: Query<
         (
-            (&AshlarPerson, Option<&Transform>),
+            (Entity, &AshlarPerson, Option<&Transform>),
+            (Option<&Visibility>, Has<Unposed>),
             &mut PersonAnimation,
             Option<&PersonClips>,
             Option<&InheritedVisibility>,
@@ -489,18 +511,39 @@ pub(crate) fn animate_people(
     mut mesh_morphs: Query<&mut MeshMorphWeights>,
 ) {
     let dt = time.delta_secs();
-    for ((ch, root), mut anim, clips, shown, posed, level, face, (rig, mut feet)) in &mut chars {
+    for (
+        (person, ch, root),
+        (visibility, unposed),
+        mut anim,
+        clips,
+        shown,
+        posed,
+        level,
+        face,
+        (rig, mut feet),
+    ) in &mut chars
+    {
         if anim.playing {
             anim.time += dt;
         }
         // A person nobody can see keeps the pose they had: moving fifty bones marks
         // fifty transforms and every skin under them as changed. So does one the levels
-        // leave out this frame, being far off or out of the camera's view.
-        if shown.is_some_and(|shown| !shown.get()) || posed.is_some_and(|posed| !posed.0) {
+        // leave out this frame, being far off or out of the camera's view. One hidden
+        // this frame is posed afresh the first frame they are drawn again.
+        let hidden = visibility == Some(&Visibility::Hidden);
+        let skipped =
+            shown.is_some_and(|shown| !shown.get()) || posed.is_some_and(|posed| !posed.0);
+        if hidden || (skipped && !unposed) {
+            if hidden && !unposed {
+                commands.entity(person).try_insert(Unposed);
+            }
             if let Some(feet) = feet.as_mut() {
                 feet.lock.reset();
             }
             continue;
+        }
+        if unposed {
+            commands.entity(person).try_remove::<Unposed>();
         }
         // Past street detail nobody sees a face: no look, no blink and no shapes.
         let near = level.is_none_or(|level| *level == PersonLevel::Street);

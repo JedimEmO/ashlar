@@ -310,7 +310,7 @@ const REACH: f32 = 1.4;
     reason = "a Bevy system's parameters are its inputs"
 )]
 fn place_people(
-    mut frame: Local<u32>,
+    (mut frame, mut seen_last): (Local<u32>, Local<bevy::ecs::entity::EntityHashSet>),
     settings: Res<PeopleLevels>,
     distances: Res<LevelDistances>,
     marked: Query<(&Camera, &Projection, &GlobalTransform, &Frustum), With<PeopleView>>,
@@ -328,6 +328,7 @@ fn place_people(
 ) {
     *frame = frame.wrapping_add(1);
     let view = view_of(&marked, &any);
+    let mut seen_now = bevy::ecs::entity::EntityHashSet::default();
     for (entity, transform, level, posed) in &mut people {
         let feet = transform.translation;
         let (now, seen) = match view {
@@ -353,7 +354,13 @@ fn place_people(
             PersonLevel::Far => settings.far_every.max(1),
         };
         let turn = (frame.wrapping_add(entity.index_u32())).is_multiple_of(every);
-        let pose = Posed(seen && turn);
+        // One who has just come into view is posed at once, and not drawn in the pose
+        // they had when they went out of it.
+        let came = !seen_last.contains(&entity);
+        if seen {
+            seen_now.insert(entity);
+        }
+        let pose = Posed(seen && (turn || came));
         match level {
             Some(mut level) => {
                 level.set_if_neq(now);
@@ -371,6 +378,7 @@ fn place_people(
             }
         }
     }
+    *seen_last = seen_now;
 }
 
 #[cfg(test)]

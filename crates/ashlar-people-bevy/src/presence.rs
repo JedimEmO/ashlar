@@ -220,6 +220,7 @@ fn take_away(commands: &mut Commands, person: Entity, wearing: Option<&Wearing>)
             Posed,
             crate::PersonRig,
             crate::PersonFeet,
+            crate::Unposed,
         ),
     )>();
 }
