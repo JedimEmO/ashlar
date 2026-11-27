@@ -53,6 +53,10 @@ been released yet, so this section is the whole story so far.
   - `ashlar_people_scene::face::mouth` opens the jaw to 0.35 where it opened to 0.2.
   - Added: `ashlar_people_bake::COOK_REVISION`, the revision of what the cook writes into files of an unchanged layout. The template's content step keys every people's file on it, so the people are cooked again.
   - A close-up head is 4.64 to 4.98 MB with BC7 maps, where it was 3.96 to 4.26; the night watchman's takes 8.22 MB of meshes and 6.82 MB of maps on the GPU, where it took 8.20 and 5.42.
+  - The teeth and the tongue are shaded at their vertices by how far into the mouth each is, and the enamel is ivory: an open mouth is dark where it was a light blue-grey band.
+  - The skin's shoulders are a piece of their own, `human_body_shoulders`, and a jacket with a bound neck covers the upper arms and not the shoulders: the robe's neckline shows skin where it showed the robe's inside in blocks. A person whose shoulders show draws one piece more.
+  - Trim on a jacket, a binding, a facing or a placket, stands 2.5 mm off the cloth under it, where the two lay in one surface and flickered in blocks.
+  - `COOK_REVISION` is 4.
 - **A crowd** (2026-11-26, ADR 0027). Breaking changes first, each with what replaces it.
   - A `.body` is version 3, a `.head` version 2 and a `.garment` version 2: each holds `distant`, its pieces for further off, `ashlar_people::cooked::CookedDistant`. Files of the old versions are refused; run the content step again. A `.person` is unchanged.
   - `PeopleDetail` has `distant`, whether a cook writes those pieces: `STREET` does, `PORTRAIT` does not. A struct literal must give it.

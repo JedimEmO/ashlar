@@ -94,6 +94,7 @@ The other five are what a slot of the wardrobe hides together: the waist, the hi
 A piece is hidden while the garments worn cover every region in it.
 Each vertex keeps the normal and tangent it had in the whole skin, so no seam shows where two pieces meet.
 Since ADR 0026 the head and the neck are a seventh piece, which goes to the person's `.head` with the face's shapes.
+(Amended 2026-11-27: the shoulders are a piece apart from the upper arms, since a wide neck shows them while the sleeves cover the arms; see ADR 0028.)
 
 A garment's `covers` is its slot's share of what the wardrobe hid before:
 `WardrobeSpec::covered_by` splits `combined_occlusion_mask` by slot, and the trousers worn into shafted boots hide the shins they are cut to meet.

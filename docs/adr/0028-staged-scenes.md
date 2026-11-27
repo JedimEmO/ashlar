@@ -2,7 +2,7 @@
 
 Status: accepted, 2026-11-26.
 Amended 2026-11-27: the teeth drop with the jaw, the chin no longer creases, the eyes read in any light,
-the mouth opens further, and a head for close-ups has a colour map of its own.
+the mouth opens further and reads dark inside, a head for close-ups has a colour map of its own, and the robe's neckline is whole.
 
 ## Context
 
@@ -313,8 +313,31 @@ In the after stills the lips part over the dark of the mouth and the tongue, the
 and the irises and whites show in all four lights, near and at five metres, with no glow.
 The seventeen standard stills differ from the last set only at the watchmen's eyes, by at most 64 levels over 28 pixels.
 
-What they show that we did not fix: the teeth read blue-grey under the dusk sky, and the upper teeth do not show between the lips,
-so an open mouth shows the tongue and a side tooth as one flat blue facet. The pack's teeth are 68 vertices a row.
+What they showed that we fixed after: the open mouth was a light blue-grey band, and the elder's neckline showed black and grey blocks.
+The stills of that are `final-elder-sheet.png` and `final-day-sheet.png`, with `mouth-before-after-elder.png`, `mouth-before-after-day.png` and `neckline-before-after.png`.
+
+The band was the teeth. Drawn in flat colours, every pixel of it was a tooth and the dark part the tongue;
+there was no gap onto the inside of the head or the sky.
+The teeth were lit as if in the open, by a dusk sky with nothing in the mouth to keep it out,
+so their grey-white enamel read as the sky's lilac. Taking their mirror image away or tinting them changed little,
+since nearly all their light was the sky's diffuse light.
+They are shaded now at each vertex by how far into the mouth it is and which way it faces: all of the light at the front of the incisors,
+falling off over 1.2 cm to a twentieth, and warming towards light come in off the mouth's walls.
+The front gets half the light outside, where all of the teeth got three tenths, and the enamel is ivory.
+It costs a colour a vertex, 362 vertices a head, and no geometry.
+The open mouth is now the darkest thing on the face, at dusk and at noon, with a thin lilac-grey line where the lower teeth meet the lip.
+The upper incisors end 1.4 mm above where the lips meet, so they stay behind the upper lip, which `jawOpen` does not move.
+That is the pack's own, and we left it.
+
+The blocks at the neckline were two faults. The robe's wide neck shows the tops of the shoulders,
+and the shoulders' skin, cut with the upper arms into one piece, was hidden under the sleeves,
+so the inside of the robe showed there in the steps of the skin's regions.
+The shoulders are a skin piece of their own, and a jacket with a bound neck covers the upper arms and not the shoulders.
+Showing the shoulders under every jacket instead put the day watchman's shoulder through his gambeson, so a collar still covers them.
+And the robe's binding and wrap facing were fitted to the same shell as the robe, lay in one surface with it and fought for each pixel;
+trim stands 2.5 mm off the skin's normal after it is fitted, and 177 of the binding's vertices within half a millimetre of the robe became none.
+A person whose shoulders show draws one piece of skin more: the clerk in her dress draws 21 parts where she drew 20, and the same 76,380 triangles.
+The seventeen standard stills differ at the plackets and collars of the jackets by up to 56 levels, and on the green the elder's neckline is whole.
 
 | | As cooked on 2026-11-26 | With the teeth's shapes | And the head's own map |
 | --- | --- | --- | --- |
@@ -372,7 +395,7 @@ so it says the scene costs about what the view does, and not more closely than t
 - **Teeth and tongue on the jaw.** They need a `jawOpen` shape of their own, carried over from the skin nearest them in the cook, and the pose to drive the shapes of every part, not only the skin's. (Done 2026-11-27, from the pack's own shapes.)
 - **Lip sync.** A line's mouth is drawn from its text. Visemes from a recorded voice would replace `face::mouth` and nothing else.
 - **A head's own skin maps for close-ups**, 4.2 MB a person with BC7 by ADR 0026's arithmetic, for a face sharper than the body's maps. (Amended 2026-11-27: the colour map alone is 1.40 MB, and 4.2 MB is three maps at the body's 1024, no sharper than the body's. A sharper face needs a skin bake with finer detail first.)
-- **Teeth that read as teeth.** A mouth's inside lit as a share of the light outside reads blue under a dusk sky. Teeth need light that has come in off the mouth, and more than 68 vertices a row.
+- **Teeth that read as teeth.** A mouth's inside lit as a share of the light outside reads blue under a dusk sky. Teeth need light that has come in off the mouth, and more than 68 vertices a row. (Amended 2026-11-27: the mouth is shaded by depth and reads dark; the teeth are still 68 vertices a row.)
 - **Takes for scenes.** None of these exist, and we did not make them: a handshake, a nod, a shake of the head, pointing, a shrug, beckoning, bowing, a hand raised to stop somebody, giving and taking a thing, sitting down and getting up as two takes, standing still with no look round, listening with the hands down, and talking with small gestures for close-ups.
 - **The last shot is held until the last track ends.** The template's holds the night watchman's close-up 3 s longer than written while the day watchman finishes his walk off.
 
