@@ -34,7 +34,10 @@
 //! headless and exits, and `--shots a,b` takes only those of them; `--shot
 //! <name> --screenshot <path>` takes one, and `--screenshot <path>` with `--at
 //! X,Z`, `--yaw DEG`, `--pitch DEG`, `--lift M` (the camera above the eye),
-//! `--hour H`, `--storm 0|1` and `--doors open|shut` takes any. `--looks
+//! `--hour H`, `--storm 0|1` and `--doors open|shut` takes any. `--eye
+//! X,Y,Z` flies the camera free of the walker to that world point, and
+//! `--look-at X,Y,Z` aims it; with `--shot` either changes a named shot.
+//! `--looks
 //! plain,soft,heavy` takes every still in each look into `<name>@<look>.png`
 //! and puts them side by side in `<name>.compare.png`. `--play-tour <dir>`
 //! takes the play layer's stills, with its HUD drawn, and exits. The slice's
@@ -95,6 +98,7 @@ fn options() -> Options {
     let mut options = Options::default();
     let mut shot: Option<Shot> = None;
     let mut film: Option<integration_game::film::Film> = None;
+    let mut look_at: Option<[f32; 3]> = None;
     let mut arguments = std::env::args().skip(1);
     let number = |value: Option<String>| value.and_then(|v| v.parse::<f32>().ok());
     while let Some(argument) = arguments.next() {
@@ -239,6 +243,25 @@ fn options() -> Options {
                     shot.at = [*x, *z];
                 }
             }
+            "--eye" | "--look-at" => {
+                let v: Vec<f32> = arguments
+                    .next()
+                    .unwrap_or_default()
+                    .split(',')
+                    .filter_map(|v| v.trim().parse().ok())
+                    .collect();
+                if let [x, y, z] = v.as_slice() {
+                    if argument == "--eye" {
+                        let shot = shot.get_or_insert_with(Shot::spawn);
+                        if shot.name == "spawn" {
+                            shot.name = "custom".into();
+                        }
+                        shot.eye = Some([*x, *y, *z]);
+                    } else {
+                        look_at = Some([*x, *y, *z]);
+                    }
+                }
+            }
             "--yaw" | "--pitch" | "--hour" | "--lift" => {
                 let value = number(arguments.next());
                 custom(&mut shot);
@@ -293,6 +316,12 @@ fn options() -> Options {
             shot.at = staging.stand;
             shot.hour = staging.hour;
         }
+    }
+    // `--look-at` aims a free eye at its point, whichever came first.
+    if let (Some(point), Some(shot)) = (look_at, shot.as_mut())
+        && let Some(eye) = shot.eye
+    {
+        (shot.yaw, shot.pitch) = capture::aim(eye, point);
     }
     options.shot = shot;
     if let Some(film) = film {

@@ -67,11 +67,18 @@ fn a_place_is_named_and_its_files_are_its_own() {
 #[test]
 fn the_station_tour_is_named_for_the_station_and_stands_on_its_deck() {
     let tour = Place::Station.tour();
-    // The stills of the rooms, then the stills with the crew in them.
+    // The stills of the rooms, then the stills with the crew in them, then
+    // the stills from outside.
     assert_eq!(
         tour.len(),
-        landmarks::station::SHOTS.len() + landmarks::station::CREW_SHOTS.len()
+        landmarks::station::SHOTS.len()
+            + landmarks::station::CREW_SHOTS.len()
+            + landmarks::station::OUTSIDE_SHOTS.len()
     );
+    let inside = landmarks::station::SHOTS.len() + landmarks::station::CREW_SHOTS.len();
+    for (k, shot) in tour.iter().enumerate() {
+        assert_eq!(shot.eye.is_some(), k >= inside, "{}", shot.name);
+    }
     let mut names = HashSet::new();
     for shot in &tour {
         assert!(

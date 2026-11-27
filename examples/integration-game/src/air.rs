@@ -1232,6 +1232,7 @@ pub fn drive_haze(
         With<SliceCamera>,
     >,
     place: Option<Res<Place>>,
+    indoors: Option<Res<crate::lights::Indoors>>,
 ) {
     let handheld = quality.is_some_and(|quality| *quality == SurfaceQuality::HANDHELD);
     if !air.0 || handheld {
@@ -1271,7 +1272,11 @@ pub fn drive_haze(
             })
             .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
             .map(|(_, _, filled)| AshlarHazeBox(filled));
-        let wanted = if place.as_deref() == Some(&Place::Station) {
+        // Outside the station's hull is vacuum: no haze.
+        let outside = indoors.as_deref().is_some_and(|indoors| !indoors.0);
+        let wanted = if place.as_deref() == Some(&Place::Station) && outside {
+            AshlarHaze::OFF
+        } else if place.as_deref() == Some(&Place::Station) {
             station_haze(&look)
         } else {
             haze_for(&look, dark, storm, if house.is_some() { 1.0 } else { 0.0 })

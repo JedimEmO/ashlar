@@ -381,4 +381,55 @@ pub mod station {
             Doors::Recipe,
         ),
     ];
+
+    /// One still from outside the station: its name, the free camera's world
+    /// `[x, y, z]`, the point looked at, world `[x, y, z]`, and the hour. The
+    /// feet stand at [`SPAWN`] on the deck, so the shot waits for the station
+    /// as any other.
+    pub type Outside = (&'static str, [f32; 3], [f32; 3], f32);
+
+    /// The station's stills from outside: the whole station over the planet
+    /// from the south-west, a pass along the south side's hull in the low
+    /// sun, the cabins' floodlit viewports close to, the dock with the shuttle on its port in
+    /// the sun, and the bridge's viewports from the north-east with the
+    /// watch inside, by day and on the night shift. `--film-dolly` moves any
+    /// of them; `station-outside-hull` with `--film-dolly 3,0,0` is the pass.
+    pub const OUTSIDE_SHOTS: [Outside; 6] = [
+        (
+            "station-outside-wide",
+            [-45.0, 38.0, -80.0],
+            [12.0, 0.0, 2.0],
+            10.0,
+        ),
+        (
+            "station-outside-hull",
+            [-20.0, 1.0, -11.0],
+            [40.0, 2.0, -6.0],
+            10.0,
+        ),
+        (
+            "station-outside-cabins",
+            [-6.0, 2.5, 14.0],
+            [10.0, 1.2, 4.0],
+            10.0,
+        ),
+        (
+            "station-outside-dock",
+            [-32.0, 7.0, -16.0],
+            [-19.0, 1.0, 0.0],
+            10.0,
+        ),
+        (
+            "station-outside-bridge",
+            [43.0, 2.2, 10.0],
+            [37.5, 1.5, 0.0],
+            10.0,
+        ),
+        (
+            "station-outside-bridge-night",
+            [43.0, 2.2, 10.0],
+            [37.5, 1.5, 0.0],
+            23.0,
+        ),
+    ];
 }

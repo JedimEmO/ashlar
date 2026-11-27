@@ -137,8 +137,105 @@ pub fn spawn_station_view(
 pub fn plugin(app: &mut App) {
     app.add_systems(
         Update,
-        (hold_planetshine, (power_lenses, dim_lenses).chain()),
+        (
+            hold_planetshine,
+            (power_lenses, dim_lenses).chain(),
+            (hang_floods, show_floods).chain(),
+        ),
     );
+}
+
+/// What a floodlight's instance id starts with, in the exterior's file: the
+/// twin of `integration_content::station::skin::FLOOD`.
+pub const FLOOD: &str = "flood-";
+
+/// A floodlight's light, lumens: about 600 lux on the wall in front of it,
+/// three and a half metres off, and a sixth of that at the ends of its run.
+pub const FLOOD_LUMENS: f32 = 100_000.0;
+
+/// How far a floodlight reaches, metres.
+pub const FLOOD_RANGE: f32 = 20.0;
+
+/// A floodlight's cone, inner and outer half angles, radians.
+pub const FLOOD_CONE: [f32; 2] = [0.6, 1.1];
+
+/// Marker on a floodlight's light, hung under the exterior's root.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct StationFlood;
+
+/// Marker on a root whose floodlights are hung.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct FloodsHung;
+
+/// Hang a spot light at the lens of every floodlight of a cooked
+/// structure, out of its `+Z`, casting shadows so that it lights the hull
+/// and what a viewport lets it into and nothing through a wall. Each is
+/// hidden until [`show_floods`] sees the camera outside.
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "a Bevy system's parameters are its inputs"
+)]
+pub fn hang_floods(
+    mut commands: Commands,
+    buildings: Option<Res<Assets<ashlar_bevy::prelude::BakedBuildingAsset>>>,
+    roots: Query<
+        (Entity, &ashlar_bevy::prelude::AshlarBuilding),
+        (
+            Without<FloodsHung>,
+            Without<ashlar_bevy::prelude::AshlarSpawnBeyond>,
+        ),
+    >,
+) {
+    let Some(buildings) = buildings else {
+        return;
+    };
+    for (root, building) in &roots {
+        let Some(asset) = buildings.get(&building.building) else {
+            continue;
+        };
+        commands.entity(root).insert(FloodsHung);
+        for instance in asset
+            .cooked()
+            .instances
+            .iter()
+            .filter(|instance| instance.id.starts_with(FLOOD))
+        {
+            let at = instance.pose.translation.as_vec3();
+            let aim = (instance.pose.rotation * bevy::math::DVec3::Z).as_vec3();
+            commands.entity(root).with_child((
+                Name::new(instance.id.clone()),
+                StationFlood,
+                SpotLight {
+                    intensity: FLOOD_LUMENS,
+                    range: FLOOD_RANGE,
+                    color: Color::linear_rgb(1.0, 0.96, 0.88),
+                    shadow_maps_enabled: true,
+                    inner_angle: FLOOD_CONE[0],
+                    outer_angle: FLOOD_CONE[1],
+                    ..default()
+                },
+                Transform::from_translation(at).looking_to(aim, Vec3::Y),
+                Visibility::Hidden,
+            ));
+        }
+    }
+}
+
+/// The floodlights burn only while the camera is outside the hull. From
+/// inside they light nothing but what a viewport shows of the hull, and
+/// left off there the rooms draw as they did before there were any.
+pub fn show_floods(
+    indoors: Res<crate::lights::Indoors>,
+    mut floods: Query<&mut Visibility, With<StationFlood>>,
+) {
+    let wanted = if indoors.0 {
+        Visibility::Hidden
+    } else {
+        Visibility::Inherited
+    };
+    for mut shown in &mut floods {
+        shown.set_if_neq(wanted);
+    }
 }
 
 /// Which of the pieces wearing a powered lens material lose its glow with
@@ -159,11 +256,12 @@ pub enum Wearers {
 /// strips' and panels', the grow bars', the reading lamps', and the glow of
 /// the floor lights and the trays. A screen, a status lamp, a guide and the
 /// reactor's core are on their own supply and keep their glow.
-pub const POWERED_LENSES: [(&str, Wearers); 4] = [
+pub const POWERED_LENSES: [(&str, Wearers); 5] = [
     (LENS_KEY, Wearers::All),
     ("station:grow-light", Wearers::All),
     ("station:lamp-warm", Wearers::All),
     ("showcase:core-glow", Wearers::Fittings),
+    (WINDOW_KEY, Wearers::All),
 ];
 
 /// The loose things whose glow is a fitting's: [`Wearers::Fittings`].
@@ -305,26 +403,44 @@ pub const LENS_KEY: &str = "station:light-strip";
 /// eighth of the day's lens.
 pub const NIGHT_LENS: [f32; 3] = [1.5, 0.72, 0.24];
 
+/// The key of the glow a viewport shows from far outside, where its section
+/// no longer draws the room behind it.
+pub const WINDOW_KEY: &str = "station:window-lit";
+
+/// A viewport's glow from outside on the night shift, linear: the room's
+/// amber strips at about an eighth of the day's light, through the glass.
+pub const NIGHT_WINDOW: [f32; 3] = [1.0, 0.55, 0.22];
+
+/// The glows that follow the night shift, and what each turns to by night.
+pub const NIGHT_GLOWS: [(&str, [f32; 3]); 2] = [(LENS_KEY, NIGHT_LENS), (WINDOW_KEY, NIGHT_WINDOW)];
+
 /// The lens glow at night share `night` for a lens authored `day`.
 #[must_use]
 pub fn lens_glow(day: [f32; 3], night: f32) -> [f32; 3] {
+    glow_towards(day, NIGHT_LENS, night)
+}
+
+/// A glow authored `day` at night share `night`, on its way to `by_night`.
+#[must_use]
+pub fn glow_towards(day: [f32; 3], by_night: [f32; 3], night: f32) -> [f32; 3] {
     let n = night.clamp(0.0, 1.0);
-    std::array::from_fn(|k| day[k] + (NIGHT_LENS[k] - day[k]) * n)
+    std::array::from_fn(|k| day[k] + (by_night[k] - day[k]) * n)
 }
 
 /// What [`dim_lenses`] remembers: the night share last written, in 32nds,
-/// and each lens material's authored glow.
+/// and each glowing material's authored glow and its glow by night.
 #[derive(Default)]
 pub struct Lenses {
     written: Option<u8>,
-    authored: std::collections::HashMap<AssetId<AntiTilingMaterial>, LinearRgba>,
+    authored: std::collections::HashMap<AssetId<AntiTilingMaterial>, (LinearRgba, [f32; 3])>,
 }
 
-/// The strips' and panels' lenses follow their lights on the night shift.
-/// The lens glow is baked into its material, and without this the lens
-/// burns white over a light that is an eighth of the day's and amber. Every
-/// surface material whose glow is the library's [`LENS_KEY`] is found once
-/// and its glow written again when the night share moves a 32nd.
+/// The strips' and panels' lenses follow their lights on the night shift,
+/// and the viewports' glow from outside with them. The glow is baked into
+/// its material, and without this the lens burns white over a light that
+/// is an eighth of the day's and amber. Every surface material whose glow
+/// is the library's for one of [`NIGHT_GLOWS`] is found once and its glow
+/// written again when the night share moves a 32nd.
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
@@ -336,17 +452,31 @@ pub fn dim_lenses(
     mut surfaces: ResMut<Assets<AntiTilingMaterial>>,
     mut lenses: Local<Lenses>,
 ) {
-    let Some(lens) = libraries
+    let glows: Vec<(LinearRgba, [f32; 3])> = NIGHT_GLOWS
         .iter()
-        .find_map(|(_, library)| library.0.materials.get(LENS_KEY))
-    else {
+        .filter_map(|(key, by_night)| {
+            libraries
+                .iter()
+                .find_map(|(_, library)| library.0.materials.get(*key))
+                .map(|lens| {
+                    let [r, g, b] = lens.emissive;
+                    (LinearRgba::rgb(r, g, b), *by_night)
+                })
+        })
+        .collect();
+    if glows.is_empty() {
         return;
-    };
-    let authored = LinearRgba::rgb(lens.emissive[0], lens.emissive[1], lens.emissive[2]);
+    }
     let mut found = false;
     for (id, surface) in surfaces.iter() {
-        if !lenses.authored.contains_key(&id) && surface.base.emissive == authored {
-            lenses.authored.insert(id, authored);
+        if lenses.authored.contains_key(&id) {
+            continue;
+        }
+        if let Some(glow) = glows
+            .iter()
+            .find(|(authored, _)| surface.base.emissive == *authored)
+        {
+            lenses.authored.insert(id, *glow);
             found = true;
         }
     }
@@ -359,9 +489,10 @@ pub fn dim_lenses(
         return;
     }
     lenses.written = Some(step);
-    for (id, day_glow) in &lenses.authored {
-        let [r, g, b] = lens_glow(
+    for (id, (day_glow, by_night)) in &lenses.authored {
+        let [r, g, b] = glow_towards(
             [day_glow.red, day_glow.green, day_glow.blue],
+            *by_night,
             f32::from(step) / 32.0,
         );
         let glow = LinearRgba::rgb(r, g, b);

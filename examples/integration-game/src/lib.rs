@@ -439,12 +439,21 @@ impl Options {
     }
 
     /// The shot `--screenshot` takes: [`Options::shot`], or the place's
-    /// spawn. A shot placed by hand in a place with a deck stands on it.
+    /// spawn. A shot placed by hand in a place with a deck stands on it, and
+    /// a free eye given no feet stands them at the place's spawn.
     fn placed_shot(&self) -> capture::Shot {
         let mut shot = self
             .shot
             .clone()
             .unwrap_or_else(|| capture::Shot::spawn_in(self.place));
+        #[expect(
+            clippy::float_cmp,
+            reason = "the settlement's spawn constant, copied and never computed"
+        )]
+        let unplaced = shot.at == capture::Shot::spawn().at;
+        if shot.eye.is_some() && unplaced {
+            shot.at = self.place.spawn().0;
+        }
         if shot.height.is_none() {
             shot.height = self.place.spawn().2;
         }

@@ -111,6 +111,11 @@ pub struct Shot {
     pub height: Option<f32>,
     /// The camera this far above the eye.
     pub lift: f32,
+    /// Or the camera here, world `[x, y, z]`, flying free of the walker,
+    /// for a view from where nobody can stand, as outside the station. The
+    /// feet still land at `at`, so the shot waits for its ground as any
+    /// other, and the camera looks along `yaw` and `pitch`.
+    pub eye: Option<[f32; 3]>,
     /// The hour the day stops at.
     pub hour: f32,
     /// The full storm, or dry.
@@ -140,6 +145,7 @@ impl Shot {
             drop: 0.5,
             height: None,
             lift: 0.0,
+            eye: None,
             hour: 10.0,
             storm: false,
             storm_level: None,
@@ -542,6 +548,29 @@ pub fn looking_at(
     }
 }
 
+/// The yaw and pitch that look from `eye` at `point`, both world `[x, y, z]`.
+#[must_use]
+pub fn aim(eye: [f32; 3], point: [f32; 3]) -> (f32, f32) {
+    let (dx, dy, dz) = (point[0] - eye[0], point[1] - eye[1], point[2] - eye[2]);
+    (facing(dx, dz), dy.atan2(dx.hypot(dz)))
+}
+
+/// A still named `name` from a free camera at `eye` looking at `point`, both
+/// world `[x, y, z]`, at `hour`, the feet standing at `base`'s `at` on its
+/// deck: a view from outside, where no walker can stand.
+#[must_use]
+pub fn from_eye(name: &str, (eye, point): ([f32; 3], [f32; 3]), hour: f32, base: &Shot) -> Shot {
+    let (yaw, pitch) = aim(eye, point);
+    Shot {
+        name: name.into(),
+        yaw,
+        pitch,
+        eye: Some(eye),
+        hour,
+        ..base.clone()
+    }
+}
+
 /// The eye's height over the feet, roughly, for [`looking_at`].
 pub const EYE: f32 = 1.6;
 /// The ground under [`CHIMNEY_VIEW`]'s feet.
@@ -755,12 +784,14 @@ pub fn slice_tour() -> Vec<Shot> {
 
 /// The station's stills, [`station::SHOTS`] in that order: each from the
 /// walker's eye on the deck, looking at its point, at its hour, with its
-/// doors. `--place station --tour <dir>` takes them; [`tour`] does not list
-/// them, so the settlement's tour is unchanged.
+/// doors; then [`station::CREW_SHOTS`], and then [`station::OUTSIDE_SHOTS`],
+/// each from a free camera outside the hull with the feet at the spawn and
+/// the doors as the recipes left them. `--place station --tour <dir>` takes
+/// them; [`tour`] does not list them, so the settlement's tour is unchanged.
 #[must_use]
 pub fn station_tour() -> Vec<Shot> {
     let base = Shot::spawn();
-    station::SHOTS
+    let mut shots: Vec<Shot> = station::SHOTS
         .iter()
         .chain(&station::CREW_SHOTS)
         .map(|&(name, at, look, hour, doors)| Shot {
@@ -772,7 +803,19 @@ pub fn station_tour() -> Vec<Shot> {
             },
             ..looking_at(name, (at, look), station::DECK, hour, &base)
         })
-        .collect()
+        .collect();
+    let outside = Shot {
+        at: station::SPAWN,
+        height: Some(station::DECK),
+        doors: None,
+        ..base
+    };
+    shots.extend(
+        station::OUTSIDE_SHOTS
+            .iter()
+            .map(|&(name, eye, look, hour)| from_eye(name, (eye, look), hour, &outside)),
+    );
+    shots
 }
 
 /// The image a headless app draws into, 1280 × 800.
@@ -1763,6 +1806,10 @@ fn capture(
             player.place(shot.at, shot.yaw, shot.pitch, shot.drop);
             player.lift = shot.lift;
             player.land_at = shot.height;
+            if let Some(eye) = shot.eye {
+                player.flying = true;
+                player.flight = Vec3::from_array(eye);
+            }
             player.controlled = false;
             placed = true;
         }

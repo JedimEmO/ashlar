@@ -265,6 +265,40 @@ fn the_game_and_the_content_agree_on_the_station() {
     assert_eq!(lost, Vec::<&str>::new(), "shots standing in no room");
 }
 
+#[test]
+fn every_still_from_outside_stands_clear_of_the_station() {
+    // Every still from outside has its feet in a room and its camera well
+    // clear of every room and its walls, where the game takes it for outside:
+    // its exposure, no haze and the floodlights.
+    let clear = integration_game::lights::STATION_INDOORS + 0.5;
+    let near: Vec<String> = game::OUTSIDE_SHOTS
+        .iter()
+        .filter_map(|(name, eye, _, _)| {
+            let eye = Vec2::new(eye[0], eye[2]);
+            let gap = rooms()
+                .iter()
+                .map(|(_, room)| {
+                    let (lo, hi) = room.ring.iter().fold(
+                        (Vec2::splat(f32::INFINITY), Vec2::splat(f32::NEG_INFINITY)),
+                        |(lo, hi), [x, z]| {
+                            #[expect(clippy::cast_possible_truncation, reason = "metres")]
+                            let q = Vec2::new(*x as f32, *z as f32);
+                            (lo.min(q), hi.max(q))
+                        },
+                    );
+                    (lo - eye).max(eye - hi).max(Vec2::ZERO).length()
+                })
+                .fold(f32::INFINITY, f32::min);
+            (gap < clear).then(|| format!("{name} is {gap:.2} m from a room"))
+        })
+        .collect();
+    assert_eq!(near, Vec::<String>::new(), "outside stills too near a room");
+    assert!(
+        room_at(game::SPAWN.into()).is_some(),
+        "the outside stills' feet"
+    );
+}
+
 // -------------------------------------------------------------- the route
 
 /// A doorway between two rooms: each side's middle on its room line and

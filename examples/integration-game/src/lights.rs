@@ -662,6 +662,15 @@ pub const ADAPT_SECONDS: [f32; 2] = [0.35, 0.9];
 /// How far inside a room the camera must be to count as in it, and how far
 /// out to count as out again, so standing in a doorway does not flicker.
 pub const HYSTERESIS: f32 = 0.1;
+/// How far outside its nearest room the station's camera is still indoors,
+/// metres: past the 0.6 m collar between two sections' rooms, and short of
+/// the hull's outer face, which stands 0.6 m out from a room and more.
+pub const STATION_INDOORS: f32 = 0.5;
+/// The exposure outside the station, two stops under a street's: the sun
+/// is 1,500 lux ([`crate::space::SUN_LUX`]), not a street's, and the hull in
+/// it sits near the top of the range, where the shade under the
+/// floodlights and the lit viewports are not lost.
+pub const STATION_OUTDOOR_EV: f32 = OUTDOOR_EV - 2.0;
 /// How near a pendant's light its shadow starts, metres: past the far rim of
 /// its own shade, 0.25 m from the bulb, so the shade casts nothing.
 pub const PENDANT_NEAR_Z: f32 = 0.30;
@@ -760,6 +769,9 @@ pub fn plugin(app: &mut App) {
 /// How deep the station camera's light clusters go, metres: past
 /// [`RoomLights::reach`], so every light drawn is in them.
 pub const STATION_CLUSTER_FAR: f32 = 48.0;
+/// How deep they go while the camera is outside the hull, metres: past the
+/// far end of the station from any outside shot.
+pub const STATION_OUTDOOR_CLUSTER_FAR: f32 = 300.0;
 
 /// The station camera's light clusters, to a fixed depth.
 ///
@@ -772,28 +784,36 @@ pub const STATION_CLUSTER_FAR: f32 = 48.0;
 pub fn station_clusters(
     mut commands: Commands,
     place: Option<Res<Place>>,
+    indoors: Res<Indoors>,
     cameras: Query<(Entity, Option<&ClusterConfig>), With<SliceCamera>>,
 ) {
     if place.is_none_or(|place| *place != Place::Station) {
         return;
     }
+    // Outside the hull the floodlights are drawn, and a view of the whole
+    // station stands well past the rooms' depth.
+    let far = if indoors.0 {
+        STATION_CLUSTER_FAR
+    } else {
+        STATION_OUTDOOR_CLUSTER_FAR
+    };
     for (camera, config) in &cameras {
         let fixed = matches!(
             config,
             Some(ClusterConfig::FixedZ {
                 z_config: ClusterZConfig {
-                    far_z_mode: ClusterFarZMode::Constant(_),
+                    far_z_mode: ClusterFarZMode::Constant(depth),
                     ..
                 },
                 ..
-            })
+            }) if (*depth - far).abs() < 1e-3
         );
         if !fixed {
             commands.entity(camera).insert(ClusterConfig::FixedZ {
                 total: 4096,
                 z_slices: 24,
                 z_config: ClusterZConfig {
-                    far_z_mode: ClusterFarZMode::Constant(STATION_CLUSTER_FAR),
+                    far_z_mode: ClusterFarZMode::Constant(far),
                     ..ClusterZConfig::default()
                 },
                 dynamic_resizing: true,
@@ -1885,15 +1905,20 @@ pub fn adapt_exposure(
     let place = place.map_or(Place::Settlement, |place| *place);
     let eye = at.translation();
     // In by the margin to come in, out by it to go out. The station is
-    // indoors throughout, its bulkhead collars that stand in no room among
-    // it.
+    // indoors anywhere within [`STATION_INDOORS`] of a room, its bulkhead
+    // collars that stand in no room among it; a free camera outside its
+    // hull is out in the sun.
     let margin = if indoors.0 { -HYSTERESIS } else { HYSTERESIS };
-    let now = place == Place::Station
-        || lights.iter().any(|light| {
-            roots
-                .get(light.root)
-                .is_ok_and(|root| inside(&light.room, local(root, &light.room, eye), margin))
-        });
+    let margin = if place == Place::Station {
+        margin - STATION_INDOORS
+    } else {
+        margin
+    };
+    let now = lights.iter().any(|light| {
+        roots
+            .get(light.root)
+            .is_ok_and(|root| inside(&light.room, local(root, &light.room, eye), margin))
+    });
     indoors.set_if_neq(Indoors(now));
     // The section the camera stands in, by the structure of a light of the
     // room it is in, and whether that has power.
@@ -1920,7 +1945,11 @@ pub fn adapt_exposure(
     if dark {
         open += lamps.0.station_dark_ev;
     }
-    let target = if now { OUTDOOR_EV - open } else { OUTDOOR_EV };
+    let outdoor = match place {
+        Place::Settlement => OUTDOOR_EV,
+        Place::Station => STATION_OUTDOOR_EV,
+    };
+    let target = if now { OUTDOOR_EV - open } else { outdoor };
     let Some(mut exposure) = exposure else {
         commands
             .entity(camera)
