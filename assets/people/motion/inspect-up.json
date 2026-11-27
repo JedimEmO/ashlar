@@ -1,0 +1,15 @@
+{
+  "name": "inspect-up",
+  "looped": true,
+  "window": [
+    0.0,
+    9.95
+  ],
+  "prompt": "A person stands with their arms at their sides, then looks up and works with one hand on a panel in the ceiling, then lowers their arm.",
+  "seed": 4,
+  "sample": 3,
+  "model": "ARDY-Core-RP-20FPS-Horizon40",
+  "source": "https://github.com/nv-tlabs/ardy",
+  "commit": "693f74d",
+  "generated": "2026-11-27"
+}

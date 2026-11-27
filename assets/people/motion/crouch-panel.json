@@ -1,0 +1,15 @@
+{
+  "name": "crouch-panel",
+  "looped": true,
+  "window": [
+    0.0,
+    9.95
+  ],
+  "prompt": "A person squats down to open a panel in the floor, works at it, and stands up.",
+  "seed": 1,
+  "sample": 0,
+  "model": "ARDY-Core-RP-20FPS-Horizon40",
+  "source": "https://github.com/nv-tlabs/ardy",
+  "commit": "693f74d",
+  "generated": "2026-11-27"
+}
