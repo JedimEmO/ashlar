@@ -146,6 +146,10 @@ pub struct Options {
     /// `--film <dir>`: the shot run on at a fixed step once it is ready, every few frames
     /// written into the directory. See [`film`].
     pub film: Option<PathBuf>,
+    /// `--log <dir>`: the film's log of every person, written into `<dir>/before.txt` for
+    /// each frame of a still or any shot that is not a film, as a film logs the frames
+    /// before it starts. See [`film`].
+    pub log: Option<PathBuf>,
     /// How long it is filmed, how often a frame is written, the step, and who the camera
     /// follows.
     pub film_plan: film::Film,
@@ -290,6 +294,7 @@ impl Default for Options {
             near: None,
             scene: None,
             film: None,
+            log: None,
             film_plan: film::Film::default(),
         }
     }

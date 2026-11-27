@@ -27,6 +27,10 @@
 //! into `<dir>/b<frame>.png`, counted from the first as `before.txt` counts them: what
 //! somebody looked like while the shot was loading.
 //!
+//! `--log <dir>` with a still, or any shot that is not a film, writes the film's log of
+//! every frame into `<dir>/before.txt`, so what differs between two runs of a still can
+//! be read beside what they drew.
+//!
 //! `--film-follow NAME@DX,DY,DZ[,LOOK]` keeps the camera at that offset from the
 //! person called `NAME`, in world axes, looking at their feet `LOOK` metres up (0.9 by
 //! default), so the ground moves under them and a foot that slides can be seen against

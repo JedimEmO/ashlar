@@ -118,6 +118,7 @@ fn options() -> Options {
             }
             "--time" => options.time = arguments.next().map(PathBuf::from),
             "--film" => options.film = arguments.next().map(PathBuf::from),
+            "--log" => options.log = arguments.next().map(PathBuf::from),
             "--film-for" | "--film-every" | "--film-step" | "--film-follow" | "--film-storm"
             | "--film-dolly" | "--film-player" | "--film-feet" | "--film-before" => {
                 let film = film.get_or_insert_with(integration_game::film::Film::default);
@@ -719,7 +720,8 @@ fn main() -> AppExit {
     if let Some(scene) = options.scene.clone() {
         app.insert_resource(scene);
     }
-    if let Some(dir) = &options.film {
+    if let Some(dir) = options.film.as_ref().or(options.log.as_ref()) {
+        let _ = std::fs::create_dir_all(dir);
         let mut plan = options.film_plan.clone();
         plan.dir = Some(dir.clone());
         app.insert_resource(plan)

@@ -186,6 +186,7 @@ So a rebuild moves these shots by as much as the difference, and we cannot say t
 - **Turning on the spot is still two quick steps**, before setting out.
 - **The ends of a walk do not show at mid detail** any better than the walk does: a walker there is posed every second frame.
 - **The frame times** are up to a millisecond slower in the four shots run in a row, and we could not say whether that is the change or the build.
+- **`traveller` still draws two ways**, as ADR 0029's "Since" left it: three or four pixels where a hip of the far house's roof meets its ridge differ, by up to 12 levels, in 5 runs of 12 and 2 of 12 taken plainly, 3 of 24 with every frame logged, and 12 of 24 with the haze and particles off. With `--log`, the runs that drew otherwise had every person in the same place, pose and clip from frame 23 on, and the films' first frames all drew alike. So it is not the people, the smoke or the haze. A tie in depth between two surfaces at the ridge, settled by the order the pieces are drawn in, which follows the order they loaded in, fits what we saw; we did not show it.
 
 ## Consequences
 
@@ -194,4 +195,4 @@ So a rebuild moves these shots by as much as the difference, and we cannot say t
 - `ashlar_people_life::{Gait, Gather, along}`, `Life::takes_tool`.
 - `ashlar_people_life_bevy::{Played, GRASP, on_the_way}`, `Villager::grasp`.
 - The template's content step lays tools with `streets::laid` and `PUT_DOWN_GRIPS`, gives each tool a spot and a grip, writes each resident's walk ends, and cooks six clips of setting out and stopping.
-- The template game films with `--film-before`, and logs hips, grips and tools.
+- The template game films with `--film-before`, logs a still with `--log`, and logs hips, grips and tools.
