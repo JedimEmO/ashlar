@@ -45,6 +45,7 @@ pub mod dress;
 pub mod drive;
 pub mod levels;
 pub mod presence;
+mod skins;
 
 use std::collections::BTreeMap;
 
@@ -179,6 +180,7 @@ impl Plugin for AshlarPeoplePlugin {
             DrivePlugin,
             LevelsPlugin,
             PresencePlugin,
+            skins::FirstFrameSkinsPlugin,
             MaterialPlugin::<SkinMaterial>::default(),
             MaterialPlugin::<HairMaterial>::default(),
             MaterialPlugin::<EyeMaterial>::default(),
