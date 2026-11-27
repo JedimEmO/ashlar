@@ -365,7 +365,9 @@ pub(crate) fn drive_villagers<F: Footing>(
             Motion::Play { clip, time: into }
         };
         // A clip that changes with nothing planned to fade it in, as when the company
-        // somebody was talking in breaks up, comes in over the last one all the same.
+        // somebody was talking in breaks up, comes in over the last one all the same. A
+        // day that is stopped, or that a key has just moved, is not one that fades: a
+        // still is of the hour, whatever came before it.
         let (ours, ours_at) = match &motion {
             Motion::Travel { clip, metres } => (clip.clone(), travelled(clips, clip, *metres)),
             Motion::Play { clip, time } => (clip.clone(), *time),
@@ -374,6 +376,7 @@ pub(crate) fn drive_villagers<F: Footing>(
         if let Some((last, at)) = villager.last.replace((ours.clone(), ours_at))
             && leaving.is_none()
             && villager.handed.is_none()
+            && day.running
             && last != ours
         {
             villager.handed = Some((last, at, seconds));
