@@ -67,6 +67,12 @@ impl MaterialSynthCatalog {
         cat.register("cloth:tabard", synth_velvet_cloak);
         cat.register("cloth:cloak", synth_velvet_cloak);
         cat.register("cloth:silk", synth_satin);
+        cat.register("cloth:ripstop", synth_ripstop);
+        cat.register("cloth:webbing", synth_ripstop);
+        cat.register("cloth:coated", synth_coated);
+        cat.register("polymer:rubber", synth_rubber);
+        cat.register("polymer:boots", synth_rubber);
+        cat.register("polymer:gloves", synth_rubber);
         cat.register("leather:cured", synth_leather);
         cat.register("leather:belt", synth_leather);
         cat.register("leather:boots", synth_leather);
@@ -119,6 +125,9 @@ impl MaterialSynthCatalog {
         }
         if binding.material.starts_with("wood:") {
             return synth_wood(binding, size);
+        }
+        if binding.material.starts_with("polymer:") {
+            return synth_rubber(binding, size);
         }
         synth_linen(binding, size)
     }
@@ -307,6 +316,152 @@ fn synth_satin(binding: &MaterialBinding, size: u32) -> PbrTextureSet {
         orm: make_img(size, false, orm),
         uv_scale: [1.0, 1.0],
         sheen: 0.55,
+    }
+}
+
+/// A tight technical weave with a heavier thread laid in a grid every two centimetres, the
+/// way a ripstop is woven so a tear stops at the next thread. Webbing is the same yarn
+/// woven into a ribbed strap. Matte, with a little sheen.
+#[allow(clippy::many_single_char_names)]
+fn synth_ripstop(binding: &MaterialBinding, size: u32) -> PbrTextureSet {
+    let w = size as usize;
+    let h = size as usize;
+    let total = w * h;
+    let mut albedo = vec![0u8; total * 4];
+    let mut orm = vec![0u8; total * 4];
+    let mut height = vec![0.0_f32; total];
+
+    let dye = base_dye(binding);
+    let wear = param_float(binding, "wear", 0.15).clamp(0.0, 1.0);
+    let webbing = binding.material == "cloth:webbing";
+    // A garment panel spans about a metre: a grid every 2 cm, and a weave too fine to see
+    // but as a grain.
+    let grid = 48.0_f32;
+    for py in 0..h {
+        let v = (py as f32 + 0.5) / (h as f32);
+        for px in 0..w {
+            let u = (px as f32 + 0.5) / (w as f32);
+            let grain = value_noise_2d(Vec2::new(u * 300.0, v * 300.0));
+            let mottle = fbm_tileable(u, v, 4.0) - 0.5;
+            let (ridge, groove) = if webbing {
+                // Ribs along the strap.
+                let rib = (v * 36.0 * TAU).sin() * 0.5 + 0.5;
+                (rib, 1.0 - rib)
+            } else {
+                let line = |t: f32| (1.0 - ((t * grid).fract() - 0.5).abs() * 2.0).powi(10);
+                let ridge = line(u).max(line(v));
+                (ridge, 0.0)
+            };
+            let col = dye
+                * (0.93 + 0.10 * ridge + 0.05 * (grain - 0.5) + 0.08 * mottle - 0.06 * groove)
+                * (1.0 + wear * 0.08 * grain);
+            let rough = (0.74 - 0.06 * ridge + 0.05 * wear).clamp(0.6, 0.85);
+            let ao = (0.92 + 0.08 * ridge - 0.10 * groove).clamp(0.7, 1.0);
+            let idx = py * w + px;
+            height[idx] = ridge * 0.35 + grain * 0.08 - groove * 0.2;
+            write_srgb(&mut albedo, idx, col);
+            write_orm(&mut orm, idx, ao, rough, 0.0);
+        }
+    }
+
+    let normal = height_to_normal(&height, w, h, 0.40);
+    PbrTextureSet {
+        albedo: make_img(size, true, albedo),
+        normal: make_img(size, false, normal),
+        orm: make_img(size, false, orm),
+        uv_scale: [1.0, 1.0],
+        sheen: 0.30,
+    }
+}
+
+/// A woven cloth under a coat of polymer: the weave shows faintly through a smooth face
+/// that takes a soft highlight, and the coat dulls where it flexes.
+#[allow(clippy::many_single_char_names)]
+fn synth_coated(binding: &MaterialBinding, size: u32) -> PbrTextureSet {
+    let w = size as usize;
+    let h = size as usize;
+    let total = w * h;
+    let mut albedo = vec![0u8; total * 4];
+    let mut orm = vec![0u8; total * 4];
+    let mut height = vec![0.0_f32; total];
+
+    let dye = base_dye(binding);
+    let wear = param_float(binding, "wear", 0.15).clamp(0.0, 1.0);
+    for py in 0..h {
+        let v = (py as f32 + 0.5) / (h as f32);
+        for px in 0..w {
+            let u = (px as f32 + 0.5) / (w as f32);
+            let weave = ((u * 160.0 * TAU).sin() * (v * 160.0 * TAU).sin()) * 0.5 + 0.5;
+            let mottle = fbm_tileable(u, v, 3.0) - 0.5;
+            // Where the coat has flexed it is a little duller.
+            let flex = (fbm_tileable(u + 0.31, v + 0.67, 7.0) - 0.5).abs();
+            let dull = (1.0 - flex / 0.05).clamp(0.0, 1.0) * (0.3 + 0.7 * wear);
+            let col = dye * (0.97 + 0.03 * weave + 0.06 * mottle) * (1.0 - 0.05 * dull);
+            let rough = (0.44 + 0.06 * weave + 0.18 * dull).clamp(0.35, 0.75);
+            let idx = py * w + px;
+            height[idx] = weave * 0.06 + mottle * 0.10;
+            write_srgb(&mut albedo, idx, col);
+            write_orm(&mut orm, idx, 0.97, rough, 0.0);
+        }
+    }
+
+    let normal = height_to_normal(&height, w, h, 0.25);
+    PbrTextureSet {
+        albedo: make_img(size, true, albedo),
+        normal: make_img(size, false, normal),
+        orm: make_img(size, false, orm),
+        uv_scale: [1.0, 1.0],
+        sheen: 0.12,
+    }
+}
+
+/// Moulded rubber or a soft polymer, for boots, gloves and seals: a fine stipple left by
+/// the mould, matte, scuffed paler with wear, and on a boot a darker tread round the sole.
+#[allow(clippy::many_single_char_names)]
+fn synth_rubber(binding: &MaterialBinding, size: u32) -> PbrTextureSet {
+    let w = size as usize;
+    let h = size as usize;
+    let total = w * h;
+    let mut albedo = vec![0u8; total * 4];
+    let mut orm = vec![0u8; total * 4];
+    let mut height = vec![0.0_f32; total];
+
+    let dye = base_dye(binding);
+    let wear = param_float(binding, "wear", 0.2).clamp(0.0, 1.0);
+    let boots = binding.material.contains("boots");
+    for py in 0..h {
+        let v = (py as f32 + 0.5) / (h as f32);
+        for px in 0..w {
+            let u = (px as f32 + 0.5) / (w as f32);
+            let stipple = value_noise_2d(Vec2::new(u * 520.0, v * 520.0));
+            let mottle = fbm_tileable(u, v, 5.0) - 0.5;
+            let scuff = ((fbm_tileable(u + 0.5, v + 0.2, 9.0) - 0.62) * 4.0).clamp(0.0, 1.0) * wear;
+            let tread = if boots && v > 0.86 {
+                // Lugs round the sole: ridges a centimetre apart.
+                0.5 + 0.5 * (u * 90.0 * TAU).sin()
+            } else {
+                -1.0
+            };
+            let sole = f32::from(u8::from(tread >= 0.0));
+            let mut col = dye * (0.95 + 0.06 * stipple + 0.08 * mottle);
+            col = col.lerp(dye * 1.6 + Vec3::splat(0.03), scuff * 0.4);
+            col = col.lerp(dye * 0.55, sole * 0.8);
+            let rough = (0.66 + 0.08 * stipple - 0.10 * scuff + 0.12 * sole).clamp(0.5, 0.92);
+            let ao = (0.94 + 0.06 * stipple - sole * 0.25 * (1.0 - tread.max(0.0))).clamp(0.5, 1.0);
+            let idx = py * w + px;
+            height[idx] = stipple * 0.10 + mottle * 0.08 + sole * tread.max(0.0) * 0.6;
+            write_srgb(&mut albedo, idx, col);
+            write_orm(&mut orm, idx, ao, rough, 0.0);
+        }
+    }
+
+    let normal = height_to_normal(&height, w, h, 0.45);
+    PbrTextureSet {
+        albedo: make_img(size, true, albedo),
+        normal: make_img(size, false, normal),
+        orm: make_img(size, false, orm),
+        uv_scale: [1.0, 1.0],
+        sheen: 0.02,
     }
 }
 

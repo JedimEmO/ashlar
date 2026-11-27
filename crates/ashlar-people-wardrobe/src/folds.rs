@@ -35,6 +35,8 @@ impl FoldStyle {
             "cloth:wool" => (0.0110, 0.044),
             "cloth:velvet" => (0.0105, 0.046),
             "cloth:gambeson" => (0.0050, 0.060),
+            "cloth:ripstop" => (0.0075, 0.052),
+            "cloth:coated" => (0.0060, 0.062),
             _ if key.starts_with("cloth:") => (0.0100, 0.040),
             _ => return None,
         };

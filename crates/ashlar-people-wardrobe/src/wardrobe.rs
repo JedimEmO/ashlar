@@ -34,6 +34,9 @@ use crate::{
 pub enum EquipmentSlot {
     /// Upper torso garment + sleeves + lower skirt/coattails.
     Torso,
+    /// A garment worn over the torso garment: a coat, a jacket or a harness. Only a recipe
+    /// named in [`WardrobeSpec::custom_slots`] fills it.
+    Outer,
     /// Trousers / breeches.
     Legs,
     /// Waist belt, buckle, and optional hanging cloth tabard.
@@ -66,6 +69,8 @@ pub enum TorsoStyle {
     WrapRobe,
     /// Sleeveless bodice and a skirt joined at the waist.
     Dress,
+    /// The top of a one-piece work suit, zipped, with a coloured yoke and chest pockets.
+    Jumpsuit,
 }
 
 impl TorsoStyle {
@@ -79,6 +84,7 @@ impl TorsoStyle {
             Self::WrapRobe => Some("torso:robe"),
             Self::Dress => Some("torso:dress"),
             Self::TravelerCoat => Some("torso:traveler_coat"),
+            Self::Jumpsuit => Some("torso:jumpsuit"),
         }
     }
 
@@ -91,7 +97,8 @@ impl TorsoStyle {
             Self::NobleDoublet => Self::TravelerCoat,
             Self::TravelerCoat => Self::WrapRobe,
             Self::WrapRobe => Self::Dress,
-            Self::Dress => Self::None,
+            Self::Dress => Self::Jumpsuit,
+            Self::Jumpsuit => Self::None,
             Self::None => Self::Gambeson,
         }
     }
@@ -106,6 +113,7 @@ impl TorsoStyle {
             Self::WrapRobe => "Wrap Robe",
             Self::Dress => "Dress",
             Self::TravelerCoat => "Traveler's Coat",
+            Self::Jumpsuit => "Work Suit",
         }
     }
 }
@@ -120,6 +128,8 @@ pub enum LegStyle {
     TailoredTrousers,
     /// Fuller-thigh adventurer riding breeches.
     RidingBreeches,
+    /// The legs of a one-piece work suit, in the suit's cloth, with a pocket on each thigh.
+    Coverall,
 }
 
 impl LegStyle {
@@ -129,6 +139,7 @@ impl LegStyle {
             Self::None => None,
             Self::TailoredTrousers => Some("legs:trousers"),
             Self::RidingBreeches => Some("legs:breeches"),
+            Self::Coverall => Some("legs:coverall"),
         }
     }
 
@@ -137,7 +148,8 @@ impl LegStyle {
     pub const fn next(self) -> Self {
         match self {
             Self::TailoredTrousers => Self::RidingBreeches,
-            Self::RidingBreeches => Self::None,
+            Self::RidingBreeches => Self::Coverall,
+            Self::Coverall => Self::None,
             Self::None => Self::TailoredTrousers,
         }
     }
@@ -148,6 +160,7 @@ impl LegStyle {
             Self::None => "None",
             Self::TailoredTrousers => "Wool Trousers",
             Self::RidingBreeches => "Riding Breeches",
+            Self::Coverall => "Work Suit Legs",
         }
     }
 }
@@ -162,6 +175,10 @@ pub enum BeltStyle {
     LeatherBelt,
     /// Leather belt with physically simulated front/back embroidered waist tabard.
     TabardBelt,
+    /// A narrow woven strap with a plain buckle.
+    Webbing,
+    /// A woven strap with pouches at both hips and one at the back.
+    ToolBelt,
 }
 
 impl BeltStyle {
@@ -171,6 +188,8 @@ impl BeltStyle {
             Self::None => None,
             Self::LeatherBelt => Some("belt:leather"),
             Self::TabardBelt => Some("belt:tabard"),
+            Self::Webbing => Some("belt:webbing"),
+            Self::ToolBelt => Some("belt:tool"),
         }
     }
 
@@ -179,7 +198,9 @@ impl BeltStyle {
     pub const fn next(self) -> Self {
         match self {
             Self::LeatherBelt => Self::TabardBelt,
-            Self::TabardBelt => Self::None,
+            Self::TabardBelt => Self::Webbing,
+            Self::Webbing => Self::ToolBelt,
+            Self::ToolBelt => Self::None,
             Self::None => Self::LeatherBelt,
         }
     }
@@ -190,6 +211,8 @@ impl BeltStyle {
             Self::None => "None",
             Self::LeatherBelt => "Leather Belt",
             Self::TabardBelt => "Belt + Tabard",
+            Self::Webbing => "Webbing Belt",
+            Self::ToolBelt => "Tool Belt",
         }
     }
 }
@@ -206,11 +229,16 @@ pub enum FootwearStyle {
     GreaveBoots,
     /// Open two-strap leather sandals.
     Sandals,
+    /// Moulded polymer deck boots to above the ankle.
+    DeckBoots,
 }
 
 impl FootwearStyle {
     fn has_shaft(self) -> bool {
-        matches!(self, Self::LeatherBoots | Self::GreaveBoots)
+        matches!(
+            self,
+            Self::LeatherBoots | Self::GreaveBoots | Self::DeckBoots
+        )
     }
 
     /// Content key in [`EquipmentRegistry`].
@@ -220,6 +248,7 @@ impl FootwearStyle {
             Self::LeatherBoots => Some("footwear:leather_boots"),
             Self::GreaveBoots => Some("footwear:greave_boots"),
             Self::Sandals => Some("footwear:sandals"),
+            Self::DeckBoots => Some("footwear:deck_boots"),
         }
     }
 
@@ -229,7 +258,8 @@ impl FootwearStyle {
         match self {
             Self::LeatherBoots => Self::GreaveBoots,
             Self::GreaveBoots => Self::Sandals,
-            Self::Sandals => Self::None,
+            Self::Sandals => Self::DeckBoots,
+            Self::DeckBoots => Self::None,
             Self::None => Self::LeatherBoots,
         }
     }
@@ -241,6 +271,7 @@ impl FootwearStyle {
             Self::LeatherBoots => "Leather Boots",
             Self::GreaveBoots => "Greave Boots",
             Self::Sandals => "Leather Sandals",
+            Self::DeckBoots => "Deck Boots",
         }
     }
 }
@@ -306,6 +337,8 @@ pub enum ArmorStyle {
     RangerLeather,
     /// Fingerless leather gloves.
     TrainingGloves,
+    /// Fingerless work gloves of a soft polymer.
+    WorkGloves,
 }
 
 impl ArmorStyle {
@@ -314,6 +347,7 @@ impl ArmorStyle {
         match self {
             Self::None => None,
             Self::TrainingGloves => Some("armor:training_gloves"),
+            Self::WorkGloves => Some("armor:work_gloves"),
             Self::KnightPlate => Some("armor:knight_plate"),
             Self::Brigandine => Some("armor:brigandine"),
             Self::RangerLeather => Some("armor:ranger_leather"),
@@ -328,7 +362,8 @@ impl ArmorStyle {
             Self::RangerLeather => Self::Brigandine,
             Self::Brigandine => Self::KnightPlate,
             Self::KnightPlate => Self::TrainingGloves,
-            Self::TrainingGloves => Self::None,
+            Self::TrainingGloves => Self::WorkGloves,
+            Self::WorkGloves => Self::None,
         }
     }
 
@@ -338,6 +373,7 @@ impl ArmorStyle {
             Self::None => "None",
             Self::KnightPlate => "Knight Plate",
             Self::TrainingGloves => "Training Gloves",
+            Self::WorkGloves => "Work Gloves",
             Self::Brigandine => "Brigandine",
             Self::RangerLeather => "Ranger Harness",
         }
@@ -433,6 +469,16 @@ pub enum OutfitPreset {
     SlipDress,
     /// Short dress with a teardrop cutout.
     KeyholeDress,
+    /// A one-piece work suit, slate with a coloured yoke, collar and cuffs, a webbing belt
+    /// and deck boots.
+    CrewJumpsuit,
+    /// The work suit under a strap harness, with a tool belt and work gloves.
+    CrewHarness,
+    /// The work suit under a knee-length pale coat, open, unbelted.
+    CrewLabCoat,
+    /// The work suit under a waist-length jacket with a tall collar and shoulder boards,
+    /// belted over it.
+    CrewDutyJacket,
 }
 
 impl OutfitPreset {
@@ -583,6 +629,49 @@ impl OutfitPreset {
                 cloak: CloakStyle::None,
                 ..Self::Commoner.build()
             },
+            Self::CrewJumpsuit => WardrobeSpec {
+                torso: TorsoStyle::Jumpsuit,
+                legs: LegStyle::Coverall,
+                belt: BeltStyle::Webbing,
+                footwear: FootwearStyle::DeckBoots,
+                cloak: CloakStyle::None,
+                armor: ArmorStyle::None,
+                primary_dye: [0.050, 0.056, 0.064],   // slate suit
+                secondary_dye: [0.026, 0.027, 0.030], // near-black webbing
+                cloak_dye: [0.62, 0.63, 0.61],        // the coat or jacket over the suit
+                leather_tint: [0.022, 0.023, 0.026],  // boots and gloves
+                trim_color: [0.030, 0.075, 0.220],    // a department's colour
+                metal: MetalKind::ForgedSteel,
+                wear: 0.12,
+                pouch: None,
+                boots: None,
+                trousers: None,
+                jacket: None,
+                dress: None,
+                skirt_dye: None,
+                hat: None,
+                dress_fabric: None,
+                cape: None,
+                fauld: None,
+                pauldrons: None,
+                custom_slots: BTreeMap::new(),
+            },
+            Self::CrewHarness => WardrobeSpec {
+                belt: BeltStyle::ToolBelt,
+                armor: ArmorStyle::WorkGloves,
+                custom_slots: BTreeMap::from([(EquipmentSlot::Outer, "outer:harness".into())]),
+                ..Self::CrewJumpsuit.build()
+            },
+            Self::CrewLabCoat => WardrobeSpec {
+                belt: BeltStyle::None,
+                custom_slots: BTreeMap::from([(EquipmentSlot::Outer, "outer:lab_coat".into())]),
+                ..Self::CrewJumpsuit.build()
+            },
+            Self::CrewDutyJacket => WardrobeSpec {
+                cloak_dye: [0.016, 0.020, 0.036],
+                custom_slots: BTreeMap::from([(EquipmentSlot::Outer, "outer:duty_jacket".into())]),
+                ..Self::CrewJumpsuit.build()
+            },
             Self::Commoner => WardrobeSpec {
                 torso: TorsoStyle::Tunic,
                 legs: LegStyle::TailoredTrousers,
@@ -670,7 +759,7 @@ pub struct WardrobeSpec {
     pub primary_dye: [f32; 3],
     /// Secondary linear RGB cloth dye (trousers / breeches).
     pub secondary_dye: [f32; 3],
-    /// Linear RGB dye for cloak & tabard.
+    /// Linear RGB dye for cloak & tabard, and for a coat or jacket in the outer slot.
     pub cloak_dye: [f32; 3],
     /// Linear RGB leather colour (boots, belt, harness, brigandine).
     pub leather_tint: [f32; 3],
@@ -706,6 +795,7 @@ impl WardrobeSpec {
             TorsoStyle::TravelerCoat => crate::JacketPattern::traveler_coat(),
             TorsoStyle::WrapRobe => crate::JacketPattern::robe(),
             TorsoStyle::NobleDoublet => crate::JacketPattern::doublet(),
+            TorsoStyle::Jumpsuit => crate::JacketPattern::jumpsuit(),
         };
         if style == TorsoStyle::Gambeson && self.pauldron_pattern().is_some() {
             pattern.sleeve_length = 0.67;
@@ -713,10 +803,20 @@ impl WardrobeSpec {
         Some(self.jacket.unwrap_or(pattern))
     }
 
+    /// The cut of the boots, as `boots` overrides it or as the footwear has it.
+    pub fn boot_pattern(&self) -> crate::BootPattern {
+        self.boots
+            .unwrap_or(if self.footwear == FootwearStyle::DeckBoots {
+                crate::BootPattern::deck()
+            } else {
+                crate::BootPattern::default()
+            })
+    }
+
     /// Shoulder cut used by the selected built-in armour recipe.
     pub fn pauldron_pattern(&self) -> Option<crate::PauldronPattern> {
         let archetype = match self.armor {
-            ArmorStyle::None | ArmorStyle::TrainingGloves => return None,
+            ArmorStyle::None | ArmorStyle::TrainingGloves | ArmorStyle::WorkGloves => return None,
             ArmorStyle::KnightPlate => ArmorArchetype::KnightPlate,
             ArmorStyle::RangerLeather => ArmorArchetype::RangerLeather,
             ArmorStyle::Brigandine => ArmorArchetype::Brigandine,
@@ -741,6 +841,7 @@ impl WardrobeSpec {
             EquipmentSlot::Armor => self.armor.key(),
             EquipmentSlot::Cloak => self.cloak.key(),
             EquipmentSlot::Headwear => self.hat.map(|_| "head:brim_hat"),
+            EquipmentSlot::Outer => None,
         }
     }
 
@@ -860,9 +961,10 @@ pub struct EquipmentRegistry {
 }
 
 // Inner recipes publish their fitting surfaces before outer recipes measure them.
-const LAYER_ORDER: [EquipmentSlot; 7] = [
+const LAYER_ORDER: [EquipmentSlot; 8] = [
     EquipmentSlot::Legs,
     EquipmentSlot::Torso,
+    EquipmentSlot::Outer,
     EquipmentSlot::Footwear,
     EquipmentSlot::Armor,
     EquipmentSlot::Belt,
@@ -879,6 +981,7 @@ impl Default for EquipmentRegistry {
 impl EquipmentRegistry {
     /// Create a registry pre-populated with all built-in tailored clothing,
     /// simulated cloaks, boots, belts, and sculpted armour sets.
+    #[allow(clippy::too_many_lines, reason = "one line a recipe")]
     pub fn with_builtins() -> Self {
         let mut reg = Self {
             builders: HashMap::new(),
@@ -919,6 +1022,32 @@ impl EquipmentRegistry {
             Box::new(TorsoBuilder(TorsoStyle::TravelerCoat)),
         );
         reg.register(
+            EquipmentSlot::Torso,
+            "torso:jumpsuit",
+            Box::new(TorsoBuilder(TorsoStyle::Jumpsuit)),
+        );
+        for (key, cut) in [
+            ("outer:lab_coat", OuterCut::LabCoat),
+            ("outer:duty_jacket", OuterCut::DutyJacket),
+        ] {
+            reg.register(EquipmentSlot::Outer, key, Box::new(OuterBuilder(cut)));
+        }
+        reg.register(
+            EquipmentSlot::Outer,
+            "outer:harness",
+            Box::new(crate::harness::HarnessBuilder),
+        );
+        reg.register(
+            EquipmentSlot::Armor,
+            "armor:work_gloves",
+            Box::new(crate::gauntlet::WorkGloves),
+        );
+        reg.register(
+            EquipmentSlot::Legs,
+            "legs:coverall",
+            Box::new(LegsBuilder { breeches: false }),
+        );
+        reg.register(
             EquipmentSlot::Legs,
             "legs:trousers",
             Box::new(LegsBuilder { breeches: false }),
@@ -929,29 +1058,28 @@ impl EquipmentRegistry {
             Box::new(LegsBuilder { breeches: true }),
         );
 
-        reg.register(
-            EquipmentSlot::Belt,
-            "belt:leather",
-            Box::new(BeltBuilder { with_tabard: false }),
-        );
-        reg.register(
-            EquipmentSlot::Belt,
-            "belt:tabard",
-            Box::new(BeltBuilder { with_tabard: true }),
-        );
+        for (key, kind) in [
+            ("belt:leather", BeltKind::Leather),
+            ("belt:tabard", BeltKind::Tabard),
+            ("belt:webbing", BeltKind::Webbing),
+            ("belt:tool", BeltKind::Tool),
+        ] {
+            reg.register(EquipmentSlot::Belt, key, Box::new(BeltBuilder(kind)));
+        }
 
         let sandals = Box::new(SandalBuilder);
         reg.register(EquipmentSlot::Footwear, "footwear:sandals", sandals);
-        reg.register(
-            EquipmentSlot::Footwear,
-            "footwear:leather_boots",
-            Box::new(FootwearBuilder { greaves: false }),
-        );
-        reg.register(
-            EquipmentSlot::Footwear,
-            "footwear:greave_boots",
-            Box::new(FootwearBuilder { greaves: true }),
-        );
+        for (key, kind) in [
+            ("footwear:leather_boots", BootKind::Leather),
+            ("footwear:greave_boots", BootKind::Greaves),
+            ("footwear:deck_boots", BootKind::Deck),
+        ] {
+            reg.register(
+                EquipmentSlot::Footwear,
+                key,
+                Box::new(FootwearBuilder(kind)),
+            );
+        }
 
         reg.register(
             EquipmentSlot::Armor,
@@ -1066,7 +1194,10 @@ impl EquipmentRegistry {
             mesh_slots.extend(std::iter::repeat_n(slot, built.meshes.len()));
             skinned_equipment.extend(built.meshes);
             simulated_cloth.extend(built.cloth);
-            if matches!(slot, EquipmentSlot::Torso | EquipmentSlot::Armor) {
+            if matches!(
+                slot,
+                EquipmentSlot::Torso | EquipmentSlot::Outer | EquipmentSlot::Armor
+            ) {
                 under_clearance += builder.layer_thickness_m();
             }
         }
@@ -1264,7 +1395,7 @@ impl EquipmentPartBuilder for TorsoBuilder {
         match self.0 {
             TorsoStyle::None => 0.0,
             TorsoStyle::Dress => 0.008,
-            TorsoStyle::Tunic => 0.010,
+            TorsoStyle::Tunic | TorsoStyle::Jumpsuit => 0.010,
             TorsoStyle::Gambeson => 0.015,
             TorsoStyle::NobleDoublet => 0.012,
             TorsoStyle::TravelerCoat => 0.020,
@@ -1333,6 +1464,7 @@ impl TorsoBuilder {
                 w.primary_dye.map(|c| c * 0.48),
             ),
             TorsoStyle::WrapRobe => ("wrap_robe", "cloth:linen", "cloth:wool", w.trim_color),
+            TorsoStyle::Jumpsuit => ("work_suit", "cloth:ripstop", "cloth:ripstop", w.trim_color),
         };
         let fabric = make_material_binding(fabric_key, w.primary_dye, None, 0.0, 0.85, w.wear)
             .with_param("edge_trim", ashlar_people::MaterialParam::Float(0.0));
@@ -1356,13 +1488,20 @@ struct LegsBuilder {
 }
 
 impl EquipmentPartBuilder for LegsBuilder {
-    fn surface_name(&self, _mesh: &BakedMesh) -> Option<&str> {
-        Some("legs")
+    fn surface_name(&self, mesh: &BakedMesh) -> Option<&str> {
+        // The legs themselves, not the pockets on them.
+        (!mesh.name.ends_with("_pockets")).then_some("legs")
     }
 
     fn build(&self, ctx: &EquipmentBuildContext<'_>) -> TailoredOutput {
         let w = ctx.wardrobe;
-        let mat = make_material_binding("cloth:wool", w.secondary_dye, None, 0.0, 0.89, w.wear);
+        // A suit's legs are the suit's cloth and colour.
+        let suit = w.legs == LegStyle::Coverall;
+        let mat = if suit {
+            make_material_binding("cloth:ripstop", w.primary_dye, None, 0.0, 0.85, w.wear)
+        } else {
+            make_material_binding("cloth:wool", w.secondary_dye, None, 0.0, 0.89, w.wear)
+        };
         let cut = w.trousers.unwrap_or_else(|| {
             if self.breeches {
                 crate::TrouserPattern::breeches()
@@ -1370,34 +1509,47 @@ impl EquipmentPartBuilder for LegsBuilder {
                 crate::TrouserPattern::straight()
             }
         });
+        let name = if suit {
+            "work_suit_legs"
+        } else if self.breeches {
+            "riding_breeches"
+        } else {
+            "wool_trousers"
+        };
         let mesh = cut.build_to_shaft(
-            if self.breeches {
-                "riding_breeches"
-            } else {
-                "wool_trousers"
-            },
+            name,
             ctx.profile,
             w.footwear.has_shaft().then(|| {
-                w.boots
-                    .unwrap_or_default()
+                w.boot_pattern()
                     .shaft_fraction(w.footwear == FootwearStyle::GreaveBoots)
             }),
-            mat,
+            mat.clone(),
         );
+        if mesh.positions.is_empty() {
+            return TailoredOutput::default();
+        }
+        let mut meshes = Vec::new();
+        if suit {
+            meshes.extend(crate::pattern::thigh_pockets(ctx.profile, &mesh, mat));
+        }
+        meshes.insert(0, mesh);
         TailoredOutput {
-            meshes: if mesh.positions.is_empty() {
-                Vec::new()
-            } else {
-                vec![mesh]
-            },
+            meshes,
             cloth: Vec::new(),
         }
     }
 }
 
-struct BeltBuilder {
-    with_tabard: bool,
+/// Which belt a [`BeltBuilder`] makes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BeltKind {
+    Leather,
+    Tabard,
+    Webbing,
+    Tool,
 }
+
+struct BeltBuilder(BeltKind);
 
 impl EquipmentPartBuilder for BeltBuilder {
     fn build(&self, ctx: &EquipmentBuildContext<'_>) -> TailoredOutput {
@@ -1421,10 +1573,15 @@ impl BeltBuilder {
         skirt: Option<&BakedMesh>,
     ) -> TailoredOutput {
         let w = ctx.wardrobe;
-        let leather_mat =
-            make_material_binding("leather:belt", w.leather_tint, None, 0.0, 0.52, w.wear);
+        let with_tabard = self.0 == BeltKind::Tabard;
+        let woven = matches!(self.0, BeltKind::Webbing | BeltKind::Tool);
+        let leather_mat = if woven {
+            make_material_binding("cloth:webbing", w.secondary_dye, None, 0.0, 0.78, w.wear)
+        } else {
+            make_material_binding("leather:belt", w.leather_tint, None, 0.0, 0.52, w.wear)
+        };
         let buckle_mat = w.metal.material_binding(None, w.wear * 0.7);
-        let tabard_mat = self.with_tabard.then(|| {
+        let tabard_mat = with_tabard.then(|| {
             make_material_binding(
                 "cloth:tabard",
                 w.cloak_dye,
@@ -1438,17 +1595,45 @@ impl BeltBuilder {
             ctx.profile,
             support,
             ctx.under_clearance_m,
-            self.with_tabard,
+            with_tabard,
             !matches!(w.cloak, CloakStyle::RangerCloak | CloakStyle::RoyalMantle),
             leather_mat.clone(),
             buckle_mat.clone(),
             tabard_mat,
         );
-        if let Some(pouch) = w.pouch
-            && let Some(belt) = out.meshes.iter().find(|m| m.name == "leather_belt")
+        let pouches: Vec<crate::PouchPattern> = if self.0 == BeltKind::Tool {
+            // One at each hip and one at the back, a little to the left.
+            TOOL_POUCHES
+                .iter()
+                .map(|&angle| crate::PouchPattern {
+                    angle,
+                    ..Default::default()
+                })
+                .collect()
+        } else {
+            w.pouch.into_iter().collect()
+        };
+        let pouch_mat = if woven {
+            make_material_binding("cloth:coated", w.secondary_dye, None, 0.0, 0.6, w.wear)
+        } else {
+            leather_mat
+        };
+        if let Some(belt) = out
+            .meshes
+            .iter()
+            .find(|m| m.name == "leather_belt")
+            .cloned()
         {
-            let pieces = pouch.build(ctx.profile, belt, skirt, leather_mat, buckle_mat);
-            out.meshes.extend(pieces);
+            for pouch in pouches {
+                let pieces = pouch.build(
+                    ctx.profile,
+                    &belt,
+                    skirt,
+                    pouch_mat.clone(),
+                    buckle_mat.clone(),
+                );
+                out.meshes.extend(pieces);
+            }
         }
         out
     }
@@ -1470,27 +1655,112 @@ impl EquipmentPartBuilder for SandalBuilder {
     }
 }
 
-struct FootwearBuilder {
-    greaves: bool,
+/// Which boots a [`FootwearBuilder`] makes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BootKind {
+    Leather,
+    Greaves,
+    Deck,
 }
+
+struct FootwearBuilder(BootKind);
 
 impl EquipmentPartBuilder for FootwearBuilder {
     fn build(&self, ctx: &EquipmentBuildContext<'_>) -> TailoredOutput {
         let w = ctx.wardrobe;
-        let leather_mat = make_material_binding(
-            "leather:boots",
-            w.leather_tint,
-            None,
+        let greaves = self.0 == BootKind::Greaves;
+        let leather_mat = if self.0 == BootKind::Deck {
+            make_material_binding("polymer:boots", w.leather_tint, None, 0.0, 0.66, w.wear)
+        } else {
+            make_material_binding(
+                "leather:boots",
+                w.leather_tint,
+                None,
+                0.0,
+                0.54,
+                w.wear + 0.12,
+            )
+        };
+        let metal_mat = greaves.then(|| w.metal.material_binding(Some(w.trim_color), w.wear));
+        w.boot_pattern()
+            .build(ctx.profile, greaves, leather_mat, metal_mat)
+    }
+}
+
+/// Where the tool belt's pouches hang, radians round the belt from the front, to the
+/// wearer's left positive.
+const TOOL_POUCHES: [f32; 3] = [-1.15, 1.2, 2.55];
+
+/// A coat or a jacket worn in the outer slot.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OuterCut {
+    LabCoat,
+    DutyJacket,
+}
+
+impl OuterCut {
+    fn pattern(self) -> crate::JacketPattern {
+        match self {
+            Self::LabCoat => crate::JacketPattern::lab_coat(),
+            Self::DutyJacket => crate::JacketPattern::duty_jacket(),
+        }
+    }
+}
+
+/// A coat or jacket over the torso garment, cut with room for it: in the wardrobe's cloak
+/// dye, its facing the coat's own colour for a coat and the department's for a jacket.
+struct OuterBuilder(OuterCut);
+
+impl EquipmentPartBuilder for OuterBuilder {
+    fn build(&self, ctx: &EquipmentBuildContext<'_>) -> TailoredOutput {
+        self.fit(ctx, None)
+    }
+
+    fn build_fitted(
+        &self,
+        ctx: &EquipmentBuildContext<'_>,
+        surfaces: &FittingSurfaces<'_>,
+    ) -> TailoredOutput {
+        self.fit(ctx, surfaces.get("legs"))
+    }
+
+    fn covered_regions(&self) -> BodyRegionMask {
+        BodyRegionMask::UPPER_ARMS
+    }
+
+    fn surface_name(&self, mesh: &BakedMesh) -> Option<&str> {
+        if mesh.name.ends_with("_skirt") {
+            Some("skirt")
+        } else {
+            mesh.name.ends_with("_upper").then_some("waist")
+        }
+    }
+
+    fn layer_thickness_m(&self) -> f32 {
+        0.012
+    }
+}
+
+impl OuterBuilder {
+    fn fit(&self, ctx: &EquipmentBuildContext<'_>, legs: Option<&BakedMesh>) -> TailoredOutput {
+        let w = ctx.wardrobe;
+        let (name, facing_color) = match self.0 {
+            OuterCut::LabCoat => ("lab_coat", w.cloak_dye.map(|c| c * 0.9)),
+            OuterCut::DutyJacket => ("duty_jacket", w.trim_color),
+        };
+        let fabric = make_material_binding("cloth:coated", w.cloak_dye, None, 0.0, 0.6, w.wear)
+            .with_param("edge_trim", ashlar_people::MaterialParam::Float(0.0));
+        let facing = make_material_binding(
+            "cloth:coated",
+            facing_color,
+            Some(w.trim_color),
             0.0,
-            0.54,
-            w.wear + 0.12,
+            0.6,
+            w.wear,
         );
-        let metal_mat = self
-            .greaves
-            .then(|| w.metal.material_binding(Some(w.trim_color), w.wear));
-        w.boots
-            .unwrap_or_default()
-            .build(ctx.profile, self.greaves, leather_mat, metal_mat)
+        self.0
+            .pattern()
+            .build_over(name, ctx.profile, fabric, facing, legs)
     }
 }
 

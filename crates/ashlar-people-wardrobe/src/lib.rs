@@ -31,6 +31,7 @@ pub mod folds;
 mod footwear;
 pub mod garment;
 mod gauntlet;
+mod harness;
 mod hat;
 mod panels;
 pub mod pattern;
@@ -544,6 +545,79 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn the_crew_presets_assemble_with_their_suit_coats_harness_and_boots() {
+        let pack = build_synthetic_pack();
+        let spec = CharacterSpec::default();
+        for (preset, pieces) in [
+            (
+                OutfitPreset::CrewJumpsuit,
+                &[
+                    "work_suit_upper",
+                    "work_suit_pockets",
+                    "work_suit_thigh_pockets",
+                ][..],
+            ),
+            (
+                OutfitPreset::CrewHarness,
+                &["work_harness", "work_harness_buckle"][..],
+            ),
+            (
+                OutfitPreset::CrewLabCoat,
+                &["lab_coat_upper", "lab_coat_skirt"][..],
+            ),
+            (
+                OutfitPreset::CrewDutyJacket,
+                &["duty_jacket_upper", "duty_jacket_collar"][..],
+            ),
+        ] {
+            let equipped =
+                assemble_wardrobe(&pack, &spec, &preset.build(), &EquipmentLoadout::default())
+                    .expect("a crew preset assembles");
+            for name in pieces {
+                assert!(
+                    equipped.skinned_equipment.iter().any(|m| m.name == *name),
+                    "{preset:?} has no {name}"
+                );
+            }
+            let covered = equipped
+                .worn
+                .iter()
+                .fold(BodyRegionMask::NONE, |mask, worn| mask.union(worn.covers));
+            assert_eq!(covered, equipped.character.hidden_regions, "{preset:?}");
+            for mesh in &equipped.skinned_equipment {
+                assert!(!mesh.indices.is_empty(), "{} has no triangles", mesh.name);
+                assert!(
+                    mesh.positions.iter().all(|p| p.is_finite()),
+                    "{}",
+                    mesh.name
+                );
+                for w in &mesh.joint_weights {
+                    assert!((w.iter().sum::<f32>() - 1.0).abs() < 1e-3, "{}", mesh.name);
+                }
+            }
+        }
+        // Over a suit, a coat's sleeve stands off the suit's.
+        let coat = assemble_wardrobe(
+            &pack,
+            &spec,
+            &OutfitPreset::CrewLabCoat.build(),
+            &EquipmentLoadout::default(),
+        )
+        .expect("a coat");
+        let reach = |name: &str| {
+            coat.skinned_equipment
+                .iter()
+                .find(|m| m.name == name)
+                .expect("a piece")
+                .positions
+                .iter()
+                .map(|p| p.x.abs())
+                .fold(0.0_f32, f32::max)
+        };
+        assert!(reach("lab_coat_upper") > reach("work_suit_upper"));
     }
 
     #[test]

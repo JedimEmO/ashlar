@@ -39,6 +39,14 @@ impl BootPattern {
             laced: true,
         }
     }
+    /// Moulded deck boots: a plain shaft to above the ankle with a turned band, no laces.
+    pub const fn deck() -> Self {
+        Self {
+            height_m: 0.24,
+            cuff_m: 0.030,
+            laced: false,
+        }
+    }
     /// Tall plain-front boots with a narrow top band.
     pub const fn riding() -> Self {
         Self {

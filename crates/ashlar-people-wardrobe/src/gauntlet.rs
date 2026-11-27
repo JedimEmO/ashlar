@@ -39,6 +39,31 @@ impl crate::wardrobe::EquipmentPartBuilder for TrainingGloves {
     }
 }
 
+/// Work gloves of a soft polymer, in the wardrobe's leather tint.
+pub(crate) struct WorkGloves;
+
+impl crate::wardrobe::EquipmentPartBuilder for WorkGloves {
+    fn build(&self, ctx: &crate::wardrobe::EquipmentBuildContext<'_>) -> crate::TailoredOutput {
+        let w = ctx.wardrobe;
+        let polymer = crate::tailor::make_material_binding(
+            "polymer:gloves",
+            w.leather_tint,
+            None,
+            0.,
+            0.62,
+            w.wear,
+        );
+        crate::TailoredOutput {
+            meshes: fit_gloves(ctx.profile, polymer, None),
+            cloth: vec![],
+        }
+    }
+
+    fn layer_thickness_m(&self) -> f32 {
+        0.
+    }
+}
+
 fn fit_gloves(
     profile: &BodyProfile<'_>,
     leather: MaterialBinding,
