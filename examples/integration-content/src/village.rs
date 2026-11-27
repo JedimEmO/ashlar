@@ -79,8 +79,9 @@ pub const NODES: [[f32; 2]; 40] = [
     [68.3, 75.7],     // 39: and of the strip between the last two
 ];
 
-/// The nodes a walker goes straight over: the four gates and the six doorsteps.
-pub const NARROWS: [u16; 10] = [11, 12, 13, 18, 32, 33, 34, 35, 36, 37];
+/// The nodes a walker goes straight over: the four gates, the six doorsteps, and the two
+/// beside the well, whose lanes would take a walker over its wall.
+pub const NARROWS: [u16; 12] = [11, 12, 13, 18, 21, 24, 32, 33, 34, 35, 36, 37];
 
 /// How far inside its door a house's people stand to be indoors, from the doorstep, metres:
 /// the 1.2 m the doorstep stands out, and a stride and a half past the wall.
@@ -487,6 +488,50 @@ mod tests {
 
     /// Two lamps, about where the street's first two stand.
     const LAMPS: [[f32; 2]; 2] = [[16.2, 65.5], [37.7, 58.3]];
+
+    #[test]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss,
+        reason = "a walk measured every five centimetres, a few hundred steps"
+    )]
+    fn nobody_walks_over_the_well() {
+        use ashlar_people_nav::{End, KEEP_RIGHT, Navigator, Ways};
+        use glam::Vec2;
+        let village = village(|_| [1.2, 2.6], &LAMPS);
+        let ways = Ways::new(&village.nodes, &village.ways, &village.narrows).expect("ways");
+        let well = Vec2::from(single(streets::WELL));
+        // The well's wall is 0.8 m from its middle, and a person's feet and legs reach a
+        // fifth of a metre either side of where they walk.
+        let clear = 0.8 + 0.2;
+        let ends: Vec<End> = village
+            .places
+            .iter()
+            .flat_map(|place| {
+                place
+                    .spots
+                    .iter()
+                    .map(move |spot| End::by(Vec2::from(spot.at), spot.node.unwrap_or(place.node)))
+            })
+            .collect();
+        for from in &ends {
+            for to in &ends {
+                for lane in [KEEP_RIGHT - 0.25, KEEP_RIGHT + 0.25] {
+                    let walk = ways.walk(*from, *to, lane);
+                    let near = (0..=(walk.length() * 20.0) as usize)
+                        .map(|step| walk.at(step as f32 / 20.0).distance(well))
+                        .fold(f32::INFINITY, f32::min);
+                    assert!(
+                        near >= clear,
+                        "from {:?} to {:?} the walk passes {near:.2} m from the well",
+                        from.at,
+                        to.at
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn the_hamlet_holds_together_and_everybody_in_it_has_a_day() {

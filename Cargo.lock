@@ -3975,6 +3975,7 @@ dependencies = [
  "ashlar-people-bake",
  "ashlar-people-cast",
  "ashlar-people-life",
+ "ashlar-people-nav",
  "ashlar-people-scene",
  "ashlar-people-wardrobe",
  "ashlar-showcase",
@@ -3982,6 +3983,7 @@ dependencies = [
  "ashlar-things",
  "ashlar-world",
  "blake3",
+ "glam",
  "ron",
  "serde_json",
 ]

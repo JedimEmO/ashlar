@@ -62,6 +62,9 @@ ashlar-world.workspace = true
 anyhow.workspace = true
 
 [dev-dependencies]
+# The ways walked between the places, to hold that nobody walks over the well.
+ashlar-people-nav.workspace = true
+glam.workspace = true
 
 [lints]
 workspace = true
