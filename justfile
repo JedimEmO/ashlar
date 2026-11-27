@@ -451,10 +451,8 @@ stills-accept from="target/slice/tour":
 # stills: the ones that changed past `capture::REPEAT_CEILING`, the measure
 # `just lens-repeat` holds two runs to, most changed first, the missing and
 # the new ones, and target/slice/tour.diff.png with the most changed
-# accepted beside new, half size. `--top N` takes N into the sheet (8). An
-# outdoor still with cloud in it can differ by its loading's frames alone,
-# as the repeat check says. A report, not a gate: it fails only when a still
-# fails to render.
+# accepted beside new, half size. `--top N` takes N into the sheet (8). A
+# report, not a gate: it fails only when a still fails to render.
 [doc('Take the tour and list the stills that changed against the accepted ones, with a contact sheet.')]
 stills-diff *args:
     #!/usr/bin/env bash

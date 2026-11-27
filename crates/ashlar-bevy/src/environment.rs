@@ -764,7 +764,7 @@ fn sync_atmosphere(
     atmosphere: Option<Res<AshlarAtmosphere>>,
     wetness: Option<Res<AshlarWetness>>,
     wind: Option<Res<AshlarWind>>,
-    time: Option<Res<Time>>,
+    (time, clock): (Option<Res<Time>>, Option<Res<crate::clock::AshlarClock>>),
     mut state: ResMut<AtmosphereSyncState>,
     sky_domes: Query<&MeshMaterial3d<AshlarSkyMaterial>, With<AshlarSkyDome>>,
     mut sky_materials: Option<ResMut<Assets<AshlarSkyMaterial>>>,
@@ -789,7 +789,21 @@ fn sync_atmosphere(
     let wet = wetness.map(|w| *w);
     let palette = SkyPalette::evaluate(&atmo, wet);
 
-    let (dt, elapsed) = time.map_or((0.0, 0.0), |t| (t.delta_secs(), t.elapsed_secs()));
+    let elapsed = time.as_ref().map_or(0.0, |t| t.elapsed_secs());
+    // The clouds drift on the particles' clock where there is one: a still settles it to
+    // the same steps every time and holds it, and the drift starts again from nothing
+    // when it does, so the sky of a still does not depend on the frames its loading took.
+    let dt = match clock.as_deref() {
+        Some(clock) => {
+            if clock.settled_this_frame() {
+                state.cloud_offset = Vec2::ZERO;
+            }
+            #[allow(clippy::cast_precision_loss, reason = "a few steps a frame")]
+            let steps = clock.steps_this_frame() as f32;
+            steps * crate::clock::AshlarClock::STEP_SECONDS
+        }
+        None => time.as_ref().map_or(0.0, |t| t.delta_secs()),
+    };
     if dt > 0.0 {
         let (wind_dir, wind_speed) = wind.map_or((Vec2::new(0.85, 0.52), 0.0), |w| {
             let d = w.direction.normalize_or_zero();
@@ -1182,6 +1196,42 @@ mod anchor_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_settled_clock_puts_the_clouds_where_they_go_whatever_drifted_before() {
+        use bevy::ecs::system::RunSystemOnce;
+        let offset_after = |drifted: Vec2| {
+            let mut world = World::new();
+            world.insert_resource(AshlarAtmosphere::day());
+            world.insert_resource(AshlarWind {
+                direction: Vec2::X,
+                strength: 0.6,
+                sway_hertz: 0.4,
+            });
+            world.insert_resource(AtmosphereSyncState {
+                last_cubemap_key: None,
+                cloud_offset: drifted,
+            });
+            let mut clock = crate::clock::AshlarClock::default();
+            clock.settle(360);
+            clock.advance(1.0 / 60.0, true);
+            world.insert_resource(clock);
+            world
+                .run_system_once(sync_atmosphere)
+                .expect("the system runs");
+            world.resource::<AtmosphereSyncState>().cloud_offset
+        };
+        let a = offset_after(Vec2::ZERO);
+        let b = offset_after(Vec2::new(3.7, -1.2));
+        assert!(
+            a.x > 0.0,
+            "the wind moved them over the settle's steps: {a}"
+        );
+        assert_eq!(
+            a, b,
+            "and not by however far they had drifted while loading"
+        );
+    }
 
     #[test]
     fn cubemap_has_six_hdr_faces_and_cube_view_dimension() {
