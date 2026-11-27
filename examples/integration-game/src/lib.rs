@@ -554,10 +554,13 @@ impl Plugin for SlicePlugin {
         ))
         .add_systems(Startup, start)
         .add_systems(Update, (spawn_world, report_failures));
-        if self.place == Place::Settlement {
-            app.add_plugins(people::plugin);
-        }
+        app.add_plugins(people::plugin);
         if self.place == Place::Station {
+            // The station has no ground: people and the walker stand on its deck.
+            app.world_mut()
+                .resource_mut::<colliders::Collisions>()
+                .0
+                .set_deck(Some(landmarks::station::DECK));
             let handheld =
                 app.world().get_resource::<SurfaceQuality>() == Some(&SurfaceQuality::HANDHELD);
             app.insert_resource(lights::RoomLights::station(handheld))

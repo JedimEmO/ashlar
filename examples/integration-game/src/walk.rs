@@ -301,6 +301,8 @@ pub struct CollisionWorld {
     fields: Vec<Field>,
     moving: Vec<(Shape, Bounds, Owner)>,
     limits: Option<[Vec2; 2]>,
+    /// The height of the deck a place stands on when it has no ground: the station's.
+    deck: Option<f32>,
 }
 
 /// What a ray met first.
@@ -664,6 +666,18 @@ impl CollisionWorld {
     #[must_use]
     pub fn limits(&self) -> Option<[Vec2; 2]> {
         self.limits
+    }
+
+    /// The height of the deck of a place with no ground under it, or `None` where the
+    /// ground is a height field.
+    pub fn set_deck(&mut self, deck: Option<f32>) {
+        self.deck = deck;
+    }
+
+    /// See [`set_deck`](Self::set_deck).
+    #[must_use]
+    pub fn deck(&self) -> Option<f32> {
+        self.deck
     }
 
     /// Every static shape, in no particular order.

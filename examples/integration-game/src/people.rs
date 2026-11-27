@@ -1,4 +1,4 @@
-//! People in the settlement, and what they do all day.
+//! People in the settlement and on the station, and what they do all day.
 //!
 //! The content step cooks each person to a `.person` recipe, a `.body`, their `.head` and
 //! the `.garment` files they wear, and writes the village they live in: its places, the
@@ -12,6 +12,9 @@
 //! the player as somebody people stop for and look at, a person's capsule for the
 //! walker, and what a person says when asked. How much a person far off costs, their
 //! shadow included, is the library's levels of detail.
+//!
+//! The station's crew are loaded the same way from `station/people`, and stand on its
+//! deck. The storm, the lamps and the staged scene are the settlement's.
 //!
 //! Without the files, because the content step had no body pack to make people from,
 //! the street is empty and the game says so once.
@@ -30,9 +33,10 @@ use bevy::{image::CompressedImageFormatSupport, light::NotShadowCaster, prelude:
 
 pub use crate::crowd::Crowd;
 use crate::{
-    colliders::{Bystanders, Collisions, Player},
+    colliders::{Bystanders, Collisions, DECK_ABOVE, DECK_BELOW, Player},
     crowd,
     hud::{self, Loading},
+    place::Place,
     sky::{DayCycle, Weather},
     walk::Shape,
 };
@@ -61,6 +65,44 @@ fn stays_out(calling: &str) -> bool {
 
 /// The village's file, relative to the game's assets.
 pub const VILLAGE: &str = "people/hamlet.village.ron";
+
+/// Where a place's people are, relative to the game's assets: their recipes, the copy
+/// with BC7 maps, and the village they live in.
+#[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Files {
+    /// The recipes and what they name.
+    pub dir: &'static str,
+    /// The same with BC7 maps.
+    pub bc_dir: &'static str,
+    /// The village's file.
+    pub village: &'static str,
+}
+
+impl Files {
+    /// The files of the people of `place`.
+    #[must_use]
+    pub const fn of(place: Place) -> Self {
+        match place {
+            Place::Settlement => Self {
+                dir: "people",
+                bc_dir: "people-bc",
+                village: VILLAGE,
+            },
+            Place::Station => Self {
+                dir: "station/people",
+                bc_dir: "station/people-bc",
+                village: "station/people/station.village.ron",
+            },
+        }
+    }
+
+    /// The path to the recipe of the person called `name`, with BC7 maps or plain.
+    #[must_use]
+    pub fn recipe(&self, name: &str, compressed: bool) -> String {
+        let dir = if compressed { self.bc_dir } else { self.dir };
+        format!("{dir}/{name}.person")
+    }
+}
 
 /// The clip a person runs in.
 pub const RUN: &str = "jog";
@@ -155,7 +197,9 @@ pub fn title(villager: &Villager) -> String {
 /// step up onto its seat or its legs on their way.
 impl Footing for Collisions {
     fn height(&self, at: Vec2, doing: Activity) -> Option<f32> {
-        let earth = self.0.ground_at(at.x, at.y)?;
+        let Some(earth) = self.0.ground_at(at.x, at.y) else {
+            return deck_at(&self.0, at);
+        };
         // One who sits is on the seat, and the seat is not the floor.
         if doing == Activity::Sit {
             return Some(earth);
@@ -169,16 +213,49 @@ impl Footing for Collisions {
     }
 }
 
-/// Adds the settlement's people.
+/// The floor of a place with no ground under it, at `at`: the deck, or the top of what is
+/// laid on it there, a grating, within a few centimetres of it; `None` where nothing of the
+/// place has come in under the feet yet.
+fn deck_at(world: &crate::walk::CollisionWorld, at: Vec2) -> Option<f32> {
+    let deck = world.deck()?;
+    if !world.anything_below(at.x, deck + DECK_ABOVE, at.y, DECK_ABOVE + DECK_BELOW) {
+        return None;
+    }
+    Some(
+        world
+            .floor_near(at.x, at.y, deck)
+            .filter(|top| (deck - DECK_ABOVE..=deck + DECK_ABOVE).contains(top))
+            .unwrap_or(deck),
+    )
+}
+
+/// Whether a door is one people open as they come to it: not the airlock's, which is only
+/// ever cycled from its panel.
+fn passed_through(id: &str) -> bool {
+    !id.contains("door-airlock-")
+}
+
+/// Adds the place's people.
 pub fn plugin(app: &mut App) {
     if !app.world().contains_resource::<PresenceSettings>() {
         app.insert_resource(near(NEAR));
     }
+    let place = app
+        .world()
+        .get_resource::<Place>()
+        .copied()
+        .unwrap_or_default();
+    app.insert_resource(Files::of(place));
+    if place == Place::Settlement {
+        app.add_plugins(crate::scenes::plugin);
+    }
     app.add_plugins((
         AshlarPeoplePlugin,
-        crate::scenes::plugin,
         LifePlugin::<Collisions>::new(settings()),
-        OpenDoorsPlugin::default(),
+        OpenDoorsPlugin {
+            passes: passed_through,
+            ..OpenDoorsPlugin::default()
+        },
         CarryToolsPlugin::default(),
     ))
     .configure_sets(
@@ -217,15 +294,16 @@ pub fn plugin(app: &mut App) {
 /// Asks for the village's file. Natively the file is there or not, and asking first
 /// keeps the asset server from logging a missing one; in a browser a request is the
 /// only way to know.
-fn call_village(mut hamlet: ResMut<Hamlet>, assets: Res<AssetServer>) {
+fn call_village(mut hamlet: ResMut<Hamlet>, assets: Res<AssetServer>, files: Res<Files>) {
+    let village = files.village;
     if cfg!(not(target_arch = "wasm32"))
-        && !std::path::Path::new(crate::ASSETS).join(VILLAGE).exists()
+        && !std::path::Path::new(crate::ASSETS).join(village).exists()
     {
-        info!("people: none; the content step wrote no {VILLAGE}");
+        info!("people: none; the content step wrote no {village}");
         hamlet.empty = true;
         return;
     }
-    hamlet.file = Some(assets.load(VILLAGE));
+    hamlet.file = Some(assets.load(village));
 }
 
 /// Once the village has loaded, plans its life and asks for every resident's file. Each
@@ -240,7 +318,7 @@ fn call_people(
     villages: Res<Assets<VillageAsset>>,
     assets: Res<AssetServer>,
     support: Option<Res<CompressedImageFormatSupport>>,
-    (crowd, model): (Option<Res<Crowd>>, Option<Res<crowd::Model>>),
+    (crowd, model, files): (Option<Res<Crowd>>, Option<Res<crowd::Model>>, Res<Files>),
 ) {
     if village.0.is_some() || hamlet.empty {
         return;
@@ -250,7 +328,7 @@ fn call_people(
     };
     let Some(cooked) = villages.get(&file) else {
         if assets.load_state(&file).is_failed() {
-            warn!("people: none; {VILLAGE} did not load");
+            warn!("people: none; {} did not load", files.village);
             hamlet.empty = true;
         }
         return;
@@ -258,7 +336,7 @@ fn call_people(
     let life = match Life::new(cooked.0.clone()) {
         Ok(life) => life,
         Err(error) => {
-            warn!("people: none; {VILLAGE}: {error}");
+            warn!("people: none; {}: {error}", files.village);
             hamlet.empty = true;
             return;
         }
@@ -273,21 +351,15 @@ fn call_people(
         && (cfg!(target_arch = "wasm32")
             || names.iter().all(|name| {
                 std::path::Path::new(crate::ASSETS)
-                    .join(bc_asset_path(name))
+                    .join(files.recipe(name, true))
                     .exists()
             }));
     info!(
         "people: {} from {}",
         names.len(),
-        if compressed { "people-bc" } else { "people" }
+        if compressed { files.bc_dir } else { files.dir }
     );
-    let path_of = |name: &str| {
-        if compressed {
-            bc_asset_path(name)
-        } else {
-            asset_path(name)
-        }
-    };
+    let path_of = |name: &str| files.recipe(name, compressed);
     // The crowd, when there is one, is the residents' recipes again, taken in turn; and a
     // model, when there is one, a resident's recipe again where it was asked for.
     let extras = (0..crowd.map_or(0, |crowd| crowd.0))
@@ -337,17 +409,17 @@ fn fall_back_to_plain(
         (Entity, &Name, &mut PersonNear),
         (With<PersonFailed>, With<BlockCompressedCopy>),
     >,
+    files: Res<Files>,
 ) {
     for (entity, name, mut near) in &mut failed {
-        near.recipe = asset_path(name.as_str()).into();
+        near.recipe = files.recipe(name.as_str(), false).into();
         let mut person = commands.entity(entity);
         person.remove::<(PersonFailed, PersonFile, BlockCompressedCopy)>();
+        let storm = files.recipe(&format!("{name}{STORM}"), false);
         if !cfg!(target_arch = "wasm32")
-            && std::path::Path::new(crate::ASSETS)
-                .join(asset_path(&format!("{name}{STORM}")))
-                .exists()
+            && std::path::Path::new(crate::ASSETS).join(&storm).exists()
         {
-            person.insert(StormClothes::at(asset_path(&format!("{name}{STORM}"))));
+            person.insert(StormClothes::at(storm));
         }
     }
 }
