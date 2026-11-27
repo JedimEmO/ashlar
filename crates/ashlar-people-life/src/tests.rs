@@ -136,6 +136,7 @@ fn hamlet() -> Village {
             resident("elder", "elder", 1, &[], Routine::elder()),
             resident("traveller", "traveller", 11, &[], Routine::traveller()),
         ],
+        keep_right: None,
     }
 }
 

@@ -299,7 +299,9 @@ impl Planner {
         )]
         let mut dice = Dice(scramble(resident.seed) ^ scramble(day as u64));
         // People who share a way do not walk in one line: each has a lane of their own.
-        let lane = KEEP_RIGHT + (dice.unit() - 0.5) * 0.5;
+        // In a narrow place the lanes are as much closer together as they are nearer the way.
+        let keep = village.keep_right();
+        let lane = keep + (dice.unit() - 0.5) * 0.5 * (keep / KEEP_RIGHT);
         let home = (resident.home, 0_u16);
 
         let home_place = &village.places[usize::from(home.0)];

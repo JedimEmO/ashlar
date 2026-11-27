@@ -17,6 +17,9 @@ pub struct OpenDoorsPlugin {
     pub opens: f32,
     /// And shuts again when nobody is within this many.
     pub shuts: f32,
+    /// Whether the door whose joint has this id is one people open in passing: an
+    /// airlock's, which a panel cycles, is not. Every door is, by default.
+    pub passes: fn(&str) -> bool,
 }
 
 impl Default for OpenDoorsPlugin {
@@ -24,6 +27,7 @@ impl Default for OpenDoorsPlugin {
         Self {
             opens: 2.3,
             shuts: 3.0,
+            passes: |_| true,
         }
     }
 }
@@ -33,6 +37,7 @@ impl Plugin for OpenDoorsPlugin {
         app.insert_resource(DoorReach {
             opens: self.opens,
             shuts: self.shuts,
+            passes: self.passes,
         })
         .add_systems(Update, hold_doors.after(DrivePeople::Apply));
     }
@@ -43,6 +48,7 @@ impl Plugin for OpenDoorsPlugin {
 struct DoorReach {
     opens: f32,
     shuts: f32,
+    passes: fn(&str) -> bool,
 }
 
 /// On a door or a gate a person has opened, so it is shut after them and one the player
@@ -72,7 +78,10 @@ fn hold_doors(
             .id
             .rsplit_once('/')
             .map_or(joint.id.as_str(), |(_, name)| name);
-        if !joint.kind.shuts() || (joint.closes.is_empty() && !name.starts_with("gate")) {
+        if !joint.kind.shuts()
+            || (joint.closes.is_empty() && !name.starts_with("gate"))
+            || !(reach.passes)(&joint.id)
+        {
             continue;
         }
         let pivot = at.translation();

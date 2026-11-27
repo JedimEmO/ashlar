@@ -481,9 +481,9 @@ impl Life {
             StepKind::Held { .. } => return,
         };
         if from != home {
-            let walk = self
-                .planner
-                .walk_between(&self.village, from, home, KEEP_RIGHT);
+            let walk =
+                self.planner
+                    .walk_between(&self.village, from, home, self.village.keep_right());
             let seconds = f64::from(walk.length()) / pace;
             steps.push(Step {
                 start: now,
@@ -721,10 +721,11 @@ impl Life {
                 steps.push(Step { end: back, ..wait });
                 return steps;
             }
-            let walk =
-                self.planner
-                    .navigator
-                    .walk(from, end(&self.village, (place, spot)), KEEP_RIGHT);
+            let walk = self.planner.navigator.walk(
+                from,
+                end(&self.village, (place, spot)),
+                self.village.keep_right(),
+            );
             let seconds = f64::from(walk.length()) / pace;
             // They set out so as to be there when it begins, or now if it has begun.
             let depart = (leave + turn).max(stay.start - seconds);

@@ -85,6 +85,7 @@ fn village() -> Village {
             resident("two", 1, 8),
             resident("three", 0, 21),
         ],
+        keep_right: None,
     }
 }
 

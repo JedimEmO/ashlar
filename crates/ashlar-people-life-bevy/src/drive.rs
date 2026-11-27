@@ -34,6 +34,15 @@ pub const fn clips_for(doing: Activity, voice: Voice) -> &'static [&'static str]
         (Activity::Stretch, _) => &["stretch", "hands-on-hips"],
         (Activity::TendLamp, _) => &["tend-lamp", "look"],
         (Activity::Sit, _) => &["sit", "arms-crossed", "idle"],
+        (Activity::Dine, Voice::Speaking) => &["talk", "idle"],
+        (Activity::Dine, Voice::Listening) => &["listen", "attend", "idle"],
+        (Activity::Dine, _) => &["attend", "idle"],
+        (Activity::Operate, _) => &["console", "look", "idle"],
+        (Activity::Adjust | Activity::Cook, _) => &["panel", "console", "idle"],
+        (Activity::Mend, _) => &["crouch-panel", "hammer", "idle"],
+        (Activity::Inspect, _) => &["inspect-up", "look", "idle"],
+        (Activity::Read, _) => &["read-pad", "attend", "idle"],
+        (Activity::Tend, _) => &["tend-rack", "weed", "idle"],
         _ => &["idle"],
     }
 }

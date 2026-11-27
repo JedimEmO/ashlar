@@ -48,6 +48,22 @@ pub enum Activity {
     Hammer,
     /// Seeing to a lamp: lighting it at dusk, putting it out at dawn.
     TendLamp,
+    /// At a console or at the controls of a machine, standing.
+    Operate,
+    /// Working a panel or a fitting at chest height.
+    Adjust,
+    /// Down at a machine or a panel in the floor, putting it right.
+    Mend,
+    /// Looking a machine over, up and down, with something in hand to read it.
+    Inspect,
+    /// Reading something held in the hands.
+    Read,
+    /// Seeing to plants grown on racks or benches.
+    Tend,
+    /// Cooking at a counter or a stove.
+    Cook,
+    /// At a meal where others can see, at a table with whoever else is there.
+    Dine,
 }
 
 impl Activity {
@@ -60,7 +76,7 @@ impl Activity {
     /// Whether people doing this at one place do it together, taking turns to speak.
     #[must_use]
     pub const fn together(self) -> bool {
-        matches!(self, Self::Chat | Self::Sell | Self::Browse)
+        matches!(self, Self::Chat | Self::Sell | Self::Browse | Self::Dine)
     }
 
     /// The activity in words, to follow a name: "is drawing water".
@@ -68,7 +84,7 @@ impl Activity {
     pub const fn phrase(self) -> &'static str {
         match self {
             Self::Sleep => "asleep",
-            Self::Eat => "at a meal",
+            Self::Eat | Self::Dine => "at a meal",
             Self::Housework => "about the house",
             Self::Away => "away",
             Self::Walk => "walking",
@@ -88,6 +104,13 @@ impl Activity {
             Self::Stretch => "stretching",
             Self::Hammer => "hammering",
             Self::TendLamp => "seeing to the lamp",
+            Self::Operate => "at the controls",
+            Self::Adjust => "working a panel",
+            Self::Mend => "mending",
+            Self::Inspect => "looking things over",
+            Self::Read => "reading",
+            Self::Tend => "tending the plants",
+            Self::Cook => "cooking",
         }
     }
 }
@@ -364,6 +387,20 @@ pub struct Village {
     pub places: Vec<Place>,
     /// The people.
     pub residents: Vec<Resident>,
+    /// How far to the right of a way its people keep, metres: [`KEEP_RIGHT`] when `None`.
+    /// A narrow place, a ship's corridor, wants less.
+    ///
+    /// [`KEEP_RIGHT`]: crate::KEEP_RIGHT
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_right: Option<f32>,
+}
+
+impl Village {
+    /// How far to the right of a way its people keep, metres.
+    #[must_use]
+    pub fn keep_right(&self) -> f32 {
+        self.keep_right.unwrap_or(crate::KEEP_RIGHT)
+    }
 }
 
 /// What is wrong with a village.
