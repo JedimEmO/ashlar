@@ -156,16 +156,29 @@ impl Ways {
         }
         line.push((to.0, 0.0));
         // A spot can lie past its node on the way: the walk would go to the node and
-        // double back. The node is left out, and the walk goes straight to the next. A
-        // narrow node is never left out: it is a gate or a door, and has to be gone through.
+        // double back. It joins the way where the way comes nearest the spot instead, past
+        // the node, and is on the way from there: a straight line from the spot to the
+        // next node can cross what the way goes round, a well, a bench, a wall. A narrow
+        // node is never passed by: it is a gate or a door, and has to be gone through.
         while line.len() > 2 && line[1].1 > 0.0 && doubles_back(line[0].0, line[1].0, line[2].0) {
-            line.remove(1);
+            match joins(line[0].0, line[1].0, line[2].0) {
+                Some(join) => line[1].0 = join,
+                None => {
+                    line.remove(1);
+                }
+            }
         }
         while line.len() > 2 && line[line.len() - 2].1 > 0.0 && {
             let last = line.len() - 1;
             doubles_back(line[last].0, line[last - 1].0, line[last - 2].0)
         } {
-            line.remove(line.len() - 2);
+            let last = line.len() - 1;
+            match joins(line[last].0, line[last - 1].0, line[last - 2].0) {
+                Some(join) => line[last - 1].0 = join,
+                None => {
+                    line.remove(last - 1);
+                }
+            }
         }
         Walk::along(&keep_right(&line))
     }
@@ -194,6 +207,19 @@ impl Navigator for Ways {
 )]
 const fn index(node: usize) -> u16 {
     node as u16
+}
+
+/// Where a walk from `spot` joins the way from `node` to `next`: the point of it nearest
+/// the spot, or `None` when that is `next` itself or past it, and the way is joined
+/// further on.
+fn joins(spot: Vec2, node: Vec2, next: Vec2) -> Option<Vec2> {
+    let along = next - node;
+    let length = along.length_squared();
+    if length < 1e-6 {
+        return None;
+    }
+    let share = (spot - node).dot(along) / length;
+    (share < 0.95).then(|| node + along * share.max(0.0))
 }
 
 /// Whether going from `a` to `c` by way of `b` turns back on itself at `b`.
@@ -286,6 +312,33 @@ mod tests {
             "a narrow node is gone straight over: {:?}",
             through.points()
         );
+    }
+
+    #[test]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss,
+        reason = "a walk measured every five centimetres, a few hundred steps"
+    )]
+    fn a_spot_past_its_node_joins_the_way_where_it_is_nearest_and_cuts_no_corner() {
+        let ways = square(&[]);
+        // The spot is behind node 2 on the way up from node 1: the walk goes up the way
+        // to the height of the spot and steps across, and does not go to node 2 and back
+        // nor cut from node 1 straight to the spot over what stands in the corner.
+        let walk = ways.walk(
+            End::by(Vec2::new(0.0, 0.0), 0),
+            End::by(Vec2::new(8.0, 6.0), 2),
+            0.3,
+        );
+        let nearest = |at: Vec2| {
+            (0..=(walk.length() * 20.0) as usize)
+                .map(|step| walk.at(step as f32 / 20.0).distance(at))
+                .fold(f32::INFINITY, f32::min)
+        };
+        assert!(nearest(Vec2::new(10.0, 10.0)) > 2.0, "{:?}", walk.points());
+        assert!(nearest(Vec2::new(8.8, 3.4)) > 0.5, "{:?}", walk.points());
+        assert!(nearest(Vec2::new(10.0, 6.0)) < 0.5, "{:?}", walk.points());
     }
 
     #[test]
