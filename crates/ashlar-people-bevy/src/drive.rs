@@ -26,6 +26,13 @@ pub const EYES: f32 = 1.55;
 pub const HEAD_TURN: f32 = 1.05;
 /// How far it tips up or down, radians.
 pub const HEAD_TIP: f32 = 0.35;
+/// How fast a person's feet go up or down a step a driver puts them over, metres a
+/// second: a driver's ground can rise by a doorstep's height between two frames, and
+/// the body does not leap it.
+pub const STEP_RATE: f32 = 2.0;
+/// A person moved further than this in a frame was put there, and is not eased up or
+/// down to it, metres.
+const PUT: f32 = 1.0;
 
 /// What a person's body is doing, in terms the library can animate.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -226,8 +233,15 @@ pub fn head_turn(feet: Vec3, facing: Quat, look: LookAt) -> Vec2 {
     ) * weight
 }
 
-/// Puts each driven person where their drive has them, and in its clip.
+/// Puts each driven person where their drive has them, and in its clip. One who was
+/// drawn last frame and stands a stride from it goes up or down to the height they are
+/// driven to at [`STEP_RATE`].
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "a Bevy system's parameters are its inputs"
+)]
 fn apply_drives(
+    time: Option<Res<Time>>,
     mut people: Query<(
         &PersonDrive,
         &mut Transform,
@@ -236,13 +250,19 @@ fn apply_drives(
         Option<&PersonClips>,
     )>,
 ) {
+    let rise = time.map_or(f32::INFINITY, |time| STEP_RATE * time.delta_secs());
     for (drive, mut transform, mut visibility, animation, clips) in &mut people {
         if !drive.seen {
             visibility.set_if_neq(Visibility::Hidden);
             continue;
         }
+        let was = transform.translation;
+        let walked = *visibility != Visibility::Hidden && was.xz().distance(drive.at.xz()) < PUT;
         visibility.set_if_neq(Visibility::Inherited);
         transform.translation = drive.at;
+        if walked {
+            transform.translation.y = was.y + (drive.at.y - was.y).clamp(-rise, rise);
+        }
         transform.rotation =
             Quat::from_rotation_y(drive.facing.x.atan2(drive.facing.y).rem_euclid(TAU));
         let Some(mut animation) = animation else {
@@ -304,6 +324,44 @@ mod tests {
         assert_eq!(far, Vec2::ZERO);
         let always = head_turn(feet, facing, LookAt::always(Vec3::new(4.0, EYES, 9.0)));
         assert!(always.x > 0.3, "a look from any distance: {always}");
+    }
+
+    #[test]
+    fn a_person_driven_up_a_step_goes_up_it_and_one_put_elsewhere_is_put_there() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
+        world.insert_resource(time);
+        let person = world
+            .spawn((
+                PersonDrive {
+                    at: Vec3::new(0.0, 0.26, 0.04),
+                    seen: true,
+                    ..default()
+                },
+                Transform::default(),
+                Visibility::Inherited,
+            ))
+            .id();
+        world
+            .run_system_once(apply_drives)
+            .expect("the system runs");
+        let up = world.get::<Transform>(person).expect("placed").translation;
+        assert!(
+            (up.y - STEP_RATE / 60.0).abs() < 1e-5,
+            "a step is gone up over frames: {up}"
+        );
+        world.get_mut::<PersonDrive>(person).expect("driven").at = Vec3::new(9.0, 2.0, 0.0);
+        world
+            .run_system_once(apply_drives)
+            .expect("the system runs");
+        let put = world.get::<Transform>(person).expect("placed").translation;
+        assert_eq!(
+            put,
+            Vec3::new(9.0, 2.0, 0.0),
+            "one put somewhere is put there"
+        );
     }
 
     #[test]
