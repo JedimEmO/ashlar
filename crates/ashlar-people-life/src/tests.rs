@@ -523,6 +523,40 @@ fn one_sent_home_while_walking_finishes_the_walk_and_one_at_home_stays() {
 }
 
 #[test]
+fn one_sent_home_while_walking_turns_for_home_where_the_walk_ends() {
+    let mut life = life();
+    let farmer = 0;
+    let start = life.time_of(2, 5.0);
+    let walking = (0..4000)
+        .map(|second| start + f64::from(second))
+        .find(|&time| {
+            let moment = life.moment(farmer, time);
+            moment.doing == Activity::Walk && moment.left > 4.0
+        })
+        .expect("a farmer walks to work");
+    life.send_home(farmer, walking);
+    // From the walk they were on to the one home, they never turn more than a sixth of a
+    // turn in a thirtieth of a second, and they stand while they turn.
+    let mut before = life.moment(farmer, walking);
+    let mut stood = false;
+    for step in 1..(120 * 30) {
+        let now = life.moment(farmer, walking + f64::from(step) / 30.0);
+        if !now.seen {
+            break;
+        }
+        let turned = before.facing.angle_to(now.facing).abs();
+        assert!(
+            turned < 1.05 / 6.0,
+            "turned {turned:.2} rad in a frame, {:?}",
+            now.doing
+        );
+        stood |= now.doing == Activity::Idle;
+        before = now;
+    }
+    assert!(stood, "they stood to turn for home");
+}
+
+#[test]
 fn one_who_can_hurry_runs_home_and_walks_back_out() {
     let mut village = hamlet();
     let farmer = 0;

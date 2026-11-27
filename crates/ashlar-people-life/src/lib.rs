@@ -241,7 +241,7 @@ impl Life {
 
     /// Sends `resident` home at `time`, whatever their plan says, to stay indoors until
     /// [`call_back`](Self::call_back). One who is walking finishes the walk they are on
-    /// first; one who is at something stops it there.
+    /// first and turns for home where it ends; one who is at something stops it there.
     ///
     /// This is for what a plan cannot know: a storm the player brought in. It does
     /// nothing to one who is already out of their plan, or on their way back into it.
@@ -275,9 +275,25 @@ impl Life {
                 });
                 (*place, *spot)
             }
-            StepKind::Go { place, spot, .. } => {
+            StepKind::Go { walk, place, spot } => {
                 steps.push(step.clone());
                 now = step.end;
+                // Where it ends they stand a moment to turn for home, and do not set off
+                // the other way in the stride they came in on.
+                if (*place, *spot) != home {
+                    steps.push(Step {
+                        start: now,
+                        end: now + f64::from(TURN),
+                        kind: StepKind::Held {
+                            at: walk.at(walk.length()),
+                            facing: walk.heading(walk.length()),
+                            doing: Activity::Idle,
+                            place: *place,
+                            spot: Some(*spot),
+                        },
+                    });
+                    now += f64::from(TURN);
+                }
                 (*place, *spot)
             }
             // A plan has no held step, and one who is held has a detour already.
