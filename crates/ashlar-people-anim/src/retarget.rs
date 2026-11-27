@@ -31,6 +31,24 @@ pub struct Retarget {
     pub looped: bool,
     /// Seconds at the end of a loop over which its poses are eased into the first.
     pub loop_blend: f32,
+    /// The point of the take's first frame that stands at the person's feet.
+    pub anchor: Anchor,
+}
+
+/// The point of a take's first frame that becomes the person's own place on the ground.
+///
+/// A take that stands has its hips over its feet, and either will do. One that sits does
+/// not: the feet are out in front of the hips. A clip of sitting down, of sitting and of
+/// getting up has to agree on one point for the three to follow each other where the
+/// person stands, and the feet are the point that does not move.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Anchor {
+    /// The hips.
+    #[default]
+    Hips,
+    /// Halfway between the ankles.
+    Feet,
 }
 
 /// What is kept beside a take: what to make of it, and where it came from.
@@ -45,6 +63,10 @@ pub struct Take {
     pub looped: bool,
     /// The part of the take to keep, as start and end in seconds.
     pub window: [f32; 2],
+    /// The point of its first frame that stands at the person's feet: the hips, unless
+    /// the sidecar says otherwise.
+    #[serde(default, skip_serializing_if = "is_hips")]
+    pub anchor: Anchor,
     /// The text the model was given.
     pub prompt: String,
     /// The seed it was given.
@@ -62,10 +84,33 @@ pub struct Take {
     pub generated: String,
 }
 
+impl Anchor {
+    /// Where the anchor is in `frame`, in the take's space.
+    fn of(self, frame: &crate::motion::Frame) -> Vec3 {
+        match self {
+            Self::Hips => frame.positions[Joint::Hips as usize],
+            Self::Feet => {
+                (frame.positions[Joint::LeftFoot as usize]
+                    + frame.positions[Joint::RightFoot as usize])
+                    * 0.5
+            }
+        }
+    }
+}
+
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes a reference"
+)]
+fn is_hips(anchor: &Anchor) -> bool {
+    *anchor == Anchor::Hips
+}
+
 impl From<&Take> for Retarget {
     fn from(take: &Take) -> Self {
         Self {
             looped: take.looped,
+            anchor: take.anchor,
             ..Self::looping(take.name.clone()).between(take.window[0], take.window[1])
         }
     }
@@ -80,6 +125,7 @@ impl Retarget {
             window: None,
             looped: true,
             loop_blend: 0.15,
+            anchor: Anchor::Hips,
         }
     }
 
@@ -136,7 +182,8 @@ pub fn retarget(motion: &Motion, rig: &Rig, how: &Retarget) -> Option<Clip> {
     } else {
         Vec3::ZERO
     };
-    let origin = Vec3::new(first.positions[hips].x, 0.0, first.positions[hips].z);
+    let anchor = how.anchor.of(first);
+    let origin = Vec3::new(anchor.x, 0.0, anchor.z);
 
     let links = links(rig);
     let corrections: Vec<Quat> = links
@@ -414,5 +461,67 @@ mod tests {
             "a one-shot keeps its travel in its poses"
         );
         assert!(clip.frames()[15].pelvis_offset.z > 0.3);
+    }
+
+    #[test]
+    fn a_take_anchored_at_its_feet_puts_the_person_where_its_feet_are() {
+        let rig = rig();
+        // A take that sits: the hips 0.3 m behind the feet.
+        let mut take = walking(3);
+        for frame in &mut take.frames {
+            for (joint, position) in frame.positions.iter_mut().enumerate() {
+                let foot = matches!(
+                    crate::motion::tests::joint_at(joint),
+                    Joint::LeftFoot | Joint::RightFoot | Joint::LeftToeBase | Joint::RightToeBase
+                );
+                if !foot {
+                    position.z -= 0.3;
+                }
+            }
+        }
+        let once = |anchor| Retarget {
+            looped: false,
+            anchor,
+            ..Retarget::looping("sit")
+        };
+        let (thigh, calf) = rig.leg_lengths();
+        let source =
+            take.rest_offset(Joint::LeftLeg).length() + take.rest_offset(Joint::LeftFoot).length();
+        let scale = (thigh + calf) / source;
+        let hips = retarget(&take, &rig, &once(Anchor::Hips)).expect("a clip");
+        let feet = retarget(&take, &rig, &once(Anchor::Feet)).expect("a clip");
+        assert!(hips.frames()[0].pelvis_offset.z.abs() < 1e-4);
+        assert!(
+            (feet.frames()[0].pelvis_offset.z + 0.3 * scale).abs() < 0.01,
+            "the hips stand behind the feet, got {}",
+            feet.frames()[0].pelvis_offset.z
+        );
+    }
+
+    #[test]
+    fn a_sidecar_without_an_anchor_anchors_at_the_hips() {
+        let text = r#"{"name": "idle", "looped": true, "window": [0.0, 1.0], "prompt": "",
+            "seed": 0, "model": "", "source": "", "commit": "", "generated": ""}"#;
+        let take: Take = serde_json::from_str(text).expect("it reads");
+        assert_eq!(take.anchor, Anchor::Hips);
+        let feet: Take =
+            serde_json::from_str(&text.replace("\"seed\"", "\"anchor\": \"feet\", \"seed\""))
+                .expect("it reads");
+        assert_eq!(Retarget::from(&feet).anchor, Anchor::Feet);
+    }
+
+    #[test]
+    fn a_hand_is_lowest_where_the_body_is() {
+        let rig = rig();
+        let frames: Vec<Pose> = [0.0, -0.1, -0.35, -0.2, 0.0]
+            .into_iter()
+            .map(|down| {
+                let mut pose = Pose::bind(&rig);
+                pose.pelvis_offset.y = down;
+                pose
+            })
+            .collect();
+        let clip = Clip::new("pick-up", frames, 0.0, false).expect("poses");
+        assert!((clip.lowest_hand(&rig) - 2.0 / FRAMES_PER_SECOND).abs() < 1e-6);
     }
 }

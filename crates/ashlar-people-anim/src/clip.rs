@@ -1,6 +1,7 @@
 //! Clips: poses at even intervals, for one skeleton.
 
 use crate::pose::Pose;
+use crate::rig::{Rig, Side};
 
 /// Poses stored for each second of a clip.
 pub const FRAMES_PER_SECOND: f32 = 30.0;
@@ -53,6 +54,25 @@ impl Clip {
     #[must_use]
     pub fn frames(&self) -> &[Pose] {
         &self.frames
+    }
+
+    /// Seconds into the clip at which a hand comes nearest the ground: where a clip of
+    /// picking a thing up takes hold of it, and one of putting it down lets it go.
+    #[must_use]
+    pub fn lowest_hand(&self, rig: &Rig) -> f32 {
+        let low = |pose: &Pose| {
+            Side::BOTH
+                .into_iter()
+                .map(|side| pose.position(rig, rig.arm(side).end).y)
+                .fold(f32::MAX, f32::min)
+        };
+        let lowest = self
+            .frames
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| low(a).total_cmp(&low(b)))
+            .map_or(0, |(index, _)| index);
+        lowest as f32 / FRAMES_PER_SECOND
     }
 
     /// The pose at `time` seconds. A looping clip wraps round; a one-shot holds its ends.

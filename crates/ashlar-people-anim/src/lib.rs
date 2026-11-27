@@ -39,5 +39,5 @@ pub use loops::{LoopWindow, find_loop};
 pub use motion::{Frame, JOINTS, Joint, Motion, MotionError};
 pub use npz::NpzError;
 pub use pose::{LocalPose, Pose};
-pub use retarget::{Retarget, Take, retarget};
+pub use retarget::{Anchor, Retarget, Take, retarget};
 pub use rig::{Limb, Rig, Side};
