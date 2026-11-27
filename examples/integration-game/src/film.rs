@@ -33,7 +33,9 @@
 //! clip they are in and how far, the clip they are leaving and how far that has gone,
 //! their level of detail, whether they are posed and whether they are drawn, how far
 //! their head is turned to look at something, and where their ankles and the balls of
-//! their feet are, left then right.
+//! their feet are, left then right, and where their drive puts their feet and whether
+//! it has them seen. The frames before the film starts are logged into
+//! `<dir>/before.txt`, counted from the first.
 
 use std::{fmt::Write as _, io::Write as _, path::PathBuf};
 
@@ -62,6 +64,8 @@ pub struct Film {
     /// Whether the feet are left where the clips have them, for a film to set beside one
     /// with them held.
     pub free_feet: bool,
+    /// The film's directory, where the frames before it starts are logged too.
+    pub dir: Option<PathBuf>,
 }
 
 impl Default for Film {
@@ -75,6 +79,7 @@ impl Default for Film {
             dolly: None,
             player: None,
             free_feet: false,
+            dir: None,
         }
     }
 }
@@ -225,9 +230,15 @@ fn follow(
 
 /// A line a person a frame, into `film.txt`.
 #[allow(clippy::type_complexity, reason = "a Bevy query")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a Bevy system's parameters are its inputs"
+)]
 fn log(
     filming: Res<Filming>,
+    film: Option<Res<Film>>,
     time: Res<Time>,
+    mut before: Local<u32>,
     cameras: Query<&GlobalTransform, With<SliceCamera>>,
     people: Query<(
         &Name,
@@ -237,23 +248,36 @@ fn log(
         Option<&Posed>,
         Option<&InheritedVisibility>,
         Option<&ashlar_people_bevy::AshlarPerson>,
+        Option<&ashlar_people_bevy::PersonDrive>,
     )>,
     joints: Query<&GlobalTransform>,
 ) {
-    let (Some(dir), Some(frame)) = (&filming.dir, filming.frame) else {
+    // Before the film starts its frames are counted from the first, into `before.txt`.
+    let (dir, frame, log_file) = match (&filming.dir, filming.frame) {
+        (Some(dir), Some(frame)) => (dir.clone(), frame, "film.txt"),
+        _ => match film.as_ref().and_then(|film| film.dir.clone()) {
+            Some(dir) if filming.dir.is_none() => {
+                *before += 1;
+                (dir, *before, "before.txt")
+            }
+            _ => return,
+        },
+    };
+    let Some(camera) = cameras.iter().next() else {
         return;
     };
-    let Some(eye) = cameras.iter().next().map(GlobalTransform::translation) else {
-        return;
-    };
+    let (eye, ahead) = (camera.translation(), camera.forward());
     let mut lines = format!(
-        "{frame} {:.4} camera {:.3} {:.3} {:.3}\n",
+        "{frame} {:.4} camera {:.3} {:.3} {:.3} looking {:.3} {:.3} {:.3}\n",
         time.elapsed_secs(),
         eye.x,
         eye.y,
-        eye.z
+        eye.z,
+        ahead.x,
+        ahead.y,
+        ahead.z
     );
-    for (name, place, animation, level, posed, shown, person) in &people {
+    for (name, place, animation, level, posed, shown, person, drive) in &people {
         let Some(animation) = animation else {
             continue;
         };
@@ -283,7 +307,7 @@ fn log(
         let _ = writeln!(
             lines,
             "{frame} {:.4} {name} feet {:.3} {:.3} {:.3} facing {:.3} {:.3} clip {} {:.3}{leaving} \
-             level {:?} posed {} shown {} look {:.3} {:.3} soles{soles}",
+             level {:?} posed {} shown {} look {:.3} {:.3} driven {:.3} {:.3} {:.3} {} soles{soles}",
             time.elapsed_secs(),
             feet.x,
             feet.y,
@@ -297,12 +321,16 @@ fn log(
             shown.is_none_or(|shown| shown.get()),
             animation.look.x,
             animation.look.y,
+            drive.map_or(f32::NAN, |drive| drive.at.x),
+            drive.map_or(f32::NAN, |drive| drive.at.y),
+            drive.map_or(f32::NAN, |drive| drive.at.z),
+            drive.is_some_and(|drive| drive.seen),
         );
     }
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(dir.join("film.txt"))
+        .open(dir.join(log_file))
     {
         let _ = file.write_all(lines.as_bytes());
     }

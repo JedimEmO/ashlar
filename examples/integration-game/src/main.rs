@@ -716,8 +716,10 @@ fn main() -> AppExit {
     if let Some(scene) = options.scene.clone() {
         app.insert_resource(scene);
     }
-    if options.film.is_some() {
-        app.insert_resource(options.film_plan.clone())
+    if let Some(dir) = &options.film {
+        let mut plan = options.film_plan.clone();
+        plan.dir = Some(dir.clone());
+        app.insert_resource(plan)
             .add_plugins(integration_game::film::plugin);
     }
     if let Some(level) = options.levels {
