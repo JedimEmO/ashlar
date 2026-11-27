@@ -194,7 +194,8 @@ impl PeopleWorkshop {
         Ok(equipped)
     }
 
-    /// Drops the face's shapes the detail does not keep.
+    /// Drops the face's shapes the detail does not keep, from the skin and from the
+    /// teeth and the tongue.
     fn keep_expressions(&self, character: &mut GeneratedCharacter) {
         let kept = |name: &str| {
             name.starts_with("eyeBlink")
@@ -208,6 +209,9 @@ impl PeopleWorkshop {
             .body_mesh
             .morph_targets
             .retain(|shape| kept(&shape.name));
+        for part in &mut character.aux_meshes {
+            part.morph_targets.retain(|shape| kept(&shape.name));
+        }
     }
 
     /// The strictest way the slots `wardrobe` fills clip the hair: the cut of hair a body

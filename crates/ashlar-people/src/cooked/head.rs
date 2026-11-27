@@ -8,8 +8,9 @@ use super::{CookedDistant, CookedDrawn, CookedError, check_distant, read};
 pub const HEAD_MAGIC: [u8; 4] = *b"APHD";
 /// The version of the layout. A file of another version is refused.
 ///
-/// Up to version 1 a head had no pieces for further off.
-pub const HEAD_VERSION: u32 = 2;
+/// Up to version 1 a head had no pieces for further off. Up to version 2 its teeth and
+/// its tongue had no shapes, and stayed shut when the jaw opened.
+pub const HEAD_VERSION: u32 = 3;
 /// The extension a cooked head is written under.
 pub const HEAD_EXTENSION: &str = "head";
 
@@ -17,7 +18,8 @@ pub const HEAD_EXTENSION: &str = "head";
 ///
 /// It holds the skin of the head and the neck, the eyes, the lashes, the brows, the teeth,
 /// the tongue and the beard, and the hair once for each way a garment the person wears
-/// clips it, each with its own maps. Its skin carries the face's shapes.
+/// clips it, each with its own maps. Its skin carries the face's shapes, and the lower
+/// teeth and the tongue carry the ones that move the jaw, under the same names.
 ///
 /// The skin is drawn with the body's maps. A part of the head shown
 /// [`super::Shown::Uncovered`] is skin, and its material, which names no maps, is the

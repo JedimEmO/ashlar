@@ -173,6 +173,8 @@ pub(crate) struct Drawable {
     /// The mesh's triangles, which are not to be read from the mesh once it is on the
     /// GPU.
     pub(crate) triangles: u32,
+    /// The names of the mesh's shapes, in order. Empty for a part with none.
+    pub(crate) shapes: Vec<String>,
 }
 
 /// A handle to one of the people's materials, whichever shader it is.
@@ -425,10 +427,16 @@ fn drawables(drawn: CookedDrawn, context: &mut LoadContext<'_>) -> Vec<Drawable>
         .into_iter()
         .map(|part| {
             let (mesh, triangles) = meshes[part.mesh as usize].clone();
+            let shapes = drawn.meshes[part.mesh as usize]
+                .morphs
+                .iter()
+                .map(|morph| morph.name.clone())
+                .collect();
             Drawable {
                 mesh,
                 material: materials[part.material as usize].clone(),
                 triangles,
+                shapes,
                 part,
             }
         })

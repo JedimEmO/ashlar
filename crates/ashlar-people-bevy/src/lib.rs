@@ -251,6 +251,10 @@ pub struct AshlarPerson {
     pub eyelash_entity: Option<Entity>,
     /// Ordered runtime morph target names (e.g. `ARKit` expression names).
     pub morph_names: Vec<String>,
+    /// The head's other parts that carry the face's shapes, each with the names of its
+    /// shapes in order: the lower teeth and the tongue, which drop with `jawOpen`. Each
+    /// shape is given the weight the skin's of the same name has.
+    pub shaped_parts: Vec<(Entity, Vec<String>)>,
 }
 
 /// Procedural idle/breathing/blinking/walk animation component.
@@ -556,6 +560,17 @@ pub(crate) fn animate_people(
             }
         }
 
+        // The teeth and the tongue drop with the jaw the skin's shapes open.
+        for (part, names) in &ch.shaped_parts {
+            if let Ok(mut mmw) = mesh_morphs.get_mut(*part)
+                && let MeshMorphWeights::Value { weights } = mmw.as_mut()
+            {
+                for (w, name) in weights.iter_mut().zip(names) {
+                    *w = weight(name);
+                }
+            }
+        }
+
         // Keep 3D eyelashes synchronized in lockstep with upper-eyelid blinks!
         if let Some(lash_ent) = ch.eyelash_entity
             && let Ok(mut mmw) = mesh_morphs.get_mut(lash_ent)
@@ -626,6 +641,11 @@ mod tests {
                 weights: vec![0.0; 3],
             })
             .id();
+        let teeth = world
+            .spawn(MeshMorphWeights::Value {
+                weights: vec![0.0; 2],
+            })
+            .id();
         world.spawn((
             AshlarPerson {
                 bone_entities: BTreeMap::new(),
@@ -637,6 +657,7 @@ mod tests {
                     "jawOpen".into(),
                     "browInnerUp".into(),
                 ],
+                shaped_parts: vec![(teeth, vec!["jawOpen".into(), "tongueOut".into()])],
             },
             PersonAnimation {
                 playing: false,
@@ -667,6 +688,15 @@ mod tests {
         assert!(
             weights[2].abs() < 1e-6,
             "a shape it does not name is the preset's"
+        );
+        let MeshMorphWeights::Value { weights } =
+            world.get::<MeshMorphWeights>(teeth).expect("weights")
+        else {
+            panic!("weights by value");
+        };
+        assert!(
+            (weights[0] - 0.6).abs() < 1e-6 && weights[1].abs() < 1e-6,
+            "the teeth's jaw opens with the skin's, and nothing else moves them: {weights:?}"
         );
     }
 }

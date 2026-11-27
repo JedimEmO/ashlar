@@ -696,6 +696,7 @@ pub fn spawn_equipped_character_styled(
     commands.entity(root).add_child(body_ent);
 
     // Spawn auxiliary anatomical meshes (teeth, tongue).
+    let mut shaped_parts = Vec::new();
     for aux in &equipped.character.aux_meshes {
         if aux.positions.is_empty() || aux.indices.is_empty() {
             continue;
@@ -721,6 +722,16 @@ pub fn spawn_equipped_character_styled(
                 Transform::IDENTITY,
             ))
             .id();
+        // The lower teeth and the tongue drop with the jaw.
+        if !aux.morph_targets.is_empty() {
+            commands.entity(ent).insert(MeshMorphWeights::Value {
+                weights: vec![0.0; aux.morph_targets.len()],
+            });
+            shaped_parts.push((
+                ent,
+                aux.morph_targets.iter().map(|t| t.name.clone()).collect(),
+            ));
+        }
         commands.entity(root).add_child(ent);
     }
 
@@ -1294,6 +1305,7 @@ pub fn spawn_equipped_character_styled(
         body_entity: body_ent,
         eyelash_entity,
         morph_names,
+        shaped_parts,
     });
 
     SpawnedCharacter {

@@ -192,6 +192,15 @@ fn head(fits: u64, tone: [f32; 4], skin: [f32; 4], hair: u8) -> CookedHead {
         positions: vec![[0.0, 0.01, 0.0]; 3],
         normals: vec![[0.0; 3]; 3],
     }];
+    // The lower teeth, which drop with the jaw.
+    let mut teeth = part("teeth", 3, 1, PartRole::Other, Shown::Always);
+    teeth.morph_weights = 1;
+    let mut teeth_mesh = triangle(0.8, 1);
+    teeth_mesh.morphs = vec![ashlar_people::cooked::CookedMorph {
+        name: "jawOpen".into(),
+        positions: vec![[0.0, -0.01, 0.0]; 3],
+        normals: vec![[0.0; 3]; 3],
+    }];
     let mut base = standard(None);
     base.base_color = tone;
     CookedHead {
@@ -215,8 +224,9 @@ fn head(fits: u64, tone: [f32; 4], skin: [f32; 4], hair: u8) -> CookedHead {
                     PartRole::Other,
                     Shown::Hair(HairClipMode::UnderBrim),
                 ),
+                teeth,
             ],
-            meshes: vec![skin_mesh, triangle(0.4, 1), triangle(0.6, 1)],
+            meshes: vec![skin_mesh, triangle(0.4, 1), triangle(0.6, 1), teeth_mesh],
             materials: vec![
                 CookedMaterial {
                     kind: MaterialKind::Skin { params: skin },
@@ -478,9 +488,9 @@ fn people_on_one_body_hold_it_once_a_head_each_and_a_garment_they_both_wear_once
     run_until(&mut app, |world| spawned(world, &[day, night, relief]));
     let world = app.world_mut();
 
-    // The body's two meshes, three a head for two heads, and one each for the trousers,
+    // The body's two meshes, four a head for two heads, and one each for the trousers,
     // the coat and the hat.
-    assert_eq!(loaded::<Mesh>(world), 2 + 3 + 3 + 3);
+    assert_eq!(loaded::<Mesh>(world), 2 + 4 + 4 + 3);
     // The body's map, a head's hair, and one a garment.
     assert_eq!(loaded::<Image>(world), 1 + 2 + 3);
     assert_eq!(loaded::<SkinMaterial>(world), 1, "the heads' skin has none");
@@ -548,6 +558,14 @@ fn people_on_one_body_hold_it_once_a_head_each_and_a_garment_they_both_wear_once
     assert_eq!(shown(&night_parts, "human_hair"), 1);
     let person = world.get::<AshlarPerson>(night).expect("a person");
     assert_eq!(person.morph_names, ["eyeBlinkLeft"]);
+    let [(teeth, shapes)] = person.shaped_parts.as_slice() else {
+        panic!(
+            "one part with shapes besides the skin: {:?}",
+            person.shaped_parts
+        );
+    };
+    assert_eq!(world.get::<Name>(*teeth).map(Name::as_str), Some("teeth"));
+    assert_eq!(shapes, &["jawOpen"], "the teeth drop with the jaw");
     let face = person.body_entity;
     assert_eq!(
         world.get::<Name>(face).map(Name::as_str),
@@ -775,6 +793,13 @@ fn a_close_up_head_is_put_on_and_taken_off_and_nothing_else_of_the_person_change
             .get::<Mesh3d>(animated.body_entity)
             .is_some_and(|mesh| mesh.0.id() != own),
         "the face driven is the close-up's"
+    );
+    let [(teeth, _)] = animated.shaped_parts.as_slice() else {
+        panic!("the close-up's teeth: {:?}", animated.shaped_parts);
+    };
+    assert!(
+        world.get_entity(*teeth).is_ok() && world.get::<ChildOf>(*teeth).is_some(),
+        "the teeth driven are the close-up's, which are there"
     );
     assert_eq!(loaded::<HeadAsset>(world), 2);
 

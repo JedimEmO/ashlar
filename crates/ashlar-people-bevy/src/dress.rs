@@ -761,9 +761,11 @@ fn spawn_body(
             leveled,
         )
     });
+    let mut shaped_parts = Vec::new();
     if let Some(drawn) = &drawn {
         face = drawn.face.or(face);
         eyelash_entity = drawn.lashes.or(eyelash_entity);
+        shaped_parts.clone_from(&drawn.shaped);
         shown.extend(drawn.shown.iter().copied());
     }
     let levels = leveled.then(|| {
@@ -784,6 +786,7 @@ fn spawn_body(
             morph_names: head
                 .map(|(head, _)| head.morph_names.clone())
                 .unwrap_or_default(),
+            shaped_parts,
         },
     ));
     Wearing {
@@ -811,6 +814,8 @@ struct DrawnHead {
     face: Option<Entity>,
     /// The lashes.
     lashes: Option<Entity>,
+    /// The other parts with shapes, and the names of their shapes.
+    shaped: Vec<(Entity, Vec<String>)>,
     /// The cuts of hair, and when each is shown.
     shown: Vec<(Entity, Shown)>,
 }
@@ -829,10 +834,11 @@ fn spawn_head(
         parts: Vec::new(),
         face: None,
         lashes: None,
+        shaped: Vec::new(),
         shown: Vec::new(),
     };
     let skins = head.skin.iter().filter_map(|(part, mesh, triangles)| {
-        skin.map(|material| (part, mesh, *triangles, material))
+        skin.map(|material| (part, mesh, *triangles, material, &[][..]))
     });
     let parts = head.parts.iter().map(|drawable| {
         (
@@ -840,9 +846,10 @@ fn spawn_head(
             &drawable.mesh,
             drawable.triangles,
             &drawable.material,
+            &drawable.shapes[..],
         )
     });
-    for (part, mesh, triangles, material) in skins.chain(parts) {
+    for (part, mesh, triangles, material, shapes) in skins.chain(parts) {
         let entity = spawn_part(
             commands,
             (part, mesh, triangles),
@@ -855,6 +862,9 @@ fn spawn_head(
         match part.role {
             PartRole::Body => drawn.face = Some(entity),
             PartRole::Lashes => drawn.lashes = Some(entity),
+            PartRole::Other if part.morph_weights > 0 && !shapes.is_empty() => {
+                drawn.shaped.push((entity, shapes.to_vec()));
+            }
             PartRole::Other => {}
         }
         if part.shown != Shown::Always {
@@ -961,6 +971,7 @@ pub(crate) fn swap_heads(
         person.body_entity = drawn.face.unwrap_or(root);
         person.eyelash_entity = drawn.lashes;
         person.morph_names.clone_from(&head.morph_names);
+        person.shaped_parts.clone_from(&drawn.shaped);
         wearing.shown.extend(drawn.shown.iter().copied());
         wearing.head_parts = drawn.parts;
         wearing.drawn_head = wanted;

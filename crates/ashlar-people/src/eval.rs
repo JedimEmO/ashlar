@@ -764,11 +764,11 @@ fn generate(
         material: skin_material,
     };
 
-    // 9. Build auxiliary anatomical submeshes (teeth, tongue).
+    // 9. Build auxiliary anatomical submeshes (teeth, tongue), with the shapes that move them.
     let aux_meshes: Vec<BakedMesh> = pack
         .aux_submeshes
         .iter()
-        .map(|aux| build_aux_mesh(aux, cm, &deformed, &skeleton))
+        .map(|aux| build_aux_mesh(aux, pack, &deformed, &skeleton, height_scale))
         .collect();
 
     Ok(GeneratedCharacter {
@@ -785,12 +785,18 @@ fn generate(
     })
 }
 
+/// The least a shape must move a part of the mouth to be kept on it, in metres. The
+/// pack's `mouthFunnel` moves the front teeth by a tenth of a millimetre.
+const AUX_SHAPE_LEAST_M: f32 = 0.0005;
+
 fn build_aux_mesh(
     aux: &AuxSubmeshTemplate,
-    cm: &crate::pack::CanonicalMesh,
+    pack: &BodyPack,
     deformed: &[Vec3],
     skeleton: &FittedSkeleton,
+    height_scale: f32,
 ) -> BakedMesh {
+    let cm = &pack.mesh;
     let head_bone = skeleton.find_any_bone(&["head", "neck_01"]).unwrap_or(0);
     let mut remap: Vec<Option<u32>> = vec![None; deformed.len()];
     let mut positions = Vec::new();
@@ -840,6 +846,9 @@ fn build_aux_mesh(
 
     let normals = compute_smooth_normals(&positions, &indices);
     let tangents = compute_mikktspace_tangents(&positions, &normals, &uvs, &indices);
+
+    let morph_targets = aux_shapes(pack, &remap, &positions, &normals, &indices, height_scale);
+
     let fallback = if aux.name.contains("teeth") {
         PbrFallback {
             base_color: [0.84, 0.80, 0.72, 1.0],
@@ -869,9 +878,57 @@ fn build_aux_mesh(
         indices,
         joint_indices,
         joint_weights,
-        morph_targets: Vec::new(),
+        morph_targets,
         material: MaterialBinding::new(aux.material_key.clone(), fallback),
     }
+}
+
+/// The pack's shapes on a part of the mouth whose vertices are `remap`'s: the lower teeth
+/// and the tongue drop with the jaw, and the upper teeth stay with the skull. They are
+/// scaled as the skin's are, and a shape that moves the part by less than
+/// [`AUX_SHAPE_LEAST_M`] is left off it.
+fn aux_shapes(
+    pack: &BodyPack,
+    remap: &[Option<u32>],
+    positions: &[Vec3],
+    normals: &[Vec3],
+    indices: &[u32],
+    height_scale: f32,
+) -> Vec<RuntimeMorphTarget> {
+    let mut morph_targets = Vec::new();
+    for morph in &pack.morphs {
+        if morph.category == MorphCategory::Identity {
+            continue;
+        }
+        let mut position_deltas = vec![Vec3::ZERO; positions.len()];
+        let mut most = 0.0_f32;
+        for &delta in &morph.deltas {
+            if let Some(Some(vertex)) = remap.get(delta.vertex as usize) {
+                let moved = morph.decode_delta(delta) * height_scale;
+                most = most.max(moved.length());
+                position_deltas[*vertex as usize] = moved;
+            }
+        }
+        if most < AUX_SHAPE_LEAST_M {
+            continue;
+        }
+        let moved: Vec<Vec3> = positions
+            .iter()
+            .zip(&position_deltas)
+            .map(|(&p, &d)| p + d)
+            .collect();
+        let normal_deltas = compute_smooth_normals(&moved, indices)
+            .iter()
+            .zip(normals)
+            .map(|(&after, &before)| after - before)
+            .collect();
+        morph_targets.push(RuntimeMorphTarget {
+            name: morph.name.clone(),
+            position_deltas,
+            normal_deltas,
+        });
+    }
+    morph_targets
 }
 
 fn fit_eye(tpl: &EyeTemplate, deformed: &[Vec3]) -> EyeAnchor {
@@ -1622,7 +1679,7 @@ mod tests {
     }
 
     /// The pack the game cooks people from, where it has been made. It is not in the
-    /// repository; without it the tests that need its seams say so and pass.
+    /// repository; without it the tests that need its teeth and its seams say so and pass.
     fn canonical_pack() -> Option<BodyPack> {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../assets/people/canonical.bodypack");
@@ -1633,6 +1690,85 @@ mod tests {
                 None
             }
             Err(err) => panic!("reading the pack: {err}"),
+        }
+    }
+
+    /// Each of `shape`'s position deltas on `mesh`, by vertex, or zero where it has none.
+    fn moved_by(mesh: &BakedMesh, shape: &str) -> Vec<Vec3> {
+        mesh.morph_targets
+            .iter()
+            .find(|target| target.name == shape)
+            .map_or_else(
+                || vec![Vec3::ZERO; mesh.positions.len()],
+                |target| target.position_deltas.clone(),
+            )
+    }
+
+    #[test]
+    fn the_lower_teeth_and_the_tongue_drop_with_the_jaw_and_the_upper_teeth_stay() {
+        let Some(pack) = canonical_pack() else {
+            return;
+        };
+        let body = CharacterSpec::default();
+        let mut head = CharacterSpec::random(23);
+        head.phenotype.sex = -0.8;
+        for character in [
+            generate_character(&pack, &body, BodyRegionMask::NONE).expect("bakes"),
+            generate_character_with_head(&pack, &body, &head, BodyRegionMask::NONE).expect("bakes"),
+        ] {
+            let skin = &character.body_mesh;
+            let skin_jaw = moved_by(skin, "jawOpen");
+            let nearest_skin = |p: Vec3| {
+                (0..skin.positions.len())
+                    .min_by(|&a, &b| {
+                        skin.positions[a]
+                            .distance_squared(p)
+                            .total_cmp(&skin.positions[b].distance_squared(p))
+                    })
+                    .expect("the skin has vertices")
+            };
+            for part in &character.aux_meshes {
+                let jaw = moved_by(part, "jawOpen");
+                let (moved, still): (Vec<usize>, Vec<usize>) =
+                    (0..jaw.len()).partition(|&v| jaw[v].length() > 1e-4);
+                if part.name.contains("teeth") {
+                    // The lower row moves and the upper does not.
+                    assert!(
+                        moved.len() * 3 > jaw.len() && still.len() * 3 > jaw.len(),
+                        "{}: {} of {} move",
+                        part.name,
+                        moved.len(),
+                        jaw.len()
+                    );
+                    let height = |row: &[usize]| {
+                        row.iter().map(|&v| part.positions[v].y).sum::<f32>() / row.len() as f32
+                    };
+                    assert!(
+                        height(&moved) + 0.005 < height(&still),
+                        "the teeth that move are the lower row"
+                    );
+                } else {
+                    assert_eq!(still.len(), 0, "the whole tongue moves with the jaw");
+                }
+                // By about what the skin nearest them moves, for most of them: the tips
+                // of the lower teeth are nearest the upper lip, which stays.
+                let mut ratios: Vec<f32> = moved
+                    .iter()
+                    .map(|&v| {
+                        let near = skin_jaw[nearest_skin(part.positions[v])].length();
+                        jaw[v].length() / near.max(1e-4)
+                    })
+                    .collect();
+                ratios.sort_by(f32::total_cmp);
+                let ratio = ratios[ratios.len() / 2];
+                assert!(
+                    (0.6..=1.6).contains(&ratio),
+                    "{} moves {ratio:.2} times what the skin nearest it does",
+                    part.name
+                );
+                let down = moved.iter().map(|&v| jaw[v].y).sum::<f32>() / moved.len() as f32;
+                assert!(down < -0.005, "{} drops {down} m", part.name);
+            }
         }
     }
 
