@@ -16,9 +16,11 @@
 //!
 //! Nothing here is ever reached by a walker, so no piece has a collider.
 //! What must read from a viewport at any distance, the wings' cells and the
-//! shuttle's hull, is `far`; the longerons are kept through the first
-//! level and the battens and diagonals at level 0 only, since a few
-//! centimetres of lattice is under a pixel past about 30 m and shimmers.
+//! shuttle's hull, is `far`, and so are the truss's longerons. The battens
+//! and diagonals are a tenth of a metre or more, two pixels at the fifty
+//! metres a viewport sees the far arm from, and are kept through the first
+//! level, so the truss reads as a lattice and not as four lines out to a
+//! few hundred metres.
 
 use std::f64::consts::{FRAC_PI_2, TAU};
 
@@ -31,22 +33,26 @@ use glam::{DQuat, DVec3};
 use super::{bevelled, boxed, tuned};
 
 /// Slot to material key for the exterior's own slots.
-pub const SLOTS: [(&str, &str); 6] = [
+pub const SLOTS: [(&str, &str); 9] = [
     ("truss", "station:truss"),
     ("solar", "station:solar"),
     ("radiator", "station:radiator"),
     ("dish", "station:dish"),
     ("shuttle", "station:shuttle-hull"),
     ("cockpit", "station:cockpit-glass"),
+    ("tank", "station:tank"),
+    ("flood-lens", "station:flood-lens"),
+    ("beacon-white", "station:beacon-white"),
 ];
-/// The main truss's square section, metres.
-pub const TRUSS: f64 = 1.2;
+/// The main truss's square section, metres: wide enough that its lattice is
+/// a few pixels across at a hundred metres.
+pub const TRUSS: f64 = 1.8;
 /// Its bay, the pitch of its battens.
-pub const TRUSS_BAY: f64 = 1.6;
-/// A truss segment's length: five bays.
-pub const SEGMENT: f64 = 8.0;
+pub const TRUSS_BAY: f64 = 1.8;
+/// A truss segment's length: nine bays.
+pub const SEGMENT: f64 = 16.2;
 /// A solar wing's length along its hinge and its width out from it.
-pub const WING: [f64; 2] = [16.0, 4.0];
+pub const WING: [f64; 2] = [18.0, 5.0];
 /// How far the wing's cells start out from the hinge.
 pub const WING_ROOT: f64 = 0.8;
 /// A radiator's length along the truss and how far it hangs.
@@ -99,7 +105,7 @@ fn towards(a: [f64; 3], b: [f64; 3], by: f64) -> [f64; 3] {
 /// What the part refuses.
 pub fn truss(id: &str, length: f64, section: f64, bay: f64) -> Result<Part, ValidationError> {
     let member = (section * 0.085).max(0.04);
-    let thin = member * 0.65;
+    let thin = member * 0.62;
     let h = section * 0.5 - member * 0.5;
     let corners = [[-h, -h], [h, -h], [h, h], [-h, h]];
     let longerons = Geometry::union_all(corners.map(|[x, y]| {
@@ -134,9 +140,9 @@ pub fn truss(id: &str, length: f64, section: f64, bay: f64) -> Result<Part, Vali
     ]);
     let along = Pose::at([0.0, 0.0, step]);
     Part::builder(id)
-        .element(Element::new("longerons", longerons, "truss").lod_size(1.0))
-        .element(Element::new("battens", frame.arrayed(bays, along), "truss").lod_size(0.0))
-        .element(Element::new("diagonals", diagonals.arrayed(bays, along), "truss").lod_size(0.0))
+        .element(Element::new("longerons", longerons, "truss").far())
+        .element(Element::new("battens", frame.arrayed(bays, along), "truss").lod_size(1.0))
+        .element(Element::new("diagonals", diagonals.arrayed(bays, along), "truss").lod_size(1.0))
         .collated()
         .build()
 }
@@ -336,15 +342,23 @@ pub fn solar_wing(id: &str) -> Result<Part, ValidationError> {
     let cells = Geometry::union_all([cell(inner), cell(middle)]);
     let barrel = Geometry::cylinder(0.26, 1.44, 16)
         .placed(Pose::at([-0.72, 0.0, 0.0]).rotated(DQuat::from_rotation_z(-FRAC_PI_2)));
+    // A spar under the middle beam the whole length, and stays from the
+    // barrel to its ends, so the wing has a depth to it edge on.
+    let spar = Geometry::union_all([
+        boxed([-half, -0.46, middle - 0.14], [half, -beam, middle + 0.14]),
+        strut([-0.6, -0.1, 0.25], [-half + 0.4, -0.3, middle], 0.08),
+        strut([0.6, -0.1, 0.25], [half - 0.4, -0.3, middle], 0.08),
+    ]);
     let yoke = Geometry::union_all([
         strut([-0.45, 0.0, 0.2], [-0.45, 0.0, inner - beam], 0.12),
         strut([0.45, 0.0, 0.2], [0.45, 0.0, inner - beam], 0.12),
+        spar,
     ]);
     Part::builder(id)
         .element(Element::new("cells", cells, "solar").far())
         .element(Element::new("backing", backing, "dark").far())
         .element(Element::new("frame", beams, "truss").far())
-        .element(Element::new("barrel", barrel, "rib").far())
+        .element(Element::new("barrel", barrel, "truss").far())
         .element(Element::new("yoke", yoke, "truss").far())
         .collated()
         .build()
@@ -364,18 +378,18 @@ pub fn radiator(id: &str) -> Result<Part, ValidationError> {
     let gap = 0.1;
     let width = (length - gap * f64::from(panels - 1)) / f64::from(panels);
     let top = -0.22;
-    let panel = boxed([-0.025, top - drop + 0.2, 0.0], [0.025, top, width]);
+    let panel = bevelled([-0.045, top - drop + 0.2, 0.0], [0.045, top, width], 0.02);
     let pitch = Pose::at([0.0, 0.0, width + gap]);
     let pipes_per = 8;
     let pipe_step = width / f64::from(pipes_per);
     let pipe = Geometry::union_all([-1.0, 1.0].map(|side: f64| {
         boxed(
             [
-                side * 0.02 - 0.015,
+                side * 0.05 - 0.015,
                 top - drop + 0.25,
                 pipe_step * 0.5 - 0.015,
             ],
-            [side * 0.02 + 0.015, top - 0.05, pipe_step * 0.5 + 0.015],
+            [side * 0.05 + 0.015, top - 0.05, pipe_step * 0.5 + 0.015],
         )
     }))
     .arrayed(pipes_per, Pose::at([0.0, 0.0, pipe_step]));
@@ -408,8 +422,8 @@ pub fn radiator(id: &str) -> Result<Part, ValidationError> {
             "radiator",
         ))
         .element(Element::new("pipes", pipe.arrayed(panels, pitch), "radiator").lod_size(1.0))
-        .element(Element::new("header", header, "pipe-yellow").lod_size(1.0))
-        .element(Element::new("hangers", hangers, "rib").lod_size(1.0))
+        .element(Element::new("header", header, "pipe-yellow").lod_size(0.0))
+        .element(Element::new("hangers", hangers, "rib").lod_size(0.0))
         .element(Element::new("arm", arm, "truss").lod_size(1.0))
         .collated()
         .build()
@@ -464,7 +478,7 @@ pub fn dish(id: &str) -> Result<Part, ValidationError> {
     ]);
     Part::builder(id)
         .element(Element::new("shell", shell, "dish").far())
-        .element(Element::new("feed", feed, "dark"))
+        .element(Element::new("feed", feed, "dark").lod_size(0.0))
         .element(Element::new("struts", struts, "truss").lod_size(1.0))
         .element(Element::new("ribs", ribs, "truss").lod_size(1.0))
         .element(Element::new("hub", hub, "rib"))
@@ -640,6 +654,155 @@ pub fn shuttle(id: &str) -> Result<Part, ValidationError> {
         .build()
 }
 
+/// Pressure tanks `length` along `+X` and `radius` round, one with its
+/// west end at each of `at` (`[x, z]`) on `y = 0`, its axis `radius` and a
+/// saddle's height over it: a cylinder with domed ends, two saddles
+/// standing on `y = 0`, a band round each and a valve block on top. One
+/// part carries every tank of a group, so a level draws them as a piece a
+/// material.
+///
+/// # Errors
+///
+/// What the part refuses.
+pub fn tanks(id: &str, radius: f64, length: f64, at: &[[f64; 2]]) -> Result<Part, ValidationError> {
+    let saddle = 0.3;
+    let axis = saddle + radius;
+    let rings = 6;
+    let straight = (length - 2.0 * radius).max(0.0);
+    // The profile in `[radius, height]` up `+Y`: a dome, the straight and a
+    // dome, revolved and laid along `+X`.
+    let mut profile = vec![[0.0, 0.0]];
+    for k in 1..=rings {
+        let a = FRAC_PI_2 * f64::from(k) / f64::from(rings);
+        profile.push([radius * a.sin(), radius * (1.0 - a.cos())]);
+    }
+    for k in (0..rings).rev() {
+        let a = FRAC_PI_2 * f64::from(k) / f64::from(rings);
+        profile.push([radius * a.sin(), radius + straight + radius * a.cos()]);
+    }
+    let lay = DQuat::from_rotation_z(-FRAC_PI_2);
+    let stations = [length * 0.25, length * 0.75];
+    let (mut bodies, mut saddles, mut bands, mut valves) = (vec![], vec![], vec![], vec![]);
+    for [x0, z0] in at {
+        let (x0, z0) = (*x0, *z0);
+        bodies.push(
+            Geometry::revolve(profile.clone(), 24).placed(Pose::at([x0, axis, z0]).rotated(lay)),
+        );
+        for x in stations.map(|x| x0 + x) {
+            saddles.push(boxed(
+                [x - 0.15, 0.0, z0 - radius * 0.8],
+                [x + 0.15, axis - radius * 0.5, z0 + radius * 0.8],
+            ));
+            bands.push(
+                Geometry::cylinder(radius + 0.025, 0.1, 24)
+                    .placed(Pose::at([x - 0.05, axis, z0]).rotated(lay)),
+            );
+        }
+        let mid = x0 + length * 0.5;
+        valves.push(boxed(
+            [mid - 0.15, axis + radius - 0.05, z0 - 0.15],
+            [mid + 0.15, axis + radius + 0.2, z0 + 0.15],
+        ));
+        valves.push(Geometry::cylinder(0.05, 0.3, 8).placed(Pose::at([
+            mid,
+            axis + radius + 0.2,
+            z0,
+        ])));
+    }
+    Part::builder(id)
+        .element(Element::new("bodies", joined(bodies), "tank").far())
+        .element(Element::new("saddles", joined(saddles), "rib").lod_size(1.0))
+        .element(Element::new("bands", joined(bands), "dark").lod_size(0.0))
+        .element(Element::new("valves", joined(valves), "pipe-yellow").lod_size(0.0))
+        .collated()
+        .build()
+}
+
+/// One solid of `solids`, joined if there are more.
+fn joined(mut solids: Vec<Geometry>) -> Geometry {
+    if solids.len() == 1 {
+        solids.remove(0)
+    } else {
+        Geometry::union_all(solids)
+    }
+}
+
+/// Whip antennas `height` tall, one on a base box standing on `y = 0` at
+/// each of `at` (`[x, z]`), each with a red light at its tip.
+///
+/// # Errors
+///
+/// What the part refuses.
+pub fn whips(id: &str, height: f64, at: &[[f64; 2]]) -> Result<Part, ValidationError> {
+    let base = joined(
+        at.iter()
+            .map(|[x, z]| bevelled([x - 0.18, 0.0, z - 0.18], [x + 0.18, 0.3, z + 0.18], 0.03))
+            .collect(),
+    );
+    let whip = joined(
+        at.iter()
+            .map(|[x, z]| Geometry::cylinder(0.03, height - 0.3, 6).placed(Pose::at([*x, 0.3, *z])))
+            .collect(),
+    );
+    let tips = joined(
+        at.iter()
+            .map(|[x, z]| Geometry::ball(0.08, 4).placed(Pose::at([*x, height + 0.05, *z])))
+            .collect(),
+    );
+    Part::builder(id)
+        .element(Element::new("bases", base, "rib"))
+        .element(Element::new("whips", whip, "rib").lod_size(1.0))
+        .element(Element::new("tips", tips, "lamp-red").lod_size(1.0))
+        .collated()
+        .build()
+}
+
+/// A floodlight: a lamp head whose lens is at the origin facing `+Z`, and
+/// a stub [`FLOOD_STUB`] back along `-Z` for a boom to meet. The game hangs
+/// the light at the lens.
+///
+/// # Errors
+///
+/// What the part refuses.
+pub fn flood(id: &str) -> Result<Part, ValidationError> {
+    let head = bevelled([-0.3, -0.2, -0.32], [0.3, 0.2, -0.02], 0.04);
+    let lens = boxed([-0.25, -0.15, -0.03], [0.25, 0.15, 0.0]);
+    let stub = boxed([-0.06, -0.06, -FLOOD_STUB], [0.06, 0.06, -0.3]);
+    Part::builder(id)
+        .element(Element::new("head", head, "rib").lod_size(0.0))
+        .element(Element::new("lens", lens, "flood-lens").lod_size(1.0))
+        .element(Element::new("stub", stub, "truss").lod_size(0.0))
+        .collated()
+        .build()
+}
+
+/// How far behind its lens a floodlight's stub ends.
+pub const FLOOD_STUB: f64 = 0.62;
+
+/// Running lights: a small dome on a stub standing on each of `at`, their
+/// lenses in `slot`. One part carries every light of one colour.
+///
+/// # Errors
+///
+/// What the part refuses.
+pub fn running_lights(id: &str, slot: &str, at: &[[f64; 3]]) -> Result<Part, ValidationError> {
+    let stubs = joined(
+        at.iter()
+            .map(|p| Geometry::cylinder(0.06, 0.15, 8).placed(Pose::at(*p)))
+            .collect(),
+    );
+    let lenses = joined(
+        at.iter()
+            .map(|[x, y, z]| Geometry::ball(0.12, 4).placed(Pose::at([*x, y + 0.2, *z])))
+            .collect(),
+    );
+    Part::builder(id)
+        .element(Element::new("stubs", stubs, "rib"))
+        .element(Element::new("lenses", lenses, slot).lod_size(1.0))
+        .collated()
+        .build()
+}
+
 /// The pieces of [`pieces`] that wear the kit's palette alone.
 ///
 /// # Errors
@@ -669,12 +832,21 @@ pub fn pieces() -> Result<Vec<Part>, ValidationError> {
         docking_ring("station:docking-ring", [3.3, 3.85], 0.3)?,
         docking_port("station:docking-port")?,
         shuttle("station:shuttle")?,
+        tanks("station:tanks", 0.7, 4.2, &[[0.0, 0.0], [0.0, 2.0]])?,
+        whips("station:whips", 3.0, &[[0.0, 0.0], [0.0, 7.2]])?,
+        flood("station:flood")?,
+        running_lights(
+            "station:running-white",
+            "beacon-white",
+            &[[0.0; 3], [3.0, 0.0, 0.0]],
+        )?,
     ])
 }
 
 /// The truss's pale paint, the wings' dark blue cells, the radiators'
 /// white enamel, the dish's white, the shuttle's pale composite hull and its
-/// cockpit glass lit from inside.
+/// cockpit glass lit from inside, the tanks' cream insulation paint, a
+/// floodlight's lens and a white running light.
 #[must_use]
 pub fn materials() -> Vec<(String, MaterialDefinition)> {
     use ParamValue::{Color, Float};
@@ -683,6 +855,10 @@ pub fn materials() -> Vec<(String, MaterialDefinition)> {
         &[("color", Color([0.04, 0.06, 0.14])), ("wear", Float(0.05))],
     );
     solar.roughness = 0.35;
+    let mut flood = super::base().materials["library:emissive-strip"].clone();
+    flood.emissive = [60.0, 58.0, 52.0];
+    let mut beacon = super::base().materials["library:emissive-strip"].clone();
+    beacon.emissive = [40.0, 40.0, 40.0];
     let mut cockpit = super::base().materials["library:office-window"].clone();
     cockpit.base_color = [0.1, 0.13, 0.16];
     cockpit.emissive = [0.35, 0.6, 0.75];
@@ -717,5 +893,14 @@ pub fn materials() -> Vec<(String, MaterialDefinition)> {
             ),
         ),
         ("station:cockpit-glass".to_owned(), cockpit),
+        (
+            "station:tank".to_owned(),
+            tuned(
+                "library:painted-metal",
+                &[("color", Color([0.72, 0.7, 0.64])), ("wear", Float(0.18))],
+            ),
+        ),
+        ("station:flood-lens".to_owned(), flood),
+        ("station:beacon-white".to_owned(), beacon),
     ]
 }

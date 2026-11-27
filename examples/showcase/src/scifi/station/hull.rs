@@ -124,15 +124,35 @@ pub fn hull(id: &str, plates: &[Plate], openings: &[Opening]) -> Result<Part, Va
     part.build()
 }
 
-/// The hull's plating.
+/// A lit room's light through a viewport, seen from outside, linear:
+/// what [`materials`] gives `station:window-lit` to glow with by day. It
+/// is about what the room seen through the pane comes to from outside, at
+/// the outside's exposure, a little brighter so the pane reads as lit.
+pub const WINDOW_LIT: [f32; 3] = [4.0, 4.4, 4.8];
+
+/// The hull's plating; the skin's panels over the walls, a shade paler and
+/// less worn; and the glow of a viewport seen from far off.
 #[must_use]
 pub fn materials() -> Vec<(String, MaterialDefinition)> {
     use ParamValue::{Color, Float};
-    vec![(
-        "station:hull".to_owned(),
-        tuned(
-            "library:hull-plating",
-            &[("color", Color([0.55, 0.56, 0.58])), ("wear", Float(0.3))],
+    let mut lit = super::base().materials["library:emissive-strip"].clone();
+    lit.base_color = [0.05, 0.05, 0.05];
+    lit.emissive = WINDOW_LIT;
+    vec![
+        (
+            "station:hull".to_owned(),
+            tuned(
+                "library:hull-plating",
+                &[("color", Color([0.55, 0.56, 0.58])), ("wear", Float(0.3))],
+            ),
         ),
-    )]
+        (
+            "station:hull-panel".to_owned(),
+            tuned(
+                "library:hull-plating",
+                &[("color", Color([0.66, 0.67, 0.68])), ("wear", Float(0.22))],
+            ),
+        ),
+        ("station:window-lit".to_owned(), lit),
+    ]
 }
