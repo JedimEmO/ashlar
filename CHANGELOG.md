@@ -12,6 +12,17 @@ been released yet, so this section is the whole story so far.
 
 ### Added
 
+- **A crew** (2026-11-27, ADR 0032). Breaking changes first.
+  - Changed: `ashlar_people_life::Village` has `keep_right`, `ashlar_people_life_bevy::OpenDoorsPlugin` has `passes`, and `ashlar_people_wardrobe::JacketPattern` has `collar_m`, `yoke`, `pockets`, `boards` and `over_m`. A struct literal must give them; a village file without `keep_right` reads as before, with the lanes 0.9 m from the way.
+  - Changed: `Activity`, `EquipmentSlot`, `TorsoStyle`, `LegStyle`, `BeltStyle`, `FootwearStyle`, `ArmorStyle`, `ClosureCut`, `OutfitPreset` and `Role` have new variants; an exhaustive match must take them.
+  - The wardrobe cuts a work suit, `TorsoStyle::Jumpsuit` and `LegStyle::Coverall`, zipped, with a yoke, collar and cuffs in the facing's colour and patch pockets; `EquipmentSlot::Outer` holds a coat, `outer:lab_coat`, a jacket with shoulder boards, `outer:duty_jacket`, or a strap harness, `outer:harness`, cut over it; `BeltStyle::Webbing` and `ToolBelt`, `FootwearStyle::DeckBoots` and `ArmorStyle::WorkGloves`. Presets `CrewJumpsuit`, `CrewHarness`, `CrewLabCoat` and `CrewDutyJacket`.
+  - The skin library has `cloth:ripstop`, `cloth:webbing`, `cloth:coated` and `polymer:rubber`, `polymer:boots` and `polymer:gloves`.
+  - `ashlar_people_cast::Role::CREW`: seven crew roles in four `Department`s, each a colour.
+  - `ashlar_people_life::Activity` has `Operate`, `Adjust`, `Mend`, `Inspect`, `Read`, `Tend`, `Cook` and `Dine`, a meal others can see, with their clips in `clips_for`.
+  - Six takes from ARDY: `console`, `panel`, `read-pad`, `inspect-up`, `crouch-panel` and `tend-rack`, each ending within 0.049 m of `idle`'s pose.
+  - The showcase's `scifi:hand-tool`: a datapad, a scanner, a torque driver and a sample tray.
+  - The template's station has a crew of eight on five bodies, cooked into `station/people`, whose village the content step writes from the station's sections; five hand tools lie in its sections; `integration-content diary --place station`; the game stands people on the station's deck, and its tour has seven stills with the crew in them.
+
 - **The ends of a walk, a tool in the hand and a scene's ground** (2026-11-27, ADR 0031). Breaking changes first.
   - Changed: `ashlar_people_scene::Stage::ground` and `ashlar_people_scene_bevy::SceneStage::ground` return `Ground`, which is `At(height)`, `Level` or `Unknown`, where they returned `Option<f32>` and meant both level ground and ground not known by `None`. A stage that returned `Some(height)` returns `Ground::At(height)`; one that returned `None` because it has no heights returns `Ground::Level`, the default; one that returned `None` because the ground had not loaded returns `Ground::Unknown`.
   - Changed: `ashlar_people_anim::Retarget` has `shift`, and `Take` has `follows`. A struct literal of `Retarget` must give `shift`; a sidecar without `follows` reads as before.

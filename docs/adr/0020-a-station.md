@@ -1,6 +1,8 @@
 # ADR 0020: A station
 
 Status: accepted, 2026-11-22.
+Amended 2026-11-27 by ADR 0032: the station has a crew of eight, the "crew you can meet" this record left out,
+on a day planned from its floorplans; its sections carry five hand tools, and its near chunk 2,951 pieces and 255 loose things.
 
 ## Context
 
