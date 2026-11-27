@@ -1,7 +1,7 @@
 //! A skeleton measured for animation.
 
-use ashlar_people::FittedSkeleton;
-use glam::Vec3;
+use ashlar_people::{FittedSkeleton, cooked::CookedBone};
+use glam::{Quat, Vec3};
 
 /// Left or right.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,7 +25,7 @@ impl Side {
         }
     }
 
-    const fn index(self) -> usize {
+    pub(crate) const fn index(self) -> usize {
         match self {
             Self::Left => 0,
             Self::Right => 1,
@@ -79,7 +79,45 @@ impl Rig {
     /// Measures a skeleton, or returns `None` when it lacks a pelvis, an arm or a leg.
     #[must_use]
     pub fn new(skeleton: &FittedSkeleton) -> Option<Self> {
-        let names: Vec<String> = skeleton.bones.iter().map(|b| b.name.clone()).collect();
+        Self::from_parts(
+            skeleton.bones.iter().map(|b| b.name.clone()).collect(),
+            skeleton
+                .bones
+                .iter()
+                .map(|b| b.parent.map(usize::from))
+                .collect(),
+            skeleton.bones.iter().map(|b| b.world_position).collect(),
+        )
+    }
+
+    /// Measures a cooked skeleton, its bones parents before children, or returns `None`
+    /// when it lacks a pelvis, an arm or a leg, or a bone's parent comes after it.
+    #[must_use]
+    pub fn from_cooked(bones: &[CookedBone]) -> Option<Self> {
+        let mut placed: Vec<(Vec3, Quat)> = Vec::with_capacity(bones.len());
+        for (index, bone) in bones.iter().enumerate() {
+            let (at, turned) = match bone.parent.map(usize::from) {
+                Some(parent) if parent < index => placed[parent],
+                Some(_) => return None,
+                None => (Vec3::ZERO, Quat::IDENTITY),
+            };
+            placed.push((
+                at + turned * Vec3::from_array(bone.translation),
+                turned * Quat::from_array(bone.rotation),
+            ));
+        }
+        Self::from_parts(
+            bones.iter().map(|b| b.name.clone()).collect(),
+            bones.iter().map(|b| b.parent.map(usize::from)).collect(),
+            placed.into_iter().map(|(at, _)| at).collect(),
+        )
+    }
+
+    fn from_parts(
+        names: Vec<String>,
+        parents: Vec<Option<usize>>,
+        bind: Vec<Vec3>,
+    ) -> Option<Self> {
         let find = |options: &[&str]| names.iter().position(|n| options.contains(&n.as_str()));
         let sided = |bases: &[&str], side: Side| {
             names.iter().position(|n| {
@@ -120,12 +158,8 @@ impl Rig {
             ],
             arms: [arm(Side::Left)?, arm(Side::Right)?],
             legs: [leg(Side::Left)?, leg(Side::Right)?],
-            parents: skeleton
-                .bones
-                .iter()
-                .map(|b| b.parent.map(usize::from))
-                .collect(),
-            bind: skeleton.bones.iter().map(|b| b.world_position).collect(),
+            parents,
+            bind,
             names,
         })
     }

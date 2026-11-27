@@ -814,6 +814,12 @@ fn spawn_body(
         levels
     });
     let mut person = commands.entity(root);
+    if let Some(feet) = &body.feet {
+        person.insert((
+            crate::PersonRig(feet.rig.clone()),
+            crate::PersonFeet::of(feet),
+        ));
+    }
     person.insert((
         PersonClips(body.clips.clone()),
         PersonAnimation::default(),

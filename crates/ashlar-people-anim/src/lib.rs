@@ -22,6 +22,7 @@
               each one is to be checked and given its own reason, and until then the crate says so"
 )]
 mod clip;
+pub mod feet;
 mod gait;
 mod loops;
 mod motion;
@@ -32,6 +33,7 @@ mod rig;
 pub mod stand;
 
 pub use clip::{Clip, ClipSet, FRAMES_PER_SECOND};
+pub use feet::{Contacts, FootLock};
 pub use gait::Gait;
 pub use loops::{LoopWindow, find_loop};
 pub use motion::{Frame, JOINTS, Joint, Motion, MotionError};

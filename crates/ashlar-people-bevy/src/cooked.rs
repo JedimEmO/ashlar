@@ -17,7 +17,9 @@ use ashlar_people::{
         MapEncoding, MaterialKind, PERSON_EXTENSION, PersonRecipe, Shown,
     },
 };
-use ashlar_people_anim::{Clip, ClipSet, Pose};
+use std::{collections::BTreeMap, sync::Arc};
+
+use ashlar_people_anim::{self as anim, Clip, ClipSet, Pose};
 use bevy::{
     asset::{AssetLoader, LoadContext, ParseAssetPathError, RenderAssetUsages, io::Reader},
     ecs::system::SystemParam,
@@ -68,6 +70,35 @@ pub struct BodyAsset {
     /// The base colour of the body's own skin, linear, which its pieces past street
     /// detail are coloured in.
     pub(crate) skin_base: Vec3,
+    /// The skeleton measured, and which feet each clip has down, for holding them there.
+    /// `None` for a skeleton with no pelvis, arms or legs to measure.
+    pub(crate) feet: Option<Arc<BodyFeet>>,
+}
+
+/// A body's skeleton measured for its feet, and which feet each of its clips has down.
+#[derive(Debug)]
+pub struct BodyFeet {
+    /// The skeleton, measured.
+    pub rig: anim::Rig,
+    /// Each clip's feet, by the clip's name.
+    pub contacts: Arc<BTreeMap<String, anim::Contacts>>,
+}
+
+impl BodyFeet {
+    /// Measures `bones` and works out the feet of each of `clips`.
+    #[must_use]
+    pub fn of(bones: &[CookedBone], clips: &ClipSet) -> Option<Self> {
+        let rig = anim::Rig::from_cooked(bones)?;
+        let contacts = clips
+            .clips()
+            .iter()
+            .map(|clip| (clip.name.clone(), anim::Contacts::of(&rig, clip)))
+            .collect();
+        Some(Self {
+            rig,
+            contacts: Arc::new(contacts),
+        })
+    }
 }
 
 impl BodyAsset {
@@ -283,7 +314,9 @@ impl AssetLoader for BodyLoader {
                 let [r, g, b, _] = material.base.base_color;
                 Vec3::new(r, g, b)
             });
+        let feet = BodyFeet::of(&body.bones, &clips).map(Arc::new);
         Ok(BodyAsset {
+            feet,
             parts: drawables(body.drawn, context),
             bones: body.bones,
             sockets: body.sockets,

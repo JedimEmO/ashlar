@@ -62,8 +62,8 @@ use bevy::{
     shader::ShaderRef,
 };
 pub use cooked::{
-    BodyAsset, BodyLoader, GarmentAsset, GarmentLoader, HeadAsset, HeadLoader, PeopleStores,
-    PersonAsset, PersonLoadError, PersonLoader, clip_of, cooked_clip, standard_of,
+    BodyAsset, BodyFeet, BodyLoader, GarmentAsset, GarmentLoader, HeadAsset, HeadLoader,
+    PeopleStores, PersonAsset, PersonLoadError, PersonLoader, clip_of, cooked_clip, standard_of,
 };
 pub use distant::DistantMaterial;
 pub use dress::{
@@ -352,6 +352,39 @@ pub struct PersonRig(pub anim::Rig);
 #[derive(Component, Clone, Debug, Default)]
 pub struct PersonClips(pub anim::ClipSet);
 
+/// Which feet each of a person's clips has down, and the lock that holds a foot that is
+/// down where it was put down, on the person's root beside their [`PersonRig`].
+///
+/// A spawned person whose body has a skeleton to measure is given one. At street detail
+/// each frame their pose is held to the ground by it: see [`anim::FootLock`]. A clip it
+/// has no contacts for, one a game put in their [`PersonClips`] itself, is played with
+/// the feet where the clip has them.
+#[derive(Component, Clone, Debug)]
+pub struct PersonFeet {
+    /// Each clip's feet, by the clip's name: the body's, shared by everybody on it.
+    pub contacts: std::sync::Arc<BTreeMap<String, anim::Contacts>>,
+    /// The feet held this frame.
+    pub lock: anim::FootLock,
+}
+
+impl PersonFeet {
+    /// The feet of a body, nothing held yet.
+    #[must_use]
+    pub fn of(body: &cooked::BodyFeet) -> Self {
+        Self {
+            contacts: std::sync::Arc::clone(&body.contacts),
+            lock: anim::FootLock::default(),
+        }
+    }
+
+    /// How far down each foot is in `clip` at `time`, or `None` for a clip it does not
+    /// know.
+    #[must_use]
+    pub fn down(&self, clip: &str, time: f32) -> Option<[f32; 2]> {
+        self.contacts.get(clip).map(|contacts| contacts.at(time))
+    }
+}
+
 /// On a person's root: only the body, the hair's volume and the garments cast shadows.
 ///
 /// Lashes, brows, eyes, teeth, hair cards, buttons, buckles and laces are then left out
@@ -439,20 +472,24 @@ pub fn known_bone_name(name: &str) -> &'static str {
 )]
 pub(crate) fn animate_people(
     time: Res<Time>,
-    mut chars: Query<(
-        &AshlarPerson,
-        &mut PersonAnimation,
-        Option<&PersonClips>,
-        Option<&InheritedVisibility>,
-        Option<&Posed>,
-        Option<&PersonLevel>,
-        Option<&PersonFace>,
-    )>,
+    mut chars: Query<
+        (
+            (&AshlarPerson, Option<&Transform>),
+            &mut PersonAnimation,
+            Option<&PersonClips>,
+            Option<&InheritedVisibility>,
+            Option<&Posed>,
+            Option<&PersonLevel>,
+            Option<&PersonFace>,
+            (Option<&PersonRig>, Option<&mut PersonFeet>),
+        ),
+        Without<BoneRestPose>,
+    >,
     mut bones: Query<(&BoneRestPose, &mut Transform)>,
     mut mesh_morphs: Query<&mut MeshMorphWeights>,
 ) {
     let dt = time.delta_secs();
-    for (ch, mut anim, clips, shown, posed, level, face) in &mut chars {
+    for ((ch, root), mut anim, clips, shown, posed, level, face, (rig, mut feet)) in &mut chars {
         if anim.playing {
             anim.time += dt;
         }
@@ -460,29 +497,54 @@ pub(crate) fn animate_people(
         // fifty transforms and every skin under them as changed. So does one the levels
         // leave out this frame, being far off or out of the camera's view.
         if shown.is_some_and(|shown| !shown.get()) || posed.is_some_and(|posed| !posed.0) {
+            if let Some(feet) = feet.as_mut() {
+                feet.lock.reset();
+            }
             continue;
         }
         // Past street detail nobody sees a face: no look, no blink and no shapes.
         let near = level.is_none_or(|level| *level == PersonLevel::Street);
         let t = anim.time;
         let breathe = (t * 1.35).sin();
-        // A clip, when the person has the one asked for, is the whole pose.
-        let pose = anim
+        // A clip, when the person has the one asked for, is the whole pose, and the feet
+        // it has down are those of the clips it is made of.
+        let clip = anim
             .clip
             .as_deref()
-            .and_then(|name| clips.and_then(|clips| clips.0.get(name)))
-            .map(|clip| clip.sample(t))
-            .map(|pose| {
-                let old = anim.leaving.as_ref().and_then(|leaving| {
-                    let clip = clips?.0.get(&leaving.clip)?;
-                    Some((clip.sample(leaving.time), leaving.progress.clamp(0.0, 1.0)))
-                });
-                match old {
-                    // Eased, so the change neither starts nor ends with a jerk.
-                    Some((old, x)) => old.blend(&pose, x * x * (3.0 - 2.0 * x)),
-                    None => pose,
+            .and_then(|name| clips.and_then(|clips| clips.0.get(name)));
+        let leaving = anim.leaving.as_ref().and_then(|leaving| {
+            let clip = clips?.0.get(&leaving.clip)?;
+            let x = leaving.progress.clamp(0.0, 1.0);
+            // Eased, so the change neither starts nor ends with a jerk.
+            Some((clip, leaving.time, x * x * (3.0 - 2.0 * x)))
+        });
+        let mut pose = clip.map(|clip| {
+            let pose = clip.sample(t);
+            match leaving {
+                Some((old, at, x)) => old.sample(at).blend(&pose, x),
+                None => pose,
+            }
+        });
+        let down = feet.as_deref().zip(clip).and_then(|(feet, clip)| {
+            let now = feet.down(&clip.name, t)?;
+            match leaving {
+                Some((old, at, x)) => {
+                    let was = feet.down(&old.name, at)?;
+                    Some([0, 1].map(|side| was[side] + (now[side] - was[side]) * x))
                 }
-            });
+                None => Some(now),
+            }
+        });
+        // Near, the feet that are down are held where they were put down.
+        match (pose.as_mut(), rig.zip(root), feet.as_mut(), down) {
+            (Some(pose), Some((rig, root)), Some(feet), Some(down)) if near => {
+                let yaw = root.rotation.to_euler(EulerRot::YXZ).0;
+                feet.lock
+                    .hold(&rig.0, pose, (root.translation, yaw), down, dt);
+            }
+            (_, _, Some(feet), _) => feet.lock.reset(),
+            _ => {}
+        }
 
         for &bone_ent in ch.bone_entities.values() {
             let Ok((rest, mut tf)) = bones.get_mut(bone_ent) else {

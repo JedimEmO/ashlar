@@ -1,0 +1,577 @@
+//! Feet on the ground: which foot a clip has down, how far a foot that is down slides
+//! over the ground, and a lock that holds it where it was put down.
+//!
+//! A clip that travels is played as far into it as its walker has walked, so on average
+//! its feet keep up with the ground. Within a step they do not quite: the take's hips
+//! speed up and slow down, its feet wander a few centimetres, and its loop is closed
+//! over its last poses. Between clips nothing holds a foot at all. A walk that ends runs
+//! on in place while the stand comes in, and a walk that starts carries the body off
+//! while the feet are still the stand's. [`FootLock`] holds each foot that is down where
+//! it was put down, turns the leg to reach it, and lets it go when the clip lifts it or
+//! the body has moved too far from it, easing it back into the clip.
+
+use glam::{Quat, Vec3};
+
+use crate::clip::{Clip, FRAMES_PER_SECOND};
+use crate::pose::Pose;
+use crate::rig::{Rig, Side};
+
+/// How far above where it rests the heel or the ball of a foot may be and still bear
+/// weight, metres.
+pub const DOWN_HEIGHT: f32 = 0.02;
+/// How fast a foot may move over the ground and still bear weight, metres a second.
+pub const DOWN_SPEED: f32 = 0.6;
+/// How far a held foot may be from where the clip has it before the lock lets it go,
+/// metres.
+pub const REACH: f32 = 0.3;
+/// How far the body may turn from the way it faced when a foot was put down before the
+/// lock lets that foot go, radians.
+pub const TWIST: f32 = 0.6;
+/// The time over which a foot let go catches up with its clip, seconds: in that time it
+/// covers about two thirds of the way.
+pub const CATCH_UP: f32 = 0.12;
+/// How high a foot let go is lifted for each metre it has to catch up, and the most.
+const LIFT: f32 = 0.35;
+const MOST_LIFT: f32 = 0.05;
+/// A body that moves further than this in a frame was put somewhere, not walked there,
+/// metres.
+const JUMP: f32 = 1.0;
+
+/// The part of a foot that takes the weight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tread {
+    /// The heel, with the ankle above it: the foot is flat or rocking back on its heel.
+    Heel,
+    /// The ball: the heel is up.
+    Ball,
+}
+
+/// Where a foot is in character space: its ankle and its ball, and which of the two
+/// takes the weight.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Foot {
+    /// The ankle's joint.
+    pub ankle: Vec3,
+    /// The ball of the foot, or a point a little ahead of the ankle on a skeleton with
+    /// no bone there.
+    pub ball: Vec3,
+    /// The part that takes the weight: the ball once the heel is raised off it.
+    pub tread: Tread,
+}
+
+impl Foot {
+    /// The point that takes the weight.
+    #[must_use]
+    pub const fn tread_point(&self) -> Vec3 {
+        match self.tread {
+            Tread::Heel => self.ankle,
+            Tread::Ball => self.ball,
+        }
+    }
+}
+
+/// How far ahead of the ankle the ball of a foot is taken to be on a skeleton with no
+/// bone for it, metres for a 1.75 m adult.
+const BALL_AHEAD: f32 = 0.13;
+
+/// Where the ball of the foot rests, in the bind pose.
+fn ball_rest(rig: &Rig, side: Side) -> Vec3 {
+    let leg = rig.leg(side);
+    leg.tip.map_or_else(
+        || {
+            let ankle = rig.bind(leg.end);
+            Vec3::new(
+                ankle.x,
+                rig.ankle_height() * 0.3,
+                ankle.z + BALL_AHEAD * rig.scale(),
+            )
+        },
+        |tip| rig.bind(tip),
+    )
+}
+
+/// Where the foot on `side` is in `pose`, in character space.
+#[must_use]
+pub fn foot(rig: &Rig, pose: &Pose, side: Side) -> Foot {
+    let leg = rig.leg(side);
+    let ankle = pose.position(rig, leg.end);
+    let ball = leg.tip.map_or_else(
+        || {
+            let rest = ball_rest(rig, side);
+            ankle + pose.world(rig, leg.end) * (rest - rig.bind(leg.end))
+        },
+        |tip| pose.position(rig, tip),
+    );
+    // The heel is raised once the ankle stands higher over the ball than it rests.
+    let rest = rig.ankle_height() - ball_rest(rig, side).y;
+    let tread = if ankle.y - ball.y > rest + HEEL_UP {
+        Tread::Ball
+    } else {
+        Tread::Heel
+    };
+    Foot { ankle, ball, tread }
+}
+
+/// How far the ankle stands higher over the ball than it rests before the heel is up,
+/// metres.
+const HEEL_UP: f32 = 0.015;
+
+/// The height below which a share of a clip's poses have a point, metres: where that
+/// point rests on the ground in the clip, which a take puts a little off the skeleton's
+/// own.
+fn low(heights: impl Iterator<Item = f32>, share: f32) -> f32 {
+    let mut heights: Vec<f32> = heights.collect();
+    heights.sort_by(f32::total_cmp);
+    heights
+        .get(((heights.len().saturating_sub(1)) as f32 * share) as usize)
+        .copied()
+        .unwrap_or(0.0)
+}
+
+/// Which feet each pose of a clip has down: a foot near the ground and keeping up with
+/// it, as the clip is played travelling at its speed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Contacts {
+    frames: Vec<[bool; 2]>,
+    looped: bool,
+}
+
+impl Contacts {
+    /// Works out which feet each of `clip`'s poses has down.
+    #[must_use]
+    pub fn of(rig: &Rig, clip: &Clip) -> Self {
+        let poses = clip.frames();
+        let feet: Vec<[Foot; 2]> = poses
+            .iter()
+            .map(|pose| Side::BOTH.map(|side| foot(rig, pose, side)))
+            .collect();
+        let count = feet.len();
+        let step = 1.0 / FRAMES_PER_SECOND;
+        // Where the heel and the ball rest on the ground in this clip, side by side.
+        let ground = [0, 1].map(|side| {
+            (
+                low(feet.iter().map(|feet| feet[side].ankle.y), 0.1),
+                low(feet.iter().map(|feet| feet[side].ball.y), 0.1),
+            )
+        });
+        let travel = Vec3::Z * clip.speed;
+        let frames = (0..count)
+            .map(|at| {
+                let (before, after, span) = if clip.looped {
+                    ((at + count - 1) % count, (at + 1) % count, 2.0 * step)
+                } else {
+                    let (before, after) = (at.saturating_sub(1), (at + 1).min(count - 1));
+                    (before, after, step * (after - before) as f32)
+                };
+                [0, 1].map(|side| {
+                    let here = feet[at][side];
+                    let point = |foot: &Foot| match here.tread {
+                        Tread::Heel => foot.ankle,
+                        Tread::Ball => foot.ball,
+                    };
+                    let moved = point(&feet[after][side]) - point(&feet[before][side]);
+                    let speed = if span > 0.0 {
+                        (moved / span + travel).with_y(0.0).length()
+                    } else {
+                        travel.length()
+                    };
+                    let (heel, ball) = ground[side];
+                    let above = (here.ankle.y - heel).min(here.ball.y - ball);
+                    above < DOWN_HEIGHT && speed < DOWN_SPEED
+                })
+            })
+            .collect();
+        Self {
+            frames,
+            looped: clip.looped,
+        }
+    }
+
+    /// How far down each foot is at `time` into the clip, 0 to 1: between two poses, how
+    /// near the one that has it down.
+    #[must_use]
+    pub fn at(&self, time: f32) -> [f32; 2] {
+        let count = self.frames.len();
+        if count == 0 {
+            return [1.0; 2];
+        }
+        let at = if self.looped {
+            (time * FRAMES_PER_SECOND).rem_euclid(count as f32)
+        } else {
+            (time * FRAMES_PER_SECOND).clamp(0.0, (count - 1) as f32)
+        };
+        let first = (at.floor() as usize).min(count - 1);
+        let next = if self.looped {
+            (first + 1) % count
+        } else {
+            (first + 1).min(count - 1)
+        };
+        let t = at.fract();
+        [0, 1].map(|side| {
+            let a = f32::from(u8::from(self.frames[first][side]));
+            let b = f32::from(u8::from(self.frames[next][side]));
+            a + (b - a) * t
+        })
+    }
+
+    /// Whether every pose has a foot down: a clip that stands.
+    #[must_use]
+    pub fn stands(&self) -> bool {
+        self.frames.iter().all(|feet| feet[0] || feet[1])
+    }
+}
+
+/// How far the feet that were down slid over the ground, for each foot: metres in all,
+/// the most in one spell down, and how many spells.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Slide {
+    /// Metres slid in all.
+    pub total: [f32; 2],
+    /// The most slid in one spell down.
+    pub worst: [f32; 2],
+    /// Spells down.
+    pub spells: [u32; 2],
+}
+
+/// The world place of a point of a person in character space, with their feet at `root`
+/// and turned by `yaw` about the vertical.
+#[must_use]
+pub fn world(root: Vec3, yaw: f32, point: Vec3) -> Vec3 {
+    root + Quat::from_rotation_y(yaw) * point
+}
+
+/// Measures how far each foot that is down slides over a run of poses, each with where
+/// the person's feet are in the world, which way they face and how far down each foot
+/// is: a foot counts as down at 0.5 or more.
+#[must_use]
+pub fn slide<'a>(
+    rig: &Rig,
+    run: impl IntoIterator<Item = (Vec3, f32, &'a Pose, [f32; 2])>,
+) -> Slide {
+    let mut slid = Slide::default();
+    let mut last: [Option<(Tread, Vec3)>; 2] = [None; 2];
+    let mut spell = [0.0f32; 2];
+    for (root, yaw, pose, down) in run {
+        for (index, side) in Side::BOTH.into_iter().enumerate() {
+            if down[index] < 0.5 {
+                if last[index].take().is_some() {
+                    slid.worst[index] = slid.worst[index].max(spell[index]);
+                }
+                spell[index] = 0.0;
+                continue;
+            }
+            let foot = foot(rig, pose, side);
+            let here = world(root, yaw, foot.tread_point());
+            match last[index] {
+                Some((tread, was)) if tread == foot.tread => {
+                    let moved = (here - was).with_y(0.0).length();
+                    slid.total[index] += moved;
+                    spell[index] += moved;
+                }
+                Some(_) => {}
+                None => slid.spells[index] += 1,
+            }
+            last[index] = Some((foot.tread, here));
+        }
+    }
+    for index in 0..2 {
+        slid.worst[index] = slid.worst[index].max(spell[index]);
+    }
+    slid
+}
+
+/// A foot held down: where its tread was put down in the world, which part that was,
+/// and which way the body faced then.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Held {
+    at: Vec3,
+    tread: Tread,
+    yaw: f32,
+}
+
+/// Holds each foot that is down where it was put down, whatever the body does.
+///
+/// Each frame [`FootLock::hold`] is given the pose the clips make, where the person's
+/// feet are and which way they face, and how far down each foot is. A foot that comes
+/// down is held where it is drawn. While it stays down the leg is turned to reach it,
+/// the height left to the clip. It is let go when the clip lifts it, when the body has
+/// moved more than [`REACH`] from it or turned more than [`TWIST`] from the way it
+/// faced, and then it catches up with the clip over about [`CATCH_UP`], lifted a little
+/// for the way it has to go.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FootLock {
+    held: [Option<Held>; 2],
+    /// Where a foot let go is drawn from where the clip has it, in the world.
+    behind: [Vec3; 2],
+    /// Where the body was last frame, and which way it faced.
+    last: Option<(Vec3, f32)>,
+}
+
+/// The shortest turn from `from` to `to`, radians.
+fn turn(from: f32, to: f32) -> f32 {
+    (to - from + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
+}
+
+impl FootLock {
+    /// Forgets every foot held: for a person put somewhere new, or not posed for a while.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Whether a foot is held down.
+    #[must_use]
+    pub fn holds(&self, side: Side) -> bool {
+        self.held[side.index()].is_some()
+    }
+
+    /// Holds the feet of `pose` that are `down`, with the person's feet at `root` and
+    /// facing by `yaw`, `seconds` after the last frame.
+    pub fn hold(
+        &mut self,
+        rig: &Rig,
+        pose: &mut Pose,
+        (root, yaw): (Vec3, f32),
+        down: [f32; 2],
+        seconds: f32,
+    ) {
+        if self.last.is_some_and(|(was, faced)| {
+            was.with_y(0.0).distance(root.with_y(0.0)) > JUMP || turn(faced, yaw).abs() > 1.2
+        }) {
+            self.reset();
+        }
+        self.last = Some((root, yaw));
+        let facing = Quat::from_rotation_y(yaw);
+        let catch_up = (seconds / CATCH_UP).clamp(0.0, 1.0);
+        for (index, side) in Side::BOTH.into_iter().enumerate() {
+            let foot = foot(rig, pose, side);
+            let tread = world(root, yaw, foot.tread_point());
+            let drawn = tread + self.behind[index];
+            let mut held = self.held[index];
+            if down[index] >= 0.5 {
+                // Put down where it is drawn, or held again on the other part of the foot.
+                let keep = held.filter(|held| held.tread == foot.tread);
+                let now = keep.unwrap_or(Held {
+                    at: drawn,
+                    tread: foot.tread,
+                    yaw,
+                });
+                let far = now.at.with_y(0.0).distance(tread.with_y(0.0)) > REACH;
+                let twisted = turn(now.yaw, yaw).abs() > TWIST;
+                if far || twisted {
+                    self.behind[index] = (now.at - tread).with_y(0.0);
+                    held = None;
+                } else {
+                    held = Some(now);
+                    self.behind[index] = (now.at - tread).with_y(0.0);
+                }
+            } else if let Some(was) = held.take() {
+                self.behind[index] = (was.at - tread).with_y(0.0);
+            }
+            if held.is_none() {
+                self.behind[index] *= 1.0 - catch_up;
+            }
+            self.held[index] = held;
+            let behind = self.behind[index];
+            if behind.length_squared() < 1e-8 {
+                continue;
+            }
+            // The tread goes where it is held, and the ankle with it.
+            let lift = if held.is_none() {
+                (behind.length() * LIFT).min(MOST_LIFT)
+            } else {
+                0.0
+            };
+            let twist = held.map_or(Quat::IDENTITY, |held| {
+                Quat::from_rotation_y(turn(yaw, held.yaw))
+            });
+            let leg = rig.leg(side);
+            let foot_turn = twist * pose.world(rig, leg.end);
+            let toes_turn = leg
+                .tip
+                .map_or(foot_turn, |tip| twist * pose.world(rig, tip));
+            let tread_at = facing.inverse() * (tread + behind + Vec3::Y * lift - root);
+            let from_tread = match foot.tread {
+                Tread::Heel => Vec3::ZERO,
+                Tread::Ball => foot.ankle - foot.ball,
+            };
+            let ankle = tread_at + twist * from_tread;
+            let hip = pose.position(rig, leg.upper);
+            let knee = pose.position(rig, leg.lower);
+            let bend = (knee - hip)
+                .reject_from(foot.ankle - hip)
+                .try_normalize()
+                .unwrap_or(Vec3::Z);
+            pose.place_foot(rig, side, ankle, foot_turn, toes_turn, bend);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ashlar_people::{BodyRegionMask, CharacterSpec, build_synthetic_pack, generate_character};
+
+    use super::*;
+    use crate::retarget::{Retarget, retarget};
+    use crate::stand::relaxed;
+    use crate::{Gait, Motion};
+
+    fn rig() -> Rig {
+        let pack = build_synthetic_pack();
+        let person = generate_character(&pack, &CharacterSpec::default(), BodyRegionMask::NONE)
+            .expect("synthetic character");
+        Rig::new(&person.skeleton).expect("rig")
+    }
+
+    /// A take from the repository's motion, as the content step cooks it.
+    fn take(name: &str) -> Clip {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/people/motion");
+        let npz = std::fs::read(format!("{dir}/{name}.npz")).expect("the take");
+        let sidecar = std::fs::read(format!("{dir}/{name}.json")).expect("its sidecar");
+        let take: crate::Take = serde_json::from_slice(&sidecar).expect("a sidecar");
+        let motion = Motion::from_npz(&npz).expect("a motion");
+        retarget(&motion, &rig(), &Retarget::from(&take)).expect("a clip")
+    }
+
+    /// A walk played travelling at its speed, sixty frames a second, for `seconds`.
+    fn walked(clip: &Clip, seconds: f32) -> Vec<(Vec3, f32, Pose, [f32; 2])> {
+        let rig = rig();
+        let contacts = Contacts::of(&rig, clip);
+        (0..(seconds * 60.0) as usize)
+            .map(|frame| {
+                let t = frame as f32 / 60.0;
+                (
+                    Vec3::Z * clip.speed * t,
+                    0.0,
+                    clip.sample(t),
+                    contacts.at(t),
+                )
+            })
+            .collect()
+    }
+
+    fn slid(run: &[(Vec3, f32, Pose, [f32; 2])]) -> Slide {
+        slide(
+            &rig(),
+            run.iter()
+                .map(|(root, yaw, pose, down)| (*root, *yaw, pose, *down)),
+        )
+    }
+
+    /// `run` with its feet held, a foot the lock has lifted to catch up not counted as
+    /// down: it is stepping, not sliding.
+    fn held(mut run: Vec<(Vec3, f32, Pose, [f32; 2])>) -> Vec<(Vec3, f32, Pose, [f32; 2])> {
+        let rig = rig();
+        let mut lock = FootLock::default();
+        for (root, yaw, pose, down) in &mut run {
+            let free = pose.clone();
+            lock.hold(&rig, pose, (*root, *yaw), *down, 1.0 / 60.0);
+            for (index, side) in Side::BOTH.into_iter().enumerate() {
+                let lifted = foot(&rig, pose, side).tread_point().y
+                    - foot(&rig, &free, side).tread_point().y;
+                if lifted > 0.01 {
+                    down[index] = 0.0;
+                }
+            }
+        }
+        run
+    }
+
+    #[test]
+    fn a_walk_puts_each_foot_down_once_a_step() {
+        let rig = rig();
+        let walk = take("stroll");
+        let contacts = Contacts::of(&rig, &walk);
+        let down = |side: usize| {
+            contacts
+                .frames
+                .iter()
+                .zip(contacts.frames.iter().cycle().skip(1))
+                .filter(|(now, next)| !now[side] && next[side])
+                .count()
+        };
+        for side in 0..2 {
+            let share = contacts.frames.iter().filter(|feet| feet[side]).count() as f32
+                / contacts.frames.len() as f32;
+            assert!(down(side) >= 1, "each foot comes down");
+            assert!(
+                (0.25..0.8).contains(&share),
+                "a foot is down for a share of a step: {share:.2}"
+            );
+        }
+        let standing =
+            Clip::new("stand", vec![relaxed(&rig, &Gait::default())], 0.0, true).expect("a pose");
+        assert_eq!(Contacts::of(&rig, &standing).at(0.3), [1.0, 1.0]);
+    }
+
+    #[test]
+    fn a_held_foot_does_not_slide_where_the_clip_would_have_it_slide() {
+        for name in ["walk", "stroll", "walk-elegant", "jog"] {
+            let clip = take(name);
+            let run = walked(&clip, 4.0);
+            let free = slid(&run);
+            let held = slid(&held(run));
+            for side in 0..2 {
+                assert!(
+                    held.worst[side] < 0.015 && held.worst[side] < free.worst[side] / 4.0,
+                    "{name}: a held foot slides {:.1} cm in a step, {:.1} cm free",
+                    held.worst[side] * 100.0,
+                    free.worst[side] * 100.0
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_walk_that_stops_leaves_its_feet_where_they_were_put_down() {
+        // The walk runs on in place for a fade while the stand comes in, the body still.
+        let rig = rig();
+        let walk = take("walk");
+        let stand =
+            Clip::new("stand", vec![relaxed(&rig, &Gait::default())], 0.0, true).expect("a pose");
+        let (contacts, standing) = (Contacts::of(&rig, &walk), Contacts::of(&rig, &stand));
+        let stop = 1.3;
+        let fade = 0.45;
+        let mut run = Vec::new();
+        for frame in 0..150 {
+            let t = frame as f32 / 60.0;
+            let x = ((t - stop) / fade).clamp(0.0, 1.0);
+            let x = x * x * (3.0 - 2.0 * x);
+            let root = Vec3::Z * walk.speed * t.min(stop);
+            let pose = walk.sample(t).blend(&stand.sample(t), x);
+            let (a, b) = (contacts.at(t), standing.at(t));
+            run.push((root, 0.0, pose, [0, 1].map(|s| a[s] + (b[s] - a[s]) * x)));
+        }
+        let free = slid(&run);
+        let held = slid(&held(run));
+        for side in 0..2 {
+            assert!(
+                free.total[side] > 0.05 || free.total[1 - side] > 0.05,
+                "the walk that runs on slides its feet: {free:?}"
+            );
+            assert!(
+                held.worst[side] < 0.02,
+                "held, a foot slides {:.1} cm",
+                held.worst[side] * 100.0
+            );
+        }
+    }
+
+    #[test]
+    fn a_body_put_somewhere_new_lets_its_feet_go() {
+        let rig = rig();
+        let stand = relaxed(&rig, &Gait::default());
+        let mut lock = FootLock::default();
+        let mut pose = stand.clone();
+        lock.hold(&rig, &mut pose, (Vec3::ZERO, 0.0), [1.0; 2], 1.0 / 60.0);
+        assert!(lock.holds(Side::Left) && lock.holds(Side::Right));
+        let mut pose = stand.clone();
+        lock.hold(
+            &rig,
+            &mut pose,
+            (Vec3::new(5.0, 0.0, 0.0), 0.0),
+            [1.0; 2],
+            1.0 / 60.0,
+        );
+        assert_eq!(pose, stand, "the feet are where the clip has them");
+    }
+}
