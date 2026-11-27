@@ -139,15 +139,10 @@ pub fn truss(id: &str, length: f64, section: f64, bay: f64) -> Result<Part, Vali
         diagonal([-h, h, 0.0], [-h, -h, step]),
     ]);
     let along = Pose::at([0.0, 0.0, step]);
-    // A small truss's lattice is a few centimetres and goes at the first
-    // coarse level; a main truss's is kept through it.
-    let lattice = if section < 1.0 { 0.0 } else { 1.0 };
     Part::builder(id)
         .element(Element::new("longerons", longerons, "truss").far())
-        .element(Element::new("battens", frame.arrayed(bays, along), "truss").lod_size(lattice))
-        .element(
-            Element::new("diagonals", diagonals.arrayed(bays, along), "truss").lod_size(lattice),
-        )
+        .element(Element::new("battens", frame.arrayed(bays, along), "truss").lod_size(1.0))
+        .element(Element::new("diagonals", diagonals.arrayed(bays, along), "truss").lod_size(1.0))
         .collated()
         .build()
 }
@@ -469,7 +464,7 @@ pub fn radiator(id: &str) -> Result<Part, ValidationError> {
             panel.arrayed(panels, pitch),
             "radiator",
         ))
-        .element(Element::new("pipes", pipe.arrayed(panels, pitch), "radiator").lod_size(0.0))
+        .element(Element::new("pipes", pipe.arrayed(panels, pitch), "radiator").lod_size(1.0))
         .element(Element::new("frames", frame.arrayed(panels, pitch), "truss").lod_size(1.0))
         .element(Element::new("header", header, "pipe-yellow").lod_size(0.0))
         .element(Element::new("hangers", hangers, "rib").lod_size(0.0))
@@ -499,7 +494,7 @@ pub fn dish(id: &str) -> Result<Part, ValidationError> {
         .collect();
     let mut profile = front.clone();
     profile.extend(front.iter().rev().map(|[r, y]| [*r, y - shell_thickness]));
-    let shell = Geometry::revolve(profile, 24);
+    let shell = Geometry::revolve(profile, 32);
     let rim = lift + radius * radius / (4.0 * focus);
     let feed_at = [0.0, lift + focus, 0.0];
     let struts = Geometry::union_all((0..3).map(|k| {
@@ -721,7 +716,7 @@ pub fn shuttle(id: &str) -> Result<Part, ValidationError> {
 pub fn tanks(id: &str, radius: f64, length: f64, at: &[[f64; 2]]) -> Result<Part, ValidationError> {
     let saddle = 0.3;
     let axis = saddle + radius;
-    let rings = 4;
+    let rings = 6;
     let straight = (length - 2.0 * radius).max(0.0);
     // The profile in `[radius, height]` up `+Y`: a dome, the straight and a
     // dome, revolved and laid along `+X`.
@@ -740,7 +735,7 @@ pub fn tanks(id: &str, radius: f64, length: f64, at: &[[f64; 2]]) -> Result<Part
     for [x0, z0] in at {
         let (x0, z0) = (*x0, *z0);
         bodies.push(
-            Geometry::revolve(profile.clone(), 16).placed(Pose::at([x0, axis, z0]).rotated(lay)),
+            Geometry::revolve(profile.clone(), 24).placed(Pose::at([x0, axis, z0]).rotated(lay)),
         );
         for x in stations.map(|x| x0 + x) {
             saddles.push(boxed(
