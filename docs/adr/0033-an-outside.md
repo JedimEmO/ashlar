@@ -2,6 +2,7 @@
 
 Status: accepted, 2026-11-27.
 Amended the same day: the skin is round pressure modules, not trim on the rooms' boxes; see "The first skin".
+Amended 2026-11-28: the tubes are smooth, under a file-bytes ceiling the owner raised for them; see "What it costs".
 Amends ADR 0020: the station has a skin, floodlights and cameras outside it, and the hull no longer rings its viewports.
 
 ## Context
@@ -43,18 +44,21 @@ and a wide low one an oval, the works' 21 m by 11 m round rooms 18 m by 4.5 m.
 The space between the rooms and the tube is service volume, and the room boxes of every section are cut out of it,
 so nothing stands in a room or a wall.
 
-Where two tubes meet the larger tapers onto the smaller over a 1.2 m shoulder, and a collar rings the smaller there.
+Where two tubes meet the larger eases onto the smaller over a shoulder, and a collar rings the smaller there.
+A shoulder is 3 m long, or four tenths of the smaller's span if that is less, and its radii follow a smoothstep,
+so it leaves the one tube and meets the other with no crease.
 The station's free ends close in faceted caps of twelve sides:
 the dock's onto its docking port, which faces the shuttle, and the bridge's as a nose whose face is wide enough for the bridge's three viewports.
 Every viewport the plans cut, `hull::openings`, runs out through the tube in a tunnel, `skin::tunnels`,
-lined from the wall to where the tube is nearest across its mouth, flaring 0.45 m a metre through a tube's side and 0.15 through a cap,
+lined from the wall out to the tube and cut off flush with its curve, flaring 0.45 m a metre through a tube's side and 0.15 through a cap,
 so the eye inside sees the lining and then space, and never the tube's inside.
 The tunnel's cut is 1.7 m deep or more, so it stays open at every level.
 
-On the tubes stand ring frames at every other rib of the roof, drawn to 250 m,
+On the tubes stand ring frames at every rib of the roof, drawn to 250 m,
 handrails along the top, floodlights on booms over each tube's north flank and over the bridge's nose,
 and on the airlock hazard bands and two beacons.
-The plating's map is drawn round the tube at a 4.5 m repeat; its seams are the map's.
+The plating's map is drawn round the tube at a 4.5 m repeat, and a tube has 48 sides.
+Its seams are the map's: a groove cut round the tube between two frames read as little more than the map's own line, and cost an eighth of the exterior's file.
 Each section's skin is one part placed on its first tube's axis, so its levels follow its own distance.
 
 Three tests hold the skin to the plans.
@@ -101,7 +105,14 @@ Outside that it is out in the sun:
 - the exposure is `STATION_OUTDOOR_EV`, two stops under a street's, since the sun is 1,500 lux;
 - there is no haze, which filled the view round the sun;
 - the light clusters reach 300 m, where indoors they stop at 48;
-- the floodlights burn: a spot light of 100,000 lumens casting shadows at each `flood-` instance of the exterior, `space::hang_floods`.
+- the floodlights burn: a spot light of 100,000 lumens casting shadows at each `flood-` instance of the exterior, `space::hang_floods`;
+- a fill of 120 lux burns from the planet's side, without shadows, `space::planet_fill`.
+
+The fill is a light, not the planet's own.
+The planet's light is the environment map's, and lights a north flank at about a seventy-fifth of the sun;
+between the floodlights' pools the flank's lower half drew black.
+We tried the environment light's intensity first, and the filtered map does not follow it once it is made: at a hundred times nothing moved.
+Without shadows the fill reaches into the rooms seen through a viewport too, as dimly as it lights the hull.
 
 A floodlight has its light only while the camera is outside.
 A hidden spot light still drew its shadow maps, three quarters of a millisecond in every room,
@@ -136,40 +147,43 @@ and `station-outside-below`, three quarters from under the sunlit side.
 
 ## What it costs
 
-The station's chunk, from `slice-stats --place station`, against the ceilings in `budgets.ron`, which are unchanged.
-The first skin's column is the box trim this record first chose:
+The station's chunk, from `slice-stats --place station`, against the ceilings in `budgets.ron`.
+The first skin's column is the box trim this record first chose; the round modules' had 28 sides to fit the ceiling then.
+The owner raised the file-bytes ceiling for smooth tubes:
 
-| Figure | Before | First skin | Round modules | Ceiling |
-| --- | --- | --- | --- | --- |
-| near pieces | 2,951 | 2,977 | 2,969 | 3,179 |
-| far pieces | 126 | 138 | 123 | 139 |
-| materials | 77 | 81 | 81 | 85 |
-| hull (terrain) bytes | 100,295 | 30,080 | 30,080 | 109,203 |
-| file bytes | 5,151,572 | 5,576,560 | 5,625,829 | 5,651,025 |
+| Figure | Before | First skin | Round modules | Smooth | Ceiling |
+| --- | --- | --- | --- | --- | --- |
+| near pieces | 2,951 | 2,977 | 2,969 | 2,970 | 3,179 |
+| far pieces | 126 | 138 | 123 | 130 | 136 |
+| materials | 77 | 81 | 81 | 81 | 85 |
+| hull (terrain) bytes | 100,295 | 30,080 | 30,080 | 30,080 | 33,088 |
+| file bytes | 5,151,572 | 5,576,560 | 5,625,829 | 6,296,865 | 6,330,000 |
 
-The exterior's file is 859,775 bytes where it was 391,278, with 152 near pieces where it had 108.
-The hull's is 30,080 bytes and 12 pieces, without its bezels.
-Each section gains a piece at each coarse level and about 1.5 kB for its glow.
-The file bytes are 25 kB under their ceiling, and getting there cost something:
-the tubes have 28 sides where 48 looked rounder, the frames stand at every other rib, the seams are the map's,
-and the dish, the tanks, the wings' cells and spar and the small trusses' lattice are coarser or go sooner.
+Three ceilings moved, and only these.
+The file bytes went from 5,651,025 to 6,330,000, 12 % up, with the owner's approval.
+The test that holds each station file, `each_structure_and_room_keeps_to_its_budget_and_cooks_the_same_twice`, lets the exterior have 1,600,000 bytes where it had 1,500,000.
+The terrain bytes went down from 109,203 to 33,088 and the far pieces from 139 to 136, where the hull lost its bezels.
+
+The exterior's file is 1,530,790 bytes where it was 391,278 before this record, with 153 near pieces where it had 108.
+That is 671 kB more than the round modules' file: the smooth tubes, a frame at every rib, the longer shoulders and the linings cut to the curve,
+and the detail the dish, the tanks, the radiators' heat pipes and the small trusses' lattice have back, which they gave up to fit the old ceiling.
 
 Frame times are `--time`, 300 frames at 1280 by 800 on an RTX 4090, the median:
 
-| Shot | Before | First skin | Round modules |
-| --- | --- | --- | --- |
-| station-corridor | 13.9 ms | 14.1 to 14.5 ms | 14.2 ms |
-| station-cabin | 13.0 ms | 13.3 to 13.4 ms | 13.1 ms |
-| station-engineering | 14.7 ms | 14.8 ms | 15.1 ms |
-| station-outside-wide | 4.4 ms | 9.9 ms | 14.3 ms |
-| station-outside-hull | 10.9 ms | 20.0 ms | 19.4 ms |
-| station-outside-cabins | 12.4 ms | 20.8 ms | 19.0 ms |
-| station-outside-dock | 10.5 ms | 19.0 ms | 18.5 ms |
-| station-outside-bridge | 11.4 ms | 19.9 ms | 19.1 ms |
-| station-outside-bridge-night | 11.4 ms | 19.8 ms | 19.3 ms |
-| station-outside-below | | | 19.5 ms |
+| Shot | Before | First skin | Round modules | Smooth |
+| --- | --- | --- | --- | --- |
+| station-corridor | 13.9 ms | 14.1 to 14.5 ms | 14.2 ms | 14.3 ms |
+| station-cabin | 13.0 ms | 13.3 to 13.4 ms | 13.1 ms | 13.2 ms |
+| station-engineering | 14.7 ms | 14.8 ms | 15.1 ms | 15.0 ms |
+| station-outside-wide | 4.4 ms | 9.9 ms | 14.3 ms | 14.3 ms |
+| station-outside-hull | 10.9 ms | 20.0 ms | 19.4 ms | 19.3 ms |
+| station-outside-cabins | 12.4 ms | 20.8 ms | 19.0 ms | 19.2 ms |
+| station-outside-dock | 10.5 ms | 19.0 ms | 18.5 ms | 18.8 ms |
+| station-outside-bridge | 11.4 ms | 19.9 ms | 19.1 ms | 19.1 ms |
+| station-outside-bridge-night | 11.4 ms | 19.8 ms | 19.3 ms | 19.5 ms |
+| station-outside-below | | | 19.5 ms | 19.6 ms |
 
-The shots outside were re-aimed for the round modules, so the last column is not the same view as the others; the wide one is closer now.
+The shots outside were re-aimed for the round modules, so the last two columns are not the same views as the others; the wide one is closer now.
 Two runs of one build differ by about 0.4 ms inside, so the rooms cost about what they did.
 Outside, a frame costs nearly twice what it did.
 The shadow passes are 2.9 to 4.4 ms of it on the GPU, about 1 ms of that the sun's as it is inside, the rest the floodlights'; we have not split the rest of the frame.
@@ -182,12 +196,12 @@ The truss stands higher over the works' tube now, out of the cabin viewport's vi
 
 The station before, with the first skin and with the round modules, from the first skin's six angles:
 `target/people/station/exterior/round/before-after.png`.
-The seven named shots: `target/people/station/exterior/round/outside.png`.
+The seven named shots with the round modules beside the smooth tubes: `target/people/station/exterior/smooth/round2-vs-now.png`.
 
 Of the 33 stills inside, nine look out of a viewport, and they changed there:
 `station-viewport`, `station-hydro-view`, `station-exterior`, `station-bridge-view`, `station-bridge`, `station-hydro`, `station-crew-hydro`, `station-crew-bridge` and `station-crew-night`.
 In `station-hydro` a few highlights on the plants beside the viewport moved with it.
-`target/people/station/exterior/round/inside-diff.png` shows the eight most changed, before beside after.
+`target/people/station/exterior/smooth/inside-diff.png` shows the eight most changed, before beside after.
 The truss no longer crosses the cabins' and the hydroponics' views, and a tunnel's lining shows at the edge of an oblique one.
 
 The other 24 are not all pixel for pixel the same.
@@ -196,9 +210,16 @@ differ between two runs of the build before as much as they differ after.
 Most of the rest differ on a few hundred pixels by a few levels of 255:
 `station-corridor` on 177 pixels by at most 7, where two runs before differ on 25,
 and `station-cabin` on 206 by at most 3.
-`station-collar` moved most, on 1,941 pixels by up to 14 levels and 40 summed over a pixel's channels in a strip at the foot of its north wall.
-The collar has no viewport, and the test holds that no piece of the skin stands in a room.
-We have not found what moves it.
+`station-collar` moved most, on 1,941 pixels by up to 14 levels and 40 summed over a pixel's channels.
+
+The collar has no viewport, and what moves it is outside it, seen through pinholes.
+The changed pixels are specks along the seams of its wall panels.
+The station's sun, the floodlights, the indoor rule and the far glow each left them as they were when we took them away.
+The hull's maps did as well.
+Taking the exterior away moved them to 782 pixels, and drawing the skin as a light moved 423 of them again,
+so they show what stands behind the wall: the skin, and before it the hull's bezels and the old exterior.
+The dock's merged room meshes have cracks a pixel wide at their seams, through which the outside shows.
+The cracks are in the dock's file as it was before this record; they are not mended here.
 
 Six hamlet stills, `spawn`, `green`, `stone-kitchen`, `stone-window-out`, `rooms-together-night` and `keep-yard-over`,
 draw as before: four the same pixels, and the other two eight pixels and one apart.
@@ -213,13 +234,11 @@ The round modules replace it; the beams, posts, wall plating and surrounds are g
 
 ## What is still short
 
-- The shaded flanks are lit by floodlights, which is honest, but in pools: under them the lower half of a north flank falls off to near black.
-- The tubes have 28 sides and read faceted close to, a cost of the file bytes' ceiling.
-- A tunnel's mouth is an octagon cut through a curved tube, so it reads boxy from some angles.
+- The fill lights the rooms seen through a viewport as it lights the hull, so on the night shift a viewport reads a little bluer and brighter from outside, and a section without power is not quite dark.
+- A tunnel's mouth is an octagon cut through a curved tube; its lining now follows the curve, but the hole is still a box from close to.
 - The bridge's viewports stay in its flat end wall, so its nose has three square windows in a faceted face, not glazing wrapped round it.
-- The shoulders are steep, 1.2 m long, so a module meeting a larger one reads as a step.
 - The glow is a flat pane. From far off a viewport reads as lit, never as a room.
 - The sun's glow fills a corner of the bridge shots; the sun is low in the west and they look south-west.
-- The rooms without a viewport are not all pixel for pixel what they were, though by a few levels; the collar's change is not explained.
+- The rooms without a viewport are not all pixel for pixel what they were, though by a few levels: the dock's room meshes have cracks a pixel wide that show the outside.
 - Nothing outside can be walked, stood on or reached. ADR 0020 put that out of scope, and this record keeps it out.
 - The web build draws the skin and the floodlights; nobody has timed a frame outside there.
