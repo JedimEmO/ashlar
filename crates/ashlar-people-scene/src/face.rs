@@ -3,9 +3,9 @@
 //!
 //! The mouth is not lip sync. It opens and closes on syllables drawn from the line's text,
 //! about four a second, in a few shapes: open, rounded, wide and closed. It reads as
-//! somebody talking from a few metres and not as the words. The jaw opens a fifth of the
-//! way at most: the teeth have no shapes of their own and do not drop with it, and the
-//! skin under the chin folds as `jawOpen` grows.
+//! somebody talking from a few metres and not as the words. The jaw opens about a third of
+//! the way at most, which at a metre shows the dark of the mouth and the tongue between
+//! the lips; the lower teeth and the tongue drop with it.
 
 use crate::script::Expression;
 
@@ -153,17 +153,17 @@ pub fn mouth(seed: u64, into: f32, lasts: f32) -> Vec<(String, f32)> {
     let amount = bump * ends;
     let kind = draw(seed, index * 3 + 1);
     let set: &[(&'static str, f32)] = if kind < 0.4 {
-        &[("jawOpen", 0.2), ("mouthLowerDown*", 0.25)]
+        &[("jawOpen", 0.35), ("mouthLowerDown*", 0.25)]
     } else if kind < 0.6 {
         &[
-            ("jawOpen", 0.12),
+            ("jawOpen", 0.22),
             ("mouthFunnel", 0.35),
             ("mouthPucker", 0.2),
         ]
     } else if kind < 0.85 {
-        &[("jawOpen", 0.1), ("mouthStretch*", 0.25)]
+        &[("jawOpen", 0.16), ("mouthStretch*", 0.25)]
     } else {
-        &[("jawOpen", 0.03), ("mouthPress*", 0.35)]
+        &[("jawOpen", 0.05), ("mouthPress*", 0.35)]
     };
     set.iter()
         .flat_map(|&(name, weight)| both(name, weight * amount))
@@ -187,7 +187,7 @@ mod tests {
         let samples: Vec<f32> = (1..300_i16).map(|i| jaw(f32::from(i) * 0.01)).collect();
         let most = samples.iter().copied().fold(0.0, f32::max);
         let shut = samples.iter().filter(|w| **w < 0.02).count();
-        assert!(most > 0.1 && most <= 0.21, "{most}");
+        assert!(most > 0.2 && most <= 0.36, "{most}");
         assert!(shut > 10, "the mouth closes between syllables: {shut}");
         assert_eq!(mouth(seed, 1.3, 3.0), mouth(seed, 1.3, 3.0));
     }
