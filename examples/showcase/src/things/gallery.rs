@@ -150,6 +150,16 @@ fn state_requests(family: &dyn Family) -> Vec<ThingRequest> {
                     .with_state("opened", "1.0"),
             );
         }
+        "scifi:hand-tool" => {
+            // Every one of them, laid flat as it lies by the work it is taken up for.
+            for tool in super::scifi_tools::HAND_TOOLS {
+                requests.push(
+                    ThingRequest::seeded(0)
+                        .with_param("tool", ashlar_things::Value::Choice((*tool).into()))
+                        .with_state("rest", "flat"),
+                );
+            }
+        }
         _ => {}
     }
     if requests.is_empty() {
@@ -264,6 +274,45 @@ pub fn sheets_of(only: &[String]) -> Result<Vec<Sheet>, ValidationError> {
             )?,
             stills,
         });
+
+        // A thing carried in the hand, each one close, laid flat as it lies by its work.
+        if id == "scifi:hand-tool" {
+            for tool in super::scifi_tools::HAND_TOOLS {
+                let request = ThingRequest::seeded(0)
+                    .with_param("tool", ashlar_things::Value::Choice((*tool).into()))
+                    .with_state("rest", "flat");
+                let thing = family.make(&request)?;
+                let footprint = family.footprint(&request);
+                #[allow(clippy::cast_possible_truncation, reason = "metres")]
+                let near = (footprint[0].hypot(footprint[2]) * 1.3).max(0.3) as f32;
+                sheets.push(Sheet {
+                    name: format!("{name}-{tool}"),
+                    title: format!("{id}: the {tool}, flat"),
+                    family: id.clone(),
+                    building: building(
+                        &format!("things:{name}-{tool}:flat"),
+                        vec![(
+                            renamed(&posed(&thing.part), format!("{name}-{tool}")),
+                            Pose::at([0.0, 0.0, -footprint[2] * 0.5]),
+                        )],
+                    )?,
+                    stills: [
+                        ("front", PI - 0.6, 0.7, false),
+                        ("raking", PI + 0.5, 0.35, true),
+                    ]
+                    .into_iter()
+                    .map(|(still, yaw, pitch, raking)| Still {
+                        name: still.into(),
+                        yaw,
+                        pitch,
+                        distance: near,
+                        raking,
+                        wireframe: false,
+                    })
+                    .collect(),
+                });
+            }
+        }
 
         // Twelve seeds on a four by three grid.
         let made: Vec<(Part, [f64; 3])> = (0..SEEDS)
