@@ -33,14 +33,14 @@
 //! it.
 //!
 //! Each frame of the film writes a line into `<dir>/film.txt` with where the camera is,
-//! and one for every person spawned: their name, where their feet are, which way they face, the
-//! clip they are in and how far, the clip they are leaving and how far that has gone,
-//! their level of detail, whether they are posed and whether they are drawn, how far
-//! their head is turned to look at something, and where their ankles and the balls of
-//! their feet are, left then right, and where their drive puts their feet and whether
-//! it has them seen, and where the grips of their right and left hands are. A line a
-//! frame for every tool of somebody's work says where the point it is held at is and
-//! which way its handle runs. The frames before the film starts are logged into
+//! and one for every person spawned: their name, where their feet are, which way they
+//! face, the clip they are in and how far, the clip they are leaving and how far that has
+//! gone, their level of detail, whether they are posed and whether they are drawn, how far
+//! their head is turned to look at something, where their drive puts their feet and
+//! whether it has them seen, where their ankles and the balls of their feet are, left
+//! then right, and where their hips and the grips of their right and left hands are. A
+//! line a frame for every tool of somebody's work says where the point it is held at is
+//! and which way its handle runs. The frames before the film starts are logged into
 //! `<dir>/before.txt`, counted from the first.
 
 use std::{fmt::Write as _, io::Write as _, path::PathBuf};
@@ -335,29 +335,7 @@ fn log(
                     leaving.clip, leaving.time, leaving.progress
                 )
             });
-        // The ankles and the balls of the feet, where the skeleton has them.
-        let bones = ["foot_l", "ball_l", "foot_r", "ball_r"].map(|bone| {
-            person
-                .and_then(|person| person.bone_entities.get(bone))
-                .and_then(|joint| joints.get(*joint).ok())
-                .map_or(Vec3::NAN, GlobalTransform::translation)
-        });
-        let mut soles = String::new();
-        for at in bones {
-            let _ = write!(soles, " {:.4} {:.4} {:.4}", at.x, at.y, at.z);
-        }
-        // The grips of the right hand and the left.
-        let _ = write!(soles, " hands");
-        for socket in [
-            ashlar_people_bevy::SocketId::HandGripR,
-            ashlar_people_bevy::SocketId::HandGripL,
-        ] {
-            let at = person
-                .and_then(|person| person.socket_entities.get(&socket))
-                .and_then(|joint| joints.get(*joint).ok())
-                .map_or(Vec3::NAN, GlobalTransform::translation);
-            let _ = write!(soles, " {:.4} {:.4} {:.4}", at.x, at.y, at.z);
-        }
+        let soles = body_of(person, &joints);
         let _ = writeln!(
             lines,
             "{frame} {:.4} {name} feet {:.3} {:.3} {:.3} facing {:.3} {:.3} clip {} {:.3}{leaving} \
@@ -412,4 +390,40 @@ fn log_tools(
             seconds, thing.id, at.x, at.y, at.z, handle.x, handle.y, handle.z, grip.both_hands,
         );
     }
+}
+
+/// Where a person's ankles and the balls of their feet are, left then right, then their
+/// hips and the grips of their right hand and their left, as the film's log writes them.
+fn body_of(
+    person: Option<&ashlar_people_bevy::AshlarPerson>,
+    joints: &Query<&GlobalTransform>,
+) -> String {
+    let place = |joint: Option<&Entity>| {
+        joint
+            .and_then(|joint| joints.get(*joint).ok())
+            .map_or(Vec3::NAN, GlobalTransform::translation)
+    };
+    let bone = |names: &[&str]| {
+        place(person.and_then(|person| {
+            names
+                .iter()
+                .find_map(|name| person.bone_entities.get(*name))
+        }))
+    };
+    let mut soles = String::new();
+    for name in ["foot_l", "ball_l", "foot_r", "ball_r"] {
+        let at = bone(&[name]);
+        let _ = write!(soles, " {:.4} {:.4} {:.4}", at.x, at.y, at.z);
+    }
+    let hips = bone(&["pelvis", "hips"]);
+    let _ = write!(soles, " hips {:.4} {:.4} {:.4}", hips.x, hips.y, hips.z);
+    let _ = write!(soles, " hands");
+    for socket in [
+        ashlar_people_bevy::SocketId::HandGripR,
+        ashlar_people_bevy::SocketId::HandGripL,
+    ] {
+        let at = place(person.and_then(|person| person.socket_entities.get(&socket)));
+        let _ = write!(soles, " {:.4} {:.4} {:.4}", at.x, at.y, at.z);
+    }
+    soles
 }
