@@ -324,4 +324,61 @@ pub mod station {
             Doors::Open,
         ),
     ];
+
+    /// The station's stills with its crew in them, on the first day, at hours the crew's
+    /// plan has them there: the mess at lunch, the watch handing over on the bridge, the
+    /// botanist at the seed benches with the sample tray, the engineer at a generator's
+    /// floor panel, the cook at the galley, the dock hand at the pallet bay with a scanner,
+    /// and the night watch at a console.
+    pub const CREW_SHOTS: [Shot; 7] = [
+        (
+            "station-crew-mess",
+            [7.6, -1.9],
+            [3.8, 1.1, -5.3],
+            13.4,
+            Doors::Recipe,
+        ),
+        (
+            "station-crew-bridge",
+            [29.4, 2.6],
+            [32.6, 1.2, -0.4],
+            18.55,
+            Doors::Recipe,
+        ),
+        (
+            "station-crew-hydro",
+            [22.4, 6.3],
+            [19.2, 1.0, 7.2],
+            11.5,
+            Doors::Recipe,
+        ),
+        (
+            "station-crew-engineering",
+            [22.6, -2.4],
+            [26.4, 0.6, -4.1],
+            8.3,
+            Doors::Recipe,
+        ),
+        (
+            "station-crew-galley",
+            [10.0, -2.1],
+            [13.0, 1.1, -3.1],
+            11.5,
+            Doors::Recipe,
+        ),
+        (
+            "station-crew-dock",
+            [-1.2, 1.6],
+            [-5.2, 1.0, -0.9],
+            11.5,
+            Doors::Recipe,
+        ),
+        (
+            "station-crew-night",
+            [30.0, -2.6],
+            [34.5, 1.1, -1.3],
+            23.0,
+            Doors::Recipe,
+        ),
+    ];
 }

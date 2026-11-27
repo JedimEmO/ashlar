@@ -762,6 +762,7 @@ pub fn station_tour() -> Vec<Shot> {
     let base = Shot::spawn();
     station::SHOTS
         .iter()
+        .chain(&station::CREW_SHOTS)
         .map(|&(name, at, look, hour, doors)| Shot {
             height: Some(station::DECK),
             doors: match doors {

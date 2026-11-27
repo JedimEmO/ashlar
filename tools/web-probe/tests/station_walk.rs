@@ -258,6 +258,7 @@ fn the_game_and_the_content_agree_on_the_station() {
     // Every tour shot's feet stand in a room of a built section.
     let lost: Vec<&str> = game::SHOTS
         .iter()
+        .chain(&game::CREW_SHOTS)
         .filter(|shot| room_at(shot.1.into()).is_none())
         .map(|shot| shot.0)
         .collect();
