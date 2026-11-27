@@ -585,8 +585,9 @@ fn piece_of(whole: &CookedMesh, triangles: &[[u32; 3]], shapes: bool) -> CookedM
 ///
 /// Revision 1 turns a shape's normals over the skin as one surface, where they were turned
 /// over it cut along its seams. Revision 2 shades the inside of the mouth by how far into
-/// it a vertex is. Revision 3 cuts the shoulders' skin into a piece of their own.
-pub const COOK_REVISION: u32 = 3;
+/// it a vertex is. Revision 3 cuts the shoulders' skin into a piece of their own, and 4
+/// stands trim off the cloth under it.
+pub const COOK_REVISION: u32 = 4;
 
 /// How far off a part of that name is still worth a draw, in metres, or `None` for a
 /// part that is drawn at any distance.

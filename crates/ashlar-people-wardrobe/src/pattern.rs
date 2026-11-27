@@ -244,10 +244,14 @@ impl JacketPattern {
         for pt in &mut upper.points {
             fit_upper(pt);
         }
-        cut.collar(&mut trim);
-        for pt in &mut trim.points {
+        // Trim stands off the cloth under it: fitted to one shell, the two fought for
+        // each pixel in blocks of the cloth's grid.
+        let fit_trim = |pt: &mut Point| {
             fit_upper(pt);
-        }
+            surface.lift(pt, TRIM_M * cut.scale);
+        };
+        cut.collar(&mut trim);
+        trim.points.iter_mut().for_each(&fit_trim);
         for side in [-1.0, 1.0] {
             let first = upper.points.len();
             cut.sleeve(&mut upper, side);
@@ -257,7 +261,7 @@ impl JacketPattern {
             cut.cuff(&mut trim, &upper.points[first..], side);
         }
         let mut fasteners = Panels::default();
-        cut.closure(&mut trim, &mut fasteners, fit_upper);
+        cut.closure(&mut trim, &mut fasteners, fit_trim);
         let mut thread = facing.clone();
         if let Some(MaterialParam::Color(color)) = facing.params.get("trim") {
             thread.fallback.base_color = [color[0], color[1], color[2], 1.];
@@ -804,6 +808,9 @@ impl<'a, 'b> Cut<'a, 'b> {
     }
 }
 
+/// How far trim laid on a garment stands off it, in metres at the body's scale.
+const TRIM_M: f32 = 0.0025;
+
 struct FittingSkin<'a> {
     surface: TriangleSurface<'a>,
     normals: &'a [Vec3],
@@ -841,6 +848,18 @@ impl<'a> FittingSkin<'a> {
             weights: &mesh.joint_weights,
         }
     }
+
+    /// Moves `pt` `by` further off the skin nearest it, along the skin's normal there.
+    fn lift(&self, pt: &mut Point, by: f32) {
+        if let Some((tri, _, bary)) = self.surface.nearest(pt.p) {
+            let normal = (0..3)
+                .map(|i| self.normals[tri[i]] * bary[i])
+                .sum::<Vec3>()
+                .normalize_or_zero();
+            pt.p += normal * by;
+        }
+    }
+
     fn fit(&self, pt: &mut Point, clearance: f32, amount: f32) {
         if amount <= 0.0 {
             return;
