@@ -129,7 +129,8 @@ pub fn plugin(app: &mut App) {
             PostUpdate,
             (
                 follow.before(TransformSystems::Propagate),
-                log.after(TransformSystems::Propagate),
+                log.after(TransformSystems::Propagate)
+                    .after(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate),
             ),
         );
 }
