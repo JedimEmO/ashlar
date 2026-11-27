@@ -9,7 +9,8 @@ use ashlar_people_bevy::{
     anim::{Clip, ClipSet, Pose},
 };
 use ashlar_people_scene_bevy::{
-    Happening, OpenGround, SceneAsset, SceneCamera, SceneEvent, ScenePlay, ScenePlugin, SceneView,
+    Ground, Happening, OpenGround, SceneAsset, SceneCamera, SceneEvent, ScenePlay, ScenePlugin,
+    SceneStage, SceneView,
     scene::{Cue, Script},
 };
 use bevy::{prelude::*, time::TimeUpdateStrategy};
@@ -501,4 +502,141 @@ fn a_scene_plays_without_an_optional_role_nobody_was_cast_in() {
         stage.drive(stage.elder).at.distance(elder_at) < 1e-4,
         "she was never in it"
     );
+}
+
+/// Ground that comes in when the game has loaded it, as a game's does: not known, and then
+/// at a height.
+#[derive(Resource, Default)]
+struct Loading(Option<f32>);
+
+impl SceneStage for Loading {
+    fn ground(&self, _: Vec2) -> Ground {
+        self.0.map_or(Ground::Unknown, Ground::At)
+    }
+}
+
+/// The night watchman comes on at the road and walks up to the post.
+const ENTRANCE: &str = r#"(
+    roles: [(name: "day"), (name: "night", enter: Some("road"))],
+    marks: {
+        "post": (at: (0.0, 0.0)),
+        "beside": (at: (1.2, 0.8)),
+        "road": (at: (-20.0, 0.0)),
+    },
+    tracks: {
+        "day": [Wait(Reached("night", "here"))],
+        "night": [Walk(to: "beside"), Point("here")],
+    },
+)"#;
+
+/// Somebody a game spawns only once they are seen, as presence by distance does.
+#[derive(Component)]
+struct SpawnedWhenSeen;
+
+fn spawn_when_seen(
+    mut commands: Commands,
+    people: Query<(Entity, &PersonDrive), (With<SpawnedWhenSeen>, Without<PersonClips>)>,
+) {
+    for (person, drive) in &people {
+        if drive.seen {
+            commands.entity(person).insert(clips());
+        }
+    }
+}
+
+#[test]
+fn somebody_entering_where_the_ground_is_not_known_is_not_shown_until_it_is() {
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+        .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f32(
+            FRAME,
+        )))
+        .add_plugins((DrivePlugin, ScenePlugin::<Loading>::default()))
+        .init_resource::<Loading>()
+        .add_systems(
+            Update,
+            spawn_when_seen
+                .after(DrivePeople::Write)
+                .before(DrivePeople::Apply),
+        );
+    let day = app
+        .world_mut()
+        .spawn((
+            PersonDrive {
+                at: Vec3::new(0.0, 3.3, 0.0),
+                seen: true,
+                ..default()
+            },
+            Claims::default(),
+            PersonAnimation::default(),
+            clips(),
+            Transform::from_xyz(0.0, 3.3, 0.0),
+            Visibility::Inherited,
+        ))
+        .id();
+    // Asleep at home, his drive at a height nobody set.
+    let night = app
+        .world_mut()
+        .spawn((
+            SpawnedWhenSeen,
+            PersonDrive::default(),
+            Claims::default(),
+            PersonAnimation::default(),
+            Transform::default(),
+            Visibility::Hidden,
+        ))
+        .id();
+    let script = Script::from_ron(ENTRANCE).expect("the scene reads");
+    let script = app
+        .world_mut()
+        .resource_mut::<Assets<SceneAsset>>()
+        .add(SceneAsset(script));
+    let scene = app
+        .world_mut()
+        .spawn(ScenePlay::new(script).cast("day", day).cast("night", night))
+        .id();
+    let shown = |app: &App, person: Entity| {
+        let world = app.world();
+        let drive = world.get::<PersonDrive>(person).expect("a drive");
+        let drawn = *world.get::<Visibility>(person).expect("a visibility") != Visibility::Hidden;
+        let at = world.get::<Transform>(person).expect("a place").translation;
+        (drive.seen, drawn, at)
+    };
+    // The ground at the road is not known: he is put there, but neither seen nor spawned.
+    for _ in 0..30 {
+        app.update();
+        let (seen, drawn, _) = shown(&app, night);
+        assert!(!seen && !drawn, "nobody is shown on ground not known");
+        assert!(app.world().get::<PersonClips>(night).is_none());
+    }
+    let play = app.world().get::<ScenePlay>(scene).expect("a scene");
+    assert!(!play.playing() && !play.over(), "the scene waits for him");
+    // The ground comes in. From the first frame he is seen he stands on it, and so does
+    // everybody else the scene shows.
+    app.world_mut().resource_mut::<Loading>().0 = Some(3.3);
+    let mut came = false;
+    for _ in 0..120 {
+        app.update();
+        for person in [day, night] {
+            let (seen, drawn, at) = shown(&app, person);
+            if seen || drawn {
+                assert!((at.y - 3.3).abs() < 1e-4, "drawn at {at}");
+            }
+        }
+        came |= shown(&app, night).1;
+    }
+    assert!(came, "he comes on");
+    assert!(
+        app.world()
+            .get::<ScenePlay>(scene)
+            .expect("a scene")
+            .playing()
+    );
+    // Ground that goes out of what the game knows takes them out of sight with it.
+    app.world_mut().resource_mut::<Loading>().0 = None;
+    app.update();
+    for person in [day, night] {
+        let (seen, drawn, _) = shown(&app, person);
+        assert!(!seen && !drawn, "nobody is shown on ground not known");
+    }
 }

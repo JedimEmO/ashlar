@@ -12,6 +12,9 @@ been released yet, so this section is the whole story so far.
 
 ### Added
 
+- **The ends of a walk, a tool in the hand and a scene's ground** (2026-11-27). Breaking changes first.
+  - Changed: `ashlar_people_scene::Stage::ground` and `ashlar_people_scene_bevy::SceneStage::ground` return `Ground`, which is `At(height)`, `Level` or `Unknown`, where they returned `Option<f32>` and meant both level ground and ground not known by `None`. A stage that returned `Some(height)` returns `Ground::At(height)`; one that returned `None` because it has no heights returns `Ground::Level`, the default; one that returned `None` because the ground had not loaded returns `Ground::Unknown`.
+  - A scene shows nobody on ground the stage does not know: an actor there is not seen, and one waiting to come on at an entrance there is put there unseen, so a game that spawns people only near spawns them once the ground is known. The day watchman was drawn at height 0, 3.3 m under the bridge, for a frame in one entrance of twelve; in twelve after, in none.
 - **Gestures, and the ends of a stay** (2026-11-27, ADR 0030). Breaking changes first.
   - Changed: `ashlar_people_life::Moment` has `turn_in`, `turn_out` and `heeds`, `ashlar_people_life_bevy::LifeSettings` has `brackets`, and `ashlar_people_anim::Retarget` and `Take` have `anchor`. A struct literal must give them.
   - Fifteen takes from ARDY in `assets/people/motion`: `nod`, `point`, `shrug`, `beckon`, `bow`, `hand-up`, `give`, `take`, `sit-down`, `get-up`, `pick-up` and `put-down`, played once, and the loops `stand`, `attend` and `talk-quiet`. Each starts and ends within 0.065 m of `idle`'s pose, or of `sit`'s. No shake of the head: ARDY gave none that read as one.

@@ -5,16 +5,47 @@ use std::collections::BTreeMap;
 
 use glam::{Vec2, Vec3};
 
+/// What a stage says of the ground at a point.
+///
+/// A game that has no heights of its own and a game that has not loaded the ground at a
+/// point yet are two answers: somebody on level ground stands at the height they stood at,
+/// and somebody on ground not yet known is not shown at all, since any height a scene made
+/// up for them would be wrong.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum Ground {
+    /// The ground is this high, metres.
+    At(f32),
+    /// The stage has no heights: the ground is level, and a person stands at the height
+    /// they stood at when the scene began.
+    Level,
+    /// The ground here is not known yet. Nobody is shown standing on it until it is.
+    Unknown,
+}
+
+impl Ground {
+    /// The height a person stands at here, `level` where the ground is level, and `None`
+    /// where it is not known.
+    #[must_use]
+    pub const fn height(self, level: f32) -> Option<f32> {
+        match self {
+            Self::At(height) => Some(height),
+            Self::Level => Some(level),
+            Self::Unknown => None,
+        }
+    }
+}
+
 /// The game's world, as a scene asks it: how high the ground is, and the way from one
 /// point to another.
 ///
 /// Both have defaults, level ground at the height a person stood at and a straight line,
 /// so a game with nothing better implements neither.
 pub trait Stage {
-    /// The height of the ground at world `[x, z]`, or `None` where it is not known.
-    fn ground(&self, at: Vec2) -> Option<f32> {
+    /// The ground at world `[x, z]`: its height, level, or not known yet.
+    fn ground(&self, at: Vec2) -> Ground {
         let _ = at;
-        None
+        Ground::Level
     }
 
     /// The points a walk from `from` to `to` goes through, both ends included.

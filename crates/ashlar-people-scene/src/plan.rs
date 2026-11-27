@@ -1,7 +1,7 @@
 //! A scene planned ahead from its script and the people cast in it, and read back at any
 //! time.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use glam::{Vec2, Vec3};
 
@@ -75,7 +75,8 @@ pub struct ActorState {
     pub at: Vec3,
     /// Which way they face, world `[x, z]`.
     pub facing: Vec2,
-    /// Whether they are seen.
+    /// Whether they are seen: as the script shows or hides them, and never on ground the
+    /// stage does not know yet.
     pub seen: bool,
     /// What their body is doing.
     pub motion: Motion,
@@ -489,7 +490,8 @@ impl Staged {
                             .and_then(mark_facing)
                             .or_else(|| first.map(|first| (first - enter).normalize_or(Vec2::Y)))
                             .unwrap_or(cursor.facing);
-                        cursor.track.base = stage.ground(enter).unwrap_or(start.at.y);
+                        cursor.track.base =
+                            stage.ground(enter).height(start.at.y).unwrap_or(start.at.y);
                         cursor.run = None;
                         seen = true;
                         look = None;
@@ -755,23 +757,29 @@ impl Staged {
     #[must_use]
     pub fn moment(&self, t: f32, stage: &dyn Stage, aspect: f32) -> Moment {
         let t = t.max(0.0);
-        let height = |track: &Track, at: Vec2| stage.ground(at).unwrap_or(track.base);
-        // Where each is and which way they face, before anything that looks at them.
+        // Where each is and which way they face, before anything that looks at them, and
+        // whether the ground they stand on is known: nobody is shown on ground that is not.
+        let mut unknown = BTreeSet::new();
         let poses: BTreeMap<&str, (Vec3, Vec2, f32)> = self
             .tracks
             .iter()
             .map(|(name, track)| {
                 let (at, facing) = track.pose(t);
+                let height = stage.ground(at).height(track.base).unwrap_or_else(|| {
+                    unknown.insert(name.as_str());
+                    track.base
+                });
                 (
                     name.as_str(),
-                    (Vec3::new(at.x, height(track, at), at.y), facing, track.eyes),
+                    (Vec3::new(at.x, height, at.y), facing, track.eyes),
                 )
             })
             .collect();
         let mark_point = |name: &str, lift: f32| {
             self.marks.get(name).map(|mark| {
                 let at = Vec2::from(mark.at);
-                Vec3::new(at.x, stage.ground(at).unwrap_or(0.0) + lift, at.y)
+                let height = stage.ground(at).height(0.0).unwrap_or(0.0);
+                Vec3::new(at.x, height + lift, at.y)
             })
         };
         let view = self.view(t, &poses, &mark_point, aspect);
@@ -825,7 +833,7 @@ impl Staged {
                 ActorState {
                     at: own.0,
                     facing: own.1,
-                    seen: track.seen(t),
+                    seen: track.seen(t) && !unknown.contains(name.as_str()),
                     motion: segment
                         .run
                         .as_ref()

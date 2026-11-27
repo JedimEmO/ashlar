@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use ashlar_people_bevy::{AshlarPerson, PersonNear};
 use ashlar_people_life_bevy::{VillageLife, Villager};
 use ashlar_people_scene_bevy::{
-    Happening, SceneCamera, SceneEvent, ScenePlay, ScenePlugin, SceneStage, SceneView,
+    Ground, Happening, SceneCamera, SceneEvent, ScenePlay, ScenePlugin, SceneStage, SceneView,
 };
 use bevy::{platform::time::Instant, prelude::*};
 
@@ -76,11 +76,14 @@ pub struct SceneAsked {
     pub after: Option<f32>,
 }
 
-/// The ground a person in a scene stands on is the walker's, as in their day.
+/// The ground a person in a scene stands on is the walker's, as in their day. Where no
+/// field has loaded it is not known yet.
 impl SceneStage for Collisions {
-    fn ground(&self, at: Vec2) -> Option<f32> {
-        let earth = self.0.ground_at(at.x, at.y)?;
-        Some(self.0.floor_near(at.x, at.y, earth).unwrap_or(earth))
+    fn ground(&self, at: Vec2) -> Ground {
+        let Some(earth) = self.0.ground_at(at.x, at.y) else {
+            return Ground::Unknown;
+        };
+        Ground::At(self.0.floor_near(at.x, at.y, earth).unwrap_or(earth))
     }
 }
 

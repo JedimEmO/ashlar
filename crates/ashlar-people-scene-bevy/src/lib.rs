@@ -49,6 +49,7 @@ mod play;
 use std::{borrow::Cow, collections::BTreeMap};
 
 pub use ashlar_people_scene as scene;
+pub use ashlar_people_scene::Ground;
 use ashlar_people_scene::{Cue, Script, Staged, View};
 use bevy::{
     asset::{AssetLoader, LoadContext, io::Reader},
@@ -114,11 +115,13 @@ pub enum SceneLoadError {
 /// The game's world as a scene asks it, on a resource the game names in [`ScenePlugin`]:
 /// how high the ground is, and the way from one point to another.
 pub trait SceneStage: Resource {
-    /// The height of the ground at world `[x, z]`, or `None` where it is not known, where
-    /// a person keeps the height they had.
-    fn ground(&self, at: Vec2) -> Option<f32> {
+    /// The ground at world `[x, z]`: its height; [`Ground::Level`] for a game with no
+    /// heights, where a person keeps the height they had; or [`Ground::Unknown`] where the
+    /// game has not loaded it yet, where a person is not shown, and one waiting to come on
+    /// at an entrance there is not spawned, until it is known.
+    fn ground(&self, at: Vec2) -> Ground {
         let _ = at;
-        None
+        Ground::Level
     }
 
     /// The points a walk from `from` to `to` goes through, both ends included, for a
@@ -138,7 +141,7 @@ impl SceneStage for OpenGround {}
 pub(crate) struct StageOf<'a, S>(pub(crate) &'a S);
 
 impl<S: SceneStage> ashlar_people_scene::Stage for StageOf<'_, S> {
-    fn ground(&self, at: Vec2) -> Option<f32> {
+    fn ground(&self, at: Vec2) -> Ground {
         self.0.ground(at)
     }
 
@@ -185,9 +188,10 @@ pub struct SceneView(pub Option<View>);
 ///
 /// It waits until its script has loaded and everybody cast has been spawned, and then
 /// plays. A role cast with somebody not yet spawned, who has an entrance in the script,
-/// is put there while the scene waits, so a game that spawns people only near has them
-/// spawned. One who has not come after [`ScenePlay::WAIT`] seconds is left out if the
-/// role is optional, and the scene fails if it is not.
+/// is put there while the scene waits, and seen there once the game knows the ground
+/// there, so a game that spawns people only near has them spawned standing on it. One who
+/// has not come after [`ScenePlay::WAIT`] seconds is left out if the role is optional,
+/// and the scene fails if it is not.
 #[derive(Component, Debug)]
 pub struct ScenePlay {
     /// The script.

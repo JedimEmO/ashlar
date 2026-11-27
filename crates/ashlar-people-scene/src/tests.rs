@@ -2,7 +2,10 @@ use std::collections::BTreeMap;
 
 use glam::{Vec2, Vec3};
 
-use crate::{Actor, ClipFacts, Cue, Gaze, Motion, OpenStage, Script, StageError, Staged, Start};
+use crate::{
+    Actor, ClipFacts, Cue, Gaze, Ground, Motion, OpenStage, Script, Stage, StageError, Staged,
+    Start,
+};
 
 /// Three people at a bridge: the day watchman at his post, the night watchman walking up
 /// to take it over, and an elder who walks up behind and says something.
@@ -547,4 +550,53 @@ fn a_clip_played_once_plays_through_once_and_fades_into_what_comes_after() {
         state(ended + 1.0).leaving.is_none(),
         "a second on the fade is done"
     );
+}
+
+/// A stage whose ground is known west of `known_from` metres along `x`, at 3.3 m, and not
+/// yet east of it: a game that has loaded part of its world.
+struct HalfLoaded {
+    known_from: f32,
+}
+
+impl Stage for HalfLoaded {
+    fn ground(&self, at: Vec2) -> Ground {
+        if at.x <= self.known_from {
+            Ground::At(3.3)
+        } else {
+            Ground::Unknown
+        }
+    }
+}
+
+#[test]
+fn nobody_is_shown_on_ground_the_stage_does_not_know_and_level_ground_keeps_their_height() {
+    let mut cast = cast(true);
+    let night = cast.get_mut("night").expect("cast");
+    night.start.at = Vec3::new(80.0, 0.0, 40.0);
+    // The night watchman enters on the road, 30 m west, where the ground is known; the
+    // post, where the day watchman stands, is not known yet.
+    let stage = HalfLoaded { known_from: -10.0 };
+    let staged = Staged::plan(&script(), &cast, &BTreeMap::new(), &stage).expect("it plans");
+    let start = staged.moment(0.0, &stage, 1.6);
+    let night = &start.actors["night"];
+    assert!(night.seen, "on known ground he is shown");
+    assert!(
+        (night.at.y - 3.3).abs() < 1e-6,
+        "and stands on it: {}",
+        night.at
+    );
+    assert!(!start.actors["day"].seen, "on ground not known nobody is");
+    // Once it is known, they are shown on it.
+    let loaded = HalfLoaded {
+        known_from: f32::INFINITY,
+    };
+    let later = staged.moment(0.0, &loaded, 1.6);
+    assert!(later.actors["day"].seen);
+    assert!((later.actors["day"].at.y - 3.3).abs() < 1e-6);
+    // On a stage with no heights everybody keeps the height they stood at.
+    let mut high = self::cast(true);
+    high.get_mut("day").expect("cast").start.at.y = 1.25;
+    let level = plan(&high, &BTreeMap::new()).moment(0.0, &OpenStage, 1.6);
+    assert!(level.actors["day"].seen);
+    assert!((level.actors["day"].at.y - 1.25).abs() < 1e-6);
 }

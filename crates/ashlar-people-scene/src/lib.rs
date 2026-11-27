@@ -54,7 +54,7 @@ pub use script::{
     Beat, Expression, Frame, Mark, Move, Role, Script, ScriptError, Settings, Shot, Side, Target,
     Until, Way,
 };
-pub use stage::{Actor, ClipFacts, Gaze, Motion, OpenStage, Stage, Start};
+pub use stage::{Actor, ClipFacts, Gaze, Ground, Motion, OpenStage, Stage, Start};
 
 /// The height of a person's eyes above their feet, near enough, metres: what a look at
 /// somebody and a shot of them aim at.

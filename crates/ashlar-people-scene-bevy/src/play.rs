@@ -262,9 +262,13 @@ pub(crate) fn start_scenes<S: SceneStage>(
                         .and_then(|enter| script.marks.get(enter));
                     if let Some(enter) = enter {
                         claims.claim(play.claim.clone(), play.priority);
+                        // Seen there, they are spawned there; but not before the ground
+                        // they stand on is known, or they would be drawn at a height
+                        // nobody knows.
                         let at = Vec2::from(enter.at);
-                        drive.at = Vec3::new(at.x, stage.ground(at).unwrap_or(drive.at.y), at.y);
-                        drive.seen = true;
+                        let height = stage.ground(at).height(drive.at.y);
+                        drive.at = Vec3::new(at.x, height.unwrap_or(drive.at.y), at.y);
+                        drive.seen = height.is_some();
                     }
                 }
             }
