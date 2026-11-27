@@ -1,6 +1,7 @@
 # ADR 0030: Gestures, and the ends of a stay
 
 Status: accepted, 2026-11-27.
+Amended 2026-11-27 by ADR 0029: the day watchman sunk at the post and lost from his close-up were one thing, the easing up a step taking a drive from a made-up height for a step, and are gone.
 
 ## Context
 

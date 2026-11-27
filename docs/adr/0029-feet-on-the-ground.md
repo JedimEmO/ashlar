@@ -1,6 +1,8 @@
 # ADR 0029: Feet on the ground, and the frames between
 
 Status: accepted, 2026-11-27.
+Amended 2026-11-27: a drive more than a step up or down is put there, not eased, and a still lets go of the feet,
+poses everybody and settles the clouds before its history restarts; see "Since".
 Amended 2026-11-27 by ADR 0030: a tool is picked up and put down, a sitter sits down and gets up, and a company turns to its speaker.
 
 ## Context
@@ -200,7 +202,7 @@ The film tool is the example's, and the scripts that read its log are not in the
 - **The company does not look at whoever speaks.** People in company face the middle of the others, and turn their heads to the player and no one else. (Done 2026-11-27, ADR 0030.)
 - **Setting out and stopping are blends.** The stand fades into the walk over 0.45 s with the body at full pace from the first frame, and out of it with the stride held. The takes hold real starts and stops, unused. (Still so after ADR 0030.)
 - **Turning where one stands is two quick steps.** With no take of a turn on the spot, a person turning for a walk lets each foot go once and catches it up.
-- **A still with people in it can differ, now and then, at their feet.** Two of the seventeen did in one run of two, by a few levels; see what was measured.
+- **A still with people in it could differ, now and then, at their feet.** Two of the seventeen did in one run of two, by a few levels; see "Since" for what it was.
 - **A head swapped for a close-up changes its hair.** The close-up head's hair is cut otherwise, and the change shows at a metre in the frame it is put on, a second into the scene.
 
 ## Consequences
@@ -209,3 +211,37 @@ The film tool is the example's, and the scripts that read its log are not in the
 - `ashlar_people_bevy` has `PersonFeet`, `BodyFeet`, `Unposed`, `AnimatePlugin` and `drive::STEP_RATE`, and inserts `PersonRig` on a person it spawns.
 - The dressing runs after `DrivePeople::Apply`.
 - A walk to a spot past its node is a different line, so the day's timings differ, and so do where people stand in a still at a given hour. The stills still repeat.
+
+## Since
+
+On 2026-11-27 we filmed what three reports had in common: the day watchman sunk to his knees in a scene held for a still,
+his close-up showing the river where his face should be, and four stills that did not repeat.
+
+**The sunk watchman was the step easing.** A scene puts somebody far off at their entrance at the ground's height,
+and where the game does not know the ground yet, at the height their drive had, which for the day watchman was nought.
+The frame after, the ground known, the scene drove him at 3.3 m; standing where he stood, he was taken for one going up a step,
+and raised at 2 m/s. In six held stills at 32.1 s he stood 0.55 m low in two; in ten close-ups at 36.2 s, in one,
+which put his face below the frame and left the river.
+`apply_drives` now puts there anybody driven more than 0.75 m up or down in a frame, as it puts anybody moved a metre.
+In twenty held scenes after, ten at each time, he stood on the ground in all twenty.
+The scene still drives him at the made-up height for the frames before the ground arrives, under the bridge where nobody sees him;
+`SceneStage::ground` answers `None` both for ground not known and for ground that is level, so the scene cannot tell the two apart.
+Played, not held, the scene showed nobody low in three films.
+
+**The stills that did not repeat were three things.** Each was found by filming the still ten to twenty times and setting apart the runs that drew otherwise.
+
+- The clouds drifted by the frames' own time, which depends on how long the loading took. They drift on the particles' clock now, which a still settles to the same steps, and from nothing at the settle.
+- A still let go of the held feet in the frame it threw the resolve's history away, so the legs moved from where the loading left them in the first frame of the new history. It lets go a frame earlier.
+- Somebody far off is posed every few frames, on frames their place in the spawning picks, and could be left in a pose from before the clocks were held. A still has everybody posed afresh with `Unposed` in the frame it lets go of the feet.
+
+Runs that failed the repeat check, each held to the one most runs drew alike:
+
+| Still | Before ADR 0029 | After ADR 0029 | Now |
+| --- | --- | --- | --- |
+| `road` | 1 of 10 failed | 0 of 10 | 0 of 30 |
+| `watch-night-storm` | 3 of 10 | 1 of 10 | 0 of 30 |
+| `walk-storm` | 3 of 10 | 0 of 10 | 0 of 24 |
+| `watch-day` | 1 of 10 | 2 of 10 | 0 of 30 |
+
+`traveller` still differs in five runs of twelve by three pixels on a roof's edge, as it did before ADR 0029; we did not chase it.
+
