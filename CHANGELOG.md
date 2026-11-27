@@ -44,6 +44,15 @@ been released yet, so this section is the whole story so far.
 
 ### Changed
 
+- **Faces in close-up** (2026-11-27, ADR 0028 amended). Breaking changes first, each with what replaces it.
+  - A `.head` is version 3: its lower teeth and tongue carry the body pack's jaw shapes. A version 2 head is refused; run the content step again.
+  - `AshlarPerson` has `shaped_parts`, the head's other parts with shapes and their names, which the pose gives the skin's weights by name. A struct literal must give it.
+  - `PeopleDetail` has `head_maps`, whether a head keeps its own skin colour map: `CLOSE_UP` does, `PORTRAIT` and `STREET` do not. A struct literal must give it. A head with its own map is drawn in it over the body's normal and roughness maps, when dressed and after a change of heads.
+  - A shape's normals are worked out over the skin as one surface, not over the skin cut along its UV seams, so no seam on the jaw or the neck turns when the face moves. Every head's file changes.
+  - The eye's wet coat lies on the eyeball's normal, so the iris and the white show at dusk, at noon and in a storm, near and at five metres. Every eye in the stills changes.
+  - `ashlar_people_scene::face::mouth` opens the jaw to 0.35 where it opened to 0.2.
+  - Added: `ashlar_people_bake::COOK_REVISION`, the revision of what the cook writes into files of an unchanged layout. The template's content step keys every people's file on it, so the people are cooked again.
+  - A close-up head is 4.64 to 4.98 MB with BC7 maps, where it was 3.96 to 4.26; the night watchman's takes 8.22 MB of meshes and 6.82 MB of maps on the GPU, where it took 8.20 and 5.42.
 - **A crowd** (2026-11-26, ADR 0027). Breaking changes first, each with what replaces it.
   - A `.body` is version 3, a `.head` version 2 and a `.garment` version 2: each holds `distant`, its pieces for further off, `ashlar_people::cooked::CookedDistant`. Files of the old versions are refused; run the content step again. A `.person` is unchanged.
   - `PeopleDetail` has `distant`, whether a cook writes those pieces: `STREET` does, `PORTRAIT` does not. A struct literal must give it.

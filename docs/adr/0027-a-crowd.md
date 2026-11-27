@@ -1,6 +1,6 @@
 # ADR 0027: A crowd
 
-Status: accepted, 2026-11-26. The cook for close-ups is amended by ADR 0028.
+Status: accepted, 2026-11-26. The cook for close-ups is amended by ADR 0028, and the eyes by ADR 0028 on 2026-11-27.
 
 ## Context
 
@@ -135,6 +135,7 @@ with the reflection off they are dark; at three tenths they are white.
 The day watchman looked right in the earlier close views only because he turned his head down to the camera,
 and his eyes mirrored the ground.
 The reflection is held at 0.08 now, and both men's irises read at noon and in the low sun.
+(Amended 2026-11-27: the eye's wet coat was seen edge on and mirrored the sky at nearly its whole strength; with the coat on the eyeball 0.08 and 0.3 look alike outdoors, and at 0.08 the eyes had gone dark at dusk. See ADR 0028.)
 
 ### Stale files
 

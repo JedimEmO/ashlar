@@ -2,6 +2,7 @@
 
 Status: accepted, 2026-11-26. The versions of the files, the stale file and the night watchman's eyes are amended by ADR 0027.
 The open mouth, the cook for a close-up and the change of head are amended by ADR 0028.
+On 2026-11-27 ADR 0028 amends the teeth, the crease under the chin, the night watchman's eyes and stubble, and the head's own maps.
 
 ## Context
 
@@ -56,6 +57,7 @@ Measured over the skin from where the neck meets the shoulders,
 the edge, the first ring of vertices and the next 1.5 cm are the body's,
 and from 7 cm up the shape is wholly the head's.
 The teeth, the tongue and the eyes move with the skin nearest them.
+(Amended 2026-11-27: the lower teeth and the tongue carry the pack's jaw shapes too, and drop with `jawOpen`; see ADR 0028.)
 
 Everything the body is fitted to stays the body's: the skeleton, the sockets, the colliders and the skin below the neck.
 So the head fits the body's `fit`, and a garment cut for the body fits a person with any head.
@@ -132,6 +134,7 @@ Against a still of him cooked on a body of his own, from the same place, the fac
 His stubble is not: it is painted in the skin's maps, which are the day watchman's.
 His eyes read white in the low sun on his own body as on the shared one.
 ADR 0027 found why: the sky mirrored in the eye washed the iris out, his brother's as much as his own head-on, and the reflection is held lower.
+(Amended 2026-11-27: the eye's wet coat was seen edge on, which is what mirrored the sky so strongly and then left the eyes dark; it lies on the eyeball now, see ADR 0028.)
 
 | | Before | After |
 | --- | --- | --- |
@@ -181,9 +184,9 @@ and the two people in a colouring not their body's have a skin material of their
 
 ## What is still short
 
-- **An open mouth.** At street detail the face keeps only the two blink shapes, so no still shows teeth against another head's lips. The cook sets every shape to zero at the edge, and the shapes are the body's own, scaled to its height. (ADR 0028 looked: the teeth do not drop with the jaw, and the skin under the chin folds.)
+- **An open mouth.** At street detail the face keeps only the two blink shapes, so no still shows teeth against another head's lips. The cook sets every shape to zero at the edge, and the shapes are the body's own, scaled to its height. (ADR 0028 looked: the teeth do not drop with the jaw, and the skin under the chin folds. Amended 2026-11-27: the teeth drop, and the fold was the shapes' normals, turned over the skin cut along its seams.)
 - **A cook for a close-up.** The head would carry all 52 shapes; at 48 bytes a vertex a shape, the 4,739 vertices of a head's skin come to 11.8 MB a head on the GPU, by arithmetic and not measured. (ADR 0028 cooks one: by the same estimate the 50 shapes more are 11.4 MB, and it keeps 26.)
-- **Stubble on a shared body.** It would need the skin's maps per person, or stubble as geometry.
+- **Stubble on a shared body.** It would need the skin's maps per person, or stubble as geometry. (Amended 2026-11-27: a head for close-ups has its own colour map, so the night watchman has his stubble in a close-up; at street detail he still has his brother's skin.)
 - **A change of head.** `PersonHead` is read once, at spawn. (Since ADR 0028 `CloseUp` draws a person with another head while it is on them.)
 - **A stale file.** The content step leaves a body nobody has any more where it was; only garments are swept. (Since ADR 0027 it sweeps every file of the people's it wrote and no recipe names.)
 
@@ -192,5 +195,5 @@ and the two people in a colouring not their body's have a skin material of their
 - **The face as morph targets on the shared skin.** One target a face, 48 bytes a vertex, is 0.23 MB for the head and the neck, where a head's skin is 0.90 MB. But the body's file would hold a target for every face cut for it and be cooked again for each new one, everybody on the body would fetch a weight for every face at every vertex, and the eyes, lashes, brows, teeth, beard and hair are fitted to the face and would be a person's own anyway. We took the head and its 0.67 MB more a person on the GPU.
 - **Identity shapes split into the head's and the body's, and the skeleton fitted from the body's alone.** The skeleton is already the body's, and the neck's blend is done in the cook, so the shapes need no split and the pack no new authoring.
 - **Hair as a file of its own.** It must be cut for the scalp under it, which differs by up to 12 mm between two faces, so it would be one file per head; it would pay only for people who share a face and not a cut of hair.
-- **Maps of the head's own.** The skin of the head and the neck spans the atlas from 0.02 to 0.99 each way, so a head's own maps are a whole set: 16.8 MB a person plain, 4.2 MB with BC7, and a seam where they meet the body's below the neck.
+- **Maps of the head's own.** The skin of the head and the neck spans the atlas from 0.02 to 0.99 each way, so a head's own maps are a whole set: 16.8 MB a person plain, 4.2 MB with BC7, and a seam where they meet the body's below the neck. (Amended 2026-11-27: a head for close-ups keeps its colour map alone, 1.40 MB on the GPU with BC7, and we saw no seam at the collar of the elder's low neckline.)
 - **The head without the neck.** `jawOpen` moves the neck by up to 1.8 mm and the edge between face and neck by 6 mm, so the neck would carry the face's shapes as well and two parts would be driven. With the neck in the head the edge is at the collar, and the shapes do not reach it.
