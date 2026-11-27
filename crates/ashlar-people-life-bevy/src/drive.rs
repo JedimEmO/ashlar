@@ -5,7 +5,7 @@ use ashlar_people_bevy::{
     Claims, Leaving, LookAt, Motion, PersonClips, PersonDrive, PersonRig, PersonSpawned,
     drive::EYES,
 };
-use ashlar_people_life::{Activity, Life, Moment, SAY, Voice};
+use ashlar_people_life::{Activity, Moment, SAY, Voice};
 use bevy::prelude::*;
 
 use crate::{Footing, LifeClock, LifeSettings, Presence, VillageLife};
@@ -38,15 +38,44 @@ pub const fn clips_for(doing: Activity, voice: Voice) -> &'static [&'static str]
     }
 }
 
+/// A clip played once, forwards or backwards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Played {
+    /// The clip's name.
+    pub clip: &'static str,
+    /// Whether it plays from its last frame to its first.
+    pub backwards: bool,
+}
+
+impl Played {
+    /// `clip` played from its first frame to its last.
+    #[must_use]
+    pub const fn forwards(clip: &'static str) -> Self {
+        Self {
+            clip,
+            backwards: false,
+        }
+    }
+
+    /// `clip` played from its last frame to its first.
+    #[must_use]
+    pub const fn backwards(clip: &'static str) -> Self {
+        Self {
+            clip,
+            backwards: true,
+        }
+    }
+}
+
 /// The clips played once to open a stay and to close it: sitting down before a spell on
 /// a bench and getting up after, picking a tool up before work and putting it down
 /// after.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Bracket {
     /// Played once as the stay begins, after any turn into it.
-    pub begin: Option<&'static str>,
+    pub begin: Option<Played>,
     /// Played once as it ends, before any turn out of it.
-    pub end: Option<&'static str>,
+    pub end: Option<Played>,
 }
 
 impl Bracket {
@@ -57,31 +86,66 @@ impl Bracket {
     };
 }
 
-/// The clips that open and close a stay at `doing`, where `tool` says whether the place
-/// has a tool for it: the table [`LifeSettings`] starts with. Somebody sits down before
-/// they sit and gets up after, and picks up the tool of their work and puts it down.
+/// The clips that open and close a stay at `doing`, where `tool` says whether they take
+/// up a tool for it: the table [`LifeSettings`] starts with. Somebody sits down before
+/// they sit and gets up after. One who takes up the tool of their work picks it up with
+/// `put-down` played backwards and puts it down with it played forwards, so their hands
+/// come down to the same place both times, where the tool lies.
 #[must_use]
 pub const fn brackets_for(doing: Activity, tool: bool) -> Bracket {
     match (doing, tool) {
         (Activity::Sit, _) => Bracket {
-            begin: Some("sit-down"),
-            end: Some("get-up"),
+            begin: Some(Played::forwards("sit-down")),
+            end: Some(Played::forwards("get-up")),
         },
         (_, true) => Bracket {
-            begin: Some("pick-up"),
-            end: Some("put-down"),
+            begin: Some(Played::backwards("put-down")),
+            end: Some(Played::forwards("put-down")),
         },
         _ => Bracket::NONE,
     }
 }
 
-/// A clip played once: its name, its length, and the seconds into it at which a hand is
-/// lowest, where a tool is taken up or let go.
+/// Seconds over which a tool goes from where it lies into the hands that have come down to
+/// it, and back: what is left between where it lies and where a hand closes on it is taken
+/// up over these, not in a frame.
+pub const GRASP: f32 = 0.15;
+
+/// A clip played once: its name, its length, the seconds into it at which a hand is
+/// lowest, where a tool is taken up or let go, and whether it plays backwards.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Once<'a> {
     pub(crate) clip: &'a str,
     pub(crate) lasts: f32,
     pub(crate) reach: f32,
+    pub(crate) backwards: bool,
+}
+
+impl Once<'_> {
+    /// The seconds into the clip shown `into` seconds after it began to play.
+    fn shown(&self, into: f32) -> f32 {
+        if self.backwards {
+            self.lasts - into
+        } else {
+            into
+        }
+    }
+
+    /// The seconds after it began to play at which a hand is lowest.
+    fn lowest(&self) -> f32 {
+        if self.backwards {
+            self.lasts - self.reach
+        } else {
+            self.reach
+        }
+    }
+}
+
+/// How far a tool has gone from where it lies into the hands, `since` seconds after the
+/// hand came lowest: nothing before, all of it [`GRASP`] after, eased between.
+fn grasped(since: f32) -> f32 {
+    let x = (since / GRASP).clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
 }
 
 /// What somebody in a bracketed stay is in at a moment of it.
@@ -92,8 +156,8 @@ pub(crate) struct Phase {
     pub(crate) time: f32,
     /// The clip it fades in over, if it does.
     pub(crate) leaving: Option<Leaving>,
-    /// Whether the tool of the work is in their hands.
-    pub(crate) holding: bool,
+    /// How far the tool of the work has gone from where it lies into their hands, 0 to 1.
+    pub(crate) grasp: f32,
 }
 
 /// Where in a stay that opens with `begin` and closes with `end` somebody is `moment`
@@ -127,9 +191,9 @@ pub(crate) fn bracketed(
         let into = (t - start).max(0.0);
         return Some(Phase {
             clip: once.clip.to_owned(),
-            time: into,
+            time: once.shown(into),
             leaving: None,
-            holding: into >= once.reach,
+            grasp: grasped(into - once.lowest()),
         });
     }
     if let Some(once) = end
@@ -138,13 +202,13 @@ pub(crate) fn bracketed(
         let into = (t - (stop - once.lasts)).min(once.lasts);
         return Some(Phase {
             clip: once.clip.to_owned(),
-            time: into,
+            time: once.shown(into),
             leaving: (into < fade).then(|| Leaving {
                 clip: stay.to_owned(),
                 time: seconds,
                 progress: into / fade,
             }),
-            holding: into < once.reach,
+            grasp: grasped(once.lowest() - into),
         });
     }
     let since = t - (start + opens);
@@ -154,11 +218,11 @@ pub(crate) fn bracketed(
         leaving: begin.and_then(|once| {
             (since < fade).then(|| Leaving {
                 clip: once.clip.to_owned(),
-                time: once.lasts,
+                time: once.shown(once.lasts),
                 progress: since / fade,
             })
         }),
-        holding: true,
+        grasp: 1.0,
     })
 }
 
@@ -191,8 +255,9 @@ pub struct Villager {
     handed: Option<(String, f32, f32)>,
     /// The clip they were in last frame, and how far into it.
     last: Option<(String, f32)>,
-    /// Whether the tool of their work is in their hands.
-    holding: bool,
+    /// How far the tool of their work has gone from where it lies into their hands, 0 to
+    /// 1: nothing for one who does not take it up.
+    grasp: f32,
     /// The seconds into each clip played once at which a hand is lowest, by name, as
     /// they are worked out.
     reaches: Vec<(String, f32)>,
@@ -216,7 +281,7 @@ impl Villager {
             taken: false,
             handed: None,
             last: None,
-            holding: false,
+            grasp: 0.0,
             reaches: Vec::new(),
         }
     }
@@ -228,12 +293,21 @@ impl Villager {
         self.doing
     }
 
-    /// Whether the tool of what they are doing is in their hands: once they have picked
-    /// it up and until they put it down, or all the while they are at it when they do
-    /// neither.
+    /// Whether the tool of what they are doing is in their hands: once a hand has come
+    /// down to it in picking it up and until one comes down to let it go in putting it
+    /// down, or all the while they are at it when they do neither. One who goes without,
+    /// because somebody else has it, never holds it.
     #[must_use]
-    pub const fn holding(&self) -> bool {
-        self.holding
+    pub fn holding(&self) -> bool {
+        self.grasp > 0.0
+    }
+
+    /// How far the tool of what they are doing has gone from where it lies into their
+    /// hands, 0 to 1: it goes over in the [`GRASP`] seconds after a hand comes lowest in
+    /// picking it up, and back in the ones before a hand comes lowest in putting it down.
+    #[must_use]
+    pub const fn grasp(&self) -> f32 {
+        self.grasp
     }
 
     /// Their own time at `now`: the village's, less what they are behind it.
@@ -301,25 +375,26 @@ fn clip_at(
 }
 
 /// The clip `name` played once, as the person has it.
-fn once<'a>(clips: &PersonClips, reaches: &[(String, f32)], name: &'a str) -> Option<Once<'a>> {
-    let clip = clips.0.get(name).filter(|clip| !clip.looped)?;
+fn once(clips: &PersonClips, reaches: &[(String, f32)], played: Played) -> Option<Once<'static>> {
+    let clip = clips.0.get(played.clip).filter(|clip| !clip.looped)?;
     let reach = reaches
         .iter()
-        .find(|(clip, _)| clip == name)
+        .find(|(clip, _)| clip == played.clip)
         .map_or(clip.duration * 0.5, |(_, reach)| *reach);
     Some(Once {
-        clip: name,
+        clip: played.clip,
         lasts: clip.duration,
         reach,
+        backwards: played.backwards,
     })
 }
 
 /// Where somebody is in a stay their settings bracket with clips played once, as
-/// [`bracketed`] says; nothing for one who is walking, or whose stay has no bracket
-/// they have the clips for.
+/// [`bracketed`] says, where `tool` says whether they take up a tool for it; nothing for
+/// one who is walking, or whose stay has no bracket they have the clips for.
 fn phase_of(
     moment: &Moment,
-    life: &Life,
+    tool: bool,
     clips: &PersonClips,
     reaches: &[(String, f32)],
     seconds: f32,
@@ -328,14 +403,12 @@ fn phase_of(
     if moment.doing == Activity::Walk || !moment.seen {
         return None;
     }
-    let tool = life.village().places[usize::from(moment.place)]
-        .tools
-        .iter()
-        .any(|tool| tool.doing == moment.doing);
     let bracket = (settings.brackets)(moment.doing, tool);
     let stay = first_held(clips, (settings.clips)(moment.doing, moment.voice));
-    let begin = bracket.begin.and_then(|name| once(clips, reaches, name));
-    let end = bracket.end.and_then(|name| once(clips, reaches, name));
+    let begin = bracket
+        .begin
+        .and_then(|played| once(clips, reaches, played));
+    let end = bracket.end.and_then(|played| once(clips, reaches, played));
     bracketed(moment, stay, seconds, (begin, end), settings.fade)
 }
 
@@ -400,6 +473,7 @@ pub(crate) fn drive_villagers<F: Footing>(
                 villager.taken = true;
                 villager.doing = None;
                 villager.last = None;
+                villager.grasp = 0.0;
             }
             continue;
         }
@@ -448,6 +522,7 @@ pub(crate) fn drive_villagers<F: Footing>(
             drive.seen = false;
             villager.doing = None;
             villager.last = None;
+            villager.grasp = 0.0;
             continue;
         };
         // One who has stopped for somebody has not put their tool down, and one who is
@@ -494,8 +569,13 @@ pub(crate) fn drive_villagers<F: Footing>(
         // A stay can open and close with a clip played once, read from how far into the
         // stay they are, and anything else runs on the clock. A walk is as far into its
         // clip as the walker is into their walk, so the feet hold the ground.
-        let phase = phase_of(&moment, life, clips, &villager.reaches, seconds, &settings);
-        villager.holding = phase.as_ref().is_none_or(|phase| phase.holding);
+        let tool = !walking && life.takes_tool(index, mine);
+        let phase = phase_of(&moment, tool, clips, &villager.reaches, seconds, &settings);
+        villager.grasp = if tool {
+            phase.as_ref().map_or(1.0, |phase| phase.grasp)
+        } else {
+            0.0
+        };
         let (clip, into, mut leaving) = match phase {
             Some(phase) => (phase.clip, phase.time, phase.leaving),
             None => (
@@ -511,14 +591,16 @@ pub(crate) fn drive_villagers<F: Footing>(
             // it was walked at, the talk or the listening it was in company. A walk ends
             // where it ended and runs on no further, the feet where they were put down;
             // anything else runs on on the clock while this one comes in.
-            let was = life.moment(index, mine - f64::from(moment.into) - 1e-3);
+            let then = mine - f64::from(moment.into) - 1e-3;
+            let was = life.moment(index, then);
             let was_running = was.pace > pace * settings.running;
             let was_gait = if was_running {
                 villager.run.clone().or_else(|| villager.gait.clone())
             } else {
                 villager.gait.clone()
             };
-            let (old, time) = phase_of(&was, life, clips, &villager.reaches, seconds, &settings)
+            let had = was.doing != Activity::Walk && life.takes_tool(index, then);
+            let (old, time) = phase_of(&was, had, clips, &villager.reaches, seconds, &settings)
                 .map_or_else(
                     || {
                         let old = clip_at(&was, clips, was_gait.as_deref(), settings.clips);
@@ -710,11 +792,13 @@ mod tests {
             clip: "sit-down",
             lasts: 2.0,
             reach: 1.2,
+            backwards: false,
         };
         let up = Once {
             clip: "get-up",
             lasts: 2.2,
             reach: 0.9,
+            backwards: false,
         };
         let fade = 0.45;
         let at = |into: f32| {
@@ -730,12 +814,15 @@ mod tests {
         // While they turn in they stand in the first frame of sitting down.
         let turning = at(0.5);
         assert_eq!((turning.clip.as_str(), turning.time), ("sit-down", 0.0));
-        assert!(!turning.holding && turning.leaving.is_none());
+        assert!(turning.grasp == 0.0 && turning.leaving.is_none());
         // Then it plays once through, from the plan's time and not the clock's.
         let sitting_down = at(2.5);
         assert_eq!(sitting_down.clip, "sit-down");
         assert!((sitting_down.time - 1.5).abs() < 1e-5);
-        assert!(sitting_down.holding, "past the frame the hands are lowest");
+        assert!(
+            (sitting_down.grasp - 1.0).abs() < 1e-6,
+            "past the frame the hands are lowest, and the grasp after it"
+        );
         // The sit comes in over its last frame.
         let sat = at(3.2);
         assert_eq!((sat.clip.as_str(), sat.time), ("sit", 123.0));
@@ -749,10 +836,64 @@ mod tests {
         assert_eq!(rising.clip, "get-up");
         assert!((rising.time - 0.1).abs() < 1e-4);
         assert_eq!(rising.leaving.expect("over the sit").clip, "sit");
-        assert!(rising.holding);
+        assert!((rising.grasp - 1.0).abs() < 1e-6);
         let up_now = at(60.0 - 0.5);
         assert_eq!((up_now.clip.as_str(), up_now.time), ("get-up", 2.2));
-        assert!(!up_now.holding && up_now.leaving.is_none());
+        assert!(up_now.grasp == 0.0 && up_now.leaving.is_none());
+
+        // A clip played backwards to pick a tool up: it shows from its last frame to its
+        // first, and the tool comes into the hands over `GRASP` from the frame the hand is
+        // lowest, which is as far from its end as it is from the start played forwards.
+        let lift = Once {
+            clip: "put-down",
+            lasts: 3.0,
+            reach: 1.6,
+            backwards: true,
+        };
+        let working = |into: f32| {
+            bracketed(
+                &sitting(into, 60.0),
+                "sweep",
+                123.0,
+                (Some(lift), None),
+                fade,
+            )
+            .expect("long enough")
+        };
+        let bending = working(1.0 + 0.4);
+        assert_eq!(bending.clip, "put-down");
+        assert!((bending.time - 2.6).abs() < 1e-5, "{}", bending.time);
+        assert_eq!(bending.grasp, 0.0);
+        let closing = working(1.0 + 1.4 + GRASP * 0.5);
+        assert!((closing.grasp - 0.5).abs() < 1e-3, "{}", closing.grasp);
+        assert!((working(1.0 + 1.4 + GRASP).grasp - 1.0).abs() < 1e-6);
+        let swept = working(1.0 + 3.1);
+        assert_eq!(swept.clip, "sweep");
+        let over = swept.leaving.expect("the sweep fades in");
+        assert!(
+            over.time.abs() < 1e-6,
+            "over its first frame, its last shown"
+        );
+        // Played forwards to put it down, the tool goes back over the `GRASP` before the
+        // hand is lowest and lies where it lay from then.
+        let set = Once {
+            backwards: false,
+            ..lift
+        };
+        let ending = |into: f32| {
+            bracketed(
+                &sitting(into, 60.0),
+                "sweep",
+                123.0,
+                (None, Some(set)),
+                fade,
+            )
+            .expect("long enough")
+        };
+        let from = 60.0 - 0.8 - 3.0;
+        assert!((ending(from + 1.6 - GRASP).grasp - 1.0).abs() < 1e-6);
+        assert!((ending(from + 1.6 - GRASP * 0.5).grasp - 0.5).abs() < 1e-3);
+        assert_eq!(ending(from + 1.6 + 0.01).grasp, 0.0);
 
         // A stay too short for both and a fade either side has neither.
         assert!(bracketed(&sitting(1.0, 6.0), "sit", 0.0, (Some(down), Some(up)), fade).is_none());

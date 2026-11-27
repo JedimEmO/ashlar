@@ -142,12 +142,24 @@ pub struct Place {
 }
 
 /// A tool that lies at a place until somebody takes it up for their work.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Tool {
     /// The work it is for.
     pub doing: Activity,
     /// What the game knows the tool by.
     pub thing: String,
+    /// The spot it lies at, if it is one: only somebody at the work there takes it up. A
+    /// tool lies where the hands of the one who takes it come down, and that is in front
+    /// of one spot. Nothing for whoever does the work anywhere at the place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spot: Option<u16>,
+    /// Where on the tool the right hand holds it, in the tool's own frame: its handle
+    /// along `x` with the head at `+x`, lying flat.
+    #[serde(default)]
+    pub grip: [f32; 3],
+    /// Whether the left hand holds it too, further down the handle.
+    #[serde(default)]
+    pub both_hands: bool,
 }
 
 impl Place {

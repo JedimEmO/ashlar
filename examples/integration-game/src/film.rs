@@ -293,6 +293,7 @@ fn log(
     )>,
     joints: Query<&GlobalTransform>,
     tools: Query<(&ashlar_bevy::prelude::AshlarThing, &GlobalTransform)>,
+    village: Option<Res<ashlar_people_life_bevy::VillageLife>>,
 ) {
     // Before the film starts its frames are counted from the first, into `before.txt`.
     let (dir, frame, log_file) = match (&filming.dir, filming.frame) {
@@ -359,7 +360,9 @@ fn log(
             drive.is_some_and(|drive| drive.seen),
         );
     }
-    log_tools(&mut lines, frame, time.elapsed_secs(), &tools);
+    if let Some(village) = village {
+        log_tools(&mut lines, frame, time.elapsed_secs(), &tools, &village);
+    }
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -376,13 +379,19 @@ fn log_tools(
     frame: u32,
     seconds: f32,
     tools: &Query<(&ashlar_bevy::prelude::AshlarThing, &GlobalTransform)>,
+    village: &ashlar_people_life_bevy::VillageLife,
 ) {
     for (thing, place) in tools {
-        if !thing.id.contains("carried-") {
+        let Some(grip) = village.0.as_ref().and_then(|life| {
+            life.village()
+                .places
+                .iter()
+                .flat_map(|place| &place.tools)
+                .find(|tool| tool.thing == thing.id)
+        }) else {
             continue;
-        }
-        let grip = crate::people::held_at(&thing.id);
-        let at = place.transform_point(grip.at);
+        };
+        let at = place.transform_point(Vec3::from_array(grip.grip));
         let handle = place.rotation() * Vec3::X;
         let _ = writeln!(
             lines,

@@ -38,8 +38,8 @@ pub use ashlar_people_life as life;
 use ashlar_people_life::{Activity, Life, Voice};
 use bevy::prelude::*;
 pub use doors::OpenDoorsPlugin;
-pub use drive::{Bracket, LIFE, Villager, brackets_for, clips_for};
-pub use tools::{CarryToolsPlugin, Grip, in_hands};
+pub use drive::{Bracket, GRASP, LIFE, Played, Villager, brackets_for, clips_for};
+pub use tools::{CarryToolsPlugin, Grip, in_hands, on_the_way};
 pub use village::{VILLAGE_EXTENSION, VillageAsset, VillageLoadError, VillageLoader};
 
 /// The village whose people are driven by their plans, once the game has made its
@@ -95,8 +95,10 @@ pub struct LifeSettings {
     /// villager plays the first they were cooked with, and `idle` when they have none.
     pub clips: fn(Activity, Voice) -> &'static [&'static str],
     /// The clips played once to open and close a stay at what they are doing, given
-    /// whether the place has a tool for it. A villager without one of them, or whose stay
-    /// is too short for both, has neither.
+    /// whether they take up a tool for it, as [`Life::takes_tool`] says. A villager
+    /// without one of them, or whose stay is too short for both, has neither.
+    ///
+    /// [`Life::takes_tool`]: ashlar_people_life::Life::takes_tool
     pub brackets: fn(Activity, bool) -> Bracket,
     /// The clip a villager runs in, when they have it.
     pub run: String,

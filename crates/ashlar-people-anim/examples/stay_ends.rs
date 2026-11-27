@@ -20,7 +20,10 @@
 
 use std::{env, fs};
 
-use ashlar_people::cooked::{CookedBody, CookedClip};
+use ashlar_people::{
+    SocketId,
+    cooked::{CookedBody, CookedClip},
+};
 use ashlar_people_anim::{Clip, Pose, Rig, Side};
 use glam::{Quat, Vec3};
 
@@ -49,6 +52,7 @@ fn main() {
         "body: hips (x z y) at sit-down's end, sit's start, get-up's start, and the feet \
          (x z) at each; hands at the lowest frame"
     );
+    let (mut sums, mut bodies) = ([Vec3::ZERO; 2], 0.0_f32);
     for path in env::args().skip(1) {
         let body = CookedBody::from_bytes(&fs::read(&path).expect("read")).expect("a body");
         let name = std::path::Path::new(&path)
@@ -96,12 +100,35 @@ fn main() {
             let time = clip.lowest_hand(&rig);
             let pose = clip.sample(time);
             let floor = ground(clip);
-            let mut line = format!("  {clip_name} lowest at {time:.2} s:");
-            for side in Side::BOTH {
-                let at = pose.position(&rig, rig.arm(side).end);
-                line += &format!(" {side:?} {:+.3} {:+.3} {:.3}", at.x, at.z, at.y - floor);
+            let mut line = format!("  {clip_name} lowest at {time:.2} s, grips:");
+            // Where the grips of the right hand and the left are: each a socket on a bone.
+            for (index, id) in [SocketId::HandGripR, SocketId::HandGripL]
+                .into_iter()
+                .enumerate()
+            {
+                let Some(socket) = body.sockets.iter().find(|socket| socket.id == id) else {
+                    continue;
+                };
+                let bone = usize::from(socket.bone);
+                let at = pose.position(&rig, bone)
+                    + pose.world(&rig, bone) * Vec3::from_array(socket.translation);
+                let at = Vec3::new(at.x, at.y - floor, at.z);
+                line += &format!(" {:?} {:+.3} {:+.3} {:.3}", id, at.x, at.z, at.y);
+                if clip_name == "put-down" {
+                    sums[index] += at;
+                }
+            }
+            if clip_name == "put-down" {
+                bodies += 1.0;
             }
             println!("{line}");
         }
+    }
+    if bodies > 0.0 {
+        let [right, left] = sums.map(|sum| sum / bodies);
+        println!(
+            "the mean of {bodies} bodies putting down: right grip {:+.3} {:+.3} {:.3}, left grip {:+.3} {:+.3} {:.3}",
+            right.x, right.z, right.y, left.x, left.z, left.y
+        );
     }
 }

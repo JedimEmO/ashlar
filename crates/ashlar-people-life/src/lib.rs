@@ -250,6 +250,66 @@ impl Life {
         self.plan_at(resident, time)
     }
 
+    /// Whether the stay `resident` is in at `time` takes up the tool of its work: the
+    /// place has a tool for it, at the spot they stand at when the tool names one, and
+    /// nobody who began such a stay before them still has it when they begin theirs.
+    /// Two at one work share one tool: whoever began first has it until they stop, and
+    /// one who began while it was in somebody's hands goes without for the whole of their
+    /// stay, so it never goes from one pair of hands to another. Like everything else of a
+    /// day it is read from the plans, and is the same whenever it is asked.
+    pub fn takes_tool(&mut self, resident: usize, time: f64) -> bool {
+        let plan = self.steps_at(resident, time);
+        let (_, step) = plan.step_at(time);
+        let StepKind::Stay { place, spot, doing } = step.kind else {
+            return false;
+        };
+        let Some(tool) = self.village.places[usize::from(place)]
+            .tools
+            .iter()
+            .find(|tool| tool.doing == doing)
+        else {
+            return false;
+        };
+        let at = tool.spot;
+        if at.is_some_and(|at| at != spot) {
+            return false;
+        }
+        let mine = (step.start, resident);
+        let mut stays: Vec<(f64, f64, usize)> = Vec::new();
+        for other in 0..self.village.residents.len() {
+            let theirs = if other == resident {
+                Arc::clone(&plan)
+            } else {
+                self.steps_at(other, time)
+            };
+            for step in theirs.steps.iter().take_while(|step| step.start <= time) {
+                if let StepKind::Stay {
+                    place: there,
+                    spot: stood,
+                    doing: did,
+                } = step.kind
+                    && there == place
+                    && did == doing
+                    && at.is_none_or(|at| at == stood)
+                {
+                    stays.push((step.start, step.end, other));
+                }
+            }
+        }
+        stays.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.2.cmp(&b.2)));
+        let mut free_from = f64::NEG_INFINITY;
+        for (start, end, who) in stays {
+            let takes = start >= free_from;
+            if takes {
+                free_from = end;
+            }
+            if (start, who) == mine {
+                return takes;
+            }
+        }
+        false
+    }
+
     /// Whether `resident` has been sent home and not yet called back.
     #[must_use]
     pub fn sent_home(&self, resident: usize) -> bool {

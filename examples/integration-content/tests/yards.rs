@@ -183,7 +183,10 @@ fn no_fence_or_yard_thing_is_on_a_road_a_spur_or_a_tree() {
         for placement in &built.placements {
             let at = placement.pose.translation;
             let w = DVec2::from_array(to_world(built.pose, [at.x, at.z]));
-            for road in settlement::spurs() {
+            // A tool lies where its work is done, and a broom by a door is swept with on
+            // the path; it lies flat, and nobody trips on it.
+            let tool = placement.id.0.contains(streets::CARRIED);
+            for road in settlement::spurs().iter().filter(|_| !tool) {
                 if to_path(&road.points, w) < 0.5 * road.width {
                     faults.push(format!("{}/{} is on a spur", built.id, placement.id));
                 }

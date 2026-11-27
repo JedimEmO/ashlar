@@ -22,8 +22,8 @@ use ashlar_people_bevy::{
     PersonFailed, PersonFile, PersonLevel, PersonNear, PersonPart, PersonSpawned, PresenceSettings,
 };
 use ashlar_people_life_bevy::{
-    CarryToolsPlugin, Footing, Grip, LifeClock, LifePlugin, LifeSettings, OpenDoorsPlugin,
-    Presence, VillageAsset, VillageLife, Villager,
+    CarryToolsPlugin, Footing, LifeClock, LifePlugin, LifeSettings, OpenDoorsPlugin, Presence,
+    VillageAsset, VillageLife, Villager,
     life::{Activity, Life},
 };
 use bevy::{image::CompressedImageFormatSupport, light::NotShadowCaster, prelude::*};
@@ -169,25 +169,6 @@ impl Footing for Collisions {
     }
 }
 
-/// Where on a tool of the kit it is held, in the tool's own frame, and whether it takes
-/// two hands.
-///
-/// A tool lies flat in its file: its handle along `x` with the head at `+x`, the middle
-/// of its length at the origin, and the handle's line `z` metres in from the origin's
-/// edge, where `z` is half the head's width.
-pub(crate) fn held_at(thing: &str) -> Grip {
-    let (at, both_hands) = if thing.contains("broom") {
-        (Vec3::new(0.05, 0.015, 0.12), true)
-    } else if thing.contains("rake") {
-        (Vec3::new(0.1, 0.015, 0.25), true)
-    } else if thing.contains("axe") {
-        (Vec3::new(-0.05, 0.015, 0.06), true)
-    } else {
-        (Vec3::new(-0.08, 0.015, 0.05), false)
-    };
-    Grip { at, both_hands }
-}
-
 /// Adds the settlement's people.
 pub fn plugin(app: &mut App) {
     if !app.world().contains_resource::<PresenceSettings>() {
@@ -198,7 +179,7 @@ pub fn plugin(app: &mut App) {
         crate::scenes::plugin,
         LifePlugin::<Collisions>::new(settings()),
         OpenDoorsPlugin::default(),
-        CarryToolsPlugin { grip: held_at },
+        CarryToolsPlugin::default(),
     ))
     .configure_sets(
         Update,
@@ -774,18 +755,6 @@ mod tests {
             asset_path(&format!("night-guard{STORM}")),
             "people/night-guard@storm.person"
         );
-    }
-
-    #[test]
-    fn brooms_rakes_and_axes_take_two_hands_and_a_hammer_one() {
-        for tool in [
-            "street-0-1-carried-broom-clerk",
-            "carried-rake",
-            "carried-axe",
-        ] {
-            assert!(held_at(tool).both_hands, "{tool}");
-        }
-        assert!(!held_at("street-1-1-carried-hammer").both_hands);
     }
 
     #[test]

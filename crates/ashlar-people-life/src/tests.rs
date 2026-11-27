@@ -814,3 +814,72 @@ fn one_taken_while_asleep_is_given_back_indoors_and_stays_in() {
         untouched.moment(elder, night + 600.0)
     );
 }
+
+#[test]
+fn one_tool_is_in_one_pair_of_hands_for_the_whole_of_a_stay() {
+    let mut village = hamlet();
+    village.places[6].tools.push(Tool {
+        doing: Hoe,
+        thing: "rake".to_owned(),
+        spot: None,
+        grip: [0.1, 0.015, 0.25],
+        both_hands: true,
+    });
+    // A second farmer at the same field, so their spells of hoeing overlap.
+    let mut second = resident("farmhand", "farmer", 0, &[6], Routine::farmer());
+    second.seed = 9001;
+    village.residents.push(second);
+    let farmers = [0, village.residents.len() - 1];
+    let mut life = Life::new(village.clone()).expect("the hamlet is sound");
+    let mut overlapped = false;
+    let mut held = 0;
+    for day in 1..=4 {
+        let start = life.time_of(day, 5.0);
+        // Each stay at the hoe either takes the rake from its first moment to its last, or
+        // never does.
+        for &farmer in &farmers {
+            let plan = life.plan_at(farmer, start);
+            for step in &plan.steps {
+                if !matches!(step.kind, StepKind::Stay { doing: Hoe, .. }) {
+                    continue;
+                }
+                let times =
+                    [0.01, 0.5, 0.99].map(|share| step.start + (step.end - step.start) * share);
+                let takes = times.map(|time| life.takes_tool(farmer, time));
+                assert!(takes.iter().all(|t| *t == takes[0]), "{farmer} {takes:?}");
+                held += usize::from(takes[0]);
+            }
+        }
+        // At no time are both holding it.
+        let mut time = start;
+        while time < start + 20.0 * 3600.0 {
+            let both = farmers.map(|farmer| life.takes_tool(farmer, time));
+            assert!(!(both[0] && both[1]), "both hold the rake at {time}");
+            let hoeing = farmers.map(|farmer| life.moment(farmer, time).doing == Hoe);
+            overlapped |= hoeing[0] && hoeing[1];
+            time += 30.0;
+        }
+    }
+    assert!(held > 0, "somebody takes it up");
+    assert!(overlapped, "the test needs two at the hoe at once");
+    // A tool that lies at one spot is taken up only by whoever works there.
+    village.places[6].tools[0].spot = Some(1);
+    let mut life = Life::new(village).expect("the hamlet is sound");
+    for day in 1..=4 {
+        let start = life.time_of(day, 5.0);
+        for &farmer in &farmers {
+            let plan = life.plan_at(farmer, start);
+            for step in &plan.steps {
+                if let StepKind::Stay {
+                    doing: Hoe, spot, ..
+                } = step.kind
+                {
+                    let middle = f64::midpoint(step.start, step.end);
+                    if spot != 1 {
+                        assert!(!life.takes_tool(farmer, middle));
+                    }
+                }
+            }
+        }
+    }
+}

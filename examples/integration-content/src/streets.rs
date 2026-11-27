@@ -55,14 +55,75 @@ pub const NOTICE_BOARD: [f64; 2] = [43.0, 64.5];
 pub const CARRIED: &str = "carried-";
 
 /// A tool that lies where it is used until somebody takes it up: its name, its family,
-/// which tool of the family, and where it lies as world `[x, z]` and a yaw.
-pub type Tool = (
-    &'static str,
-    &'static str,
-    Option<&'static str>,
-    [f64; 2],
-    f64,
-);
+/// which tool of the family, and near where it lies, as world `[x, z]`, which says the
+/// street it is laid in. Where it lies is where the hands of the one who takes it up come
+/// down: see [`laid`].
+pub type Tool = (&'static str, &'static str, Option<&'static str>, [f64; 2]);
+
+/// Where the grips of a person's right hand and left come down in putting a thing down,
+/// and so in picking one up with the same clip played backwards, in the person's own space:
+/// `+Z` ahead, `+X` to their left, `y` up from the ground. The mean of the nine bodies the
+/// template cooks, measured with the `stay_ends` example of `ashlar-people-anim`; each
+/// body's own grips come down within 5 cm of it along the ground, and the game closes
+/// what is left over 0.15 s, `GRASP` in `ashlar-people-life-bevy`.
+pub const PUT_DOWN_GRIPS: [[f64; 3]; 2] = [[-0.019, 0.053, 0.479], [0.087, 0.029, 0.483]];
+
+/// Where on the tool called `name` the right hand holds it, in its own frame, and whether
+/// the left holds it too. A tool lies flat in its file: its handle along `x` with the
+/// head at `+x`, the middle of its length at the origin, and the handle's line `z` metres
+/// in from the origin's edge, where `z` is half the head's width.
+#[must_use]
+pub fn grip_of(name: &str) -> ([f32; 3], bool) {
+    if name.contains("broom") {
+        ([0.05, 0.015, 0.12], true)
+    } else if name.contains("rake") {
+        ([0.1, 0.015, 0.25], true)
+    } else if name.contains("axe") {
+        ([-0.05, 0.015, 0.06], true)
+    } else {
+        ([-0.08, 0.015, 0.05], false)
+    }
+}
+
+/// Where the tool called `name` lies, as the middle of its footprint, world `[x, z]`, and
+/// its yaw: flat, its handle along the line from where the left hand comes down to the
+/// right, the head past the right, and the point the right hand holds it at where the
+/// right hand comes down, for whoever stands at the spot it is taken up at.
+///
+/// # Panics
+///
+/// When no tool is called `name`, when no place's tools name it with a spot, or when the
+/// kit has no family of its.
+#[must_use]
+pub fn laid(name: &str, kit: &Kit, request: &ThingRequest) -> ([f64; 2], f64) {
+    let id = tool_id(name);
+    let (place, spot) = crate::village::places()
+        .into_iter()
+        .find_map(|place| {
+            let spot = place.tools.iter().find(|tool| tool.thing == id)?.spot?;
+            Some((place.clone(), spot))
+        })
+        .unwrap_or_else(|| panic!("no place lays {name} at a spot"));
+    let spot = &place.spots[usize::from(spot)];
+    let facing = DVec2::new(f64::from(spot.facing[0]), f64::from(spot.facing[1]));
+    let turn = DQuat::from_rotation_y(facing.x.atan2(facing.y));
+    let stand = DVec3::new(f64::from(spot.at[0]), 0.0, f64::from(spot.at[1]));
+    let [right, left] = PUT_DOWN_GRIPS.map(|grip| stand + turn * DVec3::from_array(grip));
+    let along = (right - left).with_y(0.0).normalize_or(turn * DVec3::NEG_X);
+    let yaw = (-along.z).atan2(along.x);
+    let (grip, _) = grip_of(name);
+    let family = TOOLS
+        .iter()
+        .find(|tool| tool.0 == name)
+        .map_or_else(|| panic!("no tool is called {name}"), |tool| tool.1);
+    let [_, _, deep] = kit
+        .get(family)
+        .unwrap_or_else(|| panic!("no family {family}"))
+        .footprint(request);
+    let held = DVec3::new(f64::from(grip[0]), 0.0, f64::from(grip[2]) - 0.5 * deep);
+    let middle = right - DQuat::from_rotation_y(yaw) * held;
+    ([middle.x, middle.z], yaw)
+}
 
 /// The tools of the hamlet's work: a rake at the field, a broom by each door and behind
 /// the stall, and an axe and a hammer in the woodcutter's yard.
@@ -72,70 +133,40 @@ pub const TOOLS: [Tool; 10] = [
         "village:hand-tool",
         Some("rake"),
         [68.9, 74.6],
-        0.3,
     ),
     (
         "carried-broom-stall",
         "village:broom",
         None,
         [STALL[0] + 1.5, STALL[1] + 1.3],
-        0.2,
     ),
-    (
-        "carried-broom-baker",
-        "village:broom",
-        None,
-        [16.4, 70.5],
-        1.2,
-    ),
-    (
-        "carried-broom-weaver",
-        "village:broom",
-        None,
-        [52.6, 94.7],
-        1.9,
-    ),
+    ("carried-broom-baker", "village:broom", None, [16.4, 70.5]),
+    ("carried-broom-weaver", "village:broom", None, [52.6, 94.7]),
     (
         "carried-broom-smallholder",
         "village:broom",
         None,
         [58.4, 71.7],
-        1.3,
     ),
-    (
-        "carried-broom-clerk",
-        "village:broom",
-        None,
-        [13.6, 52.0],
-        1.7,
-    ),
-    (
-        "carried-broom-green",
-        "village:broom",
-        None,
-        [45.3, 84.7],
-        0.9,
-    ),
+    ("carried-broom-clerk", "village:broom", None, [13.6, 52.0]),
+    ("carried-broom-green", "village:broom", None, [45.3, 84.7]),
     (
         "carried-broom-woodcutter",
         "village:broom",
         None,
         [86.0, 93.5],
-        1.4,
     ),
     (
         "carried-axe",
         "village:hand-tool",
         Some("axe"),
         [80.1, 95.3],
-        0.4,
     ),
     (
         "carried-hammer",
         "village:hand-tool",
         Some("hammer"),
         [78.6, 92.9],
-        2.2,
     ),
 ];
 
@@ -180,7 +211,7 @@ fn chunk_of(at: [f64; 2]) -> [i32; 2] {
 /// When no tool is called `name`; the list is this module's.
 #[must_use]
 pub fn tool_id(name: &str) -> String {
-    let (_, _, _, at, _) = TOOLS
+    let (_, _, _, at) = TOOLS
         .iter()
         .find(|tool| tool.0 == name)
         .unwrap_or_else(|| panic!("no tool is called {name}"));
@@ -277,6 +308,38 @@ fn grounded(
         .fold(f64::INFINITY, f64::min);
     let mut pose = pose;
     pose.translation.y = low - 0.02;
+    Ok(by_hand(id, family, request, pose, None))
+}
+
+/// A tool laid on the ground with its middle at plan `at`, turned by `yaw`: along the
+/// slope under its handle, so the point it is held at lies on the ground where the hand
+/// comes down to it, where [`grounded`] would sink the higher end into a slope to keep the
+/// lowest corner on it.
+fn lying(
+    kit: &Kit,
+    id: &str,
+    family: &str,
+    request: ThingRequest,
+    at: [f64; 2],
+    yaw: f64,
+    height: &dyn Fn(f64, f64) -> f64,
+) -> Result<Placement> {
+    let [across, _, deep] = kit
+        .get(family)
+        .with_context(|| format!("no family {family}"))?
+        .footprint(&request);
+    let turn = DQuat::from_rotation_y(yaw);
+    let middle = DVec3::new(at[0], 0.0, at[1]);
+    let end = |side: f64| {
+        let point = middle + turn * DVec3::new(side * 0.5 * across, 0.0, 0.0);
+        height(point.x, point.z)
+    };
+    let rise = (end(1.0) - end(-1.0)).atan2(across);
+    let rotation = turn * DQuat::from_rotation_z(rise);
+    let back = middle - rotation * DVec3::new(0.0, 0.0, 0.5 * deep);
+    let mut pose = Pose::at(back.to_array()).rotated(rotation);
+    // A hair into the ground, so no light shows under it.
+    pose.translation.y = height(middle.x, middle.z) - 0.005;
     Ok(by_hand(id, family, request, pose, None))
 }
 
@@ -600,12 +663,14 @@ fn street_things(
     out.extend(field(world, &parcels));
     // The tools lie flat where they are used, whatever else stands there: a tool is
     // small, and somebody is about to pick it up.
-    for (name, family, tool, at, yaw) in TOOLS {
+    let kit = kit();
+    for (name, family, tool, _) in TOOLS {
         let mut request = ThingRequest::seeded(ashlar_things::fnv1a(&format!("street/{name}")))
             .with_state("rest", "flat");
         if let Some(tool) = tool {
             request = request.with_param("tool", Value::Choice(tool.into()));
         }
+        let (at, yaw) = laid(name, &kit, &request);
         out.push((name.into(), family, request, at, yaw));
     }
     out.push((
@@ -784,7 +849,12 @@ pub fn street(
         if [owner[0] as i32, owner[1] as i32] != chunk {
             continue;
         }
-        out.push(grounded(
+        let place = if name.starts_with(CARRIED) {
+            lying
+        } else {
+            grounded
+        };
+        out.push(place(
             &kit,
             &format!("{id}-{name}"),
             family,
@@ -805,4 +875,49 @@ pub fn street(
         building,
         things,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tool_lies_where_the_hands_of_whoever_takes_it_up_come_down() {
+        let kit = kit();
+        for (name, family, tool, near) in TOOLS {
+            let mut request = ThingRequest::seeded(ashlar_things::fnv1a(&format!("street/{name}")))
+                .with_state("rest", "flat");
+            if let Some(tool) = tool {
+                request = request.with_param("tool", Value::Choice(tool.into()));
+            }
+            let (at, yaw) = laid(name, &kit, &request);
+            assert_eq!(chunk_of(at), chunk_of(near), "{name} is laid in its street");
+            // The point it is held at is where the right hand comes down, at the spot.
+            let [_, _, deep] = kit.get(family).expect("a family").footprint(&request);
+            let (grip, _) = grip_of(name);
+            let turn = DQuat::from_rotation_y(yaw);
+            let held = DVec3::new(at[0], 0.0, at[1])
+                + turn * DVec3::new(f64::from(grip[0]), 0.0, f64::from(grip[2]) - 0.5 * deep);
+            let id = tool_id(name);
+            let places = crate::village::places();
+            let (place, spot) = places
+                .iter()
+                .find_map(|place| {
+                    let spot = place.tools.iter().find(|tool| tool.thing == id)?.spot?;
+                    Some((place, spot))
+                })
+                .expect("a spot");
+            let spot = &place.spots[usize::from(spot)];
+            let stand = DVec3::new(f64::from(spot.at[0]), 0.0, f64::from(spot.at[1]));
+            let facing = DVec2::new(f64::from(spot.facing[0]), f64::from(spot.facing[1]));
+            let hand = stand
+                + DQuat::from_rotation_y(facing.x.atan2(facing.y))
+                    * DVec3::from_array(PUT_DOWN_GRIPS[0]).with_y(0.0);
+            assert!(held.distance(hand) < 1e-6, "{name}: {held} and {hand}");
+            assert!(
+                (stand.distance(held) - 0.48).abs() < 0.02,
+                "{name} lies half a metre before the spot"
+            );
+        }
+    }
 }

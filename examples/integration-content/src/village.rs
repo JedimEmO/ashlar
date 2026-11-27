@@ -189,11 +189,16 @@ fn routine(calling: &str) -> Routine {
     }
 }
 
-/// The tool called `name` among the street's, for the work `doing`.
-fn tool(doing: ashlar_people_life::Activity, name: &str) -> Tool {
+/// The tool called `name` among the street's, for the work `doing` at the place's spot
+/// number `spot`, held as [`streets::grip_of`] says.
+fn tool(doing: ashlar_people_life::Activity, name: &str, spot: u16) -> Tool {
+    let (grip, both_hands) = streets::grip_of(name);
     Tool {
         doing,
         thing: streets::tool_id(name),
+        spot: Some(spot),
+        grip,
+        both_hands,
     }
 }
 
@@ -210,7 +215,7 @@ fn house(name: &str, step: u16, faces: [f32; 2], beside: [f32; 2], broom: &str) 
             Spot::new(indoors, [-faces[0], -faces[1]], &[Sleep, Eat, Housework]),
             Spot::new(beside, faces, &[Sweep, Stretch]),
         ],
-        tools: vec![tool(Sweep, broom)],
+        tools: vec![tool(Sweep, broom, 1)],
     }
 }
 
@@ -236,9 +241,10 @@ fn homes() -> Vec<Place> {
         Spot::new([79.6, 94.4], [1.0, 0.0], &[Chop, Stretch]).by(30),
         Spot::new([79.2, 92.2], north, &[Hammer]).by(30),
     ]);
-    woodcutter
-        .tools
-        .extend([tool(Chop, "carried-axe"), tool(Hammer, "carried-hammer")]);
+    woodcutter.tools.extend([
+        tool(Chop, "carried-axe", 2),
+        tool(Hammer, "carried-hammer", 3),
+    ]);
     vec![
         house(
             "the baker's house",
@@ -337,18 +343,19 @@ pub fn places() -> Vec<Place> {
                 Spot::new([stall[0] - 0.7, stall[1] - 1.5], north, &[Browse]),
                 Spot::new([stall[0] + 0.8, stall[1] - 1.6], north, &[Browse]),
             ],
-            tools: vec![tool(Sweep, "carried-broom-stall")],
+            tools: vec![tool(Sweep, "carried-broom-stall", 0)],
         },
         Place {
             name: "the field".to_owned(),
             node: 38,
-            // On the strips between the rows, each facing a bed.
+            // On the strips between the rows, each facing a bed. The rake lies at the
+            // one most worked at.
             spots: vec![
                 Spot::new([beds[0], strips[0]], south, &[Hoe, Weed, Stretch]),
                 Spot::new([beds[1] + 0.4, strips[0]], north, &[Hoe, Weed, Stretch]),
                 Spot::new([beds[1] - 0.6, strips[1]], north, &[Hoe, Weed, Stretch]).by(39),
             ],
-            tools: vec![tool(Hoe, "carried-rake")],
+            tools: vec![tool(Hoe, "carried-rake", 1)],
         },
         Place {
             name: "the notice board".to_owned(),

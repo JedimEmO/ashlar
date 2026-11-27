@@ -19,27 +19,27 @@ pub struct Grip {
 /// where it lay when they stop.
 ///
 /// A place of the village names its tools, each a loose thing of the world
-/// ([`AshlarThing`]) by its id, with the work it is for. Whoever is doing that work at
-/// the place has it; a second person at the same work goes without.
+/// ([`AshlarThing`]) by its id, with the work it is for. Whoever takes it up for that work
+/// at the place, as [`Life::takes_tool`] says, has it; a second person at the same work
+/// goes without.
 ///
-/// `grip` says where a tool is held, by its id. A tool for two hands runs through both:
-/// its handle is the line from the left hand to the right, the head past the right, so
-/// a tool's handle has to lie along its own `x` with the head at `+x`. One for one hand
-/// sits as the right hand's grip is turned.
+/// It goes from where it lies into the hands over [`GRASP`] seconds once a hand has come
+/// down to it, as [`Villager::grasp`] says, and back over the ones before a hand comes
+/// down to let it go, so it does not jump the little that is left between where it lies
+/// and where a hand closes on it.
+///
+/// A village's tool says where it is held. `grip`, when it is given, says so instead, by
+/// the tool's id. A tool for two hands runs through both: its handle is the line from the
+/// left hand to the right, the head past the right, so a tool's handle has to lie along
+/// its own `x` with the head at `+x`. One for one hand sits as the right hand's grip is
+/// turned.
+///
+/// [`Life::takes_tool`]: ashlar_people_life::Life::takes_tool
+/// [`GRASP`]: crate::GRASP
+#[derive(Default)]
 pub struct CarryToolsPlugin {
-    /// Where the tool with this id is held.
-    pub grip: fn(&str) -> Grip,
-}
-
-impl Default for CarryToolsPlugin {
-    fn default() -> Self {
-        Self {
-            grip: |_| Grip {
-                at: Vec3::new(-0.08, 0.015, 0.05),
-                both_hands: false,
-            },
-        }
-    }
+    /// Where the tool with this id is held, when not as the village says.
+    pub grip: Option<fn(&str) -> Grip>,
 }
 
 impl Plugin for CarryToolsPlugin {
@@ -51,9 +51,28 @@ impl Plugin for CarryToolsPlugin {
     }
 }
 
-/// Where each tool is held.
+/// Where each tool is held, when the game says.
 #[derive(Resource)]
-struct ToolGrip(fn(&str) -> Grip);
+struct ToolGrip(Option<fn(&str) -> Grip>);
+
+impl ToolGrip {
+    /// Where the tool `id` is held: as the game says, or as the village's `tool` does.
+    fn of(&self, id: &str, tool: Option<&ashlar_people_life::Tool>) -> Grip {
+        if let Some(grip) = self.0 {
+            return grip(id);
+        }
+        tool.map_or(
+            Grip {
+                at: Vec3::ZERO,
+                both_hands: false,
+            },
+            |tool| Grip {
+                at: Vec3::from_array(tool.grip),
+                both_hands: tool.both_hands,
+            },
+        )
+    }
+}
 
 /// On a tool in somebody's hand: where it lay, in its building's frame.
 #[derive(Component, Clone, Copy, Debug)]
@@ -78,6 +97,18 @@ pub fn in_hands(grip: Grip, right: &GlobalTransform, left: Vec3) -> Transform {
     }
 }
 
+/// `rest` taken `grasp` of the way to `held`: where a tool is as it goes from where it lay
+/// into the hands.
+#[must_use]
+pub fn on_the_way(rest: &GlobalTransform, held: &GlobalTransform, grasp: f32) -> GlobalTransform {
+    let (rest, held) = (rest.compute_transform(), held.compute_transform());
+    GlobalTransform::from(Transform {
+        translation: rest.translation.lerp(held.translation, grasp),
+        rotation: rest.rotation.slerp(held.rotation, grasp),
+        scale: rest.scale.lerp(held.scale, grasp),
+    })
+}
+
 #[allow(
     clippy::needless_pass_by_value,
     reason = "a Bevy system's parameters are its inputs"
@@ -96,15 +127,12 @@ fn carry_tools(
         return;
     };
     let places = &life.village().places;
-    let mut held: Vec<(&str, [Entity; 2])> = Vec::new();
+    let mut held: Vec<(&str, [Entity; 2], f32)> = Vec::new();
     for (villager, person, visibility) in &people {
         let Some((doing, place)) = villager.doing() else {
             continue;
         };
-        if !villager.holding() {
-            continue;
-        }
-        if *visibility == Visibility::Hidden {
+        if !villager.holding() || *visibility == Visibility::Hidden {
             continue;
         }
         let (Some(right), Some(left)) = (
@@ -118,33 +146,44 @@ fn carry_tools(
             .iter()
             .find(|tool| tool.doing == doing);
         if let Some(tool) = tool
-            && !held.iter().any(|(thing, _)| *thing == tool.thing)
+            && !held.iter().any(|(thing, ..)| *thing == tool.thing)
         {
-            held.push((&tool.thing, [*right, *left]));
+            held.push((&tool.thing, [*right, *left], villager.grasp()));
         }
     }
-    // Which tools there are, then where each hand is, then the tools moved: the hands
-    // are read from every transform, the tools' among them.
-    let is_tool = |id: &str| {
+    let tool_of = |id: &str| {
         places
             .iter()
-            .any(|place| place.tools.iter().any(|tool| tool.thing == id))
+            .flat_map(|place| &place.tools)
+            .find(|tool| tool.thing == id)
     };
-    let tools: Vec<(Entity, Entity, Option<[Entity; 2]>, bool)> = world
+    // Which tools there are, then where each hand is, then the tools moved: the hands
+    // are read from every transform, the tools' among them.
+    let tools: Vec<(
+        Entity,
+        Entity,
+        Option<([Entity; 2], f32)>,
+        Option<Transform>,
+    )> = world
         .p1()
         .iter()
-        .filter(|(_, thing, ..)| is_tool(&thing.id))
-        .map(|(entity, thing, _, parent, lay)| {
+        .filter(|(_, thing, ..)| tool_of(&thing.id).is_some())
+        .map(|(entity, thing, transform, parent, lay)| {
             let hand = held
                 .iter()
-                .find(|(id, _)| *id == thing.id)
-                .map(|(_, hands)| *hands);
-            (entity, parent.parent(), hand, lay.is_some())
+                .find(|(id, ..)| *id == thing.id)
+                .map(|(_, hands, grasp)| (*hands, *grasp));
+            (
+                entity,
+                parent.parent(),
+                hand,
+                Some(lay.map_or(*transform, |lay| lay.0)),
+            )
         })
         .collect();
     let mut moved: Vec<(Entity, GlobalTransform, Vec3, GlobalTransform)> = Vec::new();
     for &(entity, building, hands, _) in &tools {
-        let Some([right, left]) = hands else {
+        let Some(([right, left], _)) = hands else {
             continue;
         };
         let helper = world.p0();
@@ -158,25 +197,29 @@ fn carry_tools(
         moved.push((entity, right, left.translation(), building));
     }
     let mut things = world.p1();
-    for (entity, _, hand, lying) in tools {
+    for (entity, _, hand, rest) in tools {
         let Ok((_, thing, mut transform, _, lay)) = things.get_mut(entity) else {
             continue;
         };
-        if hand.is_none() {
+        let Some((_, grasp)) = hand else {
             if let Some(lay) = lay {
                 *transform = lay.0;
                 commands.entity(entity).remove::<Lay>();
             }
             continue;
-        }
+        };
         let Some((_, right, left, building)) = moved.iter().find(|(tool, ..)| *tool == entity)
         else {
             continue;
         };
-        if !lying {
-            commands.entity(entity).insert(Lay(*transform));
+        let rest = rest.unwrap_or(*transform);
+        if lay.is_none() {
+            commands.entity(entity).insert(Lay(rest));
         }
-        let world = GlobalTransform::from(in_hands((grip.0)(&thing.id), right, *left));
+        let held_by = grip.of(&thing.id, tool_of(&thing.id));
+        let in_hands = GlobalTransform::from(in_hands(held_by, right, *left));
+        let lying = building.mul_transform(rest);
+        let world = on_the_way(&lying, &in_hands, grasp);
         *transform = world.reparented_to(building);
     }
 }
@@ -216,5 +259,20 @@ mod tests {
         };
         let hammer = in_hands(one, &turned, left);
         assert!(hammer.rotation.angle_between(Quat::from_rotation_y(1.0)) < 1e-4);
+    }
+
+    #[test]
+    fn a_tool_goes_from_where_it_lies_to_the_hands_by_degrees() {
+        let lying = GlobalTransform::from(Transform::from_xyz(1.0, 0.0, 0.5));
+        let held = GlobalTransform::from(
+            Transform::from_xyz(1.1, 0.3, 0.5).with_rotation(Quat::from_rotation_z(1.2)),
+        );
+        assert_eq!(on_the_way(&lying, &held, 0.0), lying);
+        let all = on_the_way(&lying, &held, 1.0).compute_transform();
+        assert!(all.translation.distance(Vec3::new(1.1, 0.3, 0.5)) < 1e-5);
+        assert!(all.rotation.angle_between(Quat::from_rotation_z(1.2)) < 1e-4);
+        let half = on_the_way(&lying, &held, 0.5).compute_transform();
+        assert!(half.translation.distance(Vec3::new(1.05, 0.15, 0.5)) < 1e-5);
+        assert!((half.rotation.angle_between(Quat::IDENTITY) - 0.6).abs() < 1e-4);
     }
 }
