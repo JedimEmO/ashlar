@@ -1,7 +1,9 @@
 //! The tool of a villager's work, in their hands while they are at it.
 
 use ashlar_bevy::prelude::AshlarThing;
-use ashlar_people_bevy::{AnimatePeople, AshlarPerson, DrivePeople, PersonSpawned, SocketId};
+use ashlar_people_bevy::{
+    AnimatePeople, AshlarPerson, DrivePeople, PersonSpawned, SocketId, anim::Side,
+};
 use bevy::{prelude::*, transform::helper::TransformHelper};
 
 use crate::{VillageLife, Villager};
@@ -29,10 +31,11 @@ pub struct Grip {
 /// and where a hand closes on it.
 ///
 /// A village's tool says where it is held. `grip`, when it is given, says so instead, by
-/// the tool's id. A tool for two hands runs through both: its handle is the line from the
-/// left hand to the right, the head past the right, so a tool's handle has to lie along
-/// its own `x` with the head at `+x`. One for one hand sits as the right hand's grip is
-/// turned.
+/// the tool's id. A tool for two hands runs through both: the hand nearer the chest holds
+/// it at its grip, and its head lies past the other, the hand the clip of the work works
+/// furthest from the chest with ([`Villager::far_hand`]). A tool's handle has to lie along
+/// its own `x` with the head at `-x`, as the kit's tools lie flat. One for one hand is in
+/// the right hand, turned as its grip is.
 ///
 /// [`Life::takes_tool`]: ashlar_people_life::Life::takes_tool
 /// [`GRASP`]: crate::GRASP
@@ -78,22 +81,36 @@ impl ToolGrip {
 #[derive(Component, Clone, Copy, Debug)]
 struct Lay(Transform);
 
-/// A tool held by `grip`, in the world, with the right hand at `right` and the left at
-/// `left`.
+/// A tool held by `grip`, in the world, with the hand that holds it at its grip at `near`.
+/// A tool for two hands runs from there through `far`, the other hand, and its head, at
+/// its own `-x`, lies past that one. One for one hand sits as `near` is turned, and `far`
+/// is not used.
 #[must_use]
-pub fn in_hands(grip: Grip, right: &GlobalTransform, left: Vec3) -> Transform {
+pub fn in_hands(grip: Grip, near: &GlobalTransform, far: Vec3) -> Transform {
     let rotation = if grip.both_hands {
-        let along = (right.translation() - left).normalize_or(Vec3::X);
+        // Its `+x` runs from the head to the end it is held at.
+        let along = (near.translation() - far).normalize_or(Vec3::X);
         // Its flat side keeps as near to up as the handle allows.
         let up = (Vec3::Y - along * along.y).normalize_or(Vec3::Z);
         Quat::from_mat3(&Mat3::from_cols(along, up, along.cross(up)))
     } else {
-        right.rotation()
+        near.rotation()
     };
     Transform {
-        translation: right.translation() - rotation * grip.at,
+        translation: near.translation() - rotation * grip.at,
         rotation,
         scale: Vec3::ONE,
+    }
+}
+
+/// The hand that holds a tool at its grip and the other, of the `right` hand and the
+/// `left`: for a tool in both, the one nearer the chest and the far one, past which its
+/// head lies, as the work holds it; a tool for one hand is in the right.
+fn near_and_far<T>(both: bool, far_hand: Option<Side>, right: T, left: T) -> [T; 2] {
+    match far_hand {
+        Some(Side::Left) if both => [right, left],
+        _ if both => [left, right],
+        _ => [right, left],
     }
 }
 
@@ -148,7 +165,9 @@ fn carry_tools(
         if let Some(tool) = tool
             && !held.iter().any(|(thing, ..)| *thing == tool.thing)
         {
-            held.push((&tool.thing, [*right, *left], villager.grasp()));
+            let both = grip.of(&tool.thing, Some(tool)).both_hands;
+            let hands = near_and_far(both, villager.far_hand(), *right, *left);
+            held.push((&tool.thing, hands, villager.grasp()));
         }
     }
     let tool_of = |id: &str| {
@@ -183,18 +202,18 @@ fn carry_tools(
         .collect();
     let mut moved: Vec<(Entity, GlobalTransform, Vec3, GlobalTransform)> = Vec::new();
     for &(entity, building, hands, _) in &tools {
-        let Some(([right, left], _)) = hands else {
+        let Some(([near, far], _)) = hands else {
             continue;
         };
         let helper = world.p0();
-        let (Ok(right), Ok(left), Ok(building)) = (
-            helper.compute_global_transform(right),
-            helper.compute_global_transform(left),
+        let (Ok(near), Ok(far), Ok(building)) = (
+            helper.compute_global_transform(near),
+            helper.compute_global_transform(far),
             helper.compute_global_transform(building),
         ) else {
             continue;
         };
-        moved.push((entity, right, left.translation(), building));
+        moved.push((entity, near, far.translation(), building));
     }
     let mut things = world.p1();
     for (entity, _, hand, rest) in tools {
@@ -208,8 +227,7 @@ fn carry_tools(
             }
             continue;
         };
-        let Some((_, right, left, building)) = moved.iter().find(|(tool, ..)| *tool == entity)
-        else {
+        let Some((_, near, far, building)) = moved.iter().find(|(tool, ..)| *tool == entity) else {
             continue;
         };
         let rest = rest.unwrap_or(*transform);
@@ -217,7 +235,7 @@ fn carry_tools(
             commands.entity(entity).insert(Lay(rest));
         }
         let held_by = grip.of(&thing.id, tool_of(&thing.id));
-        let in_hands = GlobalTransform::from(in_hands(held_by, right, *left));
+        let in_hands = GlobalTransform::from(in_hands(held_by, near, *far));
         let lying = building.mul_transform(rest);
         let world = on_the_way(&lying, &in_hands, grasp);
         *transform = world.reparented_to(building);
@@ -229,25 +247,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_tool_for_two_hands_runs_through_both_with_its_head_past_the_right() {
-        let right = GlobalTransform::from_xyz(0.3, 1.0, 0.2);
-        let left = Vec3::new(-0.1, 1.3, 0.1);
+    fn a_tool_for_two_hands_runs_through_both_with_its_head_past_the_far_one() {
+        // A rake worked as the hoe works it: the near hand high by the chest, the far one
+        // low and out in front.
+        let near = GlobalTransform::from_xyz(0.1, 1.2, 0.2);
+        let far = Vec3::new(-0.2, 0.7, 0.6);
         let grip = Grip {
-            at: Vec3::new(0.05, 0.015, 0.12),
+            at: Vec3::new(0.31, 0.015, 0.175),
             both_hands: true,
         };
-        let broom = in_hands(grip, &right, left);
-        // The point it is held at is in the right hand.
-        let held = broom.transform_point(grip.at);
-        assert!(held.distance(right.translation()) < 1e-4);
-        // The left hand is on the handle's line, on the side away from the head.
-        let handle = broom.rotation * Vec3::X;
-        let to_left = left - right.translation();
+        let rake = in_hands(grip, &near, far);
+        // The point it is held at is in the near hand.
+        let held = rake.transform_point(grip.at);
+        assert!(held.distance(near.translation()) < 1e-4);
+        // The far hand is on the handle's line, on the side of the head, and the head is
+        // the lower end.
+        let handle = rake.rotation * Vec3::NEG_X;
+        let to_far = far - near.translation();
         assert!(
-            to_left.cross(handle).length() < 1e-4,
-            "the left hand is off the handle"
+            to_far.cross(handle).length() < 1e-4,
+            "the far hand is off the handle"
         );
-        assert!(to_left.dot(handle) < 0.0, "the head is past the right hand");
+        assert!(to_far.dot(handle) > 0.0, "the head is past the far hand");
+        let tines = rake.transform_point(Vec3::new(-0.73, 0.0, 0.175));
+        let top = rake.transform_point(Vec3::new(0.73, 0.0, 0.175));
+        assert!(
+            tines.y < top.y,
+            "the head is down at the ground: {tines} {top}"
+        );
 
         // A tool for one hand turns as the hand does.
         let turned = GlobalTransform::from(
@@ -257,7 +284,7 @@ mod tests {
             at: Vec3::new(-0.08, 0.015, 0.05),
             both_hands: false,
         };
-        let hammer = in_hands(one, &turned, left);
+        let hammer = in_hands(one, &turned, far);
         assert!(hammer.rotation.angle_between(Quat::from_rotation_y(1.0)) < 1e-4);
     }
 

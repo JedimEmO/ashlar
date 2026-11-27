@@ -154,7 +154,7 @@ pub struct Tool {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spot: Option<u16>,
     /// Where on the tool the right hand holds it, in the tool's own frame: its handle
-    /// along `x` with the head at `+x`, lying flat.
+    /// along `x` with the head at `-x`, lying flat.
     #[serde(default)]
     pub grip: [f32; 3],
     /// Whether the left hand holds it too, further down the handle.

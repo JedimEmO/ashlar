@@ -68,27 +68,82 @@ pub type Tool = (&'static str, &'static str, Option<&'static str>, [f64; 2]);
 /// what is left over 0.15 s, `GRASP` in `ashlar-people-life-bevy`.
 pub const PUT_DOWN_GRIPS: [[f64; 3]; 2] = [[-0.019, 0.053, 0.479], [0.087, 0.029, 0.483]];
 
-/// Where on the tool called `name` the right hand holds it, in its own frame, and whether
-/// the left holds it too. A tool lies flat in its file: its handle along `x` with the
-/// head at `+x`, the middle of its length at the origin, and the handle's line `z` metres
-/// in from the origin's edge, where `z` is half the head's width.
+/// Where on the tool called `name` it is held, in its own frame, and whether it takes two
+/// hands. A tool lies flat in its file: its handle along `x` with the head at `-x`, the
+/// middle of its length at the origin, and the handle's line `z` metres in from the
+/// origin's edge, where `z` is half the head's width.
+///
+/// A tool for two hands is held there by the hand nearer the chest, and its head lies past
+/// the other. Where along the handle is measured on the takes of its work with the
+/// `stay_ends` example of `ashlar-people-anim`, as the reach from the near hand at which
+/// the head comes down to the ground in the stroke: about 1.05 m for the rake in `hoe` and
+/// 1.1 m for the broom in `sweep`. Held at the top of the handle the head would be in the
+/// ground for two thirds of the stroke, as much as half a metre deep, so the near hand
+/// holds the rake 0.42 m from its top and the broom 0.52 m from its top. The axe is held
+/// 8 cm from the end away from its head, and the hammer, in one hand, 9 cm from it.
 #[must_use]
 pub fn grip_of(name: &str) -> ([f32; 3], bool) {
     if name.contains("broom") {
-        ([0.05, 0.015, 0.12], true)
+        ([0.29, 0.015, 0.12], true)
     } else if name.contains("rake") {
-        ([0.1, 0.015, 0.25], true)
+        ([0.31, 0.015, 0.175], true)
     } else if name.contains("axe") {
-        ([-0.05, 0.015, 0.06], true)
+        ([0.32, 0.015, 0.04], true)
     } else {
-        ([-0.08, 0.015, 0.05], false)
+        ([0.08, 0.015, 0.085], false)
     }
 }
 
+/// The take a tool is worked in, by the work it is for: the clip the planned day plays for
+/// it first.
+fn work_take(doing: ashlar_people_life::Activity) -> Option<&'static str> {
+    use ashlar_people_life::Activity::{Chop, Hammer, Hoe, Sweep};
+    match doing {
+        Hoe => Some("hoe"),
+        Sweep => Some("sweep"),
+        Chop => Some("chop"),
+        Hammer => Some("hammer"),
+        _ => None,
+    }
+}
+
+/// Whether the take of the work `doing` works furthest from the chest with the right hand,
+/// as `Clip::far_hand` finds it on a person: the head of a tool for two hands lies past
+/// that hand, in the hands and on the ground alike.
+fn works_right(doing: ashlar_people_life::Activity) -> bool {
+    use std::collections::BTreeMap;
+    use std::sync::{Mutex, OnceLock};
+    static READ: OnceLock<Mutex<BTreeMap<&'static str, bool>>> = OnceLock::new();
+    let Some(take) = work_take(doing) else {
+        return true;
+    };
+    let mut read = READ
+        .get_or_init(Mutex::default)
+        .lock()
+        .expect("not poisoned");
+    *read.entry(take).or_insert_with(|| {
+        let source = std::path::Path::new(crate::people::SOURCE).join("motion");
+        let sidecar = std::fs::read(source.join(format!("{take}.json")))
+            .unwrap_or_else(|_| panic!("the sidecar of {take}"));
+        let read: ashlar_people_bake::anim::Take =
+            serde_json::from_slice(&sidecar).unwrap_or_else(|_| panic!("{take}'s sidecar"));
+        let npz = std::fs::read(source.join(format!("{take}.npz")))
+            .unwrap_or_else(|_| panic!("the take {take}"));
+        let motion = ashlar_people_bake::anim::Motion::from_npz(&npz)
+            .unwrap_or_else(|_| panic!("{take} reads"));
+        let [left, right] = ashlar_people_bake::anim::reaches_of(
+            &motion,
+            &ashlar_people_bake::anim::Retarget::from(&read),
+        );
+        right >= left
+    })
+}
+
 /// Where the tool called `name` lies, as the middle of its footprint, world `[x, z]`, and
-/// its yaw: flat, its handle along the line from where the left hand comes down to the
-/// right, the head past the right, and the point the right hand holds it at where the
-/// right hand comes down, for whoever stands at the spot it is taken up at.
+/// its yaw: flat, the way its work holds it, for whoever stands at the spot it is taken up
+/// at. A tool for two hands lies along the line from where the near hand comes down to
+/// where the far one does, its head past the far one, and the point it is held at where
+/// the near one comes down; a tool for one hand under the right hand.
 ///
 /// # Panics
 ///
@@ -97,11 +152,12 @@ pub fn grip_of(name: &str) -> ([f32; 3], bool) {
 #[must_use]
 pub fn laid(name: &str, kit: &Kit, request: &ThingRequest) -> ([f64; 2], f64) {
     let id = tool_id(name);
-    let (place, spot) = crate::village::places()
+    let (place, spot, doing) = crate::village::places()
         .into_iter()
         .find_map(|place| {
-            let spot = place.tools.iter().find(|tool| tool.thing == id)?.spot?;
-            Some((place.clone(), spot))
+            let tool = place.tools.iter().find(|tool| tool.thing == id)?;
+            let (spot, doing) = (tool.spot?, tool.doing);
+            Some((place.clone(), spot, doing))
         })
         .unwrap_or_else(|| panic!("no place lays {name} at a spot"));
     let spot = &place.spots[usize::from(spot)];
@@ -109,9 +165,19 @@ pub fn laid(name: &str, kit: &Kit, request: &ThingRequest) -> ([f64; 2], f64) {
     let turn = DQuat::from_rotation_y(facing.x.atan2(facing.y));
     let stand = DVec3::new(f64::from(spot.at[0]), 0.0, f64::from(spot.at[1]));
     let [right, left] = PUT_DOWN_GRIPS.map(|grip| stand + turn * DVec3::from_array(grip));
-    let along = (right - left).with_y(0.0).normalize_or(turn * DVec3::NEG_X);
+    // It lies the way its work holds it: held by the near hand, its head past the far one.
+    // A tool for one hand is in the right.
+    let (grip, both_hands) = grip_of(name);
+    let (near, far) = if both_hands && !works_right(doing) {
+        (right, left)
+    } else if both_hands {
+        (left, right)
+    } else {
+        (right, right + (right - left))
+    };
+    // Its `+x` runs from the head to the end it is held at.
+    let along = (near - far).with_y(0.0).normalize_or(turn * DVec3::X);
     let yaw = (-along.z).atan2(along.x);
-    let (grip, _) = grip_of(name);
     let family = TOOLS
         .iter()
         .find(|tool| tool.0 == name)
@@ -121,7 +187,7 @@ pub fn laid(name: &str, kit: &Kit, request: &ThingRequest) -> ([f64; 2], f64) {
         .unwrap_or_else(|| panic!("no family {family}"))
         .footprint(request);
     let held = DVec3::new(f64::from(grip[0]), 0.0, f64::from(grip[2]) - 0.5 * deep);
-    let middle = right - DQuat::from_rotation_y(yaw) * held;
+    let middle = near - DQuat::from_rotation_y(yaw) * held;
     ([middle.x, middle.z], yaw)
 }
 
@@ -892,9 +958,11 @@ mod tests {
             }
             let (at, yaw) = laid(name, &kit, &request);
             assert_eq!(chunk_of(at), chunk_of(near), "{name} is laid in its street");
-            // The point it is held at is where the right hand comes down, at the spot.
+            // The point it is held at is where the near hand comes down, at the spot: the
+            // left, for every take of work holds its tool's head past the right, and the
+            // right for the hammer, which is held in one.
             let [_, _, deep] = kit.get(family).expect("a family").footprint(&request);
-            let (grip, _) = grip_of(name);
+            let (grip, both_hands) = grip_of(name);
             let turn = DQuat::from_rotation_y(yaw);
             let held = DVec3::new(at[0], 0.0, at[1])
                 + turn * DVec3::new(f64::from(grip[0]), 0.0, f64::from(grip[2]) - 0.5 * deep);
@@ -912,8 +980,15 @@ mod tests {
             let facing = DVec2::new(f64::from(spot.facing[0]), f64::from(spot.facing[1]));
             let hand = stand
                 + DQuat::from_rotation_y(facing.x.atan2(facing.y))
-                    * DVec3::from_array(PUT_DOWN_GRIPS[0]).with_y(0.0);
+                    * DVec3::from_array(PUT_DOWN_GRIPS[usize::from(both_hands)]).with_y(0.0);
             assert!(held.distance(hand) < 1e-6, "{name}: {held} and {hand}");
+            // And its head, at its `-x`, is past the far hand: to the person's right.
+            let headward = turn * DVec3::NEG_X;
+            let right = DQuat::from_rotation_y(facing.x.atan2(facing.y)) * DVec3::NEG_X;
+            assert!(
+                headward.dot(right) > 0.9,
+                "{name} lies with its head to the right"
+            );
             assert!(
                 (stand.distance(held) - 0.48).abs() < 0.02,
                 "{name} lies half a metre before the spot"

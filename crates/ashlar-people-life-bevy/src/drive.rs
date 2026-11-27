@@ -3,7 +3,7 @@
 use ashlar_bevy::prelude::AshlarClock;
 use ashlar_people_bevy::{
     Claims, Leaving, LookAt, Motion, PersonClips, PersonDrive, PersonRig, PersonSpawned,
-    drive::EYES,
+    anim::Side, drive::EYES,
 };
 use ashlar_people_life::{Activity, Gait, Moment, SAY, Voice};
 use bevy::prelude::*;
@@ -261,6 +261,11 @@ pub struct Villager {
     /// The seconds into each clip played once at which a hand is lowest, by name, as
     /// they are worked out.
     reaches: Vec<(String, f32)>,
+    /// The hand further from the chest in each clip, by name, past which the head of a
+    /// tool held in both goes.
+    far_hands: Vec<(String, Side)>,
+    /// The far hand of the work they hold the tool of their work for, while they hold it.
+    far_hand: Option<Side>,
 }
 
 impl Villager {
@@ -283,6 +288,8 @@ impl Villager {
             last: None,
             grasp: 0.0,
             reaches: Vec::new(),
+            far_hands: Vec::new(),
+            far_hand: None,
         }
     }
 
@@ -308,6 +315,15 @@ impl Villager {
     #[must_use]
     pub const fn grasp(&self) -> f32 {
         self.grasp
+    }
+
+    /// Which hand the head of the tool of their work goes past, while they hold it: the
+    /// hand further from the chest in the clip of the work, as `Clip::far_hand` says. It is
+    /// the work's for the whole of the stay, so the tool is taken up, worked and put down
+    /// the same way round. `None` while they hold nothing, or have no rig to tell.
+    #[must_use]
+    pub const fn far_hand(&self) -> Option<Side> {
+        self.far_hand
     }
 
     /// Their own time at `now`: the village's, less what they are behind it.
@@ -336,6 +352,16 @@ pub(crate) fn learn_gait(
                 (clip.name.clone(), reach)
             })
             .collect();
+        // Which hand each clip works furthest from the chest with, once, not each frame:
+        // a tool's head goes past it, and must not turn end for end mid-stroke.
+        villager.far_hands = rig.map_or_else(Vec::new, |rig| {
+            clips
+                .0
+                .clips()
+                .iter()
+                .map(|clip| (clip.name.clone(), clip.far_hand(&rig.0)))
+                .collect()
+        });
         let run = settings.run.as_str();
         let travels = |running: bool| {
             clips
@@ -633,6 +659,16 @@ pub(crate) fn drive_villagers<F: Footing>(
         } else {
             0.0
         };
+        // The tool is held the way its work holds it, from picking it up to putting it down.
+        villager.far_hand = tool
+            .then(|| first_held(clips, (settings.clips)(moment.doing, moment.voice)))
+            .and_then(|work| {
+                villager
+                    .far_hands
+                    .iter()
+                    .find(|(clip, _)| clip == work)
+                    .map(|(_, side)| *side)
+            });
         let (clip, into, travels, mut leaving) = match phase {
             Some(phase) => (phase.clip, phase.time, false, phase.leaving),
             None if walking => walk_at(&moment, gait.as_deref(), clips, fade, |seconds| {
