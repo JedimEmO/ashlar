@@ -49,6 +49,23 @@ pub use village::{
 pub const TURN: f32 = 1.4;
 /// Seconds one person speaks before another of the company does.
 pub const SAY: f64 = 6.5;
+/// Seconds over which a company turns from one speaker to the next.
+pub const HEED: f32 = 0.9;
+/// How far from the middle of the company towards the speaker a listener turns, as a
+/// share of the angle between them: the head turns the rest of the way.
+const ATTEND: f32 = 0.5;
+
+/// Who else is in company with a person at a place.
+struct Company {
+    /// The middle of the others.
+    centre: Vec2,
+    /// Which of the whole company is speaking.
+    speaker: usize,
+    /// Where the speaker stands.
+    speaker_at: Vec2,
+    /// The seconds the others have all been there and will all stay, whichever is less.
+    together: f32,
+}
 
 /// Whose turn it is in a company.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,6 +110,10 @@ pub struct Moment {
     /// Seconds at the end of a stay they spend turning to the way they walk out. Nothing
     /// when they do not walk out, or are walking.
     pub turn_out: f32,
+    /// Where on the ground the one they attend to stands, in company: whoever is
+    /// speaking, or for the speaker the middle of the others. It goes over to the next
+    /// speaker over [`HEED`] when the turn passes.
+    pub heeds: Option<Vec2>,
 }
 
 /// Why somebody is out of their plan while a detour is open.
@@ -589,6 +610,7 @@ impl Life {
             .checked_sub(1)
             .map(|before| (plan.steps[before].doing(), plan.steps[before].seconds()));
         let mut turn_in = 0.0;
+        let mut heeds = None;
         let (at, mut facing, doing, place, voice) = match &step.kind {
             StepKind::Go { walk, place, .. } => {
                 // A walk says how fast it is walked by how long it is given.
@@ -612,6 +634,7 @@ impl Life {
                     pace,
                     turn_in: 0.0,
                     turn_out: 0.0,
+                    heeds: None,
                 };
             }
             StepKind::Held {
@@ -626,18 +649,17 @@ impl Life {
                 let at = Vec2::from(stood.at);
                 let mut facing = Vec2::from(stood.facing).normalize_or(Vec2::X);
                 let mut voice = Voice::Alone;
-                if doing.together() {
-                    let company = self.company(resident, *place, time);
-                    if let Some((centre, speaker, together)) = company {
-                        // They turn to the others as they come and away as they go.
-                        let towards = (centre - at).normalize_or(facing);
-                        facing = turn(facing, towards, smooth(together / TURN));
-                        voice = if speaker == resident {
-                            Voice::Speaking
-                        } else {
-                            Voice::Listening
-                        };
-                    }
+                if doing.together()
+                    && let Some((towards, look, together, speaking)) =
+                        self.attend(resident, *place, at, facing, time)
+                {
+                    facing = turn(facing, towards, smooth(together / TURN));
+                    heeds = Some(look);
+                    voice = if speaking {
+                        Voice::Speaking
+                    } else {
+                        Voice::Listening
+                    };
                 }
                 // They come in facing the way they walked. One who is held faces the
                 // way they faced already.
@@ -675,14 +697,54 @@ impl Life {
             pace: 0.0,
             turn_in,
             turn_out,
+            heeds,
         }
     }
 
-    /// Who else is in company with `resident` at `place`: the middle of the others, which
-    /// of the whole company is speaking, and the seconds the others have all been there
-    /// and will all stay, whichever is less. `None` when nobody else is.
-    fn company(&mut self, resident: usize, place: u16, time: f64) -> Option<(Vec2, usize, f32)> {
+    /// How `resident`, standing at `at` facing by `facing` in company at `place`, attends
+    /// to it at `time`: the way they turn, the point they look at, the seconds the company
+    /// has been together, and whether they are the one speaking. Whoever speaks is faced
+    /// half way from the middle of the others, and looked at; the speaker faces and looks
+    /// at the middle. When the turn passes, body and look go over to the next speaker
+    /// over [`HEED`]. `None` when nobody else is there.
+    fn attend(
+        &mut self,
+        resident: usize,
+        place: u16,
+        at: Vec2,
+        facing: Vec2,
+        time: f64,
+    ) -> Option<(Vec2, Vec2, f32, bool)> {
+        let company = self.company(resident, place, time)?;
+        let middle = (company.centre - at).normalize_or(facing);
+        let heed = |speaker: usize, speaker_at: Vec2| {
+            if speaker == resident {
+                (middle, company.centre)
+            } else {
+                let them = (speaker_at - at).normalize_or(middle);
+                (turn(middle, them, ATTEND), speaker_at)
+            }
+        };
+        let (mut towards, mut look) = heed(company.speaker, company.speaker_at);
+        #[allow(clippy::cast_possible_truncation, reason = "seconds into a turn")]
+        let said = time.rem_euclid(SAY) as f32;
+        if said < HEED
+            && let Some(was) = self.company(resident, place, time - f64::from(said) - 0.01)
+            && was.speaker != company.speaker
+        {
+            let (from, looked) = heed(was.speaker, was.speaker_at);
+            let share = smooth(said / HEED);
+            towards = turn(from, towards, share);
+            look = looked.lerp(look, share);
+        }
+        Some((towards, look, company.together, company.speaker == resident))
+    }
+
+    /// Who else is in company with `resident` at `place` at `time`. `None` when nobody
+    /// else is.
+    fn company(&mut self, resident: usize, place: u16, time: f64) -> Option<Company> {
         let mut company = vec![resident];
+        let mut spots = Vec::new();
         let mut centre = Vec2::ZERO;
         let mut together = f64::INFINITY;
         for other in (0..self.village.residents.len()).filter(|&other| other != resident) {
@@ -696,8 +758,10 @@ impl Life {
                 && theirs == place
                 && doing.together()
             {
-                centre +=
+                let stood =
                     Vec2::from(self.village.places[usize::from(place)].spots[usize::from(spot)].at);
+                centre += stood;
+                spots.push((other, stood));
                 company.push(other);
                 together = together.min(time - step.start).min(step.end - time);
             }
@@ -722,7 +786,16 @@ impl Life {
             company[(scramble(said ^ (u64::from(place) << 48)) % company.len() as u64) as usize];
         #[allow(clippy::cast_possible_truncation, reason = "seconds of a stay")]
         let together = together.max(0.0) as f32;
-        Some((centre / others, speaker, together))
+        let speaker_at = spots
+            .iter()
+            .find(|(other, _)| *other == speaker)
+            .map_or(centre / others, |(_, stood)| *stood);
+        Some(Company {
+            centre: centre / others,
+            speaker,
+            speaker_at,
+            together,
+        })
     }
 
     /// The day `resident` is in at `time`, a line a step: the hour it starts and what it is.

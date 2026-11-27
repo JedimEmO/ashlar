@@ -277,17 +277,88 @@ fn people_who_meet_face_one_another_and_take_turns() {
                 .count();
             assert_eq!(speaking, 1, "one speaks at a time");
             let settled = |m: &Moment| m.into > 2.0 * TURN && m.left > 2.0 * TURN;
-            if settled(moment) && others.iter().all(|other| settled(other)) {
+            #[allow(clippy::cast_possible_truncation, reason = "seconds into a turn")]
+            let into_turn = time.rem_euclid(crate::SAY) as f32;
+            if settled(moment) && others.iter().all(|other| settled(other)) && into_turn > HEED {
                 let centre = others.iter().map(|other| other.at).sum::<Vec2>()
                     / f32::from(u8::try_from(others.len()).unwrap_or(u8::MAX));
                 let towards = (centre - moment.at).normalize();
-                assert!(moment.facing.dot(towards) > 0.99, "they face the others");
+                let speaker = company
+                    .iter()
+                    .find(|m| m.place == moment.place && m.voice == Voice::Speaking)
+                    .expect("one speaks");
+                if moment.voice == Voice::Speaking {
+                    assert!(
+                        moment.facing.dot(towards) > 0.99,
+                        "the speaker faces the others"
+                    );
+                    assert_eq!(moment.heeds, Some(centre));
+                } else {
+                    // A listener faces half way from the others to the speaker, and looks
+                    // at the speaker.
+                    let them = (speaker.at - moment.at).normalize();
+                    let half = towards.angle_to(them) * 0.5;
+                    assert!(
+                        (towards.angle_to(moment.facing) - half).abs() < 0.02,
+                        "a listener turns half way to the speaker"
+                    );
+                    assert_eq!(moment.heeds, Some(speaker.at));
+                }
             }
             met += 1;
         }
         time += 11.0;
     }
     assert!(met > 20, "in a week people meet: {met}");
+}
+
+#[test]
+fn a_company_turns_to_the_next_speaker_by_degrees() {
+    let mut life = life();
+    let people = life.village().residents.len();
+    let step = 1.0 / 60.0;
+    let mut changes = 0;
+    let mut time = life.time_of(1, 6.0);
+    let end = life.time_of(3, 0.0);
+    while time < end && changes < 12 {
+        // Each time a turn passes, everybody in company is followed over it frame by frame.
+        let passing = (time / crate::SAY).ceil() * crate::SAY;
+        for resident in 0..people {
+            let before = life.moment(resident, passing - 0.05);
+            let after = life.moment(resident, passing + 1.5);
+            if before.voice == Voice::Alone || after.voice == Voice::Alone {
+                continue;
+            }
+            if before
+                .heeds
+                .zip(after.heeds)
+                .is_none_or(|(a, b)| a.distance(b) < 0.1)
+            {
+                continue;
+            }
+            changes += 1;
+            let mut last = before;
+            let mut t = passing - 0.05;
+            while t < passing + 1.5 {
+                t += step;
+                let now = life.moment(resident, t);
+                assert!(
+                    now.facing.angle_to(last.facing).abs() < 0.05,
+                    "{resident} turned {} rad in a frame at {t}",
+                    now.facing.angle_to(last.facing)
+                );
+                if let (Some(a), Some(b)) = (now.heeds, last.heeds) {
+                    assert!(a.distance(b) < 0.1, "{resident}'s look jumped at {t}");
+                }
+                last = now;
+            }
+        }
+        time = passing + 0.1;
+    }
+    assert!(
+        changes > 3,
+        "a turn passes among people in company: {changes}"
+    );
 }
 
 #[test]

@@ -3,6 +3,7 @@
 use ashlar_bevy::prelude::AshlarClock;
 use ashlar_people_bevy::{
     Claims, Leaving, LookAt, Motion, PersonClips, PersonDrive, PersonRig, PersonSpawned,
+    drive::EYES,
 };
 use ashlar_people_life::{Activity, Life, Moment, SAY, Voice};
 use bevy::prelude::*;
@@ -458,11 +459,29 @@ pub(crate) fn drive_villagers<F: Footing>(
         drive.seen = true;
         drive.at = Vec3::new(moment.at.x, height, moment.at.y);
         drive.facing = moment.facing;
-        drive.look = presence.eyes.map(|eyes| LookAt {
-            at: eyes,
-            near: settings.notice_near,
-            far: settings.notice_far,
-        });
+        // In company the head turns to whoever they attend to, and to the eyes in
+        // `Presence` as those come near: the look's point goes over from one to the other
+        // by the same degrees the look comes on by, so it never snaps between them.
+        let attends = moment
+            .heeds
+            .map(|heeds| Vec3::new(heeds.x, height + EYES, heeds.y));
+        drive.look = match (presence.eyes, attends) {
+            (Some(eyes), Some(attends)) => {
+                let away = eyes.distance(drive.at + Vec3::Y * EYES);
+                let near = ((settings.notice_far - away)
+                    / (settings.notice_far - settings.notice_near))
+                    .clamp(0.0, 1.0);
+                Some(LookAt::always(
+                    attends.lerp(eyes, near * near * (3.0 - 2.0 * near)),
+                ))
+            }
+            (None, Some(attends)) => Some(LookAt::always(attends)),
+            (eyes, None) => eyes.map(|eyes| LookAt {
+                at: eyes,
+                near: settings.notice_near,
+                far: settings.notice_far,
+            }),
+        };
 
         // One going faster than they walk is running, if they have a clip for it.
         let pace = life.village().residents[index].pace;
@@ -681,6 +700,7 @@ mod tests {
             pace: 0.0,
             turn_in: 1.0,
             turn_out: 0.8,
+            heeds: None,
         }
     }
 
