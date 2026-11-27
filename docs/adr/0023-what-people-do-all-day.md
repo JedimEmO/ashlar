@@ -109,6 +109,7 @@ A place can have tools: a rake at the field, a broom by each door and behind the
 Each is a thing of the kit, laid flat where it is used by the content step and drawn loose, so the game can move it.
 While somebody does the work a tool is for, the game puts it in their hands, and back where it lay when they stop.
 A tool for two hands runs through both: its handle is the line from the left hand to the right, with the head past the right.
+(Amended 2026-11-27 by ADR 0031: the head was at the wrong end of the tool's frame, and came out at the shoulder; it lies past the hand the work holds furthest from the chest.)
 The takes were made with no tool in them, and the line through the hands is where the model put the handle it imagined.
 Two people at one work share one tool, and the second goes without.
 

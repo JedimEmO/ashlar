@@ -1,6 +1,7 @@
 # ADR 0031: The ends of a walk, a tool in the hand, and the ground a scene stands on
 
 Status: accepted, 2026-11-27.
+Amended 2026-11-27: a tool for two hands is held with its head past the hand the work holds furthest from the chest, and every tool by the right end; see "Since".
 
 ## Context
 
@@ -58,6 +59,7 @@ The take of picking up reached down with the right hand beside the right foot an
 A tool belongs to one spot of its place now, `Tool::spot`, and only whoever works at that spot takes it up.
 The content step lays it there: flat, its handle along the line from where the left grip comes down to the right, the head past the right,
 the point it is held at under the right grip, and on the slope of the ground under its handle rather than sunk at its lowest corner.
+(Amended 2026-11-27, see "Since": held by the near hand, the head past the far one, which is the right in every take of work we have.)
 Where the grips come down is `PUT_DOWN_GRIPS`, the mean over the nine cooked bodies, measured with the `stay_ends` example.
 Each body's own grips come down within 5 cm of it along the ground.
 `Tool::grip` and `both_hands` say where a tool is held, in the village, where the game kept its own table.
@@ -196,3 +198,36 @@ So a rebuild moves these shots by as much as the difference, and we cannot say t
 - `ashlar_people_life_bevy::{Played, GRASP, on_the_way}`, `Villager::grasp`.
 - The template's content step lays tools with `streets::laid` and `PUT_DOWN_GRIPS`, gives each tool a spot and a grip, writes each resident's walk ends, and cooks six clips of setting out and stopping.
 - The template game films with `--film-before`, logs a still with `--log`, and logs hips, grips and tools.
+
+## Since
+
+On 2026-11-27 the owner watched a film and saw the smallholder's rake held upside down, its head up at his shoulder and the bare end of the handle on the bed.
+The clerk's broom was the same, and the woodcutter's axe stuck out as far one side of his hands as the other.
+
+**The tools' heads were at the wrong end of their own frames.** The kit draws a tool upright with its head at the foot and lays it flat by turning its length onto `x`,
+so a laid tool's head is at its `-x`. The game and the content step took it to be at `+x`: the head went past the right hand,
+and the right hand is the lower one in hoeing and sweeping, so the head came out past the upper hand instead.
+The grips were measured from the wrong end as well. The rake and the broom were held near the middle of the handle,
+the axe 5 cm from the middle, and the hammer 9 cm from its head.
+
+**Which hand the head goes past is the take's.** `Clip::far_hand` says, once a clip, which hand is further from the chest where the clip works:
+each pose weighted by how fast the hands move against the chest there, so the strokes count and the rests between them do not.
+Unweighted, sweeping and chopping came out near a tie, 50% and 55% of frames; weighted, the right hand is further by 0.19 m of the take in `sweep`,
+0.25 in `hoe` and 0.09 in `chop`, and on every one of the nine cooked bodies by 0.13 to 0.16, 0.19 to 0.23 and 0.08 to 0.10.
+`put-down` is a tie, 0.000 to 0.001 m either way by body, and its far hand comes out left on some bodies and right on others.
+So a tool is held from picking up to putting down the way the clip of its work holds it, `Villager::far_hand`, and the content step lays it so,
+reading the same measure off the take, `reaches_of`; a tool never turns end for end between lying, being taken up and being worked.
+A tool for two hands is held at its grip by the near hand, and its head lies past the far one. The hammer, for one, is in the right hand.
+
+**Where along the handle is measured, not guessed.** Held at the top of its handle, as a rake is, the rake's head would be in the ground for 60 to 70% of the `hoe` stroke and as much as half a metre deep:
+the take's hands sit low and its handle steep. `stay_ends` finds the reach from the near grip at which the head comes down to the ground:
+about 1.05 m for the rake and 1.1 m for the broom. So the near hand holds the rake 0.42 m from its top and the broom 0.52 m from its top,
+the axe 8 cm from the end away from its head, and the hammer 9 cm from the end of its handle.
+
+Filmed after, with `--film-follow` close by: the rake's head comes within 2 cm of the bed at the bottom of the stroke and never into it over 4 s, 11 cm up at the median;
+the broom's head, over a whole loop of `sweep`, is 0.58 m up at the median, in the ground in 13% of frames and 0.35 m deep at the most, because the take's hands rise and dip far more than a broom's stroke does;
+the raised axe has its head at the top. The hammer is held by its handle now; `hammer` kneels with the hands on the ground, and the hammer lies in it, its head 0.11 m under the feet.
+Strips: `target/people/ends/hold/{rake,broom,axe}-compare.png`, before above and after below, and `hold/*-before.png` and `hold/*-after.png`.
+
+Still short: the broom misses the ground for most of its stroke, and goes into it at the bottom; the hoe and the chop rest between strokes with the hands at the sides, and the tool lies across the hips there;
+the woodcutter splits beside the block, not on it; and the hammer is in the ground.
