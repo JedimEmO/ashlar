@@ -1,5 +1,7 @@
 //! Clips: poses at even intervals, for one skeleton.
 
+use glam::Vec3;
+
 use crate::pose::Pose;
 use crate::rig::{Rig, Side};
 
@@ -100,6 +102,58 @@ impl Clip {
             .min_by(|(_, a), (_, b)| low(a).total_cmp(&low(b)))
             .map_or(0, |(index, _)| index);
         lowest as f32 / FRAMES_PER_SECOND
+    }
+
+    /// How far each hand is from the chest over the clip, left then right, each pose
+    /// weighted by how fast the hands move there against the chest: where the clip works,
+    /// not where it rests between strokes.
+    #[must_use]
+    pub fn reaches(&self, rig: &Rig) -> [f32; 2] {
+        let chest = rig.spine.last().copied().unwrap_or(rig.pelvis);
+        let hands: Vec<[Vec3; 2]> = self
+            .frames
+            .iter()
+            .map(|pose| {
+                let at = pose.position(rig, chest);
+                Side::BOTH.map(|side| pose.position(rig, rig.arm(side).end) - at)
+            })
+            .collect();
+        let count = hands.len();
+        let mut sums = [0.0_f32; 2];
+        let mut weights = 0.0_f32;
+        for index in 0..count {
+            let next = if self.looped {
+                (index + 1) % count
+            } else {
+                (index + 1).min(count - 1)
+            };
+            let moved =
+                hands[index][0].distance(hands[next][0]) + hands[index][1].distance(hands[next][1]);
+            for side in 0..2 {
+                sums[side] += moved * hands[index][side].length();
+            }
+            weights += moved;
+        }
+        if weights <= f32::EPSILON {
+            // A clip that never moves its hands: each pose alike.
+            let all = count.max(1) as f32;
+            return [0, 1]
+                .map(|side| hands.iter().map(|hand| hand[side].length()).sum::<f32>() / all);
+        }
+        sums.map(|sum| sum / weights)
+    }
+
+    /// The hand further from the chest where the clip works, as [`Clip::reaches`] says:
+    /// past it lies the head of a tool held in both, the far end of a rake on the ground or
+    /// of an axe swung. One clip has one, so the tool does not turn end for end mid-stroke.
+    #[must_use]
+    pub fn far_hand(&self, rig: &Rig) -> Side {
+        let [left, right] = self.reaches(rig);
+        if right >= left {
+            Side::Right
+        } else {
+            Side::Left
+        }
     }
 
     /// The pose at `time` seconds. A looping clip wraps round; a one-shot holds its ends.

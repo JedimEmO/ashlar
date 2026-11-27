@@ -15,6 +15,7 @@
 #![allow(
     clippy::cast_precision_loss,
     clippy::format_push_string,
+    clippy::too_many_lines,
     reason = "a probe that prints what it measures"
 )]
 
@@ -122,6 +123,76 @@ fn main() {
                 bodies += 1.0;
             }
             println!("{line}");
+        }
+        // The work held in both hands: which hand is further from the chest, and how far
+        // along the line from the near hand's grip through the far one's the ground is.
+        for clip_name in ["hoe", "sweep", "chop", "hammer", "put-down"] {
+            let Some(clip) = clip(clip_name) else {
+                continue;
+            };
+            let [left, right] = clip.reaches(&rig);
+            let far = clip.far_hand(&rig);
+            let floor = ground(clip);
+            let grip = |pose: &Pose, id: SocketId| {
+                body.sockets
+                    .iter()
+                    .find(|socket| socket.id == id)
+                    .map(|socket| {
+                        let bone = usize::from(socket.bone);
+                        pose.position(&rig, bone)
+                            + pose.world(&rig, bone) * Vec3::from_array(socket.translation)
+                    })
+            };
+            let (near_id, far_id) = match far {
+                Side::Right => (SocketId::HandGripL, SocketId::HandGripR),
+                Side::Left => (SocketId::HandGripR, SocketId::HandGripL),
+            };
+            // How far past the near grip, along the handle, the ground is in each pose.
+            let mut reach: Vec<f32> = clip
+                .frames()
+                .iter()
+                .filter_map(|pose| {
+                    let (near, far) = (grip(pose, near_id)?, grip(pose, far_id)?);
+                    let along = (far - near).normalize_or_zero();
+                    (along.y < -0.05).then(|| (near.y - floor) / -along.y)
+                })
+                .collect();
+            // Where a head `r` metres past the near grip would be, over the clip: the mean
+            // of how far it is off the ground either way, its lowest, and how often it is in
+            // the ground.
+            if matches!(clip_name, "hoe" | "sweep") {
+                let mut line = format!(
+                    "  {clip_name} head r m past the near grip (r: off mean / lowest / under):"
+                );
+                for r in [0.8_f32, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5] {
+                    let tips: Vec<f32> = clip
+                        .frames()
+                        .iter()
+                        .filter_map(|pose| {
+                            let (near, far) = (grip(pose, near_id)?, grip(pose, far_id)?);
+                            Some(near.y + (far - near).normalize_or_zero().y * r - floor)
+                        })
+                        .collect();
+                    let count = tips.len().max(1) as f32;
+                    let off = tips.iter().map(|tip| tip.abs()).sum::<f32>() / count;
+                    let lowest = tips.iter().copied().fold(f32::MAX, f32::min);
+                    let under = tips.iter().filter(|tip| **tip < 0.0).count() as f32 / count;
+                    line += &format!(" {r:.1}: {off:.2}/{lowest:+.2}/{:.0}%", under * 100.0);
+                }
+                println!("{line}");
+            }
+            reach.sort_by(f32::total_cmp);
+            let (nearest, middle) = (
+                reach.first().copied().unwrap_or(f32::NAN),
+                reach.get(reach.len() / 2).copied().unwrap_or(f32::NAN),
+            );
+            println!(
+                "  {clip_name}: hands from the chest left {left:.3} right {right:.3}, far {far:?}; \
+                 the ground {nearest:.2} m past the near grip at the nearest, {middle:.2} at the median, \
+                 pointing down in {} of {} poses",
+                reach.len(),
+                clip.frames().len()
+            );
         }
     }
     if bodies > 0.0 {

@@ -206,6 +206,44 @@ pub fn following(
     Some(Vec3::new(origin.x - anchor.x, 0.0, origin.z - anchor.z))
 }
 
+/// How far each hand of `motion`, kept as `how` keeps it, is from its chest over the take,
+/// left then right, each frame weighted by how fast the hands move there against the
+/// chest: [`Clip::reaches`] in the take's own space, for a step that has the take and no
+/// person's rig. A take's far hand comes out the same on every person when the two differ
+/// by a few centimetres or more.
+#[must_use]
+pub fn reaches_of(motion: &Motion, how: &Retarget) -> [f32; 2] {
+    let kept = kept(motion, how);
+    let chest = Joint::Spine3 as usize;
+    let hands: Vec<[Vec3; 2]> = kept
+        .frames
+        .iter()
+        .map(|frame| {
+            [Joint::LeftHand, Joint::RightHand]
+                .map(|hand| frame.positions[hand as usize] - frame.positions[chest])
+        })
+        .collect();
+    let count = hands.len();
+    let (mut sums, mut weights) = ([0.0_f32; 2], 0.0_f32);
+    for index in 0..count {
+        let next = if how.looped {
+            (index + 1) % count
+        } else {
+            (index + 1).min(count - 1)
+        };
+        let moved =
+            hands[index][0].distance(hands[next][0]) + hands[index][1].distance(hands[next][1]);
+        for side in 0..2 {
+            sums[side] += moved * hands[index][side].length();
+        }
+        weights += moved;
+    }
+    if weights <= f32::EPSILON {
+        return [0.0; 2];
+    }
+    sums.map(|sum| sum / weights)
+}
+
 /// One of our bones, the take's joint that drives it, and that joint's child, which says
 /// where the take's bone points at rest. No child means the bone keeps its own direction.
 struct Link {

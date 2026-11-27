@@ -438,6 +438,47 @@ mod tests {
         retarget(&motion, &rig(), &Retarget::from(&take)).expect("a clip")
     }
 
+    #[test]
+    fn a_tools_head_goes_past_the_hand_further_from_the_chest_in_each_take_of_work() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/people/motion");
+        let rig = rig();
+        // Hoeing, sweeping and chopping each hold their tool's far end in the right hand,
+        // on a person and in the take alike; putting down is a tie, which is why a tool is
+        // laid and taken up the way its work holds it, not the way putting down does.
+        for (name, far) in [
+            ("hoe", Some(Side::Right)),
+            ("sweep", Some(Side::Right)),
+            ("chop", Some(Side::Right)),
+            ("put-down", None),
+        ] {
+            let clip = take(name);
+            let [left, right] = clip.reaches(&rig);
+            let npz = std::fs::read(format!("{dir}/{name}.npz")).expect("the take");
+            let sidecar = std::fs::read(format!("{dir}/{name}.json")).expect("its sidecar");
+            let read: crate::Take = serde_json::from_slice(&sidecar).expect("a sidecar");
+            let motion = Motion::from_npz(&npz).expect("a motion");
+            let [take_left, take_right] = crate::reaches_of(&motion, &Retarget::from(&read));
+            match far {
+                Some(far) => {
+                    assert_eq!(clip.far_hand(&rig), far, "{name}: {left} {right}");
+                    assert!(
+                        (right - left).abs() > 0.04,
+                        "{name} is clear: {left} {right}"
+                    );
+                    assert_eq!(
+                        take_right > take_left,
+                        far == Side::Right,
+                        "{name} in the take: {take_left} {take_right}"
+                    );
+                }
+                None => assert!(
+                    (right - left).abs() < 0.02,
+                    "{name} is a tie: {left} {right}"
+                ),
+            }
+        }
+    }
+
     /// A walk played travelling at its speed, sixty frames a second, for `seconds`.
     fn walked(clip: &Clip, seconds: f32) -> Vec<(Vec3, f32, Pose, [f32; 2])> {
         let rig = rig();
