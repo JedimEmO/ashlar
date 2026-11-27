@@ -32,6 +32,19 @@ pub const SUN_LUX: f32 = 1_500.0;
 /// viewport is the planet's own blue.
 pub const PLANETSHINE_GAIN: f32 = 1.0;
 
+/// The fill outside the hull, lux: a light from the planet's side, without
+/// shadows, that burns only while the camera is outside. The planet's own
+/// light is the environment map's and lights a north flank at about a
+/// seventy-fifth of the sun; between the floodlights' pools the flank's
+/// lower half drew black, and the map's intensity, once filtered, does not
+/// follow the camera out. Without shadows it reaches the rooms seen through
+/// a viewport too, as dimly as it lights the hull.
+pub const PLANET_FILL_LUX: f32 = 120.0;
+
+/// Marker on the planet's fill light.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct PlanetFill;
+
 /// The station's sky: the sun low in the west and behind the hull, the stars
 /// and the band at their defaults with the band's pole towards
 /// `(0.3, 0.2, 0.93)`, and an earth-like planet below the horizon to the
@@ -141,8 +154,51 @@ pub fn plugin(app: &mut App) {
             hold_planetshine,
             (power_lenses, dim_lenses).chain(),
             (hang_floods, show_floods).chain(),
+            planet_fill,
         ),
     );
+}
+
+/// The planet's fill: spawned once from the planet's side, with its light
+/// only while the camera is outside the hull, as the floodlights have
+/// theirs.
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "a Bevy system's parameters are its inputs"
+)]
+pub fn planet_fill(
+    mut commands: Commands,
+    space: Option<Res<AshlarSpace>>,
+    indoors: Res<crate::lights::Indoors>,
+    fills: Query<(Entity, Has<DirectionalLight>), With<PlanetFill>>,
+) {
+    let Some(planet) = space.as_ref().and_then(|space| space.planet.as_ref()) else {
+        return;
+    };
+    if fills.is_empty() {
+        commands.spawn((
+            Name::new("planet fill"),
+            PlanetFill,
+            Transform::default().looking_to(-planet.centre, Vec3::X),
+        ));
+        return;
+    }
+    for (fill, lit) in &fills {
+        match (indoors.0, lit) {
+            (false, false) => {
+                commands.entity(fill).insert(DirectionalLight {
+                    illuminance: PLANET_FILL_LUX,
+                    color: Color::linear_rgb(0.75, 0.85, 1.0),
+                    shadow_maps_enabled: false,
+                    ..default()
+                });
+            }
+            (true, true) => {
+                commands.entity(fill).remove::<DirectionalLight>();
+            }
+            _ => {}
+        }
+    }
 }
 
 /// What a floodlight's instance id starts with, in the exterior's file: the
