@@ -1,0 +1,191 @@
+# ADR 0033: An outside
+
+Status: accepted, 2026-11-27.
+Amends ADR 0020: the station has a skin, floodlights and cameras outside it, and the hull no longer rings its viewports.
+
+## Context
+
+The owner asked whether the space station could get an exterior geometry.
+
+We looked before building.
+No camera of the template could stand outside the station:
+every still stood on the deck, and ADR 0020 put walking outside out of scope.
+So we flew a camera out and took five stills,
+`target/people/station/exterior/before/`.
+
+The station read as a row of containers.
+`station-hull` was 42 plates, one roof and one belly a room, with ribs across them,
+cooked to close the rooms and never shaped to be seen.
+The walls were the plans' own outer walls in hull plating whose half-metre panels read as brickwork.
+The truss was 1.2 m across with lattice members of a few centimetres,
+and from 95 m it was two thin lines.
+The north and east walls, where every viewport is, stand in the sun's shadow,
+and the planet lights them at about a seventy-fifth of the sun:
+from outside they were black.
+The station's exposure is an indoor one everywhere,
+and its haze filled the view round the sun.
+
+## Decision
+
+The station gets a skin made from its plans, equipment with some volume, floodlights on the walls the sun never reaches,
+a glow for a viewport seen from far off, and named shots from a free camera.
+The inside draws as it did, but for what a viewport shows.
+
+### The skin is made from the plans
+
+`integration_content::station::skin` reads each built section's rooms and nothing typed in beside them.
+A section's outline is the union of its rooms' rings grown by the outer wall, `skin::rects`.
+Every solid of the skin is cut from boxes grown from that outline,
+and the room boxes of every built section are cut back out, so nothing stands in a room or a wall:
+
+- a chamfered beam along the top and the foot of every outer wall, `far`;
+- a ring frame on every rib of the roof, a post on the end walls at the same pitch and one at every outer corner, drawn to 250 m;
+- plating 3.5 cm off the walls, its seams grooves the first coarse level drops, mapped at a 4.5 m repeat;
+- round every viewport the plans cut, `hull::openings`, a bevelled surround whose hole flares out at 45 degrees from the opening's edge, and a hood;
+- a collar where a section meets a wider one;
+- hazard bands and two beacons on the room the dock calls the airlock;
+- handrails along the roof's long edges, to 30 m;
+- a floodlight on a boom off the top beam for every 12 m of a run of north or east wall at least 5 m long with nothing in front of it.
+
+Each section's skin is one part placed at the middle of its outline, so its levels follow its own distance.
+The hull's bezel rings gave way to the surrounds, and the hull's plates take the skin's panel scale.
+
+Two tests hold the skin to the plans.
+Every viewport a room's plan cuts has the skin's surround on all four sides and nothing of the skin straight in front of it.
+And moving the bridge's rooms 2.4 m north in its plan moves its skin, its surrounds and its floodlights by exactly that,
+and leaves the dock's and the hab's where they were.
+
+### Equipment
+
+The kit's truss is 1.8 m across, with 15 cm longerons kept at every level and its battens and diagonals to 250 m,
+so it reads as a lattice from 100 m; an arm is three segments where it was six.
+The wings are 18 by 5 m with a spar and stays under them, and the radiators' panels are 9 cm thick.
+The kit has tanks, two on the hab's roof, whip antennas, two on the bridge's, a floodlight, and running lights:
+white at the bridge's corners and the wings' tips, red and green at the docking ring.
+Tanks, whips and running lights are one part a group, so a level draws each group as a piece a material.
+The designs are ours; none copies a real or a filmed station.
+
+### Lit viewports
+
+Near the station the rooms are seen through their panes as they are.
+The pane draws blended and the room's fixtures light the room, so a viewport by day shows the room, and at 23:00 its amber.
+`station-outside-bridge` shows the watch at the helm through the east viewports.
+
+Past 60 m from a section's middle its rooms are not drawn, and a viewport would be a hole onto nothing.
+`skin::glow` adds to each section's own file a pane a little proud of each opening, `station:window-lit`,
+a stand-in from the first coarse level, so it is never drawn where the real pane is.
+The game dims it on the night shift with the strips, `space::NIGHT_GLOWS`,
+and it goes dark with its section's power, because it is in the section's file, `space::POWERED_LENSES`.
+It is the cheapest honest stand-in we found: one piece a section a level, and one material.
+It is a flat glow, not a room; nothing moves in it.
+
+### Outside the hull
+
+The game takes the station's camera to be indoors within `lights::STATION_INDOORS`, half a metre, of a room,
+which takes in the collars between sections.
+Outside that it is out in the sun:
+
+- the exposure is `STATION_OUTDOOR_EV`, two stops under a street's, since the sun is 1,500 lux;
+- there is no haze, which filled the view round the sun;
+- the light clusters reach 300 m, where indoors they stop at 48;
+- the floodlights burn: a spot light of 100,000 lumens casting shadows at each `flood-` instance of the exterior, `space::hang_floods`.
+
+A floodlight has its light only while the camera is outside.
+A hidden spot light still drew its shadow maps, three quarters of a millisecond in every room,
+so `show_floods` inserts and removes the light, not its visibility.
+
+### Cameras outside
+
+`capture::Shot::eye` flies the camera free of the walker to a world point while the feet land on the deck as for any still,
+so a shot outside waits for the station as every other does.
+`--eye X,Y,Z` and `--look-at X,Y,Z` place one by hand; with `--shot` either changes a named shot.
+`landmarks::station::OUTSIDE_SHOTS` names six, which `--tour` takes after the crew's:
+`station-outside-wide`, the whole station over the planet;
+`station-outside-hull`, along the south side in the low sun;
+`station-outside-cabins`, the floodlit cabin viewports;
+`station-outside-dock`, the dock with the shuttle on its port;
+and `station-outside-bridge` and `-bridge-night`, the bridge's viewports from the north-east.
+`--film` takes any of them, and `--film-dolly` moves it:
+`--shot station-outside-hull --film DIR --film-dolly 4,0,0` is a pass along the hull.
+
+## Alternatives we did not take
+
+- *A hull shape typed in beside the plans.* Quicker to start, and wrong the day a section moves.
+- *A rounded pressure hull over each section.* The rooms are boxes with walls in the plans; a round hull would stand off them by up to a metre and need its own closing to the rooms.
+- *More planetshine, or an outdoor ambient, for the shaded walls.* The planet's light is right for its size and the sun; brightening it would be a fill the inside does not get.
+- *Floodlights without shadows.* They lit the rooms through their walls, and a viewport with the power off would have looked lit.
+- *A see-through room at every distance.* Every room of a section drawn at 200 m costs what the inside costs, for a few pixels.
+- *A free camera that is not the player's.* The player's `flying` camera already exists, and the stills' waiting, the film's log and the dolly all read it.
+
+## What it costs
+
+The station's chunk, from `slice-stats --place station`, against the ceilings in `budgets.ron`, which are unchanged:
+
+| Figure | Before | After | Ceiling |
+| --- | --- | --- | --- |
+| near pieces | 2,951 | 2,977 | 3,179 |
+| far pieces | 126 | 138 | 139 |
+| materials | 77 | 81 | 85 |
+| hull (terrain) bytes | 100,295 | 30,080 | 109,203 |
+| file bytes | 5,151,572 | 5,576,560 | 5,651,025 |
+
+The exterior's file is 810,763 bytes where it was 391,278, with 160 near pieces where it had 108.
+The hull's is 30,080 bytes and 12 pieces, without its bezels.
+Each section gains a piece at each coarse level and about 1.5 kB for its glow.
+The far pieces are one under their ceiling; we folded three small slots and grouped the tanks, whips and lights to get there.
+
+Frame times are `--time`, 300 frames at 1280 by 800 on an RTX 4090, the median:
+
+| Shot | Before | After |
+| --- | --- | --- |
+| station-corridor | 13.9 ms | 14.1 to 14.5 ms |
+| station-cabin | 13.0 ms | 13.3 to 13.4 ms |
+| station-engineering | 14.7 ms | 14.8 ms |
+| station-outside-wide | 4.4 ms | 9.9 ms |
+| station-outside-hull | 10.9 ms | 20.0 ms |
+| station-outside-cabins | 12.4 ms | 20.8 ms |
+| station-outside-dock | 10.5 ms | 19.0 ms |
+| station-outside-bridge | 11.4 ms | 19.9 ms |
+| station-outside-bridge-night | 11.4 ms | 19.8 ms |
+
+The inside's two runs after differ by 0.4 ms, so the rooms cost about what they did.
+Outside, a frame costs about twice what it did.
+The floodlights' shadow maps and the volumetric pass are 3.4 to 4.5 ms of it on the GPU; we have not split the rest.
+`station-outside-wide` is the cheapest, since most floodlights' cones are off the screen there.
+All of it is under the native 33.3 ms ceiling, and none of it is in the walk `just spikes` measures, which stays inside.
+
+The flicker check holds: `station-corridor` 56 against 56 before, `station-viewport` 15 against 6, both under 150.
+The viewport counts more because a thicker lattice and the skin are in its view.
+
+## The stills
+
+Before and after, the six named shots: `target/people/station/exterior/before-after.png`.
+The outside contact sheet: `target/people/station/exterior/outside.png`.
+
+Of the 33 stills inside, nine look out of a viewport, and they changed there:
+`station-viewport`, `station-hydro-view`, `station-exterior`, `station-bridge-view`, `station-bridge`, `station-hydro`, `station-crew-hydro`, `station-crew-bridge` and `station-crew-night`.
+In `station-hydro` a few highlights on the plants beside the viewport moved with it.
+`target/people/station/exterior/inside-diff.png` shows the eight most changed, before beside after.
+
+The other 24 are not all pixel for pixel the same.
+Four, `station-dock`, `station-engineering`, `station-crew-engineering` and `station-works-corridor`,
+differ between two runs of the build before as much as they differ after.
+Most of the rest differ on a few hundred pixels by a few levels of 255:
+`station-corridor` on 178 pixels by at most 7, where two runs before differ on 25,
+and `station-cabin` on 224 by at most 3.
+`station-collar` moved most, by up to 14 levels over its whole frame and 40 summed over a pixel's channels in a strip at the foot of its north wall.
+The collar has no viewport, and the test holds that no piece of the skin stands in a room.
+We have not found what moves it.
+
+Six hamlet stills, `spawn`, `green`, `stone-kitchen`, `stone-window-out`, `rooms-together-night` and `keep-yard-over`,
+draw as before: four the same pixels, and the other two eight pixels and one apart.
+
+## What is still short
+
+- The shaded walls are lit by floodlights, which is honest, but in pools: between two pools a wall falls off to near black.
+- The glow is a flat pane. From far off a viewport reads as lit, never as a room.
+- The sun's glow fills a corner of the bridge shots; the sun is low in the west and they look south-west.
+- The rooms without a viewport are not all pixel for pixel what they were, though by a few levels; the collar's change is not explained.
+- A section's junction collar is a ring on the narrower section only, so from some angles it reads as a lone post.
+- Nothing outside can be walked, stood on or reached. ADR 0020 put that out of scope, and this record keeps it out.
+- The web build draws the skin and the floodlights; nobody has timed a frame outside there.

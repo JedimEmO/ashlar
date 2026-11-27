@@ -42,3 +42,4 @@ They are what to read when something looks surprising and you want to know why.
 | [0030](0030-gestures-and-the-ends-of-a-stay.md) | Fifteen gestures and ends of a stay from ARDY, a stay that opens and closes with a clip played once read from the plan's time, sitting placed by the feet, and a company that turns to its speaker |
 | [0031](0031-the-ends-of-a-walk.md) | A walk sets out and stops in clips the plan times, a tool lies where the hands come down and goes into them by degrees, sitting follows sitting down, and a scene shows nobody on ground it does not know |
 | [0032](0032-a-crew.md) | The station has a crew of eight in uniforms cut by the wardrobe's patterns, on a day planned from its floorplans, with takes and hand tools for its work |
+| [0033](0033-an-outside.md) | The station has a skin made from its plans, equipment with volume, floodlights on its shaded walls, a far glow for its viewports and named shots from a camera outside |
