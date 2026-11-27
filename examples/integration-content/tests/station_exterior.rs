@@ -16,14 +16,15 @@ use ashlar::glam::DVec3;
 use ashlar::{Building, CookedBuilding, MeshedBuilding, TriangleMesh};
 use ashlar_content::Content;
 use ashlar_manifold::{ManifoldMesher, mesh_building};
-use integration_content::station::{self, Section, dock, exterior, hab, hull};
+use ashlar_showcase::scifi::station::exterior as kit;
+use integration_content::station::{self, Section, dock, exterior, hab, hull, skin};
 
 fn sections() -> Vec<Section> {
     station::sections().expect("the station builds")
 }
 
 fn the_exterior() -> Building {
-    exterior::build()
+    exterior::build(&sections())
         .expect("the exterior builds")
         .expect("the exterior is built")
 }
@@ -165,21 +166,34 @@ fn the_wings_and_the_shuttle_keep_their_outlines_at_every_level() {
 }
 
 #[test]
-fn past_level_zero_the_truss_has_no_lattice_and_every_viewport_sees_the_wings_past_it() {
-    // The battens and diagonals are a few centimetres across, under a pixel
-    // at the wings' distance, and shimmered there in the cabin's viewport.
+fn the_truss_keeps_its_lattice_to_level_one_and_every_viewport_sees_the_wings_past_level_zero() {
+    // The battens and diagonals are a tenth of a metre, two pixels at the
+    // fifty metres a viewport sees the far arm from, and the truss reads as
+    // a lattice out to the first coarse level; past it, four longerons.
     let ladder = exterior::ladder();
     assert_eq!(ladder[0].until, Some(exterior::NEAR));
-    let truss = ashlar_showcase::scifi::station::exterior::truss("t", 8.0, 1.2, 1.6)
-        .expect("the truss builds");
-    let far: Vec<String> = truss
-        .simplified(&ladder[1])
-        .expect("the truss simplifies")
-        .elements
-        .iter()
-        .map(|element| element.id.clone())
-        .collect();
-    assert_eq!(far, ["longerons"], "the truss at level 1");
+    let truss = ashlar_showcase::scifi::station::exterior::truss(
+        "t",
+        kit::SEGMENT,
+        kit::TRUSS,
+        kit::TRUSS_BAY,
+    )
+    .expect("the truss builds");
+    let at = |level: usize| -> Vec<String> {
+        truss
+            .simplified(&ladder[level])
+            .expect("the truss simplifies")
+            .elements
+            .iter()
+            .map(|element| element.id.clone())
+            .collect()
+    };
+    assert_eq!(
+        at(1),
+        ["longerons", "battens", "diagonals"],
+        "the truss at level 1"
+    );
+    assert_eq!(at(2), ["longerons"], "the truss at level 2");
     // A level's crossfade runs a tenth past its end.
     let past = f64::from(exterior::NEAR) * 1.1;
     let building = the_exterior();
@@ -206,11 +220,14 @@ fn past_level_zero_the_truss_has_no_lattice_and_every_viewport_sees_the_wings_pa
     }
 }
 
-/// A viewport's reveal: the box its pane stands in, through the wall.
+/// A viewport's reveal: the box its pane stands in, through the wall, and
+/// the box straight out in front of it, five metres out from the wall's
+/// outer face and two centimetres in from the opening's edges.
 struct Reveal {
     id: String,
     min: DVec3,
     max: DVec3,
+    front: [DVec3; 2],
 }
 
 fn reveals(sections: &[Section]) -> Vec<Reveal> {
@@ -226,10 +243,17 @@ fn reveals(sections: &[Section]) -> Vec<Reveal> {
                     at - along * (o.width * 0.5) - inward * hull::EXTERIOR_WALL
                         + DVec3::Y * (room.floor + o.head),
                 ];
+                let face = at - inward * hull::EXTERIOR_WALL;
+                let inset = o.width * 0.5 - 0.02;
+                let front = [
+                    face + along * inset + DVec3::Y * (room.floor + o.sill + 0.02),
+                    face - along * inset - inward * 5.0 + DVec3::Y * (room.floor + o.head - 0.02),
+                ];
                 out.push(Reveal {
                     id: format!("{}/{} at {:?}", section.id, room.id, o.at),
                     min: ends[0].min(ends[1]),
                     max: ends[0].max(ends[1]),
+                    front: [front[0].min(front[1]), front[0].max(front[1])],
                 });
             }
         }
@@ -239,14 +263,26 @@ fn reveals(sections: &[Section]) -> Vec<Reveal> {
 
 #[test]
 fn no_part_of_the_exterior_comes_within_half_a_metre_of_a_pane() {
+    // The skin rings every viewport with its surround, which meets the
+    // opening's edge and flares out of the view: it may stand at the pane's
+    // reveal but never in front of it. Everything else keeps half a metre.
     let built = sections();
     let reveals = reveals(&built);
     assert!(reveals.len() >= 10, "{} viewports", reveals.len());
     let meshed = meshed(&the_exterior());
     let mut nearest: BTreeMap<String, (f64, String)> = BTreeMap::new();
+    let mut in_front: BTreeMap<String, String> = BTreeMap::new();
     for (instance, triangle) in triangles(&meshed) {
+        let skin = instance.starts_with("skin-");
         for p in samples(triangle) {
             for reveal in &reveals {
+                if skin {
+                    let [lo, hi] = reveal.front;
+                    if p.cmpgt(lo).all() && p.cmplt(hi).all() {
+                        in_front.insert(reveal.id.clone(), instance.clone());
+                    }
+                    continue;
+                }
                 let gap = (p - p.clamp(reveal.min, reveal.max)).length();
                 let entry = nearest
                     .entry(reveal.id.clone())
@@ -263,6 +299,7 @@ fn no_part_of_the_exterior_comes_within_half_a_metre_of_a_pane() {
         .map(|(pane, (gap, instance))| format!("{instance} is {gap:.2} m from {pane}"))
         .collect();
     assert_eq!(close, Vec::<String>::new(), "too close to a pane");
+    assert_eq!(in_front, BTreeMap::new(), "the skin in front of a pane");
 }
 
 #[test]
@@ -447,4 +484,127 @@ fn the_exterior_and_the_hull_keep_to_their_budgets() {
     }
     std::fs::remove_dir_all(&root).ok();
     assert!(over.is_empty(), "{over:#?}");
+}
+
+/// The world bounds of every triangle of the instance `id` of `building`.
+fn instance_bounds(building: &Building, id: &str) -> [DVec3; 2] {
+    bounds_of(&meshed(building), id).unwrap_or_else(|| panic!("no {id}"))
+}
+
+#[test]
+fn the_skin_rings_every_viewport_the_plans_cut_and_no_other() {
+    // Each viewport a room's plan cuts in an outer wall has the skin's
+    // surround round it outside, on all four sides, and the skin leaves its
+    // opening clear: what is in front of a pane is tested above.
+    let built = sections();
+    let meshed = meshed(&the_exterior());
+    let points: Vec<DVec3> = triangles(&meshed)
+        .into_iter()
+        .filter(|(instance, _)| instance.starts_with("skin-"))
+        .flat_map(|(_, triangle)| samples(triangle))
+        .collect();
+    let mut bare = Vec::new();
+    let mut count = 0;
+    for section in &built {
+        for opening in hull::openings(section) {
+            count += 1;
+            let at = DVec3::from_array(opening.at);
+            let out = DVec3::from_array(opening.normal);
+            let along = DVec3::Y.cross(out);
+            let [w, h] = opening.size;
+            // A band a few centimetres past each edge, on the wall's face.
+            let sides = [
+                (along, w * 0.5),
+                (-along, w * 0.5),
+                (DVec3::Y, h * 0.5),
+                (-DVec3::Y, h * 0.5),
+            ];
+            for (way, reach) in sides {
+                let near = points.iter().any(|p| {
+                    let d = *p - at;
+                    let s = d.dot(out);
+                    let past = d.dot(way) - reach;
+                    (0.0..=skin::SURROUND_DEPTH + 0.01).contains(&s)
+                        && (0.0..=skin::SURROUND).contains(&past)
+                });
+                if !near {
+                    bare.push(format!("{} at {at} towards {way}", section.id));
+                }
+            }
+        }
+    }
+    assert!(count >= 10, "{count} viewports");
+    assert_eq!(
+        bare,
+        Vec::<String>::new(),
+        "viewport sides with no surround"
+    );
+}
+
+#[test]
+fn the_skin_follows_a_section_moved_in_its_plan() {
+    // Move the bridge's rooms and viewports 2.4 m north, as a plan moved
+    // would: its skin, its surrounds, its floodlights and its collar move
+    // with it, by exactly that.
+    let built = sections();
+    let mut moved = built.clone();
+    let shift = 2.4;
+    let bridge = moved
+        .iter_mut()
+        .find(|section| section.id == station::bridge::ID)
+        .expect("the bridge is built");
+    for room in &mut bridge.rooms {
+        for corner in &mut room.ring {
+            corner[1] += shift;
+        }
+        for opening in &mut room.openings {
+            opening.at[1] += shift;
+        }
+    }
+    let before = exterior::build(&built).expect("builds").expect("built");
+    let after = exterior::build(&moved).expect("builds").expect("built");
+    let id = format!("skin-{}", station::bridge::ID);
+    let [lo, hi] = instance_bounds(&before, &id);
+    let [mlo, mhi] = instance_bounds(&after, &id);
+    let by = DVec3::Z * shift;
+    let off = (mlo - lo - by)
+        .abs()
+        .max((mhi - hi - by).abs())
+        .max_element();
+    assert!(
+        off < 1e-4,
+        "the bridge's skin moved {mlo}..{mhi} from {lo}..{hi}"
+    );
+    let floods = |building: &Building| -> Vec<DVec3> {
+        building
+            .recipe()
+            .instances
+            .iter()
+            .filter(|i| {
+                i.id.starts_with(&format!("{}{}", skin::FLOOD, station::bridge::ID))
+            })
+            .map(|i| i.pose.translation)
+            .collect()
+    };
+    let (a, b) = (floods(&before), floods(&after));
+    assert!(!a.is_empty() && a.len() == b.len(), "{a:?} {b:?}");
+    for (a, b) in a.iter().zip(&b) {
+        assert!(
+            (*b - *a - by).length() < 1e-6,
+            "a floodlight at {a} went to {b}"
+        );
+    }
+    // The works meets the bridge, and the wall the bridge uncovers is the
+    // works' to dress now; the sections away from it keep theirs.
+    for section in &built {
+        if [station::bridge::ID, station::works::ID].contains(&section.id) {
+            continue;
+        }
+        let id = format!("skin-{}", section.id);
+        assert_eq!(
+            instance_bounds(&before, &id),
+            instance_bounds(&after, &id),
+            "{id} moved with the bridge"
+        );
+    }
 }

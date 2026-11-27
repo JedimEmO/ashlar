@@ -1,13 +1,12 @@
 //! The station's hull: one building of the plates that close each built
-//! section over its ceilings and under its slab, with a bezel ring round
-//! every viewport outside. It is the chunk's ground, so it has no rooms;
+//! section over its ceilings and under its slab. It is the chunk's ground, so it has no rooms;
 //! the walker stands on the sections' own slabs. The roofs carry the one
 //! proxy, since a plan's 2 cm ceiling carries none and a walker on a bunk
 //! or a counter would otherwise jump through it.
 
 use anyhow::Result;
 use ashlar::{Building, Collision, Element, Geometry, Instance, Part};
-use ashlar_showcase::scifi::station::hull::{self, Opening};
+use ashlar_showcase::scifi::station::hull::Opening;
 pub use ashlar_showcase::scifi::station::hull::{OVERHANG, PLATE, RIB_HEIGHT, RIB_PITCH};
 
 use super::Section;
@@ -153,7 +152,12 @@ pub fn plates(id: &str, sections: &[Section]) -> Result<Part> {
             ("ribs", ribs, "rib"),
         ] {
             if let Some(solid) = joined(solids) {
-                let element = Element::new(format!("{kind}-{name}"), solid, slot).far();
+                // The plating's panels at the skin's scale, a metre or two
+                // across, where the graph's own read as tiles from outside.
+                let element = Element::new(format!("{kind}-{name}"), solid, slot)
+                    .far()
+                    .uv(ashlar::UvMode::Box)
+                    .uv_scale(super::skin::PANEL_SCALE);
                 part = part.element(if kind == "roof" {
                     element.collision(Collision::Bounds)
                 } else {
@@ -201,24 +205,18 @@ pub fn openings(section: &Section) -> Vec<Opening> {
         .collect()
 }
 
-/// The hull over `sections`: their plates, and a bezel ring round every
-/// viewport on the outside.
+/// The hull over `sections`: their plates. What rings a viewport outside
+/// is the skin's, [`super::skin`].
 ///
 /// # Errors
 ///
 /// What the hull's parts or building refuse.
 pub fn build(sections: &[Section]) -> Result<Building> {
-    let openings: Vec<Opening> = sections.iter().flat_map(openings).collect();
     let mut builder = Building::builder(super::HULL)
         .part(plates("station:hull", sections)?)
         .instance(Instance::new("hull", "station:hull"));
-    if !openings.is_empty() {
-        builder = builder
-            .part(hull::hull("station:hull-bezels", &[], &openings)?)
-            .instance(Instance::new("bezels", "station:hull-bezels"));
-    }
     for (slot, key) in super::palette::bindings() {
-        if ["hull", "rib", "bezel"].contains(&slot) {
+        if ["hull", "rib"].contains(&slot) {
             builder = builder.material(slot, key);
         }
     }

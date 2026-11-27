@@ -35,9 +35,9 @@ pub const MAST: [f64; 2] = [20.4, 0.0];
 /// The mast's top.
 pub const MAST_TOP: f64 = 12.0;
 /// The main truss's centre line over the deck.
-pub const TRUSS_Y: f64 = 5.0;
+pub const TRUSS_Y: f64 = 5.4;
 /// How many truss segments each arm has, north and south.
-pub const ARM: u32 = 6;
+pub const ARM: u32 = 3;
 /// The node's size, where the mast crosses the truss.
 pub const NODE: f64 = 1.5;
 /// How far up from flat the wings are turned on their hinges, radians:
@@ -115,6 +115,12 @@ fn parts() -> Result<Vec<Part>> {
         kit::docking_ring("station:docking-ring", ring_inside(), RING_DEPTH)?,
         kit::docking_port("station:docking-port")?,
         kit::shuttle("station:shuttle")?,
+        kit::tanks("station:tanks", TANK[0], TANK[1], &tank_spots())?,
+        kit::whips("station:whips", 3.0, &whip_spots())?,
+        kit::flood("station:flood")?,
+        kit::running_lights("station:running-white", "beacon-white", &running("white"))?,
+        kit::running_lights("station:running-red", "lamp-red", &running("red"))?,
+        kit::running_lights("station:running-green", "lamp-green", &running("green"))?,
     ])
 }
 
@@ -163,13 +169,94 @@ fn up() -> DQuat {
     DQuat::from_rotation_x(-FRAC_PI_2)
 }
 
+/// The tanks' radius and length.
+pub const TANK: [f64; 2] = [0.7, 4.2];
+/// Where each tank's west end stands on the hab's roof over the mess,
+/// `[x, z]`: clear of the roof's ribs under its saddles.
+pub const TANKS: [[f64; 2]; 2] = [[2.6, -3.0], [2.6, -5.0]];
+/// Where the whips stand on the bridge's roof, `[x, z]`.
+pub const WHIPS: [[f64; 2]; 2] = [[36.4, 3.6], [36.4, -3.6]];
+
 /// Every placement of the exterior.
 fn instances() -> Vec<Instance> {
     let mut out = truss();
     out.extend(radiators());
     out.extend(dish_instances());
     out.extend(docked());
+    out.extend(roof_things());
     out
+}
+
+/// Each tank's west end on the hab's roof, `[x, z]` from the tanks' middle.
+fn tank_spots() -> Vec<[f64; 2]> {
+    let [cx, cz] = middle_of(&TANKS);
+    TANKS.iter().map(|[x, z]| [x - cx, z - cz]).collect()
+}
+
+/// Each whip on the bridge's roof, `[x, z]` from the whips' middle.
+fn whip_spots() -> Vec<[f64; 2]> {
+    let [cx, cz] = middle_of(&WHIPS);
+    WHIPS.iter().map(|[x, z]| [x - cx, z - cz]).collect()
+}
+
+/// The middle of `spots`.
+fn middle_of(spots: &[[f64; 2]]) -> [f64; 2] {
+    #[allow(clippy::cast_precision_loss, reason = "two or three spots")]
+    let n = spots.len().max(1) as f64;
+    let [x, z] = spots
+        .iter()
+        .fold([0.0, 0.0], |[x, z], [a, b]| [x + a, z + b]);
+    [x / n, z / n]
+}
+
+/// Where the running lights of `colour` stand, world `[x, y, z]`: white at
+/// the bridge's east corners and at the wings' outer corners, red to the
+/// south and green to the north of the docking ring.
+fn running(colour: &str) -> Vec<[f64; 3]> {
+    match colour {
+        "white" => {
+            let bridge = roof_top(bridge::CLEAR);
+            let corner = bridge::EAST + super::hull::EXTERIOR_WALL + 0.2;
+            let reach = bridge::HALF + super::hull::EXTERIOR_WALL + 0.2;
+            let mut out = vec![
+                [corner, bridge + 0.03, -reach],
+                [corner, bridge + 0.03, reach],
+            ];
+            let [mx, mz] = MAST;
+            let tip = NODE * 0.5 + SEGMENT * f64::from(ARM) + HINGE;
+            let [length, width] = kit::WING;
+            for side in [1.0, -1.0] {
+                let out_z = mz + side * (tip + (kit::WING_ROOT + width) * WING_TILT.cos());
+                let up = TRUSS_Y + (kit::WING_ROOT + width) * WING_TILT.sin() + 0.12;
+                for x in [mx - length * 0.5, mx + length * 0.5] {
+                    out.push([x, up, out_z]);
+                }
+            }
+            out
+        }
+        other => {
+            let ring = ring_inside();
+            let top = ring_middle() + ring[1] * 0.5 + 0.25;
+            let z = if other == "red" { -0.9 } else { 0.9 };
+            vec![[RING_X - RING_DEPTH * 0.5 + 0.15, top, z]]
+        }
+    }
+}
+
+/// What stands on the roofs: the tanks on the hab's, the whips on the
+/// bridge's, and the running lights, placed at the identity.
+fn roof_things() -> Vec<Instance> {
+    let hab = roof_top(super::hab::CLEAR);
+    let bridge = roof_top(bridge::CLEAR);
+    let [tx, tz] = middle_of(&TANKS);
+    let [wx, wz] = middle_of(&WHIPS);
+    vec![
+        at("tanks", "station:tanks", Pose::at([tx, hab, tz])),
+        at("whips", "station:whips", Pose::at([wx, bridge, wz])),
+        at("running-white", "station:running-white", Pose::default()),
+        at("running-red", "station:running-red", Pose::default()),
+        at("running-green", "station:running-green", Pose::default()),
+    ]
 }
 
 /// The mast, the node, both arms of the truss and the wings at their ends.
@@ -324,12 +411,13 @@ fn docked() -> Vec<Instance> {
     ]
 }
 
-/// The exterior, placed at the identity in the chunk.
+/// The exterior, placed at the identity in the chunk: the kit's equipment,
+/// and the skin of every one of `sections`, [`super::skin`].
 ///
 /// # Errors
 ///
-/// A kit part or the building that refuses.
-pub fn build() -> Result<Option<Building>> {
+/// A kit part, a skin or the building that refuses.
+pub fn build(sections: &[super::Section]) -> Result<Option<Building>> {
     if !BUILT {
         return Ok(None);
     }
@@ -339,6 +427,13 @@ pub fn build() -> Result<Option<Building>> {
     }
     for instance in instances() {
         builder = builder.instance(instance);
+    }
+    for section in sections {
+        let (part, placed) = super::skin::skin(section, sections)?;
+        builder = builder.part(part);
+        for instance in placed {
+            builder = builder.instance(instance);
+        }
     }
     for (slot, key) in bindings() {
         builder = builder.material(slot, key);
@@ -352,5 +447,10 @@ pub fn build() -> Result<Option<Building>> {
 pub fn bindings() -> Vec<(&'static str, &'static str)> {
     let mut out: Vec<_> = ashlar_showcase::scifi::station::PALETTE.to_vec();
     out.extend(kit::SLOTS);
+    out.extend(
+        super::skin::SLOTS
+            .iter()
+            .filter(|(slot, _)| *slot != "window-lit"),
+    );
     out
 }

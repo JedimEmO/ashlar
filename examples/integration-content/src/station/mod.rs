@@ -31,6 +31,7 @@ pub mod exterior;
 pub mod hab;
 pub mod hull;
 pub mod palette;
+pub mod skin;
 pub mod tools;
 pub mod village;
 pub mod works;
@@ -154,6 +155,11 @@ pub fn sections() -> Result<Vec<Section>> {
     village::tool_spots(&mut places)?;
     let laid = tools::placements(&places, &out)?;
     tools::lay(&mut out, &laid)?;
+    // Each section's viewports glow from far off, from its own file, so they
+    // go dark with its power.
+    for section in &mut out {
+        skin::add_glow(section)?;
+    }
     Ok(out)
 }
 
@@ -174,7 +180,7 @@ fn structures_of(sections: &[Section]) -> Result<BTreeMap<String, Building>> {
         .map(|section| (section.id.to_owned(), section.building.clone()))
         .collect();
     out.insert(HULL.to_owned(), hull::build(sections)?);
-    if let Some(exterior) = exterior::build()? {
+    if let Some(exterior) = exterior::build(sections)? {
         out.insert(EXTERIOR.to_owned(), exterior);
     }
     Ok(out)
