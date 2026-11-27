@@ -5,7 +5,7 @@
 
 import bevy_pbr::render::{
     forward_io::{VertexOutput, FragmentOutput},
-    mesh_view_bindings::globals,
+    mesh_view_bindings::{globals, view},
     pbr_types,
     pbr_fragment::pbr_input_from_standard_material,
     pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing},
@@ -23,6 +23,11 @@ struct HairTint {
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> hair_params: HairParams;
 @group(constants::MATERIAL_BIND_GROUP) @binding(101) var<uniform> hair_tint: HairTint;
+
+// The light that has gone round the room the person stands in (`PeopleIndoorLight`), as
+// the walls round them receive it: on the diffuse albedo, under the same occlusion.
+// Zero, the default, adds nothing.
+@group(constants::MATERIAL_BIND_GROUP) @binding(110) var<uniform> indoor_light: vec4<f32>;
 
 fn hash22(p: vec2<f32>) -> f32 {
     var p3 = fract(vec3<f32>(p.x, p.y, p.x) * 0.1031);
@@ -105,6 +110,8 @@ fn fragment(
     pbr_input.specular_occlusion = pbr_input.specular_occlusion * root;
 
     var lit = apply_pbr_lighting(pbr_input);
+    lit = vec4<f32>(lit.rgb + max(indoor_light.xyz, vec3<f32>(0.0)) * pbr_input.material.base_color.rgb
+        * (1.0 - pbr_input.material.metallic) * pbr_input.diffuse_occlusion * view.exposure, lit.a);
 
     // Light from behind passes through the thin outer strands. Its strength follows
     // the light on the surface, recovered from the lit colour.

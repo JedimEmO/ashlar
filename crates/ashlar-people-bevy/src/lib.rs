@@ -43,6 +43,7 @@ mod cooked;
 mod distant;
 pub mod dress;
 pub mod drive;
+mod indoor;
 pub mod levels;
 pub mod presence;
 mod skins;
@@ -72,6 +73,7 @@ pub use dress::{
     PersonPart, PersonSpawned,
 };
 pub use drive::{Claim, Claims, DrivePeople, DrivePlugin, LookAt, Motion, PersonDrive, head_turn};
+pub use indoor::PeopleIndoorLight;
 pub use levels::{
     LevelDistances, LevelPeople, LevelsPlugin, PartLevels, PeopleLevels, PeopleView, PersonLevel,
     Posed,
@@ -100,6 +102,10 @@ pub struct SkinExtension {
     /// `(melanin, scatter, vellus_sheen, pore_relief)`, each in `0..=1`.
     #[uniform(100)]
     pub params: Vec4,
+    /// The light that has gone round the room the person stands in, linear RGB in
+    /// `xyz`, cd/m²: [`PeopleIndoorLight`] writes it. Zero adds nothing.
+    #[uniform(110)]
+    pub indoor: Vec4,
 }
 
 impl MaterialExtension for SkinExtension {
@@ -117,6 +123,10 @@ pub struct HairExtension {
     /// Linear hair pigment in `rgb`. `w` is 1 for soft hashed card edges, 0 for a hard cutoff.
     #[uniform(101)]
     pub tint: Vec4,
+    /// The light that has gone round the room the person stands in, linear RGB in
+    /// `xyz`, cd/m²: [`PeopleIndoorLight`] writes it. Zero adds nothing.
+    #[uniform(110)]
+    pub indoor: Vec4,
 }
 
 impl MaterialExtension for HairExtension {
@@ -135,6 +145,10 @@ pub struct EyeExtension {
     /// `(refraction_depth, iris_radius_uv, unused, unused)`.
     #[uniform(100)]
     pub params: Vec4,
+    /// The light that has gone round the room the person stands in, linear RGB in
+    /// `xyz`, cd/m²: [`PeopleIndoorLight`] writes it. Zero adds nothing.
+    #[uniform(110)]
+    pub indoor: Vec4,
 }
 
 impl MaterialExtension for EyeExtension {
@@ -149,11 +163,34 @@ pub struct ClothExtension {
     /// `(sheen_strength, unused, unused, unused)`.
     #[uniform(100)]
     pub params: Vec4,
+    /// The light that has gone round the room the person stands in, linear RGB in
+    /// `xyz`, cd/m²: [`PeopleIndoorLight`] writes it. Zero adds nothing.
+    #[uniform(110)]
+    pub indoor: Vec4,
 }
 
 impl MaterialExtension for ClothExtension {
     fn fragment_shader() -> ShaderRef {
         "embedded://ashlar_people_bevy/cloth_sheen.wesl".into()
+    }
+}
+
+/// A person's plain part, a buckle or a boot, or a far person's merged mesh, drawn as
+/// the standard material draws it, with [`PeopleIndoorLight`] on it: what such a part is
+/// drawn in while that resource is there.
+pub type IndoorMaterial = ExtendedMaterial<StandardMaterial, IndoorExtension>;
+
+/// The [`IndoorMaterial`]'s extension: the room's light, and nothing else.
+#[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default)]
+pub struct IndoorExtension {
+    /// The light that has gone round the room, linear RGB in `xyz`, cd/m².
+    #[uniform(110)]
+    pub indoor: Vec4,
+}
+
+impl MaterialExtension for IndoorExtension {
+    fn fragment_shader() -> ShaderRef {
+        "embedded://ashlar_people_bevy/plain_indoor.wesl".into()
     }
 }
 
@@ -175,6 +212,7 @@ impl Plugin for AshlarPeoplePlugin {
         embedded_asset!(app, "hair_prepass.wesl");
         embedded_asset!(app, "eye_wet.wesl");
         embedded_asset!(app, "cloth_sheen.wesl");
+        embedded_asset!(app, "plain_indoor.wesl");
         app.add_plugins((
             DressPlugin,
             DrivePlugin,
@@ -185,6 +223,8 @@ impl Plugin for AshlarPeoplePlugin {
             MaterialPlugin::<HairMaterial>::default(),
             MaterialPlugin::<EyeMaterial>::default(),
             MaterialPlugin::<ClothMaterial>::default(),
+            MaterialPlugin::<IndoorMaterial>::default(),
+            indoor::IndoorPlugin,
         ))
         .add_plugins(AnimatePlugin)
         .add_systems(Update, thin_shadows);

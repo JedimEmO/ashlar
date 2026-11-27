@@ -6,6 +6,7 @@
 
 import bevy_pbr::render::{
     forward_io::{VertexOutput, FragmentOutput},
+    mesh_view_bindings::view,
     pbr_fragment::pbr_input_from_standard_material,
     pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing},
 };
@@ -16,6 +17,11 @@ struct SkinParams {
 }
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> skin_params: SkinParams;
+
+// The light that has gone round the room the person stands in (`PeopleIndoorLight`), as
+// the walls round them receive it: on the diffuse albedo, under the same occlusion.
+// Zero, the default, adds nothing.
+@group(constants::MATERIAL_BIND_GROUP) @binding(110) var<uniform> indoor_light: vec4<f32>;
 
 fn hash21(p: vec2<f32>) -> f32 {
     var p3 = fract(vec3<f32>(p.x, p.y, p.x) * 0.1031);
@@ -102,7 +108,8 @@ fn fragment(
     let reach = scatter * (1.0 - 0.45 * melanin);
     let keep_detail = vec3<f32>(1.0) - vec3<f32>(0.95, 0.62, 0.32) * reach;
     let diffuse = mix(diffuse_soft, diffuse_sharp, keep_detail);
-    var color = full.rgb - diffuse_sharp + diffuse;
+    var color = full.rgb - diffuse_sharp + diffuse + max(indoor_light.xyz, vec3<f32>(0.0)) * pbr_input.material.base_color.rgb
+        * (1.0 - pbr_input.material.metallic) * pbr_input.diffuse_occlusion * view.exposure;
 
     // Vellus hair catches light at grazing angles. Its brightness follows the light
     // that reaches the skin, recovered from the diffuse result.

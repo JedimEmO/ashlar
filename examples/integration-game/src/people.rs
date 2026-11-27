@@ -19,10 +19,12 @@
 //! Without the files, because the content step had no body pack to make people from,
 //! the street is empty and the game says so once.
 
+use ashlar_bevy::anti_tiling::AshlarInteriorLight;
 use ashlar_bevy::prelude::{AshlarBuilding, AshlarThing, MapCopy};
 use ashlar_people_bevy::{
-    AshlarPeoplePlugin, Dressing, DrivePeople, Outfit, PeopleLevels, PersonAsset, PersonDrive,
-    PersonFailed, PersonFile, PersonLevel, PersonNear, PersonPart, PersonSpawned, PresenceSettings,
+    AshlarPeoplePlugin, Dressing, DrivePeople, Outfit, PeopleIndoorLight, PeopleLevels,
+    PersonAsset, PersonDrive, PersonFailed, PersonFile, PersonLevel, PersonNear, PersonPart,
+    PersonSpawned, PresenceSettings,
 };
 use ashlar_people_life_bevy::{
     CarryToolsPlugin, Footing, LifeClock, LifePlugin, LifeSettings, OpenDoorsPlugin, Presence,
@@ -229,6 +231,17 @@ fn deck_at(world: &crate::walk::CollisionWorld, at: Vec2) -> Option<f32> {
     )
 }
 
+/// The station's people get the light that has gone round its rooms, as its walls do: the
+/// shift's bounce, or the emergency red where the section's power is off. The settlement's
+/// people are out of doors, where the sky's ambient lights them, and indoors out of sight.
+fn light_people_as_rooms(
+    rooms: Option<Res<AshlarInteriorLight>>,
+    mut people: ResMut<PeopleIndoorLight>,
+) {
+    let bounce = rooms.map_or([0.0; 3], |rooms| rooms.bounce);
+    people.set_if_neq(PeopleIndoorLight { bounce });
+}
+
 /// Whether a door is one people open as they come to it: not the airlock's, which is only
 /// ever cycled from its panel.
 fn passed_through(id: &str) -> bool {
@@ -248,6 +261,10 @@ pub fn plugin(app: &mut App) {
     app.insert_resource(Files::of(place));
     if place == Place::Settlement {
         app.add_plugins(crate::scenes::plugin);
+    } else {
+        // Everybody on the station is indoors, in the light its rooms' walls have.
+        app.init_resource::<PeopleIndoorLight>()
+            .add_systems(Update, light_people_as_rooms);
     }
     app.add_plugins((
         AshlarPeoplePlugin,

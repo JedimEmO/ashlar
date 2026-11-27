@@ -2,6 +2,7 @@
 
 import bevy_pbr::render::{
     forward_io::{VertexOutput, FragmentOutput},
+    mesh_view_bindings::view,
     pbr_fragment::pbr_input_from_standard_material,
     pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing},
 };
@@ -13,6 +14,11 @@ struct ClothParams {
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> cloth_params: ClothParams;
 
+// The light that has gone round the room the person stands in (`PeopleIndoorLight`), as
+// the walls round them receive it: on the diffuse albedo, under the same occlusion.
+// Zero, the default, adds nothing.
+@group(constants::MATERIAL_BIND_GROUP) @binding(110) var<uniform> indoor_light: vec4<f32>;
+
 @fragment
 fn fragment(
     vertex_output: VertexOutput,
@@ -22,6 +28,8 @@ fn fragment(
     var pbr_input = pbr_input_from_standard_material(in, is_front);
 
     var lit = apply_pbr_lighting(pbr_input);
+    lit = vec4<f32>(lit.rgb + max(indoor_light.xyz, vec3<f32>(0.0)) * pbr_input.material.base_color.rgb
+        * (1.0 - pbr_input.material.metallic) * pbr_input.diffuse_occlusion * view.exposure, lit.a);
 
     // The sheen is as bright as the light on the cloth, which is recovered from the
     // lit colour. A fold in shadow therefore has no sheen, and no light is singled out.

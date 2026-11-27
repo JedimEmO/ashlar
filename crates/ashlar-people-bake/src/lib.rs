@@ -698,6 +698,7 @@ pub fn spawn_equipped_character_styled(
         let skin_mat_h = stores.skin.add(ExtendedMaterial {
             base: base_skin_std,
             extension: SkinExtension {
+                indoor: Vec4::ZERO,
                 params: Vec4::new(equipped.character.spec.appearance.melanin, 0.8, 0.6, 1.0),
             },
         });
@@ -793,6 +794,7 @@ pub fn spawn_equipped_character_styled(
         let eye_mat_h = stores.eye.add(ExtendedMaterial {
             base: eye_base,
             extension: EyeExtension {
+                indoor: Vec4::ZERO,
                 params: Vec4::new(0.009, ashlar_people_skin::IRIS_RADIUS_UV, 0.0, 0.0),
             },
         });
@@ -970,6 +972,7 @@ pub fn spawn_equipped_character_styled(
         let hair_mat_h = stores.hair.add(ExtendedMaterial {
             base: hair_std,
             extension: HairExtension {
+                indoor: Vec4::ZERO,
                 params: Vec4::new(0.8, 0.5, 0.5, 0.4),
                 tint: hair_lin.extend(soft_edges),
             },
@@ -1021,6 +1024,7 @@ pub fn spawn_equipped_character_styled(
         let cards_mat_h = stores.hair.add(ExtendedMaterial {
             base: cards_std,
             extension: HairExtension {
+                indoor: Vec4::ZERO,
                 params: Vec4::new(0.85, 0.7, 0.45, 0.8),
                 tint: hair_lin.extend(soft_edges),
             },
@@ -1066,6 +1070,7 @@ pub fn spawn_equipped_character_styled(
         let beard_mat_h = stores.hair.add(ExtendedMaterial {
             base: beard_std,
             extension: HairExtension {
+                indoor: Vec4::ZERO,
                 params: Vec4::new(0.5, 0.4, 0.3, 0.2),
                 tint: hair_lin.extend(soft_edges),
             },
@@ -1125,6 +1130,7 @@ pub fn spawn_equipped_character_styled(
         let bc_mat_h = stores.hair.add(ExtendedMaterial {
             base: bc_std,
             extension: HairExtension {
+                indoor: Vec4::ZERO,
                 params: Vec4::new(0.6, 0.6, 0.3, 0.4),
                 tint: hair_lin.extend(soft_edges),
             },
@@ -1227,6 +1233,7 @@ pub fn spawn_equipped_character_styled(
             let cloth_mat_h = stores.cloth.add(ExtendedMaterial {
                 base: std_mat,
                 extension: ClothExtension {
+                    indoor: Vec4::ZERO,
                     params: Vec4::new(sheen, 0.0, 0.0, 0.0),
                 },
             });

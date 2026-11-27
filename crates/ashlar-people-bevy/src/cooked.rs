@@ -734,6 +734,7 @@ fn material_of(
             ExtendedMaterial {
                 base,
                 extension: SkinExtension {
+                    indoor: Vec4::ZERO,
                     params: Vec4::from_array(params),
                 },
             },
@@ -743,6 +744,7 @@ fn material_of(
             ExtendedMaterial {
                 base,
                 extension: HairExtension {
+                    indoor: Vec4::ZERO,
                     params: Vec4::from_array(params),
                     tint: Vec4::from_array(tint),
                 },
@@ -753,6 +755,7 @@ fn material_of(
             ExtendedMaterial {
                 base,
                 extension: EyeExtension {
+                    indoor: Vec4::ZERO,
                     params: Vec4::from_array(params),
                 },
             },
@@ -762,6 +765,7 @@ fn material_of(
             ExtendedMaterial {
                 base,
                 extension: ClothExtension {
+                    indoor: Vec4::ZERO,
                     params: Vec4::from_array(params),
                 },
             },

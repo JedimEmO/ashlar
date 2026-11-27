@@ -13,6 +13,11 @@ struct EyeParams {
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> eye_params: EyeParams;
 
+// The light that has gone round the room the person stands in (`PeopleIndoorLight`), as
+// the walls round them receive it: on the diffuse albedo, under the same occlusion.
+// Zero, the default, adds nothing.
+@group(constants::MATERIAL_BIND_GROUP) @binding(110) var<uniform> indoor_light: vec4<f32>;
+
 @fragment
 fn fragment(
     vertex_output: VertexOutput,
@@ -71,6 +76,8 @@ fn fragment(
     let room_reflection = 0.08;
     pbr_input.specular_occlusion = pbr_input.specular_occlusion * mix(1.0, lid_shade, 0.5) * open_sky * room_reflection;
         var lit = apply_pbr_lighting(pbr_input);
+    lit = vec4<f32>(lit.rgb + max(indoor_light.xyz, vec3<f32>(0.0)) * pbr_input.material.base_color.rgb
+        * (1.0 - pbr_input.material.metallic) * pbr_input.diffuse_occlusion * view.exposure, lit.a);
 
     // Catchlight. A directional light has no size, so its mirror image on the cornea
     // is smaller than a pixel. Draw it as the softbox it stands for: a soft-edged
