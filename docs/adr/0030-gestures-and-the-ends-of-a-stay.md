@@ -2,6 +2,7 @@
 
 Status: accepted, 2026-11-27.
 Amended 2026-11-27 by ADR 0029: the day watchman sunk at the post and lost from his close-up were one thing, the easing up a step taking a drive from a made-up height for a step, and are gone.
+Amended 2026-11-27 by ADR 0031: a tool is picked up with `put-down` played backwards and lies where the hands come down, sitting follows sitting down so the hips do not slide, and a walk's starts and stops are clips.
 
 ## Context
 
@@ -90,6 +91,7 @@ and the three clips have to agree where the person is for the clip of sitting to
 half a metre out from the seat: the content step's `SEAT_REACH`.
 The feet do not move while sitting down; the hips go back and down onto the bench.
 `sit-down` ends with the hips 0.42 m behind the feet and `sit` sits them 0.52 m behind, so the hips settle back 10 cm over the fade.
+(Amended 2026-11-27 by ADR 0031: `sit` follows `sit-down` and `get-up` follows `sit`, placed where the hips of the clip before end; the feet move 8 cm instead, and the spot is 0.40 m out.)
 
 ### Clips that open and close a stay
 
@@ -108,7 +110,7 @@ So a still is of its hour, the clock can jump, and the plan is still a function 
 The tool of the work is in the hands from the frame the hand is lowest in picking it up until the frame it is lowest in putting it down.
 `Clip::lowest_hand` finds that frame, on each person's own rig when they are spawned, and `Villager::holding` says whether the tool is held.
 The tool still jumps between the ground and the hand in that frame: it is laid where the content step put it,
-and the hand at its lowest is somewhere else.
+and the hand at its lowest is somewhere else. (Amended 2026-11-27 by ADR 0031: it lies where the hands come down, and is taken up over 0.15 s.)
 At the stall the broom lies out of the frame we filmed the keeper in, and comes into her hands from there.
 
 ### A one-shot in a scene
@@ -174,6 +176,7 @@ the elder's shake of the head that was dropped, `shake-crop.png`;
 and the scene's contact sheet before and after, `scene-before/sheet.png` and `scene-after/sheet.png`.
 The sitter walks up to the front of the bench, turns, sits down onto its seat and sits; she gets up and walks off from the front of it.
 Her robe passes through the bench's edge for a third of a second as she stands.
+(ADR 0031 looked at the spot and the window: neither fixes it, since her hips sit as high as the seat.)
 
 ## What it costs
 
@@ -196,8 +199,8 @@ Her robe passes through the bench's edge for a third of a second as she stands.
 ## What is still short
 
 - **No shake of the head**, and listening with the hands down nods slowly.
-- **A tool still jumps,** in the frame the hand is lowest, from where it lies to the hand. It needs to be laid where the hand comes down, which is the content step's to do.
-- **Starts and stops of a walk** are still blends. ADR 0029 notes the takes hold them; we did not get to them.
+- **A tool still jumps,** in the frame the hand is lowest, from where it lies to the hand. It needs to be laid where the hand comes down, which is the content step's to do. (Done 2026-11-27, ADR 0031.)
+- **Starts and stops of a walk** are still blends. ADR 0029 notes the takes hold them; we did not get to them. (Done 2026-11-27, ADR 0031.)
 - **A company of three** turning to its speaker was tested and not filmed: no three were in company on the green in the first three days of the plan.
 - **A scene's still can show the day watchman sunk to his knees** at the post, in two of three runs at 32.1 s and once in a film's first frames, rising at `STEP_RATE` to the ground.
   The game built before this record, with the same scene and files, does it too, in one of four runs. We did not find what puts him low for the first frames.

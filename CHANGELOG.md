@@ -12,7 +12,7 @@ been released yet, so this section is the whole story so far.
 
 ### Added
 
-- **The ends of a walk, a tool in the hand and a scene's ground** (2026-11-27). Breaking changes first.
+- **The ends of a walk, a tool in the hand and a scene's ground** (2026-11-27, ADR 0031). Breaking changes first.
   - Changed: `ashlar_people_scene::Stage::ground` and `ashlar_people_scene_bevy::SceneStage::ground` return `Ground`, which is `At(height)`, `Level` or `Unknown`, where they returned `Option<f32>` and meant both level ground and ground not known by `None`. A stage that returned `Some(height)` returns `Ground::At(height)`; one that returned `None` because it has no heights returns `Ground::Level`, the default; one that returned `None` because the ground had not loaded returns `Ground::Unknown`.
   - Changed: `ashlar_people_anim::Retarget` has `shift`, and `Take` has `follows`. A struct literal of `Retarget` must give `shift`; a sidecar without `follows` reads as before.
   - Changed: a cooked body is version 4: `ashlar_people::cooked::CookedClip` has `travel`, a clip played once that travels keeps its path along the ground, and every body is cooked again. `ashlar_people_life::Resident` has `stride`, `setting_out` and `stopping`, and `Moment` has `gait`; a struct literal must give them, and a village file without them reads as before. `ashlar_people_anim::Retarget` has `travels` and `Take` has `from` and `travels`.

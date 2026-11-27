@@ -5,6 +5,7 @@ Amended 2026-11-27: the teeth drop with the jaw, the chin no longer creases, the
 the mouth opens further and reads dark inside, a head for close-ups has a colour map of its own, and the robe's neckline is whole.
 Amended 2026-11-27 by ADR 0029: the feet of a scene's people are held to the ground like everybody's.
 Amended 2026-11-27 by ADR 0030: the takes for scenes are made, bar a shake of the head, and the watch at the bridge is acted with them.
+Amended 2026-11-27 by ADR 0031: a stage says whether its ground is at a height, level or not known yet, and a scene shows nobody on ground it does not know.
 
 ## Context
 

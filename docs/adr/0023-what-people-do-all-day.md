@@ -4,6 +4,7 @@ Status: accepted, 2026-11-25. Where the Bevy side lives, and what the game lays 
 Where a person's clips are, and the night watchman's face, are amended by ADR 0025, and his face again by ADR 0026.
 Amended 2026-11-27 by ADR 0029: one sent home mid-walk turns where the walk ends, and the two nodes beside the well have no lanes.
 Amended 2026-11-27 by ADR 0030: people sit down and get up, pick tools up and put them down, a sitter's spot is where their feet are, and company turns to its speaker.
+Amended 2026-11-27 by ADR 0031: a walk sets out and stops in clips the village times, a tool lies where the hands of whoever works at its spot come down, and of two at one work whoever began first keeps it.
 
 ## Context
 
@@ -202,7 +203,7 @@ The people's files grew from 78 MB to 106 MB for the three, and 64 MB to 87 MB w
 
 ## What is still short
 
-- A tool is in the hands the moment its work starts and back on the ground the moment it ends. Nobody bends to pick it up. (Amended 2026-11-27 by ADR 0030: they bend for it, and it still jumps from where it lies to the hand.)
+- A tool is in the hands the moment its work starts and back on the ground the moment it ends. Nobody bends to pick it up. (Amended 2026-11-27 by ADR 0030: they bend for it, and it still jumps from where it lies to the hand. Amended 2026-11-27 by ADR 0031: it lies where the hands come down.)
 - The hands do not close on a handle; the fingers hold the curl they always have.
 - There is no hoe in the kit. The smallholder hoes with a hay rake.
 - The field stands on a knoll, and the beds at its edge are half in the slope.
