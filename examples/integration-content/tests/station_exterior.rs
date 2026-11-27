@@ -492,10 +492,11 @@ fn instance_bounds(building: &Building, id: &str) -> [DVec3; 2] {
 }
 
 #[test]
-fn the_skin_rings_every_viewport_the_plans_cut_and_no_other() {
-    // Each viewport a room's plan cuts in an outer wall has the skin's
-    // surround round it outside, on all four sides, and the skin leaves its
-    // opening clear: what is in front of a pane is tested above.
+fn every_viewport_the_plans_cut_runs_out_through_a_lined_tunnel() {
+    // Each viewport a room's plan cuts in an outer wall has a tunnel out
+    // through the tube, lined on all four sides from the wall to its mouth,
+    // so the eye inside sees the lining and not the tube's inside; and the
+    // skin leaves its opening clear, which the pane test above holds.
     let built = sections();
     let meshed = meshed(&the_exterior());
     let points: Vec<DVec3> = triangles(&meshed)
@@ -506,13 +507,21 @@ fn the_skin_rings_every_viewport_the_plans_cut_and_no_other() {
     let mut bare = Vec::new();
     let mut count = 0;
     for section in &built {
-        for opening in hull::openings(section) {
+        let shells = skin::shells(section).expect("the section has tubes");
+        let tunnels = skin::tunnels(section, &shells);
+        assert_eq!(
+            tunnels.len(),
+            hull::openings(section).len(),
+            "{}: a viewport with no tunnel",
+            section.id
+        );
+        for tunnel in tunnels {
             count += 1;
+            let opening = tunnel.opening;
             let at = DVec3::from_array(opening.at);
             let out = DVec3::from_array(opening.normal);
             let along = DVec3::Y.cross(out);
             let [w, h] = opening.size;
-            // A band a few centimetres past each edge, on the wall's face.
             let sides = [
                 (along, w * 0.5),
                 (-along, w * 0.5),
@@ -520,12 +529,12 @@ fn the_skin_rings_every_viewport_the_plans_cut_and_no_other() {
                 (-DVec3::Y, h * 0.5),
             ];
             for (way, reach) in sides {
+                // Halfway out, the lining stands just past the flared hole.
+                let s = tunnel.depth * 0.5;
                 let near = points.iter().any(|p| {
                     let d = *p - at;
-                    let s = d.dot(out);
-                    let past = d.dot(way) - reach;
-                    (0.0..=skin::SURROUND_DEPTH + 0.01).contains(&s)
-                        && (0.0..=skin::SURROUND).contains(&past)
+                    let past = d.dot(way) - reach - s * tunnel.flare;
+                    (d.dot(out) - s).abs() < 0.15 && (0.0..=skin::LINER + 0.05).contains(&past)
                 });
                 if !near {
                     bare.push(format!("{} at {at} towards {way}", section.id));
@@ -534,11 +543,70 @@ fn the_skin_rings_every_viewport_the_plans_cut_and_no_other() {
         }
     }
     assert!(count >= 10, "{count} viewports");
-    assert_eq!(
-        bare,
-        Vec::<String>::new(),
-        "viewport sides with no surround"
-    );
+    assert_eq!(bare, Vec::<String>::new(), "tunnel sides with no lining");
+}
+
+#[test]
+fn every_room_and_its_hull_plates_stand_inside_a_tube() {
+    // Each room's box, out to the hull plates' overhang and from the belly's
+    // underside to the roof's top, lies inside the tube of its span, and in
+    // a shoulder inside the taper from the larger tube to the smaller.
+    let built = sections();
+    let shells = skin::station_shells(&built).expect("the tubes");
+    let mut out = Vec::new();
+    for section in &built {
+        let h = skin::heights(section).expect("heights");
+        let grow = hull::OVERHANG;
+        for [lo, hi] in skin::rects(section) {
+            for k in 0..=20 {
+                let x = lo[0] + (hi[0] - lo[0]) * f64::from(k) / 20.0;
+                for y in [h.belly, h.roof] {
+                    for z in [lo[1] - grow, hi[1] + grow] {
+                        let inside = shells
+                            .iter()
+                            .filter(|s| {
+                                s.section == section.id && s.x[0] - 1e-6 <= x && x <= s.x[1] + 1e-6
+                            })
+                            .any(|s| s.holds([y, z]));
+                        if !inside {
+                            out.push(format!("{} [{x:.2}, {y:.2}, {z:.2}]", section.id));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(out, Vec::<String>::new(), "room corners outside every tube");
+    for (x, larger, smaller, towards) in skin::shoulders(&shells) {
+        for k in 0..=10 {
+            let t = f64::from(k) / 10.0;
+            let at = x + towards * skin::SHOULDER * t;
+            let lerp = |a: f64, b: f64| a + (b - a) * t;
+            let taper = skin::Shell {
+                centre: [
+                    lerp(larger.centre[0], smaller.centre[0]),
+                    lerp(larger.centre[1], smaller.centre[1]),
+                ],
+                radii: [
+                    lerp(larger.radii[0], smaller.radii[0]),
+                    lerp(larger.radii[1], smaller.radii[1]),
+                ],
+                ..smaller.clone()
+            };
+            let [a, b] = smaller.radii;
+            for angle in 0..16 {
+                let turn = std::f64::consts::TAU * f64::from(angle) / 16.0;
+                let point = [
+                    smaller.centre[0] + b * turn.sin() * 0.999,
+                    smaller.centre[1] + a * turn.cos() * 0.999,
+                ];
+                assert!(
+                    taper.holds(point),
+                    "the shoulder at {x} does not hold the smaller tube at {at:.2}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

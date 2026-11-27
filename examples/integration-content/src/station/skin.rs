@@ -1,94 +1,104 @@
-//! The station's skin: what its hull is seen to be from outside, made from
-//! the same plans as its rooms.
+//! The station's skin: the pressure hull it is seen to be from outside,
+//! made from the same plans as its rooms.
 //!
 //! A section's rooms are boxes, and the hull's plates close them over and
-//! under. From outside that read as a row of containers. The skin dresses
-//! each section's outer walls as a pressure module: a chamfered beam along
-//! the top and the foot of every outer wall, a ring frame at every rib of
-//! the roof and posts on the end walls, a post at every outer corner,
-//! plating with seams over the walls between them, a surround and a hood
-//! round every viewport, handrails along the roof's edges, and a collar
-//! where a section meets a wider one. The dock's airlock wears hazard bands
-//! and two beacons.
+//! under. Dressed as they were, with beams and frames on flat walls, they
+//! read as a house in space. The skin wraps the boxes in round modules
+//! instead. Each section is cut along the spine into spans where its rooms
+//! are the same width across, [`shells`], and each span is an elliptic
+//! tube round its rooms, nearly round where the rooms are narrow and an
+//! oval where they are wide and low. The space between the rooms and the
+//! tube is service volume; nobody sees into it.
 //!
-//! Nothing here is typed in beside the plans. A section's outline is the
-//! union of its rooms' rings out to their walls' outer faces, [`rects`];
-//! every solid is cut from boxes grown from that outline, and the room
-//! boxes of every built section are cut back out of it, so no piece stands
-//! in a room or a wall. The viewports are [`hull::openings`], the outer face
-//! of every window the plans cut. Move a section in its plan and its skin
-//! moves with it.
+//! Where two tubes meet the larger tapers down onto the smaller over a
+//! shoulder, and a collar rings the smaller there. The station's two free
+//! ends close in faceted caps: the dock's round its docking port, the
+//! bridge's as a nose with the bridge's viewports in it. Every viewport the
+//! plans cut runs out through the tube in a lined tunnel that flares as it
+//! goes, so the eye inside sees the tunnel's lining and then space, and
+//! never the back of the tube.
 //!
-//! The skin draws nothing inside: every piece stands outside a wall face,
-//! and a viewport's surround flares out from its opening, so the view out
-//! of it is cut by nothing new.
+//! On the tubes stand ring frames at every other rib of the roof,
+//! handrails along the top, floodlights on booms over the north
+//! flanks the sun never reaches, and on the airlock hazard bands and two
+//! beacons.
 //!
-//! Each section's skin is one part, placed at the middle of its outline so
-//! that its levels are chosen by its own distance from the eye.
+//! Nothing is typed in beside the plans. The tubes are grown from the
+//! rooms' rings, [`rects`], and the room boxes of every built section are
+//! cut back out of every solid, so no piece stands in a room or a wall.
+//! Move a section in its plan and its skin moves with it.
 //!
-//! [`glow`] is the other half of a viewport seen from far off: the panes of
-//! a section's lit rooms, drawn only at the levels that no longer draw the
-//! rooms behind them.
+//! [`glow`] is the other half of a viewport seen from far off: a lit pane
+//! at the mouth of its tunnel, drawn only at the levels that no longer draw
+//! the rooms behind it.
+
+use std::f64::consts::PI;
 
 use anyhow::{Context, Result};
-use ashlar::{Element, Geometry, Instance, Part, Pose, StandIn, UvMode};
+use ashlar::{
+    Axis, Element, Geometry, Instance, LoftStation, Part, Pose, Profile2D, StandIn, UvMode,
+};
 use ashlar_showcase::scifi::station::hull::Opening;
 
 use super::{Section, hull};
 
-/// How far the beams along the top and the foot of an outer wall stand out
-/// of its face.
-pub const BEAM: f64 = 0.48;
-/// The chamfer on a beam's edges.
-pub const BEAM_BEVEL: f64 = 0.12;
-/// How far below the ceiling the top beam reaches down the wall.
-pub const BEAM_DROP: f64 = 0.28;
-/// How far over the belly's underside the foot beam reaches up the wall.
-pub const FOOT_RISE: f64 = 0.5;
-/// How far a ring frame or a corner post stands out of a wall's face.
-pub const FRAME: f64 = 0.40;
-/// A ring frame's width along the wall.
-pub const FRAME_WIDTH: f64 = 0.24;
-/// The pitch of the posts on an end wall, as the roof's ribs'.
-pub const POST_PITCH: f64 = hull::RIB_PITCH;
-/// How far the plating stands out of a wall's face.
-pub const PLATING: f64 = 0.035;
-/// A plating seam's width.
-pub const SEAM: f64 = 0.03;
-/// How far a viewport's surround reaches past its opening on every side.
-pub const SURROUND: f64 = 0.28;
-/// How far the surround stands out of the wall.
-pub const SURROUND_DEPTH: f64 = 0.22;
-/// How far a hood over a viewport reaches out of the wall.
-pub const HOOD: f64 = 0.5;
-/// How far past its opening a frame keeps clear of a viewport.
-pub const FRAME_CLEAR: f64 = 0.32;
-/// How far a collar's inside and its outside stand off the walls it rings.
-pub const COLLAR: [f64; 2] = [0.5, 1.0];
-/// A collar's width along the spine.
-pub const COLLAR_WIDTH: f64 = 0.8;
-/// How far the roof's handrails stand off a wall's face and over the top
-/// beam.
-pub const RAIL: [f64; 2] = [0.3, 0.2];
-/// The pitch of a handrail's stand-offs.
-pub const RAIL_PITCH: f64 = 1.2;
-/// The id of the room the plans call the airlock, whose module is banded.
-pub const AIRLOCK: &str = "airlock";
-/// What a floodlight's instance id starts with: the game hangs a light at
-/// each, out of its `+Z`.
-pub const FLOOD: &str = "flood-";
-/// How far a viewport's glow stands out of the wall's outer face.
-pub const GLOW_OFF: f64 = 0.005;
-
 /// What the plating's UVs are scaled by: its graph's two-metre repeat
 /// drawn at about four and a half metres.
-pub const PANEL_SCALE: [f64; 2] = [0.45, 0.45];
+pub const PANEL_SCALE: [f64; 2] = ashlar_showcase::scifi::station::hull::PANEL_SCALE;
 
 /// The slots the skin wears beyond the kit's palette, and their keys.
 pub const SLOTS: [(&str, &str); 2] = [
     ("hull-panel", "station:hull-panel"),
     ("window-lit", "station:window-lit"),
 ];
+
+/// How far a tube stands clear of the hull's plates round its rooms.
+pub const MARGIN: f64 = 0.3;
+/// Two spans of a section whose rooms' widths differ by less than this are
+/// one tube.
+pub const SPAN_STEP: f64 = 1.0;
+/// The segments round a tube.
+pub const SEGMENTS: u32 = 28;
+/// The segments round a free end's cap: few, so the cap reads faceted.
+pub const CAP_SEGMENTS: u32 = 12;
+/// How far a free end's cap reaches past the end wall, west and east.
+pub const CAP: [f64; 2] = [1.0, 0.9];
+/// What a cap's face is of its tube, across and up, west and east: the
+/// dock's closes onto its docking port, the bridge's stays wide enough for
+/// the bridge's viewports to come out through its face.
+pub const CAP_SCALE: [f64; 2] = [0.55, 0.8];
+/// How far the larger of two meeting tubes tapers onto the smaller.
+pub const SHOULDER: f64 = 1.2;
+/// A ring frame's width along the spine, how far it stands off the tube,
+/// and how far it sinks into it.
+pub const FRAME: [f64; 3] = [0.24, 0.16, 0.05];
+/// The pitch of the ring frames: every other rib of the roof inside.
+pub const FRAME_PITCH: f64 = 2.0 * hull::RIB_PITCH;
+/// A collar's width, and how far it stands off the smaller tube.
+pub const COLLAR: [f64; 2] = [0.5, 0.35];
+/// How a viewport's tunnel flares, metres out for each metre along: through
+/// a tube's side, and through a cap, where neighbouring viewports stand
+/// closer and a wider flare ran their tunnels into one box.
+pub const FLARE: [f64; 2] = [0.45, 0.15];
+/// A tunnel's lining's thickness.
+pub const LINER: f64 = 0.1;
+/// How far inside the tube a tunnel's lining ends, where the tube is
+/// nearest the wall.
+pub const MOUTH: f64 = 0.04;
+/// How far the handrails stand over the tube, and how far apart their
+/// stand-offs are.
+pub const RAIL: [f64; 2] = [0.22, 2.4];
+/// The id of the room the plans call the airlock, whose tube is banded.
+pub const AIRLOCK: &str = "airlock";
+/// What a floodlight's instance id starts with: the game hangs a light at
+/// each, out of its `+Z`.
+pub const FLOOD: &str = "flood-";
+/// The longest run of tube one floodlight lights.
+pub const FLOOD_RUN: f64 = 12.0;
+/// The shortest tube that gets one.
+pub const FLOOD_LEAST: f64 = 5.0;
+/// How far out of the tube a floodlight's lens stands.
+pub const FLOOD_OUT: f64 = 1.6;
 
 /// A room in plan out to its walls' outer faces, `[min, max]` in `[x, z]`.
 pub type Rect = [[f64; 2]; 2];
@@ -162,6 +172,273 @@ pub fn heights(section: &Section) -> Result<Heights> {
     })
 }
 
+/// One tube of the hull: a span of a section along the spine and the
+/// ellipse round its rooms.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shell {
+    /// The section it wraps.
+    pub section: String,
+    /// Its span along the spine, `[west, east]`.
+    pub x: [f64; 2],
+    /// The ellipse's middle, `[y, z]`.
+    pub centre: [f64; 2],
+    /// The ellipse's half axes, across the spine and up, `[z, y]`.
+    pub radii: [f64; 2],
+    /// Whether the span is the airlock's.
+    pub airlock: bool,
+}
+
+impl Shell {
+    /// The tube's top at `z`, or `None` past its side.
+    #[must_use]
+    pub fn top(&self, z: f64) -> Option<f64> {
+        let [a, b] = self.radii;
+        let t = (z - self.centre[1]) / a;
+        (t.abs() < 1.0).then(|| self.centre[0] + b * (1.0 - t * t).sqrt())
+    }
+
+    /// The tube's side towards `side` (`1.0` north) at height `y`, or
+    /// `None` over or under it.
+    #[must_use]
+    pub fn side(&self, y: f64, side: f64) -> Option<f64> {
+        let [a, b] = self.radii;
+        let t = (y - self.centre[0]) / b;
+        (t.abs() < 1.0).then(|| self.centre[1] + side * a * (1.0 - t * t).sqrt())
+    }
+
+    /// The point of the tube's section at `angle` up from north, and the
+    /// way out of the tube there, both `[y, z]`.
+    #[must_use]
+    pub fn at_angle(&self, angle: f64) -> ([f64; 2], [f64; 2]) {
+        let [a, b] = self.radii;
+        let (sin, cos) = angle.sin_cos();
+        let point = [self.centre[0] + b * sin, self.centre[1] + a * cos];
+        let normal = [sin / b, cos / a];
+        let length = normal[0].hypot(normal[1]);
+        (point, [normal[0] / length, normal[1] / length])
+    }
+
+    /// Whether the point `[y, z]` lies inside the ellipse.
+    #[must_use]
+    pub fn holds(&self, [y, z]: [f64; 2]) -> bool {
+        let [a, b] = self.radii;
+        let (dz, dy) = ((z - self.centre[1]) / a, (y - self.centre[0]) / b);
+        dz * dz + dy * dy <= 1.0
+    }
+}
+
+/// The tubes of `section`, west to east.
+///
+/// The section is cut at every room's end along the spine. Each piece's
+/// rooms span some width across; neighbouring pieces whose widths differ by
+/// less than [`SPAN_STEP`] are one span. A span's rooms, out to the hull
+/// plates' overhang and from the belly's underside to the roof's top, are a
+/// box of half sizes `p` across and `q` up, and its ellipse is the one
+/// through the box's corners whose axes stand in the ratio `sqrt(p / q)`,
+/// never taller than wide, with [`MARGIN`] more: round for a square box, an
+/// oval for a wide and low one, and never as tall as a circle round a wide
+/// room would be.
+///
+/// # Errors
+///
+/// A section with no rooms.
+pub fn shells(section: &Section) -> Result<Vec<Shell>> {
+    let h = heights(section)?;
+    let rects = rects(section);
+    let mut xs: Vec<f64> = rects.iter().flat_map(|[lo, hi]| [lo[0], hi[0]]).collect();
+    xs.sort_by(f64::total_cmp);
+    xs.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+    let mut spans: Vec<([f64; 2], [f64; 2])> = Vec::new();
+    for pair in xs.windows(2) {
+        let mid = f64::midpoint(pair[0], pair[1]);
+        let Some(across) = rects
+            .iter()
+            .filter(|[lo, hi]| lo[0] < mid && mid < hi[0])
+            .map(|[lo, hi]| [lo[1], hi[1]])
+            .reduce(|a, b| [a[0].min(b[0]), a[1].max(b[1])])
+        else {
+            continue;
+        };
+        if let Some((x, last)) = spans.last_mut()
+            && (x[1] - pair[0]).abs() < 1e-6
+            && ((last[1] - last[0]) - (across[1] - across[0])).abs() < SPAN_STEP
+        {
+            x[1] = pair[1];
+            *last = [last[0].min(across[0]), last[1].max(across[1])];
+            continue;
+        }
+        spans.push(([pair[0], pair[1]], across));
+    }
+    let lock = rects
+        .iter()
+        .zip(&section.rooms)
+        .find(|(_, room)| room.id == AIRLOCK)
+        .map(|(rect, _)| [rect[0][0], rect[1][0]]);
+    Ok(spans
+        .into_iter()
+        .map(|(x, [z0, z1])| {
+            let p = (z1 - z0) * 0.5 + hull::OVERHANG;
+            let q = (h.roof - h.belly) * 0.5;
+            let ratio = (p / q).sqrt().max(1.0);
+            let b = ((p / ratio).powi(2) + q * q).sqrt();
+            Shell {
+                section: section.id.to_owned(),
+                x,
+                centre: [f64::midpoint(h.belly, h.roof), f64::midpoint(z0, z1)],
+                radii: [ratio * b + MARGIN, b + MARGIN],
+                airlock: lock
+                    .is_some_and(|[l0, l1]| (l0 - x[0]).abs() < 1e-6 && (l1 - x[1]).abs() < 1e-6),
+            }
+        })
+        .collect())
+}
+
+/// Every tube of every one of `sections`, west to east.
+///
+/// # Errors
+///
+/// A section with no rooms.
+pub fn station_shells(sections: &[Section]) -> Result<Vec<Shell>> {
+    let mut out = Vec::new();
+    for section in sections {
+        out.extend(shells(section)?);
+    }
+    out.sort_by(|a, b| a.x[0].total_cmp(&b.x[0]));
+    Ok(out)
+}
+
+/// The highest tube top of `shells` over `[x, z]`.
+#[must_use]
+pub fn top_at(shells: &[Shell], x: f64, z: f64) -> Option<f64> {
+    shells
+        .iter()
+        .filter(|shell| shell.x[0] <= x && x <= shell.x[1])
+        .filter_map(|shell| shell.top(z))
+        .reduce(f64::max)
+}
+
+/// Where two tubes meet: the plane, the larger and the smaller, and which
+/// way the smaller lies (`1.0` east).
+struct Joint<'a> {
+    x: f64,
+    larger: &'a Shell,
+    smaller: &'a Shell,
+    towards: f64,
+}
+
+/// Every place two of `shells` meet end to end.
+fn joints(shells: &[Shell]) -> Vec<Joint<'_>> {
+    let mut out = Vec::new();
+    for pair in shells.windows(2) {
+        let (west, east) = (&pair[0], &pair[1]);
+        if (west.x[1] - east.x[0]).abs() > 1e-6 {
+            continue;
+        }
+        let size = |s: &Shell| s.radii[0] * s.radii[1];
+        let (larger, smaller, towards) = if size(west) >= size(east) {
+            (west, east, 1.0)
+        } else {
+            (east, west, -1.0)
+        };
+        out.push(Joint {
+            x: west.x[1],
+            larger,
+            smaller,
+            towards,
+        });
+    }
+    out
+}
+
+/// The shoulders of `shells`: where two tubes meet, the larger's ellipse at
+/// the joint, the smaller's [`SHOULDER`] into it, and which way that is.
+/// For a test to hold the rooms inside them.
+#[must_use]
+pub fn shoulders(shells: &[Shell]) -> Vec<(f64, Shell, Shell, f64)> {
+    joints(shells)
+        .into_iter()
+        .map(|j| (j.x, j.larger.clone(), j.smaller.clone(), j.towards))
+        .collect()
+}
+
+/// A station of a tube's loft: the ellipse `radii` at `[x, y, z]`, cut in
+/// `segments`.
+fn station(at: [f64; 3], radii: [f64; 2], segments: u32) -> LoftStation {
+    LoftStation::frame(
+        at,
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        Profile2D::ellipse(radii, segments),
+    )
+}
+
+/// A tube's ellipse grown by `grow` from `x0` to `x1`.
+fn tube(shell: &Shell, grow: f64, [x0, x1]: [f64; 2]) -> Geometry {
+    let [y, z] = shell.centre;
+    let radii = [shell.radii[0] + grow, shell.radii[1] + grow];
+    Geometry::loft([
+        station([x0, y, z], radii, SEGMENTS),
+        station([x1, y, z], radii, SEGMENTS),
+    ])
+}
+
+/// A ring round `shell` at `x`, `width` along the spine, standing `out` off
+/// the tube and sunk `into` it.
+fn ring(shell: &Shell, x: f64, width: f64, out: f64, into: f64) -> Geometry {
+    let half = width * 0.5;
+    tube(shell, out, [x - half, x + half]).subtract(tube(
+        shell,
+        -into,
+        [x - half - 0.1, x + half + 0.1],
+    ))
+}
+
+/// The shoulder at `joint`: the larger tube tapering onto the smaller over
+/// [`SHOULDER`].
+fn shoulder(joint: &Joint<'_>) -> Geometry {
+    let end = joint.x + joint.towards * SHOULDER;
+    let at = |shell: &Shell, x: f64| {
+        let [y, z] = shell.centre;
+        station([x, y, z], shell.radii, SEGMENTS)
+    };
+    let (a, b) = (at(joint.larger, joint.x), at(joint.smaller, end));
+    if joint.towards > 0.0 {
+        Geometry::loft([a, b])
+    } else {
+        Geometry::loft([b, a])
+    }
+}
+
+/// The cap that closes `shell` at its free end on `side` (`1.0` east):
+/// from a faceted ellipse a little round the tube, so the tube's own facets
+/// stay inside it, to [`CAP_SCALE`] of it [`CAP`] past the end wall.
+fn cap(shell: &Shell, side: f64) -> Geometry {
+    let [y, z] = shell.centre;
+    let [across, up] = shell.radii;
+    let round = 1.0 / (PI / f64::from(CAP_SEGMENTS)).cos();
+    let (end, reach) = if side > 0.0 {
+        (shell.x[1], CAP[1])
+    } else {
+        (shell.x[0], CAP[0])
+    };
+    let near = station(
+        [end - side * 0.1, y, z],
+        [across * round, up * round],
+        CAP_SEGMENTS,
+    );
+    let scale = CAP_SCALE[usize::from(side > 0.0)];
+    let far = station(
+        [end + side * reach, y, z],
+        [across * scale, up * scale],
+        CAP_SEGMENTS,
+    );
+    if side > 0.0 {
+        Geometry::loft([near, far])
+    } else {
+        Geometry::loft([far, near])
+    }
+}
+
 /// One solid of `solids`, joined if there are more.
 ///
 /// # Panics
@@ -187,30 +464,22 @@ fn boxed(min: [f64; 3], max: [f64; 3]) -> Geometry {
     Geometry::cuboid([max[0] - min[0], max[1] - min[1], max[2] - min[2]]).placed(Pose::at(min))
 }
 
-/// A box from `min` to `max`, its edges chamfered by `bevel`.
-fn bevelled(min: [f64; 3], max: [f64; 3], bevel: f64) -> Geometry {
-    Geometry::chamfered_cuboid([max[0] - min[0], max[1] - min[1], max[2] - min[2]], bevel)
-        .placed(Pose::at(min))
-}
-
-/// Every one of `rects` grown by `grow` in `[x, z]`, from `y` to `y`, as
-/// one solid, each box chamfered by `bevel` if one is given.
-fn grown(rects: &[Rect], grow: [f64; 2], [y0, y1]: [f64; 2], bevel: Option<f64>) -> Geometry {
-    join(rects.iter().map(|[lo, hi]| {
-        let min = [lo[0] - grow[0], y0, lo[1] - grow[1]];
-        let max = [hi[0] + grow[0], y1, hi[1] + grow[1]];
-        match bevel {
-            Some(bevel) => bevelled(min, max, bevel),
-            None => boxed(min, max),
+/// What every piece of the skin is cut back to: the rooms, walls and hull
+/// plates of every built section, from under the belly's ribs to over the
+/// roof's.
+fn rooms_of(sections: &[Section]) -> Result<Geometry> {
+    let mut boxes = Vec::new();
+    for section in sections {
+        let h = heights(section)?;
+        let grow = hull::OVERHANG;
+        for [lo, hi] in rects(section) {
+            boxes.push(boxed(
+                [lo[0] - grow, h.belly - hull::RIB_HEIGHT, lo[1] - grow],
+                [hi[0] + grow, h.roof + hull::RIB_HEIGHT, hi[1] + grow],
+            ));
         }
-    }))
-}
-
-/// What every piece of the skin is cut back to: the rooms and walls of
-/// every built section, full height and more.
-fn rooms_of(sections: &[Section]) -> Geometry {
-    let all: Vec<Rect> = sections.iter().flat_map(rects).collect();
-    grown(&all, [0.0, 0.0], [-10.0, 20.0], None)
+    }
+    Ok(join(boxes))
 }
 
 /// A viewport's opening in its own frame: along the wall, up, and out of
@@ -224,19 +493,6 @@ fn on_opening(opening: &Opening, [u, v, s]: [f64; 3]) -> [f64; 3] {
         opening.at[1] + v,
         opening.at[2] + u * t[2] + s * nz,
     ]
-}
-
-/// The box round `opening`, `clear` past it on every side and from half a
-/// metre inside the wall's outer face to 1.1 m out of it, and `below` metres
-/// further down under it. Its depth is 1.6 m, the coarsest level's feature
-/// size, so the hole it cuts stays open at every level.
-fn keep_out(opening: &Opening, clear: f64, below: f64) -> Geometry {
-    let [width, height] = opening.size;
-    let across = width * 0.5 + clear;
-    let up = height * 0.5 + clear;
-    let low = on_opening(opening, [-across, -up - below, -0.5]);
-    let high = on_opening(opening, [across, up, 1.1]);
-    corners(low, high)
 }
 
 /// The box between two opposite corners, in either order.
@@ -263,49 +519,98 @@ fn octagon(opening: &Opening, [a, b]: [f64; 2], cut: f64, s: f64) -> [[f64; 3]; 
     .map(|[u, v]| on_opening(opening, [u, v, s]))
 }
 
-/// The surround and the hood of `opening`: a bevelled frame
-/// [`SURROUND`] past the opening and [`SURROUND_DEPTH`] out of the wall,
-/// its hole flaring out at forty-five degrees from the opening's own edge,
-/// so a view out of the viewport meets nothing it did not meet before; and
-/// a sloped hood over it [`HOOD`] out.
-fn surround(opening: &Opening) -> Geometry {
-    let [width, height] = opening.size;
-    let half = [width * 0.5 + SURROUND, height * 0.5 + SURROUND];
-    let depth = SURROUND_DEPTH;
-    let outer = Geometry::hull(octagon(opening, half, 0.16, 0.0).into_iter().chain(octagon(
-        opening,
-        [half[0] - 0.08, half[1] - 0.08],
-        0.12,
-        depth,
-    )));
-    let inner = [width * 0.5 + 0.01, height * 0.5 + 0.01];
-    let flare = depth + 0.1;
-    let hole = Geometry::hull(
-        octagon(opening, inner, 0.1, -0.05)
-            .into_iter()
-            .chain(octagon(
-                opening,
-                [inner[0] + flare, inner[1] + flare],
-                0.2,
-                depth + 0.05,
-            )),
-    );
-    let top = half[1] - 0.02;
-    let side = half[0];
-    let hood = Geometry::hull(
+/// A viewport's tunnel through the tube: its opening on the wall's outer
+/// face, and how far out of the wall its lining reaches.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tunnel {
+    /// The opening.
+    pub opening: Opening,
+    /// From the wall's outer face to the lining's mouth.
+    pub depth: f64,
+    /// How it flares, metres out for each metre along.
+    pub flare: f64,
+}
+
+impl Tunnel {
+    /// The tunnel's hole's half sizes at `s` out of the wall.
+    #[must_use]
+    pub fn hole(&self, s: f64) -> [f64; 2] {
+        let [w, h] = self.opening.size;
         [
-            [-side, top, 0.0],
-            [side, top, 0.0],
-            [-side, top + 0.12, 0.0],
-            [side, top + 0.12, 0.0],
-            [-side + 0.1, top - 0.06, HOOD],
-            [side - 0.1, top - 0.06, HOOD],
-            [-side + 0.1, top + 0.02, HOOD],
-            [side - 0.1, top + 0.02, HOOD],
+            w * 0.5 + 0.01 + s * self.flare,
+            h * 0.5 + 0.01 + s * self.flare,
         ]
-        .map(|point| on_opening(opening, point)),
-    );
-    join([outer.subtract(hole), hood])
+    }
+
+    /// The hole through everything outside the wall: from the wall's face
+    /// out past the tube, 1.7 m at least, the coarsest level's feature size
+    /// and more, so it stays open at every level.
+    fn cut(&self) -> Geometry {
+        let reach = (self.depth + 1.0).max(1.7);
+        Geometry::hull(
+            octagon(&self.opening, self.hole(-0.05), 0.1, -0.05)
+                .into_iter()
+                .chain(octagon(&self.opening, self.hole(reach), 0.2, reach)),
+        )
+    }
+
+    /// The tunnel's lining: [`LINER`] and `nudge` round its hole, from the
+    /// wall's face to its mouth. Neighbouring linings that meet are nudged
+    /// apart by a few millimetres, so no two lie in one plane.
+    fn lining(&self, nudge: f64) -> Geometry {
+        let grow = |[a, b]: [f64; 2]| [a + LINER + nudge, b + LINER + nudge];
+        Geometry::hull(
+            octagon(&self.opening, grow(self.hole(0.0)), 0.16, 0.0)
+                .into_iter()
+                .chain(octagon(
+                    &self.opening,
+                    grow(self.hole(self.depth)),
+                    0.2,
+                    self.depth,
+                )),
+        )
+        .subtract(self.cut())
+    }
+}
+
+/// The tunnel of every viewport of `section` through `shells`: out through
+/// the tube's side for a viewport in a long wall, and out through the cap
+/// for one in an end wall. Its lining ends where the tube is nearest the
+/// wall across the tunnel's mouth, so it never stands out of the tube; past
+/// it the tunnel is the tube's own cut, which runs on to the surface.
+#[must_use]
+pub fn tunnels(section: &Section, shells: &[Shell]) -> Vec<Tunnel> {
+    hull::openings(section)
+        .into_iter()
+        .filter_map(|opening| {
+            let [nx, _, nz] = opening.normal;
+            let depth = if nz.abs() > 0.5 {
+                let x = opening.at[0];
+                let shell = shells.iter().find(|s| s.x[0] <= x && x <= s.x[1])?;
+                let face = opening.at[2];
+                let gap = |y: f64| {
+                    shell
+                        .side(y, nz.signum())
+                        .map(|side| (side - face) * nz.signum())
+                };
+                let middle = gap(opening.at[1])?;
+                // The mouth's reach up and down at that depth.
+                let half = opening.size[1] * 0.5 + 0.01 + middle * FLARE[0] + LINER;
+                (0..=10)
+                    .filter_map(|k| gap(opening.at[1] - half + 2.0 * half * f64::from(k) / 10.0))
+                    .reduce(f64::min)?
+                    - MOUTH
+            } else {
+                CAP[usize::from(nx > 0.0)] - MOUTH
+            };
+            let flare = FLARE[usize::from(nz.abs() <= 0.5)];
+            Some(Tunnel {
+                opening,
+                depth,
+                flare,
+            })
+        })
+        .collect()
 }
 
 /// The multiples of `pitch` strictly inside `lo..hi`, `margin` in from each
@@ -320,265 +625,6 @@ fn multiples(pitch: f64, lo: f64, hi: f64, margin: f64) -> Vec<f64> {
     out
 }
 
-/// A junction where `section` meets a section at least as wide: the plane
-/// of the two walls, which way the other lies along `x` (`1.0` east), and
-/// `section`'s own reach across the spine there.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Junction {
-    /// The plane of the two outer walls, back to back.
-    pub x: f64,
-    /// Which way the wider section lies: `1.0` east, `-1.0` west.
-    pub towards: f64,
-    /// The narrower section's outer wall faces across the spine there,
-    /// `[south, north]`.
-    pub across: [f64; 2],
-}
-
-/// The reach across the spine of the rooms of `rects` whose end along `x`
-/// is at `x`.
-fn across_at(rects: &[Rect], x: f64, east: bool) -> Option<[f64; 2]> {
-    rects
-        .iter()
-        .filter(|[lo, hi]| ((if east { hi[0] } else { lo[0] }) - x).abs() < 1e-6)
-        .map(|[lo, hi]| [lo[1], hi[1]])
-        .reduce(|a, b| [a[0].min(b[0]), a[1].max(b[1])])
-}
-
-/// Each junction at which `section` is the narrower of the two, or as wide
-/// and the western: the sections it collars.
-#[must_use]
-pub fn junctions(section: &Section, sections: &[Section]) -> Vec<Junction> {
-    let mine = rects(section);
-    let [lo, hi] = bounds(&mine);
-    let mut out = Vec::new();
-    for other in sections.iter().filter(|other| other.id != section.id) {
-        let theirs = rects(other);
-        let [olo, ohi] = bounds(&theirs);
-        for (x, towards, their_x) in [(hi[0], 1.0, olo[0]), (lo[0], -1.0, ohi[0])] {
-            if (x - their_x).abs() > 1e-6 {
-                continue;
-            }
-            let east = towards > 0.0;
-            let (Some(ours), Some(other)) =
-                (across_at(&mine, x, east), across_at(&theirs, x, !east))
-            else {
-                continue;
-            };
-            let narrower = ours[1] - ours[0] < other[1] - other[0] - 1e-6
-                || ((ours[1] - ours[0]) - (other[1] - other[0])).abs() <= 1e-6 && east;
-            if narrower {
-                out.push(Junction {
-                    x,
-                    towards,
-                    across: ours,
-                });
-            }
-        }
-    }
-    out
-}
-
-/// The collar at `junction`, round a section from `belly` to `roof`.
-fn collar(junction: &Junction, [belly, roof]: [f64; 2]) -> Geometry {
-    let [z0, z1] = junction.across;
-    let [inside, outside] = COLLAR;
-    let (x0, x1) = if junction.towards > 0.0 {
-        (junction.x - COLLAR_WIDTH, junction.x)
-    } else {
-        (junction.x, junction.x + COLLAR_WIDTH)
-    };
-    bevelled(
-        [x0, belly - outside, z0 - outside],
-        [x1, roof + outside, z1 + outside],
-        0.2,
-    )
-    .subtract(boxed(
-        [x0 - 1.0, belly - inside, z0 - inside],
-        [x1 + 1.0, roof + inside, z1 + inside],
-    ))
-}
-
-/// The latches round a collar's face: two along each side.
-fn latches(junction: &Junction, [belly, roof]: [f64; 2]) -> Geometry {
-    let [z0, z1] = junction.across;
-    let r = f64::midpoint(COLLAR[0], COLLAR[1]);
-    let face = junction.x - junction.towards * COLLAR_WIDTH;
-    let x = |depth: f64| [face - junction.towards * depth, face];
-    let block = |y: f64, z: f64| {
-        let [a, b] = x(0.1);
-        bevelled(
-            [a.min(b) - 0.005, y - 0.15, z - 0.15],
-            [a.max(b) + 0.005, y + 0.15, z + 0.15],
-            0.02,
-        )
-    };
-    let (ym, zm) = (f64::midpoint(belly, roof), f64::midpoint(z0, z1));
-    let (zq, yq) = ((z1 - z0) * 0.25, (roof - belly) * 0.25);
-    join([
-        block(roof + r, zm - zq),
-        block(roof + r, zm + zq),
-        block(belly - r, zm - zq),
-        block(belly - r, zm + zq),
-        block(ym - yq.min(0.6), z1 + r),
-        block(ym + yq.min(0.6), z1 + r),
-        block(ym - yq.min(0.6), z0 - r),
-        block(ym + yq.min(0.6), z0 - r),
-    ])
-}
-
-/// The plating's seams on every outer face of `rects`: one along each
-/// wall at `seam`'s height, and one up each wall in the middle of every
-/// bay. Each is a groove a few centimetres across, so the first coarse
-/// level drops it.
-fn seams(rects: &[Rect], seam: f64, [y0, y1]: [f64; 2]) -> Geometry {
-    let deep = [-0.02, PLATING + 0.03];
-    let half = SEAM * 0.5;
-    let mut cuts = Vec::new();
-    for [lo, hi] in rects {
-        for (z, out) in [(lo[1], -1.0), (hi[1], 1.0)] {
-            let (a, b) = (z + out * deep[0], z + out * deep[1]);
-            let (za, zb) = (a.min(b), a.max(b));
-            cuts.push(boxed(
-                [lo[0] - 0.1, seam - half, za],
-                [hi[0] + 0.1, seam + half, zb],
-            ));
-            for x in multiples(POST_PITCH, lo[0], hi[0], 0.3) {
-                let x = x + POST_PITCH * 0.5;
-                if x < hi[0] - 0.3 {
-                    cuts.push(boxed([x - half, y0 - 0.1, za], [x + half, y1 + 0.1, zb]));
-                }
-            }
-        }
-        for (x, out) in [(lo[0], -1.0), (hi[0], 1.0)] {
-            let (a, b) = (x + out * deep[0], x + out * deep[1]);
-            let (xa, xb) = (a.min(b), a.max(b));
-            cuts.push(boxed(
-                [xa, seam - half, lo[1] - 0.1],
-                [xb, seam + half, hi[1] + 0.1],
-            ));
-        }
-    }
-    join(cuts)
-}
-
-/// The handrails along the top beams of `rects`' long walls, on stand-offs
-/// every [`RAIL_PITCH`], at `roof`'s top.
-fn rails(rects: &[Rect], roof: f64) -> Geometry {
-    let top = roof + 0.03;
-    let rail = top + RAIL[1];
-    let mut solids = Vec::new();
-    for [lo, hi] in rects {
-        for z in [lo[1] - RAIL[0], hi[1] + RAIL[0]] {
-            let (x0, x1) = (lo[0] + 0.3, hi[0] - 0.3);
-            if x1 - x0 < 0.6 {
-                continue;
-            }
-            solids.push(Geometry::cylinder(0.025, x1 - x0, 6).placed(
-                Pose::at([x0, rail, z]).rotated(ashlar::glam::DQuat::from_rotation_z(
-                    -std::f64::consts::FRAC_PI_2,
-                )),
-            ));
-            let mut x = x0;
-            while x <= x1 + 1e-6 {
-                solids.push(
-                    Geometry::cylinder(0.02, RAIL[1] + 0.02, 6).placed(Pose::at([
-                        x,
-                        top - 0.01,
-                        z,
-                    ])),
-                );
-                x += RAIL_PITCH;
-            }
-        }
-    }
-    join(solids)
-}
-
-/// The hazard bands round a module `rect` from `belly` to `roof`: one in
-/// from each end, over the beams and across the roof.
-fn bands(rect: &Rect, [belly, roof]: [f64; 2]) -> Geometry {
-    let [lo, hi] = *rect;
-    let reach = BEAM + 0.04;
-    let mut solids = Vec::new();
-    for (x0, x1) in [(lo[0] + 0.45, lo[0] + 0.85), (hi[0] - 0.85, hi[0] - 0.45)] {
-        solids.push(
-            boxed(
-                [x0, belly - 0.07, lo[1] - reach],
-                [x1, roof + 0.07, hi[1] + reach],
-            )
-            .subtract(boxed([x0 - 1.0, belly, lo[1]], [x1 + 1.0, roof, hi[1]])),
-        );
-        solids.push(boxed([x0, roof, lo[1]], [x1, roof + 0.04, hi[1]]));
-    }
-    join(solids)
-}
-
-/// A beacon on a short post, standing on `at`.
-fn beacon(at: [f64; 3]) -> Geometry {
-    join([
-        Geometry::cylinder(0.05, 0.18, 8).placed(Pose::at(at)),
-        Geometry::ball(0.11, 4).placed(Pose::at([at[0], at[1] + 0.26, at[2]])),
-    ])
-}
-
-/// How far out of a wall's face a floodlight's lens stands, and how high
-/// over the roof's top.
-pub const FLOOD_OUT: [f64; 2] = [2.2, 1.2];
-/// The longest run of shaded wall one floodlight lights.
-pub const FLOOD_RUN: f64 = 12.0;
-/// The shortest run of shaded wall that gets one.
-pub const FLOOD_LEAST: f64 = 5.0;
-
-/// The runs of `rects`' outer walls that face `way` (`[0, 1]` north or
-/// `[1, 0]` east), with no room of `all` in front of them: each run's
-/// wall plane, and its ends along the wall.
-fn facing_runs(rects: &[Rect], all: &[Rect], way: [f64; 2]) -> Vec<(f64, [f64; 2])> {
-    let north = way[1] > 0.5;
-    let mut planes: Vec<(f64, Vec<[f64; 2]>)> = Vec::new();
-    for [lo, hi] in rects {
-        let (plane, span) = if north {
-            (hi[1], [lo[0], hi[0]])
-        } else {
-            (hi[0], [lo[1], hi[1]])
-        };
-        match planes.iter_mut().find(|(p, _)| (p - plane).abs() < 1e-6) {
-            Some((_, spans)) => spans.push(span),
-            None => planes.push((plane, vec![span])),
-        }
-    }
-    let covered = |plane: f64, along: f64| {
-        let [x, z] = if north {
-            [along, plane + 0.1]
-        } else {
-            [plane + 0.1, along]
-        };
-        all.iter()
-            .any(|[lo, hi]| x > lo[0] && x < hi[0] && z > lo[1] && z < hi[1])
-    };
-    let mut out = Vec::new();
-    for (plane, spans) in planes {
-        let lo = spans.iter().map(|s| s[0]).fold(f64::INFINITY, f64::min);
-        let hi = spans.iter().map(|s| s[1]).fold(f64::NEG_INFINITY, f64::max);
-        let step = 0.1;
-        let mut run: Option<f64> = None;
-        let mut at = lo + step * 0.5;
-        while at < hi + step {
-            let wall = at < hi && spans.iter().any(|s| at > s[0] && at < s[1]);
-            let open = wall && !covered(plane, at);
-            match (run, open) {
-                (None, true) => run = Some(at - step * 0.5),
-                (Some(start), false) => {
-                    out.push((plane, [start, at - step * 0.5]));
-                    run = None;
-                }
-                _ => {}
-            }
-            at += step;
-        }
-    }
-    out
-}
-
 /// A square member `side` thick from `a` to `b`.
 fn strut(a: [f64; 3], b: [f64; 3], side: f64) -> Geometry {
     use ashlar::glam::{DQuat, DVec3};
@@ -589,252 +635,257 @@ fn strut(a: [f64; 3], b: [f64; 3], side: f64) -> Geometry {
         .placed(Pose::at(a.to_array()).rotated(DQuat::from_rotation_arc(DVec3::Y, run.normalize())))
 }
 
-/// The floodlights that light `section`'s shaded walls, the ones facing
-/// north and east, where the sun never reaches: one on a boom off the top
-/// beam for every [`FLOOD_RUN`] of a run of wall at least [`FLOOD_LEAST`]
-/// long with nothing in front of it. Answers each lens's place and the
-/// way it points, at the wall's middle height, and the booms.
-fn floods(
-    section: &Section,
-    sections: &[Section],
-    h: &Heights,
-) -> (Vec<([f64; 3], [f64; 3])>, Vec<Geometry>) {
-    let mine = rects(section);
-    let all: Vec<Rect> = sections.iter().flat_map(rects).collect();
-    let mut lenses = Vec::new();
-    let mut booms = Vec::new();
-    for way in [[0.0, 1.0], [1.0, 0.0]] {
-        for (plane, [a, b]) in facing_runs(&mine, &all, way) {
-            let length = b - a;
-            if length < FLOOD_LEAST {
-                continue;
-            }
-            #[allow(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "a few floods along a few metres of wall"
-            )]
-            let count = (length / FLOOD_RUN).ceil().max(1.0) as u32;
-            for k in 0..count {
-                let along = a + length * (f64::from(k) + 0.5) / f64::from(count);
-                let at = |out: f64, y: f64| {
-                    if way[1] > 0.5 {
-                        [along, y, plane + out]
-                    } else {
-                        [plane + out, y, along]
-                    }
-                };
-                let lens = at(FLOOD_OUT[0], h.roof + FLOOD_OUT[1]);
-                let target = at(0.0, h.floor + h.clear * 0.5);
-                let aim = [
-                    target[0] - lens[0],
-                    target[1] - lens[1],
-                    target[2] - lens[2],
-                ];
-                let length = aim.iter().map(|v| v * v).sum::<f64>().sqrt();
-                let aim = aim.map(|v| v / length);
-                let back = ashlar_showcase::scifi::station::exterior::FLOOD_STUB - 0.02;
-                let stub = [
-                    lens[0] - aim[0] * back,
-                    lens[1] - aim[1] * back,
-                    lens[2] - aim[2] * back,
-                ];
-                booms.push(strut(at(0.25, h.roof + 0.02), stub, 0.12));
-                lenses.push((lens, aim));
-            }
-        }
-    }
-    (lenses, booms)
+/// A rod of `radius` from `a` to `b`.
+fn rod(a: [f64; 3], b: [f64; 3], radius: f64) -> Geometry {
+    use ashlar::glam::{DQuat, DVec3};
+    let (a, b) = (DVec3::from_array(a), DVec3::from_array(b));
+    let run = b - a;
+    Geometry::cylinder(radius, run.length(), 4)
+        .placed(Pose::at(a.to_array()).rotated(DQuat::from_rotation_arc(DVec3::Y, run.normalize())))
 }
 
-/// The middle of a section's outline in plan, where its skin is placed.
+/// The two handrails along the top of `shell`, a third of the way down
+/// each side, on stand-offs.
+fn rails(shell: &Shell) -> Option<Geometry> {
+    let (x0, x1) = (shell.x[0] + 0.5, shell.x[1] - 0.5);
+    if x1 - x0 < 1.0 {
+        return None;
+    }
+    let mut solids = Vec::new();
+    for side in [-1.0, 1.0] {
+        let z = shell.centre[1] + side * shell.radii[0] * 0.3;
+        let surface = shell.top(z)?;
+        let y = surface + RAIL[0];
+        solids.push(rod([x0, y, z], [x1, y, z], 0.025));
+        let mut x = x0;
+        while x <= x1 + 1e-6 {
+            solids.push(rod([x, surface - 0.05, z], [x, y, z], 0.02));
+            x += RAIL[1];
+        }
+    }
+    Some(join(solids))
+}
+
+/// A beacon on a short post, standing on `at`.
+fn beacon(at: [f64; 3]) -> Geometry {
+    join([
+        Geometry::cylinder(0.05, 0.18, 8).placed(Pose::at(at)),
+        Geometry::ball(0.11, 4).placed(Pose::at([at[0], at[1] + 0.26, at[2]])),
+    ])
+}
+
+/// A floodlight's lens, the way it points, and its boom back to the tube.
+type Flood = ([f64; 3], [f64; 3], Geometry);
+
+/// A floodlight with its lens at `lens` pointing at `target`, on a boom
+/// from `foot`.
+fn flood(lens: [f64; 3], target: [f64; 3], foot: [f64; 3]) -> Flood {
+    let aim = [
+        target[0] - lens[0],
+        target[1] - lens[1],
+        target[2] - lens[2],
+    ];
+    let length = aim.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let aim = aim.map(|v| v / length);
+    let back = ashlar_showcase::scifi::station::exterior::FLOOD_STUB - 0.02;
+    let stub = [
+        lens[0] - aim[0] * back,
+        lens[1] - aim[1] * back,
+        lens[2] - aim[2] * back,
+    ];
+    (lens, aim, strut(foot, stub, 0.12))
+}
+
+/// The floodlights over `shell`'s north flank, where the sun never reaches:
+/// one for every [`FLOOD_RUN`] of a tube at least [`FLOOD_LEAST`] long, on a
+/// boom out of the flank and pointing back at it.
+fn flank_floods(shell: &Shell) -> Vec<Flood> {
+    let length = shell.x[1] - shell.x[0];
+    if length < FLOOD_LEAST {
+        return Vec::new();
+    }
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a few floods along a few metres of tube"
+    )]
+    let count = (length / FLOOD_RUN).ceil().max(1.0) as u32;
+    let ([fy, fz], [ny, nz]) = shell.at_angle(0.9);
+    let target = [shell.centre[0], shell.centre[1] + shell.radii[0]];
+    (0..count)
+        .map(|k| {
+            let x = shell.x[0] + length * (f64::from(k) + 0.5) / f64::from(count);
+            let lens = [x, fy + ny * FLOOD_OUT + 0.5, fz + nz * FLOOD_OUT];
+            flood(lens, [x, target[0], target[1]], [x, fy, fz])
+        })
+        .collect()
+}
+
+/// The floodlight over the cap of `shell`'s free east end, on a boom off
+/// the top of the tube.
+fn nose_flood(shell: &Shell) -> Option<Flood> {
+    let [y, z] = shell.centre;
+    let end = shell.x[1] + CAP[1];
+    let top = shell.top(z)?;
+    let lens = [end + 1.4, y + shell.radii[1] * 0.5 + 0.6, z];
+    Some(flood(lens, [end, y, z], [shell.x[1] - 0.6, top, z]))
+}
+
+/// The middle of a section's outline in plan.
 #[must_use]
 pub fn middle(section: &Section) -> [f64; 2] {
     let [lo, hi] = bounds(&rects(section));
     [f64::midpoint(lo[0], hi[0]), f64::midpoint(lo[1], hi[1])]
 }
 
-/// The chamfered beams along the top and the foot of every outer wall of
-/// `rects`, before the rooms are cut back out.
-fn beams(rects: &[Rect], h: &Heights) -> Geometry {
-    let ceiling = h.floor + h.clear;
-    join([
-        grown(
-            rects,
-            [BEAM, BEAM],
-            [ceiling - BEAM_DROP, h.roof + 0.03],
-            Some(BEAM_BEVEL),
-        ),
-        grown(
-            rects,
-            [BEAM, BEAM],
-            [h.belly - 0.03, h.belly + FOOT_RISE],
-            Some(BEAM_BEVEL),
-        ),
-    ])
-}
-
-/// The ring frames at every rib of the roof, the posts on the end walls at
-/// [`POST_PITCH`] and a post at every outer corner of `rects`, from under
-/// the belly's ribs to over the roof's, before the rooms are cut back out.
-fn frames(rects: &[Rect], h: &Heights) -> Geometry {
-    let span = [
-        h.belly - hull::RIB_HEIGHT - 0.01,
-        h.roof + hull::RIB_HEIGHT + 0.01,
-    ];
-    let [lo, hi] = bounds(rects);
-    let half = FRAME_WIDTH * 0.5;
-    let along: Vec<Geometry> = multiples(hull::RIB_PITCH, lo[0], hi[0], 0.2)
-        .into_iter()
-        .map(|x| {
-            boxed(
-                [x - half, span[0], lo[1] - 2.0],
-                [x + half, span[1], hi[1] + 2.0],
-            )
-        })
-        .collect();
-    let across: Vec<Geometry> = multiples(POST_PITCH, lo[1], hi[1], 0.6)
-        .into_iter()
-        .map(|z| {
-            boxed(
-                [lo[0] - 2.0, span[0], z - half],
-                [hi[0] + 2.0, span[1], z + half],
-            )
-        })
-        .collect();
-    let mut framing = Vec::new();
-    if !along.is_empty() {
-        framing.push(join(along).intersect(grown(rects, [0.0, FRAME], span, None)));
-    }
-    if !across.is_empty() {
-        framing.push(join(across).intersect(grown(rects, [FRAME, 0.0], span, None)));
-    }
-    // The corners: what the ring grown both ways holds that neither the
-    // ring grown along `x` nor the one grown along `z` does.
-    let taller = [span[0] - 1.0, span[1] + 1.0];
-    framing.push(
-        grown(rects, [FRAME, FRAME], span, Some(0.06))
-            .subtract(grown(rects, [FRAME, 0.0], taller, None))
-            .subtract(grown(rects, [0.0, FRAME], taller, None)),
-    );
-    join(framing)
-}
-
-/// The plating over the walls of `rects` between the beams, with its seams,
-/// before the rooms are cut back out.
-fn plating(rects: &[Rect], h: &Heights) -> Geometry {
-    let span = [
-        h.belly + FOOT_RISE - 0.02,
-        h.floor + h.clear - BEAM_DROP + 0.02,
-    ];
-    grown(rects, [PLATING, PLATING], span, None).subtract(seams(
-        rects,
-        f64::midpoint(span[0], span[1]),
-        span,
-    ))
-}
-
 /// The skin of `section` among `sections`: one part in building space
-/// moved so that the middle of the section's outline is its origin, and the
-/// instance that puts it back.
+/// moved so that a point on the section's first tube's axis, over the
+/// middle of its outline, is its origin, the instance that puts it back,
+/// and an instance at each of its floodlights.
 ///
 /// # Errors
 ///
 /// A section with no rooms, or what the part refuses.
+#[allow(
+    clippy::too_many_lines,
+    reason = "the skin's pieces, one after the other"
+)]
 pub fn skin(section: &Section, sections: &[Section]) -> Result<(Part, Vec<Instance>)> {
-    let rects = rects(section);
-    let h = heights(section)?;
-    let [mx, mz] = middle(section);
-    let home = |geometry: Geometry| moved(geometry, [-mx, 0.0, -mz]);
-    let rooms = || rooms_of(sections);
-    let openings = hull::openings(section);
-    let keep_outs =
-        |clear: f64, below: f64| join(openings.iter().map(|o| keep_out(o, clear, below)));
-
-    let beams = beams(&rects, &h).subtract(rooms());
-    let mut frames = frames(&rects, &h).subtract(rooms());
-    let mut plating = plating(&rects, &h).subtract(rooms());
-    if !openings.is_empty() {
-        // A frame stops at the top beam over a viewport and does not stand
-        // on under it: a stub between the sill and the foot beam read as a
-        // block left on the wall.
-        frames = frames.subtract(keep_outs(FRAME_CLEAR, 10.0));
-        plating = plating.subtract(keep_outs(SURROUND - 0.02, 0.0));
+    let all = station_shells(sections)?;
+    let mine: Vec<&Shell> = all.iter().filter(|s| s.section == section.id).collect();
+    let first = mine.first().context("a section has a tube")?;
+    let [mx, _] = middle(section);
+    // The part's origin is on the tube's axis, where a cylindrical map wants
+    // it; its levels are chosen by the distance to it.
+    let origin = [mx, first.centre[0], first.centre[1]];
+    let home = |geometry: Geometry| moved(geometry, origin.map(|v| -v));
+    let rooms = rooms_of(sections)?;
+    let mut cuts = Vec::new();
+    let mut own_tunnels = Vec::new();
+    for other in sections {
+        let shells = shells(other)?;
+        let tunnels = tunnels(other, &shells);
+        cuts.extend(tunnels.iter().map(Tunnel::cut));
+        if other.id == section.id {
+            own_tunnels = tunnels;
+        }
     }
+    let cut = join(cuts);
+    let joints = joints(&all);
+    let west = all.first().filter(|s| s.section == section.id);
+    let east = all.last().filter(|s| s.section == section.id);
 
-    let mut part = Part::builder(format!("station:skin-{}", section.id))
-        .element(Element::new("beams", home(beams), "hull").far())
-        .element(Element::new("frames", home(frames), "rib").lod_size(1.0))
-        .element(
-            Element::new("plating", home(plating), "hull-panel")
-                .uv(UvMode::Box)
-                .uv_scale(PANEL_SCALE),
-        )
-        .element(
-            Element::new(
-                "rails",
-                home(rails(&rects, h.roof).subtract(rooms())),
-                "pipe-yellow",
-            )
-            .lod_size(0.0),
-        );
-    if !openings.is_empty() {
+    // The tubes, the shoulders onto smaller ones and the caps at the free
+    // ends, as one solid with the rooms and the tunnels cut out.
+    let mut body: Vec<Geometry> = mine.iter().map(|s| tube(s, 0.0, s.x)).collect();
+    let mut frames = Vec::new();
+    for joint in &joints {
+        if joint.larger.section == section.id {
+            body.push(shoulder(joint));
+        }
+        if joint.smaller.section == section.id {
+            let at = joint.x + joint.towards * (SHOULDER + COLLAR[0] * 0.5);
+            frames.push(ring(joint.smaller, at, COLLAR[0], COLLAR[1], FRAME[2]));
+        }
+    }
+    if let Some(shell) = west {
+        body.push(cap(shell, -1.0));
+        frames.push(ring(shell, shell.x[0] + 0.1, 0.3, 0.22, FRAME[2]));
+    }
+    if let Some(shell) = east {
+        body.push(cap(shell, 1.0));
+        frames.push(ring(shell, shell.x[1] - 0.1, 0.3, 0.22, FRAME[2]));
+    }
+    // The ring frames at every other rib of the roof, clear of the
+    // shoulders. The plating's own seams are the map's: a groove cut round
+    // the tube between the frames cost a fifth of the exterior's file.
+    for shell in &mine {
+        let (mut lo, mut hi) = (shell.x[0], shell.x[1]);
+        for joint in joints.iter().filter(|j| std::ptr::eq(j.smaller, *shell)) {
+            if joint.towards > 0.0 {
+                lo = lo.max(joint.x + SHOULDER + COLLAR[0] + 0.2);
+            } else {
+                hi = hi.min(joint.x - SHOULDER - COLLAR[0] - 0.2);
+            }
+        }
+        for x in multiples(FRAME_PITCH, lo, hi, 0.4) {
+            frames.push(ring(shell, x, FRAME[0], FRAME[1], FRAME[2]));
+        }
+    }
+    let hull_solid = join(body).subtract(rooms.clone()).subtract(cut.clone());
+    let mut part = Part::builder(format!("station:skin-{}", section.id)).element(
+        Element::new("hull", home(hull_solid), "hull-panel")
+            .uv(UvMode::Cylindrical { axis: Axis::X })
+            .uv_scale(PANEL_SCALE),
+    );
+    if !frames.is_empty() {
         part = part.element(
             Element::new(
-                "surrounds",
-                home(join(openings.iter().map(surround))),
-                "bezel",
+                "frames",
+                home(join(frames).subtract(rooms.clone()).subtract(cut.clone())),
+                "rib",
             )
             .lod_size(1.0),
         );
     }
-    let junctions = junctions(section, sections);
-    if !junctions.is_empty() {
-        let extent = [h.belly, h.roof];
-        part = part
-            .element(
-                Element::new(
-                    "collars",
-                    home(join(junctions.iter().map(|j| collar(j, extent))).subtract(rooms())),
-                    "rib",
-                )
-                .far(),
+    if !own_tunnels.is_empty() {
+        part = part.element(
+            Element::new(
+                "linings",
+                home(join(own_tunnels.iter().enumerate().map(|(k, t)| {
+                    t.lining(0.003 * f64::from(u8::try_from(k).unwrap_or(0)))
+                }))),
+                "rib",
             )
-            .element(
-                Element::new(
-                    "latches",
-                    home(join(junctions.iter().map(|j| latches(j, extent)))),
-                    "hull",
-                )
-                .lod_size(0.0),
-            );
+            .lod_size(1.0),
+        );
     }
-    let locks: Vec<Rect> = section
-        .rooms
-        .iter()
-        .zip(&rects)
-        .filter(|(room, _)| room.id == AIRLOCK)
-        .map(|(_, rect)| *rect)
-        .collect();
+    let rails: Vec<Geometry> = mine.iter().filter_map(|s| rails(s)).collect();
+    if !rails.is_empty() {
+        part = part.element(
+            Element::new(
+                "rails",
+                home(join(rails).subtract(cut.clone())),
+                "pipe-yellow",
+            )
+            .lod_size(0.0),
+        );
+    }
+    let locks: Vec<&&Shell> = mine.iter().filter(|s| s.airlock).collect();
     if !locks.is_empty() {
-        let extent = [h.belly, h.roof];
-        let banded = join(locks.iter().map(|rect| bands(rect, extent)));
-        let lamps = join(locks.iter().flat_map(|[lo, hi]| {
-            let x = f64::midpoint(lo[0], hi[0]);
-            [lo[1] - 0.24, hi[1] + 0.24].map(|z| beacon([x, h.roof + 0.03, z]))
+        let bands =
+            join(locks.iter().flat_map(|s| {
+                [s.x[0] + 0.6, s.x[1] - 0.6].map(|x| ring(s, x, 0.4, 0.2, FRAME[2]))
+            }));
+        let lamps = join(locks.iter().flat_map(|s| {
+            let x = f64::midpoint(s.x[0], s.x[1]);
+            [-0.5, 0.5].map(|dz| {
+                let z = s.centre[1] + dz;
+                beacon([x, s.top(z).unwrap_or(s.centre[0] + s.radii[1]) - 0.03, z])
+            })
         }));
         part = part
-            .element(Element::new("bands", home(banded.subtract(rooms())), "hazard").lod_size(1.0))
+            .element(
+                Element::new("bands", home(bands.subtract(cut.clone())), "hazard").lod_size(1.0),
+            )
             .element(Element::new("beacons", home(lamps), "lamp-red").lod_size(1.0));
     }
-    let (lenses, booms) = floods(section, sections, &h);
+    let mut floods: Vec<Flood> = mine.iter().flat_map(|s| flank_floods(s)).collect();
+    if let Some(shell) = east {
+        floods.extend(nose_flood(shell));
+    }
+    let mut lenses = Vec::new();
+    let mut booms = Vec::new();
+    for (lens, aim, boom) in floods {
+        lenses.push((lens, aim));
+        booms.push(boom);
+    }
     if !booms.is_empty() {
         part = part.element(Element::new("booms", home(join(booms)), "rib").lod_size(1.0));
     }
     let part = part.collated().build()?;
     let mut instances = vec![
-        Instance::new(format!("skin-{}", section.id), part.id.clone())
-            .placed(Pose::at([mx, 0.0, mz])),
+        Instance::new(format!("skin-{}", section.id), part.id.clone()).placed(Pose::at(origin)),
     ];
     for (k, (lens, aim)) in lenses.into_iter().enumerate() {
         use ashlar::glam::{DQuat, DVec3};
@@ -847,28 +898,43 @@ pub fn skin(section: &Section, sections: &[Section]) -> Result<(Part, Vec<Instan
     Ok((part, instances))
 }
 
-/// The glow of `section`'s viewports seen from far off: a pane a little
-/// proud of each opening's outer face, lit as the room's light shows from
-/// outside. It is a stand-in from the first coarse level, so it draws only
-/// where the section no longer draws its rooms, and never where the eye can
-/// see through the real pane. `None` for a section with no viewport.
+/// A saddle under a truss across `shell`'s top at `x`: a plate
+/// `thickness` along the spine whose foot follows the tube and whose top
+/// is flat at `top`, reaching `reach` either way across the spine.
+pub fn saddle(shell: &Shell, x: f64, thickness: f64, reach: f64, top: f64) -> Geometry {
+    let z = shell.centre[1];
+    let half = thickness * 0.5;
+    boxed(
+        [x - half, shell.centre[0], z - reach],
+        [x + half, top, z + reach],
+    )
+    .subtract(tube(shell, -0.02, [x - half - 0.1, x + half + 0.1]))
+}
+
+/// The glow of `section`'s viewports seen from far off: a pane near the
+/// mouth of each tunnel, lit as the room's light shows from outside. It is
+/// a stand-in from the first coarse level, so it draws only where the
+/// section no longer draws its rooms, and never where the eye can see
+/// through the real pane. `None` for a section with no viewport.
 ///
 /// It is the section's own, so it goes dark with the section's power.
 ///
 /// # Errors
 ///
-/// What the part refuses.
+/// A section with no rooms, or what the part refuses.
 pub fn glow(section: &Section) -> Result<Option<(Part, Instance)>> {
-    let openings = hull::openings(section);
-    if openings.is_empty() {
+    let shells = shells(section)?;
+    let tunnels = tunnels(section, &shells);
+    if tunnels.is_empty() {
         return Ok(None);
     }
     let [mx, mz] = middle(section);
-    let panes = join(openings.iter().map(|o| {
-        let [width, height] = o.size;
+    let panes = join(tunnels.iter().map(|t| {
+        let s = t.depth - 0.3;
+        let [a, b] = t.hole(s);
         corners(
-            on_opening(o, [-width * 0.5, -height * 0.5, GLOW_OFF]),
-            on_opening(o, [width * 0.5, height * 0.5, GLOW_OFF + 0.01]),
+            on_opening(&t.opening, [-a + 0.02, -b + 0.02, s]),
+            on_opening(&t.opening, [a - 0.02, b - 0.02, s + 0.01]),
         )
     }));
     let panes = moved(panes, [-mx, 0.0, -mz]);
