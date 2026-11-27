@@ -21,6 +21,7 @@ been released yet, so this section is the whole story so far.
   - `ashlar_people_life::Activity` has `Operate`, `Adjust`, `Mend`, `Inspect`, `Read`, `Tend`, `Cook` and `Dine`, a meal others can see, with their clips in `clips_for`.
   - Six takes from ARDY: `console`, `panel`, `read-pad`, `inspect-up`, `crouch-panel` and `tend-rack`, each ending within 0.049 m of `idle`'s pose.
   - The showcase's `scifi:hand-tool`: a datapad, a scanner, a torque driver and a sample tray.
+  - `ashlar_people_bevy::PeopleIndoorLight`: the light that has gone round a room, on the people in it as on its walls, and `IndoorMaterial`, which a person's plain parts and merged meshes are drawn in while it is there. Changed: `SkinExtension`, `HairExtension`, `EyeExtension` and `ClothExtension` have `indoor`; a struct literal must give it. The template's station keeps it at its rooms' bounce, so the crew no longer draw darker than the walls beside them.
   - The template's station has a crew of eight on five bodies, cooked into `station/people`, whose village the content step writes from the station's sections; five hand tools lie in its sections; `integration-content diary --place station`; the game stands people on the station's deck, and its tour has seven stills with the crew in them.
 
 - **The ends of a walk, a tool in the hand and a scene's ground** (2026-11-27, ADR 0031). Breaking changes first.

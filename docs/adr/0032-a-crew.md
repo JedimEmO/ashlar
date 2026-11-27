@@ -1,6 +1,7 @@
 # ADR 0032: A crew
 
 Status: accepted, 2026-11-27.
+Amended 2026-11-27: people indoors on the station get the light their rooms' walls get; see "Since".
 
 ## Context
 
@@ -208,10 +209,8 @@ draw the same pixels before and after, and in ten runs each of the build after n
 
 ## What is still short
 
-- **The light is too dim to read the uniforms in most rooms.** At the station's own fixtures a department's colour reads
-  at a few metres on the bridge and in engineering and hardly at all in the dock, the galley and hydroponics,
-  where a lab coat reads grey: `target/people/station/crew/sheet.png` and the tour's crew stills.
-  We did not relight the station.
+- **The suits are dark.** A slate suit is a dark dye, and at the station's fixtures it reads near black beside a pale wall,
+  in the dock most of all. The yokes read across a room since "Since" below; the suits do not, and we did not relight the station.
 - **A lab coat breaks up far off.** Past 24 m, at far detail, the coat's shoulders draw as pale spikes:
   `target/people/station/lod/lod-sheet.png`. Mid detail holds it.
 - **The harness stands off the shoulder** a few centimetres at its top, and a corner of strap shows behind it from the side.
@@ -249,3 +248,32 @@ draw the same pixels before and after, and in ten runs each of the build after n
 - The template's content step: `people::{CREW, Cast, HAMLET, STATION, cook_station}`, `station::{village, tools}`,
   `diary --place station`; the station's sections carry the crew's tools.
 - The template game: `people::Files`, `CollisionWorld::set_deck`, people on the station, and `landmarks::station::CREW_SHOTS`.
+
+## Since
+
+On 2026-11-27 the crew were seen to draw far darker than the rooms they stand in.
+A lab coat was dark grey against a lighter wall, and a crew member in the dock was a near-black figure on a mid-grey floor.
+The studio, under its own light, showed the same clothes pale.
+
+**The people had no share of the rooms' fill.** The station has no ambient light: `space.rs` sets `GlobalAmbientLight` to nought,
+and a room's walls and floor get their fill from `AshlarInteriorLight`'s bounce, which the building material adds where the sky is shut out.
+The people's materials never read it, so indoors they had their fixtures and nothing else.
+
+`ashlar_people_bevy::PeopleIndoorLight` is that light for people.
+While it is there, every person's skin, hair, eyes and cloth add it on their diffuse albedo under their occlusion, as the walls do,
+and their plain parts, a buckle, a boot, and their merged meshes further off, are drawn in an `IndoorMaterial` twin of their standard one that adds it too.
+Without it nothing is touched. The game puts it in on the station and keeps it at the rooms' bounce,
+the shift's by day and by night and the emergency red where a section's power is off.
+The settlement's people are out of doors, under the sky's ambient, and out of sight indoors, so it is not there.
+
+The lab coats read pale in the mess and in hydroponics, and the yokes read in the galley and in engineering:
+`target/people/station/light/crew-stills-before-after.png` and `crew-sheet-before-after.png`.
+Of the station's other 26 stills, the 20 with nobody in frame draw as they did, within the tens of pixels two runs of either build already differ by.
+The six with somebody in frame changed only on that person: `light/empty-stills-changed.png`.
+The hamlet's `road`, `watch-day`, `walk-storm`, `watch-night-storm` and `green` draw the same pixels as before, but for two pixels of `green`
+that two runs of the build before differ by as well.
+`station-mess`, `station-bridge` and `station-hydro` timed the same before and after, within 0.4 ms at the median.
+
+Still short: the fill is one value for the whole station, not the room a person is in; and on the settlement a person under a roof,
+in a doorway or a porch, still has no share of the bounce the walls round them have.
+
