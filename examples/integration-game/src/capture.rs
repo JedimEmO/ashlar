@@ -32,8 +32,9 @@
 //! never back to 0, because Bevy's mesh preprocessing reads a piece's
 //! previous transform only on the frame whose count it was written at.
 //! `--compare <a> <b>` holds two runs to [`REPEAT_CEILING`]. The clouds drift
-//! by the frames the day ran, which no rewind holds, so an outdoor still with
-//! cloud in it differs if its loading took another number of frames.
+//! on the particles' clock, so the settle puts them in one place too. One frame
+//! before the rewind every held foot is let go and everybody is posed afresh,
+//! whatever their level of detail, so nobody stands as the loading left them.
 //! `--diff <accepted> <current>` reports by the same measure ([`diff_stills`])
 //! and writes the changed stills beside the accepted ones ([`half`],
 //! [`stacked`] and [`side_by_side`]).
@@ -1631,6 +1632,8 @@ struct Rewind<'w, 's> {
     roots: Query<'w, 's, &'static ChildOf, With<AshlarJoint>>,
     /// The feet people hold down, which are held from where they were put down.
     feet: Query<'w, 's, &'static mut ashlar_people_bevy::PersonFeet>,
+    /// Everybody spawned, who are posed afresh before a still.
+    people: Query<'w, 's, Entity, With<ashlar_people_bevy::AshlarPerson>>,
 }
 
 impl Rewind<'_, '_> {
@@ -1646,15 +1649,26 @@ impl Rewind<'_, '_> {
         }
     }
 
-    /// Move the frame count on to the next whole [`FRAME_PHASE`], throw
-    /// the resolve's history away and let go of every held foot.
+    /// Move the frame count on to the next whole [`FRAME_PHASE`] and throw
+    /// the resolve's history away.
     fn rewind(&mut self) {
         self.frame_count.0 = next_phase(self.frame_count.0);
         self.reset();
-        // A held foot is where it was put down, which depends on the frames the loading
-        // took; let go here, every foot is put down again from the same frames.
+    }
+
+    /// Let go of every held foot, and have everybody posed in the next frame whatever
+    /// their level. A held foot is where it was put down, and somebody far off was last
+    /// posed on a frame their place in the spawning picked, both of which depend on the
+    /// frames the loading took; so every foot is put down again and every pose made again
+    /// from the same frames, the clocks held, before the resolve's history restarts.
+    fn let_go(&mut self, commands: &mut Commands) {
         for mut feet in &mut self.feet {
             feet.lock.reset();
+        }
+        for person in &self.people {
+            commands
+                .entity(person)
+                .try_insert(ashlar_people_bevy::Unposed);
         }
     }
 }
@@ -1842,6 +1856,10 @@ fn capture(
         // whole turn here, and the frame drawn now still reads the time from
         // before the move, so the resolve starts on the next frame.
         to_next_wrap(&mut clocks.time);
+        // Every held foot is let go, and everybody posed afresh, a frame before the
+        // resolve's history is thrown away, so nobody moves from a place or a pose the
+        // loading left them in once the history restarts.
+        rewind.let_go(&mut commands);
         captures.moved = Moved::Clock;
         return;
     }
