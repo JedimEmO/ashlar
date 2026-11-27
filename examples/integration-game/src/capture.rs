@@ -1629,6 +1629,8 @@ struct Rewind<'w, 's> {
     joints: Query<'w, 's, (Entity, &'static mut AshlarJoint, &'static GlobalTransform)>,
     /// The building root each joint hangs under.
     roots: Query<'w, 's, &'static ChildOf, With<AshlarJoint>>,
+    /// The feet people hold down, which are held from where they were put down.
+    feet: Query<'w, 's, &'static mut ashlar_people_bevy::PersonFeet>,
 }
 
 impl Rewind<'_, '_> {
@@ -1644,11 +1646,16 @@ impl Rewind<'_, '_> {
         }
     }
 
-    /// Move the frame count on to the next whole [`FRAME_PHASE`] and throw
-    /// the resolve's history away.
+    /// Move the frame count on to the next whole [`FRAME_PHASE`], throw
+    /// the resolve's history away and let go of every held foot.
     fn rewind(&mut self) {
         self.frame_count.0 = next_phase(self.frame_count.0);
         self.reset();
+        // A held foot is where it was put down, which depends on the frames the loading
+        // took; let go here, every foot is put down again from the same frames.
+        for mut feet in &mut self.feet {
+            feet.lock.reset();
+        }
     }
 }
 
