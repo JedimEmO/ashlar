@@ -2,25 +2,29 @@
 //! the shoulder and down the back to the belt, a strap across the chest with a buckle, and
 //! one across the shoulder blades.
 //!
-//! Each strap is laid on the garment it is worn over. A ray is cast out from inside the
-//! body along the strap's path, the strap is put where it meets the garment and a little
-//! off it, and each of its points takes the skin weights of the garment under it, so it
-//! moves with the cloth.
+//! Each strap is laid over the garment it is worn on. A ray is cast out from inside the
+//! body along the strap's path, the strap is put where it meets the skin and as far off it
+//! as the garments under it stand and a little more, and each of its points takes the skin
+//! weights there, so it moves with the body. The skin is used and not the garment's own
+//! surface: where a raglan sleeve meets the bodice a ray can pass between the two and lay
+//! the strap in the air.
 
 use std::f32::consts::PI;
 
-use ashlar_people::BakedMesh;
 use glam::{FloatExt, Vec3};
 
 use crate::pattern::FittingSkin;
 use crate::surface::RaySurface;
-use crate::wardrobe::{EquipmentBuildContext, EquipmentPartBuilder, FittingSurfaces};
+use crate::wardrobe::{EquipmentBuildContext, EquipmentPartBuilder};
 use crate::{PanelMesh, PanelVertex, TailoredOutput, tailor::make_material_binding};
 
 /// Half the width of a strap, metres at 1.75 m.
 const STRAP: f32 = 0.019;
 /// How far a strap stands off the garment under it.
 const STAND_OFF: f32 = 0.004;
+/// How far a suit under the harness stands off the skin, its ease and its folds, at
+/// 1.75 m.
+const UNDER_EASE: f32 = 0.016;
 /// How far each strap runs from the middle of the chest, as a share of the shoulder joint's.
 const SPREAD: f32 = 0.56;
 
@@ -29,16 +33,7 @@ pub(crate) struct HarnessBuilder;
 
 impl EquipmentPartBuilder for HarnessBuilder {
     fn build(&self, ctx: &EquipmentBuildContext<'_>) -> TailoredOutput {
-        // Laid on the body when there is nothing worn under it.
-        build_harness(ctx, None)
-    }
-
-    fn build_fitted(
-        &self,
-        ctx: &EquipmentBuildContext<'_>,
-        surfaces: &FittingSurfaces<'_>,
-    ) -> TailoredOutput {
-        build_harness(ctx, surfaces.get("waist"))
+        build_harness(ctx)
     }
 
     fn layer_thickness_m(&self) -> f32 {
@@ -46,39 +41,40 @@ impl EquipmentPartBuilder for HarnessBuilder {
     }
 }
 
-/// What a strap is laid on: the garment's surface for rays and for skin weights.
+/// What a strap is laid on: the skin for rays and for skin weights, and how far off it.
 struct Bed<'a> {
     rays: RaySurface,
     skin: FittingSkin<'a>,
+    off: f32,
 }
 
 impl Bed<'_> {
-    /// Where a ray from `origin` along `dir` meets the bed, stood off it, with the bed's
-    /// skin weights.
+    /// Where a ray from `origin` along `dir` meets the skin, stood off it, with the skin's
+    /// weights.
     fn meet(&self, origin: Vec3, dir: Vec3, scale: f32) -> Option<PanelVertex> {
         let depth = self.rays.radius(origin, dir, 0.45 * scale)?;
         let mut pt = PanelVertex::rigid(origin + dir * depth, 0);
-        self.skin.fit(&mut pt, STAND_OFF * scale, 1.0);
+        self.skin.fit(&mut pt, self.off, 1.0);
         Some(pt)
     }
 }
 
-fn build_harness(ctx: &EquipmentBuildContext<'_>, worn_over: Option<&BakedMesh>) -> TailoredOutput {
+fn build_harness(ctx: &EquipmentBuildContext<'_>) -> TailoredOutput {
     let w = ctx.wardrobe;
     let profile = ctx.profile;
     let webbing = make_material_binding("cloth:webbing", w.secondary_dye, None, 0., 0.78, w.wear);
     let buckle = make_material_binding("polymer:rubber", w.leather_tint, None, 0., 0.55, w.wear);
-    let bed = match worn_over {
-        Some(mesh) => Bed {
-            rays: RaySurface::from_mesh(mesh),
-            skin: FittingSkin::garment(mesh),
-        },
-        None => Bed {
-            rays: RaySurface::new(profile, ashlar_people::BodyRegionMask::TORSO),
-            skin: FittingSkin::body(profile, ashlar_people::BodyRegionMask::TORSO),
-        },
-    };
     let scale = profile.height / 1.75;
+    let skin = ashlar_people::BodyRegionMask::TORSO
+        .with(ashlar_people::BodyRegion::Neck)
+        .with(ashlar_people::BodyRegion::ShoulderL)
+        .with(ashlar_people::BodyRegion::ShoulderR);
+    let bed = Bed {
+        rays: RaySurface::new(profile, skin),
+        skin: FittingSkin::body(profile, skin),
+        // Over what is worn under it, its ease and its folds, and a little more.
+        off: ctx.under_clearance_m + (UNDER_EASE + STAND_OFF) * scale,
+    };
     let shoulder = profile.bone_pos(&["upperarm_l"], Vec3::new(0.12, 0.80, 0.0));
     let waist = profile.waist_y();
     let low = waist + 0.035 * scale;
@@ -147,24 +143,22 @@ fn lay_strap(
     ray: impl Fn(f32) -> (Vec3, Vec3),
     flip: bool,
 ) {
-    let centre: Vec<Option<PanelVertex>> = (0..=steps)
-        .map(|k| {
+    let centre: Vec<(PanelVertex, Vec3)> = (0..=steps)
+        .filter_map(|k| {
             let (origin, dir) = ray(k as f32 / steps as f32);
-            bed.meet(origin, dir, scale)
+            bed.meet(origin, dir, scale).map(|pt| (pt, dir))
         })
         .collect();
-    let centre: Vec<PanelVertex> = centre.into_iter().flatten().collect();
     if centre.len() < 2 {
         return;
     }
     let mut rows = Vec::with_capacity(centre.len());
-    for (k, pt) in centre.iter().enumerate() {
-        let ahead = centre[(k + 1).min(centre.len() - 1)].p;
-        let behind = centre[k.saturating_sub(1)].p;
+    for (k, (pt, dir)) in centre.iter().enumerate() {
+        let ahead = centre[(k + 1).min(centre.len() - 1)].0.p;
+        let behind = centre[k.saturating_sub(1)].0.p;
         let along = (ahead - behind).normalize_or(Vec3::Y);
-        // Outward is away from the body's middle, square to the strap.
-        let out = (pt.p - Vec3::new(0.0, pt.p.y, 0.0)).normalize_or(Vec3::Z);
-        let out = (out - along * out.dot(along)).normalize_or(Vec3::Z);
+        // Outward is the way the ray went out of the body, square to the strap.
+        let out = (*dir - along * dir.dot(along)).normalize_or(Vec3::Z);
         let across = along.cross(out).normalize_or(Vec3::X);
         let edge = |sign: f32| {
             let mut edge = *pt;

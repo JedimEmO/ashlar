@@ -361,7 +361,14 @@ impl JacketPattern {
                 }
             };
             if self.yoke {
-                trim.grid(10, 4, side > 0.0, on_sleeve(YOKE_CAP, [0.0, 0.16], TRIM_M));
+                // Lifted a little more than the bodice's yoke it meets at the raglan seam, so
+                // the two do not fight for the seam's pixels.
+                trim.grid(
+                    10,
+                    4,
+                    side > 0.0,
+                    on_sleeve(YOKE_CAP, [0.0, 0.16], 1.6 * TRIM_M),
+                );
             }
             if self.boards {
                 trim.grid(3, 4, side > 0.0, on_sleeve(BOARD, [0.0, 0.2], 2.6 * TRIM_M));
