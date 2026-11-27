@@ -4,6 +4,7 @@ Status: accepted, 2026-11-26.
 Amended 2026-11-27: the teeth drop with the jaw, the chin no longer creases, the eyes read in any light,
 the mouth opens further and reads dark inside, a head for close-ups has a colour map of its own, and the robe's neckline is whole.
 Amended 2026-11-27 by ADR 0029: the feet of a scene's people are held to the ground like everybody's.
+Amended 2026-11-27 by ADR 0030: the takes for scenes are made, bar a shake of the head, and the watch at the bridge is acted with them.
 
 ## Context
 
@@ -201,6 +202,7 @@ The player stands still while it has the camera, and the three walk back into th
 `--no-close-ups` plays it with everybody's own head, and `--scene-after SECONDS` waits before it plays.
 
 Everybody waits with their hands on their hips: the `idle` take looks round over the left shoulder, up to 108°, and `listen` scratches the head.
+(Amended 2026-11-27 by ADR 0030: everybody waits in `stand`, which shifts its weight and does not look round.)
 We found that because a close-up showed the back of the night watchman's head.
 
 The planned day leaves the clip it was handed a person in over a fade, where it cut to its own.
@@ -258,7 +260,7 @@ What the stills showed that we did not fix:
 - **The skin under the chin folds.** As `jawOpen` grows, edges under the jaw shrink to under a third of their length and the skin creases in a jagged line, which shows from 1 m. The shape is the body pack's own. (Fixed 2026-11-27: the crease was the normals, see below.)
 - **The eyes read as dark slits** in the low sun, with the street head and the close-up one alike. (Fixed 2026-11-27, see below.)
 - **The face is as soft as the body's maps.** A head's skin is drawn with the body's 1024 maps over the whole body, so a close-up is not sharper in the skin than street detail. The eyes, lashes, brows and hair are. (Amended 2026-11-27: maps of the head's own at 2048 did not make it look sharper, see below.)
-- **The talking take gestures**, and its hands come into a close-up at a metre.
+- **The talking take gestures**, and its hands come into a close-up at a metre. (Amended 2026-11-27 by ADR 0030: a line in a close-up is said in `talk-quiet`, whose hands stay at the waist.)
 
 Headless, the frame a scene starts in takes 6.4 to 7.4 s, with the close-up heads and without:
 a headless capture compiles each pipeline in the frame that first needs it,
@@ -397,7 +399,7 @@ so it says the scene costs about what the view does, and not more closely than t
 - **Lip sync.** A line's mouth is drawn from its text. Visemes from a recorded voice would replace `face::mouth` and nothing else.
 - **A head's own skin maps for close-ups**, 4.2 MB a person with BC7 by ADR 0026's arithmetic, for a face sharper than the body's maps. (Amended 2026-11-27: the colour map alone is 1.40 MB, and 4.2 MB is three maps at the body's 1024, no sharper than the body's. A sharper face needs a skin bake with finer detail first.)
 - **Teeth that read as teeth.** A mouth's inside lit as a share of the light outside reads blue under a dusk sky. Teeth need light that has come in off the mouth, and more than 68 vertices a row. (Amended 2026-11-27: the mouth is shaded by depth and reads dark; the teeth are still 68 vertices a row.)
-- **Takes for scenes.** None of these exist, and we did not make them: a handshake, a nod, a shake of the head, pointing, a shrug, beckoning, bowing, a hand raised to stop somebody, giving and taking a thing, sitting down and getting up as two takes, standing still with no look round, listening with the hands down, and talking with small gestures for close-ups.
+- **Takes for scenes.** None of these exist, and we did not make them: a handshake, a nod, a shake of the head, pointing, a shrug, beckoning, bowing, a hand raised to stop somebody, giving and taking a thing, sitting down and getting up as two takes, standing still with no look round, listening with the hands down, and talking with small gestures for close-ups. (Amended 2026-11-27 by ADR 0030: all but the handshake and the shake of the head are made, the listening nods slowly, and the watch at the bridge plays a raised hand, a point, two nods, a bow and a shrug.)
 - **The last shot is held until the last track ends.** The template's holds the night watchman's close-up 3 s longer than written while the day watchman finishes his walk off.
 
 ## Choreographed scenes

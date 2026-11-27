@@ -1,6 +1,7 @@
 # ADR 0029: Feet on the ground, and the frames between
 
 Status: accepted, 2026-11-27.
+Amended 2026-11-27 by ADR 0030: a tool is picked up and put down, a sitter sits down and gets up, and a company turns to its speaker.
 
 ## Context
 
@@ -192,12 +193,12 @@ The film tool is the example's, and the scripts that read its log are not in the
 
 ## What is still short
 
-- **A tool jumps into the hands.** The clerk's broom leaves the ground for her hands in one frame, and goes back the same way. There is no take of picking a tool up.
+- **A tool jumps into the hands.** The clerk's broom leaves the ground for her hands in one frame, and goes back the same way. There is no take of picking a tool up. (Amended 2026-11-27 by ADR 0030: a worker bends to pick it up and put it down, and it goes to the hand at the frame the hand is lowest; it still jumps there from where it lies.)
 - **People appear and vanish in a doorway.** A person is seen from 2.7 m inside their door, and the merchant stepped out of nothing in his open doorway, at 6 m from the street. Going in, he vanished in the hall. A fade, or a door shut behind them, is a design of its own.
 - **A walker at mid detail glides between poses.** Posed every second frame while placed every frame, a planted foot moves with the body on the frames between, 1.5 cm at 0.9 m/s, which is a pixel or two at 10 to 24 m.
 - **The stroll's toe scrapes the ground.** In its swing the ball of the foot comes down to the ground moving at over 3 m/s, which the take does.
-- **The company does not look at whoever speaks.** People in company face the middle of the others, and turn their heads to the player and no one else.
-- **Setting out and stopping are blends.** The stand fades into the walk over 0.45 s with the body at full pace from the first frame, and out of it with the stride held. The takes hold real starts and stops, unused.
+- **The company does not look at whoever speaks.** People in company face the middle of the others, and turn their heads to the player and no one else. (Done 2026-11-27, ADR 0030.)
+- **Setting out and stopping are blends.** The stand fades into the walk over 0.45 s with the body at full pace from the first frame, and out of it with the stride held. The takes hold real starts and stops, unused. (Still so after ADR 0030.)
 - **Turning where one stands is two quick steps.** With no take of a turn on the spot, a person turning for a walk lets each foot go once and catches it up.
 - **A still with people in it can differ, now and then, at their feet.** Two of the seventeen did in one run of two, by a few levels; see what was measured.
 - **A head swapped for a close-up changes its hair.** The close-up head's hair is cut otherwise, and the change shows at a metre in the frame it is put on, a second into the scene.

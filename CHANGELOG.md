@@ -12,6 +12,13 @@ been released yet, so this section is the whole story so far.
 
 ### Added
 
+- **Gestures, and the ends of a stay** (2026-11-27, ADR 0030). Breaking changes first.
+  - Changed: `ashlar_people_life::Moment` has `turn_in`, `turn_out` and `heeds`, `ashlar_people_life_bevy::LifeSettings` has `brackets`, and `ashlar_people_anim::Retarget` and `Take` have `anchor`. A struct literal must give them.
+  - Fifteen takes from ARDY in `assets/people/motion`: `nod`, `point`, `shrug`, `beckon`, `bow`, `hand-up`, `give`, `take`, `sit-down`, `get-up`, `pick-up` and `put-down`, played once, and the loops `stand`, `attend` and `talk-quiet`. Each starts and ends within 0.065 m of `idle`'s pose, or of `sit`'s. No shake of the head: ARDY gave none that read as one.
+  - `ashlar_people_anim::Anchor`: a sidecar's `"anchor": "feet"` places a take by its feet, and `sit` is placed so. `Clip::lowest_hand` says when a hand comes lowest.
+  - `ashlar_people_life_bevy::Bracket` and `brackets_for`: a stay opens and closes with a clip played once, read from the plan's time. A villager sits down before a spell on a bench and gets up after it, and picks the tool of their work up and puts it down; `Villager::holding` says when the tool is in the hands.
+  - People in company turn half way to whoever is speaking and look at them, and go over to the next speaker over `ashlar_people_life::HEED`.
+  - The template's villagers are cooked with the fifteen, 0.58 MB more a body; a sitter's spot is where their feet are, `SEAT_REACH` out from the bench. The watch at the bridge is acted with a raised hand, a point, two nods, a bow and a shrug, says its close-up lines in `talk-quiet`, waits in `stand`, and is 52 s long.
 - **Feet on the ground, and the frames between** (2026-11-27, ADR 0029).
   - `ashlar_people_anim::feet`: `Contacts` says which feet each pose of a clip has down, and `FootLock` holds a foot that is down where it was put down with two-bone leg IK, letting it go when its clip lifts it or the body has moved 30 cm or turned 0.6 rad from it. `foot`, `slide` and `world` measure it. `Rig::from_cooked` measures a cooked skeleton. The examples `foot_slide` and `feet_trace` measure the slide on cooked bodies.
   - `ashlar_people_bevy` holds the feet of everybody at street detail: `PersonFeet` and `PersonRig` are put on a person spawned, and `BodyFeet` is a body's rig and contacts. A planted foot slid up to 16 cm in a step and 30 to 90 cm as a walk started, stopped or broke into a run; held, a centimetre at most.

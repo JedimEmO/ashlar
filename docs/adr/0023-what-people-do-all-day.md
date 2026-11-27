@@ -3,6 +3,7 @@
 Status: accepted, 2026-11-25. Where the Bevy side lives, and what the game lays on top, is amended by ADR 0024.
 Where a person's clips are, and the night watchman's face, are amended by ADR 0025, and his face again by ADR 0026.
 Amended 2026-11-27 by ADR 0029: one sent home mid-walk turns where the walk ends, and the two nodes beside the well have no lanes.
+Amended 2026-11-27 by ADR 0030: people sit down and get up, pick tools up and put them down, a sitter's spot is where their feet are, and company turns to its speaker.
 
 ## Context
 
@@ -60,6 +61,7 @@ We chose this knowing it; the costs are below.
 
 People doing a thing that is done together, at one place at one time, are a company: talk on the green, a stall and those who look it over.
 They turn to face the middle of the others, and one speaks at a time, for 6.5 s, picked by the turn's number.
+(Amended 2026-11-27 by ADR 0030: a listener turns half way to the speaker and looks at them.)
 None of that is planned. It is read from who is there.
 
 ### The village is cooked
@@ -200,12 +202,12 @@ The people's files grew from 78 MB to 106 MB for the three, and 64 MB to 87 MB w
 
 ## What is still short
 
-- A tool is in the hands the moment its work starts and back on the ground the moment it ends. Nobody bends to pick it up.
+- A tool is in the hands the moment its work starts and back on the ground the moment it ends. Nobody bends to pick it up. (Amended 2026-11-27 by ADR 0030: they bend for it, and it still jumps from where it lies to the hand.)
 - The hands do not close on a handle; the fingers hold the curl they always have.
 - There is no hoe in the kit. The smallholder hoes with a hay rake.
 - The field stands on a knoll, and the beds at its edge are half in the slope.
 - People are indoors by vanishing a few steps inside the door. A player in the hall sees it.
-- A person sits where the bench is, but walks to it through the bench's end.
+- A person sits where the bench is, but walks to it through the bench's end. (Amended 2026-11-27 by ADR 0030: they walk to the front of the bench and sit down onto it.)
 - The lamp on the green is part of the common's building and nobody sees to it. It glows at every hour.
 - One man is out at night, and he carries no light.
 - Somebody already on a walk when the storm comes finishes it at a walk, and only then runs.
