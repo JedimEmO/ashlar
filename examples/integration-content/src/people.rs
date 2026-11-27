@@ -85,7 +85,7 @@ pub struct Villager {
 }
 
 /// The takes every villager is given: what a person does standing, in talk or out of it.
-pub const STANDING: [&str; 7] = [
+pub const STANDING: [&str; 10] = [
     "idle",
     "talk",
     "listen",
@@ -93,11 +93,21 @@ pub const STANDING: [&str; 7] = [
     "arms-crossed",
     "hands-on-hips",
     "wave",
+    "stand",
+    "attend",
+    "talk-quiet",
+];
+
+/// The gestures every villager is given, each played once: anybody can be cast in a
+/// scene.
+pub const GESTURES: [&str; 8] = [
+    "nod", "point", "shrug", "beckon", "bow", "hand-up", "give", "take",
 ];
 
 /// The takes of work and of rest, which everybody is given too: anybody can be sent to
-/// the well, and anybody can sit down.
-pub const WORK: [&str; 9] = [
+/// the well, and anybody can sit down. The last four are played once, to sit down and
+/// get up and to pick a tool up and put it down.
+pub const WORK: [&str; 13] = [
     "tend-lamp",
     "draw-water",
     "sweep",
@@ -107,6 +117,10 @@ pub const WORK: [&str; 9] = [
     "hammer",
     "stretch",
     "sit",
+    "sit-down",
+    "get-up",
+    "pick-up",
+    "put-down",
 ];
 
 /// The take everybody runs in, when it rains.
@@ -166,6 +180,7 @@ impl Villager {
             takes.push(RUN);
         }
         takes.extend(STANDING);
+        takes.extend(GESTURES);
         takes.extend(WORK);
         takes.extend(self.work);
         takes

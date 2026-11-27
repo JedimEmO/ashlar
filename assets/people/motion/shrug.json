@@ -1,0 +1,15 @@
+{
+  "name": "shrug",
+  "looped": false,
+  "window": [
+    0.0,
+    2.05
+  ],
+  "prompt": "A person shrugs their shoulders with their palms up.",
+  "seed": 0,
+  "sample": 3,
+  "model": "ARDY-Core-RP-20FPS-Horizon40",
+  "source": "https://github.com/nv-tlabs/ardy",
+  "commit": "693f74d",
+  "generated": "2026-11-27"
+}

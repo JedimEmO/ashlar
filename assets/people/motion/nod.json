@@ -1,0 +1,15 @@
+{
+  "name": "nod",
+  "looped": false,
+  "window": [
+    0.3,
+    1.8
+  ],
+  "prompt": "A person nods their head yes.",
+  "seed": 0,
+  "sample": 2,
+  "model": "ARDY-Core-RP-20FPS-Horizon40",
+  "source": "https://github.com/nv-tlabs/ardy",
+  "commit": "693f74d",
+  "generated": "2026-11-27"
+}

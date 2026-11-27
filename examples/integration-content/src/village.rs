@@ -83,6 +83,11 @@ pub const NODES: [[f32; 2]; 40] = [
 /// beside the well, whose lanes would take a walker over its wall.
 pub const NARROWS: [u16; 12] = [11, 12, 13, 18, 21, 24, 32, 33, 34, 35, 36, 37];
 
+/// How far in front of a bench's seat a sitter's feet are, metres: the `sit` take sits
+/// with its hips half a metre behind its feet, and a clip of sitting is placed by its
+/// feet.
+pub const SEAT_REACH: f32 = 0.5;
+
 /// How far inside its door a house's people stand to be indoors, from the doorstep, metres:
 /// the 1.2 m the doorstep stands out, and a stride and a half past the wall.
 pub const INDOORS: f32 = 2.7;
@@ -306,9 +311,20 @@ pub fn places() -> Vec<Place> {
                 Spot::new([36.6, 76.4], [1.0, 0.2], &[Chat, Rest, Watch]),
                 Spot::new([38.3, 76.6], [-1.0, 0.2], &[Chat, Rest, Watch]),
                 Spot::new([37.5, 77.9], [0.0, -1.0], &[Chat, Rest, Watch]),
-                // The benches either side of the lamp face the road.
-                Spot::new([green[0] - 2.2, green[1] - 1.05], south, &[Sit]).by(25),
-                Spot::new([green[0] + 2.2, green[1] - 1.05], south, &[Sit]).by(25),
+                // The benches either side of the lamp face the road. A sitter's spot is
+                // where their feet are, out in front of the seat.
+                Spot::new(
+                    [green[0] - 2.2, green[1] - 1.05 - SEAT_REACH],
+                    south,
+                    &[Sit],
+                )
+                .by(25),
+                Spot::new(
+                    [green[0] + 2.2, green[1] - 1.05 - SEAT_REACH],
+                    south,
+                    &[Sit],
+                )
+                .by(25),
             ],
             tools: Vec::new(),
         },

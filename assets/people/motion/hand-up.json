@@ -1,0 +1,15 @@
+{
+  "name": "hand-up",
+  "looped": false,
+  "window": [
+    0.0,
+    3.4
+  ],
+  "prompt": "A person holds up their right hand, palm forward.",
+  "seed": 1,
+  "sample": 3,
+  "model": "ARDY-Core-RP-20FPS-Horizon40",
+  "source": "https://github.com/nv-tlabs/ardy",
+  "commit": "693f74d",
+  "generated": "2026-11-27"
+}

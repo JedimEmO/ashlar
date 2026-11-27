@@ -1,0 +1,15 @@
+{
+  "name": "talk-quiet",
+  "looped": true,
+  "window": [
+    0.3,
+    9.9
+  ],
+  "prompt": "A person talks, gesturing slightly with their hands.",
+  "seed": 1,
+  "sample": 1,
+  "model": "ARDY-Core-RP-20FPS-Horizon40",
+  "source": "https://github.com/nv-tlabs/ardy",
+  "commit": "693f74d",
+  "generated": "2026-11-27"
+}

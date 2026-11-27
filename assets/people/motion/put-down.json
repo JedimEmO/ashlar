@@ -1,0 +1,15 @@
+{
+  "name": "put-down",
+  "looped": false,
+  "window": [
+    0.0,
+    2.95
+  ],
+  "prompt": "A person bends down and sets something on the ground.",
+  "seed": 1,
+  "sample": 11,
+  "model": "ARDY-Core-RP-20FPS-Horizon40",
+  "source": "https://github.com/nv-tlabs/ardy",
+  "commit": "693f74d",
+  "generated": "2026-11-27"
+}
