@@ -67,7 +67,11 @@ fn a_place_is_named_and_its_files_are_its_own() {
 #[test]
 fn the_station_tour_is_named_for_the_station_and_stands_on_its_deck() {
     let tour = Place::Station.tour();
-    assert_eq!(tour.len(), landmarks::station::SHOTS.len());
+    // The stills of the rooms, then the stills with the crew in them.
+    assert_eq!(
+        tour.len(),
+        landmarks::station::SHOTS.len() + landmarks::station::CREW_SHOTS.len()
+    );
     let mut names = HashSet::new();
     for shot in &tour {
         assert!(
